@@ -76,9 +76,14 @@ jobs:
           if [[ "$TARGET" == x86_64-* ]]; then
             sudo apt-get install -y nasm
           fi
+      # Homebrew builds formulae from source on Intel macOS: keep the
+      # runner's own cmake instead of upgrading it.
       - name: Install macOS build tools
         if: runner.os == 'macOS'
         shell: bash
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_UPGRADE: '1'
         run: |
           set -euo pipefail
           brew install cmake
