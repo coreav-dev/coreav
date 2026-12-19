@@ -631,6 +631,47 @@ mod tests {
         }
     }
 
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    #[test]
+    fn vector_inverse_add_matches_scalar_addition_with_saturation() {
+        let Some(simd) = crate::simd::Avx2::detect() else {
+            return;
+        };
+        let mut seed = 0x2f6be41c8d0975a3u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for bound in [1, 255, 1023, 4095, 16383, 32767] {
+            for _ in 0..16384 {
+                let coefficients =
+                    std::array::from_fn(|_| (next() % (2 * bound + 1) as u64) as i32 - bound);
+                let rows: [u32; 4] = std::array::from_fn(|_| match next() % 3 {
+                    0 => 0,
+                    1 => u32::MAX,
+                    _ => next() as u32,
+                });
+                let expected = inverse_scalar(coefficients).map(|residual| {
+                    std::array::from_fn(|j| {
+                        let mut row = rows[j].to_ne_bytes();
+                        for (i, sample) in row.iter_mut().enumerate() {
+                            let r = (residual[j * 4 + i] + 32) >> 6;
+                            *sample = (i32::from(*sample) + r).clamp(0, 255) as u8;
+                        }
+                        u32::from_ne_bytes(row)
+                    })
+                });
+                assert_eq!(
+                    simd.inverse_add(&coefficients, rows),
+                    expected,
+                    "{coefficients:?}"
+                );
+            }
+        }
+    }
+
     const BASIS: [[i64; 4]; 4] = [[1, 1, 1, 1], [2, 1, -1, -2], [1, -1, -1, 1], [1, -2, 2, -1]];
     const HADAMARD: [[i64; 4]; 4] = [[1, 1, 1, 1], [1, 1, -1, -1], [1, -1, -1, 1], [1, -1, 1, -1]];
     const AT: usize = 3;

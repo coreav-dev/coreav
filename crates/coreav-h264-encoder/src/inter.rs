@@ -1202,7 +1202,7 @@ mod tests {
     }
 
     #[test]
-    fn settled_macroblocks_need_twice_the_satd_before_the_split_search() {
+    fn settled_macroblocks_need_four_times_the_satd_before_the_split_search() {
         let mut reference = [
             FramePlane::new(16, 16).unwrap(),
             FramePlane::new(8, 8).unwrap(),
@@ -1258,7 +1258,7 @@ mod tests {
                     .candidates(&mut None, &mut Error::Coefficient)
                     .unwrap();
                 let settled = scope == IntraScope::Sixteen;
-                let bound = if settled { 2 * SPLIT_SATD } else { SPLIT_SATD } << (qp / 6);
+                let bound = if settled { 4 * SPLIT_SATD } else { SPLIT_SATD } << (qp / 6);
                 let expected = match scope {
                     IntraScope::None => 0,
                     _ => 1 + usize::from(whole.2 > bound),

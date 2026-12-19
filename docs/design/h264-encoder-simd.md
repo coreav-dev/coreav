@@ -92,3 +92,23 @@ The reference measurement compares main at `68cbc80372fb15e9876e6c062f187b1677bb
 | Mean | 2.90% | 2.06% | 1.65% |
 
 Callgrind shows the reference `filter_edge` gone and the AVX2 luma and chroma edge kernels in its place, at about 160 to 280 instructions per edge instead of about 1,470. Every stream and reconstruction of this build is byte-identical to main in all 130 checks, and the pinned FFmpeg 9.0.2 decoder reproduces the reconstruction in all 20 decodes. These are shared-runner reference figures, not a fixed-host speed verdict.
+
+## Reconstruction, intra dispatch and settled split bound
+
+Three changes were measured together as one bundle, because none cleared the per-change threshold alone:
+
+- Reconstruction adds the inverse 4x4 transform to the prediction in one AVX2 kernel. It shares the inverse kernel's admission check and range validation, receives four four-byte prediction rows by value and returns the four reconstructed rows, so the caller keeps every bounds check. Saturating 16-bit addition and unsigned packing give the scalar clamp to 0–255. Output is byte-identical.
+- Intra 16x16 and chroma prediction go through the pixel dispatcher, like deblocking. Output is byte-identical.
+- A settled macroblock, where coding the whole block at the skip motion vector costs no less than P_Skip, skips the partition search unless the whole-block SATD exceeds four times the ordinary bound, instead of twice. This changes mode decisions, so it is judged by BD-rate as well as speed.
+
+The reference measurement compares main at `d8aa89a04f56c928f2d9798afe600fb235cf8352` with the bundle in one GitHub Actions x86-64 job (Intel Xeon Platinum 8573C), Rust 1.99.1, on the five existing lossy inputs, sixty pictures and GOP32. BD-rate uses QP22, 28, 34 and 40; Callgrind and timing use QP22 and QP28. Callgrind counts the encode calls only, with `taskset` outside Valgrind. Timing alternates the builds, keeps five calls per arm and cell after one warm-up, and pins one-worker calls to one CPU.
+
+| Input | BD-rate Y | BD-rate U | BD-rate V | Instructions removed QP22 / QP28 | 1T time saved QP22 / QP28 | 4T time saved QP22 / QP28 |
+|---|---:|---:|---:|---:|---:|---:|
+| A | +0.00% | +0.00% | +0.00% | 1.93% / 1.92% | 0.39% / 2.04% | 1.26% / 2.35% |
+| B | +0.00% | +0.00% | +0.00% | 2.65% / 1.94% | 2.22% / 1.70% | 3.77% / 2.31% |
+| C | -0.10% | -0.10% | -0.14% | 5.63% / 3.82% | 5.56% / 3.26% | 5.07% / 3.64% |
+| D | -0.06% | +0.15% | -0.13% | 4.35% / 5.67% | 3.55% / 5.57% | 3.59% / 4.46% |
+| E | +0.13% | +0.23% | +0.37% | 2.64% / 2.39% | 2.49% / 2.88% | 2.46% / 2.83% |
+
+The means over the ten cells are 3.29% fewer instructions, 2.97% less one-worker time and 3.17% less four-worker time. The mean BD-rate change is -0.007% for Y, +0.054% for U and +0.020% for V, and the largest single input-plane change is +0.37%. Every one-worker and four-worker stream and reconstruction of the bundle are identical to each other in all 300 checks, and the pinned FFmpeg 9.0.2 decoder reproduces the reconstruction in all 40 decodes. These are shared-runner reference figures, not a fixed-host speed verdict.
