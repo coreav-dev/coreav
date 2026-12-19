@@ -1,0 +1,166 @@
+# H.264 encoder redesign
+
+## Goal
+
+The opt-in native H.264 encoder should reach the speed of x264's medium preset at the same thread count and x264 medium's PSNR BD-rate, with one default configuration and output that does not depend on the thread count. Parity is measured on two bases: first at settings matched to the native encoder (Constrained Baseline, CAVLC, one reference picture, no B pictures, fixed QP, PSNR tuning), then against x264 medium's defaults (CABAC, B pictures, several reference pictures, the 8x8 transform, weighted prediction, lookahead-driven quantization). Output may change on the way.
+
+This note measures where the encoder stands, explains why further tuning of the current design will not reach either target, and plans a staged rebuild of the encoder core. It replaces the roadmap section of [h264-encoder-pipeline.md](h264-encoder-pipeline.md). Inputs are the specification, published literature, black-box runs of the x264 program and analysis of its output; no other encoder's source is used.
+
+## Where the encoder stands
+
+### Method
+
+Two GitHub Actions x86-64 jobs (Ubuntu 24.04, four logical CPUs on two SMT cores) ran main at `d8aa89a04f`: host 1 an AMD EPYC 9V74, host 2 an Intel Xeon 6973P-C. Inputs are the existing lossy A to E sequences, sixty pictures each at 30 pictures per second, prepared with their recorded digests (A 640x480, B 368x800, C 480x416, D and E 640x368; D and E are real camera motion). The native encoder ran from the `dist` profile with fixed QP, GOP 32 and deblocking. x264 is the program built at the oracle's `X264_COMMIT` (core 165), given the same raw samples with explicit limited-range BT.709 signalling:
+
+- **Matched:** `--preset medium --tune psnr --profile baseline --level 3.0 --qp Q --keyint 32 --min-keyint 32 --no-scenecut --bframes 0 --weightp 0 --ref 1 --rc-lookahead 0 --sync-lookahead 0 --ipratio 1 --pbratio 1 --chroma-qp-offset 0`.
+- **Medium:** `--preset medium --crf Q`, everything else at its defaults (High profile, CABAC, three B pictures, three references, the 8x8 transform, weighted prediction, adaptive quantization and its psychovisual options).
+- **Medium, PSNR tuning:** `--preset medium --tune psnr --crf Q`, a diagnostic anchor with the same objective as the native encoder.
+
+One thread means `--threads 1` and `Encoder::with_threads(.., 1)`, both pinned to CPU 0; default threads means x264's automatic count and `Encoder::new` (four workers here), unpinned. Quality uses Q = 22, 28, 34 and 40. Every stream is decoded by the pinned FFmpeg 9.0.2; native reconstructions equal those decodes in all 40 cases, and native streams are identical at one and four workers. PSNR comes from summed squared error per plane against the prepared input. BD-rate is PCHIP on log rate over each pair's common PSNR interval, without extrapolation; positive means the native encoder needs more bits. Timing uses Q = 22 and 28: one warm-up and five retained calls per arm and cell in shuffled order, process wall time, median per cell, and the arithmetic mean of the ten per-cell ratios. Instruction counts come from Callgrind, with x264 on its AVX2 code path (Valgrind does not expose AVX-512).
+
+### Speed
+
+Native time divided by x264 time; higher means the native encoder is slower.
+
+| Anchor | Threads | Host 1 wall | Host 2 wall | Host 1 encode-only | Host 2 encode-only |
+|---|---|---:|---:|---:|---:|
+| Matched | 1 | 3.52 | 2.93 | 3.19 | 2.74 |
+| Matched | default | 4.01 | 3.31 | 3.63 | 3.19 |
+| Medium | 1 | 2.28 | 2.02 | 2.08 | 1.89 |
+| Medium | default | 2.21 | 1.89 | 1.99 | 1.80 |
+| Medium, PSNR tuning | 1 | 2.54 | 2.22 | 2.32 | 2.08 |
+| Matched, x264 limited to AVX2 | 1 | | 3.25 | | 3.05 |
+| Medium, x264 limited to AVX2 | 1 | | 2.10 | | 1.97 |
+
+Per-cell ratios range from 2.5 to 4.1 for matched and 1.5 to 2.6 for medium at one thread. Encode-only divides the native driver's own encode interval by x264's reported encoding time; both exclude process start, and the native wall time also includes writing its reconstruction. On the four logical CPUs, the default thread count speeds the native encoder up 1.88 to 1.90 times over one thread, x264 matched 2.12 to 2.14 times and x264 medium 1.76 to 1.82 times.
+
+Instructions executed, one thread, host 2:
+
+| Cell | Native (G) | x264 matched (G) | Ratio | x264 medium (G) | Ratio |
+|---|---:|---:|---:|---:|---:|
+| A-22 | 3.54 | 1.02 | 3.48 | 1.60 | 2.21 |
+| A-28 | 3.45 | 1.02 | 3.40 | 1.54 | 2.24 |
+| B-22 | 3.15 | 0.81 | 3.90 | 1.50 | 2.11 |
+| B-28 | 2.73 | 0.78 | 3.51 | 1.43 | 1.90 |
+| C-22 | 5.74 | 1.46 | 3.94 | 1.98 | 2.91 |
+| C-28 | 4.00 | 0.97 | 4.10 | 1.55 | 2.57 |
+| D-22 | 15.30 | 3.87 | 3.95 | 5.37 | 2.85 |
+| D-28 | 11.28 | 2.68 | 4.22 | 4.33 | 2.61 |
+| E-22 | 20.17 | 5.84 | 3.46 | 7.37 | 2.74 |
+| E-28 | 15.74 | 4.07 | 3.87 | 5.88 | 2.68 |
+| Mean ratio | | | 3.78 | | 2.48 |
+
+What limits these numbers: the native encoder is bound by its instruction count, not by memory or I/O; it retires more instructions per cycle than x264, which is why the instruction ratio exceeds the time ratio. The hosts are shared cloud machines whose CPU model changes from run to run, so wall ratios move by about 20% between hosts, while instruction ratios do not depend on the host. x264 uses AVX-512 where the CPU has it, which is worth 4 to 10% of its time on host 2; the native encoder's vector kernels are AVX2. The median spread within a timing cell was 3% on host 1 and 7% on host 2. x264 medium limited to AVX2 produced different bytes from its AVX-512 run in 30 of 780 timed calls; its timing is reported, its streams are not used.
+
+### Compression
+
+BD-rate of the native encoder against each anchor at one thread, Y / U / V, percent. Against default-thread x264, luma values differ from these by at most 1.5 points and chroma by up to 7.5 points (A against medium).
+
+| Input | Matched | Medium | Medium, PSNR tuning |
+|---|---|---|---|
+| A | +4.9 / −1.9 / +0.8 | +84.1 / +266.2 / +238.3 | +85.0 / +87.4 / +66.4 |
+| B | +3.4 / +4.9 / +5.1 | +88.2 / +115.8 / +109.6 | +106.4 / +103.8 / +111.8 |
+| C | +9.4 / −2.2 / −9.9 | +96.4 / +115.1 / +83.7 | +152.7 / +103.3 / +79.9 |
+| D | +22.2 / +10.2 / +3.8 | +61.5 / +112.6 / +93.9 | +82.4 / +70.2 / +60.3 |
+| E | +22.9 / −0.9 / +5.8 | +34.8 / +54.0 / +62.4 | +52.5 / +21.3 / +27.8 |
+| Mean | +12.6 / +2.0 / +1.1 | +73.0 / +132.7 / +117.6 | +95.8 / +77.2 / +69.2 |
+
+At the matched settings the remaining gap is on real motion. x264's own statistics at QP 28 show it coding 15% (D) and 31% (E) of P macroblocks with 16x8 or 8x16 partitions, which the native encoder reaches only by merging 8x8 results. Against medium's defaults the gap comes mostly from coding tools the matched settings exclude: x264 codes 40 to 44 of the 60 pictures as B pictures on A to D, and skips 88 to 99% of B macroblocks on A to C.
+
+### Where the time goes
+
+Inclusive share of encoder instructions, one thread, host 2, mean of QP 22 and 28; stages overlap.
+
+| Stage | A | B | C | D | E |
+|---|---:|---:|---:|---:|---:|
+| P inter decision | 38.8 | 36.5 | 52.5 | 54.9 | 55.1 |
+| of which motion search | 10.2 | 5.7 | 27.9 | 33.4 | 32.7 |
+| of which exact inter candidates | 19.3 | 20.0 | 20.8 | 20.1 | 21.5 |
+| Intra decision (IDR and P) | 22.5 | 25.5 | 20.4 | 19.2 | 15.7 |
+| Coefficient-level refinement | 9.8 | 6.4 | 11.1 | 15.7 | 19.4 |
+| Exact syntax counting and writing | 10.0 | 11.2 | 12.1 | 12.7 | 14.1 |
+| of which the final write | 3.7 | 3.4 | 2.7 | 2.9 | 3.5 |
+| Deblocking | 9.1 | 10.2 | 4.7 | 2.5 | 2.1 |
+| `memcpy` and `memset` | 15.8 | 17.3 | 12.0 | 9.5 | 9.0 |
+
+By source file, about 30% of instructions are inlined standard-library code: `Option` and `Result` handling, slice index checks, checked integer arithmetic and iterator adapters. The largest single functions are `memcpy` (10.0% of all instructions), the CAVLC residual coder `cavlc::block` (8.6%, almost all of it counting rather than writing), the SAD row loop (7.2%) and the deblocking row filter (5.2%). Sampled profiles on host 2 rank the same functions first.
+
+## Why the current design cannot reach the target
+
+The encoder decides each macroblock by building candidates as complete values: each candidate owns its prediction tile, quantized coefficients and reconstruction, and its rate is measured by running the macroblock writer in counting mode. Ranking by SATD already trims the candidate lists, but every candidate that survives pays a full transform, quantization, reconstruction, squared error and CAVLC traversal, and is copied as it moves through the decision. Reference pictures are unpadded, so motion compensation clamps its reads and every fractional probe interpolates its window again. Each kernel call returns a `Result` and checks its slices.
+
+These choices are spread across every stage, so no single stage dominates the profile. Recent tuning rounds (pruning gates, vector kernels, row threading, dispatched deblocking) each removed about 2 to 6% of instructions, and the instruction gap to matched x264 is still 3.8 times. Closing it needs the cost of each candidate to fall by a large factor, which a change of data flow can do and further gates cannot. The defaults basis adds CABAC, B pictures and several references. In the current design each of those multiplies the number of complete candidates and the cost of counting them, and a CABAC rate cannot be taken by running a writer per candidate at all, because it depends on adaptive context state.
+
+## Target design
+
+```mermaid
+flowchart LR
+  L[Lookahead: reduced-size pictures, picture types, QP propagation] --> A
+  F[Frame store: padded and half-sample planes in a pool] --> A
+  A[Analysis per macroblock: SATD-domain costs, table rates] --> R[Exact scoring of at most two finalists]
+  R --> E[Final encode: transform, quantization, reconstruction, entropy coding]
+  E --> D[Deblocking per row] --> F
+```
+
+- **Frame store.** Each reference picture is stored once with a padded border wide enough for the motion range, in a pool reused across pictures. Its three half-sample planes are computed once with the normative six-tap filter, and quarter samples come from the normative averages, so a probe or a prediction reads samples without clamping or interpolating.
+- **Macroblock workspace.** Each worker owns fixed-size buffers for the source macroblock, predictions and reconstruction. A candidate is a small record (modes, partitions, vectors, rank, rate), not an owner of samples or coefficients. Dimensions, ranges and admission are checked once at the picture and macroblock boundary; the hot loops work on fixed-size arrays and do not return errors.
+- **Rates from tables.** The rate of a candidate comes from tables derived from the specification: motion-vector difference lengths per QP, header lengths, and CAVLC token lengths for coefficient blocks. For CABAC, the rate of a bin comes from a fractional-bit table indexed by its context state, with context states copied per finalist.
+- **Two-level decision.** All modes are ranked by SATD plus λ times the table rate, with λ fixed per QP. Skip is tested first. Only candidates within a QP-scaled margin of the best rank, at most two, are reconstructed and scored by squared error plus exact rate. Coefficient-level refinement runs on the winner only.
+- **Motion search.** Predictors are the median, the neighbours, the co-located vector, zero and the best vector of the enclosing partition. Integer search is a hexagon pattern scored by a kernel that compares one source block with four candidates per call. Fractional refinement reads the half-sample planes and is scored by SATD. 16x8 and 8x16 are searched directly, and 8x8 only when 16x16 leaves residual energy above a bound.
+- **Entropy coding.** CAVLC and, in the second phase, CABAC (clause 9.3) write the final macroblock once.
+- **Lookahead and rate control** (second phase). Reduced-size pictures give inter and intra cost estimates that choose picture types (B pictures, scene cuts) and propagate QP offsets to referenced areas, following published descriptions of macroblock-tree rate control.
+- **Threads.** Rows run as a wavefront, as now. In the second phase, pictures also overlap: a row of a picture may start once its references are reconstructed and filtered a fixed number of rows below it. The vertical motion range is limited by that fixed lag, not by the thread count, so output does not depend on the thread count.
+
+### What is kept
+
+- Public API: `Settings`, `Encoder`, `Limits` and the admission rules (Annex A limits, the 3,200-bit macroblock limit, the motion-vector limit for consecutive macroblocks).
+- The bit writer (`bits.rs`), CAVLC tables and residual writer (`cavlc.rs`, `vlc.rs`), and the parameter-set and slice syntax, extended for new profiles.
+- Quantizer tables, the dead-zone offsets and the coefficient-level refinement (`transform.rs`, `levels.rs`), moved onto the workspace.
+- The AVX2 kernels of the encoder's private `simd` module (SAD, SATD, forward and inverse transforms, quantization, and the fused inverse transform and add), and the shared kernels it dispatches to: deblocking, intra prediction, luma and chroma motion compensation.
+- The row scheduler (`wavefront.rs`) and its failure and rollback semantics.
+- Verification: the identity scripts, oracle decoding, the scalar build and the differential tests of each kernel.
+
+The candidate values (`Tile`, `Candidate` and the `Decision` methods built on them), per-probe interpolation, the unpadded `FramePlane` and per-picture allocation are replaced.
+
+## Steps
+
+Each step is one pull request. A step's ceiling is counted before it is built (delete the work it removes and count instructions), and a step whose ceiling is below about 2% is not built. A step whose output is identical must reproduce main's stream and reconstruction in both identity sets, in scalar and dispatched builds and at one and four workers. A step that changes output must keep every input and plane within +0.5% BD-rate of main, and is also measured against x264 with the harness of step 1. Every step decodes all outputs with the pinned FFmpeg and matches the reconstruction; steps that add syntax also decode with the JM reference decoder and the CoreAV decoder. Estimates below are shares of current encoder instructions on A to E; they overlap and do not add.
+
+### Phase 1: new core
+
+| Step | Change | Output | Expected speed | Expected BD-rate |
+|---|---|---|---|---|
+| 1 | Reference harness in the repository: a manually started workflow running this note's method (native, x264 matched, medium and medium with PSNR tuning, one and default threads, BD-rate, instruction counts, stage profile) for any commit | None | None | None |
+| 2 | Frame store: padded planes in a pool, half-sample planes once per reference picture, probes and predictions read planes | Identical | 8 to 14%, most on D and E | None |
+| 3 | Macroblock workspace and an error-free hot path: fixed buffers, candidate records, checks at the macroblock boundary | Identical | 15 to 25%: most of `memcpy` and `memset` (9 to 17%) and part of the checked plumbing (about 30%) | None |
+| 4 | Rates from tables: CAVLC token, header and vector lengths without running the writer; test builds assert that the table rate equals the writer's count for every candidate | Identical | 5 to 9% (counting is 10 to 14%, the final write 3 to 4%) | None |
+| 5 | Two-level decision: SATD and table-rate ranking for every mode, at most two exact finalists, refinement on the winner | Changes | 20 to 30% (exact inter candidates 19 to 22%, exhaustive intra 3 to 17%) | Within +0.5% per plane; direct 16x8 and 8x16 should lower D and E |
+| 6 | Motion search: wider predictor set, four-candidate SAD kernel, SATD refinement on planes | Changes | 8 to 15% on D and E (motion search 28 to 33%), little on A and B | −2 to −5% on D and E, within +0.5% elsewhere |
+| 7 | Remaining vector kernels: four-candidate SAD, 8x8 Hadamard, half-sample filter, deblocking rows; NEON twins under the encoder kernel policy | Identical | 5 to 10% | None |
+| 8 | Deblocking and final entropy coding of finished rows on workers instead of the caller | Identical | Default threads only: toward x264's 2.1 times scaling from the current 1.9 | None |
+
+If the estimates hold, phase 1 removes 55 to 65% of the encoder's instructions, bringing the instruction ratio to matched x264 from 3.8 to about 1.3 to 1.7 and the time ratio to about 1.0 to 1.4. The matched BD-rate gap of +12.6% (Y) is expected to fall mainly on D and E.
+
+### Phase 2: x264 medium's coding tools
+
+| Step | Change | Output | Expected speed | Expected BD-rate |
+|---|---|---|---|---|
+| 9 | Normative tables (CABAC context initialisation, state transitions and range table; CAVLC tables) move into a crate the decoder and encoder share | None | None | None |
+| 10 | CABAC: arithmetic coder, binarisations, fractional-bit rate tables; High profile | Changes | Slower final coding; decisions cost the same through tables | −9 to −14% (published CABAC against CAVLC) |
+| 11 | 8x8 transform and Intra 8x8, with adaptive transform size | Changes | Slower analysis per macroblock | −2 to −6% |
+| 12 | Up to three reference pictures, sliding-window reference list, per-reference search with pruning | Changes | Slower motion search | −2 to −8% on real motion |
+| 13 | Lookahead with B pictures: adaptive placement of up to three, spatial direct and bi-prediction, picture reordering | Changes | Faster on low motion, where B macroblocks are mostly skip or direct | −10 to −25% |
+| 14 | Lookahead QP propagation, CRF on top of it, weighted P prediction | Changes | Small | −3 to −10% |
+| 15 | Rate-distortion quantization for CABAC on the final macroblock | Changes | Slower final coding | −2 to −5% |
+| 16 | Overlapping pictures with a fixed row lag | Identical across thread counts | Default threads: needed above four threads | None |
+
+The ranges are typical published gains for each tool on its own; they overlap and are measured, not assumed. Applied to the current +73% (Y) against x264 medium's defaults, they leave roughly −5% to +20% before any phase 1 gain. Phase 1 comes first because each phase 2 tool multiplies the analysis that phase 1 makes cheap.
+
+Each step is one implementer thread with one or two review rounds and two or three runs of the step 1 harness (about 35 minutes each on Actions). The open speed pull request that bundles a fused reconstruction kernel, dispatched intra prediction and a settled-split bound touches the same files as steps 2 and 3; it lands first, and step 2 starts from it.
+
+## Open choices
+
+1. **Order of the two bases.** (a) Finish phase 1 until the matched settings reach parity, then start phase 2. (b) Build phase 1, then start phase 2 without waiting for matched parity, and keep measuring the matched basis at every step. Recommended: (b). The matched gap is now mostly speed, which the phase 1 core addresses in either order, while the gap to x264 medium's defaults (+73%) comes from tools that only phase 2 adds.
+2. **The BD-rate anchor for the defaults basis.** (a) x264 medium as run with its defaults; its adaptive quantization and psychovisual options lower its PSNR, so the PSNR gap is smaller (+73% Y). (b) x264 medium with PSNR tuning, the same objective the native encoder optimises (+96% Y). Recommended: speed against (a) and BD-rate against (b), so the PSNR comparison measures coding efficiency rather than a difference in objectives.
+
+The speed basis is x264 as it runs on the measuring host, AVX-512 included; the AVX2-limited figure is reported beside it. Moving the default output to High profile with B pictures follows from the defaults basis and needs no separate configuration.
