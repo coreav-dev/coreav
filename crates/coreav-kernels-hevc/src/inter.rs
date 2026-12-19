@@ -613,10 +613,14 @@ fn interpolate(
                 }
                 &*input
             };
-            let row_start = (next_row % 8) * 64;
-            let row = intermediate
-                .get_mut(row_start..row_start + output.width)
-                .ok_or(Error::Buffer)?;
+            let row = if y_filter.is_empty() {
+                let begin = next_row * output.stride;
+                output.data.get_mut(begin..begin + output.width)
+            } else {
+                let begin = (next_row % 8) * 64;
+                intermediate.get_mut(begin..begin + output.width)
+            }
+            .ok_or(Error::Buffer)?;
             if x_filter.is_empty() {
                 for (value, &sample) in row.iter_mut().zip(input.iter()) {
                     *value = i32::from(sample) << internal_shift;
@@ -633,32 +637,27 @@ fn interpolate(
             }
             next_row += 1;
         }
+        if y_filter.is_empty() {
+            continue;
+        }
         let begin = y * output.stride;
         let destination = output
             .data
             .get_mut(begin..begin + output.width)
             .ok_or(Error::Buffer)?;
-        if y_filter.is_empty() {
-            destination.copy_from_slice(
-                intermediate
-                    .get((y % 8) * 64..(y % 8) * 64 + output.width)
-                    .ok_or(Error::Buffer)?,
-            );
+        let mut rows: [&[i32]; 8] = [&[]; 8];
+        for (j, row) in rows.iter_mut().take(row_count).enumerate() {
+            let begin = ((y + j) % 8) * 64;
+            *row = intermediate.get(begin..begin + 64).ok_or(Error::Buffer)?;
+        }
+        #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
+        if let Some(vector) = vector {
+            vector.vertical(&rows, y_filter, destination)?;
         } else {
-            let mut rows: [&[i32]; 8] = [&[]; 8];
-            for (j, row) in rows.iter_mut().take(row_count).enumerate() {
-                let begin = ((y + j) % 8) * 64;
-                *row = intermediate.get(begin..begin + 64).ok_or(Error::Buffer)?;
-            }
-            #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
-            if let Some(vector) = vector {
-                vector.vertical(&rows, y_filter, destination)?;
-            } else {
-                vertical_row(&rows, y_filter, destination)?;
-            }
-            #[cfg(any(feature = "scalar", not(target_arch = "x86_64")))]
             vertical_row(&rows, y_filter, destination)?;
         }
+        #[cfg(any(feature = "scalar", not(target_arch = "x86_64")))]
+        vertical_row(&rows, y_filter, destination)?;
     }
     Ok(())
 }
