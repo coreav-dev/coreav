@@ -886,8 +886,9 @@ jobs:
         run: |
           python3 -I tools/oracle/writer_kd_audit_cli.py --oracle text --coreav target/release/coreav \
             --media "$RUNNER_TEMP/coreav-fixtures" --mediainfo "$RUNNER_TEMP/coreav-oracle-bin/mediainfo"
-      # Built on main for the cache only: isobmff-writers, isobmff-decode
-      # and transcode-compat-shard restore this job's Rust cache entry, and isobmff-decode and
+      # Built on main for the cache only: isobmff-writers, isobmff-decode,
+      # isobmff-transcode and transcode-compat-shard restore this job's Rust
+      # cache entry, and isobmff-decode, isobmff-transcode and
       # transcode-compat-shard run this build (docs/design/ci-checks.md, "Caches").
       - name: Install libdav1d, libvpx and libopus for the cache
         if: github.ref == 'refs/heads/main'
@@ -1228,8 +1229,9 @@ jobs:
             ${{ runner.temp }}/coreav-join.json
           if-no-files-found: ignore
 
-  # The decoders, thumbnails and `coreav transcode` on the ISO base media
-  # fixtures: the build with the FFmpeg fallback, dav1d and libvpx.
+  # The decoders and thumbnails on the ISO base media fixtures: the build
+  # with the FFmpeg fallback, dav1d and libvpx. The identity-audio step runs
+  # last because its build replaces target/fallback/release/coreav.
   isobmff-decode:
     needs: ci-changes
     if: >-
@@ -1284,9 +1286,8 @@ jobs:
       # dav1d for AV1 (docs/design/decode.md, "dav1d") links the system's
       # libdav1d; the pinned FFmpeg's libdav1d is the reference. libvpx for
       # VP8 and VP9 ("libvpx") links the system's libvpx; the pinned FFmpeg's
-      # own VP8 and VP9 decoders are the reference. libopus is the Opus
-      # encoder of `coreav transcode --audio opus` (docs/design/transcode.md,
-      # "Opus audio"), tested with the transcode suite below.
+      # own VP8 and VP9 decoders are the reference. libopus is linked by the
+      # identity-audio step; isobmff-transcode tests the Opus encoder.
       - name: Install libdav1d, libvpx and libopus
         run: sudo apt-get update -q && sudo apt-get install -y --no-install-recommends libdav1d-dev libvpx-dev libopus-dev
       - name: Build coreav with the FFmpeg fallback, dav1d and libvpx, and the decode oracle
@@ -1311,14 +1312,6 @@ jobs:
             -- --include-ignored
           cargo test --locked --release -p coreav-cli --features ffmpeg-fallback,dav1d,libvpx --test thumbnail \
             --target-dir target/fallback -- --include-ignored
-      # docs/design/transcode.md: the Annex B reader on the pinned FFmpeg's
-      # libx264 output (and an x264 program's, when the runner has one),
-      # checked by FFmpeg decoding every prefix of the samples. A missing
-      # ffmpeg fails here instead of skipping.
-      - name: The transcode Annex B reader against the pinned FFmpeg
-        env:
-          COREAV_REQUIRE_FFMPEG: '1'
-        run: cargo test --locked --release -p coreav-transcode --test encoders
       # The FFmpeg-compatible Y'CbCr resize against the pinned FFmpeg's
       # `scale` (docs/design/thumbnails.md, "Y'CbCr to Y'CbCr"), on
       # generated pictures and size_vp9_resize.mp4; a missing ffmpeg or
@@ -1328,6 +1321,120 @@ jobs:
           COREAV_REQUIRE_FFMPEG: '1'
           COREAV_FIXTURES: ${{ runner.temp }}/coreav-fixtures
         run: cargo test --locked --release -p coreav-frame --test ffmpeg_scale
+      - name: Frames and thumbnails of the fixtures against FFmpeg
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          python3 -I scripts/thumbnail_oracle.py --coreav target/fallback/release/coreav \
+            --decode-oracle target/fallback/release/decode-oracle \
+            --fixtures "$RUNNER_TEMP/coreav-fixtures" --report "$RUNNER_TEMP/coreav-thumbnail-oracle.json"
+          python3 -I scripts/thumbnail_oracle.py --coreav target/fallback/release/coreav \
+            --decode-oracle target/fallback/release/decode-oracle --backend dav1d \
+            --fixtures "$RUNNER_TEMP/coreav-fixtures" --report "$RUNNER_TEMP/coreav-thumbnail-oracle-dav1d.json"
+          python3 -I scripts/thumbnail_oracle.py --coreav target/fallback/release/coreav \
+            --decode-oracle target/fallback/release/decode-oracle --backend libvpx \
+            --fixtures "$RUNNER_TEMP/coreav-fixtures" --report "$RUNNER_TEMP/coreav-thumbnail-oracle-libvpx.json"
+      # docs/design/thumbnails.md, "Frames nothing depends on": --exact gives
+      # the same image whether disposable packets are skipped or not.
+      - name: Exact thumbnails with skipped packets against decoding every packet
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          python3 -I scripts/exact_skip_check.py --decode-oracle target/fallback/release/decode-oracle \
+            --times 4 --matroska --fixtures "$RUNNER_TEMP/coreav-fixtures"
+      # docs/design/seek.md: a thumbnail planned from a window of the packets
+      # decodes what one planned from every packet decodes (bar 1), and
+      # packets_from(i) lists what packets() lists after i packets (bar 2).
+      - name: Thumbnails planned from a window against planned from every packet
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+          COREAV_FIXTURES: ${{ runner.temp }}/coreav-fixtures
+        run: |
+          python3 -I scripts/seek_check.py --decode-oracle target/fallback/release/decode-oracle \
+            --times 64 --fixtures "$RUNNER_TEMP/coreav-fixtures"
+          cargo test --locked --release -p coreav-isobmff --test seek
+      - name: Generate the hostile-input suite
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: python3 -I tools/hostile/generate.py "$RUNNER_TEMP/coreav-hostile" "$RUNNER_TEMP/coreav-fixtures" ffmpeg
+      - name: The hostile-input suite through coreav thumbnail
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          python3 -I scripts/cli_hostile_check.py --coreav target/fallback/release/coreav \
+            --suite "$RUNNER_TEMP/coreav-hostile" --thumbnail --mutate "$RUNNER_TEMP/coreav-fixtures"
+      - name: Identity audio options run without whole-command fallback
+        env:
+          COREAV_REQUIRE_FFMPEG: '1'
+          COREAV_FFMPEG: ${{ runner.temp }}/coreav-oracle-bin/ffmpeg
+        run: |
+          cargo test --locked --release -p coreav-cli --features native-h264,aac,libopus \
+            --test ffmpeg_audio_options --target-dir target/fallback
+
+  # `coreav transcode` and the audio encoders on the ISO base media fixtures,
+  # with the same setup and build as isobmff-decode.
+  isobmff-transcode:
+    needs: ci-changes
+    if: >-
+      needs.ci-changes.outputs.run == 'true' &&
+      (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+    concurrency:
+      group: ${{ github.workflow }}-isobmff-transcode-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: isobmff-fixtures
+          save-if: false
+      - name: Cache pinned black-box binaries
+        id: ffmpeg-cache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/coreav-oracle-bin
+          key: linux-x64-oracle-mediainfo-26.10-${{ hashFiles('scripts/oracle-ffmpeg.env', 'scripts/install-oracle-ffmpeg.sh', 'scripts/install-oracle-mediainfo.sh') }}
+      # MediaInfo is a gating oracle for extracted M4A files only; elsewhere it stays informational.
+      - uses: ./.github/actions/oracle-cache
+      - name: Install the checksum-verified FFmpeg
+        run: scripts/install-ci-oracle-ffmpeg.sh "$RUNNER_TEMP/coreav-oracle-bin"
+      - name: Install pinned FFmpeg, ffprobe and MediaInfo
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        run: |
+          scripts/install-oracle-mediainfo.sh "$RUNNER_TEMP/coreav-oracle-bin"
+      - name: Use pinned binaries
+        run: |
+          python3 -I scripts/oracle_pin.py --verify-bin "$RUNNER_TEMP/coreav-oracle-bin"
+          echo "$RUNNER_TEMP/coreav-oracle-bin" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: isobmff-fixture-set
+          path: ${{ runner.temp }}/coreav-fixtures
+      # The same libraries and build as isobmff-decode. libopus is the Opus
+      # encoder of `coreav transcode --audio opus` (docs/design/transcode.md,
+      # "Opus audio"), tested with the transcode suite below.
+      - name: Install libdav1d, libvpx and libopus
+        run: sudo apt-get update -q && sudo apt-get install -y --no-install-recommends libdav1d-dev libvpx-dev libopus-dev
+      - name: Build coreav with the FFmpeg fallback, dav1d and libvpx, and the decode oracle
+        id: decode-build
+        run: |
+          cargo build --locked --release -p coreav-cli -p coreav-decode-oracle \
+            --features coreav-cli/ffmpeg-fallback,coreav-cli/dav1d,coreav-cli/libvpx,coreav-decode-oracle/dav1d,coreav-decode-oracle/libvpx \
+            --target-dir target/fallback
+      # docs/design/transcode.md: the Annex B reader on the pinned FFmpeg's
+      # libx264 output (and an x264 program's, when the runner has one),
+      # checked by FFmpeg decoding every prefix of the samples. A missing
+      # ffmpeg fails here instead of skipping.
+      - name: The transcode Annex B reader against the pinned FFmpeg
+        env:
+          COREAV_REQUIRE_FFMPEG: '1'
+        run: cargo test --locked --release -p coreav-transcode --test encoders
       # `coreav transcode` end to end (docs/design/transcode.md): the
       # fixtures with both encoders (the pinned FFmpeg's libx264 and an x264
       # program built from the same commit, its source deleted after the
@@ -1389,13 +1496,6 @@ jobs:
             --target-dir target/fallback
           cargo test --locked --release -p coreav-cli --features ffmpeg-fallback,dav1d,libvpx,libopus,aac --test aac_worker \
             --target-dir target/fallback
-      - name: Identity audio options run without whole-command fallback
-        env:
-          COREAV_REQUIRE_FFMPEG: '1'
-          COREAV_FFMPEG: ${{ runner.temp }}/coreav-oracle-bin/ffmpeg
-        run: |
-          cargo test --locked --release -p coreav-cli --features native-h264,aac,libopus \
-            --test ffmpeg_audio_options --target-dir target/fallback
       - name: Copied video with AAC encoding preserves exact fallback
         env:
           COREAV_REQUIRE_FFMPEG: '1'
@@ -1427,48 +1527,10 @@ jobs:
           path: ${{ runner.temp }}/coreav-test-diagnostics
           if-no-files-found: ignore
           retention-days: 3
-      - name: Frames and thumbnails of the fixtures against FFmpeg
-        env:
-          PYTHONDONTWRITEBYTECODE: '1'
-        run: |
-          python3 -I scripts/thumbnail_oracle.py --coreav target/fallback/release/coreav \
-            --decode-oracle target/fallback/release/decode-oracle \
-            --fixtures "$RUNNER_TEMP/coreav-fixtures" --report "$RUNNER_TEMP/coreav-thumbnail-oracle.json"
-          python3 -I scripts/thumbnail_oracle.py --coreav target/fallback/release/coreav \
-            --decode-oracle target/fallback/release/decode-oracle --backend dav1d \
-            --fixtures "$RUNNER_TEMP/coreav-fixtures" --report "$RUNNER_TEMP/coreav-thumbnail-oracle-dav1d.json"
-          python3 -I scripts/thumbnail_oracle.py --coreav target/fallback/release/coreav \
-            --decode-oracle target/fallback/release/decode-oracle --backend libvpx \
-            --fixtures "$RUNNER_TEMP/coreav-fixtures" --report "$RUNNER_TEMP/coreav-thumbnail-oracle-libvpx.json"
-      # docs/design/thumbnails.md, "Frames nothing depends on": --exact gives
-      # the same image whether disposable packets are skipped or not.
-      - name: Exact thumbnails with skipped packets against decoding every packet
-        env:
-          PYTHONDONTWRITEBYTECODE: '1'
-        run: |
-          python3 -I scripts/exact_skip_check.py --decode-oracle target/fallback/release/decode-oracle \
-            --times 4 --matroska --fixtures "$RUNNER_TEMP/coreav-fixtures"
-      # docs/design/seek.md: a thumbnail planned from a window of the packets
-      # decodes what one planned from every packet decodes (bar 1), and
-      # packets_from(i) lists what packets() lists after i packets (bar 2).
-      - name: Thumbnails planned from a window against planned from every packet
-        env:
-          PYTHONDONTWRITEBYTECODE: '1'
-          COREAV_FIXTURES: ${{ runner.temp }}/coreav-fixtures
-        run: |
-          python3 -I scripts/seek_check.py --decode-oracle target/fallback/release/decode-oracle \
-            --times 64 --fixtures "$RUNNER_TEMP/coreav-fixtures"
-          cargo test --locked --release -p coreav-isobmff --test seek
       - name: Generate the hostile-input suite
         env:
           PYTHONDONTWRITEBYTECODE: '1'
         run: python3 -I tools/hostile/generate.py "$RUNNER_TEMP/coreav-hostile" "$RUNNER_TEMP/coreav-fixtures" ffmpeg
-      - name: The hostile-input suite through coreav thumbnail
-        env:
-          PYTHONDONTWRITEBYTECODE: '1'
-        run: |
-          python3 -I scripts/cli_hostile_check.py --coreav target/fallback/release/coreav \
-            --suite "$RUNNER_TEMP/coreav-hostile" --thumbnail --mutate "$RUNNER_TEMP/coreav-fixtures"
       # docs/design/transcode.md, bar B6: every hostile file, and flipped-byte
       # copies of the fixtures, through `coreav transcode` with the x264
       # program: an output or an error object, nothing left behind.
@@ -2462,7 +2524,7 @@ jobs:
     # (docs/design/ci-checks.md). It waits for every job of the workflow,
     # and its summary names each job's result. It has no concurrency group:
     # it has to report on a cancelled run too.
-    needs: [ci-changes, check, check-macos, check-windows, msrv, fuzz, isobmff-fixtures, isobmff-command-compat, isobmff-writers, isobmff-decode, mkv-fixtures, ts-fixtures, conformance, vector-width, modes-identity, training-identity, kernels-arm64, bench-guard, main-cache, svt-av1]
+    needs: [ci-changes, check, check-macos, check-windows, msrv, fuzz, isobmff-fixtures, isobmff-command-compat, isobmff-writers, isobmff-decode, isobmff-transcode, mkv-fixtures, ts-fixtures, conformance, vector-width, modes-identity, training-identity, kernels-arm64, bench-guard, main-cache, svt-av1]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
