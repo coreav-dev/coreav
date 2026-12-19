@@ -55,7 +55,7 @@ These are this branch's job tiers on the normal, non-reused path. A proved queue
 | Jobs | Measured execution | Tier |
 |---|---|---|
 | `ci-changes` | 0.32 / 0.42 | PR and merge group, with fresh shared fixtures on full runs |
-| `check` | 14.85 / 16.82 | PR and merge group, unchanged configurations |
+| `check`, `check-tests` | 14.85 / 16.82 as one job before the split | PR and merge group, unchanged configurations; `check-tests` runs the workspace, feature and release tests |
 | `check-macos`, `check-windows` | 11.13 / 13.08; 10.57 / 11.37 | PR and merge group with the existing platform-path filters |
 | `msrv` | 0.92 / 1.00 | PR and merge group |
 | `fuzz`, two shards | 6.20–8.33 medians | PR compilation and existing short affected-target runs; no queue campaign |
