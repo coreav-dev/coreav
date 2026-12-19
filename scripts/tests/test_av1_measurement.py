@@ -188,15 +188,16 @@ class BuildIsolation(unittest.TestCase):
             environment = {key: value for key, value in os.environ.items()
                            if not key.startswith('CARGO_FEATURE_')}
             environment['CARGO_FEATURE_MEASUREMENT'] = '1'
-            for profile in ('release', 'dist', 'debug', 'edge', 'unknown'):
-                environment['OUT_DIR'] = str(root / profile / 'build/backend-hash/out')
-                result = subprocess.run([str(executable)], env=environment,
-                                        capture_output=True, text=True, timeout=10)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn('release and dist are forbidden', result.stdout)
-            environment['OUT_DIR'] = str(root / 'av1-measurement/build/backend-hash/out')
-            subprocess.run([str(executable)], env=environment, check=True,
-                           capture_output=True, timeout=10)
+            for layout in ('build/backend-hash/out', 'build/backend/hash/out'):
+                for profile in ('release', 'dist', 'debug', 'edge', 'unknown'):
+                    environment['OUT_DIR'] = str(root / profile / layout)
+                    result = subprocess.run([str(executable)], env=environment,
+                                            capture_output=True, text=True, timeout=10)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('release and dist are forbidden', result.stdout)
+                environment['OUT_DIR'] = str(root / 'av1-measurement' / layout)
+                subprocess.run([str(executable)], env=environment, check=True,
+                               capture_output=True, timeout=10)
             del environment['CARGO_FEATURE_MEASUREMENT']
             environment['OUT_DIR'] = str(root / 'release/build/backend-hash/out')
             subprocess.run([str(executable)], env=environment, check=True,

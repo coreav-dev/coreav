@@ -14,16 +14,14 @@ use serde_json::{Value, json};
 /// Whether this process can run the file at `path`: on Unix `access` with
 /// `X_OK`, so that a file with an execute bit only for others is not one.
 pub fn executable(path: &Path) -> bool {
-    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
-        return false;
-    }
+    let is_file = std::fs::metadata(path).is_ok_and(|m| m.is_file());
     #[cfg(unix)]
     {
-        rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
+        is_file && rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
     }
     #[cfg(not(unix))]
     {
-        true
+        is_file
     }
 }
 

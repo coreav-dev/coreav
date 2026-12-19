@@ -2387,13 +2387,13 @@ mod tests {
                 resolved.temporal,
                 false,
             )?;
-            for component in 0..3 {
+            for (component, plane) in walker.frame.planes.iter().enumerate().take(3) {
                 let divisor = if component == 0 { 1 } else { 2 };
                 let width = 64 / divisor;
                 let expected = 2 * (42 + component as u16) - (1 << (bits - 8));
                 for y in 0..pu.height / divisor {
                     for x in 0..pu.width / divisor {
-                        assert_eq!(walker.frame.planes[component][y * width + x], expected);
+                        assert_eq!(plane[y * width + x], expected);
                     }
                 }
             }

@@ -229,6 +229,36 @@ impl Quant {
         if coefficients.iter().all(|&c| c == 0) {
             return Ok(());
         }
+        #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+        if let Some(simd) = crate::kernels::arithmetic()
+            && stride >= 4
+        {
+            let Some(block) = samples.get_mut(at..at + 3 * stride + 4) else {
+                simd.inverse(&coefficients).ok_or(Error::Coefficient)?;
+                return Err(Error::Internal);
+            };
+            let mut rows = [0; 4];
+            for (j, row) in rows.iter_mut().enumerate() {
+                let start = j * stride;
+                *row = u32::from_ne_bytes(
+                    *block
+                        .get(start..)
+                        .and_then(<[u8]>::first_chunk::<4>)
+                        .ok_or(Error::Internal)?,
+                );
+            }
+            let rows = simd
+                .inverse_add(&coefficients, rows)
+                .ok_or(Error::Coefficient)?;
+            for (j, row) in rows.iter().enumerate() {
+                let start = j * stride;
+                block
+                    .get_mut(start..start + 4)
+                    .ok_or(Error::Internal)?
+                    .copy_from_slice(&row.to_ne_bytes());
+            }
+            return Ok(());
+        }
         let residual = inverse(coefficients).ok_or(Error::Coefficient)?;
         let block = samples
             .get_mut(at..at + 3 * stride + 4)
@@ -599,6 +629,236 @@ mod tests {
             }
             assert_eq!(inverse(coefficients), inverse_scalar(coefficients));
         }
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+
+        fn byte(&mut self) -> u8 {
+            match self.below(4) {
+                0 => 0,
+                1 => 255,
+                _ => self.next() as u8,
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    mod inverse_add {
+        use super::*;
+        use crate::simd::Avx2;
+
+        fn avx2() -> Option<Avx2> {
+            let simd = Avx2::detect();
+            assert!(
+                simd.is_some() || std::env::var_os("CI").is_none(),
+                "CI hosts must run the AVX2 inverse-add tests"
+            );
+            simd
+        }
+
+        fn rows(rng: &mut Rng) -> [u32; 4] {
+            std::array::from_fn(|_| u32::from_ne_bytes(std::array::from_fn(|_| rng.byte())))
+        }
+
+        fn expected(coefficients: [i32; 16], rows: [u32; 4]) -> Option<[u32; 4]> {
+            let residual = inverse_scalar(coefficients)?;
+            Some(std::array::from_fn(|j| {
+                let mut row = rows[j].to_ne_bytes();
+                for (i, sample) in row.iter_mut().enumerate() {
+                    let r = (residual[j * 4 + i] + 32) >> 6;
+                    *sample = (i32::from(*sample) + r).clamp(0, 255) as u8;
+                }
+                u32::from_ne_bytes(row)
+            }))
+        }
+
+        fn check(simd: Avx2, coefficients: [i32; 16], rows: [u32; 4], counts: &mut [u64; 2]) {
+            let want = expected(coefficients, rows);
+            assert_eq!(
+                simd.inverse_add(&coefficients, rows),
+                want,
+                "{coefficients:?} {rows:08x?}"
+            );
+            counts[usize::from(want.is_some())] += 1;
+        }
+
+        #[test]
+        fn every_dc_matches_scalar_and_every_64th_dc_with_every_sample_in_every_lane() {
+            let Some(simd) = avx2() else { return };
+            let mut counts = [0; 2];
+            for dc in (-32768 - 64..=32767 + 64).chain([i32::MIN, i32::MAX]) {
+                let mut coefficients = [0; 16];
+                coefficients[0] = dc;
+                let step = if dc % 64 == 0 { 1 } else { 17 };
+                for t in (0..256u32).step_by(step) {
+                    let bytes: [u8; 16] = std::array::from_fn(|k| (t + 17 * k as u32) as u8);
+                    let rows = std::array::from_fn(|j| {
+                        u32::from_ne_bytes(*bytes[j * 4..].first_chunk().unwrap())
+                    });
+                    check(simd, coefficients, rows, &mut counts);
+                }
+            }
+            assert!(counts[0] > 0 && counts[1] > 0);
+        }
+
+        #[test]
+        fn every_i16_at_every_position_matches_scalar() {
+            let Some(simd) = avx2() else { return };
+            let mut rng = Rng(0x51ed270b2f3e9a41);
+            let mut counts = [0; 2];
+            for position in 0..16 {
+                for value in -32768..=32767 {
+                    let mut coefficients = [0; 16];
+                    coefficients[position] = value;
+                    check(simd, coefficients, rows(&mut rng), &mut counts);
+                }
+            }
+            assert!(counts[0] > 0 && counts[1] > 0);
+        }
+
+        #[test]
+        fn scaled_directions_match_scalar_at_the_validity_boundary() {
+            let Some(simd) = avx2() else { return };
+            let mut rng = Rng(0x2545f4914f6cdd1d);
+            let mut counts = [0; 2];
+            for _ in 0..20_000 {
+                let direction: [i32; 16] = std::array::from_fn(|_| match rng.below(3) {
+                    0 => 0,
+                    _ => rng.below(65) as i32 - 32,
+                });
+                if direction.iter().all(|&d| d == 0) {
+                    continue;
+                }
+                let at = |k: i32| direction.map(|d| d.saturating_mul(k));
+                let (mut lo, mut hi) = (0i32, 70_000i32);
+                while hi - lo > 1 {
+                    let mid = (lo + hi) / 2;
+                    if inverse_scalar(at(mid)).is_some() {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                for k in [lo - 1, lo, hi, hi + 1, -lo, -hi] {
+                    for rows in [[0; 4], [u32::MAX; 4], rows(&mut rng)] {
+                        check(simd, at(k), rows, &mut counts);
+                    }
+                }
+            }
+            assert!(counts[0] > 0 && counts[1] > 0);
+        }
+
+        #[test]
+        fn extreme_and_arbitrary_coefficients_match_scalar() {
+            let Some(simd) = avx2() else { return };
+            let mut rng = Rng(0x9e3779b97f4a7c15);
+            let alphabet = [
+                -32769, -32768, -32767, -16384, -1, 0, 1, 16383, 32735, 32736, 32767, 32768,
+            ];
+            let mut counts = [0; 2];
+            for i in 0..200_000u32 {
+                let coefficients: [i32; 16] = std::array::from_fn(|_| match i % 4 {
+                    0 => rng.next() as i32,
+                    1 => alphabet[rng.below(alphabet.len() as u64) as usize],
+                    2 if rng.below(4) == 0 => alphabet[rng.below(alphabet.len() as u64) as usize],
+                    2 => 0,
+                    _ => rng.below(2049) as i32 - 1024,
+                });
+                check(simd, coefficients, rows(&mut rng), &mut counts);
+            }
+            assert!(counts[0] > 0 && counts[1] > 0);
+        }
+    }
+
+    fn scalar_reconstruct(
+        quant: &Quant,
+        levels: &[i32; 16],
+        dc: Option<i32>,
+        samples: &mut [u8],
+        at: usize,
+        stride: usize,
+    ) -> Result<()> {
+        let mut coefficients = [0; 16];
+        if levels.iter().any(|&level| level != 0) {
+            coefficients = quant.scaled_scalar(levels);
+            if !inverse_input_valid(&coefficients) {
+                return Err(Error::Coefficient);
+            }
+        }
+        if let (Some(dc), Some(first)) = (dc, coefficients.first_mut()) {
+            *first = dc;
+        }
+        if coefficients.iter().all(|&c| c == 0) {
+            return Ok(());
+        }
+        let residual = inverse_scalar(coefficients).ok_or(Error::Coefficient)?;
+        let block = samples
+            .get_mut(at..at + 3 * stride + 4)
+            .ok_or(Error::Internal)?;
+        for (row, values) in block.chunks_mut(stride).zip(residual.chunks_exact(4)) {
+            for (sample, &r) in row.iter_mut().zip(values) {
+                *sample = (i32::from(*sample) + ((r + 32) >> 6)).clamp(0, 255) as u8;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reconstruction_matches_scalar_over_strides_offsets_and_short_borrows() {
+        #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+        assert!(
+            crate::kernels::arithmetic().is_some() || std::env::var_os("CI").is_none(),
+            "CI hosts must run the AVX2 reconstruction path"
+        );
+        let mut rng = Rng(0xd1b54a32d192ed03);
+        let mut outcomes = [0u64; 3];
+        for i in 0..100_000u32 {
+            let qp = rng.below(52) as u8;
+            let quant = Quant::of(qp).unwrap();
+            let span = [1u64, 3, 16, 128, 2048][rng.below(5) as usize];
+            let levels: [i32; 16] = std::array::from_fn(|_| match rng.below(3) {
+                0 => 0,
+                _ => rng.below(2 * span + 1) as i32 - span as i32,
+            });
+            let dc = match rng.below(4) {
+                0 => None,
+                1 => Some(
+                    [-32769, -32768, -33, -32, 31, 32, 32735, 32736, 32767, 32768]
+                        [rng.below(10) as usize],
+                ),
+                _ => Some(rng.below(65536) as i32 - 32768),
+            };
+            let stride = [1usize, 2, 3, 4, 5, 7, 8, 16, 17, 64][rng.below(10) as usize];
+            let at = rng.below(40) as usize;
+            let need = at + 3 * stride + 4;
+            let len = [need - 1, need, need + 1, need + 7][rng.below(4) as usize];
+            let buffer: Vec<u8> = (0..len).map(|_| rng.byte()).collect();
+            let mut got = buffer.clone();
+            let mut want = buffer;
+            let g = quant.reconstruct(&levels, dc, &mut got, at, stride);
+            let w = scalar_reconstruct(quant, &levels, dc, &mut want, at, stride);
+            let case = format!("{i} qp {qp} {levels:?} {dc:?} stride {stride} at {at} len {len}");
+            assert_eq!(g, w, "{case}");
+            assert_eq!(got, want, "{case}");
+            outcomes[match g {
+                Ok(()) => 0,
+                Err(Error::Coefficient) => 1,
+                Err(_) => 2,
+            }] += 1;
+        }
+        assert!(outcomes.iter().all(|&n| n > 0));
     }
 
     const BASIS: [[i64; 4]; 4] = [[1, 1, 1, 1], [2, 1, -1, -2], [1, -1, -1, 1], [1, -2, 2, -1]];
