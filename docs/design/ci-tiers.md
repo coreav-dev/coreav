@@ -62,7 +62,7 @@ These are this branch's job tiers on the normal, non-reused path. A proved queue
 | `isobmff-fixtures` | 18.60 / 19.50 before split | PR and merge group, base fixture checks |
 | `isobmff-command-compat` | modelled near 11–12, not measured | Required PR and merge group, unchanged moved checks |
 | `isobmff-writers` | 10.35 / 11.30 | PR and merge group |
-| `isobmff-decode` | 13.38 / 15.21 | PR and merge group, including complete AAC-enabled transcode fixture targets |
+| `isobmff-decode`, `isobmff-transcode` | 13.38 / 15.21 as one job before the split | PR and merge group; `isobmff-transcode` includes the complete AAC-enabled transcode fixture targets |
 | `mkv-fixtures`, `ts-fixtures` | 8.18 / 8.69; 7.55 / 8.09 | PR and merge group |
 | `conformance` | 3.87 / 4.10 on PRs; merge-group legs reached 37.93 | PR and merge-group smoke; full H.264 moves after merge, daily and dispatch |
 | `vector-width`, `modes-identity`, `kernels-arm64` | 0.83–1.03 medians | PR and merge group, including all current Clippy invocations |

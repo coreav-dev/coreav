@@ -126,7 +126,7 @@ class MainPlan(unittest.TestCase):
                 ])
 
     def test_aac_source_build_runs_the_whole_transcode_target(self):
-        steps = self.workflows['ci']['jobs']['isobmff-decode']['steps']
+        steps = self.workflows['ci']['jobs']['isobmff-transcode']['steps']
         step, = [s for s in steps if s.get('name') == 'coreav transcode on the fixtures, with both encoders']
         commands = [shlex.split(line) for line in step['run'].replace('\\\n', '').splitlines()
                     if line.lstrip().startswith('cargo test')]
@@ -136,6 +136,17 @@ class MainPlan(unittest.TestCase):
             '--features', 'ffmpeg-fallback,dav1d,libvpx,libopus,aac', '--test', 'transcode',
             '--target-dir', 'target/fallback',
         ], 'Run the complete transcode target with AAC enabled; remove test-name filters')
+
+    def test_decode_scripts_run_the_decode_build_before_identity_audio_replaces_it(self):
+        steps = self.workflows['ci']['jobs']['isobmff-decode']['steps']
+        names = [s.get('name') for s in steps]
+        identity = names.index('Identity audio options run without whole-command fallback')
+        build = names.index('Build coreav with the FFmpeg fallback, dav1d and libvpx, and the decode oracle')
+        users = [i for i, s in enumerate(steps) if 'target/fallback/release/coreav' in s.get('run', '')]
+        self.assertTrue(users)
+        self.assertTrue(all(build < i < identity for i in users),
+                        'Run the identity-audio step after every step that runs target/fallback/release/coreav: '
+                        'its native-h264 build without the FFmpeg fallback replaces that binary')
 
     def test_required_linux_mp3_comparison_rejects_zero_tests_and_failed_commands(self):
         steps = self.workflows['ci']['jobs']['check']['steps']
@@ -463,7 +474,7 @@ class MainPlan(unittest.TestCase):
             self.assertIn('linux-x86_64', plan['python'])
             self.assertIn('package', plan['npm'])
             self.assertNotIn('main-cache', plan['ci'])
-        self.assertEqual(sum(sum(jobs.values()) for jobs in main.values()), 39)
+        self.assertEqual(sum(sum(jobs.values()) for jobs in main.values()), 40)
         self.assertEqual(group['ci-full'], {})
         self.assertNotIn('conformance-arm64', group['ci'])
 
@@ -474,7 +485,7 @@ class MainPlan(unittest.TestCase):
     def test_representative_non_h264_main_retains_independent_full_work(self):
         counts = [sum(sum(jobs.values()) for jobs in self.plan('push', reused, h264=False).values())
                   for reused in (False, True)]
-        self.assertEqual(counts, [34, 18])
+        self.assertEqual(counts, [35, 18])
 
     def test_concurrency_never_cancels_or_joins_merge_groups(self):
         for name, workflow in self.workflows.items():

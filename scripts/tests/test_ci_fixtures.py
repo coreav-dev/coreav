@@ -76,7 +76,8 @@ class SharedFixtures(unittest.TestCase):
     def test_consumers_start_beside_the_other_checks(self):
         jobs = self.workflow['jobs']
         self.assertNotIn('isobmff-fixture-set', jobs)
-        for name in ('isobmff-fixtures', 'isobmff-command-compat', 'isobmff-writers', 'isobmff-decode'):
+        for name in ('isobmff-fixtures', 'isobmff-command-compat', 'isobmff-writers', 'isobmff-decode',
+                     'isobmff-transcode'):
             with self.subTest(job=name):
                 self.assertEqual(jobs[name]['needs'], 'ci-changes')
                 downloads = [s for s in jobs[name]['steps']

@@ -374,7 +374,8 @@ The sole historical-extraction exception is `training-identity`: `docs/measureme
 - `isobmff-command-compat`: command coverage, frame listing, and informational R1, with unchanged comparators, baselines, build variants, and verdict handling. It is covered by `ci-report` and retains `isobmff-command-results`.
 - `ci-changes` publishes `isobmff-fixture-set` before the fan-out. The local `ci-fixtures` action generates once on every non-reused run, even on a cache hit. Reused main maintenance retains cache restoration. Consumers download the same run-bound artifact and never independently regenerate it. Generation is not byte for byte reproducible, so the artifact binds the bytes rather than separate cache lookups. The gate has a 15-minute limit. `ci-full.yml` has its own fresh producer, `full-fixtures`, which also publishes the composed-audio set.
 - `isobmff-writers`: clip, remux, video replacement, split, sanitize, HLS, join and the 0.1.0 `ffmpeg` commands. Their reports are the `writer-output` artifact.
-- `isobmff-decode`: the build with the FFmpeg fallback, dav1d and libvpx, then decoding, thumbnails and `coreav transcode` against the pinned FFmpeg, and the hostile suite through `coreav thumbnail` and `coreav transcode`.
+- `isobmff-decode`: the build with the FFmpeg fallback, dav1d and libvpx, then decoding, thumbnails and the identity audio options against the pinned FFmpeg, and the hostile suite through `coreav thumbnail`.
+- `isobmff-transcode`: the same setup and build, then `coreav transcode`, the Annex B reader, the MP3 and AAC worker protocols and the audio source diagnostic against the pinned FFmpeg, and the hostile suite through `coreav transcode`. It runs beside `isobmff-decode` so that neither sets the pull request's wait alone; `ci-report` waits for both.
 - In `ci-full.yml`, `transcode-compat-shard`, three legs, and `transcode-compat`: the explicitly selected `composed-opus-aac-v2` registration, with unchanged shard and merger predicates. The legacy B9 reader and frozen records keep their original exact semantics.
 
 The CLI transcode test helpers bound each `coreav transcode` call to 90 seconds, each stand-in script writer to 30 seconds, and the hostile-encoder test's single-picture FFmpeg generation to 60 seconds. Input writes and both output reads run concurrently. On a stall, Linux records process and thread states, wait channels, file descriptors and owners of the tracked pipe inodes, including reparented owners, before cleanup. Family threads also report syscall numbers and timer slack. On Linux x86-64, timed futex waits in the root executable and its workers include a 16-byte timespec sample and the matching clock when the syscall agrees before and after the read, so an expired wait can be distinguished from a future deadline. Arguments, environment values, general memory dumps and core dumps are not collected. One owned collector has a two-second caller budget and is never joined; the existing process/file/thread caps and 32 KiB text cap remain. `COREAV_TEST_DIAGNOSTICS` selects the test-only artifact directory; timeout paths write a snapshot on a best-effort basis, and a write failure does not replace the timeout. The transcode fixture step uploads that directory on failure. Other platforms keep the child and pending-I/O report without the Linux snapshot. These are diagnostic limits, not a fix for the original unexplained stall, and no production deadline or CI job timeout changes.
@@ -478,10 +479,10 @@ least recently used entries. `Swatinem/rust-cache` saves on main only
 key is one entry per job id, toolchain and `Cargo.lock`.
 
 - **The other ISO base media jobs restore it too** (`isobmff-writers`,
-  `isobmff-decode`, `transcode-compat-shard`). `isobmff-decode` and `transcode-compat-shard` use the build
+  `isobmff-decode`, `isobmff-transcode`, `transcode-compat-shard`). `isobmff-decode`, `isobmff-transcode` and `transcode-compat-shard` use the build
   with the FFmpeg fallback, dav1d and libvpx (`target/fallback`), which
   `isobmff-fixtures` runs on main only, after its checks, so that its entry
-  keeps holding it: one entry for the four jobs instead of a new one for
+  keeps holding it: one entry for the five jobs instead of a new one for
   `target/fallback`, with the repository already at its 10 GB.
 - **`ci-changes` keeps the shared fixtures between runs**, saved on main
   only, under a key of everything that generates them:

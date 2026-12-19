@@ -738,7 +738,7 @@ streams, the Opus stream's `initial_padding` the summary's pre-skip, its
 `start_pts` 0 and `duration_ts` the presented samples, a clean decode;
 six channels refused first, Opus selected before FLAC, and AAC selected
 before FLAC only with `aac` (`ci.yml`, job
-`isobmff-decode`).
+`isobmff-transcode`).
 `tests/strict_safe.rs` checks that
 `--audio opus` runs no `ffmpeg` program in strict-safe mode.
 
@@ -907,7 +907,7 @@ validated, two streams, the AAC stream LC at the source's rate,
 `start_pts` 0 and `duration_ts` the presented samples, a clean decode;
 six channels, 96 kHz, no `ffmpeg` and an `ffmpeg` without
 `aac` refused first. Opus is selected before FLAC, and AAC input needs
-the `aac` feature (`ci.yml`, job `isobmff-decode`).
+the `aac` feature (`ci.yml`, job `isobmff-transcode`).
 `tests/strict_safe.rs` checks that `--audio aac` is refused before the
 input is read.
 
