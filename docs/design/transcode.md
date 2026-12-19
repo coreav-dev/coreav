@@ -84,7 +84,8 @@ Out, each needing its own roadmap item:
   allows them as backends; each is an item of its own.
 - Smart rendering, the copy-when-possible router, ladders, other
   filters, MKV output, MPEG-TS input,
-  trimming (`-ss`, `-t`), two-pass rate control.
+  trimming (`-ss`, `-to`, input `-t`; output `-t` and `-frames:v` are in
+  "Output limits"), two-pass rate control.
 
 ## Explicit AV1 output
 
@@ -1194,6 +1195,25 @@ audio encoder option retain their earlier admission, including overridden or
 unmatched choices. This does not add bitrate metadata overrides for copied
 audio; those declarations can differ from the pinned FFmpeg. Other encoder
 options retain their existing gates.
+
+### Output limits
+
+An output `-frames:v N` (or `-vframes N`) or an output `-t D` ends an MP4
+encode early, where the pinned FFmpeg ends it:
+
+- `-frames:v N` keeps the first N presented video frames. FFmpeg then
+  closes the output, so encoded AAC ends with the last whole 1024-sample
+  encoder frame that ends by the end of the last kept video frame.
+- `-t D` keeps the video frames that start before D seconds, and the
+  first D seconds of audio, rounded to the nearest sample.
+
+A limit at or past the source's end changes nothing. The source must be
+MP4 whose first presented video frame starts where its presentation
+starts, and whose audio, when selected, is encoded as AAC from a
+presentation that starts at zero with no empty edits. Both limits together,
+copied or libopus audio, `-fps_mode passthrough`, a limit that keeps
+nothing, and output limits with an output `-ss`, `-to` or any input-side
+trim still refuse (exit status 4) and reach fallback.
 
 On audio encode routes, output `-ar` and `-ac` may explicitly repeat the
 selected source audio's sample rate and channel count. Validation uses the

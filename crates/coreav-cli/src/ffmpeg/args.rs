@@ -1326,7 +1326,17 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
             "it is not supported on this output",
         ));
     }
-    if !command.muxer.frames() && command.frames != FrameOptions::default() {
+    let encoded_limit = command.muxer == Muxer::Mp4
+        && !command
+            .codecs
+            .iter()
+            .any(|(_, codec)| *codec == Codec::Copy)
+        && command.frames
+            == (FrameOptions {
+                limit: command.frames.limit,
+                ..FrameOptions::default()
+            });
+    if !command.muxer.frames() && command.frames != FrameOptions::default() && !encoded_limit {
         return Err(Refusal::not_native(
             "image and raw-video options on another output",
         ));

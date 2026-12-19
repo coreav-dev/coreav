@@ -317,6 +317,11 @@ pub fn request(
         opus,
         aac,
         aac_mp4_tail: true,
+        limit: match (command.frames.limit, command.duration) {
+            (Some(frames), _) => Some(coreav_transcode::OutputLimit::Frames(frames)),
+            (None, Some(seconds)) => Some(coreav_transcode::OutputLimit::Duration(seconds)),
+            (None, None) => None,
+        },
         copied_audio_bit_rate: audio_encoder.is_none().then(|| {
             audio_bitrate
                 .as_deref()

@@ -778,6 +778,14 @@ pub fn plan(
         .filter_map(|i| streams.get(*i).map(|s| (*i, s)))
         .collect();
     let decided = codecs(command, &output);
+    if command.frames.limit.is_some()
+        && !command.muxer.frames()
+        && (!decided.contains(&Some(Codec::Libx264)) || decided.contains(&Some(Codec::Ffv1)))
+    {
+        return Err(Refusal::not_native(
+            "image and raw-video options on another output",
+        ));
+    }
     if command.muxer == Muxer::Mpegts {
         return ts::plan(command, &output, &decided, container, list.is_some(), trims);
     }
@@ -819,7 +827,15 @@ pub fn plan(
         return Err(Refusal::not_native("encoding the files of a concat list"));
     }
     if !encoded.is_empty() {
-        return transcode_job(command, report, &output, &encoded, &audio_encoded, trims);
+        return transcode_job(
+            command,
+            report,
+            container,
+            &output,
+            &encoded,
+            &audio_encoded,
+            trims,
+        );
     }
     if !audio_encoded.is_empty() {
         return audio::plan(command, report, &output, &audio_encoded, trims);
@@ -1083,6 +1099,7 @@ fn left_out_covers(report: &Report, selected: &[usize]) -> Vec<u64> {
 fn transcode_job(
     command: &Command,
     report: &Report,
+    container: Container,
     output: &[(usize, &Stream)],
     encoded: &[usize],
     audio: &[(usize, args::AudioEncoder)],
@@ -1146,7 +1163,17 @@ fn transcode_job(
             "H.264 video in WebM (WebM permits VP8, VP9 or AV1)",
         ));
     }
-    if trims {
+    let output_duration = command.duration.is_some()
+        && [
+            command.input_seek,
+            command.input_duration,
+            command.input_until,
+            command.seek,
+            command.until,
+        ]
+        .iter()
+        .all(Option::is_none);
+    if trims && !output_duration {
         return Err(Refusal::not_native("seeking or trimming while encoding"));
     }
     if !report.chapters.is_empty() || report.streams.iter().any(|s| tag(s, "timecode").is_some()) {
@@ -1210,6 +1237,9 @@ fn transcode_job(
             }));
         }
     };
+    if command.frames.limit.is_some() || command.duration.is_some() {
+        limit_admission(command, container, &others, audio_encoder)?;
+    }
     let selected: Vec<usize> = output.iter().map(|(i, _)| *i).collect();
     Ok(Job::Transcode(TranscodeJob {
         video: *video,
@@ -1220,6 +1250,35 @@ fn transcode_job(
             .any(|(i, s)| i == video && int(s, "has_b_frames") > 0),
         left_out_covers: left_out_covers(report, &selected),
     }))
+}
+
+/// The refusals of an encode that `-frames:v` or `-t` ends early where it
+/// would not end as `ffmpeg` ends it: outside MP4 output from an ISO
+/// source, beside copied or libopus audio, with both limits, with
+/// `-fps_mode passthrough`, or with a limit that keeps nothing.
+fn limit_admission(
+    command: &Command,
+    container: Container,
+    others: &[(usize, &Stream)],
+    audio_encoder: Option<args::AudioEncoder>,
+) -> Result<(), Refusal> {
+    let refuse = |why: &'static str| Err(Refusal::not_native(why));
+    if command.frames.limit.is_some() && command.duration.is_some() {
+        return refuse("-frames:v beside -t while encoding");
+    }
+    if command.muxer != Muxer::Mp4 || container != Container::Isobmff {
+        return refuse("a frame or time limit on an encode other than MP4 from an MP4 source");
+    }
+    if command.encoding.passthrough {
+        return refuse("a frame or time limit with -fps_mode passthrough");
+    }
+    if command.frames.limit == Some(0) || command.duration.is_some_and(|d| d.num <= 0) {
+        return refuse("a frame or time limit that keeps nothing");
+    }
+    match (audio_encoder, others) {
+        (None, []) | (Some(args::AudioEncoder::Aac), [_]) => Ok(()),
+        _ => refuse("a frame or time limit beside audio other than one aac encode"),
+    }
 }
 
 /// The refusals of an audio stream to encode with `encoder` where the

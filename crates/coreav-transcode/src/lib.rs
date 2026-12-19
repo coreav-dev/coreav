@@ -46,7 +46,8 @@ pub use aac::AacAudio;
 pub use audio::{AudioSummary, OpusAudio};
 pub use coreav_frame::PixelFormat;
 pub use pipeline::{
-    AudioMode, Error, Remuxed, SourceKind, Summary, TranscodeOptions, VideoSummary, transcode,
+    AudioMode, Error, OutputLimit, Remuxed, SourceKind, Summary, TranscodeOptions, VideoSummary,
+    transcode,
 };
 pub use scale::{Scale, Side, parse_scale};
 
