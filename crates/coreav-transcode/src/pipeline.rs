@@ -1657,13 +1657,22 @@ impl Run<'_> {
             &self.sent_pts,
             &order,
             u64::from(last_duration),
-            match self.program {
+            self.keep.and(match self.program {
                 H264Program::External(_) => config.max_num_reorder_frames,
                 #[cfg(feature = "h264-native")]
                 H264Program::Native(_) => None,
-            },
+            }),
         )
         .map_err(|e| encode_error(e.to_string()))?;
+        if self.keep.is_some()
+            && times
+                .iter()
+                .any(|t| u32::try_from(t.composition_offset).is_err())
+        {
+            return Err(unsupported(
+                "an output limit whose decode times need composition offsets above 32 bits",
+            ));
+        }
         let samples = encoded
             .pictures
             .iter()

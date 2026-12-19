@@ -532,10 +532,11 @@ the source's presentation time `T[r(k)]`, in the source track's time
 scale. Decode times are the sorted presentation times shifted back by the
 largest reorder lead, `D[k] = T[k] − δ` with
 `δ = max(T[k] − T[r(k)])`, so decode times increase and never pass
-presentation times (`ctts` offsets are non-negative). With the x264 or
-FFmpeg encoder, whose stream declares `max_num_reorder_frames` R, `δ` is at
-least `T[R] − T[0]` once there are more than R frames: FFmpeg times
-libx264's output that way even when a short stream reorders less. The edit list maps
+presentation times (`ctts` offsets are non-negative). In an encode with an
+output limit ("Output limits") by the x264 or FFmpeg encoder, whose stream
+declares `max_num_reorder_frames` R, `δ` is at least `T[R] − T[0]` once
+there are more than R frames: FFmpeg times libx264's output that way even
+when a short stream reorders less. The edit list maps
 the first presented time to where the source track's presentation started,
 so the video keeps its place against the copied audio. The last sample's
 duration is the source frame's: the packet duration of the last frame

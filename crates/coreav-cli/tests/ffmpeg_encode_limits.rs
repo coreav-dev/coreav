@@ -42,7 +42,8 @@ fn ffmpeg(args: &[&str], dir: &Path) {
 /// points: 10 and 30 frames a second beside 48 and 44.1 kHz AAC, audio
 /// longer than the video, audio that ends just before, at and just after
 /// the third frame's end, 60 frames a second, and a copy whose first
-/// presented video frame starts before its presentation.
+/// presented video frame starts before its presentation, and one frame a
+/// second on a clock whose two-frame reorder delay passes 32 bits.
 fn fixture(name: &str) -> Fixture {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("encode-limits-{name}-{}", std::process::id()));
@@ -82,6 +83,22 @@ fn fixture(name: &str) -> Fixture {
     }
     ffmpeg(
         &["-ss", "0.55", "-i", "ten.mp4", "-c", "copy", "shifted.mp4"],
+        &dir,
+    );
+    ffmpeg(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=64x48:rate=1:duration=3",
+            "-c:v",
+            "libx264",
+            "-bf",
+            "0",
+            "-video_track_timescale",
+            "1500000000",
+            "slow.mp4",
+        ],
         &dir,
     );
     Fixture(dir)
@@ -300,6 +317,7 @@ fn unmatched_limits_refuse_without_touching_the_destination() {
         ("shifted.mp4", &["-frames:v", "1"]),
         ("shifted.mp4", &["-t", "0.7"]),
         ("sixty.mp4", &["-frames:v", "1"]),
+        ("slow.mp4", &["-an", "-frames:v", "3"]),
     ];
     for (source, options) in cases {
         let output = dir.join("kept.mp4");
@@ -320,4 +338,12 @@ fn unmatched_limits_refuse_without_touching_the_destination() {
             "{source} {options:?}"
         );
     }
+}
+
+#[test]
+fn unlimited_encodes_keep_their_decode_times() {
+    let fixture = fixture("unlimited");
+    let dir = &fixture.0;
+    let result = native(dir, "slow.mp4", &["-an"], "out.mp4");
+    assert!(result.status.success(), "{result:?}");
 }
