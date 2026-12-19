@@ -97,7 +97,7 @@ Callgrind shows the reference `filter_edge` gone and the AVX2 luma and chroma ed
 
 Three changes were measured together as one bundle, because none cleared the per-change threshold alone:
 
-- Reconstruction adds the inverse 4x4 transform to the prediction in one AVX2 kernel. It shares the inverse kernel's admission check and range validation, receives four four-byte prediction rows by value and returns the four reconstructed rows, so the caller keeps every bounds check. Saturating 16-bit addition and unsigned packing give the scalar clamp to 0–255. Output is byte-identical.
+- Reconstruction adds the inverse 4x4 transform to the prediction in one AVX2 kernel. It shares the inverse kernel's admission check and range validation, receives four four-byte prediction rows by value and returns the four reconstructed rows, so the caller keeps every bounds check. Validated residuals stay within ±512, so the 16-bit sums cannot overflow, and unsigned packing gives the scalar clamp to 0–255. Output is byte-identical.
 - Intra 16x16 and chroma prediction go through the pixel dispatcher, like deblocking. Output is byte-identical.
 - A settled macroblock, where coding the whole block at the skip motion vector costs no less than P_Skip, skips the partition search unless the whole-block SATD exceeds four times the ordinary bound, instead of twice. This changes mode decisions, so it is judged by BD-rate as well as speed.
 
