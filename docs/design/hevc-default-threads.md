@@ -53,5 +53,6 @@ The deadlock argument is unchanged. Jobs start in coded order, every reference e
 | Lever | What it removes | Counted ceiling (automatic/one-worker) |
 |---|---|---|
 | Tile-parallel decoding of tiled pictures, then band-parallel filtering | Serial slice decoding of 2–8 independent tiles and serial filtering | Tiled inputs from 1.00 to about 0.50 (tiles only) or 0.36 (tiles and filtering) |
+| More picture jobs in flight than CPUs while workers wait on reference rows | Reference-row waits (16–18% of each worker's time on most raster-row inputs once the caller no longer reconstructs) and window idle time | Raster-row inputs from about 0.43 to about 0.33; needs a window and memory certificate beyond the CPU count |
 | Packing on workers after a picture's coded fence | The remaining caller packing | Small once packing is bulk; measured after this change |
 | CABAC `asm!` site, `fast/` hot-path module, wider SIMD | One-worker instruction count | Bounded by their one-worker shares; each needs its own ceiling count |
