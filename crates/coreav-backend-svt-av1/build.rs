@@ -28,7 +28,11 @@ fn text(path: &Path) -> Result<&str, String> {
 fn run() -> Result<(), String> {
     if env::var_os("CARGO_FEATURE_MEASUREMENT").is_some() {
         let out = PathBuf::from(env::var_os("OUT_DIR").ok_or("missing Cargo output directory")?);
-        let profile = out.ancestors().nth(3).and_then(Path::file_name);
+        let profile = out
+            .ancestors()
+            .find(|dir| dir.file_name() == Some(std::ffi::OsStr::new("build")))
+            .and_then(Path::parent)
+            .and_then(Path::file_name);
         if profile != Some(std::ffi::OsStr::new("av1-measurement")) {
             return Err(
                 "measurement requires --profile av1-measurement; release and dist are forbidden"
