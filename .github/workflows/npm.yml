@@ -387,9 +387,17 @@ jobs:
         run: sudo apt-get update -q && sudo apt-get install -y --no-install-recommends meson ninja-build nasm musl-tools
       - name: Install the C decoders' build tools
         if: runner.os == 'macOS' && steps.codecs-cache.outputs.cache-hit != 'true'
+        # Homebrew builds formulae from source on Intel macOS, and meson's
+        # Python dependency fails to link there, so meson comes from PyPI.
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
-        run: brew install meson ninja nasm
+          HOMEBREW_NO_INSTALL_UPGRADE: '1'
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/meson"
+          "$RUNNER_TEMP/meson/bin/pip" install --require-hashes -r packages/cli/scripts/meson-requirements.txt
+          echo "$RUNNER_TEMP/meson/bin" >> "$GITHUB_PATH"
+          brew install ninja nasm
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: npm-expected

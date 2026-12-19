@@ -29,6 +29,7 @@ on:
       - packages/cli/scripts/platform-package.js
       - packages/cli/scripts/zig.sh
       - packages/cli/scripts/zig-requirements.txt
+      - packages/cli/scripts/meson-requirements.txt
       - packages/cli/scripts/codecs.sh
       - packages/cli/scripts/release_assets.py
       - packages/cli/scripts/notices_check.py
@@ -153,9 +154,17 @@ jobs:
         run: sudo apt-get update -q && sudo apt-get install -y --no-install-recommends meson ninja-build nasm musl-tools
       - name: Install the C build tools
         if: runner.os == 'macOS'
+        # Homebrew builds formulae from source on Intel macOS, and meson's
+        # Python dependency fails to link there, so meson comes from PyPI.
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
-        run: brew install meson ninja nasm
+          HOMEBREW_NO_INSTALL_UPGRADE: '1'
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/meson"
+          "$RUNNER_TEMP/meson/bin/pip" install --require-hashes -r packages/cli/scripts/meson-requirements.txt
+          echo "$RUNNER_TEMP/meson/bin" >> "$GITHUB_PATH"
+          brew install ninja nasm
       - name: Build the x264 program of the smoke test
         if: runner.os != 'Windows'
         run: scripts/install-x264.sh "$RUNNER_TEMP/x264"
