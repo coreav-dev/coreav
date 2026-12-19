@@ -109,6 +109,7 @@ impl ScalingLists {
             .get(size)
             .and_then(|row| row.get(matrix))
             .ok_or(Error::InvalidData("scaling_list_matrix"))?;
+        let mut raster = [0; 64];
         let mut index = 0;
         for diagonal in 0..2 * source_n - 1 {
             for x in 0..=diagonal.min(source_n - 1) {
@@ -116,17 +117,24 @@ impl ScalingLists {
                 if y >= source_n {
                     continue;
                 }
-                let value = *values
+                *raster
+                    .get_mut(y * source_n + x)
+                    .ok_or(Error::InvalidData("scaling_list_scan"))? = *values
                     .get(index)
                     .ok_or(Error::InvalidData("scaling_list_scan"))?;
                 index += 1;
-                for j in 0..scale {
-                    for k in 0..scale {
-                        *output
-                            .get_mut((y * scale + j) * n + x * scale + k)
-                            .ok_or(Error::InvalidData("scaling_factor_output"))? = value;
-                    }
-                }
+            }
+        }
+        for (source, rows) in raster
+            .chunks_exact(source_n)
+            .zip(output.chunks_exact_mut(n * scale))
+        {
+            let (first, rest) = rows.split_at_mut(n);
+            for (&value, run) in source.iter().zip(first.chunks_exact_mut(scale)) {
+                run.fill(value);
+            }
+            for row in rest.chunks_exact_mut(n) {
+                row.copy_from_slice(first);
             }
         }
         if size > 1 {
