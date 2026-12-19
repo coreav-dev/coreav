@@ -695,13 +695,14 @@ mod tests {
         }
 
         #[test]
-        fn every_dc_matches_scalar_with_every_sample_in_every_lane() {
+        fn every_dc_matches_scalar_and_every_64th_dc_with_every_sample_in_every_lane() {
             let Some(simd) = avx2() else { return };
             let mut counts = [0; 2];
             for dc in (-32768 - 64..=32767 + 64).chain([i32::MIN, i32::MAX]) {
                 let mut coefficients = [0; 16];
                 coefficients[0] = dc;
-                for t in (0..256u32).step_by(17) {
+                let step = if dc % 64 == 0 { 1 } else { 17 };
+                for t in (0..256u32).step_by(step) {
                     let bytes: [u8; 16] = std::array::from_fn(|k| (t + 17 * k as u32) as u8);
                     let rows = std::array::from_fn(|j| {
                         u32::from_ne_bytes(*bytes[j * 4..].first_chunk().unwrap())
