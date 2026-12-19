@@ -809,6 +809,7 @@ impl Frame {
         Ok(location)
     }
 
+    #[cfg(test)]
     pub(super) fn cell_index(&self, x: usize, y: usize) -> Result<usize> {
         if x >= self.info.width as usize || y >= self.info.height as usize {
             return Err(Error::InvalidData("intra_cell_address"));
