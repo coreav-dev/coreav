@@ -183,7 +183,7 @@ mod tests {
         fn filter(&mut self, s: &[f32; 32]) -> Vec<f64> {
             let pi = std::f64::consts::PI;
             self.v.rotate_right(64);
-            for (i, v) in self.v.iter_mut().take(64).enumerate() {
+            for (i, v) in self.v.iter_mut().enumerate().take(64) {
                 *v = (0..32)
                     .map(|k| {
                         ((16 + i) as f64 * (2 * k + 1) as f64 * pi / 64.0).cos() * f64::from(s[k])
