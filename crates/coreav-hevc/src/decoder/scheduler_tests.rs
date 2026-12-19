@@ -164,6 +164,7 @@ fn dependent_raster_job_reads_a_building_predecessor_before_its_first_publicatio
     assert_eq!(hook.completed.load(Ordering::Acquire) & 3, 3);
     assert_eq!(*hook.entered.lock().unwrap() & 2, 2);
     assert_eq!(hook.raster_conversions.load(Ordering::Relaxed), 2);
+    assert_eq!(hook.caller_jobs.load(Ordering::Relaxed), 0);
     let mut failed = stream_kind_reorder(false, 1, 2)?;
     let mut hash = vec![132, 13, 2];
     hash.extend([0; 12]);

@@ -110,6 +110,7 @@ pub(super) struct TestHook {
     overlap: bool,
     completed: std::sync::atomic::AtomicU64,
     raster_conversions: std::sync::atomic::AtomicUsize,
+    caller_jobs: std::sync::atomic::AtomicUsize,
     dependent_rows: bool,
     fault: Option<TestFault>,
 }
@@ -129,6 +130,11 @@ enum AdmissionFault {
     Record,
     Spawn,
     SpawnAfterOne,
+}
+
+#[cfg(test)]
+thread_local! {
+    static PICTURE_WORKER: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -511,6 +517,9 @@ impl Work {
         };
         #[cfg(test)]
         if let Some((index, hook)) = &self.references.hook {
+            if !PICTURE_WORKER.get() {
+                hook.caller_jobs.fetch_add(1, Ordering::Relaxed);
+            }
             hook.complete(*index);
         }
         {
@@ -1326,13 +1335,15 @@ impl Scheduler {
             timestamp: identity.timestamp,
             origin: identity.origin,
         };
-        if background < limits.threads.saturating_sub(1) {
+        if limits.threads > 1 && background < limits.threads {
             let owner = Arc::new(Mutex::new(Some(work)));
             let worker = Arc::clone(&owner);
             let spawn = || {
                 std::thread::Builder::new()
                     .stack_size(STACK_BYTES)
                     .spawn(move || {
+                        #[cfg(test)]
+                        PICTURE_WORKER.set(true);
                         let work = worker
                             .lock()
                             .unwrap_or_else(|error| error.into_inner())

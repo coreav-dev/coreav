@@ -43,8 +43,8 @@ The deadlock argument is unchanged. Jobs start in coded order, every reference e
 ## Verification
 
 - Existing thread-count-independence tests compare samples, output order and semantic counters at 1/2/4/8 workers; generated overlap tests require real concurrent raster jobs.
-- A new scheduler regression requires every job of a multi-worker window to run on a worker thread and none on the caller.
-- A packing test compares bulk output against a per-sample reference for both depths, cropped and uncropped, and requires the depth-limit error.
+- `dependent_raster_job_reads_a_building_predecessor_before_its_first_publication` also requires that no picture job ran on the caller thread.
+- `packed_rows_match_per_sample_little_endian_samples_and_refuse_excess_depth` compares bulk output against per-sample little-endian bytes for both depths, cropped and uncropped, and requires the depth-limit error.
 - Both full conformance runs (automatic and forced-scalar kernels) at the change's head.
 - A same-host reference run of the automatic and one-worker arms against the parent commit on the same twenty-four inputs.
 
