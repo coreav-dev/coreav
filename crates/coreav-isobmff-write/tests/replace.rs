@@ -91,6 +91,7 @@ impl Own {
                 height: self.height,
                 samples: &self.samples,
                 last_duration: self.last_duration,
+                trim_end: false,
                 data: SliceSource::new(&self.data),
             }),
             audio: None,

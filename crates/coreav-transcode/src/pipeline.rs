@@ -118,13 +118,14 @@ pub enum SourceKind {
 /// options end it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputLimit {
-    /// `-frames:v N`: the first N presented video frames. When the video
-    /// stops early, the encoded audio ends with the last whole encoder frame
-    /// that ends by the end of the last video frame, where FFmpeg closes the
-    /// output.
+    /// `-frames:v N`: the first N presented video frames. FFmpeg closes the
+    /// output where the video ends, so the encoded audio ends at its own end
+    /// when that comes by the end of the last video frame, and otherwise
+    /// with the last whole encoder frame that ends by it.
     Frames(u64),
-    /// `-t D`, D seconds above zero: the video frames that start before D,
-    /// and the first D seconds of audio, rounded to the nearest sample.
+    /// `-t D`, D seconds above zero: the video frames that start before D
+    /// rounded to the nearest tick of the video's time base, and the first
+    /// D seconds of audio, rounded to the nearest sample.
     Duration(Rational),
 }
 
@@ -614,7 +615,7 @@ fn execute<S: Source, W: Write>(
             let program = external()?;
             if let Some(limit) = options.limit {
                 let start = video.presentation.map_or(0, |window| window.start);
-                video_end = presented.limit(limit, video.time_base, start)?;
+                video_end = Some(presented.limit(limit, video.time_base, start)?);
             }
             PreparedVideo::H264 {
                 presented,
@@ -834,6 +835,7 @@ fn execute<S: Source, W: Write>(
         height: completed.presentation_size.1,
         samples: &completed.samples,
         last_duration: completed.last_duration,
+        trim_end: options.limit.is_some(),
         data,
     };
     let audio_replacement = match &audio {
@@ -1175,8 +1177,8 @@ impl Presented {
     }
 
     /// Keeps only the frames `limit` keeps, timed from `start`, the
-    /// first time the source presents; the end of the last frame kept in
-    /// seconds when it leaves frames out. The first frame must start at
+    /// first time the source presents; the end of the last frame kept, in
+    /// seconds from `start`. The first frame must start at
     /// `start`: `ffmpeg` drops a first frame that starts before the
     /// presentation, which this encode keeps.
     fn limit(
@@ -1184,7 +1186,7 @@ impl Presented {
         limit: OutputLimit,
         time_base: Rational,
         start: i64,
-    ) -> Result<Option<Rational>, Error> {
+    ) -> Result<Rational, Error> {
         let overflow = || unsupported("an output limit whose times overflow");
         let seconds = |ticks: i128| {
             ticks
@@ -1199,29 +1201,32 @@ impl Presented {
         let keep = match limit {
             OutputLimit::Frames(frames) => usize::try_from(frames).unwrap_or(usize::MAX),
             OutputLimit::Duration(end) => {
-                let mut keep = 0;
-                for time in &self.times {
-                    let at = seconds(i128::from(*time) - i128::from(start)).ok_or_else(overflow)?;
-                    if at.checked_lt(end) != Some(true) {
-                        break;
-                    }
-                    keep += 1;
-                }
-                keep
+                // Frames that start before `end` rounded to the nearest tick,
+                // where the pinned FFmpeg cuts.
+                let ticks = end
+                    .num
+                    .checked_mul(i128::from(time_base.den))
+                    .zip(
+                        u64::try_from(time_base.num)
+                            .ok()
+                            .and_then(|num| end.den.checked_mul(num)),
+                    )
+                    .and_then(|(num, den)| Rational::new(num, den))
+                    .ok_or_else(overflow)?
+                    .round();
+                self.times
+                    .iter()
+                    .take_while(|time| i128::from(**time) - i128::from(start) < ticks)
+                    .count()
             }
         };
-        if keep >= self.times.len() {
-            return Ok(None);
-        }
         self.times.truncate(keep);
         self.sources.truncate(keep);
         let (Some(last), Some(source)) = (self.times.last(), self.sources.last()) else {
             return Err(unsupported("an output limit that keeps no video frame"));
         };
         let duration = self.last_duration(&self.times, Some(*source));
-        seconds(i128::from(*last) - i128::from(start) + i128::from(duration))
-            .map(Some)
-            .ok_or_else(overflow)
+        seconds(i128::from(*last) - i128::from(start) + i128::from(duration)).ok_or_else(overflow)
     }
 }
 
@@ -1648,8 +1653,17 @@ impl Run<'_> {
         let last_duration = self
             .presented
             .last_duration(&self.sent_pts, self.last.map(|(source, _)| source));
-        let times = timing::sample_times(&self.sent_pts, &order, u64::from(last_duration))
-            .map_err(|e| encode_error(e.to_string()))?;
+        let times = timing::sample_times_reordered(
+            &self.sent_pts,
+            &order,
+            u64::from(last_duration),
+            match self.program {
+                H264Program::External(_) => config.max_num_reorder_frames,
+                #[cfg(feature = "h264-native")]
+                H264Program::Native(_) => None,
+            },
+        )
+        .map_err(|e| encode_error(e.to_string()))?;
         let samples = encoded
             .pictures
             .iter()

@@ -77,6 +77,7 @@ impl Fixture {
                 height: 16 << 16,
                 samples: &self.samples,
                 last_duration: self.last_duration,
+                trim_end: false,
                 data: SliceSource::new(&self.data),
             }),
             audio: None,

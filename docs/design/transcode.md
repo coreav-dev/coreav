@@ -532,7 +532,10 @@ the source's presentation time `T[r(k)]`, in the source track's time
 scale. Decode times are the sorted presentation times shifted back by the
 largest reorder lead, `D[k] = T[k] − δ` with
 `δ = max(T[k] − T[r(k)])`, so decode times increase and never pass
-presentation times (`ctts` offsets are non-negative). The edit list maps
+presentation times (`ctts` offsets are non-negative). With the x264 or
+FFmpeg encoder, whose stream declares `max_num_reorder_frames` R, `δ` is at
+least `T[R] − T[0]` once there are more than R frames: FFmpeg times
+libx264's output that way even when a short stream reorders less. The edit list maps
 the first presented time to where the source track's presentation started,
 so the video keeps its place against the copied audio. The last sample's
 duration is the source frame's: the packet duration of the last frame
@@ -1201,13 +1204,17 @@ options retain their existing gates.
 An output `-frames:v N` (or `-vframes N`) or an output `-t D` ends an MP4
 encode early, where the pinned FFmpeg ends it:
 
-- `-frames:v N` keeps the first N presented video frames. FFmpeg then
-  closes the output, so encoded AAC ends with the last whole 1024-sample
-  encoder frame that ends by the end of the last kept video frame.
-- `-t D` keeps the video frames that start before D seconds, and the
-  first D seconds of audio, rounded to the nearest sample.
+- `-frames:v N` keeps the first N presented video frames. FFmpeg closes
+  the output where the video ends, even when N is at or past the source's
+  frame count: encoded AAC keeps its own end when that comes by the end of
+  the last kept video frame, and otherwise ends with the last whole
+  1024-sample encoder frame that ends by it.
+- `-t D` takes D to whole microseconds, as FFmpeg reads a time, and keeps
+  the video frames that start before D rounded to the nearest tick of the
+  video's time base, and the first D seconds of audio, rounded to the
+  nearest sample.
 
-A limit at or past the source's end changes nothing. The source must be
+The video track's edit ends with its last kept frame. The source must be
 MP4 whose first presented video frame starts where its presentation
 starts, and whose audio, when selected, is encoded as AAC from a
 presentation that starts at zero with no empty edits. Both limits together,

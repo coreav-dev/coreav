@@ -124,7 +124,8 @@ impl Encode<'_> {
 pub enum AudioEnd {
     /// At the sample nearest this time, halves rounded up.
     At(Rational),
-    /// With the last whole AAC encoder frame that ends by this time.
+    /// At the stream's own end when it ends by this time; otherwise with
+    /// the last whole AAC encoder frame that ends by it.
     FramesBy(Rational),
 }
 
@@ -535,12 +536,21 @@ fn encode_with(
         spool: raw.as_ref().unwrap_or(&spool),
         max_spool_bytes,
         end,
-        max_samples: None,
+        bounds: None,
+        received: 0,
+        held: Vec::new(),
+        past: false,
         started: None,
         error: None,
     };
     let decoded = decode(requested, &mut feed);
-    let Feed { started, error, .. } = feed;
+    let Feed {
+        mut started,
+        error,
+        held,
+        past,
+        ..
+    } = feed;
     let (summary, start_ns) = match (decoded, error) {
         (_, Some(e)) => return Err(e),
         (Err(Error::Audio(coreav_audio::Error::NoSuchStream)), None) if requested.is_none() => {
@@ -565,6 +575,12 @@ fn encode_with(
         return Err(Error::Unsupported(
             "an output limit beside audio with empty edits or a later start".into(),
         ));
+    }
+    if let Some(started) = started.as_mut().filter(|_| !past && !held.is_empty()) {
+        let frame = 4 * u64::from(started.channels);
+        let count = u64::try_from(held.len()).unwrap_or(u64::MAX) / frame;
+        started.sent.fetch_add(count, Ordering::SeqCst);
+        started.process.enqueue(held).map_err(Error::Encode)?;
     }
     let Some(started) = started.filter(|s| s.sent.load(Ordering::SeqCst) > 0) else {
         return Err(Error::Unsupported("the audio stream has no samples".into()));
@@ -1022,8 +1038,16 @@ struct Feed<'a> {
     max_spool_bytes: u64,
     /// Where the encoded audio ends.
     end: Option<AudioEnd>,
-    /// `end` in samples at the decoded rate, once the format is known.
-    max_samples: Option<u64>,
+    /// `end` in samples at the decoded rate, once the format is known:
+    /// the samples sent at once, and those held back until the stream
+    /// turns out to end by them.
+    bounds: Option<(u64, u64)>,
+    /// Samples written by the decoder.
+    received: u64,
+    /// The held-back samples.
+    held: Vec<u8>,
+    /// Whether the stream went past the held-back samples.
+    past: bool,
     started: Option<Started>,
     /// The error that stopped the decode, which the decoder reports only
     /// as an output error.
@@ -1243,7 +1267,7 @@ impl coreav_audio::Sink for Feed<'_> {
     fn start(&mut self, format: &OutputFormat) -> Result<(), coreav_audio::Error> {
         if let Some(end) = self.end {
             match end_samples(end, format.sample_rate, self.encode) {
-                Ok(samples) => self.max_samples = Some(samples),
+                Ok(bounds) => self.bounds = Some(bounds),
                 Err(e) => return Err(self.stop(e)),
             }
         }
@@ -1268,8 +1292,22 @@ impl coreav_audio::Sink for Feed<'_> {
         };
         let frame = 4 * u64::from(started.channels);
         let mut count = u64::try_from(samples.len()).unwrap_or(u64::MAX) / frame;
-        if let Some(max) = self.max_samples {
-            count = count.min(max.saturating_sub(started.sent.load(Ordering::SeqCst)));
+        if let Some((send, hold)) = self.bounds {
+            let first = self.received;
+            self.received = first.saturating_add(count);
+            if self.past {
+                return Ok(());
+            }
+            let sent = send.saturating_sub(first).min(count);
+            if self.received > hold {
+                self.past = true;
+                self.held.clear();
+            } else {
+                let byte = |n: u64| usize::try_from(n * frame).unwrap_or(usize::MAX);
+                self.held
+                    .extend_from_slice(samples.get(byte(sent)..byte(count)).unwrap_or_default());
+            }
+            count = sent;
             if count == 0 {
                 return Ok(());
             }
@@ -1288,8 +1326,9 @@ impl coreav_audio::Sink for Feed<'_> {
     }
 }
 
-/// `end` in samples at `rate`.
-fn end_samples(end: AudioEnd, rate: u32, encode: &Encode<'_>) -> Result<u64, Error> {
+/// `end` in samples at `rate`: the samples to send, and the samples to
+/// hold back and send only when the stream ends by them.
+fn end_samples(end: AudioEnd, rate: u32, encode: &Encode<'_>) -> Result<(u64, u64), Error> {
     let overflow = || Error::Unsupported("an audio end that overflows".into());
     let (AudioEnd::At(seconds) | AudioEnd::FramesBy(seconds)) = end;
     let samples = seconds
@@ -1297,19 +1336,23 @@ fn end_samples(end: AudioEnd, rate: u32, encode: &Encode<'_>) -> Result<u64, Err
         .checked_mul(i128::from(rate))
         .and_then(|num| Rational::new(num.max(0), seconds.den))
         .ok_or_else(overflow)?;
-    let samples = match end {
-        AudioEnd::At(_) => samples.round(),
+    let count = |n: i128| u64::try_from(n).map_err(|_| overflow());
+    match end {
+        AudioEnd::At(_) => {
+            let at = count(samples.round())?;
+            Ok((at, at))
+        }
         AudioEnd::FramesBy(_) => {
             let Encode::Aac(..) = encode else {
                 return Err(Error::Unsupported(
                     "an audio end at whole encoder frames other than AAC".into(),
                 ));
             };
+            let whole = samples.num / i128::from(samples.den);
             let frame = i128::from(aac::FRAME_SAMPLES);
-            samples.num / i128::from(samples.den) / frame * frame
+            Ok((count(whole / frame * frame)?, count(whole)?))
         }
-    };
-    u64::try_from(samples).map_err(|_| overflow())
+    }
 }
 
 /// The encoder's output on its reader thread.

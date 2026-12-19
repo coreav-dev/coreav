@@ -681,7 +681,8 @@ fn remux<S: Source, R: Source, W: Write>(
             }
             _ => None,
         };
-        let planned = ReplacedEdits::plan(k.track, k.first_dts, p_min, source_first, end)?;
+        let planned =
+            ReplacedEdits::plan(k.track, k.first_dts, p_min, source_first, end, r.trim_end)?;
         // A switch would move the computed values of a fragmented source's
         // other tracks that round in the movie timescale (the plain remux
         // rounds them there): it is left out then, and the replaced
@@ -2254,6 +2255,9 @@ struct ReplacedEdits {
     extra: u64,
     media_time: i64,
     segment: Span,
+    /// With [`Replacement::trim_end`]: the media ticks from `media_time`
+    /// to the replacement's end, which the media edit lasts at most.
+    cap: Option<u64>,
 }
 
 impl ReplacedEdits {
@@ -2287,6 +2291,7 @@ impl ReplacedEdits {
         p_min: i64,
         source_first: Option<i64>,
         end: u64,
+        trim_end: bool,
     ) -> Result<Option<Self>, Error> {
         let nothing = || unsupported("nothing of the replacement is presented");
         let ticks = |v: i64| u64::try_from(v).map_err(|_| overflow());
@@ -2317,21 +2322,26 @@ impl ReplacedEdits {
             .max(first);
         let extra = ticks(start.checked_sub(media_time).ok_or_else(overflow)?)?;
         let media_time = start.checked_sub(first).ok_or_else(overflow)?;
-        let segment = if segment == 0 {
-            // To the end of the presentation.
-            let rest = end
-                .checked_sub(ticks(media_time)?)
+        let rest = || {
+            end.checked_sub(ticks(media_time)?)
                 .filter(|r| *r > 0)
-                .ok_or_else(nothing)?;
-            Span::Media(rest)
+                .ok_or_else(nothing)
+        };
+        let (segment, cap) = if segment == 0 {
+            // To the end of the presentation.
+            (Span::Media(rest()?), None)
         } else {
-            Span::Movie(segment)
+            (
+                Span::Movie(segment),
+                if trim_end { Some(rest()?) } else { None },
+            )
         };
         Ok(Some(Self {
             empty,
             extra,
             media_time,
             segment,
+            cap,
         }))
     }
 
@@ -2341,12 +2351,15 @@ impl ReplacedEdits {
             Span::Media(m) => Some(m),
             Span::Movie(_) => None,
         };
-        [Some(self.extra), media].into_iter().flatten().any(|v| {
-            u128::from(v)
-                .saturating_mul(u128::from(movie_timescale))
-                .checked_rem(u128::from(timescale))
-                .is_some_and(|r| r != 0)
-        })
+        [Some(self.extra), media, self.cap]
+            .into_iter()
+            .flatten()
+            .any(|v| {
+                u128::from(v)
+                    .saturating_mul(u128::from(movie_timescale))
+                    .checked_rem(u128::from(timescale))
+                    .is_some_and(|r| r != 0)
+            })
     }
 
     /// The edit list in `movie_timescale` ticks, `factor` times the
@@ -2360,12 +2373,18 @@ impl ReplacedEdits {
             .ok_or_else(overflow)?;
         let segment = match self.segment {
             Span::Media(m) => rescale(m, timescale, movie_timescale)?,
-            Span::Movie(s) => s
-                .checked_mul(u64::from(factor))
-                .ok_or_else(overflow)?
-                .checked_sub(extra)
-                .filter(|s| *s > 0)
-                .ok_or(unsupported("nothing of the replacement is presented"))?,
+            Span::Movie(s) => {
+                let s = s
+                    .checked_mul(u64::from(factor))
+                    .ok_or_else(overflow)?
+                    .checked_sub(extra)
+                    .filter(|s| *s > 0)
+                    .ok_or(unsupported("nothing of the replacement is presented"))?;
+                match self.cap {
+                    Some(cap) => s.min(rescale(cap, timescale, movie_timescale)?),
+                    None => s,
+                }
+            }
         };
         let mut list = Vec::with_capacity(2);
         if empty > 0 {

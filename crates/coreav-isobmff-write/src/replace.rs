@@ -75,6 +75,10 @@ pub struct Replacement<'a, R> {
     /// Duration of the last sample (in decode order), in the units of the
     /// sample times; at least 1.
     pub last_duration: u32,
+    /// Whether the presentation ends where the replacement's last frame
+    /// ends even when the source's edit list presents longer (MP4 only):
+    /// for samples that are the first frames of the source's.
+    pub trim_end: bool,
     /// The samples' bytes back to back from offset 0, in decode order (the
     /// transcoder's spool file). Bytes after the last sample are ignored.
     pub data: R,

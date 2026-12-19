@@ -73,6 +73,20 @@ pub fn sample_times(
     order: &[u64],
     last_duration: u64,
 ) -> Result<Vec<SampleTime>, Error> {
+    sample_times_reordered(presented, order, last_duration, None)
+}
+
+/// [`sample_times`] for a stream that declares `reorder` frames of
+/// reordering (`max_num_reorder_frames`): when the stream has more frames
+/// than that, `δ` is at least the time from the first frame to the one
+/// `reorder` frames later, as the pinned FFmpeg times libx264's output
+/// even when its frames reorder less.
+pub fn sample_times_reordered(
+    presented: &[i64],
+    order: &[u64],
+    last_duration: u64,
+    reorder: Option<u32>,
+) -> Result<Vec<SampleTime>, Error> {
     if presented.len() != order.len() {
         return Err(Error::LengthMismatch);
     }
@@ -102,6 +116,11 @@ pub fn sample_times(
         .max()
         .unwrap_or(0)
         .max(0);
+    let declared = reorder
+        .and_then(|r| usize::try_from(r).ok())
+        .and_then(|r| Some(i128::from(*presented.get(r)?) - i128::from(*presented.first()?)))
+        .unwrap_or(0);
+    let delta = delta.max(declared);
     let mut out = Vec::with_capacity(presented.len());
     for (k, (&time, &pts)) in presented.iter().zip(&pts).enumerate() {
         let dts = i128::from(time) - delta;
