@@ -1363,13 +1363,6 @@ jobs:
         run: |
           python3 -I scripts/cli_hostile_check.py --coreav target/fallback/release/coreav \
             --suite "$RUNNER_TEMP/coreav-hostile" --thumbnail --mutate "$RUNNER_TEMP/coreav-fixtures"
-      - name: Identity audio options run without whole-command fallback
-        env:
-          COREAV_REQUIRE_FFMPEG: '1'
-          COREAV_FFMPEG: ${{ runner.temp }}/coreav-oracle-bin/ffmpeg
-        run: |
-          cargo test --locked --release -p coreav-cli --features native-h264,aac,libopus \
-            --test ffmpeg_audio_options --target-dir target/fallback
       - name: Encoded output frame and time limits match the pinned FFmpeg
         env:
           COREAV_REQUIRE_FFMPEG: '1'
@@ -1377,6 +1370,13 @@ jobs:
         run: |
           cargo test --locked --release -p coreav-cli --features native-h264,aac,libopus \
             --test ffmpeg_encode_limits --target-dir target/fallback
+      - name: Identity audio options run without whole-command fallback
+        env:
+          COREAV_REQUIRE_FFMPEG: '1'
+          COREAV_FFMPEG: ${{ runner.temp }}/coreav-oracle-bin/ffmpeg
+        run: |
+          cargo test --locked --release -p coreav-cli --features native-h264,aac,libopus \
+            --test ffmpeg_audio_options --target-dir target/fallback
 
   # `coreav transcode` and the audio encoders on the ISO base media fixtures,
   # with the same setup and build as isobmff-decode.
