@@ -137,6 +137,27 @@ pub fn write_document<W: Write + ?Sized>(
     out.write_all(b"\n}\n")
 }
 
+/// The `coreav.split/1` summary as one value: the document
+/// [`write_document`] writes, built whole for a caller that keeps it.
+pub fn document(summary: &SplitSummary, names: &[String]) -> Value {
+    json!({
+        "schema": "coreav.split/1",
+        "segments": summary
+            .segments
+            .iter()
+            .zip(names)
+            .enumerate()
+            .map(|(index, (segment, name))| segment_document(index, segment, name))
+            .collect::<Vec<_>>(),
+        "left_out": left_out(&summary.left_out),
+        "boxes_left_out": summary
+            .boxes_left_out
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+    })
+}
+
 /// One segment of the summary.
 fn segment_document(index: usize, segment: &Segment, name: &str) -> Value {
     let timescale = segment.video.timescale;
@@ -214,26 +235,12 @@ mod tests {
                 left_out: left_out_tracks,
                 boxes_left_out: boxes,
             };
-            let whole = json!({
-                "schema": "coreav.split/1",
-                "segments": summary
-                    .segments
-                    .iter()
-                    .zip(&names)
-                    .enumerate()
-                    .map(|(n, (segment, name))| segment_document(n, segment, name))
-                    .collect::<Vec<_>>(),
-                "left_out": left_out(&summary.left_out),
-                "boxes_left_out": summary
-                    .boxes_left_out
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>(),
-            });
+            let whole = document(&summary, &names);
             let mut out = Vec::new();
             write_document(&mut out, &summary, &names).unwrap();
             let expected = serde_json::to_string_pretty(&whole).unwrap() + "\n";
             assert_eq!(String::from_utf8(out).unwrap(), expected);
+            assert_eq!(serde_json::from_str::<Value>(&expected).unwrap(), whole);
         }
     }
 

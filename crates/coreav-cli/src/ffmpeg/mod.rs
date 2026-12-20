@@ -2162,11 +2162,7 @@ fn split(
         .iter()
         .map(|(_, name, _)| name.display().to_string())
         .collect();
-    let mut document = Vec::new();
-    crate::split::write_document(&mut document, &summary, &names)
-        .map_err(|error| Stop::Failed(WriteFailure::output(&error)))?;
-    serde_json::from_slice(&document)
-        .map_err(|error| Stop::Failed(WriteFailure::output(&std::io::Error::other(error))))
+    Ok(crate::split::document(&summary, &names))
 }
 
 #[cfg(test)]
