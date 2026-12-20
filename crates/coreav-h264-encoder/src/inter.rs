@@ -115,6 +115,7 @@ pub(super) fn predict(
     Ok(())
 }
 
+#[inline]
 fn average(out: &mut [u8], a: &[u8], b: &[u8]) -> Result<()> {
     let n = out.len();
     let a = a.get(..n).ok_or(Error::Internal)?;
@@ -1870,7 +1871,7 @@ mod tests {
         let planes = [noise(48, 32, 1), noise(24, 16, 2), noise(24, 16, 3)];
         let stale = [noise(48, 32, 4), noise(24, 16, 5), noise(24, 16, 6)];
         let fresh = Reference::of(&planes);
-        let reused = Reference::build(Some(Reference::of(&stale)), &planes).unwrap();
+        let reused = Reference::build(Some(Reference::of(&stale)), &planes, 3).unwrap();
         let mut source = Tile::empty();
         for (p, v) in source.0.iter_mut().enumerate() {
             *v = (p * 37 % 251) as u8;

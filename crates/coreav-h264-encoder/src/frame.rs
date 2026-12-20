@@ -2,7 +2,13 @@
 
 use super::*;
 use coreav_kernels_h264::Block;
-use std::ops::Range;
+use std::{
+    ops::Range,
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 const LUMA_BORDER: usize = 32;
 const CHROMA_BORDER: usize = 16;
@@ -66,6 +72,7 @@ impl Geometry {
     // every plane repeats its outermost value from three samples past the edge
     // on. A window of `n` samples that starts further out than the border
     // reads the same values at the border, which is at least `n + 3` wide.
+    #[inline]
     fn window(self, x: i32, y: i32, n: usize) -> usize {
         let b = self.border as i32;
         let x = x.clamp(-b, (self.width + self.border - n) as i32) + b;
@@ -92,8 +99,12 @@ pub(crate) struct Reference {
 
 impl Reference {
     /// The reference made of a finished picture's planes, in `spare`'s
-    /// buffers when they have its geometry.
-    pub(crate) fn build(spare: Option<Self>, planes: &[FramePlane; 3]) -> Result<Self> {
+    /// buffers when they have its geometry, on up to `threads` threads.
+    pub(crate) fn build(
+        spare: Option<Self>,
+        planes: &[FramePlane; 3],
+        threads: usize,
+    ) -> Result<Self> {
         let [y, cb, cr] = planes;
         let luma = Geometry {
             width: y.width,
@@ -127,23 +138,7 @@ impl Reference {
         };
         let [g, b, h, j] = &mut store.planes;
         copy(g, luma, y)?;
-        let pixels = crate::kernels::pixels();
-        let stride = luma.stride();
-        let start = luma.border - HALF_MARGIN;
-        let columns = start..luma.border + luma.width + HALF_MARGIN;
-        let rows = start..luma.border + luma.height + HALF_MARGIN;
-        for (plane, xf, yf) in [(b, 2, 0), (h, 0, 2), (j, 2, 2)] {
-            for ty in rows.clone().step_by(16) {
-                for tx in columns.clone().step_by(16) {
-                    let src = Block::new(g, luma.at(tx - 2, ty - 2), stride, 21, 21)
-                        .map_err(|_| Error::Internal)?;
-                    let dst = BlockMut::new(plane, luma.at(tx, ty), stride, 16, 16)
-                        .map_err(|_| Error::Internal)?;
-                    pixels.luma_mc(dst, src, xf, yf);
-                }
-            }
-            extend(plane, luma, columns.clone(), rows.clone())?;
-        }
+        half_planes(g, luma, [b, h, j], threads)?;
         for (plane, source) in store.chroma_planes.iter_mut().zip([cb, cr]) {
             copy(plane, chroma, source)?;
         }
@@ -156,6 +151,7 @@ impl Reference {
 
     /// The samples predicting the luma block whose first sample is at (`x`,
     /// `y`) with the vector `mv`, for blocks up to 16 samples each way.
+    #[inline]
     pub(super) fn luma(&self, x: usize, y: usize, mv: Mv) -> Result<Samples<'_>> {
         let at = self.luma.window(
             x as i32 + mv.x.div_euclid(4),
@@ -203,7 +199,7 @@ impl Reference {
     #[cfg(test)]
     #[allow(clippy::unwrap_used)]
     pub(super) fn of(planes: &[FramePlane; 3]) -> Self {
-        Self::build(None, planes).unwrap()
+        Self::build(None, planes, 1).unwrap()
     }
 
     #[cfg(test)]
@@ -223,6 +219,69 @@ impl Reference {
             plane(&self.chroma_planes[1], self.chroma),
         ]
     }
+}
+
+fn half_planes(g: &[u8], luma: Geometry, planes: [&mut Vec<u8>; 3], threads: usize) -> Result<()> {
+    let stride = luma.stride();
+    let start = luma.border - HALF_MARGIN;
+    let columns = start..luma.border + luma.width + HALF_MARGIN;
+    let rows = start..luma.border + luma.height + HALF_MARGIN;
+    let count = rows.len() / 16;
+    let band = 16 * stride;
+    let mut bands = Vec::new();
+    bands
+        .try_reserve_exact(count)
+        .map_err(|_| Error::Allocation)?;
+    let [b, h, j] = planes;
+    let [sb, sh, sj] = [&mut **b, &mut **h, &mut **j].map(|plane| {
+        plane
+            .get_mut(start * stride..start * stride + count * band)
+            .map(|plane| plane.chunks_exact_mut(band))
+    });
+    for ((b, h), j) in sb
+        .ok_or(Error::Internal)?
+        .zip(sh.ok_or(Error::Internal)?)
+        .zip(sj.ok_or(Error::Internal)?)
+    {
+        bands.push(Mutex::new([b, h, j]));
+    }
+    let next = AtomicUsize::new(0);
+    let work = || -> Result<()> {
+        let pixels = crate::kernels::pixels();
+        loop {
+            let k = next.fetch_add(1, Ordering::Relaxed);
+            let Some(band) = bands.get(k) else {
+                return Ok(());
+            };
+            let mut band = band.lock().map_err(|_| Error::Internal)?;
+            let ty = start + 16 * k;
+            for (plane, (xf, yf)) in band.iter_mut().zip([(2, 0), (0, 2), (2, 2)]) {
+                for tx in columns.clone().step_by(16) {
+                    let src = Block::new(g, luma.at(tx - 2, ty - 2), stride, 21, 21)
+                        .map_err(|_| Error::Internal)?;
+                    let dst =
+                        BlockMut::new(plane, tx, stride, 16, 16).map_err(|_| Error::Internal)?;
+                    pixels.luma_mc(dst, src, xf, yf);
+                }
+            }
+        }
+    };
+    let work = &work;
+    let filtered = std::thread::scope(|scope| {
+        let helpers: Vec<_> = (1..threads.min(count))
+            .filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok())
+            .collect();
+        let mut result = work();
+        for helper in helpers {
+            result = result.and(helper.join().unwrap_or(Err(Error::Internal)));
+        }
+        result
+    });
+    filtered?;
+    for plane in [b, h, j] {
+        extend(plane, luma, columns.clone(), rows.clone())?;
+    }
+    Ok(())
 }
 
 fn copy(data: &mut [u8], g: Geometry, plane: &FramePlane) -> Result<()> {
