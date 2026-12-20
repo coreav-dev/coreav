@@ -2,75 +2,16 @@
 
 use crate::{Error, Result};
 
-pub(crate) struct Bits {
-    bytes: Option<Vec<u8>>,
-    pub(crate) len: usize,
-    limit: usize,
-}
+pub(crate) trait Sink {
+    fn u(&mut self, width: u32, value: u64) -> Result<()>;
 
-impl Bits {
-    pub(crate) fn count() -> Self {
-        Self {
-            bytes: None,
-            len: 0,
-            limit: usize::MAX,
-        }
-    }
+    fn len(&self) -> usize;
 
-    pub(crate) fn new(limit: usize) -> Self {
-        Self {
-            bytes: Some(Vec::new()),
-            len: 0,
-            limit,
-        }
-    }
-
-    #[inline]
-    pub(crate) fn u(&mut self, width: u32, value: u64) -> Result<()> {
-        if width > 64 || (width < 64 && value >> width != 0) {
-            return Err(Error::Syntax);
-        }
-        let end = self.len.checked_add(width as usize).ok_or(Error::Limit)?;
-        if end.div_ceil(8) > self.limit {
-            return Err(Error::Limit);
-        }
-        if self.bytes.is_none() {
-            self.len = end;
-            return Ok(());
-        }
-        self.write(width, value, end)
-    }
-
-    #[inline(never)]
-    fn write(&mut self, width: u32, value: u64, end: usize) -> Result<()> {
-        if width == 0 {
-            return Ok(());
-        }
-        if let Some(bytes) = &mut self.bytes {
-            bytes
-                .try_reserve(end.div_ceil(8).saturating_sub(bytes.len()))
-                .map_err(|_| Error::Allocation)?;
-            let used = self.len % 8;
-            let encoded = (u128::from(value) << (128 - used - width as usize)).to_be_bytes();
-            let count = (used + width as usize).div_ceil(8);
-            let start = if used == 0 {
-                0
-            } else {
-                *bytes.last_mut().ok_or(Error::Internal)? |=
-                    *encoded.first().ok_or(Error::Internal)?;
-                1
-            };
-            bytes.extend_from_slice(encoded.get(start..count).ok_or(Error::Internal)?);
-        }
-        self.len = end;
-        Ok(())
-    }
-
-    pub(crate) fn flag(&mut self, value: bool) -> Result<()> {
+    fn flag(&mut self, value: bool) -> Result<()> {
         self.u(1, u64::from(value))
     }
 
-    pub(crate) fn ue(&mut self, value: u32) -> Result<()> {
+    fn ue(&mut self, value: u32) -> Result<()> {
         let number = u64::from(value) + 1;
         let width = 64 - number.leading_zeros();
         if width == 33 {
@@ -81,13 +22,86 @@ impl Bits {
         }
     }
 
-    pub(crate) fn se(&mut self, value: i32) -> Result<()> {
+    fn se(&mut self, value: i32) -> Result<()> {
         let mapped = if value <= 0 {
             -2 * i64::from(value)
         } else {
             2 * i64::from(value) - 1
         };
         self.ue(u32::try_from(mapped).map_err(|_| Error::Syntax)?)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Rate(pub(crate) usize);
+
+impl Sink for Rate {
+    #[inline]
+    fn u(&mut self, width: u32, _: u64) -> Result<()> {
+        self.0 += width as usize;
+        Ok(())
+    }
+
+    fn len(&self) -> usize {
+        self.0
+    }
+}
+
+pub(crate) struct Bits {
+    bytes: Vec<u8>,
+    pub(crate) len: usize,
+    limit: usize,
+}
+
+impl Sink for Bits {
+    #[inline]
+    fn u(&mut self, width: u32, value: u64) -> Result<()> {
+        if width > 64 || (width < 64 && value >> width != 0) {
+            return Err(Error::Syntax);
+        }
+        let end = self.len.checked_add(width as usize).ok_or(Error::Limit)?;
+        if end.div_ceil(8) > self.limit {
+            return Err(Error::Limit);
+        }
+        self.write(width, value, end)
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+}
+
+impl Bits {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            len: 0,
+            limit,
+        }
+    }
+
+    #[inline(never)]
+    fn write(&mut self, width: u32, value: u64, end: usize) -> Result<()> {
+        if width == 0 {
+            return Ok(());
+        }
+        self.bytes
+            .try_reserve(end.div_ceil(8).saturating_sub(self.bytes.len()))
+            .map_err(|_| Error::Allocation)?;
+        let used = self.len % 8;
+        let encoded = (u128::from(value) << (128 - used - width as usize)).to_be_bytes();
+        let count = (used + width as usize).div_ceil(8);
+        let start = if used == 0 {
+            0
+        } else {
+            *self.bytes.last_mut().ok_or(Error::Internal)? |=
+                *encoded.first().ok_or(Error::Internal)?;
+            1
+        };
+        self.bytes
+            .extend_from_slice(encoded.get(start..count).ok_or(Error::Internal)?);
+        self.len = end;
+        Ok(())
     }
 
     pub(crate) fn code(&mut self, packed: u32) -> Result<()> {
@@ -103,7 +117,7 @@ impl Bits {
         while self.len % 8 != 0 {
             self.flag(false)?;
         }
-        let bytes = self.bytes.ok_or(Error::Internal)?;
+        let bytes = self.bytes;
         let mut output = Vec::new();
         output
             .try_reserve(bytes.len().saturating_mul(3) / 2 + 1)
@@ -180,6 +194,6 @@ mod tests {
         assert_eq!(writer.u(65, 0), Err(Error::Syntax));
         assert_eq!(writer.len, 7);
         writer.u(1, 1).unwrap();
-        assert_eq!(writer.bytes, Some(vec![255]));
+        assert_eq!(writer.bytes, vec![255]);
     }
 }

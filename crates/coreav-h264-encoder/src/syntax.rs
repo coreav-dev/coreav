@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
-use crate::{Deblocking, Encoder, Result, bits::Bits};
+use crate::{
+    Deblocking, Encoder, Result,
+    bits::{Bits, Sink},
+};
 
 pub(crate) fn sps(w: &mut Bits, e: &Encoder) -> Result<()> {
     w.u(8, 66)?;

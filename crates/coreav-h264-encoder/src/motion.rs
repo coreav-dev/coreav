@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use crate::{Error, Result, bits::Bits};
+use crate::{Error, Result, bits::Sink};
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Mv {
@@ -24,7 +24,7 @@ impl Mv {
         Ok(d)
     }
 
-    pub(crate) fn write(self, w: &mut Bits) -> Result<()> {
+    pub(crate) fn write(self, w: &mut impl Sink) -> Result<()> {
         if !(-32768..=32767).contains(&self.x) || !(-32768..=32767).contains(&self.y) {
             return Err(Error::Syntax);
         }
@@ -257,6 +257,7 @@ pub(crate) fn row_previous(previous: u8, first: bool, last: bool) -> u8 {
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+    use crate::bits::Bits;
 
     fn mb(x: i32, y: i32) -> MotionMb {
         MotionMb {
@@ -283,11 +284,15 @@ mod tests {
             assert!(Mv { x, y }.difference(Mv::default()).is_err());
         }
         for value in [-32768, 32767] {
-            assert!(Mv { x: value, y: value }.write(&mut Bits::count()).is_ok());
+            assert!(
+                Mv { x: value, y: value }
+                    .write(&mut Bits::new(usize::MAX))
+                    .is_ok()
+            );
         }
         for value in [-32769, 32768] {
             assert_eq!(
-                Mv { x: value, y: 0 }.write(&mut Bits::count()),
+                Mv { x: value, y: 0 }.write(&mut Bits::new(usize::MAX)),
                 Err(Error::Syntax)
             );
         }

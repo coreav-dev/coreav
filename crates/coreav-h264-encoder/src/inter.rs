@@ -55,7 +55,7 @@ impl Inter {
         })
     }
 
-    pub(super) fn syntax(&self, w: &mut Bits) -> Result<()> {
+    pub(super) fn syntax(&self, w: &mut impl Sink) -> Result<()> {
         w.ue(self.layout.code())?;
         if let Layout::Sub(shapes) = self.layout {
             for shape in shapes {
@@ -702,11 +702,11 @@ impl Search<'_> {
 
     fn coalesce(&self, mut inter: Inter) -> Result<(usize, Inter)> {
         inter.derive(self.border)?;
-        let mut bits = Bits::count();
+        let mut bits = Rate::default();
         inter.syntax(&mut bits)?;
-        let mut key = (bits.len, inter.len, inter.layout.code());
+        let mut key = (bits.0, inter.len, inter.layout.code());
         if !matches!(inter.layout, Layout::Sub(_)) {
-            return Ok((bits.len, inter));
+            return Ok((bits.0, inter));
         }
         let vectors = inter.motion()?.vectors;
         for layout in [Layout::Whole, Layout::Horizontal, Layout::Vertical] {
@@ -723,9 +723,9 @@ impl Search<'_> {
                 continue;
             }
             merged.derive(self.border)?;
-            let mut count = Bits::count();
+            let mut count = Rate::default();
             merged.syntax(&mut count)?;
-            let next = (count.len, merged.len, merged.layout.code());
+            let next = (count.0, merged.len, merged.layout.code());
             if next < key {
                 key = next;
                 inter = merged;
@@ -735,9 +735,9 @@ impl Search<'_> {
     }
 
     fn syntax_floor(&self, bits: usize) -> Result<u64> {
-        let mut prefix = Bits::count();
+        let mut prefix = Rate::default();
         prefix.ue(self.decision.pending_skip)?;
-        self.decision.cost(0, prefix.len + bits)
+        self.decision.cost(0, prefix.0 + bits)
     }
 
     fn propose(
@@ -753,10 +753,10 @@ impl Search<'_> {
         }
         #[cfg(test)]
         tests::SEARCHES.with(|count| count.set(count.get() + 1));
-        let mut minimum = Bits::count();
+        let mut minimum = Rate::default();
         minimum.ue(Layout::Whole.code())?;
         Mv::default().write(&mut minimum)?;
-        let floor = self.syntax_floor(minimum.len)?;
+        let floor = self.syntax_floor(minimum.0)?;
         if ceiling.is_some_and(|cost| cost < floor) {
             return Ok(None);
         }
@@ -1075,7 +1075,7 @@ mod tests {
                         part.mv = mv;
                     }
                     original.derive(search.border).unwrap();
-                    let mut bits = Bits::count();
+                    let mut bits = Bits::new(usize::MAX);
                     original.syntax(&mut bits).unwrap();
                     PROBES.with(|count| count.set(0));
                     let (merged_bits, merged) = search.coalesce(original.clone()).unwrap();
@@ -1320,9 +1320,9 @@ mod tests {
         let base = Tile::empty();
         let csources = [base.clone(), base.clone()];
         for pending_skip in [0, 2, 126] {
-            let mut prefix = Bits::count();
+            let mut prefix = Bits::new(usize::MAX);
             prefix.ue(pending_skip).unwrap();
-            let mut skipped = Bits::count();
+            let mut skipped = Bits::new(usize::MAX);
             skipped.ue(pending_skip + 1).unwrap();
             let floor = 512 * 32 * (prefix.len + 6) as u64;
             for equality in [false, true] {
@@ -1982,7 +1982,7 @@ mod tests {
                                 actual.0, expected.0,
                                 "{width}x{height} at ({ix}, {iy}) phase {f}"
                             );
-                            let mut bits = Bits::count();
+                            let mut bits = Bits::new(usize::MAX);
                             mv.difference(Mv::default())
                                 .unwrap()
                                 .write(&mut bits)
@@ -2092,7 +2092,7 @@ mod tests {
                     for y in [-2048, -64, -4, 0, 4, 64, 2044] {
                         let mv = Mv { x, y };
                         let predictor = Mv { x: -3, y: 7 };
-                        let mut bits = Bits::count();
+                        let mut bits = Bits::new(usize::MAX);
                         mv.difference(predictor).unwrap().write(&mut bits).unwrap();
                         let mut sad = 0u64;
                         for j in 0..height {
@@ -3237,7 +3237,7 @@ mod tests {
             tiles: csources.clone(),
         };
         let layer_bits = |luma: &Luma, chroma: &Chroma| {
-            let mut counter = Bits::count();
+            let mut counter = Bits::new(usize::MAX);
             let result = macroblock(&mut counter, luma, chroma, Some(&prediction), context);
             if counter.len > 3200 {
                 assert!(matches!(result, Err(Error::MacroblockLimit)));
