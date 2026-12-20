@@ -15,6 +15,7 @@ pub(crate) fn pixels() -> Auto {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn sad(a: &[u8], b: &[u8]) -> Result<u64> {
     if a.len() != b.len() {
         return Err(Error::Internal);

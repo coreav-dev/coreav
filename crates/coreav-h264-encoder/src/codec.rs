@@ -12,6 +12,11 @@ use crate::{
 use coreav_kernels_h264::{BlockMut, Intra4x4Neighbours, IntraAvail, IntraMut, Kernels, Scalar};
 use std::sync::{Mutex, OnceLock, TryLockError};
 
+pub(crate) use frame::Reference;
+use frame::Samples;
+
+#[path = "frame.rs"]
+mod frame;
 #[path = "inter.rs"]
 mod inter;
 #[path = "levels.rs"]
@@ -635,6 +640,7 @@ fn intra4(
     Ok((cheap_score, out))
 }
 
+#[cfg_attr(test, derive(Clone))]
 pub(crate) struct FramePlane {
     data: Vec<u8>,
     width: usize,
@@ -657,26 +663,6 @@ impl FramePlane {
             )
             .copied()
             .ok_or(Error::Internal)
-    }
-    fn row(&self, x: i32, y: i32, out: &mut [u8]) -> Result<()> {
-        let start = y.clamp(0, self.height as i32 - 1) as usize * self.width;
-        let row = self
-            .data
-            .get(start..start + self.width)
-            .ok_or(Error::Internal)?;
-        if x >= 0 && x as usize + out.len() <= self.width {
-            out.copy_from_slice(
-                row.get(x as usize..x as usize + out.len())
-                    .ok_or(Error::Internal)?,
-            );
-            return Ok(());
-        }
-        for (i, value) in out.iter_mut().enumerate() {
-            *value = *row
-                .get((x + i as i32).clamp(0, self.width as i32 - 1) as usize)
-                .ok_or(Error::Internal)?;
-        }
-        Ok(())
     }
     #[cfg(test)]
     fn tiles(&self, source: Plane<'_>, x: usize, y: usize, n: usize) -> Result<(Tile, Tile)> {
@@ -1221,12 +1207,25 @@ pub(crate) fn picture(
     e: &Encoder,
     input: Picture<'_>,
     slice: syntax::Slice,
+    spare: Option<[FramePlane; 3]>,
 ) -> Result<EncodedPicture> {
-    let planes = [
-        FramePlane::new(e.coded_width, e.coded_height)?,
-        FramePlane::new(e.coded_width / 2, e.coded_height / 2)?,
-        FramePlane::new(e.coded_width / 2, e.coded_height / 2)?,
-    ];
+    let luma = (e.coded_width, e.coded_height);
+    let chroma = (e.coded_width / 2, e.coded_height / 2);
+    let planes = match spare {
+        Some(planes)
+            if planes
+                .iter()
+                .map(|p| (p.width, p.height))
+                .eq([luma, chroma, chroma]) =>
+        {
+            planes
+        }
+        _ => [
+            FramePlane::new(luma.0, luma.1)?,
+            FramePlane::new(chroma.0, chroma.1)?,
+            FramePlane::new(chroma.0, chroma.1)?,
+        ],
+    };
     let mb_width = e.coded_width / 16;
     let mb_height = e.coded_height / 16;
     let macroblocks = mb_width * mb_height;
@@ -1381,7 +1380,7 @@ mod tests {
                 frame_num: 0,
                 qp: 28,
             };
-            let expected = picture(&encoder, input, slice).unwrap();
+            let expected = picture(&encoder, input, slice, None).unwrap();
             let mut candidates =
                 rows::decide(&encoder, input, slice, |_, _| Ok(()), |_| Ok(())).unwrap();
             let delayed = candidates[7].take().unwrap();

@@ -39,7 +39,7 @@ impl Prediction {
         base: &Tile,
         cbases: &[Tile; 2],
         available: IntraAvail,
-        reference: Option<&[FramePlane; 3]>,
+        reference: Option<&Reference>,
         (mx, my): (usize, usize),
     ) -> Result<Self> {
         let mut prediction = Self {
@@ -52,23 +52,9 @@ impl Prediction {
             prediction.mode = LumaPrediction::Inter;
             let reference = reference.ok_or(Error::Internal)?;
             for &part in inter.parts.iter().take(inter.len) {
-                inter::predict(
-                    reference.first().ok_or(Error::Internal)?,
-                    &mut prediction.luma,
-                    part,
-                    mx,
-                    my,
-                    false,
-                )?;
+                inter::predict(reference, &mut prediction.luma, part, mx, my, 0)?;
                 for (c, tile) in prediction.chroma.iter_mut().enumerate() {
-                    inter::predict(
-                        reference.get(c + 1).ok_or(Error::Internal)?,
-                        tile,
-                        part,
-                        mx,
-                        my,
-                        true,
-                    )?;
+                    inter::predict(reference, tile, part, mx, my, c + 1)?;
                 }
             }
         } else {
@@ -641,7 +627,7 @@ impl Decision<'_> {
         base: &Tile,
         cbases: &[Tile; 2],
         available: IntraAvail,
-        reference: Option<&[FramePlane; 3]>,
+        reference: Option<&Reference>,
         position: (usize, usize),
     ) -> Result<Candidate> {
         if candidate.inter.as_ref().is_some_and(|i| i.skip) {
