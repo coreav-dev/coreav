@@ -404,10 +404,12 @@ impl Encoder {
         if size > self.limits.access_unit_bytes || total > self.limits.total_bytes {
             return Err(Error::Limit);
         }
-        let reference = if interval > 1 {
+        let next = self.frames + 1;
+        let reference = if next % interval != 0 && next < self.limits.frames {
             Some(codec::Reference::build(
                 self.spare_reference.take(),
                 &encoded.planes,
+                self.threads,
             )?)
         } else {
             None

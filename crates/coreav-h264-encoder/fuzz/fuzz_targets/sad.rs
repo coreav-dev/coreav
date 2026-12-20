@@ -40,6 +40,7 @@ fuzz_target!(|data: &[u8]| {
         }
     }
     four(data.get(3..).unwrap_or_default());
+    averaged(data.get(3..).unwrap_or_default());
 });
 
 fn four(data: &[u8]) {
@@ -96,6 +97,64 @@ fn four(data: &[u8]) {
     if let Some(simd) = simd::Avx2::detect() {
         assert_eq!(
             simd.sad_x4(&source, source_stride, candidates, stride, (width, height)),
+            want.ok()
+        );
+    }
+}
+
+fn averaged(data: &[u8]) {
+    let byte = |i| data.get(i).copied().unwrap_or(0);
+    let width = match byte(0) % 4 {
+        0 => 4,
+        1 => 8,
+        2 => 16,
+        _ => usize::from(byte(0) / 4 % 20),
+    };
+    let height = usize::from(byte(1) % 18);
+    let source_stride = width + usize::from(byte(2) % 8);
+    let stride = width + usize::from(byte(3) % 40);
+    let extent = |stride: usize| height.saturating_sub(1) * stride + width;
+    let short = usize::from(byte(4) % 10);
+    let fill = |seed: usize, len: usize| -> Vec<u8> {
+        (0..len).map(|i| byte(8 + seed * 5 + i)).collect()
+    };
+    let source = fill(
+        0,
+        extent(source_stride).saturating_sub(usize::from(short == 9)),
+    );
+    let blocks: Vec<Vec<u8>> = (0..8)
+        .map(|k| {
+            fill(
+                k + 1,
+                extent(stride).saturating_sub(usize::from(short == k)),
+            )
+        })
+        .collect();
+    let pair = |k: usize| [&blocks[2 * k][..], &blocks[2 * k + 1][..]];
+    let candidates = [pair(0), pair(1), pair(2), pair(3)];
+    let admitted = matches!(width, 4 | 8 | 16) && (1..=16).contains(&height) && short == 8;
+    let want: Result<[u64; 4]> = if admitted {
+        Ok(candidates.map(|[a, b]| {
+            (0..height)
+                .flat_map(|y| (0..width).map(move |x| (y, x)))
+                .map(|(y, x)| {
+                    let at = y * stride + x;
+                    let mean = (u16::from(a[at]) + u16::from(b[at]) + 1) >> 1;
+                    u64::from(source[y * source_stride + x].abs_diff(mean as u8))
+                })
+                .sum()
+        }))
+    } else {
+        Err(Error::Internal)
+    };
+    assert_eq!(
+        kernels::sad_x4_avg(&source, source_stride, candidates, stride, (width, height)),
+        want
+    );
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if let Some(simd) = simd::Avx2::detect() {
+        assert_eq!(
+            simd.sad_x4_avg(&source, source_stride, candidates, stride, (width, height)),
             want.ok()
         );
     }

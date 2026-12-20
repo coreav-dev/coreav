@@ -63,7 +63,43 @@ impl Avx2 {
             c.get(..extent)?,
             d.get(..extent)?,
         ];
-        Some(unsafe { sad_x4(source, source_stride, candidates, stride, width, height) })
+        Some(match width {
+            4 => unsafe { sad_x4::<4>(source, source_stride, candidates, stride, height) },
+            8 => unsafe { sad_x4::<8>(source, source_stride, candidates, stride, height) },
+            _ => unsafe { sad_x4::<16>(source, source_stride, candidates, stride, height) },
+        })
+    }
+
+    pub(crate) fn sad_x4_avg(
+        self,
+        source: &[u8],
+        source_stride: usize,
+        candidates: [[&[u8]; 2]; 4],
+        stride: usize,
+        (width, height): (usize, usize),
+    ) -> Option<[u64; 4]> {
+        if !matches!(width, 4 | 8 | 16)
+            || !(1..=16).contains(&height)
+            || source_stride < width
+            || stride < width
+        {
+            return None;
+        }
+        let extent = |stride: usize| (height - 1).checked_mul(stride)?.checked_add(width);
+        let source = source.get(..extent(source_stride)?)?;
+        let extent = extent(stride)?;
+        let [[a, e], [b, f], [c, g], [d, h]] = candidates;
+        let candidates = [
+            [a.get(..extent)?, e.get(..extent)?],
+            [b.get(..extent)?, f.get(..extent)?],
+            [c.get(..extent)?, g.get(..extent)?],
+            [d.get(..extent)?, h.get(..extent)?],
+        ];
+        Some(match width {
+            4 => unsafe { sad_x4_avg::<4>(source, source_stride, candidates, stride, height) },
+            8 => unsafe { sad_x4_avg::<8>(source, source_stride, candidates, stride, height) },
+            _ => unsafe { sad_x4_avg::<16>(source, source_stride, candidates, stride, height) },
+        })
     }
 
     pub(crate) fn satd(self, a: &[u8], b: &[u8], stride: usize, width: usize) -> Option<u64> {
@@ -154,37 +190,75 @@ unsafe fn sad4(a: [u8; 4], b: [u8; 4]) -> u64 {
 }
 
 #[target_feature(enable = "avx2")]
-unsafe fn sad_x4(
+unsafe fn sad_x4<const W: usize>(
     source: &[u8],
     source_stride: usize,
     candidates: [&[u8]; 4],
     stride: usize,
-    width: usize,
     height: usize,
 ) -> [u64; 4] {
-    let mut sums = [_mm_setzero_si128(); 4];
+    let [a, b, c, d] = candidates.map(<[u8]>::as_ptr);
+    let source = source.as_ptr();
+    let [mut sa, mut sb, mut sc, mut sd] = [_mm_setzero_si128(); 4];
+    let mut sum = |y: usize, paired: bool| {
+        let s = unsafe { rows(source.add(y * source_stride), source_stride, W, paired) };
+        let at = y * stride;
+        let sad = |p: *const u8| _mm_sad_epu8(s, unsafe { rows(p.add(at), stride, W, paired) });
+        sa = _mm_add_epi64(sa, sad(a));
+        sb = _mm_add_epi64(sb, sad(b));
+        sc = _mm_add_epi64(sc, sad(c));
+        sd = _mm_add_epi64(sd, sad(d));
+    };
     let mut y = 0;
-    while y < height {
-        let paired = width < 16 && y + 1 < height;
-        let s = unsafe {
-            rows(
-                source.as_ptr().add(y * source_stride),
-                source_stride,
-                width,
-                paired,
-            )
-        };
-        for (sum, candidate) in sums.iter_mut().zip(candidates) {
-            let r = unsafe { rows(candidate.as_ptr().add(y * stride), stride, width, paired) };
-            *sum = _mm_add_epi64(*sum, _mm_sad_epu8(s, r));
+    if W < 16 {
+        while y + 1 < height {
+            sum(y, true);
+            y += 2;
         }
-        y += if paired { 2 } else { 1 };
     }
-    let mut totals = [0; 4];
-    for (total, sum) in totals.iter_mut().zip(sums) {
-        *total = _mm_cvtsi128_si64(sum) as u64 + _mm_extract_epi64::<1>(sum) as u64;
+    while y < height {
+        sum(y, false);
+        y += 1;
     }
-    totals
+    [sa, sb, sc, sd].map(|sum| _mm_cvtsi128_si64(sum) as u64 + _mm_extract_epi64::<1>(sum) as u64)
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn sad_x4_avg<const W: usize>(
+    source: &[u8],
+    source_stride: usize,
+    candidates: [[&[u8]; 2]; 4],
+    stride: usize,
+    height: usize,
+) -> [u64; 4] {
+    let [[a, e], [b, f], [c, g], [d, h]] = candidates.map(|pair| pair.map(<[u8]>::as_ptr));
+    let source = source.as_ptr();
+    let [mut sa, mut sb, mut sc, mut sd] = [_mm_setzero_si128(); 4];
+    let mut sum = |y: usize, paired: bool| {
+        let s = unsafe { rows(source.add(y * source_stride), source_stride, W, paired) };
+        let at = y * stride;
+        let mean = |p: *const u8, q: *const u8| {
+            let p = unsafe { rows(p.add(at), stride, W, paired) };
+            let q = unsafe { rows(q.add(at), stride, W, paired) };
+            _mm_sad_epu8(s, _mm_avg_epu8(p, q))
+        };
+        sa = _mm_add_epi64(sa, mean(a, e));
+        sb = _mm_add_epi64(sb, mean(b, f));
+        sc = _mm_add_epi64(sc, mean(c, g));
+        sd = _mm_add_epi64(sd, mean(d, h));
+    };
+    let mut y = 0;
+    if W < 16 {
+        while y + 1 < height {
+            sum(y, true);
+            y += 2;
+        }
+    }
+    while y < height {
+        sum(y, false);
+        y += 1;
+    }
+    [sa, sb, sc, sd].map(|sum| _mm_cvtsi128_si64(sum) as u64 + _mm_extract_epi64::<1>(sum) as u64)
 }
 
 #[target_feature(enable = "avx2")]
@@ -285,6 +359,16 @@ mod tests {
         (0..h)
             .flat_map(|y| (0..w).map(move |x| (y, x)))
             .map(|(y, x)| u64::from(s[y * ss + x].abs_diff(c[y * cs + x])))
+            .sum()
+    }
+
+    fn averaged(s: &[u8], ss: usize, [a, b]: [&[u8]; 2], cs: usize, w: usize, h: usize) -> u64 {
+        (0..h)
+            .flat_map(|y| (0..w).map(move |x| (y, x)))
+            .map(|(y, x)| {
+                let mean = (u16::from(a[y * cs + x]) + u16::from(b[y * cs + x]) + 1) >> 1;
+                u64::from(s[y * ss + x].abs_diff(mean as u8))
+            })
             .sum()
     }
 
@@ -479,6 +563,171 @@ mod tests {
                     .sum::<u64>()
             });
             assert_eq!(simd.sad_x4(source, ss, candidates, cs, (w, h)), Some(rows));
+        }
+    }
+
+    #[test]
+    fn averaged_four_candidate_sad_reads_only_checked_extents_next_to_guard_pages() {
+        let Some(simd) = avx2() else {
+            return;
+        };
+        let mut rng = Rng(0x6a09_e667_f3bc_c908);
+        let mut fences: Vec<Fence> = (0..9).map(|_| Fence::new()).collect();
+        let mut admitted_calls = 0;
+        for round in 0..3 {
+            for (k, fence) in fences.iter_mut().enumerate() {
+                match round {
+                    0 => fence.fill(|| 0),
+                    1 => fence.fill(|| if k % 2 == 0 { 255 } else { 0 }),
+                    _ => fence.fill(|| rng.next() as u8),
+                }
+            }
+            for w in 0..=20 {
+                for h in 0..=18 {
+                    for sd in [0, 1, 64] {
+                        for cd in [0, 7, 2048] {
+                            let (ss, cs) = (w + sd, w + cd);
+                            let (Some(se), Some(ce)) = (extent(h, ss, w), extent(h, cs, w)) else {
+                                continue;
+                            };
+                            for tail in [true, false] {
+                                for short in 0..10 {
+                                    let lens: Vec<usize> = (0..9)
+                                        .map(|i| {
+                                            let e = if i == 0 { se } else { ce };
+                                            e - usize::from(i == short && e > 0)
+                                        })
+                                        .collect();
+                                    if lens.iter().any(|&l| l > DATA) {
+                                        continue;
+                                    }
+                                    let pick = |i: usize| {
+                                        if tail {
+                                            fences[i].tail(lens[i])
+                                        } else {
+                                            fences[i].head(lens[i])
+                                        }
+                                    };
+                                    let source = pick(0);
+                                    let candidates = [1, 3, 5, 7].map(|i| [pick(i), pick(i + 1)]);
+                                    let ok = matches!(w, 4 | 8 | 16)
+                                        && (1..=16).contains(&h)
+                                        && source.len() >= se
+                                        && candidates.iter().flatten().all(|c| c.len() >= ce);
+                                    let want = ok.then(|| {
+                                        candidates.map(|pair| averaged(source, ss, pair, cs, w, h))
+                                    });
+                                    assert_eq!(
+                                        simd.sad_x4_avg(source, ss, candidates, cs, (w, h)),
+                                        want,
+                                        "{w}x{h} strides {ss} {cs} lengths {lens:?}"
+                                    );
+                                    admitted_calls += usize::from(ok);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(admitted_calls > 1_000);
+    }
+
+    #[test]
+    fn averaged_four_candidate_sad_rejects_overflowing_strides_and_rounds_up() {
+        let Some(simd) = avx2() else {
+            return;
+        };
+        let fence = Fence::new();
+        let s = fence.tail(16 * 16);
+        for h in 1..=16 {
+            for stride in [
+                usize::MAX,
+                usize::MAX / 2 + 1,
+                usize::MAX / (h.max(2) - 1),
+                1 << 40,
+            ] {
+                for w in [4, 8, 16] {
+                    let fits = extent(h, stride, w).is_some_and(|e| e <= s.len());
+                    let want =
+                        fits.then(|| [[s, s]; 4].map(|p| averaged(s, stride, p, stride, w, h)));
+                    assert_eq!(
+                        simd.sad_x4_avg(s, stride, [[s, s]; 4], stride, (w, h)),
+                        want
+                    );
+                    assert_eq!(simd.sad_x4_avg(s, w, [[s, s]; 4], stride, (w, h)), want);
+                }
+            }
+        }
+        let high = [255u8; 16 * 16];
+        let low = [0u8; 16 * 16];
+        let odd = [1u8; 16 * 16];
+        for (w, h) in [
+            (16, 16),
+            (8, 16),
+            (4, 16),
+            (16, 1),
+            (4, 1),
+            (8, 15),
+            (4, 15),
+        ] {
+            let most = (w * h * 255) as u64;
+            let half = (w * h * 128) as u64;
+            let pairs = [
+                [&high[..], &high[..]],
+                [&low, &low],
+                [&high, &low],
+                [&low, &odd],
+            ];
+            assert_eq!(
+                simd.sad_x4_avg(&low, 16, pairs, 16, (w, h)),
+                Some([most, 0, half, (w * h) as u64])
+            );
+            assert_eq!(
+                simd.sad_x4_avg(&high, 16, pairs, 16, (w, h)),
+                Some([0, most, most - half, most - (w * h) as u64])
+            );
+        }
+    }
+
+    #[test]
+    fn averaged_four_candidate_sad_equals_plain_sad_of_the_averaged_rows() {
+        let Some(simd) = avx2() else {
+            return;
+        };
+        let mut rng = Rng(11);
+        let mut buffer = vec![0u8; 16 * 4096];
+        for _ in 0..5_000 {
+            for v in buffer.iter_mut() {
+                *v = rng.next() as u8;
+            }
+            let w = [4, 8, 16][(rng.next() % 3) as usize];
+            let h = 1 + (rng.next() % 16) as usize;
+            let ss = w + (rng.next() % 40) as usize;
+            let cs = w + (rng.next() % 40) as usize;
+            let se = extent(h, ss, w).unwrap();
+            let ce = extent(h, cs, w).unwrap();
+            let source = &buffer[(rng.next() % 512) as usize..][..se];
+            let pairs = [0, 1, 2, 3].map(|_| {
+                [0, 1].map(|_| {
+                    let o = (rng.next() % 2048) as usize;
+                    &buffer[o..o + ce]
+                })
+            });
+            let means = pairs.map(|[a, b]| {
+                a.iter()
+                    .zip(b)
+                    .map(|(&a, &b)| ((u16::from(a) + u16::from(b) + 1) >> 1) as u8)
+                    .collect::<Vec<u8>>()
+            });
+            let plain = simd.sad_x4(
+                source,
+                ss,
+                [&means[0][..], &means[1], &means[2], &means[3]],
+                cs,
+                (w, h),
+            );
+            assert_eq!(simd.sad_x4_avg(source, ss, pairs, cs, (w, h)), plain);
         }
     }
 }
