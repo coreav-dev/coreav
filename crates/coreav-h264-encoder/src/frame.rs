@@ -87,7 +87,7 @@ pub(crate) struct Reference {
     luma: Geometry,
     chroma: Geometry,
     planes: Vec<u8>,
-    quarter: [[usize; 2]; 16],
+    quarter: [[Range<usize>; 2]; 16],
     chroma_planes: [Vec<u8>; 2],
 }
 
@@ -123,7 +123,9 @@ impl Reference {
                 chroma,
                 planes: zeros(4 * luma.len())?,
                 quarter: QUARTER.map(|pair| {
-                    pair.map(|(plane, dx, dy)| plane * luma.len() + dx + dy * luma.stride())
+                    pair.map(|(plane, dx, dy)| {
+                        plane * luma.len() + dx + dy * luma.stride()..(plane + 1) * luma.len()
+                    })
                 }),
                 chroma_planes: [zeros(chroma.len())?, zeros(chroma.len())?],
             },
@@ -141,17 +143,22 @@ impl Reference {
     /// `y`) with the vector `mv`, for blocks up to 16 samples each way: two
     /// borrows, each starting at the block's first sample with rows one
     /// [`Reference::luma_stride`] apart, whose rounded average is the
-    /// prediction. Both are the same borrow when one plane holds it.
+    /// prediction, each ending with its plane. Both are the same borrow when
+    /// one plane holds it.
     #[inline]
     pub(super) fn luma(&self, (x, y): (usize, usize), mv: Mv) -> Result<[&[u8]; 2]> {
         let at = self
             .luma
             .window(x as i32 + (mv.x >> 2), y as i32 + (mv.y >> 2), LUMA_WINDOW);
-        let [a, b] = *self
+        let [a, b] = self
             .quarter
             .get((mv.x & 3 | (mv.y & 3) << 2) as usize)
             .ok_or(Error::Internal)?;
-        let samples = |offset: usize| self.planes.get(at + offset..).ok_or(Error::Internal);
+        let samples = |plane: &Range<usize>| {
+            self.planes
+                .get(plane.start + at..plane.end)
+                .ok_or(Error::Internal)
+        };
         Ok([samples(a)?, samples(b)?])
     }
 
@@ -322,4 +329,107 @@ fn extend(data: &mut [u8], g: Geometry, columns: Range<usize>, rows: Range<usize
         data.copy_within(last..last + stride, y * stride);
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    fn specified(g: &FramePlane) -> impl Fn(i32, i32, usize) -> u8 + '_ {
+        let s = move |x: i32, y: i32| i32::from(g.sample(x, y).unwrap());
+        let tap = |f: &dyn Fn(i32) -> i32, c: i32| {
+            f(c - 2) - 5 * f(c - 1) + 20 * f(c) + 20 * f(c + 1) - 5 * f(c + 2) + f(c + 3)
+        };
+        move |x: i32, y: i32, plane: usize| {
+            let v = match plane {
+                G => s(x, y),
+                B => (tap(&|xx| s(xx, y), x) + 16) >> 5,
+                H => (tap(&|yy| s(x, yy), y) + 16) >> 5,
+                _ => (tap(&|yy| tap(&|xx| s(xx, yy), x), y) + 512) >> 10,
+            };
+            v.clamp(0, 255) as u8
+        }
+    }
+
+    fn picture(width: usize, height: usize, seed: u32, kind: u32) -> FramePlane {
+        let mut plane = FramePlane::new(width, height).unwrap();
+        let mut state = seed;
+        for (i, v) in plane.data.iter_mut().enumerate() {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *v = match kind {
+                0 => (state >> 24) as u8,
+                1 if (i % width + i / width) % 2 == 0 => 255,
+                1 => 0,
+                _ if state >> 31 == 0 => 255,
+                _ => 0,
+            };
+        }
+        plane
+    }
+
+    #[test]
+    fn every_padded_half_sample_and_quarter_phase_matches_the_specification() {
+        for (width, height) in [(16, 16), (32, 48)] {
+            for kind in 0..3 {
+                for threads in [1, 3] {
+                    let half = |seed| picture(width / 2, height / 2, seed, 0);
+                    let planes = [picture(width, height, 7 + kind, kind), half(1), half(2)];
+                    let stale = [picture(width, height, 99, 0), half(3), half(4)];
+                    let fresh = Reference::build(None, &planes, threads).unwrap();
+                    let spare = Reference::build(None, &stale, 2).unwrap();
+                    let reused = Reference::build(Some(spare), &planes, threads).unwrap();
+                    let want = specified(&planes[0]);
+                    for r in [&fresh, &reused] {
+                        let g = r.luma;
+                        let b = g.border as i32;
+                        for plane in [G, B, H, J] {
+                            for py in 0..g.rows() {
+                                for px in 0..g.stride() {
+                                    assert_eq!(
+                                        r.planes[plane * g.len() + g.at(px, py)],
+                                        want(px as i32 - b, py as i32 - b, plane),
+                                        "{width}x{height} kind {kind} plane {plane} at ({px}, {py})"
+                                    );
+                                }
+                            }
+                        }
+                        let stride = r.luma_stride();
+                        let quarter = |x: i32, y: i32, f: usize| {
+                            let at = |(plane, dx, dy): (usize, usize, usize)| {
+                                want(x + dx as i32, y + dy as i32, plane)
+                            };
+                            let [p, q] = QUARTER[f];
+                            crate::kernels::average(at(p), at(q))
+                        };
+                        for (ox, oy) in [(0, 0), (4, 8), (12, 12)] {
+                            for ix in (-60..width as i32 + 60).step_by(5) {
+                                for iy in (-60..height as i32 + 60).step_by(9) {
+                                    for f in 0..16 {
+                                        let mv = Mv {
+                                            x: (ix - ox as i32) * 4 + (f % 4) as i32,
+                                            y: (iy - oy as i32) * 4 + (f / 4) as i32,
+                                        };
+                                        let [p, q] = r.luma((ox, oy), mv).unwrap();
+                                        for yy in 0..16 {
+                                            for xx in 0..16 {
+                                                assert_eq!(
+                                                    crate::kernels::average(
+                                                        p[yy * stride + xx],
+                                                        q[yy * stride + xx]
+                                                    ),
+                                                    quarter(ix + xx as i32, iy + yy as i32, f),
+                                                    "{width}x{height} origin ({ox}, {oy}) {mv:?} at ({xx}, {yy})"
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
