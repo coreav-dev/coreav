@@ -105,7 +105,13 @@ class BuildStep(unittest.TestCase):
         self.assertEqual((temp / "coreav-base-decoder").read_text(), "base ffmpeg-fallback,aac\n")
         self.assertEqual((repo / "target/dist/coreav").read_text(), "head \n")
         self.assertEqual((repo / "target/decoder/dist/coreav").read_text(), "head ffmpeg-fallback,aac\n")
-        self.assertEqual(set(exported), {"BASE", "BASE_DECODER", "DECODER"})
+        base = subprocess.run(["git", "rev-parse", "HEAD^1"], cwd=repo, check=True,
+                              capture_output=True, text=True).stdout.strip()
+        self.assertEqual(exported, {
+            "BASE": base,
+            "BASE_DECODER": f"--decoder-coreav {temp}/coreav-base-decoder",
+            "DECODER": f"--decoder-coreav {repo}/target/decoder/dist/coreav",
+        })
         for name in ("base", "base-decoder", "head", "head-decoder"):
             self.assertIn(f"The {name} build (exit 0)", result.stdout)
 
@@ -143,9 +149,9 @@ class BuildStep(unittest.TestCase):
         self.assertIn("BASE_DECODER", exported)
 
     def test_a_push_builds_only_the_head(self):
-        result, exported, temp, _ = self.run_step(COMPARE="false")
+        result, exported, temp, repo = self.run_step(COMPARE="false")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(set(exported), {"DECODER"})
+        self.assertEqual(exported, {"DECODER": f"--decoder-coreav {repo}/target/decoder/dist/coreav"})
         self.assertFalse((temp / "coreav-base").exists())
 
 
