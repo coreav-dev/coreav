@@ -1,0 +1,404 @@
+use super::{
+    Cell, Frame, InterStats, Memory, caught,
+    filter::Ctu,
+    syntax::{Checkpoint, Contexts, Qp},
+};
+use crate::{
+    DecodeSummary, Error, IntraStats, Result, cabac::Cabac, dpb::ReferenceProvider,
+    parser::SliceInput,
+};
+use core::ops::Range;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
+
+const STACK_BYTES: usize = 2 << 20;
+const MAX_THREADS: usize = 16;
+
+pub(crate) trait SliceSource: Sync {
+    fn input(&self) -> SliceInput<'_>;
+}
+
+#[derive(Clone, Copy)]
+struct State {
+    next_ctu: u32,
+    closed: bool,
+    contexts: Contexts,
+    wpp: Option<Checkpoint>,
+    qp: Qp,
+    stats: IntraStats,
+    inter: InterStats,
+}
+
+struct Task {
+    slices: Range<usize>,
+    start: u32,
+    bound: u64,
+}
+
+struct Outcome {
+    state: Result<State>,
+    consumed: u64,
+    frame: usize,
+}
+
+struct Shared<'s, S> {
+    slices: &'s [S],
+    tasks: &'s [Task],
+    outcomes: &'s [Mutex<Option<Outcome>>],
+    next: AtomicUsize,
+    references: Option<&'s dyn ReferenceProvider>,
+    initial: State,
+    fixed: usize,
+    limit: usize,
+}
+
+fn reserve<T>(values: &mut Vec<T>, count: usize, memory: &mut Memory) -> Result<()> {
+    memory.charge(
+        count
+            .checked_mul(core::mem::size_of::<T>())
+            .ok_or(Error::Limit("reconstruction_memory"))?,
+    )?;
+    values
+        .try_reserve_exact(count)
+        .map_err(|_| Error::Limit("picture_allocation"))?;
+    memory.charge(
+        (values.capacity() - count)
+            .checked_mul(core::mem::size_of::<T>())
+            .ok_or(Error::Limit("reconstruction_memory"))?,
+    )
+}
+
+fn plan<S: SliceSource>(slices: &[S], tasks: &mut Vec<Task>) -> Result<u64> {
+    let mut total = 0u64;
+    for (index, slice) in slices.iter().enumerate() {
+        let input = slice.input();
+        let bound = Cabac::max_bins(input.rbsp.len())
+            .saturating_add((input.entry_lengths.len() as u64).saturating_mul(128));
+        total = total.saturating_add(bound);
+        let location = input.layout.at_raster(input.header.address)?;
+        let starts_tile = location.tile_origin == [location.x, location.y];
+        match tasks.last_mut() {
+            Some(task) if input.header.dependent || !starts_tile => {
+                task.slices.end = index + 1;
+                task.bound = task.bound.saturating_add(bound);
+            }
+            _ => tasks.push(Task {
+                slices: index..index + 1,
+                start: location.tile_scan,
+                bound,
+            }),
+        }
+    }
+    Ok(total)
+}
+
+fn copy_rows<T: Copy>(
+    source: &[T],
+    destination: &mut [T],
+    width: usize,
+    rows: Range<usize>,
+    columns: Range<usize>,
+) -> Result<()> {
+    for y in rows {
+        let range = y * width + columns.start..y * width + columns.end;
+        destination
+            .get_mut(range.clone())
+            .ok_or(Error::InvalidData("tile_storage"))?
+            .copy_from_slice(
+                source
+                    .get(range)
+                    .ok_or(Error::InvalidData("tile_storage"))?,
+            );
+    }
+    Ok(())
+}
+
+impl Frame {
+    fn tile_state(&self) -> State {
+        State {
+            next_ctu: self.next_ctu,
+            closed: self.segment_closed,
+            contexts: self.contexts,
+            wpp: self.wpp,
+            qp: self.qp,
+            stats: self.stats,
+            inter: self.inter_stats,
+        }
+    }
+
+    fn restore(&mut self, state: State) {
+        self.next_ctu = state.next_ctu;
+        self.segment_closed = state.closed;
+        self.contexts = state.contexts;
+        self.wpp = state.wpp;
+        self.qp = state.qp;
+        self.stats = state.stats;
+        self.inter_stats = state.inter;
+    }
+
+    fn import_ctus(
+        &mut self,
+        source: &Frame,
+        ctus: Range<u32>,
+        input: &SliceInput<'_>,
+    ) -> Result<()> {
+        let ctb = 1usize << self.info.ctb_log2;
+        let width = self.info.width as usize;
+        let height = self.info.height as usize;
+        let columns = input.layout.width as usize;
+        let mut address = ctus.start;
+        while address < ctus.end {
+            let first = input.layout.at_tile_scan(address)?;
+            let mut last = first.x;
+            while address + 1 < ctus.end
+                && input
+                    .layout
+                    .at_tile_scan(address + 1)
+                    .is_ok_and(|next| next.y == first.y && next.x == last + 1)
+            {
+                address += 1;
+                last += 1;
+            }
+            address += 1;
+            let x = first.x as usize * ctb..((last as usize + 1) * ctb).min(width);
+            let y = first.y as usize * ctb..((first.y as usize + 1) * ctb).min(height);
+            for (component, (destination, source)) in
+                self.planes.iter_mut().zip(&source.planes).enumerate()
+            {
+                let scale = if component == 0 { 1 } else { 2 };
+                copy_rows(
+                    source,
+                    destination,
+                    width / scale,
+                    y.start / scale..y.end / scale,
+                    x.start / scale..x.end / scale,
+                )?;
+            }
+            copy_rows(
+                &source.cells,
+                &mut self.cells,
+                width / 4,
+                y.start / 4..y.end / 4,
+                x.start / 4..x.end / 4,
+            )?;
+            copy_rows(
+                &source.filter_ctus,
+                &mut self.filter_ctus,
+                columns,
+                first.y as usize..first.y as usize + 1,
+                first.x as usize..last as usize + 1,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn reset_tiles(&mut self, initial: State) {
+        self.cells.fill(Cell::empty());
+        self.filter_ctus.fill(Ctu::default());
+        self.restore(initial);
+    }
+
+    pub(crate) fn decode_tiles<S: SliceSource>(
+        &mut self,
+        slices: &[S],
+        references: Option<&dyn ReferenceProvider>,
+        remaining: &mut u64,
+        fixed: usize,
+        limit: usize,
+        threads: usize,
+    ) -> Result<Option<usize>> {
+        let Some(first) = slices.first() else {
+            return Ok(None);
+        };
+        let first = first.input();
+        if threads <= 1
+            || cfg!(target_family = "wasm")
+            || !first.pps.tiles
+            || first.pps.wpp
+            || !first.header.first
+            || self.next_ctu != 0
+            || self.segment_closed
+            || self.hash_seen
+            || self.filtered
+        {
+            return Ok(None);
+        }
+        let setup = (|| -> Result<_> {
+            let mut memory = Memory::new(fixed, limit)?;
+            memory.charge(self.heap_bytes()?)?;
+            let mut tasks = Vec::new();
+            reserve(&mut tasks, slices.len(), &mut memory)?;
+            let total = plan(slices, &mut tasks)?;
+            if tasks.len() < 2 || total > *remaining {
+                return Err(Error::Limit("tile_tasks"));
+            }
+            let scratch = slices.iter().try_fold(0usize, |most, slice| {
+                let input = slice.input();
+                (input.entry_lengths.len() + 1)
+                    .checked_mul(core::mem::size_of::<Range<usize>>())
+                    .and_then(|ranges| ranges.checked_add(input.scratch_bytes))
+                    .map(|bytes| most.max(bytes))
+                    .ok_or(Error::Limit("reconstruction_memory"))
+            })?;
+            let frame_bytes = self.heap_bytes()?;
+            let maximum = threads.min(MAX_THREADS).min(tasks.len());
+            let count = (2..=maximum)
+                .rev()
+                .find(|count| {
+                    (count - 1)
+                        .checked_mul(frame_bytes + STACK_BYTES + core::mem::size_of::<Frame>())
+                        .and_then(|bytes| bytes.checked_add(count * scratch))
+                        .and_then(|bytes| bytes.checked_add(memory.used))
+                        .is_some_and(|bytes| bytes <= limit)
+                })
+                .ok_or(Error::Limit("tile_tasks"))?;
+            let mut outcomes = Vec::new();
+            reserve(&mut outcomes, tasks.len(), &mut memory)?;
+            outcomes.extend(tasks.iter().map(|_| Mutex::new(None)));
+            memory.charge(count * scratch)?;
+            let mut frames = Vec::new();
+            reserve(&mut frames, count - 1, &mut memory)?;
+            for _ in 1..count {
+                memory.charge(STACK_BYTES)?;
+                let mut frame = Self::allocate(&first, self.reference, memory.used, limit, None)?;
+                frame.deadline = self.deadline;
+                #[cfg(test)]
+                {
+                    frame.test_hook = self.test_hook.clone();
+                }
+                memory.charge(frame.heap_bytes()?)?;
+                frames.push(frame);
+            }
+            Ok((tasks, outcomes, frames, memory.used, scratch))
+        })();
+        let Ok((tasks, outcomes, mut frames, peak, scratch)) = setup else {
+            return Ok(None);
+        };
+        let initial = self.tile_state();
+        let shared = Shared {
+            slices,
+            tasks: &tasks,
+            outcomes: &outcomes,
+            next: AtomicUsize::new(0),
+            references,
+            initial,
+            fixed: peak.saturating_sub(scratch),
+            limit,
+        };
+        let started = std::thread::scope(|scope| {
+            let mut started = 1;
+            for (slot, frame) in frames.iter_mut().enumerate() {
+                let shared = &shared;
+                if std::thread::Builder::new()
+                    .stack_size(STACK_BYTES)
+                    .spawn_scoped(scope, move || work(frame, slot + 1, shared))
+                    .is_ok()
+                {
+                    started += 1;
+                }
+            }
+            work(self, 0, &shared);
+            started
+        });
+        let merged = (|| {
+            let mut previous: Option<State> = None;
+            let mut consumed = 0u64;
+            let mut summary = DecodeSummary::default();
+            summary.add(initial.stats, initial.inter)?;
+            for (task, outcome) in tasks.iter().zip(outcomes) {
+                let outcome = outcome
+                    .into_inner()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Some(Outcome {
+                    state: Ok(state),
+                    consumed: used,
+                    frame,
+                }) = outcome
+                else {
+                    return Ok(None);
+                };
+                if previous
+                    .is_some_and(|previous| !previous.closed || previous.next_ctu != task.start)
+                {
+                    return Ok(None);
+                }
+                if let Some(source) = frame.checked_sub(1).and_then(|index| frames.get(index)) {
+                    self.import_ctus(source, task.start..state.next_ctu, &first)?;
+                }
+                summary.add(state.stats, state.inter)?;
+                consumed = consumed.saturating_add(used);
+                previous = Some(state);
+            }
+            Ok(previous.map(|state| (state, summary, consumed)))
+        })();
+        let Ok::<_, Error>(Some((last, summary, consumed))) = merged else {
+            self.reset_tiles(initial);
+            return Ok(None);
+        };
+        if consumed > *remaining {
+            self.reset_tiles(initial);
+            return Ok(None);
+        }
+        self.restore(State {
+            stats: summary.reconstruction,
+            inter: summary.inter,
+            ..last
+        });
+        *remaining -= consumed;
+        self.workers = started;
+        Ok(Some(peak))
+    }
+}
+
+fn work<S: SliceSource>(frame: &mut Frame, slot: usize, shared: &Shared<'_, S>) {
+    loop {
+        let index = shared.next.fetch_add(1, Ordering::Relaxed);
+        let (Some(task), Some(outcome)) = (shared.tasks.get(index), shared.outcomes.get(index))
+        else {
+            return;
+        };
+        #[cfg(test)]
+        if let Some(hook) = &frame.test_hook {
+            hook.tile_task();
+        }
+        frame.restore(State {
+            next_ctu: task.start,
+            closed: index != 0,
+            stats: IntraStats::default(),
+            inter: InterStats::default(),
+            ..shared.initial
+        });
+        let mut budget = task.bound;
+        let state = caught(|| {
+            let fixed = shared.fixed.saturating_sub(frame.heap_bytes()?);
+            for slice in shared
+                .slices
+                .get(task.slices.clone())
+                .ok_or(Error::Internal("tile_task"))?
+            {
+                match shared.references {
+                    Some(references) => frame.decode_full(
+                        slice.input(),
+                        references,
+                        &mut budget,
+                        fixed,
+                        shared.limit,
+                        1,
+                        None,
+                    )?,
+                    None => frame.decode(slice.input(), &mut budget, fixed, shared.limit)?,
+                };
+            }
+            Ok(frame.tile_state())
+        });
+        *outcome
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Outcome {
+            state,
+            consumed: task.bound - budget,
+            frame: slot,
+        });
+    }
+}

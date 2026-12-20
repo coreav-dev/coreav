@@ -112,8 +112,12 @@ pub(super) struct SampleRows<'a> {
 
 impl SampleRows<'_> {
     pub(super) fn cell_index(self, frame: &Frame, x: usize, y: usize) -> Result<usize> {
-        let width = frame.info.width as usize;
-        if x >= width || y >= frame.info.height as usize || y < self.origin {
+        self.cell_at(frame.info, x, y)
+    }
+
+    pub(super) fn cell_at(self, info: crate::PictureInfo, x: usize, y: usize) -> Result<usize> {
+        let width = info.width as usize;
+        if x >= width || y >= info.height as usize || y < self.origin {
             return Err(Error::InvalidData("intra_cell_address"));
         }
         if self.origin % 4 != 0 {

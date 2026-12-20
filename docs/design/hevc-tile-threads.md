@@ -49,7 +49,7 @@ H.265 clause 8.7.2 filters all vertical edges of the picture before any horizont
 - Generated multi-tile streams decode to identical samples, output order and semantic counters at one, two, four and eight workers: one slice per tile, several slices per tile, one slice across several tiles, dependent segments, loop filtering across tiles on and off, and non-uniform tile spacing. A barrier hook requires that two tasks were running at the same time.
 - An entropy failure in a middle tile with valid tiles after it, a panic in one task, deadline expiry and a private-picture allocation that does not fit return the same error and output prefix as one worker.
 - Band filtering matches whole-picture samples and counters for several CTU sizes, both depths and partial final rows.
-- Both full conformance runs (automatic and forced-scalar kernels). The native-rows checks count tiled conformance pictures that took the tile path.
+- Both full conformance runs (automatic and forced-scalar kernels), and the conformance thread comparison, which decodes every stream at several thread counts and requires identical output.
 - A same-host timing run of the automatic and one-worker arms against the parent commit and default FFmpeg on the twenty-four reference inputs.
 
 ## Not in this change

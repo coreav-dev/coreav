@@ -23,6 +23,7 @@ mod tests {
                 lag: 3,
                 frame_bytes: 384,
                 reserved: 1 << 20,
+                job_bytes: 0,
             },
             (0, [0; 32]),
             0,
@@ -70,6 +71,7 @@ pub(super) struct Plan {
     pub(super) lag: usize,
     pub(super) frame_bytes: usize,
     pub(super) reserved: usize,
+    pub(super) job_bytes: usize,
 }
 
 pub(super) struct Rows {
@@ -222,6 +224,7 @@ impl Admission<'_> {
                         lag,
                         frame_bytes,
                         reserved,
+                        job_bytes: owner.checked_add(job).ok_or_else(overflow)?,
                     }));
                 }
             }
@@ -241,6 +244,7 @@ impl Admission<'_> {
                     lag: 0,
                     frame_bytes,
                     reserved,
+                    job_bytes: 0,
                 }));
             }
         }

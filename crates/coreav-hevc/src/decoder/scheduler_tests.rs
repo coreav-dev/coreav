@@ -202,6 +202,7 @@ fn zero_lag_and_retirement_release_optional_record_capacities() -> Result<()> {
             lag: 3,
             frame_bytes: 384,
             reserved: 1 << 20,
+            job_bytes: 0,
         };
         let pending = || -> Result<Vec<Pending>> {
             let mut records = Vec::new();
@@ -1701,6 +1702,163 @@ fn output_reservations_retire_pending_jobs_and_pins_before_cold_admission() -> R
         assert_eq!(scheduled.0.map(semantic), serial.0.map(semantic));
         assert_eq!(hook.completed.load(Ordering::Acquire) & 6, 6);
         assert_eq!(Arc::strong_count(&hook), 1);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "native-hevc-rows-private")]
+fn decode_rows(
+    nals: &[Vec<u8>],
+    rows: usize,
+    limits: DecodeLimits,
+    native: bool,
+) -> (Result<DecodeSummary>, Vec<Output>) {
+    let mut decoder = test_decoder(limits);
+    let mut output = Vec::new();
+    let mut sink = NativeRowsSink {
+        headers: Vec::new(),
+        output: Vec::new(),
+        packet: nals.iter().map(|nal| nal.len() + 4).sum(),
+    };
+    let result = (|| {
+        for (index, nal) in nals.iter().enumerate() {
+            let picture = index.saturating_sub(3) / rows;
+            if native {
+                decoder.read_nal_rows(
+                    nal,
+                    Some(picture as i64),
+                    Some(picture as u64),
+                    &mut sink,
+                )?;
+            } else {
+                decoder.read_nal_with_origin(
+                    nal,
+                    Some(picture as i64),
+                    picture as u64,
+                    &mut |picture: DecodedPicture<'_>, _: &mut OutputMemory<'_>| {
+                        capture(picture, &mut output);
+                        Ok(())
+                    },
+                )?;
+            }
+        }
+        if native {
+            assert_eq!(decoder.has_native_rows(), limits.threads > 1);
+            decoder.finish_rows(&mut sink)
+        } else {
+            decoder.finish(|picture| {
+                capture(picture, &mut output);
+                Ok(())
+            })
+        }
+    })();
+    output.append(&mut sink.output);
+    (result, output)
+}
+
+#[cfg(feature = "native-hevc-rows-private")]
+#[test]
+fn tiled_row_pictures_decode_identically_at_every_thread_count() -> Result<()> {
+    use raster::{Tiles, stream_tiles};
+    let limits = |threads| DecodeLimits {
+        threads,
+        max_memory_bytes: 128 << 20,
+        ..DecodeLimits::default()
+    };
+    for (predicted, rows, tiles) in [
+        (
+            false,
+            8,
+            Tiles {
+                rows: 8,
+                across: true,
+                dependent: false,
+            },
+        ),
+        (
+            true,
+            8,
+            Tiles {
+                rows: 8,
+                across: false,
+                dependent: false,
+            },
+        ),
+        (
+            true,
+            32,
+            Tiles {
+                rows: 4,
+                across: true,
+                dependent: false,
+            },
+        ),
+        (
+            false,
+            32,
+            Tiles {
+                rows: 4,
+                across: false,
+                dependent: false,
+            },
+        ),
+        (
+            false,
+            16,
+            Tiles {
+                rows: 8,
+                across: true,
+                dependent: true,
+            },
+        ),
+    ] {
+        let nals = stream_tiles(predicted, rows, 4, Some(tiles))?;
+        let (serial, expected) = decode_rows(&nals, rows as usize, limits(1), false);
+        let serial = serial?;
+        assert_eq!(expected.len(), 2);
+        assert_eq!(
+            serial.reconstruction.tile_restarts,
+            2 * u64::from(tiles.rows)
+        );
+        assert_eq!(
+            serial.reconstruction.deblock_changed_samples[0] > 0,
+            tiles.across || tiles.rows < rows,
+            "{:?}",
+            serial.reconstruction.deblock_changed_samples
+        );
+        let (one, baseline) = decode_rows(&nals, rows as usize, limits(1), true);
+        let one = one?;
+        assert_eq!(baseline, expected);
+        assert_eq!(semantic(one), semantic(serial));
+        for threads in [2, 4, 8] {
+            let (summary, output) = decode_rows(&nals, rows as usize, limits(threads), true);
+            let summary = summary?;
+            assert_eq!(output, baseline);
+            assert_eq!(semantic(summary), semantic(one));
+            assert_eq!(summary.parallel_pictures, 2);
+            assert!(summary.max_workers > 1);
+        }
+    }
+    let mut nals = stream_tiles(
+        false,
+        8,
+        4,
+        Some(Tiles {
+            rows: 8,
+            across: true,
+            dependent: false,
+        }),
+    )?;
+    let middle = nals.get_mut(3 + 8 + 4).ok_or(Error::Internal("test_nal"))?;
+    let last = middle.len() - 2;
+    middle[last] = 0;
+    let (serial, expected) = decode_rows(&nals, 8, limits(1), false);
+    assert!(serial.is_err());
+    assert_eq!(expected.len(), 1);
+    for threads in [2, 4, 8] {
+        let (result, output) = decode_rows(&nals, 8, limits(threads), true);
+        assert_eq!(result.map(semantic), serial.map(semantic));
+        assert_eq!(output, expected);
     }
     Ok(())
 }

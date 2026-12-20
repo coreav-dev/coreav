@@ -9,9 +9,11 @@ mod parallel;
 pub(crate) mod raster;
 mod rows;
 mod syntax;
+mod tiles;
 
 pub(crate) use parallel::Cache;
 pub(crate) use rows::{ReadSupport, ReferenceRead, RowPublisher, RowStore};
+pub(crate) use tiles::SliceSource;
 
 #[cfg(hevc_thread_diagnostics)]
 pub(crate) use inter::diagnostic_active_references;
