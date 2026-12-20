@@ -4,7 +4,29 @@ use crate::vlc::{CHROMA_ZEROS, RUNS, TOKENS, ZEROS};
 use crate::{
     Error, Result,
     bits::{Bits, Sink},
+    transform as t,
 };
+
+#[derive(Clone, Copy)]
+pub(crate) enum Block<'a> {
+    Raster { levels: &'a [i32; 16], skip: usize },
+    ChromaDc(&'a [i32; 4]),
+}
+
+impl Block<'_> {
+    fn scan(self) -> Result<([i32; 16], usize, usize)> {
+        Ok(match self {
+            Self::Raster { levels, skip } => (t::scan(levels)?, skip, 16),
+            Self::ChromaDc(dc) => {
+                let mut values = [0; 16];
+                for (value, &level) in values.iter_mut().zip(dc) {
+                    *value = level;
+                }
+                (values, 0, 4)
+            }
+        })
+    }
+}
 
 fn column(nc: i32) -> Result<usize> {
     match nc {
@@ -33,18 +55,33 @@ fn width(code: Option<&u32>) -> Result<usize> {
 }
 
 impl Cost {
-    pub(crate) fn new(coefficients: &[i32]) -> Result<Self> {
-        let size = coefficients.len();
-        if !matches!(size, 4 | 15 | 16) {
-            return Err(Error::Internal);
+    pub(crate) fn new(block: Block<'_>) -> Result<Self> {
+        match block {
+            Block::Raster { levels, skip } => {
+                let mut any = 0;
+                for &level in levels.get(skip..).ok_or(Error::Internal)? {
+                    any |= level;
+                }
+                if any == 0 {
+                    return Ok(Self::default());
+                }
+                Self::scanned(&t::scan(levels)?, skip)
+            }
+            Block::ChromaDc(dc) => Self::scanned(dc, 0),
         }
+    }
+
+    fn scanned<const N: usize>(scan: &[i32; N], skip: usize) -> Result<Self> {
         let mut mask = 0u32;
-        for (position, &level) in coefficients.iter().enumerate() {
+        for (position, &level) in scan.iter().enumerate() {
             mask |= u32::from(level != 0) << position;
         }
+        mask >>= skip;
         if mask == 0 {
             return Ok(Self::default());
         }
+        let coefficients = scan.get(skip..).ok_or(Error::Internal)?;
+        let size = coefficients.len();
         let total = mask.count_ones() as usize;
         let last = (31 - mask.leading_zeros()) as usize;
         let zeros = last + 1 - total;
@@ -113,10 +150,9 @@ impl Cost {
     }
 }
 
-pub(crate) fn residual(w: &mut Bits, coefficients: &[i32], nc: i32) -> Result<u8> {
-    if !matches!(coefficients.len(), 4 | 15 | 16) {
-        return Err(Error::Internal);
-    }
+pub(crate) fn residual(w: &mut Bits, block: Block<'_>, nc: i32) -> Result<u8> {
+    let (scan, skip, end) = block.scan()?;
+    let coefficients = scan.get(skip..end).ok_or(Error::Internal)?;
     let mut values = [0i32; 16];
     let mut positions = [0usize; 16];
     let mut total = 0;
@@ -224,6 +260,20 @@ fn level_code(code: u64, suffix: u32) -> Result<(u32, u64)> {
 mod cost_tests {
     use super::*;
 
+    fn block<'a>(values: &'a [i32; 16], dc: &'a [i32; 4], size: usize) -> Block<'a> {
+        match size {
+            4 => Block::ChromaDc(dc),
+            15 => Block::Raster {
+                levels: values,
+                skip: 1,
+            },
+            _ => Block::Raster {
+                levels: values,
+                skip: 0,
+            },
+        }
+    }
+
     #[test]
     fn direct_level_codes_match_every_prefix_and_escape_boundary() {
         for suffix in 0..=6 {
@@ -261,17 +311,24 @@ mod cost_tests {
                         _ => 0,
                     };
                 }
-                let values = &values[..size];
+                let dc = [values[0], values[1], values[2], values[3]];
+                let block = block(&values, &dc, size);
                 let first = if size == 4 { -1 } else { 0 };
-                let cached = Cost::new(values).unwrap();
+                let cached = Cost::new(block).unwrap();
                 for nc in first..=16 {
                     let mut writer = Bits::new(usize::MAX);
-                    assert_eq!(residual(&mut writer, values, nc).unwrap(), cached.total);
+                    assert_eq!(residual(&mut writer, block, nc).unwrap(), cached.total);
                     assert_eq!(writer.len, cached.bits(nc).unwrap());
                 }
             }
         }
-        assert!(Cost::new(&[i32::MAX; 16]).is_err());
+        assert!(
+            Cost::new(Block::Raster {
+                levels: &[i32::MAX; 16],
+                skip: 0
+            })
+            .is_err()
+        );
     }
 
     #[test]
@@ -299,13 +356,13 @@ mod cost_tests {
                 if state % 97 == 0 {
                     values[(state >> 40) as usize % size] = i32::MIN;
                 }
-                let values = &values[..size];
+                let dc = [values[0], values[1], values[2], values[3]];
+                let block = block(&values, &dc, size);
                 let first = if size == 4 { -1 } else { 0 };
                 for nc in first..=16 {
                     let mut writer = Bits::new(usize::MAX);
-                    let written =
-                        residual(&mut writer, values, nc).map(|total| (writer.len, total));
-                    let table = Cost::new(values).and_then(|cost| Ok((cost.bits(nc)?, cost.total)));
+                    let written = residual(&mut writer, block, nc).map(|total| (writer.len, total));
+                    let table = Cost::new(block).and_then(|cost| Ok((cost.bits(nc)?, cost.total)));
                     assert_eq!(table, written, "{values:?} {nc}");
                     refusals += usize::from(written.is_err());
                 }

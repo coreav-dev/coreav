@@ -4,7 +4,8 @@ use crate::{
     Deblocking, Encoder, Error, Picture, Plane, Result,
     api::zeros,
     bits::{Bits, Rate, Sink},
-    cavlc, deblock,
+    cavlc::{self, Block, Cost},
+    deblock,
     motion::{self, Border, MotionMb, Mv},
     syntax, transform as t,
     vlc::{INTER_CBP, INTRA_CBP},
@@ -287,18 +288,14 @@ fn mode_bits(w: &mut impl Sink, mode: u8, predicted: u8) -> Result<()> {
     Ok(())
 }
 
-fn patterns(luma: &Luma, chroma: &Chroma, inter: bool) -> (u8, u8) {
+fn patterns(luma: &Luma, chroma: &Chroma, intra16: bool) -> (u8, u8) {
     let mut y = 0;
     for (k, levels) in luma.levels.iter().enumerate() {
-        if levels
-            .iter()
-            .skip(usize::from(!inter && luma.mode.is_some()))
-            .any(|&x| x != 0)
-        {
+        if levels.iter().skip(usize::from(intra16)).any(|&x| x != 0) {
             y |= 1 << (k / 4);
         }
     }
-    if !inter && luma.mode.is_some() && y != 0 {
+    if intra16 && y != 0 {
         y = 15;
     }
     let c = if chroma
@@ -316,6 +313,22 @@ fn patterns(luma: &Luma, chroma: &Chroma, inter: bool) -> (u8, u8) {
     (y, c)
 }
 
+trait LayerSink: Sink {
+    fn patterns(&mut self, luma: &Luma, chroma: &Chroma, intra16: bool) -> Result<(u8, u8)>;
+
+    fn residual(&mut self, index: usize, block: Block<'_>, nc: i32) -> Result<u8>;
+}
+
+impl LayerSink for Bits {
+    fn patterns(&mut self, luma: &Luma, chroma: &Chroma, intra16: bool) -> Result<(u8, u8)> {
+        Ok(patterns(luma, chroma, intra16))
+    }
+
+    fn residual(&mut self, _: usize, block: Block<'_>, nc: i32) -> Result<u8> {
+        cavlc::residual(self, block, nc)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct MbContext<'a> {
     top: Option<&'a Neighbour>,
@@ -324,7 +337,7 @@ struct MbContext<'a> {
 }
 
 fn macroblock(
-    w: &mut impl Sink,
+    w: &mut impl LayerSink,
     luma: &Luma,
     chroma: &Chroma,
     prediction: Option<&inter::Inter>,
@@ -342,7 +355,7 @@ fn macroblock(
     }
     let intra16 = prediction.is_none() && luma.mode.is_some();
     let intra4 = prediction.is_none() && !intra16;
-    let (cbpy, cbpc) = patterns(luma, chroma, prediction.is_some());
+    let (cbpy, cbpc) = w.patterns(luma, chroma, intra16)?;
     if prediction.is_none() {
         w.ue(u32::from(p_slice) * P_INTRA_TYPE_BASE
             + luma.mode.map_or(0, |m| {
@@ -375,7 +388,14 @@ fn macroblock(
         w.se(0)?;
     }
     if intra16 {
-        w.residual(&t::scan(&luma.dc)?, nc(&[0; 16], top, left, 0, 0))?;
+        w.residual(
+            0,
+            Block::Raster {
+                levels: &luma.dc,
+                skip: 0,
+            },
+            nc(&[0; 16], top, left, 0, 0),
+        )?;
     }
     let counts = state.counts.first_mut().ok_or(Error::Internal)?;
     for (k, levels) in luma.levels.iter().enumerate() {
@@ -383,14 +403,20 @@ fn macroblock(
         let p = y / 4 * 4 + x / 4;
         if cbpy & (1 << (k / 4)) != 0 {
             let nc = nc(counts, top, left, 0, p);
-            let scan = t::scan(levels)?;
-            let count = w.residual(scan.get(usize::from(intra16)..).ok_or(Error::Internal)?, nc)?;
+            let count = w.residual(
+                1 + k,
+                Block::Raster {
+                    levels,
+                    skip: usize::from(intra16),
+                },
+                nc,
+            )?;
             *counts.get_mut(p).ok_or(Error::Internal)? = count;
         }
     }
     if cbpc != 0 {
-        for dc in &chroma.dc {
-            w.residual(dc, -1)?;
+        for (c, dc) in chroma.dc.iter().enumerate() {
+            w.residual(17 + c, Block::ChromaDc(dc), -1)?;
         }
     }
     if cbpc == 2 {
@@ -398,7 +424,7 @@ fn macroblock(
             let counts = state.counts.get_mut(c + 1).ok_or(Error::Internal)?;
             for (k, levels) in blocks.iter().enumerate() {
                 let nc = nc(counts, top, left, c + 1, k);
-                let count = w.residual(t::scan(levels)?.get(1..).ok_or(Error::Internal)?, nc)?;
+                let count = w.residual(19 + c * 4 + k, Block::Raster { levels, skip: 1 }, nc)?;
                 *counts.get_mut(k).ok_or(Error::Internal)? = count;
             }
         }
@@ -495,8 +521,11 @@ impl Luma {
                 cheap_score += score;
                 self.tile.put4(x, y, &neighbours.predict(mode))?;
                 let levels = self.tile.code(source, x, y, quant)?;
-                let count =
-                    Rate::default().residual(&t::scan(&levels)?, nc(&counts, top, left, 0, p))?;
+                let count = Cost::new(Block::Raster {
+                    levels: &levels,
+                    skip: 0,
+                })?
+                .total;
                 *self.modes.get_mut(p).ok_or(Error::Internal)? = mode;
                 *self.levels.get_mut(k).ok_or(Error::Internal)? = levels;
                 *counts.get_mut(p).ok_or(Error::Internal)? = count;
@@ -513,7 +542,12 @@ impl Luma {
                     let levels = self.tile.code(source, x, y, quant)?;
                     let mut bits = Rate::default();
                     mode_bits(&mut bits, mode, predicted)?;
-                    let count = bits.residual(&t::scan(&levels)?, nc(&counts, top, left, 0, p))?;
+                    let cost = Cost::new(Block::Raster {
+                        levels: &levels,
+                        skip: 0,
+                    })?;
+                    bits.0 += cost.bits(nc(&counts, top, left, 0, p))?;
+                    let count = cost.total;
                     let score = self.tile.error(source, x, y, 4)? + lambda * bits.0 as u64;
                     let mut block = [0; 16];
                     for (j, row) in block.chunks_exact_mut(4).enumerate() {
@@ -942,7 +976,7 @@ impl Decision<'_> {
         if candidate.inter.is_none() {
             tests::INTRA_PAIRS.with(|count| count.set(count.get() + 1));
         }
-        let mut counter = Rate::default();
+        let mut counter = levels::LayerRate::new(0, None);
         let inter = candidate.inter.as_ref();
         let skip = inter.is_some_and(|i| i.skip);
         if self.context.p_slice {
@@ -978,7 +1012,7 @@ impl Decision<'_> {
             };
             assert_eq!(fields(&state), fields(&written));
             if state.is_ok() {
-                assert_eq!(counter.0, writer.len);
+                assert_eq!(counter.bits, writer.len);
             }
         }
         let state = state?;
@@ -999,8 +1033,8 @@ impl Decision<'_> {
             (if choice == 4 { 16 } else { 1 }, 5, [0; 4])
         };
         candidate.key = CandidateKey {
-            cost: self.cost(distortion, counter.0)?,
-            bits: counter.0,
+            cost: self.cost(distortion, counter.bits)?,
+            bits: counter.bits,
             not_skip: !skip,
             partitions: count,
             motion: if inter.is_some() {

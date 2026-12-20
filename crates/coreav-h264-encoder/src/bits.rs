@@ -1,11 +1,9 @@
 #![forbid(unsafe_code)]
 
-use crate::{Error, Result, cavlc};
+use crate::{Error, Result};
 
 pub(crate) trait Sink {
     fn u(&mut self, width: u32, value: u64) -> Result<()>;
-
-    fn residual(&mut self, coefficients: &[i32], nc: i32) -> Result<u8>;
 
     fn len(&self) -> usize;
 
@@ -44,13 +42,6 @@ impl Sink for Rate {
         Ok(())
     }
 
-    #[inline]
-    fn residual(&mut self, coefficients: &[i32], nc: i32) -> Result<u8> {
-        let cost = cavlc::Cost::new(coefficients)?;
-        self.0 += cost.bits(nc)?;
-        Ok(cost.total)
-    }
-
     fn len(&self) -> usize {
         self.0
     }
@@ -73,10 +64,6 @@ impl Sink for Bits {
             return Err(Error::Limit);
         }
         self.write(width, value, end)
-    }
-
-    fn residual(&mut self, coefficients: &[i32], nc: i32) -> Result<u8> {
-        cavlc::residual(self, coefficients, nc)
     }
 
     fn len(&self) -> usize {

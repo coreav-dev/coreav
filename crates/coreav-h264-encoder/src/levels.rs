@@ -269,63 +269,63 @@ enum Coefficient {
     Chroma(usize, usize, usize),
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct ResidualCosts {
-    blocks: [cavlc::Cost; 27],
+    blocks: [Cost; 27],
     active: u32,
 }
 
+fn block<'a>(luma: &'a Luma, chroma: &'a Chroma, intra16: bool, index: usize) -> Result<Block<'a>> {
+    Ok(match index {
+        0 => Block::Raster {
+            levels: &luma.dc,
+            skip: 0,
+        },
+        1..17 => Block::Raster {
+            levels: luma.levels.get(index - 1).ok_or(Error::Internal)?,
+            skip: usize::from(intra16),
+        },
+        17..19 => Block::ChromaDc(chroma.dc.get(index - 17).ok_or(Error::Internal)?),
+        _ => Block::Raster {
+            levels: chroma
+                .levels
+                .get((index - 19) / 4)
+                .and_then(|blocks| blocks.get((index - 19) % 4))
+                .ok_or(Error::Internal)?,
+            skip: 1,
+        },
+    })
+}
+
 impl ResidualCosts {
-    fn new(candidate: &Candidate) -> Result<Self> {
+    fn layer(luma: &Luma, chroma: &Chroma, intra16: bool) -> Result<Self> {
         let mut costs = Self {
-            blocks: [cavlc::Cost::default(); 27],
+            blocks: [Cost::default(); 27],
             active: 0,
         };
-        costs.update(candidate, Coefficient::LumaDc(0))?;
-        for k in 0..16 {
-            costs.update(candidate, Coefficient::Luma(k, 0))?;
+        for index in usize::from(!intra16)..27 {
+            costs.put(index, Cost::new(block(luma, chroma, intra16, index)?)?)?;
         }
-        for c in 0..2 {
-            costs.update(candidate, Coefficient::ChromaDc(c, 0))?;
-            for k in 0..4 {
-                costs.update(candidate, Coefficient::Chroma(c, k, 1))?;
-            }
+        Ok(costs)
+    }
+
+    fn new(candidate: &Candidate) -> Result<Self> {
+        let intra16 = candidate.inter.is_none() && candidate.luma.mode.is_some();
+        let mut costs = Self::layer(&candidate.luma, &candidate.chroma, intra16)?;
+        if !intra16 {
+            costs.update(candidate, Coefficient::LumaDc(0))?;
         }
         Ok(costs)
     }
 
     fn update(&mut self, candidate: &Candidate, position: Coefficient) -> Result<()> {
         let intra16 = candidate.inter.is_none() && candidate.luma.mode.is_some();
-        let (index, cost) = match position {
-            Coefficient::LumaDc(_) => (0, cavlc::Cost::new(&t::scan(&candidate.luma.dc)?)?),
-            Coefficient::Luma(k, _) => {
-                let levels = candidate.luma.levels.get(k).ok_or(Error::Internal)?;
-                let scan = t::scan(levels)?;
-                (
-                    1 + k,
-                    cavlc::Cost::new(scan.get(usize::from(intra16)..).ok_or(Error::Internal)?)?,
-                )
-            }
-            Coefficient::ChromaDc(c, _) => (
-                17 + c,
-                cavlc::Cost::new(candidate.chroma.dc.get(c).ok_or(Error::Internal)?)?,
-            ),
-            Coefficient::Chroma(c, k, _) => {
-                let levels = candidate
-                    .chroma
-                    .levels
-                    .get(c)
-                    .and_then(|blocks| blocks.get(k))
-                    .ok_or(Error::Internal)?;
-                (
-                    19 + c * 4 + k,
-                    cavlc::Cost::new(t::scan(levels)?.get(1..).ok_or(Error::Internal)?)?,
-                )
-            }
-        };
+        let index = position.index();
+        let cost = Cost::new(block(&candidate.luma, &candidate.chroma, intra16, index)?)?;
         self.put(index, cost)
     }
 
-    fn put(&mut self, index: usize, cost: cavlc::Cost) -> Result<()> {
+    fn put(&mut self, index: usize, cost: Cost) -> Result<()> {
         *self.blocks.get_mut(index).ok_or(Error::Internal)? = cost;
         let bit = 1u32 << index;
         self.active = (self.active & !bit) | if cost.total == 0 { 0 } else { bit };
@@ -350,6 +350,53 @@ impl ResidualCosts {
             0
         };
         (y, c)
+    }
+}
+
+pub(super) struct LayerRate {
+    pub(super) bits: usize,
+    costs: Option<ResidualCosts>,
+}
+
+impl LayerRate {
+    pub(super) fn new(bits: usize, costs: Option<ResidualCosts>) -> Self {
+        Self { bits, costs }
+    }
+}
+
+impl Sink for LayerRate {
+    #[inline]
+    fn u(&mut self, width: u32, _: u64) -> Result<()> {
+        self.bits += width as usize;
+        Ok(())
+    }
+
+    fn len(&self) -> usize {
+        self.bits
+    }
+}
+
+impl LayerSink for LayerRate {
+    fn patterns(&mut self, luma: &Luma, chroma: &Chroma, intra16: bool) -> Result<(u8, u8)> {
+        if self.costs.is_none() {
+            self.costs = Some(ResidualCosts::layer(luma, chroma, intra16)?);
+        }
+        Ok(self
+            .costs
+            .as_ref()
+            .ok_or(Error::Internal)?
+            .patterns(intra16))
+    }
+
+    #[inline]
+    fn residual(&mut self, index: usize, _: Block<'_>, nc: i32) -> Result<u8> {
+        let cost = self
+            .costs
+            .as_ref()
+            .and_then(|costs| costs.blocks.get(index))
+            .ok_or(Error::Internal)?;
+        self.bits += cost.bits(nc)?;
+        Ok(cost.total)
     }
 }
 
@@ -613,7 +660,7 @@ impl Decision<'_> {
                 let (bits, counts) = if patterns == refinement.costs.patterns(intra16) {
                     self.changed_bits(candidate, &refinement.costs, position, old_cost)?
                 } else {
-                    let mut counter = Rate::default();
+                    let mut counter = LayerRate::new(0, Some(refinement.costs));
                     if self.context.p_slice {
                         counter.ue(self.pending_skip)?;
                     }
@@ -624,7 +671,7 @@ impl Decision<'_> {
                         candidate.inter.as_ref(),
                         self.context,
                     )?;
-                    (counter.0, state.counts)
+                    (counter.bits, state.counts)
                 };
                 prediction.changed(candidate, self.qp, position, scratch)?;
                 let error = scratch.error(source, x, y, n)?;
@@ -893,17 +940,19 @@ mod tests {
                             context,
                         )
                         .unwrap();
-                        let mut rate = Rate::default();
-                        let rate_state = macroblock(
-                            &mut rate,
-                            &candidate.luma,
-                            &candidate.chroma,
-                            None,
-                            context,
-                        )
-                        .unwrap();
-                        assert_eq!(written.len, rate.0);
-                        assert_eq!(written_state.counts, rate_state.counts);
+                        for cached in [None, Some(costs)] {
+                            let mut rate = LayerRate::new(0, cached);
+                            let rate_state = macroblock(
+                                &mut rate,
+                                &candidate.luma,
+                                &candidate.chroma,
+                                None,
+                                context,
+                            )
+                            .unwrap();
+                            assert_eq!(written.len, rate.bits);
+                            assert_eq!(written_state.counts, rate_state.counts);
+                        }
                         assert_eq!(
                             costs.patterns(!four),
                             patterns(&candidate.luma, &candidate.chroma, false)

@@ -383,6 +383,25 @@ fn every_finite_vlc_mapping_has_a_unique_prefix_and_roundtrips() {
     assert_eq!(&vlc::INTRA_CBP[..4], &[47, 31, 15, 0]);
 }
 
+fn scanned_block<'a>(
+    scanned: &[i32],
+    raster: &'a mut [i32; 16],
+    dc: &'a mut [i32; 4],
+) -> cavlc::Block<'a> {
+    if scanned.len() == 4 {
+        dc.copy_from_slice(scanned);
+        return cavlc::Block::ChromaDc(dc);
+    }
+    let skip = 16 - scanned.len();
+    for (&value, &position) in scanned.iter().zip(&transform::SCAN[skip..]) {
+        raster[position] = value;
+    }
+    cavlc::Block::Raster {
+        levels: raster,
+        skip,
+    }
+}
+
 #[test]
 fn residuals_roundtrip_sparse_dense_signed_and_suffix_boundaries() {
     for max in [4, 15, 16] {
@@ -409,11 +428,13 @@ fn residuals_roundtrip_sparse_dense_signed_and_suffix_boundaries() {
                                 };
                             }
                         }
+                        let (mut raster, mut dc) = ([0; 16], [0; 4]);
+                        let block = scanned_block(&levels, &mut raster, &mut dc);
                         let mut w = Bits::new(1000);
-                        let total = cavlc::residual(&mut w, &levels, nc).unwrap();
-                        let mut counter = Bits::new(usize::MAX);
-                        assert_eq!(cavlc::residual(&mut counter, &levels, nc).unwrap(), total);
-                        assert_eq!(counter.len, w.len);
+                        let total = cavlc::residual(&mut w, block, nc).unwrap();
+                        let cost = cavlc::Cost::new(block).unwrap();
+                        assert_eq!(cost.total, total);
+                        assert_eq!(cost.bits(nc).unwrap(), w.len);
                         let bits = w.len;
                         let mut r = reader(w);
                         assert_eq!(read_residual(&mut r, max, nc), levels, "max={max} nc={nc}");
@@ -429,7 +450,11 @@ fn residuals_roundtrip_sparse_dense_signed_and_suffix_boundaries() {
 fn unrepresentable_levels_fail_without_wrapping() {
     let mut w = Bits::new(usize::MAX);
     assert_eq!(
-        cavlc::residual(&mut w, &[i32::MIN, 0, 0, 0], -1),
+        cavlc::residual(&mut w, cavlc::Block::ChromaDc(&[i32::MIN, 0, 0, 0]), -1),
+        Err(Error::Coefficient)
+    );
+    assert_eq!(
+        cavlc::Cost::new(cavlc::Block::ChromaDc(&[i32::MIN, 0, 0, 0])).map(|cost| cost.total),
         Err(Error::Coefficient)
     );
 }
