@@ -58,6 +58,40 @@ impl Sad {
     }
 }
 
+/// The sums of absolute differences between one `width` by `height` source
+/// block and four candidate blocks, for widths 4, 8 and 16 and heights 1 to 16.
+pub(crate) fn sad_x4(
+    source: &[u8],
+    source_stride: usize,
+    candidates: [&[u8]; 4],
+    stride: usize,
+    (width, height): (usize, usize),
+) -> Result<[u64; 4]> {
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if let Some(simd) = arithmetic() {
+        return simd
+            .sad_x4(source, source_stride, candidates, stride, (width, height))
+            .ok_or(Error::Internal);
+    }
+    if !matches!(width, 4 | 8 | 16)
+        || !(1..=16).contains(&height)
+        || source_stride < width
+        || stride < width
+    {
+        return Err(Error::Internal);
+    }
+    let sad = Sad::new(width)?;
+    let mut totals = [0; 4];
+    for (total, candidate) in totals.iter_mut().zip(candidates) {
+        for y in 0..height {
+            let source = source.get(y * source_stride..).ok_or(Error::Internal)?;
+            let candidate = candidate.get(y * stride..).ok_or(Error::Internal)?;
+            *total += sad.row(source, candidate)?;
+        }
+    }
+    Ok(totals)
+}
+
 #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
 pub(crate) fn arithmetic() -> Option<crate::simd::Avx2> {
     static SIMD: std::sync::OnceLock<Option<crate::simd::Avx2>> = std::sync::OnceLock::new();
@@ -262,6 +296,146 @@ mod tests {
         }
         assert_eq!(sad(&[0; 17], &[0; 17]), Err(Error::Internal));
         assert_eq!(sad(&[0; 16], &[0; 15]), Err(Error::Internal));
+    }
+
+    #[test]
+    fn four_candidate_sad_matches_per_row_sums_and_admits_exact_extents() {
+        let mut seed = 0x51f1_5e3c_a2b4_9d07u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let naive = |a: &[u8], sa: usize, b: &[u8], sb: usize, w: usize, h: usize| -> u64 {
+            (0..h)
+                .flat_map(|y| (0..w).map(move |x| (y, x)))
+                .map(|(y, x)| u64::from(a[y * sa + x].abs_diff(b[y * sb + x])))
+                .sum()
+        };
+        for width in [4, 8, 16] {
+            for height in 1..=16 {
+                for (source_stride, stride) in [(21, 21), (16, 704), (width, width), (37, 96)] {
+                    if source_stride < width {
+                        continue;
+                    }
+                    for round in 0..24 {
+                        let extent = |s: usize| (height - 1) * s + width;
+                        let mut source = vec![0; extent(source_stride) + 3];
+                        let mut plane = vec![0; extent(stride) + 64];
+                        for v in source.iter_mut().chain(&mut plane) {
+                            *v = match round {
+                                0 => 0,
+                                1 => 255,
+                                _ => next() as u8,
+                            };
+                        }
+                        if round == 1 {
+                            plane.fill(0);
+                        }
+                        let offsets =
+                            [0, 1, 17, 63].map(|o| o % (plane.len() - extent(stride) + 1));
+                        let blocks = offsets.map(|o| &plane[o..o + extent(stride)]);
+                        let source = &source[3..];
+                        let want =
+                            blocks.map(|b| naive(source, source_stride, b, stride, width, height));
+                        let got = sad_x4(source, source_stride, blocks, stride, (width, height));
+                        assert_eq!(got, Ok(want), "{width}x{height} {source_stride} {stride}");
+                        let short = [
+                            blocks[0],
+                            blocks[1],
+                            &blocks[2][..extent(stride) - 1],
+                            blocks[3],
+                        ];
+                        assert_eq!(
+                            sad_x4(source, source_stride, short, stride, (width, height)),
+                            Err(Error::Internal)
+                        );
+                        assert_eq!(
+                            sad_x4(
+                                &source[..extent(source_stride) - 1],
+                                source_stride,
+                                blocks,
+                                stride,
+                                (width, height)
+                            ),
+                            Err(Error::Internal)
+                        );
+                    }
+                }
+            }
+        }
+        let block = [0u8; 16 * 21];
+        for (width, height) in [(2, 4), (12, 8), (16, 0), (16, 17), (8, 0), (4, 17), (0, 1)] {
+            assert_eq!(
+                sad_x4(&block, 21, [&block; 4], 21, (width, height)),
+                Err(Error::Internal)
+            );
+        }
+        assert_eq!(
+            sad_x4(&block, 15, [&block; 4], 21, (16, 4)),
+            Err(Error::Internal)
+        );
+        assert_eq!(
+            sad_x4(&block, 21, [&block; 4], 7, (8, 4)),
+            Err(Error::Internal)
+        );
+    }
+
+    #[test]
+    fn four_candidate_sad_dispatch_matches_naive_sums_on_random_shapes() {
+        let mut seed = 0xdead_beef_cafe_f00du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut buffer = vec![0u8; 40_000];
+        let mut admitted_calls = 0;
+        for round in 0..20_000 {
+            for v in buffer.iter_mut().take(4096) {
+                *v = next() as u8;
+            }
+            if round % 1000 == 0 {
+                for v in buffer.iter_mut() {
+                    *v = next() as u8;
+                }
+            }
+            let w = (next() % 20) as usize;
+            let h = (next() % 18) as usize;
+            let ss = w + (next() % 30) as usize;
+            let cs = w + (next() % 30) as usize;
+            let extent = |s: usize| h.saturating_sub(1) * s + w;
+            let length = |e: usize, r: u64| e.saturating_add_signed((r % 3) as isize - 1);
+            let at = (next() % 64) as usize;
+            let source = &buffer[at..at + length(extent(ss), next())];
+            let candidates = [0, 1, 2, 3].map(|_| {
+                let at = 64 + (next() % 8192) as usize;
+                &buffer[at..at + length(extent(cs), next())]
+            });
+            let admitted = matches!(w, 4 | 8 | 16)
+                && (1..=16).contains(&h)
+                && source.len() >= extent(ss)
+                && candidates.iter().all(|c| c.len() >= extent(cs));
+            let want = if admitted {
+                admitted_calls += 1;
+                Ok(candidates.map(|c| {
+                    (0..h)
+                        .flat_map(|y| (0..w).map(move |x| (y, x)))
+                        .map(|(y, x)| u64::from(source[y * ss + x].abs_diff(c[y * cs + x])))
+                        .sum::<u64>()
+                }))
+            } else {
+                Err(Error::Internal)
+            };
+            assert_eq!(
+                sad_x4(source, ss, candidates, cs, (w, h)),
+                want,
+                "{w}x{h} {ss} {cs}"
+            );
+        }
+        assert!(admitted_calls > 200);
     }
 
     #[test]

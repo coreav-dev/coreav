@@ -135,7 +135,7 @@ Each step is one pull request. A step's ceiling is counted before it is built (d
 | 3 | Macroblock workspace: per-worker candidate slots coded in place, refinement in place | Identical | Measured: 6.4 to 14.2% on every cell (mean 9.8%) | None |
 | 4 | Rates from tables: CAVLC token, header and vector lengths without running the writer; test builds assert that the table rate equals the writer's count for every candidate | Identical | Measured: 6.8 to 10.0% on every cell (mean 8.2%) | None |
 | 5 | Two-level decision: SATD and table-rate ranking for every mode, at most two exact finalists, refinement on the winner | Changes | Measured ceiling: 8.5% (one exact finalist); not built, see below | Every measured variant exceeds +0.5% on some plane |
-| 6 | Motion search: wider predictor set, direct 16x8 and 8x16 search, four-candidate SAD kernel, SATD refinement on the padded integer planes (half-sample planes come in step 7) | Changes | 8 to 15% on D and E (motion search 28 to 33%), little on A and B | −2 to −5% on D and E, within +0.5% elsewhere |
+| 6 | Motion search: wider predictor set, direct 16x8 and 8x16 search, four-candidate SAD kernel, SATD refinement on the padded integer planes (half-sample planes come in step 7) | Changes | Measured: +3.4% on average (−2.5 to −1.6% on B, +4.8 to +8.8% on D and E); see below | Measured: D −3.6 / −4.0 / −3.3%, E −5.0 / −4.6 / −4.5%, A −0.5 / −0.4 / −0.2%, C −1.1 / −1.2 / −1.1%, B unchanged |
 | 7 | Remaining vector kernels: four-candidate SAD, 8x8 Hadamard, half-sample planes with a fused average and SAD, deblocking rows; NEON twins under the encoder kernel policy | Identical | 5 to 10% | None |
 | 8 | Deblocking and final entropy coding of finished rows on workers instead of the caller | Identical | Default threads only: toward x264's 2.1 times scaling from the current 1.9 | None |
 
@@ -156,6 +156,19 @@ Step 5 was measured against main after step 4 and is not built. Its estimate was
 | As above, with four exact IDR luma and chroma pairs instead of six | −4.5% | 0.946 | +0.70% (E) | +1.42% (A) | +3.74% (A) |
 
 The ranking itself costs instructions: scoring every ranked proposal exactly took 5.4% more than main, because each inter proposal adds a chroma prediction and SATD, and every intra proposal is coded and scored. Replacing the exact coded trial at the skip vector by a count of nonzero blocks added 4.8% more, because the split search then runs on macroblocks the exact trial had marked settled. SATD ranking misjudges intra against inter, and chroma is the first plane to show it. The chroma BD-rate of C moves by 2 to 4 points in either direction with any change in chroma mode choice, even when every proposal is scored exactly. Dropping uncompetitive P intra candidates (the fourth row) is the cheapest saving measured and may be combined with a later step whose compression gain covers its cost.
+
+Step 6 searches 16x8 and 8x16 directly when the 16x16 rank exceeds the split bound. Each of their partitions starts from the usual predictors and the 16x16 vector and is refined by the integer square and the half and quarter steps, without the hexagon. The 8x8 search that follows runs the hexagon and also starts from the vectors of the 16x16, 16x8 and 8x16 partitions that cover each 8x8 block. Plans are ordered by their luma SATD plus the QP's rate weight times their table bits, and the two best, besides the coded trial at the skip vector, are scored exactly. Each list of probes is filtered once, its sums of absolute differences are taken four candidates per kernel call (integer candidates read the padded plane, fractional ones four predicted tiles), and the probes are then admitted in list order against the same cut-off as before. With the probed vectors looked up through a hashed index instead of a scan, that part alone leaves the output unchanged and removes 3.0% of instructions (4.2 to 4.6% on D and E).
+
+| Variant | Instructions | Wall time, one thread | Worst Y | Worst U | Worst V |
+|---|---:|---:|---|---|---|
+| Built: 16x8 and 8x16 refined, 8x8 searched, two exact finalists | +3.4% | 1.036 | 0.00% (B) | 0.00% (B) | 0.00% (B) |
+| 16x8 and 8x16 searched with the hexagon, every plan exact, main's SAD loop | +21.1% | 1.216 | 0.00% (B) | +0.10% (A) | +0.88% (A) |
+| 16x8 and 8x16 searched for every macroblock, every plan exact, main's SAD loop | +48.7% | 1.471 | +0.00% (B) | +0.00% (B) | +0.04% (A) |
+| As built, with 8x8 refined instead of searched, before the probe loop was tightened (built step then +4.4%) | +2.9% | 1.034 | 0.00% (B) | 0.00% (B) | +1.62% (A) |
+| As built, with 16x8 and 8x16 refined to half samples only | +1.6% | 1.025 | 0.00% (B) | 0.00% (B) | 0.00% (B) |
+| As built, with the P intra candidate dropped when its SATD rank exceeds the best inter rank | −0.5% | 0.988 | 0.00% (B) | 0.00% (B) | +1.15% (A) |
+
+The two variants that score every plan exactly gain D −3.9 and −5.9% and E −5.3 and −6.7% (Y), against −3.6 and −5.0% as built; without the four-candidate kernel and index they cost +21.1 and +48.7%. Refining 16x8 and 8x16 to half samples only halves the built step's gain on D and E (−1.9 and −2.4% Y). Fractional refinement now limits the step: each fractional probe still interpolates its window, and interpolation is 13.7% of instructions on E-28, which step 7's half-sample planes address.
 
 If the estimates hold, phase 1 removes 55 to 65% of the encoder's instructions, bringing the instruction ratio to matched x264 from 3.8 to about 1.3 to 1.7 and the time ratio to about 1.0 to 1.6. The matched BD-rate gap of +12.6% (Y) is expected to fall mainly on D and E. These figures include 20 to 30% from step 5, which the measurement above does not support.
 
