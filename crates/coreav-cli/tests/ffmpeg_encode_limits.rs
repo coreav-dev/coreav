@@ -1,6 +1,10 @@
 //! `-frames:v` and `-t` on an encoded MP4 output end the video and the
 //! encoded audio where the pinned FFmpeg ends them.
-#![cfg(all(feature = "native-h264", any(target_os = "linux", target_os = "macos")))]
+#![cfg(all(
+    feature = "native-h264",
+    feature = "aac",
+    any(target_os = "linux", target_os = "macos")
+))]
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
 #[path = "../../../test-support/oracle.rs"]
@@ -83,6 +87,16 @@ fn fixture(name: &str) -> Fixture {
     }
     ffmpeg(
         &["-ss", "0.55", "-i", "ten.mp4", "-c", "copy", "shifted.mp4"],
+        &dir,
+    );
+    ffmpeg(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1",
+            "tone.wav",
+        ],
         &dir,
     );
     ffmpeg(
@@ -283,6 +297,10 @@ fn frame_and_time_limits_match_the_pinned_ffmpeg() {
         ("ten.mp4", &["-an", "-frames:v", "1"]),
         ("ten.mp4", &["-an", "-frames:v", "2"]),
         ("ten.mp4", &["-an", "-frames:v", "4"]),
+        (
+            "ten.mp4",
+            &["-c:v", "copy", "-c:v", "libx264", "-frames:v", "3"],
+        ),
     ];
     for (index, (source, options)) in cases.iter().enumerate() {
         let (mine, theirs) = (format!("native-{index}.mp4"), format!("oracle-{index}.mp4"));
@@ -318,6 +336,26 @@ fn unmatched_limits_refuse_without_touching_the_destination() {
         ("shifted.mp4", &["-t", "0.7"]),
         ("sixty.mp4", &["-frames:v", "1"]),
         ("slow.mp4", &["-an", "-frames:v", "3"]),
+        (
+            "ten.mp4",
+            &["-c:v", "libx264", "-c:v", "copy", "-frames:v", "3"],
+        ),
+        (
+            "ten.mp4",
+            &[
+                "-i",
+                "thirty.mp4",
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-c",
+                "copy",
+                "-frames:v",
+                "3",
+            ],
+        ),
+        ("tone.wav", &["-frames:v", "3"]),
     ];
     for (source, options) in cases {
         let output = dir.join("kept.mp4");

@@ -1326,11 +1326,19 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
             "it is not supported on this output",
         ));
     }
+    let copied = command
+        .codecs
+        .iter()
+        .enumerate()
+        .any(|(at, (spec, codec))| {
+            *codec == Codec::Copy && !command.codecs.iter().skip(at + 1).any(|(later, _)| {
+                later == spec
+                    || *later == Spec::All
+                    || matches!((later, spec), (Spec::Kind(a, None), Spec::Kind(b, _)) if a == b)
+            })
+        });
     let encoded_limit = command.muxer == Muxer::Mp4
-        && !command
-            .codecs
-            .iter()
-            .any(|(_, codec)| *codec == Codec::Copy)
+        && !copied
         && command.frames
             == (FrameOptions {
                 limit: command.frames.limit,
@@ -1639,6 +1647,24 @@ mod tests {
             "-i in.mp4 -r 1/0 out.png",
             "-i in.mp4 -c copy -frames:v 1 out.mp4",
             "-i in.mp4 -f image2 -",
+        ] {
+            assert!(parse(&args(text)).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_encoded_frame_limit_refuses_only_an_effective_copy() {
+        for text in [
+            "-i in.mp4 -c:v copy -c:v libx264 -frames:v 3 out.mp4",
+            "-i in.mp4 -c:v:0 copy -c:v libx264 -frames:v 3 out.mp4",
+        ] {
+            assert_eq!(parse(&args(text)).unwrap().frames.limit, Some(3), "{text}");
+        }
+        for text in [
+            "-i in.mp4 -c:v libx264 -c:v copy -frames:v 3 out.mp4",
+            "-i in.mp4 -c:v copy -c:a aac -frames:v 3 out.mp4",
+            "-i in.mp4 -c:v copy -c:v:0 libx264 -frames:v 3 out.mp4",
+            "-i in.mp4 -c copy -c:v libx264 -frames:v 3 out.mp4",
         ] {
             assert!(parse(&args(text)).is_err(), "{text}");
         }

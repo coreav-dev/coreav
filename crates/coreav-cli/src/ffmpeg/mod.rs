@@ -607,6 +607,14 @@ pub fn plan(
     report: &Report,
     list: Option<Vec<PathBuf>>,
 ) -> Result<Job, Refusal> {
+    if command.frames.limit.is_some()
+        && !command.muxer.frames()
+        && format_name(report) != Some("mov,mp4,m4a,3gp,3g2,mj2")
+    {
+        return Err(Refusal::not_native(
+            "image and raw-video options on another output",
+        ));
+    }
     let container = match format_name(report) {
         Some("flac") if matches!(command.muxer, Muxer::S16le | Muxer::F32le) => {
             let selected = select(command, &report.streams)?;
@@ -1795,7 +1803,11 @@ fn plan_inputs(command: &Command, reports: &[Report]) -> Result<Job, Refusal> {
             "automatic stream selection across several inputs",
         ));
     }
-    if command.seek.is_some() || command.duration.is_some() || command.until.is_some() {
+    if command.seek.is_some()
+        || command.duration.is_some()
+        || command.until.is_some()
+        || command.frames.limit.is_some()
+    {
         return Err(Refusal::not_native("seeking or trimming several inputs"));
     }
     if (args::Encoding {
