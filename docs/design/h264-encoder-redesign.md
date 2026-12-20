@@ -134,8 +134,8 @@ Each step is one pull request. A step's ceiling is counted before it is built (d
 | 2 | Frame store: padded integer planes in a pool; probes and predictions clamp only the origin of each window, then read its samples without per-sample clamping or copying | Identical | Measured: 2.9 to 5.0% on every cell | None |
 | 3 | Macroblock workspace: per-worker candidate slots coded in place, refinement in place | Identical | Measured: 6.4 to 14.2% on every cell (mean 9.8%) | None |
 | 4 | Rates from tables: CAVLC token, header and vector lengths without running the writer; test builds assert that the table rate equals the writer's count for every candidate | Identical | Measured: 6.8 to 10.0% on every cell (mean 8.2%) | None |
-| 5 | Two-level decision: SATD and table-rate ranking for every mode, at most two exact finalists, refinement on the winner | Changes | 20 to 30% (exact inter candidates 19 to 22%, exhaustive intra 3 to 17%) | Within +0.5% per plane; direct 16x8 and 8x16 should lower D and E |
-| 6 | Motion search: wider predictor set, four-candidate SAD kernel, SATD refinement on the padded integer planes (half-sample planes come in step 7) | Changes | 8 to 15% on D and E (motion search 28 to 33%), little on A and B | −2 to −5% on D and E, within +0.5% elsewhere |
+| 5 | Two-level decision: SATD and table-rate ranking for every mode, at most two exact finalists, refinement on the winner | Changes | Measured ceiling: 8.5% (one exact finalist); not built, see below | Every measured variant exceeds +0.5% on some plane |
+| 6 | Motion search: wider predictor set, direct 16x8 and 8x16 search, four-candidate SAD kernel, SATD refinement on the padded integer planes (half-sample planes come in step 7) | Changes | 8 to 15% on D and E (motion search 28 to 33%), little on A and B | −2 to −5% on D and E, within +0.5% elsewhere |
 | 7 | Remaining vector kernels: four-candidate SAD, 8x8 Hadamard, half-sample planes with a fused average and SAD, deblocking rows; NEON twins under the encoder kernel policy | Identical | 5 to 10% | None |
 | 8 | Deblocking and final entropy coding of finished rows on workers instead of the caller | Identical | Default threads only: toward x264's 2.1 times scaling from the current 1.9 | None |
 
@@ -145,7 +145,19 @@ Step 3 keeps two candidate slots per worker and swaps their roles when a trial w
 
 Step 4 walks the macroblock syntax once for two sinks: the bit writer, and a rate that adds code lengths. The rate takes the CAVLC token, total-zeros and run lengths from the specification's tables, level lengths and Exp-Golomb lengths in closed form, and the costs of all 27 coefficient blocks once per candidate, so the coded block pattern comes from those costs instead of a second scan of the levels. Refinement reuses the same block costs. On A to E, the functions that count and write residual and header bits fell from 8.3 to 19.1% of instructions to 4.8 to 12.3%. What remains is the per-coefficient walk of nonzero blocks and the final write of each row (3.4 to 5.0% including its own syntax walk). A 16-lane zero test and a masked zero test were measured on a synthetic sequence and changed instructions by +1.8% and +0.1%, so the 15-lane test stays.
 
-If the estimates hold, phase 1 removes 55 to 65% of the encoder's instructions, bringing the instruction ratio to matched x264 from 3.8 to about 1.3 to 1.7 and the time ratio to about 1.0 to 1.6. The matched BD-rate gap of +12.6% (Y) is expected to fall mainly on D and E.
+Step 5 was measured against main after step 4 and is not built. Its estimate was counted before steps 3 and 4 made exact scoring cheap; on the later main, scoring one exact finalist per macroblock removes 8.5% of instructions on average (18.0% on E-22, while C-22 rises 0.7%). Each variant below was run once through the reference workflow beside main. Instructions are the mean change over the ten cells; BD-rate is the worst input for each plane, against main.
+
+| Variant | Instructions | Wall time, one thread | Worst Y | Worst U | Worst V |
+|---|---:|---:|---|---|---|
+| All modes ranked by SATD and table rate, one exact finalist | −8.5% | 0.904 | +5.08% (E) | +2.95% (E) | +3.64% (A) |
+| All modes ranked, two finalists within 64 times the QP's rate weight of the best | −5.5% | 0.939 | +2.83% (E) | +2.35% (E) | +3.19% (A) |
+| All modes ranked, always two finalists | +0.1% | 0.996 | +0.51% (D) | +1.27% (A) | +2.33% (C) |
+| Main, with the exact P intra candidate dropped when its SATD rank exceeds the best inter rank | −3.9% | 0.957 | +0.58% (E) | +0.90% (E) | +2.41% (A) |
+| As above, with four exact IDR luma and chroma pairs instead of six | −4.5% | 0.946 | +0.70% (E) | +1.42% (A) | +3.74% (A) |
+
+The ranking itself costs instructions: scoring every ranked proposal exactly took 5.4% more than main, because each inter proposal adds a chroma prediction and SATD, and every intra proposal is coded and scored. Replacing the exact coded trial at the skip vector by a count of nonzero blocks added 4.8% more, because the split search then runs on macroblocks the exact trial had marked settled. SATD ranking misjudges intra against inter, and chroma is the first plane to show it. The chroma BD-rate of C moves by 2 to 4 points in either direction with any change in chroma mode choice, even when every proposal is scored exactly. Dropping uncompetitive P intra candidates (the fourth row) is the cheapest saving measured and may be combined with a later step whose compression gain covers its cost.
+
+If the estimates hold, phase 1 removes 55 to 65% of the encoder's instructions, bringing the instruction ratio to matched x264 from 3.8 to about 1.3 to 1.7 and the time ratio to about 1.0 to 1.6. The matched BD-rate gap of +12.6% (Y) is expected to fall mainly on D and E. These figures include 20 to 30% from step 5, which the measurement above does not support.
 
 ### Phase 2: x264 medium's coding tools
 
