@@ -151,21 +151,29 @@ fn score_rows(
     Ok(Some(score))
 }
 
-struct Motions {
+pub(super) struct Motions {
     seen: [Option<Ranked>; 99],
     len: usize,
     ranked: [Option<Ranked>; 4],
     integer: Option<Ranked>,
+    predicted: Tile,
 }
 
 impl Motions {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             seen: [None; 99],
             len: 0,
             ranked: [None; 4],
             integer: None,
+            predicted: Tile::empty(),
         }
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+        self.ranked = [None; 4];
+        self.integer = None;
     }
 
     fn insert(&mut self, value: Ranked) -> Result<()> {
@@ -285,10 +293,10 @@ impl Search<'_> {
                 cutoff,
             )?
         } else {
-            let mut tile = Tile::empty();
+            let tile = &mut motions.predicted;
             predict(
                 self.reference,
-                &mut tile,
+                tile,
                 Part { mv, ..part },
                 self.mx,
                 self.my,
@@ -468,47 +476,45 @@ impl Search<'_> {
         self.decision.candidate(luma, chroma, Some(inter), 0)
     }
 
-    fn evaluate(&self, mut inter: Inter) -> Result<Candidate> {
+    #[cfg(test)]
+    fn evaluated(&self, inter: Inter) -> Result<Candidate> {
+        let mut candidate = Candidate::empty();
+        self.evaluate(&mut candidate, inter)?;
+        Ok(candidate)
+    }
+
+    fn evaluate(&self, slot: &mut Candidate, mut inter: Inter) -> Result<()> {
         #[cfg(test)]
         tests::EVALUATIONS.with(|count| count.set(count.get() + 1));
         if !motion::admitted(self.previous, inter.len) {
             return Err(Error::Syntax);
         }
         inter.derive(self.border)?;
-        let mut luma = Luma {
-            mode: None,
-            modes: [2; 16],
-            levels: [[0; 16]; 16],
-            dc: [0; 16],
-            tile: Tile::empty(),
-        };
-        let mut chroma_tiles = [Tile::empty(), Tile::empty()];
+        let Candidate { luma, chroma, .. } = slot;
+        luma.mode = None;
+        luma.modes = [2; 16];
+        luma.dc = [0; 16];
         for &part in inter.parts.iter().take(inter.len) {
             predict(self.reference, &mut luma.tile, part, self.mx, self.my, 0)?;
-            for (c, tile) in chroma_tiles.iter_mut().enumerate() {
+            for (c, tile) in chroma.tiles.iter_mut().enumerate() {
                 predict(self.reference, tile, part, self.mx, self.my, c + 1)?;
             }
         }
-        let chroma = if inter.skip {
-            Chroma {
-                mode: 0,
-                levels: [[[0; 16]; 4]; 2],
-                dc: [[0; 4]; 2],
-                tiles: chroma_tiles,
-            }
+        if inter.skip {
+            luma.levels = [[0; 16]; 16];
+            chroma.mode = 0;
+            chroma.levels = [[[0; 16]; 4]; 2];
+            chroma.dc = [[0; 4]; 2];
         } else {
             let quant = t::Quant::of(self.decision.qp)?;
             for (k, levels) in luma.levels.iter_mut().enumerate() {
                 let (x, y) = xy(k);
                 *levels = luma.tile.code(self.decision.source, x, y, quant)?;
             }
-            chroma_residual(
-                &chroma_tiles,
-                self.decision.csources,
-                t::chroma_qp(self.decision.qp),
-            )?
-        };
-        self.decision.candidate(luma, chroma, Some(inter), 0)
+            chroma.residual(self.decision.csources, t::chroma_qp(self.decision.qp))?;
+        }
+        slot.inter = Some(inter);
+        self.decision.score(slot, 0)
     }
 
     #[cfg(test)]
@@ -585,8 +591,14 @@ impl Search<'_> {
         Ok(result)
     }
 
-    fn compact(&self, part: Part, predictor: Mv, seeds: &[Option<Mv>]) -> Result<Ranked> {
-        let mut motions = Motions::new();
+    fn compact(
+        &self,
+        motions: &mut Motions,
+        part: Part,
+        predictor: Mv,
+        seeds: &[Option<Mv>],
+    ) -> Result<Ranked> {
+        motions.clear();
         let rounded = |mv: Mv| Mv {
             x: (mv.x + 2).div_euclid(4) * 4,
             y: (mv.y + 2).div_euclid(4) * 4,
@@ -595,7 +607,7 @@ impl Search<'_> {
             .into_iter()
             .chain(seeds.iter().flatten().map(|&mv| rounded(mv)))
         {
-            self.score(part, mv, predictor, &mut motions)?;
+            self.score(part, mv, predictor, motions)?;
         }
         let quantum = (part.width * part.height) as u64 * (1u64 << (self.decision.qp / 6));
         let near = |motions: &Motions| {
@@ -603,7 +615,7 @@ impl Search<'_> {
                 .integer
                 .is_some_and(|best| best.0 * NEAR_DIVISOR <= quantum)
         };
-        if !near(&motions) {
+        if !near(motions) {
             for _ in 0..HEXAGON_ROUNDS {
                 let origin = motions.integer.ok_or(Error::Internal)?.2;
                 for (dx, dy) in [(8, 0), (-8, 0), (4, 8), (-4, 8), (4, -8), (-4, -8)] {
@@ -614,7 +626,7 @@ impl Search<'_> {
                             y: origin.y + dy,
                         },
                         predictor,
-                        &mut motions,
+                        motions,
                     )?;
                 }
                 if motions.integer.ok_or(Error::Internal)?.2 == origin {
@@ -630,12 +642,12 @@ impl Search<'_> {
                         y: origin.y + dy,
                     },
                     predictor,
-                    &mut motions,
+                    motions,
                 )?;
             }
         }
         let mut centre = motions.integer.ok_or(Error::Internal)?;
-        let steps: &[i32] = if near(&motions) { &[2] } else { &[2, 1] };
+        let steps: &[i32] = if near(motions) { &[2] } else { &[2, 1] };
         for &step in steps {
             let origin = centre.2;
             for (dx, dy) in [(step, 0), (-step, 0), (0, step), (0, -step)] {
@@ -646,7 +658,7 @@ impl Search<'_> {
                         y: origin.y + dy,
                     },
                     predictor,
-                    &mut motions,
+                    motions,
                 )? {
                     centre = centre.min(value);
                 }
@@ -674,10 +686,10 @@ impl Search<'_> {
             }
             #[cfg(test)]
             tests::RESCORES.with(|count| count.set(count.get() + 1));
-            let mut tile = Tile::empty();
+            let tile = &mut motions.predicted;
             let mut proposed = part;
             proposed.mv = mv;
-            predict(self.reference, &mut tile, proposed, self.mx, self.my, 0)?;
+            predict(self.reference, tile, proposed, self.mx, self.my, 0)?;
             let cost = tile.satd(self.decision.source, part.x, part.y, part.width)?
                 + (1u64 << (self.decision.qp / 6)) * bits as u64;
             let value = (cost, bits, mv);
@@ -730,6 +742,7 @@ impl Search<'_> {
 
     fn propose(
         &self,
+        motions: &mut Motions,
         layout: Layout,
         ceiling: Option<u64>,
         seed: Option<Mv>,
@@ -756,7 +769,8 @@ impl Search<'_> {
                 .colocated
                 .filter(|mb| !mb.intra)
                 .and_then(|mb| mb.vectors.get(part.y / 4 * 4 + part.x / 4).copied());
-            let (cost, _, mv) = self.compact(*part, predictor, &[a, b, c, colocated, seed])?;
+            let (cost, _, mv) =
+                self.compact(motions, *part, predictor, &[a, b, c, colocated, seed])?;
             rank += cost;
             part.mv = mv;
             motion::commit(&mut grid, *part)?;
@@ -791,9 +805,22 @@ impl Search<'_> {
         Ok(true)
     }
 
-    pub(super) fn candidates(
+    #[cfg(test)]
+    fn candidates_best(
         &self,
         best: &mut Option<Candidate>,
+        refusal: &mut Error,
+    ) -> Result<IntraScope> {
+        let mut slots = Slots::seeded(best.take());
+        let result = self.candidates(&mut slots, &mut Motions::new(), refusal);
+        *best = slots.best().cloned();
+        result
+    }
+
+    pub(super) fn candidates(
+        &self,
+        slots: &mut Slots,
+        motions: &mut Motions,
         refusal: &mut Error,
     ) -> Result<IntraScope> {
         let mut settled = false;
@@ -804,21 +831,22 @@ impl Search<'_> {
                 let mut skip = Inter::new(Layout::Whole)?;
                 skip.skip = true;
                 skip.parts.first_mut().ok_or(Error::Internal)?.mv = mv;
-                match self.evaluate(skip) {
-                    Ok(c) => {
-                        let quiet = self.quiet(&c)?;
-                        let cost = c.key.cost;
-                        consider(best, c);
+                match self.evaluate(slots.trial(), skip) {
+                    Ok(()) => {
+                        let trial = slots.trial();
+                        let quiet = self.quiet(trial)?;
+                        let cost = trial.key.cost;
+                        slots.keep();
                         if quiet {
                             return Ok(IntraScope::None);
                         }
                         let mut inter = Inter::new(Layout::Whole)?;
                         inter.parts.first_mut().ok_or(Error::Internal)?.mv = mv;
                         coded = Some(mv);
-                        match self.evaluate(inter) {
-                            Ok(c) => {
-                                settled = c.key.cost >= cost;
-                                consider(best, c);
+                        match self.evaluate(slots.trial(), inter) {
+                            Ok(()) => {
+                                settled = slots.trial().key.cost >= cost;
+                                slots.keep();
                             }
                             Err(Error::Coefficient | Error::Syntax) => {}
                             Err(Error::MacroblockLimit) => *refusal = Error::MacroblockLimit,
@@ -831,8 +859,8 @@ impl Search<'_> {
                 }
             }
         }
-        let ceiling = best.as_ref().map(|candidate| candidate.key.cost);
-        let whole = self.propose(Layout::Whole, ceiling, None)?;
+        let ceiling = slots.best().map(|candidate| candidate.key.cost);
+        let whole = self.propose(motions, Layout::Whole, ceiling, None)?;
         let bound = if settled {
             SETTLED_SPLIT_SATD
         } else {
@@ -843,6 +871,7 @@ impl Search<'_> {
             .is_none_or(|plan| plan.2 > bound << (self.decision.qp / 6))
         {
             self.propose(
+                motions,
                 Layout::Sub([0; 4]),
                 ceiling,
                 whole
@@ -875,16 +904,14 @@ impl Search<'_> {
                 continue;
             }
             let floor = self.syntax_floor(bits)?;
-            if best
-                .as_ref()
+            if slots
+                .best()
                 .is_some_and(|candidate| candidate.key.cost < floor)
             {
                 continue;
             }
-            match self.evaluate(inter) {
-                Ok(candidate) => {
-                    consider(best, candidate);
-                }
+            match self.evaluate(slots.trial(), inter) {
+                Ok(()) => slots.keep(),
                 Err(Error::Coefficient | Error::Syntax) => {}
                 Err(Error::MacroblockLimit) => *refusal = Error::MacroblockLimit,
                 Err(e) => return Err(e),
@@ -893,7 +920,7 @@ impl Search<'_> {
         Ok(if settled {
             IntraScope::Sixteen
         } else {
-            IntraScope::Quick(rank.filter(|_| best.is_some()))
+            IntraScope::Quick(rank.filter(|_| slots.best().is_some()))
         })
     }
 }
@@ -970,7 +997,9 @@ mod tests {
             for _ in 0..2 {
                 PROBES.with(|count| count.set(0));
                 RESCORES.with(|count| count.set(0));
-                let value = search.compact(part, predictor, &[]).unwrap();
+                let value = search
+                    .compact(&mut Motions::new(), part, predictor, &[])
+                    .unwrap();
                 assert!(value.2.valid());
                 assert!(value.2.difference(predictor).is_ok());
                 assert!(PROBES.with(|count| count.get()) <= PART_PROBES);
@@ -1057,8 +1086,8 @@ mod tests {
                         merged.motion().unwrap().vectors,
                         original.motion().unwrap().vectors
                     );
-                    let before = search.evaluate(original).unwrap();
-                    let after = search.evaluate(merged).unwrap();
+                    let before = search.evaluated(original).unwrap();
+                    let after = search.evaluated(merged).unwrap();
                     assert_eq!(before.luma.tile.0, after.luma.tile.0);
                     assert_eq!(before.luma.levels, after.luma.levels);
                     assert_eq!(before.chroma.levels, after.chroma.levels);
@@ -1118,11 +1147,14 @@ mod tests {
                 previous: 0,
                 colocated: None,
             };
-            let whole = search.propose(Layout::Whole, None, None).unwrap().unwrap();
+            let whole = search
+                .propose(&mut Motions::new(), Layout::Whole, None, None)
+                .unwrap()
+                .unwrap();
             assert_eq!(whole.2 > SPLIT_SATD << (28 / 6), searches == 2);
             SEARCHES.with(|count| count.set(0));
             search
-                .candidates(&mut None, &mut Error::Coefficient)
+                .candidates_best(&mut None, &mut Error::Coefficient)
                 .unwrap();
             assert_eq!(SEARCHES.with(|count| count.get()), searches);
         }
@@ -1179,10 +1211,13 @@ mod tests {
                     previous: 0,
                     colocated: None,
                 };
-                let whole = search.propose(Layout::Whole, None, None).unwrap().unwrap();
+                let whole = search
+                    .propose(&mut Motions::new(), Layout::Whole, None, None)
+                    .unwrap()
+                    .unwrap();
                 SEARCHES.with(|count| count.set(0));
                 let scope = search
-                    .candidates(&mut None, &mut Error::Coefficient)
+                    .candidates_best(&mut None, &mut Error::Coefficient)
                     .unwrap();
                 let settled = scope == IntraScope::Sixteen;
                 let bound = if settled { 4 * SPLIT_SATD } else { SPLIT_SATD } << (qp / 6);
@@ -1239,7 +1274,7 @@ mod tests {
             PROBES.with(|count| count.set(0));
             let mut best = None;
             let scope = search
-                .candidates(&mut best, &mut Error::Coefficient)
+                .candidates_best(&mut best, &mut Error::Coefficient)
                 .unwrap();
             assert!(best.unwrap().inter.unwrap().skip);
             assert_eq!(EVALUATIONS.with(|count| count.get()), evaluations);
@@ -1259,13 +1294,13 @@ mod tests {
             let floor = search.syntax_floor(3).unwrap();
             assert!(
                 search
-                    .propose(Layout::Whole, Some(floor - 1), None)
+                    .propose(&mut Motions::new(), Layout::Whole, Some(floor - 1), None)
                     .unwrap()
                     .is_none()
             );
             assert!(
                 search
-                    .propose(Layout::Whole, Some(floor), None)
+                    .propose(&mut Motions::new(), Layout::Whole, Some(floor), None)
                     .unwrap()
                     .is_some()
             );
@@ -1322,13 +1357,13 @@ mod tests {
                 };
                 let mut skip = Inter::new(Layout::Whole).unwrap();
                 skip.skip = true;
-                let candidate = search.evaluate(skip.clone()).unwrap();
+                let candidate = search.evaluated(skip.clone()).unwrap();
                 assert_eq!(candidate.key.cost == floor, equality);
                 let mut expected = Some(candidate);
                 consider(
                     &mut expected,
                     decision
-                        .quick_intra(
+                        .quick(
                             &base,
                             &csources,
                             intra_availability(search.border),
@@ -1336,10 +1371,10 @@ mod tests {
                         )
                         .unwrap(),
                 );
-                let mut best = Some(search.evaluate(skip).unwrap());
+                let mut best = Some(search.evaluated(skip).unwrap());
                 super::super::tests::INTRA_PAIRS.with(|count| count.set(0));
                 decision
-                    .intra(
+                    .intra_best(
                         &base,
                         &csources,
                         intra_availability(search.border),
@@ -1408,7 +1443,10 @@ mod tests {
                 previous: 0,
                 colocated,
             };
-            let (_, inter, _) = search.propose(layout, None, seed).unwrap().unwrap();
+            let (_, inter, _) = search
+                .propose(&mut Motions::new(), layout, None, seed)
+                .unwrap()
+                .unwrap();
             inter.motion().unwrap().vectors
         };
         assert_eq!(chosen(Some(&moving), Layout::Whole, None), [far; 16]);
@@ -1452,7 +1490,7 @@ mod tests {
             EVALUATIONS.with(|count| count.set(0));
             let mut best = None;
             search
-                .candidates(&mut best, &mut Error::Coefficient)
+                .candidates_best(&mut best, &mut Error::Coefficient)
                 .unwrap();
             assert!(PROBES.with(|count| count.get()) <= 5 * PART_PROBES);
             assert!(EVALUATIONS.with(|count| count.get()) <= 3);
@@ -1488,10 +1526,17 @@ mod tests {
             Mv { x: 8191, y: 2047 },
         ] {
             PROBES.with(|count| count.set(0));
-            let selected = search.compact(part, predictor, &[]).unwrap();
+            let selected = search
+                .compact(&mut Motions::new(), part, predictor, &[])
+                .unwrap();
             assert_eq!(selected.2, predictor);
             assert!(PROBES.with(|count| count.get()) <= PART_PROBES);
-            assert_eq!(search.compact(part, predictor, &[]).unwrap(), selected);
+            assert_eq!(
+                search
+                    .compact(&mut Motions::new(), part, predictor, &[])
+                    .unwrap(),
+                selected
+            );
         }
     }
 
@@ -1651,7 +1696,7 @@ mod tests {
                         };
                         let mut skip = Inter::new(Layout::Whole).unwrap();
                         skip.skip = true;
-                        let skip = search.evaluate(skip).unwrap();
+                        let skip = search.evaluated(skip).unwrap();
                         let quiet = search.quiet(&skip).unwrap();
                         assert_eq!(
                             quiet,
@@ -1659,8 +1704,9 @@ mod tests {
                             "QP {qp}, plane {plane}, pattern {pattern}, amplitude {amplitude}"
                         );
                         if quiet {
-                            let coded =
-                                search.evaluate(Inter::new(Layout::Whole).unwrap()).unwrap();
+                            let coded = search
+                                .evaluated(Inter::new(Layout::Whole).unwrap())
+                                .unwrap();
                             assert!(coded.luma.levels.iter().flatten().all(|&v| v == 0));
                             assert!(
                                 coded
@@ -1752,7 +1798,7 @@ mod tests {
                 let mut best = None;
                 SEARCHES.with(|count| count.set(0));
                 let scope = search
-                    .candidates(&mut best, &mut Error::Coefficient)
+                    .candidates_best(&mut best, &mut Error::Coefficient)
                     .unwrap();
                 let count = SEARCHES.with(|count| count.get());
                 assert_eq!(count == 0, changed < 4, "{qp} {changed}");
@@ -2501,7 +2547,7 @@ mod tests {
                         for mv in [Mv::default(), Mv { x: -7, y: 5 }, Mv { x: 8191, y: -2048 }] {
                             let mut trial = base.clone();
                             trial.parts[index].mv = mv;
-                            let complete = search.evaluate(trial.clone());
+                            let complete = search.evaluated(trial.clone());
                             let cached = search.evaluate_part(trial, index, &prepared);
                             match (complete, cached) {
                                 (Ok(complete), Ok(cached)) => {
@@ -2769,7 +2815,7 @@ mod tests {
                             y: (i % 5) as i32 * 2 - 3,
                         };
                     }
-                    let candidate = search.evaluate(inter).unwrap();
+                    let candidate = search.evaluated(inter).unwrap();
                     let mut writer = Bits::new(100_000);
                     syntax::slice(
                         &mut writer,
@@ -2984,29 +3030,29 @@ mod tests {
             .unwrap();
         let mut skip = Inter::new(Layout::Whole).unwrap();
         skip.skip = true;
-        let cheap = search.evaluate(skip.clone()).unwrap();
+        let cheap = search.evaluated(skip.clone()).unwrap();
         assert!(cheap.key < intra.key);
         let forbidden = Search {
             previous: 16,
             colocated: None,
             ..search
         };
-        assert!(matches!(forbidden.evaluate(skip), Err(Error::Syntax)));
+        assert!(matches!(forbidden.evaluated(skip), Err(Error::Syntax)));
         let mut best = Some(intra);
         forbidden
-            .candidates(&mut best, &mut Error::Coefficient)
+            .candidates_best(&mut best, &mut Error::Coefficient)
             .unwrap();
         assert!(best.unwrap().inter.is_none());
         let fine = Inter::new(Layout::Sub([3; 4])).unwrap();
         assert_eq!(fine.len, 16);
-        assert!(search.evaluate(fine.clone()).is_ok());
+        assert!(search.evaluated(fine.clone()).is_ok());
         assert!(matches!(
             Search {
                 previous: 1,
                 colocated: None,
                 ..search
             }
-            .evaluate(fine),
+            .evaluated(fine),
             Err(Error::Syntax)
         ));
     }
@@ -3087,7 +3133,7 @@ mod tests {
                 },
                 ..base
             };
-            assert!(search.evaluate(skip).is_ok());
+            assert!(search.evaluated(skip).is_ok());
         }
     }
 

@@ -248,6 +248,24 @@ impl<'a> Plane<'a> {
             .copied()
             .ok_or(Error::Internal)
     }
+
+    pub(crate) fn copy_row(self, out: &mut [u8], x: usize, y: usize) -> Result<()> {
+        let start = y.min(self.height - 1) * self.stride;
+        let row = self
+            .bytes
+            .get(start..start + self.width)
+            .ok_or(Error::Internal)?;
+        if let Some(samples) = row.get(x..x + out.len()) {
+            out.copy_from_slice(samples);
+            return Ok(());
+        }
+        for (i, sample) in out.iter_mut().enumerate() {
+            *sample = *row
+                .get((x + i).min(self.width - 1))
+                .ok_or(Error::Internal)?;
+        }
+        Ok(())
+    }
 }
 
 /// The three visible, progressive 4:2:0 planes in Y, Cb, Cr order.

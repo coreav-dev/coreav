@@ -3,11 +3,11 @@
 use crate::{Error, Result};
 use std::sync::{Mutex, OnceLock, mpsc};
 
-pub(crate) fn fill<T: Send + Sync>(
+pub(crate) fn fill<T: Send + Sync, W: Default>(
     width: usize,
     height: usize,
     threads: usize,
-    compute: impl Fn(usize, &[OnceLock<T>]) -> Result<()> + Sync,
+    compute: impl Fn(&mut W, usize, &[OnceLock<T>]) -> Result<()> + Sync,
     mut consume: impl FnMut(usize, &[OnceLock<T>]) -> Result<()>,
     prepare: impl Fn(&[OnceLock<T>]) -> Result<()> + Sync,
 ) -> Result<Vec<OnceLock<T>>> {
@@ -23,8 +23,9 @@ pub(crate) fn fill<T: Send + Sync>(
     let workers = threads.min(height).min(width.div_ceil(2));
     if workers == 1 {
         return std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut workspace = W::default();
             for address in 0..table.len() {
-                compute(address, &table)?;
+                compute(&mut workspace, address, &table)?;
             }
             for row in 0..height {
                 consume(row, &table)?;
@@ -60,6 +61,7 @@ pub(crate) fn fill<T: Send + Sync>(
         }
     };
     let work = |complete: mpsc::SyncSender<()>| {
+        let mut workspace = W::default();
         loop {
             let row = next_row.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if row >= height {
@@ -87,7 +89,7 @@ pub(crate) fn fill<T: Send + Sync>(
                             }
                         }
                         let address = row * width + x;
-                        compute(address, &table)?;
+                        compute(&mut workspace, address, &table)?;
                         if row + 1 < height {
                             progress
                                 .get(row)
@@ -184,7 +186,7 @@ fn run<T: Send + Sync>(
         width,
         height,
         threads,
-        |address, table| {
+        |_: &mut (), address, table| {
             table
                 .get(address)
                 .ok_or(Error::Internal)?
@@ -220,7 +222,7 @@ mod tests {
                 12,
                 8,
                 threads,
-                |address, table| {
+                |_: &mut (), address, table| {
                     compute_threads
                         .lock()
                         .unwrap()
@@ -294,7 +296,7 @@ mod tests {
                             12,
                             8,
                             threads,
-                            |address, table| {
+                            |_: &mut (), address, table| {
                                 calls.fetch_add(1, Ordering::Relaxed);
                                 if decision_failure && address == 95 {
                                     return Err(Error::Coefficient);
@@ -341,7 +343,7 @@ mod tests {
                 width,
                 8,
                 threads,
-                |address, table| {
+                |_: &mut (), address, table| {
                     if address == width {
                         ready
                             .lock()
@@ -391,7 +393,7 @@ mod tests {
                             12,
                             8,
                             threads,
-                            |address, table| {
+                            |_: &mut (), address, table| {
                                 calls.fetch_add(1, Ordering::Relaxed);
                                 if Some(address) == decision_failure {
                                     return Err(Error::Coefficient);

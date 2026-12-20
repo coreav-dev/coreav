@@ -93,10 +93,12 @@ impl<'a> Neighbours<'a> {
                 .ok_or(Error::Internal)?;
         }
         for y in 0..n {
-            for x in 0..n {
-                *input.0.get_mut(Tile::at(x, y)).ok_or(Error::Internal)? =
-                    source.sample(mx * n + x, my * n + y)?;
-            }
+            let at = Tile::at(0, y);
+            source.copy_row(
+                input.0.get_mut(at..at + n).ok_or(Error::Internal)?,
+                mx * n,
+                my * n + y,
+            )?;
         }
         Ok(())
     }
@@ -131,7 +133,7 @@ pub(super) fn decide(
         width,
         e.coded_height / 16,
         e.threads,
-        |address, table| {
+        |workspace: &mut Workspace, address, table| {
             let (mx, my) = (address % width, address / width);
             let neighbours = Neighbours::at(table, address, width)?;
             let border = Border {
@@ -170,7 +172,13 @@ pub(super) fn decide(
                     .map_or(0, |i| i.len as u8)
             };
             let previous = motion::row_previous(previous, mx == 0, mx + 1 == width);
-            let mut best = None;
+            let Workspace {
+                slots,
+                motions,
+                prediction,
+                scratch,
+            } = workspace;
+            slots.clear();
             let mut refusal = Error::Coefficient;
             let scope = if slice.idr {
                 IntraScope::Exhaustive
@@ -184,22 +192,26 @@ pub(super) fn decide(
                     previous,
                     colocated: e.previous_motion.get(address),
                 }
-                .candidates(&mut best, &mut refusal)?
+                .candidates(slots, motions, &mut refusal)?
             };
             let available = intra_availability(border);
-            decision.intra(&base, &cbases, available, scope, &mut best, &mut refusal)?;
-            let candidate = decision.refine_levels(
-                best.ok_or(refusal)?,
-                &base,
-                &cbases,
-                available,
-                e.reference.as_ref(),
-                (mx, my),
-            )?;
+            decision.intra(slots, &base, &cbases, available, scope, &mut refusal)?;
+            let candidate = slots.best_mut().ok_or(refusal)?;
+            if candidate.refinable() {
+                prediction.reset(
+                    candidate,
+                    &base,
+                    &cbases,
+                    available,
+                    e.reference.as_ref(),
+                    (mx, my),
+                )?;
+                decision.refine_levels(candidate, prediction, scratch)?;
+            }
             table
                 .get(address)
                 .ok_or(Error::Internal)?
-                .set(candidate)
+                .set(candidate.clone())
                 .map_err(|_| Error::Internal)
         },
         consume,
