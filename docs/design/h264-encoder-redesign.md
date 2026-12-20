@@ -50,7 +50,7 @@ Instructions executed, one thread, host 2:
 | E-28 | 15.74 | 4.07 | 3.87 | 5.88 | 2.68 |
 | Mean ratio | | | 3.78 | | 2.48 |
 
-What limits these numbers: the native encoder is bound by its instruction count, not by memory or I/O; it retires more instructions per cycle than x264, which is why the instruction ratio exceeds the time ratio. The hosts are shared cloud machines whose CPU model changes from run to run, so wall ratios move by about 20% between hosts, while instruction ratios do not depend on the host. x264 uses AVX-512 where the CPU has it, which is worth 4 to 10% of its time on host 2; the native encoder's vector kernels are AVX2. The median spread within a timing cell was 3% on host 1 and 7% on host 2. x264 medium limited to AVX2 produced different bytes from its AVX-512 run in 30 of 780 timed calls; its timing is reported, its streams are not used.
+What limits these numbers: the native encoder is bound by its instruction count, not by memory or I/O; it retires more instructions per cycle than x264, which is why the instruction ratio exceeds the time ratio. The hosts are shared cloud machines whose CPU model changes from run to run, so wall ratios move by about 20% between hosts. Instruction counts barely move with load, but they compare directly only between runs that execute the same instruction-set and library path, which is why x264 is always counted capped at AVX2. x264 uses AVX-512 where the CPU has it, which is worth 4 to 10% of its time on host 2; the native encoder's vector kernels are AVX2. The median spread within a timing cell was 3% on host 1 and 7% on host 2. x264 medium limited to AVX2 produced different bytes from its AVX-512 run in 30 of 780 timed calls; its timing is reported, its streams are not used.
 
 ### Compression
 
@@ -139,7 +139,7 @@ Each step is one pull request. A step's ceiling is counted before it is built (d
 | 7 | Remaining vector kernels: four-candidate SAD, 8x8 Hadamard, half-sample filter, deblocking rows; NEON twins under the encoder kernel policy | Identical | 5 to 10% | None |
 | 8 | Deblocking and final entropy coding of finished rows on workers instead of the caller | Identical | Default threads only: toward x264's 2.1 times scaling from the current 1.9 | None |
 
-If the estimates hold, phase 1 removes 55 to 65% of the encoder's instructions, bringing the instruction ratio to matched x264 from 3.8 to about 1.3 to 1.7 and the time ratio to about 1.0 to 1.4. The matched BD-rate gap of +12.6% (Y) is expected to fall mainly on D and E.
+If the estimates hold, phase 1 removes 55 to 65% of the encoder's instructions, bringing the instruction ratio to matched x264 from 3.8 to about 1.3 to 1.7 and the time ratio to about 1.0 to 1.6. The matched BD-rate gap of +12.6% (Y) is expected to fall mainly on D and E.
 
 ### Phase 2: x264 medium's coding tools
 
@@ -154,9 +154,9 @@ If the estimates hold, phase 1 removes 55 to 65% of the encoder's instructions, 
 | 15 | Rate-distortion quantization for CABAC on the final macroblock | Changes | Slower final coding | −2 to −5% |
 | 16 | Overlapping pictures with a fixed row lag | Identical across thread counts | Default threads: needed above four threads | None |
 
-The ranges are typical published gains for each tool on its own; they overlap and are measured, not assumed. Applied to the current +73% (Y) against x264 medium's defaults, they leave roughly −5% to +20% before any phase 1 gain. Phase 1 comes first because each phase 2 tool multiplies the analysis that phase 1 makes cheap; phase 2 then starts without waiting for parity at the matched settings.
+The ranges are typical published gains for each tool on its own; they overlap and are measured, not assumed. Compounded on the current +96% (Y) against x264 medium with PSNR tuning, they would leave about −7% to +46% before any phase 1 gain; because the gains overlap, the result is likely nearer the upper end. Phase 1 comes first because each phase 2 tool multiplies the analysis that phase 1 makes cheap; phase 2 then starts without waiting for parity at the matched settings.
 
-Each step is one implementer thread with one or two review rounds and two or three runs of the step 1 harness (about 35 minutes each on Actions). The open speed pull request that bundles a fused reconstruction kernel, dispatched intra prediction and a settled-split bound touches the same files as steps 2 and 3; it lands first, and step 2 starts from it.
+Each step runs the step 1 harness two or three times (about 35 minutes each on Actions). The open speed pull request that bundles a fused reconstruction kernel, dispatched intra prediction and a settled-split bound touches the same files as steps 2 and 3; it lands first, and step 2 starts from it.
 
 ## Comparison basis
 
@@ -173,4 +173,4 @@ Each step is one implementer thread with one or two review rounds and two or thr
 gh workflow run h264-x264-reference.yml -f candidate=<full sha> -f baseline=<full sha of main>
 ```
 
-It builds `bench/h264-x264-reference/encode.rs` against each commit, prepares A to E, measures with `scripts/h264_x264_reference.py` and uploads `results.json`, `summary.json`, `summary.md` and the native function reports. It stops when a native stream does not decode to its reconstruction or changes with the worker count. Figures from it are shared-host reference figures: compare arms within one run, not across runs.
+It builds `bench/h264-x264-reference/encode.rs` against each commit, prepares A to E, measures with `scripts/h264_x264_reference.py` and uploads `results.json`, `summary.json`, `summary.md` and the native function reports. Every call starts with its outputs removed and must write them, and the pinned FFmpeg decodes without pixel-format conversion and stops on any decoding error. The run stops when a native stream does not decode to its reconstruction or changes with the worker count. An instruction count is kept only when the profiled call writes the same stream as its arm outside Valgrind; x264 is profiled capped at AVX2, because Valgrind exposes no AVX-512. Figures from it are shared-host reference figures: compare arms within one run, not across runs.

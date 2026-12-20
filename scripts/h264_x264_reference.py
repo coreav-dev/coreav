@@ -20,12 +20,15 @@ is measured at every step as well.
 
 `measure` expects `native-candidate` (and `native-baseline` with --baseline),
 `x264`, `ffmpeg` and `ffprobe` in --bin. Every native stream is decoded by the
-pinned FFmpeg and must equal the encoder's reconstruction, and the stream must
-not depend on the worker count; a failure stops the run. Quality uses QP or
+pinned FFmpeg without pixel-format conversion and must equal the encoder's
+reconstruction, and the stream must not depend on the worker count; a failure
+stops the run. Every call starts with its outputs removed and must write them. Quality uses QP or
 CRF 22, 28, 34 and 40; timing uses 22 and 28 at one and the default thread
 count, one warm-up and five retained calls per arm in shuffled order. With
 --profile, Callgrind counts instructions of the native arms and of x264
-matched and medium at one thread, and keeps function reports of the native
+matched and medium at one thread, with x264 capped at AVX2 because Valgrind
+exposes no AVX-512. A count is kept only when the profiled call wrote the stream
+its arm writes outside Valgrind, and function reports are kept for the native
 arms only.
 """
 import argparse
@@ -112,6 +115,24 @@ def command(bins, arm, label, q, threads, source, stream, recon):
     return (['taskset', '-c', '0'] if threads == '1' else []) + argv
 
 
+def decode_command(ffmpeg, stream, decoded):
+    """Strict oracle decode: no pixel-format conversion, no frame-rate change, stop on any error."""
+    return [str(ffmpeg), '-nostdin', '-v', 'error', '-xerror', '-err_detect', 'explode', '-hwaccel', 'none',
+            '-threads', '1', '-c:v', 'h264', '-i', str(stream), '-an', '-c:v', 'rawvideo', '-pix_fmt', '+yuv420p',
+            '-fps_mode', 'passthrough', '-f', 'rawvideo', str(decoded)]
+
+
+def fresh(*paths):
+    for path in paths:
+        path.unlink(missing_ok=True)
+
+
+def produced(path):
+    if not path.is_file() or path.stat().st_size == 0:
+        raise RuntimeError(f'the call wrote no {path.name}')
+    return digest(path)
+
+
 def run(argv, timeout=900):
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     start = time.perf_counter()
@@ -157,6 +178,7 @@ def prepare(args):
     import boto3
     import test_oracle
     ffmpeg = str(test_oracle.require(args.oracle_bin / 'ffmpeg', args.oracle_bin / 'ffprobe').ffmpeg)
+    clean = {k: v for k, v in os.environ.items() if not k.startswith('R2_')}
     client = boto3.client('s3', endpoint_url=os.environ['R2_ENDPOINT'], aws_access_key_id=os.environ['R2_ACCESS_KEY_ID'],
                           aws_secret_access_key=os.environ['R2_SECRET_ACCESS_KEY'], region_name='auto')
     wanted = {spec[0] for spec in INPUTS.values()}
@@ -178,7 +200,7 @@ def prepare(args):
         out = args.work / f'{label}.yuv'
         subprocess.run([ffmpeg, '-nostdin', '-v', 'error', '-y', '-i', str(original), '-vf', chain,
                         '-frames:v', str(FRAMES), '-pix_fmt', 'yuv420p', '-f', 'rawvideo', str(out)],
-                       check=True, timeout=600)
+                       check=True, timeout=600, env=clean)
         original.unlink()
         if digest(out) != prepared:
             raise SystemExit(f'prepared {label} does not match its digest')
@@ -195,13 +217,14 @@ def quality(bins, work, natives):
         for q in QUALITY_QPS:
             for arm in [*natives, *(f'x264-{a}' for a in ANCHORS)]:
                 for threads in THREADS:
+                    fresh(stream, recon, decoded)
                     call = run(command(bins, arm, label, q, threads, source, stream, recon))
-                    subprocess.run([str(bins / 'ffmpeg'), '-nostdin', '-v', 'error', '-y', '-i', str(stream),
-                                    '-f', 'rawvideo', '-pix_fmt', 'yuv420p', str(decoded)], check=True, timeout=600)
+                    written = produced(stream)
+                    subprocess.run(decode_command(bins / 'ffmpeg', stream, decoded), check=True, timeout=600)
                     cell = dict(input=label, q=q, arm=arm, threads=threads, bytes=stream.stat().st_size,
-                                stream=digest(stream), decoded=digest(decoded), planes=plane_errors(source, decoded, w, h))
+                                stream=written, decoded=produced(decoded), planes=plane_errors(source, decoded, w, h))
                     if arm.startswith('native-'):
-                        cell['reconstruction_matches'] = digest(recon) == cell['decoded']
+                        cell['reconstruction_matches'] = produced(recon) == cell['decoded']
                     else:
                         cell['x264_info'] = x264_info(call['stderr'])
                     cells.append(cell)
@@ -223,11 +246,13 @@ def timing(bins, work, natives, cells, seed):
                     shuffled = arms[:]
                     order.shuffle(shuffled)
                     for arm in shuffled:
+                        fresh(stream, recon)
                         call = run(command(bins, arm, label, q, threads, source, stream, recon))
                         key = (label, q, arm.removesuffix('-avx2'), threads)
+                        written = produced(stream)
                         calls.append(dict(input=label, q=q, arm=arm, threads=threads, warmup=round_ == 0,
                                           wall=call['wall'], cpu=call['cpu'], encode=encode_seconds(arm, call),
-                                          stream_matches=digest(stream) == expected[key]))
+                                          stream=written, stream_matches=written == expected[key]))
             print(f'timing {label} {q}', flush=True)
     return calls
 
@@ -239,7 +264,20 @@ def collected(stderr):
     return int(match.group(1))
 
 
-def profile(bins, work, natives, out):
+def profile(bins, work, natives, out, cells, calls):
+    """Instruction totals count only calls that wrote the stream their arm writes outside Valgrind.
+
+    Valgrind exposes no AVX-512, so x264 is profiled with its instruction set capped at
+    AVX2 and must reproduce a one-thread AVX2-capped timing stream; a native stream must
+    equal its one-thread quality stream.
+    """
+    expected = {}
+    for c in cells:
+        if c['threads'] == '1' and c['arm'].startswith('native-'):
+            expected[(c['input'], c['q'], c['arm'])] = {c['stream']}
+    for c in calls:
+        if c['threads'] == '1' and c['arm'].endswith('-avx2'):
+            expected.setdefault((c['input'], c['q'], c['arm'].removesuffix('-avx2')), set()).add(c['stream'])
     rows = []
     reports = out / 'profiles'
     reports.mkdir(parents=True, exist_ok=True)
@@ -248,12 +286,16 @@ def profile(bins, work, natives, out):
         source = work / f'{label}.yuv'
         for q in TIMING_QPS:
             for arm in [*natives, 'x264-matched', 'x264-medium']:
-                argv = command(bins, arm, label, q, '1', source, stream, recon)[3:]
-                record = reports / f'{arm}-{label}-{q}.callgrind'
                 keep = arm.startswith('native-')
+                argv = command(bins, arm if keep else f'{arm}-avx2', label, q, '1', source, stream, recon)[3:]
+                record = reports / f'{arm}-{label}-{q}.callgrind'
+                fresh(stream, recon)
                 call = run(['valgrind', '--tool=callgrind', '--dump-instr=no',
                             f'--callgrind-out-file={record if keep else os.devnull}', *argv], timeout=3600)
-                rows.append(dict(input=label, q=q, arm=arm, instructions=collected(call['stderr'])))
+                if produced(stream) not in expected.get((label, q, arm), ()):
+                    raise RuntimeError(f'{arm} {label} {q}: the profiled stream differs from the stream it writes outside Valgrind')
+                rows.append(dict(input=label, q=q, arm=arm, instructions=collected(call['stderr']),
+                                 asm='native' if keep else 'x264 capped at AVX2'))
                 if keep:
                     for inclusive in ('yes', 'no'):
                         report = subprocess.run(['callgrind_annotate', f'--inclusive={inclusive}', str(record)],
@@ -296,7 +338,7 @@ def measure(args):
     if any(not c['stream_matches'] for c in results['timing'] if c['arm'].startswith('native-')):
         raise SystemExit('a timed native call produced a different stream')
     if args.profile:
-        results['instructions'] = profile(args.bin, args.work, natives, args.out)
+        results['instructions'] = profile(args.bin, args.work, natives, args.out, results['quality'], results['timing'])
     results['host_after'] = host()
     results['complete'] = True
     (args.out / 'results.json').write_text(json.dumps(results, indent=1), encoding='utf-8')
@@ -379,7 +421,7 @@ def markdown(summary):
         lines.append(f"| {arm} | {threads} | {number(row['wall'], False)} | "
                      f"{row['wall_range'][0]:.2f} to {row['wall_range'][1]:.2f} | {number(row['encode'], False)} |")
     if summary['instructions']:
-        lines += ['', '## Instructions (native / other, one thread)', '', '| Against | Ratio |', '|---|---:|']
+        lines += ['', '## Instructions (native / other, one thread, x264 capped at AVX2)', '', '| Against | Ratio |', '|---|---:|']
         lines += [f'| {arm} | {ratio:.3f} |' for arm, ratio in summary['instructions'].items()]
     lines += ['', f"## BD-rate of the native encoder, percent (the target anchor is `{summary['bd_anchor']}`)", '',
               '| Against | Input | Y | U | V | Weighted |', '|---|---|---:|---:|---:|---:|']
