@@ -55,7 +55,7 @@ def step_script():
 
 
 class BuildStep(unittest.TestCase):
-    def run_step(self, old_base=False, stale_decoder=False, **env):
+    def run_step(self, old_base=False, stale_decoder=False, old_head=False, stale_head_decoder=False, **env):
         work = pathlib.Path(tempfile.mkdtemp(prefix="bench-guard-builds-"))
         self.addCleanup(shutil.rmtree, work, ignore_errors=True)
         stubs, temp, repo = work / "stubs", work / "temp", work / "repo"
@@ -80,11 +80,14 @@ class BuildStep(unittest.TestCase):
         write(*(("", "") if old_base else current), "base")
         git("add", "-A")
         git("commit", "-qm", "base")
-        write(*current, "head")
+        write(*(("[profile.dist]\n", "") if old_head else current), "head")
         git("commit", "-qam", "head")
         if stale_decoder:
             (repo / "target/decoder/release").mkdir(parents=True)
             (repo / "target/decoder/release/coreav").write_text("stale\n")
+        if stale_head_decoder:
+            (repo / "target/decoder/dist").mkdir(parents=True)
+            (repo / "target/decoder/dist/coreav").write_text("stale\n")
         github_env = work / "github-env"
         github_env.write_text("")
         environment = {**os.environ, "PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}",
@@ -132,6 +135,12 @@ class BuildStep(unittest.TestCase):
         self.assertNotIn("BASE_DECODER", exported)
         self.assertFalse((temp / "coreav-base-decoder").exists())
         self.assertEqual((temp / "coreav-base").read_text(), "base \n")
+
+    def test_a_head_without_the_fallback_counts_no_stale_decoder(self):
+        result, exported, _, _ = self.run_step(old_head=True, stale_head_decoder=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("DECODER", exported)
+        self.assertIn("BASE_DECODER", exported)
 
     def test_a_push_builds_only_the_head(self):
         result, exported, temp, _ = self.run_step(COMPARE="false")
