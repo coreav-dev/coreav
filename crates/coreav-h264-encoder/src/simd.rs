@@ -38,6 +38,34 @@ impl Avx2 {
             .sum()
     }
 
+    pub(crate) fn sad_x4(
+        self,
+        source: &[u8],
+        source_stride: usize,
+        candidates: [&[u8]; 4],
+        stride: usize,
+        (width, height): (usize, usize),
+    ) -> Option<[u64; 4]> {
+        if !matches!(width, 4 | 8 | 16)
+            || !(1..=16).contains(&height)
+            || source_stride < width
+            || stride < width
+        {
+            return None;
+        }
+        let extent = |stride: usize| (height - 1).checked_mul(stride)?.checked_add(width);
+        let source = source.get(..extent(source_stride)?)?;
+        let extent = extent(stride)?;
+        let [a, b, c, d] = candidates;
+        let candidates = [
+            a.get(..extent)?,
+            b.get(..extent)?,
+            c.get(..extent)?,
+            d.get(..extent)?,
+        ];
+        Some(unsafe { sad_x4(source, source_stride, candidates, stride, width, height) })
+    }
+
     pub(crate) fn satd(self, a: &[u8], b: &[u8], stride: usize, width: usize) -> Option<u64> {
         if !matches!(width, 4 | 8 | 16) || stride < width {
             return None;
@@ -123,4 +151,53 @@ unsafe fn sad4(a: [u8; 4], b: [u8; 4]) -> u64 {
     let a = _mm_cvtsi32_si128(i32::from_le_bytes(a));
     let b = _mm_cvtsi32_si128(i32::from_le_bytes(b));
     _mm_cvtsi128_si64(_mm_sad_epu8(a, b)) as u64
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn sad_x4(
+    source: &[u8],
+    source_stride: usize,
+    candidates: [&[u8]; 4],
+    stride: usize,
+    width: usize,
+    height: usize,
+) -> [u64; 4] {
+    let mut sums = [_mm_setzero_si128(); 4];
+    let mut y = 0;
+    while y < height {
+        let paired = width < 16 && y + 1 < height;
+        let s = unsafe {
+            rows(
+                source.as_ptr().add(y * source_stride),
+                source_stride,
+                width,
+                paired,
+            )
+        };
+        for (sum, candidate) in sums.iter_mut().zip(candidates) {
+            let r = unsafe { rows(candidate.as_ptr().add(y * stride), stride, width, paired) };
+            *sum = _mm_add_epi64(*sum, _mm_sad_epu8(s, r));
+        }
+        y += if paired { 2 } else { 1 };
+    }
+    let mut totals = [0; 4];
+    for (total, sum) in totals.iter_mut().zip(sums) {
+        *total = _mm_cvtsi128_si64(sum) as u64 + _mm_extract_epi64::<1>(sum) as u64;
+    }
+    totals
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn rows(ptr: *const u8, stride: usize, width: usize, paired: bool) -> __m128i {
+    let row = |ptr: *const u8| match width {
+        4 => _mm_cvtsi32_si128(unsafe { ptr.cast::<i32>().read_unaligned() }),
+        8 => unsafe { _mm_loadl_epi64(ptr.cast()) },
+        _ => unsafe { _mm_loadu_si128(ptr.cast()) },
+    };
+    let first = row(ptr);
+    if paired {
+        _mm_unpacklo_epi64(first, row(unsafe { ptr.add(stride) }))
+    } else {
+        first
+    }
 }
