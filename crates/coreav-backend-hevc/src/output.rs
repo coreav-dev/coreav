@@ -433,16 +433,19 @@ impl Output {
                 let target = destination
                     .row_mut(component, row)
                     .ok_or(invalid("prepared HEVC row is short"))?;
-                for (sample, packed) in samples.iter().zip(target.chunks_exact_mut(sample_bytes)) {
-                    if u32::from(*sample) >= 1u32 << info.bit_depth {
-                        return Err(invalid("HEVC output sample exceeds its depth"));
+                if u32::from(samples.iter().fold(0, |high, sample| high.max(*sample)))
+                    >= 1u32 << info.bit_depth
+                {
+                    return Err(invalid("HEVC output sample exceeds its depth"));
+                }
+                if sample_bytes == 1 {
+                    for (packed, sample) in target.iter_mut().zip(samples) {
+                        *packed = *sample as u8;
                     }
-                    packed.copy_from_slice(
-                        sample
-                            .to_le_bytes()
-                            .get(..sample_bytes)
-                            .ok_or(invalid("HEVC sample width"))?,
-                    );
+                } else {
+                    for (packed, sample) in target.chunks_exact_mut(2).zip(samples) {
+                        packed.copy_from_slice(&sample.to_le_bytes());
+                    }
                 }
             }
         }
@@ -529,6 +532,103 @@ mod tests {
             bytes: bytes as u64,
             memory: bytes + 3 * core::mem::size_of::<Plane>(),
         })
+    }
+
+    fn sources(planes: &[Vec<u16>; 3], width: usize, height: usize) -> [IntraPlane<'_>; 3] {
+        core::array::from_fn(|component| {
+            let scale = if component == 0 { 1 } else { 2 };
+            IntraPlane {
+                samples: planes.get(component).map_or(&[][..], Vec::as_slice),
+                width: width / scale,
+                height: height / scale,
+                stride: width / scale,
+            }
+        })
+    }
+
+    #[test]
+    fn packed_rows_match_per_sample_little_endian_samples_and_refuse_excess_depth()
+    -> Result<(), Error> {
+        let (width, height) = (38usize, 22usize);
+        for depth in [8u32, 10] {
+            for window in [[0u32, 0, 0, 0], [2, 1, 3, 2]] {
+                let planes: [Vec<u16>; 3] = core::array::from_fn(|component| {
+                    let scale = if component == 0 { 1 } else { 2 };
+                    (0..width / scale * (height / scale))
+                        .map(|n| ((n * 7 + component * 13) % (1 << depth)) as u16)
+                        .collect()
+                });
+                let info = PictureInfo {
+                    width: width as u32,
+                    height: height as u32,
+                    visible_width: (width as u32) - 2 * (window[0] + window[1]),
+                    visible_height: (height as u32) - 2 * (window[2] + window[3]),
+                    bit_depth: depth,
+                    profile_idc: if depth == 8 { 1 } else { 2 },
+                    ctb_log2: 4,
+                    tiles: false,
+                    wpp: false,
+                    conformance_window: window,
+                    vui: Default::default(),
+                };
+                let bytes = if depth == 8 { 1 } else { 2 };
+                let (visible_width, visible_height) =
+                    (info.visible_width as usize, info.visible_height as usize);
+                let mut destination = Picture::new(
+                    info.visible_width,
+                    info.visible_height,
+                    PixelFormat::Yuv {
+                        chroma: Chroma::Cs420,
+                        depth: depth as u8,
+                    },
+                    vec![
+                        Plane::new(
+                            vec![0; visible_width * visible_height * bytes],
+                            visible_width * bytes,
+                        ),
+                        Plane::new(
+                            vec![0; visible_width * visible_height / 4 * bytes],
+                            visible_width / 2 * bytes,
+                        ),
+                        Plane::new(
+                            vec![0; visible_width * visible_height / 4 * bytes],
+                            visible_width / 2 * bytes,
+                        ),
+                    ],
+                )?;
+                Output::fill_planes(info, sources(&planes, width, height), &mut destination)?;
+                for (component, plane) in planes.iter().enumerate() {
+                    let scale = if component == 0 { 2 } else { 1 };
+                    let stride = width * scale / 2;
+                    let left = window[0] as usize * scale;
+                    let top = window[2] as usize * scale;
+                    for row in 0..visible_height * scale / 2 {
+                        let expected: Vec<u8> = plane
+                            .get((top + row) * stride + left..)
+                            .unwrap_or_default()
+                            .iter()
+                            .take(visible_width * scale / 2)
+                            .flat_map(|sample| sample.to_le_bytes().into_iter().take(bytes))
+                            .collect();
+                        assert_eq!(
+                            destination.row_mut(component, row),
+                            Some(&mut expected.clone()[..])
+                        );
+                    }
+                }
+                let mut excessive = planes.clone();
+                let last = (window[2] as usize * 2 + 1) * width + window[0] as usize * 2 + 1;
+                if let Some(sample) = excessive.get_mut(0).and_then(|plane| plane.get_mut(last)) {
+                    *sample = 1 << depth;
+                }
+                assert_eq!(
+                    Output::fill_planes(info, sources(&excessive, width, height), &mut destination)
+                        .map_err(|error| error.to_string()),
+                    Err(invalid("HEVC output sample exceeds its depth").to_string())
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]
