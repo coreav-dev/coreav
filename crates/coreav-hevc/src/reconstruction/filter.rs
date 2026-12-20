@@ -163,7 +163,12 @@ impl Frame {
     }
 
     fn across(&self, a: [usize; 2], b: [usize; 2]) -> Result<bool> {
+        let log2 = self.info.ctb_log2;
+        let same = a[0] >> log2 == b[0] >> log2 && a[1] >> log2 == b[1] >> log2;
         let a = self.filter_ctu(a[0], a[1])?;
+        if same {
+            return Ok(true);
+        }
         let b = self.filter_ctu(b[0], b[1])?;
         if a.tile != b.tile && !a.across_tiles {
             return Ok(false);

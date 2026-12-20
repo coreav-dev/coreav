@@ -809,6 +809,7 @@ impl Frame {
         Ok(location)
     }
 
+    #[cfg(test)]
     pub(super) fn cell_index(&self, x: usize, y: usize) -> Result<usize> {
         if x >= self.info.width as usize || y >= self.info.height as usize {
             return Err(Error::InvalidData("intra_cell_address"));
@@ -1768,35 +1769,25 @@ impl Walker<'_, '_, '_> {
                 .ok_or(Error::InvalidData("intra_transform_size"))?
                 .fill(0);
         }
-        kernels::add_residual(
-            self.frame.depth,
-            Block::new(&self.frame.scratch.prediction, side, size)?,
-            Block::new(&self.frame.scratch.residual, side, size)?,
-            BlockMut::new(&mut self.frame.scratch.output, side, size)?,
-        )?;
         let scale = if block.component == 0 { 1 } else { 2 };
         let width = self.frame.info.width as usize / scale;
         let origin = self.rows.offset(block.component, width)?;
+        let dest = (block.area.y * width + block.area.x)
+            .checked_sub(origin)
+            .ok_or(Error::InvalidData("intra_sample_address"))?;
         let plane = self
             .frame
             .planes
             .get_mut(block.component)
-            .ok_or(Error::InvalidData("intra_plane"))?;
-        for y in 0..side {
-            let dest = ((block.area.y + y) * width + block.area.x)
-                .checked_sub(origin)
-                .ok_or(Error::InvalidData("intra_sample_address"))?;
-            plane
-                .get_mut(dest..dest + side)
-                .ok_or(Error::InvalidData("intra_sample_address"))?
-                .copy_from_slice(
-                    self.frame
-                        .scratch
-                        .output
-                        .get(y * side..(y + 1) * side)
-                        .ok_or(Error::InvalidData("intra_transform_size"))?,
-                );
-        }
+            .ok_or(Error::InvalidData("intra_plane"))?
+            .get_mut(dest..)
+            .ok_or(Error::InvalidData("intra_sample_address"))?;
+        kernels::add_residual(
+            self.frame.depth,
+            Block::new(&self.frame.scratch.prediction, side, size)?,
+            Block::new(&self.frame.scratch.residual, side, size)?,
+            BlockMut::new(plane, width, size)?,
+        )?;
         self.mark(
             Area {
                 x: block.area.x * scale,

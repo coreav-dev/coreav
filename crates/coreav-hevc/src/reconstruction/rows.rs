@@ -112,16 +112,14 @@ pub(super) struct SampleRows<'a> {
 
 impl SampleRows<'_> {
     pub(super) fn cell_index(self, frame: &Frame, x: usize, y: usize) -> Result<usize> {
+        let width = frame.info.width as usize;
+        if x >= width || y >= frame.info.height as usize || y < self.origin {
+            return Err(Error::InvalidData("intra_cell_address"));
+        }
         if self.origin % 4 != 0 {
             return Err(Error::InvalidData("row_origin"));
         }
-        let offset = (self.origin / 4)
-            .checked_mul(frame.info.width as usize / 4)
-            .ok_or(Error::Limit("row_address"))?;
-        frame
-            .cell_index(x, y)?
-            .checked_sub(offset)
-            .ok_or(Error::InvalidData("intra_cell_address"))
+        Ok((y - self.origin) / 4 * (width / 4) + x / 4)
     }
 
     pub(super) fn cell(self, frame: &Frame, x: usize, y: usize) -> Result<&Cell> {
