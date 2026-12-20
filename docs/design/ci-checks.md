@@ -478,6 +478,21 @@ least recently used entries. `Swatinem/rust-cache` saves on main only
 (`save-if`), so a pull request restores what main last built. Its default
 key is one entry per job id, toolchain and `Cargo.lock`.
 
+- **`ci-cache.yml` runs `ci.yml` on main once a day**, by hand
+  (`workflow_dispatch`), which no filter or reuse skips. A push to main
+  that the merge queue already tested runs only the gates, `bench-guard`
+  and `main-cache`, so without it `check`, `msrv`, `check-macos`,
+  `check-windows`, `isobmff-command-compat` and `svt-av1` never saved from
+  main, and every pull request started them cold. The run takes the
+  account's runners for one `ci.yml` run a day, at a quiet hour.
+- **The encoder programs and the SVT-AV1 build are saved from main only**
+  (`actions/cache/restore` and a `save` step on main): an entry a pull
+  request or a merge group saves can be read by no other ref, and each
+  repeated main's, 15 copies of each at a time. The H.264 conformance zips
+  still save from every ref, partial downloads included, so that a pull
+  request does not download them again on each push while the publisher
+  is down.
+
 - **The other ISO base media jobs restore it too** (`isobmff-writers`,
   `isobmff-decode`, `isobmff-transcode`, `transcode-compat-shard`). `isobmff-decode`, `isobmff-transcode` and `transcode-compat-shard` use the build
   with the FFmpeg fallback, dav1d and libvpx (`target/fallback`), which
