@@ -92,6 +92,59 @@ pub(crate) fn sad_x4(
     Ok(totals)
 }
 
+/// The sums of absolute differences between one `width` by `height` source
+/// block and four candidate blocks, each the rounded average of two blocks
+/// read with the same stride, for widths 4, 8 and 16 and heights 1 to 16.
+pub(crate) fn sad_x4_avg(
+    source: &[u8],
+    source_stride: usize,
+    candidates: [[&[u8]; 2]; 4],
+    stride: usize,
+    (width, height): (usize, usize),
+) -> Result<[u64; 4]> {
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if let Some(simd) = arithmetic() {
+        return simd
+            .sad_x4_avg(source, source_stride, candidates, stride, (width, height))
+            .ok_or(Error::Internal);
+    }
+    if !matches!(width, 4 | 8 | 16)
+        || !(1..=16).contains(&height)
+        || source_stride < width
+        || stride < width
+    {
+        return Err(Error::Internal);
+    }
+    let mut totals = [0; 4];
+    for (total, [a, b]) in totals.iter_mut().zip(candidates) {
+        for y in 0..height {
+            let s = row(source, y * source_stride, width)?;
+            let (a, b) = (row(a, y * stride, width)?, row(b, y * stride, width)?);
+            *total += s
+                .iter()
+                .zip(a.iter().zip(b))
+                .map(|(&s, (&a, &b))| u64::from(s.abs_diff(average(a, b))))
+                .sum::<u64>();
+        }
+    }
+    Ok(totals)
+}
+
+/// The `width` samples of a row that starts at `at`.
+#[inline]
+fn row(samples: &[u8], at: usize, width: usize) -> Result<&[u8]> {
+    samples
+        .get(at..)
+        .and_then(|row| row.get(..width))
+        .ok_or(Error::Internal)
+}
+
+/// The rounded average of two samples, as in Equations 8-250 to 8-261.
+#[inline]
+pub(crate) fn average(a: u8, b: u8) -> u8 {
+    ((u16::from(a) + u16::from(b) + 1) >> 1) as u8
+}
+
 #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
 pub(crate) fn arithmetic() -> Option<crate::simd::Avx2> {
     static SIMD: std::sync::OnceLock<Option<crate::simd::Avx2>> = std::sync::OnceLock::new();
@@ -139,6 +192,65 @@ pub(crate) fn satd(
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn averaged_four_candidate_sad_sums_rounded_up_means_and_refuses_unadmitted_shapes() {
+        let mut seed = 0x3c6e_f372_fe94_f82bu64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let buffer: Vec<u8> = (0..1 << 15).map(|_| next() as u8).collect();
+        for width in [4, 8, 16] {
+            for height in 1..=16 {
+                for (source_stride, stride) in [(width, width), (21, 80), (16, 1984)] {
+                    let extent = |stride: usize| (height - 1) * stride + width;
+                    let source = &buffer[..extent(source_stride)];
+                    let offsets = [1, 2, 3, 4, 5, 6, 7, 8].map(|_| (next() % 2048) as usize);
+                    let pair = |k: usize| {
+                        [offsets[2 * k], offsets[2 * k + 1]].map(|o| &buffer[o..o + extent(stride)])
+                    };
+                    let candidates = [pair(0), pair(1), pair(2), pair(3)];
+                    let want = candidates.map(|[a, b]| {
+                        (0..height)
+                            .flat_map(|y| (0..width).map(move |x| (y, x)))
+                            .map(|(y, x)| {
+                                let mean = (u32::from(a[y * stride + x])
+                                    + u32::from(b[y * stride + x]))
+                                .div_ceil(2);
+                                u64::from(u32::from(source[y * source_stride + x]).abs_diff(mean))
+                            })
+                            .sum::<u64>()
+                    });
+                    assert_eq!(
+                        sad_x4_avg(source, source_stride, candidates, stride, (width, height)),
+                        Ok(want)
+                    );
+                    let [a, ..] = candidates;
+                    let short = [&a[0][..a[0].len() - 1], a[1]];
+                    assert_eq!(
+                        sad_x4_avg(
+                            source,
+                            source_stride,
+                            [short, a, a, a],
+                            stride,
+                            (width, height)
+                        ),
+                        Err(Error::Internal)
+                    );
+                }
+            }
+        }
+        let block = [0u8; 16 * 17];
+        for (width, height) in [(2, 4), (12, 4), (32, 4), (4, 0), (4, 17)] {
+            assert_eq!(
+                sad_x4_avg(&block, 16, [[&block[..]; 2]; 4], 16, (width, height)),
+                Err(Error::Internal)
+            );
+        }
+    }
 
     #[test]
     fn satd_matches_scalar_for_every_full_swing_4x4_pattern() -> Result<()> {

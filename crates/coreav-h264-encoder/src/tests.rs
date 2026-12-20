@@ -831,6 +831,44 @@ fn p_failure_retains_reference_identity_frame_number_and_carried_count() {
 }
 
 #[test]
+fn references_are_kept_only_for_a_following_p_picture() {
+    let y = [104; 256];
+    let cb = [92; 64];
+    let cr = [156; 64];
+    let picture = Picture {
+        y: Plane::new(&y, 16, 16, 16).unwrap(),
+        cb: Plane::new(&cb, 8, 8, 8).unwrap(),
+        cr: Plane::new(&cr, 8, 8, 8).unwrap(),
+    };
+    for (gop, frames, kept) in [
+        (
+            Gop::Fixed { idr_interval: 3 },
+            7,
+            [true, true, false, true, true, false, false],
+        ),
+        (
+            Gop::Fixed { idr_interval: 2 },
+            4,
+            [true, false, true, false, false, false, false],
+        ),
+        (Gop::AllIntra, 3, [false; 7]),
+    ] {
+        let mut s = settings(16, 16, 34);
+        s.gop = gop;
+        let limits = Limits {
+            frames,
+            ..Limits::default()
+        };
+        let mut encoder = Encoder::with_threads(s, limits, 1).unwrap();
+        for kept in kept.iter().take(frames as usize) {
+            encoder.encode(picture).unwrap();
+            assert_eq!(encoder.reference.is_some(), *kept);
+        }
+        assert_eq!(encoder.encode(picture).unwrap_err(), Error::Limit);
+    }
+}
+
+#[test]
 fn refused_motion_field_reservation_fails_without_advancing_sequence_state() {
     let mut s = settings(16, 16, 34);
     s.gop = Gop::Fixed { idr_interval: 3 };

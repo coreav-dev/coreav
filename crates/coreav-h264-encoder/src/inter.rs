@@ -102,26 +102,15 @@ pub(super) fn predict(
     component: usize,
 ) -> Result<()> {
     if component == 0 {
-        let src = reference.luma(
-            (mx * 16 + part.x, my * 16 + part.y),
-            (part.width, part.height),
-            part.mv,
-        )?;
-        let dst = BlockMut::new(
-            &mut tile.0,
-            Tile::at(part.x, part.y),
-            STRIDE,
-            part.width,
-            part.height,
-        )
-        .map_err(|_| Error::Internal)?;
-        crate::kernels::pixels().luma_mc(
-            dst,
-            src,
-            part.mv.x.rem_euclid(4) as u8,
-            part.mv.y.rem_euclid(4) as u8,
-        );
-        return Ok(());
+        let samples = reference.luma((mx * 16 + part.x, my * 16 + part.y), part.mv)?;
+        let stride = reference.luma_stride();
+        let at = Tile::at(part.x, part.y);
+        return match part.width {
+            4 => luma_rows::<4>(tile, at, samples, stride, part.height),
+            8 => luma_rows::<8>(tile, at, samples, stride, part.height),
+            16 => luma_rows::<16>(tile, at, samples, stride, part.height),
+            _ => Err(Error::Internal),
+        };
     }
     let (x, y) = (part.x / 2, part.y / 2);
     let (width, height) = (part.width / 2, part.height / 2);
@@ -134,6 +123,32 @@ pub(super) fn predict(
     let dst = BlockMut::new(&mut tile.0, Tile::at(x, y), STRIDE, width, height)
         .map_err(|_| Error::Internal)?;
     crate::kernels::pixels().chroma_mc(dst, src, xf, yf);
+    Ok(())
+}
+
+fn luma_rows<const W: usize>(
+    tile: &mut Tile,
+    at: usize,
+    [a, b]: [&[u8]; 2],
+    stride: usize,
+    height: usize,
+) -> Result<()> {
+    for y in 0..height {
+        let row = |samples: &[u8]| -> Option<[u8; W]> {
+            samples.get(y * stride..)?.first_chunk::<W>().copied()
+        };
+        let (Some(a), Some(b)) = (row(a), row(b)) else {
+            return Err(Error::Internal);
+        };
+        let out = tile
+            .0
+            .get_mut(at + y * STRIDE..)
+            .and_then(|out| out.first_chunk_mut::<W>())
+            .ok_or(Error::Internal)?;
+        for (out, (a, b)) in out.iter_mut().zip(a.into_iter().zip(b)) {
+            *out = crate::kernels::average(a, b);
+        }
+    }
     Ok(())
 }
 
@@ -163,7 +178,7 @@ pub(super) struct Motions {
     stamp: u32,
     ranked: [Option<Ranked>; 4],
     integer: Option<Ranked>,
-    predicted: [Tile; 4],
+    predicted: Tile,
 }
 
 impl Motions {
@@ -175,7 +190,7 @@ impl Motions {
             stamp: 1,
             ranked: [None; 4],
             integer: None,
-            predicted: [Tile::empty(), Tile::empty(), Tile::empty(), Tile::empty()],
+            predicted: Tile::empty(),
         }
     }
 
@@ -293,8 +308,12 @@ fn overlaps(part: Part, x: usize, y: usize, size: usize) -> bool {
 impl Search<'_> {
     fn probe(&self, part: Part, mvs: &[Mv], predictor: Mv, motions: &mut Motions) -> Result<()> {
         let cutoff = motions.cutoff();
-        let at = Tile::at(part.x, part.y);
-        let source = self.decision.source.0.get(at..).ok_or(Error::Internal)?;
+        let source = self
+            .decision
+            .source
+            .0
+            .get(Tile::at(part.x, part.y)..)
+            .ok_or(Error::Internal)?;
         let origin = (self.mx * 16 + part.x, self.my * 16 + part.y);
         let mut entries = [(Mv::default(), 0, 0); 12];
         let mut kinds = [[0; 12]; 2];
@@ -319,7 +338,7 @@ impl Search<'_> {
                 continue;
             }
             *entries.get_mut(len).ok_or(Error::Internal)? = (mv, bits, 0);
-            let kind = usize::from(mv.x % 4 != 0 || mv.y % 4 != 0);
+            let kind = usize::from(mv.x % 2 != 0 || mv.y % 2 != 0);
             let count = lens.get_mut(kind).ok_or(Error::Internal)?;
             *kinds
                 .get_mut(kind)
@@ -328,57 +347,38 @@ impl Search<'_> {
             *count += 1;
             len += 1;
         }
-        let [integer, fractional] = kinds;
-        let [integers, fractionals] = lens;
-        for batch in integer.get(..integers).ok_or(Error::Internal)?.chunks(4) {
-            let vector = |index: usize| {
-                entries
-                    .get(index)
-                    .map(|entry| entry.0)
-                    .ok_or(Error::Internal)
-            };
-            let first = self
-                .reference
-                .integer(origin, vector(*batch.first().ok_or(Error::Internal)?)?)?;
+        let [single, averaged] = kinds;
+        let [singles, averages] = lens;
+        let stride = self.reference.luma_stride();
+        let samples = |entries: &[(Mv, usize, u64)], index: usize| {
+            let mv = entries.get(index).ok_or(Error::Internal)?.0;
+            self.reference.luma(origin, mv)
+        };
+        for batch in single.get(..singles).ok_or(Error::Internal)?.chunks(4) {
+            let [first, _] = samples(&entries, *batch.first().ok_or(Error::Internal)?)?;
             let mut blocks = [first; 4];
             for (block, &index) in blocks.iter_mut().zip(batch) {
-                *block = self.reference.integer(origin, vector(index)?)?;
+                [*block, _] = samples(&entries, index)?;
             }
-            let totals = crate::kernels::sad_x4(
-                source,
-                STRIDE,
-                blocks,
-                self.reference.luma_stride(),
-                (part.width, part.height),
-            )?;
+            let totals =
+                crate::kernels::sad_x4(source, STRIDE, blocks, stride, (part.width, part.height))?;
             for (&index, total) in batch.iter().zip(totals) {
                 entries.get_mut(index).ok_or(Error::Internal)?.2 = total;
             }
         }
-        for batch in fractional
-            .get(..fractionals)
-            .ok_or(Error::Internal)?
-            .chunks(4)
-        {
-            for (tile, &index) in motions.predicted.iter_mut().zip(batch) {
-                let mv = entries.get(index).ok_or(Error::Internal)?.0;
-                predict(
-                    self.reference,
-                    tile,
-                    Part { mv, ..part },
-                    self.mx,
-                    self.my,
-                    0,
-                )?;
+        for batch in averaged.get(..averages).ok_or(Error::Internal)?.chunks(4) {
+            let first = samples(&entries, *batch.first().ok_or(Error::Internal)?)?;
+            let mut blocks = [first; 4];
+            for (block, &index) in blocks.iter_mut().zip(batch) {
+                *block = samples(&entries, index)?;
             }
-            let [a, b, c, d] = &motions.predicted;
-            let mut blocks = [a, b, c, d].map(|tile| tile.0.get(at..).unwrap_or_default());
-            let first = *blocks.first().ok_or(Error::Internal)?;
-            for block in blocks.iter_mut().skip(batch.len()) {
-                *block = first;
-            }
-            let totals =
-                crate::kernels::sad_x4(source, STRIDE, blocks, STRIDE, (part.width, part.height))?;
+            let totals = crate::kernels::sad_x4_avg(
+                source,
+                STRIDE,
+                blocks,
+                stride,
+                (part.width, part.height),
+            )?;
             for (&index, total) in batch.iter().zip(totals) {
                 entries.get_mut(index).ok_or(Error::Internal)?.2 = total;
             }
@@ -768,7 +768,7 @@ impl Search<'_> {
             }
             #[cfg(test)]
             tests::RESCORES.with(|count| count.set(count.get() + 1));
-            let tile = motions.predicted.first_mut().ok_or(Error::Internal)?;
+            let tile = &mut motions.predicted;
             let mut proposed = part;
             proposed.mv = mv;
             predict(self.reference, tile, proposed, self.mx, self.my, 0)?;
@@ -2211,7 +2211,7 @@ mod tests {
         let planes = [noise(48, 32, 1), noise(24, 16, 2), noise(24, 16, 3)];
         let stale = [noise(48, 32, 4), noise(24, 16, 5), noise(24, 16, 6)];
         let fresh = Reference::of(&planes);
-        let reused = Reference::build(Some(Reference::of(&stale)), &planes).unwrap();
+        let reused = Reference::build(Some(Reference::of(&stale)), &planes, 2).unwrap();
         let mut source = Tile::empty();
         for (p, v) in source.0.iter_mut().enumerate() {
             *v = (p * 37 % 251) as u8;
