@@ -1,0 +1,116 @@
+name: h264-x264-reference
+run-name: H.264 encoder against x264 ${{ inputs.candidate }}
+# workflow-check: not required
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: Exact encoder commit
+        required: true
+        type: string
+      baseline:
+        description: Optional exact encoder commit to measure beside the candidate
+        required: false
+        default: ''
+        type: string
+      profile:
+        description: Count instructions and keep native function reports
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  x264-reference:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      CANDIDATE: ${{ inputs.candidate }}
+      BASELINE: ${{ inputs.baseline }}
+      PROFILE: ${{ inputs.profile }}
+    steps:
+      - name: Reject malformed commit identities
+        run: |
+          set -euo pipefail
+          [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::candidate must be a full commit SHA'; exit 1; }
+          [ -z "$BASELINE" ] || [[ "$BASELINE" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::baseline must be a full commit SHA'; exit 1; }
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Check the comparison tools
+        run: python3 -I -m unittest discover -s scripts/tests -p test_h264_x264_reference.py
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          ref: ${{ env.CANDIDATE }}
+          path: candidate
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        if: env.BASELINE != ''
+        with:
+          persist-credentials: false
+          ref: ${{ env.BASELINE }}
+          path: baseline
+      - name: Admit only commits on this repository's branches
+        run: |
+          set -euo pipefail
+          for arm in candidate baseline; do
+            [ -d "$arm" ] || continue
+            sha=$([ "$arm" = candidate ] && echo "$CANDIDATE" || echo "$BASELINE")
+            git -C "$arm" fetch --quiet --unshallow --no-tags origin '+refs/heads/*:refs/remotes/origin/*'
+            test -n "$(git -C "$arm" branch -r --contains "$sha")"
+            test "$(git -C "$arm" rev-parse HEAD)" = "$sha"
+          done
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          toolchain: stable
+      - name: Build the encode-only drivers
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin"
+          for arm in candidate baseline; do
+            [ -d "$arm" ] || continue
+            cp bench/h264-x264-reference/encode.rs "$arm/crates/coreav-h264-encoder/examples/x264_reference.rs"
+            (cd "$arm" && CARGO_PROFILE_DIST_DEBUG=1 cargo build --locked --profile dist -p coreav-h264-encoder --features full --example x264_reference)
+            cp "$arm/target/dist/examples/x264_reference" "$RUNNER_TEMP/bin/native-$arm"
+          done
+          rustc -Vv > "$RUNNER_TEMP/compiler.txt"
+      - uses: ./.github/actions/oracle-cache
+      - name: Install the pinned black-box tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends nasm valgrind
+          scripts/install-ci-oracle-ffmpeg.sh "$RUNNER_TEMP/bin"
+          scripts/install-x264.sh "$RUNNER_TEMP/bin"
+          python3 -I scripts/oracle_pin.py --verify-bin "$RUNNER_TEMP/bin"
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet 'boto3==1.35.36' 'numpy==2.1.3'
+      - name: Prepare the reference inputs
+        env:
+          R2_ENDPOINT: ${{ secrets.COREAV_CORPUS_R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.COREAV_CORPUS_R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.COREAV_CORPUS_R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ vars.COREAV_CORPUS_R2_BUCKET }}
+        run: '"$RUNNER_TEMP/venv/bin/python" -I scripts/h264_x264_reference.py prepare "$RUNNER_TEMP/work" --oracle-bin "$RUNNER_TEMP/bin"'
+      - name: Measure quality, speed and instructions
+        run: |
+          set -euo pipefail
+          EXTRA=()
+          if [ -n "$BASELINE" ]; then EXTRA+=(--baseline "$BASELINE"); fi
+          if [ "$PROFILE" = true ]; then EXTRA+=(--profile); fi
+          "$RUNNER_TEMP/venv/bin/python" -I scripts/h264_x264_reference.py measure "$RUNNER_TEMP/work" \
+            --bin "$RUNNER_TEMP/bin" --out "$RUNNER_TEMP/reference" --candidate "$CANDIDATE" "${EXTRA[@]}"
+          python3 -I scripts/h264_x264_reference.py check-result "$RUNNER_TEMP/reference/results.json" --expected-candidate "$CANDIDATE"
+          cat "$RUNNER_TEMP/reference/summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: h264-x264-reference-${{ env.CANDIDATE }}
+          path: |
+            ${{ runner.temp }}/reference
+            ${{ runner.temp }}/compiler.txt
+          if-no-files-found: error
+          retention-days: 30
