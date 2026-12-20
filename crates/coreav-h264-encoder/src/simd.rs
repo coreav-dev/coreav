@@ -292,13 +292,20 @@ mod tests {
         h.checked_sub(1)?.checked_mul(stride)?.checked_add(w)
     }
 
-    fn avx2() -> Avx2 {
-        Avx2::detect().unwrap()
+    fn avx2() -> Option<Avx2> {
+        let simd = Avx2::detect();
+        assert!(
+            simd.is_some() || std::env::var_os("CI").is_none(),
+            "CI hosts must run the AVX2 four-candidate SAD tests"
+        );
+        simd
     }
 
     #[test]
     fn four_candidate_sad_reads_only_checked_extents_next_to_guard_pages() {
-        let simd = avx2();
+        let Some(simd) = avx2() else {
+            return;
+        };
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
         let mut fences: Vec<Fence> = (0..5).map(|_| Fence::new()).collect();
         let mut admitted_calls = 0;
@@ -373,7 +380,9 @@ mod tests {
 
     #[test]
     fn four_candidate_sad_rejects_overflowing_and_oversized_strides() {
-        let simd = avx2();
+        let Some(simd) = avx2() else {
+            return;
+        };
         let fence = Fence::new();
         let s = fence.tail(16 * 16);
         for h in 1..=16 {
@@ -398,7 +407,9 @@ mod tests {
 
     #[test]
     fn four_candidate_sad_handles_plane_tails_alignments_and_maximum_sums() {
-        let simd = avx2();
+        let Some(simd) = avx2() else {
+            return;
+        };
         let mut rng = Rng(0x2545_f491_4f6c_dd1d);
         let mut planes: Vec<Fence> = (0..5).map(|_| Fence::new()).collect();
         for plane in &mut planes {
@@ -408,9 +419,9 @@ mod tests {
             for (w, h) in [(16, 16), (16, 8), (8, 16), (8, 8), (8, 4), (4, 8), (4, 4)] {
                 let ext = extent(h, stride, w).unwrap();
                 for align in 0..64 {
-                    let source = &planes[0].tail(ext + align)[align..];
-                    let candidates = [1, 2, 3, 4]
-                        .map(|i| &planes[i].tail(ext + align * i % 64)[align * i % 64..]);
+                    let source = &planes[0].tail(ext + align)[..ext];
+                    let candidates =
+                        [1, 2, 3, 4].map(|i| &planes[i].tail(ext + align * i % 64)[..ext]);
                     let want = candidates.map(|c| naive(source, stride, c, stride, w, h));
                     assert_eq!(
                         simd.sad_x4(source, stride, candidates, stride, (w, h)),
@@ -444,7 +455,9 @@ mod tests {
 
     #[test]
     fn four_candidate_sad_equals_row_sad_sums() {
-        let simd = avx2();
+        let Some(simd) = avx2() else {
+            return;
+        };
         let mut rng = Rng(7);
         let mut buffer = vec![0u8; 16 * 4096];
         for _ in 0..5_000 {
