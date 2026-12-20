@@ -383,6 +383,62 @@ mod tests {
     }
 
     #[test]
+    fn four_candidate_sad_dispatch_matches_naive_sums_on_random_shapes() {
+        let mut seed = 0xdead_beef_cafe_f00du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut buffer = vec![0u8; 40_000];
+        let mut admitted_calls = 0;
+        for round in 0..20_000 {
+            for v in buffer.iter_mut().take(4096) {
+                *v = next() as u8;
+            }
+            if round % 1000 == 0 {
+                for v in buffer.iter_mut() {
+                    *v = next() as u8;
+                }
+            }
+            let w = (next() % 20) as usize;
+            let h = (next() % 18) as usize;
+            let ss = w + (next() % 30) as usize;
+            let cs = w + (next() % 30) as usize;
+            let extent = |s: usize| h.saturating_sub(1) * s + w;
+            let length = |e: usize, r: u64| e.saturating_add_signed((r % 3) as isize - 1);
+            let at = (next() % 64) as usize;
+            let source = &buffer[at..at + length(extent(ss), next())];
+            let candidates = [0, 1, 2, 3].map(|_| {
+                let at = 64 + (next() % 8192) as usize;
+                &buffer[at..at + length(extent(cs), next())]
+            });
+            let admitted = matches!(w, 4 | 8 | 16)
+                && (1..=16).contains(&h)
+                && source.len() >= extent(ss)
+                && candidates.iter().all(|c| c.len() >= extent(cs));
+            let want = if admitted {
+                admitted_calls += 1;
+                Ok(candidates.map(|c| {
+                    (0..h)
+                        .flat_map(|y| (0..w).map(move |x| (y, x)))
+                        .map(|(y, x)| u64::from(source[y * ss + x].abs_diff(c[y * cs + x])))
+                        .sum::<u64>()
+                }))
+            } else {
+                Err(Error::Internal)
+            };
+            assert_eq!(
+                sad_x4(source, ss, candidates, cs, (w, h)),
+                want,
+                "{w}x{h} {ss} {cs}"
+            );
+        }
+        assert!(admitted_calls > 200);
+    }
+
+    #[test]
     fn block_sad_admits_width_once_and_reads_exactly_width_bytes_per_row() {
         assert!(Sad::new(17).is_err());
         let mut seed = 0x3c6e_f372_fe94_f82bu64;

@@ -201,3 +201,271 @@ unsafe fn rows(ptr: *const u8, stride: usize, width: usize, paired: bool) -> __m
         first
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::Avx2;
+    use std::ffi::c_void;
+
+    unsafe extern "C" {
+        fn mmap(
+            addr: *mut c_void,
+            len: usize,
+            prot: i32,
+            flags: i32,
+            fd: i32,
+            off: i64,
+        ) -> *mut c_void;
+        fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
+        fn munmap(addr: *mut c_void, len: usize) -> i32;
+    }
+
+    const READ_WRITE: i32 = 3;
+    const PRIVATE_ANONYMOUS: i32 = 0x22;
+    const GUARD: usize = 1 << 16;
+    const DATA: usize = 2 * GUARD;
+
+    struct Fence(*mut u8);
+
+    impl Fence {
+        fn new() -> Self {
+            unsafe {
+                let base = mmap(
+                    std::ptr::null_mut(),
+                    DATA + 2 * GUARD,
+                    READ_WRITE,
+                    PRIVATE_ANONYMOUS,
+                    -1,
+                    0,
+                );
+                assert!(base as isize != -1);
+                let base = base.cast::<u8>();
+                assert_eq!(mprotect(base.cast(), GUARD, 0), 0);
+                assert_eq!(mprotect(base.add(GUARD + DATA).cast(), GUARD, 0), 0);
+                Fence(base.add(GUARD))
+            }
+        }
+
+        fn fill(&mut self, mut sample: impl FnMut() -> u8) {
+            for v in unsafe { std::slice::from_raw_parts_mut(self.0, DATA) } {
+                *v = sample();
+            }
+        }
+
+        fn tail(&self, len: usize) -> &[u8] {
+            assert!(len <= DATA);
+            unsafe { std::slice::from_raw_parts(self.0.add(DATA - len), len) }
+        }
+
+        fn head(&self, len: usize) -> &[u8] {
+            assert!(len <= DATA);
+            unsafe { std::slice::from_raw_parts(self.0, len) }
+        }
+    }
+
+    impl Drop for Fence {
+        fn drop(&mut self) {
+            unsafe { munmap(self.0.sub(GUARD).cast(), DATA + 2 * GUARD) };
+        }
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    fn naive(s: &[u8], ss: usize, c: &[u8], cs: usize, w: usize, h: usize) -> u64 {
+        (0..h)
+            .flat_map(|y| (0..w).map(move |x| (y, x)))
+            .map(|(y, x)| u64::from(s[y * ss + x].abs_diff(c[y * cs + x])))
+            .sum()
+    }
+
+    fn extent(h: usize, stride: usize, w: usize) -> Option<usize> {
+        h.checked_sub(1)?.checked_mul(stride)?.checked_add(w)
+    }
+
+    fn avx2() -> Avx2 {
+        Avx2::detect().unwrap()
+    }
+
+    #[test]
+    fn four_candidate_sad_reads_only_checked_extents_next_to_guard_pages() {
+        let simd = avx2();
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let mut fences: Vec<Fence> = (0..5).map(|_| Fence::new()).collect();
+        let mut admitted_calls = 0;
+        for round in 0..3 {
+            for (k, fence) in fences.iter_mut().enumerate() {
+                match round {
+                    0 => fence.fill(|| 0),
+                    1 => fence.fill(|| if k == 0 { 255 } else { 0 }),
+                    _ => fence.fill(|| rng.next() as u8),
+                }
+            }
+            for w in 0..=20 {
+                for h in 0..=18 {
+                    for sd in [0, 1, 7, 64, 2048] {
+                        for cd in [0, 1, 7, 64, 2048] {
+                            let (ss, cs) = (w + sd, w + cd);
+                            let (Some(se), Some(ce)) = (extent(h, ss, w), extent(h, cs, w)) else {
+                                continue;
+                            };
+                            for delta in [-1isize, 0, 1] {
+                                for tail in [true, false] {
+                                    for short in 0..5 {
+                                        if delta == 0 && short > 0 {
+                                            break;
+                                        }
+                                        let lens: Option<Vec<usize>> = (0..5)
+                                            .map(|i| {
+                                                let e = if i == 0 { se } else { ce };
+                                                if i == short {
+                                                    e.checked_add_signed(delta)
+                                                } else {
+                                                    Some(e)
+                                                }
+                                            })
+                                            .collect();
+                                        let Some(lens) = lens else { continue };
+                                        if lens.iter().any(|&l| l > DATA) {
+                                            continue;
+                                        }
+                                        let pick = |i: usize| {
+                                            if tail {
+                                                fences[i].tail(lens[i])
+                                            } else {
+                                                fences[i].head(lens[i])
+                                            }
+                                        };
+                                        let source = pick(0);
+                                        let candidates = [pick(1), pick(2), pick(3), pick(4)];
+                                        let ok = matches!(w, 4 | 8 | 16)
+                                            && (1..=16).contains(&h)
+                                            && source.len() >= se
+                                            && candidates.iter().all(|c| c.len() >= ce);
+                                        let want = ok.then(|| {
+                                            candidates.map(|c| naive(source, ss, c, cs, w, h))
+                                        });
+                                        assert_eq!(
+                                            simd.sad_x4(source, ss, candidates, cs, (w, h)),
+                                            want,
+                                            "{w}x{h} strides {ss} {cs} lengths {lens:?}"
+                                        );
+                                        admitted_calls += usize::from(ok);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(admitted_calls > 10_000);
+    }
+
+    #[test]
+    fn four_candidate_sad_rejects_overflowing_and_oversized_strides() {
+        let simd = avx2();
+        let fence = Fence::new();
+        let s = fence.tail(16 * 16);
+        for h in 1..=16 {
+            for stride in [
+                usize::MAX,
+                usize::MAX / 2 + 1,
+                usize::MAX / 15 + 1,
+                usize::MAX / (h.max(2) - 1),
+                1 << 40,
+                s.len(),
+            ] {
+                for w in [4, 8, 16] {
+                    let fits = extent(h, stride, w).is_some_and(|e| e <= s.len());
+                    let want = fits.then(|| [s; 4].map(|c| naive(s, stride, c, stride, w, h)));
+                    assert_eq!(simd.sad_x4(s, stride, [s; 4], stride, (w, h)), want);
+                    assert_eq!(simd.sad_x4(s, w, [s; 4], stride, (w, h)), want);
+                    assert_eq!(simd.sad_x4(s, stride, [s; 4], w, (w, h)), want);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn four_candidate_sad_handles_plane_tails_alignments_and_maximum_sums() {
+        let simd = avx2();
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        let mut planes: Vec<Fence> = (0..5).map(|_| Fence::new()).collect();
+        for plane in &mut planes {
+            plane.fill(|| rng.next() as u8);
+        }
+        for stride in [80, 21, 1984, 4095] {
+            for (w, h) in [(16, 16), (16, 8), (8, 16), (8, 8), (8, 4), (4, 8), (4, 4)] {
+                let ext = extent(h, stride, w).unwrap();
+                for align in 0..64 {
+                    let source = &planes[0].tail(ext + align)[align..];
+                    let candidates = [1, 2, 3, 4]
+                        .map(|i| &planes[i].tail(ext + align * i % 64)[align * i % 64..]);
+                    let want = candidates.map(|c| naive(source, stride, c, stride, w, h));
+                    assert_eq!(
+                        simd.sad_x4(source, stride, candidates, stride, (w, h)),
+                        Some(want)
+                    );
+                }
+            }
+        }
+        let high = [255u8; 16 * 16];
+        let low = [0u8; 16 * 16];
+        for (w, h) in [
+            (16, 16),
+            (8, 16),
+            (4, 16),
+            (16, 1),
+            (4, 1),
+            (8, 15),
+            (4, 15),
+        ] {
+            let most = (w * h * 255) as u64;
+            assert_eq!(
+                simd.sad_x4(&high, 16, [&low, &high, &low, &high], 16, (w, h)),
+                Some([most, 0, most, 0])
+            );
+            assert_eq!(
+                simd.sad_x4(&low, 16, [&high; 4], 16, (w, h)),
+                Some([most; 4])
+            );
+        }
+    }
+
+    #[test]
+    fn four_candidate_sad_equals_row_sad_sums() {
+        let simd = avx2();
+        let mut rng = Rng(7);
+        let mut buffer = vec![0u8; 16 * 4096];
+        for _ in 0..5_000 {
+            for v in buffer.iter_mut() {
+                *v = rng.next() as u8;
+            }
+            let w = [4, 8, 16][(rng.next() % 3) as usize];
+            let h = 1 + (rng.next() % 16) as usize;
+            let ss = w + (rng.next() % 40) as usize;
+            let cs = w + (rng.next() % 40) as usize;
+            let se = extent(h, ss, w).unwrap();
+            let ce = extent(h, cs, w).unwrap();
+            let offsets = [0, 1, 2, 3].map(|_| (rng.next() % 2048) as usize);
+            let source = &buffer[(rng.next() % 512) as usize..][..se];
+            let candidates = offsets.map(|o| &buffer[o..o + ce]);
+            let rows = candidates.map(|c| {
+                (0..h)
+                    .map(|y| simd.sad(&source[y * ss..y * ss + w], &c[y * cs..y * cs + w]))
+                    .sum::<u64>()
+            });
+            assert_eq!(simd.sad_x4(source, ss, candidates, cs, (w, h)), Some(rows));
+        }
+    }
+}
