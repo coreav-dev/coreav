@@ -150,29 +150,6 @@ struct Chroma {
     tiles: [Tile; 2],
 }
 
-impl Luma {
-    fn empty() -> Self {
-        Self {
-            mode: None,
-            modes: [2; 16],
-            levels: [[0; 16]; 16],
-            dc: [0; 16],
-            tile: Tile::empty(),
-        }
-    }
-}
-
-impl Chroma {
-    fn empty() -> Self {
-        Self {
-            mode: 0,
-            levels: [[[0; 16]; 4]; 2],
-            dc: [[0; 4]; 2],
-            tiles: [Tile::empty(), Tile::empty()],
-        }
-    }
-}
-
 fn xy(k: usize) -> (usize, usize) {
     ((k / 4 % 2) * 8 + (k % 2) * 4, (k / 8) * 8 + (k % 4 / 2) * 4)
 }
@@ -470,6 +447,16 @@ fn macroblock_syntax(
 }
 
 impl Luma {
+    fn empty() -> Self {
+        Self {
+            mode: None,
+            modes: [2; 16],
+            levels: [[0; 16]; 16],
+            dc: [0; 16],
+            tile: Tile::empty(),
+        }
+    }
+
     fn intra16(
         &mut self,
         base: &Tile,
@@ -499,123 +486,14 @@ impl Luma {
         }
         Ok(())
     }
-}
 
-impl Chroma {
-    fn intra(
-        &mut self,
-        base: &[Tile; 2],
-        source: &[Tile; 2],
-        a: IntraAvail,
-        mode: u8,
-        qp: u8,
-    ) -> Result<()> {
-        self.tiles.clone_from(base);
-        for tile in &mut self.tiles {
-            tile.prediction(0, 0, 8, a, mode)?;
-        }
-        self.code(source, qp, t::Quant::chroma_intra(qp)?)?;
-        self.mode = mode;
-        Ok(())
-    }
-
-    fn residual(&mut self, source: &[Tile; 2], qp: u8) -> Result<()> {
-        self.mode = 0;
-        self.code(source, qp, t::Quant::chroma_inter(qp)?)
-    }
-
-    fn code(&mut self, source: &[Tile; 2], qp: u8, quant: &t::Quant) -> Result<()> {
-        let mut sums = [[0; 4]; 2];
-        for (((tile, original), sums), levels) in self
-            .tiles
-            .iter()
-            .zip(source)
-            .zip(&mut sums)
-            .zip(&mut self.levels)
-        {
-            for (k, (sum, levels)) in sums.iter_mut().zip(levels).enumerate() {
-                let coefficients = tile.forward(original, k % 2 * 4, k / 2 * 4)?;
-                *sum = coefficients.dc();
-                *levels = quant.levels(&coefficients, true);
-            }
-        }
-        self.finish(&sums, qp, quant)
-    }
-
-    fn finish(&mut self, sums: &[[i32; 4]; 2], qp: u8, quant: &t::Quant) -> Result<()> {
-        for (((tile, &sums), dc_levels), blocks) in self
-            .tiles
-            .iter_mut()
-            .zip(sums)
-            .zip(&mut self.dc)
-            .zip(&self.levels)
-        {
-            let (levels, dc) = quant.chroma_dc(sums, qp)?;
-            *dc_levels = levels;
-            for (k, (levels, &dc)) in blocks.iter().zip(&dc).enumerate() {
-                tile.reconstruct(k % 2 * 4, k / 2 * 4, levels, quant, Some(dc))?;
-            }
-        }
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-fn intra16(base: &Tile, source: &Tile, a: IntraAvail, mode: u8, qp: u8) -> Result<Luma> {
-    let mut out = Luma::empty();
-    out.intra16(base, source, a, mode, qp)?;
-    Ok(out)
-}
-
-#[cfg(test)]
-fn chroma(base: &[Tile; 2], source: &[Tile; 2], a: IntraAvail, mode: u8, qp: u8) -> Result<Chroma> {
-    let mut out = Chroma::empty();
-    out.intra(base, source, a, mode, qp)?;
-    Ok(out)
-}
-
-#[cfg(test)]
-fn chroma_reconstruct(
-    base: &[Tile; 2],
-    sums: &[[i32; 4]; 2],
-    levels: [[[i32; 16]; 4]; 2],
-    qp: u8,
-) -> Result<Chroma> {
-    let mut out = Chroma {
-        mode: 0,
-        levels,
-        dc: [[0; 4]; 2],
-        tiles: base.clone(),
-    };
-    out.finish(sums, qp, t::Quant::chroma_inter(qp)?)?;
-    Ok(out)
-}
-
-#[cfg(test)]
-fn intra4(
-    base: &Tile,
-    source: &Tile,
-    a: IntraAvail,
-    qp: u8,
-    top: Option<&Neighbour>,
-    left: Option<&Neighbour>,
-    trials: Trials,
-) -> Result<(u64, Luma)> {
-    let mut out = Luma::empty();
-    let score = out.intra4(base, source, a, qp, top, left, trials)?;
-    Ok((score, out))
-}
-
-impl Luma {
-    #[allow(clippy::too_many_arguments)]
     fn intra4(
         &mut self,
         base: &Tile,
         source: &Tile,
         a: IntraAvail,
         qp: u8,
-        top: Option<&Neighbour>,
-        left: Option<&Neighbour>,
+        (top, left): (Option<&Neighbour>, Option<&Neighbour>),
         trials: Trials,
     ) -> Result<u64> {
         self.mode = None;
@@ -716,6 +594,120 @@ impl Luma {
         }
         Ok(cheap_score)
     }
+}
+
+impl Chroma {
+    fn empty() -> Self {
+        Self {
+            mode: 0,
+            levels: [[[0; 16]; 4]; 2],
+            dc: [[0; 4]; 2],
+            tiles: [Tile::empty(), Tile::empty()],
+        }
+    }
+
+    fn intra(
+        &mut self,
+        base: &[Tile; 2],
+        source: &[Tile; 2],
+        a: IntraAvail,
+        mode: u8,
+        qp: u8,
+    ) -> Result<()> {
+        self.tiles.clone_from(base);
+        for tile in &mut self.tiles {
+            tile.prediction(0, 0, 8, a, mode)?;
+        }
+        self.code(source, qp, t::Quant::chroma_intra(qp)?)?;
+        self.mode = mode;
+        Ok(())
+    }
+
+    fn residual(&mut self, source: &[Tile; 2], qp: u8) -> Result<()> {
+        self.mode = 0;
+        self.code(source, qp, t::Quant::chroma_inter(qp)?)
+    }
+
+    fn code(&mut self, source: &[Tile; 2], qp: u8, quant: &t::Quant) -> Result<()> {
+        let mut sums = [[0; 4]; 2];
+        for (((tile, original), sums), levels) in self
+            .tiles
+            .iter()
+            .zip(source)
+            .zip(&mut sums)
+            .zip(&mut self.levels)
+        {
+            for (k, (sum, levels)) in sums.iter_mut().zip(levels).enumerate() {
+                let coefficients = tile.forward(original, k % 2 * 4, k / 2 * 4)?;
+                *sum = coefficients.dc();
+                *levels = quant.levels(&coefficients, true);
+            }
+        }
+        self.finish(&sums, qp, quant)
+    }
+
+    fn finish(&mut self, sums: &[[i32; 4]; 2], qp: u8, quant: &t::Quant) -> Result<()> {
+        for (((tile, &sums), dc_levels), blocks) in self
+            .tiles
+            .iter_mut()
+            .zip(sums)
+            .zip(&mut self.dc)
+            .zip(&self.levels)
+        {
+            let (levels, dc) = quant.chroma_dc(sums, qp)?;
+            *dc_levels = levels;
+            for (k, (levels, &dc)) in blocks.iter().zip(&dc).enumerate() {
+                tile.reconstruct(k % 2 * 4, k / 2 * 4, levels, quant, Some(dc))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+fn intra16(base: &Tile, source: &Tile, a: IntraAvail, mode: u8, qp: u8) -> Result<Luma> {
+    let mut out = Luma::empty();
+    out.intra16(base, source, a, mode, qp)?;
+    Ok(out)
+}
+
+#[cfg(test)]
+fn chroma(base: &[Tile; 2], source: &[Tile; 2], a: IntraAvail, mode: u8, qp: u8) -> Result<Chroma> {
+    let mut out = Chroma::empty();
+    out.intra(base, source, a, mode, qp)?;
+    Ok(out)
+}
+
+#[cfg(test)]
+fn chroma_reconstruct(
+    base: &[Tile; 2],
+    sums: &[[i32; 4]; 2],
+    levels: [[[i32; 16]; 4]; 2],
+    qp: u8,
+) -> Result<Chroma> {
+    let mut out = Chroma {
+        mode: 0,
+        levels,
+        dc: [[0; 4]; 2],
+        tiles: base.clone(),
+    };
+    out.finish(sums, qp, t::Quant::chroma_inter(qp)?)?;
+    Ok(out)
+}
+
+#[cfg(test)]
+fn intra4(
+    base: &Tile,
+    source: &Tile,
+    a: IntraAvail,
+    qp: u8,
+    top: Option<&Neighbour>,
+    left: Option<&Neighbour>,
+    trials: Trials,
+) -> Result<(u64, Luma)> {
+    let mut out = Luma::empty();
+    let score = out.intra4(base, source, a, qp, (top, left), trials)?;
+    Ok((score, out))
 }
 
 #[cfg_attr(test, derive(Clone))]
@@ -1106,8 +1098,7 @@ impl Decision<'_> {
                 self.source,
                 a,
                 self.qp,
-                self.context.top,
-                self.context.left,
+                (self.context.top, self.context.left),
                 Trials::Cheap,
             )?)
         } else {
@@ -1229,8 +1220,7 @@ impl Decision<'_> {
                     self.source,
                     a,
                     self.qp,
-                    self.context.top,
-                    self.context.left,
+                    (self.context.top, self.context.left),
                     if shortlist {
                         Trials::Shortlist
                     } else {

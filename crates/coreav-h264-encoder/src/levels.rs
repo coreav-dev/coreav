@@ -70,22 +70,21 @@ impl Prediction {
         self.chroma.clone_from(cbases);
         self.mode = LumaPrediction::Four;
         self.available = available;
-        let prediction = self;
         if let Some(inter) = &candidate.inter {
-            prediction.mode = LumaPrediction::Inter;
+            self.mode = LumaPrediction::Inter;
             let reference = reference.ok_or(Error::Internal)?;
             for &part in inter.parts.iter().take(inter.len) {
-                inter::predict(reference, &mut prediction.luma, part, mx, my, 0)?;
-                for (c, tile) in prediction.chroma.iter_mut().enumerate() {
+                inter::predict(reference, &mut self.luma, part, mx, my, 0)?;
+                for (c, tile) in self.chroma.iter_mut().enumerate() {
                     inter::predict(reference, tile, part, mx, my, c + 1)?;
                 }
             }
         } else {
             if let Some(mode) = candidate.luma.mode {
-                prediction.mode = LumaPrediction::Sixteen;
-                prediction.luma.prediction(0, 0, 16, available, mode)?;
+                self.mode = LumaPrediction::Sixteen;
+                self.luma.prediction(0, 0, 16, available, mode)?;
             }
-            for tile in &mut prediction.chroma {
+            for tile in &mut self.chroma {
                 tile.prediction(0, 0, 8, available, candidate.chroma.mode)?;
             }
         }
