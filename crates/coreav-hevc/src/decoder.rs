@@ -286,6 +286,7 @@ impl PictureDecoder {
             session.pictures.frame.scheduler.join_pending();
             session.pictures.limits.threads = self.limits.threads;
             session.pictures.frame.cache.clear();
+            session.pictures.frame.scheduler.release_tiles();
         }
         self
     }
@@ -702,6 +703,7 @@ impl PictureDecoder {
                 .memory_bytes
                 .max(session.pictures.frame.cache.peak());
             session.pictures.frame.cache.clear();
+            session.pictures.frame.scheduler.release_tiles();
             Ok(session.pictures.summary)
         })();
         let result = match result {
@@ -1048,6 +1050,7 @@ impl<F: Delivery> PictureObserver for Observer<'_, F> {
             self.row_settle(dpb, input.scratch_bytes)?;
             dpb.unshare();
             self.pictures.frame.cache.clear();
+            self.pictures.frame.scheduler.release_tiles();
             self.pictures.frame.scheduler.enabled = false;
         }
         #[cfg(hevc_thread_diagnostics)]

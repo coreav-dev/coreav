@@ -38,7 +38,7 @@ impl Cache {
         self.peak
     }
 
-    fn bytes(&self) -> Result<usize> {
+    pub(crate) fn bytes(&self) -> Result<usize> {
         self.frames
             .iter()
             .try_fold(super::allocation_bytes(&self.frames)?, |total, frame| {
@@ -48,7 +48,11 @@ impl Cache {
             })
     }
 
-    fn take(&mut self, template: &Frame, count: usize) -> Result<Option<Vec<Frame>>> {
+    pub(super) fn store(&mut self, frames: Vec<Frame>) {
+        self.frames = frames;
+    }
+
+    pub(super) fn take(&mut self, template: &Frame, count: usize) -> Result<Option<Vec<Frame>>> {
         let heap = template.heap_bytes()?;
         let reusable = self.frames.len() == count - 1
             && self.frames.capacity() == count - 1
@@ -465,7 +469,7 @@ impl Frame {
         ]
     }
 
-    fn reset_private(&mut self, source: &Frame) {
+    pub(super) fn reset_private(&mut self, source: &Frame) {
         let Self {
             #[cfg(test)]
             test_hook,

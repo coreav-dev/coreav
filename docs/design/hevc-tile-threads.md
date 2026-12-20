@@ -38,7 +38,7 @@ After every worker has joined, tasks are reconciled in order. A task is accepted
 
 Allocating the private pictures for every tiled job writes every sample, cell and filter parameter of each one and touches every page for the first time, on the job thread before any worker starts. On the 5K and 8K tiled reference inputs this is about an eighth to a fifth of the automatic wall time.
 
-The scheduler therefore keeps the private pictures of the last tiled job and hands them to the next tiled job, the same way wavefront workers keep theirs between pictures. They are reused only when the next job wants the same number of them and every buffer has the same length, the same dimensions, bit depth, CTB size and inter state; otherwise they are dropped and the job allocates new ones. A reused picture takes the job picture's state and scratch values and clears its cells and filter parameters, so it starts in the state a new allocation has except for its sample planes, which are written before any read.
+The scheduler therefore keeps the private pictures of the last tiled job and hands them to the next tiled job, the same way wavefront workers keep theirs between pictures. They are reused only when the next job wants the same number of them and every buffer has the same length, the same dimensions, bit depth, CTB size and inter state; otherwise they are dropped and the job allocates new ones. A reused picture takes the job picture's state and scratch values and clears its cells and filter parameters, so it starts in the state a new allocation has except for its sample planes, which are written before any read. Reuse admits at exactly the memory limits a new allocation does: the reused pictures and their stacks are charged as before, and the scratch that a new allocation charges while it runs is checked on top.
 
 While a tiled job runs, its private pictures are charged against its reservation exactly as new ones were. Between jobs they are counted in the scheduler's retained bytes. They are dropped when a picture that is not tiled is sealed, so they occupy the grant only while no other picture job can run: a tiled job drains every earlier job and is drained by the next seal.
 
@@ -59,7 +59,7 @@ H.265 clause 8.7.2 filters all vertical edges of the picture before any horizont
 - Band filtering matches whole-picture samples and counters for several CTU sizes, both depths and partial final rows.
 - Both full conformance runs (automatic and forced-scalar kernels), and the conformance thread comparison, which decodes every stream at several thread counts and requires identical output.
 - A same-host timing run of the automatic and one-worker arms against the parent commit and default FFmpeg on the twenty-four reference inputs.
-- Two consecutive tiled pictures decode the second on reused private pictures with the same samples and counters as serial decoding, including after a failed tile attempt and after a geometry change; the reused pictures are counted in the scheduler's retained bytes and dropped at the next picture that is not tiled.
+- Two consecutive tiled pictures decode the second on reused private pictures with the same samples and counters as serial decoding, including after a failed tile attempt and after a geometry change, with poisoned samples, cells and filter parameters left in the reused pictures; reuse succeeds and fails at the same memory limits as a new allocation; the reused pictures are counted in the scheduler's retained bytes and dropped at the next picture that is not tiled.
 
 ## Not in this change
 
