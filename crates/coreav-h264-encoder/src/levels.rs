@@ -585,23 +585,26 @@ impl Decision<'_> {
         if bits.checked_sub(prefix.0).ok_or(Error::Internal)? > 3200 {
             return Err(Error::MacroblockLimit);
         }
-        #[cfg(test)]
-        {
-            let mut prefix = Bits::new(usize::MAX);
+        Ok((bits, counts))
+    }
+
+    #[cfg(test)]
+    fn assert_written(&self, candidate: &Candidate, rated: &Result<(usize, [[u8; 16]; 3])>) {
+        let mut writer = Bits::new(usize::MAX);
+        let written = (|| {
             if self.context.p_slice {
-                prefix.ue(self.pending_skip)?;
+                writer.ue(self.pending_skip)?;
             }
             let state = macroblock(
-                &mut prefix,
+                &mut writer,
                 &candidate.luma,
                 &candidate.chroma,
                 candidate.inter.as_ref(),
                 self.context,
             )?;
-            assert_eq!(bits, prefix.len);
-            assert_eq!(counts, state.counts);
-        }
-        Ok((bits, counts))
+            Ok((writer.len, state.counts))
+        })();
+        assert_eq!(*rated, written);
     }
 
     fn coordinate(
@@ -660,22 +663,27 @@ impl Decision<'_> {
             *position.at(candidate)? = level;
             let attempt = (|| {
                 refinement.costs.update(candidate, position)?;
-                let (bits, counts) = if patterns == refinement.costs.patterns(intra16) {
-                    self.changed_bits(candidate, &refinement.costs, position, old_cost)?
+                let rated = if patterns == refinement.costs.patterns(intra16) {
+                    self.changed_bits(candidate, &refinement.costs, position, old_cost)
                 } else {
                     let mut counter = LayerRate::new(0, Some(refinement.costs));
-                    if self.context.p_slice {
-                        counter.ue(self.pending_skip)?;
-                    }
-                    let state = macroblock(
-                        &mut counter,
-                        &candidate.luma,
-                        &candidate.chroma,
-                        candidate.inter.as_ref(),
-                        self.context,
-                    )?;
-                    (counter.bits, state.counts)
+                    (|| {
+                        if self.context.p_slice {
+                            counter.ue(self.pending_skip)?;
+                        }
+                        let state = macroblock(
+                            &mut counter,
+                            &candidate.luma,
+                            &candidate.chroma,
+                            candidate.inter.as_ref(),
+                            self.context,
+                        )?;
+                        Ok((counter.bits, state.counts))
+                    })()
                 };
+                #[cfg(test)]
+                self.assert_written(candidate, &rated);
+                let (bits, counts) = rated?;
                 prediction.changed(candidate, self.qp, position, scratch)?;
                 let error = scratch.error(source, x, y, n)?;
                 let total =

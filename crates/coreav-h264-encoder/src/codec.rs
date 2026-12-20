@@ -288,6 +288,16 @@ fn mode_bits(w: &mut impl Sink, mode: u8, predicted: u8) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+fn written_block(mode: Option<(u8, u8)>, block: Block<'_>, nc: i32) -> Result<(usize, u8)> {
+    let mut writer = Bits::new(usize::MAX);
+    if let Some((mode, predicted)) = mode {
+        mode_bits(&mut writer, mode, predicted)?;
+    }
+    let total = cavlc::residual(&mut writer, block, nc)?;
+    Ok((writer.len, total))
+}
+
 fn patterns(luma: &Luma, chroma: &Chroma, intra16: bool) -> (u8, u8) {
     let mut y = 0;
     for (k, levels) in luma.levels.iter().enumerate() {
@@ -521,11 +531,18 @@ impl Luma {
                 cheap_score += score;
                 self.tile.put4(x, y, &neighbours.predict(mode))?;
                 let levels = self.tile.code(source, x, y, quant)?;
-                let count = Cost::new(Block::Raster {
+                let block = Block::Raster {
                     levels: &levels,
                     skip: 0,
-                })?
-                .total;
+                };
+                let count = Cost::new(block).map(|cost| cost.total);
+                #[cfg(test)]
+                assert_eq!(
+                    count,
+                    written_block(None, block, nc(&counts, top, left, 0, p))
+                        .map(|(_, total)| total)
+                );
+                let count = count?;
                 *self.modes.get_mut(p).ok_or(Error::Internal)? = mode;
                 *self.levels.get_mut(k).ok_or(Error::Internal)? = levels;
                 *counts.get_mut(p).ok_or(Error::Internal)? = count;
@@ -540,21 +557,28 @@ impl Luma {
                 let result = (|| {
                     self.tile.put4(x, y, &neighbours.predict(mode))?;
                     let levels = self.tile.code(source, x, y, quant)?;
-                    let mut bits = Rate::default();
-                    mode_bits(&mut bits, mode, predicted)?;
-                    let cost = Cost::new(Block::Raster {
+                    let block = Block::Raster {
                         levels: &levels,
                         skip: 0,
-                    })?;
-                    bits.0 += cost.bits(nc(&counts, top, left, 0, p))?;
-                    let count = cost.total;
-                    let score = self.tile.error(source, x, y, 4)? + lambda * bits.0 as u64;
+                    };
+                    let context = nc(&counts, top, left, 0, p);
+                    let mut header = Rate::default();
+                    mode_bits(&mut header, mode, predicted)?;
+                    let rated = Cost::new(block)
+                        .and_then(|cost| Ok((header.0 + cost.bits(context)?, cost.total)));
+                    #[cfg(test)]
+                    assert_eq!(
+                        rated,
+                        written_block(Some((mode, predicted)), block, context)
+                    );
+                    let (bits, count) = rated?;
+                    let score = self.tile.error(source, x, y, 4)? + lambda * bits as u64;
                     let mut block = [0; 16];
                     for (j, row) in block.chunks_exact_mut(4).enumerate() {
                         let at = Tile::at(x, y + j);
                         row.copy_from_slice(self.tile.0.get(at..at + 4).ok_or(Error::Internal)?);
                     }
-                    Ok::<_, Error>(((score, bits.0, mode), block, levels, count))
+                    Ok::<_, Error>(((score, bits, mode), block, levels, count))
                 })();
                 match result {
                     Ok(candidate) => {
