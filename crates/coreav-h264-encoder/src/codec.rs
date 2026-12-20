@@ -3,7 +3,7 @@
 use crate::{
     Deblocking, Encoder, Error, Picture, Plane, Result,
     api::zeros,
-    bits::Bits,
+    bits::{Bits, Rate, Sink},
     cavlc, deblock,
     motion::{self, Border, MotionMb, Mv},
     syntax, transform as t,
@@ -279,7 +279,7 @@ fn predicted_mode(
     a.unwrap_or(2).min(b.unwrap_or(2))
 }
 
-fn mode_bits(w: &mut Bits, mode: u8, predicted: u8) -> Result<()> {
+fn mode_bits(w: &mut impl Sink, mode: u8, predicted: u8) -> Result<()> {
     w.flag(mode == predicted)?;
     if mode != predicted {
         w.u(3, u64::from(if mode < predicted { mode } else { mode - 1 }))?;
@@ -324,25 +324,13 @@ struct MbContext<'a> {
 }
 
 fn macroblock(
-    w: &mut Bits,
+    w: &mut impl Sink,
     luma: &Luma,
     chroma: &Chroma,
     prediction: Option<&inter::Inter>,
     context: MbContext<'_>,
 ) -> Result<Neighbour> {
-    macroblock_syntax(w, luma, chroma, prediction, context, None)
-}
-
-#[inline(always)]
-fn macroblock_syntax(
-    w: &mut Bits,
-    luma: &Luma,
-    chroma: &Chroma,
-    prediction: Option<&inter::Inter>,
-    context: MbContext<'_>,
-    costs: Option<&levels::ResidualCosts>,
-) -> Result<Neighbour> {
-    let start = w.len;
+    let start = w.len();
     let MbContext { top, left, p_slice } = context;
     let mut state = Neighbour::default();
     if let Some(inter) = prediction {
@@ -354,10 +342,7 @@ fn macroblock_syntax(
     }
     let intra16 = prediction.is_none() && luma.mode.is_some();
     let intra4 = prediction.is_none() && !intra16;
-    let (cbpy, cbpc) = costs.map_or_else(
-        || patterns(luma, chroma, prediction.is_some()),
-        |costs| costs.patterns(intra16),
-    );
+    let (cbpy, cbpc) = patterns(luma, chroma, prediction.is_some());
     if prediction.is_none() {
         w.ue(u32::from(p_slice) * P_INTRA_TYPE_BASE
             + luma.mode.map_or(0, |m| {
@@ -390,12 +375,7 @@ fn macroblock_syntax(
         w.se(0)?;
     }
     if intra16 {
-        let nc = nc(&[0; 16], top, left, 0, 0);
-        if let Some(costs) = costs {
-            costs.count(w, 0, nc)?;
-        } else {
-            cavlc::residual(w, &t::scan(&luma.dc)?, nc)?;
-        }
+        w.residual(&t::scan(&luma.dc)?, nc(&[0; 16], top, left, 0, 0))?;
     }
     let counts = state.counts.first_mut().ok_or(Error::Internal)?;
     for (k, levels) in luma.levels.iter().enumerate() {
@@ -403,26 +383,14 @@ fn macroblock_syntax(
         let p = y / 4 * 4 + x / 4;
         if cbpy & (1 << (k / 4)) != 0 {
             let nc = nc(counts, top, left, 0, p);
-            let count = if let Some(costs) = costs {
-                costs.count(w, 1 + k, nc)?
-            } else {
-                let scan = t::scan(levels)?;
-                cavlc::residual(
-                    w,
-                    scan.get(usize::from(intra16)..).ok_or(Error::Internal)?,
-                    nc,
-                )?
-            };
+            let scan = t::scan(levels)?;
+            let count = w.residual(scan.get(usize::from(intra16)..).ok_or(Error::Internal)?, nc)?;
             *counts.get_mut(p).ok_or(Error::Internal)? = count;
         }
     }
     if cbpc != 0 {
-        for (c, dc) in chroma.dc.iter().enumerate() {
-            if let Some(costs) = costs {
-                costs.count(w, 17 + c, -1)?;
-            } else {
-                cavlc::residual(w, dc, -1)?;
-            }
+        for dc in &chroma.dc {
+            w.residual(dc, -1)?;
         }
     }
     if cbpc == 2 {
@@ -430,17 +398,12 @@ fn macroblock_syntax(
             let counts = state.counts.get_mut(c + 1).ok_or(Error::Internal)?;
             for (k, levels) in blocks.iter().enumerate() {
                 let nc = nc(counts, top, left, c + 1, k);
-                let count = if let Some(costs) = costs {
-                    costs.count(w, 19 + c * 4 + k, nc)?
-                } else {
-                    let scan = t::scan(levels)?;
-                    cavlc::residual(w, scan.get(1..).ok_or(Error::Internal)?, nc)?
-                };
+                let count = w.residual(t::scan(levels)?.get(1..).ok_or(Error::Internal)?, nc)?;
                 *counts.get_mut(k).ok_or(Error::Internal)? = count;
             }
         }
     }
-    if w.len - start > 3200 {
+    if w.len() - start > 3200 {
         return Err(Error::MacroblockLimit);
     }
     Ok(state)
@@ -516,10 +479,10 @@ impl Luma {
                     continue;
                 }
                 self.tile.put4(x, y, &neighbours.predict(mode))?;
-                let mut bits = Bits::count();
+                let mut bits = Rate::default();
                 mode_bits(&mut bits, mode, predicted)?;
                 *slot = (
-                    self.tile.satd(source, x, y, 4)? + (1u64 << (qp / 6)) * bits.len as u64,
+                    self.tile.satd(source, x, y, 4)? + (1u64 << (qp / 6)) * bits.0 as u64,
                     mode,
                 );
             }
@@ -532,11 +495,8 @@ impl Luma {
                 cheap_score += score;
                 self.tile.put4(x, y, &neighbours.predict(mode))?;
                 let levels = self.tile.code(source, x, y, quant)?;
-                let count = cavlc::residual(
-                    &mut Bits::count(),
-                    &t::scan(&levels)?,
-                    nc(&counts, top, left, 0, p),
-                )?;
+                let count =
+                    Rate::default().residual(&t::scan(&levels)?, nc(&counts, top, left, 0, p))?;
                 *self.modes.get_mut(p).ok_or(Error::Internal)? = mode;
                 *self.levels.get_mut(k).ok_or(Error::Internal)? = levels;
                 *counts.get_mut(p).ok_or(Error::Internal)? = count;
@@ -551,20 +511,16 @@ impl Luma {
                 let result = (|| {
                     self.tile.put4(x, y, &neighbours.predict(mode))?;
                     let levels = self.tile.code(source, x, y, quant)?;
-                    let mut bits = Bits::count();
+                    let mut bits = Rate::default();
                     mode_bits(&mut bits, mode, predicted)?;
-                    let count = cavlc::residual(
-                        &mut bits,
-                        &t::scan(&levels)?,
-                        nc(&counts, top, left, 0, p),
-                    )?;
-                    let score = self.tile.error(source, x, y, 4)? + lambda * bits.len as u64;
+                    let count = bits.residual(&t::scan(&levels)?, nc(&counts, top, left, 0, p))?;
+                    let score = self.tile.error(source, x, y, 4)? + lambda * bits.0 as u64;
                     let mut block = [0; 16];
                     for (j, row) in block.chunks_exact_mut(4).enumerate() {
                         let at = Tile::at(x, y + j);
                         row.copy_from_slice(self.tile.0.get(at..at + 4).ok_or(Error::Internal)?);
                     }
-                    Ok::<_, Error>(((score, bits.len, mode), block, levels, count))
+                    Ok::<_, Error>(((score, bits.0, mode), block, levels, count))
                 })();
                 match result {
                     Ok(candidate) => {
@@ -986,7 +942,7 @@ impl Decision<'_> {
         if candidate.inter.is_none() {
             tests::INTRA_PAIRS.with(|count| count.set(count.get() + 1));
         }
-        let mut counter = Bits::count();
+        let mut counter = Rate::default();
         let inter = candidate.inter.as_ref();
         let skip = inter.is_some_and(|i| i.skip);
         if self.context.p_slice {
@@ -998,7 +954,34 @@ impl Decision<'_> {
             &candidate.chroma,
             inter,
             self.context,
-        )?;
+        );
+        #[cfg(test)]
+        {
+            let mut writer = Bits::new(usize::MAX);
+            let written = (|| {
+                if self.context.p_slice {
+                    writer.ue(self.pending_skip + u32::from(skip))?;
+                }
+                macroblock(
+                    &mut writer,
+                    &candidate.luma,
+                    &candidate.chroma,
+                    inter,
+                    self.context,
+                )
+            })();
+            let fields = |state: &Result<Neighbour>| {
+                state
+                    .as_ref()
+                    .map(|state| (state.counts, state.modes, state.motion))
+                    .map_err(|error| *error)
+            };
+            assert_eq!(fields(&state), fields(&written));
+            if state.is_ok() {
+                assert_eq!(counter.0, writer.len);
+            }
+        }
+        let state = state?;
         let mut distortion = candidate.luma.tile.error(self.source, 0, 0, 16)?;
         for (tile, source) in candidate.chroma.tiles.iter().zip(self.csources) {
             distortion += tile.error(source, 0, 0, 8)?;
@@ -1016,8 +999,8 @@ impl Decision<'_> {
             (if choice == 4 { 16 } else { 1 }, 5, [0; 4])
         };
         candidate.key = CandidateKey {
-            cost: self.cost(distortion, counter.len)?,
-            bits: counter.len,
+            cost: self.cost(distortion, counter.0)?,
+            bits: counter.0,
             not_skip: !skip,
             partitions: count,
             motion: if inter.is_some() {
@@ -1052,9 +1035,9 @@ impl Decision<'_> {
                 *luma = (tile.satd(self.source, 0, 0, 16)?, mode);
             }
             if legal(mode, 8, a) {
-                let mut bits = Bits::count();
+                let mut bits = Rate::default();
                 bits.ue(u32::from(mode))?;
-                let mut score = (1u64 << (self.qp / 6)) * bits.len as u64;
+                let mut score = (1u64 << (self.qp / 6)) * bits.0 as u64;
                 for (tile, source) in scratch.chroma.tiles.iter_mut().zip(self.csources) {
                     tile.prediction(0, 0, 8, a, mode)?;
                     score += tile.satd(source, 0, 0, 8)?;
@@ -1132,11 +1115,11 @@ impl Decision<'_> {
         }
         let exhaustive = scope == IntraScope::Exhaustive;
         if !exhaustive && self.context.p_slice && slots.best().is_some() {
-            let mut floor = Bits::count();
+            let mut floor = Rate::default();
             floor.ue(self.pending_skip)?;
             floor.ue(P_INTRA_TYPE_BASE)?;
             floor.ue(0)?;
-            let cost = self.cost(0, floor.len)?;
+            let cost = self.cost(0, floor.0)?;
             if slots
                 .best()
                 .is_some_and(|candidate| candidate.key.cost < cost)
@@ -1701,7 +1684,7 @@ mod tests {
                     }
                     let mut tile = replay.clone();
                     tile.prediction(x, y, 4, available, mode).unwrap();
-                    let mut bits = Bits::count();
+                    let mut bits = Bits::new(usize::MAX);
                     mode_bits(&mut bits, mode, predicted).unwrap();
                     let key = (
                         tile.satd(&source, x, y, 4).unwrap() + 16 * bits.len as u64,

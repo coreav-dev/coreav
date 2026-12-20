@@ -1,7 +1,10 @@
 #![forbid(unsafe_code)]
 
 use crate::vlc::{CHROMA_ZEROS, RUNS, TOKENS, ZEROS};
-use crate::{Error, Result, bits::Bits};
+use crate::{
+    Error, Result,
+    bits::{Bits, Sink},
+};
 
 fn column(nc: i32) -> Result<usize> {
     match nc {
@@ -21,9 +24,80 @@ pub(crate) struct Cost {
     pub(crate) total: u8,
 }
 
+fn width(code: Option<&u32>) -> Result<usize> {
+    match code.map(|code| code & 31) {
+        Some(0) => Err(Error::Syntax),
+        Some(width) => Ok(width as usize),
+        None => Err(Error::Internal),
+    }
+}
+
 impl Cost {
-    pub(crate) fn new(coefficients: &[i32], nc: i32) -> Result<Self> {
-        block(&mut Bits::count(), coefficients, nc)
+    pub(crate) fn new(coefficients: &[i32]) -> Result<Self> {
+        let size = coefficients.len();
+        if !matches!(size, 4 | 15 | 16) {
+            return Err(Error::Internal);
+        }
+        let mut mask = 0u32;
+        for (position, &level) in coefficients.iter().enumerate() {
+            mask |= u32::from(level != 0) << position;
+        }
+        if mask == 0 {
+            return Ok(Self::default());
+        }
+        let total = mask.count_ones() as usize;
+        let last = (31 - mask.leading_zeros()) as usize;
+        let zeros = last + 1 - total;
+        let mut left = zeros;
+        let mut fixed = 0;
+        let mut trailing = 0;
+        let mut suffix = 0;
+        let mut levels = false;
+        let mut previous = last;
+        let mut rest = mask;
+        for i in 0..total {
+            let position = (31 - rest.leading_zeros()) as usize;
+            rest &= !(1 << position);
+            if i > 0 && left > 0 {
+                let run = previous - position - 1;
+                fixed += width(RUNS.get(left.min(7) - 1).and_then(|r| r.get(run)))?;
+                left -= run;
+            }
+            previous = position;
+            let level = *coefficients.get(position).ok_or(Error::Internal)?;
+            let abs = u64::from(level.unsigned_abs());
+            if !levels && abs == 1 && trailing < 3 {
+                trailing += 1;
+                fixed += 1;
+                continue;
+            }
+            let mut code = abs * 2 - 2 + u64::from(level < 0);
+            if !levels {
+                levels = true;
+                suffix = u32::from(total > 10 && trailing < 3);
+                if trailing < 3 {
+                    code = code.checked_sub(2).ok_or(Error::Syntax)?;
+                }
+            }
+            fixed += level_code(code, suffix)?.0 as usize;
+            suffix = suffix.max(1);
+            if suffix < 6 && abs > 3u64 << (suffix - 1) {
+                suffix += 1;
+            }
+        }
+        if total < size {
+            let table = if size == 4 {
+                &CHROMA_ZEROS[..]
+            } else {
+                &ZEROS[..]
+            };
+            fixed += width(table.get(total - 1).and_then(|r| r.get(zeros)))?;
+        }
+        Ok(Self {
+            fixed,
+            token: (total * 4 + trailing) as u8,
+            total: total as u8,
+        })
     }
 
     pub(crate) fn bits(self, nc: i32) -> Result<usize> {
@@ -40,10 +114,6 @@ impl Cost {
 }
 
 pub(crate) fn residual(w: &mut Bits, coefficients: &[i32], nc: i32) -> Result<u8> {
-    Ok(block(w, coefficients, nc)?.total)
-}
-
-fn block(w: &mut Bits, coefficients: &[i32], nc: i32) -> Result<Cost> {
     if !matches!(coefficients.len(), 4 | 15 | 16) {
         return Err(Error::Internal);
     }
@@ -71,7 +141,6 @@ fn block(w: &mut Bits, coefficients: &[i32], nc: i32) -> Result<Cost> {
         .and_then(|row| row.get(column))
         .ok_or(Error::Internal)?;
     w.code(*token)?;
-    let fixed_start = w.len;
     let mut signs = 0;
     for &level in values.iter().rev().take(trailing) {
         signs = (signs << 1) | u64::from(level < 0);
@@ -123,11 +192,7 @@ fn block(w: &mut Bits, coefficients: &[i32], nc: i32) -> Result<Cost> {
             left -= run;
         }
     }
-    Ok(Cost {
-        fixed: w.len - fixed_start,
-        token: (total * 4 + trailing) as u8,
-        total: total as u8,
-    })
+    Ok(total as u8)
 }
 
 fn level_code(code: u64, suffix: u32) -> Result<(u32, u64)> {
@@ -198,14 +263,68 @@ mod cost_tests {
                 }
                 let values = &values[..size];
                 let first = if size == 4 { -1 } else { 0 };
-                let cached = Cost::new(values, first).unwrap();
+                let cached = Cost::new(values).unwrap();
                 for nc in first..=16 {
-                    let mut writer = Bits::count();
+                    let mut writer = Bits::new(usize::MAX);
                     assert_eq!(residual(&mut writer, values, nc).unwrap(), cached.total);
                     assert_eq!(writer.len, cached.bits(nc).unwrap());
                 }
             }
         }
-        assert!(Cost::new(&[i32::MAX; 16], 0).is_err());
+        assert!(Cost::new(&[i32::MAX; 16]).is_err());
+    }
+
+    #[test]
+    fn table_rate_matches_the_writer_through_escapes_and_refusals() {
+        let mut state = 7u64;
+        let mut refusals = 0;
+        for size in [4, 15, 16] {
+            for _ in 0..20_000 {
+                let mut values = [0; 16];
+                for value in values.iter_mut().take(size) {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let r = (state >> 33) as u32;
+                    let magnitude = match r % 11 {
+                        0..=4 => 0,
+                        5 | 6 => 1,
+                        7 => r >> 8 & 15,
+                        8 => r >> 8 & 255,
+                        9 => r >> 8 & 4095,
+                        _ => [2063, 2064, 4110, 1 << 16, i32::MAX as u32][(r >> 8) as usize % 5],
+                    } as i32;
+                    *value = if r & 128 == 0 { magnitude } else { -magnitude };
+                }
+                if state % 97 == 0 {
+                    values[(state >> 40) as usize % size] = i32::MIN;
+                }
+                let values = &values[..size];
+                let first = if size == 4 { -1 } else { 0 };
+                for nc in first..=16 {
+                    let mut writer = Bits::new(usize::MAX);
+                    let written =
+                        residual(&mut writer, values, nc).map(|total| (writer.len, total));
+                    let table = Cost::new(values).and_then(|cost| Ok((cost.bits(nc)?, cost.total)));
+                    assert_eq!(table, written, "{values:?} {nc}");
+                    refusals += usize::from(written.is_err());
+                }
+            }
+        }
+        assert!(refusals > 1000);
+    }
+
+    #[test]
+    fn every_reachable_zero_and_run_code_has_a_length() {
+        let coded = |codes: &[u32]| codes.iter().all(|code| code & 31 != 0);
+        for (total, row) in (1..).zip(&ZEROS) {
+            assert!(coded(&row[..=16 - total]), "{total}");
+        }
+        for (total, row) in (1..).zip(&CHROMA_ZEROS) {
+            assert!(coded(&row[..=4 - total]), "{total}");
+        }
+        for left in 1..=14 {
+            assert!(coded(&RUNS[left.min(7) - 1][..=left]), "{left}");
+        }
     }
 }

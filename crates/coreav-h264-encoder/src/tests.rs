@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use super::*;
-use bits::Bits;
+use bits::{Bits, Sink};
 
 std::thread_local! {
     pub(crate) static MOTION_RESERVE_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -411,7 +411,7 @@ fn residuals_roundtrip_sparse_dense_signed_and_suffix_boundaries() {
                         }
                         let mut w = Bits::new(1000);
                         let total = cavlc::residual(&mut w, &levels, nc).unwrap();
-                        let mut counter = Bits::count();
+                        let mut counter = Bits::new(usize::MAX);
                         assert_eq!(cavlc::residual(&mut counter, &levels, nc).unwrap(), total);
                         assert_eq!(counter.len, w.len);
                         let bits = w.len;
@@ -427,7 +427,7 @@ fn residuals_roundtrip_sparse_dense_signed_and_suffix_boundaries() {
 
 #[test]
 fn unrepresentable_levels_fail_without_wrapping() {
-    let mut w = Bits::count();
+    let mut w = Bits::new(usize::MAX);
     assert_eq!(
         cavlc::residual(&mut w, &[i32::MIN, 0, 0, 0], -1),
         Err(Error::Coefficient)

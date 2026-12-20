@@ -296,18 +296,18 @@ impl ResidualCosts {
     fn update(&mut self, candidate: &Candidate, position: Coefficient) -> Result<()> {
         let intra16 = candidate.inter.is_none() && candidate.luma.mode.is_some();
         let (index, cost) = match position {
-            Coefficient::LumaDc(_) => (0, cavlc::Cost::new(&t::scan(&candidate.luma.dc)?, 0)?),
+            Coefficient::LumaDc(_) => (0, cavlc::Cost::new(&t::scan(&candidate.luma.dc)?)?),
             Coefficient::Luma(k, _) => {
                 let levels = candidate.luma.levels.get(k).ok_or(Error::Internal)?;
                 let scan = t::scan(levels)?;
                 (
                     1 + k,
-                    cavlc::Cost::new(scan.get(usize::from(intra16)..).ok_or(Error::Internal)?, 0)?,
+                    cavlc::Cost::new(scan.get(usize::from(intra16)..).ok_or(Error::Internal)?)?,
                 )
             }
             Coefficient::ChromaDc(c, _) => (
                 17 + c,
-                cavlc::Cost::new(candidate.chroma.dc.get(c).ok_or(Error::Internal)?, -1)?,
+                cavlc::Cost::new(candidate.chroma.dc.get(c).ok_or(Error::Internal)?)?,
             ),
             Coefficient::Chroma(c, k, _) => {
                 let levels = candidate
@@ -318,7 +318,7 @@ impl ResidualCosts {
                     .ok_or(Error::Internal)?;
                 (
                     19 + c * 4 + k,
-                    cavlc::Cost::new(t::scan(levels)?.get(1..).ok_or(Error::Internal)?, 0)?,
+                    cavlc::Cost::new(t::scan(levels)?.get(1..).ok_or(Error::Internal)?)?,
                 )
             }
         };
@@ -350,12 +350,6 @@ impl ResidualCosts {
             0
         };
         (y, c)
-    }
-
-    pub(super) fn count(&self, w: &mut Bits, index: usize, nc: i32) -> Result<u8> {
-        let cost = self.blocks.get(index).ok_or(Error::Internal)?;
-        w.len = w.len.checked_add(cost.bits(nc)?).ok_or(Error::Limit)?;
-        Ok(cost.total)
     }
 }
 
@@ -436,7 +430,7 @@ impl Decision<'_> {
         chroma: &Chroma,
         inter: Option<&inter::Inter>,
     ) -> Result<usize> {
-        let mut counter = Bits::count();
+        let mut counter = Bits::new(usize::MAX);
         if self.context.p_slice {
             counter.ue(self.pending_skip + u32::from(inter.is_some_and(|i| i.skip)))?;
         }
@@ -534,15 +528,19 @@ impl Decision<'_> {
             .checked_add(added)
             .and_then(|bits| bits.checked_sub(removed))
             .ok_or(Error::Internal)?;
-        let mut prefix = Bits::count();
+        let mut prefix = Rate::default();
         if self.context.p_slice {
             prefix.ue(self.pending_skip)?;
         }
-        if bits.checked_sub(prefix.len).ok_or(Error::Internal)? > 3200 {
+        if bits.checked_sub(prefix.0).ok_or(Error::Internal)? > 3200 {
             return Err(Error::MacroblockLimit);
         }
         #[cfg(test)]
         {
+            let mut prefix = Bits::new(usize::MAX);
+            if self.context.p_slice {
+                prefix.ue(self.pending_skip)?;
+            }
             let state = macroblock(
                 &mut prefix,
                 &candidate.luma,
@@ -615,19 +613,18 @@ impl Decision<'_> {
                 let (bits, counts) = if patterns == refinement.costs.patterns(intra16) {
                     self.changed_bits(candidate, &refinement.costs, position, old_cost)?
                 } else {
-                    let mut counter = Bits::count();
+                    let mut counter = Rate::default();
                     if self.context.p_slice {
                         counter.ue(self.pending_skip)?;
                     }
-                    let state = macroblock_syntax(
+                    let state = macroblock(
                         &mut counter,
                         &candidate.luma,
                         &candidate.chroma,
                         candidate.inter.as_ref(),
                         self.context,
-                        Some(&refinement.costs),
                     )?;
-                    (counter.len, state.counts)
+                    (counter.0, state.counts)
                 };
                 prediction.changed(candidate, self.qp, position, scratch)?;
                 let error = scratch.error(source, x, y, n)?;
@@ -887,27 +884,30 @@ mod tests {
                             left: Some(&neighbour),
                             p_slice: true,
                         };
-                        let mut plain = Bits::count();
-                        let plain_state = macroblock(
-                            &mut plain,
+                        let mut written = Bits::new(usize::MAX);
+                        let written_state = macroblock(
+                            &mut written,
                             &candidate.luma,
                             &candidate.chroma,
                             None,
                             context,
                         )
                         .unwrap();
-                        let mut cached = Bits::count();
-                        let cached_state = macroblock_syntax(
-                            &mut cached,
+                        let mut rate = Rate::default();
+                        let rate_state = macroblock(
+                            &mut rate,
                             &candidate.luma,
                             &candidate.chroma,
                             None,
                             context,
-                            Some(&costs),
                         )
                         .unwrap();
-                        assert_eq!(plain.len, cached.len);
-                        assert_eq!(plain_state.counts, cached_state.counts);
+                        assert_eq!(written.len, rate.0);
+                        assert_eq!(written_state.counts, rate_state.counts);
+                        assert_eq!(
+                            costs.patterns(!four),
+                            patterns(&candidate.luma, &candidate.chroma, false)
+                        );
                     }
                 }
             }
