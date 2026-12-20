@@ -54,8 +54,6 @@ def step_script():
     return "\n".join(body) + "\n"
 
 
-@unittest.skipUnless(shutil.which("bash") and shutil.which("git") and shutil.which("rsync"),
-                     "needs bash, git and rsync")
 class BuildStep(unittest.TestCase):
     def run_step(self, old_base=False, stale_decoder=False, **env):
         work = pathlib.Path(tempfile.mkdtemp(prefix="bench-guard-builds-"))
