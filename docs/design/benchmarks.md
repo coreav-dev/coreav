@@ -92,7 +92,9 @@ The guard is the `bench-guard` job of `.github/workflows/ci.yml`, run by
   baseline judges only what the pull request changes, whatever state
   `main` is in. The base is built in its own target directory, seeded with
   the restored dependencies (a shared one would let cargo take the base's
-  build for the head's: their crates have the same relative paths), and
+  build for the head's: their crates have the same relative paths). The
+  base's and the head's builds run side by side, since each ends in one
+  long single-threaded link (fat LTO, one codegen unit), and
   the job fails if two builds of different code give the same binary,
   unless cargo compiled the head's binary from the head's sources (a
   change that does not reach the native binary, such as code for another

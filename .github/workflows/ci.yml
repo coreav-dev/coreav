@@ -2343,71 +2343,98 @@ jobs:
           echo "$RUNNER_TEMP/coreav-oracle-bin" >> "$GITHUB_PATH"
           export PATH="$RUNNER_TEMP/coreav-oracle-bin:$PATH"
           scripts/gen-fixtures.sh "$RUNNER_TEMP/fixtures"
-      - name: Count the base commit's instructions (pull requests and merge groups)
-        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+      - name: Build the base commit's binaries and the head's
         env:
-          PYTHONDONTWRITEBYTECODE: '1'
+          COMPARE: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
           GROUP_BASE: ${{ github.event.merge_group.base_sha }}
         run: |
           set -o pipefail
-          # The merge commit's first parent: what the pull request merges
-          # into, as of this run. A merge group's base is main's tip or the
-          # group queued ahead of it, often more than one parent away, so it
-          # is fetched (docs/design/ci-checks.md, "The merge queue").
-          BASE=$(git rev-parse HEAD^1)
-          if [ -n "$GROUP_BASE" ]; then
-            git fetch --quiet --no-tags --depth=1 origin "$GROUP_BASE" || exit 1
-            BASE=$GROUP_BASE
-          fi
-          git worktree add "$RUNNER_TEMP/base" "$BASE"
-          # Its own target directories, seeded with the restored
-          # dependencies: a shared one would let cargo take the base's build
-          # for the head's. The head's decoder build is in target/decoder.
-          mkdir -p target/decoder
-          rsync -a --exclude=/decoder target/ "$RUNNER_TEMP/base-target/"
-          cp -a target/decoder "$RUNNER_TEMP/base-decoder-target"
-          # The shipped profile, or `release` for a base that predates it.
-          PROFILE=release
-          if grep -q '^\[profile\.dist\]' "$RUNNER_TEMP/base/Cargo.toml"; then PROFILE=dist; fi
-          (cd "$RUNNER_TEMP/base" && cargo build --locked --profile "$PROFILE" -p coreav-cli --bin coreav \
-            --target-dir "$RUNNER_TEMP/base-target")
-          cp "$RUNNER_TEMP/base-target/$PROFILE/coreav" "$RUNNER_TEMP/coreav-base"
-          # The cases that need a decoder (the thumbnail, the transcode) run on a second
-          # build with the FFmpeg fallback, when the base has it
-          # (docs/design/thumbnails.md, "Regression guard").
-          DECODER=
-          if grep -q '^ffmpeg-fallback' "$RUNNER_TEMP/base/crates/coreav-cli/Cargo.toml"; then
-            # With the opt-in AAC decoder where the base has it.
-            FEATURES=ffmpeg-fallback
-            if grep -q '^aac' "$RUNNER_TEMP/base/crates/coreav-cli/Cargo.toml"; then FEATURES=ffmpeg-fallback,aac; fi
-            (cd "$RUNNER_TEMP/base" && cargo build --locked --profile "$PROFILE" -p coreav-cli --bin coreav \
-              --features "$FEATURES" --target-dir "$RUNNER_TEMP/base-decoder-target")
-            cp "$RUNNER_TEMP/base-decoder-target/$PROFILE/coreav" "$RUNNER_TEMP/coreav-base-decoder"
-            DECODER="--decoder-coreav $RUNNER_TEMP/coreav-base-decoder"
-          fi
-          echo "BASE=$BASE" >> "$GITHUB_ENV"
-          {
-            echo "### Base commit (${BASE::12})"
-            python3 -I scripts/bench_guard.py --coreav "$RUNNER_TEMP/coreav-base" $DECODER \
-              --fixtures "$RUNNER_TEMP/fixtures" --report-only --write "$RUNNER_TEMP/base.json" \
-              --profile-dir "$RUNNER_TEMP/guard-profiles/base"
-            if ! git diff --quiet "$BASE" HEAD -- bench/guard/baseline.json; then
-              echo
-              echo "**This pull request changes bench/guard/baseline.json.** Its description must state the unavoidable cost that moves the baseline (docs/design/benchmarks.md)."
-              echo "::warning file=bench/guard/baseline.json::This pull request moves the baseline; state the unavoidable cost in its description." >&2
+          # Each build ends in one long single-threaded step (fat LTO, one
+          # codegen unit), so the builds run side by side, each in its own
+          # target directory, and the step waits for every one of them.
+          builds=()
+          if [ "$COMPARE" = true ]; then
+            # The merge commit's first parent: what the pull request merges
+            # into, as of this run. A merge group's base is main's tip or the
+            # group queued ahead of it, often more than one parent away, so it
+            # is fetched (docs/design/ci-checks.md, "The merge queue").
+            BASE=$(git rev-parse HEAD^1)
+            if [ -n "$GROUP_BASE" ]; then
+              git fetch --quiet --no-tags --depth=1 origin "$GROUP_BASE" || exit 1
+              BASE=$GROUP_BASE
             fi
-          } | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Build the coreav binary
-        run: |
+            git worktree add "$RUNNER_TEMP/base" "$BASE"
+            # Its own target directories, seeded with the restored
+            # dependencies: a shared one would let cargo take the base's build
+            # for the head's. The head's decoder build is in target/decoder.
+            mkdir -p target/decoder
+            rsync -a --exclude=/decoder target/ "$RUNNER_TEMP/base-target/"
+            cp -a target/decoder "$RUNNER_TEMP/base-decoder-target"
+            # The shipped profile, or `release` for a base that predates it.
+            PROFILE=release
+            if grep -q '^\[profile\.dist\]' "$RUNNER_TEMP/base/Cargo.toml"; then PROFILE=dist; fi
+            (cd "$RUNNER_TEMP/base" && cargo build --locked --profile "$PROFILE" -p coreav-cli --bin coreav \
+              --target-dir "$RUNNER_TEMP/base-target") > "$RUNNER_TEMP/build-base.log" 2>&1 &
+            builds+=("$!:base")
+            # The cases that need a decoder (the thumbnail, the transcode) run on a second
+            # build with the FFmpeg fallback, when the base has it
+            # (docs/design/thumbnails.md, "Regression guard").
+            if grep -q '^ffmpeg-fallback' "$RUNNER_TEMP/base/crates/coreav-cli/Cargo.toml"; then
+              # With the opt-in AAC decoder where the base has it.
+              FEATURES=ffmpeg-fallback
+              if grep -q '^aac' "$RUNNER_TEMP/base/crates/coreav-cli/Cargo.toml"; then FEATURES=ffmpeg-fallback,aac; fi
+              (cd "$RUNNER_TEMP/base" && cargo build --locked --profile "$PROFILE" -p coreav-cli --bin coreav \
+                --features "$FEATURES" --target-dir "$RUNNER_TEMP/base-decoder-target") \
+                > "$RUNNER_TEMP/build-base-decoder.log" 2>&1 &
+              builds+=("$!:base-decoder")
+            fi
+          fi
           cargo build --locked --profile dist -p coreav-cli --bin coreav \
-            --message-format=json-render-diagnostics > "$RUNNER_TEMP/head-build.json"
+            --message-format=json-render-diagnostics > "$RUNNER_TEMP/head-build.json" 2> "$RUNNER_TEMP/build-head.log" &
+          builds+=("$!:head")
+          # The cases that need a decoder (the thumbnail, the transcode, whose
+          # encoder is the pinned ffmpeg on PATH, and AAC LC's decode-audio,
+          # opt-in): a second build with the FFmpeg fallback and the feature
+          # `aac`, in its own target directory, so that the shipped binary
+          # stays the one counted for every other case. It is under
+          # target/, so rust-cache keeps its dependencies too.
+          if grep -q '^ffmpeg-fallback' crates/coreav-cli/Cargo.toml; then
+            cargo build --locked --profile dist -p coreav-cli --bin coreav --features ffmpeg-fallback,aac \
+              --target-dir target/decoder > "$RUNNER_TEMP/build-head-decoder.log" 2>&1 &
+            builds+=("$!:head-decoder")
+          fi
+          failed=0
+          for build in "${builds[@]}"; do
+            name=${build#*:}
+            status=0
+            wait "${build%%:*}" || status=$?
+            echo "::group::The $name build (exit $status)"
+            cat "$RUNNER_TEMP/build-$name.log"
+            echo "::endgroup::"
+            if [ "$status" -ne 0 ]; then
+              echo "::error::the $name build failed with exit status $status"
+              failed=1
+            fi
+          done
+          [ "$failed" -eq 0 ] || exit 1
+          if [ "$COMPARE" = true ]; then
+            cp "$RUNNER_TEMP/base-target/$PROFILE/coreav" "$RUNNER_TEMP/coreav-base"
+            if [ -f "$RUNNER_TEMP/base-decoder-target/$PROFILE/coreav" ]; then
+              cp "$RUNNER_TEMP/base-decoder-target/$PROFILE/coreav" "$RUNNER_TEMP/coreav-base-decoder"
+              echo "BASE_DECODER=--decoder-coreav $RUNNER_TEMP/coreav-base-decoder" >> "$GITHUB_ENV"
+            fi
+            echo "BASE=$BASE" >> "$GITHUB_ENV"
+          fi
+          if [ -f target/decoder/dist/coreav ] && grep -q '^ffmpeg-fallback' crates/coreav-cli/Cargo.toml; then
+            echo "DECODER=--decoder-coreav $GITHUB_WORKSPACE/target/decoder/dist/coreav" >> "$GITHUB_ENV"
+          fi
           # Two builds of different code give two binaries, unless the change
           # does not reach the native binary (code for other targets or
           # features, comments): then cargo compiled the head's `coreav`
           # from the head's sources (not `fresh`) and still got the base's
           # bytes. A head binary cargo did not compile is the base's build
           # taken again, which would hide a regression.
-          if [ -n "${BASE:-}" ] \
+          if [ "$COMPARE" = true ] \
             && ! git diff --quiet "$BASE" HEAD -- crates Cargo.toml Cargo.lock rust-toolchain.toml \
             && cmp -s target/dist/coreav "$RUNNER_TEMP/coreav-base"; then
             if python3 -I -c 'import json, sys; sys.exit(0 if any(m.get("reason") == "compiler-artifact" and m["target"]["name"] == "coreav" and "bin" in m["target"]["kind"] and not m["fresh"] for m in map(json.loads, open(sys.argv[1]))) else 1)' "$RUNNER_TEMP/head-build.json"; then
@@ -2417,6 +2444,23 @@ jobs:
               exit 1
             fi
           fi
+      - name: Count the base commit's instructions (pull requests and merge groups)
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          set -o pipefail
+          {
+            echo "### Base commit (${BASE::12})"
+            python3 -I scripts/bench_guard.py --coreav "$RUNNER_TEMP/coreav-base" $BASE_DECODER \
+              --fixtures "$RUNNER_TEMP/fixtures" --report-only --write "$RUNNER_TEMP/base.json" \
+              --profile-dir "$RUNNER_TEMP/guard-profiles/base"
+            if ! git diff --quiet "$BASE" HEAD -- bench/guard/baseline.json; then
+              echo
+              echo "**This pull request changes bench/guard/baseline.json.** Its description must state the unavoidable cost that moves the baseline (docs/design/benchmarks.md)."
+              echo "::warning file=bench/guard/baseline.json::This pull request moves the baseline; state the unavoidable cost in its description." >&2
+            fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Inspect startup linkage
         run: |
           for binary in "$RUNNER_TEMP/coreav-base" target/dist/coreav; do
@@ -2426,19 +2470,6 @@ jobs:
             echo "### Undefined math symbols: $binary"
             readelf --wide --dyn-syms "$binary" | awk '$7 == "UND" && $8 ~ /^(log|exp|pow|round|floor|ceil|sin|cos)/ { print $8 }'
           done
-      - name: Build the decoder binary
-        # The cases that need a decoder (the thumbnail, the transcode, whose
-        # encoder is the pinned ffmpeg on PATH, and AAC LC's decode-audio,
-        # opt-in): a second build with the FFmpeg fallback and the feature
-        # `aac`, in its own target directory, so that the shipped binary
-        # above stays the one counted for every other case. It is under
-        # target/, so rust-cache keeps its dependencies too.
-        run: |
-          if grep -q '^ffmpeg-fallback' crates/coreav-cli/Cargo.toml; then
-            cargo build --locked --profile dist -p coreav-cli --bin coreav --features ffmpeg-fallback,aac \
-              --target-dir target/decoder
-            echo "DECODER=--decoder-coreav $GITHUB_WORKSPACE/target/decoder/dist/coreav" >> "$GITHUB_ENV"
-          fi
       - name: Count instructions
         env:
           PYTHONDONTWRITEBYTECODE: '1'
