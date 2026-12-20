@@ -136,7 +136,7 @@ Each step is one pull request. A step's ceiling is counted before it is built (d
 | 4 | Rates from tables: CAVLC token, header and vector lengths without running the writer; test builds assert that the table rate equals the writer's count for every candidate | Identical | Measured: 6.8 to 10.0% on every cell (mean 8.2%) | None |
 | 5 | Two-level decision: SATD and table-rate ranking for every mode, at most two exact finalists, refinement on the winner | Changes | Measured ceiling: 8.5% (one exact finalist); not built, see below | Every measured variant exceeds +0.5% on some plane |
 | 6 | Motion search: wider predictor set, direct 16x8 and 8x16 search, four-candidate SAD kernel, SATD refinement on the padded integer planes (half-sample planes come in step 7) | Changes | Measured: +3.4% on average (−2.5 to −1.6% on B, +4.8 to +8.8% on D and E); see below | Measured: D −3.6 / −4.0 / −3.3%, E −5.0 / −4.6 / −4.5%, A −0.5 / −0.4 / −0.2%, C −1.1 / −1.2 / −1.1%, B unchanged |
-| 7 | Remaining vector kernels: four-candidate SAD, 8x8 Hadamard, half-sample planes with a fused average and SAD, deblocking rows; NEON twins under the encoder kernel policy | Identical | Measured for the half-sample planes and both SAD kernels: −2.5% on average (−7.3 to −8.5% on D and E, +2.6 to +5.5% on A and B); see below | None |
+| 7 | Remaining vector kernels: four-candidate SAD, 8x8 Hadamard, half-sample planes with a fused average and SAD, deblocking rows; NEON twins under the encoder kernel policy | Identical | Measured for the half-sample planes and both SAD kernels: −2.4% on average (−7.0 to −8.2% on D and E, +2.6 to +5.5% on A and B); see below | None |
 | 8 | Deblocking and final entropy coding of finished rows on workers instead of the caller | Identical | Default threads only: toward x264's 2.1 times scaling from the current 1.9 | None |
 
 Step 2 was first built with the three half-sample planes as well. It produced the same bytes, but reading the planes through the current checked code (a plane lookup, then an average and a SAD per row) cost nearly as much as the vector interpolation it replaced, and filtering the planes for every reference picture cost 4% of instructions on A. Instructions fell 4 to 5% on D and E and rose 1.4 to 2.4% on A and B, and wall time rose 2% on average. The half-sample planes therefore move to step 7, where a fused average-and-SAD kernel makes a plane read cheaper than an interpolation.
@@ -176,11 +176,11 @@ Counted on main before building, interpolation was 6.4% (A-28), 13.6% (D-28) and
 
 | Cell | A-22 | A-28 | B-22 | B-28 | C-22 | C-28 | D-22 | D-28 | E-22 | E-28 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Instructions | +2.6% | +2.7% | +4.0% | +5.5% | −4.8% | −3.4% | −7.8% | −7.3% | −8.0% | −8.5% |
-| Wall time, one thread | 1.033 | 1.036 | 1.048 | 1.053 | 0.981 | 0.997 | 0.950 | 0.959 | 0.942 | 0.941 |
-| Wall time, default threads | 1.051 | 1.053 | 1.068 | 1.083 | 1.001 | 1.011 | 0.957 | 0.969 | 0.953 | 0.951 |
+| Instructions | +2.6% | +2.8% | +4.0% | +5.5% | −4.6% | −3.2% | −7.5% | −7.0% | −7.7% | −8.2% |
+| Wall time, one thread | 1.044 | 1.025 | 1.049 | 1.063 | 0.982 | 0.989 | 0.955 | 0.956 | 0.947 | 0.941 |
+| Wall time, default threads | 1.053 | 1.051 | 1.078 | 1.076 | 0.998 | 1.023 | 0.958 | 0.972 | 0.950 | 0.949 |
 
-The mean wall ratio is 0.994 at one thread and 1.010 at default threads. Building the planes costs about 3.5% of instructions on A and 4.5% on B, where few probes are fractional, and it runs between pictures, which costs more at default threads. A first build that looked each candidate up through a general plane accessor and summed averaged rows with a width test per row measured +3.6%; with the planes filtered row by row in portable code instead of on tiles with the dispatched interpolation kernel, the same build measured +8.6%. Filtering the planes on workers as rows finish belongs to step 8.
+The mean wall ratio is 0.995 at one thread and 1.011 at default threads. Building the planes costs about 3.5% of instructions on A and 4.5% on B, where few probes are fractional, and it runs between pictures, which costs more at default threads. A first build that looked each candidate up through a general plane accessor and summed averaged rows with a width test per row measured +3.6%; with the planes filtered row by row in portable code instead of on tiles with the dispatched interpolation kernel, the same build measured +8.6%. Filtering the planes on workers as rows finish belongs to step 8.
 
 If the estimates hold, phase 1 removes 55 to 65% of the encoder's instructions, bringing the instruction ratio to matched x264 from 3.8 to about 1.3 to 1.7 and the time ratio to about 1.0 to 1.6. The matched BD-rate gap of +12.6% (Y) is expected to fall mainly on D and E. These figures include 20 to 30% from step 5, which the measurement above does not support.
 
