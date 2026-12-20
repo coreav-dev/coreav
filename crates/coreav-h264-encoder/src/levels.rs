@@ -304,7 +304,10 @@ impl ResidualCosts {
             active: 0,
         };
         for index in usize::from(!intra16)..27 {
-            costs.put(index, Cost::new(block(luma, chroma, intra16, index)?)?)?;
+            let block = block(luma, chroma, intra16, index)?;
+            if !block.is_zero() {
+                costs.put(index, Cost::new(block)?)?;
+            }
         }
         Ok(costs)
     }

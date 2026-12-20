@@ -14,6 +14,18 @@ pub(crate) enum Block<'a> {
 }
 
 impl Block<'_> {
+    #[inline]
+    pub(crate) fn is_zero(self) -> bool {
+        match self {
+            Self::Raster { levels, skip } => {
+                let [dc, ac @ ..] = levels;
+                let dc = if skip == 0 { *dc } else { 0 };
+                ac.iter().fold(dc, |any, &level| any | level) == 0
+            }
+            Self::ChromaDc(dc) => dc.iter().all(|&level| level == 0),
+        }
+    }
+
     fn scan(self) -> Result<([i32; 16], usize, usize)> {
         Ok(match self {
             Self::Raster { levels, skip } => (t::scan(levels)?, skip, 16),
@@ -41,7 +53,7 @@ fn column(nc: i32) -> Result<usize> {
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Cost {
-    fixed: usize,
+    fixed: u16,
     token: u8,
     pub(crate) total: u8,
 }
@@ -55,22 +67,18 @@ fn width(code: Option<&u32>) -> Result<usize> {
 }
 
 impl Cost {
+    #[inline]
     pub(crate) fn new(block: Block<'_>) -> Result<Self> {
+        if block.is_zero() {
+            return Ok(Self::default());
+        }
         match block {
-            Block::Raster { levels, skip } => {
-                let mut any = 0;
-                for &level in levels.get(skip..).ok_or(Error::Internal)? {
-                    any |= level;
-                }
-                if any == 0 {
-                    return Ok(Self::default());
-                }
-                Self::scanned(&t::scan(levels)?, skip)
-            }
+            Block::Raster { levels, skip } => Self::scanned(&t::scan(levels)?, skip),
             Block::ChromaDc(dc) => Self::scanned(dc, 0),
         }
     }
 
+    #[inline(never)]
     fn scanned<const N: usize>(scan: &[i32; N], skip: usize) -> Result<Self> {
         let mut mask = 0u32;
         for (position, &level) in scan.iter().enumerate() {
@@ -131,7 +139,7 @@ impl Cost {
             fixed += width(table.get(total - 1).and_then(|r| r.get(zeros)))?;
         }
         Ok(Self {
-            fixed,
+            fixed: u16::try_from(fixed).map_err(|_| Error::Internal)?,
             token: (total * 4 + trailing) as u8,
             total: total as u8,
         })
@@ -146,7 +154,7 @@ impl Cost {
         if width == 0 {
             return Err(Error::Syntax);
         }
-        Ok(self.fixed + width as usize)
+        Ok(usize::from(self.fixed) + width as usize)
     }
 }
 
