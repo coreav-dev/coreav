@@ -74,7 +74,7 @@
   "ffmpeg-C32-split": {
    "fixture": "basic.mp4",
    "sha256": "7ef2ba5f415170e29f0e8d6895abc8e19f1627be441ccc5a0faec4ac25f98b9e",
-   "instructions": 1384387
+   "instructions": 1465813
   },
   "probe-mp4": {
    "fixture": "basic.mp4",
