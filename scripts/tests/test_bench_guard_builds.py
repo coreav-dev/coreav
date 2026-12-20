@@ -23,7 +23,7 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-case "$PWD" in */base) side=base;; *) side=head;; esac
+if [ "$(pwd -P)" = "$(cd "$GITHUB_WORKSPACE" && pwd -P)" ]; then side=head; else side=base; fi
 if [ -n "$features" ]; then name=$side-decoder; else name=$side; fi
 delay=STUB_DELAY_${name//-/_}
 sleep "${!delay:-0.1}"
@@ -105,6 +105,10 @@ class BuildStep(unittest.TestCase):
         self.assertEqual((repo / "target/dist/coreav").read_text(), "head \n")
         self.assertEqual((repo / "target/decoder/dist/coreav").read_text(), "head ffmpeg-fallback,aac\n")
         self.assertEqual(set(exported), {"BASE", "BASE_DECODER", "DECODER"})
+        base = repo.parent / ("b" * len(repo.name))
+        self.assertEqual((base / "source.txt").read_text(), "base\n")
+        self.assertTrue((base / "target/dist/coreav").is_file())
+        self.assertTrue((base / "target/decoder/dist/coreav").is_file())
         for name in ("base", "base-decoder", "head", "head-decoder"):
             self.assertIn(f"The {name} build (exit 0)", result.stdout)
 

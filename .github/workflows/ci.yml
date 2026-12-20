@@ -2365,28 +2365,34 @@ jobs:
               git fetch --quiet --no-tags --depth=1 origin "$GROUP_BASE" || exit 1
               BASE=$GROUP_BASE
             fi
-            git worktree add "$RUNNER_TEMP/base" "$BASE"
+            # Beside the workspace, under a name of the same length, with the
+            # same layout of target directories: the build scripts' output
+            # paths end up in the binaries, and paths of other lengths move
+            # the counts by up to 1% with no change in the code.
+            name=${GITHUB_WORKSPACE##*/}
+            BASE_DIR=${GITHUB_WORKSPACE%/*}/$(printf 'b%.0s' $(seq "${#name}"))
+            git worktree add "$BASE_DIR" "$BASE"
             # Its own target directories, seeded with the restored
             # dependencies: a shared one would let cargo take the base's build
             # for the head's. The head's decoder build is in target/decoder.
             mkdir -p target/decoder
-            rsync -a --exclude=/decoder target/ "$RUNNER_TEMP/base-target/"
-            cp -a target/decoder "$RUNNER_TEMP/base-decoder-target"
+            rsync -a --exclude=/decoder target/ "$BASE_DIR/target/"
+            cp -a target/decoder "$BASE_DIR/target/decoder"
             # The shipped profile, or `release` for a base that predates it.
             PROFILE=release
-            if grep -q '^\[profile\.dist\]' "$RUNNER_TEMP/base/Cargo.toml"; then PROFILE=dist; fi
-            (cd "$RUNNER_TEMP/base" && cargo build --locked --profile "$PROFILE" -p coreav-cli --bin coreav \
-              --target-dir "$RUNNER_TEMP/base-target") > "$RUNNER_TEMP/build-base.log" 2>&1 &
+            if grep -q '^\[profile\.dist\]' "$BASE_DIR/Cargo.toml"; then PROFILE=dist; fi
+            (cd "$BASE_DIR" && cargo build --locked --profile "$PROFILE" -p coreav-cli --bin coreav \
+              --target-dir "$BASE_DIR/target") > "$RUNNER_TEMP/build-base.log" 2>&1 &
             builds+=("$!:base")
             # The cases that need a decoder (the thumbnail, the transcode) run on a second
             # build with the FFmpeg fallback, when the base has it
             # (docs/design/thumbnails.md, "Regression guard").
-            if grep -q '^ffmpeg-fallback' "$RUNNER_TEMP/base/crates/coreav-cli/Cargo.toml"; then
+            if grep -q '^ffmpeg-fallback' "$BASE_DIR/crates/coreav-cli/Cargo.toml"; then
               # With the opt-in AAC decoder where the base has it.
               FEATURES=ffmpeg-fallback
-              if grep -q '^aac' "$RUNNER_TEMP/base/crates/coreav-cli/Cargo.toml"; then FEATURES=ffmpeg-fallback,aac; fi
-              (cd "$RUNNER_TEMP/base" && cargo build --locked --profile "$PROFILE" -p coreav-cli --bin coreav \
-                --features "$FEATURES" --target-dir "$RUNNER_TEMP/base-decoder-target") \
+              if grep -q '^aac' "$BASE_DIR/crates/coreav-cli/Cargo.toml"; then FEATURES=ffmpeg-fallback,aac; fi
+              (cd "$BASE_DIR" && cargo build --locked --profile "$PROFILE" -p coreav-cli --bin coreav \
+                --features "$FEATURES" --target-dir "$BASE_DIR/target/decoder") \
                 > "$RUNNER_TEMP/build-base-decoder.log" 2>&1 &
               builds+=("$!:base-decoder")
               base_decoder=true
@@ -2422,9 +2428,9 @@ jobs:
           done
           [ "$failed" -eq 0 ] || exit 1
           if [ "$COMPARE" = true ]; then
-            cp "$RUNNER_TEMP/base-target/$PROFILE/coreav" "$RUNNER_TEMP/coreav-base"
+            cp "$BASE_DIR/target/$PROFILE/coreav" "$RUNNER_TEMP/coreav-base"
             if [ "$base_decoder" = true ]; then
-              cp "$RUNNER_TEMP/base-decoder-target/$PROFILE/coreav" "$RUNNER_TEMP/coreav-base-decoder"
+              cp "$BASE_DIR/target/decoder/$PROFILE/coreav" "$RUNNER_TEMP/coreav-base-decoder"
               echo "BASE_DECODER=--decoder-coreav $RUNNER_TEMP/coreav-base-decoder" >> "$GITHUB_ENV"
             fi
             echo "BASE=$BASE" >> "$GITHUB_ENV"
