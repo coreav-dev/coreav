@@ -2,7 +2,7 @@
 
 ## Goal
 
-The opt-in native H.264 encoder should reach the speed of x264's medium preset at the same thread count and x264 medium's PSNR BD-rate, with one default configuration and output that does not depend on the thread count. Parity is measured on two bases: first at settings matched to the native encoder (Constrained Baseline, CAVLC, one reference picture, no B pictures, fixed QP, PSNR tuning), then against x264 medium's defaults (CABAC, B pictures, several reference pictures, the 8x8 transform, weighted prediction, lookahead-driven quantization). Output may change on the way.
+The opt-in native H.264 encoder should reach the speed of x264's medium preset at the same thread count and x264 medium's PSNR BD-rate, with one default configuration and output that does not depend on the thread count. Speed is judged against x264 medium with its defaults (CABAC, B pictures, several reference pictures, the 8x8 transform, weighted prediction, lookahead-driven quantization) and BD-rate against x264 medium with PSNR tuning, the objective the native encoder optimises. Settings matched to the native encoder (Constrained Baseline, CAVLC, one reference picture, no B pictures, fixed QP, PSNR tuning) are measured at every step as well, but phase 2 does not wait for parity there. Output may change on the way.
 
 This note measures where the encoder stands, explains why further tuning of the current design will not reach either target, and plans a staged rebuild of the encoder core. It replaces the roadmap section of [h264-encoder-pipeline.md](h264-encoder-pipeline.md). Inputs are the specification, published literature, black-box runs of the x264 program and analysis of its output; no other encoder's source is used.
 
@@ -124,13 +124,13 @@ The candidate values (`Tile`, `Candidate` and the `Decision` methods built on th
 
 ## Steps
 
-Each step is one pull request. A step's ceiling is counted before it is built (delete the work it removes and count instructions), and a step whose ceiling is below about 2% is not built. A step whose output is identical must reproduce main's stream and reconstruction in both identity sets, in scalar and dispatched builds and at one and four workers. A step that changes output must keep every input and plane within +0.5% BD-rate of main, and is also measured against x264 with the harness of step 1. Every step decodes all outputs with the pinned FFmpeg and matches the reconstruction; steps that add syntax also decode with the JM reference decoder and the CoreAV decoder. Estimates below are shares of current encoder instructions on A to E; they overlap and do not add.
+Each step is one pull request. A step's ceiling is counted before it is built (delete the work it removes and count instructions), and a step whose ceiling is below about 2% is not built. A step whose output is identical must reproduce main's stream and reconstruction in both identity sets, in scalar and dispatched builds and at one and four workers. A step that changes output must keep every input and plane within +0.5% BD-rate of main, and every step from step 2 on reports the step 1 harness beside main. Every step decodes all outputs with the pinned FFmpeg and matches the reconstruction; steps that add syntax also decode with the JM reference decoder and the CoreAV decoder. Estimates below are shares of current encoder instructions on A to E; they overlap and do not add.
 
 ### Phase 1: new core
 
 | Step | Change | Output | Expected speed | Expected BD-rate |
 |---|---|---|---|---|
-| 1 | Reference harness in the repository: a manually started workflow running this note's method (native, x264 matched, medium and medium with PSNR tuning, one and default threads, BD-rate, instruction counts, stage profile) for any commit | None | None | None |
+| 1 | Reference harness in the repository ([Running the reference](#running-the-reference)): native, x264 matched, medium and medium with PSNR tuning, one and default threads, BD-rate, instruction counts and function reports for any commit, beside an optional baseline | None | None | None |
 | 2 | Frame store: padded planes in a pool, half-sample planes once per reference picture, probes and predictions read planes | Identical | 8 to 14%, most on D and E | None |
 | 3 | Macroblock workspace and an error-free hot path: fixed buffers, candidate records, checks at the macroblock boundary | Identical | 15 to 25%: most of `memcpy` and `memset` (9 to 17%) and part of the checked plumbing (about 30%) | None |
 | 4 | Rates from tables: CAVLC token, header and vector lengths without running the writer; test builds assert that the table rate equals the writer's count for every candidate | Identical | 5 to 9% (counting is 10 to 14%, the final write 3 to 4%) | None |
@@ -154,13 +154,23 @@ If the estimates hold, phase 1 removes 55 to 65% of the encoder's instructions, 
 | 15 | Rate-distortion quantization for CABAC on the final macroblock | Changes | Slower final coding | −2 to −5% |
 | 16 | Overlapping pictures with a fixed row lag | Identical across thread counts | Default threads: needed above four threads | None |
 
-The ranges are typical published gains for each tool on its own; they overlap and are measured, not assumed. Applied to the current +73% (Y) against x264 medium's defaults, they leave roughly −5% to +20% before any phase 1 gain. Phase 1 comes first because each phase 2 tool multiplies the analysis that phase 1 makes cheap.
+The ranges are typical published gains for each tool on its own; they overlap and are measured, not assumed. Applied to the current +73% (Y) against x264 medium's defaults, they leave roughly −5% to +20% before any phase 1 gain. Phase 1 comes first because each phase 2 tool multiplies the analysis that phase 1 makes cheap; phase 2 then starts without waiting for parity at the matched settings.
 
 Each step is one implementer thread with one or two review rounds and two or three runs of the step 1 harness (about 35 minutes each on Actions). The open speed pull request that bundles a fused reconstruction kernel, dispatched intra prediction and a settled-split bound touches the same files as steps 2 and 3; it lands first, and step 2 starts from it.
 
-## Open choices
+## Comparison basis
 
-1. **Order of the two bases.** (a) Finish phase 1 until the matched settings reach parity, then start phase 2. (b) Build phase 1, then start phase 2 without waiting for matched parity, and keep measuring the matched basis at every step. Recommended: (b). The matched gap is now mostly speed, which the phase 1 core addresses in either order, while the gap to x264 medium's defaults (+73%) comes from tools that only phase 2 adds.
-2. **The BD-rate anchor for the defaults basis.** (a) x264 medium as run with its defaults; its adaptive quantization and psychovisual options lower its PSNR, so the PSNR gap is smaller (+73% Y). (b) x264 medium with PSNR tuning, the same objective the native encoder optimises (+96% Y). Recommended: speed against (a) and BD-rate against (b), so the PSNR comparison measures coding efficiency rather than a difference in objectives.
+- Speed: x264 medium with its defaults, at one thread and at the default thread count, as x264 runs on the measuring host (AVX-512 included); the AVX2-limited figure is reported beside it.
+- BD-rate: x264 medium with PSNR tuning (`--tune psnr`), per plane and on the weighted-PSNR curve. Against x264 medium's defaults, adaptive quantization and psychovisual options lower x264's PSNR, so a PSNR comparison with them measures a difference of objectives as well as coding efficiency.
+- Order: phase 2 starts once phase 1 is built, without waiting for parity at the matched settings; the matched basis is measured at every step. The matched gap is now mostly speed, which phase 1 addresses, while the gap to x264 medium comes from tools only phase 2 adds.
+- Moving the default output to High profile with B pictures follows from this basis and needs no separate configuration.
 
-The speed basis is x264 as it runs on the measuring host, AVX-512 included; the AVX2-limited figure is reported beside it. Moving the default output to High profile with B pictures follows from the defaults basis and needs no separate configuration.
+## Running the reference
+
+`.github/workflows/h264-x264-reference.yml` runs this method on GitHub Actions for one encoder commit on a branch of this repository, optionally beside a second commit (for a step, main):
+
+```sh
+gh workflow run h264-x264-reference.yml -f candidate=<full sha> -f baseline=<full sha of main>
+```
+
+It builds `bench/h264-x264-reference/encode.rs` against each commit, prepares A to E, measures with `scripts/h264_x264_reference.py` and uploads `results.json`, `summary.json`, `summary.md` and the native function reports. It stops when a native stream does not decode to its reconstruction or changes with the worker count. Figures from it are shared-host reference figures: compare arms within one run, not across runs.
