@@ -131,15 +131,17 @@ Each step is one pull request. A step's ceiling is counted before it is built (d
 | Step | Change | Output | Expected speed | Expected BD-rate |
 |---|---|---|---|---|
 | 1 | Reference harness in the repository ([Running the reference](#running-the-reference)): native, x264 matched, medium and medium with PSNR tuning, one and default threads, BD-rate, instruction counts and function reports for any commit, beside an optional baseline | None | None | None |
-| 2 | Frame store: padded planes in a pool; probes and predictions read their windows without clamping or copying | Identical | Measured: 2.9 to 5.0% on every cell | None |
-| 3 | Macroblock workspace and an error-free hot path: fixed buffers, candidate records, checks at the macroblock boundary | Identical | 15 to 25%: most of `memcpy` and `memset` (9 to 17%) and part of the checked plumbing (about 30%) | None |
+| 2 | Frame store: padded integer planes in a pool; probes and predictions clamp only the origin of each window, then read its samples without per-sample clamping or copying | Identical | Measured: 2.9 to 5.0% on every cell | None |
+| 3 | Macroblock workspace: per-worker candidate slots coded in place, refinement in place | Identical | Measured: 6.4 to 14.2% on every cell (mean 9.8%) | None |
 | 4 | Rates from tables: CAVLC token, header and vector lengths without running the writer; test builds assert that the table rate equals the writer's count for every candidate | Identical | 5 to 9% (counting is 10 to 14%, the final write 3 to 4%) | None |
 | 5 | Two-level decision: SATD and table-rate ranking for every mode, at most two exact finalists, refinement on the winner | Changes | 20 to 30% (exact inter candidates 19 to 22%, exhaustive intra 3 to 17%) | Within +0.5% per plane; direct 16x8 and 8x16 should lower D and E |
-| 6 | Motion search: wider predictor set, four-candidate SAD kernel, SATD refinement on planes | Changes | 8 to 15% on D and E (motion search 28 to 33%), little on A and B | −2 to −5% on D and E, within +0.5% elsewhere |
+| 6 | Motion search: wider predictor set, four-candidate SAD kernel, SATD refinement on the padded integer planes (half-sample planes come in step 7) | Changes | 8 to 15% on D and E (motion search 28 to 33%), little on A and B | −2 to −5% on D and E, within +0.5% elsewhere |
 | 7 | Remaining vector kernels: four-candidate SAD, 8x8 Hadamard, half-sample planes with a fused average and SAD, deblocking rows; NEON twins under the encoder kernel policy | Identical | 5 to 10% | None |
 | 8 | Deblocking and final entropy coding of finished rows on workers instead of the caller | Identical | Default threads only: toward x264's 2.1 times scaling from the current 1.9 | None |
 
 Step 2 was first built with the three half-sample planes as well. It produced the same bytes, but reading the planes through the current checked code (a plane lookup, then an average and a SAD per row) cost nearly as much as the vector interpolation it replaced, and filtering the planes for every reference picture cost 4% of instructions on A. Instructions fell 4 to 5% on D and E and rose 1.4 to 2.4% on A and B, and wall time rose 2% on average. The half-sample planes therefore move to step 7, where a fused average-and-SAD kernel makes a plane read cheaper than an interpolation.
+
+Step 3 keeps two candidate slots per worker and swaps their roles when a trial wins, so candidates are coded in place instead of being moved. On A to E, `memcpy` fell from 6.7 to 14.5% of instructions to 2.4 to 8.7%. Most of what remains is the one copy of the chosen macroblock into the picture's table and the moves of the 16-part inter layout, about 1% each. The checked plumbing was left as it is: rewriting the squared-error sum, the probe-row loop or the probed-vector lookup changed instructions by +3.4%, +0.4% and −0.4% on a synthetic sequence, which is no gain.
 
 If the estimates hold, phase 1 removes 55 to 65% of the encoder's instructions, bringing the instruction ratio to matched x264 from 3.8 to about 1.3 to 1.7 and the time ratio to about 1.0 to 1.6. The matched BD-rate gap of +12.6% (Y) is expected to fall mainly on D and E.
 
