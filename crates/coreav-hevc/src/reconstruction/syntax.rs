@@ -5261,6 +5261,22 @@ mod tests {
                 assert!(hook.tiles_met());
                 assert_eq!(parallel, budget);
                 assert_same_tiles(&frame, &serial);
+                let mut exact = Frame::new(&inputs[0], 0, usize::MAX)?;
+                let mut allowance = BUDGET - budget;
+                assert!(
+                    exact
+                        .decode_tiles(&inputs, None, &mut allowance, 0, usize::MAX, threads)?
+                        .is_some()
+                );
+                assert_eq!(allowance, 0);
+                assert_same_tiles(&exact, &serial);
+                let mut short = Frame::new(&inputs[0], 0, usize::MAX)?;
+                let mut allowance = BUDGET - budget - 1;
+                assert_eq!(
+                    short.decode_tiles(&inputs, None, &mut allowance, 0, usize::MAX, threads),
+                    Ok(None)
+                );
+                assert_eq!(allowance, BUDGET - budget - 1);
             }
         }
         Ok(())

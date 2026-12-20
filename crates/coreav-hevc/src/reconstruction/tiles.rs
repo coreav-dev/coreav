@@ -10,7 +10,7 @@ use crate::{
 use core::ops::Range;
 use std::sync::{
     Mutex,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
 const STACK_BYTES: usize = 2 << 20;
@@ -48,6 +48,8 @@ struct Shared<'s, S> {
     tasks: &'s [Task],
     outcomes: &'s [Mutex<Option<Outcome>>],
     next: AtomicUsize,
+    spent: AtomicU64,
+    allowance: u64,
     references: Option<&'s dyn ReferenceProvider>,
     initial: State,
     fixed: usize,
@@ -70,13 +72,11 @@ fn reserve<T>(values: &mut Vec<T>, count: usize, memory: &mut Memory) -> Result<
     )
 }
 
-fn plan<S: SliceSource>(slices: &[S], tasks: &mut Vec<Task>) -> Result<u64> {
-    let mut total = 0u64;
+fn plan<S: SliceSource>(slices: &[S], tasks: &mut Vec<Task>) -> Result<()> {
     for (index, slice) in slices.iter().enumerate() {
         let input = slice.input();
         let bound = Cabac::max_bins(input.rbsp.len())
             .saturating_add((input.entry_lengths.len() as u64).saturating_mul(128));
-        total = total.saturating_add(bound);
         let location = input.layout.at_raster(input.header.address)?;
         let starts_tile = location.tile_origin == [location.x, location.y];
         match tasks.last_mut() {
@@ -91,7 +91,7 @@ fn plan<S: SliceSource>(slices: &[S], tasks: &mut Vec<Task>) -> Result<u64> {
             }),
         }
     }
-    Ok(total)
+    Ok(())
 }
 
 fn copy_rows<T: Copy>(
@@ -230,8 +230,8 @@ impl Frame {
             memory.charge(self.heap_bytes()?)?;
             let mut tasks = Vec::new();
             reserve(&mut tasks, slices.len(), &mut memory)?;
-            let total = plan(slices, &mut tasks)?;
-            if tasks.len() < 2 || total > *remaining {
+            plan(slices, &mut tasks)?;
+            if tasks.len() < 2 || *remaining == 0 {
                 return Err(Error::Limit("tile_tasks"));
             }
             let scratch = slices.iter().try_fold(0usize, |most, slice| {
@@ -282,6 +282,8 @@ impl Frame {
             tasks: &tasks,
             outcomes: &outcomes,
             next: AtomicUsize::new(0),
+            spent: AtomicU64::new(0),
+            allowance: *remaining,
             references,
             initial,
             fixed: peak.saturating_sub(scratch),
@@ -370,8 +372,13 @@ fn work<S: SliceSource>(frame: &mut Frame, slot: usize, shared: &Shared<'_, S>) 
             inter: InterStats::default(),
             ..shared.initial
         });
-        let mut budget = task.bound;
+        let spent = shared.spent.load(Ordering::Acquire);
+        let bound = task.bound.min(shared.allowance.saturating_sub(spent));
+        let mut budget = bound;
         let state = caught(|| {
+            if bound == 0 {
+                return Err(Error::Limit("tile_bins"));
+            }
             let fixed = shared.fixed.saturating_sub(frame.heap_bytes()?);
             for slice in shared
                 .slices
@@ -393,11 +400,12 @@ fn work<S: SliceSource>(frame: &mut Frame, slot: usize, shared: &Shared<'_, S>) 
             }
             Ok(frame.tile_state())
         });
+        shared.spent.fetch_add(bound - budget, Ordering::AcqRel);
         *outcome
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Outcome {
             state,
-            consumed: task.bound - budget,
+            consumed: bound - budget,
             frame: slot,
         });
     }
