@@ -78,27 +78,25 @@ pub(super) fn predict(
     component: usize,
 ) -> Result<()> {
     if component == 0 {
-        let stride = reference.luma_stride();
-        let rows = tile
-            .0
-            .get_mut(Tile::at(part.x, part.y)..)
-            .ok_or(Error::Internal)?
-            .chunks_mut(STRIDE)
-            .take(part.height);
-        match reference.luma(mx * 16 + part.x, my * 16 + part.y, part.mv)? {
-            Samples::One(plane) => {
-                for (row, samples) in rows.zip(plane.chunks(stride)) {
-                    row.get_mut(..part.width)
-                        .ok_or(Error::Internal)?
-                        .copy_from_slice(samples.get(..part.width).ok_or(Error::Internal)?);
-                }
-            }
-            Samples::Two([a, b]) => {
-                for ((row, a), b) in rows.zip(a.chunks(stride)).zip(b.chunks(stride)) {
-                    average(row.get_mut(..part.width).ok_or(Error::Internal)?, a, b)?;
-                }
-            }
-        }
+        let src = reference.luma(
+            (mx * 16 + part.x, my * 16 + part.y),
+            (part.width, part.height),
+            part.mv,
+        )?;
+        let dst = BlockMut::new(
+            &mut tile.0,
+            Tile::at(part.x, part.y),
+            STRIDE,
+            part.width,
+            part.height,
+        )
+        .map_err(|_| Error::Internal)?;
+        crate::kernels::pixels().luma_mc(
+            dst,
+            src,
+            part.mv.x.rem_euclid(4) as u8,
+            part.mv.y.rem_euclid(4) as u8,
+        );
         return Ok(());
     }
     let (x, y) = (part.x / 2, part.y / 2);
@@ -112,17 +110,6 @@ pub(super) fn predict(
     let dst = BlockMut::new(&mut tile.0, Tile::at(x, y), STRIDE, width, height)
         .map_err(|_| Error::Internal)?;
     crate::kernels::pixels().chroma_mc(dst, src, xf, yf);
-    Ok(())
-}
-
-#[inline]
-fn average(out: &mut [u8], a: &[u8], b: &[u8]) -> Result<()> {
-    let n = out.len();
-    let a = a.get(..n).ok_or(Error::Internal)?;
-    let b = b.get(..n).ok_or(Error::Internal)?;
-    for (out, (&a, &b)) in out.iter_mut().zip(a.iter().zip(b)) {
-        *out = ((u16::from(a) + u16::from(b) + 1) >> 1) as u8;
-    }
     Ok(())
 }
 
@@ -157,32 +144,6 @@ fn score_rows(
     let mut score = motion_cost;
     for (original, predicted) in source.chunks(STRIDE).zip(predicted.chunks(stride)) {
         score += sad.row(original, predicted)?;
-        if cutoff.is_some_and(|limit| score > limit) {
-            return Ok(None);
-        }
-    }
-    Ok(Some(score))
-}
-
-fn score_average(
-    source: &[u8],
-    [a, b]: [&[u8]; 2],
-    stride: usize,
-    width: usize,
-    motion_cost: u64,
-    cutoff: Option<u64>,
-) -> Result<Option<u64>> {
-    let sad = crate::kernels::Sad::new(width)?;
-    let mut row = [0; 16];
-    let row = row.get_mut(..width).ok_or(Error::Internal)?;
-    let mut score = motion_cost;
-    for ((original, a), b) in source
-        .chunks(STRIDE)
-        .zip(a.chunks(stride))
-        .zip(b.chunks(stride))
-    {
-        average(row, a, b)?;
-        score += sad.row(original, row)?;
         if cutoff.is_some_and(|limit| score > limit) {
             return Ok(None);
         }
@@ -313,15 +274,34 @@ impl Search<'_> {
             .0
             .get(at..at + span)
             .ok_or(Error::Internal)?;
-        let stride = self.reference.luma_stride();
-        let (x, y) = (self.mx * 16 + part.x, self.my * 16 + part.y);
-        let score = match self.reference.luma(x, y, mv)? {
-            Samples::One(plane) => {
-                score_rows(source, plane, stride, part.width, motion_cost, cutoff)?
-            }
-            Samples::Two(planes) => {
-                score_average(source, planes, stride, part.width, motion_cost, cutoff)?
-            }
+        let score = if mv.x % 4 == 0 && mv.y % 4 == 0 {
+            score_rows(
+                source,
+                self.reference
+                    .integer((self.mx * 16 + part.x, self.my * 16 + part.y), mv)?,
+                self.reference.luma_stride(),
+                part.width,
+                motion_cost,
+                cutoff,
+            )?
+        } else {
+            let mut tile = Tile::empty();
+            predict(
+                self.reference,
+                &mut tile,
+                Part { mv, ..part },
+                self.mx,
+                self.my,
+                0,
+            )?;
+            score_rows(
+                source,
+                tile.0.get(at..at + span).ok_or(Error::Internal)?,
+                STRIDE,
+                part.width,
+                motion_cost,
+                cutoff,
+            )?
         };
         let Some(score) = score else {
             return Ok(None);
@@ -1871,7 +1851,7 @@ mod tests {
         let planes = [noise(48, 32, 1), noise(24, 16, 2), noise(24, 16, 3)];
         let stale = [noise(48, 32, 4), noise(24, 16, 5), noise(24, 16, 6)];
         let fresh = Reference::of(&planes);
-        let reused = Reference::build(Some(Reference::of(&stale)), &planes, 3).unwrap();
+        let reused = Reference::build(Some(Reference::of(&stale)), &planes).unwrap();
         let mut source = Tile::empty();
         for (p, v) in source.0.iter_mut().enumerate() {
             *v = (p * 37 % 251) as u8;

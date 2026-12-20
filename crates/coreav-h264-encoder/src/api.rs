@@ -390,7 +390,6 @@ impl Encoder {
             Some(codec::Reference::build(
                 self.spare_reference.take(),
                 &encoded.planes,
-                self.threads,
             )?)
         } else {
             None

@@ -13,7 +13,6 @@ use coreav_kernels_h264::{BlockMut, Intra4x4Neighbours, IntraAvail, IntraMut, Ke
 use std::sync::{Mutex, OnceLock, TryLockError};
 
 pub(crate) use frame::Reference;
-use frame::Samples;
 
 #[path = "frame.rs"]
 mod frame;
