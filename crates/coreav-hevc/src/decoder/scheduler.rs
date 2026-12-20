@@ -271,6 +271,12 @@ impl OwnedSlice {
     }
 }
 
+impl crate::reconstruction::SliceSource for OwnedSlice {
+    fn input(&self) -> SliceInput<'_> {
+        OwnedSlice::input(self)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ReadyReferences {
     entries: Vec<(ReferenceIdentity, Arc<Publication>)>,
@@ -379,6 +385,7 @@ struct Work {
     budget: u64,
     reservation: usize,
     finalize: bool,
+    threads: usize,
     execution: Arc<Mutex<Execution>>,
     overlap: Arc<AtomicBool>,
     #[cfg(all(feature = "native-hevc-rows-private", feature = "test-support"))]
@@ -457,22 +464,56 @@ impl Work {
             PictureWork::Whole(mut frame) => {
                 let result = crate::reconstruction::caught(|| {
                     let fixed = fixed.ok_or(Error::Limit("reconstruction_memory"))?;
-                    for slice in &self.operations {
-                        frame.decode_full(
-                            slice.input(),
-                            self.references.as_ref(),
-                            &mut budget,
-                            fixed,
-                            self.reservation,
-                            1,
-                            None,
-                        )?;
-                        if let Some(hash) = slice.hash {
-                            frame.hash_reclaiming(hash, fixed, self.reservation, None)?;
+                    let hash = |frame: &mut Frame, hash: SeiInfo| {
+                        if self.finalize
+                            && (hash.picture_hash.is_some() || hash.reserved_hashes != 0)
+                        {
+                            frame.finalize_threads(fixed, self.reservation, None, self.threads)?;
+                        }
+                        frame.hash_reclaiming(hash, fixed, self.reservation, None)
+                    };
+                    let tiled = match self.operations.split_last() {
+                        Some((last, earlier))
+                            if self.threads > 1 && earlier.iter().all(|s| s.hash.is_none()) =>
+                        {
+                            frame
+                                .decode_tiles(
+                                    &self.operations,
+                                    Some(self.references.as_ref()),
+                                    &mut budget,
+                                    fixed,
+                                    self.reservation,
+                                    self.threads,
+                                )?
+                                .map(|_| last.hash)
+                        }
+                        _ => None,
+                    };
+                    match tiled {
+                        Some(last) => {
+                            if let Some(info) = last {
+                                hash(&mut frame, info)?;
+                            }
+                        }
+                        None => {
+                            for slice in &self.operations {
+                                frame.decode_full(
+                                    slice.input(),
+                                    self.references.as_ref(),
+                                    &mut budget,
+                                    fixed,
+                                    self.reservation,
+                                    1,
+                                    None,
+                                )?;
+                                if let Some(info) = slice.hash {
+                                    hash(&mut frame, info)?;
+                                }
+                            }
                         }
                     }
                     if self.finalize {
-                        frame.finalize(fixed, self.reservation)?;
+                        frame.finalize_threads(fixed, self.reservation, None, self.threads)?;
                     }
                     Ok(())
                 });
@@ -563,6 +604,7 @@ struct Job {
     prior_bins: u64,
     timestamp: Option<i64>,
     origin: Option<u64>,
+    exclusive: bool,
 }
 
 pub(super) struct JobIdentity {
@@ -879,8 +921,10 @@ impl Scheduler {
             if outcome.row_overlap {
                 crate::native_rows::record_row_overlap();
             }
+            let tiled =
+                matches!(&outcome.picture, PictureOutcome::Whole(frame, _) if frame.workers > 1);
             summary.frame_parallel_pictures += u64::from(outcome.overlap);
-            summary.parallel_pictures += u64::from(outcome.overlap);
+            summary.parallel_pictures += u64::from(outcome.overlap || tiled);
             if let Some(execution) = &self.execution {
                 summary.max_workers = summary.max_workers.max(
                     execution
@@ -891,6 +935,7 @@ impl Scheduler {
             }
             match outcome.picture {
                 PictureOutcome::Whole(mut frame, _) => {
+                    summary.max_workers = summary.max_workers.max(frame.workers);
                     frame.stats.bins = job.prior_bins + outcome.consumed;
                     frame.stats.memory_bytes = summary.memory_bytes;
                     summary.add(frame.stats, frame.inter_stats())?;
@@ -1138,6 +1183,7 @@ impl Scheduler {
             references: Arc::new(core::mem::take(&mut self.references)),
             budget,
             finalize,
+            threads: 1,
             execution: Arc::clone(execution),
             overlap: Arc::new(AtomicBool::new(false)),
             #[cfg(all(feature = "native-hevc-rows-private", feature = "test-support"))]
@@ -1201,6 +1247,26 @@ impl Scheduler {
             self.drain(summary, remaining, None)?;
         }
         #[cfg(feature = "native-hevc-rows-private")]
+        let tiles = self
+            .rows()
+            .map(|rows| rows.plan)
+            .filter(|plan| {
+                let info = frame.info();
+                plan.lag != 0 && plan.workers > 1 && limits.threads > 1 && info.tiles && !info.wpp
+            })
+            .map_or(Ok((1, 0)), |plan| {
+                (plan.workers - 1)
+                    .checked_mul(plan.job_bytes)
+                    .map(|grant| (plan.workers, grant))
+                    .ok_or(Error::Limit("reconstruction_memory"))
+            })?;
+        #[cfg(not(feature = "native-hevc-rows-private"))]
+        let tiles = (1, 0);
+        if tiles.0 > 1 || self.jobs.iter().any(|job| job.exclusive) {
+            crate::thread_diagnostic!(barrier Tiles);
+            self.drain(summary, remaining, None)?;
+        }
+        #[cfg(feature = "native-hevc-rows-private")]
         let bounded = self.rows().is_some();
         #[cfg(not(feature = "native-hevc-rows-private"))]
         let bounded = false;
@@ -1233,6 +1299,7 @@ impl Scheduler {
         let reservation = self
             .reservation
             .checked_add(frame.heap_bytes()?)
+            .and_then(|bytes| bytes.checked_add(tiles.1))
             .ok_or(Error::Limit("reconstruction_memory"))?;
         let sources = self
             .operations
@@ -1310,6 +1377,7 @@ impl Scheduler {
             budget: self.bound,
             reservation,
             finalize: true,
+            threads: tiles.0,
             execution: Arc::clone(execution),
             overlap: Arc::new(AtomicBool::new(false)),
             #[cfg(all(feature = "native-hevc-rows-private", feature = "test-support"))]
@@ -1334,6 +1402,7 @@ impl Scheduler {
             prior_bins: identity.prior_bins,
             timestamp: identity.timestamp,
             origin: identity.origin,
+            exclusive: tiles.0 > 1,
         };
         if limits.threads > 1 && background < limits.threads {
             let owner = Arc::new(Mutex::new(Some(work)));

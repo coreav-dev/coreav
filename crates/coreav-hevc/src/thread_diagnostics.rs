@@ -159,6 +159,7 @@ pub(crate) enum Barrier {
     WindowFull,
     DuplicateHash,
     WorkerSpawn,
+    Tiles,
 }
 
 pub(crate) enum Event {

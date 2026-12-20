@@ -5035,6 +5035,371 @@ mod tests {
         Ok(())
     }
 
+    const BUDGET: u64 = 1 << 32;
+
+    type Slices<'a> = &'a [(u32, u32, bool)];
+
+    struct TileSlice {
+        rbsp: Vec<u8>,
+        original: Vec<u8>,
+        lengths: Vec<u64>,
+        address: u32,
+        dependent: bool,
+        independent: u32,
+    }
+
+    impl super::super::tiles::SliceSource for SliceInput<'_> {
+        fn input(&self) -> SliceInput<'_> {
+            *self
+        }
+    }
+
+    fn tile_slices(fixture: &Fixture, slices: &[(u32, u32, bool)]) -> Result<Vec<TileSlice>> {
+        let mut result = Vec::new();
+        let mut independent = 0;
+        let mut carried = false;
+        for &(first, count, dependent) in slices {
+            let mut rbsp = vec![0x80];
+            let mut lengths = Vec::new();
+            let mut subset = Vec::new();
+            let mut position = 0;
+            for address in first..first + count {
+                let location = fixture.layout.at_tile_scan(address)?;
+                if address != first && location.tile_origin == [location.x, location.y] {
+                    subset.extend([0xfd, 0x80]);
+                    lengths.push(subset.len() as u64);
+                    rbsp.append(&mut subset);
+                    position = 0;
+                }
+                if position == 0 && address == first && dependent && carried {
+                    position = 1;
+                }
+                if position > 1 {
+                    return Err(Error::InvalidData("test_tile_slice"));
+                }
+                subset.extend(if position == 0 {
+                    [0x86, 0x80]
+                } else if address == first {
+                    [0x8c, 0x80]
+                } else {
+                    [0x8b, 0x80]
+                });
+                subset.extend(core::iter::repeat_n((30 + 7 * address) as u8, 384));
+                position += 1;
+            }
+            subset.extend([0xfe, 0x80]);
+            rbsp.append(&mut subset);
+            let start = fixture.layout.at_tile_scan(first)?;
+            let address = start.y * fixture.layout.width + start.x;
+            if !dependent {
+                independent = address;
+            }
+            carried = position == 1
+                && fixture
+                    .layout
+                    .at_tile_scan(first + count)
+                    .is_ok_and(|next| next.tile_origin != [next.x, next.y]);
+            result.push(TileSlice {
+                original: escaped(&rbsp),
+                rbsp,
+                lengths,
+                address,
+                dependent,
+                independent,
+            });
+        }
+        Ok(result)
+    }
+
+    fn tile_inputs<'a>(fixture: &'a Fixture, slices: &'a [TileSlice]) -> Vec<SliceInput<'a>> {
+        slices
+            .iter()
+            .map(|slice| {
+                fixture.input(Segment {
+                    rbsp: &slice.rbsp,
+                    original: &slice.original,
+                    lengths: &slice.lengths,
+                    address: slice.address,
+                    dependent: slice.dependent,
+                    independent: slice.independent,
+                })
+            })
+            .collect()
+    }
+
+    fn serial_tiles(inputs: &[SliceInput<'_>], limit: usize) -> (Result<()>, Frame, u64) {
+        let mut frame = Frame::new(&inputs[0], 0, usize::MAX).unwrap();
+        let mut budget = BUDGET;
+        let result = super::super::caught(|| {
+            for input in inputs {
+                frame.decode(*input, &mut budget, 0, limit)?;
+            }
+            Ok(())
+        });
+        (result, frame, budget)
+    }
+
+    fn assert_same_tiles(actual: &Frame, expected: &Frame) {
+        let cell = |c: &Cell| {
+            (
+                c.mode,
+                c.skipped,
+                c.luma_residual,
+                c.depth,
+                c.reconstructed,
+                c.qp,
+                c.slice,
+                c.edges,
+                c.transform_edges,
+                c.protected,
+            )
+        };
+        let ctu =
+            |c: &super::super::filter::Ctu| (c.seen, c.order, c.tile, c.slice, c.across_tiles);
+        assert_eq!(actual.planes, expected.planes);
+        assert!(
+            actual
+                .cells
+                .iter()
+                .map(cell)
+                .eq(expected.cells.iter().map(cell))
+        );
+        assert!(
+            actual
+                .filter_ctus
+                .iter()
+                .map(ctu)
+                .eq(expected.filter_ctus.iter().map(ctu))
+        );
+        assert_eq!(actual.stats, expected.stats);
+        assert_eq!(actual.inter_stats, expected.inter_stats);
+        assert_eq!(
+            (actual.next_ctu, actual.segment_closed),
+            (expected.next_ctu, expected.segment_closed)
+        );
+    }
+
+    #[test]
+    fn tile_tasks_match_serial_decoding_at_every_thread_count() -> Result<()> {
+        let uniform = fixture(64, 32, 8, false, 4)?;
+        let mut spaced = fixture(80, 32, 8, false, 3)?;
+        spaced.pps.uniform_tiles = false;
+        spaced.pps.column_width[..2].copy_from_slice(&[1, 3]);
+        spaced.layout = Layout::new(&spaced.sps, &spaced.pps)?;
+        let cases: [(&Fixture, Slices<'_>, usize); 5] = [
+            (
+                &uniform,
+                &[(0, 2, false), (2, 2, false), (4, 2, false), (6, 2, false)],
+                4,
+            ),
+            (
+                &uniform,
+                &[
+                    (0, 1, false),
+                    (1, 1, false),
+                    (2, 1, false),
+                    (3, 1, false),
+                    (4, 1, false),
+                    (5, 1, false),
+                    (6, 1, false),
+                    (7, 1, false),
+                ],
+                4,
+            ),
+            (&uniform, &[(0, 4, false), (4, 4, false)], 2),
+            (
+                &uniform,
+                &[
+                    (0, 1, false),
+                    (1, 1, true),
+                    (2, 1, false),
+                    (3, 1, true),
+                    (4, 2, false),
+                    (6, 1, false),
+                    (7, 1, true),
+                ],
+                4,
+            ),
+            (
+                &spaced,
+                &[
+                    (0, 1, false),
+                    (1, 1, false),
+                    (2, 1, false),
+                    (3, 1, false),
+                    (4, 1, false),
+                    (5, 1, false),
+                    (6, 1, false),
+                    (7, 1, false),
+                    (8, 1, false),
+                    (9, 1, false),
+                ],
+                3,
+            ),
+        ];
+        for (fixture, layout, tasks) in cases {
+            let slices = tile_slices(fixture, layout)?;
+            let inputs = tile_inputs(fixture, &slices);
+            let (result, serial, budget) = serial_tiles(&inputs, usize::MAX);
+            assert_eq!(result, Ok(()), "{layout:?} at {}", serial.next_ctu);
+            assert!(serial.complete());
+            assert_eq!(serial.stats.ctus, u64::from(fixture.sps.ctu_count));
+            for threads in [2, 4, 8] {
+                let hook = std::sync::Arc::new(super::super::parallel::TestHook::new(
+                    super::super::parallel::TestFault::None,
+                    false,
+                ));
+                let mut frame = Frame::new(&inputs[0], 0, usize::MAX)?;
+                frame.test_hook = Some(hook.clone());
+                let mut parallel = BUDGET;
+                assert!(
+                    frame
+                        .decode_tiles(&inputs, None, &mut parallel, 0, usize::MAX, threads)?
+                        .is_some()
+                );
+                assert_eq!(frame.workers, threads.min(tasks));
+                assert!(hook.tiles_met());
+                assert_eq!(parallel, budget);
+                assert_same_tiles(&frame, &serial);
+                let mut exact = Frame::new(&inputs[0], 0, usize::MAX)?;
+                let mut allowance = BUDGET - budget;
+                assert!(
+                    exact
+                        .decode_tiles(&inputs, None, &mut allowance, 0, usize::MAX, threads)?
+                        .is_some()
+                );
+                assert_eq!(allowance, 0);
+                assert_same_tiles(&exact, &serial);
+                let mut short = Frame::new(&inputs[0], 0, usize::MAX)?;
+                let mut allowance = BUDGET - budget - 1;
+                assert_eq!(
+                    short.decode_tiles(&inputs, None, &mut allowance, 0, usize::MAX, threads),
+                    Ok(None)
+                );
+                assert_eq!(allowance, BUDGET - budget - 1);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failing_tile_tasks_fall_back_to_the_serial_error_and_state() -> Result<()> {
+        use super::super::parallel::{TestFault, TestHook};
+        let fixture = fixture(64, 32, 8, false, 4)?;
+        let slices = tile_slices(
+            &fixture,
+            &[(0, 2, false), (2, 2, false), (4, 2, false), (6, 2, false)],
+        )?;
+        let inputs = tile_inputs(&fixture, &slices);
+        for (fault, expected) in [
+            (TestFault::Error, Error::InvalidData("injected_row_error")),
+            (TestFault::Panic, Error::Internal("reconstruction_panic")),
+        ] {
+            let mut serial = Frame::new(&inputs[0], 0, usize::MAX)?;
+            serial.test_hook = Some(std::sync::Arc::new(TestHook::new(fault, false)));
+            let mut serial_budget = BUDGET;
+            let serial_result = super::super::caught(|| {
+                for input in &inputs {
+                    serial.decode(*input, &mut serial_budget, 0, usize::MAX)?;
+                }
+                Ok(())
+            });
+            assert_eq!(serial_result, Err(expected));
+            for threads in [2, 4, 8] {
+                let mut frame = Frame::new(&inputs[0], 0, usize::MAX)?;
+                frame.test_hook = Some(std::sync::Arc::new(TestHook::new(fault, false)));
+                let mut budget = BUDGET;
+                assert_eq!(
+                    frame.decode_tiles(&inputs, None, &mut budget, 0, usize::MAX, threads),
+                    Ok(None)
+                );
+                assert_eq!(budget, BUDGET);
+                assert_eq!(frame.next_ctu, 0);
+                assert!(
+                    frame
+                        .cells
+                        .iter()
+                        .all(|cell| cell.slice == 0 && cell.mode.is_none())
+                );
+                assert!(frame.filter_ctus.iter().all(|ctu| !ctu.seen));
+                let result = super::super::caught(|| {
+                    for input in &inputs {
+                        frame.decode(*input, &mut budget, 0, usize::MAX)?;
+                    }
+                    Ok(())
+                });
+                assert_eq!(result, serial_result);
+                assert_eq!(budget, serial_budget);
+                assert_eq!(frame.next_ctu, serial.next_ctu);
+                assert_eq!(frame.stats, serial.stats);
+            }
+        }
+        let mut corrupt = tile_slices(
+            &fixture,
+            &[(0, 2, false), (2, 2, false), (4, 2, false), (6, 2, false)],
+        )?;
+        let last = corrupt[1].rbsp.len() - 2;
+        corrupt[1].rbsp[last] = 0;
+        corrupt[1].original = escaped(&corrupt[1].rbsp);
+        let inputs = tile_inputs(&fixture, &corrupt);
+        let (serial_result, serial, serial_budget) = serial_tiles(&inputs, usize::MAX);
+        assert!(serial_result.is_err());
+        let mut frame = Frame::new(&inputs[0], 0, usize::MAX)?;
+        let mut budget = BUDGET;
+        assert_eq!(
+            frame.decode_tiles(&inputs, None, &mut budget, 0, usize::MAX, 4),
+            Ok(None)
+        );
+        let result = inputs
+            .iter()
+            .try_for_each(|input| frame.decode(*input, &mut budget, 0, usize::MAX).map(|_| ()));
+        assert_eq!(result, serial_result);
+        assert_eq!(budget, serial_budget);
+        assert_eq!(frame.next_ctu, serial.next_ctu);
+        let inputs = tile_inputs(&fixture, &slices);
+        let mut frame = Frame::new(&inputs[0], 0, usize::MAX)?;
+        frame.deadline = Some(std::time::Instant::now());
+        let mut budget = BUDGET;
+        assert_eq!(
+            frame.decode_tiles(&inputs, None, &mut budget, 0, usize::MAX, 4),
+            Ok(None)
+        );
+        assert_eq!(budget, BUDGET);
+        let mut small = 2;
+        assert_eq!(
+            frame.decode_tiles(&inputs, None, &mut small, 0, usize::MAX, 4),
+            Ok(None)
+        );
+        assert_eq!(small, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn tile_tasks_that_do_not_fit_the_memory_limit_decode_serially() -> Result<()> {
+        let fixture = fixture(64, 32, 8, false, 4)?;
+        let slices = tile_slices(
+            &fixture,
+            &[(0, 2, false), (2, 2, false), (4, 2, false), (6, 2, false)],
+        )?;
+        let inputs = tile_inputs(&fixture, &slices);
+        let mut frame = Frame::new(&inputs[0], 0, usize::MAX)?;
+        let limit = frame.heap_bytes()? + (1 << 20);
+        let (result, serial, budget) = serial_tiles(&inputs, limit);
+        assert_eq!(result, Ok(()));
+        let mut remaining = BUDGET;
+        assert_eq!(
+            frame.decode_tiles(&inputs, None, &mut remaining, 0, limit, 4),
+            Ok(None)
+        );
+        assert_eq!(remaining, BUDGET);
+        for input in &inputs {
+            frame.decode(*input, &mut remaining, 0, limit)?;
+        }
+        assert_eq!(remaining, budget);
+        assert_same_tiles(&frame, &serial);
+        Ok(())
+    }
+
     #[test]
     fn slice_alignment_zero_words_and_range_storage_are_bounded() -> Result<()> {
         let fixture = fixture(16, 16, 8, false, 1)?;

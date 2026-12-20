@@ -111,6 +111,8 @@ struct TestProgress {
     lower_waiting: bool,
     lower_published: bool,
     released: bool,
+    tile_tasks: usize,
+    tiles_met: bool,
 }
 
 #[cfg(test)]
@@ -178,6 +180,32 @@ impl TestHook {
             state.lower_published = true;
             self.ready.notify_all();
         }
+    }
+
+    pub(super) fn tile_task(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.tile_tasks += 1;
+        self.ready.notify_all();
+        if state.tile_tasks > 2 {
+            return;
+        }
+        let (mut state, _) = self
+            .ready
+            .wait_timeout_while(state, std::time::Duration::from_secs(2), |s| {
+                s.tile_tasks < 2
+            })
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.tiles_met |= state.tile_tasks >= 2;
+    }
+
+    pub(super) fn tiles_met(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .tiles_met
     }
 
     pub(super) fn release_after_wait(&self, delay: std::time::Duration) -> bool {

@@ -1037,8 +1037,7 @@ impl<F: Delivery> PictureObserver for Observer<'_, F> {
         }
         #[cfg(feature = "native-hevc-rows-private")]
         if self.pictures.frame.scheduler.rows().is_some()
-            && (input.picture.tiles
-                || input.picture.wpp
+            && (input.picture.wpp
                 || self
                     .pictures
                     .frame
@@ -1104,9 +1103,13 @@ impl<F: Delivery> PictureObserver for Observer<'_, F> {
                     dpb,
                     usize::try_from(bytes).map_err(|_| Error::Limit("output_frame_bytes"))?,
                 )?;
-                if self.pictures.frame.scheduler.rows().is_some_and(|rows| {
-                    rows.plan.lag == 0 || input.picture.tiles || input.picture.wpp
-                }) {
+                if self
+                    .pictures
+                    .frame
+                    .scheduler
+                    .rows()
+                    .is_some_and(|rows| rows.plan.lag == 0 || input.picture.wpp)
+                {
                     self.pictures.frame.scheduler.enabled = false;
                 }
             }
