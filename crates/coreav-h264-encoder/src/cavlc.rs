@@ -78,7 +78,6 @@ impl Cost {
         }
     }
 
-    #[inline(never)]
     fn scanned<const N: usize>(scan: &[i32; N], skip: usize) -> Result<Self> {
         let mut mask = 0u32;
         for (position, &level) in scan.iter().enumerate() {
