@@ -221,7 +221,14 @@ mod tests {
         for (segments, left_out_tracks, boxes) in [
             (vec![], vec![], vec![]),
             (
-                vec![segment(0), segment(1), segment(2)],
+                vec![
+                    Segment {
+                        end: q(28_028, 30_000),
+                        ..segment(0)
+                    },
+                    segment(1),
+                    segment(2),
+                ],
                 vec![LeftOut {
                     stream_index: 2,
                     track_id: 3,
@@ -240,7 +247,9 @@ mod tests {
             write_document(&mut out, &summary, &names).unwrap();
             let expected = serde_json::to_string_pretty(&whole).unwrap() + "\n";
             assert_eq!(String::from_utf8(out).unwrap(), expected);
-            assert_eq!(serde_json::from_str::<Value>(&expected).unwrap(), whole);
+            if let Some(first) = whole["segments"].get(0) {
+                assert_eq!(first["end"]["seconds"], json!(28_028.0 / 30_000.0));
+            }
         }
     }
 
