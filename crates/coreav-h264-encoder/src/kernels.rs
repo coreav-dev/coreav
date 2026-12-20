@@ -15,6 +15,7 @@ pub(crate) fn pixels() -> Auto {
     }
 }
 
+#[allow(dead_code, reason = "the differential fuzz target's entry point")]
 pub(crate) fn sad(a: &[u8], b: &[u8]) -> Result<u64> {
     if a.len() != b.len() {
         return Err(Error::Internal);

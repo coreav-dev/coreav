@@ -278,7 +278,9 @@ pub struct Encoder {
     bytes: u64,
     pub(crate) coded_width: usize,
     pub(crate) coded_height: usize,
-    pub(crate) reference: Option<[codec::FramePlane; 3]>,
+    pub(crate) reference: Option<codec::Reference>,
+    spare_reference: Option<codec::Reference>,
+    spare_planes: Option<[codec::FramePlane; 3]>,
     pub(crate) previous_mv_count: u8,
     pub(crate) previous_motion: Vec<crate::motion::MotionMb>,
     pub(crate) threads: usize,
@@ -341,6 +343,8 @@ impl Encoder {
             coded_width,
             coded_height,
             reference: None,
+            spare_reference: None,
+            spare_planes: None,
             previous_mv_count: 0,
             previous_motion: Vec::new(),
             threads,
@@ -374,24 +378,30 @@ impl Encoder {
             frame_num: if idr { 0 } else { self.next_frame_num },
             qp: crate::rate::picture_qp(self.settings.rate_mode, picture.y, idr)?,
         };
-        let encoded = codec::picture(self, picture, slice)?;
+        let spare = self.spare_planes.take();
+        let encoded = codec::picture(self, picture, slice, spare)?;
         let nals = [sps.nal(0x67)?, pps.nal(0x68)?, encoded.nal];
         let size: usize = nals.iter().map(Vec::len).sum();
         let total = self.bytes.checked_add(size as u64).ok_or(Error::Limit)?;
         if size > self.limits.access_unit_bytes || total > self.limits.total_bytes {
             return Err(Error::Limit);
         }
+        let reference = if interval > 1 {
+            Some(codec::Reference::build(
+                self.spare_reference.take(),
+                &encoded.planes,
+            )?)
+        } else {
+            None
+        };
         self.bytes = total;
         self.frames += 1;
         self.next_frame_num = (slice.frame_num + 1) % 16;
         if idr {
             self.next_idr_id ^= 1;
         }
-        self.reference = if interval > 1 {
-            Some(encoded.planes)
-        } else {
-            None
-        };
+        self.spare_reference = std::mem::replace(&mut self.reference, reference);
+        self.spare_planes = Some(encoded.planes);
         self.previous_mv_count = encoded.previous_mv_count;
         self.previous_motion = encoded.motion;
         Ok(AccessUnit {

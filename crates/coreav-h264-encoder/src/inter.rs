@@ -2,7 +2,6 @@
 
 use super::*;
 use crate::motion::{Layout, Part};
-use coreav_kernels_h264::Block;
 
 const SPLIT_SATD: u64 = 64;
 const SETTLED_SPLIT_SATD: u64 = 4 * SPLIT_SATD;
@@ -71,63 +70,51 @@ impl Inter {
 }
 
 pub(super) fn predict(
-    reference: &FramePlane,
+    reference: &Reference,
     tile: &mut Tile,
     part: Part,
     mx: usize,
     my: usize,
-    chroma: bool,
+    component: usize,
 ) -> Result<()> {
-    let scale = if chroma { 2 } else { 1 };
-    let divisor = if chroma { 8 } else { 4 };
-    let margin = if chroma { 0 } else { 2 };
-    let extra = if chroma { 1 } else { 5 };
-    let (x, y) = (part.x / scale, part.y / scale);
-    let (width, height) = (part.width / scale, part.height / scale);
-    let ix = (mx * 16 / scale + x) as i32 + part.mv.x.div_euclid(divisor) - margin;
-    let iy = (my * 16 / scale + y) as i32 + part.mv.y.div_euclid(divisor) - margin;
-    let mut window = [0; 21 * 21];
-    let src = if ix >= 0
-        && iy >= 0
-        && ix as usize + width + extra <= reference.width
-        && iy as usize + height + extra <= reference.height
-    {
-        Block::new(
-            &reference.data,
-            iy as usize * reference.width + ix as usize,
-            reference.width,
-            width + extra,
-            height + extra,
+    if component == 0 {
+        let src = reference.luma(
+            (mx * 16 + part.x, my * 16 + part.y),
+            (part.width, part.height),
+            part.mv,
+        )?;
+        let dst = BlockMut::new(
+            &mut tile.0,
+            Tile::at(part.x, part.y),
+            STRIDE,
+            part.width,
+            part.height,
         )
-        .map_err(|_| Error::Internal)?
-    } else {
-        for j in 0..height + extra {
-            reference.row(
-                ix,
-                iy + j as i32,
-                window
-                    .get_mut(j * 21..j * 21 + width + extra)
-                    .ok_or(Error::Internal)?,
-            )?;
-        }
-        Block::new(&window, 0, 21, width + extra, height + extra).map_err(|_| Error::Internal)?
-    };
+        .map_err(|_| Error::Internal)?;
+        crate::kernels::pixels().luma_mc(
+            dst,
+            src,
+            part.mv.x.rem_euclid(4) as u8,
+            part.mv.y.rem_euclid(4) as u8,
+        );
+        return Ok(());
+    }
+    let (x, y) = (part.x / 2, part.y / 2);
+    let (width, height) = (part.width / 2, part.height / 2);
+    let (src, xf, yf) = reference.chroma(
+        component - 1,
+        (mx * 8 + x, my * 8 + y),
+        (width, height),
+        part.mv,
+    )?;
     let dst = BlockMut::new(&mut tile.0, Tile::at(x, y), STRIDE, width, height)
         .map_err(|_| Error::Internal)?;
-    let (xf, yf) = (
-        part.mv.x.rem_euclid(divisor) as u8,
-        part.mv.y.rem_euclid(divisor) as u8,
-    );
-    if chroma {
-        crate::kernels::pixels().chroma_mc(dst, src, xf, yf);
-    } else {
-        crate::kernels::pixels().luma_mc(dst, src, xf, yf);
-    }
+    crate::kernels::pixels().chroma_mc(dst, src, xf, yf);
     Ok(())
 }
 
 pub(super) struct Search<'a> {
-    pub(super) reference: &'a [FramePlane; 3],
+    pub(super) reference: &'a Reference,
     pub(super) decision: &'a Decision<'a>,
     pub(super) border: Border<'a>,
     pub(super) mx: usize,
@@ -242,7 +229,7 @@ fn overlaps(part: Part, x: usize, y: usize, size: usize) -> bool {
 impl Search<'_> {
     fn score(
         &self,
-        mut part: Part,
+        part: Part,
         mv: Mv,
         predictor: Mv,
         motions: &mut Motions,
@@ -279,7 +266,6 @@ impl Search<'_> {
         if cutoff.is_some_and(|limit| motion_cost > limit) {
             return Ok(None);
         }
-        let reference = self.reference.first().ok_or(Error::Internal)?;
         let at = Tile::at(part.x, part.y);
         let span = part.height.checked_sub(1).ok_or(Error::Internal)? * STRIDE + part.width;
         let source = self
@@ -289,43 +275,25 @@ impl Search<'_> {
             .get(at..at + span)
             .ok_or(Error::Internal)?;
         let score = if mv.x % 4 == 0 && mv.y % 4 == 0 {
-            let ix = (self.mx * 16 + part.x) as i32 + mv.x / 4;
-            let iy = (self.my * 16 + part.y) as i32 + mv.y / 4;
-            if ix >= 0
-                && iy >= 0
-                && ix as usize + part.width <= reference.width
-                && iy as usize + part.height <= reference.height
-            {
-                let start = iy as usize * reference.width + ix as usize;
-                let end = start + (part.height - 1) * reference.width + part.width;
-                score_rows(
-                    source,
-                    reference.data.get(start..end).ok_or(Error::Internal)?,
-                    reference.width,
-                    part.width,
-                    motion_cost,
-                    cutoff,
-                )?
-            } else {
-                let mut score = motion_cost;
-                for (y, original) in source.chunks(STRIDE).enumerate() {
-                    let mut row = [0; 16];
-                    let row = row.get_mut(..part.width).ok_or(Error::Internal)?;
-                    reference.row(ix, iy + y as i32, row)?;
-                    score += crate::kernels::sad(
-                        original.get(..part.width).ok_or(Error::Internal)?,
-                        row,
-                    )?;
-                    if cutoff.is_some_and(|limit| score > limit) {
-                        return Ok(None);
-                    }
-                }
-                Some(score)
-            }
+            score_rows(
+                source,
+                self.reference
+                    .integer((self.mx * 16 + part.x, self.my * 16 + part.y), mv)?,
+                self.reference.luma_stride(),
+                part.width,
+                motion_cost,
+                cutoff,
+            )?
         } else {
-            part.mv = mv;
             let mut tile = Tile::empty();
-            predict(reference, &mut tile, part, self.mx, self.my, false)?;
+            predict(
+                self.reference,
+                &mut tile,
+                Part { mv, ..part },
+                self.mx,
+                self.my,
+                0,
+            )?;
             score_rows(
                 source,
                 tile.0.get(at..at + span).ok_or(Error::Internal)?,
@@ -423,22 +391,15 @@ impl Search<'_> {
                 continue;
             }
             predict(
-                self.reference.first().ok_or(Error::Internal)?,
+                self.reference,
                 &mut prepared.luma.tile,
                 part,
                 self.mx,
                 self.my,
-                false,
+                0,
             )?;
             for (c, tile) in prepared.chroma.iter_mut().enumerate() {
-                predict(
-                    self.reference.get(c + 1).ok_or(Error::Internal)?,
-                    tile,
-                    part,
-                    self.mx,
-                    self.my,
-                    true,
-                )?;
+                predict(self.reference, tile, part, self.mx, self.my, c + 1)?;
             }
         }
         let quant = t::Quant::of(self.decision.qp)?;
@@ -475,14 +436,7 @@ impl Search<'_> {
         inter.derive(self.border)?;
         let part = *inter.parts.get(index).ok_or(Error::Internal)?;
         let mut luma = base.luma.clone();
-        predict(
-            self.reference.first().ok_or(Error::Internal)?,
-            &mut luma.tile,
-            part,
-            self.mx,
-            self.my,
-            false,
-        )?;
+        predict(self.reference, &mut luma.tile, part, self.mx, self.my, 0)?;
         let quant = t::Quant::of(self.decision.qp)?;
         for (k, levels) in luma.levels.iter_mut().enumerate() {
             let (x, y) = xy(k);
@@ -501,14 +455,7 @@ impl Search<'_> {
             .zip(&mut levels)
             .enumerate()
         {
-            predict(
-                self.reference.get(c + 1).ok_or(Error::Internal)?,
-                tile,
-                part,
-                self.mx,
-                self.my,
-                true,
-            )?;
+            predict(self.reference, tile, part, self.mx, self.my, c + 1)?;
             for (k, (sum, levels)) in sums.iter_mut().zip(blocks).enumerate() {
                 if overlaps(part, k % 2 * 8, k / 2 * 8, 8) {
                     let coefficients = tile.forward(source, k % 2 * 4, k / 2 * 4)?;
@@ -537,23 +484,9 @@ impl Search<'_> {
         };
         let mut chroma_tiles = [Tile::empty(), Tile::empty()];
         for &part in inter.parts.iter().take(inter.len) {
-            predict(
-                self.reference.first().ok_or(Error::Internal)?,
-                &mut luma.tile,
-                part,
-                self.mx,
-                self.my,
-                false,
-            )?;
+            predict(self.reference, &mut luma.tile, part, self.mx, self.my, 0)?;
             for (c, tile) in chroma_tiles.iter_mut().enumerate() {
-                predict(
-                    self.reference.get(c + 1).ok_or(Error::Internal)?,
-                    tile,
-                    part,
-                    self.mx,
-                    self.my,
-                    true,
-                )?;
+                predict(self.reference, tile, part, self.mx, self.my, c + 1)?;
             }
         }
         let chroma = if inter.skip {
@@ -744,14 +677,7 @@ impl Search<'_> {
             let mut tile = Tile::empty();
             let mut proposed = part;
             proposed.mv = mv;
-            predict(
-                self.reference.first().ok_or(Error::Internal)?,
-                &mut tile,
-                proposed,
-                self.mx,
-                self.my,
-                false,
-            )?;
+            predict(self.reference, &mut tile, proposed, self.mx, self.my, 0)?;
             let cost = tile.satd(self.decision.source, part.x, part.y, part.width)?
                 + (1u64 << (self.decision.qp / 6)) * bits as u64;
             let value = (cost, bits, mv);
@@ -977,6 +903,7 @@ impl Search<'_> {
 mod tests {
     use super::*;
     use crate::{Colour, Gop, Limits, Settings};
+    use coreav_kernels_h264::Block;
 
     #[test]
     fn motion_lengths_match_written_syntax_over_the_complete_domain() {
@@ -1029,7 +956,7 @@ mod tests {
             pending_skip: 0,
         };
         let search = Search {
-            reference: &reference,
+            reference: &Reference::of(&reference),
             decision: &decision,
             border: Border::default(),
             mx: 0,
@@ -1100,7 +1027,7 @@ mod tests {
             };
             for origin in 0..2 {
                 let search = Search {
-                    reference: &reference,
+                    reference: &Reference::of(&reference),
                     decision: &decision,
                     border: Border::default(),
                     mx: origin,
@@ -1183,7 +1110,7 @@ mod tests {
                 pending_skip: 0,
             };
             let search = Search {
-                reference: &reference,
+                reference: &Reference::of(&reference),
                 decision: &decision,
                 border: Border::default(),
                 mx: 0,
@@ -1244,7 +1171,7 @@ mod tests {
                     pending_skip: 0,
                 };
                 let search = Search {
-                    reference: &reference,
+                    reference: &Reference::of(&reference),
                     decision: &decision,
                     border: Border::default(),
                     mx: 0,
@@ -1299,7 +1226,7 @@ mod tests {
                 pending_skip: 0,
             };
             let search = Search {
-                reference: &reference,
+                reference: &Reference::of(&reference),
                 decision: &decision,
                 border: Border::default(),
                 mx: 0,
@@ -1385,7 +1312,7 @@ mod tests {
                     pending_skip,
                 };
                 let search = Search {
-                    reference: &reference,
+                    reference: &Reference::of(&reference),
                     decision: &decision,
                     border: Border::default(),
                     mx: 0,
@@ -1473,7 +1400,7 @@ mod tests {
         let intra = MotionMb::default();
         let chosen = |colocated, layout, seed| {
             let search = Search {
-                reference: &reference,
+                reference: &Reference::of(&reference),
                 decision: &decision,
                 border: Border::default(),
                 mx: 1,
@@ -1513,7 +1440,7 @@ mod tests {
         };
         for previous in [0, 12, 15, 16] {
             let search = Search {
-                reference: &reference,
+                reference: &Reference::of(&reference),
                 decision: &decision,
                 border: Border::default(),
                 mx: 0,
@@ -1545,7 +1472,7 @@ mod tests {
             ..decision
         };
         let search = Search {
-            reference: &reference,
+            reference: &Reference::of(&reference),
             decision: &zero_decision,
             border: Border::default(),
             mx: 0,
@@ -1714,7 +1641,7 @@ mod tests {
                             pending_skip: 7,
                         };
                         let search = Search {
-                            reference: &reference,
+                            reference: &Reference::of(&reference),
                             decision: &decision,
                             border: Border::default(),
                             mx: 0,
@@ -1814,7 +1741,7 @@ mod tests {
                     pending_skip: 7,
                 };
                 let search = Search {
-                    reference: &reference,
+                    reference: &Reference::of(&reference),
                     decision: &decision,
                     border: Border::default(),
                     mx: 0,
@@ -1850,6 +1777,7 @@ mod tests {
         for (p, v) in reference.data.iter_mut().enumerate() {
             *v = ((p * 197 + p / 48 * 31) % 256) as u8;
         }
+        let store = Reference::of(&[reference.clone(), reference.clone(), reference.clone()]);
         for chroma in [false, true] {
             let (scale, divisor, margin, extra) = if chroma { (2, 8, 0, 1) } else { (1, 4, 2, 5) };
             for size in [4, 8, 16] {
@@ -1867,8 +1795,15 @@ mod tests {
                                     ..Part::default()
                                 };
                                 let mut actual = Tile::empty();
-                                predict(&reference, &mut actual, part, origin, origin, chroma)
-                                    .unwrap();
+                                predict(
+                                    &store,
+                                    &mut actual,
+                                    part,
+                                    origin,
+                                    origin,
+                                    usize::from(chroma),
+                                )
+                                .unwrap();
                                 let (ix, iy) = (
                                     (origin * 16 / scale) as i32 + part.mv.x.div_euclid(divisor)
                                         - margin,
@@ -1894,6 +1829,169 @@ mod tests {
                                     Scalar.luma_mc(dst, src, xf as u8, yf as u8);
                                 }
                                 assert_eq!(actual.0, expected.0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plane_predictions_and_scores_match_clamped_interpolation_past_the_border() {
+        let noise = |width: usize, height: usize, seed: u32| {
+            let mut plane = FramePlane::new(width, height).unwrap();
+            let mut state = seed;
+            for v in &mut plane.data {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *v = (state >> 24) as u8;
+            }
+            plane
+        };
+        let planes = [noise(48, 32, 1), noise(24, 16, 2), noise(24, 16, 3)];
+        let stale = [noise(48, 32, 4), noise(24, 16, 5), noise(24, 16, 6)];
+        let fresh = Reference::of(&planes);
+        let reused = Reference::build(Some(Reference::of(&stale)), &planes).unwrap();
+        let mut source = Tile::empty();
+        for (p, v) in source.0.iter_mut().enumerate() {
+            *v = (p * 37 % 251) as u8;
+        }
+        let csources = [Tile::empty(), Tile::empty()];
+        let decision = Decision {
+            source: &source,
+            csources: &csources,
+            context: MbContext {
+                top: None,
+                left: None,
+                p_slice: true,
+            },
+            qp: 28,
+            pending_skip: 0,
+        };
+        let edges = |extent: i32| {
+            [
+                -300, -53, -52, -51, -36, -35, -34, -33, -32, -31, -22, -21, -20, -19, -18, -6, -3,
+                -1, 0, 1,
+            ]
+            .into_iter()
+            .chain(
+                [
+                    -17, -16, -5, -2, -1, 0, 1, 2, 3, 13, 14, 15, 16, 17, 18, 31, 32, 33, 300,
+                ]
+                .map(|d| extent + d),
+            )
+            .collect::<Vec<i32>>()
+        };
+        for reference in [&fresh, &reused] {
+            for (width, height) in [(16, 16), (16, 8), (8, 16), (8, 8), (8, 4), (4, 8), (4, 4)] {
+                let part = Part {
+                    x: 16 - width,
+                    y: 16 - height,
+                    width,
+                    height,
+                    ..Part::default()
+                };
+                let search = Search {
+                    reference,
+                    decision: &decision,
+                    border: Border::default(),
+                    mx: 1,
+                    my: 0,
+                    previous: 0,
+                    colocated: None,
+                };
+                for ix in edges(48) {
+                    for iy in edges(32).into_iter().step_by(3) {
+                        for f in 0..16 {
+                            let (xf, yf) = (f % 4, f / 4);
+                            let mv = Mv {
+                                x: (ix - (16 + part.x) as i32) * 4 + xf,
+                                y: (iy - part.y as i32) * 4 + yf,
+                            };
+                            let mut window = [0; 21 * 21];
+                            for y in 0..height + 5 {
+                                for x in 0..width + 5 {
+                                    window[y * 21 + x] = planes[0]
+                                        .sample(ix - 2 + x as i32, iy - 2 + y as i32)
+                                        .unwrap();
+                                }
+                            }
+                            let mut expected = Tile::empty();
+                            Scalar.luma_mc(
+                                BlockMut::new(
+                                    &mut expected.0,
+                                    Tile::at(part.x, part.y),
+                                    STRIDE,
+                                    width,
+                                    height,
+                                )
+                                .unwrap(),
+                                Block::new(&window, 0, 21, width + 5, height + 5).unwrap(),
+                                xf as u8,
+                                yf as u8,
+                            );
+                            let mut actual = Tile::empty();
+                            predict(reference, &mut actual, Part { mv, ..part }, 1, 0, 0).unwrap();
+                            assert_eq!(
+                                actual.0, expected.0,
+                                "{width}x{height} at ({ix}, {iy}) phase {f}"
+                            );
+                            let mut bits = Bits::count();
+                            mv.difference(Mv::default())
+                                .unwrap()
+                                .write(&mut bits)
+                                .unwrap();
+                            let mut sad = 0;
+                            for y in part.y..part.y + height {
+                                for x in part.x..part.x + width {
+                                    sad += u64::from(
+                                        source.0[Tile::at(x, y)]
+                                            .abs_diff(expected.0[Tile::at(x, y)]),
+                                    );
+                                }
+                            }
+                            assert_eq!(
+                                search
+                                    .score(part, mv, Mv::default(), &mut Motions::new())
+                                    .unwrap(),
+                                Some((sad + (1 << (28 / 6)) * bits.len as u64, bits.len, mv))
+                            );
+                        }
+                    }
+                }
+                for ix in edges(24) {
+                    for iy in edges(16).into_iter().step_by(2) {
+                        for f in 0..64 {
+                            let (xf, yf) = (f % 8, f / 8);
+                            let (x, y) = (part.x / 2, part.y / 2);
+                            let (w, h) = (width / 2, height / 2);
+                            let mv = Mv {
+                                x: (ix - (8 + x) as i32) * 8 + xf,
+                                y: (iy - y as i32) * 8 + yf,
+                            };
+                            for c in [1, 2] {
+                                let mut window = [0; 21 * 21];
+                                for j in 0..h + 1 {
+                                    for i in 0..w + 1 {
+                                        window[j * 21 + i] =
+                                            planes[c].sample(ix + i as i32, iy + j as i32).unwrap();
+                                    }
+                                }
+                                let mut expected = Tile::empty();
+                                Scalar.chroma_mc(
+                                    BlockMut::new(&mut expected.0, Tile::at(x, y), STRIDE, w, h)
+                                        .unwrap(),
+                                    Block::new(&window, 0, 21, w + 1, h + 1).unwrap(),
+                                    xf as u8,
+                                    yf as u8,
+                                );
+                                let mut actual = Tile::empty();
+                                predict(reference, &mut actual, Part { mv, ..part }, 1, 0, c)
+                                    .unwrap();
+                                assert_eq!(
+                                    actual.0, expected.0,
+                                    "chroma {c} {w}x{h} at ({ix}, {iy}) phase {f}"
+                                );
                             }
                         }
                     }
@@ -1936,7 +2034,7 @@ mod tests {
             };
             for origin in [0, 1, 2] {
                 let search = Search {
-                    reference: &reference,
+                    reference: &Reference::of(&reference),
                     decision: &decision,
                     border: Border::default(),
                     mx: origin,
@@ -2009,7 +2107,7 @@ mod tests {
                 };
                 for origin in [0, 1] {
                     let search = Search {
-                        reference: &reference,
+                        reference: &Reference::of(&reference),
                         decision: &decision,
                         border: Border::default(),
                         mx: origin,
@@ -2095,7 +2193,7 @@ mod tests {
             pending_skip: 0,
         };
         let search = Search {
-            reference: &reference,
+            reference: &Reference::of(&reference),
             decision: &decision,
             border: Border::default(),
             mx: 0,
@@ -2299,7 +2397,7 @@ mod tests {
             pending_skip: 0,
         };
         let search = Search {
-            reference: &reference,
+            reference: &Reference::of(&reference),
             decision: &decision,
             border: Border::default(),
             mx: 0,
@@ -2373,7 +2471,7 @@ mod tests {
             };
             for corner in [0, 1] {
                 let search = Search {
-                    reference: &reference,
+                    reference: &Reference::of(&reference),
                     decision: &decision,
                     border: Border::default(),
                     mx: corner,
@@ -2512,6 +2610,7 @@ mod tests {
         for (p, v) in reference.data.iter_mut().enumerate() {
             *v = (32 + p % 16 * 4 + p / 16 * 8) as u8;
         }
+        let store = Reference::of(&[reference.clone(), reference.clone(), reference.clone()]);
         for xf in 0..4 {
             for yf in 0..4 {
                 let mut tile = Tile::empty();
@@ -2525,7 +2624,7 @@ mod tests {
                         y: -4 + yf,
                     },
                 };
-                predict(&reference, &mut tile, part, 0, 0, false).unwrap();
+                predict(&store, &mut tile, part, 0, 0, 0).unwrap();
                 for j in 0..4 {
                     for i in 0..4 {
                         assert_eq!(
@@ -2539,6 +2638,7 @@ mod tests {
         for (p, v) in reference.data.iter_mut().enumerate() {
             *v = (p % 16 * 8 + p / 16 * 8) as u8;
         }
+        let store = Reference::of(&[reference.clone(), reference.clone(), reference.clone()]);
         for xf in 0..8 {
             for yf in 0..8 {
                 let mut tile = Tile::empty();
@@ -2552,7 +2652,7 @@ mod tests {
                         y: -8 + yf,
                     },
                 };
-                predict(&reference, &mut tile, part, 0, 0, true).unwrap();
+                predict(&store, &mut tile, part, 0, 0, 1).unwrap();
                 for j in 0..2 {
                     for i in 0..2 {
                         assert_eq!(
@@ -2567,7 +2667,7 @@ mod tests {
             for mv in [Mv { x: -8192, y: -2048 }, Mv { x: 8191, y: 2047 }] {
                 let mut tile = Tile::empty();
                 predict(
-                    &reference,
+                    &store,
                     &mut tile,
                     Part {
                         width: 16,
@@ -2577,7 +2677,7 @@ mod tests {
                     },
                     0,
                     0,
-                    chroma,
+                    usize::from(chroma),
                 )
                 .unwrap();
                 let n = if chroma { 8 } else { 16 };
@@ -2635,10 +2735,11 @@ mod tests {
                     };
                     let first = encoder.encode(picture).unwrap();
                     let reference = encoder.reference.as_ref().unwrap();
-                    let (_, source) = reference[0].tiles(picture.y, 0, 0, 16).unwrap();
+                    let planes = reference.planes();
+                    let (_, source) = planes[0].tiles(picture.y, 0, 0, 16).unwrap();
                     let csources = [
-                        reference[1].tiles(picture.cb, 0, 0, 8).unwrap().1,
-                        reference[2].tiles(picture.cr, 0, 0, 8).unwrap().1,
+                        planes[1].tiles(picture.cb, 0, 0, 8).unwrap().1,
+                        planes[2].tiles(picture.cr, 0, 0, 8).unwrap().1,
                     ];
                     let context = MbContext {
                         top: None,
@@ -2846,9 +2947,10 @@ mod tests {
         };
         encoder.encode(picture).unwrap();
         let reference = encoder.reference.as_ref().unwrap();
-        let (base, source) = reference[0].tiles(picture.y, 0, 0, 16).unwrap();
-        let (cb, scb) = reference[1].tiles(picture.cb, 0, 0, 8).unwrap();
-        let (cr, scr) = reference[2].tiles(picture.cr, 0, 0, 8).unwrap();
+        let planes = reference.planes();
+        let (base, source) = planes[0].tiles(picture.y, 0, 0, 16).unwrap();
+        let (cb, scb) = planes[1].tiles(picture.cb, 0, 0, 8).unwrap();
+        let (cr, scr) = planes[2].tiles(picture.cr, 0, 0, 8).unwrap();
         let context = MbContext {
             top: None,
             left: None,
@@ -2921,10 +3023,11 @@ mod tests {
         };
         encoder.encode(picture).unwrap();
         let reference = encoder.reference.as_ref().unwrap();
-        let source = reference[0].tiles(picture.y, 0, 0, 16).unwrap().1;
+        let planes = reference.planes();
+        let source = planes[0].tiles(picture.y, 0, 0, 16).unwrap().1;
         let csources = [
-            reference[1].tiles(picture.cb, 0, 0, 8).unwrap().1,
-            reference[2].tiles(picture.cr, 0, 0, 8).unwrap().1,
+            planes[1].tiles(picture.cb, 0, 0, 8).unwrap().1,
+            planes[2].tiles(picture.cr, 0, 0, 8).unwrap().1,
         ];
         let decision = Decision {
             source: &source,
