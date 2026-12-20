@@ -93,42 +93,51 @@ impl Cost {
         let total = mask.count_ones() as usize;
         let last = (31 - mask.leading_zeros()) as usize;
         let zeros = last + 1 - total;
-        let mut left = zeros;
-        let mut fixed = 0;
-        let mut trailing = 0;
-        let mut suffix = 0;
-        let mut levels = false;
-        let mut previous = last;
+        let top = |rest: u32| (31 - rest.leading_zeros()) as usize;
         let mut rest = mask;
-        for i in 0..total {
-            let position = (31 - rest.leading_zeros()) as usize;
-            rest &= !(1 << position);
-            if i > 0 && left > 0 {
-                let run = previous - position - 1;
-                fixed += width(RUNS.get(left.min(7) - 1).and_then(|r| r.get(run)))?;
-                left -= run;
+        let mut trailing = 0;
+        while trailing < 3 && rest != 0 {
+            let position = top(rest);
+            if coefficients
+                .get(position)
+                .ok_or(Error::Internal)?
+                .unsigned_abs()
+                != 1
+            {
+                break;
             }
-            previous = position;
+            rest ^= 1 << position;
+            trailing += 1;
+        }
+        let mut fixed = trailing;
+        let mut suffix = u32::from(total > 10 && trailing < 3);
+        let mut first = trailing < 3;
+        while rest != 0 {
+            let position = top(rest);
+            rest ^= 1 << position;
             let level = *coefficients.get(position).ok_or(Error::Internal)?;
             let abs = u64::from(level.unsigned_abs());
-            if !levels && abs == 1 && trailing < 3 {
-                trailing += 1;
-                fixed += 1;
-                continue;
-            }
             let mut code = abs * 2 - 2 + u64::from(level < 0);
-            if !levels {
-                levels = true;
-                suffix = u32::from(total > 10 && trailing < 3);
-                if trailing < 3 {
-                    code = code.checked_sub(2).ok_or(Error::Syntax)?;
-                }
+            if first {
+                code = code.checked_sub(2).ok_or(Error::Syntax)?;
+                first = false;
             }
-            fixed += level_code(code, suffix)?.0 as usize;
+            fixed += level_width(code, suffix)?;
             suffix = suffix.max(1);
-            if suffix < 6 && abs > 3u64 << (suffix - 1) {
+            if abs > *GROW.get(suffix as usize).ok_or(Error::Internal)? {
                 suffix += 1;
             }
+        }
+        let mut rest = mask ^ (1 << last);
+        let mut previous = last;
+        let mut left = zeros;
+        while left > 0 && rest != 0 {
+            let position = top(rest);
+            rest ^= 1 << position;
+            let run = previous - position - 1;
+            fixed += width(RUNS.get(left.min(7) - 1).and_then(|r| r.get(run)))?;
+            left -= run;
+            previous = position;
         }
         if total < size {
             let table = if size == 4 {
@@ -239,6 +248,32 @@ pub(crate) fn residual(w: &mut Bits, block: Block<'_>, nc: i32) -> Result<u8> {
     Ok(total as u8)
 }
 
+const GROW: [u64; 7] = [0, 3, 6, 12, 24, 48, u64::MAX];
+
+#[inline]
+fn level_width(code: u64, suffix: u32) -> Result<usize> {
+    let (width, escape) = if suffix == 0 {
+        if code < 14 {
+            return Ok(code as usize + 1);
+        }
+        if code < 30 {
+            return Ok(19);
+        }
+        (28, code - 30)
+    } else {
+        let prefix = code >> suffix;
+        if prefix < 15 {
+            return Ok((prefix + 1) as usize + suffix as usize);
+        }
+        (28, code - (15 << suffix))
+    };
+    if escape < 4096 {
+        Ok(width)
+    } else {
+        Err(Error::Coefficient)
+    }
+}
+
 fn level_code(code: u64, suffix: u32) -> Result<(u32, u64)> {
     let (prefix, size, base) = if suffix == 0 {
         if code < 14 {
@@ -300,6 +335,11 @@ mod cost_tests {
                         .then(|| (prefix + 1 + size, (1 << size) | (code - base)))
                 });
                 assert_eq!(level_code(code, suffix).ok(), expected, "{code}/{suffix}");
+                assert_eq!(
+                    level_width(code, suffix).ok(),
+                    expected.map(|(width, _)| width as usize),
+                    "{code}/{suffix}"
+                );
             }
         }
     }
