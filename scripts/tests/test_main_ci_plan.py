@@ -474,7 +474,7 @@ class MainPlan(unittest.TestCase):
             self.assertIn('linux-x86_64', plan['python'])
             self.assertIn('package', plan['npm'])
             self.assertNotIn('main-cache', plan['ci'])
-        self.assertEqual(sum(sum(jobs.values()) for jobs in main.values()), 40)
+        self.assertEqual(sum(sum(jobs.values()) for jobs in main.values()), 41)
         self.assertEqual(group['ci-full'], {})
         self.assertNotIn('conformance-arm64', group['ci'])
 
@@ -485,7 +485,7 @@ class MainPlan(unittest.TestCase):
     def test_representative_non_h264_main_retains_independent_full_work(self):
         counts = [sum(sum(jobs.values()) for jobs in self.plan('push', reused, h264=False).values())
                   for reused in (False, True)]
-        self.assertEqual(counts, [35, 18])
+        self.assertEqual(counts, [36, 18])
 
     def test_concurrency_never_cancels_or_joins_merge_groups(self):
         for name, workflow in self.workflows.items():

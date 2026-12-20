@@ -507,7 +507,10 @@ key is one entry per job id, toolchain and `Cargo.lock`.
   The key is the one `isobmff-fixtures` already writes, so no run starts
   cold.
 - **`check` keeps its own entry.** Clippy's metadata-only builds are not
-  what the fixture jobs build, and the other way round.
+  what the fixture jobs build, and the other way round. `check-tests`, which
+  runs the workspace, feature and release tests beside `check`'s clippy
+  configurations and oracle comparisons, restores that entry
+  (`shared-key: check`, `save-if: false`) instead of adding one.
 - **bench-guard's decoder build is under `target/`** (`target/decoder`), so
   rust-cache keeps its dependencies; in `$RUNNER_TEMP` it rebuilt every
   dependency on every run. The base commit's two builds stay in
@@ -627,7 +630,7 @@ repository, write `coreav-dev/coreav#N`.
 
 Three checks keep the documentation site in `docs-site/` true to the code (`docs/design/docs-site.md`, "Checks"), each in a workflow that already runs where its input changes:
 
-- `crates/coreav-cli/tests/docs_site.rs` compares each command's `--help` with the help text its page shows, and fails on a command without a page. `cargo test --workspace` runs it in the default build; one more step of `ci.yml`'s `check` job runs it with `--features ffmpeg-fallback`, for `coreav thumbnail` and `coreav transcode`.
+- `crates/coreav-cli/tests/docs_site.rs` compares each command's `--help` with the help text its page shows, and fails on a command without a page. `cargo test --workspace` runs it in the default build; one more step of `ci.yml`'s `check-tests` job runs it with `--features ffmpeg-fallback`, for `coreav thumbnail` and `coreav transcode`.
 - `scripts/tests/test_docs_site.py` checks the page list, the links into the repository and between pages, the measurements index and the public text. It is one of the tests `deny.yml` already discovers in `scripts/tests`, so it runs on every pull request, including one that only renames a design note a page links.
 - `docs-site.yml` runs Mintlify's strict build and its link check with the CLI's npm package at a pinned version and no account, on changes to `docs-site/`. It is not required (`# workflow-check: not required`): requiring it would change the branch ruleset, and the two checks above, which are, cover what a broken page costs most often.
 

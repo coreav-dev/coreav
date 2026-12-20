@@ -357,6 +357,66 @@ jobs:
         run: python3 -I -m unittest discover -s scripts/tests -p 'test_bar_sources.py'
         env:
           COREAV_FFMPEG: ${{ runner.temp }}/coreav-encoders/ffmpeg
+      - name: Compare complete MP3 files with the pinned oracle
+        env:
+          COREAV_REQUIRE_FFMPEG: '1'
+          COREAV_FFMPEG: ${{ runner.temp }}/coreav-encoders/ffmpeg
+          COREAV_FFPROBE: ${{ runner.temp }}/coreav-encoders/ffprobe
+        run: |
+          set -euo pipefail
+          cargo test --locked -p coreav-cli --features ffmpeg-fallback --test transcode ffmpeg_mp3_information_headers_match_complete_oracle_files -- --exact --nocapture --color never 2>&1 | tee "$RUNNER_TEMP/mp3-information.log"
+          grep -F 'test ffmpeg_mp3_information_headers_match_complete_oracle_files ... ok' "$RUNNER_TEMP/mp3-information.log"
+
+  # The workspace, feature and release tests, beside `check` so that neither
+  # sets the pull request's wait alone, with the same encoder programs and
+  # native libraries, restoring `check`'s Rust cache.
+  check-tests:
+    needs: ci-changes
+    if: needs.ci-changes.outputs.run == 'true'
+    concurrency:
+      group: ${{ github.workflow }}-check-tests-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: check
+          save-if: false
+      # The encoder programs of `coreav transcode`, black boxes for
+      # coreav-transcode's tests (docs/design/transcode.md): the pinned
+      # FFmpeg and an x264 program built from the commit of its libx264
+      # (scripts/oracle-ffmpeg.env), its source deleted after the build.
+      # With `CI` set the tests
+      # fail instead of skipping when either is missing.
+      - name: Cache the encoder programs
+        id: encoders-cache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/coreav-encoders
+          key: linux-x64-encoders-${{ hashFiles('scripts/oracle-ffmpeg.env', 'scripts/install-oracle-ffmpeg.sh', 'scripts/install-x264.sh') }}
+      - uses: ./.github/actions/oracle-cache
+      - name: Install the checksum-verified FFmpeg
+        run: scripts/install-ci-oracle-ffmpeg.sh "$RUNNER_TEMP/coreav-encoders"
+      - name: Install the pinned FFmpeg and build x264
+        if: steps.encoders-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get install -y --no-install-recommends nasm
+          scripts/install-x264.sh "$RUNNER_TEMP/coreav-encoders"
+      - name: Verify the pinned encoder oracle
+        run: |
+          python3 -I scripts/oracle_pin.py --verify-bin "$RUNNER_TEMP/coreav-encoders"
+          echo "COREAV_FFMPEG=$RUNNER_TEMP/coreav-encoders/ffmpeg" >> "$GITHUB_ENV"
+          echo "COREAV_FFPROBE=$RUNNER_TEMP/coreav-encoders/ffprobe" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/coreav-encoders" >> "$GITHUB_PATH"
+      - name: Install libdav1d, libvpx and libopus
+        run: sudo apt-get update -q && sudo apt-get install -y --no-install-recommends libdav1d-dev libvpx-dev libopus-dev
       - run: cargo test --workspace
         env:
           COREAV_FFMPEG: ${{ runner.temp }}/coreav-encoders/ffmpeg
@@ -381,15 +441,6 @@ jobs:
       # (`coreav ffmpeg`'s encode, `coreav transcode`), which
       # `cargo test --workspace` does not build.
       - run: cargo test -p coreav-cli --features ffmpeg-fallback --lib
-      - name: Compare complete MP3 files with the pinned oracle
-        env:
-          COREAV_REQUIRE_FFMPEG: '1'
-          COREAV_FFMPEG: ${{ runner.temp }}/coreav-encoders/ffmpeg
-          COREAV_FFPROBE: ${{ runner.temp }}/coreav-encoders/ffprobe
-        run: |
-          set -euo pipefail
-          cargo test --locked -p coreav-cli --features ffmpeg-fallback --test transcode ffmpeg_mp3_information_headers_match_complete_oracle_files -- --exact --nocapture --color never 2>&1 | tee "$RUNNER_TEMP/mp3-information.log"
-          grep -F 'test ffmpeg_mp3_information_headers_match_complete_oracle_files ... ok' "$RUNNER_TEMP/mp3-information.log"
       # The AAC LC pipeline and command, with the opt-in feature
       # (docs/design/audio-decode.md, "AAC-LC").
       - run: |
@@ -2524,7 +2575,7 @@ jobs:
     # (docs/design/ci-checks.md). It waits for every job of the workflow,
     # and its summary names each job's result. It has no concurrency group:
     # it has to report on a cancelled run too.
-    needs: [ci-changes, check, check-macos, check-windows, msrv, fuzz, isobmff-fixtures, isobmff-command-compat, isobmff-writers, isobmff-decode, isobmff-transcode, mkv-fixtures, ts-fixtures, conformance, vector-width, modes-identity, training-identity, kernels-arm64, bench-guard, main-cache, svt-av1]
+    needs: [ci-changes, check, check-tests, check-macos, check-windows, msrv, fuzz, isobmff-fixtures, isobmff-command-compat, isobmff-writers, isobmff-decode, isobmff-transcode, mkv-fixtures, ts-fixtures, conformance, vector-width, modes-identity, training-identity, kernels-arm64, bench-guard, main-cache, svt-av1]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
