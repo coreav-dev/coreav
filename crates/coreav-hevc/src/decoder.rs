@@ -261,6 +261,7 @@ impl Pictures {
             &mut self.stream_remaining,
             &mut self.picture_remaining,
         )?;
+        self.frame.scheduler.release_tiles();
         Ok(())
     }
 }

@@ -802,6 +802,11 @@ impl Scheduler {
 
     pub(super) fn release_tiles(&mut self) {
         self.tiles.clear();
+        for job in &mut self.jobs {
+            if let Some(Ok(outcome)) = &mut job.outcome {
+                outcome.tiles.clear();
+            }
+        }
     }
 
     pub(super) fn current_reservation(&self) -> usize {

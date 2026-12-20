@@ -1885,3 +1885,80 @@ fn retained_tile_pictures_count_until_released() -> Result<()> {
     assert_eq!(scheduler.bytes(None)?, 0);
     Ok(())
 }
+
+#[cfg(feature = "native-hevc-rows-private")]
+#[test]
+fn synchronized_and_rethreaded_sessions_retain_no_tile_pictures() -> Result<()> {
+    use raster::{Tiles, stream_tiles};
+    let mut nals = stream_tiles(
+        true,
+        8,
+        4,
+        Some(Tiles {
+            rows: 8,
+            across: true,
+            dependent: false,
+        }),
+    )?
+    .into_iter()
+    .enumerate()
+    .map(|(index, nal)| (nal, index.saturating_sub(3) / 8))
+    .collect::<Vec<_>>();
+    let mut delimiter = Writer::default();
+    delimiter.u(3, 0);
+    let delimiter = pcm::escaped(35, &delimiter.rbsp());
+    nals.insert(3 + 2 * 8, (delimiter.clone(), 1));
+    nals.insert(3 + 8, (delimiter, 1));
+    let limits = DecodeLimits {
+        threads: 4,
+        max_memory_bytes: 128 << 20,
+        ..DecodeLimits::default()
+    };
+    let retained = |decoder: &PictureDecoder| -> Result<usize> {
+        let Some(session) = decoder.session.first() else {
+            return Ok(0);
+        };
+        let scheduler = &session.pictures.frame.scheduler;
+        scheduler
+            .jobs
+            .iter()
+            .try_fold(scheduler.tiles.bytes()?, |total, job| {
+                let outcome = match &job.outcome {
+                    Some(Ok(outcome)) => outcome.tiles.bytes()?,
+                    _ => 0,
+                };
+                Ok(total + outcome)
+            })
+    };
+    let mut reached = 0;
+    for boundary in 0..=nals.len() {
+        for rethread in [false, true] {
+            let mut decoder = test_decoder(limits);
+            let mut sink = NativeRowsSink {
+                headers: Vec::new(),
+                output: Vec::new(),
+                packet: nals.iter().map(|(nal, _)| nal.len() + 4).sum(),
+            };
+            for (nal, picture) in nals.iter().take(boundary) {
+                decoder.read_nal_rows(
+                    nal,
+                    Some(*picture as i64),
+                    Some(*picture as u64),
+                    &mut sink,
+                )?;
+            }
+            if rethread {
+                decoder = decoder.with_threads(4);
+            } else {
+                decoder.synchronize_pending()?;
+            }
+            assert_eq!(retained(&decoder)?, 0, "{boundary} {rethread}");
+            let Some(session) = decoder.session.first() else {
+                continue;
+            };
+            reached += session.pictures.frame.scheduler.tiles.hits();
+        }
+    }
+    assert!(reached > 0);
+    Ok(())
+}
