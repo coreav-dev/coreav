@@ -30,6 +30,10 @@ const P_INTRA_TYPE_BASE: u32 = 5;
 const FINALISTS: usize = 2;
 const INTRA4_INTER_MARGIN: u64 = 4;
 const UNRANKED: (u64, u8) = (u64::MAX, u8::MAX);
+// Filtering a horizontal edge changes at most three rows above it (clause
+// 8.7.2.4), so the rows of a macroblock row closer than that to the next one
+// are final only once the next row is filtered.
+const DEBLOCKED_SIDE: usize = 3;
 type Ranked = [(u64, u8); 4];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1419,12 +1423,13 @@ impl PictureSyntax {
     }
 }
 
-struct PlaneRows {
+struct PlaneRows<'a> {
     plane: FramePlane,
     next_row: usize,
+    reference: Option<frame::Rows<'a>>,
 }
 
-impl PlaneRows {
+impl PlaneRows<'_> {
     fn advance(
         &mut self,
         e: &Encoder,
@@ -1455,6 +1460,15 @@ impl PlaneRows {
             }
             self.next_row += 1;
         }
+        if let Some(reference) = &mut self.reference {
+            let end = if self.next_row == e.coded_height / 16 {
+                self.plane.height
+            } else {
+                (self.next_row * self.plane.height / (e.coded_height / 16))
+                    .saturating_sub(DEBLOCKED_SIDE)
+            };
+            reference.take(&self.plane, end)?;
+        }
         Ok(())
     }
 }
@@ -1464,6 +1478,7 @@ pub(crate) fn picture(
     input: Picture<'_>,
     slice: syntax::Slice,
     spare: Option<[FramePlane; 3]>,
+    reference: Option<&mut Reference>,
 ) -> Result<EncodedPicture> {
     let luma = (e.coded_width, e.coded_height);
     let chroma = (e.coded_width / 2, e.coded_height / 2);
@@ -1526,9 +1541,25 @@ pub(crate) fn picture(
             },
             |_| Ok(()),
         )?;
+        if let Some(reference) = reference {
+            for (mut rows, plane) in reference.rows().into_iter().zip(&planes) {
+                rows.take(plane, plane.height)?;
+            }
+        }
         planes
     } else {
-        let planes = planes.map(|plane| Mutex::new(PlaneRows { plane, next_row: 0 }));
+        let [y, cb, cr] = planes;
+        let [ry, rcb, rcr] = match reference {
+            Some(reference) => reference.rows().map(Some),
+            None => [None, None, None],
+        };
+        let planes = [(y, ry), (cb, rcb), (cr, rcr)].map(|(plane, reference)| {
+            Mutex::new(PlaneRows {
+                plane,
+                next_row: 0,
+                reference,
+            })
+        });
         let candidates = rows::decide(
             e,
             input,
@@ -1549,7 +1580,9 @@ pub(crate) fn picture(
         let mut planes = [y?, cb?, cr?];
         for (component, plane) in planes.iter_mut().enumerate() {
             plane.advance(e, slice, &candidates, component)?;
-            if plane.next_row != mb_height {
+            if plane.next_row != mb_height
+                || plane.reference.as_ref().is_some_and(|r| !r.complete())
+            {
                 return Err(Error::Internal);
             }
         }
@@ -1636,7 +1669,7 @@ mod tests {
                 frame_num: 0,
                 qp: 28,
             };
-            let expected = picture(&encoder, input, slice, None).unwrap();
+            let expected = picture(&encoder, input, slice, None, None).unwrap();
             let mut candidates =
                 rows::decide(&encoder, input, slice, |_, _| Ok(()), |_| Ok(())).unwrap();
             let delayed = candidates[7].take().unwrap();
@@ -1644,6 +1677,7 @@ mod tests {
                 let mut output = PlaneRows {
                     plane: FramePlane::new(reference.width, reference.height).unwrap(),
                     next_row: 0,
+                    reference: None,
                 };
                 output
                     .advance(&encoder, slice, &candidates, component)

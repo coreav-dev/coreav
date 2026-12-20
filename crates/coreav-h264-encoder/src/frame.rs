@@ -2,13 +2,7 @@
 
 use super::*;
 use coreav_kernels_h264::{Block, BlockMut};
-use std::{
-    ops::Range,
-    sync::{
-        Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
-};
+use std::ops::Range;
 
 const LUMA_BORDER: usize = 32;
 const CHROMA_BORDER: usize = 16;
@@ -92,31 +86,28 @@ pub(crate) struct Reference {
 }
 
 impl Reference {
-    /// The reference made of a finished picture's planes, in `spare`'s
-    /// buffers when they have its geometry, on up to `threads` threads.
-    pub(crate) fn build(
+    /// A reference for pictures of `luma` and `chroma` samples, in `spare`'s
+    /// buffers when they have its geometry. Its planes are written by
+    /// [`Reference::rows`].
+    pub(crate) fn reuse(
         spare: Option<Self>,
-        planes: &[FramePlane; 3],
-        threads: usize,
+        (width, height): (usize, usize),
+        chroma: (usize, usize),
     ) -> Result<Self> {
-        let [y, cb, cr] = planes;
         let luma = Geometry {
-            width: y.width,
-            height: y.height,
+            width,
+            height,
             border: LUMA_BORDER,
         };
         let chroma = Geometry {
-            width: cb.width,
-            height: cb.height,
+            width: chroma.0,
+            height: chroma.1,
             border: CHROMA_BORDER,
         };
-        if (cr.width, cr.height) != (cb.width, cb.height)
-            || luma.width % 16 != 0
-            || luma.height % 16 != 0
-        {
+        if width % 16 != 0 || height % 16 != 0 {
             return Err(Error::Internal);
         }
-        let mut store = match spare {
+        Ok(match spare {
             Some(store) if store.luma == luma && store.chroma == chroma => store,
             _ => Self {
                 luma,
@@ -129,14 +120,17 @@ impl Reference {
                 }),
                 chroma_planes: [zeros(chroma.len())?, zeros(chroma.len())?],
             },
-        };
-        let (g, half) = store.planes.split_at_mut(luma.len());
-        copy(g, luma, y)?;
-        half_planes(g, luma, half, threads)?;
-        for (plane, source) in store.chroma_planes.iter_mut().zip([cb, cr]) {
-            copy(plane, chroma, source)?;
-        }
-        Ok(store)
+        })
+    }
+
+    /// The writers of the Y, Cb and Cr planes, each starting with no rows.
+    pub(crate) fn rows(&mut self) -> [Rows<'_>; 3] {
+        let [cb, cr] = &mut self.chroma_planes;
+        [
+            Rows::new(&mut self.planes, self.luma),
+            Rows::new(cb, self.chroma),
+            Rows::new(cr, self.chroma),
+        ]
     }
 
     /// The samples predicting the luma block whose first sample is at (`x`,
@@ -190,7 +184,24 @@ impl Reference {
     #[cfg(test)]
     #[allow(clippy::unwrap_used)]
     pub(super) fn of(planes: &[FramePlane; 3]) -> Self {
-        Self::build(None, planes, 1).unwrap()
+        Self::build(None, planes, usize::MAX)
+    }
+
+    /// The reference of `planes` in `spare`'s buffers, taking `step` rows
+    /// of each plane at a time.
+    #[cfg(test)]
+    #[allow(clippy::unwrap_used)]
+    pub(super) fn build(spare: Option<Self>, planes: &[FramePlane; 3], step: usize) -> Self {
+        let [y, cb, _] = planes;
+        let mut store = Self::reuse(spare, (y.width, y.height), (cb.width, cb.height)).unwrap();
+        for (mut rows, plane) in store.rows().into_iter().zip(planes) {
+            let mut end: usize = 0;
+            while !rows.complete() {
+                end = end.saturating_add(step).min(plane.height);
+                rows.take(plane, end).unwrap();
+            }
+        }
+        store
     }
 
     #[cfg(test)]
@@ -212,121 +223,131 @@ impl Reference {
     }
 }
 
-fn half_planes(g: &[u8], luma: Geometry, planes: &mut [u8], threads: usize) -> Result<()> {
-    let stride = luma.stride();
-    let start = luma.border - HALF_MARGIN;
-    let columns = start..luma.border + luma.width + HALF_MARGIN;
-    let rows = start..luma.border + luma.height + HALF_MARGIN;
-    let count = rows.len() / 16;
-    let band = 16 * stride;
-    let mut bands = Vec::new();
-    bands
-        .try_reserve_exact(count)
-        .map_err(|_| Error::Allocation)?;
-    let mut planes = planes.chunks_exact_mut(luma.len());
-    let (Some(b), Some(h), Some(j)) = (planes.next(), planes.next(), planes.next()) else {
-        return Err(Error::Internal);
-    };
-    let [sb, sh, sj] = [&mut *b, &mut *h, &mut *j].map(|plane| {
-        plane
-            .get_mut(start * stride..start * stride + count * band)
-            .map(|plane| plane.chunks_exact_mut(band))
-    });
-    for ((b, h), j) in sb
-        .ok_or(Error::Internal)?
-        .zip(sh.ok_or(Error::Internal)?)
-        .zip(sj.ok_or(Error::Internal)?)
-    {
-        bands.push(Mutex::new([b, h, j]));
+/// The writer of one plane of a [`Reference`]: it copies a picture's rows
+/// in order and, for luma, filters each 16-row band of the half-sample
+/// planes once the rows it reads are copied.
+pub(crate) struct Rows<'a> {
+    data: &'a mut [u8],
+    g: Geometry,
+    copied: usize,
+    bands: usize,
+}
+
+impl<'a> Rows<'a> {
+    fn new(data: &'a mut [u8], g: Geometry) -> Self {
+        Self {
+            data,
+            g,
+            copied: 0,
+            bands: 0,
+        }
     }
-    let next = AtomicUsize::new(0);
-    let work = || -> Result<()> {
+
+    fn band_count(&self) -> usize {
+        if self.data.len() == self.g.len() {
+            0
+        } else {
+            (self.g.height + 2 * HALF_MARGIN) / 16
+        }
+    }
+
+    /// Whether every row is copied and every band filtered.
+    pub(crate) fn complete(&self) -> bool {
+        self.copied == self.g.height && self.bands == self.band_count()
+    }
+
+    /// Copies the rows of `plane` before `end`, which are final, and
+    /// filters the bands they complete.
+    pub(crate) fn take(&mut self, plane: &FramePlane, end: usize) -> Result<()> {
+        let g = self.g;
+        if (plane.width, plane.height) != (g.width, g.height) || end > g.height {
+            return Err(Error::Internal);
+        }
+        let stride = g.stride();
+        let count = self.band_count();
+        let (store, half) = self.data.split_at_mut(g.len());
+        let columns = g.border..g.border + g.width;
+        for y in self.copied..end {
+            let row = store
+                .get_mut(g.at(0, g.border + y)..g.at(0, g.border + y + 1))
+                .ok_or(Error::Internal)?;
+            row.get_mut(columns.clone())
+                .ok_or(Error::Internal)?
+                .copy_from_slice(
+                    plane
+                        .data
+                        .get(y * g.width..(y + 1) * g.width)
+                        .ok_or(Error::Internal)?,
+                );
+            sides(row, columns.clone())?;
+        }
+        if self.copied == 0 && end > 0 {
+            ends(store, g, g.border, 0..g.border)?;
+        }
+        if self.copied < g.height && end == g.height {
+            ends(
+                store,
+                g,
+                g.border + g.height - 1,
+                g.border + g.height..g.rows(),
+            )?;
+        }
+        self.copied = self.copied.max(end);
+        let start = g.border - HALF_MARGIN;
+        let columns = start..g.border + g.width + HALF_MARGIN;
         let pixels = crate::kernels::pixels();
-        loop {
-            let k = next.fetch_add(1, Ordering::Relaxed);
-            let Some(band) = bands.get(k) else {
-                return Ok(());
-            };
-            let mut band = band.lock().map_err(|_| Error::Internal)?;
-            let ty = start + 16 * k;
-            for (plane, (xf, yf)) in band.iter_mut().zip([(2, 0), (0, 2), (2, 2)]) {
+        while self.bands < count && (16 * self.bands + 11 <= self.copied || self.copied == g.height)
+        {
+            let ty = start + 16 * self.bands;
+            for (plane, (xf, yf)) in half.chunks_exact_mut(g.len()).zip([(2, 0), (0, 2), (2, 2)]) {
                 for tx in columns.clone().step_by(16) {
-                    let src = Block::new(g, luma.at(tx - 2, ty - 2), stride, 21, 21)
+                    let src = Block::new(store, g.at(tx - 2, ty - 2), stride, 21, 21)
                         .map_err(|_| Error::Internal)?;
-                    let dst =
-                        BlockMut::new(plane, tx, stride, 16, 16).map_err(|_| Error::Internal)?;
+                    let dst = BlockMut::new(plane, g.at(tx, ty), stride, 16, 16)
+                        .map_err(|_| Error::Internal)?;
                     pixels.luma_mc(dst, src, xf, yf);
                 }
+                for row in plane
+                    .get_mut(g.at(0, ty)..g.at(0, ty + 16))
+                    .ok_or(Error::Internal)?
+                    .chunks_exact_mut(stride)
+                {
+                    sides(row, columns.clone())?;
+                }
+                if self.bands + 1 == count {
+                    ends(plane, g, start, 0..start)?;
+                    ends(plane, g, ty + 15, ty + 16..g.rows())?;
+                }
             }
+            self.bands += 1;
         }
-    };
-    let work = &work;
-    let filtered = std::thread::scope(|scope| {
-        let helpers: Vec<_> = (1..threads.min(count))
-            .filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok())
-            .collect();
-        let mut result = work();
-        for helper in helpers {
-            result = result.and(helper.join().unwrap_or(Err(Error::Internal)));
-        }
-        result
-    });
-    filtered?;
-    for plane in [b, h, j] {
-        extend(plane, luma, columns.clone(), rows.clone())?;
+        Ok(())
     }
+}
+
+/// Repeats a row's first and last sample of `columns` over the rest of it.
+fn sides(row: &mut [u8], columns: Range<usize>) -> Result<()> {
+    let left = *row.get(columns.start).ok_or(Error::Internal)?;
+    let right = *row
+        .get(columns.end.wrapping_sub(1))
+        .ok_or(Error::Internal)?;
+    row.get_mut(..columns.start)
+        .ok_or(Error::Internal)?
+        .fill(left);
+    row.get_mut(columns.end..)
+        .ok_or(Error::Internal)?
+        .fill(right);
     Ok(())
 }
 
-fn copy(data: &mut [u8], g: Geometry, plane: &FramePlane) -> Result<()> {
-    if (plane.width, plane.height) != (g.width, g.height) {
-        return Err(Error::Internal);
-    }
-    for (y, row) in plane.data.chunks_exact(plane.width).enumerate() {
-        let at = g.at(g.border, g.border + y);
-        data.get_mut(at..at + g.width)
-            .ok_or(Error::Internal)?
-            .copy_from_slice(row);
-    }
-    extend(
-        data,
-        g,
-        g.border..g.border + g.width,
-        g.border..g.border + g.height,
-    )
-}
-
-fn extend(data: &mut [u8], g: Geometry, columns: Range<usize>, rows: Range<usize>) -> Result<()> {
+/// Copies row `from` of the plane over each row in `to`.
+fn ends(data: &mut [u8], g: Geometry, from: usize, to: Range<usize>) -> Result<()> {
     let stride = g.stride();
-    if data.len() != g.len()
-        || columns.is_empty()
-        || rows.is_empty()
-        || columns.end > stride
-        || rows.end > g.rows()
-    {
+    if data.len() != g.len() || from >= g.rows() || to.end > g.rows() {
         return Err(Error::Internal);
     }
-    for row in data
-        .chunks_exact_mut(stride)
-        .take(rows.end)
-        .skip(rows.start)
-    {
-        let left = *row.get(columns.start).ok_or(Error::Internal)?;
-        let right = *row.get(columns.end - 1).ok_or(Error::Internal)?;
-        row.get_mut(..columns.start)
-            .ok_or(Error::Internal)?
-            .fill(left);
-        row.get_mut(columns.end..)
-            .ok_or(Error::Internal)?
-            .fill(right);
-    }
-    let first = rows.start * stride;
-    for y in 0..rows.start {
-        data.copy_within(first..first + stride, y * stride);
-    }
-    let last = (rows.end - 1) * stride;
-    for y in rows.end..g.rows() {
-        data.copy_within(last..last + stride, y * stride);
+    for y in to {
+        data.copy_within(from * stride..(from + 1) * stride, y * stride);
     }
     Ok(())
 }
@@ -372,13 +393,13 @@ mod tests {
     fn every_padded_half_sample_and_quarter_phase_matches_the_specification() {
         for (width, height) in [(16, 16), (32, 48)] {
             for kind in 0..3 {
-                for threads in [1, 3] {
+                for step in [1, 5, 13, usize::MAX] {
                     let half = |seed| picture(width / 2, height / 2, seed, 0);
                     let planes = [picture(width, height, 7 + kind, kind), half(1), half(2)];
                     let stale = [picture(width, height, 99, 0), half(3), half(4)];
-                    let fresh = Reference::build(None, &planes, threads).unwrap();
-                    let spare = Reference::build(None, &stale, 2).unwrap();
-                    let reused = Reference::build(Some(spare), &planes, threads).unwrap();
+                    let fresh = Reference::build(None, &planes, step);
+                    let spare = Reference::build(None, &stale, 7);
+                    let reused = Reference::build(Some(spare), &planes, step);
                     let want = specified(&planes[0]);
                     for r in [&fresh, &reused] {
                         let g = r.luma;

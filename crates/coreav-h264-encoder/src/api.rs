@@ -396,24 +396,24 @@ impl Encoder {
             frame_num: if idr { 0 } else { self.next_frame_num },
             qp: crate::rate::picture_qp(self.settings.rate_mode, picture.y, idr)?,
         };
+        let next = self.frames + 1;
+        let mut reference = if next % interval != 0 && next < self.limits.frames {
+            Some(codec::Reference::reuse(
+                self.spare_reference.take(),
+                (self.coded_width, self.coded_height),
+                (self.coded_width / 2, self.coded_height / 2),
+            )?)
+        } else {
+            None
+        };
         let spare = self.spare_planes.take();
-        let encoded = codec::picture(self, picture, slice, spare)?;
+        let encoded = codec::picture(self, picture, slice, spare, reference.as_mut())?;
         let nals = [sps.nal(0x67)?, pps.nal(0x68)?, encoded.nal];
         let size: usize = nals.iter().map(Vec::len).sum();
         let total = self.bytes.checked_add(size as u64).ok_or(Error::Limit)?;
         if size > self.limits.access_unit_bytes || total > self.limits.total_bytes {
             return Err(Error::Limit);
         }
-        let next = self.frames + 1;
-        let reference = if next % interval != 0 && next < self.limits.frames {
-            Some(codec::Reference::build(
-                self.spare_reference.take(),
-                &encoded.planes,
-                self.threads,
-            )?)
-        } else {
-            None
-        };
         self.bytes = total;
         self.frames += 1;
         self.next_frame_num = (slice.frame_num + 1) % 16;
