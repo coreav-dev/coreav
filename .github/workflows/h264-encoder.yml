@@ -18,6 +18,7 @@ on:
       - scripts/tests/test_native_h264_cli.py
       - scripts/track_boxes.py
       - crates/coreav-kernels-h264/**
+      - crates/coreav-tables-h264/**
       - crates/coreav-h264/**
       - scripts/h264_g1*
       - scripts/tests/test_h264_g1*
@@ -56,6 +57,7 @@ on:
       - scripts/tests/test_native_h264_cli.py
       - scripts/track_boxes.py
       - crates/coreav-kernels-h264/**
+      - crates/coreav-tables-h264/**
       - crates/coreav-h264/**
       - scripts/h264_g1*
       - scripts/tests/test_h264_g1*

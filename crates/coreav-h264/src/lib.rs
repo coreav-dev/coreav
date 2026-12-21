@@ -57,8 +57,7 @@ mod recon;
 mod residual;
 mod slice;
 mod syntax;
-#[rustfmt::skip]
-mod tables;
+use coreav_tables_h264 as tables;
 #[cfg(test)]
 #[path = "../tests/common/streams.rs"]
 mod test_streams;

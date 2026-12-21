@@ -409,6 +409,7 @@ name = "coreav-h264"
 version = "0.0.1"
 dependencies = [
  "coreav-kernels-h264",
+ "coreav-tables-h264",
  "serde_json",
 ]
 
@@ -418,6 +419,7 @@ version = "0.0.1"
 dependencies = [
  "coreav-h264",
  "coreav-kernels-h264",
+ "coreav-tables-h264",
 ]
 
 [[package]]
@@ -541,6 +543,10 @@ dependencies = [
 
 [[package]]
 name = "coreav-range"
+version = "0.0.1"
+
+[[package]]
+name = "coreav-tables-h264"
 version = "0.0.1"
 
 [[package]]

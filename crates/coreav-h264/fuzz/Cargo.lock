@@ -31,6 +31,7 @@ name = "coreav-h264"
 version = "0.0.1"
 dependencies = [
  "coreav-kernels-h264",
+ "coreav-tables-h264",
 ]
 
 [[package]]
@@ -43,6 +44,10 @@ dependencies = [
 
 [[package]]
 name = "coreav-kernels-h264"
+version = "0.0.1"
+
+[[package]]
+name = "coreav-tables-h264"
 version = "0.0.1"
 
 [[package]]

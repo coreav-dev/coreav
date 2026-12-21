@@ -11,6 +11,7 @@ on:
       - crates/coreav-hevc/**
       - crates/coreav-kernels-hevc/**
       - crates/coreav-kernels-h264/**
+      - crates/coreav-tables-h264/**
       - crates/coreav-aac/**
       - Cargo.toml
       - deny.toml
@@ -38,6 +39,7 @@ on:
       - crates/coreav-hevc/**
       - crates/coreav-kernels-hevc/**
       - crates/coreav-kernels-h264/**
+      - crates/coreav-tables-h264/**
       - crates/coreav-aac/**
       - Cargo.toml
       - deny.toml
