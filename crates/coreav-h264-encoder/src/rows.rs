@@ -229,6 +229,12 @@ pub(super) fn decide(
             }
             let inter = candidate.inter.as_ref();
             if !inter.is_some_and(|i| i.skip) {
+                candidate.state.counts = Residuals::new(
+                    &candidate.luma,
+                    &candidate.chroma,
+                    inter.is_none() && candidate.luma.mode.is_some(),
+                )?
+                .counts();
                 row_contexts.residual().macroblock(
                     &candidate.luma,
                     &candidate.chroma,

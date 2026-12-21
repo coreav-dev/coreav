@@ -539,11 +539,29 @@ fn level_bound(level: u32) -> usize {
     }
 }
 
+/// The CAVLC TotalCoeff of the coefficients `levels` of a residual block,
+/// and the most CAVLC bits of its levels and of its syntax beside an empty
+/// block's. The bitwise or of the absolute levels is at least the largest.
+fn block_bound(levels: &[i32]) -> (u8, usize) {
+    let (total, wide) = levels.iter().fold((0u32, 0u32), |(total, wide), &level| {
+        (total + u32::from(level != 0), wide | level.unsigned_abs())
+    });
+    let bound = if total == 0 {
+        0
+    } else {
+        BLOCK_BOUND + total as usize * level_bound(wide)
+    };
+    (total as u8, bound)
+}
+
 /// The CAVLC TotalCoeff of each residual block of a macroblock layer,
-/// indexed as in [`levels::block`], and the most CAVLC bits of their levels
-/// and of their syntax beside an empty block's.
+/// indexed as in [`levels::block`], a bit for each block that has one, and
+/// the [`block_bound`] of each block and their sum.
+#[derive(Clone)]
 struct Residuals {
     totals: [u8; 27],
+    active: u32,
+    bounds: [usize; 27],
     bound: usize,
 }
 
@@ -551,32 +569,25 @@ impl Residuals {
     fn new(luma: &Luma, chroma: &Chroma, intra16: bool) -> Result<Self> {
         let mut residuals = Self {
             totals: [0; 27],
+            active: 0,
+            bounds: [0; 27],
             bound: 0,
         };
         for index in usize::from(!intra16)..27 {
-            let (total, widest) = coded(levels::block(luma, chroma, intra16, index)?)
-                .iter()
-                .fold((0u8, 0), |(total, widest), &level| {
-                    (
-                        total + u8::from(level != 0),
-                        widest.max(level.unsigned_abs()),
-                    )
-                });
-            if total != 0 {
-                residuals.bound += BLOCK_BOUND + usize::from(total) * level_bound(widest);
-            }
-            *residuals.totals.get_mut(index).ok_or(Error::Internal)? = total;
+            let (total, bound) = block_bound(coded(levels::block(luma, chroma, intra16, index)?));
+            residuals.set(index, total, bound)?;
         }
         Ok(residuals)
     }
 
-    fn active(&self) -> u32 {
-        self.totals
-            .iter()
-            .enumerate()
-            .fold(0, |active, (index, &total)| {
-                active | u32::from(total != 0) << index
-            })
+    fn set(&mut self, index: usize, total: u8, bound: usize) -> Result<()> {
+        *self.totals.get_mut(index).ok_or(Error::Internal)? = total;
+        let bit = 1u32 << index;
+        self.active = (self.active & !bit) | if total == 0 { 0 } else { bit };
+        let slot = self.bounds.get_mut(index).ok_or(Error::Internal)?;
+        self.bound = self.bound - *slot + bound;
+        *slot = bound;
+        Ok(())
     }
 
     fn counts(&self) -> [[u8; 16]; 3] {
@@ -661,17 +672,35 @@ fn layer_bound(prediction: Option<&inter::Inter>) -> Result<usize> {
 
 /// Checks that a macroblock layer, coded with CAVLC in the picture that a
 /// CABAC overflow falls back to, keeps to clause A.3.1's limit of 3,200
-/// bits and codes every level. A layer whose bound from its nonzero levels
-/// passes the limit is counted exactly.
+/// bits and codes every level. A layer is bounded first by groups of its
+/// blocks, then block by block, and counted exactly only when both bounds
+/// pass the limit.
 fn admit(
-    residuals: &Residuals,
     luma: &Luma,
     chroma: &Chroma,
     prediction: Option<&inter::Inter>,
     context: MbContext<'_>,
 ) -> Result<()> {
-    if prediction.is_some_and(|inter| inter.skip)
-        || layer_bound(prediction)? + residuals.bound <= cabac::MAX_MACROBLOCK_BITS
+    if prediction.is_some_and(|inter| inter.skip) {
+        return Ok(());
+    }
+    let intra16 = prediction.is_none() && luma.mode.is_some();
+    let header = layer_bound(prediction)?;
+    let groups = [
+        (luma.levels.as_flattened(), 16),
+        (if intra16 { &luma.dc[..] } else { &[] }, 1),
+        (chroma.dc.as_flattened(), 2),
+        (chroma.levels.as_flattened().as_flattened(), 8),
+    ];
+    let grouped = groups.iter().fold(header, |bound, &(levels, blocks)| {
+        let (total, wide) = levels.iter().fold((0u32, 0u32), |(total, wide), &level| {
+            (total + u32::from(level != 0), wide | level.unsigned_abs())
+        });
+        let total = total as usize;
+        bound + total.min(blocks) * BLOCK_BOUND + total * level_bound(wide)
+    });
+    if grouped <= cabac::MAX_MACROBLOCK_BITS
+        || header + Residuals::new(luma, chroma, intra16)?.bound <= cabac::MAX_MACROBLOCK_BITS
     {
         return Ok(());
     }
@@ -1376,15 +1405,7 @@ impl Decision<'_> {
         let inter = candidate.inter.as_ref();
         let skip = inter.is_some_and(|i| i.skip);
         let intra16 = inter.is_none() && candidate.luma.mode.is_some();
-        let residuals = Residuals::new(&candidate.luma, &candidate.chroma, intra16)?;
-        let state = admit(
-            &residuals,
-            &candidate.luma,
-            &candidate.chroma,
-            inter,
-            self.context,
-        )
-        .and_then(|()| {
+        let state = admit(&candidate.luma, &candidate.chroma, inter, self.context).and_then(|()| {
             Ok(Neighbour {
                 motion: inter
                     .map(inter::Inter::motion)
@@ -1419,7 +1440,11 @@ impl Decision<'_> {
             if let Ok(written) = &written
                 && !skip
             {
-                assert_eq!(residuals.counts(), written.counts);
+                assert_eq!(
+                    Residuals::new(&candidate.luma, &candidate.chroma, intra16)
+                        .map(|residuals| residuals.counts()),
+                    Ok(written.counts)
+                );
             }
             writer.len
         };
@@ -1428,11 +1453,8 @@ impl Decision<'_> {
             &candidate.luma,
             &candidate.chroma,
             inter,
-            active_patterns(residuals.active(), intra16),
+            patterns(&candidate.luma, &candidate.chroma, intra16),
         )?;
-        if !skip {
-            state.counts = residuals.counts();
-        }
         state.cabac = mb;
         let mut distortion = candidate.luma.tile.error(self.source, 0, 0, 16)?;
         for (tile, source) in candidate.chroma.tiles.iter().zip(self.csources) {

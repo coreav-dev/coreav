@@ -747,9 +747,6 @@ impl Decision<'_> {
                         candidate.key.bits = written;
                     }
                     *refinement.totals.get_mut(index).ok_or(Error::Internal)? = total;
-                    if let Some(count) = count_slot(&mut candidate.state.counts, index) {
-                        *count = total;
-                    }
                     refinement.active = active;
                     refinement.levels = levels;
                     candidate.key.rate = rate;
