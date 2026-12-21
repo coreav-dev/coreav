@@ -4,7 +4,7 @@ Status: Safe scalar implementation spike and pre-registered acceptance protocol.
 
 The crate is `crates/coreav-h264-encoder`. It is opt-in in the full build only. The default build links no still-patented codec. G1 does not change `coreav ffmpeg`, `coreav ffprobe`, transcode selection, containers, or release packaging. See the [backend design](encoders.md) for those separate contracts.
 
-This document retains the initial scalar design and evaluation protocol. The later [SIMD policy and design](h264-encoder-simd.md) supersedes its implementation-safety and no-intrinsics statements, with scalar-forced builds and byte-identical output. It changes no original G1 acceptance result.
+This document retains the initial scalar design and evaluation protocol. The later [SIMD policy and design](h264-encoder-simd.md) supersedes its implementation-safety and no-intrinsics statements, with scalar-forced builds and byte-identical output. It changes no original G1 acceptance result. [CABAC final coding](h264-encoder-redesign.md#cabac-final-coding) supersedes the Constrained Baseline profile, the single CAVLC picture parameter set and the three NALs of each access unit described below.
 
 ## Specification and provenance
 
@@ -82,7 +82,7 @@ All VLC mappings come from specification tables. Tests exhaust the finite coeffi
 
 The library's `full` feature enables encoding and its scalar-kernel dependency. Its default feature set is empty. Neither product release feature nor the CLI depends on it. The patent-free graph check registers the crate independently of its feature state.
 
-Each `Encoder::encode` call builds an access unit and its reconstruction privately. Frame and byte counters advance only after all three complete NALs pass the access-unit and cumulative limits. A failed call preserves the next IDR identifier. Macroblock trials use fixed-size stack tiles with reconstructed reference halos. Candidate coefficient and mode state is separate from committed top and left state.
+Each `Encoder::encode` call builds an access unit and its reconstruction privately. Frame and byte counters advance only after all of its complete NALs pass the access-unit and cumulative limits. A failed call preserves the next IDR identifier. Macroblock trials use fixed-size stack tiles with reconstructed reference halos. Candidate coefficient and mode state is separate from committed top and left state.
 
 The flat scaling list simplifies the ordinary inverse scale exactly to `level * v * 2^(QP/6)`. Ordinary quantisation uses the forward transform's even/odd normalization factors 4 and 5. For the raw Hadamard of unquantised block DC sums, luma DC quantises `H*M*H / (v*2^(QP/6))`, while chroma DC quantises `2*H2*M*H2 / (v*2^(QPC/6))`. Normative inverse rounding remains separate. All inverse-transform stages are checked before calling `Scalar`.
 

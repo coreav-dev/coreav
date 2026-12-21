@@ -1,6 +1,6 @@
 # H.264 encoder deblocking and P pictures
 
-Status: Deblocking and one-reference P pictures are implemented. The bounded motion-search amendment below changes mode selection, not normative reconstruction or the fixed-QP API. This extends the opt-in scalar [intra encoder](h264-encoder.md), not its evaluation protocol. There are no quality or speed claims. The existing all-IDR, fixed-QP, CAVLC path keeps deblocking disabled unless the caller explicitly enables it. No command-line product or default-build dependency changes.
+Status: Deblocking and one-reference P pictures are implemented. The bounded motion-search amendment below changes mode selection, not normative reconstruction or the fixed-QP API. This extends the opt-in scalar [intra encoder](h264-encoder.md), not its evaluation protocol. There are no quality or speed claims. The existing all-IDR, fixed-QP, CAVLC path keeps deblocking disabled unless the caller explicitly enables it. No command-line product or default-build dependency changes. [CABAC final coding](h264-encoder-redesign.md#cabac-final-coding) supersedes the Constrained Baseline and CAVLC subset below.
 
 Normal P-picture mode selection now follows the [bounded search structure](h264-encoder-search.md). The broader search policies and exact-reuse round below remain historical design and test references.
 

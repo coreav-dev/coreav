@@ -110,12 +110,12 @@ def require(value, expected, name):
 
 def inspect(data, width, height, qp, frames, colour=(False, 1, 1, 1, 0), deblocking=False):
     nals = units(data)
-    require(len(nals), frames * 3, 'NAL count')
+    require(len(nals), frames * 4, 'NAL count')
     for frame in range(frames):
-        sps, pps, idr = nals[frame * 3:frame * 3 + 3]
-        require([n[0] for n in (sps, pps, idr)], [0x67, 0x68, 0x65], 'NAL headers')
+        sps, cabac, cavlc, idr = nals[frame * 4:frame * 4 + 4]
+        require([n[0] for n in (sps, cabac, cavlc, idr)], [0x67, 0x68, 0x68, 0x65], 'NAL headers')
         r = rbsp(sps)
-        require((r.u(8), r.u(8), r.u(8)), (66, 0xc0, 51), 'profile constraints level')
+        require((r.u(8), r.u(8), r.u(8)), (77, 0x40, 51), 'profile constraints level')
         require([r.ue() for _ in range(4)], [0, 0, 2, 1], 'SPS fixed fields')
         require(r.u(1), 0, 'frame number gaps')
         coded_width, coded_height = (r.ue() + 1) * 16, (r.ue() + 1) * 16
@@ -133,12 +133,17 @@ def inspect(data, width, height, qp, frames, colour=(False, 1, 1, 1, 0), deblock
         require(r.u(1), 1, 'timing present')
         require((r.u(32), r.u(32), r.u(1)), (1, 60, 1), 'nominal timing')
         require([r.u(1) for _ in range(4)], [0, 0, 0, 0], 'HRD and restrictions')
-        r = rbsp(pps)
-        require([r.ue(), r.ue(), r.u(1), r.u(1), r.ue(), r.ue(), r.ue(), r.u(1), r.u(2)], [0] * 9, 'PPS coding tools')
-        require([r.se() for _ in range(3)], [0, 0, 0], 'QP offsets')
-        require([r.u(1) for _ in range(3)], [1, 1, 0], 'PPS flags')
+        for pps_id, pps in enumerate((cabac, cavlc)):
+            r = rbsp(pps)
+            require([r.ue(), r.ue(), r.u(1), r.u(1), r.ue(), r.ue(), r.ue(), r.u(1), r.u(2)],
+                    [pps_id, 0, int(pps_id == 0)] + [0] * 6, 'PPS coding tools')
+            require([r.se() for _ in range(3)], [0, 0, 0], 'QP offsets')
+            require([r.u(1) for _ in range(3)], [1, 1, 0], 'PPS flags')
         r = rbsp(idr)
-        require([r.ue(), r.ue(), r.ue(), r.u(4), r.ue(), r.u(1), r.u(1), r.se(), r.ue()], [0, 7, 0, 0, frame % 2, 0, 0, qp - 26, 0 if deblocking else 1], 'IDR slice header')
+        require([r.ue(), r.ue()], [0, 7], 'IDR slice type')
+        if r.ue() not in (0, 1):
+            raise ValueError('IDR slice refers to an absent picture parameter set')
+        require([r.u(4), r.ue(), r.u(1), r.u(1), r.se(), r.ue()], [0, frame % 2, 0, 0, qp - 26, 0 if deblocking else 1], 'IDR slice header')
         if deblocking:
             require((r.se(), r.se()), (0, 0), 'zero deblocking offsets')
 

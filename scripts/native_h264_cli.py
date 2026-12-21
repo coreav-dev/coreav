@@ -459,7 +459,7 @@ def verify(args):
                                    '-show_packets', '-of', 'json', output]).stdout)
             stream, = info['streams']
             same((stream['profile'], stream['width'], stream['height'], stream['pix_fmt']),
-                 ('Constrained Baseline', 18, 34, 'yuv420p'), 'native output properties')
+                 ('Main', 18, 34, 'yuv420p'), 'native output properties')
             same(stream['r_frame_rate'], '30/1', 'native output rate')
             same(len(info['packets']), 4, 'stored picture count')
             times = [Fraction(p['pts']) * Fraction(stream['time_base']) for p in info['packets']]
@@ -477,9 +477,19 @@ def verify(args):
             run([tools.ffmpeg, '-v', 'error', '-i', output, '-c:v', 'copy', '-an',
                  '-bsf:v', 'h264_mp4toannexb', '-f', 'h264', elementary])
             units = annexb_units(elementary.read_bytes())
-            parameters = [n for n in units if n[0] & 31 in (7, 8)][:2]
+            sps = next(n for n in units if n[0] & 31 == 7)
+            pps = {}
+            for n in units:
+                if n[0] & 31 == 8:
+                    same(pps.setdefault(syntax.rbsp(n).ue(), n), n, 'one picture parameter set per id')
             pictures = [n for n in units if n[0] & 31 in (1, 5)]
-            repeated = b''.join(b'\0\0\0\1' + n for picture in pictures for n in [*parameters, picture])
+
+            def unit(picture):
+                r = syntax.rbsp(picture)
+                r.ue(), r.ue()
+                return [sps, *([pps[k] for k in sorted(pps)] if picture[0] & 31 == 5 else [pps[r.ue()]]), picture]
+
+            repeated = b''.join(b'\0\0\0\1' + n for picture in pictures for n in unit(picture))
             qps = crf.expected_qps(raw.read_bytes(), 18, 34, 4, quality, 250) if mode == 'crf' else None
             syntax.inspect(repeated, 18, 34, quality, 4, True, 120, picture_qps=qps)
             rows.append(dict(mode=mode, quality=quality, container=container, frames=4))
