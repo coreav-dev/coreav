@@ -831,7 +831,7 @@ impl FramePlane {
         component: usize,
         rows: std::ops::Range<usize>,
         mb_width: usize,
-        candidates: &[OnceLock<Candidate>],
+        candidates: &[OnceLock<Slot>],
     ) -> Result<()> {
         deblock::rows(
             &mut self.data,
@@ -895,15 +895,70 @@ impl Candidate {
     }
 }
 
+#[derive(Clone)]
+struct Slot(Box<[Candidate; 1]>);
+
+impl Slot {
+    fn new() -> Result<Self> {
+        let mut slot = Vec::new();
+        slot.try_reserve_exact(1).map_err(|_| Error::Allocation)?;
+        slot.push(Candidate::empty());
+        slot.into_boxed_slice()
+            .try_into()
+            .map(Self)
+            .map_err(|_| Error::Internal)
+    }
+}
+
+impl std::ops::Deref for Slot {
+    type Target = Candidate;
+
+    fn deref(&self) -> &Candidate {
+        let [candidate] = &*self.0;
+        candidate
+    }
+}
+
+impl std::ops::DerefMut for Slot {
+    fn deref_mut(&mut self) -> &mut Candidate {
+        let [candidate] = &mut *self.0;
+        candidate
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Spares(Mutex<Vec<Slot>>);
+
+impl Spares {
+    fn take(&self) -> Result<Slot> {
+        let spare = self.0.lock().map_err(|_| Error::Internal)?.pop();
+        match spare {
+            Some(spare) => Ok(spare),
+            None => Slot::new(),
+        }
+    }
+
+    fn recycle(&self, candidates: Vec<OnceLock<Slot>>) -> Result<()> {
+        let mut spares = self.0.lock().map_err(|_| Error::Internal)?;
+        if spares.try_reserve(candidates.len()).is_ok() {
+            spares.extend(candidates.into_iter().filter_map(OnceLock::into_inner));
+        }
+        Ok(())
+    }
+}
+
 struct Slots {
-    slots: [Candidate; 2],
+    slots: [Slot; 2],
     best: Option<bool>,
 }
 
 impl Slots {
     fn new() -> Self {
         Self {
-            slots: [Candidate::empty(), Candidate::empty()],
+            slots: [
+                Slot(Box::new([Candidate::empty()])),
+                Slot(Box::new([Candidate::empty()])),
+            ],
             best: None,
         }
     }
@@ -916,12 +971,23 @@ impl Slots {
         let [first, second] = &self.slots;
         self.best
             .map(|in_second| if in_second { second } else { first })
+            .map(|slot| &**slot)
     }
 
     fn best_mut(&mut self) -> Option<&mut Candidate> {
         let [first, second] = &mut self.slots;
         self.best
             .map(|in_second| if in_second { second } else { first })
+            .map(|slot| &mut **slot)
+    }
+
+    fn publish(&mut self, spare: Slot) -> Option<Slot> {
+        let in_second = self.best.take()?;
+        let [first, second] = &mut self.slots;
+        Some(std::mem::replace(
+            if in_second { second } else { first },
+            spare,
+        ))
     }
 
     fn trial(&mut self) -> &mut Candidate {
@@ -1390,13 +1456,13 @@ impl PictureSyntax {
     fn row(
         &mut self,
         row: usize,
-        candidates: &[OnceLock<Candidate>],
+        candidates: &[OnceLock<Slot>],
         mb_width: usize,
         slice: syntax::Slice,
         mut planes: Option<&mut [FramePlane; 3]>,
     ) -> Result<()> {
         for address in row * mb_width..(row + 1) * mb_width {
-            let candidate = candidates
+            let candidate: &Candidate = candidates
                 .get(address)
                 .and_then(OnceLock::get)
                 .ok_or(Error::Internal)?;
@@ -1470,7 +1536,7 @@ impl PictureSyntax {
 fn cavlc_slice(
     e: &Encoder,
     slice: syntax::Slice,
-    candidates: &[OnceLock<Candidate>],
+    candidates: &[OnceLock<Slot>],
     mb_width: usize,
 ) -> Result<Vec<u8>> {
     let mut writer = Bits::new(e.limits.access_unit_bytes);
@@ -1513,7 +1579,7 @@ impl PlaneRows<'_> {
         &mut self,
         e: &Encoder,
         slice: syntax::Slice,
-        candidates: &[OnceLock<Candidate>],
+        candidates: &[OnceLock<Slot>],
         component: usize,
     ) -> Result<()> {
         let width = e.coded_width / 16;
@@ -1699,18 +1765,20 @@ pub(crate) fn picture(
             offset += width;
         }
     }
+    let nal = if output.overflow {
+        cavlc_slice(e, slice, &candidates, mb_width)?
+    } else {
+        let (data, bins) = output.engine.finish()?;
+        writer.cabac_nal(
+            if slice.idr { 0x65 } else { 0x61 },
+            &data,
+            bins,
+            mb_width * mb_height,
+        )?
+    };
+    e.spare_decisions.recycle(candidates)?;
     Ok(EncodedPicture {
-        nal: if output.overflow {
-            cavlc_slice(e, slice, &candidates, mb_width)?
-        } else {
-            let (data, bins) = output.engine.finish()?;
-            writer.cabac_nal(
-                if slice.idr { 0x65 } else { 0x61 },
-                &data,
-                bins,
-                mb_width * mb_height,
-            )?
-        },
+        nal,
         cabac: !output.overflow,
         reconstruction,
         planes,
