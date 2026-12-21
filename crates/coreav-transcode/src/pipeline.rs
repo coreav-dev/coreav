@@ -44,7 +44,7 @@ use coreav_worker::ExecLauncher;
 
 use crate::aac::AacAudio;
 use crate::annexb::{self, AnnexBReader};
-use crate::audio::{AudioSummary, Encode, OpusAudio};
+use crate::audio::{AudioEnd, AudioSummary, Encode, OpusAudio};
 use crate::encoder::{
     Encoder, EncoderChoice, EncoderLimits, EncoderProgram, EncoderSettings, FrameRate, RateControl,
     Sink, Timing, find_encoder, min_keyint,
@@ -112,6 +112,21 @@ pub enum SourceKind {
     Mp4,
     /// Matroska and WebM.
     Matroska,
+}
+
+/// Where an MP4 output ends before its source does, as `ffmpeg`'s output
+/// options end it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputLimit {
+    /// `-frames:v N`: the first N presented video frames. FFmpeg closes the
+    /// output where the video ends, so the encoded audio ends at its own end
+    /// when that comes by the end of the last video frame, and otherwise
+    /// with the last whole encoder frame that ends by it.
+    Frames(u64),
+    /// `-t D`, D seconds above zero: the video frames that start before D
+    /// rounded to the nearest tick of the video's time base, and the first
+    /// D seconds of audio, rounded to the nearest sample.
+    Duration(Rational),
 }
 
 /// What [`transcode`] does.
@@ -184,6 +199,9 @@ pub struct TranscodeOptions {
     pub decode_limits: coreav_decode::Limits,
     /// The largest spool file.
     pub max_spool_bytes: u64,
+    /// Where the output ends; `None` for the source's end. Only MP4 output
+    /// from an MP4 source, with H.264 video and no audio or AAC audio.
+    pub limit: Option<OutputLimit>,
 }
 
 impl Default for TranscodeOptions {
@@ -213,6 +231,7 @@ impl Default for TranscodeOptions {
             matroska_limits: coreav_mkv::Limits::default(),
             decode_limits: coreav_decode::Limits::default(),
             max_spool_bytes: MAX_SPOOL_BYTES,
+            limit: None,
         }
     }
 }
@@ -522,6 +541,24 @@ fn execute<S: Source, W: Write>(
             ));
         }
     }
+    if let Some(limit) = options.limit {
+        if options.matroska_output.is_some()
+            || kind != SourceKind::Mp4
+            || !matches!(mode, VideoMode::H264)
+            || !matches!(options.audio, AudioMode::None | AudioMode::Aac(_))
+        {
+            return Err(unsupported(
+                "an output limit outside MP4 output from an MP4 source with H.264 video and no audio or AAC audio",
+            ));
+        }
+        match limit {
+            OutputLimit::Frames(0) => return Err(unsupported("a frame limit of zero")),
+            OutputLimit::Duration(seconds) if seconds.num <= 0 => {
+                return Err(unsupported("an output duration that is not above zero"));
+            }
+            _ => {}
+        }
+    }
     let mut demux = ThumbnailOptions::at(Rational::from_int(0));
     demux.isobmff_limits = options.isobmff_limits;
     demux.matroska_limits = options.matroska_limits;
@@ -536,9 +573,10 @@ fn execute<S: Source, W: Write>(
         // keeps.
         return Err(unsupported(format!("the video stream has {warning}")));
     }
+    let mut video_end = None;
     let prepared = match mode {
         VideoMode::H264 => {
-            let presented = Presented::of(&video)?;
+            let mut presented = Presented::of(&video)?;
             let frame_rate = presented.frame_rate(video.time_base);
             let missing = match options.encoder {
                 EncoderChoice::X264 => "no x264 program: install one, or name it with --x264",
@@ -575,6 +613,10 @@ fn execute<S: Source, W: Write>(
             };
             #[cfg(not(feature = "h264-native"))]
             let program = external()?;
+            if let Some(limit) = options.limit {
+                let start = video.presentation.map_or(0, |window| window.start);
+                video_end = Some(presented.limit(limit, video.time_base, start)?);
+            }
             PreparedVideo::H264 {
                 presented,
                 frame_rate,
@@ -623,10 +665,16 @@ fn execute<S: Source, W: Write>(
         }
         _ => None,
     };
+    let audio_end = match options.limit {
+        Some(OutputLimit::Duration(seconds)) => Some(AudioEnd::At(seconds)),
+        Some(OutputLimit::Frames(_)) => video_end.map(AudioEnd::FramesBy),
+        None => None,
+    };
     let audio = match encode {
         Some(encode) => Some(crate::audio::encode(
             &mut source,
             &encode,
+            audio_end,
             &coreav_audio::Limits {
                 isobmff: options.isobmff_limits,
                 matroska: options.matroska_limits,
@@ -689,6 +737,7 @@ fn execute<S: Source, W: Write>(
             timecodes: timecodes.as_ref().map(|t| t.path.clone()),
             options,
             video: &video,
+            keep: options.limit.map(|_| presented.times.len()),
             presented,
             frame_rate,
             program,
@@ -725,6 +774,9 @@ fn execute<S: Source, W: Write>(
     for (index, packet) in video.packets.iter().enumerate() {
         if Instant::now() >= deadline {
             return Err(timed_out());
+        }
+        if run.full() {
+            break;
         }
         // Past the cap, wait for the decoder before sending more: a decoder
         // slower than the reads (a long ProRes file through the fallback)
@@ -783,6 +835,7 @@ fn execute<S: Source, W: Write>(
         height: completed.presentation_size.1,
         samples: &completed.samples,
         last_duration: completed.last_duration,
+        trim_end: options.limit.is_some(),
         data,
     };
     let audio_replacement = match &audio {
@@ -984,6 +1037,8 @@ struct Presented {
     pts: HashSet<i64>,
     /// The presented timestamps, sorted, without repeats.
     distinct: Vec<i64>,
+    /// The source timestamp of each of `times`, before any move.
+    sources: Vec<i64>,
     /// The times the frames are sent at when the decoder returns every
     /// presented frame: the presented timestamps in increasing order, each
     /// repeat moved or dropped by [`frame_time`].
@@ -1039,14 +1094,16 @@ impl Presented {
         let mut presented = Self {
             pts,
             distinct,
+            sources: Vec::with_capacity(sorted.len()),
             times: Vec::with_capacity(sorted.len()),
             last: 0,
             durations,
         };
         let mut last = None;
         for pts in sorted {
-            if let Some(time) = frame_time(last, pts, presented.limit(pts)) {
+            if let Some(time) = frame_time(last, pts, presented.next_after(pts)) {
                 presented.times.push(time);
+                presented.sources.push(pts);
                 last = Some((pts, time));
             }
         }
@@ -1060,7 +1117,7 @@ impl Presented {
     /// The time a repeat of timestamp `pts` must stay below: the next
     /// presented timestamp; `None` after the last one, where no later frame
     /// can be passed (a Matroska block's duration is mostly unstated).
-    fn limit(&self, pts: i64) -> Option<i64> {
+    fn next_after(&self, pts: i64) -> Option<i64> {
         let next = self.distinct.partition_point(|t| *t <= pts);
         self.distinct.get(next).copied()
     }
@@ -1117,6 +1174,59 @@ impl Presented {
 
     fn contains(&self, pts: i64) -> bool {
         self.pts.contains(&pts)
+    }
+
+    /// Keeps only the frames `limit` keeps, timed from `start`, the
+    /// first time the source presents; the end of the last frame kept, in
+    /// seconds from `start`. The first frame must start at
+    /// `start`: `ffmpeg` drops a first frame that starts before the
+    /// presentation, which this encode keeps.
+    fn limit(
+        &mut self,
+        limit: OutputLimit,
+        time_base: Rational,
+        start: i64,
+    ) -> Result<Rational, Error> {
+        let overflow = || unsupported("an output limit whose times overflow");
+        let seconds = |ticks: i128| {
+            ticks
+                .checked_mul(time_base.num)
+                .and_then(|num| Rational::new(num, time_base.den))
+        };
+        if self.times.first().is_some_and(|first| *first != start) {
+            return Err(unsupported(
+                "an output limit on video whose first frame does not start where its presentation starts",
+            ));
+        }
+        let keep = match limit {
+            OutputLimit::Frames(frames) => usize::try_from(frames).unwrap_or(usize::MAX),
+            OutputLimit::Duration(end) => {
+                // Frames that start before `end` rounded to the nearest tick,
+                // where the pinned FFmpeg cuts.
+                let ticks = end
+                    .num
+                    .checked_mul(i128::from(time_base.den))
+                    .zip(
+                        u64::try_from(time_base.num)
+                            .ok()
+                            .and_then(|num| end.den.checked_mul(num)),
+                    )
+                    .and_then(|(num, den)| Rational::new(num, den))
+                    .ok_or_else(overflow)?
+                    .round();
+                self.times
+                    .iter()
+                    .take_while(|time| i128::from(**time) - i128::from(start) < ticks)
+                    .count()
+            }
+        };
+        self.times.truncate(keep);
+        self.sources.truncate(keep);
+        let (Some(last), Some(source)) = (self.times.last(), self.sources.last()) else {
+            return Err(unsupported("an output limit that keeps no video frame"));
+        };
+        let duration = self.last_duration(&self.times, Some(*source));
+        seconds(i128::from(*last) - i128::from(start) + i128::from(duration)).ok_or_else(overflow)
     }
 }
 
@@ -1410,6 +1520,15 @@ impl VideoRun<'_> {
         }
     }
 
+    /// Whether the output limit's frames are all sent.
+    fn full(&self) -> bool {
+        match self {
+            Self::H264(run) => run.keep.is_some_and(|keep| run.sent_pts.len() >= keep),
+            #[cfg(feature = "svt-av1")]
+            Self::Av1(_) => false,
+        }
+    }
+
     fn packet_sent(&mut self, packet: &coreav_thumbnail::StreamPacket) {
         match self {
             Self::H264(run) => {
@@ -1476,6 +1595,9 @@ impl H264Encoder {
 struct Run<'a> {
     options: &'a TranscodeOptions,
     video: &'a VideoStream,
+    /// With an output limit: the frames it keeps, the first of
+    /// `presented`'s times.
+    keep: Option<usize>,
     presented: Presented,
     frame_rate: FrameRate,
     program: H264Program,
@@ -1512,6 +1634,11 @@ impl Run<'_> {
         let Some((encoder, settings)) = self.encoder else {
             return Err(unsupported("the decoder returned no presented frame"));
         };
+        if self.keep.is_some() && self.sent_pts != self.presented.times {
+            return Err(unsupported(
+                "the decoder did not return the frames the output limit keeps",
+            ));
+        }
         let frames = encoder.frames_sent();
         let sink = encoder.finish()?;
         let encoded = sink.close(frames)?;
@@ -1526,8 +1653,26 @@ impl Run<'_> {
         let last_duration = self
             .presented
             .last_duration(&self.sent_pts, self.last.map(|(source, _)| source));
-        let times = timing::sample_times(&self.sent_pts, &order, u64::from(last_duration))
-            .map_err(|e| encode_error(e.to_string()))?;
+        let times = timing::sample_times_reordered(
+            &self.sent_pts,
+            &order,
+            u64::from(last_duration),
+            self.keep.and(match self.program {
+                H264Program::External(_) => config.max_num_reorder_frames,
+                #[cfg(feature = "h264-native")]
+                H264Program::Native(_) => None,
+            }),
+        )
+        .map_err(|e| encode_error(e.to_string()))?;
+        if self.keep.is_some()
+            && times
+                .iter()
+                .any(|t| u32::try_from(t.composition_offset).is_err())
+        {
+            return Err(unsupported(
+                "an output limit whose decode times need composition offsets above 32 bits",
+            ));
+        }
         let samples = encoded
             .pictures
             .iter()
@@ -1564,6 +1709,9 @@ impl Run<'_> {
     /// pixels go to the encoder where they are, in CPU memory or in the
     /// decoder's shared memory, unless they are converted or resized.
     fn take(&mut self, frame: Frame) -> Result<(), Error> {
+        if self.keep.is_some_and(|keep| self.sent_pts.len() >= keep) {
+            return Ok(());
+        }
         let Some(pts) = frame.pts else {
             self.dropped += 1;
             return Ok(());
@@ -1587,7 +1735,7 @@ impl Run<'_> {
         } else {
             pts
         };
-        let Some(time) = frame_time(self.last, pts, self.presented.limit(pts)) else {
+        let Some(time) = frame_time(self.last, pts, self.presented.next_after(pts)) else {
             self.dropped += 1;
             return Ok(());
         };
@@ -2713,6 +2861,7 @@ mod tests {
             distinct: times.clone(),
             durations: times.last().map(|t| (*t, last)).into_iter().collect(),
             last: times.last().copied().unwrap_or(0),
+            sources: times.clone(),
             times,
         }
     }

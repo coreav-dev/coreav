@@ -21,7 +21,7 @@ use std::time::Instant;
 
 use coreav_audio::{OutputFormat, SampleFormat, Warning};
 use coreav_decode::ErrorKind;
-use coreav_isobmff::{BufferedSource, FileSource, FourCc, Source};
+use coreav_isobmff::{BufferedSource, FileSource, FourCc, Rational, Source};
 use coreav_isobmff_write::AudioSample;
 use coreav_isobmff_write::mux::{RawBox, audio_sample_entry, esds};
 use coreav_worker::opus::{
@@ -116,6 +116,17 @@ impl Encode<'_> {
             Self::Mp3(_, program) => program,
         }
     }
+}
+
+/// Where an encode's audio ends, in seconds from the start of its
+/// presentation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioEnd {
+    /// At the sample nearest this time, halves rounded up.
+    At(Rational),
+    /// At the stream's own end when it ends by this time; otherwise with
+    /// the last whole AAC encoder frame that ends by it.
+    FramesBy(Rational),
 }
 
 /// The encoded audio stream.
@@ -378,10 +389,14 @@ impl EncodedAudio {
 /// Decodes the stream `encode` names from `source` and encodes it. The
 /// encoder runs through `launcher` (or directly when it is `None`; for
 /// tests) and is killed at `deadline`; its packets go to a spool file next
-/// to `output`, at most `max_spool_bytes` of them.
+/// to `output`, at most `max_spool_bytes` of them. With `end`, only the
+/// samples before it are encoded, and a stream whose presentation does not
+/// start at zero is refused.
+#[allow(clippy::too_many_arguments)]
 pub fn encode<S: Source>(
     mut source: S,
     encode: &Encode<'_>,
+    end: Option<AudioEnd>,
     limits: &coreav_audio::Limits,
     launcher: Option<&ExecLauncher>,
     deadline: Instant,
@@ -413,6 +428,7 @@ pub fn encode<S: Source>(
             Ok((summary, start))
         },
         encode,
+        end,
         limits,
         launcher,
         deadline,
@@ -450,6 +466,7 @@ pub fn encode_pcm(
             Ok((summary.clone(), 0))
         },
         encode,
+        None,
         &coreav_audio::Limits::default(),
         launcher,
         deadline,
@@ -458,9 +475,11 @@ pub fn encode_pcm(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_with(
     decode: impl FnOnce(Option<usize>, &mut Feed<'_>) -> Result<(coreav_audio::Summary, u64), Error>,
     encode: &Encode<'_>,
+    end: Option<AudioEnd>,
     limits: &coreav_audio::Limits,
     launcher: Option<&ExecLauncher>,
     deadline: Instant,
@@ -516,11 +535,22 @@ fn encode_with(
         deadline,
         spool: raw.as_ref().unwrap_or(&spool),
         max_spool_bytes,
+        end,
+        bounds: None,
+        received: 0,
+        held: Vec::new(),
+        past: false,
         started: None,
         error: None,
     };
     let decoded = decode(requested, &mut feed);
-    let Feed { started, error, .. } = feed;
+    let Feed {
+        mut started,
+        error,
+        held,
+        past,
+        ..
+    } = feed;
     let (summary, start_ns) = match (decoded, error) {
         (_, Some(e)) => return Err(e),
         (Err(Error::Audio(coreav_audio::Error::NoSuchStream)), None) if requested.is_none() => {
@@ -538,6 +568,19 @@ fn encode_with(
     {
         // The decoded samples would not be the stream's presentation.
         return Err(Error::Unsupported(format!("the audio stream: {warning}")));
+    }
+    if end.is_some()
+        && (start_ns != 0 || summary.timeline.start != 0 || !summary.timeline.silence.is_empty())
+    {
+        return Err(Error::Unsupported(
+            "an output limit beside audio with empty edits or a later start".into(),
+        ));
+    }
+    if let Some(started) = started.as_mut().filter(|_| !past && !held.is_empty()) {
+        let frame = 4 * u64::from(started.channels);
+        let count = u64::try_from(held.len()).unwrap_or(u64::MAX) / frame;
+        started.sent.fetch_add(count, Ordering::SeqCst);
+        started.process.enqueue(held).map_err(Error::Encode)?;
     }
     let Some(started) = started.filter(|s| s.sent.load(Ordering::SeqCst) > 0) else {
         return Err(Error::Unsupported("the audio stream has no samples".into()));
@@ -993,6 +1036,18 @@ struct Feed<'a> {
     /// encoder's Matroska.
     spool: &'a Spool,
     max_spool_bytes: u64,
+    /// Where the encoded audio ends.
+    end: Option<AudioEnd>,
+    /// `end` in samples at the decoded rate, once the format is known:
+    /// the samples sent at once, and those held back until the stream
+    /// turns out to end by them.
+    bounds: Option<(u64, u64)>,
+    /// Samples written by the decoder.
+    received: u64,
+    /// The held-back samples.
+    held: Vec<u8>,
+    /// Whether the stream went past the held-back samples.
+    past: bool,
     started: Option<Started>,
     /// The error that stopped the decode, which the decoder reports only
     /// as an output error.
@@ -1210,6 +1265,12 @@ impl Feed<'_> {
 
 impl coreav_audio::Sink for Feed<'_> {
     fn start(&mut self, format: &OutputFormat) -> Result<(), coreav_audio::Error> {
+        if let Some(end) = self.end {
+            match end_samples(end, format.sample_rate, self.encode) {
+                Ok(bounds) => self.bounds = Some(bounds),
+                Err(e) => return Err(self.stop(e)),
+            }
+        }
         match self.start_encoder(format) {
             Ok(started) => {
                 self.started = Some(started);
@@ -1230,13 +1291,66 @@ impl coreav_audio::Sink for Feed<'_> {
             return Err(self.stop(encoder_error("samples before the format".into())));
         };
         let frame = 4 * u64::from(started.channels);
-        let count = u64::try_from(samples.len()).unwrap_or(u64::MAX) / frame;
+        let mut count = u64::try_from(samples.len()).unwrap_or(u64::MAX) / frame;
+        if let Some((send, hold)) = self.bounds {
+            let first = self.received;
+            self.received = first.saturating_add(count);
+            if self.past {
+                return Ok(());
+            }
+            let sent = send.saturating_sub(first).min(count);
+            if self.received > hold {
+                self.past = true;
+                self.held.clear();
+            } else {
+                let byte = |n: u64| usize::try_from(n * frame).unwrap_or(usize::MAX);
+                self.held
+                    .extend_from_slice(samples.get(byte(sent)..byte(count)).unwrap_or_default());
+            }
+            count = sent;
+            if count == 0 {
+                return Ok(());
+            }
+        }
+        let bytes = usize::try_from(count * frame).unwrap_or(usize::MAX);
         // Counted before the encoder can answer: its output is checked
         // against the samples sent.
         started.sent.fetch_add(count, Ordering::SeqCst);
-        match started.process.enqueue(samples.to_vec()) {
+        match started
+            .process
+            .enqueue(samples.get(..bytes).unwrap_or(samples).to_vec())
+        {
             Ok(()) => Ok(()),
             Err(e) => Err(self.stop(Error::Encode(e))),
+        }
+    }
+}
+
+/// `end` in samples at `rate`: the samples to send, and the samples to
+/// hold back and send only when the stream ends by them.
+fn end_samples(end: AudioEnd, rate: u32, encode: &Encode<'_>) -> Result<(u64, u64), Error> {
+    let overflow = || Error::Unsupported("an audio end that overflows".into());
+    let (AudioEnd::At(seconds) | AudioEnd::FramesBy(seconds)) = end;
+    let samples = seconds
+        .num
+        .checked_mul(i128::from(rate))
+        .and_then(|num| Rational::new(num.max(0), seconds.den))
+        .ok_or_else(overflow)?;
+    let count = |n: i128| u64::try_from(n).map_err(|_| overflow());
+    match end {
+        AudioEnd::At(_) => {
+            let at = count(samples.round())?;
+            Ok((at, at))
+        }
+        AudioEnd::FramesBy(_) => {
+            let Encode::Aac(..) = encode else {
+                return Err(Error::Unsupported(
+                    "an audio end at whole encoder frames other than AAC".into(),
+                ));
+            };
+            let whole = samples.num / i128::from(samples.den);
+            let frame = i128::from(aac::FRAME_SAMPLES);
+            Ok((count(whole / frame * frame)?, count(whole)?))
         }
     }
 }

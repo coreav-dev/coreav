@@ -204,6 +204,7 @@ pub(super) fn write(
         let encoded = audio::encode(
             source,
             &encode,
+            None,
             &limits,
             Some(&launcher),
             deadline,

@@ -1201,6 +1201,7 @@ fn run_transcode(
             bitrate: args.audio_bitrate.map(|k| k * 1000),
         }),
         aac_mp4_tail: false,
+        limit: None,
         copied_audio_bit_rate: None,
         #[cfg(feature = "input-capture")]
         input_capture: None,

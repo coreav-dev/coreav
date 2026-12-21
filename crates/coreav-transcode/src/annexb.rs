@@ -192,6 +192,9 @@ pub struct Config {
     /// Sample aspect ratio (horizontal, vertical) from the VUI, when it is
     /// stated and not "unspecified".
     pub sample_aspect_ratio: Option<(u16, u16)>,
+    /// `max_num_reorder_frames` from the VUI's bitstream restriction, when
+    /// it is stated.
+    pub max_num_reorder_frames: Option<u32>,
 }
 
 /// Reads an H.264 Annex B byte stream incrementally into [`EncodedPicture`]s.
@@ -761,6 +764,7 @@ impl AnnexBReader {
             bit_depth_luma: sps.bit_depth_luma,
             bit_depth_chroma: sps.bit_depth_chroma,
             sample_aspect_ratio: sps.sample_aspect_ratio,
+            max_num_reorder_frames: sps.max_num_reorder_frames,
         })
     }
 }
@@ -831,6 +835,7 @@ struct Sps {
     height: u32,
     sample_aspect_ratio: Option<(u16, u16)>,
     aspect_flag_bit: Option<u64>,
+    max_num_reorder_frames: Option<u32>,
 }
 
 /// The aspect declaration's location in an SPS RBSP, excluding the NAL header.
@@ -981,22 +986,28 @@ fn parse_sps(nal: &[u8]) -> Result<Sps, Error> {
     let width = u32::try_from(width).map_err(|_| Error::Unsupported("frame width"))?;
     let height = u32::try_from(height).map_err(|_| Error::Unsupported("frame height"))?;
     let mut sample_aspect_ratio = None;
+    let mut max_num_reorder_frames = None;
     let aspect_flag_bit = if r.flag()? { Some(r.position()) } else { None };
-    if aspect_flag_bit.is_some() && r.flag()? {
-        // vui_parameters (E.1.1): aspect_ratio_info only.
-        sample_aspect_ratio = match r.byte()? {
-            255 => {
-                let w = r.bits(16)?;
-                let h = r.bits(16)?;
-                match (u16::try_from(w), u16::try_from(h)) {
-                    (Ok(w), Ok(h)) if w != 0 && h != 0 => Some((w, h)),
-                    _ => None,
+    if aspect_flag_bit.is_some() {
+        // vui_parameters (E.1.1).
+        if r.flag()? {
+            sample_aspect_ratio = match r.byte()? {
+                255 => {
+                    let w = r.bits(16)?;
+                    let h = r.bits(16)?;
+                    match (u16::try_from(w), u16::try_from(h)) {
+                        (Ok(w), Ok(h)) if w != 0 && h != 0 => Some((w, h)),
+                        _ => None,
+                    }
                 }
-            }
-            idc => SAMPLE_ASPECT_RATIOS
-                .get(usize::from(idc).wrapping_sub(1))
-                .copied(),
-        };
+                idc => SAMPLE_ASPECT_RATIOS
+                    .get(usize::from(idc).wrapping_sub(1))
+                    .copied(),
+            };
+        }
+        // The rest of the VUI only informs the decode times; a stream
+        // whose VUI ends early keeps the configuration it had without it.
+        max_num_reorder_frames = vui_reorder(&mut r).ok().flatten();
     }
     Ok(Sps {
         raw: nal.to_vec(),
@@ -1015,7 +1026,69 @@ fn parse_sps(nal: &[u8]) -> Result<Sps, Error> {
         height,
         sample_aspect_ratio,
         aspect_flag_bit,
+        max_num_reorder_frames,
     })
+}
+
+/// Reads `vui_parameters` (E.1.1) after `aspect_ratio_info` through
+/// `bitstream_restriction`: its `max_num_reorder_frames`, when stated.
+fn vui_reorder(r: &mut Bits<'_>) -> Result<Option<u32>, Error> {
+    if r.flag()? {
+        r.flag()?;
+    }
+    if r.flag()? {
+        r.bits(4)?;
+        if r.flag()? {
+            r.bits(24)?;
+        }
+    }
+    if r.flag()? {
+        r.ue()?;
+        r.ue()?;
+    }
+    if r.flag()? {
+        r.bits(32)?;
+        r.bits(32)?;
+        r.flag()?;
+    }
+    let nal_hrd = r.flag()?;
+    if nal_hrd {
+        hrd_parameters(r)?;
+    }
+    let vcl_hrd = r.flag()?;
+    if vcl_hrd {
+        hrd_parameters(r)?;
+    }
+    if nal_hrd || vcl_hrd {
+        r.flag()?;
+    }
+    r.flag()?;
+    if !r.flag()? {
+        return Ok(None);
+    }
+    r.flag()?;
+    for _ in 0..4 {
+        r.ue()?;
+    }
+    let reorder = r.ue()?;
+    r.ue()?;
+    Ok(Some(reorder))
+}
+
+/// Skips `hrd_parameters` (E.1.2).
+fn hrd_parameters(r: &mut Bits<'_>) -> Result<(), Error> {
+    let count = r.ue()?;
+    if count > 31 {
+        return Err(Invalid("cpb_cnt_minus1 above 31"));
+    }
+    r.bits(8)?;
+    for _ in 0..=count {
+        r.ue()?;
+        r.ue()?;
+        r.flag()?;
+    }
+    r.bits(20)?;
+    Ok(())
 }
 
 /// A value already checked to be small.

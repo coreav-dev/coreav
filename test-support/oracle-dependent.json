@@ -93,6 +93,11 @@
     "rate_mixed_later_idr_and_aud_controls_qualify_separately",
     "twelve_primed_concat_recipes_preserve_continuous_presentation"
   ],
+  "crates/coreav-cli/tests/ffmpeg_encode_limits.rs": [
+    "frame_and_time_limits_match_the_pinned_ffmpeg",
+    "unlimited_encodes_keep_their_decode_times",
+    "unmatched_limits_refuse_without_touching_the_destination"
+  ],
   "crates/coreav-cli/tests/ffmpeg_flac.rs": [
     "complete_raw_bytes_match_the_pin_for_files_stdout_and_stdin",
     "invalid_reconstructed_ranges_refuse_before_any_output",
