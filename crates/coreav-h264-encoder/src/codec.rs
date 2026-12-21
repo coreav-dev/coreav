@@ -1797,6 +1797,86 @@ mod tests {
     }
 
     #[test]
+    fn stale_decision_storage_never_reaches_the_stream_or_reconstruction() {
+        let (width, height) = (64, 48);
+        let frame = |seed: usize, t: usize| -> Vec<u8> {
+            (0..width * height * 3 / 2)
+                .map(|p| {
+                    let (x, y) = (p % width + 3 * t, p / width + t);
+                    if p < width * height && p % width >= 32 && p / width < 16 {
+                        return (((p * 2_654_435_761 + t * 977 + seed) >> 7) % 256) as u8;
+                    }
+                    (60 + (x * 7 + y * 13 + seed) % 97 + (x / 5 + y / 3) % 41) as u8
+                })
+                .collect()
+        };
+        fn picture(raw: &[u8], width: usize, height: usize) -> Picture<'_> {
+            let (y, uv) = raw.split_at(width * height);
+            let (cb, cr) = uv.split_at(width * height / 4);
+            Picture {
+                y: Plane::new(y, width, width, height).unwrap(),
+                cb: Plane::new(cb, width / 2, width / 2, height / 2).unwrap(),
+                cr: Plane::new(cr, width / 2, width / 2, height / 2).unwrap(),
+            }
+        }
+        for deblocking in [Deblocking::Disabled, Deblocking::Enabled] {
+            let settings = crate::Settings {
+                width,
+                height,
+                frame_rate: Default::default(),
+                sample_aspect_ratio: Default::default(),
+                rate_mode: crate::RateMode::FixedQp(26),
+                deblocking,
+                gop: crate::Gop::Fixed { idr_interval: 3 },
+                colour: crate::Colour {
+                    full_range: false,
+                    primaries: 1,
+                    transfer: 1,
+                    matrix: 1,
+                    chroma_location: 0,
+                },
+            };
+            let mut donor = Encoder::with_threads(settings, crate::Limits::default(), 1).unwrap();
+            for t in 0..2 {
+                donor
+                    .encode(picture(&frame(31, 5 * t), width, height))
+                    .unwrap();
+            }
+            let mut junk = std::mem::take(&mut *donor.spare_decisions.0.lock().unwrap());
+            assert_eq!(junk.len(), width / 16 * height / 16);
+            assert!(junk.iter().any(|slot| slot.inter.is_some()));
+            for slot in &mut junk {
+                slot.luma.tile.0.fill(17);
+                slot.luma.levels = [[5; 16]; 16];
+                slot.luma.modes = [8; 16];
+                for tile in &mut slot.chroma.tiles {
+                    tile.0.fill(201);
+                }
+                slot.chroma.levels = [[[-3; 16]; 4]; 2];
+                slot.state.counts = [[16; 16]; 3];
+                slot.edges = [[4; 4]; 2];
+                slot.nonzero = u16::MAX;
+                slot.key.cost = 0;
+            }
+            for threads in [1, 3] {
+                let mut clean =
+                    Encoder::with_threads(settings, crate::Limits::default(), threads).unwrap();
+                let mut stale =
+                    Encoder::with_threads(settings, crate::Limits::default(), threads).unwrap();
+                for t in 0..5 {
+                    let raw = frame(0, t);
+                    *stale.spare_decisions.0.lock().unwrap() = junk.clone();
+                    let expected = clean.encode(picture(&raw, width, height)).unwrap();
+                    let actual = stale.encode(picture(&raw, width, height)).unwrap();
+                    assert_eq!(actual.nals, expected.nals);
+                    assert_eq!(actual.reconstruction, expected.reconstruction);
+                    assert_eq!(stale.spare_decisions.0.lock().unwrap().len(), junk.len());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn plane_completion_waits_for_a_row_and_does_not_filter_it_twice() {
         for deblocking in [Deblocking::Disabled, Deblocking::Enabled] {
             let settings = crate::Settings {
