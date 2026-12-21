@@ -161,10 +161,25 @@ pub(super) fn decide(
                 neighbours.tiles(plane, mx, my, c + 1, base, source)?;
             }
             let context = neighbours.context(!slice.idr);
+            let Workspace {
+                slots,
+                motions,
+                prediction,
+                scratch,
+                contexts,
+            } = workspace;
+            if mx == 0 {
+                *contexts = None;
+            }
+            let row_contexts = match contexts {
+                Some(contexts) => contexts,
+                None => contexts.insert(cabac::Contexts::new(slice.qp, usize::from(!slice.idr))?),
+            };
             let decision = Decision {
                 source: &source,
                 csources: &csources,
                 context,
+                contexts: row_contexts,
                 qp: slice.qp,
                 pending_skip: 0,
             };
@@ -177,12 +192,6 @@ pub(super) fn decide(
                     .map_or(0, |i| i.len as u8)
             };
             let previous = motion::row_previous(previous, mx == 0, mx + 1 == width);
-            let Workspace {
-                slots,
-                motions,
-                prediction,
-                scratch,
-            } = workspace;
             if slots.is_none() {
                 *slots = Some(Slots::new(&e.spare_decisions)?);
             }
@@ -216,6 +225,17 @@ pub(super) fn decide(
                     (mx, my),
                 )?;
                 decision.refine_levels(candidate, prediction, scratch)?;
+            }
+            let inter = candidate.inter.as_ref();
+            if !inter.is_some_and(|i| i.skip) {
+                row_contexts.residual().macroblock(
+                    &candidate.luma,
+                    &candidate.chroma,
+                    inter,
+                    context.cabac(),
+                    context,
+                    candidate.state.cabac.patterns(),
+                )?;
             }
             if e.settings.deblocking == Deblocking::Enabled {
                 candidate.nonzero =

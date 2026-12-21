@@ -17,6 +17,7 @@ pub(crate) use frame::Reference;
 
 #[path = "cabac.rs"]
 mod cabac;
+use cabac::Syntax;
 #[path = "frame.rs"]
 mod frame;
 #[path = "inter.rs"]
@@ -42,6 +43,9 @@ type Ranked = [(u64, u8); 4];
 enum Trials {
     Cheap,
     Shortlist,
+    /// The last resort when no shortlisted pair is admitted: every mode,
+    /// ranked by CAVLC rate so that the choice fits the macroblock limit of
+    /// clause A.3.1 in the CAVLC picture that a CABAC overflow falls back to.
     Every,
 }
 
@@ -139,6 +143,7 @@ struct Neighbour {
     counts: [[u8; 16]; 3],
     modes: Option<[u8; 16]>,
     motion: MotionMb,
+    cabac: cabac::Mb,
 }
 
 #[derive(Clone)]
@@ -304,6 +309,29 @@ fn written_block(mode: Option<(u8, u8)>, block: Block<'_>, nc: i32) -> Result<(u
     Ok((writer.len, total))
 }
 
+/// The coded block pattern of a layer whose CAVLC coefficient counts are
+/// `counts`.
+fn counted_patterns(counts: &[[u8; 16]; 3], chroma: &Chroma, intra16: bool) -> (u8, u8) {
+    let [luma, cb, cr] = counts;
+    let mut y = 0;
+    for (p, &count) in luma.iter().enumerate() {
+        if count != 0 {
+            y |= 1 << (p / 8 * 2 + p % 4 / 2);
+        }
+    }
+    if intra16 && y != 0 {
+        y = 15;
+    }
+    let c = if cb.iter().chain(cr).any(|&count| count != 0) {
+        2
+    } else if chroma.dc.iter().flatten().any(|&x| x != 0) {
+        1
+    } else {
+        0
+    };
+    (y, c)
+}
+
 fn patterns(luma: &Luma, chroma: &Chroma, intra16: bool) -> (u8, u8) {
     let mut y = 0;
     for (k, levels) in luma.levels.iter().enumerate() {
@@ -350,6 +378,21 @@ struct MbContext<'a> {
     top: Option<&'a Neighbour>,
     left: Option<&'a Neighbour>,
     p_slice: bool,
+}
+
+impl<'a> MbContext<'a> {
+    fn cabac(&self) -> cabac::Neighbours<'a> {
+        cabac::Neighbours {
+            left: self.left.map(|n| &n.cabac),
+            top: self.top.map(|n| &n.cabac),
+        }
+    }
+}
+
+/// `weight` times the rate `rate`, in the units of a sum of absolute
+/// transformed differences.
+fn satd_rate(weight: u64, rate: u32) -> u64 {
+    (weight * u64::from(rate) + u64::from(cabac::BIT / 2)) / u64::from(cabac::BIT)
 }
 
 fn macroblock(
@@ -498,7 +541,7 @@ impl Luma {
         source: &Tile,
         a: IntraAvail,
         qp: u8,
-        (top, left): (Option<&Neighbour>, Option<&Neighbour>),
+        (top, left, contexts): (Option<&Neighbour>, Option<&Neighbour>, &cabac::Contexts),
         trials: Trials,
     ) -> Result<u64> {
         self.mode = None;
@@ -509,22 +552,27 @@ impl Luma {
         let quant = t::Quant::intra(qp)?;
         let lambda = 1u64 << (qp / 3);
         let mut cheap_score = 0;
+        let neighbours = cabac::Neighbours {
+            left: left.map(|n| &n.cabac),
+            top: top.map(|n| &n.cabac),
+        };
+        let mut coded = cabac::Mb::new_intra();
         for k in 0..16 {
             let (x, y) = xy(k);
             let p = y / 4 * 4 + x / 4;
             let a = availability(k, a);
             let predicted = predicted_mode(&self.modes, top, left, p);
             let mut ranked = [UNRANKED; 9];
-            let neighbours = self.tile.neighbours4(x, y, a)?;
+            let samples = self.tile.neighbours4(x, y, a)?;
             for (slot, mode) in ranked.iter_mut().zip(0..9) {
                 if !legal(mode, 4, a) {
                     continue;
                 }
-                self.tile.put4(x, y, &neighbours.predict(mode))?;
-                let mut bits = Rate::default();
-                mode_bits(&mut bits, mode, predicted)?;
+                self.tile.put4(x, y, &samples.predict(mode))?;
+                let mut rate = contexts.estimate();
+                rate.intra4_mode(mode, predicted);
                 *slot = (
-                    self.tile.satd(source, x, y, 4)? + (1u64 << (qp / 6)) * bits.0 as u64,
+                    self.tile.satd(source, x, y, 4)? + satd_rate(1 << (qp / 6), rate.rate),
                     mode,
                 );
             }
@@ -535,7 +583,7 @@ impl Luma {
                     .filter(|r| **r != UNRANKED)
                     .ok_or(Error::Internal)?;
                 cheap_score += score;
-                self.tile.put4(x, y, &neighbours.predict(mode))?;
+                self.tile.put4(x, y, &samples.predict(mode))?;
                 let levels = self.tile.code(source, x, y, quant)?;
                 let block = Block::Raster {
                     levels: &levels,
@@ -552,6 +600,7 @@ impl Luma {
                 *self.modes.get_mut(p).ok_or(Error::Internal)? = mode;
                 *self.levels.get_mut(k).ok_or(Error::Internal)? = levels;
                 *counts.get_mut(p).ok_or(Error::Internal)? = count;
+                coded.set_coded(p, count != 0);
                 continue;
             }
             let mut best = None;
@@ -561,7 +610,7 @@ impl Luma {
                     break;
                 }
                 let result = (|| {
-                    self.tile.put4(x, y, &neighbours.predict(mode))?;
+                    self.tile.put4(x, y, &samples.predict(mode))?;
                     let levels = self.tile.code(source, x, y, quant)?;
                     let block = Block::Raster {
                         levels: &levels,
@@ -578,7 +627,17 @@ impl Luma {
                         written_block(Some((mode, predicted)), block, context)
                     );
                     let (bits, count) = rated?;
-                    let score = self.tile.error(source, x, y, 4)? + lambda * bits as u64;
+                    let rate = if trials == Trials::Every {
+                        bits as u64 * u64::from(cabac::BIT)
+                    } else {
+                        let mut rate = contexts.estimate();
+                        rate.intra4_mode(mode, predicted);
+                        let inc = rate.block_increment(neighbours, &coded, p, 4, 0);
+                        rate.residual(cabac::Category::Luma, &t::scan(&levels)?, inc);
+                        u64::from(rate.rate)
+                    };
+                    let score =
+                        u64::from(cabac::BIT) * self.tile.error(source, x, y, 4)? + lambda * rate;
                     let mut block = [0; 16];
                     for (j, row) in block.chunks_exact_mut(4).enumerate() {
                         let at = Tile::at(x, y + j);
@@ -611,6 +670,7 @@ impl Luma {
             *self.modes.get_mut(p).ok_or(Error::Internal)? = mode;
             *self.levels.get_mut(k).ok_or(Error::Internal)? = levels;
             *counts.get_mut(p).ok_or(Error::Internal)? = count;
+            coded.set_coded(p, count != 0);
         }
         Ok(cheap_score)
     }
@@ -726,7 +786,8 @@ fn intra4(
     trials: Trials,
 ) -> Result<(u64, Luma)> {
     let mut out = Luma::empty();
-    let score = out.intra4(base, source, a, qp, (top, left), trials)?;
+    let contexts = cabac::Contexts::new(qp, usize::from(top.is_some() || left.is_some()))?;
+    let score = out.intra4(base, source, a, qp, (top, left, &contexts), trials)?;
     Ok((score, out))
 }
 
@@ -853,6 +914,7 @@ impl FramePlane {
 #[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct CandidateKey {
     cost: u64,
+    rate: u32,
     bits: usize,
     not_skip: bool,
     partitions: usize,
@@ -1023,6 +1085,7 @@ struct Workspace {
     motions: inter::Motions,
     prediction: levels::Prediction,
     scratch: Tile,
+    contexts: Option<cabac::Contexts>,
 }
 
 impl Default for Workspace {
@@ -1032,26 +1095,66 @@ impl Default for Workspace {
             motions: inter::Motions::new(),
             prediction: levels::Prediction::empty(),
             scratch: Tile::empty(),
+            contexts: None,
         }
     }
 }
 
+#[derive(Clone, Copy)]
 struct Decision<'a> {
     source: &'a Tile,
     csources: &'a [Tile; 2],
     context: MbContext<'a>,
+    contexts: &'a cabac::Contexts,
     qp: u8,
     pending_skip: u32,
 }
 
 impl Decision<'_> {
-    fn cost(&self, distortion: u64, bits: usize) -> Result<u64> {
+    /// The rate-distortion cost of `distortion` and `rate` in 1/256 bit.
+    fn cost(&self, distortion: u64, rate: u32) -> Result<u64> {
         let weight = if self.context.p_slice {
             t::rate_weight(self.qp)?
         } else {
             512 * (1u64 << (self.qp / 3))
         };
-        Ok(512 * distortion + weight * bits as u64)
+        Ok(512 * u64::from(cabac::BIT) * distortion + weight * u64::from(rate))
+    }
+
+    /// Codes the bins of a macroblock with coded block pattern `patterns`
+    /// into `bins`, and returns what later macroblocks read from it.
+    fn walk(
+        &self,
+        bins: &mut impl Syntax,
+        luma: &Luma,
+        chroma: &Chroma,
+        inter: Option<&inter::Inter>,
+        patterns: (u8, u8),
+    ) -> Result<cabac::Mb> {
+        let n = self.context.cabac();
+        let skip = inter.is_some_and(|i| i.skip);
+        if self.context.p_slice {
+            bins.skip(n, skip);
+        }
+        if skip {
+            return Ok(cabac::Mb::skipped());
+        }
+        bins.macroblock(luma, chroma, inter, n, self.context, patterns)
+    }
+
+    /// The CABAC rate of a macroblock from this decision's context states,
+    /// read without adapting them so that the rates of its blocks add up, and
+    /// what later macroblocks read from it.
+    fn rate(
+        &self,
+        luma: &Luma,
+        chroma: &Chroma,
+        inter: Option<&inter::Inter>,
+        patterns: (u8, u8),
+    ) -> Result<(u32, cabac::Mb)> {
+        let mut estimate = self.contexts.estimate();
+        let mb = self.walk(&mut estimate, luma, chroma, inter, patterns)?;
+        Ok((estimate.rate, mb))
     }
 
     #[cfg(test)]
@@ -1119,7 +1222,15 @@ impl Decision<'_> {
                 assert_eq!(counter.bits, writer.len);
             }
         }
-        let state = state?;
+        let mut state = state?;
+        let intra16 = inter.is_none() && candidate.luma.mode.is_some();
+        let (rate, mb) = self.rate(
+            &candidate.luma,
+            &candidate.chroma,
+            inter,
+            counted_patterns(&state.counts, &candidate.chroma, intra16),
+        )?;
+        state.cabac = mb;
         let mut distortion = candidate.luma.tile.error(self.source, 0, 0, 16)?;
         for (tile, source) in candidate.chroma.tiles.iter().zip(self.csources) {
             distortion += tile.error(source, 0, 0, 8)?;
@@ -1137,7 +1248,8 @@ impl Decision<'_> {
             (if choice == 4 { 16 } else { 1 }, 5, [0; 4])
         };
         candidate.key = CandidateKey {
-            cost: self.cost(distortion, counter.bits)?,
+            cost: self.cost(distortion, rate)?,
+            rate,
             bits: counter.bits,
             not_skip: !skip,
             partitions: count,
@@ -1173,9 +1285,9 @@ impl Decision<'_> {
                 *luma = (tile.satd(self.source, 0, 0, 16)?, mode);
             }
             if legal(mode, 8, a) {
-                let mut bits = Rate::default();
-                bits.ue(u32::from(mode))?;
-                let mut score = (1u64 << (self.qp / 6)) * bits.0 as u64;
+                let mut rate = self.contexts.estimate();
+                rate.chroma_mode(mode, self.context.cabac());
+                let mut score = satd_rate(1 << (self.qp / 6), rate.rate);
                 for (tile, source) in scratch.chroma.tiles.iter_mut().zip(self.csources) {
                     tile.prediction(0, 0, 8, a, mode)?;
                     score += tile.satd(source, 0, 0, 8)?;
@@ -1219,7 +1331,7 @@ impl Decision<'_> {
                 self.source,
                 a,
                 self.qp,
-                (self.context.top, self.context.left),
+                (self.context.top, self.context.left, self.contexts),
                 Trials::Cheap,
             )?)
         } else {
@@ -1253,11 +1365,10 @@ impl Decision<'_> {
         }
         let exhaustive = scope == IntraScope::Exhaustive;
         if !exhaustive && self.context.p_slice && slots.best().is_some() {
-            let mut floor = Rate::default();
-            floor.ue(self.pending_skip)?;
-            floor.ue(P_INTRA_TYPE_BASE)?;
-            floor.ue(0)?;
-            let cost = self.cost(0, floor.0)?;
+            let mut floor = self.contexts.estimate();
+            floor.skip(self.context.cabac(), false);
+            floor.intra_floor();
+            let cost = self.cost(0, floor.rate)?;
             if slots
                 .best()
                 .is_some_and(|candidate| candidate.key.cost < cost)
@@ -1341,7 +1452,7 @@ impl Decision<'_> {
                     self.source,
                     a,
                     self.qp,
-                    (self.context.top, self.context.left),
+                    (self.context.top, self.context.left, self.contexts),
                     if shortlist {
                         Trials::Shortlist
                     } else {
@@ -1522,8 +1633,8 @@ impl PictureSyntax {
                 &candidate.chroma,
                 inter,
                 neighbours,
-                !idr,
                 context,
+                candidate.state.cabac.patterns(),
             )?;
             if self.engine.bits_since(start) > cabac::MAX_MACROBLOCK_BITS {
                 self.overflow = true;
@@ -1966,6 +2077,7 @@ mod tests {
                         left: None,
                         p_slice,
                     },
+                    contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                     qp,
                     pending_skip: 0,
                 };
@@ -1978,13 +2090,15 @@ mod tests {
                 for bits in [1, 9, 53, 3233] {
                     let floor = decision.cost(0, bits).unwrap();
                     assert_eq!(floor, weight * bits as u64);
-                    assert_eq!(decision.cost(1, bits).unwrap(), floor + 512);
+                    let unit = 512 * u64::from(cabac::BIT);
+                    assert_eq!(decision.cost(1, bits).unwrap(), floor + unit);
                     assert_eq!(
                         decision.cost(384 * 255 * 255, bits).unwrap(),
-                        floor + 512 * 384 * 255 * 255
+                        floor + unit * 384 * 255 * 255
                     );
                     if p_slice && qp <= 45 {
                         let higher = Decision {
+                            contexts: &cabac::Contexts::new(qp + 6, 1).unwrap(),
                             qp: qp + 6,
                             ..decision
                         };
@@ -2025,10 +2139,11 @@ mod tests {
                     }
                     let mut tile = replay.clone();
                     tile.prediction(x, y, 4, available, mode).unwrap();
-                    let mut bits = Bits::new(usize::MAX);
-                    mode_bits(&mut bits, mode, predicted).unwrap();
+                    let contexts = cabac::Contexts::new(28, 0).unwrap();
+                    let mut rate = contexts.estimate();
+                    rate.intra4_mode(mode, predicted);
                     let key = (
-                        tile.satd(&source, x, y, 4).unwrap() + 16 * bits.len as u64,
+                        tile.satd(&source, x, y, 4).unwrap() + satd_rate(16, rate.rate),
                         mode,
                     );
                     if best.is_none_or(|old| key < old) {
@@ -2054,6 +2169,7 @@ mod tests {
                     left: None,
                     p_slice: true,
                 },
+                contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
                 pending_skip: 0,
             };
@@ -2096,6 +2212,7 @@ mod tests {
                     left: None,
                     p_slice: true,
                 },
+                contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
                 pending_skip: 0,
             };
@@ -2130,6 +2247,7 @@ mod tests {
                     left: None,
                     p_slice: true,
                 },
+                contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                 qp,
                 pending_skip: 0,
             };
@@ -2187,6 +2305,7 @@ mod tests {
                 left: None,
                 p_slice: true,
             },
+            contexts: &cabac::Contexts::new(10, 1).unwrap(),
             qp: 10,
             pending_skip: 0,
         };
@@ -2260,11 +2379,13 @@ mod tests {
             counts: [[7; 16]; 3],
             modes: Some([0; 16]),
             motion: inter,
+            cabac: Default::default(),
         };
         let left = Neighbour {
             counts: [[11; 16]; 3],
             modes: Some([1; 16]),
             motion: intra,
+            cabac: Default::default(),
         };
         assert_eq!(predicted_mode(&[1; 16], Some(&top), Some(&left), 0), 2);
         assert_eq!(predicted_mode(&[1; 16], Some(&top), Some(&left), 1), 2);
