@@ -17,7 +17,7 @@ pub(crate) use frame::Reference;
 
 #[path = "cabac.rs"]
 mod cabac;
-use cabac::Syntax;
+use cabac::{Bins, Syntax};
 #[path = "frame.rs"]
 mod frame;
 #[path = "inter.rs"]
@@ -310,10 +310,15 @@ fn written_block(mode: Option<(u8, u8)>, block: Block<'_>, nc: i32) -> Result<(u
 }
 
 fn patterns(luma: &Luma, chroma: &Chroma, intra16: bool) -> (u8, u8) {
+    let any = |levels: &[i32; 16], skip: usize| {
+        levels.iter().skip(skip).fold(0, |any, &level| any | level) != 0
+    };
     let mut y = 0;
-    for (k, levels) in luma.levels.iter().enumerate() {
-        if levels.iter().skip(usize::from(intra16)).any(|&x| x != 0) {
-            y |= 1 << (k / 4);
+    for (group, blocks) in luma.levels.chunks_exact(4).enumerate() {
+        if blocks.iter().fold(false, |coded, levels| {
+            coded | any(levels, usize::from(intra16))
+        }) {
+            y |= 1 << group;
         }
     }
     if intra16 && y != 0 {
@@ -321,12 +326,18 @@ fn patterns(luma: &Luma, chroma: &Chroma, intra16: bool) -> (u8, u8) {
     }
     let c = if chroma
         .levels
+        .as_flattened()
         .iter()
-        .flatten()
-        .any(|l| l.iter().skip(1).any(|&x| x != 0))
+        .fold(false, |coded, levels| coded | any(levels, 1))
     {
         2
-    } else if chroma.dc.iter().flatten().any(|&x| x != 0) {
+    } else if chroma
+        .dc
+        .as_flattened()
+        .iter()
+        .fold(0, |any, &level| any | level)
+        != 0
+    {
         1
     } else {
         0

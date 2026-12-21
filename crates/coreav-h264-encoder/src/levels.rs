@@ -445,7 +445,7 @@ struct Refinement {
     /// one.
     totals: [u8; 27],
     active: u32,
-    /// The [`layer_bound`] of the candidate and the sum of the
+    /// The [`layer_bound`] of the candidate, and at least the sum of the
     /// [`level_bound`] of its levels.
     bound: usize,
     levels: usize,
@@ -819,23 +819,24 @@ impl Decision<'_> {
             };
             *rate = self.block_rate(candidate, position)?;
         }
-        let mut totals = [0; 27];
-        let mut active = 0;
-        let mut levels = 0;
-        for (index, total) in totals.iter_mut().enumerate().skip(usize::from(!intra16)) {
-            let block = block(&candidate.luma, &candidate.chroma, intra16, index)?;
-            *total = super::total(block);
-            active |= u32::from(*total != 0) << index;
-            levels += coded(block)
-                .iter()
-                .map(|level| level_bound(level.unsigned_abs()))
-                .sum::<usize>();
+        let residuals = Residuals::new(&candidate.luma, &candidate.chroma, intra16)?;
+        let header = layer_bound(candidate.inter.as_ref())?;
+        let blocks = residuals.active.count_ones() as usize * BLOCK_BOUND;
+        let mut levels = residuals.bound - blocks;
+        if header + residuals.bound > cabac::MAX_MACROBLOCK_BITS {
+            levels = 0;
+            for index in usize::from(!intra16)..27 {
+                levels += coded(block(&candidate.luma, &candidate.chroma, intra16, index)?)
+                    .iter()
+                    .map(|level| level_bound(level.unsigned_abs()))
+                    .sum::<usize>();
+            }
         }
         let mut refinement = Refinement {
             rates,
-            totals,
-            active,
-            bound: layer_bound(candidate.inter.as_ref())?,
+            totals: residuals.totals,
+            active: residuals.active,
+            bound: header,
             levels,
             errors: [
                 self.plane_error(candidate, 0)?,

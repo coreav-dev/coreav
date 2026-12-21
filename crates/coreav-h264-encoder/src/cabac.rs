@@ -52,7 +52,7 @@ impl Category {
 
 /// A sink for the bins of clause 9.3.4: the arithmetic encoder, a rate
 /// estimate or a context tracker.
-pub(super) trait Bins {
+pub(super) trait Bins: Sized {
     /// A bin coded with the context variable `context`.
     fn decision(&mut self, context: usize, bin: bool);
 
@@ -92,6 +92,60 @@ pub(super) trait Bins {
         }
     }
 
+    /// The significance map and levels of a coded block, after its
+    /// coded_block_flag.
+    fn coefficients(&mut self, category: Category, levels: &[i32]) {
+        let cat = category.index();
+        let offset = |table: &[u16; 14]| usize::from(*table.get(cat).unwrap_or(&0));
+        let Some(last) = levels.iter().rposition(|&l| l != 0) else {
+            return;
+        };
+        let significant = SIGNIFICANT + offset(&tables::BLOCK_CAT_OFFSET_SIGNIFICANT_COEFF_FLAG);
+        let final_ = LAST + offset(&tables::BLOCK_CAT_OFFSET_LAST_SIGNIFICANT_COEFF_FLAG);
+        if category == Category::ChromaDc {
+            for (i, &level) in levels.iter().enumerate().take(levels.len() - 1) {
+                let inc = i.min(2);
+                self.decision(significant + inc, level != 0);
+                if level != 0 {
+                    self.decision(final_ + inc, i == last);
+                    if i == last {
+                        break;
+                    }
+                }
+            }
+        } else {
+            self.significance(significant, final_, levels, last);
+        }
+        let base = LEVEL + level_offset(cat);
+        let limit = level_limit(cat);
+        let (mut ones, mut greater) = (0usize, 0usize);
+        for &level in levels.iter().take(last + 1).rev().filter(|&&l| l != 0) {
+            let value = level.unsigned_abs() - 1;
+            let first = if greater != 0 { 0 } else { (1 + ones).min(4) };
+            self.decision(base + first, value > 0);
+            if value > 0 {
+                let context = base + 5 + greater.min(limit);
+                let prefix = value.min(14);
+                self.repeat(context, true, prefix - 1);
+                if prefix < 14 {
+                    self.decision(context, false);
+                } else {
+                    self.exp_golomb(value - 14, 0);
+                }
+                greater += 1;
+            } else {
+                ones += 1;
+            }
+            self.bypass(level < 0);
+        }
+    }
+
+    /// mvd_l0 `value` with the context variables from `base` and ctxIdxInc
+    /// `inc` for its first bin.
+    fn mvd(&mut self, base: usize, value: i32, inc: usize) {
+        mvd_bins(self, base, value, inc);
+    }
+
     /// The k-th order Exp-Golomb suffix of clause 9.3.2.3, in bypass bins.
     fn exp_golomb(&mut self, mut value: u32, mut k: u32) {
         while k < 31 && value >= 1 << k {
@@ -105,6 +159,29 @@ pub(super) trait Bins {
             self.bypass(value >> k & 1 == 1);
         }
     }
+}
+
+/// The bins of mvd_l0 `value` with the context variables from `base` and
+/// ctxIdxInc `inc` for its first bin (clause 9.3.2.3).
+fn mvd_bins(bins: &mut impl Bins, base: usize, value: i32, inc: usize) {
+    let abs = value.unsigned_abs();
+    bins.decision(base + inc, abs > 0);
+    if abs == 0 {
+        return;
+    }
+    let prefix = abs.min(9);
+    for bin in 1..prefix.min(4) {
+        bins.decision(base + 2 + bin as usize, true);
+    }
+    if prefix > 4 {
+        bins.repeat(base + 6, true, prefix - 4);
+    }
+    if prefix < 9 {
+        bins.decision(base + 3 + (prefix as usize - 1).min(3), false);
+    } else {
+        bins.exp_golomb(abs - 9, 3);
+    }
+    bins.bypass(value < 0);
 }
 
 /// The state transition of a context variable after coding `bin` (clause
@@ -146,6 +223,40 @@ pub(super) struct Contexts {
     /// coefficient adds to that rate when it is not the last and when it is.
     zeros: [u32; FLAGS + 1],
     flags: [[u32; 2]; FLAGS],
+    /// The rate of a coeff_abs_level_minus1 of each value up to 13, and of
+    /// the prefix of larger values, with its sign, for each category and each
+    /// state of [`LevelState`].
+    levels: [[[u32; 15]; LevelState::COUNT]; 5],
+}
+
+/// The contexts that the next coeff_abs_level_minus1 of a block takes
+/// (clause 9.3.3.1.3): with no level above 1 yet, the number of levels of 1
+/// up to 3 coded, and otherwise the number of levels above 1 up to the
+/// limit of the category.
+#[derive(Clone, Copy)]
+struct LevelState(usize);
+
+impl LevelState {
+    const COUNT: usize = 8;
+    const FIRST: Self = Self(0);
+
+    /// The ctxIdxInc of the first bin and of the others.
+    fn increments(self, limit: usize) -> (usize, usize) {
+        if self.0 < 4 {
+            (1 + self.0, 0)
+        } else {
+            (0, (self.0 - 3).min(limit))
+        }
+    }
+
+    fn next(self, value: u32, limit: usize) -> Self {
+        match self.0 {
+            0..4 if value == 0 => Self((self.0 + 1).min(3)),
+            0..4 => Self(4),
+            _ if value == 0 => self,
+            _ => Self((self.0 + 1).min(3 + limit)),
+        }
+    }
 }
 
 impl Contexts {
@@ -159,6 +270,7 @@ impl Contexts {
             mvd: [[[0; 10]; 3]; 2],
             zeros: [0; FLAGS + 1],
             flags: [[0; 2]; FLAGS],
+            levels: [[[0; 15]; LevelState::COUNT]; 5],
         };
         contexts.significance();
         let mut mvd = contexts.mvd;
@@ -166,7 +278,7 @@ impl Contexts {
             for (inc, row) in rows.iter_mut().enumerate() {
                 for (value, rate) in (0..).zip(row.iter_mut()) {
                     let mut estimate = contexts.estimate();
-                    estimate.mvd(base, value, inc);
+                    mvd_bins(&mut estimate, base, value, inc);
                     *rate = estimate.rate;
                 }
             }
@@ -199,6 +311,27 @@ impl Contexts {
         }
         if let Some(last) = self.zeros.last_mut() {
             *last = sum;
+        }
+        for (cat, states) in self.levels.iter_mut().enumerate() {
+            let base = LEVEL + level_offset(cat);
+            let limit = level_limit(cat);
+            for (state, values) in states.iter_mut().enumerate() {
+                let (first, rest) = LevelState(state).increments(limit);
+                let pair = |context: usize| self.rates.get(context).copied().unwrap_or([0, 0]);
+                let [zero, one] = pair(base + first).map(u32::from);
+                let [stop, more] = pair(base + 5 + rest).map(u32::from);
+                let mut prefix = one + BIT;
+                for (value, rate) in values.iter_mut().enumerate() {
+                    *rate = match value {
+                        0 => zero + BIT,
+                        14 => prefix,
+                        _ => prefix + stop,
+                    };
+                    if value != 0 {
+                        prefix += more;
+                    }
+                }
+            }
         }
     }
 
@@ -340,33 +473,79 @@ impl Bins for Estimate<'_> {
         self.rate += count * self.cost(context, bin);
     }
 
-    fn significance(&mut self, significant: usize, last: usize, levels: &[i32], end: usize) {
-        debug_assert_eq!(last, significant + FLAGS);
-        let contexts = self.contexts;
-        let first = significant.wrapping_sub(SIGNIFICANT);
-        let (Some(&from), Some(&to), Some(flags)) = (
-            contexts.zeros.get(first),
-            contexts.zeros.get(first + end),
-            contexts.flags.get(first..first + end),
-        ) else {
-            return;
-        };
-        let mut rate = to.wrapping_sub(from);
-        for (&level, &[more, _]) in levels.iter().zip(flags) {
-            if level != 0 {
-                rate = rate.wrapping_add(more);
-            }
-        }
-        if end + 1 < levels.len()
-            && let Some(&[_, stop]) = contexts.flags.get(first + end)
-        {
-            rate = rate.wrapping_add(stop);
-        }
-        self.rate += rate;
-    }
-
     fn exp_golomb(&mut self, value: u32, k: u32) {
         self.rate += golomb_bins(value, k) * BIT;
+    }
+
+    fn mvd(&mut self, base: usize, value: i32, inc: usize) {
+        let component = usize::from(base != MVD[0]);
+        self.rate += self.contexts.mvd_rate(component, inc, value);
+    }
+
+    fn coefficients(&mut self, category: Category, levels: &[i32]) {
+        let mask = levels
+            .iter()
+            .enumerate()
+            .fold(0u32, |mask, (i, &level)| mask | u32::from(level != 0) << i);
+        if mask == 0 {
+            return;
+        }
+        let last = (31 - mask.leading_zeros()) as usize;
+        let cat = category.index();
+        let contexts = self.contexts;
+        let first = usize::from(
+            *tables::BLOCK_CAT_OFFSET_SIGNIFICANT_COEFF_FLAG
+                .get(cat)
+                .unwrap_or(&0),
+        );
+        if category == Category::ChromaDc {
+            for i in 0..levels.len() - 1 {
+                let inc = first + i.min(2);
+                let significant = mask >> i & 1 == 1;
+                self.decision(SIGNIFICANT + inc, significant);
+                if significant {
+                    self.decision(LAST + inc, i == last);
+                    if i == last {
+                        break;
+                    }
+                }
+            }
+        } else {
+            let (Some(&from), Some(&to)) =
+                (contexts.zeros.get(first), contexts.zeros.get(first + last))
+            else {
+                return;
+            };
+            let mut rate = to.wrapping_sub(from);
+            let mut below = mask & !(1 << last);
+            while below != 0 {
+                let i = below.trailing_zeros() as usize;
+                below &= below - 1;
+                rate = rate.wrapping_add(contexts.flags.get(first + i).map_or(0, |f| f[0]));
+            }
+            if last + 1 < levels.len() {
+                rate = rate.wrapping_add(contexts.flags.get(first + last).map_or(0, |f| f[1]));
+            }
+            self.rate += rate;
+        }
+        let Some(table) = contexts.levels.get(cat) else {
+            return;
+        };
+        let limit = level_limit(cat);
+        let mut state = LevelState::FIRST;
+        let mut rest = mask;
+        while rest != 0 {
+            let i = (31 - rest.leading_zeros()) as usize;
+            rest &= !(1 << i);
+            let value = levels.get(i).map_or(1, |level| level.unsigned_abs()) - 1;
+            let rates = table.get(state.0).unwrap_or(&[0; 15]);
+            self.rate += if value < 14 {
+                rates.get(value as usize).copied().unwrap_or(0)
+            } else {
+                rates.last().copied().unwrap_or(0) + golomb_bins(value - 14, 0) * BIT
+            };
+            state = state.next(value, limit);
+        }
     }
 }
 
@@ -835,27 +1014,6 @@ pub(super) trait Syntax: Bins {
         Ok(())
     }
 
-    fn mvd(&mut self, base: usize, value: i32, inc: usize) {
-        let abs = value.unsigned_abs();
-        self.decision(base + inc, abs > 0);
-        if abs == 0 {
-            return;
-        }
-        let prefix = abs.min(9);
-        for bin in 1..prefix.min(4) {
-            self.decision(base + 2 + bin as usize, true);
-        }
-        if prefix > 4 {
-            self.repeat(base + 6, true, prefix - 4);
-        }
-        if prefix < 9 {
-            self.decision(base + 3 + (prefix as usize - 1).min(3), false);
-        } else {
-            self.exp_golomb(abs - 9, 3);
-        }
-        self.bypass(value < 0);
-    }
-
     fn pattern(&mut self, cbpy: u8, cbpc: u8, n: Neighbours<'_>) {
         let neighbour =
             |m: Option<&Mb>, b8: usize| usize::from(m.is_some_and(|m| m.cbp >> b8 & 1 == 0));
@@ -927,53 +1085,25 @@ pub(super) trait Syntax: Bins {
         }
         coded
     }
+}
 
-    /// The significance map and levels of a coded block, after its
-    /// coded_block_flag.
-    fn coefficients(&mut self, category: Category, levels: &[i32]) {
-        let cat = category.index();
-        let offset = |table: &[u16; 14]| usize::from(*table.get(cat).unwrap_or(&0));
-        let Some(last) = levels.iter().rposition(|&l| l != 0) else {
-            return;
-        };
-        let significant = SIGNIFICANT + offset(&tables::BLOCK_CAT_OFFSET_SIGNIFICANT_COEFF_FLAG);
-        let final_ = LAST + offset(&tables::BLOCK_CAT_OFFSET_LAST_SIGNIFICANT_COEFF_FLAG);
-        if category == Category::ChromaDc {
-            for (i, &level) in levels.iter().enumerate().take(levels.len() - 1) {
-                let inc = i.min(2);
-                self.decision(significant + inc, level != 0);
-                if level != 0 {
-                    self.decision(final_ + inc, i == last);
-                    if i == last {
-                        break;
-                    }
-                }
-            }
-        } else {
-            self.significance(significant, final_, levels, last);
-        }
-        let base = LEVEL + offset(&tables::BLOCK_CAT_OFFSET_COEFF_ABS_LEVEL_MINUS1);
-        let limit = if category == Category::ChromaDc { 3 } else { 4 };
-        let (mut ones, mut greater) = (0usize, 0usize);
-        for &level in levels.iter().take(last + 1).rev().filter(|&&l| l != 0) {
-            let value = level.unsigned_abs() - 1;
-            let first = if greater != 0 { 0 } else { (1 + ones).min(4) };
-            self.decision(base + first, value > 0);
-            if value > 0 {
-                let context = base + 5 + greater.min(limit);
-                let prefix = value.min(14);
-                self.repeat(context, true, prefix - 1);
-                if prefix < 14 {
-                    self.decision(context, false);
-                } else {
-                    self.exp_golomb(value - 14, 0);
-                }
-                greater += 1;
-            } else {
-                ones += 1;
-            }
-            self.bypass(level < 0);
-        }
+/// ctxBlockCatOffset of coeff_abs_level_minus1 of category `cat` (table
+/// 9-40).
+fn level_offset(cat: usize) -> usize {
+    usize::from(
+        *tables::BLOCK_CAT_OFFSET_COEFF_ABS_LEVEL_MINUS1
+            .get(cat)
+            .unwrap_or(&0),
+    )
+}
+
+/// The largest ctxIdxInc of the bins after the first of coeff_abs_level_minus1
+/// of category `cat`, less 5 (clause 9.3.3.1.3).
+fn level_limit(cat: usize) -> usize {
+    if cat == Category::ChromaDc.index() {
+        3
+    } else {
+        4
     }
 }
 
