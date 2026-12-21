@@ -831,7 +831,7 @@ impl FramePlane {
         component: usize,
         rows: std::ops::Range<usize>,
         mb_width: usize,
-        candidates: &[OnceLock<Candidate>],
+        candidates: &[OnceLock<Slot>],
     ) -> Result<()> {
         deblock::rows(
             &mut self.data,
@@ -895,17 +895,77 @@ impl Candidate {
     }
 }
 
+#[derive(Clone)]
+struct Slot(Box<[Candidate; 1]>);
+
+impl Slot {
+    fn new() -> Result<Self> {
+        let count = 1;
+        #[cfg(test)]
+        let count = if crate::tests::SLOT_RESERVE_REFUSED.get() {
+            usize::MAX
+        } else {
+            count
+        };
+        let mut slot = Vec::new();
+        slot.try_reserve_exact(count)
+            .map_err(|_| Error::Allocation)?;
+        slot.push(Candidate::empty());
+        slot.into_boxed_slice()
+            .try_into()
+            .map(Self)
+            .map_err(|_| Error::Internal)
+    }
+}
+
+impl std::ops::Deref for Slot {
+    type Target = Candidate;
+
+    fn deref(&self) -> &Candidate {
+        let [candidate] = &*self.0;
+        candidate
+    }
+}
+
+impl std::ops::DerefMut for Slot {
+    fn deref_mut(&mut self) -> &mut Candidate {
+        let [candidate] = &mut *self.0;
+        candidate
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Spares(Mutex<Vec<Slot>>);
+
+impl Spares {
+    fn take(&self) -> Result<Slot> {
+        let spare = self.0.lock().map_err(|_| Error::Internal)?.pop();
+        match spare {
+            Some(spare) => Ok(spare),
+            None => Slot::new(),
+        }
+    }
+
+    fn recycle(&self, candidates: Vec<OnceLock<Slot>>) -> Result<()> {
+        let mut spares = self.0.lock().map_err(|_| Error::Internal)?;
+        if spares.try_reserve(candidates.len()).is_ok() {
+            spares.extend(candidates.into_iter().filter_map(OnceLock::into_inner));
+        }
+        Ok(())
+    }
+}
+
 struct Slots {
-    slots: [Candidate; 2],
+    slots: [Slot; 2],
     best: Option<bool>,
 }
 
 impl Slots {
-    fn new() -> Self {
-        Self {
-            slots: [Candidate::empty(), Candidate::empty()],
+    fn new(spares: &Spares) -> Result<Self> {
+        Ok(Self {
+            slots: [spares.take()?, spares.take()?],
             best: None,
-        }
+        })
     }
 
     fn clear(&mut self) {
@@ -916,12 +976,23 @@ impl Slots {
         let [first, second] = &self.slots;
         self.best
             .map(|in_second| if in_second { second } else { first })
+            .map(|slot| &**slot)
     }
 
     fn best_mut(&mut self) -> Option<&mut Candidate> {
         let [first, second] = &mut self.slots;
         self.best
             .map(|in_second| if in_second { second } else { first })
+            .map(|slot| &mut **slot)
+    }
+
+    fn publish(&mut self, spare: Slot) -> Option<Slot> {
+        let in_second = self.best.take()?;
+        let [first, second] = &mut self.slots;
+        Some(std::mem::replace(
+            if in_second { second } else { first },
+            spare,
+        ))
     }
 
     fn trial(&mut self) -> &mut Candidate {
@@ -948,7 +1019,7 @@ impl Slots {
 }
 
 struct Workspace {
-    slots: Slots,
+    slots: Option<Slots>,
     motions: inter::Motions,
     prediction: levels::Prediction,
     scratch: Tile,
@@ -957,7 +1028,7 @@ struct Workspace {
 impl Default for Workspace {
     fn default() -> Self {
         Self {
-            slots: Slots::new(),
+            slots: None,
             motions: inter::Motions::new(),
             prediction: levels::Prediction::empty(),
             scratch: Tile::empty(),
@@ -1314,13 +1385,13 @@ impl Decision<'_> {
 
 #[cfg(test)]
 impl Slots {
-    fn seeded(candidate: Option<Candidate>) -> Self {
-        let mut slots = Self::new();
+    fn seeded(candidate: Option<Candidate>) -> Result<Self> {
+        let mut slots = Self::new(&Spares::default())?;
         if let Some(candidate) = candidate {
             *slots.trial() = candidate;
             slots.keep();
         }
-        slots
+        Ok(slots)
     }
 }
 
@@ -1347,7 +1418,7 @@ impl Decision<'_> {
         best: &mut Option<Candidate>,
         refusal: &mut Error,
     ) -> Result<()> {
-        let mut slots = Slots::seeded(best.take());
+        let mut slots = Slots::seeded(best.take())?;
         let result = self.intra(&mut slots, base, cbases, a, scope, refusal);
         *best = slots.best().cloned();
         result
@@ -1390,13 +1461,13 @@ impl PictureSyntax {
     fn row(
         &mut self,
         row: usize,
-        candidates: &[OnceLock<Candidate>],
+        candidates: &[OnceLock<Slot>],
         mb_width: usize,
         slice: syntax::Slice,
         mut planes: Option<&mut [FramePlane; 3]>,
     ) -> Result<()> {
         for address in row * mb_width..(row + 1) * mb_width {
-            let candidate = candidates
+            let candidate: &Candidate = candidates
                 .get(address)
                 .and_then(OnceLock::get)
                 .ok_or(Error::Internal)?;
@@ -1470,7 +1541,7 @@ impl PictureSyntax {
 fn cavlc_slice(
     e: &Encoder,
     slice: syntax::Slice,
-    candidates: &[OnceLock<Candidate>],
+    candidates: &[OnceLock<Slot>],
     mb_width: usize,
 ) -> Result<Vec<u8>> {
     let mut writer = Bits::new(e.limits.access_unit_bytes);
@@ -1513,7 +1584,7 @@ impl PlaneRows<'_> {
         &mut self,
         e: &Encoder,
         slice: syntax::Slice,
-        candidates: &[OnceLock<Candidate>],
+        candidates: &[OnceLock<Slot>],
         component: usize,
     ) -> Result<()> {
         let width = e.coded_width / 16;
@@ -1699,18 +1770,20 @@ pub(crate) fn picture(
             offset += width;
         }
     }
+    let nal = if output.overflow {
+        cavlc_slice(e, slice, &candidates, mb_width)?
+    } else {
+        let (data, bins) = output.engine.finish()?;
+        writer.cabac_nal(
+            if slice.idr { 0x65 } else { 0x61 },
+            &data,
+            bins,
+            mb_width * mb_height,
+        )?
+    };
+    e.spare_decisions.recycle(candidates)?;
     Ok(EncodedPicture {
-        nal: if output.overflow {
-            cavlc_slice(e, slice, &candidates, mb_width)?
-        } else {
-            let (data, bins) = output.engine.finish()?;
-            writer.cabac_nal(
-                if slice.idr { 0x65 } else { 0x61 },
-                &data,
-                bins,
-                mb_width * mb_height,
-            )?
-        },
+        nal,
         cabac: !output.overflow,
         reconstruction,
         planes,
@@ -1726,6 +1799,86 @@ mod tests {
 
     std::thread_local! {
         pub(super) static INTRA_PAIRS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn stale_decision_storage_never_reaches_the_stream_or_reconstruction() {
+        let (width, height) = (64, 48);
+        let frame = |seed: usize, t: usize| -> Vec<u8> {
+            (0..width * height * 3 / 2)
+                .map(|p| {
+                    let (x, y) = (p % width + 3 * t, p / width + t);
+                    if p < width * height && p % width >= 32 && p / width < 16 {
+                        return (((p * 2_654_435_761 + t * 977 + seed) >> 7) % 256) as u8;
+                    }
+                    (60 + (x * 7 + y * 13 + seed) % 97 + (x / 5 + y / 3) % 41) as u8
+                })
+                .collect()
+        };
+        fn picture(raw: &[u8], width: usize, height: usize) -> Picture<'_> {
+            let (y, uv) = raw.split_at(width * height);
+            let (cb, cr) = uv.split_at(width * height / 4);
+            Picture {
+                y: Plane::new(y, width, width, height).unwrap(),
+                cb: Plane::new(cb, width / 2, width / 2, height / 2).unwrap(),
+                cr: Plane::new(cr, width / 2, width / 2, height / 2).unwrap(),
+            }
+        }
+        for deblocking in [Deblocking::Disabled, Deblocking::Enabled] {
+            let settings = crate::Settings {
+                width,
+                height,
+                frame_rate: Default::default(),
+                sample_aspect_ratio: Default::default(),
+                rate_mode: crate::RateMode::FixedQp(26),
+                deblocking,
+                gop: crate::Gop::Fixed { idr_interval: 3 },
+                colour: crate::Colour {
+                    full_range: false,
+                    primaries: 1,
+                    transfer: 1,
+                    matrix: 1,
+                    chroma_location: 0,
+                },
+            };
+            let mut donor = Encoder::with_threads(settings, crate::Limits::default(), 1).unwrap();
+            for t in 0..2 {
+                donor
+                    .encode(picture(&frame(31, 5 * t), width, height))
+                    .unwrap();
+            }
+            let mut junk = std::mem::take(&mut *donor.spare_decisions.0.lock().unwrap());
+            assert_eq!(junk.len(), width / 16 * height / 16);
+            assert!(junk.iter().any(|slot| slot.inter.is_some()));
+            for slot in &mut junk {
+                slot.luma.tile.0.fill(17);
+                slot.luma.levels = [[5; 16]; 16];
+                slot.luma.modes = [8; 16];
+                for tile in &mut slot.chroma.tiles {
+                    tile.0.fill(201);
+                }
+                slot.chroma.levels = [[[-3; 16]; 4]; 2];
+                slot.state.counts = [[16; 16]; 3];
+                slot.edges = [[4; 4]; 2];
+                slot.nonzero = u16::MAX;
+                slot.key.cost = 0;
+            }
+            for threads in [1, 3] {
+                let mut clean =
+                    Encoder::with_threads(settings, crate::Limits::default(), threads).unwrap();
+                let mut stale =
+                    Encoder::with_threads(settings, crate::Limits::default(), threads).unwrap();
+                for t in 0..5 {
+                    let raw = frame(0, t);
+                    *stale.spare_decisions.0.lock().unwrap() = junk.clone();
+                    let expected = clean.encode(picture(&raw, width, height)).unwrap();
+                    let actual = stale.encode(picture(&raw, width, height)).unwrap();
+                    assert_eq!(actual.nals, expected.nals);
+                    assert_eq!(actual.reconstruction, expected.reconstruction);
+                    assert_eq!(stale.spare_decisions.0.lock().unwrap().len(), junk.len());
+                }
+            }
+        }
     }
 
     #[test]

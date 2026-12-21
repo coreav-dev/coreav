@@ -11,9 +11,14 @@ struct Neighbours<'a> {
 }
 
 impl<'a> Neighbours<'a> {
-    fn at(table: &'a [OnceLock<Candidate>], address: usize, width: usize) -> Result<Self> {
+    fn at(table: &'a [OnceLock<Slot>], address: usize, width: usize) -> Result<Self> {
         let (x, y) = (address % width, address / width);
-        let read = |at: usize| table.get(at).and_then(OnceLock::get).ok_or(Error::Internal);
+        let read = |at: usize| -> Result<&'a Candidate> {
+            Ok(table
+                .get(at)
+                .and_then(OnceLock::get)
+                .ok_or(Error::Internal)?)
+        };
         Ok(Self {
             left: if x != 0 {
                 Some(read(address - 1)?)
@@ -113,7 +118,7 @@ impl<'a> Neighbours<'a> {
 }
 
 pub(super) fn context(
-    table: &[OnceLock<Candidate>],
+    table: &[OnceLock<Slot>],
     address: usize,
     width: usize,
     p_slice: bool,
@@ -125,9 +130,9 @@ pub(super) fn decide(
     e: &Encoder,
     input: Picture<'_>,
     slice: syntax::Slice,
-    consume: impl FnMut(usize, &[OnceLock<Candidate>]) -> Result<()>,
-    prepare: impl Fn(&[OnceLock<Candidate>]) -> Result<()> + Sync,
-) -> Result<Vec<OnceLock<Candidate>>> {
+    consume: impl FnMut(usize, &[OnceLock<Slot>]) -> Result<()>,
+    prepare: impl Fn(&[OnceLock<Slot>]) -> Result<()> + Sync,
+) -> Result<Vec<OnceLock<Slot>>> {
     let width = e.coded_width / 16;
     crate::wavefront::fill(
         width,
@@ -178,6 +183,10 @@ pub(super) fn decide(
                 prediction,
                 scratch,
             } = workspace;
+            if slots.is_none() {
+                *slots = Some(Slots::new(&e.spare_decisions)?);
+            }
+            let slots = slots.as_mut().ok_or(Error::Internal)?;
             slots.clear();
             let mut refusal = Error::Coefficient;
             let scope = if slice.idr {
@@ -217,10 +226,13 @@ pub(super) fn decide(
                     neighbours.top.map(Candidate::deblocking_side),
                 );
             }
+            let decided = slots
+                .publish(e.spare_decisions.take()?)
+                .ok_or(Error::Internal)?;
             table
                 .get(address)
                 .ok_or(Error::Internal)?
-                .set(candidate.clone())
+                .set(decided)
                 .map_err(|_| Error::Internal)
         },
         consume,
@@ -287,7 +299,7 @@ mod tests {
 
     #[test]
     fn retained_decisions_fit_the_bounded_picture_workspace() {
-        let slot_bytes = std::mem::size_of::<OnceLock<Candidate>>();
+        let slot_bytes = std::mem::size_of::<OnceLock<Slot>>() + std::mem::size_of::<Candidate>();
         let max_macroblocks = 1920 * 1088 / 256;
         assert!(slot_bytes * max_macroblocks <= 64 * 1024 * 1024);
         println!(
