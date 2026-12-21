@@ -4,7 +4,7 @@ Status: Safe scalar implementation spike and pre-registered acceptance protocol.
 
 The crate is `crates/coreav-h264-encoder`. It is opt-in in the full build only. The default build links no still-patented codec. G1 does not change `coreav ffmpeg`, `coreav ffprobe`, transcode selection, containers, or release packaging. See the [backend design](encoders.md) for those separate contracts.
 
-This document retains the initial scalar design and evaluation protocol. The later [SIMD policy and design](h264-encoder-simd.md) supersedes its implementation-safety and no-intrinsics statements, with scalar-forced builds and byte-identical output. It changes no original G1 acceptance result. [CABAC final coding](h264-encoder-redesign.md#cabac-final-coding) supersedes the Constrained Baseline profile, the single CAVLC picture parameter set and the three NALs of each access unit described below.
+This document retains the initial scalar design and evaluation protocol. The later [SIMD policy and design](h264-encoder-simd.md) supersedes its implementation-safety and no-intrinsics statements, with scalar-forced builds and byte-identical output. It changes no original G1 acceptance result. [CABAC final coding](h264-encoder-redesign.md#cabac-final-coding) supersedes the Constrained Baseline profile, the single CAVLC picture parameter set and the three NALs of each access unit described below, and [B pictures](h264-encoder-redesign.md#b-pictures) supersedes `pic_order_cnt_type = 2` and `max_num_ref_frames = 1` for IDR intervals of three or more.
 
 ## Specification and provenance
 
