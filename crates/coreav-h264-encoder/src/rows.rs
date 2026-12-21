@@ -217,11 +217,12 @@ pub(super) fn decide(
                     neighbours.top.map(Candidate::deblocking_side),
                 );
             }
-            table
-                .get(address)
-                .ok_or(Error::Internal)?
-                .set(candidate.clone())
-                .map_err(|_| Error::Internal)
+            let cell = table.get(address).ok_or(Error::Internal)?;
+            if cell.get().is_some() {
+                return Err(Error::Internal);
+            }
+            cell.get_or_init(|| candidate.clone());
+            Ok(())
         },
         consume,
         prepare,

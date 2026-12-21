@@ -20,14 +20,15 @@ pub(super) struct Inter {
 
 impl Inter {
     fn new(layout: Layout) -> Result<Self> {
-        let (parts, len) = layout.parts()?;
-        Ok(Self {
+        let mut inter = Self {
             layout,
-            parts,
-            len,
+            parts: [Part::default(); 16],
+            len: 0,
             differences: [Mv::default(); 16],
             skip: false,
-        })
+        };
+        inter.len = layout.parts(&mut inter.parts)?;
+        Ok(inter)
     }
 
     fn derive(&mut self, border: Border<'_>) -> Result<()> {
@@ -572,18 +573,24 @@ impl Search<'_> {
     #[cfg(test)]
     fn evaluated(&self, inter: Inter) -> Result<Candidate> {
         let mut candidate = Candidate::empty();
-        self.evaluate(&mut candidate, inter)?;
+        self.evaluate(&mut candidate, &inter)?;
         Ok(candidate)
     }
 
-    fn evaluate(&self, slot: &mut Candidate, mut inter: Inter) -> Result<()> {
+    fn evaluate(&self, slot: &mut Candidate, inter: &Inter) -> Result<()> {
         #[cfg(test)]
         tests::EVALUATIONS.with(|count| count.set(count.get() + 1));
         if !motion::admitted(self.previous, inter.len) {
             return Err(Error::Syntax);
         }
+        let Candidate {
+            luma,
+            chroma,
+            inter: chosen,
+            ..
+        } = slot;
+        let inter = chosen.insert(inter.clone());
         inter.derive(self.border)?;
-        let Candidate { luma, chroma, .. } = slot;
         luma.mode = None;
         luma.modes = [2; 16];
         luma.dc = [0; 16];
@@ -606,7 +613,6 @@ impl Search<'_> {
             }
             chroma.residual(self.decision.csources, t::chroma_qp(self.decision.qp))?;
         }
-        slot.inter = Some(inter);
         self.decision.score(slot, 0)
     }
 
@@ -791,13 +797,13 @@ impl Search<'_> {
         best.ok_or(Error::Internal)
     }
 
-    fn coalesce(&self, mut inter: Inter) -> Result<(usize, Inter)> {
+    fn coalesce(&self, inter: &mut Inter) -> Result<usize> {
         inter.derive(self.border)?;
         let mut bits = Rate::default();
         inter.syntax(&mut bits)?;
         let mut key = (bits.0, inter.len, inter.layout.code());
         if !matches!(inter.layout, Layout::Sub(_)) {
-            return Ok((bits.0, inter));
+            return Ok(bits.0);
         }
         let vectors = inter.motion()?.vectors;
         for layout in [Layout::Whole, Layout::Horizontal, Layout::Vertical] {
@@ -819,10 +825,10 @@ impl Search<'_> {
             let next = (count.0, merged.len, merged.layout.code());
             if next < key {
                 key = next;
-                inter = merged;
+                *inter = merged;
             }
         }
-        Ok((key.0, inter))
+        Ok(key.0)
     }
 
     fn syntax_floor(&self, bits: usize) -> Result<u64> {
@@ -872,7 +878,7 @@ impl Search<'_> {
             part.mv = mv;
             motion::commit(&mut grid, *part)?;
         }
-        let (bits, inter) = self.coalesce(inter)?;
+        let bits = self.coalesce(&mut inter)?;
         let cost = satd + self.motion_cost(bits);
         Ok(Some(Plan {
             bits,
@@ -934,7 +940,7 @@ impl Search<'_> {
                 let mut skip = Inter::new(Layout::Whole)?;
                 skip.skip = true;
                 skip.parts.first_mut().ok_or(Error::Internal)?.mv = mv;
-                match self.evaluate(slots.trial(), skip) {
+                match self.evaluate(slots.trial(), &skip) {
                     Ok(()) => {
                         let trial = slots.trial();
                         let quiet = self.quiet(trial)?;
@@ -946,7 +952,7 @@ impl Search<'_> {
                         let mut inter = Inter::new(Layout::Whole)?;
                         inter.parts.first_mut().ok_or(Error::Internal)?.mv = mv;
                         coded = Some(mv);
-                        match self.evaluate(slots.trial(), inter) {
+                        match self.evaluate(slots.trial(), &inter) {
                             Ok(()) => {
                                 settled = slots.trial().key.cost >= cost;
                                 slots.keep();
@@ -1001,36 +1007,43 @@ impl Search<'_> {
             )?;
         }
         let rank = plans.iter().flatten().map(|plan| plan.rank).min();
-        plans.sort_by_key(|plan| plan.as_ref().map_or(u64::MAX, |plan| plan.cost));
-        let mut finalists = 0;
-        for index in 0..plans.len() {
-            let Some(plan) = plans.get(index).ok_or(Error::Internal)? else {
-                continue;
-            };
-            let duplicate = plans
-                .get(..index)
-                .ok_or(Error::Internal)?
+        let mut order = [0, 1, 2, 3];
+        order.sort_by_key(|&index| {
+            plans
+                .get(index)
+                .and_then(Option::as_ref)
+                .map_or(u64::MAX, |plan| plan.cost)
+        });
+        let mut finalists = [None; FINALISTS];
+        let mut chosen = 0;
+        for plan in order
+            .iter()
+            .filter_map(|&index| plans.get(index).and_then(Option::as_ref))
+        {
+            if chosen == FINALISTS {
+                break;
+            }
+            let duplicate = finalists
                 .iter()
                 .flatten()
-                .any(|old| old.inter == plan.inter);
+                .any(|old: &&Plan| old.inter == plan.inter);
             let coded_whole = plan.inter.layout == Layout::Whole
                 && coded
                     .is_some_and(|mv| plan.inter.parts.first().is_some_and(|part| part.mv == mv));
-            if duplicate || coded_whole || finalists == FINALISTS {
-                *plans.get_mut(index).ok_or(Error::Internal)? = None;
-            } else {
-                finalists += 1;
+            if !duplicate && !coded_whole {
+                *finalists.get_mut(chosen).ok_or(Error::Internal)? = Some(plan);
+                chosen += 1;
             }
         }
-        for Plan { bits, inter, .. } in plans.into_iter().flatten() {
-            let floor = self.syntax_floor(bits)?;
+        for plan in finalists.into_iter().flatten() {
+            let floor = self.syntax_floor(plan.bits)?;
             if slots
                 .best()
                 .is_some_and(|candidate| candidate.key.cost < floor)
             {
                 continue;
             }
-            match self.evaluate(slots.trial(), inter) {
+            match self.evaluate(slots.trial(), &plan.inter) {
                 Ok(()) => slots.keep(),
                 Err(Error::Coefficient | Error::Syntax) => {}
                 Err(Error::MacroblockLimit) => *refusal = Error::MacroblockLimit,
@@ -1198,7 +1211,8 @@ mod tests {
                     let mut bits = Bits::new(usize::MAX);
                     original.syntax(&mut bits).unwrap();
                     PROBES.with(|count| count.set(0));
-                    let (merged_bits, merged) = search.coalesce(original.clone()).unwrap();
+                    let mut merged = original.clone();
+                    let merged_bits = search.coalesce(&mut merged).unwrap();
                     assert_eq!(PROBES.with(|count| count.get()), 0);
                     assert_eq!(merged.layout, layout);
                     assert!(motion::admitted(search.previous, merged.len));

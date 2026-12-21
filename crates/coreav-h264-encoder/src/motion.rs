@@ -72,8 +72,7 @@ pub(crate) enum Layout {
     Sub([u8; 4]),
 }
 impl Layout {
-    pub(crate) fn parts(self) -> Result<([Part; 16], usize)> {
-        let mut parts = [Part::default(); 16];
+    pub(crate) fn parts(self, parts: &mut [Part; 16]) -> Result<usize> {
         let mut len = 0;
         let (groups, w, h) = match self {
             Self::Whole => (1, 16, 16),
@@ -104,7 +103,7 @@ impl Layout {
                 len += 1;
             }
         }
-        Ok((parts, len))
+        Ok(len)
     }
     pub(crate) fn code(self) -> u32 {
         match self {
@@ -396,7 +395,8 @@ mod tests {
     fn subpartition_predictors_only_see_preceding_partitions() {
         for shape in 0..4 {
             let layout = Layout::Sub([shape; 4]);
-            let (mut parts, len) = layout.parts().unwrap();
+            let mut parts = [Part::default(); 16];
+            let len = layout.parts(&mut parts).unwrap();
             let mut grid = [None; 16];
             for (i, part) in parts.iter_mut().take(len).enumerate() {
                 let predictor = Border::default().predictor(&grid, *part, layout).unwrap();
@@ -498,7 +498,9 @@ mod tests {
         assert!(!admitted(1, 16));
         assert!(admitted(16, 0));
         for shape in 0..4 {
-            let (_, count) = Layout::Sub([shape; 4]).parts().unwrap();
+            let count = Layout::Sub([shape; 4])
+                .parts(&mut [Part::default(); 16])
+                .unwrap();
             assert!(admitted((16 - count) as u8, count));
             assert!(!admitted((17 - count) as u8, count));
         }
