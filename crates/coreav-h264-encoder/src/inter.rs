@@ -3528,7 +3528,7 @@ mod tests {
                     let slice = syntax::Slice {
                         idr: false,
                         b: false,
-                        order: 0,
+                        order: 1,
                         id: 0,
                         frame_num: 1,
                         qp,
@@ -3627,9 +3627,6 @@ mod tests {
                         decoder.decode_nal(n).unwrap();
                     }
                     decoder.end_access_unit().unwrap();
-                    for n in &first.nals[..2] {
-                        decoder.decode_nal(n).unwrap();
-                    }
                     decoder.decode_nal(&nal).unwrap();
                     decoder.end_access_unit().unwrap();
                     decoder.flush().unwrap();
@@ -3656,12 +3653,7 @@ mod tests {
                     if let Some(dir) = &export {
                         let name = format!("forced-{qp}-{enabled}-{layout_index}");
                         let mut stream = Vec::new();
-                        for n in first
-                            .nals
-                            .iter()
-                            .chain(first.nals.iter().take(2))
-                            .chain(std::iter::once(&nal))
-                        {
+                        for n in first.nals.iter().chain(std::iter::once(&nal)) {
                             stream.extend([0, 0, 0, 1]);
                             stream.extend(n);
                         }
