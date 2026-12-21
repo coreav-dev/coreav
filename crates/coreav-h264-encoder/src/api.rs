@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use crate::{bits::Bits, codec, syntax};
+use crate::{bits::Bits, codec, lookahead::Lowres, syntax};
 
 /// A bounded encoding failure. No access unit is returned on failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -299,10 +299,20 @@ pub struct AccessUnit {
 /// The most B pictures coded between two reference pictures.
 pub(crate) const B_PICTURES: usize = 2;
 
+/// How much more predicting a picture from the last reference picture may
+/// cost than predicting it from the picture before it, as a fraction, before
+/// the run of B pictures ends; and the cost per macroblock below which a
+/// difference does not count.
+const RUN_END: (u64, u64) = (5, 4);
+const RUN_END_FLOOR: u64 = 4;
+
 /// A picture held until the reference picture that follows it in output
-/// order is coded: its visible planes, tightly packed.
+/// order is coded: its visible planes, tightly packed, and its
+/// quarter-resolution luma.
+#[derive(Default)]
 struct Held {
     samples: Vec<u8>,
+    lowres: Lowres,
 }
 
 /// Sequence accounting. A failed call changes no sequence state.
@@ -324,6 +334,8 @@ pub struct Encoder {
     next_frame_num: u8,
     held: Vec<Held>,
     spare_held: Vec<Held>,
+    /// The quarter-resolution luma of the last reference picture.
+    anchor: Lowres,
 }
 
 impl Encoder {
@@ -391,6 +403,7 @@ impl Encoder {
             next_frame_num: 0,
             held: Vec::new(),
             spare_held: Vec::new(),
+            anchor: Lowres::default(),
         })
     }
 
@@ -409,41 +422,129 @@ impl Encoder {
         if self.frames >= self.limits.frames {
             return Err(Error::Limit);
         }
+        let mut current = self.spare_held.pop().unwrap_or_default();
+        let units = self.place(picture, &mut current);
+        if units.is_ok() {
+            self.frames += 1;
+        }
+        if current.samples.capacity() > 0 || current.lowres.allocated() {
+            self.recycle(current);
+        }
+        units
+    }
+
+    /// Codes or holds `picture`, the next picture in output order. `current`
+    /// is a spare buffer for it, left empty when the picture keeps it.
+    fn place(&mut self, picture: Picture<'_>, current: &mut Held) -> Result<Vec<AccessUnit>> {
         let index = self.frames;
         let interval = self.interval();
         let next = index + 1;
-        let units = if index % interval == 0
-            || self.held.len() >= self.b_pictures()
-            || next % interval == 0
-            || next >= self.limits.frames
-        {
-            let held = std::mem::take(&mut self.held);
-            let coded = self.group(picture, index, &held);
-            self.release(held, coded)?
-        } else {
-            let held = self.hold(picture)?;
-            self.held.try_reserve(1).map_err(|_| Error::Allocation)?;
-            self.held.push(held);
-            Vec::new()
+        let idr = index % interval == 0;
+        let last = idr || next % interval == 0 || next >= self.limits.frames;
+        if self.reorders() != 0 {
+            current.lowres.fill(picture.y)?;
+        }
+        let ended = match self.held.last() {
+            Some(previous) if !last => self.run_ends(&current.lowres, &previous.lowres)?,
+            _ => false,
         };
-        self.frames += 1;
-        Ok(units)
+        if ended {
+            self.copy(picture, &mut current.samples)?;
+            let mut run = std::mem::take(&mut self.held);
+            let anchor = run.pop().ok_or(Error::Internal)?;
+            let coded = (|| {
+                let view = self.view(&anchor)?;
+                self.group(view, index - 1, &run)
+            })();
+            return match coded {
+                Ok(units) => {
+                    self.ended(&mut run, anchor);
+                    run.push(std::mem::take(current));
+                    self.held = run;
+                    Ok(units)
+                }
+                Err(error) => {
+                    run.push(anchor);
+                    self.held = run;
+                    Err(error)
+                }
+            };
+        }
+        if last || self.held.len() >= self.b_pictures() {
+            let mut run = std::mem::take(&mut self.held);
+            return match self.group(picture, index, &run) {
+                Ok(units) => {
+                    std::mem::swap(&mut self.anchor, &mut current.lowres);
+                    while let Some(held) = run.pop() {
+                        self.recycle(held);
+                    }
+                    self.held = run;
+                    Ok(units)
+                }
+                Err(error) => {
+                    self.held = run;
+                    Err(error)
+                }
+            };
+        }
+        self.copy(picture, &mut current.samples)?;
+        self.held.try_reserve(1).map_err(|_| Error::Allocation)?;
+        self.held.push(std::mem::take(current));
+        Ok(Vec::new())
+    }
+
+    /// Whether the reference picture would be too far from the last one if
+    /// the picture with quarter-resolution luma `current` waited too: when
+    /// predicting it from the last reference picture costs clearly more than
+    /// predicting it from `previous`, the picture before it.
+    fn run_ends(&self, current: &Lowres, previous: &Lowres) -> Result<bool> {
+        let mut vectors = Vec::new();
+        let far = current.search(&self.anchor, &mut vectors)?;
+        let near = current.search(previous, &mut vectors)?;
+        Ok(far * RUN_END.1 > RUN_END.0 * (near + RUN_END_FLOOR * current.blocks()))
+    }
+
+    /// Recycles the B pictures of a run that `anchor` ended, which becomes
+    /// the last reference picture.
+    fn ended(&mut self, run: &mut Vec<Held>, mut anchor: Held) {
+        while let Some(held) = run.pop() {
+            self.recycle(held);
+        }
+        std::mem::swap(&mut self.anchor, &mut anchor.lowres);
+        self.recycle(anchor);
+    }
+
+    fn recycle(&mut self, held: Held) {
+        if self.spare_held.try_reserve(1).is_ok() {
+            self.spare_held.push(held);
+        }
     }
 
     /// Codes the pictures still waiting for a later reference picture, the
     /// last of them as that reference picture, and returns their access
     /// units in decoding order. A failed call changes no sequence state.
     pub fn finish(&mut self) -> Result<Vec<AccessUnit>> {
-        let mut held = std::mem::take(&mut self.held);
-        let Some(last) = held.pop() else {
+        let mut run = std::mem::take(&mut self.held);
+        let Some(anchor) = run.pop() else {
+            self.held = run;
             return Ok(Vec::new());
         };
         let coded = (|| {
-            let anchor = self.view(&last)?;
-            self.group(anchor, self.frames - 1, &held)
+            let view = self.view(&anchor)?;
+            self.group(view, self.frames - 1, &run)
         })();
-        held.push(last);
-        self.release(held, coded)
+        match coded {
+            Ok(units) => {
+                self.ended(&mut run, anchor);
+                self.held = run;
+                Ok(units)
+            }
+            Err(error) => {
+                run.push(anchor);
+                self.held = run;
+                Err(error)
+            }
+        }
     }
 
     /// Encodes a picture that completes exactly one access unit.
@@ -478,27 +579,9 @@ impl Encoder {
         u8::from(self.interval() >= 3 && self.b_pictures() > 0)
     }
 
-    /// Keeps the pictures of a failed group waiting, or recycles their
-    /// buffers.
-    fn release(
-        &mut self,
-        held: Vec<Held>,
-        coded: Result<Vec<AccessUnit>>,
-    ) -> Result<Vec<AccessUnit>> {
-        if coded.is_err() {
-            self.held = held;
-        } else if self.spare_held.try_reserve(held.len()).is_ok() {
-            self.spare_held.extend(held);
-        }
-        coded
-    }
-
-    fn hold(&mut self, picture: Picture<'_>) -> Result<Held> {
+    /// Copies the visible planes of `picture` into `samples`, tightly packed.
+    fn copy(&self, picture: Picture<'_>, samples: &mut Vec<u8>) -> Result<()> {
         let (width, height) = (self.settings.width, self.settings.height);
-        let mut samples = match self.spare_held.pop() {
-            Some(spare) => spare.samples,
-            None => Vec::new(),
-        };
         samples.clear();
         let size = width * height * 3 / 2;
         samples
@@ -520,7 +603,7 @@ impl Encoder {
                 plane.copy_row(rows.next().ok_or(Error::Internal)?, 0, y)?;
             }
         }
-        Ok(Held { samples })
+        Ok(())
     }
 
     fn view<'a>(&self, held: &'a Held) -> Result<Picture<'a>> {
@@ -616,12 +699,17 @@ impl Encoder {
         } else {
             [Some(self.reference.as_ref().ok_or(Error::Internal)?), None]
         };
+        let hints = if !idr && self.reorders() != 0 {
+            Some(self.hints(anchor.y)?)
+        } else {
+            None
+        };
         let spare = self.spare_planes.take();
         let encoded = codec::picture(
             self,
             anchor,
             slice,
-            (refs, &self.previous_motion),
+            (refs, hints.as_deref().unwrap_or(&self.previous_motion)),
             spare,
             store.as_deref_mut(),
         )?;
@@ -666,6 +754,40 @@ impl Encoder {
             planes = encoded.planes;
         }
         Ok((units, (bytes, frame_num), (planes, motion)))
+    }
+
+    /// Search seeds for a P picture with luma `luma`: in place of the motion
+    /// of the last reference picture, the quarter-resolution vector of each
+    /// macroblock from the last reference picture's source.
+    fn hints(&self, luma: Plane<'_>) -> Result<Vec<crate::motion::MotionMb>> {
+        let mut lowres = Lowres::default();
+        lowres.fill(luma)?;
+        let mut vectors = Vec::new();
+        lowres.search(&self.anchor, &mut vectors)?;
+        let (columns, rows) = lowres.macroblocks();
+        let (width, height) = (self.coded_width / 16, self.coded_height / 16);
+        let mut field = Vec::new();
+        field
+            .try_reserve_exact(width * height)
+            .map_err(|_| Error::Allocation)?;
+        for y in 0..height {
+            for x in 0..width {
+                let (vx, vy) = vectors
+                    .get(y.min(rows.saturating_sub(1)) * columns + x.min(columns.saturating_sub(1)))
+                    .copied()
+                    .ok_or(Error::Internal)?;
+                field.push(crate::motion::MotionMb {
+                    intra: false,
+                    vectors: [crate::motion::Mv {
+                        x: vx * 16,
+                        y: vy * 16,
+                    }; 16],
+                    back: [crate::motion::Mv::default(); 16],
+                    lists: [crate::motion::L0; 16],
+                });
+            }
+        }
+        Ok(field)
     }
 
     /// The access unit of a coded slice, with the parameter sets before it,
