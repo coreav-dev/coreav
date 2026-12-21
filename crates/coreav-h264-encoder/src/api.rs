@@ -156,11 +156,13 @@ pub struct Settings {
 /// Picture quantization policy. Neither mode promises a bitrate or size cap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RateMode {
-    /// Use this luma QP for every picture, from 10 through 51.
+    /// Use this luma QP, from 10 through 51, for I and P pictures, and four
+    /// more, at most 51, for B pictures.
     FixedQp(u8),
     /// Use this quality value, from 10 through 51, as the neutral P-picture QP.
     /// Lower values request finer quantization; 10 is not lossless.
     /// Source activity and I-picture preference adjust QP from -1 through +2.
+    /// B pictures add four, at most 51.
     Crf(u8),
 }
 
@@ -282,12 +284,11 @@ pub struct Picture<'a> {
 /// One complete access unit and the encoder's visible reconstruction.
 #[derive(Debug)]
 pub struct AccessUnit {
-    /// Complete NAL units, without Annex B delimiters: the sequence
-    /// parameter set, the picture parameter sets, then the slice. The slice
-    /// is CABAC coded with picture parameter set 0, or CAVLC coded with set 1
-    /// when CABAC would exceed the 3,200-bit macroblock limit of clause
-    /// A.3.1. An IDR access unit carries both sets; another carries the one
-    /// its slice uses.
+    /// Complete NAL units, without Annex B delimiters. An IDR access unit
+    /// carries the sequence parameter set, both picture parameter sets, then
+    /// the slice; another carries only its slice. The slice is CABAC coded
+    /// with picture parameter set 0, or CAVLC coded with set 1 when CABAC
+    /// would exceed the 3,200-bit macroblock limit of clause A.3.1.
     pub nals: Vec<Vec<u8>>,
     /// Tightly packed visible Y, then Cb, then Cr samples.
     pub reconstruction: Vec<u8>,
@@ -527,7 +528,8 @@ impl Encoder {
 
     /// Codes the pictures still waiting for a later reference picture, the
     /// last of them as that reference picture, and returns their access
-    /// units in decoding order. A failed call changes no sequence state.
+    /// units in decoding order. Later pictures continue the sequence. A
+    /// failed call changes no sequence state.
     pub fn finish(&mut self) -> Result<Vec<AccessUnit>> {
         let mut run = std::mem::take(&mut self.held);
         let Some(anchor) = run.pop() else {
