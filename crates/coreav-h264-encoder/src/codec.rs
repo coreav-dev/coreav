@@ -838,21 +838,11 @@ impl FramePlane {
             component != 0,
             rows,
             |mx, my| {
-                let n = &candidates
+                Ok(candidates
                     .get(my * mb_width + mx)
                     .and_then(OnceLock::get)
                     .ok_or(Error::Internal)?
-                    .state;
-                let mut nonzero = 0;
-                for (p, &count) in n.counts.first().ok_or(Error::Internal)?.iter().enumerate() {
-                    if count != 0 {
-                        nonzero |= 1 << p;
-                    }
-                }
-                Ok(deblock::Record {
-                    motion: n.motion,
-                    nonzero,
-                })
+                    .edges)
             },
         )
     }
@@ -878,6 +868,8 @@ struct Candidate {
     chroma: Chroma,
     inter: Option<inter::Inter>,
     state: Neighbour,
+    edges: deblock::Strengths,
+    nonzero: u16,
 }
 
 impl Candidate {
@@ -888,6 +880,15 @@ impl Candidate {
             chroma: Chroma::empty(),
             inter: None,
             state: Neighbour::default(),
+            edges: [[0; 4]; 2],
+            nonzero: 0,
+        }
+    }
+
+    fn deblocking_side(&self) -> deblock::Side<'_> {
+        deblock::Side {
+            motion: &self.state.motion,
+            nonzero: self.nonzero,
         }
     }
 }
@@ -994,6 +995,8 @@ impl Decision<'_> {
             chroma,
             inter,
             state: Neighbour::default(),
+            edges: [[0; 4]; 2],
+            nonzero: 0,
         };
         self.score(&mut candidate, choice)?;
         Ok(candidate)

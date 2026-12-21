@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use crate::motion::MotionMb;
+use crate::motion::{MotionMb, Mv};
 use crate::{Error, Result};
 use coreav_kernels_h264::{EdgeMut, EdgeParams, Kernels, Reach};
 
@@ -26,22 +26,158 @@ const TC0_2: [u8; 52] = [
     2, 2, 2, 3, 3, 3, 4, 4, 5, 5, 6, 7, 8, 8, 10, 11, 12, 13, 15, 17,
 ];
 
+/// A macroblock's luma boundary strengths (clause 8.7.2.1): per direction
+/// (vertical 0, horizontal 1) and edge 0 to 3, the four segments' bS in the
+/// bytes of a word, segment 0 in the low byte. 4:2:0 chroma edges 0 and 4
+/// take luma edges 0 and 2.
+pub(crate) type Strengths = [[u32; 4]; 2];
+
+#[derive(Clone, Copy)]
+pub(crate) struct Side<'a> {
+    pub(crate) motion: &'a MotionMb,
+    pub(crate) nonzero: u16,
+}
+
+pub(crate) fn nonzero(counts: &[u8; 16]) -> u16 {
+    counts
+        .iter()
+        .enumerate()
+        .fold(0, |mask, (i, &count)| mask | (u16::from(count != 0) << i))
+}
+
+fn far(p: &Mv, q: &Mv) -> u16 {
+    let apart = |d: i32| d.wrapping_add(3) as u32 > 6;
+    u16::from(apart(q.x.wrapping_sub(p.x)) | apart(q.y.wrapping_sub(p.y)))
+}
+
+/// One direction's edges: bit `i` of a block mask is the boundary before
+/// block `i`, from its left (`VERTICAL`) or upper neighbour block, which
+/// lies in `p` for the blocks of edge 0.
+fn direction<const VERTICAL: bool>(q: Side<'_>, p: Option<Side<'_>>) -> [u32; 4] {
+    let (step, inside, across) = if VERTICAL {
+        (1, 0xeeee_u16, 3)
+    } else {
+        (4, 0xfff0, 12)
+    };
+    let external = if p.is_some() { 0x0404_0404 } else { 0 };
+    if q.motion.intra {
+        return [external, 0x0303_0303, 0x0303_0303, 0x0303_0303];
+    }
+    let present = if p.is_some() { !inside } else { 0 };
+    let nz = q.nonzero;
+    let coef =
+        ((nz | nz << step) & inside) | ((nz | p.map_or(0, |p| p.nonzero) >> across) & present);
+    let vectors = &q.motion.vectors;
+    let others = p.map_or(vectors, |p| &p.motion.vectors);
+    let mut moved = 0;
+    for (i, block) in vectors.iter().enumerate() {
+        let before = if inside >> i & 1 != 0 {
+            vectors.get((i + 16 - step) % 16)
+        } else {
+            others.get((i + across) % 16)
+        };
+        if let Some(before) = before {
+            moved |= far(before, block) << i;
+        }
+    }
+    let moved = moved & (inside | present) & !coef;
+    let lines = |mask: u16, e: u32| {
+        let mask = u32::from(mask);
+        if VERTICAL {
+            let column = (mask >> e) & 0x1111;
+            (column | column >> 3 | column >> 6 | column >> 9) & 0xf
+        } else {
+            (mask >> (4 * e)) & 0xf
+        }
+    };
+    let spread = |m: u32| (m | m << 7 | m << 14 | m << 21) & 0x0101_0101;
+    let mut words = [0; 4];
+    for (e, word) in (0..).zip(&mut words) {
+        *word = spread(lines(coef, e)) << 1 | spread(lines(moved, e));
+    }
+    if p.is_some_and(|p| p.motion.intra) {
+        if let Some(first) = words.first_mut() {
+            *first = external;
+        }
+    }
+    words
+}
+
+/// The strengths of macroblock `q` against the neighbours its edges 0 are
+/// filtered against, in a P picture with one reference picture: bS 4 or 3
+/// where either block is intra, else 2 where either holds a coefficient,
+/// else 1 where their vectors are far apart.
+pub(crate) fn strengths(q: Side<'_>, left: Option<Side<'_>>, top: Option<Side<'_>>) -> Strengths {
+    [direction::<true>(q, left), direction::<false>(q, top)]
+}
+
+pub(crate) fn rows(
+    data: &mut [u8],
+    width: usize,
+    qp: u8,
+    chroma: bool,
+    rows: std::ops::Range<usize>,
+    strengths: impl Fn(usize, usize) -> Result<Strengths>,
+) -> Result<()> {
+    let index = usize::from(qp);
+    let mut tc0 = [0; 8];
+    *tc0.get_mut(3).ok_or(Error::Internal)? = *TC0_3.get(index).ok_or(Error::Internal)?;
+    *tc0.get_mut(1).ok_or(Error::Internal)? = *TC0_1.get(index).ok_or(Error::Internal)?;
+    *tc0.get_mut(2).ok_or(Error::Internal)? = *TC0_2.get(index).ok_or(Error::Internal)?;
+    let mut params = EdgeParams {
+        alpha: *ALPHA.get(index).ok_or(Error::Internal)?,
+        beta: *BETA.get(index).ok_or(Error::Internal)?,
+        tc0,
+        bs: [0; 4],
+    };
+    let pixels = crate::kernels::pixels();
+    let (n, reach, step) = if chroma {
+        (8, Reach::Chroma, 2)
+    } else {
+        (16, Reach::Luma, 1)
+    };
+    for my in rows {
+        let y = my * n;
+        for mx in 0..width / n {
+            let x = mx * n;
+            let mb = strengths(mx, my)?;
+            for (vertical, edges) in [true, false].into_iter().zip(mb) {
+                for (e, word) in edges.into_iter().enumerate().step_by(step) {
+                    if word == 0 {
+                        continue;
+                    }
+                    params.bs = word.to_le_bytes();
+                    let offset = e * 4 / step;
+                    let (q0, across, along) = if vertical {
+                        (y * width + x + offset, 1, width)
+                    } else {
+                        ((y + offset) * width + x, width, 1)
+                    };
+                    let edge = EdgeMut::new(data, q0, across, along, n, reach)
+                        .map_err(|_| Error::Internal)?;
+                    pixels.filter_edge(edge, &params);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Record {
     pub(crate) motion: MotionMb,
     pub(crate) nonzero: u16,
 }
 
-fn strength(p: &Record, q: &Record, pi: usize, qi: usize, external: bool) -> Result<u8> {
-    if p.motion.intra || q.motion.intra {
-        return Ok(if external { 4 } else { 3 });
+#[cfg(test)]
+impl Record {
+    fn side(&self) -> Side<'_> {
+        Side {
+            motion: &self.motion,
+            nonzero: self.nonzero,
+        }
     }
-    if (p.nonzero & (1 << pi)) != 0 || (q.nonzero & (1 << qi)) != 0 {
-        return Ok(2);
-    }
-    let p = p.motion.vectors.get(pi).ok_or(Error::Internal)?;
-    let q = q.motion.vectors.get(qi).ok_or(Error::Internal)?;
-    Ok(u8::from((p.x - q.x).abs() >= 4 || (p.y - q.y).abs() >= 4))
 }
 
 #[cfg(test)]
@@ -72,7 +208,33 @@ pub(crate) fn picture(
     record: impl Fn(usize, usize) -> Result<Record>,
 ) -> Result<()> {
     let n = if chroma { 8 } else { 16 };
-    rows(data, width, qp, chroma, 0..height / n, record)
+    rows(data, width, qp, chroma, 0..height / n, |mx, my| {
+        from_records(&record, mx, my)
+    })
+}
+
+#[cfg(test)]
+fn from_records(
+    record: &impl Fn(usize, usize) -> Result<Record>,
+    mx: usize,
+    my: usize,
+) -> Result<Strengths> {
+    let q = record(mx, my)?;
+    let left = if mx != 0 {
+        Some(record(mx - 1, my)?)
+    } else {
+        None
+    };
+    let top = if my != 0 {
+        Some(record(mx, my - 1)?)
+    } else {
+        None
+    };
+    Ok(strengths(
+        q.side(),
+        left.as_ref().map(Record::side),
+        top.as_ref().map(Record::side),
+    ))
 }
 
 #[cfg(test)]
@@ -84,89 +246,9 @@ fn row(
     my: usize,
     record: impl Fn(usize, usize) -> Result<Record>,
 ) -> Result<()> {
-    rows(data, width, qp, chroma, my..my + 1, record)
-}
-
-pub(crate) fn rows(
-    data: &mut [u8],
-    width: usize,
-    qp: u8,
-    chroma: bool,
-    rows: std::ops::Range<usize>,
-    record: impl Fn(usize, usize) -> Result<Record>,
-) -> Result<()> {
-    let index = usize::from(qp);
-    let mut tc0 = [0; 8];
-    *tc0.get_mut(3).ok_or(Error::Internal)? = *TC0_3.get(index).ok_or(Error::Internal)?;
-    *tc0.get_mut(1).ok_or(Error::Internal)? = *TC0_1.get(index).ok_or(Error::Internal)?;
-    *tc0.get_mut(2).ok_or(Error::Internal)? = *TC0_2.get(index).ok_or(Error::Internal)?;
-    let mut params = EdgeParams {
-        alpha: *ALPHA.get(index).ok_or(Error::Internal)?,
-        beta: *BETA.get(index).ok_or(Error::Internal)?,
-        tc0,
-        bs: [0; 4],
-    };
-    let pixels = crate::kernels::pixels();
-    let (n, reach) = if chroma {
-        (8, Reach::Chroma)
-    } else {
-        (16, Reach::Luma)
-    };
-    for my in rows {
-        let y = my * n;
-        for x in (0..width).step_by(n) {
-            let q = record(x / n, y / n)?;
-            let left = if x != 0 {
-                Some(record(x / n - 1, y / n)?)
-            } else {
-                None
-            };
-            let top = if y != 0 {
-                Some(record(x / n, y / n - 1)?)
-            } else {
-                None
-            };
-            for vertical in [true, false] {
-                for offset in (0..n).step_by(4) {
-                    let p = match (offset, vertical) {
-                        (0, true) => left.as_ref(),
-                        (0, false) => top.as_ref(),
-                        _ => Some(&q),
-                    };
-                    let Some(p) = p else {
-                        continue;
-                    };
-                    let edge = offset * 4 / n;
-                    for (segment, bs) in params.bs.iter_mut().enumerate() {
-                        let (qi, pi) = if vertical {
-                            (
-                                segment * 4 + edge,
-                                segment * 4 + if edge == 0 { 3 } else { edge - 1 },
-                            )
-                        } else {
-                            (
-                                edge * 4 + segment,
-                                (if edge == 0 { 3 } else { edge - 1 }) * 4 + segment,
-                            )
-                        };
-                        *bs = strength(p, &q, pi, qi, offset == 0)?;
-                    }
-                    if params.bs == [0; 4] {
-                        continue;
-                    }
-                    let (q0, across, along) = if vertical {
-                        (y * width + x + offset, 1, width)
-                    } else {
-                        ((y + offset) * width + x, width, 1)
-                    };
-                    let edge = EdgeMut::new(data, q0, across, along, n, reach)
-                        .map_err(|_| Error::Internal)?;
-                    pixels.filter_edge(edge, &params);
-                }
-            }
-        }
-    }
-    Ok(())
+    rows(data, width, qp, chroma, my..my + 1, |mx, y| {
+        from_records(&record, mx, y)
+    })
 }
 
 #[cfg(test)]
@@ -297,8 +379,96 @@ mod tests {
         }
     }
 
+    fn segment(p: &Record, q: &Record, pi: usize, qi: usize, external: bool) -> u32 {
+        if p.motion.intra || q.motion.intra {
+            return if external { 4 } else { 3 };
+        }
+        if (p.nonzero & (1 << pi)) != 0 || (q.nonzero & (1 << qi)) != 0 {
+            return 2;
+        }
+        let (p, q) = (p.motion.vectors[pi], q.motion.vectors[qi]);
+        u32::from((p.x - q.x).abs() >= 4 || (p.y - q.y).abs() >= 4)
+    }
+
+    #[test]
+    fn macroblock_strengths_match_the_segment_by_segment_derivation() {
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n) as i32
+        };
+        let record = |next: &mut dyn FnMut(u64) -> i32| {
+            let mut r = Record::default();
+            r.motion.intra = next(5) == 0;
+            r.nonzero = if next(3) == 0 {
+                0
+            } else {
+                next(1 << 16) as u16
+            };
+            let shape = next(4);
+            let base = [next(17) - 8, next(17) - 8];
+            for (i, mv) in r.motion.vectors.iter_mut().enumerate() {
+                let part = match shape {
+                    0 => 0,
+                    1 => i / 8,
+                    2 => i % 4 / 2,
+                    _ => i,
+                };
+                *mv = if part == 0 || next(4) == 0 {
+                    Mv {
+                        x: base[0],
+                        y: base[1],
+                    }
+                } else {
+                    Mv {
+                        x: base[0] + next(9) - 4,
+                        y: base[1] + next(9) - 4,
+                    }
+                };
+            }
+            r
+        };
+        for _ in 0..20_000 {
+            let (q, left, top) = (record(&mut next), record(&mut next), record(&mut next));
+            let has = [next(2) == 0, next(2) == 0];
+            let got = strengths(
+                q.side(),
+                has[0].then(|| left.side()),
+                has[1].then(|| top.side()),
+            );
+            for (dir, ((p, has), words)) in [(&left, has[0]), (&top, has[1])]
+                .into_iter()
+                .zip(got)
+                .enumerate()
+            {
+                for (edge, word) in words.into_iter().enumerate() {
+                    for s in 0..4 {
+                        let (qi, pi) = if dir == 0 {
+                            (s * 4 + edge, s * 4 + if edge == 0 { 3 } else { edge - 1 })
+                        } else {
+                            (edge * 4 + s, (if edge == 0 { 3 } else { edge - 1 }) * 4 + s)
+                        };
+                        let expected = match (edge, has) {
+                            (0, false) => 0,
+                            (0, true) => segment(p, &q, pi, qi, true),
+                            _ => segment(&q, &q, pi, qi, false),
+                        };
+                        assert_eq!(
+                            word >> (8 * s) & 0xff,
+                            expected,
+                            "dir={dir} edge={edge} s={s}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn inter_strengths_follow_intra_then_coefficients_then_component_differences() {
+        let edge0 = |p: &Record, q: &Record| strengths(q.side(), Some(p.side()), None)[0][0] & 0xff;
         let mut p = Record {
             motion: MotionMb {
                 intra: false,
@@ -307,26 +477,26 @@ mod tests {
             nonzero: 0,
         };
         let mut q = p;
-        assert_eq!(strength(&p, &q, 3, 0, true).unwrap(), 0);
+        assert_eq!(edge0(&p, &q), 0);
         for delta in [-4, 4] {
             q.motion.vectors[0].x = delta;
-            assert_eq!(strength(&p, &q, 3, 0, true).unwrap(), 1);
+            assert_eq!(edge0(&p, &q), 1);
             q.motion.vectors[0].x = 0;
             q.motion.vectors[0].y = delta;
-            assert_eq!(strength(&p, &q, 3, 0, true).unwrap(), 1);
+            assert_eq!(edge0(&p, &q), 1);
             q.motion.vectors[0].y = 0;
         }
         q.motion.vectors[0].x = 3;
         q.motion.vectors[0].y = -3;
-        assert_eq!(strength(&p, &q, 3, 0, true).unwrap(), 0);
+        assert_eq!(edge0(&p, &q), 0);
         p.nonzero = 1 << 3;
-        assert_eq!(strength(&p, &q, 3, 0, true).unwrap(), 2);
+        assert_eq!(edge0(&p, &q), 2);
         p.nonzero = 0;
         q.nonzero = 1;
-        assert_eq!(strength(&p, &q, 3, 0, true).unwrap(), 2);
+        assert_eq!(edge0(&p, &q), 2);
         p.motion.intra = true;
-        assert_eq!(strength(&p, &q, 3, 0, true).unwrap(), 4);
-        assert_eq!(strength(&p, &q, 3, 0, false).unwrap(), 3);
+        assert_eq!(edge0(&p, &q), 4);
+        assert_eq!(strengths(p.side(), None, None)[0][1] & 0xff, 3);
         assert_eq!(TC0_1[33], 2);
         assert_eq!(TC0_2[33], 2);
         assert_eq!(TC0_3[33], 3);

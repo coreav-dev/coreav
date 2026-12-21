@@ -208,6 +208,15 @@ pub(super) fn decide(
                 )?;
                 decision.refine_levels(candidate, prediction, scratch)?;
             }
+            if e.settings.deblocking == Deblocking::Enabled {
+                candidate.nonzero =
+                    deblock::nonzero(candidate.state.counts.first().ok_or(Error::Internal)?);
+                candidate.edges = deblock::strengths(
+                    candidate.deblocking_side(),
+                    neighbours.left.map(Candidate::deblocking_side),
+                    neighbours.top.map(Candidate::deblocking_side),
+                );
+            }
             table
                 .get(address)
                 .ok_or(Error::Internal)?
