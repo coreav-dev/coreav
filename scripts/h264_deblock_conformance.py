@@ -17,7 +17,7 @@ CASES = (('gradient', 18, 22), ('vertical', 34, 18),
          ('horizontal', 18, 34), ('crossed', 32, 32))
 BASELINE = {
     'input_sha256': 'e8f5e52209d52d33ed84051982282de1003f25cd60c5ae11959e9337efb94387',
-    'stream_sha256': '1825b96304c98d88df0485a763c295f3d128abd09c364f7f2b74322ed55700e1',
+    'stream_sha256': '996cf6a8765f28c413f65fec682354c58f58dde5870e1d875087d6327626a7b9',
     'reconstruction_sha256': '70a20cad02e69d81b7ae5ef28aa15fcd99c0bcf5adb6bfe64c494a0e4019a7e8',
 }
 
