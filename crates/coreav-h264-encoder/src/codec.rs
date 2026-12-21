@@ -767,19 +767,44 @@ fn admit(
     }
     let intra16 = prediction.is_none() && luma.mode.is_some();
     let header = layer_bound(prediction)?;
-    if header + grouped_bound(luma, chroma, intra16) <= cabac::MAX_MACROBLOCK_BITS
-        || header + Residuals::new(luma, chroma, intra16)?.bound <= cabac::MAX_MACROBLOCK_BITS
+    if enabled(Shortcut::Bounds)
+        && (header + grouped_bound(luma, chroma, intra16) <= cabac::MAX_MACROBLOCK_BITS
+            || header + Residuals::new(luma, chroma, intra16)?.bound <= cabac::MAX_MACROBLOCK_BITS)
     {
         return Ok(());
     }
-    macroblock(
+    let counted = macroblock(
         &mut levels::LayerRate::new(0, None),
         luma,
         chroma,
         prediction,
         context,
-    )
-    .map(|_| ())
+    );
+    #[cfg(test)]
+    if counted.is_err() {
+        tests::REFUSED.with(|count| count.set(count.get() + 1));
+    }
+    counted.map(|_| ())
+}
+
+/// Shortcuts of the decision that a test turns off to show that they change
+/// no stream.
+#[derive(Clone, Copy)]
+enum Shortcut {
+    Pruning = 1,
+    Floors = 2,
+    Bounds = 4,
+    LateAdmission = 8,
+}
+
+#[cfg(test)]
+fn enabled(shortcut: Shortcut) -> bool {
+    tests::DISABLED.with(|disabled| disabled.get() & shortcut as u8 == 0)
+}
+
+#[cfg(not(test))]
+fn enabled(_: Shortcut) -> bool {
+    true
 }
 
 impl Luma {
@@ -1223,6 +1248,13 @@ struct Candidate {
 }
 
 impl Candidate {
+    /// Gives a candidate that cannot win the largest cost.
+    fn prune(&mut self) {
+        #[cfg(test)]
+        tests::PRUNED.with(|count| count.set(count.get() + 1));
+        self.key.cost = u64::MAX;
+    }
+
     fn empty() -> Self {
         Self {
             key: CandidateKey::default(),
@@ -1481,26 +1513,30 @@ impl Decision<'_> {
         for (tile, source) in candidate.chroma.tiles.iter().zip(self.csources) {
             distortion += tile.error(source, 0, 0, 8)?;
         }
+        let inter = candidate.inter.as_ref();
+        if !enabled(Shortcut::LateAdmission) {
+            admit(&candidate.luma, &candidate.chroma, inter, self.context)?;
+        }
+        let ceiling = ceiling.filter(|_| enabled(Shortcut::Pruning));
         if let Some(ceiling) = ceiling
             && self.cost(distortion, 0)? > ceiling.residual()
         {
-            candidate.key.cost = u64::MAX;
+            candidate.prune();
             return Ok(());
         }
-        let inter = candidate.inter.as_ref();
         let skip = inter.is_some_and(|i| i.skip);
         let intra16 = inter.is_none() && candidate.luma.mode.is_some();
         let (patterns, nonzero) = summarise(&candidate.luma, &candidate.chroma, intra16);
         if let Some(ceiling) = ceiling
             && self.cost(distortion, sign_rate(nonzero))? > ceiling.residual()
         {
-            candidate.key.cost = u64::MAX;
+            candidate.prune();
             return Ok(());
         }
         let (rate, mb) = self.rate(&candidate.luma, &candidate.chroma, inter, patterns)?;
         let cost = self.cost(distortion, rate)?;
         if ceiling.is_some_and(|ceiling| cost > ceiling.best) {
-            candidate.key.cost = u64::MAX;
+            candidate.prune();
             return Ok(());
         }
         let state = admit(&candidate.luma, &candidate.chroma, inter, self.context).and_then(|()| {
@@ -1688,6 +1724,7 @@ impl Decision<'_> {
             0
         };
         if !exhaustive
+            && enabled(Shortcut::Floors)
             && slots
                 .best()
                 .is_some_and(|candidate| candidate.key.cost < floor)
@@ -1988,6 +2025,10 @@ impl PictureSyntax {
                 candidate.state.cabac.patterns(),
             )?;
             if self.engine.bits_since(start) > cabac::MAX_MACROBLOCK_BITS {
+                #[cfg(test)]
+                if !self.overflow {
+                    tests::OVERFLOWS.with(|count| count.set(count.get() + 1));
+                }
                 self.overflow = true;
             }
             coded
@@ -2261,6 +2302,10 @@ mod tests {
 
     std::thread_local! {
         pub(super) static INTRA_PAIRS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static DISABLED: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+        pub(super) static PRUNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static REFUSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static OVERFLOWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     #[test]
@@ -2742,5 +2787,151 @@ mod tests {
         assert_eq!(predicted_mode(&[1; 16], Some(&top), Some(&left), 1), 2);
         assert_eq!(predicted_mode(&[1; 16], Some(&top), Some(&left), 4), 1);
         assert_eq!(nc(&[0; 16], Some(&top), Some(&left), 0, 0), 9);
+    }
+
+    fn xorshift(state: &mut u32) -> u32 {
+        *state ^= *state << 13;
+        *state ^= *state >> 17;
+        *state ^= *state << 5;
+        *state
+    }
+
+    /// Synthetic 4:2:0 content of `kind` at frame `t`: still and moving
+    /// noise, an amplitude ramp, mixed macroblocks, chroma-only noise, black
+    /// and white macroblocks, a moving noise patch, and noise near the
+    /// macroblock limit.
+    fn shortcut_content(kind: usize, width: usize, height: usize, t: usize, seed: u32) -> Vec<u8> {
+        let stride = width + 64;
+        let mut state = seed;
+        let texture: Vec<i32> = (0..stride * (height + 64))
+            .map(|_| (xorshift(&mut state) & 255) as i32)
+            .collect();
+        let tex = |x: usize, y: usize| texture[y * stride + x];
+        let mut state = seed ^ (t as u32 + 1).wrapping_mul(0x9e37_79b9);
+        let mut out = Vec::with_capacity(width * height * 3 / 2);
+        for plane in 0..3 {
+            let scale = if plane == 0 { 1 } else { 2 };
+            for y in 0..height / scale {
+                for x in 0..width / scale {
+                    let (lx, ly) = (x * scale, y * scale);
+                    let value = match kind {
+                        0 => tex(lx + plane, ly),
+                        1 => tex(lx + 2 * t + plane, ly + t),
+                        2 => {
+                            128 + (tex(lx + t, ly + t / 2) - 128) * (lx * 256 / width) as i32 / 256
+                        }
+                        3 => {
+                            let mb = (lx / 16 + ly / 16 * 97 + plane * 13) as u32;
+                            let mut pick = seed ^ mb.wrapping_mul(2_654_435_761) ^ (t as u32 / 3);
+                            match xorshift(&mut pick) % 5 {
+                                0 => 16,
+                                1 => 235,
+                                2 => tex(lx + t, ly),
+                                3 => 255 * ((lx / 2 + ly / 2) % 2) as i32,
+                                _ => ((lx * 4 + ly * 3 + t * 5) & 255) as i32,
+                            }
+                        }
+                        4 if plane == 0 => 100 + ((lx + ly + t) & 7) as i32,
+                        4 => tex(lx + plane * 7 + t, ly),
+                        5 => 255 * ((lx / 16 + ly / 16 + t / 2) % 2) as i32,
+                        6 => {
+                            let near = |p: usize, q: usize| p.abs_diff(q) < 12;
+                            if near(lx, 4 * t + 8) && near(ly, 2 * t + 8) {
+                                (xorshift(&mut state) & 255) as i32
+                            } else {
+                                ((lx + width - 3 * t % width) % width * 255 / width) as i32
+                                    ^ (ly * 255 / height) as i32
+                            }
+                        }
+                        _ => {
+                            let jitter = (xorshift(&mut state) % 9) as i32 - 4;
+                            let amplitude =
+                                24 + ((t * 37 + lx / 16 * 11 + ly / 16 * 5) % 6) as i32 * 20;
+                            128 + (tex(lx, ly) - 128) * amplitude / 128 + jitter
+                        }
+                    };
+                    out.push(value.clamp(0, 255) as u8);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn decision_shortcuts_and_thread_counts_change_no_stream() {
+        type Run = Vec<Result<(Vec<Vec<u8>>, Vec<u8>)>>;
+        let encode = |settings: crate::Settings, threads: usize, frames: &[Vec<u8>], off: u8| {
+            let (width, height) = (settings.width, settings.height);
+            DISABLED.with(|disabled| disabled.set(off));
+            let mut encoder =
+                Encoder::with_threads(settings, crate::Limits::default(), threads).unwrap();
+            let run: Run = frames
+                .iter()
+                .map(|raw| {
+                    let (y, uv) = raw.split_at(width * height);
+                    let (cb, cr) = uv.split_at(width * height / 4);
+                    encoder
+                        .encode(Picture {
+                            y: Plane::new(y, width, width, height).unwrap(),
+                            cb: Plane::new(cb, width / 2, width / 2, height / 2).unwrap(),
+                            cr: Plane::new(cr, width / 2, width / 2, height / 2).unwrap(),
+                        })
+                        .map(|unit| (unit.nals, unit.reconstruction))
+                })
+                .collect();
+            DISABLED.with(|disabled| disabled.set(0));
+            run
+        };
+        let variants = [
+            (2, 0),
+            (3, 0),
+            (1, Shortcut::Pruning as u8),
+            (1, Shortcut::Pruning as u8 | Shortcut::Floors as u8),
+            (1, Shortcut::Bounds as u8),
+            (1, Shortcut::LateAdmission as u8),
+        ];
+        for counter in [&PRUNED, &REFUSED, &OVERFLOWS] {
+            counter.with(|count| count.set(0));
+        }
+        for kind in 0..8 {
+            for (index, (width, height)) in [(64, 48), (80, 66)].into_iter().enumerate() {
+                let seed = 0x1234_5677 + 31 * kind as u32 + index as u32;
+                let frames: Vec<_> = (0..7)
+                    .map(|t| shortcut_content(kind, width, height, t, seed))
+                    .collect();
+                for qp in [10, 17, 22, 34] {
+                    let settings = crate::Settings {
+                        width,
+                        height,
+                        frame_rate: Default::default(),
+                        sample_aspect_ratio: Default::default(),
+                        rate_mode: crate::RateMode::FixedQp(qp),
+                        deblocking: if (kind + width + usize::from(qp)) % 2 == 0 {
+                            Deblocking::Enabled
+                        } else {
+                            Deblocking::Disabled
+                        },
+                        gop: crate::Gop::Fixed { idr_interval: 5 },
+                        colour: crate::Colour {
+                            full_range: false,
+                            primaries: 1,
+                            transfer: 1,
+                            matrix: 1,
+                            chroma_location: 0,
+                        },
+                    };
+                    let base = encode(settings, 1, &frames, 0);
+                    for (threads, off) in variants {
+                        assert!(
+                            encode(settings, threads, &frames, off) == base,
+                            "kind {kind}, {width}x{height}, QP {qp}, {threads} threads, shortcuts off {off:#b}"
+                        );
+                    }
+                }
+            }
+        }
+        for counter in [&PRUNED, &REFUSED, &OVERFLOWS] {
+            assert!(counter.with(|count| count.get()) > 0);
+        }
     }
 }

@@ -1056,9 +1056,10 @@ impl Search<'_> {
         }
         for plan in finalists.into_iter().flatten() {
             let floor = self.syntax_floor(&plan.inter)?;
-            if slots
-                .best()
-                .is_some_and(|candidate| candidate.key.cost < floor)
+            if super::enabled(super::Shortcut::Floors)
+                && slots
+                    .best()
+                    .is_some_and(|candidate| candidate.key.cost < floor)
             {
                 continue;
             }
