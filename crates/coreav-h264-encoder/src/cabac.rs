@@ -297,9 +297,30 @@ impl Contexts {
         Ok(contexts)
     }
 
-    /// Rebuilds the stale significance and level rate tables.
+    /// Rederives the rates of the residual context variables that adapted
+    /// since the last refresh, and rebuilds the stale significance and level
+    /// rate tables.
     fn refresh(&mut self) {
         let stale = std::mem::take(&mut self.stale);
+        let mut ranges = [(CODED_BLOCK, SIGNIFICANT); 7];
+        if stale & 0x20 != 0 {
+            ranges[1] = (SIGNIFICANT, LEVEL);
+        }
+        for (cat, range) in ranges.iter_mut().skip(2).enumerate() {
+            if stale >> cat & 1 != 0 {
+                let base = LEVEL + level_offset(cat);
+                *range = (base, base + if cat == 3 { 9 } else { 10 });
+            }
+        }
+        for (start, end) in ranges {
+            if let (Some(states), Some(rates)) =
+                (self.states.get(start..end), self.rates.get_mut(start..end))
+            {
+                for (rates, &state) in rates.iter_mut().zip(states) {
+                    *rates = bin_rates(state);
+                }
+            }
+        }
         if stale & 0x20 != 0 {
             self.map();
         }
@@ -356,6 +377,15 @@ impl Contexts {
         }
     }
 
+    /// Adapts the state of `context` to `bin`, leaving its rates to
+    /// [`Self::refresh`].
+    fn adapt_state(&mut self, context: usize, bin: bool) {
+        if let Some(state) = self.states.get_mut(context) {
+            *state = next(*state, bin);
+        }
+    }
+
+    #[cfg(test)]
     fn adapt(&mut self, context: usize, bin: bool) {
         if let (Some(state), Some(rates)) =
             (self.states.get_mut(context), self.rates.get_mut(context))
@@ -416,7 +446,7 @@ impl Drop for Residual<'_> {
 impl Bins for Residual<'_> {
     fn decision(&mut self, context: usize, bin: bool) {
         if context >= CODED_BLOCK {
-            self.0.adapt(context, bin);
+            self.0.adapt_state(context, bin);
         }
     }
 
@@ -575,15 +605,13 @@ impl Bins for Estimate<'_> {
     }
 }
 
-/// The number of bins of the k-th order Exp-Golomb suffix of `value`.
-fn golomb_bins(mut value: u32, mut k: u32) -> u32 {
-    let mut bins = 1;
-    while k < 31 && value >= 1 << k {
-        value -= 1 << k;
-        k += 1;
-        bins += 1;
-    }
-    bins + k
+/// The number of bins of the k-th order Exp-Golomb suffix of `value`, with
+/// its order growing to at most 31: a unary prefix of `n` ones and a zero,
+/// and `k + n` suffix bins, where `n` is the largest with
+/// 2^k * (2^n - 1) <= `value`.
+fn golomb_bins(value: u32, k: u32) -> u32 {
+    let n = 63 - ((u64::from(value) >> k) + 1).leading_zeros();
+    2 * n.min(31u32.saturating_sub(k)) + 1 + k
 }
 
 /// The arithmetic encoder of clause 9.3.4.2 with its context variables.
