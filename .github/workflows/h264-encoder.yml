@@ -25,6 +25,7 @@ on:
       - scripts/h264_deblock_conformance.py
       - scripts/tests/test_h264_deblock.py
       - scripts/h264_p_conformance.py
+      - scripts/h264_cabac_syntax.py
       - scripts/h264_crf_conformance.py
       - scripts/tests/test_h264_crf.py
       - scripts/tests/test_h264_p.py
@@ -64,6 +65,7 @@ on:
       - scripts/h264_deblock_conformance.py
       - scripts/tests/test_h264_deblock.py
       - scripts/h264_p_conformance.py
+      - scripts/h264_cabac_syntax.py
       - scripts/h264_crf_conformance.py
       - scripts/tests/test_h264_crf.py
       - scripts/tests/test_h264_p.py
