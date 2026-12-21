@@ -1429,14 +1429,26 @@ impl Decision<'_> {
             edges: [[0; 4]; 2],
             nonzero: 0,
         };
-        self.score(&mut candidate, choice)?;
+        self.score(&mut candidate, choice, None)?;
         Ok(candidate)
     }
 
-    fn score(&self, candidate: &mut Candidate, choice: u8) -> Result<()> {
+    /// Scores `candidate`, or gives it the largest cost when its distortion
+    /// alone costs more than `ceiling`.
+    fn score(&self, candidate: &mut Candidate, choice: u8, ceiling: Option<u64>) -> Result<()> {
         #[cfg(test)]
         if candidate.inter.is_none() {
             tests::INTRA_PAIRS.with(|count| count.set(count.get() + 1));
+        }
+        let mut distortion = candidate.luma.tile.error(self.source, 0, 0, 16)?;
+        for (tile, source) in candidate.chroma.tiles.iter().zip(self.csources) {
+            distortion += tile.error(source, 0, 0, 8)?;
+        }
+        if let Some(ceiling) = ceiling
+            && self.cost(distortion, 0)? > ceiling
+        {
+            candidate.key.cost = u64::MAX;
+            return Ok(());
         }
         let inter = candidate.inter.as_ref();
         let skip = inter.is_some_and(|i| i.skip);
@@ -1492,10 +1504,6 @@ impl Decision<'_> {
             patterns(&candidate.luma, &candidate.chroma, intra16),
         )?;
         state.cabac = mb;
-        let mut distortion = candidate.luma.tile.error(self.source, 0, 0, 16)?;
-        for (tile, source) in candidate.chroma.tiles.iter().zip(self.csources) {
-            distortion += tile.error(source, 0, 0, 8)?;
-        }
         let (count, code, shapes) = if let Some(i) = inter {
             (
                 i.len,
@@ -1569,6 +1577,7 @@ impl Decision<'_> {
         cbases: &[Tile; 2],
         a: IntraAvail,
         scope: IntraScope,
+        ceiling: Option<u64>,
     ) -> Result<()> {
         let (lumas, chromas) = self.ranked_modes(slot, base, cbases, a)?;
         let luma = *lumas
@@ -1610,7 +1619,7 @@ impl Decision<'_> {
         slot.chroma
             .intra(cbases, self.csources, a, chroma_mode, t::chroma_qp(self.qp))?;
         slot.inter = None;
-        self.score(slot, choice)
+        self.score(slot, choice, ceiling)
     }
 
     fn intra(
@@ -1626,20 +1635,24 @@ impl Decision<'_> {
             return Ok(());
         }
         let exhaustive = scope == IntraScope::Exhaustive;
-        if !exhaustive && self.context.p_slice && slots.best().is_some() {
+        let floor = if self.context.p_slice {
             let mut floor = self.contexts.estimate();
             floor.skip(self.context.cabac(), false);
             floor.intra_floor();
-            let cost = self.cost(0, floor.rate)?;
-            if slots
+            self.cost(0, floor.rate)?
+        } else {
+            0
+        };
+        if !exhaustive
+            && slots
                 .best()
-                .is_some_and(|candidate| candidate.key.cost < cost)
-            {
-                return Ok(());
-            }
+                .is_some_and(|candidate| candidate.key.cost < floor)
+        {
+            return Ok(());
         }
         if !exhaustive {
-            match self.quick_intra(slots.trial(), base, cbases, a, scope) {
+            let ceiling = ceiling(slots, floor);
+            match self.quick_intra(slots.trial(), base, cbases, a, scope, ceiling) {
                 Ok(()) => {
                     slots.keep();
                     return Ok(());
@@ -1650,12 +1663,12 @@ impl Decision<'_> {
             }
         }
         if exhaustive {
-            self.complete(slots, base, cbases, a, true, refusal)?;
+            self.complete(slots, base, cbases, a, (true, floor), refusal)?;
             if slots.best().is_some() {
                 return Ok(());
             }
         }
-        self.complete(slots, base, cbases, a, false, refusal)
+        self.complete(slots, base, cbases, a, (false, floor), refusal)
     }
 
     fn complete(
@@ -1664,7 +1677,7 @@ impl Decision<'_> {
         base: &Tile,
         cbases: &[Tile; 2],
         a: IntraAvail,
-        shortlist: bool,
+        (shortlist, floor): (bool, u64),
         refusal: &mut Error,
     ) -> Result<()> {
         let (limit, (lumas, chroma_ranks)) = if shortlist {
@@ -1737,11 +1750,12 @@ impl Decision<'_> {
                 sixteens += 1;
             }
             for chroma in chromas.iter().flatten() {
+                let ceiling = ceiling(slots, floor);
                 let slot = slots.trial();
                 slot.luma.clone_from(&luma);
                 slot.chroma.clone_from(chroma);
                 slot.inter = None;
-                match self.score(slot, choice) {
+                match self.score(slot, choice, ceiling) {
                     Ok(()) => slots.keep(),
                     Err(Error::Coefficient | Error::Syntax) => continue,
                     Err(Error::MacroblockLimit) => {
@@ -1778,7 +1792,7 @@ impl Decision<'_> {
         scope: IntraScope,
     ) -> Result<Candidate> {
         let mut candidate = Candidate::empty();
-        self.quick_intra(&mut candidate, base, cbases, a, scope)?;
+        self.quick_intra(&mut candidate, base, cbases, a, scope, None)?;
         Ok(candidate)
     }
 
@@ -1796,6 +1810,14 @@ impl Decision<'_> {
         *best = slots.best().cloned();
         result
     }
+}
+
+/// The cost that the distortion of a candidate whose rate is at least the
+/// rate of `floor` must not pass to beat the best candidate of `slots`.
+fn ceiling(slots: &Slots, floor: u64) -> Option<u64> {
+    slots
+        .best()
+        .map(|candidate| candidate.key.cost.saturating_sub(floor))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -595,11 +595,11 @@ impl Search<'_> {
     #[cfg(test)]
     fn evaluated(&self, inter: Inter) -> Result<Candidate> {
         let mut candidate = Candidate::empty();
-        self.evaluate(&mut candidate, &inter)?;
+        self.evaluate(&mut candidate, &inter, None)?;
         Ok(candidate)
     }
 
-    fn evaluate(&self, slot: &mut Candidate, inter: &Inter) -> Result<()> {
+    fn evaluate(&self, slot: &mut Candidate, inter: &Inter, ceiling: Option<u64>) -> Result<()> {
         #[cfg(test)]
         tests::EVALUATIONS.with(|count| count.set(count.get() + 1));
         if !motion::admitted(self.previous, inter.len) {
@@ -635,7 +635,7 @@ impl Search<'_> {
             }
             chroma.residual(self.decision.csources, t::chroma_qp(self.decision.qp))?;
         }
-        self.decision.score(slot, 0)
+        self.decision.score(slot, 0, ceiling)
     }
 
     #[cfg(test)]
@@ -954,7 +954,7 @@ impl Search<'_> {
                 let mut skip = Inter::new(Layout::Whole)?;
                 skip.skip = true;
                 skip.parts.first_mut().ok_or(Error::Internal)?.mv = mv;
-                match self.evaluate(slots.trial(), &skip) {
+                match self.evaluate(slots.trial(), &skip, None) {
                     Ok(()) => {
                         let trial = slots.trial();
                         let quiet = self.quiet(trial)?;
@@ -966,7 +966,7 @@ impl Search<'_> {
                         let mut inter = Inter::new(Layout::Whole)?;
                         inter.parts.first_mut().ok_or(Error::Internal)?.mv = mv;
                         coded = Some(mv);
-                        match self.evaluate(slots.trial(), &inter) {
+                        match self.evaluate(slots.trial(), &inter, None) {
                             Ok(()) => {
                                 settled = slots.trial().key.cost >= cost;
                                 slots.keep();
@@ -1057,7 +1057,8 @@ impl Search<'_> {
             {
                 continue;
             }
-            match self.evaluate(slots.trial(), &plan.inter) {
+            let ceiling = super::ceiling(slots, floor);
+            match self.evaluate(slots.trial(), &plan.inter, ceiling) {
                 Ok(()) => slots.keep(),
                 Err(Error::Coefficient | Error::Syntax) => {}
                 Err(Error::MacroblockLimit) => *refusal = Error::MacroblockLimit,
