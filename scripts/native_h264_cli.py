@@ -224,10 +224,60 @@ def cavlc_slices(stream):
     return count
 
 
+def output_positions(units):
+    """The output position of each picture of a Main-profile Annex B
+    stream, in decoding order, from its picture order count (clause 8.2.1):
+    pictures before an IDR picture come before it, and pictures between two
+    IDR pictures are output in order of their counts."""
+    sps = next(n for n in units if n[0] & 31 == 7)
+    r = syntax.rbsp(sps)
+    r.u(24), r.ue()
+    frame_num_bits = r.ue() + 4
+    poc_type = r.ue()
+    lsb_bits = r.ue() + 4 if poc_type == 0 else 0
+    counts, periods = [], []
+    msb = previous = 0
+    for nal in units:
+        if nal[0] & 31 not in (1, 5):
+            continue
+        idr = nal[0] & 31 == 5
+        r = syntax.rbsp(syntax.cabac.strip_zero_words(nal)[0])
+        r.ue(), r.ue(), r.ue()
+        r.u(frame_num_bits)
+        if idr:
+            r.ue()
+            msb = previous = 0
+            periods.append(len(counts))
+        if poc_type == 0:
+            lsb, half = r.u(lsb_bits), 1 << (lsb_bits - 1)
+            if lsb < previous and previous - lsb >= half:
+                current = msb + 2 * half
+            elif lsb > previous and lsb - previous > half:
+                current = msb - 2 * half
+            else:
+                current = msb
+            if nal[0] & 0x60:
+                msb, previous = current, lsb
+            counts.append(current + lsb)
+        else:
+            counts.append(len(counts) - periods[-1])
+    positions = []
+    for start, end in zip(periods, periods[1:] + [len(counts)]):
+        period = counts[start:end]
+        ranks = sorted(range(len(period)), key=period.__getitem__)
+        if len(set(period)) != len(period):
+            raise ValueError('repeated picture order count')
+        rank = {index: start + order for order, index in enumerate(ranks)}
+        positions.extend(rank[index] for index in range(len(period)))
+    return positions
+
+
 def same_head_pictures(driver, ffmpeg, ffprobe, command, output, cache):
     """The coded pictures of a native MP4 against the same head's encoder
     driver on the decoded source, at the command's rate, with deblocking and
-    the native IDR interval of 250. Returns the driver's reconstruction."""
+    the native IDR interval of 250. Each sample's presentation time must be
+    the one at the output position its picture order count gives. Returns
+    the driver's reconstruction."""
     command = [str(part) for part in command]
     source = Path(command[command.index('-i') + 1])
     stream, = json.loads(run([ffprobe, '-v', 'error', '-select_streams', 'v:0', '-show_entries',
@@ -254,6 +304,12 @@ def same_head_pictures(driver, ffmpeg, ffprobe, command, output, cache):
          f'{output.name}: same-head coded slices')
     same(sorted(set(n for n in stored if n[0] & 31 == 8)), sorted(set(n for n in pictures if n[0] & 31 == 8)),
          f'{output.name}: same-head picture parameter sets')
+    times = [int(packet['pts']) for packet in json.loads(run(
+        [ffprobe, '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'packet=pts', '-of', 'json',
+         output]).stdout)['packets']]
+    presented = sorted(times)
+    same(times, [presented[k] for k in output_positions(annexb_units(elementary.read_bytes()))],
+         f'{output.name}: presentation time of each coded picture')
     return reconstruction
 
 
@@ -451,6 +507,26 @@ def terminal_duration(data, ticks):
         struct.pack_into('>I', changed, start - 8, end - start + 16)
         for parent_start, parent_end in parents:
             struct.pack_into('>I', changed, parent_start - 8, parent_end - parent_start + 16)
+    return bytes(changed)
+
+
+def media_clock(data, timescale, delta):
+    """`data`, a generated one-track MP4 with one duration run, with its
+    media timescale and sample duration replaced."""
+    media = None
+    for kind in (b'moov', b'trak', b'mdia'):
+        media = track_boxes.child(data, media or (0, len(data)), kind)
+    header = track_boxes.child(data, media, b'mdhd')
+    table = track_boxes.child(data, track_boxes.child(data, track_boxes.child(data, media, b'minf'), b'stbl'), b'stts')
+    if header is None or table is None or table[1] - table[0] != 16:
+        raise ValueError('expected a generated media header and one duration run')
+    changed = bytearray(data)
+    count = struct.unpack_from('>I', data, table[0] + 8)[0]
+    if data[header[0]] == 1:
+        struct.pack_into('>IQ', changed, header[0] + 20, timescale, count * delta)
+    else:
+        struct.pack_into('>II', changed, header[0] + 12, timescale, count * delta)
+    struct.pack_into('>I', changed, table[0] + 12, delta)
     return bytes(changed)
 
 
@@ -938,6 +1014,23 @@ def verify(args):
     compare(variable, (), 'matroska-variable-clock', 'mkv')
     rounded = source('rounded-clock', rate='30000/1001', extra=('-video_track_timescale', '1000'))
     compare(rounded, (), 'rounded-clock')
+    for label, timescale, reordered in (('wide-clock', 1_200_000_000, False), ('signed-clock', 600_000_000, False),
+                                        ('narrow-clock', 500_000_000, True)):
+        generated = source(label + '-source', rate='1/2', extra=('-use_editlist', '0', '-video_track_timescale', '1000000000'))
+        clock = root / f'{label}.mp4'
+        clock.write_bytes(media_clock(generated.read_bytes(), timescale, 2 * timescale))
+        output = root / f'{label}-native.mp4'
+        run([args.candidate, '--native-h264-encoder', 'ffmpeg', '-i', clock, '-an', '-c:v', 'libx264', output],
+            env=native_only)
+        packets = json.loads(run([tools.ffprobe, '-v', 'error', '-show_entries', 'packet=pts,dts',
+                                  '-of', 'json', output]).stdout)['packets']
+        same(sorted(int(p['pts']) for p in packets), [2 * timescale * i for i in range(4)], f'{label} presentation times')
+        same(any(p['pts'] != p['dts'] for p in packets), reordered, f'{label} reordering')
+        decoded = run([tools.ffmpeg, '-v', 'error', '-xerror', '-i', output, '-f', 'rawvideo', '-']).stdout
+        own = run([args.candidate, 'ffmpeg', '-i', output, '-an', '-c:v', 'rawvideo', '-pix_fmt', 'yuv420p',
+                   '-f', 'rawvideo', '-'], env=native_only).stdout
+        same(len(decoded), 4 * 18 * 34 * 3 // 2, f'{label} decoded pictures')
+        same(own, decoded, f'{label} CoreAV decoder against the pinned decoder')
     for label, parameters in [
         ('zero-duration-new-rate', dict(rate='25', frames=1, extra=('-video_track_timescale', '25'))),
         ('zero-duration-new-aspect', dict(frames=1, extra=('-video_track_timescale', '30', '-vf', 'setsar=4/3'))),

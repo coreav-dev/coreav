@@ -118,6 +118,32 @@ def generated_opus_matroska(*, delay=6_500_000, padding=13_500_000):
     return element(0x1a45dfa3, b'') + element(0x18538067, segment)
 
 
+
+def nal(header, *fields):
+    bits = ''
+    for kind, value in fields:
+        if kind == 'ue':
+            code = format(value + 1, 'b')
+            bits += '0' * (len(code) - 1) + code
+        else:
+            bits += format(value, f'0{kind}b')
+    bits += '1'
+    bits += '0' * (-len(bits) % 8)
+    return bytes([header]) + int(bits, 2).to_bytes(len(bits) // 8, 'big')
+
+
+def sps_nal():
+    return nal(0x67, (24, 0x4d4033), ('ue', 0), ('ue', 0), ('ue', 0), ('ue', 0))
+
+
+def idr_slice(identity):
+    return nal(0x65, ('ue', 0), ('ue', 7), ('ue', 0), (4, 0), ('ue', identity), (4, 0))
+
+
+def slice_nal(reference, frame_num, lsb):
+    return nal(0x41 if reference else 0x01, ('ue', 0), ('ue', 5 if reference else 6), ('ue', 0), (4, frame_num),
+               (4, lsb))
+
 class NativeCli(unittest.TestCase):
     def test_actual_driver_audio_commands_follow_the_shared_oracle_input_policy(self):
         driver = ROOT / 'scripts/native_h264_cli.py'
@@ -631,42 +657,58 @@ class NativeCli(unittest.TestCase):
             with self.subTest(change=change):
                 self.assertNotEqual(cli.mp4_structure(mp4(**change)), original)
 
+    def test_output_positions_follow_picture_order_counts_across_wraps_and_idr_pictures(self):
+        slices = [idr_slice(0)] + [slice_nal(ref, frame, poc) for ref, frame, poc in (
+            (True, 1, 4), (False, 2, 2), (True, 2, 8), (False, 3, 6), (True, 3, 12), (False, 4, 10),
+            (True, 4, 0), (False, 5, 14), (True, 5, 4), (False, 6, 2))] + [idr_slice(1), slice_nal(True, 1, 2)]
+        self.assertEqual(cli.output_positions([sps_nal()] + slices), [0, 2, 1, 4, 3, 6, 5, 8, 7, 10, 9, 11, 12])
+        with self.assertRaisesRegex(ValueError, 'repeated picture order count'):
+            cli.output_positions([sps_nal(), idr_slice(0), slice_nal(True, 1, 0)])
+
     def test_same_head_pictures_reject_other_or_damaged_coded_pictures(self):
-        sps, pps, other_pps = b'\x67\x4d\x40\x33', b'\x68\xce', b'\x68\x4b'
-        idr, p_slice = b'\x65\x88\x84\x21', b'\x41\x9a\x22'
-        reference = b''.join(b'\0\0\0\1' + n for n in (sps, pps, other_pps, idr, sps, pps, p_slice))
-        changed_vui = b'\x67\x4d\x40\x33\x99'
-        cases = [(reference, None),
-                 (b''.join(b'\0\0\0\1' + n for n in (changed_vui, pps, other_pps, idr, p_slice)), None),
-                 (b''.join(b'\0\0\0\1' + n for n in (sps, pps, other_pps, idr, b'\x41\x9a\x23')), 'coded slices'),
-                 (b''.join(b'\0\0\0\1' + n for n in (sps, pps, other_pps, idr)), 'coded slices'),
-                 (b''.join(b'\0\0\0\1' + n for n in (sps, pps, idr, p_slice)), 'picture parameter sets')]
-        for stored, failure in cases:
+        sps, pps, other_pps = sps_nal(), b'\x68\xce', b'\x68\x4b'
+        idr, p_slice, b_slice = idr_slice(0), slice_nal(True, 1, 4), slice_nal(False, 2, 2)
+        reference = b''.join(b'\0\0\0\1' + n for n in (sps, pps, other_pps, idr, p_slice, b_slice))
+        changed_vui = sps + b'\x99'
+        damaged = p_slice[:-1] + bytes([p_slice[-1] ^ 1])
+        cases = [(reference, None, (0, 1024, 512)),
+                 (b''.join(b'\0\0\0\1' + n for n in (changed_vui, pps, other_pps, idr, p_slice, b_slice)), None,
+                  (0, 1024, 512)),
+                 (reference, 'presentation time of each coded picture', (0, 512, 1024)),
+                 (b''.join(b'\0\0\0\1' + n for n in (sps, pps, other_pps, idr, damaged, b_slice)), 'same-head coded slices',
+                  (0, 1024, 512)),
+                 (b''.join(b'\0\0\0\1' + n for n in (sps, pps, other_pps, idr, p_slice)), 'same-head coded slices',
+                  (0, 1024, 512)),
+                 (b''.join(b'\0\0\0\1' + n for n in (sps, pps, idr, p_slice, b_slice)),
+                  'same-head picture parameter sets', (0, 1024, 512))]
+        for stored, failure, times in cases:
             with tempfile.TemporaryDirectory() as directory, self.subTest(failure=failure, stored=stored[-4:]):
                 root = pathlib.Path(directory)
                 calls = []
 
                 def execute(argv):
                     calls.append(argv)
+                    if argv[0] == 'ffprobe' and 'packet=pts' in argv:
+                        return mock.Mock(stdout=cli.json.dumps({'packets': [{'pts': t} for t in times]}))
                     if argv[0] == 'ffprobe':
                         return mock.Mock(stdout=cli.json.dumps(
-                            {'streams': [{'width': 16, 'height': 16, 'nb_read_packets': '2'}]}))
+                            {'streams': [{'width': 16, 'height': 16, 'nb_read_packets': '3'}]}))
                     if argv[0] == 'driver':
                         pathlib.Path(argv[6]).write_bytes(reference)
                     elif '-bsf:v' in argv:
                         pathlib.Path(argv[-1]).write_bytes(stored)
                     else:
-                        pathlib.Path(argv[-1]).write_bytes(bytes(2 * 384))
+                        pathlib.Path(argv[-1]).write_bytes(bytes(3 * 384))
 
                 command = ['-i', root / 'source.mp4', '-an', '-c:v', 'libx264', '-qp', 30, root / 'out.mp4']
                 with mock.patch.object(cli, 'run', side_effect=execute):
                     if failure is None:
                         cli.same_head_pictures('driver', 'ffmpeg', 'ffprobe', command, root / 'out.mp4', {})
                     else:
-                        with self.assertRaisesRegex(ValueError, f'out.mp4: same-head {failure} differs'):
+                        with self.assertRaisesRegex(ValueError, f'out.mp4: {failure} differs'):
                             cli.same_head_pictures('driver', 'ffmpeg', 'ffprobe', command, root / 'out.mp4', {})
                 driver, = [c for c in calls if c[0] == 'driver']
-                self.assertEqual(driver[1:5], [16, 16, '30', 2])
+                self.assertEqual(driver[1:5], [16, 16, '30', 3])
                 self.assertEqual(driver[-2:], ['true', 250])
 
     def test_rate_argument_and_cavlc_slice_count_follow_the_command_and_stream(self):
