@@ -5254,7 +5254,7 @@ mod tests {
                 let mut parallel = BUDGET;
                 assert!(
                     frame
-                        .decode_tiles(&inputs, None, &mut parallel, 0, usize::MAX, threads)?
+                        .decode_tiles(&inputs, None, &mut parallel, 0, usize::MAX, threads, None)?
                         .is_some()
                 );
                 assert_eq!(frame.workers, threads.min(tasks));
@@ -5265,7 +5265,7 @@ mod tests {
                 let mut allowance = BUDGET - budget;
                 assert!(
                     exact
-                        .decode_tiles(&inputs, None, &mut allowance, 0, usize::MAX, threads)?
+                        .decode_tiles(&inputs, None, &mut allowance, 0, usize::MAX, threads, None)?
                         .is_some()
                 );
                 assert_eq!(allowance, 0);
@@ -5273,7 +5273,7 @@ mod tests {
                 let mut short = Frame::new(&inputs[0], 0, usize::MAX)?;
                 let mut allowance = BUDGET - budget - 1;
                 assert_eq!(
-                    short.decode_tiles(&inputs, None, &mut allowance, 0, usize::MAX, threads),
+                    short.decode_tiles(&inputs, None, &mut allowance, 0, usize::MAX, threads, None),
                     Ok(None)
                 );
                 assert_eq!(allowance, BUDGET - budget - 1);
@@ -5310,7 +5310,7 @@ mod tests {
                 frame.test_hook = Some(std::sync::Arc::new(TestHook::new(fault, false)));
                 let mut budget = BUDGET;
                 assert_eq!(
-                    frame.decode_tiles(&inputs, None, &mut budget, 0, usize::MAX, threads),
+                    frame.decode_tiles(&inputs, None, &mut budget, 0, usize::MAX, threads, None),
                     Ok(None)
                 );
                 assert_eq!(budget, BUDGET);
@@ -5347,7 +5347,7 @@ mod tests {
         let mut frame = Frame::new(&inputs[0], 0, usize::MAX)?;
         let mut budget = BUDGET;
         assert_eq!(
-            frame.decode_tiles(&inputs, None, &mut budget, 0, usize::MAX, 4),
+            frame.decode_tiles(&inputs, None, &mut budget, 0, usize::MAX, 4, None),
             Ok(None)
         );
         let result = inputs
@@ -5361,16 +5361,103 @@ mod tests {
         frame.deadline = Some(std::time::Instant::now());
         let mut budget = BUDGET;
         assert_eq!(
-            frame.decode_tiles(&inputs, None, &mut budget, 0, usize::MAX, 4),
+            frame.decode_tiles(&inputs, None, &mut budget, 0, usize::MAX, 4, None),
             Ok(None)
         );
         assert_eq!(budget, BUDGET);
         let mut small = 2;
         assert_eq!(
-            frame.decode_tiles(&inputs, None, &mut small, 0, usize::MAX, 4),
+            frame.decode_tiles(&inputs, None, &mut small, 0, usize::MAX, 4, None),
             Ok(None)
         );
         assert_eq!(small, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn reused_tile_pictures_decode_like_new_ones() -> Result<()> {
+        let uniform = fixture(64, 32, 8, false, 4)?;
+        let mut spaced = fixture(80, 32, 8, false, 3)?;
+        spaced.pps.uniform_tiles = false;
+        spaced.pps.column_width[..2].copy_from_slice(&[1, 3]);
+        spaced.layout = Layout::new(&spaced.sps, &spaced.pps)?;
+        let four: Slices<'_> = &[(0, 2, false), (2, 2, false), (4, 2, false), (6, 2, false)];
+        let dependent: Slices<'_> = &[
+            (0, 1, false),
+            (1, 1, true),
+            (2, 1, false),
+            (3, 1, true),
+            (4, 2, false),
+            (6, 1, false),
+            (7, 1, true),
+        ];
+        let ten: Slices<'_> = &[
+            (0, 1, false),
+            (1, 1, false),
+            (2, 1, false),
+            (3, 1, false),
+            (4, 1, false),
+            (5, 1, false),
+            (6, 1, false),
+            (7, 1, false),
+            (8, 1, false),
+            (9, 1, false),
+        ];
+        let mut corrupt = tile_slices(&uniform, four)?;
+        let last = corrupt[1].rbsp.len() - 2;
+        corrupt[1].rbsp[last] = 0;
+        corrupt[1].original = escaped(&corrupt[1].rbsp);
+        let pictures = [
+            (&uniform, tile_slices(&uniform, four)?, false, 3),
+            (&uniform, tile_slices(&uniform, dependent)?, true, 3),
+            (&uniform, corrupt, true, 3),
+            (&uniform, tile_slices(&uniform, four)?, true, 3),
+            (&spaced, tile_slices(&spaced, ten)?, false, 2),
+            (&spaced, tile_slices(&spaced, ten)?, true, 2),
+        ];
+        let mut cache = super::super::Cache::default();
+        for (fixture, slices, warm, private) in &pictures {
+            for frame in cache.frames_for_test() {
+                for plane in &mut frame.planes {
+                    plane.fill(0x3ff);
+                }
+                frame.cells.fill(super::super::Cell {
+                    reconstructed: 7,
+                    slice: 9,
+                    depth: 3,
+                    qp: 40,
+                    skipped: true,
+                    ..super::super::Cell::empty()
+                });
+                for ctu in &mut frame.filter_ctus {
+                    ctu.seen = true;
+                }
+            }
+            let inputs = tile_inputs(fixture, slices);
+            let (result, serial, budget) = serial_tiles(&inputs, usize::MAX);
+            let hits = cache.hits();
+            let mut frame = Frame::new(&inputs[0], 0, usize::MAX)?;
+            let mut remaining = BUDGET;
+            let tiled = frame.decode_tiles(
+                &inputs,
+                None,
+                &mut remaining,
+                0,
+                usize::MAX,
+                4,
+                Some(&mut cache),
+            )?;
+            assert_eq!(cache.hits(), hits + usize::from(*warm));
+            assert_eq!(cache.frames_for_test().len(), *private);
+            if result.is_err() {
+                assert_eq!(tiled, None);
+                assert_eq!(remaining, BUDGET);
+                continue;
+            }
+            assert!(tiled.is_some());
+            assert_eq!(remaining, budget);
+            assert_same_tiles(&frame, &serial);
+        }
         Ok(())
     }
 
@@ -5388,7 +5475,7 @@ mod tests {
         assert_eq!(result, Ok(()));
         let mut remaining = BUDGET;
         assert_eq!(
-            frame.decode_tiles(&inputs, None, &mut remaining, 0, limit, 4),
+            frame.decode_tiles(&inputs, None, &mut remaining, 0, limit, 4, None),
             Ok(None)
         );
         assert_eq!(remaining, BUDGET);
@@ -5397,6 +5484,36 @@ mod tests {
         }
         assert_eq!(remaining, budget);
         assert_same_tiles(&frame, &serial);
+        let workers = |limit: usize, cache: Option<&mut super::super::Cache>| -> Result<_> {
+            let mut frame = Frame::new(&inputs[0], 0, usize::MAX)?;
+            let mut remaining = BUDGET;
+            let tiled = frame.decode_tiles(&inputs, None, &mut remaining, 0, limit, 4, cache)?;
+            Ok(tiled.map(|_| frame.workers))
+        };
+        let seeded = || -> Result<_> {
+            let mut cache = super::super::Cache::default();
+            assert_eq!(workers(usize::MAX, Some(&mut cache))?, Some(4));
+            Ok(cache)
+        };
+        let (mut low, mut high) = (limit, usize::MAX >> 8);
+        while low + 1 < high {
+            let middle = low + (high - low) / 2;
+            if workers(middle, None)? == Some(4) {
+                high = middle;
+            } else {
+                low = middle;
+            }
+        }
+        let mut cache = seeded()?;
+        assert_ne!(workers(high - 1, None)?, Some(4));
+        assert_eq!(
+            workers(high - 1, Some(&mut cache))?,
+            workers(high - 1, None)?
+        );
+        let mut cache = seeded()?;
+        let hits = cache.hits();
+        assert_eq!(workers(high, Some(&mut cache))?, Some(4));
+        assert_eq!(cache.hits(), hits + 1);
         Ok(())
     }
 

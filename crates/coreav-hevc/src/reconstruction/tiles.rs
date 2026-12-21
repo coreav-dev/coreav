@@ -1,5 +1,5 @@
 use super::{
-    Cell, Frame, InterStats, Memory, caught,
+    Cache, Cell, Frame, InterStats, Memory, allocation_bytes, caught,
     filter::Ctu,
     syntax::{Checkpoint, Contexts, Qp},
 };
@@ -194,12 +194,22 @@ impl Frame {
         Ok(())
     }
 
+    fn reset_tile_worker(&mut self, source: &Frame) {
+        self.reset_private(source);
+        self.cells.fill(Cell::empty());
+        self.filter_ctus.fill(Ctu::default());
+    }
+
     fn reset_tiles(&mut self, initial: State) {
         self.cells.fill(Cell::empty());
         self.filter_ctus.fill(Ctu::default());
         self.restore(initial);
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "same slice and resource boundary as serial reconstruction"
+    )]
     pub(crate) fn decode_tiles<S: SliceSource>(
         &mut self,
         slices: &[S],
@@ -208,6 +218,7 @@ impl Frame {
         fixed: usize,
         limit: usize,
         threads: usize,
+        mut cache: Option<&mut Cache>,
     ) -> Result<Option<usize>> {
         let Some(first) = slices.first() else {
             return Ok(None);
@@ -258,18 +269,34 @@ impl Frame {
             reserve(&mut outcomes, tasks.len(), &mut memory)?;
             outcomes.extend(tasks.iter().map(|_| Mutex::new(None)));
             memory.charge(count * scratch)?;
+            let warm = match cache.as_deref_mut() {
+                Some(cache) => cache.take(self, count)?,
+                None => None,
+            };
             let mut frames = Vec::new();
-            reserve(&mut frames, count - 1, &mut memory)?;
-            for _ in 1..count {
-                memory.charge(STACK_BYTES)?;
-                let mut frame = Self::allocate(&first, self.reference, memory.used, limit, None)?;
-                frame.deadline = self.deadline;
-                #[cfg(test)]
-                {
-                    frame.test_hook = self.test_hook.clone();
+            if let Some(mut warm) = warm {
+                memory.charge(allocation_bytes(&warm)?)?;
+                for frame in &mut warm {
+                    memory.charge(STACK_BYTES)?;
+                    memory.charge(frame.heap_bytes()?)?;
+                    frame.reset_tile_worker(self);
                 }
-                memory.charge(frame.heap_bytes()?)?;
-                frames.push(frame);
+                Memory::new(memory.used, limit)?.charge(first.scratch_bytes)?;
+                frames = warm;
+            } else {
+                reserve(&mut frames, count - 1, &mut memory)?;
+                for _ in 1..count {
+                    memory.charge(STACK_BYTES)?;
+                    let mut frame =
+                        Self::allocate(&first, self.reference, memory.used, limit, None)?;
+                    frame.deadline = self.deadline;
+                    #[cfg(test)]
+                    {
+                        frame.test_hook = self.test_hook.clone();
+                    }
+                    memory.charge(frame.heap_bytes()?)?;
+                    frames.push(frame);
+                }
             }
             Ok((tasks, outcomes, frames, memory.used, scratch))
         })();
@@ -335,6 +362,9 @@ impl Frame {
             }
             Ok(previous.map(|state| (state, summary, consumed)))
         })();
+        if let Some(cache) = cache {
+            cache.store(frames);
+        }
         let Ok::<_, Error>(Some((last, summary, consumed))) = merged else {
             self.reset_tiles(initial);
             return Ok(None);

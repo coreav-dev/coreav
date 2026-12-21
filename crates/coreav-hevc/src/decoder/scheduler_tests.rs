@@ -1712,7 +1712,7 @@ fn decode_rows(
     rows: usize,
     limits: DecodeLimits,
     native: bool,
-) -> (Result<DecodeSummary>, Vec<Output>) {
+) -> (Result<DecodeSummary>, Vec<Output>, usize) {
     let mut decoder = test_decoder(limits);
     let mut output = Vec::new();
     let mut sink = NativeRowsSink {
@@ -1753,7 +1753,11 @@ fn decode_rows(
         }
     })();
     output.append(&mut sink.output);
-    (result, output)
+    let reuses = decoder
+        .session
+        .first()
+        .map_or(0, |session| session.pictures.frame.scheduler.tiles.hits());
+    (result, output, reuses)
 }
 
 #[cfg(feature = "native-hevc-rows-private")]
@@ -1813,7 +1817,7 @@ fn tiled_row_pictures_decode_identically_at_every_thread_count() -> Result<()> {
         ),
     ] {
         let nals = stream_tiles(predicted, rows, 4, Some(tiles))?;
-        let (serial, expected) = decode_rows(&nals, rows as usize, limits(1), false);
+        let (serial, expected, _) = decode_rows(&nals, rows as usize, limits(1), false);
         let serial = serial?;
         assert_eq!(expected.len(), 2);
         assert_eq!(
@@ -1826,17 +1830,19 @@ fn tiled_row_pictures_decode_identically_at_every_thread_count() -> Result<()> {
             "{:?}",
             serial.reconstruction.deblock_changed_samples
         );
-        let (one, baseline) = decode_rows(&nals, rows as usize, limits(1), true);
+        let (one, baseline, _) = decode_rows(&nals, rows as usize, limits(1), true);
         let one = one?;
         assert_eq!(baseline, expected);
         assert_eq!(semantic(one), semantic(serial));
         for threads in [2, 4, 8] {
-            let (summary, output) = decode_rows(&nals, rows as usize, limits(threads), true);
+            let (summary, output, reuses) =
+                decode_rows(&nals, rows as usize, limits(threads), true);
             let summary = summary?;
             assert_eq!(output, baseline);
             assert_eq!(semantic(summary), semantic(one));
             assert_eq!(summary.parallel_pictures, 2);
             assert!(summary.max_workers > 1);
+            assert_eq!(reuses, 1);
         }
     }
     let mut nals = stream_tiles(
@@ -1852,13 +1858,107 @@ fn tiled_row_pictures_decode_identically_at_every_thread_count() -> Result<()> {
     let middle = nals.get_mut(3 + 8 + 4).ok_or(Error::Internal("test_nal"))?;
     let last = middle.len() - 2;
     middle[last] = 0;
-    let (serial, expected) = decode_rows(&nals, 8, limits(1), false);
+    let (serial, expected, _) = decode_rows(&nals, 8, limits(1), false);
     assert!(serial.is_err());
     assert_eq!(expected.len(), 1);
     for threads in [2, 4, 8] {
-        let (result, output) = decode_rows(&nals, 8, limits(threads), true);
+        let (result, output, _) = decode_rows(&nals, 8, limits(threads), true);
         assert_eq!(result.map(semantic), serial.map(semantic));
         assert_eq!(output, expected);
     }
+    Ok(())
+}
+
+#[test]
+fn retained_tile_pictures_count_until_released() -> Result<()> {
+    let mut scheduler = Scheduler::default();
+    assert_eq!(scheduler.bytes(None)?, 0);
+    scheduler
+        .tiles
+        .frames_for_test()
+        .try_reserve_exact(3)
+        .map_err(|_| Error::Limit("picture_allocation"))?;
+    let retained = scheduler.tiles.bytes()?;
+    assert!(retained >= 3 * core::mem::size_of::<Frame>());
+    assert_eq!(scheduler.bytes(None)?, retained);
+    scheduler.release_tiles();
+    assert_eq!(scheduler.bytes(None)?, 0);
+    Ok(())
+}
+
+#[cfg(feature = "native-hevc-rows-private")]
+#[test]
+fn synchronized_and_rethreaded_sessions_retain_no_tile_pictures() -> Result<()> {
+    use raster::{Tiles, stream_tiles};
+    let mut nals = stream_tiles(
+        true,
+        8,
+        4,
+        Some(Tiles {
+            rows: 8,
+            across: true,
+            dependent: false,
+        }),
+    )?
+    .into_iter()
+    .enumerate()
+    .map(|(index, nal)| (nal, index.saturating_sub(3) / 8))
+    .collect::<Vec<_>>();
+    let mut delimiter = Writer::default();
+    delimiter.u(3, 0);
+    let delimiter = pcm::escaped(35, &delimiter.rbsp());
+    nals.insert(3 + 2 * 8, (delimiter.clone(), 1));
+    nals.insert(3 + 8, (delimiter, 1));
+    let limits = DecodeLimits {
+        threads: 4,
+        max_memory_bytes: 128 << 20,
+        ..DecodeLimits::default()
+    };
+    let retained = |decoder: &PictureDecoder| -> Result<usize> {
+        let Some(session) = decoder.session.first() else {
+            return Ok(0);
+        };
+        let scheduler = &session.pictures.frame.scheduler;
+        scheduler
+            .jobs
+            .iter()
+            .try_fold(scheduler.tiles.bytes()?, |total, job| {
+                let outcome = match &job.outcome {
+                    Some(Ok(outcome)) => outcome.tiles.bytes()?,
+                    _ => 0,
+                };
+                Ok(total + outcome)
+            })
+    };
+    let mut reached = 0;
+    for boundary in 0..=nals.len() {
+        for rethread in [false, true] {
+            let mut decoder = test_decoder(limits);
+            let mut sink = NativeRowsSink {
+                headers: Vec::new(),
+                output: Vec::new(),
+                packet: nals.iter().map(|(nal, _)| nal.len() + 4).sum(),
+            };
+            for (nal, picture) in nals.iter().take(boundary) {
+                decoder.read_nal_rows(
+                    nal,
+                    Some(*picture as i64),
+                    Some(*picture as u64),
+                    &mut sink,
+                )?;
+            }
+            if rethread {
+                decoder = decoder.with_threads(4);
+            } else {
+                decoder.synchronize_pending()?;
+            }
+            assert_eq!(retained(&decoder)?, 0, "{boundary} {rethread}");
+            let Some(session) = decoder.session.first() else {
+                continue;
+            };
+            reached += session.pictures.frame.scheduler.tiles.hits();
+        }
+    }
+    assert!(reached > 0);
     Ok(())
 }

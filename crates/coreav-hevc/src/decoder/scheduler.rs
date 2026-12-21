@@ -388,6 +388,7 @@ struct Work {
     threads: usize,
     execution: Arc<Mutex<Execution>>,
     overlap: Arc<AtomicBool>,
+    tiles: Cache,
     #[cfg(all(feature = "native-hevc-rows-private", feature = "test-support"))]
     row_mode: bool,
 }
@@ -396,6 +397,7 @@ pub(super) struct Outcome {
     picture: PictureOutcome,
     pub(super) consumed: u64,
     overlap: bool,
+    tiles: Cache,
     #[cfg(all(feature = "native-hevc-rows-private", feature = "test-support"))]
     row_overlap: bool,
 }
@@ -443,6 +445,7 @@ impl Work {
                     },
                     consumed: 0,
                     overlap: false,
+                    tiles: self.tiles,
                     #[cfg(all(feature = "native-hevc-rows-private", feature = "test-support"))]
                     row_overlap: false,
                 };
@@ -451,6 +454,7 @@ impl Work {
             execution.maximum = execution.maximum.max(count + 1);
         }
         let mut budget = self.budget;
+        let mut tiles = self.tiles;
         let fixed = self
             .operations
             .capacity()
@@ -484,6 +488,7 @@ impl Work {
                                     fixed,
                                     self.reservation,
                                     self.threads,
+                                    Some(&mut tiles),
                                 )?
                                 .map(|_| last.hash)
                         }
@@ -585,6 +590,7 @@ impl Work {
             picture,
             consumed: self.budget - budget,
             overlap: self.overlap.load(Ordering::Relaxed),
+            tiles,
             #[cfg(all(feature = "native-hevc-rows-private", feature = "test-support"))]
             row_overlap,
         }
@@ -625,6 +631,7 @@ pub(super) struct Scheduler {
     scratch: usize,
     execution: Option<Arc<Mutex<Execution>>>,
     failure: Option<Error>,
+    tiles: Cache,
     #[cfg(feature = "native-hevc-rows-private")]
     pub(super) rows: Option<Box<[super::rows::Rows; 1]>>,
     #[cfg(test)]
@@ -793,6 +800,15 @@ impl Scheduler {
         self.jobs.len() >= threads
     }
 
+    pub(super) fn release_tiles(&mut self) {
+        self.tiles.clear();
+        for job in &mut self.jobs {
+            if let Some(Ok(outcome)) = &mut job.outcome {
+                outcome.tiles.clear();
+            }
+        }
+    }
+
     pub(super) fn current_reservation(&self) -> usize {
         self.reservation
     }
@@ -816,7 +832,8 @@ impl Scheduler {
     pub(super) fn bytes(&self, dpb: Option<&Dpb>) -> Result<usize> {
         let mut bytes = self.jobs.capacity() * core::mem::size_of::<Job>();
         bytes = bytes
-            .checked_add(self.reservation)
+            .checked_add(self.tiles.bytes()?)
+            .and_then(|bytes| bytes.checked_add(self.reservation))
             .ok_or(Error::Limit("reconstruction_memory"))?;
         for job in &self.jobs {
             bytes = bytes
@@ -932,6 +949,9 @@ impl Scheduler {
                         .unwrap_or_else(|error| error.into_inner())
                         .maximum,
                 );
+            }
+            if job.exclusive {
+                self.tiles = outcome.tiles;
             }
             match outcome.picture {
                 PictureOutcome::Whole(mut frame, _) => {
@@ -1172,6 +1192,7 @@ impl Scheduler {
 
     pub(super) fn run_current(&mut self, frame: Frame, finalize: bool, budget: u64) -> Outcome {
         crate::thread_diagnostic!(event CallerJob);
+        self.release_tiles();
         let execution = self
             .execution
             .get_or_insert_with(|| Arc::new(Mutex::new(Execution::default())));
@@ -1186,6 +1207,7 @@ impl Scheduler {
             threads: 1,
             execution: Arc::clone(execution),
             overlap: Arc::new(AtomicBool::new(false)),
+            tiles: Cache::default(),
             #[cfg(all(feature = "native-hevc-rows-private", feature = "test-support"))]
             row_mode: false,
         }
@@ -1380,6 +1402,12 @@ impl Scheduler {
             threads: tiles.0,
             execution: Arc::clone(execution),
             overlap: Arc::new(AtomicBool::new(false)),
+            tiles: if tiles.0 > 1 {
+                core::mem::take(&mut self.tiles)
+            } else {
+                self.release_tiles();
+                Cache::default()
+            },
             #[cfg(all(feature = "native-hevc-rows-private", feature = "test-support"))]
             row_mode,
         };
