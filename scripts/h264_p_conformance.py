@@ -202,6 +202,8 @@ class Picture:
         self.counts.append(count)
         self.bits.append(bits)
         self.modes[mode] += 1
+        for s in subtypes:
+            self.modes[('sub_8x8', 'sub_8x4', 'sub_4x8', 'sub_4x4')[s]] += 1
         self.partitions.append({'mode': mode, 'subtypes': list(subtypes)})
 
     def skip(self, address):
@@ -233,8 +235,6 @@ class Picture:
                 subtypes = [bounded(r.ue(), 0, 3, 'sub_mb_type') for _ in range(4)]
                 count = sum(SUBCOUNTS[s] for s in subtypes)
                 mode = 'P_8x8'
-                for s in subtypes:
-                    self.modes[('sub_8x8', 'sub_8x4', 'sub_4x8', 'sub_4x4')[s]] += 1
             else:
                 count = (1, 2, 2)[t]
                 mode = ('P_L0_16x16', 'P_L0_16x8', 'P_L0_8x16')[t]
