@@ -900,8 +900,16 @@ struct Slot(Box<[Candidate; 1]>);
 
 impl Slot {
     fn new() -> Result<Self> {
+        let count = 1;
+        #[cfg(test)]
+        let count = if crate::tests::SLOT_RESERVE_REFUSED.get() {
+            usize::MAX
+        } else {
+            count
+        };
         let mut slot = Vec::new();
-        slot.try_reserve_exact(1).map_err(|_| Error::Allocation)?;
+        slot.try_reserve_exact(count)
+            .map_err(|_| Error::Allocation)?;
         slot.push(Candidate::empty());
         slot.into_boxed_slice()
             .try_into()
@@ -953,14 +961,11 @@ struct Slots {
 }
 
 impl Slots {
-    fn new() -> Self {
-        Self {
-            slots: [
-                Slot(Box::new([Candidate::empty()])),
-                Slot(Box::new([Candidate::empty()])),
-            ],
+    fn new(spares: &Spares) -> Result<Self> {
+        Ok(Self {
+            slots: [spares.take()?, spares.take()?],
             best: None,
-        }
+        })
     }
 
     fn clear(&mut self) {
@@ -1014,7 +1019,7 @@ impl Slots {
 }
 
 struct Workspace {
-    slots: Slots,
+    slots: Option<Slots>,
     motions: inter::Motions,
     prediction: levels::Prediction,
     scratch: Tile,
@@ -1023,7 +1028,7 @@ struct Workspace {
 impl Default for Workspace {
     fn default() -> Self {
         Self {
-            slots: Slots::new(),
+            slots: None,
             motions: inter::Motions::new(),
             prediction: levels::Prediction::empty(),
             scratch: Tile::empty(),
@@ -1380,13 +1385,13 @@ impl Decision<'_> {
 
 #[cfg(test)]
 impl Slots {
-    fn seeded(candidate: Option<Candidate>) -> Self {
-        let mut slots = Self::new();
+    fn seeded(candidate: Option<Candidate>) -> Result<Self> {
+        let mut slots = Self::new(&Spares::default())?;
         if let Some(candidate) = candidate {
             *slots.trial() = candidate;
             slots.keep();
         }
-        slots
+        Ok(slots)
     }
 }
 
@@ -1413,7 +1418,7 @@ impl Decision<'_> {
         best: &mut Option<Candidate>,
         refusal: &mut Error,
     ) -> Result<()> {
-        let mut slots = Slots::seeded(best.take());
+        let mut slots = Slots::seeded(best.take())?;
         let result = self.intra(&mut slots, base, cbases, a, scope, refusal);
         *best = slots.best().cloned();
         result

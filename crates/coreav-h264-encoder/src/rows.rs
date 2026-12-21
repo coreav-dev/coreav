@@ -183,6 +183,10 @@ pub(super) fn decide(
                 prediction,
                 scratch,
             } = workspace;
+            if slots.is_none() {
+                *slots = Some(Slots::new(&e.spare_decisions)?);
+            }
+            let slots = slots.as_mut().ok_or(Error::Internal)?;
             slots.clear();
             let mut refusal = Error::Coefficient;
             let scope = if slice.idr {

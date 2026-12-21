@@ -920,7 +920,7 @@ impl Search<'_> {
         best: &mut Option<Candidate>,
         refusal: &mut Error,
     ) -> Result<IntraScope> {
-        let mut slots = Slots::seeded(best.take());
+        let mut slots = Slots::seeded(best.take())?;
         let result = self.candidates(&mut slots, &mut Motions::new(), refusal);
         *best = slots.best().cloned();
         result

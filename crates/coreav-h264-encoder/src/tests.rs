@@ -6,6 +6,7 @@ use bits::{Bits, Sink};
 
 std::thread_local! {
     pub(crate) static MOTION_RESERVE_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static SLOT_RESERVE_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn settings(width: usize, height: usize, qp: u8) -> Settings {
@@ -908,6 +909,34 @@ fn references_are_kept_only_for_a_following_p_picture() {
             assert_eq!(encoder.reference.is_some(), *kept);
         }
         assert_eq!(encoder.encode(picture).unwrap_err(), Error::Limit);
+    }
+}
+
+#[test]
+fn refused_decision_storage_fails_without_advancing_sequence_state() {
+    let (width, height) = (64, 48);
+    let mut s = settings(width, height, 30);
+    s.gop = Gop::Fixed { idr_interval: 3 };
+    let mut encoder = Encoder::with_threads(s, Limits::default(), 1).unwrap();
+    let mut reference = Encoder::with_threads(s, Limits::default(), 1).unwrap();
+    for frame in 0..4 {
+        let raw: Vec<_> = (0..width * height * 3 / 2)
+            .map(|p| (70 + (p % width * 5 + p / width * 3 + frame * 11) % 89) as u8)
+            .collect();
+        let picture = raw_picture(&raw, width, height);
+        let motion = encoder.previous_motion.clone();
+        let count = encoder.previous_mv_count;
+        SLOT_RESERVE_REFUSED.set(true);
+        let refused = encoder.encode(picture);
+        SLOT_RESERVE_REFUSED.set(false);
+        assert_eq!(refused.unwrap_err(), Error::Allocation);
+        assert_eq!(encoder.previous_motion, motion);
+        assert_eq!(encoder.previous_mv_count, count);
+        let retried = encoder.encode(picture).unwrap();
+        let fresh = reference.encode(picture).unwrap();
+        assert_eq!(retried.nals, fresh.nals);
+        assert_eq!(retried.reconstruction, fresh.reconstruction);
+        assert_eq!(encoder.previous_motion, reference.previous_motion);
     }
 }
 
