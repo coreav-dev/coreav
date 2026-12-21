@@ -2,9 +2,7 @@
 
 use crate::motion::{MotionMb, Mv};
 use crate::{Error, Result};
-use coreav_kernels_h264::{
-    EdgeMut, EdgeParams, Kernels, Motion, Motions, Reach, StrengthMb, StrengthSide,
-};
+use coreav_kernels_h264::{EdgeMut, EdgeParams, Kernels, Reach};
 
 const ALPHA: [u8; 52] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 5, 6, 7, 8, 9, 10, 12, 13, 15, 17, 20,
@@ -50,62 +48,67 @@ pub(crate) fn nonzero(counts: &[u8; 16]) -> u16 {
         .fold(0, |mask, (i, &count)| mask | (u16::from(count != 0) << i))
 }
 
-fn motion(mv: Mv) -> Result<Motion> {
-    let half = |v: i32| i16::try_from(v).map_err(|_| Error::Internal);
-    Ok(Motion {
-        mv: [[half(mv.x)?, half(mv.y)?], [0, 0]],
-        ref_idx: [0, -1],
-        ref_slot: [0, 0],
-    })
+/// 1 where two blocks' vectors differ by four quarter samples or more in
+/// either component (clause 8.7.2.1).
+fn far(p: &Mv, q: &Mv) -> u16 {
+    let apart = |d: i32| d.wrapping_add(3) as u32 > 6;
+    u16::from(apart(q.x.wrapping_sub(p.x)) | apart(q.y.wrapping_sub(p.y)))
 }
 
-struct Blocks([Motion; 16]);
-
-impl Blocks {
-    fn new() -> Self {
-        Self([Motion::default(); 16])
+/// One direction's edges: bit `i` of a block mask is the boundary before
+/// block `i`, from its left (vertical) or upper (horizontal) neighbour
+/// block, which lies in `p` for the blocks of edge 0.
+fn direction(q: Side<'_>, p: Option<Side<'_>>, vertical: bool) -> [u32; 4] {
+    let (step, inside, outside, across) = if vertical {
+        (1, 0xeeee, 0x1111, 3)
+    } else {
+        (4, 0xfff0, 0x000f, 12)
+    };
+    let nz = q.nonzero;
+    let mut coef = (nz | nz << step) & inside;
+    if let Some(p) = p {
+        coef |= (nz | p.nonzero >> across) & outside;
     }
-
-    fn side(&mut self, side: Side<'_>) -> Result<StrengthSide<'_>> {
-        let intra = side.motion.intra;
-        let [first, ..] = side.motion.vectors;
-        let motion = if intra {
-            Motions::One(self.0.first().ok_or(Error::Internal)?)
-        } else if side.motion.vectors.iter().all(|&v| v == first) {
-            let one = self.0.first_mut().ok_or(Error::Internal)?;
-            *one = motion(first)?;
-            Motions::One(one)
+    let vectors = &q.motion.vectors;
+    let mut moved = 0;
+    for i in 0..16 {
+        let before = if (1 << i) & inside != 0 {
+            vectors.get(i - step)
         } else {
-            for (block, &mv) in self.0.iter_mut().zip(&side.motion.vectors) {
-                *block = motion(mv)?;
-            }
-            Motions::Each(&self.0)
+            p.and_then(|p| p.motion.vectors.get(i + across))
         };
-        Ok(StrengthSide {
-            motion,
-            nz: side.nonzero,
-            intra,
-        })
+        if let (Some(before), Some(block)) = (before, vectors.get(i)) {
+            moved |= far(before, block) << i;
+        }
     }
+    let moved = moved & !coef;
+    let mut words = [0u32; 4];
+    for i in 0..16 {
+        let (edge, segment) = if vertical {
+            (i % 4, i / 4)
+        } else {
+            (i / 4, i % 4)
+        };
+        let bs = u32::from(coef >> i & 1) << 1 | u32::from(moved >> i & 1);
+        if let Some(word) = words.get_mut(edge) {
+            *word |= bs << (8 * segment);
+        }
+    }
+    let external = if p.is_some() { 0x0404_0404 } else { 0 };
+    if q.motion.intra {
+        words = [external, 0x0303_0303, 0x0303_0303, 0x0303_0303];
+    } else if p.is_some_and(|p| p.motion.intra) {
+        words[0] = external;
+    }
+    words
 }
 
 /// The strengths of macroblock `q` against the neighbours its edges 0 are
-/// filtered against: the P-picture case of one list and one reference
-/// picture.
-pub(crate) fn strengths(
-    q: Side<'_>,
-    left: Option<Side<'_>>,
-    top: Option<Side<'_>>,
-) -> Result<Strengths> {
-    let mut blocks = [Blocks::new(), Blocks::new(), Blocks::new()];
-    let [bq, bl, bt] = &mut blocks;
-    let mb = StrengthMb {
-        q: bq.side(q)?,
-        left: left.map(|s| bl.side(s)).transpose()?,
-        top: top.map(|s| bt.side(s)).transpose()?,
-        t8x8: false,
-    };
-    Ok(crate::kernels::pixels().strengths(&mb))
+/// filtered against, in a P picture with one reference picture: bS 4 or 3
+/// where either block is intra, else 2 where either holds a coefficient,
+/// else 1 where their vectors are far apart.
+pub(crate) fn strengths(q: Side<'_>, left: Option<Side<'_>>, top: Option<Side<'_>>) -> Strengths {
+    [direction(q, left, true), direction(q, top, false)]
 }
 
 /// Filters macroblock rows `rows` of one plane, each macroblock's edges
@@ -229,11 +232,11 @@ fn from_records(
     } else {
         None
     };
-    strengths(
+    Ok(strengths(
         q.side(),
         left.as_ref().map(Record::side),
         top.as_ref().map(Record::side),
-    )
+    ))
 }
 
 #[cfg(test)]
@@ -436,8 +439,7 @@ mod tests {
                 q.side(),
                 has[0].then(|| left.side()),
                 has[1].then(|| top.side()),
-            )
-            .unwrap();
+            );
             for (dir, ((p, has), words)) in [(&left, has[0]), (&top, has[1])]
                 .into_iter()
                 .zip(got)
@@ -468,9 +470,7 @@ mod tests {
 
     #[test]
     fn inter_strengths_follow_intra_then_coefficients_then_component_differences() {
-        let edge0 = |p: &Record, q: &Record| {
-            strengths(q.side(), Some(p.side()), None).unwrap()[0][0] & 0xff
-        };
+        let edge0 = |p: &Record, q: &Record| strengths(q.side(), Some(p.side()), None)[0][0] & 0xff;
         let mut p = Record {
             motion: MotionMb {
                 intra: false,
@@ -498,7 +498,7 @@ mod tests {
         assert_eq!(edge0(&p, &q), 2);
         p.motion.intra = true;
         assert_eq!(edge0(&p, &q), 4);
-        assert_eq!(strengths(p.side(), None, None).unwrap()[0][1] & 0xff, 3);
+        assert_eq!(strengths(p.side(), None, None)[0][1] & 0xff, 3);
         assert_eq!(TC0_1[33], 2);
         assert_eq!(TC0_2[33], 2);
         assert_eq!(TC0_3[33], 3);

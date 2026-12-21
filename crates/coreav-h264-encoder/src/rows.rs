@@ -216,7 +216,7 @@ pub(super) fn decide(
                         .map(Candidate::deblocking_side)
                         .transpose()?,
                     neighbours.top.map(Candidate::deblocking_side).transpose()?,
-                )?;
+                );
             }
             table
                 .get(address)
