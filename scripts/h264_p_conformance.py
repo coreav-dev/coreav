@@ -504,7 +504,7 @@ def synthetic(width, height, frames, kind, phase=(0, 0)):
 
 
 def cells():
-    base = (('integer', 16, 16, 3, 20, 10), ('cropped', 18, 22, 3, 20, 16),
+    base = (('integer', 32, 16, 3, 20, 10), ('cropped', 18, 22, 3, 20, 16),
             ('chroma', 16, 16, 3, 20, 28), ('opposing', 32, 16, 3, 20, 40),
             ('abrupt', 16, 16, 3, 20, 51), ('still', 16, 16, 19, 20, 28),
             ('reset', 16, 16, 7, 3, 28))
