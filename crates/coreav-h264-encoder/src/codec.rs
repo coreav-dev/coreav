@@ -327,6 +327,17 @@ fn patterns(luma: &Luma, chroma: &Chroma, intra16: bool) -> (u8, u8) {
     summarise(luma, chroma, intra16).0
 }
 
+/// The number of coefficients of `blocks` under `mask` that are not 0.
+fn nonzero<const N: usize>(blocks: &[[i32; N]], mask: &[i32; 16]) -> usize {
+    let mut counts = [0u32; N];
+    for levels in blocks {
+        for ((count, &level), &mask) in counts.iter_mut().zip(levels).zip(mask) {
+            *count += u32::from(level & mask != 0);
+        }
+    }
+    counts.iter().sum::<u32>() as usize
+}
+
 /// The number of coefficients of `blocks` under `mask` that are not 0, and
 /// the bitwise or of their absolute values, which is at least the largest.
 fn masked<const N: usize>(blocks: &[[i32; N]], mask: &[i32; 16]) -> (usize, u32) {
@@ -347,47 +358,52 @@ fn masked<const N: usize>(blocks: &[[i32; N]], mask: &[i32; 16]) -> (usize, u32)
     )
 }
 
-/// The coded block pattern of a layer, and the most CAVLC bits of its
-/// levels and of the syntax of its blocks beside an empty block's, bounded
-/// by groups of blocks: each 8x8 luma block, the luma DC, the chroma DC and
-/// the chroma AC, and the number of coded coefficients that are not 0.
-fn summarise(luma: &Luma, chroma: &Chroma, intra16: bool) -> ((u8, u8), usize, usize) {
-    let bound = |(count, wide): (usize, u32), blocks: usize| {
-        count.min(blocks) * BLOCK_BOUND + count * level_bound(wide)
-    };
+/// The coded block pattern of a layer, and the number of its coded
+/// coefficients that are not 0.
+fn summarise(luma: &Luma, chroma: &Chroma, intra16: bool) -> ((u8, u8), usize) {
     let mut y = 0;
     let mut total = 0;
-    let mut nonzero = 0;
     for (group, blocks) in luma.levels.chunks_exact(4).enumerate() {
-        let summary = masked(blocks, coded_mask(intra16));
-        if summary.0 != 0 {
+        let count = nonzero(blocks, coded_mask(intra16));
+        if count != 0 {
             y |= 1 << group;
         }
-        nonzero += summary.0;
-        total += bound(summary, 4);
+        total += count;
     }
     if intra16 {
         if y != 0 {
             y = 15;
         }
-        let dc = masked(std::slice::from_ref(&luma.dc), &ALL);
-        nonzero += dc.0;
-        total += bound(dc, 1);
+        total += nonzero(std::slice::from_ref(&luma.dc), &ALL);
     }
-    let ac = masked(chroma.levels.as_flattened(), &AC);
-    let dc = masked(&chroma.dc, &ALL);
-    let c = if ac.0 != 0 {
+    let ac = nonzero(chroma.levels.as_flattened(), &AC);
+    let dc = nonzero(&chroma.dc, &ALL);
+    let c = if ac != 0 {
         2
-    } else if dc.0 != 0 {
+    } else if dc != 0 {
         1
     } else {
         0
     };
-    (
-        (y, c),
-        total + bound(ac, 8) + bound(dc, 2),
-        nonzero + ac.0 + dc.0,
-    )
+    ((y, c), total + ac + dc)
+}
+
+/// The most CAVLC bits of the levels of a layer and of the syntax of its
+/// blocks beside an empty block's, bounded by groups of blocks: each 8x8
+/// luma block, the luma DC, the chroma DC and the chroma AC.
+fn grouped_bound(luma: &Luma, chroma: &Chroma, intra16: bool) -> usize {
+    let bound = |(count, wide): (usize, u32), blocks: usize| {
+        count.min(blocks) * BLOCK_BOUND + count * level_bound(wide)
+    };
+    let mut total = luma
+        .levels
+        .chunks_exact(4)
+        .map(|blocks| bound(masked(blocks, coded_mask(intra16)), 4))
+        .sum::<usize>();
+    if intra16 {
+        total += bound(masked(std::slice::from_ref(&luma.dc), &ALL), 1);
+    }
+    total + bound(masked(chroma.levels.as_flattened(), &AC), 8) + bound(masked(&chroma.dc, &ALL), 2)
 }
 
 trait LayerSink: Sink {
@@ -737,22 +753,21 @@ fn layer_bound(prediction: Option<&inter::Inter>) -> Result<usize> {
 
 /// Checks that a macroblock layer, coded with CAVLC in the picture that a
 /// CABAC overflow falls back to, keeps to clause A.3.1's limit of 3,200
-/// bits and codes every level. A layer is bounded first by the groups of
-/// its blocks of [`summarise`], whose bound is `grouped`, then block by
-/// block, and counted exactly only when both bounds pass the limit.
+/// bits and codes every level. A layer is bounded first by groups of its
+/// blocks, then block by block, and counted exactly only when both bounds
+/// pass the limit.
 fn admit(
     luma: &Luma,
     chroma: &Chroma,
     prediction: Option<&inter::Inter>,
     context: MbContext<'_>,
-    grouped: usize,
 ) -> Result<()> {
     if prediction.is_some_and(|inter| inter.skip) {
         return Ok(());
     }
     let intra16 = prediction.is_none() && luma.mode.is_some();
     let header = layer_bound(prediction)?;
-    if header + grouped <= cabac::MAX_MACROBLOCK_BITS
+    if header + grouped_bound(luma, chroma, intra16) <= cabac::MAX_MACROBLOCK_BITS
         || header + Residuals::new(luma, chroma, intra16)?.bound <= cabac::MAX_MACROBLOCK_BITS
     {
         return Ok(());
@@ -1475,7 +1490,7 @@ impl Decision<'_> {
         let inter = candidate.inter.as_ref();
         let skip = inter.is_some_and(|i| i.skip);
         let intra16 = inter.is_none() && candidate.luma.mode.is_some();
-        let (patterns, grouped, nonzero) = summarise(&candidate.luma, &candidate.chroma, intra16);
+        let (patterns, nonzero) = summarise(&candidate.luma, &candidate.chroma, intra16);
         if let Some(ceiling) = ceiling
             && self.cost(distortion, sign_rate(nonzero))? > ceiling.residual()
         {
@@ -1488,14 +1503,7 @@ impl Decision<'_> {
             candidate.key.cost = u64::MAX;
             return Ok(());
         }
-        let state = admit(
-            &candidate.luma,
-            &candidate.chroma,
-            inter,
-            self.context,
-            grouped,
-        )
-        .and_then(|()| {
+        let state = admit(&candidate.luma, &candidate.chroma, inter, self.context).and_then(|()| {
             Ok(Neighbour {
                 motion: inter
                     .map(inter::Inter::motion)
