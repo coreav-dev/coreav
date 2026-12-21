@@ -307,12 +307,15 @@ const RUN_END: (u64, u64) = (5, 4);
 const RUN_END_FLOOR: u64 = 4;
 
 /// A picture held until the reference picture that follows it in output
-/// order is coded: its visible planes, tightly packed, and its
-/// quarter-resolution luma.
+/// order is coded: its visible planes, tightly packed, its
+/// quarter-resolution luma, and that luma's vectors and their total cost
+/// from the last reference picture's.
 #[derive(Default)]
 struct Held {
     samples: Vec<u8>,
     lowres: Lowres,
+    forward: Vec<(i32, i32)>,
+    cost: u64,
 }
 
 /// Sequence accounting. A failed call changes no sequence state.
@@ -336,6 +339,8 @@ pub struct Encoder {
     spare_held: Vec<Held>,
     /// The quarter-resolution luma of the last reference picture.
     anchor: Lowres,
+    /// The vectors of the newest picture from the picture before it.
+    near: Vec<(i32, i32)>,
 }
 
 impl Encoder {
@@ -404,6 +409,7 @@ impl Encoder {
             held: Vec::new(),
             spare_held: Vec::new(),
             anchor: Lowres::default(),
+            near: Vec::new(),
         })
     }
 
@@ -443,22 +449,32 @@ impl Encoder {
         let last = idr || next % interval == 0 || next >= self.limits.frames;
         if self.reorders() != 0 {
             current.lowres.fill(picture.y)?;
+            if !idr {
+                current.cost = current.lowres.search(&self.anchor, &mut current.forward)?;
+            }
         }
-        let ended = match self.held.last() {
-            Some(previous) if !last => self.run_ends(&current.lowres, &previous.lowres)?,
-            _ => false,
+        let near = match self.held.last() {
+            Some(previous) if !last => {
+                Some(current.lowres.search(&previous.lowres, &mut self.near)?)
+            }
+            _ => None,
         };
-        if ended {
+        let ended = near.filter(|&near| {
+            current.cost * RUN_END.1 > RUN_END.0 * (near + RUN_END_FLOOR * current.lowres.blocks())
+        });
+        if let Some(near) = ended {
             self.copy(picture, &mut current.samples)?;
             let mut run = std::mem::take(&mut self.held);
             let anchor = run.pop().ok_or(Error::Internal)?;
             let coded = (|| {
                 let view = self.view(&anchor)?;
-                self.group(view, index - 1, &run)
+                self.group(view, &anchor, index - 1, &run)
             })();
             return match coded {
                 Ok(units) => {
                     self.ended(&mut run, anchor);
+                    std::mem::swap(&mut current.forward, &mut self.near);
+                    current.cost = near;
                     run.push(std::mem::take(current));
                     self.held = run;
                     Ok(units)
@@ -472,7 +488,7 @@ impl Encoder {
         }
         if last || self.held.len() >= self.b_pictures() {
             let mut run = std::mem::take(&mut self.held);
-            return match self.group(picture, index, &run) {
+            return match self.group(picture, current, index, &run) {
                 Ok(units) => {
                     std::mem::swap(&mut self.anchor, &mut current.lowres);
                     while let Some(held) = run.pop() {
@@ -491,17 +507,6 @@ impl Encoder {
         self.held.try_reserve(1).map_err(|_| Error::Allocation)?;
         self.held.push(std::mem::take(current));
         Ok(Vec::new())
-    }
-
-    /// Whether the reference picture would be too far from the last one if
-    /// the picture with quarter-resolution luma `current` waited too: when
-    /// predicting it from the last reference picture costs clearly more than
-    /// predicting it from `previous`, the picture before it.
-    fn run_ends(&self, current: &Lowres, previous: &Lowres) -> Result<bool> {
-        let mut vectors = Vec::new();
-        let far = current.search(&self.anchor, &mut vectors)?;
-        let near = current.search(previous, &mut vectors)?;
-        Ok(far * RUN_END.1 > RUN_END.0 * (near + RUN_END_FLOOR * current.blocks()))
     }
 
     /// Recycles the B pictures of a run that `anchor` ended, which becomes
@@ -531,7 +536,7 @@ impl Encoder {
         };
         let coded = (|| {
             let view = self.view(&anchor)?;
-            self.group(view, self.frames - 1, &run)
+            self.group(view, &anchor, self.frames - 1, &run)
         })();
         match coded {
             Ok(units) => {
@@ -626,7 +631,13 @@ impl Encoder {
     /// P picture, then `held`, the pictures before it in output order, as B
     /// pictures predicted from the reference picture before them and from
     /// `anchor`. Sequence state changes only when every picture is coded.
-    fn group(&mut self, anchor: Picture<'_>, index: u64, held: &[Held]) -> Result<Vec<AccessUnit>> {
+    fn group(
+        &mut self,
+        anchor: Picture<'_>,
+        look: &Held,
+        index: u64,
+        held: &[Held],
+    ) -> Result<Vec<AccessUnit>> {
         let interval = self.interval();
         let idr = index % interval == 0;
         let next = index + 1;
@@ -640,7 +651,7 @@ impl Encoder {
             None
         };
         let previous_mv_count = self.previous_mv_count;
-        let coded = self.code(anchor, index, held, store.as_mut());
+        let coded = self.code(anchor, look, index, held, store.as_mut());
         match coded {
             Ok((units, (bytes, frame_num), (planes, motion))) => {
                 self.bytes = bytes;
@@ -667,6 +678,7 @@ impl Encoder {
     fn code(
         &mut self,
         anchor: Picture<'_>,
+        look: &Held,
         index: u64,
         held: &[Held],
         mut store: Option<&mut codec::Reference>,
@@ -699,16 +711,10 @@ impl Encoder {
         } else {
             [Some(self.reference.as_ref().ok_or(Error::Internal)?), None]
         };
-        let lowres = if !idr && self.reorders() != 0 {
-            let mut lowres = Lowres::default();
-            lowres.fill(anchor.y)?;
-            Some(lowres)
+        let hints = if !idr && self.reorders() != 0 {
+            Some(self.hints(&look.lowres, &look.forward, &[])?)
         } else {
             None
-        };
-        let hints = match &lowres {
-            Some(lowres) => Some(self.hints(lowres, None)?),
-            None => None,
         };
         let spare = self.spare_planes.take();
         let encoded = codec::picture(
@@ -726,7 +732,9 @@ impl Encoder {
         let motion = encoded.motion;
         let first = index - held.len() as u64;
         for (presentation, held) in (first..).zip(held) {
-            let hints = self.hints(&held.lowres, lowres.as_ref())?;
+            let mut backward = Vec::new();
+            held.lowres.search(&look.lowres, &mut backward)?;
+            let hints = self.hints(&held.lowres, &held.forward, &backward)?;
             let picture = self.view(held)?;
             let slice = syntax::Slice {
                 idr: false,
@@ -761,21 +769,16 @@ impl Encoder {
         Ok((units, (bytes, frame_num), (planes, motion)))
     }
 
-    /// Search seeds from the quarter-resolution luma `lowres`: in each
-    /// macroblock, its quarter-resolution vector from the last reference
-    /// picture's source in list 0 and, given the `next` reference picture's,
-    /// from that in list 1.
+    /// Search seeds for the picture with quarter-resolution luma `lowres`:
+    /// in each macroblock, its quarter-resolution `forward` vector from the
+    /// last reference picture's source in list 0 and its `backward` vector
+    /// from the next one's, when given, in list 1.
     fn hints(
         &self,
         lowres: &Lowres,
-        next: Option<&Lowres>,
+        forward: &[(i32, i32)],
+        backward: &[(i32, i32)],
     ) -> Result<Vec<crate::motion::MotionMb>> {
-        let mut forward = Vec::new();
-        lowres.search(&self.anchor, &mut forward)?;
-        let mut backward = Vec::new();
-        if let Some(next) = next {
-            lowres.search(next, &mut backward)?;
-        }
         let (columns, rows) = lowres.macroblocks();
         let (width, height) = (self.coded_width / 16, self.coded_height / 16);
         let mut field = Vec::new();
@@ -793,8 +796,8 @@ impl Encoder {
                 let at = y.min(rows.saturating_sub(1)) * columns + x.min(columns.saturating_sub(1));
                 field.push(crate::motion::MotionMb {
                     intra: false,
-                    vectors: [vector(&forward, at).ok_or(Error::Internal)?; 16],
-                    back: [vector(&backward, at).unwrap_or_default(); 16],
+                    vectors: [vector(forward, at).ok_or(Error::Internal)?; 16],
+                    back: [vector(backward, at).unwrap_or_default(); 16],
                     lists: [crate::motion::L0; 16],
                 });
             }

@@ -50,11 +50,15 @@ impl Lowres {
         Ok(())
     }
 
+    /// The SAD of the macroblock at (`bx`, `by`) against `reference` moved
+    /// by (`mx`, `my`), or a partial sum of at least `limit` once it reaches
+    /// it; `None` when the moved block leaves `reference`.
     fn block_cost(
         &self,
         reference: &Self,
         (bx, by): (usize, usize),
         (mx, my): (i32, i32),
+        limit: u32,
     ) -> Option<u32> {
         let x = i32::try_from(bx * 4).ok()? + mx;
         let y = i32::try_from(by * 4).ok()? + my;
@@ -64,19 +68,18 @@ impl Lowres {
         }
         let mut sad = 0;
         for row in 0..4 {
-            let current = self
-                .samples
-                .get((by * 4 + row) * self.width + bx * 4..)?
-                .get(..4)?;
-            let other = reference
-                .samples
-                .get((y + row) * reference.width + x..)?
-                .get(..4)?;
+            let at = (by * 4 + row) * self.width + bx * 4;
+            let current: &[u8; 4] = self.samples.get(at..at + 4)?.try_into().ok()?;
+            let at = (y + row) * reference.width + x;
+            let other: &[u8; 4] = reference.samples.get(at..at + 4)?.try_into().ok()?;
             sad += current
                 .iter()
                 .zip(other)
                 .map(|(&a, &b)| u32::from(a.abs_diff(b)))
                 .sum::<u32>();
+            if sad >= limit {
+                break;
+            }
         }
         Some(sad)
     }
@@ -117,7 +120,7 @@ impl Lowres {
                 };
                 let mut best = (u32::MAX, (0, 0));
                 let consider = |best: &mut (u32, (i32, i32)), vector: (i32, i32)| {
-                    if let Some(sad) = self.block_cost(reference, (bx, by), vector) {
+                    if let Some(sad) = self.block_cost(reference, (bx, by), vector, best.0) {
                         if sad < best.0 {
                             *best = (sad, vector);
                         }
