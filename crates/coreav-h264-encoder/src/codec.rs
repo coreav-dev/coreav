@@ -330,40 +330,49 @@ fn patterns(luma: &Luma, chroma: &Chroma, intra16: bool) -> (u8, u8) {
 /// The number of coefficients of `blocks` under `mask` that are not 0, and
 /// the bitwise or of their absolute values, which is at least the largest.
 fn masked<const N: usize>(blocks: &[[i32; N]], mask: &[i32; 16]) -> (usize, u32) {
-    let (count, wide) = blocks.iter().fold((0u32, 0u32), |sums, levels| {
-        levels
-            .iter()
-            .zip(mask)
-            .fold(sums, |(count, wide), (&level, &mask)| {
-                let level = level & mask;
-                (count + u32::from(level != 0), wide | level.unsigned_abs())
-            })
-    });
-    (count as usize, wide)
+    let mut counts = [0u32; N];
+    let mut wides = [0u32; N];
+    for levels in blocks {
+        for (((count, wide), &level), &mask) in
+            counts.iter_mut().zip(&mut wides).zip(levels).zip(mask)
+        {
+            let level = level & mask;
+            *count += u32::from(level != 0);
+            *wide |= level.unsigned_abs();
+        }
+    }
+    (
+        counts.iter().sum::<u32>() as usize,
+        wides.iter().fold(0, |wide, &lane| wide | lane),
+    )
 }
 
 /// The coded block pattern of a layer, and the most CAVLC bits of its
 /// levels and of the syntax of its blocks beside an empty block's, bounded
 /// by groups of blocks: each 8x8 luma block, the luma DC, the chroma DC and
-/// the chroma AC.
-fn summarise(luma: &Luma, chroma: &Chroma, intra16: bool) -> ((u8, u8), usize) {
+/// the chroma AC, and the number of coded coefficients that are not 0.
+fn summarise(luma: &Luma, chroma: &Chroma, intra16: bool) -> ((u8, u8), usize, usize) {
     let bound = |(count, wide): (usize, u32), blocks: usize| {
         count.min(blocks) * BLOCK_BOUND + count * level_bound(wide)
     };
     let mut y = 0;
     let mut total = 0;
+    let mut nonzero = 0;
     for (group, blocks) in luma.levels.chunks_exact(4).enumerate() {
         let summary = masked(blocks, coded_mask(intra16));
         if summary.0 != 0 {
             y |= 1 << group;
         }
+        nonzero += summary.0;
         total += bound(summary, 4);
     }
     if intra16 {
         if y != 0 {
             y = 15;
         }
-        total += bound(masked(std::slice::from_ref(&luma.dc), &ALL), 1);
+        let dc = masked(std::slice::from_ref(&luma.dc), &ALL);
+        nonzero += dc.0;
+        total += bound(dc, 1);
     }
     let ac = masked(chroma.levels.as_flattened(), &AC);
     let dc = masked(&chroma.dc, &ALL);
@@ -374,7 +383,11 @@ fn summarise(luma: &Luma, chroma: &Chroma, intra16: bool) -> ((u8, u8), usize) {
     } else {
         0
     };
-    ((y, c), total + bound(ac, 8) + bound(dc, 2))
+    (
+        (y, c),
+        total + bound(ac, 8) + bound(dc, 2),
+        nonzero + ac.0 + dc.0,
+    )
 }
 
 trait LayerSink: Sink {
@@ -1441,9 +1454,10 @@ impl Decision<'_> {
         Ok(candidate)
     }
 
-    /// Scores `candidate`, or gives it the largest cost when its distortion
-    /// alone costs more than `ceiling`.
-    fn score(&self, candidate: &mut Candidate, choice: u8, ceiling: Option<u64>) -> Result<()> {
+    /// Scores `candidate`, or gives it the largest cost when it costs more
+    /// than the best of `ceiling`, without checking that a losing candidate
+    /// may be coded.
+    fn score(&self, candidate: &mut Candidate, choice: u8, ceiling: Option<Ceiling>) -> Result<()> {
         #[cfg(test)]
         if candidate.inter.is_none() {
             tests::INTRA_PAIRS.with(|count| count.set(count.get() + 1));
@@ -1453,7 +1467,7 @@ impl Decision<'_> {
             distortion += tile.error(source, 0, 0, 8)?;
         }
         if let Some(ceiling) = ceiling
-            && self.cost(distortion, 0)? > ceiling
+            && self.cost(distortion, 0)? > ceiling.residual()
         {
             candidate.key.cost = u64::MAX;
             return Ok(());
@@ -1461,7 +1475,19 @@ impl Decision<'_> {
         let inter = candidate.inter.as_ref();
         let skip = inter.is_some_and(|i| i.skip);
         let intra16 = inter.is_none() && candidate.luma.mode.is_some();
-        let (patterns, grouped) = summarise(&candidate.luma, &candidate.chroma, intra16);
+        let (patterns, grouped, nonzero) = summarise(&candidate.luma, &candidate.chroma, intra16);
+        if let Some(ceiling) = ceiling
+            && self.cost(distortion, sign_rate(nonzero))? > ceiling.residual()
+        {
+            candidate.key.cost = u64::MAX;
+            return Ok(());
+        }
+        let (rate, mb) = self.rate(&candidate.luma, &candidate.chroma, inter, patterns)?;
+        let cost = self.cost(distortion, rate)?;
+        if ceiling.is_some_and(|ceiling| cost > ceiling.best) {
+            candidate.key.cost = u64::MAX;
+            return Ok(());
+        }
         let state = admit(
             &candidate.luma,
             &candidate.chroma,
@@ -1513,7 +1539,6 @@ impl Decision<'_> {
             writer.len
         };
         let mut state = state?;
-        let (rate, mb) = self.rate(&candidate.luma, &candidate.chroma, inter, patterns)?;
         state.cabac = mb;
         let (count, code, shapes) = if let Some(i) = inter {
             (
@@ -1528,7 +1553,7 @@ impl Decision<'_> {
             (if choice == 4 { 16 } else { 1 }, 5, [0; 4])
         };
         candidate.key = CandidateKey {
-            cost: self.cost(distortion, rate)?,
+            cost,
             rate,
             not_skip: !skip,
             partitions: count,
@@ -1588,7 +1613,7 @@ impl Decision<'_> {
         cbases: &[Tile; 2],
         a: IntraAvail,
         scope: IntraScope,
-        ceiling: Option<u64>,
+        ceiling: Option<Ceiling>,
     ) -> Result<()> {
         let (lumas, chromas) = self.ranked_modes(slot, base, cbases, a)?;
         let luma = *lumas
@@ -1825,10 +1850,33 @@ impl Decision<'_> {
 
 /// The cost that the distortion of a candidate whose rate is at least the
 /// rate of `floor` must not pass to beat the best candidate of `slots`.
-fn ceiling(slots: &Slots, floor: u64) -> Option<u64> {
-    slots
-        .best()
-        .map(|candidate| candidate.key.cost.saturating_sub(floor))
+/// The least rate of the levels of `nonzero` coefficients: one bypass sign
+/// bin each.
+fn sign_rate(nonzero: usize) -> u32 {
+    u32::try_from(nonzero).map_or(u32::MAX, |n| n.saturating_mul(cabac::BIT))
+}
+
+/// The cost of the best candidate so far, and the least cost of the syntax
+/// of a candidate beside its residual.
+#[derive(Clone, Copy)]
+struct Ceiling {
+    best: u64,
+    floor: u64,
+}
+
+impl Ceiling {
+    /// The most that the distortion and residual of a candidate may cost
+    /// to win.
+    fn residual(self) -> u64 {
+        self.best.saturating_sub(self.floor)
+    }
+}
+
+fn ceiling(slots: &Slots, floor: u64) -> Option<Ceiling> {
+    slots.best().map(|candidate| Ceiling {
+        best: candidate.key.cost,
+        floor,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -599,7 +599,12 @@ impl Search<'_> {
         Ok(candidate)
     }
 
-    fn evaluate(&self, slot: &mut Candidate, inter: &Inter, ceiling: Option<u64>) -> Result<()> {
+    fn evaluate(
+        &self,
+        slot: &mut Candidate,
+        inter: &Inter,
+        ceiling: Option<super::Ceiling>,
+    ) -> Result<()> {
         #[cfg(test)]
         tests::EVALUATIONS.with(|count| count.set(count.get() + 1));
         if !motion::admitted(self.previous, inter.len) {
