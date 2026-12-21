@@ -126,7 +126,7 @@ impl<S: Sink> Encoder<S> {
             Plane::new(plane.data(), plane.stride(), width, height).map_err(ineligible)
         };
         let (width, height) = (picture.width() as usize, picture.height() as usize);
-        let access = self
+        let units = self
             .encoder
             .encode(coreav_h264_encoder::Picture {
                 y: view(0, width, height)?,
@@ -134,18 +134,24 @@ impl<S: Sink> Encoder<S> {
                 cr: view(2, width / 2, height / 2)?,
             })
             .map_err(ineligible)?;
-        let idr = access
-            .nals
-            .iter()
-            .any(|nal| nal.first().is_some_and(|b| b & 31 == 5));
-        for nal in &access.nals {
-            if !idr && nal.first().is_some_and(|b| matches!(b & 31, 7 | 8)) {
-                continue;
-            }
-            self.sink.write(&[0, 0, 0, 1]).map_err(Error::Encode)?;
-            self.sink.write(nal).map_err(Error::Encode)?;
-        }
         self.frames += 1;
+        self.write(units)
+    }
+
+    fn write(&mut self, units: Vec<coreav_h264_encoder::AccessUnit>) -> Result<(), Error> {
+        for access in units {
+            let idr = access
+                .nals
+                .iter()
+                .any(|nal| nal.first().is_some_and(|b| b & 31 == 5));
+            for nal in &access.nals {
+                if !idr && nal.first().is_some_and(|b| matches!(b & 31, 7 | 8)) {
+                    continue;
+                }
+                self.sink.write(&[0, 0, 0, 1]).map_err(Error::Encode)?;
+                self.sink.write(nal).map_err(Error::Encode)?;
+            }
+        }
         Ok(())
     }
 
@@ -153,8 +159,11 @@ impl<S: Sink> Encoder<S> {
         self.frames
     }
 
-    pub(crate) fn finish(self) -> S {
-        self.sink
+    /// Writes the pictures the encoder still holds and returns the sink.
+    pub(crate) fn finish(mut self) -> Result<S, Error> {
+        let units = self.encoder.finish().map_err(ineligible)?;
+        self.write(units)?;
+        Ok(self.sink)
     }
 }
 
@@ -220,7 +229,7 @@ mod tests {
                     encoder.send_frame(Pixels::Cpu(picture())).unwrap();
                 }
                 assert_eq!(encoder.frames_sent(), 3);
-                let bytes = encoder.finish().0;
+                let bytes = encoder.finish().unwrap().0;
                 assert!(!bytes.is_empty());
                 if let Some(expected) = &expected {
                     assert_eq!(&bytes, expected);
@@ -242,7 +251,7 @@ mod tests {
             Err(Error::NativeIneligible(_))
         ));
         assert_eq!(encoder.frames_sent(), 0);
-        assert!(encoder.finish().0.is_empty());
+        assert!(encoder.finish().unwrap().0.is_empty());
         for (width, height) in [(14, 16), (16, 14), (1922, 16), (16, 1082), (17, 16)] {
             let settings = EncoderSettings {
                 width,
@@ -302,7 +311,7 @@ mod tests {
             )
             .unwrap();
             encoder.send_frame(Pixels::Cpu(picture())).unwrap();
-            let bytes = encoder.finish().0;
+            let bytes = encoder.finish().unwrap().0;
             if let Some(previous) = &previous {
                 assert_eq!(&bytes, previous);
             }
@@ -334,7 +343,7 @@ mod tests {
             for _ in 0..3 {
                 encoder.send_frame(Pixels::Cpu(picture())).unwrap();
             }
-            let bytes = encoder.finish().0;
+            let bytes = encoder.finish().unwrap().0;
             if let Some(previous) = &previous {
                 assert_eq!(&bytes, previous);
             }

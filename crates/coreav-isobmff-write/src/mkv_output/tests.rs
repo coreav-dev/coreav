@@ -248,11 +248,14 @@ fn ordinary_output_keeps_its_serialized_packet_duration_policy() {
 }
 
 #[test]
-fn video_cadence_refuses_millisecond_collisions_and_reversed_presentation_before_writing() {
+fn video_cadence_refuses_millisecond_collisions_before_writing() {
     for (decode, present) in [
         (vec![0, 400_000], vec![0, 400_000]),
         (vec![0, 1_000_000], vec![1_000_000, 1_000_000]),
-        (vec![0, 1_000_000], vec![2_000_000, 1_000_000]),
+        (
+            vec![0, 1_000_000, 2_000_000],
+            vec![2_000_000, 1_000_000, 2_400_000],
+        ),
     ] {
         let mut fixture = Fixture::new(&decode, 1_000_000);
         for (sample, pts) in fixture.samples.iter_mut().zip(present) {
@@ -270,6 +273,37 @@ fn video_cadence_refuses_millisecond_collisions_and_reversed_presentation_before
         ));
         assert!(bytes.is_empty());
     }
+}
+
+#[test]
+fn video_cadence_keeps_reordered_presentation_in_decoding_order() {
+    let mut fixture = Fixture::new(&[0, 1_000_000, 2_000_000, 3_000_000], 1_000_000);
+    for (sample, pts) in fixture
+        .samples
+        .iter_mut()
+        .zip([1_000_000, 4_000_000, 2_000_000, 3_000_000])
+    {
+        sample.presentation_time = pts;
+    }
+    let mut bytes = Vec::new();
+    fixture
+        .write(
+            Some(VideoCadence::new(0, 1000, 1).unwrap()),
+            0,
+            &options(),
+            &mut bytes,
+        )
+        .unwrap();
+    let packets = probe(&bytes)
+        .packets(SliceSource::new(&bytes), &coreav_mkv::Limits::default())
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(
+        packets.iter().map(|p| p.pts.unwrap()).collect::<Vec<_>>(),
+        [1, 4, 2, 3]
+    );
+    assert!(packets[0].keyframe);
+    assert!(packets.iter().all(|p| p.block_duration.is_none()));
 }
 
 #[test]

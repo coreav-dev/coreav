@@ -17,6 +17,9 @@ class CrfTests(unittest.TestCase):
             self.assertEqual(CRF.expected_qps(raw, width, height, 5, 23, 3), [22, 23, 24, 24, 25])
             self.assertEqual(CRF.expected_qps(raw, width, height, 5, 10, 3), [10, 10, 11, 11, 12])
             self.assertEqual(CRF.expected_qps(raw, width, height, 5, 51, 3), [50, 51, 51, 51, 51])
+            self.assertEqual(CRF.expected_qps(raw, width, height, 5, 23, 3, 2), [22, 25, 24, 24, 25])
+            self.assertEqual(CRF.expected_qps(raw, width, height, 5, 23, 20, 2), [22, 25, 26, 25, 25])
+            self.assertEqual(CRF.expected_qps(raw, width, height, 5, 51, 20, 2), [50, 51, 51, 51, 51])
             with self.assertRaises(ValueError):
                 CRF.expected_qps(raw[:-1], width, height, 5, 23, 3)
 

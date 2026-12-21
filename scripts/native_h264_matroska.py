@@ -310,7 +310,7 @@ def validate(data, *, rate, sar, width, height, times, sps_reader, mp4):
     expected_pts = [round_timestamp(time * 1000) for time in times]
     require(len(packets) == len(times), 'video: picture count differs')
     require([p['pts'] for p in packets] == expected_pts, 'video: absolute rounded PTS differs')
-    require(all(a < b for a, b in zip(expected_pts, expected_pts[1:])), 'video: rounded PTS collision')
+    require(len(set(expected_pts)) == len(expected_pts), 'video: rounded PTS collision')
     for packet, time in zip(packets, times):
         require(abs(Fraction(packet['pts'], 1000) - time) <= Fraction(1, 2000),
                 'video: PTS quantization exceeds half a millisecond')

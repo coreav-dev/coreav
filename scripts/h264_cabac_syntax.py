@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Reads CABAC slice data of I and P slices (Rec. ITU-T H.264 (08/2024)
+"""Reads CABAC slice data of I, P and B slices (Rec. ITU-T H.264 (08/2024)
 clauses 7.3.4, 7.3.5 and 9.3) as the native H.264 encoder writes it: frame
-macroblocks of 8-bit 4:2:0 pictures, one reference picture, no I_PCM, no
-8x8 transform, a fixed QP. It is written from the specification for the
+macroblocks of 8-bit 4:2:0 pictures, one reference picture in each list, no
+I_PCM, no 8x8 transform, a fixed QP, and B macroblocks that are skipped,
+direct or one 16x16 partition. It is written from the specification for the
 conformance checks, which also decode every stream with three decoders; it
 returns what those checks need of each macroblock (its type, partitions,
 motion-vector count and the bits clause A.3.1 counts for it), not samples.
@@ -25,6 +26,11 @@ SUB_PARTS = (((0, 0, 2, 2),), ((0, 0, 2, 1), (0, 1, 2, 1)), ((0, 0, 1, 2), (1, 0
              ((0, 0, 1, 1), (1, 0, 1, 1), (0, 1, 1, 1), (1, 1, 1, 1)))
 # Table 9-34: ctxIdxOffset by syntax element.
 SKIP, MB_TYPE_I, MB_TYPE_P, MB_TYPE_P_INTRA, SUB_MB_TYPE_P = 11, 3, 14, 17, 21
+SKIP_B, MB_TYPE_B, MB_TYPE_B_INTRA = 24, 27, 32
+# B mb_type 1 to 3 (Table 7-14): the reference lists of the 16x16 partition.
+B_TYPES = (('B_L0_16x16', (0,)), ('B_L1_16x16', (1,)), ('B_Bi_16x16', (0, 1)))
+# MvCnt of a skipped or direct B macroblock: two lists in each 8x8 quadrant.
+DIRECT_VECTORS = 8
 MVD, QP_DELTA, CHROMA_MODE, PREVIOUS_MODE, REMAINING_MODE = (40, 47), 60, 64, 68, 69
 CBP_LUMA, CBP_CHROMA, CODED_BLOCK, SIGNIFICANT, LAST, LEVEL = 73, 77, 85, 105, 166, 227
 # ctxBlockCat: Intra16x16DCLevel, Intra16x16ACLevel, LumaLevel4x4, ChromaDCLevel, ChromaACLevel.
@@ -202,10 +208,11 @@ class Engine:
 
 
 class Mb:
-    def __init__(self, skip=False, intra=False, intra4=False, cbp=0, chroma_mode=0):
+    def __init__(self, skip=False, intra=False, intra4=False, cbp=0, chroma_mode=0, direct=False):
         self.skip, self.intra, self.intra4, self.cbp, self.chroma_mode = skip, intra, intra4, cbp, chroma_mode
+        self.direct = direct
         self.coded = set()
-        self.mvd = [[0, 0] for _ in range(16)]
+        self.mvd = [[[0, 0] for _ in range(16)] for _ in range(2)]
 
 
 def _luma_neighbours(mb, left, top, block):
@@ -229,10 +236,11 @@ def _flag(mb, key, intra):
 
 
 class Slice:
-    def __init__(self, data, tables, qp, p_slice, mbw, mbh):
-        self.engine = Engine(data, tables, qp, 1 if p_slice else 0)
+    def __init__(self, data, tables, qp, p_slice, mbw, mbh, b_slice=False):
+        self.engine = Engine(data, tables, qp, 1 if p_slice or b_slice else 0)
         self.tables = tables
-        self.p_slice = p_slice
+        self.p_slice = p_slice and not b_slice
+        self.b_slice = b_slice
         self.mbw, self.mbh = mbw, mbh
         self.mbs = []
 
@@ -246,11 +254,14 @@ class Slice:
         total = self.mbw * self.mbh
         for address in range(total):
             left, top = self.neighbours(address)
-            if self.p_slice:
+            if self.p_slice or self.b_slice:
                 inc = sum(int(n is not None and not n.skip) for n in (left, top))
-                if e.decision(SKIP + inc):
-                    self.mbs.append(Mb(skip=True))
-                    admit(1, 'P_Skip', 0, ())
+                if e.decision((SKIP_B if self.b_slice else SKIP) + inc):
+                    self.mbs.append(Mb(skip=True, direct=self.b_slice))
+                    if self.b_slice:
+                        admit(DIRECT_VECTORS, 'B_Skip', 0, ())
+                    else:
+                        admit(1, 'P_Skip', 0, ())
                     if e.terminate() != (address + 1 == total):
                         raise ValueError('end_of_slice_flag before the last macroblock or missing')
                     continue
@@ -264,8 +275,9 @@ class Slice:
 
     def intra_type(self, left, top):
         e = self.engine
-        if self.p_slice:
-            base, first = MB_TYPE_P_INTRA, MB_TYPE_P_INTRA
+        if self.p_slice or self.b_slice:
+            base = MB_TYPE_B_INTRA if self.b_slice else MB_TYPE_P_INTRA
+            first = base
             pattern, chroma, chroma2, high, low = base + 1, base + 2, base + 2, base + 3, base + 3
         else:
             base = MB_TYPE_I
@@ -284,6 +296,17 @@ class Slice:
 
     def macroblock(self, left, top):
         e = self.engine
+        if self.b_slice:
+            inc = sum(int(n is not None and not n.skip and not n.direct) for n in (left, top))
+            if not e.decision(MB_TYPE_B + inc):
+                return self.b_inter(left, top, None)
+            if not e.decision(MB_TYPE_B + 3):
+                return self.b_inter(left, top, e.decision(MB_TYPE_B + 5))
+            bins = tuple(e.decision(MB_TYPE_B + (4 if i == 0 else 5)) for i in range(4))
+            if bins == (0, 0, 0, 0):
+                return self.b_inter(left, top, 2)
+            if bins != (1, 1, 0, 1):
+                raise ValueError('B mb_type outside the encoder syntax')
         inter = False
         if self.p_slice:
             if not e.decision(MB_TYPE_P):
@@ -314,13 +337,7 @@ class Slice:
                 block = y * 4 + x
                 for component in (0, 1):
                     (na, ba), (nb, bb) = _luma_neighbours(mb, left, top, block)
-                    total = sum(n.mvd[b][component] if n is not None else 0 for n, b in ((na, ba), (nb, bb)))
-                    value = self.mvd(MVD[component], 0 if total < 3 else 1 if total <= 32 else 2)
-                    if not -32768 <= value <= 32767:
-                        raise ValueError('mvd_l0 outside its range')
-                    for cy in range(y, y + h):
-                        for cx in range(x, x + w):
-                            mb.mvd[cy * 4 + cx][component] = abs(value)
+                    self.vector(mb, 0, component, (na, ba), (nb, bb), x, y, w, h)
             cbpy, cbpc = self.pattern(mb, left, top)
         else:
             i16_mode, cbpy, cbpc = self.intra_type(left, top)
@@ -339,12 +356,43 @@ class Slice:
             mb.chroma_mode = chroma_mode
             if not intra16:
                 cbpy, cbpc = self.pattern(mb, left, top)
+        self.coded(mb, intra16, cbpy, cbpc, left, top)
+        return mb, mode, count, tuple(subtypes)
+
+    def coded(self, mb, intra16, cbpy, cbpc, left, top):
         mb.cbp = cbpy | cbpc << 4
         if intra16 or mb.cbp:
-            if e.decision(QP_DELTA):
+            if self.engine.decision(QP_DELTA):
                 raise ValueError('mb_qp_delta is not zero at a fixed QP')
         self.residual(mb, left, top, intra16, cbpy, cbpc)
-        return mb, mode, count, tuple(subtypes)
+
+    def b_inter(self, left, top, kind):
+        """The rest of a B_Direct_16x16 macroblock (`kind` None) or of B mb_type
+        `kind` + 1."""
+        mb = Mb(direct=kind is None)
+        if kind is None:
+            mode, count = 'B_Direct_16x16', DIRECT_VECTORS
+        else:
+            mode, lists = B_TYPES[kind]
+            count = len(lists)
+            for chosen in lists:
+                (na, ba), (nb, bb) = _luma_neighbours(mb, left, top, 0)
+                for component in (0, 1):
+                    self.vector(mb, chosen, component, (na, ba), (nb, bb), 0, 0, 4, 4)
+        cbpy, cbpc = self.pattern(mb, left, top)
+        self.coded(mb, False, cbpy, cbpc, left, top)
+        return mb, mode, count, ()
+
+    def vector(self, mb, chosen, component, a, b, x, y, w, h):
+        """One mvd_lX component of the partition at 4x4 block (`x`, `y`), `w`
+        by `h` blocks, whose neighbouring blocks are `a` and `b`."""
+        total = sum(n.mvd[chosen][k][component] if n is not None else 0 for n, k in (a, b))
+        value = self.mvd(MVD[component], 0 if total < 3 else 1 if total <= 32 else 2)
+        if not -32768 <= value <= 32767:
+            raise ValueError(f'mvd_l{chosen} outside its range')
+        for cy in range(y, y + h):
+            for cx in range(x, x + w):
+                mb.mvd[chosen][cy * 4 + cx][component] = abs(value)
 
     def mvd(self, base, inc):
         e = self.engine

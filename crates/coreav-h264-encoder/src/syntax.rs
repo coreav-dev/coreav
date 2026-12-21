@@ -11,8 +11,15 @@ pub(crate) fn sps(w: &mut Bits, e: &Encoder) -> Result<()> {
     w.u(8, 51)?;
     w.ue(0)?;
     w.ue(0)?;
-    w.ue(2)?;
-    w.ue(1)?;
+    let reorders = e.reorders() != 0;
+    if reorders {
+        w.ue(0)?;
+        w.ue(POC_LSB_BITS - 4)?;
+        w.ue(2)?;
+    } else {
+        w.ue(2)?;
+        w.ue(1)?;
+    }
     w.flag(false)?;
     w.ue((e.coded_width / 16 - 1) as u32)?;
     w.ue((e.coded_height / 16 - 1) as u32)?;
@@ -74,8 +81,21 @@ pub(crate) fn sps(w: &mut Bits, e: &Encoder) -> Result<()> {
     w.flag(false)?;
     w.flag(false)?;
     w.flag(false)?;
-    w.flag(false)
+    w.flag(reorders)?;
+    if reorders {
+        w.flag(true)?;
+        w.ue(0)?;
+        w.ue(0)?;
+        w.ue(13)?;
+        w.ue(11)?;
+        w.ue(u32::from(e.reorders()))?;
+        w.ue(2)?;
+    }
+    Ok(())
 }
+
+/// The bits of pic_order_cnt_lsb.
+const POC_LSB_BITS: u32 = 8;
 
 pub(crate) fn pps(w: &mut Bits, cabac: bool) -> Result<()> {
     w.ue(pps_id(cabac))?;
@@ -98,31 +118,72 @@ pub(crate) fn pps(w: &mut Bits, cabac: bool) -> Result<()> {
 #[derive(Clone, Copy)]
 pub(crate) struct Slice {
     pub(crate) idr: bool,
+    /// A B slice of a picture that is not a reference picture.
+    pub(crate) b: bool,
     pub(crate) id: u32,
     pub(crate) frame_num: u8,
+    /// The picture's position in output order since its IDR picture.
+    pub(crate) order: u32,
     pub(crate) qp: u8,
+}
+
+impl Slice {
+    /// The NAL unit header byte of the slice.
+    pub(crate) fn nal_header(self) -> u8 {
+        if self.idr {
+            0x65
+        } else if self.b {
+            0x01
+        } else {
+            0x61
+        }
+    }
 }
 
 fn pps_id(cabac: bool) -> u32 {
     u32::from(!cabac)
 }
 
+/// The slice header; pic_order_cnt_lsb is present when the sequence may
+/// reorder pictures (pic_order_cnt_type 0), and absent otherwise (type 2).
 pub(crate) fn slice(w: &mut Bits, e: &Encoder, slice: Slice, cabac: bool) -> Result<()> {
     w.ue(0)?;
-    w.ue(if slice.idr { 7 } else { 5 })?;
+    w.ue(if slice.idr {
+        7
+    } else if slice.b {
+        6
+    } else {
+        5
+    })?;
     w.ue(pps_id(cabac))?;
     w.u(4, u64::from(slice.frame_num))?;
     if slice.idr {
         w.ue(slice.id)?;
+    }
+    if e.reorders() != 0 {
+        w.u(
+            POC_LSB_BITS,
+            u64::from(slice.order.wrapping_mul(2) % (1 << POC_LSB_BITS)),
+        )?;
+    }
+    if slice.b {
+        w.flag(true)?;
+    }
+    if !slice.idr {
         w.flag(false)?;
         w.flag(false)?;
-    } else {
-        w.flag(false)?;
-        w.flag(false)?;
-        w.flag(false)?;
-        if cabac {
-            w.ue(0)?;
+        if slice.b {
+            w.flag(false)?;
         }
+    }
+    if slice.idr {
+        w.flag(false)?;
+        w.flag(false)?;
+    } else if !slice.b {
+        w.flag(false)?;
+    }
+    if cabac && !slice.idr {
+        w.ue(0)?;
     }
     w.se(i32::from(slice.qp) - 26)?;
     match e.settings.deblocking {

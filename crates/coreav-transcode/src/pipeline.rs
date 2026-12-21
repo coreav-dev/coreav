@@ -1578,7 +1578,7 @@ impl H264Encoder {
         match self {
             Self::External(encoder) => encoder.finish().map_err(Error::Encode),
             #[cfg(feature = "h264-native")]
-            Self::Native(encoder) => Ok(encoder.finish()),
+            Self::Native(encoder) => encoder.finish(),
         }
     }
 

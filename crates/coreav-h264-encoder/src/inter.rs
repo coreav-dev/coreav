@@ -9,13 +9,18 @@ const HEXAGON_ROUNDS: usize = 16;
 const NEAR_DIVISOR: u64 = 8;
 const FINALISTS: usize = 2;
 
+/// The prediction of an inter macroblock. In a B slice it is B_Skip or
+/// B_Direct_16x16 (`direct`, with the motion of each 8x8 quadrant derived),
+/// or one 16x16 partition from list 0, list 1 or both.
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Inter {
     pub(super) layout: Layout,
     pub(super) parts: [Part; 16],
     pub(super) len: usize,
-    differences: [Mv; 16],
+    differences: [[Mv; 16]; 2],
     pub(super) skip: bool,
+    pub(super) b: bool,
+    pub(super) direct: bool,
 }
 
 impl Inter {
@@ -24,51 +29,149 @@ impl Inter {
             layout,
             parts: [Part::default(); 16],
             len: 0,
-            differences: [Mv::default(); 16],
+            differences: [[Mv::default(); 16]; 2],
             skip: false,
+            b: false,
+            direct: false,
         };
         inter.len = layout.parts(&mut inter.parts)?;
         Ok(inter)
     }
 
+    /// A B slice macroblock with one 16x16 partition predicted from
+    /// `lists` with the vectors `mv` and `back`.
+    pub(super) fn b16(lists: u8, mv: Mv, back: Mv) -> Result<Self> {
+        let mut inter = Self::new(Layout::Whole)?;
+        inter.b = true;
+        let part = inter.parts.first_mut().ok_or(Error::Internal)?;
+        part.lists = lists;
+        part.mv = if lists & motion::L0 != 0 {
+            mv
+        } else {
+            Mv::default()
+        };
+        part.back = if lists & motion::L1 != 0 {
+            back
+        } else {
+            Mv::default()
+        };
+        Ok(inter)
+    }
+
+    /// B_Skip (`skip`) or B_Direct_16x16 with the derived motion `direct`.
+    pub(super) fn direct(direct: &motion::Direct, skip: bool) -> Result<Self> {
+        let mut inter = Self::new(Layout::Sub([0; 4]))?;
+        inter.b = true;
+        inter.direct = true;
+        inter.skip = skip;
+        for (part, &(lists, mv, back)) in inter.parts.iter_mut().zip(&direct.quadrants) {
+            part.lists = lists;
+            part.mv = mv;
+            part.back = back;
+        }
+        Ok(inter)
+    }
+
     fn derive(&mut self, border: Border<'_>) -> Result<()> {
-        let mut grid = [None; 16];
-        for (part, difference) in self.parts.iter().zip(&mut self.differences).take(self.len) {
-            *difference = part
-                .mv
-                .difference(border.predictor(&grid, *part, self.layout)?)?;
-            motion::commit(&mut grid, *part)?;
+        if self.direct {
+            return Ok(());
+        }
+        if self.b && self.len != 1 {
+            return Err(Error::Internal);
+        }
+        for list in 0..2 {
+            let border = Border { list, ..border };
+            let mut grid = [None; 16];
+            let differences = self.differences.get_mut(list).ok_or(Error::Internal)?;
+            for (part, difference) in self.parts.iter().zip(differences.iter_mut()).take(self.len) {
+                if part.lists >> list & 1 != 0 {
+                    let mv = part.vector(list);
+                    *difference = mv.difference(border.predictor(&grid, *part, self.layout)?)?;
+                    let mut at = *part;
+                    at.mv = mv;
+                    motion::commit(&mut grid, at)?;
+                } else {
+                    *difference = Mv::default();
+                }
+            }
         }
         Ok(())
     }
 
     pub(super) fn motion(&self) -> Result<MotionMb> {
-        let mut grid = [None; 16];
-        for &part in self.parts.iter().take(self.len) {
-            motion::commit(&mut grid, part)?;
-        }
-        let mut vectors = [Mv::default(); 16];
-        for (v, p) in vectors.iter_mut().zip(grid) {
-            *v = p.ok_or(Error::Internal)?;
-        }
-        Ok(MotionMb {
+        let mut motion = MotionMb {
             intra: false,
-            vectors,
-        })
+            ..MotionMb::default()
+        };
+        for part in self.parts.iter().take(self.len) {
+            for y in (part.y..part.y + part.height).step_by(4) {
+                for x in (part.x..part.x + part.width).step_by(4) {
+                    let block = y / 4 * 4 + x / 4;
+                    *motion.vectors.get_mut(block).ok_or(Error::Internal)? = part.mv;
+                    *motion.back.get_mut(block).ok_or(Error::Internal)? = part.back;
+                    *motion.lists.get_mut(block).ok_or(Error::Internal)? = part.lists;
+                }
+            }
+        }
+        Ok(motion)
     }
 
-    pub(super) fn differences(&self) -> &[Mv; 16] {
-        &self.differences
+    /// The motion vector differences of `list`, by partition.
+    pub(super) fn differences(&self, list: usize) -> &[Mv; 16] {
+        const NONE: [Mv; 16] = [Mv { x: 0, y: 0 }; 16];
+        self.differences.get(list).unwrap_or(&NONE)
+    }
+
+    /// The motion vectors that clause A.3.1 counts for the limit on two
+    /// consecutive macroblocks: two for each bi-predicted partition, and
+    /// eight for a direct macroblock, whose four quadrants may each be
+    /// bi-predicted.
+    pub(super) fn vectors(&self) -> usize {
+        if self.direct {
+            return 8;
+        }
+        self.parts
+            .iter()
+            .take(self.len)
+            .map(|part| part.lists.count_ones() as usize)
+            .sum()
+    }
+
+    /// mb_type of a B slice macroblock (Table 7-14).
+    pub(super) fn b_type(&self) -> Result<u32> {
+        if self.direct {
+            return Ok(0);
+        }
+        match self.parts.first().map(|part| part.lists) {
+            Some(motion::L0) if self.len == 1 => Ok(1),
+            Some(motion::L1) if self.len == 1 => Ok(2),
+            Some(motion::BI) if self.len == 1 => Ok(3),
+            _ => Err(Error::Internal),
+        }
     }
 
     pub(super) fn syntax(&self, w: &mut impl Sink) -> Result<()> {
+        if self.b {
+            w.ue(self.b_type()?)?;
+            if self.direct {
+                return Ok(());
+            }
+            for list in 0..2 {
+                for (part, d) in self.parts.iter().zip(self.differences(list)).take(self.len) {
+                    if part.lists >> list & 1 != 0 {
+                        d.write(w)?;
+                    }
+                }
+            }
+            return Ok(());
+        }
         w.ue(self.layout.code())?;
         if let Layout::Sub(shapes) = self.layout {
             for shape in shapes {
                 w.ue(u32::from(shape))?;
             }
         }
-        for &d in self.differences.iter().take(self.len) {
+        for &d in self.differences(0).iter().take(self.len) {
             d.write(w)?;
         }
         Ok(())
@@ -97,16 +200,67 @@ impl Inter {
     }
 }
 
+/// The reference pictures of list 0 and list 1.
+pub(super) type Refs<'a> = [Option<&'a Reference>; 2];
+
+/// Predicts `part` of the macroblock at (`mx`, `my`) into `tile` from the
+/// lists it uses, averaging the two predictions of a bi-predicted part
+/// (Equation 8-273).
 pub(super) fn predict(
-    reference: &Reference,
+    refs: Refs<'_>,
     tile: &mut Tile,
     part: Part,
     mx: usize,
     my: usize,
     component: usize,
 ) -> Result<()> {
+    let reference = |list: usize| -> Result<&Reference> {
+        refs.get(list).copied().flatten().ok_or(Error::Internal)
+    };
+    match part.lists {
+        motion::L0 => predict_one(reference(0)?, tile, part, part.mv, (mx, my), component),
+        motion::L1 => predict_one(reference(1)?, tile, part, part.back, (mx, my), component),
+        motion::BI => {
+            predict_one(reference(0)?, tile, part, part.mv, (mx, my), component)?;
+            let mut back = Tile::empty();
+            predict_one(
+                reference(1)?,
+                &mut back,
+                part,
+                part.back,
+                (mx, my),
+                component,
+            )?;
+            let (x, y, width, height) = if component == 0 {
+                (part.x, part.y, part.width, part.height)
+            } else {
+                (part.x / 2, part.y / 2, part.width / 2, part.height / 2)
+            };
+            for row in y..y + height {
+                let at = Tile::at(x, row);
+                let out = tile.0.get_mut(at..at + width).ok_or(Error::Internal)?;
+                let other = back.0.get(at..at + width).ok_or(Error::Internal)?;
+                for (out, &other) in out.iter_mut().zip(other) {
+                    *out = crate::kernels::average(*out, other);
+                }
+            }
+            Ok(())
+        }
+        _ => Err(Error::Internal),
+    }
+}
+
+/// Predicts the area of `part` from `reference` with the vector `mv`.
+pub(super) fn predict_one(
+    reference: &Reference,
+    tile: &mut Tile,
+    part: Part,
+    mv: Mv,
+    (mx, my): (usize, usize),
+    component: usize,
+) -> Result<()> {
     if component == 0 {
-        let samples = reference.luma((mx * 16 + part.x, my * 16 + part.y), part.mv)?;
+        let samples = reference.luma((mx * 16 + part.x, my * 16 + part.y), mv)?;
         let stride = reference.luma_stride();
         let at = Tile::at(part.x, part.y);
         return match part.width {
@@ -118,12 +272,8 @@ pub(super) fn predict(
     }
     let (x, y) = (part.x / 2, part.y / 2);
     let (width, height) = (part.width / 2, part.height / 2);
-    let (src, xf, yf) = reference.chroma(
-        component - 1,
-        (mx * 8 + x, my * 8 + y),
-        (width, height),
-        part.mv,
-    )?;
+    let (src, xf, yf) =
+        reference.chroma(component - 1, (mx * 8 + x, my * 8 + y), (width, height), mv)?;
     let dst = BlockMut::new(&mut tile.0, Tile::at(x, y), STRIDE, width, height)
         .map_err(|_| Error::Internal)?;
     crate::kernels::pixels().chroma_mc(dst, src, xf, yf);
@@ -156,8 +306,14 @@ fn luma_rows<const W: usize>(
     Ok(())
 }
 
+/// The motion search and inter candidates of one macroblock. Motion is
+/// searched in `reference`, the picture of `list`; `other` is the picture
+/// of the other list in a B slice.
+#[derive(Clone, Copy)]
 pub(super) struct Search<'a> {
     pub(super) reference: &'a Reference,
+    pub(super) other: Option<&'a Reference>,
+    pub(super) list: usize,
     pub(super) decision: &'a Decision<'a>,
     pub(super) border: Border<'a>,
     pub(super) mx: usize,
@@ -396,7 +552,20 @@ impl Search<'_> {
     /// The ctxIdxInc of the first bins of the motion vector difference of
     /// `part`.
     fn motion_increments(&self, part: Part) -> [usize; 2] {
-        cabac::motion_increments(self.decision.context.cabac(), part.y / 4 * 4 + part.x / 4)
+        cabac::motion_increments(
+            self.decision.context.cabac(),
+            part.y / 4 * 4 + part.x / 4,
+            self.list,
+        )
+    }
+
+    /// The reference pictures of list 0 and list 1.
+    fn refs(&self) -> Refs<'_> {
+        if self.list == 0 {
+            [Some(self.reference), self.other]
+        } else {
+            [self.other, Some(self.reference)]
+        }
     }
 
     /// The CABAC rate of the motion vector difference of `part`.
@@ -515,7 +684,7 @@ impl Search<'_> {
                 continue;
             }
             predict(
-                self.reference,
+                self.refs(),
                 &mut prepared.luma.tile,
                 part,
                 self.mx,
@@ -523,7 +692,7 @@ impl Search<'_> {
                 0,
             )?;
             for (c, tile) in prepared.chroma.iter_mut().enumerate() {
-                predict(self.reference, tile, part, self.mx, self.my, c + 1)?;
+                predict(self.refs(), tile, part, self.mx, self.my, c + 1)?;
             }
         }
         let quant = t::Quant::of(self.decision.qp)?;
@@ -560,7 +729,7 @@ impl Search<'_> {
         inter.derive(self.border)?;
         let part = *inter.parts.get(index).ok_or(Error::Internal)?;
         let mut luma = base.luma.clone();
-        predict(self.reference, &mut luma.tile, part, self.mx, self.my, 0)?;
+        predict(self.refs(), &mut luma.tile, part, self.mx, self.my, 0)?;
         let quant = t::Quant::of(self.decision.qp)?;
         for (k, levels) in luma.levels.iter_mut().enumerate() {
             let (x, y) = xy(k);
@@ -579,7 +748,7 @@ impl Search<'_> {
             .zip(&mut levels)
             .enumerate()
         {
-            predict(self.reference, tile, part, self.mx, self.my, c + 1)?;
+            predict(self.refs(), tile, part, self.mx, self.my, c + 1)?;
             for (k, (sum, levels)) in sums.iter_mut().zip(blocks).enumerate() {
                 if overlaps(part, k % 2 * 8, k / 2 * 8, 8) {
                     let coefficients = tile.forward(source, k % 2 * 4, k / 2 * 4)?;
@@ -607,7 +776,7 @@ impl Search<'_> {
     ) -> Result<()> {
         #[cfg(test)]
         tests::EVALUATIONS.with(|count| count.set(count.get() + 1));
-        if !motion::admitted(self.previous, inter.len) {
+        if !motion::admitted(self.previous, inter.vectors()) {
             return Err(Error::Syntax);
         }
         let Candidate {
@@ -622,9 +791,9 @@ impl Search<'_> {
         luma.modes = [2; 16];
         luma.dc = [0; 16];
         for &part in inter.parts.iter().take(inter.len) {
-            predict(self.reference, &mut luma.tile, part, self.mx, self.my, 0)?;
+            predict(self.refs(), &mut luma.tile, part, self.mx, self.my, 0)?;
             for (c, tile) in chroma.tiles.iter_mut().enumerate() {
-                predict(self.reference, tile, part, self.mx, self.my, c + 1)?;
+                predict(self.refs(), tile, part, self.mx, self.my, c + 1)?;
             }
         }
         if inter.skip {
@@ -806,9 +975,7 @@ impl Search<'_> {
             #[cfg(test)]
             tests::RESCORES.with(|count| count.set(count.get() + 1));
             let tile = &mut motions.predicted;
-            let mut proposed = part;
-            proposed.mv = mv;
-            predict(self.reference, tile, proposed, self.mx, self.my, 0)?;
+            predict_one(self.reference, tile, part, mv, (self.mx, self.my), 0)?;
             let side = part.width.min(part.height);
             let mut cost = self.motion_cost(bits);
             for y in (part.y..part.y + part.height).step_by(side) {
@@ -1077,6 +1244,136 @@ impl Search<'_> {
             IntraScope::Quick(rank.filter(|_| slots.best().is_some()))
         })
     }
+
+    /// Evaluates `inter` exactly into the trial slot and keeps it when it
+    /// is the best so far, recording a macroblock limit refusal.
+    fn try_exact(
+        &self,
+        slots: &mut Slots,
+        inter: &Inter,
+        ceiling: Option<super::Ceiling>,
+        refusal: &mut Error,
+    ) -> Result<bool> {
+        match self.evaluate(slots.trial(), inter, ceiling) {
+            Ok(()) => {
+                slots.keep();
+                Ok(true)
+            }
+            Err(Error::Coefficient | Error::Syntax) => Ok(false),
+            Err(Error::MacroblockLimit) => {
+                *refusal = Error::MacroblockLimit;
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The inter candidates of a B slice macroblock: B_Skip and
+    /// B_Direct_16x16 from spatial direct prediction, then a 16x16 partition
+    /// from list 0, list 1 or both, ranked by SATD and header rate, with
+    /// the best [`FINALISTS`] scored exactly.
+    pub(super) fn b_candidates(
+        &self,
+        slots: &mut Slots,
+        motions: &mut Motions,
+        refusal: &mut Error,
+    ) -> Result<IntraScope> {
+        let direct = self.border.direct(self.colocated)?;
+        if motion::admitted(self.previous, 8) {
+            let skip = Inter::direct(&direct, true)?;
+            if self.try_exact(slots, &skip, None, refusal)? {
+                let best = slots.best().ok_or(Error::Internal)?;
+                if best.inter.as_ref().is_some_and(|i| i.skip) && self.quiet(best)? {
+                    return Ok(IntraScope::None);
+                }
+                self.try_exact(slots, &Inter::direct(&direct, false)?, None, refusal)?;
+            }
+        }
+        let whole = Part {
+            width: 16,
+            height: 16,
+            ..Part::default()
+        };
+        let mut best = [None; 2];
+        for (list, best) in best.iter_mut().enumerate() {
+            let search = Search {
+                list,
+                border: Border {
+                    list,
+                    ..self.border
+                },
+                ..*self
+            };
+            let search = if list == 0 {
+                search
+            } else {
+                Search {
+                    reference: self.other.ok_or(Error::Internal)?,
+                    other: Some(self.reference),
+                    ..search
+                }
+            };
+            let predictor = search.border.predictor(&[None; 16], whole, Layout::Whole)?;
+            let [a, b, c] = search.border.neighbour_vectors(&[None; 16], whole)?;
+            let seeds = direct.quadrants.map(|(lists, mv, back)| {
+                (lists >> list & 1 != 0).then_some(if list == 0 { mv } else { back })
+            });
+            let seeds = [a, b, c, seeds[0], seeds[1], seeds[2], seeds[3]];
+            let (_, _, mv) = search.compact(motions, whole, predictor, &seeds, Pattern::Hexagon)?;
+            *best = Some(mv);
+        }
+        let [Some(forward), Some(backward)] = best else {
+            return Err(Error::Internal);
+        };
+        let mut plans: [Option<Plan>; 3] = [None, None, None];
+        let refs = self.refs();
+        for (plan, lists) in plans.iter_mut().zip([motion::L0, motion::L1, motion::BI]) {
+            let mut inter = Inter::b16(lists, forward, backward)?;
+            if !motion::admitted(self.previous, inter.vectors()) {
+                continue;
+            }
+            match inter.derive(self.border) {
+                Ok(()) => {}
+                Err(Error::Syntax) => continue,
+                Err(e) => return Err(e),
+            }
+            let part = *inter.parts.first().ok_or(Error::Internal)?;
+            let tile = &mut motions.predicted;
+            predict(refs, tile, part, self.mx, self.my, 0)?;
+            let satd = tile.satd(self.decision.source, 0, 0, 16)?;
+            let cost = satd + self.motion_cost(self.header_rate(&inter)?);
+            *plan = Some(Plan {
+                inter,
+                rank: cost,
+                cost,
+            });
+        }
+        let rank = plans.iter().flatten().map(|plan| plan.rank).min();
+        let mut order = [0, 1, 2];
+        order.sort_by_key(|&index| {
+            plans
+                .get(index)
+                .and_then(Option::as_ref)
+                .map_or(u64::MAX, |plan| plan.cost)
+        });
+        for plan in order
+            .iter()
+            .filter_map(|&index| plans.get(index).and_then(Option::as_ref))
+            .take(FINALISTS)
+        {
+            let floor = self.syntax_floor(&plan.inter)?;
+            if super::enabled(super::Shortcut::Floors)
+                && slots
+                    .best()
+                    .is_some_and(|candidate| candidate.key.cost < floor)
+            {
+                continue;
+            }
+            let ceiling = super::ceiling(slots, floor);
+            self.try_exact(slots, &plan.inter, ceiling, refusal)?;
+        }
+        Ok(IntraScope::Quick(rank.filter(|_| slots.best().is_some())))
+    }
 }
 
 #[cfg(test)]
@@ -1102,6 +1399,7 @@ mod tests {
                 top: None,
                 left: None,
                 p_slice: true,
+                b_slice: false,
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
@@ -1109,6 +1407,8 @@ mod tests {
         };
         let search = Search {
             reference: &Reference::of(&reference),
+            other: None,
+            list: 0,
             decision: &decision,
             border: Border::default(),
             mx: 0,
@@ -1129,7 +1429,7 @@ mod tests {
                 },
             ] {
                 let mut inter = whole.clone();
-                inter.differences[0] = difference;
+                inter.differences[0][0] = difference;
                 let rate = search.motion_rate(part, difference);
                 assert_eq!(search.header_rate(&inter).unwrap(), zero + rate);
             }
@@ -1167,6 +1467,7 @@ mod tests {
                 top: None,
                 left: None,
                 p_slice: true,
+                b_slice: false,
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
@@ -1174,6 +1475,8 @@ mod tests {
         };
         let search = Search {
             reference: &Reference::of(&reference),
+            other: None,
+            list: 0,
             decision: &decision,
             border: Border::default(),
             mx: 0,
@@ -1223,6 +1526,7 @@ mod tests {
                 top: None,
                 left: None,
                 p_slice: true,
+                b_slice: false,
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
@@ -1248,6 +1552,8 @@ mod tests {
             for origin in 0..2 {
                 let search = Search {
                     reference: &Reference::of(&reference),
+                    other: None,
+                    list: 0,
                     decision: &decision,
                     border: Border::default(),
                     mx: origin,
@@ -1330,6 +1636,7 @@ mod tests {
                     top: None,
                     left: None,
                     p_slice: true,
+                    b_slice: false,
                 },
                 contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
@@ -1337,6 +1644,8 @@ mod tests {
             };
             let search = Search {
                 reference: &Reference::of(&reference),
+                other: None,
+                list: 0,
                 decision: &decision,
                 border: Border::default(),
                 mx: 0,
@@ -1401,6 +1710,7 @@ mod tests {
                         top: None,
                         left: None,
                         p_slice: true,
+                        b_slice: false,
                     },
                     contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                     qp,
@@ -1408,6 +1718,8 @@ mod tests {
                 };
                 let search = Search {
                     reference: &Reference::of(&reference),
+                    other: None,
+                    list: 0,
                     decision: &decision,
                     border: Border::default(),
                     mx: 0,
@@ -1466,6 +1778,7 @@ mod tests {
                     top: None,
                     left: None,
                     p_slice: true,
+                    b_slice: false,
                 },
                 contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
@@ -1473,6 +1786,8 @@ mod tests {
             };
             let search = Search {
                 reference: &Reference::of(&reference),
+                other: None,
+                list: 0,
                 decision: &decision,
                 border: Border::default(),
                 mx: 0,
@@ -1553,6 +1868,7 @@ mod tests {
                 top: None,
                 left: None,
                 p_slice: true,
+                b_slice: false,
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
@@ -1560,10 +1876,12 @@ mod tests {
         };
         let mut estimate = decision.contexts.estimate();
         estimate.skip(decision.context.cabac(), false);
-        estimate.intra_floor();
+        estimate.intra_floor(false);
         let floor = decision.cost(0, estimate.rate).unwrap();
         let search = Search {
             reference: &Reference::of(&reference),
+            other: None,
+            list: 0,
             decision: &decision,
             border: Border::default(),
             mx: 0,
@@ -1642,6 +1960,7 @@ mod tests {
                 top: None,
                 left: None,
                 p_slice: true,
+                b_slice: false,
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
@@ -1650,11 +1969,14 @@ mod tests {
         let moving = MotionMb {
             intra: false,
             vectors: [far; 16],
+            ..MotionMb::default()
         };
         let intra = MotionMb::default();
         let chosen = |colocated, layout, seed: Option<Mv>| {
             let search = Search {
                 reference: &Reference::of(&reference),
+                other: None,
+                list: 0,
                 decision: &decision,
                 border: Border::default(),
                 mx: 1,
@@ -1723,7 +2045,15 @@ mod tests {
                     }
                 }
                 for (c, tile) in csources.iter_mut().enumerate() {
-                    predict(&Reference::of(&reference), tile, *part, mx, my, c + 1).unwrap();
+                    predict(
+                        [Some(&Reference::of(&reference)), None],
+                        tile,
+                        *part,
+                        mx,
+                        my,
+                        c + 1,
+                    )
+                    .unwrap();
                 }
             }
             let decision = Decision {
@@ -1733,6 +2063,7 @@ mod tests {
                     top: None,
                     left: None,
                     p_slice: true,
+                    b_slice: false,
                 },
                 contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
@@ -1740,6 +2071,8 @@ mod tests {
             };
             let search = Search {
                 reference: &Reference::of(&reference),
+                other: None,
+                list: 0,
                 decision: &decision,
                 border: Border::default(),
                 mx,
@@ -1789,6 +2122,7 @@ mod tests {
                 top: None,
                 left: None,
                 p_slice: true,
+                b_slice: false,
             },
             contexts: &cabac::Contexts::new(22, 1).unwrap(),
             qp: 22,
@@ -1796,6 +2130,8 @@ mod tests {
         };
         let search = Search {
             reference: &Reference::of(&reference),
+            other: None,
+            list: 0,
             decision: &decision,
             border: Border::default(),
             mx: 1,
@@ -1864,6 +2200,7 @@ mod tests {
                 top: None,
                 left: None,
                 p_slice: true,
+                b_slice: false,
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
@@ -1872,6 +2209,8 @@ mod tests {
         for previous in [0, 12, 15, 16] {
             let search = Search {
                 reference: &Reference::of(&reference),
+                other: None,
+                list: 0,
                 decision: &decision,
                 border: Border::default(),
                 mx: 0,
@@ -1907,6 +2246,8 @@ mod tests {
         };
         let search = Search {
             reference: &Reference::of(&reference),
+            other: None,
+            list: 0,
             decision: &zero_decision,
             border: Border::default(),
             mx: 0,
@@ -2077,6 +2418,7 @@ mod tests {
                                 top: None,
                                 left: None,
                                 p_slice: true,
+                                b_slice: false,
                             },
                             contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                             qp,
@@ -2084,6 +2426,8 @@ mod tests {
                         };
                         let search = Search {
                             reference: &Reference::of(&reference),
+                            other: None,
+                            list: 0,
                             decision: &decision,
                             border: Border::default(),
                             mx: 0,
@@ -2179,6 +2523,7 @@ mod tests {
                         top: None,
                         left: None,
                         p_slice: true,
+                        b_slice: false,
                     },
                     contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                     qp,
@@ -2186,6 +2531,8 @@ mod tests {
                 };
                 let search = Search {
                     reference: &Reference::of(&reference),
+                    other: None,
+                    list: 0,
                     decision: &decision,
                     border: Border::default(),
                     mx: 0,
@@ -2240,7 +2587,7 @@ mod tests {
                                 };
                                 let mut actual = Tile::empty();
                                 predict(
-                                    &store,
+                                    [Some(&store), None],
                                     &mut actual,
                                     part,
                                     origin,
@@ -2308,6 +2655,7 @@ mod tests {
                 top: None,
                 left: None,
                 p_slice: true,
+                b_slice: false,
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
@@ -2338,6 +2686,8 @@ mod tests {
                 };
                 let search = Search {
                     reference,
+                    other: None,
+                    list: 0,
                     decision: &decision,
                     border: Border::default(),
                     mx: 1,
@@ -2376,7 +2726,15 @@ mod tests {
                                 yf as u8,
                             );
                             let mut actual = Tile::empty();
-                            predict(reference, &mut actual, Part { mv, ..part }, 1, 0, 0).unwrap();
+                            predict(
+                                [Some(reference), None],
+                                &mut actual,
+                                Part { mv, ..part },
+                                1,
+                                0,
+                                0,
+                            )
+                            .unwrap();
                             assert_eq!(
                                 actual.0, expected.0,
                                 "{width}x{height} at ({ix}, {iy}) phase {f}"
@@ -2428,8 +2786,15 @@ mod tests {
                                     yf as u8,
                                 );
                                 let mut actual = Tile::empty();
-                                predict(reference, &mut actual, Part { mv, ..part }, 1, 0, c)
-                                    .unwrap();
+                                predict(
+                                    [Some(reference), None],
+                                    &mut actual,
+                                    Part { mv, ..part },
+                                    1,
+                                    0,
+                                    c,
+                                )
+                                .unwrap();
                                 assert_eq!(
                                     actual.0, expected.0,
                                     "chroma {c} {w}x{h} at ({ix}, {iy}) phase {f}"
@@ -2464,6 +2829,7 @@ mod tests {
                 top: None,
                 left: None,
                 p_slice: true,
+                b_slice: false,
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
@@ -2478,6 +2844,8 @@ mod tests {
             for origin in [0, 1, 2] {
                 let search = Search {
                     reference: &Reference::of(&reference),
+                    other: None,
+                    list: 0,
                     decision: &decision,
                     border: Border::default(),
                     mx: origin,
@@ -2543,6 +2911,7 @@ mod tests {
                         top: None,
                         left: None,
                         p_slice: true,
+                        b_slice: false,
                     },
                     contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                     qp,
@@ -2551,6 +2920,8 @@ mod tests {
                 for origin in [0, 1] {
                     let search = Search {
                         reference: &Reference::of(&reference),
+                        other: None,
+                        list: 0,
                         decision: &decision,
                         border: Border::default(),
                         mx: origin,
@@ -2631,6 +3002,7 @@ mod tests {
                 top: None,
                 left: None,
                 p_slice: true,
+                b_slice: false,
             },
             contexts: &cabac::Contexts::new(10, 1).unwrap(),
             qp: 10,
@@ -2638,6 +3010,8 @@ mod tests {
         };
         let search = Search {
             reference: &Reference::of(&reference),
+            other: None,
+            list: 0,
             decision: &decision,
             border: Border::default(),
             mx: 0,
@@ -2718,6 +3092,7 @@ mod tests {
                 top: None,
                 left: None,
                 p_slice: true,
+                b_slice: false,
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
@@ -2725,6 +3100,8 @@ mod tests {
         };
         let search = Search {
             reference: &Reference::of(&reference),
+            other: None,
+            list: 0,
             decision: &decision,
             border: Border::default(),
             mx: 0,
@@ -2787,6 +3164,7 @@ mod tests {
             top: None,
             left: None,
             p_slice: true,
+            b_slice: false,
         };
         for qp in [10, 16, 28, 40, 51] {
             let decision = Decision {
@@ -2800,6 +3178,8 @@ mod tests {
             for corner in [0, 1] {
                 let search = Search {
                     reference: &Reference::of(&reference),
+                    other: None,
+                    list: 0,
                     decision: &decision,
                     border: Border::default(),
                     mx: corner,
@@ -2951,8 +3331,9 @@ mod tests {
                         x: -4 + xf,
                         y: -4 + yf,
                     },
+                    ..Part::default()
                 };
-                predict(&store, &mut tile, part, 0, 0, 0).unwrap();
+                predict([Some(&store), None], &mut tile, part, 0, 0, 0).unwrap();
                 for j in 0..4 {
                     for i in 0..4 {
                         assert_eq!(
@@ -2979,8 +3360,9 @@ mod tests {
                         x: -8 + xf,
                         y: -8 + yf,
                     },
+                    ..Part::default()
                 };
-                predict(&store, &mut tile, part, 0, 0, 1).unwrap();
+                predict([Some(&store), None], &mut tile, part, 0, 0, 1).unwrap();
                 for j in 0..2 {
                     for i in 0..2 {
                         assert_eq!(
@@ -2995,7 +3377,7 @@ mod tests {
             for mv in [Mv { x: -8192, y: -2048 }, Mv { x: 8191, y: 2047 }] {
                 let mut tile = Tile::empty();
                 predict(
-                    &store,
+                    [Some(&store), None],
                     &mut tile,
                     Part {
                         width: 16,
@@ -3061,7 +3443,7 @@ mod tests {
                         cb: Plane::new(&cb, 8, 8, 8).unwrap(),
                         cr: Plane::new(&cr, 8, 8, 8).unwrap(),
                     };
-                    let first = encoder.encode(picture).unwrap();
+                    let first = encoder.encode_one(picture).unwrap();
                     let reference = encoder.reference.as_ref().unwrap();
                     let planes = reference.planes();
                     let (_, source) = planes[0].tiles(picture.y, 0, 0, 16).unwrap();
@@ -3073,6 +3455,7 @@ mod tests {
                         top: None,
                         left: None,
                         p_slice: true,
+                        b_slice: false,
                     };
                     let decision = Decision {
                         source: &source,
@@ -3084,6 +3467,8 @@ mod tests {
                     };
                     let search = Search {
                         reference,
+                        other: None,
+                        list: 0,
                         decision: &decision,
                         border: Border::default(),
                         mx: 0,
@@ -3116,6 +3501,8 @@ mod tests {
                     let mut header = Bits::new(100_000);
                     let slice = syntax::Slice {
                         idr: false,
+                        b: false,
+                        order: 0,
                         id: 0,
                         frame_num: 1,
                         qp,
@@ -3125,6 +3512,7 @@ mod tests {
                     let alone = cabac::Neighbours {
                         left: None,
                         top: None,
+                        b: false,
                     };
                     engine.skip(alone, false);
                     engine
@@ -3165,7 +3553,7 @@ mod tests {
                     };
                     let inter = candidate.inter.as_ref().unwrap();
                     assert_eq!(count, inter.len);
-                    for d in inter.differences.iter().take(count) {
+                    for d in inter.differences(0).iter().take(count) {
                         assert_eq!(reader.se(), d.x);
                         assert_eq!(reader.se(), d.y);
                     }
@@ -3277,7 +3665,7 @@ mod tests {
             cb: Plane::new(&cb, 8, 8, 8).unwrap(),
             cr: Plane::new(&cr, 8, 8, 8).unwrap(),
         };
-        encoder.encode(picture).unwrap();
+        encoder.encode_one(picture).unwrap();
         let reference = encoder.reference.as_ref().unwrap();
         let planes = reference.planes();
         let (base, source) = planes[0].tiles(picture.y, 0, 0, 16).unwrap();
@@ -3287,6 +3675,7 @@ mod tests {
             top: None,
             left: None,
             p_slice: true,
+            b_slice: false,
         };
         let csources = [scb, scr];
         let decision = Decision {
@@ -3299,6 +3688,8 @@ mod tests {
         };
         let search = Search {
             reference,
+            other: None,
+            list: 0,
             decision: &decision,
             border: Border::default(),
             mx: 0,
@@ -3354,7 +3745,7 @@ mod tests {
             cb: Plane::new(&c, 8, 8, 8).unwrap(),
             cr: Plane::new(&c, 8, 8, 8).unwrap(),
         };
-        encoder.encode(picture).unwrap();
+        encoder.encode_one(picture).unwrap();
         let reference = encoder.reference.as_ref().unwrap();
         let planes = reference.planes();
         let source = planes[0].tiles(picture.y, 0, 0, 16).unwrap().1;
@@ -3369,6 +3760,7 @@ mod tests {
                 top: None,
                 left: None,
                 p_slice: true,
+                b_slice: false,
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
@@ -3378,9 +3770,12 @@ mod tests {
             let mb = MotionMb {
                 intra: false,
                 vectors: [mv; 16],
+                ..MotionMb::default()
             };
             let search = Search {
                 reference,
+                other: None,
+                list: 0,
                 decision: &decision,
                 border: Border {
                     left: Some(&mb),
@@ -3437,6 +3832,7 @@ mod tests {
             top: Some(&dirty),
             left: Some(&dirty),
             p_slice: true,
+            b_slice: false,
         };
         let luma = Luma {
             mode: None,
@@ -3503,6 +3899,7 @@ mod tests {
             top: None,
             left: None,
             p_slice: true,
+            b_slice: false,
         };
         let decision = Decision {
             source: &source,

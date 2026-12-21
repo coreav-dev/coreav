@@ -2,9 +2,16 @@
 
 use crate::{Error, Plane, RateMode, Result};
 
-pub(crate) fn picture_qp(mode: RateMode, luma: Plane<'_>, idr: bool) -> Result<u8> {
+/// How much coarser B pictures are quantized than the I and P pictures
+/// they are predicted from.
+pub(crate) const B_QP_OFFSET: u8 = 2;
+
+/// The QP of a picture: an IDR picture (`idr`), a B picture (`b`) or a P
+/// picture.
+pub(crate) fn picture_qp(mode: RateMode, luma: Plane<'_>, idr: bool, b: bool) -> Result<u8> {
+    let offset = if b { B_QP_OFFSET } else { 0 };
     let crf = match mode {
-        RateMode::FixedQp(qp) => return Ok(qp),
+        RateMode::FixedQp(qp) => return Ok(qp.saturating_add(offset).min(51)),
         RateMode::Crf(crf) => crf,
     };
     let mut sad = 0u64;
@@ -43,6 +50,8 @@ pub(crate) fn picture_qp(mode: RateMode, luma: Plane<'_>, idr: bool) -> Result<u
         .checked_sub(i16::from(idr))
         .ok_or(Error::Limit)?
         .max(-1);
-    let qp = i16::from(crf).checked_add(correction).ok_or(Error::Limit)?;
+    let qp = i16::from(crf)
+        .checked_add(correction + i16::from(offset))
+        .ok_or(Error::Limit)?;
     u8::try_from(qp.clamp(10, 51)).map_err(|_| Error::Internal)
 }

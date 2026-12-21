@@ -79,27 +79,31 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut decoded = File::create(decoded)?;
     let ysize = width * height;
     let mut raw = vec![0; ysize * 3 / 2];
-    let mut pending = std::collections::VecDeque::new();
-    let mut count = 0;
+    let mut units = Vec::new();
     for _ in 0..frames {
         input.read_exact(&mut raw)?;
         let (y, uv) = raw.split_at(ysize);
         let (cb, cr) = uv.split_at(ysize / 4);
-        let au = encoder.encode(Picture {
+        units.extend(encoder.encode(Picture {
             y: Plane::new(y, width, width, height)?,
             cb: Plane::new(cb, width / 2, width / 2, height / 2)?,
             cr: Plane::new(cr, width / 2, width / 2, height / 2)?,
-        })?;
-        recon.write_all(&au.reconstruction)?;
-        pending.push_back(au.reconstruction);
-        for nal in au.nals {
-            output.write_all(&[0, 0, 0, 1])?;
-            output.write_all(&nal)?;
-            decoder.decode_nal(&nal)?;
-        }
-        decoder.end_access_unit()?;
-        for picture in decoder.take_pictures() {
-            let expected = pending.pop_front().ok_or("decoder emitted extra picture")?;
+        })?);
+    }
+    let mut extra = [0];
+    if input.read(&mut extra)? != 0 {
+        return Err("extra input bytes".into());
+    }
+    units.extend(encoder.finish()?);
+    let mut pending = std::collections::BTreeMap::new();
+    let mut count = 0;
+    let mut check = |pictures: Vec<std::sync::Arc<coreav_h264::Picture>>,
+                     pending: &mut std::collections::BTreeMap<u64, Vec<u8>>|
+     -> Result<(), Box<dyn std::error::Error>> {
+        for picture in pictures {
+            let expected = pending
+                .remove(&count)
+                .ok_or("decoder emitted an unexpected picture")?;
             let (cb, cr) = picture.chroma();
             let actual: Vec<u8> = picture
                 .luma()
@@ -112,32 +116,24 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if picture.width() != width || picture.height() != height || actual != expected {
                 return Err("CoreAV reconstruction mismatch".into());
             }
+            recon.write_all(&expected)?;
             decoded.write_all(&actual)?;
             count += 1;
         }
-    }
-    let mut extra = [0];
-    if input.read(&mut extra)? != 0 {
-        return Err("extra input bytes".into());
+        Ok(())
+    };
+    for au in units {
+        for nal in &au.nals {
+            output.write_all(&[0, 0, 0, 1])?;
+            output.write_all(nal)?;
+            decoder.decode_nal(nal)?;
+        }
+        decoder.end_access_unit()?;
+        pending.insert(au.presentation, au.reconstruction);
+        check(decoder.take_pictures(), &mut pending)?;
     }
     decoder.flush()?;
-    for picture in decoder.take_pictures() {
-        let expected = pending.pop_front().ok_or("decoder emitted extra picture")?;
-        let (cb, cr) = picture.chroma();
-        let actual: Vec<u8> = picture
-            .luma()
-            .rows()
-            .chain(cb.rows())
-            .chain(cr.rows())
-            .flatten()
-            .copied()
-            .collect();
-        if picture.width() != width || picture.height() != height || actual != expected {
-            return Err("CoreAV reconstruction mismatch".into());
-        }
-        decoded.write_all(&actual)?;
-        count += 1;
-    }
+    check(decoder.take_pictures(), &mut pending)?;
     if count != frames
         || !pending.is_empty()
         || !decoder.warnings().is_empty()

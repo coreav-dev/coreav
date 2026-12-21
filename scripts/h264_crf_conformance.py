@@ -9,9 +9,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import h264_p_conformance as p
 
 
-def expected_qps(raw, width, height, frames, crf, interval):
+def expected_qps(raw, width, height, frames, crf, interval, b_pictures=0):
+    """The QP of each picture in output order."""
     size = width * height * 3 // 2
     p.g1.require(len(raw), size * frames, 'complete CRF input')
+    b = {index for index, kind in p.coding_order(frames, interval, b_pictures) if kind == 'B'}
     qps = []
     for frame in range(frames):
         plane = raw[frame * size:frame * size + width * height]
@@ -25,7 +27,8 @@ def expected_qps(raw, width, height, frames, crf, interval):
         activity = sad // (width * height)
         correction = sum(activity >= threshold for threshold in (8, 12, 24)) - 1
         adjustment = max(-1, correction - int(frame % interval == 0))
-        qps.append(min(51, max(10, crf + adjustment)))
+        offset = p.B_QP_OFFSET if frame in b else 0
+        qps.append(min(51, max(10, crf + adjustment + offset)))
     return qps
 
 
@@ -59,9 +62,9 @@ def main():
                 stream, recon, own = (case / name for name in ('out.h264', 'recon.yuv', 'coreav.yuv'))
                 p.run([args.driver.resolve(), width, height, f'crf:{crf}', frames, source,
                        stream, recon, own, str(deblocking).lower(), interval], case)
-                qps = expected_qps(raw, width, height, frames, crf, interval)
+                qps = expected_qps(raw, width, height, frames, crf, interval, p.B_PICTURES)
                 syntax = p.inspect(stream.read_bytes(), width, height, crf, frames,
-                                   deblocking, interval, picture_qps=qps)
+                                   deblocking, interval, picture_qps=qps, b_pictures=p.B_PICTURES)
                 p.g1.same_planes(recon, own, len(raw))
                 p.decode_oracles(tools, args.jm.resolve(), stream, recon, case, width, height, frames)
                 (case / 'syntax.json').write_text(json.dumps(syntax, indent=2) + '\n')

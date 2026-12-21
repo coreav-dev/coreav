@@ -108,11 +108,12 @@ impl<'a> Neighbours<'a> {
         Ok(())
     }
 
-    fn context(&self, p_slice: bool) -> MbContext<'a> {
+    fn context(&self, slice: syntax::Slice) -> MbContext<'a> {
         MbContext {
             left: self.left.map(|c| &c.state),
             top: self.top.map(|c| &c.state),
-            p_slice,
+            p_slice: !slice.idr,
+            b_slice: slice.b,
         }
     }
 }
@@ -121,15 +122,26 @@ pub(super) fn context(
     table: &[OnceLock<Slot>],
     address: usize,
     width: usize,
-    p_slice: bool,
+    slice: syntax::Slice,
 ) -> Result<MbContext<'_>> {
-    Ok(Neighbours::at(table, address, width)?.context(p_slice))
+    Ok(Neighbours::at(table, address, width)?.context(slice))
+}
+
+/// The reference pictures and co-located motion a picture is decided with.
+#[derive(Clone, Copy)]
+pub(super) struct Sources<'a> {
+    pub(super) refs: inter::Refs<'a>,
+    /// The motion of the last reference picture in decoding order: the
+    /// co-located macroblocks of a B picture's direct prediction, and
+    /// search seeds in a P picture.
+    pub(super) colocated: &'a [MotionMb],
 }
 
 pub(super) fn decide(
     e: &Encoder,
     input: Picture<'_>,
     slice: syntax::Slice,
+    sources: Sources<'_>,
     consume: impl FnMut(usize, &[OnceLock<Slot>]) -> Result<()>,
     prepare: impl Fn(&[OnceLock<Slot>]) -> Result<()> + Sync,
 ) -> Result<Vec<OnceLock<Slot>>> {
@@ -146,6 +158,7 @@ pub(super) fn decide(
                 top: neighbours.top.map(|c| &c.state.motion),
                 top_left: neighbours.top_left.map(|c| &c.state.motion),
                 top_right: neighbours.top_right.map(|c| &c.state.motion),
+                list: 0,
             };
             let mut base = Tile::empty();
             let mut source = Tile::empty();
@@ -160,7 +173,7 @@ pub(super) fn decide(
             {
                 neighbours.tiles(plane, mx, my, c + 1, base, source)?;
             }
-            let context = neighbours.context(!slice.idr);
+            let context = neighbours.context(slice);
             let Workspace {
                 slots,
                 motions,
@@ -198,7 +211,7 @@ pub(super) fn decide(
                 neighbours
                     .left
                     .and_then(|c| c.inter.as_ref())
-                    .map_or(0, |i| i.len as u8)
+                    .map_or(0, |i| i.vectors() as u8)
             };
             let previous = motion::row_previous(previous, mx == 0, mx + 1 == width);
             if slots.is_none() {
@@ -210,30 +223,30 @@ pub(super) fn decide(
             let scope = if slice.idr {
                 IntraScope::Exhaustive
             } else {
-                inter::Search {
-                    reference: e.reference.as_ref().ok_or(Error::Internal)?,
+                let [forward, backward] = sources.refs;
+                let search = inter::Search {
+                    reference: forward.ok_or(Error::Internal)?,
+                    other: backward,
+                    list: 0,
                     decision: &decision,
                     border,
                     mx,
                     my,
                     previous,
-                    colocated: e.previous_motion.get(address),
+                    colocated: sources.colocated.get(address),
+                };
+                if slice.b {
+                    search.b_candidates(slots, motions, &mut refusal)?
+                } else {
+                    search.candidates(slots, motions, &mut refusal)?
                 }
-                .candidates(slots, motions, &mut refusal)?
             };
             let available = intra_availability(border);
             decision.intra(slots, &base, &cbases, available, scope, &mut refusal)?;
             let candidate = slots.best_mut().ok_or(refusal)?;
             let refined = candidate.refinable();
             if refined {
-                prediction.reset(
-                    candidate,
-                    &base,
-                    &cbases,
-                    available,
-                    e.reference.as_ref(),
-                    (mx, my),
-                )?;
+                prediction.reset(candidate, &base, &cbases, available, sources.refs, (mx, my))?;
                 decision.refine_levels(candidate, prediction, scratch)?;
             }
             let inter = candidate.inter.as_ref();
@@ -324,9 +337,15 @@ mod tests {
             picture,
             syntax::Slice {
                 idr: true,
+                b: false,
+                order: 0,
                 id: 0,
                 frame_num: 0,
                 qp: 28,
+            },
+            Sources {
+                refs: [None, None],
+                colocated: &[],
             },
             |_, _| Ok(()),
             |_| Ok(()),

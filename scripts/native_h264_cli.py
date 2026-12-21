@@ -421,7 +421,7 @@ def terminal_duration(data, ticks):
 def sps_metadata(nal):
     r = syntax.rbsp(nal)
     same(r.u(24), 0x4d4033, 'native SPS profile constraints and level')
-    same([r.ue() for _ in range(4)], [0, 0, 2, 1], 'native SPS fixed fields')
+    same([r.ue() for _ in range(5)], [0, 0, 0, 4, 2], 'native SPS fixed fields with output order')
     same(r.u(1), 0, 'frame number gaps')
     r.ue()
     r.ue()
@@ -451,7 +451,9 @@ def sps_metadata(nal):
     same(r.u(1), 1, 'VUI timing presence')
     tick, scale = r.u(32), r.u(32)
     same(r.u(1), 1, 'fixed frame rate')
-    same([r.u(1) for _ in range(4)], [0] * 4, 'HRD and restrictions')
+    same([r.u(1) for _ in range(3)], [0] * 3, 'HRD')
+    same((r.u(1), r.u(1), *(r.ue() for _ in range(6))), (1, 1, 0, 0, 13, 11, 1, 2),
+         'reorder and buffering restriction')
     r.finish()
     if not tick or not scale:
         raise ValueError('zero VUI clock')
@@ -532,7 +534,7 @@ def matroska_matrix(args, tools, root, source, native, native_only, source_path,
                 stream, = info['streams']
                 times = [Fraction(p['pts']) * Fraction(stream['time_base']) for p in info['packets']]
                 same(len(times), frames, 'same-head MP4 frame count')
-                same([time - times[0] for time in times], [Fraction(i) / rate for i in range(frames)],
+                same([time - min(times) for time in sorted(times)], [Fraction(i) / rate for i in range(frames)],
                      'same-head MP4 exact cadence')
                 independent = matroska.validate(contents, rate=rate, sar=sar, width=width, height=height,
                                                 times=times, sps_reader=sps_metadata, mp4=matroska.mp4_video(peer))
@@ -662,7 +664,7 @@ def verify(args):
                  ('Main', 18, 34, 'yuv420p'), 'native output properties')
             same(stream['r_frame_rate'], '30/1', 'native output rate')
             same(len(info['packets']), 4, 'stored picture count')
-            times = [Fraction(p['pts']) * Fraction(stream['time_base']) for p in info['packets']]
+            times = sorted(Fraction(p['pts']) * Fraction(stream['time_base']) for p in info['packets'])
             for index, time in enumerate(times):
                 if abs(time - Fraction(index, 30)) > Fraction(1, 1000):
                     raise ValueError('stored presentation time differs')
@@ -690,8 +692,8 @@ def verify(args):
                 return [sps, *([pps[k] for k in sorted(pps)] if picture[0] & 31 == 5 else [pps[r.ue()]]), picture]
 
             repeated = b''.join(b'\0\0\0\1' + n for picture in pictures for n in unit(picture))
-            qps = crf.expected_qps(raw.read_bytes(), 18, 34, 4, quality, 250) if mode == 'crf' else None
-            syntax.inspect(repeated, 18, 34, quality, 4, True, 120, picture_qps=qps)
+            qps = crf.expected_qps(raw.read_bytes(), 18, 34, 4, quality, 250, syntax.B_PICTURES) if mode == 'crf' else None
+            syntax.inspect(repeated, 18, 34, quality, 4, True, 120, picture_qps=qps, b_pictures=syntax.B_PICTURES)
             rows.append(dict(mode=mode, quality=quality, container=container, frames=4))
 
     noise = root / 'cavlc-fallback.yuv'
@@ -762,7 +764,7 @@ def verify(args):
                     same(Fraction(stream[field]), rate, field)
                 same(Fraction(stream['sample_aspect_ratio'].replace(':', '/')), sar, 'declared SAR')
                 same(Fraction(stream['display_aspect_ratio'].replace(':', '/')), sar * Fraction(18, 34), 'DAR')
-                same([Fraction(p['pts']) * Fraction(stream['time_base']) for p in info['packets']],
+                same(sorted(Fraction(p['pts']) * Fraction(stream['time_base']) for p in info['packets']),
                      [Fraction(i) / rate for i in range(frames)], 'exact presentation clock')
                 same(Fraction(info['packets'][-1]['duration']) * Fraction(stream['time_base']), 1 / rate, 'last duration')
                 pasp = entry_aspect(identity)

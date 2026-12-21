@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use crate::motion::{MotionMb, Mv};
+use crate::motion::{L0, L1, MotionMb, Mv};
 use crate::{Error, Result};
 use coreav_kernels_h264::{EdgeMut, EdgeParams, Kernels, Reach};
 
@@ -50,6 +50,31 @@ fn far(p: &Mv, q: &Mv) -> u16 {
     u16::from(apart(q.x.wrapping_sub(p.x)) | apart(q.y.wrapping_sub(p.y)))
 }
 
+/// Whether blocks `i` of `q` and `j` of `p` predict from different
+/// reference pictures, or from the same ones with vectors four quarter
+/// samples or more apart. Each list holds one picture and the two lists
+/// hold different pictures, so the pictures are the lists.
+fn moved(q: &MotionMb, i: usize, p: &MotionMb, j: usize) -> u16 {
+    let (Some(&lists), Some(&others)) = (q.lists.get(i), p.lists.get(j)) else {
+        return 1;
+    };
+    if lists != others {
+        return 1;
+    }
+    let pair = |a: &[Mv; 16], b: &[Mv; 16]| match (a.get(i), b.get(j)) {
+        (Some(a), Some(b)) => far(b, a),
+        _ => 1,
+    };
+    let mut apart = 0;
+    if lists & L0 != 0 {
+        apart |= pair(&q.vectors, &p.vectors);
+    }
+    if lists & L1 != 0 {
+        apart |= pair(&q.back, &p.back);
+    }
+    apart
+}
+
 /// One direction's edges: bit `i` of a block mask is the boundary before
 /// block `i`, from its left (`VERTICAL`) or upper neighbour block, which
 /// lies in `p` for the blocks of edge 0.
@@ -67,20 +92,16 @@ fn direction<const VERTICAL: bool>(q: Side<'_>, p: Option<Side<'_>>) -> [u32; 4]
     let nz = q.nonzero;
     let coef =
         ((nz | nz << step) & inside) | ((nz | p.map_or(0, |p| p.nonzero) >> across) & present);
-    let vectors = &q.motion.vectors;
-    let others = p.map_or(vectors, |p| &p.motion.vectors);
-    let mut moved = 0;
-    for (i, block) in vectors.iter().enumerate() {
-        let before = if inside >> i & 1 != 0 {
-            vectors.get((i + 16 - step) % 16)
+    let others = p.map_or(q.motion, |p| p.motion);
+    let mut apart = 0;
+    for i in 0..16 {
+        apart |= if inside >> i & 1 != 0 {
+            moved(q.motion, i, q.motion, (i + 16 - step) % 16)
         } else {
-            others.get((i + across) % 16)
-        };
-        if let Some(before) = before {
-            moved |= far(before, block) << i;
-        }
+            moved(q.motion, i, others, (i + across) % 16)
+        } << i;
     }
-    let moved = moved & (inside | present) & !coef;
+    let moved = apart & (inside | present) & !coef;
     let lines = |mask: u16, e: u32| {
         let mask = u32::from(mask);
         if VERTICAL {
@@ -104,9 +125,10 @@ fn direction<const VERTICAL: bool>(q: Side<'_>, p: Option<Side<'_>>) -> [u32; 4]
 }
 
 /// The strengths of macroblock `q` against the neighbours its edges 0 are
-/// filtered against, in a P picture with one reference picture: bS 4 or 3
+/// filtered against, with one reference picture in each list: bS 4 or 3
 /// where either block is intra, else 2 where either holds a coefficient,
-/// else 1 where their vectors are far apart.
+/// else 1 where they predict from different pictures or their vectors are
+/// far apart.
 pub(crate) fn strengths(q: Side<'_>, left: Option<Side<'_>>, top: Option<Side<'_>>) -> Strengths {
     [direction::<true>(q, left), direction::<false>(q, top)]
 }

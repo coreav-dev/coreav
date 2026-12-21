@@ -30,6 +30,7 @@ mod rows;
 const STRIDE: usize = 21;
 const ORIGIN: usize = STRIDE + 1;
 const P_INTRA_TYPE_BASE: u32 = 5;
+const B_INTRA_TYPE_BASE: u32 = 23;
 const FINALISTS: usize = 2;
 const INTRA4_INTER_MARGIN: u64 = 4;
 const UNRANKED: (u64, u8) = (u64::MAX, u8::MAX);
@@ -426,7 +427,9 @@ impl LayerSink for Bits {
 struct MbContext<'a> {
     top: Option<&'a Neighbour>,
     left: Option<&'a Neighbour>,
+    /// A P or B slice.
     p_slice: bool,
+    b_slice: bool,
 }
 
 impl<'a> MbContext<'a> {
@@ -434,6 +437,7 @@ impl<'a> MbContext<'a> {
         cabac::Neighbours {
             left: self.left.map(|n| &n.cabac),
             top: self.top.map(|n| &n.cabac),
+            b: self.b_slice,
         }
     }
 }
@@ -452,7 +456,12 @@ fn macroblock(
     context: MbContext<'_>,
 ) -> Result<Neighbour> {
     let start = w.len();
-    let MbContext { top, left, p_slice } = context;
+    let MbContext {
+        top,
+        left,
+        p_slice,
+        b_slice,
+    } = context;
     let mut state = Neighbour::default();
     if let Some(inter) = prediction {
         state.motion = inter.motion()?;
@@ -465,7 +474,12 @@ fn macroblock(
     let intra4 = prediction.is_none() && !intra16;
     let (cbpy, cbpc) = w.patterns(luma, chroma, intra16)?;
     if prediction.is_none() {
-        w.ue(u32::from(p_slice) * P_INTRA_TYPE_BASE
+        let base = if b_slice {
+            B_INTRA_TYPE_BASE
+        } else {
+            u32::from(p_slice) * P_INTRA_TYPE_BASE
+        };
+        w.ue(base
             + luma.mode.map_or(0, |m| {
                 1 + u32::from(m) + 4 * u32::from(cbpc) + if cbpy == 0 { 0 } else { 12 }
             }))?;
@@ -868,6 +882,7 @@ impl Luma {
         let neighbours = cabac::Neighbours {
             left: left.map(|n| &n.cabac),
             top: top.map(|n| &n.cabac),
+            b: false,
         };
         let mut coded = cabac::Mb::new_intra();
         for k in 0..16 {
@@ -1460,7 +1475,7 @@ impl Decision<'_> {
             bins.skip(n, skip);
         }
         if skip {
-            return Ok(cabac::Mb::skipped());
+            return Ok(cabac::Mb::skipped(self.context.b_slice));
         }
         bins.macroblock(luma, chroma, inter, n, self.context, patterns)
     }
@@ -1718,7 +1733,7 @@ impl Decision<'_> {
         let floor = if self.context.p_slice {
             let mut floor = self.contexts.estimate();
             floor.skip(self.context.cabac(), false);
-            floor.intra_floor();
+            floor.intra_floor(self.context.b_slice);
             self.cost(0, floor.rate)?
         } else {
             0
@@ -1972,11 +1987,11 @@ impl PictureSyntax {
                 .ok_or(Error::Internal)?;
             let (mx, my) = (address % mb_width, address / mb_width);
             if !self.overflow {
-                let context = rows::context(candidates, address, mb_width, !slice.idr)?;
+                let context = rows::context(candidates, address, mb_width, slice)?;
                 self.cabac(address, mb_width, candidate, context, slice.idr)?;
                 self.engine.end_of_slice(address + 1 == candidates.len());
             }
-            self.previous_mv_count = candidate.inter.as_ref().map_or(0, |i| i.len as u8);
+            self.previous_mv_count = candidate.inter.as_ref().map_or(0, |i| i.vectors() as u8);
             self.motion.push(candidate.state.motion);
             if let Some(planes) = planes.as_deref_mut() {
                 for (component, plane) in planes.iter_mut().enumerate() {
@@ -2006,6 +2021,7 @@ impl PictureSyntax {
             } else {
                 None
             },
+            b: context.b_slice,
         };
         let inter = candidate.inter.as_ref();
         let skip = inter.is_some_and(|i| i.skip);
@@ -2013,7 +2029,7 @@ impl PictureSyntax {
             self.engine.skip(neighbours, skip);
         }
         let coded = if skip {
-            cabac::Mb::skipped()
+            cabac::Mb::skipped(context.b_slice)
         } else {
             let start = self.engine.position();
             let coded = self.engine.macroblock(
@@ -2052,7 +2068,7 @@ fn cavlc_slice(
     let mut pending_skip = 0;
     for (address, candidate) in candidates.iter().enumerate() {
         let candidate = candidate.get().ok_or(Error::Internal)?;
-        let context = rows::context(candidates, address, mb_width, !slice.idr)?;
+        let context = rows::context(candidates, address, mb_width, slice)?;
         let inter = candidate.inter.as_ref();
         if !slice.idr {
             if inter.is_some_and(|i| i.skip) {
@@ -2073,7 +2089,7 @@ fn cavlc_slice(
     if pending_skip != 0 {
         writer.ue(pending_skip)?;
     }
-    writer.nal(if slice.idr { 0x65 } else { 0x61 })
+    writer.nal(slice.nal_header())
 }
 
 struct PlaneRows<'a> {
@@ -2130,9 +2146,11 @@ pub(crate) fn picture(
     e: &Encoder,
     input: Picture<'_>,
     slice: syntax::Slice,
+    (refs, colocated): ([Option<&Reference>; 2], &[MotionMb]),
     spare: Option<[FramePlane; 3]>,
     reference: Option<&mut Reference>,
 ) -> Result<EncodedPicture> {
+    let sources = rows::Sources { refs, colocated };
     let luma = (e.coded_width, e.coded_height);
     let chroma = (e.coded_width / 2, e.coded_height / 2);
     let planes = match spare {
@@ -2186,6 +2204,7 @@ pub(crate) fn picture(
             e,
             input,
             slice,
+            sources,
             |row, candidates| {
                 output.row(row, candidates, mb_width, slice, Some(&mut planes))?;
                 if row + 1 == mb_height && e.settings.deblocking == Deblocking::Enabled {
@@ -2226,6 +2245,7 @@ pub(crate) fn picture(
             e,
             input,
             slice,
+            sources,
             |row, candidates| output.row(row, candidates, mb_width, slice, None),
             |candidates| {
                 for (component, plane) in planes.iter().enumerate() {
@@ -2277,12 +2297,7 @@ pub(crate) fn picture(
         cavlc_slice(e, slice, &candidates, mb_width)?
     } else {
         let (data, bins) = output.engine.finish()?;
-        writer.cabac_nal(
-            if slice.idr { 0x65 } else { 0x61 },
-            &data,
-            bins,
-            mb_width * mb_height,
-        )?
+        writer.cabac_nal(slice.nal_header(), &data, bins, mb_width * mb_height)?
     };
     e.spare_decisions.recycle(candidates)?;
     Ok(EncodedPicture {
@@ -2310,6 +2325,7 @@ mod tests {
 
     #[test]
     fn stale_decision_storage_never_reaches_the_stream_or_reconstruction() {
+        crate::tests::p_only();
         let (width, height) = (64, 48);
         let frame = |seed: usize, t: usize| -> Vec<u8> {
             (0..width * height * 3 / 2)
@@ -2351,7 +2367,7 @@ mod tests {
             let mut donor = Encoder::with_threads(settings, crate::Limits::default(), 1).unwrap();
             for t in 0..2 {
                 donor
-                    .encode(picture(&frame(31, 5 * t), width, height))
+                    .encode_one(picture(&frame(31, 5 * t), width, height))
                     .unwrap();
             }
             let mut junk = std::mem::take(&mut *donor.spare_decisions.0.lock().unwrap());
@@ -2378,8 +2394,8 @@ mod tests {
                 for t in 0..5 {
                     let raw = frame(0, t);
                     *stale.spare_decisions.0.lock().unwrap() = junk.clone();
-                    let expected = clean.encode(picture(&raw, width, height)).unwrap();
-                    let actual = stale.encode(picture(&raw, width, height)).unwrap();
+                    let expected = clean.encode_one(picture(&raw, width, height)).unwrap();
+                    let actual = stale.encode_one(picture(&raw, width, height)).unwrap();
                     assert_eq!(actual.nals, expected.nals);
                     assert_eq!(actual.reconstruction, expected.reconstruction);
                     assert_eq!(stale.spare_decisions.0.lock().unwrap().len(), junk.len());
@@ -2421,13 +2437,20 @@ mod tests {
             };
             let slice = syntax::Slice {
                 idr: true,
+                b: false,
+                order: 0,
                 id: 0,
                 frame_num: 0,
                 qp: 28,
             };
-            let expected = picture(&encoder, input, slice, None, None).unwrap();
+            let expected =
+                picture(&encoder, input, slice, ([None, None], &[]), None, None).unwrap();
+            let sources = rows::Sources {
+                refs: [None, None],
+                colocated: &[],
+            };
             let mut candidates =
-                rows::decide(&encoder, input, slice, |_, _| Ok(()), |_| Ok(())).unwrap();
+                rows::decide(&encoder, input, slice, sources, |_, _| Ok(()), |_| Ok(())).unwrap();
             let delayed = candidates[7].take().unwrap();
             for (component, reference) in expected.planes.iter().enumerate() {
                 let mut output = PlaneRows {
@@ -2472,6 +2495,7 @@ mod tests {
                         top: None,
                         left: None,
                         p_slice,
+                        b_slice: false,
                     },
                     contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                     qp,
@@ -2564,6 +2588,7 @@ mod tests {
                     top: None,
                     left: None,
                     p_slice: true,
+                    b_slice: false,
                 },
                 contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
@@ -2607,6 +2632,7 @@ mod tests {
                     top: None,
                     left: None,
                     p_slice: true,
+                    b_slice: false,
                 },
                 contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
@@ -2642,6 +2668,7 @@ mod tests {
                     top: None,
                     left: None,
                     p_slice: true,
+                    b_slice: false,
                 },
                 contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                 qp,
@@ -2700,6 +2727,7 @@ mod tests {
                 top: None,
                 left: None,
                 p_slice: true,
+                b_slice: false,
             },
             contexts: &cabac::Contexts::new(10, 1).unwrap(),
             qp: 10,
@@ -2747,6 +2775,7 @@ mod tests {
                 top: Some(mb(2)),
                 top_left: Some(mb(4)),
                 top_right: Some(mb(8)),
+                list: 0,
             });
             assert_eq!(
                 [a.left, a.top, a.top_left, a.top_right],
@@ -2859,13 +2888,19 @@ mod tests {
 
     #[test]
     fn decision_shortcuts_and_thread_counts_change_no_stream() {
-        type Run = Vec<Result<(Vec<Vec<u8>>, Vec<u8>)>>;
+        type Run = Vec<Result<Vec<(Vec<Vec<u8>>, Vec<u8>, u64)>>>;
+        let units = |units: Vec<crate::AccessUnit>| {
+            units
+                .into_iter()
+                .map(|unit| (unit.nals, unit.reconstruction, unit.presentation))
+                .collect()
+        };
         let encode = |settings: crate::Settings, threads: usize, frames: &[Vec<u8>], off: u8| {
             let (width, height) = (settings.width, settings.height);
             DISABLED.with(|disabled| disabled.set(off));
             let mut encoder =
                 Encoder::with_threads(settings, crate::Limits::default(), threads).unwrap();
-            let run: Run = frames
+            let mut run: Run = frames
                 .iter()
                 .map(|raw| {
                     let (y, uv) = raw.split_at(width * height);
@@ -2876,9 +2911,10 @@ mod tests {
                             cb: Plane::new(cb, width / 2, width / 2, height / 2).unwrap(),
                             cr: Plane::new(cr, width / 2, width / 2, height / 2).unwrap(),
                         })
-                        .map(|unit| (unit.nals, unit.reconstruction))
+                        .map(units)
                 })
                 .collect();
+            run.push(encoder.finish().map(units));
             DISABLED.with(|disabled| disabled.set(0));
             run
         };
