@@ -56,6 +56,10 @@ impl Inter {
         })
     }
 
+    pub(super) fn differences(&self) -> &[Mv; 16] {
+        &self.differences
+    }
+
     pub(super) fn syntax(&self, w: &mut impl Sink) -> Result<()> {
         w.ue(self.layout.code())?;
         if let Layout::Sub(shapes) = self.layout {
@@ -3011,18 +3015,6 @@ mod tests {
                     }
                     let candidate = search.evaluated(inter).unwrap();
                     let mut writer = Bits::new(100_000);
-                    syntax::slice(
-                        &mut writer,
-                        &encoder,
-                        syntax::Slice {
-                            idr: false,
-                            id: 0,
-                            frame_num: 1,
-                            qp,
-                        },
-                    )
-                    .unwrap();
-                    let header = writer.len;
                     writer.ue(0).unwrap();
                     let state = macroblock(
                         &mut writer,
@@ -3032,22 +3024,37 @@ mod tests {
                         context,
                     )
                     .unwrap();
-                    assert_eq!(writer.len - header, candidate.key.bits);
-                    let nal = writer.nal(0x61).unwrap();
-                    let mut reader = Reader::new(&nal);
+                    assert_eq!(writer.len, candidate.key.bits);
+                    let rate = writer.nal(0x61).unwrap();
+                    let mut reader = Reader::new(&rate);
                     assert_eq!(reader.ue(), 0);
-                    assert_eq!(reader.ue(), 5);
-                    assert_eq!(reader.ue(), 0);
-                    assert_eq!(reader.u(4), 1);
-                    assert_eq!(reader.u(3), 0);
-                    assert_eq!(reader.se(), i32::from(qp) - 26);
-                    let filter = reader.ue();
-                    assert_eq!(filter, u32::from(deblocking == Deblocking::Disabled));
-                    if filter == 0 {
-                        assert_eq!(reader.se(), 0);
-                        assert_eq!(reader.se(), 0);
-                    }
-                    assert_eq!(reader.ue(), 0);
+                    let mut header = Bits::new(100_000);
+                    let slice = syntax::Slice {
+                        idr: false,
+                        id: 0,
+                        frame_num: 1,
+                        qp,
+                    };
+                    syntax::slice(&mut header, &encoder, slice, true).unwrap();
+                    let mut engine = cabac::Engine::new(qp, 1, 100_000).unwrap();
+                    let alone = cabac::Neighbours {
+                        left: None,
+                        top: None,
+                    };
+                    engine.skip(alone, false);
+                    engine
+                        .macroblock(
+                            &candidate.luma,
+                            &candidate.chroma,
+                            candidate.inter.as_ref(),
+                            alone,
+                            true,
+                            context,
+                        )
+                        .unwrap();
+                    engine.end_of_slice(true);
+                    let (data, bins) = engine.finish().unwrap();
+                    let nal = header.cabac_nal(0x61, &data, bins, 1).unwrap();
                     let code = reader.ue();
                     assert_eq!(code, layout.code());
                     let count = if code == 3 {

@@ -145,7 +145,7 @@ fn vui_rationals_preserve_syntax_and_native_picture_roundtrips() {
             for _ in 0..64 {
                 let au = encoder.encode(picture).unwrap();
                 let mut r = nal_reader(&au.nals[0]);
-                assert_eq!(r.u(24), 0x42c033);
+                assert_eq!(r.u(24), 0x4d4033);
                 for expected in [0, 0, 2, 1] {
                     assert_eq!(r.ue(), expected);
                 }
@@ -750,7 +750,7 @@ fn fixed_gop_reconstructs_every_cropped_picture_and_rejects_zero_interval() {
                 cr: Plane::new(&cr, width / 2, width / 2, height / 2).unwrap(),
             })
             .unwrap();
-        assert_eq!(au.nals[2][0], if f == 1 { 0x61 } else { 0x65 });
+        assert_eq!(au.nals.last().unwrap()[0], if f == 1 { 0x61 } else { 0x65 });
         expected.push_back(au.reconstruction);
         for nal in &au.nals {
             decoder.decode_nal(nal).unwrap();
@@ -920,7 +920,7 @@ fn complete_skip_sequence_wraps_frame_numbers_then_resets_at_idr() {
     for f in 0..19 {
         let au = encoder.encode(picture).unwrap();
         let idr = f % 17 == 0;
-        let mut reader = nal_reader(&au.nals[2]);
+        let mut reader = nal_reader(au.nals.last().unwrap());
         assert_eq!(reader.ue(), 0);
         assert_eq!(reader.ue(), if idr { 7 } else { 5 });
         assert_eq!(reader.ue(), 0);
@@ -930,16 +930,15 @@ fn complete_skip_sequence_wraps_frame_numbers_then_resets_at_idr() {
             assert_eq!(reader.u(2), 0);
         } else {
             assert_eq!(reader.u(3), 0);
+            assert_eq!(reader.ue(), 0);
         }
         assert_eq!(reader.ue(), 15);
         assert_eq!(reader.ue(), 1);
-        if !idr {
-            assert_eq!(reader.ue(), 1);
+        while reader.at % 8 != 0 {
             assert_eq!(reader.bit(), 1);
-            while reader.at % 8 != 0 {
-                assert_eq!(reader.bit(), 0);
-            }
-            assert_eq!(reader.at / 8, reader.bytes.len());
+        }
+        if !idr {
+            assert_eq!(&reader.bytes[reader.at / 8..], [0xcc, 0x80]);
             assert_eq!(encoder.previous_mv_count, 1);
         } else {
             assert_eq!(encoder.previous_mv_count, 0);
@@ -993,12 +992,12 @@ fn complete_skip_sequence_wraps_frame_numbers_then_resets_at_idr() {
 #[test]
 fn disabled_all_intra_bytes_preserve_the_original_synthetic_stream() {
     let expected = concat!(
-        "000000016742c033da7a6a020203e0000003002000000790800000000168ce3e800000000165888422e4d9315bfc1a80",
-        "00807a9544b64f52a894aa12c44f57b9f5caa96d7286002143e18001449075f1d7c75f1d7c1cdc7371cdc73780000000",
-        "016742c033da7a6a020203e0000003002000000790800000000168ce3e800000000165888208bb36ccd2ff06a000201a",
-        "a55094bc9ea5512954252f27aacc2f5527ad955286002143618001449075f1d7c75f1d7c1cdc7371cdc7378000000001",
-        "6742c033da7a6a020203e0000003002000000790800000000168ce3e800000000165888422e419013137f06a0002012a",
-        "5512e7870aa129544b9e1c797573c38e787030010a1b10000a23075f1d7c75f1d7c1cdc7371cdc7378",
+        "00000001674d4033da7a6a020203e0000003002000000790800000000168ee3e800000000168538fa000000001658884",
+        "22b03221f114f9440c7c2100b4d2ec60eb2c8b3f7e81a720d5048ac4444d773d2bcee3d46ad711446ce000000001674d",
+        "4033da7a6a020203e0000003002000000790800000000168ee3e800000000168538fa00000000165888208bfad2e0fd3",
+        "0c9462194ca11d419a5a8828aafb9cf1c0d00ee0bb39947d91e967695e771ea356b88a236700000001674d4033da7a6a",
+        "020203e0000003002000000790800000000168ee3e800000000168538fa00000000165888422b09d41a3485f38c42fdd",
+        "113a3cbdeec1cca57f0336d63638dd9cca42dc4ceaa95e771ea356b88a2367",
     );
     for gop in [Gop::AllIntra, Gop::Fixed { idr_interval: 1 }] {
         let mut s = settings(16, 16, 28);
@@ -1083,16 +1082,16 @@ fn p_intra_fallback_keeps_every_candidate() {
     encode_16x16(&mut encoder, &[128; 384]).unwrap();
     let p = encode_16x16(&mut encoder, &xorshift(1)).unwrap();
     let expected = concat!(
-        "000000016742c033da7a6a020203e0000003002000000790800000000168ce3e8000000001619a202aa6bd5dd909fb32",
-        "f00040b8e021809fcc17ac9e9c9f9abde0301035508134d56b9f84d51b53fde000080d8039050b6843463b4922b994d1",
-        "e00097a00803872583f89e74f381ef83017560025e0c99b736f19d274a35f0000401403a408438307ace3e2f8dc2287c",
-        "0001004053201793da56c56aa815475f810e4879dd8335e50726fb368875e0000805060ebcc268aeed078f2c9d41e781",
-        "0e02d84fbb438c8364084d871d7c010107989eb6174be48d626894afc20404d031a74b0b0dc8f99d57da780102800d63",
-        "f25dbdf4267f9aa7887c0ca00049060339f912dd26ef173e7804002a848ca4ff166509e1d6498a3c00030400528dac30",
-        "4b2925c6be4a9780800040460200202000101a041cc8005800080480e0bb6c2536f2c8c7728a1ff70801840285776b42",
-        "c8b0a5d20d7800838638da06ecf03680dbd4ed3880004010000404802c1c4be65530f60e2a40000e040a00020084910b",
-        "c4838438d34c5668000200a2800b198396b9dd5a8bb2d9ee000c7004b61454f9d6d263466649f4080080d39fd5a670a1",
-        "f6d1075a",
+        "00000001674d4033da7a6a020203e0000003002000000790800000000168538fa0000000016199080aa9af5776427ecc",
+        "bc00102e38086027f305eb27a727e6af780c040d54204d355ae7e13546d4ff78000203600e4142da10d18ed248ae6534",
+        "780025e80200e1c960fe279d3ce07be0c05d58009783266dcdbc6749d28d7c000100500e90210e0c1eb38f8be3708a1f",
+        "0000401014c805e4f695b15aaa0551d7e043921e7760cd7941c9becda21d780002014183af309a2bbb41e3cb275079e0",
+        "4380b613eed0e320d9021361c75f004041e627ad85d2f923589a252bf08101340c69d2c2c3723e6755f69e0040a00358",
+        "fc976f7d099fe6a9e21f032800124180ce7e44b749bbc5cf9e01000aa123293fc59942787592628f0000c10014a36b0c",
+        "12ca4971af92a5e02000101180800808000406810732001600020120382edb094dbcb231dca287fdc2006100a15ddad0",
+        "b22c2974835e0020e18e3681bb3c0da036f53b4e20001004000101200b0712f9954c3d838a9000038102800080212442",
+        "f120e10e34d3159a00008028a002c660e5ae7756a2ecb67b80031c012d85153e75b498d199927d02002034e7f5699c28",
+        "7db441d680",
     );
     assert_eq!(p, expected);
 }
@@ -1181,6 +1180,7 @@ fn slice_qp(nal: &[u8]) -> u8 {
         r.u(2);
     } else {
         r.u(3);
+        r.ue();
     }
     let code = r.ue();
     let delta = if code % 2 == 0 {
@@ -1298,7 +1298,7 @@ fn crf_streams_preserve_worker_identity_and_failed_call_state() {
                     let expected_qp = (i16::from(crf)
                         + (correction - i16::from(frame % 3 == 0)).max(-1))
                     .clamp(10, 51) as u8;
-                    assert_eq!(slice_qp(&outputs[0].nals[2]), expected_qp);
+                    assert_eq!(slice_qp(outputs[0].nals.last().unwrap()), expected_qp);
                     let expected = control.encode(picture).unwrap();
                     assert_eq!(outputs[0].nals, expected.nals);
                     assert_eq!(outputs[0].reconstruction, expected.reconstruction);
@@ -1394,7 +1394,7 @@ fn eight_worker_textured_multirow_p_pictures_match_independent_decoding() {
                 cr: Plane::new(&chroma, width / 2, width / 2, height / 2).unwrap(),
             })
             .unwrap();
-        let mut syntax = nal_reader(&output.nals[2]);
+        let mut syntax = nal_reader(output.nals.last().unwrap());
         assert_eq!(syntax.ue(), 0);
         assert_eq!(syntax.ue(), if frame == 0 { 7 } else { 5 });
         expected.push(output.reconstruction);
@@ -1420,4 +1420,102 @@ fn eight_worker_textured_multirow_p_pictures_match_independent_decoding() {
     }
     assert!(decoder.warnings().is_empty());
     assert_eq!(decoder.warnings_dropped(), 0);
+}
+
+fn decoded_planes(nals: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let mut decoder =
+        coreav_h264::Decoder::with_kernels(coreav_h264::Scalar, coreav_h264::Limits::default())
+            .with_mode(coreav_h264::Mode::EveryPicture);
+    for nal in nals {
+        decoder.decode_nal(nal).unwrap();
+    }
+    decoder.end_access_unit().unwrap();
+    decoder.flush().unwrap();
+    assert!(decoder.warnings().is_empty());
+    decoder
+        .take_pictures()
+        .iter()
+        .map(|picture| {
+            let (cb, cr) = picture.chroma();
+            picture
+                .luma()
+                .rows()
+                .chain(cb.rows())
+                .chain(cr.rows())
+                .flatten()
+                .copied()
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn a_picture_whose_cabac_macroblock_exceeds_the_limit_is_coded_with_cavlc() {
+    let mut s = settings(16, 16, 16);
+    s.gop = Gop::Fixed { idr_interval: 32 };
+    let mut encoder = Encoder::new(s, Limits::default()).unwrap();
+    let mut nals = Vec::new();
+    let mut expected = Vec::new();
+    let texture: Vec<u8> = (0..384).map(|i| (96 + i * 7 % 61) as u8).collect();
+    for (raw, cabac) in [
+        (vec![128; 384], true),
+        (xorshift(1), false),
+        (texture, true),
+    ] {
+        let (y, uv) = raw.split_at(256);
+        let (cb, cr) = uv.split_at(64);
+        let au = encoder
+            .encode(Picture {
+                y: Plane::new(y, 16, 16, 16).unwrap(),
+                cb: Plane::new(cb, 8, 8, 8).unwrap(),
+                cr: Plane::new(cr, 8, 8, 8).unwrap(),
+            })
+            .unwrap();
+        let idr = nals.is_empty();
+        let sets: Vec<_> = au.nals[1..au.nals.len() - 1]
+            .iter()
+            .map(|nal| {
+                let mut pps = nal_reader(nal);
+                let id = pps.ue();
+                assert_eq!(pps.ue(), 0);
+                assert_eq!(pps.bit() == 0, id == 1);
+                id
+            })
+            .collect();
+        assert_eq!(
+            sets,
+            if idr {
+                vec![0, 1]
+            } else {
+                vec![u32::from(!cabac)]
+            }
+        );
+        let mut slice = nal_reader(au.nals.last().unwrap());
+        slice.ue();
+        slice.ue();
+        assert_eq!(slice.ue(), u32::from(!cabac));
+        nals.extend(au.nals);
+        expected.push(au.reconstruction);
+    }
+    assert_eq!(decoded_planes(&nals), expected);
+}
+
+#[test]
+fn cabac_zero_words_complete_the_bin_bound_of_a_slice() {
+    for (bins, macroblocks) in [(0, 1), (1000, 1), (5000, 1), (20_000, 4), (100_000, 2)] {
+        let data = [0x5a, 0x80];
+        let writer = Bits::new(1 << 20);
+        let nal = writer.cabac_nal(0x65, &data, bins, macroblocks).unwrap();
+        let body = 1 + data.len();
+        let words = (nal.len() - body) / 3;
+        assert_eq!(nal.len(), body + 3 * words);
+        assert!(nal[body..].chunks(3).all(|w| w == [0, 0, 3]));
+        let bound = |bytes: usize| 3 * bins <= 32 * bytes + 288 * macroblocks;
+        assert!(bound(nal.len()));
+        assert!(words == 0 || !bound(nal.len() - 3));
+    }
+    assert_eq!(
+        Bits::new(8).cabac_nal(0x65, &[0x80], 10_000, 1),
+        Err(Error::Limit)
+    );
 }

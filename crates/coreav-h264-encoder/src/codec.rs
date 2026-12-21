@@ -15,6 +15,8 @@ use std::sync::{Mutex, OnceLock, TryLockError};
 
 pub(crate) use frame::Reference;
 
+#[path = "cabac.rs"]
+mod cabac;
 #[path = "frame.rs"]
 mod frame;
 #[path = "inter.rs"]
@@ -1369,6 +1371,7 @@ fn consider(best: &mut Option<Candidate>, candidate: Candidate) {
 
 pub(crate) struct EncodedPicture {
     pub(crate) nal: Vec<u8>,
+    pub(crate) cabac: bool,
     pub(crate) reconstruction: Vec<u8>,
     pub(crate) planes: [FramePlane; 3],
     pub(crate) previous_mv_count: u8,
@@ -1376,8 +1379,9 @@ pub(crate) struct EncodedPicture {
 }
 
 struct PictureSyntax {
-    writer: Bits,
-    pending_skip: u32,
+    engine: cabac::Engine,
+    coded: Vec<cabac::Mb>,
+    overflow: bool,
     previous_mv_count: u8,
     motion: Vec<MotionMb>,
 }
@@ -1396,25 +1400,13 @@ impl PictureSyntax {
                 .get(address)
                 .and_then(OnceLock::get)
                 .ok_or(Error::Internal)?;
-            let Candidate {
-                luma,
-                chroma,
-                inter,
-                ..
-            } = candidate;
             let (mx, my) = (address % mb_width, address / mb_width);
-            let context = rows::context(candidates, address, mb_width, !slice.idr)?;
-            let skip = inter.as_ref().is_some_and(|i| i.skip);
-            if !slice.idr {
-                if skip {
-                    self.pending_skip += 1;
-                } else {
-                    self.writer.ue(self.pending_skip)?;
-                    self.pending_skip = 0;
-                }
+            if !self.overflow {
+                let context = rows::context(candidates, address, mb_width, !slice.idr)?;
+                self.cabac(address, mb_width, candidate, context, slice.idr)?;
+                self.engine.end_of_slice(address + 1 == candidates.len());
             }
-            macroblock(&mut self.writer, luma, chroma, inter.as_ref(), context)?;
-            self.previous_mv_count = inter.as_ref().map_or(0, |i| i.len as u8);
+            self.previous_mv_count = candidate.inter.as_ref().map_or(0, |i| i.len as u8);
             self.motion.push(candidate.state.motion);
             if let Some(planes) = planes.as_deref_mut() {
                 for (component, plane) in planes.iter_mut().enumerate() {
@@ -1424,6 +1416,90 @@ impl PictureSyntax {
         }
         Ok(())
     }
+
+    fn cabac(
+        &mut self,
+        address: usize,
+        mb_width: usize,
+        candidate: &Candidate,
+        context: MbContext<'_>,
+        idr: bool,
+    ) -> Result<()> {
+        let neighbours = cabac::Neighbours {
+            left: if address % mb_width != 0 {
+                Some(self.coded.get(address - 1).ok_or(Error::Internal)?)
+            } else {
+                None
+            },
+            top: if address >= mb_width {
+                Some(self.coded.get(address - mb_width).ok_or(Error::Internal)?)
+            } else {
+                None
+            },
+        };
+        let inter = candidate.inter.as_ref();
+        let skip = inter.is_some_and(|i| i.skip);
+        if !idr {
+            self.engine.skip(neighbours, skip);
+        }
+        let coded = if skip {
+            cabac::Mb::skipped()
+        } else {
+            let start = self.engine.position();
+            let coded = self.engine.macroblock(
+                &candidate.luma,
+                &candidate.chroma,
+                inter,
+                neighbours,
+                !idr,
+                context,
+            )?;
+            if self.engine.bits_since(start) > cabac::MAX_MACROBLOCK_BITS {
+                self.overflow = true;
+            }
+            coded
+        };
+        if self.coded.len() == self.coded.capacity() {
+            return Err(Error::Internal);
+        }
+        self.coded.push(coded);
+        Ok(())
+    }
+}
+
+fn cavlc_slice(
+    e: &Encoder,
+    slice: syntax::Slice,
+    candidates: &[OnceLock<Candidate>],
+    mb_width: usize,
+) -> Result<Vec<u8>> {
+    let mut writer = Bits::new(e.limits.access_unit_bytes);
+    syntax::slice(&mut writer, e, slice, false)?;
+    let mut pending_skip = 0;
+    for (address, candidate) in candidates.iter().enumerate() {
+        let candidate = candidate.get().ok_or(Error::Internal)?;
+        let context = rows::context(candidates, address, mb_width, !slice.idr)?;
+        let inter = candidate.inter.as_ref();
+        if !slice.idr {
+            if inter.is_some_and(|i| i.skip) {
+                pending_skip += 1;
+            } else {
+                writer.ue(pending_skip)?;
+                pending_skip = 0;
+            }
+        }
+        macroblock(
+            &mut writer,
+            &candidate.luma,
+            &candidate.chroma,
+            inter,
+            context,
+        )?;
+    }
+    if pending_skip != 0 {
+        writer.ue(pending_skip)?;
+    }
+    writer.nal(if slice.idr { 0x65 } else { 0x61 })
 }
 
 struct PlaneRows<'a> {
@@ -1514,16 +1590,25 @@ pub(crate) fn picture(
         .try_reserve_exact(macroblocks)
         .map_err(|_| Error::Allocation)?;
     let mut writer = Bits::new(e.limits.access_unit_bytes);
-    syntax::slice(&mut writer, e, slice)?;
+    syntax::slice(&mut writer, e, slice, true)?;
+    let mut coded = Vec::new();
+    coded
+        .try_reserve_exact(mb_width * mb_height)
+        .map_err(|_| Error::Allocation)?;
     let mut output = PictureSyntax {
-        writer,
-        pending_skip: 0,
+        engine: cabac::Engine::new(
+            slice.qp,
+            usize::from(!slice.idr),
+            e.limits.access_unit_bytes,
+        )?,
+        coded,
+        overflow: false,
         previous_mv_count: e.previous_mv_count,
         motion,
     };
-    let planes = if e.threads == 1 {
+    let (planes, candidates) = if e.threads == 1 {
         let mut planes = planes;
-        rows::decide(
+        let candidates = rows::decide(
             e,
             input,
             slice,
@@ -1549,7 +1634,7 @@ pub(crate) fn picture(
                 rows.take(plane, plane.height)?;
             }
         }
-        planes
+        (planes, candidates)
     } else {
         let [y, cb, cr] = planes;
         let [ry, rcb, rcr] = match reference {
@@ -1589,11 +1674,8 @@ pub(crate) fn picture(
                 return Err(Error::Internal);
             }
         }
-        planes.map(|plane| plane.plane)
+        (planes.map(|plane| plane.plane), candidates)
     };
-    if output.pending_skip != 0 {
-        output.writer.ue(output.pending_skip)?;
-    }
     let visible = e.settings.width * e.settings.height * 3 / 2;
     let mut reconstruction = zeros(visible)?;
     let mut offset = 0;
@@ -1618,7 +1700,18 @@ pub(crate) fn picture(
         }
     }
     Ok(EncodedPicture {
-        nal: output.writer.nal(if slice.idr { 0x65 } else { 0x61 })?,
+        nal: if output.overflow {
+            cavlc_slice(e, slice, &candidates, mb_width)?
+        } else {
+            let (data, bins) = output.engine.finish()?;
+            writer.cabac_nal(
+                if slice.idr { 0x65 } else { 0x61 },
+                &data,
+                bins,
+                mb_width * mb_height,
+            )?
+        },
+        cabac: !output.overflow,
         reconstruction,
         planes,
         previous_mv_count: output.previous_mv_count,

@@ -282,8 +282,13 @@ pub struct Picture<'a> {
 /// One complete access unit and the encoder's visible reconstruction.
 #[derive(Debug)]
 pub struct AccessUnit {
-    /// Complete NAL units, without Annex B delimiters, in SPS/PPS/slice order.
-    pub nals: [Vec<u8>; 3],
+    /// Complete NAL units, without Annex B delimiters: the sequence
+    /// parameter set, the picture parameter sets, then the slice. The slice
+    /// is CABAC coded with picture parameter set 0, or CAVLC coded with set 1
+    /// when CABAC would exceed the 3,200-bit macroblock limit of clause
+    /// A.3.1. An IDR access unit carries both sets; another carries the one
+    /// its slice uses.
+    pub nals: Vec<Vec<u8>>,
     /// Tightly packed visible Y, then Cb, then Cr samples.
     pub reconstruction: Vec<u8>,
 }
@@ -383,8 +388,6 @@ impl Encoder {
         }
         let mut sps = Bits::new(self.limits.access_unit_bytes);
         syntax::sps(&mut sps, self)?;
-        let mut pps = Bits::new(self.limits.access_unit_bytes);
-        syntax::pps(&mut pps)?;
         let interval = match self.settings.gop {
             Gop::AllIntra => 1,
             Gop::Fixed { idr_interval } => u64::from(idr_interval),
@@ -408,7 +411,17 @@ impl Encoder {
         };
         let spare = self.spare_planes.take();
         let encoded = codec::picture(self, picture, slice, spare, reference.as_mut())?;
-        let nals = [sps.nal(0x67)?, pps.nal(0x68)?, encoded.nal];
+        let mut nals = Vec::new();
+        nals.try_reserve_exact(4).map_err(|_| Error::Allocation)?;
+        nals.push(sps.nal(0x67)?);
+        for cabac in [true, false] {
+            if idr || cabac == encoded.cabac {
+                let mut pps = Bits::new(self.limits.access_unit_bytes);
+                syntax::pps(&mut pps, cabac)?;
+                nals.push(pps.nal(0x68)?);
+            }
+        }
+        nals.push(encoded.nal);
         let size: usize = nals.iter().map(Vec::len).sum();
         let total = self.bytes.checked_add(size as u64).ok_or(Error::Limit)?;
         if size > self.limits.access_unit_bytes || total > self.limits.total_bytes {

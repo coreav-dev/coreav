@@ -117,26 +117,64 @@ impl Bits {
         while self.len % 8 != 0 {
             self.flag(false)?;
         }
-        let bytes = self.bytes;
-        let mut output = Vec::new();
+        escape(header, &self.bytes, &[], self.limit)
+    }
+
+    /// The NAL unit of a CABAC slice: this slice header, cabac_alignment_one_bit,
+    /// then `data`, the byte-aligned slice data that ends with the stop bit.
+    /// cabac_zero_word is appended until the slice satisfies the bin count
+    /// bound of clause 7.4.2.10 for `bins` bins over `macroblocks` macroblocks.
+    pub(crate) fn cabac_nal(
+        mut self,
+        header: u8,
+        data: &[u8],
+        bins: usize,
+        macroblocks: usize,
+    ) -> Result<Vec<u8>> {
+        while self.len % 8 != 0 {
+            self.flag(true)?;
+        }
+        let mut output = escape(header, &self.bytes, data, self.limit)?;
+        let needed = bins
+            .saturating_mul(3)
+            .saturating_sub(macroblocks.saturating_mul(RAW_MB_BITS * 3 / 32))
+            .saturating_sub(output.len().saturating_mul(32));
+        let words = needed.div_ceil(96);
+        let total = output.len().saturating_add(words.saturating_mul(3));
+        if total > self.limit {
+            return Err(Error::Limit);
+        }
         output
-            .try_reserve(bytes.len().saturating_mul(3) / 2 + 1)
+            .try_reserve(total - output.len())
             .map_err(|_| Error::Allocation)?;
-        output.push(header);
-        let mut zeros = 0;
-        for b in bytes {
-            if zeros == 2 && b <= 3 {
-                output.push(3);
-                zeros = 0;
-            }
-            output.push(b);
-            zeros = if b == 0 { zeros + 1 } else { 0 };
-            if output.len() > self.limit {
-                return Err(Error::Limit);
-            }
+        for _ in 0..words {
+            output.extend_from_slice(&[0, 0, 3]);
         }
         Ok(output)
     }
+}
+
+const RAW_MB_BITS: usize = 256 * 8 + 2 * 8 * 8 * 8;
+
+fn escape(header: u8, head: &[u8], tail: &[u8], limit: usize) -> Result<Vec<u8>> {
+    let mut output = Vec::new();
+    output
+        .try_reserve((head.len() + tail.len()).saturating_mul(3) / 2 + 1)
+        .map_err(|_| Error::Allocation)?;
+    output.push(header);
+    let mut zeros = 0;
+    for &b in head.iter().chain(tail) {
+        if zeros == 2 && b <= 3 {
+            output.push(3);
+            zeros = 0;
+        }
+        output.push(b);
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+        if output.len() > limit {
+            return Err(Error::Limit);
+        }
+    }
+    Ok(output)
 }
 
 #[cfg(test)]
