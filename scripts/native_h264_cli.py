@@ -3,6 +3,7 @@
 import argparse
 from fractions import Fraction
 import hashlib
+import itertools
 import json
 import os
 from pathlib import Path
@@ -595,7 +596,8 @@ def verify(args):
                      (rate, None if sar == 1 else sar), 'independent SPS metadata')
                 reference_units = annexb_units(reference.read_bytes())
                 same([n for n in units if n[0] & 31 in (7, 8)],
-                     [n for n in reference_units if n[0] & 31 in (7, 8)][:2], 'fresh same-head parameter sets')
+                     list(itertools.takewhile(lambda n: n[0] & 31 in (7, 8), reference_units)),
+                     'fresh same-head parameter sets')
                 same([n for n in units if n[0] & 31 in (1, 5)],
                      [n for n in reference_units if n[0] & 31 in (1, 5)], 'fresh same-head coded pictures')
                 for executable, name in ((tools.ffmpeg, 'oracle'), (args.candidate, 'coreav')):
