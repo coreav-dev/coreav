@@ -297,7 +297,7 @@ pub struct AccessUnit {
 }
 
 /// The most B pictures coded between two reference pictures.
-pub(crate) const B_PICTURES: usize = 2;
+pub(crate) const B_PICTURES: usize = 1;
 
 /// How much more predicting a picture from the last reference picture may
 /// cost than predicting it from the picture before it, as a fraction, before
@@ -699,35 +699,35 @@ impl Encoder {
         } else {
             [Some(self.reference.as_ref().ok_or(Error::Internal)?), None]
         };
-        let hints = if !idr && self.reorders() != 0 {
-            Some(self.hints(anchor.y)?)
+        let lowres = if !idr && self.reorders() != 0 {
+            let mut lowres = Lowres::default();
+            lowres.fill(anchor.y)?;
+            Some(lowres)
         } else {
             None
+        };
+        let hints = match &lowres {
+            Some(lowres) => Some(self.hints(lowres, None)?),
+            None => None,
         };
         let spare = self.spare_planes.take();
         let encoded = codec::picture(
             self,
             anchor,
             slice,
-            (refs, hints.as_deref().unwrap_or(&self.previous_motion)),
+            (refs, hints.as_deref().unwrap_or(&self.previous_motion), &[]),
             spare,
             store.as_deref_mut(),
         )?;
         self.previous_mv_count = encoded.previous_mv_count;
         let frame_num = (slice.frame_num + 1) % 16;
-        units.push(self.unit(
-            encoded.nal,
-            encoded.cabac,
-            idr,
-            encoded.reconstruction,
-            index,
-            &mut bytes,
-        )?);
+        units.push(self.unit(encoded.nal, idr, encoded.reconstruction, index, &mut bytes)?);
         let mut planes = encoded.planes;
         let motion = encoded.motion;
         let first = index - held.len() as u64;
-        for (presentation, picture) in (first..).zip(held) {
-            let picture = self.view(picture)?;
+        for (presentation, held) in (first..).zip(held) {
+            let hints = self.hints(&held.lowres, lowres.as_ref())?;
+            let picture = self.view(held)?;
             let slice = syntax::Slice {
                 idr: false,
                 b: true,
@@ -740,12 +740,17 @@ impl Encoder {
                 Some(self.reference.as_ref().ok_or(Error::Internal)?),
                 Some(store.as_deref().ok_or(Error::Internal)?),
             ];
-            let encoded =
-                codec::picture(self, picture, slice, (refs, &motion), Some(planes), None)?;
+            let encoded = codec::picture(
+                self,
+                picture,
+                slice,
+                (refs, &motion, &hints),
+                Some(planes),
+                None,
+            )?;
             self.previous_mv_count = encoded.previous_mv_count;
             units.push(self.unit(
                 encoded.nal,
-                encoded.cabac,
                 false,
                 encoded.reconstruction,
                 presentation,
@@ -756,33 +761,40 @@ impl Encoder {
         Ok((units, (bytes, frame_num), (planes, motion)))
     }
 
-    /// Search seeds for a P picture with luma `luma`: in place of the motion
-    /// of the last reference picture, the quarter-resolution vector of each
-    /// macroblock from the last reference picture's source.
-    fn hints(&self, luma: Plane<'_>) -> Result<Vec<crate::motion::MotionMb>> {
-        let mut lowres = Lowres::default();
-        lowres.fill(luma)?;
-        let mut vectors = Vec::new();
-        lowres.search(&self.anchor, &mut vectors)?;
+    /// Search seeds from the quarter-resolution luma `lowres`: in each
+    /// macroblock, its quarter-resolution vector from the last reference
+    /// picture's source in list 0 and, given the `next` reference picture's,
+    /// from that in list 1.
+    fn hints(
+        &self,
+        lowres: &Lowres,
+        next: Option<&Lowres>,
+    ) -> Result<Vec<crate::motion::MotionMb>> {
+        let mut forward = Vec::new();
+        lowres.search(&self.anchor, &mut forward)?;
+        let mut backward = Vec::new();
+        if let Some(next) = next {
+            lowres.search(next, &mut backward)?;
+        }
         let (columns, rows) = lowres.macroblocks();
         let (width, height) = (self.coded_width / 16, self.coded_height / 16);
         let mut field = Vec::new();
         field
             .try_reserve_exact(width * height)
             .map_err(|_| Error::Allocation)?;
+        let vector = |vectors: &[(i32, i32)], at: usize| {
+            vectors.get(at).map(|&(x, y)| crate::motion::Mv {
+                x: x * 16,
+                y: y * 16,
+            })
+        };
         for y in 0..height {
             for x in 0..width {
-                let (vx, vy) = vectors
-                    .get(y.min(rows.saturating_sub(1)) * columns + x.min(columns.saturating_sub(1)))
-                    .copied()
-                    .ok_or(Error::Internal)?;
+                let at = y.min(rows.saturating_sub(1)) * columns + x.min(columns.saturating_sub(1));
                 field.push(crate::motion::MotionMb {
                     intra: false,
-                    vectors: [crate::motion::Mv {
-                        x: vx * 16,
-                        y: vy * 16,
-                    }; 16],
-                    back: [crate::motion::Mv::default(); 16],
+                    vectors: [vector(&forward, at).ok_or(Error::Internal)?; 16],
+                    back: [vector(&backward, at).unwrap_or_default(); 16],
                     lists: [crate::motion::L0; 16],
                 });
             }
@@ -790,24 +802,24 @@ impl Encoder {
         Ok(field)
     }
 
-    /// The access unit of a coded slice, with the parameter sets before it,
-    /// counted into the sequence's `bytes`.
+    /// The access unit of a coded slice, after the sequence and both picture
+    /// parameter sets when it is an IDR picture, counted into the sequence's
+    /// `bytes`.
     fn unit(
         &self,
         slice: Vec<u8>,
-        cabac: bool,
         idr: bool,
         reconstruction: Vec<u8>,
         presentation: u64,
         bytes: &mut u64,
     ) -> Result<AccessUnit> {
-        let mut sps = Bits::new(self.limits.access_unit_bytes);
-        syntax::sps(&mut sps, self)?;
         let mut nals = Vec::new();
         nals.try_reserve_exact(4).map_err(|_| Error::Allocation)?;
-        nals.push(sps.nal(0x67)?);
-        for set in [true, false] {
-            if idr || set == cabac {
+        if idr {
+            let mut sps = Bits::new(self.limits.access_unit_bytes);
+            syntax::sps(&mut sps, self)?;
+            nals.push(sps.nal(0x67)?);
+            for set in [true, false] {
                 let mut pps = Bits::new(self.limits.access_unit_bytes);
                 syntax::pps(&mut pps, set)?;
                 nals.push(pps.nal(0x68)?);

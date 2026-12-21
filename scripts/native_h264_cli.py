@@ -421,7 +421,7 @@ def terminal_duration(data, ticks):
 def sps_metadata(nal):
     r = syntax.rbsp(nal)
     same(r.u(24), 0x4d4033, 'native SPS profile constraints and level')
-    same([r.ue() for _ in range(5)], [0, 0, 0, 4, 2], 'native SPS fixed fields with output order')
+    same([r.ue() for _ in range(5)], [0, 0, 0, 0, 2], 'native SPS fixed fields with output order')
     same(r.u(1), 0, 'frame number gaps')
     r.ue()
     r.ue()
@@ -687,9 +687,7 @@ def verify(args):
             pictures = [n for n in units if n[0] & 31 in (1, 5)]
 
             def unit(picture):
-                r = syntax.rbsp(syntax.cabac.strip_zero_words(picture)[0])
-                r.ue(), r.ue()
-                return [sps, *([pps[k] for k in sorted(pps)] if picture[0] & 31 == 5 else [pps[r.ue()]]), picture]
+                return [sps, *(pps[k] for k in sorted(pps)), picture] if picture[0] & 31 == 5 else [picture]
 
             repeated = b''.join(b'\0\0\0\1' + n for picture in pictures for n in unit(picture))
             qps, b_qps = ([crf.expected_qps(raw.read_bytes(), 18, 34, 4, quality, 250, offset)

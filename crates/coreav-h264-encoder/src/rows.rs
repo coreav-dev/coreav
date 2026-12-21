@@ -135,6 +135,9 @@ pub(super) struct Sources<'a> {
     /// co-located macroblocks of a B picture's direct prediction, and
     /// search seeds in a P picture.
     pub(super) colocated: &'a [MotionMb],
+    /// Search seeds of a B picture: in each macroblock, the vector of each
+    /// list from its quarter-resolution search.
+    pub(super) hints: &'a [MotionMb],
 }
 
 pub(super) fn decide(
@@ -234,6 +237,7 @@ pub(super) fn decide(
                     my,
                     previous,
                     colocated: sources.colocated.get(address),
+                    hint: sources.hints.get(address),
                 };
                 if slice.b {
                     search.b_candidates(slots, motions, &mut refusal)?
@@ -346,6 +350,7 @@ mod tests {
             Sources {
                 refs: [None, None],
                 colocated: &[],
+                hints: &[],
             },
             |_, _| Ok(()),
             |_| Ok(()),

@@ -320,6 +320,7 @@ pub(super) struct Search<'a> {
     pub(super) my: usize,
     pub(super) previous: u8,
     pub(super) colocated: Option<&'a MotionMb>,
+    pub(super) hint: Option<&'a MotionMb>,
 }
 
 type Ranked = (u64, u32, Mv);
@@ -1318,7 +1319,11 @@ impl Search<'_> {
             let seeds = direct.quadrants.map(|(lists, mv, back)| {
                 (lists >> list & 1 != 0).then_some(if list == 0 { mv } else { back })
             });
-            let seeds = [a, b, c, seeds[0], seeds[1], seeds[2], seeds[3]];
+            let hint = self
+                .hint
+                .filter(|mb| !mb.intra)
+                .map(|mb| if list == 0 { mb.vectors[0] } else { mb.back[0] });
+            let seeds = [a, b, c, seeds[0], seeds[1], seeds[2], seeds[3], hint];
             let (_, _, mv) = search.compact(motions, whole, predictor, &seeds, Pattern::Hexagon)?;
             *best = Some(mv);
         }
@@ -1415,6 +1420,7 @@ mod tests {
             my: 0,
             previous: 0,
             colocated: None,
+            hint: None,
         };
         let whole = Inter::new(Layout::Whole).unwrap();
         let part = whole.parts[0];
@@ -1483,6 +1489,7 @@ mod tests {
             my: 0,
             previous: 0,
             colocated: None,
+            hint: None,
         };
         let part = Inter::new(Layout::Whole).unwrap().parts[0];
         for predictor in [Mv::default(), Mv { x: 3, y: -7 }, Mv { x: 8191, y: 2047 }] {
@@ -1560,6 +1567,7 @@ mod tests {
                     my: origin,
                     previous: 12,
                     colocated: None,
+                    hint: None,
                 };
                 for (vectors, layout) in [
                     ([a, a, a, a], Layout::Whole),
@@ -1652,6 +1660,7 @@ mod tests {
                 my: 0,
                 previous: 0,
                 colocated: None,
+                hint: None,
             };
             let whole = search
                 .propose(
@@ -1726,6 +1735,7 @@ mod tests {
                     my: 0,
                     previous: 0,
                     colocated: None,
+                    hint: None,
                 };
                 let whole = search
                     .propose(
@@ -1794,6 +1804,7 @@ mod tests {
                 my: 0,
                 previous: 0,
                 colocated: None,
+                hint: None,
             };
             EVALUATIONS.with(|count| count.set(0));
             SEARCHES.with(|count| count.set(0));
@@ -1888,6 +1899,7 @@ mod tests {
             my: 0,
             previous: 0,
             colocated: None,
+            hint: None,
         };
         let mut skip = Inter::new(Layout::Whole).unwrap();
         skip.skip = true;
@@ -1983,6 +1995,7 @@ mod tests {
                 my: 0,
                 previous: 0,
                 colocated,
+                hint: None,
             };
             let enclosing = seed.map(|mv| {
                 let mut whole = Inter::new(Layout::Whole).unwrap();
@@ -2079,6 +2092,7 @@ mod tests {
                 my,
                 previous: 0,
                 colocated: None,
+                hint: None,
             };
             let mut best = None;
             search
@@ -2138,6 +2152,7 @@ mod tests {
             my: 1,
             previous: 0,
             colocated: None,
+            hint: None,
         };
         let mut compared = 0;
         for (width, height) in [(16, 16), (16, 8), (8, 16), (8, 8), (8, 4), (4, 8), (4, 4)] {
@@ -2217,6 +2232,7 @@ mod tests {
                 my: 0,
                 previous,
                 colocated: None,
+                hint: None,
             };
             PROBES.with(|count| count.set(0));
             EVALUATIONS.with(|count| count.set(0));
@@ -2254,6 +2270,7 @@ mod tests {
             my: 0,
             previous: 0,
             colocated: None,
+            hint: None,
         };
         let part = Inter::new(Layout::Whole).unwrap().parts[0];
         for predictor in [
@@ -2434,6 +2451,7 @@ mod tests {
                             my: 0,
                             previous: 0,
                             colocated: None,
+                            hint: None,
                         };
                         let mut skip = Inter::new(Layout::Whole).unwrap();
                         skip.skip = true;
@@ -2539,6 +2557,7 @@ mod tests {
                     my: 0,
                     previous: 0,
                     colocated: None,
+                    hint: None,
                 };
                 let mut best = None;
                 SEARCHES.with(|count| count.set(0));
@@ -2694,6 +2713,7 @@ mod tests {
                     my: 0,
                     previous: 0,
                     colocated: None,
+                    hint: None,
                 };
                 for ix in edges(48) {
                     for iy in edges(32).into_iter().step_by(3) {
@@ -2852,6 +2872,7 @@ mod tests {
                     my: origin,
                     previous: 0,
                     colocated: None,
+                    hint: None,
                 };
                 for x in [-8192, -64, -4, 0, 4, 64, 8188] {
                     for y in [-2048, -64, -4, 0, 4, 64, 2044] {
@@ -2928,6 +2949,7 @@ mod tests {
                         my: origin,
                         previous: 0,
                         colocated: None,
+                        hint: None,
                     };
                     for (width, height) in
                         [(16, 16), (16, 8), (8, 16), (8, 8), (8, 4), (4, 8), (4, 4)]
@@ -3018,6 +3040,7 @@ mod tests {
             my: 0,
             previous: 0,
             colocated: None,
+            hint: None,
         };
         let part = Inter::new(Layout::Whole).unwrap().parts[0];
         let mut motions = Motions::new();
@@ -3108,6 +3131,7 @@ mod tests {
             my: 0,
             previous: 0,
             colocated: None,
+            hint: None,
         };
         let part = Inter::new(Layout::Whole).unwrap().parts[0];
         for predictor in [
@@ -3186,6 +3210,7 @@ mod tests {
                     my: corner,
                     previous: 0,
                     colocated: None,
+                    hint: None,
                 };
                 for layout in [
                     Layout::Whole,
@@ -3475,6 +3500,7 @@ mod tests {
                         my: 0,
                         previous: 0,
                         colocated: None,
+                        hint: None,
                     };
                     let mut inter = Inter::new(layout).unwrap();
                     for (i, p) in inter.parts.iter_mut().take(inter.len).enumerate() {
@@ -3696,6 +3722,7 @@ mod tests {
             my: 0,
             previous: 0,
             colocated: None,
+            hint: None,
         };
         let a = IntraAvail::default();
         let intra = decision
@@ -3713,6 +3740,7 @@ mod tests {
         let forbidden = Search {
             previous: 16,
             colocated: None,
+            hint: None,
             ..search
         };
         assert!(matches!(forbidden.evaluated(skip), Err(Error::Syntax)));
@@ -3728,6 +3756,7 @@ mod tests {
             Search {
                 previous: 1,
                 colocated: None,
+                hint: None,
                 ..search
             }
             .evaluated(fine),
@@ -3787,6 +3816,7 @@ mod tests {
                 my: 0,
                 previous: 0,
                 colocated: None,
+                hint: None,
             };
             let base = Inter::new(Layout::Whole).unwrap();
             let best = search

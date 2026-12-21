@@ -48,7 +48,7 @@ def parameters(width=16, height=16, idr=True, reorder=False, **changes):
     f = fields
     sps = u(f['profile'], 8) + u(f['constraints'], 8) + u(f['level'], 8)
     if reorder:
-        sps += ue(0) + ue(f['framebits']) + ue(0) + ue(4) + ue(2) + '0'
+        sps += ue(0) + ue(f['framebits']) + ue(0) + ue(0) + ue(2) + '0'
     else:
         sps += ue(0) + ue(f['framebits']) + ue(f['poc']) + ue(f['refs']) + '0'
     sps += ue((width + 15) // 16 - 1) + ue((height + 15) // 16 - 1) + '11'
@@ -56,8 +56,10 @@ def parameters(width=16, height=16, idr=True, reorder=False, **changes):
     sps += '1001' + u(5, 3) + u(f['full'], 1) + '1' + u(f['colour'], 8) * 3
     sps += '1' + ue(0) * 2 + '1' + u(1, 32) + u(60, 32) + '1000'
     sps += '11' + ue(0) * 2 + ue(13) + ue(11) + ue(1) + ue(2) if reorder else '0'
+    if not idr:
+        return b''
     sets = b''
-    for pps_id in ((0, 1) if idr else (1,)):
+    for pps_id in (0, 1):
         pps = ue(pps_id) + ue(0) + u(f['cabac'][pps_id], 1) + '0' + ue(0) * 3 + '000' + se(0) * 3
         sets += nal(0x68, pps + '1' + u(f['constrained'], 1) + '0')
     return nal(0x67, sps) + sets
@@ -95,13 +97,13 @@ def slice_nal(frame, body, interval=20, qp=28, enabled=False, reorder=False, b=F
     idr = frame % interval == 0
     f = dict(slice_type=6 if b else 7 if idr else 5, pps=1, number=frame % interval % 16,
              id=frame // interval % 2, marking=0, override=0, modification=0,
-             delta=qp - 26, idc=0 if enabled else 1, alpha=0, beta=0, poc=2 * (frame % interval) % 256)
+             delta=qp - 26, idc=0 if enabled else 1, alpha=0, beta=0, poc=2 * (frame % interval) % 16)
     f.update(changes)
     bits = ue(0) + ue(f['slice_type']) + ue(f['pps']) + u(f['number'], 4)
     if idr:
         bits += ue(f['id'])
     if reorder:
-        bits += u(f['poc'], 8)
+        bits += u(f['poc'], 4)
     if b:
         bits += '1' + u(f['override'], 1) + u(f['modification'], 1) * 2
     else:
@@ -130,7 +132,7 @@ def b_stream(pictures, width=16, height=16, qp=28):
         body = ''.join(items) if kind == 'I' else payload(items)
         b = kind == 'B'
         result.extend(parameters(width, height, kind == 'I', True)
-                      + slice_nal(frame, body, 20, qp + 2 * b, reorder=True, b=b, number=number))
+                      + slice_nal(frame, body, 20, qp + p.B_QP_OFFSET * b, reorder=True, b=b, number=number))
         number += not b
     return bytes(result)
 
@@ -317,15 +319,19 @@ class Syntax(unittest.TestCase):
                        dict(constrained=0), dict(crop_right=1)):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 p.inspect(parameters(**change) + slice_nal(0, intra()), 16, 16, 28, 1)
-        changed = base + parameters(idr=False, full=1) + slice_nal(1, payload([inter()]))
+        repeated = base + parameters() + slice_nal(1, payload([inter()]))
+        with self.assertRaisesRegex(ValueError, 'NAL headers'):
+            p.inspect(repeated, 16, 16, 28, 2)
+        changed = base + parameters(full=1) + slice_nal(1, intra(), interval=1)
         with self.assertRaisesRegex(ValueError, 'identical sequence parameter bytes'):
-            p.inspect(changed, 16, 16, 28, 2)
-        changed = base + parameters(idr=False, constrained=0) + slice_nal(1, payload([inter()]))
+            p.inspect(changed, 16, 16, 28, 2, interval=1)
+        changed = base + parameters(constrained=0) + slice_nal(1, intra(), interval=1)
         with self.assertRaisesRegex(ValueError, 'identical picture parameter bytes'):
-            p.inspect(changed, 16, 16, 28, 2)
-        lacking = base + parameters(idr=False) + slice_nal(1, payload([inter()]), pps=0)
-        with self.assertRaisesRegex(ValueError, 'lacks'):
-            p.inspect(lacking, 16, 16, 28, 2)
+            p.inspect(changed, 16, 16, 28, 2, interval=1)
+        p.inspect(base + parameters() + slice_nal(1, intra(), interval=1), 16, 16, 28, 2, interval=1)
+        unknown = base + slice_nal(1, payload([inter()]), pps=2)
+        with self.assertRaisesRegex(ValueError, 'unknown picture parameter set'):
+            p.inspect(unknown, 16, 16, 28, 2)
         for bad in (base[:-1], base + b'\0', base + b'\0\0\0\1', base * 2,
                     parameters() + slice_nal(0, intra() + '0')):
             with self.subTest(bad=bad[-8:]), self.assertRaises(ValueError):

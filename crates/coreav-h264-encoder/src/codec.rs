@@ -1956,7 +1956,6 @@ fn consider(best: &mut Option<Candidate>, candidate: Candidate) {
 
 pub(crate) struct EncodedPicture {
     pub(crate) nal: Vec<u8>,
-    pub(crate) cabac: bool,
     pub(crate) reconstruction: Vec<u8>,
     pub(crate) planes: [FramePlane; 3],
     pub(crate) previous_mv_count: u8,
@@ -2146,11 +2145,15 @@ pub(crate) fn picture(
     e: &Encoder,
     input: Picture<'_>,
     slice: syntax::Slice,
-    (refs, colocated): ([Option<&Reference>; 2], &[MotionMb]),
+    (refs, colocated, hints): ([Option<&Reference>; 2], &[MotionMb], &[MotionMb]),
     spare: Option<[FramePlane; 3]>,
     reference: Option<&mut Reference>,
 ) -> Result<EncodedPicture> {
-    let sources = rows::Sources { refs, colocated };
+    let sources = rows::Sources {
+        refs,
+        colocated,
+        hints,
+    };
     let luma = (e.coded_width, e.coded_height);
     let chroma = (e.coded_width / 2, e.coded_height / 2);
     let planes = match spare {
@@ -2302,7 +2305,6 @@ pub(crate) fn picture(
     e.spare_decisions.recycle(candidates)?;
     Ok(EncodedPicture {
         nal,
-        cabac: !output.overflow,
         reconstruction,
         planes,
         previous_mv_count: output.previous_mv_count,
@@ -2444,10 +2446,11 @@ mod tests {
                 qp: 28,
             };
             let expected =
-                picture(&encoder, input, slice, ([None, None], &[]), None, None).unwrap();
+                picture(&encoder, input, slice, ([None, None], &[], &[]), None, None).unwrap();
             let sources = rows::Sources {
                 refs: [None, None],
                 colocated: &[],
+                hints: &[],
             };
             let mut candidates =
                 rows::decide(&encoder, input, slice, sources, |_, _| Ok(()), |_| Ok(())).unwrap();

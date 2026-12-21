@@ -151,35 +151,38 @@ fn vui_rationals_preserve_syntax_and_native_picture_roundtrips() {
             )
             .with_mode(coreav_h264::Mode::EveryPicture);
             let mut stream = Vec::new();
-            for _ in 0..64 {
+            for frame in 0..64 {
                 let au = encoder.encode_one(picture).unwrap();
-                let mut r = nal_reader(&au.nals[0]);
-                assert_eq!(r.u(24), 0x4d4033);
-                for expected in [0, 0, 2, 1] {
-                    assert_eq!(r.ue(), expected);
+                assert_eq!(au.nals.len(), if frame % 32 == 0 { 4 } else { 1 });
+                if frame % 32 == 0 {
+                    let mut r = nal_reader(&au.nals[0]);
+                    assert_eq!(r.u(24), 0x4d4033);
+                    for expected in [0, 0, 2, 1] {
+                        assert_eq!(r.ue(), expected);
+                    }
+                    assert_eq!(r.bit(), 0);
+                    assert_eq!(r.ue(), 0);
+                    assert_eq!(r.ue(), 0);
+                    assert_eq!(r.u(4), 0b1101);
+                    assert_eq!(r.bit(), 1);
+                    assert_eq!(r.u(8), if index < 16 { index as u32 + 1 } else { 255 });
+                    if index >= 16 {
+                        assert_eq!(r.u(16), width);
+                        assert_eq!(r.u(16), height);
+                    }
+                    assert_eq!(r.bit(), 0);
+                    assert_eq!(r.bit(), 1);
+                    assert_eq!(r.u(5), 0b10101);
+                    assert_eq!(r.u(24), 0x010101);
+                    assert_eq!(r.bit(), 1);
+                    assert_eq!(r.ue(), 0);
+                    assert_eq!(r.ue(), 0);
+                    assert_eq!(r.bit(), 1);
+                    assert_eq!(r.u(32), if den % 2 == 0 { den / 2 } else { den });
+                    assert_eq!(r.u(32), if den % 2 == 0 { num } else { 2 * num });
+                    assert_eq!(r.bit(), 1);
+                    assert_eq!(r.u(4), 0);
                 }
-                assert_eq!(r.bit(), 0);
-                assert_eq!(r.ue(), 0);
-                assert_eq!(r.ue(), 0);
-                assert_eq!(r.u(4), 0b1101);
-                assert_eq!(r.bit(), 1);
-                assert_eq!(r.u(8), if index < 16 { index as u32 + 1 } else { 255 });
-                if index >= 16 {
-                    assert_eq!(r.u(16), width);
-                    assert_eq!(r.u(16), height);
-                }
-                assert_eq!(r.bit(), 0);
-                assert_eq!(r.bit(), 1);
-                assert_eq!(r.u(5), 0b10101);
-                assert_eq!(r.u(24), 0x010101);
-                assert_eq!(r.bit(), 1);
-                assert_eq!(r.ue(), 0);
-                assert_eq!(r.ue(), 0);
-                assert_eq!(r.bit(), 1);
-                assert_eq!(r.u(32), if den % 2 == 0 { den / 2 } else { den });
-                assert_eq!(r.u(32), if den % 2 == 0 { num } else { 2 * num });
-                assert_eq!(r.bit(), 1);
-                assert_eq!(r.u(4), 0);
                 for nal in &au.nals {
                     stream.extend_from_slice(&[0, 0, 0, 1]);
                     stream.extend_from_slice(nal);
@@ -1034,11 +1037,14 @@ fn complete_skip_sequence_wraps_frame_numbers_then_resets_at_idr() {
         } else {
             assert_eq!(encoder.previous_mv_count, 0);
         }
-        let pair = [au.nals[0].clone(), au.nals[1].clone()];
-        if let Some(previous) = &parameters {
-            assert_eq!(&pair, previous);
-        } else {
-            parameters = Some(pair);
+        assert_eq!(au.nals.len(), if idr { 4 } else { 1 });
+        if idr {
+            let sets = [au.nals[0].clone(), au.nals[1].clone(), au.nals[2].clone()];
+            if let Some(previous) = &parameters {
+                assert_eq!(&sets, previous);
+            } else {
+                parameters = Some(sets);
+            }
         }
         assert_eq!(au.reconstruction, [128; 384]);
         expected.push_back(au.reconstruction);
@@ -1172,7 +1178,7 @@ fn p_intra_fallback_keeps_every_candidate() {
     encode_16x16(&mut encoder, &[128; 384]).unwrap();
     let p = encode_16x16(&mut encoder, &xorshift(1)).unwrap();
     let expected = concat!(
-        "00000001674d4033da7a6a020203e0000003002000000790800000000168538fa0000000016199080aa9af5776427ecc",
+        "000000016199080aa9af5776427ecc",
         "bc00102e38086027f305eb27a727e6af780c040d54204d355ae7e13546d4ff78000203600e4142da10d18ed248ae6534",
         "780025e80200e1c960fe279d3ce07be0c05d58009783266dcdbc6749d28d7c000100500e90210e0c1eb38f8be3708a1f",
         "0000401014c805e4f695b15aaa0551d7e043921e7760cd7941c9becda21d780002014183af309a2bbb41e3cb275079e0",
@@ -1584,8 +1590,9 @@ fn a_picture_whose_cabac_macroblock_exceeds_the_limit_is_coded_with_cavlc() {
             })
             .unwrap();
         let idr = nals.is_empty();
-        let sets: Vec<_> = au.nals[1..au.nals.len() - 1]
+        let sets: Vec<_> = au.nals[..au.nals.len() - 1]
             .iter()
+            .filter(|nal| nal[0] == 0x68)
             .map(|nal| {
                 let mut pps = nal_reader(nal);
                 let id = pps.ue();
@@ -1594,14 +1601,8 @@ fn a_picture_whose_cabac_macroblock_exceeds_the_limit_is_coded_with_cavlc() {
                 id
             })
             .collect();
-        assert_eq!(
-            sets,
-            if idr {
-                vec![0, 1]
-            } else {
-                vec![u32::from(!cabac)]
-            }
-        );
+        assert_eq!(au.nals.len(), if idr { 4 } else { 1 });
+        assert_eq!(sets, if idr { vec![0, 1] } else { vec![] });
         let mut slice = nal_reader(au.nals.last().unwrap());
         slice.ue();
         slice.ue();
@@ -1646,16 +1647,14 @@ fn moving_frame(kind: usize, width: usize, height: usize, t: usize) -> Vec<u8> {
                 (c % (width / 2) * 2, c / (width / 2) * 2)
             };
             match kind {
-                0 | 4 => {
-                    let (x, y) = if kind == 0 {
-                        (x + t * 4, y + t * 2)
-                    } else {
-                        (x + t * 2 + t * t, y + t)
-                    };
+                0 => {
+                    let (x, y) = (x + t * 4, y + t * 2);
                     (40 + (x * 5 + y * 3) % 97 + (x / 9 + y / 5) % 3 * 31) as u8
                 }
                 1 => (16 + seed % 224) as u8,
                 2 => (100 + (x / 8 + y / 8) % 2 * 40) as u8,
+                4 if t < 3 => (100 + (x / 8 + y / 8) % 2 * 40) as u8,
+                4 => (60 + (x + y) / 4 % 2 * 120) as u8,
                 _ => {
                     let x = x + if y < height / 2 { t * 2 } else { 0 };
                     (60 + (x * x / 7 + y * 11) % 120 + seed as usize % 4) as u8
@@ -1679,6 +1678,7 @@ fn b_pictures_decode_to_the_reconstruction_in_output_order() {
             for (interval, frames) in [(4, 9), (5, 12), (32, 10)] {
                 for kind in 0..5 {
                     let mut s = settings(width, height, qp);
+                    B_PICTURES.set(1 + (kind + qp as usize / 2) % 2);
                     s.gop = Gop::Fixed {
                         idr_interval: interval,
                     };
@@ -1737,7 +1737,7 @@ fn b_pictures_decode_to_the_reconstruction_in_output_order() {
                                 .find(|(_, kind)| *kind != 6)
                                 .unwrap();
                             assert!(anchor.0 > position);
-                            assert!(anchor.0 - position <= crate::api::B_PICTURES);
+                            assert!(anchor.0 - position <= B_PICTURES.get());
                         }
                     }
                     let gaps = (1..frames).filter(|p| p % interval as usize != 0).count();
@@ -1762,12 +1762,12 @@ fn b_pictures_decode_to_the_reconstruction_in_output_order() {
 
 #[test]
 fn a_b_picture_whose_cabac_macroblock_exceeds_the_limit_is_coded_with_cavlc() {
-    let mut s = settings(16, 16, 16);
+    let mut s = settings(16, 16, 12);
     s.gop = Gop::Fixed { idr_interval: 32 };
     let mut encoder = Encoder::new(s, Limits::default()).unwrap();
     let flat = vec![128; 384];
     let mut units = Vec::new();
-    for raw in [&flat, &xorshift(1), &flat, &flat] {
+    for raw in [&flat, &xorshift(1), &flat] {
         units.extend(encoder.encode(raw_picture(raw, 16, 16)).unwrap());
     }
     assert!(encoder.finish().unwrap().is_empty());
@@ -1775,18 +1775,8 @@ fn a_b_picture_whose_cabac_macroblock_exceeds_the_limit_is_coded_with_cavlc() {
         .iter()
         .map(|unit| (unit.presentation, slice_header(unit.nals.last().unwrap())))
         .collect();
-    assert_eq!(
-        headers,
-        [(0, (7, 0)), (3, (5, 0)), (1, (6, 1)), (2, (6, 0))]
-    );
-    for unit in &units[1..] {
-        let (_, pps) = slice_header(unit.nals.last().unwrap());
-        let sets: Vec<_> = unit.nals[1..unit.nals.len() - 1]
-            .iter()
-            .map(|nal| nal_reader(nal).ue())
-            .collect();
-        assert_eq!(sets, [pps]);
-    }
+    assert_eq!(headers, [(0, (7, 0)), (2, (5, 0)), (1, (6, 1))]);
+    assert!(units[1..].iter().all(|unit| unit.nals.len() == 1));
     let nals: Vec<_> = units.iter().flat_map(|unit| unit.nals.clone()).collect();
     let mut expected: Vec<_> = units.iter().collect();
     expected.sort_by_key(|unit| unit.presentation);
@@ -1802,12 +1792,11 @@ fn decoded_pictures(nals: &[Vec<u8>]) -> Vec<Vec<u8>> {
         coreav_h264::Decoder::with_kernels(coreav_h264::Scalar, coreav_h264::Limits::default())
             .with_mode(coreav_h264::Mode::EveryPicture);
     for nal in nals {
-        if nal[0] & 0x1f == 7 {
+        decoder.decode_nal(nal).unwrap();
+        if matches!(nal[0] & 0x1f, 1 | 5) {
             decoder.end_access_unit().unwrap();
         }
-        decoder.decode_nal(nal).unwrap();
     }
-    decoder.end_access_unit().unwrap();
     decoder.flush().unwrap();
     assert!(decoder.warnings().is_empty());
     assert_eq!(decoder.warnings_dropped(), 0);
@@ -1834,7 +1823,7 @@ fn a_failed_b_picture_keeps_its_group_waiting_and_changes_no_sequence_state() {
     let mut s = settings(width, height, 26);
     s.gop = Gop::Fixed { idr_interval: 32 };
     for kind in [0, 4] {
-        let frames: Vec<_> = (0..9)
+        let frames: Vec<_> = (0..8)
             .map(|t| moving_frame(kind, width, height, t))
             .collect();
         let mut reference = Encoder::with_threads(s, Limits::default(), 1).unwrap();
@@ -1851,17 +1840,15 @@ fn a_failed_b_picture_keeps_its_group_waiting_and_changes_no_sequence_state() {
                 Some(raw) => encoder.encode(raw_picture(raw, width, height)),
                 None => encoder.finish(),
             };
-            if units.len() > 1 {
-                for coded in 1..units.len() {
-                    let allowed = total + units[..coded].iter().map(size).sum::<u64>();
-                    let motion = encoder.previous_motion.clone();
-                    let count = encoder.previous_mv_count;
-                    encoder.limits.total_bytes = allowed;
-                    assert_eq!(run(&mut encoder).unwrap_err(), Error::Limit);
-                    encoder.limits.total_bytes = Limits::default().total_bytes;
-                    assert_eq!(encoder.previous_motion, motion);
-                    assert_eq!(encoder.previous_mv_count, count);
-                }
+            for coded in 0..units.len() {
+                let allowed = total + units[..coded].iter().map(size).sum::<u64>();
+                let motion = encoder.previous_motion.clone();
+                let count = encoder.previous_mv_count;
+                encoder.limits.total_bytes = allowed;
+                assert_eq!(run(&mut encoder).unwrap_err(), Error::Limit);
+                encoder.limits.total_bytes = Limits::default().total_bytes;
+                assert_eq!(encoder.previous_motion, motion);
+                assert_eq!(encoder.previous_mv_count, count);
             }
             let actual = run(&mut encoder).unwrap();
             assert_eq!(actual.len(), units.len());
@@ -1872,16 +1859,13 @@ fn a_failed_b_picture_keeps_its_group_waiting_and_changes_no_sequence_state() {
                 total += size(a);
             }
         }
-        if kind == 0 {
-            assert!(expected.iter().any(|units| units.len() == 3));
+        let lengths: Vec<_> = expected.iter().map(Vec::len).collect();
+        assert!(lengths.contains(&2));
+        if kind == 4 {
+            assert!(lengths[1..frames.len()].contains(&1));
         } else {
-            assert!(
-                expected[..frames.len()]
-                    .iter()
-                    .any(|units| units.len() == 2)
-            );
+            assert_eq!(lengths.last(), Some(&1));
         }
-        assert!(expected.last().unwrap().len() > 1);
     }
 }
 
@@ -1889,9 +1873,9 @@ fn a_failed_b_picture_keeps_its_group_waiting_and_changes_no_sequence_state() {
 fn the_frame_limit_and_the_next_idr_picture_end_a_group_with_a_reference_picture() {
     let (width, height) = (32, 32);
     for (interval, frames, lengths) in [
-        (32, 5, [1, 0, 0, 3, 1, 0, 0]),
-        (32, 6, [1, 0, 0, 3, 0, 2, 0]),
-        (4, 7, [1, 0, 0, 3, 1, 0, 2]),
+        (32, 5, [1, 0, 2, 0, 2, 0, 0]),
+        (32, 6, [1, 0, 2, 0, 2, 1, 0]),
+        (4, 7, [1, 0, 2, 1, 1, 0, 2]),
         (2, 7, [1, 1, 1, 1, 1, 1, 1]),
     ] {
         let mut s = settings(width, height, 30);

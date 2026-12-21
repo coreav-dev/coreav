@@ -140,14 +140,7 @@ impl<S: Sink> Encoder<S> {
 
     fn write(&mut self, units: Vec<coreav_h264_encoder::AccessUnit>) -> Result<(), Error> {
         for access in units {
-            let idr = access
-                .nals
-                .iter()
-                .any(|nal| nal.first().is_some_and(|b| b & 31 == 5));
             for nal in &access.nals {
-                if !idr && nal.first().is_some_and(|b| matches!(b & 31, 7 | 8)) {
-                    continue;
-                }
                 self.sink.write(&[0, 0, 0, 1]).map_err(Error::Encode)?;
                 self.sink.write(nal).map_err(Error::Encode)?;
             }

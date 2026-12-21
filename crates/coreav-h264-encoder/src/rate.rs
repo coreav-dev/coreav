@@ -4,7 +4,7 @@ use crate::{Error, Plane, RateMode, Result};
 
 /// How much coarser B pictures are quantized than the I and P pictures
 /// they are predicted from.
-pub(crate) const B_QP_OFFSET: u8 = 2;
+pub(crate) const B_QP_OFFSET: u8 = 4;
 
 /// The QP of a picture: an IDR picture (`idr`), a B picture (`b`) or a P
 /// picture.
