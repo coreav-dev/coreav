@@ -212,8 +212,8 @@ If the estimates hold, phase 1 removes 55 to 65% of the encoder's instructions, 
 
 | Step | Change | Output | Expected speed | Expected BD-rate |
 |---|---|---|---|---|
-| 9 | Normative tables (CABAC context initialisation, state transitions and range table; CAVLC tables) move into a crate the decoder and encoder share | None | None | None |
-| 10 | CABAC: arithmetic coder, binarisations, fractional-bit rate tables; High profile | Changes | Slower final coding; decisions cost the same through tables | −9 to −14% (published CABAC against CAVLC) |
+| 9 | Normative tables (CABAC context initialisation, state transitions and range table; CAVLC tables) move into a crate the decoder and encoder share | None | None | None; built as the first commit of [CABAC final coding](#cabac-final-coding) |
+| 10 | CABAC: arithmetic coder, binarisations, fractional-bit rate tables; High profile | Changes | Slower final coding; decisions cost the same through tables | −9 to −14% (published CABAC against CAVLC). Measured for final coding alone: −7.9% Y on average (−5.9 to −12.3%), at 1.028 of main's one-thread wall time; see below |
 | 11 | 8x8 transform and Intra 8x8, with adaptive transform size | Changes | Slower analysis per macroblock | −2 to −6% |
 | 12 | Up to three reference pictures, sliding-window reference list, per-reference search with pruning | Changes | Slower motion search | −2 to −8% on real motion |
 | 13 | Lookahead with B pictures: adaptive placement of up to three, spatial direct and bi-prediction, picture reordering | Changes | Faster on low motion, where B macroblocks are mostly skip or direct | −10 to −25% |
@@ -222,6 +222,31 @@ If the estimates hold, phase 1 removes 55 to 65% of the encoder's instructions, 
 | 16 | Overlapping pictures with a fixed row lag | Identical across thread counts | Default threads: needed above four threads | None |
 
 The ranges are typical published gains for each tool on its own; they overlap and are measured, not assumed. Compounded on the current +96% (Y) against x264 medium with PSNR tuning, they would leave about −7% to +46% before any phase 1 gain; because the gains overlap, the result is likely nearer the upper end. Phase 1 comes first because each phase 2 tool multiplies the analysis that phase 1 makes cheap; phase 2 then starts without waiting for parity at the matched settings.
+
+### CABAC final coding
+
+Step 9 changes neither output nor speed, so it is built as the first commit of the first part of step 10: CABAC as the final entropy coder, with decisions unchanged.
+
+- `crates/coreav-tables-h264` holds the generated tables of clauses 9.2 and 9.3: the CAVLC codes, the CABAC context initialisation values, rangeTabLPS, the state transitions and the block-category offsets. The decoder uses it as its `tables` module; the encoder derives its packed CAVLC tables from it at compile time. `crates/coreav-tables-h264/tools/gen_tables.py` writes it from the specification.
+- The SPS signals the Main profile (`profile_idc = 77`, `constraint_set1_flag = 1`) at level 5.1. Picture parameter set 0 selects CABAC and set 1 CAVLC; nothing else differs. An IDR access unit carries the SPS, both picture parameter sets and the slice; another access unit carries the SPS, the set its slice uses and the slice, so a writer that keeps only the parameter sets of IDR access units, as the transcode path does, still has both.
+- Mode decisions still rank candidates by their CAVLC table rates. The chosen macroblocks are coded with the arithmetic coder of clause 9.3.4, row by row as rows finish, with `cabac_init_idc = 0` in P slices. CABAC rates for decisions (the rest of step 10) and High profile, which comes with step 11's 8x8 transform, are later steps.
+- Clause A.3.1 limits a `macroblock_layer` to 3,200 bits. A CABAC macroblock can exceed it where its CAVLC coding does not; the encoder then codes that whole picture with CAVLC through set 1. A picture whose CAVLC coding exceeds it is refused, as before.
+- Clause 7.4.2.10 bounds the bins of a slice by its bytes; `cabac_zero_word` completes a slice that would exceed it.
+- `AccessUnit::nals` is a `Vec<Vec<u8>>`, because the number of NALs depends on the picture.
+- `scripts/h264_cabac_syntax.py` parses CABAC slice data from the specification for the conformance checks, beside the three decoders they already run.
+
+One reference run beside main ([d5d58bc3](https://github.com/coreav-dev/coreav/commit/d5d58bc39c6e677974f6643539770b0b1edce018)), BD-rate against main per input and plane, percent:
+
+| Input | Y | U | V | Weighted |
+|---|---:|---:|---:|---:|
+| A | −12.29 | −12.17 | −12.62 | −12.26 |
+| B | −5.89 | −5.37 | −5.34 | −5.79 |
+| C | −8.26 | −8.15 | −8.18 | −8.24 |
+| D | −6.63 | −6.67 | −6.65 | −6.63 |
+| E | −6.36 | −6.28 | −6.29 | −6.34 |
+| Mean | −7.88 | −7.73 | −7.81 | −7.85 |
+
+Against x264 medium with PSNR tuning, the mean Y BD-rate is now +77.1% at one thread. Instructions rose 0.3% on average (−0.9 to +1.5%, most on D-22 and E-22, which code the most bins). Wall time is 1.028 of main's at one thread (0.995 to 1.063) and 1.039 at default threads (1.006 to 1.096). Wall time rises more than instructions, most on the inputs with the most bins. Streams are identical at one and default threads. The matched x264 arm still codes CAVLC in the Constrained Baseline profile, so its row now compares CABAC with CAVLC.
 
 Each step runs the step 1 harness two or three times (about 35 minutes each on Actions). The open speed pull request that bundles a fused reconstruction kernel, dispatched intra prediction and a settled-split bound touches the same files as steps 2 and 3; it lands first, and step 2 starts from it.
 
