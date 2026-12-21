@@ -309,29 +309,6 @@ fn written_block(mode: Option<(u8, u8)>, block: Block<'_>, nc: i32) -> Result<(u
     Ok((writer.len, total))
 }
 
-/// The coded block pattern of a layer whose CAVLC coefficient counts are
-/// `counts`.
-fn counted_patterns(counts: &[[u8; 16]; 3], chroma: &Chroma, intra16: bool) -> (u8, u8) {
-    let [luma, cb, cr] = counts;
-    let mut y = 0;
-    for (p, &count) in luma.iter().enumerate() {
-        if count != 0 {
-            y |= 1 << (p / 8 * 2 + p % 4 / 2);
-        }
-    }
-    if intra16 && y != 0 {
-        y = 15;
-    }
-    let c = if cb.iter().chain(cr).any(|&count| count != 0) {
-        2
-    } else if chroma.dc.iter().flatten().any(|&x| x != 0) {
-        1
-    } else {
-        0
-    };
-    (y, c)
-}
-
 fn patterns(luma: &Luma, chroma: &Chroma, intra16: bool) -> (u8, u8) {
     let mut y = 0;
     for (k, levels) in luma.levels.iter().enumerate() {
@@ -488,10 +465,224 @@ fn macroblock(
             }
         }
     }
-    if w.len() - start > 3200 {
+    if w.len() - start > cabac::MAX_MACROBLOCK_BITS {
         return Err(Error::MacroblockLimit);
     }
     Ok(state)
+}
+
+/// The most CAVLC bits of an intra macroblock's mb_type, sixteen intra 4x4
+/// prediction modes and intra_chroma_pred_mode.
+const INTRA_HEADER_BOUND: usize = 9 + 16 * 4 + 5;
+
+/// The most CAVLC bits of coded_block_pattern and mb_qp_delta.
+const PATTERN_BOUND: usize = 11 + 1;
+
+/// The most CAVLC bits of a residual block without coefficients: its
+/// coeff_token (clause 9.2.1).
+const EMPTY_BLOCK_BOUND: usize = 6;
+
+/// The most CAVLC bits that a residual block with coefficients adds to
+/// [`EMPTY_BLOCK_BOUND`] beside its levels: coeff_token, total_zeros and the
+/// run_before past three bits each (clause 9.2).
+const BLOCK_BOUND: usize = 16 + 9 + 16 - EMPTY_BLOCK_BOUND;
+
+/// The most CAVLC bits of a level of each absolute value up to 24 with its
+/// run_before. While no level of a block passes 24, its suffixLength stays
+/// at most 4 (clause 9.2.2.1).
+const LEVEL_BOUNDS: [usize; 25] = level_bounds();
+
+/// The most CAVLC bits of a level of absolute value 25 to [`CODED_LEVEL`]
+/// with its run_before, and of the two more bits that each other level of
+/// its block may take with suffixLength 5 or 6.
+const WIDE_LEVEL_BOUND: usize = 28 + 3 + 2 * 15;
+
+/// The largest absolute level that CAVLC codes with every suffixLength: its
+/// levelCode is at most 4125, the largest with level_prefix 15.
+const CODED_LEVEL: u32 = 2063;
+
+#[allow(clippy::indexing_slicing)] // Constant evaluation: out of range fails the build.
+const fn level_bounds() -> [usize; 25] {
+    let mut bounds = [0; 25];
+    let mut level = 1;
+    while level < 25 {
+        let code = 2 * level - 1;
+        let mut most = 0;
+        let mut suffix = 0;
+        while suffix <= 4 {
+            let bits = if code >> suffix >= 15 || (suffix == 0 && code >= 30) {
+                28
+            } else if suffix == 0 && code >= 14 {
+                19
+            } else {
+                (code >> suffix) + 1 + suffix
+            };
+            if bits > most {
+                most = bits;
+            }
+            suffix += 1;
+        }
+        bounds[level] = most + 3;
+        level += 1;
+    }
+    bounds
+}
+
+/// The most CAVLC bits of a level of absolute value `level` with its
+/// run_before, and past the limit for a level that CAVLC may not code, so
+/// that a layer with one is counted exactly.
+fn level_bound(level: u32) -> usize {
+    match LEVEL_BOUNDS.get(level as usize) {
+        Some(&bound) => bound,
+        None if level <= CODED_LEVEL => WIDE_LEVEL_BOUND,
+        None => cabac::MAX_MACROBLOCK_BITS + 1,
+    }
+}
+
+/// The CAVLC TotalCoeff of each residual block of a macroblock layer,
+/// indexed as in [`levels::block`], and the most CAVLC bits of their levels
+/// and of their syntax beside an empty block's.
+struct Residuals {
+    totals: [u8; 27],
+    bound: usize,
+}
+
+impl Residuals {
+    fn new(luma: &Luma, chroma: &Chroma, intra16: bool) -> Result<Self> {
+        let mut residuals = Self {
+            totals: [0; 27],
+            bound: 0,
+        };
+        for index in usize::from(!intra16)..27 {
+            let (total, widest) = coded(levels::block(luma, chroma, intra16, index)?)
+                .iter()
+                .fold((0u8, 0), |(total, widest), &level| {
+                    (
+                        total + u8::from(level != 0),
+                        widest.max(level.unsigned_abs()),
+                    )
+                });
+            if total != 0 {
+                residuals.bound += BLOCK_BOUND + usize::from(total) * level_bound(widest);
+            }
+            *residuals.totals.get_mut(index).ok_or(Error::Internal)? = total;
+        }
+        Ok(residuals)
+    }
+
+    fn active(&self) -> u32 {
+        self.totals
+            .iter()
+            .enumerate()
+            .fold(0, |active, (index, &total)| {
+                active | u32::from(total != 0) << index
+            })
+    }
+
+    fn counts(&self) -> [[u8; 16]; 3] {
+        let mut counts = [[0; 16]; 3];
+        for (index, &total) in self.totals.iter().enumerate() {
+            if let Some(count) = count_slot(&mut counts, index) {
+                *count = total;
+            }
+        }
+        counts
+    }
+}
+
+/// The coded block pattern of a layer whose blocks with coefficients are
+/// the bits of `active`, indexed as in [`levels::block`].
+fn active_patterns(active: u32, intra16: bool) -> (u8, u8) {
+    let mut y = 0;
+    for group in 0..4 {
+        if active & (15 << (1 + 4 * group)) != 0 {
+            y |= 1 << group;
+        }
+    }
+    if intra16 && y != 0 {
+        y = 15;
+    }
+    let c = if active & (255 << 19) != 0 {
+        2
+    } else if active & (3 << 17) != 0 {
+        1
+    } else {
+        0
+    };
+    (y, c)
+}
+
+/// The coefficients of `block` that CAVLC codes.
+fn coded(block: Block<'_>) -> &[i32] {
+    match block {
+        Block::Raster { levels, skip } => levels.get(skip..).unwrap_or(&[]),
+        Block::ChromaDc(levels) => levels,
+    }
+}
+
+/// The CAVLC TotalCoeff of `block`.
+fn total(block: Block<'_>) -> u8 {
+    coded(block)
+        .iter()
+        .fold(0, |total, &level| total + u8::from(level != 0))
+}
+
+/// The CAVLC coefficient count of the residual block `index` of
+/// [`levels::block`] in `counts`, for the blocks whose counts neighbours
+/// read.
+fn count_slot(counts: &mut [[u8; 16]; 3], index: usize) -> Option<&mut u8> {
+    match index {
+        1..17 => {
+            let (x, y) = xy(index - 1);
+            counts.first_mut()?.get_mut(y / 4 * 4 + x / 4)
+        }
+        19..27 => counts
+            .get_mut(1 + (index - 19) / 4)?
+            .get_mut((index - 19) % 4),
+        _ => None,
+    }
+}
+
+/// The most CAVLC bits of the prediction syntax, coded_block_pattern and
+/// mb_qp_delta of a macroblock that is not skipped, and of its 27 residual
+/// blocks without coefficients.
+fn layer_bound(prediction: Option<&inter::Inter>) -> Result<usize> {
+    Ok(27 * EMPTY_BLOCK_BOUND
+        + PATTERN_BOUND
+        + match prediction {
+            Some(inter) => {
+                let mut header = Rate::default();
+                inter.syntax(&mut header)?;
+                header.0
+            }
+            None => INTRA_HEADER_BOUND,
+        })
+}
+
+/// Checks that a macroblock layer, coded with CAVLC in the picture that a
+/// CABAC overflow falls back to, keeps to clause A.3.1's limit of 3,200
+/// bits and codes every level. A layer whose bound from its nonzero levels
+/// passes the limit is counted exactly.
+fn admit(
+    residuals: &Residuals,
+    luma: &Luma,
+    chroma: &Chroma,
+    prediction: Option<&inter::Inter>,
+    context: MbContext<'_>,
+) -> Result<()> {
+    if prediction.is_some_and(|inter| inter.skip)
+        || layer_bound(prediction)? + residuals.bound <= cabac::MAX_MACROBLOCK_BITS
+    {
+        return Ok(());
+    }
+    macroblock(
+        &mut levels::LayerRate::new(0, None),
+        luma,
+        chroma,
+        prediction,
+        context,
+    )
+    .map(|_| ())
 }
 
 impl Luma {
@@ -589,14 +780,11 @@ impl Luma {
                     levels: &levels,
                     skip: 0,
                 };
-                let count = Cost::new(block).map(|cost| cost.total);
+                let count = total(block);
                 #[cfg(test)]
-                assert_eq!(
-                    count,
-                    written_block(None, block, nc(&counts, top, left, 0, p))
-                        .map(|(_, total)| total)
-                );
-                let count = count?;
+                if let Ok((_, written)) = written_block(None, block, nc(&counts, top, left, 0, p)) {
+                    assert_eq!(count, written);
+                }
                 *self.modes.get_mut(p).ok_or(Error::Internal)? = mode;
                 *self.levels.get_mut(k).ok_or(Error::Internal)? = levels;
                 *counts.get_mut(p).ok_or(Error::Internal)? = count;
@@ -616,19 +804,19 @@ impl Luma {
                         levels: &levels,
                         skip: 0,
                     };
-                    let context = nc(&counts, top, left, 0, p);
-                    let mut header = Rate::default();
-                    mode_bits(&mut header, mode, predicted)?;
-                    let rated = Cost::new(block)
-                        .and_then(|cost| Ok((header.0 + cost.bits(context)?, cost.total)));
-                    #[cfg(test)]
-                    assert_eq!(
-                        rated,
-                        written_block(Some((mode, predicted)), block, context)
-                    );
-                    let (bits, count) = rated?;
+                    let count = total(block);
                     let rate = if trials == Trials::Every {
-                        bits as u64 * u64::from(cabac::BIT)
+                        let context = nc(&counts, top, left, 0, p);
+                        let mut header = Rate::default();
+                        mode_bits(&mut header, mode, predicted)?;
+                        let rated = Cost::new(block)
+                            .and_then(|cost| Ok((header.0 + cost.bits(context)?, cost.total)));
+                        #[cfg(test)]
+                        assert_eq!(
+                            rated,
+                            written_block(Some((mode, predicted)), block, context)
+                        );
+                        rated?.0 as u64 * u64::from(cabac::BIT)
                     } else {
                         let mut rate = contexts.estimate();
                         rate.intra4_mode(mode, predicted);
@@ -643,13 +831,13 @@ impl Luma {
                         let at = Tile::at(x, y + j);
                         row.copy_from_slice(self.tile.0.get(at..at + 4).ok_or(Error::Internal)?);
                     }
-                    Ok::<_, Error>(((score, bits, mode), block, levels, count))
+                    Ok::<_, Error>(((score, rate, mode), block, levels, count))
                 })();
                 match result {
                     Ok(candidate) => {
                         completed += 1;
                         if best.as_ref().is_none_or(
-                            |b: &((u64, usize, u8), [u8; 16], [i32; 16], u8)| candidate.0 < b.0,
+                            |b: &((u64, u64, u8), [u8; 16], [i32; 16], u8)| candidate.0 < b.0,
                         ) {
                             best = Some(candidate);
                         }
@@ -915,7 +1103,6 @@ impl FramePlane {
 struct CandidateKey {
     cost: u64,
     rate: u32,
-    bits: usize,
     not_skip: bool,
     partitions: usize,
     motion: [Mv; 16],
@@ -923,6 +1110,8 @@ struct CandidateKey {
     subshapes: [u8; 4],
     intra_mode: u8,
     chroma_mode: u8,
+    #[cfg(test)]
+    bits: usize,
 }
 
 #[derive(Clone)]
@@ -1107,6 +1296,7 @@ struct Decision<'a> {
     context: MbContext<'a>,
     contexts: &'a cabac::Contexts,
     qp: u8,
+    #[cfg(test)]
     pending_skip: u32,
 }
 
@@ -1183,21 +1373,29 @@ impl Decision<'_> {
         if candidate.inter.is_none() {
             tests::INTRA_PAIRS.with(|count| count.set(count.get() + 1));
         }
-        let mut counter = levels::LayerRate::new(0, None);
         let inter = candidate.inter.as_ref();
         let skip = inter.is_some_and(|i| i.skip);
-        if self.context.p_slice {
-            counter.ue(self.pending_skip + u32::from(skip))?;
-        }
-        let state = macroblock(
-            &mut counter,
+        let intra16 = inter.is_none() && candidate.luma.mode.is_some();
+        let residuals = Residuals::new(&candidate.luma, &candidate.chroma, intra16)?;
+        let state = admit(
+            &residuals,
             &candidate.luma,
             &candidate.chroma,
             inter,
             self.context,
-        );
+        )
+        .and_then(|()| {
+            Ok(Neighbour {
+                motion: inter
+                    .map(inter::Inter::motion)
+                    .transpose()?
+                    .unwrap_or_default(),
+                modes: (inter.is_none() && !intra16).then_some(candidate.luma.modes),
+                ..Neighbour::default()
+            })
+        });
         #[cfg(test)]
-        {
+        let bits = {
             let mut writer = Bits::new(usize::MAX);
             let written = (|| {
                 if self.context.p_slice {
@@ -1214,22 +1412,27 @@ impl Decision<'_> {
             let fields = |state: &Result<Neighbour>| {
                 state
                     .as_ref()
-                    .map(|state| (state.counts, state.modes, state.motion))
+                    .map(|state| (state.modes, state.motion))
                     .map_err(|error| *error)
             };
             assert_eq!(fields(&state), fields(&written));
-            if state.is_ok() {
-                assert_eq!(counter.bits, writer.len);
+            if let Ok(written) = &written
+                && !skip
+            {
+                assert_eq!(residuals.counts(), written.counts);
             }
-        }
+            writer.len
+        };
         let mut state = state?;
-        let intra16 = inter.is_none() && candidate.luma.mode.is_some();
         let (rate, mb) = self.rate(
             &candidate.luma,
             &candidate.chroma,
             inter,
-            counted_patterns(&state.counts, &candidate.chroma, intra16),
+            active_patterns(residuals.active(), intra16),
         )?;
+        if !skip {
+            state.counts = residuals.counts();
+        }
         state.cabac = mb;
         let mut distortion = candidate.luma.tile.error(self.source, 0, 0, 16)?;
         for (tile, source) in candidate.chroma.tiles.iter().zip(self.csources) {
@@ -1250,7 +1453,6 @@ impl Decision<'_> {
         candidate.key = CandidateKey {
             cost: self.cost(distortion, rate)?,
             rate,
-            bits: counter.bits,
             not_skip: !skip,
             partitions: count,
             motion: if inter.is_some() {
@@ -1262,6 +1464,8 @@ impl Decision<'_> {
             subshapes: shapes,
             intra_mode: choice,
             chroma_mode: candidate.chroma.mode,
+            #[cfg(test)]
+            bits,
         };
         candidate.state = state;
         Ok(())

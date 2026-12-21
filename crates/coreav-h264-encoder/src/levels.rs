@@ -275,7 +275,12 @@ pub(super) struct ResidualCosts {
     active: u32,
 }
 
-fn block<'a>(luma: &'a Luma, chroma: &'a Chroma, intra16: bool, index: usize) -> Result<Block<'a>> {
+pub(super) fn block<'a>(
+    luma: &'a Luma,
+    chroma: &'a Chroma,
+    intra16: bool,
+    index: usize,
+) -> Result<Block<'a>> {
     Ok(match index {
         0 => Block::Raster {
             levels: &luma.dc,
@@ -312,6 +317,7 @@ impl ResidualCosts {
         Ok(costs)
     }
 
+    #[cfg(test)]
     fn new(candidate: &Candidate) -> Result<Self> {
         let intra16 = candidate.inter.is_none() && candidate.luma.mode.is_some();
         let mut costs = Self::layer(&candidate.luma, &candidate.chroma, intra16)?;
@@ -321,6 +327,7 @@ impl ResidualCosts {
         Ok(costs)
     }
 
+    #[cfg(test)]
     fn update(&mut self, candidate: &Candidate, position: Coefficient) -> Result<()> {
         let intra16 = candidate.inter.is_none() && candidate.luma.mode.is_some();
         let index = position.index();
@@ -336,23 +343,7 @@ impl ResidualCosts {
     }
 
     pub(super) fn patterns(&self, intra16: bool) -> (u8, u8) {
-        let mut y = 0;
-        for group in 0..4 {
-            if self.active & (15 << (1 + 4 * group)) != 0 {
-                y |= 1 << group;
-            }
-        }
-        if intra16 && y != 0 {
-            y = 15;
-        }
-        let c = if self.active & (255 << 19) != 0 {
-            2
-        } else if self.active & (3 << 17) != 0 {
-            1
-        } else {
-            0
-        };
-        (y, c)
+        active_patterns(self.active, intra16)
     }
 }
 
@@ -449,8 +440,15 @@ impl Coefficient {
 }
 
 struct Refinement {
-    costs: ResidualCosts,
     rates: [u32; 27],
+    /// The CAVLC TotalCoeff of each block and a bit for each block that has
+    /// one.
+    totals: [u8; 27],
+    active: u32,
+    /// The [`layer_bound`] of the candidate and the sum of the
+    /// [`level_bound`] of its levels.
+    bound: usize,
+    levels: usize,
     errors: [u64; 3],
 }
 
@@ -608,107 +606,6 @@ impl Decision<'_> {
         Ok((u32::try_from(rate).map_err(|_| Error::Internal)?, mb))
     }
 
-    fn changed_bits(
-        &self,
-        candidate: &Candidate,
-        costs: &ResidualCosts,
-        position: Coefficient,
-        old: cavlc::Cost,
-    ) -> Result<(usize, [[u8; 16]; 3])> {
-        let mut counts = candidate.state.counts;
-        let cost = *costs.blocks.get(position.index()).ok_or(Error::Internal)?;
-        let (mut added, mut removed) = match position {
-            Coefficient::LumaDc(_) => {
-                let nc = nc(&[0; 16], self.context.top, self.context.left, 0, 0);
-                (cost.bits(nc)?, old.bits(nc)?)
-            }
-            Coefficient::ChromaDc(..) => (cost.bits(-1)?, old.bits(-1)?),
-            Coefficient::Luma(..) | Coefficient::Chroma(..) => (0, 0),
-        };
-        if let Coefficient::Luma(k, _) | Coefficient::Chroma(_, k, _) = position {
-            let plane = position.plane();
-            let (p, width) = if plane == 0 {
-                let (x, y) = xy(k);
-                (y / 4 * 4 + x / 4, 4)
-            } else {
-                (k, 2)
-            };
-            let before = candidate.state.counts.get(plane).ok_or(Error::Internal)?;
-            let after = counts.get_mut(plane).ok_or(Error::Internal)?;
-            *after.get_mut(p).ok_or(Error::Internal)? = cost.total;
-            let context =
-                |values: &[u8; 16], p| nc(values, self.context.top, self.context.left, plane, p);
-            added += cost.bits(context(after, p))?;
-            removed += old.bits(context(before, p))?;
-            let (cbpy, cbpc) =
-                costs.patterns(candidate.inter.is_none() && candidate.luma.mode.is_some());
-            for neighbour in [
-                if p % width + 1 < width {
-                    Some(p + 1)
-                } else {
-                    None
-                },
-                if p + width < width * width {
-                    Some(p + width)
-                } else {
-                    None
-                },
-            ]
-            .into_iter()
-            .flatten()
-            {
-                let index = if plane == 0 {
-                    1 + order(neighbour % 4, neighbour / 4)
-                } else {
-                    19 + (plane - 1) * 4 + neighbour
-                };
-                let coded = if plane == 0 {
-                    cbpy & (1 << ((index - 1) / 4)) != 0
-                } else {
-                    cbpc == 2
-                };
-                if coded {
-                    let cost = costs.blocks.get(index).ok_or(Error::Internal)?;
-                    added += cost.bits(context(after, neighbour))?;
-                    removed += cost.bits(context(before, neighbour))?;
-                }
-            }
-        }
-        let bits = candidate
-            .key
-            .bits
-            .checked_add(added)
-            .and_then(|bits| bits.checked_sub(removed))
-            .ok_or(Error::Internal)?;
-        let mut prefix = Rate::default();
-        if self.context.p_slice {
-            prefix.ue(self.pending_skip)?;
-        }
-        if bits.checked_sub(prefix.0).ok_or(Error::Internal)? > 3200 {
-            return Err(Error::MacroblockLimit);
-        }
-        Ok((bits, counts))
-    }
-
-    #[cfg(test)]
-    fn assert_written(&self, candidate: &Candidate, rated: &Result<(usize, [[u8; 16]; 3])>) {
-        let mut writer = Bits::new(usize::MAX);
-        let written = (|| {
-            if self.context.p_slice {
-                writer.ue(self.pending_skip)?;
-            }
-            let state = macroblock(
-                &mut writer,
-                &candidate.luma,
-                &candidate.chroma,
-                candidate.inter.as_ref(),
-                self.context,
-            )?;
-            Ok((writer.len, state.counts))
-        })();
-        assert_eq!(*rated, written);
-    }
-
     fn coordinate(
         &self,
         candidate: &mut Candidate,
@@ -754,47 +651,59 @@ impl Decision<'_> {
             {
                 continue;
             }
+            let index = position.index();
             let old_level = *position.at(candidate)?;
-            let old_cost = *refinement
-                .costs
-                .blocks
-                .get(position.index())
-                .ok_or(Error::Internal)?;
-            let old_rate = *refinement
-                .rates
-                .get(position.index())
-                .ok_or(Error::Internal)?;
+            let old_rate = *refinement.rates.get(index).ok_or(Error::Internal)?;
             let intra16 = candidate.inter.is_none() && candidate.luma.mode.is_some();
-            let patterns = refinement.costs.patterns(intra16);
+            let patterns = active_patterns(refinement.active, intra16);
             *position.at(candidate)? = level;
             let attempt = (|| {
-                refinement.costs.update(candidate, position)?;
-                *refinement
-                    .rates
-                    .get_mut(position.index())
-                    .ok_or(Error::Internal)? = self.block_rate(candidate, position)?;
-                let unchanged = patterns == refinement.costs.patterns(intra16);
-                let rated = if unchanged {
-                    self.changed_bits(candidate, &refinement.costs, position, old_cost)
-                } else {
-                    let mut counter = LayerRate::new(0, Some(refinement.costs));
-                    (|| {
+                let total_count = *refinement.totals.get(index).ok_or(Error::Internal)?
+                    - u8::from(old_level != 0)
+                    + u8::from(level != 0);
+                #[cfg(test)]
+                assert_eq!(
+                    total_count,
+                    super::total(block(&candidate.luma, &candidate.chroma, intra16, index)?)
+                );
+                let bit = 1u32 << index;
+                let active = (refinement.active & !bit) | if total_count == 0 { 0 } else { bit };
+                let levels = refinement.levels - level_bound(old_level.unsigned_abs())
+                    + level_bound(level.unsigned_abs());
+                let bounded =
+                    refinement.bound + levels + active.count_ones() as usize * BLOCK_BOUND
+                        <= cabac::MAX_MACROBLOCK_BITS;
+                #[cfg(test)]
+                let written = {
+                    let mut writer = Bits::new(usize::MAX);
+                    let written = (|| {
                         if self.context.p_slice {
-                            counter.ue(self.pending_skip)?;
+                            writer.ue(self.pending_skip)?;
                         }
-                        let state = macroblock(
-                            &mut counter,
+                        macroblock(
+                            &mut writer,
                             &candidate.luma,
                             &candidate.chroma,
                             candidate.inter.as_ref(),
                             self.context,
-                        )?;
-                        Ok((counter.bits, state.counts))
-                    })()
+                        )
+                    })();
+                    assert!(!bounded || written.is_ok());
+                    writer.len
                 };
-                #[cfg(test)]
-                self.assert_written(candidate, &rated);
-                let (bits, counts) = rated?;
+                if !bounded {
+                    macroblock(
+                        &mut LayerRate::new(0, None),
+                        &candidate.luma,
+                        &candidate.chroma,
+                        candidate.inter.as_ref(),
+                        self.context,
+                    )?;
+                }
+                *refinement.rates.get_mut(index).ok_or(Error::Internal)? =
+                    self.block_rate(candidate, position)?;
+                let after = active_patterns(active, intra16);
+                let unchanged = patterns == after;
                 let walked = if unchanged {
                     self.changed_rate(candidate, &refinement.rates, position, old_rate)
                 } else {
@@ -802,7 +711,7 @@ impl Decision<'_> {
                         &candidate.luma,
                         &candidate.chroma,
                         candidate.inter.as_ref(),
-                        refinement.costs.patterns(intra16),
+                        after,
                     )
                 };
                 #[cfg(test)]
@@ -821,16 +730,31 @@ impl Decision<'_> {
                 let total =
                     refinement.errors.get(plane).ok_or(Error::Internal)? - old_error + error;
                 let score = distortion_scale * total + weight * u64::from(rate);
-                Ok::<_, Error>((score, (bits, rate), error, total, (counts, mb)))
+                let counts_of = (total_count, active, levels);
+                #[cfg(test)]
+                let rate = (rate, written);
+                Ok::<_, Error>((score, rate, error, total, (counts_of, mb)))
             })();
             match attempt {
-                Ok((score, (bits, rate), error, total, (counts, mb))) if score < best => {
+                Ok((score, rate, error, error_total, ((total, active, levels), mb)))
+                    if score < best =>
+                {
                     best = score;
-                    candidate.key.bits = bits;
+                    #[cfg(test)]
+                    let (rate, written) = rate;
+                    #[cfg(test)]
+                    {
+                        candidate.key.bits = written;
+                    }
+                    *refinement.totals.get_mut(index).ok_or(Error::Internal)? = total;
+                    if let Some(count) = count_slot(&mut candidate.state.counts, index) {
+                        *count = total;
+                    }
+                    refinement.active = active;
+                    refinement.levels = levels;
                     candidate.key.rate = rate;
-                    candidate.state.counts = counts;
                     candidate.state.cabac = mb;
-                    *refinement.errors.get_mut(plane).ok_or(Error::Internal)? = total;
+                    *refinement.errors.get_mut(plane).ok_or(Error::Internal)? = error_total;
                     old_error = error;
                     let tile = if plane == 0 {
                         &mut candidate.luma.tile
@@ -848,11 +772,7 @@ impl Decision<'_> {
                 Err(error) => return Err(error),
             }
             *position.at(candidate)? = old_level;
-            refinement.costs.put(position.index(), old_cost)?;
-            *refinement
-                .rates
-                .get_mut(position.index())
-                .ok_or(Error::Internal)? = old_rate;
+            *refinement.rates.get_mut(index).ok_or(Error::Internal)? = old_rate;
         }
         Ok(())
     }
@@ -902,9 +822,24 @@ impl Decision<'_> {
             };
             *rate = self.block_rate(candidate, position)?;
         }
+        let mut totals = [0; 27];
+        let mut active = 0;
+        let mut levels = 0;
+        for (index, total) in totals.iter_mut().enumerate().skip(usize::from(!intra16)) {
+            let block = block(&candidate.luma, &candidate.chroma, intra16, index)?;
+            *total = super::total(block);
+            active |= u32::from(*total != 0) << index;
+            levels += coded(block)
+                .iter()
+                .map(|level| level_bound(level.unsigned_abs()))
+                .sum::<usize>();
+        }
         let mut refinement = Refinement {
-            costs: ResidualCosts::new(candidate)?,
             rates,
+            totals,
+            active,
+            bound: layer_bound(candidate.inter.as_ref())?,
+            levels,
             errors: [
                 self.plane_error(candidate, 0)?,
                 self.plane_error(candidate, 1)?,

@@ -181,6 +181,7 @@ pub(super) fn decide(
                 context,
                 contexts: row_contexts,
                 qp: slice.qp,
+                #[cfg(test)]
                 pending_skip: 0,
             };
             let previous = if address == 0 {

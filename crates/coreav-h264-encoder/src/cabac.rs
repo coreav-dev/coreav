@@ -20,6 +20,9 @@ const CBP_CHROMA: usize = 77;
 const CODED_BLOCK: usize = 85;
 const SIGNIFICANT: usize = 105;
 const LAST: usize = 166;
+/// The significant_coeff_flag context variables of frame macroblocks, each
+/// paired with the last_significant_coeff_flag one `FLAGS` after it.
+const FLAGS: usize = LAST - SIGNIFICANT;
 const LEVEL: usize = 227;
 const LUMA_DC: u32 = 16;
 const CHROMA_DC: u32 = 17;
@@ -138,6 +141,11 @@ pub(super) struct Contexts {
     /// The rate of each mvd_l0 component with each ctxIdxInc of its first
     /// bin, for absolute values up to the first that has a suffix.
     mvd: [[[u32; 10]; 3]; 2],
+    /// The sum of the rates of significant_coeff_flag 0 with the context
+    /// variables before each of [`FLAGS`], and with each, what a significant
+    /// coefficient adds to that rate when it is not the last and when it is.
+    zeros: [u32; FLAGS + 1],
+    flags: [[u32; 2]; FLAGS],
 }
 
 impl Contexts {
@@ -149,7 +157,10 @@ impl Contexts {
             states,
             rates: states.map(bin_rates),
             mvd: [[[0; 10]; 3]; 2],
+            zeros: [0; FLAGS + 1],
+            flags: [[0; 2]; FLAGS],
         };
+        contexts.significance();
         let mut mvd = contexts.mvd;
         for (base, rows) in MVD.into_iter().zip(&mut mvd) {
             for (inc, row) in rows.iter_mut().enumerate() {
@@ -162,6 +173,33 @@ impl Contexts {
         }
         contexts.mvd = mvd;
         Ok(contexts)
+    }
+
+    fn significance(&mut self) {
+        let (Some(map), Some(ends)) = (
+            self.rates.get(SIGNIFICANT..LAST),
+            self.rates.get(LAST..LAST + FLAGS),
+        ) else {
+            return;
+        };
+        let mut sum = 0u32;
+        for (((zeros, flags), &[zero, one]), &[more, stop]) in self
+            .zeros
+            .iter_mut()
+            .zip(&mut self.flags)
+            .zip(map)
+            .zip(ends)
+        {
+            *zeros = sum;
+            sum += u32::from(zero);
+            *flags = [
+                (u32::from(one) + u32::from(more)).wrapping_sub(u32::from(zero)),
+                u32::from(one) + u32::from(stop),
+            ];
+        }
+        if let Some(last) = self.zeros.last_mut() {
+            *last = sum;
+        }
     }
 
     fn adapt(&mut self, context: usize, bin: bool) {
@@ -214,6 +252,12 @@ impl Contexts {
 }
 
 pub(super) struct Residual<'a>(&'a mut Contexts);
+
+impl Drop for Residual<'_> {
+    fn drop(&mut self) {
+        self.0.significance();
+    }
+}
 
 impl Bins for Residual<'_> {
     fn decision(&mut self, context: usize, bin: bool) {
@@ -297,26 +341,28 @@ impl Bins for Estimate<'_> {
     }
 
     fn significance(&mut self, significant: usize, last: usize, levels: &[i32], end: usize) {
-        let flags = levels.len().saturating_sub(1);
-        let rates = &self.contexts.rates;
-        let (Some(map), Some(ends)) = (
-            rates.get(significant..significant + flags),
-            rates.get(last..last + flags),
+        debug_assert_eq!(last, significant + FLAGS);
+        let contexts = self.contexts;
+        let first = significant.wrapping_sub(SIGNIFICANT);
+        let (Some(&from), Some(&to), Some(flags)) = (
+            contexts.zeros.get(first),
+            contexts.zeros.get(first + end),
+            contexts.flags.get(first..first + end),
         ) else {
             return;
         };
-        for (i, ((&level, &[zero, one]), &[more, stop])) in
-            levels.iter().zip(map).zip(ends).enumerate()
-        {
-            if level == 0 {
-                self.rate += u32::from(zero);
-            } else if i == end {
-                self.rate += u32::from(one) + u32::from(stop);
-                return;
-            } else {
-                self.rate += u32::from(one) + u32::from(more);
+        let mut rate = to.wrapping_sub(from);
+        for (&level, &[more, _]) in levels.iter().zip(flags) {
+            if level != 0 {
+                rate = rate.wrapping_add(more);
             }
         }
+        if end + 1 < levels.len()
+            && let Some(&[_, stop]) = contexts.flags.get(first + end)
+        {
+            rate = rate.wrapping_add(stop);
+        }
+        self.rate += rate;
     }
 
     fn exp_golomb(&mut self, value: u32, k: u32) {
