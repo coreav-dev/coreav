@@ -13,7 +13,7 @@ import h264_g1_conformance as syntax
 
 def cadence(source):
     r = syntax.rbsp(syntax.units(source.read_bytes())[0])
-    syntax.require(r.u(24), 0x42c033, 'profile constraints level')
+    syntax.require(r.u(24), 0x4d4033, 'profile constraints level')
     syntax.require([r.ue() for _ in range(4)], [0, 0, 2, 1], 'SPS fixed fields')
     syntax.require(r.u(1), 0, 'frame number gaps')
     syntax.require([r.ue(), r.ue()], [0, 0], '16x16 coded geometry')

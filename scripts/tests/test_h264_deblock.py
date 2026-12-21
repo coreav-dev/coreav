@@ -38,17 +38,18 @@ def stream(enabled, alpha=0, beta=0, idc=None):
             zeros = zeros + 1 if value == 0 else 0
         return b'\0\0\0\1' + bytes([header]) + escaped
 
-    sps = u(66, 8) + u(0xc0, 8) + u(51, 8)
+    sps = u(77, 8) + u(0x40, 8) + u(51, 8)
     sps += ''.join(ue(v) for v in (0, 0, 2, 1)) + '0' + ue(1) + ue(1) + '11'
     sps += '1' + ''.join(ue(v) for v in (0, 7, 0, 5))
     sps += '1001' + u(5, 3) + '01' + u(1, 8) * 3
     sps += '1' + ue(0) * 2 + '1' + u(1, 32) + u(60, 32) + '10000'
-    pps = ue(0) * 2 + '00' + ue(0) * 3 + '0' + u(0, 2) + se(0) * 3 + '110'
+    sets = [ue(pps_id) + ue(0) + u(int(pps_id == 0), 1) + '0' + ue(0) * 3 + '0' + u(0, 2) + se(0) * 3 + '110'
+            for pps_id in (0, 1)]
     value = (0 if enabled else 1) if idc is None else idc
     idr = ue(0) + ue(7) + ue(0) + u(0, 4) + ue(0) + '00' + se(2) + ue(value)
     if value != 1:
         idr += se(alpha) + se(beta)
-    return nal(0x67, sps) + nal(0x68, pps) + nal(0x65, idr)
+    return nal(0x67, sps) + b''.join(nal(0x68, pps) for pps in sets) + nal(0x65, idr)
 
 
 class SyntheticFixtures(unittest.TestCase):

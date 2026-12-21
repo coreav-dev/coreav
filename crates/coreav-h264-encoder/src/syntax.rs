@@ -6,8 +6,8 @@ use crate::{
 };
 
 pub(crate) fn sps(w: &mut Bits, e: &Encoder) -> Result<()> {
-    w.u(8, 66)?;
-    w.u(8, 0xc0)?;
+    w.u(8, 77)?;
+    w.u(8, 0x40)?;
     w.u(8, 51)?;
     w.ue(0)?;
     w.ue(0)?;
@@ -77,10 +77,10 @@ pub(crate) fn sps(w: &mut Bits, e: &Encoder) -> Result<()> {
     w.flag(false)
 }
 
-pub(crate) fn pps(w: &mut Bits) -> Result<()> {
+pub(crate) fn pps(w: &mut Bits, cabac: bool) -> Result<()> {
+    w.ue(pps_id(cabac))?;
     w.ue(0)?;
-    w.ue(0)?;
-    w.flag(false)?;
+    w.flag(cabac)?;
     w.flag(false)?;
     w.ue(0)?;
     w.ue(0)?;
@@ -103,10 +103,14 @@ pub(crate) struct Slice {
     pub(crate) qp: u8,
 }
 
-pub(crate) fn slice(w: &mut Bits, e: &Encoder, slice: Slice) -> Result<()> {
+fn pps_id(cabac: bool) -> u32 {
+    u32::from(!cabac)
+}
+
+pub(crate) fn slice(w: &mut Bits, e: &Encoder, slice: Slice, cabac: bool) -> Result<()> {
     w.ue(0)?;
     w.ue(if slice.idr { 7 } else { 5 })?;
-    w.ue(0)?;
+    w.ue(pps_id(cabac))?;
     w.u(4, u64::from(slice.frame_num))?;
     if slice.idr {
         w.ue(slice.id)?;
@@ -116,6 +120,9 @@ pub(crate) fn slice(w: &mut Bits, e: &Encoder, slice: Slice) -> Result<()> {
         w.flag(false)?;
         w.flag(false)?;
         w.flag(false)?;
+        if cabac {
+            w.ue(0)?;
+        }
     }
     w.se(i32::from(slice.qp) - 26)?;
     match e.settings.deblocking {

@@ -10,11 +10,12 @@ publish = false
 
 [features]
 default = []
-full = ["dep:coreav-kernels-h264"]
+full = ["dep:coreav-kernels-h264", "dep:coreav-tables-h264"]
 scalar = []
 
 [dependencies]
 coreav-kernels-h264 = { path = "../coreav-kernels-h264", optional = true }
+coreav-tables-h264 = { path = "../coreav-tables-h264", optional = true }
 
 [dev-dependencies]
 coreav-h264 = { path = "../coreav-h264" }

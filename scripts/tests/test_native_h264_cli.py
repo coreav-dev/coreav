@@ -29,7 +29,7 @@ def integer(kind, value):
 
 def generated_sps(rate=Fraction(30), sar=Fraction(1)):
     aspect = '0' if sar == 1 else '1' + f'{255:08b}{sar.numerator:016b}{sar.denominator:016b}'
-    bits = (f'{0x42c033:024b}' + '11011010' + '0' + '11' + '1101' + aspect
+    bits = (f'{0x4d4033:024b}' + '11011010' + '0' + '11' + '1101' + aspect
             + '0110101' + f'{0x010101:024b}' + '1111'
             + f'{rate.denominator:032b}{2 * rate.numerator:032b}' + '100001')
     bits += '0' * (-len(bits) % 8)
@@ -414,13 +414,14 @@ class NativeCli(unittest.TestCase):
     def test_baseline_revision_receipt_requires_a_full_sha_and_reaches_verification(self):
         arguments = ['native_h264_cli.py']
         for name in ('candidate', 'default-candidate', 'baseline-default', 'baseline-external',
-                     'baseline-native', 'driver', 'ffmpeg', 'output'):
+                     'baseline-native', 'driver', 'baseline-driver', 'ffmpeg', 'output'):
             arguments.extend(['--' + name, name])
         revision = '796acf71b7629e1406b2b79dbba6b0f9f83ab5fd'
         with mock.patch.object(sys, 'argv', [*arguments, '--baseline-revision', revision]), mock.patch.object(cli, 'verify') as verify:
             cli.main()
             self.assertEqual(verify.call_args.args[0].baseline_revision, revision)
             self.assertTrue(verify.call_args.args[0].baseline_native.is_absolute())
+            self.assertTrue(verify.call_args.args[0].baseline_driver.is_absolute())
         for invalid in ('796acf71', 'not a revision', ''):
             with mock.patch.object(sys, 'argv', [*arguments, '--baseline-revision', invalid]), contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit) as error:
@@ -433,7 +434,7 @@ class NativeCli(unittest.TestCase):
         calls = [node for node in ast.walk(verify) if isinstance(node, ast.Call)
                  and isinstance(node.func, ast.Name) and node.func.id == 'native']
         self.assertEqual({node.args[1].value for node in calls},
-                         {'quality-and-threads', 'metadata-and-threads', 'legacy', 'gop'})
+                         {'quality-and-threads', 'metadata-and-threads', 'legacy', 'gop', 'cavlc-fallback'})
         bound, = [node for node in verify.body if isinstance(node, ast.FunctionDef) and node.name == 'native']
         pair, = [node for node in ast.walk(bound) if isinstance(node, ast.Call)
                  and isinstance(node.func, ast.Name) and node.func.id == 'native_pair']
@@ -532,6 +533,160 @@ class NativeCli(unittest.TestCase):
                     cli.native_pair('candidate', 'base', [output], env={}, group='metadata', label='rate25', groups=groups)
             self.assertEqual(groups, {})
 
+    def test_changed_encoder_output_compares_container_facts_instead_of_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = pathlib.Path(directory) / 'out.mp4'
+
+            def execute(argv, *, env):
+                pathlib.Path(argv[-1]).write_bytes(str(argv[0]).encode())
+
+            for base_facts, passes in (('same', True), ('other', False)):
+                groups = {}
+                facts = lambda path: 'other' if path.name == 'out.baseline.mp4' and base_facts == 'other' else 'same'
+                with self.subTest(base_facts=base_facts), mock.patch.object(cli, 'run', side_effect=execute):
+                    if passes:
+                        cli.native_pair('candidate', 'base', [output], env={}, group='gop', label='251',
+                                        groups=groups, facts=facts)
+                        self.assertEqual(groups, {'gop': ['251']})
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'actual-base/gop/251/MP4 container facts differs'):
+                            cli.native_pair('candidate', 'base', [output], env={}, group='gop', label='251',
+                                            groups=groups, facts=facts)
+                        self.assertEqual(groups, {})
+
+    def test_container_facts_drop_only_what_the_coded_samples_decide(self):
+        report = {'format': {'size': '10', 'bit_rate': '5', 'duration': '0.1', 'tags': {'major_brand': 'isom'}},
+                  'streams': [{'index': 0, 'codec_name': 'h264', 'profile': 'Main', 'bit_rate': '4',
+                               'extradata_size': 40, 'width': 18, 'time_base': '1/15360'},
+                              {'index': 1, 'codec_name': 'aac', 'bit_rate': '3'}],
+                  'packets': [{'stream_index': 0, 'pts': 0, 'flags': 'K__', 'size': '9', 'pos': '48',
+                               'data_hash': 'SHA256:aa'},
+                              {'stream_index': 1, 'pts': 0, 'size': '7', 'pos': '57', 'data_hash': 'SHA256:bb'}]}
+        result = mock.Mock(stdout=cli.json.dumps(report))
+        with mock.patch.object(cli, 'run', return_value=result) as run:
+            facts = cli.container_facts('ffprobe', 'out.mp4')
+        self.assertIn('-show_data_hash', run.call_args.args[0])
+        self.assertEqual(facts, {
+            'format': {'duration': '0.1', 'tags': {'major_brand': 'isom'}},
+            'streams': [{'index': 0, 'codec_name': 'h264', 'width': 18, 'time_base': '1/15360'},
+                        {'index': 1, 'codec_name': 'aac', 'bit_rate': '3'}],
+            'packets': [{'stream_index': 0, 'pts': 0, 'flags': 'K__'},
+                        {'stream_index': 1, 'pts': 0, 'size': '7', 'data_hash': 'SHA256:bb'}]})
+
+    def test_mp4_structure_ignores_only_what_the_coded_samples_decide(self):
+        def box(kind, body):
+            return struct.pack('>I', 8 + len(body)) + kind + body
+
+        def record(profile=77, reserved=0xFF, sps_profile=77, sets=((b'\x68\xce',),)):
+            sps = bytes([0x67, sps_profile, 0x40, 0x33, 0xab])
+            pps = b''.join(struct.pack('>H', len(n)) + n for n in sets[0])
+            return (bytes([1, profile, 0x40, 0x33, reserved, 0xE1]) + struct.pack('>H', len(sps)) + sps
+                    + bytes([len(sets[0])]) + pps)
+
+        def mp4(config=record(), sizes=(10, 20), offset=40, media=b'samples', video=b'vmhd', timing=1024,
+                audio=b'audio'):
+            entry = box(b'avc1', bytes(78) + box(b'avcC', config) + box(b'pasp', struct.pack('>II', 1, 1)))
+            stbl = box(b'stbl', box(b'stsd', bytes(4) + struct.pack('>I', 1) + entry)
+                       + box(b'stts', struct.pack('>IIII', 0, 1, 2, timing))
+                       + box(b'stsz', struct.pack('>III', 0, 0, len(sizes)) + struct.pack(f'>{len(sizes)}I', *sizes))
+                       + box(b'stco', struct.pack('>III', 0, 1, offset)))
+            track = box(b'trak', box(b'mdia', box(b'hdlr', bytes(8) + b'vide' + bytes(13))
+                                     + box(b'minf', box(video, bytes(12)) + stbl)))
+            sound = box(b'trak', box(b'mdia', box(b'hdlr', bytes(8) + b'soun' + bytes(13))
+                                     + box(b'minf', box(b'stbl', box(b'stsz', struct.pack('>IIII', 0, 0, 1, len(audio)))
+                                                        + box(b'stco', struct.pack('>III', 0, 1, offset + 30))))))
+            return box(b'ftyp', b'isom') + box(b'moov', track + sound) + box(b'mdat', media + audio)
+
+        original = cli.mp4_structure(mp4())
+        self.assertEqual(cli.mp4_structure(mp4(config=record(sets=((b'\x68\xce', b'\x68\x4b\x01'),)),
+                                               sizes=(11, 25), offset=52, media=b'other coded samples')), original)
+        for config, reason in ((record(profile=66), 'profile, compatibility or level differs from its SPS'),
+                               (record(reserved=0xFC | 1), 'length size'),
+                               (record(reserved=3), 'reserved bits'),
+                               (b'\x02' + record()[1:], 'configurationVersion'),
+                               (record() + b'\0', 'bytes after the PPS list')):
+            with self.subTest(config=config):
+                if reason == 'length size':
+                    self.assertNotEqual(cli.mp4_structure(mp4(config=config)), original)
+                else:
+                    with self.assertRaisesRegex(ValueError, reason):
+                        cli.mp4_structure(mp4(config=config))
+        self.assertEqual(cli.mp4_structure(mp4(config=record(profile=66, sps_profile=66))), original)
+        for change in (dict(video=b'free'), dict(timing=512), dict(sizes=(10, 20, 30)), dict(audio=b'longer audio')):
+            with self.subTest(change=change):
+                self.assertNotEqual(cli.mp4_structure(mp4(**change)), original)
+
+    def test_same_head_pictures_reject_other_or_damaged_coded_pictures(self):
+        sps, pps, other_pps = b'\x67\x4d\x40\x33', b'\x68\xce', b'\x68\x4b'
+        idr, p_slice = b'\x65\x88\x84\x21', b'\x41\x9a\x22'
+        reference = b''.join(b'\0\0\0\1' + n for n in (sps, pps, other_pps, idr, sps, pps, p_slice))
+        changed_vui = b'\x67\x4d\x40\x33\x99'
+        cases = [(reference, None),
+                 (b''.join(b'\0\0\0\1' + n for n in (changed_vui, pps, other_pps, idr, p_slice)), None),
+                 (b''.join(b'\0\0\0\1' + n for n in (sps, pps, other_pps, idr, b'\x41\x9a\x23')), 'coded slices'),
+                 (b''.join(b'\0\0\0\1' + n for n in (sps, pps, other_pps, idr)), 'coded slices'),
+                 (b''.join(b'\0\0\0\1' + n for n in (sps, pps, idr, p_slice)), 'picture parameter sets')]
+        for stored, failure in cases:
+            with tempfile.TemporaryDirectory() as directory, self.subTest(failure=failure, stored=stored[-4:]):
+                root = pathlib.Path(directory)
+                calls = []
+
+                def execute(argv):
+                    calls.append(argv)
+                    if argv[0] == 'ffprobe':
+                        return mock.Mock(stdout=cli.json.dumps(
+                            {'streams': [{'width': 16, 'height': 16, 'nb_read_packets': '2'}]}))
+                    if argv[0] == 'driver':
+                        pathlib.Path(argv[6]).write_bytes(reference)
+                    elif '-bsf:v' in argv:
+                        pathlib.Path(argv[-1]).write_bytes(stored)
+                    else:
+                        pathlib.Path(argv[-1]).write_bytes(bytes(2 * 384))
+
+                command = ['-i', root / 'source.mp4', '-an', '-c:v', 'libx264', '-qp', 30, root / 'out.mp4']
+                with mock.patch.object(cli, 'run', side_effect=execute):
+                    if failure is None:
+                        cli.same_head_pictures('driver', 'ffmpeg', 'ffprobe', command, root / 'out.mp4', {})
+                    else:
+                        with self.assertRaisesRegex(ValueError, f'out.mp4: same-head {failure} differs'):
+                            cli.same_head_pictures('driver', 'ffmpeg', 'ffprobe', command, root / 'out.mp4', {})
+                driver, = [c for c in calls if c[0] == 'driver']
+                self.assertEqual(driver[1:5], [16, 16, '30', 2])
+                self.assertEqual(driver[-2:], ['true', 250])
+
+    def test_rate_argument_and_cavlc_slice_count_follow_the_command_and_stream(self):
+        self.assertEqual(cli.rate_argument(['-i', 'in', '-crf', 16, 'out']), 'crf:16')
+        self.assertEqual(cli.rate_argument(['-i', 'in', '-qp', '28', 'out']), '28')
+        self.assertEqual(cli.rate_argument(['-i', 'in', 'out']), 'crf:23')
+        cabac, cavlc = b'\x41\xf0', b'\x41\xd4'
+        stream = b''.join(b'\0\0\0\1' + n for n in (b'\x67\x4d', b'\x65\xf0', cabac, cavlc, cavlc + b'\0\0\3'))
+        self.assertEqual(cli.cavlc_slices(stream), 2)
+
+    def test_changed_encoder_output_anchors_every_native_case_to_the_same_head_driver(self):
+        tree = ast.parse((ROOT / 'scripts/native_h264_cli.py').read_text())
+        verify, = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'verify']
+        bound, = [node for node in verify.body if isinstance(node, ast.FunctionDef) and node.name == 'native']
+        anchored = [node for node in ast.walk(bound) if isinstance(node, ast.If)
+                    and ast.unparse(node.test) == 'encoder_changed']
+        self.assertEqual(len(anchored), 1)
+        self.assertIn('same_head_pictures(args.driver', ast.unparse(anchored[0]))
+
+    def test_encoder_identity_runs_both_drivers_on_the_same_sequence(self):
+        for base_stream, changed in ((b'stream', False), (b'other', True)):
+            with tempfile.TemporaryDirectory() as directory, self.subTest(changed=changed):
+                calls = []
+
+                def execute(argv):
+                    calls.append(argv)
+                    pathlib.Path(argv[6]).write_bytes(b'stream' if argv[0] == 'candidate' else base_stream)
+
+                with mock.patch.object(cli, 'run', side_effect=execute):
+                    self.assertEqual(cli.encoder_output_changed('candidate', 'base', pathlib.Path(directory) / 'identity'),
+                                     changed)
+                self.assertEqual([c[0] for c in calls], ['candidate', 'base'] * 2)
+                self.assertEqual([c[3] for c in calls], ['28', '28', 'crf:23', 'crf:23'])
+                self.assertEqual({str(c[5]) for c in calls}, {str(pathlib.Path(directory) / 'identity/source.yuv')})
+
     def test_actual_base_comparison_reports_the_case_when_a_binary_fails(self):
         with mock.patch.object(cli, 'run', side_effect=ValueError('no encoder program')):
             with self.assertRaisesRegex(ValueError, 'actual-base/gop/251: no encoder program'):
@@ -620,7 +775,7 @@ class NativeCli(unittest.TestCase):
 
     def test_explicit_sps_sample_aspect_rejects_zero_terms_with_a_label(self):
         def sps(width, height):
-            bits = (f'{0x42c033:024b}' + '110110100111101111111111'
+            bits = (f'{0x4d4033:024b}' + '110110100111101111111111'
                     + f'{width:016b}{height:016b}' + '0110101'
                     + f'{0x010101:024b}' + '1111' + f'{1:032b}{60:032b}' + '100001')
             bits += '0' * (-len(bits) % 8)
@@ -680,6 +835,9 @@ class NativeCli(unittest.TestCase):
         self.assertIn('cargo build --locked --release -p coreav-cli --features native-h264-encoder,native-h264\n'
                       '          cp target/release/coreav "$RUNNER_TEMP/native-base"', base_step)
         self.assertIn('--baseline-native "$RUNNER_TEMP/native-base"', job)
+        self.assertIn('cargo build --locked --release -p coreav-h264-encoder --features full --example p\n'
+                      '          cp target/release/examples/p "$RUNNER_TEMP/p-base"', base_step)
+        self.assertIn('--baseline-driver "$RUNNER_TEMP/p-base"', job)
         self.assertIn('--baseline-revision "$(git -C ../baseline rev-parse HEAD)"', job)
         for event in ('push:', 'pull_request:'):
             selected = workflow.split('  ' + event, 1)[1].split('  workflow_dispatch:', 1)[0]

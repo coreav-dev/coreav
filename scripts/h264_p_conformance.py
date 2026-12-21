@@ -10,6 +10,7 @@ import re
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import h264_cabac_syntax as cabac
 import h264_g1_conformance as g1
 
 
@@ -36,34 +37,8 @@ def bounded(value, low, high, name):
     return value
 
 
-def vlc_tables(path=ROOT / 'crates/coreav-h264-encoder/src/vlc.rs'):
-    text = path.read_text()
-    if len(text) > 32768:
-        raise ValueError('oversized specification table owner')
-    tables = {}
-    for name, rows, columns in (('TOKENS', 68, 5), ('ZEROS', 15, 16),
-                                 ('CHROMA_ZEROS', 3, 16), ('RUNS', 7, 16)):
-        matches = re.findall(r'\bconst ' + name + r':[^=]+?=\s*(\[.*?\]);', text, re.S)
-        if len(matches) != 1:
-            raise ValueError(f'missing or ambiguous literal table {name}')
-        literal = matches[0]
-        if not re.fullmatch(r'[\[\]\s,0-9]+', literal):
-            raise ValueError('nonliteral specification table')
-        row_text = re.findall(r'\[([^\[\]]*)\]', literal)
-        if len(row_text) != rows:
-            raise ValueError('wrong specification table rows')
-        result = []
-        for row in row_text:
-            if not re.fullmatch(r'\s*(?:[0-9]{1,4}\s*,\s*)*[0-9]{1,4}\s*,?\s*', row):
-                raise ValueError('malformed specification table row')
-            values = tuple(int(v) for v in re.findall(r'[0-9]+', row))
-            g1.require(len(values), columns, 'specification table columns')
-            for value in values:
-                if value and not (1 <= value % 32 <= 16 and value >> 5 < 1 << (value % 32)):
-                    raise ValueError('invalid packed specification codeword')
-            result.append(values)
-        tables[name] = tuple(result)
-    return tables
+def vlc_tables(path=cabac.TABLES):
+    return cabac.vlc_tables(cabac.spec_tables(path))
 
 
 class Bits(g1.Bits):
@@ -123,7 +98,7 @@ def residual_block(r, maximum, nc, tables):
         prefix = 0
         while r.u(1) == 0:
             prefix += 1
-            bounded(prefix, 0, 15, 'Constrained Baseline level_prefix')
+            bounded(prefix, 0, 15, 'Main profile level_prefix')
         size = 4 if prefix == 14 and suffix == 0 else prefix - 3 if prefix >= 15 else suffix
         code = (min(15, prefix) << suffix) + r.u(size)
         if prefix >= 15 and suffix == 0:
@@ -149,7 +124,7 @@ def residual_block(r, maximum, nc, tables):
 
 def parameter_sets(sps, pps, width, height):
     r = rbsp(sps)
-    g1.require((r.u(8), r.u(8), r.u(8)), (66, 0xc0, 51), 'profile constraints level')
+    g1.require((r.u(8), r.u(8), r.u(8)), (77, 0x40, 51), 'profile constraints level')
     g1.require([r.ue() for _ in range(4)], [0, 0, 2, 1], 'SPS fixed fields')
     g1.require(r.u(1), 0, 'frame number gaps')
     cw, ch = (r.ue() + 1) * 16, (r.ue() + 1) * 16
@@ -164,11 +139,37 @@ def parameter_sets(sps, pps, width, height):
     g1.require((r.u(1), r.u(32), r.u(32), r.u(1)), (1, 1, 60, 1), 'nominal timing')
     g1.require([r.u(1) for _ in range(4)], [0] * 4, 'HRD and restrictions')
     r.finish()
-    r = rbsp(pps)
-    g1.require([r.ue(), r.ue(), r.u(1), r.u(1), r.ue(), r.ue(), r.ue(), r.u(1), r.u(2)], [0] * 9, 'PPS coding tools')
-    g1.require([r.se() for _ in range(3)], [0] * 3, 'QP offsets')
-    g1.require([r.u(1) for _ in range(3)], [1, 1, 0], 'PPS flags')
-    r.finish()
+    g1.require(sorted(pps), [0, 1], 'CABAC and CAVLC picture parameter sets')
+    for pps_id, nal in pps.items():
+        r = rbsp(nal)
+        g1.require([r.ue(), r.ue(), r.u(1), r.u(1), r.ue(), r.ue(), r.ue(), r.u(1), r.u(2)],
+                   [pps_id, 0, int(pps_id == 0)] + [0] * 6, 'PPS coding tools')
+        g1.require([r.se() for _ in range(3)], [0] * 3, 'QP offsets')
+        g1.require([r.u(1) for _ in range(3)], [1, 1, 0], 'PPS flags')
+        r.finish()
+
+
+def access_units(nals, frames, interval):
+    """Each access unit as (SPS, {pic_parameter_set_id: PPS}, slice): an IDR
+    access unit carries both picture parameter sets, another the one its
+    slice uses."""
+    units, at = [], 0
+    for frame in range(frames):
+        idr = frame % interval == 0
+        count = 4 if idr else 3
+        group = nals[at:at + count]
+        at += count
+        g1.require([n[0] for n in group], [0x67] + [0x68] * (count - 2) + [0x65 if idr else 0x61],
+                   'NAL headers and GOP order')
+        sets = {}
+        for nal in group[1:-1]:
+            pps_id = rbsp(nal).ue()
+            if pps_id in sets:
+                raise ValueError('repeated picture parameter set in an access unit')
+            sets[pps_id] = nal
+        units.append((group[0], sets, group[-1]))
+    g1.require(at, len(nals), 'NAL count')
+    return units
 
 
 class Picture:
@@ -201,6 +202,8 @@ class Picture:
         self.counts.append(count)
         self.bits.append(bits)
         self.modes[mode] += 1
+        for s in subtypes:
+            self.modes[('sub_8x8', 'sub_8x4', 'sub_4x8', 'sub_4x4')[s]] += 1
         self.partitions.append({'mode': mode, 'subtypes': list(subtypes)})
 
     def skip(self, address):
@@ -232,8 +235,6 @@ class Picture:
                 subtypes = [bounded(r.ue(), 0, 3, 'sub_mb_type') for _ in range(4)]
                 count = sum(SUBCOUNTS[s] for s in subtypes)
                 mode = 'P_8x8'
-                for s in subtypes:
-                    self.modes[('sub_8x8', 'sub_8x4', 'sub_4x8', 'sub_4x4')[s]] += 1
             else:
                 count = (1, 2, 2)[t]
                 mode = ('P_L0_16x16', 'P_L0_16x8', 'P_L0_8x16')[t]
@@ -276,45 +277,69 @@ def inspect(data, width, height, qp, frames, deblocking=False, interval=20, *, p
     if len(data) > frames * 1000012:
         raise ValueError('sequence exceeds NAL byte envelope')
     nals = g1.units(data)
-    g1.require(len(nals), frames * 3, 'NAL count')
     if any(not n for n in nals):
         raise ValueError('empty NAL')
-    tables = vlc_tables()
-    pictures, previous = [], 0
-    for frame in range(frames):
-        sps, pps, slice_nal = nals[frame * 3:frame * 3 + 3]
+    tables = cabac.spec_tables()
+    vlc = cabac.vlc_tables(tables)
+    pictures, previous, parameters = [], 0, None
+    for frame, (sps, sets, slice_nal) in enumerate(access_units(nals, frames, interval)):
         idr = frame % interval == 0
-        g1.require([n[0] for n in (sps, pps, slice_nal)], [0x67, 0x68, 0x65 if idr else 0x61], 'NAL headers and GOP order')
-        bounded(len(sps) + len(pps) + len(slice_nal), 1, 1000000, 'access unit NAL bytes')
-        g1.require((sps, pps), tuple(nals[:2]), 'identical parameter bytes')
+        slice_nal, words = cabac.strip_zero_words(slice_nal)
+        bounded(len(sps) + sum(map(len, sets.values())) + len(slice_nal) + 3 * words, 1, 1000000,
+                'access unit NAL bytes')
         if frame == 0:
-            parameter_sets(sps, pps, width, height)
+            parameter_sets(sps, sets, width, height)
+            parameters = (sps, dict(sets))
+        g1.require(sps, parameters[0], 'identical sequence parameter bytes')
+        for pps_id, nal in sets.items():
+            g1.require(nal, parameters[1][pps_id], 'identical picture parameter bytes')
         r = rbsp(slice_nal)
-        g1.require([r.ue(), r.ue(), r.ue(), r.u(4)], [0, 7 if idr else 5, 0, (frame % interval) % 16], 'slice identity and frame_num')
+        g1.require([r.ue(), r.ue()], [0, 7 if idr else 5], 'slice identity')
+        pps_id = r.ue()
+        if pps_id not in sets:
+            raise ValueError('slice refers to a picture parameter set its access unit lacks')
+        entropy = 'CABAC' if pps_id == 0 else 'CAVLC'
+        if words and entropy == 'CAVLC':
+            raise ValueError('cabac_zero_word in a CAVLC slice')
+        g1.require(r.u(4), (frame % interval) % 16, 'frame_num')
         if idr:
             g1.require((r.ue(), r.u(1), r.u(1)), ((frame // interval) % 2, 0, 0), 'IDR identity and marking')
         else:
             g1.require((r.u(1), r.u(1), r.u(1)), (0, 0, 0), 'one reference, no list modification, sliding marking')
+            if entropy == 'CABAC':
+                g1.require(r.ue(), 0, 'cabac_init_idc')
         selected_qp = qp if picture_qps is None else picture_qps[frame]
         g1.require(r.se(), selected_qp - 26, 'fixed slice QP' if picture_qps is None else 'CRF slice QP')
         g1.require(r.ue(), 0 if deblocking else 1, 'deblocking control')
         if deblocking:
             g1.require((r.se(), r.se()), (0, 0), 'zero deblocking offsets')
-        picture = Picture(width, height, tables, previous)
-        address, total = 0, picture.mbw * picture.mbh
-        while address < total:
-            if not idr:
-                run = bounded(r.ue(), 0, total - address, 'mb_skip_run')
-                for _ in range(run):
-                    picture.skip(address)
-                    address += 1
-                if address == total:
-                    break
-            picture.macroblock(r, address, not idr)
-            address += 1
-        r.finish()
+        picture = Picture(width, height, vlc, previous)
+        total = picture.mbw * picture.mbh
+        if entropy == 'CABAC':
+            while r.at % 8:
+                g1.require(r.u(1), 1, 'cabac_alignment_one_bit')
+            data = bytes(r.data[r.at // 8:])
+            reader = cabac.Slice(data, tables, selected_qp, not idr, picture.mbw, picture.mbh)
+            reader.macroblocks(lambda count, mode, bits, subtypes: picture.admit(count, mode, bits, subtypes))
+            if not cabac.bin_bound(reader.engine.bins, len(slice_nal) + 3 * words, total):
+                raise ValueError('slice exceeds the bin bound of clause 7.4.2.10')
+            if words and cabac.bin_bound(reader.engine.bins, len(slice_nal) + 3 * (words - 1), total):
+                raise ValueError('cabac_zero_word beyond the bin bound')
+        else:
+            address = 0
+            while address < total:
+                if not idr:
+                    run = bounded(r.ue(), 0, total - address, 'mb_skip_run')
+                    for _ in range(run):
+                        picture.skip(address)
+                        address += 1
+                    if address == total:
+                        break
+                picture.macroblock(r, address, not idr)
+                address += 1
+            r.finish()
         previous = picture.previous
-        pictures.append({'frame': frame, 'idr': idr, 'frame_num': (frame % interval) % 16,
+        pictures.append({'frame': frame, 'idr': idr, 'frame_num': (frame % interval) % 16, 'entropy': entropy,
                          'mvcnt': picture.counts, 'macroblock_bits': picture.bits,
                          'partitions': picture.partitions,
                          'modes': dict(picture.modes)})
@@ -501,7 +526,7 @@ def decode_oracles(tools, jm, stream, recon, output, width, height, frames):
     g1.require(pixel_format, '+yuv420p', 'limited native format')
     for field, expected in (('color_space', 'bt709'), ('color_transfer', 'bt709'),
                             ('color_primaries', 'bt709'), ('chroma_location', 'left'),
-                            ('profile', 'Constrained Baseline'), ('level', 51), ('nb_read_frames', str(frames))):
+                            ('profile', 'Main'), ('level', 51), ('nb_read_frames', str(frames))):
         g1.require(info.get(field), expected, f'oracle {field}')
     oracle = output / 'ffmpeg.yuv'
     run([tools.ffmpeg, '-nostdin', '-hide_banner', '-loglevel', 'warning', '-xerror', '-err_detect', 'explode',
@@ -561,7 +586,7 @@ def verify_tools(driver, ffmpeg, jm, decoder):
         raise ValueError('JM executable hash differs from build receipt')
     return tools, {'executables': {name: {'sha256': g1.digest(path)} for name, path in paths},
             'ffmpeg_pin': g1.oracle_pin.load(), 'jm_pin': pin, 'jm_build': receipt,
-            'vlc_sha256': g1.digest(ROOT / 'crates/coreav-h264-encoder/src/vlc.rs')}
+            'tables_sha256': g1.digest(cabac.TABLES)}
 
 
 def main(argv=None):

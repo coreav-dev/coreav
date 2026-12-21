@@ -131,6 +131,7 @@ jobs:
             crates/coreav-isobmff/src/source.rs
             crates/coreav-h264/**
             crates/coreav-kernels-h264/**
+            crates/coreav-tables-h264/**
             crates/coreav-kernels-audio/**
             Cargo.toml
             **/Cargo.toml
@@ -145,6 +146,7 @@ jobs:
           paths: |
             crates/coreav-h264/**
             crates/coreav-kernels-h264/**
+            crates/coreav-tables-h264/**
             scripts/h264_conformance.py
             scripts/h264_ci.py
             scripts/tests/test_core_ci_tiers.py
@@ -677,7 +679,7 @@ jobs:
           RUSTUP_TOOLCHAIN: ${{ steps.msrv.outputs.version }}
       # The H.264 decoder builds for WebAssembly too (docs/design/h264.md), so
       # it stays free of threads and I/O.
-      - run: cargo check --locked -p coreav-h264 -p coreav-kernels-h264 --target wasm32-unknown-unknown
+      - run: cargo check --locked -p coreav-h264 -p coreav-kernels-h264 -p coreav-tables-h264 --target wasm32-unknown-unknown
         env:
           RUSTUP_TOOLCHAIN: ${{ steps.msrv.outputs.version }}
 
@@ -2299,8 +2301,8 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo clippy -p coreav-kernels-h264 -p coreav-h264 --all-targets -- -D warnings
-      - run: cargo test -p coreav-kernels-h264 -p coreav-h264 --release
+      - run: cargo clippy -p coreav-kernels-h264 -p coreav-tables-h264 -p coreav-h264 --all-targets -- -D warnings
+      - run: cargo test -p coreav-kernels-h264 -p coreav-tables-h264 -p coreav-h264 --release
       - name: Time each kernel
         run: |
           cargo run -p coreav-kernels-h264 --release --example bench | tee "$RUNNER_TEMP/bench.txt"

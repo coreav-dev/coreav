@@ -31,6 +31,7 @@ PATENTED = {
     'coreav-h264-encoder': 'H.264',
     'coreav-h264': 'H.264',
     'coreav-kernels-h264': 'H.264',
+    'coreav-tables-h264': 'H.264',
     'coreav-backend-h264': 'H.264',
     'coreav-backend-vp9': 'VP9',
     # The sources disagree on whether AAC-LC patents are still in force; the

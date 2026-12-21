@@ -107,7 +107,7 @@ struct Cli {
     /// refused (exit status 4).
     #[arg(long)]
     strict_safe: bool,
-    /// Prefer native Constrained Baseline H.264 for eligible ffmpeg commands;
+    /// Prefer native Main-profile H.264 for eligible ffmpeg commands;
     /// other commands keep the external encoder. Requires a decoder backend.
     #[cfg(feature = "native-h264-encoder")]
     #[arg(long)]

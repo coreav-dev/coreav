@@ -3,6 +3,8 @@
 import argparse
 from fractions import Fraction
 import hashlib
+import itertools
+import random
 import json
 import os
 from pathlib import Path
@@ -32,7 +34,10 @@ def same(actual, expected, label):
         raise ValueError(f'{label} differs')
 
 
-def native_pair(candidate, baseline, command, *, env, group, label, groups):
+def native_pair(candidate, baseline, command, *, env, group, label, groups, facts=None):
+    """Runs one native command with the candidate and the base binary and
+    compares the MP4 files: whole bytes, or, when the encoder's own output
+    changed, `facts` of each file that exclude the coded H.264 samples."""
     output = Path(command[-1])
     previous = output.with_name(output.stem + '.baseline' + output.suffix)
     for executable, destination in ((candidate, output), (baseline, previous)):
@@ -40,8 +45,198 @@ def native_pair(candidate, baseline, command, *, env, group, label, groups):
             run([executable, '--native-h264-encoder', 'ffmpeg', *command[:-1], destination], env=env)
         except ValueError as error:
             raise ValueError(f'actual-base/{group}/{label}: {error}') from error
-    same(output.read_bytes(), previous.read_bytes(), f'actual-base/{group}/{label}/whole MP4 bytes')
+    if facts is None:
+        same(output.read_bytes(), previous.read_bytes(), f'actual-base/{group}/{label}/whole MP4 bytes')
+    else:
+        same(facts(output), facts(previous), f'actual-base/{group}/{label}/MP4 container facts')
     groups.setdefault(group, []).append(label)
+
+
+CODED_SAMPLE_FIELDS = {'format': {'filename', 'size', 'bit_rate'},
+                       'video_stream': {'profile', 'bit_rate', 'extradata_size', 'extradata_hash', 'mime_codec_string'},
+                       'video_packet': {'size', 'pos', 'data_hash'},
+                       'packet': {'pos'}}
+
+
+def container_facts(ffprobe, path):
+    """What ffprobe reports of an MP4 file without what depends on the coded
+    H.264 samples: their sizes, positions and hashes, the stream's profile,
+    codec string, bit rate and configuration, and the file's name, size and
+    bit rate. Every other packet keeps its data hash."""
+    info = json.loads(run([ffprobe, '-v', 'error', '-show_format', '-show_streams', '-show_packets',
+                           '-show_data_hash', 'sha256', '-of', 'json', path]).stdout)
+    video = {stream['index'] for stream in info['streams'] if stream.get('codec_name') == 'h264'}
+
+    def drop(item, kind):
+        return {key: value for key, value in item.items() if key not in CODED_SAMPLE_FIELDS[kind]}
+
+    return dict(format=drop(info['format'], 'format'),
+                streams=[drop(stream, 'video_stream') if stream['index'] in video else stream
+                         for stream in info['streams']],
+                packets=[drop(packet, 'video_packet' if packet['stream_index'] in video else 'packet')
+                         for packet in info['packets']])
+
+
+MP4_CONTAINERS = {b'moov', b'trak', b'mdia', b'minf', b'stbl', b'dinf', b'edts', b'udta', b'mvex'}
+VISUAL_SAMPLE_ENTRY = 78
+
+
+def avc_configuration(record):
+    """The fields of an AVCDecoderConfigurationRecord (ISO/IEC 14496-15
+    5.3.3.1) that do not depend on the coded samples, after checking the
+    rest against its own parameter sets: configurationVersion 1, the
+    reserved bits, profile, compatibility and level equal to bytes 1 to 3 of
+    every SPS, NAL-unit types 7 and 8, and nothing after the PPS list for
+    the profiles that carry no extension."""
+    def fail(reason):
+        raise ValueError(f'avcC: {reason}')
+
+    if len(record) < 7 or record[0] != 1:
+        fail('configurationVersion is not 1')
+    if record[4] & 0xFC != 0xFC or record[5] & 0xE0 != 0xE0:
+        fail('reserved bits are not set')
+    at, sets = 6, []
+    for kind, count in ((7, record[5] & 31), (8, None)):
+        if count is None:
+            if at >= len(record):
+                fail('missing PPS count')
+            count, at = record[at], at + 1
+        for _ in range(count):
+            if at + 2 > len(record):
+                fail('truncated parameter set length')
+            size = struct.unpack_from('>H', record, at)[0]
+            nal = record[at + 2:at + 2 + size]
+            if len(nal) != size or not nal or nal[0] & 31 != kind:
+                fail('malformed parameter set')
+            if kind == 7 and (len(nal) < 4 or bytes(nal[1:4]) != bytes(record[1:4])):
+                fail('profile, compatibility or level differs from its SPS')
+            sets.append(nal)
+            at += 2 + size
+    if not any(n[0] & 31 == 7 for n in sets) or not any(n[0] & 31 == 8 for n in sets):
+        fail('missing SPS or PPS')
+    if record[1] in (66, 77, 88) and at != len(record):
+        fail('bytes after the PPS list')
+    return bytes(record[0:1] + record[4:5] + bytes([record[5] & 0xE0])) + bytes(record[at:])
+
+
+def mp4_structure(data):
+    """Every box of an MP4 file as (type, bytes or children), without what
+    the coded H.264 samples decide: the bytes of `mdat`, the video track's
+    sample sizes and `btrt`, every chunk offset, and the parameter sets and
+    profile fields of `avcC`, which are checked against its own SPS instead.
+    Box order, every other byte, and the sample and chunk counts stay."""
+
+    def tree(start, end, video):
+        nodes = []
+        for kind, at, stop in track_boxes.boxes(data, start, end):
+            if kind == b'trak':
+                handler = track_boxes.child(data, track_boxes.child(data, (at, stop), b'mdia'), b'hdlr')
+                nodes.append((kind, tree(at, stop, handler is not None and data[handler[0] + 8:handler[0] + 12] == b'vide')))
+            elif kind in MP4_CONTAINERS:
+                nodes.append((kind, tree(at, stop, video)))
+            elif kind == b'stsd':
+                nodes.append((kind, bytes(data[at:at + 8]), tree(at + 8, stop, video)))
+            elif kind == b'avc1' and video:
+                nodes.append((kind, bytes(data[at:at + VISUAL_SAMPLE_ENTRY]),
+                              tree(at + VISUAL_SAMPLE_ENTRY, stop, video)))
+            elif video and kind == b'avcC':
+                nodes.append((kind, avc_configuration(data[at:stop])))
+            elif kind == b'mdat' or (video and kind == b'btrt'):
+                nodes.append((kind, None))
+            elif kind in (b'stco', b'co64'):
+                nodes.append((kind, bytes(data[at:at + 8])))
+            elif video and kind == b'stsz':
+                nodes.append((kind, bytes(data[at:at + 4] + data[at + 8:at + 12])))
+            else:
+                nodes.append((kind, bytes(data[at:stop])))
+        return nodes
+
+    return tree(0, len(data), False)
+
+
+def native_facts(ffprobe, path):
+    """The MP4 structure and what ffprobe reports of a native file, both
+    without what the coded H.264 samples decide."""
+    return dict(structure=mp4_structure(Path(path).read_bytes()), probe=container_facts(ffprobe, path))
+
+
+def rate_argument(command):
+    """The driver's rate argument for a native command: its -qp, its -crf,
+    or the native default CRF 23."""
+    command = [str(part) for part in command]
+    for option, prefix in (('-qp', ''), ('-crf', 'crf:')):
+        if option in command:
+            return prefix + command[command.index(option) + 1]
+    return 'crf:23'
+
+
+def coded_pictures(units):
+    """The picture parameter sets and slices of a stream: everything the
+    pictures decode from except the SPS, whose VUI the driver does not set."""
+    return [n for n in units if n[0] & 31 in (1, 5, 8)]
+
+
+def cavlc_slices(stream):
+    """The slices of an Annex B stream that refer to the CAVLC picture
+    parameter set, 1."""
+    count = 0
+    for unit in annexb_units(stream):
+        if unit[0] & 31 in (1, 5):
+            r = syntax.rbsp(syntax.cabac.strip_zero_words(unit)[0])
+            r.ue(), r.ue()
+            count += r.ue() == 1
+    return count
+
+
+def same_head_pictures(driver, ffmpeg, ffprobe, command, output, cache):
+    """The coded pictures of a native MP4 against the same head's encoder
+    driver on the decoded source, at the command's rate, with deblocking and
+    the native IDR interval of 250. Returns the driver's reconstruction."""
+    command = [str(part) for part in command]
+    source = Path(command[command.index('-i') + 1])
+    stream, = json.loads(run([ffprobe, '-v', 'error', '-select_streams', 'v:0', '-show_entries',
+                              'stream=width,height', '-count_packets', '-show_entries', 'stream=nb_read_packets',
+                              '-of', 'json', output]).stdout)['streams']
+    width, height, frames = stream['width'], stream['height'], int(stream['nb_read_packets'])
+    key = (source, rate_argument(command), width, height, frames)
+    if key not in cache:
+        prefix = output.with_name(f'{output.name}.same-head')
+        raw = prefix.with_suffix('.source.yuv')
+        run([ffmpeg, '-v', 'error', '-y', '-i', source, '-map', '0:v:0', '-an', '-fps_mode', 'passthrough',
+             '-frames:v', frames, '-pix_fmt', 'yuv420p', '-f', 'rawvideo', raw])
+        same(raw.stat().st_size, frames * width * height * 3 // 2, f'{output.name}: decoded source pictures')
+        reference, reconstruction = prefix.with_suffix('.h264'), prefix.with_suffix('.recon.yuv')
+        run([driver, width, height, key[1], frames, raw, reference, reconstruction,
+             prefix.with_suffix('.own.yuv'), 'true', 250])
+        cache[key] = (coded_pictures(annexb_units(reference.read_bytes())), reconstruction)
+    elementary = output.with_name(f'{output.name}.stored.h264')
+    run([ffmpeg, '-v', 'error', '-y', '-i', output, '-map', '0:v:0', '-c:v', 'copy', '-an',
+         '-bsf:v', 'h264_mp4toannexb', '-f', 'h264', elementary])
+    pictures, reconstruction = cache[key]
+    stored = coded_pictures(annexb_units(elementary.read_bytes()))
+    same([n for n in stored if n[0] & 31 != 8], [n for n in pictures if n[0] & 31 != 8],
+         f'{output.name}: same-head coded slices')
+    same(sorted(set(n for n in stored if n[0] & 31 == 8)), sorted(set(n for n in pictures if n[0] & 31 == 8)),
+         f'{output.name}: same-head picture parameter sets')
+    return reconstruction
+
+
+def encoder_output_changed(candidate, baseline, root):
+    """Whether the candidate's encoder driver codes a fixed sequence
+    differently from the base's, at a fixed QP and a CRF."""
+    root.mkdir()
+    raw = root / 'source.yuv'
+    raw.write_bytes(crf.pictures(18, 34, 4))
+    changed = False
+    for quality in ('28', 'crf:23'):
+        streams = []
+        for name, driver in (('candidate', candidate), ('base', baseline)):
+            prefix = root / f'{name}-{quality.replace(":", "-")}'
+            run([driver, 18, 34, quality, 4, raw, prefix.with_suffix('.h264'), prefix.with_suffix('.recon.yuv'),
+                 prefix.with_suffix('.own.yuv'), 'true', 250])
+            streams.append(prefix.with_suffix('.h264').read_bytes())
+        changed |= streams[0] != streams[1]
+    return changed
 
 
 def byte_groups(groups):
@@ -225,7 +420,7 @@ def terminal_duration(data, ticks):
 
 def sps_metadata(nal):
     r = syntax.rbsp(nal)
-    same(r.u(24), 0x42c033, 'native SPS profile constraints and level')
+    same(r.u(24), 0x4d4033, 'native SPS profile constraints and level')
     same([r.ue() for _ in range(4)], [0, 0, 2, 1], 'native SPS fixed fields')
     same(r.u(1), 0, 'frame number gaps')
     r.ue()
@@ -408,19 +603,24 @@ def verify(args):
                    'COREAV_FALLBACK': '/nonexistent/native-cli-fallback',
                    'PATH': '/nonexistent/native-cli-path'}
     baseline_groups = {}
+    encoder_changed = encoder_output_changed(args.driver, args.baseline_driver, root / 'encoder-identity')
+    facts = (lambda path: native_facts(tools.ffprobe, path)) if encoder_changed else None
+    anchors = {}
 
     def native(command, group, label):
         native_pair(args.candidate, args.baseline_native, command, env=native_only,
-                    group=group, label=label, groups=baseline_groups)
+                    group=group, label=label, groups=baseline_groups, facts=facts)
+        if encoder_changed:
+            same_head_pictures(args.driver, tools.ffmpeg, tools.ffprobe, command, Path(command[-1]), anchors)
 
-    def source(name, width=18, height=34, rate='30', extra=(), frames=4, raw=None):
+    def source(name, width=18, height=34, rate='30', extra=(), frames=4, raw=None, qp=18):
         path = root / f'{name}.mp4'
         if raw is None:
             raw = root / f'{name}.yuv'
             raw.write_bytes(crf.pictures(width, height, frames))
         run([tools.ffmpeg, '-v', 'error', '-f', 'rawvideo', '-pix_fmt', 'yuv420p',
              '-s', f'{width}x{height}', '-r', rate, '-i', raw, '-frames:v', frames,
-             '-an', '-c:v', 'libx264', '-preset', 'ultrafast', '-qp', 18, '-bf', 0,
+             '-an', '-c:v', 'libx264', '-preset', 'ultrafast', '-qp', qp, '-bf', 0,
              '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709',
              '-x264-params', 'colorprim=bt709:transfer=bt709:colormatrix=bt709',
              *extra, path])
@@ -459,7 +659,7 @@ def verify(args):
                                    '-show_packets', '-of', 'json', output]).stdout)
             stream, = info['streams']
             same((stream['profile'], stream['width'], stream['height'], stream['pix_fmt']),
-                 ('Constrained Baseline', 18, 34, 'yuv420p'), 'native output properties')
+                 ('Main', 18, 34, 'yuv420p'), 'native output properties')
             same(stream['r_frame_rate'], '30/1', 'native output rate')
             same(len(info['packets']), 4, 'stored picture count')
             times = [Fraction(p['pts']) * Fraction(stream['time_base']) for p in info['packets']]
@@ -477,12 +677,55 @@ def verify(args):
             run([tools.ffmpeg, '-v', 'error', '-i', output, '-c:v', 'copy', '-an',
                  '-bsf:v', 'h264_mp4toannexb', '-f', 'h264', elementary])
             units = annexb_units(elementary.read_bytes())
-            parameters = [n for n in units if n[0] & 31 in (7, 8)][:2]
+            sps = next(n for n in units if n[0] & 31 == 7)
+            pps = {}
+            for n in units:
+                if n[0] & 31 == 8:
+                    same(pps.setdefault(syntax.rbsp(n).ue(), n), n, 'one picture parameter set per id')
             pictures = [n for n in units if n[0] & 31 in (1, 5)]
-            repeated = b''.join(b'\0\0\0\1' + n for picture in pictures for n in [*parameters, picture])
+
+            def unit(picture):
+                r = syntax.rbsp(syntax.cabac.strip_zero_words(picture)[0])
+                r.ue(), r.ue()
+                return [sps, *([pps[k] for k in sorted(pps)] if picture[0] & 31 == 5 else [pps[r.ue()]]), picture]
+
+            repeated = b''.join(b'\0\0\0\1' + n for picture in pictures for n in unit(picture))
             qps = crf.expected_qps(raw.read_bytes(), 18, 34, 4, quality, 250) if mode == 'crf' else None
             syntax.inspect(repeated, 18, 34, quality, 4, True, 120, picture_qps=qps)
             rows.append(dict(mode=mode, quality=quality, container=container, frames=4))
+
+    noise = root / 'cavlc-fallback.yuv'
+    generator = random.Random(15)
+    noise.write_bytes(bytes(generator.randrange(256) for _ in range(48 * 32 * 3 // 2 * 6)))
+    noise_source = source('cavlc-fallback', 48, 32, frames=6, raw=noise, qp=1)
+    decoded_noise = root / 'cavlc-fallback-decoded.yuv'
+    run([tools.ffmpeg, '-v', 'error', '-i', noise_source, '-map', '0:v:0', '-an', '-pix_fmt', 'yuv420p',
+         '-f', 'rawvideo', decoded_noise])
+    fallback_crf = fallback_slices = None
+    for quality in range(10, 31):
+        prefix = root / f'cavlc-fallback-scan-{quality}'
+        scan = run([args.driver, 48, 32, f'crf:{quality}', 6, decoded_noise, prefix.with_suffix('.h264'),
+                    prefix.with_suffix('.recon.yuv'), prefix.with_suffix('.own.yuv'), 'true', 250], success=False)
+        if scan.returncode == 0:
+            fallback_slices = cavlc_slices(prefix.with_suffix('.h264').read_bytes())
+            if fallback_slices:
+                fallback_crf = quality
+                break
+    if fallback_crf is None:
+        raise ValueError('no CRF from 10 to 30 codes the noise source with a CAVLC fallback picture')
+    for container in ('mp4', 'mkv'):
+        output = root / f'cavlc-fallback-native.{container}'
+        command = ['-i', noise_source, '-an', '-c:v', 'libx264', '-crf', fallback_crf, output]
+        if container == 'mp4':
+            native(command, 'cavlc-fallback', f'crf-{fallback_crf}')
+        else:
+            run([args.candidate, '--native-h264-encoder', 'ffmpeg', *command], env=native_only)
+        expected = same_head_pictures(args.driver, tools.ffmpeg, tools.ffprobe, command, output, anchors)
+        decoded = output.with_name(f'{output.name}.decoded.yuv')
+        run([tools.ffmpeg, '-v', 'error', '-xerror', '-i', output, '-an', '-f', 'rawvideo', decoded])
+        same(decoded.read_bytes(), expected.read_bytes(), f'{output.name}: pinned decoder reconstruction')
+        same(cavlc_slices(output.with_name(f'{output.name}.stored.h264').read_bytes()), fallback_slices,
+             f'{output.name}: stored CAVLC fallback slices')
 
     metadata_rows = []
     for index, (rate, sar, frames) in enumerate([
@@ -534,7 +777,8 @@ def verify(args):
                      (rate, None if sar == 1 else sar), 'independent SPS metadata')
                 reference_units = annexb_units(reference.read_bytes())
                 same([n for n in units if n[0] & 31 in (7, 8)],
-                     [n for n in reference_units if n[0] & 31 in (7, 8)][:2], 'fresh same-head parameter sets')
+                     list(itertools.takewhile(lambda n: n[0] & 31 in (7, 8), reference_units)),
+                     'fresh same-head parameter sets')
                 same([n for n in units if n[0] & 31 in (1, 5)],
                      [n for n in reference_units if n[0] & 31 in (1, 5)], 'fresh same-head coded pictures')
                 for executable, name in ((tools.ffmpeg, 'oracle'), (args.candidate, 'coreav')):
@@ -728,7 +972,11 @@ def verify(args):
                    fallback_cases=fallback_cases, default_bytes_unchanged=True,
                    fallback_results=fallback_results,
                    baseline_revision=args.baseline_revision,
-                   actual_base_mp4_whole_bytes=byte_groups(baseline_groups),
+                   encoder_output_changed=encoder_changed,
+                   same_head_picture_references=len(anchors),
+                   cavlc_fallback=dict(crf=fallback_crf, slices=fallback_slices),
+                   **{'actual_base_mp4_container_facts' if encoder_changed else 'actual_base_mp4_whole_bytes':
+                      byte_groups(baseline_groups)},
                    actual_base_default_unselected_external_whole_bytes=byte_groups(unchanged_groups),
                    actual_base_fallback_whole_bytes=dict(count=len(fallback_cases) * 2, cases=fallback_cases),
                    matroska_fallback_oracle_output_flags=['-fflags', '+bitexact'],
@@ -739,20 +987,23 @@ def verify(args):
                    native_matroska=matroska_rows,
                    ordinary_matroska_opus_edit=ordinary_opus_edit)
     (root / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
-    print(f'native CLI: {sum(map(len, baseline_groups.values()))} actual-base MP4 byte cases, '
+    print(f'native CLI: {sum(map(len, baseline_groups.values()))} actual-base MP4 '
+          f'{"container-fact" if encoder_changed else "byte"} cases, '
           f'{sum(map(len, unchanged_groups.values()))} default/unselected/external byte cases, '
           f'{len(matroska_rows)} native Matroska cases; named groups in summary.json')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ('candidate', 'default-candidate', 'baseline-default', 'baseline-external', 'baseline-native', 'driver', 'ffmpeg', 'output'):
+    for name in ('candidate', 'default-candidate', 'baseline-default', 'baseline-external', 'baseline-native', 'driver',
+                 'baseline-driver', 'ffmpeg', 'output'):
         parser.add_argument('--' + name, type=Path, required=True)
     parser.add_argument('--baseline-revision', required=True)
     args = parser.parse_args()
     if not re.fullmatch('[0-9a-f]{40}', args.baseline_revision):
         parser.error('--baseline-revision must be the full SHA of the checkout used to build the baseline binaries')
-    for name in ('candidate', 'default_candidate', 'baseline_default', 'baseline_external', 'baseline_native', 'driver', 'ffmpeg'):
+    for name in ('candidate', 'default_candidate', 'baseline_default', 'baseline_external', 'baseline_native', 'driver',
+                 'baseline_driver', 'ffmpeg'):
         setattr(args, name, getattr(args, name).resolve())
     verify(args)
 

@@ -11,6 +11,7 @@ publish = false
 
 [dependencies]
 coreav-kernels-h264 = { path = "../coreav-kernels-h264" }
+coreav-tables-h264 = { path = "../coreav-tables-h264" }
 
 [dev-dependencies]
 # The conformance manifest (tests/data/conformance-streams.json); tests only.

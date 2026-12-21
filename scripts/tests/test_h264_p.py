@@ -39,9 +39,9 @@ def nal(header, bits):
     return b'\0\0\0\1' + bytes([header]) + escaped
 
 
-def parameters(width=16, height=16, **changes):
-    fields = dict(profile=66, constraints=0xc0, level=51, framebits=0, poc=2,
-                  refs=1, full=0, colour=1, cabac=0, constrained=1,
+def parameters(width=16, height=16, idr=True, **changes):
+    fields = dict(profile=77, constraints=0x40, level=51, framebits=0, poc=2,
+                  refs=1, full=0, colour=1, cabac=(1, 0), constrained=1,
                   crop_right=((width + 15) // 16 * 16 - width) // 2,
                   crop_bottom=((height + 15) // 16 * 16 - height) // 2)
     fields.update(changes)
@@ -52,9 +52,11 @@ def parameters(width=16, height=16, **changes):
     sps += '1' + ue(0) + ue(f['crop_right']) + ue(0) + ue(f['crop_bottom'])
     sps += '1001' + u(5, 3) + u(f['full'], 1) + '1' + u(f['colour'], 8) * 3
     sps += '1' + ue(0) * 2 + '1' + u(1, 32) + u(60, 32) + '10000'
-    pps = ue(0) * 2 + u(f['cabac'], 1) + '0' + ue(0) * 3 + '000' + se(0) * 3
-    pps += '1' + u(f['constrained'], 1) + '0'
-    return nal(0x67, sps) + nal(0x68, pps)
+    sets = b''
+    for pps_id in ((0, 1) if idr else (1,)):
+        pps = ue(pps_id) + ue(0) + u(f['cabac'][pps_id], 1) + '0' + ue(0) * 3 + '000' + se(0) * 3
+        sets += nal(0x68, pps + '1' + u(f['constrained'], 1) + '0')
+    return nal(0x67, sps) + sets
 
 
 def intra(inter=False, i4=False):
@@ -87,11 +89,11 @@ def payload(items):
 
 def slice_nal(frame, body, interval=20, qp=28, enabled=False, **changes):
     idr = frame % interval == 0
-    f = dict(slice_type=7 if idr else 5, number=frame % interval % 16,
+    f = dict(slice_type=7 if idr else 5, pps=1, number=frame % interval % 16,
              id=frame // interval % 2, marking=0, override=0, modification=0,
              delta=qp - 26, idc=0 if enabled else 1, alpha=0, beta=0)
     f.update(changes)
-    bits = ue(0) + ue(f['slice_type']) + ue(0) + u(f['number'], 4)
+    bits = ue(0) + ue(f['slice_type']) + ue(f['pps']) + u(f['number'], 4)
     bits += ue(f['id']) + '00' if idr else u(f['override'], 1) + u(f['modification'], 1) + u(f['marking'], 1)
     bits += se(f['delta']) + ue(f['idc'])
     if f['idc'] != 1:
@@ -100,11 +102,11 @@ def slice_nal(frame, body, interval=20, qp=28, enabled=False, **changes):
 
 
 def stream(pictures, width=16, height=16, interval=20, qp=28, enabled=False):
-    params = parameters(width, height)
     result = bytearray()
     for frame, items in enumerate(pictures):
-        body = ''.join(items) if frame % interval == 0 else payload(items)
-        result.extend(params + slice_nal(frame, body, interval, qp, enabled))
+        idr = frame % interval == 0
+        body = ''.join(items) if idr else payload(items)
+        result.extend(parameters(width, height, idr) + slice_nal(frame, body, interval, qp, enabled))
     return bytes(result)
 
 
@@ -181,7 +183,7 @@ class Syntax(unittest.TestCase):
         self.assertEqual(self.inspect([[intra()] * 4, [None] * 4], width=32, height=32)[1]['modes'], {'P_Skip': 4})
         for bad in (ue(5), ue(0), ue(3)):
             data = parameters(32, 32) + slice_nal(0, intra() * 4)
-            data += parameters(32, 32) + slice_nal(1, bad)
+            data += parameters(32, 32, False) + slice_nal(1, bad)
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 p.inspect(data, 32, 32, 28, 2)
 
@@ -215,20 +217,27 @@ class Syntax(unittest.TestCase):
 
     def test_wrong_headers_parameter_bytes_and_trailing_payload(self):
         base = parameters() + slice_nal(0, intra())
-        for change in (dict(delta=1), dict(number=1), dict(slice_type=2), dict(id=1), dict(idc=2)):
+        for change in (dict(delta=1), dict(number=1), dict(slice_type=2), dict(id=1), dict(idc=2), dict(pps=2)):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 p.inspect(parameters() + slice_nal(0, intra(), **change), 16, 16, 28, 1)
         for change in (dict(marking=1), dict(override=1), dict(modification=1), dict(number=0)):
             with self.subTest(change=change), self.assertRaises(ValueError):
-                p.inspect(base + parameters() + slice_nal(1, payload([inter()]), **change), 16, 16, 28, 2)
-        for change in (dict(profile=77), dict(constraints=0x80), dict(level=50), dict(framebits=1),
-                       dict(poc=0), dict(refs=2), dict(full=1), dict(colour=6), dict(cabac=1),
+                p.inspect(base + parameters(idr=False) + slice_nal(1, payload([inter()]), **change), 16, 16, 28, 2)
+        for change in (dict(profile=66), dict(constraints=0xc0), dict(level=50), dict(framebits=1),
+                       dict(poc=0), dict(refs=2), dict(full=1), dict(colour=6), dict(cabac=(0, 0)),
+                       dict(cabac=(1, 1)),
                        dict(constrained=0), dict(crop_right=1)):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 p.inspect(parameters(**change) + slice_nal(0, intra()), 16, 16, 28, 1)
-        changed = base + parameters(full=1) + slice_nal(1, payload([inter()]))
-        with self.assertRaisesRegex(ValueError, 'identical parameter bytes'):
+        changed = base + parameters(idr=False, full=1) + slice_nal(1, payload([inter()]))
+        with self.assertRaisesRegex(ValueError, 'identical sequence parameter bytes'):
             p.inspect(changed, 16, 16, 28, 2)
+        changed = base + parameters(idr=False, constrained=0) + slice_nal(1, payload([inter()]))
+        with self.assertRaisesRegex(ValueError, 'identical picture parameter bytes'):
+            p.inspect(changed, 16, 16, 28, 2)
+        lacking = base + parameters(idr=False) + slice_nal(1, payload([inter()]), pps=0)
+        with self.assertRaisesRegex(ValueError, 'lacks'):
+            p.inspect(lacking, 16, 16, 28, 2)
         for bad in (base[:-1], base + b'\0', base + b'\0\0\0\1', base * 2,
                     parameters() + slice_nal(0, intra() + '0')):
             with self.subTest(bad=bad[-8:]), self.assertRaises(ValueError):
@@ -240,12 +249,15 @@ class Syntax(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 p.inspect(parameters() + slice_nal(0, intra(), enabled=True, **change), 16, 16, 28, 1, True)
         nals = p.g1.units(base)
-        for indices in ((1, 0, 2), (0, 2, 1)):
+        for indices in ((1, 0, 2, 3), (0, 1, 3, 2), (0, 1, 3)):
             data = b''.join(b'\0\0\0\1' + nals[i] for i in indices)
             with self.assertRaisesRegex(ValueError, 'NAL headers'):
                 p.inspect(data, 16, 16, 28, 1)
+        data = b''.join(b'\0\0\0\1' + nals[i] for i in (0, 1, 1, 3))
+        with self.assertRaisesRegex(ValueError, 'repeated picture parameter set'):
+            p.inspect(data, 16, 16, 28, 1)
         for header in (0x01, 0x41, 0x66, 0xe5):
-            data = parameters() + b'\0\0\0\1' + bytes([header]) + nals[2][1:]
+            data = parameters() + b'\0\0\0\1' + bytes([header]) + nals[3][1:]
             with self.subTest(header=header), self.assertRaisesRegex(ValueError, 'NAL headers'):
                 p.inspect(data, 16, 16, 28, 1)
         for raw in (b'\x61\0\0\x03\x04\x80', b'\x61\0\0\x03', b'\x61\0\0\x01\x80'):
@@ -262,10 +274,14 @@ class Residuals(unittest.TestCase):
         self.assertEqual(self.tables['CHROMA_ZEROS'][0][:4], (33, 34, 35, 3))
         with tempfile.TemporaryDirectory() as temp:
             path = pathlib.Path(temp) / 'bad.rs'
-            source = (p.ROOT / 'crates/coreav-h264-encoder/src/vlc.rs').read_text()
-            for text in (source.replace('[33, 98,', '[danger(), 98,', 1),
-                         source.replace('[33, 98,', '[33,', 1), source + source,
-                         source.replace('[33, 98,', '[32, 98,', 1), 'x' * 32769):
+            source = p.cabac.TABLES.read_text()
+            first = '&[(1, 0b1, 0, 0), (6, 0b000101, 0, 1), '
+            for text in (source.replace(first, '&[danger(), (6, 0b000101, 0, 1), ', 1),
+                         source.replace(first, '&[(6, 0b000101, 0, 1), ', 1), source + source,
+                         source.replace(first, '&[(1, 0b01, 0, 0), (6, 0b000101, 0, 1), ', 1),
+                         source.replace(first, '&[(1, 0b0, 0, 0), (6, 0b000101, 0, 1), ', 1),
+                         source.replace(first, '&[(1, 0b1, 0, 1), (6, 0b000101, 0, 1), ', 1),
+                         source.replace('(1, 0b0, 1)],', '(1, 0b0, 1)], &[],', 1), 'x' * (1 << 20 | 1)):
                 path.write_text(text)
                 with self.assertRaises(ValueError):
                     p.vlc_tables(path)
@@ -432,7 +448,7 @@ class Compare(unittest.TestCase):
                     elif executable == 'ffprobe':
                         info = dict(width=16, height=16, pix_fmt='yuv420p', color_range='tv',
                                     color_space='bt709', color_transfer='bt709', color_primaries='bt709',
-                                    chroma_location='left', profile='Constrained Baseline', level=51, nb_read_frames='2')
+                                    chroma_location='left', profile='Main', level=51, nb_read_frames='2')
                         for trigger, key, value in (('format', 'pix_fmt', 'rgb24'), ('range', 'color_range', 'pc'),
                                                     ('width', 'width', 18), ('metadata', 'color_space', 'bt470bg'),
                                                     ('count', 'nb_read_frames', '1')):
@@ -615,7 +631,7 @@ class Forced(unittest.TestCase):
                     elif executable == 'ffprobe':
                         stdout = json.dumps({'streams': [dict(width=16, height=16, pix_fmt='yuv420p', color_range='tv',
                             color_space='bt709', color_transfer='bt709', color_primaries='bt709', chroma_location='left',
-                            profile='Constrained Baseline', level=51, nb_read_frames='2')]}).encode()
+                            profile='Main', level=51, nb_read_frames='2')]}).encode()
                     elif executable == 'ffmpeg':
                         self.assertEqual(command[command.index('-pix_fmt') + 1], '+yuv420p')
                         pathlib.Path(command[-1]).write_bytes(samples)
