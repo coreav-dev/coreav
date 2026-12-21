@@ -52,7 +52,7 @@ def synthetic(native_rate=1.1, native_time=2.0):
 class X264Commands(unittest.TestCase):
     def test_matched_anchor_pins_the_native_coding_constraints(self):
         options = reference.x264_options('matched', 28, '1')
-        for flag in [['--tune', 'psnr'], ['--profile', 'baseline'], ['--qp', '28'], ['--keyint', '32'], ['--bframes', '0'],
+        for flag in [['--tune', 'psnr'], ['--profile', 'main'], ['--qp', '28'], ['--keyint', '32'], ['--bframes', '0'],
                      ['--ref', '1'], ['--weightp', '0'], ['--ipratio', '1'], ['--pbratio', '1'], ['--threads', '1']]:
             index = options.index(flag[0])
             self.assertEqual(options[index:index + 2], flag)

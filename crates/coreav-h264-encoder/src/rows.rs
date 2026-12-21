@@ -161,11 +161,35 @@ pub(super) fn decide(
                 neighbours.tiles(plane, mx, my, c + 1, base, source)?;
             }
             let context = neighbours.context(!slice.idr);
+            let Workspace {
+                slots,
+                motions,
+                prediction,
+                scratch,
+                contexts,
+                initial,
+            } = workspace;
+            if mx == 0 {
+                *contexts = None;
+            }
+            let row_contexts = match contexts {
+                Some(contexts) => contexts,
+                None => {
+                    let key = (slice.qp, usize::from(!slice.idr));
+                    let start = match initial {
+                        Some((cached, start)) if *cached == key => start,
+                        _ => &initial.insert((key, cabac::Contexts::new(key.0, key.1)?)).1,
+                    };
+                    contexts.insert(start.clone())
+                }
+            };
             let decision = Decision {
                 source: &source,
                 csources: &csources,
                 context,
+                contexts: row_contexts,
                 qp: slice.qp,
+                #[cfg(test)]
                 pending_skip: 0,
             };
             let previous = if address == 0 {
@@ -177,12 +201,6 @@ pub(super) fn decide(
                     .map_or(0, |i| i.len as u8)
             };
             let previous = motion::row_previous(previous, mx == 0, mx + 1 == width);
-            let Workspace {
-                slots,
-                motions,
-                prediction,
-                scratch,
-            } = workspace;
             if slots.is_none() {
                 *slots = Some(Slots::new(&e.spare_decisions)?);
             }
@@ -206,7 +224,8 @@ pub(super) fn decide(
             let available = intra_availability(border);
             decision.intra(slots, &base, &cbases, available, scope, &mut refusal)?;
             let candidate = slots.best_mut().ok_or(refusal)?;
-            if candidate.refinable() {
+            let refined = candidate.refinable();
+            if refined {
                 prediction.reset(
                     candidate,
                     &base,
@@ -216,6 +235,35 @@ pub(super) fn decide(
                     (mx, my),
                 )?;
                 decision.refine_levels(candidate, prediction, scratch)?;
+            }
+            let inter = candidate.inter.as_ref();
+            if !inter.is_some_and(|i| i.skip) {
+                if !refined {
+                    candidate.state.counts = Residuals::new(
+                        &candidate.luma,
+                        &candidate.chroma,
+                        inter.is_none() && candidate.luma.mode.is_some(),
+                    )?
+                    .counts();
+                }
+                #[cfg(test)]
+                assert_eq!(
+                    Residuals::new(
+                        &candidate.luma,
+                        &candidate.chroma,
+                        inter.is_none() && candidate.luma.mode.is_some(),
+                    )
+                    .map(|residuals| residuals.counts()),
+                    Ok(candidate.state.counts)
+                );
+                row_contexts.residual().macroblock(
+                    &candidate.luma,
+                    &candidate.chroma,
+                    inter,
+                    context.cabac(),
+                    context,
+                    candidate.state.cabac.patterns(),
+                )?;
             }
             if e.settings.deblocking == Deblocking::Enabled {
                 candidate.nonzero =

@@ -82,7 +82,6 @@ enum Pattern {
 }
 
 struct Plan {
-    bits: usize,
     inter: Inter,
     rank: u64,
     cost: u64,
@@ -167,14 +166,7 @@ pub(super) struct Search<'a> {
     pub(super) colocated: Option<&'a MotionMb>,
 }
 
-type Ranked = (u64, usize, Mv);
-
-fn motion_bits(difference: Mv) -> usize {
-    [difference.x, difference.y]
-        .into_iter()
-        .map(|value| (u32::BITS - value.unsigned_abs().leading_zeros()) as usize * 2 + 1)
-        .sum()
-}
+type Ranked = (u64, u32, Mv);
 
 pub(super) struct Motions {
     seen: [Option<Ranked>; 99],
@@ -324,6 +316,7 @@ impl Search<'_> {
         let mut kinds = [[0; 12]; 2];
         let mut lens = [0; 2];
         let mut len = 0;
+        let increments = self.motion_increments(part);
         for (index, &mv) in mvs.iter().enumerate() {
             #[cfg(test)]
             tests::PROBES.with(|count| count.set(count.get() + 1));
@@ -338,7 +331,10 @@ impl Search<'_> {
                 Err(Error::Syntax) => continue,
                 Err(e) => return Err(e),
             };
-            let bits = motion_bits(difference);
+            let bits = self
+                .decision
+                .contexts
+                .motion_rate(increments, difference.x, difference.y);
             if cutoff.is_some_and(|limit| self.motion_cost(bits) > limit) {
                 continue;
             }
@@ -355,7 +351,7 @@ impl Search<'_> {
         let [single, averaged] = kinds;
         let [singles, averages] = lens;
         let stride = self.reference.luma_stride();
-        let samples = |entries: &[(Mv, usize, u64)], index: usize| {
+        let samples = |entries: &[(Mv, u32, u64)], index: usize| {
             let mv = entries.get(index).ok_or(Error::Internal)?.0;
             self.reference.luma(origin, mv)
         };
@@ -397,8 +393,34 @@ impl Search<'_> {
         Ok(())
     }
 
-    fn motion_cost(&self, bits: usize) -> u64 {
-        (1u64 << (self.decision.qp / 6)) * bits as u64
+    /// The ctxIdxInc of the first bins of the motion vector difference of
+    /// `part`.
+    fn motion_increments(&self, part: Part) -> [usize; 2] {
+        cabac::motion_increments(self.decision.context.cabac(), part.y / 4 * 4 + part.x / 4)
+    }
+
+    /// The CABAC rate of the motion vector difference of `part`.
+    #[cfg(test)]
+    fn motion_rate(&self, part: Part, difference: Mv) -> u32 {
+        self.decision
+            .contexts
+            .motion_rate(self.motion_increments(part), difference.x, difference.y)
+    }
+
+    fn motion_cost(&self, rate: u32) -> u64 {
+        satd_rate(1 << (self.decision.qp / 6), rate)
+    }
+
+    /// The CABAC rate of the macroblock type, sub-macroblock types and motion
+    /// vector differences of `inter`.
+    fn header_rate(&self, inter: &Inter) -> Result<u32> {
+        let mut estimate = self.decision.contexts.estimate();
+        estimate.inter(
+            inter,
+            self.decision.context.cabac(),
+            &mut cabac::Mb::default(),
+        )?;
+        Ok(estimate.rate)
     }
 
     #[cfg(test)]
@@ -573,11 +595,16 @@ impl Search<'_> {
     #[cfg(test)]
     fn evaluated(&self, inter: Inter) -> Result<Candidate> {
         let mut candidate = Candidate::empty();
-        self.evaluate(&mut candidate, &inter)?;
+        self.evaluate(&mut candidate, &inter, None)?;
         Ok(candidate)
     }
 
-    fn evaluate(&self, slot: &mut Candidate, inter: &Inter) -> Result<()> {
+    fn evaluate(
+        &self,
+        slot: &mut Candidate,
+        inter: &Inter,
+        ceiling: Option<super::Ceiling>,
+    ) -> Result<()> {
         #[cfg(test)]
         tests::EVALUATIONS.with(|count| count.set(count.get() + 1));
         if !motion::admitted(self.previous, inter.len) {
@@ -613,7 +640,7 @@ impl Search<'_> {
             }
             chroma.residual(self.decision.csources, t::chroma_qp(self.decision.qp))?;
         }
-        self.decision.score(slot, 0)
+        self.decision.score(slot, 0, ceiling)
     }
 
     #[cfg(test)]
@@ -783,7 +810,7 @@ impl Search<'_> {
             proposed.mv = mv;
             predict(self.reference, tile, proposed, self.mx, self.my, 0)?;
             let side = part.width.min(part.height);
-            let mut cost = (1u64 << (self.decision.qp / 6)) * bits as u64;
+            let mut cost = self.motion_cost(bits);
             for y in (part.y..part.y + part.height).step_by(side) {
                 for x in (part.x..part.x + part.width).step_by(side) {
                     cost += tile.satd(self.decision.source, x, y, side)?;
@@ -797,13 +824,12 @@ impl Search<'_> {
         best.ok_or(Error::Internal)
     }
 
-    fn coalesce(&self, inter: &mut Inter) -> Result<usize> {
+    fn coalesce(&self, inter: &mut Inter) -> Result<u32> {
         inter.derive(self.border)?;
-        let mut bits = Rate::default();
-        inter.syntax(&mut bits)?;
-        let mut key = (bits.0, inter.len, inter.layout.code());
+        let rate = self.header_rate(inter)?;
+        let mut key = (rate, inter.len, inter.layout.code());
         if !matches!(inter.layout, Layout::Sub(_)) {
-            return Ok(bits.0);
+            return Ok(rate);
         }
         let vectors = inter.motion()?.vectors;
         for layout in [Layout::Whole, Layout::Horizontal, Layout::Vertical] {
@@ -820,9 +846,7 @@ impl Search<'_> {
                 continue;
             }
             merged.derive(self.border)?;
-            let mut count = Rate::default();
-            merged.syntax(&mut count)?;
-            let next = (count.0, merged.len, merged.layout.code());
+            let next = (self.header_rate(&merged)?, merged.len, merged.layout.code());
             if next < key {
                 key = next;
                 *inter = merged;
@@ -831,10 +855,13 @@ impl Search<'_> {
         Ok(key.0)
     }
 
-    fn syntax_floor(&self, bits: usize) -> Result<u64> {
-        let mut prefix = Rate::default();
-        prefix.ue(self.decision.pending_skip)?;
-        self.decision.cost(0, prefix.0 + bits)
+    /// The cost of a macroblock coded with the prediction syntax of `inter`
+    /// and no residual.
+    fn syntax_floor(&self, inter: &Inter) -> Result<u64> {
+        let mut estimate = self.decision.contexts.estimate();
+        estimate.skip(self.decision.context.cabac(), false);
+        self.decision
+            .cost(0, estimate.rate + self.header_rate(inter)?)
     }
 
     fn propose(
@@ -851,10 +878,7 @@ impl Search<'_> {
         }
         #[cfg(test)]
         tests::SEARCHES.with(|count| count.set(count.get() + 1));
-        let mut minimum = Rate::default();
-        minimum.ue(Layout::Whole.code())?;
-        Mv::default().write(&mut minimum)?;
-        let floor = self.syntax_floor(minimum.0)?;
+        let floor = self.syntax_floor(&Inter::new(Layout::Whole)?)?;
         if ceiling.is_some_and(|cost| cost < floor) {
             return Ok(None);
         }
@@ -880,12 +904,7 @@ impl Search<'_> {
         }
         let bits = self.coalesce(&mut inter)?;
         let cost = satd + self.motion_cost(bits);
-        Ok(Some(Plan {
-            bits,
-            inter,
-            rank,
-            cost,
-        }))
+        Ok(Some(Plan { inter, rank, cost }))
     }
 
     fn quiet(&self, skip: &Candidate) -> Result<bool> {
@@ -940,7 +959,7 @@ impl Search<'_> {
                 let mut skip = Inter::new(Layout::Whole)?;
                 skip.skip = true;
                 skip.parts.first_mut().ok_or(Error::Internal)?.mv = mv;
-                match self.evaluate(slots.trial(), &skip) {
+                match self.evaluate(slots.trial(), &skip, None) {
                     Ok(()) => {
                         let trial = slots.trial();
                         let quiet = self.quiet(trial)?;
@@ -952,7 +971,7 @@ impl Search<'_> {
                         let mut inter = Inter::new(Layout::Whole)?;
                         inter.parts.first_mut().ok_or(Error::Internal)?.mv = mv;
                         coded = Some(mv);
-                        match self.evaluate(slots.trial(), &inter) {
+                        match self.evaluate(slots.trial(), &inter, None) {
                             Ok(()) => {
                                 settled = slots.trial().key.cost >= cost;
                                 slots.keep();
@@ -1036,14 +1055,16 @@ impl Search<'_> {
             }
         }
         for plan in finalists.into_iter().flatten() {
-            let floor = self.syntax_floor(plan.bits)?;
-            if slots
-                .best()
-                .is_some_and(|candidate| candidate.key.cost < floor)
+            let floor = self.syntax_floor(&plan.inter)?;
+            if super::enabled(super::Shortcut::Floors)
+                && slots
+                    .best()
+                    .is_some_and(|candidate| candidate.key.cost < floor)
             {
                 continue;
             }
-            match self.evaluate(slots.trial(), &plan.inter) {
+            let ceiling = super::ceiling(slots, floor);
+            match self.evaluate(slots.trial(), &plan.inter, ceiling) {
                 Ok(()) => slots.keep(),
                 Err(Error::Coefficient | Error::Syntax) => {}
                 Err(Error::MacroblockLimit) => *refusal = Error::MacroblockLimit,
@@ -1066,16 +1087,51 @@ mod tests {
     use coreav_kernels_h264::Block;
 
     #[test]
-    fn motion_lengths_match_written_syntax_over_the_complete_domain() {
-        for value in -32768..=32767 {
+    fn motion_rates_are_the_mvd_bins_of_the_header_walk() {
+        let reference = [
+            FramePlane::new(16, 16).unwrap(),
+            FramePlane::new(8, 8).unwrap(),
+            FramePlane::new(8, 8).unwrap(),
+        ];
+        let source = Tile::empty();
+        let csources = [Tile::empty(), Tile::empty()];
+        let decision = Decision {
+            source: &source,
+            csources: &csources,
+            context: MbContext {
+                top: None,
+                left: None,
+                p_slice: true,
+            },
+            contexts: &cabac::Contexts::new(28, 1).unwrap(),
+            qp: 28,
+            pending_skip: 0,
+        };
+        let search = Search {
+            reference: &Reference::of(&reference),
+            decision: &decision,
+            border: Border::default(),
+            mx: 0,
+            my: 0,
+            previous: 0,
+            colocated: None,
+        };
+        let whole = Inter::new(Layout::Whole).unwrap();
+        let part = whole.parts[0];
+        let zero = search.header_rate(&whole).unwrap() - search.motion_rate(part, Mv::default());
+        for value in (-600..=600).chain([-8192, 8191]) {
             for difference in [
                 Mv { x: value, y: 0 },
                 Mv { x: 0, y: value },
-                Mv { x: value, y: value },
+                Mv {
+                    x: value,
+                    y: -value,
+                },
             ] {
-                let mut bits = Bits::new(16);
-                difference.write(&mut bits).unwrap();
-                assert_eq!(motion_bits(difference), bits.len);
+                let mut inter = whole.clone();
+                inter.differences[0] = difference;
+                let rate = search.motion_rate(part, difference);
+                assert_eq!(search.header_rate(&inter).unwrap(), zero + rate);
             }
         }
     }
@@ -1112,6 +1168,7 @@ mod tests {
                 left: None,
                 p_slice: true,
             },
+            contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
             pending_skip: 0,
         };
@@ -1167,6 +1224,7 @@ mod tests {
                 left: None,
                 p_slice: true,
             },
+            contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
             pending_skip: 0,
         };
@@ -1212,7 +1270,11 @@ mod tests {
                     original.syntax(&mut bits).unwrap();
                     PROBES.with(|count| count.set(0));
                     let mut merged = original.clone();
-                    let merged_bits = search.coalesce(&mut merged).unwrap();
+                    let merged_rate = search.coalesce(&mut merged).unwrap();
+                    assert_eq!(merged_rate, search.header_rate(&merged).unwrap());
+                    let mut merged_bits = Bits::new(usize::MAX);
+                    merged.syntax(&mut merged_bits).unwrap();
+                    let merged_bits = merged_bits.len;
                     assert_eq!(PROBES.with(|count| count.get()), 0);
                     assert_eq!(merged.layout, layout);
                     assert!(motion::admitted(search.previous, merged.len));
@@ -1231,8 +1293,8 @@ mod tests {
                     }
                     assert_eq!(before.key.bits - after.key.bits, bits.len - merged_bits);
                     assert_eq!(
-                        before.key.cost - after.key.cost,
-                        decision.cost(0, bits.len - merged_bits).unwrap()
+                        before.key.cost + decision.cost(0, after.key.rate).unwrap(),
+                        after.key.cost + decision.cost(0, before.key.rate).unwrap()
                     );
                 }
             }
@@ -1269,6 +1331,7 @@ mod tests {
                     left: None,
                     p_slice: true,
                 },
+                contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
                 pending_skip: 0,
             };
@@ -1339,6 +1402,7 @@ mod tests {
                         left: None,
                         p_slice: true,
                     },
+                    contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                     qp,
                     pending_skip: 0,
                 };
@@ -1403,6 +1467,7 @@ mod tests {
                     left: None,
                     p_slice: true,
                 },
+                contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
                 pending_skip: 0,
             };
@@ -1437,7 +1502,9 @@ mod tests {
                 assert_eq!(SEARCHES.with(|count| count.get()), 1);
                 assert!(PROBES.with(|count| count.get()) > 0);
             }
-            let floor = search.syntax_floor(3).unwrap();
+            let floor = search
+                .syntax_floor(&Inter::new(Layout::Whole).unwrap())
+                .unwrap();
             assert!(
                 search
                     .propose(
@@ -1477,47 +1544,40 @@ mod tests {
         }
         let base = Tile::empty();
         let csources = [base.clone(), base.clone()];
-        for pending_skip in [0, 2, 126] {
-            let mut prefix = Bits::new(usize::MAX);
-            prefix.ue(pending_skip).unwrap();
-            let mut skipped = Bits::new(usize::MAX);
-            skipped.ue(pending_skip + 1).unwrap();
-            let floor = 512 * 32 * (prefix.len + 6) as u64;
-            for equality in [false, true] {
-                let mut source = base.clone();
-                if equality {
-                    let count = (floor - 512 * 32 * skipped.len as u64) / (512 * 64);
-                    for x in 0..count as usize {
-                        source.0[Tile::at(x, 0)] = 136;
-                    }
-                } else {
-                    source.0[Tile::at(0, 0)] = 129;
-                }
-                let decision = Decision {
-                    source: &source,
-                    csources: &csources,
-                    context: MbContext {
-                        top: None,
-                        left: None,
-                        p_slice: true,
-                    },
-                    qp: 28,
-                    pending_skip,
-                };
-                let search = Search {
-                    reference: &Reference::of(&reference),
-                    decision: &decision,
-                    border: Border::default(),
-                    mx: 0,
-                    my: 0,
-                    previous: 0,
-                    colocated: None,
-                };
-                let mut skip = Inter::new(Layout::Whole).unwrap();
-                skip.skip = true;
-                let candidate = search.evaluated(skip.clone()).unwrap();
-                assert_eq!(candidate.key.cost == floor, equality);
-                let mut expected = Some(candidate);
+        let mut source = base.clone();
+        source.0[Tile::at(0, 0)] = 129;
+        let decision = Decision {
+            source: &source,
+            csources: &csources,
+            context: MbContext {
+                top: None,
+                left: None,
+                p_slice: true,
+            },
+            contexts: &cabac::Contexts::new(28, 1).unwrap(),
+            qp: 28,
+            pending_skip: 0,
+        };
+        let mut estimate = decision.contexts.estimate();
+        estimate.skip(decision.context.cabac(), false);
+        estimate.intra_floor();
+        let floor = decision.cost(0, estimate.rate).unwrap();
+        let search = Search {
+            reference: &Reference::of(&reference),
+            decision: &decision,
+            border: Border::default(),
+            mx: 0,
+            my: 0,
+            previous: 0,
+            colocated: None,
+        };
+        let mut skip = Inter::new(Layout::Whole).unwrap();
+        skip.skip = true;
+        for equality in [false, true] {
+            let mut seeded = search.evaluated(skip.clone()).unwrap();
+            seeded.key.cost = if equality { floor } else { floor - 1 };
+            let mut expected = Some(seeded.clone());
+            if equality {
                 consider(
                     &mut expected,
                     decision
@@ -1529,24 +1589,24 @@ mod tests {
                         )
                         .unwrap(),
                 );
-                let mut best = Some(search.evaluated(skip).unwrap());
-                super::super::tests::INTRA_PAIRS.with(|count| count.set(0));
-                decision
-                    .intra_best(
-                        &base,
-                        &csources,
-                        intra_availability(search.border),
-                        IntraScope::Quick(None),
-                        &mut best,
-                        &mut Error::Coefficient,
-                    )
-                    .unwrap();
-                assert!(best.unwrap().key == expected.unwrap().key);
-                assert_eq!(
-                    super::super::tests::INTRA_PAIRS.with(|count| count.get()),
-                    usize::from(equality)
-                );
             }
+            let mut best = Some(seeded);
+            super::super::tests::INTRA_PAIRS.with(|count| count.set(0));
+            decision
+                .intra_best(
+                    &base,
+                    &csources,
+                    intra_availability(search.border),
+                    IntraScope::Quick(None),
+                    &mut best,
+                    &mut Error::Coefficient,
+                )
+                .unwrap();
+            assert!(best.unwrap().key == expected.unwrap().key);
+            assert_eq!(
+                super::super::tests::INTRA_PAIRS.with(|count| count.get()),
+                usize::from(equality)
+            );
         }
     }
 
@@ -1583,6 +1643,7 @@ mod tests {
                 left: None,
                 p_slice: true,
             },
+            contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
             pending_skip: 0,
         };
@@ -1673,6 +1734,7 @@ mod tests {
                     left: None,
                     p_slice: true,
                 },
+                contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
                 pending_skip: 0,
             };
@@ -1728,6 +1790,7 @@ mod tests {
                 left: None,
                 p_slice: true,
             },
+            contexts: &cabac::Contexts::new(22, 1).unwrap(),
             qp: 22,
             pending_skip: 0,
         };
@@ -1802,6 +1865,7 @@ mod tests {
                 left: None,
                 p_slice: true,
             },
+            contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
             pending_skip: 0,
         };
@@ -2014,6 +2078,7 @@ mod tests {
                                 left: None,
                                 p_slice: true,
                             },
+                            contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                             qp,
                             pending_skip: 7,
                         };
@@ -2115,6 +2180,7 @@ mod tests {
                         left: None,
                         p_slice: true,
                     },
+                    contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                     qp,
                     pending_skip: 7,
                 };
@@ -2243,6 +2309,7 @@ mod tests {
                 left: None,
                 p_slice: true,
             },
+            contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
             pending_skip: 0,
         };
@@ -2314,11 +2381,8 @@ mod tests {
                                 actual.0, expected.0,
                                 "{width}x{height} at ({ix}, {iy}) phase {f}"
                             );
-                            let mut bits = Bits::new(usize::MAX);
-                            mv.difference(Mv::default())
-                                .unwrap()
-                                .write(&mut bits)
-                                .unwrap();
+                            let rate =
+                                search.motion_rate(part, mv.difference(Mv::default()).unwrap());
                             let mut sad = 0;
                             for y in part.y..part.y + height {
                                 for x in part.x..part.x + width {
@@ -2332,7 +2396,7 @@ mod tests {
                                 search
                                     .score(part, mv, Mv::default(), &mut Motions::new())
                                     .unwrap(),
-                                Some((sad + (1 << (28 / 6)) * bits.len as u64, bits.len, mv))
+                                Some((sad + search.motion_cost(rate), rate, mv))
                             );
                         }
                     }
@@ -2401,6 +2465,7 @@ mod tests {
                 left: None,
                 p_slice: true,
             },
+            contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
             pending_skip: 0,
         };
@@ -2424,8 +2489,7 @@ mod tests {
                     for y in [-2048, -64, -4, 0, 4, 64, 2044] {
                         let mv = Mv { x, y };
                         let predictor = Mv { x: -3, y: 7 };
-                        let mut bits = Bits::new(usize::MAX);
-                        mv.difference(predictor).unwrap().write(&mut bits).unwrap();
+                        let rate = search.motion_rate(part, mv.difference(predictor).unwrap());
                         let mut sad = 0u64;
                         for j in 0..height {
                             for i in 0..width {
@@ -2442,7 +2506,7 @@ mod tests {
                             search
                                 .score(part, mv, predictor, &mut Motions::new())
                                 .unwrap(),
-                            Some((sad + (1 << (28 / 6)) * bits.len as u64, bits.len, mv))
+                            Some((sad + search.motion_cost(rate), rate, mv))
                         );
                     }
                 }
@@ -2480,6 +2544,7 @@ mod tests {
                         left: None,
                         p_slice: true,
                     },
+                    contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                     qp,
                     pending_skip: 0,
                 };
@@ -2567,6 +2632,7 @@ mod tests {
                 left: None,
                 p_slice: true,
             },
+            contexts: &cabac::Contexts::new(10, 1).unwrap(),
             qp: 10,
             pending_skip: 0,
         };
@@ -2592,17 +2658,19 @@ mod tests {
         assert_eq!(motions.integer, Some(candidate));
         assert!(candidate.0 > motions.ranked[3].unwrap().0);
 
-        let mut motions = Motions::new();
-        motions.insert((8, 2, Mv::default())).unwrap();
-        for y in 1..=3 {
-            motions.insert((16, 8, Mv { x: 3, y })).unwrap();
-        }
         let mv = Mv { x: -4, y: 0 };
+        let rate = search.motion_rate(part, mv);
+        let cost = search.motion_cost(rate);
+        let mut motions = Motions::new();
+        motions.insert((cost / 2, 2, Mv::default())).unwrap();
+        for y in 1..=3 {
+            motions.insert((cost, rate, Mv { x: 3, y })).unwrap();
+        }
         assert_eq!(
             search.score(part, mv, Mv::default(), &mut motions).unwrap(),
-            Some((16, 8, mv))
+            Some((cost, rate, mv))
         );
-        assert!(motions.ranked.contains(&Some((16, 8, mv))));
+        assert!(motions.ranked.contains(&Some((cost, rate, mv))));
     }
 
     #[test]
@@ -2651,6 +2719,7 @@ mod tests {
                 left: None,
                 p_slice: true,
             },
+            contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
             pending_skip: 0,
         };
@@ -2724,6 +2793,7 @@ mod tests {
                 source: &source,
                 csources: &csources,
                 context,
+                contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                 qp,
                 pending_skip: 7,
             };
@@ -3008,6 +3078,7 @@ mod tests {
                         source: &source,
                         csources: &csources,
                         context,
+                        contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                         qp,
                         pending_skip: 0,
                     };
@@ -3062,8 +3133,8 @@ mod tests {
                             &candidate.chroma,
                             candidate.inter.as_ref(),
                             alone,
-                            true,
                             context,
+                            candidate.state.cabac.patterns(),
                         )
                         .unwrap();
                     engine.end_of_slice(true);
@@ -3222,6 +3293,7 @@ mod tests {
             source: &source,
             csources: &csources,
             context,
+            contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
             pending_skip: 0,
         };
@@ -3298,6 +3370,7 @@ mod tests {
                 left: None,
                 p_slice: true,
             },
+            contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
             pending_skip: 0,
         };
@@ -3383,6 +3456,7 @@ mod tests {
                 source: &source,
                 csources: &csources,
                 context,
+                contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
                 pending_skip,
             };
@@ -3434,6 +3508,7 @@ mod tests {
             source: &source,
             csources: &csources,
             context,
+            contexts: &cabac::Contexts::new(10, 1).unwrap(),
             qp: 10,
             pending_skip: 0,
         };
@@ -3463,6 +3538,15 @@ mod tests {
         };
         let oversized = layer_bits(&luma, &chroma);
         assert!(oversized > 3200);
+        let oversized_rate = decision
+            .rate(
+                &luma,
+                &chroma,
+                Some(&prediction),
+                patterns(&luma, &chroma, false),
+            )
+            .unwrap()
+            .0;
         let mut alternative_luma = luma.clone();
         alternative_luma.levels = [[0; 16]; 16];
         alternative_luma.tile.0.fill(0);
@@ -3480,13 +3564,13 @@ mod tests {
                 0,
             )
             .unwrap();
-        assert!(decision.cost(0, oversized).unwrap() < alternative.key.cost);
+        assert!(decision.cost(0, oversized_rate).unwrap() < alternative.key.cost);
         let mut best = Some(alternative);
         match decision.candidate(luma.clone(), chroma.clone(), Some(prediction.clone()), 0) {
             Ok(candidate) => consider(&mut best, candidate),
             Err(e) => assert_eq!(e, Error::MacroblockLimit),
         }
-        assert!(best.unwrap().key.cost > decision.cost(0, oversized).unwrap());
+        assert!(best.unwrap().key.cost > decision.cost(0, oversized_rate).unwrap());
         for index in 0..392 {
             if index < 256 {
                 luma.levels[index / 16][index % 16] = 0;

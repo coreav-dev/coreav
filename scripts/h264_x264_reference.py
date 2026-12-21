@@ -5,8 +5,9 @@ The method is the one in docs/design/h264-encoder-redesign.md, "Method":
 sixty prepared pictures per input, GOP 32 and deblocking for the native
 encoder, and three x264 anchors given the same raw samples:
 
-    matched      medium preset, PSNR tuning, Constrained Baseline, fixed QP,
-                 one reference, no B pictures, GOP 32 (the native settings)
+    matched      medium preset, PSNR tuning, Main profile (CABAC, 4x4 transform
+                 only), fixed QP, one reference, no B pictures, GOP 32 (the
+                 native settings)
     medium       medium preset at CRF Q with every other default
     medium-psnr  medium preset with PSNR tuning at CRF Q
 
@@ -85,7 +86,7 @@ def digest(path):
 
 def x264_options(anchor, q, threads):
     if anchor == 'matched':
-        options = ['--preset', 'medium', '--tune', 'psnr', '--profile', 'baseline', '--level', '3.0', '--qp', str(q),
+        options = ['--preset', 'medium', '--tune', 'psnr', '--profile', 'main', '--level', '3.0', '--qp', str(q),
                    '--keyint', str(GOP), '--min-keyint', str(GOP), '--no-scenecut', '--bframes', '0', '--weightp', '0',
                    '--ref', '1', '--rc-lookahead', '0', '--sync-lookahead', '0', '--ipratio', '1', '--pbratio', '1',
                    '--chroma-qp-offset', '0']

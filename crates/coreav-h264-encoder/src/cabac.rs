@@ -20,6 +20,9 @@ const CBP_CHROMA: usize = 77;
 const CODED_BLOCK: usize = 85;
 const SIGNIFICANT: usize = 105;
 const LAST: usize = 166;
+/// The significant_coeff_flag context variables of frame macroblocks, each
+/// paired with the last_significant_coeff_flag one `FLAGS` after it.
+const FLAGS: usize = LAST - SIGNIFICANT;
 const LEVEL: usize = 227;
 const LUMA_DC: u32 = 16;
 const CHROMA_DC: u32 = 17;
@@ -27,7 +30,7 @@ const CHROMA_AC: u32 = 19;
 pub(super) const MAX_MACROBLOCK_BITS: usize = 3200;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Category {
+pub(super) enum Category {
     LumaDc,
     LumaAc,
     Luma,
@@ -47,6 +50,570 @@ impl Category {
     }
 }
 
+/// A sink for the bins of clause 9.3.4: the arithmetic encoder, a rate
+/// estimate or a context tracker.
+pub(super) trait Bins: Sized {
+    /// A bin coded with the context variable `context`.
+    fn decision(&mut self, context: usize, bin: bool);
+
+    /// A bin coded in bypass mode.
+    fn bypass(&mut self, bin: bool);
+
+    /// A bin coded with the terminating context.
+    fn terminate(&mut self, bin: bool);
+
+    /// The first fault met while coding, if any.
+    fn check(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// `count` bins of value `bin`, each coded with the context variable
+    /// `context`.
+    fn repeat(&mut self, context: usize, bin: bool, count: u32) {
+        for _ in 0..count {
+            self.decision(context, bin);
+        }
+    }
+
+    /// The significance map of the coefficients `levels` in scanning order
+    /// whose last nonzero coefficient is at `end`, with the
+    /// significant_coeff_flag and last_significant_coeff_flag of position
+    /// `i` coded with the context variables `significant + i` and
+    /// `last + i`.
+    fn significance(&mut self, significant: usize, last: usize, levels: &[i32], end: usize) {
+        for (i, &level) in levels.iter().enumerate().take(levels.len() - 1) {
+            self.decision(significant + i, level != 0);
+            if level != 0 {
+                self.decision(last + i, i == end);
+                if i == end {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// The significance map and levels of a coded block, after its
+    /// coded_block_flag.
+    fn coefficients(&mut self, category: Category, levels: &[i32]) {
+        coefficient_bins(self, category, levels);
+    }
+
+    /// mvd_l0 `value` with the context variables from `base` and ctxIdxInc
+    /// `inc` for its first bin.
+    fn mvd(&mut self, base: usize, value: i32, inc: usize) {
+        mvd_bins(self, base, value, inc);
+    }
+
+    /// The k-th order Exp-Golomb suffix of clause 9.3.2.3, in bypass bins.
+    fn exp_golomb(&mut self, mut value: u32, mut k: u32) {
+        while k < 31 && value >= 1 << k {
+            self.bypass(true);
+            value -= 1 << k;
+            k += 1;
+        }
+        self.bypass(false);
+        while k > 0 {
+            k -= 1;
+            self.bypass(value >> k & 1 == 1);
+        }
+    }
+}
+
+/// The bins of the significance map and levels of a coded block, after its
+/// coded_block_flag.
+fn coefficient_bins(bins: &mut impl Bins, category: Category, levels: &[i32]) {
+    let cat = category.index();
+    let offset = |table: &[u16; 14]| usize::from(*table.get(cat).unwrap_or(&0));
+    let Some(last) = levels.iter().rposition(|&l| l != 0) else {
+        return;
+    };
+    let significant = SIGNIFICANT + offset(&tables::BLOCK_CAT_OFFSET_SIGNIFICANT_COEFF_FLAG);
+    let final_ = LAST + offset(&tables::BLOCK_CAT_OFFSET_LAST_SIGNIFICANT_COEFF_FLAG);
+    if category == Category::ChromaDc {
+        for (i, &level) in levels.iter().enumerate().take(levels.len() - 1) {
+            let inc = i.min(2);
+            bins.decision(significant + inc, level != 0);
+            if level != 0 {
+                bins.decision(final_ + inc, i == last);
+                if i == last {
+                    break;
+                }
+            }
+        }
+    } else {
+        bins.significance(significant, final_, levels, last);
+    }
+    let base = LEVEL + level_offset(cat);
+    let limit = level_limit(cat);
+    let (mut ones, mut greater) = (0usize, 0usize);
+    for &level in levels.iter().take(last + 1).rev().filter(|&&l| l != 0) {
+        let value = level.unsigned_abs() - 1;
+        let first = if greater != 0 { 0 } else { (1 + ones).min(4) };
+        bins.decision(base + first, value > 0);
+        if value > 0 {
+            let context = base + 5 + greater.min(limit);
+            let prefix = value.min(14);
+            bins.repeat(context, true, prefix - 1);
+            if prefix < 14 {
+                bins.decision(context, false);
+            } else {
+                bins.exp_golomb(value - 14, 0);
+            }
+            greater += 1;
+        } else {
+            ones += 1;
+        }
+        bins.bypass(level < 0);
+    }
+}
+
+/// The bins of mvd_l0 `value` with the context variables from `base` and
+/// ctxIdxInc `inc` for its first bin (clause 9.3.2.3).
+fn mvd_bins(bins: &mut impl Bins, base: usize, value: i32, inc: usize) {
+    let abs = value.unsigned_abs();
+    bins.decision(base + inc, abs > 0);
+    if abs == 0 {
+        return;
+    }
+    let prefix = abs.min(9);
+    for bin in 1..prefix.min(4) {
+        bins.decision(base + 2 + bin as usize, true);
+    }
+    if prefix > 4 {
+        bins.repeat(base + 6, true, prefix - 4);
+    }
+    if prefix < 9 {
+        bins.decision(base + 3 + (prefix as usize - 1).min(3), false);
+    } else {
+        bins.exp_golomb(abs - 9, 3);
+    }
+    bins.bypass(value < 0);
+}
+
+/// The state transition of a context variable after coding `bin` (clause
+/// 9.3.4.2).
+fn next(state: u8, bin: bool) -> u8 {
+    let s = usize::from(state);
+    let at = if bin != (s & 1 == 1) { 128 + s } else { s };
+    *tables::NEXT_STATE.get(at).unwrap_or(&0)
+}
+
+/// Initialisation of the context variables (clause 9.3.1.1) for a slice of
+/// QP `qp`, with `table` 0 for I slices and `1 + cabac_init_idc` otherwise.
+fn initial(qp: u8, table: usize) -> Result<[u8; CONTEXTS]> {
+    let init = tables::CABAC_INIT_MN.get(table).ok_or(Error::Internal)?;
+    let mut contexts = [0; CONTEXTS];
+    let qp = i32::from(qp.min(51));
+    for (state, &(m, n)) in contexts.iter_mut().zip(init.iter()) {
+        let pre = (((i32::from(m) * qp) >> 4) + i32::from(n)).clamp(1, 126);
+        *state = if pre <= 63 {
+            ((63 - pre) << 1) as u8
+        } else {
+            (((pre - 64) << 1) | 1) as u8
+        };
+    }
+    Ok(contexts)
+}
+
+/// The context states that decisions read their rates from.
+#[derive(Clone)]
+pub(super) struct Contexts {
+    states: [u8; CONTEXTS],
+    /// The rates of a bin of value 0 and of value 1 with each state.
+    rates: [[u16; 2]; CONTEXTS],
+    /// The rate of each mvd_l0 component with each ctxIdxInc of its first
+    /// bin, for absolute values up to the first that has a suffix.
+    mvd: [[[u32; 10]; 3]; 2],
+    /// The sum of the rates of significant_coeff_flag 0 with the context
+    /// variables before each of [`FLAGS`], and with each, what a significant
+    /// coefficient adds to that rate when it is not the last and when it is.
+    zeros: [u32; FLAGS + 1],
+    flags: [[u32; 2]; FLAGS],
+    /// The rate of a coeff_abs_level_minus1 of each value up to 13, and of
+    /// the prefix of larger values, with its sign, for each category and each
+    /// state of [`LevelState`].
+    levels: [[[u32; 15]; LevelState::COUNT]; 5],
+    /// A bit for each category whose level rates and, as bit 5, for the
+    /// significance rates that adapted states have left stale.
+    stale: u8,
+}
+
+/// The contexts that the next coeff_abs_level_minus1 of a block takes
+/// (clause 9.3.3.1.3): with no level above 1 yet, the number of levels of 1
+/// up to 3 coded, and otherwise the number of levels above 1 up to the
+/// limit of the category.
+#[derive(Clone, Copy)]
+struct LevelState(usize);
+
+impl LevelState {
+    const COUNT: usize = 8;
+    const FIRST: Self = Self(0);
+
+    /// The ctxIdxInc of the first bin and of the others.
+    fn increments(self, limit: usize) -> (usize, usize) {
+        if self.0 < 4 {
+            (1 + self.0, 0)
+        } else {
+            (0, (self.0 - 3).min(limit))
+        }
+    }
+
+    fn next(self, value: u32, limit: usize) -> Self {
+        match self.0 {
+            0..4 if value == 0 => Self((self.0 + 1).min(3)),
+            0..4 => Self(4),
+            _ if value == 0 => self,
+            _ => Self((self.0 + 1).min(3 + limit)),
+        }
+    }
+}
+
+impl Contexts {
+    /// The initial states of a slice of QP `qp`, with `table` as in
+    /// [`initial`].
+    pub(super) fn new(qp: u8, table: usize) -> Result<Self> {
+        let states = initial(qp, table)?;
+        let mut contexts = Self {
+            states,
+            rates: states.map(bin_rates),
+            mvd: [[[0; 10]; 3]; 2],
+            zeros: [0; FLAGS + 1],
+            flags: [[0; 2]; FLAGS],
+            levels: [[[0; 15]; LevelState::COUNT]; 5],
+            stale: 0x3f,
+        };
+        contexts.refresh();
+        let mut mvd = contexts.mvd;
+        for (base, rows) in MVD.into_iter().zip(&mut mvd) {
+            for (inc, row) in rows.iter_mut().enumerate() {
+                for (value, rate) in (0..).zip(row.iter_mut()) {
+                    let mut estimate = contexts.estimate();
+                    mvd_bins(&mut estimate, base, value, inc);
+                    *rate = estimate.rate;
+                }
+            }
+        }
+        contexts.mvd = mvd;
+        Ok(contexts)
+    }
+
+    /// Rederives the rates of the residual context variables that adapted
+    /// since the last refresh, and rebuilds the stale significance and level
+    /// rate tables.
+    fn refresh(&mut self) {
+        let stale = std::mem::take(&mut self.stale);
+        let mut ranges = [(CODED_BLOCK, SIGNIFICANT); 7];
+        if stale & 0x20 != 0 {
+            ranges[1] = (SIGNIFICANT, LEVEL);
+        }
+        for (cat, range) in ranges.iter_mut().skip(2).enumerate() {
+            if stale >> cat & 1 != 0 {
+                let base = LEVEL + level_offset(cat);
+                *range = (base, base + if cat == 3 { 9 } else { 10 });
+            }
+        }
+        for (start, end) in ranges {
+            if let (Some(states), Some(rates)) =
+                (self.states.get(start..end), self.rates.get_mut(start..end))
+            {
+                for (rates, &state) in rates.iter_mut().zip(states) {
+                    *rates = bin_rates(state);
+                }
+            }
+        }
+        if stale & 0x20 != 0 {
+            self.map();
+        }
+        for (cat, states) in self.levels.iter_mut().enumerate() {
+            if stale >> cat & 1 == 0 {
+                continue;
+            }
+            let base = LEVEL + level_offset(cat);
+            let limit = level_limit(cat);
+            for (state, values) in states.iter_mut().enumerate() {
+                let (first, rest) = LevelState(state).increments(limit);
+                let pair = |context: usize| self.rates.get(context).copied().unwrap_or([0, 0]);
+                let [zero, one] = pair(base + first).map(u32::from);
+                let [stop, more] = pair(base + 5 + rest).map(u32::from);
+                let mut prefix = one + BIT;
+                for (value, rate) in values.iter_mut().enumerate() {
+                    *rate = match value {
+                        0 => zero + BIT,
+                        14 => prefix,
+                        _ => prefix + stop,
+                    };
+                    if value != 0 {
+                        prefix += more;
+                    }
+                }
+            }
+        }
+    }
+
+    fn map(&mut self) {
+        let (Some(map), Some(ends)) = (
+            self.rates.get(SIGNIFICANT..LAST),
+            self.rates.get(LAST..LAST + FLAGS),
+        ) else {
+            return;
+        };
+        let mut sum = 0u32;
+        for (((zeros, flags), &[zero, one]), &[more, stop]) in self
+            .zeros
+            .iter_mut()
+            .zip(&mut self.flags)
+            .zip(map)
+            .zip(ends)
+        {
+            *zeros = sum;
+            sum += u32::from(zero);
+            *flags = [
+                (u32::from(one) + u32::from(more)).wrapping_sub(u32::from(zero)),
+                u32::from(one) + u32::from(stop),
+            ];
+        }
+        if let Some(last) = self.zeros.last_mut() {
+            *last = sum;
+        }
+    }
+
+    /// Adapts the state of `context` to `bin`, leaving its rates to
+    /// [`Self::refresh`].
+    fn adapt_state(&mut self, context: usize, bin: bool) {
+        if let Some(state) = self.states.get_mut(context) {
+            *state = next(*state, bin);
+        }
+    }
+
+    #[cfg(test)]
+    fn adapt(&mut self, context: usize, bin: bool) {
+        if let (Some(state), Some(rates)) =
+            (self.states.get_mut(context), self.rates.get_mut(context))
+        {
+            *state = next(*state, bin);
+            *rates = bin_rates(*state);
+        }
+    }
+
+    /// A rate estimate that reads these states without adapting them.
+    pub(super) fn estimate(&self) -> Estimate<'_> {
+        Estimate {
+            contexts: self,
+            rate: 0,
+        }
+    }
+
+    /// The rate of the motion vector difference (`x`, `y`) whose components
+    /// have the ctxIdxInc `increments` for their first bins.
+    pub(super) fn motion_rate(&self, increments: [usize; 2], x: i32, y: i32) -> u32 {
+        let [a, b] = increments;
+        self.mvd_rate(0, a, x) + self.mvd_rate(1, b, y)
+    }
+
+    /// The rate of mvd_l0 `value` of `component` whose first bin has
+    /// ctxIdxInc `inc`. Only [`Residual`] adapts these states, and it leaves
+    /// the mvd contexts at their initial states.
+    fn mvd_rate(&self, component: usize, inc: usize, value: i32) -> u32 {
+        let Some(row) = self.mvd.get(component).and_then(|rows| rows.get(inc)) else {
+            return 0;
+        };
+        let abs = value.unsigned_abs();
+        match row.get(abs as usize) {
+            Some(&rate) => rate,
+            None => {
+                row.last().copied().unwrap_or(0)
+                    + (golomb_bins(abs - 9, 3) - golomb_bins(0, 3)) * BIT
+            }
+        }
+    }
+
+    /// A sink that adapts these states to the residual bins coded into it,
+    /// from coded_block_flag on, and leaves every other context variable at
+    /// its state.
+    pub(super) fn residual(&mut self) -> Residual<'_> {
+        Residual(self)
+    }
+}
+
+pub(super) struct Residual<'a>(&'a mut Contexts);
+
+impl Drop for Residual<'_> {
+    fn drop(&mut self) {
+        self.0.refresh();
+    }
+}
+
+impl Bins for Residual<'_> {
+    fn decision(&mut self, context: usize, bin: bool) {
+        if context >= CODED_BLOCK {
+            self.0.adapt_state(context, bin);
+        }
+    }
+
+    fn bypass(&mut self, _: bool) {}
+
+    fn terminate(&mut self, _: bool) {}
+
+    fn coefficients(&mut self, category: Category, levels: &[i32]) {
+        self.0.stale |= 0x20 | 1 << category.index();
+        coefficient_bins(self, category, levels);
+    }
+}
+
+/// One bit in the unit of [`Estimate::rate`].
+pub(super) const BIT: u32 = 256;
+
+/// The bits of a bin coded with a context whose probability state is
+/// `pStateIdx`, in 1/256 bit: entry `2 * pStateIdx` for the most probable
+/// symbol and `2 * pStateIdx + 1` for the least probable. The probability of
+/// the least probable symbol is 0.5 * a^pStateIdx with a^63 = 0.01875 / 0.5,
+/// the model clause 9.3.1.1 derives its state transitions from.
+const RATE: [u16; 128] = [
+    256, 256, 238, 275, 221, 294, 206, 314, 192, 333, 180, 352, 168, 371, 157, 391, 148, 410, 139,
+    429, 130, 448, 122, 468, 115, 487, 108, 506, 102, 525, 96, 545, 90, 564, 85, 583, 80, 602, 76,
+    622, 72, 641, 68, 660, 64, 679, 60, 699, 57, 718, 54, 737, 51, 756, 48, 776, 46, 795, 43, 814,
+    41, 833, 39, 853, 37, 872, 35, 891, 33, 910, 31, 930, 29, 949, 28, 968, 26, 987, 25, 1007, 24,
+    1026, 22, 1045, 21, 1064, 20, 1084, 19, 1103, 18, 1122, 17, 1141, 16, 1161, 15, 1180, 15, 1199,
+    14, 1218, 13, 1238, 12, 1257, 12, 1276, 11, 1295, 11, 1315, 10, 1334, 10, 1353, 9, 1372, 9,
+    1392, 8, 1411, 8, 1430, 7, 1449, 7, 1469,
+];
+
+/// The bits of a bin of value 0 and of value 1 coded with a context in
+/// `state`, in 1/256 bit.
+fn bin_rates(state: u8) -> [u16; 2] {
+    [false, true].map(|bin| {
+        RATE.get(usize::from(state ^ u8::from(bin)))
+            .copied()
+            .unwrap_or(0)
+    })
+}
+
+/// The bits of the bins coded into it, from context states that it reads and
+/// does not adapt, in 1/256 bit. The terminating bin of a macroblock type
+/// costs less than 1/64 bit and is not counted.
+pub(super) struct Estimate<'a> {
+    contexts: &'a Contexts,
+    pub(super) rate: u32,
+}
+
+impl Estimate<'_> {
+    pub(super) fn cost(&self, context: usize, bin: bool) -> u32 {
+        self.contexts
+            .rates
+            .get(context)
+            .map_or(0, |&[zero, one]| u32::from(if bin { one } else { zero }))
+    }
+
+    /// The least rate of the macroblock type of an intra macroblock in a P
+    /// slice: the prefix bin and the cheaper value of the first bin after it.
+    pub(super) fn intra_floor(&mut self) {
+        self.decision(MB_TYPE_P, true);
+        self.rate += self
+            .cost(MB_TYPE_P_INTRA, false)
+            .min(self.cost(MB_TYPE_P_INTRA, true));
+    }
+}
+
+impl Bins for Estimate<'_> {
+    fn decision(&mut self, context: usize, bin: bool) {
+        self.rate += self.cost(context, bin);
+    }
+
+    fn bypass(&mut self, _: bool) {
+        self.rate += BIT;
+    }
+
+    fn terminate(&mut self, _: bool) {}
+
+    fn repeat(&mut self, context: usize, bin: bool, count: u32) {
+        self.rate += count * self.cost(context, bin);
+    }
+
+    fn exp_golomb(&mut self, value: u32, k: u32) {
+        self.rate += golomb_bins(value, k) * BIT;
+    }
+
+    fn mvd(&mut self, base: usize, value: i32, inc: usize) {
+        let component = usize::from(base != MVD[0]);
+        self.rate += self.contexts.mvd_rate(component, inc, value);
+    }
+
+    fn coefficients(&mut self, category: Category, levels: &[i32]) {
+        let mask = levels
+            .iter()
+            .enumerate()
+            .fold(0u32, |mask, (i, &level)| mask | u32::from(level != 0) << i);
+        if mask == 0 {
+            return;
+        }
+        let last = (31 - mask.leading_zeros()) as usize;
+        let cat = category.index();
+        let contexts = self.contexts;
+        let first = usize::from(
+            *tables::BLOCK_CAT_OFFSET_SIGNIFICANT_COEFF_FLAG
+                .get(cat)
+                .unwrap_or(&0),
+        );
+        if category == Category::ChromaDc {
+            for i in 0..levels.len() - 1 {
+                let inc = first + i.min(2);
+                let significant = mask >> i & 1 == 1;
+                self.decision(SIGNIFICANT + inc, significant);
+                if significant {
+                    self.decision(LAST + inc, i == last);
+                    if i == last {
+                        break;
+                    }
+                }
+            }
+        } else {
+            let (Some(&from), Some(&to)) =
+                (contexts.zeros.get(first), contexts.zeros.get(first + last))
+            else {
+                return;
+            };
+            let mut rate = to.wrapping_sub(from);
+            let mut below = mask & !(1 << last);
+            while below != 0 {
+                let i = below.trailing_zeros() as usize;
+                below &= below - 1;
+                rate = rate.wrapping_add(contexts.flags.get(first + i).map_or(0, |f| f[0]));
+            }
+            if last + 1 < levels.len() {
+                rate = rate.wrapping_add(contexts.flags.get(first + last).map_or(0, |f| f[1]));
+            }
+            self.rate += rate;
+        }
+        let Some(table) = contexts.levels.get(cat) else {
+            return;
+        };
+        let limit = level_limit(cat);
+        let mut state = LevelState::FIRST;
+        let mut rest = mask;
+        while rest != 0 {
+            let i = (31 - rest.leading_zeros()) as usize;
+            rest &= !(1 << i);
+            let value = levels.get(i).map_or(1, |level| level.unsigned_abs()) - 1;
+            let rates = table.get(state.0).unwrap_or(&[0; 15]);
+            self.rate += if value < 14 {
+                rates.get(value as usize).copied().unwrap_or(0)
+            } else {
+                rates.last().copied().unwrap_or(0) + golomb_bins(value - 14, 0) * BIT
+            };
+            state = state.next(value, limit);
+        }
+    }
+}
+
+/// The number of bins of the k-th order Exp-Golomb suffix of `value`, with
+/// its order growing to at most 31: a unary prefix of `n` ones and a zero,
+/// and `k + n` suffix bins, where `n` is the largest with
+/// 2^k * (2^n - 1) <= `value`.
+fn golomb_bins(value: u32, k: u32) -> u32 {
+    let n = 63 - ((u64::from(value) >> k) + 1).leading_zeros();
+    2 * n.min(31u32.saturating_sub(k)) + 1 + k
+}
+
 /// The arithmetic encoder of clause 9.3.4.2 with its context variables.
 pub(super) struct Engine {
     low: u32,
@@ -64,21 +631,9 @@ pub(super) struct Engine {
 }
 
 impl Engine {
-    /// Initialisation of the context variables (clause 9.3.1.1) for a slice
-    /// of QP \`qp\`, with \`table\` 0 for I slices and \`1 + cabac_init_idc\`
-    /// otherwise, and of the encoding engine (clause 9.3.4.1).
+    /// Initialisation of the encoding engine (clause 9.3.4.1) and of its
+    /// context variables as [`Contexts::new`] gives them.
     pub(super) fn new(qp: u8, table: usize, limit: usize) -> Result<Self> {
-        let init = tables::CABAC_INIT_MN.get(table).ok_or(Error::Internal)?;
-        let mut contexts = [0; CONTEXTS];
-        let qp = i32::from(qp.min(51));
-        for (state, &(m, n)) in contexts.iter_mut().zip(init.iter()) {
-            let pre = (((i32::from(m) * qp) >> 4) + i32::from(n)).clamp(1, 126);
-            *state = if pre <= 63 {
-                ((63 - pre) << 1) as u8
-            } else {
-                (((pre - 64) << 1) | 1) as u8
-            };
-        }
         Ok(Self {
             low: 0,
             range: 510,
@@ -91,7 +646,7 @@ impl Engine {
             fault: None,
             shifts: 0,
             bins: 0,
-            contexts,
+            contexts: initial(qp, table)?,
         })
     }
 
@@ -149,6 +704,31 @@ impl Engine {
         }
     }
 
+    /// The bits a decoder reads for the syntax coded since `start`, as
+    /// clause A.3.1 counts them for a macroblock: one per renormalisation
+    /// step and per bypass bin.
+    pub(super) fn bits_since(&self, start: usize) -> usize {
+        self.shifts - start
+    }
+
+    pub(super) fn position(&self) -> usize {
+        self.shifts
+    }
+
+    /// The slice data after end_of_slice_flag, byte aligned, and the number
+    /// of bins it codes.
+    pub(super) fn finish(mut self) -> Result<(Vec<u8>, usize)> {
+        while self.filled != 0 && self.fault.is_none() {
+            self.emit(0);
+        }
+        match self.fault {
+            Some(error) => Err(error),
+            None => Ok((self.bytes, self.bins)),
+        }
+    }
+}
+
+impl Bins for Engine {
     /// EncodeDecision (clause 9.3.4.2).
     fn decision(&mut self, context: usize, bin: bool) {
         let Some(state) = self.contexts.get_mut(context) else {
@@ -161,10 +741,8 @@ impl Engine {
         if bin != (s & 1 == 1) {
             self.low += self.range;
             self.range = lps;
-            *state = *tables::NEXT_STATE.get(128 + s).unwrap_or(&0);
-        } else {
-            *state = *tables::NEXT_STATE.get(s).unwrap_or(&0);
         }
+        *state = next(*state, bin);
         self.bins += 1;
         self.renormalize();
     }
@@ -188,7 +766,7 @@ impl Engine {
         self.shifts += 1;
     }
 
-    /// EncodeTerminate (clause 9.3.4.5), followed by EncodeFlush when \`bin\`
+    /// EncodeTerminate (clause 9.3.4.5), followed by EncodeFlush when `bin`
     /// ends the slice.
     fn terminate(&mut self, bin: bool) {
         self.range -= 2;
@@ -205,51 +783,14 @@ impl Engine {
         }
     }
 
-    /// The k-th order Exp-Golomb suffix of clause 9.3.2.3, in bypass bins.
-    fn exp_golomb(&mut self, mut value: u32, mut k: u32) {
-        while k < 31 && value >= 1 << k {
-            self.bypass(true);
-            value -= 1 << k;
-            k += 1;
-        }
-        self.bypass(false);
-        while k > 0 {
-            k -= 1;
-            self.bypass(value >> k & 1 == 1);
-        }
-    }
-
-    /// The bits a decoder reads for the syntax coded since \`start\`, as
-    /// clause A.3.1 counts them for a macroblock: one per renormalisation
-    /// step and per bypass bin.
-    pub(super) fn bits_since(&self, start: usize) -> usize {
-        self.shifts - start
-    }
-
-    pub(super) fn position(&self) -> usize {
-        self.shifts
-    }
-
-    /// The slice data after end_of_slice_flag, byte aligned, and the number
-    /// of bins it codes.
-    pub(super) fn finish(mut self) -> Result<(Vec<u8>, usize)> {
-        while self.filled != 0 && self.fault.is_none() {
-            self.emit(0);
-        }
-        match self.fault {
-            Some(error) => Err(error),
-            None => Ok((self.bytes, self.bins)),
-        }
-    }
-
-    pub(super) fn check(&self) -> Result<()> {
+    fn check(&self) -> Result<()> {
         self.fault.map_or(Ok(()), Err)
     }
 }
 
 /// What the context selection of a later macroblock reads from a coded one
 /// (clause 9.3.3.1.1).
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(super) struct Mb {
     skip: bool,
     intra: bool,
@@ -267,6 +808,35 @@ impl Mb {
             ..Self::default()
         }
     }
+
+    /// An intra macroblock with no coded block yet.
+    pub(super) fn new_intra() -> Self {
+        Self {
+            intra: true,
+            ..Self::default()
+        }
+    }
+
+    /// Sets coded_block_flag of the block whose bit is `bit`: 0 to 15 for
+    /// the luma blocks in raster order, 16 for luma DC, 17 and 18 for chroma
+    /// DC and from 19 for the chroma AC blocks of Cb, then Cr.
+    pub(super) fn set_coded(&mut self, bit: usize, coded: bool) {
+        let mask = 1u32 << bit;
+        self.coded = (self.coded & !mask) | if coded { mask } else { 0 };
+    }
+
+    pub(super) fn is_intra(&self) -> bool {
+        self.intra
+    }
+
+    /// coded_block_pattern as clause 7.4.5 composes it.
+    pub(super) fn patterns(&self) -> (u8, u8) {
+        (self.cbp & 15, self.cbp >> 4)
+    }
+
+    pub(super) fn coded(&self, bit: usize) -> bool {
+        self.coded >> bit & 1 == 1
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -275,31 +845,35 @@ pub(super) struct Neighbours<'a> {
     pub(super) top: Option<&'a Mb>,
 }
 
-impl Engine {
+/// The macroblock syntax of clause 7.3.5 as bins (clause 9.3.2), with the
+/// context selection of clause 9.3.3.1.
+pub(super) trait Syntax: Bins {
     /// mb_skip_flag of a P slice macroblock.
-    pub(super) fn skip(&mut self, n: Neighbours<'_>, skip: bool) {
+    fn skip(&mut self, n: Neighbours<'_>, skip: bool) {
         let term = |m: Option<&Mb>| usize::from(m.is_some_and(|m| !m.skip));
         self.decision(SKIP + term(n.left) + term(n.top), skip);
     }
 
     /// end_of_slice_flag.
-    pub(super) fn end_of_slice(&mut self, last: bool) {
+    fn end_of_slice(&mut self, last: bool) {
         self.terminate(last);
     }
 
     /// The macroblock_layer of a macroblock that is not skipped.
-    pub(super) fn macroblock(
+    fn macroblock(
         &mut self,
         luma: &Luma,
         chroma: &Chroma,
         prediction: Option<&inter::Inter>,
         n: Neighbours<'_>,
-        p_slice: bool,
         modes_context: MbContext<'_>,
+        (cbpy, cbpc): (u8, u8),
     ) -> Result<Mb> {
         let intra16 = prediction.is_none() && luma.mode.is_some();
         let intra4 = prediction.is_none() && !intra16;
-        let (cbpy, cbpc) = patterns(luma, chroma, intra16);
+        let p_slice = modes_context.p_slice;
+        #[cfg(test)]
+        assert_eq!((cbpy, cbpc), patterns(luma, chroma, intra16));
         let mut mb = Mb {
             skip: false,
             intra: prediction.is_none(),
@@ -328,26 +902,11 @@ impl Engine {
                         let mode = *luma.modes.get(p).ok_or(Error::Internal)?;
                         let predicted =
                             predicted_mode(&modes, modes_context.top, modes_context.left, p);
-                        self.decision(PREVIOUS_MODE, mode == predicted);
-                        if mode != predicted {
-                            let rem = if mode < predicted { mode } else { mode - 1 };
-                            for bit in 0..3 {
-                                self.decision(REMAINING_MODE, rem >> bit & 1 == 1);
-                            }
-                        }
+                        self.intra4_mode(mode, predicted);
                         *modes.get_mut(p).ok_or(Error::Internal)? = mode;
                     }
                 }
-                let term =
-                    |m: Option<&Mb>| usize::from(m.is_some_and(|m| m.intra && m.chroma_mode != 0));
-                let inc = term(n.left) + term(n.top);
-                for bin in 0..3u8 {
-                    let one = chroma.mode > bin;
-                    self.decision(CHROMA_MODE + if bin == 0 { inc } else { 3 }, one);
-                    if !one {
-                        break;
-                    }
-                }
+                self.chroma_mode(chroma.mode, n);
             }
         }
         if !intra16 {
@@ -413,6 +972,30 @@ impl Engine {
         Ok(mb)
     }
 
+    /// prev_intra4x4_pred_mode_flag and rem_intra4x4_pred_mode.
+    fn intra4_mode(&mut self, mode: u8, predicted: u8) {
+        self.decision(PREVIOUS_MODE, mode == predicted);
+        if mode != predicted {
+            let rem = if mode < predicted { mode } else { mode - 1 };
+            for bit in 0..3 {
+                self.decision(REMAINING_MODE, rem >> bit & 1 == 1);
+            }
+        }
+    }
+
+    /// intra_chroma_pred_mode.
+    fn chroma_mode(&mut self, mode: u8, n: Neighbours<'_>) {
+        let term = |m: Option<&Mb>| usize::from(m.is_some_and(|m| m.intra && m.chroma_mode != 0));
+        let inc = term(n.left) + term(n.top);
+        for bin in 0..3u8 {
+            let one = mode > bin;
+            self.decision(CHROMA_MODE + if bin == 0 { inc } else { 3 }, one);
+            if !one {
+                break;
+            }
+        }
+    }
+
     fn intra_type(&mut self, mode: Option<u8>, cbpy: u8, cbpc: u8, p_slice: bool, first: usize) {
         let base = if p_slice { MB_TYPE_P_INTRA } else { MB_TYPE_I };
         let Some(mode) = mode else {
@@ -470,12 +1053,7 @@ impl Engine {
         for (part, difference) in inter.parts.iter().zip(inter.differences()).take(inter.len) {
             let p = part.y / 4 * 4 + part.x / 4;
             for (component, value) in [difference.x, difference.y].into_iter().enumerate() {
-                let sum = self.mvd_neighbours(n, mb, p, component);
-                let inc = match sum {
-                    0..3 => 0,
-                    3..=32 => 1,
-                    _ => 2,
-                };
+                let inc = mvd_increment(mvd_neighbours(n, mb, p, component));
                 let base = *MVD.get(component).ok_or(Error::Internal)?;
                 self.mvd(base, value, inc);
                 let abs = u16::try_from(value.unsigned_abs()).map_err(|_| Error::Syntax)?;
@@ -488,43 +1066,6 @@ impl Engine {
             }
         }
         Ok(())
-    }
-
-    fn mvd_neighbours(&self, n: Neighbours<'_>, mb: &Mb, p: usize, component: usize) -> u32 {
-        let read = |m: Option<&Mb>, at: usize| {
-            m.and_then(|m| m.mvd.get(at))
-                .and_then(|c| c.get(component))
-                .map_or(0, |&v| u32::from(v))
-        };
-        let left = if p % 4 != 0 {
-            read(Some(mb), p - 1)
-        } else {
-            read(n.left, p + 3)
-        };
-        let top = if p >= 4 {
-            read(Some(mb), p - 4)
-        } else {
-            read(n.top, p + 12)
-        };
-        left + top
-    }
-
-    fn mvd(&mut self, base: usize, value: i32, inc: usize) {
-        let abs = value.unsigned_abs();
-        self.decision(base + inc, abs > 0);
-        if abs == 0 {
-            return;
-        }
-        let prefix = abs.min(9);
-        for bin in 1..prefix {
-            self.decision(base + 3 + (bin as usize - 1).min(3), true);
-        }
-        if prefix < 9 {
-            self.decision(base + 3 + (prefix as usize - 1).min(3), false);
-        } else {
-            self.exp_golomb(abs - 9, 3);
-        }
-        self.bypass(value < 0);
     }
 
     fn pattern(&mut self, cbpy: u8, cbpc: u8, n: Neighbours<'_>) {
@@ -589,63 +1130,86 @@ impl Engine {
     }
 
     /// residual_block_cabac of clause 7.3.5.3.3 for the coefficients
-    /// \`levels\` in scanning order; returns coded_block_flag.
+    /// `levels` in scanning order; returns coded_block_flag.
     fn residual(&mut self, category: Category, levels: &[i32], inc: usize) -> bool {
-        let cat = category.index();
-        let offset = |table: &[u16; 14]| usize::from(*table.get(cat).unwrap_or(&0));
-        let Some(last) = levels.iter().rposition(|&l| l != 0) else {
-            self.decision(
-                CODED_BLOCK + offset(&tables::BLOCK_CAT_OFFSET_CODED_BLOCK_FLAG) + inc,
-                false,
-            );
-            return false;
-        };
-        self.decision(
-            CODED_BLOCK + offset(&tables::BLOCK_CAT_OFFSET_CODED_BLOCK_FLAG) + inc,
-            true,
-        );
-        let significant = SIGNIFICANT + offset(&tables::BLOCK_CAT_OFFSET_SIGNIFICANT_COEFF_FLAG);
-        let final_ = LAST + offset(&tables::BLOCK_CAT_OFFSET_LAST_SIGNIFICANT_COEFF_FLAG);
-        for (i, &level) in levels.iter().enumerate().take(levels.len() - 1) {
-            let inc = if category == Category::ChromaDc {
-                i.min(2)
-            } else {
-                i
-            };
-            self.decision(significant + inc, level != 0);
-            if level != 0 {
-                self.decision(final_ + inc, i == last);
-                if i == last {
-                    break;
-                }
-            }
+        let coded = levels.iter().any(|&l| l != 0);
+        self.decision(coded_block(category, inc), coded);
+        if coded {
+            self.coefficients(category, levels);
         }
-        let base = LEVEL + offset(&tables::BLOCK_CAT_OFFSET_COEFF_ABS_LEVEL_MINUS1);
-        let limit = if category == Category::ChromaDc { 3 } else { 4 };
-        let (mut ones, mut greater) = (0usize, 0usize);
-        for &level in levels.iter().take(last + 1).rev().filter(|&&l| l != 0) {
-            let value = level.unsigned_abs() - 1;
-            let first = if greater != 0 { 0 } else { (1 + ones).min(4) };
-            self.decision(base + first, value > 0);
-            if value > 0 {
-                let context = base + 5 + greater.min(limit);
-                let prefix = value.min(14);
-                for _ in 1..prefix {
-                    self.decision(context, true);
-                }
-                if prefix < 14 {
-                    self.decision(context, false);
-                } else {
-                    self.exp_golomb(value - 14, 0);
-                }
-                greater += 1;
-            } else {
-                ones += 1;
-            }
-            self.bypass(level < 0);
-        }
-        true
+        coded
     }
+}
+
+/// ctxBlockCatOffset of coeff_abs_level_minus1 of category `cat` (table
+/// 9-40).
+fn level_offset(cat: usize) -> usize {
+    usize::from(
+        *tables::BLOCK_CAT_OFFSET_COEFF_ABS_LEVEL_MINUS1
+            .get(cat)
+            .unwrap_or(&0),
+    )
+}
+
+/// The largest ctxIdxInc of the bins after the first of coeff_abs_level_minus1
+/// of category `cat`, less 5 (clause 9.3.3.1.3).
+fn level_limit(cat: usize) -> usize {
+    if cat == Category::ChromaDc.index() {
+        3
+    } else {
+        4
+    }
+}
+
+impl<T: Bins> Syntax for T {}
+
+/// The sum of the absolute mvd_l0 `component` of the blocks left of and above
+/// block `p` of `mb`.
+fn mvd_neighbours(n: Neighbours<'_>, mb: &Mb, p: usize, component: usize) -> u32 {
+    let read = |m: Option<&Mb>, at: usize| {
+        m.and_then(|m| m.mvd.get(at))
+            .and_then(|c| c.get(component))
+            .map_or(0, |&v| u32::from(v))
+    };
+    let left = if p % 4 != 0 {
+        read(Some(mb), p - 1)
+    } else {
+        read(n.left, p + 3)
+    };
+    let top = if p >= 4 {
+        read(Some(mb), p - 4)
+    } else {
+        read(n.top, p + 12)
+    };
+    left + top
+}
+
+/// The ctxIdxInc of the first bins of the motion vector difference of a
+/// partition whose top-left block is `p`, read from the neighbouring
+/// macroblocks alone.
+pub(super) fn motion_increments(n: Neighbours<'_>, p: usize) -> [usize; 2] {
+    let mb = Mb::default();
+    [0, 1].map(|component| mvd_increment(mvd_neighbours(n, &mb, p, component)))
+}
+
+/// ctxIdxInc of the first bin of mvd_l0 from the sum of the neighbouring
+/// absolute differences (clause 9.3.3.1.1.7).
+fn mvd_increment(sum: u32) -> usize {
+    match sum {
+        0..3 => 0,
+        3..=32 => 1,
+        _ => 2,
+    }
+}
+
+/// The context variable of coded_block_flag for a block of `category` with
+/// ctxIdxInc `inc` (clause 9.3.3.1.1.9).
+pub(super) fn coded_block(category: Category, inc: usize) -> usize {
+    let offset = tables::BLOCK_CAT_OFFSET_CODED_BLOCK_FLAG
+        .get(category.index())
+        .copied()
+        .unwrap_or(0);
+    CODED_BLOCK + usize::from(offset) + inc
 }
 
 #[cfg(test)]
@@ -812,6 +1376,50 @@ mod tests {
             assert_eq!(data[stop / 8] >> (7 - stop % 8) & 1, 1);
             assert_eq!((stop + 8) / 8, data.len());
             assert!(data[stop / 8] << (stop % 8 + 1) == 0);
+        }
+    }
+
+    #[test]
+    fn rates_are_the_information_of_each_state() {
+        let a = (0.01875f64 / 0.5).powf(1.0 / 63.0);
+        for state in 0..64 {
+            let p = 0.5 * a.powi(state as i32);
+            assert_eq!(RATE[2 * state], (-(1.0 - p).log2() * 256.0).round() as u16);
+            assert_eq!(RATE[2 * state + 1], (-p.log2() * 256.0).round() as u16);
+        }
+    }
+
+    #[test]
+    fn adapted_rates_predict_the_bits_the_engine_writes() {
+        let mut seed = 0x2545_f491u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for (qp, table) in [(22, 0), (28, 1), (40, 2)] {
+            let mut engine = Engine::new(qp, table, usize::MAX).unwrap();
+            let mut tracked = Contexts::new(qp, table).unwrap();
+            let mut rate = 0u64;
+            for _ in 0..200_000 {
+                let r = next();
+                let context = (r % 24) as usize * 19;
+                let bin = (r >> 8) % 64 < 2 + context as u32 % 61;
+                rate += u64::from(tracked.estimate().cost(context, bin));
+                tracked.adapt(context, bin);
+                engine.decision(context, bin);
+                if r >> 20 & 15 == 0 {
+                    rate += u64::from(BIT);
+                    engine.bypass(r & 1 == 1);
+                }
+            }
+            let written = engine.position() as f64;
+            let estimated = rate as f64 / f64::from(BIT);
+            assert!(
+                (estimated / written - 1.0).abs() < 0.01,
+                "{estimated} {written}"
+            );
         }
     }
 
