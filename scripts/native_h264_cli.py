@@ -692,8 +692,10 @@ def verify(args):
                 return [sps, *([pps[k] for k in sorted(pps)] if picture[0] & 31 == 5 else [pps[r.ue()]]), picture]
 
             repeated = b''.join(b'\0\0\0\1' + n for picture in pictures for n in unit(picture))
-            qps = crf.expected_qps(raw.read_bytes(), 18, 34, 4, quality, 250, syntax.B_PICTURES) if mode == 'crf' else None
-            syntax.inspect(repeated, 18, 34, quality, 4, True, 120, picture_qps=qps, b_pictures=syntax.B_PICTURES)
+            qps, b_qps = ([crf.expected_qps(raw.read_bytes(), 18, 34, 4, quality, 250, offset)
+                           for offset in (0, syntax.B_QP_OFFSET)] if mode == 'crf' else (None, None))
+            syntax.inspect(repeated, 18, 34, quality, 4, True, 120, picture_qps=qps, b_picture_qps=b_qps,
+                           b_pictures=syntax.B_PICTURES)
             rows.append(dict(mode=mode, quality=quality, container=container, frames=4))
 
     noise = root / 'cavlc-fallback.yuv'

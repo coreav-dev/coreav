@@ -1646,8 +1646,12 @@ fn moving_frame(kind: usize, width: usize, height: usize, t: usize) -> Vec<u8> {
                 (c % (width / 2) * 2, c / (width / 2) * 2)
             };
             match kind {
-                0 => {
-                    let (x, y) = (x + t * 3, y + t);
+                0 | 4 => {
+                    let (x, y) = if kind == 0 {
+                        (x + t * 4, y + t * 2)
+                    } else {
+                        (x + t * 2 + t * t, y + t)
+                    };
                     (40 + (x * 5 + y * 3) % 97 + (x / 9 + y / 5) % 3 * 31) as u8
                 }
                 1 => (16 + seed % 224) as u8,
@@ -1673,7 +1677,7 @@ fn b_pictures_decode_to_the_reconstruction_in_output_order() {
     for (width, height) in [(48, 32), (50, 34), (96, 64)] {
         for qp in [16, 26, 38] {
             for (interval, frames) in [(4, 9), (5, 12), (32, 10)] {
-                for kind in 0..4 {
+                for kind in 0..5 {
                     let mut s = settings(width, height, qp);
                     s.gop = Gop::Fixed {
                         idr_interval: interval,
@@ -1826,47 +1830,59 @@ fn decoded_pictures(nals: &[Vec<u8>]) -> Vec<Vec<u8>> {
 
 #[test]
 fn a_failed_b_picture_keeps_its_group_waiting_and_changes_no_sequence_state() {
-    let (width, height) = (48, 32);
+    let (width, height) = (96, 64);
     let mut s = settings(width, height, 26);
     s.gop = Gop::Fixed { idr_interval: 32 };
-    let frames: Vec<_> = (0..9).map(|t| moving_frame(0, width, height, t)).collect();
-    let mut reference = Encoder::with_threads(s, Limits::default(), 1).unwrap();
-    let mut expected = Vec::new();
-    for raw in &frames {
-        expected.push(reference.encode(raw_picture(raw, width, height)).unwrap());
-    }
-    expected.push(reference.finish().unwrap());
-    let mut encoder = Encoder::with_threads(s, Limits::default(), 3).unwrap();
-    let mut total = 0;
-    let size = |unit: &AccessUnit| unit.nals.iter().map(Vec::len).sum::<usize>() as u64;
-    for (call, units) in expected.iter().enumerate() {
-        let run = |encoder: &mut Encoder| match frames.get(call) {
-            Some(raw) => encoder.encode(raw_picture(raw, width, height)),
-            None => encoder.finish(),
-        };
-        if units.len() > 1 {
-            for coded in 1..units.len() {
-                let allowed = total + units[..coded].iter().map(size).sum::<u64>();
-                let motion = encoder.previous_motion.clone();
-                let count = encoder.previous_mv_count;
-                encoder.limits.total_bytes = allowed;
-                assert_eq!(run(&mut encoder).unwrap_err(), Error::Limit);
-                encoder.limits.total_bytes = Limits::default().total_bytes;
-                assert_eq!(encoder.previous_motion, motion);
-                assert_eq!(encoder.previous_mv_count, count);
+    for kind in [0, 4] {
+        let frames: Vec<_> = (0..9)
+            .map(|t| moving_frame(kind, width, height, t))
+            .collect();
+        let mut reference = Encoder::with_threads(s, Limits::default(), 1).unwrap();
+        let mut expected = Vec::new();
+        for raw in &frames {
+            expected.push(reference.encode(raw_picture(raw, width, height)).unwrap());
+        }
+        expected.push(reference.finish().unwrap());
+        let mut encoder = Encoder::with_threads(s, Limits::default(), 3).unwrap();
+        let mut total = 0;
+        let size = |unit: &AccessUnit| unit.nals.iter().map(Vec::len).sum::<usize>() as u64;
+        for (call, units) in expected.iter().enumerate() {
+            let run = |encoder: &mut Encoder| match frames.get(call) {
+                Some(raw) => encoder.encode(raw_picture(raw, width, height)),
+                None => encoder.finish(),
+            };
+            if units.len() > 1 {
+                for coded in 1..units.len() {
+                    let allowed = total + units[..coded].iter().map(size).sum::<u64>();
+                    let motion = encoder.previous_motion.clone();
+                    let count = encoder.previous_mv_count;
+                    encoder.limits.total_bytes = allowed;
+                    assert_eq!(run(&mut encoder).unwrap_err(), Error::Limit);
+                    encoder.limits.total_bytes = Limits::default().total_bytes;
+                    assert_eq!(encoder.previous_motion, motion);
+                    assert_eq!(encoder.previous_mv_count, count);
+                }
+            }
+            let actual = run(&mut encoder).unwrap();
+            assert_eq!(actual.len(), units.len());
+            for (a, b) in actual.iter().zip(units) {
+                assert_eq!(a.nals, b.nals);
+                assert_eq!(a.reconstruction, b.reconstruction);
+                assert_eq!(a.presentation, b.presentation);
+                total += size(a);
             }
         }
-        let actual = run(&mut encoder).unwrap();
-        assert_eq!(actual.len(), units.len());
-        for (a, b) in actual.iter().zip(units) {
-            assert_eq!(a.nals, b.nals);
-            assert_eq!(a.reconstruction, b.reconstruction);
-            assert_eq!(a.presentation, b.presentation);
-            total += size(a);
+        if kind == 0 {
+            assert!(expected.iter().any(|units| units.len() == 3));
+        } else {
+            assert!(
+                expected[..frames.len()]
+                    .iter()
+                    .any(|units| units.len() == 2)
+            );
         }
+        assert!(expected.last().unwrap().len() > 1);
     }
-    assert!(expected.iter().any(|units| units.len() == 3));
-    assert!(expected.last().unwrap().len() > 1);
 }
 
 #[test]

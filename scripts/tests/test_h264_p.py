@@ -159,15 +159,24 @@ def write_forced(directory):
 
 class Order(unittest.TestCase):
     def test_b_pictures_wait_for_the_next_reference_picture_inside_their_period(self):
-        self.assertEqual(p.coding_order(8, 20, 2), [(0, 'I'), (3, 'P'), (1, 'B'), (2, 'B'), (6, 'P'),
-                                                    (4, 'B'), (5, 'B'), (7, 'P')])
-        self.assertEqual(p.coding_order(7, 3, 2), [(0, 'I'), (2, 'P'), (1, 'B'), (3, 'I'), (5, 'P'),
-                                                   (4, 'B'), (6, 'I')])
-        self.assertEqual(p.coding_order(5, 20, 2)[1:], [(3, 'P'), (1, 'B'), (2, 'B'), (4, 'P')])
+        self.assertEqual(p.coding_order('IPBBPBBP', 8, 20, 2), [(0, 'I'), (3, 'P'), (1, 'B'), (2, 'B'), (6, 'P'),
+                                                                (4, 'B'), (5, 'B'), (7, 'P')])
+        self.assertEqual(p.coding_order('IPBPPBB', 7, 20, 2), [(0, 'I'), (2, 'P'), (1, 'B'), (3, 'P'), (6, 'P'),
+                                                               (4, 'B'), (5, 'B')])
+        self.assertEqual(p.coding_order('IPBIPBI', 7, 3, 2), [(0, 'I'), (2, 'P'), (1, 'B'), (3, 'I'), (5, 'P'),
+                                                              (4, 'B'), (6, 'I')])
         for interval in (1, 2):
-            self.assertEqual(p.coding_order(5, interval, 2), [(i, 'IP'[bool(i % interval)]) for i in range(5)])
-        self.assertEqual(p.coding_order(5, 20, 0), [(0, 'I')] + [(i, 'P') for i in range(1, 5)])
+            kinds = ''.join('IP'[bool(i % interval)] for i in range(5))
+            self.assertEqual(p.coding_order(kinds, 5, interval, 2), [(i, kinds[i]) for i in range(5)])
+        self.assertEqual(p.coding_order('IPPPP', 5, 20, 0), [(0, 'I')] + [(i, 'P') for i in range(1, 5)])
         self.assertEqual((p.reorders(2, 2), p.reorders(3, 2), p.reorders(20, 0)), (0, 1, 0))
+
+    def test_placements_the_encoder_cannot_make_fail(self):
+        for kinds, frames, interval, b_pictures in (('IPBBB', 5, 20, 2), ('IPBB', 4, 20, 0), ('IBP', 3, 20, 2),
+                                                    ('IPB', 3, 2, 2), ('IPBP', 4, 3, 2), ('IPPP', 5, 20, 2),
+                                                    ('IPPI', 4, 20, 2), ('IPBP', 3, 20, 2), ('BIP', 3, 20, 2)):
+            with self.subTest(kinds=kinds), self.assertRaisesRegex(ValueError, 'GOP order'):
+                p.coding_order(kinds, frames, interval, b_pictures)
 
 
 class BSyntax(unittest.TestCase):

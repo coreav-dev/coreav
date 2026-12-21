@@ -128,20 +128,25 @@ def residual_block(r, maximum, nc, tables):
     return total
 
 
-def coding_order(frames, interval, b_pictures):
-    """The pictures in decoding order as (output index, 'I', 'P' or 'B'): up
-    to `b_pictures` pictures wait for the next IDR or P picture, which is
-    never past the last picture or the picture before an IDR picture."""
-    order, held = [], []
-    for index in range(frames):
-        following = index + 1
-        if (index % interval == 0 or len(held) >= b_pictures or following % interval == 0
-                or following >= frames):
-            order.append((index, 'I' if index % interval == 0 else 'P'))
-            order.extend((b, 'B') for b in held)
-            held = []
-        else:
-            held.append(index)
+def coding_order(kinds, frames, interval, b_pictures):
+    """The output index of each picture of `kinds`, its 'I', 'P' or 'B' in
+    decoding order, as (output index, kind). Each IDR or P picture comes right
+    before the at most `b_pictures` B pictures that precede it in output
+    order; pictures at multiples of `interval` are IDR pictures, so no B
+    picture waits across one, and the last picture is a reference picture."""
+    order, anchor, at = [], -1, 0
+    while at < len(kinds):
+        count = 0
+        while at + 1 + count < len(kinds) and kinds[at + 1 + count] == 'B':
+            count += 1
+        frame = anchor + count + 1
+        if count > b_pictures or any(index % interval == 0 for index in range(anchor + 1, frame)):
+            raise ValueError(f'GOP order: {count} B pictures before picture {frame}')
+        g1.require(kinds[at], 'I' if frame % interval == 0 else 'P', f'GOP order of picture {frame}')
+        order.append((frame, kinds[at]))
+        order.extend((index, 'B') for index in range(anchor + 1, frame))
+        anchor, at = frame, at + 1 + count
+    g1.require(anchor + 1, frames, 'GOP order picture count')
     return order
 
 
@@ -183,26 +188,25 @@ def parameter_sets(sps, pps, width, height, reorder=0):
         r.finish()
 
 
-def access_units(nals, order):
-    """Each access unit as (SPS, {pic_parameter_set_id: PPS}, slice), in the
-    decoding `order` of coding_order: an IDR access unit carries both picture
-    parameter sets, another the one its slice uses."""
+def access_units(nals):
+    """Each access unit as ('I', 'P' or 'B', SPS, {pic_parameter_set_id: PPS},
+    slice): an IDR access unit carries both picture parameter sets, another
+    the one its slice uses."""
     units, at = [], 0
-    for _, kind in order:
-        idr = kind == 'I'
-        count = 4 if idr else 3
+    while at < len(nals):
+        kind = {0x65: 'I', 0x61: 'P', 0x01: 'B'}.get(nals[min(at + 2, len(nals) - 1)][0], 'I')
+        count = 4 if kind == 'I' else 3
         group = nals[at:at + count]
         at += count
         g1.require([n[0] for n in group], [0x67] + [0x68] * (count - 2) + [{'I': 0x65, 'P': 0x61, 'B': 0x01}[kind]],
-                   'NAL headers and GOP order')
+                   'NAL headers')
         sets = {}
         for nal in group[1:-1]:
             pps_id = rbsp(nal).ue()
             if pps_id in sets:
                 raise ValueError('repeated picture parameter set in an access unit')
             sets[pps_id] = nal
-        units.append((group[0], sets, group[-1]))
-    g1.require(at, len(nals), 'NAL count')
+        units.append((kind, group[0], sets, group[-1]))
     return units
 
 
@@ -315,10 +319,12 @@ class Picture:
         self.admit(count, mode, r.at - start, subtypes)
 
 
-def inspect(data, width, height, qp, frames, deblocking=False, interval=20, *, picture_qps=None, b_pictures=0):
+def inspect(data, width, height, qp, frames, deblocking=False, interval=20, *, picture_qps=None, b_picture_qps=None,
+            b_pictures=0):
     """The syntax of each picture in decoding order. `picture_qps` holds the
-    QP of each picture in output order; without it, I and P pictures have
-    `qp` and B pictures B_QP_OFFSET more."""
+    QP of each picture in output order as an I or P picture, and
+    `b_picture_qps` as a B picture; without them, I and P pictures have `qp`
+    and B pictures B_QP_OFFSET more."""
     if width % 2 or height % 2:
         raise ValueError('4:2:0 geometry must be even')
     bounded(width, 16, 1920, 'width')
@@ -326,10 +332,11 @@ def inspect(data, width, height, qp, frames, deblocking=False, interval=20, *, p
     bounded(qp, 10, 51, 'QP')
     bounded(frames, 1, 120, 'frames')
     bounded(interval, 1, 120, 'IDR interval')
-    if picture_qps is not None:
-        g1.require(len(picture_qps), frames, 'picture QP count')
-        for value in picture_qps:
-            bounded(value, 10, 51, 'picture QP')
+    for qps in (picture_qps, b_picture_qps):
+        if qps is not None:
+            g1.require(len(qps), frames, 'picture QP count')
+            for value in qps:
+                bounded(value, 10, 51, 'picture QP')
     if len(data) > frames * 1000012:
         raise ValueError('sequence exceeds NAL byte envelope')
     nals = g1.units(data)
@@ -338,10 +345,11 @@ def inspect(data, width, height, qp, frames, deblocking=False, interval=20, *, p
     tables = cabac.spec_tables()
     vlc = cabac.vlc_tables(tables)
     pictures, previous, parameters = [], 0, None
-    order = coding_order(frames, interval, b_pictures)
+    units = access_units(nals)
+    order = coding_order([unit[0] for unit in units], frames, interval, b_pictures)
     reorder = reorders(interval, b_pictures)
     frame_num = 0
-    for position, ((frame, kind), (sps, sets, slice_nal)) in enumerate(zip(order, access_units(nals, order))):
+    for position, ((frame, kind), (_, sps, sets, slice_nal)) in enumerate(zip(order, units)):
         idr = kind == 'I'
         b = kind == 'B'
         if idr:
@@ -381,6 +389,10 @@ def inspect(data, width, height, qp, frames, deblocking=False, interval=20, *, p
             frame_num = (frame_num + 1) % 16
         if picture_qps is None:
             selected_qp = min(51, qp + B_QP_OFFSET) if b else qp
+        elif b:
+            if b_picture_qps is None:
+                raise ValueError('B picture without a B picture QP')
+            selected_qp = b_picture_qps[frame]
         else:
             selected_qp = picture_qps[frame]
         g1.require(r.se(), selected_qp - 26, 'fixed slice QP' if picture_qps is None else 'CRF slice QP')
