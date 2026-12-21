@@ -1868,3 +1868,41 @@ fn a_failed_b_picture_keeps_its_group_waiting_and_changes_no_sequence_state() {
     assert!(expected.iter().any(|units| units.len() == 3));
     assert!(expected.last().unwrap().len() > 1);
 }
+
+#[test]
+fn the_frame_limit_and_the_next_idr_picture_end_a_group_with_a_reference_picture() {
+    let (width, height) = (32, 32);
+    for (interval, frames, lengths) in [
+        (32, 5, [1, 0, 0, 3, 1, 0, 0]),
+        (32, 6, [1, 0, 0, 3, 0, 2, 0]),
+        (4, 7, [1, 0, 0, 3, 1, 0, 2]),
+        (2, 7, [1, 1, 1, 1, 1, 1, 1]),
+    ] {
+        let mut s = settings(width, height, 30);
+        s.gop = Gop::Fixed {
+            idr_interval: interval,
+        };
+        let limits = Limits {
+            frames,
+            ..Limits::default()
+        };
+        let mut encoder = Encoder::with_threads(s, limits, 2).unwrap();
+        let mut presented = Vec::new();
+        for (t, length) in lengths.iter().take(frames as usize).enumerate() {
+            let raw = moving_frame(3, width, height, t);
+            let units = encoder.encode(raw_picture(&raw, width, height)).unwrap();
+            assert_eq!(units.len(), *length, "interval {interval}, picture {t}");
+            presented.extend(units.iter().map(|unit| unit.presentation));
+        }
+        assert!(encoder.finish().unwrap().is_empty());
+        let raw = moving_frame(3, width, height, 0);
+        assert_eq!(
+            encoder
+                .encode(raw_picture(&raw, width, height))
+                .unwrap_err(),
+            Error::Limit
+        );
+        presented.sort_unstable();
+        assert_eq!(presented, (0..frames).collect::<Vec<_>>());
+    }
+}
