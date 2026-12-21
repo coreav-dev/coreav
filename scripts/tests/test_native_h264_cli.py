@@ -434,7 +434,7 @@ class NativeCli(unittest.TestCase):
         calls = [node for node in ast.walk(verify) if isinstance(node, ast.Call)
                  and isinstance(node.func, ast.Name) and node.func.id == 'native']
         self.assertEqual({node.args[1].value for node in calls},
-                         {'quality-and-threads', 'metadata-and-threads', 'legacy', 'gop'})
+                         {'quality-and-threads', 'metadata-and-threads', 'legacy', 'gop', 'cavlc-fallback'})
         bound, = [node for node in verify.body if isinstance(node, ast.FunctionDef) and node.name == 'native']
         pair, = [node for node in ast.walk(bound) if isinstance(node, ast.Call)
                  and isinstance(node.func, ast.Name) and node.func.id == 'native_pair']
@@ -572,6 +572,86 @@ class NativeCli(unittest.TestCase):
                         {'index': 1, 'codec_name': 'aac', 'bit_rate': '3'}],
             'packets': [{'stream_index': 0, 'pts': 0, 'flags': 'K__'},
                         {'stream_index': 1, 'pts': 0, 'size': '7', 'data_hash': 'SHA256:bb'}]})
+
+    def test_mp4_structure_ignores_only_what_the_coded_samples_decide(self):
+        def box(kind, body):
+            return struct.pack('>I', 8 + len(body)) + kind + body
+
+        def mp4(config=b'config', sizes=(10, 20), offset=40, media=b'samples', video=b'vmhd', timing=1024,
+                audio=b'audio'):
+            entry = box(b'avc1', bytes(78) + box(b'avcC', config) + box(b'pasp', struct.pack('>II', 1, 1)))
+            stbl = box(b'stbl', box(b'stsd', bytes(4) + struct.pack('>I', 1) + entry)
+                       + box(b'stts', struct.pack('>IIII', 0, 1, 2, timing))
+                       + box(b'stsz', struct.pack('>III', 0, 0, len(sizes)) + struct.pack(f'>{len(sizes)}I', *sizes))
+                       + box(b'stco', struct.pack('>III', 0, 1, offset)))
+            track = box(b'trak', box(b'mdia', box(b'hdlr', bytes(8) + b'vide' + bytes(13))
+                                     + box(b'minf', box(video, bytes(12)) + stbl)))
+            sound = box(b'trak', box(b'mdia', box(b'hdlr', bytes(8) + b'soun' + bytes(13))
+                                     + box(b'minf', box(b'stbl', box(b'stsz', struct.pack('>IIII', 0, 0, 1, len(audio)))
+                                                        + box(b'stco', struct.pack('>III', 0, 1, offset + 30))))))
+            return box(b'ftyp', b'isom') + box(b'moov', track + sound) + box(b'mdat', media + audio)
+
+        original = cli.mp4_structure(mp4())
+        self.assertEqual(cli.mp4_structure(mp4(config=b'other configuration', sizes=(11, 25), offset=52,
+                                               media=b'other coded samples')), original)
+        for change in (dict(video=b'free'), dict(timing=512), dict(sizes=(10, 20, 30)), dict(audio=b'longer audio')):
+            with self.subTest(change=change):
+                self.assertNotEqual(cli.mp4_structure(mp4(**change)), original)
+
+    def test_same_head_pictures_reject_other_or_damaged_coded_pictures(self):
+        sps, pps, other_pps = b'\x67\x4d\x40\x33', b'\x68\xce', b'\x68\x4b'
+        idr, p_slice = b'\x65\x88\x84\x21', b'\x41\x9a\x22'
+        reference = b''.join(b'\0\0\0\1' + n for n in (sps, pps, other_pps, idr, sps, pps, p_slice))
+        changed_vui = b'\x67\x4d\x40\x33\x99'
+        cases = [(reference, None),
+                 (b''.join(b'\0\0\0\1' + n for n in (changed_vui, pps, other_pps, idr, p_slice)), None),
+                 (b''.join(b'\0\0\0\1' + n for n in (sps, pps, other_pps, idr, b'\x41\x9a\x23')), 'coded slices'),
+                 (b''.join(b'\0\0\0\1' + n for n in (sps, pps, other_pps, idr)), 'coded slices'),
+                 (b''.join(b'\0\0\0\1' + n for n in (sps, pps, idr, p_slice)), 'picture parameter sets')]
+        for stored, failure in cases:
+            with tempfile.TemporaryDirectory() as directory, self.subTest(failure=failure, stored=stored[-4:]):
+                root = pathlib.Path(directory)
+                calls = []
+
+                def execute(argv):
+                    calls.append(argv)
+                    if argv[0] == 'ffprobe':
+                        return mock.Mock(stdout=cli.json.dumps(
+                            {'streams': [{'width': 16, 'height': 16, 'nb_read_packets': '2'}]}))
+                    if argv[0] == 'driver':
+                        pathlib.Path(argv[6]).write_bytes(reference)
+                    elif '-bsf:v' in argv:
+                        pathlib.Path(argv[-1]).write_bytes(stored)
+                    else:
+                        pathlib.Path(argv[-1]).write_bytes(bytes(2 * 384))
+
+                command = ['-i', root / 'source.mp4', '-an', '-c:v', 'libx264', '-qp', 30, root / 'out.mp4']
+                with mock.patch.object(cli, 'run', side_effect=execute):
+                    if failure is None:
+                        cli.same_head_pictures('driver', 'ffmpeg', 'ffprobe', command, root / 'out.mp4', {})
+                    else:
+                        with self.assertRaisesRegex(ValueError, f'out.mp4: same-head {failure} differs'):
+                            cli.same_head_pictures('driver', 'ffmpeg', 'ffprobe', command, root / 'out.mp4', {})
+                driver, = [c for c in calls if c[0] == 'driver']
+                self.assertEqual(driver[1:5], [16, 16, '30', 2])
+                self.assertEqual(driver[-2:], ['true', 250])
+
+    def test_rate_argument_and_cavlc_slice_count_follow_the_command_and_stream(self):
+        self.assertEqual(cli.rate_argument(['-i', 'in', '-crf', 16, 'out']), 'crf:16')
+        self.assertEqual(cli.rate_argument(['-i', 'in', '-qp', '28', 'out']), '28')
+        self.assertEqual(cli.rate_argument(['-i', 'in', 'out']), 'crf:23')
+        cabac, cavlc = b'\x41\xf0', b'\x41\xd4'
+        stream = b''.join(b'\0\0\0\1' + n for n in (b'\x67\x4d', b'\x65\xf0', cabac, cavlc, cavlc + b'\0\0\3'))
+        self.assertEqual(cli.cavlc_slices(stream), 2)
+
+    def test_changed_encoder_output_anchors_every_native_case_to_the_same_head_driver(self):
+        tree = ast.parse((ROOT / 'scripts/native_h264_cli.py').read_text())
+        verify, = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'verify']
+        bound, = [node for node in verify.body if isinstance(node, ast.FunctionDef) and node.name == 'native']
+        anchored = [node for node in ast.walk(bound) if isinstance(node, ast.If)
+                    and ast.unparse(node.test) == 'encoder_changed']
+        self.assertEqual(len(anchored), 1)
+        self.assertIn('same_head_pictures(args.driver', ast.unparse(anchored[0]))
 
     def test_encoder_identity_runs_both_drivers_on_the_same_sequence(self):
         for base_stream, changed in ((b'stream', False), (b'other', True)):

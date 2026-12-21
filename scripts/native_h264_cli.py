@@ -4,6 +4,7 @@ import argparse
 from fractions import Fraction
 import hashlib
 import itertools
+import random
 import json
 import os
 from pathlib import Path
@@ -74,6 +75,109 @@ def container_facts(ffprobe, path):
                          for stream in info['streams']],
                 packets=[drop(packet, 'video_packet' if packet['stream_index'] in video else 'packet')
                          for packet in info['packets']])
+
+
+MP4_CONTAINERS = {b'moov', b'trak', b'mdia', b'minf', b'stbl', b'dinf', b'edts', b'udta', b'mvex'}
+VISUAL_SAMPLE_ENTRY = 78
+
+
+def mp4_structure(data):
+    """Every box of an MP4 file as (type, bytes or children), without what
+    the coded H.264 samples decide: the bytes of `mdat`, the video track's
+    sample sizes, `avcC` and `btrt`, and every chunk offset. Box order,
+    every other byte, and the sample and chunk counts stay."""
+
+    def tree(start, end, video):
+        nodes = []
+        for kind, at, stop in track_boxes.boxes(data, start, end):
+            if kind == b'trak':
+                handler = track_boxes.child(data, track_boxes.child(data, (at, stop), b'mdia'), b'hdlr')
+                nodes.append((kind, tree(at, stop, handler is not None and data[handler[0] + 8:handler[0] + 12] == b'vide')))
+            elif kind in MP4_CONTAINERS:
+                nodes.append((kind, tree(at, stop, video)))
+            elif kind == b'stsd':
+                nodes.append((kind, bytes(data[at:at + 8]), tree(at + 8, stop, video)))
+            elif kind == b'avc1' and video:
+                nodes.append((kind, bytes(data[at:at + VISUAL_SAMPLE_ENTRY]),
+                              tree(at + VISUAL_SAMPLE_ENTRY, stop, video)))
+            elif kind == b'mdat' or (video and kind in (b'avcC', b'btrt')):
+                nodes.append((kind, None))
+            elif kind in (b'stco', b'co64'):
+                nodes.append((kind, bytes(data[at:at + 8])))
+            elif video and kind == b'stsz':
+                nodes.append((kind, bytes(data[at:at + 4] + data[at + 8:at + 12])))
+            else:
+                nodes.append((kind, bytes(data[at:stop])))
+        return nodes
+
+    return tree(0, len(data), False)
+
+
+def native_facts(ffprobe, path):
+    """The MP4 structure and what ffprobe reports of a native file, both
+    without what the coded H.264 samples decide."""
+    return dict(structure=mp4_structure(Path(path).read_bytes()), probe=container_facts(ffprobe, path))
+
+
+def rate_argument(command):
+    """The driver's rate argument for a native command: its -qp, its -crf,
+    or the native default CRF 23."""
+    command = [str(part) for part in command]
+    for option, prefix in (('-qp', ''), ('-crf', 'crf:')):
+        if option in command:
+            return prefix + command[command.index(option) + 1]
+    return 'crf:23'
+
+
+def coded_pictures(units):
+    """The picture parameter sets and slices of a stream: everything the
+    pictures decode from except the SPS, whose VUI the driver does not set."""
+    return [n for n in units if n[0] & 31 in (1, 5, 8)]
+
+
+def cavlc_slices(stream):
+    """The slices of an Annex B stream that refer to the CAVLC picture
+    parameter set, 1."""
+    count = 0
+    for unit in annexb_units(stream):
+        if unit[0] & 31 in (1, 5):
+            r = syntax.rbsp(syntax.cabac.strip_zero_words(unit)[0])
+            r.ue(), r.ue()
+            count += r.ue() == 1
+    return count
+
+
+def same_head_pictures(driver, ffmpeg, ffprobe, command, output, cache):
+    """The coded pictures of a native MP4 against the same head's encoder
+    driver on the decoded source, at the command's rate, with deblocking and
+    the native IDR interval of 250. Returns the driver's reconstruction."""
+    command = [str(part) for part in command]
+    source = Path(command[command.index('-i') + 1])
+    stream, = json.loads(run([ffprobe, '-v', 'error', '-select_streams', 'v:0', '-show_entries',
+                              'stream=width,height', '-count_packets', '-show_entries', 'stream=nb_read_packets',
+                              '-of', 'json', output]).stdout)['streams']
+    width, height, frames = stream['width'], stream['height'], int(stream['nb_read_packets'])
+    key = (source, rate_argument(command), width, height, frames)
+    if key not in cache:
+        prefix = output.with_name(f'{output.name}.same-head')
+        raw = prefix.with_suffix('.source.yuv')
+        run([ffmpeg, '-v', 'error', '-y', '-i', source, '-map', '0:v:0', '-an', '-fps_mode', 'passthrough',
+             '-frames:v', frames, '-pix_fmt', 'yuv420p', '-f', 'rawvideo', raw])
+        same(raw.stat().st_size, frames * width * height * 3 // 2, f'{output.name}: decoded source pictures')
+        reference, reconstruction = prefix.with_suffix('.h264'), prefix.with_suffix('.recon.yuv')
+        run([driver, width, height, key[1], frames, raw, reference, reconstruction,
+             prefix.with_suffix('.own.yuv'), 'true', 250])
+        cache[key] = (coded_pictures(annexb_units(reference.read_bytes())), reconstruction)
+    elementary = output.with_name(f'{output.name}.stored.h264')
+    run([ffmpeg, '-v', 'error', '-y', '-i', output, '-map', '0:v:0', '-c:v', 'copy', '-an',
+         '-bsf:v', 'h264_mp4toannexb', '-f', 'h264', elementary])
+    pictures, reconstruction = cache[key]
+    stored = coded_pictures(annexb_units(elementary.read_bytes()))
+    same([n for n in stored if n[0] & 31 != 8], [n for n in pictures if n[0] & 31 != 8],
+         f'{output.name}: same-head coded slices')
+    same(sorted(set(n for n in stored if n[0] & 31 == 8)), sorted(set(n for n in pictures if n[0] & 31 == 8)),
+         f'{output.name}: same-head picture parameter sets')
+    return reconstruction
 
 
 def encoder_output_changed(candidate, baseline, root):
@@ -459,20 +563,23 @@ def verify(args):
                    'PATH': '/nonexistent/native-cli-path'}
     baseline_groups = {}
     encoder_changed = encoder_output_changed(args.driver, args.baseline_driver, root / 'encoder-identity')
-    facts = (lambda path: container_facts(tools.ffprobe, path)) if encoder_changed else None
+    facts = (lambda path: native_facts(tools.ffprobe, path)) if encoder_changed else None
+    anchors = {}
 
     def native(command, group, label):
         native_pair(args.candidate, args.baseline_native, command, env=native_only,
                     group=group, label=label, groups=baseline_groups, facts=facts)
+        if encoder_changed:
+            same_head_pictures(args.driver, tools.ffmpeg, tools.ffprobe, command, Path(command[-1]), anchors)
 
-    def source(name, width=18, height=34, rate='30', extra=(), frames=4, raw=None):
+    def source(name, width=18, height=34, rate='30', extra=(), frames=4, raw=None, qp=18):
         path = root / f'{name}.mp4'
         if raw is None:
             raw = root / f'{name}.yuv'
             raw.write_bytes(crf.pictures(width, height, frames))
         run([tools.ffmpeg, '-v', 'error', '-f', 'rawvideo', '-pix_fmt', 'yuv420p',
              '-s', f'{width}x{height}', '-r', rate, '-i', raw, '-frames:v', frames,
-             '-an', '-c:v', 'libx264', '-preset', 'ultrafast', '-qp', 18, '-bf', 0,
+             '-an', '-c:v', 'libx264', '-preset', 'ultrafast', '-qp', qp, '-bf', 0,
              '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709',
              '-x264-params', 'colorprim=bt709:transfer=bt709:colormatrix=bt709',
              *extra, path])
@@ -537,7 +644,7 @@ def verify(args):
             pictures = [n for n in units if n[0] & 31 in (1, 5)]
 
             def unit(picture):
-                r = syntax.rbsp(picture)
+                r = syntax.rbsp(syntax.cabac.strip_zero_words(picture)[0])
                 r.ue(), r.ue()
                 return [sps, *([pps[k] for k in sorted(pps)] if picture[0] & 31 == 5 else [pps[r.ue()]]), picture]
 
@@ -545,6 +652,39 @@ def verify(args):
             qps = crf.expected_qps(raw.read_bytes(), 18, 34, 4, quality, 250) if mode == 'crf' else None
             syntax.inspect(repeated, 18, 34, quality, 4, True, 120, picture_qps=qps)
             rows.append(dict(mode=mode, quality=quality, container=container, frames=4))
+
+    noise = root / 'cavlc-fallback.yuv'
+    generator = random.Random(15)
+    noise.write_bytes(bytes(generator.randrange(256) for _ in range(48 * 32 * 3 // 2 * 6)))
+    noise_source = source('cavlc-fallback', 48, 32, frames=6, raw=noise, qp=1)
+    decoded_noise = root / 'cavlc-fallback-decoded.yuv'
+    run([tools.ffmpeg, '-v', 'error', '-i', noise_source, '-map', '0:v:0', '-an', '-pix_fmt', 'yuv420p',
+         '-f', 'rawvideo', decoded_noise])
+    fallback_crf = fallback_slices = None
+    for quality in range(10, 31):
+        prefix = root / f'cavlc-fallback-scan-{quality}'
+        scan = run([args.driver, 48, 32, f'crf:{quality}', 6, decoded_noise, prefix.with_suffix('.h264'),
+                    prefix.with_suffix('.recon.yuv'), prefix.with_suffix('.own.yuv'), 'true', 250], success=False)
+        if scan.returncode == 0:
+            fallback_slices = cavlc_slices(prefix.with_suffix('.h264').read_bytes())
+            if fallback_slices:
+                fallback_crf = quality
+                break
+    if fallback_crf is None:
+        raise ValueError('no CRF from 10 to 30 codes the noise source with a CAVLC fallback picture')
+    for container in ('mp4', 'mkv'):
+        output = root / f'cavlc-fallback-native.{container}'
+        command = ['-i', noise_source, '-an', '-c:v', 'libx264', '-crf', fallback_crf, output]
+        if container == 'mp4':
+            native(command, 'cavlc-fallback', f'crf-{fallback_crf}')
+        else:
+            run([args.candidate, '--native-h264-encoder', 'ffmpeg', *command], env=native_only)
+        expected = same_head_pictures(args.driver, tools.ffmpeg, tools.ffprobe, command, output, anchors)
+        decoded = output.with_name(f'{output.name}.decoded.yuv')
+        run([tools.ffmpeg, '-v', 'error', '-xerror', '-i', output, '-an', '-f', 'rawvideo', decoded])
+        same(decoded.read_bytes(), expected.read_bytes(), f'{output.name}: pinned decoder reconstruction')
+        same(cavlc_slices(output.with_name(f'{output.name}.stored.h264').read_bytes()), fallback_slices,
+             f'{output.name}: stored CAVLC fallback slices')
 
     metadata_rows = []
     for index, (rate, sar, frames) in enumerate([
@@ -792,6 +932,8 @@ def verify(args):
                    fallback_results=fallback_results,
                    baseline_revision=args.baseline_revision,
                    encoder_output_changed=encoder_changed,
+                   same_head_picture_references=len(anchors),
+                   cavlc_fallback=dict(crf=fallback_crf, slices=fallback_slices),
                    **{'actual_base_mp4_container_facts' if encoder_changed else 'actual_base_mp4_whole_bytes':
                       byte_groups(baseline_groups)},
                    actual_base_default_unselected_external_whole_bytes=byte_groups(unchanged_groups),
