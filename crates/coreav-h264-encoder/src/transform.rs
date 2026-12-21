@@ -64,6 +64,7 @@ fn rounded(numerator: i64, denominator: i64, offset: u64) -> Result<i32> {
 
 /// Forward core transform of one 4x4 residual of 8-bit samples, so every
 /// coefficient is at most 36 * 255 in magnitude.
+#[derive(Clone, Copy)]
 pub(crate) struct Forward([i32; 16]);
 
 impl Forward {
@@ -73,6 +74,32 @@ impl Forward {
 
     pub(crate) fn coefficients(&self) -> &[i32; 16] {
         &self.0
+    }
+}
+
+/// The largest sum of coefficient magnitudes for which every intermediate
+/// and output value of the inverse transform is in its range.
+const LINEAR: u32 = 32735;
+
+/// The inverse transform of a block's scaled levels before rounding, with
+/// the DC coefficient kept apart: in clause 8.5.12.2 the DC coefficient adds
+/// to every value without a shift.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Residual {
+    ac: [i32; 16],
+    dc: i32,
+    magnitude: u32,
+}
+
+impl Residual {
+    /// The values that [`Quant::reconstruct`] adds to the predicted samples
+    /// with `dc` as the DC coefficient, or the block's own when `None`;
+    /// `None` when an intermediate value could leave its range, where only
+    /// [`Quant::reconstruct`] decides.
+    pub(crate) fn samples(&self, dc: Option<i32>) -> Option<[i32; 16]> {
+        let dc = dc.unwrap_or(self.dc);
+        (fits(self.dc) && self.magnitude.saturating_add(dc.unsigned_abs()) <= LINEAR)
+            .then(|| self.ac.map(|value| (value + dc + 32) >> 6))
     }
 }
 
@@ -208,6 +235,26 @@ impl Quant {
         Ok(magnitude as i32 * coefficient.signum())
     }
 
+    pub(crate) fn residual(&self, levels: &[i32; 16]) -> Result<Residual> {
+        let mut coefficients = [0; 16];
+        if !is_zero(levels) {
+            coefficients = self.scaled(levels);
+        }
+        let dc = coefficients
+            .first_mut()
+            .map(std::mem::take)
+            .ok_or(Error::Internal)?;
+        let magnitude = coefficients
+            .iter()
+            .fold(0u32, |sum, c| sum.saturating_add(c.unsigned_abs()));
+        let ac = if magnitude == 0 || magnitude > LINEAR {
+            [0; 16]
+        } else {
+            inverse(coefficients).ok_or(Error::Internal)?
+        };
+        Ok(Residual { ac, dc, magnitude })
+    }
+
     pub(crate) fn reconstruct(
         &self,
         levels: &[i32; 16],
@@ -217,7 +264,7 @@ impl Quant {
         stride: usize,
     ) -> Result<()> {
         let mut coefficients = [0; 16];
-        if levels.iter().any(|&level| level != 0) {
+        if !is_zero(levels) {
             coefficients = self.scaled(levels);
             if !inverse_input_valid(&coefficients) {
                 return Err(Error::Coefficient);
@@ -226,7 +273,7 @@ impl Quant {
         if let (Some(dc), Some(first)) = (dc, coefficients.first_mut()) {
             *first = dc;
         }
-        if coefficients.iter().all(|&c| c == 0) {
+        if is_zero(&coefficients) {
             return Ok(());
         }
         #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
@@ -373,7 +420,15 @@ fn fits(v: i32) -> bool {
 }
 
 pub(crate) fn inverse_input_valid(coefficients: &[i32; 16]) -> bool {
-    coefficients.iter().copied().all(fits)
+    coefficients
+        .iter()
+        .fold(0, |any, &c| any | c.wrapping_add(32768) as u32)
+        >> 16
+        == 0
+}
+
+fn is_zero(values: &[i32; 16]) -> bool {
+    values.iter().fold(0, |any, &value| any | value) == 0
 }
 
 fn inverse_line([a, b, c, d]: [i32; 4]) -> ([i32; 4], bool) {
@@ -859,6 +914,46 @@ mod tests {
             }] += 1;
         }
         assert!(outcomes.iter().all(|&n| n > 0));
+    }
+
+    #[test]
+    fn residual_samples_add_as_reconstruction_does_with_any_dc() {
+        let mut rng = Rng(0x9e3779b97f4a7c15);
+        let mut fast = 0;
+        for i in 0..200_000u32 {
+            let qp = rng.below(52) as u8;
+            let quant = Quant::of(qp).unwrap();
+            let span = [1u64, 3, 16, 128, 2048][rng.below(5) as usize];
+            let levels: [i32; 16] = std::array::from_fn(|_| match rng.below(3) {
+                0 => 0,
+                _ => rng.below(2 * span + 1) as i32 - span as i32,
+            });
+            let dc = match rng.below(4) {
+                0 => None,
+                1 => Some(
+                    [
+                        -32769, -32768, -32735, -33, -32, 0, 31, 32, 32735, 32736, 32767,
+                    ][rng.below(11) as usize],
+                ),
+                _ => Some(rng.below(2 * span * 64 + 1) as i32 - (span * 64) as i32),
+            };
+            let predicted: Vec<u8> = (0..16).map(|_| rng.byte()).collect();
+            let mut want = predicted.clone();
+            let reconstructed = quant.reconstruct(&levels, dc, &mut want, 0, 4);
+            let Some(samples) = quant.residual(&levels).unwrap().samples(dc) else {
+                continue;
+            };
+            fast += 1;
+            let case = format!("{i} qp {qp} {levels:?} {dc:?}");
+            assert_eq!(reconstructed, Ok(()), "{case}");
+            let got: Vec<u8> = predicted
+                .iter()
+                .zip(samples)
+                .map(|(&p, r)| (i32::from(p) + r).clamp(0, 255) as u8)
+                .collect();
+            assert_eq!(got, want, "{case}");
+        }
+        assert!((50_000..150_000).contains(&fast), "{fast}");
     }
 
     const BASIS: [[i64; 4]; 4] = [[1, 1, 1, 1], [2, 1, -1, -2], [1, -1, -1, 1], [1, -2, 2, -1]];

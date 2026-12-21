@@ -5,18 +5,178 @@ use super::*;
 const AC_COORDINATES: usize = 2;
 const REFINE_DC: bool = true;
 
-fn coordinates(levels: [i32; 16], separate_dc: bool) -> impl Iterator<Item = usize> {
-    t::SCAN
-        .into_iter()
-        .rev()
-        .filter(move |&p| {
-            (!separate_dc || p != 0)
-                && (AC_COORDINATES == 16
-                    || levels
-                        .get(p)
-                        .is_some_and(|level| (1..=2).contains(&level.unsigned_abs())))
-        })
-        .take(AC_COORDINATES)
+/// The raster positions of a block's coefficients to refine, last in scan
+/// order first, as bits of their scan index.
+struct Coordinates(u32);
+
+impl Coordinates {
+    fn of(levels: &[i32; 16], separate_dc: bool) -> Self {
+        let mut wanted = levels.iter().enumerate().fold(0u32, |wanted, (p, level)| {
+            let small = level.unsigned_abs().wrapping_sub(1) < 2;
+            wanted | u32::from(AC_COORDINATES == 16 || small) << p
+        });
+        if separate_dc {
+            wanted &= !1;
+        }
+        let mut kept = 0;
+        let mut found = 0;
+        if wanted != 0 {
+            for (i, &p) in t::SCAN.iter().enumerate().rev() {
+                if found == AC_COORDINATES {
+                    break;
+                }
+                if wanted & (1 << p) != 0 {
+                    kept |= 1 << i;
+                    found += 1;
+                }
+            }
+        }
+        Self(kept)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0 == 0
+    }
+}
+
+impl Iterator for Coordinates {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        let i = 31u32.checked_sub(self.0.leading_zeros())?;
+        self.0 &= !(1 << i);
+        t::SCAN.get(i as usize).copied()
+    }
+}
+
+/// The 4x4 blocks of one plane that [`Prediction::changed`] wrote, as bits
+/// of their index in the plane.
+#[derive(Clone, Copy)]
+struct Rewritten {
+    plane: usize,
+    blocks: u16,
+}
+
+impl Rewritten {
+    const LUMA: u16 = 0xffff;
+    const CHROMA: u16 = 0xf;
+
+    /// Calls `f` with the position and size of each region the blocks
+    /// cover: the whole plane, or each block.
+    fn each(self, mut f: impl FnMut(usize, usize, usize) -> Result<()>) -> Result<()> {
+        let (all, n) = if self.plane == 0 {
+            (Self::LUMA, 16)
+        } else {
+            (Self::CHROMA, 8)
+        };
+        if self.blocks == all {
+            return f(0, 0, n);
+        }
+        let mut blocks = self.blocks;
+        while blocks != 0 {
+            let k = blocks.trailing_zeros() as usize;
+            blocks &= blocks - 1;
+            let (x, y) = if self.plane == 0 {
+                xy(k)
+            } else {
+                (k % 2 * 4, k / 2 * 4)
+            };
+            f(x, y, 4)?;
+        }
+        Ok(())
+    }
+
+    fn error(self, tile: &Tile, source: &Tile) -> Result<u64> {
+        let mut sum = 0;
+        self.each(|x, y, n| {
+            sum += tile.error(source, x, y, n)?;
+            Ok(())
+        })?;
+        Ok(sum)
+    }
+
+    fn copy(self, to: &mut Tile, from: &Tile) -> Result<()> {
+        self.each(|x, y, n| to.copy_block(from, x, y, n))
+    }
+}
+
+/// The [`t::Residual`] of each 4x4 block of a candidate, luma blocks by
+/// index and then chroma, once a trial needed it.
+pub(super) struct Inverses {
+    blocks: [t::Residual; 24],
+    known: u32,
+}
+
+impl Inverses {
+    fn new() -> Self {
+        Self {
+            blocks: [t::Residual::default(); 24],
+            known: 0,
+        }
+    }
+
+    /// The residual of block `k` of `plane`, whose levels must not have
+    /// changed since it was last forgotten.
+    fn get(
+        &mut self,
+        candidate: &Candidate,
+        prediction: &Prediction,
+        qp: u8,
+        plane: usize,
+        k: usize,
+    ) -> Result<t::Residual> {
+        let index = if plane == 0 { k } else { 12 + 4 * plane + k };
+        let slot = self.blocks.get_mut(index).ok_or(Error::Internal)?;
+        if self.known & (1 << index) == 0 {
+            let levels = if plane == 0 {
+                candidate.luma.levels.get(k)
+            } else {
+                candidate
+                    .chroma
+                    .levels
+                    .get(plane - 1)
+                    .and_then(|blocks| blocks.get(k))
+            }
+            .ok_or(Error::Internal)?;
+            let quant = if plane == 0 {
+                prediction.quant(qp, false)?
+            } else {
+                prediction.quant(t::chroma_qp(qp), true)?
+            };
+            *slot = quant.residual(levels)?;
+            self.known |= 1 << index;
+        }
+        Ok(*slot)
+    }
+
+    fn forget(&mut self, position: Coefficient) {
+        match position {
+            Coefficient::Luma(k, _) => self.known &= !(1 << k),
+            Coefficient::Chroma(c, k, _) => self.known &= !(1 << (16 + 4 * c + k)),
+            Coefficient::LumaDc(_) | Coefficient::ChromaDc(..) => {}
+        }
+    }
+}
+
+/// The blocks of a macroblock whose samples intra 4x4 prediction of block
+/// `k` may read.
+fn neighbour_blocks(k: usize) -> u16 {
+    let (x, y) = xy(k);
+    let (bx, by) = (x / 4, y / 4);
+    let mut mask = 0;
+    if bx > 0 {
+        mask |= 1 << order(bx - 1, by);
+    }
+    if by > 0 {
+        mask |= 1 << order(bx, by - 1);
+        if bx > 0 {
+            mask |= 1 << order(bx - 1, by - 1);
+        }
+        if bx < 3 {
+            mask |= 1 << order(bx + 1, by - 1);
+        }
+    }
+    mask
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -106,6 +266,7 @@ impl Prediction {
         }
     }
 
+    #[cfg(test)]
     fn luma(&self, candidate: &Candidate, qp: u8, blocks: usize, tile: &mut Tile) -> Result<()> {
         tile.clone_from(&self.luma);
         let quant = self.quant(qp, false)?;
@@ -143,6 +304,7 @@ impl Prediction {
         Ok(())
     }
 
+    #[cfg(test)]
     fn chroma(&self, candidate: &Candidate, qp: u8, c: usize, tile: &mut Tile) -> Result<()> {
         tile.clone_from(self.chroma.get(c).ok_or(Error::Internal)?);
         let dc = t::chroma_dc_scaled(*candidate.chroma.dc.get(c).ok_or(Error::Internal)?, qp)?;
@@ -161,21 +323,70 @@ impl Prediction {
         Ok(())
     }
 
+    /// Writes into `tile` the samples of `candidate` that a change of the
+    /// level at `position` can change, and returns the blocks it wrote.
     fn changed(
         &self,
         candidate: &Candidate,
         qp: u8,
         position: Coefficient,
+        inverses: &mut Inverses,
         tile: &mut Tile,
-    ) -> Result<()> {
+    ) -> Result<Rewritten> {
         let (plane, k) = match position {
-            Coefficient::LumaDc(_) => return self.luma(candidate, qp, 16, tile),
+            Coefficient::LumaDc(_) => {
+                let dc = t::luma_dc_scaled(candidate.luma.dc, qp)?;
+                let quant = self.quant(qp, false)?;
+                for (k, levels) in candidate.luma.levels.iter().enumerate() {
+                    let (x, y) = xy(k);
+                    let dc = *dc.get(y / 4 * 4 + x / 4).ok_or(Error::Internal)?;
+                    tile.copy_block(&self.luma, x, y, 4)?;
+                    match inverses.get(candidate, self, qp, 0, k)?.samples(Some(dc)) {
+                        Some(samples) => tile.add(x, y, &samples)?,
+                        None => tile.reconstruct(x, y, levels, quant, Some(dc))?,
+                    }
+                }
+                return Ok(Rewritten {
+                    plane: 0,
+                    blocks: Rewritten::LUMA,
+                });
+            }
             Coefficient::ChromaDc(c, _) => {
-                return self.chroma(candidate, t::chroma_qp(qp), c, tile);
+                let chroma_qp = t::chroma_qp(qp);
+                let dc = t::chroma_dc_scaled(
+                    *candidate.chroma.dc.get(c).ok_or(Error::Internal)?,
+                    chroma_qp,
+                )?;
+                let quant = self.quant(chroma_qp, true)?;
+                let predicted = self.chroma.get(c).ok_or(Error::Internal)?;
+                for (k, (levels, dc)) in candidate
+                    .chroma
+                    .levels
+                    .get(c)
+                    .ok_or(Error::Internal)?
+                    .iter()
+                    .zip(dc)
+                    .enumerate()
+                {
+                    let (x, y) = (k % 2 * 4, k / 2 * 4);
+                    tile.copy_block(predicted, x, y, 4)?;
+                    match inverses
+                        .get(candidate, self, qp, c + 1, k)?
+                        .samples(Some(dc))
+                    {
+                        Some(samples) => tile.add(x, y, &samples)?,
+                        None => tile.reconstruct(x, y, levels, quant, Some(dc))?,
+                    }
+                }
+                return Ok(Rewritten {
+                    plane: c + 1,
+                    blocks: Rewritten::CHROMA,
+                });
             }
             Coefficient::Luma(k, _) => (0, k),
             Coefficient::Chroma(c, k, _) => (c + 1, k),
         };
+        let mut blocks = 1 << k;
         if plane == 0 && self.mode == LumaPrediction::Four {
             tile.clone_from(&candidate.luma.tile);
             let quant = self.quant(qp, false)?;
@@ -183,6 +394,9 @@ impl Prediction {
                 let (x, y) = xy(block);
                 let available = availability(block, self.available);
                 if block != k {
+                    if blocks & neighbour_blocks(block) == 0 {
+                        continue;
+                    }
                     let at = Tile::at(x, y);
                     let differs = |index| -> Result<bool> {
                         Ok(tile.0.get(index).ok_or(Error::Internal)?
@@ -209,15 +423,19 @@ impl Prediction {
                         .get(y / 4 * 4 + x / 4)
                         .ok_or(Error::Internal)?,
                 )?;
-                tile.reconstruct(
-                    x,
-                    y,
-                    candidate.luma.levels.get(block).ok_or(Error::Internal)?,
-                    quant,
-                    None,
-                )?;
+                let levels = candidate.luma.levels.get(block).ok_or(Error::Internal)?;
+                let samples = if block == k {
+                    None
+                } else {
+                    inverses.get(candidate, self, qp, 0, block)?.samples(None)
+                };
+                match samples {
+                    Some(samples) => tile.add(x, y, &samples)?,
+                    None => tile.reconstruct(x, y, levels, quant, None)?,
+                }
+                blocks |= 1 << block;
             }
-            return Ok(());
+            return Ok(Rewritten { plane, blocks });
         }
         let (predicted, levels, dc, x, y, qp) = if plane == 0 {
             let (x, y) = xy(k);
@@ -263,7 +481,8 @@ impl Prediction {
                 .ok_or(Error::Internal)?
                 .copy_from_slice(predicted.0.get(at..at + 4).ok_or(Error::Internal)?);
         }
-        tile.reconstruct(x, y, levels, self.quant(qp, plane != 0)?, dc)
+        tile.reconstruct(x, y, levels, self.quant(qp, plane != 0)?, dc)?;
+        Ok(Rewritten { plane, blocks })
     }
 }
 
@@ -410,18 +629,6 @@ impl Coefficient {
         }
     }
 
-    fn region(self, mode: LumaPrediction) -> (usize, usize, usize) {
-        match self {
-            Self::Luma(k, _) if mode != LumaPrediction::Four => {
-                let (x, y) = xy(k);
-                (x, y, 4)
-            }
-            Self::Luma(..) | Self::LumaDc(_) => (0, 0, 16),
-            Self::Chroma(_, k, _) => (k % 2 * 4, k / 2 * 4, 4),
-            Self::ChromaDc(..) => (0, 0, 8),
-        }
-    }
-
     fn plane(self) -> usize {
         match self {
             Self::LumaDc(_) | Self::Luma(_, _) => 0,
@@ -446,7 +653,8 @@ impl Coefficient {
 }
 
 struct Refinement {
-    rates: [u32; 27],
+    /// The rate of each block, once a trial has needed it.
+    rates: [Option<u32>; 27],
     /// The CAVLC TotalCoeff of each block and a bit for each block that has
     /// one.
     totals: [u8; 27],
@@ -456,6 +664,7 @@ struct Refinement {
     bound: usize,
     levels: usize,
     errors: [u64; 3],
+    inverses: Inverses,
 }
 
 impl Coefficient {
@@ -561,17 +770,16 @@ impl Decision<'_> {
     }
 
     /// The CABAC rate after the block that holds `position` changed from a
-    /// block of rate `old` to the rate in `rates`, with the coded block
+    /// block of rate `old` to a block of rate `new`, with the coded block
     /// pattern unchanged: the block's own rate and coded_block_flag, and the
     /// coded_block_flag contexts of the blocks to its right and below.
     fn changed_rate(
         &self,
         candidate: &Candidate,
-        rates: &[u32; 27],
         position: Coefficient,
         old: u32,
+        new: u32,
     ) -> Result<(u32, cabac::Mb)> {
-        let new = *rates.get(position.index()).ok_or(Error::Internal)?;
         let before = candidate.state.cabac;
         let mut mb = before;
         let mut rate = i64::from(candidate.key.rate) + i64::from(new) - i64::from(old);
@@ -639,17 +847,6 @@ impl Decision<'_> {
         } else {
             self.csources.get(plane - 1).ok_or(Error::Internal)?
         };
-        let (x, y, n) = position.region(prediction.mode);
-        let tile = if plane == 0 {
-            &candidate.luma.tile
-        } else {
-            candidate
-                .chroma
-                .tiles
-                .get(plane - 1)
-                .ok_or(Error::Internal)?
-        };
-        let mut old_error = tile.error(source, x, y, n)?;
         let alternatives = [nearest, nearest - nearest.signum(), 0];
         for (index, &level) in alternatives.iter().enumerate() {
             if level == *position.at(candidate)?
@@ -659,7 +856,10 @@ impl Decision<'_> {
             }
             let index = position.index();
             let old_level = *position.at(candidate)?;
-            let old_rate = *refinement.rates.get(index).ok_or(Error::Internal)?;
+            let old_rate = match *refinement.rates.get(index).ok_or(Error::Internal)? {
+                Some(rate) => rate,
+                None => self.block_rate(candidate, position)?,
+            };
             let intra16 = candidate.inter.is_none() && candidate.luma.mode.is_some();
             let patterns = active_patterns(refinement.active, intra16);
             *position.at(candidate)? = level;
@@ -706,12 +906,11 @@ impl Decision<'_> {
                         self.context,
                     )?;
                 }
-                *refinement.rates.get_mut(index).ok_or(Error::Internal)? =
-                    self.block_rate(candidate, position)?;
+                let new_rate = self.block_rate(candidate, position)?;
                 let after = active_patterns(active, intra16);
                 let unchanged = patterns == after;
                 let walked = if unchanged {
-                    self.changed_rate(candidate, &refinement.rates, position, old_rate)
+                    self.changed_rate(candidate, position, old_rate, new_rate)
                 } else {
                     self.rate(
                         &candidate.luma,
@@ -731,20 +930,40 @@ impl Decision<'_> {
                     )
                 );
                 let (rate, mb) = walked?;
-                prediction.changed(candidate, self.qp, position, scratch)?;
-                let error = scratch.error(source, x, y, n)?;
-                let total =
-                    refinement.errors.get(plane).ok_or(Error::Internal)? - old_error + error;
+                let errors = *refinement.errors.get(plane).ok_or(Error::Internal)?;
+                let tile = if plane == 0 {
+                    &candidate.luma.tile
+                } else {
+                    candidate
+                        .chroma
+                        .tiles
+                        .get(plane - 1)
+                        .ok_or(Error::Internal)?
+                };
+                let rewritten = prediction.changed(
+                    candidate,
+                    self.qp,
+                    position,
+                    &mut refinement.inverses,
+                    scratch,
+                )?;
+                let old_error = rewritten.error(tile, source)?;
+                let error = rewritten.error(scratch, source)?;
+                let total = errors - old_error + error;
                 let score = distortion_scale * total + weight * u64::from(rate);
                 let counts_of = (total_count, active, levels);
                 #[cfg(test)]
                 let rate = (rate, written);
-                Ok::<_, Error>((score, rate, error, total, (counts_of, mb)))
+                Ok::<_, Error>((score, rate, rewritten, total, (counts_of, mb, new_rate)))
             })();
             match attempt {
-                Ok((score, rate, error, error_total, ((total, active, levels), mb)))
-                    if score < best =>
-                {
+                Ok((
+                    score,
+                    rate,
+                    rewritten,
+                    error_total,
+                    ((total, active, levels), mb, new_rate),
+                )) if score < best => {
                     best = score;
                     #[cfg(test)]
                     let (rate, written) = rate;
@@ -753,12 +972,13 @@ impl Decision<'_> {
                         candidate.key.bits = written;
                     }
                     *refinement.totals.get_mut(index).ok_or(Error::Internal)? = total;
+                    *refinement.rates.get_mut(index).ok_or(Error::Internal)? = Some(new_rate);
+                    refinement.inverses.forget(position);
                     refinement.active = active;
                     refinement.levels = levels;
                     candidate.key.rate = rate;
                     candidate.state.cabac = mb;
                     *refinement.errors.get_mut(plane).ok_or(Error::Internal)? = error_total;
-                    old_error = error;
                     let tile = if plane == 0 {
                         &mut candidate.luma.tile
                     } else {
@@ -768,14 +988,14 @@ impl Decision<'_> {
                             .get_mut(plane - 1)
                             .ok_or(Error::Internal)?
                     };
-                    tile.copy_block(scratch, x, y, n)?;
+                    rewritten.copy(tile, scratch)?;
                     continue;
                 }
                 Ok(_) | Err(Error::Coefficient | Error::Syntax | Error::MacroblockLimit) => {}
                 Err(error) => return Err(error),
             }
             *position.at(candidate)? = old_level;
-            *refinement.rates.get_mut(index).ok_or(Error::Internal)? = old_rate;
+            *refinement.rates.get_mut(index).ok_or(Error::Internal)? = Some(old_rate);
         }
         Ok(())
     }
@@ -806,25 +1026,18 @@ impl Decision<'_> {
         prediction: &Prediction,
         scratch: &mut Tile,
     ) -> Result<()> {
-        candidate.key.rate = self
-            .rate(
+        #[cfg(test)]
+        assert_eq!(
+            Ok(candidate.key.rate),
+            self.rate(
                 &candidate.luma,
                 &candidate.chroma,
                 candidate.inter.as_ref(),
                 candidate.state.cabac.patterns(),
-            )?
-            .0;
+            )
+            .map(|(rate, _)| rate)
+        );
         let intra16 = candidate.inter.is_none() && candidate.luma.mode.is_some();
-        let mut rates = [0; 27];
-        for (index, rate) in rates.iter_mut().enumerate().skip(usize::from(!intra16)) {
-            let position = match index {
-                0 => Coefficient::LumaDc(0),
-                1..17 => Coefficient::Luma(index - 1, 0),
-                17..19 => Coefficient::ChromaDc(index - 17, 0),
-                _ => Coefficient::Chroma((index - 19) / 4, (index - 19) % 4, 0),
-            };
-            *rate = self.block_rate(candidate, position)?;
-        }
         let residuals = Residuals::new(&candidate.luma, &candidate.chroma, intra16)?;
         let header = layer_bound(candidate.inter.as_ref())?;
         let blocks = residuals.active.count_ones() as usize * BLOCK_BOUND;
@@ -839,7 +1052,8 @@ impl Decision<'_> {
             }
         }
         let mut refinement = Refinement {
-            rates,
+            rates: [None; 27],
+            inverses: Inverses::new(),
             totals: residuals.totals,
             active: residuals.active,
             bound: header,
@@ -850,12 +1064,14 @@ impl Decision<'_> {
                 self.plane_error(candidate, 2)?,
             ],
         };
+        let mut forwards = [None; 16];
         if REFINE_DC && prediction.mode == LumaPrediction::Sixteen {
             let mut sums = [0; 16];
-            for k in 0..16 {
+            for (k, slot) in forwards.iter_mut().enumerate() {
                 let (x, y) = xy(k);
-                *sums.get_mut(y / 4 * 4 + x / 4).ok_or(Error::Internal)? =
-                    prediction.luma.forward(self.source, x, y)?.dc();
+                let forward = prediction.luma.forward(self.source, x, y)?;
+                *sums.get_mut(y / 4 * 4 + x / 4).ok_or(Error::Internal)? = forward.dc();
+                *slot = Some(forward);
             }
             let nearest = t::luma_dc_nearest(sums, self.qp)?;
             for &p in t::SCAN.iter().rev() {
@@ -871,9 +1087,19 @@ impl Decision<'_> {
         }
         if AC_COORDINATES != 0 {
             let quant = prediction.quant(self.qp, false)?;
-            for k in 0..16 {
+            for (k, forward) in forwards.iter().enumerate() {
+                let separate_dc = prediction.mode == LumaPrediction::Sixteen;
+                let coordinates = Coordinates::of(
+                    candidate.luma.levels.get(k).ok_or(Error::Internal)?,
+                    separate_dc,
+                );
+                if coordinates.is_empty() {
+                    continue;
+                }
                 let (x, y) = xy(k);
-                let coefficients = if prediction.mode == LumaPrediction::Four {
+                let coefficients = if let Some(forward) = forward {
+                    *forward
+                } else if prediction.mode == LumaPrediction::Four {
                     scratch.clone_from(&candidate.luma.tile);
                     scratch.prediction(
                         x,
@@ -890,11 +1116,7 @@ impl Decision<'_> {
                 } else {
                     prediction.luma.forward(self.source, x, y)?
                 };
-                let separate_dc = prediction.mode == LumaPrediction::Sixteen;
-                for p in coordinates(
-                    *candidate.luma.levels.get(k).ok_or(Error::Internal)?,
-                    separate_dc,
-                ) {
+                for p in coordinates {
                     self.coordinate(
                         candidate,
                         prediction,
@@ -911,10 +1133,13 @@ impl Decision<'_> {
         for c in 0..2 {
             let tile = prediction.chroma.get(c).ok_or(Error::Internal)?;
             let source = self.csources.get(c).ok_or(Error::Internal)?;
+            let mut forwards = [None; 4];
             if REFINE_DC {
                 let mut sums = [0; 4];
-                for (k, sum) in sums.iter_mut().enumerate() {
-                    *sum = tile.forward(source, k % 2 * 4, k / 2 * 4)?.dc();
+                for (k, (sum, slot)) in sums.iter_mut().zip(&mut forwards).enumerate() {
+                    let forward = tile.forward(source, k % 2 * 4, k / 2 * 4)?;
+                    *sum = forward.dc();
+                    *slot = Some(forward);
                 }
                 let nearest = t::chroma_dc_nearest(sums, qp)?;
                 for (p, &level) in nearest.iter().enumerate().rev() {
@@ -929,17 +1154,24 @@ impl Decision<'_> {
                 }
             }
             if AC_COORDINATES != 0 {
-                for k in 0..4 {
-                    let coefficients = tile.forward(source, k % 2 * 4, k / 2 * 4)?;
-                    for p in coordinates(
-                        *candidate
+                for (k, forward) in forwards.iter().enumerate() {
+                    let coordinates = Coordinates::of(
+                        candidate
                             .chroma
                             .levels
                             .get(c)
                             .and_then(|blocks| blocks.get(k))
                             .ok_or(Error::Internal)?,
                         true,
-                    ) {
+                    );
+                    if coordinates.is_empty() {
+                        continue;
+                    }
+                    let coefficients = match forward {
+                        Some(forward) => *forward,
+                        None => tile.forward(source, k % 2 * 4, k / 2 * 4)?,
+                    };
+                    for p in coordinates {
                         self.coordinate(
                             candidate,
                             prediction,
@@ -978,6 +1210,33 @@ mod tests {
         let mut tile = Tile::empty();
         prediction.chroma(candidate, qp, c, &mut tile).unwrap();
         tile
+    }
+
+    #[test]
+    fn coordinates_are_the_last_small_levels_in_scan_order() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        for _ in 0..20_000 {
+            let levels: [i32; 16] = std::array::from_fn(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state % 7) as i32 - 3
+            });
+            for separate_dc in [false, true] {
+                let expected: Vec<usize> = t::SCAN
+                    .into_iter()
+                    .rev()
+                    .filter(|&p| {
+                        (!separate_dc || p != 0)
+                            && (AC_COORDINATES == 16 || (1..=2).contains(&levels[p].unsigned_abs()))
+                    })
+                    .take(AC_COORDINATES)
+                    .collect();
+                let coordinates = Coordinates::of(&levels, separate_dc);
+                assert_eq!(coordinates.is_empty(), expected.is_empty());
+                assert_eq!(coordinates.collect::<Vec<_>>(), expected, "{levels:?}");
+            }
+        }
     }
 
     #[test]
@@ -1178,10 +1437,10 @@ mod tests {
                     };
                     let mut changed = Tile::empty();
                     prediction
-                        .changed(&trial, qp, position, &mut changed)
+                        .changed(&trial, qp, position, &mut Inverses::new(), &mut changed)
+                        .unwrap()
+                        .copy(&mut partial, &changed)
                         .unwrap();
-                    let (x, y, n) = position.region(prediction.mode);
-                    partial.copy_block(&changed, x, y, n).unwrap();
                     assert_eq!(full.0, partial.0);
                 }
                 let objective = |candidate: &Candidate| {

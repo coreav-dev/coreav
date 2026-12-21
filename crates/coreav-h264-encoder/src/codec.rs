@@ -105,22 +105,56 @@ impl Tile {
     ) -> Result<()> {
         quant.reconstruct(levels, dc, &mut self.0, Self::at(x, y), STRIDE)
     }
+    /// Adds the residual `samples` of [`t::Residual::samples`] to the 4x4
+    /// block at `(x, y)`.
+    fn add(&mut self, x: usize, y: usize, samples: &[i32; 16]) -> Result<()> {
+        for (j, row) in samples.chunks_exact(4).enumerate() {
+            let at = Self::at(x, y + j);
+            let block = self
+                .0
+                .get_mut(at..)
+                .and_then(<[u8]>::first_chunk_mut::<4>)
+                .ok_or(Error::Internal)?;
+            for (sample, &r) in block.iter_mut().zip(row) {
+                *sample = (i32::from(*sample) + r).clamp(0, 255) as u8;
+            }
+        }
+        Ok(())
+    }
     fn code(&mut self, source: &Self, x: usize, y: usize, quant: &t::Quant) -> Result<[i32; 16]> {
         let levels = quant.levels(&self.forward(source, x, y)?, false);
         self.reconstruct(x, y, &levels, quant, None)?;
         Ok(levels)
     }
     fn error(&self, source: &Self, x: usize, y: usize, n: usize) -> Result<u64> {
-        let mut sum = 0;
-        for j in y..y + n {
-            for i in x..x + n {
-                let at = Self::at(i, j);
-                let d = i32::from(*source.0.get(at).ok_or(Error::Internal)?)
-                    - i32::from(*self.0.get(at).ok_or(Error::Internal)?);
-                sum += (d * d) as u64;
+        match n {
+            4 => self.squared::<4>(source, x, y),
+            8 => self.squared::<8>(source, x, y),
+            16 => self.squared::<16>(source, x, y),
+            _ => Err(Error::Internal),
+        }
+    }
+    fn squared<const N: usize>(&self, source: &Self, x: usize, y: usize) -> Result<u64> {
+        let start = Self::at(x, y);
+        let block = start..start + (N - 1) * STRIDE + N;
+        let source = source.0.get(block.clone()).ok_or(Error::Internal)?;
+        let samples = self.0.get(block).ok_or(Error::Internal)?;
+        let mut sum = 0u32;
+        for j in 0..N {
+            let a = source
+                .get(j * STRIDE..)
+                .and_then(<[u8]>::first_chunk::<N>)
+                .ok_or(Error::Internal)?;
+            let b = samples
+                .get(j * STRIDE..)
+                .and_then(<[u8]>::first_chunk::<N>)
+                .ok_or(Error::Internal)?;
+            for (&a, &b) in a.iter().zip(b) {
+                let d = u32::from(a.abs_diff(b));
+                sum += d * d;
             }
         }
-        Ok(sum)
+        Ok(u64::from(sum))
     }
 
     fn satd(&self, source: &Self, x: usize, y: usize, n: usize) -> Result<u64> {
