@@ -255,7 +255,9 @@ The rest of step 10 ranks every decision by CABAC rates instead of CAVLC table r
 - A rate is in 1/256 bit. `RATE` holds the information of the most and least probable symbol for each probability state, and `Contexts` keeps the pair for each context variable beside its state. The macroblock walk that the arithmetic coder runs is generic over a bin sink, so a rate estimate walks the same syntax as the final coding. `adapted_rates_predict_the_bits_the_engine_writes` checks estimates against the coder's output within 1%.
 - Each row starts from the slice's initial states. After a macroblock is chosen, only the residual context variables (coded_block_flag onward) adapt to its bins. Adapted macroblock-type, prediction-mode and coded-block-pattern states make the choice that adapted them cheaper again: on A they moved intra pictures from 16x16 to 4x4 prediction in flat areas (its two IDR pictures fell from 1,613 to 245 Intra 16x16 macroblocks at QP 22) and raised Y BD-rate by 0.7 to 5.6%, more the further the states adapted. A row's states depend only on its own decisions, so output is the same at every thread count.
 - Candidates are scored with states that do not adapt within the macroblock, so block rates add up and refinement updates the rate of one changed block (`changed_rate`).
-- mvd context variables keep their initial states, so `Contexts` tabulates mvd rates once per row and motion search reads them per probe.
+- mvd context variables keep their initial states, so `Contexts` tabulates mvd rates once per row and motion search reads them per probe. Significance-map and coeff_abs_level_minus1 rates are tables too, rebuilt after a chosen macroblock only for the residual contexts it adapted.
+- A candidate gets no rate when its distortion and one sign bin per nonzero level already cost more than the best candidate less the least rate of its other syntax.
+- Scoring counts no CAVLC rates. Clause A.3.1's limit for the CAVLC picture that a CABAC overflow falls back to is checked only for a candidate whose full cost wins: bounded first by groups of blocks, then block by block, and counted exactly only when both bounds pass 3,200 bits or a level may not be coded in CAVLC. The CAVLC counts that coding contexts and deblocking read are taken once for the chosen macroblock.
 - `Trials::Every`, the last resort when no shortlisted intra 4x4 pair is admitted, still ranks by CAVLC rate, so its choice fits clause A.3.1's limit in the CAVLC picture that a CABAC overflow falls back to.
 
 One reference run beside main ([df278b79](https://github.com/coreav-dev/coreav/commit/df278b797af3c18645708d26936c91d7a026c48f)), BD-rate against main per input and plane, percent:
@@ -264,12 +266,12 @@ One reference run beside main ([df278b79](https://github.com/coreav-dev/coreav/c
 |---|---:|---:|---:|
 | A | −0.65 | −1.04 | −1.88 |
 | B | −0.77 | −5.63 | −7.42 |
-| C | −1.22 | −11.43 | −6.56 |
-| D | −1.23 | −3.05 | −0.35 |
-| E | −0.50 | −4.26 | −0.51 |
-| Mean | −0.87 | −5.08 | −3.34 |
+| C | −1.31 | −11.45 | −6.52 |
+| D | −1.22 | −3.10 | −0.32 |
+| E | −0.50 | −4.27 | −0.55 |
+| Mean | −0.89 | −5.10 | −3.34 |
 
-The five-input mean on the weighted-PSNR curve is −1.53%. Against x264 medium with PSNR tuning, the mean BD-rate falls from +77.07% to +75.49% (Y) and from +73.39% to +70.56% (weighted). Instructions rise to 1.214 of main's, and wall time to 1.226 at one thread (1.14 to 1.35 per cell) and 1.208 at default threads. Estimating coefficient rates for every candidate is the largest added cost; scoring still counts CAVLC rates as well, because the fallback limit, CAVLC coding contexts and deblocking read those counts.
+The five-input mean on the weighted-PSNR curve is −1.55%. Against x264 medium with PSNR tuning, the mean BD-rate falls from +77.07% to +75.44% (Y) and from +73.39% to +70.52% (weighted). Instructions rise to 1.087 of main's (1.064 to 1.102 per cell), and wall time to 1.083 at one thread (range 1.06 to 1.12) and 1.069 at default threads (1.03 to 1.10). Estimating the coefficient rates of the candidates that are not pruned is the largest added cost.
 
 Each step runs the step 1 harness two or three times (about 35 minutes each on Actions). The open speed pull request that bundles a fused reconstruction kernel, dispatched intra prediction and a settled-split bound touches the same files as steps 2 and 3; it lands first, and step 2 starts from it.
 
