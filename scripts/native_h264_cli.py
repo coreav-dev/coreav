@@ -81,11 +81,50 @@ MP4_CONTAINERS = {b'moov', b'trak', b'mdia', b'minf', b'stbl', b'dinf', b'edts',
 VISUAL_SAMPLE_ENTRY = 78
 
 
+def avc_configuration(record):
+    """The fields of an AVCDecoderConfigurationRecord (ISO/IEC 14496-15
+    5.3.3.1) that do not depend on the coded samples, after checking the
+    rest against its own parameter sets: configurationVersion 1, the
+    reserved bits, profile, compatibility and level equal to bytes 1 to 3 of
+    every SPS, NAL-unit types 7 and 8, and nothing after the PPS list for
+    the profiles that carry no extension."""
+    def fail(reason):
+        raise ValueError(f'avcC: {reason}')
+
+    if len(record) < 7 or record[0] != 1:
+        fail('configurationVersion is not 1')
+    if record[4] & 0xFC != 0xFC or record[5] & 0xE0 != 0xE0:
+        fail('reserved bits are not set')
+    at, sets = 6, []
+    for kind, count in ((7, record[5] & 31), (8, None)):
+        if count is None:
+            if at >= len(record):
+                fail('missing PPS count')
+            count, at = record[at], at + 1
+        for _ in range(count):
+            if at + 2 > len(record):
+                fail('truncated parameter set length')
+            size = struct.unpack_from('>H', record, at)[0]
+            nal = record[at + 2:at + 2 + size]
+            if len(nal) != size or not nal or nal[0] & 31 != kind:
+                fail('malformed parameter set')
+            if kind == 7 and (len(nal) < 4 or bytes(nal[1:4]) != bytes(record[1:4])):
+                fail('profile, compatibility or level differs from its SPS')
+            sets.append(nal)
+            at += 2 + size
+    if not any(n[0] & 31 == 7 for n in sets) or not any(n[0] & 31 == 8 for n in sets):
+        fail('missing SPS or PPS')
+    if record[1] in (66, 77, 88) and at != len(record):
+        fail('bytes after the PPS list')
+    return bytes(record[0:1] + record[4:5] + bytes([record[5] & 0xE0])) + bytes(record[at:])
+
+
 def mp4_structure(data):
     """Every box of an MP4 file as (type, bytes or children), without what
     the coded H.264 samples decide: the bytes of `mdat`, the video track's
-    sample sizes, `avcC` and `btrt`, and every chunk offset. Box order,
-    every other byte, and the sample and chunk counts stay."""
+    sample sizes and `btrt`, every chunk offset, and the parameter sets and
+    profile fields of `avcC`, which are checked against its own SPS instead.
+    Box order, every other byte, and the sample and chunk counts stay."""
 
     def tree(start, end, video):
         nodes = []
@@ -100,7 +139,9 @@ def mp4_structure(data):
             elif kind == b'avc1' and video:
                 nodes.append((kind, bytes(data[at:at + VISUAL_SAMPLE_ENTRY]),
                               tree(at + VISUAL_SAMPLE_ENTRY, stop, video)))
-            elif kind == b'mdat' or (video and kind in (b'avcC', b'btrt')):
+            elif video and kind == b'avcC':
+                nodes.append((kind, avc_configuration(data[at:stop])))
+            elif kind == b'mdat' or (video and kind == b'btrt'):
                 nodes.append((kind, None))
             elif kind in (b'stco', b'co64'):
                 nodes.append((kind, bytes(data[at:at + 8])))

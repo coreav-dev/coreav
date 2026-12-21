@@ -577,7 +577,13 @@ class NativeCli(unittest.TestCase):
         def box(kind, body):
             return struct.pack('>I', 8 + len(body)) + kind + body
 
-        def mp4(config=b'config', sizes=(10, 20), offset=40, media=b'samples', video=b'vmhd', timing=1024,
+        def record(profile=77, reserved=0xFF, sps_profile=77, sets=((b'\x68\xce',),)):
+            sps = bytes([0x67, sps_profile, 0x40, 0x33, 0xab])
+            pps = b''.join(struct.pack('>H', len(n)) + n for n in sets[0])
+            return (bytes([1, profile, 0x40, 0x33, reserved, 0xE1]) + struct.pack('>H', len(sps)) + sps
+                    + bytes([len(sets[0])]) + pps)
+
+        def mp4(config=record(), sizes=(10, 20), offset=40, media=b'samples', video=b'vmhd', timing=1024,
                 audio=b'audio'):
             entry = box(b'avc1', bytes(78) + box(b'avcC', config) + box(b'pasp', struct.pack('>II', 1, 1)))
             stbl = box(b'stbl', box(b'stsd', bytes(4) + struct.pack('>I', 1) + entry)
@@ -592,8 +598,20 @@ class NativeCli(unittest.TestCase):
             return box(b'ftyp', b'isom') + box(b'moov', track + sound) + box(b'mdat', media + audio)
 
         original = cli.mp4_structure(mp4())
-        self.assertEqual(cli.mp4_structure(mp4(config=b'other configuration', sizes=(11, 25), offset=52,
-                                               media=b'other coded samples')), original)
+        self.assertEqual(cli.mp4_structure(mp4(config=record(sets=((b'\x68\xce', b'\x68\x4b\x01'),)),
+                                               sizes=(11, 25), offset=52, media=b'other coded samples')), original)
+        for config, reason in ((record(profile=66), 'profile, compatibility or level differs from its SPS'),
+                               (record(reserved=0xFC | 1), 'length size'),
+                               (record(reserved=3), 'reserved bits'),
+                               (b'\x02' + record()[1:], 'configurationVersion'),
+                               (record() + b'\0', 'bytes after the PPS list')):
+            with self.subTest(config=config):
+                if reason == 'length size':
+                    self.assertNotEqual(cli.mp4_structure(mp4(config=config)), original)
+                else:
+                    with self.assertRaisesRegex(ValueError, reason):
+                        cli.mp4_structure(mp4(config=config))
+        self.assertEqual(cli.mp4_structure(mp4(config=record(profile=66, sps_profile=66))), original)
         for change in (dict(video=b'free'), dict(timing=512), dict(sizes=(10, 20, 30)), dict(audio=b'longer audio')):
             with self.subTest(change=change):
                 self.assertNotEqual(cli.mp4_structure(mp4(**change)), original)
