@@ -53,16 +53,20 @@ def native_pair(candidate, baseline, command, *, env, group, label, groups, fact
 
 
 CODED_SAMPLE_FIELDS = {'format': {'filename', 'size', 'bit_rate'},
-                       'video_stream': {'profile', 'bit_rate', 'extradata_size', 'extradata_hash', 'mime_codec_string'},
-                       'video_packet': {'size', 'pos', 'data_hash'},
+                       'video_stream': {'profile', 'bit_rate', 'extradata_size', 'extradata_hash', 'mime_codec_string',
+                                        'has_b_frames'},
+                       'video_packet': {'size', 'pos', 'data_hash', 'pts', 'pts_time', 'dts', 'dts_time'},
                        'packet': {'pos'}}
 
 
 def container_facts(ffprobe, path):
     """What ffprobe reports of an MP4 file without what depends on the coded
     H.264 samples: their sizes, positions and hashes, the stream's profile,
-    codec string, bit rate and configuration, and the file's name, size and
-    bit rate. Every other packet keeps its data hash."""
+    codec string, bit rate, configuration and reorder depth, and the file's
+    name, size and bit rate. The coded pictures also decide their decode
+    order, so video packets give up their timestamps and the facts keep each
+    video stream's sorted presentation times instead. Every other packet
+    keeps its data hash."""
     info = json.loads(run([ffprobe, '-v', 'error', '-show_format', '-show_streams', '-show_packets',
                            '-show_data_hash', 'sha256', '-of', 'json', path]).stdout)
     video = {stream['index'] for stream in info['streams'] if stream.get('codec_name') == 'h264'}
@@ -74,7 +78,9 @@ def container_facts(ffprobe, path):
                 streams=[drop(stream, 'video_stream') if stream['index'] in video else stream
                          for stream in info['streams']],
                 packets=[drop(packet, 'video_packet' if packet['stream_index'] in video else 'packet')
-                         for packet in info['packets']])
+                         for packet in info['packets']],
+                presentation={index: sorted(int(packet['pts']) for packet in info['packets']
+                                            if packet['stream_index'] == index) for index in sorted(video)})
 
 
 MP4_CONTAINERS = {b'moov', b'trak', b'mdia', b'minf', b'stbl', b'dinf', b'edts', b'udta', b'mvex'}
@@ -119,12 +125,36 @@ def avc_configuration(record):
     return bytes(record[0:1] + record[4:5] + bytes([record[5] & 0xE0])) + bytes(record[at:])
 
 
+def edit_without_media_time(body):
+    """An `elst` body with every non-empty entry's media_time set to zero,
+    or None for a single entry at rate 1 that only shifts the media, which
+    a file without reordering states by leaving the edit list out."""
+    body = bytearray(body)
+    if len(body) < 8 or body[0] > 1:
+        raise ValueError('malformed edit list')
+    width = 8 if body[0] == 1 else 4
+    count = struct.unpack_from('>I', body, 4)[0]
+    if len(body) != 8 + count * (2 * width + 4):
+        raise ValueError('malformed edit list')
+    empty = b'\xff' * width
+    for entry in range(count):
+        at = 8 + entry * (2 * width + 4) + width
+        if body[at:at + width] != empty:
+            if count == 1 and body[at + width:at + width + 4] == b'\0\1\0\0':
+                return None
+            body[at:at + width] = bytes(width)
+    return bytes(body)
+
+
 def mp4_structure(data):
     """Every box of an MP4 file as (type, bytes or children), without what
     the coded H.264 samples decide: the bytes of `mdat`, the video track's
     sample sizes and `btrt`, every chunk offset, and the parameter sets and
     profile fields of `avcC`, which are checked against its own SPS instead.
-    Box order, every other byte, and the sample and chunk counts stay."""
+    The decode order the coded pictures choose also decides the video track's
+    `ctts` and its edit's media time, so both are left out, and so is an
+    edit that only shifts the media. Box order, every
+    other byte, and the sample and chunk counts stay."""
 
     def tree(start, end, video):
         nodes = []
@@ -133,7 +163,9 @@ def mp4_structure(data):
                 handler = track_boxes.child(data, track_boxes.child(data, (at, stop), b'mdia'), b'hdlr')
                 nodes.append((kind, tree(at, stop, handler is not None and data[handler[0] + 8:handler[0] + 12] == b'vide')))
             elif kind in MP4_CONTAINERS:
-                nodes.append((kind, tree(at, stop, video)))
+                children = tree(at, stop, video)
+                if not (video and kind == b'edts' and children == [(b'elst', None)]):
+                    nodes.append((kind, children))
             elif kind == b'stsd':
                 nodes.append((kind, bytes(data[at:at + 8]), tree(at + 8, stop, video)))
             elif kind == b'avc1' and video:
@@ -143,6 +175,10 @@ def mp4_structure(data):
                 nodes.append((kind, avc_configuration(data[at:stop])))
             elif kind == b'mdat' or (video and kind == b'btrt'):
                 nodes.append((kind, None))
+            elif video and kind == b'ctts':
+                continue
+            elif video and kind == b'elst':
+                nodes.append((kind, edit_without_media_time(data[at:stop])))
             elif kind in (b'stco', b'co64'):
                 nodes.append((kind, bytes(data[at:at + 8])))
             elif video and kind == b'stsz':

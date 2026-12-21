@@ -557,11 +557,16 @@ class NativeCli(unittest.TestCase):
     def test_container_facts_drop_only_what_the_coded_samples_decide(self):
         report = {'format': {'size': '10', 'bit_rate': '5', 'duration': '0.1', 'tags': {'major_brand': 'isom'}},
                   'streams': [{'index': 0, 'codec_name': 'h264', 'profile': 'Main', 'bit_rate': '4',
-                               'extradata_size': 40, 'width': 18, 'time_base': '1/15360'},
+                               'extradata_size': 40, 'width': 18, 'time_base': '1/15360', 'has_b_frames': 1},
                               {'index': 1, 'codec_name': 'aac', 'bit_rate': '3'}],
-                  'packets': [{'stream_index': 0, 'pts': 0, 'flags': 'K__', 'size': '9', 'pos': '48',
+                  'packets': [{'stream_index': 0, 'pts': 0, 'dts': -512, 'flags': 'K__', 'size': '9', 'pos': '48',
                                'data_hash': 'SHA256:aa'},
-                              {'stream_index': 1, 'pts': 0, 'size': '7', 'pos': '57', 'data_hash': 'SHA256:bb'}]}
+                              {'stream_index': 1, 'pts': 0, 'dts': 0, 'size': '7', 'pos': '57',
+                               'data_hash': 'SHA256:bb'},
+                              {'stream_index': 0, 'pts': 1024, 'dts': 0, 'flags': '___', 'size': '3', 'pos': '64',
+                               'data_hash': 'SHA256:cc'},
+                              {'stream_index': 0, 'pts': 512, 'dts': 512, 'flags': '___', 'size': '2', 'pos': '67',
+                               'data_hash': 'SHA256:dd'}]}
         result = mock.Mock(stdout=cli.json.dumps(report))
         with mock.patch.object(cli, 'run', return_value=result) as run:
             facts = cli.container_facts('ffprobe', 'out.mp4')
@@ -570,8 +575,10 @@ class NativeCli(unittest.TestCase):
             'format': {'duration': '0.1', 'tags': {'major_brand': 'isom'}},
             'streams': [{'index': 0, 'codec_name': 'h264', 'width': 18, 'time_base': '1/15360'},
                         {'index': 1, 'codec_name': 'aac', 'bit_rate': '3'}],
-            'packets': [{'stream_index': 0, 'pts': 0, 'flags': 'K__'},
-                        {'stream_index': 1, 'pts': 0, 'size': '7', 'data_hash': 'SHA256:bb'}]})
+            'packets': [{'stream_index': 0, 'flags': 'K__'},
+                        {'stream_index': 1, 'pts': 0, 'dts': 0, 'size': '7', 'data_hash': 'SHA256:bb'},
+                        {'stream_index': 0, 'flags': '___'}, {'stream_index': 0, 'flags': '___'}],
+            'presentation': {0: [0, 512, 1024]}})
 
     def test_mp4_structure_ignores_only_what_the_coded_samples_decide(self):
         def box(kind, body):
@@ -584,13 +591,17 @@ class NativeCli(unittest.TestCase):
                     + bytes([len(sets[0])]) + pps)
 
         def mp4(config=record(), sizes=(10, 20), offset=40, media=b'samples', video=b'vmhd', timing=1024,
-                audio=b'audio'):
+                audio=b'audio', edits=None, composition=None):
             entry = box(b'avc1', bytes(78) + box(b'avcC', config) + box(b'pasp', struct.pack('>II', 1, 1)))
+            edts = b'' if edits is None else box(b'edts', box(b'elst', struct.pack('>II', 0, len(edits)) + b''.join(
+                struct.pack('>IiI', *edit) for edit in edits)))
+            ctts = b'' if composition is None else box(b'ctts', struct.pack('>II', 0, len(composition)) + b''.join(
+                struct.pack('>II', 1, value) for value in composition))
             stbl = box(b'stbl', box(b'stsd', bytes(4) + struct.pack('>I', 1) + entry)
-                       + box(b'stts', struct.pack('>IIII', 0, 1, 2, timing))
+                       + box(b'stts', struct.pack('>IIII', 0, 1, 2, timing)) + ctts
                        + box(b'stsz', struct.pack('>III', 0, 0, len(sizes)) + struct.pack(f'>{len(sizes)}I', *sizes))
                        + box(b'stco', struct.pack('>III', 0, 1, offset)))
-            track = box(b'trak', box(b'mdia', box(b'hdlr', bytes(8) + b'vide' + bytes(13))
+            track = box(b'trak', edts + box(b'mdia', box(b'hdlr', bytes(8) + b'vide' + bytes(13))
                                      + box(b'minf', box(video, bytes(12)) + stbl)))
             sound = box(b'trak', box(b'mdia', box(b'hdlr', bytes(8) + b'soun' + bytes(13))
                                      + box(b'minf', box(b'stbl', box(b'stsz', struct.pack('>IIII', 0, 0, 1, len(audio)))
@@ -612,7 +623,11 @@ class NativeCli(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, reason):
                         cli.mp4_structure(mp4(config=config))
         self.assertEqual(cli.mp4_structure(mp4(config=record(profile=66, sps_profile=66))), original)
-        for change in (dict(video=b'free'), dict(timing=512), dict(sizes=(10, 20, 30)), dict(audio=b'longer audio')):
+        self.assertEqual(cli.mp4_structure(mp4(edits=[(160, 512, 0x10000)], composition=(512, 1024))), original)
+        self.assertEqual(cli.mp4_structure(mp4(edits=[(40, -1, 0x10000), (160, 512, 0x10000)])),
+                         cli.mp4_structure(mp4(edits=[(40, -1, 0x10000), (160, 0, 0x10000)])))
+        for change in (dict(video=b'free'), dict(timing=512), dict(sizes=(10, 20, 30)), dict(audio=b'longer audio'),
+                       dict(edits=[(160, 512, 0x20000)]), dict(edits=[(40, -1, 0x10000), (160, 0, 0x10000)])):
             with self.subTest(change=change):
                 self.assertNotEqual(cli.mp4_structure(mp4(**change)), original)
 
