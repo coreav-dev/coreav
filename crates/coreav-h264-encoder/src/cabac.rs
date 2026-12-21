@@ -100,6 +100,9 @@ impl Engine {
     }
 
     fn emit(&mut self, bit: u32) {
+        if self.fault.is_some() {
+            return;
+        }
         self.byte = self.byte << 1 | bit;
         self.filled += 1;
         if self.filled == 8 {
@@ -230,7 +233,7 @@ impl Engine {
     /// The slice data after end_of_slice_flag, byte aligned, and the number
     /// of bins it codes.
     pub(super) fn finish(mut self) -> Result<(Vec<u8>, usize)> {
-        while self.filled != 0 {
+        while self.filled != 0 && self.fault.is_none() {
             self.emit(0);
         }
         match self.fault {

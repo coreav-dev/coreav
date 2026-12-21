@@ -625,6 +625,49 @@ fn a_small_textured_picture_uses_the_level_ceiling_not_a_raw_size_fraction() {
 }
 
 #[test]
+fn every_access_unit_byte_cap_below_the_coded_size_is_a_prompt_refusal() {
+    let mut bytes = [0u8; 384];
+    let mut state = 42u32;
+    for byte in &mut bytes {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        *byte = (state >> 24) as u8;
+    }
+    let picture = Picture {
+        y: Plane::new(&bytes[..256], 16, 16, 16).unwrap(),
+        cb: Plane::new(&bytes[256..320], 8, 8, 8).unwrap(),
+        cr: Plane::new(&bytes[320..], 8, 8, 8).unwrap(),
+    };
+    let size = |cap| {
+        let limits = Limits {
+            access_unit_bytes: cap,
+            ..Limits::default()
+        };
+        let mut encoder = Encoder::with_threads(settings(16, 16, 28), limits, 1).unwrap();
+        encoder
+            .encode(picture)
+            .map(|au| au.nals.iter().map(Vec::len).sum::<usize>())
+    };
+    let total = size(Limits::default().access_unit_bytes).unwrap();
+    for cap in 1..total + 8 {
+        let start = std::time::Instant::now();
+        let result = size(cap);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "cap {cap}"
+        );
+        assert_eq!(
+            result,
+            if cap < total {
+                Err(Error::Limit)
+            } else {
+                Ok(total)
+            },
+            "cap {cap}"
+        );
+    }
+}
+
+#[test]
 fn dense_low_qp_content_is_refused_without_advancing_sequence_state() {
     let bytes = dense_bytes();
     let dense = Picture {
