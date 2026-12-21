@@ -32,12 +32,9 @@ const TC0_2: [u8; 52] = [
 /// take luma edges 0 and 2.
 pub(crate) type Strengths = [[u32; 4]; 2];
 
-/// A macroblock as the strength derivation reads it.
 #[derive(Clone, Copy)]
 pub(crate) struct Side<'a> {
     pub(crate) motion: &'a MotionMb,
-    /// Bit `i` for the 4x4 luma block `i` in raster order that holds a
-    /// non-zero coefficient.
     pub(crate) nonzero: u16,
 }
 
@@ -48,8 +45,6 @@ pub(crate) fn nonzero(counts: &[u8; 16]) -> u16 {
         .fold(0, |mask, (i, &count)| mask | (u16::from(count != 0) << i))
 }
 
-/// 1 where two blocks' vectors differ by four quarter samples or more in
-/// either component (clause 8.7.2.1).
 fn far(p: &Mv, q: &Mv) -> u16 {
     let apart = |d: i32| d.wrapping_add(3) as u32 > 6;
     u16::from(apart(q.x.wrapping_sub(p.x)) | apart(q.y.wrapping_sub(p.y)))
@@ -116,8 +111,6 @@ pub(crate) fn strengths(q: Side<'_>, left: Option<Side<'_>>, top: Option<Side<'_
     [direction::<true>(q, left), direction::<false>(q, top)]
 }
 
-/// Filters macroblock rows `rows` of one plane, each macroblock's edges
-/// with the strengths `strengths` gives it.
 pub(crate) fn rows(
     data: &mut [u8],
     width: usize,
