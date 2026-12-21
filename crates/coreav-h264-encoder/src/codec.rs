@@ -309,27 +309,39 @@ fn written_block(mode: Option<(u8, u8)>, block: Block<'_>, nc: i32) -> Result<(u
     Ok((writer.len, total))
 }
 
+/// A mask of the coefficients of a block whose DC is coded apart.
+const AC: [i32; 16] = [
+    0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+];
+
+/// A mask of every coefficient of a block.
+const ALL: [i32; 16] = [-1; 16];
+
+/// The mask of the coded coefficients of a block, without its first when
+/// `skip`.
+fn coded_mask(skip: bool) -> &'static [i32; 16] {
+    if skip { &AC } else { &ALL }
+}
+
 fn patterns(luma: &Luma, chroma: &Chroma, intra16: bool) -> (u8, u8) {
-    let any = |levels: &[i32; 16], skip: usize| {
-        levels.iter().skip(skip).fold(0, |any, &level| any | level) != 0
+    let any = |blocks: &[[i32; 16]], mask: &[i32; 16]| {
+        blocks.iter().fold(0, |any, levels| {
+            levels
+                .iter()
+                .zip(mask)
+                .fold(any, |any, (&level, &mask)| any | (level & mask))
+        }) != 0
     };
     let mut y = 0;
     for (group, blocks) in luma.levels.chunks_exact(4).enumerate() {
-        if blocks.iter().fold(false, |coded, levels| {
-            coded | any(levels, usize::from(intra16))
-        }) {
+        if any(blocks, coded_mask(intra16)) {
             y |= 1 << group;
         }
     }
     if intra16 && y != 0 {
         y = 15;
     }
-    let c = if chroma
-        .levels
-        .as_flattened()
-        .iter()
-        .fold(false, |coded, levels| coded | any(levels, 1))
-    {
+    let c = if any(chroma.levels.as_flattened(), &AC) {
         2
     } else if chroma
         .dc
@@ -550,13 +562,18 @@ fn level_bound(level: u32) -> usize {
     }
 }
 
-/// The CAVLC TotalCoeff of the coefficients `levels` of a residual block,
+/// The CAVLC TotalCoeff of the coefficients `levels` under `mask` of a block,
 /// and the most CAVLC bits of its levels and of its syntax beside an empty
 /// block's. The bitwise or of the absolute levels is at least the largest.
-fn block_bound(levels: &[i32]) -> (u8, usize) {
-    let (total, wide) = levels.iter().fold((0u32, 0u32), |(total, wide), &level| {
-        (total + u32::from(level != 0), wide | level.unsigned_abs())
-    });
+fn block_bound(levels: &[i32], mask: &[i32; 16]) -> (u8, usize) {
+    let (total, wide) =
+        levels
+            .iter()
+            .zip(mask)
+            .fold((0u32, 0u32), |(total, wide), (&level, &mask)| {
+                let level = level & mask;
+                (total + u32::from(level != 0), wide | level.unsigned_abs())
+            });
     let bound = if total == 0 {
         0
     } else {
@@ -567,12 +584,10 @@ fn block_bound(levels: &[i32]) -> (u8, usize) {
 
 /// The CAVLC TotalCoeff of each residual block of a macroblock layer,
 /// indexed as in [`levels::block`], a bit for each block that has one, and
-/// the [`block_bound`] of each block and their sum.
-#[derive(Clone)]
+/// the sum of the [`block_bound`] of the blocks.
 struct Residuals {
     totals: [u8; 27],
     active: u32,
-    bounds: [usize; 27],
     bound: usize,
 }
 
@@ -581,23 +596,29 @@ impl Residuals {
         let mut residuals = Self {
             totals: [0; 27],
             active: 0,
-            bounds: [0; 27],
             bound: 0,
         };
-        for index in usize::from(!intra16)..27 {
-            let (total, bound) = block_bound(coded(levels::block(luma, chroma, intra16, index)?));
-            residuals.set(index, total, bound)?;
+        if intra16 {
+            residuals.add(0, &luma.dc, &ALL)?;
+        }
+        for (index, levels) in (1..).zip(&luma.levels) {
+            residuals.add(index, levels, coded_mask(intra16))?;
+        }
+        for (index, levels) in (17..).zip(&chroma.dc) {
+            residuals.add(index, levels, &ALL)?;
+        }
+        for (index, levels) in (19..).zip(chroma.levels.as_flattened()) {
+            residuals.add(index, levels, &AC)?;
         }
         Ok(residuals)
     }
 
-    fn set(&mut self, index: usize, total: u8, bound: usize) -> Result<()> {
+    /// Adds the block `index` of the coefficients `levels` under `mask`.
+    fn add(&mut self, index: usize, levels: &[i32], mask: &[i32; 16]) -> Result<()> {
+        let (total, bound) = block_bound(levels, mask);
         *self.totals.get_mut(index).ok_or(Error::Internal)? = total;
-        let bit = 1u32 << index;
-        self.active = (self.active & !bit) | if total == 0 { 0 } else { bit };
-        let slot = self.bounds.get_mut(index).ok_or(Error::Internal)?;
-        self.bound = self.bound - *slot + bound;
-        *slot = bound;
+        self.active |= u32::from(total != 0) << index;
+        self.bound += bound;
         Ok(())
     }
 
@@ -646,7 +667,7 @@ fn coded(block: Block<'_>) -> &[i32] {
 fn total(block: Block<'_>) -> u8 {
     coded(block)
         .iter()
-        .fold(0, |total, &level| total + u8::from(level != 0))
+        .fold(0u32, |total, &level| total + u32::from(level != 0)) as u8
 }
 
 /// The CAVLC coefficient count of the residual block `index` of
@@ -1315,6 +1336,9 @@ struct Workspace {
     prediction: levels::Prediction,
     scratch: Tile,
     contexts: Option<cabac::Contexts>,
+    /// The initial context states of the last slice QP and table, that
+    /// each row starts from.
+    initial: Option<((u8, usize), cabac::Contexts)>,
 }
 
 impl Default for Workspace {
@@ -1325,6 +1349,7 @@ impl Default for Workspace {
             prediction: levels::Prediction::empty(),
             scratch: Tile::empty(),
             contexts: None,
+            initial: None,
         }
     }
 }

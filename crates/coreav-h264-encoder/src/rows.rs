@@ -167,13 +167,21 @@ pub(super) fn decide(
                 prediction,
                 scratch,
                 contexts,
+                initial,
             } = workspace;
             if mx == 0 {
                 *contexts = None;
             }
             let row_contexts = match contexts {
                 Some(contexts) => contexts,
-                None => contexts.insert(cabac::Contexts::new(slice.qp, usize::from(!slice.idr))?),
+                None => {
+                    let key = (slice.qp, usize::from(!slice.idr));
+                    let start = match initial {
+                        Some((cached, start)) if *cached == key => start,
+                        _ => &initial.insert((key, cabac::Contexts::new(key.0, key.1)?)).1,
+                    };
+                    contexts.insert(start.clone())
+                }
             };
             let decision = Decision {
                 source: &source,

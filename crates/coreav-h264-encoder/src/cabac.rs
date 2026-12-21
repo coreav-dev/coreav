@@ -95,49 +95,7 @@ pub(super) trait Bins: Sized {
     /// The significance map and levels of a coded block, after its
     /// coded_block_flag.
     fn coefficients(&mut self, category: Category, levels: &[i32]) {
-        let cat = category.index();
-        let offset = |table: &[u16; 14]| usize::from(*table.get(cat).unwrap_or(&0));
-        let Some(last) = levels.iter().rposition(|&l| l != 0) else {
-            return;
-        };
-        let significant = SIGNIFICANT + offset(&tables::BLOCK_CAT_OFFSET_SIGNIFICANT_COEFF_FLAG);
-        let final_ = LAST + offset(&tables::BLOCK_CAT_OFFSET_LAST_SIGNIFICANT_COEFF_FLAG);
-        if category == Category::ChromaDc {
-            for (i, &level) in levels.iter().enumerate().take(levels.len() - 1) {
-                let inc = i.min(2);
-                self.decision(significant + inc, level != 0);
-                if level != 0 {
-                    self.decision(final_ + inc, i == last);
-                    if i == last {
-                        break;
-                    }
-                }
-            }
-        } else {
-            self.significance(significant, final_, levels, last);
-        }
-        let base = LEVEL + level_offset(cat);
-        let limit = level_limit(cat);
-        let (mut ones, mut greater) = (0usize, 0usize);
-        for &level in levels.iter().take(last + 1).rev().filter(|&&l| l != 0) {
-            let value = level.unsigned_abs() - 1;
-            let first = if greater != 0 { 0 } else { (1 + ones).min(4) };
-            self.decision(base + first, value > 0);
-            if value > 0 {
-                let context = base + 5 + greater.min(limit);
-                let prefix = value.min(14);
-                self.repeat(context, true, prefix - 1);
-                if prefix < 14 {
-                    self.decision(context, false);
-                } else {
-                    self.exp_golomb(value - 14, 0);
-                }
-                greater += 1;
-            } else {
-                ones += 1;
-            }
-            self.bypass(level < 0);
-        }
+        coefficient_bins(self, category, levels);
     }
 
     /// mvd_l0 `value` with the context variables from `base` and ctxIdxInc
@@ -158,6 +116,54 @@ pub(super) trait Bins: Sized {
             k -= 1;
             self.bypass(value >> k & 1 == 1);
         }
+    }
+}
+
+/// The bins of the significance map and levels of a coded block, after its
+/// coded_block_flag.
+fn coefficient_bins(bins: &mut impl Bins, category: Category, levels: &[i32]) {
+    let cat = category.index();
+    let offset = |table: &[u16; 14]| usize::from(*table.get(cat).unwrap_or(&0));
+    let Some(last) = levels.iter().rposition(|&l| l != 0) else {
+        return;
+    };
+    let significant = SIGNIFICANT + offset(&tables::BLOCK_CAT_OFFSET_SIGNIFICANT_COEFF_FLAG);
+    let final_ = LAST + offset(&tables::BLOCK_CAT_OFFSET_LAST_SIGNIFICANT_COEFF_FLAG);
+    if category == Category::ChromaDc {
+        for (i, &level) in levels.iter().enumerate().take(levels.len() - 1) {
+            let inc = i.min(2);
+            bins.decision(significant + inc, level != 0);
+            if level != 0 {
+                bins.decision(final_ + inc, i == last);
+                if i == last {
+                    break;
+                }
+            }
+        }
+    } else {
+        bins.significance(significant, final_, levels, last);
+    }
+    let base = LEVEL + level_offset(cat);
+    let limit = level_limit(cat);
+    let (mut ones, mut greater) = (0usize, 0usize);
+    for &level in levels.iter().take(last + 1).rev().filter(|&&l| l != 0) {
+        let value = level.unsigned_abs() - 1;
+        let first = if greater != 0 { 0 } else { (1 + ones).min(4) };
+        bins.decision(base + first, value > 0);
+        if value > 0 {
+            let context = base + 5 + greater.min(limit);
+            let prefix = value.min(14);
+            bins.repeat(context, true, prefix - 1);
+            if prefix < 14 {
+                bins.decision(context, false);
+            } else {
+                bins.exp_golomb(value - 14, 0);
+            }
+            greater += 1;
+        } else {
+            ones += 1;
+        }
+        bins.bypass(level < 0);
     }
 }
 
@@ -227,6 +233,9 @@ pub(super) struct Contexts {
     /// the prefix of larger values, with its sign, for each category and each
     /// state of [`LevelState`].
     levels: [[[u32; 15]; LevelState::COUNT]; 5],
+    /// A bit for each category whose level rates and, as bit 5, for the
+    /// significance rates that adapted states have left stale.
+    stale: u8,
 }
 
 /// The contexts that the next coeff_abs_level_minus1 of a block takes
@@ -271,8 +280,9 @@ impl Contexts {
             zeros: [0; FLAGS + 1],
             flags: [[0; 2]; FLAGS],
             levels: [[[0; 15]; LevelState::COUNT]; 5],
+            stale: 0x3f,
         };
-        contexts.significance();
+        contexts.refresh();
         let mut mvd = contexts.mvd;
         for (base, rows) in MVD.into_iter().zip(&mut mvd) {
             for (inc, row) in rows.iter_mut().enumerate() {
@@ -287,7 +297,39 @@ impl Contexts {
         Ok(contexts)
     }
 
-    fn significance(&mut self) {
+    /// Rebuilds the stale significance and level rate tables.
+    fn refresh(&mut self) {
+        let stale = std::mem::take(&mut self.stale);
+        if stale & 0x20 != 0 {
+            self.map();
+        }
+        for (cat, states) in self.levels.iter_mut().enumerate() {
+            if stale >> cat & 1 == 0 {
+                continue;
+            }
+            let base = LEVEL + level_offset(cat);
+            let limit = level_limit(cat);
+            for (state, values) in states.iter_mut().enumerate() {
+                let (first, rest) = LevelState(state).increments(limit);
+                let pair = |context: usize| self.rates.get(context).copied().unwrap_or([0, 0]);
+                let [zero, one] = pair(base + first).map(u32::from);
+                let [stop, more] = pair(base + 5 + rest).map(u32::from);
+                let mut prefix = one + BIT;
+                for (value, rate) in values.iter_mut().enumerate() {
+                    *rate = match value {
+                        0 => zero + BIT,
+                        14 => prefix,
+                        _ => prefix + stop,
+                    };
+                    if value != 0 {
+                        prefix += more;
+                    }
+                }
+            }
+        }
+    }
+
+    fn map(&mut self) {
         let (Some(map), Some(ends)) = (
             self.rates.get(SIGNIFICANT..LAST),
             self.rates.get(LAST..LAST + FLAGS),
@@ -311,27 +353,6 @@ impl Contexts {
         }
         if let Some(last) = self.zeros.last_mut() {
             *last = sum;
-        }
-        for (cat, states) in self.levels.iter_mut().enumerate() {
-            let base = LEVEL + level_offset(cat);
-            let limit = level_limit(cat);
-            for (state, values) in states.iter_mut().enumerate() {
-                let (first, rest) = LevelState(state).increments(limit);
-                let pair = |context: usize| self.rates.get(context).copied().unwrap_or([0, 0]);
-                let [zero, one] = pair(base + first).map(u32::from);
-                let [stop, more] = pair(base + 5 + rest).map(u32::from);
-                let mut prefix = one + BIT;
-                for (value, rate) in values.iter_mut().enumerate() {
-                    *rate = match value {
-                        0 => zero + BIT,
-                        14 => prefix,
-                        _ => prefix + stop,
-                    };
-                    if value != 0 {
-                        prefix += more;
-                    }
-                }
-            }
         }
     }
 
@@ -388,7 +409,7 @@ pub(super) struct Residual<'a>(&'a mut Contexts);
 
 impl Drop for Residual<'_> {
     fn drop(&mut self) {
-        self.0.significance();
+        self.0.refresh();
     }
 }
 
@@ -402,6 +423,11 @@ impl Bins for Residual<'_> {
     fn bypass(&mut self, _: bool) {}
 
     fn terminate(&mut self, _: bool) {}
+
+    fn coefficients(&mut self, category: Category, levels: &[i32]) {
+        self.0.stale |= 0x20 | 1 << category.index();
+        coefficient_bins(self, category, levels);
+    }
 }
 
 /// One bit in the unit of [`Estimate::rate`].
