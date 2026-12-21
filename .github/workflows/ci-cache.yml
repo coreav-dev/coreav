@@ -1,0 +1,31 @@
+name: ci-cache
+
+# workflow-check: not required
+
+# Starts a manual run of ci.yml on main once a day, so that every job saves
+# its caches from main. A push to main that the merge queue has already
+# tested skips most jobs (docs/design/ci-checks.md, "The merge queue"), so
+# without this run their Rust caches and encoder programs are never saved
+# from main, and a pull request, whose own entries no other ref can read,
+# starts them cold.
+
+on:
+  schedule:
+    - cron: '40 18 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  refresh:
+    if: github.repository == 'coreav-dev/coreav'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Start ci.yml on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref main

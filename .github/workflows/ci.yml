@@ -247,9 +247,9 @@ jobs:
       # (scripts/oracle-ffmpeg.env), its source deleted after the build.
       # With `CI` set the tests
       # fail instead of skipping when either is missing.
-      - name: Cache the encoder programs
+      - name: Restore the encoder programs
         id: encoders-cache
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: ${{ runner.temp }}/coreav-encoders
           key: linux-x64-encoders-${{ hashFiles('scripts/oracle-ffmpeg.env', 'scripts/install-oracle-ffmpeg.sh', 'scripts/install-x264.sh') }}
@@ -267,6 +267,14 @@ jobs:
           echo "COREAV_FFMPEG=$RUNNER_TEMP/coreav-encoders/ffmpeg" >> "$GITHUB_ENV"
           echo "COREAV_FFPROBE=$RUNNER_TEMP/coreav-encoders/ffprobe" >> "$GITHUB_ENV"
           echo "$RUNNER_TEMP/coreav-encoders" >> "$GITHUB_PATH"
+      # Saved from main only: an entry saved from a pull request or a merge
+      # group can be read by no other ref, and each one repeats main's.
+      - name: Save the encoder programs
+        if: github.ref == 'refs/heads/main' && steps.encoders-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/coreav-encoders
+          key: ${{ steps.encoders-cache.outputs.cache-primary-key }}
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # The H.264 decoder's safe mode, without its default feature `fast`
       # (docs/design/h264.md).
@@ -395,9 +403,9 @@ jobs:
       # (scripts/oracle-ffmpeg.env), its source deleted after the build.
       # With `CI` set the tests
       # fail instead of skipping when either is missing.
-      - name: Cache the encoder programs
+      - name: Restore the encoder programs
         id: encoders-cache
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: ${{ runner.temp }}/coreav-encoders
           key: linux-x64-encoders-${{ hashFiles('scripts/oracle-ffmpeg.env', 'scripts/install-oracle-ffmpeg.sh', 'scripts/install-x264.sh') }}
@@ -2360,6 +2368,8 @@ jobs:
           # codegen unit), so the builds run side by side, each in its own
           # target directory, and the step waits for every one of them.
           builds=()
+          base_decoder=false
+          head_decoder=false
           if [ "$COMPARE" = true ]; then
             # The merge commit's first parent: what the pull request merges
             # into, as of this run. A merge group's base is main's tip or the
@@ -2394,6 +2404,7 @@ jobs:
                 --features "$FEATURES" --target-dir "$RUNNER_TEMP/base-decoder-target") \
                 > "$RUNNER_TEMP/build-base-decoder.log" 2>&1 &
               builds+=("$!:base-decoder")
+              base_decoder=true
             fi
           fi
           cargo build --locked --profile dist -p coreav-cli --bin coreav \
@@ -2409,6 +2420,7 @@ jobs:
             cargo build --locked --profile dist -p coreav-cli --bin coreav --features ffmpeg-fallback,aac \
               --target-dir target/decoder > "$RUNNER_TEMP/build-head-decoder.log" 2>&1 &
             builds+=("$!:head-decoder")
+            head_decoder=true
           fi
           failed=0
           for build in "${builds[@]}"; do
@@ -2426,13 +2438,13 @@ jobs:
           [ "$failed" -eq 0 ] || exit 1
           if [ "$COMPARE" = true ]; then
             cp "$RUNNER_TEMP/base-target/$PROFILE/coreav" "$RUNNER_TEMP/coreav-base"
-            if [ -f "$RUNNER_TEMP/base-decoder-target/$PROFILE/coreav" ]; then
+            if [ "$base_decoder" = true ]; then
               cp "$RUNNER_TEMP/base-decoder-target/$PROFILE/coreav" "$RUNNER_TEMP/coreav-base-decoder"
               echo "BASE_DECODER=--decoder-coreav $RUNNER_TEMP/coreav-base-decoder" >> "$GITHUB_ENV"
             fi
             echo "BASE=$BASE" >> "$GITHUB_ENV"
           fi
-          if [ -f target/decoder/dist/coreav ] && grep -q '^ffmpeg-fallback' crates/coreav-cli/Cargo.toml; then
+          if [ "$head_decoder" = true ]; then
             echo "DECODER=--decoder-coreav $GITHUB_WORKSPACE/target/decoder/dist/coreav" >> "$GITHUB_ENV"
           fi
           # Two builds of different code give two binaries, unless the change
@@ -2569,7 +2581,9 @@ jobs:
         with:
           key: svt-av1
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+      - name: Restore the pinned static encoder and decoder
+        id: svt-av1-cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: ${{ runner.temp }}/svt-av1
           key: svt-av1-linux-x64-${{ hashFiles('scripts/encoders/svt-av1/build.py', 'scripts/svt-av1-notices.json') }}
@@ -2580,6 +2594,13 @@ jobs:
             python3 scripts/encoders/svt-av1/build.py --target x86_64-unknown-linux-musl --prefix "$RUNNER_TEMP/svt-av1" --jobs 2
           fi
           packages/cli/scripts/codecs.sh x86_64-unknown-linux-musl "$RUNNER_TEMP/dav1d" dav1d
+      # From main only, as the encoder programs above.
+      - name: Save the pinned static encoder and decoder
+        if: github.ref == 'refs/heads/main' && steps.svt-av1-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/svt-av1
+          key: ${{ steps.svt-av1-cache.outputs.cache-primary-key }}
       - uses: ./.github/actions/oracle-cache
       - run: scripts/install-ci-oracle-ffmpeg.sh "$RUNNER_TEMP/coreav-oracle-bin"
       - name: Test AV1 frame ownership and worker protocol
