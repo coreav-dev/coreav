@@ -947,6 +947,12 @@ impl Decision<'_> {
             }
         }
         candidate.key.cost = self.cost(refinement.errors.iter().sum(), candidate.key.rate)?;
+        candidate.state.counts = [[0; 16]; 3];
+        for (index, &total) in refinement.totals.iter().enumerate() {
+            if let Some(count) = count_slot(&mut candidate.state.counts, index) {
+                *count = total;
+            }
+        }
         Ok(())
     }
 }

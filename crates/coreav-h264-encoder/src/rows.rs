@@ -224,7 +224,8 @@ pub(super) fn decide(
             let available = intra_availability(border);
             decision.intra(slots, &base, &cbases, available, scope, &mut refusal)?;
             let candidate = slots.best_mut().ok_or(refusal)?;
-            if candidate.refinable() {
+            let refined = candidate.refinable();
+            if refined {
                 prediction.reset(
                     candidate,
                     &base,
@@ -237,12 +238,24 @@ pub(super) fn decide(
             }
             let inter = candidate.inter.as_ref();
             if !inter.is_some_and(|i| i.skip) {
-                candidate.state.counts = Residuals::new(
-                    &candidate.luma,
-                    &candidate.chroma,
-                    inter.is_none() && candidate.luma.mode.is_some(),
-                )?
-                .counts();
+                if !refined {
+                    candidate.state.counts = Residuals::new(
+                        &candidate.luma,
+                        &candidate.chroma,
+                        inter.is_none() && candidate.luma.mode.is_some(),
+                    )?
+                    .counts();
+                }
+                #[cfg(test)]
+                assert_eq!(
+                    Residuals::new(
+                        &candidate.luma,
+                        &candidate.chroma,
+                        inter.is_none() && candidate.luma.mode.is_some(),
+                    )
+                    .map(|residuals| residuals.counts()),
+                    Ok(candidate.state.counts)
+                );
                 row_contexts.residual().macroblock(
                     &candidate.luma,
                     &candidate.chroma,
