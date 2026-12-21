@@ -225,7 +225,7 @@ def terminal_duration(data, ticks):
 
 def sps_metadata(nal):
     r = syntax.rbsp(nal)
-    same(r.u(24), 0x42c033, 'native SPS profile constraints and level')
+    same(r.u(24), 0x4d4033, 'native SPS profile constraints and level')
     same([r.ue() for _ in range(4)], [0, 0, 2, 1], 'native SPS fixed fields')
     same(r.u(1), 0, 'frame number gaps')
     r.ue()

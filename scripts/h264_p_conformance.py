@@ -98,7 +98,7 @@ def residual_block(r, maximum, nc, tables):
         prefix = 0
         while r.u(1) == 0:
             prefix += 1
-            bounded(prefix, 0, 15, 'Constrained Baseline level_prefix')
+            bounded(prefix, 0, 15, 'Main profile level_prefix')
         size = 4 if prefix == 14 and suffix == 0 else prefix - 3 if prefix >= 15 else suffix
         code = (min(15, prefix) << suffix) + r.u(size)
         if prefix >= 15 and suffix == 0:
