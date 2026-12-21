@@ -130,6 +130,8 @@ jobs:
           cp target/release/coreav "$RUNNER_TEMP/external-base"
           cargo build --locked --release -p coreav-cli --features native-h264-encoder,native-h264
           cp target/release/coreav "$RUNNER_TEMP/native-base"
+          cargo build --locked --release -p coreav-h264-encoder --features full --example p
+          cp target/release/examples/p "$RUNNER_TEMP/p-base"
       - name: Keep native encoding out of default and release builds
         run: |
           set -euo pipefail
@@ -174,6 +176,7 @@ jobs:
             --baseline-native "$RUNNER_TEMP/native-base" \
             --baseline-revision "$(git -C ../baseline rev-parse HEAD)" \
             --driver target/release/examples/p \
+            --baseline-driver "$RUNNER_TEMP/p-base" \
             --ffmpeg "$RUNNER_TEMP/cli-oracles/ffmpeg" \
             --output "$RUNNER_TEMP/native-cli"
       - name: Retain encoder timeout and staging regressions

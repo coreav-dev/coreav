@@ -32,7 +32,10 @@ def same(actual, expected, label):
         raise ValueError(f'{label} differs')
 
 
-def native_pair(candidate, baseline, command, *, env, group, label, groups):
+def native_pair(candidate, baseline, command, *, env, group, label, groups, facts=None):
+    """Runs one native command with the candidate and the base binary and
+    compares the MP4 files: whole bytes, or, when the encoder's own output
+    changed, `facts` of each file that exclude the coded H.264 samples."""
     output = Path(command[-1])
     previous = output.with_name(output.stem + '.baseline' + output.suffix)
     for executable, destination in ((candidate, output), (baseline, previous)):
@@ -40,8 +43,54 @@ def native_pair(candidate, baseline, command, *, env, group, label, groups):
             run([executable, '--native-h264-encoder', 'ffmpeg', *command[:-1], destination], env=env)
         except ValueError as error:
             raise ValueError(f'actual-base/{group}/{label}: {error}') from error
-    same(output.read_bytes(), previous.read_bytes(), f'actual-base/{group}/{label}/whole MP4 bytes')
+    if facts is None:
+        same(output.read_bytes(), previous.read_bytes(), f'actual-base/{group}/{label}/whole MP4 bytes')
+    else:
+        same(facts(output), facts(previous), f'actual-base/{group}/{label}/MP4 container facts')
     groups.setdefault(group, []).append(label)
+
+
+CODED_SAMPLE_FIELDS = {'format': {'filename', 'size', 'bit_rate'},
+                       'video_stream': {'profile', 'bit_rate', 'extradata_size', 'extradata_hash', 'mime_codec_string'},
+                       'video_packet': {'size', 'pos', 'data_hash'},
+                       'packet': {'pos'}}
+
+
+def container_facts(ffprobe, path):
+    """What ffprobe reports of an MP4 file without what depends on the coded
+    H.264 samples: their sizes, positions and hashes, the stream's profile,
+    codec string, bit rate and configuration, and the file's name, size and
+    bit rate. Every other packet keeps its data hash."""
+    info = json.loads(run([ffprobe, '-v', 'error', '-show_format', '-show_streams', '-show_packets',
+                           '-show_data_hash', 'sha256', '-of', 'json', path]).stdout)
+    video = {stream['index'] for stream in info['streams'] if stream.get('codec_name') == 'h264'}
+
+    def drop(item, kind):
+        return {key: value for key, value in item.items() if key not in CODED_SAMPLE_FIELDS[kind]}
+
+    return dict(format=drop(info['format'], 'format'),
+                streams=[drop(stream, 'video_stream') if stream['index'] in video else stream
+                         for stream in info['streams']],
+                packets=[drop(packet, 'video_packet' if packet['stream_index'] in video else 'packet')
+                         for packet in info['packets']])
+
+
+def encoder_output_changed(candidate, baseline, root):
+    """Whether the candidate's encoder driver codes a fixed sequence
+    differently from the base's, at a fixed QP and a CRF."""
+    root.mkdir()
+    raw = root / 'source.yuv'
+    raw.write_bytes(crf.pictures(18, 34, 4))
+    changed = False
+    for quality in ('28', 'crf:23'):
+        streams = []
+        for name, driver in (('candidate', candidate), ('base', baseline)):
+            prefix = root / f'{name}-{quality.replace(":", "-")}'
+            run([driver, 18, 34, quality, 4, raw, prefix.with_suffix('.h264'), prefix.with_suffix('.recon.yuv'),
+                 prefix.with_suffix('.own.yuv'), 'true', 250])
+            streams.append(prefix.with_suffix('.h264').read_bytes())
+        changed |= streams[0] != streams[1]
+    return changed
 
 
 def byte_groups(groups):
@@ -408,10 +457,12 @@ def verify(args):
                    'COREAV_FALLBACK': '/nonexistent/native-cli-fallback',
                    'PATH': '/nonexistent/native-cli-path'}
     baseline_groups = {}
+    encoder_changed = encoder_output_changed(args.driver, args.baseline_driver, root / 'encoder-identity')
+    facts = (lambda path: container_facts(tools.ffprobe, path)) if encoder_changed else None
 
     def native(command, group, label):
         native_pair(args.candidate, args.baseline_native, command, env=native_only,
-                    group=group, label=label, groups=baseline_groups)
+                    group=group, label=label, groups=baseline_groups, facts=facts)
 
     def source(name, width=18, height=34, rate='30', extra=(), frames=4, raw=None):
         path = root / f'{name}.mp4'
@@ -738,7 +789,9 @@ def verify(args):
                    fallback_cases=fallback_cases, default_bytes_unchanged=True,
                    fallback_results=fallback_results,
                    baseline_revision=args.baseline_revision,
-                   actual_base_mp4_whole_bytes=byte_groups(baseline_groups),
+                   encoder_output_changed=encoder_changed,
+                   **{'actual_base_mp4_container_facts' if encoder_changed else 'actual_base_mp4_whole_bytes':
+                      byte_groups(baseline_groups)},
                    actual_base_default_unselected_external_whole_bytes=byte_groups(unchanged_groups),
                    actual_base_fallback_whole_bytes=dict(count=len(fallback_cases) * 2, cases=fallback_cases),
                    matroska_fallback_oracle_output_flags=['-fflags', '+bitexact'],
@@ -749,20 +802,23 @@ def verify(args):
                    native_matroska=matroska_rows,
                    ordinary_matroska_opus_edit=ordinary_opus_edit)
     (root / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
-    print(f'native CLI: {sum(map(len, baseline_groups.values()))} actual-base MP4 byte cases, '
+    print(f'native CLI: {sum(map(len, baseline_groups.values()))} actual-base MP4 '
+          f'{"container-fact" if encoder_changed else "byte"} cases, '
           f'{sum(map(len, unchanged_groups.values()))} default/unselected/external byte cases, '
           f'{len(matroska_rows)} native Matroska cases; named groups in summary.json')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ('candidate', 'default-candidate', 'baseline-default', 'baseline-external', 'baseline-native', 'driver', 'ffmpeg', 'output'):
+    for name in ('candidate', 'default-candidate', 'baseline-default', 'baseline-external', 'baseline-native', 'driver',
+                 'baseline-driver', 'ffmpeg', 'output'):
         parser.add_argument('--' + name, type=Path, required=True)
     parser.add_argument('--baseline-revision', required=True)
     args = parser.parse_args()
     if not re.fullmatch('[0-9a-f]{40}', args.baseline_revision):
         parser.error('--baseline-revision must be the full SHA of the checkout used to build the baseline binaries')
-    for name in ('candidate', 'default_candidate', 'baseline_default', 'baseline_external', 'baseline_native', 'driver', 'ffmpeg'):
+    for name in ('candidate', 'default_candidate', 'baseline_default', 'baseline_external', 'baseline_native', 'driver',
+                 'baseline_driver', 'ffmpeg'):
         setattr(args, name, getattr(args, name).resolve())
     verify(args)
 

@@ -414,13 +414,14 @@ class NativeCli(unittest.TestCase):
     def test_baseline_revision_receipt_requires_a_full_sha_and_reaches_verification(self):
         arguments = ['native_h264_cli.py']
         for name in ('candidate', 'default-candidate', 'baseline-default', 'baseline-external',
-                     'baseline-native', 'driver', 'ffmpeg', 'output'):
+                     'baseline-native', 'driver', 'baseline-driver', 'ffmpeg', 'output'):
             arguments.extend(['--' + name, name])
         revision = '796acf71b7629e1406b2b79dbba6b0f9f83ab5fd'
         with mock.patch.object(sys, 'argv', [*arguments, '--baseline-revision', revision]), mock.patch.object(cli, 'verify') as verify:
             cli.main()
             self.assertEqual(verify.call_args.args[0].baseline_revision, revision)
             self.assertTrue(verify.call_args.args[0].baseline_native.is_absolute())
+            self.assertTrue(verify.call_args.args[0].baseline_driver.is_absolute())
         for invalid in ('796acf71', 'not a revision', ''):
             with mock.patch.object(sys, 'argv', [*arguments, '--baseline-revision', invalid]), contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit) as error:
@@ -531,6 +532,62 @@ class NativeCli(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'actual-base/metadata/rate25/whole MP4 bytes differs'):
                     cli.native_pair('candidate', 'base', [output], env={}, group='metadata', label='rate25', groups=groups)
             self.assertEqual(groups, {})
+
+    def test_changed_encoder_output_compares_container_facts_instead_of_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = pathlib.Path(directory) / 'out.mp4'
+
+            def execute(argv, *, env):
+                pathlib.Path(argv[-1]).write_bytes(str(argv[0]).encode())
+
+            for base_facts, passes in (('same', True), ('other', False)):
+                groups = {}
+                facts = lambda path: 'other' if path.name == 'out.baseline.mp4' and base_facts == 'other' else 'same'
+                with self.subTest(base_facts=base_facts), mock.patch.object(cli, 'run', side_effect=execute):
+                    if passes:
+                        cli.native_pair('candidate', 'base', [output], env={}, group='gop', label='251',
+                                        groups=groups, facts=facts)
+                        self.assertEqual(groups, {'gop': ['251']})
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'actual-base/gop/251/MP4 container facts differs'):
+                            cli.native_pair('candidate', 'base', [output], env={}, group='gop', label='251',
+                                            groups=groups, facts=facts)
+                        self.assertEqual(groups, {})
+
+    def test_container_facts_drop_only_what_the_coded_samples_decide(self):
+        report = {'format': {'size': '10', 'bit_rate': '5', 'duration': '0.1', 'tags': {'major_brand': 'isom'}},
+                  'streams': [{'index': 0, 'codec_name': 'h264', 'profile': 'Main', 'bit_rate': '4',
+                               'extradata_size': 40, 'width': 18, 'time_base': '1/15360'},
+                              {'index': 1, 'codec_name': 'aac', 'bit_rate': '3'}],
+                  'packets': [{'stream_index': 0, 'pts': 0, 'flags': 'K__', 'size': '9', 'pos': '48',
+                               'data_hash': 'SHA256:aa'},
+                              {'stream_index': 1, 'pts': 0, 'size': '7', 'pos': '57', 'data_hash': 'SHA256:bb'}]}
+        result = mock.Mock(stdout=cli.json.dumps(report))
+        with mock.patch.object(cli, 'run', return_value=result) as run:
+            facts = cli.container_facts('ffprobe', 'out.mp4')
+        self.assertIn('-show_data_hash', run.call_args.args[0])
+        self.assertEqual(facts, {
+            'format': {'duration': '0.1', 'tags': {'major_brand': 'isom'}},
+            'streams': [{'index': 0, 'codec_name': 'h264', 'width': 18, 'time_base': '1/15360'},
+                        {'index': 1, 'codec_name': 'aac', 'bit_rate': '3'}],
+            'packets': [{'stream_index': 0, 'pts': 0, 'flags': 'K__'},
+                        {'stream_index': 1, 'pts': 0, 'size': '7', 'data_hash': 'SHA256:bb'}]})
+
+    def test_encoder_identity_runs_both_drivers_on_the_same_sequence(self):
+        for base_stream, changed in ((b'stream', False), (b'other', True)):
+            with tempfile.TemporaryDirectory() as directory, self.subTest(changed=changed):
+                calls = []
+
+                def execute(argv):
+                    calls.append(argv)
+                    pathlib.Path(argv[6]).write_bytes(b'stream' if argv[0] == 'candidate' else base_stream)
+
+                with mock.patch.object(cli, 'run', side_effect=execute):
+                    self.assertEqual(cli.encoder_output_changed('candidate', 'base', pathlib.Path(directory) / 'identity'),
+                                     changed)
+                self.assertEqual([c[0] for c in calls], ['candidate', 'base'] * 2)
+                self.assertEqual([c[3] for c in calls], ['28', '28', 'crf:23', 'crf:23'])
+                self.assertEqual({str(c[5]) for c in calls}, {str(pathlib.Path(directory) / 'identity/source.yuv')})
 
     def test_actual_base_comparison_reports_the_case_when_a_binary_fails(self):
         with mock.patch.object(cli, 'run', side_effect=ValueError('no encoder program')):
@@ -680,6 +737,9 @@ class NativeCli(unittest.TestCase):
         self.assertIn('cargo build --locked --release -p coreav-cli --features native-h264-encoder,native-h264\n'
                       '          cp target/release/coreav "$RUNNER_TEMP/native-base"', base_step)
         self.assertIn('--baseline-native "$RUNNER_TEMP/native-base"', job)
+        self.assertIn('cargo build --locked --release -p coreav-h264-encoder --features full --example p\n'
+                      '          cp target/release/examples/p "$RUNNER_TEMP/p-base"', base_step)
+        self.assertIn('--baseline-driver "$RUNNER_TEMP/p-base"', job)
         self.assertIn('--baseline-revision "$(git -C ../baseline rev-parse HEAD)"', job)
         for event in ('push:', 'pull_request:'):
             selected = workflow.split('  ' + event, 1)[1].split('  workflow_dispatch:', 1)[0]
