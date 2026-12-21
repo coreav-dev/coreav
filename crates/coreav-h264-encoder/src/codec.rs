@@ -869,6 +869,7 @@ struct Candidate {
     inter: Option<inter::Inter>,
     state: Neighbour,
     edges: deblock::Strengths,
+    nonzero: u16,
 }
 
 impl Candidate {
@@ -880,14 +881,15 @@ impl Candidate {
             inter: None,
             state: Neighbour::default(),
             edges: [[0; 4]; 2],
+            nonzero: 0,
         }
     }
 
-    fn deblocking_side(&self) -> Result<deblock::Side<'_>> {
-        Ok(deblock::Side {
+    fn deblocking_side(&self) -> deblock::Side<'_> {
+        deblock::Side {
             motion: &self.state.motion,
-            nonzero: deblock::nonzero(self.state.counts.first().ok_or(Error::Internal)?),
-        })
+            nonzero: self.nonzero,
+        }
     }
 }
 
@@ -994,6 +996,7 @@ impl Decision<'_> {
             inter,
             state: Neighbour::default(),
             edges: [[0; 4]; 2],
+            nonzero: 0,
         };
         self.score(&mut candidate, choice)?;
         Ok(candidate)

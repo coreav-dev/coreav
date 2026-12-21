@@ -56,49 +56,54 @@ fn far(p: &Mv, q: &Mv) -> u16 {
 }
 
 /// One direction's edges: bit `i` of a block mask is the boundary before
-/// block `i`, from its left (vertical) or upper (horizontal) neighbour
-/// block, which lies in `p` for the blocks of edge 0.
-fn direction(q: Side<'_>, p: Option<Side<'_>>, vertical: bool) -> [u32; 4] {
-    let (step, inside, outside, across) = if vertical {
-        (1, 0xeeee, 0x1111, 3)
+/// block `i`, from its left (`VERTICAL`) or upper neighbour block, which
+/// lies in `p` for the blocks of edge 0.
+fn direction<const VERTICAL: bool>(q: Side<'_>, p: Option<Side<'_>>) -> [u32; 4] {
+    let (step, inside, across) = if VERTICAL {
+        (1, 0xeeee_u16, 3)
     } else {
-        (4, 0xfff0, 0x000f, 12)
+        (4, 0xfff0, 12)
     };
-    let nz = q.nonzero;
-    let mut coef = (nz | nz << step) & inside;
-    if let Some(p) = p {
-        coef |= (nz | p.nonzero >> across) & outside;
+    let external = if p.is_some() { 0x0404_0404 } else { 0 };
+    if q.motion.intra {
+        return [external, 0x0303_0303, 0x0303_0303, 0x0303_0303];
     }
+    let present = if p.is_some() { !inside } else { 0 };
+    let nz = q.nonzero;
+    let coef =
+        ((nz | nz << step) & inside) | ((nz | p.map_or(0, |p| p.nonzero) >> across) & present);
     let vectors = &q.motion.vectors;
+    let others = p.map_or(vectors, |p| &p.motion.vectors);
     let mut moved = 0;
-    for i in 0..16 {
-        let before = if (1 << i) & inside != 0 {
-            vectors.get(i - step)
+    for (i, block) in vectors.iter().enumerate() {
+        let before = if inside >> i & 1 != 0 {
+            vectors.get((i + 16 - step) % 16)
         } else {
-            p.and_then(|p| p.motion.vectors.get(i + across))
+            others.get((i + across) % 16)
         };
-        if let (Some(before), Some(block)) = (before, vectors.get(i)) {
+        if let Some(before) = before {
             moved |= far(before, block) << i;
         }
     }
-    let moved = moved & !coef;
-    let mut words = [0u32; 4];
-    for i in 0..16 {
-        let (edge, segment) = if vertical {
-            (i % 4, i / 4)
+    let moved = moved & (inside | present) & !coef;
+    let lines = |mask: u16, e: u32| {
+        let mask = u32::from(mask);
+        if VERTICAL {
+            let column = (mask >> e) & 0x1111;
+            (column | column >> 3 | column >> 6 | column >> 9) & 0xf
         } else {
-            (i / 4, i % 4)
-        };
-        let bs = u32::from(coef >> i & 1) << 1 | u32::from(moved >> i & 1);
-        if let Some(word) = words.get_mut(edge) {
-            *word |= bs << (8 * segment);
+            (mask >> (4 * e)) & 0xf
         }
+    };
+    let spread = |m: u32| (m | m << 7 | m << 14 | m << 21) & 0x0101_0101;
+    let mut words = [0; 4];
+    for (e, word) in (0..).zip(&mut words) {
+        *word = spread(lines(coef, e)) << 1 | spread(lines(moved, e));
     }
-    let external = if p.is_some() { 0x0404_0404 } else { 0 };
-    if q.motion.intra {
-        words = [external, 0x0303_0303, 0x0303_0303, 0x0303_0303];
-    } else if p.is_some_and(|p| p.motion.intra) {
-        words[0] = external;
+    if p.is_some_and(|p| p.motion.intra) {
+        if let Some(first) = words.first_mut() {
+            *first = external;
+        }
     }
     words
 }
@@ -108,7 +113,7 @@ fn direction(q: Side<'_>, p: Option<Side<'_>>, vertical: bool) -> [u32; 4] {
 /// where either block is intra, else 2 where either holds a coefficient,
 /// else 1 where their vectors are far apart.
 pub(crate) fn strengths(q: Side<'_>, left: Option<Side<'_>>, top: Option<Side<'_>>) -> Strengths {
-    [direction(q, left, true), direction(q, top, false)]
+    [direction::<true>(q, left), direction::<false>(q, top)]
 }
 
 /// Filters macroblock rows `rows` of one plane, each macroblock's edges
