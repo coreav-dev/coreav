@@ -112,6 +112,34 @@ class FrameSummaries(unittest.TestCase):
                       'Packet: 9 bytes', '25 frame_type 10 = 2', '26 show_frame 1 = 1', summary, summary)
         self.assertEqual([f[1] for f in av1_headers.oracle_trace(text)[2]], [False, True, True, True])
 
+    def test_a_hidden_frame_a_later_show_existing_frame_names_is_output(self):
+        summary = self.SUMMARY
+        hidden = ['24 show_existing_frame 0 = 0', '25 frame_type 00 = 0', '27 show_frame 0 = 0',
+                  '43 refresh_frame_flags 00000100 = 4', summary,
+                  '24 show_existing_frame 0 = 0', '25 frame_type 10 = 2', '27 show_frame 0 = 0',
+                  '43 refresh_frame_flags 00001000 = 8', summary]
+        for slot, facts in ((2, [(True, True), (True, False)]), (3, [(True, False), (True, True)]),
+                            (5, [(True, False), (True, False)])):
+            text = oracle(*hidden, 'Packet: 5 bytes', '16 show_existing_frame 1 = 1',
+                          f'17 frame_to_show_map_idx {slot:03b} = {slot}')
+            self.assertEqual(av1_headers.oracle_trace(text)[2], facts, slot)
+
+    def test_showing_an_existing_key_frame_refreshes_every_slot_with_it(self):
+        summary = self.SUMMARY
+        text = oracle('25 frame_type 00 = 0', '27 show_frame 0 = 0', '43 refresh_frame_flags 00000001 = 1', summary,
+                      'Packet: 5 bytes', '16 show_existing_frame 1 = 1', '17 frame_to_show_map_idx 000 = 0',
+                      'Packet: 9 bytes', '25 frame_type 01 = 1', '27 show_frame 1 = 1', summary,
+                      'Packet: 5 bytes', '16 show_existing_frame 1 = 1', '17 frame_to_show_map_idx 110 = 6')
+        self.assertEqual(av1_headers.oracle_trace(text)[2], [(True, True), (False, True)])
+
+    def test_a_shown_frame_before_a_show_existing_frame_of_its_packet_is_not_output(self):
+        summary = self.SUMMARY
+        text = oracle('25 frame_type 10 = 2', '27 show_frame 0 = 0', '43 refresh_frame_flags 00000001 = 1', summary,
+                      'Packet: 9 bytes', '25 frame_type 10 = 2', '27 show_frame 1 = 1',
+                      '43 refresh_frame_flags 00000010 = 2', summary,
+                      '16 show_existing_frame 1 = 1', '17 frame_to_show_map_idx 000 = 0')
+        self.assertEqual(av1_headers.oracle_trace(text)[2], [(True, True), (True, False)])
+
 
 class FrameTypes(unittest.TestCase):
     def test_the_oracle_frame_type_judges_each_disposition(self):

@@ -356,18 +356,21 @@ def oracle_trace(text):
     `frame_type` of KEY_FRAME or INTRA_ONLY_FRAME or a reduced still picture
     header, which has no `frame_type` and only key frames; whether it is
     output, from `show_frame` or a reduced still picture header, which shows
-    every frame, unless a later frame of its packet is shown: with spatial
-    layers, the oracle outputs only the last frame a temporal unit shows
-    (section 7.18.1 leaves the choice to the application). A frame header
-    copy, with no `frame_type` of its own, is the frame before it; a fact
-    the headers do not give is None."""
+    every frame, or from a later `show_existing_frame` naming the reference
+    slot that holds it (section 7.20), unless a later frame of its packet is
+    shown: with spatial layers, the oracle outputs only the last frame a
+    temporal unit shows (section 7.18.1 leaves the choice to the
+    application). A frame header copy, with no `frame_type` of its own, is
+    the frame before it; a fact the headers do not give is None."""
     elements, frames, facts = [], [], []
-    last_shown, packets = {}, []
+    origins, key_frames, slots, last_shown = [], [], [None] * 8, {}
     packet = -1
     started = False
     frame_type = None
     reduced = False
     shown = None
+    refresh = None
+    existing = False
     for raw in text.splitlines():
         match = TRACE_LINE.match(raw)
         if not match:
@@ -387,6 +390,16 @@ def oracle_trace(text):
                 frame_type = int(value)
             elif name == 'show_frame':
                 shown = int(value) == 1
+            elif name == 'refresh_frame_flags':
+                refresh = int(value)
+            elif name == 'show_existing_frame':
+                existing = started and int(value) == 1
+            elif name == 'frame_to_show_map_idx' and existing and 0 <= int(value) < len(slots):
+                origin = slots[int(value)]
+                last_shown[packet] = origin
+                if origin is not None and key_frames[origin]:
+                    slots = [origin] * len(slots)
+                existing = False
             if started:
                 elements.append((int(position), name, bits, int(value)))
             continue
@@ -398,18 +411,29 @@ def oracle_trace(text):
             w, h, up, rw, rh, sx, sy, depth, rows, cols = (int(v) for v in frame.groups())
             frames.append((w, h, up, rw, rh, sx.bit_length() - 1, sy.bit_length() - 1, depth, cols, rows))
             if frame_type is not None or reduced:
+                key = frame_type in (None, KEY_FRAME)
                 intra = frame_type in (None, KEY_FRAME, INTRA_ONLY_FRAME)
                 facts.append((intra, True if reduced else shown))
+                origins.append(len(facts) - 1)
+                key_frames.append(key)
+                if key and (reduced or shown):
+                    refresh = 0xFF
+                for slot in range(len(slots)):
+                    if (refresh or 0) >> slot & 1:
+                        slots[slot] = len(facts) - 1
                 if facts[-1][1]:
                     last_shown[packet] = len(facts) - 1
             else:
                 facts.append(facts[-1] if facts else (None, None))
-            packets.append(packet)
+                origins.append(origins[-1] if origins else None)
+                key_frames.append(key_frames[-1] if key_frames else False)
             frame_type = None
             shown = None
+            refresh = None
+    output = set(last_shown.values())
     for i, (intra, shown) in enumerate(facts):
-        if shown and last_shown.get(packets[i], i) > i:
-            facts[i] = (intra, False)
+        if origins[i] is not None and (shown is not None or origins[i] in output):
+            facts[i] = (intra, origins[i] in output)
     return elements, frames, facts
 
 
