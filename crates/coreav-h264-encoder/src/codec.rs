@@ -2330,7 +2330,11 @@ pub(crate) fn picture(
             offset += width;
         }
     }
-    let nal = if output.overflow {
+    #[cfg(test)]
+    let overflow = output.overflow || crate::tests::CAVLC.get();
+    #[cfg(not(test))]
+    let overflow = output.overflow;
+    let nal = if overflow {
         cavlc_slice(e, slice, &candidates, mb_width)?
     } else {
         let (data, bins) = output.engine.finish()?;

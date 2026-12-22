@@ -8,6 +8,8 @@ std::thread_local! {
     pub(crate) static MOTION_RESERVE_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static SLOT_RESERVE_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static B_PICTURES: std::cell::Cell<usize> = const { std::cell::Cell::new(crate::api::B_PICTURES) };
+    pub(crate) static FORCED_B: std::cell::Cell<Option<(crate::motion::Layout, usize)>> = const { std::cell::Cell::new(None) };
+    pub(crate) static CAVLC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Codes every picture of a fixed GOP as an IDR or P picture, for tests of
@@ -1758,6 +1760,77 @@ fn b_pictures_decode_to_the_reconstruction_in_output_order() {
             }
         }
     }
+}
+
+#[test]
+fn every_two_partition_b_type_decodes_to_the_reconstruction_in_both_entropy_coders() {
+    let (width, height) = (64, 48);
+    let mut kinds = std::collections::BTreeSet::new();
+    for layout in [
+        crate::motion::Layout::Horizontal,
+        crate::motion::Layout::Vertical,
+    ] {
+        for pair in 0..9 {
+            for cavlc in [false, true] {
+                let mut s = settings(width, height, 24 + pair as u8 % 3 * 6);
+                s.gop = Gop::Fixed { idr_interval: 32 };
+                s.deblocking = if (pair + usize::from(cavlc)) % 2 == 0 {
+                    Deblocking::Enabled
+                } else {
+                    Deblocking::Disabled
+                };
+                B_PICTURES.set(1);
+                let mut encoder = Encoder::with_threads(s, Limits::default(), 1).unwrap();
+                let mut units = Vec::new();
+                for t in 0..3 {
+                    let raw = moving_frame(pair % 5, width, height, t);
+                    FORCED_B.set(Some((layout, pair)));
+                    CAVLC.set(cavlc);
+                    let coded = encoder.encode(raw_picture(&raw, width, height));
+                    FORCED_B.set(None);
+                    CAVLC.set(false);
+                    units.extend(coded.unwrap());
+                }
+                units.extend(encoder.finish().unwrap());
+                let headers: Vec<_> = units
+                    .iter()
+                    .map(|unit| (unit.presentation, slice_header(unit.nals.last().unwrap())))
+                    .collect();
+                let pps = u32::from(cavlc);
+                assert_eq!(headers, [(0, (7, pps)), (2, (5, pps)), (1, (6, pps))]);
+                if cavlc {
+                    let mut syntax = nal_reader(units[2].nals.last().unwrap());
+                    assert_eq!([syntax.ue(), syntax.ue(), syntax.ue()], [0, 6, 1]);
+                    syntax.u(8);
+                    assert_eq!(syntax.u(4), 0b1000);
+                    syntax.ue();
+                    if syntax.ue() == 0 {
+                        syntax.ue();
+                        syntax.ue();
+                    }
+                    assert_eq!(syntax.ue(), 0);
+                    let mb_type = syntax.ue();
+                    let expected =
+                        4 + 2 * pair + usize::from(layout == crate::motion::Layout::Vertical);
+                    assert_eq!(mb_type as usize, expected);
+                    kinds.insert(mb_type);
+                }
+                let nals: Vec<_> = units.iter().flat_map(|unit| unit.nals.clone()).collect();
+                let mut expected: Vec<_> = units.iter().collect();
+                expected.sort_by_key(|unit| unit.presentation);
+                let expected: Vec<_> = expected
+                    .iter()
+                    .map(|unit| unit.reconstruction.clone())
+                    .collect();
+                assert_eq!(
+                    decoded_pictures(&nals),
+                    expected,
+                    "{layout:?} pair {pair} CAVLC {cavlc}"
+                );
+            }
+        }
+    }
+    assert_eq!(kinds, (4..22).collect());
 }
 
 #[test]
