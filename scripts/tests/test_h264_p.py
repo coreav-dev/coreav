@@ -200,10 +200,19 @@ class BSyntax(unittest.TestCase):
         self.assertEqual([picture['frame_num'] for picture in parsed], [0, 1, 2, 2])
 
     def test_two_partition_types_are_read_with_the_vectors_of_each_partition(self):
-        names = [p.cabac.B_TYPES[mbtype - 1][0] for mbtype in range(4, 22)]
-        self.assertEqual(names[:4], ['B_L0_L0_16x8', 'B_L0_L0_8x16', 'B_L1_L1_16x8', 'B_L1_L1_8x16'])
-        self.assertEqual(names[-2:], ['B_Bi_Bi_16x8', 'B_Bi_Bi_8x16'])
-        counts = [2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 4, 4]
+        l0, l1, bi = (0,), (1,), (0, 1)
+        table = [('B_L0_L0_16x8', 1, (l0, l0)), ('B_L0_L0_8x16', 2, (l0, l0)),
+                 ('B_L1_L1_16x8', 1, (l1, l1)), ('B_L1_L1_8x16', 2, (l1, l1)),
+                 ('B_L0_L1_16x8', 1, (l0, l1)), ('B_L0_L1_8x16', 2, (l0, l1)),
+                 ('B_L1_L0_16x8', 1, (l1, l0)), ('B_L1_L0_8x16', 2, (l1, l0)),
+                 ('B_L0_Bi_16x8', 1, (l0, bi)), ('B_L0_Bi_8x16', 2, (l0, bi)),
+                 ('B_L1_Bi_16x8', 1, (l1, bi)), ('B_L1_Bi_8x16', 2, (l1, bi)),
+                 ('B_Bi_L0_16x8', 1, (bi, l0)), ('B_Bi_L0_8x16', 2, (bi, l0)),
+                 ('B_Bi_L1_16x8', 1, (bi, l1)), ('B_Bi_L1_8x16', 2, (bi, l1)),
+                 ('B_Bi_Bi_16x8', 1, (bi, bi)), ('B_Bi_Bi_8x16', 2, (bi, bi))]
+        self.assertEqual(list(p.cabac.B_TYPES[3:21]), table)
+        names = [name for name, _, _ in table]
+        counts = [len(first) + len(second) for _, _, (first, second) in table]
         for mbtype, name, count in zip(range(4, 22), names, counts):
             with self.subTest(name=name):
                 parsed = self.inspect([b_inter(mbtype, 2)], [None])
