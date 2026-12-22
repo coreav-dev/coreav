@@ -73,13 +73,14 @@ def intra(inter=False, i4=False):
     return ue(8 if inter else 3) + ue(0) + se(0) + '1'
 
 
-def inter(mbtype=0, subtypes=(0, 0, 0, 0), mvd=0, cbp=0, delta=0, residual=''):
+def inter(mbtype=0, subtypes=(0, 0, 0, 0), mvd=0, cbp=0, delta=0, residual='', refs=(), active=1):
     bits = ue(mbtype)
     if mbtype in (3, 4):
         bits += ''.join(ue(s) for s in subtypes)
         count = sum((1, 2, 2, 4)[s] for s in subtypes)
     else:
         count = (1, 2, 2)[mbtype]
+    bits += ''.join(('0' if index else '1') if active == 2 else ue(index) for index in refs)
     bits += (se(mvd) + se(0)) * count + ue(cbp)
     return bits + (se(delta) + residual if cbp else '')
 
@@ -96,7 +97,7 @@ def payload(items):
 
 
 def slice_nal(frame, body, interval=20, qp=28, enabled=False, reorder=False, b=False, reference=False, release=False,
-              **changes):
+              active=1, **changes):
     idr = frame % interval == 0
     f = dict(slice_type=6 if b else 7 if idr else 5, pps=1, number=frame % interval % 16,
              id=frame // interval % 2, marking=0, override=0, modification=0,
@@ -109,10 +110,14 @@ def slice_nal(frame, body, interval=20, qp=28, enabled=False, reorder=False, b=F
         bits += u(f['poc'], p.POC_LSB_BITS)
     if b:
         bits += '1' + u(f['override'], 1) + u(f['modification'], 1) * 2 + ('0' if reference else '')
-    elif release:
-        bits += u(f['override'], 1) + '1' + ue(0) + ue(1) + ue(3) + '1' + ue(1) + ue(0) + ue(0)
+    elif idr:
+        bits += '00'
     else:
-        bits += '00' if idr else u(f['override'], 1) + u(f['modification'], 1) + u(f['marking'], 1)
+        bits += '1' + ue(active - 1) if active > 1 else u(f['override'], 1)
+        if release:
+            bits += '1' + ue(0) + ue(1) + ue(3) + '1' + ue(1) + ue(0) + ue(0)
+        else:
+            bits += u(f['modification'], 1) + u(f['marking'], 1)
     bits += se(f['delta']) + ue(f['idc'])
     if f['idc'] != 1:
         bits += se(f['alpha']) + se(f['beta'])
@@ -120,32 +125,49 @@ def slice_nal(frame, body, interval=20, qp=28, enabled=False, reorder=False, b=F
 
 
 def stream(pictures, width=16, height=16, interval=20, qp=28, enabled=False, reorder=False):
-    result = bytearray()
+    """I and P pictures; with `reorder`, each P picture's list 0 holds every
+    reference picture before it up to the encoder's limit."""
+    result, held = bytearray(), 0
     for frame, items in enumerate(pictures):
         idr = frame % interval == 0
+        depth = p.reorders(interval, p.B_PICTURES) if reorder else 0
+        held = 0 if idr else held
         body = ''.join(items) if idr else payload(items)
-        result.extend(parameters(width, height, idr, p.reorders(interval, p.B_PICTURES) if reorder else 0)
-                      + slice_nal(frame, body, interval, qp, enabled, reorder))
+        result.extend(parameters(width, height, idr, depth)
+                      + slice_nal(frame, body, interval, qp, enabled, reorder, active=max(1, min(p.REFERENCES, held))))
+        held = min(held + 1, p.reference_frames(depth) if depth else 1)
     return bytes(result)
 
 
-def b_stream(pictures, width=16, height=16, qp=28, reorder=1, release=True):
+def b_stream(pictures, width=16, height=16, qp=28, reorder=1, release=True, actives=None):
     """A sequence with output order whose `pictures` are in decoding order
     as (output index, 'I', 'P', 'B' or 'R', macroblocks); the P picture after
-    an 'R' picture releases it unless `release` is false."""
-    result, number, pending = bytearray(), 0, False
+    an 'R' picture releases it unless `release` is false. A P picture's
+    list 0 holds every reference picture held unless `actives` maps its
+    output index to another count."""
+    result, number, pending, held = bytearray(), 0, False, 0
     outer = {frame + step for frame, kind, _ in pictures if kind == 'R' for step in (-1, 1)}
     for frame, kind, items in pictures:
         body = ''.join(items) if kind == 'I' else payload(items)
         b = kind in 'BR'
         offset = p.MIDDLE_QP_OFFSET if kind == 'R' else p.OUTER_QP_OFFSET if frame in outer else p.B_QP_OFFSET
         freed = kind == 'P' and pending and release
+        active = (actives or {}).get(frame, min(p.REFERENCES, held)) if kind == 'P' else 1
         result.extend(parameters(width, height, kind == 'I', reorder)
                       + slice_nal(frame, body, 20, qp + offset * b, reorder=True, b=b, reference=kind == 'R',
-                                  release=freed, number=number))
+                                  release=freed, number=number, active=active))
+        if kind == 'I':
+            held = 1
+        elif kind == 'R' or (kind == 'P' and not freed):
+            held = min(held + 1, p.reference_frames(reorder))
         pending = kind == 'R' or (pending and kind != 'P')
         number = (number + (kind != 'B')) % 16
     return bytes(result)
+
+
+def p_slice_with_active(frame, active):
+    """A P picture claiming `active` list 0 entries."""
+    return slice_nal(frame, payload([inter(0, refs=(0,), active=active)]), reorder=True, active=active)
 
 
 def b_inter(mbtype, mvd=0, cbp=0):
@@ -187,7 +209,7 @@ class Order(unittest.TestCase):
     def test_the_middle_of_three_b_pictures_comes_first_as_a_reference_picture(self):
         self.assertEqual(p.coding_order('IPRBBPBP', 8, 20, 3), [(0, 'I'), (4, 'P'), (2, 'R'), (1, 'B'), (3, 'B'),
                                                                 (6, 'P'), (5, 'B'), (7, 'P')])
-        self.assertEqual((p.reorders(20, 3), p.reference_frames(2), p.reference_frames(1)), (2, 3, 2))
+        self.assertEqual((p.reorders(20, 3), p.reference_frames(2), p.reference_frames(1)), (2, p.REFERENCES, p.REFERENCES))
         for kinds, frames, b_pictures in (('IPBBB', 5, 3), ('IPBRB', 5, 3), ('IPRB', 4, 3), ('IPR', 3, 3),
                                           ('IPRBB', 5, 2)):
             with self.subTest(kinds=kinds), self.assertRaisesRegex(ValueError, 'GOP order'):
@@ -215,9 +237,9 @@ class Pyramid(unittest.TestCase):
                           28 + p.MIDDLE_QP_OFFSET] + [28 + p.OUTER_QP_OFFSET] * 2 + [28])
 
     def test_a_middle_b_picture_left_in_the_buffer_or_a_wrong_depth_fails(self):
-        with self.assertRaisesRegex(ValueError, 'one reference'):
+        with self.assertRaisesRegex(ValueError, 'list 0 modified after a middle B picture'):
             p.inspect(b_stream(self.PICTURES, reorder=2, release=False), 16, 16, 28, 10, b_pictures=3)
-        with self.assertRaisesRegex(ValueError, 'SPS fixed fields'):
+        with self.assertRaisesRegex(ValueError, 'reorder and buffering restriction'):
             p.inspect(b_stream(self.PICTURES, reorder=1), 16, 16, 28, 10, b_pictures=3)
         with self.assertRaisesRegex(ValueError, 'GOP order'):
             p.inspect(b_stream(self.PICTURES, reorder=2), 16, 16, 28, 10, b_pictures=2)
@@ -303,6 +325,23 @@ class Syntax(unittest.TestCase):
                 self.assertGreater(result[1]['macroblock_bits'][0], 0)
         i4_explicit = ue(5) + ('0' + u(2, 3)) * 16 + ue(0) + ue(3)
         self.inspect([[intra()], [i4_explicit]])
+
+    def test_reference_indices_follow_the_held_reference_pictures(self):
+        def pictures(last):
+            return [(0, 'I', [intra()]), (2, 'P', [inter(0)]), (1, 'B', [None]),
+                    (4, 'P', [inter(1, refs=(1, 0), active=2)]), (3, 'B', [None]),
+                    (6, 'P', [inter(3, refs=(2, 0, 1, 2), active=3)]), (5, 'B', [None]), last, (7, 'B', [None])]
+
+        result = p.inspect(b_stream(pictures((8, 'P', [inter(2, refs=(3, 1), active=4)]))), 16, 16, 28, 9,
+                           b_pictures=2)
+        self.assertEqual([picture['active'] for picture in result if picture['type'] == 'P'], [1, 2, 3, 4])
+        self.assertEqual([picture['references'] for picture in result if picture['type'] == 'P'],
+                         [{}, {1: 1, 0: 1}, {2: 2, 0: 1, 1: 1}, {3: 1, 1: 1}])
+        with self.assertRaisesRegex(ValueError, 'ref_idx_l0'):
+            p.inspect(b_stream(pictures((8, 'P', [inter(0, refs=(4,), active=4)]))), 16, 16, 28, 9, b_pictures=2)
+        with self.assertRaisesRegex(ValueError, 'num_ref_idx_l0_active_minus1'):
+            p.inspect(b_stream(pictures((8, 'P', [inter(0, refs=(0,), active=3)])), actives={8: 3}),
+                      16, 16, 28, 9, b_pictures=2)
 
     def test_equal_zero_vectors_and_uniform_prediction_do_not_discount_partitions(self):
         eight = inter(3, (1,) * 4)
@@ -522,7 +561,7 @@ class Residuals(unittest.TestCase):
 class Synthetic(unittest.TestCase):
     def test_roster_is_tiny_bounded_and_explicit(self):
         roster = p.cells()
-        self.assertEqual(len(roster), 48)
+        self.assertEqual(len(roster), 50)
         self.assertEqual({c['qp'] for c in roster}, {10, 16, 28, 40, 51})
         self.assertEqual({tuple(c['phase']) for c in roster if c['kind'] == 'phase'},
                          {(x, y) for x in range(4) for y in range(4)})
@@ -843,7 +882,8 @@ class Report(unittest.TestCase):
 
     def test_complete_report_and_explicit_unselected_mode_limitations(self):
         def compare(*args, **kwargs):
-            return dict(modes=dict.fromkeys(p.WITNESSES, 1), pictures={'R': 1}, conforming=True)
+            return dict(modes=dict.fromkeys(p.WITNESSES, 1), pictures={'R': 1}, conforming=True,
+                        active=p.REFERENCES, references={0: 2, 1: 1})
 
         with patch.dict(os.environ, GITHUB_ACTIONS='true'), patch.object(p.sys, 'platform', 'linux'), \
                 patch.object(p, 'verify_tools', return_value=(p.g1.test_oracle.Oracle(self.root / 'ffmpeg', self.root / 'ffprobe'), {'synthetic': True})), \
@@ -853,8 +893,8 @@ class Report(unittest.TestCase):
             p.main(self.argv)
         report = self.report()
         self.assertTrue(report['complete'])
-        self.assertEqual(call.call_count, 48)
-        self.assertEqual(len(report['cells']), 48)
+        self.assertEqual(call.call_count, 50)
+        self.assertEqual(len(report['cells']), 50)
         self.assertIn('sub_4x4', report['unselected_modes'])
         self.assertNotIn('P_Skip', report['unselected_modes'])
         self.assertEqual(len(report['limitations']), 3)
@@ -865,16 +905,22 @@ class Report(unittest.TestCase):
         self.assertEqual(report['forced_inventory'], self.inventory)
 
     def test_environment_pin_missing_tool_and_timeout_keep_incomplete_report(self):
-        for fault in ('environment', 'platform', 'pin', 'missing', 'timeout', 'witness', 'reference'):
+        for fault in ('environment', 'platform', 'pin', 'missing', 'timeout', 'witness', 'reference', 'active',
+                      'ref_idx'):
             with self.subTest(fault=fault):
                 self.out = self.root / fault
                 self.argv[-1] = str(self.out)
                 tools_error = ValueError('bad pin') if fault == 'pin' else FileNotFoundError() if fault == 'missing' else None
-                result = dict(modes=dict.fromkeys(p.WITNESSES, 1), pictures={'R': 1}, conforming=True)
+                result = dict(modes=dict.fromkeys(p.WITNESSES, 1), pictures={'R': 1}, conforming=True,
+                        active=p.REFERENCES, references={0: 2, 1: 1})
                 if fault == 'witness':
                     result['modes'] = {}
                 if fault == 'reference':
                     result['pictures'] = {'B': 1}
+                if fault == 'active':
+                    result['active'] = p.REFERENCES - 1
+                if fault == 'ref_idx':
+                    result['references'] = {0: 3}
                 side_effect = [result, subprocess.TimeoutExpired(['decoder'], 180)] if fault == 'timeout' else None
                 with patch.dict(os.environ, GITHUB_ACTIONS='false' if fault == 'environment' else 'true'), \
                         patch.object(p.sys, 'platform', 'darwin' if fault == 'platform' else 'linux'), \
@@ -939,13 +985,14 @@ class Report(unittest.TestCase):
                 with patch.dict(os.environ, GITHUB_ACTIONS='true'), patch.object(p.sys, 'platform', 'linux'), \
                         patch.object(p, 'verify_tools', return_value=(p.g1.test_oracle.Oracle(self.root / 'ffmpeg', self.root / 'ffprobe'), {})), \
                         patch.object(p, 'forced_inventory', return_value=self.inventory, side_effect=inventory_side_effect), \
-                        patch.object(p, 'compare', return_value=dict(modes=dict.fromkeys(p.WITNESSES, 1), pictures={'R': 1}, conforming=True)), \
+                        patch.object(p, 'compare', return_value=dict(modes=dict.fromkeys(p.WITNESSES, 1), pictures={'R': 1}, conforming=True,
+                        active=p.REFERENCES, references={0: 2, 1: 1})), \
                         patch.object(p, 'compare_forced', side_effect=forced):
                     with self.assertRaises((ValueError, subprocess.TimeoutExpired)):
                         p.main(self.argv)
                 report = self.report()
                 self.assertFalse(report['complete'])
-                self.assertEqual(len(report['cells']), 0 if fault == 'inventory' else 48)
+                self.assertEqual(len(report['cells']), 0 if fault == 'inventory' else 50)
                 self.assertEqual(len(report['forced_cells']), 2 if fault == 'decoder' else 0 if fault == 'inventory' else 80)
 
 

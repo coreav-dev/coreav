@@ -300,6 +300,9 @@ pub struct AccessUnit {
 /// The most B pictures coded between two reference pictures.
 pub const B_PICTURES: usize = 3;
 
+/// The most entries of a P picture's reference picture list.
+pub(crate) const REFERENCES: usize = 4;
+
 /// A run holds more than one B picture only after a reference picture whose
 /// bytes were more than this many times the mean bytes of the B pictures
 /// coded with it.
@@ -324,17 +327,17 @@ pub struct Encoder {
     bytes: u64,
     pub(crate) coded_width: usize,
     pub(crate) coded_height: usize,
+    /// The last I or P picture and its output position.
     pub(crate) reference: Option<codec::Reference>,
+    reference_at: u64,
     /// The other reference pictures the decoder holds, in decoding order,
-    /// with their output positions; the middle B picture of the last run
-    /// is the last of them.
+    /// with their output positions. The middle B picture of the last run,
+    /// when it is a reference picture, is the last of them.
     older: Vec<(codec::Reference, u64)>,
-    spare_reference: Option<codec::Reference>,
-    spare_middle: Option<codec::Reference>,
+    spare_references: Vec<codec::Reference>,
     /// The decoded picture buffer holds the middle B picture of the last
     /// run, a reference picture the next P picture releases.
     middle: bool,
-    reference_at: u64,
     spare_planes: Vec<[codec::FramePlane; 3]>,
     pub(crate) spare_decisions: codec::Spares,
     pub(crate) previous_motion: Vec<crate::motion::MotionMb>,
@@ -404,11 +407,10 @@ impl Encoder {
             coded_width,
             coded_height,
             reference: None,
-            older: Vec::new(),
-            spare_reference: None,
-            spare_middle: None,
-            middle: false,
             reference_at: 0,
+            older: Vec::new(),
+            spare_references: Vec::new(),
+            middle: false,
             spare_planes: Vec::new(),
             spare_decisions: codec::Spares::default(),
             previous_motion: Vec::new(),
@@ -602,7 +604,63 @@ impl Encoder {
     /// max_num_ref_frames and max_dec_frame_buffering when pictures reorder:
     /// the two reference pictures around a run, and its middle B picture.
     pub(crate) fn reference_frames(&self) -> u32 {
-        (2 + u32::from(self.pyramid())).max(lab_refs() as u32)
+        (2 + u32::from(self.pyramid())).max(REFERENCES as u32)
+    }
+
+    /// The most reference pictures the decoder holds: one when pictures do
+    /// not reorder, whose SPS signals max_num_ref_frames = 1.
+    fn held_references(&self) -> usize {
+        if self.reorders() == 0 {
+            1
+        } else {
+            self.reference_frames() as usize
+        }
+    }
+
+    /// Follows the decoder's marking of reference pictures (clause 8.2.5)
+    /// after a group: an IDR picture leaves only itself; a P picture that
+    /// `released` the middle B picture of the run before (memory management
+    /// operation 1) or else the sliding window drops the oldest beyond the
+    /// held count, and so does the middle B picture of the group, `middle`.
+    fn mark(
+        &mut self,
+        idr: bool,
+        released: bool,
+        anchor: Option<codec::Reference>,
+        index: u64,
+        middle: Option<(codec::Reference, u64)>,
+    ) {
+        let capacity = self.held_references();
+        let previous = self
+            .reference
+            .take()
+            .map(|store| (store, self.reference_at));
+        let mut dropped = Vec::new();
+        if idr || anchor.is_none() {
+            dropped.append(&mut self.older);
+            dropped.extend(previous);
+        } else {
+            if released {
+                dropped.extend(self.older.pop());
+            }
+            self.older.extend(previous);
+        }
+        let mut slide = |older: &mut Vec<(codec::Reference, u64)>, keep: usize| {
+            let excess = older.len().saturating_sub(keep);
+            dropped.extend(older.drain(..excess));
+        };
+        slide(&mut self.older, capacity.saturating_sub(1));
+        if let Some(middle) = middle {
+            slide(&mut self.older, capacity.saturating_sub(2));
+            self.older.push(middle);
+        }
+        self.reference = anchor;
+        self.reference_at = index;
+        for (store, _) in dropped {
+            if self.spare_references.try_reserve(1).is_ok() {
+                self.spare_references.push(store);
+            }
+        }
     }
 
     /// Copies the visible planes of `picture` into `samples`, tightly packed.
@@ -664,7 +722,7 @@ impl Encoder {
         let next = index + 1;
         let mut store = if !held.is_empty() || (next % interval != 0 && next < self.limits.frames) {
             Some(codec::Reference::reuse(
-                self.spare_reference.take(),
+                self.spare_references.pop(),
                 (self.coded_width, self.coded_height),
                 (self.coded_width / 2, self.coded_height / 2),
             )?)
@@ -682,47 +740,16 @@ impl Encoder {
                 if idr {
                     self.next_idr_id ^= 1;
                 }
-                let capacity = self.reference_frames() as usize;
-                if lab_refs() > 1 && store.is_some() {
-                    if idr {
-                        self.older.clear();
-                    } else {
-                        if released {
-                            self.older.pop();
-                        }
-                        if let Some(previous) = self.reference.take() {
-                            self.older.push((previous, self.reference_at));
-                        }
-                        if !released {
-                            while self.older.len() + 1 > capacity {
-                                self.older.remove(0);
-                            }
-                        }
-                    }
-                    self.reference = store;
-                    self.reference_at = index;
-                    if let Some(kept) = kept {
-                        while self.older.len() + 2 > capacity {
-                            self.older.remove(0);
-                        }
-                        self.older.push(kept);
-                    }
-                    self.spare_planes = planes;
-                    self.previous_motion = motion;
-                    return Ok(units);
-                }
-                if let Some((kept, _)) = kept {
-                    self.spare_middle = Some(kept);
-                }
-                self.reference_at = index;
-                self.spare_reference = std::mem::replace(&mut self.reference, store);
+                self.mark(idr, released, store, index, kept);
                 self.spare_planes = planes;
                 self.previous_motion = motion;
                 Ok(units)
             }
             Err(error) => {
-                if store.is_some() {
-                    self.spare_reference = store;
+                if let Some(store) = store
+                    && self.spare_references.try_reserve(1).is_ok()
+                {
+                    self.spare_references.push(store);
                 }
                 Err(error)
             }
@@ -761,33 +788,33 @@ impl Encoder {
             .try_reserve_exact(held.len() + 1)
             .map_err(|_| Error::Allocation)?;
         let mut bytes = self.bytes;
+        let mut list0 = Vec::new();
+        let mut distances = [1; REFERENCES];
+        if !idr {
+            let previous = self
+                .reference
+                .as_ref()
+                .map(|store| (store, self.reference_at));
+            let older = self.older.iter().rev().map(|(store, at)| (store, *at));
+            for ((store, at), distance) in previous.into_iter().chain(older).zip(&mut distances) {
+                *distance = u32::try_from(index - at).map_err(|_| Error::Internal)?;
+                list0.try_reserve(1).map_err(|_| Error::Allocation)?;
+                list0.push(store);
+            }
+            if list0.is_empty() {
+                return Err(Error::Internal);
+            }
+        }
         let slice = syntax::Slice {
             idr,
             b: false,
             reference: true,
             release: !idr && self.middle,
-            active: [0; 2],
+            active: [u8::try_from(list0.len()).map_err(|_| Error::Internal)?, 0],
             id: self.next_idr_id,
             frame_num: if idr { 0 } else { self.next_frame_num },
             order: order(index)?,
             qp: crate::rate::picture_qp(self.settings.rate_mode, anchor.y, idr, 0)?,
-        };
-        let mut list0 = Vec::new();
-        let mut distances = [1; 4];
-        if !idr {
-            list0.push(self.reference.as_ref().ok_or(Error::Internal)?);
-            *distances.first_mut().ok_or(Error::Internal)? =
-                u32::try_from(index - self.reference_at).map_err(|_| Error::Internal)?;
-            for (store, at) in self.older.iter().rev().take(lab_refs().saturating_sub(1)) {
-                if let Some(distance) = distances.get_mut(list0.len()) {
-                    *distance = u32::try_from(index - at).map_err(|_| Error::Internal)?;
-                }
-                list0.push(store);
-            }
-        }
-        let slice = syntax::Slice {
-            active: [u8::try_from(list0.len()).map_err(|_| Error::Internal)?, 0],
-            ..slice
         };
         let hints = if !idr && self.reorders() != 0 {
             Some(self.hints(&look.lowres, &look.forward, &[])?)
@@ -832,7 +859,7 @@ impl Encoder {
             after.lowres.search(&centre.lowres, &mut forward)?;
             let after_hints = self.hints(&after.lowres, &forward, &backward)?;
             let mut kept = codec::Reference::reuse(
-                self.spare_middle.take(),
+                self.spare_references.pop(),
                 (self.coded_width, self.coded_height),
                 (self.coded_width / 2, self.coded_height / 2),
             )?;
@@ -871,7 +898,7 @@ impl Encoder {
                     input,
                     slice: b_slice(true, first + 1, input)?,
                     refs: [&before_list[..], &after_list[..]],
-                    distances: [1; 4],
+                    distances: [1; REFERENCES],
                     colocated: &motion,
                     hints: &centre_hints,
                     spare: spares.pop(),
@@ -911,7 +938,7 @@ impl Encoder {
                     input,
                     slice: b_slice(false, presentation, input)?,
                     refs,
-                    distances: [1; 4],
+                    distances: [1; REFERENCES],
                     colocated,
                     hints,
                     spare: spares.pop(),
@@ -930,7 +957,12 @@ impl Encoder {
                 spares.push(encoded.planes);
             }
             coded?;
-            return Ok((units, (bytes, outer), (spares, motion), Some((kept, first + 1))));
+            return Ok((
+                units,
+                (bytes, outer),
+                (spares, motion),
+                Some((kept, first + 1)),
+            ));
         }
         let (before_list, after_list) = (
             [self.reference.as_ref().ok_or(Error::Internal)?],
@@ -982,7 +1014,7 @@ impl Encoder {
                         )?,
                     },
                     refs,
-                    distances: [1; 4],
+                    distances: [1; REFERENCES],
                     colocated: &motion,
                     hints,
                     spare: None,
@@ -1088,17 +1120,6 @@ impl Encoder {
             presentation,
         })
     }
-}
-
-pub(crate) fn lab_refs() -> usize {
-    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("EXP_REFS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(1)
-            .clamp(1, 4)
-    })
 }
 
 pub(crate) fn zeros<T: Clone + Default>(n: usize) -> Result<Vec<T>> {

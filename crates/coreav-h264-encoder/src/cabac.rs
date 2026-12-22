@@ -16,10 +16,6 @@ const SUB_MB_TYPE_P: usize = 21;
 const MVD: [usize; 2] = [40, 47];
 const REF_IDX: usize = 54;
 
-fn ref_adapt() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("EXP_REFADAPT").is_ok_and(|v| v == "1"))
-}
 const QP_DELTA: usize = 60;
 const CHROMA_MODE: usize = 64;
 const PREVIOUS_MODE: usize = 68;
@@ -456,13 +452,6 @@ impl Bins for Residual<'_> {
     fn decision(&mut self, context: usize, bin: bool) {
         if context >= CODED_BLOCK {
             self.0.adapt_state(context, bin);
-        } else if (REF_IDX..REF_IDX + 6).contains(&context) && ref_adapt() {
-            self.0.adapt_state(context, bin);
-            if let (Some(rates), Some(&state)) =
-                (self.0.rates.get_mut(context), self.0.states.get(context))
-            {
-                *rates = bin_rates(state);
-            }
         }
     }
 
@@ -1404,7 +1393,11 @@ fn reference_increment(n: Neighbours<'_>, mb: &Mb, p: usize, list: usize) -> usi
 /// `p`, with the neighbouring macroblocks alone giving its first context.
 pub(super) fn reference_rate(contexts: &Contexts, n: Neighbours<'_>, p: usize, index: u8) -> u32 {
     let mut estimate = contexts.estimate();
-    reference_bins(&mut estimate, reference_increment(n, &Mb::default(), p, 0), index);
+    reference_bins(
+        &mut estimate,
+        reference_increment(n, &Mb::default(), p, 0),
+        index,
+    );
     estimate.rate
 }
 

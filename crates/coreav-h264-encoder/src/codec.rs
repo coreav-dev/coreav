@@ -2185,8 +2185,8 @@ pub(crate) struct Job<'a> {
     pub(crate) input: Picture<'a>,
     pub(crate) slice: syntax::Slice,
     pub(crate) refs: inter::Refs<'a>,
-    /// The distance in picture order of each list 0 picture.
-    pub(crate) distances: [u32; 4],
+    /// The distance in output order from each list 0 picture.
+    pub(crate) distances: [u32; crate::api::REFERENCES],
     pub(crate) colocated: &'a [MotionMb],
     pub(crate) hints: &'a [MotionMb],
     pub(crate) spare: Option<[FramePlane; 3]>,
@@ -2618,6 +2618,7 @@ mod tests {
                 b: false,
                 reference: true,
                 release: false,
+                active: [0; 2],
                 order: 0,
                 id: 0,
                 frame_num: 0,
@@ -2628,7 +2629,8 @@ mod tests {
                 Job {
                     input,
                     slice,
-                    refs: [None, None],
+                    refs: [&[], &[]],
+                    distances: [1; crate::api::REFERENCES],
                     colocated: &[],
                     hints: &[],
                     spare: None,
@@ -2637,7 +2639,8 @@ mod tests {
             )
             .unwrap();
             let sources = rows::Sources {
-                refs: [None, None],
+                refs: [&[], &[]],
+                distances: [1; crate::api::REFERENCES],
                 colocated: &[],
                 hints: &[],
             };
@@ -2694,6 +2697,7 @@ mod tests {
                         left: None,
                         p_slice,
                         b_slice: false,
+                        active: [1, 0],
                     },
                     contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                     qp,
@@ -2787,6 +2791,7 @@ mod tests {
                     left: None,
                     p_slice: true,
                     b_slice: false,
+                    active: [1, 0],
                 },
                 contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
@@ -2831,6 +2836,7 @@ mod tests {
                     left: None,
                     p_slice: true,
                     b_slice: false,
+                    active: [1, 0],
                 },
                 contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
@@ -2867,6 +2873,7 @@ mod tests {
                     left: None,
                     p_slice: true,
                     b_slice: false,
+                    active: [1, 0],
                 },
                 contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                 qp,
@@ -2926,6 +2933,7 @@ mod tests {
                 left: None,
                 p_slice: true,
                 b_slice: false,
+                active: [1, 0],
             },
             contexts: &cabac::Contexts::new(10, 1).unwrap(),
             qp: 10,

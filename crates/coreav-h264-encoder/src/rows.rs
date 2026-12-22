@@ -139,8 +139,8 @@ pub(super) struct Sources<'a> {
     /// Search seeds of a B picture: in each macroblock, the vector of each
     /// list from its quarter-resolution search.
     pub(super) hints: &'a [MotionMb],
-    /// The distance in picture order of each list 0 picture.
-    pub(super) distances: [u32; 4],
+    /// The distance in output order from each list 0 picture.
+    pub(super) distances: [u32; crate::api::REFERENCES],
 }
 
 /// Decides the macroblocks of independent pictures, each from its source
@@ -236,10 +236,7 @@ pub(super) fn decide(
             let scope = if slice.idr {
                 IntraScope::Exhaustive
             } else {
-                let [forward, backward] = sources.refs;
                 let search = inter::Search {
-                    reference: forward.first().copied().ok_or(Error::Internal)?,
-                    other: backward.first().copied(),
                     lists: sources.refs,
                     index: 0,
                     distances: sources.distances,
@@ -358,13 +355,15 @@ mod tests {
                     b: false,
                     reference: true,
                     release: false,
+                    active: [0; 2],
                     order: 0,
                     id: 0,
                     frame_num: 0,
                     qp: 28,
                 },
                 Sources {
-                    refs: [None, None],
+                    refs: [&[], &[]],
+                    distances: [1; crate::api::REFERENCES],
                     colocated: &[],
                     hints: &[],
                 },

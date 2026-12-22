@@ -218,7 +218,7 @@ impl Prediction {
             base,
             cbases,
             available,
-            [reference, None],
+            [reference.as_slice(), &[]],
             position,
         )?;
         Ok(prediction)
@@ -1273,6 +1273,7 @@ mod tests {
                     left: None,
                     p_slice: true,
                     b_slice: false,
+                    active: [1, 0],
                 },
                 contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
@@ -1309,6 +1310,7 @@ mod tests {
                             left: Some(&neighbour),
                             p_slice: true,
                             b_slice: false,
+                            active: [1, 0],
                         };
                         let mut written = Bits::new(usize::MAX);
                         let written_state = macroblock(
@@ -1377,6 +1379,7 @@ mod tests {
                     left: None,
                     p_slice: false,
                     b_slice: false,
+                    active: [1, 0],
                 },
                 contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                 qp,

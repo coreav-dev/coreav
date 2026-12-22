@@ -118,6 +118,15 @@ impl Part {
     pub(crate) fn vector(&self, list: usize) -> Mv {
         if list == 0 { self.mv } else { self.back }
     }
+
+    /// The reference index of `list`.
+    pub(crate) fn reference(&self, list: usize) -> u8 {
+        if list == 0 {
+            self.refs[0]
+        } else {
+            self.refs[1]
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -569,9 +578,9 @@ mod tests {
             height: 4,
             ..Part::default()
         };
-        grid[8] = Some(Some(Mv { x: 7, y: 9 }));
-        grid[9] = Some(Some(Mv { x: 1, y: 2 }));
-        grid[12] = Some(Some(Mv { x: 4, y: 5 }));
+        grid[8] = Some(Some((Mv { x: 7, y: 9 }, 0)));
+        grid[9] = Some(Some((Mv { x: 1, y: 2 }, 0)));
+        grid[12] = Some(Some((Mv { x: 4, y: 5 }, 0)));
         assert_eq!(
             Border::default()
                 .predictor(&grid, part, Layout::Sub([3; 4]))

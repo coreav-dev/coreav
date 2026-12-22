@@ -172,11 +172,22 @@ def reorders(interval, b_pictures):
     return 0 if interval < 3 or b_pictures == 0 else 2 if b_pictures >= 3 else 1
 
 
+# The most entries of a P picture's list 0.
+REFERENCES = 4
+
+
 def reference_frames(reorder):
     """max_num_ref_frames and max_dec_frame_buffering of a sequence that
-    reorders: the two reference pictures around a run, and the middle B
-    picture of a run of three."""
-    return 3 if reorder == 2 else 2
+    reorders: the two reference pictures around a run and the middle B
+    picture of a run of three, or the entries of a P picture's list 0 when
+    those are more."""
+    return max(3 if reorder == 2 else 2, REFERENCES)
+
+
+def te(r, active):
+    """A ref_idx coded as te(v) with `active` list entries (clause 9.1)."""
+    value = 1 - r.u(1) if active == 2 else r.ue()
+    return bounded(value, 0, active - 1, 'ref_idx_l0')
 
 
 def parameter_sets(sps, pps, width, height, reorder=0):
@@ -248,6 +259,7 @@ class Picture:
         self.counts = []
         self.bits = []
         self.partitions = []
+        self.references = []
 
     def context(self, component, x, y):
         stride = self.mbw * (4 if component == 0 else 2)
@@ -284,7 +296,7 @@ class Picture:
         else:
             self.admit(1, 'P_Skip', 0)
 
-    def macroblock(self, r, address, inter, b=False):
+    def macroblock(self, r, address, inter, b=False, active=1):
         start = r.at
         if b:
             mbtype = bounded(r.ue(), 0, 47, 'mb_type (I_PCM unsupported)')
@@ -325,6 +337,8 @@ class Picture:
             else:
                 count = (1, 2, 2)[t]
                 mode = ('P_L0_16x16', 'P_L0_16x8', 'P_L0_8x16')[t]
+            if active > 1:
+                self.references += [te(r, active) for _ in range(4 if t in (3, 4) else (1, 2, 2)[t])]
             for _ in range(count * 2):
                 bounded(r.se(), -32768, 32767, 'mvd_l0 syntax in quarter samples')
         if i16:
@@ -382,12 +396,18 @@ def inspect(data, width, height, qp, frames, deblocking=False, interval=20, *, p
     reorder = reorders(interval, b_pictures)
     outer = {frame + step for frame, kind in order if kind == 'R' for step in (-1, 1)}
     frame_num, release = 0, False
+    # Reference pictures the decoder holds before each picture: memory
+    # management releases the middle B picture after the P picture that
+    # follows its run, the sliding window keeps at most `capacity`.
+    capacity = reference_frames(reorder) if reorder else 1
+    held = 0
     for position, ((frame, kind), (_, sps, sets, slice_nal)) in enumerate(zip(order, units)):
         idr = kind == 'I'
         b = kind in 'BR'
         offset = MIDDLE_QP_OFFSET if kind == 'R' else OUTER_QP_OFFSET if frame in outer else B_QP_OFFSET
         if idr:
-            frame_num, release = 0, False
+            frame_num, release, held = 0, False, 0
+        active = 1 if idr or b else min(REFERENCES, held)
         slice_nal, words = cabac.strip_zero_words(slice_nal)
         bounded(len(sps or b'') + sum(map(len, sets.values())) + len(slice_nal) + 3 * words, 1, 1000000,
                 'access unit NAL bytes')
@@ -418,14 +438,23 @@ def inspect(data, width, height, qp, frames, deblocking=False, interval=20, *, p
             if kind == 'R':
                 g1.require(r.u(1), 0, 'sliding marking')
                 release = True
-        elif release:
-            g1.require((r.u(1), r.u(1)), (0, 1), 'one reference, list 0 modified after a middle B picture')
-            g1.require((r.ue(), r.ue(), r.ue()), (0, 1, 3), 'list 0 starting two pictures back')
-            g1.require(r.u(1), 1, 'adaptive marking after a middle B picture')
-            g1.require((r.ue(), r.ue(), r.ue()), (1, 0, 0), 'the last middle B picture released')
-            release = False
         else:
-            g1.require((r.u(1), r.u(1), r.u(1)), (0, 0, 0), 'one reference, no list modification, sliding marking')
+            g1.require(r.u(1), int(active > 1), 'num_ref_idx_active_override_flag')
+            if active > 1:
+                g1.require(r.ue(), active - 1, 'num_ref_idx_l0_active_minus1: every reference picture held')
+            if release:
+                g1.require(r.u(1), 1, 'list 0 modified after a middle B picture')
+                g1.require((r.ue(), r.ue(), r.ue()), (0, 1, 3), 'list 0 starting two pictures back')
+                g1.require(r.u(1), 1, 'adaptive marking after a middle B picture')
+                g1.require((r.ue(), r.ue(), r.ue()), (1, 0, 0), 'the last middle B picture released')
+            else:
+                g1.require((r.u(1), r.u(1)), (0, 0), 'no list modification, sliding marking')
+        if kind == 'R' or (not b and not idr):
+            held = held if release and kind == 'P' else min(held + 1, capacity)
+        if kind == 'P':
+            release = False
+        if idr:
+            held = 1
         if not idr and entropy == 'CABAC':
             g1.require(r.ue(), 0, 'cabac_init_idc')
         if kind != 'B':
@@ -448,8 +477,9 @@ def inspect(data, width, height, qp, frames, deblocking=False, interval=20, *, p
             while r.at % 8:
                 g1.require(r.u(1), 1, 'cabac_alignment_one_bit')
             data = bytes(r.data[r.at // 8:])
-            reader = cabac.Slice(data, tables, selected_qp, not idr, picture.mbw, picture.mbh, b)
+            reader = cabac.Slice(data, tables, selected_qp, not idr, picture.mbw, picture.mbh, b, active)
             reader.macroblocks(lambda count, mode, bits, subtypes: picture.admit(count, mode, bits, subtypes))
+            picture.references = reader.references
             if not cabac.bin_bound(reader.engine.bins, len(slice_nal) + 3 * words, total):
                 raise ValueError('slice exceeds the bin bound of clause 7.4.2.10')
             if words and cabac.bin_bound(reader.engine.bins, len(slice_nal) + 3 * (words - 1), total):
@@ -464,14 +494,15 @@ def inspect(data, width, height, qp, frames, deblocking=False, interval=20, *, p
                         address += 1
                     if address == total:
                         break
-                picture.macroblock(r, address, not idr, b)
+                picture.macroblock(r, address, not idr, b, active)
                 address += 1
             r.finish()
         previous = picture.previous
         pictures.append({'frame': frame, 'type': kind, 'idr': idr, 'frame_num': (frame_num - (kind != 'B')) % 16,
                          'qp': selected_qp, 'entropy': entropy,
                          'mvcnt': picture.counts, 'macroblock_bits': picture.bits,
-                         'partitions': picture.partitions,
+                         'partitions': picture.partitions, 'active': active,
+                         'references': dict(Counter(picture.references)),
                          'modes': dict(picture.modes)})
     return pictures
 
@@ -509,7 +540,7 @@ def chroma_sample(sample, xq, yq):
 
 
 def synthetic(width, height, frames, kind, phase=(0, 0)):
-    if kind not in ('still', 'reset', 'integer', 'cropped', 'chroma', 'opposing', 'abrupt', 'phase'):
+    if kind not in ('still', 'reset', 'integer', 'cropped', 'chroma', 'opposing', 'abrupt', 'phase', 'cycle'):
         raise ValueError('unknown P fixture')
     out = bytearray()
     for frame in range(frames):
@@ -537,6 +568,8 @@ def synthetic(width, height, frames, kind, phase=(0, 0)):
                         value = (72, 104, 152)[component]
                     elif kind == 'abrupt' and frame % 2:
                         value = 255 - sample(x, y)
+                    elif kind == 'cycle' and frame % 3:
+                        value = 255 - sample(x, y) if frame % 3 == 1 else sample(x + 2, y + 1)
                     else:
                         value = (luma_sample(sample, x * 4 + dx, y * 4 + dy) if component == 0
                                  else chroma_sample(sample, x * 8 + dx, y * 8 + dy))
@@ -548,7 +581,7 @@ def cells():
     base = (('integer', 32, 16, 3, 20, 10), ('cropped', 18, 22, 3, 20, 16),
             ('chroma', 16, 16, 3, 20, 28), ('opposing', 32, 16, 3, 20, 40),
             ('abrupt', 16, 16, 3, 20, 51), ('still', 16, 16, 19, 20, 28),
-            ('reset', 16, 16, 7, 3, 28), ('chroma', 32, 32, 19, 20, 28))
+            ('reset', 16, 16, 7, 3, 28), ('chroma', 32, 32, 19, 20, 28), ('cycle', 32, 32, 19, 20, 28))
     result = []
     for kind, width, height, frames, interval, qp in base:
         for enabled in (False, True):
@@ -635,11 +668,13 @@ def compare(driver, tools, jm, raw, output, width, height, qp, frames, deblockin
     size = width * height * 3 // 2 * frames
     g1.same_planes(recon, own, size)
     decode_oracles(tools, jm, stream, recon, output, width, height, frames)
-    modes = Counter()
+    modes, references = Counter(), Counter()
     for picture in syntax:
         modes.update(picture['modes'])
+        references.update({int(index): count for index, count in picture['references'].items()})
     return dict(width=width, height=height, frames=frames, qp=qp, interval=interval,
-                deblocking=deblocking, modes=dict(modes),
+                deblocking=deblocking, modes=dict(modes), references=dict(references),
+                active=max(picture['active'] for picture in syntax),
                 pictures=dict(Counter(picture['type'] for picture in syntax)), input_sha256=g1.digest(raw),
                 stream_sha256=g1.digest(stream), reconstruction_sha256=g1.digest(recon),
                 bytes=stream.stat().st_size, conforming=True)
@@ -757,6 +792,10 @@ def main(argv=None):
                 raise ValueError(f'missing automatically selected witness {mode}')
         if not any(cell['pictures'].get('R') for cell in report['cells']):
             raise ValueError('missing automatically selected witness: a reference B picture')
+        if not any(cell['active'] == REFERENCES for cell in report['cells']):
+            raise ValueError(f'missing automatically selected witness: a P picture with {REFERENCES} list 0 entries')
+        if not any(index > 0 for cell in report['cells'] for index in cell['references']):
+            raise ValueError('missing automatically selected witness: a ref_idx_l0 above 0')
         report['selected_modes'] = dict(selected)
         covered = selected.copy()
         for entry in inventory['entries']:
