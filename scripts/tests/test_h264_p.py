@@ -522,7 +522,7 @@ class Residuals(unittest.TestCase):
 class Synthetic(unittest.TestCase):
     def test_roster_is_tiny_bounded_and_explicit(self):
         roster = p.cells()
-        self.assertEqual(len(roster), 46)
+        self.assertEqual(len(roster), 48)
         self.assertEqual({c['qp'] for c in roster}, {10, 16, 28, 40, 51})
         self.assertEqual({tuple(c['phase']) for c in roster if c['kind'] == 'phase'},
                          {(x, y) for x in range(4) for y in range(4)})
@@ -843,7 +843,7 @@ class Report(unittest.TestCase):
 
     def test_complete_report_and_explicit_unselected_mode_limitations(self):
         def compare(*args, **kwargs):
-            return dict(modes=dict.fromkeys(p.WITNESSES, 1), conforming=True)
+            return dict(modes=dict.fromkeys(p.WITNESSES, 1), pictures={'R': 1}, conforming=True)
 
         with patch.dict(os.environ, GITHUB_ACTIONS='true'), patch.object(p.sys, 'platform', 'linux'), \
                 patch.object(p, 'verify_tools', return_value=(p.g1.test_oracle.Oracle(self.root / 'ffmpeg', self.root / 'ffprobe'), {'synthetic': True})), \
@@ -853,8 +853,8 @@ class Report(unittest.TestCase):
             p.main(self.argv)
         report = self.report()
         self.assertTrue(report['complete'])
-        self.assertEqual(call.call_count, 46)
-        self.assertEqual(len(report['cells']), 46)
+        self.assertEqual(call.call_count, 48)
+        self.assertEqual(len(report['cells']), 48)
         self.assertIn('sub_4x4', report['unselected_modes'])
         self.assertNotIn('P_Skip', report['unselected_modes'])
         self.assertEqual(len(report['limitations']), 3)
@@ -865,14 +865,16 @@ class Report(unittest.TestCase):
         self.assertEqual(report['forced_inventory'], self.inventory)
 
     def test_environment_pin_missing_tool_and_timeout_keep_incomplete_report(self):
-        for fault in ('environment', 'platform', 'pin', 'missing', 'timeout', 'witness'):
+        for fault in ('environment', 'platform', 'pin', 'missing', 'timeout', 'witness', 'reference'):
             with self.subTest(fault=fault):
                 self.out = self.root / fault
                 self.argv[-1] = str(self.out)
                 tools_error = ValueError('bad pin') if fault == 'pin' else FileNotFoundError() if fault == 'missing' else None
-                result = dict(modes=dict.fromkeys(p.WITNESSES, 1), conforming=True)
+                result = dict(modes=dict.fromkeys(p.WITNESSES, 1), pictures={'R': 1}, conforming=True)
                 if fault == 'witness':
                     result['modes'] = {}
+                if fault == 'reference':
+                    result['pictures'] = {'B': 1}
                 side_effect = [result, subprocess.TimeoutExpired(['decoder'], 180)] if fault == 'timeout' else None
                 with patch.dict(os.environ, GITHUB_ACTIONS='false' if fault == 'environment' else 'true'), \
                         patch.object(p.sys, 'platform', 'darwin' if fault == 'platform' else 'linux'), \
@@ -937,13 +939,13 @@ class Report(unittest.TestCase):
                 with patch.dict(os.environ, GITHUB_ACTIONS='true'), patch.object(p.sys, 'platform', 'linux'), \
                         patch.object(p, 'verify_tools', return_value=(p.g1.test_oracle.Oracle(self.root / 'ffmpeg', self.root / 'ffprobe'), {})), \
                         patch.object(p, 'forced_inventory', return_value=self.inventory, side_effect=inventory_side_effect), \
-                        patch.object(p, 'compare', return_value=dict(modes=dict.fromkeys(p.WITNESSES, 1), conforming=True)), \
+                        patch.object(p, 'compare', return_value=dict(modes=dict.fromkeys(p.WITNESSES, 1), pictures={'R': 1}, conforming=True)), \
                         patch.object(p, 'compare_forced', side_effect=forced):
                     with self.assertRaises((ValueError, subprocess.TimeoutExpired)):
                         p.main(self.argv)
                 report = self.report()
                 self.assertFalse(report['complete'])
-                self.assertEqual(len(report['cells']), 0 if fault == 'inventory' else 46)
+                self.assertEqual(len(report['cells']), 0 if fault == 'inventory' else 48)
                 self.assertEqual(len(report['forced_cells']), 2 if fault == 'decoder' else 0 if fault == 'inventory' else 80)
 
 

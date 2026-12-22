@@ -548,7 +548,7 @@ def cells():
     base = (('integer', 32, 16, 3, 20, 10), ('cropped', 18, 22, 3, 20, 16),
             ('chroma', 16, 16, 3, 20, 28), ('opposing', 32, 16, 3, 20, 40),
             ('abrupt', 16, 16, 3, 20, 51), ('still', 16, 16, 19, 20, 28),
-            ('reset', 16, 16, 7, 3, 28))
+            ('reset', 16, 16, 7, 3, 28), ('chroma', 32, 32, 19, 20, 28))
     result = []
     for kind, width, height, frames, interval, qp in base:
         for enabled in (False, True):
@@ -639,7 +639,8 @@ def compare(driver, tools, jm, raw, output, width, height, qp, frames, deblockin
     for picture in syntax:
         modes.update(picture['modes'])
     return dict(width=width, height=height, frames=frames, qp=qp, interval=interval,
-                deblocking=deblocking, modes=dict(modes), input_sha256=g1.digest(raw),
+                deblocking=deblocking, modes=dict(modes),
+                pictures=dict(Counter(picture['type'] for picture in syntax)), input_sha256=g1.digest(raw),
                 stream_sha256=g1.digest(stream), reconstruction_sha256=g1.digest(recon),
                 bytes=stream.stat().st_size, conforming=True)
 
@@ -754,6 +755,8 @@ def main(argv=None):
         for mode in WITNESSES:
             if not selected[mode]:
                 raise ValueError(f'missing automatically selected witness {mode}')
+        if not any(cell['pictures'].get('R') for cell in report['cells']):
+            raise ValueError('missing automatically selected witness: a reference B picture')
         report['selected_modes'] = dict(selected)
         covered = selected.copy()
         for entry in inventory['entries']:

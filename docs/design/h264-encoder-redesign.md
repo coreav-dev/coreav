@@ -402,7 +402,7 @@ The middle B picture of a run of three is a reference picture, coded right after
 - The run-length choice reads the bytes of the non-reference B pictures of a group only: the middle B picture is coded finer and would otherwise turn runs of three into runs of one.
 - The middle B picture is coded alone; the outer two are then coded together, as in [Concurrent B pictures](#concurrent-b-pictures). An error in the middle B picture ends the group before the outer ones are coded; errors among the outer ones follow output order. One more reference store, the padded planes and half-sample planes of one picture, is kept.
 - The transcode path's widest gap between a waiting B picture and the next picture becomes a fifth of `i32::MAX`: decode times shift back by two pictures, so the reference picture after three B pictures needs a composition offset of up to five such gaps.
-- `scripts/h264_p_conformance.py` reads the reference B pictures, their decoding order, the release in the next P picture and the new SPS fields, and checks each picture's QP offset.
+- `scripts/h264_p_conformance.py` reads the reference B pictures, their decoding order, the release in the next P picture and the new SPS fields, and checks each picture's QP offset. A generated 32x32 cell of 19 pictures selects runs of three, and the run fails unless some generated cell has a reference B picture, so JM and FFmpeg decode them on every run.
 
 Variants measured with the lab harness on A to E, weighted BD-rate against main per input, percent (the worst plane is the plane that loses most over all inputs):
 
