@@ -68,8 +68,14 @@ KERNEL_TABLES = (
     + [f"Sm_Weights_Tx_{n}x{n}" for n in (4, 8, 16, 32, 64)]
     + ["Subpel_Filters"]
     + ["Div_Table", "Cdef_Pri_Taps", "Cdef_Sec_Taps", "Cdef_Directions"]
+    + ["Upscale_Filter"]
 )
-KERNEL_CONSTANTS = ["INTRA_FILTER_SCALE_BITS", "INTRA_EDGE_TAPS"]
+KERNEL_CONSTANTS = [
+    "INTRA_FILTER_SCALE_BITS", "INTRA_EDGE_TAPS", "FILTER_BITS",
+    "SUPERRES_SCALE_BITS", "SUPERRES_SCALE_MASK", "SUPERRES_EXTRA_BITS", "SUPERRES_FILTER_TAPS",
+    "SUPERRES_FILTER_OFFSET",
+    "SGRPROJ_RST_BITS", "SGRPROJ_PRJ_BITS", "SGRPROJ_MTABLE_BITS", "SGRPROJ_RECIP_BITS", "SGRPROJ_SGR_BITS",
+]
 # Constants the specification gives in a table of two columns, Symbol and
 # Value, beside the process that uses them (the inverse ADST4 process).
 SYMBOL_VALUES = ["SINPI_1_9", "SINPI_2_9", "SINPI_3_9", "SINPI_4_9"]
@@ -242,8 +248,8 @@ DOCS = {
     ],
     "kernels": [
         "//! The specification's constants and lookup tables that the inverse",
-        "//! transforms, the intra predictors, block inter prediction and the",
-        "//! in-loop filters read.",
+        "//! transforms, the intra predictors, block inter prediction, the in-loop",
+        "//! filters and superres upscaling read.",
     ],
 }
 

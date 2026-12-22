@@ -1,10 +1,12 @@
 //! The processes of the decode frame wrapup process (7.4) between
 //! reconstruction and output that this decoder applies, the loop filter
-//! (7.14) and CDEF (7.15), around the kernels of `coreav-kernels-av1`.
+//! (7.14), CDEF (7.15), superres upscaling (7.16) and loop restoration
+//! (7.17), around the kernels of `coreav-kernels-av1`.
 
 use coreav_kernels_av1::{
-    BitDepth, CdefStrength, FilterSize, Pass, Pixel, PlaneMut, Strength, cdef_direction,
-    cdef_filter, loop_filter_edge,
+    BitDepth, CdefStrength, FilterSize, Pass, Pixel, PlaneMut, RestorationBlock, Source, Strength,
+    Upscale, cdef_direction, cdef_filter, loop_filter_edge, self_guided_filter, superres_upscale,
+    wiener_filter,
 };
 
 use crate::error::{Error, Result};
@@ -13,33 +15,49 @@ use crate::recon::{Planes, Samples};
 use crate::sequence::SequenceHeader;
 use crate::tables::{
     CDEF_UV_DIR, GLOBAL_GLOBALMV, GLOBALMV, INTRA_FRAME, MAX_LOOP_FILTER, MI_SIZE, NEARESTMV,
-    NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE, SEG_LVL_ALT_LF_Y_V, SUBSAMPLED_SIZE, TX_HEIGHT,
-    TX_WIDTH,
+    NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE, RESTORE_SGRPROJ, RESTORE_WIENER, SEG_LVL_ALT_LF_Y_V,
+    SGR_PARAMS, SUBSAMPLED_SIZE, TX_HEIGHT, TX_WIDTH,
 };
 use crate::tile::{FrameBlocks, at};
 
 /// Whether this decoder applies every process the decoding process runs on
 /// a frame's reconstructed samples before output (7.4, 7.18): the loop
-/// filter and CDEF, which it applies, and no loop restoration, superres
-/// upscaling or film grain, which it does not apply yet.
+/// filter, CDEF, superres upscaling and loop restoration, which it applies,
+/// and no film grain, which it does not apply yet.
 pub(crate) fn applies_every_process(hdr: &FrameHeader) -> bool {
-    let lr_off = hdr
-        .loop_restoration
-        .types
-        .iter()
-        .all(|&t| t == RestorationType::None);
-    lr_off && !hdr.size.use_superres && !hdr.film_grain.apply_grain
+    !hdr.film_grain.apply_grain
+}
+
+/// `Round2( x, n )` of a size.
+fn round2(x: u32, n: usize) -> usize {
+    ((x as usize) + ((1 << n) >> 1)) >> n
+}
+
+/// `unitRows` and `unitCols` of `plane`, whose subsampling is `sub`:
+/// `count_units_in_frame` (5.11.57) of its `LoopRestorationSize`.
+pub(crate) fn restoration_units(
+    hdr: &FrameHeader,
+    plane: usize,
+    sub: (usize, usize),
+) -> (usize, usize) {
+    let unit_size = usize::from(at(&hdr.loop_restoration.sizes, plane)).max(1);
+    let count = |frame_size: usize| ((frame_size + (unit_size >> 1)) / unit_size).max(1);
+    (
+        count(round2(hdr.size.frame_height, sub.1)),
+        count(round2(hdr.size.upscaled_width, sub.0)),
+    )
 }
 
 /// The loop filter process (7.14), when a loop filter level of the frame
-/// is not 0, then the CDEF process (7.15), on the reconstructed samples of
-/// a frame whose blocks `blocks` holds. `samples` become `CdefFrame`.
-pub(crate) fn loop_filter_and_cdef(
+/// is not 0, the CDEF process (7.15), the upscaling process (7.16) and the
+/// loop restoration process (7.17), on the reconstructed samples of a frame
+/// whose blocks `blocks` holds: `LrFrame`.
+pub(crate) fn postfilter(
     seq: &SequenceHeader,
     hdr: &FrameHeader,
     blocks: &FrameBlocks,
-    samples: &mut Samples,
-) -> Result<()> {
+    samples: Samples,
+) -> Result<Samples> {
     let c = &seq.color;
     let f = Frame {
         hdr,
@@ -49,10 +67,10 @@ pub(crate) fn loop_filter_and_cdef(
         sub_y: usize::from(c.subsampling_y),
         num_planes: c.num_planes(),
     };
-    match samples {
-        Samples::Eight(planes) => f.filter(planes),
-        Samples::High(planes) => f.filter(planes),
-    }
+    Ok(match samples {
+        Samples::Eight(planes) => Samples::Eight(f.filter(planes)?),
+        Samples::High(planes) => Samples::High(f.filter(planes)?),
+    })
 }
 
 /// What the filters read of a frame.
@@ -68,19 +86,152 @@ struct Frame<'a> {
 const FILTER_ERROR: Error = Error::Invalid("an in-loop filter reads samples outside the frame");
 
 impl Frame<'_> {
-    fn filter<P: Pixel>(&self, planes: &mut Planes<P>) -> Result<()> {
+    fn filter<P: Pixel>(&self, mut curr: Planes<P>) -> Result<Planes<P>> {
         let level = self.hdr.loop_filter.level;
         if level[0] != 0 || level[1] != 0 {
             for plane in 0..self.num_planes {
                 if plane == 0 || at(&level, 1 + plane) != 0 {
-                    let mut view = planes.plane_mut(plane).ok_or(FILTER_ERROR)?;
+                    let mut view = curr.plane_mut(plane).ok_or(FILTER_ERROR)?;
                     for pass in [Pass::Vertical, Pass::Horizontal] {
                         self.loop_filter_plane(&mut view, plane, pass)?;
                     }
                 }
             }
         }
-        self.cdef(planes)
+        let mut cdef = self.cdef(&curr)?;
+        if self.hdr.size.use_superres {
+            curr = self.upscale(&curr)?;
+            cdef = cdef.map(|c| self.upscale(&c)).transpose()?;
+        }
+        let uses_lr = self
+            .hdr
+            .loop_restoration
+            .types
+            .iter()
+            .any(|&t| t != RestorationType::None);
+        if !uses_lr {
+            return Ok(cdef.unwrap_or(curr));
+        }
+        let cdef_frame = cdef.as_ref().unwrap_or(&curr);
+        let mut lr = cdef_frame.try_clone()?;
+        for plane in 0..self.num_planes {
+            if at(&self.hdr.loop_restoration.types, plane) != RestorationType::None {
+                self.restore_plane(&curr, cdef_frame, &mut lr, plane)?;
+            }
+        }
+        Ok(lr)
+    }
+
+    /// The upscaling process (7.16): the frame `UpscaledWidth` wide.
+    fn upscale<P: Pixel>(&self, frame: &Planes<P>) -> Result<Planes<P>> {
+        let size = &self.hdr.size;
+        let aligned = (size.upscaled_width as usize).next_multiple_of(64);
+        let rows = frame.sizes().map(|s| s.1);
+        let mut sizes = [(aligned, at(&rows, 0)), (0, 0), (0, 0)];
+        for plane in 1..self.num_planes {
+            if let Some(s) = sizes.get_mut(plane) {
+                *s = (aligned >> self.sub_x, at(&rows, plane));
+            }
+        }
+        let mut out = Planes::new(sizes)?;
+        let (_, mi_cols) = self.blocks.mi_dims();
+        for plane in 0..self.num_planes {
+            let (sub_x, sub_y) = self.subsampling(plane);
+            let up = Upscale {
+                downscaled_w: round2(size.frame_width, sub_x),
+                upscaled_w: round2(size.upscaled_width, sub_x),
+                h: round2(size.frame_height, sub_y),
+                src_w: (mi_cols >> sub_x) * MI_SIZE,
+            };
+            let src = frame.plane(plane, up.src_w, up.h).ok_or(FILTER_ERROR)?;
+            let mut dst = out.plane_mut(plane).ok_or(FILTER_ERROR)?;
+            superres_upscale(src, &mut dst, up, self.bit_depth).ok_or(FILTER_ERROR)?;
+        }
+        Ok(out)
+    }
+
+    /// The loop restoration process (7.17) of `plane`, from `curr`
+    /// (`UpscaledCurrFrame`) and `cdef` (`UpscaledCdefFrame`) to `lr`
+    /// (`LrFrame`): the loop restore block process (7.17.1) of every 4x4
+    /// block, run on the blocks of one 4x4 row that share a unit at once.
+    fn restore_plane<P: Pixel>(
+        &self,
+        curr: &Planes<P>,
+        cdef: &Planes<P>,
+        lr: &mut Planes<P>,
+        plane: usize,
+    ) -> Result<()> {
+        let size = &self.hdr.size;
+        let (sub_x, sub_y) = self.subsampling(plane);
+        let unit_size = usize::from(at(&self.hdr.loop_restoration.sizes, plane)).max(1);
+        let (unit_rows, unit_cols) = restoration_units(self.hdr, plane, (sub_x, sub_y));
+        let plane_end_x = round2(size.upscaled_width, sub_x).saturating_sub(1);
+        let plane_end_y = round2(size.frame_height, sub_y).saturating_sub(1);
+        let (w, h) = (plane_end_x + 1, plane_end_y + 1);
+        let curr_view = curr.plane(plane, w, h).ok_or(FILTER_ERROR)?;
+        let cdef_view = cdef.plane(plane, w, h).ok_or(FILTER_ERROR)?;
+        let mut dst = lr.plane_mut(plane).ok_or(FILTER_ERROR)?;
+        for row in 0..(size.frame_height as usize).div_ceil(MI_SIZE) {
+            let luma_y = row * MI_SIZE;
+            let y = luma_y >> sub_y;
+            if y > plane_end_y {
+                continue;
+            }
+            let stripe_num = (luma_y + 8) / 64;
+            let stripe_start_y = (stripe_num as isize * 64 - 8) >> sub_y;
+            let source = Source {
+                curr: curr_view,
+                cdef: cdef_view,
+                plane_end_x,
+                plane_end_y,
+                stripe_start_y,
+                stripe_end_y: stripe_start_y + (64 >> sub_y) - 1,
+            };
+            let unit_row = (unit_rows - 1).min(((luma_y + 8) >> sub_y) / unit_size);
+            let h = (MI_SIZE >> sub_y).min(plane_end_y - y + 1);
+            for unit_col in 0..unit_cols {
+                let start = unit_col * unit_size;
+                let end = if unit_col + 1 == unit_cols {
+                    plane_end_x + 1
+                } else {
+                    (start + unit_size).min(plane_end_x + 1)
+                };
+                let unit = self.blocks.lr_unit(plane, unit_row, unit_col);
+                let mut x = start;
+                while x < end {
+                    let block = RestorationBlock {
+                        x,
+                        y,
+                        w: (end - x).min(64),
+                        h,
+                    };
+                    let done = match usize::from(unit.lr_type) {
+                        RESTORE_WIENER => wiener_filter(
+                            &source,
+                            &mut dst,
+                            block,
+                            unit.wiener.map(|p| p.map(i32::from)),
+                            self.bit_depth,
+                        ),
+                        RESTORE_SGRPROJ => self_guided_filter(
+                            &source,
+                            &mut dst,
+                            block,
+                            SGR_PARAMS
+                                .get(usize::from(unit.sgr_set))
+                                .copied()
+                                .unwrap_or_default(),
+                            unit.sgr_xqd.map(i32::from),
+                            self.bit_depth,
+                        ),
+                        _ => Some(()),
+                    };
+                    done.ok_or(FILTER_ERROR)?;
+                    x += block.w;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn subsampling(&self, plane: usize) -> (usize, usize) {
@@ -274,9 +425,10 @@ impl Frame<'_> {
         lvl_seg
     }
 
-    /// The CDEF process (7.15): `CdefFrame` from `CurrFrame`, written over
-    /// it.
-    fn cdef<P: Pixel>(&self, planes: &mut Planes<P>) -> Result<()> {
+    /// The CDEF process (7.15): `CdefFrame` from `curr` (`CurrFrame`), or
+    /// `None` when it filters no block, which leaves `CdefFrame` equal to
+    /// `CurrFrame`.
+    fn cdef<P: Pixel>(&self, curr: &Planes<P>) -> Result<Option<Planes<P>>> {
         let (mi_rows, mi_cols) = self.blocks.mi_dims();
         let filtered = (0..mi_rows).step_by(16).any(|r| {
             (0..mi_cols)
@@ -284,18 +436,18 @@ impl Frame<'_> {
                 .any(|c| self.blocks.cdef_idx(r, c) != -1)
         });
         if !filtered {
-            return Ok(());
+            return Ok(None);
         }
-        let curr = planes.try_clone()?;
+        let mut cdef = curr.try_clone()?;
         for r in (0..mi_rows).step_by(2) {
             for c in (0..mi_cols).step_by(2) {
                 let idx = self.blocks.cdef_idx(r, c);
                 if idx != -1 {
-                    self.cdef_block(&curr, planes, r, c, usize::try_from(idx).unwrap_or(0))?;
+                    self.cdef_block(curr, &mut cdef, r, c, usize::try_from(idx).unwrap_or(0))?;
                 }
             }
         }
-        Ok(())
+        Ok(Some(cdef))
     }
 
     /// The CDEF block process (7.15.1) for the 8x8 block at `(r, c)`, whose

@@ -36,6 +36,7 @@ only.
 """
 
 import argparse
+import fnmatch
 import hashlib
 import json
 import pathlib
@@ -76,6 +77,8 @@ AOM_SCREEN_OFF = ('-g', '1', '-aom-params', 'loopfilter-control=0:enable-cdef=0:
 # CDEF but not restored, every frame a key frame.
 INTRA = 'enable-restoration=0:keyint=1:scm=0'
 AOM_INTRA = ('-g', '1', '-aom-params', 'enable-restoration=0')
+# The same with loop restoration on.
+INTRA_LR = 'enable-restoration=1:keyint=1:scm=0'
 
 # Each recipe reaches syntax the published test vectors use rarely or not
 # at all. A recipe that fails to encode fails the gate.
@@ -84,7 +87,7 @@ RECIPES = {
     '10-bit': SOURCE + ('-pix_fmt', 'yuv420p10le') + SVT,
     'tiles': WIDE + SVT + ('-svtav1-params', 'tile-columns=2:tile-rows=1'),
     'film-grain': SOURCE + SVT + ('-svtav1-params', 'film-grain=10'),
-    'superres': SOURCE + SVT + ('-svtav1-params', 'superres-mode=1:superres-denom=12'),
+    'superres': SOURCE + SVT + ('-svtav1-params', 'superres-mode=1:superres-kf-denom=12'),
     'resize': SOURCE + SVT + ('-svtav1-params', 'resize-mode=1:resize-denom=12'),
     'dynamic-resize': SOURCE + SVT + ('-svtav1-params', 'resize-mode=4'),
     'screen-content': SOURCE + ('-c:v', 'libsvtav1', '-preset', '8', '-svtav1-params', 'scm=1'),
@@ -126,8 +129,8 @@ RECIPES = {
     'filters-off-quantizer-matrices': FRACTAL + SVT + (
         '-svtav1-params', INTRA_OFF + ':enable-qm=1:qm-min=0:qm-max=15'),
     'filters-off-lossless': NOISY + SVT + ('-svtav1-params', 'lossless=1:keyint=1:scm=0'),
-    'filters-off-superblock-128': NOISY + ('-c:v', 'libsvtav1', '-preset', '4', '-svtav1-params',
-                                           INTRA_OFF + ':sb-size=128'),
+    'filters-off-superblock-128': GRAINY + AOM + ('-crf', '40', '-g', '1', '-aom-params',
+                                                 'sb-size=128:loopfilter-control=0:enable-cdef=0:enable-restoration=0'),
     'filters-off-tiles': ('-f', 'lavfi', '-i', 'mandelbrot=size=1280x720:rate=25', '-frames:v', '2') + SVT + (
         '-svtav1-params', INTRA_OFF + ':tile-columns=2:tile-rows=2'),
     'filters-off-odd-size': ('-f', 'lavfi', '-i', 'mandelbrot=size=342x270:rate=25', '-frames:v', '3') + SVT + (
@@ -156,7 +159,8 @@ RECIPES = {
     'filtered-sharpness': SOURCE + SVT + ('-crf', '50', '-svtav1-params', INTRA + ':sharpness=7'),
     'filtered-10-bit': FRACTAL + ('-pix_fmt', 'yuv420p10le', '-c:v', 'libsvtav1', '-preset', '3', '-crf', '40',
                                '-svtav1-params', INTRA),
-    'filtered-superblock-128': GRAINY + ('-c:v', 'libsvtav1', '-preset', '4', '-svtav1-params', INTRA + ':sb-size=128'),
+    'filtered-superblock-128': GRAINY + AOM + ('-crf', '40', '-g', '1', '-aom-params',
+                                              'sb-size=128:enable-restoration=0'),
     'filtered-tiles': ('-f', 'lavfi', '-i', 'mandelbrot=size=1280x720:rate=25', '-frames:v', '2') + SVT + (
         '-crf', '50', '-svtav1-params', INTRA + ':tile-columns=2:tile-rows=2'),
     'filtered-odd-size': ('-f', 'lavfi', '-i', 'mandelbrot=size=342x270:rate=25', '-frames:v', '3') + SVT + (
@@ -174,23 +178,41 @@ RECIPES = {
     'filtered-422-10-bit': SMALL_NOISY + ('-pix_fmt', 'yuv422p10le') + AOM + ('-crf', '50') + AOM_INTRA,
     'filtered-12-bit': SMALL_NOISY + ('-pix_fmt', 'yuv420p12le') + AOM + ('-crf', '50') + AOM_INTRA,
     'filtered-monochrome': SMALL_NOISY + ('-pix_fmt', 'gray') + AOM + ('-crf', '50') + AOM_INTRA,
+    'filtered-restoration': GRAINY + ('-c:v', 'libsvtav1', '-preset', '4', '-svtav1-params', INTRA_LR),
+    'filtered-restoration-preset-2': FRACTAL + ('-c:v', 'libsvtav1', '-preset', '2', '-svtav1-params', INTRA_LR),
+    'filtered-restoration-10-bit': GRAINY + ('-pix_fmt', 'yuv420p10le', '-c:v', 'libsvtav1', '-preset', '3',
+                                            '-crf', '40', '-svtav1-params', INTRA_LR),
+    'filtered-superres': GRAINY + SVT + ('-svtav1-params', INTRA + ':superres-mode=1:superres-kf-denom=12'),
+    'filtered-superres-restoration': GRAINY + ('-c:v', 'libsvtav1', '-preset', '4', '-svtav1-params',
+                                              INTRA_LR + ':superres-mode=1:superres-kf-denom=12'),
+    'filtered-superres-denominator-16': GRAINY + SVT + ('-svtav1-params',
+                                                       INTRA + ':superres-mode=1:superres-kf-denom=16'),
+    'filtered-superres-wide': ('-f', 'lavfi', '-i', 'mandelbrot=size=1280x720:rate=25', '-frames:v', '2') + (
+        '-c:v', 'libsvtav1', '-preset', '6', '-crf', '50', '-svtav1-params',
+        INTRA_LR + ':superres-mode=1:superres-kf-denom=9'),
 }
 # The streams, by name, whose every intra frame must equal the oracle's:
 # those whose in-loop filters are off (gate G3), and those that use only
 # the in-loop filters the decoder applies (gate G4).
 REQUIRED_PREFIXES = ('filters-off', 'filtered-')
 REQUIRED = {name for name in RECIPES if name.startswith(REQUIRED_PREFIXES)}
-# What the recipes named so must reach: groups of frame header elements, of
-# each of which the oracle's trace must show one with a value other than 0.
+# What the recipes whose names match each pattern must reach: groups of
+# frame header elements, of each of which the oracle's trace must show one
+# with a value other than 0.
 WITNESSES = {
-    'filtered-': (('loop_filter_level[0]', 'loop_filter_level[1]'),),
+    'filtered-*': (('loop_filter_level[0]', 'loop_filter_level[1]'),),
     'filtered-delta-lf': (('delta_lf_present',),),
     'filtered-segmentation': (('segmentation_enabled',),),
+    'filtered-restoration*': (('lr_type[0]', 'lr_type[1]', 'lr_type[2]'),),
+    'filtered-superres*': (('use_superres',),),
+    'filtered-superres-restoration': (('lr_type[0]', 'lr_type[1]', 'lr_type[2]'),),
+    'filtered-superres-wide': (('lr_type[0]', 'lr_type[1]', 'lr_type[2]'),),
+    '*superblock-128': (('use_128x128_superblock',),),
 }
 # The processes between reconstruction and output that the decoder does not
 # apply yet, by the frame header element that turns each on (with any
 # index) in the oracle's trace.
-UNAPPLIED = {'lr_type': 'loop restoration', 'use_superres': 'superres', 'apply_grain': 'film grain'}
+UNAPPLIED = {'apply_grain': 'film grain'}
 
 # Native names that the oracle's trace prints with a value of its own
 # derivation, under the name given: only their position and bits are
@@ -273,11 +295,18 @@ def generate(args):
     ffmpeg, _ = oracle(args.oracle_bin)
     out = pathlib.Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
+    names = {}
     for name, recipe in RECIPES.items():
         path = out / f'{name}.ivf'
         run([str(ffmpeg), '-hide_banner', '-nostdin', '-loglevel', 'error', '-y', *recipe,
              '-f', 'ivf', str(path)])
-        print(f'{name}: {sha256(path)}')
+        digest = sha256(path)
+        print(f'{name}: {digest}')
+        names.setdefault(digest, []).append(name)
+    same = [', '.join(group) for group in names.values() if len(group) > 1]
+    if same:
+        raise SystemExit(f'recipes that encode the same stream, so one of them reaches nothing of its own: '
+                         f'{"; ".join(same)}')
 
 
 def stream_key(stream):
@@ -297,7 +326,7 @@ def record_oracle(args):
                       'frame=width,height,pix_fmt', '-of', 'json', stream])
         (out / f'{key}.frames.json').write_bytes(frames.stdout)
         md5s = run([str(ffmpeg), '-hide_banner', '-nostdin', '-loglevel', 'error', *AUDIO_DECODE_INPUT, '-i', stream,
-                    '-map', '0:v:0', '-fps_mode', 'passthrough', '-f', 'framemd5', '-'])
+                    '-map', '0:v:0', '-fps_mode', 'passthrough', '-noautoscale', '-f', 'framemd5', '-'])
         (out / f'{key}.framemd5').write_bytes(md5s.stdout)
         if stream.endswith('.mkv'):
             # The native reader takes IVF; the packets are copied unchanged.
@@ -566,7 +595,7 @@ def missing_witnesses(name, elements):
     if name not in RECIPES:
         return []
     reached = {element[1] for element in elements if element[3] != 0}
-    groups = [group for prefix, groups in WITNESSES.items() if name.startswith(prefix) for group in groups]
+    groups = [group for pattern, groups in WITNESSES.items() if fnmatch.fnmatchcase(name, pattern) for group in groups]
     return [group for group in groups if not reached.intersection(group)]
 
 

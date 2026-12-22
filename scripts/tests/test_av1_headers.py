@@ -105,7 +105,7 @@ class FrameSummaries(unittest.TestCase):
                       '25 frame_type 00 = 0', '30 use_superres 1 = 1', '60 apply_grain 0 = 0', summary,
                       '25 frame_type 00 = 0', summary, summary)
         self.assertEqual([f[2] for f in av1_headers.oracle_trace(text)[2]],
-                         [('loop restoration', 'film grain'), ('superres',), (), ()])
+                         [('film grain',), (), (), ()])
 
 
 class FrameTypes(unittest.TestCase):
@@ -185,9 +185,8 @@ class Pictures(unittest.TestCase):
 
     def test_unfiltered_frames_are_listed_by_their_processes_unless_every_frame_is_required(self):
         samples = {0: ('final', 'a'), 2: ('unfiltered', None), 3: ('final', 'd')}
-        facts = [(True, True, ()), (False, True, ()), (True, True, ('loop restoration', 'superres')),
-                 (True, True, ())]
-        self.assertEqual(self.compare(samples, False, facts=facts), (2, [(2, 'loop restoration, superres')], []))
+        facts = [(True, True, ()), (False, True, ()), (True, True, ('film grain',)), (True, True, ())]
+        self.assertEqual(self.compare(samples, False, facts=facts), (2, [(2, 'film grain')], []))
         equal, listed, problems = self.compare(samples, True, facts=facts)
         self.assertEqual((equal, listed, len(problems)), (2, [], 1))
 
@@ -244,6 +243,13 @@ class Witnesses(unittest.TestCase):
         self.assertEqual(av1_headers.missing_witnesses('filtered-delta-lf', filtered), [('delta_lf_present',)])
         for name in ('filtered-random-1-0000', 'filters-off-aom', 'loop-restoration'):
             self.assertEqual(av1_headers.missing_witnesses(name, []), [], name)
+
+    def test_superblock_recipes_must_show_128x128_superblocks(self):
+        small = self.elements(['66 use_128x128_superblock 0 = 0'])
+        self.assertEqual(av1_headers.missing_witnesses('filters-off-superblock-128', small),
+                         [('use_128x128_superblock',)])
+        large = self.elements(['66 use_128x128_superblock 1 = 1'])
+        self.assertEqual(av1_headers.missing_witnesses('filters-off-superblock-128', large), [])
 
 
 if __name__ == '__main__':
