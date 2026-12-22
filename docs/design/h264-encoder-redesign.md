@@ -278,9 +278,9 @@ The five-input mean on the weighted-PSNR curve is −1.55%. Against x264 medium 
 The first part of step 13 codes one B picture between reference pictures, placed by a quarter-resolution lookahead.
 
 - A B picture is not a reference picture (`nal_ref_idc = 0`). An IDR picture, the picture before an IDR picture and the last picture of a sequence are reference pictures, so no B picture is predicted across an IDR picture. With an IDR interval below three no picture waits, and the sequence keeps `pic_order_cnt_type = 2`.
-- Otherwise the SPS signals `pic_order_cnt_type = 0` with a 4-bit `pic_order_cnt_lsb` of twice the picture's position since its IDR picture, `max_num_ref_frames = 2`, and a VUI `bitstream_restriction` with `max_num_reorder_frames = 1` and `max_dec_frame_buffering = 2`. Consecutive pictures in decoding order are at most 2 × (B pictures + 1) apart in picture order count, which a compile-time check keeps below half of `MaxPicOrderCntLsb`.
+- Otherwise the SPS signals `pic_order_cnt_type = 0` with a `pic_order_cnt_lsb` of twice the picture's position since its IDR picture (4 bits; 5 since [adaptive B pictures](#adaptive-b-pictures)), `max_num_ref_frames = 2`, and a VUI `bitstream_restriction` with `max_num_reorder_frames = 1` and `max_dec_frame_buffering = 2`. Consecutive pictures in decoding order are at most 2 × (B pictures + 1) apart in picture order count, which a compile-time check keeps below half of `MaxPicOrderCntLsb`.
 - Only an IDR access unit carries the SPS and both picture parameter sets. The SPS grew with reordering, and repeating it before every picture cost four bytes a picture once B pictures were on.
-- Each picture's luma is averaged over 4x4 blocks, so each macroblock is a 4x4 block of samples. The search starts from the best of the zero vector and the left, above and above-right vectors, searches the square of radius 2 around it, then takes single steps while one is better. A picture waiting as a B picture becomes a P picture instead when the next picture costs more than 5/4 as much to predict from the last reference picture as from the waiting picture, after adding 4 per macroblock to the second cost.
+- Each picture's luma is averaged over 4x4 blocks, so each macroblock is a 4x4 block of samples. The search starts from the best of the zero vector and the left, above and above-right vectors, searches the square of radius 2 around it, then takes single steps while one is better. A picture waiting as a B picture became a P picture instead when the next picture cost more than 5/4 as much to predict from the last reference picture as from the waiting picture, after adding 4 per macroblock to the second cost; [adaptive B pictures](#adaptive-b-pictures) removed this rule.
 - The lookahead's vectors seed motion search, scaled to quarter samples. A P picture uses them in place of the last reference picture's motion. A B picture's list 0 and list 1 searches use them beside the neighbours' and direct vectors.
 - A B slice has one reference picture in each list: the reference picture before it and the one after it in output order. It uses spatial direct prediction with `direct_8x8_inference_flag = 1`. Its macroblocks are B_Skip, B_Direct_16x16, one 16x16 partition or two 16x8 or 8x16 partitions, each from list 0, list 1 or both (averaged), or intra. The 16x16 and two-partition candidates are ranked by SATD and header rate, and the finalists, with skip and direct, are scored exactly as P candidates are.
 - A B picture's QP is four above that of the reference pictures around it, at a fixed QP and with CRF.
@@ -293,7 +293,7 @@ Settings were chosen on A to E with the reference inputs, against the encoder wi
 
 Against main, weighted BD-rate falls on every input: A −7.10%, B −9.38%, C −27.89%, D −7.96% and E −1.30%, a mean of −10.73%. E's luma is the one plane that loses, by 0.44%. Against x264 medium with PSNR tuning, the mean BD-rate falls from +75.44% to +55.10% (Y) and from +70.52% to +50.42% (weighted). Instructions rise to 1.112 of main's, and wall time to 1.050 at one thread (range 0.88 to 1.25) and 1.076 at default threads (0.96 to 1.21). Each picture's lookahead search runs once and is kept for the decisions that follow it.
 
-Step 13 still lacks two or three B pictures chosen by the lookahead, B pictures used as references, B_8x8, and weighted bi-prediction.
+Step 13 still lacks B pictures used as references, B_8x8, and weighted bi-prediction; [adaptive B pictures](#adaptive-b-pictures) adds runs of up to three.
 
 ### B partitions
 
@@ -351,6 +351,19 @@ Variants measured on A to E with the reference inputs, weighted BD-rate against 
 | Up to three, below 0.15, run end at 2/1 | −2.03 | +0.07 | −10.01 | −4.04 | +2.14 | −2.77 | E Y +2.25 |
 
 E's B pictures cost 17 to 30% of a P picture's bytes, and every fixed count above one loses on it; C's and D's cost 4 to 20%, and they gain most from three. Thresholds of 0.08 to 0.12 give −2.44 to −2.84%; 0.15 loses on E. B's +0.07% is the fifth bit of `pic_order_cnt_lsb`.
+
+One reference run beside main ([eca811da](https://github.com/coreav-dev/coreav/commit/eca811da729cec076f39f161c8ebf14d9a3d380e)), BD-rate against main per input and plane, percent:
+
+| Input | Y | U | V | Weighted |
+|---|---:|---:|---:|---:|
+| A | −2.13 | −2.62 | −3.94 | −2.17 |
+| B | +0.07 | +0.05 | +0.06 | +0.07 |
+| C | −6.79 | −11.75 | −11.11 | −7.73 |
+| D | −3.52 | −7.14 | −6.23 | −4.10 |
+| E | +0.01 | +0.01 | +0.01 | +0.01 |
+| Mean | −2.47 | −4.29 | −4.24 | −2.78 |
+
+Against x264 medium with PSNR tuning, the weighted mean falls from +49.88% to +45.49% (Y +50.31%). Instructions are 0.984 of main's (0.948 to 1.002 per cell; D and C-28 fall most, from the removed search and cheaper B pictures). Wall time is 0.993 at one thread (0.96 to 1.02) and 1.007 at default threads (0.97 to 1.08).
 
 ### Level refinement speed
 
