@@ -980,7 +980,7 @@ impl Frame {
                 .ok_or(Error::InvalidData("sao_component"))?,
         );
         let height = self.info.height as usize;
-        let result = self.sao_rows(component, source, &mut output, 0..height, rows(0));
+        let result = self.sao_rows(component, source, 0, &mut output, 0..height, rows(0));
         *self
             .planes
             .get_mut(component)
@@ -992,6 +992,7 @@ impl Frame {
         &mut self,
         component: usize,
         source: Option<&[u16]>,
+        source_origin: usize,
         output: &mut [u16],
         rows: Range<usize>,
         storage: SampleRows<'_>,
@@ -1000,7 +1001,7 @@ impl Frame {
         let result = self.filter_view(storage.origin).sao(
             component,
             source,
-            storage.origin,
+            source_origin,
             output,
             storage.origin,
             rows,

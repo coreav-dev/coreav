@@ -910,6 +910,17 @@ impl<F: Delivery> PictureObserver for Observer<'_, F> {
             return Ok(());
         };
         if self.pictures.frame.scheduler.has_input() {
+            let headroom = self.pictures.limits.max_memory_bytes.saturating_sub(
+                self.fixed
+                    .checked_add(dpb.heap_bytes()?)
+                    .and_then(|n| n.checked_add(frame.heap_bytes().ok()?))
+                    .and_then(|n| n.checked_add(self.pictures.external_memory))
+                    .and_then(|n| {
+                        n.checked_add(self.pictures.frame.scheduler.bytes(Some(dpb)).ok()?)
+                    })
+                    .and_then(|n| n.checked_add(dpb.sharing_bytes()))
+                    .ok_or(Error::Limit("reconstruction_memory"))?,
+            );
             self.pictures.frame.scheduler.seal(
                 frame,
                 dpb,
@@ -922,6 +933,7 @@ impl<F: Delivery> PictureObserver for Observer<'_, F> {
                     timestamp: self.pictures.timestamp,
                     origin: self.pictures.origin,
                 },
+                headroom,
             )?;
             if dpb.resume_outputs() {
                 #[cfg(feature = "native-hevc-rows-private")]

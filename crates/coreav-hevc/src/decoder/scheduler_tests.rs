@@ -1873,6 +1873,148 @@ fn tiled_row_pictures_decode_identically_at_every_thread_count() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "native-hevc-rows-private")]
+fn decode_tiled_rows(
+    nals: &[Vec<u8>],
+    rows: usize,
+    limits: DecodeLimits,
+    hook: &Arc<TestHook>,
+) -> (Result<DecodeSummary>, Vec<Output>, usize) {
+    let mut decoder = test_decoder(limits);
+    let mut sink = NativeRowsSink {
+        headers: Vec::new(),
+        output: Vec::new(),
+        packet: nals.iter().map(|nal| nal.len() + 4).sum(),
+    };
+    let result = (|| {
+        decoder.initialize()?;
+        decoder.session[0].pictures.frame.scheduler.hook = Some(Arc::clone(hook));
+        for (index, nal) in nals.iter().enumerate() {
+            let picture = index.saturating_sub(3) / rows;
+            decoder.read_nal_rows(nal, Some(picture as i64), Some(picture as u64), &mut sink)?;
+        }
+        decoder.finish_rows(&mut sink)
+    })();
+    let reuses = decoder
+        .session
+        .first()
+        .map_or(0, |session| session.pictures.frame.scheduler.tiles.hits());
+    (result, sink.output, reuses)
+}
+
+#[cfg(feature = "native-hevc-rows-private")]
+fn tiled_chain(across: bool) -> Result<Vec<Vec<u8>>> {
+    use raster::{Tiles, stream_tiles};
+    stream_tiles(
+        true,
+        8,
+        4,
+        Some(Tiles {
+            rows: 4,
+            across,
+            dependent: false,
+        }),
+    )
+}
+
+#[cfg(feature = "native-hevc-rows-private")]
+fn tiled_limits(threads: usize, max_memory_bytes: usize) -> DecodeLimits {
+    DecodeLimits {
+        threads,
+        max_memory_bytes,
+        ..DecodeLimits::default()
+    }
+}
+
+#[cfg(feature = "native-hevc-rows-private")]
+#[test]
+fn tiled_row_job_reads_a_filtering_predecessor_and_takes_its_tile_pictures() -> Result<()> {
+    for across in [true, false] {
+        let nals = tiled_chain(across)?;
+        let (serial, expected, _) = decode_rows(&nals, 8, tiled_limits(1, 128 << 20), false);
+        let serial = serial?;
+        assert_eq!(expected.len(), 2);
+        for threads in [2, 4, 8] {
+            let hook = Arc::new(TestHook {
+                dependent_rows: true,
+                ..TestHook::default()
+            });
+            let (summary, output, reuses) =
+                decode_tiled_rows(&nals, 8, tiled_limits(threads, 128 << 20), &hook);
+            assert_eq!(output, expected);
+            assert_eq!(semantic(summary?), semantic(serial));
+            assert_eq!(hook.tiled_rows.load(Ordering::Relaxed), 2);
+            assert_eq!(hook.handoffs.load(Ordering::Relaxed), 1);
+            assert_eq!(reuses, 1);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "native-hevc-rows-private")]
+#[test]
+fn tiled_row_jobs_need_no_memory_that_whole_tiled_jobs_do_not() -> Result<()> {
+    let nals = tiled_chain(true)?;
+    let (serial, expected, _) = decode_rows(&nals, 8, tiled_limits(1, 128 << 20), false);
+    let serial = serial?;
+    let (mut fallback, mut tiled) = (false, false);
+    for shift in 12..27 {
+        for limit in [1usize << shift, 3 << (shift - 1)] {
+            let rows = Arc::new(TestHook::default());
+            let (result, output, _) = decode_tiled_rows(&nals, 8, tiled_limits(4, limit), &rows);
+            let whole = Arc::new(TestHook {
+                whole_tiles: true,
+                ..TestHook::default()
+            });
+            let (whole_result, _, _) = decode_tiled_rows(&nals, 8, tiled_limits(4, limit), &whole);
+            assert!(result.is_ok() || whole_result.is_err(), "limit={limit}");
+            if let Ok(summary) = result {
+                assert_eq!(output, expected);
+                assert_eq!(semantic(summary), semantic(serial));
+                let count = rows.tiled_rows.load(Ordering::Relaxed);
+                fallback |= count == 0;
+                tiled |= count == 2;
+            }
+        }
+    }
+    assert!(fallback && tiled);
+    Ok(())
+}
+
+#[cfg(feature = "native-hevc-rows-private")]
+#[test]
+fn failed_tiled_predecessor_wakes_its_successor() -> Result<()> {
+    let nals = tiled_chain(true)?;
+    for threads in [2, 4, 8] {
+        let hook = Arc::new(TestHook {
+            fault: Some(TestFault::Panic(0)),
+            ..TestHook::default()
+        });
+        let (result, output, _) =
+            decode_tiled_rows(&nals, 8, tiled_limits(threads, 128 << 20), &hook);
+        assert_eq!(
+            result.map(semantic),
+            Err(Error::Internal("reconstruction_panic"))
+        );
+        assert!(output.is_empty());
+        assert_eq!(hook.tiled_rows.load(Ordering::Relaxed), 2);
+        assert_eq!(Arc::strong_count(&hook), 1);
+    }
+    let mut nals = tiled_chain(true)?;
+    let last = &mut nals[3 + 7];
+    last.truncate(last.len() - 40);
+    let (serial, expected, _) = decode_rows(&nals, 8, tiled_limits(1, 128 << 20), false);
+    for threads in [2, 4, 8] {
+        let hook = Arc::new(TestHook::default());
+        let (result, output, _) =
+            decode_tiled_rows(&nals, 8, tiled_limits(threads, 128 << 20), &hook);
+        assert_eq!(result.map(semantic), serial.map(semantic));
+        assert_eq!(output, expected);
+    }
+    assert!(serial.is_err());
+    Ok(())
+}
+
 #[test]
 fn released_pictures_lend_their_buffers_to_the_next_picture() -> Result<()> {
     let nals = stream_pictures(true, 1, 1, 8)?;

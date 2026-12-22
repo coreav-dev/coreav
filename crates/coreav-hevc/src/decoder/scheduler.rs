@@ -6,12 +6,12 @@ use crate::{
     params::{Pps, Sps},
     parser::SliceSyntax,
     reconstruction::{
-        RetainedPicture, RowPublisher, RowStore,
-        raster::{Completion, Producer},
+        Cache, RetainedPicture, RowPublisher, RowStore,
+        raster::{Completion, Producer, WholeRows},
     },
 };
 use std::sync::{
-    Arc, Mutex, OnceLock,
+    Arc, Condvar, Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -110,8 +110,11 @@ pub(super) struct TestHook {
     overlap: bool,
     completed: std::sync::atomic::AtomicU64,
     raster_conversions: std::sync::atomic::AtomicUsize,
+    tiled_rows: std::sync::atomic::AtomicUsize,
+    handoffs: std::sync::atomic::AtomicUsize,
     caller_jobs: std::sync::atomic::AtomicUsize,
     dependent_rows: bool,
+    whole_tiles: bool,
     fault: Option<TestFault>,
 }
 
@@ -366,6 +369,96 @@ struct Execution {
 enum PictureWork {
     Whole(Frame),
     Raster(Producer, RowPublisher),
+    Tiled(Box<TiledWork>),
+}
+
+struct TiledWork {
+    frame: Frame,
+    publisher: RowPublisher,
+    rows: WholeRows,
+    previous: Option<Arc<Handoff>>,
+    handoff: Arc<Handoff>,
+}
+
+#[derive(Default)]
+struct HandoffState {
+    ready: bool,
+    claimed: bool,
+    tiles: Option<Cache>,
+}
+
+#[derive(Default)]
+struct Handoff {
+    state: Mutex<HandoffState>,
+    changed: Condvar,
+}
+
+impl Handoff {
+    fn state(&self) -> std::sync::MutexGuard<'_, HandoffState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn put(&self, tiles: Cache) {
+        let mut state = self.state();
+        if !state.ready {
+            state.ready = true;
+            state.tiles = Some(tiles);
+            self.changed.notify_all();
+        }
+    }
+
+    fn claim(&self) {
+        self.state().claimed = true;
+    }
+
+    fn take(&self, deadline: Option<std::time::Instant>) -> Result<Cache> {
+        let mut state = self.state();
+        while !state.ready {
+            state = match deadline {
+                Some(deadline) => {
+                    let remaining = deadline
+                        .checked_duration_since(std::time::Instant::now())
+                        .ok_or(Error::Limit("decode_deadline"))?;
+                    self.changed
+                        .wait_timeout(state, remaining)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .0
+                }
+                None => self
+                    .changed
+                    .wait(state)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            };
+        }
+        Ok(state.tiles.take().unwrap_or_default())
+    }
+
+    fn reclaim(&self) -> Option<Cache> {
+        let mut state = self.state();
+        if state.claimed {
+            return None;
+        }
+        state.tiles.take()
+    }
+
+    fn release(&self) {
+        let mut state = self.state();
+        if !state.claimed {
+            if let Some(tiles) = state.tiles.as_mut() {
+                tiles.clear();
+            }
+        }
+    }
+}
+
+struct Release(Arc<Handoff>);
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        self.0.put(Cache::default());
+    }
 }
 
 #[expect(
@@ -398,6 +491,7 @@ pub(super) struct Outcome {
     pub(super) consumed: u64,
     overlap: bool,
     tiles: Cache,
+    workers: usize,
     #[cfg(all(feature = "native-hevc-rows-private", feature = "test-support"))]
     row_overlap: bool,
 }
@@ -442,10 +536,16 @@ impl Work {
                             publisher.fail();
                             PictureOutcome::Raster(Err(Error::Internal("picture_worker_limit")))
                         }
+                        PictureWork::Tiled(tiled) => {
+                            tiled.publisher.fail();
+                            tiled.handoff.put(Cache::default());
+                            PictureOutcome::Raster(Err(Error::Internal("picture_worker_limit")))
+                        }
                     },
                     consumed: 0,
                     overlap: false,
                     tiles: self.tiles,
+                    workers: 1,
                     #[cfg(all(feature = "native-hevc-rows-private", feature = "test-support"))]
                     row_overlap: false,
                 };
@@ -455,6 +555,7 @@ impl Work {
         }
         let mut budget = self.budget;
         let mut tiles = self.tiles;
+        let mut workers = 1;
         let fixed = self
             .operations
             .capacity()
@@ -522,7 +623,94 @@ impl Work {
                     }
                     Ok(())
                 });
+                workers = frame.workers;
                 PictureOutcome::Whole(frame, result)
+            }
+            PictureWork::Tiled(tiled) => {
+                let TiledWork {
+                    mut frame,
+                    mut publisher,
+                    mut rows,
+                    previous,
+                    handoff,
+                } = *tiled;
+                let release = Release(handoff);
+                let result = crate::reconstruction::caught(|| {
+                    let fixed = fixed
+                        .ok_or(Error::Limit("reconstruction_memory"))?
+                        .checked_add(publisher.bytes()?)
+                        .and_then(|bytes| bytes.checked_add(rows.heap_bytes().ok()?))
+                        .ok_or(Error::Limit("reconstruction_memory"))?;
+                    if let Some(previous) = &previous {
+                        tiles = previous.take(frame.deadline)?;
+                    }
+                    let hash = |frame: &mut Frame,
+                                publisher: &mut RowPublisher,
+                                rows: &mut WholeRows,
+                                hash: SeiInfo| {
+                        if hash.picture_hash.is_some() || hash.reserved_hashes != 0 {
+                            rows.publish(frame, publisher)?;
+                        }
+                        frame.hash_reclaiming(hash, fixed, self.reservation, None)
+                    };
+                    let tiled = match self.operations.split_last() {
+                        Some((last, earlier))
+                            if self.threads > 1 && earlier.iter().all(|s| s.hash.is_none()) =>
+                        {
+                            frame
+                                .decode_tiles(
+                                    &self.operations,
+                                    Some(self.references.as_ref()),
+                                    &mut budget,
+                                    fixed,
+                                    self.reservation,
+                                    self.threads,
+                                    Some(&mut tiles),
+                                )?
+                                .map(|_| last.hash)
+                        }
+                        _ => None,
+                    };
+                    match tiled {
+                        Some(last) => {
+                            release.0.put(core::mem::take(&mut tiles));
+                            if let Some(info) = last {
+                                hash(&mut frame, &mut publisher, &mut rows, info)?;
+                            }
+                        }
+                        None => {
+                            for slice in &self.operations {
+                                frame.decode_full(
+                                    slice.input(),
+                                    self.references.as_ref(),
+                                    &mut budget,
+                                    fixed,
+                                    self.reservation,
+                                    1,
+                                    None,
+                                )?;
+                                if let Some(info) = slice.hash {
+                                    hash(&mut frame, &mut publisher, &mut rows, info)?;
+                                }
+                            }
+                        }
+                    }
+                    release.0.put(core::mem::take(&mut tiles));
+                    #[cfg(test)]
+                    if let Some((index, hook)) = &self.references.hook {
+                        if matches!(hook.fault, Some(TestFault::Panic(fault)) if fault == *index) {
+                            panic!("tiled picture job panic");
+                        }
+                        if *index == 0 && hook.dependent_rows {
+                            publisher.wait_for_reader()?;
+                        }
+                    }
+                    rows.publish(&mut frame, &mut publisher)?;
+                    Ok((Completion::of_whole(&frame)?, publisher))
+                });
+                release.0.put(core::mem::take(&mut tiles));
+                workers = frame.workers;
+                PictureOutcome::Raster(result)
             }
             PictureWork::Raster(mut producer, mut publisher) => {
                 let result = crate::reconstruction::caught(|| {
@@ -591,6 +779,7 @@ impl Work {
             consumed: self.budget - budget,
             overlap: self.overlap.load(Ordering::Relaxed),
             tiles,
+            workers,
             #[cfg(all(feature = "native-hevc-rows-private", feature = "test-support"))]
             row_overlap,
         }
@@ -611,6 +800,8 @@ struct Job {
     timestamp: Option<i64>,
     origin: Option<u64>,
     exclusive: bool,
+    handoff: Option<Arc<Handoff>>,
+    grant: usize,
 }
 
 pub(super) struct JobIdentity {
@@ -802,6 +993,9 @@ impl Scheduler {
 
     pub(super) fn release_tiles(&mut self) {
         self.tiles.clear();
+        for handoff in self.jobs.iter().filter_map(|job| job.handoff.as_ref()) {
+            handoff.release();
+        }
         for job in &mut self.jobs {
             if let Some(Ok(outcome)) = &mut job.outcome {
                 outcome.tiles.clear();
@@ -938,8 +1132,8 @@ impl Scheduler {
             if outcome.row_overlap {
                 crate::native_rows::record_row_overlap();
             }
-            let tiled =
-                matches!(&outcome.picture, PictureOutcome::Whole(frame, _) if frame.workers > 1);
+            let tiled = outcome.workers > 1;
+            summary.max_workers = summary.max_workers.max(outcome.workers);
             summary.frame_parallel_pictures += u64::from(outcome.overlap);
             summary.parallel_pictures += u64::from(outcome.overlap || tiled);
             if let Some(execution) = &self.execution {
@@ -950,12 +1144,15 @@ impl Scheduler {
                         .maximum,
                 );
             }
-            if job.exclusive {
+            if let Some(handoff) = &job.handoff {
+                if let Some(tiles) = handoff.reclaim() {
+                    self.tiles = tiles;
+                }
+            } else if job.exclusive {
                 self.tiles = outcome.tiles;
             }
             match outcome.picture {
                 PictureOutcome::Whole(mut frame, _) => {
-                    summary.max_workers = summary.max_workers.max(frame.workers);
                     frame.stats.bins = job.prior_bins + outcome.consumed;
                     frame.stats.memory_bytes = summary.memory_bytes;
                     summary.add(frame.stats, frame.inter_stats())?;
@@ -1255,6 +1452,10 @@ impl Scheduler {
         result
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "sealing takes the decoder's picture state and its memory headroom"
+    )]
     pub(super) fn seal(
         &mut self,
         frame: Frame,
@@ -1263,6 +1464,7 @@ impl Scheduler {
         summary: &mut DecodeSummary,
         remaining: &mut u64,
         identity: JobIdentity,
+        headroom: usize,
     ) -> Result<()> {
         if self.full(limits.threads) {
             crate::thread_diagnostic!(barrier WindowFull);
@@ -1284,7 +1486,39 @@ impl Scheduler {
             })?;
         #[cfg(not(feature = "native-hevc-rows-private"))]
         let tiles = (1, 0);
-        if tiles.0 > 1 || self.jobs.iter().any(|job| job.exclusive) {
+        #[cfg(test)]
+        let whole_tiles = self.hook.as_ref().is_some_and(|hook| hook.whole_tiles);
+        #[cfg(not(test))]
+        let whole_tiles = false;
+        let whole_rows = if tiles.0 > 1 && !whole_tiles {
+            let mut memory = Memory::new(0, headroom)?;
+            WholeRows::allocate(&frame, &mut memory)
+                .ok()
+                .map(|(rows, backing)| (rows, backing, memory))
+        } else {
+            None
+        };
+        if whole_rows.is_some() {
+            let kept = self
+                .jobs
+                .last()
+                .filter(|job| job.handoff.is_some())
+                .map(|job| job.index);
+            match kept {
+                Some(index) => {
+                    if self.jobs.len() > 1 {
+                        crate::thread_diagnostic!(barrier Tiles);
+                        self.drain(summary, remaining, index.checked_sub(1))?;
+                    }
+                }
+                None => {
+                    if !self.jobs.is_empty() {
+                        crate::thread_diagnostic!(barrier Tiles);
+                    }
+                    self.drain(summary, remaining, None)?;
+                }
+            }
+        } else if tiles.0 > 1 || self.jobs.iter().any(|job| job.exclusive) {
             crate::thread_diagnostic!(barrier Tiles);
             self.drain(summary, remaining, None)?;
         }
@@ -1345,24 +1579,72 @@ impl Scheduler {
             .checked_add(RowStore::record_bytes())
             .ok_or(Error::Limit("reconstruction_memory"))?;
         let deadline = frame.deadline;
-        let (picture, rows) = match Producer::try_from_full(frame, fixed, row_limit) {
-            Ok((producer, backing)) => {
-                let backing_bytes = backing.heap_bytes()?;
-                let fixed = sources
-                    .checked_add(producer.heap_bytes()?)
-                    .and_then(|bytes| bytes.checked_add(backing_bytes))
-                    .ok_or(Error::Limit("reconstruction_memory"))?;
-                let mut memory = Memory::new(fixed, row_limit)?;
-                let (rows, publisher) = RowStore::new(
-                    dpb.current_identity(index)?,
-                    index,
-                    backing,
-                    deadline,
-                    &mut memory,
-                )?;
-                (PictureWork::Raster(producer, publisher), Some(rows))
+        let previous = match self.jobs.last_mut() {
+            Some(job) if whole_rows.is_some() && job.handoff.is_some() => {
+                job.reservation = job
+                    .reservation
+                    .checked_sub(job.grant)
+                    .ok_or(Error::Internal("picture_job_reservation"))?;
+                job.grant = 0;
+                let handoff = job.handoff.clone();
+                if let Some(handoff) = &handoff {
+                    handoff.claim();
+                }
+                handoff
             }
-            Err((frame, _)) => (PictureWork::Whole(frame), None),
+            _ => None,
+        };
+        let handoff = whole_rows.as_ref().map(|_| Arc::new(Handoff::default()));
+        let mut reservation = reservation;
+        let (picture, rows) = if let Some((window, backing, mut memory)) = whole_rows {
+            let (store, publisher) = RowStore::new(
+                dpb.current_identity(index)?,
+                index,
+                backing,
+                deadline,
+                &mut memory,
+            )?;
+            #[cfg(test)]
+            if let Some(hook) = &self.hook {
+                hook.tiled_rows.fetch_add(1, Ordering::Relaxed);
+                if previous.is_some() {
+                    hook.handoffs.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            reservation = reservation
+                .checked_add(window.heap_bytes()?)
+                .and_then(|bytes| bytes.checked_add(store.bytes().ok()?))
+                .ok_or(Error::Limit("reconstruction_memory"))?;
+            (
+                PictureWork::Tiled(Box::new(TiledWork {
+                    frame,
+                    publisher,
+                    rows: window,
+                    previous: previous.clone(),
+                    handoff: Arc::clone(handoff.as_ref().ok_or(Error::Internal("tile_handoff"))?),
+                })),
+                Some(store),
+            )
+        } else {
+            match Producer::try_from_full(frame, fixed, row_limit) {
+                Ok((producer, backing)) => {
+                    let backing_bytes = backing.heap_bytes()?;
+                    let fixed = sources
+                        .checked_add(producer.heap_bytes()?)
+                        .and_then(|bytes| bytes.checked_add(backing_bytes))
+                        .ok_or(Error::Limit("reconstruction_memory"))?;
+                    let mut memory = Memory::new(fixed, row_limit)?;
+                    let (rows, publisher) = RowStore::new(
+                        dpb.current_identity(index)?,
+                        index,
+                        backing,
+                        deadline,
+                        &mut memory,
+                    )?;
+                    (PictureWork::Raster(producer, publisher), Some(rows))
+                }
+                Err((frame, _)) => (PictureWork::Whole(frame), None),
+            }
         };
         #[cfg(test)]
         if rows.is_some() {
@@ -1402,7 +1684,9 @@ impl Scheduler {
             threads: tiles.0,
             execution: Arc::clone(execution),
             overlap: Arc::new(AtomicBool::new(false)),
-            tiles: if tiles.0 > 1 {
+            tiles: if previous.is_some() {
+                Cache::default()
+            } else if tiles.0 > 1 {
                 core::mem::take(&mut self.tiles)
             } else {
                 self.release_tiles();
@@ -1431,6 +1715,8 @@ impl Scheduler {
             timestamp: identity.timestamp,
             origin: identity.origin,
             exclusive: tiles.0 > 1,
+            handoff,
+            grant: tiles.1,
         };
         if limits.threads > 1 && background < limits.threads {
             let owner = Arc::new(Mutex::new(Some(work)));

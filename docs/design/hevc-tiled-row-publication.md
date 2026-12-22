@@ -40,7 +40,7 @@ While a picture filters, the decoder runs at most one thread above the worker co
 
 The lag certificate in `hevc-frame-threading.md` is unchanged. The tiled job grant of `(workers - 1)` job envelopes moves with the private pictures: when a successor claims the hand-off, the predecessor's reservation drops by its grant and the successor's reservation carries it. The private pictures are counted once, in the reservation of the job that will use them next.
 
-The backing picture, the row window and the row-store record are optional memory. A tiled picture becomes a tiled row job only when they fit in the room left under `max_memory_bytes`, counted with the parser, the DPB, external output, the current picture and every reservation of the scheduler, at the moment of the seal. Otherwise the picture runs as an exclusive whole-picture job, as before. A later required allocation that finds this memory in use synchronizes and retries through the existing reclaim paths, so no stream that decodes without the optional row store is refused because of it.
+The backing picture, the row window and the row-store record are optional memory. A tiled picture becomes a tiled row job only when they fit in the room left under `max_memory_bytes`, counted with the parser, the DPB, external output, the current picture and every reservation of the scheduler, at the moment of the seal. Otherwise the picture runs as an exclusive whole-picture job, as before. Because the optional memory comes only from that room, every memory limit that decodes with whole-picture tiled jobs also decodes with tiled row jobs.
 
 ### Output stays bit-exact
 
@@ -57,7 +57,7 @@ Consumers read only rows below the filtered frontier, and never read a row that 
 
 - Whole-picture versus row-by-row filtering of generated pictures at several CTU sizes and both depths, with partial last rows, SAO edge and band classes, and deblocking across tile and slice boundaries on and off: equal samples and counters.
 - Generated tiled streams where each picture references the previous one decode at 1, 2, 4 and 8 workers with the same samples, output order and semantic counters. A test requires that a tiled picture read rows of a predecessor that was still publishing, and that the private pictures were reused across the hand-off.
-- An entropy failure or a panic in a tiled predecessor gives the same error and output prefix as one worker, and wakes the successor.
-- A memory limit just below the optional row store keeps the exclusive whole-picture path with identical output; the existing session and memory-boundary tests stay unchanged.
+- A panic in a tiled predecessor after its tile phase wakes the successor and ends the decode with the panic error. An entropy failure in a tiled predecessor gives the same error and output as one worker.
+- Across a sweep of memory limits, every limit that decodes with whole-picture tiled jobs also decodes with tiled row jobs, with identical output; the sweep covers both the fallback and the row path. The existing session and memory-boundary tests stay unchanged.
 - Both full conformance runs and the conformance thread comparison.
 - Same-host timing of automatic and one-worker decoding against the parent commit and default FFmpeg on the twenty-four reference inputs, and peak memory of the 8K tiled inputs.

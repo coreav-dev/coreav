@@ -261,6 +261,102 @@ impl Producer {
     }
 }
 
+pub(crate) struct WholeRows {
+    window: Window,
+}
+
+impl WholeRows {
+    pub(crate) fn allocate(
+        frame: &Frame,
+        memory: &mut Memory<'_>,
+    ) -> Result<(Self, RetainedPicture)> {
+        let width = frame.info.width as usize;
+        let height = frame.info.height as usize;
+        let window = Window::allocate(frame.info, memory)?;
+        let backing = RetainedPicture {
+            index: frame.index,
+            info: frame.info,
+            planes: [
+                memory.allocate(width * height, 0)?,
+                memory.allocate(width / 2 * (height / 2), 0)?,
+                memory.allocate(width / 2 * (height / 2), 0)?,
+            ],
+            cells: memory.allocate(width / 4 * (height / 4), Cell::empty())?,
+            timestamp: None,
+            origin: None,
+            stats: IntraStats::default(),
+            inter_stats: InterStats::default(),
+            reference: frame.reference,
+        };
+        Ok((Self { window }, backing))
+    }
+
+    pub(crate) fn heap_bytes(&self) -> Result<usize> {
+        self.window.extra_bytes()
+    }
+
+    pub(crate) fn publish(&mut self, frame: &mut Frame, sink: &mut impl Sink) -> Result<()> {
+        if !frame.complete() || frame.filter_ctus.iter().any(|ctu| !ctu.seen) {
+            return Err(Error::InvalidData("selected_picture_incomplete"));
+        }
+        if frame.filtered {
+            return Ok(());
+        }
+        let window = &mut self.window;
+        let width = frame.info.width as usize;
+        let height = frame.info.height as usize;
+        if window.origin != 0
+            || window.reconstructed != 0
+            || window.filtered != 0
+            || frame.planes[0].len() != width * height
+            || frame.cells.len() != width / 4 * (height / 4)
+        {
+            return Err(Error::Internal("whole_rows_state"));
+        }
+        let ctb = 1usize << frame.info.ctb_log2;
+        let storage = SampleRows {
+            origin: 0,
+            above: None,
+            above_y: 0,
+        };
+        let mut start = 0;
+        while start < height {
+            let end = (start + ctb).min(height);
+            frame.deblock_rows(false, start..end, storage)?;
+            if start != 0 {
+                window.filter_band(frame, sink)?;
+            }
+            sink.motion(MotionBand {
+                rows: start..end,
+                cells: frame
+                    .cells
+                    .get(start / 4 * (width / 4)..end / 4 * (width / 4))
+                    .ok_or(Error::Internal("raster_motion_band"))?,
+            })?;
+            window.reconstructed = end;
+            start = end;
+        }
+        window.filter_band(frame, sink)?;
+        frame.filtered = true;
+        Ok(())
+    }
+}
+
+impl Completion {
+    pub(crate) fn of_whole(frame: &Frame) -> Result<Self> {
+        if !frame.complete() || !frame.filtered || frame.filter_ctus.iter().any(|ctu| !ctu.seen) {
+            return Err(Error::InvalidData("selected_picture_incomplete"));
+        }
+        Ok(Self {
+            index: frame.index,
+            info: frame.info,
+            stats: frame.stats,
+            inter_stats: frame.inter_stats,
+            reference: frame.reference,
+        })
+    }
+}
+
 impl Window {
     fn allocate(info: PictureInfo, memory: &mut Memory<'_>) -> Result<Self> {
         let width = info.width as usize;
@@ -355,25 +451,44 @@ impl Window {
                     .ok_or(Error::Internal("raster_component"))?,
             );
             let result = (|| {
+                let top = start.saturating_sub(4);
+                let first = (top - self.origin) / scale;
+                let bottom = (end / scale + 1)
+                    .min(frame.info.height as usize / scale)
+                    .min(self.origin / scale + output.len() / width);
+                let count = bottom
+                    .checked_sub(top / scale)
+                    .ok_or(Error::Internal("raster_source"))?;
                 let source = self
                     .source
-                    .get_mut(..output.len())
+                    .get_mut(..count * width)
                     .ok_or(Error::Internal("raster_source"))?;
-                source.copy_from_slice(&output);
+                source.copy_from_slice(
+                    output
+                        .get(first * width..(first + count) * width)
+                        .ok_or(Error::Internal("raster_source"))?,
+                );
                 if start != 0 {
-                    let above = (start / scale - self.origin / scale - 1) * width;
+                    let above = (start / scale - top / scale - 1) * width;
                     source
                         .get_mut(above..above + width)
                         .ok_or(Error::Internal("raster_sao_border"))?
                         .copy_from_slice(previous);
                 }
-                let last = (end / scale - self.origin / scale - 1) * width;
+                let last = (end / scale - top / scale - 1) * width;
                 previous.copy_from_slice(
                     source
                         .get(last..last + width)
                         .ok_or(Error::Internal("raster_sao_border"))?,
                 );
-                frame.sao_rows(component, Some(source), &mut output, start..end, storage)
+                frame.sao_rows(
+                    component,
+                    Some(source),
+                    top,
+                    &mut output,
+                    start..end,
+                    storage,
+                )
             })();
             *frame
                 .planes
