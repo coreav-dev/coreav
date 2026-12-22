@@ -17,6 +17,7 @@ use crate::symbol::tests::Encoder;
 use crate::symbol::{SymbolDecoder, Symbols};
 
 mod adversarial;
+mod random_streams;
 
 struct Rng(u64);
 

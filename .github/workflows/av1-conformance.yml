@@ -91,6 +91,14 @@ jobs:
         run: python3 -I scripts/av1_headers.py fetch --out "$RUNNER_TEMP/av1-vectors"
       - name: Generate the streams
         run: python3 -I scripts/av1_headers.py generate --oracle-bin "$RUNNER_TEMP/oracle" --out "$RUNNER_TEMP/av1-generated"
+      # Random intra frames whose tiles are encoded from random symbols,
+      # each meeting the range requirements of section 7.13.2: tools and
+      # settings encoders rarely use (crates/coreav-av1/src/tile/tests/random_streams.rs).
+      - name: Generate the random intra frames
+        env:
+          COREAV_AV1_RANDOM_OUT: ${{ runner.temp }}/av1-generated
+          COREAV_AV1_RANDOM_COUNT: '400'
+        run: cargo test --locked --release -p coreav-av1 --lib write_random_streams -- --ignored
       - name: Record the oracle
         run: |
           set -euo pipefail

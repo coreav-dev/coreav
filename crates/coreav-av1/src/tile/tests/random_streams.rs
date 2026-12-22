@@ -1,0 +1,543 @@
+//! Random intra frames over every bit depth, subsampling, quantizer delta,
+//! quantizer matrix, segment quantizer and tool the sequence header
+//! enables, written as whole streams whose every tile is encoded from
+//! random symbols the tile decoder asks for. Each stream that meets the
+//! range requirements of section 7.13.2 must read back through the parser
+//! to the samples its encoding reconstructed, and damaged tiles must fail
+//! with a symbol error, never a reconstruction one. With
+//! `COREAV_AV1_RANDOM_OUT` set, an ignored test writes such streams as IVF
+//! files for the oracle comparison of `.github/workflows/av1-conformance.yml`.
+
+use super::{Rng, bits, parse_frame};
+use crate::Limits;
+use crate::bits::BitReader;
+use crate::error::Error;
+use crate::frame::FrameHeader;
+use crate::parser::{FrameSamples, Obu, Parser};
+use crate::picture::Picture;
+use crate::recon::Samples;
+use crate::sequence::SequenceHeader;
+use crate::symbol::tests::Encoder;
+use crate::symbol::{SymbolDecoder, Symbols};
+use crate::tile::{FrameBlocks, decode_tile};
+use coreav_kernels_av1::conformance_broken;
+
+#[derive(Clone, Debug)]
+struct Cfg {
+    w: u32,
+    h: u32,
+    sb128: bool,
+    filter_intra: bool,
+    edge: bool,
+    profile: u32,
+    high: bool,
+    twelve: bool,
+    mono: bool,
+    ss: (bool, bool),
+    sep_uv: bool,
+    base_q: u32,
+    dq: [i32; 5],
+    qm: Option<(u32, u32, u32)>,
+    tiles: (u32, u32),
+    tx_mode_select: bool,
+    reduced_tx_set: bool,
+    disable_cdf_update: bool,
+    segments: Vec<(usize, usize, i32)>,
+    delta_q_res: Option<u32>,
+}
+
+fn rand_cfg(rng: &mut Rng) -> Cfg {
+    let (profile, high, twelve, mono, ss) = match rng.below(9) {
+        0 => (0, false, false, false, (true, true)),
+        1 => (0, true, false, false, (true, true)),
+        2 => (0, rng.chance(2), false, true, (true, true)),
+        3 => (1, false, false, false, (false, false)),
+        4 => (1, true, false, false, (false, false)),
+        5 => (2, true, true, false, (true, true)),
+        6 => (2, true, true, false, (true, false)),
+        7 => (2, true, true, false, (false, false)),
+        _ => (2, rng.chance(2), false, false, (true, false)),
+    };
+    let mono = mono || (profile == 2 && twelve && rng.chance(8));
+    let base_q = match rng.below(5) {
+        0 => 0,
+        1 => 255,
+        _ => rng.below(80) as u32,
+    };
+    let mut dq = [0i32; 5];
+    if rng.chance(2) {
+        for d in dq.iter_mut() {
+            *d = match rng.below(4) {
+                0 => -64,
+                1 => 63,
+                2 => 0,
+                _ => rng.below(128) as i32 - 64,
+            };
+        }
+    }
+    let big = rng.chance(5);
+    Cfg {
+        w: 1 + rng.below(if big { 300 } else { 90 }) as u32,
+        h: 1 + rng.below(if big { 200 } else { 90 }) as u32,
+        sb128: rng.chance(2),
+        filter_intra: rng.chance(3) || !rng.chance(3),
+        edge: !rng.chance(4),
+        profile,
+        high,
+        twelve,
+        mono,
+        ss,
+        sep_uv: rng.chance(2),
+        base_q,
+        dq,
+        qm: rng.chance(2).then(|| {
+            let mut q = || [0, 14, 15, rng.below(16) as u32][rng.below(4) as usize];
+            (q(), q(), q())
+        }),
+        tiles: (rng.below(3) as u32, rng.below(3) as u32),
+        tx_mode_select: !rng.chance(3),
+        reduced_tx_set: rng.chance(4),
+        disable_cdf_update: rng.chance(4),
+        segments: if rng.chance(2) {
+            let mut v = vec![(7, 6, 0)];
+            v.retain(|_| rng.chance(3));
+            for s in 0..8 {
+                if rng.chance(2) {
+                    let val = match rng.below(4) {
+                        0 => -255,
+                        1 => 255,
+                        2 => -(base_q as i32),
+                        _ => rng.below(511) as i32 - 255,
+                    };
+                    v.push((s, 0, val));
+                }
+            }
+            v.push((7, 0, rng.below(60) as i32 - 30));
+            v
+        } else {
+            Vec::new()
+        },
+        delta_q_res: rng.chance(3).then(|| rng.below(4) as u32),
+    }
+}
+
+fn seq_fields(c: &Cfg) -> Vec<(u32, u32)> {
+    let mut f = vec![
+        (c.profile, 3),
+        (1, 1),
+        (1, 1),
+        (0, 5),
+        (15, 4),
+        (15, 4),
+        (c.w - 1, 16),
+        (c.h - 1, 16),
+        (u32::from(c.sb128), 1),
+        (u32::from(c.filter_intra), 1),
+        (u32::from(c.edge), 1),
+        (0, 1),
+        (0, 1),
+        (0, 1),
+        (u32::from(c.high), 1),
+    ];
+    if c.profile == 2 && c.high {
+        f.push((u32::from(c.twelve), 1));
+    }
+    if c.profile != 1 {
+        f.push((u32::from(c.mono), 1));
+    }
+    f.push((0, 1));
+    if c.mono {
+        f.push((0, 1));
+    } else {
+        f.push((0, 1));
+        if c.profile == 2 && c.twelve {
+            f.push((u32::from(c.ss.0), 1));
+            if c.ss.0 {
+                f.push((u32::from(c.ss.1), 1));
+            }
+        }
+        if c.ss.0 && c.ss.1 {
+            f.push((0, 2));
+        }
+        f.push((u32::from(c.sep_uv), 1));
+    }
+    f.push((0, 1));
+    f
+}
+
+fn delta(f: &mut Vec<(u32, u32)>, d: i32) {
+    if d == 0 {
+        f.push((0, 1));
+    } else {
+        f.push((1, 1));
+        f.push(((d as u32) & 0x7f, 7));
+    }
+}
+
+fn frame_fields(
+    c: &Cfg,
+    seq: &SequenceHeader,
+    planes: usize,
+    sep_uv: bool,
+) -> (Vec<(u32, u32)>, [i32; 5]) {
+    let mut f = vec![(u32::from(c.disable_cdf_update), 1), (0, 1), (0, 1), (1, 1)];
+    let tile_log2 = |blk: u32, target: u32| (0..).find(|&k| (blk << k) >= target).unwrap_or(0);
+    let mi = |v: u32| 2 * ((v + 7) >> 3);
+    let sh = if c.sb128 { 5 } else { 4 };
+    let sb_cols = (mi(c.w) + (1 << sh) - 1) >> sh;
+    let sb_rows = (mi(c.h) + (1 << sh) - 1) >> sh;
+    let max_cols = tile_log2(1, sb_cols.min(64));
+    let max_rows = tile_log2(1, sb_rows.min(64));
+    let tc = c.tiles.0.min(max_cols);
+    let tr = c.tiles.1.min(max_rows);
+    f.extend(std::iter::repeat_n((1, 1), tc as usize));
+    if tc < max_cols {
+        f.push((0, 1));
+    }
+    f.extend(std::iter::repeat_n((1, 1), tr as usize));
+    if tr < max_rows {
+        f.push((0, 1));
+    }
+    if tc + tr > 0 {
+        f.extend([(0, tc + tr), (1, 2)]);
+    }
+    f.push((c.base_q, 8));
+    let mut dq = c.dq;
+    delta(&mut f, dq[0]);
+    if planes > 1 {
+        let diff = sep_uv && (dq[3] != dq[1] || dq[4] != dq[2]);
+        if sep_uv {
+            f.push((u32::from(diff), 1));
+        }
+        delta(&mut f, dq[1]);
+        delta(&mut f, dq[2]);
+        if diff {
+            delta(&mut f, dq[3]);
+            delta(&mut f, dq[4]);
+        } else {
+            dq[3] = dq[1];
+            dq[4] = dq[2];
+        }
+    } else {
+        dq[1..].iter_mut().for_each(|d| *d = 0);
+    }
+    if let Some((y, u, v)) = c.qm {
+        f.extend([(1, 1), (y, 4), (u, 4)]);
+        if sep_uv {
+            f.push((v, 4));
+        }
+    } else {
+        f.push((0, 1));
+    }
+    f.push((u32::from(!c.segments.is_empty()), 1));
+    if !c.segments.is_empty() {
+        const FEATURE_BITS: [(u32, bool); 8] = [
+            (8, true),
+            (6, true),
+            (6, true),
+            (6, true),
+            (6, true),
+            (3, false),
+            (0, false),
+            (0, false),
+        ];
+        for i in 0..8 {
+            for (j, (width, signed)) in FEATURE_BITS.iter().enumerate() {
+                match c
+                    .segments
+                    .iter()
+                    .rev()
+                    .find(|&&(s, feature, _)| s == i && feature == j)
+                {
+                    Some(&(_, _, value)) => {
+                        f.push((1, 1));
+                        if *signed {
+                            f.push(((value as u32) & ((1 << (width + 1)) - 1), width + 1));
+                        } else {
+                            f.push((value as u32, *width));
+                        }
+                    }
+                    None => f.push((0, 1)),
+                }
+            }
+        }
+    }
+    if c.base_q > 0 {
+        f.push((u32::from(c.delta_q_res.is_some()), 1));
+        if let Some(res) = c.delta_q_res {
+            f.extend([(res, 2), (0, 1)]);
+        }
+    }
+    let lossless = parse_frame(seq, &f)
+        .map(|h| h.coded_lossless)
+        .unwrap_or(true);
+    if !lossless {
+        f.extend([(0, 6), (0, 6), (0, 3), (0, 1)]);
+        f.push((u32::from(c.tx_mode_select), 1));
+    }
+    f.push((u32::from(c.reduced_tx_set), 1));
+    (f, dq)
+}
+
+/// An encoder that chooses a random symbol among those it can code,
+/// symbol 0 more often by `zero_bias` in 8.
+struct Picky {
+    encoder: Encoder,
+    rng: Rng,
+    adapting: bool,
+    zero_bias: u64,
+}
+
+impl Symbols for Picky {
+    fn read_symbol(&mut self, cdf: &mut [u16]) -> usize {
+        let n = cdf.len() - 1;
+        let codable: Vec<usize> = (0..n).filter(|&s| self.encoder.codable(cdf, s)).collect();
+        let symbol = if codable[0] == 0 && self.rng.below(8) < self.zero_bias {
+            0
+        } else {
+            codable[self.rng.below(codable.len() as u64) as usize]
+        };
+        self.encoder.symbol(cdf, symbol, self.adapting);
+        symbol
+    }
+
+    fn exhausted(&self) -> bool {
+        false
+    }
+}
+
+fn leb128(mut v: usize, out: &mut Vec<u8>) {
+    loop {
+        let b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v == 0 {
+            out.push(b);
+            break;
+        }
+        out.push(b | 0x80);
+    }
+}
+
+fn obu(kind: u8, payload: &[u8], out: &mut Vec<u8>) {
+    out.push((kind << 3) | 2);
+    leb128(payload.len(), out);
+    out.extend_from_slice(payload);
+}
+
+fn with_trailing(fields: &[(u32, u32)]) -> Vec<u8> {
+    let mut f = fields.to_vec();
+    f.push((1, 1));
+    bits(&f)
+}
+
+/// A random frame that meets the range requirements of section 7.13.2:
+/// its headers, its stream (temporal delimiter, sequence header and frame
+/// OBUs), its encoded tiles and the samples their encoding reconstructed.
+/// `None` when the configuration is one the stream cannot carry or its
+/// samples break a range requirement.
+struct Frame {
+    seq: SequenceHeader,
+    hdr: FrameHeader,
+    stream: Vec<u8>,
+    tiles: Vec<Vec<u8>>,
+    samples: Samples,
+}
+
+fn build(rng: &mut Rng) -> Option<Frame> {
+    let c = rand_cfg(rng);
+    let sf = seq_fields(&c);
+    let seq_bytes = with_trailing(&sf);
+    let seq = SequenceHeader::parse(&mut BitReader::new(&seq_bytes, None)).ok()?;
+    let planes = seq.color.num_planes();
+    let (ff, _) = frame_fields(&c, &seq, planes, seq.color.separate_uv_delta_q);
+    let hdr = parse_frame(&seq, &ff).ok()?;
+    let q = &hdr.quantization;
+    assert_eq!(q.using_qmatrix, c.qm.is_some(), "{c:?}");
+    assert_eq!(i32::from(q.delta_q_y_dc), c.dq[0], "{c:?}");
+    assert_eq!(hdr.segmentation.enabled, !c.segments.is_empty(), "{c:?}");
+    if hdr.allow_screen_content_tools {
+        return None;
+    }
+    let mut written =
+        FrameBlocks::new(hdr.size.mi_rows as usize, hdr.size.mi_cols as usize).ok()?;
+    let mut samples = Samples::new(&seq, &hdr).ok()?;
+    let mut tiles = Vec::new();
+    let zero_bias = rng.below(8);
+    conformance_broken();
+    for tile_num in 0..hdr.tile_info.num_tiles() {
+        let enc = Picky {
+            encoder: Encoder::new(),
+            rng: Rng(rng.next() | 1),
+            adapting: !hdr.disable_cdf_update,
+            zero_bias,
+        };
+        let enc = decode_tile(enc, &seq, &hdr, &mut written, &mut samples, tile_num).ok()?;
+        tiles.push(enc.encoder.finish(0));
+    }
+    if conformance_broken() {
+        return None;
+    }
+    let mut frame = bits(&ff);
+    let n = tiles.len();
+    if n > 1 {
+        frame.push(0);
+    }
+    let tsb = hdr.tile_info.tile_size_bytes as usize;
+    for (i, t) in tiles.iter().enumerate() {
+        if i + 1 < n {
+            let s = t.len() - 1;
+            frame.extend((0..tsb).map(|k| (s >> (8 * k)) as u8));
+        }
+        frame.extend_from_slice(t);
+    }
+    let mut stream = Vec::new();
+    obu(2, &[], &mut stream);
+    obu(1, &seq_bytes, &mut stream);
+    obu(6, &frame, &mut stream);
+    Some(Frame {
+        seq,
+        hdr,
+        stream,
+        tiles,
+        samples,
+    })
+}
+
+/// `count` random frames from `seed`.
+fn frames(seed: u64, count: usize) -> Vec<Frame> {
+    let mut rng = Rng(0x5eed_0000_0000_0001 ^ seed.wrapping_mul(0x9e37_79b9));
+    let mut made = Vec::new();
+    let mut tries = 0;
+    while made.len() < count {
+        tries += 1;
+        assert!(
+            tries < count * 20,
+            "{} of {count} frames in {tries} tries",
+            made.len()
+        );
+        made.extend(build(&mut rng));
+    }
+    made
+}
+
+/// The rows of every plane of `picture`.
+fn rows(picture: &Picture) -> Vec<String> {
+    (0..picture.planes())
+        .flat_map(|plane| {
+            let height = picture.size(plane).unwrap().1;
+            (0..height).map(move |y| format!("{:?}", picture.row(plane, y).unwrap()))
+        })
+        .collect()
+}
+
+#[test]
+fn random_frames_read_back_to_the_samples_their_encoding_reconstructed() {
+    for (i, frame) in frames(1, 100).into_iter().enumerate() {
+        let mut parser = Parser::new(Limits::default());
+        let mut rest = frame.stream.as_slice();
+        let mut final_samples = false;
+        while !rest.is_empty() {
+            let (obu, used) = parser.read_obu(rest).unwrap();
+            if let Obu::TileGroup { samples, .. } = obu {
+                final_samples = samples == Some(FrameSamples::Final);
+            }
+            rest = &rest[used..];
+        }
+        assert!(final_samples, "frame {i}");
+        let c = &frame.seq.color;
+        let expected = Picture::new(
+            frame.samples,
+            frame.hdr.size.upscaled_width as usize,
+            frame.hdr.size.frame_height as usize,
+            (c.subsampling_x, c.subsampling_y),
+            c.num_planes(),
+            c.bit_depth,
+        );
+        assert!(
+            rows(parser.picture().unwrap()) == rows(&expected),
+            "frame {i}"
+        );
+    }
+}
+
+#[test]
+fn damaged_tiles_fail_with_symbol_errors_never_reconstruction_ones() {
+    let mut rng = Rng(0xbad0_0000_0000_0003);
+    for frame in frames(3, 40) {
+        let (seq, hdr) = (&frame.seq, &frame.hdr);
+        for (tile_num, tile) in frame.tiles.iter().enumerate() {
+            for kind in 0..12 {
+                let mut t = tile.clone();
+                let at = rng.below(t.len() as u64) as usize;
+                match kind % 4 {
+                    0 => t.truncate(at),
+                    1 => t[at] ^= 1 << rng.below(8),
+                    2 => t[at..].iter_mut().for_each(|b| *b = rng.next() as u8),
+                    _ => t[at..].iter_mut().for_each(|b| *b = 0xff),
+                }
+                let mut blocks =
+                    FrameBlocks::new(hdr.size.mi_rows as usize, hdr.size.mi_cols as usize).unwrap();
+                let mut samples = Samples::new(seq, hdr).unwrap();
+                let decoder = SymbolDecoder::init_symbol(&t, hdr.disable_cdf_update);
+                let result = decode_tile(
+                    decoder,
+                    seq,
+                    hdr,
+                    &mut blocks,
+                    &mut samples,
+                    tile_num as u32,
+                )
+                .and_then(|s| s.exit_symbol());
+                if let Err(Error::Invalid(why)) = result {
+                    assert!(
+                        !why.contains("outside the frame") && !why.contains("out of range"),
+                        "{why}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Writes `COREAV_AV1_RANDOM_COUNT` random frames (default 200) from
+/// `COREAV_AV1_RANDOM_SEED` (default 1) into the directory
+/// `COREAV_AV1_RANDOM_OUT`, each as a one-frame IVF file named
+/// `filters-off-random-<seed>-<n>.ivf`.
+#[test]
+#[ignore = "writes streams for the oracle comparison when COREAV_AV1_RANDOM_OUT is set"]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the decoder reads no environment; this test tool takes its output directory there"
+)]
+fn write_random_streams() {
+    let dir = std::path::PathBuf::from(std::env::var_os("COREAV_AV1_RANDOM_OUT").unwrap());
+    let var =
+        |name: &str, default: u64| std::env::var(name).map_or(default, |v| v.parse().unwrap());
+    let count = var("COREAV_AV1_RANDOM_COUNT", 200) as usize;
+    let seed = var("COREAV_AV1_RANDOM_SEED", 1);
+    for (n, frame) in frames(seed, count).into_iter().enumerate() {
+        let (width, height) = (
+            frame.hdr.size.upscaled_width as u16,
+            frame.hdr.size.frame_height as u16,
+        );
+        let mut ivf = Vec::new();
+        ivf.extend(b"DKIF");
+        ivf.extend(0u16.to_le_bytes());
+        ivf.extend(32u16.to_le_bytes());
+        ivf.extend(b"AV01");
+        ivf.extend(width.to_le_bytes());
+        ivf.extend(height.to_le_bytes());
+        ivf.extend(30u32.to_le_bytes());
+        ivf.extend(1u32.to_le_bytes());
+        ivf.extend(1u32.to_le_bytes());
+        ivf.extend(0u32.to_le_bytes());
+        ivf.extend((frame.stream.len() as u32).to_le_bytes());
+        ivf.extend(0u64.to_le_bytes());
+        ivf.extend(&frame.stream);
+        std::fs::write(
+            dir.join(format!("filters-off-random-{seed}-{n:04}.ivf")),
+            ivf,
+        )
+        .unwrap();
+    }
+}

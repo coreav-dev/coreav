@@ -3,7 +3,7 @@ use super::*;
 /// The output of the 1D `kind` transform of 2 to the `n` points whose only
 /// input is `value` at `k`.
 fn basis(kind: Kind, n: u32, k: usize, value: i64) -> Vec<i64> {
-    let mut t = Butterfly { t: [0; 64] };
+    let mut t = Butterfly { t: [0; 64], r: 0 };
     t.set(k, value);
     t.transform(kind, n, 32, None);
     t.t[..1 << n].to_vec()
@@ -215,4 +215,38 @@ fn flipped_types_mirror_the_unflipped_residual() {
             }
         }
     }
+}
+
+#[cfg(feature = "conformance")]
+#[test]
+fn coefficients_past_the_required_ranges_are_reported() {
+    let mut samples = vec![0u8; 4 * 4];
+    let mut plane = PlaneMut::new(&mut samples, 4, 4, 4).unwrap();
+    let small = [8i32; 16];
+    inverse_transform_add(
+        &mut plane,
+        0,
+        0,
+        TxSize::Tx4x4,
+        TxType::AdstAdst,
+        false,
+        &small,
+        BitDepth::Eight,
+    )
+    .unwrap();
+    assert!(!conformance_broken());
+    let large = [(1 << 15) - 1; 16];
+    inverse_transform_add(
+        &mut plane,
+        0,
+        0,
+        TxSize::Tx4x4,
+        TxType::AdstAdst,
+        false,
+        &large,
+        BitDepth::Eight,
+    )
+    .unwrap();
+    assert!(conformance_broken());
+    assert!(!conformance_broken());
 }

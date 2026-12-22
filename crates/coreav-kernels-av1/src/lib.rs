@@ -33,6 +33,8 @@ mod tables;
 mod transform;
 
 pub use intra::{Cfl, Intra, IntraMode, predict_cfl, predict_intra};
+#[cfg(feature = "conformance")]
+pub use transform::conformance_broken;
 pub use transform::{TxSize, TxType, inverse_transform_add};
 
 /// `BitDepth`: 8, 10 or 12 bits per sample (section 6.4.2).

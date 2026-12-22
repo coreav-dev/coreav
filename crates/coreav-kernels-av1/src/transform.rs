@@ -196,10 +196,37 @@ fn defined(kind: Kind, n: u32) -> bool {
     }
 }
 
-/// The array `T` of the 1D transforms (section 7.13.2.1).
+/// The array `T` of the 1D transforms (section 7.13.2.1), with the range
+/// `r` of the transform in progress.
 struct Butterfly {
     t: [i64; 64],
+    r: u32,
 }
+
+#[cfg(feature = "conformance")]
+thread_local! {
+    static BROKEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a transform on this thread stored a value outside a range that
+/// section 7.13.2 requires of a conforming stream since the last call,
+/// which clears it. The specification does not define the output of such a
+/// stream.
+#[cfg(feature = "conformance")]
+pub fn conformance_broken() -> bool {
+    BROKEN.replace(false)
+}
+
+/// Notes a value that is not a signed integer of `bits` bits.
+#[cfg(feature = "conformance")]
+fn require(value: i64, bits: u32) {
+    if !(-(1i64 << (bits - 1))..1i64 << (bits - 1)).contains(&value) {
+        BROKEN.set(true);
+    }
+}
+
+#[cfg(not(feature = "conformance"))]
+fn require(_: i64, _: u32) {}
 
 /// `brev( numBits, x )`.
 fn brev(num_bits: u32, x: usize) -> usize {
@@ -240,6 +267,8 @@ impl Butterfly {
         let x = ta * cos128(angle) - tb * sin128(angle);
         let y = ta * sin128(angle) + tb * cos128(angle);
         let (x, y) = (round2(x, 12), round2(y, 12));
+        require(x, self.r);
+        require(y, self.r);
         let (x, y) = if flip { (y, x) } else { (x, y) };
         self.set(a, x);
         self.set(b, y);
@@ -483,13 +512,20 @@ impl Butterfly {
         ];
         let a7 = t(0) - t(2);
         let b7 = a7 + t(3);
+        require(a7, self.r + 1);
+        require(b7, self.r);
+        let first = s;
         s[0] += s[3];
         s[1] -= s[4];
+        let middle = [s[0], s[1]];
         s[3] = s[2];
         s[2] = sinpi3 * b7;
         s[0] += s[5];
         s[1] -= s[6];
         let x = [s[0] + s[3], s[1] + s[3], s[2], s[0] + s[1] - s[3]];
+        for v in first.iter().chain(&middle).chain(&s).chain(&x) {
+            require(*v, self.r + 12);
+        }
         for (i, x) in x.into_iter().enumerate() {
             self.set(i, round2(x, 12));
         }
@@ -589,6 +625,7 @@ impl Butterfly {
     /// The 1D transform `kind` of 2 to the `n` points, or the WHT when
     /// `lossless`, with the clamping range `r`.
     fn transform(&mut self, kind: Kind, n: u32, r: u32, lossless: Option<u32>) {
+        self.r = r;
         if let Some(shift) = lossless {
             self.wht(shift);
             return;
@@ -661,7 +698,7 @@ pub fn inverse_transform_add<P: Pixel>(
     let col_min = -(1i64 << (col_clamp_range - 1));
     let col_max = (1i64 << (col_clamp_range - 1)) - 1;
     let mut residual = [0i64; 64 * 64];
-    let mut t = Butterfly { t: [0; 64] };
+    let mut t = Butterfly { t: [0; 64], r: 0 };
     for i in 0..h {
         for j in 0..w {
             let v = if i < 32 && j < 32 {
