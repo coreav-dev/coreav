@@ -59,6 +59,12 @@ impl<P: Pixel> Planes<P> {
         PlaneMut::new(self.data.get_mut(plane)?, stride, stride, rows)
     }
 
+    /// The bytes of the samples.
+    fn bytes(&self) -> u64 {
+        let samples: usize = self.data.iter().map(Vec::len).sum();
+        samples as u64 * size_of::<P>() as u64
+    }
+
     /// Every plane to write, or `None` when a plane's size is not its
     /// samples'.
     pub(crate) fn planes_mut(&mut self) -> Option<[PlaneMut<'_, P>; 3]> {
@@ -153,6 +159,30 @@ impl Samples {
             Samples::Eight(planes) => Samples::Eight(planes.try_clone()?),
             Samples::High(planes) => Samples::High(planes.try_clone()?),
         })
+    }
+
+    /// The bytes of the samples.
+    pub(crate) fn bytes(&self) -> u64 {
+        match self {
+            Samples::Eight(planes) => planes.bytes(),
+            Samples::High(planes) => planes.bytes(),
+        }
+    }
+
+    /// The bytes of the samples [`Samples::new`] allocates for a frame of
+    /// `hdr`, or of the upscaled frame the in-loop filters make of them
+    /// when that is larger.
+    pub(crate) fn bytes_for(seq: &SequenceHeader, hdr: &FrameHeader) -> u64 {
+        let side = |mi: u32| (u64::from(mi) * MI_SIZE as u64).next_multiple_of(64);
+        let w = side(hdr.size.mi_cols).max(u64::from(hdr.size.upscaled_width).next_multiple_of(64));
+        let h = side(hdr.size.mi_rows);
+        let c = &seq.color;
+        let chroma = if c.num_planes() > 1 {
+            2 * (w >> u8::from(c.subsampling_x)) * (h >> u8::from(c.subsampling_y))
+        } else {
+            0
+        };
+        (w * h + chroma) * if c.bit_depth == 8 { 1 } else { 2 }
     }
 
     pub(crate) fn new(seq: &SequenceHeader, hdr: &FrameHeader) -> Result<Samples> {

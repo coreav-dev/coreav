@@ -58,6 +58,7 @@ const SPEC_LIMITS: Limits = Limits {
     max_width: 1 << 16,
     max_height: 1 << 16,
     max_pixels: 1 << 32,
+    max_memory_bytes: u64::MAX,
 };
 
 /// What reading a stream gave.

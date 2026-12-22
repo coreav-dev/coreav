@@ -193,6 +193,13 @@ impl FrameBlocks {
         })
     }
 
+    /// About the bytes [`FrameBlocks::new`] allocates for a frame of
+    /// `mi_rows` by `mi_cols` 4x4 blocks.
+    pub(crate) fn bytes_for(mi_rows: u32, mi_cols: u32) -> u64 {
+        let per_block = size_of::<ModeInfo>() + 1 + FRAME_LF_COUNT + 3;
+        u64::from(mi_rows) * u64::from(mi_cols) * per_block as u64
+    }
+
     /// `MiRows * MiCols`.
     pub(crate) fn mi_count(&self) -> usize {
         self.mi.len()

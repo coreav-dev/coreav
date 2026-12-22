@@ -1084,3 +1084,62 @@ fn random_inter_streams_read_back_to_the_frames_their_encoding_reconstructed() {
         "{seen:?}"
     );
 }
+
+/// The frames of `stream` a parser whose memory budget is `budget` reads
+/// before its first error, and that error.
+fn frames_within(stream: &Stream, budget: u64) -> (usize, Option<Error>) {
+    let mut parser = Parser::new(Limits {
+        max_memory_bytes: budget,
+        ..Limits::default()
+    });
+    let mut frames = 0;
+    for unit in &stream.units {
+        let mut rest = unit.as_slice();
+        while !rest.is_empty() {
+            match parser.read_obu(rest) {
+                Ok((obu, used)) => {
+                    if let Obu::FrameHeader {
+                        samples: Some(_), ..
+                    }
+                    | Obu::TileGroup {
+                        samples: Some(_), ..
+                    } = obu
+                    {
+                        frames += 1;
+                    }
+                    rest = &rest[used..];
+                }
+                Err(e) => return (frames, Some(e)),
+            }
+        }
+    }
+    (frames, None)
+}
+
+/// The smallest budget with which `stream` reads at least `frames` frames.
+fn budget_for(stream: &Stream, frames: usize) -> u64 {
+    let (mut low, mut high) = (0u64, 1 << 40);
+    while low < high {
+        let mid = low + (high - low) / 2;
+        if frames_within(stream, mid).0 >= frames {
+            high = mid;
+        } else {
+            low = mid + 1;
+        }
+    }
+    low
+}
+
+#[test]
+fn the_memory_budget_counts_the_frames_the_reference_slots_keep() {
+    let memory = Some(Error::Limit(crate::error::LimitKind::Memory));
+    for stream in streams(3, 8) {
+        let (all, error) = frames_within(&stream, Limits::default().max_memory_bytes);
+        assert_eq!(error, None);
+        assert_eq!(frames_within(&stream, 0), (0, memory));
+        let first = budget_for(&stream, 1);
+        let whole = budget_for(&stream, all);
+        assert!(whole > first, "{first} {whole}");
+        assert_eq!(frames_within(&stream, whole - 1).1, memory);
+    }
+}

@@ -17,6 +17,7 @@ const LIMITS: Limits = Limits {
     max_width: 512,
     max_height: 512,
     max_pixels: 512 * 512,
+    max_memory_bytes: 32 << 20,
 };
 
 fuzz_target!(|data: &[u8]| {

@@ -8,7 +8,7 @@ use crate::bits::BitReader;
 use crate::cdf::Cdfs;
 use crate::error::{Error, Result};
 use crate::filter::{add_film_grain, postfilter};
-use crate::frame::{Context, FrameHeader, FrameType, PRIMARY_REF_NONE};
+use crate::frame::{Context, FrameHeader, FrameType, PRIMARY_REF_NONE, RestorationType};
 use crate::limits::Limits;
 use crate::metadata::Metadata;
 use crate::mfmv::{motion_field_estimation, stored_mvs};
@@ -368,6 +368,10 @@ impl Parser {
                 let tiles = if frame.show_existing_frame {
                     None
                 } else {
+                    self.limits.check_memory(
+                        self.retained_bytes()
+                            .saturating_add(frame_bytes(&sequence, &frame)),
+                    )?;
                     Some(Frame::new(&frame, &sequence, &refs, &self.stored)?)
                 };
                 self.refs = refs;
@@ -602,6 +606,19 @@ impl Parser {
         self.complete(pending, &sequence)
     }
 
+    /// The bytes the reference slots hold, each frame once.
+    fn retained_bytes(&self) -> u64 {
+        let mut counted: Vec<*const Stored> = Vec::new();
+        let mut bytes = 0u64;
+        for stored in self.stored.iter().flatten() {
+            if !counted.contains(&Arc::as_ptr(stored)) {
+                counted.push(Arc::as_ptr(stored));
+                bytes = bytes.saturating_add(stored.bytes());
+            }
+        }
+        bytes
+    }
+
     /// The decode frame wrapup process (7.4) of a frame header with
     /// `show_existing_frame`: the frame shown, and with a key frame the
     /// reference frame loading (7.21) and update (7.20) processes.
@@ -611,6 +628,10 @@ impl Parser {
         let stored = self.stored.get(i).cloned().flatten();
         let samples = match &stored {
             Some(s) if s.state == FrameSamples::Final => {
+                if sequence.film_grain_params_present && header.film_grain.apply_grain {
+                    self.limits
+                        .check_memory(self.retained_bytes().saturating_add(s.samples.bytes()))?;
+                }
                 self.picture = Some(picture(&s.samples, &slot, sequence, header)?);
                 Some(FrameSamples::Final)
             }
@@ -715,6 +736,26 @@ fn finish(
 /// the size and format `slot` holds: a copy with the film grain of `header`
 /// added when it applies, since the reference slots keep the samples
 /// without it.
+/// The most bytes a frame of `header` holds while it is decoded: its block
+/// state and CDFs, and its samples with the copies the in-loop filters make
+/// of them (7.15 to 7.17), or with the copy of a shown frame that film grain
+/// is added to (7.18.3).
+fn frame_bytes(sequence: &SequenceHeader, header: &FrameHeader) -> u64 {
+    let restored = header
+        .loop_restoration
+        .types
+        .iter()
+        .any(|&t| t != RestorationType::None);
+    let filter_copies =
+        1 + u64::from(sequence.enable_cdef) + u64::from(restored || header.size.use_superres);
+    let copies = filter_copies.max(1 + u64::from(sequence.film_grain_params_present));
+    let blocks = FrameBlocks::bytes_for(header.size.mi_rows, header.size.mi_cols);
+    Samples::bytes_for(sequence, header)
+        .saturating_mul(copies)
+        .saturating_add(blocks)
+        .saturating_add(size_of::<Cdfs>() as u64)
+}
+
 fn picture(
     samples: &Arc<Samples>,
     slot: &RefSlot,

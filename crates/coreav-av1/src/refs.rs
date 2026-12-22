@@ -101,6 +101,15 @@ pub(crate) struct Stored {
     pub(crate) segment_ids: Vec<u8>,
 }
 
+impl Stored {
+    /// The bytes it holds.
+    pub(crate) fn bytes(&self) -> u64 {
+        let rest =
+            size_of::<Cdfs>() + self.mvs.len() * size_of::<SavedMv>() + self.segment_ids.len();
+        self.samples.bytes() + rest as u64
+    }
+}
+
 /// A reference frame of the frame being decoded: the header state and the
 /// frame of the slot `ref_frame_idx` names.
 #[derive(Clone, Debug)]
