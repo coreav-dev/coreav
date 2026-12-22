@@ -304,3 +304,25 @@ impl<'a, T> BlockMut<'a, T> {
 pub(crate) fn exceeds(samples: &[u16], max: u16) -> bool {
     samples.iter().fold(0, |peak, &sample| peak.max(sample)) > max
 }
+
+#[cfg(test)]
+mod tests {
+    use super::exceeds;
+
+    #[test]
+    fn exceeds_finds_one_out_of_range_sample_at_every_position() {
+        for max in [255u16, 1023] {
+            let mut samples = [max; 80];
+            for length in 0..=samples.len() {
+                assert!(!exceeds(&samples[..length], max));
+                for position in 0..length {
+                    samples[position] = max + 1;
+                    assert!(exceeds(&samples[..length], max));
+                    samples[position] = u16::MAX;
+                    assert!(exceeds(&samples[..length], max));
+                    samples[position] = max;
+                }
+            }
+        }
+    }
+}
