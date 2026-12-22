@@ -363,7 +363,7 @@ One reference run beside main ([eca811da](https://github.com/coreav-dev/coreav/c
 | E | +0.01 | +0.01 | +0.01 | +0.01 |
 | Mean | −2.47 | −4.29 | −4.24 | −2.78 |
 
-Against x264 medium with PSNR tuning, the weighted mean falls from +49.88% to +45.49% (Y +50.31%). Instructions are 0.984 of main's (0.948 to 1.002 per cell; D and C-28 fall most, from the removed search and cheaper B pictures). Wall time is 0.993 at one thread (0.96 to 1.02) and 1.007 at default threads (0.97 to 1.08).
+Against x264 medium with PSNR tuning, the weighted mean falls from +49.88% to +45.49% (Y +50.31%). Instructions are 0.984 of main's (0.948 to 1.002 per cell; D and C-28 fall most, from the removed search and cheaper B pictures). Wall time is 0.993 at one thread (0.96 to 1.02) and 1.007 at default threads (0.97 to 1.08); a second run gave 0.989 and 1.009. A's default-thread cells are 1.05 to 1.10 in both runs while its instructions and one-thread time are unchanged, so its loss is in how its pictures, now 34 of 60 coded as B pictures, spread across workers. The B pictures of a run depend only on the two reference pictures around it, so coding them at the same time is the next lever for default threads.
 
 ### Level refinement speed
 
