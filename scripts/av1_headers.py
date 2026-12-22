@@ -565,7 +565,8 @@ def picture_dispositions(dispositions, samples, outputs, oracle_md5s, required, 
     shown frames' sources (shown_frames), whose MD5s are `oracle_md5s` in
     order. Every such frame's samples must be final, and only the oracle's
     facts excuse one from comparison: a frame they say is not output, which
-    is listed, and in a `required` stream is a problem too."""
+    must not be given out either, is listed, and in a `required` stream is
+    a problem too."""
     output_of = {source: i for i, source in enumerate(outputs) if source is not None}
     equal, listed, problems = 0, [], []
     for frame, data in sorted(dispositions.items()):
@@ -576,20 +577,23 @@ def picture_dispositions(dispositions, samples, outputs, oracle_md5s, required, 
         if state != 'final':
             problems.append(f'frame {frame}: tiles decoded but samples {state}')
             continue
-        if frame in output_of:
-            i = output_of[frame]
-            theirs = oracle_md5s[i] if i < len(oracle_md5s) else None
-            if md5 is not None and md5 == theirs:
-                equal += 1
+        if output is False:
+            if frame in output_of:
+                problems.append(f'frame {frame}: samples given out, but the oracle does not output the frame')
+            elif required:
+                problems.append(f'frame {frame}: not output in a stream whose every intra frame must be compared')
             else:
-                problems.append(f'frame {frame} (output {i}): samples MD5 {md5}, oracle {theirs}')
+                listed.append((frame, 'not output'))
             continue
-        if output is not False:
+        if frame not in output_of:
             problems.append(f'frame {frame}: samples not given out, but the oracle outputs the frame')
-        elif required:
-            problems.append(f'frame {frame}: not output in a stream whose every intra frame must be compared')
+            continue
+        i = output_of[frame]
+        theirs = oracle_md5s[i] if i < len(oracle_md5s) else None
+        if md5 is not None and md5 == theirs:
+            equal += 1
         else:
-            listed.append((frame, 'not output'))
+            problems.append(f'frame {frame} (output {i}): samples MD5 {md5}, oracle {theirs}')
     return equal, listed, problems
 
 

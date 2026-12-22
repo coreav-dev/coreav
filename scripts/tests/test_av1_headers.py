@@ -1,9 +1,16 @@
 """The record normalization of scripts/av1_headers.py: what the oracle's
 trace prints otherwise than the native reader, and what must fail."""
 
+import contextlib
+import io
+import json
 import pathlib
+import subprocess
 import sys
+import tempfile
+import types
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 import av1_headers  # noqa: E402
@@ -210,6 +217,57 @@ class Pictures(unittest.TestCase):
                          (2, [(2, 'not output')], []))
         equal, listed, problems = self.compare(samples, True, facts=facts, outputs=[0, 1, None, 3])
         self.assertEqual((equal, listed, len(problems)), (2, [], 1))
+
+    def test_an_intra_frame_the_oracle_does_not_show_is_a_problem_when_given_out(self):
+        samples = {0: ('final', 'a'), 2: ('final', 'c'), 3: ('final', 'd')}
+        facts = [(True, True), (False, True), (True, False), (True, True)]
+        for required in (False, True):
+            equal, listed, problems = self.compare(samples, required, facts=facts)
+            self.assertEqual((equal, listed, len(problems)), (2, [], 1))
+
+
+class Streams(unittest.TestCase):
+    summary = 'Frame 0:  size 64x48  upscaled 64  render 64x48  subsample 2x2  bitdepth 8  tiles 1x1.'
+    md5 = '89d15851611da6393b2b5689acf673a1'
+    headers = [[('frame_type', '00', 0), ('show_frame', '1', 1)], [('frame_type', '01', 1), ('show_frame', '1', 1)]]
+
+    def trace(self):
+        lines = ['Packet: 100 bytes']
+        for frame in self.headers:
+            lines += [f'{25 + i * 2} {k} {b} = {v}' for i, (k, b, v) in enumerate(frame)] + [self.summary]
+        return '\n'.join(PREFIX + line for line in lines)
+
+    def record(self, upper_shown):
+        lines = ['unit 0']
+        for frame, headers in enumerate(self.headers):
+            lines += [f'element {25 + i * 2} {k} {len(b)} {v} {v}' for i, (k, b, v) in enumerate(headers)]
+            lines += ['frame 64 48 64 64 48 1 1 8 1 1', 'tiles 0 0 ' + ('inter-frame' if frame else 'decoded')]
+            if not frame:
+                lines += ['samples final ' + self.md5, 'shown 64 48 8 1 1 0 0 0 0 2']
+        if upper_shown:
+            lines += ['shown 64 48 8 1 1 0 0 0 1 2']
+        return '\n'.join(lines)
+
+    def test_a_lower_layer_given_out_in_place_of_the_upper_one_fails_a_required_stream(self):
+        with tempfile.TemporaryDirectory() as directory:
+            d = pathlib.Path(directory)
+            stream = d / 'filtered-layers.ivf'
+            stream.write_bytes(b'not decoded: the native record is given')
+            key = av1_headers.stream_key(stream)
+            (d / f'{key}.trace').write_text(self.trace())
+            frames = {'frames': [{'width': 64, 'height': 48, 'pix_fmt': 'yuv420p'}]}
+            (d / f'{key}.frames.json').write_text(json.dumps(frames))
+            (d / f'{key}.framemd5').write_text(f'0, 0, 0, 1, 4608, {self.md5}\n')
+            self.assertEqual(av1_headers.oracle_trace(self.trace())[2], [(True, False), (False, True)])
+            for upper_shown in (False, True):
+                record = subprocess.CompletedProcess([], 0, stdout=self.record(upper_shown), stderr='')
+                with mock.patch.object(av1_headers.subprocess, 'run', return_value=record), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    status = av1_headers.compare(types.SimpleNamespace(
+                        native='native', oracle_out=d, out=d / 'result.json', streams=[str(stream)],
+                        require_pictures=True))
+                result = json.loads((d / 'result.json').read_text())['results'][0]
+                self.assertEqual((status, result['required'], result['pictures_equal']), (1, True, 0), upper_shown)
 
 
 class Witnesses(unittest.TestCase):
