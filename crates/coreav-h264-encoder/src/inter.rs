@@ -106,15 +106,14 @@ impl Inter {
             let mut grid = [None; 16];
             let differences = self.differences.get_mut(list).ok_or(Error::Internal)?;
             for (part, difference) in self.parts.iter().zip(differences.iter_mut()).take(self.len) {
-                if part.lists >> list & 1 != 0 {
-                    let mv = part.vector(list);
-                    *difference = mv.difference(border.predictor(&grid, *part, self.layout)?)?;
-                    let mut at = *part;
-                    at.mv = mv;
-                    motion::commit(&mut grid, at)?;
+                let used = part.lists >> list & 1 != 0;
+                *difference = if used {
+                    part.vector(list)
+                        .difference(border.predictor(&grid, *part, self.layout)?)?
                 } else {
-                    *difference = Mv::default();
-                }
+                    Mv::default()
+                };
+                motion::occupy(&mut grid, *part, used.then(|| part.vector(list)))?;
             }
         }
         Ok(())
@@ -1444,15 +1443,8 @@ impl Search<'_> {
                 ..*part
             };
             for (list, grid) in grids.iter_mut().enumerate() {
-                if lists >> list & 1 != 0 {
-                    motion::commit(
-                        grid,
-                        Part {
-                            mv: part.vector(list),
-                            ..*part
-                        },
-                    )?;
-                }
+                let used = lists >> list & 1 != 0;
+                motion::occupy(grid, *part, used.then(|| part.vector(list)))?;
             }
             rank += cost;
             satd += part_satd;
