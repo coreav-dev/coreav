@@ -506,6 +506,30 @@ The mean wall ratio is 0.967 at one thread and 0.972 at default threads. Streams
 
 Each step runs the step 1 harness two or three times (about 35 minutes each on Actions). The open speed pull request that bundles a fused reconstruction kernel, dispatched intra prediction and a settled-split bound touches the same files as steps 2 and 3; it lands first, and step 2 starts from it.
 
+### Multiple reference pictures
+
+A P picture predicts each macroblock partition from any of up to four reference pictures, the first part of step 12.
+
+- List 0 of a P picture holds every reference picture the decoder keeps, up to four: the last I or P picture first, then the others from the most recently decoded. After a run of three B pictures this is the last P picture, the middle B picture of the run, and the I or P pictures before them. The slice header sets `num_ref_idx_l0_active_minus1` through `num_ref_idx_active_override_flag` when the list holds more than one picture. The list modification and the release of the middle B picture by memory management operation 1 are unchanged; the middle B picture is released after the P picture is decoded, so that P picture may still predict from it (clause 8.2.5.4.1).
+- The SPS signals `max_num_ref_frames = 4` and a VUI `max_dec_frame_buffering = 4`. The decoder's sliding window (clause 8.2.5.3) then holds the last four reference pictures, and the encoder follows the same marking, keeping each reference picture's padded and half-sample planes until the window drops it.
+- B slices keep one reference picture in each list. Their next list entries would be pictures from the other direction, so extra entries in B slices are not used.
+- Each partition codes `ref_idx_l0` before its vector differences: te(v) in CAVLC, and in CABAC unary bins with ctxIdxOffset 54 whose first context counts the 8x8 blocks left of and above the partition that use a reference index above 0 (clause 9.3.3.1.1.6). Motion vector prediction compares the neighbours' reference indices with the partition's (clause 8.4.1.3), P_Skip takes a zero vector only from a neighbour with reference index 0 (clause 8.4.1.1), a co-located block counts as still in spatial direct prediction only with reference index 0 (clause 8.4.1.2.2), and deblocking gives boundary strength 1 between blocks that predict from different pictures (clause 8.7.2.1).
+- The 16x16 partition is searched in each list 0 picture. The first is searched as before; another is searched only when the first leaves more SATD than the bound that ends the integer search early, and only with the subpel refinement, from the neighbours' vectors, the co-located vector and the first picture's vector scaled by the ratio of the pictures' distances in output order. A 16x8, 8x16 or 8x8 partition searches the first picture and the picture its 16x16 plan chose. Each picture's cost adds the rate of its `ref_idx_l0` bins.
+- `scripts/h264_p_conformance.py` and `scripts/h264_cabac_syntax.py` follow the decoder's reference pictures, require the override in every P slice whose list holds more than one picture, and read `ref_idx_l0` in both entropy coders. A generated 32x32 cell of 19 pictures whose content repeats every three pictures makes P pictures choose reference index 2. A 66x38 cell of 24 pictures, whose 8x8 blocks each cycle through their own period of 2 to 7 pictures, makes P pictures choose every reference index in the same picture. The run fails unless some generated cell has a P picture with four list 0 entries and a reference index above 0.
+
+Ceiling counted first, on the reference inputs with both encoders at their default IDR interval of 250. In x264 medium with PSNR tuning, one reference picture instead of three costs 2.36% weighted BD-rate (C 8.98%); in an x264 configuration limited to the native encoder's tools, three references save 2.61% (C 8.69%, B loses 0.60%). Variants measured with the lab harness, weighted BD-rate against main per input, percent:
+
+| List 0 entries | Search | A | B | C | D | E | Mean | Worst plane |
+|---:|---|---:|---:|---:|---:|---:|---:|---|
+| 2 | every partition in every picture | −1.47 | +0.19 | −2.37 | −1.64 | +0.95 | −0.87 | E Y +1.21 |
+| 3 | every partition in every picture | −2.14 | +0.19 | −6.83 | −1.77 | −0.15 | −2.14 | B Y +0.20 |
+| 4 | every partition in every picture | −3.76 | +0.27 | −9.79 | −2.15 | +0.95 | −2.90 | E Y +1.30 |
+| 3 | other pictures for the 16x16 partition only | −1.46 | +0.19 | −5.92 | −1.21 | −0.03 | −1.69 | B Y +0.20 |
+| 3 | this design | −2.21 | +0.19 | −6.55 | −1.56 | −0.01 | −2.03 | B Y +0.20 |
+| 4 | this design | −2.97 | +0.27 | −8.74 | −1.28 | +0.06 | −2.53 | E U +0.30 |
+
+Searching every partition in every picture took about 1.35 times main's encoding time for three pictures; this design took about 1.1 times for four, in lab timings that ran cells in parallel. B loses 0.19 to 0.27% in every variant: its macroblocks code `ref_idx_l0` without choosing another picture.
+
 ## Comparison basis
 
 - Speed: x264 medium with its defaults, at one thread and at the default thread count, as x264 runs on the measuring host (AVX-512 included); the AVX2-limited figure is reported beside it.

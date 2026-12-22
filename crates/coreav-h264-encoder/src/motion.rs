@@ -40,9 +40,7 @@ pub(crate) const L1: u8 = 2;
 /// Bi-prediction from both lists.
 pub(crate) const BI: u8 = L0 | L1;
 
-/// The motion of a macroblock's 4x4 blocks in raster order. Each list has
-/// one reference picture, so a block's reference indices are the lists it
-/// predicts from.
+/// The motion of a macroblock's 4x4 blocks in raster order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MotionMb {
     pub(crate) intra: bool,
@@ -54,6 +52,9 @@ pub(crate) struct MotionMb {
     pub(crate) back: [Mv; 16],
     /// The lists each block of an inter macroblock predicts from.
     pub(crate) lists: [u8; 16],
+    /// The reference index of each block in each list, zero where the
+    /// block does not use the list.
+    pub(crate) refs: [[u8; 16]; 2],
 }
 impl Default for MotionMb {
     fn default() -> Self {
@@ -62,6 +63,7 @@ impl Default for MotionMb {
             vectors: [Mv::default(); 16],
             back: [Mv::default(); 16],
             lists: [L0; 16],
+            refs: [[0; 16]; 2],
         }
     }
 }
@@ -82,8 +84,8 @@ pub(crate) struct Border<'a> {
     pub(crate) list: usize,
 }
 
-/// A partition and its motion: the lists it predicts from and its vector
-/// for each.
+/// A partition and its motion: the lists it predicts from and its
+/// reference index and vector in each.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Part {
     pub(crate) x: usize,
@@ -93,6 +95,7 @@ pub(crate) struct Part {
     pub(crate) mv: Mv,
     pub(crate) back: Mv,
     pub(crate) lists: u8,
+    pub(crate) refs: [u8; 2],
 }
 
 impl Default for Part {
@@ -105,6 +108,7 @@ impl Default for Part {
             mv: Mv::default(),
             back: Mv::default(),
             lists: L0,
+            refs: [0; 2],
         }
     }
 }
@@ -113,6 +117,15 @@ impl Part {
     /// The vector of `list`.
     pub(crate) fn vector(&self, list: usize) -> Mv {
         if list == 0 { self.mv } else { self.back }
+    }
+
+    /// The reference index of `list`.
+    pub(crate) fn reference(&self, list: usize) -> u8 {
+        if list == 0 {
+            self.refs[0]
+        } else {
+            self.refs[1]
+        }
     }
 }
 
@@ -168,15 +181,35 @@ impl Layout {
 }
 
 /// The 4x4 blocks of the macroblock being predicted, in raster order: None
-/// before their partition is coded, then the vector of the list being
-/// predicted, or None when their partition does not predict from it.
-pub(crate) type Grid = [Option<Option<Mv>>; 16];
+/// before their partition is coded, then the vector and reference index of
+/// the list being predicted, or None when their partition does not predict
+/// from it.
+pub(crate) type Grid = [Option<Option<(Mv, u8)>>; 16];
 
-#[derive(Clone, Copy, Default)]
+/// A neighbouring block: whether it is available, and its reference index
+/// in the list being predicted, -1 when it does not predict from it
+/// (clause 8.4.1.3.2).
+#[derive(Clone, Copy)]
 struct Sample {
     available: bool,
-    reference: bool,
+    reference: i8,
     mv: Mv,
+}
+
+impl Default for Sample {
+    fn default() -> Self {
+        Self {
+            available: false,
+            reference: -1,
+            mv: Mv::default(),
+        }
+    }
+}
+
+impl Sample {
+    fn predicts(self) -> bool {
+        self.reference >= 0
+    }
 }
 
 impl Border<'_> {
@@ -185,10 +218,10 @@ impl Border<'_> {
             return Ok(grid
                 .get((y / 4 * 4 + x / 4) as usize)
                 .ok_or(Error::Internal)?
-                .map_or(Sample::default(), |mv| Sample {
+                .map_or(Sample::default(), |motion| Sample {
                     available: true,
-                    reference: mv.is_some(),
-                    mv: mv.unwrap_or_default(),
+                    reference: motion.map_or(-1, |(_, r)| r as i8),
+                    mv: motion.map_or(Mv::default(), |(mv, _)| mv),
                 }));
         }
         let mb = match (x, y) {
@@ -202,13 +235,18 @@ impl Border<'_> {
             return Ok(Sample::default());
         };
         let block = (y.rem_euclid(16) / 4 * 4 + x.rem_euclid(16) / 4) as usize;
-        let reference =
+        let predicts =
             !mb.intra && mb.lists.get(block).ok_or(Error::Internal)? >> self.list & 1 != 0;
         let mv = *mb.list(self.list).get(block).ok_or(Error::Internal)?;
+        let index = *mb
+            .refs
+            .get(self.list)
+            .and_then(|refs| refs.get(block))
+            .ok_or(Error::Internal)?;
         Ok(Sample {
             available: true,
-            reference,
-            mv: if reference { mv } else { Mv::default() },
+            reference: if predicts { index as i8 } else { -1 },
+            mv: if predicts { mv } else { Mv::default() },
         })
     }
 
@@ -223,7 +261,10 @@ impl Border<'_> {
         Ok([a, b, c])
     }
 
+    /// The motion vector predictor of `part` in the list of this border
+    /// for the part's reference index in it (clause 8.4.1.3).
     pub(crate) fn predictor(self, grid: &Grid, part: Part, layout: Layout) -> Result<Mv> {
+        let target = *part.refs.get(self.list).ok_or(Error::Internal)? as i8;
         let [a, mut b, mut c] = self.neighbours(grid, part)?;
         let preferred: Option<Sample> = match layout {
             Layout::Horizontal if part.y == 0 => Some(b),
@@ -232,7 +273,7 @@ impl Border<'_> {
             Layout::Vertical => Some(c),
             _ => None,
         };
-        if let Some(p) = preferred.filter(|p| p.reference) {
+        if let Some(p) = preferred.filter(|p| p.reference == target) {
             return Ok(p.mv);
         }
         if !b.available && !c.available && a.available {
@@ -240,10 +281,10 @@ impl Border<'_> {
             c = a;
         }
         let matching = [a, b, c];
-        if matching.iter().filter(|p| p.reference).count() == 1 {
+        if matching.iter().filter(|p| p.reference == target).count() == 1 {
             return matching
                 .iter()
-                .find(|p| p.reference)
+                .find(|p| p.reference == target)
                 .map(|p| p.mv)
                 .ok_or(Error::Internal);
         }
@@ -259,7 +300,7 @@ impl Border<'_> {
     pub(crate) fn neighbour_vectors(self, grid: &Grid, part: Part) -> Result<[Option<Mv>; 3]> {
         Ok(self
             .neighbours(grid, part)?
-            .map(|sample| sample.reference.then_some(sample.mv)))
+            .map(|sample| sample.predicts().then_some(sample.mv)))
     }
 
     pub(crate) fn skip(self) -> Result<Mv> {
@@ -271,7 +312,9 @@ impl Border<'_> {
         let [a, b, _] = self.neighbours(&[None; 16], part)?;
         if !a.available
             || !b.available
-            || [a, b].iter().any(|p| p.reference && p.mv == Mv::default())
+            || [a, b]
+                .iter()
+                .any(|p| p.reference == 0 && p.mv == Mv::default())
         {
             return Ok(Mv::default());
         }
@@ -305,7 +348,7 @@ impl Border<'_> {
             if border
                 .neighbours(&[None; 16], whole)?
                 .iter()
-                .any(|sample| sample.reference)
+                .any(|sample| sample.predicts())
             {
                 lists |= 1 << list;
                 *vector = border.predictor(&[None; 16], whole, Layout::Whole)?;
@@ -318,13 +361,18 @@ impl Border<'_> {
         let mut quadrants = [(lists, Mv::default(), Mv::default()); 4];
         for ((_, forward, backward), corner) in quadrants.iter_mut().zip([0, 3, 12, 15]) {
             let still = colocated.is_some_and(|mb| {
-                let vector = match mb.lists.get(corner) {
-                    Some(&l) if l & L0 != 0 => mb.vectors.get(corner),
-                    Some(_) => mb.back.get(corner),
-                    None => None,
+                let list = match mb.lists.get(corner) {
+                    Some(&l) if l & L0 != 0 => 0,
+                    Some(_) => 1,
+                    None => return false,
                 };
+                let first = mb.refs.get(list).and_then(|refs| refs.get(corner)) == Some(&0);
                 !mb.intra
-                    && vector.is_some_and(|mv| (-1..=1).contains(&mv.x) && (-1..=1).contains(&mv.y))
+                    && first
+                    && mb
+                        .list(list)
+                        .get(corner)
+                        .is_some_and(|mv| (-1..=1).contains(&mv.x) && (-1..=1).contains(&mv.y))
             });
             if !zero && !still {
                 [*forward, *backward] = vectors;
@@ -335,15 +383,16 @@ impl Border<'_> {
 }
 
 pub(crate) fn commit(grid: &mut Grid, part: Part) -> Result<()> {
-    occupy(grid, part, Some(part.mv))
+    occupy(grid, part, Some((part.mv, part.refs[0])))
 }
 
-/// Marks the blocks of `part` coded, with the vector `mv` of the list
-/// being predicted or None when `part` does not predict from it.
-pub(crate) fn occupy(grid: &mut Grid, part: Part, mv: Option<Mv>) -> Result<()> {
+/// Marks the blocks of `part` coded, with the vector and reference index
+/// `motion` of the list being predicted or None when `part` does not
+/// predict from it.
+pub(crate) fn occupy(grid: &mut Grid, part: Part, motion: Option<(Mv, u8)>) -> Result<()> {
     for y in (part.y..part.y + part.height).step_by(4) {
         for x in (part.x..part.x + part.width).step_by(4) {
-            *grid.get_mut(y / 4 * 4 + x / 4).ok_or(Error::Internal)? = Some(mv);
+            *grid.get_mut(y / 4 * 4 + x / 4).ok_or(Error::Internal)? = Some(motion);
         }
     }
     Ok(())
@@ -529,9 +578,9 @@ mod tests {
             height: 4,
             ..Part::default()
         };
-        grid[8] = Some(Some(Mv { x: 7, y: 9 }));
-        grid[9] = Some(Some(Mv { x: 1, y: 2 }));
-        grid[12] = Some(Some(Mv { x: 4, y: 5 }));
+        grid[8] = Some(Some((Mv { x: 7, y: 9 }, 0)));
+        grid[9] = Some(Some((Mv { x: 1, y: 2 }, 0)));
+        grid[12] = Some(Some((Mv { x: 4, y: 5 }, 0)));
         assert_eq!(
             Border::default()
                 .predictor(&grid, part, Layout::Sub([3; 4]))

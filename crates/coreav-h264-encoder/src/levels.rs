@@ -218,7 +218,7 @@ impl Prediction {
             base,
             cbases,
             available,
-            [reference, None],
+            [reference.as_slice(), &[]],
             position,
         )?;
         Ok(prediction)
@@ -1040,7 +1040,7 @@ impl Decision<'_> {
         );
         let intra16 = candidate.inter.is_none() && candidate.luma.mode.is_some();
         let residuals = Residuals::new(&candidate.luma, &candidate.chroma, intra16)?;
-        let header = layer_bound(candidate.inter.as_ref())?;
+        let header = layer_bound(candidate.inter.as_ref(), self.context.active)?;
         let blocks = residuals.active.count_ones() as usize * BLOCK_BOUND;
         let mut levels = residuals.bound - blocks;
         if header + residuals.bound > cabac::MAX_MACROBLOCK_BITS {
@@ -1273,6 +1273,7 @@ mod tests {
                     left: None,
                     p_slice: true,
                     b_slice: false,
+                    active: [1, 0],
                 },
                 contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
@@ -1309,6 +1310,7 @@ mod tests {
                             left: Some(&neighbour),
                             p_slice: true,
                             b_slice: false,
+                            active: [1, 0],
                         };
                         let mut written = Bits::new(usize::MAX);
                         let written_state = macroblock(
@@ -1377,6 +1379,7 @@ mod tests {
                     left: None,
                     p_slice: false,
                     b_slice: false,
+                    active: [1, 0],
                 },
                 contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                 qp,

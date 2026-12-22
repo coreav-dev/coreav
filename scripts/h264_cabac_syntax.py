@@ -43,6 +43,7 @@ B_BINS = {'0': 0, '100': 1, '101': 2, '110000': 3, '110001': 4, '110010': 5, '11
 B_8X8 = 22
 # MvCnt of a skipped or direct B macroblock: two lists in each 8x8 quadrant.
 DIRECT_VECTORS = 8
+REF_IDX = 54
 MVD, QP_DELTA, CHROMA_MODE, PREVIOUS_MODE, REMAINING_MODE = (40, 47), 60, 64, 68, 69
 CBP_LUMA, CBP_CHROMA, CODED_BLOCK, SIGNIFICANT, LAST, LEVEL = 73, 77, 85, 105, 166, 227
 # ctxBlockCat: Intra16x16DCLevel, Intra16x16ACLevel, LumaLevel4x4, ChromaDCLevel, ChromaACLevel.
@@ -225,6 +226,8 @@ class Mb:
         self.direct = direct
         self.coded = set()
         self.mvd = [[[0, 0] for _ in range(16)] for _ in range(2)]
+        # The 8x8 blocks that predict from list 0 with a reference index above 0.
+        self.above_zero = set()
 
 
 def _luma_neighbours(mb, left, top, block):
@@ -248,8 +251,11 @@ def _flag(mb, key, intra):
 
 
 class Slice:
-    def __init__(self, data, tables, qp, p_slice, mbw, mbh, b_slice=False):
+    def __init__(self, data, tables, qp, p_slice, mbw, mbh, b_slice=False, active=1):
         self.engine = Engine(data, tables, qp, 1 if p_slice or b_slice else 0)
+        # The active entries of a P slice's list 0, and each ref_idx_l0 read.
+        self.active = active
+        self.references = []
         self.tables = tables
         self.p_slice = p_slice and not b_slice
         self.b_slice = b_slice
@@ -346,6 +352,9 @@ class Slice:
                 parts = [(x + sx, y + sy, w, h) for (x, y, _, _), s in zip(P_PARTS[3], subtypes)
                          for sx, sy, w, h in SUB_PARTS[s]]
             count = len(parts)
+            if self.active > 1:
+                for x, y, w, h in P_PARTS[kind]:
+                    self.reference(mb, left, top, x, y, w, h)
             for x, y, w, h in parts:
                 block = y * 4 + x
                 for component in (0, 1):
@@ -397,6 +406,24 @@ class Slice:
         cbpy, cbpc = self.pattern(mb, left, top)
         self.coded(mb, False, cbpy, cbpc, left, top)
         return mb, mode, count, ()
+
+    def reference(self, mb, left, top, x, y, w, h):
+        """ref_idx_l0 of the macroblock partition at 4x4 block (`x`, `y`),
+        `w` by `h` blocks: unary bins whose first context reads whether the
+        8x8 blocks left of and above it use a reference index above 0
+        (clause 9.3.3.1.1.6)."""
+        (na, ba), (nb, bb) = _luma_neighbours(mb, left, top, y * 4 + x)
+        above = [int(n is not None and (k // 8 * 2 + k % 4 // 2) in n.above_zero) for n, k in ((na, ba), (nb, bb))]
+        value = 0
+        while self.engine.decision(REF_IDX + (above[0] + 2 * above[1] if value == 0 else 4 if value == 1 else 5)):
+            value += 1
+            if value >= self.active:
+                raise ValueError('ref_idx_l0 past the reference picture list')
+        self.references.append(value)
+        if value:
+            for b8 in range(4):
+                if x <= b8 % 2 * 2 < x + w and y <= b8 // 2 * 2 < y + h:
+                    mb.above_zero.add(b8)
 
     def vector(self, mb, chosen, component, a, b, x, y, w, h):
         """One mvd_lX component of the partition at 4x4 block (`x`, `y`), `w`

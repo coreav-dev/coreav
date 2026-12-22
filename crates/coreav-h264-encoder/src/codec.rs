@@ -464,6 +464,8 @@ struct MbContext<'a> {
     /// A P or B slice.
     p_slice: bool,
     b_slice: bool,
+    /// The number of active entries in each reference picture list.
+    active: [u8; 2],
 }
 
 impl<'a> MbContext<'a> {
@@ -472,6 +474,7 @@ impl<'a> MbContext<'a> {
             left: self.left.map(|n| &n.cabac),
             top: self.top.map(|n| &n.cabac),
             b: self.b_slice,
+            active: self.active,
         }
     }
 }
@@ -495,6 +498,7 @@ fn macroblock(
         left,
         p_slice,
         b_slice,
+        active,
     } = context;
     let mut state = Neighbour::default();
     if let Some(inter) = prediction {
@@ -502,7 +506,7 @@ fn macroblock(
         if inter.skip {
             return Ok(state);
         }
-        inter.syntax(w)?;
+        inter.syntax(w, active)?;
     }
     let intra16 = prediction.is_none() && luma.mode.is_some();
     let intra4 = prediction.is_none() && !intra16;
@@ -786,13 +790,13 @@ fn count_slot(counts: &mut [[u8; 16]; 3], index: usize) -> Option<&mut u8> {
 /// The most CAVLC bits of the prediction syntax, coded_block_pattern and
 /// mb_qp_delta of a macroblock that is not skipped, and of its 27 residual
 /// blocks without coefficients.
-fn layer_bound(prediction: Option<&inter::Inter>) -> Result<usize> {
+fn layer_bound(prediction: Option<&inter::Inter>, active: [u8; 2]) -> Result<usize> {
     Ok(27 * EMPTY_BLOCK_BOUND
         + PATTERN_BOUND
         + match prediction {
             Some(inter) => {
                 let mut header = Rate::default();
-                inter.syntax(&mut header)?;
+                inter.syntax(&mut header, active)?;
                 header.0
             }
             None => INTRA_HEADER_BOUND,
@@ -814,7 +818,7 @@ fn admit(
         return Ok(());
     }
     let intra16 = prediction.is_none() && luma.mode.is_some();
-    let header = layer_bound(prediction)?;
+    let header = layer_bound(prediction, context.active)?;
     if enabled(Shortcut::Bounds)
         && (header + grouped_bound(luma, chroma, intra16) <= cabac::MAX_MACROBLOCK_BITS
             || header + Residuals::new(luma, chroma, intra16)?.bound <= cabac::MAX_MACROBLOCK_BITS)
@@ -917,6 +921,7 @@ impl Luma {
             left: left.map(|n| &n.cabac),
             top: top.map(|n| &n.cabac),
             b: false,
+            active: [0; 2],
         };
         let mut coded = cabac::Mb::new_intra();
         for k in 0..16 {
@@ -2052,6 +2057,7 @@ impl PictureSyntax {
                 None
             },
             b: context.b_slice,
+            active: context.active,
         };
         let inter = candidate.inter.as_ref();
         let skip = inter.is_some_and(|i| i.skip);
@@ -2178,7 +2184,9 @@ impl PlaneRows<'_> {
 pub(crate) struct Job<'a> {
     pub(crate) input: Picture<'a>,
     pub(crate) slice: syntax::Slice,
-    pub(crate) refs: [Option<&'a Reference>; 2],
+    pub(crate) refs: inter::Refs<'a>,
+    /// The distance in output order from each list 0 picture.
+    pub(crate) distances: [u32; crate::api::REFERENCES],
     pub(crate) colocated: &'a [MotionMb],
     pub(crate) hints: &'a [MotionMb],
     pub(crate) spare: Option<[FramePlane; 3]>,
@@ -2289,6 +2297,7 @@ fn code(e: &Encoder, jobs: Vec<Job<'_>>, encoded: &mut Vec<EncodedPicture>) -> R
                         refs: job.refs,
                         colocated: job.colocated,
                         hints: job.hints,
+                        distances: job.distances,
                     },
                 ));
                 coding.push((writer, planes, job.reference));
@@ -2609,6 +2618,7 @@ mod tests {
                 b: false,
                 reference: true,
                 release: false,
+                active: [0; 2],
                 order: 0,
                 id: 0,
                 frame_num: 0,
@@ -2619,7 +2629,8 @@ mod tests {
                 Job {
                     input,
                     slice,
-                    refs: [None, None],
+                    refs: [&[], &[]],
+                    distances: [1; crate::api::REFERENCES],
                     colocated: &[],
                     hints: &[],
                     spare: None,
@@ -2628,7 +2639,8 @@ mod tests {
             )
             .unwrap();
             let sources = rows::Sources {
-                refs: [None, None],
+                refs: [&[], &[]],
+                distances: [1; crate::api::REFERENCES],
                 colocated: &[],
                 hints: &[],
             };
@@ -2685,6 +2697,7 @@ mod tests {
                         left: None,
                         p_slice,
                         b_slice: false,
+                        active: [1, 0],
                     },
                     contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                     qp,
@@ -2778,6 +2791,7 @@ mod tests {
                     left: None,
                     p_slice: true,
                     b_slice: false,
+                    active: [1, 0],
                 },
                 contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
@@ -2822,6 +2836,7 @@ mod tests {
                     left: None,
                     p_slice: true,
                     b_slice: false,
+                    active: [1, 0],
                 },
                 contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
@@ -2858,6 +2873,7 @@ mod tests {
                     left: None,
                     p_slice: true,
                     b_slice: false,
+                    active: [1, 0],
                 },
                 contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                 qp,
@@ -2917,6 +2933,7 @@ mod tests {
                 left: None,
                 p_slice: true,
                 b_slice: false,
+                active: [1, 0],
             },
             contexts: &cabac::Contexts::new(10, 1).unwrap(),
             qp: 10,

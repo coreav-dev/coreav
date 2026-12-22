@@ -2249,3 +2249,74 @@ fn runs_of_three_b_pictures_match_every_worker_count_and_decode_to_the_reconstru
         );
     }
 }
+
+/// A picture of `kind` 0 whose content repeats every three pictures, as the
+/// original, its negative or shifted, so that the nearest reference picture
+/// of a P picture rarely matches and an older one does.
+fn cycling_frame(width: usize, height: usize, t: usize) -> Vec<u8> {
+    let base = moving_frame(0, width, height, 0);
+    match t % 3 {
+        0 => base,
+        1 => base.iter().map(|&v| 255 - v).collect(),
+        _ => moving_frame(0, width, height, 1),
+    }
+}
+
+#[test]
+fn p_pictures_predict_from_older_reference_pictures_and_decode_to_the_reconstruction() {
+    let (width, height) = (96, 64);
+    let mut s = settings(width, height, 28);
+    s.gop = Gop::Fixed { idr_interval: 32 };
+    s.deblocking = Deblocking::Enabled;
+    let mut streams = Vec::new();
+    let mut indices = std::collections::BTreeSet::new();
+    let mut active = std::collections::BTreeSet::new();
+    for threads in [1, 3] {
+        let mut encoder = Encoder::with_threads(s, Limits::default(), threads).unwrap();
+        assert_eq!(encoder.reference_frames(), crate::api::REFERENCES as u32);
+        let mut units = Vec::new();
+        for t in 0..25 {
+            let raw = cycling_frame(width, height, t);
+            let coded = encoder.encode(raw_picture(&raw, width, height)).unwrap();
+            if let Some(first) = coded.first()
+                && slice_header(first.nals.last().unwrap()).0 == 5
+            {
+                for mb in encoder.previous_motion.iter().filter(|mb| !mb.intra) {
+                    indices.extend(mb.refs[0].iter().copied());
+                }
+                active.insert(slice_active(first.nals.last().unwrap()));
+            }
+            units.extend(coded);
+        }
+        units.extend(encoder.finish().unwrap());
+        streams.push(units);
+    }
+    let units = &streams[0];
+    for (a, b) in units.iter().zip(&streams[1]) {
+        assert_eq!(a.nals, b.nals);
+        assert_eq!(a.reconstruction, b.reconstruction);
+    }
+    assert!(indices.iter().any(|&index| index > 0), "{indices:?}");
+    assert!(
+        active.contains(&(crate::api::REFERENCES as u32)),
+        "{active:?}"
+    );
+    let nals: Vec<_> = units.iter().flat_map(|unit| unit.nals.clone()).collect();
+    let mut expected: Vec<_> = units.iter().collect();
+    expected.sort_by_key(|unit| unit.presentation);
+    let decoded = decoded_pictures(&nals);
+    assert_eq!(decoded.len(), expected.len());
+    for (picture, unit) in decoded.iter().zip(expected) {
+        assert_eq!(picture, &unit.reconstruction);
+    }
+}
+
+/// The num_ref_idx_l0_active of a P slice, read from its header.
+fn slice_active(nal: &[u8]) -> u32 {
+    let mut r = nal_reader(nal);
+    assert_eq!((r.ue(), r.ue()), (0, 5));
+    r.ue();
+    r.u(4);
+    r.u(crate::syntax::POC_LSB_BITS);
+    if r.bit() == 1 { r.ue() + 1 } else { 1 }
+}
