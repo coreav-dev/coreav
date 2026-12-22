@@ -2,6 +2,8 @@
 //! processes it invokes: set_frame_refs (7.8), the header parts of the
 //! reference frame update and loading processes (7.20, 7.21).
 
+pub use coreav_kernels_av1::FilmGrain;
+
 use crate::bits::BitReader;
 use crate::error::{Error, Result};
 use crate::limits::Limits;
@@ -227,104 +229,6 @@ pub enum TxMode {
     Largest,
     /// `TX_MODE_SELECT`.
     Select,
-}
-
-/// `film_grain_params()` (5.9.30): every syntax element it reads.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FilmGrain {
-    /// `apply_grain`.
-    pub apply_grain: bool,
-    /// `grain_seed`.
-    pub grain_seed: u16,
-    /// `update_grain`.
-    pub update_grain: bool,
-    /// `film_grain_params_ref_idx`.
-    pub film_grain_params_ref_idx: u8,
-    /// `num_y_points`, at most 14.
-    pub num_y_points: u8,
-    /// `point_y_value`.
-    pub point_y_value: [u8; 14],
-    /// `point_y_scaling`.
-    pub point_y_scaling: [u8; 14],
-    /// `chroma_scaling_from_luma`.
-    pub chroma_scaling_from_luma: bool,
-    /// `num_cb_points`, at most 10.
-    pub num_cb_points: u8,
-    /// `point_cb_value`.
-    pub point_cb_value: [u8; 10],
-    /// `point_cb_scaling`.
-    pub point_cb_scaling: [u8; 10],
-    /// `num_cr_points`, at most 10.
-    pub num_cr_points: u8,
-    /// `point_cr_value`.
-    pub point_cr_value: [u8; 10],
-    /// `point_cr_scaling`.
-    pub point_cr_scaling: [u8; 10],
-    /// `grain_scaling_minus_8`.
-    pub grain_scaling_minus_8: u8,
-    /// `ar_coeff_lag`.
-    pub ar_coeff_lag: u8,
-    /// `ar_coeffs_y_plus_128`.
-    pub ar_coeffs_y_plus_128: [u8; 24],
-    /// `ar_coeffs_cb_plus_128`.
-    pub ar_coeffs_cb_plus_128: [u8; 25],
-    /// `ar_coeffs_cr_plus_128`.
-    pub ar_coeffs_cr_plus_128: [u8; 25],
-    /// `ar_coeff_shift_minus_6`.
-    pub ar_coeff_shift_minus_6: u8,
-    /// `grain_scale_shift`.
-    pub grain_scale_shift: u8,
-    /// `cb_mult`.
-    pub cb_mult: u8,
-    /// `cb_luma_mult`.
-    pub cb_luma_mult: u8,
-    /// `cb_offset`.
-    pub cb_offset: u16,
-    /// `cr_mult`.
-    pub cr_mult: u8,
-    /// `cr_luma_mult`.
-    pub cr_luma_mult: u8,
-    /// `cr_offset`.
-    pub cr_offset: u16,
-    /// `overlap_flag`.
-    pub overlap_flag: bool,
-    /// `clip_to_restricted_range`.
-    pub clip_to_restricted_range: bool,
-}
-
-impl FilmGrain {
-    /// Every element 0 (`reset_grain_params()`).
-    pub const NONE: FilmGrain = FilmGrain {
-        apply_grain: false,
-        grain_seed: 0,
-        update_grain: false,
-        film_grain_params_ref_idx: 0,
-        num_y_points: 0,
-        point_y_value: [0; 14],
-        point_y_scaling: [0; 14],
-        chroma_scaling_from_luma: false,
-        num_cb_points: 0,
-        point_cb_value: [0; 10],
-        point_cb_scaling: [0; 10],
-        num_cr_points: 0,
-        point_cr_value: [0; 10],
-        point_cr_scaling: [0; 10],
-        grain_scaling_minus_8: 0,
-        ar_coeff_lag: 0,
-        ar_coeffs_y_plus_128: [0; 24],
-        ar_coeffs_cb_plus_128: [0; 25],
-        ar_coeffs_cr_plus_128: [0; 25],
-        ar_coeff_shift_minus_6: 0,
-        grain_scale_shift: 0,
-        cb_mult: 0,
-        cb_luma_mult: 0,
-        cb_offset: 0,
-        cr_mult: 0,
-        cr_luma_mult: 0,
-        cr_offset: 0,
-        overlap_flag: false,
-        clip_to_restricted_range: false,
-    };
 }
 
 /// A frame header (`uncompressed_header()`, 5.9.2), with the

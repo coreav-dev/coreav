@@ -4,7 +4,7 @@
 
 use crate::bits::BitReader;
 use crate::error::{Error, Result};
-use crate::filter::{applies_every_process, postfilter};
+use crate::filter::{add_film_grain, postfilter};
 use crate::frame::{Context, FrameHeader, FrameType};
 use crate::limits::Limits;
 use crate::metadata::Metadata;
@@ -62,12 +62,10 @@ pub enum TileData {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameSamples {
     /// Reconstructed, deblocked, filtered by CDEF, upscaled and restored,
-    /// and final: the frame has no film grain, which would change them.
-    /// [`Parser::picture`] returns them.
+    /// and, when the frame is shown, with its film grain added: the
+    /// samples the output process gives out. [`Parser::picture`] returns
+    /// them.
     Final,
-    /// Reconstructed and filtered, but the frame's film grain, which this
-    /// decoder does not apply yet, changes them; they are not given out.
-    Unfiltered,
     /// Not reconstructed: the frame's tiles were not decoded ([`TileData`]
     /// says why).
     NotDecoded,
@@ -472,8 +470,11 @@ impl Parser {
         if let Some(pending) = frame_complete.then(|| self.pending.take()).flatten() {
             let header = pending.header;
             samples = Some(match pending.frame {
-                Ok(frame) if applies_every_process(&header) => {
-                    let samples = postfilter(sequence, &header, &frame.blocks, frame.samples)?;
+                Ok(frame) => {
+                    let mut samples = postfilter(sequence, &header, &frame.blocks, frame.samples)?;
+                    if header.show_frame {
+                        add_film_grain(sequence, &header, &mut samples)?;
+                    }
                     let c = &sequence.color;
                     self.picture = Some(Picture::new(
                         samples,
@@ -485,7 +486,6 @@ impl Parser {
                     ));
                     FrameSamples::Final
                 }
-                Ok(_) => FrameSamples::Unfiltered,
                 Err(_) => FrameSamples::NotDecoded,
             });
             shown = self.wrapup(&header, sequence);

@@ -69,6 +69,7 @@ KERNEL_TABLES = (
     + ["Subpel_Filters"]
     + ["Div_Table", "Cdef_Pri_Taps", "Cdef_Sec_Taps", "Cdef_Directions"]
     + ["Upscale_Filter"]
+    + ["Gaussian_Sequence"]
 )
 KERNEL_CONSTANTS = [
     "INTRA_FILTER_SCALE_BITS", "INTRA_EDGE_TAPS", "FILTER_BITS",
@@ -249,7 +250,7 @@ DOCS = {
     "kernels": [
         "//! The specification's constants and lookup tables that the inverse",
         "//! transforms, the intra predictors, block inter prediction, the in-loop",
-        "//! filters and superres upscaling read.",
+        "//! filters, superres upscaling and film grain synthesis read.",
     ],
 }
 

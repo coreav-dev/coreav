@@ -105,15 +105,6 @@ class FrameSummaries(unittest.TestCase):
                       'Packet: 9 bytes', '25 frame_type 10 = 2', '26 show_frame 1 = 1', summary, summary)
         self.assertEqual([f[1] for f in av1_headers.oracle_trace(text)[2]], [False, True, True, True])
 
-    def test_each_frame_has_the_processes_its_header_turns_on_that_are_not_applied(self):
-        summary = self.SUMMARY
-        text = oracle('25 frame_type 00 = 0', '30 use_superres 0 = 0', '40 lr_type[0] 00 = 0',
-                      '42 lr_type[2] 10 = 2', '60 apply_grain 1 = 1', summary,
-                      '25 frame_type 00 = 0', '30 use_superres 1 = 1', '60 apply_grain 0 = 0', summary,
-                      '25 frame_type 00 = 0', summary, summary)
-        self.assertEqual([f[2] for f in av1_headers.oracle_trace(text)[2]],
-                         [('film grain',), (), (), ()])
-
 
 class FrameTypes(unittest.TestCase):
     def test_the_oracle_frame_type_judges_each_disposition(self):
@@ -166,7 +157,7 @@ class TileGroups(unittest.TestCase):
 class Pictures(unittest.TestCase):
     dispositions = {0: 'decoded', 1: 'inter-frame', 2: 'decoded', 3: 'decoded'}
     outputs = [0, 1, 2, 3]
-    facts = [(True, True, ()), (False, True, ()), (True, True, ()), (True, True, ())]
+    facts = [(True, True), (False, True), (True, True), (True, True)]
 
     def compare(self, samples, required, md5s=('a', 'b', 'c', 'd'), facts=None, outputs=None):
         return av1_headers.picture_dispositions(
@@ -190,25 +181,12 @@ class Pictures(unittest.TestCase):
             equal, _, problems = self.compare(samples, False, md5s)
             self.assertEqual((equal, len(problems)), (2, 1), (samples, md5s))
 
-    def test_unfiltered_frames_are_listed_by_their_processes_unless_every_frame_is_required(self):
+    def test_samples_left_unfiltered_are_a_problem_even_in_a_frame_not_output(self):
         samples = {0: ('final', 'a'), 2: ('unfiltered', None), 3: ('final', 'd')}
-        facts = [(True, True, ()), (False, True, ()), (True, True, ('film grain',)), (True, True, ())]
-        self.assertEqual(self.compare(samples, False, facts=facts), (2, [(2, 'film grain')], []))
-        equal, listed, problems = self.compare(samples, True, facts=facts)
-        self.assertEqual((equal, listed, len(problems)), (2, [], 1))
-
-    def test_unfiltered_samples_of_a_frame_without_unapplied_processes_are_a_problem(self):
-        samples = {0: ('final', 'a'), 2: ('unfiltered', None), 3: ('final', 'd')}
-        for required in (False, True):
-            equal, listed, problems = self.compare(samples, required)
-            self.assertEqual((equal, listed, len(problems)), (2, [], 1))
-
-    def test_final_samples_of_a_frame_with_unapplied_processes_are_a_problem(self):
-        samples = {0: ('final', 'a'), 2: ('final', 'c'), 3: ('final', 'd')}
-        facts = [(True, True, ()), (False, True, ()), (True, True, ('film grain',)), (True, True, ())]
-        for required in (False, True):
-            equal, listed, problems = self.compare(samples, required, facts=facts)
-            self.assertEqual((equal, listed, len(problems)), (2, [], 1))
+        for facts in (self.facts, [(True, True), (False, True), (True, False), (True, True)]):
+            for required in (False, True):
+                equal, listed, problems = self.compare(samples, required, facts=facts)
+                self.assertEqual((equal, listed, len(problems)), (2, [], 1))
 
     def test_decoded_tiles_without_samples_are_a_problem(self):
         _, _, problems = self.compare({0: ('final', 'a'), 2: ('not-decoded', None), 3: ('final', 'd')}, False)
@@ -216,7 +194,7 @@ class Pictures(unittest.TestCase):
 
     def test_only_frames_the_oracle_makes_intra_are_compared(self):
         samples = {0: ('final', 'a'), 2: ('final', 'c'), 3: ('final', 'd')}
-        facts = [(True, True, ()), (False, True, ()), (False, True, ()), (None, None, None)]
+        facts = [(True, True), (False, True), (False, True), (None, None)]
         self.assertEqual(self.compare(samples, True, facts=facts), (1, [], []))
 
     def test_a_shown_intra_frame_the_decoder_does_not_give_out_is_a_problem(self):
@@ -227,7 +205,7 @@ class Pictures(unittest.TestCase):
 
     def test_an_intra_frame_the_oracle_does_not_show_is_listed_unless_every_frame_is_required(self):
         samples = {0: ('final', 'a'), 2: ('final', 'c'), 3: ('final', 'd')}
-        facts = [(True, True, ()), (False, True, ()), (True, False, ()), (True, True, ())]
+        facts = [(True, True), (False, True), (True, False), (True, True)]
         self.assertEqual(self.compare(samples, False, facts=facts, outputs=[0, 1, None, 3]),
                          (2, [(2, 'not output')], []))
         equal, listed, problems = self.compare(samples, True, facts=facts, outputs=[0, 1, None, 3])
