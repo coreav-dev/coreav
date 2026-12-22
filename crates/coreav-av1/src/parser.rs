@@ -732,10 +732,6 @@ fn finish(
     Ok((state, Arc::new(stored)))
 }
 
-/// The picture the output process (7.18) gives out of `samples`, a frame of
-/// the size and format `slot` holds: a copy with the film grain of `header`
-/// added when it applies, since the reference slots keep the samples
-/// without it.
 /// The most bytes a frame of `header` holds while it is decoded: its block
 /// state and CDFs, and its samples with the copies the in-loop filters make
 /// of them (7.15 to 7.17), or with the copy of a shown frame that film grain
@@ -756,6 +752,10 @@ fn frame_bytes(sequence: &SequenceHeader, header: &FrameHeader) -> u64 {
         .saturating_add(size_of::<Cdfs>() as u64)
 }
 
+/// The picture the output process (7.18) gives out of `samples`, a frame of
+/// the size and format `slot` holds: a copy with the film grain of `header`
+/// added when it applies, since the reference slots keep the samples
+/// without it.
 fn picture(
     samples: &Arc<Samples>,
     slot: &RefSlot,
