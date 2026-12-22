@@ -3,7 +3,7 @@
 //! delta and loop restoration syntax, with the CDF selection of 8.3.2.
 
 use crate::cdf::{Cdfs, DEFAULT_INTRA_FRAME_Y_MODE_CDF};
-use crate::error::{Error, Result};
+use crate::error::{Error, LimitKind, Result};
 use crate::frame::{FrameHeader, RestorationType, TxMode};
 use crate::sequence::SequenceHeader;
 use crate::symbol::Symbols;
@@ -19,6 +19,18 @@ use crate::tables::{
     SPLIT_TX_SIZE, SUBSAMPLED_SIZE, SUPERRES_NUM, TX_4X4, TX_HEIGHT, TX_WIDTH, UV_CFL_PRED, V_PRED,
     WIENER_TAPS_K, WIENER_TAPS_MAX, WIENER_TAPS_MID, WIENER_TAPS_MIN,
 };
+
+/// A vector of `len` copies of `value`, if `len` is known and the allocator
+/// gives the memory.
+fn filled<T: Clone>(len: Option<usize>, value: T) -> Result<Vec<T>> {
+    let len = len.ok_or(Error::Limit(LimitKind::Memory))?;
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(len)
+        .map_err(|_| Error::Limit(LimitKind::Memory))?;
+    values.resize(len, value);
+    Ok(values)
+}
 
 /// `SEG_LVL_ALT_Q`.
 const SEG_LVL_ALT_Q: usize = 0;
@@ -86,16 +98,17 @@ pub(crate) struct FrameBlocks {
 }
 
 impl FrameBlocks {
-    /// The arrays of a frame of `mi_rows` by `mi_cols` 4x4 blocks.
-    pub(crate) fn new(mi_rows: usize, mi_cols: usize) -> FrameBlocks {
+    /// The arrays of a frame of `mi_rows` by `mi_cols` 4x4 blocks, or
+    /// `Error::Limit(LimitKind::Memory)` when they cannot be allocated.
+    pub(crate) fn new(mi_rows: usize, mi_cols: usize) -> Result<FrameBlocks> {
         let cdef_cols = mi_cols.div_ceil(16);
-        FrameBlocks {
+        Ok(FrameBlocks {
             mi_rows,
             mi_cols,
-            mi: vec![ModeInfo::default(); mi_rows * mi_cols],
+            mi: filled(mi_rows.checked_mul(mi_cols), ModeInfo::default())?,
             cdef_cols,
-            cdef_idx: vec![-1; mi_rows.div_ceil(16) * cdef_cols],
-        }
+            cdef_idx: filled(mi_rows.div_ceil(16).checked_mul(cdef_cols), -1)?,
+        })
     }
 
     /// The mode info at a position inside the frame.

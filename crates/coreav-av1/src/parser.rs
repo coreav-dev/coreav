@@ -112,10 +112,11 @@ struct Pending {
     blocks: core::result::Result<FrameBlocks, TileData>,
 }
 
-/// Whether this decoder decodes the tiles of a frame with `header`: those
-/// of intra frames without screen content tools.
-fn decoded_tiles(header: &FrameHeader) -> core::result::Result<FrameBlocks, TileData> {
-    if !header.frame_type.is_intra() {
+/// Whether this decoder decodes the tiles of a frame with `header`, those
+/// of intra frames without screen content tools, with the arrays they
+/// need.
+fn decoded_tiles(header: &FrameHeader) -> Result<core::result::Result<FrameBlocks, TileData>> {
+    Ok(if !header.frame_type.is_intra() {
         Err(TileData::InterFrame)
     } else if header.allow_screen_content_tools {
         Err(TileData::ScreenContentTools)
@@ -123,8 +124,8 @@ fn decoded_tiles(header: &FrameHeader) -> core::result::Result<FrameBlocks, Tile
         Ok(FrameBlocks::new(
             header.size.mi_rows as usize,
             header.size.mi_cols as usize,
-        ))
-    }
+        )?)
+    })
 }
 
 /// The bytes of an uncompressed header kept to check its copies.
@@ -273,6 +274,11 @@ impl Parser {
                 } else {
                     r.byte_alignment()?;
                 }
+                let blocks = if frame.show_existing_frame {
+                    Err(TileData::InterFrame)
+                } else {
+                    decoded_tiles(&frame)?
+                };
                 self.refs = refs;
                 self.last_header = Some(frame);
                 if sequence.frame_id_numbers.is_some()
@@ -289,7 +295,7 @@ impl Parser {
                         next_tile: 0,
                         header_bits,
                         header_copy,
-                        blocks: decoded_tiles(&frame),
+                        blocks,
                     });
                     if header.obu_type == ObuType::Frame {
                         self.tile_group(&mut r, obu, &sequence, true)?

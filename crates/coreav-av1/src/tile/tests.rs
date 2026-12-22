@@ -15,6 +15,8 @@ use crate::sequence::SequenceHeader;
 use crate::symbol::tests::Encoder;
 use crate::symbol::{SymbolDecoder, Symbols};
 
+mod adversarial;
+
 struct Rng(u64);
 
 impl Rng {
@@ -317,8 +319,8 @@ fn random_config(rng: &mut Rng) -> Config {
 /// Returns the tiles and the decoder's results.
 fn round_trip(seq: &SequenceHeader, hdr: &FrameHeader, seed: u64) -> Vec<(Vec<u8>, Result<()>)> {
     let (mi_rows, mi_cols) = (hdr.size.mi_rows as usize, hdr.size.mi_cols as usize);
-    let mut written = FrameBlocks::new(mi_rows, mi_cols);
-    let mut read = FrameBlocks::new(mi_rows, mi_cols);
+    let mut written = FrameBlocks::new(mi_rows, mi_cols).unwrap();
+    let mut read = FrameBlocks::new(mi_rows, mi_cols).unwrap();
     let mut out = Vec::new();
     for tile_num in 0..hdr.tile_info.num_tiles() {
         let scripted = Recorder {
@@ -391,7 +393,8 @@ fn small_frame() -> (SequenceHeader, FrameHeader) {
 }
 
 fn decode(seq: &SequenceHeader, hdr: &FrameHeader, tile: &[u8]) -> Result<()> {
-    let mut blocks = FrameBlocks::new(hdr.size.mi_rows as usize, hdr.size.mi_cols as usize);
+    let mut blocks =
+        FrameBlocks::new(hdr.size.mi_rows as usize, hdr.size.mi_cols as usize).unwrap();
     let sd = SymbolDecoder::init_symbol(tile, hdr.disable_cdf_update);
     decode_tile(sd, seq, hdr, &mut blocks, 0)?.exit_symbol()
 }
@@ -429,7 +432,8 @@ fn a_tile_too_short_for_its_frame_stops_early() {
         ..Config::default()
     })
     .unwrap();
-    let mut blocks = FrameBlocks::new(hdr.size.mi_rows as usize, hdr.size.mi_cols as usize);
+    let mut blocks =
+        FrameBlocks::new(hdr.size.mi_rows as usize, hdr.size.mi_cols as usize).unwrap();
     let counter = Recorder {
         inner: SymbolDecoder::init_symbol(&[0x80], false),
         log: Vec::new(),
