@@ -471,6 +471,19 @@ Variants measured with the lab harness, weighted BD-rate against main per input,
 
 The shipped variant is the fifth row; a third round and two more rescored vectors add 0.1 to 0.3 points for more scoring. Searching 16x8, 8x16 and 8x8 partitions for every macroblock adds another 0.44 points at about 15% more encoding time.
 
+One reference run beside main, BD-rate against main per input and plane, percent:
+
+| Input | Y | U | V | Weighted |
+|---|---:|---:|---:|---:|
+| A | −0.53 | −0.16 | −1.56 | −0.47 |
+| B | −0.02 | +0.02 | +0.04 | −0.02 |
+| C | −2.53 | −1.66 | −2.23 | −2.41 |
+| D | −3.55 | −3.07 | −3.55 | −3.50 |
+| E | −5.11 | −3.76 | −3.98 | −4.91 |
+| Mean | −2.35 | −1.73 | −2.26 | −2.26 |
+
+Against x264 medium with PSNR tuning, the weighted mean is +39.36% (Y +43.93%), from +42.37% in the run for [reference B pictures](#reference-b-pictures). Instructions are 1.077 of main's, and wall time is 1.067 at one thread (0.98 to 1.14) and 1.061 at default threads (1.01 to 1.12). Streams decode to their reconstructions in the pinned FFmpeg and are identical at one and default threads.
+
 ### Level refinement speed
 
 Level refinement of the winning candidate was 6.1 to 19.8% of instructions inclusive (E-22 the most), counted on main with its parts split into separate functions. It now repeats less of the work that does not depend on the level a trial tries:
