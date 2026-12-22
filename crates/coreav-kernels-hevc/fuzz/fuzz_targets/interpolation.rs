@@ -1,6 +1,6 @@
 use coreav_kernels_hevc::{BitDepth, Component, InterPrediction, MotionVector, RectMut, RefPlane};
 
-pub fn compare(data: &[u8], vertical: bool) {
+pub fn compare(data: &[u8], fractional: Option<bool>) {
     if data.len() < 14 {
         return;
     }
@@ -43,17 +43,16 @@ pub fn compare(data: &[u8], vertical: bool) {
             i32::MAX as usize + 1
         },
         y: usize::from(data[12]),
-        motion: MotionVector {
-            x: if vertical {
-                mx
-            } else {
-                (mx & !(phases - 1)) + 1 + i16::from(data[13]) % (phases - 1)
+        motion: match fractional {
+            Some(true) => MotionVector {
+                x: mx,
+                y: (my & !(phases - 1)) + 1 + i16::from(data[13]) % (phases - 1),
             },
-            y: if vertical {
-                (my & !(phases - 1)) + 1 + i16::from(data[13]) % (phases - 1)
-            } else {
-                my & !(phases - 1)
+            Some(false) => MotionVector {
+                x: (mx & !(phases - 1)) + 1 + i16::from(data[13]) % (phases - 1),
+                y: my & !(phases - 1),
             },
+            None => MotionVector { x: mx, y: my },
         },
     };
     let reference = RefPlane::new(&source, source_stride, source_width, source_height).unwrap();
