@@ -1,6 +1,6 @@
 [package]
 name = "coreav-kernels-av1"
-description = "Pixel kernels of the AV1 decoder: inverse transforms and intra prediction"
+description = "Pixel kernels of the AV1 decoder: inverse transforms, intra and inter prediction"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

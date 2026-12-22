@@ -65,6 +65,7 @@ TABLES = GEOMETRY + MODES + PALETTE + COEFFS + SCANS + RESTORATION + RECONSTRUCT
 KERNEL_TABLES = (
     ["Cos128_Lookup", "Transform_Row_Shift", "Dr_Intra_Derivative", "Intra_Filter_Taps", "Intra_Edge_Kernel"]
     + [f"Sm_Weights_Tx_{n}x{n}" for n in (4, 8, 16, 32, 64)]
+    + ["Subpel_Filters"]
 )
 KERNEL_CONSTANTS = ["INTRA_FILTER_SCALE_BITS", "INTRA_EDGE_TAPS"]
 # Constants the specification gives in a table of two columns, Symbol and
@@ -111,6 +112,8 @@ CONSTANTS = [
     # Reconstruction: transform sizes, intra modes, angles and CFL signs.
     "TX_32X64", "TX_64X32", "SMOOTH_PRED", "SMOOTH_V_PRED", "SMOOTH_H_PRED", "PAETH_PRED",
     "ANGLE_STEP", "MAX_ANGLE_DELTA", "CFL_SIGN_NEG",
+    # Motion vector scaling.
+    "REF_SCALE_SHIFT", "SUBPEL_BITS", "SCALE_SUBPEL_BITS",
 ]
 
 
@@ -237,7 +240,7 @@ DOCS = {
     ],
     "kernels": [
         "//! The specification's constants and lookup tables that the inverse",
-        "//! transforms and intra predictors read.",
+        "//! transforms, the intra predictors and block inter prediction read.",
     ],
 }
 

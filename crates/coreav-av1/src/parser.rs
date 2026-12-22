@@ -68,9 +68,6 @@ pub enum FrameSamples {
     /// film grain, which this decoder does not apply yet, change them; they
     /// are not given out.
     Unfiltered,
-    /// Not reconstructed: the frame has palette or intra block copy blocks,
-    /// whose prediction this decoder does not do yet.
-    Unpredicted,
     /// Not reconstructed: the frame's tiles were not decoded ([`TileData`]
     /// says why).
     NotDecoded,
@@ -475,7 +472,6 @@ impl Parser {
         if let Some(pending) = frame_complete.then(|| self.pending.take()).flatten() {
             let header = pending.header;
             samples = Some(match pending.frame {
-                Ok(frame) if frame.blocks.unpredicted => FrameSamples::Unpredicted,
                 Ok(frame) if final_after_reconstruction(sequence, &header) => {
                     let c = &sequence.color;
                     self.picture = Some(Picture::new(

@@ -1,23 +1,28 @@
-//! Reconstruction of intra blocks: the frame's samples (`CurrFrame`), the
-//! prediction and reconstruct calls of `transform_block( )` (5.11.35) with
-//! the availability of each transform block's neighbours, the intra filter
-//! type (7.11.2.8) and dequantization (7.12.3), around the kernels of
-//! `coreav-kernels-av1`.
+//! Reconstruction of the blocks of intra frames: the frame's samples
+//! (`CurrFrame`), the prediction and reconstruct calls of `transform_block(
+//! )` (5.11.35) with the availability of each transform block's
+//! neighbours, the intra filter type (7.11.2.8), palette prediction
+//! (7.11.4), the prediction of intra block copy (5.11.33, 7.11.3) and
+//! dequantization (7.12.3), around the kernels of `coreav-kernels-av1`.
 
 use coreav_kernels_av1::{
-    BitDepth, Cfl, Intra, IntraMode, Pixel, Plane, PlaneMut, TxSize, TxType, inverse_transform_add,
-    predict_cfl, predict_intra,
+    BitDepth, Cfl, InterBlock, InterpFilter, Intra, IntraMode, Pixel, Plane, PlaneMut, TxSize,
+    TxType, block_inter_prediction, inverse_transform_add, predict_cfl, predict_intra,
+    predict_palette, write_prediction,
 };
 
 use crate::error::{Error, LimitKind, Result};
 use crate::frame::{FrameHeader, RestorationType};
+use crate::mv::Mv;
+use crate::palette::MAP_SIZE;
 use crate::sequence::SequenceHeader;
 use crate::symbol::Symbols;
 use crate::tables::{
     AC_QLOOKUP, ANGLE_STEP, D67_PRED, DC_PRED, DC_QLOOKUP, IDTX, INTRA_FRAME, MI_SIZE,
-    MODE_TO_ANGLE, PAETH_PRED, QM_OFFSET, QUANTIZER_MATRIX, SMOOTH_H_PRED, SMOOTH_PRED,
-    SMOOTH_V_PRED, TX_16X32, TX_16X64, TX_32X16, TX_32X32, TX_32X64, TX_64X16, TX_64X32, TX_64X64,
-    TX_HEIGHT, TX_HEIGHT_LOG2, TX_WIDTH, TX_WIDTH_LOG2, UV_CFL_PRED, V_PRED,
+    MODE_TO_ANGLE, NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE, PAETH_PRED, QM_OFFSET,
+    QUANTIZER_MATRIX, REF_SCALE_SHIFT, SCALE_SUBPEL_BITS, SMOOTH_H_PRED, SMOOTH_PRED,
+    SMOOTH_V_PRED, SUBPEL_BITS, TX_16X32, TX_16X64, TX_32X16, TX_32X32, TX_32X64, TX_64X16,
+    TX_64X32, TX_64X64, TX_HEIGHT, TX_HEIGHT_LOG2, TX_WIDTH, TX_WIDTH_LOG2, UV_CFL_PRED, V_PRED,
 };
 use crate::tile::{Block, Tile, at, at2};
 
@@ -25,7 +30,7 @@ use crate::tile::{Block, Tile, at, at2};
 /// wide and `rows` high: the decoded area (`MiCols * MI_SIZE` by `MiRows *
 /// MI_SIZE` luma samples) rounded up to 64 luma samples, which holds every
 /// transform block that starts inside it.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Planes<P> {
     data: [Vec<P>; 3],
     stride: [usize; 3],
@@ -78,7 +83,7 @@ impl<P: Pixel> Planes<P> {
 }
 
 /// `CurrFrame`: 8-bit samples, or 10- and 12-bit ones.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Samples {
     /// `BitDepth` 8.
     Eight(Planes<u8>),
@@ -369,6 +374,111 @@ impl<S: Symbols> Tile<'_, S> {
         ))
     }
 
+    /// `predict_palette( plane, startX, startY, x, y, txSz )` (7.11.4).
+    pub(crate) fn predict_palette(&mut self, b: &Block, p: Placed) -> Result<()> {
+        let (w, h) = (
+            usize::from(at(&TX_WIDTH, p.tx_sz)),
+            usize::from(at(&TX_HEIGHT, p.tx_sz)),
+        );
+        let bit_depth = self.bit_depth()?;
+        let (palette, map) = match p.plane {
+            0 => (b.palette[0].colors(), &self.color_map_y),
+            1 => (b.palette[1].colors(), &self.color_map_uv),
+            _ => (
+                b.palette_colors_v
+                    .get(..usize::from(b.palette[1].size))
+                    .unwrap_or_default(),
+                &self.color_map_uv,
+            ),
+        };
+        #[cfg(test)]
+        crate::tile::tests::coverage::palette();
+        let start = (p.y * 4) * MAP_SIZE + p.x * 4;
+        let map = map.as_flattened().get(start..).unwrap_or_default();
+        let (x, y) = (p.start_x, p.start_y);
+        let done = match &mut *self.samples {
+            Samples::Eight(planes) => planes.plane_mut(p.plane).and_then(|mut plane| {
+                predict_palette(&mut plane, x, y, w, h, palette, map, MAP_SIZE, bit_depth)
+            }),
+            Samples::High(planes) => planes.plane_mut(p.plane).and_then(|mut plane| {
+                predict_palette(&mut plane, x, y, w, h, palette, map, MAP_SIZE, bit_depth)
+            }),
+        };
+        done.ok_or(Error::Invalid(
+            "a palette prediction writes outside the frame or reads past its palette",
+        ))
+    }
+
+    /// `compute_prediction( )` (5.11.33) in an intra frame, where the only
+    /// inter blocks are those with `use_intrabc`. Every block of an intra
+    /// frame has `RefFrame[ 0 ]` equal to `INTRA_FRAME`, so `someUseIntra`
+    /// is 1: each plane of the block is predicted whole, with the block's
+    /// own motion vector.
+    pub(crate) fn compute_prediction(&mut self, b: &Block) -> Result<()> {
+        if !b.is_inter {
+            return Ok(());
+        }
+        #[cfg(test)]
+        crate::tile::tests::coverage::intrabc();
+        for plane in 0..if b.has_chroma { 3 } else { 1 } {
+            let plane_sz = self.residual_size(b.mi_size, plane);
+            let w = usize::from(at(&NUM_4X4_BLOCKS_WIDE, plane_sz)) * 4;
+            let h = usize::from(at(&NUM_4X4_BLOCKS_HIGH, plane_sz)) * 4;
+            let (sub_x, sub_y) = self.subsampling(plane);
+            let x = (b.mi_col >> sub_x) * MI_SIZE;
+            let y = (b.mi_row >> sub_y) * MI_SIZE;
+            self.predict_intrabc(plane, x, y, w, h, b.mv[0])?;
+        }
+        Ok(())
+    }
+
+    /// `predict_inter( plane, x, y, w, h, candRow, candCol )` (7.11.3.1) for
+    /// a block with `use_intrabc`, whose motion vector is `mv`: one
+    /// reference (`refIdx` -1, the frame being decoded), no warp, OBMC or
+    /// mask, and `BILINEAR` filters. The prediction is written where it
+    /// falls inside `CurrFrame`'s planes: no process reads samples past the
+    /// decoded area, which they hold.
+    fn predict_intrabc(
+        &mut self,
+        plane: usize,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        mv: Mv,
+    ) -> Result<()> {
+        let size = &self.hdr.size;
+        let (sub_x, sub_y) = self.subsampling(plane);
+        let (start_x, start_y, x_step, y_step) = motion_vector_scaling(
+            (i64::from(size.frame_width), i64::from(size.frame_height)),
+            (i64::from(size.upscaled_width), i64::from(size.frame_height)),
+            (sub_x, sub_y),
+            (x, y),
+            mv,
+        );
+        let ref_width = self.mi_cols * MI_SIZE;
+        let ref_height = self.mi_rows * MI_SIZE;
+        let block = InterBlock {
+            x: start_x,
+            y: start_y,
+            x_step,
+            y_step,
+            w,
+            h,
+            last_x: ((ref_width + sub_x) >> sub_x).saturating_sub(1),
+            last_y: ((ref_height + sub_y) >> sub_y).saturating_sub(1),
+            filter: [InterpFilter::Bilinear; 2],
+        };
+        let bit_depth = self.bit_depth()?;
+        let done = match &mut *self.samples {
+            Samples::Eight(planes) => inter(planes, plane, x, y, &block, bit_depth),
+            Samples::High(planes) => inter(planes, plane, x, y, &block, bit_depth),
+        };
+        done.ok_or(Error::Invalid(
+            "an intra block copy reads or writes samples outside the frame",
+        ))
+    }
+
     fn bit_depth(&self) -> Result<BitDepth> {
         BitDepth::from_bits(self.seq.color.bit_depth)
             .ok_or(Error::Invalid("a bit depth other than 8, 10 and 12"))
@@ -433,6 +543,8 @@ impl<S: Symbols> Tile<'_, S> {
                 }
             }
         }
+        #[cfg(test)]
+        crate::tile::tests::coverage::transform(b.is_inter, plane_tx_type);
         let tx_size = TxSize::from_value(tx_sz);
         let tx_type = TxType::from_value(plane_tx_type);
         let (Some(tx_size), Some(tx_type)) = (tx_size, tx_type) else {
@@ -456,6 +568,60 @@ impl<S: Symbols> Tile<'_, S> {
             "a transform block is outside the frame or of a type its size does not have",
         ))
     }
+}
+
+/// The motion vector scaling process (7.11.3.3) of a frame of `(FrameWidth,
+/// FrameHeight)` samples from a reference of `(RefUpscaledWidth[ refIdx ],
+/// RefFrameHeight[ refIdx ])`, for the plane with subsampling `(subX, subY)`,
+/// at `(x, y)`, with the motion vector `mv`: `(startX, startY, stepX,
+/// stepY)`.
+fn motion_vector_scaling(
+    (frame_width, frame_height): (i64, i64),
+    (ref_width, ref_height): (i64, i64),
+    (sub_x, sub_y): (usize, usize),
+    (x, y): (usize, usize),
+    mv: Mv,
+) -> (i64, i64, i64, i64) {
+    let x_scale = ((ref_width << REF_SCALE_SHIFT) + frame_width / 2) / frame_width.max(1);
+    let y_scale = ((ref_height << REF_SCALE_SHIFT) + frame_height / 2) / frame_height.max(1);
+    let half_sample = 1i64 << (SUBPEL_BITS - 1);
+    let orig_x = ((x as i64) << SUBPEL_BITS) + ((2 * i64::from(mv[1])) >> sub_x) + half_sample;
+    let orig_y = ((y as i64) << SUBPEL_BITS) + ((2 * i64::from(mv[0])) >> sub_y) + half_sample;
+    let base_x = orig_x * x_scale - (half_sample << REF_SCALE_SHIFT);
+    let base_y = orig_y * y_scale - (half_sample << REF_SCALE_SHIFT);
+    let off = (1i64 << (SCALE_SUBPEL_BITS - SUBPEL_BITS)) / 2;
+    let shift = (REF_SCALE_SHIFT + SUBPEL_BITS - SCALE_SUBPEL_BITS) as u32;
+    let step_shift = (REF_SCALE_SHIFT - SCALE_SUBPEL_BITS) as u32;
+    (
+        round2_signed(base_x, shift) + off,
+        round2_signed(base_y, shift) + off,
+        round2_signed(x_scale, step_shift),
+        round2_signed(y_scale, step_shift),
+    )
+}
+
+/// `Round2Signed( x, n )` (4.7), `n` above 0.
+fn round2_signed(x: i64, n: u32) -> i64 {
+    let round2 = |x: i64| (x + (1 << (n - 1))) >> n;
+    if x >= 0 { round2(x) } else { -round2(-x) }
+}
+
+/// Predicts the block `block` describes from `plane` of `planes` into the
+/// same plane at `(x, y)`, up to the plane's edges.
+fn inter<P: Pixel>(
+    planes: &mut Planes<P>,
+    plane: usize,
+    x: usize,
+    y: usize,
+    block: &InterBlock,
+    bit_depth: BitDepth,
+) -> Option<()> {
+    let w = block.w.min(planes.stride.get(plane)?.checked_sub(x)?);
+    let h = block.h.min(planes.rows.get(plane)?.checked_sub(y)?);
+    let mut samples = planes.plane_mut(plane)?;
+    let mut pred = vec![0; block.w * block.h];
+    block_inter_prediction(&samples.as_plane(), block, bit_depth, &mut pred)?;
+    write_prediction(&mut samples, x, y, w, h, &pred, block.w, bit_depth)
 }
 
 /// Predicts one transform block of `plane` in `planes`.

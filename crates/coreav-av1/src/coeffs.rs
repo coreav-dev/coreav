@@ -160,9 +160,8 @@ impl<S: Symbols> Tile<'_, S> {
     }
 
     /// `transform_block( plane, baseX, baseY, txSz, x, y )` (5.11.35): the
-    /// intra prediction of a block without a palette, the coefficients and
-    /// the reconstruction. A palette or intra block copy block, whose
-    /// prediction this decoder does not do yet, marks the frame unpredicted.
+    /// palette or intra prediction of an intra block, the coefficients and
+    /// the reconstruction.
     #[allow(clippy::too_many_arguments)]
     fn transform_block(
         &mut self,
@@ -190,11 +189,9 @@ impl<S: Symbols> Tile<'_, S> {
             x,
             y,
         };
-        if b.is_inter {
-            self.blocks.unpredicted = true;
-        } else {
+        if !b.is_inter {
             if at(&b.palette, usize::from(plane > 0)).size > 0 {
-                self.blocks.unpredicted = true;
+                self.predict_palette(b, p)?;
             } else {
                 self.predict_intra(b, p)?;
             }

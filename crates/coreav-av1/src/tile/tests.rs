@@ -20,6 +20,56 @@ mod adversarial;
 mod random_streams;
 mod screen_content;
 
+/// What the reconstruction of the frames a test decodes used, counted on
+/// the test's thread: the transform types of transform blocks with
+/// coefficients, by whether their block is an inter (intra block copy)
+/// block, and the palette predictions and intra block copy blocks.
+pub(crate) mod coverage {
+    use std::cell::RefCell;
+
+    #[derive(Clone, Debug, Default)]
+    pub(crate) struct Coverage {
+        pub(crate) intra_tx_types: [u32; 16],
+        pub(crate) inter_tx_types: [u32; 16],
+        pub(crate) palettes: u32,
+        pub(crate) intrabc_blocks: u32,
+    }
+
+    thread_local! {
+        static SEEN: RefCell<Coverage> = RefCell::default();
+    }
+
+    fn update(f: impl FnOnce(&mut Coverage)) {
+        SEEN.with(|seen| f(&mut seen.borrow_mut()));
+    }
+
+    pub(crate) fn transform(is_inter: bool, tx_type: usize) {
+        update(|c| {
+            let types = if is_inter {
+                &mut c.inter_tx_types
+            } else {
+                &mut c.intra_tx_types
+            };
+            if let Some(n) = types.get_mut(tx_type) {
+                *n += 1;
+            }
+        });
+    }
+
+    pub(crate) fn palette() {
+        update(|c| c.palettes += 1);
+    }
+
+    pub(crate) fn intrabc() {
+        update(|c| c.intrabc_blocks += 1);
+    }
+
+    /// The counts since the last call, which it clears.
+    pub(crate) fn take() -> Coverage {
+        SEEN.with(|seen| seen.take())
+    }
+}
+
 struct Rng(u64);
 
 impl Rng {

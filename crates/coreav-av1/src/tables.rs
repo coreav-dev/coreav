@@ -202,6 +202,12 @@ pub(crate) const ANGLE_STEP: usize = 3;
 pub(crate) const MAX_ANGLE_DELTA: usize = 3;
 /// `CFL_SIGN_NEG`.
 pub(crate) const CFL_SIGN_NEG: usize = 1;
+/// `REF_SCALE_SHIFT`.
+pub(crate) const REF_SCALE_SHIFT: usize = 14;
+/// `SUBPEL_BITS`.
+pub(crate) const SUBPEL_BITS: usize = 4;
+/// `SCALE_SUBPEL_BITS`.
+pub(crate) const SCALE_SUBPEL_BITS: usize = 10;
 
 /// `Mi_Width_Log2`.
 #[rustfmt::skip]

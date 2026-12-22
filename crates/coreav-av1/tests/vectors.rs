@@ -126,7 +126,9 @@ fn read(units: &[&[u8]]) -> Result<Read, String> {
 }
 
 /// The MD5 of a picture's planes, row by row, two bytes per sample above
-/// 8 bits, least significant first.
+/// 8 bits, least significant first. The published lists hash a monochrome
+/// frame as 4:2:0 whose two chroma planes hold the middle value, `1 <<
+/// (BitDepth - 1)`.
 fn md5_hex(picture: &Picture) -> String {
     let mut md5 = Md5::new();
     for plane in 0..picture.planes() {
@@ -134,6 +136,18 @@ fn md5_hex(picture: &Picture) -> String {
             match picture.row(plane, y).unwrap() {
                 Row::Eight(row) => md5.update(row),
                 Row::High(row) => row.iter().for_each(|s| md5.update(s.to_le_bytes())),
+            }
+        }
+    }
+    if picture.planes() == 1 {
+        let (width, height) = picture.size(0).unwrap();
+        let samples = 2 * width.div_ceil(2) * height.div_ceil(2);
+        let middle = 1u16 << (picture.bit_depth() - 1);
+        for _ in 0..samples {
+            if picture.bit_depth() == 8 {
+                md5.update([middle as u8]);
+            } else {
+                md5.update(middle.to_le_bytes());
             }
         }
     }
