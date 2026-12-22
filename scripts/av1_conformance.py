@@ -180,18 +180,21 @@ def plan(args):
     streams = []
     for group in GROUPS + ERROR_GROUPS:
         commands = [m for name, m in members.items() if name.startswith(f'{group}/ref_cmd/')]
-        md5s = {} if group in ERROR_GROUPS else read_all(
-            [m for name, m in members.items() if name.startswith(f'{group}/md5_ref/')])
-        md5s = {m.name[len(ROOT) + len(f'{group}/md5_ref/'):]: data for m, data in md5s.items()}
+        md5s = {kind: {} if group in ERROR_GROUPS else {
+            m.name[len(ROOT) + len(f'{group}/{kind}/'):]: data
+            for m, data in read_all([m for name, m in members.items()
+                                     if name.startswith(f'{group}/{kind}/')]).items()}
+            for kind in ('md5_ref', 'md5_no_film_grain')}
         by_stream = {}
         for member, script in read_all(commands).items():
             stream, options = configuration(script)
             relative = member.name[len(ROOT) + len(f'{group}/ref_cmd/'):]
             if group not in ERROR_GROUPS:
-                listed = md5s[relative[:-len('.sh')] + '.md5'].decode().split()
-                if len(listed) != 2 or listed[1] != 'out.yuv' or not re.fullmatch(r'[0-9a-f]{32}', listed[0]):
-                    raise SystemExit(f'{group}/{relative}: an unexpected MD5 file')
-                options['md5'] = listed[0]
+                for kind, key in (('md5_ref', 'md5'), ('md5_no_film_grain', 'md5_no_film_grain')):
+                    listed = md5s[kind][relative[:-len('.sh')] + '.md5'].decode().split()
+                    if len(listed) != 2 or listed[1] != 'out.yuv' or not re.fullmatch(r'[0-9a-f]{32}', listed[0]):
+                        raise SystemExit(f'{group}/{kind}/{relative}: an unexpected MD5 file')
+                    options[key] = listed[0]
             options['command'] = relative
             by_stream.setdefault(stream, []).append(options)
         for stream, configurations in sorted(by_stream.items()):
@@ -246,22 +249,27 @@ def pixel_format(bit_depth, ssx, ssy, mono, matrix):
     return f'yuv{layout}p{suffix}'
 
 
-SHOWINFO = re.compile(r'\] n:\s*(\d+) .* fmt:(\S+) .* s:(\d+)x(\d+) ')
-
-
 def oracle_frames(ffmpeg, stream, options):
-    command = [str(ffmpeg), '-hide_banner', '-nostdin', '-loglevel', 'info',
-               '-oppoint', str(options['operating_point']), '-alllayers', str(int(options['all_layers'])),
-               '-f', 'av1' if options['annexb'] else 'obu', '-i', str(stream), '-map', '0:v:0',
-               '-fps_mode', 'passthrough', '-noautoscale', '-vf', 'showinfo', '-f', 'framemd5', '-']
-    result = subprocess.run(command, capture_output=True, timeout=TIMEOUT)
-    md5s = [line.rsplit(',', 1)[-1].strip() for line in result.stdout.decode().splitlines()
-            if line.strip() and not line.startswith('#')]
-    infos = [(int(m.group(3)), int(m.group(4)), m.group(2))
-             for m in map(SHOWINFO.search, result.stderr.decode(errors='replace').splitlines()) if m]
-    if result.returncode != 0 or len(infos) != len(md5s):
-        return None, result.stderr.decode(errors='replace')[-2000:]
-    return [(w, h, f, md5) for (w, h, f), md5 in zip(infos, md5s)], None
+    """The oracle's output frames: \`(width, height, pixel format, MD5)\`,
+    or None and the end of its error output."""
+    decoder = ['-oppoint', str(options['operating_point']), '-alllayers', str(int(options['all_layers'])),
+               '-f', 'av1' if options['annexb'] else 'obu']
+    md5s = subprocess.run([str(ffmpeg), '-hide_banner', '-nostdin', '-loglevel', 'error', *decoder,
+                           '-i', str(stream), '-map', '0:v:0', '-fps_mode', 'passthrough', '-noautoscale',
+                           '-f', 'framemd5', '-'], capture_output=True, timeout=TIMEOUT)
+    if md5s.returncode != 0:
+        return None, md5s.stderr.decode(errors='replace')[-600:]
+    probe = subprocess.run([str(ffmpeg.with_name('ffprobe')), '-v', 'error', *decoder, '-select_streams', 'v:0',
+                            '-show_entries', 'frame=width,height,pix_fmt', '-of', 'json', str(stream)],
+                           capture_output=True, timeout=TIMEOUT)
+    if probe.returncode != 0:
+        return None, probe.stderr.decode(errors='replace')[-600:]
+    sizes = [(f['width'], f['height'], f['pix_fmt']) for f in json.loads(probe.stdout).get('frames', [])]
+    hashes = [line.rsplit(',', 1)[-1].strip() for line in md5s.stdout.decode().splitlines()
+              if line.strip() and not line.startswith('#')]
+    if len(sizes) != len(hashes):
+        return None, f'ffprobe lists {len(sizes)} frames, framemd5 {len(hashes)}'
+    return [(w, h, f, md5) for (w, h, f), md5 in zip(sizes, hashes)], None
 
 
 def run_native(native, stream, options):
@@ -271,6 +279,8 @@ def run_native(native, stream, options):
     if options['all_layers']:
         command.append('--all-layers')
     command += ['--operating-point', str(options['operating_point'])]
+    if not options.get('film_grain', True):
+        command.append('--no-film-grain')
     started = time.monotonic()
     result = subprocess.run(command, capture_output=True, timeout=TIMEOUT)
     return result, time.monotonic() - started
@@ -287,6 +297,8 @@ def run(args):
     results = []
     for s in data['streams']:
         if assignment[(s['group'], s['stream'])] != args.shard:
+            continue
+        if args.select and not re.search(args.select, f'{s["group"]}/{s["stream"]}'):
             continue
         member = Member(*s['member'])
         path = work / s['stream']
@@ -337,13 +349,26 @@ def judge(s, path, native, ffmpeg):
             else:
                 problems += compare_frames(frames, theirs)
             decoded[variant] = {'output': output, 'problems': problems, 'seconds': seconds,
-                                'frames': len(frames)}
+                                'frames': len(frames), 'native_frames': frames[:40],
+                                'oracle_frames': (theirs or [])[:40]}
         d = decoded[variant]
         problems = list(d['problems'])
+        detail = {}
         if d['output'] != options['md5']:
             problems.append(f'output MD5 {d["output"]}, reference {options["md5"]}')
+            if 'without_grain' not in d:
+                plain, _ = run_native(native, path, {**options, 'operating_point': op, 'film_grain': False})
+                d['without_grain'] = native_frames(plain.stdout.decode())[2]
+            detail = {'native_frames': d['native_frames'], 'oracle_frames': d['oracle_frames'],
+                      'without_grain_matches': d['without_grain'] == options['md5_no_film_grain']}
+        elif d['problems']:
+            detail = {'native_frames': d['native_frames'], 'oracle_frames': d['oracle_frames']}
+        if d.setdefault('described', False):
+            detail.pop('native_frames', None)
+            detail.pop('oracle_frames', None)
+        d['described'] = d['described'] or bool(detail)
         results.append({**key, 'command': options['command'], 'operating_point': op, 'seconds': d['seconds'],
-                        'frames': d['frames'], 'problems': problems})
+                        'frames': d['frames'], 'problems': problems, **detail})
     return results
 
 
@@ -395,6 +420,7 @@ def main():
     r.add_argument('--oracle-bin', required=True)
     r.add_argument('--work', required=True)
     r.add_argument('--out', required=True)
+    r.add_argument('--select', help='only the streams whose GROUP/STREAM matches this regular expression')
     o = sub.add_parser('report')
     o.add_argument('--divergences')
     o.add_argument('results', nargs='+')

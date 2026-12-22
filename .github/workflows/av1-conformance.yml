@@ -21,10 +21,10 @@ name: av1-conformance
 on:
   push:
     branches: [main]
-    paths: ["crates/coreav-av1/**", "crates/coreav-kernels-av1/**", "crates/coreav-backend-av1/**", "crates/coreav-decode/**", "crates/coreav-frame/**", "scripts/av1_headers.py", "scripts/oracle_audio.py", "scripts/oracle-audio-args.txt", "scripts/tests/test_av1_headers.py", "scripts/oracle-ffmpeg.env", "scripts/install-ci-oracle-ffmpeg.sh", ".github/actions/oracle-cache/action.yml", "scripts/oracle_pin.py", "scripts/oracle_from_r2.py", "Cargo.toml", "Cargo.lock", ".github/workflows/av1-conformance.yml"]
+    paths: ["crates/coreav-av1/**", "crates/coreav-kernels-av1/**", "crates/coreav-backend-av1/**", "crates/coreav-decode/**", "crates/coreav-frame/**", "scripts/av1_headers.py", "scripts/av1_conformance.py", "scripts/tests/test_av1_conformance.py", "scripts/oracle_audio.py", "scripts/oracle-audio-args.txt", "scripts/tests/test_av1_headers.py", "scripts/oracle-ffmpeg.env", "scripts/install-ci-oracle-ffmpeg.sh", ".github/actions/oracle-cache/action.yml", "scripts/oracle_pin.py", "scripts/oracle_from_r2.py", "Cargo.toml", "Cargo.lock", ".github/workflows/av1-conformance.yml"]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-    paths: ["crates/coreav-av1/**", "crates/coreav-kernels-av1/**", "crates/coreav-backend-av1/**", "crates/coreav-decode/**", "crates/coreav-frame/**", "scripts/av1_headers.py", "scripts/oracle_audio.py", "scripts/oracle-audio-args.txt", "scripts/tests/test_av1_headers.py", "scripts/oracle-ffmpeg.env", "scripts/install-ci-oracle-ffmpeg.sh", ".github/actions/oracle-cache/action.yml", "scripts/oracle_pin.py", "scripts/oracle_from_r2.py", "Cargo.toml", "Cargo.lock", ".github/workflows/av1-conformance.yml"]
+    paths: ["crates/coreav-av1/**", "crates/coreav-kernels-av1/**", "crates/coreav-backend-av1/**", "crates/coreav-decode/**", "crates/coreav-frame/**", "scripts/av1_headers.py", "scripts/av1_conformance.py", "scripts/tests/test_av1_conformance.py", "scripts/oracle_audio.py", "scripts/oracle-audio-args.txt", "scripts/tests/test_av1_headers.py", "scripts/oracle-ffmpeg.env", "scripts/install-ci-oracle-ffmpeg.sh", ".github/actions/oracle-cache/action.yml", "scripts/oracle_pin.py", "scripts/oracle_from_r2.py", "Cargo.toml", "Cargo.lock", ".github/workflows/av1-conformance.yml"]
   schedule:
     - cron: '23 17 * * *'
   workflow_dispatch:
@@ -81,8 +81,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
         with:
           toolchain: stable
-      - name: Check the record normalization
-        run: python3 -I -m unittest discover -s scripts/tests -p 'test_av1_headers.py'
+      - name: Check the record normalization and the conformance stream runner
+        run: |
+          python3 -I -m unittest discover -s scripts/tests -p 'test_av1_headers.py'
+          python3 -I -m unittest discover -s scripts/tests -p 'test_av1_conformance.py'
       - name: The default CDFs and the other tables are the specification's
         run: |
           set -euo pipefail

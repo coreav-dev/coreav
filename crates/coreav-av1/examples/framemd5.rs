@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! cargo run --release -p coreav-av1 --example framemd5 -- [--annexb]
-//!     [--operating-point N] [--all-layers] STREAM
+//!     [--operating-point N] [--all-layers] [--no-film-grain] STREAM
 //! ```
 //!
 //! The stream is IVF, a length-delimited bitstream (Annex B) with
@@ -12,7 +12,7 @@
 //! point (`choose_operating_point( )`, default 0). Of each temporal unit the
 //! decoder outputs its last shown frame, which is the highest spatial layer
 //! of the operating point (7.18.1), or with `--all-layers` every shown
-//! frame.
+//! frame. `--no-film-grain` outputs frames without their film grain.
 //!
 //! Lines: `operating-points N` for each sequence header that starts a coded
 //! video sequence with `operating_points_cnt_minus_1 + 1` other than the
@@ -35,6 +35,7 @@ struct Options {
     annexb: bool,
     operating_point: usize,
     all_layers: bool,
+    film_grain: bool,
 }
 
 struct Output<'w, W: Write> {
@@ -172,6 +173,7 @@ fn decode<W: Write>(
     };
     let mut parser = Parser::new(limits);
     parser.set_operating_point(options.operating_point);
+    parser.set_film_grain(options.film_grain);
     if options.annexb {
         for unit in LengthDelimited::temporal_units(data) {
             let unit = match unit {
@@ -213,6 +215,7 @@ fn main() -> ExitCode {
         annexb: false,
         operating_point: 0,
         all_layers: false,
+        film_grain: true,
     };
     let mut path = None;
     let mut args = std::env::args_os().skip(1);
@@ -220,6 +223,7 @@ fn main() -> ExitCode {
         match arg.to_str() {
             Some("--annexb") => options.annexb = true,
             Some("--all-layers") => options.all_layers = true,
+            Some("--no-film-grain") => options.film_grain = false,
             Some("--operating-point") => match args.next().and_then(|n| n.to_str()?.parse().ok()) {
                 Some(op) => options.operating_point = op,
                 None => path = None,
@@ -228,7 +232,9 @@ fn main() -> ExitCode {
         }
     }
     let Some(path) = path else {
-        eprintln!("usage: framemd5 [--annexb] [--operating-point N] [--all-layers] STREAM");
+        eprintln!(
+            "usage: framemd5 [--annexb] [--operating-point N] [--all-layers] [--no-film-grain] STREAM"
+        );
         return ExitCode::from(2);
     };
     let data = match std::fs::read(&path) {
