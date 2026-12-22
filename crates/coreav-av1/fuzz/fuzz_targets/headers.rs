@@ -34,7 +34,7 @@ fuzz_target!(|data: &[u8]| {
                 break;
             };
             assert!(used > 0 && used <= unit.len());
-            if let Obu::FrameHeader { shown } | Obu::TileGroup { shown, .. } = obu {
+            if let Obu::FrameHeader { shown, .. } | Obu::TileGroup { shown, .. } = obu {
                 if let Some(f) = shown {
                     assert!(f.width <= 512 && f.height <= 512);
                 }

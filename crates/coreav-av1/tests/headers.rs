@@ -86,7 +86,13 @@ fn a_still_picture_header_gives_its_size() {
     let obus = read_all(&mut parser, &stream).unwrap();
     assert_eq!(
         obus,
-        [Obu::SequenceHeader, Obu::FrameHeader { shown: None }]
+        [
+            Obu::SequenceHeader,
+            Obu::FrameHeader {
+                shown: None,
+                samples: None,
+            }
+        ]
     );
     let header = parser.frame_header().unwrap();
     assert_eq!(

@@ -2,19 +2,23 @@
 //! frame header copies, tile group headers and the reference state they
 //! update (sections 5.3, 5.9.1, 5.10, 5.11.1, 5.12, 7.4, 7.5, 7.20, 7.21).
 
+use std::sync::Arc;
+
 use crate::bits::BitReader;
+use crate::cdf::Cdfs;
 use crate::error::{Error, Result};
 use crate::filter::{add_film_grain, postfilter};
-use crate::frame::{Context, FrameHeader, FrameType};
+use crate::frame::{Context, FrameHeader, FrameType, PRIMARY_REF_NONE};
 use crate::limits::Limits;
 use crate::metadata::Metadata;
+use crate::mfmv::{motion_field_estimation, stored_mvs};
 use crate::obu::{ObuHeader, ObuType};
 use crate::picture::Picture;
 use crate::recon::Samples;
-use crate::refs::{RefSlot, RefSlots};
+use crate::refs::{FrameReferences, NUM_REF_FRAMES, RefSlot, RefSlots, Reference, Stored};
 use crate::sequence::SequenceHeader;
 use crate::symbol::SymbolDecoder;
-use crate::tile::{FrameBlocks, decode_tile};
+use crate::tile::{FrameBlocks, TileFrame, decode_tile};
 use crate::trace::Element;
 
 /// A frame the stream shows: a frame with `show_frame` equal to 1 once its
@@ -47,18 +51,7 @@ pub struct Shown {
     pub spatial_id: u8,
 }
 
-/// What the decoder did with the tile data of a tile group.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TileData {
-    /// Every tile of the group was decoded, and the exit process of each
-    /// found the padding the specification requires.
-    Decoded,
-    /// Not decoded: the frame is an inter frame, which this decoder does not
-    /// decode yet.
-    InterFrame,
-}
-
-/// What became of the samples of a frame whose last tile group was read.
+/// What became of the samples of a frame the stream shows or completes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameSamples {
     /// Reconstructed, deblocked, filtered by CDEF, upscaled and restored,
@@ -66,9 +59,10 @@ pub enum FrameSamples {
     /// samples the output process gives out. [`Parser::picture`] returns
     /// them.
     Final,
-    /// Not reconstructed: the frame's tiles were not decoded ([`TileData`]
-    /// says why).
-    NotDecoded,
+    /// Not reconstructed as the decoding process reconstructs it: a block
+    /// uses an inter prediction tool this decoder does not apply yet, or
+    /// predicts from a reference frame whose samples are not final.
+    Unpredicted,
 }
 
 /// What one OBU was, and what it completed.
@@ -83,6 +77,8 @@ pub enum Obu {
     FrameHeader {
         /// The frame it shows.
         shown: Option<Shown>,
+        /// What became of the samples of the frame it shows.
+        samples: Option<FrameSamples>,
     },
     /// A copy of the current frame header.
     RedundantFrameHeader,
@@ -96,8 +92,6 @@ pub enum Obu {
         frame_complete: bool,
         /// The frame it shows, when it completes a frame with `show_frame`.
         shown: Option<Shown>,
-        /// What was done with its tiles.
-        tile_data: TileData,
         /// What became of the frame's samples, when the group completes
         /// the frame.
         samples: Option<FrameSamples>,
@@ -123,31 +117,93 @@ struct Pending {
     next_tile: u32,
     header_bits: usize,
     header_copy: [u8; HEADER_COPY_BYTES],
-    /// The arrays its tiles write and read and its samples, or why its
-    /// tiles are not decoded.
-    frame: core::result::Result<Frame, TileData>,
+    frame: Frame,
 }
 
 /// What the tiles of a frame being decoded write and read.
 struct Frame {
     blocks: FrameBlocks,
     samples: Samples,
+    /// The frame's CDF arrays, which each tile starts from.
+    cdfs: Box<Cdfs>,
+    /// The CDF arrays of tile `context_update_tile_id` after its exit
+    /// process (8.2.4), with `disable_frame_end_update_cdf` 0.
+    saved_cdfs: Option<Box<Cdfs>>,
+    refs: FrameReferences,
 }
 
-/// Whether this decoder decodes the tiles of a frame with `header`, those
-/// of intra frames, with the arrays and samples they need.
-fn decoded_tiles(
-    header: &FrameHeader,
-    sequence: &SequenceHeader,
-) -> Result<core::result::Result<Frame, TileData>> {
-    Ok(if !header.frame_type.is_intra() {
-        Err(TileData::InterFrame)
-    } else {
+impl Frame {
+    /// The arrays and samples of a frame with `header`, its CDF arrays
+    /// (`init_non_coeff_cdfs` and `init_coeff_cdfs`, or `load_cdfs`), and
+    /// what it reads from the frames in `slots` and `stored`: its
+    /// references, the motion field estimated from them (7.9) and
+    /// `PrevSegmentIds` (`load_previous_segment_ids`).
+    fn new(
+        header: &FrameHeader,
+        sequence: &SequenceHeader,
+        slots: &RefSlots,
+        stored: &[Option<Arc<Stored>>; NUM_REF_FRAMES],
+    ) -> Result<Frame> {
+        let reference = |idx: u8| -> Result<Reference> {
+            let i = usize::from(idx);
+            match (slots.get(i), stored.get(i).and_then(Option::as_ref)) {
+                (Some(slot), Some(stored)) if slot.valid => Ok(Reference {
+                    slot: *slot,
+                    stored: Arc::clone(stored),
+                }),
+                _ => Err(Error::Invalid(
+                    "a reference frame slot holds no decoded frame",
+                )),
+            }
+        };
+        let primary = (header.primary_ref_frame != PRIMARY_REF_NONE)
+            .then(|| {
+                header
+                    .ref_frame_idx
+                    .get(usize::from(header.primary_ref_frame))
+                    .copied()
+            })
+            .flatten()
+            .map(reference)
+            .transpose()?;
+        let cdfs = match &primary {
+            Some(p) => {
+                let mut cdfs = p.stored.cdfs.clone();
+                cdfs.for_each_mut(|cdf| {
+                    if let Some(count) = cdf.last_mut() {
+                        *count = 0;
+                    }
+                });
+                cdfs
+            }
+            None => Box::new(Cdfs::new(header.quantization.base_q_idx)),
+        };
+        let mut refs = FrameReferences::default();
+        if !header.frame_type.is_intra() {
+            refs.refs = header
+                .ref_frame_idx
+                .iter()
+                .map(|&idx| reference(idx))
+                .collect::<Result<_>>()?;
+            if header.use_ref_frame_mvs {
+                refs.motion_field = Some(motion_field_estimation(sequence, header, &refs.refs)?);
+            }
+        }
+        if let Some(p) = primary.filter(|p| {
+            header.segmentation.enabled
+                && p.slot.mi_rows == header.size.mi_rows
+                && p.slot.mi_cols == header.size.mi_cols
+        }) {
+            refs.prev_segment_ids = p.stored.segment_ids.clone();
+        }
         Ok(Frame {
             blocks: FrameBlocks::new(header.size.mi_rows as usize, header.size.mi_cols as usize)?,
             samples: Samples::new(sequence, header)?,
+            cdfs,
+            saved_cdfs: None,
+            refs,
         })
-    })
+    }
 }
 
 /// The bytes of an uncompressed header kept to check its copies.
@@ -160,6 +216,8 @@ pub struct Parser {
     sequence: Option<SequenceHeader>,
     operating_point_idc: u16,
     refs: RefSlots,
+    /// The frame each slot holds beside its header state.
+    stored: [Option<Arc<Stored>>; NUM_REF_FRAMES],
     pending: Option<Pending>,
     last_header: Option<FrameHeader>,
     prev_frame_id: Option<u32>,
@@ -175,6 +233,7 @@ impl Parser {
             sequence: None,
             operating_point_idc: 0,
             refs: [RefSlot::EMPTY; 8],
+            stored: Default::default(),
             pending: None,
             last_header: None,
             prev_frame_id: None,
@@ -204,9 +263,9 @@ impl Parser {
         self.last_header.as_ref()
     }
 
-    /// The samples of the frame the last tile group completed, when they
-    /// are final ([`FrameSamples::Final`]); `None` once another frame header
-    /// is read.
+    /// The samples of the frame the last frame header or tile group showed,
+    /// when they are final ([`FrameSamples::Final`]); `None` once another
+    /// frame header is read.
     pub fn picture(&self) -> Option<&Picture> {
         self.picture.as_ref()
     }
@@ -307,9 +366,9 @@ impl Parser {
                     r.byte_alignment()?;
                 }
                 let tiles = if frame.show_existing_frame {
-                    Err(TileData::InterFrame)
+                    None
                 } else {
-                    decoded_tiles(&frame, &sequence)?
+                    Some(Frame::new(&frame, &sequence, &refs, &self.stored)?)
                 };
                 self.refs = refs;
                 self.last_header = Some(frame);
@@ -318,21 +377,24 @@ impl Parser {
                 {
                     self.prev_frame_id = Some(frame.current_frame_id);
                 }
-                if frame.show_existing_frame {
-                    let shown = self.wrapup(&frame, &sequence);
-                    Obu::FrameHeader { shown }
-                } else {
-                    self.pending = Some(Pending {
-                        header: frame,
-                        next_tile: 0,
-                        header_bits,
-                        header_copy,
-                        frame: tiles,
-                    });
-                    if header.obu_type == ObuType::Frame {
-                        self.tile_group(&mut r, obu, &sequence, true)?
-                    } else {
-                        Obu::FrameHeader { shown: None }
+                match tiles {
+                    None => self.show_existing(&frame, &sequence)?,
+                    Some(tiles) => {
+                        self.pending = Some(Pending {
+                            header: frame,
+                            next_tile: 0,
+                            header_bits,
+                            header_copy,
+                            frame: tiles,
+                        });
+                        if header.obu_type == ObuType::Frame {
+                            self.tile_group(&mut r, obu, &sequence, true)?
+                        } else {
+                            Obu::FrameHeader {
+                                shown: None,
+                                samples: None,
+                            }
+                        }
                     }
                 }
             }
@@ -383,6 +445,7 @@ impl Parser {
             }
             self.pending = None;
             self.refs = [RefSlot::EMPTY; 8];
+            self.stored = Default::default();
         }
         self.prev_frame_id = None;
         self.operating_point_idc = sequence.operating_points[0].idc;
@@ -452,57 +515,121 @@ impl Parser {
                 .ok_or(Error::Truncated("a tile"))?;
             let tile = obu.get(start..end).ok_or(Error::Truncated("a tile"))?;
             r.seek(end * 8);
-            if let Ok(frame) = pending.frame.as_mut() {
-                let sd = SymbolDecoder::init_symbol(tile, pending.header.disable_cdf_update);
-                let (blocks, samples) = (&mut frame.blocks, &mut frame.samples);
-                decode_tile(sd, sequence, &pending.header, blocks, samples, tile_num)?
-                    .exit_symbol()?;
+            let frame = &mut pending.frame;
+            let sd = SymbolDecoder::init_symbol(tile, pending.header.disable_cdf_update);
+            let tile_frame = TileFrame {
+                blocks: &mut frame.blocks,
+                samples: &mut frame.samples,
+                cdfs: &frame.cdfs,
+                refs: &frame.refs,
+            };
+            let (sd, cdfs) = decode_tile(sd, sequence, &pending.header, tile_frame, tile_num)?;
+            sd.exit_symbol()?;
+            if !pending.header.disable_frame_end_update_cdf && tile_num == t.context_update_tile_id
+            {
+                frame.saved_cdfs = Some(cdfs);
             }
         }
-        let tile_data = match &pending.frame {
-            Ok(_) => TileData::Decoded,
-            Err(not_decoded) => *not_decoded,
-        };
         pending.next_tile = tg_end + 1;
         let frame_complete = tg_end == num_tiles - 1;
-        let mut shown = None;
-        let mut samples = None;
-        if let Some(pending) = frame_complete.then(|| self.pending.take()).flatten() {
-            let header = pending.header;
-            samples = Some(match pending.frame {
-                Ok(frame) => {
-                    let mut samples = postfilter(sequence, &header, &frame.blocks, frame.samples)?;
-                    if header.show_frame {
-                        add_film_grain(sequence, &header, &mut samples)?;
-                    }
-                    let c = &sequence.color;
-                    self.picture = Some(Picture::new(
-                        samples,
-                        header.size.upscaled_width as usize,
-                        header.size.frame_height as usize,
-                        (c.subsampling_x, c.subsampling_y),
-                        c.num_planes(),
-                        c.bit_depth,
-                    ));
-                    FrameSamples::Final
-                }
-                Err(_) => FrameSamples::NotDecoded,
-            });
-            shown = self.wrapup(&header, sequence);
-        }
+        let (shown, samples) = match frame_complete.then(|| self.pending.take()).flatten() {
+            Some(pending) => {
+                let (shown, state) = self.complete(pending, sequence)?;
+                (shown, Some(state))
+            }
+            None => (None, None),
+        };
         Ok(Obu::TileGroup {
             tg_start,
             tg_end,
             frame_complete,
             shown,
-            tile_data,
             samples,
         })
     }
 
-    /// The header part of the decode frame wrapup process (7.4): the
-    /// reference frame update process, and the frame shown.
-    fn wrapup(&mut self, header: &FrameHeader, sequence: &SequenceHeader) -> Option<Shown> {
+    /// The end of a frame whose last tile was decoded: [`finish`], the
+    /// picture of a shown frame with final samples, and [`Parser::wrapup`].
+    fn complete(
+        &mut self,
+        pending: Pending,
+        sequence: &SequenceHeader,
+    ) -> Result<(Option<Shown>, FrameSamples)> {
+        let (state, stored_frame) = finish(pending.frame, &pending.header, sequence)?;
+        let header = pending.header;
+        if header.show_frame && state == FrameSamples::Final {
+            self.picture = Some(picture(
+                &stored_frame.samples,
+                &header.saved(sequence),
+                sequence,
+                &header,
+            )?);
+        }
+        Ok((self.wrapup(&header, sequence, Some(stored_frame)), state))
+    }
+
+    /// Decodes every tile of the frame whose frame header was read last
+    /// with `tile`, which writes the tile from the symbols it chooses and
+    /// returns its CDF arrays after the tile, then ends the frame as its
+    /// last tile group does.
+    #[cfg(test)]
+    pub(crate) fn encode_frame(
+        &mut self,
+        mut tile: impl FnMut(&SequenceHeader, &FrameHeader, TileFrame<'_>, u32) -> Result<Box<Cdfs>>,
+    ) -> Result<(Option<Shown>, FrameSamples)> {
+        let sequence = self
+            .sequence
+            .ok_or(Error::Invalid("a frame before any sequence header"))?;
+        let mut pending = self
+            .pending
+            .take()
+            .ok_or(Error::Invalid("no frame header to encode tiles for"))?;
+        let t = pending.header.tile_info;
+        for tile_num in 0..t.num_tiles() {
+            let frame = &mut pending.frame;
+            let tile_frame = TileFrame {
+                blocks: &mut frame.blocks,
+                samples: &mut frame.samples,
+                cdfs: &frame.cdfs,
+                refs: &frame.refs,
+            };
+            let cdfs = tile(&sequence, &pending.header, tile_frame, tile_num)?;
+            if !pending.header.disable_frame_end_update_cdf && tile_num == t.context_update_tile_id
+            {
+                frame.saved_cdfs = Some(cdfs);
+            }
+        }
+        self.complete(pending, &sequence)
+    }
+
+    /// The decode frame wrapup process (7.4) of a frame header with
+    /// `show_existing_frame`: the frame shown, and with a key frame the
+    /// reference frame loading (7.21) and update (7.20) processes.
+    fn show_existing(&mut self, header: &FrameHeader, sequence: &SequenceHeader) -> Result<Obu> {
+        let i = usize::from(header.frame_to_show_map_idx);
+        let slot = self.refs.get(i).copied().unwrap_or(RefSlot::EMPTY);
+        let stored = self.stored.get(i).cloned().flatten();
+        let samples = match &stored {
+            Some(s) if s.state == FrameSamples::Final => {
+                self.picture = Some(picture(&s.samples, &slot, sequence, header)?);
+                Some(FrameSamples::Final)
+            }
+            Some(s) => Some(s.state),
+            None => None,
+        };
+        let shown = self.wrapup(header, sequence, stored);
+        Ok(Obu::FrameHeader { shown, samples })
+    }
+
+    /// The reference frame update process (7.20) of the decode frame
+    /// wrapup process (7.4), with `stored` the frame it saves, and the
+    /// frame shown.
+    fn wrapup(
+        &mut self,
+        header: &FrameHeader,
+        sequence: &SequenceHeader,
+        stored: Option<Arc<Stored>>,
+    ) -> Option<Shown> {
         let saved = if header.show_existing_frame {
             let slot = self
                 .refs
@@ -516,9 +643,10 @@ impl Parser {
         } else {
             header.saved(sequence)
         };
-        for (i, slot) in self.refs.iter_mut().enumerate() {
+        for (i, (slot, frame)) in self.refs.iter_mut().zip(&mut self.stored).enumerate() {
             if (header.refresh_frame_flags >> i) & 1 == 1 {
                 *slot = saved;
+                frame.clone_from(&stored);
             }
         }
         (header.show_frame || header.show_existing_frame).then_some(Shown {
@@ -536,6 +664,75 @@ impl Parser {
             spatial_id: header.spatial_id,
         })
     }
+}
+
+/// The end of the decoding of a frame whose last tile group was read: the
+/// frame end update of its CDF arrays (7.4, `frame_end_update_cdf`), the
+/// motion field motion vector storage process (7.19) and its segment ids,
+/// which the reference frame update process saves with its samples, and
+/// what became of the samples.
+fn finish(
+    mut frame: Frame,
+    header: &FrameHeader,
+    sequence: &SequenceHeader,
+) -> Result<(FrameSamples, Arc<Stored>)> {
+    if !header.disable_frame_end_update_cdf
+        && let Some(saved) = frame.saved_cdfs.take()
+    {
+        frame.cdfs = saved;
+    }
+    let seg = &header.segmentation;
+    let segment_ids = if seg.enabled && !seg.update_map {
+        if frame.refs.prev_segment_ids.is_empty() {
+            vec![0; frame.blocks.mi_count()]
+        } else {
+            core::mem::take(&mut frame.refs.prev_segment_ids)
+        }
+    } else {
+        frame.blocks.segment_ids()
+    };
+    let (state, samples) = if frame.blocks.unpredicted {
+        (FrameSamples::Unpredicted, frame.samples)
+    } else {
+        let samples = postfilter(sequence, header, &frame.blocks, frame.samples)?;
+        (FrameSamples::Final, samples)
+    };
+    let stored = Stored {
+        mvs: stored_mvs(sequence, header, &frame.blocks)?,
+        samples: Arc::new(samples),
+        state,
+        cdfs: frame.cdfs,
+        segment_ids,
+    };
+    Ok((state, Arc::new(stored)))
+}
+
+/// The picture the output process (7.18) gives out of `samples`, a frame of
+/// the size and format `slot` holds: a copy with the film grain of `header`
+/// added when it applies, since the reference slots keep the samples
+/// without it.
+fn picture(
+    samples: &Arc<Samples>,
+    slot: &RefSlot,
+    sequence: &SequenceHeader,
+    header: &FrameHeader,
+) -> Result<Picture> {
+    let samples = if sequence.film_grain_params_present && header.film_grain.apply_grain {
+        let mut grained = samples.try_clone()?;
+        add_film_grain(sequence, header, &mut grained)?;
+        Arc::new(grained)
+    } else {
+        Arc::clone(samples)
+    };
+    let c = &sequence.color;
+    Ok(Picture::new(
+        samples,
+        slot.upscaled_width as usize,
+        slot.frame_height as usize,
+        (slot.subsampling_x, slot.subsampling_y),
+        c.num_planes(),
+        slot.bit_depth,
+    ))
 }
 
 /// `tile_list_obu()` (5.12.1), with each entry's data skipped.

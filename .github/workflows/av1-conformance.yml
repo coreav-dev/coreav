@@ -1,14 +1,14 @@
 name: av1-conformance
 
-# Gates G1 to G4 of docs/design/av1-decoder.md: every published test
+# Gates G1 to G4 and G5a of docs/design/av1-decoder.md: every published test
 # vector of crates/coreav-av1/tests/data/vectors.json, fetched from AOM's
 # test data bucket and checked against the SHA-256 the manifest pins, through
 # the crate's OBU reader and tile decoder, with the frames each outputs
 # against its published MD5 list; and every syntax element, frame header and
 # shown frame of those vectors and of the streams scripts/av1_headers.py
 # generates, against the pinned oracle's trace_headers log and ffprobe frame
-# list, with the tiles of their intra frames decoded and the samples of the
-# intra frames it reconstructs and filters against the oracle's frame MD5s. Also checks
+# list, with the tiles of every frame decoded and the samples of the frames
+# it reconstructs and filters against the oracle's frame MD5s. Also checks
 # that crates/coreav-av1/src/cdf.rs and tables.rs and
 # crates/coreav-kernels-av1/src/tables.rs are what
 # crates/coreav-av1/tools/gen_cdfs.py and gen_tables.py read from the
@@ -97,11 +97,12 @@ jobs:
       # The test fails unless the frames reach palettes and intra block copy,
       # and with the intra block copy edge frames every transform type of
       # intra block copy blocks, and prints the counts.
-      - name: Generate the random intra frames
+      - name: Generate the random intra frames and inter streams
         env:
           COREAV_AV1_RANDOM_OUT: ${{ runner.temp }}/av1-generated
           COREAV_AV1_RANDOM_COUNT: '400'
           COREAV_AV1_INTRABC_COUNT: '60'
+          COREAV_AV1_INTER_COUNT: '200'
         run: |
           set -euo pipefail
           cargo test --locked --release -p coreav-av1 --lib write_random_streams -- --ignored --exact --nocapture \
@@ -116,12 +117,17 @@ jobs:
             echo "::error::$written intra block copy frames written, $COREAV_AV1_INTRABC_COUNT expected"
             exit 1
           fi
+          written=$(find "$COREAV_AV1_RANDOM_OUT" -name 'filters-off-inter-random-*.ivf' | wc -l)
+          if [ "$written" -ne "$COREAV_AV1_INTER_COUNT" ]; then
+            echo "::error::$written random inter streams written, $COREAV_AV1_INTER_COUNT expected"
+            exit 1
+          fi
       - name: Record the oracle
         run: |
           set -euo pipefail
           python3 -I scripts/av1_headers.py oracle --oracle-bin "$RUNNER_TEMP/oracle" --out "$RUNNER_TEMP/av1-oracle" \
             "$RUNNER_TEMP"/av1-vectors/*.ivf "$RUNNER_TEMP"/av1-vectors/*.mkv "$RUNNER_TEMP"/av1-generated/*.ivf
-      - name: Compare every element, frame header, shown frame and reconstructed intra frame
+      - name: Compare every element, frame header, shown frame and reconstructed frame
         run: |
           set -euo pipefail
           python3 -I scripts/av1_headers.py compare --native "$PWD/target/release/examples/headers" \

@@ -6,6 +6,7 @@
 //! A frame stops at a tile whose symbols break a requirement the decoder
 //! checks, such as a partition with chroma blocks of no size.
 
+use super::decode_tile;
 use super::{Config, Rng, headers};
 use crate::error::{Error, LimitKind, Result};
 use crate::frame::FrameHeader;
@@ -13,7 +14,7 @@ use crate::recon::Samples;
 use crate::sequence::SequenceHeader;
 use crate::symbol::tests::Encoder;
 use crate::symbol::{SymbolDecoder, Symbols};
-use crate::tile::{FrameBlocks, decode_tile};
+use crate::tile::FrameBlocks;
 
 #[derive(Clone, Copy, Debug)]
 enum Policy {

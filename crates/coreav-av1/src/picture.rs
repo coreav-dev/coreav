@@ -1,11 +1,13 @@
 //! The samples of a decoded frame, as the caller reads them.
 
+use std::sync::Arc;
+
 use crate::recon::Samples;
 
 /// The samples of a decoded frame: its planes cropped to the frame's size.
 #[derive(Debug)]
 pub struct Picture {
-    samples: Samples,
+    samples: Arc<Samples>,
     sizes: [(usize, usize); 3],
     num_planes: usize,
     bit_depth: u8,
@@ -23,7 +25,7 @@ pub enum Row<'a> {
 impl Picture {
     /// The samples of a frame of `width` by `height` luma samples.
     pub(crate) fn new(
-        samples: Samples,
+        samples: Arc<Samples>,
         width: usize,
         height: usize,
         subsampling: (bool, bool),
@@ -66,7 +68,7 @@ impl Picture {
         if y >= height {
             return None;
         }
-        Some(match &self.samples {
+        Some(match &*self.samples {
             Samples::Eight(p) => Row::Eight(p.row(plane, y, width)?),
             Samples::High(p) => Row::High(p.row(plane, y, width)?),
         })

@@ -353,7 +353,7 @@ pub(crate) struct Context<'s> {
     pub(crate) prev_frame_id: Option<u32>,
 }
 
-fn get_relative_dist(seq: &SequenceHeader, a: u32, b: u32) -> i32 {
+pub(crate) fn get_relative_dist(seq: &SequenceHeader, a: u32, b: u32) -> i32 {
     if !seq.enable_order_hint {
         return 0;
     }

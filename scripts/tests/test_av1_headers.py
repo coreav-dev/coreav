@@ -143,19 +143,14 @@ class FrameSummaries(unittest.TestCase):
 
 
 class FrameTypes(unittest.TestCase):
-    def test_the_oracle_frame_type_judges_each_disposition(self):
-        dispositions = {0: 'decoded', 1: 'inter-frame', 2: 'decoded'}
-        self.assertEqual(av1_headers.intra_dispositions(dispositions, [True, False, True]), (2, [], []))
+    def test_decoded_frames_are_counted_by_the_oracle_frame_type(self):
+        dispositions = {0: 'decoded', 1: 'decoded', 2: 'decoded'}
+        self.assertEqual(av1_headers.frame_dispositions(dispositions, [True, False, True]), (2, 1, []))
 
-    def test_an_intra_frame_reported_as_an_inter_frame_is_not_decoded(self):
-        decoded, not_decoded, problems = av1_headers.intra_dispositions({0: 'inter-frame'}, [True])
-        self.assertEqual((decoded, not_decoded), (0, [(0, 'inter-frame')]))
-        self.assertEqual(problems, ['intra frame 0 not decoded: inter-frame'])
-
-    def test_an_inter_frame_reported_decoded_or_an_unknown_type_is_a_problem(self):
-        for dispositions, intra in (({0: 'decoded'}, [False]), ({0: 'inter-frame'}, [None]),
+    def test_a_frame_not_decoded_or_of_unknown_type_is_a_problem(self):
+        for dispositions, intra in (({0: 'inter-frame'}, [False]), ({0: 'decoded'}, [None]),
                                     ({0: 'decoded', 1: 'decoded'}, [True])):
-            decoded, _, problems = av1_headers.intra_dispositions(dispositions, intra)
+            _, _, problems = av1_headers.frame_dispositions(dispositions, intra)
             self.assertTrue(problems, (dispositions, intra))
 
 
@@ -191,75 +186,88 @@ class TileGroups(unittest.TestCase):
 
 
 class Pictures(unittest.TestCase):
-    dispositions = {0: 'decoded', 1: 'inter-frame', 2: 'decoded', 3: 'decoded'}
-    outputs = [0, 1, 2, 3]
+    outputs = [(0, None), (1, None), (2, None), (3, None)]
     facts = [(True, True), (False, True), (True, True), (True, True)]
 
     def compare(self, samples, required, md5s=('a', 'b', 'c', 'd'), facts=None, outputs=None):
         return av1_headers.picture_dispositions(
-            self.dispositions, samples, self.outputs if outputs is None else outputs, list(md5s), required,
-            facts or self.facts)
+            samples, self.outputs if outputs is None else outputs, list(md5s), required, facts or self.facts)
 
-    def test_final_intra_frames_equal_to_the_oracle_are_counted(self):
-        samples = {0: ('final', 'a'), 2: ('final', 'c'), 3: ('final', 'd')}
+    def test_final_frames_equal_to_the_oracle_are_counted(self):
+        samples = {0: ('final', 'a'), 1: ('final', 'b'), 2: ('final', 'c'), 3: ('final', 'd')}
         for required in (False, True):
-            self.assertEqual(self.compare(samples, required), (3, [], []))
+            self.assertEqual(self.compare(samples, required), (4, [], []))
 
     def test_an_intra_frame_left_unpredicted_is_a_problem(self):
-        samples = {0: ('final', 'a'), 2: ('final', 'c'), 3: ('unpredicted', None)}
+        samples = {0: ('final', 'a'), 1: ('final', 'b'), 2: ('final', 'c'), 3: ('unpredicted', None)}
         for required in (False, True):
-            equal, listed, problems = self.compare(samples, required)
-            self.assertEqual((equal, listed, len(problems)), (2, [], 1))
+            equal, _, problems = self.compare(samples, required)
+            self.assertEqual(equal, 3)
+            self.assertIn('frame 3: an intra frame\'s samples unpredicted', problems)
 
     def test_a_different_or_missing_md5_is_a_problem(self):
-        for samples, md5s in (({0: ('final', 'x'), 2: ('final', 'c'), 3: ('final', 'd')}, 'abcd'),
-                              ({0: ('final', 'a'), 2: ('final', 'c'), 3: ('final', 'd')}, 'abc')):
+        final = {0: ('final', 'a'), 1: ('final', 'b'), 2: ('final', 'c'), 3: ('final', 'd')}
+        for samples, md5s in (({**final, 0: ('final', 'x')}, 'abcd'), (final, 'abc')):
             equal, _, problems = self.compare(samples, False, md5s)
-            self.assertEqual((equal, len(problems)), (2, 1), (samples, md5s))
+            self.assertEqual((equal, len(problems)), (3, 1), (samples, md5s))
 
-    def test_samples_left_unfiltered_are_a_problem_even_in_a_frame_not_output(self):
-        samples = {0: ('final', 'a'), 2: ('unfiltered', None), 3: ('final', 'd')}
-        for facts in (self.facts, [(True, True), (False, True), (True, False), (True, True)]):
-            for required in (False, True):
-                equal, listed, problems = self.compare(samples, required, facts=facts)
-                self.assertEqual((equal, listed, len(problems)), (2, [], 1))
+    def test_an_unpredicted_inter_frame_is_listed_unless_every_frame_is_required(self):
+        samples = {0: ('final', 'a'), 1: ('unpredicted', None), 2: ('final', 'c'), 3: ('final', 'd')}
+        self.assertEqual(self.compare(samples, False), (3, [(1, 'prediction')], []))
+        equal, listed, problems = self.compare(samples, True)
+        self.assertEqual((equal, listed, len(problems)), (3, [], 2))
+
+    def test_samples_in_a_state_the_decoder_no_longer_reports_are_a_problem(self):
+        samples = {0: ('final', 'a'), 1: ('final', 'b'), 2: ('unfiltered', None), 3: ('final', 'd')}
+        for required in (False, True):
+            equal, listed, problems = self.compare(samples, required)
+            self.assertEqual((equal, listed, len(problems)), (3, [], 2))
 
     def test_decoded_tiles_without_samples_are_a_problem(self):
-        _, _, problems = self.compare({0: ('final', 'a'), 2: ('not-decoded', None), 3: ('final', 'd')}, False)
+        samples = {0: ('final', 'a'), 1: ('final', 'b'), 2: ('not-decoded', None), 3: ('final', 'd')}
+        _, _, problems = self.compare(samples, False)
+        self.assertEqual(len(problems), 2)
+
+    def test_an_output_without_samples_is_a_problem(self):
+        _, _, problems = self.compare({0: ('final', 'a'), 1: ('final', 'b'), 3: ('final', 'd')}, False)
         self.assertEqual(len(problems), 1)
 
-    def test_only_frames_the_oracle_makes_intra_are_compared(self):
-        samples = {0: ('final', 'a'), 2: ('final', 'c'), 3: ('final', 'd')}
-        facts = [(True, True), (False, True), (False, True), (None, None)]
-        self.assertEqual(self.compare(samples, True, facts=facts), (1, [], []))
+    def test_a_frame_shown_again_is_judged_by_the_samples_its_header_reports(self):
+        samples = {0: ('final', 'a'), 1: ('final', 'x')}
+        facts = [(True, True), (False, av1_headers.SHOWN_EXISTING)]
+        outputs = [(0, None), (None, ('final', 'b')), (None, ('final', 'a'))]
+        self.assertEqual(self.compare(samples, True, 'aba', facts=facts, outputs=outputs), (3, [], []))
+        outputs = [(0, None), (None, ('unpredicted', None))]
+        self.assertEqual(self.compare(samples, False, 'ab', facts=facts, outputs=outputs),
+                         (1, [(1, 'prediction')], []))
 
-    def test_a_shown_intra_frame_the_decoder_does_not_give_out_is_a_problem(self):
-        samples = {0: ('final', 'a'), 2: ('final', 'c'), 3: ('final', 'd')}
-        for required in (False, True):
-            equal, listed, problems = self.compare(samples, required, outputs=[0, 1, None, 3])
-            self.assertEqual((equal, listed, len(problems)), (2, [], 1))
-
-    def test_an_intra_frame_the_oracle_does_not_show_is_listed_unless_every_frame_is_required(self):
-        samples = {0: ('final', 'a'), 2: ('final', 'c'), 3: ('final', 'd')}
-        facts = [(True, True), (False, True), (True, False), (True, True)]
-        self.assertEqual(self.compare(samples, False, facts=facts, outputs=[0, 1, None, 3]),
-                         (2, [(2, 'not output')], []))
-        equal, listed, problems = self.compare(samples, True, facts=facts, outputs=[0, 1, None, 3])
-        self.assertEqual((equal, listed, len(problems)), (2, [], 1))
+    def test_a_hidden_frame_must_be_final_when_every_frame_is_required(self):
+        samples = {0: ('final', 'a'), 1: ('unpredicted', None)}
+        facts = [(True, True), (False, False)]
+        outputs = [(0, None)]
+        self.assertEqual(self.compare(samples, False, 'a', facts=facts, outputs=outputs), (1, [], []))
+        self.assertEqual(len(self.compare(samples, True, 'a', facts=facts, outputs=outputs)[2]), 1)
 
     def test_an_intra_frame_the_trace_gives_no_output_fact_for_is_compared(self):
-        samples = {0: ('final', 'a'), 2: ('final', 'c'), 3: ('final', 'd')}
+        samples = {0: ('final', 'a'), 1: ('final', 'b'), 2: ('final', 'c'), 3: ('final', 'd')}
         facts = [(True, True), (False, True), (True, None), (True, True)]
-        self.assertEqual(self.compare(samples, False, facts=facts), (3, [], []))
-        equal, listed, problems = self.compare(samples, False, facts=facts, outputs=[0, 1, None, 3])
-        self.assertEqual((equal, listed, len(problems)), (2, [], 1))
+        self.assertEqual(self.compare(samples, False, facts=facts), (4, [], []))
+
+    def test_a_frame_the_oracle_outputs_that_the_decoder_does_not_give_out_is_a_problem(self):
+        samples = {0: ('final', 'a'), 1: ('final', 'b'), 2: ('final', 'c'), 3: ('final', 'd')}
+        outputs = [(0, None), (1, None), (3, None)]
+        for required in (False, True):
+            equal, listed, problems = self.compare(samples, required, 'abd', outputs=outputs)
+            self.assertEqual((equal, listed, problems),
+                             (3, [], ['frame 2: samples not given out, but the oracle outputs the frame']))
 
     def test_an_intra_frame_the_oracle_does_not_show_is_a_problem_when_given_out(self):
-        samples = {0: ('final', 'a'), 2: ('final', 'c'), 3: ('final', 'd')}
-        facts = [(True, True), (False, True), (True, False), (True, True)]
-        for required in (False, True):
-            equal, listed, problems = self.compare(samples, required, facts=facts)
-            self.assertEqual((equal, listed, len(problems)), (2, [], 1))
+        samples = {0: ('final', 'a'), 1: ('final', 'b'), 2: ('final', 'c'), 3: ('final', 'd')}
+        for output in (False, av1_headers.SHOWN_EXISTING):
+            facts = [(True, True), (False, True), (True, output), (True, True)]
+            for required in (False, True):
+                equal, listed, problems = self.compare(samples, required, facts=facts)
+                self.assertEqual((equal, listed, len(problems)), (3, [], 1))
 
 
 class Streams(unittest.TestCase):
@@ -308,7 +316,7 @@ class Streams(unittest.TestCase):
             status, result = self.compare('filtered-layers.ivf', self.trace(), self.record(upper_shown), [self.md5])
             self.assertEqual((status, result['required'], result['pictures_equal']), (1, True, 0), upper_shown)
 
-    def test_an_intra_frame_shown_only_by_show_existing_frame_earns_no_md5_credit(self):
+    def test_an_intra_frame_shown_only_by_show_existing_frame_is_compared_where_the_oracle_outputs_it(self):
         md5s = ['1' * 32, '2' * 32, '3' * 32]
         key = [('show_existing_frame', 1, 0), ('frame_type', 2, 0), ('show_frame', 1, 1)]
         hidden = [('show_existing_frame', 1, 0), ('frame_type', 2, 2), ('show_frame', 1, 0),
@@ -331,22 +339,23 @@ class Streams(unittest.TestCase):
         def record(hidden_given_out):
             lines = ['unit 0', *elements(key, True), frame, 'tiles 0 0 decoded', 'samples final ' + md5s[0],
                      shown + ' 0 0 0 2', 'unit 1', *elements(hidden, True), frame, 'tiles 0 0 decoded',
-                     'samples final ' + md5s[1]]
+                     'samples final ' + md5s[2]]
             lines += [shown + ' 0 0 0 2'] if hidden_given_out else []
-            lines += [*elements(inter, True), frame, 'tiles 0 0 inter-frame']
+            lines += [*elements(inter, True), frame, 'tiles 0 0 decoded', 'samples final ' + md5s[1]]
             lines += [] if hidden_given_out else [shown + ' 0 0 0 2']
-            return '\n'.join(lines + ['unit 2', *elements(existing, True), shown + ' 1 0 0 2'])
+            return '\n'.join(lines + ['unit 2', 'obu frame_header 2', *elements(existing, True),
+                                      'samples final ' + md5s[2], shown + ' 1 0 0 2'])
 
         existing_only = av1_headers.SHOWN_EXISTING
         self.assertEqual(av1_headers.oracle_trace(trace)[2], [(True, True), (True, existing_only), (False, True)])
-        for hidden_given_out in (False, True):
-            status, result = self.compare('filtered-show-existing.ivf', trace, record(hidden_given_out), md5s)
-            self.assertEqual((status, result['pictures_equal']), (1, 1), hidden_given_out)
-        status, result = self.compare('show-existing.ivf', trace, record(False), md5s, required=False)
-        self.assertEqual((status, result['pictures_equal'], result['intra_frames_not_compared']),
-                         (0, 1, [[1, existing_only]]))
-        status, _ = self.compare('show-existing.ivf', trace, record(True), md5s, required=False)
-        self.assertEqual(status, 1)
+        for name, required in (('filtered-show-existing.ivf', True), ('show-existing.ivf', False)):
+            status, result = self.compare(name, trace, record(False), md5s, required=required)
+            self.assertEqual((status, result['pictures_equal'], result['outputs_not_compared'], result['problems']),
+                             (0, 3, [], []), name)
+            status, result = self.compare(name, trace, record(True), md5s, required=required)
+            self.assertEqual(status, 1, name)
+            self.assertIn('output 1 (frame 1): given out, but the oracle does not output the frame at its frame '
+                          f'header ({existing_only})', result['problems'])
 
 
 class Witnesses(unittest.TestCase):
@@ -372,6 +381,18 @@ class Witnesses(unittest.TestCase):
                          [('use_128x128_superblock',)])
         large = self.elements(['66 use_128x128_superblock 1 = 1'])
         self.assertEqual(av1_headers.missing_witnesses('filters-off-superblock-128', large), [])
+
+
+class ShownFrames(unittest.TestCase):
+    def test_a_frame_header_that_shows_a_frame_again_carries_its_samples(self):
+        text = '\n'.join([
+            'unit 0', 'obu tile_group 9', 'frame 64 48 64 64 48 1 1 8 1 1', 'tiles 0 0 decoded',
+            'samples final aa', 'shown 64 48 8 1 1 0 0 0 0 2',
+            'unit 1', 'obu frame_header 2', 'samples final bb', 'shown 64 48 8 1 1 0 1 0 0 2'])
+        _, _, shown, _, samples, _ = av1_headers.native_output(text)
+        self.assertEqual(samples, {0: ('final', 'aa')})
+        self.assertEqual([(source, existing) for _, _, source, existing in shown],
+                         [(0, None), (None, ('final', 'bb'))])
 
 
 if __name__ == '__main__':

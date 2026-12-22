@@ -1,7 +1,14 @@
-//! The reference frame slots' header state: what the reference frame
-//! update process (7.20) saves and later frame headers read.
+//! The reference frame slots: the header state that the reference frame
+//! update process (7.20) saves and later frame headers read, and the
+//! frame it saves with it, which later frames predict from.
 
+use std::sync::Arc;
+
+use crate::cdf::Cdfs;
 use crate::frame::{FilmGrain, FrameType};
+use crate::mfmv::MotionField;
+use crate::parser::FrameSamples;
+use crate::recon::Samples;
 
 /// `NUM_REF_FRAMES`.
 pub const NUM_REF_FRAMES: usize = 8;
@@ -73,3 +80,59 @@ impl RefSlot {
 
 /// The eight slots.
 pub(crate) type RefSlots = [RefSlot; NUM_REF_FRAMES];
+
+/// What the reference frame update process (7.20) saves of a decoded frame
+/// beside its slot's header state, shared by every slot it refreshes.
+#[derive(Debug)]
+pub(crate) struct Stored {
+    /// `FrameStore`: the frame's samples after every in-loop process.
+    pub(crate) samples: Arc<Samples>,
+    /// Whether `samples` are those the decoding process saves: `Final`
+    /// when every block is reconstructed from final references, after
+    /// every in-loop process and without film grain.
+    pub(crate) state: FrameSamples,
+    /// The CDF arrays `save_cdfs` saves, counts included.
+    pub(crate) cdfs: Box<Cdfs>,
+    /// `SavedRefFrames` and `SavedMvs` at the odd rows and columns, the
+    /// only ones the decoding process reads: entry `y8 * (MiCols >> 1) + x8`
+    /// is the 4x4 block at row `2 * y8 + 1` and column `2 * x8 + 1`.
+    pub(crate) mvs: Vec<SavedMv>,
+    /// `SavedSegmentIds`, `MiRows` rows of `MiCols`.
+    pub(crate) segment_ids: Vec<u8>,
+}
+
+/// A reference frame of the frame being decoded: the header state and the
+/// frame of the slot `ref_frame_idx` names.
+#[derive(Clone, Debug)]
+pub(crate) struct Reference {
+    pub(crate) slot: RefSlot,
+    pub(crate) stored: Arc<Stored>,
+}
+
+/// What the tiles of a frame read from earlier frames.
+#[derive(Debug, Default)]
+pub(crate) struct FrameReferences {
+    /// The references from `LAST_FRAME` to `ALTREF_FRAME`; none for an
+    /// intra frame.
+    pub(crate) refs: Vec<Reference>,
+    /// `MotionFieldMvs`, when the frame has `use_ref_frame_mvs`.
+    pub(crate) motion_field: Option<MotionField>,
+    /// `PrevSegmentIds`, `MiRows` rows of `MiCols`; empty where they are
+    /// all 0.
+    pub(crate) prev_segment_ids: Vec<u8>,
+}
+
+impl FrameReferences {
+    /// The reference `ref_frame` (`LAST_FRAME` to `ALTREF_FRAME`).
+    pub(crate) fn get(&self, ref_frame: i8) -> Option<&Reference> {
+        let i = usize::try_from(ref_frame).ok()?.checked_sub(1)?;
+        self.refs.get(i)
+    }
+}
+
+/// `MfRefFrames` and `MfMvs` of one 4x4 block (7.19).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SavedMv {
+    pub(crate) ref_frame: i8,
+    pub(crate) mv: [i16; 2],
+}

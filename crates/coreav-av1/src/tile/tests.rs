@@ -5,20 +5,43 @@
 //! must read back the same symbols and the same block arrays and pass the
 //! exit process, and a tile whose trailing bits are broken must fail.
 
-use super::{FrameBlocks, decode_tile};
+use super::{FrameBlocks, TileFrame};
 use crate::bits::BitReader;
+use crate::cdf::Cdfs;
 use crate::error::{Error, Result};
 use crate::frame::{Context, FrameHeader};
 use crate::limits::Limits;
 use crate::recon::Samples;
-use crate::refs::{RefSlot, RefSlots};
+use crate::refs::{FrameReferences, RefSlot, RefSlots};
 use crate::sequence::SequenceHeader;
 use crate::symbol::tests::Encoder;
 use crate::symbol::{SymbolDecoder, Symbols};
 
 mod adversarial;
+mod inter_streams;
 mod random_streams;
 mod screen_content;
+
+/// Decodes the tile `tile_num` of a frame that reads no reference frame,
+/// from the default CDF arrays.
+pub(crate) fn decode_tile<S: Symbols>(
+    sd: S,
+    seq: &SequenceHeader,
+    hdr: &FrameHeader,
+    blocks: &mut FrameBlocks,
+    samples: &mut Samples,
+    tile_num: u32,
+) -> Result<S> {
+    let cdfs = Cdfs::new(hdr.quantization.base_q_idx);
+    let refs = FrameReferences::default();
+    let frame = TileFrame {
+        blocks,
+        samples,
+        cdfs: &cdfs,
+        refs: &refs,
+    };
+    super::decode_tile(sd, seq, hdr, frame, tile_num).map(|(sd, _)| sd)
+}
 
 /// What the reconstruction of the frames a test decodes used, counted on
 /// the test's thread: the transform types of transform blocks with
@@ -33,6 +56,14 @@ pub(crate) mod coverage {
         pub(crate) inter_tx_types: [u32; 16],
         pub(crate) palettes: u32,
         pub(crate) intrabc_blocks: u32,
+        /// Single-reference predictions from another frame, by
+        /// `InterpFilters` (vertical, horizontal).
+        pub(crate) inter_filters: [[u32; 4]; 4],
+        /// Those of them from a reference of another size.
+        pub(crate) scaled_predictions: u32,
+        /// Motion field positions set by projecting a reference that
+        /// follows the frame (7.9.2 with `dstSign` 1).
+        pub(crate) backward_projections: u32,
     }
 
     thread_local! {
@@ -62,6 +93,23 @@ pub(crate) mod coverage {
 
     pub(crate) fn intrabc() {
         update(|c| c.intrabc_blocks += 1);
+    }
+
+    pub(crate) fn inter_prediction(filter: [u8; 2], scaled: bool) {
+        update(|c| {
+            if let Some(n) = c
+                .inter_filters
+                .get_mut(usize::from(filter[0]))
+                .and_then(|row| row.get_mut(usize::from(filter[1])))
+            {
+                *n += 1;
+            }
+            c.scaled_predictions += u32::from(scaled);
+        });
+    }
+
+    pub(crate) fn backward_projection() {
+        update(|c| c.backward_projections += 1);
     }
 
     /// The counts since the last call, which it clears.
