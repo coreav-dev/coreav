@@ -23,11 +23,11 @@ differs, an intra frame's tiles are not decoded, or no tile is decoded,
 and with --require-pictures when no frame's samples were compared. Each
 frame whose samples the native decoder gives out must have the oracle's
 MD5, and so must every intra frame unless the oracle's trace says it is
-not shown or that its headers use a process the decoder does not apply yet
+not output or that its headers use a process the decoder does not apply yet
 (UNAPPLIED); what the native decoder reports never excuses a frame. In the
 streams whose every intra frame must be compared (REQUIRED_PREFIXES: the
 recipes named so and the random frames of the coreav-av1 test
-`write_random_streams`), a frame not shown or that uses such a process is a
+`write_random_streams`), a frame not output or that uses such a process is a
 problem too, and at least one frame must be compared; the oracle's trace of
 each such recipe must show what the recipe is for (WITNESSES), such as a
 loop filter level other than 0. Intra frames whose samples are not compared
@@ -343,11 +343,16 @@ def oracle_trace(text):
     summarised frame: whether it is an intra frame (`FrameIsIntra`), from a
     `frame_type` of KEY_FRAME or INTRA_ONLY_FRAME or a reduced still picture
     header, which has no `frame_type` and only key frames; whether it is
-    shown, from `show_frame` or a reduced still picture header, which shows
-    every frame; and which processes of UNAPPLIED its header turns on, in
-    UNAPPLIED's order. A frame header copy, with no `frame_type` of its own,
-    is the frame before it; a fact the headers do not give is None."""
+    output, from `show_frame` or a reduced still picture header, which shows
+    every frame, unless a later frame of its packet is shown: with spatial
+    layers, the oracle outputs only the last frame a temporal unit shows
+    (section 7.18.1 leaves the choice to the application); and which
+    processes of UNAPPLIED its header turns on, in UNAPPLIED's order. A
+    frame header copy, with no `frame_type` of its own, is the frame before
+    it; a fact the headers do not give is None."""
     elements, frames, facts = [], [], []
+    last_shown, packets = {}, []
+    packet = -1
     started = False
     frame_type = None
     reduced = False
@@ -360,6 +365,7 @@ def oracle_trace(text):
         line = match.group(1).strip()
         if line.startswith('Packet:'):
             started = True
+            packet += 1
             continue
         element = ELEMENT.match(line)
         if element:
@@ -386,11 +392,17 @@ def oracle_trace(text):
             if frame_type is not None or reduced:
                 intra = frame_type in (None, KEY_FRAME, INTRA_ONLY_FRAME)
                 facts.append((intra, True if reduced else shown, tuple(p for p in UNAPPLIED.values() if p in unapplied)))
+                if facts[-1][1]:
+                    last_shown[packet] = len(facts) - 1
             else:
                 facts.append(facts[-1] if facts else (None, None, None))
+            packets.append(packet)
             frame_type = None
             shown = None
             unapplied = set()
+    for i, (intra, shown, unapplied) in enumerate(facts):
+        if shown and last_shown.get(packets[i], i) > i:
+            facts[i] = (intra, False, unapplied)
     return elements, frames, facts
 
 
@@ -545,7 +557,7 @@ def picture_dispositions(dispositions, samples, outputs, oracle_md5s, required, 
     were decoded (intra_dispositions judges the others). `outputs` are the
     shown frames' sources (shown_frames), whose MD5s are `oracle_md5s` in
     order. Only the oracle's facts excuse an intra frame from comparison: a
-    frame they say is not shown, or whose headers use a process of
+    frame they say is not output, or whose headers use a process of
     UNAPPLIED, whose samples must then not be final. Such a frame is listed,
     and in a `required` stream it is a problem too."""
     output_of = {source: i for i, source in enumerate(outputs) if source is not None}
@@ -576,7 +588,7 @@ def picture_dispositions(dispositions, samples, outputs, oracle_md5s, required, 
         if unapplied:
             reason = ', '.join(unapplied)
         elif shown is False:
-            reason = 'not shown'
+            reason = 'not output'
         else:
             problems.append(f'frame {frame}: samples not compared, but the oracle\'s headers show the frame '
                             f'and use none of {", ".join(UNAPPLIED.values())}')

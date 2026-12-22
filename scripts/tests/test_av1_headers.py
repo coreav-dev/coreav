@@ -98,6 +98,13 @@ class FrameSummaries(unittest.TestCase):
         reduced = oracle('0 reduced_still_picture_header 1 = 1', summary)
         self.assertEqual([f[1] for f in av1_headers.oracle_trace(reduced)[2]], [True])
 
+    def test_only_the_last_frame_a_packet_shows_is_output(self):
+        summary = self.SUMMARY
+        text = oracle('25 frame_type 00 = 0', '26 show_frame 1 = 1', summary,
+                      '25 frame_type 00 = 0', '26 show_frame 1 = 1', summary,
+                      'Packet: 9 bytes', '25 frame_type 10 = 2', '26 show_frame 1 = 1', summary, summary)
+        self.assertEqual([f[1] for f in av1_headers.oracle_trace(text)[2]], [False, True, True, True])
+
     def test_each_frame_has_the_processes_its_header_turns_on_that_are_not_applied(self):
         summary = self.SUMMARY
         text = oracle('25 frame_type 00 = 0', '30 use_superres 0 = 0', '40 lr_type[0] 00 = 0',
@@ -222,7 +229,7 @@ class Pictures(unittest.TestCase):
         samples = {0: ('final', 'a'), 2: ('final', 'c'), 3: ('final', 'd')}
         facts = [(True, True, ()), (False, True, ()), (True, False, ()), (True, True, ())]
         self.assertEqual(self.compare(samples, False, facts=facts, outputs=[0, 1, None, 3]),
-                         (2, [(2, 'not shown')], []))
+                         (2, [(2, 'not output')], []))
         equal, listed, problems = self.compare(samples, True, facts=facts, outputs=[0, 1, None, 3])
         self.assertEqual((equal, listed, len(problems)), (2, [], 1))
 
