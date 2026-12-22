@@ -1,0 +1,274 @@
+//! Stream state and the specification's conformance requirements on
+//! hand-built OBUs: recovery after a lost or bad tile group, frame ids and
+//! `showable_frame` for `show_existing_frame` (6.8.2), whole frame OBUs
+//! (6.11.1), and payloads that must be read to their end.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use coreav_av1::{Limits, Metadata, Obu, Parser};
+mod build;
+use build::{bits, obu, payload};
+
+const TD: u8 = 2;
+const SEQUENCE: u8 = 1;
+const FRAME_HEADER: u8 = 3;
+const TILE_GROUP: u8 = 4;
+const METADATA: u8 = 5;
+const FRAME: u8 = 6;
+const TILE_LIST: u8 = 8;
+
+/// A reduced still picture header for 64x48 8-bit 4:2:0.
+fn still_sequence() -> Vec<u8> {
+    obu(
+        SEQUENCE,
+        &payload(&[
+            (0, 3),
+            (1, 1),
+            (1, 1),
+            (0, 5),
+            (5, 4),
+            (5, 4),
+            (63, 6),
+            (47, 6),
+            (0, 1),
+            (0, 1),
+            (0, 1),
+            (0, 1),
+            (0, 1),
+            (0, 1),
+            (0, 1),
+            (0, 1),
+            (0, 1),
+            (0, 1),
+            (0, 2),
+            (0, 1),
+            (0, 1),
+        ]),
+    )
+}
+
+/// That still picture's key frame header, without trailing bits.
+fn still_frame_fields() -> Vec<(u32, u32)> {
+    vec![
+        (0, 1),
+        (0, 1),
+        (0, 1),
+        (1, 1),
+        (32, 8),
+        (0, 1),
+        (0, 1),
+        (0, 1),
+        (0, 1),
+        (0, 1),
+        (0, 1),
+        (0, 6),
+        (0, 6),
+        (0, 3),
+        (0, 1),
+        (0, 1),
+        (0, 1),
+    ]
+}
+
+/// A frame OBU of that key frame and its one tile of `tile` bytes.
+fn still_frame(tile: &[u8]) -> Vec<u8> {
+    let mut p = bits(&still_frame_fields(), false);
+    p.extend_from_slice(tile);
+    obu(FRAME, &p)
+}
+
+fn shown(result: Result<(Obu, usize), coreav_av1::Error>) -> bool {
+    matches!(
+        result,
+        Ok((
+            Obu::TileGroup {
+                frame_complete: true,
+                shown: Some(_),
+                ..
+            },
+            _
+        ))
+    )
+}
+
+#[test]
+fn a_bad_tile_group_ends_at_the_next_temporal_unit() {
+    let mut p = Parser::new(Limits::default());
+    p.read_obu(&still_sequence()).unwrap();
+    assert!(p.read_obu(&still_frame(&[])).is_err());
+    p.read_obu(&obu(TD, &[])).unwrap();
+    assert!(shown(p.read_obu(&still_frame(&[0xAA]))));
+}
+
+#[test]
+fn a_lost_tile_group_ends_at_the_next_key_frame() {
+    let mut p = Parser::new(Limits::default());
+    p.read_obu(&still_sequence()).unwrap();
+    p.read_obu(&obu(FRAME_HEADER, &payload(&still_frame_fields())))
+        .unwrap();
+    p.read_obu(&still_sequence()).unwrap();
+    assert!(shown(p.read_obu(&still_frame(&[0xAA]))));
+}
+
+/// A 64-or-128 by 48 sequence with 3-bit frame ids and 2-bit deltas,
+/// and order hints off.
+fn sequence(width: u32) -> Vec<u8> {
+    obu(
+        SEQUENCE,
+        &payload(&[
+            (0, 3),
+            (0, 1),
+            (0, 1),
+            (0, 1),
+            (0, 1),
+            (0, 5),
+            (0, 12),
+            (0, 5),
+            (7, 4),
+            (5, 4),
+            (width - 1, 8),
+            (47, 6),
+            (1, 1),
+            (0, 4),
+            (0, 3),
+            (0, 3),
+            (0, 5),
+            (0, 1),
+            (0, 1),
+            (0, 3),
+            (0, 4),
+            (0, 2),
+            (0, 1),
+            (0, 1),
+        ]),
+    )
+}
+
+/// A frame header under `sequence`: `frame_type` 0 (key) or 2 (intra
+/// only), frame id `id`, `tiles` tile columns.
+fn header(frame_type: u32, show: bool, showable: bool, id: u32, tiles: u32) -> Vec<(u32, u32)> {
+    let mut fields = vec![(0, 1), (frame_type, 2), (u32::from(show), 1)];
+    if !show {
+        fields.push((u32::from(showable), 1));
+    }
+    if !show || frame_type != 0 {
+        fields.push((1, 1));
+    }
+    fields.extend([(1, 1), (id, 3), (0, 1)]);
+    if !show || frame_type != 0 {
+        fields.push((1, 8));
+    }
+    fields.extend([(0, 1), (1, 1)]);
+    if tiles > 1 {
+        fields.extend([(1, 1), (0, 1), (0, 2)]);
+    }
+    fields.extend([
+        (32, 8),
+        (0, 3),
+        (0, 1),
+        (0, 1),
+        (0, 1),
+        (0, 12),
+        (0, 3),
+        (0, 1),
+        (0, 1),
+        (0, 1),
+    ]);
+    fields
+}
+
+fn show_existing(display_frame_id: u32) -> Vec<u8> {
+    obu(
+        FRAME_HEADER,
+        &payload(&[(1, 1), (0, 3), (display_frame_id, 3)]),
+    )
+}
+
+/// A shown key frame with id 1, then a hidden showable intra-only frame
+/// with id 2 in slot 0.
+fn with_hidden_frame() -> Parser {
+    let mut p = Parser::new(Limits::default());
+    p.read_obu(&obu(TD, &[])).unwrap();
+    p.read_obu(&sequence(64)).unwrap();
+    p.read_obu(&obu(FRAME_HEADER, &payload(&header(0, true, false, 1, 1))))
+        .unwrap();
+    p.read_obu(&obu(TILE_GROUP, &[0x80])).unwrap();
+    p.read_obu(&obu(TD, &[])).unwrap();
+    p.read_obu(&obu(FRAME_HEADER, &payload(&header(2, false, true, 2, 1))))
+        .unwrap();
+    p.read_obu(&obu(TILE_GROUP, &[0x80])).unwrap();
+    p
+}
+
+#[test]
+fn display_frame_id_must_be_the_shown_frames() {
+    assert!(matches!(
+        with_hidden_frame().read_obu(&show_existing(2)),
+        Ok((Obu::FrameHeader { shown: Some(_) }, _))
+    ));
+    assert!(with_hidden_frame().read_obu(&show_existing(3)).is_err());
+}
+
+#[test]
+fn a_frame_that_is_not_showable_is_not_shown_again() {
+    let mut p = Parser::new(Limits::default());
+    p.read_obu(&sequence(64)).unwrap();
+    p.read_obu(&obu(FRAME_HEADER, &payload(&header(0, true, false, 1, 1))))
+        .unwrap();
+    assert!(matches!(
+        p.read_obu(&obu(TILE_GROUP, &[0x80])),
+        Ok((Obu::TileGroup { shown: Some(_), .. }, _))
+    ));
+    p.read_obu(&obu(TD, &[])).unwrap();
+    assert!(p.read_obu(&show_existing(1)).is_err());
+}
+
+#[test]
+fn a_frame_obu_holds_every_tile() {
+    let mut p = Parser::new(Limits::default());
+    p.read_obu(&sequence(128)).unwrap();
+    let h = bits(&header(0, true, false, 1, 2), false);
+    let whole = obu(FRAME, &[h.as_slice(), &[0, 0, 0x80, 0x80]].concat());
+    assert!(matches!(
+        p.read_obu(&whole),
+        Ok((
+            Obu::TileGroup {
+                frame_complete: true,
+                tg_end: 1,
+                ..
+            },
+            _
+        ))
+    ));
+    p.read_obu(&obu(TD, &[])).unwrap();
+    let partial = obu(FRAME, &[h.as_slice(), &[0x80, 0x80]].concat());
+    assert!(p.read_obu(&partial).is_err());
+}
+
+#[test]
+fn known_metadata_ends_in_its_trailing_bits() {
+    let mut p = Parser::new(Limits::default());
+    assert!(matches!(
+        p.read_obu(&obu(METADATA, &[1, 0, 10, 0, 5, 0x80])),
+        Ok((Obu::Metadata(Metadata::HdrCll { .. }), _))
+    ));
+    assert!(p.read_obu(&obu(METADATA, &[1, 0, 10, 0, 5, 0])).is_err());
+}
+
+#[test]
+fn a_tile_list_ends_after_its_entries() {
+    let mut p = Parser::new(Limits::default());
+    let valid = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0x80];
+    assert!(matches!(
+        p.read_obu(&obu(TILE_LIST, &valid)),
+        Ok((Obu::TileList { tile_count: 1 }, _))
+    ));
+    assert!(
+        p.read_obu(&obu(TILE_LIST, &[valid.as_slice(), &[0x42]].concat()))
+            .is_err()
+    );
+}

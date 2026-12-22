@@ -28,6 +28,9 @@ pub(crate) struct RefSlot {
     pub(crate) mi_cols: u32,
     pub(crate) mi_rows: u32,
     pub(crate) frame_type: FrameType,
+    /// `showable_frame`, cleared once a key frame is shown by
+    /// `show_existing_frame`, which may show it at most once (6.8.2).
+    pub(crate) showable: bool,
     pub(crate) subsampling_x: bool,
     pub(crate) subsampling_y: bool,
     pub(crate) bit_depth: u8,
@@ -53,6 +56,7 @@ impl RefSlot {
         mi_cols: 0,
         mi_rows: 0,
         frame_type: FrameType::Key,
+        showable: false,
         subsampling_x: false,
         subsampling_y: false,
         bit_depth: 0,

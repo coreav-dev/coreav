@@ -3,6 +3,8 @@
 //! traced on every other run. The result is OBUs or errors, never a panic
 //! or an unbounded allocation; every OBU read takes at least one byte and
 //! no more than the unit holds, and every frame header is within the limits.
+//! Whatever came before, a temporal unit of a sequence header and a shown
+//! key frame then reads and shows that frame.
 //!
 //! The first byte turns tracing on when odd; then each unit is a 2-byte
 //! little-endian length and that many bytes.
@@ -43,4 +45,26 @@ fuzz_target!(|data: &[u8]| {
             unit = &unit[used..];
         }
     }
+    for (i, obu) in RECOVERY.iter().enumerate() {
+        let (read, used) = parser.read_obu(obu).expect("a fresh temporal unit reads");
+        assert_eq!(used, obu.len());
+        if i == RECOVERY.len() - 1 {
+            assert!(matches!(
+                read,
+                Obu::TileGroup {
+                    frame_complete: true,
+                    shown: Some(_),
+                    ..
+                }
+            ));
+        }
+    }
 });
+
+/// A temporal delimiter, a 64x48 still picture's sequence header, and a
+/// frame OBU of its key frame with a one-byte tile.
+const RECOVERY: [&[u8]; 3] = [
+    &[0x12, 0x00],
+    &[0x0a, 0x06, 0x18, 0x15, 0x7f, 0xbc, 0x00, 0x08],
+    &[0x32, 0x06, 0x12, 0x00, 0x00, 0x00, 0x00, 0xaa],
+];

@@ -8,28 +8,8 @@
 )]
 
 use coreav_av1::{Error, LimitKind, Limits, Obu, Parser};
-
-/// The fields, most significant bit first, then the trailing bits.
-fn payload(fields: &[(u32, u32)]) -> Vec<u8> {
-    let mut bits: Vec<bool> = fields
-        .iter()
-        .flat_map(|&(value, width)| (0..width).rev().map(move |i| value >> i & 1 == 1))
-        .collect();
-    bits.push(true);
-    while bits.len() % 8 != 0 {
-        bits.push(false);
-    }
-    bits.chunks(8)
-        .map(|byte| byte.iter().fold(0u8, |v, &b| v << 1 | u8::from(b)))
-        .collect()
-}
-
-/// An OBU of `obu_type` with a size field.
-fn obu(obu_type: u8, payload: &[u8]) -> Vec<u8> {
-    let mut out = vec![obu_type << 3 | 0b010, u8::try_from(payload.len()).unwrap()];
-    out.extend_from_slice(payload);
-    out
-}
+mod build;
+use build::{obu, payload};
 
 /// A reduced still picture header for 64x48 8-bit 4:2:0 (5.5).
 fn sequence_header() -> Vec<u8> {

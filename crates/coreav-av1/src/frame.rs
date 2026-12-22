@@ -445,6 +445,8 @@ pub(crate) struct Context<'s> {
     pub(crate) limits: &'s Limits,
     pub(crate) temporal_id: u8,
     pub(crate) spatial_id: u8,
+    /// `PrevFrameID`, unset for the first frame of a sequence.
+    pub(crate) prev_frame_id: Option<u32>,
 }
 
 fn get_relative_dist(seq: &SequenceHeader, a: u32, b: u32) -> i32 {
@@ -545,12 +547,23 @@ impl FrameHeader {
                 h.frame_to_show_map_idx = r.f(3, "frame_to_show_map_idx")? as u8;
                 h.frame_presentation_time = temporal_point_info(r, seq)?;
                 h.refresh_frame_flags = 0;
-                if let Some(id_len) = id_len {
-                    r.f(id_len, "display_frame_id")?;
-                }
+                let display_frame_id = match id_len {
+                    Some(id_len) => Some(r.f(id_len, "display_frame_id")?),
+                    None => None,
+                };
                 let slot = slot(refs, h.frame_to_show_map_idx);
                 if !slot.valid {
                     return Err(Error::Invalid("show_existing_frame names an empty slot"));
+                }
+                if display_frame_id.is_some_and(|id| id != slot.frame_id) {
+                    return Err(Error::Invalid(
+                        "display_frame_id differs from the shown frame's id",
+                    ));
+                }
+                if !slot.showable {
+                    return Err(Error::Invalid(
+                        "show_existing_frame names a frame that is not showable",
+                    ));
                 }
                 h.frame_type = slot.frame_type;
                 if h.frame_type == FrameType::Key {
@@ -603,6 +616,17 @@ impl FrameHeader {
         }
         if let (Some(id_len), Some((delta_minus_2, _))) = (id_len, seq.frame_id_numbers) {
             h.current_frame_id = r.f(id_len, "current_frame_id")?;
+            if let (false, Some(prev)) = (
+                h.frame_type == FrameType::Key && h.show_frame,
+                cx.prev_frame_id,
+            ) {
+                let diff = (h.current_frame_id + (1 << id_len) - prev) & ((1 << id_len) - 1);
+                if diff == 0 || diff >= 1 << (id_len - 1) {
+                    return Err(Error::Invalid(
+                        "current_frame_id does not follow PrevFrameID",
+                    ));
+                }
+            }
             mark_ref_frames(
                 refs,
                 h.current_frame_id,
@@ -645,6 +669,9 @@ impl FrameHeader {
         } else {
             r.f(8, "refresh_frame_flags")? as u8
         };
+        if h.frame_type == FrameType::IntraOnly && h.refresh_frame_flags == 0xFF {
+            return Err(Error::Invalid("an intra-only frame refreshes every slot"));
+        }
         if (!intra || h.refresh_frame_flags != all_frames)
             && h.error_resilient_mode
             && seq.enable_order_hint
@@ -673,8 +700,16 @@ impl FrameHeader {
                 if !short_signaling {
                     *idx = r.f(3, ("ref_frame_idx", i))? as u8;
                 }
-                if let (Some(_), Some((delta_minus_2, _))) = (id_len, seq.frame_id_numbers) {
-                    r.f(u32::from(delta_minus_2) + 2, ("delta_frame_id_minus_1", i))?;
+                if let (Some(id_len), Some((delta_minus_2, _))) = (id_len, seq.frame_id_numbers) {
+                    let delta =
+                        r.f(u32::from(delta_minus_2) + 2, ("delta_frame_id_minus_1", i))? + 1;
+                    let expected =
+                        (h.current_frame_id + (1 << id_len) - delta) & ((1 << id_len) - 1);
+                    if expected != slot(refs, *idx).frame_id {
+                        return Err(Error::Invalid(
+                            "a reference's frame id differs from expectedFrameId",
+                        ));
+                    }
                 }
             }
             for &idx in &h.ref_frame_idx {
@@ -830,6 +865,7 @@ impl FrameHeader {
             mi_cols: self.size.mi_cols,
             mi_rows: self.size.mi_rows,
             frame_type: self.frame_type,
+            showable: self.showable_frame,
             subsampling_x: seq.color.subsampling_x,
             subsampling_y: seq.color.subsampling_y,
             bit_depth: seq.color.bit_depth,

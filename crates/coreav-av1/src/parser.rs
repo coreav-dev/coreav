@@ -68,8 +68,8 @@ pub enum Obu {
         /// The frame it shows, when it completes a frame with `show_frame`.
         shown: Option<Shown>,
     },
-    /// A metadata OBU; `None` when its known syntax ends early.
-    Metadata(Option<Metadata>),
+    /// A metadata OBU.
+    Metadata(Metadata),
     /// A tile list OBU, which is parsed and not decoded.
     TileList {
         /// `tile_count_minus_1 + 1`.
@@ -104,6 +104,7 @@ pub struct Parser {
     refs: RefSlots,
     pending: Option<Pending>,
     last_header: Option<FrameHeader>,
+    prev_frame_id: Option<u32>,
     trace: Option<Vec<Element>>,
 }
 
@@ -117,6 +118,7 @@ impl Parser {
             refs: [RefSlot::EMPTY; 8],
             pending: None,
             last_header: None,
+            prev_frame_id: None,
             trace: None,
         }
     }
@@ -146,8 +148,10 @@ impl Parser {
     /// how many bytes it took. An OBU without a size field takes all of
     /// `data`.
     ///
-    /// After an error the stream's state is unspecified; decoding resumes
-    /// at the next key frame with a sequence header.
+    /// A temporal delimiter, a sequence header that starts a new sequence
+    /// and a shown key frame each end a frame whose tile groups did not all
+    /// arrive; that frame is not shown. After an error the stream's state
+    /// is unspecified; reading resumes at the next key frame.
     pub fn read_obu(&mut self, data: &[u8]) -> Result<(Obu, usize)> {
         let mut trace = self.trace.take();
         if let Some(trace) = trace.as_mut() {
@@ -192,17 +196,10 @@ impl Parser {
                 Obu::SequenceHeader
             }
             ObuType::TemporalDelimiter => {
-                if self.pending.is_some() {
-                    return Err(Error::Invalid("a temporal unit ends inside a frame"));
-                }
+                self.pending = None;
                 Obu::TemporalDelimiter
             }
             ObuType::FrameHeader | ObuType::Frame => {
-                if self.pending.is_some() {
-                    return Err(Error::Invalid(
-                        "a frame header before the last tile group of the frame before",
-                    ));
-                }
                 let sequence = self
                     .sequence
                     .ok_or(Error::Invalid("a frame header before any sequence header"))?;
@@ -211,11 +208,20 @@ impl Parser {
                     limits: &self.limits,
                     temporal_id,
                     spatial_id,
+                    prev_frame_id: self.prev_frame_id,
                 };
                 let mut refs = self.refs;
                 let start = r.position();
                 let frame = FrameHeader::parse(&mut r, &cx, &mut refs)?;
                 let header_bits = r.position() - start;
+                if self.pending.is_some()
+                    && !(frame.frame_type == FrameType::Key && frame.show_frame)
+                {
+                    return Err(Error::Invalid(
+                        "a frame header before the last tile group of the frame before",
+                    ));
+                }
+                self.pending = None;
                 if header.obu_type == ObuType::Frame && frame.show_existing_frame {
                     return Err(Error::Invalid("show_existing_frame in a frame OBU"));
                 }
@@ -234,6 +240,11 @@ impl Parser {
                 }
                 self.refs = refs;
                 self.last_header = Some(frame);
+                if sequence.frame_id_numbers.is_some()
+                    && (!frame.show_existing_frame || frame.frame_type == FrameType::Key)
+                {
+                    self.prev_frame_id = Some(frame.current_frame_id);
+                }
                 if frame.show_existing_frame {
                     let shown = self.wrapup(&frame, &sequence);
                     Obu::FrameHeader { shown }
@@ -245,7 +256,7 @@ impl Parser {
                         header_copy,
                     });
                     if header.obu_type == ObuType::Frame {
-                        self.tile_group(&mut r, &sequence)?
+                        self.tile_group(&mut r, &sequence, true)?
                     } else {
                         Obu::FrameHeader { shown: None }
                     }
@@ -280,9 +291,9 @@ impl Parser {
                 if self.pending.is_none() {
                     return Err(Error::Invalid("a tile group outside a frame"));
                 }
-                self.tile_group(&mut r, &sequence)?
+                self.tile_group(&mut r, &sequence, false)?
             }
-            ObuType::Metadata => Obu::Metadata(Metadata::parse(&mut r).ok()),
+            ObuType::Metadata => Obu::Metadata(Metadata::parse(&mut r)?),
             ObuType::TileList => tile_list(&mut r)?,
             ObuType::Padding => Obu::Padding,
             ObuType::Reserved(_) => Obu::Reserved,
@@ -296,19 +307,24 @@ impl Parser {
                 self.sequence = Some(sequence);
                 return Ok(());
             }
-            if self.pending.is_some() {
-                return Err(Error::Invalid("a new sequence header inside a frame"));
-            }
+            self.pending = None;
             self.refs = [RefSlot::EMPTY; 8];
         }
+        self.prev_frame_id = None;
         self.operating_point_idc = sequence.operating_points[0].idc;
         self.sequence = Some(sequence);
         Ok(())
     }
 
     /// `tile_group_obu( sz )` (5.11.1) up to the tile data: its header and
-    /// the tile sizes, which must fit the OBU.
-    fn tile_group(&mut self, r: &mut BitReader, sequence: &SequenceHeader) -> Result<Obu> {
+    /// the tile sizes, which must fit the OBU. In a frame OBU the group
+    /// holds every tile (6.11.1).
+    fn tile_group(
+        &mut self,
+        r: &mut BitReader,
+        sequence: &SequenceHeader,
+        frame_obu: bool,
+    ) -> Result<Obu> {
         let pending = self
             .pending
             .as_mut()
@@ -317,6 +333,11 @@ impl Parser {
         let num_tiles = t.num_tiles();
         let start_bits = r.position();
         let present = num_tiles > 1 && r.flag("tile_start_and_end_present_flag")?;
+        if present && frame_obu {
+            return Err(Error::Invalid(
+                "tile_start_and_end_present_flag in a frame OBU",
+            ));
+        }
         let (tg_start, tg_end) = if present {
             let tile_bits = t.tile_cols_log2 + t.tile_rows_log2;
             (r.f(tile_bits, "tg_start")?, r.f(tile_bits, "tg_end")?)
@@ -334,10 +355,12 @@ impl Parser {
         let _ = start_bits;
         for tile_num in tg_start..tg_end {
             let size =
-                r.le(t.tile_size_bytes, ("tile_size_minus_1", tile_num as usize))? as usize + 1;
-            let used = size + t.tile_size_bytes as usize;
+                u64::from(r.le(t.tile_size_bytes, ("tile_size_minus_1", tile_num as usize))?)
+                    + 1
+                    + u64::from(t.tile_size_bytes);
+            let used = usize::try_from(size).map_err(|_| Error::Truncated("a tile"))?;
             sz = sz.checked_sub(used).ok_or(Error::Truncated("a tile"))?;
-            r.seek(r.position() + size * 8);
+            r.seek(r.position() + (used - t.tile_size_bytes as usize) * 8);
         }
         if sz == 0 {
             return Err(Error::Truncated("the last tile of a tile group"));
@@ -366,7 +389,11 @@ impl Parser {
                 .refs
                 .get(usize::from(header.frame_to_show_map_idx))
                 .copied();
-            slot.unwrap_or(RefSlot::EMPTY)
+            let mut saved = slot.unwrap_or(RefSlot::EMPTY);
+            if saved.frame_type == FrameType::Key {
+                saved.showable = false;
+            }
+            saved
         } else {
             header.saved(sequence)
         };
@@ -406,6 +433,9 @@ fn tile_list(r: &mut BitReader) -> Result<Obu> {
             return Err(Error::Truncated("coded_tile_data"));
         }
         r.seek(r.position() + bytes * 8);
+    }
+    if r.remaining() != 0 {
+        return Err(Error::Invalid("bytes after the last tile list entry"));
     }
     Ok(Obu::TileList { tile_count })
 }
