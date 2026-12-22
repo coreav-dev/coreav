@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+"""Generate crates/coreav-av1/src/tables.rs from the AV1 specification.
+
+The specification is the HTML page gen_cdfs.py reads, pinned by the same
+SHA-256. Each table named in TABLES is found by its declaration in the
+specification's code blocks, its dimensions resolved with the constants of
+section 3 and of the tables that name values, its braces checked to nest
+exactly as those dimensions say, and symbolic entries such as BLOCK_8X8 or
+SIG_COEF_CONTEXTS_2D + 5 replaced by their values. Each scan table must be
+an ordering of its block's positions, and the pairs the scan table section
+lists as transposes must be transposes. The constants in CONSTANTS are
+written with the values the specification gives them.
+
+No table is typed by hand, and nothing comes from another implementation.
+
+    python3 -I crates/coreav-av1/tools/gen_tables.py --spec av1-spec.html \\
+        --out crates/coreav-av1/src/tables.rs [--check]
+
+With --check the file is compared, not written, and any difference fails
+(.github/workflows/av1-conformance.yml).
+"""
+import argparse
+import hashlib
+import os
+import re
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gen_cdfs  # noqa: E402
+from gen_cdfs import fail, initializer, shape_check  # noqa: E402
+
+GEOMETRY = [
+    "Mi_Width_Log2", "Mi_Height_Log2", "Num_4x4_Blocks_Wide", "Num_4x4_Blocks_High",
+    "Max_Tx_Size_Rect", "Max_Tx_Depth", "Partition_Subsize", "Subsampled_Size",
+    "Split_Tx_Size", "Tx_Size_Sqr", "Tx_Size_Sqr_Up", "Tx_Width", "Tx_Height",
+    "Tx_Width_Log2", "Tx_Height_Log2", "Adjusted_Tx_Size",
+]
+MODES = [
+    "Intra_Mode_Context", "Mode_To_Txfm", "Filter_Intra_Mode_To_Intra_Dir",
+    "Tx_Type_In_Set_Intra", "Tx_Type_Intra_Inv_Set1", "Tx_Type_Intra_Inv_Set2",
+]
+COEFFS = [
+    "Coeff_Base_Ctx_Offset", "Coeff_Base_Pos_Ctx_Offset", "Mag_Ref_Offset_With_Tx_Class",
+    "Sig_Ref_Diff_Offset",
+]
+SCAN_SIZES = ["4x4", "4x8", "8x4", "8x8", "8x16", "16x8", "16x16", "4x16", "16x4"]
+SCANS = (
+    [f"{kind}_Scan_{size}" for size in SCAN_SIZES for kind in ("Default", "Mrow", "Mcol")]
+    + [f"Default_Scan_{size}" for size in ("16x32", "32x16", "32x32", "8x32", "32x8")]
+)
+RESTORATION = [
+    "Wiener_Taps_Mid", "Wiener_Taps_Min", "Wiener_Taps_Max", "Wiener_Taps_K",
+    "Sgrproj_Xqd_Mid", "Sgrproj_Xqd_Min", "Sgrproj_Xqd_Max", "Sgr_Params",
+]
+TABLES = GEOMETRY + MODES + COEFFS + SCANS + RESTORATION
+
+# The element type of tables that must share one: every scan is read through
+# one slice type, and the restoration limits take part in signed arithmetic.
+TYPES = {**{name: "u16" for name in SCANS}, **{name: "i32" for name in RESTORATION}}
+
+# Tables whose text in the pinned page leaves out commas between entries on
+# separate lines, with the number of commas left out. A comma is restored
+# there only, and only as many as listed.
+MISSING_COMMAS = {"Split_Tx_Size": 1}
+
+CONSTANTS = [
+    # Block sizes (6.10.4) and partitions (6.10.4).
+    "BLOCK_INVALID", "BLOCK_4X4", "BLOCK_8X8", "BLOCK_64X64", "BLOCK_128X128",
+    "PARTITION_NONE", "PARTITION_HORZ", "PARTITION_VERT", "PARTITION_SPLIT", "PARTITION_HORZ_A",
+    "PARTITION_HORZ_B", "PARTITION_VERT_A", "PARTITION_VERT_B", "PARTITION_HORZ_4",
+    "PARTITION_VERT_4",
+    # Transform sizes, sets, types and classes.
+    "TX_4X4", "TX_16X16", "TX_32X32", "TX_64X64", "TX_16X32", "TX_32X16",
+    "TX_16X64", "TX_64X16", "TX_SET_DCTONLY", "TX_SET_INTRA_1", "TX_SET_INTRA_2", "DCT_DCT",
+    "IDTX", "V_DCT", "H_DCT", "V_ADST", "H_ADST", "V_FLIPADST", "H_FLIPADST", "TX_CLASS_2D",
+    "TX_CLASS_HORIZ", "TX_CLASS_VERT",
+    # Intra modes.
+    "DC_PRED", "V_PRED", "D67_PRED", "UV_CFL_PRED", "CFL_SIGN_ZERO",
+    # Coefficients.
+    "NUM_BASE_LEVELS", "COEFF_BASE_RANGE", "BR_CDF_SIZE", "SIG_COEF_CONTEXTS",
+    "SIG_COEF_CONTEXTS_EOB", "SIG_REF_DIFF_OFFSET_NUM",
+    # Segmentation, deltas and filters.
+    "SEG_LVL_SKIP", "DELTA_Q_SMALL", "DELTA_LF_SMALL", "MAX_LOOP_FILTER",
+    "FRAME_LF_COUNT", "RESTORE_NONE", "RESTORE_WIENER", "RESTORE_SGRPROJ", "SUPERRES_NUM",
+    "SGRPROJ_PARAMS_BITS", "SGRPROJ_PRJ_SUBEXP_K", "SGRPROJ_PRJ_BITS", "MI_SIZE",
+]
+
+
+def declarations(code):
+    """Every table declaration of the code blocks: name -> (dimension text, initializer text)."""
+    text = "\n".join(re.sub(r"//[^\n]*", "", block) for block in code)
+    out = {}
+    for m in re.finditer(r"\b([A-Z][A-Za-z0-9_]*)\s*((?:\[[^\]]*\]\s*)+)=\s*\{", text):
+        start = m.end() - 1
+        depth = 0
+        for end in range(start, len(text)):
+            depth += {"{": 1, "}": -1}.get(text[end], 0)
+            if depth == 0:
+                break
+        else:
+            fail(f"{m.group(1)}: unbalanced braces")
+        out.setdefault(m.group(1), []).append((m.group(2), text[start:end + 1]))
+    return out
+
+
+def restore_commas(name, body):
+    want = MISSING_COMMAS.get(name, 0)
+    fixed, count = re.subn(r"(\w)([ \t]*\n\s*)(?=\w)", r"\1,\2", body)
+    if count != want:
+        fail(f"{name}: {count} entries without a comma between them, {want} expected")
+    return fixed
+
+
+def table(name, decls, names):
+    found = decls.get(name)
+    if not found:
+        fail(f"{name}: no declaration")
+    if len(found) > 1:
+        fail(f"{name} declared {len(found)} times")
+    dims_text, body = found[0]
+    dims = [gen_cdfs.evaluate(d, names) for d in re.findall(r"\[([^\]]*)\]", dims_text)]
+    body = restore_commas(name, body)
+    values = initializer(body, names)
+    shape_check(name, values, dims)
+    return dims, values
+
+
+def flat(values):
+    if isinstance(values, int):
+        return [values]
+    return [x for v in values for x in flat(v)]
+
+
+def scan_checks(tables, rows):
+    for name in SCANS:
+        w, h = (int(x) for x in name.rsplit("_", 1)[1].split("x"))
+        dims, values = tables[name]
+        if dims != [w * h] or sorted(values) != list(range(w * h)):
+            fail(f"{name} is not an ordering of the {w * h} positions of a {w}x{h} block")
+    pairs = 0
+    for row in rows:
+        if len(row) == 2 and "_Scan_" in row[0] and "_Scan_" in row[1]:
+            a, b = row
+            if a not in tables or b not in tables:
+                continue
+            w, h = (int(x) for x in a.rsplit("_", 1)[1].split("x"))
+            ta, tb = tables[a][1], tables[b][1]
+            for pos in range(w * h):
+                if (ta[pos] % w, ta[pos] // w) != (tb[pos] // h, tb[pos] % h):
+                    fail(f"{a} and {b} are listed as transposes but are not")
+            pairs += 1
+    if pairs < 10:
+        fail(f"only {pairs} transposed scan pairs were checked")
+
+
+def rust_type(name, values):
+    lo, hi = min(flat(values)), max(flat(values))
+    if name in TYPES:
+        return TYPES[name]
+    for t, a, b in (("u8", 0, 255), ("i8", -128, 127), ("u16", 0, 65535), ("i16", -32768, 32767)):
+        if a <= lo and hi <= b:
+            return t
+    return "i32"
+
+
+def rust_dims(t, dims):
+    for d in reversed(dims):
+        t = f"[{t}; {d}]"
+    return t
+
+
+def rust_values(values, indent):
+    if isinstance(values[0], int):
+        items = [str(v) for v in values]
+        if len(items) <= 16:
+            return "[" + ", ".join(items) + "]"
+        pad = " " * (indent + 4)
+        lines = [pad + ", ".join(items[i:i + 16]) + "," for i in range(0, len(items), 16)]
+        return "[\n" + "\n".join(lines) + "\n" + " " * indent + "]"
+    pad = " " * (indent + 4)
+    inner = ",\n".join(pad + rust_values(v, indent + 4) for v in values)
+    return "[\n" + inner + ",\n" + " " * indent + "]"
+
+
+def render(tables, names, spec_sha):
+    out = []
+    w = out.append
+    w("// @generated by crates/coreav-av1/tools/gen_tables.py from the AV1 Bitstream & Decoding")
+    w("// Process Specification (version 1.0.0 with Errata 1), HTML sha256")
+    w(f"// {spec_sha}. Do not edit by hand.")
+    w("")
+    w("//! The specification's constants and lookup tables that tile decoding reads:")
+    w("//! block and transform geometry, mode and transform type mappings, the")
+    w("//! coefficient context offsets, the scans, and the loop restoration limits.")
+    w("")
+    for name in CONSTANTS:
+        if name not in names:
+            fail(f"constant {name} has no value")
+        w(f"/// `{name}`.")
+        w(f"pub(crate) const {name}: usize = {names[name]};")
+    for name, (dims, values) in tables.items():
+        w("")
+        w(f"/// `{name}`.")
+        w("#[rustfmt::skip]")
+        w(f"pub(crate) static {name.upper()}: {rust_dims(rust_type(name, values), dims)} = {rust_values(values, 0)};")
+    return "\n".join(out) + "\n"
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--spec", required=True, help=f"the HTML page of {gen_cdfs.SPEC_URL}")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--check", action="store_true", help="compare with --out instead of writing it")
+    args = ap.parse_args()
+    with open(args.spec, "rb") as f:
+        raw = f.read()
+    sha = hashlib.sha256(raw).hexdigest()
+    if sha != gen_cdfs.SPEC_SHA256:
+        fail(f"{args.spec} has sha256 {sha}, not the pinned {gen_cdfs.SPEC_SHA256}")
+    spec = gen_cdfs.Spec()
+    spec.feed(raw.decode("utf-8"))
+    spec.close()
+    names = gen_cdfs.constants(spec.tables)
+    decls = declarations(spec.code)
+    tables = {name: table(name, decls, names) for name in TABLES}
+    scan_checks(tables, [row for rows in spec.tables for row in rows])
+    text = render(tables, names, sha)
+    if args.check:
+        try:
+            with open(args.out, encoding="utf-8") as f:
+                current = f.read()
+        except FileNotFoundError:
+            current = None
+        if current != text:
+            fail(f"{args.out} is not what the specification gives; rerun without --check")
+        print(f"{args.out}: {len(tables)} tables and {len(CONSTANTS)} constants match the specification")
+    else:
+        with open(args.out, "w", encoding="utf-8") as f:
+            f.write(text)
+        print(f"wrote {args.out}: {len(tables)} tables, {len(CONSTANTS)} constants")
+
+
+if __name__ == "__main__":
+    main()

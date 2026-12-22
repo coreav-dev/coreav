@@ -2,7 +2,8 @@
 
 use core::fmt;
 
-/// Which limit of [`crate::Limits`] a stream exceeded.
+/// Which limit of [`crate::Limits`] a stream exceeded, or the memory it
+/// needed that could not be allocated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LimitKind {
     /// `max_width`: luma samples across one frame (`UpscaledWidth`).
@@ -11,6 +12,8 @@ pub enum LimitKind {
     Height,
     /// `max_pixels`: luma samples of one frame.
     Pixels,
+    /// The allocator refused the memory a frame's arrays need.
+    Memory,
 }
 
 impl LimitKind {
@@ -19,6 +22,7 @@ impl LimitKind {
             LimitKind::Width => "max_width",
             LimitKind::Height => "max_height",
             LimitKind::Pixels => "max_pixels",
+            LimitKind::Memory => "memory",
         }
     }
 }

@@ -10,6 +10,8 @@ use crate::metadata::Metadata;
 use crate::obu::{ObuHeader, ObuType};
 use crate::refs::{RefSlot, RefSlots};
 use crate::sequence::SequenceHeader;
+use crate::symbol::SymbolDecoder;
+use crate::tile::{FrameBlocks, decode_tile};
 use crate::trace::Element;
 
 /// A frame the stream shows: a frame with `show_frame` equal to 1 once its
@@ -42,6 +44,20 @@ pub struct Shown {
     pub spatial_id: u8,
 }
 
+/// What the decoder did with the tile data of a tile group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TileData {
+    /// Every tile of the group was decoded, and the exit process of each
+    /// found the padding the specification requires.
+    Decoded,
+    /// Not decoded: the frame is an inter frame, which this decoder does not
+    /// decode yet.
+    InterFrame,
+    /// Not decoded: the intra frame allows screen content tools (palette and
+    /// intra block copy), which this decoder does not decode yet.
+    ScreenContentTools,
+}
+
 /// What one OBU was, and what it completed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Obu {
@@ -67,6 +83,8 @@ pub enum Obu {
         frame_complete: bool,
         /// The frame it shows, when it completes a frame with `show_frame`.
         shown: Option<Shown>,
+        /// What was done with its tiles.
+        tile_data: TileData,
     },
     /// A metadata OBU.
     Metadata(Metadata),
@@ -84,12 +102,30 @@ pub enum Obu {
 }
 
 /// The frame between its header and its last tile group.
-#[derive(Clone, Copy)]
 struct Pending {
     header: FrameHeader,
     next_tile: u32,
     header_bits: usize,
     header_copy: [u8; HEADER_COPY_BYTES],
+    /// The arrays its tiles write and read, or why its tiles are not
+    /// decoded.
+    blocks: core::result::Result<FrameBlocks, TileData>,
+}
+
+/// Whether this decoder decodes the tiles of a frame with `header`, those
+/// of intra frames without screen content tools, with the arrays they
+/// need.
+fn decoded_tiles(header: &FrameHeader) -> Result<core::result::Result<FrameBlocks, TileData>> {
+    Ok(if !header.frame_type.is_intra() {
+        Err(TileData::InterFrame)
+    } else if header.allow_screen_content_tools {
+        Err(TileData::ScreenContentTools)
+    } else {
+        Ok(FrameBlocks::new(
+            header.size.mi_rows as usize,
+            header.size.mi_cols as usize,
+        )?)
+    })
 }
 
 /// The bytes of an uncompressed header kept to check its copies.
@@ -238,6 +274,11 @@ impl Parser {
                 } else {
                     r.byte_alignment()?;
                 }
+                let blocks = if frame.show_existing_frame {
+                    Err(TileData::InterFrame)
+                } else {
+                    decoded_tiles(&frame)?
+                };
                 self.refs = refs;
                 self.last_header = Some(frame);
                 if sequence.frame_id_numbers.is_some()
@@ -254,9 +295,10 @@ impl Parser {
                         next_tile: 0,
                         header_bits,
                         header_copy,
+                        blocks,
                     });
                     if header.obu_type == ObuType::Frame {
-                        self.tile_group(&mut r, &sequence, true)?
+                        self.tile_group(&mut r, obu, &sequence, true)?
                     } else {
                         Obu::FrameHeader { shown: None }
                     }
@@ -291,7 +333,7 @@ impl Parser {
                 if self.pending.is_none() {
                     return Err(Error::Invalid("a tile group outside a frame"));
                 }
-                self.tile_group(&mut r, &sequence, false)?
+                self.tile_group(&mut r, obu, &sequence, false)?
             }
             ObuType::Metadata => Obu::Metadata(Metadata::parse(&mut r)?),
             ObuType::TileList => tile_list(&mut r)?,
@@ -316,12 +358,14 @@ impl Parser {
         Ok(())
     }
 
-    /// `tile_group_obu( sz )` (5.11.1) up to the tile data: its header and
-    /// the tile sizes, which must fit the OBU. In a frame OBU the group
-    /// holds every tile (6.11.1).
+    /// `tile_group_obu( sz )` (5.11.1) of the OBU `obu`, which `r` reads:
+    /// its header, the tile sizes, which must fit the OBU, and each tile,
+    /// decoded with exactly its bytes when the frame's tiles are decoded. In
+    /// a frame OBU the group holds every tile (6.11.1).
     fn tile_group(
         &mut self,
         r: &mut BitReader,
+        obu: &[u8],
         sequence: &SequenceHeader,
         frame_obu: bool,
     ) -> Result<Obu> {
@@ -353,18 +397,38 @@ impl Parser {
         r.byte_alignment()?;
         let mut sz = r.remaining() / 8;
         let _ = start_bits;
-        for tile_num in tg_start..tg_end {
-            let size =
-                u64::from(r.le(t.tile_size_bytes, ("tile_size_minus_1", tile_num as usize))?)
-                    + 1
-                    + u64::from(t.tile_size_bytes);
-            let used = usize::try_from(size).map_err(|_| Error::Truncated("a tile"))?;
-            sz = sz.checked_sub(used).ok_or(Error::Truncated("a tile"))?;
-            r.seek(r.position() + (used - t.tile_size_bytes as usize) * 8);
+        for tile_num in tg_start..=tg_end {
+            let tile_size = if tile_num == tg_end {
+                if sz == 0 {
+                    return Err(Error::Truncated("the last tile of a tile group"));
+                }
+                sz
+            } else {
+                let size =
+                    u64::from(r.le(t.tile_size_bytes, ("tile_size_minus_1", tile_num as usize))?)
+                        + 1;
+                let size = usize::try_from(size).map_err(|_| Error::Truncated("a tile"))?;
+                sz = size
+                    .checked_add(t.tile_size_bytes as usize)
+                    .and_then(|used| sz.checked_sub(used))
+                    .ok_or(Error::Truncated("a tile"))?;
+                size
+            };
+            let start = r.position() / 8;
+            let end = start
+                .checked_add(tile_size)
+                .ok_or(Error::Truncated("a tile"))?;
+            let tile = obu.get(start..end).ok_or(Error::Truncated("a tile"))?;
+            r.seek(end * 8);
+            if let Ok(blocks) = pending.blocks.as_mut() {
+                let sd = SymbolDecoder::init_symbol(tile, pending.header.disable_cdf_update);
+                decode_tile(sd, sequence, &pending.header, blocks, tile_num)?.exit_symbol()?;
+            }
         }
-        if sz == 0 {
-            return Err(Error::Truncated("the last tile of a tile group"));
-        }
+        let tile_data = match &pending.blocks {
+            Ok(_) => TileData::Decoded,
+            Err(not_decoded) => *not_decoded,
+        };
         pending.next_tile = tg_end + 1;
         let frame_complete = tg_end == num_tiles - 1;
         let mut shown = None;
@@ -378,6 +442,7 @@ impl Parser {
             tg_end,
             frame_complete,
             shown,
+            tile_data,
         })
     }
 

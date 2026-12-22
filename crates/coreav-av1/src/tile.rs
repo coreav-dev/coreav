@@ -1,0 +1,1107 @@
+//! Tile decoding (sections 5.11 and 6.10) for intra frames: the partition
+//! walk, each block's mode info, transform size and residual, the CDEF,
+//! delta and loop restoration syntax, with the CDF selection of 8.3.2.
+
+use crate::cdf::{Cdfs, DEFAULT_INTRA_FRAME_Y_MODE_CDF};
+use crate::error::{Error, LimitKind, Result};
+use crate::frame::{FrameHeader, RestorationType, TxMode};
+use crate::sequence::SequenceHeader;
+use crate::symbol::Symbols;
+use crate::tables::{
+    BLOCK_4X4, BLOCK_8X8, BLOCK_64X64, BLOCK_128X128, BLOCK_INVALID, CFL_SIGN_ZERO, D67_PRED,
+    DC_PRED, DELTA_LF_SMALL, DELTA_Q_SMALL, FILTER_INTRA_MODE_TO_INTRA_DIR, FRAME_LF_COUNT,
+    INTRA_MODE_CONTEXT, MAX_LOOP_FILTER, MAX_TX_DEPTH, MAX_TX_SIZE_RECT, MI_HEIGHT_LOG2, MI_SIZE,
+    MI_WIDTH_LOG2, NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE, PARTITION_HORZ, PARTITION_HORZ_4,
+    PARTITION_HORZ_A, PARTITION_HORZ_B, PARTITION_NONE, PARTITION_SPLIT, PARTITION_SUBSIZE,
+    PARTITION_VERT, PARTITION_VERT_4, PARTITION_VERT_A, PARTITION_VERT_B, RESTORE_NONE,
+    RESTORE_SGRPROJ, RESTORE_WIENER, SEG_LVL_SKIP, SGR_PARAMS, SGRPROJ_PARAMS_BITS,
+    SGRPROJ_PRJ_BITS, SGRPROJ_PRJ_SUBEXP_K, SGRPROJ_XQD_MAX, SGRPROJ_XQD_MID, SGRPROJ_XQD_MIN,
+    SPLIT_TX_SIZE, SUBSAMPLED_SIZE, SUPERRES_NUM, TX_4X4, TX_HEIGHT, TX_WIDTH, UV_CFL_PRED, V_PRED,
+    WIENER_TAPS_K, WIENER_TAPS_MAX, WIENER_TAPS_MID, WIENER_TAPS_MIN,
+};
+
+/// A vector of `len` copies of `value`, if `len` is known and the allocator
+/// gives the memory.
+fn filled<T: Clone>(len: Option<usize>, value: T) -> Result<Vec<T>> {
+    let len = len.ok_or(Error::Limit(LimitKind::Memory))?;
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(len)
+        .map_err(|_| Error::Limit(LimitKind::Memory))?;
+    values.resize(len, value);
+    Ok(values)
+}
+
+/// `SEG_LVL_ALT_Q`.
+const SEG_LVL_ALT_Q: usize = 0;
+
+/// The entry of `table` at `i`. Every index the decoder computes is in
+/// range; one that is not reads as 0.
+pub(crate) fn at<T: Copy + Default>(table: &[T], i: usize) -> T {
+    table.get(i).copied().unwrap_or_default()
+}
+
+/// The entry of `table` at `[i][j]`, as [`at`].
+pub(crate) fn at2<T: Copy + Default, const N: usize>(table: &[[T; N]], i: usize, j: usize) -> T {
+    table
+        .get(i)
+        .and_then(|row| row.get(j))
+        .copied()
+        .unwrap_or_default()
+}
+
+/// `Block_Width[ bSize ]`.
+pub(crate) fn block_width(b_size: usize) -> usize {
+    4 * usize::from(at(&NUM_4X4_BLOCKS_WIDE, b_size))
+}
+
+/// `Block_Height[ bSize ]`.
+pub(crate) fn block_height(b_size: usize) -> usize {
+    4 * usize::from(at(&NUM_4X4_BLOCKS_HIGH, b_size))
+}
+
+/// Reads a symbol with the CDF array `cdf`, which the CDF selection process
+/// chose by contexts the decoder computes.
+pub(crate) fn symbol<S: Symbols, const N: usize>(
+    sd: &mut S,
+    cdf: Option<&mut [u16; N]>,
+) -> Result<usize> {
+    cdf.map(|cdf| sd.read_symbol(cdf))
+        .ok_or(Error::Invalid("a symbol's context is out of range"))
+}
+
+/// What one 4x4 block of the frame holds once its block is decoded, as far
+/// as later blocks' contexts read it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ModeInfo {
+    /// `MiSizes`.
+    pub(crate) mi_size: u8,
+    /// `YModes`.
+    pub(crate) y_mode: u8,
+    /// `Skips`.
+    pub(crate) skip: bool,
+    /// `SegmentIds`.
+    pub(crate) segment_id: u8,
+    /// `InterTxSizes`.
+    pub(crate) inter_tx_size: u8,
+}
+
+/// The per-frame arrays that tiles write and read: the mode info of each
+/// 4x4 block and `cdef_idx` of each 64x64 block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FrameBlocks {
+    mi_rows: usize,
+    mi_cols: usize,
+    mi: Vec<ModeInfo>,
+    cdef_cols: usize,
+    cdef_idx: Vec<i8>,
+}
+
+impl FrameBlocks {
+    /// The arrays of a frame of `mi_rows` by `mi_cols` 4x4 blocks, or
+    /// `Error::Limit(LimitKind::Memory)` when they cannot be allocated.
+    pub(crate) fn new(mi_rows: usize, mi_cols: usize) -> Result<FrameBlocks> {
+        let cdef_cols = mi_cols.div_ceil(16);
+        Ok(FrameBlocks {
+            mi_rows,
+            mi_cols,
+            mi: filled(mi_rows.checked_mul(mi_cols), ModeInfo::default())?,
+            cdef_cols,
+            cdef_idx: filled(mi_rows.div_ceil(16).checked_mul(cdef_cols), -1)?,
+        })
+    }
+
+    /// The mode info at a position inside the frame.
+    pub(crate) fn mi(&self, row: usize, col: usize) -> ModeInfo {
+        if row < self.mi_rows && col < self.mi_cols {
+            at(&self.mi, row * self.mi_cols + col)
+        } else {
+            ModeInfo::default()
+        }
+    }
+
+    /// Sets the 4x4 blocks of a `rows` by `cols` area that lie inside the
+    /// frame.
+    fn fill(
+        &mut self,
+        row: usize,
+        col: usize,
+        rows: usize,
+        cols: usize,
+        f: impl Fn(&mut ModeInfo),
+    ) {
+        let cols = cols.min(self.mi_cols.saturating_sub(col));
+        for r in row..(row + rows).min(self.mi_rows) {
+            let start = r * self.mi_cols + col;
+            for mi in self.mi.iter_mut().skip(start).take(cols) {
+                f(mi);
+            }
+        }
+    }
+
+    fn cdef_slot(&mut self, row: usize, col: usize) -> Option<&mut i8> {
+        if row >= self.mi_rows || col >= self.mi_cols {
+            return None;
+        }
+        self.cdef_idx
+            .get_mut((row / 16) * self.cdef_cols + col / 16)
+    }
+}
+
+/// The variables the syntax of one block sets and its later syntax reads.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Block {
+    pub(crate) mi_row: usize,
+    pub(crate) mi_col: usize,
+    pub(crate) mi_size: usize,
+    pub(crate) has_chroma: bool,
+    pub(crate) avail_u: bool,
+    pub(crate) avail_l: bool,
+    pub(crate) skip: bool,
+    pub(crate) segment_id: usize,
+    pub(crate) lossless: bool,
+    pub(crate) y_mode: usize,
+    pub(crate) uv_mode: usize,
+    pub(crate) use_filter_intra: bool,
+    pub(crate) filter_intra_mode: usize,
+    pub(crate) tx_size: usize,
+}
+
+/// One tile being decoded: its symbols and CDF arrays, the frame's arrays,
+/// and the contexts the specification keeps per tile.
+pub(crate) struct Tile<'a, S> {
+    pub(crate) sd: S,
+    pub(crate) cdf: Box<Cdfs>,
+    pub(crate) intra_frame_y_mode_cdf: [[[u16; 14]; 5]; 5],
+    pub(crate) seq: &'a SequenceHeader,
+    pub(crate) hdr: &'a FrameHeader,
+    pub(crate) blocks: &'a mut FrameBlocks,
+    pub(crate) mi_row_start: usize,
+    pub(crate) mi_row_end: usize,
+    pub(crate) mi_col_start: usize,
+    pub(crate) mi_col_end: usize,
+    pub(crate) mi_rows: usize,
+    pub(crate) mi_cols: usize,
+    pub(crate) num_planes: usize,
+    pub(crate) sub_x: usize,
+    pub(crate) sub_y: usize,
+    /// `AboveLevelContext`, `AboveDcContext`, `LeftLevelContext` and
+    /// `LeftDcContext`, per plane, indexed by the frame's 4x4 columns or
+    /// rows of the plane.
+    pub(crate) above_level: [Vec<u8>; 3],
+    pub(crate) above_dc: [Vec<u8>; 3],
+    pub(crate) left_level: [Vec<u8>; 3],
+    pub(crate) left_dc: [Vec<u8>; 3],
+    /// `Quant`.
+    pub(crate) quant: Vec<i32>,
+    read_deltas: bool,
+    current_q_index: i32,
+    delta_lf: [i32; FRAME_LF_COUNT],
+    ref_lr_wiener: [[[i32; 3]; 2]; 3],
+    ref_sgr_xqd: [[i32; 2]; 3],
+}
+
+/// Decodes the tile `tile_num` of an intra frame from `sd`, which holds
+/// its bytes: `CurrentQIndex = base_q_idx`, then `decode_tile( )`
+/// (5.11.2), with the tile's own copy of the frame's CDF arrays. An intra
+/// frame's arrays are those `init_non_coeff_cdfs` and `init_coeff_cdfs`
+/// set, since its `primary_ref_frame` is `PRIMARY_REF_NONE`. The caller
+/// runs the exit process.
+pub(crate) fn decode_tile<S: Symbols>(
+    sd: S,
+    seq: &SequenceHeader,
+    hdr: &FrameHeader,
+    blocks: &mut FrameBlocks,
+    tile_num: u32,
+) -> Result<S> {
+    if !hdr.frame_type.is_intra() || hdr.allow_screen_content_tools {
+        return Err(Error::Unsupported(
+            "tile data of inter frames and of screen content",
+        ));
+    }
+    let t = &hdr.tile_info;
+    let tile_cols = t.tile_cols.max(1);
+    let (tile_row, tile_col) = (
+        (tile_num / tile_cols) as usize,
+        (tile_num % tile_cols) as usize,
+    );
+    let mi_rows = hdr.size.mi_rows as usize;
+    let mi_cols = hdr.size.mi_cols as usize;
+    let edge = |starts: &[u32], i: usize| at(starts, i) as usize;
+    let planes = || std::array::from_fn(|_| vec![0u8; mi_cols + 32]);
+    let rows = || std::array::from_fn(|_| vec![0u8; mi_rows + 32]);
+    let mut tile = Tile {
+        sd,
+        cdf: Box::new(Cdfs::new(hdr.quantization.base_q_idx)),
+        intra_frame_y_mode_cdf: DEFAULT_INTRA_FRAME_Y_MODE_CDF,
+        seq,
+        hdr,
+        blocks,
+        mi_row_start: edge(&t.mi_row_starts, tile_row),
+        mi_row_end: edge(&t.mi_row_starts, tile_row + 1).min(mi_rows),
+        mi_col_start: edge(&t.mi_col_starts, tile_col),
+        mi_col_end: edge(&t.mi_col_starts, tile_col + 1).min(mi_cols),
+        mi_rows,
+        mi_cols,
+        num_planes: seq.color.num_planes(),
+        sub_x: usize::from(seq.color.subsampling_x),
+        sub_y: usize::from(seq.color.subsampling_y),
+        above_level: planes(),
+        above_dc: planes(),
+        left_level: rows(),
+        left_dc: rows(),
+        quant: vec![0; 1024],
+        read_deltas: false,
+        current_q_index: i32::from(hdr.quantization.base_q_idx),
+        delta_lf: [0; FRAME_LF_COUNT],
+        ref_lr_wiener: [[WIENER_TAPS_MID; 2]; 3],
+        ref_sgr_xqd: [SGRPROJ_XQD_MID; 3],
+    };
+    tile.decode_tile()?;
+    Ok(tile.sd)
+}
+
+impl<S: Symbols> Tile<'_, S> {
+    /// `decode_tile( )` (5.11.2). The above contexts, `DeltaLF`,
+    /// `RefSgrXqd` and `RefLrWiener` start as the tile's construction set
+    /// them.
+    fn decode_tile(&mut self) -> Result<()> {
+        let sb_size = if self.seq.use_128x128_superblock {
+            BLOCK_128X128
+        } else {
+            BLOCK_64X64
+        };
+        let sb_size4 = usize::from(at(&NUM_4X4_BLOCKS_WIDE, sb_size));
+        for r in (self.mi_row_start..self.mi_row_end).step_by(sb_size4) {
+            self.clear_left_context();
+            for c in (self.mi_col_start..self.mi_col_end).step_by(sb_size4) {
+                self.read_deltas = self.hdr.delta_q_present;
+                self.clear_cdef(r, c);
+                self.read_lr(r, c, sb_size);
+                self.decode_partition(r, c, sb_size)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `clear_left_context( )` (6.10.2).
+    fn clear_left_context(&mut self) {
+        for plane in self.left_level.iter_mut().chain(&mut self.left_dc) {
+            plane.fill(0);
+        }
+    }
+
+    /// `clear_cdef( r, c )` (5.11.55).
+    fn clear_cdef(&mut self, r: usize, c: usize) {
+        let mut clear = |row, col| {
+            if let Some(idx) = self.blocks.cdef_slot(row, col) {
+                *idx = -1;
+            }
+        };
+        clear(r, c);
+        if self.seq.use_128x128_superblock {
+            let cdef_size4 = usize::from(at(&NUM_4X4_BLOCKS_WIDE, BLOCK_64X64));
+            clear(r, c + cdef_size4);
+            clear(r + cdef_size4, c);
+            clear(r + cdef_size4, c + cdef_size4);
+        }
+    }
+
+    /// `is_inside( candidateR, candidateC )` (5.11.51), for positions above
+    /// or to the left of a block, which may be -1.
+    fn is_inside(&self, r: Option<usize>, c: Option<usize>) -> bool {
+        match (r, c) {
+            (Some(r), Some(c)) => {
+                (self.mi_col_start..self.mi_col_end).contains(&c)
+                    && (self.mi_row_start..self.mi_row_end).contains(&r)
+            }
+            _ => false,
+        }
+    }
+
+    /// `decode_partition( r, c, bSize )` (5.11.4).
+    fn decode_partition(&mut self, r: usize, c: usize, b_size: usize) -> Result<()> {
+        if r >= self.mi_rows || c >= self.mi_cols {
+            return Ok(());
+        }
+        let avail_u = self.is_inside(r.checked_sub(1), Some(c));
+        let avail_l = self.is_inside(Some(r), c.checked_sub(1));
+        let num4x4 = usize::from(at(&NUM_4X4_BLOCKS_WIDE, b_size));
+        let half_block4x4 = num4x4 >> 1;
+        let quarter_block4x4 = half_block4x4 >> 1;
+        let has_rows = (r + half_block4x4) < self.mi_rows;
+        let has_cols = (c + half_block4x4) < self.mi_cols;
+        let partition = if b_size < BLOCK_8X8 {
+            PARTITION_NONE
+        } else if has_rows && has_cols {
+            self.read_partition(r, c, b_size, avail_u, avail_l, None)?
+        } else if has_cols {
+            let split_or_horz = self.read_partition(r, c, b_size, avail_u, avail_l, Some(true))?;
+            if split_or_horz == 1 {
+                PARTITION_SPLIT
+            } else {
+                PARTITION_HORZ
+            }
+        } else if has_rows {
+            let split_or_vert = self.read_partition(r, c, b_size, avail_u, avail_l, Some(false))?;
+            if split_or_vert == 1 {
+                PARTITION_SPLIT
+            } else {
+                PARTITION_VERT
+            }
+        } else {
+            PARTITION_SPLIT
+        };
+        let sub_size = usize::from(at2(&PARTITION_SUBSIZE, partition, b_size));
+        let split_size = usize::from(at2(&PARTITION_SUBSIZE, PARTITION_SPLIT, b_size));
+        if sub_size >= BLOCK_INVALID || self.residual_size(sub_size, 1) >= BLOCK_INVALID {
+            return Err(Error::Invalid(
+                "a partition gives chroma blocks of an invalid size",
+            ));
+        }
+        let (h, q) = (half_block4x4, quarter_block4x4);
+        match partition {
+            PARTITION_NONE => self.decode_block(r, c, sub_size)?,
+            PARTITION_HORZ => {
+                self.decode_block(r, c, sub_size)?;
+                if has_rows {
+                    self.decode_block(r + h, c, sub_size)?;
+                }
+            }
+            PARTITION_VERT => {
+                self.decode_block(r, c, sub_size)?;
+                if has_cols {
+                    self.decode_block(r, c + h, sub_size)?;
+                }
+            }
+            PARTITION_SPLIT => {
+                self.decode_partition(r, c, sub_size)?;
+                self.decode_partition(r, c + h, sub_size)?;
+                self.decode_partition(r + h, c, sub_size)?;
+                self.decode_partition(r + h, c + h, sub_size)?;
+            }
+            PARTITION_HORZ_A => {
+                self.decode_block(r, c, split_size)?;
+                self.decode_block(r, c + h, split_size)?;
+                self.decode_block(r + h, c, sub_size)?;
+            }
+            PARTITION_HORZ_B => {
+                self.decode_block(r, c, sub_size)?;
+                self.decode_block(r + h, c, split_size)?;
+                self.decode_block(r + h, c + h, split_size)?;
+            }
+            PARTITION_VERT_A => {
+                self.decode_block(r, c, split_size)?;
+                self.decode_block(r + h, c, split_size)?;
+                self.decode_block(r, c + h, sub_size)?;
+            }
+            PARTITION_VERT_B => {
+                self.decode_block(r, c, sub_size)?;
+                self.decode_block(r, c + h, split_size)?;
+                self.decode_block(r + h, c + h, split_size)?;
+            }
+            PARTITION_HORZ_4 => {
+                for i in 0..4 {
+                    if i < 3 || r + q * 3 < self.mi_rows {
+                        self.decode_block(r + q * i, c, sub_size)?;
+                    }
+                }
+            }
+            _ => {
+                for i in 0..4 {
+                    if i < 3 || c + q * 3 < self.mi_cols {
+                        self.decode_block(r, c + q * i, sub_size)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `partition`, or with `horz` `split_or_horz` (true) or
+    /// `split_or_vert` (false), with the CDF selection of 8.3.2.
+    fn read_partition(
+        &mut self,
+        r: usize,
+        c: usize,
+        b_size: usize,
+        avail_u: bool,
+        avail_l: bool,
+        horz: Option<bool>,
+    ) -> Result<usize> {
+        let bsl = at(&MI_WIDTH_LOG2, b_size);
+        let above = avail_u
+            && at(
+                &MI_WIDTH_LOG2,
+                usize::from(self.blocks.mi(r - 1, c).mi_size),
+            ) < bsl;
+        let left = avail_l
+            && at(
+                &MI_HEIGHT_LOG2,
+                usize::from(self.blocks.mi(r, c - 1).mi_size),
+            ) < bsl;
+        let ctx = usize::from(left) * 2 + usize::from(above);
+        let cdf = &mut self.cdf;
+        let partition_cdf: &mut [u16] = match bsl {
+            1 => cdf.partition_w8.get_mut(ctx).map(|c| c.as_mut_slice()),
+            2 => cdf.partition_w16.get_mut(ctx).map(|c| c.as_mut_slice()),
+            3 => cdf.partition_w32.get_mut(ctx).map(|c| c.as_mut_slice()),
+            4 => cdf.partition_w64.get_mut(ctx).map(|c| c.as_mut_slice()),
+            _ => cdf.partition_w128.get_mut(ctx).map(|c| c.as_mut_slice()),
+        }
+        .ok_or(Error::Invalid("a symbol's context is out of range"))?;
+        let Some(horz) = horz else {
+            return Ok(self.sd.read_symbol(partition_cdf));
+        };
+        let p = |i: usize| i32::from(at(partition_cdf, i)) - i32::from(at(partition_cdf, i - 1));
+        let (summed, four) = if horz {
+            (
+                [
+                    PARTITION_VERT,
+                    PARTITION_SPLIT,
+                    PARTITION_HORZ_A,
+                    PARTITION_VERT_A,
+                    PARTITION_VERT_B,
+                ],
+                PARTITION_VERT_4,
+            )
+        } else {
+            (
+                [
+                    PARTITION_HORZ,
+                    PARTITION_SPLIT,
+                    PARTITION_HORZ_A,
+                    PARTITION_HORZ_B,
+                    PARTITION_VERT_A,
+                ],
+                PARTITION_HORZ_4,
+            )
+        };
+        let mut psum: i32 = summed.iter().map(|&i| p(i)).sum();
+        if b_size != BLOCK_128X128 {
+            psum += p(four);
+        }
+        let first = ((1 << 15) - psum).clamp(0, 1 << 15) as u16;
+        Ok(self.sd.read_symbol(&mut [first, 1 << 15, 0]))
+    }
+
+    /// `get_plane_residual_size( subsize, plane )` (5.11.38).
+    pub(crate) fn residual_size(&self, subsize: usize, plane: usize) -> usize {
+        let (sx, sy) = if plane > 0 {
+            (self.sub_x, self.sub_y)
+        } else {
+            (0, 0)
+        };
+        SUBSAMPLED_SIZE
+            .get(subsize)
+            .and_then(|s| s.get(sx))
+            .and_then(|s| s.get(sy))
+            .map_or(BLOCK_INVALID, |&b| usize::from(b))
+    }
+
+    /// `decode_block( r, c, subSize )` (5.11.5), for blocks of intra
+    /// frames, which have no palette or intra block copy.
+    fn decode_block(&mut self, r: usize, c: usize, sub_size: usize) -> Result<()> {
+        if self.sd.exhausted() {
+            return Err(Error::Invalid(
+                "a tile's symbols need more bits than the tile holds",
+            ));
+        }
+        let bw4 = usize::from(at(&NUM_4X4_BLOCKS_WIDE, sub_size));
+        let bh4 = usize::from(at(&NUM_4X4_BLOCKS_HIGH, sub_size));
+        let has_chroma = !(bh4 == 1 && self.sub_y == 1 && r & 1 == 0)
+            && !(bw4 == 1 && self.sub_x == 1 && c & 1 == 0)
+            && self.num_planes > 1;
+        let mut b = Block {
+            mi_row: r,
+            mi_col: c,
+            mi_size: sub_size,
+            has_chroma,
+            avail_u: self.is_inside(r.checked_sub(1), Some(c)),
+            avail_l: self.is_inside(Some(r), c.checked_sub(1)),
+            ..Block::default()
+        };
+        self.intra_frame_mode_info(&mut b)?;
+        self.read_block_tx_size(&mut b)?;
+        if b.skip {
+            self.reset_block_context(&b, bw4, bh4);
+        }
+        self.residual(&b)?;
+        let info = ModeInfo {
+            mi_size: b.mi_size as u8,
+            y_mode: b.y_mode as u8,
+            skip: b.skip,
+            segment_id: b.segment_id as u8,
+            inter_tx_size: b.tx_size as u8,
+        };
+        self.blocks.fill(r, c, bh4, bw4, |mi| *mi = info);
+        Ok(())
+    }
+
+    /// `reset_block_context( bw4, bh4 )` (5.11.5).
+    fn reset_block_context(&mut self, b: &Block, bw4: usize, bh4: usize) {
+        let planes = if b.has_chroma { 3 } else { 1 };
+        for plane in 0..planes {
+            let (sx, sy) = if plane > 0 {
+                (self.sub_x, self.sub_y)
+            } else {
+                (0, 0)
+            };
+            let cols = (b.mi_col >> sx)..((b.mi_col + bw4) >> sx);
+            let rows = (b.mi_row >> sy)..((b.mi_row + bh4) >> sy);
+            for ctx in [&mut self.above_level, &mut self.above_dc] {
+                if let Some(ctx) = ctx.get_mut(plane).and_then(|p| p.get_mut(cols.clone())) {
+                    ctx.fill(0);
+                }
+            }
+            for ctx in [&mut self.left_level, &mut self.left_dc] {
+                if let Some(ctx) = ctx.get_mut(plane).and_then(|p| p.get_mut(rows.clone())) {
+                    ctx.fill(0);
+                }
+            }
+        }
+    }
+
+    /// `intra_frame_mode_info( )` (5.11.7), without palettes: tiles of frames
+    /// with `allow_screen_content_tools` are not decoded yet.
+    fn intra_frame_mode_info(&mut self, b: &mut Block) -> Result<()> {
+        let pre_skip = self.hdr.segmentation.seg_id_pre_skip;
+        if pre_skip {
+            self.intra_segment_id(b)?;
+        }
+        self.read_skip(b)?;
+        if !pre_skip {
+            self.intra_segment_id(b)?;
+        }
+        self.read_cdef(b);
+        self.read_delta_qindex(b)?;
+        self.read_delta_lf(b)?;
+        self.read_deltas = false;
+        let above_mode = if b.avail_u {
+            self.blocks.mi(b.mi_row - 1, b.mi_col).y_mode
+        } else {
+            DC_PRED as u8
+        };
+        let left_mode = if b.avail_l {
+            self.blocks.mi(b.mi_row, b.mi_col - 1).y_mode
+        } else {
+            DC_PRED as u8
+        };
+        let above_ctx = usize::from(at(&INTRA_MODE_CONTEXT, usize::from(above_mode)));
+        let left_ctx = usize::from(at(&INTRA_MODE_CONTEXT, usize::from(left_mode)));
+        b.y_mode = symbol(
+            &mut self.sd,
+            self.intra_frame_y_mode_cdf
+                .get_mut(above_ctx)
+                .and_then(|c| c.get_mut(left_ctx)),
+        )?;
+        self.intra_angle_info(b, b.y_mode)?;
+        if b.has_chroma {
+            let cfl_allowed = if b.lossless {
+                self.residual_size(b.mi_size, 1) == BLOCK_4X4
+            } else {
+                block_width(b.mi_size).max(block_height(b.mi_size)) <= 32
+            };
+            b.uv_mode = if cfl_allowed {
+                symbol(&mut self.sd, self.cdf.uv_mode_cfl_allowed.get_mut(b.y_mode))?
+            } else {
+                symbol(
+                    &mut self.sd,
+                    self.cdf.uv_mode_cfl_not_allowed.get_mut(b.y_mode),
+                )?
+            };
+            if b.uv_mode == UV_CFL_PRED {
+                self.read_cfl_alphas()?;
+            }
+            self.intra_angle_info(b, b.uv_mode)?;
+        }
+        self.filter_intra_mode_info(b)
+    }
+
+    /// `intra_segment_id( )` (5.11.8).
+    fn intra_segment_id(&mut self, b: &mut Block) -> Result<()> {
+        b.segment_id = if self.hdr.segmentation.enabled {
+            self.read_segment_id(b)?
+        } else {
+            0
+        };
+        b.lossless = self.hdr.lossless_array.get(b.segment_id).copied() == Some(true);
+        Ok(())
+    }
+
+    /// `read_segment_id( )` (5.11.9).
+    fn read_segment_id(&mut self, b: &Block) -> Result<usize> {
+        let id = |r: usize, c: usize| i32::from(self.blocks.mi(r, c).segment_id);
+        let (r, c) = (b.mi_row, b.mi_col);
+        let prev_ul = if b.avail_u && b.avail_l {
+            id(r - 1, c - 1)
+        } else {
+            -1
+        };
+        let prev_u = if b.avail_u { id(r - 1, c) } else { -1 };
+        let prev_l = if b.avail_l { id(r, c - 1) } else { -1 };
+        let pred = if prev_u == -1 {
+            prev_l.max(0)
+        } else if prev_l == -1 || prev_ul == prev_u {
+            prev_u
+        } else {
+            prev_l
+        };
+        if b.skip {
+            return Ok(pred as usize);
+        }
+        let ctx = if prev_ul < 0 {
+            0
+        } else if prev_ul == prev_u && prev_ul == prev_l {
+            2
+        } else if prev_ul == prev_u || prev_ul == prev_l || prev_u == prev_l {
+            1
+        } else {
+            0
+        };
+        let coded = symbol(&mut self.sd, self.cdf.segment_id.get_mut(ctx))? as i32;
+        let last = i32::from(self.hdr.segmentation.last_active_seg_id);
+        let segment_id = neg_deinterleave(coded, pred, last + 1);
+        if !(0..=last).contains(&segment_id) {
+            return Err(Error::Invalid("segment_id is above LastActiveSegId"));
+        }
+        Ok(segment_id as usize)
+    }
+
+    /// `seg_feature_active( feature )` (5.11.14) for the block's segment.
+    fn seg_feature_active(&self, b: &Block, feature: usize) -> bool {
+        let s = &self.hdr.segmentation;
+        s.enabled && at2(&s.feature_enabled, b.segment_id, feature)
+    }
+
+    /// `read_skip( )` (5.11.11).
+    fn read_skip(&mut self, b: &mut Block) -> Result<()> {
+        b.skip =
+            if self.hdr.segmentation.seg_id_pre_skip && self.seg_feature_active(b, SEG_LVL_SKIP) {
+                true
+            } else {
+                let mut ctx = 0;
+                if b.avail_u {
+                    ctx += usize::from(self.blocks.mi(b.mi_row - 1, b.mi_col).skip);
+                }
+                if b.avail_l {
+                    ctx += usize::from(self.blocks.mi(b.mi_row, b.mi_col - 1).skip);
+                }
+                symbol(&mut self.sd, self.cdf.skip.get_mut(ctx))? == 1
+            };
+        Ok(())
+    }
+
+    /// `read_cdef( )` (5.11.56).
+    fn read_cdef(&mut self, b: &Block) {
+        if b.skip || self.hdr.coded_lossless || !self.seq.enable_cdef || self.hdr.allow_intrabc {
+            return;
+        }
+        let cdef_size4 = usize::from(at(&NUM_4X4_BLOCKS_WIDE, BLOCK_64X64));
+        let r = b.mi_row & !(cdef_size4 - 1);
+        let c = b.mi_col & !(cdef_size4 - 1);
+        if self.blocks.cdef_slot(r, c).is_some_and(|idx| *idx == -1) {
+            let idx = self.sd.read_literal(u32::from(self.hdr.cdef.bits)) as i8;
+            let w4 = usize::from(at(&NUM_4X4_BLOCKS_WIDE, b.mi_size));
+            let h4 = usize::from(at(&NUM_4X4_BLOCKS_HIGH, b.mi_size));
+            for i in (r..r + h4).step_by(cdef_size4) {
+                for j in (c..c + w4).step_by(cdef_size4) {
+                    if let Some(slot) = self.blocks.cdef_slot(i, j) {
+                        *slot = idx;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The superblock size, for the delta syntax.
+    fn sb_size(&self) -> usize {
+        if self.seq.use_128x128_superblock {
+            BLOCK_128X128
+        } else {
+            BLOCK_64X64
+        }
+    }
+
+    /// `read_delta_qindex( )` (5.11.12).
+    fn read_delta_qindex(&mut self, b: &Block) -> Result<()> {
+        if b.mi_size == self.sb_size() && b.skip {
+            return Ok(());
+        }
+        if self.read_deltas {
+            let mut delta_q_abs = symbol(&mut self.sd, Some(&mut self.cdf.delta_q))? as i32;
+            if delta_q_abs == DELTA_Q_SMALL as i32 {
+                let delta_q_rem_bits = self.sd.read_literal(3) + 1;
+                let delta_q_abs_bits = self.sd.read_literal(delta_q_rem_bits) as i32;
+                delta_q_abs = delta_q_abs_bits + (1 << delta_q_rem_bits) + 1;
+            }
+            if delta_q_abs != 0 {
+                let sign = self.sd.read_literal(1) == 1;
+                let reduced = if sign { -delta_q_abs } else { delta_q_abs };
+                self.current_q_index =
+                    (self.current_q_index + (reduced << self.hdr.delta_q_res)).clamp(1, 255);
+            }
+        }
+        Ok(())
+    }
+
+    /// `read_delta_lf( )` (5.11.13).
+    fn read_delta_lf(&mut self, b: &Block) -> Result<()> {
+        if b.mi_size == self.sb_size() && b.skip {
+            return Ok(());
+        }
+        if !(self.read_deltas && self.hdr.delta_lf_present) {
+            return Ok(());
+        }
+        let frame_lf_count = if !self.hdr.delta_lf_multi {
+            1
+        } else if self.num_planes > 1 {
+            FRAME_LF_COUNT
+        } else {
+            FRAME_LF_COUNT - 2
+        };
+        for i in 0..frame_lf_count {
+            let cdf = if self.hdr.delta_lf_multi {
+                self.cdf.delta_lf_multi.get_mut(i)
+            } else {
+                Some(&mut self.cdf.delta_lf)
+            };
+            let delta_lf_abs = symbol(&mut self.sd, cdf)? as i32;
+            let delta_lf_abs = if delta_lf_abs == DELTA_LF_SMALL as i32 {
+                let n = self.sd.read_literal(3) + 1;
+                let delta_lf_abs_bits = self.sd.read_literal(n) as i32;
+                delta_lf_abs_bits + (1 << n) + 1
+            } else {
+                delta_lf_abs
+            };
+            if delta_lf_abs != 0 {
+                let sign = self.sd.read_literal(1) == 1;
+                let reduced = if sign { -delta_lf_abs } else { delta_lf_abs };
+                if let Some(delta) = self.delta_lf.get_mut(i) {
+                    *delta = (*delta + (reduced << self.hdr.delta_lf_res))
+                        .clamp(-(MAX_LOOP_FILTER as i32), MAX_LOOP_FILTER as i32);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `intra_angle_info_y( )` and `intra_angle_info_uv( )` (5.11.42,
+    /// 5.11.43) for the block's luma or chroma `mode`.
+    fn intra_angle_info(&mut self, b: &Block, mode: usize) -> Result<()> {
+        if b.mi_size >= BLOCK_8X8 && (V_PRED..=D67_PRED).contains(&mode) {
+            symbol(&mut self.sd, self.cdf.angle_delta.get_mut(mode - V_PRED))?;
+        }
+        Ok(())
+    }
+
+    /// `read_cfl_alphas( )` (5.11.45).
+    fn read_cfl_alphas(&mut self) -> Result<()> {
+        let cfl_alpha_signs = symbol(&mut self.sd, Some(&mut self.cdf.cfl_sign))?;
+        let sign_u = (cfl_alpha_signs + 1) / 3;
+        let sign_v = (cfl_alpha_signs + 1) % 3;
+        if sign_u != CFL_SIGN_ZERO {
+            let ctx = (sign_u - 1) * 3 + sign_v;
+            symbol(&mut self.sd, self.cdf.cfl_alpha.get_mut(ctx))?;
+        }
+        if sign_v != CFL_SIGN_ZERO {
+            let ctx = (sign_v - 1) * 3 + sign_u;
+            symbol(&mut self.sd, self.cdf.cfl_alpha.get_mut(ctx))?;
+        }
+        Ok(())
+    }
+
+    /// `filter_intra_mode_info( )` (5.11.24); `PaletteSizeY` is 0.
+    fn filter_intra_mode_info(&mut self, b: &mut Block) -> Result<()> {
+        b.use_filter_intra = false;
+        if self.seq.enable_filter_intra
+            && b.y_mode == DC_PRED
+            && block_width(b.mi_size).max(block_height(b.mi_size)) <= 32
+        {
+            b.use_filter_intra =
+                symbol(&mut self.sd, self.cdf.filter_intra.get_mut(b.mi_size))? == 1;
+            if b.use_filter_intra {
+                b.filter_intra_mode = symbol(&mut self.sd, Some(&mut self.cdf.filter_intra_mode))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The intra prediction direction that selects the transform type's
+    /// CDF (8.3.2, `intra_tx_type`).
+    pub(crate) fn intra_dir(b: &Block) -> usize {
+        if b.use_filter_intra {
+            usize::from(at(&FILTER_INTRA_MODE_TO_INTRA_DIR, b.filter_intra_mode))
+        } else {
+            b.y_mode
+        }
+    }
+
+    /// `read_block_tx_size( )` (5.11.16) for an intra block: `read_tx_size(
+    /// 1 )` (5.11.15). `InterTxSizes` is set over the block with the rest of
+    /// its mode info.
+    fn read_block_tx_size(&mut self, b: &mut Block) -> Result<()> {
+        if b.lossless {
+            b.tx_size = TX_4X4;
+            return Ok(());
+        }
+        let max_rect_tx_size = usize::from(at(&MAX_TX_SIZE_RECT, b.mi_size));
+        let max_tx_depth = at(&MAX_TX_DEPTH, b.mi_size);
+        b.tx_size = max_rect_tx_size;
+        if b.mi_size > BLOCK_4X4 && self.hdr.tx_mode == TxMode::Select {
+            let ctx = self.tx_depth_ctx(b, max_rect_tx_size);
+            let cdf = &mut self.cdf;
+            let tx_depth = match max_tx_depth {
+                4 => symbol(&mut self.sd, cdf.tx_64x64.get_mut(ctx))?,
+                3 => symbol(&mut self.sd, cdf.tx_32x32.get_mut(ctx))?,
+                2 => symbol(&mut self.sd, cdf.tx_16x16.get_mut(ctx))?,
+                _ => symbol(&mut self.sd, cdf.tx_8x8.get_mut(ctx))?,
+            };
+            for _ in 0..tx_depth {
+                b.tx_size = usize::from(at(&SPLIT_TX_SIZE, b.tx_size));
+            }
+        }
+        Ok(())
+    }
+
+    /// The context of `tx_depth` (8.3.2) for an intra block, whose
+    /// neighbours in an intra frame are intra blocks.
+    fn tx_depth_ctx(&self, b: &Block, max_rect_tx_size: usize) -> usize {
+        let max_tx_width = at(&TX_WIDTH, max_rect_tx_size);
+        let max_tx_height = at(&TX_HEIGHT, max_rect_tx_size);
+        let above_w = if b.avail_u {
+            at(
+                &TX_WIDTH,
+                usize::from(self.blocks.mi(b.mi_row - 1, b.mi_col).inter_tx_size),
+            )
+        } else {
+            0
+        };
+        let left_h = if b.avail_l {
+            at(
+                &TX_HEIGHT,
+                usize::from(self.blocks.mi(b.mi_row, b.mi_col - 1).inter_tx_size),
+            )
+        } else {
+            0
+        };
+        usize::from(above_w >= max_tx_width) + usize::from(left_h >= max_tx_height)
+    }
+
+    /// `read_lr( r, c, bSize )` (5.11.57).
+    fn read_lr(&mut self, r: usize, c: usize, b_size: usize) {
+        if self.hdr.allow_intrabc {
+            return;
+        }
+        let w = usize::from(at(&NUM_4X4_BLOCKS_WIDE, b_size));
+        let h = usize::from(at(&NUM_4X4_BLOCKS_HIGH, b_size));
+        let lr = self.hdr.loop_restoration;
+        let size = self.hdr.size;
+        for plane in 0..self.num_planes {
+            let kind = at(&lr.types, plane);
+            if kind == RestorationType::None {
+                continue;
+            }
+            let (sx, sy) = if plane == 0 {
+                (0, 0)
+            } else {
+                (self.sub_x, self.sub_y)
+            };
+            let unit_size = usize::from(at(&lr.sizes, plane)).max(1);
+            let round2 = |x: u32, n: usize| ((x as usize) + ((1 << n) >> 1)) >> n;
+            let count = |frame_size: usize| ((frame_size + (unit_size >> 1)) / unit_size).max(1);
+            let unit_rows = count(round2(size.frame_height, sy));
+            let unit_cols = count(round2(size.upscaled_width, sx));
+            let unit_row_start = (r * (MI_SIZE >> sy)).div_ceil(unit_size);
+            let unit_row_end = unit_rows.min(((r + h) * (MI_SIZE >> sy)).div_ceil(unit_size));
+            let (numerator, denominator) = if size.use_superres {
+                (
+                    (MI_SIZE >> sx) * size.superres_denom as usize,
+                    unit_size * SUPERRES_NUM,
+                )
+            } else {
+                (MI_SIZE >> sx, unit_size)
+            };
+            let unit_col_start = (c * numerator).div_ceil(denominator);
+            let unit_col_end = unit_cols.min(((c + w) * numerator).div_ceil(denominator));
+            for _unit_row in unit_row_start..unit_row_end {
+                for _unit_col in unit_col_start..unit_col_end {
+                    self.read_lr_unit(plane, kind);
+                }
+            }
+        }
+    }
+
+    /// `read_lr_unit( plane, unitRow, unitCol )` (5.11.58), for a plane whose
+    /// `FrameRestorationType` is `kind`.
+    fn read_lr_unit(&mut self, plane: usize, kind: RestorationType) {
+        let sd = &mut self.sd;
+        let restoration_type = match kind {
+            RestorationType::Wiener => {
+                if sd.read_symbol(&mut self.cdf.use_wiener) == 1 {
+                    RESTORE_WIENER
+                } else {
+                    RESTORE_NONE
+                }
+            }
+            RestorationType::Sgrproj => {
+                if sd.read_symbol(&mut self.cdf.use_sgrproj) == 1 {
+                    RESTORE_SGRPROJ
+                } else {
+                    RESTORE_NONE
+                }
+            }
+            _ => sd.read_symbol(&mut self.cdf.restoration_type),
+        };
+        if restoration_type == RESTORE_WIENER {
+            let Some(refs) = self.ref_lr_wiener.get_mut(plane) else {
+                return;
+            };
+            for pass in refs.iter_mut() {
+                let first_coeff = usize::from(plane > 0);
+                for (j, reference) in pass.iter_mut().enumerate().skip(first_coeff) {
+                    let min = at(&WIENER_TAPS_MIN, j);
+                    let max = at(&WIENER_TAPS_MAX, j);
+                    let k = at(&WIENER_TAPS_K, j);
+                    *reference =
+                        decode_signed_subexp_with_ref_bool(sd, min, max + 1, k, *reference);
+                }
+            }
+        } else if restoration_type == RESTORE_SGRPROJ {
+            let lr_sgr_set = sd.read_literal(SGRPROJ_PARAMS_BITS as u32) as usize;
+            let Some(refs) = self.ref_sgr_xqd.get_mut(plane) else {
+                return;
+            };
+            for i in 0..2 {
+                let radius = at2(&SGR_PARAMS, lr_sgr_set, i * 2);
+                let min = at(&SGRPROJ_XQD_MIN, i);
+                let max = at(&SGRPROJ_XQD_MAX, i);
+                let v = if radius != 0 {
+                    decode_signed_subexp_with_ref_bool(
+                        sd,
+                        min,
+                        max + 1,
+                        SGRPROJ_PRJ_SUBEXP_K as i32,
+                        at(refs, i),
+                    )
+                } else if i == 1 {
+                    ((1 << SGRPROJ_PRJ_BITS) - at(refs, 0)).clamp(min, max)
+                } else {
+                    0
+                };
+                if let Some(reference) = refs.get_mut(i) {
+                    *reference = v;
+                }
+            }
+        }
+    }
+
+    /// `get_qindex( 1, segmentId )` (7.12.2) for the block's segment.
+    pub(crate) fn qindex_ignoring_delta(&self, b: &Block) -> i32 {
+        let base = i32::from(self.hdr.quantization.base_q_idx);
+        if self.seg_feature_active(b, SEG_LVL_ALT_Q) {
+            let data = i32::from(at2(
+                &self.hdr.segmentation.feature_data,
+                b.segment_id,
+                SEG_LVL_ALT_Q,
+            ));
+            (base + data).clamp(0, 255)
+        } else {
+            base
+        }
+    }
+}
+
+/// `neg_deinterleave( diff, ref, max )` (5.11.9).
+fn neg_deinterleave(diff: i32, r: i32, max: i32) -> i32 {
+    if r == 0 {
+        return diff;
+    }
+    if r >= max - 1 {
+        return max - diff - 1;
+    }
+    if 2 * r < max {
+        if diff <= 2 * r {
+            if diff & 1 == 1 {
+                return r + ((diff + 1) >> 1);
+            }
+            return r - (diff >> 1);
+        }
+        diff
+    } else {
+        if diff <= 2 * (max - r - 1) {
+            if diff & 1 == 1 {
+                return r + ((diff + 1) >> 1);
+            }
+            return r - (diff >> 1);
+        }
+        max - (diff + 1)
+    }
+}
+
+/// `NS( n )` (4.10.10) through the symbol decoder.
+fn read_ns<S: Symbols>(sd: &mut S, n: i32) -> i32 {
+    if n <= 1 {
+        return 0;
+    }
+    let w = n.ilog2() + 1;
+    let m = (1 << w) - n;
+    let v = sd.read_literal(w - 1) as i32;
+    if v < m {
+        return v;
+    }
+    let extra_bit = sd.read_literal(1) as i32;
+    (v << 1) - m + extra_bit
+}
+
+/// `inverse_recenter( r, v )` (5.9.29).
+fn inverse_recenter(r: i32, v: i32) -> i32 {
+    if v > 2 * r {
+        v
+    } else if v & 1 == 1 {
+        r - ((v + 1) >> 1)
+    } else {
+        r + (v >> 1)
+    }
+}
+
+/// `decode_signed_subexp_with_ref_bool( low, high, k, r )` (5.11.58).
+fn decode_signed_subexp_with_ref_bool<S: Symbols>(
+    sd: &mut S,
+    low: i32,
+    high: i32,
+    k: i32,
+    r: i32,
+) -> i32 {
+    let mx = high - low;
+    let r = r - low;
+    let v = decode_subexp_bool(sd, mx, k);
+    let x = if (r << 1) <= mx {
+        inverse_recenter(r, v)
+    } else {
+        mx - 1 - inverse_recenter(mx - 1 - r, v)
+    };
+    x + low
+}
+
+/// `decode_subexp_bool( numSyms, k )` (5.11.58).
+fn decode_subexp_bool<S: Symbols>(sd: &mut S, num_syms: i32, k: i32) -> i32 {
+    let mut i = 0;
+    let mut mk = 0;
+    loop {
+        let b2 = if i != 0 { k + i - 1 } else { k };
+        let a = 1 << b2;
+        if num_syms <= mk + 3 * a {
+            return read_ns(sd, num_syms - mk) + mk;
+        }
+        if sd.read_literal(1) == 1 {
+            i += 1;
+            mk += a;
+        } else {
+            return sd.read_literal(b2 as u32) as i32 + mk;
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

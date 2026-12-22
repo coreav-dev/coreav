@@ -22,6 +22,10 @@ const METADATA: u8 = 5;
 const FRAME: u8 = 6;
 const TILE_LIST: u8 = 8;
 
+/// A one-byte tile that every intra frame below decodes: its symbols fill
+/// each frame and its exit process finds the padding it needs.
+const TILE: u8 = 0x32;
+
 /// A reduced still picture header for 64x48 8-bit 4:2:0.
 fn still_sequence() -> Vec<u8> {
     obu(
@@ -102,7 +106,7 @@ fn a_bad_tile_group_ends_at_the_next_temporal_unit() {
     p.read_obu(&still_sequence()).unwrap();
     assert!(p.read_obu(&still_frame(&[])).is_err());
     p.read_obu(&obu(TD, &[])).unwrap();
-    assert!(shown(p.read_obu(&still_frame(&[0xAA]))));
+    assert!(shown(p.read_obu(&still_frame(&[TILE]))));
 }
 
 #[test]
@@ -112,7 +116,7 @@ fn a_lost_tile_group_ends_at_the_next_key_frame() {
     p.read_obu(&obu(FRAME_HEADER, &payload(&still_frame_fields())))
         .unwrap();
     p.read_obu(&still_sequence()).unwrap();
-    assert!(shown(p.read_obu(&still_frame(&[0xAA]))));
+    assert!(shown(p.read_obu(&still_frame(&[TILE]))));
 }
 
 /// A 64-or-128 by 48 sequence with 3-bit frame ids and 2-bit deltas,
@@ -197,11 +201,11 @@ fn with_hidden_frame() -> Parser {
     p.read_obu(&sequence(64)).unwrap();
     p.read_obu(&obu(FRAME_HEADER, &payload(&header(0, true, false, 1, 1))))
         .unwrap();
-    p.read_obu(&obu(TILE_GROUP, &[0x80])).unwrap();
+    p.read_obu(&obu(TILE_GROUP, &[TILE])).unwrap();
     p.read_obu(&obu(TD, &[])).unwrap();
     p.read_obu(&obu(FRAME_HEADER, &payload(&header(2, false, true, 2, 1))))
         .unwrap();
-    p.read_obu(&obu(TILE_GROUP, &[0x80])).unwrap();
+    p.read_obu(&obu(TILE_GROUP, &[TILE])).unwrap();
     p
 }
 
@@ -221,7 +225,7 @@ fn a_frame_that_is_not_showable_is_not_shown_again() {
     p.read_obu(&obu(FRAME_HEADER, &payload(&header(0, true, false, 1, 1))))
         .unwrap();
     assert!(matches!(
-        p.read_obu(&obu(TILE_GROUP, &[0x80])),
+        p.read_obu(&obu(TILE_GROUP, &[TILE])),
         Ok((Obu::TileGroup { shown: Some(_), .. }, _))
     ));
     p.read_obu(&obu(TD, &[])).unwrap();
@@ -233,7 +237,7 @@ fn a_frame_obu_holds_every_tile() {
     let mut p = Parser::new(Limits::default());
     p.read_obu(&sequence(128)).unwrap();
     let h = bits(&header(0, true, false, 1, 2), false);
-    let whole = obu(FRAME, &[h.as_slice(), &[0, 0, 0x80, 0x80]].concat());
+    let whole = obu(FRAME, &[h.as_slice(), &[0, 0, TILE, TILE]].concat());
     assert!(matches!(
         p.read_obu(&whole),
         Ok((
@@ -280,7 +284,7 @@ fn with_shown_key(id: u32) -> Parser {
     p.read_obu(&sequence(64)).unwrap();
     p.read_obu(&obu(FRAME_HEADER, &payload(&header(0, true, false, id, 1))))
         .unwrap();
-    p.read_obu(&obu(TILE_GROUP, &[0x80])).unwrap();
+    p.read_obu(&obu(TILE_GROUP, &[TILE])).unwrap();
     p.read_obu(&obu(TD, &[])).unwrap();
     p
 }
@@ -336,7 +340,7 @@ fn a_hidden_key_frame_is_shown_once_whatever_slot_names_it() {
     let mut p = with_shown_key(1);
     p.read_obu(&obu(FRAME_HEADER, &payload(&header(0, false, true, 2, 1))))
         .unwrap();
-    p.read_obu(&obu(TILE_GROUP, &[0x80])).unwrap();
+    p.read_obu(&obu(TILE_GROUP, &[TILE])).unwrap();
     assert!(matches!(
         p.read_obu(&show_existing(2)),
         Ok((Obu::FrameHeader { shown: Some(_) }, _))

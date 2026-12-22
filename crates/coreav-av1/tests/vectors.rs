@@ -1,7 +1,9 @@
 //! The test vectors of `tests/data/vectors.json` (`docs/design/av1-decoder.md`,
-//! milestone 1, gate G1): every OBU of every temporal unit parses to its
-//! end, and the frames the stream outputs, with their sizes, are the
-//! entries of the vector's published MD5 list.
+//! gates G1 and G2): every OBU of every temporal unit parses to its end,
+//! the tiles of every intra frame decode through their exit process, and
+//! the frames the stream outputs, with their sizes, are the entries of the
+//! vector's published MD5 list. Intra frames whose tiles are not decoded
+//! yet are counted and listed.
 //!
 //! The vectors are not committed. `COREAV_AV1_VECTORS` names a directory
 //! holding each vector and its `.md5` file, checked against the manifest's
@@ -16,7 +18,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use coreav_av1::{Limits, Obu, Parser};
+use coreav_av1::{Limits, Obu, Parser, TileData};
 mod common;
 use common::{ivf_packets, manifest, webm_packets};
 
@@ -56,11 +58,23 @@ const SPEC_LIMITS: Limits = Limits {
     max_pixels: 1 << 32,
 };
 
-/// The size of the frame each temporal unit outputs: the last one it shows,
-/// which is the highest spatial layer of the operating point.
-fn output_sizes(units: &[&[u8]]) -> Result<Vec<(u32, u32)>, coreav_av1::Error> {
+/// What reading a stream gave.
+#[derive(Default)]
+struct Read {
+    /// The size of the frame each temporal unit outputs: the last one it
+    /// shows, which is the highest spatial layer of the operating point.
+    sizes: Vec<(u32, u32)>,
+    /// The tiles decoded.
+    tiles: usize,
+    /// Each intra frame, by its number in decoding order, whose tiles were
+    /// not decoded, and why.
+    intra_not_decoded: Vec<(usize, TileData)>,
+}
+
+fn read(units: &[&[u8]]) -> Result<Read, coreav_av1::Error> {
     let mut parser = Parser::new(SPEC_LIMITS);
-    let mut sizes = Vec::new();
+    let mut read = Read::default();
+    let mut frames = 0;
     for unit in units {
         let mut rest = *unit;
         let mut last = None;
@@ -70,11 +84,29 @@ fn output_sizes(units: &[&[u8]]) -> Result<Vec<(u32, u32)>, coreav_av1::Error> {
             {
                 last = Some((f.width, f.height));
             }
+            if let Obu::TileGroup {
+                tg_start,
+                tg_end,
+                frame_complete,
+                tile_data,
+                ..
+            } = obu
+            {
+                match tile_data {
+                    TileData::Decoded => read.tiles += (tg_end - tg_start + 1) as usize,
+                    TileData::InterFrame => {}
+                    TileData::ScreenContentTools if frame_complete => {
+                        read.intra_not_decoded.push((frames, tile_data));
+                    }
+                    TileData::ScreenContentTools => {}
+                }
+                frames += usize::from(frame_complete);
+            }
             rest = &rest[used..];
         }
-        sizes.extend(last);
+        read.sizes.extend(last);
     }
-    Ok(sizes)
+    Ok(read)
 }
 
 #[expect(
@@ -92,7 +124,9 @@ fn vectors_dir() -> PathBuf {
 fn every_vector_parses_and_outputs_its_published_frames() {
     let dir = vectors_dir();
     let mut failures = Vec::new();
+    let mut not_decoded = Vec::new();
     let mut frames = 0;
+    let mut tiles = 0;
     let vectors = manifest();
     for (name, _) in &vectors {
         let data = std::fs::read(dir.join(name)).unwrap();
@@ -107,7 +141,15 @@ fn every_vector_parses_and_outputs_its_published_frames() {
         } else {
             ivf_packets(&data)
         };
-        match output_sizes(&units) {
+        let result =
+            read(&units).map(|r| {
+                tiles += r.tiles;
+                not_decoded.extend(r.intra_not_decoded.iter().map(|(frame, why)| {
+                    format!("{name}: intra frame {frame} not decoded: {why:?}")
+                }));
+                r.sizes
+            });
+        match result {
             Ok(sizes) if sizes == expected => frames += sizes.len(),
             Ok(sizes) => failures.push(format!(
                 "{name}: {} frames output, {} listed; first difference at {}",
@@ -127,5 +169,13 @@ fn every_vector_parses_and_outputs_its_published_frames() {
         vectors.len() - failures.len(),
         vectors.len()
     );
+    for line in &not_decoded {
+        println!("{line}");
+    }
+    println!(
+        "tiles: {tiles} decoded; {} intra frames not decoded",
+        not_decoded.len()
+    );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert!(tiles > 0, "no tile was decoded");
 }

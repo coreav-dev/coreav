@@ -10,6 +10,30 @@ const EC_PROB_SHIFT: u32 = 6;
 /// `EC_MIN_PROB`.
 const EC_MIN_PROB: u32 = 4;
 
+/// What the tile decoder reads its symbols from: the symbol decoder, or in
+/// tests an encoder that chooses each symbol and writes it.
+pub(crate) trait Symbols {
+    /// The symbol decoding process (8.2.6): the symbol of the `N` values
+    /// whose cumulative distribution is `cdf`, `N + 1` entries long. Adapts
+    /// `cdf` unless `disable_cdf_update`.
+    fn read_symbol(&mut self, cdf: &mut [u16]) -> usize;
+
+    /// Whether the symbols read so far already need more than the 14 bits
+    /// past the tile's end that the exit process allows, so that the tile
+    /// can only fail.
+    fn exhausted(&self) -> bool;
+
+    /// `read_bool( )` (8.2.3).
+    fn read_bool(&mut self) -> bool {
+        self.read_symbol(&mut [1 << 14, 1 << 15, 0]) == 1
+    }
+
+    /// `read_literal( n )` (8.2.5), for `n` up to 32.
+    fn read_literal(&mut self, n: u32) -> u32 {
+        (0..n).fold(0, |x, _| (x << 1) | u32::from(self.read_bool()))
+    }
+}
+
 /// The symbol decoder of one tile.
 pub(crate) struct SymbolDecoder<'a> {
     /// The tile's `sz` bytes.
@@ -58,55 +82,6 @@ impl<'a> SymbolDecoder<'a> {
         x
     }
 
-    /// The symbol decoding process (8.2.6): the symbol of the `N` values
-    /// whose cumulative distribution is `cdf`, `N + 1` entries long. Adapts
-    /// `cdf` unless `disable_cdf_update`.
-    pub(crate) fn read_symbol(&mut self, cdf: &mut [u16]) -> usize {
-        let n = cdf.len().saturating_sub(1);
-        let mut cur = self.symbol_range;
-        let mut prev;
-        let mut symbol = 0;
-        loop {
-            prev = cur;
-            // cdf[ N - 1 ] is 1 << 15, so the last symbol's `cur` is 0 and
-            // the search ends there.
-            if symbol + 1 >= n {
-                cur = 0;
-                break;
-            }
-            let f = (1 << 15) - u32::from(cdf.get(symbol).copied().unwrap_or(0)).min(1 << 15);
-            cur = (((self.symbol_range >> 8) * (f >> EC_PROB_SHIFT)) >> (7 - EC_PROB_SHIFT))
-                + EC_MIN_PROB * (n - symbol - 1) as u32;
-            if self.symbol_value >= cur {
-                break;
-            }
-            symbol += 1;
-        }
-        self.symbol_range = prev - cur;
-        self.symbol_value -= cur;
-        let bits = 15 - self.symbol_range.ilog2();
-        self.symbol_range <<= bits;
-        let num_bits = bits.min(self.symbol_max_bits.clamp(0, 15) as u32);
-        let new_data = self.f(num_bits);
-        let padded_data = new_data << (bits - num_bits);
-        self.symbol_value = padded_data ^ (((self.symbol_value + 1) << bits) - 1);
-        self.symbol_max_bits -= i64::from(bits);
-        if !self.disable_cdf_update {
-            adapt(cdf, symbol);
-        }
-        symbol
-    }
-
-    /// `read_bool( )` (8.2.3).
-    pub(crate) fn read_bool(&mut self) -> bool {
-        self.read_symbol(&mut [1 << 14, 1 << 15, 0]) == 1
-    }
-
-    /// `read_literal( n )` (8.2.5), for `n` up to 32.
-    pub(crate) fn read_literal(&mut self, n: u32) -> u32 {
-        (0..n).fold(0, |x, _| (x << 1) | u32::from(self.read_bool()))
-    }
-
     /// `exit_symbol( )` (8.2.4): the trailing bits that end the tile must
     /// be a one then zeros to its end, and the decoder may have used at
     /// most 14 of the zero bits past that end.
@@ -142,6 +117,48 @@ impl<'a> SymbolDecoder<'a> {
     }
 }
 
+impl Symbols for SymbolDecoder<'_> {
+    fn read_symbol(&mut self, cdf: &mut [u16]) -> usize {
+        let n = cdf.len().saturating_sub(1);
+        let mut cur = self.symbol_range;
+        let mut prev;
+        let mut symbol = 0;
+        loop {
+            prev = cur;
+            // cdf[ N - 1 ] is 1 << 15, so the last symbol's `cur` is 0 and
+            // the search ends there.
+            if symbol + 1 >= n {
+                cur = 0;
+                break;
+            }
+            let f = (1 << 15) - u32::from(cdf.get(symbol).copied().unwrap_or(0)).min(1 << 15);
+            cur = (((self.symbol_range >> 8) * (f >> EC_PROB_SHIFT)) >> (7 - EC_PROB_SHIFT))
+                + EC_MIN_PROB * (n - symbol - 1) as u32;
+            if self.symbol_value >= cur {
+                break;
+            }
+            symbol += 1;
+        }
+        self.symbol_range = prev - cur;
+        self.symbol_value -= cur;
+        let bits = 15 - self.symbol_range.ilog2();
+        self.symbol_range <<= bits;
+        let num_bits = bits.min(self.symbol_max_bits.clamp(0, 15) as u32);
+        let new_data = self.f(num_bits);
+        let padded_data = new_data << (bits - num_bits);
+        self.symbol_value = padded_data ^ (((self.symbol_value + 1) << bits) - 1);
+        self.symbol_max_bits -= i64::from(bits);
+        if !self.disable_cdf_update {
+            adapt(cdf, symbol);
+        }
+        symbol
+    }
+
+    fn exhausted(&self) -> bool {
+        self.symbol_max_bits < -14
+    }
+}
+
 /// The adaptation of `cdf`, `N + 1` entries long, after decoding `symbol`
 /// (8.2.6).
 fn adapt(cdf: &mut [u16], symbol: usize) {
@@ -168,8 +185,8 @@ fn adapt(cdf: &mut [u16], symbol: usize) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{SymbolDecoder, adapt};
+pub(crate) mod tests {
+    use super::{SymbolDecoder, Symbols, adapt};
     use crate::cdf::{Cdfs, DEFAULT_INTRA_FRAME_Y_MODE_CDF};
     use crate::error::Error;
     use std::collections::HashSet;
@@ -184,7 +201,7 @@ mod tests {
     /// the renormalizations, the one bit the exit process wants, then
     /// zeros: `X` is then `P * 2^15 + 2^14`, which the largest such `P`
     /// below `A` keeps inside the last interval, at least `2^15` wide.
-    struct Encoder {
+    pub(crate) struct Encoder {
         /// `A`, as 32-bit limbs, least significant first.
         top: Vec<u32>,
         range: u32,
@@ -193,7 +210,7 @@ mod tests {
     }
 
     impl Encoder {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Encoder {
                 top: vec![1 << 15],
                 range: 1 << 15,
@@ -213,7 +230,7 @@ mod tests {
         /// Whether `symbol` has a nonempty interval inside the current one
         /// under `cdf`. A first value of 0 can push early bounds past
         /// `SymbolRange`; the default tables and adaptation never make one.
-        fn codable(&self, cdf: &[u16], symbol: usize) -> bool {
+        pub(crate) fn codable(&self, cdf: &[u16], symbol: usize) -> bool {
             let prev = if symbol == 0 {
                 self.range
             } else {
@@ -222,7 +239,7 @@ mod tests {
             self.bound(cdf, symbol) < prev && prev <= self.range
         }
 
-        fn symbol(&mut self, cdf: &mut [u16], symbol: usize, adapting: bool) {
+        pub(crate) fn symbol(&mut self, cdf: &mut [u16], symbol: usize, adapting: bool) {
             assert!(self.codable(cdf, symbol));
             let prev = if symbol == 0 {
                 self.range
@@ -284,7 +301,7 @@ mod tests {
 
         /// The tile: `P`, a one, zeros to a byte boundary, then `pad`
         /// more zero bytes.
-        fn finish(mut self, pad: usize) -> Vec<u8> {
+        pub(crate) fn finish(mut self, pad: usize) -> Vec<u8> {
             self.sub((1 << 14) + 1);
             let mut out = Vec::new();
             let mut push = |i: usize, b: bool| {
