@@ -1992,7 +1992,6 @@ pub(crate) struct EncodedPicture {
     pub(crate) nal: Vec<u8>,
     pub(crate) reconstruction: Vec<u8>,
     pub(crate) planes: [FramePlane; 3],
-    pub(crate) previous_mv_count: u8,
     pub(crate) motion: Vec<MotionMb>,
 }
 
@@ -2000,7 +1999,6 @@ struct PictureSyntax {
     engine: cabac::Engine,
     coded: Vec<cabac::Mb>,
     overflow: bool,
-    previous_mv_count: u8,
     motion: Vec<MotionMb>,
 }
 
@@ -2024,7 +2022,6 @@ impl PictureSyntax {
                 self.cabac(address, mb_width, candidate, context, slice.idr)?;
                 self.engine.end_of_slice(address + 1 == candidates.len());
             }
-            self.previous_mv_count = candidate.inter.as_ref().map_or(0, |i| i.vectors() as u8);
             self.motion.push(candidate.state.motion);
             if let Some(planes) = planes.as_deref_mut() {
                 for (component, plane) in planes.iter_mut().enumerate() {
@@ -2175,36 +2172,51 @@ impl PlaneRows<'_> {
     }
 }
 
-pub(crate) fn picture(
-    e: &Encoder,
-    input: Picture<'_>,
-    slice: syntax::Slice,
-    (refs, colocated, hints): ([Option<&Reference>; 2], &[MotionMb], &[MotionMb]),
-    spare: Option<[FramePlane; 3]>,
-    reference: Option<&mut Reference>,
-) -> Result<EncodedPicture> {
-    let sources = rows::Sources {
-        refs,
-        colocated,
-        hints,
-    };
+/// One picture to code: its source, slice, reference pictures, co-located
+/// motion and search seeds, spare planes for its reconstruction, and the
+/// reference store it fills when it is a reference picture.
+pub(crate) struct Job<'a> {
+    pub(crate) input: Picture<'a>,
+    pub(crate) slice: syntax::Slice,
+    pub(crate) refs: [Option<&'a Reference>; 2],
+    pub(crate) colocated: &'a [MotionMb],
+    pub(crate) hints: &'a [MotionMb],
+    pub(crate) spare: Option<[FramePlane; 3]>,
+    pub(crate) reference: Option<&'a mut Reference>,
+}
+
+/// Codes pictures that do not depend on each other, sharing the workers,
+/// and returns those coded before the first that failed, in order, with that
+/// picture's failure. With several workers the decision tables of every
+/// picture are reserved before any is coded, and a refused reservation fails
+/// them all. One worker codes them one at a time, so that each picture's
+/// decisions are recycled before the next picture starts.
+pub(crate) fn pictures(e: &Encoder, jobs: Vec<Job<'_>>) -> (Vec<EncodedPicture>, Result<()>) {
+    let mut encoded = Vec::new();
+    let failure = code(e, jobs, &mut encoded);
+    (encoded, failure)
+}
+
+/// Codes one picture.
+pub(crate) fn picture(e: &Encoder, job: Job<'_>) -> Result<EncodedPicture> {
+    let mut encoded = Vec::new();
+    code(e, vec![job], &mut encoded)?;
+    encoded.pop().ok_or(Error::Internal)
+}
+
+/// [`pictures`] into `encoded`.
+fn code(e: &Encoder, jobs: Vec<Job<'_>>, encoded: &mut Vec<EncodedPicture>) -> Result<()> {
+    encoded
+        .try_reserve_exact(jobs.len())
+        .map_err(|_| Error::Allocation)?;
+    if e.threads == 1 && jobs.len() > 1 {
+        for job in jobs {
+            encoded.push(picture(e, job)?);
+        }
+        return Ok(());
+    }
     let luma = (e.coded_width, e.coded_height);
     let chroma = (e.coded_width / 2, e.coded_height / 2);
-    let planes = match spare {
-        Some(planes)
-            if planes
-                .iter()
-                .map(|p| (p.width, p.height))
-                .eq([luma, chroma, chroma]) =>
-        {
-            planes
-        }
-        _ => [
-            FramePlane::new(luma.0, luma.1)?,
-            FramePlane::new(chroma.0, chroma.1)?,
-            FramePlane::new(chroma.0, chroma.1)?,
-        ],
-    };
     let mb_width = e.coded_width / 16;
     let mb_height = e.coded_height / 16;
     let macroblocks = mb_width * mb_height;
@@ -2214,36 +2226,107 @@ pub(crate) fn picture(
     } else {
         macroblocks
     };
-    let mut motion = Vec::new();
-    motion
-        .try_reserve_exact(macroblocks)
+    let count = jobs.len();
+    let mut sources = Vec::new();
+    let mut coding = Vec::new();
+    let mut outputs = Vec::new();
+    sources
+        .try_reserve_exact(count)
         .map_err(|_| Error::Allocation)?;
-    let mut writer = Bits::new(e.limits.access_unit_bytes);
-    syntax::slice(&mut writer, e, slice, true)?;
-    let mut coded = Vec::new();
-    coded
-        .try_reserve_exact(mb_width * mb_height)
+    coding
+        .try_reserve_exact(count)
         .map_err(|_| Error::Allocation)?;
-    let mut output = PictureSyntax {
-        engine: cabac::Engine::new(
-            slice.qp,
-            usize::from(!slice.idr),
-            e.limits.access_unit_bytes,
-        )?,
-        coded,
-        overflow: false,
-        previous_mv_count: e.previous_mv_count,
-        motion,
+    outputs
+        .try_reserve_exact(count)
+        .map_err(|_| Error::Allocation)?;
+    let mut prepared = Ok(());
+    for job in jobs {
+        let setup = || -> Result<_> {
+            let planes = match job.spare {
+                Some(planes)
+                    if planes
+                        .iter()
+                        .map(|p| (p.width, p.height))
+                        .eq([luma, chroma, chroma]) =>
+                {
+                    planes
+                }
+                _ => [
+                    FramePlane::new(luma.0, luma.1)?,
+                    FramePlane::new(chroma.0, chroma.1)?,
+                    FramePlane::new(chroma.0, chroma.1)?,
+                ],
+            };
+            let mut motion = Vec::new();
+            motion
+                .try_reserve_exact(macroblocks)
+                .map_err(|_| Error::Allocation)?;
+            let mut writer = Bits::new(e.limits.access_unit_bytes);
+            syntax::slice(&mut writer, e, job.slice, true)?;
+            let mut coded = Vec::new();
+            coded
+                .try_reserve_exact(mb_width * mb_height)
+                .map_err(|_| Error::Allocation)?;
+            let output = PictureSyntax {
+                engine: cabac::Engine::new(
+                    job.slice.qp,
+                    usize::from(!job.slice.idr),
+                    e.limits.access_unit_bytes,
+                )?,
+                coded,
+                overflow: false,
+                motion,
+            };
+            Ok((writer, planes, output))
+        };
+        match setup() {
+            Ok((writer, planes, output)) => {
+                outputs.push(output);
+                sources.push((
+                    job.input,
+                    job.slice,
+                    rows::Sources {
+                        refs: job.refs,
+                        colocated: job.colocated,
+                        hints: job.hints,
+                    },
+                ));
+                coding.push((writer, planes, job.reference));
+            }
+            Err(error) => {
+                prepared = Err(error);
+                break;
+            }
+        }
+    }
+    if sources.is_empty() {
+        return prepared;
+    }
+    let slice_of = |picture: usize| {
+        sources
+            .get(picture)
+            .map(|&(_, slice, _)| slice)
+            .ok_or(Error::Internal)
     };
-    let (planes, candidates) = if e.threads == 1 {
-        let mut planes = planes;
-        let candidates = rows::decide(
+    let mut finished = Vec::new();
+    finished
+        .try_reserve_exact(count)
+        .map_err(|_| Error::Allocation)?;
+    let (candidates, decided, finishing) = if e.threads == 1 {
+        let mut coding = coding;
+        let (candidates, decided) = rows::decide(
             e,
-            input,
-            slice,
-            sources,
-            |row, candidates| {
-                output.row(row, candidates, mb_width, slice, Some(&mut planes))?;
+            &sources,
+            |picture, row, candidates| {
+                let slice = slice_of(picture)?;
+                let (_, planes, _) = coding.get_mut(picture).ok_or(Error::Internal)?;
+                outputs.get_mut(picture).ok_or(Error::Internal)?.row(
+                    row,
+                    candidates,
+                    mb_width,
+                    slice,
+                    Some(&mut *planes),
+                )?;
                 if row + 1 == mb_height && e.settings.deblocking == Deblocking::Enabled {
                     for (component, plane) in planes.iter_mut().enumerate() {
                         plane.filter_rows(
@@ -2257,35 +2340,63 @@ pub(crate) fn picture(
                 }
                 Ok(())
             },
-            |_| Ok(()),
-        )?;
-        if let Some(reference) = reference {
-            for (mut rows, plane) in reference.rows().into_iter().zip(&planes) {
-                rows.take(plane, plane.height)?;
+            |_, _| Ok(()),
+        );
+        let finishing = (|| {
+            for ((writer, planes, reference), _) in coding.into_iter().zip(&candidates) {
+                if let Some(reference) = reference {
+                    for (mut rows, plane) in reference.rows().into_iter().zip(planes.iter()) {
+                        rows.take(plane, plane.height)?;
+                    }
+                }
+                finished.push((writer, planes));
             }
-        }
-        (planes, candidates)
+            Ok(())
+        })();
+        (candidates, decided, finishing)
     } else {
-        let [y, cb, cr] = planes;
-        let [ry, rcb, rcr] = match reference {
-            Some(reference) => reference.rows().map(Some),
-            None => [None, None, None],
-        };
-        let planes = [(y, ry), (cb, rcb), (cr, rcr)].map(|(plane, reference)| {
-            Mutex::new(PlaneRows {
-                plane,
-                next_row: 0,
-                reference,
-            })
-        });
-        let candidates = rows::decide(
+        let mut writers = Vec::new();
+        let mut shared = Vec::new();
+        writers
+            .try_reserve_exact(count)
+            .map_err(|_| Error::Allocation)?;
+        shared
+            .try_reserve_exact(count)
+            .map_err(|_| Error::Allocation)?;
+        for (writer, [y, cb, cr], reference) in coding {
+            let [ry, rcb, rcr] = match reference {
+                Some(reference) => reference.rows().map(Some),
+                None => [None, None, None],
+            };
+            writers.push(writer);
+            shared.push([(y, ry), (cb, rcb), (cr, rcr)].map(|(plane, reference)| {
+                Mutex::new(PlaneRows {
+                    plane,
+                    next_row: 0,
+                    reference,
+                })
+            }));
+        }
+        let (candidates, decided) = rows::decide(
             e,
-            input,
-            slice,
-            sources,
-            |row, candidates| output.row(row, candidates, mb_width, slice, None),
-            |candidates| {
-                for (component, plane) in planes.iter().enumerate() {
+            &sources,
+            |picture, row, candidates| {
+                outputs.get_mut(picture).ok_or(Error::Internal)?.row(
+                    row,
+                    candidates,
+                    mb_width,
+                    slice_of(picture)?,
+                    None,
+                )
+            },
+            |picture, candidates| {
+                let slice = slice_of(picture)?;
+                for (component, plane) in shared
+                    .get(picture)
+                    .ok_or(Error::Internal)?
+                    .iter()
+                    .enumerate()
+                {
                     match plane.try_lock() {
                         Ok(mut plane) => plane.advance(e, slice, candidates, component)?,
                         Err(TryLockError::WouldBlock) => {}
@@ -2294,60 +2405,78 @@ pub(crate) fn picture(
                 }
                 Ok(())
             },
-        )?;
-        let [y, cb, cr] = planes.map(|plane| plane.into_inner().map_err(|_| Error::Internal));
-        let mut planes = [y?, cb?, cr?];
-        for (component, plane) in planes.iter_mut().enumerate() {
-            plane.advance(e, slice, &candidates, component)?;
-            if plane.next_row != mb_height
-                || plane.reference.as_ref().is_some_and(|r| !r.complete())
+        );
+        let finishing = (|| {
+            for ((picture, (writer, planes)), candidates) in
+                writers.into_iter().zip(shared).enumerate().zip(&candidates)
             {
+                let slice = slice_of(picture)?;
+                let [y, cb, cr] =
+                    planes.map(|plane| plane.into_inner().map_err(|_| Error::Internal));
+                let mut planes = [y?, cb?, cr?];
+                for (component, plane) in planes.iter_mut().enumerate() {
+                    plane.advance(e, slice, candidates, component)?;
+                    if plane.next_row != mb_height
+                        || plane.reference.as_ref().is_some_and(|r| !r.complete())
+                    {
+                        return Err(Error::Internal);
+                    }
+                }
+                finished.push((writer, planes.map(|plane| plane.plane)));
+            }
+            Ok(())
+        })();
+        (candidates, decided, finishing)
+    };
+    for (((picture, (writer, planes)), output), candidates) in finished
+        .into_iter()
+        .enumerate()
+        .zip(outputs)
+        .zip(candidates)
+    {
+        let slice = slice_of(picture)?;
+        let visible = e.settings.width * e.settings.height * 3 / 2;
+        let mut reconstruction = zeros(visible)?;
+        let mut offset = 0;
+        for (c, plane) in planes.iter().enumerate() {
+            let scale = if c == 0 { 1 } else { 2 };
+            let width = e.settings.width / scale;
+            let height = e.settings.height / scale;
+            if height > plane.height {
                 return Err(Error::Internal);
             }
+            for y in 0..height {
+                reconstruction
+                    .get_mut(offset..offset + width)
+                    .ok_or(Error::Internal)?
+                    .copy_from_slice(
+                        plane
+                            .data
+                            .get(y * plane.width..y * plane.width + width)
+                            .ok_or(Error::Internal)?,
+                    );
+                offset += width;
+            }
         }
-        (planes.map(|plane| plane.plane), candidates)
-    };
-    let visible = e.settings.width * e.settings.height * 3 / 2;
-    let mut reconstruction = zeros(visible)?;
-    let mut offset = 0;
-    for (c, plane) in planes.iter().enumerate() {
-        let scale = if c == 0 { 1 } else { 2 };
-        let width = e.settings.width / scale;
-        let height = e.settings.height / scale;
-        if height > plane.height {
-            return Err(Error::Internal);
-        }
-        for y in 0..height {
-            reconstruction
-                .get_mut(offset..offset + width)
-                .ok_or(Error::Internal)?
-                .copy_from_slice(
-                    plane
-                        .data
-                        .get(y * plane.width..y * plane.width + width)
-                        .ok_or(Error::Internal)?,
-                );
-            offset += width;
-        }
+        #[cfg(test)]
+        let overflow = output.overflow || crate::tests::CAVLC.get();
+        #[cfg(not(test))]
+        let overflow = output.overflow;
+        let nal = if overflow {
+            cavlc_slice(e, slice, &candidates, mb_width)?
+        } else {
+            let (data, bins) = output.engine.finish()?;
+            writer.cabac_nal(slice.nal_header(), &data, bins, mb_width * mb_height)?
+        };
+        e.spare_decisions.recycle(candidates)?;
+        encoded.push(EncodedPicture {
+            nal,
+            reconstruction,
+            planes,
+            motion: output.motion,
+        });
     }
-    #[cfg(test)]
-    let overflow = output.overflow || crate::tests::CAVLC.get();
-    #[cfg(not(test))]
-    let overflow = output.overflow;
-    let nal = if overflow {
-        cavlc_slice(e, slice, &candidates, mb_width)?
-    } else {
-        let (data, bins) = output.engine.finish()?;
-        writer.cabac_nal(slice.nal_header(), &data, bins, mb_width * mb_height)?
-    };
-    e.spare_decisions.recycle(candidates)?;
-    Ok(EncodedPicture {
-        nal,
-        reconstruction,
-        planes,
-        previous_mv_count: output.previous_mv_count,
-        motion: output.motion,
-    })
+    finishing.and(decided).and(prepared)
 }
 
 #[cfg(test)]
@@ -2483,15 +2612,32 @@ mod tests {
                 frame_num: 0,
                 qp: 28,
             };
-            let expected =
-                picture(&encoder, input, slice, ([None, None], &[], &[]), None, None).unwrap();
+            let expected = picture(
+                &encoder,
+                Job {
+                    input,
+                    slice,
+                    refs: [None, None],
+                    colocated: &[],
+                    hints: &[],
+                    spare: None,
+                    reference: None,
+                },
+            )
+            .unwrap();
             let sources = rows::Sources {
                 refs: [None, None],
                 colocated: &[],
                 hints: &[],
             };
-            let mut candidates =
-                rows::decide(&encoder, input, slice, sources, |_, _| Ok(()), |_| Ok(())).unwrap();
+            let mut decided = rows::decide(
+                &encoder,
+                &[(input, slice, sources)],
+                |_, _, _| Ok(()),
+                |_, _| Ok(()),
+            );
+            decided.1.unwrap();
+            let mut candidates = decided.0.pop().unwrap();
             let delayed = candidates[7].take().unwrap();
             for (component, reference) in expected.planes.iter().enumerate() {
                 let mut output = PlaneRows {

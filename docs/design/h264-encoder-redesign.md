@@ -363,7 +363,29 @@ One reference run beside main ([eca811da](https://github.com/coreav-dev/coreav/c
 | E | +0.01 | +0.01 | +0.01 | +0.01 |
 | Mean | −2.47 | −4.29 | −4.24 | −2.78 |
 
-Against x264 medium with PSNR tuning, the weighted mean falls from +49.88% to +45.49% (Y +50.31%). Instructions are 0.984 of main's (0.948 to 1.002 per cell; D and C-28 fall most, from the removed search and cheaper B pictures). Wall time is 0.993 at one thread (0.96 to 1.02) and 1.007 at default threads (0.97 to 1.08); a second run gave 0.989 and 1.009. A's default-thread cells are 1.05 to 1.10 in both runs while its instructions and one-thread time are unchanged, so its loss is in how its pictures, now 34 of 60 coded as B pictures, spread across workers. The B pictures of a run depend only on the two reference pictures around it, so coding them at the same time is the next lever for default threads.
+Against x264 medium with PSNR tuning, the weighted mean falls from +49.88% to +45.49% (Y +50.31%). Instructions are 0.984 of main's (0.948 to 1.002 per cell; D and C-28 fall most, from the removed search and cheaper B pictures). Wall time is 0.993 at one thread (0.96 to 1.02) and 1.007 at default threads (0.97 to 1.08); a second run gave 0.989 and 1.009. A's default-thread cells are 1.05 to 1.10 in both runs while its instructions and one-thread time are unchanged, so its loss is in how its pictures, now 34 of 60 coded as B pictures, spread across workers. The B pictures of a run depend only on the two reference pictures around it, so coding them at the same time is the next lever for default threads ([Concurrent B pictures](#concurrent-b-pictures)).
+
+### Concurrent B pictures
+
+The B pictures of a run are coded at the same time, because each depends only on the two reference pictures around it.
+
+- One set of workers takes rows from the run's pictures in turn: the first row of each picture, then the second row of each, and so on. A row still waits only for the rows above it in its own picture, so a row of one picture runs while another picture's row waits on its dependency, and the end of one picture overlaps the start of the next.
+- The caller codes the rows of every picture in that order, and each picture keeps its own entropy coder, reconstruction planes and decisions. Streams and reconstructions do not depend on the worker count. The decision tables of all the run's pictures are reserved before any picture is coded, and a refused reservation fails the run with an allocation error and no output. After that, the earliest picture in output order that fails decides the error, through every stage from the search seeds to the byte limits, as when the pictures were coded one after another.
+- With one worker the pictures are coded one after another, as before, so that each picture's decisions are recycled before the next starts.
+- The number of motion vectors of the last macroblock of one picture no longer carries into the first macroblock of the next. A macroblock at either end of a row already counts its neighbour as eight vectors, so the selected last macroblock of a picture has at most eight and the carried count never changed a decision.
+- A run of three B pictures keeps three pictures' decisions and reconstruction planes at once, about 38 MB of decisions per picture at 1920x1080, and the encoder keeps up to four sets of spare planes between runs instead of one. At 1920x1080 with runs of three B pictures, peak resident memory rises from about 120 MB to about 225 MB with several workers and from 117 MB to 133 MB with one; with one B picture per run it is unchanged.
+
+Counted on main before building, with a timer around each stage, on one GitHub Actions host (AMD EPYC 9V74, four logical CPUs): at default threads B pictures took 26 to 44% of the wall time and sped up less than P pictures over one thread (A 1.57 against 1.77, C 1.44 to 1.70 against 1.96 to 2.14, E 2.27 to 2.38 against 2.43 to 2.46). B and E hold one B picture per run, so only A, C and D can gain.
+
+Two A/B runs against main, interleaved calls, medians of nine per arm, ratio of the driver's own encode interval (process start and file writes excluded):
+
+| Run | Threads | A-22 | A-28 | B-22 | B-28 | C-22 | C-28 | D-22 | D-28 | E-22 | E-28 | Geometric mean |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | default | 0.921 | 0.931 | 1.001 | 0.983 | 0.945 | 0.893 | 0.968 | 0.960 | 1.007 | 1.010 | 0.961 |
+| 2 | default | 0.916 | 0.925 | 0.999 | 1.000 | 0.923 | 0.861 | 0.957 | 0.938 | 0.993 | 0.999 | 0.950 |
+| 2 | one | 0.953 | 0.953 | 1.009 | 1.014 | 0.997 | 0.972 | 0.990 | 0.970 | 0.999 | 0.996 | 0.985 |
+
+The first run coded a run's B pictures together at one worker too, which cost C 1.04 to 1.05 at one thread; the second run is the shipped design. Streams and reconstructions equal main in every call, at one and default threads.
 
 ### Level refinement speed
 

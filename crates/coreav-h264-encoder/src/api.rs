@@ -326,9 +326,8 @@ pub struct Encoder {
     pub(crate) coded_height: usize,
     pub(crate) reference: Option<codec::Reference>,
     spare_reference: Option<codec::Reference>,
-    spare_planes: Option<[codec::FramePlane; 3]>,
+    spare_planes: Vec<[codec::FramePlane; 3]>,
     pub(crate) spare_decisions: codec::Spares,
-    pub(crate) previous_mv_count: u8,
     pub(crate) previous_motion: Vec<crate::motion::MotionMb>,
     pub(crate) threads: usize,
     next_idr_id: u32,
@@ -397,9 +396,8 @@ impl Encoder {
             coded_height,
             reference: None,
             spare_reference: None,
-            spare_planes: None,
+            spare_planes: Vec::new(),
             spare_decisions: codec::Spares::default(),
-            previous_mv_count: 0,
             previous_motion: Vec::new(),
             threads,
             next_idr_id: 0,
@@ -635,7 +633,6 @@ impl Encoder {
         } else {
             None
         };
-        let previous_mv_count = self.previous_mv_count;
         let coded = self.code(anchor, look, index, held, store.as_mut());
         match coded {
             Ok((units, (bytes, frame_num), (planes, motion))) => {
@@ -645,12 +642,11 @@ impl Encoder {
                     self.next_idr_id ^= 1;
                 }
                 self.spare_reference = std::mem::replace(&mut self.reference, store);
-                self.spare_planes = Some(planes);
+                self.spare_planes = planes;
                 self.previous_motion = motion;
                 Ok(units)
             }
             Err(error) => {
-                self.previous_mv_count = previous_mv_count;
                 if store.is_some() {
                     self.spare_reference = store;
                 }
@@ -659,6 +655,9 @@ impl Encoder {
         }
     }
 
+    /// Codes `anchor`, then the pictures of `held` together, and returns
+    /// their access units, the sequence's bytes and next `frame_num`, the
+    /// spare reconstruction planes and `anchor`'s motion.
     #[allow(clippy::type_complexity)]
     fn code(
         &mut self,
@@ -670,7 +669,7 @@ impl Encoder {
     ) -> Result<(
         Vec<AccessUnit>,
         (u64, u8),
-        ([codec::FramePlane; 3], Vec<crate::motion::MotionMb>),
+        (Vec<[codec::FramePlane; 3]>, Vec<crate::motion::MotionMb>),
     )> {
         let interval = self.interval();
         let idr = index % interval == 0;
@@ -691,57 +690,98 @@ impl Encoder {
             order: order(index)?,
             qp: crate::rate::picture_qp(self.settings.rate_mode, anchor.y, idr, false)?,
         };
-        let refs = if idr {
-            [None, None]
-        } else {
-            [Some(self.reference.as_ref().ok_or(Error::Internal)?), None]
-        };
         let hints = if !idr && self.reorders() != 0 {
             Some(self.hints(&look.lowres, &look.forward, &[])?)
         } else {
             None
         };
-        let spare = self.spare_planes.take();
+        let mut spares = std::mem::take(&mut self.spare_planes);
+        spares
+            .try_reserve(held.len() + 1)
+            .map_err(|_| Error::Allocation)?;
         let encoded = codec::picture(
             self,
-            anchor,
-            slice,
-            (refs, hints.as_deref().unwrap_or(&self.previous_motion), &[]),
-            spare,
-            store.as_deref_mut(),
+            codec::Job {
+                input: anchor,
+                slice,
+                refs: if idr {
+                    [None, None]
+                } else {
+                    [Some(self.reference.as_ref().ok_or(Error::Internal)?), None]
+                },
+                colocated: hints.as_deref().unwrap_or(&self.previous_motion),
+                hints: &[],
+                spare: spares.pop(),
+                reference: store.as_deref_mut(),
+            },
         )?;
-        self.previous_mv_count = encoded.previous_mv_count;
         let frame_num = (slice.frame_num + 1) % 16;
         units.push(self.unit(encoded.nal, idr, encoded.reconstruction, index, &mut bytes)?);
-        let mut planes = encoded.planes;
+        spares.push(encoded.planes);
         let motion = encoded.motion;
+        if held.is_empty() {
+            return Ok((units, (bytes, frame_num), (spares, motion)));
+        }
+        let refs = [
+            Some(self.reference.as_ref().ok_or(Error::Internal)?),
+            Some(&*store.ok_or(Error::Internal)?),
+        ];
         let first = index - held.len() as u64;
-        for (presentation, held) in (first..).zip(held) {
+        let mut hints = Vec::new();
+        hints
+            .try_reserve_exact(held.len())
+            .map_err(|_| Error::Allocation)?;
+        let mut jobs = Vec::new();
+        jobs.try_reserve_exact(held.len())
+            .map_err(|_| Error::Allocation)?;
+        let mut prepared = Ok(());
+        for held in held {
             let mut backward = Vec::new();
-            held.lowres.search(&look.lowres, &mut backward)?;
-            let hints = self.hints(&held.lowres, &held.forward, &backward)?;
-            let picture = self.view(held)?;
-            let slice = syntax::Slice {
-                idr: false,
-                b: true,
-                id: self.next_idr_id,
-                frame_num,
-                order: order(presentation)?,
-                qp: crate::rate::picture_qp(self.settings.rate_mode, picture.y, false, true)?,
-            };
-            let refs = [
-                Some(self.reference.as_ref().ok_or(Error::Internal)?),
-                Some(store.as_deref().ok_or(Error::Internal)?),
-            ];
-            let encoded = codec::picture(
-                self,
-                picture,
-                slice,
-                (refs, &motion, &hints),
-                Some(planes),
-                None,
-            )?;
-            self.previous_mv_count = encoded.previous_mv_count;
+            match held
+                .lowres
+                .search(&look.lowres, &mut backward)
+                .and_then(|_| self.hints(&held.lowres, &held.forward, &backward))
+            {
+                Ok(seeds) => hints.push(seeds),
+                Err(error) => {
+                    prepared = Err(error);
+                    break;
+                }
+            }
+        }
+        for ((presentation, held), hints) in (first..).zip(held).zip(&hints) {
+            let job = (|| {
+                let input = self.view(held)?;
+                Ok(codec::Job {
+                    input,
+                    slice: syntax::Slice {
+                        idr: false,
+                        b: true,
+                        id: self.next_idr_id,
+                        frame_num,
+                        order: order(presentation)?,
+                        qp: crate::rate::picture_qp(self.settings.rate_mode, input.y, false, true)?,
+                    },
+                    refs,
+                    colocated: &motion,
+                    hints,
+                    spare: None,
+                    reference: None,
+                })
+            })();
+            match job {
+                Ok(mut job) => {
+                    job.spare = spares.pop();
+                    jobs.push(job);
+                }
+                Err(error) => {
+                    prepared = Err(error);
+                    break;
+                }
+            }
+        }
+        let (encoded, coded) = codec::pictures(self, jobs);
+        for (presentation, encoded) in (first..).zip(encoded) {
             units.push(self.unit(
                 encoded.nal,
                 false,
@@ -749,9 +789,10 @@ impl Encoder {
                 presentation,
                 &mut bytes,
             )?);
-            planes = encoded.planes;
+            spares.push(encoded.planes);
         }
-        Ok((units, (bytes, frame_num), (planes, motion)))
+        coded.and(prepared)?;
+        Ok((units, (bytes, frame_num), (spares, motion)))
     }
 
     /// Search seeds for the picture with quarter-resolution luma `lowres`:

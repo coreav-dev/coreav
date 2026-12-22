@@ -13,6 +13,7 @@ std::thread_local! {
     pub(crate) static MIXED_B: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     pub(crate) static MIXED_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     pub(crate) static MIXED_FORCED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(crate) static REFUSED_B_ORDER: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 /// Codes every picture of a fixed GOP as an IDR or P picture, for tests of
@@ -857,7 +858,7 @@ fn fixed_gop_reconstructs_every_cropped_picture_and_rejects_zero_interval() {
 }
 
 #[test]
-fn p_failure_retains_reference_identity_frame_number_and_carried_count() {
+fn p_failure_retains_reference_identity_and_frame_number() {
     p_only();
     let mut s = settings(16, 16, 34);
     s.gop = Gop::Fixed { idr_interval: 3 };
@@ -875,17 +876,13 @@ fn p_failure_retains_reference_identity_frame_number_and_carried_count() {
         encoder.encode_one(picture).unwrap().nals,
         reference.encode_one(picture).unwrap().nals
     );
-    encoder.previous_mv_count = 16;
-    reference.previous_mv_count = 16;
     encoder.limits.total_bytes = 1;
     assert_eq!(encoder.encode_one(picture).unwrap_err(), Error::Limit);
-    assert_eq!(encoder.previous_mv_count, 16);
     encoder.limits.total_bytes = Limits::default().total_bytes;
     let retried = encoder.encode_one(picture).unwrap();
     let fresh = reference.encode_one(picture).unwrap();
     assert_eq!(retried.nals, fresh.nals);
     assert_eq!(retried.reconstruction, fresh.reconstruction);
-    assert_eq!(encoder.previous_mv_count, 0);
     assert_eq!(
         encoder.encode_one(picture).unwrap().nals,
         reference.encode_one(picture).unwrap().nals
@@ -950,13 +947,11 @@ fn refused_decision_storage_fails_without_advancing_sequence_state() {
             .collect();
         let picture = raw_picture(&raw, width, height);
         let motion = encoder.previous_motion.clone();
-        let count = encoder.previous_mv_count;
         SLOT_RESERVE_REFUSED.set(true);
         let refused = encoder.encode_one(picture);
         SLOT_RESERVE_REFUSED.set(false);
         assert_eq!(refused.unwrap_err(), Error::Allocation);
         assert_eq!(encoder.previous_motion, motion);
-        assert_eq!(encoder.previous_mv_count, count);
         let retried = encoder.encode_one(picture).unwrap();
         let fresh = reference.encode_one(picture).unwrap();
         assert_eq!(retried.nals, fresh.nals);
@@ -982,13 +977,11 @@ fn refused_motion_field_reservation_fails_without_advancing_sequence_state() {
     let mut reference = Encoder::new(s, Limits::default()).unwrap();
     for _ in 0..4 {
         let motion = encoder.previous_motion.clone();
-        let count = encoder.previous_mv_count;
         MOTION_RESERVE_REFUSED.set(true);
         let refused = encoder.encode_one(picture);
         MOTION_RESERVE_REFUSED.set(false);
         assert_eq!(refused.unwrap_err(), Error::Allocation);
         assert_eq!(encoder.previous_motion, motion);
-        assert_eq!(encoder.previous_mv_count, count);
         let retried = encoder.encode_one(picture).unwrap();
         let fresh = reference.encode_one(picture).unwrap();
         assert_eq!(retried.nals, fresh.nals);
@@ -1038,9 +1031,6 @@ fn complete_skip_sequence_wraps_frame_numbers_then_resets_at_idr() {
         }
         if !idr {
             assert_eq!(&reader.bytes[reader.at / 8..], [0xcc, 0x80]);
-            assert_eq!(encoder.previous_mv_count, 1);
-        } else {
-            assert_eq!(encoder.previous_mv_count, 0);
         }
         assert_eq!(au.nals.len(), if idr { 4 } else { 1 });
         if idr {
@@ -1233,7 +1223,6 @@ fn thread_counts_preserve_streams_reconstruction_and_sequence_rollback() {
                     let expected = control.encode(picture).unwrap();
                     for encoder in &mut encoders {
                         let motion = encoder.previous_motion.clone();
-                        let previous = encoder.previous_mv_count;
                         let old = encoder.limits.access_unit_bytes;
                         encoder.limits.access_unit_bytes = 1;
                         let first = encoder.encode(picture);
@@ -1245,11 +1234,9 @@ fn thread_counts_preserve_streams_reconstruction_and_sequence_rollback() {
                             }
                             Err(error) => {
                                 assert_eq!(error, Error::Limit);
-                                assert_eq!(encoder.previous_mv_count, previous);
                                 let old = encoder.limits.total_bytes;
                                 encoder.limits.total_bytes = 0;
                                 assert!(matches!(encoder.encode(picture), Err(Error::Limit)));
-                                assert_eq!(encoder.previous_mv_count, previous);
                                 assert_eq!(encoder.previous_motion, motion);
                                 encoder.limits.total_bytes = old;
                                 encoder.encode(picture).unwrap()
@@ -1971,12 +1958,10 @@ fn a_failed_b_picture_keeps_its_group_waiting_and_changes_no_sequence_state() {
             for coded in 0..units.len() {
                 let allowed = total + units[..coded].iter().map(size).sum::<u64>();
                 let motion = encoder.previous_motion.clone();
-                let count = encoder.previous_mv_count;
                 encoder.limits.total_bytes = allowed;
                 assert_eq!(run(&mut encoder).unwrap_err(), Error::Limit);
                 encoder.limits.total_bytes = Limits::default().total_bytes;
                 assert_eq!(encoder.previous_motion, motion);
-                assert_eq!(encoder.previous_mv_count, count);
             }
             let actual = run(&mut encoder).unwrap();
             assert_eq!(actual.len(), units.len());
@@ -1996,6 +1981,128 @@ fn a_failed_b_picture_keeps_its_group_waiting_and_changes_no_sequence_state() {
             assert_eq!(lengths.last(), Some(&1));
         }
     }
+}
+
+#[test]
+fn an_earlier_b_picture_failure_wins_over_a_later_one_at_every_worker_count() {
+    let (width, height) = (96, 64);
+    let mut s = settings(width, height, 26);
+    s.gop = Gop::Fixed { idr_interval: 32 };
+    let frames: Vec<_> = (0..8).map(|t| moving_frame(0, width, height, t)).collect();
+    let mut control = Encoder::with_threads(s, Limits::default(), 1).unwrap();
+    let mut total = 0;
+    let size = |unit: &AccessUnit| unit.nals.iter().map(Vec::len).sum::<usize>() as u64;
+    for (call, raw) in frames.iter().enumerate() {
+        let units = control.encode(raw_picture(raw, width, height)).unwrap();
+        if units.len() == 4 {
+            for threads in [1, 2, 3, 8] {
+                for (refused, budget, expected) in [
+                    (None, Some(1), Error::Limit),
+                    (Some(2), None, Error::Allocation),
+                    (Some(2), Some(1), Error::Limit),
+                    (Some(1), Some(2), Error::Allocation),
+                    (Some(3), Some(2), Error::Limit),
+                ] {
+                    let mut encoder = Encoder::with_threads(s, Limits::default(), threads).unwrap();
+                    for frame in &frames[..call] {
+                        encoder.encode(raw_picture(frame, width, height)).unwrap();
+                    }
+                    if let Some(coded) = budget {
+                        encoder.limits.total_bytes =
+                            total + units[..coded].iter().map(size).sum::<u64>();
+                    }
+                    REFUSED_B_ORDER.set(refused.map(|b: usize| units[b].presentation as u32));
+                    let error = encoder.encode(raw_picture(raw, width, height)).unwrap_err();
+                    REFUSED_B_ORDER.set(None);
+                    assert_eq!(
+                        error, expected,
+                        "{threads} threads, refused {refused:?}, budget {budget:?}"
+                    );
+                    encoder.limits.total_bytes = Limits::default().total_bytes;
+                    let retried = encoder.encode(raw_picture(raw, width, height)).unwrap();
+                    assert_eq!(retried.len(), units.len());
+                    for (a, b) in retried.iter().zip(&units) {
+                        assert_eq!(a.nals, b.nals);
+                        assert_eq!(a.reconstruction, b.reconstruction);
+                    }
+                }
+            }
+            return;
+        }
+        total += units.iter().map(size).sum::<u64>();
+    }
+    panic!("the fixture coded no run of three B pictures");
+}
+
+#[test]
+fn worker_counts_preserve_streams_and_failures_for_every_b_run_length_and_size() {
+    let encode = |s: Settings, threads: usize, kind: usize, limit: Option<usize>| {
+        let mut encoder = Encoder::with_threads(s, Limits::default(), threads).unwrap();
+        let mut trace = Vec::new();
+        for t in 0..15 {
+            let raw = moving_frame(kind, s.width, s.height, t);
+            let picture = raw_picture(&raw, s.width, s.height);
+            if let Some(limit) = limit.filter(|_| t % 2 == 1) {
+                encoder.limits.access_unit_bytes = limit;
+            }
+            let first = encoder.encode(picture);
+            encoder.limits.access_unit_bytes = Limits::default().access_unit_bytes;
+            let units = match first {
+                Ok(units) => units,
+                Err(error) => {
+                    trace.push(Err((t, error)));
+                    encoder.encode(picture).unwrap()
+                }
+            };
+            trace.extend(
+                units
+                    .into_iter()
+                    .map(|u| Ok((u.nals, u.reconstruction, u.presentation))),
+            );
+        }
+        trace.extend(
+            encoder
+                .finish()
+                .unwrap()
+                .into_iter()
+                .map(|u| Ok((u.nals, u.reconstruction, u.presentation))),
+        );
+        trace
+    };
+    let mut failures = 0;
+    for (width, height) in [(16, 16), (64, 16), (34, 18), (96, 64)] {
+        for kind in [0, 1, 4] {
+            for most in 1..=3 {
+                for (deblocking, interval, qp) in
+                    [(Deblocking::Enabled, 32, 26), (Deblocking::Disabled, 7, 34)]
+                {
+                    B_PICTURES.set(most);
+                    let mut s = settings(width, height, qp);
+                    s.deblocking = deblocking;
+                    s.gop = Gop::Fixed {
+                        idr_interval: interval,
+                    };
+                    let limits: &[Option<usize>] = if (width, height) == (96, 64) && kind < 2 {
+                        &[None, Some(60), Some(200), Some(700)]
+                    } else {
+                        &[None]
+                    };
+                    for &limit in limits {
+                        let expected = encode(s, 1, kind, limit);
+                        failures += expected.iter().filter(|t| t.is_err()).count();
+                        for threads in [2, 3, 8] {
+                            assert!(
+                                encode(s, threads, kind, limit) == expected,
+                                "{width}x{height} kind {kind} at most {most} B, {interval}, limit {limit:?}, {threads} threads"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    B_PICTURES.set(crate::api::B_PICTURES);
+    assert!(failures > 0);
 }
 
 #[test]
@@ -2073,5 +2180,53 @@ fn b_pictures_run_longer_only_after_b_pictures_that_cost_a_tenth_of_their_refere
             Some(longest),
             "kind {kind}"
         );
+    }
+}
+
+#[test]
+fn runs_of_three_b_pictures_match_every_worker_count_and_decode_to_the_reconstruction() {
+    let (width, height) = (96, 64);
+    for kind in [0, 3, 4] {
+        let mut s = settings(width, height, 26);
+        s.gop = Gop::Fixed { idr_interval: 32 };
+        s.deblocking = Deblocking::Enabled;
+        let mut streams = Vec::new();
+        for threads in [1, 2, 3, 8] {
+            let mut encoder = Encoder::with_threads(s, Limits::default(), threads).unwrap();
+            let mut units = Vec::new();
+            for t in 0..18 {
+                let raw = moving_frame(kind, width, height, t);
+                units.extend(encoder.encode(raw_picture(&raw, width, height)).unwrap());
+            }
+            units.extend(encoder.finish().unwrap());
+            streams.push(units);
+        }
+        let units = &streams[0];
+        for other in &streams[1..] {
+            assert_eq!(other.len(), units.len());
+            for (a, b) in units.iter().zip(other) {
+                assert_eq!(a.nals, b.nals);
+                assert_eq!(a.reconstruction, b.reconstruction);
+                assert_eq!(a.presentation, b.presentation);
+            }
+        }
+        let (mut run, mut longest) = (0, 0);
+        for unit in units {
+            if slice_header(unit.nals.last().unwrap()).0 == 6 {
+                run += 1;
+                longest = longest.max(run);
+            } else {
+                run = 0;
+            }
+        }
+        let nals: Vec<_> = units.iter().flat_map(|unit| unit.nals.clone()).collect();
+        let mut expected: Vec<_> = units.iter().collect();
+        expected.sort_by_key(|unit| unit.presentation);
+        let decoded = decoded_pictures(&nals);
+        assert_eq!(decoded.len(), expected.len());
+        for (picture, unit) in decoded.iter().zip(expected) {
+            assert_eq!(picture, &unit.reconstruction, "kind {kind}");
+        }
+        assert_eq!(longest, crate::api::B_PICTURES, "kind {kind}");
     }
 }
