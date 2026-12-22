@@ -164,6 +164,13 @@ def x264_info(stderr):
     return [line.removeprefix('x264 [info]: ') for line in stderr.splitlines() if line.startswith('x264 [info]: ')]
 
 
+def i_positions(ffprobe, stream):
+    """Presented positions of the stream's I pictures, IDR or not."""
+    frames = subprocess.run([str(ffprobe), '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'frame=pict_type',
+                             '-of', 'csv=p=0', str(stream)], capture_output=True, text=True, check=True, timeout=600)
+    return [i for i, kind in enumerate(frames.stdout.split()) if kind == 'I']
+
+
 def plane_errors(source, decoded, w, h):
     import numpy
     frame = w * h * 3 // 2
@@ -235,6 +242,7 @@ def quality(bins, work, natives, gop):
                         cell['reconstruction_matches'] = produced(recon) == cell['decoded']
                     else:
                         cell['x264_info'] = x264_info(call['stderr'])
+                        cell['i_positions'] = i_positions(bins / 'ffprobe', stream)
                     cells.append(cell)
             print(f'quality {label} {q}', flush=True)
     return cells
@@ -378,10 +386,11 @@ def summarize(results):
                    gop=results['gop'], speed_anchor=SPEED_ANCHOR, bd_anchor=BD_ANCHOR, bd_rate={}, speed={},
                    instructions={}, x264_i_pictures={})
     for c in cells:
-        counts = [int(m.group(1)) for line in c.get('x264_info', []) if (m := re.match(r'frame I:(\d+)', line))]
-        if counts:
-            pictures = summary['x264_i_pictures'].setdefault(c['arm'], {}).setdefault(c['input'], [])
-            pictures[:] = sorted(set(pictures) | set(counts))
+        if 'i_positions' in c:
+            positions = summary['x264_i_pictures'].setdefault(c['arm'], {}).setdefault(c['input'], [])
+            if c['i_positions'] not in positions:
+                positions.append(c['i_positions'])
+                positions.sort()
     references = [(f'x264-{a}', threads) for a in ANCHORS for threads in THREADS]
     if results.get('baseline'):
         references.append(('native-baseline', '1'))
@@ -445,10 +454,11 @@ def markdown(summary):
     for key, rows in summary['bd_rate'].items():
         for label, row in rows.items():
             lines.append(f'| {key} | {label} | ' + ' | '.join(number(row[p]) for p in quantizer.PLANES) + ' |')
-    lines += ['', '## x264 I pictures per stream (each input, over its quality points)', '',
+    lines += ['', '## Presented positions of x264 I pictures (each input; distinct sets over its quality points and threads)', '',
               '| Anchor | ' + ' | '.join(INPUTS) + ' |', '|---|' + '---:|' * len(INPUTS)]
     for arm, rows in summary['x264_i_pictures'].items():
-        lines.append(f'| {arm} | ' + ' | '.join('/'.join(map(str, rows.get(label, []))) or 'n/a' for label in INPUTS) + ' |')
+        lines.append(f'| {arm} | ' + ' | '.join(' / '.join(','.join(map(str, p)) for p in rows.get(label, [])) or 'n/a'
+                                               for label in INPUTS) + ' |')
     lines += ['', f"x264 timing calls whose stream differs from its quality call: {summary['x264_timing_stream_mismatches']}."]
     return '\n'.join(lines) + '\n'
 

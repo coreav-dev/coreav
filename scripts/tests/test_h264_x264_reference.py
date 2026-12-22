@@ -111,16 +111,15 @@ class X264Commands(unittest.TestCase):
 
 
 class Summary(unittest.TestCase):
-    def test_x264_scene_cut_i_pictures_are_reported_per_input(self):
+    def test_x264_i_picture_positions_are_reported_per_input(self):
         results = synthetic()
         for c in results['quality']:
             if c['arm'] == 'x264-medium-psnr':
-                extra = c['input'] == 'D' and c['q'] == 22
-                c['x264_info'] = [f'frame I:{2 if extra else 1}     Avg QP:20.00  size: 1000', 'frame P:59']
+                c['i_positions'] = [0, 30] if c['input'] == 'D' and c['q'] == 22 else [0, 32]
         summary = reference.summarize(results)
         self.assertEqual(summary['x264_i_pictures'], {'x264-medium-psnr': {
-            label: [1, 2] if label == 'D' else [1] for label in reference.INPUTS}})
-        self.assertIn('| x264-medium-psnr | 1 | 1 | 1 | 1/2 | 1 |', reference.markdown(summary))
+            label: [[0, 30], [0, 32]] if label == 'D' else [[0, 32]] for label in reference.INPUTS}})
+        self.assertIn('| x264-medium-psnr | 0,32 | 0,32 | 0,32 | 0,30 / 0,32 | 0,32 |', reference.markdown(summary))
         self.assertIn('IDR interval: native 250, x264 medium anchors default (250), matched 250.',
                       reference.markdown(summary))
 
@@ -304,6 +303,19 @@ class OracleDecode(unittest.TestCase):
 
     def test_a_valid_444_stream_is_refused_instead_of_converted(self):
         self.assertNotEqual(self.decode('yuv444p')[0], 0)
+
+    def test_i_positions_are_presented_positions_including_a_scene_cut(self):
+        ffmpeg, ffprobe = pathlib.Path(ORACLE) / 'ffmpeg', pathlib.Path(ORACLE) / 'ffprobe'
+        with tempfile.TemporaryDirectory() as temp:
+            stream = pathlib.Path(temp) / 'cut.h264'
+            subprocess.run([ffmpeg, '-v', 'error', '-f', 'lavfi', '-i',
+                            'testsrc2=s=128x128:r=30:d=1[a];color=white:s=128x128:r=30:d=1[b];[a][b]concat=n=2:v=1:a=0',
+                            '-c:v', 'libx264', '-threads', '1', '-preset', 'medium', '-crf', '22', '-g', '32',
+                            '-f', 'h264', stream], check=True)
+            positions = reference.i_positions(ffprobe, stream)
+        self.assertEqual(positions[0], 0)
+        self.assertIn(30, positions)
+        self.assertNotIn(32, positions)
 
 
 if __name__ == '__main__':
