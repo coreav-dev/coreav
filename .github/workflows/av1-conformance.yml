@@ -28,6 +28,11 @@ on:
   schedule:
     - cron: '23 17 * * *'
   workflow_dispatch:
+    inputs:
+      select:
+        description: Only the conformance streams whose GROUP/STREAM matches this regular expression
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -209,13 +214,15 @@ jobs:
       - name: Install the pinned binary oracle
         run: scripts/install-ci-oracle-ffmpeg.sh "$RUNNER_TEMP/oracle"
       - name: Decode the shard's streams and compare them with their reference MD5s and the oracle
+        env:
+          SELECT: ${{ inputs.select }}
         run: |
           chmod +x "$RUNNER_TEMP/plan/framemd5"
           mkdir -p "$RUNNER_TEMP/result"
           python3 -I scripts/av1_conformance.py run --plan "$RUNNER_TEMP/plan/plan.json" \
             --shard ${{ matrix.shard }} --shards 24 --native "$RUNNER_TEMP/plan/framemd5" \
             --oracle-bin "$RUNNER_TEMP/oracle" --work "$RUNNER_TEMP/work" \
-            --out "$RUNNER_TEMP/result/shard-${{ matrix.shard }}.json"
+            --out "$RUNNER_TEMP/result/shard-${{ matrix.shard }}.json" --select "$SELECT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
