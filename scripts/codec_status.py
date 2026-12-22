@@ -38,6 +38,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import statistics
 import subprocess
 import sys
@@ -53,13 +54,16 @@ VIDEO_CLASSES = ROOT / 'docs/spikes/thumbnail-bench/evidence/oracle.jsonl'
 AUDIO_CLASSES = {c: ROOT / f'docs/spikes/audio-decode-bench/evidence/{c}-inputs.json' for c in ('flac', 'mp3', 'opus')}
 ORDER = b'coreav-codec-status:'
 CANDIDATES = {'h264': 24, 'av1': 8, 'vp9': 8, 'vp8': 8, 'flac': 8, 'mp3': 8, 'opus': 8}
-SIZE_CAP = 48 << 20
+MANIFESTS = ('v1', 'v1-fmp4-large', 'v1-ts-audio')
+SIZE_CAP = {'video': 48 << 20, 'audio': 128 << 20}
+VIDEO = ('h264', 'av1', 'vp9', 'vp8')
 INPUTS = 4
 ROUNDS = 5
 FRAMES = 120
 AUDIO_SECONDS = 600
-FFV1_SECONDS = 10
-FFV1_PIXELS = 1280 * 720
+FFV1_SECONDS = 30
+FFV1_PIXELS = 1920 * 1080
+DERIVED_SECONDS = 60
 PCM_SECONDS = 60
 BUDGET_SECONDS = 50 * 60
 CALL_TIMEOUT = 300
@@ -86,7 +90,7 @@ ROWS = [
     Row('flac-encode-native', 'FLAC', 'encode', 'flac', 'flac-encode', ('default',),
         'FLAC track re-encoded to .flac, decode included'),
     Row('ffv1-encode-native', 'FFV1', 'encode', 'h264', 'ffv1', ('default',),
-        f'H.264 video up to {FFV1_SECONDS} s and 720p to FFV1 in Matroska, decode included'),
+        f'H.264 video up to {FFV1_SECONDS} s and 1080p to FFV1 in Matroska, decode included'),
 ]
 AUDIO_CODECS = {'mp3': 'mp3', 'opus': 'opus', 'flac': 'flac'}
 CORRECTNESS = {
@@ -120,23 +124,25 @@ def classified():
     return out
 
 
-def choose(pairs, manifest):
+def choose(pairs, manifests):
     """The candidate files: per class, the first CANDIDATES[class] in rank
-    order whose manifest entry is a real file under SIZE_CAP."""
+    order whose entry in one of the manifests (name -> entries) is a real
+    file that is not held out and is within the class's SIZE_CAP."""
     entries = {}
-    for e in manifest:
-        if e.get('set') == 'real' and not e.get('holdout'):
-            entries[e['sha256']] = e
+    for name, files in manifests.items():
+        for e in files:
+            if e.get('set') == 'real' and not e.get('holdout') and e['sha256'] not in entries:
+                key = e['key'] if e['key'].startswith('corpus/') else f"corpus/{name}/{e['key']}"
+                entries[e['sha256']] = dict(e, key=key)
     picked = []
     for cls in CANDIDATES:
         shas = sorted({sha for c, sha in pairs if c == cls}, key=rank)
         taken = 0
         for sha in shas:
             e = entries.get(sha)
-            if e is None or e['size'] > SIZE_CAP:
+            if e is None or e['size'] > SIZE_CAP['video' if cls in VIDEO else 'audio']:
                 continue
-            key = e['key'] if e['key'].startswith('corpus/') else f"corpus/v1/{e['key']}"
-            picked.append({'family': cls, 'sha256': sha, 'ext': e['ext'], 'size': e['size'], 'key': key})
+            picked.append({'family': cls, 'sha256': sha, 'ext': e['ext'], 'size': e['size'], 'key': e['key']})
             taken += 1
             if taken == CANDIDATES[cls]:
                 break
@@ -146,7 +152,7 @@ def choose(pairs, manifest):
 def select(args):
     sys.path.insert(0, str(ROOT / 'tools/compat-corpus'))
     import round_files
-    picked = choose(classified(), round_files.manifest('v1', args.manifests))
+    picked = choose(classified(), {name: round_files.manifest(name, args.manifests) for name in MANIFESTS})
     Path(args.out).write_text(json.dumps(picked, indent=1) + '\n', encoding='utf-8')
     counts = {}
     for e in picked:
@@ -232,18 +238,29 @@ def commands(row, arm, coreav, ffmpeg, path, out):
     return [str(coreav), 'ffmpeg', *native(ref[1:])], ref, target
 
 
-def call(command, target, env):
+def redacted(stderr):
+    """The first line of a refusal, without paths or hashes."""
+    line = next((l for l in stderr.decode('utf-8', 'replace').splitlines() if l.strip()), '')
+    line = re.sub(r'[0-9a-f]{64}', '<hash>', re.sub(r'\S*/\S*', '<path>', line))
+    return line[:160]
+
+
+def call(command, target, env, diagnose=False):
     if target is not None and target.exists():
         target.unlink()
     start = time.perf_counter()
     try:
-        done = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        done = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.PIPE if diagnose else subprocess.DEVNULL,
                               env=env, timeout=CALL_TIMEOUT, check=False)
     except subprocess.TimeoutExpired:
         return None, 'timeout'
     wall = time.perf_counter() - start
     if done.returncode != 0:
-        return None, 'refused' if done.returncode == 4 else f'exit {done.returncode}'
+        error = 'refused' if done.returncode == 4 else f'exit {done.returncode}'
+        if diagnose and done.stderr:
+            error += f': {redacted(done.stderr)}'
+        return None, error
     if target is not None and not (target.exists() and target.stat().st_size > 0):
         return None, 'no output'
     return wall, None
@@ -252,7 +269,7 @@ def call(command, target, env):
 def time_pair(core, ref, target, env, rounds=ROUNDS):
     """Median CoreAV and FFmpeg wall seconds, or the failure of either."""
     for command, who in ((core, 'coreav'), (ref, 'ffmpeg')):
-        _, error = call(command, target, env)
+        _, error = call(command, target, env, diagnose=who == 'coreav')
         if error:
             return None, f'{who} {error}'
     walls = {'coreav': [], 'ffmpeg': []}
@@ -264,6 +281,38 @@ def time_pair(core, ref, target, env, rounds=ROUNDS):
                 return None, f'{who} {error}'
             walls[who].append(wall)
     return {k: statistics.median(v) for k, v in walls.items()}, None
+
+
+def derive_flac(ffmpeg, path, dest, env):
+    done = subprocess.run([str(ffmpeg), '-hide_banner', '-nostdin', '-loglevel', 'error', '-y', *AUDIO_DECODE_INPUT,
+                           '-i', str(path), '-map', '0:a:0', '-vn', '-sn', '-dn', '-t', str(DERIVED_SECONDS),
+                           '-c:a', 'flac', '-sample_fmt', 's16', '-map_metadata', '-1', str(dest)],
+                          env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=300, check=False)
+    return done.returncode == 0 and dest.exists()
+
+
+def add_derived_flac(files, facts, ffmpeg, ffprobe, work, env):
+    """FLAC inputs encoded by the pinned FFmpeg from the first DERIVED_SECONDS
+    of AAC-LC tracks, when the corpus has fewer than INPUTS eligible FLAC
+    files: the audio decode spike's derived inputs, made the same way each
+    run."""
+    flac_row = next(r for r in ROWS if r.id == 'flac-decode-native')
+    aac_row = next(r for r in ROWS if r.id == 'aac-decode-native')
+    have = sum(e['family'] == 'flac' and facts.get(e['sha256']) and eligible(flac_row, facts[e['sha256']])
+               for e in files)
+    derived = []
+    for e in files:
+        if have + len(derived) >= INPUTS:
+            break
+        if e['family'] != 'h264' or not facts.get(e['sha256']) or not eligible(aac_row, facts[e['sha256']]):
+            continue
+        dest = work / f'derived-{len(derived) + 1}.mkv'
+        if not derive_flac(ffmpeg, Path(e['path']), dest, env):
+            continue
+        identity = hashlib.sha256(b'derived:' + e['sha256'].encode()).hexdigest()
+        facts[identity] = probe(ffprobe, dest)
+        derived.append({'family': 'flac', 'sha256': identity, 'path': str(dest), 'derived': True})
+    return files + derived
 
 
 def derive_wav(ffmpeg, path, dest, env):
@@ -310,6 +359,7 @@ def measure(args):
     facts = {}
     for e in files:
         facts[e['sha256']] = probe(ffprobe, Path(e['path']))
+    files = add_derived_flac(files, facts, ffmpeg, ffprobe, work, env)
     deadline = time.monotonic() + args.budget
     rows = []
     for row in ROWS:
@@ -332,6 +382,9 @@ def measure(args):
             f = facts[e['sha256']]
             label = f'{row.source}-{len(measured) + 1}'
             entry = {'label': label, 'arms': {}}
+            if e.get('derived'):
+                entry['derived'] = f'FLAC encoded by the pinned FFmpeg from {DERIVED_SECONDS} s of an AAC-LC track'
+
             stream = f['video'] if row.kind in ('video', 'ffv1') else f['audio']
             if row.kind in ('video', 'ffv1'):
                 entry['picture'] = f"{stream.get('width')}x{stream.get('height')}"

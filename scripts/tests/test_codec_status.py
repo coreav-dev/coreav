@@ -37,18 +37,25 @@ class Selection(unittest.TestCase):
         pairs = [('av1', s) for s in shas]
         manifest = [entry(s) for s in shas[:8]]
         manifest[0]['holdout'] = True
-        manifest[1]['size'] = cs.SIZE_CAP + 1
+        manifest[1]['size'] = cs.SIZE_CAP['video'] + 1
         manifest[2]['set'] = 'derived'
         manifest[3]['key'] = 'corpus/v1/already.mp4'
-        picked = cs.choose(pairs, manifest)
-        self.assertEqual([p['sha256'] for p in picked], sorted(shas[3:8], key=cs.rank))
+        picked = cs.choose(pairs, {'v1': manifest, 'v1-ts-audio': [entry(shas[9])]})
+        self.assertEqual([p['sha256'] for p in picked], sorted(shas[3:8] + [shas[9]], key=cs.rank))
         keys = {p['sha256']: p['key'] for p in picked}
         self.assertEqual(keys[shas[3]], 'corpus/v1/already.mp4')
         self.assertEqual(keys[shas[4]], f'corpus/v1/{shas[4]}.mp4')
+        self.assertEqual(keys[shas[9]], f'corpus/v1-ts-audio/{shas[9]}.mp4')
+
+    def test_audio_classes_take_larger_files_than_video_classes(self):
+        sha = 'a' * 64
+        big = [entry(sha, size=cs.SIZE_CAP['video'] + 1)]
+        self.assertEqual(cs.choose([('av1', sha)], {'v1': big}), [])
+        self.assertEqual(len(cs.choose([('mp3', sha)], {'v1': big})), 1)
 
     def test_choose_stops_at_the_class_limit(self):
         shas = [f'{i:064x}' for i in range(40)]
-        picked = cs.choose([('h264', s) for s in shas] + [('vp8', s) for s in shas], [entry(s) for s in shas])
+        picked = cs.choose([('h264', s) for s in shas] + [('vp8', s) for s in shas], {'v1': [entry(s) for s in shas]})
         self.assertEqual(sum(p['family'] == 'h264' for p in picked), cs.CANDIDATES['h264'])
         self.assertEqual(sum(p['family'] == 'vp8' for p in picked), cs.CANDIDATES['vp8'])
 
@@ -65,11 +72,11 @@ class Eligibility(unittest.TestCase):
         self.assertTrue(cs.eligible(ROW['aac-decode-native'], facts(audio={'codec_name': 'aac', 'profile': 'LC'})))
         self.assertFalse(cs.eligible(ROW['aac-decode-native'], facts(audio={'codec_name': 'aac', 'profile': 'HE-AAC'})))
 
-    def test_ffv1_takes_only_short_progressive_8_bit_planar_video_up_to_720p(self):
-        good = {'codec_name': 'h264', 'pix_fmt': 'yuv420p', 'width': 1280, 'height': 720, 'field_order': 'progressive'}
+    def test_ffv1_takes_only_short_progressive_8_bit_planar_video_up_to_1080p(self):
+        good = {'codec_name': 'h264', 'pix_fmt': 'yuv420p', 'width': 1920, 'height': 1080, 'field_order': 'progressive'}
         row = ROW['ffv1-encode-native']
         self.assertTrue(cs.eligible(row, facts(video=good)))
-        for change in ({'pix_fmt': 'yuv420p10le'}, {'width': 1920, 'height': 1080}, {'field_order': 'tt'}):
+        for change in ({'pix_fmt': 'yuv420p10le'}, {'width': 2560, 'height': 1440}, {'field_order': 'tt'}):
             self.assertFalse(cs.eligible(row, facts(video=dict(good, **change))), change)
         self.assertFalse(cs.eligible(row, facts(video=good, duration=cs.FFV1_SECONDS + 1)))
 
@@ -107,6 +114,10 @@ class Commands(unittest.TestCase):
 
 
 class Timing(unittest.TestCase):
+    def test_a_refusal_reason_names_no_path_or_hash(self):
+        line = cs.redacted(b"\ncoreav ffmpeg: /tmp/media/" + b'ab' * 32 + b".mp4: unsupported colour " + b'cd' * 32 + b"\nnext")
+        self.assertEqual(line, 'coreav ffmpeg: <path> unsupported colour <hash>')
+
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())
 
@@ -152,13 +163,14 @@ class Timing(unittest.TestCase):
         cases = '\n'.join(
             f'  *{sha}*) echo \'{json.dumps({"streams": [probe["h264"], probe["aac"]] if cls == "h264" else [probe[cls]], "format": {"duration": "4.0"}})}\' ;;'
             for f in files for sha, cls in [(f['sha256'], f['family'])])
-        executable(oracle, 'ffprobe', f'for last; do :; done\ncase "$last" in\n{cases}\nesac\n')
+        derived = json.dumps({'streams': [probe['flac']], 'format': {'duration': '60.0'}})
+        executable(oracle, 'ffprobe', f'for last; do :; done\ncase "$last" in\n{cases}\n  *derived-*) echo \'{derived}\' ;;\nesac\n')
         executable(oracle, 'ffmpeg', 'if [ "$1" = -version ]; then echo "ffmpeg version test"; exit 0; fi\n'
                                      'for last; do :; done\ncase "$last" in *.flac|*.mkv|*.wav) echo x > "$last";; esac\n')
         envlog = self.dir / 'env'
         coreav = executable(self.dir, 'coreav', f'env >> {envlog}\n'
                                                 'for last; do :; done\ncase "$last" in *.flac|*.mkv) echo x > "$last";; esac\n'
-                                                'case "$*" in *-c:v\\ ffv1*) exit 4;; esac\n')
+                                                'case "$*" in *-c:v\\ ffv1*) echo "ffv1 refused $last" >&2; exit 4;; esac\n')
         out = self.dir / 'timing.json'
         os.environ['R2_SECRET_ACCESS_KEY'] = 'secret'
         try:
@@ -174,9 +186,10 @@ class Timing(unittest.TestCase):
         rows = {r['id']: r for r in json.loads(text)['rows']}
         self.assertEqual(rows['h264-decode-native']['arms']['1']['inputs'], 2)
         self.assertEqual(rows['aac-decode-native']['arms']['default']['inputs'], 2)
-        self.assertEqual(rows['flac-encode-native']['arms']['default']['inputs'], 1)
-        self.assertEqual(rows['pcm-decode-native']['arms']['default']['inputs'], 1)
-        self.assertEqual(rows['ffv1-encode-native']['skipped'], {'coreav refused': 2})
+        self.assertEqual(rows['flac-encode-native']['arms']['default']['inputs'], 3)
+        self.assertEqual(rows['pcm-decode-native']['arms']['default']['inputs'], 3)
+        self.assertEqual([i.get('derived') is not None for i in rows['flac-decode-native']['inputs']], [False, True, True])
+        self.assertEqual(rows['ffv1-encode-native']['skipped'], {'coreav refused: ffv1 refused <path>': 2})
         self.assertEqual(rows['vp8-decode-libvpx']['arms']['default']['inputs'], 1)
         self.assertEqual(rows['av1-decode-dav1d']['arms'], {})
         self.assertEqual([i['label'] for i in rows['h264-decode-native']['inputs']], ['h264-1', 'h264-2'])
