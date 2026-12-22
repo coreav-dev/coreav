@@ -67,4 +67,5 @@ H.265 clause 8.7.2 filters all vertical edges of the picture before any horizont
 
 - Wavefront pictures and zero-lag plans keep the synchronous path; its whole-picture filtering stays serial.
 - More picture jobs in flight than CPUs.
+- Overlap of a tiled picture's filtering with the next tiled picture, described in `hevc-tiled-row-publication.md`.
 - CABAC `asm!`, the `fast/` module and wider SIMD.
