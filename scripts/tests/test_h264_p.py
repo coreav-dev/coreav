@@ -563,11 +563,12 @@ class Residuals(unittest.TestCase):
 class Synthetic(unittest.TestCase):
     def test_roster_is_tiny_bounded_and_explicit(self):
         roster = p.cells()
-        self.assertEqual(len(roster), 50)
+        self.assertEqual(len(roster), 52)
         self.assertEqual({c['qp'] for c in roster}, {10, 16, 28, 40, 51})
         self.assertEqual({tuple(c['phase']) for c in roster if c['kind'] == 'phase'},
                          {(x, y) for x in range(4) for y in range(4)})
-        self.assertTrue(all(((c['width'] + 15) // 16) * ((c['height'] + 15) // 16) <= 4 for c in roster))
+        self.assertTrue(all(((c['width'] + 15) // 16) * ((c['height'] + 15) // 16) <= (15 if c['kind'] == 'blocks' else 4)
+                            for c in roster))
         self.assertTrue(any(c['frames'] >= 19 and c['interval'] >= 20 for c in roster))
         self.assertTrue(any(c['interval'] == 3 and c['frames'] == 7 for c in roster))
         for cell in roster:
@@ -895,8 +896,8 @@ class Report(unittest.TestCase):
             p.main(self.argv)
         report = self.report()
         self.assertTrue(report['complete'])
-        self.assertEqual(call.call_count, 50)
-        self.assertEqual(len(report['cells']), 50)
+        self.assertEqual(call.call_count, 52)
+        self.assertEqual(len(report['cells']), 52)
         self.assertIn('sub_4x4', report['unselected_modes'])
         self.assertNotIn('P_Skip', report['unselected_modes'])
         self.assertEqual(len(report['limitations']), 3)
@@ -994,7 +995,7 @@ class Report(unittest.TestCase):
                         p.main(self.argv)
                 report = self.report()
                 self.assertFalse(report['complete'])
-                self.assertEqual(len(report['cells']), 0 if fault == 'inventory' else 50)
+                self.assertEqual(len(report['cells']), 0 if fault == 'inventory' else 52)
                 self.assertEqual(len(report['forced_cells']), 2 if fault == 'decoder' else 0 if fault == 'inventory' else 80)
 
 

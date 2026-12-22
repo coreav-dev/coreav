@@ -542,7 +542,7 @@ def chroma_sample(sample, xq, yq):
 
 
 def synthetic(width, height, frames, kind, phase=(0, 0)):
-    if kind not in ('still', 'reset', 'integer', 'cropped', 'chroma', 'opposing', 'abrupt', 'phase', 'cycle'):
+    if kind not in ('still', 'reset', 'integer', 'cropped', 'chroma', 'opposing', 'abrupt', 'phase', 'cycle', 'blocks'):
         raise ValueError('unknown P fixture')
     out = bytearray()
     for frame in range(frames):
@@ -558,7 +558,13 @@ def synthetic(width, height, frames, kind, phase=(0, 0)):
             for y in range(h):
                 for x in range(w):
                     dx, dy = 0, 0
-                    if kind in ('integer', 'cropped'):
+                    if kind == 'blocks':
+                        size = 8 if component == 0 else 4
+                        key = y // size * 131 + x // size * 17
+                        state = (frame + key) % (2, 3, 5, 6, 7)[key % 5]
+                        dx = (((key % 3) - 1) * 2 * frame + 13 * state) * 4
+                        dy = (((key // 3 % 3) - 1) * frame + 11 * state) * 4
+                    elif kind in ('integer', 'cropped'):
                         dx, dy = -4 * frame, 4 * frame
                     elif kind == 'phase' and frame:
                         dx, dy = phase[0] - 4, phase[1] - 4
@@ -583,7 +589,8 @@ def cells():
     base = (('integer', 32, 16, 3, 20, 10), ('cropped', 18, 22, 3, 20, 16),
             ('chroma', 16, 16, 3, 20, 28), ('opposing', 32, 16, 3, 20, 40),
             ('abrupt', 16, 16, 3, 20, 51), ('still', 16, 16, 19, 20, 28),
-            ('reset', 16, 16, 7, 3, 28), ('chroma', 32, 32, 19, 20, 28), ('cycle', 32, 32, 19, 20, 28))
+            ('reset', 16, 16, 7, 3, 28), ('chroma', 32, 32, 19, 20, 28), ('cycle', 32, 32, 19, 20, 28),
+            ('blocks', 66, 38, 24, 32, 28))
     result = []
     for kind, width, height, frames, interval, qp in base:
         for enabled in (False, True):
