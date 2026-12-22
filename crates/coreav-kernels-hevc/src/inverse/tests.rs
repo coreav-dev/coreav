@@ -163,3 +163,67 @@ fn every_invalid_main10_prediction_position_preserves_the_whole_output() {
         }
     }
 }
+
+fn compare_mirrored<const N: usize>(matrix: &[[i32; N]; N], next: &mut impl FnMut() -> u64) {
+    let size = BlockSize::new(N).unwrap();
+    for case in 0..300 {
+        let mut storage = [0i16; 1024];
+        let levels = &mut storage[..N * N];
+        let density = 1 + next() % 8;
+        let extreme = case % 5 == 0;
+        for level in levels.iter_mut() {
+            if next() % 8 < density {
+                *level = if extreme {
+                    [i16::MIN, i16::MAX][(next() % 2) as usize]
+                } else {
+                    next() as i16 >> (next() % 15)
+                };
+            }
+        }
+        let mut scaling = [16u8; 1024];
+        if case % 3 != 0 {
+            for factor in &mut scaling {
+                *factor = 1 + (next() % 255) as u8;
+            }
+        }
+        let config = Reconstruction {
+            depth: BitDepth::new(if case % 2 == 0 { 8 } else { 10 }).unwrap(),
+            transform: InverseTransform::Dct,
+            qp: (next() % 64) as u8,
+        };
+        let coefficients = Block::new(&storage[..N * N], N, size).unwrap();
+        let mut direct = [0i32; 1024];
+        let mut folded = [0i32; 1024];
+        multiply::<N, false>(
+            config,
+            matrix,
+            coefficients,
+            &scaling,
+            BlockMut::new(&mut direct, N, size).unwrap(),
+        )
+        .unwrap();
+        multiply::<N, true>(
+            config,
+            matrix,
+            coefficients,
+            &scaling,
+            BlockMut::new(&mut folded, N, size).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(direct, folded, "size {N} case {case}");
+    }
+}
+
+#[test]
+fn mirrored_products_equal_the_direct_matrix_product() {
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    compare_mirrored(&DCT_8, &mut next);
+    compare_mirrored(&DCT_16, &mut next);
+    compare_mirrored(&DCT_32, &mut next);
+}
