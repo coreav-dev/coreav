@@ -4,6 +4,7 @@ use std::sync::OnceLock;
 
 mod combine;
 mod deblock;
+mod inverse;
 mod loop_filter;
 
 #[derive(Clone, Copy)]
