@@ -2186,7 +2186,19 @@ pub(crate) struct Job<'a> {
 }
 
 /// Codes pictures that do not depend on each other, sharing the workers.
+/// One worker codes them one at a time, so that each picture's decisions
+/// are recycled before the next picture starts.
 pub(crate) fn pictures(e: &Encoder, jobs: Vec<Job<'_>>) -> Result<Vec<EncodedPicture>> {
+    if e.threads == 1 && jobs.len() > 1 {
+        let mut encoded = Vec::new();
+        encoded
+            .try_reserve_exact(jobs.len())
+            .map_err(|_| Error::Allocation)?;
+        for job in jobs {
+            encoded.push(picture(e, job)?);
+        }
+        return Ok(encoded);
+    }
     let luma = (e.coded_width, e.coded_height);
     let chroma = (e.coded_width / 2, e.coded_height / 2);
     let mb_width = e.coded_width / 16;
