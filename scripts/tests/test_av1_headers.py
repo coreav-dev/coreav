@@ -1,0 +1,74 @@
+"""The record normalization of scripts/av1_headers.py: what the oracle's
+trace prints otherwise than the native reader, and what must fail."""
+
+import pathlib
+import sys
+import unittest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+import av1_headers  # noqa: E402
+
+PREFIX = '[trace_headers @ 0x55d0c0ffee00] '
+
+
+def oracle(*lines):
+    return '\n'.join(PREFIX + line for line in ('Sequence Header', 'Packet: 9 bytes, key frame', *lines))
+
+
+def native(*elements):
+    return '\n'.join(['unit 0', 'obu frame_header 9'] + [f'element {e}' for e in elements])
+
+
+class Elements(unittest.TestCase):
+    def check(self, native_text, oracle_text):
+        mine, _, _, _ = av1_headers.native_output(native_text)
+        theirs, _ = av1_headers.oracle_trace(oracle_text)
+        return av1_headers.compare_elements(mine, theirs)
+
+    def test_elements_before_the_first_packet_are_extradata(self):
+        text = PREFIX + '0 seq_profile 000 = 0\n' + oracle('0 show_existing_frame 0 = 0')
+        self.assertEqual(self.check(native('0 show_existing_frame 1 0 0'), text), None)
+
+    def test_a_value_difference_fails(self):
+        self.assertIn('element 0', self.check(native('0 refresh_frame_flags 8 255 255'),
+                                              oracle('0 refresh_frame_flags 11111110 = 254')))
+
+    def test_a_missing_element_fails(self):
+        result = self.check(native('0 show_frame 1 1 1'), oracle('0 show_frame 1 = 1', '1 showable_frame 0 = 0'))
+        self.assertEqual(result, '1 native elements, 2 in the oracle trace')
+
+    def test_the_extra_restoration_shift_is_folded_into_the_shift(self):
+        self.assertEqual(self.check(native('7 lr_unit_shift 1 1 1', '8 lr_unit_extra_shift 1 0 0'),
+                                    oracle('7 lr_unit_shift 10 = 1')), None)
+
+    def test_the_shift_bits_still_count(self):
+        self.assertIsNotNone(self.check(native('7 lr_unit_shift 1 1 1', '8 lr_unit_extra_shift 1 1 1'),
+                                        oracle('7 lr_unit_shift 10 = 1')))
+
+    def test_subexponential_runs_are_joined_without_their_indices(self):
+        mine = native('3 subexp_more_bits[1][2] 1 1 1', '4 subexp_more_bits[1][2] 1 1 1',
+                      '5 subexp_more_bits[1][2] 1 0 0', '6 subexp_bits[1][2] 4 5 5',
+                      '10 subexp_more_bits[1][3] 1 0 0')
+        theirs = oracle('3 subexp_more_bits 110 = 2', '6 subexp_bits 0101 = 5', '= 21',
+                        '10 subexp_more_bits 0 = 0')
+        self.assertEqual(self.check(mine, theirs), None)
+
+    def test_runs_of_different_parameters_are_not_joined(self):
+        mine = native('3 subexp_more_bits[1][2] 1 1 1', '4 subexp_more_bits[1][3] 1 0 0')
+        self.assertIsNotNone(self.check(mine, oracle('3 subexp_more_bits 10 = 1')))
+
+    def test_delimiters_are_dropped_only_when_asked(self):
+        text = 'unit 0\nobu temporal_delimiter 2\nelement 1 obu_type 4 2 2\nobu frame_header 9\nelement 1 obu_type 4 3 3'
+        self.assertEqual(len(av1_headers.native_output(text)[0]), 2)
+        self.assertEqual(av1_headers.native_output(text, delimiters=False)[0], [(1, 'obu_type', '0011', 3, 4)])
+
+
+class FrameSummaries(unittest.TestCase):
+    def test_subsampling_and_tiles_are_read_in_the_native_form(self):
+        line = 'Frame 0:  size 1280x720  upscaled 1280  render 1280x720  subsample 2x1  bitdepth 10  tiles 2x4.'
+        _, frames = av1_headers.oracle_trace(oracle(line))
+        self.assertEqual(frames, [(1280, 720, 1280, 1280, 720, 1, 0, 10, 4, 2)])
+
+
+if __name__ == '__main__':
+    unittest.main()

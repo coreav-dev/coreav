@@ -229,6 +229,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "coreav-av1"
+version = "0.0.1"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "coreav-avi"
 version = "0.0.1"
 
