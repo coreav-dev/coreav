@@ -4009,6 +4009,8 @@ mod tests {
                     let slice = syntax::Slice {
                         idr: false,
                         b: false,
+                        reference: true,
+                        release: false,
                         order: 1,
                         id: 0,
                         frame_num: 1,

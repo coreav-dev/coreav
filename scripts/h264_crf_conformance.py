@@ -61,14 +61,14 @@ def main():
                 p.run([args.driver.resolve(), width, height, f'crf:{crf}', frames, source,
                        stream, recon, own, str(deblocking).lower(), interval], case)
                 qps = expected_qps(raw, width, height, frames, crf, interval)
-                b_qps = expected_qps(raw, width, height, frames, crf, interval, p.B_QP_OFFSET)
+                b_qps = {offset: expected_qps(raw, width, height, frames, crf, interval, offset)
+                         for offset in (p.B_QP_OFFSET, p.MIDDLE_QP_OFFSET, p.OUTER_QP_OFFSET)}
                 syntax = p.inspect(stream.read_bytes(), width, height, crf, frames, deblocking, interval,
                                    picture_qps=qps, b_picture_qps=b_qps, b_pictures=p.B_PICTURES)
                 p.g1.same_planes(recon, own, len(raw))
                 p.decode_oracles(tools, args.jm.resolve(), stream, recon, case, width, height, frames)
                 (case / 'syntax.json').write_text(json.dumps(syntax, indent=2) + '\n')
-                selected = {picture['frame']: (b_qps if picture['type'] == 'B' else qps)[picture['frame']]
-                            for picture in syntax}
+                selected = {picture['frame']: picture['qp'] for picture in syntax}
                 rows.append(dict(width=width, height=height, crf=crf, frames=frames,
                                  interval=interval, deblocking=deblocking,
                                  qps=[selected[frame] for frame in range(frames)],

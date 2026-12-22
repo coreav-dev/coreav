@@ -30,7 +30,7 @@ class CrfTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'picture QP outside'):
             inspect(b'', 16, 16, 23, 2, picture_qps=[23, 52])
         with self.assertRaisesRegex(ValueError, 'picture QP outside'):
-            inspect(b'', 16, 16, 23, 2, picture_qps=[23, 23], b_picture_qps=[9, 25])
+            inspect(b'', 16, 16, 23, 2, picture_qps=[23, 23], b_picture_qps={4: [9, 25]})
 
     def test_workflow_runs_real_crf_conformance_and_retains_its_report(self):
         workflow = (ROOT / '.github/workflows/h264-encoder.yml').read_text()

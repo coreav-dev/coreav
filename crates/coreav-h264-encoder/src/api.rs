@@ -326,6 +326,10 @@ pub struct Encoder {
     pub(crate) coded_height: usize,
     pub(crate) reference: Option<codec::Reference>,
     spare_reference: Option<codec::Reference>,
+    spare_middle: Option<codec::Reference>,
+    /// The decoded picture buffer holds the middle B picture of the last
+    /// run, a reference picture the next P picture releases.
+    middle: bool,
     spare_planes: Vec<[codec::FramePlane; 3]>,
     pub(crate) spare_decisions: codec::Spares,
     pub(crate) previous_motion: Vec<crate::motion::MotionMb>,
@@ -396,6 +400,8 @@ impl Encoder {
             coded_height,
             reference: None,
             spare_reference: None,
+            spare_middle: None,
+            middle: false,
             spare_planes: Vec::new(),
             spare_decisions: codec::Spares::default(),
             previous_motion: Vec::new(),
@@ -412,9 +418,9 @@ impl Encoder {
     /// Takes one picture and returns the access units it completes, in
     /// decoding order: none while the picture waits as a B picture for the
     /// reference picture after it, otherwise that reference picture and the
-    /// B pictures before it in output order. [`Encoder::finish`] codes the
-    /// pictures still waiting. A failed call changes no sequence state and
-    /// keeps no part of the picture.
+    /// B pictures before it in output order, the middle one of three first.
+    /// [`Encoder::finish`] codes the pictures still waiting. A failed call
+    /// changes no sequence state and keeps no part of the picture.
     pub fn encode(&mut self, picture: Picture<'_>) -> Result<Vec<AccessUnit>> {
         for (p, scale) in [(picture.y, 1), (picture.cb, 2), (picture.cr, 2)] {
             if p.width != self.settings.width / scale || p.height != self.settings.height / scale {
@@ -474,12 +480,18 @@ impl Encoder {
     }
 
     /// Sets the length of the next run from the access units of a coded
-    /// group: up to [`B_PICTURES`] after B pictures that cost less than
-    /// 1/[`B_RUN_RATIO`] of their reference picture's bytes, otherwise one.
-    /// A group without B pictures leaves it as it is.
+    /// group: up to [`B_PICTURES`] after B pictures that are not reference
+    /// pictures and cost less than 1/[`B_RUN_RATIO`] of their reference
+    /// picture's bytes, otherwise one. A group without B pictures leaves it
+    /// as it is.
     fn learn(&mut self, units: &[AccessUnit]) {
         let Some((anchor, b)) = units.split_first().filter(|(_, b)| !b.is_empty()) else {
             return;
+        };
+        let b = if self.middle {
+            b.get(1..).unwrap_or(b)
+        } else {
+            b
         };
         let bytes = |unit: &AccessUnit| unit.nals.iter().map(Vec::len).sum::<usize>();
         let b_bytes: usize = b.iter().map(bytes).sum();
@@ -561,10 +573,29 @@ impl Encoder {
         B_PICTURES
     }
 
+    /// Whether the middle B picture of a run of three is a reference
+    /// picture.
+    fn pyramid(&self) -> bool {
+        self.b_pictures() >= 3
+    }
+
     /// max_num_reorder_frames: a B picture follows the reference picture
-    /// after it in decoding order.
+    /// after it in decoding order, and the outer B pictures of a run of
+    /// three also follow its middle B picture.
     pub(crate) fn reorders(&self) -> u8 {
-        u8::from(self.interval() >= 3 && self.b_pictures() > 0)
+        if self.interval() < 3 || self.b_pictures() == 0 {
+            0
+        } else if self.pyramid() {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// max_num_ref_frames and max_dec_frame_buffering when pictures reorder:
+    /// the two reference pictures around a run, and its middle B picture.
+    pub(crate) fn reference_frames(&self) -> u32 {
+        2 + u32::from(self.pyramid())
     }
 
     /// Copies the visible planes of `picture` into `samples`, tightly packed.
@@ -633,11 +664,13 @@ impl Encoder {
         } else {
             None
         };
-        let coded = self.code(anchor, look, index, held, store.as_mut());
+        let middle = self.pyramid() && held.len() == 3;
+        let coded = self.code(anchor, look, index, held, store.as_mut(), middle);
         match coded {
             Ok((units, (bytes, frame_num), (planes, motion))) => {
                 self.bytes = bytes;
                 self.next_frame_num = frame_num;
+                self.middle = middle;
                 if idr {
                     self.next_idr_id ^= 1;
                 }
@@ -657,7 +690,10 @@ impl Encoder {
 
     /// Codes `anchor`, then the pictures of `held` together, and returns
     /// their access units, the sequence's bytes and next `frame_num`, the
-    /// spare reconstruction planes and `anchor`'s motion.
+    /// spare reconstruction planes and `anchor`'s motion. With `middle`,
+    /// the middle picture of `held` is coded first as a reference picture,
+    /// and each outer picture is predicted from it and from the reference
+    /// picture on its other side.
     #[allow(clippy::type_complexity)]
     fn code(
         &mut self,
@@ -666,6 +702,7 @@ impl Encoder {
         index: u64,
         held: &[Held],
         mut store: Option<&mut codec::Reference>,
+        middle: bool,
     ) -> Result<(
         Vec<AccessUnit>,
         (u64, u8),
@@ -685,10 +722,12 @@ impl Encoder {
         let slice = syntax::Slice {
             idr,
             b: false,
+            reference: true,
+            release: !idr && self.middle,
             id: self.next_idr_id,
             frame_num: if idr { 0 } else { self.next_frame_num },
             order: order(index)?,
-            qp: crate::rate::picture_qp(self.settings.rate_mode, anchor.y, idr, false)?,
+            qp: crate::rate::picture_qp(self.settings.rate_mode, anchor.y, idr, 0)?,
         };
         let hints = if !idr && self.reorders() != 0 {
             Some(self.hints(&look.lowres, &look.forward, &[])?)
@@ -721,6 +760,116 @@ impl Encoder {
         let motion = encoded.motion;
         if held.is_empty() {
             return Ok((units, (bytes, frame_num), (spares, motion)));
+        }
+        if middle {
+            let [before, centre, after] = held else {
+                return Err(Error::Internal);
+            };
+            let mut backward = Vec::new();
+            let mut forward = Vec::new();
+            centre.lowres.search(&look.lowres, &mut backward)?;
+            let centre_hints = self.hints(&centre.lowres, &centre.forward, &backward)?;
+            before.lowres.search(&centre.lowres, &mut backward)?;
+            let before_hints = self.hints(&before.lowres, &before.forward, &backward)?;
+            after.lowres.search(&look.lowres, &mut backward)?;
+            after.lowres.search(&centre.lowres, &mut forward)?;
+            let after_hints = self.hints(&after.lowres, &forward, &backward)?;
+            let mut kept = codec::Reference::reuse(
+                self.spare_middle.take(),
+                (self.coded_width, self.coded_height),
+                (self.coded_width / 2, self.coded_height / 2),
+            )?;
+            let previous = self.reference.as_ref().ok_or(Error::Internal)?;
+            let next = &*store.ok_or(Error::Internal)?;
+            let first = index - 3;
+            let outer = (frame_num + 1) % 16;
+            let b_slice =
+                |reference: bool, presentation: u64, input: Picture<'_>| -> Result<syntax::Slice> {
+                    Ok(syntax::Slice {
+                        idr: false,
+                        b: true,
+                        reference,
+                        release: false,
+                        id: self.next_idr_id,
+                        frame_num: if reference { frame_num } else { outer },
+                        order: order(presentation)?,
+                        qp: crate::rate::picture_qp(
+                            self.settings.rate_mode,
+                            input.y,
+                            false,
+                            if reference {
+                                crate::rate::MIDDLE_QP_OFFSET
+                            } else {
+                                crate::rate::OUTER_QP_OFFSET
+                            },
+                        )?,
+                    })
+                };
+            let input = self.view(centre)?;
+            let coded = codec::picture(
+                self,
+                codec::Job {
+                    input,
+                    slice: b_slice(true, first + 1, input)?,
+                    refs: [Some(previous), Some(next)],
+                    colocated: &motion,
+                    hints: &centre_hints,
+                    spare: spares.pop(),
+                    reference: Some(&mut kept),
+                },
+            )?;
+            units.push(self.unit(
+                coded.nal,
+                false,
+                coded.reconstruction,
+                first + 1,
+                &mut bytes,
+            )?);
+            spares.push(coded.planes);
+            let centre_motion = coded.motion;
+            let mut jobs = Vec::new();
+            jobs.try_reserve_exact(2).map_err(|_| Error::Allocation)?;
+            for (presentation, picture, refs, colocated, hints) in [
+                (
+                    first,
+                    before,
+                    [Some(previous), Some(&kept)],
+                    &centre_motion,
+                    &before_hints,
+                ),
+                (
+                    first + 2,
+                    after,
+                    [Some(&kept), Some(next)],
+                    &motion,
+                    &after_hints,
+                ),
+            ] {
+                let input = self.view(picture)?;
+                jobs.push(codec::Job {
+                    input,
+                    slice: b_slice(false, presentation, input)?,
+                    refs,
+                    colocated,
+                    hints,
+                    spare: spares.pop(),
+                    reference: None,
+                });
+            }
+            let (encoded, coded) = codec::pictures(self, jobs);
+            for (presentation, encoded) in [first, first + 2].into_iter().zip(encoded) {
+                units.push(self.unit(
+                    encoded.nal,
+                    false,
+                    encoded.reconstruction,
+                    presentation,
+                    &mut bytes,
+                )?);
+                spares.push(encoded.planes);
+            }
+            coded?;
+            self.spare_middle = Some(kept);
+            return Ok((units, (bytes, outer), (spares, motion)));
         }
         let refs = [
             Some(self.reference.as_ref().ok_or(Error::Internal)?),
@@ -757,10 +906,17 @@ impl Encoder {
                     slice: syntax::Slice {
                         idr: false,
                         b: true,
+                        reference: false,
+                        release: false,
                         id: self.next_idr_id,
                         frame_num,
                         order: order(presentation)?,
-                        qp: crate::rate::picture_qp(self.settings.rate_mode, input.y, false, true)?,
+                        qp: crate::rate::picture_qp(
+                            self.settings.rate_mode,
+                            input.y,
+                            false,
+                            crate::rate::B_QP_OFFSET,
+                        )?,
                     },
                     refs,
                     colocated: &motion,
