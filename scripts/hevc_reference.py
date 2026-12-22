@@ -36,14 +36,16 @@ CHILD_ENV = {'PATH': '/usr/bin:/bin', 'LC_ALL': 'C', 'HOME': '/nonexistent'}
 
 
 def command(args, timeout=180):
-    before = resource.getrusage(resource.RUSAGE_CHILDREN)
-    start = time.perf_counter()
-    result = subprocess.run(list(map(str, args)), capture_output=True, timeout=timeout, check=True,
-                            env=CHILD_ENV)
-    wall = time.perf_counter() - start
-    after = resource.getrusage(resource.RUSAGE_CHILDREN)
-    return result.stdout, dict(wall=wall, user=after.ru_utime - before.ru_utime,
-                               system=after.ru_stime - before.ru_stime)
+    with tempfile.TemporaryFile() as out:
+        start = time.perf_counter()
+        child = subprocess.Popen(list(map(str, args)), stdout=out, stderr=subprocess.DEVNULL, env=CHILD_ENV)
+        _, status, usage = os.wait4(child.pid, 0)
+        wall = time.perf_counter() - start
+        child.returncode = os.waitstatus_to_exitcode(status)
+        if child.returncode:
+            raise subprocess.CalledProcessError(child.returncode, args)
+        out.seek(0)
+        return out.read(), dict(wall=wall, user=usage.ru_utime, system=usage.ru_stime, rss_kib=usage.ru_maxrss)
 
 
 def ffmpeg_command(binary, path, threads, output):
