@@ -216,7 +216,7 @@ fn master_mask(dir: usize, i: usize, j: usize) -> u8 {
 /// samples (`Block_Width[ MiSize ]` and `Block_Height[ MiSize ]`).
 ///
 /// Returns `None`, writing nothing, when the block is not one of the sizes
-/// that have wedges (8 to 32 samples a side, neither more than four times
+/// that have geometric masks (8 to 32 samples a side, neither more than four times
 /// the other), `wedge_index` is above 15, `wedge_sign` above 1, or `mask`
 /// holds fewer than `w * h` weights.
 pub fn wedge_mask(

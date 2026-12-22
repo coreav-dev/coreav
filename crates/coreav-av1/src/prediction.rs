@@ -287,7 +287,7 @@ impl<S: Symbols> Tile<'_, S> {
         done.ok_or(WRITE_ERROR)
     }
 
-    /// `Mask` for `plane` of the block `b`: the wedge mask (7.11.3.11) and
+    /// `Mask` for `plane` of the block `b`: the geometric mask (7.11.3.11) and
     /// the difference weight mask (7.11.3.12) at the luma plane, which the
     /// chroma planes read, and the intra mode variant mask (7.11.3.13) of
     /// each plane.

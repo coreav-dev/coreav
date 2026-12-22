@@ -83,7 +83,7 @@ KERNEL_CONSTANTS = [
 # Constants the specification gives in a table of two columns, Symbol and
 # Value, beside the process that uses them (the inverse ADST4 process).
 SYMBOL_VALUES = ["SINPI_1_9", "SINPI_2_9", "SINPI_3_9", "SINPI_4_9"]
-# The same for the wedge directions, beside the wedge mask process.
+# The same for the geometric mask directions, beside the process of section 7.11.3.11.
 WEDGE_DIRECTIONS = ["WEDGE_HORIZONTAL", "WEDGE_VERTICAL", "WEDGE_OBLIQUE27", "WEDGE_OBLIQUE63",
                     "WEDGE_OBLIQUE117", "WEDGE_OBLIQUE153"]
 
