@@ -1124,7 +1124,8 @@ impl<F: Delivery> PictureObserver for Observer<'_, F> {
                 .ok_or(Error::Limit("reconstruction_memory"))?;
             self.pictures.frame.prepare()?;
             let optional = self.pictures.frame.scheduler.bytes(Some(dpb))?;
-            let create = Frame::new_full(
+            let spare = self.pictures.frame.cache.take_spare();
+            let create = Frame::new_full_reusing(
                 &input,
                 identity.poc,
                 dpb.current_references(),
@@ -1133,6 +1134,7 @@ impl<F: Delivery> PictureObserver for Observer<'_, F> {
                     .ok_or(Error::Limit("reconstruction_memory"))?,
                 self.pictures.limits.max_memory_bytes,
                 Some(&mut self.pictures.frame.cache),
+                spare,
             );
             let mut frame = match create {
                 Err(Error::Limit("reconstruction_memory")) if optional != 0 => {
@@ -1336,6 +1338,10 @@ impl<F: Delivery> PictureObserver for Observer<'_, F> {
             return Err(Error::InvalidData("picture_hash_without_samples"));
         }
         Ok(())
+    }
+
+    fn release(&mut self, picture: Box<crate::reconstruction::RetainedPicture>) {
+        self.pictures.frame.cache.keep_spare(picture);
     }
 
     fn output(&mut self, emission: Emission<'_>, scratch_bytes: usize) -> Result<()> {

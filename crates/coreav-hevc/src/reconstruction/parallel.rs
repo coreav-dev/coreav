@@ -1,5 +1,5 @@
 use super::{
-    Cell, Frame, InterStats, Memory, ReclaimMemory, caught,
+    Cell, Frame, InterStats, Memory, ReclaimMemory, RetainedPicture, caught,
     filter::Ctu,
     syntax::{Checkpoint, Contexts, Qp},
 };
@@ -12,12 +12,20 @@ use std::sync::{
 
 const STACK_BYTES: usize = 2 << 20;
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static WITHOUT_SPARES: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
 #[derive(Default)]
 pub(crate) struct Cache {
     frames: Vec<Frame>,
+    spare: Option<Box<RetainedPicture>>,
     peak: usize,
     #[cfg(test)]
     hits: usize,
+    #[cfg(test)]
+    spares: usize,
 }
 
 impl Cache {
@@ -30,8 +38,37 @@ impl Cache {
     pub(crate) fn hits(&self) -> usize {
         self.hits
     }
+
+    #[cfg(test)]
+    pub(crate) fn spares(&self) -> usize {
+        self.spares
+    }
     pub(crate) fn clear(&mut self) {
         self.frames = Vec::new();
+        self.spare = None;
+    }
+
+    pub(crate) fn clear_workers(&mut self) {
+        self.frames = Vec::new();
+    }
+
+    pub(crate) fn keep_spare(&mut self, picture: Box<RetainedPicture>) {
+        #[cfg(test)]
+        if WITHOUT_SPARES.with(core::cell::Cell::get) {
+            return;
+        }
+        if self.spare.is_none() {
+            self.spare = Some(picture);
+        }
+    }
+
+    pub(crate) fn take_spare(&mut self) -> Option<RetainedPicture> {
+        let spare = self.spare.take()?;
+        #[cfg(test)]
+        {
+            self.spares += 1;
+        }
+        Some(*spare)
     }
 
     pub(crate) fn peak(&self) -> usize {
@@ -39,13 +76,21 @@ impl Cache {
     }
 
     pub(crate) fn bytes(&self) -> Result<usize> {
+        let spare = self.spare.as_ref().map_or(Ok(0), |spare| {
+            spare
+                .heap_bytes()?
+                .checked_add(core::mem::size_of::<RetainedPicture>())
+                .ok_or(Error::Limit("reconstruction_memory"))
+        })?;
         self.frames
             .iter()
             .try_fold(super::allocation_bytes(&self.frames)?, |total, frame| {
                 total
                     .checked_add(frame.heap_bytes()?)
                     .ok_or(Error::Limit("reconstruction_memory"))
-            })
+            })?
+            .checked_add(spare)
+            .ok_or(Error::Limit("reconstruction_memory"))
     }
 
     pub(super) fn store(&mut self, frames: Vec<Frame>) {
@@ -72,7 +117,7 @@ impl Cache {
             }
             Ok(Some(core::mem::take(&mut self.frames)))
         } else {
-            self.clear();
+            self.clear_workers();
             Ok(None)
         }
     }
@@ -117,6 +162,7 @@ struct TestProgress {
     released: bool,
     tile_tasks: usize,
     tiles_met: bool,
+    substream_scans: usize,
 }
 
 #[cfg(test)]
@@ -203,6 +249,20 @@ impl TestHook {
             })
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.tiles_met |= state.tile_tasks >= 2;
+    }
+
+    pub(super) fn substream_scan(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .substream_scans += 1;
+    }
+
+    pub(super) fn substream_scans(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .substream_scans
     }
 
     pub(super) fn tiles_met(&self) -> bool {
@@ -652,7 +712,7 @@ impl Frame {
                 for _ in 1..count {
                     memory.charge(STACK_BYTES)?;
                     let mut frame =
-                        Self::allocate(input, self.reference, memory.used, limit, None)?;
+                        Self::allocate(input, self.reference, memory.used, limit, None, None)?;
                     frame.deadline = self.deadline;
                     #[cfg(test)]
                     {
