@@ -473,6 +473,11 @@ def measure_native(args, oracle, source, identity):
         conformance.require(signature == expected and summary['input_bytes'] == source.stat().st_size,
                             'native_rows_thread_output_mismatch')
     commands = {f'candidate_{threads}': [args.native, source, 'decode', threads] for threads in (1, 4, 0)}
+    if args.parent:
+        stdout, _ = reference.command([args.parent, source, 'check', 1], timeout=600)
+        _, parent = native_receipt(stdout, 1, check=True)
+        conformance.require(parent['output_md5'] == expected['output_md5'], 'parent_output_mismatch')
+        commands.update({f'parent_{threads}': [args.parent, source, 'decode', threads] for threads in (1, 0)})
     commands['ffmpeg_one'] = reference.ffmpeg_command(oracle.ffmpeg, source, True,
         ['-progress', 'pipe:1', '-f', 'null', '-'])
     commands['ffmpeg_default'] = reference.ffmpeg_command(oracle.ffmpeg, source, False,
@@ -486,7 +491,7 @@ def measure_native(args, oracle, source, identity):
             order = tuple(reversed(order))
         for name in order:
             stdout, receipt = reference.command(commands[name], timeout=600)
-            reference.check_work('coreav' if name.startswith('candidate_') else name, stdout, row['frames'])
+            reference.check_work('coreav' if name.startswith(('candidate_', 'parent_')) else name, stdout, row['frames'])
             if name.startswith('candidate_'):
                 _, summary = native_receipt(stdout, int(name.split('_')[1]), check=False)
                 conformance.require({key: summary[key] for key in row['work']} == row['work']
@@ -508,6 +513,7 @@ def native_reference(argv):
     for name in ('native', 'oracle-bin', 'out'):
         parser.add_argument('--' + name, required=True, type=pathlib.Path)
     parser.add_argument('--candidate', required=True)
+    parser.add_argument('--parent', type=pathlib.Path)
     parser.add_argument('--shard-index', type=int, default=0)
     parser.add_argument('--shard-count', type=int, default=1)
     parser.add_argument('--only', default='')
