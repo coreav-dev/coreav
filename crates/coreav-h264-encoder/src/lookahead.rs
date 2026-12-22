@@ -111,51 +111,66 @@ impl Lowres {
                 } else {
                     None
                 };
-                let x = i32::try_from(bx * 4).map_err(|_| Error::Internal)?;
-                let y = i32::try_from(by * 4).map_err(|_| Error::Internal)?;
-                let current = self.block(x, y).ok_or(Error::Internal)?;
-                let mut best = (u32::MAX, (0, 0));
-                let consider = |best: &mut (u32, (i32, i32)), (mx, my): (i32, i32)| {
-                    if let Some(other) = reference.block(x + mx, y + my) {
-                        let sad = sad(current, other);
-                        if sad < best.0 {
-                            *best = (sad, (mx, my));
-                        }
-                    }
-                };
-                for vector in [Some((0, 0)), left, above, right].into_iter().flatten() {
-                    consider(&mut best, vector);
-                }
-                let centre = best.1;
-                for dy in -RADIUS..=RADIUS {
-                    for dx in -RADIUS..=RADIUS {
-                        if (dx, dy) != (0, 0) {
-                            consider(&mut best, (centre.0 + dx, centre.1 + dy));
-                        }
-                    }
-                }
-                let squared = |(vx, vy): (i32, i32)| {
-                    (vx - centre.0).abs() <= RADIUS && (vy - centre.1).abs() <= RADIUS
-                };
-                let mut previous = centre;
-                for _ in 0..STEPS {
-                    let from = best.1;
-                    for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-                        let vector = (from.0 + dx, from.1 + dy);
-                        if vector != previous && !squared(vector) {
-                            consider(&mut best, vector);
-                        }
-                    }
-                    if best.1 == from {
-                        break;
-                    }
-                    previous = from;
-                }
+                let best = self.best(reference, (bx, by), [left, above, right])?;
                 vectors.push(best.1);
                 total += u64::from(best.0);
             }
         }
         Ok(total)
+    }
+
+    /// The least SAD of the macroblock at (`bx`, `by`) and its vector,
+    /// searched from the zero vector and `predictors`.
+    fn best(
+        &self,
+        reference: &Self,
+        (bx, by): (usize, usize),
+        predictors: [Option<(i32, i32)>; 3],
+    ) -> Result<(u32, (i32, i32))> {
+        let x = i32::try_from(bx * 4).map_err(|_| Error::Internal)?;
+        let y = i32::try_from(by * 4).map_err(|_| Error::Internal)?;
+        let current = self.block(x, y).ok_or(Error::Internal)?;
+        let mut best = (u32::MAX, (0, 0));
+        let consider = |best: &mut (u32, (i32, i32)), (mx, my): (i32, i32)| {
+            if let Some(other) = reference.block(x + mx, y + my) {
+                let sad = sad(current, other);
+                if sad < best.0 {
+                    *best = (sad, (mx, my));
+                }
+            }
+        };
+        for vector in [Some((0, 0))].into_iter().chain(predictors).flatten() {
+            consider(&mut best, vector);
+        }
+        if best.0 == 0 {
+            return Ok(best);
+        }
+        let centre = best.1;
+        for dy in -RADIUS..=RADIUS {
+            for dx in -RADIUS..=RADIUS {
+                if (dx, dy) != (0, 0) {
+                    consider(&mut best, (centre.0 + dx, centre.1 + dy));
+                }
+            }
+        }
+        let squared = |(vx, vy): (i32, i32)| {
+            (vx - centre.0).abs() <= RADIUS && (vy - centre.1).abs() <= RADIUS
+        };
+        let mut previous = centre;
+        for _ in 0..STEPS {
+            let from = best.1;
+            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let vector = (from.0 + dx, from.1 + dy);
+                if vector != previous && !squared(vector) {
+                    consider(&mut best, vector);
+                }
+            }
+            if best.1 == from {
+                break;
+            }
+            previous = from;
+        }
+        Ok(best)
     }
 
     /// The quarter-resolution macroblock columns and rows.
@@ -323,6 +338,15 @@ mod tests {
         }
         cases.push((&moved[0], &moved[2]));
         cases.push((&noisy, &base));
+        let dots = |dx: usize, dy: usize| {
+            lowres(width, height, move |x, y| {
+                let (x, y) = ((x + dx) / 4, (y + dy) / 4);
+                if x % 7 == 3 && y % 5 == 2 { 41 } else { 40 }
+            })
+        };
+        let dots = [dots(0, 0), dots(4, 0), dots(8, 4)];
+        cases.push((&dots[1], &dots[0]));
+        cases.push((&dots[0], &dots[2]));
         let mut vectors = Vec::new();
         for ((current, current_means), (reference, reference_means)) in cases {
             let total = current.search(reference, &mut vectors).unwrap();
