@@ -5,6 +5,7 @@ import re
 import stat
 import sys
 import tempfile
+import time
 import unittest
 
 SCRIPTS = Path(__file__).resolve().parents[1]
@@ -114,9 +115,13 @@ class Commands(unittest.TestCase):
 
 
 class Timing(unittest.TestCase):
-    def test_a_refusal_reason_names_no_path_or_hash(self):
-        line = cs.redacted(b"\ncoreav ffmpeg: /tmp/media/" + b'ab' * 32 + b".mp4: unsupported colour " + b'cd' * 32 + b"\nnext")
-        self.assertEqual(line, 'coreav ffmpeg: <path> unsupported colour <hash>')
+    def test_a_refusal_reason_is_a_fixed_label_never_the_message(self):
+        self.assertEqual(cs.reason(b'coreav ffmpeg: clip_from_publisher.mov: unsupported colour declarations'),
+                         'colour declaration')
+        self.assertEqual(cs.reason(b'container label sample_publisher_clip.mov not recognized'), 'other')
+        labels = {label for label, _ in cs.REASONS} | {'other'}
+        for message in (b'', b'\xff\xfe', b'FFV1: source presentation trims a partial frame /x/y.mp4'):
+            self.assertIn(cs.reason(message), labels)
 
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())
@@ -136,8 +141,28 @@ class Timing(unittest.TestCase):
             cs.subprocess.run = original
 
     def test_wall_time_is_not_rounded_up_to_a_polling_interval(self):
-        walls = [cs.call(['sleep', '0.04'], None, {})[0] for _ in range(3)]
-        self.assertLess(min(walls), 0.052, walls)
+        def plain():
+            start = time.perf_counter()
+            cs.subprocess.run(['sleep', '0.04'], check=True)
+            return time.perf_counter() - start
+        walls = [cs.call(['sleep', '0.04'], None, {})[0] for _ in range(5)]
+        self.assertLess(min(walls), min(plain() for _ in range(5)) + 0.008, walls)
+
+    def test_no_child_starts_or_outlives_the_run_budget(self):
+        log = self.dir / 'log'
+        slow = executable(self.dir, 'slow', f'echo run >> {log}; sleep 2; echo out\n')
+        original = cs._deadline
+        cs._deadline = time.monotonic() + 0.3
+        try:
+            start = time.monotonic()
+            self.assertEqual(cs.time_pair([str(slow)], [str(slow)], None, {}, rounds=5), (None, 'time budget'))
+            self.assertLess(time.monotonic() - start, 1.5)
+            self.assertEqual(log.read_text().split(), ['run'])
+            self.assertIsNone(cs.probe(slow, self.dir / 'x'))
+            self.assertEqual(cs.call([str(slow)], None, {})[1], 'time budget')
+            self.assertEqual(log.read_text().split(), ['run'])
+        finally:
+            cs._deadline = original
 
     def test_a_watchdog_ends_a_call_that_runs_too_long(self):
         original = cs.CALL_TIMEOUT
@@ -157,7 +182,7 @@ class Timing(unittest.TestCase):
     def test_a_refusal_is_recorded_not_timed(self):
         core = executable(self.dir, 'core', 'exit 4\n')
         ref = executable(self.dir, 'ref', 'exit 0\n')
-        self.assertEqual(cs.time_pair([str(core)], [str(ref)], None, {}, rounds=1), (None, 'coreav refused'))
+        self.assertEqual(cs.time_pair([str(core)], [str(ref)], None, {}, rounds=1), (None, 'coreav refused (other)'))
 
     def test_an_encoder_call_must_write_its_output(self):
         target = self.dir / 'out.flac'
@@ -203,7 +228,7 @@ class Timing(unittest.TestCase):
         envlog = self.dir / 'env'
         coreav = executable(self.dir, 'coreav', f'env >> {envlog}\necho out\n'
                                                 'for last; do :; done\ncase "$last" in *.flac|*.mkv) echo x > "$last";; esac\n'
-                                                'case "$*" in *-c:v\\ ffv1*) echo "ffv1 refused $last" >&2; exit 4;; esac\n')
+                                                'case "$*" in *-c:v\\ ffv1*) echo "FFV1: unsupported chroma sample location in $last" >&2; exit 4;; esac\n')
         out = self.dir / 'timing.json'
         os.environ['R2_SECRET_ACCESS_KEY'] = 'secret'
         try:
@@ -228,7 +253,7 @@ class Timing(unittest.TestCase):
         self.assertEqual(rows['flac-encode-native']['arms']['default']['inputs'], 3)
         self.assertEqual(rows['pcm-decode-native']['arms']['default']['inputs'], 3)
         self.assertEqual([i.get('derived') is not None for i in rows['flac-decode-native']['inputs']], [False, True, True])
-        self.assertEqual(rows['ffv1-encode-native']['skipped'], {'coreav refused: ffv1 refused <path>': 2})
+        self.assertEqual(rows['ffv1-encode-native']['skipped'], {'coreav refused (chroma sample location)': 2})
         self.assertEqual(rows['vp8-decode-libvpx']['arms']['default']['inputs'], 1)
         self.assertEqual(rows['av1-decode-dav1d']['arms'], {})
         self.assertEqual([i['label'] for i in rows['h264-decode-native']['inputs']], ['h264-1', 'h264-2'])

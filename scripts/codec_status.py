@@ -39,6 +39,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import signal
 import statistics
 import subprocess
 import sys
@@ -165,9 +166,12 @@ def select(args):
 
 
 def probe(ffprobe, path):
+    allowed = left(120)
+    if allowed <= 0:
+        return None
     try:
         done = subprocess.run([str(ffprobe), '-v', 'error', '-show_streams', '-show_format', '-of', 'json', str(path)],
-                              capture_output=True, text=True, timeout=120, check=False)
+                              capture_output=True, text=True, timeout=allowed, check=False)
         data = json.loads(done.stdout) if done.returncode == 0 else None
     except (subprocess.TimeoutExpired, ValueError):
         return None
@@ -245,11 +249,32 @@ def commands(row, arm, coreav, ffmpeg, path, out):
     return [str(coreav), 'ffmpeg', *native(ref[1:])], ref, target
 
 
-def redacted(stderr):
-    """The first line of a refusal, without paths or hashes."""
-    line = next((l for l in stderr.decode('utf-8', 'replace').splitlines() if l.strip()), '')
-    line = re.sub(r'[0-9a-f]{64}', '<hash>', re.sub(r'\S*/\S*', '<path>', line))
-    return line[:160]
+REASONS = (
+    ('edit list', re.compile(r'edit list')),
+    ('source metadata or dispositions', re.compile(r'metadata or dispositions')),
+    ('partial frame trim', re.compile(r'trims a partial frame')),
+    ('chroma sample location', re.compile(r'chroma sample location')),
+    ('colour declaration', re.compile(r'colou?r')),
+    ('scan structure', re.compile(r'interlaced|scan')),
+    ('pixel format', re.compile(r'pixel format|pix_fmt')),
+    ('truncated structure', re.compile(r'truncated')),
+    ('codec', re.compile(r'codec')),
+)
+
+
+def reason(stderr):
+    """One of the fixed REASONS labels for CoreAV's message, or 'other':
+    never the message's own text, which can name the input."""
+    text = stderr.decode('utf-8', 'replace').lower()
+    return next((label for label, pattern in REASONS if pattern.search(text)), 'other')
+
+
+_deadline = None
+
+
+def left(cap):
+    """Seconds a child may run: cap, or less when the run's budget ends sooner."""
+    return cap if _deadline is None else min(cap, _deadline - time.monotonic())
 
 
 def drain(stream, sink, keep):
@@ -262,15 +287,27 @@ def drain(stream, sink, keep):
 def call(command, target, env, diagnose=False, count=False):
     """(wall seconds, error, standard output bytes or None) of one call.
     The wall time ends when a blocking wait4 returns, so it is not rounded
-    up to a polling interval; a watchdog kills a call after CALL_TIMEOUT."""
+    up to a polling interval. The call runs in a session of its own, and a
+    watchdog kills that whole process group after CALL_TIMEOUT or when the
+    run's budget ends, so no worker it started keeps its output open."""
     if target is not None and target.exists():
         target.unlink()
+    allowed = left(CALL_TIMEOUT)
+    if allowed <= 0:
+        return None, 'time budget', None
     killed = threading.Event()
     start = time.perf_counter()
     proc = subprocess.Popen(command, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE if count else subprocess.DEVNULL,
-                            stderr=subprocess.PIPE if diagnose else subprocess.DEVNULL, env=env)
-    watchdog = threading.Timer(CALL_TIMEOUT, lambda: (killed.set(), proc.kill()))
+                            stderr=subprocess.PIPE if diagnose else subprocess.DEVNULL, env=env, start_new_session=True)
+
+    def stop():
+        killed.set()
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    watchdog = threading.Timer(allowed, stop)
     watchdog.start()
     out, err = [0, bytearray()], [0, bytearray()]
     readers = [threading.Thread(target=drain, args=args) for args, wanted in
@@ -289,11 +326,11 @@ def call(command, target, env, diagnose=False, count=False):
         if stream:
             stream.close()
     if killed.is_set():
-        return None, 'timeout', None
+        return None, 'time budget' if allowed < CALL_TIMEOUT else 'timeout', None
     if proc.returncode != 0:
         error = 'refused' if proc.returncode == 4 else f'exit {proc.returncode}'
-        if diagnose and err[1]:
-            error += f': {redacted(bytes(err[1]))}'
+        if diagnose:
+            error += f' ({reason(bytes(err[1]))})'
         return None, error, None
     if target is not None and not (target.exists() and target.stat().st_size > 0):
         return None, 'no output', None
@@ -309,7 +346,7 @@ def time_pair(core, ref, target, env, rounds=ROUNDS):
     for command, who in ((core, 'coreav'), (ref, 'ffmpeg')):
         _, error, sizes[who] = call(command, target, env, diagnose=who == 'coreav', count=target is None)
         if error:
-            return None, f'{who} {error}'
+            return None, error if error == 'time budget' else f'{who} {error}'
     if target is None:
         if not sizes['coreav'] or not sizes['ffmpeg']:
             return None, 'no output'
@@ -321,7 +358,7 @@ def time_pair(core, ref, target, env, rounds=ROUNDS):
         for command, who in order:
             wall, error, _ = call(command, target, env)
             if error:
-                return None, f'{who} {error}'
+                return None, error if error == 'time budget' else f'{who} {error}'
             walls[who].append(wall)
     return {k: statistics.median(v) for k, v in walls.items()}, None
 
@@ -341,11 +378,13 @@ def derive_flac(ffmpeg, path, dest, env):
     done = subprocess.run([str(ffmpeg), '-hide_banner', '-nostdin', '-loglevel', 'error', '-y', *AUDIO_DECODE_INPUT,
                            '-i', str(path), '-map', '0:a:0', '-vn', '-sn', '-dn', '-t', str(DERIVED_SECONDS),
                            '-c:a', 'flac', '-sample_fmt', 's16', '-map_metadata', '-1', str(dest)],
-                          env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=300, check=False)
+                          env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=left(300), check=False)
     return done.returncode == 0 and dest.exists()
 
 
 def unless_timeout(run):
+    if left(300) <= 0:
+        return False
     try:
         return run()
     except subprocess.TimeoutExpired:
@@ -380,7 +419,7 @@ def derive_wav(ffmpeg, path, dest, env):
     done = subprocess.run([str(ffmpeg), '-hide_banner', '-nostdin', '-loglevel', 'error', '-y', *AUDIO_DECODE_INPUT,
                            '-i', str(path),
                            '-map', '0:a:0', '-vn', '-t', str(PCM_SECONDS), '-c:a', 'pcm_s16le', '-map_metadata', '-1',
-                           str(dest)], env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=300, check=False)
+                           str(dest)], env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=left(300), check=False)
     return done.returncode == 0 and dest.exists()
 
 
@@ -416,6 +455,15 @@ def summarize_row(row, measured, skipped, floors):
 
 
 def measure(args):
+    global _deadline
+    try:
+        _deadline = time.monotonic() + args.budget
+        timed(args)
+    finally:
+        _deadline = None
+
+
+def timed(args):
     files = json.loads(Path(args.files).read_text(encoding='utf-8'))
     oracle = Path(args.oracle)
     ffmpeg, ffprobe = oracle / 'ffmpeg', oracle / 'ffprobe'
@@ -425,12 +473,11 @@ def measure(args):
     empty.mkdir(exist_ok=True)
     env = {k: v for k, v in os.environ.items() if not k.startswith(('R2_', 'GITHUB_TOKEN', 'ACTIONS_'))}
     env['COREAV_FALLBACK'] = str(empty)
+    floors = startup(args.coreav, ffmpeg, env)
     facts = {}
     for e in files:
         facts[e['sha256']] = probe(ffprobe, Path(e['path']))
     files = add_derived_flac(files, facts, ffmpeg, ffprobe, work, env)
-    floors = startup(args.coreav, ffmpeg, env)
-    deadline = time.monotonic() + args.budget
     rows = []
     for row in ROWS:
         measured, skipped = [], {}
@@ -439,7 +486,7 @@ def measure(args):
         for e in pool:
             if len(measured) == INPUTS:
                 break
-            if time.monotonic() > deadline:
+            if left(1) <= 0:
                 skipped['time budget'] = skipped.get('time budget', 0) + 1
                 break
             path = Path(e['path'])
@@ -474,11 +521,14 @@ def measure(args):
                 path.unlink(missing_ok=True)
             if failure:
                 skipped[failure] = skipped.get(failure, 0) + 1
+                if failure == 'time budget':
+                    break
                 continue
             measured.append(entry)
         rows.append(summarize_row(row, measured, skipped, floors))
         print(row.id, json.dumps(rows[-1]['arms']), json.dumps(skipped), flush=True)
-    version = subprocess.run([str(ffmpeg), '-version'], capture_output=True, text=True, check=True).stdout.splitlines()[0]
+    version = subprocess.run([str(ffmpeg), '-version'], capture_output=True, text=True, timeout=60,
+                             check=True).stdout.splitlines()[0]
     out = {'schema': 'coreav.codec-timing/1', 'measured_utc': now(), 'host': host(), 'ffmpeg': version,
            'rounds': ROUNDS, 'startup_s': floors, 'rows': rows}
     Path(args.out).write_text(json.dumps(out, indent=1) + '\n', encoding='utf-8')
