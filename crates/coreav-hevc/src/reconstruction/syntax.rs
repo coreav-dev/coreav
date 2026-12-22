@@ -1836,6 +1836,7 @@ impl Walker<'_, '_, '_> {
                 BlockMut::new(plane, width, size)?,
             )?,
             (true, false) => {
+                BlockMut::new(&mut *plane, width, size)?;
                 for (row, prediction) in plane
                     .chunks_mut(width)
                     .zip(self.frame.scratch.prediction.chunks(side))

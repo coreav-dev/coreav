@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::BlockSize;
+use std::vec::Vec;
 
 #[test]
 fn eight_bit_add_preserves_the_full_residual_domain_and_short_last_rows() {
@@ -370,6 +371,131 @@ fn automatic_add_matches_scalar_and_in_place_add() {
             }
         } else {
             assert_eq!(in_place, prediction);
+        }
+    }
+}
+
+fn basis(n: usize, dst: bool, frequency: usize, position: usize) -> i32 {
+    match (n, dst) {
+        (4, true) => DST_4[frequency][position],
+        (4, false) => DCT_4[frequency][position],
+        (8, _) => DCT_8[frequency][position],
+        (16, _) => DCT_16[frequency][position],
+        _ => DCT_32[frequency][position],
+    }
+}
+
+fn adversarial_levels(
+    next: &mut impl FnMut() -> u64,
+    n: usize,
+    kind: usize,
+    dst: bool,
+) -> Vec<i16> {
+    let mut levels = std::vec![0i16; n * n];
+    let extreme =
+        |next: &mut dyn FnMut() -> u64| [32767i16, -32768, -32767, 32766][(next() % 4) as usize];
+    match kind {
+        0 => levels.iter_mut().for_each(|level| *level = extreme(next)),
+        1 => levels.fill(-32768),
+        2 => levels.fill(32767),
+        3 => levels[(next() % (n * n) as u64) as usize] = extreme(next),
+        4 => {
+            let (p, q) = ((next() % n as u64) as usize, (next() % n as u64) as usize);
+            let sign = if next() % 2 == 0 { 1 } else { -1 };
+            for k in 0..n {
+                for x in 0..n {
+                    let s = sign * basis(n, dst, k, p).signum() * basis(n, dst, x, q).signum();
+                    levels[k * n + x] = match s {
+                        1 => 32767,
+                        -1 => -32768,
+                        _ => 0,
+                    };
+                }
+            }
+        }
+        5 => levels.iter_mut().for_each(|level| *level = next() as i16),
+        _ => levels
+            .iter_mut()
+            .for_each(|level| *level = (next() % 7) as i16 - 3),
+    }
+    levels
+}
+
+#[test]
+fn automatic_inverse_matches_scalar_on_saturating_patterns_offsets_and_every_qp() {
+    #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
+    assert_eq!(
+        crate::simd::Avx2::detect().is_some(),
+        std::is_x86_feature_detected!("avx2")
+    );
+    let mut next = generator(0x1234_5678_9abc_def1);
+    for n in [4, 8, 16, 32] {
+        let size = BlockSize::new(n).unwrap();
+        let transforms: &[InverseTransform] = if n == 4 {
+            &[
+                InverseTransform::Dct,
+                InverseTransform::IntraLumaDst4,
+                InverseTransform::Skip,
+                InverseTransform::Bypass,
+            ]
+        } else {
+            &[InverseTransform::Dct, InverseTransform::Bypass]
+        };
+        for &transform in transforms {
+            for bits in [8u8, 10] {
+                let depth = BitDepth::new(bits).unwrap();
+                for qp in 0..=51 + 6 * (bits - 8) {
+                    let kind = usize::from(qp) % 7;
+                    let levels = adversarial_levels(
+                        &mut next,
+                        n,
+                        kind,
+                        transform == InverseTransform::IntraLumaDst4,
+                    );
+                    let scaling: Vec<u8> = match next() % 4 {
+                        0 => std::vec![16; n * n],
+                        1 => std::vec![255; n * n],
+                        2 => std::vec![1; n * n],
+                        _ => (0..n * n).map(|_| 1 + (next() % 255) as u8).collect(),
+                    };
+                    let stride = n + (next() % 3) as usize;
+                    let offset = (next() % 4) as usize;
+                    let mut coefficients = std::vec![0x5a5a; offset + (n - 1) * stride + n + 2];
+                    for y in 0..n {
+                        coefficients[offset + y * stride..][..n]
+                            .copy_from_slice(&levels[y * n..][..n]);
+                    }
+                    let output_stride = n + (next() % 4) as usize;
+                    let output_offset = (next() % 4) as usize;
+                    let sentinel = next() as i32;
+                    let mut automatic =
+                        std::vec![sentinel; output_offset + (n - 1) * output_stride + n + 2];
+                    let mut scalar = automatic.clone();
+                    let config = Reconstruction {
+                        depth,
+                        transform,
+                        qp,
+                    };
+                    let block = Block::new(&coefficients[offset..], stride, size).unwrap();
+                    assert_eq!(
+                        inverse_residual(
+                            config,
+                            block,
+                            &scaling,
+                            BlockMut::new(&mut automatic[output_offset..], output_stride, size)
+                                .unwrap(),
+                        ),
+                        inverse_residual_scalar(
+                            config,
+                            block,
+                            &scaling,
+                            BlockMut::new(&mut scalar[output_offset..], output_stride, size)
+                                .unwrap(),
+                        )
+                    );
+                    assert_eq!(automatic, scalar, "size {n} {config:?} kind {kind}");
+                }
+            }
         }
     }
 }
