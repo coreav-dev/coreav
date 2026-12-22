@@ -27,6 +27,11 @@
 #![forbid(unsafe_code)]
 
 mod bits;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the tile decoder that reads them follows")
+)]
+mod cdf;
 mod error;
 mod frame;
 mod limits;
@@ -35,6 +40,11 @@ mod obu;
 mod parser;
 mod refs;
 mod sequence;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the tile decoder that reads them follows")
+)]
+mod symbol;
 mod trace;
 
 pub use error::{Error, LimitKind, Result};

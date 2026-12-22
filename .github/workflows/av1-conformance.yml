@@ -6,7 +6,9 @@ name: av1-conformance
 # crate's OBU reader, with the frames each outputs against its published MD5
 # list; and every syntax element, frame header and shown frame of those
 # vectors and of the streams scripts/av1_headers.py generates, against the
-# pinned oracle's trace_headers log and ffprobe frame list.
+# pinned oracle's trace_headers log and ffprobe frame list. Also checks that
+# crates/coreav-av1/src/cdf.rs is what crates/coreav-av1/tools/gen_cdfs.py
+# reads from the specification.
 
 on:
   push:
@@ -63,6 +65,12 @@ jobs:
           toolchain: stable
       - name: Check the record normalization
         run: python3 -I -m unittest discover -s scripts/tests -p 'test_av1_headers.py'
+      - name: The default CDFs are the specification's
+        run: |
+          set -euo pipefail
+          python3 -I -m unittest discover -s crates/coreav-av1/tools -p 'test_gen_cdfs.py'
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/av1-spec.html" https://aomediacodec.github.io/av1-spec/
+          python3 -I crates/coreav-av1/tools/gen_cdfs.py --spec "$RUNNER_TEMP/av1-spec.html" --out crates/coreav-av1/src/cdf.rs --check
       - run: cargo build --locked --release -p coreav-av1 --example headers
       - uses: ./.github/actions/oracle-cache
       - name: Install the pinned binary oracle
