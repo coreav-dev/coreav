@@ -1,0 +1,196 @@
+name: codec-status
+run-name: Codec status at main
+# workflow-check: not required
+# Weekly reference numbers for the codec status table: the native H.264
+# encoder against x264, decode and lossless-encode wall time against the
+# pinned FFmpeg, and the latest correctness runs. Nothing here judges a bar.
+
+on:
+  schedule:
+    - cron: '0 18 * * 1'
+  workflow_dispatch:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths: [".github/workflows/codec-status.yml", "scripts/codec_status.py", "scripts/tests/test_codec_status.py", "scripts/oracle-ffmpeg.env", "scripts/install-ci-oracle-ffmpeg.sh", ".github/actions/oracle-cache/action.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  status-tools:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Check the status tools
+        run: python3 -I -m unittest discover -s scripts/tests -p test_codec_status.py -v
+
+  main:
+    if: github.event_name != 'pull_request' && github.repository == 'coreav-dev/coreav'
+    needs: status-tools
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.main.outputs.sha }}
+    steps:
+      - name: Resolve main
+        id: main
+        run: |
+          set -euo pipefail
+          sha=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY" refs/heads/main | cut -f1)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::main did not resolve to a commit'; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+  x264:
+    needs: main
+    uses: ./.github/workflows/h264-x264-reference.yml
+    with:
+      candidate: ${{ needs.main.outputs.sha }}
+      profile: true
+    secrets: inherit
+
+  timing:
+    needs: main
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      MAIN_SHA: ${{ needs.main.outputs.sha }}
+      TARGET: x86_64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          ref: ${{ env.MAIN_SHA }}
+          path: candidate
+      - name: Read the distribution compiler pin
+        run: |
+          . candidate/scripts/rust-dist.env
+          echo "RUSTUP_TOOLCHAIN=$RUST_DIST_TOOLCHAIN" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+          components: rust-src
+          targets: ${{ env.TARGET }}
+      - name: Install zig and the C build tools
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install --require-hashes -r candidate/packages/cli/scripts/zig-requirements.txt
+          echo "ZIG=$RUNNER_TEMP/zig/bin/python -m ziglang" >> "$GITHUB_ENV"
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends meson ninja-build nasm musl-tools
+      - name: Build the release-full coreav of main
+        env:
+          COREAV_CODECS: ${{ runner.temp }}/codecs
+        run: |
+          set -euo pipefail
+          cd candidate
+          packages/cli/scripts/platform.sh linux-x64 "$TARGET" full
+          mkdir -p "$RUNNER_TEMP/bin"
+          cp packages/cli/full/linux-x64/bin/coreav "$RUNNER_TEMP/bin/coreav"
+      - uses: ./.github/actions/oracle-cache
+      - name: Install the pinned FFmpeg
+        run: |
+          set -euo pipefail
+          scripts/install-ci-oracle-ffmpeg.sh "$RUNNER_TEMP/oracle"
+          python3 -I scripts/oracle_pin.py --verify-bin "$RUNNER_TEMP/oracle"
+      - name: Choose and fetch the inputs
+        env:
+          R2_ENDPOINT: ${{ secrets.COREAV_CORPUS_R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.COREAV_CORPUS_R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.COREAV_CORPUS_R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ vars.COREAV_CORPUS_R2_BUCKET }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/private"
+          python3 -I scripts/codec_status.py select --out "$RUNNER_TEMP/private/candidates.json"
+          python3 -I tools/compat-corpus/round_files.py fetch --files "$RUNNER_TEMP/private/candidates.json" \
+            --dest "$RUNNER_TEMP/media"
+      - name: Time CoreAV and FFmpeg without credentials
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/public"
+          python3 -I scripts/codec_status.py measure --files "$RUNNER_TEMP/media/files.json" \
+            --coreav "$RUNNER_TEMP/bin/coreav" --oracle "$RUNNER_TEMP/oracle" --work "$RUNNER_TEMP/scratch" \
+            --out "$RUNNER_TEMP/public/timing.json"
+      - name: Remove the media
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/media" "$RUNNER_TEMP/private" "$RUNNER_TEMP/scratch"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: codec-timing-${{ env.MAIN_SHA }}
+          path: ${{ runner.temp }}/public/timing.json
+          if-no-files-found: error
+          retention-days: 90
+
+  correctness:
+    needs: main
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Read the latest correctness runs
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/public"
+          python3 -I scripts/codec_status.py runs --repo "$GITHUB_REPOSITORY" --out "$RUNNER_TEMP/public/runs.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: codec-runs-${{ needs.main.outputs.sha }}
+          path: ${{ runner.temp }}/public/runs.json
+          if-no-files-found: error
+          retention-days: 90
+
+  status:
+    needs: [main, x264, timing, correctness]
+    if: always() && needs.main.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      MAIN_SHA: ${{ needs.main.outputs.sha }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: needs.x264.result == 'success'
+        with:
+          name: h264-x264-reference-${{ env.MAIN_SHA }}
+          path: ${{ runner.temp }}/x264
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: needs.timing.result == 'success'
+        with:
+          name: codec-timing-${{ env.MAIN_SHA }}
+          path: ${{ runner.temp }}/timing
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: needs.correctness.result == 'success'
+        with:
+          name: codec-runs-${{ env.MAIN_SHA }}
+          path: ${{ runner.temp }}/runs
+      - name: Put the codec status together
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/status"
+          python3 -I scripts/codec_status.py assemble --main-sha "$MAIN_SHA" --run-id "$GITHUB_RUN_ID" \
+            --x264 "$RUNNER_TEMP/x264/reference/results.json" --timing "$RUNNER_TEMP/timing/timing.json" \
+            --runs "$RUNNER_TEMP/runs/runs.json" --out "$RUNNER_TEMP/status/codec-status.json"
+          python3 -I scripts/codec_status.py table "$RUNNER_TEMP/status/codec-status.json" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: codec-status-${{ env.MAIN_SHA }}
+          path: ${{ runner.temp }}/status/codec-status.json
+          if-no-files-found: error
+          retention-days: 90
