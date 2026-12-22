@@ -5,22 +5,24 @@
 //! around the kernels of `coreav-kernels-av1`.
 
 use coreav_kernels_av1::{
-    BitDepth, Blend, InterBlock, InterIntraMode, InterpFilter, Mask, Pixel, block_inter_prediction,
-    difference_weight_mask, distance_weights, inter_intra_mask, wedge_mask, write_compound,
+    BitDepth, Blend, InterBlock, InterIntraMode, InterpFilter, Mask, Pixel, WarpBlock,
+    block_inter_prediction, block_warp, difference_weight_mask, distance_weights, inter_intra_mask,
+    obmc_mask, overlap_blend, setup_shear, warp_estimation, wedge_mask, write_compound,
     write_inter_intra, write_prediction,
 };
 
 use crate::error::{Error, Result};
 use crate::frame::get_relative_dist;
-use crate::parser::FrameSamples;
+use crate::mv::Mv;
 use crate::recon::{Planes, Samples, inter, motion_vector_scaling};
 use crate::symbol::Symbols;
 use crate::tables::{
-    COMPOUND_DIFFWTD, COMPOUND_DISTANCE, COMPOUND_INTRA, COMPOUND_WEDGE, GLOBAL_GLOBALMV, GLOBALMV,
-    II_DC_PRED, II_H_PRED, II_V_PRED, INTRA_FRAME, MI_SIZE, NUM_4X4_BLOCKS_HIGH,
-    NUM_4X4_BLOCKS_WIDE, SIMPLE, TRANSLATION,
+    BLOCK_8X8, COMPOUND_DIFFWTD, COMPOUND_DISTANCE, COMPOUND_INTRA, COMPOUND_WEDGE,
+    GLOBAL_GLOBALMV, GLOBALMV, II_DC_PRED, II_H_PRED, II_V_PRED, INTRA_FRAME, LOCALWARP,
+    MI_HEIGHT_LOG2, MI_SIZE, MI_WIDTH_LOG2, NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE, OBMC,
+    TRANSLATION,
 };
-use crate::tile::{Block, Tile, at, block_height, block_width};
+use crate::tile::{Block, ModeInfo, Tile, at, block_height, block_width};
 
 /// The interpolation filter `InterpFilters` holds.
 fn interp_filter(value: u8) -> InterpFilter {
@@ -55,13 +57,26 @@ impl<S: Symbols> Tile<'_, S> {
     /// `compute_prediction( )` (5.11.33): the inter prediction of each plane
     /// of an inter block, in pieces whose motion vectors are those of the
     /// luma blocks they cover where a chroma block covers several and none
-    /// is intra, after the intra prediction of an inter-intra block. Once
-    /// the frame is unpredicted, nothing more of it is predicted: a block
-    /// whose luma needs warp may have chroma blocks too small for it, which
-    /// would blend by a mask its luma never made.
+    /// is intra, after the intra prediction of an inter-intra block, with
+    /// the warp estimation (7.11.3.8) of a `LOCALWARP` block.
     pub(crate) fn compute_prediction(&mut self, b: &Block) -> Result<()> {
-        if !b.is_inter || self.blocks.unpredicted {
+        if !b.is_inter {
             return Ok(());
+        }
+        self.local_warp = if b.motion_mode == LOCALWARP {
+            let samples = b.cand_list.get(..b.num_samples).unwrap_or_default();
+            let size = (
+                usize::from(at(&NUM_4X4_BLOCKS_WIDE, b.mi_size)),
+                usize::from(at(&NUM_4X4_BLOCKS_HIGH, b.mi_size)),
+            );
+            warp_estimation(samples, (b.mi_row, b.mi_col), size, b.mv[0])
+                .filter(|params| setup_shear(params).is_some())
+        } else {
+            None
+        };
+        #[cfg(test)]
+        if b.motion_mode == LOCALWARP && self.local_warp.is_none() {
+            crate::tile::tests::coverage::invalid_local_warp();
         }
         #[cfg(test)]
         if b.use_intrabc {
@@ -105,17 +120,12 @@ impl<S: Symbols> Tile<'_, S> {
                     )?;
                 }
             }
-            if self.blocks.unpredicted {
-                return Ok(());
-            }
         }
         Ok(())
     }
 
-    /// `predict_inter( plane, x, y, w, h, candRow, candCol )` (7.11.3.1)
-    /// of a prediction from one or two references without warp or OBMC. A
-    /// block that needs one of those, or whose references' samples are not
-    /// final, sets `unpredicted` instead.
+    /// `predict_inter( plane, x, y, w, h, candRow, candCol )` (7.11.3.1),
+    /// with the overlapped motion compensation (7.11.3.9) of an OBMC block.
     fn predict_inter(
         &mut self,
         b: &Block,
@@ -128,27 +138,13 @@ impl<S: Symbols> Tile<'_, S> {
         let is_compound = mi.ref_frame[1] > INTRA_FRAME as i8;
         let inter_intra = b.ref_frame[1] == INTRA_FRAME as i8;
         let lists = if is_compound { 2 } else { 1 };
-        let warped = mi.ref_frame.iter().take(lists).any(|&ref_frame| {
-            (b.y_mode == GLOBALMV || b.y_mode == GLOBAL_GLOBALMV)
-                && usize::try_from(ref_frame)
-                    .is_ok_and(|r| usize::from(at(&self.hdr.gm_type, r)) > TRANSLATION)
-                && w >= 8
-                && h >= 8
-                && !self.hdr.force_integer_mv
-                && !self.is_scaled(ref_frame)
-        });
-        if b.motion_mode != SIMPLE || warped {
-            self.blocks.unpredicted = true;
-            return Ok(());
-        }
         let (sub_x, sub_y) = self.subsampling(plane);
-        let size = &self.hdr.size;
-        let frame = (i64::from(size.frame_width), i64::from(size.frame_height));
         let filter = mi.interp_filter.map(interp_filter);
         let bit_depth = self.bit_depth()?;
         if b.use_intrabc {
+            let size = &self.hdr.size;
             let (start_x, start_y, x_step, y_step) = motion_vector_scaling(
-                frame,
+                (i64::from(size.frame_width), i64::from(size.frame_height)),
                 (i64::from(size.upscaled_width), i64::from(size.frame_height)),
                 (sub_x, sub_y),
                 (x, y),
@@ -177,49 +173,34 @@ impl<S: Symbols> Tile<'_, S> {
         let mut preds = [Vec::new(), Vec::new()];
         for (list, pred) in preds.iter_mut().enumerate().take(lists) {
             let ref_frame = at(&mi.ref_frame, list);
-            let reference = self.refs.get(ref_frame).ok_or(Error::Invalid(
-                "an inter block's reference frame is not a reference",
-            ))?;
-            if reference.stored.state != FrameSamples::Final {
-                self.blocks.unpredicted = true;
-                return Ok(());
-            }
+            let warp = self.warp_params(b, ref_frame, (w, h));
             #[cfg(test)]
             crate::tile::tests::coverage::inter_prediction(
                 mi.interp_filter,
                 self.is_scaled(ref_frame),
+                warp.filter(|_| plane == 0)
+                    .map(|_| b.motion_mode == LOCALWARP),
+                plane > 0
+                    && warp.is_none()
+                    && self
+                        .warp_params(
+                            b,
+                            ref_frame,
+                            (block_width(b.mi_size), block_height(b.mi_size)),
+                        )
+                        .is_some(),
             );
-            let slot = &reference.slot;
-            let (start_x, start_y, x_step, y_step) = motion_vector_scaling(
-                frame,
-                (i64::from(slot.upscaled_width), i64::from(slot.frame_height)),
-                (sub_x, sub_y),
-                (x, y),
+            let at = ((x, y), (w, h));
+            self.reference_prediction(
+                plane,
+                ref_frame,
                 mi.mv_at(list),
-            );
-            let block = InterBlock {
-                x: start_x,
-                y: start_y,
-                x_step,
-                y_step,
-                w,
-                h,
-                last_x: ((slot.upscaled_width as usize + sub_x) >> sub_x).saturating_sub(1),
-                last_y: ((slot.frame_height as usize + sub_y) >> sub_y).saturating_sub(1),
+                at,
                 filter,
-                compound: is_compound,
-            };
-            *pred = vec![0; w * h];
-            let done = match (&*self.samples, &*reference.stored.samples) {
-                (Samples::Eight(_), Samples::Eight(from)) => {
-                    prediction(from, plane, &block, bit_depth, pred)
-                }
-                (Samples::High(_), Samples::High(from)) => {
-                    prediction(from, plane, &block, bit_depth, pred)
-                }
-                _ => None,
-            };
-            done.ok_or(READ_ERROR)?;
+                is_compound,
+                warp,
+                pred,
+            )?;
         }
         let preds = &preds;
         if !is_compound && !inter_intra {
@@ -231,7 +212,11 @@ impl<S: Symbols> Tile<'_, S> {
                     write_single(planes, plane, (x, y), (w, h), &preds[0], bit_depth)
                 }
             };
-            return done.ok_or(WRITE_ERROR);
+            done.ok_or(WRITE_ERROR)?;
+            if b.motion_mode == OBMC {
+                self.overlapped_motion_compensation(b, plane, (w, h))?;
+            }
+            return Ok(());
         }
         #[cfg(test)]
         if plane == 0 {
@@ -250,6 +235,8 @@ impl<S: Symbols> Tile<'_, S> {
                     let hint = at(&self.hdr.order_hints, ref_frame);
                     get_relative_dist(self.seq, hint, self.hdr.order_hint).unsigned_abs()
                 };
+                #[cfg(test)]
+                crate::tile::tests::coverage::distance(dist(0), dist(1));
                 let (fwd, bck) = distance_weights(dist(0), dist(1));
                 Some(Blend::Distance { fwd, bck })
             }
@@ -261,6 +248,10 @@ impl<S: Symbols> Tile<'_, S> {
             sub_x: sub_x == 1 && b.compound_type != COMPOUND_INTRA,
             sub_y: sub_y == 1 && b.compound_type != COMPOUND_INTRA,
         };
+        #[cfg(test)]
+        if blend.is_none() && !inter_intra && mask.sub_x && !mask.sub_y {
+            crate::tile::tests::coverage::masked_422_chroma();
+        }
         let blend = (!inter_intra).then(|| blend.unwrap_or(Blend::Mask(&mask)));
         let done = match &mut *self.samples {
             Samples::Eight(planes) => blend_into(
@@ -283,6 +274,189 @@ impl<S: Symbols> Tile<'_, S> {
                 &mask,
                 bit_depth,
             ),
+        };
+        done.ok_or(WRITE_ERROR)
+    }
+
+    /// The `warpParams` of the block warp process (7.11.3.5) for a `w` by
+    /// `h` prediction of the block `b` from `ref_frame`: `LocalWarpParams`
+    /// when `useWarp` (7.11.3.1) is 1, the reference's `gm_params` when it
+    /// is 2, and `None` when it is 0.
+    fn warp_params(&self, b: &Block, ref_frame: i8, (w, h): (usize, usize)) -> Option<[i64; 6]> {
+        if w < 8 || h < 8 || self.hdr.force_integer_mv {
+            return None;
+        }
+        if b.motion_mode == LOCALWARP && self.local_warp.is_some() {
+            return self.local_warp;
+        }
+        let r = usize::try_from(ref_frame).ok()?;
+        let global = (b.y_mode == GLOBALMV || b.y_mode == GLOBAL_GLOBALMV)
+            && usize::from(*self.hdr.gm_type.get(r)?) > TRANSLATION;
+        let params = self.hdr.gm_params.get(r)?.map(i64::from);
+        (global && !self.is_scaled(ref_frame) && setup_shear(&params).is_some()).then_some(params)
+    }
+
+    /// Sets `pred` to `preds[ refList ]` of the inter prediction process
+    /// (7.11.3.1) for the `w` by `h` block at `(x, y)` of `plane` from
+    /// `ref_frame`: the block warp process (7.11.3.5) with `warp`, or else
+    /// the block inter prediction process (7.11.3.4) with the motion vector
+    /// `mv` scaled (7.11.3.3) and the interpolation filter `filter`.
+    #[allow(clippy::too_many_arguments)]
+    fn reference_prediction(
+        &self,
+        plane: usize,
+        ref_frame: i8,
+        mv: Mv,
+        ((x, y), (w, h)): ((usize, usize), (usize, usize)),
+        filter: [InterpFilter; 2],
+        compound: bool,
+        warp: Option<[i64; 6]>,
+        pred: &mut Vec<i32>,
+    ) -> Result<()> {
+        let reference = self.refs.get(ref_frame).ok_or(Error::Invalid(
+            "an inter block's reference frame is not a reference",
+        ))?;
+        let (sub_x, sub_y) = self.subsampling(plane);
+        let slot = &reference.slot;
+        let last_x = ((slot.upscaled_width as usize + sub_x) >> sub_x).saturating_sub(1);
+        let last_y = ((slot.frame_height as usize + sub_y) >> sub_y).saturating_sub(1);
+        let bit_depth = self.bit_depth()?;
+        *pred = vec![0; w * h];
+        let done = if let Some(params) = warp {
+            let block = WarpBlock {
+                params,
+                x,
+                y,
+                w,
+                h,
+                sub_x: sub_x == 1,
+                sub_y: sub_y == 1,
+                last_x,
+                last_y,
+                compound,
+            };
+            match (&*self.samples, &*reference.stored.samples) {
+                (Samples::Eight(_), Samples::Eight(from)) => {
+                    warped(from, plane, &block, bit_depth, pred)
+                }
+                (Samples::High(_), Samples::High(from)) => {
+                    warped(from, plane, &block, bit_depth, pred)
+                }
+                _ => None,
+            }
+        } else {
+            let size = &self.hdr.size;
+            let (start_x, start_y, x_step, y_step) = motion_vector_scaling(
+                (i64::from(size.frame_width), i64::from(size.frame_height)),
+                (i64::from(slot.upscaled_width), i64::from(slot.frame_height)),
+                (sub_x, sub_y),
+                (x, y),
+                mv,
+            );
+            let block = InterBlock {
+                x: start_x,
+                y: start_y,
+                x_step,
+                y_step,
+                w,
+                h,
+                last_x,
+                last_y,
+                filter,
+                compound,
+            };
+            match (&*self.samples, &*reference.stored.samples) {
+                (Samples::Eight(_), Samples::Eight(from)) => {
+                    prediction(from, plane, &block, bit_depth, pred)
+                }
+                (Samples::High(_), Samples::High(from)) => {
+                    prediction(from, plane, &block, bit_depth, pred)
+                }
+                _ => None,
+            }
+        };
+        done.ok_or(READ_ERROR)
+    }
+
+    /// The overlapped motion compensation process (7.11.3.9) of the `w` by
+    /// `h` prediction of `plane` of the block `b`: blends into it the
+    /// predictions by the motion vectors of the inter blocks above it, then
+    /// of those to its left.
+    fn overlapped_motion_compensation(
+        &mut self,
+        b: &Block,
+        plane: usize,
+        (w, h): (usize, usize),
+    ) -> Result<()> {
+        let (sub_x, sub_y) = self.subsampling(plane);
+        if b.avail_u && self.residual_size(b.mi_size, plane) >= BLOCK_8X8 {
+            let w4 = usize::from(at(&NUM_4X4_BLOCKS_WIDE, b.mi_size));
+            let limit = usize::from(at(&MI_WIDTH_LOG2, b.mi_size)).min(4);
+            let (mut x4, mut count) = (b.mi_col, 0);
+            while count < limit && x4 < self.mi_cols.min(b.mi_col + w4) {
+                let cand = self.blocks.mi(b.mi_row - 1, x4 | 1);
+                let step4 = usize::from(at(&NUM_4X4_BLOCKS_WIDE, usize::from(cand.mi_size)));
+                let step4 = step4.clamp(2, 16);
+                if cand.ref_frame[0] > INTRA_FRAME as i8 {
+                    count += 1;
+                    let pred_w = w.min((step4 * MI_SIZE) >> sub_x);
+                    let pred_h = (h >> 1).min(32 >> sub_y);
+                    let region = ((x4, b.mi_row), (pred_w, pred_h));
+                    self.predict_overlap(plane, &cand, region, obmc_mask(pred_h), false)?;
+                }
+                x4 += step4;
+            }
+        }
+        if b.avail_l {
+            let h4 = usize::from(at(&NUM_4X4_BLOCKS_HIGH, b.mi_size));
+            let limit = usize::from(at(&MI_HEIGHT_LOG2, b.mi_size)).min(4);
+            let (mut y4, mut count) = (b.mi_row, 0);
+            while count < limit && y4 < self.mi_rows.min(b.mi_row + h4) {
+                let cand = self.blocks.mi(y4 | 1, b.mi_col - 1);
+                let step4 = usize::from(at(&NUM_4X4_BLOCKS_HIGH, usize::from(cand.mi_size)));
+                let step4 = step4.clamp(2, 16);
+                if cand.ref_frame[0] > INTRA_FRAME as i8 {
+                    count += 1;
+                    let pred_w = (w >> 1).min(32 >> sub_x);
+                    let pred_h = h.min((step4 * MI_SIZE) >> sub_y);
+                    let region = ((b.mi_col, y4), (pred_w, pred_h));
+                    self.predict_overlap(plane, &cand, region, obmc_mask(pred_w), true)?;
+                }
+                y4 += step4;
+            }
+        }
+        Ok(())
+    }
+
+    /// `predict_overlap( )` (7.11.3.9): the `w` by `h` prediction of
+    /// `plane` at the 4x4 position `(x4, y4)` by the first motion vector of
+    /// the block `cand`, blended into the frame (7.11.3.10) from above or
+    /// `from_left`.
+    fn predict_overlap(
+        &mut self,
+        plane: usize,
+        cand: &ModeInfo,
+        ((x4, y4), (w, h)): ((usize, usize), (usize, usize)),
+        mask: &[u8],
+        from_left: bool,
+    ) -> Result<()> {
+        let (sub_x, sub_y) = self.subsampling(plane);
+        let (x, y) = ((x4 * 4) >> sub_x, (y4 * 4) >> sub_y);
+        let filter = cand.interp_filter.map(interp_filter);
+        let mut pred = Vec::new();
+        let region = ((x, y), (w, h));
+        let (ref_frame, mv) = (cand.ref_frame[0], cand.mv_at(0));
+        self.reference_prediction(plane, ref_frame, mv, region, filter, false, None, &mut pred)?;
+        #[cfg(test)]
+        crate::tile::tests::coverage::obmc(plane, from_left);
+        let bit_depth = self.bit_depth()?;
+        let done = match &mut *self.samples {
+            Samples::Eight(planes) => {
+                overlap_into(planes, plane, region, &pred, mask, from_left, bit_depth)
+            }
+            Samples::High(planes) => {
+                overlap_into(planes, plane, region, &pred, mask, from_left, bit_depth)
+            }
         };
         done.ok_or(WRITE_ERROR)
     }
@@ -410,4 +584,42 @@ fn blend_into<P: Pixel>(
         ),
         None => write_inter_intra(&mut samples, x, y, vw, vh, &preds[0], w, mask, bit_depth),
     }
+}
+
+/// Sets `pred` to the block warp (7.11.3.5) of `block` from `plane` of
+/// `from`.
+fn warped<P: Pixel>(
+    from: &Planes<P>,
+    plane: usize,
+    block: &WarpBlock,
+    bit_depth: BitDepth,
+    pred: &mut [i32],
+) -> Option<()> {
+    let (w, h) = from.size(plane)?;
+    block_warp(&from.plane(plane, w, h)?, block, bit_depth, pred)
+}
+
+/// Blends an overlapped prediction (7.11.3.10) into `plane` of `planes`,
+/// up to the plane's edges.
+fn overlap_into<P: Pixel>(
+    planes: &mut Planes<P>,
+    plane: usize,
+    ((x, y), (w, h)): ((usize, usize), (usize, usize)),
+    pred: &[i32],
+    mask: &[u8],
+    from_left: bool,
+    bit_depth: BitDepth,
+) -> Option<()> {
+    let (vw, vh) = visible(planes, plane, (x, y), (w, h))?;
+    let mut samples = planes.plane_mut(plane)?;
+    overlap_blend(
+        &mut samples,
+        (x, y),
+        (vw, vh),
+        pred,
+        w,
+        mask,
+        from_left,
+        bit_depth,
+    )
 }

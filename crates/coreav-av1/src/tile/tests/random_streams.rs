@@ -19,7 +19,7 @@ use crate::cdf::DEFAULT_INTRABC_CDF;
 use crate::error::Error;
 use crate::filter::{add_film_grain, postfilter};
 use crate::frame::{FilmGrain, FrameHeader};
-use crate::parser::{FrameSamples, Obu, Parser};
+use crate::parser::{Obu, Parser};
 use crate::picture::Picture;
 use crate::recon::Samples;
 use crate::sequence::SequenceHeader;
@@ -988,20 +988,19 @@ pub(super) fn rows(picture: &Picture) -> Vec<String> {
         .collect()
 }
 
-/// The parser after reading `stream`, whose one frame must have final
-/// samples.
+/// The parser after reading `stream`, whose one frame it must complete.
 fn read(stream: &[u8]) -> Parser {
     let mut parser = Parser::new(Limits::default());
     let mut rest = stream;
-    let mut final_samples = false;
+    let mut complete = false;
     while !rest.is_empty() {
         let (obu, used) = parser.read_obu(rest).unwrap();
-        if let Obu::TileGroup { samples, .. } = obu {
-            final_samples = samples == Some(FrameSamples::Final);
+        if let Obu::TileGroup { frame_complete, .. } = obu {
+            complete = frame_complete;
         }
         rest = &rest[used..];
     }
-    assert!(final_samples);
+    assert!(complete);
     parser
 }
 
@@ -1184,6 +1183,11 @@ fn write_random_streams() {
                 && seen.blends.iter().all(|&n| n > 0)
                 && seen.inter_intra_modes.iter().all(|&n| n > 0)
                 && seen.skip_mode_blocks > 0
+                && seen.warps.iter().all(|&n| n > 0)
+                && seen.unwarped_chroma > 0
+                && seen.overlaps.iter().flatten().all(|&n| n > 0)
+                && seen.masked_422_chroma > 0
+                && seen.distance_ties > 0
         },
     );
     println!("{inter_seen:?}");
@@ -1244,14 +1248,14 @@ fn write_random_streams() {
 /// The first batch `make` draws from `seed`, then from seeds derived from
 /// it, whose coverage (`cover`) `covered` accepts, with that coverage: a
 /// seed whose batch misses a rarely drawn case still gives a batch that
-/// covers it. Panics after eight batches.
+/// covers it. Panics after sixteen batches.
 fn covering<T, C: std::fmt::Debug>(
     seed: u64,
     make: impl Fn(u64) -> T,
     cover: impl Fn(&T) -> C,
     covered: impl Fn(&C) -> bool,
 ) -> (T, C) {
-    for attempt in 0..8u64 {
+    for attempt in 0..16u64 {
         let batch = make(seed ^ (attempt << 40));
         let seen = cover(&batch);
         if covered(&seen) {

@@ -73,12 +73,17 @@ KERNEL_TABLES = (
     + ["Gaussian_Sequence"]
     + ["Wedge_Master_Oblique_Odd", "Wedge_Master_Oblique_Even", "Wedge_Master_Vertical", "Wedge_Codebook"]
     + ["Ii_Weights_1d", "Quant_Dist_Weight", "Quant_Dist_Lookup"]
+    + ["Warped_Filters", "Div_Lut"]
+    + [f"Obmc_Mask_{n}" for n in (2, 4, 8, 16, 32)]
 )
 KERNEL_CONSTANTS = [
     "INTRA_FILTER_SCALE_BITS", "INTRA_EDGE_TAPS", "FILTER_BITS",
     "SUPERRES_SCALE_BITS", "SUPERRES_SCALE_MASK", "SUPERRES_EXTRA_BITS", "SUPERRES_FILTER_TAPS",
     "SUPERRES_FILTER_OFFSET", "MASK_MASTER_SIZE", "MAX_SB_SIZE", "MAX_FRAME_DISTANCE",
     "SGRPROJ_RST_BITS", "SGRPROJ_PRJ_BITS", "SGRPROJ_MTABLE_BITS", "SGRPROJ_RECIP_BITS", "SGRPROJ_SGR_BITS",
+    "WARPEDMODEL_PREC_BITS", "WARPEDPIXEL_PREC_SHIFTS", "WARPEDDIFF_PREC_BITS", "WARP_PARAM_REDUCE_BITS",
+    "DIV_LUT_BITS", "DIV_LUT_PREC_BITS", "LS_MV_MAX", "WARPEDMODEL_TRANS_CLAMP",
+    "WARPEDMODEL_NONDIAGAFFINE_CLAMP",
 ]
 # Constants the specification gives in a table of two columns, Symbol and
 # Value, beside the process that uses them (the inverse ADST4 process).

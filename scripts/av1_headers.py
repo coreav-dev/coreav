@@ -20,18 +20,11 @@ log, its `ffprobe -show_frames` list and its `framemd5` list. `compare`
 runs the native example (`crates/coreav-av1/examples/headers.rs`) on each
 stream and compares; it writes a JSON summary and exits 1 when any stream
 differs, a frame's tiles are not decoded, or no tile is decoded, and with
---require-pictures when no frame's samples were compared. Each output frame
-whose samples the native decoder gives out must have the oracle's MD5, and
-every intra frame decoded must have final samples; an inter frame may be
-unpredicted when it uses a prediction tool the decoder does not apply yet.
-In the streams whose every frame must be compared (REQUIRED_PREFIXES: the
-recipes named so and the random streams of the coreav-av1 test
-`write_random_streams`), every frame decoded must have final samples, every
-output frame must have the oracle's MD5, and at least one frame must be
-compared; the oracle's trace of each such recipe must show what the recipe
-is for (WITNESSES), such as a loop filter level other than 0. Output frames
-whose samples are not compared are counted and listed by stream, output and
-reason. Python standard library only.
+--require-pictures when no frame's samples were compared. Every frame
+decoded must have final samples and every output frame must have the
+oracle's MD5; the oracle's trace of each recipe must show what the recipe is
+for (WITNESSES), such as a loop filter level other than 0. Python standard
+library only.
 """
 
 import argparse
@@ -101,6 +94,13 @@ FILTERED_SINGLE_REF = ('-crf', '45', '-lag-in-frames', '0', '-aom-params', SINGL
 COMPOUND_TOOLS = 'enable-obmc=0:enable-warped-motion=0:enable-global-motion=0'
 AOM_COMPOUND = ('-cpu-used', '1', '-aom-params', 'loopfilter-control=0:enable-cdef=0:enable-restoration=0:' + COMPOUND_TOOLS)
 FILTERED_COMPOUND = ('-cpu-used', '1', '-crf', '45', '-aom-params', COMPOUND_TOOLS)
+# A turning, noisy source for libaom with every inter tool on and a
+# lookahead, so blocks use OBMC, local warp and global motion besides the
+# compound and inter-intra tools.
+TURNING = ('-f', 'lavfi', '-i', 'testsrc2=size=176x144:rate=25', '-vf',
+           'rotate=a=0.02*n:c=gray,noise=alls=8:allf=t', '-frames:v', '12')
+AOM_WARP = ('-cpu-used', '1', '-aom-params', 'loopfilter-control=0:enable-cdef=0:enable-restoration=0')
+FILTERED_WARP = ('-cpu-used', '1', '-crf', '45')
 FILTERED_SINGLE_REF_LR = ('-crf', '45', '-lag-in-frames', '0', '-aom-params', SINGLE_REF_TOOLS + ':enable-restoration=1')
 
 # Each recipe reaches syntax the published test vectors use rarely or not
@@ -231,18 +231,15 @@ RECIPES = {
     'filters-off-compound-aom-444': MOVING + ('-pix_fmt', 'yuv444p') + AOM + AOM_COMPOUND,
     'filtered-compound-aom': MOVING + AOM + FILTERED_COMPOUND,
     'filtered-compound-aom-12-bit': MOVING + ('-pix_fmt', 'yuv420p12le', '-profile:v', '2') + AOM + FILTERED_COMPOUND,
+    'filters-off-warp-aom': TURNING + AOM + AOM_WARP,
+    'filters-off-warp-aom-10-bit': TURNING + ('-pix_fmt', 'yuv420p10le') + AOM + AOM_WARP,
+    'filtered-warp-aom': TURNING + AOM + FILTERED_WARP,
+    'filtered-warp-aom-444': TURNING + ('-pix_fmt', 'yuv444p') + AOM + FILTERED_WARP,
     'filters-off-inter-aom-10-bit': MOVING + ('-pix_fmt', 'yuv420p10le') + AOM + AOM_SINGLE_REF,
     'filters-off-inter-aom-444': MOVING + ('-pix_fmt', 'yuv444p') + AOM + AOM_SINGLE_REF,
     'filters-off-inter-aom-resize': MOVING + AOM + (
         '-lag-in-frames', '0', '-aom-params', SINGLE_REF + ':resize-mode=2'),
 }
-# The streams, by name, whose every frame must be final and every output
-# frame equal to the oracle's: those whose in-loop filters are off and whose
-# inter frames use only the prediction tools the decoder predicts (gates G3
-# and G5a), and the intra streams that use only the in-loop filters the
-# decoder applies (gate G4).
-REQUIRED_PREFIXES = ('filters-off', 'filtered-')
-REQUIRED = {name for name in RECIPES if name.startswith(REQUIRED_PREFIXES)}
 # What the recipes whose names match each pattern must reach: groups of
 # frame header elements, of each of which the oracle's trace must show one
 # with a value other than 0.
@@ -256,6 +253,8 @@ WITNESSES = {
     'filtered-superres-wide': (('lr_type[0]', 'lr_type[1]', 'lr_type[2]'),),
     'filtered-inter-aom-restoration': (('lr_type[0]', 'lr_type[1]', 'lr_type[2]'),),
     '*-compound-aom*': (('reference_select',), ('skip_mode_present',)),
+    '*-warp-aom*': (('is_motion_mode_switchable',), ('allow_warped_motion',),
+                    tuple(f'is_global[{i}]' for i in range(1, 8))),
     '*superblock-128': (('use_128x128_superblock',),),
     'filtered-film-grain*': (('apply_grain',),),
     'filtered-film-grain-restricted': (('clip_to_restricted_range',),),
@@ -657,34 +656,28 @@ def output_events(outputs, oracle_outputs):
     return problems
 
 
-def picture_dispositions(samples, decoded, outputs, oracle_md5s, required, facts):
-    """The number of output frames whose samples equal the oracle's, the
-    output frames not compared with why, and the problems found. `samples`
-    are the states the decoder reports by frame, and every frame of
-    `decoded`, the frames whose tiles were decoded, must have one;
-    `outputs` are the output frames (shown_frames) as (source, samples of a
-    frame shown again, the frame the oracle shows again), whose MD5s are
-    `oracle_md5s` in order; `facts` are the oracle's facts of each frame
-    (oracle_trace). An intra frame must be final; an inter frame may be
-    unpredicted, except in a `required` stream, where every frame decoded
-    must be final and every output frame compared. A frame given out at its
-    frame header must be one the oracle outputs there, and one the oracle
-    outputs there must be given out. A frame shown again must be one the
-    oracle shows again, with the samples state of that frame."""
-    equal, listed, problems = 0, [], []
+def picture_dispositions(samples, decoded, outputs, oracle_md5s, facts):
+    """The number of output frames whose samples equal the oracle's and the
+    problems found. `samples` are the states the decoder reports by frame,
+    and every frame of `decoded`, the frames whose tiles were decoded, must
+    have one; `outputs` are the output frames (shown_frames) as (source,
+    samples of a frame shown again, the frame the oracle shows again), whose
+    MD5s are `oracle_md5s` in order; `facts` are the oracle's facts of each
+    frame (oracle_trace). Every frame decoded must be final and every output
+    frame must have the oracle's MD5. A frame given out at its frame header
+    must be one the oracle outputs there, and one the oracle outputs there
+    must be given out. A frame shown again must be one the oracle shows
+    again, with the samples state of that frame."""
+    equal, problems = 0, []
     given_out = {source for source, _, _ in outputs if source is not None}
     for frame in sorted(set(decoded) - set(samples)):
         problems.append(f'frame {frame}: tiles decoded, but no samples reported')
     for frame, (state, _) in sorted(samples.items()):
-        intra, output = facts[frame] if frame < len(facts) else (None, None)
+        output = facts[frame][1] if frame < len(facts) else None
         if output is True and frame not in given_out:
             problems.append(f'frame {frame}: samples not given out, but the oracle outputs the frame')
-        if state == 'unpredicted' and intra:
-            problems.append(f'frame {frame}: an intra frame\'s samples unpredicted')
-        elif state not in ('final', 'unpredicted'):
+        if state != 'final':
             problems.append(f'frame {frame}: tiles decoded but samples {state}')
-        elif state != 'final' and required:
-            problems.append(f'frame {frame}: samples {state} in a stream whose every frame must be compared')
     for i, (source, existing, origin) in enumerate(outputs):
         state, md5 = (existing or (None, None)) if source is None else samples.get(source, (None, None))
         output = facts[source][1] if source is not None and source < len(facts) else None
@@ -702,13 +695,9 @@ def picture_dispositions(samples, decoded, outputs, oracle_md5s, required, facts
                 equal += 1
             else:
                 problems.append(f'output {i} (frame {source}): samples MD5 {md5}, oracle {theirs}')
-        elif state != 'unpredicted':
-            problems.append(f'output {i} (frame {source}): samples {state}')
-        elif required:
-            problems.append(f'output {i} (frame {source}): prediction in a stream whose every frame must be compared')
         else:
-            listed.append((i, 'prediction'))
-    return equal, listed, problems
+            problems.append(f'output {i} (frame {source}): samples {state}')
+    return equal, problems
 
 
 def missing_witnesses(name, elements):
@@ -765,17 +754,13 @@ def compare_stream(native_bin, oracle_out, stream):
     oracle_md5s = framemd5((oracle_out / f'{key}.framemd5').read_text())
     if len(oracle_md5s) != len(expected):
         problems.append(f'{len(oracle_md5s)} frame MD5s from the oracle, {len(expected)} frames')
-    required = pathlib.Path(stream).stem.startswith(REQUIRED_PREFIXES)
     decoded = [frame for frame, data in dispositions.items() if data == 'decoded']
     problems += output_events([(unit, source) for _, source, _, unit in outputs], o_outputs)
     shown_again = {unit: frame for unit, (frame, at_header) in o_outputs.items() if not at_header}
     pictures = [(source, existing, None if source is not None else shown_again.get(unit))
                 for _, source, existing, unit in outputs]
-    equal, not_compared, picture_problems = picture_dispositions(
-        samples, decoded, pictures, oracle_md5s, required, o_facts)
+    equal, picture_problems = picture_dispositions(samples, decoded, pictures, oracle_md5s, o_facts)
     problems += picture_problems
-    if required and not equal:
-        problems.append('no frame compared in a stream whose every frame must be compared')
     return {
         'stream': pathlib.Path(stream).name,
         'sha256': sha256(stream),
@@ -786,9 +771,7 @@ def compare_stream(native_bin, oracle_out, stream):
         'tiles_decoded': sum(count for _, count, data in tiles if data == 'decoded'),
         'intra_frames_decoded': intra_decoded,
         'inter_frames_decoded': inter_decoded,
-        'required': required,
         'pictures_equal': equal,
-        'outputs_not_compared': not_compared,
         'problems': problems,
     }
 
@@ -807,8 +790,6 @@ def compare(args):
         'intra_frames_decoded': sum(r['intra_frames_decoded'] for r in results),
         'inter_frames_decoded': sum(r['inter_frames_decoded'] for r in results),
         'pictures_equal': sum(r['pictures_equal'] for r in results),
-        'pictures_equal_required': sum(r['pictures_equal'] for r in results if r['required']),
-        'outputs_not_compared': sum(len(r['outputs_not_compared']) for r in results),
         'results': results,
     }
     out = pathlib.Path(args.out)
@@ -820,13 +801,8 @@ def compare(args):
           f"{summary['frame_headers']} frame headers, {summary['shown']} shown frames")
     print(f"tiles: {summary['tiles_decoded']} decoded in {summary['intra_frames_decoded']} intra and "
           f"{summary['inter_frames_decoded']} inter frames")
-    for r in results:
-        for output, why in r['outputs_not_compared']:
-            print(f"{r['stream']}: output frame {output} not compared: {why}")
-    print(f"samples: {summary['pictures_equal']} output frames equal the oracle's MD5 "
-          f"({summary['pictures_equal_required']} in streams whose every frame must be compared); "
-          f"{summary['outputs_not_compared']} output frames not compared")
-    no_pictures = args.require_pictures and not summary['pictures_equal_required']
+    print(f"samples: {summary['pictures_equal']} output frames equal the oracle's MD5")
+    no_pictures = args.require_pictures and not summary['pictures_equal']
     return 1 if failed or not results or not summary['tiles_decoded'] or no_pictures else 0
 
 

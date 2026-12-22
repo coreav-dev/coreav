@@ -19,7 +19,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use coreav_av1::{FrameSamples, Limits, Obu, Parser, Picture, Row};
+use coreav_av1::{Limits, Obu, Parser, Picture, Row};
 use md5::{Digest, Md5};
 mod common;
 use common::{ivf_packets, manifest, webm_packets};
@@ -87,19 +87,10 @@ fn read(units: &[&[u8]]) -> Result<Read, String> {
         let mut last_md5 = None;
         while !rest.is_empty() {
             let (obu, used) = parser.read_obu(rest).map_err(|e| format!("{e:?}"))?;
-            if let Obu::FrameHeader {
-                shown: Some(f),
-                samples,
-            }
-            | Obu::TileGroup {
-                shown: Some(f),
-                samples,
-                ..
-            } = obu
+            if let Obu::FrameHeader { shown: Some(f) } | Obu::TileGroup { shown: Some(f), .. } = obu
             {
                 last = Some((f.width, f.height));
-                last_md5 =
-                    (samples == Some(FrameSamples::Final)).then(|| parser.picture().map(md5_hex));
+                last_md5 = Some(parser.picture().map(md5_hex));
             }
             if let Obu::TileGroup {
                 tg_start,
