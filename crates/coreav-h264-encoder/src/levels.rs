@@ -239,12 +239,13 @@ impl Prediction {
         self.available = available;
         if let Some(inter) = &candidate.inter {
             self.mode = LumaPrediction::Inter;
-            for &part in inter.parts.iter().take(inter.len) {
-                inter::predict(refs, &mut self.luma, part, mx, my, 0)?;
-                for (c, tile) in self.chroma.iter_mut().enumerate() {
-                    inter::predict(refs, tile, part, mx, my, c + 1)?;
-                }
-            }
+            inter::predict_inter(
+                refs,
+                inter,
+                Some(&mut self.luma),
+                Some(&mut self.chroma),
+                (mx, my),
+            )?;
         } else {
             if let Some(mode) = candidate.luma.mode {
                 self.mode = LumaPrediction::Sixteen;

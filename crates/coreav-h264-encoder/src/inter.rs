@@ -223,6 +223,15 @@ struct Plan {
     inter: Inter,
     rank: u64,
     cost: u64,
+    luma: Tile,
+}
+
+/// The prediction an exact evaluation takes instead of predicting again:
+/// luma, and Cb and Cr when known.
+#[derive(Clone, Copy)]
+struct Known<'a> {
+    luma: &'a Tile,
+    chroma: Option<&'a [Tile; 2]>,
 }
 
 impl Inter {
@@ -270,23 +279,102 @@ pub(super) fn predict(
                 (mx, my),
                 component,
             )?;
-            let (x, y, width, height) = if component == 0 {
-                (part.x, part.y, part.width, part.height)
+            let area = if component == 0 {
+                part
             } else {
-                (part.x / 2, part.y / 2, part.width / 2, part.height / 2)
-            };
-            for row in y..y + height {
-                let at = Tile::at(x, row);
-                let out = tile.0.get_mut(at..at + width).ok_or(Error::Internal)?;
-                let other = back.0.get(at..at + width).ok_or(Error::Internal)?;
-                for (out, &other) in out.iter_mut().zip(other) {
-                    *out = crate::kernels::average(*out, other);
+                Part {
+                    x: part.x / 2,
+                    y: part.y / 2,
+                    width: part.width / 2,
+                    height: part.height / 2,
+                    ..part
                 }
-            }
-            Ok(())
+            };
+            average(tile, &back, area)
         }
         _ => Err(Error::Internal),
     }
+}
+
+/// Predicts every partition of `inter` into `luma` and `chroma` when given.
+/// A direct macroblock whose quadrants share one motion is predicted as one
+/// 16x16 part, which gives the same samples.
+pub(super) fn predict_inter(
+    refs: Refs<'_>,
+    inter: &Inter,
+    mut luma: Option<&mut Tile>,
+    mut chroma: Option<&mut [Tile; 2]>,
+    (mx, my): (usize, usize),
+) -> Result<()> {
+    let parts = inter.parts.get(..inter.len).ok_or(Error::Internal)?;
+    let whole;
+    let parts = match parts {
+        [first, rest @ ..]
+            if inter.direct
+                && rest
+                    .iter()
+                    .all(|p| (p.lists, p.mv, p.back) == (first.lists, first.mv, first.back)) =>
+        {
+            whole = [Part {
+                x: 0,
+                y: 0,
+                width: 16,
+                height: 16,
+                ..*first
+            }];
+            &whole[..]
+        }
+        _ => parts,
+    };
+    for &part in parts {
+        if let Some(luma) = luma.as_deref_mut() {
+            predict(refs, luma, part, mx, my, 0)?;
+        }
+        if let Some(chroma) = chroma.as_deref_mut() {
+            for (c, tile) in chroma.iter_mut().enumerate() {
+                predict(refs, tile, part, mx, my, c + 1)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Replaces the samples of `out` in the area of `part` by their rounded
+/// average with those of `other` (Equation 8-273).
+fn average(out: &mut Tile, other: &Tile, part: Part) -> Result<()> {
+    for row in part.y..part.y + part.height {
+        let at = Tile::at(part.x, row);
+        let out = out.0.get_mut(at..at + part.width).ok_or(Error::Internal)?;
+        let other = other.0.get(at..at + part.width).ok_or(Error::Internal)?;
+        for (out, &other) in out.iter_mut().zip(other) {
+            *out = crate::kernels::average(*out, other);
+        }
+    }
+    Ok(())
+}
+
+/// Copies the luma samples of `from` in the area of `part` into `to`.
+fn copy_part(to: &mut Tile, from: &Tile, part: Part) -> Result<()> {
+    for row in part.y..part.y + part.height {
+        let at = Tile::at(part.x, row);
+        to.0.get_mut(at..at + part.width)
+            .ok_or(Error::Internal)?
+            .copy_from_slice(from.0.get(at..at + part.width).ok_or(Error::Internal)?);
+    }
+    Ok(())
+}
+
+/// The SATD of the luma samples of `tile` in the area of `part`, in squares
+/// of its shorter side.
+fn area_satd(tile: &Tile, source: &Tile, part: Part) -> Result<u64> {
+    let side = part.width.min(part.height);
+    let mut satd = 0;
+    for y in (part.y..part.y + part.height).step_by(side) {
+        for x in (part.x..part.x + part.width).step_by(side) {
+            satd += tile.satd(source, x, y, side)?;
+        }
+    }
+    Ok(satd)
 }
 
 /// Predicts the area of `part` from `reference` with the vector `mv`.
@@ -371,7 +459,13 @@ pub(super) struct Motions {
     stamp: u32,
     ranked: [Option<Ranked>; 4],
     integer: Option<Ranked>,
-    predicted: Tile,
+    /// The luma predictions of the last two rescored vectors; `kept` holds
+    /// the best of the last [`Search::compact`].
+    predicted: [Tile; 2],
+    kept: usize,
+    /// The prediction of B_Skip and B_Direct_16x16, or of P_Skip and the
+    /// P_L0_16x16 with the same vector, in luma then Cb and Cr.
+    skip: (Tile, [Tile; 2]),
 }
 
 impl Motions {
@@ -383,7 +477,9 @@ impl Motions {
             stamp: 1,
             ranked: [None; 4],
             integer: None,
-            predicted: Tile::empty(),
+            predicted: [Tile::empty(), Tile::empty()],
+            kept: 0,
+            skip: (Tile::empty(), [Tile::empty(), Tile::empty()]),
         }
     }
 
@@ -396,6 +492,11 @@ impl Motions {
         }
         self.ranked = [None; 4];
         self.integer = None;
+    }
+
+    /// The luma prediction of the vector the last [`Search::compact`] gave.
+    fn prediction(&self) -> Result<&Tile> {
+        self.predicted.get(self.kept).ok_or(Error::Internal)
     }
 
     fn slot(mv: Mv) -> usize {
@@ -804,15 +905,30 @@ impl Search<'_> {
     #[cfg(test)]
     fn evaluated(&self, inter: Inter) -> Result<Candidate> {
         let mut candidate = Candidate::empty();
-        self.evaluate(&mut candidate, &inter, None)?;
+        let mut luma = Tile::empty();
+        predict_inter(
+            self.refs(),
+            &inter,
+            Some(&mut luma),
+            None,
+            (self.mx, self.my),
+        )?;
+        let known = Known {
+            luma: &luma,
+            chroma: None,
+        };
+        self.evaluate(&mut candidate, &inter, None, known)?;
         Ok(candidate)
     }
 
+    /// Codes `inter` into `slot` and scores it, predicting the chroma that
+    /// `known` does not give.
     fn evaluate(
         &self,
         slot: &mut Candidate,
         inter: &Inter,
         ceiling: Option<super::Ceiling>,
+        known: Known<'_>,
     ) -> Result<()> {
         #[cfg(test)]
         tests::EVALUATIONS.with(|count| count.set(count.get() + 1));
@@ -830,10 +946,12 @@ impl Search<'_> {
         luma.mode = None;
         luma.modes = [2; 16];
         luma.dc = [0; 16];
-        for &part in inter.parts.iter().take(inter.len) {
-            predict(self.refs(), &mut luma.tile, part, self.mx, self.my, 0)?;
-            for (c, tile) in chroma.tiles.iter_mut().enumerate() {
-                predict(self.refs(), tile, part, self.mx, self.my, c + 1)?;
+        luma.tile.clone_from(known.luma);
+        match known.chroma {
+            Some(tiles) => chroma.tiles.clone_from(tiles),
+            None => {
+                let at = (self.mx, self.my);
+                predict_inter(self.refs(), inter, None, Some(&mut chroma.tiles), at)?;
             }
         }
         if inter.skip {
@@ -1014,18 +1132,14 @@ impl Search<'_> {
             }
             #[cfg(test)]
             tests::RESCORES.with(|count| count.set(count.get() + 1));
-            let tile = &mut motions.predicted;
+            let free = usize::from(motions.kept == 0);
+            let tile = motions.predicted.get_mut(free).ok_or(Error::Internal)?;
             predict_one(self.reference, tile, part, mv, (self.mx, self.my), 0)?;
-            let side = part.width.min(part.height);
-            let mut cost = self.motion_cost(bits);
-            for y in (part.y..part.y + part.height).step_by(side) {
-                for x in (part.x..part.x + part.width).step_by(side) {
-                    cost += tile.satd(self.decision.source, x, y, side)?;
-                }
-            }
+            let cost = self.motion_cost(bits) + area_satd(tile, self.decision.source, part)?;
             let value = (cost, bits, mv);
             if best.is_none_or(|old| value < old) {
                 best = Some(value);
+                motions.kept = free;
             }
         }
         best.ok_or(Error::Internal)
@@ -1092,6 +1206,7 @@ impl Search<'_> {
         let mut grid = [None; 16];
         let mut rank = 0;
         let mut satd = 0;
+        let mut luma = Tile::empty();
         for part in inter.parts.iter_mut().take(inter.len) {
             let predictor = self.border.predictor(&grid, *part, layout)?;
             let [a, b, c] = self.border.neighbour_vectors(&grid, *part)?;
@@ -1104,6 +1219,7 @@ impl Search<'_> {
                 *seed = plan.and_then(|plan| plan.covering(*part));
             }
             let (cost, bits, mv) = self.compact(motions, *part, predictor, &seeds, pattern)?;
+            copy_part(&mut luma, motions.prediction()?, *part)?;
             rank += cost;
             satd += cost - self.motion_cost(bits);
             part.mv = mv;
@@ -1111,7 +1227,12 @@ impl Search<'_> {
         }
         let bits = self.coalesce(&mut inter)?;
         let cost = satd + self.motion_cost(bits);
-        Ok(Some(Plan { inter, rank, cost }))
+        Ok(Some(Plan {
+            inter,
+            rank,
+            cost,
+            luma,
+        }))
     }
 
     fn quiet(&self, skip: &Candidate) -> Result<bool> {
@@ -1166,7 +1287,19 @@ impl Search<'_> {
                 let mut skip = Inter::new(Layout::Whole)?;
                 skip.skip = true;
                 skip.parts.first_mut().ok_or(Error::Internal)?.mv = mv;
-                match self.evaluate(slots.trial(), &skip, None) {
+                let (luma, chroma) = &mut motions.skip;
+                predict_inter(
+                    self.refs(),
+                    &skip,
+                    Some(luma),
+                    Some(chroma),
+                    (self.mx, self.my),
+                )?;
+                let known = Known {
+                    luma,
+                    chroma: Some(chroma),
+                };
+                match self.evaluate(slots.trial(), &skip, None, known) {
                     Ok(()) => {
                         let trial = slots.trial();
                         let quiet = self.quiet(trial)?;
@@ -1178,7 +1311,7 @@ impl Search<'_> {
                         let mut inter = Inter::new(Layout::Whole)?;
                         inter.parts.first_mut().ok_or(Error::Internal)?.mv = mv;
                         coded = Some(mv);
-                        match self.evaluate(slots.trial(), &inter, None) {
+                        match self.evaluate(slots.trial(), &inter, None, known) {
                             Ok(()) => {
                                 settled = slots.trial().key.cost >= cost;
                                 slots.keep();
@@ -1271,7 +1404,11 @@ impl Search<'_> {
                 continue;
             }
             let ceiling = super::ceiling(slots, floor);
-            match self.evaluate(slots.trial(), &plan.inter, ceiling) {
+            let known = Known {
+                luma: &plan.luma,
+                chroma: None,
+            };
+            match self.evaluate(slots.trial(), &plan.inter, ceiling, known) {
                 Ok(()) => slots.keep(),
                 Err(Error::Coefficient | Error::Syntax) => {}
                 Err(Error::MacroblockLimit) => *refusal = Error::MacroblockLimit,
@@ -1292,9 +1429,10 @@ impl Search<'_> {
         slots: &mut Slots,
         inter: &Inter,
         ceiling: Option<super::Ceiling>,
+        known: Known<'_>,
         refusal: &mut Error,
     ) -> Result<bool> {
-        match self.evaluate(slots.trial(), inter, ceiling) {
+        match self.evaluate(slots.trial(), inter, ceiling, known) {
             Ok(()) => {
                 slots.keep();
                 Ok(true)
@@ -1326,7 +1464,19 @@ impl Search<'_> {
         };
         let inter = Inter::b(layout, &[(first, at(0), at(1)), (second, at(2), at(3))])?;
         let expected = inter.b_type()?;
-        self.try_exact(slots, &inter, None, refusal)?;
+        let mut luma = Tile::empty();
+        predict_inter(
+            self.refs(),
+            &inter,
+            Some(&mut luma),
+            None,
+            (self.mx, self.my),
+        )?;
+        let known = Known {
+            luma: &luma,
+            chroma: None,
+        };
+        self.try_exact(slots, &inter, None, known, refusal)?;
         let kept = slots
             .best()
             .and_then(|best| best.inter.as_ref())
@@ -1358,20 +1508,6 @@ impl Search<'_> {
         })
     }
 
-    /// The SATD of `part` predicted from the lists it uses.
-    fn part_satd(&self, motions: &mut Motions, part: Part) -> Result<u64> {
-        let tile = &mut motions.predicted;
-        predict(self.refs(), tile, part, self.mx, self.my, 0)?;
-        let side = part.width.min(part.height);
-        let mut satd = 0;
-        for y in (part.y..part.y + part.height).step_by(side) {
-            for x in (part.x..part.x + part.width).step_by(side) {
-                satd += tile.satd(self.decision.source, x, y, side)?;
-            }
-        }
-        Ok(satd)
-    }
-
     /// A B macroblock of two 16x8 or 8x16 partitions (`layout`). Each
     /// partition is searched in both lists from its own predictor, and
     /// takes list 0, list 1 or both by SATD and vector rate, in order, so
@@ -1390,11 +1526,18 @@ impl Search<'_> {
         let mut grids = [[None; 16]; 2];
         let mut rank = 0;
         let mut satd = 0;
+        let mut luma = Tile::empty();
+        let mut predicted = [Tile::empty(), Tile::empty(), Tile::empty()];
         for part in inter.parts.iter_mut().take(inter.len) {
             let block = part.y / 4 * 4 + part.x / 4;
             let quadrant = part.y / 8 * 2 + part.x / 8;
             let mut found = [(0, 0, Mv::default()); 2];
-            for (list, (search, found)) in searches.iter().zip(&mut found).enumerate() {
+            for (list, ((search, found), tile)) in searches
+                .iter()
+                .zip(&mut found)
+                .zip(&mut predicted)
+                .enumerate()
+            {
                 let grid = grids.get(list).ok_or(Error::Internal)?;
                 let predictor = search.border.predictor(grid, *part, layout)?;
                 let [a, b, c] = search.border.neighbour_vectors(grid, *part)?;
@@ -1409,20 +1552,18 @@ impl Search<'_> {
                     .and_then(|mb| mb_list(mb, list).get(block).copied());
                 let seeds = [a, b, c, whole.get(list).copied(), derived, hint];
                 *found = search.compact(motions, *part, predictor, &seeds, Pattern::Refine)?;
+                copy_part(tile, motions.prediction()?, *part)?;
             }
             let [(l0, l0_bits, mv), (l1, l1_bits, back)] = found;
-            let bi = Part {
-                lists: motion::BI,
-                mv,
-                back,
-                ..*part
-            };
+            let [forward, backward, both] = &mut predicted;
+            copy_part(both, forward, *part)?;
+            average(both, backward, *part)?;
             let bits = l0_bits + l1_bits;
             let choices = [
                 (l0, l0 - self.motion_cost(l0_bits), motion::L0),
                 (l1, l1 - self.motion_cost(l1_bits), motion::L1),
             ];
-            let bi_satd = self.part_satd(motions, bi)?;
+            let bi_satd = area_satd(both, self.decision.source, *part)?;
             let (cost, part_satd, lists) = choices
                 .into_iter()
                 .chain([(bi_satd + self.motion_cost(bits), bi_satd, motion::BI)])
@@ -1442,6 +1583,12 @@ impl Search<'_> {
                 },
                 ..*part
             };
+            let chosen = match lists {
+                motion::L0 => forward,
+                motion::L1 => backward,
+                _ => both,
+            };
+            copy_part(&mut luma, chosen, *part)?;
             for (list, grid) in grids.iter_mut().enumerate() {
                 let used = lists >> list & 1 != 0;
                 motion::occupy(grid, *part, used.then(|| part.vector(list)))?;
@@ -1462,7 +1609,12 @@ impl Search<'_> {
             Err(e) => return Err(e),
         }
         let cost = satd + self.motion_cost(self.header_rate(&inter)?);
-        Ok(Some(Plan { inter, rank, cost }))
+        Ok(Some(Plan {
+            inter,
+            rank,
+            cost,
+            luma,
+        }))
     }
 
     /// The inter candidates of a B slice macroblock: B_Skip and
@@ -1483,12 +1635,25 @@ impl Search<'_> {
         let direct = self.border.direct(self.colocated)?;
         if motion::admitted(self.previous, 8) {
             let skip = Inter::direct(&direct, true)?;
-            if self.try_exact(slots, &skip, None, refusal)? {
+            let (luma, chroma) = &mut motions.skip;
+            predict_inter(
+                self.refs(),
+                &skip,
+                Some(luma),
+                Some(chroma),
+                (self.mx, self.my),
+            )?;
+            let known = Known {
+                luma,
+                chroma: Some(chroma),
+            };
+            if self.try_exact(slots, &skip, None, known, refusal)? {
                 let best = slots.best().ok_or(Error::Internal)?;
                 if best.inter.as_ref().is_some_and(|i| i.skip) && self.quiet(best)? {
                     return Ok(IntraScope::None);
                 }
-                self.try_exact(slots, &Inter::direct(&direct, false)?, None, refusal)?;
+                let direct = Inter::direct(&direct, false)?;
+                self.try_exact(slots, &direct, None, known, refusal)?;
             }
         }
         let whole = Part {
@@ -1498,7 +1663,14 @@ impl Search<'_> {
         };
         let searches = [self.in_list(0)?, self.in_list(1)?];
         let mut best = [None; 2];
-        for (list, (best, search)) in best.iter_mut().zip(&searches).enumerate() {
+        let mut predicted = [Tile::empty(), Tile::empty()];
+        let mut satds = [0; 2];
+        for (list, ((best, search), (tile, satd))) in best
+            .iter_mut()
+            .zip(&searches)
+            .zip(predicted.iter_mut().zip(&mut satds))
+            .enumerate()
+        {
             let predictor = search.border.predictor(&[None; 16], whole, Layout::Whole)?;
             let [a, b, c] = search.border.neighbour_vectors(&[None; 16], whole)?;
             let seeds = direct.quadrants.map(|(lists, mv, back)| {
@@ -1509,14 +1681,16 @@ impl Search<'_> {
                 .filter(|mb| !mb.intra)
                 .map(|mb| if list == 0 { mb.vectors[0] } else { mb.back[0] });
             let seeds = [a, b, c, seeds[0], seeds[1], seeds[2], seeds[3], hint];
-            let (_, _, mv) = search.compact(motions, whole, predictor, &seeds, Pattern::Hexagon)?;
+            let (cost, bits, mv) =
+                search.compact(motions, whole, predictor, &seeds, Pattern::Hexagon)?;
+            tile.clone_from(motions.prediction()?);
+            *satd = cost - search.motion_cost(bits);
             *best = Some(mv);
         }
         let [Some(forward), Some(backward)] = best else {
             return Err(Error::Internal);
         };
         let mut plans: [Option<Plan>; 5] = [None, None, None, None, None];
-        let refs = self.refs();
         for (plan, lists) in plans.iter_mut().zip([motion::L0, motion::L1, motion::BI]) {
             let mut inter = Inter::b(Layout::Whole, &[(lists, forward, backward)])?;
             if !motion::admitted(self.previous, inter.vectors()) {
@@ -1527,15 +1701,24 @@ impl Search<'_> {
                 Err(Error::Syntax) => continue,
                 Err(e) => return Err(e),
             }
-            let part = *inter.parts.first().ok_or(Error::Internal)?;
-            let tile = &mut motions.predicted;
-            predict(refs, tile, part, self.mx, self.my, 0)?;
-            let satd = tile.satd(self.decision.source, 0, 0, 16)?;
+            let [forward_luma, backward_luma] = &predicted;
+            let [forward_satd, backward_satd] = satds;
+            let (luma, satd) = match lists {
+                motion::L0 => (forward_luma.clone(), forward_satd),
+                motion::L1 => (backward_luma.clone(), backward_satd),
+                _ => {
+                    let mut both = forward_luma.clone();
+                    average(&mut both, backward_luma, whole)?;
+                    let satd = both.satd(self.decision.source, 0, 0, 16)?;
+                    (both, satd)
+                }
+            };
             let cost = satd + self.motion_cost(self.header_rate(&inter)?);
             *plan = Some(Plan {
                 inter,
                 rank: cost,
                 cost,
+                luma,
             });
         }
         let whole_rank = plans.iter().flatten().map(|plan| plan.rank).min();
@@ -1570,7 +1753,11 @@ impl Search<'_> {
                 continue;
             }
             let ceiling = super::ceiling(slots, floor);
-            self.try_exact(slots, &plan.inter, ceiling, refusal)?;
+            let known = Known {
+                luma: &plan.luma,
+                chroma: None,
+            };
+            self.try_exact(slots, &plan.inter, ceiling, known, refusal)?;
         }
         Ok(IntraScope::Quick(rank.filter(|_| slots.best().is_some())))
     }
