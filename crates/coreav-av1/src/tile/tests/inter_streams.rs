@@ -629,6 +629,8 @@ impl Writer {
                         *samples = kept_samples.clone();
                     }
                     Err(e) => {
+                        use crate::prediction::{MASK_ERROR, READ_ERROR, WRITE_ERROR};
+                        assert!(![MASK_ERROR, READ_ERROR, WRITE_ERROR].contains(&e), "{e:?}");
                         tile_failed = true;
                         return Err(e);
                     }

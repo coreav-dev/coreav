@@ -42,15 +42,25 @@ fn inter_intra_mode(value: usize) -> InterIntraMode {
     }
 }
 
-const MASK_ERROR: Error = Error::Invalid("a compound or inter-intra mask is outside its block");
+/// The errors of predictions that the decoder's own bounds give: none of
+/// them follows from a stream.
+pub(crate) const MASK_ERROR: Error =
+    Error::Invalid("a compound or inter-intra mask is outside its block");
+pub(crate) const READ_ERROR: Error =
+    Error::Invalid("an inter prediction reads samples outside its reference");
+pub(crate) const WRITE_ERROR: Error =
+    Error::Invalid("an inter prediction writes samples outside the frame");
 
 impl<S: Symbols> Tile<'_, S> {
     /// `compute_prediction( )` (5.11.33): the inter prediction of each plane
     /// of an inter block, in pieces whose motion vectors are those of the
     /// luma blocks they cover where a chroma block covers several and none
-    /// is intra, after the intra prediction of an inter-intra block.
+    /// is intra, after the intra prediction of an inter-intra block. Once
+    /// the frame is unpredicted, nothing more of it is predicted: a block
+    /// whose luma needs warp may have chroma blocks too small for it, which
+    /// would blend by a mask its luma never made.
     pub(crate) fn compute_prediction(&mut self, b: &Block) -> Result<()> {
-        if !b.is_inter {
+        if !b.is_inter || self.blocks.unpredicted {
             return Ok(());
         }
         #[cfg(test)]
@@ -94,6 +104,9 @@ impl<S: Symbols> Tile<'_, S> {
                         (cand_row + r, cand_col + c),
                     )?;
                 }
+            }
+            if self.blocks.unpredicted {
+                return Ok(());
             }
         }
         Ok(())
@@ -206,9 +219,7 @@ impl<S: Symbols> Tile<'_, S> {
                 }
                 _ => None,
             };
-            done.ok_or(Error::Invalid(
-                "an inter prediction reads samples outside its reference",
-            ))?;
+            done.ok_or(READ_ERROR)?;
         }
         let preds = &preds;
         if !is_compound && !inter_intra {
@@ -220,9 +231,7 @@ impl<S: Symbols> Tile<'_, S> {
                     write_single(planes, plane, (x, y), (w, h), &preds[0], bit_depth)
                 }
             };
-            return done.ok_or(Error::Invalid(
-                "an inter prediction writes samples outside the frame",
-            ));
+            return done.ok_or(WRITE_ERROR);
         }
         #[cfg(test)]
         if plane == 0 {
@@ -275,9 +284,7 @@ impl<S: Symbols> Tile<'_, S> {
                 bit_depth,
             ),
         };
-        done.ok_or(Error::Invalid(
-            "an inter prediction writes samples outside the frame",
-        ))
+        done.ok_or(WRITE_ERROR)
     }
 
     /// `Mask` for `plane` of the block `b`: the wedge mask (7.11.3.11) and
