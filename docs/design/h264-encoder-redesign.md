@@ -327,6 +327,31 @@ Variants measured with the same harness, against main before the level refinemen
 
 B_8x8 adds 0.04% for 4% more wall time and is not built. Two B pictures still lose on A and E with partitions, so adaptive placement remains the next lever for them.
 
+### Adaptive B pictures
+
+A run holds up to three B pictures, and how many follows from what the last coded B pictures cost.
+
+- After a group of a reference picture and the B pictures before it, the next run holds up to three B pictures when the group's B pictures averaged less than a tenth of the reference picture's bytes, and one otherwise. A group without B pictures leaves the choice as it was. The encoder's first run holds one.
+- Bytes do not depend on the thread count, so neither does the choice. A failed call changes no choice.
+- The run no longer ends early from quarter-resolution costs: the comparison of a picture's cost from the last reference picture with its cost from the picture before it is removed, with the search that fed it.
+- `pic_order_cnt_lsb` has 5 bits, which keeps consecutive reference pictures, at most 8 apart in picture order count, below half of `MaxPicOrderCntLsb`. `max_num_reorder_frames` stays 1: B pictures are not reference pictures, so only the reference picture after them is decoded early.
+- The transcode path's widest gap between a waiting B picture and the next picture becomes a quarter of `i32::MAX`, because the reference picture after three B pictures needs a composition offset of up to four such gaps.
+
+Variants measured on A to E with the reference inputs, weighted BD-rate against main per input, percent:
+
+| Variant | A | B | C | D | E | Mean | Worst plane |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Two B pictures, current run end | +2.47 | −0.02 | −5.75 | −3.64 | +3.76 | −0.64 | E Y +4.11 |
+| Three B pictures, current run end | −0.22 | +0.08 | −6.44 | −4.45 | +4.48 | −1.31 | E Y +5.05 |
+| Two B pictures, run end at 3/2 | −0.70 | −0.02 | −6.83 | −4.38 | +5.00 | −1.39 | E Y +5.35 |
+| Up to three, below a tenth, run end at 5/4 | −1.47 | +0.07 | −5.51 | −2.18 | +0.01 | −1.82 | B Y +0.07 |
+| Up to three, below a tenth, run end at 2/1 | −2.00 | +0.07 | −7.92 | −3.10 | +0.01 | −2.59 | B Y +0.07 |
+| This design: up to three, below a tenth, no run end | −2.17 | +0.07 | −7.73 | −4.10 | +0.01 | −2.78 | B Y +0.07 |
+| Up to two, below a tenth, run end at 2/1 | +0.13 | 0.00 | −7.30 | −3.11 | 0.00 | −2.06 | A U +0.28 |
+| Up to three, below 0.15, run end at 2/1 | −2.03 | +0.07 | −10.01 | −4.04 | +2.14 | −2.77 | E Y +2.25 |
+
+E's B pictures cost 17 to 30% of a P picture's bytes, and every fixed count above one loses on it; C's and D's cost 4 to 20%, and they gain most from three. Thresholds of 0.08 to 0.12 give −2.44 to −2.84%; 0.15 loses on E. B's +0.07% is the fifth bit of `pic_order_cnt_lsb`.
+
 ### Level refinement speed
 
 Level refinement of the winning candidate was 6.1 to 19.8% of instructions inclusive (E-22 the most), counted on main with its parts split into separate functions. It now repeats less of the work that does not depend on the level a trial tries:
