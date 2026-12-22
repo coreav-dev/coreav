@@ -197,6 +197,7 @@ const HEADER_COPY_BYTES: usize = 1024;
 pub struct Parser {
     limits: Limits,
     sequence: Option<SequenceHeader>,
+    operating_point: usize,
     operating_point_idc: u16,
     refs: RefSlots,
     /// The frame each slot holds beside its header state.
@@ -215,6 +216,7 @@ impl Parser {
         Parser {
             limits,
             sequence: None,
+            operating_point: 0,
             operating_point_idc: 0,
             refs: [RefSlot::EMPTY; 8],
             stored: Default::default(),
@@ -240,6 +242,13 @@ impl Parser {
     /// Sets [`Limits::max_memory_bytes`] for the frames that follow.
     pub fn set_max_memory_bytes(&mut self, bytes: u64) {
         self.limits.max_memory_bytes = bytes;
+    }
+
+    /// Selects operating point `op` (`choose_operating_point( )`) for the
+    /// coded video sequences whose sequence headers follow; a sequence with
+    /// fewer operating points selects its operating point 0.
+    pub fn set_operating_point(&mut self, op: usize) {
+        self.operating_point = op;
     }
 
     /// Records every syntax element of each following OBU, until turned
@@ -285,6 +294,18 @@ impl Parser {
         let result = self.read_traced(data, trace.as_mut());
         self.trace = trace;
         result
+    }
+
+    /// Reads one OBU that fills all of `obu`, as an `obu_length` of the
+    /// length-delimited format delimits it (Annex B,
+    /// [`crate::LengthDelimited::obus`]). An `obu_size` that disagrees with
+    /// that length is an error.
+    pub fn read_whole_obu(&mut self, obu: &[u8]) -> Result<Obu> {
+        let (event, used) = self.read_obu(obu)?;
+        if used != obu.len() {
+            return Err(Error::Invalid("obu_size disagrees with obu_length"));
+        }
+        Ok(event)
     }
 
     fn read_traced(
@@ -449,7 +470,12 @@ impl Parser {
             self.stored = Default::default();
         }
         self.prev_frame_id = None;
-        self.operating_point_idc = sequence.operating_points[0].idc;
+        let op = if self.operating_point <= usize::from(sequence.operating_points_cnt_minus_1) {
+            self.operating_point
+        } else {
+            0
+        };
+        self.operating_point_idc = sequence.operating_points.get(op).map_or(0, |p| p.idc);
         self.sequence = Some(sequence);
         Ok(())
     }

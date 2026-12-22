@@ -1,0 +1,404 @@
+#!/usr/bin/env python3
+"""AV1 bar C1 on AOM's AV1 conformance streams (docs/design/av1-decoder.md,
+"Streams", set 2): every output frame of every stream, at each operating
+point its reference commands select, against the stream's reference MD5 and
+the pinned oracle.
+
+    av1_conformance.py plan --out PLAN
+    av1_conformance.py run --plan PLAN --shard I --shards N --native BIN
+        --oracle-bin DIR --work DIR --out FILE
+    av1_conformance.py report --divergences FILE RESULT...
+
+The streams come in one archive (SOURCE). Nothing else of it is fetched:
+`plan` reads its central directory, which must have the pinned SHA-256, and
+the reference commands and MD5s of every stream, and writes the
+configurations to decode. `run` fetches the streams of one shard by range,
+each checked against the CRC-32 and size the pinned directory gives, and
+decodes each configuration with the native example
+(crates/coreav-av1/examples/framemd5.rs) and with the oracle. `report`
+joins the shards' results, checks the recorded divergences and exits 1 on
+any problem. Python standard library only.
+
+A configuration is a reference command: the length-delimited format
+(Annex B) or not, an operating point, and whether every spatial layer is
+output. Each must give the reference MD5 of all its output frames; each
+frame must equal the oracle's in order, size, pixel format and MD5. An
+operating point the stream does not have selects operating point 0, so its
+reference MD5 must be that of operating point 0. The error streams have no
+reference output: the decoder must refuse them or decode them without a
+crash. Large-scale tile streams are outside the decoding scope.
+"""
+
+import argparse
+import hashlib
+import json
+import pathlib
+import re
+import shlex
+import struct
+import subprocess
+import sys
+import time
+import urllib.request
+import zlib
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import oracle_pin  # noqa: E402
+
+SOURCE = {
+    'url': 'https://aom-cwg-av1-argon-streams-public.s3.us-east-1.amazonaws.com/'
+           'argon_coveragetool_av1_base_and_extended_profiles_v2.1.1.zip',
+    'size': 7028947374,
+    'central_directory_sha256': '1a0a6f790dcad39cdfa87c6bef3c7c3e91a65579a3f23fe0e182b188979b78de',
+}
+ROOT = 'argon_coveragetool_av1_base_and_extended_profiles_v2.1/'
+JUDGED = ('core', 'core_special', 'not_annexb', 'not_annexb_special', 'stress')
+GROUPS = [f'profile{p}_{g}' for p in range(3) for g in JUDGED] + ['profile_switching']
+ERROR_GROUPS = [f'profile{p}_error' for p in range(3)]
+TIMEOUT = 3600
+NATIVE_FAILURE = 1
+
+
+def fetch_range(start, length):
+    request = urllib.request.Request(SOURCE['url'], headers={'Range': f'bytes={start}-{start + length - 1}'})
+    for attempt in range(5):
+        try:
+            with urllib.request.urlopen(request, timeout=300) as response:
+                data = response.read()
+            if len(data) == length:
+                return data
+        except OSError:
+            if attempt == 4:
+                raise
+        time.sleep(5 * (attempt + 1))
+    raise SystemExit(f'bytes {start} to {start + length - 1}: short read')
+
+
+class Member:
+    """A file of the archive, as its central directory entry gives it."""
+
+    def __init__(self, name, method, crc, compressed, size, offset):
+        self.name, self.method, self.crc = name, method, crc
+        self.compressed, self.size, self.offset = compressed, size, offset
+
+    def read(self, span=None, span_start=0):
+        """The member's bytes, from `span` (archive bytes starting at
+        `span_start`) or fetched, checked against its CRC-32 and size."""
+        if span is None:
+            span_start = self.offset
+            span = fetch_range(self.offset, 30 + 65535 * 2 + self.compressed)
+        at = self.offset - span_start
+        if span[at:at + 4] != b'PK\x03\x04':
+            raise SystemExit(f'{self.name}: no local file header')
+        name_len, extra_len = struct.unpack('<HH', span[at + 26:at + 30])
+        data = span[at + 30 + name_len + extra_len:at + 30 + name_len + extra_len + self.compressed]
+        if self.method == 8:
+            data = zlib.decompress(data, -15)
+        elif self.method != 0:
+            raise SystemExit(f'{self.name}: compression method {self.method}')
+        if len(data) != self.size or zlib.crc32(data) != self.crc:
+            raise SystemExit(f'{self.name}: CRC-32 or size differs from the central directory')
+        return data
+
+
+def central_directory():
+    """Every member of the archive, by name below ROOT."""
+    tail = fetch_range(SOURCE['size'] - 98, 98)
+    locator = tail.rfind(b'PK\x06\x07')
+    if locator < 0:
+        raise SystemExit('no ZIP64 end of central directory locator')
+    record_at = struct.unpack('<Q', tail[locator + 8:locator + 16])[0]
+    record = fetch_range(record_at, 56)
+    size, offset = struct.unpack('<QQ', record[40:56])
+    directory = fetch_range(offset, size)
+    if hashlib.sha256(directory).hexdigest() != SOURCE['central_directory_sha256']:
+        raise SystemExit('the central directory differs from the pinned SHA-256')
+    members = {}
+    p = 0
+    while p < len(directory):
+        if directory[p:p + 4] != b'PK\x01\x02':
+            raise SystemExit('a malformed central directory entry')
+        method = struct.unpack('<H', directory[p + 10:p + 12])[0]
+        crc, compressed, size = struct.unpack('<III', directory[p + 16:p + 28])
+        name_len, extra_len, comment_len = struct.unpack('<HHH', directory[p + 28:p + 34])
+        offset = struct.unpack('<I', directory[p + 42:p + 46])[0]
+        name = directory[p + 46:p + 46 + name_len].decode()
+        extra = directory[p + 46 + name_len:p + 46 + name_len + extra_len]
+        q = 0
+        while q + 4 <= len(extra):
+            tag, length = struct.unpack('<HH', extra[q:q + 4])
+            if tag == 1:
+                values = iter(struct.unpack(f'<{length // 8}Q', extra[q + 4:q + 4 + length // 8 * 8]))
+                if size == 0xFFFFFFFF:
+                    size = next(values)
+                if compressed == 0xFFFFFFFF:
+                    compressed = next(values)
+                if offset == 0xFFFFFFFF:
+                    offset = next(values)
+            q += 4 + length
+        p += 46 + name_len + extra_len + comment_len
+        if name.startswith(ROOT) and not name.endswith('/'):
+            members[name[len(ROOT):]] = Member(name, method, crc, compressed, size, offset)
+    return members
+
+
+def read_all(members):
+    """The bytes of each of `members`, fetched as one span."""
+    start = min(m.offset for m in members)
+    end = max(m.offset + 30 + 65535 * 2 + m.compressed for m in members)
+    span = fetch_range(start, min(end, SOURCE['size']) - start)
+    return {m: m.read(span, start) for m in members}
+
+
+def configuration(script):
+    """The stream and the options of a reference command."""
+    lines = [shlex.split(line) for line in script.decode().splitlines() if '$LIBAV1/' in line]
+    words = lines[0] if len(lines) == 1 else []
+    if words[:1] != ['$LIBAV1/aomdec'] or not words[1].startswith('$ARGON_STREAMS_INPUT/'):
+        raise SystemExit(f'an unexpected reference command: {script!r}')
+    stream = words[1].removeprefix('$ARGON_STREAMS_INPUT/')
+    options = {'annexb': False, 'all_layers': False, 'operating_point': 0}
+    args = iter(words[2:])
+    for arg in args:
+        if arg == '--rawvideo':
+            continue
+        if arg == '-o':
+            next(args)
+        elif arg == '--annexb':
+            options['annexb'] = True
+        elif arg == '--all-layers':
+            options['all_layers'] = True
+        elif arg.startswith('--oppoint='):
+            options['operating_point'] = int(arg.split('=', 1)[1])
+        else:
+            raise SystemExit(f'an unexpected reference decoder option {arg!r}')
+    return stream, options
+
+
+def plan(args):
+    members = central_directory()
+    streams = []
+    for group in GROUPS + ERROR_GROUPS:
+        commands = [m for name, m in members.items() if name.startswith(f'{group}/ref_cmd/')]
+        md5s = {} if group in ERROR_GROUPS else read_all(
+            [m for name, m in members.items() if name.startswith(f'{group}/md5_ref/')])
+        md5s = {m.name[len(ROOT) + len(f'{group}/md5_ref/'):]: data for m, data in md5s.items()}
+        by_stream = {}
+        for member, script in read_all(commands).items():
+            stream, options = configuration(script)
+            relative = member.name[len(ROOT) + len(f'{group}/ref_cmd/'):]
+            if group not in ERROR_GROUPS:
+                listed = md5s[relative[:-len('.sh')] + '.md5'].decode().split()
+                if len(listed) != 2 or listed[1] != 'out.yuv' or not re.fullmatch(r'[0-9a-f]{32}', listed[0]):
+                    raise SystemExit(f'{group}/{relative}: an unexpected MD5 file')
+                options['md5'] = listed[0]
+            options['command'] = relative
+            by_stream.setdefault(stream, []).append(options)
+        for stream, configurations in sorted(by_stream.items()):
+            member = members[f'{group}/streams/{stream}']
+            streams.append({
+                'group': group, 'stream': stream, 'error': group in ERROR_GROUPS,
+                'member': [member.name, member.method, member.crc, member.compressed, member.size, member.offset],
+                'configurations': sorted(configurations, key=lambda c: c['command']),
+            })
+    pathlib.Path(args.out).write_text(json.dumps({'source': SOURCE, 'streams': streams}, indent=0))
+    print(f'{len(streams)} streams, {sum(len(s["configurations"]) for s in streams)} reference commands')
+
+
+def shard_of(streams, shards):
+    """Each stream's shard: the largest streams first, each to the shard
+    with the fewest bytes to decode so far."""
+    loads = [0] * shards
+    assignment = {}
+    for s in sorted(streams, key=lambda s: (-s['member'][4] * len(s['configurations']), s['group'], s['stream'])):
+        shard = loads.index(min(loads))
+        assignment[(s['group'], s['stream'])] = shard
+        loads[shard] += s['member'][4] * max(1, len({c['operating_point'] for c in s['configurations']}))
+    return assignment
+
+
+def native_frames(text):
+    frames, operating_points, output, error = [], [], None, None
+    for line in text.splitlines():
+        kind, _, rest = line.partition(' ')
+        if kind == 'frame':
+            width, height, depth, ssx, ssy, mono, matrix, md5 = rest.split()
+            frames.append((int(width), int(height), pixel_format(int(depth), int(ssx), int(ssy), int(mono),
+                                                                 int(matrix)), md5))
+        elif kind == 'operating-points':
+            operating_points.append(int(rest))
+        elif kind == 'output':
+            output = rest
+        elif kind == 'error':
+            error = rest
+    return frames, operating_points, output, error
+
+
+def pixel_format(bit_depth, ssx, ssy, mono, matrix):
+    suffix = '' if bit_depth == 8 else f'{bit_depth}le'
+    if mono:
+        return 'gray' + suffix
+    if (ssx, ssy) == (0, 0) and matrix == 0:
+        return 'gbrp' + suffix
+    layout = {(1, 1): '420', (1, 0): '422', (0, 0): '444'}[(ssx, ssy)]
+    return f'yuv{layout}p{suffix}'
+
+
+SHOWINFO = re.compile(r'\] n:\s*(\d+) .* fmt:(\S+) .* s:(\d+)x(\d+) ')
+
+
+def oracle_frames(ffmpeg, stream, options):
+    command = [str(ffmpeg), '-hide_banner', '-nostdin', '-loglevel', 'info',
+               '-oppoint', str(options['operating_point']), '-alllayers', str(int(options['all_layers'])),
+               '-f', 'av1' if options['annexb'] else 'obu', '-i', str(stream), '-map', '0:v:0',
+               '-fps_mode', 'passthrough', '-noautoscale', '-vf', 'showinfo', '-f', 'framemd5', '-']
+    result = subprocess.run(command, capture_output=True, timeout=TIMEOUT)
+    md5s = [line.rsplit(',', 1)[-1].strip() for line in result.stdout.decode().splitlines()
+            if line.strip() and not line.startswith('#')]
+    infos = [(int(m.group(3)), int(m.group(4)), m.group(2))
+             for m in map(SHOWINFO.search, result.stderr.decode(errors='replace').splitlines()) if m]
+    if result.returncode != 0 or len(infos) != len(md5s):
+        return None, result.stderr.decode(errors='replace')[-2000:]
+    return [(w, h, f, md5) for (w, h, f), md5 in zip(infos, md5s)], None
+
+
+def run_native(native, stream, options):
+    command = [str(native), str(stream)]
+    if options['annexb']:
+        command.append('--annexb')
+    if options['all_layers']:
+        command.append('--all-layers')
+    command += ['--operating-point', str(options['operating_point'])]
+    started = time.monotonic()
+    result = subprocess.run(command, capture_output=True, timeout=TIMEOUT)
+    return result, time.monotonic() - started
+
+
+def run(args):
+    data = json.loads(pathlib.Path(args.plan).read_text())
+    if data['source'] != SOURCE:
+        raise SystemExit('the plan was made from another source')
+    ffmpeg = oracle_pin_bin(args.oracle_bin)
+    work = pathlib.Path(args.work)
+    work.mkdir(parents=True, exist_ok=True)
+    assignment = shard_of(data['streams'], args.shards)
+    results = []
+    for s in data['streams']:
+        if assignment[(s['group'], s['stream'])] != args.shard:
+            continue
+        member = Member(*s['member'])
+        path = work / s['stream']
+        path.write_bytes(member.read())
+        results.extend(judge(s, path, args.native, ffmpeg))
+        path.unlink()
+        print(f'{s["group"]}/{s["stream"]}: {sum(1 for r in results if r["stream"] == s["stream"] and r["problems"])} '
+              f'configurations with problems', flush=True)
+    pathlib.Path(args.out).write_text(json.dumps(results, indent=0))
+
+
+def oracle_pin_bin(directory):
+    directory = pathlib.Path(directory)
+    problems = list(oracle_pin.verify_bin(directory))
+    if problems:
+        raise SystemExit('; '.join(problems))
+    return directory / 'ffmpeg'
+
+
+def judge(s, path, native, ffmpeg):
+    """The result of each configuration of stream `s`, at `path`."""
+    key = {'group': s['group'], 'stream': s['stream']}
+    if s['error']:
+        options = s['configurations'][0]
+        result, seconds = run_native(native, path, options)
+        problems = [] if result.returncode in (0, NATIVE_FAILURE) else [
+            f'exit status {result.returncode}: {result.stderr.decode(errors="replace")[-500:]}']
+        return [{**key, 'command': options['command'], 'seconds': seconds, 'problems': problems}]
+    decoded = {}
+    count = None
+    results = []
+    for options in sorted(s['configurations'], key=lambda c: c['operating_point']):
+        op = options['operating_point']
+        if count is not None and op >= count:
+            op = 0
+        variant = (options['annexb'], options['all_layers'], op)
+        if variant not in decoded:
+            result, seconds = run_native(native, path, {**options, 'operating_point': op})
+            frames, operating_points, output, error = native_frames(result.stdout.decode())
+            if count is None:
+                count = max(operating_points, default=1)
+            problems = []
+            if result.returncode != 0:
+                problems.append(f'native exit status {result.returncode}: {error or result.stderr.decode()[-500:]}')
+            theirs, oracle_error = oracle_frames(ffmpeg, path, {**options, 'operating_point': op})
+            if theirs is None:
+                problems.append(f'oracle failed: {oracle_error}')
+            else:
+                problems += compare_frames(frames, theirs)
+            decoded[variant] = {'output': output, 'problems': problems, 'seconds': seconds,
+                                'frames': len(frames)}
+        d = decoded[variant]
+        problems = list(d['problems'])
+        if d['output'] != options['md5']:
+            problems.append(f'output MD5 {d["output"]}, reference {options["md5"]}')
+        results.append({**key, 'command': options['command'], 'operating_point': op, 'seconds': d['seconds'],
+                        'frames': d['frames'], 'problems': problems})
+    return results
+
+
+def compare_frames(ours, theirs):
+    problems = []
+    if len(ours) != len(theirs):
+        problems.append(f'{len(ours)} output frames, the oracle {len(theirs)}')
+    for i, (a, b) in enumerate(zip(ours, theirs)):
+        if a != b:
+            problems.append(f'frame {i}: {a}, the oracle {b}')
+            break
+    return problems
+
+
+def report(args):
+    results = [r for path in args.results for r in json.loads(pathlib.Path(path).read_text())]
+    divergences = json.loads(pathlib.Path(args.divergences).read_text()) if args.divergences else []
+    known = {(d['group'], d['stream'], d['command']): d for d in divergences}
+    failures, stale = [], []
+    for r in results:
+        k = (r['group'], r['stream'], r['command'])
+        if k in known:
+            if r['problems'] != known[k]['problems']:
+                stale.append(f'{"/".join(k)}: recorded {known[k]["problems"]}, now {r["problems"]}')
+        elif r['problems']:
+            failures.append(f'{"/".join(k)}: {"; ".join(r["problems"])}')
+    seen = {(r['group'], r['stream'], r['command']) for r in results}
+    stale += [f'{"/".join(k)}: recorded but not run' for k in known if k not in seen]
+    streams = {(r['group'], r['stream']) for r in results}
+    print(f'{len(streams)} streams, {len(results)} reference commands, '
+          f'{sum(r.get("frames", 0) for r in results)} output frames, {len(failures)} failing, '
+          f'{len(known)} recorded divergences, {len(stale)} stale')
+    for line in failures[:200] + stale:
+        print(line)
+    if failures or stale:
+        raise SystemExit(1)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = parser.add_subparsers(dest='command', required=True)
+    p = sub.add_parser('plan')
+    p.add_argument('--out', required=True)
+    r = sub.add_parser('run')
+    r.add_argument('--plan', required=True)
+    r.add_argument('--shard', type=int, required=True)
+    r.add_argument('--shards', type=int, required=True)
+    r.add_argument('--native', required=True)
+    r.add_argument('--oracle-bin', required=True)
+    r.add_argument('--work', required=True)
+    r.add_argument('--out', required=True)
+    o = sub.add_parser('report')
+    o.add_argument('--divergences')
+    o.add_argument('results', nargs='+')
+    args = parser.parse_args()
+    {'plan': plan, 'run': run, 'report': report}[args.command](args)
+
+
+if __name__ == '__main__':
+    main()
