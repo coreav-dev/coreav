@@ -66,9 +66,9 @@ struct Read {
     /// The size of the frame each temporal unit outputs: the last one it
     /// shows, which is the highest spatial layer of the operating point.
     sizes: Vec<(u32, u32)>,
-    /// The MD5 of each output frame whose samples the decoder gave out, by
-    /// output number.
-    md5s: Vec<(usize, String)>,
+    /// The MD5 of each output frame whose samples the decoder reported
+    /// final, by output number: `None` when it then gave out no picture.
+    md5s: Vec<(usize, Option<String>)>,
     /// The tiles decoded.
     tiles: usize,
     /// Each intra frame, by its number in decoding order, whose tiles were
@@ -93,7 +93,7 @@ fn read(units: &[&[u8]]) -> Result<Read, coreav_av1::Error> {
                     Obu::TileGroup {
                         samples: Some(FrameSamples::Final),
                         ..
-                    } => parser.picture().map(md5_hex),
+                    } => Some(parser.picture().map(md5_hex)),
                     _ => None,
                 };
             }
@@ -183,6 +183,12 @@ fn every_vector_parses_and_outputs_its_published_frames() {
                     let listed = entries
                         .get(*output)
                         .and_then(|l| l.split_whitespace().next());
+                    let Some(md5) = md5 else {
+                        failures.push(format!(
+                            "{name}: output frame {output} has final samples but no picture"
+                        ));
+                        continue;
+                    };
                     if listed == Some(md5.as_str()) {
                         pictures += 1;
                     } else {
@@ -223,4 +229,5 @@ fn every_vector_parses_and_outputs_its_published_frames() {
     println!("samples: {pictures} output frames equal their published MD5");
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     assert!(tiles > 0, "no tile was decoded");
+    assert!(pictures > 0, "no output frame's samples were compared");
 }

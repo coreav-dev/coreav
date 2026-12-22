@@ -22,7 +22,7 @@ def native(*elements):
 class Elements(unittest.TestCase):
     def check(self, native_text, oracle_text):
         mine, _, _, _, _, _ = av1_headers.native_output(native_text)
-        theirs, _ = av1_headers.oracle_trace(oracle_text)
+        theirs, _, _ = av1_headers.oracle_trace(oracle_text)
         return av1_headers.compare_elements(mine, theirs)
 
     def test_elements_before_the_first_packet_are_extradata(self):
@@ -66,8 +66,19 @@ class Elements(unittest.TestCase):
 class FrameSummaries(unittest.TestCase):
     def test_subsampling_and_tiles_are_read_in_the_native_form(self):
         line = 'Frame 0:  size 1280x720  upscaled 1280  render 1280x720  subsample 2x1  bitdepth 10  tiles 2x4.'
-        _, frames = av1_headers.oracle_trace(oracle(line))
+        _, frames, _ = av1_headers.oracle_trace(oracle(line))
         self.assertEqual(frames, [(1280, 720, 1280, 1280, 720, 1, 0, 10, 4, 2)])
+
+    def test_each_frame_has_the_intra_and_screen_content_facts_of_its_header(self):
+        summary = 'Frame 0:  size 64x48  upscaled 64  render 64x48  subsample 2x2  bitdepth 8  tiles 1x1.'
+        selected = PREFIX + '80 seq_choose_screen_content_tools 1 = 1\n' + oracle(
+            '25 frame_type 00 = 0', '29 allow_screen_content_tools 1 = 1', summary,
+            '25 frame_type 01 = 1', '29 allow_screen_content_tools 0 = 0', summary,
+            '25 frame_type 10 = 2', summary)
+        self.assertEqual(av1_headers.oracle_trace(selected)[2], [(True, True), (False, False), (True, None)])
+        forced = PREFIX + '80 seq_choose_screen_content_tools 0 = 0\n' + PREFIX + \
+            '81 seq_force_screen_content_tools 0 = 0\n' + oracle(summary, '25 frame_type 11 = 3', summary)
+        self.assertEqual(av1_headers.oracle_trace(forced)[2], [(True, False), (False, False)])
 
 
 class TileGroups(unittest.TestCase):
@@ -105,9 +116,11 @@ class Pictures(unittest.TestCase):
     dispositions = {0: 'decoded', 1: 'inter-frame', 2: 'decoded', 3: 'screen-content-tools'}
     outputs = [0, 1, 2, 3]
 
-    def compare(self, samples, filters_off, md5s=('a', 'b', 'c', 'd')):
+    facts = [(True, False), (False, False), (True, False), (True, True)]
+
+    def compare(self, samples, filters_off, md5s=('a', 'b', 'c', 'd'), facts=None):
         return av1_headers.picture_dispositions(
-            self.dispositions, samples, self.outputs, list(md5s), filters_off)
+            self.dispositions, samples, self.outputs, list(md5s), filters_off, facts or self.facts)
 
     def test_final_intra_frames_equal_to_the_oracle_are_counted(self):
         samples = {0: ('final', 'a'), 2: ('final', 'c')}
@@ -131,6 +144,17 @@ class Pictures(unittest.TestCase):
     def test_decoded_tiles_without_samples_are_a_problem(self):
         _, _, problems = self.compare({0: ('final', 'a'), 2: ('not-decoded', None)}, False)
         self.assertEqual(len(problems), 1)
+
+
+    def test_a_disposition_the_oracle_headers_contradict_is_a_problem(self):
+        samples = {0: ('final', 'a'), 2: ('final', 'c')}
+        for facts in ([(True, False), (True, False), (True, False), (True, True)],
+                      [(True, False), (False, False), (True, False), (True, False)],
+                      [(True, False), (False, False), (True, True), (True, True)],
+                      [(True, False), (False, False), (True, False)]):
+            for filters_off in (False, True):
+                _, _, problems = self.compare(samples, filters_off, facts=facts)
+                self.assertEqual(len(problems), 1, (facts, filters_off))
 
 
 if __name__ == '__main__':
