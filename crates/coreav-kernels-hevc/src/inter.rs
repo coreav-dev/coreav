@@ -549,7 +549,7 @@ fn interpolate(
             .data
             .get(begin + left..=begin + right)
             .ok_or(Error::Buffer)?;
-        if row.iter().any(|&sample| sample > config.depth.max_sample()) {
+        if crate::domain::exceeds(row, config.depth.max_sample()) {
             return Err(Error::Sample);
         }
     }

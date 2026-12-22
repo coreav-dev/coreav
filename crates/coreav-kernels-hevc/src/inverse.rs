@@ -248,7 +248,7 @@ fn add_rows<const N: usize, const MAX: u16>(
             .get(y * prediction.stride..)
             .and_then(<[u16]>::first_chunk::<N>)
             .ok_or(Error::Buffer)?;
-        if row.iter().any(|&sample| sample > MAX) {
+        if crate::domain::exceeds(row, MAX) {
             return Err(Error::Sample);
         }
     }

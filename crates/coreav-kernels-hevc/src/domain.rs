@@ -300,3 +300,7 @@ impl<'a, T> BlockMut<'a, T> {
         Ok(())
     }
 }
+
+pub(crate) fn exceeds(samples: &[u16], max: u16) -> bool {
+    samples.iter().fold(0, |peak, &sample| peak.max(sample)) > max
+}
