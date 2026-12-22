@@ -45,6 +45,9 @@ import time
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'scripts'))
+from oracle_audio import INPUT_ARGS as AUDIO_DECODE_INPUT  # noqa: E402
+
 SCHEMA = 'coreav.codec-status/1'
 VIDEO_CLASSES = ROOT / 'docs/spikes/thumbnail-bench/evidence/oracle.jsonl'
 AUDIO_CLASSES = {c: ROOT / f'docs/spikes/audio-decode-bench/evidence/{c}-inputs.json' for c in ('flac', 'mp3', 'opus')}
@@ -191,32 +194,42 @@ def eligible(row, facts):
     raise ValueError(row.kind)
 
 
+def native(ffmpeg_command):
+    """The FFmpeg command's arguments without the oracle's audio decoder
+    input options, which only FFmpeg reads."""
+    args, n = list(ffmpeg_command), len(AUDIO_DECODE_INPUT)
+    at = next(i for i in range(len(args)) if tuple(args[i:i + n]) == AUDIO_DECODE_INPUT)
+    return args[:at] + args[at + n:]
+
+
 def commands(row, arm, coreav, ffmpeg, path, out):
-    """(CoreAV command, FFmpeg command, output file or None) of one call."""
+    """(CoreAV command, FFmpeg command, output file or None) of one call:
+    the same arguments for both programs, except the oracle's audio decoder
+    input options and, for audio decoding, CoreAV's own decode command."""
     quiet = ['-hide_banner', '-nostdin', '-loglevel', 'error']
+    one = ['-threads', '1'] if arm == '1' else []
+    target = None
     if row.kind == 'video':
-        before = ['-threads', '1'] if arm == '1' else []
-        tail = ['-map', '0:v:0', '-an', '-sn', '-dn', '-frames:v', str(FRAMES)] + before + ['-f', 'rawvideo', '-']
-        common = quiet + before + ['-i', str(path)] + tail
-        return [str(coreav), 'ffmpeg'] + common, [str(ffmpeg)] + common, None
-    if row.kind in ('audio', 'aac'):
+        ref = [str(ffmpeg), *quiet, *one, *AUDIO_DECODE_INPUT, '-i', str(path), '-map', '0:v:0', '-an', '-sn', '-dn',
+               '-frames:v', str(FRAMES), *one, '-f', 'rawvideo', '-']
+    elif row.kind in ('audio', 'aac'):
         threads = ['--threads', '1'] if arm == '1' else []
-        before = ['-threads', '1'] if arm == '1' else []
-        return ([str(coreav), 'decode-audio'] + threads + [str(path), '-'],
-                [str(ffmpeg)] + quiet + before + ['-i', str(path), '-map', '0:a:0', '-vn', '-sn', '-dn', '-f', 'wav', '-'],
-                None)
-    if row.kind == 'pcm':
-        common = quiet + ['-i', str(path), '-f', 's16le', '-']
-        return [str(coreav), 'ffmpeg'] + common, [str(ffmpeg)] + common, None
-    if row.kind == 'flac-encode':
+        ref = [str(ffmpeg), *quiet, *one, *AUDIO_DECODE_INPUT, '-i', str(path), '-map', '0:a:0', '-vn', '-sn', '-dn',
+               '-f', 'wav', '-']
+        return [str(coreav), 'decode-audio', *threads, str(path), '-'], ref, None
+    elif row.kind == 'pcm':
+        ref = [str(ffmpeg), *quiet, *AUDIO_DECODE_INPUT, '-i', str(path), '-f', 's16le', '-']
+    elif row.kind == 'flac-encode':
         target = out / 'out.flac'
-        common = quiet + ['-i', str(path), '-map', '0:a:0', '-vn', '-sn', '-dn', '-c:a', 'flac', str(target)]
-        return [str(coreav), 'ffmpeg'] + common, [str(ffmpeg)] + common, target
-    if row.kind == 'ffv1':
+        ref = [str(ffmpeg), *quiet, *AUDIO_DECODE_INPUT, '-i', str(path), '-map', '0:a:0', '-vn', '-sn', '-dn',
+               '-c:a', 'flac', str(target)]
+    elif row.kind == 'ffv1':
         target = out / 'out.mkv'
-        common = quiet + ['-i', str(path), '-map', '0:v:0', '-an', '-sn', '-dn', '-c:v', 'ffv1', str(target)]
-        return [str(coreav), 'ffmpeg'] + common, [str(ffmpeg)] + common, target
-    raise ValueError(row.kind)
+        ref = [str(ffmpeg), *quiet, *AUDIO_DECODE_INPUT, '-i', str(path), '-map', '0:v:0', '-an', '-sn', '-dn',
+               '-c:v', 'ffv1', str(target)]
+    else:
+        raise ValueError(row.kind)
+    return [str(coreav), 'ffmpeg', *native(ref[1:])], ref, target
 
 
 def call(command, target, env):
@@ -254,7 +267,8 @@ def time_pair(core, ref, target, env, rounds=ROUNDS):
 
 
 def derive_wav(ffmpeg, path, dest, env):
-    done = subprocess.run([str(ffmpeg), '-hide_banner', '-nostdin', '-loglevel', 'error', '-y', '-i', str(path),
+    done = subprocess.run([str(ffmpeg), '-hide_banner', '-nostdin', '-loglevel', 'error', '-y', *AUDIO_DECODE_INPUT,
+                           '-i', str(path),
                            '-map', '0:a:0', '-vn', '-t', str(PCM_SECONDS), '-c:a', 'pcm_s16le', '-map_metadata', '-1',
                            str(dest)], env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=300, check=False)
     return done.returncode == 0 and dest.exists()
@@ -379,7 +393,6 @@ def runs(args):
 
 
 def x264_row(results, source, commit):
-    sys.path.insert(0, str(ROOT / 'scripts'))
     import h264_x264_reference as reference
     s = reference.summarize(results)
     speed1, speed_default = s['speed'].get('x264-medium@1'), s['speed'].get('x264-medium@default')

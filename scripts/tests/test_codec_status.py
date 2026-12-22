@@ -88,13 +88,17 @@ class Commands(unittest.TestCase):
             for arm in row.arms:
                 core, ref, _ = cs.commands(row, arm, Path('/c'), Path('/f'), Path('/in'), Path('/w'))
                 self.assertEqual(core[:2], ['/c', 'ffmpeg'])
-                self.assertEqual(core[2:], ref[1:], row.id)
+                self.assertEqual(core[2:], cs.native(ref[1:]), row.id)
+                at = ref.index('-i')
+                self.assertEqual(tuple(ref[at - len(cs.AUDIO_DECODE_INPUT):at]), cs.AUDIO_DECODE_INPUT)
+                self.assertEqual(len(core) + len(cs.AUDIO_DECODE_INPUT), len(ref) + 1)
 
     def test_one_thread_arm_limits_the_decoder_of_both_programs(self):
         core, ref, _ = cs.commands(ROW['h264-decode-native'], '1', Path('/c'), Path('/f'), Path('/in'), Path('/w'))
-        before, after = ref.index('-i'), ref.index('-f')
-        self.assertEqual(ref[before - 2:before], ['-threads', '1'])
-        self.assertEqual(ref[after - 2:after], ['-threads', '1'])
+        for command in (core[1:], cs.native(ref)):
+            before, after = command.index('-i'), command.index('-f')
+            self.assertEqual(command[before - 2:before], ['-threads', '1'])
+            self.assertEqual(command[after - 2:after], ['-threads', '1'])
         core, ref, _ = cs.commands(ROW['mp3-decode-native'], '1', Path('/c'), Path('/f'), Path('/in'), Path('/w'))
         self.assertEqual(core[2:4], ['--threads', '1'])
         core, ref, _ = cs.commands(ROW['mp3-decode-native'], 'default', Path('/c'), Path('/f'), Path('/in'), Path('/w'))
