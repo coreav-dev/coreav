@@ -1,4 +1,6 @@
-use coreav_kernels_hevc::{BitDepth, Component, InterPrediction, MotionVector, RectMut, RefPlane};
+use coreav_kernels_hevc::{
+    BitDepth, Component, InterPrediction, MotionVector, Rect, RectMut, RefPlane,
+};
 
 pub fn compare(data: &[u8], fractional: Option<bool>) {
     if data.len() < 14 {
@@ -73,4 +75,29 @@ pub fn compare(data: &[u8], fractional: Option<bool>) {
     if actual.is_err() {
         assert!(automatic.iter().all(|&value| value == i32::MAX));
     }
+    let mut fused = vec![u16::MAX; output_stride * (height - 1) + width];
+    let mut rounded = fused.clone();
+    let mut predictor = vec![0; width * height];
+    let fused_result = coreav_kernels_hevc::predict_inter_uni(
+        config,
+        reference,
+        RectMut::new(&mut fused, output_stride, width, height).unwrap(),
+        &mut predictor,
+        &mut [0; 512],
+    );
+    let mut dense = vec![0; width * height];
+    let rounded_result = coreav_kernels_hevc::interpolate_inter_scalar(
+        config,
+        reference,
+        RectMut::new(&mut dense, width, width, height).unwrap(),
+    )
+    .and_then(|()| {
+        coreav_kernels_hevc::predict_uni(
+            depth,
+            Rect::new(&dense, width, width, height).unwrap(),
+            RectMut::new(&mut rounded, output_stride, width, height).unwrap(),
+        )
+    });
+    assert_eq!(fused_result, rounded_result);
+    assert_eq!(fused, rounded);
 }

@@ -1,5 +1,7 @@
 use std::sync::OnceLock;
 
+pub(crate) use interpolate::Block;
+
 mod combine;
 mod deblock;
 mod interpolate;

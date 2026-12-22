@@ -520,21 +520,90 @@ mod tests {
     }
 }
 
+/// Interpolates one predictor and rounds and clips it to samples with the
+/// default weighting of H.265 equation 8-262.
+///
+/// The result equals `interpolate_inter_with_rows` into `predictor` followed by
+/// `predict_uni`, including every rejection. `predictor` must hold the output's
+/// width times height values and `rows` at least 512; both may be overwritten.
+/// Output padding and outputs on rejected inputs are unchanged.
+pub fn predict_inter_uni(
+    config: InterPrediction,
+    reference: RefPlane<'_>,
+    output: RectMut<'_, u16>,
+    predictor: &mut [i32],
+    rows: &mut [i32],
+) -> Result<(), Error> {
+    let rows = rows.get_mut(..512).ok_or(Error::Buffer)?;
+    let length = output
+        .width
+        .checked_mul(output.height)
+        .ok_or(Error::Buffer)?;
+    let predictor = predictor.get_mut(..length).ok_or(Error::Buffer)?;
+    interpolate_into(
+        config,
+        reference,
+        Target::Samples(output, predictor),
+        true,
+        Some(rows),
+    )
+}
+
+enum Target<'a> {
+    Predictor(RectMut<'a, i32>),
+    Samples(RectMut<'a, u16>, &'a mut [i32]),
+}
+
 fn interpolate(
     config: InterPrediction,
     reference: RefPlane<'_>,
     output: RectMut<'_, i32>,
+    automatic: bool,
+    row_storage: Option<&mut [i32]>,
+) -> Result<(), Error> {
+    interpolate_into(
+        config,
+        reference,
+        Target::Predictor(output),
+        automatic,
+        row_storage,
+    )
+}
+
+fn interpolate_into(
+    config: InterPrediction,
+    reference: RefPlane<'_>,
+    target: Target<'_>,
     _automatic: bool,
     row_storage: Option<&mut [i32]>,
 ) -> Result<(), Error> {
     #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
     let vector = _automatic.then(crate::simd::Avx2::detect).flatten();
-    let support = config.support(
-        reference.width,
-        reference.height,
-        output.width,
-        output.height,
-    )?;
+    #[cfg(any(feature = "scalar", not(target_arch = "x86_64")))]
+    let vector: Option<()> = None;
+    let target = match target {
+        Target::Samples(samples, predictor) if vector.is_none() => {
+            let (width, height) = (samples.width, samples.height);
+            interpolate_into(
+                config,
+                reference,
+                Target::Predictor(RectMut::new(predictor, width, width, height)?),
+                _automatic,
+                row_storage,
+            )?;
+            return predict_uni(
+                config.depth,
+                Rect::new(predictor, width, width, height)?,
+                samples,
+            );
+        }
+        target => target,
+    };
+    let (width, height) = match &target {
+        Target::Predictor(output) => (output.width, output.height),
+        Target::Samples(output, _) => (output.width, output.height),
+    };
+    let support = config.support(reference.width, reference.height, width, height)?;
     let [phase_x, phase_y] = support.phase;
     let [x_start, y_start] = support.start;
     #[cfg(hevc_thread_diagnostics)]
@@ -565,13 +634,13 @@ fn interpolate(
     } else {
         coefficients(config.component, phase_y)?
     };
-    let source_width = output.width + x_filter.len().saturating_sub(1);
+    let source_width = width + x_filter.len().saturating_sub(1);
     let consecutive = x_start >= 0 && x_start + source_width as i64 <= reference.width as i64;
     #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
     if let Some(vector) = vector {
         let mut padded = [[0; 71]; 71];
         let mut sources: [&[u16]; 71] = [&[]; 71];
-        let count = output.height + y_filter.len().saturating_sub(1);
+        let count = height + y_filter.len().saturating_sub(1);
         for ((offset, source), padded) in sources
             .iter_mut()
             .enumerate()
@@ -597,15 +666,22 @@ fn interpolate(
                 padded
             };
         }
+        let block = match target {
+            Target::Predictor(output) => crate::simd::Block::Predictor(output),
+            Target::Samples(output, _) => crate::simd::Block::Samples(output),
+        };
         return vector.interpolate_block(
             sources.get(..count).ok_or(Error::Buffer)?,
             x_filter,
             y_filter,
             first_shift,
             internal_shift,
-            output,
+            block,
         );
     }
+    let Target::Predictor(output) = target else {
+        return Err(Error::Buffer);
+    };
     let mut owned;
     let mut columns;
     let mut source;

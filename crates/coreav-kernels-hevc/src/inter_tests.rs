@@ -1102,3 +1102,116 @@ fn interior_blocks_match_scalar_and_equations_for_every_width_height_and_phase()
         }
     }
 }
+
+#[test]
+fn fused_uni_prediction_matches_interpolation_then_rounding_everywhere() {
+    let mut seed = 0x2f6b_1d93_u32;
+    for bits in [8, 10] {
+        let max = (1u16 << bits) - 1;
+        let mut source = vec![u16::MAX; 75 * 49 + 71];
+        for y in 0..50 {
+            for x in 0..71 {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                source[y * 75 + x] = match seed % 4 {
+                    0 => 0,
+                    1 => max,
+                    _ => (seed >> 8) as u16 & max,
+                };
+            }
+        }
+        let reference = RefPlane::new(&source, 75, 71, 50).unwrap();
+        let depth = BitDepth::new(bits).unwrap();
+        for component in [Component::Luma, Component::Chroma] {
+            let phases = if component == Component::Luma { 4 } else { 8 };
+            let limit = if component == Component::Luma { 64 } else { 32 };
+            for width in 1..=limit {
+                for (index, height) in [1, 2, 4, 5, 8, limit].into_iter().enumerate() {
+                    let (x, y, whole) = match index % 3 {
+                        0 => (0, 0, -3),
+                        1 => (4, 6, 0),
+                        _ => (70, 49, 2),
+                    };
+                    for py in 0..phases {
+                        for px in 0..phases {
+                            let request = config(
+                                bits,
+                                component,
+                                x,
+                                y,
+                                whole * phases + px,
+                                whole * phases + py,
+                            )
+                            .unwrap();
+                            let stride = width + 1 + index % 2;
+                            let length = stride * (height - 1) + width;
+                            let mut fused = vec![0xabcd; length + 1];
+                            let mut expected = fused.clone();
+                            let mut predictor = vec![i32::MIN; width * height];
+                            let mut rows = [i32::MAX; 512];
+                            predict_inter_uni(
+                                request,
+                                reference,
+                                RectMut::new(&mut fused, stride, width, height).unwrap(),
+                                &mut predictor,
+                                &mut rows,
+                            )
+                            .unwrap();
+                            let mut scalar = vec![0; width * height];
+                            inter::interpolate_inter_scalar(
+                                request,
+                                reference,
+                                RectMut::new(&mut scalar, width, width, height).unwrap(),
+                            )
+                            .unwrap();
+                            predict_uni(
+                                depth,
+                                Rect::new(&scalar, width, width, height).unwrap(),
+                                RectMut::new(&mut expected, stride, width, height).unwrap(),
+                            )
+                            .unwrap();
+                            assert_eq!(
+                                fused, expected,
+                                "{bits}/{component:?}/{width}x{height}/{x},{y}/{px}/{py}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn fused_uni_prediction_rejects_before_writes() {
+    let mut source = vec![200u16; 40 * 40];
+    source[20 * 40 + 20] = 256;
+    let reference = RefPlane::new(&source, 40, 40, 40).unwrap();
+    let request = config(8, Component::Luma, 16, 16, 1, 1).unwrap();
+    let mut output = vec![7u16; 64];
+    let mut predictor = vec![0; 64];
+    let mut rows = [0; 512];
+    assert_eq!(
+        predict_inter_uni(
+            request,
+            reference,
+            RectMut::new(&mut output, 8, 8, 8).unwrap(),
+            &mut predictor,
+            &mut rows,
+        ),
+        Err(Error::Sample)
+    );
+    assert!(output.iter().all(|&value| value == 7));
+    assert_eq!(
+        predict_inter_uni(
+            request,
+            reference,
+            RectMut::new(&mut output, 8, 8, 8).unwrap(),
+            &mut predictor[..63],
+            &mut rows,
+        ),
+        Err(Error::Buffer)
+    );
+    assert!(output.iter().all(|&value| value == 7));
+}
