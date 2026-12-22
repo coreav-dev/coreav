@@ -550,7 +550,7 @@ def media_clock(data, timescale, delta):
 def sps_metadata(nal):
     r = syntax.rbsp(nal)
     same(r.u(24), 0x4d4033, 'native SPS profile constraints and level')
-    same([r.ue() for _ in range(5)], [0, 0, 0, 0, 2], 'native SPS fixed fields with output order')
+    same([r.ue() for _ in range(5)], [0, 0, 0, syntax.POC_LSB_BITS - 4, 2], 'native SPS fixed fields with output order')
     same(r.u(1), 0, 'frame number gaps')
     r.ue()
     r.ue()
@@ -1031,7 +1031,7 @@ def verify(args):
     rounded = source('rounded-clock', rate='30000/1001', extra=('-video_track_timescale', '1000'))
     compare(rounded, (), 'rounded-clock')
     for label, timescale, reordered in (('wide-clock', 1_200_000_000, False), ('signed-clock', 600_000_000, False),
-                                        ('narrow-clock', 500_000_000, True)):
+                                        ('four-gap-clock', 300_000_000, False), ('narrow-clock', 250_000_000, True)):
         generated = source(label + '-source', rate='1/2', extra=('-use_editlist', '0', '-video_track_timescale', '1000000000'))
         clock = root / f'{label}.mp4'
         clock.write_bytes(media_clock(generated.read_bytes(), timescale, 2 * timescale))
