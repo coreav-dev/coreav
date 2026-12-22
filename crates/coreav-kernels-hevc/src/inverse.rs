@@ -152,16 +152,17 @@ fn transform<const N: usize>(
             .get(y * coefficients.stride..)
             .and_then(<[i16]>::first_chunk::<N>)
             .ok_or(Error::Buffer)?;
-        for (x, ((value, &level), &factor)) in
-            scaled.iter_mut().zip(levels).zip(factors).enumerate()
-        {
+        if levels.iter().fold(0, |any, &level| any | level) == 0 {
+            continue;
+        }
+        for ((value, &level), &factor) in scaled.iter_mut().zip(levels).zip(factors) {
             let product = (i64::from(level) * i64::from(factor) * level_scale) << (config.qp / 6);
             *value =
                 ((product + (1 << (scale_shift - 1))) >> scale_shift).clamp(-32768, 32767) as i32;
-            if *value != 0 {
-                rows = y + 1;
-                columns = columns.max(x + 1);
-            }
+        }
+        if let Some(last) = scaled.iter().rposition(|&value| value != 0) {
+            rows = y + 1;
+            columns = columns.max(last + 1);
         }
     }
     let shift = 20 - u32::from(config.depth.bits());
