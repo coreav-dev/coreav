@@ -137,9 +137,6 @@ pub(crate) struct FrameBlocks {
     uv_mode: Vec<u8>,
     cdef_cols: usize,
     cdef_idx: Vec<i8>,
-    /// Whether a block was decoded whose prediction this decoder does not
-    /// do yet: a palette or intra block copy.
-    pub(crate) unpredicted: bool,
 }
 
 impl FrameBlocks {
@@ -154,7 +151,6 @@ impl FrameBlocks {
             uv_mode: filled(mi_rows.checked_mul(mi_cols), 0)?,
             cdef_cols,
             cdef_idx: filled(mi_rows.div_ceil(16).checked_mul(cdef_cols), -1)?,
-            unpredicted: false,
         })
     }
 
@@ -675,6 +671,7 @@ impl<S: Symbols> Tile<'_, S> {
         if b.skip {
             self.reset_block_context(&b, bw4, bh4);
         }
+        self.compute_prediction(&b)?;
         self.residual(&b)?;
         let mv = b.mv.map(|mv| mv.map(|v| v as i16));
         self.blocks.fill(r, c, bh4, bw4, |mi| {

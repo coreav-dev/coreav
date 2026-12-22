@@ -1,6 +1,6 @@
 //! Pixel kernels of CoreAV's AV1 decoder: the inverse transforms with the
-//! add of their output to the prediction, and the intra predictors,
-//! chroma from luma included.
+//! add of their output to the prediction, the intra predictors, chroma
+//! from luma and palettes included, and block inter prediction.
 //!
 //! The kernels are pure arithmetic over samples. They hold no decoder state
 //! and read no bitstream. Each works in a plane view ([`PlaneMut`]) at a
@@ -9,7 +9,7 @@
 //! are typed to the domains the specification gives them ([`BitDepth`],
 //! [`TxSize`], [`TxType`], [`IntraMode`]), and the coefficients are clamped
 //! to the range the dequantization process produces, so no input makes the
-//! arithmetic overflow. The kernels are written from sections 7.11.2,
+//! arithmetic overflow. The kernels are written from sections 7.11.2 to
 //! 7.11.5 and 7.13 of the AV1 Bitstream & Decoding Process Specification
 //! (version 1.0.0 with Errata 1).
 //!
@@ -28,11 +28,15 @@
 
 #![forbid(unsafe_code)]
 
+mod inter;
 mod intra;
+mod palette;
 mod tables;
 mod transform;
 
+pub use inter::{InterBlock, InterpFilter, block_inter_prediction, write_prediction};
 pub use intra::{Cfl, Intra, IntraMode, predict_cfl, predict_intra};
+pub use palette::predict_palette;
 #[cfg(feature = "conformance")]
 pub use transform::conformance_broken;
 pub use transform::{TxSize, TxType, inverse_transform_add};

@@ -13,7 +13,7 @@
 //! `tiles FIRST LAST DATA` after each tile group, where `DATA` is `decoded`
 //! or `inter-frame` ([`TileData`]);
 //! `samples STATE [MD5]` after the tile group that completes a frame, where
-//! `STATE` is `final`, `unfiltered`, `unpredicted` or `not-decoded`
+//! `STATE` is `final`, `unfiltered` or `not-decoded`
 //! ([`FrameSamples`]) and `MD5` the MD5 of a final frame's planes, each
 //! row's samples in order (two bytes each, least significant first, above
 //! 8 bits), as FFmpeg's `framemd5` hashes them;
@@ -121,7 +121,6 @@ fn run(data: &[u8], out: &mut impl Write) -> std::io::Result<Result<(), coreav_a
                         writeln!(out, "samples final {}", md5_hex(picture))?;
                     }
                     (FrameSamples::Unfiltered, _) => writeln!(out, "samples unfiltered")?,
-                    (FrameSamples::Unpredicted, _) => writeln!(out, "samples unpredicted")?,
                     _ => writeln!(out, "samples not-decoded")?,
                 }
             }

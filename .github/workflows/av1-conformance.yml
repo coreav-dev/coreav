@@ -94,13 +94,15 @@ jobs:
       # Random intra frames whose tiles are encoded from random symbols,
       # each meeting the range requirements of section 7.13.2: tools and
       # settings encoders rarely use (crates/coreav-av1/src/tile/tests/random_streams.rs).
+      # The test fails unless the frames reach palettes, intra block copy and
+      # every transform type of intra block copy blocks, and prints the counts.
       - name: Generate the random intra frames
         env:
           COREAV_AV1_RANDOM_OUT: ${{ runner.temp }}/av1-generated
           COREAV_AV1_RANDOM_COUNT: '400'
         run: |
           set -euo pipefail
-          cargo test --locked --release -p coreav-av1 --lib write_random_streams -- --ignored --exact \
+          cargo test --locked --release -p coreav-av1 --lib write_random_streams -- --ignored --exact --nocapture \
             tile::tests::random_streams::write_random_streams
           written=$(find "$COREAV_AV1_RANDOM_OUT" -name 'filters-off-random-*.ivf' | wc -l)
           if [ "$written" -ne "$COREAV_AV1_RANDOM_COUNT" ]; then

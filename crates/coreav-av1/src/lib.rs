@@ -4,9 +4,9 @@
 //!
 //! It reads OBUs: their headers, sequence headers, frame headers with the
 //! reference state they depend on, tile group and tile list headers and
-//! metadata. It entropy-decodes the tiles of intra frames without screen
-//! content tools, through each tile's exit process, and reports for each
-//! tile group whether it did ([`TileData`]). It reconstructs the samples of
+//! metadata. It entropy-decodes the tiles of intra frames, through each
+//! tile's exit process, and reports for each tile group whether it did
+//! ([`TileData`]). It reconstructs the samples of
 //! those frames, and gives them out ([`Parser::picture`]) when nothing it
 //! does not apply yet, in-loop filtering, superres upscaling or film grain,
 //! would change them ([`FrameSamples`]). It is sans-IO: the caller

@@ -28,7 +28,7 @@ pub(crate) struct Palette {
 }
 
 impl Palette {
-    fn colors(&self) -> &[u16] {
+    pub(crate) fn colors(&self) -> &[u16] {
         self.colors
             .get(..usize::from(self.size))
             .unwrap_or(&self.colors)

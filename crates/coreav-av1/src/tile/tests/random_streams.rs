@@ -1,16 +1,18 @@
 //! Random intra frames over every bit depth, subsampling, quantizer delta,
 //! quantizer matrix, segment quantizer and tool the sequence header
-//! enables, written as whole streams whose every tile is encoded from
-//! random symbols the tile decoder asks for. Each stream that meets the
+//! enables, with and without screen content tools and intra block copy,
+//! written as whole streams whose every tile is encoded from random
+//! symbols the tile decoder asks for. Each stream that meets the
 //! range requirements of section 7.13.2 must read back through the parser
 //! to the samples its encoding reconstructed, and damaged tiles must fail
 //! with a symbol error, never a reconstruction one. With
 //! `COREAV_AV1_RANDOM_OUT` set, an ignored test writes such streams as IVF
 //! files for the oracle comparison of `.github/workflows/av1-conformance.yml`.
 
-use super::{Rng, bits, parse_frame};
+use super::{Rng, bits, coverage, parse_frame};
 use crate::Limits;
 use crate::bits::BitReader;
+use crate::cdf::DEFAULT_INTRABC_CDF;
 use crate::error::Error;
 use crate::frame::FrameHeader;
 use crate::parser::{FrameSamples, Obu, Parser};
@@ -44,6 +46,8 @@ struct Cfg {
     disable_cdf_update: bool,
     segments: Vec<(usize, usize, i32)>,
     delta_q_res: Option<u32>,
+    screen_content: bool,
+    intrabc: bool,
 }
 
 fn rand_cfg(rng: &mut Rng) -> Cfg {
@@ -76,7 +80,7 @@ fn rand_cfg(rng: &mut Rng) -> Cfg {
         }
     }
     let big = rng.chance(5);
-    Cfg {
+    let mut c = Cfg {
         w: 1 + rng.below(if big { 300 } else { 90 }) as u32,
         h: 1 + rng.below(if big { 200 } else { 90 }) as u32,
         sb128: rng.chance(2),
@@ -118,7 +122,17 @@ fn rand_cfg(rng: &mut Rng) -> Cfg {
             Vec::new()
         },
         delta_q_res: rng.chance(3).then(|| rng.below(4) as u32),
+        screen_content: rng.chance(2),
+        intrabc: !rng.chance(3),
+    };
+    if c.screen_content && c.intrabc {
+        c.w = c.w.max(321 + rng.below(400) as u32);
+        c.h = c.h.max(65 + rng.below(200) as u32);
+        if !rng.chance(4) {
+            c.tiles.0 = 0;
+        }
     }
+    c
 }
 
 fn seq_fields(c: &Cfg) -> Vec<(u32, u32)> {
@@ -180,7 +194,19 @@ fn frame_fields(
     planes: usize,
     sep_uv: bool,
 ) -> (Vec<(u32, u32)>, [i32; 5]) {
-    let mut f = vec![(u32::from(c.disable_cdf_update), 1), (0, 1), (0, 1), (1, 1)];
+    let intrabc = c.screen_content && c.intrabc;
+    let mut f = vec![
+        (u32::from(c.disable_cdf_update), 1),
+        (u32::from(c.screen_content), 1),
+    ];
+    if c.screen_content {
+        f.push((0, 1));
+    }
+    f.push((0, 1));
+    if c.screen_content {
+        f.push((u32::from(intrabc), 1));
+    }
+    f.push((1, 1));
     let tile_log2 = |blk: u32, target: u32| (0..).find(|&k| (blk << k) >= target).unwrap_or(0);
     let mi = |v: u32| 2 * ((v + 7) >> 3);
     let sh = if c.sb128 { 5 } else { 4 };
@@ -265,14 +291,19 @@ fn frame_fields(
     if c.base_q > 0 {
         f.push((u32::from(c.delta_q_res.is_some()), 1));
         if let Some(res) = c.delta_q_res {
-            f.extend([(res, 2), (0, 1)]);
+            f.push((res, 2));
+            if !intrabc {
+                f.push((0, 1));
+            }
         }
     }
     let lossless = parse_frame(seq, &f)
         .map(|h| h.coded_lossless)
         .unwrap_or(true);
     if !lossless {
-        f.extend([(0, 6), (0, 6), (0, 3), (0, 1)]);
+        if !intrabc {
+            f.extend([(0, 6), (0, 6), (0, 3), (0, 1)]);
+        }
         f.push((u32::from(c.tx_mode_select), 1));
     }
     f.push((u32::from(c.reduced_tx_set), 1));
@@ -280,24 +311,52 @@ fn frame_fields(
 }
 
 /// An encoder that chooses a random symbol among those it can code,
-/// symbol 0 more often by `zero_bias` in 8.
+/// symbol 0 more often by `zero_bias` in 8, after replaying `forced`.
+/// It records the symbols it chose and where `use_intrabc` was read (found
+/// by its CDF's address), chooses `use_intrabc` 1 three times in four, and
+/// makes the `mv_joint` after it mostly 0, so that the vector is its
+/// prediction. Intra frames that allow intra block copy are made at least
+/// 321 samples wide, mostly in one tile column, so that a prediction can
+/// meet the decode delay of `is_mv_valid` (6.10.25).
 struct Picky {
     encoder: Encoder,
     rng: Rng,
     adapting: bool,
     zero_bias: u64,
+    forced: Vec<usize>,
+    log: Vec<usize>,
+    intrabc_cdf: Option<*const u16>,
+    intrabc_at: Vec<usize>,
 }
 
-impl Symbols for Picky {
+impl Symbols for &mut Picky {
     fn read_symbol(&mut self, cdf: &mut [u16]) -> usize {
         let n = cdf.len() - 1;
+        if self.intrabc_cdf.is_none() && cdf == DEFAULT_INTRABC_CDF {
+            self.intrabc_cdf = Some(cdf.as_ptr());
+        }
+        let joint = self
+            .intrabc_at
+            .last()
+            .is_some_and(|&i| i + 1 == self.log.len() && self.log.get(i) == Some(&1));
+        let intrabc = self.intrabc_cdf == Some(cdf.as_ptr());
+        if intrabc {
+            self.intrabc_at.push(self.log.len());
+        }
         let codable: Vec<usize> = (0..n).filter(|&s| self.encoder.codable(cdf, s)).collect();
-        let symbol = if codable[0] == 0 && self.rng.below(8) < self.zero_bias {
+        let symbol = if let Some(&s) = self.forced.get(self.log.len()) {
+            s
+        } else if intrabc && codable.contains(&1) && !self.rng.chance(4) {
+            1
+        } else if codable[0] == 0
+            && (joint && !self.rng.chance(8) || self.rng.below(8) < self.zero_bias)
+        {
             0
         } else {
             codable[self.rng.below(codable.len() as u64) as usize]
         };
         self.encoder.symbol(cdf, symbol, self.adapting);
+        self.log.push(symbol);
         symbol
     }
 
@@ -355,26 +414,28 @@ fn build(rng: &mut Rng) -> Option<Frame> {
     assert_eq!(q.using_qmatrix, c.qm.is_some(), "{c:?}");
     assert_eq!(i32::from(q.delta_q_y_dc), c.dq[0], "{c:?}");
     assert_eq!(hdr.segmentation.enabled, !c.segments.is_empty(), "{c:?}");
-    if hdr.allow_screen_content_tools {
-        return None;
-    }
+    assert_eq!(hdr.allow_screen_content_tools, c.screen_content, "{c:?}");
+    assert_eq!(hdr.allow_intrabc, c.screen_content && c.intrabc, "{c:?}");
     let mut written =
         FrameBlocks::new(hdr.size.mi_rows as usize, hdr.size.mi_cols as usize).ok()?;
     let mut samples = Samples::new(&seq, &hdr).ok()?;
     let mut tiles = Vec::new();
     let zero_bias = rng.below(8);
-    conformance_broken();
+    let mut broken = false;
     for tile_num in 0..hdr.tile_info.num_tiles() {
-        let enc = Picky {
-            encoder: Encoder::new(),
-            rng: Rng(rng.next() | 1),
-            adapting: !hdr.disable_cdf_update,
+        let tile = encode_tile(
+            rng,
             zero_bias,
-        };
-        let enc = decode_tile(enc, &seq, &hdr, &mut written, &mut samples, tile_num).ok()?;
-        tiles.push(enc.encoder.finish(0));
+            &seq,
+            &hdr,
+            &mut written,
+            &mut samples,
+            tile_num,
+        )?;
+        broken |= conformance_broken();
+        tiles.push(tile);
     }
-    if conformance_broken() {
+    if broken {
         return None;
     }
     let mut frame = bits(&ff);
@@ -401,6 +462,48 @@ fn build(rng: &mut Rng) -> Option<Frame> {
         tiles,
         samples,
     })
+}
+
+/// Encodes tile `tile_num` from random symbols, then again with
+/// `use_intrabc` 0 for each intra block copy whose vector `is_mv_valid`
+/// (6.10.25) rejects, up to 200 times. Range breaks recorded before the
+/// encoding that is kept are cleared.
+fn encode_tile(
+    rng: &mut Rng,
+    zero_bias: u64,
+    seq: &SequenceHeader,
+    hdr: &FrameHeader,
+    written: &mut FrameBlocks,
+    samples: &mut Samples,
+    tile_num: u32,
+) -> Option<Vec<u8>> {
+    let (blocks, pixels) = (written.clone(), samples.clone());
+    let mut forced = Vec::new();
+    for _ in 0..200 {
+        conformance_broken();
+        let mut enc = Picky {
+            encoder: Encoder::new(),
+            rng: Rng(rng.next() | 1),
+            adapting: !hdr.disable_cdf_update,
+            zero_bias,
+            forced: std::mem::take(&mut forced),
+            log: Vec::new(),
+            intrabc_cdf: None,
+            intrabc_at: Vec::new(),
+        };
+        match decode_tile(&mut enc, seq, hdr, written, samples, tile_num) {
+            Ok(_) => return Some(enc.encoder.finish(0)),
+            Err(Error::Invalid(why)) if why.contains("6.10.25") => {
+                let i = *enc.intrabc_at.last()?;
+                forced = enc.log.get(..i)?.to_vec();
+                forced.push(0);
+                *written = blocks.clone();
+                *samples = pixels.clone();
+            }
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 /// `count` random frames from `seed`.
@@ -430,20 +533,29 @@ fn rows(picture: &Picture) -> Vec<String> {
         .collect()
 }
 
+/// The parser after reading `stream`, whose one frame must have final
+/// samples.
+fn read(stream: &[u8]) -> Parser {
+    let mut parser = Parser::new(Limits::default());
+    let mut rest = stream;
+    let mut final_samples = false;
+    while !rest.is_empty() {
+        let (obu, used) = parser.read_obu(rest).unwrap();
+        if let Obu::TileGroup { samples, .. } = obu {
+            final_samples = samples == Some(FrameSamples::Final);
+        }
+        rest = &rest[used..];
+    }
+    assert!(final_samples);
+    parser
+}
+
 #[test]
 fn random_frames_read_back_to_the_samples_their_encoding_reconstructed() {
-    for (i, frame) in frames(1, 100).into_iter().enumerate() {
-        let mut parser = Parser::new(Limits::default());
-        let mut rest = frame.stream.as_slice();
-        let mut final_samples = false;
-        while !rest.is_empty() {
-            let (obu, used) = parser.read_obu(rest).unwrap();
-            if let Obu::TileGroup { samples, .. } = obu {
-                final_samples = samples == Some(FrameSamples::Final);
-            }
-            rest = &rest[used..];
-        }
-        assert!(final_samples, "frame {i}");
+    let frames = frames(1, 100);
+    coverage::take();
+    for (i, frame) in frames.into_iter().enumerate() {
+        let parser = read(&frame.stream);
         let c = &frame.seq.color;
         let expected = Picture::new(
             frame.samples,
@@ -458,6 +570,8 @@ fn random_frames_read_back_to_the_samples_their_encoding_reconstructed() {
             "frame {i}"
         );
     }
+    let seen = coverage::take();
+    assert!(seen.palettes > 0 && seen.intrabc_blocks > 0, "{seen:?}");
 }
 
 #[test]
@@ -502,7 +616,10 @@ fn damaged_tiles_fail_with_symbol_errors_never_reconstruction_ones() {
 /// Writes `COREAV_AV1_RANDOM_COUNT` random frames (default 200) from
 /// `COREAV_AV1_RANDOM_SEED` (default 1) into the directory
 /// `COREAV_AV1_RANDOM_OUT`, each as a one-frame IVF file named
-/// `filters-off-random-<seed>-<n>.ivf`.
+/// `filters-off-random-<seed>-<n>.ivf`, and fails unless reading them back
+/// predicts palettes and intra block copies and inverse transforms
+/// coefficients of every transform type in intra block copy blocks, the
+/// only blocks of intra frames with flipped and one-dimensional ADSTs.
 #[test]
 #[ignore = "writes streams for the oracle comparison when COREAV_AV1_RANDOM_OUT is set"]
 #[expect(
@@ -515,7 +632,18 @@ fn write_random_streams() {
         |name: &str, default: u64| std::env::var(name).map_or(default, |v| v.parse().unwrap());
     let count = var("COREAV_AV1_RANDOM_COUNT", 200) as usize;
     let seed = var("COREAV_AV1_RANDOM_SEED", 1);
-    for (n, frame) in frames(seed, count).into_iter().enumerate() {
+    let frames = frames(seed, count);
+    coverage::take();
+    for frame in &frames {
+        read(&frame.stream);
+    }
+    let seen = coverage::take();
+    println!("{seen:?}");
+    assert!(
+        seen.palettes > 0 && seen.intrabc_blocks > 0 && seen.inter_tx_types.iter().all(|&n| n > 0),
+        "{seen:?}"
+    );
+    for (n, frame) in frames.into_iter().enumerate() {
         let (width, height) = (
             frame.hdr.size.upscaled_width as u16,
             frame.hdr.size.frame_height as u16,
