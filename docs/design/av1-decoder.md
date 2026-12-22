@@ -1,0 +1,153 @@
+# AV1 decoding
+
+Status: In progress (milestone 1). This note is the plan of CoreAV's own AV1 decoder. Code: `crates/coreav-av1` (parsing, entropy decoding, control code), which holds milestone 1's OBU, sequence header and frame header reader; `crates/coreav-kernels-av1` (pixel kernels) and `crates/coreav-backend-av1` (the decode-boundary backend) arrive with later milestones. Like the native H.264, HEVC and VP9 decoders, it reaches users only through an opt-in backend of the decode boundary (`docs/design/decode.md`), never in a default build.
+
+## What this is
+
+CoreAV decodes AV1 through dav1d in the sandboxed decoder worker today (`docs/design/decode.md`, "dav1d"). That path is correct and fast, but it is C code behind a process boundary: every frame is copied out of the worker, the default build links a C library, and the worker has to exist on every platform that decodes AV1.
+
+The goal is an AV1 decoder written from the specification in memory-safe Rust that decodes every AV1 stream bit-exactly, in the calling process, at least as fast as FFmpeg's default AV1 decoding. It is opt-in: the default build keeps dav1d in the sandboxed worker, and whether the native decoder replaces it is decided on its measured speed against the target below.
+
+## Specification and the clean room
+
+- **The specification** is the AV1 Bitstream & Decoding Process Specification, version 1.0.0 with Errata 1, as published at `https://aomediacodec.github.io/av1-spec/` (page last modified 2023-05-25, SHA-256 `acf58a3fdb82a85e25aa7fe19b8fe2a5ccc02884d0e852f2fc9b05ba7aa49609`; PDF `https://aomediacodec.github.io/av1-spec/av1-spec.pdf`, SHA-256 `ec44e9fc42c4e5851faa879a1818dcb9014d834bbdd9420ccca7dcea05a3abe9`). Section numbers in this note and in the code are that version's. Syntax element and variable names in the code are the specification's, so a reader can put the code beside its syntax tables.
+- **Nothing else is read.** No source of any AV1 implementation is opened: not FFmpeg's, dav1d's or its Rust ports', libaom's or SVT-AV1's, nor any repository file of theirs. `ffmpeg` and `ffprobe` at the revision of `scripts/oracle-ffmpeg.env` are black boxes: their outputs are compared, their code is not read.
+- **Conformance streams and their published MD5s are data.** They are downloaded and checked against a committed SHA-256 manifest, never committed.
+- **Where the specification and the oracle disagree,** the specification decides. A stream the oracle decodes differently from the specification's process is recorded as a known divergence with the clause, both MD5s and the reason; a stream the specification cannot decide is reported to the maintainer with both readings.
+- **The similarity guard covers the new crates from the first pull request that adds code.** `crates/coreav-av1` joins the code-similarity check (`docs/design/ci-checks.md`, "Before opening a pull request"), compared with FFmpeg's AV1 parsing and decoding files, dav1d and libaom. The comparison sets are added in the operations repository first. The specification's tables (default CDFs, scans, quantizer lookups, filter taps, warp and grain tables) are generated from the specification by a script and each is listed as a specification item of the allowlist, as the VP9 tables are.
+
+## Scope
+
+The finished decoder decodes every stream the specification defines for the three profiles: Main (8 and 10 bits, 4:2:0 and monochrome), High (adds 4:4:4) and Professional (adds 4:2:2 and 12 bits); every coding tool, including intra block copy, palette, film grain synthesis, superresolution, loop restoration, reference scaling, switch frames, error-resilient frames, operating points with temporal and spatial layers, and both the low-overhead (section 5) and length-delimited (Annex B) bitstream formats.
+
+Large-scale tile decoding (tile list OBUs, section 7.3 and Annex D) is outside the decoding scope: it produces tiles for an application rather than frames, and no container CoreAV reads carries it. Its OBUs are parsed and skipped.
+
+Until a milestone lands, what it would add is refused with `Error::Unsupported`, never decoded wrongly.
+
+## Packaging: opt-in
+
+1. No default build contains it. The CLI and `tools/decode-oracle` reach it only through a non-default feature, `native-av1`, added with the backend. The default build keeps dav1d in the sandboxed worker.
+2. The crates are workspace members, so CI builds, lints, tests and fuzzes them like everything else.
+3. Putting it in a release build, publishing anything that contains it and changing the default selection are the maintainer's decisions.
+
+## Architecture
+
+```
+coreav-av1                      safe Rust, forbid(unsafe_code)
+  bits        f(n), su(n), ns(n), le(n), leb128(), uvlc() (4.10, 8.1)
+  obu         OBU header and extension, sizes, operating-point dropping,
+              trailing bits, temporal units (5.3, 7.5)
+  sequence    the sequence header: profile, operating points, timing and
+              decoder model, color config (5.5, 6.4)
+  frame       the uncompressed frame header: frame size, superres, render
+              size, refs, set_frame_refs, tile info, quantization,
+              segmentation, delta q and lf, loop filter, CDEF, loop
+              restoration, tx mode, reference mode, skip mode, global
+              motion, film grain (5.9, 6.8, 7.8, 7.20, 7.21)
+  tile_group  tile group and tile list headers and tile sizes (5.11.1, 5.12)
+  metadata    metadata OBUs (5.8)
+  symbol      the symbol decoder, CDF adaptation and averaging (8.2, 8.3)
+  cdf         default CDF tables and the saved contexts (generated from 9.4)
+  block       partition, mode info, palette, intrabc, segment ids, cdef and
+              delta syntax, transform size and type (5.11)
+  coeffs      coefficients, scans and their contexts; dequantization (5.11.39, 7.12)
+  mvpred      reference MV stacks and motion field estimation (7.9, 7.10)
+  recon       prediction and reconstruction control (7.11 to 7.13)
+  filter      deblocking, CDEF, superres upscaling and loop restoration
+              control (7.14 to 7.17)
+  grain       film grain synthesis (7.18.3)
+  refs        the eight reference slots, update and load (7.20, 7.21)
+  limits, error, picture
+
+coreav-kernels-av1              deny(unsafe_code), allowed in its private
+                                SIMD modules only (milestone 8)
+  scalar      inverse DCT, ADST, flipped ADST, identity and WHT of 4 to 64
+              samples; intra predictors (DC, directional with edge filter
+              and upsampling, smooth, Paeth, CFL, filter intra); 8-tap and
+              bilinear convolution, scaled and unscaled; compound masks,
+              OBMC and warp; deblocking, CDEF, Wiener and self-guided
+              filters; superres upscaling; grain synthesis; for 8-bit and
+              16-bit samples
+  simd        later, behind the same interface, compared bit for bit with
+              scalar
+
+coreav-backend-av1              safe Rust, forbid(unsafe_code)
+  lib         the native AV1 backend of the decode boundary
+```
+
+**Sans-IO, limits everywhere.** The decoder reads no files and starts no thread unless asked. The caller hands it one temporal unit and gets back the frames it shows. Every entry point takes `Limits` (frame sides and area, temporal unit and OBU sizes, tile count, a memory budget), checked before any allocation for a frame of a new size, as the VP9 decoder does. Hostile input gives an `Error`, never a panic; errors carry static reasons, never stream bytes.
+
+**One reader per syntax structure.** Each syntax function of section 5 has one Rust function with the same name and the same element order, reading through one bit reader that takes each element's specification name. The same names give errors their context and, in tests, give a trace of every element read with its bit position and value, which is what milestone 1's real-stream gate compares.
+
+**The kernel boundary** follows the H.264, HEVC and VP9 decoders: kernels take validated views, the scalar kernels are the shipped reference, and every faster implementation is compared with them bit for bit. Sample depth is a type parameter (8-bit in `u8`, 10 and 12 in `u16`).
+
+**The decode-boundary backend** is in-process, as `coreav-backend-h264` and `coreav-backend-vp9` are: one packet is one temporal unit, its shown frames come back with its pts, and the backend checks the boundary's frame, output, pending and deadline limits on every call.
+
+## The plan, in milestones
+
+Each row is one or more pull requests, each reviewed independently. A milestone's gate is checked on the pull request that completes it; a later pull request keeps every earlier gate green. "PRs" is the expected count.
+
+| # | Milestone | PRs | Gate |
+|---|---|---|---|
+| 0 | This note | with 1 | Review |
+| 1 | OBUs and headers: the crate skeleton, limits and errors; every descriptor; OBU framing and operating-point selection; the sequence header; the complete uncompressed frame header with the reference state it reads and writes (7.20, 7.21), `set_frame_refs`, superres, skip mode, global motion and film grain parameters; tile group and tile list headers; metadata OBUs; the stream manifest and harness; a `headers` fuzz target | 1 | G1 below |
+| 2 | Entropy decoding of intra frames: the symbol decoder and its exit process, the default CDFs generated from the specification, CDF adaptation, saving, loading and averaging; partition and intra mode info, palette, intrabc syntax, segment ids, skip, CDEF and delta syntax, transform size and type, coefficients | 2 | G2: every tile of every intra frame of the streams decodes and its exit process (8.2.4) finds the padding the specification requires |
+| 3 | Intra reconstruction: dequantization and quantizer matrices, every inverse transform, every intra predictor with edge filtering and upsampling, CFL, palette, filter intra, intra block copy | 2 to 3 | G3: every intra frame of the registered generated streams whose in-loop filters are off equals the oracle's MD5 |
+| 4 | In-loop filters: deblocking, CDEF, superres upscaling, loop restoration (Wiener and self-guided) | 2 | G4: every intra frame of every stream equals the oracle's MD5 |
+| 5 | Inter frames: motion field estimation and reference MV stacks, inter mode info, every interpolation filter with reference scaling, compound modes (average, distance, wedge, difference), inter-intra, OBMC, local and global warp, skip mode, frame-end CDF update, reference update | 4 to 5 | G5: bar C1 on every 8-bit 4:2:0 stream |
+| 6 | Everything else: 10 and 12 bits, 4:4:4, 4:2:2 and monochrome, film grain synthesis, Annex B, operating points and layers, `show_existing_frame` of key frames | 2 | Bar C1 on every stream |
+| B | The backend: `coreav-backend-av1`, the `native-av1` feature of the CLI and `tools/decode-oracle`, a keyframe-only mode, the boundary's limits, a backend fuzz target | 1 | Bars C1, C2 and C4 |
+| 7 | Threading: tiles, then deblocking, CDEF and restoration by superblock rows, then frames in flight with per-row progress | 2 to 3 | Output identical to one thread at every thread count; speed checkpoint |
+| 8 | SIMD kernels: inverse transforms, convolution and compound, deblocking, CDEF, restoration, intra prediction, grain; AVX2 first, then NEON; each family a round with its ceiling counted first | 4 to 6 | Bar C3 for each kernel; C1 with SIMD on; each round's measured gain |
+
+About 20 to 25 pull requests in total: 12 to 15 to a complete, correct, scalar decoder with its backend (milestones 1 to 6 and B), then 6 to 10 for threading and SIMD.
+
+**In-loop filters come before inter prediction,** as for VP9: no black box exposes unfiltered frames, so with the filters in place every intra frame is checked from milestone 4 on, and inter prediction is then checked frame by frame against references already known to be right. Milestone 3 is checked on generated streams whose encoder settings turn deblocking, CDEF and loop restoration off.
+
+**`unsafe` is confined to SIMD.** Milestone 8 adds `unsafe` only in the kernel crate's private SIMD modules, under the rules the HEVC and VP9 kernels follow (`docs/unsafe-sites.md`: a row per site, a scalar reference, bit-exact checks, differential fuzzing). Milestones 1 to 7 add no `unsafe`.
+
+## Conformance
+
+### Streams
+
+1. **Published AV1 test vectors.** The 246 streams of AOM's test data bucket named `av1-1-b8-*` and `av1-1-b10-*` (6.7 MB): every quantizer, frame sizes from 16x16 to 226x226, size changes, CDF update modes, motion vectors and motion field projection, intra-only frames with intra block copy, layered streams, film grain and monochrome, in 8 and 10 bits. Milestone 1 commits their manifest with each file's SHA-256 and published MD5 list's SHA-256.
+2. **AOM's open-source AV1 conformance streams.** The coverage streams AOM publishes for decoder verification, for every profile, with per-stream reference MD5s, including Annex B and layered streams. Their manifest is committed with milestone 2; they are large, so they run on main pushes, daily and on manual dispatch rather than on every pull request.
+3. **Generated streams.** A committed recipe list encodes short synthetic sources with the encoders built into the pinned oracle, chosen to reach syntax the published sets use rarely: tiles, superres, resolution changes, 4:4:4 and 4:2:2, 12 bits, film grain, error-resilient and switch-like frames, screen content tools, and in-loop filters off (for milestone 3). The recipes and their outputs' hashes are registered before any comparison runs.
+
+### The oracle and how frames are compared
+
+The oracle is `ffmpeg` at `scripts/oracle-ffmpeg.env`, with its default AV1 decoder and default film grain application. Each stream is decoded with `-f framemd5` and raw, unscaled, unrotated output in the stream's own pixel format, so every shown frame has one MD5 of its exact samples. CoreAV's frames are hashed the same way. Where a published MD5 exists, the oracle's output must first match it; a disagreement between the oracle and a published reference is decided by the specification and recorded.
+
+For headers (milestone 1), the oracle's `trace_headers` bitstream filter prints every syntax element of every OBU header, sequence header, frame header and tile group header with its bit position and value, in the specification's names. Milestone 1's reader produces the same record from its own parse, and the two are compared element by element.
+
+### Gate G1 (milestone 1)
+
+On every published test vector and every generated stream: every OBU of every temporal unit parses to its end with its trailing bits as the specification requires; every syntax element read equals the oracle's trace in name, bit position and value; and the frames the stream shows (direct and by `show_existing_frame`), in order, with their frame, upscaled and render sizes, bit depth and subsampling, equal the oracle's `ffprobe -show_frames` list. The comparison runs on Linux pull requests; header parsing has no pixel work, so the whole set runs in a few minutes.
+
+### Bars
+
+| Bar | Set | Threshold |
+|---|---|---|
+| C1 conformance | streams 1 to 3 above | every shown frame equals the oracle's, in number and order, each with its size, format and MD5; every recorded divergence is checked on each run and fails when it disappears |
+| C2 corpus | the AV1 files of the registered corpus, by the method of the decode boundary's bar 1 | 100% of streams and frames equal to the oracle |
+| C3 kernels | every SIMD kernel against the scalar reference | bit-identical in property tests over every block size, transform, filter and edge value, and in a differential fuzz target per kernel family |
+| C4 robustness | every fuzz target of the three crates | in CI on each pull request that can affect them; no crash, hang or out-of-memory report; the workspace's no-panic lints |
+
+## Speed target
+
+The reference is FFmpeg at the pinned revision with its default AV1 decoder and default threads, decoding to raw output on the same host. The target is a wall-clock ratio (CoreAV over FFmpeg) of at most 1.00 on 8-bit and 10-bit 4:2:0 streams at default threads, and at most 1.00 single-threaded.
+
+The default decoder is hand-written assembly, heavily threaded, so the scalar decoder will be several times slower; the target is reached, if at all, with milestones 7 and 8. Two checkpoints are reported before those milestones start, so their size is known: after milestone 6, the scalar decoder's one-thread instruction count and wall clock against FFmpeg on the conformance streams and the corpus's AV1 files, with FFmpeg profiled at function level only; after milestone 7, the same at default threads. Codec measurements are reference numbers taken on GitHub Actions (instruction counts) and a fixed cloud host class (wall clock), never on a development machine.
+
+## Risks
+
+- **Size.** AV1 has more coding tools than VP9 or HEVC; inter prediction alone is several pull requests. Each milestone is gated on real streams, so partial work is still verified work.
+- **Default CDF tables.** Thousands of constants. They are generated from the specification's own text by a committed script that a workflow reruns, so no table is typed by hand.
+- **Oracle blind spots.** The oracle shows frames only after every in-loop filter and film grain. Milestone ordering and generated streams with filters off narrow that gap; the published MD5s anchor the rest.
+- **Speed.** Matching hand-written assembly needs SIMD kernels and threading; until milestones 7 and 8 land, the decoder is a correct, slower, opt-in path.
+
+## Decisions
+
+- One crate for syntax and control, one for kernels, one for the backend, as for VP9 and HEVC: the kernel boundary is where SIMD and its `unsafe` will live, so it is drawn from the start.
+- Milestone 1's oracle comparison uses `trace_headers` element by element rather than only frame counts and sizes: it checks every syntax element of every header in every stream, which frame lists cannot.
+- Large-scale tile decoding is parsed and skipped rather than decoded: nothing CoreAV reads carries it.
