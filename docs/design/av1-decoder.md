@@ -1,6 +1,6 @@
 # AV1 decoding
 
-Status: In progress (milestone 2). This note is the plan of CoreAV's own AV1 decoder. Code: `crates/coreav-av1` (parsing, entropy decoding, control code), which holds milestone 1's OBU, sequence header and frame header reader and milestone 2's symbol decoder, default CDFs and the tile decoding of intra frames without screen content tools; `crates/coreav-kernels-av1` (pixel kernels) and `crates/coreav-backend-av1` (the decode-boundary backend) arrive with later milestones. Like the native H.264, HEVC and VP9 decoders, it reaches users only through an opt-in backend of the decode boundary (`docs/design/decode.md`), never in a default build.
+Status: In progress (milestones 2 and 3). This note is the plan of CoreAV's own AV1 decoder. Code: `crates/coreav-av1` (parsing, entropy decoding, control code), which holds milestone 1's OBU, sequence header and frame header reader, milestone 2's symbol decoder, default CDFs and the tile decoding of intra frames without screen content tools, and milestone 3's reconstruction of those frames; `crates/coreav-kernels-av1` (pixel kernels), which holds the inverse transforms and intra predictors; `crates/coreav-backend-av1` (the decode-boundary backend) arrives with a later milestone. Like the native H.264, HEVC and VP9 decoders, it reaches users only through an opt-in backend of the decode boundary (`docs/design/decode.md`), never in a default build.
 
 ## What this is
 
@@ -139,6 +139,18 @@ The first pull request adds the symbol decoder and the CDFs. The second decodes 
 
 **The tile decoder** (`tile`, `coeffs`) follows 5.11 with the specification's names, with CDF selection (8.3.2) beside each element. It reads into the frame's per-4x4 mode info and per-64x64 CDEF index, which later milestones' reconstruction and filters read. A tile whose symbols run out (more than 14 bits past its end) stops reading at once, since its exit must fail, so a short tile in a large frame costs no more than its bytes.
 
+### Milestone 3: intra reconstruction
+
+The first pull request reconstructs every block of the intra frames milestone 2 decodes: dequantization with quantizer matrices, every inverse transform, every intra predictor with edge filtering and upsampling, filter intra and chroma from luma, at 8, 10 and 12 bits in every subsampling. The second adds palette prediction and intra block copy, once their syntax is decoded.
+
+**Where the work is split.** `transform_block( )` (5.11.35) stays in the tile decoder: it works out each transform block's neighbour availability (`haveLeft`, `haveAbove`, and `haveAboveRight` and `haveBelowLeft` from `BlockDecoded`), the mode and angle, the intra filter type (7.11.2.8) and the dequantized coefficients (7.12.3), and calls the kernels. The kernels (`coreav-kernels-av1`) take a plane of the frame and a position: `predict_intra` gathers the edges and predicts (7.11.2), `predict_cfl` adds the luma AC (7.11.5), and `inverse_transform_add` runs the 2D inverse transform and adds it (7.13.3). Each checks that every sample it reads or writes is inside the plane and returns `None` otherwise, which the decoder turns into an `Error`; each clamps the coefficients it is given to the range dequantization produces, so its arithmetic cannot overflow whatever the input.
+
+**The frame's samples.** `CurrFrame` is allocated with the frame, `MiCols * MI_SIZE` by `MiRows * MI_SIZE` luma samples rounded up to 64 so that every transform block starting inside the decoded area fits, as `u8` at 8 bits and `u16` above. A frame's samples are final when nothing after reconstruction changes them: deblocking levels of 0, CDEF that filters nothing or with strengths of 0, no loop restoration, no superres and no film grain. The parser gives out final samples cropped to the frame (`Parser::picture`) and reports the others as unfiltered until milestone 4.
+
+### Gate G3 (milestone 3)
+
+The generated streams include recipes whose in-loop filters are off (`FILTERS_OFF` in `scripts/av1_headers.py`): every frame a key frame, at several presets and quantizers, 8, 10 and 12 bits, 4:2:0, 4:2:2, 4:4:4, RGB and monochrome, quantizer matrices, lossless, delta q, 128x128 superblocks, tiles and frame sizes that are not multiples of 8. The oracle's `framemd5` gives each output frame's MD5. In those streams every intra frame must be reconstructed, shown and equal to the oracle's MD5, except a frame that allows screen content tools, which is listed. In every other stream and in the published vectors, each frame whose samples are final must equal the oracle's or the published MD5. Each run prints the number of frames compared and lists every intra frame not compared with its reason, and fails when no frame of a stream whose filters are off was compared.
+
 ### Gate G2 (milestone 2)
 
 The published test vectors (`tests/vectors.rs`) and the generated streams (`scripts/av1_headers.py compare`) are read through the decoder, which decodes the tiles of every intra frame it supports and runs each tile's exit process; a tile that fails fails its stream. Each run prints the number of tiles decoded and lists every intra frame whose tiles were not decoded, by stream, frame number and reason, and fails when no tile was decoded. Until the third pull request, intra frames that allow screen content tools are such frames; after it, none remain.
@@ -175,3 +187,5 @@ The default decoder is hand-written assembly, heavily threaded, so the scalar de
 - Milestone 1's oracle comparison uses `trace_headers` element by element rather than only frame counts and sizes: it checks every syntax element of every header in every stream, which frame lists cannot.
 - Large-scale tile decoding is parsed and skipped rather than decoded: nothing CoreAV reads carries it.
 - The frame's CDF arrays are generated as one struct from the semantics that name them, rather than written by hand: the struct, its initialization and the list of arrays its loads and saves visit then cannot drift from the specification's list, which has 96 arrays.
+- The intra kernels gather their own edges from the plane rather than taking edge arrays: the bounds of every read are then checked in one place, next to the arithmetic a faster kernel will replace.
+- Milestone 3 lands every intra predictor in one pull request: a frame equals the oracle's only when each of its blocks does, so a subset of the predictors would give no frame to compare.
