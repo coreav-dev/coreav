@@ -306,125 +306,146 @@ impl<'a> Filter<'a> {
         &self,
         planes: &mut [&mut [u16]; 3],
         sample_origin: usize,
-        component: usize,
         horizontal: bool,
         rows: Range<usize>,
         counts: &mut Counts,
     ) -> Result<()> {
-        if rows.start > rows.end
-            || rows.end > self.info.height as usize
-            || rows.start % 8 != 0
-            || rows.end % 8 != 0
-        {
+        let width = self.info.width as usize;
+        let height = self.info.height as usize;
+        if rows.start > rows.end || rows.end > height || rows.start % 8 != 0 || rows.end % 8 != 0 {
             return Err(Error::InvalidData("filter_row_range"));
         }
-        let scale = if component == 0 { 1 } else { 2 };
-        let width = self.info.width as usize / scale;
-        let height = self.info.height as usize / scale;
-        let origin = self::rows(sample_origin).offset(component, width)?;
-        let edge_extent = if horizontal { height } else { width };
-        let along_extent = if horizontal { width } else { height };
+        if self.cell_origin % 4 != 0 {
+            return Err(Error::InvalidData("row_origin"));
+        }
+        let luma_origin = self::rows(sample_origin).offset(0, width)?;
+        let chroma_origin = self::rows(sample_origin).offset(1, width / 2)?;
+        let ctb_log2 = self.info.ctb_log2;
+        let ctu_columns = width.div_ceil(1 << ctb_log2);
+        let columns = width / 4;
+        let bit = 1u8 << u8::from(horizontal);
+        let (edge_extent, along_range) = if horizontal {
+            (height, 0..width)
+        } else {
+            (width, rows.clone())
+        };
+        let [luma, cb, cr] = planes;
         for edge in (8..edge_extent).step_by(8) {
-            if horizontal && (edge * scale <= rows.start || edge * scale > rows.end) {
+            if horizontal && (edge <= rows.start || edge > rows.end) {
                 continue;
             }
             self.check_deadline()?;
-            let along_range = if horizontal {
-                0..along_extent
-            } else {
-                rows.start / scale..rows.end / scale
-            };
-            for along in along_range.step_by(4) {
+            let crosses_ctu = edge % (1 << ctb_log2) == 0;
+            let chroma_edge = edge % 16 == 0;
+            let mut current = usize::MAX;
+            let mut ctu = None;
+            let mut across = None;
+            for along in along_range.clone().step_by(4) {
                 let [x, y] = if horizontal {
                     [along, edge]
                 } else {
                     [edge, along]
                 };
-                let [lx, ly] = [x * scale, y * scale];
-                let [px, py] = if horizontal {
-                    [lx, ly - 1]
+                let row = y
+                    .checked_sub(self.cell_origin)
+                    .filter(|_| x < width && y < height)
+                    .ok_or(Error::InvalidData("intra_cell_address"))?
+                    / 4;
+                let q = row * columns + x / 4;
+                let p = if horizontal {
+                    q.checked_sub(columns)
                 } else {
-                    [lx - 1, ly]
+                    q.checked_sub(1)
+                }
+                .ok_or(Error::InvalidData("intra_cell_address"))?;
+                let (Some(qcell), Some(pcell)) = (self.cells.get(q), self.cells.get(p)) else {
+                    return Err(Error::InvalidData("intra_cell_address"));
                 };
-                let qcell = self.cell(lx, ly)?;
-                let pcell = self.cell(px, py)?;
-                let ctu = self.filter_ctu(lx, ly)?;
-                if qcell.edges & (1 << usize::from(horizontal)) == 0
-                    || ctu.deblock_disabled
-                    || !self.across([lx, ly], [px, py])?
-                {
+                let index = (y >> ctb_log2) * ctu_columns + (x >> ctb_log2);
+                if index != current {
+                    current = index;
+                    ctu = Some(self.filter_ctu(x, y)?);
+                    across = None;
+                }
+                let ctu = ctu.ok_or(Error::Internal("filter_ctu_address"))?;
+                if qcell.edges & bit == 0 || ctu.deblock_disabled {
                     continue;
                 }
-                let strength = strength(
-                    pcell,
-                    qcell,
-                    self.references,
-                    transform_boundary(qcell, [lx, ly], self.info.ctb_log2, horizontal)?,
-                )?;
-                if component == 0 {
-                    *counts
-                        .boundary_strengths
-                        .get_mut(usize::from(strength.value()))
-                        .ok_or(Error::InvalidData("filter_boundary_strength"))? += 1;
+                if crosses_ctu {
+                    let permitted = match across {
+                        Some(permitted) => permitted,
+                        None => {
+                            let neighbour = if horizontal { [x, y - 1] } else { [x - 1, y] };
+                            *across.insert(self.across([x, y], neighbour)?)
+                        }
+                    };
+                    if !permitted {
+                        continue;
+                    }
                 }
-                if strength == BoundaryStrength::Zero
-                    || component != 0 && strength != BoundaryStrength::Two
-                {
+                let strength = strength(
+                    *pcell,
+                    *qcell,
+                    self.references,
+                    transform_boundary(*qcell, [x, y], ctb_log2, horizontal)?,
+                )?;
+                *counts
+                    .boundary_strengths
+                    .get_mut(usize::from(strength.value()))
+                    .ok_or(Error::InvalidData("filter_boundary_strength"))? += 1;
+                if strength == BoundaryStrength::Zero {
                     continue;
                 }
                 let qp = (i32::from(qcell.qp) + i32::from(pcell.qp) + 1) >> 1;
                 let protected = [pcell.protected, qcell.protected];
-                for component in component..if component == 0 { 1 } else { 3 } {
-                    let plane = planes
-                        .get_mut(component)
-                        .ok_or(Error::InvalidData("filter_component"))?;
-                    if component == 0 {
-                        let samples =
-                            gather_edge::<8>(plane, [origin, width], horizontal, [edge, along])?;
-                        let result = kernels::deblock_luma_with_strength(
+                let changed = filter_edge::<8>(
+                    luma,
+                    [luma_origin, width],
+                    horizontal,
+                    [edge, along],
+                    |samples| {
+                        Ok(kernels::deblock_luma_with_strength(
                             self.depth,
                             samples,
                             qp,
                             ctu.offsets,
                             strength,
                             protected,
-                        )?;
-                        write_edge(
-                            plane,
-                            [origin, width, component],
-                            horizontal,
-                            [edge, along],
-                            strength,
-                            result,
-                            counts,
-                        )?;
-                    } else {
-                        let samples =
-                            gather_edge::<4>(plane, [origin, width], horizontal, [edge, along])?;
-                        let offset = *ctu
-                            .chroma_offsets
-                            .get(component - 1)
-                            .ok_or(Error::InvalidData("deblock_component"))?;
-                        let result = kernels::deblock_chroma(
-                            self.depth,
-                            samples,
-                            qp + offset,
-                            ctu.offsets[1],
-                            protected,
-                        )?;
-                        write_edge(
-                            plane,
-                            [origin, width, component],
-                            horizontal,
-                            [edge, along],
-                            strength,
-                            result,
-                            counts,
-                        )?;
-                    }
+                        )?)
+                    },
+                )?;
+                count_changed(counts, 0, strength, changed)?;
+                counts.deblock_edges[0] += 1;
+                if !chroma_edge || along % 8 != 0 || strength != BoundaryStrength::Two {
+                    continue;
+                }
+                let place = [edge / 2, along / 2];
+                for (component, (plane, offset)) in [
+                    (&mut *cb, ctu.chroma_offsets[0]),
+                    (&mut *cr, ctu.chroma_offsets[1]),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let changed = filter_edge::<4>(
+                        plane,
+                        [chroma_origin, width / 2],
+                        horizontal,
+                        place,
+                        |samples| {
+                            Ok(kernels::deblock_chroma(
+                                self.depth,
+                                samples,
+                                qp + offset,
+                                ctu.offsets[1],
+                                protected,
+                            )?)
+                        },
+                    )?;
+                    count_changed(counts, component + 1, strength, changed)?;
                     *counts
                         .deblock_edges
-                        .get_mut(component)
+                        .get_mut(component + 1)
                         .ok_or(Error::InvalidData("filter_component"))? += 1;
                 }
             }
@@ -601,82 +622,62 @@ impl<'a> Filter<'a> {
     }
 }
 
-fn edge_line<const N: usize>(
-    plane: &mut [u16],
-    origin: usize,
-    address: usize,
-) -> Result<&mut [u16; N]> {
-    address
-        .checked_sub(origin)
-        .and_then(|start| plane.get_mut(start..)?.first_chunk_mut::<N>())
-        .ok_or(Error::InvalidData("deblock_sample"))
-}
-
-fn gather_edge<const N: usize>(
+fn filter_edge<const N: usize>(
     plane: &mut [u16],
     [origin, width]: [usize; 2],
     horizontal: bool,
     [edge, along]: [usize; 2],
-) -> Result<[[u16; N]; 4]> {
+    filter: impl FnOnce([[u16; N]; 4]) -> Result<[[u16; N]; 4]>,
+) -> Result<u64> {
+    let (first, lines, length) = if horizontal {
+        ((edge - N / 2) * width + along, N, 4)
+    } else {
+        (along * width + edge - N / 2, 4, N)
+    };
+    let block = first
+        .checked_sub(origin)
+        .and_then(|start| plane.get_mut(start..start + (lines - 1) * width + length))
+        .ok_or(Error::InvalidData("deblock_sample"))?;
     let mut samples = [[0; N]; 4];
-    if horizontal {
-        for index in 0..N {
-            let line = edge_line::<4>(plane, origin, (edge + index - N / 2) * width + along)?;
-            for (row, &value) in samples.iter_mut().zip(line.iter()) {
-                if let Some(sample) = row.get_mut(index) {
-                    *sample = value;
-                }
+    for (index, line) in block.chunks(width).enumerate() {
+        for (offset, &value) in line.iter().take(length).enumerate() {
+            let [row, column] = if horizontal {
+                [offset, index]
+            } else {
+                [index, offset]
+            };
+            if let Some(sample) = samples.get_mut(row).and_then(|row| row.get_mut(column)) {
+                *sample = value;
             }
         }
-    } else {
-        for (row, values) in samples.iter_mut().enumerate() {
-            *values = *edge_line::<N>(plane, origin, (along + row) * width + edge - N / 2)?;
+    }
+    let result = filter(samples)?;
+    if result == samples {
+        return Ok(0);
+    }
+    let mut changed = 0;
+    for (index, line) in block.chunks_mut(width).enumerate() {
+        for (offset, target) in line.iter_mut().take(length).enumerate() {
+            let [row, column] = if horizontal {
+                [offset, index]
+            } else {
+                [index, offset]
+            };
+            if let Some(&value) = result.get(row).and_then(|row| row.get(column)) {
+                changed += u64::from(*target != value);
+                *target = value;
+            }
         }
     }
-    Ok(samples)
+    Ok(changed)
 }
 
-fn write_edge<const N: usize>(
-    plane: &mut [u16],
-    [origin, width, component]: [usize; 3],
-    horizontal: bool,
-    [edge, along]: [usize; 2],
-    strength: BoundaryStrength,
-    result: [[u16; N]; 4],
+fn count_changed(
     counts: &mut Counts,
+    component: usize,
+    strength: BoundaryStrength,
+    changed: u64,
 ) -> Result<()> {
-    let mut changed = 0;
-    let mut store = |line: &mut [u16], values: &[u16]| {
-        changed += line
-            .iter()
-            .zip(values)
-            .map(|(target, value)| u64::from(target != value))
-            .sum::<u64>();
-        line.copy_from_slice(values);
-    };
-    if horizontal {
-        let mut columns = [[0; 4]; N];
-        for (row, values) in result.iter().enumerate() {
-            for (column, &value) in columns.iter_mut().zip(values) {
-                if let Some(sample) = column.get_mut(row) {
-                    *sample = value;
-                }
-            }
-        }
-        for (index, values) in columns.iter().enumerate() {
-            store(
-                edge_line::<4>(plane, origin, (edge + index - N / 2) * width + along)?,
-                values,
-            );
-        }
-    } else {
-        for (row, values) in result.iter().enumerate() {
-            store(
-                edge_line::<N>(plane, origin, (along + row) * width + edge - N / 2)?,
-                values,
-            );
-        }
-    }
     *counts
         .deblock_changed_samples
         .get_mut(component)
@@ -841,9 +842,7 @@ impl Frame {
         }
         if bands == 1 {
             for horizontal in [false, true] {
-                for component in 0..2 {
-                    self.deblock_rows(component, horizontal, 0..height, rows(0))?;
-                }
+                self.deblock_rows(horizontal, 0..height, rows(0))?;
             }
         } else {
             let width = self.info.width as usize;
@@ -852,17 +851,13 @@ impl Frame {
                 let (counts, result) = {
                     let (filter, planes) = self.filter_parts(0);
                     in_bands(split_bands(planes, width, spans)?, |mut band, counts| {
-                        for component in 0..2 {
-                            filter.deblock(
-                                &mut band.planes,
-                                band.origin,
-                                component,
-                                horizontal,
-                                band.edges.clone(),
-                                counts,
-                            )?;
-                        }
-                        Ok(())
+                        filter.deblock(
+                            &mut band.planes,
+                            band.origin,
+                            horizontal,
+                            band.edges.clone(),
+                            counts,
+                        )
                     })
                 };
                 self.add_counts(counts);
@@ -963,7 +958,6 @@ impl Frame {
 
     pub(super) fn deblock_rows(
         &mut self,
-        component: usize,
         horizontal: bool,
         rows: Range<usize>,
         storage: SampleRows<'_>,
@@ -972,14 +966,7 @@ impl Frame {
         let result = {
             let (filter, planes) = self.filter_parts(storage.origin);
             let mut planes = planes.each_mut().map(Vec::as_mut_slice);
-            filter.deblock(
-                &mut planes,
-                storage.origin,
-                component,
-                horizontal,
-                rows,
-                &mut counts,
-            )
+            filter.deblock(&mut planes, storage.origin, horizontal, rows, &mut counts)
         };
         self.add_counts(counts);
         result
@@ -1190,7 +1177,6 @@ mod tests {
                                 let mut strong = prepare()?;
                                 let before = strong.planes[0][4 * 40 + 21];
                                 strong.deblock_rows(
-                                    0,
                                     false,
                                     0..8,
                                     super::super::rows::SampleRows::full(),
