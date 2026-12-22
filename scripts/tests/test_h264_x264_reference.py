@@ -4,6 +4,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -46,12 +47,12 @@ def synthetic(native_rate=1.1, native_time=2.0):
                        dict(input=label, q=q, arm='x264-matched', instructions=100),
                        dict(input=label, q=q, arm='x264-medium', instructions=150)]
     return dict(candidate=SHA, baseline=None, host=dict(cpu='test', logical_cpus=4), quality=quality, timing=timing,
-                instructions=counts, complete=True)
+                instructions=counts, gop='default', complete=True)
 
 
 class X264Commands(unittest.TestCase):
     def test_matched_anchor_pins_the_native_coding_constraints(self):
-        options = reference.x264_options('matched', 28, '1')
+        options = reference.x264_options('matched', 28, '1', '32')
         for flag in [['--tune', 'psnr'], ['--profile', 'main'], ['--qp', '28'], ['--keyint', '32'], ['--bframes', '0'],
                      ['--ref', '1'], ['--weightp', '0'], ['--ipratio', '1'], ['--pbratio', '1'], ['--threads', '1']]:
             index = options.index(flag[0])
@@ -59,34 +60,70 @@ class X264Commands(unittest.TestCase):
         self.assertIn('--no-scenecut', options)
 
     def test_medium_anchors_keep_the_preset_defaults(self):
-        self.assertEqual(reference.x264_options('medium', 22, 'default'), ['--preset', 'medium', '--crf', '22'])
-        self.assertEqual(reference.x264_options('medium-psnr', 22, 'default'),
+        self.assertEqual(reference.x264_options('medium', 22, 'default', 'default'), ['--preset', 'medium', '--crf', '22'])
+        self.assertEqual(reference.x264_options('medium-psnr', 22, 'default', 'default'),
                          ['--preset', 'medium', '--tune', 'psnr', '--crf', '22'])
         with self.assertRaises(ValueError):
-            reference.x264_options('fast', 22, '1')
+            reference.x264_options('fast', 22, '1', 'default')
+
+    def test_each_gop_basis_gives_both_encoders_the_same_idr_interval(self):
+        bins, path = pathlib.Path('/bin'), pathlib.Path('/w/x')
+        for gop, native, medium in [('default', '250', None), ('32', '32', '32')]:
+            with self.subTest(gop=gop):
+                self.assertEqual(reference.command(bins, 'native-candidate', 'A', 22, '1', path, path, path, gop)[-2],
+                                 native)
+                matched = reference.x264_options('matched', 22, '1', gop)
+                for flag in ('--keyint', '--min-keyint'):
+                    self.assertEqual(matched[matched.index(flag) + 1], native)
+                for anchor in ('medium', 'medium-psnr'):
+                    options = reference.x264_options(anchor, 22, '1', gop)
+                    self.assertNotIn('--min-keyint', options)
+                    self.assertNotIn('--no-scenecut', options)
+                    if medium is None:
+                        self.assertNotIn('--keyint', options)
+                    else:
+                        self.assertEqual(options[options.index('--keyint') + 1], medium)
+
+    def test_the_default_basis_is_the_cli_default_idr_interval(self):
+        source = (SCRIPTS.parent / 'crates/coreav-transcode/src/native_h264.rs').read_text(encoding='utf-8')
+        cli = re.search(r'DEFAULT_IDR_INTERVAL: NonZeroU32 = match NonZeroU32::new\((\d+)\)', source)
+        self.assertEqual(int(cli.group(1)), reference.GOPS['default'][0])
 
     def test_one_thread_calls_are_pinned_and_default_calls_choose_their_own_count(self):
         bins, path = pathlib.Path('/bin'), pathlib.Path('/w/x')
-        one = reference.command(bins, 'native-candidate', 'A', 22, '1', path, path, path)
+        one = reference.command(bins, 'native-candidate', 'A', 22, '1', path, path, path, 'default')
         self.assertEqual(one[:3], ['taskset', '-c', '0'])
         self.assertEqual(one[-1], '1')
-        default = reference.command(bins, 'native-candidate', 'A', 22, 'default', path, path, path)
+        default = reference.command(bins, 'native-candidate', 'A', 22, 'default', path, path, path, 'default')
         self.assertEqual(default[0], '/bin/native-candidate')
         self.assertEqual(default[-1], '0')
-        x264 = reference.command(bins, 'x264-medium', 'B', 22, 'default', path, path, path)
+        x264 = reference.command(bins, 'x264-medium', 'B', 22, 'default', path, path, path, 'default')
         self.assertNotIn('--threads', x264)
         self.assertIn('368x800', x264)
 
     def test_the_avx2_arm_runs_the_same_anchor_with_its_instruction_set_capped(self):
         bins, path = pathlib.Path('/bin'), pathlib.Path('/w/x')
-        capped = reference.command(bins, 'x264-matched-avx2', 'A', 28, '1', path, path, path)
-        plain = reference.command(bins, 'x264-matched', 'A', 28, '1', path, path, path)
+        capped = reference.command(bins, 'x264-matched-avx2', 'A', 28, '1', path, path, path, 'default')
+        plain = reference.command(bins, 'x264-matched', 'A', 28, '1', path, path, path, 'default')
         at = capped.index('--asm')
         self.assertEqual(capped[at + 1], reference.AVX2_ONLY)
         self.assertEqual(capped[:at] + capped[at + 2:], plain)
 
 
 class Summary(unittest.TestCase):
+    def test_x264_scene_cut_i_pictures_are_reported_per_input(self):
+        results = synthetic()
+        for c in results['quality']:
+            if c['arm'] == 'x264-medium-psnr':
+                extra = c['input'] == 'D' and c['q'] == 22
+                c['x264_info'] = [f'frame I:{2 if extra else 1}     Avg QP:20.00  size: 1000', 'frame P:59']
+        summary = reference.summarize(results)
+        self.assertEqual(summary['x264_i_pictures'], {'x264-medium-psnr': {
+            label: [1, 2] if label == 'D' else [1] for label in reference.INPUTS}})
+        self.assertIn('| x264-medium-psnr | 1 | 1 | 1 | 1/2 | 1 |', reference.markdown(summary))
+        self.assertIn('IDR interval: native 250, x264 medium anchors default (250), matched 250.',
+                      reference.markdown(summary))
+
     def test_bd_rate_is_positive_when_the_native_encoder_needs_more_bits(self):
         summary = reference.summarize(synthetic(native_rate=1.1))
         for key in ['x264-matched@1', 'x264-medium-psnr@default']:
@@ -148,7 +185,7 @@ class MeasurementBoundaries(unittest.TestCase):
         self.work = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.bins = self.work / 'bin'
         self.args = argparse.Namespace(bin=self.bins, work=self.work, out=self.work / 'out', candidate=SHA,
-                                       baseline=None, seed=0, profile=False)
+                                       baseline=None, seed=0, profile=False, gop='default')
         self.source = self.work / 'A.yuv'
         self.source.write_bytes((bytes([16]) * 256 + bytes([128]) * 128) * reference.FRAMES)
         self.enterContext(mock.patch.multiple(reference, INPUTS={'A': ('', '', 16, 16, '')}, QUALITY_QPS=(22,),
@@ -201,7 +238,7 @@ class MeasurementBoundaries(unittest.TestCase):
         shutil.copyfile(self.source, self.work / 'scratch' / 't.h264')
         self.missing = {('1', 'stream')}
         with mock.patch.object(reference, 'run', side_effect=self.encode), self.assertRaisesRegex(RuntimeError, 'wrote no'):
-            self.real_timing(self.bins, self.work, ['native-candidate'], cells, 0)
+            self.real_timing(self.bins, self.work, ['native-candidate'], cells, 0, 'default')
 
     def test_profile_keeps_a_count_only_for_a_fresh_stream_its_arm_writes_outside_valgrind(self):
         (self.work / 'scratch').mkdir()
@@ -229,12 +266,12 @@ class MeasurementBoundaries(unittest.TestCase):
                 shutil.copyfile(self.source, stale)
                 with mock.patch.object(reference, 'run', side_effect=writes(content)), \
                         self.assertRaisesRegex(RuntimeError, error), contextlib.redirect_stdout(io.StringIO()):
-                    reference.profile(self.bins, self.work, [], self.args.out, cells, calls)
+                    reference.profile(self.bins, self.work, [], self.args.out, cells, calls, 'default')
         profiled.clear()
         with mock.patch.object(reference, 'run', side_effect=writes(self.source.read_bytes())), \
                 mock.patch.object(reference.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, stdout='')), \
                 contextlib.redirect_stdout(io.StringIO()):
-            rows = reference.profile(self.bins, self.work, ['native-candidate'], self.args.out, cells, calls)
+            rows = reference.profile(self.bins, self.work, ['native-candidate'], self.args.out, cells, calls, 'default')
         self.assertEqual([(r['arm'], r['instructions']) for r in rows],
                          [('native-candidate', 100), ('x264-matched', 100), ('x264-medium', 100)])
         self.assertEqual([argv[argv.index('--asm') + 1] for argv in profiled[1:]], [reference.AVX2_ONLY] * 2)

@@ -299,7 +299,7 @@ def x264_results():
                     for label in 'ABCDE' for q in (22, 28)
                     for arm, count in (('native-candidate', 300), ('x264-medium', 100))]
     return {'candidate': 'a' * 40, 'baseline': None, 'host': {'cpu': 'Test CPU', 'logical_cpus': 4},
-            'quality': [], 'timing': timing, 'instructions': instructions, 'complete': True}
+            'quality': [], 'timing': timing, 'instructions': instructions, 'gop': 'default', 'complete': True}
 
 
 def timing_doc():

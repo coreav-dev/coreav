@@ -1,6 +1,7 @@
 //! Explicit native encoding preference with unchanged external fallback arguments.
 
 use coreav_transcode::native_h264::{NativeH264, RateMode};
+use std::num::NonZeroU32;
 use std::time::Instant;
 
 use super::args::{Codec, Command, Muxer, Spec};
@@ -18,7 +19,7 @@ pub struct EncodeAttempt {
 }
 
 fn candidate(args: &[String]) -> Option<(Command, NativeH264)> {
-    let (command, qp) = super::args::native_h264(args).ok()?;
+    let (command, options) = super::args::native_h264(args).ok()?;
     let encoding = &command.encoding;
     if !command.more_inputs.is_empty()
         || !matches!(command.muxer, Muxer::Mp4 | Muxer::Matroska)
@@ -37,13 +38,28 @@ fn candidate(args: &[String]) -> Option<(Command, NativeH264)> {
         return None;
     }
     let quality = |text: &str| text.parse::<u8>().ok().filter(|q| (10..=51).contains(q));
-    let rate = match (encoding.crf.as_deref(), qp.as_deref()) {
+    let rate = match (encoding.crf.as_deref(), options.qp.as_deref()) {
         (None, None) => RateMode::Crf(23),
         (Some(text), None) => RateMode::Crf(quality(text)?),
         (None, Some(text)) => RateMode::FixedQp(quality(text)?),
         (Some(_), Some(_)) => return None,
     };
-    Some((command, NativeH264 { rate }))
+    let idr_interval = match options.gop.as_deref() {
+        None => NativeH264::DEFAULT_IDR_INTERVAL,
+        Some(text) => gop(text)?,
+    };
+    Some((command, NativeH264 { rate, idr_interval }))
+}
+
+/// A decimal `-g` from one through `i32::MAX`, FFmpeg's largest; other
+/// spellings and values keep the existing encoder.
+fn gop(text: &str) -> Option<NonZeroU32> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<NonZeroU32>()
+        .ok()
+        .filter(|n| i32::try_from(n.get()).is_ok())
 }
 
 pub(super) fn source(report: &Report, index: usize) -> bool {
@@ -209,6 +225,28 @@ mod tests {
     }
 
     #[test]
+    fn gop_sets_the_idr_interval_and_its_absence_keeps_libx264s_default() {
+        let interval = |extra: &str| candidate(&args(extra)).map(|(_, n)| n.idr_interval.get());
+        assert_eq!(interval(""), Some(250));
+        assert_eq!(NativeH264::DEFAULT_IDR_INTERVAL.get(), 250);
+        for g in [1, 2, 3, 12, 250, 251, 100_000, i32::MAX as u32] {
+            assert_eq!(interval(&format!("-g {g}")), Some(g), "{g}");
+            assert_eq!(interval(&format!("-crf 20 -g {g}")), Some(g), "{g}");
+        }
+        assert_eq!(interval("-g 12 -g 30"), Some(30));
+        assert_eq!(interval("-g 012"), Some(12));
+        for line in [
+            "-g 12 -i in.mp4 -an -c:v libx264 out.mp4",
+            "-i in.mp4 -an -c:v libx264 out.mp4 -g 12",
+            "-i in.mp4 -an -c:v libx264 -g 12 a.mp4 b.mp4",
+        ] {
+            let args: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+            assert!(candidate(&args).is_none(), "{line}");
+        }
+        assert!(super::super::args::parse(&args("-g 12")).is_err());
+    }
+
+    #[test]
     fn matroska_selection_keeps_arguments_and_excludes_webm() {
         for suffix in ["out.mp4", "out.mkv", "-f matroska out.bin"] {
             let args: Vec<String> = format!("-i in.mp4 -an -c:v libx264 -crf 23 {suffix}")
@@ -238,7 +276,14 @@ mod tests {
             "-x264-params cabac=1",
             "-x264opts bframes=1",
             "-tune film",
-            "-g 12",
+            "-g 0",
+            "-g -1",
+            "-g 12.5",
+            "-g 1e2",
+            "-g +12",
+            "-g 2147483648",
+            "-g:v 12",
+            "-g 12 -keyint_min 12",
             "-level 4.1",
             "-r 25",
             "-preset medium",
