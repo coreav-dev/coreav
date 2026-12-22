@@ -121,6 +121,20 @@ class Timing(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())
 
+    def test_a_probe_or_derivation_that_hangs_or_prints_nonsense_skips_the_file(self):
+        bad = executable(self.dir, 'ffprobe', 'echo not json\n')
+        self.assertIsNone(cs.probe(bad, self.dir / 'x'))
+        original = cs.subprocess.run
+
+        def hang(*args, **kwargs):
+            raise cs.subprocess.TimeoutExpired(args[0], kwargs.get('timeout'))
+        cs.subprocess.run = hang
+        try:
+            self.assertIsNone(cs.probe(bad, self.dir / 'x'))
+            self.assertFalse(cs.unless_timeout(lambda: cs.derive_wav(bad, self.dir / 'x', self.dir / 'y.wav', {})))
+        finally:
+            cs.subprocess.run = original
+
     def test_a_refusal_is_recorded_not_timed(self):
         core = executable(self.dir, 'core', 'exit 4\n')
         ref = executable(self.dir, 'ref', 'exit 0\n')

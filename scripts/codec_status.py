@@ -161,11 +161,14 @@ def select(args):
 
 
 def probe(ffprobe, path):
-    done = subprocess.run([str(ffprobe), '-v', 'error', '-show_streams', '-show_format', '-of', 'json', str(path)],
-                          capture_output=True, text=True, timeout=120, check=False)
-    if done.returncode != 0:
+    try:
+        done = subprocess.run([str(ffprobe), '-v', 'error', '-show_streams', '-show_format', '-of', 'json', str(path)],
+                              capture_output=True, text=True, timeout=120, check=False)
+        data = json.loads(done.stdout) if done.returncode == 0 else None
+    except (subprocess.TimeoutExpired, ValueError):
         return None
-    data = json.loads(done.stdout)
+    if not isinstance(data, dict):
+        return None
     streams = data.get('streams', [])
     video = next((s for s in streams if s.get('codec_type') == 'video'
                   and not s.get('disposition', {}).get('attached_pic')), None)
@@ -291,6 +294,13 @@ def derive_flac(ffmpeg, path, dest, env):
     return done.returncode == 0 and dest.exists()
 
 
+def unless_timeout(run):
+    try:
+        return run()
+    except subprocess.TimeoutExpired:
+        return False
+
+
 def add_derived_flac(files, facts, ffmpeg, ffprobe, work, env):
     """FLAC inputs encoded by the pinned FFmpeg from the first DERIVED_SECONDS
     of AAC-LC tracks, when the corpus has fewer than INPUTS eligible FLAC
@@ -300,19 +310,19 @@ def add_derived_flac(files, facts, ffmpeg, ffprobe, work, env):
     aac_row = next(r for r in ROWS if r.id == 'aac-decode-native')
     have = sum(e['family'] == 'flac' and facts.get(e['sha256']) and eligible(flac_row, facts[e['sha256']])
                for e in files)
-    derived = []
+    made = []
     for e in files:
-        if have + len(derived) >= INPUTS:
+        if have + len(made) >= INPUTS:
             break
         if e['family'] != 'h264' or not facts.get(e['sha256']) or not eligible(aac_row, facts[e['sha256']]):
             continue
-        dest = work / f'derived-{len(derived) + 1}.mkv'
-        if not derive_flac(ffmpeg, Path(e['path']), dest, env):
+        dest = work / f'derived-{len(made) + 1}.mkv'
+        if not unless_timeout(lambda: derive_flac(ffmpeg, Path(e['path']), dest, env)):
             continue
         identity = hashlib.sha256(b'derived:' + e['sha256'].encode()).hexdigest()
         facts[identity] = probe(ffprobe, dest)
-        derived.append({'family': 'flac', 'sha256': identity, 'path': str(dest), 'derived': True})
-    return files + derived
+        made.append({'family': 'flac', 'sha256': identity, 'path': str(dest), 'derived': True})
+    return files + made
 
 
 def derive_wav(ffmpeg, path, dest, env):
@@ -374,11 +384,11 @@ def measure(args):
                 break
             path = Path(e['path'])
             if row.kind == 'pcm':
-                derived = work / f'pcm-{len(measured)}.wav'
-                if not derive_wav(ffmpeg, path, derived, env):
+                wav = work / f'pcm-{len(measured)}.wav'
+                if not unless_timeout(lambda: derive_wav(ffmpeg, path, wav, env)):
                     skipped['derivation failed'] = skipped.get('derivation failed', 0) + 1
                     continue
-                path = derived
+                path = wav
             f = facts[e['sha256']]
             label = f'{row.source}-{len(measured) + 1}'
             entry = {'label': label, 'arms': {}}
