@@ -5,6 +5,7 @@
 
 use crate::cdf::{Cdfs, DEFAULT_INTRA_FRAME_Y_MODE_CDF};
 use crate::error::{Error, LimitKind, Result};
+use crate::filter::restoration_units;
 use crate::frame::{FrameHeader, RestorationType, TxMode};
 use crate::mv::{Mv, NONE};
 use crate::palette::{ColorMap, MAP_SIZE, Palette};
@@ -128,7 +129,8 @@ impl ModeInfo {
 
 /// The per-frame arrays that tiles write and read and the in-loop filters
 /// read: the mode info of each 4x4 block, `cdef_idx` of each 64x64 block,
-/// `DeltaLFs` and `LoopfilterTxSizes`.
+/// `DeltaLFs`, `LoopfilterTxSizes` and each loop restoration unit's
+/// parameters.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FrameBlocks {
     mi_rows: usize,
@@ -143,6 +145,11 @@ pub(crate) struct FrameBlocks {
     /// `LoopfilterTxSizes` per plane, each indexed by the plane's 4x4 rows
     /// and columns with a row length of `mi_cols`.
     lf_tx_size: [Vec<u8>; 3],
+    /// The loop restoration units of each plane, row by row, with
+    /// `unitCols` per row; empty until a tile of a frame that restores the
+    /// plane is decoded.
+    lr_units: [Vec<LrUnit>; 3],
+    lr_cols: [usize; 3],
 }
 
 impl FrameBlocks {
@@ -163,6 +170,8 @@ impl FrameBlocks {
                 filled(mi_rows.checked_mul(mi_cols), 0)?,
                 filled(mi_rows.checked_mul(mi_cols), 0)?,
             ],
+            lr_units: Default::default(),
+            lr_cols: [0; 3],
         })
     }
 
@@ -308,6 +317,58 @@ impl FrameBlocks {
         }
     }
 
+    /// Allocates the loop restoration units of every plane `hdr` restores,
+    /// whose chroma subsampling is `sub`, unless they are; `Error::Limit(LimitKind::Memory)` when they cannot
+    /// be.
+    fn alloc_lr_units(
+        &mut self,
+        hdr: &FrameHeader,
+        sub: (usize, usize),
+        num_planes: usize,
+    ) -> Result<()> {
+        for plane in 0..num_planes {
+            if at(&hdr.loop_restoration.types, plane) == RestorationType::None {
+                continue;
+            }
+            let plane_sub = if plane == 0 { (0, 0) } else { sub };
+            let (rows, cols) = restoration_units(hdr, plane, plane_sub);
+            let Some(units) = self.lr_units.get_mut(plane) else {
+                continue;
+            };
+            if units.is_empty() {
+                *units = filled(rows.checked_mul(cols), LrUnit::default())?;
+                if let Some(c) = self.lr_cols.get_mut(plane) {
+                    *c = cols;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `LrType`, `LrWiener`, `LrSgrSet` and `LrSgrXqd` of a unit;
+    /// `RESTORE_NONE` for a unit not read.
+    pub(crate) fn lr_unit(&self, plane: usize, row: usize, col: usize) -> LrUnit {
+        let cols = at(&self.lr_cols, plane);
+        if col >= cols {
+            return LrUnit::default();
+        }
+        self.lr_units
+            .get(plane)
+            .map_or(LrUnit::default(), |u| at(u, row * cols + col))
+    }
+
+    fn set_lr_unit(&mut self, plane: usize, row: usize, col: usize, unit: LrUnit) {
+        let cols = at(&self.lr_cols, plane);
+        if col < cols
+            && let Some(u) = self
+                .lr_units
+                .get_mut(plane)
+                .and_then(|u| u.get_mut(row * cols + col))
+        {
+            *u = unit;
+        }
+    }
+
     fn cdef_slot(&mut self, row: usize, col: usize) -> Option<&mut i8> {
         if row >= self.mi_rows || col >= self.mi_cols {
             return None;
@@ -315,6 +376,17 @@ impl FrameBlocks {
         self.cdef_idx
             .get_mut((row / 16) * self.cdef_cols + col / 16)
     }
+}
+
+/// The parameters of one loop restoration unit (5.11.58): `LrType`, with
+/// `LrWiener` for `RESTORE_WIENER`, and `LrSgrSet` and `LrSgrXqd` for
+/// `RESTORE_SGRPROJ`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LrUnit {
+    pub(crate) lr_type: u8,
+    pub(crate) wiener: [[i8; 3]; 2],
+    pub(crate) sgr_set: u8,
+    pub(crate) sgr_xqd: [i8; 2],
 }
 
 /// The variables the syntax of one block sets and its later syntax reads.
@@ -430,6 +502,12 @@ pub(crate) fn decode_tile<S: Symbols>(
     );
     let mi_rows = hdr.size.mi_rows as usize;
     let mi_cols = hdr.size.mi_cols as usize;
+    let c = &seq.color;
+    blocks.alloc_lr_units(
+        hdr,
+        (usize::from(c.subsampling_x), usize::from(c.subsampling_y)),
+        c.num_planes(),
+    )?;
     let edge = |starts: &[u32], i: usize| at(starts, i) as usize;
     let planes = || std::array::from_fn(|_| vec![0u8; mi_cols + 32]);
     let rows = || std::array::from_fn(|_| vec![0u8; mi_rows + 32]);
@@ -1299,10 +1377,7 @@ impl<S: Symbols> Tile<'_, S> {
                 (self.sub_x, self.sub_y)
             };
             let unit_size = usize::from(at(&lr.sizes, plane)).max(1);
-            let round2 = |x: u32, n: usize| ((x as usize) + ((1 << n) >> 1)) >> n;
-            let count = |frame_size: usize| ((frame_size + (unit_size >> 1)) / unit_size).max(1);
-            let unit_rows = count(round2(size.frame_height, sy));
-            let unit_cols = count(round2(size.upscaled_width, sx));
+            let (unit_rows, unit_cols) = restoration_units(self.hdr, plane, (sx, sy));
             let unit_row_start = (r * (MI_SIZE >> sy)).div_ceil(unit_size);
             let unit_row_end = unit_rows.min(((r + h) * (MI_SIZE >> sy)).div_ceil(unit_size));
             let (numerator, denominator) = if size.use_superres {
@@ -1315,17 +1390,19 @@ impl<S: Symbols> Tile<'_, S> {
             };
             let unit_col_start = (c * numerator).div_ceil(denominator);
             let unit_col_end = unit_cols.min(((c + w) * numerator).div_ceil(denominator));
-            for _unit_row in unit_row_start..unit_row_end {
-                for _unit_col in unit_col_start..unit_col_end {
-                    self.read_lr_unit(plane, kind);
+            for unit_row in unit_row_start..unit_row_end {
+                for unit_col in unit_col_start..unit_col_end {
+                    let unit = self.read_lr_unit(plane, kind);
+                    self.blocks.set_lr_unit(plane, unit_row, unit_col, unit);
                 }
             }
         }
     }
 
     /// `read_lr_unit( plane, unitRow, unitCol )` (5.11.58), for a plane whose
-    /// `FrameRestorationType` is `kind`.
-    fn read_lr_unit(&mut self, plane: usize, kind: RestorationType) {
+    /// `FrameRestorationType` is `kind`: the unit's parameters.
+    fn read_lr_unit(&mut self, plane: usize, kind: RestorationType) -> LrUnit {
+        let mut unit = LrUnit::default();
         let sd = &mut self.sd;
         let restoration_type = match kind {
             RestorationType::Wiener => {
@@ -1344,24 +1421,28 @@ impl<S: Symbols> Tile<'_, S> {
             }
             _ => sd.read_symbol(&mut self.cdf.restoration_type),
         };
+        unit.lr_type = restoration_type as u8;
         if restoration_type == RESTORE_WIENER {
             let Some(refs) = self.ref_lr_wiener.get_mut(plane) else {
-                return;
+                return unit;
             };
-            for pass in refs.iter_mut() {
+            for (pass, coeffs) in refs.iter_mut().zip(unit.wiener.iter_mut()) {
                 let first_coeff = usize::from(plane > 0);
-                for (j, reference) in pass.iter_mut().enumerate().skip(first_coeff) {
+                let read = pass.iter_mut().zip(coeffs.iter_mut());
+                for (j, (reference, coeff)) in read.enumerate().skip(first_coeff) {
                     let min = at(&WIENER_TAPS_MIN, j);
                     let max = at(&WIENER_TAPS_MAX, j);
                     let k = at(&WIENER_TAPS_K, j);
                     *reference =
                         decode_signed_subexp_with_ref_bool(sd, min, max + 1, k, *reference);
+                    *coeff = *reference as i8;
                 }
             }
         } else if restoration_type == RESTORE_SGRPROJ {
             let lr_sgr_set = sd.read_literal(SGRPROJ_PARAMS_BITS as u32) as usize;
+            unit.sgr_set = lr_sgr_set as u8;
             let Some(refs) = self.ref_sgr_xqd.get_mut(plane) else {
-                return;
+                return unit;
             };
             for i in 0..2 {
                 let radius = at2(&SGR_PARAMS, lr_sgr_set, i * 2);
@@ -1383,8 +1464,12 @@ impl<S: Symbols> Tile<'_, S> {
                 if let Some(reference) = refs.get_mut(i) {
                     *reference = v;
                 }
+                if let Some(xqd) = unit.sgr_xqd.get_mut(i) {
+                    *xqd = v as i8;
+                }
             }
         }
+        unit
     }
 
     /// `get_qindex( 0, segmentId )` (7.12.2) for the block's segment.

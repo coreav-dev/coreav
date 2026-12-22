@@ -1,7 +1,7 @@
 //! Pixel kernels of CoreAV's AV1 decoder: the inverse transforms with the
 //! add of their output to the prediction, the intra predictors, chroma
-//! from luma and palettes included, block inter prediction, and the
-//! in-loop filters: deblocking and CDEF.
+//! from luma and palettes included, block inter prediction, the in-loop
+//! filters (deblocking, CDEF and loop restoration) and superres upscaling.
 //!
 //! The kernels are pure arithmetic over samples. They hold no decoder state
 //! and read no bitstream. Each works in a plane view ([`PlaneMut`]) at a
@@ -11,7 +11,7 @@
 //! [`TxSize`], [`TxType`], [`IntraMode`]), and the coefficients are clamped
 //! to the range the dequantization process produces, so no input makes the
 //! arithmetic overflow. The kernels are written from sections 7.11.2 to
-//! 7.11.5, 7.13, 7.14.6 and 7.15 of the AV1 Bitstream & Decoding Process Specification
+//! 7.11.5, 7.13 and 7.14.6 to 7.17 of the AV1 Bitstream & Decoding Process Specification
 //! (version 1.0.0 with Errata 1).
 //!
 //! ```
@@ -34,6 +34,8 @@ mod deblock;
 mod inter;
 mod intra;
 mod palette;
+mod restoration;
+mod superres;
 mod tables;
 mod transform;
 
@@ -42,6 +44,8 @@ pub use deblock::{FilterSize, Pass, Strength, loop_filter_edge};
 pub use inter::{InterBlock, InterpFilter, block_inter_prediction, write_prediction};
 pub use intra::{Cfl, Intra, IntraMode, predict_cfl, predict_intra};
 pub use palette::predict_palette;
+pub use restoration::{Block as RestorationBlock, Source, self_guided_filter, wiener_filter};
+pub use superres::{Upscale, superres_upscale};
 #[cfg(feature = "conformance")]
 pub use transform::conformance_broken;
 pub use transform::{TxSize, TxType, inverse_transform_add};

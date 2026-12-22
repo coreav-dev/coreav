@@ -38,7 +38,7 @@ pub(crate) struct Planes<P> {
 }
 
 impl<P: Pixel> Planes<P> {
-    fn new(sizes: [(usize, usize); 3]) -> Result<Self> {
+    pub(crate) fn new(sizes: [(usize, usize); 3]) -> Result<Self> {
         let mut data: [Vec<P>; 3] = Default::default();
         for (plane, &(w, h)) in data.iter_mut().zip(&sizes) {
             let len = w.checked_mul(h).ok_or(Error::Limit(LimitKind::Memory))?;
@@ -70,6 +70,11 @@ impl<P: Pixel> Planes<P> {
             width,
             height,
         )
+    }
+
+    /// Each plane's row length and row count.
+    pub(crate) fn sizes(&self) -> [(usize, usize); 3] {
+        std::array::from_fn(|i| (at(&self.stride, i), at(&self.rows, i)))
     }
 
     /// A copy, or `Error::Limit(LimitKind::Memory)` when it cannot be

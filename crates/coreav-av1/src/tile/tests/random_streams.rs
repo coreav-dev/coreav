@@ -1,9 +1,9 @@
 //! Random intra frames over every bit depth, subsampling, quantizer delta,
-//! quantizer matrix, segment quantizer, loop filter level, loop filter
-//! and CDEF setting and tool the sequence header enables, with and without
-//! screen content tools and intra block copy, written as whole streams
-//! whose every tile is encoded from random symbols the tile decoder asks
-//! for. Each stream that meets the
+//! quantizer matrix, segment quantizer, loop filter level, loop filter,
+//! CDEF, superres and loop restoration setting and tool the sequence header
+//! enables, with and without screen content tools and intra block copy,
+//! written as whole streams whose every tile is encoded from random symbols
+//! the tile decoder asks for. Each stream that meets the
 //! range requirements of section 7.13.2 must read back through the parser
 //! to the samples its encoding reconstructed, and damaged tiles must fail
 //! with a symbol error, never a reconstruction one. With
@@ -15,7 +15,7 @@ use crate::Limits;
 use crate::bits::BitReader;
 use crate::cdf::DEFAULT_INTRABC_CDF;
 use crate::error::Error;
-use crate::filter::loop_filter_and_cdef;
+use crate::filter::postfilter;
 use crate::frame::FrameHeader;
 use crate::parser::{FrameSamples, Obu, Parser};
 use crate::picture::Picture;
@@ -68,6 +68,14 @@ struct Cfg {
     /// `cdef_y_pri_strength`, `cdef_y_sec_strength`,
     /// `cdef_uv_pri_strength` and `cdef_uv_sec_strength` as read.
     cdef_strengths: [[u32; 4]; 8],
+    /// `coded_denom` when the frame is upscaled.
+    superres: Option<u32>,
+    enable_restoration: bool,
+    /// `lr_type` per plane, `lr_unit_shift` with `lr_unit_extra_shift`,
+    /// and `lr_uv_shift`.
+    lr_type: [u32; 3],
+    lr_unit_shift: (u32, u32),
+    lr_uv_shift: u32,
 }
 
 fn rand_cfg(rng: &mut Rng) -> Cfg {
@@ -189,6 +197,11 @@ fn rand_cfg(rng: &mut Rng) -> Cfg {
         enable_cdef: !rng.chance(5),
         cdef_damping_minus_3: rng.below(4) as u32,
         cdef_bits: rng.below(4) as u32,
+        superres: rng.chance(3).then(|| rng.below(8) as u32),
+        enable_restoration: !rng.chance(4),
+        lr_type: std::array::from_fn(|_| rng.below(4) as u32),
+        lr_unit_shift: (rng.below(2) as u32, rng.below(2) as u32),
+        lr_uv_shift: rng.below(2) as u32,
         cdef_strengths: std::array::from_fn(|_| {
             [
                 rng.below(16) as u32,
@@ -201,6 +214,7 @@ fn rand_cfg(rng: &mut Rng) -> Cfg {
         intrabc: !rng.chance(3),
     };
     if c.screen_content && c.intrabc {
+        c.superres = None;
         c.w = c.w.max(321 + rng.below(400) as u32);
         c.h = c.h.max(65 + rng.below(200) as u32);
         if !rng.chance(4) {
@@ -223,9 +237,9 @@ fn seq_fields(c: &Cfg) -> Vec<(u32, u32)> {
         (u32::from(c.sb128), 1),
         (u32::from(c.filter_intra), 1),
         (u32::from(c.edge), 1),
-        (0, 1),
+        (u32::from(c.superres.is_some()), 1),
         (u32::from(c.enable_cdef), 1),
-        (0, 1),
+        (u32::from(c.enable_restoration), 1),
         (u32::from(c.high), 1),
     ];
     if c.profile == 2 && c.high {
@@ -277,15 +291,21 @@ fn frame_fields(
     if c.screen_content {
         f.push((0, 1));
     }
+    let mut width = c.w;
+    if let Some(coded_denom) = c.superres {
+        f.extend([(1, 1), (coded_denom, 3)]);
+        let denom = coded_denom + 9;
+        width = (c.w * 8 + denom / 2) / denom;
+    }
     f.push((0, 1));
-    if c.screen_content {
+    if c.screen_content && width == c.w {
         f.push((u32::from(intrabc), 1));
     }
     f.push((1, 1));
     let tile_log2 = |blk: u32, target: u32| (0..).find(|&k| (blk << k) >= target).unwrap_or(0);
     let mi = |v: u32| 2 * ((v + 7) >> 3);
     let sh = if c.sb128 { 5 } else { 4 };
-    let sb_cols = (mi(c.w) + (1 << sh) - 1) >> sh;
+    let sb_cols = (mi(width) + (1 << sh) - 1) >> sh;
     let sb_rows = (mi(c.h) + (1 << sh) - 1) >> sh;
     let max_cols = tile_log2(1, sb_cols.min(64));
     let max_rows = tile_log2(1, sb_rows.min(64));
@@ -378,35 +398,53 @@ fn frame_fields(
     let lossless = parse_frame(seq, &f)
         .map(|h| h.coded_lossless)
         .unwrap_or(true);
-    if !lossless {
-        if !intrabc {
-            let [l0, l1, l2, l3] = c.lf_level;
-            f.extend([(l0, 6), (l1, 6)]);
-            if planes > 1 && (l0 != 0 || l1 != 0) {
-                f.extend([(l2, 6), (l3, 6)]);
-            }
-            f.extend([(c.lf_sharpness, 3), (u32::from(c.lf_deltas.is_some()), 1)]);
-            if let Some(update) = c.lf_deltas {
-                f.push((u32::from(update.is_some()), 1));
-                if let Some((refs, modes)) = update {
-                    for delta in refs.iter().chain(&modes) {
-                        f.push((u32::from(delta.is_some()), 1));
-                        if let Some(d) = delta {
-                            f.push(((*d as u32) & 0x7f, 7));
-                        }
-                    }
-                }
-            }
-            if c.enable_cdef {
-                f.extend([(c.cdef_damping_minus_3, 2), (c.cdef_bits, 2)]);
-                for s in c.cdef_strengths.iter().take(1 << c.cdef_bits) {
-                    f.extend([(s[0], 4), (s[1], 2)]);
-                    if planes > 1 {
-                        f.extend([(s[2], 4), (s[3], 2)]);
+    if !lossless && !intrabc {
+        let [l0, l1, l2, l3] = c.lf_level;
+        f.extend([(l0, 6), (l1, 6)]);
+        if planes > 1 && (l0 != 0 || l1 != 0) {
+            f.extend([(l2, 6), (l3, 6)]);
+        }
+        f.extend([(c.lf_sharpness, 3), (u32::from(c.lf_deltas.is_some()), 1)]);
+        if let Some(update) = c.lf_deltas {
+            f.push((u32::from(update.is_some()), 1));
+            if let Some((refs, modes)) = update {
+                for delta in refs.iter().chain(&modes) {
+                    f.push((u32::from(delta.is_some()), 1));
+                    if let Some(d) = delta {
+                        f.push(((*d as u32) & 0x7f, 7));
                     }
                 }
             }
         }
+        if c.enable_cdef {
+            f.extend([(c.cdef_damping_minus_3, 2), (c.cdef_bits, 2)]);
+            for s in c.cdef_strengths.iter().take(1 << c.cdef_bits) {
+                f.extend([(s[0], 4), (s[1], 2)]);
+                if planes > 1 {
+                    f.extend([(s[2], 4), (s[3], 2)]);
+                }
+            }
+        }
+    }
+    let all_lossless = lossless && c.superres.is_none();
+    if !all_lossless && !intrabc && c.enable_restoration {
+        let types = &c.lr_type[..planes];
+        f.extend(types.iter().map(|&t| (t, 2)));
+        if types.iter().any(|&t| t != 0) {
+            let (shift, extra) = c.lr_unit_shift;
+            f.push((shift, 1));
+            if !c.sb128 && shift == 1 {
+                f.push((extra, 1));
+            }
+            if seq.color.subsampling_x
+                && seq.color.subsampling_y
+                && types[1..].iter().any(|&t| t != 0)
+            {
+                f.push((c.lr_uv_shift, 1));
+            }
+        }
+    }
+    if !lossless {
         f.push((u32::from(c.tx_mode_select), 1));
     }
     f.push((u32::from(c.reduced_tx_set), 1));
@@ -505,6 +543,12 @@ struct Frame {
     samples: Samples,
 }
 
+/// The narrowest upscaled `FrameWidth` whose output the oracle gives as
+/// sections 5.9.8 and 7.16 specify. Below it, its output is that of a
+/// `FrameWidth` of `Min(16, UpscaledWidth)`, so the random frames stay at
+/// or above it. Annex A.3 requires it of every stream at a defined level.
+const MIN_ORACLE_DOWNSCALED_WIDTH: u32 = 16;
+
 fn build(rng: &mut Rng) -> Option<Frame> {
     let c = rand_cfg(rng);
     build_from(rng, c)
@@ -524,6 +568,18 @@ fn build_from(rng: &mut Rng, c: Cfg) -> Option<Frame> {
     assert_eq!(hdr.segmentation.enabled, !c.segments.is_empty(), "{c:?}");
     assert_eq!(hdr.allow_screen_content_tools, c.screen_content, "{c:?}");
     assert_eq!(hdr.allow_intrabc, c.screen_content && c.intrabc, "{c:?}");
+    let ssx = seq.color.subsampling_x;
+    let s = &hdr.size;
+    let upscales = |sub: bool| {
+        let r = |v: u32| (v + u32::from(sub)) >> u8::from(sub);
+        r(s.upscaled_width) > r(s.frame_width)
+    };
+    if s.use_superres
+        && (s.frame_width < MIN_ORACLE_DOWNSCALED_WIDTH
+            || !(upscales(false) && (planes == 1 || upscales(ssx))))
+    {
+        return None;
+    }
     let mut written =
         FrameBlocks::new(hdr.size.mi_rows as usize, hdr.size.mi_cols as usize).ok()?;
     let mut samples = Samples::new(&seq, &hdr).ok()?;
@@ -546,7 +602,7 @@ fn build_from(rng: &mut Rng, c: Cfg) -> Option<Frame> {
     if broken {
         return None;
     }
-    loop_filter_and_cdef(&seq, &hdr, &written, &mut samples)
+    let samples = postfilter(&seq, &hdr, &written, samples)
         .expect("the in-loop filters refuse a frame its tiles reconstructed");
     let mut frame = bits(&ff);
     let n = tiles.len();
@@ -641,6 +697,7 @@ fn intrabc_cfg(rng: &mut Rng, mode: u64) -> Cfg {
     let mut c = rand_cfg(rng);
     c.screen_content = true;
     c.intrabc = true;
+    c.superres = None;
     c.w = c.w.max(321 + rng.below(400) as u32);
     c.h = c.h.max(65 + rng.below(200) as u32);
     match mode {

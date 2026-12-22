@@ -98,19 +98,33 @@ def fail(message):
 
 
 def constants(tables):
-    """The values names stand for: the symbolic constants of section 3, and
-    the named values of tables whose last column is "Name of" a variable,
-    such as FrameRestorationType's. A name given two values is left out."""
+    """The values names stand for: the symbolic constants of section 3, with
+    those section 3 gives as an expression of others, such as
+    SUPERRES_FILTER_SHIFTS, and the named values of tables whose last column
+    is "Name of" a variable, such as FrameRestorationType's. A name given two
+    values is left out."""
     values = {}
+    expressions = {}
     for rows in tables:
         for row in rows:
             if len(row) == 3 and re.fullmatch(r"[A-Z][A-Z0-9_]*", row[0]) and re.fullmatch(r"-?\d+", row[1]):
                 values.setdefault(row[0], set()).add(int(row[1]))
+            elif len(row) == 3 and re.fullmatch(r"[A-Z][A-Z0-9_]*", row[0]) and re.fullmatch(r"[A-Z0-9_ ()<+*-]+", row[1]):
+                expressions.setdefault(row[0], set()).add(row[1])
         if rows and len(rows[0]) >= 2 and rows[0][-1].startswith("Name of "):
             for row in rows[1:]:
                 if len(row) == len(rows[0]) and re.fullmatch(r"[A-Z][A-Z0-9_]*", row[-1]) and re.fullmatch(r"-?\d+", row[-2]):
                     values.setdefault(row[-1], set()).add(int(row[-2]))
     out = {name: v.pop() for name, v in values.items() if len(v) == 1}
+    pending = {name: e.pop() for name, e in expressions.items() if len(e) == 1 and name not in values}
+    while pending:
+        ready = {name: e for name, e in pending.items()
+                 if all(t in out for t in re.findall(r"[A-Za-z_]\w*", e))}
+        if not ready:
+            break
+        for name, e in ready.items():
+            out[name] = evaluate(e, out)
+            del pending[name]
     if len(out) < 100:
         fail(f"only {len(out)} constants found")
     return out

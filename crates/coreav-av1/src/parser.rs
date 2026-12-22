@@ -4,7 +4,7 @@
 
 use crate::bits::BitReader;
 use crate::error::{Error, Result};
-use crate::filter::{applies_every_process, loop_filter_and_cdef};
+use crate::filter::{applies_every_process, postfilter};
 use crate::frame::{Context, FrameHeader, FrameType};
 use crate::limits::Limits;
 use crate::metadata::Metadata;
@@ -61,13 +61,12 @@ pub enum TileData {
 /// What became of the samples of a frame whose last tile group was read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameSamples {
-    /// Reconstructed, deblocked and filtered by CDEF, and final: the frame
-    /// has no loop restoration, superres upscaling or film grain, which
-    /// would change them. [`Parser::picture`] returns them.
+    /// Reconstructed, deblocked, filtered by CDEF, upscaled and restored,
+    /// and final: the frame has no film grain, which would change them.
+    /// [`Parser::picture`] returns them.
     Final,
-    /// Reconstructed, but the frame's loop restoration, superres upscaling
-    /// or film grain, which this decoder does not apply yet, change them;
-    /// they are not given out.
+    /// Reconstructed and filtered, but the frame's film grain, which this
+    /// decoder does not apply yet, changes them; they are not given out.
     Unfiltered,
     /// Not reconstructed: the frame's tiles were not decoded ([`TileData`]
     /// says why).
@@ -473,11 +472,11 @@ impl Parser {
         if let Some(pending) = frame_complete.then(|| self.pending.take()).flatten() {
             let header = pending.header;
             samples = Some(match pending.frame {
-                Ok(mut frame) if applies_every_process(&header) => {
-                    loop_filter_and_cdef(sequence, &header, &frame.blocks, &mut frame.samples)?;
+                Ok(frame) if applies_every_process(&header) => {
+                    let samples = postfilter(sequence, &header, &frame.blocks, frame.samples)?;
                     let c = &sequence.color;
                     self.picture = Some(Picture::new(
-                        frame.samples,
+                        samples,
                         header.size.upscaled_width as usize,
                         header.size.frame_height as usize,
                         (c.subsampling_x, c.subsampling_y),

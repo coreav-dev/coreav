@@ -23,11 +23,11 @@ differs, an intra frame's tiles are not decoded, or no tile is decoded,
 and with --require-pictures when no frame's samples were compared. Each
 frame whose samples the native decoder gives out must have the oracle's
 MD5, and so must every intra frame unless the oracle's trace says it is
-not shown or that its headers use a process the decoder does not apply yet
+not output or that its headers use a process the decoder does not apply yet
 (UNAPPLIED); what the native decoder reports never excuses a frame. In the
 streams whose every intra frame must be compared (REQUIRED_PREFIXES: the
 recipes named so and the random frames of the coreav-av1 test
-`write_random_streams`), a frame not shown or that uses such a process is a
+`write_random_streams`), a frame not output or that uses such a process is a
 problem too, and at least one frame must be compared; the oracle's trace of
 each such recipe must show what the recipe is for (WITNESSES), such as a
 loop filter level other than 0. Intra frames whose samples are not compared
@@ -36,6 +36,7 @@ only.
 """
 
 import argparse
+import fnmatch
 import hashlib
 import json
 import pathlib
@@ -76,6 +77,8 @@ AOM_SCREEN_OFF = ('-g', '1', '-aom-params', 'loopfilter-control=0:enable-cdef=0:
 # CDEF but not restored, every frame a key frame.
 INTRA = 'enable-restoration=0:keyint=1:scm=0'
 AOM_INTRA = ('-g', '1', '-aom-params', 'enable-restoration=0')
+# The same with loop restoration on.
+INTRA_LR = 'enable-restoration=1:keyint=1:scm=0'
 
 # Each recipe reaches syntax the published test vectors use rarely or not
 # at all. A recipe that fails to encode fails the gate.
@@ -84,7 +87,7 @@ RECIPES = {
     '10-bit': SOURCE + ('-pix_fmt', 'yuv420p10le') + SVT,
     'tiles': WIDE + SVT + ('-svtav1-params', 'tile-columns=2:tile-rows=1'),
     'film-grain': SOURCE + SVT + ('-svtav1-params', 'film-grain=10'),
-    'superres': SOURCE + SVT + ('-svtav1-params', 'superres-mode=1:superres-denom=12'),
+    'superres': SOURCE + SVT + ('-svtav1-params', 'superres-mode=1:superres-kf-denom=12'),
     'resize': SOURCE + SVT + ('-svtav1-params', 'resize-mode=1:resize-denom=12'),
     'dynamic-resize': SOURCE + SVT + ('-svtav1-params', 'resize-mode=4'),
     'screen-content': SOURCE + ('-c:v', 'libsvtav1', '-preset', '8', '-svtav1-params', 'scm=1'),
@@ -126,8 +129,8 @@ RECIPES = {
     'filters-off-quantizer-matrices': FRACTAL + SVT + (
         '-svtav1-params', INTRA_OFF + ':enable-qm=1:qm-min=0:qm-max=15'),
     'filters-off-lossless': NOISY + SVT + ('-svtav1-params', 'lossless=1:keyint=1:scm=0'),
-    'filters-off-superblock-128': NOISY + ('-c:v', 'libsvtav1', '-preset', '4', '-svtav1-params',
-                                           INTRA_OFF + ':sb-size=128'),
+    'filters-off-superblock-128': GRAINY + AOM + ('-crf', '40', '-g', '1', '-aom-params',
+                                                 'sb-size=128:loopfilter-control=0:enable-cdef=0:enable-restoration=0'),
     'filters-off-tiles': ('-f', 'lavfi', '-i', 'mandelbrot=size=1280x720:rate=25', '-frames:v', '2') + SVT + (
         '-svtav1-params', INTRA_OFF + ':tile-columns=2:tile-rows=2'),
     'filters-off-odd-size': ('-f', 'lavfi', '-i', 'mandelbrot=size=342x270:rate=25', '-frames:v', '3') + SVT + (
@@ -156,7 +159,8 @@ RECIPES = {
     'filtered-sharpness': SOURCE + SVT + ('-crf', '50', '-svtav1-params', INTRA + ':sharpness=7'),
     'filtered-10-bit': FRACTAL + ('-pix_fmt', 'yuv420p10le', '-c:v', 'libsvtav1', '-preset', '3', '-crf', '40',
                                '-svtav1-params', INTRA),
-    'filtered-superblock-128': GRAINY + ('-c:v', 'libsvtav1', '-preset', '4', '-svtav1-params', INTRA + ':sb-size=128'),
+    'filtered-superblock-128': GRAINY + AOM + ('-crf', '40', '-g', '1', '-aom-params',
+                                              'sb-size=128:enable-restoration=0'),
     'filtered-tiles': ('-f', 'lavfi', '-i', 'mandelbrot=size=1280x720:rate=25', '-frames:v', '2') + SVT + (
         '-crf', '50', '-svtav1-params', INTRA + ':tile-columns=2:tile-rows=2'),
     'filtered-odd-size': ('-f', 'lavfi', '-i', 'mandelbrot=size=342x270:rate=25', '-frames:v', '3') + SVT + (
@@ -174,23 +178,41 @@ RECIPES = {
     'filtered-422-10-bit': SMALL_NOISY + ('-pix_fmt', 'yuv422p10le') + AOM + ('-crf', '50') + AOM_INTRA,
     'filtered-12-bit': SMALL_NOISY + ('-pix_fmt', 'yuv420p12le') + AOM + ('-crf', '50') + AOM_INTRA,
     'filtered-monochrome': SMALL_NOISY + ('-pix_fmt', 'gray') + AOM + ('-crf', '50') + AOM_INTRA,
+    'filtered-restoration': GRAINY + ('-c:v', 'libsvtav1', '-preset', '4', '-svtav1-params', INTRA_LR),
+    'filtered-restoration-preset-2': FRACTAL + ('-c:v', 'libsvtav1', '-preset', '2', '-svtav1-params', INTRA_LR),
+    'filtered-restoration-10-bit': GRAINY + ('-pix_fmt', 'yuv420p10le', '-c:v', 'libsvtav1', '-preset', '3',
+                                            '-crf', '40', '-svtav1-params', INTRA_LR),
+    'filtered-superres': GRAINY + SVT + ('-svtav1-params', INTRA + ':superres-mode=1:superres-kf-denom=12'),
+    'filtered-superres-restoration': GRAINY + ('-c:v', 'libsvtav1', '-preset', '4', '-svtav1-params',
+                                              INTRA_LR + ':superres-mode=1:superres-kf-denom=12'),
+    'filtered-superres-denominator-16': GRAINY + SVT + ('-svtav1-params',
+                                                       INTRA + ':superres-mode=1:superres-kf-denom=16'),
+    'filtered-superres-wide': ('-f', 'lavfi', '-i', 'mandelbrot=size=1280x720:rate=25', '-frames:v', '2') + (
+        '-c:v', 'libsvtav1', '-preset', '6', '-crf', '50', '-svtav1-params',
+        INTRA_LR + ':superres-mode=1:superres-kf-denom=9'),
 }
 # The streams, by name, whose every intra frame must equal the oracle's:
 # those whose in-loop filters are off (gate G3), and those that use only
 # the in-loop filters the decoder applies (gate G4).
 REQUIRED_PREFIXES = ('filters-off', 'filtered-')
 REQUIRED = {name for name in RECIPES if name.startswith(REQUIRED_PREFIXES)}
-# What the recipes named so must reach: groups of frame header elements, of
-# each of which the oracle's trace must show one with a value other than 0.
+# What the recipes whose names match each pattern must reach: groups of
+# frame header elements, of each of which the oracle's trace must show one
+# with a value other than 0.
 WITNESSES = {
-    'filtered-': (('loop_filter_level[0]', 'loop_filter_level[1]'),),
+    'filtered-*': (('loop_filter_level[0]', 'loop_filter_level[1]'),),
     'filtered-delta-lf': (('delta_lf_present',),),
     'filtered-segmentation': (('segmentation_enabled',),),
+    'filtered-restoration*': (('lr_type[0]', 'lr_type[1]', 'lr_type[2]'),),
+    'filtered-superres*': (('use_superres',),),
+    'filtered-superres-restoration': (('lr_type[0]', 'lr_type[1]', 'lr_type[2]'),),
+    'filtered-superres-wide': (('lr_type[0]', 'lr_type[1]', 'lr_type[2]'),),
+    '*superblock-128': (('use_128x128_superblock',),),
 }
 # The processes between reconstruction and output that the decoder does not
 # apply yet, by the frame header element that turns each on (with any
 # index) in the oracle's trace.
-UNAPPLIED = {'lr_type': 'loop restoration', 'use_superres': 'superres', 'apply_grain': 'film grain'}
+UNAPPLIED = {'apply_grain': 'film grain'}
 
 # Native names that the oracle's trace prints with a value of its own
 # derivation, under the name given: only their position and bits are
@@ -273,11 +295,18 @@ def generate(args):
     ffmpeg, _ = oracle(args.oracle_bin)
     out = pathlib.Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
+    names = {}
     for name, recipe in RECIPES.items():
         path = out / f'{name}.ivf'
         run([str(ffmpeg), '-hide_banner', '-nostdin', '-loglevel', 'error', '-y', *recipe,
              '-f', 'ivf', str(path)])
-        print(f'{name}: {sha256(path)}')
+        digest = sha256(path)
+        print(f'{name}: {digest}')
+        names.setdefault(digest, []).append(name)
+    same = [', '.join(group) for group in names.values() if len(group) > 1]
+    if same:
+        raise SystemExit(f'recipes that encode the same stream, so one of them reaches nothing of its own: '
+                         f'{"; ".join(same)}')
 
 
 def stream_key(stream):
@@ -297,7 +326,7 @@ def record_oracle(args):
                       'frame=width,height,pix_fmt', '-of', 'json', stream])
         (out / f'{key}.frames.json').write_bytes(frames.stdout)
         md5s = run([str(ffmpeg), '-hide_banner', '-nostdin', '-loglevel', 'error', *AUDIO_DECODE_INPUT, '-i', stream,
-                    '-map', '0:v:0', '-fps_mode', 'passthrough', '-f', 'framemd5', '-'])
+                    '-map', '0:v:0', '-fps_mode', 'passthrough', '-noautoscale', '-f', 'framemd5', '-'])
         (out / f'{key}.framemd5').write_bytes(md5s.stdout)
         if stream.endswith('.mkv'):
             # The native reader takes IVF; the packets are copied unchanged.
@@ -314,11 +343,16 @@ def oracle_trace(text):
     summarised frame: whether it is an intra frame (`FrameIsIntra`), from a
     `frame_type` of KEY_FRAME or INTRA_ONLY_FRAME or a reduced still picture
     header, which has no `frame_type` and only key frames; whether it is
-    shown, from `show_frame` or a reduced still picture header, which shows
-    every frame; and which processes of UNAPPLIED its header turns on, in
-    UNAPPLIED's order. A frame header copy, with no `frame_type` of its own,
-    is the frame before it; a fact the headers do not give is None."""
+    output, from `show_frame` or a reduced still picture header, which shows
+    every frame, unless a later frame of its packet is shown: with spatial
+    layers, the oracle outputs only the last frame a temporal unit shows
+    (section 7.18.1 leaves the choice to the application); and which
+    processes of UNAPPLIED its header turns on, in UNAPPLIED's order. A
+    frame header copy, with no `frame_type` of its own, is the frame before
+    it; a fact the headers do not give is None."""
     elements, frames, facts = [], [], []
+    last_shown, packets = {}, []
+    packet = -1
     started = False
     frame_type = None
     reduced = False
@@ -331,6 +365,7 @@ def oracle_trace(text):
         line = match.group(1).strip()
         if line.startswith('Packet:'):
             started = True
+            packet += 1
             continue
         element = ELEMENT.match(line)
         if element:
@@ -357,11 +392,17 @@ def oracle_trace(text):
             if frame_type is not None or reduced:
                 intra = frame_type in (None, KEY_FRAME, INTRA_ONLY_FRAME)
                 facts.append((intra, True if reduced else shown, tuple(p for p in UNAPPLIED.values() if p in unapplied)))
+                if facts[-1][1]:
+                    last_shown[packet] = len(facts) - 1
             else:
                 facts.append(facts[-1] if facts else (None, None, None))
+            packets.append(packet)
             frame_type = None
             shown = None
             unapplied = set()
+    for i, (intra, shown, unapplied) in enumerate(facts):
+        if shown and last_shown.get(packets[i], i) > i:
+            facts[i] = (intra, False, unapplied)
     return elements, frames, facts
 
 
@@ -516,7 +557,7 @@ def picture_dispositions(dispositions, samples, outputs, oracle_md5s, required, 
     were decoded (intra_dispositions judges the others). `outputs` are the
     shown frames' sources (shown_frames), whose MD5s are `oracle_md5s` in
     order. Only the oracle's facts excuse an intra frame from comparison: a
-    frame they say is not shown, or whose headers use a process of
+    frame they say is not output, or whose headers use a process of
     UNAPPLIED, whose samples must then not be final. Such a frame is listed,
     and in a `required` stream it is a problem too."""
     output_of = {source: i for i, source in enumerate(outputs) if source is not None}
@@ -547,7 +588,7 @@ def picture_dispositions(dispositions, samples, outputs, oracle_md5s, required, 
         if unapplied:
             reason = ', '.join(unapplied)
         elif shown is False:
-            reason = 'not shown'
+            reason = 'not output'
         else:
             problems.append(f'frame {frame}: samples not compared, but the oracle\'s headers show the frame '
                             f'and use none of {", ".join(UNAPPLIED.values())}')
@@ -566,7 +607,7 @@ def missing_witnesses(name, elements):
     if name not in RECIPES:
         return []
     reached = {element[1] for element in elements if element[3] != 0}
-    groups = [group for prefix, groups in WITNESSES.items() if name.startswith(prefix) for group in groups]
+    groups = [group for pattern, groups in WITNESSES.items() if fnmatch.fnmatchcase(name, pattern) for group in groups]
     return [group for group in groups if not reached.intersection(group)]
 
 
