@@ -125,7 +125,7 @@ pub fn deblock_luma_scalar(
     strength: BoundaryStrength,
     protected: [bool; 2],
 ) -> Result<[[u16; 8]; 4], Error> {
-    if edge.iter().flatten().any(|v| *v > depth.max_sample()) {
+    if crate::domain::exceeds(edge.as_flattened(), depth.max_sample()) {
         return Err(Error::Sample);
     }
     let (beta, tc) = thresholds(depth, qp, offsets, strength)?;
@@ -227,7 +227,7 @@ pub fn deblock_chroma_scalar(
     if !(-24..=63).contains(&qp) || !(-6..=6).contains(&tc_offset) {
         return Err(Error::Qp);
     }
-    if edge.iter().flatten().any(|v| *v > depth.max_sample()) {
+    if crate::domain::exceeds(edge.as_flattened(), depth.max_sample()) {
         return Err(Error::Sample);
     }
     let qp = crate::chroma_qp_index(qp)?;
@@ -324,7 +324,7 @@ impl SaoBand {
     /// Filters an in-place row and returns its changed-sample count.
     /// Every sample is validated before any output is written.
     pub fn apply(self, samples: &mut [u16]) -> Result<u64, Error> {
-        if samples.iter().any(|v| *v > self.depth.max_sample()) {
+        if crate::domain::exceeds(samples, self.depth.max_sample()) {
             return Err(Error::Sample);
         }
         let (lanes, changed) = (0, 0);
@@ -375,10 +375,9 @@ impl SaoEdge {
         if source.len() != output.len() || neighbours.iter().any(|row| row.len() != source.len()) {
             return Err(Error::Buffer);
         }
-        if source
-            .iter()
-            .chain(neighbours.into_iter().flatten())
-            .any(|v| *v > self.depth.max_sample())
+        if [source, neighbours[0], neighbours[1]]
+            .into_iter()
+            .any(|row| crate::domain::exceeds(row, self.depth.max_sample()))
         {
             return Err(Error::Sample);
         }

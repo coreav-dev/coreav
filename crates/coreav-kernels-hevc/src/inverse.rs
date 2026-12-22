@@ -113,13 +113,33 @@ pub fn inverse_residual(
             transform(config, &DST_4, coefficients, scaling, output)
         }
         (4, _) => transform(config, &DCT_4, coefficients, scaling, output),
-        (8, _) => transform(config, &DCT_8, coefficients, scaling, output),
-        (16, _) => transform(config, &DCT_16, coefficients, scaling, output),
-        _ => transform(config, &DCT_32, coefficients, scaling, output),
+        (8, _) => mirrored(config, &DCT_8, coefficients, scaling, output),
+        (16, _) => mirrored(config, &DCT_16, coefficients, scaling, output),
+        _ => mirrored(config, &DCT_32, coefficients, scaling, output),
     }
 }
 
 fn transform<const N: usize>(
+    config: Reconstruction,
+    matrix: &[[i32; N]; N],
+    coefficients: Block<'_, i16>,
+    scaling: &[u8],
+    output: BlockMut<'_, i32>,
+) -> Result<(), Error> {
+    multiply::<N, false>(config, matrix, coefficients, scaling, output)
+}
+
+fn mirrored<const N: usize>(
+    config: Reconstruction,
+    matrix: &[[i32; N]; N],
+    coefficients: Block<'_, i16>,
+    scaling: &[u8],
+    output: BlockMut<'_, i32>,
+) -> Result<(), Error> {
+    multiply::<N, true>(config, matrix, coefficients, scaling, output)
+}
+
+fn multiply<const N: usize, const MIRRORED: bool>(
     config: Reconstruction,
     matrix: &[[i32; N]; N],
     coefficients: Block<'_, i16>,
@@ -152,16 +172,17 @@ fn transform<const N: usize>(
             .get(y * coefficients.stride..)
             .and_then(<[i16]>::first_chunk::<N>)
             .ok_or(Error::Buffer)?;
-        for (x, ((value, &level), &factor)) in
-            scaled.iter_mut().zip(levels).zip(factors).enumerate()
-        {
+        if levels.iter().fold(0, |any, &level| any | level) == 0 {
+            continue;
+        }
+        for ((value, &level), &factor) in scaled.iter_mut().zip(levels).zip(factors) {
             let product = (i64::from(level) * i64::from(factor) * level_scale) << (config.qp / 6);
             *value =
                 ((product + (1 << (scale_shift - 1))) >> scale_shift).clamp(-32768, 32767) as i32;
-            if *value != 0 {
-                rows = y + 1;
-                columns = columns.max(x + 1);
-            }
+        }
+        if let Some(last) = scaled.iter().rposition(|&value| value != 0) {
+            rows = y + 1;
+            columns = columns.max(last + 1);
         }
     }
     let shift = 20 - u32::from(config.depth.bits());
@@ -180,36 +201,105 @@ fn transform<const N: usize>(
         }
         return Ok(());
     }
-    for (scaled, weights) in scratch.scaled.iter().zip(matrix).take(rows) {
-        for (sums, &weight) in scratch.intermediate.iter_mut().zip(weights) {
-            for (sum, &value) in sums.iter_mut().zip(scaled).take(columns) {
-                *sum += weight * value;
+    if MIRRORED {
+        let (even, odd) = scratch.intermediate.split_at_mut(N / 2);
+        for (frequency, (scaled, weights)) in
+            scratch.scaled.iter().zip(matrix).enumerate().take(rows)
+        {
+            let parts: &mut [[i32; N]] = if frequency % 2 == 0 { even } else { odd };
+            for (index, &weight) in weights.iter().take(N / 2).enumerate() {
+                let part = if frequency % 2 == 0 {
+                    index
+                } else {
+                    N / 2 - 1 - index
+                };
+                let sums = parts.get_mut(part).ok_or(Error::Buffer)?;
+                for (sum, &value) in sums.iter_mut().zip(scaled).take(columns) {
+                    *sum += weight * value;
+                }
             }
         }
-    }
-    for sums in &mut scratch.intermediate {
-        for sum in sums.iter_mut().take(columns) {
-            *sum = ((*sum + 64) >> 7).clamp(-32768, 32767);
+        for (low, high) in even.iter_mut().zip(odd.iter_mut().rev()) {
+            for (first, second) in low.iter_mut().zip(high.iter_mut()).take(columns) {
+                let (sum, difference) = (*first + *second, *first - *second);
+                *first = ((sum + 64) >> 7).clamp(-32768, 32767);
+                *second = ((difference + 64) >> 7).clamp(-32768, 32767);
+            }
+        }
+    } else {
+        for (scaled, weights) in scratch.scaled.iter().zip(matrix).take(rows) {
+            for (sums, &weight) in scratch.intermediate.iter_mut().zip(weights) {
+                for (sum, &value) in sums.iter_mut().zip(scaled).take(columns) {
+                    *sum += weight * value;
+                }
+            }
+        }
+        for sums in &mut scratch.intermediate {
+            for sum in sums.iter_mut().take(columns) {
+                *sum = ((*sum + 64) >> 7).clamp(-32768, 32767);
+            }
         }
     }
     for (y, intermediate) in scratch.intermediate.iter().enumerate() {
-        let mut sums = [0; N];
-        for (&value, weights) in intermediate.iter().zip(matrix).take(columns) {
-            for (sum, &weight) in sums.iter_mut().zip(weights) {
-                *sum += value * weight;
-            }
-        }
         let residuals = output
             .data
             .get_mut(y * output.stride..)
             .and_then(<[i32]>::first_chunk_mut::<N>)
             .ok_or(Error::Buffer)?;
-        for (residual, sum) in residuals.iter_mut().zip(sums) {
-            *residual = (sum + round) >> shift;
+        if MIRRORED {
+            let mut parts = [[0; N]; 2];
+            for (position, (&value, weights)) in
+                intermediate.iter().zip(matrix).enumerate().take(columns)
+            {
+                let part = parts.get_mut(position % 2).ok_or(Error::Buffer)?;
+                for (sum, &weight) in part.iter_mut().zip(weights).take(N / 2) {
+                    *sum += value * weight;
+                }
+            }
+            let [even, odd] = parts;
+            let (low, high) = residuals.split_at_mut(N / 2);
+            for ((first, second), (even, odd)) in low
+                .iter_mut()
+                .zip(high.iter_mut().rev())
+                .zip(even.into_iter().zip(odd))
+            {
+                *first = (even + odd + round) >> shift;
+                *second = (even - odd + round) >> shift;
+            }
+        } else {
+            let mut sums = [0; N];
+            for (&value, weights) in intermediate.iter().zip(matrix).take(columns) {
+                for (sum, &weight) in sums.iter_mut().zip(weights) {
+                    *sum += value * weight;
+                }
+            }
+            for (residual, sum) in residuals.iter_mut().zip(sums) {
+                *residual = (sum + round) >> shift;
+            }
         }
     }
     Ok(())
 }
+
+#[expect(clippy::indexing_slicing, reason = "compile-time table check")]
+const fn mirror_symmetric<const N: usize>(matrix: &[[i32; N]; N]) -> bool {
+    let mut frequency = 0;
+    while frequency < N {
+        let mut position = 0;
+        while position < N {
+            let sign = if frequency % 2 == 0 { 1 } else { -1 };
+            if matrix[frequency][N - 1 - position] != sign * matrix[frequency][position] {
+                return false;
+            }
+            position += 1;
+        }
+        frequency += 1;
+    }
+    true
+}
+
+const _: () =
+    assert!(mirror_symmetric(&DCT_8) && mirror_symmetric(&DCT_16) && mirror_symmetric(&DCT_32));
 
 /// Clips prediction plus residual to the sample depth (H.265 equation 8-325).
 ///
@@ -248,7 +338,7 @@ fn add_rows<const N: usize, const MAX: u16>(
             .get(y * prediction.stride..)
             .and_then(<[u16]>::first_chunk::<N>)
             .ok_or(Error::Buffer)?;
-        if row.iter().any(|&sample| sample > MAX) {
+        if crate::domain::exceeds(row, MAX) {
             return Err(Error::Sample);
         }
     }
