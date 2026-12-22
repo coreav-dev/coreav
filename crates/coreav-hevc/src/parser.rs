@@ -2,9 +2,10 @@ use crate::{
     Error, Limits, NalHeader, OutputEvent, PictureOrder, Result, SeiInfo, SliceHeader,
     bits::Bits,
     ctu::Layout,
-    dpb::{Dpb, Emission},
+    dpb::{Dpb, Emission, Event},
     nal,
     params::{self, Pps, Sps, Vps},
+    reconstruction::RetainedPicture,
     sei, slice,
 };
 use sha2::{Digest, Sha256};
@@ -316,15 +317,25 @@ pub(crate) trait PictureObserver {
     fn activated_sps(&mut self, _identity: (u32, [u8; 32])) {}
     fn sei(&mut self, info: SeiInfo, dpb: &Dpb, scratch_bytes: usize) -> Result<()>;
     fn output(&mut self, emission: Emission<'_>, scratch_bytes: usize) -> Result<()>;
+    fn release(&mut self, _picture: Box<RetainedPicture>) {}
 }
 
 fn output(
-    emission: Emission<'_>,
+    event: Event<'_>,
     observer: &mut Option<&mut dyn PictureObserver>,
     emit: &mut impl FnMut(OutputEvent) -> Result<()>,
     summary: &mut Summary,
     scratch_bytes: usize,
 ) -> Result<()> {
+    let emission = match event {
+        Event::Output(emission) => emission,
+        Event::Release(picture) => {
+            if let Some(observer) = observer.as_mut() {
+                observer.release(picture);
+            }
+            return Ok(());
+        }
+    };
     if let Some(observer) = observer.as_mut() {
         observer.output(emission, scratch_bytes)?;
     } else {

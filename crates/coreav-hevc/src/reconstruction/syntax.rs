@@ -626,10 +626,54 @@ impl Frame {
         )? {
             return Ok(peak.max(prior_peak));
         }
-        self.traverse_slice(&input, &ranges, remaining, |frame, slice, cabac| {
-            frame.decode_ctu_references(&input, dpb, slice, cabac)
-        })?;
+        self.traverse_slice(
+            &input,
+            &ranges,
+            0..ranges.len(),
+            remaining,
+            |frame, slice, cabac| frame.decode_ctu_references(&input, dpb, slice, cabac),
+        )?;
         Ok(prior_peak)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "same slice and resource boundary as serial reconstruction"
+    )]
+    pub(super) fn decode_substreams(
+        &mut self,
+        input: SliceInput<'_>,
+        dpb: Option<&dyn crate::dpb::ReferenceProvider>,
+        remaining: &mut u64,
+        fixed: usize,
+        limit: usize,
+        ranges: &[Range<usize>],
+        substreams: Range<usize>,
+    ) -> Result<()> {
+        match dpb {
+            Some(_)
+                if self.reference.is_none()
+                    || input.syntax.kind > 2
+                    || input.syntax.kind < 2 && input.syntax.inter.is_none() =>
+            {
+                return Err(Error::InvalidData("inter_segment_state"));
+            }
+            Some(_) => {}
+            None => Self::admit(&input)?,
+        }
+        if self.admit_segment(&input, substreams.start)? != ranges.len() {
+            return Err(Error::Internal("tile_substreams"));
+        }
+        let mut memory = Memory::new(fixed, limit)?;
+        memory.charge(self.heap_bytes()?)?;
+        memory.charge(input.scratch_bytes)?;
+        self.traverse_slice(
+            &input,
+            ranges,
+            substreams,
+            remaining,
+            |frame, slice, cabac| frame.decode_ctu_references(&input, dpb, slice, cabac),
+        )
     }
 
     pub(super) fn prepare_slice(
@@ -639,16 +683,60 @@ impl Frame {
         limit: usize,
         reclaim: Option<&mut dyn super::ReclaimMemory>,
     ) -> Result<(Vec<Range<usize>>, usize, usize)> {
+        let count = self.admit_segment(input, 0)?;
+        let mut memory = Memory::with_reclaim(fixed, limit, reclaim)?;
+        memory.charge(self.heap_bytes()?)?;
+        memory.charge(input.scratch_bytes)?;
+        memory.charge(
+            count
+                .checked_mul(core::mem::size_of::<Range<usize>>())
+                .ok_or(Error::Limit("reconstruction_memory"))?,
+        )?;
+        let ranges = self.substream_ranges(input)?;
+        memory.charge(
+            (ranges.capacity() - count)
+                .checked_mul(core::mem::size_of::<Range<usize>>())
+                .ok_or(Error::Limit("reconstruction_memory"))?,
+        )?;
+        Ok((ranges, memory.used, memory.peak()))
+    }
+
+    pub(super) fn substream_ranges(&self, input: &SliceInput<'_>) -> Result<Vec<Range<usize>>> {
+        #[cfg(test)]
+        if let Some(hook) = &self.test_hook {
+            hook.substream_scan();
+        }
+        substream::ranges(
+            input.original,
+            input.header.rbsp_header_bytes,
+            input.entry_lengths,
+            input.entry_lengths.len().saturating_add(1),
+        )
+    }
+
+    fn admit_segment(&self, input: &SliceInput<'_>, first: usize) -> Result<usize> {
+        let continuing = first != 0;
         if self.index != input.index
             || self.info != input.picture
             || self.hash_seen
             || self.filtered
-            || self.next_ctu != 0 && !self.segment_closed
+            || if continuing {
+                self.next_ctu == 0 || self.segment_closed
+            } else {
+                self.next_ctu != 0 && !self.segment_closed
+            }
         {
             return Err(Error::InvalidData("selected_segment_state"));
         }
-        let start = input.layout.at_raster(input.header.address)?;
-        if start.tile_scan != self.next_ctu || input.header.first != (self.next_ctu == 0) {
+        let start = if continuing {
+            input.layout.at_tile_scan(self.next_ctu)?
+        } else {
+            input.layout.at_raster(input.header.address)?
+        };
+        if continuing && start.tile_origin != [start.x, start.y]
+            || !continuing
+                && (start.tile_scan != self.next_ctu || input.header.first != (self.next_ctu == 0))
+        {
             return Err(Error::InvalidData("intra_ctu_order"));
         }
         let count = input
@@ -657,48 +745,29 @@ impl Frame {
             .checked_add(1)
             .ok_or(Error::Limit("reconstruction_memory"))?;
         let total_ctus = input.layout.width * input.layout.height;
-        if count > (total_ctus - self.next_ctu) as usize {
+        if first >= count || count - first > (total_ctus - self.next_ctu) as usize {
             return Err(Error::InvalidData("intra_substream_count"));
         }
-        let result = {
-            let mut memory = Memory::with_reclaim(fixed, limit, reclaim)?;
-            memory.charge(self.heap_bytes()?)?;
-            memory.charge(input.scratch_bytes)?;
-            memory.charge(
-                count
-                    .checked_mul(core::mem::size_of::<Range<usize>>())
-                    .ok_or(Error::Limit("reconstruction_memory"))?,
-            )?;
-            let ranges = substream::ranges(
-                input.original,
-                input.header.rbsp_header_bytes,
-                input.entry_lengths,
-                count,
-            )?;
-            memory.charge(
-                (ranges.capacity() - count)
-                    .checked_mul(core::mem::size_of::<Range<usize>>())
-                    .ok_or(Error::Limit("reconstruction_memory"))?,
-            )?;
-            (ranges, memory.used, memory.peak())
-        };
-        Ok(result)
+        Ok(count)
     }
 
     pub(super) fn traverse_slice(
         &mut self,
         input: &SliceInput<'_>,
         ranges: &[Range<usize>],
+        substreams: Range<usize>,
         remaining: &mut u64,
         mut decode: impl FnMut(&mut Self, u32, &mut Cabac<'_, '_>) -> Result<Location>,
     ) -> Result<()> {
         let total_ctus = input.layout.width * input.layout.height;
-        if !input.header.dependent {
-            self.contexts = Contexts::new(input.syntax.qp_y, input.syntax.initialization);
-            self.qp = Qp::new(input.syntax.qp_y);
-            self.wpp = None;
-        } else {
-            self.stats.dependent_segments += 1;
+        if substreams.start == 0 {
+            if input.header.dependent {
+                self.stats.dependent_segments += 1;
+            } else {
+                self.contexts = Contexts::new(input.syntax.qp_y, input.syntax.initialization);
+                self.qp = Qp::new(input.syntax.qp_y);
+                self.wpp = None;
+            }
         }
         self.segment_closed = false;
         let slice = input
@@ -706,7 +775,8 @@ impl Frame {
             .independent_address
             .checked_add(1)
             .ok_or(Error::InvalidData("intra_slice_address"))?;
-        for (range_index, range) in ranges.iter().enumerate() {
+        let end = substreams.end;
+        for (range_index, range) in ranges.iter().enumerate().take(end).skip(substreams.start) {
             let bytes = input
                 .rbsp
                 .get(range.clone())
@@ -738,6 +808,9 @@ impl Frame {
                         return Err(Error::InvalidData("end_of_subset_one_bit"));
                     }
                     end_range(&mut cabac, bytes.len(), false)?;
+                    if range_index + 1 == end && end < ranges.len() {
+                        return Ok(());
+                    }
                     break;
                 }
             }
@@ -1815,6 +1888,8 @@ impl Walker<'_, '_, '_> {
 
 #[cfg(test)]
 mod tests {
+    mod entry_points;
+
     use super::*;
     use crate::{
         Limits, LongTermRef, PictureInfo, Rps, SliceHeader,
@@ -4468,7 +4543,7 @@ mod tests {
                 for warm in [false, true] {
                     let mut cold = Cache::default();
                     let pool = if warm { &mut cache } else { &mut cold };
-                    let mut frame = Frame::allocate(&input, None, 0, usize::MAX, Some(pool))?;
+                    let mut frame = Frame::allocate(&input, None, 0, usize::MAX, Some(pool), None)?;
                     let mut budget = 10_000_000;
                     frame.decode_common(
                         input,
@@ -4594,7 +4669,8 @@ mod tests {
                         Some(&mut cache),
                     )?;
                     drop(seed);
-                    let mut frame = Frame::allocate(&input, None, 0, limit, Some(&mut cache))?;
+                    let mut frame =
+                        Frame::allocate(&input, None, 0, limit, Some(&mut cache), None)?;
                     frame.decode_common(
                         input,
                         None,
@@ -4624,7 +4700,7 @@ mod tests {
                     )?;
                     drop(seed);
                     let cold = Frame::new(&input, 0, limit);
-                    let warm = Frame::allocate(&input, None, 0, limit, Some(&mut cache));
+                    let warm = Frame::allocate(&input, None, 0, limit, Some(&mut cache), None);
                     assert_eq!(warm.map(|_| ()), cold.map(|_| ()));
                     assert_eq!(cache.retained_bytes(0, usize::MAX)?, 0);
                 }
@@ -5186,12 +5262,14 @@ mod tests {
         spaced.pps.uniform_tiles = false;
         spaced.pps.column_width[..2].copy_from_slice(&[1, 3]);
         spaced.layout = Layout::new(&spaced.sps, &spaced.pps)?;
-        let cases: [(&Fixture, Slices<'_>, usize); 5] = [
+        let cases: [(&Fixture, Slices<'_>, usize); 7] = [
             (
                 &uniform,
                 &[(0, 2, false), (2, 2, false), (4, 2, false), (6, 2, false)],
                 4,
             ),
+            (&uniform, &[(0, 8, false)], 4),
+            (&uniform, &[(0, 3, false), (3, 5, true)], 4),
             (
                 &uniform,
                 &[
@@ -5206,7 +5284,7 @@ mod tests {
                 ],
                 4,
             ),
-            (&uniform, &[(0, 4, false), (4, 4, false)], 2),
+            (&uniform, &[(0, 4, false), (4, 4, false)], 4),
             (
                 &uniform,
                 &[
@@ -5259,6 +5337,7 @@ mod tests {
                 );
                 assert_eq!(frame.workers, threads.min(tasks));
                 assert!(hook.tiles_met());
+                assert_eq!(hook.substream_scans(), slices.len());
                 assert_eq!(parallel, budget);
                 assert_same_tiles(&frame, &serial);
                 let mut exact = Frame::new(&inputs[0], 0, usize::MAX)?;
@@ -5356,6 +5435,30 @@ mod tests {
         assert_eq!(result, serial_result);
         assert_eq!(budget, serial_budget);
         assert_eq!(frame.next_ctu, serial.next_ctu);
+        let mut single = tile_slices(&fixture, &[(0, 8, false)])?;
+        let end = 1 + (single[0].lengths[0] + single[0].lengths[1]) as usize - 2;
+        assert_eq!(single[0].rbsp[end], 0xfd);
+        single[0].rbsp[end] = 0;
+        single[0].original = escaped(&single[0].rbsp);
+        let inputs = tile_inputs(&fixture, &single);
+        let (serial_result, serial, serial_budget) = serial_tiles(&inputs, usize::MAX);
+        assert!(serial_result.is_err());
+        for threads in [2, 4, 8] {
+            let mut frame = Frame::new(&inputs[0], 0, usize::MAX)?;
+            let mut budget = BUDGET;
+            assert_eq!(
+                frame.decode_tiles(&inputs, None, &mut budget, 0, usize::MAX, threads, None),
+                Ok(None)
+            );
+            assert_eq!((budget, frame.next_ctu), (BUDGET, 0));
+            let result = frame
+                .decode(inputs[0], &mut budget, 0, usize::MAX)
+                .map(|_| ());
+            assert_eq!(result, serial_result);
+            assert_eq!(budget, serial_budget);
+            assert_eq!(frame.next_ctu, serial.next_ctu);
+            assert_eq!(frame.stats, serial.stats);
+        }
         let inputs = tile_inputs(&fixture, &slices);
         let mut frame = Frame::new(&inputs[0], 0, usize::MAX)?;
         frame.deadline = Some(std::time::Instant::now());
@@ -5371,6 +5474,55 @@ mod tests {
             Ok(None)
         );
         assert_eq!(small, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn spare_picture_buffers_decode_like_new_ones_at_the_same_limits() -> Result<()> {
+        let fixture = fixture(64, 32, 8, false, 4)?;
+        let slices = tile_slices(&fixture, &[(0, 8, false)])?;
+        let inputs = tile_inputs(&fixture, &slices);
+        let (result, serial, serial_budget) = serial_tiles(&inputs, usize::MAX);
+        assert_eq!(result, Ok(()));
+        let info = inputs[0].picture;
+        let spare = || super::super::RetainedPicture::for_test(9, info, None);
+        let pointer =
+            |picture: &super::super::RetainedPicture| picture.view().planes[0].samples.as_ptr();
+        let minimum = |spare: &dyn Fn() -> Option<super::super::RetainedPicture>| {
+            let mut low = 0;
+            let mut high = 1 << 24;
+            while low + 1 < high {
+                let middle = low + (high - low) / 2;
+                if Frame::allocate(&inputs[0], None, 0, middle, None, spare()).is_ok() {
+                    high = middle;
+                } else {
+                    low = middle;
+                }
+            }
+            high
+        };
+        let cold = minimum(&|| None);
+        assert_eq!(minimum(&|| Some(spare())), cold);
+        let mut small = info;
+        small.height = 16;
+        assert_eq!(
+            minimum(&|| Some(super::super::RetainedPicture::for_test(9, small, None))),
+            cold
+        );
+        let poisoned = spare();
+        let reused = pointer(&poisoned);
+        let mut frame = Frame::allocate(&inputs[0], None, 0, usize::MAX, None, Some(poisoned))?;
+        assert_eq!(frame.planes[0].as_ptr(), reused);
+        assert!(
+            frame
+                .cells
+                .iter()
+                .all(|cell| cell.reconstructed == 0 && cell.mode.is_none())
+        );
+        let mut budget = BUDGET;
+        frame.decode(inputs[0], &mut budget, 0, usize::MAX)?;
+        assert_eq!(budget, serial_budget);
+        assert_same_tiles(&frame, &serial);
         Ok(())
     }
 

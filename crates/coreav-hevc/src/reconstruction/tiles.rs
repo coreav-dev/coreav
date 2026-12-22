@@ -4,7 +4,10 @@ use super::{
     syntax::{Checkpoint, Contexts, Qp},
 };
 use crate::{
-    DecodeSummary, Error, IntraStats, Result, cabac::Cabac, dpb::ReferenceProvider,
+    DecodeSummary, Error, IntraStats, Result,
+    cabac::Cabac,
+    ctu::{Layout, Location},
+    dpb::ReferenceProvider,
     parser::SliceInput,
 };
 use core::ops::Range;
@@ -33,8 +36,26 @@ struct State {
 
 struct Task {
     slices: Range<usize>,
+    first: usize,
+    end: usize,
     start: u32,
     bound: u64,
+}
+
+impl Task {
+    fn substreams(&self, index: usize, count: usize) -> Range<usize> {
+        let first = if index == self.slices.start {
+            self.first
+        } else {
+            0
+        };
+        let end = if index + 1 == self.slices.end {
+            self.end
+        } else {
+            count
+        };
+        first..end
+    }
 }
 
 struct Outcome {
@@ -45,6 +66,7 @@ struct Outcome {
 
 struct Shared<'s, S> {
     slices: &'s [S],
+    ranges: &'s [Vec<Range<usize>>],
     tasks: &'s [Task],
     outcomes: &'s [Mutex<Option<Outcome>>],
     next: AtomicUsize,
@@ -72,23 +94,50 @@ fn reserve<T>(values: &mut Vec<T>, count: usize, memory: &mut Memory) -> Result<
     )
 }
 
+fn next_tile(layout: &Layout, location: Location) -> Result<Location> {
+    let [x, y] = location.tile_origin;
+    let [width, height] = location.tile_size;
+    let offset = (location.y - y) * width + location.x - x;
+    layout.at_tile_scan(location.tile_scan - offset + width * height)
+}
+
+fn units<S: SliceSource>(slices: &[S]) -> usize {
+    slices
+        .iter()
+        .map(|slice| slice.input().entry_lengths.len().saturating_add(1))
+        .fold(0, usize::saturating_add)
+}
+
 fn plan<S: SliceSource>(slices: &[S], tasks: &mut Vec<Task>) -> Result<()> {
     for (index, slice) in slices.iter().enumerate() {
         let input = slice.input();
         let bound = Cabac::max_bins(input.rbsp.len())
             .saturating_add((input.entry_lengths.len() as u64).saturating_mul(128));
-        let location = input.layout.at_raster(input.header.address)?;
+        let mut location = input.layout.at_raster(input.header.address)?;
         let starts_tile = location.tile_origin == [location.x, location.y];
         match tasks.last_mut() {
             Some(task) if input.header.dependent || !starts_tile => {
                 task.slices.end = index + 1;
+                task.end = 1;
                 task.bound = task.bound.saturating_add(bound);
             }
             _ => tasks.push(Task {
                 slices: index..index + 1,
+                first: 0,
+                end: 1,
                 start: location.tile_scan,
                 bound,
             }),
+        }
+        for substream in 1..=input.entry_lengths.len() {
+            location = next_tile(input.layout, location)?;
+            tasks.push(Task {
+                slices: index..index + 1,
+                first: substream,
+                end: substream + 1,
+                start: location.tile_scan,
+                bound,
+            });
         }
     }
     Ok(())
@@ -240,19 +289,33 @@ impl Frame {
             let mut memory = Memory::new(fixed, limit)?;
             memory.charge(self.heap_bytes()?)?;
             let mut tasks = Vec::new();
-            reserve(&mut tasks, slices.len(), &mut memory)?;
+            reserve(&mut tasks, units(slices), &mut memory)?;
             plan(slices, &mut tasks)?;
             if tasks.len() < 2 || *remaining == 0 {
                 return Err(Error::Limit("tile_tasks"));
             }
-            let scratch = slices.iter().try_fold(0usize, |most, slice| {
+            let mut ranges = Vec::new();
+            reserve(&mut ranges, slices.len(), &mut memory)?;
+            for slice in slices {
                 let input = slice.input();
-                (input.entry_lengths.len() + 1)
-                    .checked_mul(core::mem::size_of::<Range<usize>>())
-                    .and_then(|ranges| ranges.checked_add(input.scratch_bytes))
-                    .map(|bytes| most.max(bytes))
-                    .ok_or(Error::Limit("reconstruction_memory"))
-            })?;
+                memory.charge(
+                    (input.entry_lengths.len() + 1)
+                        .checked_mul(core::mem::size_of::<Range<usize>>())
+                        .ok_or(Error::Limit("reconstruction_memory"))?,
+                )?;
+                let substreams = self.substream_ranges(&input)?;
+                memory.charge(
+                    (substreams.capacity() - substreams.len())
+                        .checked_mul(core::mem::size_of::<Range<usize>>())
+                        .ok_or(Error::Limit("reconstruction_memory"))?,
+                )?;
+                ranges.push(substreams);
+            }
+            let scratch = slices
+                .iter()
+                .map(|slice| slice.input().scratch_bytes)
+                .max()
+                .unwrap_or(0);
             let frame_bytes = self.heap_bytes()?;
             let maximum = threads.min(MAX_THREADS).min(tasks.len());
             let count = (2..=maximum)
@@ -288,7 +351,7 @@ impl Frame {
                 for _ in 1..count {
                     memory.charge(STACK_BYTES)?;
                     let mut frame =
-                        Self::allocate(&first, self.reference, memory.used, limit, None)?;
+                        Self::allocate(&first, self.reference, memory.used, limit, None, None)?;
                     frame.deadline = self.deadline;
                     #[cfg(test)]
                     {
@@ -298,14 +361,15 @@ impl Frame {
                     frames.push(frame);
                 }
             }
-            Ok((tasks, outcomes, frames, memory.used, scratch))
+            Ok((tasks, ranges, outcomes, frames, memory.used, scratch))
         })();
-        let Ok((tasks, outcomes, mut frames, peak, scratch)) = setup else {
+        let Ok((tasks, ranges, outcomes, mut frames, peak, scratch)) = setup else {
             return Ok(None);
         };
         let initial = self.tile_state();
         let shared = Shared {
             slices,
+            ranges: &ranges,
             tasks: &tasks,
             outcomes: &outcomes,
             next: AtomicUsize::new(0),
@@ -348,9 +412,9 @@ impl Frame {
                 else {
                     return Ok(None);
                 };
-                if previous
-                    .is_some_and(|previous| !previous.closed || previous.next_ctu != task.start)
-                {
+                if previous.is_some_and(|previous| {
+                    previous.closed != (task.first == 0) || previous.next_ctu != task.start
+                }) {
                     return Ok(None);
                 }
                 if let Some(source) = frame.checked_sub(1).and_then(|index| frames.get(index)) {
@@ -397,7 +461,7 @@ fn work<S: SliceSource>(frame: &mut Frame, slot: usize, shared: &Shared<'_, S>) 
         }
         frame.restore(State {
             next_ctu: task.start,
-            closed: index != 0,
+            closed: index != 0 && task.first == 0,
             stats: IntraStats::default(),
             inter: InterStats::default(),
             ..shared.initial
@@ -410,23 +474,25 @@ fn work<S: SliceSource>(frame: &mut Frame, slot: usize, shared: &Shared<'_, S>) 
                 return Err(Error::Limit("tile_bins"));
             }
             let fixed = shared.fixed.saturating_sub(frame.heap_bytes()?);
-            for slice in shared
-                .slices
-                .get(task.slices.clone())
-                .ok_or(Error::Internal("tile_task"))?
-            {
-                match shared.references {
-                    Some(references) => frame.decode_full(
-                        slice.input(),
-                        references,
-                        &mut budget,
-                        fixed,
-                        shared.limit,
-                        1,
-                        None,
-                    )?,
-                    None => frame.decode(slice.input(), &mut budget, fixed, shared.limit)?,
-                };
+            for index in task.slices.clone() {
+                let input = shared
+                    .slices
+                    .get(index)
+                    .ok_or(Error::Internal("tile_task"))?
+                    .input();
+                let ranges = shared
+                    .ranges
+                    .get(index)
+                    .ok_or(Error::Internal("tile_task"))?;
+                frame.decode_substreams(
+                    input,
+                    shared.references,
+                    &mut budget,
+                    fixed,
+                    shared.limit,
+                    ranges,
+                    task.substreams(index, ranges.len()),
+                )?;
             }
             Ok(frame.tile_state())
         });

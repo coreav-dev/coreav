@@ -12,6 +12,8 @@ mod syntax;
 mod tiles;
 
 pub(crate) use parallel::Cache;
+#[cfg(test)]
+pub(crate) use parallel::WITHOUT_SPARES;
 pub(crate) use rows::{ReadSupport, ReferenceRead, RowPublisher, RowStore};
 pub(crate) use tiles::SliceSource;
 
@@ -466,7 +468,7 @@ impl Frame {
 
     pub(crate) fn new(input: &SliceInput<'_>, fixed: usize, limit: usize) -> Result<Self> {
         Self::admit(input)?;
-        Self::allocate(input, None, fixed, limit, None)
+        Self::allocate(input, None, fixed, limit, None, None)
     }
 
     pub(crate) fn new_full(
@@ -477,12 +479,25 @@ impl Frame {
         limit: usize,
         reclaim: Option<&mut dyn ReclaimMemory>,
     ) -> Result<Self> {
+        Self::new_full_reusing(input, poc, references, fixed, limit, reclaim, None)
+    }
+
+    pub(crate) fn new_full_reusing(
+        input: &SliceInput<'_>,
+        poc: i32,
+        references: References,
+        fixed: usize,
+        limit: usize,
+        reclaim: Option<&mut dyn ReclaimMemory>,
+        spare: Option<RetainedPicture>,
+    ) -> Result<Self> {
         Self::allocate(
             input,
             Some(ReferenceState { poc, references }),
             fixed,
             limit,
             reclaim,
+            spare,
         )
     }
 
@@ -492,6 +507,7 @@ impl Frame {
         fixed: usize,
         limit: usize,
         reclaim: Option<&mut dyn ReclaimMemory>,
+        spare: Option<RetainedPicture>,
     ) -> Result<Self> {
         if !input.header.first || input.header.address != 0 {
             return Err(Error::InvalidData("selected_picture_start"));
@@ -509,6 +525,35 @@ impl Frame {
         let cells = (width / 4)
             .checked_mul(height / 4)
             .ok_or(Error::Limit("picture_cells"))?;
+        let exact =
+            |length: usize, capacity: usize, wanted: usize| length == wanted && capacity == wanted;
+        let spare = spare.filter(|spare| {
+            let [y, cb, cr] = &spare.planes;
+            exact(y.len(), y.capacity(), luma)
+                && [cb, cr]
+                    .iter()
+                    .all(|plane| exact(plane.len(), plane.capacity(), chroma))
+                && exact(spare.cells.len(), spare.cells.capacity(), cells)
+        });
+        let (planes, cells) = match spare {
+            Some(RetainedPicture {
+                planes,
+                cells: mut reused,
+                ..
+            }) => {
+                memory.charge(sample_bytes(&planes, reused.capacity())?)?;
+                reused.fill(Cell::empty());
+                (planes, reused)
+            }
+            None => (
+                [
+                    memory.allocate(luma, 0)?,
+                    memory.allocate(chroma, 0)?,
+                    memory.allocate(chroma, 0)?,
+                ],
+                memory.allocate(cells, Cell::empty())?,
+            ),
+        };
         Ok(Self {
             deadline: None,
             #[cfg(test)]
@@ -517,12 +562,8 @@ impl Frame {
             index: input.index,
             info: input.picture,
             depth: BitDepth::new(input.picture.bit_depth as u8)?,
-            planes: [
-                memory.allocate(luma, 0)?,
-                memory.allocate(chroma, 0)?,
-                memory.allocate(chroma, 0)?,
-            ],
-            cells: memory.allocate(cells, Cell::empty())?,
+            planes,
+            cells,
             filter_ctus: memory.allocate(input.sps.ctu_count as usize, filter::Ctu::default())?,
             filtered: false,
             next_ctu: 0,

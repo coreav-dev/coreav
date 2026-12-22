@@ -111,6 +111,11 @@ impl Samples {
     }
 }
 
+pub(crate) enum Event<'a> {
+    Output(Emission<'a>),
+    Release(Box<RetainedPicture>),
+}
+
 pub(crate) struct Emission<'a> {
     pub(crate) event: OutputEvent,
     pub(crate) picture: Option<&'a RetainedPicture>,
@@ -522,10 +527,7 @@ impl Dpb {
         Ok(())
     }
 
-    pub(crate) fn resume(
-        &mut self,
-        mut emit: impl FnMut(Emission<'_>) -> Result<()>,
-    ) -> Result<()> {
+    pub(crate) fn resume(&mut self, mut emit: impl FnMut(Event<'_>) -> Result<()>) -> Result<()> {
         if self.state != State::Reading {
             return Err(Error::InvalidData("DPB session ended"));
         }
@@ -536,7 +538,7 @@ impl Dpb {
         result
     }
 
-    fn resume_picture(&mut self, emit: &mut impl FnMut(Emission<'_>) -> Result<()>) -> Result<()> {
+    fn resume_picture(&mut self, emit: &mut impl FnMut(Event<'_>) -> Result<()>) -> Result<()> {
         let Some(pending) = self.pending.as_ref() else {
             return Ok(());
         };
@@ -565,7 +567,7 @@ impl Dpb {
         &mut self,
         nal: NalHeader,
         header: &SliceHeader,
-        mut emit: impl FnMut(Emission<'_>) -> Result<()>,
+        mut emit: impl FnMut(Event<'_>) -> Result<()>,
     ) -> Result<()> {
         if self.state != State::Reading {
             return Err(Error::InvalidData("DPB session ended"));
@@ -604,7 +606,7 @@ impl Dpb {
         header: &SliceHeader,
         sps: &Sps,
         limits: &Limits,
-        mut emit: impl FnMut(Emission<'_>) -> Result<()>,
+        mut emit: impl FnMut(Event<'_>) -> Result<()>,
     ) -> Result<PictureOrder> {
         if self.state != State::Reading {
             return Err(Error::InvalidData("DPB session ended"));
@@ -616,10 +618,7 @@ impl Dpb {
         result
     }
 
-    pub(crate) fn finish(
-        &mut self,
-        mut emit: impl FnMut(Emission<'_>) -> Result<()>,
-    ) -> Result<()> {
+    pub(crate) fn finish(&mut self, mut emit: impl FnMut(Event<'_>) -> Result<()>) -> Result<()> {
         if self.state != State::Reading {
             return Err(Error::InvalidData("DPB session ended"));
         }
@@ -640,7 +639,7 @@ impl Dpb {
         h: &SliceHeader,
         s: &Sps,
         limits: &Limits,
-        emit: &mut impl FnMut(Emission<'_>) -> Result<()>,
+        emit: &mut impl FnMut(Event<'_>) -> Result<()>,
     ) -> Result<PictureOrder> {
         self.current_references = References::default();
         if self.pending.is_some() {
@@ -780,7 +779,7 @@ impl Dpb {
             self.stsa = [None; 7];
             self.last_lower_tid = [None; 7];
         } else {
-            self.remove_unused();
+            self.remove_unused(emit)?;
             while self.fullness() >= capacity || self.must_bump(reorder, latency) {
                 self.bump(emit)?;
             }
@@ -1223,14 +1222,26 @@ impl Dpb {
         ]
     }
 
-    fn remove_unused(&mut self) {
-        for p in &mut self.pictures {
-            if p.as_ref()
+    fn remove_unused(&mut self, emit: &mut impl FnMut(Event<'_>) -> Result<()>) -> Result<()> {
+        for slot in &mut self.pictures {
+            if !slot
+                .as_ref()
                 .is_some_and(|p| !p.output && p.reference == Reference::Unused)
             {
-                *p = None;
+                continue;
+            }
+            let samples = match slot.take().map(|picture| picture.samples) {
+                Some(Samples::Owned(samples)) => Some(samples),
+                Some(Samples::Shared(publication)) => Arc::try_unwrap(publication)
+                    .ok()
+                    .and_then(|mut publication| publication.take_picture()),
+                _ => None,
+            };
+            if let Some(samples) = samples {
+                emit(Event::Release(Box::new(samples)))?;
             }
         }
+        Ok(())
     }
 
     fn store(&mut self, picture: Picture) -> Result<()> {
@@ -1257,7 +1268,7 @@ impl Dpb {
         &mut self,
         reorder: usize,
         latency: Option<u64>,
-        emit: &mut impl FnMut(Emission<'_>) -> Result<()>,
+        emit: &mut impl FnMut(Event<'_>) -> Result<()>,
     ) -> Result<()> {
         while self.must_bump(reorder, latency) {
             let picture = self
@@ -1277,7 +1288,7 @@ impl Dpb {
         Ok(())
     }
 
-    fn bump(&mut self, emit: &mut impl FnMut(Emission<'_>) -> Result<()>) -> Result<()> {
+    fn bump(&mut self, emit: &mut impl FnMut(Event<'_>) -> Result<()>) -> Result<()> {
         let index = self.next_output()?;
         let picture = self
             .pictures
@@ -1295,7 +1306,7 @@ impl Dpb {
         if self.last_output.is_some_and(|poc| picture.event.poc <= poc) {
             return Err(Error::InvalidData("output POC order"));
         }
-        emit(Emission {
+        emit(Event::Output(Emission {
             event: picture.event,
             picture: picture.samples.as_ref(),
             dpb: self,
@@ -1303,7 +1314,7 @@ impl Dpb {
                 Samples::Shared(publication) => Some(publication),
                 _ => None,
             },
-        })?;
+        }))?;
         #[cfg(hevc_thread_diagnostics)]
         crate::thread_diagnostics::output_event(
             picture.event,
@@ -1318,15 +1329,14 @@ impl Dpb {
             .and_then(Option::as_mut)
             .ok_or(Error::Internal("DPB output picture"))?
             .output = false;
-        self.remove_unused();
-        Ok(())
+        self.remove_unused(emit)
     }
 
     fn prior_output(
         &mut self,
         nal: NalHeader,
         header: &SliceHeader,
-        emit: &mut impl FnMut(Emission<'_>) -> Result<()>,
+        emit: &mut impl FnMut(Event<'_>) -> Result<()>,
     ) -> Result<()> {
         if self.pending.is_some() {
             return Err(Error::InvalidData("unfinished DPB picture"));
@@ -1339,7 +1349,7 @@ impl Dpb {
         }
     }
 
-    fn drain(&mut self, emit: &mut impl FnMut(Emission<'_>) -> Result<()>) -> Result<()> {
+    fn drain(&mut self, emit: &mut impl FnMut(Event<'_>) -> Result<()>) -> Result<()> {
         if self.pending.is_some() {
             return Err(Error::InvalidData("unfinished DPB picture"));
         }
@@ -1535,21 +1545,36 @@ mod tests {
         }
     }
 
+    fn outputs(
+        mut emit: impl FnMut(Emission<'_>) -> Result<()>,
+    ) -> impl FnMut(Event<'_>) -> Result<()> {
+        move |event| match event {
+            Event::Output(emission) => emit(emission),
+            Event::Release(_) => Ok(()),
+        }
+    }
+
     fn push(dpb: &mut Dpb, kind: u8, h: &SliceHeader, s: &Sps) -> Result<Vec<OutputEvent>> {
         let mut events = Vec::new();
-        dpb.picture(nal(kind), h, s, &Limits::default(), |event| {
-            events.push(event.event);
-            Ok(())
-        })?;
+        dpb.picture(
+            nal(kind),
+            h,
+            s,
+            &Limits::default(),
+            outputs(|event| {
+                events.push(event.event);
+                Ok(())
+            }),
+        )?;
         Ok(events)
     }
 
     fn finish(dpb: &mut Dpb) -> Result<Vec<OutputEvent>> {
         let mut events = Vec::new();
-        dpb.finish(|event| {
+        dpb.finish(outputs(|event| {
             events.push(event.event);
             Ok(())
-        })?;
+        }))?;
         Ok(events)
     }
 
@@ -1580,13 +1605,13 @@ mod tests {
             Some(index as i64),
         ))?;
         let mut events = Vec::new();
-        dpb.resume(|emission| {
+        dpb.resume(outputs(|emission| {
             let picture = emission.picture.ok_or(Error::InvalidData("test samples"))?;
             assert_eq!(picture.index(), emission.event.picture_index);
             assert_eq!(picture.timestamp(), Some(picture.index() as i64));
             events.push(emission.event);
             Ok(())
-        })?;
+        }))?;
         Ok(events)
     }
 
@@ -1614,7 +1639,7 @@ mod tests {
         assert!(dpb.reference(identity).is_err());
         assert_eq!(dpb.last_output, None);
         let mut events = Vec::new();
-        dpb.resume(|emission| {
+        dpb.resume(outputs(|emission| {
             let picture = emission.picture.ok_or(Error::InvalidData("test samples"))?;
             assert_eq!(picture.index(), 0);
             assert_eq!(picture.timestamp(), Some(123));
@@ -1629,7 +1654,7 @@ mod tests {
             );
             events.push(emission.event);
             Ok(())
-        })?;
+        }))?;
         assert_eq!(pocs(&events), [0]);
         assert_eq!(dpb.reference(identity)?.index(), 0);
         assert_eq!(dpb.heap_bytes()?, bytes);
@@ -1700,10 +1725,10 @@ mod tests {
                         dpb.attach(RetainedPicture::for_test(0, info(&s), None))?;
                     }
                     let mut calls = 0;
-                    let mut emit = |_: Emission<'_>| {
+                    let mut emit = outputs(|_: Emission<'_>| {
                         calls += 1;
                         Ok(())
-                    };
+                    });
                     let result = match operation {
                         0 => dpb
                             .picture(nal(1), &header(1, &[]), &s, &Limits::default(), &mut emit)
@@ -1716,6 +1741,7 @@ mod tests {
                             dpb.start_cvsg(nal(19), &h, &mut emit)
                         }
                     };
+                    drop(emit);
                     assert_eq!(result, Err(Error::InvalidData("unfinished DPB picture")));
                     assert_eq!(calls, 0);
                     assert_eq!(dpb.heap_bytes()?, 0);
@@ -1875,11 +1901,11 @@ mod tests {
             }
             assert!(dpb.heap_bytes()? > 0);
             let mut calls = 0;
-            let mut fail = |emission: Emission<'_>| {
+            let mut fail = outputs(|emission: Emission<'_>| {
                 assert!(emission.picture.is_some());
                 calls += 1;
                 Err(Error::Limit("test callback"))
-            };
+            });
             let result = match operation {
                 0 => dpb.resume(&mut fail),
                 1 => dpb
@@ -1892,6 +1918,7 @@ mod tests {
                     Err(Error::Limit("test callback"))
                 }
             };
+            drop(fail);
             assert_eq!(result, Err(Error::Limit("test callback")));
             assert_eq!(calls, usize::from(operation != 4));
             assert_eq!(dpb.heap_bytes()?, 0);
@@ -1919,11 +1946,15 @@ mod tests {
                 dpb.end_sequence();
             }
             let mut events = Vec::new();
-            dpb.start_cvsg(nal(kind), &next, |emission| {
-                assert_eq!(emission.picture.map(RetainedPicture::index), Some(0));
-                events.push(emission.event);
-                Ok(())
-            })?;
+            dpb.start_cvsg(
+                nal(kind),
+                &next,
+                outputs(|emission| {
+                    assert_eq!(emission.picture.map(RetainedPicture::index), Some(0));
+                    events.push(emission.event);
+                    Ok(())
+                }),
+            )?;
             assert_eq!(events.len(), usize::from(kind != 21 && !discard));
             assert_eq!(dpb.heap_bytes()?, 0);
             assert_eq!(dpb.fullness(), 0);
@@ -2482,10 +2513,16 @@ mod tests {
         let mut n = nal(1);
         n.temporal_id = 1;
         let mut output = Vec::new();
-        let order = dpb.picture(n, &header(1, &[]), &s, &Limits::default(), |event| {
-            output.push(event.event);
-            Ok(())
-        })?;
+        let order = dpb.picture(
+            n,
+            &header(1, &[]),
+            &s,
+            &Limits::default(),
+            outputs(|event| {
+                output.push(event.event);
+                Ok(())
+            }),
+        )?;
         assert!(order.output);
         assert_eq!(output.first().map(|e| e.picture_index), Some(2));
         Ok(())

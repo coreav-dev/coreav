@@ -184,8 +184,12 @@ impl Producer {
                 return Err(Error::Unsupported("raster_picture_layout"));
             }
             let window = &mut self.window;
-            self.frame
-                .traverse_slice(&input, &ranges, remaining, |frame, slice, cabac| {
+            self.frame.traverse_slice(
+                &input,
+                &ranges,
+                0..ranges.len(),
+                remaining,
+                |frame, slice, cabac| {
                     let location = frame.decode_ctu_rows(
                         &input,
                         Some(references),
@@ -201,7 +205,8 @@ impl Producer {
                         window.row_complete(frame, sink)?;
                     }
                     Ok(location)
-                })?;
+                },
+            )?;
             if self.frame.complete() {
                 self.window.filter_band(&mut self.frame, sink)?;
                 self.frame.filtered = true;

@@ -478,6 +478,10 @@ fn stream_kind(chain: bool, kind: u32) -> Result<Vec<Vec<u8>>> {
 }
 
 fn stream_kind_reorder(chain: bool, kind: u32, reorder: u32) -> Result<Vec<Vec<u8>>> {
+    stream_pictures(chain, kind, reorder, 2)
+}
+
+fn stream_pictures(chain: bool, kind: u32, reorder: u32, pictures: u32) -> Result<Vec<Vec<u8>>> {
     let fixture = pcm::pcm_fixture(8, 8, false)?;
     assert_eq!(fixture.planes.map(|plane| plane.len()), [64, 16, 16]);
     let mut vps = Writer::default();
@@ -531,7 +535,7 @@ fn stream_kind_reorder(chain: bool, kind: u32, reorder: u32) -> Result<Vec<Vec<u
         fixture.sets[2].clone(),
         fixture.nal,
     ];
-    for poc in 1..=2 {
+    for poc in 1..=pictures {
         let mut header = Writer::default();
         header.flag(true);
         header.ue(0);
@@ -1866,6 +1870,142 @@ fn tiled_row_pictures_decode_identically_at_every_thread_count() -> Result<()> {
         assert_eq!(result.map(semantic), serial.map(semantic));
         assert_eq!(output, expected);
     }
+    Ok(())
+}
+
+#[test]
+fn released_pictures_lend_their_buffers_to_the_next_picture() -> Result<()> {
+    let nals = stream_pictures(true, 1, 1, 8)?;
+    let limits = DecodeLimits {
+        threads: 1,
+        ..DecodeLimits::default()
+    };
+    let (serial, expected) = decode(&nals, false, limits, None);
+    let expected_summary = semantic(serial?);
+    assert_eq!(expected.len(), 9);
+    for (threads, scheduled) in [(1, false), (2, true), (4, true)] {
+        let mut decoder = test_decoder(DecodeLimits { threads, ..limits });
+        let mut output = Vec::new();
+        let mut spares = 0;
+        let result = (|| {
+            for (index, nal) in nals.iter().enumerate() {
+                let mut emit = |picture: DecodedPicture<'_>, _: &mut OutputMemory<'_>| {
+                    capture(picture, &mut output);
+                    Ok(())
+                };
+                if scheduled {
+                    decoder.read_nal_scheduled(
+                        nal,
+                        Some(index as i64),
+                        Some(index as u64),
+                        &mut emit,
+                    )?;
+                } else {
+                    decoder.read_nal_with_origin(
+                        nal,
+                        Some(index as i64),
+                        index as u64,
+                        &mut emit,
+                    )?;
+                }
+                spares = decoder
+                    .session
+                    .first()
+                    .map_or(0, |session| session.pictures.frame.cache.spares());
+            }
+            decoder.finish(|picture| {
+                capture(picture, &mut output);
+                Ok(())
+            })
+        })();
+        assert_eq!(semantic(result?), expected_summary, "threads={threads}");
+        assert_eq!(output, expected, "threads={threads}");
+        assert!(spares > 0, "threads={threads}");
+    }
+    Ok(())
+}
+
+#[test]
+fn lent_picture_buffers_leave_the_smallest_accepted_memory_limit_unchanged() -> Result<()> {
+    let smallest = |nals: &[Vec<u8>], scheduled: bool, threads: usize, spares: bool| {
+        crate::reconstruction::WITHOUT_SPARES.with(|without| without.set(!spares));
+        let accepted = |max_memory_bytes| {
+            let limits = DecodeLimits {
+                threads,
+                max_memory_bytes,
+                ..DecodeLimits::default()
+            };
+            decode(nals, scheduled, limits, None).0.is_ok()
+        };
+        let (mut low, mut high) = (0usize, 1usize << 30);
+        assert!(accepted(high));
+        while low + 1 < high {
+            let middle = low + (high - low) / 2;
+            if accepted(middle) {
+                high = middle;
+            } else {
+                low = middle;
+            }
+        }
+        crate::reconstruction::WITHOUT_SPARES.with(|without| without.set(false));
+        high
+    };
+    for nals in [
+        stream_pictures(true, 1, 1, 8)?,
+        stream_pictures(false, 1, 3, 8)?,
+    ] {
+        for threads in [1, 2, 4] {
+            for scheduled in [false, true] {
+                assert_eq!(
+                    smallest(&nals, scheduled, threads, true),
+                    smallest(&nals, scheduled, threads, false),
+                    "threads={threads} scheduled={scheduled}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn spare_pictures_count_as_retained_memory_and_yield_to_mandatory_charges() -> Result<()> {
+    let info = PictureInfo {
+        width: 64,
+        height: 32,
+        visible_width: 64,
+        visible_height: 32,
+        bit_depth: 8,
+        profile_idc: 1,
+        ctb_log2: 4,
+        tiles: false,
+        wpp: false,
+        conformance_window: [0; 4],
+        vui: Default::default(),
+    };
+    let spare = RetainedPicture::for_test(0, info, None);
+    let bytes = spare.heap_bytes()? + core::mem::size_of::<RetainedPicture>();
+    let mut cache = Cache::default();
+    assert_eq!(cache.bytes()?, 0);
+    cache.keep_spare(Box::new(spare));
+    cache.keep_spare(Box::new(RetainedPicture::for_test(1, info, None)));
+    assert_eq!(cache.bytes()?, bytes);
+    cache.clear_workers();
+    assert_eq!(cache.bytes()?, bytes);
+    assert_eq!(
+        cache.retained_bytes(1000, 1000 + bytes)?,
+        bytes,
+        "a spare that fits stays retained"
+    );
+    assert_eq!(cache.bytes()?, bytes);
+    assert_eq!(cache.retained_bytes(1001, 1000 + bytes)?, 0);
+    assert_eq!(cache.bytes()?, 0);
+    assert!(cache.take_spare().is_none());
+    cache.keep_spare(Box::new(RetainedPicture::for_test(2, info, None)));
+    assert_eq!(cache.take_spare().map(|picture| picture.index()), Some(2));
+    assert_eq!(cache.bytes()?, 0);
+    cache.keep_spare(Box::new(RetainedPicture::for_test(3, info, None)));
+    cache.clear();
+    assert_eq!(cache.bytes()?, 0);
     Ok(())
 }
 
