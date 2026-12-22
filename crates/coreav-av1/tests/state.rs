@@ -1,7 +1,8 @@
 //! Stream state and the specification's conformance requirements on
 //! hand-built OBUs: recovery after a lost or bad tile group, frame ids and
 //! `showable_frame` for `show_existing_frame` (6.8.2), whole frame OBUs
-//! (6.11.1), and payloads that must be read to their end.
+//! (6.11.1), and payloads that must be read to their end. Frame ids are
+//! three bits here, deltas two.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -271,4 +272,76 @@ fn a_tile_list_ends_after_its_entries() {
         p.read_obu(&obu(TILE_LIST, &[valid.as_slice(), &[0x42]].concat()))
             .is_err()
     );
+}
+
+/// A shown key frame with frame id `id`, then a temporal delimiter.
+fn with_shown_key(id: u32) -> Parser {
+    let mut p = Parser::new(Limits::default());
+    p.read_obu(&sequence(64)).unwrap();
+    p.read_obu(&obu(FRAME_HEADER, &payload(&header(0, true, false, id, 1))))
+        .unwrap();
+    p.read_obu(&obu(TILE_GROUP, &[0x80])).unwrap();
+    p.read_obu(&obu(TD, &[])).unwrap();
+    p
+}
+
+#[test]
+fn a_frame_id_follows_the_previous_one_modulo_its_width() {
+    for (id, accept) in [(0, true), (7, false), (3, false)] {
+        let mut p = with_shown_key(7);
+        let read = p.read_obu(&obu(FRAME_HEADER, &payload(&header(2, false, true, id, 1))));
+        assert_eq!(read.is_ok(), accept, "{id}: {read:?}");
+    }
+}
+
+#[test]
+fn each_reference_has_the_frame_id_its_delta_gives() {
+    for (delta, accept) in [(0, true), (1, false)] {
+        let mut p = with_shown_key(1);
+        let mut fields = vec![
+            (0, 1),
+            (1, 2),
+            (1, 1),
+            (1, 1),
+            (1, 1),
+            (2, 3),
+            (0, 1),
+            (1, 8),
+        ];
+        for i in 0..7 {
+            fields.extend([(0, 3), (if i == 6 { delta } else { 0 }, 2)]);
+        }
+        fields.extend([(0, 1), (0, 1), (1, 1), (0, 1), (1, 1)]);
+        fields.extend([
+            (32, 8),
+            (0, 3),
+            (0, 1),
+            (0, 1),
+            (0, 1),
+            (0, 12),
+            (0, 3),
+            (0, 1),
+            (0, 1),
+            (0, 1),
+            (0, 1),
+            (0, 7),
+        ]);
+        let read = p.read_obu(&obu(FRAME_HEADER, &payload(&fields)));
+        assert_eq!(read.is_ok(), accept, "{delta}: {read:?}");
+    }
+}
+
+#[test]
+fn a_hidden_key_frame_is_shown_once_whatever_slot_names_it() {
+    let mut p = with_shown_key(1);
+    p.read_obu(&obu(FRAME_HEADER, &payload(&header(0, false, true, 2, 1))))
+        .unwrap();
+    p.read_obu(&obu(TILE_GROUP, &[0x80])).unwrap();
+    assert!(matches!(
+        p.read_obu(&show_existing(2)),
+        Ok((Obu::FrameHeader { shown: Some(_) }, _))
+    ));
+    p.read_obu(&obu(TD, &[])).unwrap();
+    let from_another_slot = obu(FRAME_HEADER, &payload(&[(1, 1), (1, 3), (2, 3)]));
+    assert!(p.read_obu(&from_another_slot).is_err());
 }
