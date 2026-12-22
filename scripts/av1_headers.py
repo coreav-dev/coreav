@@ -607,7 +607,7 @@ def picture_dispositions(dispositions, samples, outputs, oracle_md5s, required, 
         if state != 'final':
             problems.append(f'frame {frame}: tiles decoded but samples {state}')
             continue
-        if output is not True:
+        if output is False or output == SHOWN_EXISTING:
             why = 'not output' if output is False else SHOWN_EXISTING
             if frame in output_of:
                 problems.append(f'frame {frame}: samples given out, but the oracle does not output the frame '

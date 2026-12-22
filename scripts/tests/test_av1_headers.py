@@ -247,6 +247,13 @@ class Pictures(unittest.TestCase):
         equal, listed, problems = self.compare(samples, True, facts=facts, outputs=[0, 1, None, 3])
         self.assertEqual((equal, listed, len(problems)), (2, [], 1))
 
+    def test_an_intra_frame_the_trace_gives_no_output_fact_for_is_compared(self):
+        samples = {0: ('final', 'a'), 2: ('final', 'c'), 3: ('final', 'd')}
+        facts = [(True, True), (False, True), (True, None), (True, True)]
+        self.assertEqual(self.compare(samples, False, facts=facts), (3, [], []))
+        equal, listed, problems = self.compare(samples, False, facts=facts, outputs=[0, 1, None, 3])
+        self.assertEqual((equal, listed, len(problems)), (2, [], 1))
+
     def test_an_intra_frame_the_oracle_does_not_show_is_a_problem_when_given_out(self):
         samples = {0: ('final', 'a'), 2: ('final', 'c'), 3: ('final', 'd')}
         facts = [(True, True), (False, True), (True, False), (True, True)]
