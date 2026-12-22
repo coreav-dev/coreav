@@ -1,6 +1,6 @@
 name: av1-conformance
 
-# Gates G1 to G3 of docs/design/av1-decoder.md: every published test
+# Gates G1 to G4 of docs/design/av1-decoder.md: every published test
 # vector of crates/coreav-av1/tests/data/vectors.json, fetched from AOM's
 # test data bucket and checked against the SHA-256 the manifest pins, through
 # the crate's OBU reader and tile decoder, with the frames each outputs
@@ -8,7 +8,7 @@ name: av1-conformance
 # shown frame of those vectors and of the streams scripts/av1_headers.py
 # generates, against the pinned oracle's trace_headers log and ffprobe frame
 # list, with the tiles of their intra frames decoded and the samples of the
-# intra frames it reconstructs against the oracle's frame MD5s. Also checks
+# intra frames it reconstructs and filters against the oracle's frame MD5s. Also checks
 # that crates/coreav-av1/src/cdf.rs and tables.rs and
 # crates/coreav-kernels-av1/src/tables.rs are what
 # crates/coreav-av1/tools/gen_cdfs.py and gen_tables.py read from the
@@ -92,8 +92,8 @@ jobs:
       - name: Generate the streams
         run: python3 -I scripts/av1_headers.py generate --oracle-bin "$RUNNER_TEMP/oracle" --out "$RUNNER_TEMP/av1-generated"
       # Random intra frames whose tiles are encoded from random symbols,
-      # each meeting the range requirements of section 7.13.2: tools and
-      # settings encoders rarely use (crates/coreav-av1/src/tile/tests/random_streams.rs).
+      # each meeting the range requirements of section 7.13.2, with random
+      # loop filter and CDEF settings: tools and settings encoders rarely use (crates/coreav-av1/src/tile/tests/random_streams.rs).
       # The test fails unless the frames reach palettes, intra block copy and
       # every transform type of intra block copy blocks, and prints the counts.
       - name: Generate the random intra frames
@@ -105,7 +105,7 @@ jobs:
           set -euo pipefail
           cargo test --locked --release -p coreav-av1 --lib write_random_streams -- --ignored --exact --nocapture \
             tile::tests::random_streams::write_random_streams
-          written=$(find "$COREAV_AV1_RANDOM_OUT" -name 'filters-off-random-*.ivf' | wc -l)
+          written=$(find "$COREAV_AV1_RANDOM_OUT" -name 'filtered-random-*.ivf' | wc -l)
           if [ "$written" -ne "$COREAV_AV1_RANDOM_COUNT" ]; then
             echo "::error::$written random frames written, $COREAV_AV1_RANDOM_COUNT expected"
             exit 1

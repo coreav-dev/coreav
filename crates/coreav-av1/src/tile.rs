@@ -126,8 +126,9 @@ impl ModeInfo {
     }
 }
 
-/// The per-frame arrays that tiles write and read: the mode info of each
-/// 4x4 block and `cdef_idx` of each 64x64 block.
+/// The per-frame arrays that tiles write and read and the in-loop filters
+/// read: the mode info of each 4x4 block, `cdef_idx` of each 64x64 block,
+/// `DeltaLFs` and `LoopfilterTxSizes`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FrameBlocks {
     mi_rows: usize,
@@ -137,6 +138,11 @@ pub(crate) struct FrameBlocks {
     uv_mode: Vec<u8>,
     cdef_cols: usize,
     cdef_idx: Vec<i8>,
+    /// `DeltaLFs`, each within `MAX_LOOP_FILTER` of 0.
+    delta_lf: Vec<[i8; FRAME_LF_COUNT]>,
+    /// `LoopfilterTxSizes` per plane, each indexed by the plane's 4x4 rows
+    /// and columns with a row length of `mi_cols`.
+    lf_tx_size: [Vec<u8>; 3],
 }
 
 impl FrameBlocks {
@@ -151,6 +157,12 @@ impl FrameBlocks {
             uv_mode: filled(mi_rows.checked_mul(mi_cols), 0)?,
             cdef_cols,
             cdef_idx: filled(mi_rows.div_ceil(16).checked_mul(cdef_cols), -1)?,
+            delta_lf: filled(mi_rows.checked_mul(mi_cols), [0; FRAME_LF_COUNT])?,
+            lf_tx_size: [
+                filled(mi_rows.checked_mul(mi_cols), 0)?,
+                filled(mi_rows.checked_mul(mi_cols), 0)?,
+                filled(mi_rows.checked_mul(mi_cols), 0)?,
+            ],
         })
     }
 
@@ -209,6 +221,90 @@ impl FrameBlocks {
                 .skip(start)
                 .take(cols)
                 .for_each(|m| *m = mode);
+        }
+    }
+
+    /// `MiRows` and `MiCols`.
+    pub(crate) fn mi_dims(&self) -> (usize, usize) {
+        (self.mi_rows, self.mi_cols)
+    }
+
+    /// `cdef_idx[ row ][ col ]`, -1 outside the frame.
+    pub(crate) fn cdef_idx(&self, row: usize, col: usize) -> i8 {
+        if row >= self.mi_rows || col >= self.mi_cols {
+            return -1;
+        }
+        self.cdef_idx
+            .get((row / 16) * self.cdef_cols + col / 16)
+            .copied()
+            .unwrap_or(-1)
+    }
+
+    /// `DeltaLFs[ row ][ col ]`, 0 outside the frame.
+    pub(crate) fn delta_lf(&self, row: usize, col: usize) -> [i8; FRAME_LF_COUNT] {
+        if row < self.mi_rows && col < self.mi_cols {
+            at(&self.delta_lf, row * self.mi_cols + col)
+        } else {
+            [0; FRAME_LF_COUNT]
+        }
+    }
+
+    /// Sets `DeltaLFs` over the 4x4 blocks of a `rows` by `cols` area that
+    /// lie inside the frame.
+    fn fill_delta_lf(
+        &mut self,
+        row: usize,
+        col: usize,
+        rows: usize,
+        cols: usize,
+        delta: [i8; FRAME_LF_COUNT],
+    ) {
+        let cols = cols.min(self.mi_cols.saturating_sub(col));
+        for r in row..(row + rows).min(self.mi_rows) {
+            let start = r * self.mi_cols + col;
+            self.delta_lf
+                .iter_mut()
+                .skip(start)
+                .take(cols)
+                .for_each(|d| *d = delta);
+        }
+    }
+
+    /// `LoopfilterTxSizes[ plane ][ row ][ col ]`, in the plane's 4x4
+    /// rows and columns; `TX_4X4` outside the frame.
+    pub(crate) fn lf_tx_size(&self, plane: usize, row: usize, col: usize) -> usize {
+        if row < self.mi_rows && col < self.mi_cols {
+            self.lf_tx_size
+                .get(plane)
+                .map_or(TX_4X4, |p| usize::from(at(p, row * self.mi_cols + col)))
+        } else {
+            TX_4X4
+        }
+    }
+
+    /// Sets `LoopfilterTxSizes[ plane ]` over a `rows` by `cols` area of
+    /// the plane's 4x4 blocks from `(row, col)`, where it lies inside the
+    /// frame.
+    pub(crate) fn fill_lf_tx_size(
+        &mut self,
+        plane: usize,
+        row: usize,
+        col: usize,
+        rows: usize,
+        cols: usize,
+        tx_sz: usize,
+    ) {
+        let mi_cols = self.mi_cols;
+        let cols = cols.min(mi_cols.saturating_sub(col));
+        let Some(sizes) = self.lf_tx_size.get_mut(plane) else {
+            return;
+        };
+        for r in row..(row + rows).min(self.mi_rows) {
+            sizes
+                .iter_mut()
+                .skip(r * mi_cols + col)
+                .take(cols)
+                .for_each(|s| *s = tx_sz as u8);
         }
     }
 
@@ -687,6 +783,8 @@ impl<S: Symbols> Tile<'_, S> {
             };
         });
         self.store_palettes(&b, bw4, bh4);
+        let delta_lf = self.delta_lf.map(|d| d as i8);
+        self.blocks.fill_delta_lf(r, c, bh4, bw4, delta_lf);
         if has_chroma {
             self.blocks.fill_uv_mode(r, c, bh4, bw4, b.uv_mode as u8);
         }

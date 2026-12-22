@@ -59,13 +59,15 @@ RESTORATION = [
     "Sgrproj_Xqd_Mid", "Sgrproj_Xqd_Min", "Sgrproj_Xqd_Max", "Sgr_Params",
 ]
 RECONSTRUCTION = ["Dc_Qlookup", "Ac_Qlookup", "Qm_Offset", "Quantizer_Matrix", "Mode_To_Angle"]
-TABLES = GEOMETRY + MODES + PALETTE + COEFFS + SCANS + RESTORATION + RECONSTRUCTION
+FILTERS = ["Cdef_Uv_Dir"]
+TABLES = GEOMETRY + MODES + PALETTE + COEFFS + SCANS + RESTORATION + RECONSTRUCTION + FILTERS
 
 # The tables of the pixel kernels (crates/coreav-kernels-av1/src/tables.rs).
 KERNEL_TABLES = (
     ["Cos128_Lookup", "Transform_Row_Shift", "Dr_Intra_Derivative", "Intra_Filter_Taps", "Intra_Edge_Kernel"]
     + [f"Sm_Weights_Tx_{n}x{n}" for n in (4, 8, 16, 32, 64)]
     + ["Subpel_Filters"]
+    + ["Div_Table", "Cdef_Pri_Taps", "Cdef_Sec_Taps", "Cdef_Directions"]
 )
 KERNEL_CONSTANTS = ["INTRA_FILTER_SCALE_BITS", "INTRA_EDGE_TAPS"]
 # Constants the specification gives in a table of two columns, Symbol and
@@ -106,7 +108,7 @@ CONSTANTS = [
     "NUM_BASE_LEVELS", "COEFF_BASE_RANGE", "BR_CDF_SIZE", "SIG_COEF_CONTEXTS",
     "SIG_COEF_CONTEXTS_EOB", "SIG_REF_DIFF_OFFSET_NUM",
     # Segmentation, deltas and filters.
-    "SEG_LVL_SKIP", "DELTA_Q_SMALL", "DELTA_LF_SMALL", "MAX_LOOP_FILTER",
+    "SEG_LVL_SKIP", "SEG_LVL_ALT_LF_Y_V", "NEARESTMV", "DELTA_Q_SMALL", "DELTA_LF_SMALL", "MAX_LOOP_FILTER",
     "FRAME_LF_COUNT", "RESTORE_NONE", "RESTORE_WIENER", "RESTORE_SGRPROJ", "SUPERRES_NUM",
     "SGRPROJ_PARAMS_BITS", "SGRPROJ_PRJ_SUBEXP_K", "SGRPROJ_PRJ_BITS", "MI_SIZE",
     # Reconstruction: transform sizes, intra modes, angles and CFL signs.
@@ -236,11 +238,12 @@ DOCS = {
         "//! reconstruction read: block and transform geometry, mode and transform",
         "//! type mappings, the palette color contexts, the coefficient context",
         "//! offsets, the scans, the loop restoration limits, the quantizer lookups",
-        "//! and matrices, and the intra prediction angles.",
+        "//! and matrices, the intra prediction angles and the CDEF chroma directions.",
     ],
     "kernels": [
         "//! The specification's constants and lookup tables that the inverse",
-        "//! transforms, the intra predictors and block inter prediction read.",
+        "//! transforms, the intra predictors, block inter prediction and the",
+        "//! in-loop filters read.",
     ],
 }
 

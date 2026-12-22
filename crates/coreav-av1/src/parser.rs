@@ -4,12 +4,13 @@
 
 use crate::bits::BitReader;
 use crate::error::{Error, Result};
+use crate::filter::{applies_every_process, loop_filter_and_cdef};
 use crate::frame::{Context, FrameHeader, FrameType};
 use crate::limits::Limits;
 use crate::metadata::Metadata;
 use crate::obu::{ObuHeader, ObuType};
 use crate::picture::Picture;
-use crate::recon::{Samples, final_after_reconstruction};
+use crate::recon::Samples;
 use crate::refs::{RefSlot, RefSlots};
 use crate::sequence::SequenceHeader;
 use crate::symbol::SymbolDecoder;
@@ -60,13 +61,13 @@ pub enum TileData {
 /// What became of the samples of a frame whose last tile group was read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameSamples {
-    /// Reconstructed, and final: the frame has no in-loop filtering,
-    /// superres upscaling or film grain, which would change them.
-    /// [`Parser::picture`] returns them.
+    /// Reconstructed, deblocked and filtered by CDEF, and final: the frame
+    /// has no loop restoration, superres upscaling or film grain, which
+    /// would change them. [`Parser::picture`] returns them.
     Final,
-    /// Reconstructed, but the frame's in-loop filters, superres upscaling or
-    /// film grain, which this decoder does not apply yet, change them; they
-    /// are not given out.
+    /// Reconstructed, but the frame's loop restoration, superres upscaling
+    /// or film grain, which this decoder does not apply yet, change them;
+    /// they are not given out.
     Unfiltered,
     /// Not reconstructed: the frame's tiles were not decoded ([`TileData`]
     /// says why).
@@ -472,7 +473,8 @@ impl Parser {
         if let Some(pending) = frame_complete.then(|| self.pending.take()).flatten() {
             let header = pending.header;
             samples = Some(match pending.frame {
-                Ok(frame) if final_after_reconstruction(sequence, &header) => {
+                Ok(mut frame) if applies_every_process(&header) => {
+                    loop_filter_and_cdef(sequence, &header, &frame.blocks, &mut frame.samples)?;
                     let c = &sequence.color;
                     self.picture = Some(Picture::new(
                         frame.samples,

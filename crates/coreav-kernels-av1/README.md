@@ -1,6 +1,6 @@
 # coreav-kernels-av1
 
-The pixel kernels of CoreAV's AV1 decoder (`coreav-av1`): the inverse transforms, the intra and palette predictors and block inter prediction, written from sections 7.11.2 to 7.11.5 and 7.13 of the AV1 Bitstream & Decoding Process Specification (version 1.0.0 with Errata 1).
+The pixel kernels of CoreAV's AV1 decoder (`coreav-av1`): the inverse transforms, the intra and palette predictors, block inter prediction and the in-loop filters (deblocking and CDEF), written from sections 7.11.2 to 7.11.5, 7.13, 7.14.6 and 7.15 of the AV1 Bitstream & Decoding Process Specification (version 1.0.0 with Errata 1).
 
 ## Read this first
 

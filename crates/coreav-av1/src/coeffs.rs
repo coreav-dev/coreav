@@ -215,6 +215,14 @@ impl<S: Symbols> Tile<'_, S> {
             }
         }
         self.set_block_decoded(p);
+        self.blocks.fill_lf_tx_size(
+            plane,
+            start_y >> 2,
+            start_x >> 2,
+            usize::from(at(&TX_HEIGHT, tx_sz)) >> 2,
+            usize::from(at(&TX_WIDTH, tx_sz)) >> 2,
+            tx_sz,
+        );
         Ok(())
     }
 

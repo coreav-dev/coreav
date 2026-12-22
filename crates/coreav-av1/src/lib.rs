@@ -7,9 +7,10 @@
 //! metadata. It entropy-decodes the tiles of intra frames, through each
 //! tile's exit process, and reports for each tile group whether it did
 //! ([`TileData`]). It reconstructs the samples of
-//! those frames, and gives them out ([`Parser::picture`]) when nothing it
-//! does not apply yet, in-loop filtering, superres upscaling or film grain,
-//! would change them ([`FrameSamples`]). It is sans-IO: the caller
+//! those frames, deblocks them and applies CDEF, and gives them out
+//! ([`Parser::picture`]) when nothing it does not apply yet, loop
+//! restoration, superres upscaling or film grain, would change them
+//! ([`FrameSamples`]). It is sans-IO: the caller
 //! hands it bytes and it reads no files. Hostile input produces an
 //! [`Error`], never a panic.
 //!
@@ -42,6 +43,7 @@ mod bits;
 mod cdf;
 mod coeffs;
 mod error;
+mod filter;
 mod frame;
 mod limits;
 mod metadata;

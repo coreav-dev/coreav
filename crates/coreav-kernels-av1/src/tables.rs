@@ -3,7 +3,8 @@
 // acf58a3fdb82a85e25aa7fe19b8fe2a5ccc02884d0e852f2fc9b05ba7aa49609. Do not edit by hand.
 
 //! The specification's constants and lookup tables that the inverse
-//! transforms, the intra predictors and block inter prediction read.
+//! transforms, the intra predictors, block inter prediction and the
+//! in-loop filters read.
 
 /// `INTRA_FILTER_SCALE_BITS`.
 pub(crate) const INTRA_FILTER_SCALE_BITS: usize = 4;
@@ -247,5 +248,60 @@ pub(crate) static SUBPEL_FILTERS: [[[i16; 8]; 16]; 6] = [
         [0, 0, 4, 40, 62, 22, 0, 0],
         [0, 0, 4, 36, 62, 26, 0, 0],
         [0, 0, 2, 34, 62, 30, 0, 0],
+    ],
+];
+
+/// `Div_Table`.
+#[rustfmt::skip]
+pub(crate) static DIV_TABLE: [u16; 9] = [0, 840, 420, 280, 210, 168, 140, 120, 105];
+
+/// `Cdef_Pri_Taps`.
+#[rustfmt::skip]
+pub(crate) static CDEF_PRI_TAPS: [[u8; 2]; 2] = [
+    [4, 2],
+    [3, 3],
+];
+
+/// `Cdef_Sec_Taps`.
+#[rustfmt::skip]
+pub(crate) static CDEF_SEC_TAPS: [[u8; 2]; 2] = [
+    [2, 1],
+    [2, 1],
+];
+
+/// `Cdef_Directions`.
+#[rustfmt::skip]
+pub(crate) static CDEF_DIRECTIONS: [[[i8; 2]; 2]; 8] = [
+    [
+        [-1, 1],
+        [-2, 2],
+    ],
+    [
+        [0, 1],
+        [-1, 2],
+    ],
+    [
+        [0, 1],
+        [0, 2],
+    ],
+    [
+        [0, 1],
+        [1, 2],
+    ],
+    [
+        [1, 1],
+        [2, 2],
+    ],
+    [
+        [1, 0],
+        [2, 1],
+    ],
+    [
+        [1, 0],
+        [2, 0],
+    ],
+    [
+        [1, 0],
+        [2, -1],
     ],
 ];

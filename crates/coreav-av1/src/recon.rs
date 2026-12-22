@@ -12,7 +12,7 @@ use coreav_kernels_av1::{
 };
 
 use crate::error::{Error, LimitKind, Result};
-use crate::frame::{FrameHeader, RestorationType};
+use crate::frame::FrameHeader;
 use crate::mv::Mv;
 use crate::palette::MAP_SIZE;
 use crate::sequence::SequenceHeader;
@@ -54,9 +54,38 @@ impl<P: Pixel> Planes<P> {
         })
     }
 
-    fn plane_mut(&mut self, plane: usize) -> Option<PlaneMut<'_, P>> {
+    pub(crate) fn plane_mut(&mut self, plane: usize) -> Option<PlaneMut<'_, P>> {
         let (stride, rows) = (*self.stride.get(plane)?, *self.rows.get(plane)?);
         PlaneMut::new(self.data.get_mut(plane)?, stride, stride, rows)
+    }
+
+    /// The first `width` samples of the first `height` rows of `plane`.
+    pub(crate) fn plane(&self, plane: usize, width: usize, height: usize) -> Option<Plane<'_, P>> {
+        if height > *self.rows.get(plane)? {
+            return None;
+        }
+        Plane::new(
+            self.data.get(plane)?,
+            *self.stride.get(plane)?,
+            width,
+            height,
+        )
+    }
+
+    /// A copy, or `Error::Limit(LimitKind::Memory)` when it cannot be
+    /// allocated.
+    pub(crate) fn try_clone(&self) -> Result<Self> {
+        let mut data: [Vec<P>; 3] = Default::default();
+        for (copy, plane) in data.iter_mut().zip(&self.data) {
+            copy.try_reserve_exact(plane.len())
+                .map_err(|_| Error::Limit(LimitKind::Memory))?;
+            copy.extend_from_slice(plane);
+        }
+        Ok(Planes {
+            data,
+            stride: self.stride,
+            rows: self.rows,
+        })
     }
 
     /// The chroma plane `plane` to write and the luma plane to read.
@@ -118,34 +147,6 @@ impl Samples {
             Samples::High(Planes::new(sizes)?)
         })
     }
-}
-
-/// Whether the decoding process leaves a frame's reconstructed samples as
-/// they are before output (7.12.3, 7.18): its deblocking filter levels are
-/// 0, CDEF filters nothing or with strengths of 0 (which leave every sample
-/// unchanged), loop restoration is off for every plane, the frame is not
-/// upscaled, and no film grain is added.
-pub(crate) fn final_after_reconstruction(seq: &SequenceHeader, hdr: &FrameHeader) -> bool {
-    let lf = hdr.loop_filter.level[0] == 0 && hdr.loop_filter.level[1] == 0;
-    let cdef = &hdr.cdef;
-    let strengths = 1usize << cdef.bits.min(3);
-    let cdef_off = hdr.coded_lossless
-        || hdr.allow_intrabc
-        || !seq.enable_cdef
-        || [
-            &cdef.y_pri_strength,
-            &cdef.y_sec_strength,
-            &cdef.uv_pri_strength,
-            &cdef.uv_sec_strength,
-        ]
-        .iter()
-        .all(|s| s.iter().take(strengths).all(|&v| v == 0));
-    let lr_off = hdr
-        .loop_restoration
-        .types
-        .iter()
-        .all(|&t| t == RestorationType::None);
-    lf && cdef_off && lr_off && !hdr.size.use_superres && !hdr.film_grain.apply_grain
 }
 
 /// `BlockDecoded[ plane ][ y ][ x ]` for y and x from -1 to 32, at

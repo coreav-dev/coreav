@@ -1,6 +1,7 @@
 //! Pixel kernels of CoreAV's AV1 decoder: the inverse transforms with the
 //! add of their output to the prediction, the intra predictors, chroma
-//! from luma and palettes included, and block inter prediction.
+//! from luma and palettes included, block inter prediction, and the
+//! in-loop filters: deblocking and CDEF.
 //!
 //! The kernels are pure arithmetic over samples. They hold no decoder state
 //! and read no bitstream. Each works in a plane view ([`PlaneMut`]) at a
@@ -10,7 +11,7 @@
 //! [`TxSize`], [`TxType`], [`IntraMode`]), and the coefficients are clamped
 //! to the range the dequantization process produces, so no input makes the
 //! arithmetic overflow. The kernels are written from sections 7.11.2 to
-//! 7.11.5 and 7.13 of the AV1 Bitstream & Decoding Process Specification
+//! 7.11.5, 7.13, 7.14.6 and 7.15 of the AV1 Bitstream & Decoding Process Specification
 //! (version 1.0.0 with Errata 1).
 //!
 //! ```
@@ -28,12 +29,16 @@
 
 #![forbid(unsafe_code)]
 
+mod cdef;
+mod deblock;
 mod inter;
 mod intra;
 mod palette;
 mod tables;
 mod transform;
 
+pub use cdef::{CdefStrength, cdef_direction, cdef_filter};
+pub use deblock::{FilterSize, Pass, Strength, loop_filter_edge};
 pub use inter::{InterBlock, InterpFilter, block_inter_prediction, write_prediction};
 pub use intra::{Cfl, Intra, IntraMode, predict_cfl, predict_intra};
 pub use palette::predict_palette;
@@ -156,6 +161,18 @@ impl<'a, P: Pixel> PlaneMut<'a, P> {
     fn holds(&self, x: usize, y: usize, w: usize, h: usize) -> bool {
         x.checked_add(w).is_some_and(|e| e <= self.width)
             && y.checked_add(h).is_some_and(|e| e <= self.height)
+    }
+
+    /// The sample at `(x, y)`, which the caller checked is inside.
+    fn at(&self, x: usize, y: usize) -> i64 {
+        self.data.get(y * self.stride + x).map_or(0, |p| p.get())
+    }
+
+    /// Sets the sample at `(x, y)`, which the caller checked is inside.
+    fn put(&mut self, x: usize, y: usize, v: P) {
+        if let Some(p) = self.data.get_mut(y * self.stride + x) {
+            *p = v;
+        }
     }
 
     /// The `w` samples of row `y` from column `x`; the caller checked them
