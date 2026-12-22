@@ -42,6 +42,7 @@ import re
 import statistics
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 
@@ -67,6 +68,9 @@ DERIVED_SECONDS = 60
 PCM_SECONDS = 60
 BUDGET_SECONDS = 50 * 60
 CALL_TIMEOUT = 300
+OUTPUT_SLACK = 0.01
+STARTUP_CALLS = 7
+NEAR_STARTUP = 10
 
 
 class Row:
@@ -248,42 +252,89 @@ def redacted(stderr):
     return line[:160]
 
 
-def call(command, target, env, diagnose=False):
+def drain(stream, sink, keep):
+    for chunk in iter(lambda: stream.read(1 << 20), b''):
+        sink[0] += len(chunk)
+        if len(sink[1]) < keep:
+            sink[1] += chunk[:keep - len(sink[1])]
+
+
+def call(command, target, env, diagnose=False, count=False):
+    """(wall seconds, error, standard output bytes or None) of one call.
+    The wall time ends when a blocking wait4 returns, so it is not rounded
+    up to a polling interval; a watchdog kills a call after CALL_TIMEOUT."""
     if target is not None and target.exists():
         target.unlink()
+    killed = threading.Event()
     start = time.perf_counter()
+    proc = subprocess.Popen(command, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE if count else subprocess.DEVNULL,
+                            stderr=subprocess.PIPE if diagnose else subprocess.DEVNULL, env=env)
+    watchdog = threading.Timer(CALL_TIMEOUT, lambda: (killed.set(), proc.kill()))
+    watchdog.start()
+    out, err = [0, bytearray()], [0, bytearray()]
+    readers = [threading.Thread(target=drain, args=args) for args, wanted in
+               (((proc.stdout, out, 0), count), ((proc.stderr, err, 4096), diagnose)) if wanted]
+    for reader in readers:
+        reader.start()
     try:
-        done = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                              stderr=subprocess.PIPE if diagnose else subprocess.DEVNULL,
-                              env=env, timeout=CALL_TIMEOUT, check=False)
-    except subprocess.TimeoutExpired:
-        return None, 'timeout'
+        _, status, _ = os.wait4(proc.pid, 0)
+    finally:
+        watchdog.cancel()
     wall = time.perf_counter() - start
-    if done.returncode != 0:
-        error = 'refused' if done.returncode == 4 else f'exit {done.returncode}'
-        if diagnose and done.stderr:
-            error += f': {redacted(done.stderr)}'
-        return None, error
+    proc.returncode = os.waitstatus_to_exitcode(status)
+    for reader in readers:
+        reader.join()
+    for stream in (proc.stdout, proc.stderr):
+        if stream:
+            stream.close()
+    if killed.is_set():
+        return None, 'timeout', None
+    if proc.returncode != 0:
+        error = 'refused' if proc.returncode == 4 else f'exit {proc.returncode}'
+        if diagnose and err[1]:
+            error += f': {redacted(bytes(err[1]))}'
+        return None, error, None
     if target is not None and not (target.exists() and target.stat().st_size > 0):
-        return None, 'no output'
-    return wall, None
+        return None, 'no output', None
+    return wall, None, out[0] if count else None
 
 
 def time_pair(core, ref, target, env, rounds=ROUNDS):
-    """Median CoreAV and FFmpeg wall seconds, or the failure of either."""
+    """Median CoreAV and FFmpeg wall seconds, or the failure of either. The
+    warm-up of a call that writes to standard output counts its bytes, and
+    the pair is refused unless both wrote output within OUTPUT_SLACK of each
+    other (WAV headers differ by a few bytes)."""
+    sizes = {}
     for command, who in ((core, 'coreav'), (ref, 'ffmpeg')):
-        _, error = call(command, target, env, diagnose=who == 'coreav')
+        _, error, sizes[who] = call(command, target, env, diagnose=who == 'coreav', count=target is None)
         if error:
             return None, f'{who} {error}'
+    if target is None:
+        if not sizes['coreav'] or not sizes['ffmpeg']:
+            return None, 'no output'
+        if abs(sizes['coreav'] - sizes['ffmpeg']) > OUTPUT_SLACK * sizes['ffmpeg']:
+            return None, 'output size differs'
     walls = {'coreav': [], 'ffmpeg': []}
     for i in range(rounds):
         order = ((core, 'coreav'), (ref, 'ffmpeg')) if i % 2 == 0 else ((ref, 'ffmpeg'), (core, 'coreav'))
         for command, who in order:
-            wall, error = call(command, target, env)
+            wall, error, _ = call(command, target, env)
             if error:
                 return None, f'{who} {error}'
             walls[who].append(wall)
     return {k: statistics.median(v) for k, v in walls.items()}, None
+
+
+def startup(coreav, ffmpeg, env, calls=STARTUP_CALLS):
+    """Median seconds of each program's version command: the floor below
+    which a call measures process start-up rather than codec work."""
+    floors = {}
+    for who, command in (('coreav', [str(coreav), '--version']),
+                         ('ffmpeg', [str(ffmpeg), '-hide_banner', '-loglevel', 'error', '-version'])):
+        walls = [call(command, None, env)[0] for _ in range(calls)]
+        floors[who] = round(statistics.median(walls), 5) if all(w is not None for w in walls) else None
+    return floors
 
 
 def derive_flac(ffmpeg, path, dest, env):
@@ -345,13 +396,21 @@ def host():
     return {'cpu': cpu, 'logical_cpus': os.cpu_count(), 'system': platform.platform()}
 
 
-def summarize_row(row, measured, skipped):
+def summarize_row(row, measured, skipped, floors):
+    """Medians over inputs. near_startup: the median FFmpeg call takes less
+    than NEAR_STARTUP times FFmpeg's start-up floor, so start-up is a large
+    part of the ratio."""
     arms = {}
     for arm in row.arms:
-        ratios = [m['arms'][arm]['ratio'] for m in measured if arm in m['arms']]
-        if ratios:
+        cells = [m['arms'][arm] for m in measured if arm in m['arms']]
+        if cells:
+            ratios = [c['ratio'] for c in cells]
+            ffmpeg_s = statistics.median(c['ffmpeg_s'] for c in cells)
             arms[arm] = {'ratio': round(statistics.median(ratios), 4), 'range': [round(min(ratios), 4), round(max(ratios), 4)],
-                         'inputs': len(ratios), 'faster': sum(r < 1 for r in ratios)}
+                         'inputs': len(ratios), 'faster': sum(r < 1 for r in ratios),
+                         'coreav_s': round(statistics.median(c['coreav_s'] for c in cells), 5),
+                         'ffmpeg_s': round(ffmpeg_s, 5),
+                         'near_startup': floors.get('ffmpeg') is None or ffmpeg_s < NEAR_STARTUP * floors['ffmpeg']}
     return {'id': row.id, 'codec': row.codec, 'direction': row.direction, 'work': row.describe,
             'arms': arms, 'inputs': measured, 'skipped': skipped}
 
@@ -370,6 +429,7 @@ def measure(args):
     for e in files:
         facts[e['sha256']] = probe(ffprobe, Path(e['path']))
     files = add_derived_flac(files, facts, ffmpeg, ffprobe, work, env)
+    floors = startup(args.coreav, ffmpeg, env)
     deadline = time.monotonic() + args.budget
     rows = []
     for row in ROWS:
@@ -416,11 +476,11 @@ def measure(args):
                 skipped[failure] = skipped.get(failure, 0) + 1
                 continue
             measured.append(entry)
-        rows.append(summarize_row(row, measured, skipped))
+        rows.append(summarize_row(row, measured, skipped, floors))
         print(row.id, json.dumps(rows[-1]['arms']), json.dumps(skipped), flush=True)
     version = subprocess.run([str(ffmpeg), '-version'], capture_output=True, text=True, check=True).stdout.splitlines()[0]
     out = {'schema': 'coreav.codec-timing/1', 'measured_utc': now(), 'host': host(), 'ffmpeg': version,
-           'rounds': ROUNDS, 'rows': rows}
+           'rounds': ROUNDS, 'startup_s': floors, 'rows': rows}
     Path(args.out).write_text(json.dumps(out, indent=1) + '\n', encoding='utf-8')
 
 
@@ -503,7 +563,9 @@ def timing_rows(timing, source):
                  'inputs': f"{arm['inputs']} corpus development files, {t['work']}",
                  'ffmpeg': timing['ffmpeg'], 'measured_utc': timing['measured_utc'], 'source': source, 'stale': False,
                  'range': arm['range'], 'faster': f"{arm['faster']}/{arm['inputs']}", 'host': timing['host']['cpu'],
-                 'basis': 'same command, paired on one Actions runner, wall time'}
+                 'basis': 'same command, paired on one Actions runner, wall time',
+                 'coreav_s': arm['coreav_s'], 'ffmpeg_s': arm['ffmpeg_s'], 'startup_s': timing['startup_s'],
+                 'near_startup': arm['near_startup']}
         if primary == '1' and 'default' in t['arms']:
             speed['ratio_default_threads'] = t['arms']['default']['ratio']
         if t['skipped']:
@@ -512,6 +574,8 @@ def timing_rows(timing, source):
         for name, value in t['arms'].items():
             history.append({'codec': t['codec'], 'direction': t['direction'], 'metric': 'speed_vs_ffmpeg',
                             'ratio': value['ratio'], 'threads': THREADS_LABEL[name],
+                            'coreav_s': value['coreav_s'], 'ffmpeg_s': value['ffmpeg_s'],
+                            'near_startup': value['near_startup'],
                             'basis': 'weekly Actions runner, same command'})
     return rows, history
 
@@ -547,7 +611,8 @@ def assemble(args):
 def table(doc):
     lines = [f"# Codec status at main {doc['main_sha'][:8]}", '',
              'Ratio = CoreAV wall time / reference wall time; below 1 means CoreAV is faster.', '',
-             '| Row | Ratio | Threads | Other threads | Inputs | Latest correctness run |', '|---|---:|---|---:|---|---|']
+             '| Row | Ratio | Threads | Other threads | Inputs faster | CoreAV s | FFmpeg s | Latest correctness run |',
+             '|---|---:|---|---:|---|---:|---:|---|']
     for row in doc['rows']:
         speed, run = row.get('speed') or {}, row.get('latest_run')
         ratio = speed.get('ratio')
@@ -555,6 +620,8 @@ def table(doc):
         lines.append(' | '.join([
             f"| {row['id']}", '' if ratio is None else f'{ratio:.3f}', str(speed.get('threads', '')),
             '' if other is None else f'{other:.3f}', speed.get('faster', ''),
+            '' if speed.get('coreav_s') is None else f"{speed['coreav_s']:.4f}",
+            '' if speed.get('ffmpeg_s') is None else f"{speed['ffmpeg_s']:.4f}" + (' (near start-up)' if speed.get('near_startup') else ''),
             f"{run['workflow']} {run['conclusion']} ({run['event']}, {run['head_sha'][:8]})" if run else '']) + ' |')
     return '\n'.join(lines) + '\n'
 

@@ -135,6 +135,25 @@ class Timing(unittest.TestCase):
         finally:
             cs.subprocess.run = original
 
+    def test_wall_time_is_not_rounded_up_to_a_polling_interval(self):
+        walls = [cs.call(['sleep', '0.04'], None, {})[0] for _ in range(3)]
+        self.assertLess(min(walls), 0.052, walls)
+
+    def test_a_watchdog_ends_a_call_that_runs_too_long(self):
+        original = cs.CALL_TIMEOUT
+        cs.CALL_TIMEOUT = 0.2
+        try:
+            self.assertEqual(cs.call(['sleep', '5'], None, {})[1:], ('timeout', None))
+        finally:
+            cs.CALL_TIMEOUT = original
+
+    def test_standard_output_must_be_written_by_both_and_about_the_same_size(self):
+        ref = executable(self.dir, 'ref', 'head -c 1000 /dev/zero\n')
+        for body, failure in (('head -c 1005 /dev/zero\n', None), ('head -c 500 /dev/zero\n', 'output size differs'),
+                              ('exit 0\n', 'no output')):
+            core = executable(self.dir, 'core', body)
+            self.assertEqual(cs.time_pair([str(core)], [str(ref)], None, {}, rounds=1)[1], failure, body)
+
     def test_a_refusal_is_recorded_not_timed(self):
         core = executable(self.dir, 'core', 'exit 4\n')
         ref = executable(self.dir, 'ref', 'exit 0\n')
@@ -148,8 +167,8 @@ class Timing(unittest.TestCase):
 
     def test_paired_calls_alternate_and_give_medians(self):
         log = self.dir / 'log'
-        core = executable(self.dir, 'core', f'echo c >> {log}\n')
-        ref = executable(self.dir, 'ref', f'echo f >> {log}\n')
+        core = executable(self.dir, 'core', f'echo c >> {log}; echo out\n')
+        ref = executable(self.dir, 'ref', f'echo f >> {log}; echo out\n')
         medians, failure = cs.time_pair([str(core)], [str(ref)], None, {}, rounds=4)
         self.assertIsNone(failure)
         self.assertEqual(set(medians), {'coreav', 'ffmpeg'})
@@ -179,10 +198,10 @@ class Timing(unittest.TestCase):
             for f in files for sha, cls in [(f['sha256'], f['family'])])
         derived = json.dumps({'streams': [probe['flac']], 'format': {'duration': '60.0'}})
         executable(oracle, 'ffprobe', f'for last; do :; done\ncase "$last" in\n{cases}\n  *derived-*) echo \'{derived}\' ;;\nesac\n')
-        executable(oracle, 'ffmpeg', 'if [ "$1" = -version ]; then echo "ffmpeg version test"; exit 0; fi\n'
+        executable(oracle, 'ffmpeg', 'if [ "$1" = -version ]; then echo "ffmpeg version test"; exit 0; fi\necho out\n'
                                      'for last; do :; done\ncase "$last" in *.flac|*.mkv|*.wav) echo x > "$last";; esac\n')
         envlog = self.dir / 'env'
-        coreav = executable(self.dir, 'coreav', f'env >> {envlog}\n'
+        coreav = executable(self.dir, 'coreav', f'env >> {envlog}\necho out\n'
                                                 'for last; do :; done\ncase "$last" in *.flac|*.mkv) echo x > "$last";; esac\n'
                                                 'case "$*" in *-c:v\\ ffv1*) echo "ffv1 refused $last" >&2; exit 4;; esac\n')
         out = self.dir / 'timing.json'
@@ -197,6 +216,12 @@ class Timing(unittest.TestCase):
         self.assertIn(f"COREAV_FALLBACK={self.dir / 'work' / 'no-fallback'}", env)
         text = out.read_text()
         self.assertIsNone(SHA.search(text))
+        floors = json.loads(text)['startup_s']
+        self.assertEqual(set(floors), {'coreav', 'ffmpeg'})
+        self.assertTrue(all(isinstance(v, float) for v in floors.values()))
+        arm = json.loads(text)['rows'][0]['arms']['1']
+        self.assertTrue(arm['near_startup'])
+        self.assertGreater(arm['ffmpeg_s'], 0)
         rows = {r['id']: r for r in json.loads(text)['rows']}
         self.assertEqual(rows['h264-decode-native']['arms']['1']['inputs'], 2)
         self.assertEqual(rows['aac-decode-native']['arms']['default']['inputs'], 2)
@@ -227,9 +252,12 @@ def x264_results():
 
 def timing_doc():
     return {'measured_utc': '2026-12-22T19:00:00Z', 'ffmpeg': 'ffmpeg version 9.0.2', 'host': {'cpu': 'Test CPU'},
+            'startup_s': {'coreav': 0.002, 'ffmpeg': 0.03},
             'rows': [{'id': 'h264-decode-native', 'codec': 'H.264', 'direction': 'decode', 'work': 'w',
-                      'arms': {'1': {'ratio': 0.9, 'range': [0.8, 1.0], 'inputs': 4, 'faster': 3},
-                               'default': {'ratio': 0.8, 'range': [0.7, 0.9], 'inputs': 4, 'faster': 4}},
+                      'arms': {'1': {'ratio': 0.9, 'range': [0.8, 1.0], 'inputs': 4, 'faster': 3,
+                                     'coreav_s': 0.9, 'ffmpeg_s': 1.0, 'near_startup': False},
+                               'default': {'ratio': 0.8, 'range': [0.7, 0.9], 'inputs': 4, 'faster': 4,
+                                           'coreav_s': 0.4, 'ffmpeg_s': 0.5, 'near_startup': False}},
                       'inputs': [], 'skipped': {}},
                      {'id': 'vp8-decode-libvpx', 'codec': 'VP8', 'direction': 'decode', 'work': 'w',
                       'arms': {}, 'inputs': [], 'skipped': {'coreav refused': 8}}]}
@@ -264,6 +292,8 @@ class Document(unittest.TestCase):
         self.assertEqual(rows['h264-decode-native']['speed']['ratio'], 0.9)
         self.assertEqual(rows['h264-decode-native']['speed']['threads'], 1)
         self.assertEqual(rows['h264-decode-native']['speed']['ratio_default_threads'], 0.8)
+        self.assertEqual((rows['h264-decode-native']['speed']['coreav_s'], rows['h264-decode-native']['speed']['ffmpeg_s'],
+                          rows['h264-decode-native']['speed']['near_startup']), (0.9, 1.0, False))
         self.assertEqual(rows['h264-decode-native']['latest_run'], RUN)
         self.assertNotIn('vp8-decode-libvpx', rows)
         metrics = sorted((h['metric'], h['codec'], str(h.get('threads'))) for h in doc['history'])
