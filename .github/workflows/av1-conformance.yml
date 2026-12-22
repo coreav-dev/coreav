@@ -17,10 +17,10 @@ name: av1-conformance
 on:
   push:
     branches: [main]
-    paths: ["crates/coreav-av1/**", "crates/coreav-kernels-av1/**", "scripts/av1_headers.py", "scripts/tests/test_av1_headers.py", "scripts/oracle-ffmpeg.env", "scripts/install-ci-oracle-ffmpeg.sh", ".github/actions/oracle-cache/action.yml", "scripts/oracle_pin.py", "scripts/oracle_from_r2.py", "Cargo.toml", "Cargo.lock", ".github/workflows/av1-conformance.yml"]
+    paths: ["crates/coreav-av1/**", "crates/coreav-kernels-av1/**", "scripts/av1_headers.py", "scripts/oracle_audio.py", "scripts/oracle-audio-args.txt", "scripts/tests/test_av1_headers.py", "scripts/oracle-ffmpeg.env", "scripts/install-ci-oracle-ffmpeg.sh", ".github/actions/oracle-cache/action.yml", "scripts/oracle_pin.py", "scripts/oracle_from_r2.py", "Cargo.toml", "Cargo.lock", ".github/workflows/av1-conformance.yml"]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-    paths: ["crates/coreav-av1/**", "crates/coreav-kernels-av1/**", "scripts/av1_headers.py", "scripts/tests/test_av1_headers.py", "scripts/oracle-ffmpeg.env", "scripts/install-ci-oracle-ffmpeg.sh", ".github/actions/oracle-cache/action.yml", "scripts/oracle_pin.py", "scripts/oracle_from_r2.py", "Cargo.toml", "Cargo.lock", ".github/workflows/av1-conformance.yml"]
+    paths: ["crates/coreav-av1/**", "crates/coreav-kernels-av1/**", "scripts/av1_headers.py", "scripts/oracle_audio.py", "scripts/oracle-audio-args.txt", "scripts/tests/test_av1_headers.py", "scripts/oracle-ffmpeg.env", "scripts/install-ci-oracle-ffmpeg.sh", ".github/actions/oracle-cache/action.yml", "scripts/oracle_pin.py", "scripts/oracle_from_r2.py", "Cargo.toml", "Cargo.lock", ".github/workflows/av1-conformance.yml"]
   workflow_dispatch:
 
 permissions:

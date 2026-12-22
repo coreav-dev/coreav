@@ -41,6 +41,7 @@ import urllib.request
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 import oracle_pin  # noqa: E402
+from oracle_audio import INPUT_ARGS as AUDIO_DECODE_INPUT  # noqa: E402
 
 TIMEOUT = 600
 MANIFEST = ROOT / 'crates' / 'coreav-av1' / 'tests' / 'data' / 'vectors.json'
@@ -227,8 +228,8 @@ def record_oracle(args):
         frames = run([str(ffprobe), '-v', 'error', '-select_streams', 'v:0', '-show_entries',
                       'frame=width,height,pix_fmt', '-of', 'json', stream])
         (out / f'{key}.frames.json').write_bytes(frames.stdout)
-        md5s = run([str(ffmpeg), '-hide_banner', '-nostdin', '-loglevel', 'error', '-i', stream, '-map', '0:v:0',
-                    '-fps_mode', 'passthrough', '-f', 'framemd5', '-'])
+        md5s = run([str(ffmpeg), '-hide_banner', '-nostdin', '-loglevel', 'error', *AUDIO_DECODE_INPUT, '-i', stream,
+                    '-map', '0:v:0', '-fps_mode', 'passthrough', '-f', 'framemd5', '-'])
         (out / f'{key}.framemd5').write_bytes(md5s.stdout)
         if stream.endswith('.mkv'):
             # The native reader takes IVF; the packets are copied unchanged.

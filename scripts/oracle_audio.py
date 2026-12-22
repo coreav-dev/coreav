@@ -7,7 +7,6 @@ import subprocess
 INPUT_ARGS = tuple(Path(__file__).with_name('oracle-audio-args.txt').read_text().split())
 ARG_FILE = 'scripts/oracle-audio-args.txt'
 VIDEO_ONLY = {
-    ('scripts/av1_headers.py', 'record_oracle'): 'video stream only',
     ('docs/measurements/h264-n2-heldout/tools/identity.py', ''): 'raw H.264 elementary streams only',
     ('scripts/h264_agreement.py', 'ffmpeg_frames'): 'video stream only',
     ('scripts/oracle.py', 'decode'): 'video streams only',
