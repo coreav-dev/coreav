@@ -94,6 +94,13 @@ AOM_SINGLE_REF = ('-lag-in-frames', '0', '-aom-params', SINGLE_REF)
 # The same with deblocking and CDEF on, and with loop restoration, which the
 # encoder searches for only at its slower speeds.
 FILTERED_SINGLE_REF = ('-crf', '45', '-lag-in-frames', '0', '-aom-params', SINGLE_REF_TOOLS)
+# libaom with every compound and inter-intra tool and a lookahead, so frames
+# predict from references before and after them and skip mode is on, and
+# with the tools of a later pull request (OBMC, warped and global motion)
+# off.
+COMPOUND_TOOLS = 'enable-obmc=0:enable-warped-motion=0:enable-global-motion=0'
+AOM_COMPOUND = ('-cpu-used', '1', '-aom-params', 'loopfilter-control=0:enable-cdef=0:enable-restoration=0:' + COMPOUND_TOOLS)
+FILTERED_COMPOUND = ('-cpu-used', '1', '-crf', '45', '-aom-params', COMPOUND_TOOLS)
 FILTERED_SINGLE_REF_LR = ('-crf', '45', '-lag-in-frames', '0', '-aom-params', SINGLE_REF_TOOLS + ':enable-restoration=1')
 
 # Each recipe reaches syntax the published test vectors use rarely or not
@@ -219,6 +226,11 @@ RECIPES = {
     'filtered-inter-aom-10-bit': MOVING + ('-pix_fmt', 'yuv420p10le') + AOM + FILTERED_SINGLE_REF,
     'filtered-inter-aom-restoration': MOVING + ('-c:v', 'libaom-av1', '-cpu-used', '2') + FILTERED_SINGLE_REF_LR,
     'filters-off-inter-aom': MOVING + AOM + AOM_SINGLE_REF,
+    'filters-off-compound-aom': MOVING + AOM + AOM_COMPOUND,
+    'filters-off-compound-aom-10-bit': MOVING + ('-pix_fmt', 'yuv420p10le') + AOM + AOM_COMPOUND,
+    'filters-off-compound-aom-444': MOVING + ('-pix_fmt', 'yuv444p') + AOM + AOM_COMPOUND,
+    'filtered-compound-aom': MOVING + AOM + FILTERED_COMPOUND,
+    'filtered-compound-aom-12-bit': MOVING + ('-pix_fmt', 'yuv420p12le', '-profile:v', '2') + AOM + FILTERED_COMPOUND,
     'filters-off-inter-aom-10-bit': MOVING + ('-pix_fmt', 'yuv420p10le') + AOM + AOM_SINGLE_REF,
     'filters-off-inter-aom-444': MOVING + ('-pix_fmt', 'yuv444p') + AOM + AOM_SINGLE_REF,
     'filters-off-inter-aom-resize': MOVING + AOM + (
@@ -243,6 +255,7 @@ WITNESSES = {
     'filtered-superres-restoration': (('lr_type[0]', 'lr_type[1]', 'lr_type[2]'),),
     'filtered-superres-wide': (('lr_type[0]', 'lr_type[1]', 'lr_type[2]'),),
     'filtered-inter-aom-restoration': (('lr_type[0]', 'lr_type[1]', 'lr_type[2]'),),
+    '*-compound-aom*': (('reference_select',), ('skip_mode_present',)),
     '*superblock-128': (('use_128x128_superblock',),),
     'filtered-film-grain*': (('apply_grain',),),
     'filtered-film-grain-restricted': (('clip_to_restricted_range',),),

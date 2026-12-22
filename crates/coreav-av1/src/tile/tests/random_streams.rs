@@ -617,7 +617,7 @@ fn frame_fields(
             }
         }
     }
-    let all_lossless = lossless && c.superres.is_none();
+    let all_lossless = lossless && width == c.w;
     if !all_lossless && !intrabc && c.enable_restoration {
         let types = &c.lr_type[..planes];
         f.extend(types.iter().map(|&t| (t, 2)));
@@ -1158,14 +1158,34 @@ fn write_random_streams() {
         |name: &str, default: u64| std::env::var(name).map_or(default, |v| v.parse().unwrap());
     let count = var("COREAV_AV1_RANDOM_COUNT", 200) as usize;
     let seed = var("COREAV_AV1_RANDOM_SEED", 1);
-    let frames = frames(seed, count);
-    let edges = intrabc_frames(seed, var("COREAV_AV1_INTRABC_COUNT", 60) as usize);
-    let inter = inter_streams::streams(seed, var("COREAV_AV1_INTER_COUNT", 100) as usize);
-    coverage::take();
-    for stream in &inter {
-        assert!(inter_streams::read_back(stream) == stream.outputs);
-    }
-    let inter_seen = coverage::take();
+    let inter_count = var("COREAV_AV1_INTER_COUNT", 100) as usize;
+    let (inter, inter_seen) = covering(
+        seed,
+        |s| inter_streams::streams(s, inter_count),
+        |inter| {
+            coverage::take();
+            for stream in inter {
+                assert!(inter_streams::read_back(stream) == stream.outputs);
+            }
+            coverage::take()
+        },
+        |seen| {
+            seen.scaled_predictions > 0
+                && seen.backward_projections > 0
+                && seen.upscaled_inter_frames > 0
+                && seen.grain_outputs > 0
+                && seen
+                    .inter_filters
+                    .iter()
+                    .flatten()
+                    .filter(|&&n| n > 0)
+                    .count()
+                    == 10
+                && seen.blends.iter().all(|&n| n > 0)
+                && seen.inter_intra_modes.iter().all(|&n| n > 0)
+                && seen.skip_mode_blocks > 0
+        },
+    );
     println!("{inter_seen:?}");
     for (n, stream) in inter.iter().enumerate() {
         std::fs::write(
@@ -1181,32 +1201,30 @@ fn write_random_streams() {
         )
         .unwrap();
     }
-    assert!(
-        inter_seen.scaled_predictions > 0
-            && inter_seen.backward_projections > 0
-            && inter_seen.upscaled_inter_frames > 0
-            && inter_seen.grain_outputs > 0
-            && inter_seen
-                .inter_filters
-                .iter()
-                .flatten()
-                .filter(|&&n| n > 0)
-                .count()
-                == 10,
-        "{inter_seen:?}"
+    let intrabc_count = var("COREAV_AV1_INTRABC_COUNT", 60) as usize;
+    let ((frames, edges), (seen, edge_seen)) = covering(
+        seed,
+        |s| (frames(s, count), intrabc_frames(s, intrabc_count)),
+        |(frames, edges)| {
+            coverage::take();
+            for frame in frames {
+                read(&frame.stream);
+            }
+            let seen = coverage::take();
+            for frame in edges {
+                read(&frame.stream);
+            }
+            (seen, coverage::take())
+        },
+        |(seen, edge_seen)| {
+            seen.palettes > 0
+                && seen.intrabc_blocks > 0
+                && edge_seen.intrabc_blocks > 0
+                && (0..16).all(|t| seen.inter_tx_types[t] + edge_seen.inter_tx_types[t] > 0)
+        },
     );
-    coverage::take();
-    for frame in &frames {
-        read(&frame.stream);
-    }
-    let seen = coverage::take();
     println!("{seen:?}");
-    for frame in &edges {
-        read(&frame.stream);
-    }
-    let edge_seen = coverage::take();
     println!("{edge_seen:?}");
-    assert!(edge_seen.intrabc_blocks > 0, "{edge_seen:?}");
     for (n, frame) in edges.iter().enumerate() {
         std::fs::write(
             dir.join(format!("filters-off-intrabc-{seed}-{n:04}.ivf")),
@@ -1214,12 +1232,6 @@ fn write_random_streams() {
         )
         .unwrap();
     }
-    let inter_tx_types =
-        std::array::from_fn::<_, 16, _>(|t| seen.inter_tx_types[t] + edge_seen.inter_tx_types[t]);
-    assert!(
-        seen.palettes > 0 && seen.intrabc_blocks > 0 && inter_tx_types.iter().all(|&n| n > 0),
-        "{seen:?} {edge_seen:?}"
-    );
     for (n, frame) in frames.iter().enumerate() {
         std::fs::write(
             dir.join(format!("filtered-random-{seed}-{n:04}.ivf")),
@@ -1227,4 +1239,25 @@ fn write_random_streams() {
         )
         .unwrap();
     }
+}
+
+/// The first batch `make` draws from `seed`, then from seeds derived from
+/// it, whose coverage (`cover`) `covered` accepts, with that coverage: a
+/// seed whose batch misses a rarely drawn case still gives a batch that
+/// covers it. Panics after eight batches.
+fn covering<T, C: std::fmt::Debug>(
+    seed: u64,
+    make: impl Fn(u64) -> T,
+    cover: impl Fn(&T) -> C,
+    covered: impl Fn(&C) -> bool,
+) -> (T, C) {
+    for attempt in 0..8u64 {
+        let batch = make(seed ^ (attempt << 40));
+        let seen = cover(&batch);
+        if covered(&seen) {
+            return (batch, seen);
+        }
+        println!("batch {attempt} of seed {seed} misses a case: {seen:?}");
+    }
+    panic!("no batch of seed {seed} covers every case");
 }
