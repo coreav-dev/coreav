@@ -10,7 +10,9 @@ use std::sync::{Mutex, OnceLock, mpsc};
 /// while another picture waits on a dependency. Each picture's entries and
 /// the first failure in picture order, then raster order, do not depend on
 /// the worker count. Returns the tables of the pictures before the first
-/// that failed, and that picture's failure.
+/// that failed, and that picture's failure. Every picture's table and the
+/// shared scheduling state are reserved before any entry is computed; a
+/// refused reservation fails the whole call with no table.
 pub(crate) fn fill<T: Send + Sync, W: Default>(
     width: usize,
     height: usize,
@@ -60,7 +62,11 @@ fn fill_tables<T: Send + Sync, W: Default>(
     tables
         .try_reserve_exact(pictures)
         .map_err(|_| first(Error::Allocation))?;
-    for _ in 0..pictures {
+    for _picture in 0..pictures {
+        #[cfg(test)]
+        if tests::TABLE_REFUSED.get() == Some(_picture) {
+            return Err(first(Error::Allocation));
+        }
         let mut table = Vec::new();
         table
             .try_reserve_exact(len)
@@ -324,6 +330,7 @@ mod tests {
 
     std::thread_local! {
         pub(super) static SPAWN_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+        pub(super) static TABLE_REFUSED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     }
 
     #[test]
@@ -995,6 +1002,40 @@ mod tests {
                 }
                 let outcome = (tables.len(), result);
                 assert_eq!(*reference.get_or_insert(outcome), outcome, "{context}");
+            }
+        }
+    }
+    #[test]
+    fn a_refused_table_fails_every_picture_before_any_decision() {
+        for threads in [1, 2, 3, 8] {
+            for refused in 0..3 {
+                let computed = AtomicUsize::new(0);
+                let consumed = AtomicUsize::new(0);
+                TABLE_REFUSED.set(Some(refused));
+                let (tables, result) = fill(
+                    12,
+                    8,
+                    3,
+                    threads,
+                    |_: &mut (), picture, address, table: &[OnceLock<(usize, usize)>]| {
+                        computed.fetch_add(1, Ordering::Relaxed);
+                        if (picture, address) == (0, 40) {
+                            return Err(Error::Limit);
+                        }
+                        table[address]
+                            .set((picture, address))
+                            .map_err(|_| Error::Internal)
+                    },
+                    |_, _, _| {
+                        consumed.fetch_add(1, Ordering::Relaxed);
+                        Ok(())
+                    },
+                    |_, _| Ok(()),
+                );
+                TABLE_REFUSED.set(None);
+                assert!(tables.is_empty());
+                assert_eq!(result, Err(Error::Allocation));
+                assert_eq!(computed.into_inner() + consumed.into_inner(), 0);
             }
         }
     }

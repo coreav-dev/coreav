@@ -2187,8 +2187,10 @@ pub(crate) struct Job<'a> {
 
 /// Codes pictures that do not depend on each other, sharing the workers,
 /// and returns those coded before the first that failed, in order, with that
-/// picture's failure. One worker codes them one at a time, so that each
-/// picture's decisions are recycled before the next picture starts.
+/// picture's failure. With several workers the decision tables of every
+/// picture are reserved before any is coded, and a refused reservation fails
+/// them all. One worker codes them one at a time, so that each picture's
+/// decisions are recycled before the next picture starts.
 pub(crate) fn pictures(e: &Encoder, jobs: Vec<Job<'_>>) -> (Vec<EncodedPicture>, Result<()>) {
     let mut encoded = Vec::new();
     let failure = code(e, jobs, &mut encoded);
