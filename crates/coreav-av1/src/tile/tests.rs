@@ -16,6 +16,7 @@ use crate::symbol::tests::Encoder;
 use crate::symbol::{SymbolDecoder, Symbols};
 
 mod adversarial;
+mod screen_content;
 
 struct Rng(u64);
 
