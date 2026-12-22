@@ -10,9 +10,9 @@ CoreAV's native AV1 backend, by the method of bar 1 of docs/design/decode.md.
 
     av1_corpus.py run --files DIR --decode-oracle PATH --ffmpeg PATH
                       --ffprobe PATH --out FILE [--timeout SECONDS]
-        Needs no credentials. Of each file whose first video stream is AV1
-        (bar 1's set; the others are recorded as `other_codec` and counted
-        in neither denominator), the first 120 packets go through
+        Needs no credentials. Of each file whose default video stream (the
+        one bar 1 compares) is AV1, the others recorded as `other_codec`
+        and counted in neither denominator, the first 120 packets go through
         `decode-oracle --backend native`; the frames it returns below the
         cutoff must equal, in order, the first as many frames of the pinned
         FFmpeg's `framemd5` of the stream (scripts/thumbnail_oracle.py). A
@@ -71,8 +71,13 @@ def fetch(args):
     print(json.dumps({'selected': len(files), 'fetched': len(wanted)}))
 
 
-def first_video_codec(path, args):
-    r = subprocess.run([args.ffprobe, '-v', 'error', '-select_streams', 'v:0', '-show_entries',
+def default_video_codec(path, args):
+    """The codec of the video stream FFmpeg and CoreAV decode by default
+    (scripts/thumbnail_oracle.py, `default_video`)."""
+    stream = thumbnail_oracle.default_video(path, args.ffmpeg, args.ffprobe)
+    if stream is None:
+        return None
+    r = subprocess.run([args.ffprobe, '-v', 'error', '-select_streams', str(stream), '-show_entries',
                         'stream=codec_name', '-of', 'csv=p=0', str(path)], capture_output=True, text=True,
                        timeout=120, check=False, env=thumbnail_oracle.ENV)
     return r.stdout.strip()
@@ -80,10 +85,10 @@ def first_video_codec(path, args):
 
 def frames(path, args):
     """Bar 1's comparison of one file, with a time limit on CoreAV's side.
-    Bar 1 takes a file whose first video stream is AV1; another is
-    `other_codec` and counts in neither denominator."""
+    A file whose default video stream is not AV1 is `other_codec` and
+    counts in neither denominator."""
     ext = path.suffix.lstrip('.').lower()
-    if first_video_codec(path, args) != 'av1':
+    if default_video_codec(path, args) != 'av1':
         return {'status': 'other_codec', 'compared': 0, 'equal': 0}
     try:
         r = subprocess.run([args.decode_oracle, str(path), '--packets', str(thumbnail_oracle.PACKETS),
@@ -154,7 +159,7 @@ def summarize(args):
         if r['status'] not in ('agree', 'other_codec'):
             print(f"{r['sha256'][:12]}: {r['status']}, {r['equal']} of {r['compared']} frames equal"
                   + (f": {r['error']}" if r.get('error') else ''))
-    print(f"{sum(r['status'] == 'other_codec' for r in records)} files whose first video stream is not AV1")
+    print(f"{sum(r['status'] == 'other_codec' for r in records)} files whose default video stream is not AV1")
     if not total['streams'] or total['streams_agreeing'] != total['streams'] or total['frames_agreeing'] != total['frames']:
         return 1
     return 0
