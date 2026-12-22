@@ -1,13 +1,15 @@
-//! Motion vectors of intra block copy: the reference motion vector stack
-//! (7.10.2), the motion vector syntax (5.11.26, 5.11.31, 5.11.32) and its
-//! conformance requirement (6.10.25). The stack is built for single and
-//! compound prediction from the frame's per-4x4 mode info.
+//! Motion vectors: the reference motion vector stack (7.10.2), the motion
+//! vector syntax (5.11.26, 5.11.31, 5.11.32) and its conformance
+//! requirement (6.10.25). The stack is built for single and compound
+//! prediction from the frame's per-4x4 mode info and, with
+//! `use_ref_frame_mvs`, the motion field of the reference frames.
 
 use crate::error::{Error, Result};
 use crate::frame::FrameHeader;
+use crate::mfmv::MotionField;
 use crate::symbol::Symbols;
 use crate::tables::{
-    BLOCK_64X64, BLOCK_128X128, CLASS0_SIZE, GLOBAL_GLOBALMV, GLOBALMV, INTRA_FRAME,
+    BLOCK_8X8, BLOCK_64X64, BLOCK_128X128, CLASS0_SIZE, GLOBAL_GLOBALMV, GLOBALMV, INTRA_FRAME,
     INTRABC_DELAY_PIXELS, INTRABC_DELAY_SB64, MAX_REF_MV_STACK_SIZE, MI_SIZE, MV_BORDER,
     MV_CLASS_0, MV_INTRABC_CONTEXT, NEAR_NEWMV, NEAREST_NEWMV, NEW_NEARESTMV, NEW_NEARMV,
     NEW_NEWMV, NEWMV, NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE, REF_CAT_LEVEL, TRANSLATION,
@@ -43,6 +45,8 @@ pub(crate) struct Search<'a> {
     pub(crate) mi_col_end: usize,
     /// `RefFrame`.
     pub(crate) ref_frame: [i8; 2],
+    /// `MotionFieldMvs`, when the frame has `use_ref_frame_mvs`.
+    pub(crate) motion_field: Option<&'a MotionField>,
 }
 
 /// One entry of the stack: `RefStackMv[ idx ]` and `WeightStack[ idx ]`.
@@ -195,13 +199,8 @@ impl Search<'_> {
         usize::try_from(ref_frame).map_or(0, |r| usize::from(at(&self.hdr.gm_type, r)))
     }
 
-    /// The find MV stack process (7.10.2). The temporal scan (7.10.2.5)
-    /// reads the motion field of earlier frames; a frame that uses it
-    /// (`use_ref_frame_mvs`) is refused.
-    pub(crate) fn find_mv_stack(&self, is_compound: bool) -> Result<MvStack> {
-        if self.hdr.use_ref_frame_mvs {
-            return Err(Error::Unsupported("motion field motion vectors"));
-        }
+    /// The find MV stack process (7.10.2).
+    pub(crate) fn find_mv_stack(&self, is_compound: bool) -> MvStack {
         let mut s = MvStack::default();
         let (bw4, bh4) = (self.bw4() as isize, self.bh4() as isize);
         s.global_mvs[0] = self.setup_global_mv(0);
@@ -225,6 +224,9 @@ impl Search<'_> {
             c.weight += REF_CAT_LEVEL as u32;
         }
         s.zero_mv_context = 0;
+        if let Some(field) = self.motion_field.filter(|_| self.hdr.use_ref_frame_mvs) {
+            self.temporal_scan(&mut s, field, is_compound);
+        }
         self.scan_point(&mut s, -1, -1, is_compound);
         found_above_match |= s.found_match;
         s.found_match = false;
@@ -251,7 +253,7 @@ impl Search<'_> {
             self.extra_search(&mut s, is_compound);
         }
         self.context_and_clamping(&mut s, is_compound, num_new, close_matches, total_matches);
-        Ok(s)
+        s
     }
 
     /// The setup global mv process (7.10.2.1).
@@ -363,6 +365,78 @@ impl Search<'_> {
         if let Some(cand) = written {
             self.add_ref_mv_candidate(s, cand, is_compound, 4);
         }
+    }
+
+    /// The temporal scan process (7.10.2.5).
+    fn temporal_scan(&self, s: &mut MvStack, field: &MotionField, is_compound: bool) {
+        let (bw4, bh4) = (self.bw4(), self.bh4());
+        let step_w4 = if bw4 >= 16 { 4 } else { 2 };
+        let step_h4 = if bh4 >= 16 { 4 } else { 2 };
+        for delta_row in (0..bh4.min(16)).step_by(step_h4) {
+            for delta_col in (0..bw4.min(16)).step_by(step_w4) {
+                self.add_tpl_ref_mv(
+                    s,
+                    field,
+                    delta_row as isize,
+                    delta_col as isize,
+                    is_compound,
+                );
+            }
+        }
+        let size8 = usize::from(at(&NUM_4X4_BLOCKS_HIGH, BLOCK_8X8));
+        let size64 = usize::from(at(&NUM_4X4_BLOCKS_HIGH, BLOCK_64X64));
+        let allow_extension = (size8..size64).contains(&bh4) && (size8..size64).contains(&bw4);
+        if allow_extension {
+            let (bw4, bh4) = (bw4 as isize, bh4 as isize);
+            for (delta_row, delta_col) in [(bh4, -2), (bh4, bw4), (bh4 - 2, bw4)] {
+                let row = (self.mi_row & 15) as isize + delta_row;
+                let col = (self.mi_col & 15) as isize + delta_col;
+                if (0..16).contains(&row) && (0..16).contains(&col) {
+                    self.add_tpl_ref_mv(s, field, delta_row, delta_col, is_compound);
+                }
+            }
+        }
+    }
+
+    /// The temporal sample process (7.10.2.6).
+    fn add_tpl_ref_mv(
+        &self,
+        s: &mut MvStack,
+        field: &MotionField,
+        delta_row: isize,
+        delta_col: isize,
+        is_compound: bool,
+    ) {
+        let mv_row = (self.mi_row as isize + delta_row) | 1;
+        let mv_col = (self.mi_col as isize + delta_col) | 1;
+        let Some((row, col)) = self.inside(mv_row, mv_col) else {
+            return;
+        };
+        let (y8, x8) = (row >> 1, col >> 1);
+        let at_block = delta_row == 0 && delta_col == 0;
+        if at_block {
+            s.zero_mv_context = 1;
+        }
+        let lists = if is_compound { 2 } else { 1 };
+        let mut cand = [[0; 2]; 2];
+        for (list, mv) in cand.iter_mut().enumerate().take(lists) {
+            let Some(found) = field.get(self.ref_frame(list), y8, x8) else {
+                return;
+            };
+            *mv = found;
+        }
+        for mv in cand.iter_mut().take(lists) {
+            self.lower_mv_precision(mv);
+        }
+        if at_block {
+            let far = cand
+                .iter()
+                .zip(&s.global_mvs)
+                .take(lists)
+                .any(|(c, g)| (c[0] - g[0]).abs() >= 16 || (c[1] - g[1]).abs() >= 16);
+            s.zero_mv_context = usize::from(far);
+        }
+        s.add(cand, lists, 2);
     }
 
     /// The add reference motion vector process (7.10.2.7).
@@ -717,6 +791,7 @@ impl<S: Symbols> Tile<'_, S> {
             mi_col_start: self.mi_col_start,
             mi_col_end: self.mi_col_end,
             ref_frame: b.ref_frame,
+            motion_field: self.refs.motion_field.as_ref(),
         }
     }
 
@@ -724,7 +799,7 @@ impl<S: Symbols> Tile<'_, S> {
     /// with `use_intrabc`: its `Mv[ 0 ]`, which must satisfy
     /// `is_mv_valid( 0 )` (6.10.25).
     pub(crate) fn intrabc_mv(&mut self, b: &Block) -> Result<Mv> {
-        let stack = self.search(b).find_mv_stack(false)?;
+        let stack = self.search(b).find_mv_stack(false);
         let mut pred_mv = stack.ref_stack_mv(0, 0);
         if pred_mv == [0, 0] {
             pred_mv = stack.ref_stack_mv(1, 0);
@@ -756,7 +831,7 @@ impl<S: Symbols> Tile<'_, S> {
 
     /// `read_mv( ref )` (5.11.31): `PredMv[ ref ]` plus the difference read
     /// with the CDFs of `MvCtx`.
-    fn read_mv(&mut self, pred_mv: Mv, mv_ctx: usize) -> Result<Mv> {
+    pub(crate) fn read_mv(&mut self, pred_mv: Mv, mv_ctx: usize) -> Result<Mv> {
         let mut diff_mv = [0, 0];
         let mv_joint = symbol(&mut self.sd, self.cdf.mv_joint.get_mut(mv_ctx))?;
         if mv_joint == MV_JOINT_HZVNZ || mv_joint == MV_JOINT_HNZVNZ {

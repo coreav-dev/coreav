@@ -60,7 +60,8 @@ RESTORATION = [
 ]
 RECONSTRUCTION = ["Dc_Qlookup", "Ac_Qlookup", "Qm_Offset", "Quantizer_Matrix", "Mode_To_Angle"]
 FILTERS = ["Cdef_Uv_Dir"]
-TABLES = GEOMETRY + MODES + PALETTE + COEFFS + SCANS + RESTORATION + RECONSTRUCTION + FILTERS
+INTER = ["Size_Group", "Wedge_Bits", "Compound_Mode_Ctx_Map", "Div_Mult"]
+TABLES = GEOMETRY + MODES + PALETTE + COEFFS + SCANS + RESTORATION + RECONSTRUCTION + FILTERS + INTER
 
 # The tables of the pixel kernels (crates/coreav-kernels-av1/src/tables.rs).
 KERNEL_TABLES = (
@@ -123,6 +124,15 @@ CONSTANTS = [
     "ANGLE_STEP", "MAX_ANGLE_DELTA", "CFL_SIGN_NEG",
     # Motion vector scaling.
     "REF_SCALE_SHIFT", "SUBPEL_BITS", "SCALE_SUBPEL_BITS",
+    # Inter frames: modes, reference frames, motion fields, motion modes and
+    # compound types.
+    "NEARMV", "NEAREST_NEARESTMV", "NEAR_NEARMV", "LAST_FRAME", "LAST2_FRAME",
+    "LAST3_FRAME", "GOLDEN_FRAME", "BWDREF_FRAME", "ALTREF2_FRAME", "ALTREF_FRAME",
+    "COMPOUND_REFERENCE", "SIMPLE", "OBMC", "LOCALWARP", "COMPOUND_WEDGE", "COMPOUND_DIFFWTD",
+    "COMPOUND_AVERAGE", "COMPOUND_INTRA", "COMPOUND_DISTANCE", "MAX_FRAME_DISTANCE", "MFMV_STACK_SIZE", "MAX_OFFSET_WIDTH",
+    "MAX_OFFSET_HEIGHT", "COMP_NEWMV_CTXS", "SEG_LVL_REF_FRAME", "SEG_LVL_GLOBALMV",
+    "LEAST_SQUARES_SAMPLES_MAX", "BLOCK_32X32", "SWITCHABLE", "MI_SIZE_LOG2", "EIGHTTAP",
+    "BILINEAR",
 ]
 
 

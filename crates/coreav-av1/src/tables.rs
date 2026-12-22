@@ -212,6 +212,70 @@ pub(crate) const REF_SCALE_SHIFT: usize = 14;
 pub(crate) const SUBPEL_BITS: usize = 4;
 /// `SCALE_SUBPEL_BITS`.
 pub(crate) const SCALE_SUBPEL_BITS: usize = 10;
+/// `NEARMV`.
+pub(crate) const NEARMV: usize = 15;
+/// `NEAREST_NEARESTMV`.
+pub(crate) const NEAREST_NEARESTMV: usize = 18;
+/// `NEAR_NEARMV`.
+pub(crate) const NEAR_NEARMV: usize = 19;
+/// `LAST_FRAME`.
+pub(crate) const LAST_FRAME: usize = 1;
+/// `LAST2_FRAME`.
+pub(crate) const LAST2_FRAME: usize = 2;
+/// `LAST3_FRAME`.
+pub(crate) const LAST3_FRAME: usize = 3;
+/// `GOLDEN_FRAME`.
+pub(crate) const GOLDEN_FRAME: usize = 4;
+/// `BWDREF_FRAME`.
+pub(crate) const BWDREF_FRAME: usize = 5;
+/// `ALTREF2_FRAME`.
+pub(crate) const ALTREF2_FRAME: usize = 6;
+/// `ALTREF_FRAME`.
+pub(crate) const ALTREF_FRAME: usize = 7;
+/// `COMPOUND_REFERENCE`.
+pub(crate) const COMPOUND_REFERENCE: usize = 1;
+/// `SIMPLE`.
+pub(crate) const SIMPLE: usize = 0;
+/// `OBMC`.
+pub(crate) const OBMC: usize = 1;
+/// `LOCALWARP`.
+pub(crate) const LOCALWARP: usize = 2;
+/// `COMPOUND_WEDGE`.
+pub(crate) const COMPOUND_WEDGE: usize = 0;
+/// `COMPOUND_DIFFWTD`.
+pub(crate) const COMPOUND_DIFFWTD: usize = 1;
+/// `COMPOUND_AVERAGE`.
+pub(crate) const COMPOUND_AVERAGE: usize = 2;
+/// `COMPOUND_INTRA`.
+pub(crate) const COMPOUND_INTRA: usize = 3;
+/// `COMPOUND_DISTANCE`.
+pub(crate) const COMPOUND_DISTANCE: usize = 4;
+/// `MAX_FRAME_DISTANCE`.
+pub(crate) const MAX_FRAME_DISTANCE: usize = 31;
+/// `MFMV_STACK_SIZE`.
+pub(crate) const MFMV_STACK_SIZE: usize = 3;
+/// `MAX_OFFSET_WIDTH`.
+pub(crate) const MAX_OFFSET_WIDTH: usize = 8;
+/// `MAX_OFFSET_HEIGHT`.
+pub(crate) const MAX_OFFSET_HEIGHT: usize = 0;
+/// `COMP_NEWMV_CTXS`.
+pub(crate) const COMP_NEWMV_CTXS: usize = 5;
+/// `SEG_LVL_REF_FRAME`.
+pub(crate) const SEG_LVL_REF_FRAME: usize = 5;
+/// `SEG_LVL_GLOBALMV`.
+pub(crate) const SEG_LVL_GLOBALMV: usize = 7;
+/// `LEAST_SQUARES_SAMPLES_MAX`.
+pub(crate) const LEAST_SQUARES_SAMPLES_MAX: usize = 8;
+/// `BLOCK_32X32`.
+pub(crate) const BLOCK_32X32: usize = 9;
+/// `SWITCHABLE`.
+pub(crate) const SWITCHABLE: usize = 4;
+/// `MI_SIZE_LOG2`.
+pub(crate) const MI_SIZE_LOG2: usize = 2;
+/// `EIGHTTAP`.
+pub(crate) const EIGHTTAP: usize = 0;
+/// `BILINEAR`.
+pub(crate) const BILINEAR: usize = 3;
 
 /// `Mi_Width_Log2`.
 #[rustfmt::skip]
@@ -7709,4 +7773,33 @@ pub(crate) static CDEF_UV_DIR: [[[u8; 8]; 2]; 2] = [
         [7, 0, 2, 4, 5, 6, 6, 6],
         [0, 1, 2, 3, 4, 5, 6, 7],
     ],
+];
+
+/// `Size_Group`.
+#[rustfmt::skip]
+pub(crate) static SIZE_GROUP: [u8; 22] = [
+    0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3,
+    0, 0, 1, 1, 2, 2,
+];
+
+/// `Wedge_Bits`.
+#[rustfmt::skip]
+pub(crate) static WEDGE_BITS: [u8; 22] = [
+    0, 0, 0, 4, 4, 4, 4, 4, 4, 4, 0, 0, 0, 0, 0, 0,
+    0, 0, 4, 4, 0, 0,
+];
+
+/// `Compound_Mode_Ctx_Map`.
+#[rustfmt::skip]
+pub(crate) static COMPOUND_MODE_CTX_MAP: [[u8; 5]; 3] = [
+    [0, 1, 1, 1, 1],
+    [1, 2, 3, 4, 4],
+    [4, 4, 5, 6, 7],
+];
+
+/// `Div_Mult`.
+#[rustfmt::skip]
+pub(crate) static DIV_MULT: [u16; 32] = [
+    0, 16384, 8192, 5461, 4096, 3276, 2730, 2340, 2048, 1820, 1638, 1489, 1365, 1260, 1170, 1092,
+    1024, 963, 910, 862, 819, 780, 744, 712, 682, 655, 630, 606, 585, 564, 546, 528,
 ];

@@ -4,13 +4,13 @@
 //!
 //! It reads OBUs: their headers, sequence headers, frame headers with the
 //! reference state they depend on, tile group and tile list headers and
-//! metadata. It entropy-decodes the tiles of intra frames, through each
-//! tile's exit process, and reports for each tile group whether it did
-//! ([`TileData`]). It reconstructs the samples of
-//! those frames, deblocks them and applies CDEF, and gives them out
-//! ([`Parser::picture`]) when nothing it does not apply yet, loop
-//! restoration, superres upscaling or film grain, would change them
-//! ([`FrameSamples`]). It is sans-IO: the caller
+//! metadata. It entropy-decodes the tiles of every frame, through each
+//! tile's exit process, keeping the reference frames' samples, CDF arrays,
+//! motion vectors and segment ids. It reconstructs intra blocks and inter
+//! blocks predicted from one reference by translation, applies the in-loop
+//! filters, and gives a frame's samples out ([`Parser::picture`]) when
+//! every block was predicted and no film grain, which it does not apply
+//! yet, would change them ([`FrameSamples`]). It is sans-IO: the caller
 //! hands it bytes and it reads no files. Hostile input produces an
 //! [`Error`], never a panic.
 //!
@@ -33,25 +33,21 @@
 #![forbid(unsafe_code)]
 
 mod bits;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the arrays of inter frames are read from milestone 5 on"
-    )
-)]
 mod cdf;
 mod coeffs;
 mod error;
 mod filter;
 mod frame;
+mod inter;
 mod limits;
 mod metadata;
+mod mfmv;
 mod mv;
 mod obu;
 mod palette;
 mod parser;
 mod picture;
+mod prediction;
 mod recon;
 mod refs;
 mod sequence;
@@ -71,7 +67,7 @@ pub use frame::{
 pub use limits::Limits;
 pub use metadata::Metadata;
 pub use obu::{ObuHeader, ObuType};
-pub use parser::{FrameSamples, Obu, Parser, Shown, TileData};
+pub use parser::{FrameSamples, Obu, Parser, Shown};
 pub use picture::{Picture, Row};
 pub use refs::NUM_REF_FRAMES;
 pub use sequence::{ColorConfig, DecoderModelInfo, OperatingPoint, SequenceHeader, TimingInfo};

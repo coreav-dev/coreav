@@ -67,6 +67,7 @@ fn search<'a>(blocks: &'a FrameBlocks, hdr: &'a FrameHeader, ref_frame: [i8; 2])
         mi_col_start: 0,
         mi_col_end: 16,
         ref_frame,
+        motion_field: None,
     }
 }
 
@@ -74,9 +75,7 @@ fn search<'a>(blocks: &'a FrameBlocks, hdr: &'a FrameHeader, ref_frame: [i8; 2])
 fn a_block_without_candidates_gets_the_global_motion_vector_twice() {
     let hdr = header();
     let blocks = FrameBlocks::new(16, 16).unwrap();
-    let s = search(&blocks, &hdr, [INTRA, NONE])
-        .find_mv_stack(false)
-        .unwrap();
+    let s = search(&blocks, &hdr, [INTRA, NONE]).find_mv_stack(false);
     assert_eq!(s.num_mv_found, 0);
     assert_eq!(
         (s.ref_stack_mv(0, 0), s.ref_stack_mv(1, 0)),
@@ -97,9 +96,7 @@ fn a_left_neighbour_is_weighted_rounded_and_clamped() {
         [INTRA, NONE],
         [[-61, -2560], [0, 0]],
     );
-    let s = search(&blocks, &hdr, [INTRA, NONE])
-        .find_mv_stack(false)
-        .unwrap();
+    let s = search(&blocks, &hdr, [INTRA, NONE]).find_mv_stack(false);
     assert_eq!(s.num_mv_found, 1);
     // Weight 2 * 2 from the column to the left, plus REF_CAT_LEVEL; the
     // row rounds to whole samples (force_integer_mv) and the column is
@@ -119,18 +116,14 @@ fn a_heavier_candidate_is_sorted_first() {
     let b = [0, -256];
     block(&mut blocks, 2, 4, BLOCK_8X8, [INTRA, NONE], [a, [0, 0]]);
     block(&mut blocks, 4, 2, BLOCK_8X8, [INTRA, NONE], [b, [0, 0]]);
-    let s = search(&blocks, &hdr, [INTRA, NONE])
-        .find_mv_stack(false)
-        .unwrap();
+    let s = search(&blocks, &hdr, [INTRA, NONE]).find_mv_stack(false);
     assert_eq!(s.num_mv_found, 2);
     assert_eq!((s.stack[0].mv[0], s.stack[0].weight), (a, 644));
     assert_eq!((s.stack[1].mv[0], s.stack[1].weight), (b, 644));
     assert_eq!((s.new_mv_context, s.ref_mv_context), (5, 5));
     // The top-left 4x4 block adds 4 to b, which then sorts first.
     block(&mut blocks, 3, 3, BLOCK_4X4, [INTRA, NONE], [b, [0, 0]]);
-    let s = search(&blocks, &hdr, [INTRA, NONE])
-        .find_mv_stack(false)
-        .unwrap();
+    let s = search(&blocks, &hdr, [INTRA, NONE]).find_mv_stack(false);
     assert_eq!((s.stack[0].mv[0], s.stack[0].weight), (b, 648));
     assert_eq!((s.stack[1].mv[0], s.stack[1].weight), (a, 644));
     assert_eq!(s.drl_ctx_stack[..2], [0, 0]);
@@ -158,9 +151,7 @@ fn intra_blocks_and_unwritten_positions_are_not_candidates() {
         [[-64, 0], [0, 0]],
     );
     blocks.fill(2, 6, 2, 2, |mi| mi.ref_frame = [NONE; 2]);
-    let s = search(&blocks, &hdr, [INTRA, NONE])
-        .find_mv_stack(false)
-        .unwrap();
+    let s = search(&blocks, &hdr, [INTRA, NONE]).find_mv_stack(false);
     assert_eq!(s.num_mv_found, 0);
 }
 
@@ -175,7 +166,7 @@ fn compound_extra_search_takes_partial_matches_with_sign_bias() {
     let y = [-40, 16];
     block(&mut blocks, 4, 2, BLOCK_8X8, [1, NONE], [x, [0, 0]]);
     block(&mut blocks, 2, 4, BLOCK_8X8, [5, NONE], [y, [0, 0]]);
-    let s = search(&blocks, &hdr, [1, 5]).find_mv_stack(true).unwrap();
+    let s = search(&blocks, &hdr, [1, 5]).find_mv_stack(true);
     // Above: list 1 takes y, list 0 its negation; left: list 0 takes x,
     // list 1 its negation.
     assert_eq!(s.num_mv_found, 2);
@@ -190,16 +181,8 @@ fn single_prediction_lowers_odd_motion_vectors_without_high_precision() {
     hdr.force_integer_mv = false;
     let mut blocks = FrameBlocks::new(16, 16).unwrap();
     block(&mut blocks, 2, 4, BLOCK_8X8, [2, NONE], [[-41, 17], [0, 0]]);
-    let s = search(&blocks, &hdr, [2, NONE])
-        .find_mv_stack(false)
-        .unwrap();
+    let s = search(&blocks, &hdr, [2, NONE]).find_mv_stack(false);
     assert_eq!(s.ref_stack_mv(0, 0), [-40, 16]);
-    hdr.use_ref_frame_mvs = true;
-    assert!(
-        search(&blocks, &hdr, [2, NONE])
-            .find_mv_stack(false)
-            .is_err()
-    );
 }
 
 /// An 8x8 or 4x4 block at luma sample `(y, x)` of a 1024x256 frame in one

@@ -1,7 +1,7 @@
-//! Tile decoding (sections 5.11 and 6.10) for intra frames: the partition
-//! walk, each block's mode info (with palettes and intra block copy),
-//! transform size and residual, the CDEF, delta and loop restoration
-//! syntax, with the CDF selection of 8.3.2.
+//! Tile decoding (sections 5.11 and 6.10): the partition walk, each block's
+//! mode info (with palettes and intra block copy; that of inter frames is
+//! in `inter`), transform size and residual, the CDEF, delta and loop
+//! restoration syntax, with the CDF selection of 8.3.2.
 
 use crate::cdf::{Cdfs, DEFAULT_INTRA_FRAME_Y_MODE_CDF};
 use crate::error::{Error, LimitKind, Result};
@@ -10,26 +10,27 @@ use crate::frame::{FrameHeader, RestorationType, TxMode};
 use crate::mv::{Mv, NONE};
 use crate::palette::{ColorMap, MAP_SIZE, Palette};
 use crate::recon::{BlockDecoded, Samples};
+use crate::refs::FrameReferences;
 use crate::sequence::SequenceHeader;
 use crate::symbol::Symbols;
 use crate::tables::{
-    BLOCK_4X4, BLOCK_8X8, BLOCK_64X64, BLOCK_128X128, BLOCK_INVALID, CFL_SIGN_NEG, CFL_SIGN_ZERO,
-    D67_PRED, DC_PRED, DELTA_LF_SMALL, DELTA_Q_SMALL, FILTER_INTRA_MODE_TO_INTRA_DIR,
-    FRAME_LF_COUNT, INTRA_FRAME, INTRA_MODE_CONTEXT, MAX_ANGLE_DELTA, MAX_LOOP_FILTER,
-    MAX_TX_DEPTH, MAX_TX_SIZE_RECT, MAX_VARTX_DEPTH, MI_HEIGHT_LOG2, MI_SIZE, MI_WIDTH_LOG2,
-    NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE, PARTITION_HORZ, PARTITION_HORZ_4, PARTITION_HORZ_A,
-    PARTITION_HORZ_B, PARTITION_NONE, PARTITION_SPLIT, PARTITION_SUBSIZE, PARTITION_VERT,
-    PARTITION_VERT_4, PARTITION_VERT_A, PARTITION_VERT_B, RESTORE_NONE, RESTORE_SGRPROJ,
-    RESTORE_WIENER, SEG_LVL_SKIP, SGR_PARAMS, SGRPROJ_PARAMS_BITS, SGRPROJ_PRJ_BITS,
-    SGRPROJ_PRJ_SUBEXP_K, SGRPROJ_XQD_MAX, SGRPROJ_XQD_MID, SGRPROJ_XQD_MIN, SPLIT_TX_SIZE,
-    SUBSAMPLED_SIZE, SUPERRES_NUM, TX_4X4, TX_HEIGHT, TX_SIZE_SQR_UP, TX_SIZES, TX_SIZES_ALL,
-    TX_WIDTH, UV_CFL_PRED, V_PRED, WIENER_TAPS_K, WIENER_TAPS_MAX, WIENER_TAPS_MID,
-    WIENER_TAPS_MIN,
+    BILINEAR, BLOCK_4X4, BLOCK_8X8, BLOCK_64X64, BLOCK_128X128, BLOCK_INVALID, CFL_SIGN_NEG,
+    CFL_SIGN_ZERO, D67_PRED, DC_PRED, DELTA_LF_SMALL, DELTA_Q_SMALL,
+    FILTER_INTRA_MODE_TO_INTRA_DIR, FRAME_LF_COUNT, INTRA_FRAME, INTRA_MODE_CONTEXT,
+    MAX_ANGLE_DELTA, MAX_LOOP_FILTER, MAX_TX_DEPTH, MAX_TX_SIZE_RECT, MAX_VARTX_DEPTH,
+    MI_HEIGHT_LOG2, MI_SIZE, MI_WIDTH_LOG2, NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE,
+    PARTITION_HORZ, PARTITION_HORZ_4, PARTITION_HORZ_A, PARTITION_HORZ_B, PARTITION_NONE,
+    PARTITION_SPLIT, PARTITION_SUBSIZE, PARTITION_VERT, PARTITION_VERT_4, PARTITION_VERT_A,
+    PARTITION_VERT_B, RESTORE_NONE, RESTORE_SGRPROJ, RESTORE_WIENER, SEG_LVL_SKIP, SGR_PARAMS,
+    SGRPROJ_PARAMS_BITS, SGRPROJ_PRJ_BITS, SGRPROJ_PRJ_SUBEXP_K, SGRPROJ_XQD_MAX, SGRPROJ_XQD_MID,
+    SGRPROJ_XQD_MIN, SPLIT_TX_SIZE, SUBSAMPLED_SIZE, SUPERRES_NUM, TX_4X4, TX_HEIGHT,
+    TX_SIZE_SQR_UP, TX_SIZES, TX_SIZES_ALL, TX_WIDTH, UV_CFL_PRED, V_PRED, WIENER_TAPS_K,
+    WIENER_TAPS_MAX, WIENER_TAPS_MID, WIENER_TAPS_MIN,
 };
 
 /// A vector of `len` copies of `value`, if `len` is known and the allocator
 /// gives the memory.
-fn filled<T: Clone>(len: Option<usize>, value: T) -> Result<Vec<T>> {
+pub(crate) fn filled<T: Clone>(len: Option<usize>, value: T) -> Result<Vec<T>> {
     let len = len.ok_or(Error::Limit(LimitKind::Memory))?;
     let mut values = Vec::new();
     values
@@ -99,9 +100,17 @@ pub(crate) struct ModeInfo {
     /// `Mvs`, written for the lists an inter block uses. Valid motion
     /// vectors (6.10.25) fit 16 bits.
     pub(crate) mv: [[i16; 2]; 2],
+    /// `SkipModes`.
+    pub(crate) skip_mode: bool,
+    /// `CompGroupIdxs`.
+    pub(crate) comp_group_idx: u8,
+    /// `CompoundIdxs`.
+    pub(crate) compound_idx: u8,
+    /// `InterpFilters`: index 0 filters vertically, index 1 horizontally.
+    pub(crate) interp_filter: [u8; 2],
 }
 
-const _: () = assert!(core::mem::size_of::<ModeInfo>() <= 16);
+const _: () = assert!(core::mem::size_of::<ModeInfo>() <= 22);
 
 impl Default for ModeInfo {
     fn default() -> Self {
@@ -114,6 +123,10 @@ impl Default for ModeInfo {
             is_inter: false,
             ref_frame: [NONE; 2],
             mv: [[0; 2]; 2],
+            skip_mode: false,
+            comp_group_idx: 0,
+            compound_idx: 0,
+            interp_filter: [0; 2],
         }
     }
 }
@@ -150,6 +163,10 @@ pub(crate) struct FrameBlocks {
     /// plane is decoded.
     lr_units: [Vec<LrUnit>; 3],
     lr_cols: [usize; 3],
+    /// Whether a block's prediction was not made as the decoding process
+    /// makes it: a tool this decoder does not apply yet, or a reference
+    /// frame whose samples are not final.
+    pub(crate) unpredicted: bool,
 }
 
 impl FrameBlocks {
@@ -172,7 +189,25 @@ impl FrameBlocks {
             ],
             lr_units: Default::default(),
             lr_cols: [0; 3],
+            unpredicted: false,
         })
+    }
+
+    /// About the bytes [`FrameBlocks::new`] allocates for a frame of
+    /// `mi_rows` by `mi_cols` 4x4 blocks.
+    pub(crate) fn bytes_for(mi_rows: u32, mi_cols: u32) -> u64 {
+        let per_block = size_of::<ModeInfo>() + 1 + FRAME_LF_COUNT + 3;
+        u64::from(mi_rows) * u64::from(mi_cols) * per_block as u64
+    }
+
+    /// `MiRows * MiCols`.
+    pub(crate) fn mi_count(&self) -> usize {
+        self.mi.len()
+    }
+
+    /// `SegmentIds`, `MiRows` rows of `MiCols`.
+    pub(crate) fn segment_ids(&self) -> Vec<u8> {
+        self.mi.iter().map(|mi| mi.segment_id).collect()
     }
 
     /// The mode info at a position inside the frame.
@@ -423,6 +458,29 @@ pub(crate) struct Block {
     pub(crate) palette: [Palette; 2],
     /// `palette_colors_v`.
     pub(crate) palette_colors_v: [u16; 8],
+    /// `skip_mode`.
+    pub(crate) skip_mode: bool,
+    /// `interp_filter`.
+    pub(crate) interp_filter: [u8; 2],
+    /// `motion_mode`.
+    pub(crate) motion_mode: usize,
+    /// `interintra`, `interintra_mode` and `wedge_interintra`.
+    pub(crate) interintra: bool,
+    pub(crate) interintra_mode: usize,
+    pub(crate) wedge_interintra: bool,
+    /// `compound_type`, `comp_group_idx` and `compound_idx`.
+    pub(crate) compound_type: usize,
+    pub(crate) comp_group_idx: u8,
+    pub(crate) compound_idx: u8,
+    /// `wedge_index`, `wedge_sign` and `mask_type`.
+    pub(crate) wedge_index: usize,
+    pub(crate) wedge_sign: usize,
+    pub(crate) mask_type: usize,
+    /// `NumSamples`, `NumSamplesScanned` and `CandList` of the find
+    /// warp samples process (7.10.4).
+    pub(crate) num_samples: usize,
+    pub(crate) num_samples_scanned: usize,
+    pub(crate) cand_list: [[i32; 4]; 8],
 }
 
 /// One tile being decoded: its symbols and CDF arrays, the frame's arrays,
@@ -434,6 +492,8 @@ pub(crate) struct Tile<'a, S> {
     pub(crate) seq: &'a SequenceHeader,
     pub(crate) hdr: &'a FrameHeader,
     pub(crate) blocks: &'a mut FrameBlocks,
+    /// The earlier frames this frame reads.
+    pub(crate) refs: &'a FrameReferences,
     pub(crate) mi_row_start: usize,
     pub(crate) mi_row_end: usize,
     pub(crate) mi_col_start: usize,
@@ -450,6 +510,9 @@ pub(crate) struct Tile<'a, S> {
     pub(crate) above_dc: [Vec<u8>; 3],
     pub(crate) left_level: [Vec<u8>; 3],
     pub(crate) left_dc: [Vec<u8>; 3],
+    /// `AboveSegPredContext` and `LeftSegPredContext`.
+    pub(crate) above_seg_pred: Vec<u8>,
+    pub(crate) left_seg_pred: Vec<u8>,
     /// `Quant`.
     pub(crate) quant: Vec<i32>,
     /// `CurrFrame`.
@@ -468,32 +531,42 @@ pub(crate) struct Tile<'a, S> {
     /// `ColorMapY` and `ColorMapUV` of the block being decoded.
     pub(crate) color_map_y: ColorMap,
     pub(crate) color_map_uv: ColorMap,
-    read_deltas: bool,
+    pub(crate) read_deltas: bool,
     pub(crate) current_q_index: i32,
     delta_lf: [i32; FRAME_LF_COUNT],
     ref_lr_wiener: [[[i32; 3]; 2]; 3],
     ref_sgr_xqd: [[i32; 2]; 3],
 }
 
-/// Decodes the tile `tile_num` of an intra frame from `sd`, which holds
-/// its bytes, and reconstructs its blocks in `samples`: `CurrentQIndex =
-/// base_q_idx`, then `decode_tile( )` (5.11.2), with the tile's own copy of
-/// the frame's CDF arrays. An intra frame's arrays are those
-/// `init_non_coeff_cdfs` and `init_coeff_cdfs` set, since its
-/// `primary_ref_frame` is `PRIMARY_REF_NONE`. The caller runs the exit
-/// process. `blocks` holds what earlier tiles of the frame wrote and
-/// nothing else.
+/// The frame a tile is decoded into: the arrays its tiles write and read,
+/// its samples, and what it reads from earlier frames.
+pub(crate) struct TileFrame<'a> {
+    pub(crate) blocks: &'a mut FrameBlocks,
+    pub(crate) samples: &'a mut Samples,
+    /// The frame's CDF arrays, which each tile copies.
+    pub(crate) cdfs: &'a Cdfs,
+    pub(crate) refs: &'a FrameReferences,
+}
+
+/// Decodes the tile `tile_num` from `sd`, which holds its bytes, and
+/// reconstructs its blocks: `CurrentQIndex = base_q_idx`, then
+/// `decode_tile( )` (5.11.2), with the tile's own copy of the frame's CDF
+/// arrays. The caller runs the exit process. `frame.blocks` holds what
+/// earlier tiles of the frame wrote and nothing else. Returns the symbols
+/// and the tile's CDF arrays as decoding left them.
 pub(crate) fn decode_tile<S: Symbols>(
     sd: S,
     seq: &SequenceHeader,
     hdr: &FrameHeader,
-    blocks: &mut FrameBlocks,
-    samples: &mut Samples,
+    frame: TileFrame<'_>,
     tile_num: u32,
-) -> Result<S> {
-    if !hdr.frame_type.is_intra() {
-        return Err(Error::Unsupported("tile data of inter frames"));
-    }
+) -> Result<(S, Box<Cdfs>)> {
+    let TileFrame {
+        blocks,
+        samples,
+        cdfs,
+        refs,
+    } = frame;
     let t = &hdr.tile_info;
     let tile_cols = t.tile_cols.max(1);
     let (tile_row, tile_col) = (
@@ -521,11 +594,12 @@ pub(crate) fn decode_tile<S: Symbols>(
     };
     let mut tile = Tile {
         sd,
-        cdf: Box::new(Cdfs::new(hdr.quantization.base_q_idx)),
+        cdf: Box::new(cdfs.clone()),
         intra_frame_y_mode_cdf: DEFAULT_INTRA_FRAME_Y_MODE_CDF,
         seq,
         hdr,
         blocks,
+        refs,
         mi_row_start: edge(&t.mi_row_starts, tile_row),
         mi_row_end: edge(&t.mi_row_starts, tile_row + 1).min(mi_rows),
         mi_col_start: edge(&t.mi_col_starts, tile_col),
@@ -539,6 +613,8 @@ pub(crate) fn decode_tile<S: Symbols>(
         above_dc: planes(),
         left_level: rows(),
         left_dc: rows(),
+        above_seg_pred: vec![0; mi_cols + 32],
+        left_seg_pred: vec![0; mi_rows + 32],
         quant: vec![0; 1024],
         samples,
         block_decoded: BlockDecoded::default(),
@@ -555,7 +631,7 @@ pub(crate) fn decode_tile<S: Symbols>(
         ref_sgr_xqd: [SGRPROJ_XQD_MID; 3],
     };
     tile.decode_tile()?;
-    Ok(tile.sd)
+    Ok((tile.sd, tile.cdf))
 }
 
 impl<S: Symbols> Tile<'_, S> {
@@ -587,6 +663,7 @@ impl<S: Symbols> Tile<'_, S> {
         for plane in self.left_level.iter_mut().chain(&mut self.left_dc) {
             plane.fill(0);
         }
+        self.left_seg_pred.fill(0);
     }
 
     /// `clear_cdef( r, c )` (5.11.55).
@@ -797,8 +874,7 @@ impl<S: Symbols> Tile<'_, S> {
             .map_or(BLOCK_INVALID, |&b| usize::from(b))
     }
 
-    /// `decode_block( r, c, subSize )` (5.11.5) for a block of an intra
-    /// frame.
+    /// `decode_block( r, c, subSize )` (5.11.5).
     fn decode_block(&mut self, r: usize, c: usize, sub_size: usize) -> Result<()> {
         if self.sd.exhausted() {
             return Err(Error::Invalid(
@@ -839,26 +915,38 @@ impl<S: Symbols> Tile<'_, S> {
             avail_l_chroma,
             ..Block::default()
         };
-        self.intra_frame_mode_info(&mut b)?;
+        if self.hdr.frame_type.is_intra() {
+            self.intra_frame_mode_info(&mut b)?;
+        } else {
+            self.inter_frame_mode_info(&mut b)?;
+        }
         self.palette_tokens(&b)?;
         self.read_block_tx_size(&mut b)?;
         if b.skip {
             self.reset_block_context(&b, bw4, bh4);
         }
+        let mv = b.mv.map(|mv| mv.map(|v| v as i16));
+        let motion = |mi: &mut ModeInfo| {
+            mi.y_mode = b.y_mode as u8;
+            mi.ref_frame = b.ref_frame;
+            if b.is_inter {
+                if !b.use_intrabc {
+                    mi.comp_group_idx = b.comp_group_idx;
+                    mi.compound_idx = b.compound_idx;
+                }
+                mi.interp_filter = b.interp_filter;
+                mi.mv = mv;
+            }
+        };
+        self.blocks.fill(r, c, bh4, bw4, motion);
         self.compute_prediction(&b)?;
         self.residual(&b)?;
-        let mv = b.mv.map(|mv| mv.map(|v| v as i16));
         self.blocks.fill(r, c, bh4, bw4, |mi| {
-            *mi = ModeInfo {
-                mi_size: b.mi_size as u8,
-                y_mode: b.y_mode as u8,
-                skip: b.skip,
-                segment_id: b.segment_id as u8,
-                inter_tx_size: mi.inter_tx_size,
-                is_inter: b.is_inter,
-                ref_frame: b.ref_frame,
-                mv,
-            };
+            mi.mi_size = b.mi_size as u8;
+            mi.skip = b.skip;
+            mi.segment_id = b.segment_id as u8;
+            mi.is_inter = b.is_inter;
+            mi.skip_mode = b.skip_mode;
         });
         self.store_palettes(&b, bw4, bh4);
         let delta_lf = self.delta_lf.map(|d| d as i8);
@@ -914,6 +1002,7 @@ impl<S: Symbols> Tile<'_, S> {
             b.is_inter = true;
             b.y_mode = DC_PRED;
             b.uv_mode = DC_PRED;
+            b.interp_filter = [BILINEAR as u8; 2];
             b.mv[0] = self.intrabc_mv(b)?;
             return Ok(());
         }
@@ -935,6 +1024,13 @@ impl<S: Symbols> Tile<'_, S> {
                 .get_mut(above_ctx)
                 .and_then(|c| c.get_mut(left_ctx)),
         )?;
+        self.intra_modes(b)
+    }
+
+    /// What `intra_frame_mode_info( )` (5.11.7) and `intra_block_mode_info(
+    /// )` (5.11.22) read after `YMode`: the angles, the chroma mode, the
+    /// palettes and filter intra.
+    pub(crate) fn intra_modes(&mut self, b: &mut Block) -> Result<()> {
         b.angle_delta_y = self.intra_angle_info(b, b.y_mode)?;
         if b.has_chroma {
             let cfl_allowed = if b.lossless {
@@ -977,7 +1073,7 @@ impl<S: Symbols> Tile<'_, S> {
     }
 
     /// `read_segment_id( )` (5.11.9).
-    fn read_segment_id(&mut self, b: &Block) -> Result<usize> {
+    pub(crate) fn read_segment_id(&mut self, b: &Block) -> Result<usize> {
         let id = |r: usize, c: usize| i32::from(self.blocks.mi(r, c).segment_id);
         let (r, c) = (b.mi_row, b.mi_col);
         let prev_ul = if b.avail_u && b.avail_l {
@@ -1016,13 +1112,13 @@ impl<S: Symbols> Tile<'_, S> {
     }
 
     /// `seg_feature_active( feature )` (5.11.14) for the block's segment.
-    fn seg_feature_active(&self, b: &Block, feature: usize) -> bool {
+    pub(crate) fn seg_feature_active(&self, b: &Block, feature: usize) -> bool {
         let s = &self.hdr.segmentation;
         s.enabled && at2(&s.feature_enabled, b.segment_id, feature)
     }
 
     /// `read_skip( )` (5.11.11).
-    fn read_skip(&mut self, b: &mut Block) -> Result<()> {
+    pub(crate) fn read_skip(&mut self, b: &mut Block) -> Result<()> {
         b.skip =
             if self.hdr.segmentation.seg_id_pre_skip && self.seg_feature_active(b, SEG_LVL_SKIP) {
                 true
@@ -1040,7 +1136,7 @@ impl<S: Symbols> Tile<'_, S> {
     }
 
     /// `read_cdef( )` (5.11.56).
-    fn read_cdef(&mut self, b: &Block) {
+    pub(crate) fn read_cdef(&mut self, b: &Block) {
         if b.skip || self.hdr.coded_lossless || !self.seq.enable_cdef || self.hdr.allow_intrabc {
             return;
         }
@@ -1071,7 +1167,7 @@ impl<S: Symbols> Tile<'_, S> {
     }
 
     /// `read_delta_qindex( )` (5.11.12).
-    fn read_delta_qindex(&mut self, b: &Block) -> Result<()> {
+    pub(crate) fn read_delta_qindex(&mut self, b: &Block) -> Result<()> {
         if b.mi_size == self.sb_size() && b.skip {
             return Ok(());
         }
@@ -1093,7 +1189,7 @@ impl<S: Symbols> Tile<'_, S> {
     }
 
     /// `read_delta_lf( )` (5.11.13).
-    fn read_delta_lf(&mut self, b: &Block) -> Result<()> {
+    pub(crate) fn read_delta_lf(&mut self, b: &Block) -> Result<()> {
         if b.mi_size == self.sb_size() && b.skip {
             return Ok(());
         }

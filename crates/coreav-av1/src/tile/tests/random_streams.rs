@@ -11,7 +11,8 @@
 //! `COREAV_AV1_RANDOM_OUT` set, an ignored test writes such streams as IVF
 //! files for the oracle comparison of `.github/workflows/av1-conformance.yml`.
 
-use super::{Rng, bits, coverage, parse_frame};
+use super::decode_tile;
+use super::{Rng, bits, coverage, inter_streams, parse_frame};
 use crate::Limits;
 use crate::bits::BitReader;
 use crate::cdf::DEFAULT_INTRABC_CDF;
@@ -24,7 +25,7 @@ use crate::recon::Samples;
 use crate::sequence::SequenceHeader;
 use crate::symbol::tests::Encoder;
 use crate::symbol::{SymbolDecoder, Symbols};
-use crate::tile::{FrameBlocks, decode_tile};
+use crate::tile::FrameBlocks;
 use coreav_kernels_av1::conformance_broken;
 
 /// The `loop_filter_ref_deltas` and `loop_filter_mode_deltas` a frame
@@ -32,58 +33,58 @@ use coreav_kernels_av1::conformance_broken;
 type LfDeltas = ([Option<i32>; 8], [Option<i32>; 2]);
 
 #[derive(Clone, Debug)]
-struct Cfg {
-    w: u32,
-    h: u32,
-    sb128: bool,
-    filter_intra: bool,
-    edge: bool,
-    profile: u32,
-    high: bool,
-    twelve: bool,
-    mono: bool,
-    ss: (bool, bool),
-    sep_uv: bool,
-    base_q: u32,
-    dq: [i32; 5],
-    qm: Option<(u32, u32, u32)>,
-    tiles: (u32, u32),
-    tx_mode_select: bool,
-    reduced_tx_set: bool,
-    disable_cdf_update: bool,
-    segments: Vec<(usize, usize, i32)>,
-    delta_q_res: Option<u32>,
-    screen_content: bool,
-    intrabc: bool,
+pub(super) struct Cfg {
+    pub(super) w: u32,
+    pub(super) h: u32,
+    pub(super) sb128: bool,
+    pub(super) filter_intra: bool,
+    pub(super) edge: bool,
+    pub(super) profile: u32,
+    pub(super) high: bool,
+    pub(super) twelve: bool,
+    pub(super) mono: bool,
+    pub(super) ss: (bool, bool),
+    pub(super) sep_uv: bool,
+    pub(super) base_q: u32,
+    pub(super) dq: [i32; 5],
+    pub(super) qm: Option<(u32, u32, u32)>,
+    pub(super) tiles: (u32, u32),
+    pub(super) tx_mode_select: bool,
+    pub(super) reduced_tx_set: bool,
+    pub(super) disable_cdf_update: bool,
+    pub(super) segments: Vec<(usize, usize, i32)>,
+    pub(super) delta_q_res: Option<u32>,
+    pub(super) screen_content: bool,
+    pub(super) intrabc: bool,
     /// `delta_lf_res` and `delta_lf_multi`.
-    delta_lf: Option<(u32, bool)>,
+    pub(super) delta_lf: Option<(u32, bool)>,
     /// `loop_filter_level`.
-    lf_level: [u32; 4],
-    lf_sharpness: u32,
+    pub(super) lf_level: [u32; 4],
+    pub(super) lf_sharpness: u32,
     /// `loop_filter_delta_enabled`, with the reference and mode deltas
     /// it updates when `loop_filter_delta_update`.
-    lf_deltas: Option<Option<LfDeltas>>,
-    enable_cdef: bool,
-    cdef_damping_minus_3: u32,
-    cdef_bits: u32,
+    pub(super) lf_deltas: Option<Option<LfDeltas>>,
+    pub(super) enable_cdef: bool,
+    pub(super) cdef_damping_minus_3: u32,
+    pub(super) cdef_bits: u32,
     /// `cdef_y_pri_strength`, `cdef_y_sec_strength`,
     /// `cdef_uv_pri_strength` and `cdef_uv_sec_strength` as read.
-    cdef_strengths: [[u32; 4]; 8],
+    pub(super) cdef_strengths: [[u32; 4]; 8],
     /// `coded_denom` when the frame is upscaled.
-    superres: Option<u32>,
-    enable_restoration: bool,
+    pub(super) superres: Option<u32>,
+    pub(super) enable_restoration: bool,
     /// `lr_type` per plane, `lr_unit_shift` with `lr_unit_extra_shift`,
     /// and `lr_uv_shift`.
-    lr_type: [u32; 3],
-    lr_unit_shift: (u32, u32),
-    lr_uv_shift: u32,
+    pub(super) lr_type: [u32; 3],
+    pub(super) lr_unit_shift: (u32, u32),
+    pub(super) lr_uv_shift: u32,
     /// `matrix_coefficients` `MC_IDENTITY`, in a color description.
-    mc_identity: bool,
+    pub(super) mc_identity: bool,
     /// `film_grain_params()` when `film_grain_params_present`.
-    film_grain: Option<FilmGrain>,
+    pub(super) film_grain: Option<FilmGrain>,
 }
 
-fn rand_cfg(rng: &mut Rng) -> Cfg {
+pub(super) fn rand_cfg(rng: &mut Rng) -> Cfg {
     let (profile, high, twelve, mono, ss) = match rng.below(9) {
         0 => (0, false, false, false, (true, true)),
         1 => (0, true, false, false, (true, true)),
@@ -272,7 +273,7 @@ fn rand_points(rng: &mut Rng, max: usize, values: &mut [u8], scalings: &mut [u8]
 /// Random `film_grain_params()` of a shown key frame, holding to what
 /// their semantics require: increasing points, and in 4:2:0 points for
 /// both chroma planes or neither.
-fn rand_grain(rng: &mut Rng, mono: bool, ss: (bool, bool)) -> FilmGrain {
+pub(super) fn rand_grain(rng: &mut Rng, mono: bool, ss: (bool, bool)) -> FilmGrain {
     let mut g = FilmGrain::NONE;
     if rng.chance(5) {
         return g;
@@ -325,14 +326,24 @@ fn rand_grain(rng: &mut Rng, mono: bool, ss: (bool, bool)) -> FilmGrain {
     g
 }
 
-/// The fields of `film_grain_params()` (5.9.30) for `g`, of a shown key
-/// frame of a sequence with `film_grain_params_present`.
-fn grain_fields(f: &mut Vec<(u32, u32)>, g: &FilmGrain, mono: bool, ss: (bool, bool)) {
+/// The fields of `film_grain_params()` (5.9.30) for `g`, of a frame of a
+/// sequence with `film_grain_params_present` that reads them, with
+/// `update_grain` 1 when the frame is an inter frame.
+pub(super) fn grain_fields(
+    f: &mut Vec<(u32, u32)>,
+    g: &FilmGrain,
+    mono: bool,
+    ss: (bool, bool),
+    inter: bool,
+) {
     f.push((u32::from(g.apply_grain), 1));
     if !g.apply_grain {
         return;
     }
     f.push((u32::from(g.grain_seed), 16));
+    if inter {
+        f.push((1, 1));
+    }
     let mut points = |n: u8, values: &[u8], scalings: &[u8], bits: u32| {
         f.push((u32::from(n), bits));
         for (&v, &s) in values.iter().zip(scalings).take(usize::from(n)) {
@@ -410,8 +421,16 @@ fn seq_fields(c: &Cfg) -> Vec<(u32, u32)> {
         (u32::from(c.superres.is_some()), 1),
         (u32::from(c.enable_cdef), 1),
         (u32::from(c.enable_restoration), 1),
-        (u32::from(c.high), 1),
     ];
+    color_config(c, &mut f);
+    f.push((u32::from(c.film_grain.is_some()), 1));
+    f
+}
+
+/// `color_config( )` (5.5.2) of `c`, with no color description and the
+/// studio swing.
+pub(super) fn color_config(c: &Cfg, f: &mut Vec<(u32, u32)>) {
+    f.push((u32::from(c.high), 1));
     if c.profile == 2 && c.high {
         f.push((u32::from(c.twelve), 1));
     }
@@ -438,11 +457,9 @@ fn seq_fields(c: &Cfg) -> Vec<(u32, u32)> {
         }
         f.push((u32::from(c.sep_uv), 1));
     }
-    f.push((u32::from(c.film_grain.is_some()), 1));
-    f
 }
 
-fn delta(f: &mut Vec<(u32, u32)>, d: i32) {
+pub(super) fn delta(f: &mut Vec<(u32, u32)>, d: i32) {
     if d == 0 {
         f.push((0, 1));
     } else {
@@ -623,7 +640,7 @@ fn frame_fields(
     }
     f.push((u32::from(c.reduced_tx_set), 1));
     if let Some(g) = &c.film_grain {
-        grain_fields(&mut f, g, c.mono, c.ss);
+        grain_fields(&mut f, g, c.mono, c.ss, false);
     }
     (f, dq)
 }
@@ -695,13 +712,13 @@ fn leb128(mut v: usize, out: &mut Vec<u8>) {
     }
 }
 
-fn obu(kind: u8, payload: &[u8], out: &mut Vec<u8>) {
+pub(super) fn obu(kind: u8, payload: &[u8], out: &mut Vec<u8>) {
     out.push((kind << 3) | 2);
     leb128(payload.len(), out);
     out.extend_from_slice(payload);
 }
 
-fn with_trailing(fields: &[(u32, u32)]) -> Vec<u8> {
+pub(super) fn with_trailing(fields: &[(u32, u32)]) -> Vec<u8> {
     let mut f = fields.to_vec();
     f.push((1, 1));
     bits(&f)
@@ -724,7 +741,7 @@ struct Frame {
 /// sections 5.9.8 and 7.16 specify. Below it, its output is that of a
 /// `FrameWidth` of `Min(16, UpscaledWidth)`, so the random frames stay at
 /// or above it. Annex A.3 requires it of every stream at a defined level.
-const MIN_ORACLE_DOWNSCALED_WIDTH: u32 = 16;
+pub(super) const MIN_ORACLE_DOWNSCALED_WIDTH: u32 = 16;
 
 fn build(rng: &mut Rng) -> Option<Frame> {
     let c = rand_cfg(rng);
@@ -962,7 +979,7 @@ fn ivf(frame: &Frame) -> Vec<u8> {
 }
 
 /// The rows of every plane of `picture`.
-fn rows(picture: &Picture) -> Vec<String> {
+pub(super) fn rows(picture: &Picture) -> Vec<String> {
     (0..picture.planes())
         .flat_map(|plane| {
             let height = picture.size(plane).unwrap().1;
@@ -996,7 +1013,7 @@ fn random_frames_read_back_to_the_samples_their_encoding_reconstructed() {
         let parser = read(&frame.stream);
         let c = &frame.seq.color;
         let expected = Picture::new(
-            frame.samples,
+            frame.samples.into(),
             frame.hdr.size.upscaled_width as usize,
             frame.hdr.size.frame_height as usize,
             (c.subsampling_x, c.subsampling_y),
@@ -1021,7 +1038,7 @@ fn intrabc_frames_at_tile_and_format_edges_read_back_and_damaged_ones_never_pani
         let parser = read(&frame.stream);
         let c = &frame.seq.color;
         let expected = Picture::new(
-            frame.samples,
+            frame.samples.into(),
             frame.hdr.size.upscaled_width as usize,
             frame.hdr.size.frame_height as usize,
             (c.subsampling_x, c.subsampling_y),
@@ -1143,6 +1160,41 @@ fn write_random_streams() {
     let seed = var("COREAV_AV1_RANDOM_SEED", 1);
     let frames = frames(seed, count);
     let edges = intrabc_frames(seed, var("COREAV_AV1_INTRABC_COUNT", 60) as usize);
+    let inter = inter_streams::streams(seed, var("COREAV_AV1_INTER_COUNT", 100) as usize);
+    coverage::take();
+    for stream in &inter {
+        assert!(inter_streams::read_back(stream) == stream.outputs);
+    }
+    let inter_seen = coverage::take();
+    println!("{inter_seen:?}");
+    for (n, stream) in inter.iter().enumerate() {
+        std::fs::write(
+            dir.join(format!(
+                "{}-inter-random-{seed}-{n:04}.ivf",
+                if stream.filtered {
+                    "filtered"
+                } else {
+                    "filters-off"
+                }
+            )),
+            inter_streams::ivf(stream),
+        )
+        .unwrap();
+    }
+    assert!(
+        inter_seen.scaled_predictions > 0
+            && inter_seen.backward_projections > 0
+            && inter_seen.upscaled_inter_frames > 0
+            && inter_seen.grain_outputs > 0
+            && inter_seen
+                .inter_filters
+                .iter()
+                .flatten()
+                .filter(|&&n| n > 0)
+                .count()
+                == 10,
+        "{inter_seen:?}"
+    );
     coverage::take();
     for frame in &frames {
         read(&frame.stream);

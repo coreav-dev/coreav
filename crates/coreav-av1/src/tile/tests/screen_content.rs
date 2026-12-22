@@ -5,6 +5,7 @@
 //! with palettes and intra block copy steered to decode, at every bit
 //! depth, then truncated, bit-flipped and overwritten.
 
+use super::decode_tile;
 use super::{Config, Rng, headers};
 use crate::cdf::DEFAULT_INTRABC_CDF;
 use crate::error::{Error, Result};
@@ -14,7 +15,7 @@ use crate::recon::Samples;
 use crate::sequence::SequenceHeader;
 use crate::symbol::tests::Encoder;
 use crate::symbol::{SymbolDecoder, Symbols};
-use crate::tile::{FrameBlocks, ModeInfo, block_height, block_width, decode_tile};
+use crate::tile::{FrameBlocks, ModeInfo, block_height, block_width};
 
 const SIZES: usize = 22;
 const ITERATIONS: usize = 80;
@@ -143,6 +144,7 @@ fn search<'a>(
         mi_col_start: cs,
         mi_col_end: ce,
         ref_frame,
+        motion_field: None,
     }
 }
 
@@ -323,8 +325,7 @@ fn mv_stack_reads_only_the_tile_and_stays_bounded() {
                 (rs, re, cs, ce),
                 refs,
             )
-            .find_mv_stack(compound)
-            .unwrap();
+            .find_mv_stack(compound);
             let sbk = search(
                 &b,
                 &h,
@@ -333,8 +334,7 @@ fn mv_stack_reads_only_the_tile_and_stays_bounded() {
                 (rs, re, cs, ce),
                 refs,
             )
-            .find_mv_stack(compound)
-            .unwrap();
+            .find_mv_stack(compound);
             assert_eq!(sa, sbk, "stack depends on blocks outside the tile");
             assert!(sa.num_mv_found <= 8);
             found[sa.num_mv_found] += 1;

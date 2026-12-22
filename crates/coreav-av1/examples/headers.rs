@@ -10,11 +10,12 @@
 //! to the next temporal delimiter); `obu TYPE BYTES`; `element POSITION NAME WIDTH RAW VALUE`;
 //! `frame WIDTH HEIGHT UPSCALED RENDER_WIDTH RENDER_HEIGHT SUBSAMPLING_X SUBSAMPLING_Y BIT_DEPTH TILE_COLS TILE_ROWS`;
 //! `shown WIDTH HEIGHT BIT_DEPTH SUBSAMPLING_X SUBSAMPLING_Y MONO EXISTING TEMPORAL_ID SPATIAL_ID MATRIX`;
-//! `tiles FIRST LAST DATA` after each tile group, where `DATA` is `decoded`
-//! or `inter-frame` ([`TileData`]);
-//! `samples STATE [MD5]` after the tile group that completes a frame, where
-//! `STATE` is `final` or `not-decoded`
-//! ([`FrameSamples`]) and `MD5` the MD5 of a final frame's planes, each
+//! `tiles FIRST LAST decoded` after each tile group, whose tiles were all
+//! decoded;
+//! `samples STATE [MD5]` after the tile group that completes a frame and
+//! after a frame header with `show_existing_frame`, where `STATE` is
+//! `final` or `unpredicted` ([`FrameSamples`]) and `MD5` the MD5 of a shown
+//! final frame's planes, each
 //! row's samples in order (two bytes each, least significant first, above
 //! 8 bits), as FFmpeg's `framemd5` hashes them;
 //! and, if the stream is refused, `error REASON` with exit status 1.
@@ -22,7 +23,7 @@
 use std::io::Write;
 use std::process::ExitCode;
 
-use coreav_av1::{FrameSamples, Limits, Obu, Parser, Picture, Row, TileData};
+use coreav_av1::{FrameSamples, Limits, Obu, Parser, Picture, Row};
 use md5::{Digest, Md5};
 
 fn ivf_frames(data: &[u8]) -> Option<Vec<&[u8]>> {
@@ -46,6 +47,7 @@ fn run(data: &[u8], out: &mut impl Write) -> std::io::Result<Result<(), coreav_a
         max_width: 1 << 16,
         max_height: 1 << 16,
         max_pixels: 1 << 32,
+        max_memory_bytes: u64::MAX,
     };
     let mut parser = Parser::new(limits);
     parser.set_trace(true);
@@ -99,19 +101,16 @@ fn run(data: &[u8], out: &mut impl Write) -> std::io::Result<Result<(), coreav_a
                 }
             }
             if let Obu::TileGroup {
-                tg_start,
-                tg_end,
-                tile_data,
-                ..
+                tg_start, tg_end, ..
             } = obu
             {
-                let data = match tile_data {
-                    TileData::Decoded => "decoded",
-                    TileData::InterFrame => "inter-frame",
-                };
-                writeln!(out, "tiles {tg_start} {tg_end} {data}")?;
+                writeln!(out, "tiles {tg_start} {tg_end} decoded")?;
             }
             if let Obu::TileGroup {
+                samples: Some(samples),
+                ..
+            }
+            | Obu::FrameHeader {
                 samples: Some(samples),
                 ..
             } = obu
@@ -120,11 +119,12 @@ fn run(data: &[u8], out: &mut impl Write) -> std::io::Result<Result<(), coreav_a
                     (FrameSamples::Final, Some(picture)) => {
                         writeln!(out, "samples final {}", md5_hex(picture))?;
                     }
-                    _ => writeln!(out, "samples not-decoded")?,
+                    (FrameSamples::Final, None) => writeln!(out, "samples final")?,
+                    (FrameSamples::Unpredicted, _) => writeln!(out, "samples unpredicted")?,
                 }
             }
             let shown = match obu {
-                Obu::FrameHeader { shown } | Obu::TileGroup { shown, .. } => shown,
+                Obu::FrameHeader { shown, .. } | Obu::TileGroup { shown, .. } => shown,
                 _ => None,
             };
             if let Some(f) = shown {

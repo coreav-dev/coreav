@@ -6,9 +6,9 @@
 //! dequantization (7.12.3), around the kernels of `coreav-kernels-av1`.
 
 use coreav_kernels_av1::{
-    BitDepth, Cfl, InterBlock, InterpFilter, Intra, IntraMode, Pixel, Plane, PlaneMut, TxSize,
-    TxType, block_inter_prediction, inverse_transform_add, predict_cfl, predict_intra,
-    predict_palette, write_prediction,
+    BitDepth, Cfl, InterBlock, Intra, IntraMode, Pixel, Plane, PlaneMut, TxSize, TxType,
+    block_inter_prediction, inverse_transform_add, predict_cfl, predict_intra, predict_palette,
+    write_prediction,
 };
 
 use crate::error::{Error, LimitKind, Result};
@@ -19,10 +19,10 @@ use crate::sequence::SequenceHeader;
 use crate::symbol::Symbols;
 use crate::tables::{
     AC_QLOOKUP, ANGLE_STEP, D67_PRED, DC_PRED, DC_QLOOKUP, IDTX, INTRA_FRAME, MI_SIZE,
-    MODE_TO_ANGLE, NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE, PAETH_PRED, QM_OFFSET,
-    QUANTIZER_MATRIX, REF_SCALE_SHIFT, SCALE_SUBPEL_BITS, SMOOTH_H_PRED, SMOOTH_PRED,
-    SMOOTH_V_PRED, SUBPEL_BITS, TX_16X32, TX_16X64, TX_32X16, TX_32X32, TX_32X64, TX_64X16,
-    TX_64X32, TX_64X64, TX_HEIGHT, TX_HEIGHT_LOG2, TX_WIDTH, TX_WIDTH_LOG2, UV_CFL_PRED, V_PRED,
+    MODE_TO_ANGLE, PAETH_PRED, QM_OFFSET, QUANTIZER_MATRIX, REF_SCALE_SHIFT, SCALE_SUBPEL_BITS,
+    SMOOTH_H_PRED, SMOOTH_PRED, SMOOTH_V_PRED, SUBPEL_BITS, TX_16X32, TX_16X64, TX_32X16, TX_32X32,
+    TX_32X64, TX_64X16, TX_64X32, TX_64X64, TX_HEIGHT, TX_HEIGHT_LOG2, TX_WIDTH, TX_WIDTH_LOG2,
+    UV_CFL_PRED, V_PRED,
 };
 use crate::tile::{Block, Tile, at, at2};
 
@@ -57,6 +57,12 @@ impl<P: Pixel> Planes<P> {
     pub(crate) fn plane_mut(&mut self, plane: usize) -> Option<PlaneMut<'_, P>> {
         let (stride, rows) = (*self.stride.get(plane)?, *self.rows.get(plane)?);
         PlaneMut::new(self.data.get_mut(plane)?, stride, stride, rows)
+    }
+
+    /// The bytes of the samples.
+    fn bytes(&self) -> u64 {
+        let samples: usize = self.data.iter().map(Vec::len).sum();
+        samples as u64 * size_of::<P>() as u64
     }
 
     /// Every plane to write, or `None` when a plane's size is not its
@@ -119,6 +125,11 @@ impl<P: Pixel> Planes<P> {
         Some((PlaneMut::new(chroma, stride, stride, rows)?, luma))
     }
 
+    /// The width and height of `plane`.
+    pub(crate) fn size(&self, plane: usize) -> Option<(usize, usize)> {
+        Some((*self.stride.get(plane)?, *self.rows.get(plane)?))
+    }
+
     /// Row `y` of `plane`, its first `width` samples.
     pub(crate) fn row(&self, plane: usize, y: usize, width: usize) -> Option<&[P]> {
         let stride = *self.stride.get(plane)?;
@@ -141,6 +152,39 @@ pub(crate) enum Samples {
 impl Samples {
     /// The samples of a frame of `hdr`'s size in `seq`'s format, or
     /// `Error::Limit(LimitKind::Memory)` when they cannot be allocated.
+    /// A copy, or `Error::Limit(LimitKind::Memory)` when it cannot be
+    /// allocated.
+    pub(crate) fn try_clone(&self) -> Result<Samples> {
+        Ok(match self {
+            Samples::Eight(planes) => Samples::Eight(planes.try_clone()?),
+            Samples::High(planes) => Samples::High(planes.try_clone()?),
+        })
+    }
+
+    /// The bytes of the samples.
+    pub(crate) fn bytes(&self) -> u64 {
+        match self {
+            Samples::Eight(planes) => planes.bytes(),
+            Samples::High(planes) => planes.bytes(),
+        }
+    }
+
+    /// The bytes of the samples [`Samples::new`] allocates for a frame of
+    /// `hdr`, or of the upscaled frame the in-loop filters make of them
+    /// when that is larger.
+    pub(crate) fn bytes_for(seq: &SequenceHeader, hdr: &FrameHeader) -> u64 {
+        let side = |mi: u32| (u64::from(mi) * MI_SIZE as u64).next_multiple_of(64);
+        let w = side(hdr.size.mi_cols).max(u64::from(hdr.size.upscaled_width).next_multiple_of(64));
+        let h = side(hdr.size.mi_rows);
+        let c = &seq.color;
+        let chroma = if c.num_planes() > 1 {
+            2 * (w >> u8::from(c.subsampling_x)) * (h >> u8::from(c.subsampling_y))
+        } else {
+            0
+        };
+        (w * h + chroma) * if c.bit_depth == 8 { 1 } else { 2 }
+    }
+
     pub(crate) fn new(seq: &SequenceHeader, hdr: &FrameHeader) -> Result<Samples> {
         let align = |mi: u32| {
             (mi as usize)
@@ -428,77 +472,7 @@ impl<S: Symbols> Tile<'_, S> {
         ))
     }
 
-    /// `compute_prediction( )` (5.11.33) in an intra frame, where the only
-    /// inter blocks are those with `use_intrabc`. Every block of an intra
-    /// frame has `RefFrame[ 0 ]` equal to `INTRA_FRAME`, so `someUseIntra`
-    /// is 1: each plane of the block is predicted whole, with the block's
-    /// own motion vector.
-    pub(crate) fn compute_prediction(&mut self, b: &Block) -> Result<()> {
-        if !b.is_inter {
-            return Ok(());
-        }
-        #[cfg(test)]
-        crate::tile::tests::coverage::intrabc();
-        for plane in 0..if b.has_chroma { 3 } else { 1 } {
-            let plane_sz = self.residual_size(b.mi_size, plane);
-            let w = usize::from(at(&NUM_4X4_BLOCKS_WIDE, plane_sz)) * 4;
-            let h = usize::from(at(&NUM_4X4_BLOCKS_HIGH, plane_sz)) * 4;
-            let (sub_x, sub_y) = self.subsampling(plane);
-            let x = (b.mi_col >> sub_x) * MI_SIZE;
-            let y = (b.mi_row >> sub_y) * MI_SIZE;
-            self.predict_intrabc(plane, x, y, w, h, b.mv[0])?;
-        }
-        Ok(())
-    }
-
-    /// `predict_inter( plane, x, y, w, h, candRow, candCol )` (7.11.3.1) for
-    /// a block with `use_intrabc`, whose motion vector is `mv`: one
-    /// reference (`refIdx` -1, the frame being decoded), no warp, OBMC or
-    /// mask, and `BILINEAR` filters. The prediction is written where it
-    /// falls inside `CurrFrame`'s planes: no process reads samples past the
-    /// decoded area, which they hold.
-    fn predict_intrabc(
-        &mut self,
-        plane: usize,
-        x: usize,
-        y: usize,
-        w: usize,
-        h: usize,
-        mv: Mv,
-    ) -> Result<()> {
-        let size = &self.hdr.size;
-        let (sub_x, sub_y) = self.subsampling(plane);
-        let (start_x, start_y, x_step, y_step) = motion_vector_scaling(
-            (i64::from(size.frame_width), i64::from(size.frame_height)),
-            (i64::from(size.upscaled_width), i64::from(size.frame_height)),
-            (sub_x, sub_y),
-            (x, y),
-            mv,
-        );
-        let ref_width = self.mi_cols * MI_SIZE;
-        let ref_height = self.mi_rows * MI_SIZE;
-        let block = InterBlock {
-            x: start_x,
-            y: start_y,
-            x_step,
-            y_step,
-            w,
-            h,
-            last_x: ((ref_width + sub_x) >> sub_x).saturating_sub(1),
-            last_y: ((ref_height + sub_y) >> sub_y).saturating_sub(1),
-            filter: [InterpFilter::Bilinear; 2],
-        };
-        let bit_depth = self.bit_depth()?;
-        let done = match &mut *self.samples {
-            Samples::Eight(planes) => inter(planes, plane, x, y, &block, bit_depth),
-            Samples::High(planes) => inter(planes, plane, x, y, &block, bit_depth),
-        };
-        done.ok_or(Error::Invalid(
-            "an intra block copy reads or writes samples outside the frame",
-        ))
-    }
-
-    fn bit_depth(&self) -> Result<BitDepth> {
+    pub(crate) fn bit_depth(&self) -> Result<BitDepth> {
         BitDepth::from_bits(self.seq.color.bit_depth)
             .ok_or(Error::Invalid("a bit depth other than 8, 10 and 12"))
     }
@@ -594,7 +568,7 @@ impl<S: Symbols> Tile<'_, S> {
 /// RefFrameHeight[ refIdx ])`, for the plane with subsampling `(subX, subY)`,
 /// at `(x, y)`, with the motion vector `mv`: `(startX, startY, stepX,
 /// stepY)`.
-fn motion_vector_scaling(
+pub(crate) fn motion_vector_scaling(
     (frame_width, frame_height): (i64, i64),
     (ref_width, ref_height): (i64, i64),
     (sub_x, sub_y): (usize, usize),
@@ -627,7 +601,7 @@ fn round2_signed(x: i64, n: u32) -> i64 {
 
 /// Predicts the block `block` describes from `plane` of `planes` into the
 /// same plane at `(x, y)`, up to the plane's edges.
-fn inter<P: Pixel>(
+pub(crate) fn inter<P: Pixel>(
     planes: &mut Planes<P>,
     plane: usize,
     x: usize,

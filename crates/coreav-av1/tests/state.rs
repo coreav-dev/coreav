@@ -213,7 +213,7 @@ fn with_hidden_frame() -> Parser {
 fn display_frame_id_must_be_the_shown_frames() {
     assert!(matches!(
         with_hidden_frame().read_obu(&show_existing(2)),
-        Ok((Obu::FrameHeader { shown: Some(_) }, _))
+        Ok((Obu::FrameHeader { shown: Some(_), .. }, _))
     ));
     assert!(with_hidden_frame().read_obu(&show_existing(3)).is_err());
 }
@@ -343,7 +343,7 @@ fn a_hidden_key_frame_is_shown_once_whatever_slot_names_it() {
     p.read_obu(&obu(TILE_GROUP, &[TILE])).unwrap();
     assert!(matches!(
         p.read_obu(&show_existing(2)),
-        Ok((Obu::FrameHeader { shown: Some(_) }, _))
+        Ok((Obu::FrameHeader { shown: Some(_), .. }, _))
     ));
     p.read_obu(&obu(TD, &[])).unwrap();
     let from_another_slot = obu(FRAME_HEADER, &payload(&[(1, 1), (1, 3), (2, 3)]));
