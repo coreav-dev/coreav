@@ -1012,6 +1012,10 @@ impl Frame {
 }
 
 #[cfg(test)]
+#[path = "filter_two_pass.rs"]
+mod two_pass;
+
+#[cfg(test)]
 mod tests {
     use super::super::{ReferenceState, RetainedPicture, Scratch, syntax};
     use super::*;
@@ -1795,6 +1799,234 @@ mod tests {
             }
         }
         assert_eq!(checked, 344);
+        Ok(())
+    }
+
+    struct DiffRng(u64);
+    impl DiffRng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+        fn chance(&mut self, percent: u64) -> bool {
+            self.below(100) < percent
+        }
+    }
+
+    fn diff_frame(
+        rng: &mut DiffRng,
+        ctb: usize,
+        width: usize,
+        height: usize,
+        bits: u32,
+    ) -> Result<Frame> {
+        let mut frame = sao_frame(bits)?;
+        frame.info.width = width as u32;
+        frame.info.height = height as u32;
+        frame.info.visible_width = width as u32;
+        frame.info.visible_height = height as u32;
+        frame.info.ctb_log2 = ctb.trailing_zeros();
+        frame.info.tiles = rng.chance(50);
+        let retained = super::super::raster::tests::TestSink::new(frame.info).picture;
+        frame.planes = retained.planes;
+        frame.cells = retained.cells;
+        frame.reference = Some(ReferenceState {
+            poc: 2,
+            references: references(),
+        });
+        let ctu_columns = width.div_ceil(ctb);
+        let ctu_rows = height.div_ceil(ctb);
+        let count = ctu_columns * ctu_rows;
+        frame.next_ctu = count as u32;
+        frame.filter_ctus = vec![Ctu::default(); count];
+        let column_split = 1 + rng.below(ctu_columns as u64) as usize;
+        let row_split = 1 + rng.below(ctu_rows as u64) as usize;
+        let mut slice = 0u32;
+        let shared = rng.chance(30);
+        let template = rng.below(13) as i32 - 6;
+        for (index, ctu) in frame.filter_ctus.iter_mut().enumerate() {
+            let [cx, cy] = [index % ctu_columns, index / ctu_columns];
+            if rng.chance(25) {
+                slice += 1;
+            }
+            let mut offset = || {
+                if shared {
+                    template
+                } else {
+                    rng.below(13) as i32 - 6
+                }
+            };
+            *ctu = Ctu {
+                seen: true,
+                order: index as u32,
+                tile: if frame.info.tiles {
+                    u32::from(cx >= column_split) + 2 * u32::from(cy >= row_split)
+                } else {
+                    0
+                },
+                slice,
+                across_tiles: false,
+                across_slices: false,
+                deblock_disabled: false,
+                offsets: [offset(), offset()],
+                chroma_offsets: [2 * offset(), 2 * offset()],
+                ..Ctu::default()
+            };
+            ctu.across_tiles = rng.chance(50);
+            ctu.across_slices = rng.chance(50);
+            ctu.deblock_disabled = rng.chance(12);
+        }
+        let columns = width / 4;
+        let qp_base = rng.below(52) as i8;
+        for (index, value) in frame.cells.iter_mut().enumerate() {
+            let x = index % columns * 4;
+            let y = index / columns * 4;
+            let ctu = frame.filter_ctus[(y / ctb) * ctu_columns + x / ctb];
+            let reference_of = |rng: &mut DiffRng| {
+                reference(
+                    rng.below(2) as u8,
+                    rng.below(3) as u8,
+                    rng.below(9) as i16 - 4,
+                    rng.below(9) as i16 - 4,
+                )
+            };
+            let motion = match rng.below(5) {
+                0 | 1 => None,
+                2 => Some(Motion::L0(reference_of(rng))),
+                3 => Some(Motion::L1(reference_of(rng))),
+                _ => Some(Motion::Bi([reference_of(rng), reference_of(rng)])),
+            };
+            *value = cell(motion);
+            value.slice = ctu.slice;
+            value.luma_residual = rng.chance(40);
+            let grid = rng.below(3);
+            let vertical = x % 8 == 0 && (grid == 0 || x % ctb == 0 || rng.chance(40));
+            let horizontal = y % 8 == 0 && (grid == 0 || y % ctb == 0 || rng.chance(40));
+            let edges = u8::from(vertical) | (u8::from(horizontal) << 1);
+            value.edges = edges;
+            value.transform_edges = edges & rng.below(4) as u8;
+            value.qp = if rng.chance(50) {
+                qp_base
+            } else {
+                rng.below(52 + 12 * u64::from(bits == 10)) as i8 - 12 * i8::from(bits == 10)
+            };
+            value.protected = rng.chance(8);
+        }
+        let max = (1u64 << bits) - 1;
+        for (component, plane) in frame.planes.iter_mut().enumerate() {
+            let w = width / if component == 0 { 1 } else { 2 };
+            let flat = rng.chance(30);
+            let mut block = [0u64; 64];
+            for value in block.iter_mut() {
+                *value = rng.below(max + 1);
+            }
+            for (index, sample) in plane.iter_mut().enumerate() {
+                let (x, y) = (index % w, index / w);
+                let base = block[(x / 4 + y / 4 * 5) % 64];
+                let noise = if flat {
+                    rng.below(3)
+                } else {
+                    rng.below(1 + max / 8)
+                };
+                *sample = (base / 4 + max / 3 + noise).min(max) as u16;
+                if rng.chance(2) {
+                    *sample = rng.below(max + 1) as u16;
+                }
+            }
+        }
+        Ok(frame)
+    }
+
+    #[test]
+    fn single_pass_matches_two_pass_deblocking_on_random_frames() -> Result<()> {
+        let mut rng = DiffRng(0x2545_f491_4f6c_dd1d);
+        let iterations: usize = std::env::var("DEBLOCK_DIFF_ITERATIONS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(400);
+        let mut compared = 0u64;
+        let mut errors = 0u64;
+        let mut changed = [0u64; 3];
+        for _ in 0..iterations {
+            let ctb = [16, 32, 64][rng.below(3) as usize];
+            let width = 8 * (2 + rng.below((3 * ctb / 8 + 2) as u64) as usize);
+            let height = 8 * (2 + rng.below((3 * ctb / 8 + 2) as u64) as usize);
+            let bits = if rng.chance(50) { 8 } else { 10 };
+            let frame = diff_frame(&mut rng, ctb, width, height, bits)?;
+            for horizontal in [false, true] {
+                let start = if horizontal {
+                    0
+                } else {
+                    8 * rng.below((height / 8) as u64) as usize
+                };
+                let end = start + 8 * rng.below(((height - start) / 8 + 1) as u64) as usize;
+                for (origin, rows) in [(0, 0..height), (0, start..end), (start, start..end)] {
+                    if horizontal && origin != 0 {
+                        continue;
+                    }
+                    let base: [Vec<u16>; 3] = core::array::from_fn(|component| {
+                        let scale = if component == 0 { 1 } else { 2 };
+                        frame.planes[component][origin / scale * (width / scale)..].to_vec()
+                    });
+                    let mut old = base.clone();
+                    let mut new = base.clone();
+                    let mut old_counts = Counts::default();
+                    let mut new_counts = Counts::default();
+                    let view = frame.filter_view(0);
+                    let mut old_result = Ok(());
+                    for component in 0..2 {
+                        if old_result.is_ok() {
+                            old_result = view.deblock_two_pass(
+                                &mut old.each_mut().map(Vec::as_mut_slice),
+                                origin,
+                                component,
+                                horizontal,
+                                rows.clone(),
+                                &mut old_counts,
+                            );
+                        }
+                    }
+                    let new_result = view.deblock(
+                        &mut new.each_mut().map(Vec::as_mut_slice),
+                        origin,
+                        horizontal,
+                        rows.clone(),
+                        &mut new_counts,
+                    );
+                    let case = format!(
+                        "ctb {ctb} {width}x{height} bits {bits} horizontal {horizontal} origin {origin} rows {rows:?}"
+                    );
+                    assert_eq!(
+                        old_result.is_ok(),
+                        new_result.is_ok(),
+                        "{case} {old_result:?} {new_result:?}"
+                    );
+                    if old_result.is_err() {
+                        errors += 1;
+                        if errors < 4 {
+                            eprintln!("ERR {case} {old_result:?} {new_result:?}");
+                        }
+                        continue;
+                    }
+                    assert!(old == new, "{case}: planes differ");
+                    assert_eq!(old_counts, new_counts, "{case}");
+                    for (total, count) in changed.iter_mut().zip(new_counts.deblock_changed_samples)
+                    {
+                        *total += count;
+                    }
+                    compared += 1;
+                }
+            }
+        }
+        eprintln!(
+            "deblock differential: {compared} comparisons, {errors} errors, changed samples {changed:?}"
+        );
+        assert!(changed.iter().all(|&count| count > 0));
         Ok(())
     }
 }
