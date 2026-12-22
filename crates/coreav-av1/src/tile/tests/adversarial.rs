@@ -97,6 +97,8 @@ fn random_config(rng: &mut Rng, big: bool) -> Config {
         }),
         tx_mode_select: rng.chance(2),
         reduced_tx_set: rng.chance(3),
+        screen_content: rng.chance(2),
+        intrabc: rng.chance(2),
     };
     if rng.chance(2) {
         for _ in 0..1 + rng.below(10) {
@@ -149,9 +151,6 @@ fn extreme_and_damaged_tiles_never_panic() {
         let Ok((seq, hdr)) = headers(&c) else {
             continue;
         };
-        if hdr.allow_screen_content_tools {
-            continue;
-        }
         let policy = POLICIES[i % 4];
         let seed = rng.next();
         let (rows, cols) = (hdr.size.mi_rows as usize, hdr.size.mi_cols as usize);
@@ -194,9 +193,6 @@ fn random_bytes_as_tiles_never_panic() {
         let Ok((seq, hdr)) = headers(&c) else {
             continue;
         };
-        if hdr.allow_screen_content_tools {
-            continue;
-        }
         frames += 1;
         for tile_num in 0..hdr.tile_info.num_tiles().min(16) {
             let max = if rng.chance(2) { 16 } else { 1024 };

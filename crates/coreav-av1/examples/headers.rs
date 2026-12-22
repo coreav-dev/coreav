@@ -102,7 +102,6 @@ fn run(data: &[u8], out: &mut impl Write) -> std::io::Result<Result<(), coreav_a
                 let data = match tile_data {
                     TileData::Decoded => "decoded",
                     TileData::InterFrame => "inter-frame",
-                    TileData::ScreenContentTools => "screen-content-tools",
                 };
                 writeln!(out, "tiles {tg_start} {tg_end} {data}")?;
             }

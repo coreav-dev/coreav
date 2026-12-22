@@ -38,7 +38,10 @@ GEOMETRY = [
 MODES = [
     "Intra_Mode_Context", "Mode_To_Txfm", "Filter_Intra_Mode_To_Intra_Dir",
     "Tx_Type_In_Set_Intra", "Tx_Type_Intra_Inv_Set1", "Tx_Type_Intra_Inv_Set2",
+    "Tx_Type_In_Set_Inter", "Tx_Type_Inter_Inv_Set1", "Tx_Type_Inter_Inv_Set2",
+    "Tx_Type_Inter_Inv_Set3",
 ]
+PALETTE = ["Palette_Color_Context", "Palette_Color_Hash_Multipliers"]
 COEFFS = [
     "Coeff_Base_Ctx_Offset", "Coeff_Base_Pos_Ctx_Offset", "Mag_Ref_Offset_With_Tx_Class",
     "Sig_Ref_Diff_Offset",
@@ -52,7 +55,7 @@ RESTORATION = [
     "Wiener_Taps_Mid", "Wiener_Taps_Min", "Wiener_Taps_Max", "Wiener_Taps_K",
     "Sgrproj_Xqd_Mid", "Sgrproj_Xqd_Min", "Sgrproj_Xqd_Max", "Sgr_Params",
 ]
-TABLES = GEOMETRY + MODES + COEFFS + SCANS + RESTORATION
+TABLES = GEOMETRY + MODES + PALETTE + COEFFS + SCANS + RESTORATION
 
 # The element type of tables that must share one: every scan is read through
 # one slice type, and the restoration limits take part in signed arithmetic.
@@ -71,11 +74,19 @@ CONSTANTS = [
     "PARTITION_VERT_4",
     # Transform sizes, sets, types and classes.
     "TX_4X4", "TX_16X16", "TX_32X32", "TX_64X64", "TX_16X32", "TX_32X16",
-    "TX_16X64", "TX_64X16", "TX_SET_DCTONLY", "TX_SET_INTRA_1", "TX_SET_INTRA_2", "DCT_DCT",
-    "IDTX", "V_DCT", "H_DCT", "V_ADST", "H_ADST", "V_FLIPADST", "H_FLIPADST", "TX_CLASS_2D",
-    "TX_CLASS_HORIZ", "TX_CLASS_VERT",
+    "TX_16X64", "TX_64X16", "TX_SIZES", "TX_SIZES_ALL", "MAX_VARTX_DEPTH", "TX_SET_DCTONLY",
+    "TX_SET_INTRA_1", "TX_SET_INTRA_2", "TX_SET_INTER_1", "TX_SET_INTER_2", "TX_SET_INTER_3",
+    "DCT_DCT", "IDTX", "V_DCT", "H_DCT", "V_ADST", "H_ADST", "V_FLIPADST", "H_FLIPADST",
+    "TX_CLASS_2D", "TX_CLASS_HORIZ", "TX_CLASS_VERT",
     # Intra modes.
     "DC_PRED", "V_PRED", "D67_PRED", "UV_CFL_PRED", "CFL_SIGN_ZERO",
+    # Palettes.
+    "PALETTE_COLORS", "PALETTE_NUM_NEIGHBORS",
+    # Inter modes, reference frames, motion vectors and intra block copy.
+    "GLOBALMV", "NEWMV", "NEAREST_NEWMV", "NEW_NEARESTMV", "NEAR_NEWMV", "NEW_NEARMV",
+    "GLOBAL_GLOBALMV", "NEW_NEWMV", "INTRA_FRAME",
+    "TRANSLATION", "WARPEDMODEL_PREC_BITS", "MAX_REF_MV_STACK_SIZE", "REF_CAT_LEVEL", "MV_BORDER",
+    "MV_INTRABC_CONTEXT", "MV_CLASS_0", "CLASS0_SIZE", "INTRABC_DELAY_PIXELS", "INTRABC_DELAY_SB64",
     # Coefficients.
     "NUM_BASE_LEVELS", "COEFF_BASE_RANGE", "BR_CDF_SIZE", "SIG_COEF_CONTEXTS",
     "SIG_COEF_CONTEXTS_EOB", "SIG_REF_DIFF_OFFSET_NUM",
@@ -191,7 +202,8 @@ def render(tables, names, spec_sha):
     w("")
     w("//! The specification's constants and lookup tables that tile decoding reads:")
     w("//! block and transform geometry, mode and transform type mappings, the")
-    w("//! coefficient context offsets, the scans, and the loop restoration limits.")
+    w("//! palette color contexts, the coefficient context offsets, the scans, and")
+    w("//! the loop restoration limits.")
     w("")
     for name in CONSTANTS:
         if name not in names:

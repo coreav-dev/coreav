@@ -1,6 +1,6 @@
-//! The residual of intra blocks (sections 5.11.34 to 5.11.41, 5.11.47 and
-//! 5.11.48): transform blocks, transform types, scans and coefficients,
-//! with the coefficient contexts of 8.3.2.
+//! The residual of a block (sections 5.11.34 to 5.11.41, 5.11.47 and
+//! 5.11.48): transform blocks and trees, transform types, scans and
+//! coefficients, with the coefficient contexts of 8.3.2.
 
 use crate::error::{Error, Result};
 use crate::symbol::Symbols;
@@ -21,7 +21,11 @@ use crate::tables::{
     TX_SIZE_SQR, TX_SIZE_SQR_UP, TX_TYPE_IN_SET_INTRA, TX_TYPE_INTRA_INV_SET1,
     TX_TYPE_INTRA_INV_SET2, TX_WIDTH, TX_WIDTH_LOG2, V_ADST, V_DCT, V_FLIPADST,
 };
-use crate::tile::{Block, Tile, at, at2, block_height, block_width, symbol};
+use crate::tables::{
+    TX_SET_INTER_1, TX_SET_INTER_2, TX_SET_INTER_3, TX_SIZES_ALL, TX_TYPE_IN_SET_INTER,
+    TX_TYPE_INTER_INV_SET1, TX_TYPE_INTER_INV_SET2, TX_TYPE_INTER_INV_SET3,
+};
+use crate::tile::{Block, Tile, at, at2, block_height, block_width, find_tx_size, symbol};
 
 /// A transform block of a plane: its size and position in 4x4 units of
 /// the plane.
@@ -34,7 +38,7 @@ struct TxBlock {
 }
 
 impl<S: Symbols> Tile<'_, S> {
-    /// `residual( )` (5.11.34) for an intra block.
+    /// `residual( )` (5.11.34).
     pub(crate) fn residual(&mut self, b: &Block) -> Result<()> {
         let width_chunks = (block_width(b.mi_size) >> 6).max(1);
         let height_chunks = (block_height(b.mi_size) >> 6).max(1);
@@ -58,6 +62,12 @@ impl<S: Symbols> Tile<'_, S> {
                     let num4x4_w = usize::from(at(&NUM_4X4_BLOCKS_WIDE, plane_sz));
                     let num4x4_h = usize::from(at(&NUM_4X4_BLOCKS_HIGH, plane_sz));
                     let (sx, sy) = self.subsampling(plane);
+                    if b.is_inter && !b.lossless && plane == 0 {
+                        let base_x = (b.mi_col + (chunk_x << 4)) * MI_SIZE;
+                        let base_y = (b.mi_row + (chunk_y << 4)) * MI_SIZE;
+                        self.transform_tree(b, base_x, base_y, num4x4_w * 4, num4x4_h * 4)?;
+                        continue;
+                    }
                     let base_x_block = (b.mi_col >> sx) * MI_SIZE;
                     let base_y_block = (b.mi_row >> sy) * MI_SIZE;
                     for y in (0..num4x4_h).step_by(step_y) {
@@ -84,6 +94,48 @@ impl<S: Symbols> Tile<'_, S> {
             (self.sub_x, self.sub_y)
         } else {
             (0, 0)
+        }
+    }
+
+    /// `transform_tree( startX, startY, w, h )` (5.11.36), the luma
+    /// transform blocks of an inter block by its `InterTxSizes`.
+    fn transform_tree(
+        &mut self,
+        b: &Block,
+        start_x: usize,
+        start_y: usize,
+        w: usize,
+        h: usize,
+    ) -> Result<()> {
+        let max_x = self.mi_cols * MI_SIZE;
+        let max_y = self.mi_rows * MI_SIZE;
+        if start_x >= max_x || start_y >= max_y {
+            return Ok(());
+        }
+        let row = start_y >> 2;
+        let col = start_x >> 2;
+        let luma_tx_sz = usize::from(self.blocks.mi(row, col).inter_tx_size);
+        let luma_w = usize::from(at(&TX_WIDTH, luma_tx_sz));
+        let luma_h = usize::from(at(&TX_HEIGHT, luma_tx_sz));
+        if w <= luma_w && h <= luma_h {
+            let tx_sz = find_tx_size(w, h);
+            if tx_sz == TX_SIZES_ALL {
+                return Err(Error::Invalid("a transform tree has no transform size"));
+            }
+            return self.transform_block(b, 0, start_x, start_y, tx_sz, 0, 0);
+        }
+        let (hw, hh) = (w / 2, h / 2);
+        if w > h {
+            self.transform_tree(b, start_x, start_y, hw, h)?;
+            self.transform_tree(b, start_x + hw, start_y, hw, h)
+        } else if w < h {
+            self.transform_tree(b, start_x, start_y, w, hh)?;
+            self.transform_tree(b, start_x, start_y + hh, w, hh)
+        } else {
+            self.transform_tree(b, start_x, start_y, hw, hh)?;
+            self.transform_tree(b, start_x + hw, start_y, hw, hh)?;
+            self.transform_tree(b, start_x, start_y + hh, hw, hh)?;
+            self.transform_tree(b, start_x + hw, start_y + hh, hw, hh)
         }
     }
 
@@ -139,11 +191,21 @@ impl<S: Symbols> Tile<'_, S> {
         Ok(())
     }
 
-    /// `get_tx_set( txSz )` (5.11.48) for an intra block.
-    fn get_tx_set(&self, tx_sz: usize) -> usize {
+    /// `get_tx_set( txSz )` (5.11.48).
+    fn get_tx_set(&self, b: &Block, tx_sz: usize) -> usize {
         let tx_sz_sqr = usize::from(at(&TX_SIZE_SQR, tx_sz));
         let tx_sz_sqr_up = usize::from(at(&TX_SIZE_SQR_UP, tx_sz));
-        if tx_sz_sqr_up >= TX_32X32 {
+        if tx_sz_sqr_up > TX_32X32 {
+            TX_SET_DCTONLY
+        } else if b.is_inter {
+            if self.hdr.reduced_tx_set || tx_sz_sqr_up == TX_32X32 {
+                TX_SET_INTER_3
+            } else if tx_sz_sqr == TX_16X16 {
+                TX_SET_INTER_2
+            } else {
+                TX_SET_INTER_1
+            }
+        } else if tx_sz_sqr_up == TX_32X32 {
             TX_SET_DCTONLY
         } else if self.hdr.reduced_tx_set || tx_sz_sqr == TX_16X16 {
             TX_SET_INTRA_2
@@ -152,10 +214,40 @@ impl<S: Symbols> Tile<'_, S> {
         }
     }
 
-    /// `transform_type( x4, y4, txSz )` (5.11.47) for an intra block: the
-    /// block's `TxType`.
-    fn transform_type(&mut self, b: &Block, tx_sz: usize) -> Result<usize> {
-        let set = self.get_tx_set(tx_sz);
+    /// `TxTypes[ y4 ][ x4 ]` at a 4x4 luma position of the block.
+    fn tx_type_at(&self, b: &Block, x4: usize, y4: usize) -> usize {
+        let at_block = |p: usize, start: usize| p.checked_sub(start);
+        at_block(y4, b.mi_row)
+            .zip(at_block(x4, b.mi_col))
+            .and_then(|(r, c)| self.tx_types.get(r).and_then(|row| row.get(c)))
+            .map_or(DCT_DCT, |&t| usize::from(t))
+    }
+
+    /// Sets `TxTypes` over the luma transform block `t`.
+    fn set_tx_types(&mut self, b: &Block, t: TxBlock, tx_type: usize) {
+        let w4 = usize::from(at(&TX_WIDTH, t.tx_sz)) >> 2;
+        let h4 = usize::from(at(&TX_HEIGHT, t.tx_sz)) >> 2;
+        let (Some(r), Some(c)) = (t.y4.checked_sub(b.mi_row), t.x4.checked_sub(b.mi_col)) else {
+            return;
+        };
+        for row in self.tx_types.iter_mut().skip(r).take(h4) {
+            for v in row.iter_mut().skip(c).take(w4) {
+                *v = tx_type as u8;
+            }
+        }
+    }
+
+    /// `transform_type( x4, y4, txSz )` (5.11.47): the luma transform
+    /// block's `TxType`, which it sets in `TxTypes`.
+    fn transform_type(&mut self, b: &Block, t: TxBlock) -> Result<()> {
+        let tx_type = self.read_tx_type(b, t.tx_sz)?;
+        self.set_tx_types(b, t, tx_type);
+        Ok(())
+    }
+
+    /// `inter_tx_type` or `intra_tx_type` as `TxType` (5.11.47).
+    fn read_tx_type(&mut self, b: &Block, tx_sz: usize) -> Result<usize> {
+        let set = self.get_tx_set(b, tx_sz);
         let qindex = if self.hdr.segmentation.enabled {
             self.qindex_ignoring_delta(b)
         } else {
@@ -165,8 +257,26 @@ impl<S: Symbols> Tile<'_, S> {
             return Ok(DCT_DCT);
         }
         let sqr = usize::from(at(&TX_SIZE_SQR, tx_sz));
-        let intra_dir = Self::intra_dir(b);
         let cdf = &mut self.cdf;
+        if b.is_inter {
+            let sd = &mut self.sd;
+            return Ok(match set {
+                TX_SET_INTER_1 => {
+                    let i = symbol(sd, cdf.inter_tx_type_set1.get_mut(sqr))?;
+                    usize::from(at(&TX_TYPE_INTER_INV_SET1, i))
+                }
+                TX_SET_INTER_2 => {
+                    let i = symbol(sd, Some(&mut cdf.inter_tx_type_set2))?;
+                    usize::from(at(&TX_TYPE_INTER_INV_SET2, i))
+                }
+                TX_SET_INTER_3 => {
+                    let i = symbol(sd, cdf.inter_tx_type_set3.get_mut(sqr))?;
+                    usize::from(at(&TX_TYPE_INTER_INV_SET3, i))
+                }
+                _ => DCT_DCT,
+            });
+        }
+        let intra_dir = Self::intra_dir(b);
         Ok(if set == TX_SET_INTRA_1 {
             let intra_tx_type = symbol(
                 &mut self.sd,
@@ -186,22 +296,26 @@ impl<S: Symbols> Tile<'_, S> {
         })
     }
 
-    /// `compute_tx_type( plane, txSz, blockX, blockY )` (5.11.40) for an
-    /// intra block, given the luma transform block's `TxType`.
-    fn compute_tx_type(&self, b: &Block, t: TxBlock, luma_tx_type: usize) -> usize {
+    /// `compute_tx_type( plane, txSz, blockX, blockY )` (5.11.40).
+    fn compute_tx_type(&self, b: &Block, t: TxBlock) -> usize {
         let tx_sz_sqr_up = usize::from(at(&TX_SIZE_SQR_UP, t.tx_sz));
         if b.lossless || tx_sz_sqr_up > TX_32X32 {
             return DCT_DCT;
         }
+        let tx_set = self.get_tx_set(b, t.tx_sz);
         if t.plane == 0 {
-            return luma_tx_type;
+            return self.tx_type_at(b, t.x4, t.y4);
         }
-        let tx_set = self.get_tx_set(t.tx_sz);
-        let tx_type = usize::from(at(&MODE_TO_TXFM, b.uv_mode));
-        if at2(&TX_TYPE_IN_SET_INTRA, tx_set, tx_type) == 0 {
-            return DCT_DCT;
-        }
-        tx_type
+        let (tx_type, in_set) = if b.is_inter {
+            let x4 = b.mi_col.max(t.x4 << self.sub_x);
+            let y4 = b.mi_row.max(t.y4 << self.sub_y);
+            let tx_type = self.tx_type_at(b, x4, y4);
+            (tx_type, at2(&TX_TYPE_IN_SET_INTER, tx_set, tx_type))
+        } else {
+            let tx_type = usize::from(at(&MODE_TO_TXFM, b.uv_mode));
+            (tx_type, at2(&TX_TYPE_IN_SET_INTRA, tx_set, tx_type))
+        };
+        if in_set == 0 { DCT_DCT } else { tx_type }
     }
 
     /// `coeffs( plane, startX, startY, txSz )` (5.11.39). The coefficients
@@ -236,13 +350,15 @@ impl<S: Symbols> Tile<'_, S> {
                 .get_mut(tx_sz_ctx)
                 .and_then(|c| c.get_mut(all_zero_ctx)),
         )? == 1;
-        if !all_zero {
-            let luma_tx_type = if plane == 0 {
-                self.transform_type(b, tx_sz)?
-            } else {
-                DCT_DCT
-            };
-            let plane_tx_type = self.compute_tx_type(b, t, luma_tx_type);
+        if all_zero {
+            if plane == 0 {
+                self.set_tx_types(b, t, DCT_DCT);
+            }
+        } else {
+            if plane == 0 {
+                self.transform_type(b, t)?;
+            }
+            let plane_tx_type = self.compute_tx_type(b, t);
             let scan = get_scan(tx_sz, plane_tx_type);
             let tx_class = get_tx_class(plane_tx_type);
             eob = self.read_eob(tx_sz, tx_sz_ctx, ptype, tx_class)?;

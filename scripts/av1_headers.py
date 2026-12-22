@@ -17,9 +17,9 @@ files already there, and checks each against the manifest's SHA-256.
 encoder. `oracle` records, for each stream, the oracle's `trace_headers`
 log and its `ffprobe -show_frames` list. `compare` runs the native example
 (`crates/coreav-av1/examples/headers.rs`) on each stream and compares; it
-writes a JSON summary and exits 1 when any stream differs or no tile is
-decoded. Intra frames whose tiles the native reader does not decode yet are
-counted and listed by stream and frame. Python standard library only.
+writes a JSON summary and exits 1 when any stream differs, an intra
+frame's tiles are not decoded, or no tile is decoded. Python standard
+library only.
 """
 
 import argparse
@@ -360,6 +360,9 @@ def compare_stream(native_bin, oracle_out, stream):
                      min(len(frames), len(o_frames)))
         problems.append(f'frame headers: {len(frames)} native, {len(o_frames)} oracle; first difference '
                         f'at {first}: {frames[first:first + 1]} against {o_frames[first:first + 1]}')
+    not_decoded = sorted((frame, data) for frame, data in dispositions.items()
+                         if data not in ('decoded', 'inter-frame'))
+    problems += [f'intra frame {frame} not decoded: {data}' for frame, data in not_decoded]
     got = [(f[0], f[1], pixel_format(f[2], f[3], f[4], f[5], f[9])) for f in shown_frames(shown)]
     expected = [(f['width'], f['height'], f['pix_fmt']) for f in probe.get('frames', [])]
     if got != expected:
@@ -376,8 +379,7 @@ def compare_stream(native_bin, oracle_out, stream):
         'shown': len(got),
         'tiles_decoded': sum(count for _, count, data in tiles if data == 'decoded'),
         'intra_frames_decoded': sum(1 for data in dispositions.values() if data == 'decoded'),
-        'intra_frames_not_decoded': sorted((frame, data) for frame, data in dispositions.items()
-                                           if data not in ('decoded', 'inter-frame')),
+        'intra_frames_not_decoded': not_decoded,
         'problems': problems,
     }
 
@@ -404,9 +406,6 @@ def compare(args):
         print(f"{r['stream']}: " + '; '.join(r['problems']))
     print(f"{len(results) - len(failed)} of {len(results)} streams agree: {summary['elements']} elements, "
           f"{summary['frame_headers']} frame headers, {summary['shown']} shown frames")
-    for r in results:
-        for frame, data in r['intra_frames_not_decoded']:
-            print(f"{r['stream']}: intra frame {frame} not decoded: {data}")
     print(f"tiles: {summary['tiles_decoded']} decoded in {summary['intra_frames_decoded']} intra frames; "
           f"{summary['intra_frames_not_decoded']} intra frames not decoded")
     return 1 if failed or not results or not summary['tiles_decoded'] else 0
