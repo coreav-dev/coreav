@@ -1065,14 +1065,14 @@ pub(super) trait Syntax: Bins {
 
     fn inter(&mut self, inter: &inter::Inter, n: Neighbours<'_>, mb: &mut Mb) -> Result<()> {
         if inter.b {
-            let bins: &[bool] = match inter.b_type()? {
-                0 => &[false],
-                1 => &[true, false, false],
-                2 => &[true, false, true],
-                3 => &[true, true, false, false, false, false],
-                _ => return Err(Error::Internal),
-            };
-            self.b_type(bins, n);
+            let &(len, code) = B_TYPE_BINS
+                .get(usize::try_from(inter.b_type()?).map_err(|_| Error::Internal)?)
+                .ok_or(Error::Internal)?;
+            let mut bins = [false; 7];
+            for (index, bin) in bins.iter_mut().enumerate().take(len) {
+                *bin = code >> (len - 1 - index) & 1 == 1;
+            }
+            self.b_type(bins.get(..len).ok_or(Error::Internal)?, n);
             for list in 0..2 {
                 if inter.direct {
                     break;
@@ -1245,6 +1245,33 @@ fn level_limit(cat: usize) -> usize {
 }
 
 impl<T: Bins> Syntax for T {}
+
+/// The bin strings of B slice mb_type 0 to 21 (Table 9-37) as (length,
+/// bins with the first in the highest bit).
+const B_TYPE_BINS: [(usize, u8); 22] = [
+    (1, 0b0),
+    (3, 0b100),
+    (3, 0b101),
+    (6, 0b11_0000),
+    (6, 0b11_0001),
+    (6, 0b11_0010),
+    (6, 0b11_0011),
+    (6, 0b11_0100),
+    (6, 0b11_0101),
+    (6, 0b11_0110),
+    (6, 0b11_0111),
+    (6, 0b11_1110),
+    (7, 0b111_0000),
+    (7, 0b111_0001),
+    (7, 0b111_0010),
+    (7, 0b111_0011),
+    (7, 0b111_0100),
+    (7, 0b111_0101),
+    (7, 0b111_0110),
+    (7, 0b111_0111),
+    (7, 0b111_1000),
+    (7, 0b111_1001),
+];
 
 /// The prefix of the B slice mb_type of an intra macroblock (Table 9-37).
 const B_INTRA_PREFIX: [bool; 6] = [true, true, true, true, false, true];

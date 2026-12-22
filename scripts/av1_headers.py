@@ -19,13 +19,15 @@ encoder. `oracle` records, for each stream, the oracle's `trace_headers`
 log, its `ffprobe -show_frames` list and its `framemd5` list. `compare`
 runs the native example (`crates/coreav-av1/examples/headers.rs`) on each
 stream and compares; it writes a JSON summary and exits 1 when any stream
-differs or no tile is decoded, and with --require-pictures when no frame's
-samples were compared. Each frame whose samples the native decoder gives
-out must have the oracle's MD5; in the streams whose names start with
-`filters-off` (FILTERS_OFF and the random frames of the coreav-av1 test
-`write_random_streams`), whose in-loop filters are off, every intra frame
-must, except those that allow screen content tools. Intra frames whose tiles or samples are not compared
-are counted and listed by stream, frame and reason. Python standard
+differs, an intra frame's tiles are not decoded, or no tile is decoded,
+and with --require-pictures when no frame's samples were compared. Each
+frame whose samples the native decoder gives out must have the oracle's
+MD5; in the streams whose names start with `filters-off` (FILTERS_OFF and
+the random frames of the coreav-av1 test `write_random_streams`), whose
+in-loop filters are off, every intra frame must, except one that allows
+screen content tools and has palette or intra block copy blocks, and at
+least one frame must be compared. Intra frames whose samples are not
+compared are counted and listed by stream, frame and reason. Python standard
 library only.
 """
 
@@ -157,6 +159,10 @@ UNINDEXED = {'subexp_final_bits', 'subexp_more_bits', 'subexp_bits'}
 # Elements the oracle's trace prints as the last bits of the element before.
 FOLDED = {'lr_unit_extra_shift': 'lr_unit_shift'}
 
+# The values of `frame_type` whose frames are intra frames (6.8.2).
+KEY_FRAME = 0
+INTRA_ONLY_FRAME = 2
+
 TRACE_LINE = re.compile(r'^\[trace_headers @ 0x[0-9a-f]+\] (.*)$')
 ELEMENT = re.compile(r'^(\d+)\s+(\S+)\s+([01]+)\s+=\s+(-?\d+)$')
 FRAME = re.compile(r'^Frame \d+:\s+size (\d+)x(\d+)\s+upscaled (\d+)\s+render (\d+)x(\d+)\s+'
@@ -246,13 +252,20 @@ SELECT_SCREEN_CONTENT_TOOLS = 2
 
 def oracle_trace(text):
     """The elements and frame summaries of every packet, after the
-    extradata the demuxer traces first, and the oracle's header facts of
-    each frame: whether it is an intra frame and whether it allows screen
-    content tools (None when its headers do not say)."""
+    extradata the demuxer traces first, and the oracle's facts of each
+    summarised frame: whether it is an intra frame (`FrameIsIntra`), from a
+    `frame_type` of KEY_FRAME or INTRA_ONLY_FRAME or a reduced still picture
+    header, which has no `frame_type` and only key frames; and whether it
+    allows screen content tools, from `allow_screen_content_tools` or the
+    value the sequence header forces. A frame header copy, with no
+    `frame_type` of its own, is the frame before it; a fact the headers do
+    not give is None."""
     elements, frames, facts = [], [], []
     started = False
+    frame_type = None
+    reduced = False
     force_screen_content_tools = None
-    header = {}
+    screen = None
     for raw in text.splitlines():
         match = TRACE_LINE.match(raw)
         if not match:
@@ -269,8 +282,12 @@ def oracle_trace(text):
                 force_screen_content_tools = SELECT_SCREEN_CONTENT_TOOLS if int(value) else None
             elif name == 'seq_force_screen_content_tools':
                 force_screen_content_tools = int(value)
-            elif name in ('frame_type', 'allow_screen_content_tools'):
-                header[name] = int(value)
+            elif name == 'reduced_still_picture_header':
+                reduced = int(value) == 1
+            elif name == 'frame_type':
+                frame_type = int(value)
+            elif name == 'allow_screen_content_tools':
+                screen = int(value) == 1
             if started:
                 elements.append((int(position), name, bits, int(value)))
             continue
@@ -281,15 +298,15 @@ def oracle_trace(text):
             # The oracle prints subsampling as the divisor and tiles as rows by columns.
             w, h, up, rw, rh, sx, sy, depth, rows, cols = (int(v) for v in frame.groups())
             frames.append((w, h, up, rw, rh, sx.bit_length() - 1, sy.bit_length() - 1, depth, cols, rows))
-            # A reduced still picture header codes no frame_type: a key frame.
-            # allow_screen_content_tools is coded only when the sequence
-            # header selects it per frame, and is its forced value otherwise.
-            screen = header.get('allow_screen_content_tools')
-            if screen is None and force_screen_content_tools in (0, 1):
-                screen = force_screen_content_tools
-            facts.append((header.get('frame_type', KEY_FRAME) in (KEY_FRAME, INTRA_ONLY_FRAME),
-                          None if screen is None else bool(screen)))
-            header = {}
+            if frame_type is not None or reduced:
+                intra = frame_type in (None, KEY_FRAME, INTRA_ONLY_FRAME)
+                if screen is None and force_screen_content_tools in (0, 1):
+                    screen = force_screen_content_tools == 1
+                facts.append((intra, screen))
+            else:
+                facts.append(facts[-1] if facts else (None, None))
+            frame_type = None
+            screen = None
     return elements, frames, facts
 
 
@@ -402,6 +419,26 @@ def tile_dispositions(frames, tiles):
     return dispositions, problems
 
 
+def intra_dispositions(dispositions, intra):
+    """The intra frames decoded, those not decoded as (frame, disposition),
+    and the problems, judging each frame's disposition by whether the
+    oracle's trace makes it an intra frame (`intra`, from `oracle_trace`):
+    an intra frame must be decoded and an inter frame reported as one."""
+    decoded, not_decoded, problems = 0, [], []
+    for frame, data in sorted(dispositions.items()):
+        is_intra = intra[frame] if frame < len(intra) else None
+        if is_intra is None:
+            problems.append(f'frame {frame}: the oracle trace gives no frame type')
+        elif is_intra and data == 'decoded':
+            decoded += 1
+        elif is_intra:
+            not_decoded.append((frame, data))
+            problems.append(f'intra frame {frame} not decoded: {data}')
+        elif data != 'inter-frame':
+            problems.append(f'inter frame {frame} reported {data}')
+    return decoded, not_decoded, problems
+
+
 def shown_frames(shown):
     """The frame the oracle outputs for each temporal unit: the last one
     shown, which is the highest spatial layer, with the index of the frame
@@ -419,28 +456,19 @@ def framemd5(text):
 
 def picture_dispositions(dispositions, samples, outputs, oracle_md5s, filters_off, facts):
     """The number of intra frames whose samples equal the oracle's, the
-    intra frames not compared with why, and the problems found. `outputs`
-    are the shown frames' sources (shown_frames), whose MD5s are
-    `oracle_md5s` in order. Each frame's disposition must agree with the
-    oracle's header `facts` (oracle_trace): an inter frame is not intra, a
-    frame left for screen content tools allows them, and a decoded frame is
-    intra and does not. In a stream whose in-loop filters are off, an intra
-    frame that is not compared is a problem unless it allows screen content
-    tools."""
+    intra frames not compared with why, and the problems found, for the
+    frames the oracle's `facts` (oracle_trace) make intra and whose tiles
+    were decoded (intra_dispositions judges the others). `outputs` are the
+    shown frames' sources (shown_frames), whose MD5s are `oracle_md5s` in
+    order. Samples left unpredicted (palette or intra block copy) are listed
+    only in a frame whose headers allow screen content tools; in a stream
+    whose in-loop filters are off, every other intra frame must be
+    compared."""
     output_of = {source: i for i, source in enumerate(outputs) if source is not None}
     equal, listed, problems = 0, [], []
     for frame, data in sorted(dispositions.items()):
         intra, screen = facts[frame] if frame < len(facts) else (None, None)
-        expected = {'inter-frame': (False, screen), 'screen-content-tools': (True, True),
-                    'decoded': (True, False)}.get(data)
-        if expected is None or (intra, screen) != expected:
-            problems.append(f'frame {frame}: tiles {data}, but the oracle\'s headers say '
-                            f'intra {intra}, screen content tools {screen}')
-            continue
-        if data == 'inter-frame':
-            continue
-        if data != 'decoded':
-            listed.append((frame, data))
+        if data != 'decoded' or not intra:
             continue
         state, md5 = samples.get(frame, (None, None))
         if state == 'final' and frame in output_of:
@@ -450,6 +478,13 @@ def picture_dispositions(dispositions, samples, outputs, oracle_md5s, filters_of
                 equal += 1
             else:
                 problems.append(f'frame {frame} (output {i}): samples MD5 {md5}, oracle {theirs}')
+            continue
+        if state == 'unpredicted':
+            if screen:
+                listed.append((frame, 'palette or intra block copy'))
+            else:
+                problems.append(f'frame {frame}: samples unpredicted, but the oracle\'s headers say '
+                                f'screen content tools {screen}')
             continue
         reason = {'final': 'not shown', 'unfiltered': 'in-loop filters'}.get(state)
         if reason is None:
@@ -489,6 +524,8 @@ def compare_stream(native_bin, oracle_out, stream):
                      min(len(frames), len(o_frames)))
         problems.append(f'frame headers: {len(frames)} native, {len(o_frames)} oracle; first difference '
                         f'at {first}: {frames[first:first + 1]} against {o_frames[first:first + 1]}')
+    intra_decoded, not_decoded, type_problems = intra_dispositions(dispositions, [i for i, _ in o_facts])
+    problems += type_problems
     outputs = shown_frames(shown)
     got = [(f[0], f[1], pixel_format(f[2], f[3], f[4], f[5], f[9])) for f, _ in outputs]
     expected = [(f['width'], f['height'], f['pix_fmt']) for f in probe.get('frames', [])]
@@ -514,9 +551,8 @@ def compare_stream(native_bin, oracle_out, stream):
         'oracle_frame_summaries': len(o_frames),
         'shown': len(got),
         'tiles_decoded': sum(count for _, count, data in tiles if data == 'decoded'),
-        'intra_frames_decoded': sum(1 for data in dispositions.values() if data == 'decoded'),
-        'intra_frames_not_decoded': sorted((frame, data) for frame, data in dispositions.items()
-                                           if data not in ('decoded', 'inter-frame')),
+        'intra_frames_decoded': intra_decoded,
+        'intra_frames_not_decoded': not_decoded,
         'filters_off': filters_off,
         'pictures_equal': equal,
         'intra_frames_not_compared': not_compared,
@@ -549,9 +585,6 @@ def compare(args):
         print(f"{r['stream']}: " + '; '.join(r['problems']))
     print(f"{len(results) - len(failed)} of {len(results)} streams agree: {summary['elements']} elements, "
           f"{summary['frame_headers']} frame headers, {summary['shown']} shown frames")
-    for r in results:
-        for frame, data in r['intra_frames_not_decoded']:
-            print(f"{r['stream']}: intra frame {frame} not decoded: {data}")
     print(f"tiles: {summary['tiles_decoded']} decoded in {summary['intra_frames_decoded']} intra frames; "
           f"{summary['intra_frames_not_decoded']} intra frames not decoded")
     for r in results:

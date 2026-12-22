@@ -15,6 +15,10 @@ def oracle(*lines):
     return '\n'.join(PREFIX + line for line in ('Sequence Header', 'Packet: 9 bytes, key frame', *lines))
 
 
+def intra(text):
+    return [i for i, _ in av1_headers.oracle_trace(text)[2]]
+
+
 def native(*elements):
     return '\n'.join(['unit 0', 'obu frame_header 9'] + [f'element {e}' for e in elements])
 
@@ -69,16 +73,49 @@ class FrameSummaries(unittest.TestCase):
         _, frames, _ = av1_headers.oracle_trace(oracle(line))
         self.assertEqual(frames, [(1280, 720, 1280, 1280, 720, 1, 0, 10, 4, 2)])
 
+    SUMMARY = 'Frame 0:  size 64x48  upscaled 64  render 64x48  subsample 2x2  bitdepth 8  tiles 1x1.'
+
+    def test_each_frame_is_intra_by_its_frame_type(self):
+        lines = []
+        for frame_type in ('00 = 0', '01 = 1', '10 = 2', '11 = 3'):
+            lines += [f'0 frame_type {frame_type}', self.SUMMARY]
+        self.assertEqual(intra(oracle(*lines)), [True, False, True, False])
+
+    def test_a_reduced_still_picture_is_intra_and_a_header_copy_is_the_frame_before(self):
+        reduced = oracle('0 reduced_still_picture_header 1 = 1', self.SUMMARY, self.SUMMARY)
+        self.assertEqual(intra(reduced), [True, True])
+        copied = oracle('0 frame_type 01 = 1', self.SUMMARY, self.SUMMARY)
+        self.assertEqual(intra(copied), [False, False])
+        self.assertEqual(intra(oracle(self.SUMMARY)), [None])
+
+
     def test_each_frame_has_the_intra_and_screen_content_facts_of_its_header(self):
-        summary = 'Frame 0:  size 64x48  upscaled 64  render 64x48  subsample 2x2  bitdepth 8  tiles 1x1.'
+        summary = self.SUMMARY
         selected = PREFIX + '80 seq_choose_screen_content_tools 1 = 1\n' + oracle(
             '25 frame_type 00 = 0', '29 allow_screen_content_tools 1 = 1', summary,
             '25 frame_type 01 = 1', '29 allow_screen_content_tools 0 = 0', summary,
             '25 frame_type 10 = 2', summary)
         self.assertEqual(av1_headers.oracle_trace(selected)[2], [(True, True), (False, False), (True, None)])
         forced = PREFIX + '80 seq_choose_screen_content_tools 0 = 0\n' + PREFIX + \
-            '81 seq_force_screen_content_tools 0 = 0\n' + oracle(summary, '25 frame_type 11 = 3', summary)
+            '81 seq_force_screen_content_tools 0 = 0\n' + oracle('25 frame_type 00 = 0', summary,
+                                                                   '25 frame_type 11 = 3', summary)
         self.assertEqual(av1_headers.oracle_trace(forced)[2], [(True, False), (False, False)])
+
+class FrameTypes(unittest.TestCase):
+    def test_the_oracle_frame_type_judges_each_disposition(self):
+        dispositions = {0: 'decoded', 1: 'inter-frame', 2: 'decoded'}
+        self.assertEqual(av1_headers.intra_dispositions(dispositions, [True, False, True]), (2, [], []))
+
+    def test_an_intra_frame_reported_as_an_inter_frame_is_not_decoded(self):
+        decoded, not_decoded, problems = av1_headers.intra_dispositions({0: 'inter-frame'}, [True])
+        self.assertEqual((decoded, not_decoded), (0, [(0, 'inter-frame')]))
+        self.assertEqual(problems, ['intra frame 0 not decoded: inter-frame'])
+
+    def test_an_inter_frame_reported_decoded_or_an_unknown_type_is_a_problem(self):
+        for dispositions, intra in (({0: 'decoded'}, [False]), ({0: 'inter-frame'}, [None]),
+                                    ({0: 'decoded', 1: 'decoded'}, [True])):
+            decoded, _, problems = av1_headers.intra_dispositions(dispositions, intra)
+            self.assertTrue(problems, (dispositions, intra))
 
 
 class TileGroups(unittest.TestCase):
@@ -113,9 +150,8 @@ class TileGroups(unittest.TestCase):
 
 
 class Pictures(unittest.TestCase):
-    dispositions = {0: 'decoded', 1: 'inter-frame', 2: 'decoded', 3: 'screen-content-tools'}
+    dispositions = {0: 'decoded', 1: 'inter-frame', 2: 'decoded', 3: 'decoded'}
     outputs = [0, 1, 2, 3]
-
     facts = [(True, False), (False, False), (True, False), (True, True)]
 
     def compare(self, samples, filters_off, md5s=('a', 'b', 'c', 'd'), facts=None):
@@ -123,38 +159,40 @@ class Pictures(unittest.TestCase):
             self.dispositions, samples, self.outputs, list(md5s), filters_off, facts or self.facts)
 
     def test_final_intra_frames_equal_to_the_oracle_are_counted(self):
-        samples = {0: ('final', 'a'), 2: ('final', 'c')}
+        samples = {0: ('final', 'a'), 2: ('final', 'c'), 3: ('final', 'd')}
+        for filters_off in (False, True):
+            self.assertEqual(self.compare(samples, filters_off), (3, [], []))
+
+    def test_unpredicted_frames_are_listed_only_when_they_allow_screen_content_tools(self):
+        samples = {0: ('final', 'a'), 2: ('final', 'c'), 3: ('unpredicted', None)}
         for filters_off in (False, True):
             self.assertEqual(self.compare(samples, filters_off),
-                             (2, [(3, 'screen-content-tools')], []))
+                             (2, [(3, 'palette or intra block copy')], []))
+        samples = {0: ('final', 'a'), 2: ('unpredicted', None), 3: ('final', 'd')}
+        for filters_off in (False, True):
+            equal, listed, problems = self.compare(samples, filters_off)
+            self.assertEqual((equal, listed, len(problems)), (2, [], 1))
 
     def test_a_different_or_missing_md5_is_a_problem(self):
-        for samples, md5s in (({0: ('final', 'x'), 2: ('final', 'c')}, 'abcd'),
-                              ({0: ('final', 'a'), 2: ('final', 'c')}, 'ab')):
+        for samples, md5s in (({0: ('final', 'x'), 2: ('final', 'c'), 3: ('final', 'd')}, 'abcd'),
+                              ({0: ('final', 'a'), 2: ('final', 'c'), 3: ('final', 'd')}, 'abc')):
             equal, _, problems = self.compare(samples, False, md5s)
-            self.assertEqual((equal, len(problems)), (1, 1), (samples, md5s))
+            self.assertEqual((equal, len(problems)), (2, 1), (samples, md5s))
 
     def test_unfiltered_frames_are_listed_unless_the_filters_are_off(self):
-        samples = {0: ('final', 'a'), 2: ('unfiltered', None)}
-        self.assertEqual(self.compare(samples, False),
-                         (1, [(2, 'in-loop filters'), (3, 'screen-content-tools')], []))
+        samples = {0: ('final', 'a'), 2: ('unfiltered', None), 3: ('final', 'd')}
+        self.assertEqual(self.compare(samples, False), (2, [(2, 'in-loop filters')], []))
         equal, listed, problems = self.compare(samples, True)
-        self.assertEqual((equal, listed, len(problems)), (1, [(3, 'screen-content-tools')], 1))
+        self.assertEqual((equal, listed, len(problems)), (2, [], 1))
 
     def test_decoded_tiles_without_samples_are_a_problem(self):
-        _, _, problems = self.compare({0: ('final', 'a'), 2: ('not-decoded', None)}, False)
+        _, _, problems = self.compare({0: ('final', 'a'), 2: ('not-decoded', None), 3: ('final', 'd')}, False)
         self.assertEqual(len(problems), 1)
 
-
-    def test_a_disposition_the_oracle_headers_contradict_is_a_problem(self):
-        samples = {0: ('final', 'a'), 2: ('final', 'c')}
-        for facts in ([(True, False), (True, False), (True, False), (True, True)],
-                      [(True, False), (False, False), (True, False), (True, False)],
-                      [(True, False), (False, False), (True, True), (True, True)],
-                      [(True, False), (False, False), (True, False)]):
-            for filters_off in (False, True):
-                _, _, problems = self.compare(samples, filters_off, facts=facts)
-                self.assertEqual(len(problems), 1, (facts, filters_off))
+    def test_only_frames_the_oracle_makes_intra_are_compared(self):
+        samples = {0: ('final', 'a'), 2: ('final', 'c'), 3: ('final', 'd')}
+        facts = [(True, False), (False, False), (False, False), (None, None)]
+        self.assertEqual(self.compare(samples, True, facts=facts), (1, [], []))
 
 
 if __name__ == '__main__':

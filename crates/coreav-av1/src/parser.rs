@@ -55,9 +55,6 @@ pub enum TileData {
     /// Not decoded: the frame is an inter frame, which this decoder does not
     /// decode yet.
     InterFrame,
-    /// Not decoded: the intra frame allows screen content tools (palette and
-    /// intra block copy), which this decoder does not decode yet.
-    ScreenContentTools,
 }
 
 /// What became of the samples of a frame whose last tile group was read.
@@ -71,6 +68,9 @@ pub enum FrameSamples {
     /// film grain, which this decoder does not apply yet, change them; they
     /// are not given out.
     Unfiltered,
+    /// Not reconstructed: the frame has palette or intra block copy blocks,
+    /// whose prediction this decoder does not do yet.
+    Unpredicted,
     /// Not reconstructed: the frame's tiles were not decoded ([`TileData`]
     /// says why).
     NotDecoded,
@@ -140,16 +140,13 @@ struct Frame {
 }
 
 /// Whether this decoder decodes the tiles of a frame with `header`, those
-/// of intra frames without screen content tools, with the arrays and
-/// samples they need.
+/// of intra frames, with the arrays and samples they need.
 fn decoded_tiles(
     header: &FrameHeader,
     sequence: &SequenceHeader,
 ) -> Result<core::result::Result<Frame, TileData>> {
     Ok(if !header.frame_type.is_intra() {
         Err(TileData::InterFrame)
-    } else if header.allow_screen_content_tools {
-        Err(TileData::ScreenContentTools)
     } else {
         Ok(Frame {
             blocks: FrameBlocks::new(header.size.mi_rows as usize, header.size.mi_cols as usize)?,
@@ -478,6 +475,7 @@ impl Parser {
         if let Some(pending) = frame_complete.then(|| self.pending.take()).flatten() {
             let header = pending.header;
             samples = Some(match pending.frame {
+                Ok(frame) if frame.blocks.unpredicted => FrameSamples::Unpredicted,
                 Ok(frame) if final_after_reconstruction(sequence, &header) => {
                     let c = &sequence.color;
                     self.picture = Some(Picture::new(

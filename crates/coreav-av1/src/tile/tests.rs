@@ -18,6 +18,7 @@ use crate::symbol::{SymbolDecoder, Symbols};
 
 mod adversarial;
 mod random_streams;
+mod screen_content;
 
 struct Rng(u64);
 
@@ -38,20 +39,21 @@ impl Rng {
     }
 }
 
-/// Chooses each symbol among those the encoder can code, half of the time
-/// the first when there are more than two, and encodes it.
-struct Scripted {
-    encoder: Encoder,
+/// Chooses each symbol among those the encoder can code, `first_percent`
+/// of the time the first when there are more than two, and encodes it.
+struct Scripted<'a> {
+    encoder: &'a mut Encoder,
     rng: Rng,
     adapting: bool,
+    first_percent: u64,
 }
 
-impl Symbols for Scripted {
+impl Symbols for Scripted<'_> {
     fn read_symbol(&mut self, cdf: &mut [u16]) -> usize {
         let n = cdf.len() - 1;
         let codable: Vec<usize> = (0..n).filter(|&s| self.encoder.codable(cdf, s)).collect();
         assert!(!codable.is_empty(), "no symbol of {cdf:?} can be coded");
-        let symbol = if n > 2 && codable[0] == 0 && self.rng.chance(2) {
+        let symbol = if n > 2 && codable[0] == 0 && self.rng.below(100) < self.first_percent {
             0
         } else {
             codable[self.rng.below(codable.len() as u64) as usize]
@@ -66,12 +68,12 @@ impl Symbols for Scripted {
 }
 
 /// Records every symbol read through it.
-struct Recorder<S> {
+struct Recorder<'a, S> {
     inner: S,
-    log: Vec<usize>,
+    log: &'a mut Vec<usize>,
 }
 
-impl<S: Symbols> Symbols for Recorder<S> {
+impl<S: Symbols> Symbols for Recorder<'_, S> {
     fn read_symbol(&mut self, cdf: &mut [u16]) -> usize {
         let symbol = self.inner.read_symbol(cdf);
         self.log.push(symbol);
@@ -103,6 +105,8 @@ pub(crate) struct Config {
     pub(crate) delta_q: Option<(u32, Option<(u32, bool)>)>,
     pub(crate) tx_mode_select: bool,
     pub(crate) reduced_tx_set: bool,
+    pub(crate) screen_content: bool,
+    pub(crate) intrabc: bool,
 }
 
 /// Fixed-width fields, most significant bit first, padded to a byte.
@@ -148,11 +152,21 @@ pub(crate) fn headers(c: &Config) -> Result<(SequenceHeader, FrameHeader)> {
     (seq.color.subsampling_x, seq.color.subsampling_y) =
         if c.mono { (true, true) } else { c.subsampling };
     let planes = if c.mono { 1 } else { 3 };
-    let mut f = vec![(u32::from(c.disable_cdf_update), 1), (0, 1)];
+    let mut f = vec![
+        (u32::from(c.disable_cdf_update), 1),
+        (u32::from(c.screen_content), 1),
+    ];
+    if c.screen_content {
+        f.push((0, 1));
+    }
     if let Some(code) = c.superres_code {
         f.extend([(1, 1), (code, 3)]);
     }
     f.push((0, 1));
+    let intrabc = c.screen_content && c.superres_code.is_none() && c.intrabc;
+    if c.screen_content && c.superres_code.is_none() {
+        f.push((u32::from(intrabc), 1));
+    }
     f.push((1, 1));
     f.extend(std::iter::repeat_n((1, 1), c.tile_increments.0 as usize));
     f.push((0, 1));
@@ -203,14 +217,17 @@ pub(crate) fn headers(c: &Config) -> Result<(SequenceHeader, FrameHeader)> {
         f.push((u32::from(c.delta_q.is_some()), 1));
         if let Some((res, lf)) = c.delta_q {
             f.push((res, 2));
-            f.push((u32::from(lf.is_some()), 1));
+            let lf = lf.filter(|_| !intrabc);
+            if !intrabc {
+                f.push((u32::from(lf.is_some()), 1));
+            }
             if let Some((lf_res, multi)) = lf {
                 f.extend([(lf_res, 2), (u32::from(multi), 1)]);
             }
         }
     }
     let mut header = parse_frame(&seq, &f)?;
-    if !header.coded_lossless {
+    if !header.coded_lossless && !intrabc {
         f.extend([(0, 6), (0, 6), (0, 3), (0, 1)]);
         if let Some(cdef_bits) = c.cdef_bits {
             f.extend([(0, 2), (cdef_bits, 2)]);
@@ -222,7 +239,7 @@ pub(crate) fn headers(c: &Config) -> Result<(SequenceHeader, FrameHeader)> {
             }
         }
     }
-    if !header.all_lossless {
+    if !header.all_lossless && !intrabc {
         if let Some(types) = c.restoration {
             for &t in types.iter().take(planes) {
                 f.push((t, 2));
@@ -264,7 +281,8 @@ fn parse_frame(seq: &SequenceHeader, fields: &[(u32, u32)]) -> Result<FrameHeade
 
 /// A random configuration.
 fn random_config(rng: &mut Rng) -> Config {
-    let (max_width, max_height) = if rng.chance(4) {
+    let screen_content = rng.chance(2);
+    let (max_width, max_height) = if rng.chance(if screen_content { 2 } else { 4 }) {
         (600, 400)
     } else {
         (140, 140)
@@ -301,6 +319,8 @@ fn random_config(rng: &mut Rng) -> Config {
         }),
         tx_mode_select: rng.chance(3) || !rng.chance(3),
         reduced_tx_set: rng.chance(4),
+        screen_content,
+        intrabc: rng.chance(3) || !rng.chance(3),
     };
     if rng.chance(3) {
         for _ in 0..1 + rng.below(6) {
@@ -316,10 +336,20 @@ fn random_config(rng: &mut Rng) -> Config {
     c
 }
 
+/// Each tile's bytes and the decoder's result.
+type Tiles = Vec<(Vec<u8>, Result<()>)>;
+
 /// Encodes every tile of the frame with symbols the decoder asks for, then
-/// decodes the bytes: the symbols, block arrays and results must agree.
-/// Returns the tiles and the decoder's results.
-fn round_trip(seq: &SequenceHeader, hdr: &FrameHeader, seed: u64) -> Vec<(Vec<u8>, Result<()>)> {
+/// decodes the bytes: the symbols, block arrays and results must agree,
+/// including the error of a tile whose symbols break a requirement the
+/// decoder checks, after which the frame stops. Returns the tiles with the
+/// decoder's results, and the block arrays.
+fn round_trip_blocks(
+    seq: &SequenceHeader,
+    hdr: &FrameHeader,
+    seed: u64,
+    first_percent: u64,
+) -> (Tiles, FrameBlocks) {
     let (mi_rows, mi_cols) = (hdr.size.mi_rows as usize, hdr.size.mi_cols as usize);
     let mut written = FrameBlocks::new(mi_rows, mi_cols).unwrap();
     let mut read = FrameBlocks::new(mi_rows, mi_cols).unwrap();
@@ -327,69 +357,118 @@ fn round_trip(seq: &SequenceHeader, hdr: &FrameHeader, seed: u64) -> Vec<(Vec<u8
     let mut read_samples = Samples::new(seq, hdr).unwrap();
     let mut out = Vec::new();
     for tile_num in 0..hdr.tile_info.num_tiles() {
+        let mut encoder = Encoder::new();
+        let mut written_log = Vec::new();
         let scripted = Recorder {
             inner: Scripted {
-                encoder: Encoder::new(),
+                encoder: &mut encoder,
                 rng: Rng(seed ^ (u64::from(tile_num) << 32) | 1),
                 adapting: !hdr.disable_cdf_update,
+                first_percent,
             },
-            log: Vec::new(),
+            log: &mut written_log,
         };
-        let (want, scripted) = match decode_tile(
+        let want = decode_tile(
             scripted,
             seq,
             hdr,
             &mut written,
             &mut written_samples,
             tile_num,
-        ) {
-            Ok(s) => (Ok(()), s),
-            Err(e) => {
-                out.push((Vec::new(), Err(e)));
-                return out;
-            }
-        };
-        let tile = scripted.inner.encoder.finish(0);
+        )
+        .map(|_| ());
+        let tile = encoder.finish(0);
+        let mut read_log = Vec::new();
         let decoder = Recorder {
             inner: SymbolDecoder::init_symbol(&tile, hdr.disable_cdf_update),
-            log: Vec::new(),
+            log: &mut read_log,
         };
-        let got =
-            decode_tile(decoder, seq, hdr, &mut read, &mut read_samples, tile_num).and_then(|d| {
-                assert_eq!(d.log, scripted.log, "tile {tile_num}");
-                d.inner.exit_symbol()
-            });
+        let got = match (
+            decode_tile(decoder, seq, hdr, &mut read, &mut read_samples, tile_num),
+            &want,
+        ) {
+            (Ok(d), Ok(())) => d.inner.exit_symbol(),
+            (got, _) => got.map(|_| ()),
+        };
+        assert_eq!(read_log, written_log, "tile {tile_num}");
         assert_eq!(got, want, "tile {tile_num}");
+        let failed = got.is_err();
         out.push((tile, got));
+        if failed {
+            break;
+        }
     }
     assert!(written == read);
     assert!(written_samples == read_samples);
-    out
+    (out, read)
+}
+
+fn round_trip(seq: &SequenceHeader, hdr: &FrameHeader, seed: u64) -> Tiles {
+    round_trip_blocks(seq, hdr, seed, 50).0
 }
 
 #[test]
 fn random_intra_frames_round_trip() {
     let mut rng = Rng(0x5eed_1234_abcd_0001);
     let mut decoded = 0;
+    let mut screen_content = 0;
     let mut tiles = 0;
+    let mut invalid_mvs = 0;
     let mut configs = 0;
-    while decoded < 120 {
+    while decoded < 120 || screen_content < 40 || invalid_mvs < 5 {
         configs += 1;
         assert!(configs < 2000, "too few configurations are valid");
         let config = random_config(&mut rng);
         let Ok((seq, hdr)) = headers(&config) else {
             continue;
         };
-        if hdr.allow_screen_content_tools {
-            continue;
-        }
-        let results = round_trip(&seq, &hdr, rng.next());
+        let (results, _) = round_trip_blocks(&seq, &hdr, rng.next(), 50);
+        invalid_mvs += results
+            .iter()
+            .filter(
+                |(_, r)| matches!(r, Err(Error::Invalid(why)) if why.contains("intra block copy")),
+            )
+            .count();
         if results.iter().all(|(_, r)| r.is_ok()) {
             decoded += 1;
+            screen_content += usize::from(hdr.allow_screen_content_tools);
             tiles += results.len();
         }
     }
     assert!(tiles > decoded);
+}
+
+/// Frames wide enough for intra block copy to reach back past its delay,
+/// with symbols mostly the first of their alphabet, so that most motion
+/// vectors are the predicted ones: blocks copied from many positions,
+/// through motion vector stacks of copied neighbours.
+#[test]
+fn intra_block_copy_frames_round_trip() {
+    let mut rng = Rng(0x1b_c0b7_0000_0003);
+    let mut decoded = 0;
+    let mut copied = 0;
+    let mut configs = 0;
+    while decoded < 5 || copied < 5000 {
+        configs += 1;
+        assert!(
+            configs < 400,
+            "too few frames decode: {decoded}, {copied} blocks copied"
+        );
+        let mut config = random_config(&mut rng);
+        config.width = 300 + rng.below(500) as u32;
+        config.height = 40 + rng.below(200) as u32;
+        config.screen_content = true;
+        config.intrabc = true;
+        config.superres_code = None;
+        config.tile_increments = (0, rng.below(2) as u32);
+        let Ok((seq, hdr)) = headers(&config) else {
+            continue;
+        };
+        assert!(hdr.allow_intrabc);
+        let (results, blocks) = round_trip_blocks(&seq, &hdr, rng.next(), 90);
+        copied += blocks.mi.iter().filter(|mi| mi.is_inter).count();
+        decoded += usize::from(results.iter().all(|(_, r)| r.is_ok()));
+    }
 }
 
 fn small_frame() -> (SequenceHeader, FrameHeader) {
@@ -448,9 +527,10 @@ fn a_tile_too_short_for_its_frame_stops_early() {
     .unwrap();
     let mut blocks =
         FrameBlocks::new(hdr.size.mi_rows as usize, hdr.size.mi_cols as usize).unwrap();
+    let mut log = Vec::new();
     let counter = Recorder {
         inner: SymbolDecoder::init_symbol(&[0x80], false),
-        log: Vec::new(),
+        log: &mut log,
     };
     let mut samples = Samples::new(&seq, &hdr).unwrap();
     let result =

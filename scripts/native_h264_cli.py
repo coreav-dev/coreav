@@ -321,21 +321,30 @@ def presentation_bound(ffprobe, output, elementary):
     return presented
 
 
+def noise_pictures(width, height, frames):
+    generator = random.Random(15)
+    return bytes(generator.randrange(256) for _ in range(width * height * 3 // 2 * frames))
+
+
 def encoder_output_changed(candidate, baseline, root):
-    """Whether the candidate's encoder driver codes a fixed sequence
-    differently from the base's, at a fixed QP and a CRF."""
+    """Whether the candidate's encoder driver codes fixed sequences
+    differently from the base's, at a fixed QP and a CRF: the smooth
+    sequence of the container cases, and noise, whose motion reaches the
+    partitioned modes the smooth sequence leaves unused."""
     root.mkdir()
-    raw = root / 'source.yuv'
-    raw.write_bytes(crf.pictures(18, 34, 4))
+    sequences = (('source', 18, 34, 4, crf.pictures(18, 34, 4)), ('noise', 48, 32, 6, noise_pictures(48, 32, 6)))
     changed = False
-    for quality in ('28', 'crf:23'):
-        streams = []
-        for name, driver in (('candidate', candidate), ('base', baseline)):
-            prefix = root / f'{name}-{quality.replace(":", "-")}'
-            run([driver, 18, 34, quality, 4, raw, prefix.with_suffix('.h264'), prefix.with_suffix('.recon.yuv'),
-                 prefix.with_suffix('.own.yuv'), 'true', 250])
-            streams.append(prefix.with_suffix('.h264').read_bytes())
-        changed |= streams[0] != streams[1]
+    for name, width, height, frames, pictures in sequences:
+        raw = root / f'{name}.yuv'
+        raw.write_bytes(pictures)
+        for quality in ('28', 'crf:23'):
+            streams = []
+            for side, driver in (('candidate', candidate), ('base', baseline)):
+                prefix = root / f'{name}-{side}-{quality.replace(":", "-")}'
+                run([driver, width, height, quality, frames, raw, prefix.with_suffix('.h264'),
+                     prefix.with_suffix('.recon.yuv'), prefix.with_suffix('.own.yuv'), 'true', 250])
+                streams.append(prefix.with_suffix('.h264').read_bytes())
+            changed |= streams[0] != streams[1]
     return changed
 
 
@@ -817,8 +826,7 @@ def verify(args):
             rows.append(dict(mode=mode, quality=quality, container=container, frames=4))
 
     noise = root / 'cavlc-fallback.yuv'
-    generator = random.Random(15)
-    noise.write_bytes(bytes(generator.randrange(256) for _ in range(48 * 32 * 3 // 2 * 6)))
+    noise.write_bytes(noise_pictures(48, 32, 6))
     noise_source = source('cavlc-fallback', 48, 32, frames=6, raw=noise, qp=1)
     decoded_noise = root / 'cavlc-fallback-decoded.yuv'
     run([tools.ffmpeg, '-v', 'error', '-i', noise_source, '-map', '0:v:0', '-an', '-pix_fmt', 'yuv420p',

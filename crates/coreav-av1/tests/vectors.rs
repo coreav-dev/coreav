@@ -1,10 +1,11 @@
 //! The test vectors of `tests/data/vectors.json` (`docs/design/av1-decoder.md`,
 //! gates G1 and G2): every OBU of every temporal unit parses to its end,
-//! the tiles of every intra frame decode through their exit process, the
+//! the tiles of every intra frame (by its `frame_type`) decode through
+//! their exit process and no inter frame's tiles are reported decoded, the
 //! frames the stream outputs, with their sizes, are the entries of the
 //! vector's published MD5 list, and each output frame whose samples the
-//! decoder gives out has its entry's MD5 (gate G3). Intra frames whose
-//! tiles are not decoded yet are counted and listed.
+//! decoder gives out has its entry's MD5 (gate G3). The tiles, intra frames
+//! and output frames compared are counted.
 //!
 //! The vectors are not committed. `COREAV_AV1_VECTORS` names a directory
 //! holding each vector and its `.md5` file, checked against the manifest's
@@ -71,21 +72,19 @@ struct Read {
     md5s: Vec<(usize, Option<String>)>,
     /// The tiles decoded.
     tiles: usize,
-    /// Each intra frame, by its number in decoding order, whose tiles were
-    /// not decoded, and why.
-    intra_not_decoded: Vec<(usize, TileData)>,
+    /// The intra frames whose tiles were decoded.
+    intra_frames: usize,
 }
 
-fn read(units: &[&[u8]]) -> Result<Read, coreav_av1::Error> {
+fn read(units: &[&[u8]]) -> Result<Read, String> {
     let mut parser = Parser::new(SPEC_LIMITS);
     let mut read = Read::default();
-    let mut frames = 0;
     for unit in units {
         let mut rest = *unit;
         let mut last = None;
         let mut last_md5 = None;
         while !rest.is_empty() {
-            let (obu, used) = parser.read_obu(rest)?;
+            let (obu, used) = parser.read_obu(rest).map_err(|e| format!("{e:?}"))?;
             if let Obu::FrameHeader { shown: Some(f) } | Obu::TileGroup { shown: Some(f), .. } = obu
             {
                 last = Some((f.width, f.height));
@@ -105,15 +104,16 @@ fn read(units: &[&[u8]]) -> Result<Read, coreav_av1::Error> {
                 ..
             } = obu
             {
-                match tile_data {
-                    TileData::Decoded => read.tiles += (tg_end - tg_start + 1) as usize,
-                    TileData::InterFrame => {}
-                    TileData::ScreenContentTools if frame_complete => {
-                        read.intra_not_decoded.push((frames, tile_data));
+                let intra = parser.frame_header().unwrap().frame_type.is_intra();
+                match (intra, tile_data) {
+                    (true, TileData::Decoded) => {
+                        read.tiles += (tg_end - tg_start + 1) as usize;
+                        read.intra_frames += usize::from(frame_complete);
                     }
-                    TileData::ScreenContentTools => {}
+                    (false, TileData::InterFrame) => {}
+                    (true, data) => return Err(format!("an intra frame's tiles: {data:?}")),
+                    (false, data) => return Err(format!("an inter frame's tiles: {data:?}")),
                 }
-                frames += usize::from(frame_complete);
             }
             rest = &rest[used..];
         }
@@ -155,9 +155,9 @@ fn vectors_dir() -> PathBuf {
 fn every_vector_parses_and_outputs_its_published_frames() {
     let dir = vectors_dir();
     let mut failures = Vec::new();
-    let mut not_decoded = Vec::new();
     let mut frames = 0;
     let mut tiles = 0;
+    let mut intra_frames = 0;
     let mut pictures = 0;
     let vectors = manifest();
     for (name, _) in &vectors {
@@ -173,32 +173,29 @@ fn every_vector_parses_and_outputs_its_published_frames() {
         } else {
             ivf_packets(&data)
         };
-        let result =
-            read(&units).map(|r| {
-                tiles += r.tiles;
-                not_decoded.extend(r.intra_not_decoded.iter().map(|(frame, why)| {
-                    format!("{name}: intra frame {frame} not decoded: {why:?}")
-                }));
-                for (output, md5) in &r.md5s {
-                    let listed = entries
-                        .get(*output)
-                        .and_then(|l| l.split_whitespace().next());
-                    let Some(md5) = md5 else {
-                        failures.push(format!(
-                            "{name}: output frame {output} has final samples but no picture"
-                        ));
-                        continue;
-                    };
-                    if listed == Some(md5.as_str()) {
-                        pictures += 1;
-                    } else {
-                        failures.push(format!(
-                            "{name}: output frame {output} has MD5 {md5}, the list {listed:?}"
-                        ));
-                    }
+        let result = read(&units).map(|r| {
+            tiles += r.tiles;
+            intra_frames += r.intra_frames;
+            for (output, md5) in &r.md5s {
+                let listed = entries
+                    .get(*output)
+                    .and_then(|l| l.split_whitespace().next());
+                let Some(md5) = md5 else {
+                    failures.push(format!(
+                        "{name}: output frame {output} has final samples but no picture"
+                    ));
+                    continue;
+                };
+                if listed == Some(md5.as_str()) {
+                    pictures += 1;
+                } else {
+                    failures.push(format!(
+                        "{name}: output frame {output} has MD5 {md5}, the list {listed:?}"
+                    ));
                 }
-                r.sizes
-            });
+            }
+            r.sizes
+        });
         match result {
             Ok(sizes) if sizes == expected => frames += sizes.len(),
             Ok(sizes) => failures.push(format!(
@@ -211,7 +208,7 @@ fn every_vector_parses_and_outputs_its_published_frames() {
                     .position(|(a, b)| a != b)
                     .unwrap_or(sizes.len().min(expected.len()))
             )),
-            Err(e) => failures.push(format!("{name}: {e:?}")),
+            Err(e) => failures.push(format!("{name}: {e}")),
         }
     }
     println!(
@@ -219,13 +216,7 @@ fn every_vector_parses_and_outputs_its_published_frames() {
         vectors.len() - failures.len(),
         vectors.len()
     );
-    for line in &not_decoded {
-        println!("{line}");
-    }
-    println!(
-        "tiles: {tiles} decoded; {} intra frames not decoded",
-        not_decoded.len()
-    );
+    println!("tiles: {tiles} decoded in {intra_frames} intra frames");
     println!("samples: {pictures} output frames equal their published MD5");
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     assert!(tiles > 0, "no tile was decoded");

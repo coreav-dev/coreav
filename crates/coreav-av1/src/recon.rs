@@ -14,10 +14,10 @@ use crate::frame::{FrameHeader, RestorationType};
 use crate::sequence::SequenceHeader;
 use crate::symbol::Symbols;
 use crate::tables::{
-    AC_QLOOKUP, ANGLE_STEP, D67_PRED, DC_PRED, DC_QLOOKUP, IDTX, MI_SIZE, MODE_TO_ANGLE,
-    PAETH_PRED, QM_OFFSET, QUANTIZER_MATRIX, SMOOTH_H_PRED, SMOOTH_PRED, SMOOTH_V_PRED, TX_16X32,
-    TX_16X64, TX_32X16, TX_32X32, TX_32X64, TX_64X16, TX_64X32, TX_64X64, TX_HEIGHT,
-    TX_HEIGHT_LOG2, TX_WIDTH, TX_WIDTH_LOG2, UV_CFL_PRED, V_PRED,
+    AC_QLOOKUP, ANGLE_STEP, D67_PRED, DC_PRED, DC_QLOOKUP, IDTX, INTRA_FRAME, MI_SIZE,
+    MODE_TO_ANGLE, PAETH_PRED, QM_OFFSET, QUANTIZER_MATRIX, SMOOTH_H_PRED, SMOOTH_PRED,
+    SMOOTH_V_PRED, TX_16X32, TX_16X64, TX_32X16, TX_32X32, TX_32X64, TX_64X16, TX_64X32, TX_64X64,
+    TX_HEIGHT, TX_HEIGHT_LOG2, TX_WIDTH, TX_WIDTH_LOG2, UV_CFL_PRED, V_PRED,
 };
 use crate::tile::{Block, Tile, at, at2};
 
@@ -242,8 +242,14 @@ impl<S: Symbols> Tile<'_, S> {
     /// `is_smooth( row, col, plane )` (7.11.2.8).
     fn is_smooth(&self, row: usize, col: usize, plane: usize) -> bool {
         let mi = self.blocks.mi(row, col);
-        let mode = usize::from(if plane == 0 { mi.y_mode } else { mi.uv_mode });
-        (SMOOTH_PRED..=SMOOTH_H_PRED).contains(&mode)
+        let mode = if plane == 0 {
+            mi.y_mode
+        } else if i32::from(mi.ref_frame[0]) > INTRA_FRAME as i32 {
+            return false;
+        } else {
+            self.blocks.uv_mode(row, col)
+        };
+        (SMOOTH_PRED..=SMOOTH_H_PRED).contains(&usize::from(mode))
     }
 
     /// The intra filter type process (7.11.2.8): `get_filter_type( plane )`.

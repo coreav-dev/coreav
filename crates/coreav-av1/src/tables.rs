@@ -4,9 +4,9 @@
 
 //! The specification's constants and lookup tables that tile decoding and
 //! reconstruction read: block and transform geometry, mode and transform
-//! type mappings, the coefficient context offsets, the scans, the loop
-//! restoration limits, the quantizer lookups and matrices, and the intra
-//! prediction angles.
+//! type mappings, the palette color contexts, the coefficient context
+//! offsets, the scans, the loop restoration limits, the quantizer lookups
+//! and matrices, and the intra prediction angles.
 
 /// `BLOCK_INVALID`.
 pub(crate) const BLOCK_INVALID: usize = 22;
@@ -54,12 +54,24 @@ pub(crate) const TX_32X16: usize = 10;
 pub(crate) const TX_16X64: usize = 17;
 /// `TX_64X16`.
 pub(crate) const TX_64X16: usize = 18;
+/// `TX_SIZES`.
+pub(crate) const TX_SIZES: usize = 5;
+/// `TX_SIZES_ALL`.
+pub(crate) const TX_SIZES_ALL: usize = 19;
+/// `MAX_VARTX_DEPTH`.
+pub(crate) const MAX_VARTX_DEPTH: usize = 2;
 /// `TX_SET_DCTONLY`.
 pub(crate) const TX_SET_DCTONLY: usize = 0;
 /// `TX_SET_INTRA_1`.
 pub(crate) const TX_SET_INTRA_1: usize = 1;
 /// `TX_SET_INTRA_2`.
 pub(crate) const TX_SET_INTRA_2: usize = 2;
+/// `TX_SET_INTER_1`.
+pub(crate) const TX_SET_INTER_1: usize = 1;
+/// `TX_SET_INTER_2`.
+pub(crate) const TX_SET_INTER_2: usize = 2;
+/// `TX_SET_INTER_3`.
+pub(crate) const TX_SET_INTER_3: usize = 3;
 /// `DCT_DCT`.
 pub(crate) const DCT_DCT: usize = 0;
 /// `IDTX`.
@@ -92,6 +104,48 @@ pub(crate) const D67_PRED: usize = 8;
 pub(crate) const UV_CFL_PRED: usize = 13;
 /// `CFL_SIGN_ZERO`.
 pub(crate) const CFL_SIGN_ZERO: usize = 0;
+/// `PALETTE_COLORS`.
+pub(crate) const PALETTE_COLORS: usize = 8;
+/// `PALETTE_NUM_NEIGHBORS`.
+pub(crate) const PALETTE_NUM_NEIGHBORS: usize = 3;
+/// `GLOBALMV`.
+pub(crate) const GLOBALMV: usize = 16;
+/// `NEWMV`.
+pub(crate) const NEWMV: usize = 17;
+/// `NEAREST_NEWMV`.
+pub(crate) const NEAREST_NEWMV: usize = 20;
+/// `NEW_NEARESTMV`.
+pub(crate) const NEW_NEARESTMV: usize = 21;
+/// `NEAR_NEWMV`.
+pub(crate) const NEAR_NEWMV: usize = 22;
+/// `NEW_NEARMV`.
+pub(crate) const NEW_NEARMV: usize = 23;
+/// `GLOBAL_GLOBALMV`.
+pub(crate) const GLOBAL_GLOBALMV: usize = 24;
+/// `NEW_NEWMV`.
+pub(crate) const NEW_NEWMV: usize = 25;
+/// `INTRA_FRAME`.
+pub(crate) const INTRA_FRAME: usize = 0;
+/// `TRANSLATION`.
+pub(crate) const TRANSLATION: usize = 1;
+/// `WARPEDMODEL_PREC_BITS`.
+pub(crate) const WARPEDMODEL_PREC_BITS: usize = 16;
+/// `MAX_REF_MV_STACK_SIZE`.
+pub(crate) const MAX_REF_MV_STACK_SIZE: usize = 8;
+/// `REF_CAT_LEVEL`.
+pub(crate) const REF_CAT_LEVEL: usize = 640;
+/// `MV_BORDER`.
+pub(crate) const MV_BORDER: usize = 128;
+/// `MV_INTRABC_CONTEXT`.
+pub(crate) const MV_INTRABC_CONTEXT: usize = 1;
+/// `MV_CLASS_0`.
+pub(crate) const MV_CLASS_0: usize = 0;
+/// `CLASS0_SIZE`.
+pub(crate) const CLASS0_SIZE: usize = 2;
+/// `INTRABC_DELAY_PIXELS`.
+pub(crate) const INTRABC_DELAY_PIXELS: usize = 256;
+/// `INTRABC_DELAY_SB64`.
+pub(crate) const INTRABC_DELAY_SB64: usize = 4;
 /// `NUM_BASE_LEVELS`.
 pub(crate) const NUM_BASE_LEVELS: usize = 2;
 /// `COEFF_BASE_RANGE`.
@@ -412,6 +466,35 @@ pub(crate) static TX_TYPE_INTRA_INV_SET1: [u8; 7] = [9, 0, 10, 11, 3, 1, 2];
 /// `Tx_Type_Intra_Inv_Set2`.
 #[rustfmt::skip]
 pub(crate) static TX_TYPE_INTRA_INV_SET2: [u8; 5] = [9, 0, 3, 1, 2];
+
+/// `Tx_Type_In_Set_Inter`.
+#[rustfmt::skip]
+pub(crate) static TX_TYPE_IN_SET_INTER: [[u8; 16]; 4] = [
+    [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0],
+    [1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0],
+];
+
+/// `Tx_Type_Inter_Inv_Set1`.
+#[rustfmt::skip]
+pub(crate) static TX_TYPE_INTER_INV_SET1: [u8; 16] = [9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 4, 5, 3, 6, 7, 8];
+
+/// `Tx_Type_Inter_Inv_Set2`.
+#[rustfmt::skip]
+pub(crate) static TX_TYPE_INTER_INV_SET2: [u8; 12] = [9, 10, 11, 0, 1, 2, 4, 5, 3, 6, 7, 8];
+
+/// `Tx_Type_Inter_Inv_Set3`.
+#[rustfmt::skip]
+pub(crate) static TX_TYPE_INTER_INV_SET3: [u8; 2] = [9, 0];
+
+/// `Palette_Color_Context`.
+#[rustfmt::skip]
+pub(crate) static PALETTE_COLOR_CONTEXT: [i8; 9] = [-1, -1, 0, -1, -1, 4, 3, 2, 1];
+
+/// `Palette_Color_Hash_Multipliers`.
+#[rustfmt::skip]
+pub(crate) static PALETTE_COLOR_HASH_MULTIPLIERS: [u8; 3] = [1, 2, 2];
 
 /// `Coeff_Base_Ctx_Offset`.
 #[rustfmt::skip]

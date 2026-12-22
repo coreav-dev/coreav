@@ -138,7 +138,7 @@ def b_stream(pictures, width=16, height=16, qp=28):
 
 
 def b_inter(mbtype, mvd=0, cbp=0):
-    lists = {0: 0, 1: 1, 2: 1, 3: 2}[mbtype]
+    lists = sum(len(used) for used in p.cabac.B_TYPES[mbtype - 1][2]) if mbtype else 0
     return ue(mbtype) + (se(mvd) + se(0)) * lists + ue(cbp) + (se(0) if cbp else '')
 
 
@@ -199,8 +199,30 @@ class BSyntax(unittest.TestCase):
         self.assertEqual(parsed[3]['mvcnt'], [2, 0, 8, 8])
         self.assertEqual([picture['frame_num'] for picture in parsed], [0, 1, 2, 2])
 
+    def test_two_partition_types_are_read_with_the_vectors_of_each_partition(self):
+        l0, l1, bi = (0,), (1,), (0, 1)
+        table = [('B_L0_L0_16x8', 1, (l0, l0)), ('B_L0_L0_8x16', 2, (l0, l0)),
+                 ('B_L1_L1_16x8', 1, (l1, l1)), ('B_L1_L1_8x16', 2, (l1, l1)),
+                 ('B_L0_L1_16x8', 1, (l0, l1)), ('B_L0_L1_8x16', 2, (l0, l1)),
+                 ('B_L1_L0_16x8', 1, (l1, l0)), ('B_L1_L0_8x16', 2, (l1, l0)),
+                 ('B_L0_Bi_16x8', 1, (l0, bi)), ('B_L0_Bi_8x16', 2, (l0, bi)),
+                 ('B_L1_Bi_16x8', 1, (l1, bi)), ('B_L1_Bi_8x16', 2, (l1, bi)),
+                 ('B_Bi_L0_16x8', 1, (bi, l0)), ('B_Bi_L0_8x16', 2, (bi, l0)),
+                 ('B_Bi_L1_16x8', 1, (bi, l1)), ('B_Bi_L1_8x16', 2, (bi, l1)),
+                 ('B_Bi_Bi_16x8', 1, (bi, bi)), ('B_Bi_Bi_8x16', 2, (bi, bi))]
+        self.assertEqual(list(p.cabac.B_TYPES[3:21]), table)
+        names = [name for name, _, _ in table]
+        counts = [len(first) + len(second) for _, _, (first, second) in table]
+        for mbtype, name, count in zip(range(4, 22), names, counts):
+            with self.subTest(name=name):
+                parsed = self.inspect([b_inter(mbtype, 2)], [None])
+                self.assertEqual(parsed[2]['modes'], {name: 1})
+                self.assertEqual(parsed[2]['mvcnt'], [count])
+        with self.assertRaises(ValueError):
+            self.inspect([b_inter(21)[:-2]], [None])
+
     def test_b_types_outside_the_encoder_syntax_and_wrong_headers_fail(self):
-        for bad in (ue(4) + (se(0) + se(0)) * 2 + ue(0), ue(22) + ue(0) * 4, ue(48)):
+        for bad in (ue(22) + ue(0) * 4 + (se(0) + se(0)) * 4 + ue(0), ue(22) + ue(0) * 4, ue(48)):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 self.inspect([bad], [None])
         pictures = [(0, 'I', [intra()]), (3, 'P', [None]), (1, 'B', [None]), (2, 'B', [None])]

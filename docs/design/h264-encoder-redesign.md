@@ -282,7 +282,7 @@ The first part of step 13 codes one B picture between reference pictures, placed
 - Only an IDR access unit carries the SPS and both picture parameter sets. The SPS grew with reordering, and repeating it before every picture cost four bytes a picture once B pictures were on.
 - Each picture's luma is averaged over 4x4 blocks, so each macroblock is a 4x4 block of samples. The search starts from the best of the zero vector and the left, above and above-right vectors, searches the square of radius 2 around it, then takes single steps while one is better. A picture waiting as a B picture becomes a P picture instead when the next picture costs more than 5/4 as much to predict from the last reference picture as from the waiting picture, after adding 4 per macroblock to the second cost.
 - The lookahead's vectors seed motion search, scaled to quarter samples. A P picture uses them in place of the last reference picture's motion. A B picture's list 0 and list 1 searches use them beside the neighbours' and direct vectors.
-- A B slice has one reference picture in each list: the reference picture before it and the one after it in output order. It uses spatial direct prediction with `direct_8x8_inference_flag = 1`. Its macroblocks are B_Skip, B_Direct_16x16, one 16x16 partition from list 0, list 1 or both (averaged), or intra. The three 16x16 candidates are ranked by SATD and header rate, and the finalists, with skip and direct, are scored exactly as P candidates are.
+- A B slice has one reference picture in each list: the reference picture before it and the one after it in output order. It uses spatial direct prediction with `direct_8x8_inference_flag = 1`. Its macroblocks are B_Skip, B_Direct_16x16, one 16x16 partition or two 16x8 or 8x16 partitions, each from list 0, list 1 or both (averaged), or intra. The 16x16 and two-partition candidates are ranked by SATD and header rate, and the finalists, with skip and direct, are scored exactly as P candidates are.
 - A B picture's QP is four above that of the reference pictures around it, at a fixed QP and with CRF.
 - Clause A.3.1's MaxMvsPer2Mb counts a skipped or direct macroblock as eight vectors, the most its four quadrants can have.
 - `Encoder::encode` returns the access units a picture completes, in decoding order: none while the picture waits, otherwise the reference picture and the B picture before it. `AccessUnit::presentation` is a picture's position in output order, and `Encoder::finish` codes the picture still waiting as a reference picture. A failed call keeps its pictures waiting and changes no sequence state.
@@ -293,7 +293,39 @@ Settings were chosen on A to E with the reference inputs, against the encoder wi
 
 Against main, weighted BD-rate falls on every input: A −7.10%, B −9.38%, C −27.89%, D −7.96% and E −1.30%, a mean of −10.73%. E's luma is the one plane that loses, by 0.44%. Against x264 medium with PSNR tuning, the mean BD-rate falls from +75.44% to +55.10% (Y) and from +70.52% to +50.42% (weighted). Instructions rise to 1.112 of main's, and wall time to 1.050 at one thread (range 0.88 to 1.25) and 1.076 at default threads (0.96 to 1.21). Each picture's lookahead search runs once and is kept for the decisions that follow it.
 
-Step 13 still lacks two or three B pictures chosen by the lookahead, B pictures used as references, partitions below 16x16 in B pictures, and weighted bi-prediction.
+Step 13 still lacks two or three B pictures chosen by the lookahead, B pictures used as references, B_8x8, and weighted bi-prediction.
+
+### B partitions
+
+A B macroblock may code two 16x8 or 8x16 partitions (mb_type 4 to 21), each predicted from list 0, list 1 or both.
+
+- They are searched only when the best 16x16 plan's SATD and rate exceed the bound that opens the P split search (64 × 2^(QP/6)).
+- Each partition is searched in both lists from its own predictor, seeded by its neighbours, the 16x16 plans, the direct vector of its quadrant and the lookahead. It then takes list 0, list 1 or both by SATD and vector rate. The partitions are decided in order, so the second partition's predictors see the first's choice.
+- A plan whose two partitions repeat one prediction is dropped, because the 16x16 plan codes it more cheaply.
+- In motion vector prediction, a partition that does not use the list being predicted is available, with reference index −1 (clause 8.4.1.3.2). It is not treated as an uncoded partition.
+- `scripts/h264_cabac_syntax.py` and `scripts/h264_p_conformance.py` read the two-partition types in CABAC and CAVLC.
+
+The partition search is paid for by predicting less while scoring, with output unchanged:
+
+- A direct macroblock whose four quadrants share one motion is predicted as one 16x16 part.
+- B_Skip and B_Direct_16x16 share one prediction, as do P_Skip and the P_L0_16x16 with the skip vector.
+- The motion search keeps the luma prediction of the vector it returns. The 16x16 and two-partition plans take their list 0 and list 1 SATD and samples from it, so a bi-predicted plan only averages the two.
+- The finalists take their plan's luma prediction and vector differences, and only chroma is predicted again.
+
+Against main, weighted BD-rate falls or stays the same on every input: A −0.52%, B 0.00%, C −0.04%, D −0.34% and E −1.24%, a mean of −0.43%. The one plane that loses is C's V, by 0.003%. Against x264 medium with PSNR tuning, the weighted mean is +49.88%. Instructions are 0.957 of main's, and wall time is 0.982 at one thread (range 0.90 to 1.07) and 1.009 at default threads (0.97 to 1.06). E stays about 1.07 of main's wall time: its added cost is the partition search itself. The partitions alone, without the prediction reuse, took 1.040 of main's instructions and 1.034 and 1.037 of its wall time.
+
+Variants measured with the same harness, against main before the level refinement and lookahead speed changes:
+
+| Variant | Weighted BD-rate mean vs main | Wall time, one thread |
+|---|---:|---:|
+| This design | −0.43% | 1.029 |
+| Two-partition search for every coded B macroblock | −0.51% | 1.049 |
+| Hexagon search for each partition | −0.45% | 1.036 |
+| The best two-partition plan also scored exactly | −0.43% | 1.033 |
+| B_8x8 as well, each sub-macroblock direct, list 0, list 1 or both | −0.47% | 1.076 |
+| Two B pictures | −1.06% (A +1.93%, E +2.51%) | 1.050 |
+
+B_8x8 adds 0.04% for 4% more wall time and is not built. Two B pictures still lose on A and E with partitions, so adaptive placement remains the next lever for them.
 
 ### Level refinement speed
 
