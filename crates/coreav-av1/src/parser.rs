@@ -53,9 +53,6 @@ pub enum TileData {
     /// Not decoded: the frame is an inter frame, which this decoder does not
     /// decode yet.
     InterFrame,
-    /// Not decoded: the intra frame allows screen content tools (palette and
-    /// intra block copy), which this decoder does not decode yet.
-    ScreenContentTools,
 }
 
 /// What one OBU was, and what it completed.
@@ -113,13 +110,10 @@ struct Pending {
 }
 
 /// Whether this decoder decodes the tiles of a frame with `header`, those
-/// of intra frames without screen content tools, with the arrays they
-/// need.
+/// of intra frames, with the arrays they need.
 fn decoded_tiles(header: &FrameHeader) -> Result<core::result::Result<FrameBlocks, TileData>> {
     Ok(if !header.frame_type.is_intra() {
         Err(TileData::InterFrame)
-    } else if header.allow_screen_content_tools {
-        Err(TileData::ScreenContentTools)
     } else {
         Ok(FrameBlocks::new(
             header.size.mi_rows as usize,

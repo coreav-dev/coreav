@@ -22,7 +22,7 @@ def native(*elements):
 class Elements(unittest.TestCase):
     def check(self, native_text, oracle_text):
         mine, _, _, _, _ = av1_headers.native_output(native_text)
-        theirs, _ = av1_headers.oracle_trace(oracle_text)
+        theirs, _, _ = av1_headers.oracle_trace(oracle_text)
         return av1_headers.compare_elements(mine, theirs)
 
     def test_elements_before_the_first_packet_are_extradata(self):
@@ -66,8 +66,40 @@ class Elements(unittest.TestCase):
 class FrameSummaries(unittest.TestCase):
     def test_subsampling_and_tiles_are_read_in_the_native_form(self):
         line = 'Frame 0:  size 1280x720  upscaled 1280  render 1280x720  subsample 2x1  bitdepth 10  tiles 2x4.'
-        _, frames = av1_headers.oracle_trace(oracle(line))
+        _, frames, _ = av1_headers.oracle_trace(oracle(line))
         self.assertEqual(frames, [(1280, 720, 1280, 1280, 720, 1, 0, 10, 4, 2)])
+
+    SUMMARY = 'Frame 0:  size 64x48  upscaled 64  render 64x48  subsample 2x2  bitdepth 8  tiles 1x1.'
+
+    def test_each_frame_is_intra_by_its_frame_type(self):
+        lines = []
+        for frame_type in ('00 = 0', '01 = 1', '10 = 2', '11 = 3'):
+            lines += [f'0 frame_type {frame_type}', self.SUMMARY]
+        self.assertEqual(av1_headers.oracle_trace(oracle(*lines))[2], [True, False, True, False])
+
+    def test_a_reduced_still_picture_is_intra_and_a_header_copy_is_the_frame_before(self):
+        reduced = oracle('0 reduced_still_picture_header 1 = 1', self.SUMMARY, self.SUMMARY)
+        self.assertEqual(av1_headers.oracle_trace(reduced)[2], [True, True])
+        copied = oracle('0 frame_type 01 = 1', self.SUMMARY, self.SUMMARY)
+        self.assertEqual(av1_headers.oracle_trace(copied)[2], [False, False])
+        self.assertEqual(av1_headers.oracle_trace(oracle(self.SUMMARY))[2], [None])
+
+
+class FrameTypes(unittest.TestCase):
+    def test_the_oracle_frame_type_judges_each_disposition(self):
+        dispositions = {0: 'decoded', 1: 'inter-frame', 2: 'decoded'}
+        self.assertEqual(av1_headers.intra_dispositions(dispositions, [True, False, True]), (2, [], []))
+
+    def test_an_intra_frame_reported_as_an_inter_frame_is_not_decoded(self):
+        decoded, not_decoded, problems = av1_headers.intra_dispositions({0: 'inter-frame'}, [True])
+        self.assertEqual((decoded, not_decoded), (0, [(0, 'inter-frame')]))
+        self.assertEqual(problems, ['intra frame 0 not decoded: inter-frame'])
+
+    def test_an_inter_frame_reported_decoded_or_an_unknown_type_is_a_problem(self):
+        for dispositions, intra in (({0: 'decoded'}, [False]), ({0: 'inter-frame'}, [None]),
+                                    ({0: 'decoded', 1: 'decoded'}, [True])):
+            decoded, _, problems = av1_headers.intra_dispositions(dispositions, intra)
+            self.assertTrue(problems, (dispositions, intra))
 
 
 class TileGroups(unittest.TestCase):
