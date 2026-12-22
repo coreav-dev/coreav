@@ -504,6 +504,8 @@ def compare_stream(native_bin, oracle_out, stream):
     equal, not_compared, picture_problems = picture_dispositions(
         dispositions, samples, [source for _, source in outputs], oracle_md5s, filters_off, o_facts)
     problems += picture_problems
+    if filters_off and not equal:
+        problems.append('no frame compared in a stream whose in-loop filters are off')
     return {
         'stream': pathlib.Path(stream).name,
         'sha256': sha256(stream),

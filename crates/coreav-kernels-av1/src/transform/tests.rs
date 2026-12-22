@@ -250,3 +250,13 @@ fn coefficients_past_the_required_ranges_are_reported() {
     assert!(conformance_broken());
     assert!(!conformance_broken());
 }
+
+#[cfg(feature = "conformance")]
+#[test]
+fn the_first_adst4_x3_is_checked_too() {
+    let mut t = Butterfly { t: [0; 64], r: 0 };
+    t.t[..4].copy_from_slice(&[25_000, 5_000, 15_000, -10_000]);
+    conformance_broken();
+    t.transform(Kind::Adst, 2, 16, None);
+    assert!(conformance_broken());
+}

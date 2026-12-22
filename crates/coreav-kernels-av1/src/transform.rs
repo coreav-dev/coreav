@@ -523,7 +523,13 @@ impl Butterfly {
         s[0] += s[5];
         s[1] -= s[6];
         let x = [s[0] + s[3], s[1] + s[3], s[2], s[0] + s[1] - s[3]];
-        for v in first.iter().chain(&middle).chain(&s).chain(&x) {
+        for v in first
+            .iter()
+            .chain(&middle)
+            .chain(&s)
+            .chain(&x)
+            .chain(&[s[0] + s[1]])
+        {
             require(*v, self.r + 12);
         }
         for (i, x) in x.into_iter().enumerate() {

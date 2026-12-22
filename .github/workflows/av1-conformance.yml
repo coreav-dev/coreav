@@ -98,7 +98,15 @@ jobs:
         env:
           COREAV_AV1_RANDOM_OUT: ${{ runner.temp }}/av1-generated
           COREAV_AV1_RANDOM_COUNT: '400'
-        run: cargo test --locked --release -p coreav-av1 --lib write_random_streams -- --ignored
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p coreav-av1 --lib write_random_streams -- --ignored --exact \
+            tile::tests::random_streams::write_random_streams
+          written=$(find "$COREAV_AV1_RANDOM_OUT" -name 'filters-off-random-*.ivf' | wc -l)
+          if [ "$written" -ne "$COREAV_AV1_RANDOM_COUNT" ]; then
+            echo "::error::$written random frames written, $COREAV_AV1_RANDOM_COUNT expected"
+            exit 1
+          fi
       - name: Record the oracle
         run: |
           set -euo pipefail
