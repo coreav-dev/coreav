@@ -1,0 +1,17 @@
+# Clippy reads the clippy.toml nearest the crate and nothing above it, so
+# this file repeats the workspace's ../../clippy.toml line for line
+# (tests/clippy_config.rs checks it) and adds what holds for this crate.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+msrv = "1.85"
+
+# The decoder is sans-IO: what it decodes depends on its input and its
+# `Limits` alone, never on the environment.
+disallowed-methods = [
+    { path = "std::env::var", reason = "the decoder reads no environment" },
+    { path = "std::env::var_os", reason = "the decoder reads no environment" },
+    { path = "std::env::vars", reason = "the decoder reads no environment" },
+    { path = "std::env::vars_os", reason = "the decoder reads no environment" },
+]

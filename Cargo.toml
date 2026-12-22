@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/coreav-av1",
     "crates/coreav-hevc",
     "crates/coreav-kernels-hevc",
     "crates/coreav-ffv1",
