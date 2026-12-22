@@ -434,6 +434,43 @@ One reference run beside main, BD-rate against main per input and plane, percent
 
 Against x264 medium with PSNR tuning, the weighted mean is +42.37% (Y +47.20%), from +45.49% in the run for [adaptive B pictures](#adaptive-b-pictures). Instructions are 0.969 of main's, and wall time is 0.977 at one thread (0.89 to 1.02) and 0.991 at default threads (0.94 to 1.01): the outer B pictures, coded coarser, carry fewer coefficients, which outweighs coding the middle B picture alone.
 
+### Subpel refinement
+
+The subpel stage of each motion search now scores the eight positions around its centre, diagonals included, at the half-sample step and then at the quarter-sample step, and repeats a step once from a better position before the next step. Before, it scored only the four positions in line with the centre, once per step, and skipped the quarter-sample step when the integer match was already close. A motion that is half a sample off in both directions was therefore reachable only through an intermediate position that had to score better first.
+
+- The search scores at most 32 subpel positions instead of 8. A search keeps up to 144 scored positions, sized from its starts, the hexagon rounds and the subpel rounds.
+- The vectors rescored with SATD and the finalists are unchanged.
+- Only decisions change; the syntax and every bound are as before.
+
+Ceiling counted first. The remaining tools of x264 medium were ranked by black-box x264 runs on A to E: each tool was switched off in x264 medium with PSNR tuning, or switched on in an x264 configuration limited to the native encoder's tools (one reference, no 8x8 transform, no weighted prediction, no B_8x8, spatial direct, no macroblock tree, no trellis). Both arms used an IDR picture every 32 pictures, like the native encoder in the reference. The share of bits each tool saves at equal weighted PSNR, in percent (BD-rate of the arm without the tool against the arm with it in the first column, and the sign-flipped BD-rate of the arm with it against the arm without it in the second):
+
+| Tool | Taken out of x264 medium | Added to the limited configuration |
+|---|---:|---:|
+| Macroblock-tree QP propagation | 12.38 | 10.49 |
+| Trellis quantization | 3.44 | 4.01 |
+| RD refinement (subme 9 against 7) | 1.21 | 2.44 |
+| Three reference pictures | 1.74 | 1.99 |
+| 8x8 transform and Intra 8x8 | 0.59 | 1.70 |
+| B_8x8 | 0.89 | 0.81 |
+| Weighted P prediction | 0.30 | 0.85 |
+| Uneven multi-hexagon search instead of hexagon | 0.89 | 0.68 |
+
+Measured in the native encoder, the remaining gap is mostly in its own search on real motion. With constant QP and native-like tools, x264 needs 8.7% (A), 2.6% (C), 14.9% (D) and 11.3% (E) fewer bits than the native encoder, and 3.9% more on B, while x264's own search settings move it little (diamond against hexagon +0.26%, a search range of 8 against 16 −0.03%). The native level refinement already covers most of trellis quantization: switching it off costs 2.88%, and refining every coefficient instead of the last two gains only 0.84%. A macroblock-tree prototype with per-macroblock QP from quarter-resolution and full-resolution costs reached at most −1.1% weighted, with A's V plane losing 9 to 48%.
+
+Variants measured with the lab harness, weighted BD-rate against main per input, percent:
+
+| Subpel positions | Rounds per step | Quarter-sample step | Rescored vectors | A | B | C | D | E | Mean | Worst plane |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---|
+| 4 | 1 | always | 2 | −0.15 | −0.02 | −0.05 | −0.19 | −0.25 | −0.13 | E U +0.06 |
+| 8 | 1 | when not close | 2 | −0.11 | 0.00 | −2.47 | −2.38 | −3.80 | −1.75 | A U +0.11 |
+| 4 | 2 | when not close | 2 | −0.17 | 0.00 | −2.29 | −2.67 | −3.15 | −1.65 | A U +0.05 |
+| 8 | 2 | when not close | 2 | −0.40 | 0.00 | −2.45 | −2.88 | −4.65 | −2.08 | none |
+| 8 | 2 | always | 2 | −0.47 | −0.02 | −2.41 | −3.50 | −4.91 | −2.26 | B V +0.04 |
+| 8 | 3 | always | 2 | −0.50 | −0.02 | −2.51 | −3.52 | −5.23 | −2.35 | B V +0.04 |
+| 8 | 2 | always | 4 | −0.67 | −0.02 | −2.76 | −3.68 | −5.51 | −2.53 | B V +0.04 |
+
+The shipped variant is the fifth row; a third round and two more rescored vectors add 0.1 to 0.3 points for more scoring. Searching 16x8, 8x16 and 8x8 partitions for every macroblock adds another 0.44 points at about 15% more encoding time.
+
 ### Level refinement speed
 
 Level refinement of the winning candidate was 6.1 to 19.8% of instructions inclusive (E-22 the most), counted on main with its parts split into separate functions. It now repeats less of the work that does not depend on the level a trial tries:
@@ -462,6 +499,7 @@ Each step runs the step 1 harness two or three times (about 35 minutes each on A
 - BD-rate: x264 medium with PSNR tuning (`--tune psnr`), per plane and on the weighted-PSNR curve. Against x264 medium's defaults, adaptive quantization and psychovisual options lower x264's PSNR, so a PSNR comparison with them measures a difference of objectives as well as coding efficiency.
 - Order: phase 2 starts once phase 1 is built, without waiting for parity at the matched settings; the matched basis is measured at every step. The matched gap is now mostly speed, which phase 1 addresses, while the gap to x264 medium comes from tools only phase 2 adds.
 - Moving the default output to High profile with B pictures follows from this basis and needs no separate configuration.
+- The reference codes the native encoder with an IDR picture every 32 pictures and x264 with its own default of up to 250, which for sixty pictures means one. Most of the weighted BD-rate against x264 medium with PSNR tuning comes from that difference: in one lab run, the native encoder at main was +42.2% against x264 medium, +14.7% when it also coded one IDR picture, and +15.1% against x264 medium with an IDR picture every 32 pictures.
 
 ## Running the reference
 
