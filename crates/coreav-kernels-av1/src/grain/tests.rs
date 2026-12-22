@@ -182,3 +182,160 @@ fn planes_smaller_than_the_frame_or_unordered_points_are_refused_unchanged() {
     );
     assert!(data.iter().flatten().all(|&s| s == 128));
 }
+
+struct Draw(u64);
+
+impl Draw {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+
+    fn pick<T: Copy>(&mut self, values: &[T]) -> T {
+        values[self.below(values.len() as u64) as usize]
+    }
+
+    fn byte(&mut self) -> u8 {
+        let any = self.below(256) as u8;
+        self.pick(&[0, 1, 128, 254, 255, any])
+    }
+
+    fn points(&mut self, values: &mut [u8], scaling: &mut [u8], sorted: bool) {
+        let step = 256 / values.len() as u64;
+        for (i, (value, scale)) in values.iter_mut().zip(scaling).enumerate() {
+            *value = if sorted {
+                (i as u64 * step + self.below(step)) as u8
+            } else {
+                self.byte()
+            };
+            *scale = self.byte();
+        }
+    }
+
+    fn grain(&mut self) -> FilmGrain {
+        let mut g = FilmGrain::NONE;
+        g.apply_grain = true;
+        g.grain_seed = self.below(1 << 16) as u16;
+        let sorted = self.below(4) != 0;
+        let any = self.below(16) as u8;
+        g.num_y_points = self.pick(&[0, 1, 14, any]);
+        self.points(&mut g.point_y_value, &mut g.point_y_scaling, sorted);
+        let any = self.below(16) as u8;
+        g.num_cb_points = self.pick(&[0, 1, 10, any]);
+        self.points(&mut g.point_cb_value, &mut g.point_cb_scaling, sorted);
+        let any = self.below(16) as u8;
+        g.num_cr_points = self.pick(&[0, 1, 10, any]);
+        self.points(&mut g.point_cr_value, &mut g.point_cr_scaling, sorted);
+        g.chroma_scaling_from_luma = self.below(3) == 0;
+        g.grain_scaling_minus_8 = self.below(4) as u8;
+        g.ar_coeff_lag = self.below(4) as u8;
+        for c in g.ar_coeffs_y_plus_128.iter_mut() {
+            *c = self.byte();
+        }
+        for c in g
+            .ar_coeffs_cb_plus_128
+            .iter_mut()
+            .chain(&mut g.ar_coeffs_cr_plus_128)
+        {
+            *c = self.byte();
+        }
+        g.ar_coeff_shift_minus_6 = self.below(4) as u8;
+        g.grain_scale_shift = self.below(4) as u8;
+        for (mult, luma_mult, offset) in [
+            (&mut g.cb_mult, &mut g.cb_luma_mult, &mut g.cb_offset),
+            (&mut g.cr_mult, &mut g.cr_luma_mult, &mut g.cr_offset),
+        ] {
+            *mult = self.byte();
+            *luma_mult = self.byte();
+            let any = self.below(512) as u16;
+            *offset = self.pick(&[0, 256, 511, any]);
+        }
+        g.overlap_flag = self.below(2) == 0;
+        g.clip_to_restricted_range = self.below(2) == 0;
+        g
+    }
+
+    fn size(&mut self) -> usize {
+        let extra = self.below(3) * self.below(80);
+        self.pick(&[1, 2, 3, 31, 33, 63, 65, 97]) + extra as usize
+    }
+
+    fn samples(&mut self, n: usize, max: u64) -> Vec<u16> {
+        (0..n)
+            .map(|_| match self.below(4) {
+                0 => 0,
+                1 => max as u16,
+                _ => self.below(max + 1) as u16,
+            })
+            .collect()
+    }
+}
+
+fn add_grain<P: Pixel>(
+    g: &FilmGrain,
+    frame: GrainFrame,
+    bit_depth: BitDepth,
+    data: &mut [Vec<P>; 3],
+    chroma: (usize, usize),
+) -> Option<()> {
+    let (w, h) = (frame.w, frame.h);
+    let [y, u, v] = data;
+    let mut planes = vec![PlaneMut::new(y, w, w, h)?];
+    if !frame.mono_chrome {
+        planes.push(PlaneMut::new(u, chroma.0, chroma.0, chroma.1)?);
+        planes.push(PlaneMut::new(v, chroma.0, chroma.0, chroma.1)?);
+    }
+    film_grain(g, &mut planes, frame, bit_depth)
+}
+
+#[test]
+fn random_parameters_and_sizes_keep_every_sample_in_range() {
+    let mut draw = Draw(0x9e37_79b9_7f4a_7c15);
+    let mut applied = 0;
+    for _ in 0..1500 {
+        let g = draw.grain();
+        let bits = draw.pick(&[8u8, 10, 12]);
+        let bit_depth = BitDepth::from_bits(bits).unwrap();
+        let (mono_chrome, sub_x, sub_y) = draw.pick(&[
+            (true, true, true),
+            (false, true, true),
+            (false, true, false),
+            (false, false, false),
+        ]);
+        let (w, h) = (draw.size(), draw.size());
+        let frame = GrainFrame {
+            w,
+            h,
+            sub_x,
+            sub_y,
+            mono_chrome,
+            mc_identity: draw.below(2) == 0,
+        };
+        let chroma = (
+            (w + sub_x as usize) >> sub_x as usize,
+            (h + sub_y as usize) >> sub_y as usize,
+        );
+        let max = (1u64 << bits) - 1;
+        let mut data = [
+            draw.samples(w * h, max),
+            draw.samples(chroma.0 * chroma.1, max),
+            draw.samples(chroma.0 * chroma.1, max),
+        ];
+        let result = if bits == 8 {
+            let mut bytes =
+                data.map(|plane| plane.into_iter().map(|s| s as u8).collect::<Vec<_>>());
+            add_grain(&g, frame, bit_depth, &mut bytes, chroma)
+        } else {
+            let result = add_grain(&g, frame, bit_depth, &mut data, chroma);
+            assert!(
+                data.iter().flatten().all(|&s| u64::from(s) <= max),
+                "{g:?} {frame:?}"
+            );
+            result
+        };
+        applied += usize::from(result.is_some());
+    }
+    assert!(applied > 500, "{applied}");
+}
