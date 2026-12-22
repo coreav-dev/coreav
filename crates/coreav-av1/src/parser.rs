@@ -98,7 +98,9 @@ struct Pending {
     next_tile: u32,
     header_bits: usize,
     header_copy: [u8; HEADER_COPY_BYTES],
-    frame: Frame,
+    /// `None` for a frame that is not decoded: a frame other than a key
+    /// frame, with [`Parser::with_keyframes_only`].
+    frame: Option<Frame>,
 }
 
 /// What the tiles of a frame being decoded write and read.
@@ -204,6 +206,7 @@ pub struct Parser {
     prev_frame_id: Option<u32>,
     trace: Option<Vec<Element>>,
     picture: Option<Picture>,
+    keyframes_only: bool,
 }
 
 impl Parser {
@@ -220,7 +223,23 @@ impl Parser {
             prev_frame_id: None,
             trace: None,
             picture: None,
+            keyframes_only: false,
         }
+    }
+
+    /// Decodes key frames only. Every frame header is still read, so the
+    /// reference state stays that of the stream, but the tiles of other
+    /// frames are not decoded: the slots they refresh hold no samples, and
+    /// such a frame, or a `show_existing_frame` of such a slot, is shown
+    /// with no [`Parser::picture`].
+    pub fn with_keyframes_only(mut self) -> Parser {
+        self.keyframes_only = true;
+        self
+    }
+
+    /// Sets [`Limits::max_memory_bytes`] for the frames that follow.
+    pub fn set_max_memory_bytes(&mut self, bytes: u64) {
+        self.limits.max_memory_bytes = bytes;
     }
 
     /// Records every syntax element of each following OBU, until turned
@@ -345,14 +364,16 @@ impl Parser {
                 } else {
                     r.byte_alignment()?;
                 }
-                let tiles = if frame.show_existing_frame {
-                    None
-                } else {
+                let decoded = !frame.show_existing_frame
+                    && !(self.keyframes_only && frame.frame_type != FrameType::Key);
+                let tiles = if decoded {
                     self.limits.check_memory(
                         self.retained_bytes()
                             .saturating_add(frame_bytes(&sequence, &frame)),
                     )?;
                     Some(Frame::new(&frame, &sequence, &refs, &self.stored)?)
+                } else {
+                    None
                 };
                 self.refs = refs;
                 self.last_header = Some(frame);
@@ -361,21 +382,20 @@ impl Parser {
                 {
                     self.prev_frame_id = Some(frame.current_frame_id);
                 }
-                match tiles {
-                    None => self.show_existing(&frame, &sequence)?,
-                    Some(tiles) => {
-                        self.pending = Some(Pending {
-                            header: frame,
-                            next_tile: 0,
-                            header_bits,
-                            header_copy,
-                            frame: tiles,
-                        });
-                        if header.obu_type == ObuType::Frame {
-                            self.tile_group(&mut r, obu, &sequence, true)?
-                        } else {
-                            Obu::FrameHeader { shown: None }
-                        }
+                if frame.show_existing_frame {
+                    self.show_existing(&frame, &sequence)?
+                } else {
+                    self.pending = Some(Pending {
+                        header: frame,
+                        next_tile: 0,
+                        header_bits,
+                        header_copy,
+                        frame: tiles,
+                    });
+                    if header.obu_type == ObuType::Frame {
+                        self.tile_group(&mut r, obu, &sequence, true)?
+                    } else {
+                        Obu::FrameHeader { shown: None }
                     }
                 }
             }
@@ -496,7 +516,9 @@ impl Parser {
                 .ok_or(Error::Truncated("a tile"))?;
             let tile = obu.get(start..end).ok_or(Error::Truncated("a tile"))?;
             r.seek(end * 8);
-            let frame = &mut pending.frame;
+            let Some(frame) = pending.frame.as_mut() else {
+                continue;
+            };
             let sd = SymbolDecoder::init_symbol(tile, pending.header.disable_cdf_update);
             let tile_frame = TileFrame {
                 blocks: &mut frame.blocks,
@@ -528,8 +550,11 @@ impl Parser {
     /// The end of a frame whose last tile was decoded: [`finish`], the
     /// picture of a shown frame, and [`Parser::wrapup`].
     fn complete(&mut self, pending: Pending, sequence: &SequenceHeader) -> Result<Option<Shown>> {
-        let stored_frame = finish(pending.frame, &pending.header, sequence)?;
         let header = pending.header;
+        let Some(frame) = pending.frame else {
+            return Ok(self.wrapup(&header, sequence, None));
+        };
+        let stored_frame = finish(frame, &header, sequence)?;
         if header.show_frame {
             self.picture = Some(picture(
                 &stored_frame.samples,
@@ -559,7 +584,10 @@ impl Parser {
             .ok_or(Error::Invalid("no frame header to encode tiles for"))?;
         let t = pending.header.tile_info;
         for tile_num in 0..t.num_tiles() {
-            let frame = &mut pending.frame;
+            let frame = pending
+                .frame
+                .as_mut()
+                .ok_or(Error::Invalid("a frame whose tiles are not decoded"))?;
             let tile_frame = TileFrame {
                 blocks: &mut frame.blocks,
                 samples: &mut frame.samples,
@@ -576,7 +604,7 @@ impl Parser {
     }
 
     /// The bytes the reference slots hold, each frame once.
-    pub(crate) fn retained_bytes(&self) -> u64 {
+    pub fn retained_bytes(&self) -> u64 {
         let mut counted: Vec<*const Stored> = Vec::new();
         let mut bytes = 0u64;
         for stored in self.stored.iter().flatten() {

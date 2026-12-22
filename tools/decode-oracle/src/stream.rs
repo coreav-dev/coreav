@@ -225,6 +225,8 @@ fn backends() -> Vec<Box<dyn Backend>> {
     let mut out: Vec<Box<dyn Backend>> = Vec::new();
     #[cfg(feature = "native-h264")]
     out.push(Box::new(coreav_backend_h264::NativeH264::new()));
+    #[cfg(feature = "native-av1")]
+    out.push(Box::new(coreav_backend_av1::NativeAv1::new()));
     #[cfg(any(feature = "dav1d", feature = "libvpx"))]
     if coreav_worker::enforces_memory_limit()
         && let Ok(program) = std::env::current_exe()

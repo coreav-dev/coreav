@@ -12,15 +12,17 @@ name: av1-conformance
 # that crates/coreav-av1/src/cdf.rs and tables.rs and
 # crates/coreav-kernels-av1/src/tables.rs are what
 # crates/coreav-av1/tools/gen_cdfs.py and gen_tables.py read from the
-# specification.
+# specification. The same vectors and streams then go through the native
+# backend of the decode boundary (crates/coreav-backend-av1), whose frames
+# must be the published lists' and the oracle's.
 
 on:
   push:
     branches: [main]
-    paths: ["crates/coreav-av1/**", "crates/coreav-kernels-av1/**", "scripts/av1_headers.py", "scripts/oracle_audio.py", "scripts/oracle-audio-args.txt", "scripts/tests/test_av1_headers.py", "scripts/oracle-ffmpeg.env", "scripts/install-ci-oracle-ffmpeg.sh", ".github/actions/oracle-cache/action.yml", "scripts/oracle_pin.py", "scripts/oracle_from_r2.py", "Cargo.toml", "Cargo.lock", ".github/workflows/av1-conformance.yml"]
+    paths: ["crates/coreav-av1/**", "crates/coreav-kernels-av1/**", "crates/coreav-backend-av1/**", "crates/coreav-decode/**", "crates/coreav-frame/**", "scripts/av1_headers.py", "scripts/oracle_audio.py", "scripts/oracle-audio-args.txt", "scripts/tests/test_av1_headers.py", "scripts/oracle-ffmpeg.env", "scripts/install-ci-oracle-ffmpeg.sh", ".github/actions/oracle-cache/action.yml", "scripts/oracle_pin.py", "scripts/oracle_from_r2.py", "Cargo.toml", "Cargo.lock", ".github/workflows/av1-conformance.yml"]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-    paths: ["crates/coreav-av1/**", "crates/coreav-kernels-av1/**", "scripts/av1_headers.py", "scripts/oracle_audio.py", "scripts/oracle-audio-args.txt", "scripts/tests/test_av1_headers.py", "scripts/oracle-ffmpeg.env", "scripts/install-ci-oracle-ffmpeg.sh", ".github/actions/oracle-cache/action.yml", "scripts/oracle_pin.py", "scripts/oracle_from_r2.py", "Cargo.toml", "Cargo.lock", ".github/workflows/av1-conformance.yml"]
+    paths: ["crates/coreav-av1/**", "crates/coreav-kernels-av1/**", "crates/coreav-backend-av1/**", "crates/coreav-decode/**", "crates/coreav-frame/**", "scripts/av1_headers.py", "scripts/oracle_audio.py", "scripts/oracle-audio-args.txt", "scripts/tests/test_av1_headers.py", "scripts/oracle-ffmpeg.env", "scripts/install-ci-oracle-ffmpeg.sh", ".github/actions/oracle-cache/action.yml", "scripts/oracle_pin.py", "scripts/oracle_from_r2.py", "Cargo.toml", "Cargo.lock", ".github/workflows/av1-conformance.yml"]
   workflow_dispatch:
 
 permissions:
@@ -56,6 +58,10 @@ jobs:
         env:
           COREAV_AV1_VECTORS: ${{ runner.temp }}/av1-vectors
         run: cargo test --locked --release -p coreav-av1 --test vectors -- --include-ignored --nocapture
+      - name: Read every vector through the decode boundary and compare its frames with its MD5 list
+        env:
+          COREAV_AV1_VECTORS: ${{ runner.temp }}/av1-vectors
+        run: cargo test --locked --release -p coreav-backend-av1 --test vectors -- --include-ignored --nocapture
 
   av1-oracle:
     runs-on: ubuntu-24.04
@@ -139,6 +145,11 @@ jobs:
           python3 -I scripts/av1_headers.py compare --native "$PWD/target/release/examples/headers" \
             --oracle-out "$RUNNER_TEMP/av1-oracle" --out "$RUNNER_TEMP/av1-result/generated.json" \
             --require-pictures "$RUNNER_TEMP"/av1-generated/*.ivf
+      - name: Compare every frame through the decode boundary with the oracle's
+        env:
+          COREAV_AV1_ORACLE: ${{ runner.temp }}/av1-oracle
+          COREAV_AV1_STREAMS: ${{ runner.temp }}/av1-vectors:${{ runner.temp }}/av1-generated
+        run: cargo test --locked --release -p coreav-backend-av1 --test oracle -- --include-ignored --nocapture
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
