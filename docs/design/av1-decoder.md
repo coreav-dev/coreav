@@ -141,7 +141,7 @@ The first pull request adds the symbol decoder and the CDFs. The second decodes 
 
 ### Gate G2 (milestone 2)
 
-The published test vectors (`tests/vectors.rs`) and the generated streams (`scripts/av1_headers.py compare`) are read through the decoder, which decodes the tiles of every intra frame and runs each tile's exit process; a tile that fails fails its stream. Each run prints the number of tiles and intra frames decoded, and fails when an intra frame's tiles are not decoded or no tile was decoded.
+The published test vectors (`tests/vectors.rs`) and the generated streams (`scripts/av1_headers.py compare`) are read through the decoder, which decodes the tiles of every intra frame and runs each tile's exit process; a tile that fails fails its stream. Each run prints the number of tiles and intra frames decoded, and fails when no tile was decoded, when the tiles of an intra frame are not decoded, or when an inter frame's tiles are reported decoded; whether a frame is intra comes from its `frame_type`, in the oracle's trace for the generated streams and in the parsed frame header for the published vectors.
 
 ### Gate G1 (milestone 1)
 

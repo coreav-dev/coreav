@@ -112,6 +112,10 @@ UNINDEXED = {'subexp_final_bits', 'subexp_more_bits', 'subexp_bits'}
 # Elements the oracle's trace prints as the last bits of the element before.
 FOLDED = {'lr_unit_extra_shift': 'lr_unit_shift'}
 
+# The values of `frame_type` whose frames are intra frames (6.8.2).
+KEY_FRAME = 0
+INTRA_ONLY_FRAME = 2
+
 TRACE_LINE = re.compile(r'^\[trace_headers @ 0x[0-9a-f]+\] (.*)$')
 ELEMENT = re.compile(r'^(\d+)\s+(\S+)\s+([01]+)\s+=\s+(-?\d+)$')
 FRAME = re.compile(r'^Frame \d+:\s+size (\d+)x(\d+)\s+upscaled (\d+)\s+render (\d+)x(\d+)\s+'
@@ -194,9 +198,15 @@ def record_oracle(args):
 
 def oracle_trace(text):
     """The elements and frame summaries of every packet, after the
-    extradata the demuxer traces first."""
-    elements, frames = [], []
+    extradata the demuxer traces first, and whether each summarised frame
+    is an intra frame (`FrameIsIntra`): a `frame_type` of KEY_FRAME or
+    INTRA_ONLY_FRAME, or a reduced still picture header, which has no
+    `frame_type` and only key frames. A frame header copy, with no
+    `frame_type` of its own, is the frame before it."""
+    elements, frames, intra = [], [], []
     started = False
+    frame_type = None
+    reduced = False
     for raw in text.splitlines():
         match = TRACE_LINE.match(raw)
         if not match:
@@ -210,14 +220,26 @@ def oracle_trace(text):
         element = ELEMENT.match(line)
         if element:
             position, name, bits, value = element.groups()
-            elements.append((int(position), name.rsplit('.', 1)[-1], bits, int(value)))
+            name = name.rsplit('.', 1)[-1]
+            elements.append((int(position), name, bits, int(value)))
+            if name == 'frame_type':
+                frame_type = int(value)
+            elif name == 'reduced_still_picture_header':
+                reduced = int(value) == 1
             continue
         frame = FRAME.match(line)
         if frame:
             # The oracle prints subsampling as the divisor and tiles as rows by columns.
             w, h, up, rw, rh, sx, sy, depth, rows, cols = (int(v) for v in frame.groups())
             frames.append((w, h, up, rw, rh, sx.bit_length() - 1, sy.bit_length() - 1, depth, cols, rows))
-    return elements, frames
+            if frame_type is not None:
+                intra.append(frame_type in (KEY_FRAME, INTRA_ONLY_FRAME))
+            elif reduced:
+                intra.append(True)
+            else:
+                intra.append(intra[-1] if intra else None)
+            frame_type = None
+    return elements, frames, intra
 
 
 def native_output(text, delimiters=True):
@@ -323,6 +345,26 @@ def tile_dispositions(frames, tiles):
     return dispositions, problems
 
 
+def intra_dispositions(dispositions, intra):
+    """The intra frames decoded, those not decoded as (frame, disposition),
+    and the problems, judging each frame's disposition by whether the
+    oracle's trace makes it an intra frame (`intra`, from `oracle_trace`):
+    an intra frame must be decoded and an inter frame reported as one."""
+    decoded, not_decoded, problems = 0, [], []
+    for frame, data in sorted(dispositions.items()):
+        is_intra = intra[frame] if frame < len(intra) else None
+        if is_intra is None:
+            problems.append(f'frame {frame}: the oracle trace gives no frame type')
+        elif is_intra and data == 'decoded':
+            decoded += 1
+        elif is_intra:
+            not_decoded.append((frame, data))
+            problems.append(f'intra frame {frame} not decoded: {data}')
+        elif data != 'inter-frame':
+            problems.append(f'inter frame {frame} reported {data}')
+    return decoded, not_decoded, problems
+
+
 def shown_frames(shown):
     """The frame the oracle outputs for each temporal unit: the last one
     shown, which is the highest spatial layer."""
@@ -347,7 +389,7 @@ def compare_stream(native_bin, oracle_out, stream):
         problems.append(f'native reader refused the stream: {error or result.stderr.strip()[:200]}')
     dispositions, tile_problems = tile_dispositions(frames, tiles)
     problems += tile_problems
-    o_elements, o_frames = oracle_trace(trace_text)
+    o_elements, o_frames, o_intra = oracle_trace(trace_text)
     if not o_elements:
         problems.append('the oracle trace holds no elements')
     mismatch = compare_elements(elements, o_elements)
@@ -360,9 +402,8 @@ def compare_stream(native_bin, oracle_out, stream):
                      min(len(frames), len(o_frames)))
         problems.append(f'frame headers: {len(frames)} native, {len(o_frames)} oracle; first difference '
                         f'at {first}: {frames[first:first + 1]} against {o_frames[first:first + 1]}')
-    not_decoded = sorted((frame, data) for frame, data in dispositions.items()
-                         if data not in ('decoded', 'inter-frame'))
-    problems += [f'intra frame {frame} not decoded: {data}' for frame, data in not_decoded]
+    intra_decoded, not_decoded, type_problems = intra_dispositions(dispositions, o_intra)
+    problems += type_problems
     got = [(f[0], f[1], pixel_format(f[2], f[3], f[4], f[5], f[9])) for f in shown_frames(shown)]
     expected = [(f['width'], f['height'], f['pix_fmt']) for f in probe.get('frames', [])]
     if got != expected:
@@ -378,7 +419,7 @@ def compare_stream(native_bin, oracle_out, stream):
         'oracle_frame_summaries': len(o_frames),
         'shown': len(got),
         'tiles_decoded': sum(count for _, count, data in tiles if data == 'decoded'),
-        'intra_frames_decoded': sum(1 for data in dispositions.values() if data == 'decoded'),
+        'intra_frames_decoded': intra_decoded,
         'intra_frames_not_decoded': not_decoded,
         'problems': problems,
     }

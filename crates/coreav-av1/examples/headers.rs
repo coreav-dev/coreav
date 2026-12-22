@@ -10,8 +10,8 @@
 //! to the next temporal delimiter); `obu TYPE BYTES`; `element POSITION NAME WIDTH RAW VALUE`;
 //! `frame WIDTH HEIGHT UPSCALED RENDER_WIDTH RENDER_HEIGHT SUBSAMPLING_X SUBSAMPLING_Y BIT_DEPTH TILE_COLS TILE_ROWS`;
 //! `shown WIDTH HEIGHT BIT_DEPTH SUBSAMPLING_X SUBSAMPLING_Y MONO EXISTING TEMPORAL_ID SPATIAL_ID MATRIX`;
-//! `tiles FIRST LAST DATA` after each tile group, where `DATA` is `decoded`,
-//! `inter-frame` or `screen-content-tools` ([`TileData`]);
+//! `tiles FIRST LAST DATA` after each tile group, where `DATA` is `decoded`
+//! or `inter-frame` ([`TileData`]);
 //! and, if the stream is refused, `error REASON` with exit status 1.
 
 use std::io::Write;

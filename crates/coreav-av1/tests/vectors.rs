@@ -1,6 +1,7 @@
 //! The test vectors of `tests/data/vectors.json` (`docs/design/av1-decoder.md`,
 //! gates G1 and G2): every OBU of every temporal unit parses to its end,
-//! the tiles of every intra frame decode through their exit process, and
+//! the tiles of every intra frame (by its `frame_type`) decode through
+//! their exit process and no inter frame's tiles are reported decoded, and
 //! the frames the stream outputs, with their sizes, are the entries of the
 //! vector's published MD5 list. The tiles and intra frames decoded are
 //! counted.
@@ -70,14 +71,14 @@ struct Read {
     intra_frames: usize,
 }
 
-fn read(units: &[&[u8]]) -> Result<Read, coreav_av1::Error> {
+fn read(units: &[&[u8]]) -> Result<Read, String> {
     let mut parser = Parser::new(SPEC_LIMITS);
     let mut read = Read::default();
     for unit in units {
         let mut rest = *unit;
         let mut last = None;
         while !rest.is_empty() {
-            let (obu, used) = parser.read_obu(rest)?;
+            let (obu, used) = parser.read_obu(rest).map_err(|e| format!("{e:?}"))?;
             if let Obu::FrameHeader { shown: Some(f) } | Obu::TileGroup { shown: Some(f), .. } = obu
             {
                 last = Some((f.width, f.height));
@@ -90,9 +91,15 @@ fn read(units: &[&[u8]]) -> Result<Read, coreav_av1::Error> {
                 ..
             } = obu
             {
-                if tile_data == TileData::Decoded {
-                    read.tiles += (tg_end - tg_start + 1) as usize;
-                    read.intra_frames += usize::from(frame_complete);
+                let intra = parser.frame_header().unwrap().frame_type.is_intra();
+                match (intra, tile_data) {
+                    (true, TileData::Decoded) => {
+                        read.tiles += (tg_end - tg_start + 1) as usize;
+                        read.intra_frames += usize::from(frame_complete);
+                    }
+                    (false, TileData::InterFrame) => {}
+                    (true, data) => return Err(format!("an intra frame's tiles: {data:?}")),
+                    (false, data) => return Err(format!("an inter frame's tiles: {data:?}")),
                 }
             }
             rest = &rest[used..];
@@ -151,7 +158,7 @@ fn every_vector_parses_and_outputs_its_published_frames() {
                     .position(|(a, b)| a != b)
                     .unwrap_or(sizes.len().min(expected.len()))
             )),
-            Err(e) => failures.push(format!("{name}: {e:?}")),
+            Err(e) => failures.push(format!("{name}: {e}")),
         }
     }
     println!(
