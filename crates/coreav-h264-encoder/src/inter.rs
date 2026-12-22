@@ -119,7 +119,11 @@ impl Inter {
                 } else {
                     Mv::default()
                 };
-                motion::occupy(&mut grid, *part, used.then(|| part.vector(list)))?;
+                motion::occupy(
+                    &mut grid,
+                    *part,
+                    used.then(|| (part.vector(list), part.refs[list])),
+                )?;
             }
         }
         Ok(())
@@ -137,6 +141,14 @@ impl Inter {
                     *motion.vectors.get_mut(block).ok_or(Error::Internal)? = part.mv;
                     *motion.back.get_mut(block).ok_or(Error::Internal)? = part.back;
                     *motion.lists.get_mut(block).ok_or(Error::Internal)? = part.lists;
+                    for (list, refs) in motion.refs.iter_mut().enumerate() {
+                        *refs.get_mut(block).ok_or(Error::Internal)? =
+                            if part.lists >> list & 1 != 0 {
+                                part.refs[list]
+                            } else {
+                                0
+                            };
+                    }
                 }
             }
         }
@@ -191,11 +203,43 @@ impl Inter {
         u32::try_from(4 + 2 * index + vertical).map_err(|_| Error::Internal)
     }
 
-    pub(super) fn syntax(&self, w: &mut impl Sink) -> Result<()> {
+    /// ref_idx_lX of each partition that predicts from `list`, as te(v)
+    /// with `active` entries in the list (clause 9.1.2).
+    fn reference_indices(&self, w: &mut impl Sink, list: usize, active: u8) -> Result<()> {
+        if active < 2 {
+            return Ok(());
+        }
+        for part in self.partitions() {
+            if part.lists >> list & 1 == 0 {
+                continue;
+            }
+            let index = part.refs[list];
+            if active == 2 {
+                w.flag(index == 0)?;
+            } else {
+                w.ue(u32::from(index))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The first part of each macroblock partition, which holds the
+    /// partition's reference indices.
+    pub(super) fn partitions(&self) -> impl Iterator<Item = &Part> {
+        let sub = matches!(self.layout, Layout::Sub(_));
+        self.parts.iter().take(self.len).filter(move |part| {
+            !sub || (part.x % 8 == 0 && part.y % 8 == 0)
+        })
+    }
+
+    pub(super) fn syntax(&self, w: &mut impl Sink, active: [u8; 2]) -> Result<()> {
         if self.b {
             w.ue(self.b_type()?)?;
             if self.direct {
                 return Ok(());
+            }
+            for (list, &active) in active.iter().enumerate() {
+                self.reference_indices(w, list, active)?;
             }
             for list in 0..2 {
                 for (part, d) in self.parts.iter().zip(self.differences(list)).take(self.len) {
@@ -212,6 +256,7 @@ impl Inter {
                 w.ue(u32::from(shape))?;
             }
         }
+        self.reference_indices(w, 0, active[0])?;
         for &d in self.differences(0).iter().take(self.len) {
             d.write(w)?;
         }
@@ -256,8 +301,8 @@ fn mb_list(mb: &MotionMb, list: usize) -> &[Mv; 16] {
     if list == 0 { &mb.vectors } else { &mb.back }
 }
 
-/// The reference pictures of list 0 and list 1.
-pub(super) type Refs<'a> = [Option<&'a Reference>; 2];
+/// The reference pictures of list 0 and list 1, by reference index.
+pub(super) type Refs<'a> = [&'a [&'a Reference]; 2];
 
 /// Predicts `part` of the macroblock at (`mx`, `my`) into `tile` from the
 /// lists it uses, averaging the two predictions of a bi-predicted part
@@ -271,7 +316,10 @@ pub(super) fn predict(
     component: usize,
 ) -> Result<()> {
     let reference = |list: usize| -> Result<&Reference> {
-        refs.get(list).copied().flatten().ok_or(Error::Internal)
+        refs.get(list)
+            .and_then(|pictures| pictures.get(usize::from(*part.refs.get(list)?)))
+            .copied()
+            .ok_or(Error::Internal)
     };
     match part.lists {
         motion::L0 => predict_one(reference(0)?, tile, part, part.mv, (mx, my), component),
@@ -442,12 +490,15 @@ fn luma_rows<const W: usize>(
 }
 
 /// The motion search and inter candidates of one macroblock. Motion is
-/// searched in `reference`, the picture of `list`; `other` is the picture
-/// of the other list in a B slice.
+/// searched in `reference`, the picture of `list` at index `index`;
+/// `other` is the first picture of the other list in a B slice, and
+/// `lists` every picture of both lists.
 #[derive(Clone, Copy)]
 pub(super) struct Search<'a> {
     pub(super) reference: &'a Reference,
     pub(super) other: Option<&'a Reference>,
+    pub(super) lists: Refs<'a>,
+    pub(super) index: u8,
     pub(super) list: usize,
     pub(super) decision: &'a Decision<'a>,
     pub(super) border: Border<'a>,
@@ -456,6 +507,34 @@ pub(super) struct Search<'a> {
     pub(super) previous: u8,
     pub(super) colocated: Option<&'a MotionMb>,
     pub(super) hint: Option<&'a MotionMb>,
+    /// The distance in picture order of each list 0 picture.
+    pub(super) distances: [u32; 4],
+}
+
+pub(super) mod lab {
+    pub(crate) fn refs_searched() -> usize {
+        static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *V.get_or_init(|| std::env::var("EXP_SEARCH").ok().and_then(|v| v.parse().ok()).unwrap_or(16))
+    }
+    pub(crate) fn flag(name: &str) -> bool {
+        std::env::var(name).is_ok_and(|v| v == "1")
+    }
+    pub(crate) fn part_ref() -> bool {
+        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *V.get_or_init(|| flag("EXP_PARTREF"))
+    }
+    pub(crate) fn near() -> bool {
+        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *V.get_or_init(|| flag("EXP_NEAR"))
+    }
+    pub(crate) fn refine() -> bool {
+        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *V.get_or_init(|| flag("EXP_KREFINE"))
+    }
+    pub(crate) fn whole_only() -> bool {
+        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *V.get_or_init(|| flag("EXP_WHOLEONLY"))
+    }
 }
 
 type Ranked = (u64, u32, Mv);
@@ -710,11 +789,7 @@ impl Search<'_> {
 
     /// The reference pictures of list 0 and list 1.
     fn refs(&self) -> Refs<'_> {
-        if self.list == 0 {
-            [Some(self.reference), self.other]
-        } else {
-            [self.other, Some(self.reference)]
-        }
+        self.lists
     }
 
     /// The CABAC rate of the motion vector difference of `part`.
@@ -723,6 +798,21 @@ impl Search<'_> {
         self.decision
             .contexts
             .motion_rate(self.motion_increments(part), difference.x, difference.y)
+    }
+
+    /// The CABAC rate of ref_idx_l0 `index` of `part`, with the context of
+    /// its first bin read from the neighbouring macroblocks alone.
+    fn reference_rate(&self, part: Part, index: u8) -> u32 {
+        let active = self.lists.first().map_or(0, |list| list.len());
+        if active < 2 {
+            return 0;
+        }
+        cabac::reference_rate(
+            self.decision.contexts,
+            self.decision.context.cabac(),
+            part.y / 4 * 4 + part.x / 4,
+            index,
+        )
     }
 
     fn motion_cost(&self, rate: u32) -> u64 {
@@ -1197,18 +1287,19 @@ impl Search<'_> {
         if !matches!(inter.layout, Layout::Sub(_)) {
             return Ok(rate);
         }
-        let vectors = inter.motion()?.vectors;
+        let motion = inter.motion()?;
         for layout in [Layout::Whole, Layout::Horizontal, Layout::Vertical] {
             let mut merged = Inter::new(layout)?;
             if !motion::admitted(self.previous, merged.len) {
                 continue;
             }
             for part in merged.parts.iter_mut().take(merged.len) {
-                part.mv = *vectors
-                    .get(part.y / 4 * 4 + part.x / 4)
-                    .ok_or(Error::Internal)?;
+                let block = part.y / 4 * 4 + part.x / 4;
+                part.mv = *motion.vectors.get(block).ok_or(Error::Internal)?;
+                part.refs[0] = *motion.refs[0].get(block).ok_or(Error::Internal)?;
             }
-            if merged.motion()?.vectors != vectors {
+            let other = merged.motion()?;
+            if (other.vectors, other.refs) != (motion.vectors, motion.refs) {
                 continue;
             }
             merged.derive(self.border)?;
@@ -1252,22 +1343,81 @@ impl Search<'_> {
         let mut rank = 0;
         let mut satd = 0;
         let mut luma = Tile::empty();
+        let pictures = self.lists.first().copied().unwrap_or(&[]);
+        let tried = pictures.len().min(lab::refs_searched());
         for part in inter.parts.iter_mut().take(inter.len) {
-            let predictor = self.border.predictor(&grid, *part, layout)?;
             let [a, b, c] = self.border.neighbour_vectors(&grid, *part)?;
             let colocated = self
                 .colocated
                 .filter(|mb| !mb.intra)
                 .and_then(|mb| mb.vectors.get(part.y / 4 * 4 + part.x / 4).copied());
-            let mut seeds = [a, b, c, colocated, None, None, None];
+            let mut seeds = [a, b, c, colocated, None, None, None, None];
             for (seed, plan) in seeds.iter_mut().skip(4).zip(enclosing) {
                 *seed = plan.and_then(|plan| plan.covering(*part));
             }
-            let (cost, bits, mv) = self.compact(motions, *part, predictor, &seeds, pattern)?;
-            copy_part(&mut luma, motions.prediction()?, *part)?;
-            rank += cost;
+            let mut chosen: Option<(u64, u64, u32, Mv, u8)> = None;
+            let mut first = None;
+            let enclosed = enclosing.first().copied().flatten().map(|plan| {
+                plan.parts
+                    .iter()
+                    .take(plan.len)
+                    .find(|p| {
+                        (p.x..p.x + p.width).contains(&part.x)
+                            && (p.y..p.y + p.height).contains(&part.y)
+                    })
+                    .map_or(0, |p| p.refs[0])
+            });
+            for (index, &picture) in pictures.iter().enumerate().take(tried.max(1)) {
+                let index = u8::try_from(index).map_err(|_| Error::Internal)?;
+                if index > 0 {
+                    if lab::whole_only() && layout != Layout::Whole {
+                        break;
+                    }
+                    if lab::part_ref() && layout != Layout::Whole && enclosed.is_some_and(|r| r != index) {
+                        continue;
+                    }
+                    if lab::near() {
+                        let quantum = (part.width * part.height) as u64 * (1u64 << (self.decision.qp / 6));
+                        if chosen.is_some_and(|c| c.1 * NEAR_DIVISOR <= quantum) {
+                            break;
+                        }
+                    }
+                }
+                part.refs[0] = index;
+                let predictor = self.border.predictor(&grid, *part, layout)?;
+                if index > 0 {
+                    *seeds.last_mut().ok_or(Error::Internal)? = first.map(|mv: Mv| {
+                        let (to, from) = (
+                            i64::from(*self.distances.get(usize::from(index)).unwrap_or(&1)),
+                            i64::from(*self.distances.first().unwrap_or(&1)).max(1),
+                        );
+                        Mv {
+                            x: (i64::from(mv.x) * to / from) as i32,
+                            y: (i64::from(mv.y) * to / from) as i32,
+                        }
+                    });
+                }
+                let search = Search {
+                    reference: picture,
+                    index,
+                    ..*self
+                };
+                let pattern = if index > 0 && lab::refine() { Pattern::Refine } else { pattern };
+                let (cost, bits, mv) = search.compact(motions, *part, predictor, &seeds, pattern)?;
+                if index == 0 {
+                    first = Some(mv);
+                }
+                let total = cost + self.motion_cost(self.reference_rate(*part, index));
+                if chosen.is_none_or(|old| total < old.0) {
+                    chosen = Some((total, cost, bits, mv, index));
+                    copy_part(&mut luma, motions.prediction()?, *part)?;
+                }
+            }
+            let (total, cost, bits, mv, index) = chosen.ok_or(Error::Internal)?;
+            rank += total;
             satd += cost - self.motion_cost(bits);
             part.mv = mv;
+            part.refs[0] = index;
             motion::commit(&mut grid, *part)?;
         }
         let bits = self.coalesce(&mut inter)?;
@@ -1433,8 +1583,12 @@ impl Search<'_> {
                 .flatten()
                 .any(|old: &&Plan| old.inter == plan.inter);
             let coded_whole = plan.inter.layout == Layout::Whole
-                && coded
-                    .is_some_and(|mv| plan.inter.parts.first().is_some_and(|part| part.mv == mv));
+                && coded.is_some_and(|mv| {
+                    plan.inter
+                        .parts
+                        .first()
+                        .is_some_and(|part| part.mv == mv && part.refs[0] == 0)
+                });
             if !duplicate && !coded_whole {
                 *finalists.get_mut(chosen).ok_or(Error::Internal)? = Some(plan);
                 chosen += 1;
@@ -1702,7 +1856,7 @@ impl Search<'_> {
             copy_part(&mut luma, chosen, *part)?;
             for (list, grid) in grids.iter_mut().enumerate() {
                 let used = lists >> list & 1 != 0;
-                motion::occupy(grid, *part, used.then(|| part.vector(list)))?;
+                motion::occupy(grid, *part, used.then(|| (part.vector(list), part.refs[list])))?;
             }
             rank += cost;
             satd += part_satd;

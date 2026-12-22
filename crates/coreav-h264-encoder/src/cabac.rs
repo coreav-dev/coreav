@@ -14,6 +14,12 @@ const MB_TYPE_P: usize = 14;
 const MB_TYPE_P_INTRA: usize = 17;
 const SUB_MB_TYPE_P: usize = 21;
 const MVD: [usize; 2] = [40, 47];
+const REF_IDX: usize = 54;
+
+fn ref_adapt() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("EXP_REFADAPT").is_ok_and(|v| v == "1"))
+}
 const QP_DELTA: usize = 60;
 const CHROMA_MODE: usize = 64;
 const PREVIOUS_MODE: usize = 68;
@@ -450,6 +456,13 @@ impl Bins for Residual<'_> {
     fn decision(&mut self, context: usize, bin: bool) {
         if context >= CODED_BLOCK {
             self.0.adapt_state(context, bin);
+        } else if (REF_IDX..REF_IDX + 6).contains(&context) && ref_adapt() {
+            self.0.adapt_state(context, bin);
+            if let (Some(rates), Some(&state)) =
+                (self.0.rates.get_mut(context), self.0.states.get(context))
+            {
+                *rates = bin_rates(state);
+            }
         }
     }
 
@@ -817,6 +830,9 @@ pub(super) struct Mb {
     coded: u32,
     /// The absolute mvd_l0 and mvd_l1 of each 4x4 block.
     mvd: [[[u16; 2]; 16]; 2],
+    /// Bit 4 * list + k: the 8x8 block k predicts from `list` with a
+    /// reference index above 0.
+    refs: u8,
 }
 
 impl Mb {
@@ -864,6 +880,8 @@ pub(super) struct Neighbours<'a> {
     pub(super) top: Option<&'a Mb>,
     /// The macroblock is in a B slice.
     pub(super) b: bool,
+    /// The number of active entries in each reference picture list.
+    pub(super) active: [u8; 2],
 }
 
 /// The macroblock syntax of clause 7.3.5 as bins (clause 9.3.2), with the
@@ -905,6 +923,7 @@ pub(super) trait Syntax: Bins {
             chroma_mode: if prediction.is_none() { chroma.mode } else { 0 },
             coded: 0,
             mvd: [[[0; 2]; 16]; 2],
+            refs: 0,
         };
         match prediction {
             Some(inter) => self.inter(inter, n, &mut mb)?,
@@ -1073,10 +1092,13 @@ pub(super) trait Syntax: Bins {
                 *bin = code >> (len - 1 - index) & 1 == 1;
             }
             self.b_type(bins.get(..len).ok_or(Error::Internal)?, n);
+            if inter.direct {
+                return Ok(());
+            }
             for list in 0..2 {
-                if inter.direct {
-                    break;
-                }
+                self.reference_indices(inter, list, n, mb)?;
+            }
+            for list in 0..2 {
                 self.differences(inter, list, n, mb)?;
             }
             return Ok(());
@@ -1113,7 +1135,41 @@ pub(super) trait Syntax: Bins {
                 }
             }
         }
+        self.reference_indices(inter, 0, n, mb)?;
         self.differences(inter, 0, n, mb)
+    }
+
+    /// ref_idx_lX of the partitions of `inter` that predict from `list`,
+    /// when the list has more than one active entry.
+    fn reference_indices(
+        &mut self,
+        inter: &inter::Inter,
+        list: usize,
+        n: Neighbours<'_>,
+        mb: &mut Mb,
+    ) -> Result<()> {
+        if n.active.get(list).is_none_or(|&active| active < 2) {
+            return Ok(());
+        }
+        for part in inter.partitions() {
+            if part.lists >> list & 1 == 0 {
+                continue;
+            }
+            let p = part.y / 4 * 4 + part.x / 4;
+            let index = *part.refs.get(list).ok_or(Error::Internal)?;
+            reference_bins(self, reference_increment(n, mb, p, list), index);
+            if index > 0 {
+                for b8 in 0..4 {
+                    let (x, y) = (b8 % 2 * 8, b8 / 2 * 8);
+                    if (part.x..part.x + part.width).contains(&x)
+                        && (part.y..part.y + part.height).contains(&y)
+                    {
+                        mb.refs |= 1 << (4 * list + b8);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// mvd_lX of the partitions of `inter` that predict from `list`.
@@ -1308,6 +1364,48 @@ fn mvd_neighbours(n: Neighbours<'_>, mb: &Mb, p: usize, component: usize, list: 
         read(n.top, p + 12)
     };
     left + top
+}
+
+/// The bins of ref_idx `index` (unary, clause 9.3.2.1) with ctxIdxInc `inc`
+/// for the first bin (clause 9.3.3.1.1.6).
+fn reference_bins(bins: &mut impl Bins, inc: usize, index: u8) {
+    for bin in 0..=index {
+        let context = match bin {
+            0 => REF_IDX + inc,
+            1 => REF_IDX + 4,
+            _ => REF_IDX + 5,
+        };
+        bins.decision(context, bin < index);
+    }
+}
+
+/// ctxIdxInc of the first bin of ref_idx_lX of the partition whose top-left
+/// block is `p`: whether the 8x8 blocks left of and above it predict from
+/// `list` with a reference index above 0.
+fn reference_increment(n: Neighbours<'_>, mb: &Mb, p: usize, list: usize) -> usize {
+    let above_zero = |m: Option<&Mb>, block: usize| {
+        let b8 = block / 8 * 2 + block % 4 / 2;
+        m.is_some_and(|m| m.refs >> (4 * list + b8) & 1 != 0)
+    };
+    let left = if p % 4 != 0 {
+        above_zero(Some(mb), p - 1)
+    } else {
+        above_zero(n.left, p + 3)
+    };
+    let top = if p >= 4 {
+        above_zero(Some(mb), p - 4)
+    } else {
+        above_zero(n.top, p + 12)
+    };
+    usize::from(left) + 2 * usize::from(top)
+}
+
+/// The rate of ref_idx_l0 `index` of the partition whose top-left block is
+/// `p`, with the neighbouring macroblocks alone giving its first context.
+pub(super) fn reference_rate(contexts: &Contexts, n: Neighbours<'_>, p: usize, index: u8) -> u32 {
+    let mut estimate = contexts.estimate();
+    reference_bins(&mut estimate, reference_increment(n, &Mb::default(), p, 0), index);
+    estimate.rate
 }
 
 /// The ctxIdxInc of the first bins of the motion vector difference of a

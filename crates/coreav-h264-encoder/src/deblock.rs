@@ -52,14 +52,20 @@ fn far(p: &Mv, q: &Mv) -> u16 {
 
 /// Whether blocks `i` of `q` and `j` of `p` predict from different
 /// reference pictures, or from the same ones with vectors four quarter
-/// samples or more apart. Each list holds one picture and the two lists
-/// hold different pictures, so the pictures are the lists.
+/// samples or more apart. The lists of a B slice hold one picture each and
+/// different pictures, and a list holds no picture twice, so the pictures
+/// are the lists and reference indices.
 fn moved(q: &MotionMb, i: usize, p: &MotionMb, j: usize) -> u16 {
     let (Some(&lists), Some(&others)) = (q.lists.get(i), p.lists.get(j)) else {
         return 1;
     };
     if lists != others {
         return 1;
+    }
+    for (list, (mine, theirs)) in q.refs.iter().zip(&p.refs).enumerate() {
+        if lists >> list & 1 != 0 && mine.get(i) != theirs.get(j) {
+            return 1;
+        }
     }
     let pair = |a: &[Mv; 16], b: &[Mv; 16]| match (a.get(i), b.get(j)) {
         (Some(a), Some(b)) => far(b, a),

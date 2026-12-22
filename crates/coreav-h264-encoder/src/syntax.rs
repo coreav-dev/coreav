@@ -135,6 +135,8 @@ pub(crate) struct Slice {
     /// marked unused for reference after decoding (clauses 8.2.4.3.1 and
     /// 8.2.5.4.1).
     pub(crate) release: bool,
+    /// The number of active entries in each reference picture list.
+    pub(crate) active: [u8; 2],
     pub(crate) id: u32,
     pub(crate) frame_num: u8,
     /// The picture's position in output order since its IDR picture.
@@ -187,7 +189,15 @@ pub(crate) fn slice(w: &mut Bits, e: &Encoder, slice: Slice, cabac: bool) -> Res
         w.flag(true)?;
     }
     if !slice.idr {
-        w.flag(false)?;
+        let [first, second] = slice.active;
+        let overridden = first > 1 || (slice.b && second > 1);
+        w.flag(overridden)?;
+        if overridden {
+            w.ue(u32::from(first.max(1) - 1))?;
+            if slice.b {
+                w.ue(u32::from(second.max(1) - 1))?;
+            }
+        }
         w.flag(slice.release)?;
         if slice.release {
             w.ue(0)?;

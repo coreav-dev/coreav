@@ -114,6 +114,7 @@ impl<'a> Neighbours<'a> {
             top: self.top.map(|c| &c.state),
             p_slice: !slice.idr,
             b_slice: slice.b,
+            active: slice.active,
         }
     }
 }
@@ -138,6 +139,8 @@ pub(super) struct Sources<'a> {
     /// Search seeds of a B picture: in each macroblock, the vector of each
     /// list from its quarter-resolution search.
     pub(super) hints: &'a [MotionMb],
+    /// The distance in picture order of each list 0 picture.
+    pub(super) distances: [u32; 4],
 }
 
 /// Decides the macroblocks of independent pictures, each from its source
@@ -235,8 +238,11 @@ pub(super) fn decide(
             } else {
                 let [forward, backward] = sources.refs;
                 let search = inter::Search {
-                    reference: forward.ok_or(Error::Internal)?,
-                    other: backward,
+                    reference: forward.first().copied().ok_or(Error::Internal)?,
+                    other: backward.first().copied(),
+                    lists: sources.refs,
+                    index: 0,
+                    distances: sources.distances,
                     list: 0,
                     decision: &decision,
                     border,

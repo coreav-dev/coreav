@@ -1040,7 +1040,7 @@ impl Decision<'_> {
         );
         let intra16 = candidate.inter.is_none() && candidate.luma.mode.is_some();
         let residuals = Residuals::new(&candidate.luma, &candidate.chroma, intra16)?;
-        let header = layer_bound(candidate.inter.as_ref())?;
+        let header = layer_bound(candidate.inter.as_ref(), self.context.active)?;
         let blocks = residuals.active.count_ones() as usize * BLOCK_BOUND;
         let mut levels = residuals.bound - blocks;
         if header + residuals.bound > cabac::MAX_MACROBLOCK_BITS {
