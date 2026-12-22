@@ -46,12 +46,9 @@ fn inter_intra_mode(value: usize) -> InterIntraMode {
 
 /// The errors of predictions that the decoder's own bounds give: none of
 /// them follows from a stream.
-pub(crate) const MASK_ERROR: Error =
-    Error::Invalid("a compound or inter-intra mask is outside its block");
-pub(crate) const READ_ERROR: Error =
-    Error::Invalid("an inter prediction reads samples outside its reference");
-pub(crate) const WRITE_ERROR: Error =
-    Error::Invalid("an inter prediction writes samples outside the frame");
+const MASK_ERROR: Error = Error::Invalid("a compound or inter-intra mask is outside its block");
+const READ_ERROR: Error = Error::Invalid("an inter prediction reads samples outside its reference");
+const WRITE_ERROR: Error = Error::Invalid("an inter prediction writes samples outside the frame");
 
 impl<S: Symbols> Tile<'_, S> {
     /// `compute_prediction( )` (5.11.33): the inter prediction of each plane

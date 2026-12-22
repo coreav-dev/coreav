@@ -532,8 +532,9 @@ impl Writer {
         }
     }
 
-    /// A random `decode_subexp( numSyms )`.
-    fn subexp(&mut self, f: &mut Vec<(u32, u32)>, num_syms: u32) {
+    /// A random `decode_subexp( numSyms )`, or with `extreme` one of the
+    /// two ends of its last range.
+    fn subexp(&mut self, f: &mut Vec<(u32, u32)>, num_syms: u32, extreme: bool) {
         let (mut i, mut mk, k) = (0u32, 0u32, 3u32);
         loop {
             let b2 = if i > 0 { k + i - 1 } else { k };
@@ -542,14 +543,23 @@ impl Writer {
                 let n = num_syms - mk;
                 let w = 32 - n.leading_zeros();
                 let m = (1u32 << w) - n;
-                let v = self.rng.below(1 << (w - 1)) as u32;
+                let v = match (extreme, self.rng.chance(2)) {
+                    (false, _) => self.rng.below(1 << (w - 1)) as u32,
+                    (true, low) => {
+                        if low {
+                            0
+                        } else {
+                            (1 << (w - 1)) - 1
+                        }
+                    }
+                };
                 f.push((v, w - 1));
                 if v >= m {
-                    f.push((self.rng.below(2) as u32, 1));
+                    f.push((u32::from(extreme) | self.rng.below(2) as u32, 1));
                 }
                 return;
             }
-            let more = self.rng.chance(3);
+            let more = extreme || self.rng.chance(3);
             f.push((u32::from(more), 1));
             if more {
                 i += 1;
@@ -561,7 +571,8 @@ impl Writer {
         }
     }
 
-    /// Random `global_motion_params( )`, translation a quarter of the time.
+    /// Random `global_motion_params( )`, translation a quarter of the time,
+    /// a quarter of the parameters at an end of their range.
     fn gm_params(&mut self, f: &mut Vec<(u32, u32)>) {
         let hp = self.hp_now;
         for _ in 0..7 {
@@ -591,16 +602,19 @@ impl Writer {
                 } else {
                     12
                 };
-                self.subexp(f, 2 * (1 << abs_bits) + 1);
+                let extreme = self.rng.chance(4);
+                self.subexp(f, 2 * (1 << abs_bits) + 1, extreme);
             }
         }
     }
 
     /// Encodes the tiles of the frame whose header the parser read last,
     /// each again from other symbols while a motion vector it chooses is
-    /// not valid (6.10.25). `None` when a tile cannot be encoded or a
-    /// transform breaks a range requirement of section 7.13.2. Panics when
-    /// the frame fails after all its tiles were encoded.
+    /// not valid (6.10.25). `None` when a tile chooses a `segment_id` above
+    /// `LastActiveSegId` or a coefficient's Golomb code longer than 20 bits,
+    /// or a transform breaks a range requirement of section 7.13.2. Panics
+    /// on any other error of a tile, and when the frame fails after all its
+    /// tiles were encoded.
     fn encode_tiles(&mut self) -> Option<Vec<Vec<u8>>> {
         let mut tiles = Vec::new();
         let mut tile_failed = false;
@@ -645,8 +659,11 @@ impl Writer {
                         *samples = kept_samples.clone();
                     }
                     Err(e) => {
-                        use crate::prediction::{MASK_ERROR, READ_ERROR, WRITE_ERROR};
-                        assert!(![MASK_ERROR, READ_ERROR, WRITE_ERROR].contains(&e), "{e:?}");
+                        assert!(
+                            matches!(e, Error::Invalid(why) if why == "segment_id is above LastActiveSegId"
+                                || why.starts_with("a coefficient's golomb_length_bit is 0")),
+                            "a tile of a random stream failed: {e:?}"
+                        );
                         tile_failed = true;
                         return Err(e);
                     }
@@ -1277,5 +1294,57 @@ fn the_memory_budget_counts_the_frames_the_reference_slots_keep() {
         let whole = budget_for(&stream, all);
         assert!(whole >= largest_charge(&stream), "{whole}");
         assert_eq!(frames_within(&stream, whole - 1, all).1, memory);
+    }
+}
+
+/// Flips a bit, cuts, overwrites, repeats or drops a temporal unit of
+/// `units`.
+fn damage(rng: &mut Rng, units: &mut Vec<Vec<u8>>) {
+    if units.is_empty() {
+        return;
+    }
+    let i = rng.below(units.len() as u64) as usize;
+    let len = units[i].len();
+    let at = rng.below(len as u64 + 1) as usize;
+    match rng.below(5) {
+        0 if at < len => units[i][at] ^= 1 << rng.below(8),
+        1 => units[i].truncate(at),
+        2 => {
+            let n = (rng.below(16) as usize).min(len - at);
+            for b in &mut units[i][at..at + n] {
+                *b = rng.next() as u8;
+            }
+        }
+        3 => {
+            let unit = units[rng.below(units.len() as u64) as usize].clone();
+            units.insert(i, unit);
+        }
+        _ => {
+            units.remove(i);
+        }
+    }
+}
+
+#[test]
+fn damaged_inter_streams_never_panic() {
+    let mut rng = Rng(0xda3a_9ed0_0000_0001);
+    for stream in streams(7, 24) {
+        for _ in 0..6 {
+            let mut units = stream.units.clone();
+            for _ in 0..1 + rng.below(4) {
+                damage(&mut rng, &mut units);
+            }
+            let mut parser = Parser::new(Limits::default());
+            for unit in &units {
+                let mut rest = unit.as_slice();
+                while let Ok((_, used)) = parser.read_obu(rest) {
+                    let _ = parser.picture();
+                    match rest.get(used..) {
+                        Some(next) if used > 0 && !next.is_empty() => rest = next,
+                        _ => break,
+                    }
+                }
+            }
+        }
     }
 }
