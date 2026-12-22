@@ -2,7 +2,7 @@
 //! the tests.
 
 use coreav_backend_av1::{NativeAv1, NativeOptions};
-use coreav_decode::{Codec, Limits, Packet, Policy, StreamConfig};
+use coreav_decode::{Limits, Packet, Policy, StreamConfig};
 use coreav_frame::Frame;
 use md5::{Digest, Md5};
 
@@ -36,20 +36,19 @@ pub(crate) fn md5_hex(frame: &Frame) -> String {
 
 /// The frames returned for `units`, each with the index of the unit
 /// whose packet it came from.
-pub(crate) fn decode(units: &[&[u8]], keyframes_only: bool) -> Result<Vec<(i64, Frame)>, String> {
+pub(crate) fn decode(
+    units: &[&[u8]],
+    keyframes_only: bool,
+    stream: &StreamConfig,
+) -> Result<Vec<(i64, Frame)>, String> {
     let backend = NativeAv1::with_options(NativeOptions { keyframes_only });
     let limits = Limits {
         max_decoded_bytes: u64::MAX,
         ..Limits::default()
     };
-    let mut decoder = coreav_decode::open(
-        &StreamConfig::new(Codec::Av1),
-        &Policy::default(),
-        &limits,
-        &[&backend],
-    )
-    .map_err(|e| e.to_string())?
-    .decoder;
+    let mut decoder = coreav_decode::open(stream, &Policy::default(), &limits, &[&backend])
+        .map_err(|e| e.to_string())?
+        .decoder;
     let mut frames = Vec::new();
     for (pts, unit) in units.iter().enumerate() {
         decoder

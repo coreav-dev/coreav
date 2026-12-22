@@ -19,6 +19,7 @@
 use std::path::PathBuf;
 
 use coreav_av1::{Limits, Obu, Parser};
+use coreav_decode::{Codec, StreamConfig};
 use coreav_frame::{Chroma, Frame, PixelFormat};
 use md5::{Digest, Md5};
 
@@ -106,7 +107,7 @@ fn every_vector_through_the_boundary_outputs_its_published_frames() {
         let data = std::fs::read(dir.join(name)).unwrap();
         let list = entries(&std::fs::read_to_string(dir.join(format!("{name}.md5"))).unwrap());
         let units = units(name, &data);
-        let all = match decode(&units, false) {
+        let all = match decode(&units, false, &StreamConfig::new(Codec::Av1)) {
             Ok(all) => all,
             Err(e) => {
                 failures.push(format!("{name}: {e}"));
@@ -134,7 +135,7 @@ fn every_vector_through_the_boundary_outputs_its_published_frames() {
             ));
             continue;
         }
-        match decode(&units, true) {
+        match decode(&units, true, &StreamConfig::new(Codec::Av1)) {
             Ok(keys) => {
                 // In a stream with spatial layers the frame a unit gives out
                 // is of its highest layer, which predicts from the key

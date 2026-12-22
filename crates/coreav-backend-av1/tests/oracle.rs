@@ -2,7 +2,8 @@
 //! (`docs/design/av1-decoder.md`, "Bars"): each stream's temporal units go
 //! through `coreav_decode::open` and the native backend, and the frames it
 //! returns are, in number and order, those of the oracle's `framemd5` list
-//! of the stream, each with its MD5.
+//! of the stream, each with its MD5; with keyframes only, each frame it
+//! returns is its unit's frame of the full decode.
 //!
 //! `COREAV_AV1_STREAMS` lists directories of IVF and Matroska streams and
 //! `COREAV_AV1_ORACLE` the directory `scripts/av1_headers.py oracle` wrote
@@ -16,6 +17,7 @@
 
 use std::path::PathBuf;
 
+use coreav_decode::{Codec, StreamConfig};
 use sha2::{Digest, Sha256};
 
 #[allow(dead_code, unused_imports, reason = "each test uses part of it")]
@@ -47,6 +49,7 @@ fn every_stream_through_the_boundary_outputs_the_oracles_frames() {
     streams.sort();
     let mut failures = Vec::new();
     let mut frames = 0;
+    let mut key_frames = 0;
     for path in &streams {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         let data = std::fs::read(path).unwrap();
@@ -57,9 +60,24 @@ fn every_stream_through_the_boundary_outputs_the_oracles_frames() {
             .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
             .map(|l| l.rsplit(',').next().unwrap().trim())
             .collect();
-        match decode(&units(&name, &data), false) {
-            Ok(mine) => {
-                let mine: Vec<String> = mine.iter().map(|(_, f)| md5_hex(f)).collect();
+        let units = units(&name, &data);
+        let stream = StreamConfig::new(Codec::Av1);
+        match decode(&units, false, &stream) {
+            Ok(all) => {
+                let mine: Vec<String> = all.iter().map(|(_, f)| md5_hex(f)).collect();
+                match decode(&units, true, &stream) {
+                    Ok(keys) => {
+                        let differ = keys.iter().any(|(pts, f)| {
+                            all.iter().find(|(p, _)| p == pts).map(|(_, g)| md5_hex(g))
+                                != Some(md5_hex(f))
+                        });
+                        if differ {
+                            failures.push(format!("{name}: a keyframes-only frame differs"));
+                        }
+                        key_frames += keys.len();
+                    }
+                    Err(e) => failures.push(format!("{name}: keyframes only: {e}")),
+                }
                 if mine == theirs {
                     frames += mine.len();
                 } else {
@@ -79,6 +97,7 @@ fn every_stream_through_the_boundary_outputs_the_oracles_frames() {
         streams.len() - failures.len(),
         streams.len()
     );
+    println!("keyframes only: {key_frames} frames, each its unit's frame of the full decode");
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     assert!(frames > 0, "no frame was compared");
 }

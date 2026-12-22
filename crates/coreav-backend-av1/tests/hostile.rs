@@ -1,0 +1,318 @@
+//! Hostile and rearranged input through the decode boundary, on the
+//! published test vectors (`COREAV_AV1_VECTORS`, as in `tests/vectors.rs`):
+//! a stream without temporal delimiters, or whose sequence header comes
+//! only from its `av1C` record, gives the same frames; and mutated streams
+//! (flipped, truncated, dropped, repeated, swapped and inserted bytes, OBUs
+//! and packets) never panic, never run past their deadline by much, and
+//! after a failed call every call fails.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use coreav_backend_av1::{NativeAv1, NativeOptions};
+use coreav_decode::{Codec, CodecConfig, ConfigKind, Limits, Packet, Policy, StreamConfig};
+
+#[allow(dead_code, unused_imports, reason = "each test uses part of it")]
+mod support;
+use support::{decode, manifest, md5_hex, units};
+
+const TEMPORAL_DELIMITER: u8 = 2;
+const SEQUENCE_HEADER: u8 = 1;
+
+fn vectors_dir() -> PathBuf {
+    std::env::var_os("COREAV_AV1_VECTORS")
+        .expect("COREAV_AV1_VECTORS")
+        .into()
+}
+
+/// The OBUs of a temporal unit whose OBUs all have size fields; the rest
+/// of the unit when one does not parse.
+fn obus(unit: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < unit.len() {
+        let header = unit[at];
+        let mut next = at + 1 + usize::from((header >> 2) & 1);
+        let mut size = 0usize;
+        let mut shift = 0;
+        loop {
+            let Some(&byte) = unit.get(next) else {
+                out.push(&unit[at..]);
+                return out;
+            };
+            next += 1;
+            if shift < 56 {
+                size |= usize::from(byte & 0x7f) << shift;
+            }
+            shift += 7;
+            if byte & 0x80 == 0 {
+                break;
+            }
+        }
+        let end = next.saturating_add(size).min(unit.len());
+        out.push(&unit[at..end]);
+        at = end;
+    }
+    out
+}
+
+fn obu_type(obu: &[u8]) -> u8 {
+    (obu[0] >> 3) & 0xf
+}
+
+fn without(unit: &[u8], kind: u8) -> Vec<u8> {
+    obus(unit)
+        .into_iter()
+        .filter(|o| obu_type(o) != kind)
+        .flatten()
+        .copied()
+        .collect()
+}
+
+/// The published vectors read in low-overhead format with size fields.
+fn streams() -> Vec<(String, Vec<Vec<u8>>)> {
+    let dir = vectors_dir();
+    manifest()
+        .into_iter()
+        .map(|(name, _)| {
+            let data = std::fs::read(dir.join(&name)).unwrap();
+            let packets = units(&name, &data)
+                .into_iter()
+                .map(<[u8]>::to_vec)
+                .collect();
+            (name, packets)
+        })
+        .collect()
+}
+
+fn md5s(units: &[Vec<u8>], stream: &StreamConfig) -> Result<Vec<String>, String> {
+    let refs: Vec<&[u8]> = units.iter().map(Vec::as_slice).collect();
+    decode(&refs, false, stream).map(|frames| frames.iter().map(|(_, f)| md5_hex(f)).collect())
+}
+
+#[test]
+#[ignore = "needs the test vectors in COREAV_AV1_VECTORS"]
+fn rearranged_streams_give_the_same_frames() {
+    let plain = StreamConfig::new(Codec::Av1);
+    let mut failures = Vec::new();
+    let mut checked = 0;
+    for (name, packets) in streams() {
+        let Ok(want) = md5s(&packets, &plain) else {
+            failures.push(format!("{name}: does not decode"));
+            continue;
+        };
+        let no_td: Vec<Vec<u8>> = packets
+            .iter()
+            .map(|u| without(u, TEMPORAL_DELIMITER))
+            .collect();
+        if md5s(&no_td, &plain).as_ref() != Ok(&want) {
+            failures.push(format!("{name}: without temporal delimiters"));
+        }
+        let first_sequence = packets
+            .iter()
+            .flat_map(|u| obus(u))
+            .find(|o| obu_type(o) == SEQUENCE_HEADER)
+            .map(<[u8]>::to_vec);
+        let Some(sequence) = first_sequence else {
+            failures.push(format!("{name}: no sequence header"));
+            continue;
+        };
+        let record = StreamConfig {
+            config: Some(CodecConfig {
+                kind: ConfigKind::Av1c,
+                data: [&[0x81, 0x00, 0x0c, 0x00], sequence.as_slice()].concat(),
+            }),
+            ..StreamConfig::new(Codec::Av1)
+        };
+        let all_same = packets
+            .iter()
+            .flat_map(|u| obus(u))
+            .filter(|o| obu_type(o) == SEQUENCE_HEADER)
+            .all(|o| o == sequence.as_slice());
+        if all_same {
+            let no_sequence: Vec<Vec<u8>> = packets
+                .iter()
+                .map(|u| without(u, SEQUENCE_HEADER))
+                .collect();
+            if md5s(&no_sequence, &record).as_ref() != Ok(&want) {
+                failures.push(format!("{name}: sequence header from av1C only"));
+            }
+        }
+        checked += 1;
+    }
+    println!("{checked} vectors rearranged give the same frames");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert!(checked > 0);
+}
+
+/// xorshift64.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n.max(1) as u64) as usize
+    }
+}
+
+fn mutate(rng: &mut Rng, packets: &[Vec<u8>], pool: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let mut out = packets.to_vec();
+    for _ in 0..1 + rng.below(3) {
+        let i = rng.below(out.len());
+        let unit = out[i].clone();
+        let parts: Vec<Vec<u8>> = obus(&unit).into_iter().map(<[u8]>::to_vec).collect();
+        match rng.below(10) {
+            0 if !unit.is_empty() => {
+                let j = rng.below(unit.len());
+                out[i][j] ^= 1 << rng.below(8);
+            }
+            1 => out[i].truncate(rng.below(unit.len() + 1)),
+            2 if parts.len() > 1 => {
+                let k = rng.below(parts.len());
+                out[i] = parts
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, _)| *j != k)
+                    .flat_map(|(_, p)| p.clone())
+                    .collect();
+            }
+            3 if !parts.is_empty() => {
+                let k = rng.below(parts.len());
+                out[i].extend_from_slice(&parts[k]);
+            }
+            4 if out.len() > 1 => {
+                out.remove(i);
+            }
+            5 => {
+                let j = rng.below(out.len());
+                out.swap(i, j);
+            }
+            6 => out.insert(i, pool[rng.below(pool.len())].clone()),
+            7 => {
+                let j = rng.below(unit.len() + 1);
+                out[i].insert(j, rng.next() as u8);
+            }
+            8 if unit.len() > 4 => {
+                let j = rng.below(unit.len() - 4);
+                for byte in &mut out[i][j..j + 4] {
+                    *byte = rng.next() as u8;
+                }
+            }
+            _ => {
+                let j = rng.below(out.len());
+                let extra = out[j].clone();
+                out[i].extend_from_slice(&extra);
+            }
+        }
+    }
+    out
+}
+
+/// Sends every packet, receiving after each when `receive`; true when a
+/// call failed. After a failure every call must fail.
+fn hostile_run(packets: &[Vec<u8>], keyframes_only: bool, receive: bool, limits: &Limits) -> bool {
+    let backend = NativeAv1::with_options(NativeOptions { keyframes_only });
+    let Ok(opened) = coreav_decode::open(
+        &StreamConfig::new(Codec::Av1),
+        &Policy::default(),
+        limits,
+        &[&backend],
+    ) else {
+        return true;
+    };
+    let mut decoder = opened.decoder;
+    fn packet(data: &[u8], pts: i64) -> Packet<'_> {
+        Packet {
+            data,
+            pts: Some(pts),
+            dts: None,
+            keyframe: false,
+            discard: false,
+        }
+    }
+    let mut failed = false;
+    for (pts, data) in packets.iter().enumerate() {
+        failed = decoder.send_packet(&packet(data, pts as i64)).is_err();
+        while !failed && receive {
+            match decoder.receive_frame() {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(_) => failed = true,
+            }
+        }
+        if failed {
+            break;
+        }
+    }
+    if !failed {
+        failed = decoder.send_eof().is_err();
+        while !failed {
+            match decoder.receive_frame() {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(_) => failed = true,
+            }
+        }
+    }
+    if failed {
+        for data in packets.iter().take(2) {
+            assert!(decoder.send_packet(&packet(data, 0)).is_err());
+            assert!(decoder.receive_frame().is_err());
+        }
+        assert!(decoder.send_eof().is_err());
+    }
+    failed
+}
+
+#[test]
+#[ignore = "needs the test vectors in COREAV_AV1_VECTORS"]
+fn mutated_streams_fail_cleanly() {
+    let small: Vec<Vec<Vec<u8>>> = streams()
+        .into_iter()
+        .map(|(_, packets)| packets)
+        .filter(|p| p.iter().map(Vec::len).sum::<usize>() < 64 << 10)
+        .collect();
+    let pool: Vec<Vec<u8>> = small.iter().flatten().cloned().collect();
+    let timeout = Duration::from_secs(5);
+    let limits = Limits {
+        max_memory_bytes: 256 << 20,
+        max_pending_bytes: 1 << 20,
+        max_decoded_bytes: 64 << 20,
+        timeout,
+        ..Limits::default()
+    };
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let (mut failed, mut worst) = (0, Duration::ZERO);
+    let runs = 400;
+    for run in 0..runs {
+        let source = rng.below(small.len());
+        let packets = mutate(&mut rng, &small[source], &pool);
+        let keyframes_only = rng.below(2) == 1;
+        let receive = rng.below(4) != 0;
+        let start = Instant::now();
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            hostile_run(&packets, keyframes_only, receive, &limits)
+        }));
+        worst = worst.max(start.elapsed());
+        failed += usize::from(result.unwrap_or_else(|_| panic!("run {run} panicked")));
+    }
+    println!(
+        "{runs} mutated streams of {} vectors: {failed} failed cleanly, the slowest in {worst:?}",
+        small.len()
+    );
+    // The deadline is checked between OBUs: one OBU may run past it.
+    assert!(worst < 3 * timeout, "a run took {worst:?}");
+    assert!(failed > 0 && failed < runs);
+}
