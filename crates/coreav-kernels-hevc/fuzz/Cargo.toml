@@ -58,3 +58,10 @@ path = "fuzz_targets/combine.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "inverse"
+path = "fuzz_targets/inverse.rs"
+test = false
+doc = false
+bench = false
