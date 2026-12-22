@@ -442,20 +442,20 @@ The subpel stage of each motion search now scores the eight positions around its
 - The vectors rescored with SATD and the finalists are unchanged.
 - Only decisions change; the syntax and every bound are as before.
 
-Ceiling counted first. The remaining tools of x264 medium were ranked by black-box x264 runs on A to E: each tool was switched off in x264 medium with PSNR tuning, or switched on in an x264 configuration limited to the native encoder's tools (one reference, no 8x8 transform, no weighted prediction, no B_8x8, spatial direct, no macroblock tree, no trellis). Both arms used an IDR picture every 32 pictures, like the native encoder in the reference. The share of bits each tool saves at equal weighted PSNR, in percent (BD-rate of the arm without the tool against the arm with it in the first column, and the sign-flipped BD-rate of the arm with it against the arm without it in the second):
+Ceiling counted first. The remaining tools of x264 medium were ranked by black-box x264 runs on A to E: each tool was changed in x264 medium with PSNR tuning (taken out when medium uses it, added when it does not), or switched on in an x264 configuration limited to the native encoder's tools (one reference, no 8x8 transform, no weighted prediction, no B_8x8, spatial direct, no macroblock tree, no trellis). Both arms used an IDR picture every 32 pictures, like the native encoder in the reference. The share of bits each tool saves at equal weighted PSNR, in percent: the BD-rate of the arm without the tool against the arm with it where the tool is taken out, and the sign-flipped BD-rate of the arm with it against the arm without it where the tool is added:
 
-| Tool | Taken out of x264 medium | Added to the limited configuration |
+| Tool | Changed in x264 medium | Added to the limited configuration |
 |---|---:|---:|
 | Macroblock-tree QP propagation | 12.38 | 10.49 |
 | Trellis quantization | 3.44 | 4.01 |
-| RD refinement (subme 9 against 7) | 1.21 | 2.44 |
+| RD refinement (subme 9 against 7), added to medium | 1.21 | 2.44 |
 | Three reference pictures | 1.74 | 1.99 |
 | 8x8 transform and Intra 8x8 | 0.59 | 1.70 |
 | B_8x8 | 0.89 | 0.81 |
 | Weighted P prediction | 0.30 | 0.85 |
-| Uneven multi-hexagon search instead of hexagon | 0.89 | 0.68 |
+| Uneven multi-hexagon search instead of hexagon, added to medium | 0.89 | 0.68 |
 
-Measured in the native encoder, the remaining gap is mostly in its own search on real motion. With constant QP and native-like tools, x264 needs 8.7% (A), 2.6% (C), 14.9% (D) and 11.3% (E) fewer bits than the native encoder, and 3.9% more on B, while x264's own search settings move it little (diamond against hexagon +0.26%, a search range of 8 against 16 −0.03%). The native level refinement already covers most of trellis quantization: switching it off costs 2.88%, and refining every coefficient instead of the last two gains only 0.84%. A macroblock-tree prototype with per-macroblock QP from quarter-resolution and full-resolution costs reached at most −1.1% weighted, with A's V plane losing 9 to 48%.
+Measured against the native encoder, the comparison with x264's limited configuration points at the native search and decisions on real motion, though it does not establish how much of the remaining gap they explain. With constant QP and native-like tools, x264 needs 8.7% (A), 2.6% (C), 14.9% (D) and 11.3% (E) fewer bits than the native encoder, and 3.9% more on B, while x264's own search settings move it little (diamond against hexagon +0.26%, a search range of 8 against 16 −0.03%). The native level refinement already covers most of trellis quantization: switching it off costs 2.88%, and refining every coefficient instead of the last two gains only 0.84%. A macroblock-tree prototype with per-macroblock QP from quarter-resolution and full-resolution costs reached at most −1.1% weighted, with A's V plane losing 9 to 48%.
 
 Variants measured with the lab harness, weighted BD-rate against main per input, percent:
 
