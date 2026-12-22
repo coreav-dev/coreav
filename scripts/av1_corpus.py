@@ -99,7 +99,8 @@ def frames(path, args):
         theirs = [] if stream is None else thumbnail_oracle.framemd5(
             args.ffmpeg, args.ffprobe, path, ext, stream, thumbnail_oracle.PACKETS, 'native')
         status = 'timeout' if ours['error'] == 'timeout' else 'decode_failed'
-        return {'status': status, 'compared': len(theirs), 'equal': 0}
+        # CoreAV's errors carry static reasons, never bytes of the file.
+        return {'status': status, 'compared': len(theirs), 'equal': 0, 'error': str(ours['error'])[:300]}
     cutoff = ours['cutoff']
     mine = [f for f in ours['frames'] if cutoff is None or (f['pts'] is not None and f['pts'] < cutoff)]
     if not mine:
@@ -151,7 +152,8 @@ def summarize(args):
     print(json.dumps(total))
     for r in records:
         if r['status'] not in ('agree', 'other_codec'):
-            print(f"{r['sha256'][:12]}: {r['status']}, {r['equal']} of {r['compared']} frames equal")
+            print(f"{r['sha256'][:12]}: {r['status']}, {r['equal']} of {r['compared']} frames equal"
+                  + (f": {r['error']}" if r.get('error') else ''))
     print(f"{sum(r['status'] == 'other_codec' for r in records)} files whose first video stream is not AV1")
     if not total['streams'] or total['streams_agreeing'] != total['streams'] or total['frames_agreeing'] != total['frames']:
         return 1

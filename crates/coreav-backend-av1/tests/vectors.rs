@@ -2,8 +2,9 @@
 //! (`docs/design/av1-decoder.md`, "Bars"): each vector's temporal units
 //! go through `coreav_decode::open` and the native backend, and the frames
 //! it returns, in order, have the sizes and MD5s of the vector's published
-//! list. With keyframes only, each frame returned is its unit's entry, and
-//! fewer frames come out of a vector with inter frames.
+//! list. With keyframes only, each frame returned is its unit's entry,
+//! fewer frames come out of a vector with inter frames, and none of one
+//! with spatial layers.
 //!
 //! The vectors are not committed. `COREAV_AV1_VECTORS` names a directory
 //! holding each vector and its `.md5` file
@@ -17,6 +18,7 @@
 
 use std::path::PathBuf;
 
+use coreav_av1::{Limits, Obu, Parser};
 use coreav_frame::{Chroma, Frame, PixelFormat};
 use md5::{Digest, Md5};
 
@@ -64,6 +66,24 @@ fn entries(list: &str) -> Vec<(String, (u32, u32))> {
         .collect()
 }
 
+/// Whether a frame of the stream is shown in a spatial layer above 0.
+fn spatial_layers(units: &[&[u8]]) -> bool {
+    let mut parser = Parser::new(Limits::default()).with_keyframes_only();
+    for unit in units {
+        let mut rest = *unit;
+        while !rest.is_empty() {
+            let (obu, used) = parser.read_obu(rest).unwrap();
+            if let Obu::FrameHeader { shown: Some(f) } | Obu::TileGroup { shown: Some(f), .. } = obu
+                && f.spatial_id > 0
+            {
+                return true;
+            }
+            rest = &rest[used..];
+        }
+    }
+    false
+}
+
 fn size(frame: &Frame) -> (u32, u32) {
     let picture = frame.to_cpu().unwrap();
     (picture.width(), picture.height())
@@ -80,7 +100,7 @@ fn vectors_dir() -> PathBuf {
 fn every_vector_through_the_boundary_outputs_its_published_frames() {
     let dir = vectors_dir();
     let mut failures = Vec::new();
-    let (mut frames, mut key_frames, mut fewer) = (0, 0, 0);
+    let (mut frames, mut key_frames, mut fewer, mut layered) = (0, 0, 0, 0);
     let vectors = manifest();
     for (name, _) in &vectors {
         let data = std::fs::read(dir.join(name)).unwrap();
@@ -116,9 +136,13 @@ fn every_vector_through_the_boundary_outputs_its_published_frames() {
         }
         match decode(&units, true) {
             Ok(keys) => {
-                if keys.is_empty() {
-                    failures.push(format!("{name}: no key frame decoded with keyframes only"));
+                // In a stream with spatial layers the frame a unit gives out
+                // is of its highest layer, which predicts from the key
+                // frame below it, so keyframes only gives out none.
+                if keys.is_empty() != spatial_layers(&units) {
+                    failures.push(format!("{name}: {} frames with keyframes only", keys.len()));
                 }
+                layered += usize::from(keys.is_empty());
                 for (pts, frame) in &keys {
                     if list.get(*pts as usize) != Some(&(md5_hex(frame), size(frame))) {
                         failures.push(format!(
@@ -137,7 +161,9 @@ fn every_vector_through_the_boundary_outputs_its_published_frames() {
         vectors.len() - failures.len(),
         vectors.len()
     );
-    println!("keyframes only: {key_frames} frames, fewer than all in {fewer} vectors");
+    println!(
+        "keyframes only: {key_frames} frames, fewer than all in {fewer} vectors, none in {layered} with spatial layers"
+    );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     assert!(frames > 0 && fewer > 0);
 }
