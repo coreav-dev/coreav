@@ -201,7 +201,9 @@ def plan(args):
                 'member': [member.name, member.method, member.crc, member.compressed, member.size, member.offset],
                 'configurations': sorted(configurations, key=lambda c: c['command']),
             })
-    pathlib.Path(args.out).write_text(json.dumps({'source': SOURCE, 'streams': streams}, indent=0))
+    out = pathlib.Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps({'source': SOURCE, 'streams': streams}, indent=0))
     print(f'{len(streams)} streams, {sum(len(s["configurations"]) for s in streams)} reference commands')
 
 
