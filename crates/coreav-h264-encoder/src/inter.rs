@@ -1515,6 +1515,69 @@ impl Search<'_> {
         Ok(IntraScope::None)
     }
 
+    /// Codes two of every three macroblocks, drawn from `seed`, the
+    /// macroblock's position and a call count, as a two-partition B type
+    /// with drawn lists and vectors, and leaves the others to the search,
+    /// so that forced partitions meet every kind of neighbour. True when
+    /// the drawn macroblock is kept.
+    #[cfg(test)]
+    fn mixed_b(&self, slots: &mut Slots, seed: u64, refusal: &mut Error) -> Result<bool> {
+        let call = crate::tests::MIXED_CALLS.with(|count| count.replace(count.get() + 1));
+        let mut state = seed
+            ^ call.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ ((self.mx as u64) << 32 | self.my as u64);
+        let mut next = || {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        if next() % 3 == 0 {
+            return Ok(false);
+        }
+        let layout = if next() % 2 == 0 {
+            Layout::Horizontal
+        } else {
+            Layout::Vertical
+        };
+        let pair = usize::try_from(next() % 9).map_err(|_| Error::Internal)?;
+        let (first, second) = *B_PAIRS.get(pair).ok_or(Error::Internal)?;
+        let range = [12, 64, 320][usize::try_from(next() % 3).map_err(|_| Error::Internal)?];
+        let same = next() % 4 == 0;
+        let [mv, back, second_mv, second_back] = [(); 4].map(|()| {
+            let mut component = || (next() % (2 * range + 1)) as i32 - range as i32;
+            Mv {
+                x: component(),
+                y: component(),
+            }
+        });
+        let other = if same {
+            (mv, back)
+        } else {
+            (second_mv, second_back)
+        };
+        let inter = Inter::b(layout, &[(first, mv, back), (second, other.0, other.1)])?;
+        let mut luma = Tile::empty();
+        predict_inter(
+            self.refs(),
+            &inter,
+            Some(&mut luma),
+            None,
+            (self.mx, self.my),
+        )?;
+        let known = Known {
+            luma: &luma,
+            chroma: None,
+            derived: false,
+        };
+        let kept = self.try_exact(slots, &inter, None, known, refusal)?;
+        if kept {
+            crate::tests::MIXED_FORCED.with(|count| count.set(count.get() + 1));
+        }
+        Ok(kept)
+    }
+
     /// The search of this macroblock in the picture of `list`.
     fn in_list(&self, list: usize) -> Result<Self> {
         let search = Search {
@@ -1659,6 +1722,12 @@ impl Search<'_> {
         #[cfg(test)]
         if let Some(forced) = crate::tests::FORCED_B.get() {
             return self.forced_b(slots, forced, refusal);
+        }
+        #[cfg(test)]
+        if let Some(seed) = crate::tests::MIXED_B.get()
+            && self.mixed_b(slots, seed, refusal)?
+        {
+            return Ok(IntraScope::None);
         }
         let direct = self.border.direct(self.colocated)?;
         if motion::admitted(self.previous, 8) {
