@@ -27,6 +27,7 @@ CoreAV's native AV1 backend, by the method of bar 1 of docs/design/decode.md.
 import argparse
 import json
 import pathlib
+import re
 import subprocess
 import sys
 
@@ -73,23 +74,32 @@ def fetch(args):
 
 def default_video_codec(path, args):
     """The codec of the video stream FFmpeg and CoreAV decode by default
-    (scripts/thumbnail_oracle.py, `default_video`)."""
+    (scripts/thumbnail_oracle.py, `default_video`), or None when the probe
+    does not name one."""
     stream = thumbnail_oracle.default_video(path, args.ffmpeg, args.ffprobe)
     if stream is None:
         return None
-    r = subprocess.run([args.ffprobe, '-v', 'error', '-select_streams', str(stream), '-show_entries',
-                        'stream=codec_name', '-of', 'csv=p=0', str(path)], capture_output=True, text=True,
-                       timeout=120, check=False, env=thumbnail_oracle.ENV)
-    return r.stdout.strip()
+    try:
+        r = subprocess.run([args.ffprobe, '-v', 'error', '-select_streams', str(stream), '-show_entries',
+                            'stream=codec_name', '-of', 'csv=p=0', str(path)], capture_output=True,
+                           text=True, timeout=120, check=False, env=thumbnail_oracle.ENV)
+    except subprocess.TimeoutExpired:
+        return None
+    codec = r.stdout.strip()
+    return codec if r.returncode == 0 and re.fullmatch(r'[a-z0-9_]+', codec) else None
 
 
 def frames(path, args):
     """Bar 1's comparison of one file, with a time limit on CoreAV's side.
-    A file whose default video stream is not AV1 is `other_codec` and
-    counts in neither denominator."""
+    A file whose default video stream the probe names as another codec is
+    `other_codec` and counts in neither denominator; one the probe names no
+    codec for is `probe_failed` and disagrees."""
     ext = path.suffix.lstrip('.').lower()
-    if default_video_codec(path, args) != 'av1':
-        return {'status': 'other_codec', 'compared': 0, 'equal': 0}
+    codec = default_video_codec(path, args)
+    if codec is None:
+        return {'status': 'probe_failed', 'compared': 0, 'equal': 0}
+    if codec != 'av1':
+        return {'status': 'other_codec', 'compared': 0, 'equal': 0, 'codec': codec}
     try:
         r = subprocess.run([args.decode_oracle, str(path), '--packets', str(thumbnail_oracle.PACKETS),
                             '--backend', 'native'], capture_output=True, timeout=args.timeout,

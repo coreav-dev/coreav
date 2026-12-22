@@ -1,9 +1,12 @@
 """scripts/av1_corpus.py: which files bar C2 takes and when its summary passes."""
 import json
 import pathlib
+import subprocess
 import sys
 import tempfile
+import types
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 import av1_corpus  # noqa: E402
@@ -31,6 +34,29 @@ class Selection(unittest.TestCase):
             av1_corpus.shard('8/8')
 
 
+class Probe(unittest.TestCase):
+    args = types.SimpleNamespace(ffmpeg='ffmpeg', ffprobe='ffprobe')
+
+    def status(self, default, probe):
+        with mock.patch.object(av1_corpus.thumbnail_oracle, 'default_video', return_value=default), \
+                mock.patch.object(av1_corpus.subprocess, 'run', return_value=probe):
+            return av1_corpus.frames(pathlib.Path('x.mp4'), self.args)['status']
+
+    def test_only_a_named_other_codec_is_excluded(self):
+        self.assertEqual(self.status(0, subprocess.CompletedProcess([], 0, 'h264\n', '')), 'other_codec')
+        for default, probe in ((0, subprocess.CompletedProcess([], 1, '', 'failed')),
+                               (0, subprocess.CompletedProcess([], 0, '', '')),
+                               (None, None)):
+            self.assertEqual(self.status(default, probe), 'probe_failed')
+
+
+class Workflow(unittest.TestCase):
+    def test_the_summary_step_fails_when_the_summary_fails(self):
+        text = (pathlib.Path(__file__).resolve().parents[2] / '.github/workflows/av1-corpus.yml').read_text()
+        step = text[text.index('Require every shard'):]
+        self.assertIn('set -euo pipefail', step.split('av1_corpus.py summarize')[0])
+
+
 class Summary(unittest.TestCase):
     def summarize(self, shards, expected=2):
         with tempfile.TemporaryDirectory() as d:
@@ -51,7 +77,8 @@ class Summary(unittest.TestCase):
         for bad in ({'status': 'disagree', 'compared': 3, 'equal': 2},
                     {'status': 'decode_failed', 'compared': 3, 'equal': 0},
                     {'status': 'timeout', 'compared': 0, 'equal': 0},
-                    {'status': 'no_frames', 'compared': 5, 'equal': 0}):
+                    {'status': 'no_frames', 'compared': 5, 'equal': 0},
+                    {'status': 'probe_failed', 'compared': 0, 'equal': 0}):
             self.assertEqual(self.summarize([[self.agree], [dict(self.agree, **bad)]]), 1, bad)
 
     def test_refuses_a_missing_shard_or_record(self):

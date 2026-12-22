@@ -150,11 +150,12 @@ fn configuration(stream: &StreamConfig) -> Result<&[u8], Error> {
 }
 
 /// The bytes of a frame of the declared size: from the bit depth and
-/// chroma format the record gives, else those of 16-bit 4:4:4, the largest.
+/// chroma format the record gives, else those of 8-bit monochrome, the
+/// smallest; each frame's own bytes are checked once it is decoded.
 fn declared_bytes(traits: &StreamTraits, width: u32, height: u32) -> u64 {
     let pixels = u64::from(width) * u64::from(height);
     let (Some(depth), Some(chroma)) = (traits.bit_depth, traits.chroma) else {
-        return pixels.saturating_mul(6);
+        return pixels;
     };
     let sample = if depth > 8 { 2 } else { 1 };
     let chroma_eighths = match chroma {

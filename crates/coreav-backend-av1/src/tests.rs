@@ -160,6 +160,18 @@ fn every_boundary_limit_is_checked() {
         ..Limits::default()
     };
     assert_eq!(refused(narrow.clone(), declared), Some(ErrorKind::Limit));
+    let exact = Limits {
+        max_frame_bytes: STILL_BYTES,
+        ..Limits::default()
+    };
+    let sized = StreamConfig {
+        width: Some(64),
+        height: Some(48),
+        ..StreamConfig::new(Codec::Av1)
+    };
+    let mut decoder = open_with(&sized, &exact).unwrap();
+    decoder.send_packet(&packet(&unit(), 0)).unwrap();
+    check_still(&decoder.receive_frame().unwrap().unwrap(), 0);
     let slots = Limits {
         max_reference_frames: 7,
         ..Limits::default()
