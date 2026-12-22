@@ -32,8 +32,11 @@ impl Avx2 {
         if source.len() < extent {
             return Err(Error::Buffer);
         }
-        let lanes = output.len() / 8 * 8;
+        let lanes = output.len() / 4 * 4;
         unsafe { horizontal_avx2(source, filter, shift, output, lanes) };
+        if lanes == output.len() {
+            return Ok(());
+        }
         inter::horizontal_row(
             source.get(lanes..).ok_or(Error::Buffer)?,
             filter,
@@ -57,8 +60,11 @@ impl Avx2 {
         {
             return Err(Error::Buffer);
         }
-        let lanes = output.len() / 8 * 8;
+        let lanes = output.len() / 4 * 4;
         unsafe { vertical_avx2(rows, filter, output, lanes) };
+        if lanes == output.len() {
+            return Ok(());
+        }
         let mut tails: [&[i32]; 8] = [&[]; 8];
         for (tail, row) in tails.iter_mut().zip(rows).take(filter.len()) {
             *tail = row.get(lanes..).ok_or(Error::Buffer)?;
@@ -80,7 +86,8 @@ unsafe fn horizontal_avx2(
     lanes: usize,
 ) {
     let count = _mm_cvtsi32_si128(i32::from(shift));
-    for x in (0..lanes).step_by(8) {
+    let wide = lanes / 8 * 8;
+    for x in (0..wide).step_by(8) {
         let mut sum = _mm256_setzero_si256();
         for (tap, &coefficient) in filter.iter().enumerate() {
             let input = unsafe { _mm_loadu_si128(source.as_ptr().add(x + tap).cast()) };
@@ -97,11 +104,26 @@ unsafe fn horizontal_avx2(
             )
         };
     }
+    if wide < lanes {
+        let mut sum = _mm_setzero_si128();
+        for (tap, &coefficient) in filter.iter().enumerate() {
+            let input = unsafe { _mm_loadl_epi64(source.as_ptr().add(wide + tap).cast()) };
+            let samples = _mm_cvtepu16_epi32(input);
+            sum = _mm_add_epi32(sum, _mm_mullo_epi32(samples, _mm_set1_epi32(coefficient)));
+        }
+        unsafe {
+            _mm_storeu_si128(
+                output.as_mut_ptr().add(wide).cast(),
+                _mm_sra_epi32(sum, count),
+            )
+        };
+    }
 }
 
 #[target_feature(enable = "avx2")]
 unsafe fn vertical_avx2(rows: &[&[i32]], filter: &[i32], output: &mut [i32], lanes: usize) {
-    for x in (0..lanes).step_by(8) {
+    let wide = lanes / 8 * 8;
+    for x in (0..wide).step_by(8) {
         let mut sum = _mm256_setzero_si256();
         for (row, &coefficient) in rows.iter().zip(filter) {
             let samples = unsafe { _mm256_loadu_si256(row.as_ptr().add(x).cast()) };
@@ -114,6 +136,19 @@ unsafe fn vertical_avx2(rows: &[&[i32]], filter: &[i32], output: &mut [i32], lan
             _mm256_storeu_si256(
                 output.as_mut_ptr().add(x).cast(),
                 _mm256_srai_epi32::<6>(sum),
+            )
+        };
+    }
+    if wide < lanes {
+        let mut sum = _mm_setzero_si128();
+        for (row, &coefficient) in rows.iter().zip(filter) {
+            let samples = unsafe { _mm_loadu_si128(row.as_ptr().add(wide).cast()) };
+            sum = _mm_add_epi32(sum, _mm_mullo_epi32(samples, _mm_set1_epi32(coefficient)));
+        }
+        unsafe {
+            _mm_storeu_si128(
+                output.as_mut_ptr().add(wide).cast(),
+                _mm_srai_epi32::<6>(sum),
             )
         };
     }

@@ -325,9 +325,7 @@ impl Window {
             above: None,
             above_y: 0,
         };
-        for component in 0..2 {
-            frame.deblock_rows(component, false, start..end, storage)?;
-        }
+        frame.deblock_rows(false, start..end, storage)?;
         self.reconstructed = end;
         if start != 0 {
             self.filter_band(frame, sink)?;
@@ -346,9 +344,7 @@ impl Window {
             above: None,
             above_y: 0,
         };
-        for component in 0..2 {
-            frame.deblock_rows(component, true, start..end, storage)?;
-        }
+        frame.deblock_rows(true, start..end, storage)?;
         for (component, previous) in self.pre_sao.iter_mut().enumerate() {
             let scale = if component == 0 { 1 } else { 2 };
             let width = frame.info.width as usize / scale;

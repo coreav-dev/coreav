@@ -56,6 +56,9 @@ fn boundaries<const N: usize>(
 }
 
 fn interval(position: u32, boundaries: &[u32], count: usize) -> Result<usize> {
+    if count == 1 && boundaries.get(1).is_some_and(|&end| position < end) {
+        return Ok(0);
+    }
     boundaries
         .windows(2)
         .take(count)
