@@ -298,6 +298,31 @@ def compare_elements(native, theirs):
     return None
 
 
+def tile_dispositions(frames, tiles):
+    """What happened to the tiles of each frame: {frame: disposition} and the
+    problems found. Every frame's tile groups must cover its tile count
+    (`TileCols * TileRows`) with one disposition."""
+    counts, kinds, problems = {}, {}, []
+    for frame, count, data in tiles:
+        if not 0 <= frame < len(frames):
+            problems.append(f'tile records before any frame header: {count} tiles {data}')
+            continue
+        counts[frame] = counts.get(frame, 0) + count
+        kinds.setdefault(frame, set()).add(data)
+    dispositions = {}
+    for frame, f in enumerate(frames):
+        want = f[8] * f[9]
+        got = counts.get(frame, 0)
+        kind = kinds.get(frame, set())
+        if got != want:
+            problems.append(f'frame {frame}: tile records for {got} of its {want} tiles')
+        elif len(kind) != 1:
+            problems.append(f'frame {frame}: tiles both {" and ".join(sorted(kind))}')
+        else:
+            dispositions[frame] = next(iter(kind))
+    return dispositions, problems
+
+
 def shown_frames(shown):
     """The frame the oracle outputs for each temporal unit: the last one
     shown, which is the highest spatial layer."""
@@ -320,6 +345,8 @@ def compare_stream(native_bin, oracle_out, stream):
     problems = []
     if result.returncode != 0 or error:
         problems.append(f'native reader refused the stream: {error or result.stderr.strip()[:200]}')
+    dispositions, tile_problems = tile_dispositions(frames, tiles)
+    problems += tile_problems
     o_elements, o_frames = oracle_trace(trace_text)
     if not o_elements:
         problems.append('the oracle trace holds no elements')
@@ -348,9 +375,9 @@ def compare_stream(native_bin, oracle_out, stream):
         'oracle_frame_summaries': len(o_frames),
         'shown': len(got),
         'tiles_decoded': sum(count for _, count, data in tiles if data == 'decoded'),
-        'intra_frames_decoded': len({frame for frame, _, data in tiles if data == 'decoded'}),
-        'intra_frames_not_decoded': sorted({(frame, data) for frame, _, data in tiles
-                                            if data not in ('decoded', 'inter-frame')}),
+        'intra_frames_decoded': sum(1 for data in dispositions.values() if data == 'decoded'),
+        'intra_frames_not_decoded': sorted((frame, data) for frame, data in dispositions.items()
+                                           if data not in ('decoded', 'inter-frame')),
         'problems': problems,
     }
 

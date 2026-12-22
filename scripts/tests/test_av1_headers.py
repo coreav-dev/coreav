@@ -79,6 +79,27 @@ class TileGroups(unittest.TestCase):
         self.assertEqual(tiles, [(0, 1, 'decoded'), (1, 1, 'screen-content-tools'),
                                  (1, 1, 'screen-content-tools'), (2, 2, 'inter-frame')])
 
+    def frames(self, *tiles):
+        return [(64, 48, 64, 64, 48, 1, 1, 8, cols, rows) for cols, rows in tiles]
+
+    def test_every_frame_has_one_disposition_for_all_its_tiles(self):
+        frames = self.frames((2, 1), (1, 1))
+        whole = [(0, 2, 'decoded'), (1, 1, 'screen-content-tools')]
+        self.assertEqual(av1_headers.tile_dispositions(frames, whole),
+                         ({0: 'decoded', 1: 'screen-content-tools'}, []))
+        split = [(0, 1, 'decoded'), (0, 1, 'decoded'), (1, 1, 'inter-frame')]
+        self.assertEqual(av1_headers.tile_dispositions(frames, split)[0], {0: 'decoded', 1: 'inter-frame'})
+
+    def test_missing_extra_or_mixed_tile_records_are_problems(self):
+        frames = self.frames((2, 1), (1, 1))
+        for tiles in ([(0, 1, 'decoded'), (1, 1, 'decoded')],
+                      [(1, 1, 'decoded')],
+                      [(0, 3, 'decoded'), (1, 1, 'decoded')],
+                      [(0, 1, 'decoded'), (0, 1, 'screen-content-tools'), (1, 1, 'decoded')],
+                      [(-1, 1, 'decoded'), (0, 2, 'decoded'), (1, 1, 'decoded')]):
+            dispositions, problems = av1_headers.tile_dispositions(frames, tiles)
+            self.assertTrue(problems, tiles)
+
 
 if __name__ == '__main__':
     unittest.main()

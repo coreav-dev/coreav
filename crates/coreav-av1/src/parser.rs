@@ -402,16 +402,18 @@ impl Parser {
                     u64::from(r.le(t.tile_size_bytes, ("tile_size_minus_1", tile_num as usize))?)
                         + 1;
                 let size = usize::try_from(size).map_err(|_| Error::Truncated("a tile"))?;
-                sz = sz
-                    .checked_sub(size + t.tile_size_bytes as usize)
+                sz = size
+                    .checked_add(t.tile_size_bytes as usize)
+                    .and_then(|used| sz.checked_sub(used))
                     .ok_or(Error::Truncated("a tile"))?;
                 size
             };
             let start = r.position() / 8;
-            let tile = obu
-                .get(start..start + tile_size)
+            let end = start
+                .checked_add(tile_size)
                 .ok_or(Error::Truncated("a tile"))?;
-            r.seek((start + tile_size) * 8);
+            let tile = obu.get(start..end).ok_or(Error::Truncated("a tile"))?;
+            r.seek(end * 8);
             if let Ok(blocks) = pending.blocks.as_mut() {
                 let sd = SymbolDecoder::init_symbol(tile, pending.header.disable_cdf_update);
                 decode_tile(sd, sequence, &pending.header, blocks, tile_num)?.exit_symbol()?;
