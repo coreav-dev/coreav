@@ -1,6 +1,7 @@
 //! Block inter prediction (section 7.11.3.4) of a prediction from one
 //! reference, with the rounding variables of 7.11.3.2.
 
+use crate::compound::inter_rounds;
 use crate::tables::SUBPEL_FILTERS;
 use crate::{BitDepth, Pixel, Plane, PlaneMut, holds_rows, round2};
 
@@ -55,13 +56,14 @@ pub struct InterBlock {
     /// `InterpFilters[ candRow ][ candCol ]`: index 0 filters vertically,
     /// index 1 horizontally.
     pub filter: [InterpFilter; 2],
+    /// `isCompound`, which selects the rounding of section 7.11.3.2.
+    pub compound: bool,
 }
 
 /// Sets `pred[ i * w + j ]` to `pred[ i ][ j ]` of the block inter
-/// prediction process (section 7.11.3.4) from `reference`, for a
-/// prediction that is not compound: `InterRound0` and `InterRound1` are
-/// those of 7.11.3.2 with `isCompound` equal to 0. The samples read are
-/// clamped to `lastX` and `lastY`.
+/// prediction process (section 7.11.3.4) from `reference`, with the
+/// `InterRound0` and `InterRound1` of section 7.11.3.2 for `block.compound`.
+/// The samples read are clamped to `lastX` and `lastY`.
 ///
 /// Returns `None`, writing nothing, when `lastX` or `lastY` is outside
 /// `reference`, a side is not 1 to 128 samples, a step is not 1 to 2048,
@@ -82,6 +84,7 @@ pub fn block_inter_prediction<P: Pixel>(
         last_x,
         last_y,
         filter,
+        compound,
     } = *block;
     if !(1..=128).contains(&w)
         || !(1..=128).contains(&h)
@@ -92,11 +95,7 @@ pub fn block_inter_prediction<P: Pixel>(
     {
         return None;
     }
-    let (round0, round1) = if bit_depth == BitDepth::Twelve {
-        (5, 9)
-    } else {
-        (3, 11)
-    };
+    let (round0, round1) = inter_rounds(bit_depth, compound);
     let intermediate_height = ((((h - 1) as i64 * y_step + (1 << 10) - 1) >> 10) + 8) as usize;
     let mut intermediate = vec![0i64; intermediate_height * w];
     let horizontal = SUBPEL_FILTERS.get(filter[1].kernel(w))?;

@@ -69,6 +69,12 @@ pub(crate) mod coverage {
         /// Inter frames and frames shown again given out with film grain
         /// (7.18.3).
         pub(crate) grain_outputs: u32,
+        /// Compound and inter-intra luma predictions by `compound_type`.
+        pub(crate) blends: [u32; 5],
+        /// Inter-intra luma predictions by `interintra_mode`.
+        pub(crate) inter_intra_modes: [u32; 4],
+        /// Luma predictions of blocks with `skip_mode`.
+        pub(crate) skip_mode_blocks: u32,
     }
 
     thread_local! {
@@ -110,6 +116,18 @@ pub(crate) mod coverage {
                 *n += 1;
             }
             c.scaled_predictions += u32::from(scaled);
+        });
+    }
+
+    pub(crate) fn blend(compound_type: usize, inter_intra_mode: Option<usize>, skip_mode: bool) {
+        update(|c| {
+            if let Some(n) = c.blends.get_mut(compound_type) {
+                *n += 1;
+            }
+            if let Some(n) = inter_intra_mode.and_then(|m| c.inter_intra_modes.get_mut(m)) {
+                *n += 1;
+            }
+            c.skip_mode_blocks += u32::from(skip_mode);
         });
     }
 

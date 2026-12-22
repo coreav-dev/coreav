@@ -71,16 +71,21 @@ KERNEL_TABLES = (
     + ["Div_Table", "Cdef_Pri_Taps", "Cdef_Sec_Taps", "Cdef_Directions"]
     + ["Upscale_Filter"]
     + ["Gaussian_Sequence"]
+    + ["Wedge_Master_Oblique_Odd", "Wedge_Master_Oblique_Even", "Wedge_Master_Vertical", "Wedge_Codebook"]
+    + ["Ii_Weights_1d", "Quant_Dist_Weight", "Quant_Dist_Lookup"]
 )
 KERNEL_CONSTANTS = [
     "INTRA_FILTER_SCALE_BITS", "INTRA_EDGE_TAPS", "FILTER_BITS",
     "SUPERRES_SCALE_BITS", "SUPERRES_SCALE_MASK", "SUPERRES_EXTRA_BITS", "SUPERRES_FILTER_TAPS",
-    "SUPERRES_FILTER_OFFSET",
+    "SUPERRES_FILTER_OFFSET", "MASK_MASTER_SIZE", "MAX_SB_SIZE", "MAX_FRAME_DISTANCE",
     "SGRPROJ_RST_BITS", "SGRPROJ_PRJ_BITS", "SGRPROJ_MTABLE_BITS", "SGRPROJ_RECIP_BITS", "SGRPROJ_SGR_BITS",
 ]
 # Constants the specification gives in a table of two columns, Symbol and
 # Value, beside the process that uses them (the inverse ADST4 process).
 SYMBOL_VALUES = ["SINPI_1_9", "SINPI_2_9", "SINPI_3_9", "SINPI_4_9"]
+# The same for the wedge directions, beside the wedge mask process.
+WEDGE_DIRECTIONS = ["WEDGE_HORIZONTAL", "WEDGE_VERTICAL", "WEDGE_OBLIQUE27", "WEDGE_OBLIQUE63",
+                    "WEDGE_OBLIQUE117", "WEDGE_OBLIQUE153"]
 
 # The element type of tables that must share one: every scan is read through
 # one slice type, and the restoration limits take part in signed arithmetic.
@@ -121,7 +126,8 @@ CONSTANTS = [
     "SGRPROJ_PARAMS_BITS", "SGRPROJ_PRJ_SUBEXP_K", "SGRPROJ_PRJ_BITS", "MI_SIZE",
     # Reconstruction: transform sizes, intra modes, angles and CFL signs.
     "TX_32X64", "TX_64X32", "SMOOTH_PRED", "SMOOTH_V_PRED", "SMOOTH_H_PRED", "PAETH_PRED",
-    "ANGLE_STEP", "MAX_ANGLE_DELTA", "CFL_SIGN_NEG",
+    "ANGLE_STEP", "MAX_ANGLE_DELTA", "CFL_SIGN_NEG", "H_PRED",
+    "II_DC_PRED", "II_V_PRED", "II_H_PRED", "II_SMOOTH_PRED",
     # Motion vector scaling.
     "REF_SCALE_SHIFT", "SUBPEL_BITS", "SCALE_SUBPEL_BITS",
     # Inter frames: modes, reference frames, motion fields, motion modes and
@@ -232,17 +238,17 @@ def rust_values(values, indent):
     return "[\n" + inner + ",\n" + " " * indent + "]"
 
 
-def symbol_values(rows):
-    """The constants of SYMBOL_VALUES, each from the one row of a two-column
-    table that names it."""
+def symbol_values(rows, wanted):
+    """The constants `wanted`, each from the one row of a two-column table
+    that names it."""
     found = {}
     for row in rows:
-        if len(row) == 2 and row[0] in SYMBOL_VALUES and re.fullmatch(r"-?\d+", row[1]):
+        if len(row) == 2 and row[0] in wanted and re.fullmatch(r"-?\d+", row[1]):
             found.setdefault(row[0], set()).add(int(row[1]))
-    for name in SYMBOL_VALUES:
+    for name in wanted:
         if len(found.get(name, ())) != 1:
             fail(f"{name}: {len(found.get(name, ()))} values in the symbol tables, 1 expected")
-    return {name: found[name].pop() for name in SYMBOL_VALUES}
+    return {name: found[name].pop() for name in wanted}
 
 
 HEADER = [
@@ -259,8 +265,9 @@ DOCS = {
     ],
     "kernels": [
         "//! The specification's constants and lookup tables that the inverse",
-        "//! transforms, the intra predictors, block inter prediction, the in-loop",
-        "//! filters, superres upscaling and film grain synthesis read.",
+        "//! transforms, the intra predictors, block inter prediction with its",
+        "//! compound and inter-intra masks, the in-loop filters, superres",
+        "//! upscaling and film grain synthesis read.",
     ],
 }
 
@@ -320,14 +327,14 @@ def main():
     spec.close()
     names = gen_cdfs.constants(spec.tables)
     rows = [row for rows in spec.tables for row in rows]
-    names.update(symbol_values(rows))
+    names.update(symbol_values(rows, SYMBOL_VALUES + WEDGE_DIRECTIONS))
     decls = declarations(spec.code)
     tables = {name: table(name, decls, names) for name in TABLES}
     scan_checks(tables, rows)
     kernel_tables = {name: table(name, decls, names) for name in KERNEL_TABLES}
     emit(args.out, render(tables, CONSTANTS, names, sha, "decoder"), args.check,
          f"{len(tables)} tables and {len(CONSTANTS)} constants")
-    kernel_constants = KERNEL_CONSTANTS + SYMBOL_VALUES
+    kernel_constants = KERNEL_CONSTANTS + WEDGE_DIRECTIONS + SYMBOL_VALUES
     emit(args.kernels_out, render(kernel_tables, kernel_constants, names, sha, "kernels"), args.check,
          f"{len(kernel_tables)} tables and {len(kernel_constants)} constants")
 

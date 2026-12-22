@@ -18,11 +18,11 @@ use crate::palette::MAP_SIZE;
 use crate::sequence::SequenceHeader;
 use crate::symbol::Symbols;
 use crate::tables::{
-    AC_QLOOKUP, ANGLE_STEP, D67_PRED, DC_PRED, DC_QLOOKUP, IDTX, INTRA_FRAME, MI_SIZE,
-    MODE_TO_ANGLE, PAETH_PRED, QM_OFFSET, QUANTIZER_MATRIX, REF_SCALE_SHIFT, SCALE_SUBPEL_BITS,
-    SMOOTH_H_PRED, SMOOTH_PRED, SMOOTH_V_PRED, SUBPEL_BITS, TX_16X32, TX_16X64, TX_32X16, TX_32X32,
-    TX_32X64, TX_64X16, TX_64X32, TX_64X64, TX_HEIGHT, TX_HEIGHT_LOG2, TX_WIDTH, TX_WIDTH_LOG2,
-    UV_CFL_PRED, V_PRED,
+    AC_QLOOKUP, ANGLE_STEP, D67_PRED, DC_PRED, DC_QLOOKUP, H_PRED, IDTX, II_DC_PRED, II_H_PRED,
+    II_SMOOTH_PRED, II_V_PRED, INTRA_FRAME, MI_SIZE, MODE_TO_ANGLE, PAETH_PRED, QM_OFFSET,
+    QUANTIZER_MATRIX, REF_SCALE_SHIFT, SCALE_SUBPEL_BITS, SMOOTH_H_PRED, SMOOTH_PRED,
+    SMOOTH_V_PRED, SUBPEL_BITS, TX_16X32, TX_16X64, TX_32X16, TX_32X32, TX_32X64, TX_64X16,
+    TX_64X32, TX_64X64, TX_HEIGHT, TX_HEIGHT_LOG2, TX_WIDTH, TX_WIDTH_LOG2, UV_CFL_PRED, V_PRED,
 };
 use crate::tile::{Block, Tile, at, at2};
 
@@ -434,6 +434,60 @@ impl<S: Symbols> Tile<'_, S> {
         };
         done.ok_or(Error::Invalid(
             "an intra prediction reads or writes samples outside the frame",
+        ))
+    }
+
+    /// The intra prediction of an inter-intra block in `compute_prediction(
+    /// )` (5.11.33): `predict_intra( )` (7.11.2) of the whole block in
+    /// `plane`, `w` by `h` 4x4 blocks of the plane at `(x, y)`, by the intra
+    /// mode `interintra_mode` names, into `CurrFrame`.
+    pub(crate) fn predict_inter_intra_intra(
+        &mut self,
+        b: &Block,
+        plane: usize,
+        (x, y): (usize, usize),
+        (w, h): (usize, usize),
+    ) -> Result<()> {
+        let (sub_x, sub_y) = self.subsampling(plane);
+        let mask = self.sb_mask();
+        let row = ((b.mi_row & mask) >> sub_y) as isize;
+        let col = ((b.mi_col & mask) >> sub_x) as isize;
+        let (avail_u, avail_l) = if plane == 0 {
+            (b.avail_u, b.avail_l)
+        } else {
+            (b.avail_u_chroma, b.avail_l_chroma)
+        };
+        let mode = match b.interintra_mode {
+            II_DC_PRED => IntraMode::Dc,
+            II_V_PRED => IntraMode::Directional(i32::from(at(&MODE_TO_ANGLE, V_PRED))),
+            II_H_PRED => IntraMode::Directional(i32::from(at(&MODE_TO_ANGLE, H_PRED))),
+            II_SMOOTH_PRED => IntraMode::Smooth,
+            _ => return Err(Error::Invalid("an interintra_mode is out of range")),
+        };
+        let intra = Intra {
+            x,
+            y,
+            log2w: (w * 4).trailing_zeros(),
+            log2h: (h * 4).trailing_zeros(),
+            have_left: avail_l,
+            have_above: avail_u,
+            have_above_right: self.block_decoded.get(plane, row - 1, col + w as isize),
+            have_below_left: self.block_decoded.get(plane, row + h as isize, col - 1),
+            max_x: ((self.mi_cols * MI_SIZE) >> sub_x).saturating_sub(1),
+            max_y: ((self.mi_rows * MI_SIZE) >> sub_y).saturating_sub(1),
+            mode,
+            edge_filter: self
+                .seq
+                .enable_intra_edge_filter
+                .then(|| self.filter_type(b, plane)),
+        };
+        let bit_depth = self.bit_depth()?;
+        let done = match &mut *self.samples {
+            Samples::Eight(planes) => predict(planes, plane, &intra, None, bit_depth),
+            Samples::High(planes) => predict(planes, plane, &intra, None, bit_depth),
+        };
+        done.ok_or(Error::Invalid(
+            "an inter-intra block's intra prediction writes outside the frame",
         ))
     }
 

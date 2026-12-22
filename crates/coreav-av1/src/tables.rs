@@ -206,6 +206,16 @@ pub(crate) const ANGLE_STEP: usize = 3;
 pub(crate) const MAX_ANGLE_DELTA: usize = 3;
 /// `CFL_SIGN_NEG`.
 pub(crate) const CFL_SIGN_NEG: usize = 1;
+/// `H_PRED`.
+pub(crate) const H_PRED: usize = 2;
+/// `II_DC_PRED`.
+pub(crate) const II_DC_PRED: usize = 0;
+/// `II_V_PRED`.
+pub(crate) const II_V_PRED: usize = 1;
+/// `II_H_PRED`.
+pub(crate) const II_H_PRED: usize = 2;
+/// `II_SMOOTH_PRED`.
+pub(crate) const II_SMOOTH_PRED: usize = 3;
 /// `REF_SCALE_SHIFT`.
 pub(crate) const REF_SCALE_SHIFT: usize = 14;
 /// `SUBPEL_BITS`.

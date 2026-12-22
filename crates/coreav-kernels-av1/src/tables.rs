@@ -3,8 +3,9 @@
 // acf58a3fdb82a85e25aa7fe19b8fe2a5ccc02884d0e852f2fc9b05ba7aa49609. Do not edit by hand.
 
 //! The specification's constants and lookup tables that the inverse
-//! transforms, the intra predictors, block inter prediction, the in-loop
-//! filters, superres upscaling and film grain synthesis read.
+//! transforms, the intra predictors, block inter prediction with its
+//! compound and inter-intra masks, the in-loop filters, superres
+//! upscaling and film grain synthesis read.
 
 /// `INTRA_FILTER_SCALE_BITS`.
 pub(crate) const INTRA_FILTER_SCALE_BITS: usize = 4;
@@ -22,6 +23,12 @@ pub(crate) const SUPERRES_EXTRA_BITS: usize = 8;
 pub(crate) const SUPERRES_FILTER_TAPS: usize = 8;
 /// `SUPERRES_FILTER_OFFSET`.
 pub(crate) const SUPERRES_FILTER_OFFSET: usize = 3;
+/// `MASK_MASTER_SIZE`.
+pub(crate) const MASK_MASTER_SIZE: usize = 64;
+/// `MAX_SB_SIZE`.
+pub(crate) const MAX_SB_SIZE: usize = 128;
+/// `MAX_FRAME_DISTANCE`.
+pub(crate) const MAX_FRAME_DISTANCE: usize = 31;
 /// `SGRPROJ_RST_BITS`.
 pub(crate) const SGRPROJ_RST_BITS: usize = 4;
 /// `SGRPROJ_PRJ_BITS`.
@@ -32,6 +39,18 @@ pub(crate) const SGRPROJ_MTABLE_BITS: usize = 20;
 pub(crate) const SGRPROJ_RECIP_BITS: usize = 12;
 /// `SGRPROJ_SGR_BITS`.
 pub(crate) const SGRPROJ_SGR_BITS: usize = 8;
+/// `WEDGE_HORIZONTAL`.
+pub(crate) const WEDGE_HORIZONTAL: usize = 0;
+/// `WEDGE_VERTICAL`.
+pub(crate) const WEDGE_VERTICAL: usize = 1;
+/// `WEDGE_OBLIQUE27`.
+pub(crate) const WEDGE_OBLIQUE27: usize = 2;
+/// `WEDGE_OBLIQUE63`.
+pub(crate) const WEDGE_OBLIQUE63: usize = 3;
+/// `WEDGE_OBLIQUE117`.
+pub(crate) const WEDGE_OBLIQUE117: usize = 4;
+/// `WEDGE_OBLIQUE153`.
+pub(crate) const WEDGE_OBLIQUE153: usize = 5;
 /// `SINPI_1_9`.
 pub(crate) const SINPI_1_9: i32 = 1321;
 /// `SINPI_2_9`.
@@ -528,4 +547,121 @@ pub(crate) static GAUSSIAN_SEQUENCE: [i16; 2048] = [
     924, -148, 716, 188, 164, -340, -520, -184, 880, -152, -680, -208, -1156, -300, -528, -472,
     364, 100, -744, -1056, -32, 540, 280, 144, -676, -32, -232, -280, -224, 96, 568, -76,
     172, 148, 148, 104, 32, -296, -32, 788, -80, 32, -16, 280, 288, 944, 428, -484,
+];
+
+/// `Wedge_Master_Oblique_Odd`.
+#[rustfmt::skip]
+pub(crate) static WEDGE_MASTER_OBLIQUE_ODD: [u8; 64] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 6, 18,
+    37, 53, 60, 63, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
+    64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
+];
+
+/// `Wedge_Master_Oblique_Even`.
+#[rustfmt::skip]
+pub(crate) static WEDGE_MASTER_OBLIQUE_EVEN: [u8; 64] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 4, 11, 27,
+    46, 58, 62, 63, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
+    64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
+];
+
+/// `Wedge_Master_Vertical`.
+#[rustfmt::skip]
+pub(crate) static WEDGE_MASTER_VERTICAL: [u8; 64] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 7, 21,
+    43, 57, 62, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
+    64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
+];
+
+/// `Wedge_Codebook`.
+#[rustfmt::skip]
+pub(crate) static WEDGE_CODEBOOK: [[[u8; 3]; 16]; 3] = [
+    [
+        [2, 4, 4],
+        [3, 4, 4],
+        [4, 4, 4],
+        [5, 4, 4],
+        [0, 4, 2],
+        [0, 4, 4],
+        [0, 4, 6],
+        [1, 4, 4],
+        [2, 4, 2],
+        [2, 4, 6],
+        [5, 4, 2],
+        [5, 4, 6],
+        [3, 2, 4],
+        [3, 6, 4],
+        [4, 2, 4],
+        [4, 6, 4],
+    ],
+    [
+        [2, 4, 4],
+        [3, 4, 4],
+        [4, 4, 4],
+        [5, 4, 4],
+        [1, 2, 4],
+        [1, 4, 4],
+        [1, 6, 4],
+        [0, 4, 4],
+        [2, 4, 2],
+        [2, 4, 6],
+        [5, 4, 2],
+        [5, 4, 6],
+        [3, 2, 4],
+        [3, 6, 4],
+        [4, 2, 4],
+        [4, 6, 4],
+    ],
+    [
+        [2, 4, 4],
+        [3, 4, 4],
+        [4, 4, 4],
+        [5, 4, 4],
+        [0, 4, 2],
+        [0, 4, 6],
+        [1, 2, 4],
+        [1, 6, 4],
+        [2, 4, 2],
+        [2, 4, 6],
+        [5, 4, 2],
+        [5, 4, 6],
+        [3, 2, 4],
+        [3, 6, 4],
+        [4, 2, 4],
+        [4, 6, 4],
+    ],
+];
+
+/// `Ii_Weights_1d`.
+#[rustfmt::skip]
+pub(crate) static II_WEIGHTS_1D: [u8; 128] = [
+    60, 58, 56, 54, 52, 50, 48, 47, 45, 44, 42, 41, 39, 38, 37, 35,
+    34, 33, 32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 22, 21, 20,
+    19, 19, 18, 18, 17, 16, 16, 15, 15, 14, 14, 13, 13, 12, 12, 12,
+    11, 11, 10, 10, 10, 9, 9, 9, 8, 8, 8, 8, 7, 7, 7, 7,
+    6, 6, 6, 6, 6, 5, 5, 5, 5, 5, 4, 4, 4, 4, 4, 4,
+    4, 4, 3, 3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+];
+
+/// `Quant_Dist_Weight`.
+#[rustfmt::skip]
+pub(crate) static QUANT_DIST_WEIGHT: [[u8; 2]; 4] = [
+    [2, 3],
+    [2, 5],
+    [2, 7],
+    [1, 31],
+];
+
+/// `Quant_Dist_Lookup`.
+#[rustfmt::skip]
+pub(crate) static QUANT_DIST_LOOKUP: [[u8; 2]; 4] = [
+    [9, 7],
+    [11, 5],
+    [12, 4],
+    [13, 3],
 ];

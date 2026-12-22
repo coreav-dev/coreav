@@ -17,6 +17,7 @@ fn block(x: i64, y: i64, w: usize, h: usize, filter: InterpFilter) -> InterBlock
         last_x: 15,
         last_y: 15,
         filter: [filter; 2],
+        compound: false,
     }
 }
 
