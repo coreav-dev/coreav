@@ -27,11 +27,19 @@ def integer(kind, value):
     return element(kind, value.to_bytes(max(1, (value.bit_length() + 7) // 8), 'big'))
 
 
+def ue(value):
+    code = f'{value + 1:b}'
+    return '0' * (len(code) - 1) + code
+
+
+REFERENCES = ue(cli.syntax.reference_frames(2))
+
+
 def generated_sps(rate=Fraction(30), sar=Fraction(1)):
     aspect = '0' if sar == 1 else '1' + f'{255:08b}{sar.numerator:016b}{sar.denominator:016b}'
-    bits = (f'{0x4d4033:024b}' + '11101000100' + '0' + '11' + '1101' + aspect
+    bits = (f'{0x4d4033:024b}' + '111010' + REFERENCES + '0' + '11' + '1101' + aspect
             + '0110101' + f'{0x010101:024b}' + '1111'
-            + f'{rate.denominator:032b}{2 * rate.numerator:032b}' + '1000' + '111100011100001100011001001')
+            + f'{rate.denominator:032b}{2 * rate.numerator:032b}' + '1000' + '111100011100001100011' + REFERENCES + '1')
     bits += '0' * (-len(bits) % 8)
     escaped = bytearray()
     for value in int(bits, 2).to_bytes(len(bits) // 8, 'big'):
@@ -836,9 +844,9 @@ class NativeCli(unittest.TestCase):
 
     def test_explicit_sps_sample_aspect_rejects_zero_terms_with_a_label(self):
         def sps(width, height):
-            bits = (f'{0x4d4033:024b}' + '11101000100' + '0111101111111111'
+            bits = (f'{0x4d4033:024b}' + '111010' + REFERENCES + '0111101111111111'
                     + f'{width:016b}{height:016b}' + '0110101'
-                    + f'{0x010101:024b}' + '1111' + f'{1:032b}{60:032b}' + '1000' + '111100011100001100011001001')
+                    + f'{0x010101:024b}' + '1111' + f'{1:032b}{60:032b}' + '1000' + '111100011100001100011' + REFERENCES + '1')
             bits += '0' * (-len(bits) % 8)
             escaped = bytearray()
             for value in int(bits, 2).to_bytes(len(bits) // 8, 'big'):
