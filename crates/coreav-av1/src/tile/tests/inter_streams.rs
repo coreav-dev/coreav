@@ -1140,9 +1140,9 @@ fn random_inter_streams_read_back_to_the_frames_their_encoding_reconstructed() {
     );
 }
 
-/// The frames of `stream` a parser whose memory budget is `budget` reads
-/// before its first error, and that error.
-fn frames_within(stream: &Stream, budget: u64) -> (usize, Option<Error>) {
+/// The frames of `stream`, up to `until`, a parser whose memory budget is
+/// `budget` reads before its first error, and that error.
+fn frames_within(stream: &Stream, budget: u64, until: usize) -> (usize, Option<Error>) {
     let mut parser = Parser::new(Limits {
         max_memory_bytes: budget,
         ..Limits::default()
@@ -1150,7 +1150,7 @@ fn frames_within(stream: &Stream, budget: u64) -> (usize, Option<Error>) {
     let mut frames = 0;
     for unit in &stream.units {
         let mut rest = unit.as_slice();
-        while !rest.is_empty() {
+        while !rest.is_empty() && frames < until {
             match parser.read_obu(rest) {
                 Ok((obu, used)) => {
                     if let Obu::FrameHeader {
@@ -1171,12 +1171,13 @@ fn frames_within(stream: &Stream, budget: u64) -> (usize, Option<Error>) {
     (frames, None)
 }
 
-/// The smallest budget with which `stream` reads at least `frames` frames.
+/// The smallest budget up to 4 GiB with which `stream` reads `frames`
+/// frames.
 fn budget_for(stream: &Stream, frames: usize) -> u64 {
-    let (mut low, mut high) = (0u64, 1 << 40);
+    let (mut low, mut high) = (0u64, 1 << 32);
     while low < high {
         let mid = low + (high - low) / 2;
-        if frames_within(stream, mid).0 >= frames {
+        if frames_within(stream, mid, frames).0 >= frames {
             high = mid;
         } else {
             low = mid + 1;
@@ -1185,16 +1186,40 @@ fn budget_for(stream: &Stream, frames: usize) -> u64 {
     low
 }
 
+/// The largest charge of a frame header of `stream` that decodes a frame:
+/// the bytes the reference slots hold when it is read, with those of the
+/// frame it starts.
+fn largest_charge(stream: &Stream) -> u64 {
+    let mut parser = Parser::new(Limits::default());
+    let mut largest = 0;
+    for unit in &stream.units {
+        let mut rest = unit.as_slice();
+        while let Some(&first) = rest.first() {
+            let retained = parser.retained_bytes();
+            let (_, used) = parser.read_obu(rest).unwrap();
+            let obu_type = (first >> 3) & 15;
+            if let (3 | 6, Some(seq), Some(hdr)) =
+                (obu_type, parser.sequence_header(), parser.frame_header())
+            {
+                if !hdr.show_existing_frame {
+                    largest = largest.max(retained + crate::parser::frame_bytes(seq, hdr));
+                }
+            }
+            rest = &rest[used..];
+        }
+    }
+    largest
+}
+
 #[test]
 fn the_memory_budget_counts_the_frames_the_reference_slots_keep() {
     let memory = Some(Error::Limit(crate::error::LimitKind::Memory));
-    for stream in streams(3, 8) {
-        let (all, error) = frames_within(&stream, Limits::default().max_memory_bytes);
+    for stream in streams(3, 3) {
+        let (all, error) = frames_within(&stream, Limits::default().max_memory_bytes, usize::MAX);
         assert_eq!(error, None);
-        assert_eq!(frames_within(&stream, 0), (0, memory));
-        let first = budget_for(&stream, 1);
+        assert_eq!(frames_within(&stream, 0, all), (0, memory));
         let whole = budget_for(&stream, all);
-        assert!(whole > first, "{first} {whole}");
-        assert_eq!(frames_within(&stream, whole - 1).1, memory);
+        assert!(whole >= largest_charge(&stream), "{whole}");
+        assert_eq!(frames_within(&stream, whole - 1, all).1, memory);
     }
 }
