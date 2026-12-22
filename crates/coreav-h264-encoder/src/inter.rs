@@ -6,6 +6,12 @@ use crate::motion::{Layout, Part};
 const SPLIT_SATD: u64 = 64;
 const SETTLED_SPLIT_SATD: u64 = 4 * SPLIT_SATD;
 const HEXAGON_ROUNDS: usize = 16;
+/// The most rounds of the eight-point refinement at each of half- and
+/// quarter-sample steps.
+const SUBPEL_ROUNDS: usize = 2;
+/// The positions one subpel search can score: its starts, the hexagon
+/// rounds and their final cross, and the subpel rounds.
+const SEARCH_POSITIONS: usize = 12 + 6 * HEXAGON_ROUNDS + 4 + 2 * SUBPEL_ROUNDS * 8;
 const NEAR_DIVISOR: u64 = 8;
 const FINALISTS: usize = 2;
 
@@ -455,7 +461,7 @@ pub(super) struct Search<'a> {
 type Ranked = (u64, u32, Mv);
 
 pub(super) struct Motions {
-    seen: [Option<Ranked>; 99],
+    seen: [Option<Ranked>; SEARCH_POSITIONS],
     len: usize,
     index: [(u32, u8); 256],
     stamp: u32,
@@ -473,7 +479,7 @@ pub(super) struct Motions {
 impl Motions {
     pub(super) fn new() -> Self {
         Self {
-            seen: [None; 99],
+            seen: [None; SEARCH_POSITIONS],
             len: 0,
             index: [(0, 0); 256],
             stamp: 1,
@@ -1128,17 +1134,31 @@ impl Search<'_> {
             self.probe(part, &points, predictor, motions)?;
         }
         let mut centre = motions.integer.ok_or(Error::Internal)?;
-        let steps: &[i32] = if near(motions) { &[2] } else { &[2, 1] };
-        for &step in steps {
-            let origin = centre.2;
-            let points = [(step, 0), (-step, 0), (0, step), (0, -step)].map(|(dx, dy)| Mv {
-                x: origin.x + dx,
-                y: origin.y + dy,
-            });
-            self.probe(part, &points, predictor, motions)?;
-            for mv in points {
-                if let Some(value) = motions.find(mv)? {
-                    centre = centre.min(value);
+        for step in [2, 1] {
+            for _ in 0..SUBPEL_ROUNDS {
+                let origin = centre.2;
+                let points = [
+                    (step, 0),
+                    (-step, 0),
+                    (0, step),
+                    (0, -step),
+                    (step, step),
+                    (-step, step),
+                    (step, -step),
+                    (-step, -step),
+                ]
+                .map(|(dx, dy)| Mv {
+                    x: origin.x + dx,
+                    y: origin.y + dy,
+                });
+                self.probe(part, &points, predictor, motions)?;
+                for mv in points {
+                    if let Some(value) = motions.find(mv)? {
+                        centre = centre.min(value);
+                    }
+                }
+                if centre.2 == origin {
+                    break;
                 }
             }
         }
@@ -2421,7 +2441,7 @@ mod tests {
         }
     }
 
-    const PART_PROBES: usize = 3 + 7 + 6 * HEXAGON_ROUNDS + 4 + 8;
+    const PART_PROBES: usize = 3 + 7 + 6 * HEXAGON_ROUNDS + 4 + 2 * SUBPEL_ROUNDS * 8;
 
     #[test]
     fn colocated_and_whole_block_seeds_reach_motion_beyond_the_pattern() {
@@ -2582,6 +2602,82 @@ mod tests {
             let chosen = best.unwrap().inter.unwrap();
             assert_eq!(chosen.layout, layout);
             assert_eq!(chosen.motion().unwrap(), inter.motion().unwrap());
+        }
+    }
+
+    #[test]
+    fn diagonal_half_and_quarter_sample_motion_is_found_exactly() {
+        let (width, height) = (64, 48);
+        let mut reference = [
+            FramePlane::new(width, height).unwrap(),
+            FramePlane::new(width / 2, height / 2).unwrap(),
+            FramePlane::new(width / 2, height / 2).unwrap(),
+        ];
+        for plane in &mut reference {
+            let width = plane.width;
+            for (p, sample) in plane.data.iter_mut().enumerate() {
+                let (x, y) = ((p % width) as f64, (p / width) as f64);
+                *sample = (128.0 + 60.0 * (x * 0.31).sin() + 50.0 * (y * 0.23).cos()
+                    - 15.0 * ((x + 2.0 * y) * 0.13).sin()) as u8;
+            }
+        }
+        let (mx, my) = (1, 1);
+        for target in [
+            Mv { x: 6, y: 2 },
+            Mv { x: -2, y: 6 },
+            Mv { x: 5, y: -3 },
+            Mv { x: -7, y: -1 },
+        ] {
+            let mut inter = Inter::new(Layout::Whole).unwrap();
+            inter.parts[0].mv = target;
+            let mut source = Tile::empty();
+            let mut csources = [Tile::empty(), Tile::empty()];
+            for (c, tile) in [&mut source].into_iter().chain(&mut csources).enumerate() {
+                predict(
+                    [Some(&Reference::of(&reference)), None],
+                    tile,
+                    inter.parts[0],
+                    mx,
+                    my,
+                    c,
+                )
+                .unwrap();
+            }
+            let decision = Decision {
+                source: &source,
+                csources: &csources,
+                context: MbContext {
+                    top: None,
+                    left: None,
+                    p_slice: true,
+                    b_slice: false,
+                },
+                contexts: &cabac::Contexts::new(28, 1).unwrap(),
+                qp: 28,
+                pending_skip: 0,
+            };
+            let search = Search {
+                reference: &Reference::of(&reference),
+                other: None,
+                list: 0,
+                decision: &decision,
+                border: Border::default(),
+                mx,
+                my,
+                previous: 0,
+                colocated: None,
+                hint: None,
+            };
+            let mut best = None;
+            search
+                .candidates_best(&mut best, &mut Error::Coefficient)
+                .unwrap();
+            let chosen = best.unwrap().inter.unwrap();
+            assert_eq!(
+                chosen.motion().unwrap(),
+                inter.motion().unwrap(),
+                "{target:?}"
+            );
         }
     }
 
