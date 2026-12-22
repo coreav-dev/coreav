@@ -140,8 +140,9 @@ fn what_is_not_inside_or_not_defined_is_refused_unwritten() {
         intra(62, 0, 2, 2, IntraMode::Dc),
         intra(0, 0, 7, 2, IntraMode::Dc),
         intra(0, 0, 1, 2, IntraMode::Dc),
-        intra(8, 8, 2, 2, IntraMode::Directional(0)),
-        intra(8, 8, 2, 2, IntraMode::Directional(270)),
+        intra(8, 8, 2, 2, IntraMode::Directional(35)),
+        intra(8, 8, 2, 2, IntraMode::Directional(213)),
+        intra(8, 8, 2, 2, IntraMode::Directional(267)),
         intra(8, 8, 2, 2, IntraMode::Filter(5)),
         Intra {
             max_x: 64,

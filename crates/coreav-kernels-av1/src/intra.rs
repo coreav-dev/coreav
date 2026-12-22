@@ -16,8 +16,8 @@ pub enum IntraMode {
     Dc,
     /// A directional mode with its angle `pAngle` in degrees,
     /// `Mode_To_Angle[ mode ] + angleDelta * ANGLE_STEP`: the directional
-    /// intra prediction process (7.11.2.4). The angle is above 0 and below
-    /// 270.
+    /// intra prediction process (7.11.2.4). The angle is 36 to 212, the
+    /// range those give.
     Directional(i32),
     /// `SMOOTH_PRED` (7.11.2.6).
     Smooth,
@@ -98,8 +98,8 @@ type Pred = [i64; 64 * 64];
 /// Returns `None`, writing nothing, when the block or a sample the process
 /// may read (up to `max_x` and `max_y`) is outside `plane`, a side is not
 /// 4 to 64 samples, a neighbour said to be available would be left of
-/// column 0 or above row 0, a directional angle is not above 0 and below
-/// 270, or a filter intra mode is above 4.
+/// column 0 or above row 0, a directional angle is not 36 to 212, or a
+/// filter intra mode is above 4.
 pub fn predict_intra<P: Pixel>(
     plane: &mut PlaneMut<'_, P>,
     intra: &Intra,
@@ -120,7 +120,7 @@ pub fn predict_intra<P: Pixel>(
         edge_filter,
     } = *intra;
     let valid_mode = match mode {
-        IntraMode::Directional(angle) => 0 < angle && angle < 270,
+        IntraMode::Directional(angle) => (36..=212).contains(&angle),
         IntraMode::Filter(m) => m < 5,
         _ => true,
     };
