@@ -337,6 +337,8 @@ class Syntax(unittest.TestCase):
         self.assertEqual([picture['active'] for picture in result if picture['type'] == 'P'], [1, 2, 3, 4])
         self.assertEqual([picture['references'] for picture in result if picture['type'] == 'P'],
                          [{}, {1: 1, 0: 1}, {2: 2, 0: 1, 1: 1}, {3: 1, 1: 1}])
+        result = p.inspect(b_stream(pictures((8, 'P', [inter(4, active=4)]))), 16, 16, 28, 9, b_pictures=2)
+        self.assertEqual(result[-2]['references'], {0: 4})
         with self.assertRaisesRegex(ValueError, 'ref_idx_l0'):
             p.inspect(b_stream(pictures((8, 'P', [inter(0, refs=(4,), active=4)]))), 16, 16, 28, 9, b_pictures=2)
         with self.assertRaisesRegex(ValueError, 'num_ref_idx_l0_active_minus1'):

@@ -337,8 +337,10 @@ class Picture:
             else:
                 count = (1, 2, 2)[t]
                 mode = ('P_L0_16x16', 'P_L0_16x8', 'P_L0_8x16')[t]
-            if active > 1:
-                self.references += [te(r, active) for _ in range(4 if t in (3, 4) else (1, 2, 2)[t])]
+            if t == 4:
+                self.references += [0] * 4
+            elif active > 1:
+                self.references += [te(r, active) for _ in range(4 if t == 3 else (1, 2, 2)[t])]
             for _ in range(count * 2):
                 bounded(r.se(), -32768, 32767, 'mvd_l0 syntax in quarter samples')
         if i16:
