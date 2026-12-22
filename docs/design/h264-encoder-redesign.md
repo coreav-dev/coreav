@@ -312,7 +312,7 @@ The partition search is paid for by predicting less while scoring, with output u
 - The motion search keeps the luma prediction of the vector it returns. The 16x16 and two-partition plans take their list 0 and list 1 SATD and samples from it, so a bi-predicted plan only averages the two.
 - The finalists take their plan's luma prediction and vector differences, and only chroma is predicted again.
 
-Against main, weighted BD-rate falls or stays the same on every input: A −0.52%, B 0.00%, C −0.04%, D −0.34% and E −1.24%, a mean of −0.43%. No plane loses. Against x264 medium with PSNR tuning, the weighted mean is +49.66%. Instructions are 0.957 of main's, and wall time is 0.990 at one thread (range 0.92 to 1.08) and 1.009 at default threads (0.97 to 1.08). E stays about 1.07 of main's wall time: its added cost is the partition search itself. The partitions alone, without the prediction reuse, took 1.040 of main's instructions and 1.034 and 1.037 of its wall time.
+Against main, weighted BD-rate falls or stays the same on every input: A −0.52%, B 0.00%, C −0.04%, D −0.34% and E −1.24%, a mean of −0.43%. No plane loses. Against x264 medium with PSNR tuning, the weighted mean is +49.88%. Instructions are 0.957 of main's, and wall time is 0.982 at one thread (range 0.90 to 1.07) and 1.009 at default threads (0.97 to 1.06). E stays about 1.07 of main's wall time: its added cost is the partition search itself. The partitions alone, without the prediction reuse, took 1.040 of main's instructions and 1.034 and 1.037 of its wall time.
 
 Variants measured with the same harness, against main before the level refinement and lookahead speed changes:
 
