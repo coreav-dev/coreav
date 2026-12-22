@@ -226,12 +226,14 @@ struct Plan {
     luma: Tile,
 }
 
-/// The prediction an exact evaluation takes instead of predicting again:
-/// luma, and Cb and Cr when known.
+/// What an exact evaluation takes instead of working it out again: the
+/// luma prediction, the Cb and Cr predictions when known, and whether the
+/// macroblock's vector differences are already derived.
 #[derive(Clone, Copy)]
 struct Known<'a> {
     luma: &'a Tile,
     chroma: Option<&'a [Tile; 2]>,
+    derived: bool,
 }
 
 impl Inter {
@@ -916,6 +918,7 @@ impl Search<'_> {
         let known = Known {
             luma: &luma,
             chroma: None,
+            derived: false,
         };
         self.evaluate(&mut candidate, &inter, None, known)?;
         Ok(candidate)
@@ -942,7 +945,29 @@ impl Search<'_> {
             ..
         } = slot;
         let inter = chosen.insert(inter.clone());
-        inter.derive(self.border)?;
+        if !known.derived {
+            inter.derive(self.border)?;
+        }
+        #[cfg(test)]
+        {
+            let mut derived = inter.clone();
+            derived.derive(self.border)?;
+            assert!(derived == *inter);
+            let mut fresh = (Tile::empty(), [Tile::empty(), Tile::empty()]);
+            let (fresh_luma, fresh_chroma) = &mut fresh;
+            let at = (self.mx, self.my);
+            predict_inter(self.refs(), inter, Some(fresh_luma), Some(fresh_chroma), at)?;
+            let area = |tile: &Tile, n: usize| {
+                (0..n)
+                    .flat_map(|y| (0..n).map(move |x| Tile::at(x, y)))
+                    .map(|at| tile.0[at])
+                    .collect::<Vec<_>>()
+            };
+            assert!(area(known.luma, 16) == area(fresh_luma, 16));
+            for (known, fresh) in known.chroma.into_iter().flatten().zip(fresh_chroma.iter()) {
+                assert!(area(known, 8) == area(fresh, 8));
+            }
+        }
         luma.mode = None;
         luma.modes = [2; 16];
         luma.dc = [0; 16];
@@ -1298,6 +1323,7 @@ impl Search<'_> {
                 let known = Known {
                     luma,
                     chroma: Some(chroma),
+                    derived: false,
                 };
                 match self.evaluate(slots.trial(), &skip, None, known) {
                     Ok(()) => {
@@ -1407,6 +1433,7 @@ impl Search<'_> {
             let known = Known {
                 luma: &plan.luma,
                 chroma: None,
+                derived: true,
             };
             match self.evaluate(slots.trial(), &plan.inter, ceiling, known) {
                 Ok(()) => slots.keep(),
@@ -1475,6 +1502,7 @@ impl Search<'_> {
         let known = Known {
             luma: &luma,
             chroma: None,
+            derived: false,
         };
         self.try_exact(slots, &inter, None, known, refusal)?;
         let kept = slots
@@ -1646,6 +1674,7 @@ impl Search<'_> {
             let known = Known {
                 luma,
                 chroma: Some(chroma),
+                derived: false,
             };
             if self.try_exact(slots, &skip, None, known, refusal)? {
                 let best = slots.best().ok_or(Error::Internal)?;
@@ -1756,6 +1785,7 @@ impl Search<'_> {
             let known = Known {
                 luma: &plan.luma,
                 chroma: None,
+                derived: true,
             };
             self.try_exact(slots, &plan.inter, ceiling, known, refusal)?;
         }
