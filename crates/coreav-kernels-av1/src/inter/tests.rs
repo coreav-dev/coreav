@@ -166,3 +166,11 @@ fn write_prediction_clips_and_stays_inside_the_plane() {
     assert_eq!(samples[4 * 8 + 2..4 * 8 + 5], [7, 1023, 1023]);
     assert_eq!(samples.iter().filter(|&&s| s != 0).count(), 4);
 }
+
+#[test]
+fn a_stride_whose_rows_overflow_writes_nothing() {
+    let mut samples = vec![0u8; 4 * 4];
+    let mut plane = PlaneMut::new(&mut samples, 4, 4, 4).unwrap();
+    assert!(write_prediction(&mut plane, 0, 0, 1, 2, &[9], usize::MAX, BitDepth::Eight).is_none());
+    assert!(samples.iter().all(|&s| s == 0));
+}

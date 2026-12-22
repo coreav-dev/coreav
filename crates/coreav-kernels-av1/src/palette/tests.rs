@@ -35,3 +35,22 @@ fn an_index_past_the_palette_or_a_block_outside_the_plane_writes_nothing() {
     );
     assert!(samples.iter().all(|&s| s == 0));
 }
+
+#[test]
+fn a_stride_whose_rows_overflow_writes_nothing() {
+    let mut samples = vec![0u8; 4 * 4];
+    let mut plane = PlaneMut::new(&mut samples, 4, 4, 4).unwrap();
+    let refused = predict_palette(
+        &mut plane,
+        0,
+        0,
+        1,
+        2,
+        &[9],
+        &[0],
+        usize::MAX,
+        BitDepth::Eight,
+    );
+    assert!(refused.is_none());
+    assert!(samples.iter().all(|&s| s == 0));
+}

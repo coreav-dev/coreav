@@ -201,6 +201,16 @@ impl<'a, P: Pixel> Plane<'a, P> {
     }
 }
 
+/// Whether `len` samples hold `h` rows of `w` samples whose starts are
+/// `stride` apart.
+fn holds_rows(len: usize, w: usize, h: usize, stride: usize) -> bool {
+    h == 0
+        || (h - 1)
+            .checked_mul(stride)
+            .and_then(|start| start.checked_add(w))
+            .is_some_and(|end| end <= len)
+}
+
 /// `Round2( x, n )` (section 4.7).
 fn round2(x: i64, n: u32) -> i64 {
     if n == 0 { x } else { (x + (1 << (n - 1))) >> n }

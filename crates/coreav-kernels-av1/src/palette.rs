@@ -1,6 +1,6 @@
 //! The palette prediction process (section 7.11.4).
 
-use crate::{BitDepth, Pixel, PlaneMut};
+use crate::{BitDepth, Pixel, PlaneMut, holds_rows};
 
 /// Sets the `w` by `h` samples of `plane` at `(x, y)` to `palette[ map[ i ][
 /// j ] ]`, where `map[ i ][ j ]` is `map[ i * stride + j ]` (the palette
@@ -22,7 +22,7 @@ pub fn predict_palette<P: Pixel>(
     stride: usize,
     bit_depth: BitDepth,
 ) -> Option<()> {
-    if !plane.holds(x, y, w, h) || w > stride || h > 0 && map.len() < (h - 1) * stride + w {
+    if !plane.holds(x, y, w, h) || w > stride || !holds_rows(map.len(), w, h, stride) {
         return None;
     }
     let indices = |i: usize| map.get(i * stride..i * stride + w).unwrap_or_default();

@@ -2,7 +2,7 @@
 //! reference, with the rounding variables of 7.11.3.2.
 
 use crate::tables::SUBPEL_FILTERS;
-use crate::{BitDepth, Pixel, Plane, PlaneMut, round2};
+use crate::{BitDepth, Pixel, Plane, PlaneMut, holds_rows, round2};
 
 /// `interp_filter`: the interpolation filter of one direction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,7 +153,7 @@ pub fn write_prediction<P: Pixel>(
     stride: usize,
     bit_depth: BitDepth,
 ) -> Option<()> {
-    if !plane.holds(x, y, w, h) || w > stride || h > 0 && pred.len() < (h - 1) * stride + w {
+    if !plane.holds(x, y, w, h) || w > stride || !holds_rows(pred.len(), w, h, stride) {
         return None;
     }
     for i in 0..h {
