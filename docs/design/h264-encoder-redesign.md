@@ -370,14 +370,14 @@ Against x264 medium with PSNR tuning, the weighted mean falls from +49.88% to +4
 The B pictures of a run are coded at the same time, because each depends only on the two reference pictures around it.
 
 - One set of workers takes rows from the run's pictures in turn: the first row of each picture, then the second row of each, and so on. A row still waits only for the rows above it in its own picture, so a row of one picture runs while another picture's row waits on its dependency, and the end of one picture overlaps the start of the next.
-- The caller codes the rows of every picture in that order, and each picture keeps its own entropy coder, reconstruction planes and decisions. Streams and reconstructions do not depend on the worker count. A failure is reported for the earliest picture in output order that failed, as when the pictures were coded one after another.
+- The caller codes the rows of every picture in that order, and each picture keeps its own entropy coder, reconstruction planes and decisions. Streams and reconstructions do not depend on the worker count. The earliest picture in output order that fails decides the error, through every stage from the search seeds to the byte limits, as when the pictures were coded one after another.
 - With one worker the pictures are coded one after another, as before, so that each picture's decisions are recycled before the next starts.
-- The number of motion vectors of the last macroblock of one picture no longer carries into the first macroblock of the next. A macroblock at either end of a row already counts its neighbour as eight vectors, so the last macroblock of a picture has at most eight and the carried count never changed a decision.
+- The number of motion vectors of the last macroblock of one picture no longer carries into the first macroblock of the next. A macroblock at either end of a row already counts its neighbour as eight vectors, so the selected last macroblock of a picture has at most eight and the carried count never changed a decision.
 - A run of three B pictures keeps three pictures' decisions and planes at once: about 38 MB of decisions per picture at 1920x1080, and three reconstruction planes per picture instead of one set for the whole run.
 
 Counted on main before building, with a timer around each stage, on one GitHub Actions host (AMD EPYC 9V74, four logical CPUs): at default threads B pictures took 26 to 44% of the wall time and sped up less than P pictures over one thread (A 1.57 against 1.77, C 1.44 to 1.70 against 1.96 to 2.14, E 2.27 to 2.38 against 2.43 to 2.46). B and E hold one B picture per run, so only A, C and D can gain.
 
-Two A/B runs against main, interleaved calls, medians of nine per arm, wall time ratio:
+Two A/B runs against main, interleaved calls, medians of nine per arm, ratio of the driver's own encode interval (process start and file writes excluded):
 
 | Run | Threads | A-22 | A-28 | B-22 | B-28 | C-22 | C-28 | D-22 | D-28 | E-22 | E-28 | Geometric mean |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|

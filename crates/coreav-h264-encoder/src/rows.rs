@@ -143,14 +143,17 @@ pub(super) struct Sources<'a> {
 /// Decides the macroblocks of independent pictures, each from its source
 /// picture, slice and reference pictures, with rows of different pictures
 /// running at the same time. `consume` and `prepare` receive a picture's
-/// index in `pictures`.
+/// index in `pictures`. Returns the decisions of the pictures before the
+/// first that failed, and that picture's failure.
 pub(super) fn decide(
     e: &Encoder,
     pictures: &[(Picture<'_>, syntax::Slice, Sources<'_>)],
     consume: impl FnMut(usize, usize, &[OnceLock<Slot>]) -> Result<()>,
     prepare: impl Fn(usize, &[OnceLock<Slot>]) -> Result<()> + Sync,
-) -> Result<Vec<Vec<OnceLock<Slot>>>> {
+) -> (Vec<Vec<OnceLock<Slot>>>, Result<()>) {
     let width = e.coded_width / 16;
+    #[cfg(test)]
+    let refused = crate::tests::REFUSED_B_ORDER.get();
     crate::wavefront::fill(
         width,
         e.coded_height / 16,
@@ -158,6 +161,10 @@ pub(super) fn decide(
         e.threads,
         |workspace: &mut Workspace, picture, address, table| {
             let &(input, slice, sources) = pictures.get(picture).ok_or(Error::Internal)?;
+            #[cfg(test)]
+            if address == 0 && slice.b && Some(slice.order) == refused {
+                return Err(Error::Allocation);
+            }
             let (mx, my) = (address % width, address / width);
             let neighbours = Neighbours::at(table, address, width)?;
             let border = Border {
@@ -356,9 +363,9 @@ mod tests {
             )],
             |_, _, _| Ok(()),
             |_, _| Ok(()),
-        )
-        .unwrap();
-        let table = &mut tables[0];
+        );
+        tables.1.unwrap();
+        let table = &mut tables.0[0];
         let address = 5;
         assert!(Neighbours::at(table, address, 4).is_ok());
         for dependency in [4, 1, 0, 2] {

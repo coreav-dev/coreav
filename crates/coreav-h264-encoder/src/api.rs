@@ -722,43 +722,66 @@ impl Encoder {
         if held.is_empty() {
             return Ok((units, (bytes, frame_num), (spares, motion)));
         }
-        let mut hints = Vec::new();
-        hints
-            .try_reserve_exact(held.len())
-            .map_err(|_| Error::Allocation)?;
-        for held in held {
-            let mut backward = Vec::new();
-            held.lowres.search(&look.lowres, &mut backward)?;
-            hints.push(self.hints(&held.lowres, &held.forward, &backward)?);
-        }
         let refs = [
             Some(self.reference.as_ref().ok_or(Error::Internal)?),
             Some(&*store.ok_or(Error::Internal)?),
         ];
         let first = index - held.len() as u64;
+        let mut hints = Vec::new();
+        hints
+            .try_reserve_exact(held.len())
+            .map_err(|_| Error::Allocation)?;
         let mut jobs = Vec::new();
         jobs.try_reserve_exact(held.len())
             .map_err(|_| Error::Allocation)?;
-        for ((presentation, held), hints) in (first..).zip(held).zip(&hints) {
-            let input = self.view(held)?;
-            jobs.push(codec::Job {
-                input,
-                slice: syntax::Slice {
-                    idr: false,
-                    b: true,
-                    id: self.next_idr_id,
-                    frame_num,
-                    order: order(presentation)?,
-                    qp: crate::rate::picture_qp(self.settings.rate_mode, input.y, false, true)?,
-                },
-                refs,
-                colocated: &motion,
-                hints,
-                spare: spares.pop(),
-                reference: None,
-            });
+        let mut prepared = Ok(());
+        for held in held {
+            let mut backward = Vec::new();
+            match held
+                .lowres
+                .search(&look.lowres, &mut backward)
+                .and_then(|_| self.hints(&held.lowres, &held.forward, &backward))
+            {
+                Ok(seeds) => hints.push(seeds),
+                Err(error) => {
+                    prepared = Err(error);
+                    break;
+                }
+            }
         }
-        for (presentation, encoded) in (first..).zip(codec::pictures(self, jobs)?) {
+        for ((presentation, held), hints) in (first..).zip(held).zip(&hints) {
+            let job = (|| {
+                let input = self.view(held)?;
+                Ok(codec::Job {
+                    input,
+                    slice: syntax::Slice {
+                        idr: false,
+                        b: true,
+                        id: self.next_idr_id,
+                        frame_num,
+                        order: order(presentation)?,
+                        qp: crate::rate::picture_qp(self.settings.rate_mode, input.y, false, true)?,
+                    },
+                    refs,
+                    colocated: &motion,
+                    hints,
+                    spare: None,
+                    reference: None,
+                })
+            })();
+            match job {
+                Ok(mut job) => {
+                    job.spare = spares.pop();
+                    jobs.push(job);
+                }
+                Err(error) => {
+                    prepared = Err(error);
+                    break;
+                }
+            }
+        }
+        let (encoded, coded) = codec::pictures(self, jobs);
+        for (presentation, encoded) in (first..).zip(encoded) {
             units.push(self.unit(
                 encoded.nal,
                 false,
@@ -768,6 +791,7 @@ impl Encoder {
             )?);
             spares.push(encoded.planes);
         }
+        coded.and(prepared)?;
         Ok((units, (bytes, frame_num), (spares, motion)))
     }
 

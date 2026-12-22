@@ -2185,19 +2185,33 @@ pub(crate) struct Job<'a> {
     pub(crate) reference: Option<&'a mut Reference>,
 }
 
-/// Codes pictures that do not depend on each other, sharing the workers.
-/// One worker codes them one at a time, so that each picture's decisions
-/// are recycled before the next picture starts.
-pub(crate) fn pictures(e: &Encoder, jobs: Vec<Job<'_>>) -> Result<Vec<EncodedPicture>> {
+/// Codes pictures that do not depend on each other, sharing the workers,
+/// and returns those coded before the first that failed, in order, with that
+/// picture's failure. One worker codes them one at a time, so that each
+/// picture's decisions are recycled before the next picture starts.
+pub(crate) fn pictures(e: &Encoder, jobs: Vec<Job<'_>>) -> (Vec<EncodedPicture>, Result<()>) {
+    let mut encoded = Vec::new();
+    let failure = code(e, jobs, &mut encoded);
+    (encoded, failure)
+}
+
+/// Codes one picture.
+pub(crate) fn picture(e: &Encoder, job: Job<'_>) -> Result<EncodedPicture> {
+    let mut encoded = Vec::new();
+    code(e, vec![job], &mut encoded)?;
+    encoded.pop().ok_or(Error::Internal)
+}
+
+/// [`pictures`] into `encoded`.
+fn code(e: &Encoder, jobs: Vec<Job<'_>>, encoded: &mut Vec<EncodedPicture>) -> Result<()> {
+    encoded
+        .try_reserve_exact(jobs.len())
+        .map_err(|_| Error::Allocation)?;
     if e.threads == 1 && jobs.len() > 1 {
-        let mut encoded = Vec::new();
-        encoded
-            .try_reserve_exact(jobs.len())
-            .map_err(|_| Error::Allocation)?;
         for job in jobs {
             encoded.push(picture(e, job)?);
         }
-        return Ok(encoded);
+        return Ok(());
     }
     let luma = (e.coded_width, e.coded_height);
     let chroma = (e.coded_width / 2, e.coded_height / 2);
@@ -2223,52 +2237,68 @@ pub(crate) fn pictures(e: &Encoder, jobs: Vec<Job<'_>>) -> Result<Vec<EncodedPic
     outputs
         .try_reserve_exact(count)
         .map_err(|_| Error::Allocation)?;
+    let mut prepared = Ok(());
     for job in jobs {
-        let planes = match job.spare {
-            Some(planes)
-                if planes
-                    .iter()
-                    .map(|p| (p.width, p.height))
-                    .eq([luma, chroma, chroma]) =>
-            {
-                planes
-            }
-            _ => [
-                FramePlane::new(luma.0, luma.1)?,
-                FramePlane::new(chroma.0, chroma.1)?,
-                FramePlane::new(chroma.0, chroma.1)?,
-            ],
+        let setup = || -> Result<_> {
+            let planes = match job.spare {
+                Some(planes)
+                    if planes
+                        .iter()
+                        .map(|p| (p.width, p.height))
+                        .eq([luma, chroma, chroma]) =>
+                {
+                    planes
+                }
+                _ => [
+                    FramePlane::new(luma.0, luma.1)?,
+                    FramePlane::new(chroma.0, chroma.1)?,
+                    FramePlane::new(chroma.0, chroma.1)?,
+                ],
+            };
+            let mut motion = Vec::new();
+            motion
+                .try_reserve_exact(macroblocks)
+                .map_err(|_| Error::Allocation)?;
+            let mut writer = Bits::new(e.limits.access_unit_bytes);
+            syntax::slice(&mut writer, e, job.slice, true)?;
+            let mut coded = Vec::new();
+            coded
+                .try_reserve_exact(mb_width * mb_height)
+                .map_err(|_| Error::Allocation)?;
+            let output = PictureSyntax {
+                engine: cabac::Engine::new(
+                    job.slice.qp,
+                    usize::from(!job.slice.idr),
+                    e.limits.access_unit_bytes,
+                )?,
+                coded,
+                overflow: false,
+                motion,
+            };
+            Ok((writer, planes, output))
         };
-        let mut motion = Vec::new();
-        motion
-            .try_reserve_exact(macroblocks)
-            .map_err(|_| Error::Allocation)?;
-        let mut writer = Bits::new(e.limits.access_unit_bytes);
-        syntax::slice(&mut writer, e, job.slice, true)?;
-        let mut coded = Vec::new();
-        coded
-            .try_reserve_exact(mb_width * mb_height)
-            .map_err(|_| Error::Allocation)?;
-        outputs.push(PictureSyntax {
-            engine: cabac::Engine::new(
-                job.slice.qp,
-                usize::from(!job.slice.idr),
-                e.limits.access_unit_bytes,
-            )?,
-            coded,
-            overflow: false,
-            motion,
-        });
-        sources.push((
-            job.input,
-            job.slice,
-            rows::Sources {
-                refs: job.refs,
-                colocated: job.colocated,
-                hints: job.hints,
-            },
-        ));
-        coding.push((writer, planes, job.reference));
+        match setup() {
+            Ok((writer, planes, output)) => {
+                outputs.push(output);
+                sources.push((
+                    job.input,
+                    job.slice,
+                    rows::Sources {
+                        refs: job.refs,
+                        colocated: job.colocated,
+                        hints: job.hints,
+                    },
+                ));
+                coding.push((writer, planes, job.reference));
+            }
+            Err(error) => {
+                prepared = Err(error);
+                break;
+            }
+        }
+    }
+    if sources.is_empty() {
+        return prepared;
     }
     let slice_of = |picture: usize| {
         sources
@@ -2276,9 +2306,13 @@ pub(crate) fn pictures(e: &Encoder, jobs: Vec<Job<'_>>) -> Result<Vec<EncodedPic
             .map(|&(_, slice, _)| slice)
             .ok_or(Error::Internal)
     };
-    let (coding, candidates) = if e.threads == 1 {
+    let mut finished = Vec::new();
+    finished
+        .try_reserve_exact(count)
+        .map_err(|_| Error::Allocation)?;
+    let (candidates, decided, finishing) = if e.threads == 1 {
         let mut coding = coding;
-        let candidates = rows::decide(
+        let (candidates, decided) = rows::decide(
             e,
             &sources,
             |picture, row, candidates| {
@@ -2305,19 +2339,19 @@ pub(crate) fn pictures(e: &Encoder, jobs: Vec<Job<'_>>) -> Result<Vec<EncodedPic
                 Ok(())
             },
             |_, _| Ok(()),
-        )?;
-        for (_, planes, reference) in &mut coding {
-            if let Some(reference) = reference {
-                for (mut rows, plane) in reference.rows().into_iter().zip(planes.iter()) {
-                    rows.take(plane, plane.height)?;
+        );
+        let finishing = (|| {
+            for ((writer, planes, reference), _) in coding.into_iter().zip(&candidates) {
+                if let Some(reference) = reference {
+                    for (mut rows, plane) in reference.rows().into_iter().zip(planes.iter()) {
+                        rows.take(plane, plane.height)?;
+                    }
                 }
+                finished.push((writer, planes));
             }
-        }
-        let coding: Vec<_> = coding
-            .into_iter()
-            .map(|(writer, planes, _)| (writer, planes))
-            .collect();
-        (coding, candidates)
+            Ok(())
+        })();
+        (candidates, decided, finishing)
     } else {
         let mut writers = Vec::new();
         let mut shared = Vec::new();
@@ -2341,7 +2375,7 @@ pub(crate) fn pictures(e: &Encoder, jobs: Vec<Job<'_>>) -> Result<Vec<EncodedPic
                 })
             }));
         }
-        let candidates = rows::decide(
+        let (candidates, decided) = rows::decide(
             e,
             &sources,
             |picture, row, candidates| {
@@ -2369,35 +2403,34 @@ pub(crate) fn pictures(e: &Encoder, jobs: Vec<Job<'_>>) -> Result<Vec<EncodedPic
                 }
                 Ok(())
             },
-        )?;
-        let mut coding = Vec::new();
-        coding
-            .try_reserve_exact(count)
-            .map_err(|_| Error::Allocation)?;
-        for ((picture, (writer, planes)), candidates) in
-            writers.into_iter().zip(shared).enumerate().zip(&candidates)
-        {
-            let slice = slice_of(picture)?;
-            let [y, cb, cr] = planes.map(|plane| plane.into_inner().map_err(|_| Error::Internal));
-            let mut planes = [y?, cb?, cr?];
-            for (component, plane) in planes.iter_mut().enumerate() {
-                plane.advance(e, slice, candidates, component)?;
-                if plane.next_row != mb_height
-                    || plane.reference.as_ref().is_some_and(|r| !r.complete())
-                {
-                    return Err(Error::Internal);
+        );
+        let finishing = (|| {
+            for ((picture, (writer, planes)), candidates) in
+                writers.into_iter().zip(shared).enumerate().zip(&candidates)
+            {
+                let slice = slice_of(picture)?;
+                let [y, cb, cr] =
+                    planes.map(|plane| plane.into_inner().map_err(|_| Error::Internal));
+                let mut planes = [y?, cb?, cr?];
+                for (component, plane) in planes.iter_mut().enumerate() {
+                    plane.advance(e, slice, candidates, component)?;
+                    if plane.next_row != mb_height
+                        || plane.reference.as_ref().is_some_and(|r| !r.complete())
+                    {
+                        return Err(Error::Internal);
+                    }
                 }
+                finished.push((writer, planes.map(|plane| plane.plane)));
             }
-            coding.push((writer, planes.map(|plane| plane.plane)));
-        }
-        (coding, candidates)
+            Ok(())
+        })();
+        (candidates, decided, finishing)
     };
-    let mut encoded = Vec::new();
-    encoded
-        .try_reserve_exact(count)
-        .map_err(|_| Error::Allocation)?;
-    for (((picture, (writer, planes)), output), candidates) in
-        coding.into_iter().enumerate().zip(outputs).zip(candidates)
+    for (((picture, (writer, planes)), output), candidates) in finished
+        .into_iter()
+        .enumerate()
+        .zip(outputs)
+        .zip(candidates)
     {
         let slice = slice_of(picture)?;
         let visible = e.settings.width * e.settings.height * 3 / 2;
@@ -2441,12 +2474,7 @@ pub(crate) fn pictures(e: &Encoder, jobs: Vec<Job<'_>>) -> Result<Vec<EncodedPic
             motion: output.motion,
         });
     }
-    Ok(encoded)
-}
-
-/// Codes one picture.
-pub(crate) fn picture(e: &Encoder, job: Job<'_>) -> Result<EncodedPicture> {
-    pictures(e, vec![job])?.pop().ok_or(Error::Internal)
+    finishing.and(decided).and(prepared)
 }
 
 #[cfg(test)]
@@ -2600,15 +2628,14 @@ mod tests {
                 colocated: &[],
                 hints: &[],
             };
-            let mut candidates = rows::decide(
+            let mut decided = rows::decide(
                 &encoder,
                 &[(input, slice, sources)],
                 |_, _, _| Ok(()),
                 |_, _| Ok(()),
-            )
-            .unwrap()
-            .pop()
-            .unwrap();
+            );
+            decided.1.unwrap();
+            let mut candidates = decided.0.pop().unwrap();
             let delayed = candidates[7].take().unwrap();
             for (component, reference) in expected.planes.iter().enumerate() {
                 let mut output = PlaneRows {

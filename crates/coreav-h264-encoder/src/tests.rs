@@ -13,6 +13,7 @@ std::thread_local! {
     pub(crate) static MIXED_B: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     pub(crate) static MIXED_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     pub(crate) static MIXED_FORCED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(crate) static REFUSED_B_ORDER: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 /// Codes every picture of a fixed GOP as an IDR or P picture, for tests of
@@ -1980,6 +1981,57 @@ fn a_failed_b_picture_keeps_its_group_waiting_and_changes_no_sequence_state() {
             assert_eq!(lengths.last(), Some(&1));
         }
     }
+}
+
+#[test]
+fn an_earlier_b_picture_failure_wins_over_a_later_one_at_every_worker_count() {
+    let (width, height) = (96, 64);
+    let mut s = settings(width, height, 26);
+    s.gop = Gop::Fixed { idr_interval: 32 };
+    let frames: Vec<_> = (0..8).map(|t| moving_frame(0, width, height, t)).collect();
+    let mut control = Encoder::with_threads(s, Limits::default(), 1).unwrap();
+    let mut total = 0;
+    let size = |unit: &AccessUnit| unit.nals.iter().map(Vec::len).sum::<usize>() as u64;
+    for (call, raw) in frames.iter().enumerate() {
+        let units = control.encode(raw_picture(raw, width, height)).unwrap();
+        if units.len() == 4 {
+            for threads in [1, 2, 3, 8] {
+                for (refused, budget, expected) in [
+                    (None, Some(1), Error::Limit),
+                    (Some(2), None, Error::Allocation),
+                    (Some(2), Some(1), Error::Limit),
+                    (Some(1), Some(2), Error::Allocation),
+                    (Some(3), Some(2), Error::Limit),
+                ] {
+                    let mut encoder = Encoder::with_threads(s, Limits::default(), threads).unwrap();
+                    for frame in &frames[..call] {
+                        encoder.encode(raw_picture(frame, width, height)).unwrap();
+                    }
+                    if let Some(coded) = budget {
+                        encoder.limits.total_bytes =
+                            total + units[..coded].iter().map(size).sum::<u64>();
+                    }
+                    REFUSED_B_ORDER.set(refused.map(|b: usize| units[b].presentation as u32));
+                    let error = encoder.encode(raw_picture(raw, width, height)).unwrap_err();
+                    REFUSED_B_ORDER.set(None);
+                    assert_eq!(
+                        error, expected,
+                        "{threads} threads, refused {refused:?}, budget {budget:?}"
+                    );
+                    encoder.limits.total_bytes = Limits::default().total_bytes;
+                    let retried = encoder.encode(raw_picture(raw, width, height)).unwrap();
+                    assert_eq!(retried.len(), units.len());
+                    for (a, b) in retried.iter().zip(&units) {
+                        assert_eq!(a.nals, b.nals);
+                        assert_eq!(a.reconstruction, b.reconstruction);
+                    }
+                }
+            }
+            return;
+        }
+        total += units.iter().map(size).sum::<u64>();
+    }
+    panic!("the fixture coded no run of three B pictures");
 }
 
 #[test]
