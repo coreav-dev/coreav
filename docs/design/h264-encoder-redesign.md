@@ -421,6 +421,19 @@ Variants measured with the lab harness on A to E, weighted BD-rate against main 
 
 Offsets 5 and 6 sit in the flat part, one step from where D loses. B and E keep runs of one, so they do not change. A lower run-length threshold (B pictures below a sixth to an eighth of the reference picture's bytes) gains more on C and D but loses 1.7 to 3.2% on E. Forcing runs of three everywhere loses on E with or without reference B pictures (+9.74% without, +4.98% with).
 
+One reference run beside main, BD-rate against main per input and plane, percent:
+
+| Input | Y | U | V | Weighted |
+|---|---:|---:|---:|---:|
+| A | −0.76 | −1.13 | −1.22 | −0.79 |
+| B | 0.00 | 0.00 | 0.00 | 0.00 |
+| C | −7.28 | −7.89 | −7.89 | −7.41 |
+| D | −1.60 | −6.12 | −5.81 | −2.41 |
+| E | 0.00 | 0.00 | 0.00 | 0.00 |
+| Mean | −1.93 | −3.03 | −2.98 | −2.12 |
+
+Against x264 medium with PSNR tuning, the weighted mean is +42.37% (Y +47.20%), from +45.49% in the run for [adaptive B pictures](#adaptive-b-pictures). Instructions are 0.969 of main's, and wall time is 0.977 at one thread (0.89 to 1.02) and 0.991 at default threads (0.94 to 1.01): the outer B pictures, coded coarser, carry fewer coefficients, which outweighs coding the middle B picture alone.
+
 ### Level refinement speed
 
 Level refinement of the winning candidate was 6.1 to 19.8% of instructions inclusive (E-22 the most), counted on main with its parts split into separate functions. It now repeats less of the work that does not depend on the level a trial tries:

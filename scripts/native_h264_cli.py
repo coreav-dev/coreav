@@ -1033,7 +1033,8 @@ def verify(args):
     rounded = source('rounded-clock', rate='30000/1001', extra=('-video_track_timescale', '1000'))
     compare(rounded, (), 'rounded-clock')
     for label, timescale, reordered in (('wide-clock', 1_200_000_000, False), ('signed-clock', 600_000_000, False),
-                                        ('four-gap-clock', 300_000_000, False), ('narrow-clock', 250_000_000, True)):
+                                        ('four-gap-clock', 300_000_000, False), ('five-gap-clock', 250_000_000, False),
+                                        ('narrow-clock', 200_000_000, True)):
         generated = source(label + '-source', rate='1/2', extra=('-use_editlist', '0', '-video_track_timescale', '1000000000'))
         clock = root / f'{label}.mp4'
         clock.write_bytes(media_clock(generated.read_bytes(), timescale, 2 * timescale))
