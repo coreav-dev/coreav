@@ -1,6 +1,6 @@
 # AV1 decoding
 
-Status: In progress (milestone 2). This note is the plan of CoreAV's own AV1 decoder. Code: `crates/coreav-av1` (parsing, entropy decoding, control code), which holds milestone 1's OBU, sequence header and frame header reader and milestone 2's symbol decoder and default CDFs; `crates/coreav-kernels-av1` (pixel kernels) and `crates/coreav-backend-av1` (the decode-boundary backend) arrive with later milestones. Like the native H.264, HEVC and VP9 decoders, it reaches users only through an opt-in backend of the decode boundary (`docs/design/decode.md`), never in a default build.
+Status: In progress (milestone 2). This note is the plan of CoreAV's own AV1 decoder. Code: `crates/coreav-av1` (parsing, entropy decoding, control code), which holds milestone 1's OBU, sequence header and frame header reader and milestone 2's symbol decoder, default CDFs and the tile decoding of intra frames without screen content tools; `crates/coreav-kernels-av1` (pixel kernels) and `crates/coreav-backend-av1` (the decode-boundary backend) arrive with later milestones. Like the native H.264, HEVC and VP9 decoders, it reaches users only through an opt-in backend of the decode boundary (`docs/design/decode.md`), never in a default build.
 
 ## What this is
 
@@ -49,8 +49,10 @@ coreav-av1                      safe Rust, forbid(unsafe_code)
   symbol      the symbol decoder and CDF adaptation (8.2)
   cdf         the default CDF tables and the frame's CDF arrays (generated
               from 9.4 and the semantics of 6.8.2)
-  block       partition, mode info, palette, intrabc, segment ids, cdef and
-              delta syntax, transform size and type (5.11)
+  tables      the specification's other constant tables: block geometry,
+              modes, scans, coefficient contexts, restoration (generated)
+  tile        decode_tile: partition, mode info, palette, intrabc, segment
+              ids, cdef and delta syntax, transform size and type (5.11)
   coeffs      coefficients, scans and their contexts; dequantization (5.11.39, 7.12)
   mvpred      reference MV stacks and motion field estimation (7.9, 7.10)
   recon       prediction and reconstruction control (7.11 to 7.13)
@@ -92,10 +94,10 @@ Each row is one or more pull requests, each reviewed independently. A milestone'
 |---|---|---|---|
 | 0 | This note | with 1 | Review |
 | 1 | OBUs and headers: the crate skeleton, limits and errors; every descriptor; OBU framing and operating-point selection; the sequence header; the complete uncompressed frame header with the reference state it reads and writes (7.20, 7.21), `set_frame_refs`, superres, skip mode, global motion and film grain parameters; tile group and tile list headers; metadata OBUs; the stream manifest and harness; a `headers` fuzz target | 1 | G1 below |
-| 2 | Entropy decoding of intra frames: the symbol decoder and its exit process, the default CDFs generated from the specification, CDF adaptation, saving, loading and the frame end update; partition and intra mode info, palette, intrabc syntax, segment ids, skip, CDEF and delta syntax, transform size and type, coefficients | 2 | G2: every tile of every intra frame of the streams decodes and its exit process (8.2.4) finds the padding the specification requires |
+| 2 | Entropy decoding of intra frames: the symbol decoder and its exit process, the default CDFs generated from the specification, CDF adaptation; partition and intra mode info, palette, intrabc syntax, segment ids, skip, CDEF and delta syntax, transform size and type, coefficients | 3 | G2: every tile of every intra frame of the streams decodes and its exit process (8.2.4) finds the padding the specification requires |
 | 3 | Intra reconstruction: dequantization and quantizer matrices, every inverse transform, every intra predictor with edge filtering and upsampling, CFL, palette, filter intra, intra block copy | 2 to 3 | G3: every intra frame of the registered generated streams whose in-loop filters are off equals the oracle's MD5 |
 | 4 | In-loop filters: deblocking, CDEF, superres upscaling, loop restoration (Wiener and self-guided) | 2 | G4: every intra frame of the streams milestones 2 to 4 cover (8-bit 4:2:0, no film grain, no layers, low-overhead format) equals the oracle's MD5 |
-| 5 | Inter frames: motion field estimation and reference MV stacks, inter mode info, every interpolation filter with reference scaling, compound modes (average, distance, wedge, difference), inter-intra, OBMC, local and global warp, skip mode, frame-end CDF update, reference update | 4 to 5 | G5: bar C1 on the streams milestones 2 to 5 cover (8-bit 4:2:0, no film grain, no layers, low-overhead format, no `show_existing_frame` of a key frame) |
+| 5 | Inter frames: CDF saving, loading and the frame end update, motion field estimation and reference MV stacks, inter mode info, every interpolation filter with reference scaling, compound modes (average, distance, wedge, difference), inter-intra, OBMC, local and global warp, skip mode, frame-end CDF update, reference update | 4 to 5 | G5: bar C1 on the streams milestones 2 to 5 cover (8-bit 4:2:0, no film grain, no layers, low-overhead format, no `show_existing_frame` of a key frame) |
 | 6 | Everything else: 10 and 12 bits, 4:4:4, 4:2:2 and monochrome, film grain synthesis, Annex B, operating points and layers, `show_existing_frame` of key frames | 2 | Bar C1 on every stream, film grain applied as the oracle applies it |
 | B | The backend: `coreav-backend-av1`, the `native-av1` feature of the CLI and `tools/decode-oracle`, a keyframe-only mode, the boundary's limits, a backend fuzz target | 1 | Bars C1, C2 and C4 |
 | 7 | Threading: tiles, then deblocking, CDEF and restoration by superblock rows, then frames in flight with per-row progress | 2 to 3 | Output identical to one thread at every thread count; speed checkpoint |
@@ -123,7 +125,7 @@ For headers (milestone 1), the oracle's `trace_headers` bitstream filter prints 
 
 ### Milestone 2: tile data
 
-The first pull request adds the symbol decoder and the CDFs; the second decodes tiles with them and passes G2.
+The first pull request adds the symbol decoder and the CDFs. The second decodes the tiles of intra frames that do not allow screen content tools, with the constant tables they need generated from the specification. The third adds palette and intra block copy, whose reference MV stack (7.10.2) it builds, and passes G2.
 
 **The symbol decoder** (`symbol`) follows 8.2.2 to 8.2.6 with the specification's variables, on one tile's bytes. It reads no bit past them: past the end it uses the zero bits the specification supplies, and the exit process fails a tile that used more than 14 of them, whose trailing one bit is zero, or whose padding after that bit holds a one. Decoding itself never fails; a tile's errors appear at its exit.
 
@@ -131,9 +133,15 @@ The first pull request adds the symbol decoder and the CDFs; the second decodes 
 
 **From tile sizes to symbols.** The tile group reader already checks that each tile's size fits the OBU. The tile decoder takes each tile as `TileNum` and exactly its bytes: `tile_size_minus_1 + 1` bytes after its size field, and for the last tile of the group what remains of the OBU. `init_symbol` gets that slice and nothing more, so the exit process's padding ends at the tile's last byte, as 8.2.4 requires.
 
-**Where the CDFs live.** A frame's arrays are set when its header is read: `Cdfs::new(base_q_idx)` when `primary_ref_frame` is `PRIMARY_REF_NONE`, otherwise the arrays saved in slot `ref_frame_idx[ primary_ref_frame ]` with their counts cleared. Each tile decodes with its own copy, plus `TileIntraFrameYModeCdf` from its default, which no frame saves. Unless `disable_frame_end_update_cdf`, the final arrays of tile `context_update_tile_id` become the frame's when its last tile group is read (7.7). The reference frame update process (7.20) saves the frame's arrays in each refreshed slot together with the slot's header state, as one value replaced at once, so a slot's CDFs never come from a different frame than its header state; `show_existing_frame` of a key frame loads them with the rest (7.21). The slots share one copy of a frame's arrays rather than eight.
+**Where the CDFs live.** An intra frame has no `primary_ref_frame` (`FrameIsIntra` sets it to `PRIMARY_REF_NONE`), so its arrays are always `Cdfs::new(base_q_idx)`. Each tile decodes with its own copy, plus `TileIntraFrameYModeCdf` from its default. Saving arrays in the reference slots, loading them through `primary_ref_frame` and the frame end update (7.7, 7.20, 7.21) have no reader until inter frames, so they come with milestone 5: there, the reference frame update process saves the frame's arrays in each refreshed slot together with the slot's header state, as one value replaced at once, so a slot's CDFs never come from a different frame than its header state.
 
-**What decodes before milestone 5.** A frame's arrays depend on the frame its `primary_ref_frame` names. An intra frame whose arrays come, through that chain, from an inter frame that updated its CDFs at its end cannot be decoded until inter frames are; the second pull request reports each such frame by stream and frame number.
+**The other tables** (`tables`) are generated by `crates/coreav-av1/tools/gen_tables.py` from the same pinned page: block geometry, mode and transform conversions, the scans, the coefficient context offsets and the restoration parameters, each read from its table in the specification by name. The workflow reruns it with `--check`.
+
+**The tile decoder** (`tile`, `coeffs`) follows 5.11 with the specification's names, with CDF selection (8.3.2) beside each element. It reads into the frame's per-4x4 mode info and per-64x64 CDEF index, which later milestones' reconstruction and filters read. A tile whose symbols run out (more than 14 bits past its end) stops reading at once, since its exit must fail, so a short tile in a large frame costs no more than its bytes.
+
+### Gate G2 (milestone 2)
+
+The published test vectors (`tests/vectors.rs`) and the generated streams (`scripts/av1_headers.py compare`) are read through the decoder, which decodes the tiles of every intra frame it supports and runs each tile's exit process; a tile that fails fails its stream. Each run prints the number of tiles decoded and lists every intra frame whose tiles were not decoded, by stream, frame number and reason, and fails when no tile was decoded. Until the third pull request, intra frames that allow screen content tools are such frames; after it, none remain.
 
 ### Gate G1 (milestone 1)
 
