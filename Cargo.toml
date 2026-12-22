@@ -81,6 +81,27 @@ indexing_slicing = "deny"
 todo = "deny"
 unimplemented = "deny"
 
+# The codec crates' unit tests decode thousands of generated streams, which
+# unoptimized code runs ten to twenty times slower. Debug assertions and
+# overflow checks stay on: they follow the profile, not the opt-level.
+[profile.test.package.coreav-av1]
+opt-level = 1
+
+[profile.test.package.coreav-kernels-av1]
+opt-level = 1
+
+[profile.test.package.coreav-kernels-h264]
+opt-level = 1
+
+[profile.test.package.coreav-kernels-vp9]
+opt-level = 1
+
+[profile.test.package.coreav-opus]
+opt-level = 1
+
+[profile.test.package.coreav-ffv1]
+opt-level = 1
+
 # What is shipped: the wheels, the npm packages' binaries
 # (docs/design/npm-cli.md), `cargo install --profile dist`, and the builds
 # the benchmark guard counts (docs/design/benchmarks.md). Fat LTO with one
