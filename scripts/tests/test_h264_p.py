@@ -48,7 +48,7 @@ def parameters(width=16, height=16, idr=True, reorder=False, **changes):
     f = fields
     sps = u(f['profile'], 8) + u(f['constraints'], 8) + u(f['level'], 8)
     if reorder:
-        sps += ue(0) + ue(f['framebits']) + ue(0) + ue(0) + ue(2) + '0'
+        sps += ue(0) + ue(f['framebits']) + ue(0) + ue(p.POC_LSB_BITS - 4) + ue(2) + '0'
     else:
         sps += ue(0) + ue(f['framebits']) + ue(f['poc']) + ue(f['refs']) + '0'
     sps += ue((width + 15) // 16 - 1) + ue((height + 15) // 16 - 1) + '11'
@@ -97,13 +97,13 @@ def slice_nal(frame, body, interval=20, qp=28, enabled=False, reorder=False, b=F
     idr = frame % interval == 0
     f = dict(slice_type=6 if b else 7 if idr else 5, pps=1, number=frame % interval % 16,
              id=frame // interval % 2, marking=0, override=0, modification=0,
-             delta=qp - 26, idc=0 if enabled else 1, alpha=0, beta=0, poc=2 * (frame % interval) % 16)
+             delta=qp - 26, idc=0 if enabled else 1, alpha=0, beta=0, poc=2 * (frame % interval) % (1 << p.POC_LSB_BITS))
     f.update(changes)
     bits = ue(0) + ue(f['slice_type']) + ue(f['pps']) + u(f['number'], 4)
     if idr:
         bits += ue(f['id'])
     if reorder:
-        bits += u(f['poc'], 4)
+        bits += u(f['poc'], p.POC_LSB_BITS)
     if b:
         bits += '1' + u(f['override'], 1) + u(f['modification'], 1) * 2
     else:
@@ -626,7 +626,8 @@ class Forced(unittest.TestCase):
             syntax = p.inspect(path.read_bytes(), 16, 16, entry['qp'], 2, bool(entry['deblocking']), 32,
                                b_pictures=p.B_PICTURES)
             p.forced_layout(syntax, entry['layout'])
-        path.write_bytes(path.read_bytes()[:-1] + b'\x80')
+        data = path.read_bytes()
+        path.write_bytes(data[:-1] + bytes([data[-1] ^ 0xff]))
         self.assertNotEqual(p.forced_inventory(self.directory)['sha256'], inventory['sha256'])
 
     def test_missing_duplicate_extra_and_invalid_manifest_entries_fail(self):

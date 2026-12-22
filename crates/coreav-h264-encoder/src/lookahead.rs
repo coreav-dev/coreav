@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Quarter-resolution motion costs that end a run of B pictures where the
-//! reference picture after it would be too far from the one before it.
+//! Quarter-resolution motion vectors that seed the motion search of P and B
+//! pictures.
 
 use crate::{Error, Plane, Result};
 
@@ -180,11 +180,6 @@ impl Lowres {
 
     pub(crate) fn allocated(&self) -> bool {
         self.columns.capacity() > 0
-    }
-
-    /// The macroblocks the cost counts.
-    pub(crate) fn blocks(&self) -> u64 {
-        ((self.width / 4) * (self.height / 4)) as u64
     }
 }
 

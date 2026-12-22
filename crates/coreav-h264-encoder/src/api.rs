@@ -298,25 +298,22 @@ pub struct AccessUnit {
 }
 
 /// The most B pictures coded between two reference pictures.
-pub(crate) const B_PICTURES: usize = 1;
+pub const B_PICTURES: usize = 3;
 
-/// How much more predicting a picture from the last reference picture may
-/// cost than predicting it from the picture before it, as a fraction, before
-/// the run of B pictures ends; and the cost per macroblock below which a
-/// difference does not count.
-const RUN_END: (u64, u64) = (5, 4);
-const RUN_END_FLOOR: u64 = 4;
+/// A run holds more than one B picture only after a reference picture whose
+/// bytes were more than this many times the mean bytes of the B pictures
+/// coded with it.
+const B_RUN_RATIO: usize = 10;
 
 /// A picture held until the reference picture that follows it in output
 /// order is coded: its visible planes, tightly packed, its
-/// quarter-resolution luma, and that luma's vectors and their total cost
-/// from the last reference picture's.
+/// quarter-resolution luma, and that luma's vectors from the last reference
+/// picture's.
 #[derive(Default)]
 struct Held {
     samples: Vec<u8>,
     lowres: Lowres,
     forward: Vec<(i32, i32)>,
-    cost: u64,
 }
 
 /// Sequence accounting. A failed call changes no sequence state.
@@ -340,8 +337,8 @@ pub struct Encoder {
     spare_held: Vec<Held>,
     /// The quarter-resolution luma of the last reference picture.
     anchor: Lowres,
-    /// The vectors of the newest picture from the picture before it.
-    near: Vec<(i32, i32)>,
+    /// The most B pictures the next run holds.
+    run: usize,
 }
 
 impl Encoder {
@@ -410,7 +407,7 @@ impl Encoder {
             held: Vec::new(),
             spare_held: Vec::new(),
             anchor: Lowres::default(),
-            near: Vec::new(),
+            run: 1,
         })
     }
 
@@ -451,46 +448,14 @@ impl Encoder {
         if self.reorders() != 0 {
             current.lowres.fill(picture.y)?;
             if !idr {
-                current.cost = current.lowres.search(&self.anchor, &mut current.forward)?;
+                current.lowres.search(&self.anchor, &mut current.forward)?;
             }
         }
-        let near = match self.held.last() {
-            Some(previous) if !last => {
-                Some(current.lowres.search(&previous.lowres, &mut self.near)?)
-            }
-            _ => None,
-        };
-        let ended = near.filter(|&near| {
-            current.cost * RUN_END.1 > RUN_END.0 * (near + RUN_END_FLOOR * current.lowres.blocks())
-        });
-        if let Some(near) = ended {
-            self.copy(picture, &mut current.samples)?;
-            let mut run = std::mem::take(&mut self.held);
-            let anchor = run.pop().ok_or(Error::Internal)?;
-            let coded = (|| {
-                let view = self.view(&anchor)?;
-                self.group(view, &anchor, index - 1, &run)
-            })();
-            return match coded {
-                Ok(units) => {
-                    self.ended(&mut run, anchor);
-                    std::mem::swap(&mut current.forward, &mut self.near);
-                    current.cost = near;
-                    run.push(std::mem::take(current));
-                    self.held = run;
-                    Ok(units)
-                }
-                Err(error) => {
-                    run.push(anchor);
-                    self.held = run;
-                    Err(error)
-                }
-            };
-        }
-        if last || self.held.len() >= self.b_pictures() {
+        if last || self.held.len() >= self.run.min(self.b_pictures()) {
             let mut run = std::mem::take(&mut self.held);
             return match self.group(picture, current, index, &run) {
                 Ok(units) => {
+                    self.learn(&units);
                     std::mem::swap(&mut self.anchor, &mut current.lowres);
                     while let Some(held) = run.pop() {
                         self.recycle(held);
@@ -508,6 +473,23 @@ impl Encoder {
         self.held.try_reserve(1).map_err(|_| Error::Allocation)?;
         self.held.push(std::mem::take(current));
         Ok(Vec::new())
+    }
+
+    /// Sets the length of the next run from the access units of a coded
+    /// group: up to [`B_PICTURES`] after B pictures that cost less than
+    /// 1/[`B_RUN_RATIO`] of their reference picture's bytes, otherwise one.
+    /// A group without B pictures leaves it as it is.
+    fn learn(&mut self, units: &[AccessUnit]) {
+        let Some((anchor, b)) = units.split_first().filter(|(_, b)| !b.is_empty()) else {
+            return;
+        };
+        let bytes = |unit: &AccessUnit| unit.nals.iter().map(Vec::len).sum::<usize>();
+        let b_bytes: usize = b.iter().map(bytes).sum();
+        self.run = if b_bytes.saturating_mul(B_RUN_RATIO) < bytes(anchor).saturating_mul(b.len()) {
+            B_PICTURES
+        } else {
+            1
+        };
     }
 
     /// Recycles the B pictures of a run that `anchor` ended, which becomes
@@ -542,6 +524,7 @@ impl Encoder {
         })();
         match coded {
             Ok(units) => {
+                self.learn(&units);
                 self.ended(&mut run, anchor);
                 self.held = run;
                 Ok(units)
