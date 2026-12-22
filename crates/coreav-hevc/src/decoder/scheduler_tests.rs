@@ -1910,7 +1910,7 @@ fn tiled_chain(across: bool) -> Result<Vec<Vec<u8>>> {
         8,
         4,
         Some(Tiles {
-            rows: 4,
+            rows: 2,
             across,
             dependent: false,
         }),
@@ -1928,7 +1928,7 @@ fn tiled_limits(threads: usize, max_memory_bytes: usize) -> DecodeLimits {
 
 #[cfg(feature = "native-hevc-rows-private")]
 #[test]
-fn tiled_row_job_reads_a_filtering_predecessor_and_takes_its_tile_pictures() -> Result<()> {
+fn tiled_row_job_with_a_spare_worker_reads_a_filtering_predecessor() -> Result<()> {
     for across in [true, false] {
         let nals = tiled_chain(across)?;
         let (serial, expected, _) = decode_rows(&nals, 8, tiled_limits(1, 128 << 20), false);
@@ -1943,8 +1943,9 @@ fn tiled_row_job_reads_a_filtering_predecessor_and_takes_its_tile_pictures() -> 
                 decode_tiled_rows(&nals, 8, tiled_limits(threads, 128 << 20), &hook);
             assert_eq!(output, expected);
             assert_eq!(semantic(summary?), semantic(serial));
-            assert_eq!(hook.tiled_rows.load(Ordering::Relaxed), 2);
-            assert_eq!(hook.handoffs.load(Ordering::Relaxed), 1);
+            let spare = usize::from(threads > 2);
+            assert_eq!(hook.tiled_rows.load(Ordering::Relaxed), 2 * spare);
+            assert_eq!(hook.handoffs.load(Ordering::Relaxed), spare);
             assert_eq!(reuses, 1);
         }
     }
@@ -1985,7 +1986,7 @@ fn tiled_row_jobs_need_no_memory_that_whole_tiled_jobs_do_not() -> Result<()> {
 #[test]
 fn failed_tiled_predecessor_wakes_its_successor() -> Result<()> {
     let nals = tiled_chain(true)?;
-    for threads in [2, 4, 8] {
+    for threads in [4, 8] {
         let hook = Arc::new(TestHook {
             fault: Some(TestFault::Panic(0)),
             ..TestHook::default()

@@ -108,6 +108,21 @@ fn units<S: SliceSource>(slices: &[S]) -> usize {
         .fold(0, usize::saturating_add)
 }
 
+pub(crate) fn tile_tasks<S: SliceSource>(slices: &[S]) -> Result<usize> {
+    slices
+        .iter()
+        .enumerate()
+        .try_fold(0usize, |count, (index, slice)| {
+            let input = slice.input();
+            let location = input.layout.at_raster(input.header.address)?;
+            let starts = index == 0
+                || (!input.header.dependent && location.tile_origin == [location.x, location.y]);
+            Ok(count
+                .saturating_add(usize::from(starts))
+                .saturating_add(input.entry_lengths.len()))
+        })
+}
+
 fn plan<S: SliceSource>(slices: &[S], tasks: &mut Vec<Task>) -> Result<()> {
     for (index, slice) in slices.iter().enumerate() {
         let input = slice.input();

@@ -15,7 +15,7 @@ pub(crate) use parallel::Cache;
 #[cfg(test)]
 pub(crate) use parallel::WITHOUT_SPARES;
 pub(crate) use rows::{ReadSupport, ReferenceRead, RowPublisher, RowStore};
-pub(crate) use tiles::SliceSource;
+pub(crate) use tiles::{SliceSource, tile_tasks};
 
 #[cfg(hevc_thread_diagnostics)]
 pub(crate) use inter::diagnostic_active_references;

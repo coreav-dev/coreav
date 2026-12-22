@@ -1490,7 +1490,10 @@ impl Scheduler {
         let whole_tiles = self.hook.as_ref().is_some_and(|hook| hook.whole_tiles);
         #[cfg(not(test))]
         let whole_tiles = false;
-        let whole_rows = if tiles.0 > 1 && !whole_tiles {
+        let whole_rows = if tiles.0 > 1
+            && crate::reconstruction::tile_tasks(&self.operations)? < tiles.0
+            && !whole_tiles
+        {
             let mut memory = Memory::new(0, headroom)?;
             WholeRows::allocate(&frame, &mut memory)
                 .ok()
