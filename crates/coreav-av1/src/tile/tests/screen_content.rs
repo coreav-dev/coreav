@@ -262,8 +262,8 @@ fn mv_stack_reads_only_the_tile_and_stays_bounded() {
         for r in 0..8 {
             h.gm_type[r] = rng.below(4) as u8;
             h.ref_frame_sign_bias[r] = rng.chance(2);
-            for p in 0..6 {
-                h.gm_params[r][p] = match rng.below(4) {
+            for p in &mut h.gm_params[r] {
+                *p = match rng.below(4) {
                     0 => i32::MAX - rng.below(4) as i32,
                     1 => i32::MIN + rng.below(4) as i32,
                     _ => rng.next() as i32 >> rng.below(31),
