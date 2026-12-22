@@ -404,6 +404,11 @@ struct Frame {
 
 fn build(rng: &mut Rng) -> Option<Frame> {
     let c = rand_cfg(rng);
+    build_from(rng, c)
+}
+
+/// A random frame of the configuration `c`, as [`build`] makes it.
+fn build_from(rng: &mut Rng, c: Cfg) -> Option<Frame> {
     let sf = seq_fields(&c);
     let seq_bytes = with_trailing(&sf);
     let seq = SequenceHeader::parse(&mut BitReader::new(&seq_bytes, None)).ok()?;
@@ -523,6 +528,91 @@ fn frames(seed: u64, count: usize) -> Vec<Frame> {
     made
 }
 
+/// A configuration that allows intra block copy, at the edges mode `mode`
+/// (0 to 5) chooses: several tile columns, several tile rows, monochrome,
+/// 4:2:2, 4:4:4, and odd sizes whose decoded area is wider and taller than
+/// the frame.
+fn intrabc_cfg(rng: &mut Rng, mode: u64) -> Cfg {
+    let mut c = rand_cfg(rng);
+    c.screen_content = true;
+    c.intrabc = true;
+    c.w = c.w.max(321 + rng.below(400) as u32);
+    c.h = c.h.max(65 + rng.below(200) as u32);
+    match mode {
+        0 => {
+            c.tiles.0 = 1 + rng.below(2) as u32;
+            c.w = 640 + rng.below(700) as u32;
+        }
+        1 => {
+            c.tiles = (0, 1 + rng.below(2) as u32);
+            c.h = 130 + rng.below(300) as u32;
+        }
+        2 => {
+            (c.profile, c.high, c.twelve, c.mono, c.ss) =
+                (0, rng.chance(2), false, true, (true, true));
+            c.tiles.0 = 0;
+        }
+        3 => {
+            (c.profile, c.high, c.twelve, c.mono, c.ss) =
+                (2, true, rng.chance(2), false, (true, false));
+            c.tiles.0 = 0;
+        }
+        4 => {
+            (c.profile, c.high, c.twelve, c.mono, c.ss) =
+                (1, rng.chance(2), false, false, (false, false));
+            c.tiles.0 = 0;
+        }
+        _ => {
+            c.w = (321 + rng.below(20) as u32) | 1;
+            c.h = (65 + rng.below(20) as u32) | 1;
+            c.tiles = (0, 0);
+        }
+    }
+    c
+}
+
+/// `count` random frames from `seed` that allow intra block copy, the
+/// modes of [`intrabc_cfg`] in turn.
+fn intrabc_frames(seed: u64, count: usize) -> Vec<Frame> {
+    let mut rng = Rng(0x1bc0_0000_0000_0001 ^ seed.wrapping_mul(0x9e37_79b9));
+    let mut made = Vec::new();
+    let mut tries = 0;
+    while made.len() < count {
+        tries += 1;
+        assert!(
+            tries < count * 30,
+            "{} of {count} frames in {tries} tries",
+            made.len()
+        );
+        let c = intrabc_cfg(&mut rng, tries as u64 % 6);
+        made.extend(build_from(&mut rng, c));
+    }
+    made
+}
+
+/// `frame`'s stream as a one-frame IVF file.
+fn ivf(frame: &Frame) -> Vec<u8> {
+    let (width, height) = (
+        frame.hdr.size.upscaled_width as u16,
+        frame.hdr.size.frame_height as u16,
+    );
+    let mut ivf = Vec::new();
+    ivf.extend(b"DKIF");
+    ivf.extend(0u16.to_le_bytes());
+    ivf.extend(32u16.to_le_bytes());
+    ivf.extend(b"AV01");
+    ivf.extend(width.to_le_bytes());
+    ivf.extend(height.to_le_bytes());
+    ivf.extend(30u32.to_le_bytes());
+    ivf.extend(1u32.to_le_bytes());
+    ivf.extend(1u32.to_le_bytes());
+    ivf.extend(0u32.to_le_bytes());
+    ivf.extend((frame.stream.len() as u32).to_le_bytes());
+    ivf.extend(0u64.to_le_bytes());
+    ivf.extend(&frame.stream);
+    ivf
+}
+
 /// The rows of every plane of `picture`.
 fn rows(picture: &Picture) -> Vec<String> {
     (0..picture.planes())
@@ -575,6 +665,53 @@ fn random_frames_read_back_to_the_samples_their_encoding_reconstructed() {
 }
 
 #[test]
+fn intrabc_frames_at_tile_and_format_edges_read_back_and_damaged_ones_never_panic() {
+    let mut rng = Rng(0x1bc0_0000_0000_0005);
+    coverage::take();
+    for (i, frame) in intrabc_frames(5, 12).into_iter().enumerate() {
+        let parser = read(&frame.stream);
+        let c = &frame.seq.color;
+        let expected = Picture::new(
+            frame.samples,
+            frame.hdr.size.upscaled_width as usize,
+            frame.hdr.size.frame_height as usize,
+            (c.subsampling_x, c.subsampling_y),
+            c.num_planes(),
+            c.bit_depth,
+        );
+        assert!(
+            rows(parser.picture().unwrap()) == rows(&expected),
+            "frame {i}"
+        );
+        for kind in 0..8 {
+            let mut s = frame.stream.clone();
+            let at = s.len() - 1 - rng.below((s.len() / 2) as u64) as usize;
+            match kind % 3 {
+                0 => s[at] ^= 1 << rng.below(8),
+                1 => s[at..].iter_mut().for_each(|b| *b = rng.next() as u8),
+                _ => s[at..].iter_mut().for_each(|b| *b = 0xff),
+            }
+            let mut parser = Parser::new(Limits::default());
+            let mut rest = s.as_slice();
+            while !rest.is_empty() {
+                match parser.read_obu(rest) {
+                    Ok((_, used)) => rest = &rest[used..],
+                    Err(Error::Invalid(why)) => {
+                        assert!(
+                            !why.contains("outside the frame") && !why.contains("out of range"),
+                            "frame {i}: {why}"
+                        );
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+    assert!(coverage::take().intrabc_blocks > 0);
+}
+
+#[test]
 fn damaged_tiles_fail_with_symbol_errors_never_reconstruction_ones() {
     let mut rng = Rng(0xbad0_0000_0000_0003);
     for frame in frames(3, 40) {
@@ -620,6 +757,9 @@ fn damaged_tiles_fail_with_symbol_errors_never_reconstruction_ones() {
 /// predicts palettes and intra block copies and inverse transforms
 /// coefficients of every transform type in intra block copy blocks, the
 /// only blocks of intra frames with flipped and one-dimensional ADSTs.
+/// With them it writes `COREAV_AV1_INTRABC_COUNT` frames (default 60) that
+/// allow intra block copy at tile and format edges ([`intrabc_cfg`]), named
+/// `filters-off-intrabc-<seed>-<n>.ivf`.
 #[test]
 #[ignore = "writes streams for the oracle comparison when COREAV_AV1_RANDOM_OUT is set"]
 #[expect(
@@ -633,38 +773,34 @@ fn write_random_streams() {
     let count = var("COREAV_AV1_RANDOM_COUNT", 200) as usize;
     let seed = var("COREAV_AV1_RANDOM_SEED", 1);
     let frames = frames(seed, count);
+    let edges = intrabc_frames(seed, var("COREAV_AV1_INTRABC_COUNT", 60) as usize);
     coverage::take();
     for frame in &frames {
         read(&frame.stream);
     }
     let seen = coverage::take();
     println!("{seen:?}");
+    for frame in &edges {
+        read(&frame.stream);
+    }
+    let edge_seen = coverage::take();
+    println!("{edge_seen:?}");
+    assert!(edge_seen.intrabc_blocks > 0, "{edge_seen:?}");
+    for (n, frame) in edges.iter().enumerate() {
+        std::fs::write(
+            dir.join(format!("filters-off-intrabc-{seed}-{n:04}.ivf")),
+            ivf(frame),
+        )
+        .unwrap();
+    }
     assert!(
         seen.palettes > 0 && seen.intrabc_blocks > 0 && seen.inter_tx_types.iter().all(|&n| n > 0),
         "{seen:?}"
     );
-    for (n, frame) in frames.into_iter().enumerate() {
-        let (width, height) = (
-            frame.hdr.size.upscaled_width as u16,
-            frame.hdr.size.frame_height as u16,
-        );
-        let mut ivf = Vec::new();
-        ivf.extend(b"DKIF");
-        ivf.extend(0u16.to_le_bytes());
-        ivf.extend(32u16.to_le_bytes());
-        ivf.extend(b"AV01");
-        ivf.extend(width.to_le_bytes());
-        ivf.extend(height.to_le_bytes());
-        ivf.extend(30u32.to_le_bytes());
-        ivf.extend(1u32.to_le_bytes());
-        ivf.extend(1u32.to_le_bytes());
-        ivf.extend(0u32.to_le_bytes());
-        ivf.extend((frame.stream.len() as u32).to_le_bytes());
-        ivf.extend(0u64.to_le_bytes());
-        ivf.extend(&frame.stream);
+    for (n, frame) in frames.iter().enumerate() {
         std::fs::write(
             dir.join(format!("filters-off-random-{seed}-{n:04}.ivf")),
-            ivf,
+            ivf(frame),
         )
         .unwrap();
     }

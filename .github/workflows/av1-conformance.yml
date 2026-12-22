@@ -100,6 +100,7 @@ jobs:
         env:
           COREAV_AV1_RANDOM_OUT: ${{ runner.temp }}/av1-generated
           COREAV_AV1_RANDOM_COUNT: '400'
+          COREAV_AV1_INTRABC_COUNT: '60'
         run: |
           set -euo pipefail
           cargo test --locked --release -p coreav-av1 --lib write_random_streams -- --ignored --exact --nocapture \
@@ -107,6 +108,11 @@ jobs:
           written=$(find "$COREAV_AV1_RANDOM_OUT" -name 'filters-off-random-*.ivf' | wc -l)
           if [ "$written" -ne "$COREAV_AV1_RANDOM_COUNT" ]; then
             echo "::error::$written random frames written, $COREAV_AV1_RANDOM_COUNT expected"
+            exit 1
+          fi
+          written=$(find "$COREAV_AV1_RANDOM_OUT" -name 'filters-off-intrabc-*.ivf' | wc -l)
+          if [ "$written" -ne "$COREAV_AV1_INTRABC_COUNT" ]; then
+            echo "::error::$written intra block copy frames written, $COREAV_AV1_INTRABC_COUNT expected"
             exit 1
           fi
       - name: Record the oracle
