@@ -550,7 +550,7 @@ def media_clock(data, timescale, delta):
 def sps_metadata(nal):
     r = syntax.rbsp(nal)
     same(r.u(24), 0x4d4033, 'native SPS profile constraints and level')
-    same([r.ue() for _ in range(5)], [0, 0, 0, syntax.POC_LSB_BITS - 4, 2], 'native SPS fixed fields with output order')
+    same([r.ue() for _ in range(5)], [0, 0, 0, syntax.POC_LSB_BITS - 4, syntax.reference_frames(2)], 'native SPS fixed fields with output order')
     same(r.u(1), 0, 'frame number gaps')
     r.ue()
     r.ue()
@@ -581,7 +581,7 @@ def sps_metadata(nal):
     tick, scale = r.u(32), r.u(32)
     same(r.u(1), 1, 'fixed frame rate')
     same([r.u(1) for _ in range(3)], [0] * 3, 'HRD')
-    same((r.u(1), r.u(1), *(r.ue() for _ in range(6))), (1, 1, 0, 0, 13, 11, 1, 2),
+    same((r.u(1), r.u(1), *(r.ue() for _ in range(6))), (1, 1, 0, 0, 13, 11, 2, syntax.reference_frames(2)),
          'reorder and buffering restriction')
     r.finish()
     if not tick or not scale:
@@ -819,8 +819,10 @@ def verify(args):
                 return [sps, *(pps[k] for k in sorted(pps)), picture] if picture[0] & 31 == 5 else [picture]
 
             repeated = b''.join(b'\0\0\0\1' + n for picture in pictures for n in unit(picture))
-            qps, b_qps = ([crf.expected_qps(raw.read_bytes(), 18, 34, 4, quality, 250, offset)
-                           for offset in (0, syntax.B_QP_OFFSET)] if mode == 'crf' else (None, None))
+            qps, b_qps = ((crf.expected_qps(raw.read_bytes(), 18, 34, 4, quality, 250, 0),
+                           {offset: crf.expected_qps(raw.read_bytes(), 18, 34, 4, quality, 250, offset)
+                            for offset in (syntax.B_QP_OFFSET, syntax.MIDDLE_QP_OFFSET, syntax.OUTER_QP_OFFSET)})
+                          if mode == 'crf' else (None, None))
             syntax.inspect(repeated, 18, 34, quality, 4, True, 120, picture_qps=qps, b_picture_qps=b_qps,
                            b_pictures=syntax.B_PICTURES)
             rows.append(dict(mode=mode, quality=quality, container=container, frames=4))
@@ -1031,7 +1033,8 @@ def verify(args):
     rounded = source('rounded-clock', rate='30000/1001', extra=('-video_track_timescale', '1000'))
     compare(rounded, (), 'rounded-clock')
     for label, timescale, reordered in (('wide-clock', 1_200_000_000, False), ('signed-clock', 600_000_000, False),
-                                        ('four-gap-clock', 300_000_000, False), ('narrow-clock', 250_000_000, True)):
+                                        ('four-gap-clock', 300_000_000, False), ('five-gap-clock', 250_000_000, False),
+                                        ('narrow-clock', 200_000_000, True)):
         generated = source(label + '-source', rate='1/2', extra=('-use_editlist', '0', '-video_track_timescale', '1000000000'))
         clock = root / f'{label}.mp4'
         clock.write_bytes(media_clock(generated.read_bytes(), timescale, 2 * timescale))

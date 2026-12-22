@@ -278,7 +278,7 @@ The five-input mean on the weighted-PSNR curve is −1.55%. Against x264 medium 
 The first part of step 13 codes one B picture between reference pictures, placed by a quarter-resolution lookahead.
 
 - A B picture is not a reference picture (`nal_ref_idc = 0`). An IDR picture, the picture before an IDR picture and the last picture of a sequence are reference pictures, so no B picture is predicted across an IDR picture. With an IDR interval below three no picture waits, and the sequence keeps `pic_order_cnt_type = 2`.
-- Otherwise the SPS signals `pic_order_cnt_type = 0` with a `pic_order_cnt_lsb` of twice the picture's position since its IDR picture (4 bits; 5 since [adaptive B pictures](#adaptive-b-pictures)), `max_num_ref_frames = 2`, and a VUI `bitstream_restriction` with `max_num_reorder_frames = 1` and `max_dec_frame_buffering = 2`. A picture is at most 2 × (B pictures + 1) in picture order count from the reference picture before it in decoding order, which a compile-time check keeps below half of `MaxPicOrderCntLsb`.
+- Otherwise the SPS signals `pic_order_cnt_type = 0` with a `pic_order_cnt_lsb` of twice the picture's position since its IDR picture (4 bits; 5 since [adaptive B pictures](#adaptive-b-pictures)), `max_num_ref_frames = 2`, and a VUI `bitstream_restriction` with `max_num_reorder_frames = 1` and `max_dec_frame_buffering = 2` (3, 2 and 3 since [reference B pictures](#reference-b-pictures)). A picture is at most 2 × (B pictures + 1) in picture order count from the reference picture before it in decoding order, which a compile-time check keeps below half of `MaxPicOrderCntLsb`.
 - Only an IDR access unit carries the SPS and both picture parameter sets. The SPS grew with reordering, and repeating it before every picture cost four bytes a picture once B pictures were on.
 - Each picture's luma is averaged over 4x4 blocks, so each macroblock is a 4x4 block of samples. The search starts from the best of the zero vector and the left, above and above-right vectors, searches the square of radius 2 around it, then takes single steps while one is better. A picture waiting as a B picture became a P picture instead when the next picture cost more than 5/4 as much to predict from the last reference picture as from the waiting picture, after adding 4 per macroblock to the second cost; [adaptive B pictures](#adaptive-b-pictures) removed this rule.
 - The lookahead's vectors seed motion search, scaled to quarter samples. A P picture uses them in place of the last reference picture's motion. A B picture's list 0 and list 1 searches use them beside the neighbours' and direct vectors.
@@ -386,6 +386,53 @@ Two A/B runs against main, interleaved calls, medians of nine per arm, ratio of 
 | 2 | one | 0.953 | 0.953 | 1.009 | 1.014 | 0.997 | 0.972 | 0.990 | 0.970 | 0.999 | 0.996 | 0.985 |
 
 The first run coded a run's B pictures together at one worker too, which cost C 1.04 to 1.05 at one thread; the second run is the shipped design. Streams and reconstructions equal main in every call, at one and default threads.
+
+### Reference B pictures
+
+The middle B picture of a run of three is a reference picture, coded right after the reference picture that ends the run, and each outer B picture is predicted from it and from the reference picture on its other side.
+
+- Decoding order in a run of three is the reference picture after the run, the middle B picture, then the B pictures before and after it. The middle B picture has `nal_ref_idc` 2 and sliding-window marking, and predicts from the reference pictures around the run. The first outer B picture predicts from the reference picture before the run in list 0 and the middle B picture in list 1, the second from the middle B picture and the reference picture after the run. Each list keeps one entry, and the default B list order (clause 8.2.4.2.3) already puts these pictures first, so B slices carry no list modification.
+- Runs of one or two B pictures are unchanged: none of their B pictures is a reference picture.
+- The SPS signals `max_num_ref_frames = 3` and a VUI `max_num_reorder_frames = 2` and `max_dec_frame_buffering = 3`: the outer B pictures follow both the middle B picture and the reference picture after the run in decoding order.
+- The P picture after such a run would find the middle B picture first in list 0, because it has the highest `frame_num`. Its slice header modifies list 0 to start with the reference picture before it (`abs_diff_pic_num_minus1 = 1`, clause 8.2.4.3.1) and marks the middle B picture unused for reference with memory management operation 1 (clause 8.2.5.4.1), so the buffer again holds the last reference pictures and the next run's middle B picture does not slide the reference picture before that run out. The middle B picture takes the next `frame_num` after the reference picture after the run, and the outer B pictures the one after it.
+- A picture is now at most 3 × (B pictures + 1) from the reference picture before it in decoding order, the reference picture after a run from the middle B picture of the run before, so 5 bits of `pic_order_cnt_lsb` still suffice; the compile-time check states the new bound.
+- In spatial direct prediction, a co-located block of the middle B picture that predicts only from list 1 is still or moving by its list 1 vector (clause 8.4.1.2.1).
+- The quarter-resolution seeds of each outer B picture are searched against the middle B picture in the list that uses it.
+- QP offsets from the reference pictures around the run are 5 for the middle B picture and 6 for the outer ones; a B picture outside a run of three keeps 4.
+- The run-length choice reads the bytes of the non-reference B pictures of a group only: the middle B picture is coded finer and would otherwise turn runs of three into runs of one.
+- The middle B picture is coded alone; the outer two are then coded together, as in [Concurrent B pictures](#concurrent-b-pictures). An error in the middle B picture ends the group before the outer ones are coded; errors among the outer ones follow output order. One more reference store, the padded planes and half-sample planes of one picture, is kept.
+- The transcode path's widest gap between a waiting B picture and the next picture becomes a fifth of `i32::MAX`: decode times shift back by two pictures, so the reference picture after three B pictures needs a composition offset of up to five such gaps.
+- `scripts/h264_p_conformance.py` reads the reference B pictures, their decoding order, the release in the next P picture and the new SPS fields, and checks each picture's QP offset. A generated 32x32 cell of 19 pictures selects runs of three, and the run fails unless some generated cell has a reference B picture, so JM and FFmpeg decode them on every run.
+
+Variants measured with the lab harness on A to E, weighted BD-rate against main per input, percent (the worst plane is the plane that loses most over all inputs):
+
+| Middle QP offset | Outer QP offset | Run length reads | A | B | C | D | E | Mean | Worst plane |
+|---:|---:|---|---:|---:|---:|---:|---:|---:|---|
+| 2 | 4 | every B picture | +0.26 | 0.00 | −3.09 | +0.52 | 0.00 | −0.46 | D U +1.81 |
+| 2 | 5 | non-reference B pictures | +0.07 | 0.00 | −5.92 | −0.34 | 0.00 | −1.24 | A U +0.13 |
+| 3 | 5 | non-reference B pictures | −0.17 | 0.00 | −6.75 | −1.35 | 0.00 | −1.65 | none |
+| 4 | 6 | every B picture | −0.63 | 0.00 | −6.14 | −1.27 | 0.00 | −1.61 | none |
+| 4 | 6 | non-reference B pictures | −0.63 | 0.00 | −7.35 | −2.16 | 0.00 | −2.03 | none |
+| 4 | 7 | non-reference B pictures | −0.82 | 0.00 | −7.46 | −2.08 | 0.00 | −2.07 | none |
+| 4 | 8 | non-reference B pictures | −0.82 | 0.00 | −7.29 | +0.43 | 0.00 | −1.54 | D Y +2.28 |
+| 5 | 6 | non-reference B pictures | −0.79 | 0.00 | −7.41 | −2.41 | 0.00 | −2.12 | none |
+| 5 | 7 | non-reference B pictures | −0.98 | 0.00 | −7.56 | −2.13 | 0.00 | −2.13 | none |
+| 6 | 8 | non-reference B pictures | −1.17 | 0.00 | −7.41 | +0.62 | 0.00 | −1.59 | D Y +2.89 |
+
+Offsets 5 and 6 sit in the flat part, one step from where D loses. B and E keep runs of one, so they do not change. A lower run-length threshold (B pictures below a sixth to an eighth of the reference picture's bytes) gains more on C and D but loses 1.7 to 3.2% on E. Forcing runs of three everywhere loses on E with or without reference B pictures (+9.74% without, +4.98% with).
+
+One reference run beside main, BD-rate against main per input and plane, percent:
+
+| Input | Y | U | V | Weighted |
+|---|---:|---:|---:|---:|
+| A | −0.76 | −1.13 | −1.22 | −0.79 |
+| B | 0.00 | 0.00 | 0.00 | 0.00 |
+| C | −7.28 | −7.89 | −7.89 | −7.41 |
+| D | −1.60 | −6.12 | −5.81 | −2.41 |
+| E | 0.00 | 0.00 | 0.00 | 0.00 |
+| Mean | −1.93 | −3.03 | −2.98 | −2.12 |
+
+Against x264 medium with PSNR tuning, the weighted mean is +42.37% (Y +47.20%), from +45.49% in the run for [adaptive B pictures](#adaptive-b-pictures). Instructions are 0.969 of main's, and wall time is 0.977 at one thread (0.89 to 1.02) and 0.991 at default threads (0.94 to 1.01): the outer B pictures, coded coarser, carry fewer coefficients, which outweighs coding the middle B picture alone.
 
 ### Level refinement speed
 

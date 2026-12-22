@@ -283,7 +283,9 @@ impl Border<'_> {
 /// macroblock: spatial direct prediction (clause 8.4.1.2.2) with
 /// direct_8x8_inference_flag, one reference picture per list and the
 /// co-located macroblock `colocated` of the first list 1 picture, a
-/// short-term reference picture that predicts from list 0 only.
+/// short-term reference picture. A co-located block's list 0 motion is
+/// used when it predicts from list 0, otherwise its list 1 motion (clause
+/// 8.4.1.2.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Direct {
     pub(crate) quadrants: [(u8, Mv, Mv); 4],
@@ -316,12 +318,13 @@ impl Border<'_> {
         let mut quadrants = [(lists, Mv::default(), Mv::default()); 4];
         for ((_, forward, backward), corner) in quadrants.iter_mut().zip([0, 3, 12, 15]) {
             let still = colocated.is_some_and(|mb| {
+                let vector = match mb.lists.get(corner) {
+                    Some(&l) if l & L0 != 0 => mb.vectors.get(corner),
+                    Some(_) => mb.back.get(corner),
+                    None => None,
+                };
                 !mb.intra
-                    && mb.lists.get(corner).is_some_and(|&l| l & L0 != 0)
-                    && mb
-                        .vectors
-                        .get(corner)
-                        .is_some_and(|mv| (-1..=1).contains(&mv.x) && (-1..=1).contains(&mv.y))
+                    && vector.is_some_and(|mv| (-1..=1).contains(&mv.x) && (-1..=1).contains(&mv.y))
             });
             if !zero && !still {
                 [*forward, *backward] = vectors;

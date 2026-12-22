@@ -15,7 +15,7 @@ pub(crate) fn sps(w: &mut Bits, e: &Encoder) -> Result<()> {
     if reorders {
         w.ue(0)?;
         w.ue(POC_LSB_BITS - 4)?;
-        w.ue(2)?;
+        w.ue(e.reference_frames())?;
     } else {
         w.ue(2)?;
         w.ue(1)?;
@@ -89,16 +89,18 @@ pub(crate) fn sps(w: &mut Bits, e: &Encoder) -> Result<()> {
         w.ue(13)?;
         w.ue(11)?;
         w.ue(u32::from(e.reorders()))?;
-        w.ue(2)?;
+        w.ue(e.reference_frames())?;
     }
     Ok(())
 }
 
-/// The bits of pic_order_cnt_lsb. A picture is at most 2 * (B_PICTURES + 1)
+/// The bits of pic_order_cnt_lsb. A picture is at most 3 * (B_PICTURES + 1)
 /// in picture order count from the reference picture before it in decoding
-/// order, which must stay below half of MaxPicOrderCntLsb (clause 8.2.1.1).
+/// order (the reference picture after a run, from the run before's middle B
+/// picture), which must stay below half of MaxPicOrderCntLsb (clause
+/// 8.2.1.1).
 pub(crate) const POC_LSB_BITS: u32 = 5;
-const _: () = assert!(2 * (crate::api::B_PICTURES as u32 + 1) < 1 << (POC_LSB_BITS - 1));
+const _: () = assert!(3 * (crate::api::B_PICTURES as u32 + 1) < 1 << (POC_LSB_BITS - 1));
 
 pub(crate) fn pps(w: &mut Bits, cabac: bool) -> Result<()> {
     w.ue(pps_id(cabac))?;
@@ -121,8 +123,18 @@ pub(crate) fn pps(w: &mut Bits, cabac: bool) -> Result<()> {
 #[derive(Clone, Copy)]
 pub(crate) struct Slice {
     pub(crate) idr: bool,
-    /// A B slice of a picture that is not a reference picture.
+    /// A B slice.
     pub(crate) b: bool,
+    /// The picture is a reference picture (nal_ref_idc is not 0). Every I
+    /// and P picture is one; a B picture is one only in the middle of a run
+    /// of three.
+    pub(crate) reference: bool,
+    /// A P slice coded while the decoded picture buffer still holds the
+    /// middle B picture of the run before: list 0 is modified to start with
+    /// the reference picture before that B picture, and the B picture is
+    /// marked unused for reference after decoding (clauses 8.2.4.3.1 and
+    /// 8.2.5.4.1).
+    pub(crate) release: bool,
     pub(crate) id: u32,
     pub(crate) frame_num: u8,
     /// The picture's position in output order since its IDR picture.
@@ -135,8 +147,10 @@ impl Slice {
     pub(crate) fn nal_header(self) -> u8 {
         if self.idr {
             0x65
-        } else if self.b {
+        } else if !self.reference {
             0x01
+        } else if self.b {
+            0x41
         } else {
             0x61
         }
@@ -174,7 +188,12 @@ pub(crate) fn slice(w: &mut Bits, e: &Encoder, slice: Slice, cabac: bool) -> Res
     }
     if !slice.idr {
         w.flag(false)?;
-        w.flag(false)?;
+        w.flag(slice.release)?;
+        if slice.release {
+            w.ue(0)?;
+            w.ue(1)?;
+            w.ue(3)?;
+        }
         if slice.b {
             w.flag(false)?;
         }
@@ -182,8 +201,13 @@ pub(crate) fn slice(w: &mut Bits, e: &Encoder, slice: Slice, cabac: bool) -> Res
     if slice.idr {
         w.flag(false)?;
         w.flag(false)?;
-    } else if !slice.b {
-        w.flag(false)?;
+    } else if slice.reference {
+        w.flag(slice.release)?;
+        if slice.release {
+            w.ue(1)?;
+            w.ue(0)?;
+            w.ue(0)?;
+        }
     }
     if cabac && !slice.idr {
         w.ue(0)?;

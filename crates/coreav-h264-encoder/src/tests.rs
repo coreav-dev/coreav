@@ -1349,14 +1349,14 @@ fn crf_activity_bands_offsets_clamps_and_quality_order() {
         for idr in [false, true] {
             let mut previous = 0;
             for crf in 10..=51 {
-                let qp = crate::rate::picture_qp(RateMode::Crf(crf), plane, idr, false).unwrap();
+                let qp = crate::rate::picture_qp(RateMode::Crf(crf), plane, idr, 0).unwrap();
                 let expected =
                     (i16::from(crf) + (correction - i16::from(idr)).max(-1)).clamp(10, 51) as u8;
                 assert_eq!(qp, expected);
                 assert!(qp >= previous);
                 previous = qp;
                 assert_eq!(
-                    crate::rate::picture_qp(RateMode::FixedQp(crf), plane, idr, false).unwrap(),
+                    crate::rate::picture_qp(RateMode::FixedQp(crf), plane, idr, 0).unwrap(),
                     crf
                 );
             }
@@ -1704,15 +1704,27 @@ fn b_pictures_decode_to_the_reconstruction_in_output_order() {
                     assert_eq!(units.len(), frames);
                     let mut presented = vec![false; frames];
                     let mut kinds = Vec::new();
-                    for unit in units {
+                    let b = |at: Option<usize>| {
+                        at.and_then(|at| units.get(at))
+                            .is_some_and(|unit| slice_header(unit.nals.last().unwrap()).0 == 6)
+                    };
+                    for (at, unit) in units.iter().enumerate() {
                         let position = usize::try_from(unit.presentation).unwrap();
                         assert!(!presented[position]);
                         presented[position] = true;
                         let (slice_type, _) = slice_header(unit.nals.last().unwrap());
+                        let middle = B_PICTURES.get() == 3
+                            && !b(at.checked_sub(1))
+                            && (0..3).all(|run| b(Some(at + run)))
+                            && !b(Some(at + 3));
+                        if middle {
+                            assert_eq!(units[at - 1].presentation, unit.presentation + 2);
+                        }
                         assert_eq!(
                             unit.nals.last().unwrap()[0],
                             match slice_type {
                                 7 => 0x65,
+                                6 if middle => 0x41,
                                 6 => 0x01,
                                 _ => 0x61,
                             }
@@ -2167,8 +2179,9 @@ fn b_pictures_run_longer_only_after_b_pictures_that_cost_a_tenth_of_their_refere
                 group.len()
             );
             if group.len() > 1 {
-                let b: usize = group[1..].iter().map(size).sum();
-                allowed = if b * 10 < size(&group[0]) * (group.len() - 1) {
+                let outer = &group[if group.len() == 4 { 2 } else { 1 }..];
+                let b: usize = outer.iter().map(size).sum();
+                allowed = if b * 10 < size(&group[0]) * outer.len() {
                     api::B_PICTURES + 1
                 } else {
                     2
@@ -2228,5 +2241,11 @@ fn runs_of_three_b_pictures_match_every_worker_count_and_decode_to_the_reconstru
             assert_eq!(picture, &unit.reconstruction, "kind {kind}");
         }
         assert_eq!(longest, crate::api::B_PICTURES, "kind {kind}");
+        assert!(
+            units
+                .iter()
+                .any(|unit| unit.nals.last().unwrap()[0] == 0x41),
+            "kind {kind}"
+        );
     }
 }

@@ -47,15 +47,17 @@ def parameters(width=16, height=16, idr=True, reorder=False, **changes):
     fields.update(changes)
     f = fields
     sps = u(f['profile'], 8) + u(f['constraints'], 8) + u(f['level'], 8)
+    depth = int(reorder)
+    refs = p.reference_frames(depth)
     if reorder:
-        sps += ue(0) + ue(f['framebits']) + ue(0) + ue(p.POC_LSB_BITS - 4) + ue(2) + '0'
+        sps += ue(0) + ue(f['framebits']) + ue(0) + ue(p.POC_LSB_BITS - 4) + ue(refs) + '0'
     else:
         sps += ue(0) + ue(f['framebits']) + ue(f['poc']) + ue(f['refs']) + '0'
     sps += ue((width + 15) // 16 - 1) + ue((height + 15) // 16 - 1) + '11'
     sps += '1' + ue(0) + ue(f['crop_right']) + ue(0) + ue(f['crop_bottom'])
     sps += '1001' + u(5, 3) + u(f['full'], 1) + '1' + u(f['colour'], 8) * 3
     sps += '1' + ue(0) * 2 + '1' + u(1, 32) + u(60, 32) + '1000'
-    sps += '11' + ue(0) * 2 + ue(13) + ue(11) + ue(1) + ue(2) if reorder else '0'
+    sps += '11' + ue(0) * 2 + ue(13) + ue(11) + ue(depth) + ue(refs) if reorder else '0'
     if not idr:
         return b''
     sets = b''
@@ -93,7 +95,8 @@ def payload(items):
     return bits + (ue(skips) if skips else '')
 
 
-def slice_nal(frame, body, interval=20, qp=28, enabled=False, reorder=False, b=False, **changes):
+def slice_nal(frame, body, interval=20, qp=28, enabled=False, reorder=False, b=False, reference=False, release=False,
+              **changes):
     idr = frame % interval == 0
     f = dict(slice_type=6 if b else 7 if idr else 5, pps=1, number=frame % interval % 16,
              id=frame // interval % 2, marking=0, override=0, modification=0,
@@ -105,13 +108,15 @@ def slice_nal(frame, body, interval=20, qp=28, enabled=False, reorder=False, b=F
     if reorder:
         bits += u(f['poc'], p.POC_LSB_BITS)
     if b:
-        bits += '1' + u(f['override'], 1) + u(f['modification'], 1) * 2
+        bits += '1' + u(f['override'], 1) + u(f['modification'], 1) * 2 + ('0' if reference else '')
+    elif release:
+        bits += u(f['override'], 1) + '1' + ue(0) + ue(1) + ue(3) + '1' + ue(1) + ue(0) + ue(0)
     else:
         bits += '00' if idr else u(f['override'], 1) + u(f['modification'], 1) + u(f['marking'], 1)
     bits += se(f['delta']) + ue(f['idc'])
     if f['idc'] != 1:
         bits += se(f['alpha']) + se(f['beta'])
-    return nal(0x01 if b else 0x65 if idr else 0x61, bits + body)
+    return nal((0x41 if reference else 0x01) if b else 0x65 if idr else 0x61, bits + body)
 
 
 def stream(pictures, width=16, height=16, interval=20, qp=28, enabled=False, reorder=False):
@@ -119,21 +124,27 @@ def stream(pictures, width=16, height=16, interval=20, qp=28, enabled=False, reo
     for frame, items in enumerate(pictures):
         idr = frame % interval == 0
         body = ''.join(items) if idr else payload(items)
-        result.extend(parameters(width, height, idr, reorder)
+        result.extend(parameters(width, height, idr, p.reorders(interval, p.B_PICTURES) if reorder else 0)
                       + slice_nal(frame, body, interval, qp, enabled, reorder))
     return bytes(result)
 
 
-def b_stream(pictures, width=16, height=16, qp=28):
+def b_stream(pictures, width=16, height=16, qp=28, reorder=1, release=True):
     """A sequence with output order whose `pictures` are in decoding order
-    as (output index, 'I', 'P' or 'B', macroblocks)."""
-    result, number = bytearray(), 0
+    as (output index, 'I', 'P', 'B' or 'R', macroblocks); the P picture after
+    an 'R' picture releases it unless `release` is false."""
+    result, number, pending = bytearray(), 0, False
+    outer = {frame + step for frame, kind, _ in pictures if kind == 'R' for step in (-1, 1)}
     for frame, kind, items in pictures:
         body = ''.join(items) if kind == 'I' else payload(items)
-        b = kind == 'B'
-        result.extend(parameters(width, height, kind == 'I', True)
-                      + slice_nal(frame, body, 20, qp + p.B_QP_OFFSET * b, reorder=True, b=b, number=number))
-        number += not b
+        b = kind in 'BR'
+        offset = p.MIDDLE_QP_OFFSET if kind == 'R' else p.OUTER_QP_OFFSET if frame in outer else p.B_QP_OFFSET
+        freed = kind == 'P' and pending and release
+        result.extend(parameters(width, height, kind == 'I', reorder)
+                      + slice_nal(frame, body, 20, qp + offset * b, reorder=True, b=b, reference=kind == 'R',
+                                  release=freed, number=number))
+        pending = kind == 'R' or (pending and kind != 'P')
+        number = (number + (kind != 'B')) % 16
     return bytes(result)
 
 
@@ -173,12 +184,45 @@ class Order(unittest.TestCase):
         self.assertEqual(p.coding_order('IPPPP', 5, 20, 0), [(0, 'I')] + [(i, 'P') for i in range(1, 5)])
         self.assertEqual((p.reorders(2, 2), p.reorders(3, 2), p.reorders(20, 0)), (0, 1, 0))
 
+    def test_the_middle_of_three_b_pictures_comes_first_as_a_reference_picture(self):
+        self.assertEqual(p.coding_order('IPRBBPBP', 8, 20, 3), [(0, 'I'), (4, 'P'), (2, 'R'), (1, 'B'), (3, 'B'),
+                                                                (6, 'P'), (5, 'B'), (7, 'P')])
+        self.assertEqual((p.reorders(20, 3), p.reference_frames(2), p.reference_frames(1)), (2, 3, 2))
+        for kinds, frames, b_pictures in (('IPBBB', 5, 3), ('IPBRB', 5, 3), ('IPRB', 4, 3), ('IPR', 3, 3),
+                                          ('IPRBB', 5, 2)):
+            with self.subTest(kinds=kinds), self.assertRaisesRegex(ValueError, 'GOP order'):
+                p.coding_order(kinds, frames, 20, b_pictures)
+
     def test_placements_the_encoder_cannot_make_fail(self):
         for kinds, frames, interval, b_pictures in (('IPBBB', 5, 20, 2), ('IPBB', 4, 20, 0), ('IBP', 3, 20, 2),
                                                     ('IPB', 3, 2, 2), ('IPBP', 4, 3, 2), ('IPPP', 5, 20, 2),
                                                     ('IPPI', 4, 20, 2), ('IPBP', 3, 20, 2), ('BIP', 3, 20, 2)):
             with self.subTest(kinds=kinds), self.assertRaisesRegex(ValueError, 'GOP order'):
                 p.coding_order(kinds, frames, interval, b_pictures)
+
+
+class Pyramid(unittest.TestCase):
+    PICTURES = [(0, 'I', [intra()]), (4, 'P', [None]), (2, 'R', [None]), (1, 'B', [None]), (3, 'B', [None]),
+                (8, 'P', [None]), (6, 'R', [None]), (5, 'B', [None]), (7, 'B', [None]), (9, 'P', [None])]
+
+    def test_reference_b_pictures_and_their_release_are_read(self):
+        parsed = p.inspect(b_stream(self.PICTURES, reorder=2), 16, 16, 28, 10, b_pictures=3)
+        self.assertEqual([(picture['frame'], picture['type']) for picture in parsed],
+                         [(frame, kind) for frame, kind, _ in self.PICTURES])
+        self.assertEqual([picture['frame_num'] for picture in parsed], [0, 1, 2, 3, 3, 3, 4, 5, 5, 5])
+        self.assertEqual([picture['qp'] for picture in parsed],
+                         [28, 28, 28 + p.MIDDLE_QP_OFFSET] + [28 + p.OUTER_QP_OFFSET] * 2 + [28,
+                          28 + p.MIDDLE_QP_OFFSET] + [28 + p.OUTER_QP_OFFSET] * 2 + [28])
+
+    def test_a_middle_b_picture_left_in_the_buffer_or_a_wrong_depth_fails(self):
+        with self.assertRaisesRegex(ValueError, 'one reference'):
+            p.inspect(b_stream(self.PICTURES, reorder=2, release=False), 16, 16, 28, 10, b_pictures=3)
+        with self.assertRaisesRegex(ValueError, 'SPS fixed fields'):
+            p.inspect(b_stream(self.PICTURES, reorder=1), 16, 16, 28, 10, b_pictures=3)
+        with self.assertRaisesRegex(ValueError, 'GOP order'):
+            p.inspect(b_stream(self.PICTURES, reorder=2), 16, 16, 28, 10, b_pictures=2)
+        with self.assertRaisesRegex(ValueError, 'fixed slice QP'):
+            p.inspect(b_stream(self.PICTURES, reorder=2), 16, 16, 27, 10, b_pictures=3)
 
 
 class BSyntax(unittest.TestCase):
@@ -478,7 +522,7 @@ class Residuals(unittest.TestCase):
 class Synthetic(unittest.TestCase):
     def test_roster_is_tiny_bounded_and_explicit(self):
         roster = p.cells()
-        self.assertEqual(len(roster), 46)
+        self.assertEqual(len(roster), 48)
         self.assertEqual({c['qp'] for c in roster}, {10, 16, 28, 40, 51})
         self.assertEqual({tuple(c['phase']) for c in roster if c['kind'] == 'phase'},
                          {(x, y) for x in range(4) for y in range(4)})
@@ -799,7 +843,7 @@ class Report(unittest.TestCase):
 
     def test_complete_report_and_explicit_unselected_mode_limitations(self):
         def compare(*args, **kwargs):
-            return dict(modes=dict.fromkeys(p.WITNESSES, 1), conforming=True)
+            return dict(modes=dict.fromkeys(p.WITNESSES, 1), pictures={'R': 1}, conforming=True)
 
         with patch.dict(os.environ, GITHUB_ACTIONS='true'), patch.object(p.sys, 'platform', 'linux'), \
                 patch.object(p, 'verify_tools', return_value=(p.g1.test_oracle.Oracle(self.root / 'ffmpeg', self.root / 'ffprobe'), {'synthetic': True})), \
@@ -809,8 +853,8 @@ class Report(unittest.TestCase):
             p.main(self.argv)
         report = self.report()
         self.assertTrue(report['complete'])
-        self.assertEqual(call.call_count, 46)
-        self.assertEqual(len(report['cells']), 46)
+        self.assertEqual(call.call_count, 48)
+        self.assertEqual(len(report['cells']), 48)
         self.assertIn('sub_4x4', report['unselected_modes'])
         self.assertNotIn('P_Skip', report['unselected_modes'])
         self.assertEqual(len(report['limitations']), 3)
@@ -821,14 +865,16 @@ class Report(unittest.TestCase):
         self.assertEqual(report['forced_inventory'], self.inventory)
 
     def test_environment_pin_missing_tool_and_timeout_keep_incomplete_report(self):
-        for fault in ('environment', 'platform', 'pin', 'missing', 'timeout', 'witness'):
+        for fault in ('environment', 'platform', 'pin', 'missing', 'timeout', 'witness', 'reference'):
             with self.subTest(fault=fault):
                 self.out = self.root / fault
                 self.argv[-1] = str(self.out)
                 tools_error = ValueError('bad pin') if fault == 'pin' else FileNotFoundError() if fault == 'missing' else None
-                result = dict(modes=dict.fromkeys(p.WITNESSES, 1), conforming=True)
+                result = dict(modes=dict.fromkeys(p.WITNESSES, 1), pictures={'R': 1}, conforming=True)
                 if fault == 'witness':
                     result['modes'] = {}
+                if fault == 'reference':
+                    result['pictures'] = {'B': 1}
                 side_effect = [result, subprocess.TimeoutExpired(['decoder'], 180)] if fault == 'timeout' else None
                 with patch.dict(os.environ, GITHUB_ACTIONS='false' if fault == 'environment' else 'true'), \
                         patch.object(p.sys, 'platform', 'darwin' if fault == 'platform' else 'linux'), \
@@ -893,13 +939,13 @@ class Report(unittest.TestCase):
                 with patch.dict(os.environ, GITHUB_ACTIONS='true'), patch.object(p.sys, 'platform', 'linux'), \
                         patch.object(p, 'verify_tools', return_value=(p.g1.test_oracle.Oracle(self.root / 'ffmpeg', self.root / 'ffprobe'), {})), \
                         patch.object(p, 'forced_inventory', return_value=self.inventory, side_effect=inventory_side_effect), \
-                        patch.object(p, 'compare', return_value=dict(modes=dict.fromkeys(p.WITNESSES, 1), conforming=True)), \
+                        patch.object(p, 'compare', return_value=dict(modes=dict.fromkeys(p.WITNESSES, 1), pictures={'R': 1}, conforming=True)), \
                         patch.object(p, 'compare_forced', side_effect=forced):
                     with self.assertRaises((ValueError, subprocess.TimeoutExpired)):
                         p.main(self.argv)
                 report = self.report()
                 self.assertFalse(report['complete'])
-                self.assertEqual(len(report['cells']), 0 if fault == 'inventory' else 46)
+                self.assertEqual(len(report['cells']), 0 if fault == 'inventory' else 48)
                 self.assertEqual(len(report['forced_cells']), 2 if fault == 'decoder' else 0 if fault == 'inventory' else 80)
 
 

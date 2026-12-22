@@ -2,14 +2,21 @@
 
 use crate::{Error, Plane, RateMode, Result};
 
-/// How much coarser B pictures are quantized than the I and P pictures
-/// they are predicted from.
+/// How much coarser a B picture outside a run of three is quantized than
+/// the I and P pictures it is predicted from.
 pub(crate) const B_QP_OFFSET: u8 = 4;
 
-/// The QP of a picture: an IDR picture (`idr`), a B picture (`b`) or a P
-/// picture.
-pub(crate) fn picture_qp(mode: RateMode, luma: Plane<'_>, idr: bool, b: bool) -> Result<u8> {
-    let offset = if b { B_QP_OFFSET } else { 0 };
+/// How much coarser the middle B picture of a run of three, a reference
+/// picture, is quantized than the I and P pictures around the run.
+pub(crate) const MIDDLE_QP_OFFSET: u8 = 5;
+
+/// How much coarser the outer B pictures of a run of three are quantized
+/// than the I and P pictures around the run.
+pub(crate) const OUTER_QP_OFFSET: u8 = 6;
+
+/// The QP of a picture: an IDR picture (`idr`), or a P or B picture
+/// quantized `offset` coarser than the P pictures.
+pub(crate) fn picture_qp(mode: RateMode, luma: Plane<'_>, idr: bool, offset: u8) -> Result<u8> {
     let crf = match mode {
         RateMode::FixedQp(qp) => return Ok(qp.saturating_add(offset).min(51)),
         RateMode::Crf(crf) => crf,
