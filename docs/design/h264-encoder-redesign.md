@@ -305,15 +305,15 @@ Level refinement of the winning candidate was 6.1 to 19.8% of instructions inclu
 - The DC coefficient adds to every value of the inverse transform without a shift (clause 8.5.12.2). A luma or chroma DC trial, and each later block of an intra 4x4 trial, keeps its AC levels, so their residuals are transformed once and added with each trial's DC. A block whose coefficient magnitudes sum to more than 32,735 could leave the transform's range and reconstructs as before.
 - The zero and range tests of a whole block, which every reconstruction runs, no longer branch per coefficient.
 
-Ending a trial before reconstruction when its rate alone could not win was also counted: the bound never held in the ten cells, so it is not built. One reference run beside main ([5d70bc48](https://github.com/coreav-dev/coreav/commit/5d70bc48329083fd8bb20c7089e05bd2b7cb74a2)):
+Ending a trial before reconstruction when its rate alone could not win was also counted: the bound never held in the ten cells, so it is not built. One reference run beside main with B pictures ([ee9f7df2](https://github.com/coreav-dev/coreav/commit/ee9f7df227716d94b270da75bc629c3c205e7edc)):
 
 | Cell | A-22 | A-28 | B-22 | B-28 | C-22 | C-28 | D-22 | D-28 | E-22 | E-28 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Instructions | −5.7% | −5.6% | −5.2% | −4.7% | −6.8% | −5.9% | −7.2% | −7.1% | −7.2% | −7.0% |
-| Wall time, one thread | 0.971 | 0.982 | 0.974 | 0.972 | 0.962 | 1.067 | 0.916 | 0.944 | 0.953 | 0.954 |
-| Wall time, default threads | 0.966 | 0.974 | 0.960 | 0.977 | 0.957 | 0.969 | 0.954 | 0.960 | 0.951 | 0.953 |
+| Instructions | −3.9% | −3.9% | −3.4% | −2.9% | −5.5% | −4.3% | −6.8% | −6.3% | −7.3% | −6.5% |
+| Wall time, one thread | 0.981 | 0.964 | 0.984 | 0.975 | 0.961 | 0.969 | 0.960 | 0.963 | 0.958 | 0.953 |
+| Wall time, default threads | 0.975 | 0.989 | 0.985 | 0.987 | 0.973 | 0.982 | 0.958 | 0.953 | 0.954 | 0.961 |
 
-The mean wall ratio is 0.969 at one thread and 0.962 at default threads. Streams and reconstructions equal main in all 40 reference cells, at one and default threads. Refinement is now 7.1% of instructions on A-22 (10.3% on main) and 15.2% on E-22 (18.6%). Most of what remains is the trials themselves: the rate of each changed block, the reconstruction of one block and the bookkeeping around them.
+The mean wall ratio is 0.967 at one thread and 0.972 at default threads. Streams and reconstructions equal main in all 40 reference cells, at one and default threads. Refinement is now 5.0% of instructions on A-22 (7.4% on main) and 14.8% on E-22 (18.4%). Before B pictures, the same change measured −4.7 to −7.2% instructions per cell. Most of what remains is the trials themselves: the rate of each changed block, the reconstruction of one block and the bookkeeping around them.
 
 Each step runs the step 1 harness two or three times (about 35 minutes each on Actions). The open speed pull request that bundles a fused reconstruction kernel, dispatched intra prediction and a settled-split bound touches the same files as steps 2 and 3; it lands first, and step 2 starts from it.
 
