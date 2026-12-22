@@ -917,6 +917,86 @@ mod tests {
     }
 
     #[test]
+    fn residual_samples_match_reconstruction_on_both_sides_of_the_range_bound() {
+        let mut state = 0xc4ceb9fe1a85ec53u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let (mut fast, mut fallback, mut near) = (0, 0, [0; 2]);
+        for luma_qp in 0..=51 {
+            let quants = [
+                Quant::intra(luma_qp),
+                Quant::of(luma_qp),
+                Quant::chroma_intra(chroma_qp(luma_qp)),
+                Quant::chroma_inter(chroma_qp(luma_qp)),
+            ];
+            for quant in quants.map(Result::unwrap) {
+                for case in 0..256 {
+                    let span = [1, 2, 7, 31, 127, 1023][case % 6];
+                    let mut levels: [i32; 16] = match case % 3 {
+                        0 => {
+                            std::array::from_fn(|_| (next() % (2 * span + 1)) as i32 - span as i32)
+                        }
+                        1 => {
+                            let mut levels = [0; 16];
+                            let p = 1 + (next() % 15) as usize;
+                            levels[p] = ((LINEAR as i32 / quant.scale[p]) - 2).max(1)
+                                * if next() & 1 == 0 { 1 } else { -1 };
+                            levels
+                        }
+                        _ => std::array::from_fn(|_| next() as i32),
+                    };
+                    if case % 8 == 0 {
+                        levels[0] = i32::MIN;
+                    }
+                    let residual = quant.residual(&levels).unwrap();
+                    let dc = match case % 4 {
+                        0 => None,
+                        1 if residual.magnitude <= LINEAR => {
+                            let v =
+                                (LINEAR - residual.magnitude) as i32 + (case / 4 % 5) as i32 - 2;
+                            Some(if next() & 1 == 0 { v } else { -v })
+                        }
+                        _ => Some((next() & 65535) as i32 - 32768),
+                    };
+                    let initial: [u8; 64] = std::array::from_fn(|_| next() as u8);
+                    let mut want = initial;
+                    let expected = quant.reconstruct(&levels, dc, &mut want, 7, 11);
+                    let magnitude = residual
+                        .magnitude
+                        .saturating_add(dc.unwrap_or(residual.dc).unsigned_abs());
+                    let case = format!("{levels:?} {dc:?}");
+                    let Some(samples) = residual.samples(dc) else {
+                        fallback += 1;
+                        near[1] += usize::from((LINEAR + 1..=LINEAR + 2).contains(&magnitude));
+                        continue;
+                    };
+                    fast += 1;
+                    near[0] += usize::from(magnitude >= LINEAR - 2);
+                    assert_eq!(expected, Ok(()), "{case}");
+                    let mut effective = quant.scaled(&levels);
+                    if let Some(dc) = dc {
+                        effective[0] = dc;
+                    }
+                    let unrounded = inverse_scalar(effective).unwrap();
+                    assert_eq!(samples, unrounded.map(|x| (x + 32) >> 6), "{case}");
+                    let mut got = initial;
+                    for (i, sample) in samples.iter().enumerate() {
+                        let at = 7 + i / 4 * 11 + i % 4;
+                        got[at] = (i32::from(got[at]) + sample).clamp(0, 255) as u8;
+                    }
+                    assert_eq!(got, want, "{case}");
+                }
+            }
+        }
+        assert!(fast > 1000 && fallback > 1000, "{fast} {fallback}");
+        assert!(near.iter().all(|&n| n > 50), "{near:?}");
+    }
+
+    #[test]
     fn residual_samples_add_as_reconstruction_does_with_any_dc() {
         let mut rng = Rng(0x9e3779b97f4a7c15);
         let mut fast = 0;
