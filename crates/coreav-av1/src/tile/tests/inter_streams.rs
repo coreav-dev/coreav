@@ -9,7 +9,9 @@
 //! reconstructed, and `write_random_streams` writes them for the oracle
 //! comparison.
 
-use super::random_streams::{Cfg, color_config, delta, obu, rand_cfg, rows, with_trailing};
+use super::random_streams::{
+    Cfg, MIN_ORACLE_DOWNSCALED_WIDTH, color_config, delta, obu, rand_cfg, rows, with_trailing,
+};
 use super::{Rng, bits, coverage};
 use crate::Limits;
 use crate::cdf::Cdfs;
@@ -17,6 +19,7 @@ use crate::error::{Error, Result};
 use crate::parser::{FrameSamples, Obu, Parser};
 use crate::symbol::Symbols;
 use crate::symbol::tests::Encoder;
+use crate::tables::SUPERRES_NUM;
 use crate::tile::{TileFrame, decode_tile};
 use coreav_kernels_av1::conformance_broken;
 
@@ -65,6 +68,8 @@ const PRIMARY_REF_NONE: u32 = 7;
 /// A random stream and the rows of each frame it outputs, as its encoding
 /// reconstructed them.
 pub(super) struct Stream {
+    /// Whether its frames use the in-loop filters and superres.
+    pub(super) filtered: bool,
     pub(super) units: Vec<Vec<u8>>,
     pub(super) width: u32,
     pub(super) height: u32,
@@ -87,6 +92,8 @@ struct Writer {
     m: Mode,
     hp_now: bool,
     seg_keep_now: bool,
+    /// The current frame's `coded_denom` when it is upscaled.
+    superres: Option<u32>,
 }
 
 /// What a stream may use beyond the defaults, chosen per stream.
@@ -109,6 +116,9 @@ struct Mode {
     /// Order hints that move back and forth, so that references follow the
     /// frame and motion field estimation projects backward.
     future: bool,
+    /// Random deblocking, CDEF, loop restoration and superres settings in
+    /// every frame.
+    filtered: bool,
 }
 
 impl Mode {
@@ -120,6 +130,7 @@ impl Mode {
             wide: rng.chance(5),
             seg_keep: rng.chance(4),
             future: !rng.chance(4),
+            filtered: rng.chance(2),
         }
     }
 }
@@ -129,6 +140,16 @@ const TRANSLATION: u32 = 1;
 /// references a frame may have after it.
 const BWDREF_INDEX: usize = 4;
 const ROTZOOM: u32 = 2;
+
+/// `SUPERRES_DENOM_MIN`.
+const SUPERRES_DENOM_MIN: u32 = 9;
+
+/// `FrameWidth` after `superres_params( )` (5.9.8) of a frame `up` samples
+/// wide with `coded_denom` `d`.
+fn downscaled(up: u32, d: u32) -> u32 {
+    let denom = d + SUPERRES_DENOM_MIN;
+    (up * SUPERRES_NUM as u32 + denom / 2) / denom
+}
 
 /// `get_relative_dist( a, b )` with `bits` order hint bits.
 fn rel(bits: u32, a: u32, b: u32) -> i32 {
@@ -176,11 +197,34 @@ impl Writer {
     }
 
     /// `frame_size( )` and `render_size( )`, with `frame_size_override_flag`.
-    fn frame_size(&self, f: &mut Vec<(u32, u32)>, overridden: bool, (w, h): (u32, u32)) {
+    fn frame_size(&mut self, f: &mut Vec<(u32, u32)>, overridden: bool, (w, h): (u32, u32)) {
         if overridden {
             f.extend([(w - 1, 16), (h - 1, 16)]);
         }
+        let up = if overridden { w } else { self.c.w };
+        self.superres(f, up);
         f.push((0, 1));
+    }
+
+    /// `superres_params( )` (5.9.8) of a frame `up` samples wide. A frame
+    /// is upscaled only when every plane widens and its downscaled width is
+    /// one the oracle outputs as the specification does, and never with
+    /// screen content tools, whose intra frames read `allow_intrabc`.
+    fn superres(&mut self, f: &mut Vec<(u32, u32)>, up: u32) {
+        self.superres = None;
+        if !self.m.filtered {
+            return;
+        }
+        let d = self.rng.below(8) as u32;
+        let down = downscaled(up, d);
+        let sub = u32::from(self.c.ss.0 && !self.c.mono);
+        let widens = up > down && ((up + sub) >> sub) > ((down + sub) >> sub);
+        if !self.m.sct && widens && down >= MIN_ORACLE_DOWNSCALED_WIDTH && self.rng.chance(3) {
+            f.extend([(1, 1), (d, 3)]);
+            self.superres = Some(d);
+        } else {
+            f.push((0, 1));
+        }
     }
 
     /// `tile_info( )` (5.9.15) with uniform spacing for a frame of
@@ -212,9 +256,14 @@ impl Writer {
     }
 
     /// From `quantization_params( )` to `global_motion_params( )`, with
-    /// the in-loop filters off, no compound reference, no warped motion and
-    /// no global motion.
+    /// random in-loop filters in a filtered stream and none otherwise, and
+    /// no compound reference or warped motion.
     fn frame_tail(&mut self, f: &mut Vec<(u32, u32)>, intra: bool, primary: u32, size: (u32, u32)) {
+        let upscaled = self.superres.is_some();
+        let size = match self.superres {
+            Some(d) => (downscaled(size.0, d), size.1),
+            None => size,
+        };
         self.tile_info(f, size);
         let seg_keep = primary != PRIMARY_REF_NONE && self.m.seg_keep && self.rng.chance(2);
         self.seg_keep_now = seg_keep;
@@ -323,8 +372,73 @@ impl Writer {
                 }
             }
         }
-        if !coded_lossless {
+        if !coded_lossless && !self.m.filtered {
             f.extend([(0, 6), (0, 6), (0, 3), (0, 1)]);
+        }
+        if !coded_lossless && self.m.filtered {
+            let np = self.planes();
+            let mut lvl = || {
+                if self.rng.chance(4) {
+                    0
+                } else {
+                    self.rng.below(64) as u32
+                }
+            };
+            let (l0, l1) = (lvl(), lvl());
+            f.extend([(l0, 6), (l1, 6)]);
+            if np > 1 && (l0 > 0 || l1 > 0) {
+                let (l2, l3) = (lvl(), lvl());
+                f.extend([(l2, 6), (l3, 6)]);
+            }
+            f.push((self.rng.below(8) as u32, 3));
+            let enabled = !self.rng.chance(3);
+            f.push((u32::from(enabled), 1));
+            if enabled {
+                let update = self.rng.chance(2);
+                f.push((u32::from(update), 1));
+                if update {
+                    for _ in 0..10 {
+                        let u = self.rng.chance(3);
+                        f.push((u32::from(u), 1));
+                        if u {
+                            f.push((self.rng.below(128) as u32, 7));
+                        }
+                    }
+                }
+            }
+            let planes = self.planes();
+            f.extend([(self.rng.below(4) as u32, 2)]);
+            let bits = self.rng.below(4) as u32;
+            f.push((bits, 2));
+            for _ in 0..1 << bits {
+                f.extend([
+                    (self.rng.below(16) as u32, 4),
+                    (self.rng.below(4) as u32, 2),
+                ]);
+                if planes > 1 {
+                    f.extend([
+                        (self.rng.below(16) as u32, 4),
+                        (self.rng.below(4) as u32, 2),
+                    ]);
+                }
+            }
+        }
+        if self.m.filtered && !(coded_lossless && !upscaled) {
+            let planes = self.planes();
+            let types: Vec<u32> = (0..planes).map(|_| self.rng.below(4) as u32).collect();
+            f.extend(types.iter().map(|&t| (t, 2)));
+            if types.iter().any(|&t| t != 0) {
+                let shift = self.rng.below(2) as u32;
+                f.push((shift, 1));
+                if !self.c.sb128 && shift == 1 {
+                    f.push((self.rng.below(2) as u32, 1));
+                }
+                if planes > 1 && self.c.ss.0 && self.c.ss.1 && types[1..].iter().any(|&t| t != 0) {
+                    f.push((self.rng.below(2) as u32, 1));
+                }
+            }
+        }
+        if !coded_lossless {
             f.push((u32::from(!self.rng.chance(3)), 1));
         }
         if !intra {
@@ -568,6 +682,8 @@ impl Writer {
                 }
                 if found.is_none() {
                     self.frame_size(&mut f, true, size);
+                } else {
+                    self.superres(&mut f, size.0);
                 }
             } else {
                 self.frame_size(&mut f, overridden, size);
@@ -624,6 +740,7 @@ impl Writer {
                 size = match found {
                     Some(i) => {
                         let s = self.slots[refs[i]];
+                        self.superres(&mut f, s.width);
                         (s.width, s.height)
                     }
                     None => {
@@ -670,7 +787,10 @@ impl Writer {
         self.frame_tail(&mut f, intra, primary, size);
         let mut header = Vec::new();
         obu(3, &with_trailing(&f), &mut header);
-        let (obu_read, _) = self.parser.read_obu(&header).unwrap();
+        let (obu_read, _) = match self.parser.read_obu(&header) {
+            Err(Error::Invalid("a reference frame of an unscalable size")) => return None,
+            read => read.unwrap(),
+        };
         assert!(matches!(obu_read, Obu::FrameHeader { .. }));
         let (tiles, samples) = self.encode_tiles()?;
         if samples != FrameSamples::Final {
@@ -791,7 +911,13 @@ pub(super) fn build_stream(rng: &mut Rng, units: usize) -> Option<Stream> {
     } else {
         sf.extend([(0, 1), (0, 1)]);
     }
-    sf.extend([(order_bits - 1, 3), (0, 1), (0, 1), (0, 1)]);
+    let filters = u32::from(m.filtered);
+    sf.extend([
+        (order_bits - 1, 3),
+        (filters, 1),
+        (filters, 1),
+        (filters, 1),
+    ]);
     color_config(&c, &mut sf);
     sf.push((0, 1));
     let mut w = Writer {
@@ -808,6 +934,7 @@ pub(super) fn build_stream(rng: &mut Rng, units: usize) -> Option<Stream> {
         m,
         hp_now: false,
         seg_keep_now: false,
+        superres: None,
     };
     obu(2, &[], &mut w.unit);
     obu(1, &with_trailing(&sf), &mut w.unit);
@@ -838,6 +965,7 @@ pub(super) fn build_stream(rng: &mut Rng, units: usize) -> Option<Stream> {
         }
     }
     Some(Stream {
+        filtered: w.m.filtered,
         units: out,
         width: w.c.w,
         height: w.c.h,

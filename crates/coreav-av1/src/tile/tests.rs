@@ -64,6 +64,8 @@ pub(crate) mod coverage {
         /// Motion field positions set by projecting a reference that
         /// follows the frame (7.9.2 with `dstSign` 1).
         pub(crate) backward_projections: u32,
+        /// Inter frames predicted, filtered and upscaled (7.16).
+        pub(crate) upscaled_inter_frames: u32,
     }
 
     thread_local! {
@@ -110,6 +112,10 @@ pub(crate) mod coverage {
 
     pub(crate) fn backward_projection() {
         update(|c| c.backward_projections += 1);
+    }
+
+    pub(crate) fn upscaled_inter_frame() {
+        update(|c| c.upscaled_inter_frames += 1);
     }
 
     /// The counts since the last call, which it clears.

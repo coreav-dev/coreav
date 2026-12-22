@@ -97,6 +97,9 @@ jobs:
       # The test fails unless the frames reach palettes and intra block copy,
       # and with the intra block copy edge frames every transform type of
       # intra block copy blocks, and prints the counts.
+      # The random inter streams (inter_streams.rs), half of them with random
+      # in-loop filters and superres, must reach scaled references, every
+      # filter pair, backward projection and upscaled inter frames.
       - name: Generate the random intra frames and inter streams
         env:
           COREAV_AV1_RANDOM_OUT: ${{ runner.temp }}/av1-generated
@@ -117,7 +120,7 @@ jobs:
             echo "::error::$written intra block copy frames written, $COREAV_AV1_INTRABC_COUNT expected"
             exit 1
           fi
-          written=$(find "$COREAV_AV1_RANDOM_OUT" -name 'filters-off-inter-random-*.ivf' | wc -l)
+          written=$(find "$COREAV_AV1_RANDOM_OUT" -name '*-inter-random-*.ivf' | wc -l)
           if [ "$written" -ne "$COREAV_AV1_INTER_COUNT" ]; then
             echo "::error::$written random inter streams written, $COREAV_AV1_INTER_COUNT expected"
             exit 1

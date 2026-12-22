@@ -731,7 +731,7 @@ struct Frame {
 /// sections 5.9.8 and 7.16 specify. Below it, its output is that of a
 /// `FrameWidth` of `Min(16, UpscaledWidth)`, so the random frames stay at
 /// or above it. Annex A.3 requires it of every stream at a defined level.
-const MIN_ORACLE_DOWNSCALED_WIDTH: u32 = 16;
+pub(super) const MIN_ORACLE_DOWNSCALED_WIDTH: u32 = 16;
 
 fn build(rng: &mut Rng) -> Option<Frame> {
     let c = rand_cfg(rng);
@@ -1159,7 +1159,14 @@ fn write_random_streams() {
     println!("{inter_seen:?}");
     for (n, stream) in inter.iter().enumerate() {
         std::fs::write(
-            dir.join(format!("filters-off-inter-random-{seed}-{n:04}.ivf")),
+            dir.join(format!(
+                "{}-inter-random-{seed}-{n:04}.ivf",
+                if stream.filtered {
+                    "filtered"
+                } else {
+                    "filters-off"
+                }
+            )),
             inter_streams::ivf(stream),
         )
         .unwrap();
@@ -1167,6 +1174,7 @@ fn write_random_streams() {
     assert!(
         inter_seen.scaled_predictions > 0
             && inter_seen.backward_projections > 0
+            && inter_seen.upscaled_inter_frames > 0
             && inter_seen
                 .inter_filters
                 .iter()

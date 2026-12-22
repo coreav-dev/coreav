@@ -695,6 +695,10 @@ fn finish(
         (FrameSamples::Unpredicted, frame.samples)
     } else {
         let samples = postfilter(sequence, header, &frame.blocks, frame.samples)?;
+        #[cfg(test)]
+        if !header.frame_type.is_intra() && header.size.use_superres {
+            crate::tile::tests::coverage::upscaled_inter_frame();
+        }
         (FrameSamples::Final, samples)
     };
     let stored = Stored {
