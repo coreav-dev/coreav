@@ -45,6 +45,8 @@ mod sequence;
     expect(dead_code, reason = "the tile decoder that reads them follows")
 )]
 mod symbol;
+#[cfg(test)]
+mod symbol_spec;
 mod trace;
 
 pub use error::{Error, LimitKind, Result};
