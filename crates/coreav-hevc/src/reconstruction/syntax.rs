@@ -1705,7 +1705,6 @@ impl Walker<'_, '_, '_> {
     fn reconstruct(&mut self, cabac: &mut Cabac<'_, '_>, block: ReconstructionBlock) -> Result<()> {
         let side = block.area.side();
         let size = BlockSize::new(side)?;
-        let sample_count = side * side;
         let component = if block.component == 0 {
             Component::Luma
         } else {
@@ -1774,30 +1773,6 @@ impl Walker<'_, '_, '_> {
             *mode_counts
                 .get_mut(usize::from(mode.number()))
                 .ok_or(Error::InvalidData("intra_mode"))? += 1;
-        } else {
-            let scale = if block.component == 0 { 1 } else { 2 };
-            let width = self.frame.info.width as usize / scale;
-            let origin = self.rows.offset(block.component, width)?;
-            let plane = self
-                .frame
-                .planes
-                .get(block.component)
-                .ok_or(Error::InvalidData("inter_plane"))?;
-            for y in 0..side {
-                let source = ((block.area.y + y) * width + block.area.x)
-                    .checked_sub(origin)
-                    .ok_or(Error::InvalidData("inter_sample_address"))?;
-                self.frame
-                    .scratch
-                    .prediction
-                    .get_mut(y * side..(y + 1) * side)
-                    .ok_or(Error::InvalidData("inter_transform_size"))?
-                    .copy_from_slice(
-                        plane
-                            .get(source..source + side)
-                            .ok_or(Error::InvalidData("inter_sample_address"))?,
-                    );
-            }
         }
         if block.coded {
             let lists = self.input.pps.scaling_lists.as_ref().or(self
@@ -1839,13 +1814,6 @@ impl Walker<'_, '_, '_> {
                 &self.frame.scratch.scaling,
                 BlockMut::new(&mut self.frame.scratch.residual, side, size)?,
             )?;
-        } else {
-            self.frame
-                .scratch
-                .residual
-                .get_mut(..sample_count)
-                .ok_or(Error::InvalidData("intra_transform_size"))?
-                .fill(0);
         }
         let scale = if block.component == 0 { 1 } else { 2 };
         let width = self.frame.info.width as usize / scale;
@@ -1860,12 +1828,31 @@ impl Walker<'_, '_, '_> {
             .ok_or(Error::InvalidData("intra_plane"))?
             .get_mut(dest..)
             .ok_or(Error::InvalidData("intra_sample_address"))?;
-        kernels::add_residual(
-            self.frame.depth,
-            Block::new(&self.frame.scratch.prediction, side, size)?,
-            Block::new(&self.frame.scratch.residual, side, size)?,
-            BlockMut::new(plane, width, size)?,
-        )?;
+        match (block.mode.is_some(), block.coded) {
+            (true, true) => kernels::add_residual(
+                self.frame.depth,
+                Block::new(&self.frame.scratch.prediction, side, size)?,
+                Block::new(&self.frame.scratch.residual, side, size)?,
+                BlockMut::new(plane, width, size)?,
+            )?,
+            (true, false) => {
+                for (row, prediction) in plane
+                    .chunks_mut(width)
+                    .zip(self.frame.scratch.prediction.chunks(side))
+                    .take(side)
+                {
+                    row.get_mut(..side)
+                        .ok_or(Error::InvalidData("intra_sample_address"))?
+                        .copy_from_slice(prediction);
+                }
+            }
+            (false, true) => kernels::add_residual_in_place(
+                self.frame.depth,
+                Block::new(&self.frame.scratch.residual, side, size)?,
+                BlockMut::new(plane, width, size)?,
+            )?,
+            (false, false) => {}
+        }
         self.mark(
             Area {
                 x: block.area.x * scale,

@@ -60,11 +60,11 @@ const fn dst() -> [[i32; 4]; 4] {
     matrix
 }
 
-const DST_4: [[i32; 4]; 4] = dst();
-const DCT_4: [[i32; 4]; 4] = dct();
-const DCT_8: [[i32; 8]; 8] = dct();
-const DCT_16: [[i32; 16]; 16] = dct();
-const DCT_32: [[i32; 32]; 32] = dct();
+pub(crate) const DST_4: [[i32; 4]; 4] = dst();
+pub(crate) const DCT_4: [[i32; 4]; 4] = dct();
+pub(crate) const DCT_8: [[i32; 8]; 8] = dct();
+pub(crate) const DCT_16: [[i32; 16]; 16] = dct();
+pub(crate) const DCT_32: [[i32; 32]; 32] = dct();
 
 /// Converts quantized coefficient levels into residual samples (H.265 8.6.2–8.6.4).
 ///
@@ -80,7 +80,54 @@ pub fn inverse_residual(
     config: Reconstruction,
     coefficients: Block<'_, i16>,
     scaling: &[u8],
+    output: BlockMut<'_, i32>,
+) -> Result<(), Error> {
+    inverse(config, coefficients, scaling, output, true)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn inverse_residual_scalar(
+    config: Reconstruction,
+    coefficients: Block<'_, i16>,
+    scaling: &[u8],
+    output: BlockMut<'_, i32>,
+) -> Result<(), Error> {
+    inverse(config, coefficients, scaling, output, false)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Quantizer {
+    pub(crate) level_scale: i32,
+    pub(crate) left: u32,
+    pub(crate) right: u32,
+    pub(crate) shift: u32,
+}
+
+impl Quantizer {
+    fn new(config: Reconstruction, size: crate::BlockSize) -> Self {
+        Self {
+            level_scale: match config.qp % 6 {
+                0 => 40,
+                1 => 45,
+                2 => 51,
+                3 => 57,
+                4 => 64,
+                _ => 72,
+            },
+            left: u32::from(config.qp / 6),
+            right: u32::from(config.depth.bits()) + size.log2() - 5,
+            shift: 20 - u32::from(config.depth.bits()),
+        }
+    }
+}
+
+fn inverse(
+    config: Reconstruction,
+    coefficients: Block<'_, i16>,
+    scaling: &[u8],
     mut output: BlockMut<'_, i32>,
+    _automatic: bool,
 ) -> Result<(), Error> {
     if coefficients.size != output.size {
         return Err(Error::BlockSize);
@@ -107,6 +154,25 @@ pub fn inverse_residual(
     let scaling = scaling.get(..n * n).ok_or(Error::Buffer)?;
     if scaling.contains(&0) {
         return Err(Error::Scaling);
+    }
+    #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
+    if let Some(vector) = _automatic.then(crate::simd::Avx2::detect).flatten() {
+        let quantizer = Quantizer::new(config, coefficients.size);
+        match (n, config.transform) {
+            (_, InverseTransform::Skip | InverseTransform::Bypass) => {}
+            (4, transform) => {
+                return vector.inverse_4(
+                    transform == InverseTransform::IntraLumaDst4,
+                    quantizer,
+                    coefficients,
+                    scaling,
+                    output,
+                );
+            }
+            (8, _) => return vector.inverse::<8>(quantizer, coefficients, scaling, output),
+            (16, _) => return vector.inverse::<16>(quantizer, coefficients, scaling, output),
+            _ => return vector.inverse::<32>(quantizer, coefficients, scaling, output),
+        }
     }
     match (n, config.transform) {
         (4, InverseTransform::IntraLumaDst4) => {
@@ -150,15 +216,9 @@ fn multiply<const N: usize, const MIRRORED: bool>(
         scaled: [[0; N]; N],
         intermediate: [[0; N]; N],
     };
-    let scale_shift = u32::from(config.depth.bits()) + coefficients.size.log2() - 5;
-    let level_scale = match config.qp % 6 {
-        0 => 40,
-        1 => 45,
-        2 => 51,
-        3 => 57,
-        4 => 64,
-        _ => 72,
-    };
+    let quantizer = Quantizer::new(config, coefficients.size);
+    let scale_shift = quantizer.right;
+    let level_scale = i64::from(quantizer.level_scale);
     let mut rows = 0;
     let mut columns = 0;
     for (y, (scaled, factors)) in scratch
@@ -176,7 +236,7 @@ fn multiply<const N: usize, const MIRRORED: bool>(
             continue;
         }
         for ((value, &level), &factor) in scaled.iter_mut().zip(levels).zip(factors) {
-            let product = (i64::from(level) * i64::from(factor) * level_scale) << (config.qp / 6);
+            let product = (i64::from(level) * i64::from(factor) * level_scale) << quantizer.left;
             *value =
                 ((product + (1 << (scale_shift - 1))) >> scale_shift).clamp(-32768, 32767) as i32;
         }
@@ -185,7 +245,7 @@ fn multiply<const N: usize, const MIRRORED: bool>(
             columns = columns.max(last + 1);
         }
     }
-    let shift = 20 - u32::from(config.depth.bits());
+    let shift = quantizer.shift;
     let round = 1 << (shift - 1);
     if config.transform == InverseTransform::Skip {
         let ts_shift = 5 + coefficients.size.log2();
@@ -315,6 +375,100 @@ pub fn add_residual(
     if prediction.size != residual.size || prediction.size != output.size {
         return Err(Error::BlockSize);
     }
+    #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
+    if let Some(vector) = crate::simd::Avx2::detect() {
+        return vector.add_residual(prediction, residual, output, depth.max_sample());
+    }
+    add_scalar(depth, prediction, residual, output)
+}
+
+/// Adds a residual to the samples it reconstructs, clipping to the sample depth.
+///
+/// The block's current samples are the prediction of equation 8-325 and must fit
+/// `depth`; residuals may span all of `i32`. Sizes must agree, strides may
+/// differ, and padding is untouched. Invalid inputs are rejected before writes.
+pub fn add_residual_in_place(
+    depth: BitDepth,
+    residual: Block<'_, i32>,
+    samples: BlockMut<'_, u16>,
+) -> Result<(), Error> {
+    if residual.size != samples.size {
+        return Err(Error::BlockSize);
+    }
+    #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
+    if let Some(vector) = crate::simd::Avx2::detect() {
+        return vector.add_residual_in_place(residual, samples, depth.max_sample());
+    }
+    add_in_place_scalar(depth, residual, samples)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn add_residual_scalar(
+    depth: BitDepth,
+    prediction: Block<'_, u16>,
+    residual: Block<'_, i32>,
+    output: BlockMut<'_, u16>,
+) -> Result<(), Error> {
+    if prediction.size != residual.size || prediction.size != output.size {
+        return Err(Error::BlockSize);
+    }
+    add_scalar(depth, prediction, residual, output)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn add_residual_in_place_scalar(
+    depth: BitDepth,
+    residual: Block<'_, i32>,
+    samples: BlockMut<'_, u16>,
+) -> Result<(), Error> {
+    if residual.size != samples.size {
+        return Err(Error::BlockSize);
+    }
+    add_in_place_scalar(depth, residual, samples)
+}
+
+fn add_in_place_scalar(
+    depth: BitDepth,
+    residual: Block<'_, i32>,
+    samples: BlockMut<'_, u16>,
+) -> Result<(), Error> {
+    let n = samples.size.side();
+    let max = depth.max_sample();
+    for y in 0..n {
+        let row = samples
+            .data
+            .get(y * samples.stride..y * samples.stride + n)
+            .ok_or(Error::Buffer)?;
+        if crate::domain::exceeds(row, max) {
+            return Err(Error::Sample);
+        }
+    }
+    for y in 0..n {
+        let residual = residual
+            .data
+            .get(y * residual.stride..y * residual.stride + n)
+            .ok_or(Error::Buffer)?;
+        let row = samples
+            .data
+            .get_mut(y * samples.stride..y * samples.stride + n)
+            .ok_or(Error::Buffer)?;
+        for (sample, &residual) in row.iter_mut().zip(residual) {
+            *sample = residual
+                .saturating_add(i32::from(*sample))
+                .clamp(0, i32::from(max)) as u16;
+        }
+    }
+    Ok(())
+}
+
+fn add_scalar(
+    depth: BitDepth,
+    prediction: Block<'_, u16>,
+    residual: Block<'_, i32>,
+    output: BlockMut<'_, u16>,
+) -> Result<(), Error> {
     match (depth.bits(), prediction.size.side()) {
         (8, 4) => add_rows::<4, 255>(prediction, residual, output),
         (8, 8) => add_rows::<8, 255>(prediction, residual, output),
