@@ -1586,4 +1586,215 @@ mod tests {
         }
         Ok(())
     }
+
+    #[expect(clippy::too_many_arguments, reason = "one edge scenario")]
+    fn expected_edge(
+        before: &[Vec<u16>; 3],
+        depth: BitDepth,
+        horizontal: bool,
+        edge: usize,
+        origin: usize,
+        [width, height]: [usize; 2],
+        protected: [bool; 2],
+        admitted: bool,
+    ) -> Result<([Vec<u16>; 3], [u64; 3])> {
+        let mut planes = before.clone();
+        let mut segments = [0; 3];
+        if !admitted {
+            return Ok((planes, segments));
+        }
+        for (component, plane) in planes.iter_mut().enumerate() {
+            let scale = if component == 0 { 1 } else { 2 };
+            if component != 0 && edge % 16 != 0 {
+                continue;
+            }
+            let [w, h, e] = [width / scale, height / scale, edge / scale];
+            let along = if horizontal { 0..w } else { origin / scale..h };
+            let taps = if component == 0 { 8 } else { 4 };
+            for start in along.step_by(4) {
+                let address = |line: usize, tap: usize| {
+                    let [x, y] = if horizontal {
+                        [start + line, e + tap - taps / 2]
+                    } else {
+                        [e + tap - taps / 2, start + line]
+                    };
+                    (y - origin / scale) * w + x
+                };
+                if component == 0 {
+                    let lines: [[u16; 8]; 4] = core::array::from_fn(|line| {
+                        core::array::from_fn(|tap| plane[address(line, tap)])
+                    });
+                    let result = kernels::deblock_luma(depth, lines, 44, [0, 0], protected)?;
+                    for (line, values) in result.iter().enumerate() {
+                        for (tap, &value) in values.iter().enumerate() {
+                            plane[address(line, tap)] = value;
+                        }
+                    }
+                } else {
+                    let lines: [[u16; 4]; 4] = core::array::from_fn(|line| {
+                        core::array::from_fn(|tap| plane[address(line, tap)])
+                    });
+                    let result = kernels::deblock_chroma(depth, lines, 44, 0, protected)?;
+                    for (line, values) in result.iter().enumerate() {
+                        for (tap, &value) in values.iter().enumerate() {
+                            plane[address(line, tap)] = value;
+                        }
+                    }
+                }
+                segments[component] += 1;
+            }
+        }
+        Ok((planes, segments))
+    }
+
+    #[test]
+    fn single_pass_deblocking_matches_kernel_lines_permissions_and_protection() -> Result<()> {
+        let mut checked = 0;
+        for bits in [8, 10] {
+            for horizontal in [false, true] {
+                for edge in [8, 16, 32] {
+                    let boundaries: &[(bool, bool, bool)] = if edge == 8 {
+                        &[(false, false, true)]
+                    } else {
+                        &[
+                            (false, false, true),
+                            (true, false, true),
+                            (true, false, false),
+                            (false, true, true),
+                            (false, true, false),
+                        ]
+                    };
+                    for &(tile, slice, across) in boundaries {
+                        for protected in
+                            [[false, false], [true, false], [false, true], [true, true]]
+                        {
+                            for origin in [0, 8] {
+                                if horizontal && origin == edge {
+                                    continue;
+                                }
+                                let mut frame = band_fixture(16, 40, bits, 0, 0)?;
+                                frame.info.tiles = tile;
+                                let w = frame.info.width as usize;
+                                let h = frame.info.height as usize;
+                                let columns = w.div_ceil(16);
+                                for (index, ctu) in frame.filter_ctus.iter_mut().enumerate() {
+                                    let coordinate = if horizontal {
+                                        index / columns
+                                    } else {
+                                        index % columns
+                                    } * 16;
+                                    let side = u32::from(coordinate >= edge);
+                                    *ctu = Ctu {
+                                        seen: true,
+                                        order: index as u32,
+                                        tile: if tile { side } else { 0 },
+                                        slice: if slice { side } else { 0 },
+                                        across_tiles: across,
+                                        across_slices: across,
+                                        ..Ctu::default()
+                                    };
+                                }
+                                for (index, cell) in frame.cells.iter_mut().enumerate() {
+                                    let position = [index % (w / 4) * 4, index / (w / 4) * 4];
+                                    let coordinate = position[usize::from(horizontal)];
+                                    cell.edges = if coordinate == edge {
+                                        1 << u8::from(horizontal)
+                                    } else {
+                                        0
+                                    };
+                                    cell.qp = 44;
+                                    cell.protected = protected[usize::from(coordinate >= edge)];
+                                }
+                                for (component, plane) in frame.planes.iter_mut().enumerate() {
+                                    let scale = if component == 0 { 1 } else { 2 };
+                                    let pw = w / scale;
+                                    for (index, value) in plane.iter_mut().enumerate() {
+                                        let position = [index % pw, index / pw];
+                                        let coordinate = position[usize::from(horizontal)] * scale;
+                                        let along = position[usize::from(!horizontal)];
+                                        *value = (80
+                                            + component as u16 * 23
+                                            + ((along / 2) % 5) as u16
+                                            + u16::from(coordinate >= edge) * 6)
+                                            << (bits - 8);
+                                    }
+                                }
+                                let before: [Vec<u16>; 3] = core::array::from_fn(|component| {
+                                    let scale = if component == 0 { 1 } else { 2 };
+                                    frame.planes[component][origin / scale * (w / scale)..].to_vec()
+                                });
+                                let admitted = across || !tile && !slice;
+                                let (expected, segments) = expected_edge(
+                                    &before,
+                                    frame.depth,
+                                    horizontal,
+                                    edge,
+                                    origin,
+                                    [w, h],
+                                    protected,
+                                    admitted,
+                                )?;
+                                let mut actual = before.clone();
+                                let mut counts = Counts::default();
+                                frame.filter_view(0).deblock(
+                                    &mut actual.each_mut().map(Vec::as_mut_slice),
+                                    origin,
+                                    horizontal,
+                                    origin..h,
+                                    &mut counts,
+                                )?;
+                                let case = format!(
+                                    "{bits} {horizontal} {edge} {tile} {slice} {across} {protected:?} {origin}"
+                                );
+                                assert_eq!(actual, expected, "{case}");
+                                assert_eq!(counts.deblock_edges, segments, "{case}");
+                                assert_eq!(
+                                    counts.boundary_strengths,
+                                    [0, 0, segments[0]],
+                                    "{case}"
+                                );
+                                for component in 0..3 {
+                                    let scale = if component == 0 { 1 } else { 2 };
+                                    let pw = w / scale;
+                                    let mut changes = [0u64; 2];
+                                    for (index, (&after, &original)) in
+                                        actual[component].iter().zip(&before[component]).enumerate()
+                                    {
+                                        if after == original {
+                                            continue;
+                                        }
+                                        let coordinate = if horizontal {
+                                            (index / pw) * scale + origin
+                                        } else {
+                                            index % pw * scale
+                                        };
+                                        let side = usize::from(coordinate >= edge);
+                                        assert!(!protected[side], "{case}");
+                                        changes[side] += 1;
+                                    }
+                                    let total = changes.iter().sum::<u64>();
+                                    assert_eq!(
+                                        counts.deblock_changed_samples[component], total,
+                                        "{case}"
+                                    );
+                                    assert_eq!(
+                                        counts.boundary_changed_samples[2][component], total,
+                                        "{case}"
+                                    );
+                                    assert_eq!(
+                                        changes.map(|count| count > 0),
+                                        protected.map(|side| segments[component] > 0 && !side),
+                                        "{case}"
+                                    );
+                                }
+                                checked += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 344);
+        Ok(())
+    }
 }
