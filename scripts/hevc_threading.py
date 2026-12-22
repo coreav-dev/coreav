@@ -478,6 +478,9 @@ def measure_native(args, oracle, source, identity):
                     'max_memory_bytes', 'memory_bytes', 'max_workers', 'parallel_pictures', 'frame_parallel_pictures',
                     'row_parallel_pictures', 'admissions')})
                 receipt['row_overlap'] = summary['row_parallel_pictures'] > 0
+            elif name.startswith('parent_'):
+                _, summary = native_receipt(stdout, int(name.split('_')[1]), check=False)
+                receipt['memory_bytes'] = summary['memory_bytes']
             calls.append(dict(arm=name, repeat=repeat, **receipt))
     conformance.require(conformance.digest(source) == row['input_sha256'], 'native_rows_input_changed')
     row.update(status='timed', calls=[call for call in calls if call['repeat'] >= 0],
