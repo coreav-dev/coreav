@@ -19,6 +19,11 @@ on:
         required: false
         default: true
         type: boolean
+      gop32:
+        description: Also measure both encoders at an IDR interval of 32
+        required: false
+        default: true
+        type: boolean
   workflow_call:
     inputs:
       candidate:
@@ -29,6 +34,10 @@ on:
         default: ''
         type: string
       profile:
+        required: false
+        default: true
+        type: boolean
+      gop32:
         required: false
         default: true
         type: boolean
@@ -43,7 +52,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        gop: [default, '32']
+        gop: ${{ fromJSON(inputs.gop32 && '["default", "32"]' || '["default"]') }}
     env:
       CANDIDATE: ${{ inputs.candidate }}
       BASELINE: ${{ inputs.baseline }}

@@ -599,7 +599,7 @@ def x264_row(results, source, commit):
                 'instructions_ratio': speed['ratio_instructions']}]
     if bd['y'] is not None:
         history.append({'codec': 'H.264', 'direction': 'encode', 'metric': 'bd_rate_pct_vs_x264_medium_psnr_y',
-                        'ratio': bd['y'], 'weighted': bd['weighted']})
+                        'ratio': bd['y'], 'weighted': bd['weighted'], 'idr_interval_basis': s['gop']})
     return {'id': 'h264-encode-native', 'codec': 'H.264', 'direction': 'encode', 'speed': speed,
             'compression': compression}, history
 

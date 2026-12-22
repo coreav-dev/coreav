@@ -436,6 +436,11 @@ class Workflow(unittest.TestCase):
         self.assertIn('candidate: ${{ needs.main.outputs.sha }}', text)
         self.assertIn('workflow_call:', (WORKFLOW.parent / 'h264-x264-reference.yml').read_text(encoding='utf-8'))
 
+    def test_the_weekly_x264_row_measures_only_the_default_gop_basis(self):
+        self.assertIn('gop32: false', WORKFLOW.read_text(encoding='utf-8'))
+        self.assertIn("fromJSON(inputs.gop32 && '[\"default\", \"32\"]' || '[\"default\"]')",
+                      (WORKFLOW.parent / 'h264-x264-reference.yml').read_text(encoding='utf-8'))
+
 
 if __name__ == '__main__':
     unittest.main()

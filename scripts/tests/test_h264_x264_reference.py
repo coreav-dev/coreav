@@ -313,8 +313,7 @@ class OracleDecode(unittest.TestCase):
                             '-c:v', 'libx264', '-threads', '1', '-preset', 'medium', '-crf', '22', '-g', '32',
                             '-f', 'h264', stream], check=True)
             positions = reference.i_positions(ffprobe, stream)
-        self.assertEqual(positions[0], 0)
-        self.assertIn(30, positions)
+        self.assertEqual(positions[:2], [0, 30])
         self.assertNotIn(32, positions)
 
 

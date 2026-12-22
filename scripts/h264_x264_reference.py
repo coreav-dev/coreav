@@ -167,8 +167,8 @@ def x264_info(stderr):
 def i_positions(ffprobe, stream):
     """Presented positions of the stream's I pictures, IDR or not."""
     frames = subprocess.run([str(ffprobe), '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'frame=pict_type',
-                             '-of', 'csv=p=0', str(stream)], capture_output=True, text=True, check=True, timeout=600)
-    return [i for i, kind in enumerate(frames.stdout.split()) if kind == 'I']
+                             '-of', 'json', str(stream)], capture_output=True, text=True, check=True, timeout=600)
+    return [i for i, frame in enumerate(json.loads(frames.stdout)['frames']) if frame.get('pict_type') == 'I']
 
 
 def plane_errors(source, decoded, w, h):
