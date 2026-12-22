@@ -140,20 +140,24 @@ pub(super) struct Sources<'a> {
     pub(super) hints: &'a [MotionMb],
 }
 
+/// Decides the macroblocks of independent pictures, each from its source
+/// picture, slice and reference pictures, with rows of different pictures
+/// running at the same time. `consume` and `prepare` receive a picture's
+/// index in `pictures`.
 pub(super) fn decide(
     e: &Encoder,
-    input: Picture<'_>,
-    slice: syntax::Slice,
-    sources: Sources<'_>,
-    consume: impl FnMut(usize, &[OnceLock<Slot>]) -> Result<()>,
-    prepare: impl Fn(&[OnceLock<Slot>]) -> Result<()> + Sync,
-) -> Result<Vec<OnceLock<Slot>>> {
+    pictures: &[(Picture<'_>, syntax::Slice, Sources<'_>)],
+    consume: impl FnMut(usize, usize, &[OnceLock<Slot>]) -> Result<()>,
+    prepare: impl Fn(usize, &[OnceLock<Slot>]) -> Result<()> + Sync,
+) -> Result<Vec<Vec<OnceLock<Slot>>>> {
     let width = e.coded_width / 16;
     crate::wavefront::fill(
         width,
         e.coded_height / 16,
+        pictures.len(),
         e.threads,
-        |workspace: &mut Workspace, address, table| {
+        |workspace: &mut Workspace, picture, address, table| {
+            let &(input, slice, sources) = pictures.get(picture).ok_or(Error::Internal)?;
             let (mx, my) = (address % width, address / width);
             let neighbours = Neighbours::at(table, address, width)?;
             let border = Border {
@@ -208,14 +212,10 @@ pub(super) fn decide(
                 #[cfg(test)]
                 pending_skip: 0,
             };
-            let previous = if address == 0 {
-                e.previous_mv_count
-            } else {
-                neighbours
-                    .left
-                    .and_then(|c| c.inter.as_ref())
-                    .map_or(0, |i| i.vectors() as u8)
-            };
+            let previous = neighbours
+                .left
+                .and_then(|c| c.inter.as_ref())
+                .map_or(0, |i| i.vectors() as u8);
             let previous = motion::row_previous(previous, mx == 0, mx + 1 == width);
             if slots.is_none() {
                 *slots = Some(Slots::new(&e.spare_decisions)?);
@@ -336,36 +336,39 @@ mod tests {
             cb: Plane::new(&chroma, 32, 32, 24).unwrap(),
             cr: Plane::new(&chroma, 32, 32, 24).unwrap(),
         };
-        let mut table = decide(
+        let mut tables = decide(
             &encoder,
-            picture,
-            syntax::Slice {
-                idr: true,
-                b: false,
-                order: 0,
-                id: 0,
-                frame_num: 0,
-                qp: 28,
-            },
-            Sources {
-                refs: [None, None],
-                colocated: &[],
-                hints: &[],
-            },
+            &[(
+                picture,
+                syntax::Slice {
+                    idr: true,
+                    b: false,
+                    order: 0,
+                    id: 0,
+                    frame_num: 0,
+                    qp: 28,
+                },
+                Sources {
+                    refs: [None, None],
+                    colocated: &[],
+                    hints: &[],
+                },
+            )],
+            |_, _, _| Ok(()),
             |_, _| Ok(()),
-            |_| Ok(()),
         )
         .unwrap();
+        let table = &mut tables[0];
         let address = 5;
-        assert!(Neighbours::at(&table, address, 4).is_ok());
+        assert!(Neighbours::at(table, address, 4).is_ok());
         for dependency in [4, 1, 0, 2] {
             let candidate = table[dependency].take().unwrap();
             assert!(matches!(
-                Neighbours::at(&table, address, 4),
+                Neighbours::at(table, address, 4),
                 Err(Error::Internal)
             ));
             assert!(table[dependency].set(candidate).is_ok());
-            assert!(Neighbours::at(&table, address, 4).is_ok());
+            assert!(Neighbours::at(table, address, 4).is_ok());
         }
     }
 

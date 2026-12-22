@@ -3,78 +3,111 @@
 use crate::{Error, Result};
 use std::sync::{Mutex, OnceLock, mpsc};
 
+/// Fills `pictures` independent tables of `width` by `height` entries, each
+/// entry computed after the one to its left and the two above it to the
+/// right in its own table. Workers take rows from the pictures in turn, and
+/// the caller consumes them in that order, so a row of one picture can run
+/// while another picture waits on a dependency. Each picture's entries and
+/// the first failure in picture order, then raster order, do not depend on
+/// the worker count.
 pub(crate) fn fill<T: Send + Sync, W: Default>(
     width: usize,
     height: usize,
+    pictures: usize,
     threads: usize,
-    compute: impl Fn(&mut W, usize, &[OnceLock<T>]) -> Result<()> + Sync,
-    mut consume: impl FnMut(usize, &[OnceLock<T>]) -> Result<()>,
-    prepare: impl Fn(&[OnceLock<T>]) -> Result<()> + Sync,
-) -> Result<Vec<OnceLock<T>>> {
-    if width == 0 || height == 0 || threads == 0 {
+    compute: impl Fn(&mut W, usize, usize, &[OnceLock<T>]) -> Result<()> + Sync,
+    mut consume: impl FnMut(usize, usize, &[OnceLock<T>]) -> Result<()>,
+    prepare: impl Fn(usize, &[OnceLock<T>]) -> Result<()> + Sync,
+) -> Result<Vec<Vec<OnceLock<T>>>> {
+    if width == 0 || height == 0 || pictures == 0 || threads == 0 {
         return Err(Error::Internal);
     }
     let len = width.checked_mul(height).ok_or(Error::Internal)?;
-    let mut table = Vec::new();
-    table
-        .try_reserve_exact(len)
+    let jobs = height.checked_mul(pictures).ok_or(Error::Internal)?;
+    let mut tables = Vec::new();
+    tables
+        .try_reserve_exact(pictures)
         .map_err(|_| Error::Allocation)?;
-    table.resize_with(len, OnceLock::new);
-    let workers = threads.min(height).min(width.div_ceil(2));
+    for _ in 0..pictures {
+        let mut table = Vec::new();
+        table
+            .try_reserve_exact(len)
+            .map_err(|_| Error::Allocation)?;
+        table.resize_with(len, OnceLock::new);
+        tables.push(table);
+    }
+    let workers = threads
+        .min(jobs)
+        .min(width.div_ceil(2).saturating_mul(pictures));
     if workers == 1 {
         return std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut workspace = W::default();
-            for address in 0..table.len() {
-                compute(&mut workspace, address, &table)?;
+            for (picture, table) in tables.iter().enumerate() {
+                for address in 0..len {
+                    compute(&mut workspace, picture, address, table)?;
+                }
+                for row in 0..height {
+                    consume(picture, row, table)?;
+                    prepare(picture, table)?;
+                }
             }
-            for row in 0..height {
-                consume(row, &table)?;
-                prepare(&table)?;
-            }
-            Ok(table)
+            Ok(tables)
         }))
         .unwrap_or(Err(Error::Internal));
     }
+    let job = |index: usize| (index % pictures, index / pictures);
+    let at = |picture: usize, row: usize| picture * height + row;
     let mut progress = Vec::new();
     progress
-        .try_reserve_exact(height)
+        .try_reserve_exact(jobs)
         .map_err(|_| Error::Allocation)?;
-    for _ in 0..height {
+    for _ in 0..jobs {
         let (sender, receiver) = mpsc::sync_channel::<Result<usize>>(width);
         progress.push((sender, Mutex::new(receiver)));
     }
     let mut outcomes = Vec::new();
     outcomes
-        .try_reserve_exact(height)
+        .try_reserve_exact(jobs)
         .map_err(|_| Error::Allocation)?;
-    outcomes.resize_with(height, OnceLock::new);
-    let next_row = std::sync::atomic::AtomicUsize::new(0);
-    let (complete, completed) = mpsc::sync_channel(height);
-    let preparation_error = OnceLock::new();
-    let prepare_ready = || {
-        if preparation_error.get().is_none() {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prepare(&table)))
-                .unwrap_or(Err(Error::Internal));
-            if let Err(error) = result {
-                let _ = preparation_error.set(error);
+    outcomes.resize_with(jobs, OnceLock::new);
+    let mut preparation_errors = Vec::new();
+    preparation_errors
+        .try_reserve_exact(pictures)
+        .map_err(|_| Error::Allocation)?;
+    preparation_errors.resize_with(pictures, OnceLock::new);
+    let next_job = std::sync::atomic::AtomicUsize::new(0);
+    let (complete, completed) = mpsc::sync_channel(jobs);
+    let prepare_ready = |picture: usize| {
+        let (Some(error), Some(table)) = (preparation_errors.get(picture), tables.get(picture))
+        else {
+            return;
+        };
+        if error.get().is_none() {
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prepare(picture, table)))
+                    .unwrap_or(Err(Error::Internal));
+            if let Err(failure) = result {
+                let _ = error.set(failure);
             }
         }
     };
     let work = |complete: mpsc::SyncSender<()>| {
         let mut workspace = W::default();
         loop {
-            let row = next_row.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if row >= height {
+            let index = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if index >= jobs {
                 break;
             }
+            let (picture, row) = job(index);
             let result =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+                    let table = tables.get(picture).ok_or(Error::Internal)?;
                     let top = if row == 0 {
                         None
                     } else {
                         Some(
                             progress
-                                .get(row - 1)
+                                .get(at(picture, row - 1))
                                 .ok_or(Error::Internal)?
                                 .1
                                 .lock()
@@ -88,11 +121,10 @@ pub(crate) fn fill<T: Send + Sync, W: Default>(
                                 preceding = top.recv().map_err(|_| Error::Internal)??;
                             }
                         }
-                        let address = row * width + x;
-                        compute(&mut workspace, address, &table)?;
+                        compute(&mut workspace, picture, row * width + x, table)?;
                         if row + 1 < height {
                             progress
-                                .get(row)
+                                .get(at(picture, row))
                                 .ok_or(Error::Internal)?
                                 .0
                                 .send(Ok(x + 1))
@@ -103,16 +135,16 @@ pub(crate) fn fill<T: Send + Sync, W: Default>(
                 }))
                 .unwrap_or(Err(Error::Internal));
             if let Err(error) = result {
-                if let Some((sender, _)) = progress.get(row) {
+                if let Some((sender, _)) = progress.get(at(picture, row)) {
                     let _ = sender.send(Err(error));
                 }
             }
-            if let Some(outcome) = outcomes.get(row) {
+            if let Some(outcome) = outcomes.get(at(picture, row)) {
                 let _ = outcome.set(result);
             }
             let _ = complete.send(());
             if result.is_ok() {
-                prepare_ready();
+                prepare_ready(picture);
             }
         }
     };
@@ -140,23 +172,32 @@ pub(crate) fn fill<T: Send + Sync, W: Default>(
             work(complete.clone());
         }
         drop(complete);
-        let mut consumed = Ok(());
-        for (row, outcome) in outcomes.iter().enumerate() {
+        let mut consumed = Vec::new();
+        consumed
+            .try_reserve_exact(pictures)
+            .map_err(|_| Error::Allocation)?;
+        consumed.resize(pictures, Ok(()));
+        for index in 0..jobs {
+            let (picture, row) = job(index);
+            let outcome = outcomes.get(at(picture, row)).ok_or(Error::Internal)?;
+            let state = consumed.get_mut(picture).ok_or(Error::Internal)?;
             while outcome.get().is_none() {
                 if completed.recv().is_err() {
-                    consumed = Err(Error::Internal);
+                    *state = Err(Error::Internal);
                     break;
                 }
             }
-            if consumed.is_ok() && matches!(outcome.get(), Some(Ok(()))) {
-                consumed =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| consume(row, &table)))
-                        .unwrap_or(Err(Error::Internal));
-                if consumed.is_ok() {
-                    prepare_ready();
+            if state.is_ok() && matches!(outcome.get(), Some(Ok(()))) {
+                let table = tables.get(picture).ok_or(Error::Internal)?;
+                *state = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    consume(picture, row, table)
+                }))
+                .unwrap_or(Err(Error::Internal));
+                if state.is_ok() {
+                    prepare_ready(picture);
                 }
-            } else if consumed.is_ok() {
-                consumed = Err(Error::Internal);
+            } else if state.is_ok() {
+                *state = Err(Error::Internal);
             }
         }
         let mut joined = Ok(());
@@ -165,14 +206,43 @@ pub(crate) fn fill<T: Send + Sync, W: Default>(
                 joined = Err(Error::Internal);
             }
         }
-        for outcome in &outcomes {
-            (*outcome.get().ok_or(Error::Internal)?)?;
+        for picture in 0..pictures {
+            for row in 0..height {
+                (*outcomes
+                    .get(at(picture, row))
+                    .and_then(OnceLock::get)
+                    .ok_or(Error::Internal)?)?;
+            }
+            joined?;
+            (*consumed.get(picture).ok_or(Error::Internal)?)?;
+            if let Some(error) = preparation_errors.get(picture).and_then(OnceLock::get) {
+                return Err(*error);
+            }
         }
-        joined?;
-        consumed?;
-        preparation_error.get().copied().map_or(Ok(()), Err)
+        Ok(())
     })?;
-    Ok(table)
+    Ok(tables)
+}
+
+#[cfg(test)]
+fn one<T: Send + Sync, W: Default>(
+    width: usize,
+    height: usize,
+    threads: usize,
+    compute: impl Fn(&mut W, usize, &[OnceLock<T>]) -> Result<()> + Sync,
+    mut consume: impl FnMut(usize, &[OnceLock<T>]) -> Result<()>,
+    prepare: impl Fn(&[OnceLock<T>]) -> Result<()> + Sync,
+) -> Result<Vec<OnceLock<T>>> {
+    let mut tables = fill(
+        width,
+        height,
+        1,
+        threads,
+        |workspace, _, address, table| compute(workspace, address, table),
+        |_, row, table| consume(row, table),
+        |_, table| prepare(table),
+    )?;
+    tables.pop().ok_or(Error::Internal)
 }
 
 #[cfg(test)]
@@ -182,7 +252,7 @@ fn run<T: Send + Sync>(
     threads: usize,
     compute: impl Fn(usize, &[OnceLock<T>]) -> Result<T> + Sync,
 ) -> Result<Vec<OnceLock<T>>> {
-    fill(
+    one(
         width,
         height,
         threads,
@@ -218,7 +288,7 @@ mod tests {
             let (entered, started) = mpsc::sync_channel(1);
             let (release, released) = mpsc::sync_channel(1);
             let released = Mutex::new(released);
-            let table = fill(
+            let table = one(
                 12,
                 8,
                 threads,
@@ -292,7 +362,7 @@ mod tests {
                         let previous = SPAWN_LIMIT.with(|value| value.replace(limit));
                         let calls = AtomicUsize::new(0);
                         let active = AtomicUsize::new(0);
-                        let result = fill(
+                        let result = one(
                             12,
                             8,
                             threads,
@@ -339,7 +409,7 @@ mod tests {
             let (consumed, ready) = mpsc::sync_channel(1);
             let ready = Mutex::new(ready);
             let mut rows = Vec::new();
-            let table = fill(
+            let table = one(
                 width,
                 8,
                 threads,
@@ -389,7 +459,7 @@ mod tests {
                         let previous = SPAWN_LIMIT.with(|value| value.replace(limit));
                         let calls = AtomicUsize::new(0);
                         let mut consumed = 0;
-                        let result = fill(
+                        let result = one(
                             12,
                             8,
                             threads,
@@ -593,5 +663,108 @@ mod tests {
         assert!(run(8, 0, 2, |_, _| Ok(())).is_err());
         assert!(run(8, 8, 0, |_, _| Ok(())).is_err());
         assert!(run(usize::MAX, 2, 1, |_, _| Ok(())).is_err());
+    }
+    #[test]
+    fn pictures_keep_their_own_dependencies_rows_and_failure_order() {
+        type Failure = Option<(usize, usize, Error)>;
+        let attempt = |pictures: usize, threads: usize, decision: Failure, consumer: Failure| {
+            let consumed = Mutex::new(Vec::new());
+            let result = fill(
+                12,
+                8,
+                pictures,
+                threads,
+                |_: &mut (), picture, address, table: &[OnceLock<(usize, usize)>]| {
+                    if let Some((p, a, error)) = decision {
+                        if (p, a) == (picture, address) {
+                            return Err(error);
+                        }
+                    }
+                    let (x, y) = (address % 12, address / 12);
+                    let mut needed = Vec::new();
+                    if x > 0 {
+                        needed.push(address - 1);
+                    }
+                    if y > 0 {
+                        needed.push(address - 12);
+                        needed.push((y - 1) * 12 + (x + 1).min(11));
+                    }
+                    for at in needed {
+                        if table[at].get() != Some(&(picture, at)) {
+                            return Err(Error::Internal);
+                        }
+                    }
+                    table[address]
+                        .set((picture, address))
+                        .map_err(|_| Error::Internal)
+                },
+                |picture, row, table| {
+                    assert!(
+                        table[row * 12..(row + 1) * 12]
+                            .iter()
+                            .all(|c| c.get().is_some())
+                    );
+                    consumed.lock().unwrap().push((picture, row));
+                    match consumer {
+                        Some((p, r, error)) if (p, r) == (picture, row) => Err(error),
+                        _ => Ok(()),
+                    }
+                },
+                |_, _| Ok(()),
+            );
+            (result, consumed.into_inner().unwrap())
+        };
+        for pictures in [1, 2, 3] {
+            for threads in [1, 2, 3, 8] {
+                let (tables, consumed) = attempt(pictures, threads, None, None);
+                let tables = tables.unwrap();
+                assert_eq!(tables.len(), pictures);
+                for (picture, table) in tables.iter().enumerate() {
+                    for (address, cell) in table.iter().enumerate() {
+                        assert_eq!(cell.get(), Some(&(picture, address)));
+                    }
+                    let rows: Vec<_> = consumed
+                        .iter()
+                        .filter(|(p, _)| *p == picture)
+                        .map(|&(_, row)| row)
+                        .collect();
+                    assert_eq!(rows, (0..8).collect::<Vec<_>>());
+                }
+                for (decision, consumer, expected) in [
+                    (
+                        Some((1, 30, Error::Coefficient)),
+                        Some((0, 6, Error::Syntax)),
+                        Error::Syntax,
+                    ),
+                    (
+                        Some((1, 30, Error::Coefficient)),
+                        Some((2, 0, Error::Syntax)),
+                        Error::Coefficient,
+                    ),
+                    (
+                        Some((0, 95, Error::Limit)),
+                        Some((0, 7, Error::Syntax)),
+                        Error::Limit,
+                    ),
+                ] {
+                    let (decision, consumer) = if decision.unwrap().0 < pictures {
+                        (decision, consumer.filter(|c| c.0 < pictures))
+                    } else {
+                        continue;
+                    };
+                    let expected = match consumer {
+                        None if expected == Error::Syntax => continue,
+                        _ => expected,
+                    };
+                    assert_eq!(
+                        attempt(pictures, threads, decision, consumer)
+                            .0
+                            .unwrap_err(),
+                        expected,
+                        "{pictures} pictures, {threads} threads"
+                    );
+                }
+            }
+        }
     }
 }
