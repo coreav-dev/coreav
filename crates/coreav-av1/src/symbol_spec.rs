@@ -7,7 +7,7 @@
 
 use crate::cdf::Cdfs;
 use crate::error::Error;
-use crate::symbol::SymbolDecoder;
+use crate::symbol::{SymbolDecoder, Symbols};
 
 /// The specification's decoder, line by line.
 struct Ref<'a> {

@@ -117,8 +117,8 @@ def constants(tables):
 
 
 def evaluate(expr, names):
-    """An integer expression of the notation: numbers, names, + - * and parentheses."""
-    tokens = re.findall(r"\d+|[A-Za-z_]\w*|\S", expr)
+    """An integer expression of the notation: numbers, names, + - * << and parentheses."""
+    tokens = re.findall(r"\d+|[A-Za-z_]\w*|<<|\S", expr)
     pos = 0
 
     def peek():
@@ -134,7 +134,7 @@ def evaluate(expr, names):
     def atom():
         t = take()
         if t == "(":
-            v = add()
+            v = shift()
             if take() != ")":
                 fail(f"unbalanced expression {expr!r}")
             return v
@@ -159,14 +159,22 @@ def evaluate(expr, names):
             v = v + mul() if take() == "+" else v - mul()
         return v
 
-    value = add()
+    def shift():
+        v = add()
+        while peek() == "<<":
+            take()
+            v <<= add()
+        return v
+
+    value = shift()
     if peek() is not None:
         fail(f"trailing tokens in {expr!r}")
     return value
 
 
-def initializer(body):
-    """A brace initializer as nested lists of integers. A trailing comma is allowed."""
+def initializer(body, names=None):
+    """A brace initializer as nested lists of integers, whose entries may use
+    `names`. A trailing comma is allowed."""
     tokens = [t.strip() for t in re.findall(r"[{},]|[^{},]+", body) if t.strip()]
     pos = 0
 
@@ -177,7 +185,7 @@ def initializer(body):
         t = tokens[pos]
         pos += 1
         if t != "{":
-            return evaluate(t, {})
+            return evaluate(t, names or {})
         items = []
         while True:
             if pos >= len(tokens):

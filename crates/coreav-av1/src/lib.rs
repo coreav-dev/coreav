@@ -4,7 +4,10 @@
 //!
 //! It reads OBUs: their headers, sequence headers, frame headers with the
 //! reference state they depend on, tile group and tile list headers and
-//! metadata. It does not decode tile data yet. It is sans-IO: the caller
+//! metadata. It entropy-decodes the tiles of intra frames without screen
+//! content tools, through each tile's exit process, and reports for each
+//! tile group whether it did ([`TileData`]); it does not reconstruct pixels
+//! yet. It is sans-IO: the caller
 //! hands it bytes and it reads no files. Hostile input produces an
 //! [`Error`], never a panic.
 //!
@@ -29,9 +32,13 @@
 mod bits;
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "the tile decoder that reads them follows")
+    expect(
+        dead_code,
+        reason = "the arrays of inter frames are read from milestone 5 on"
+    )
 )]
 mod cdf;
+mod coeffs;
 mod error;
 mod frame;
 mod limits;
@@ -40,13 +47,11 @@ mod obu;
 mod parser;
 mod refs;
 mod sequence;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the tile decoder that reads them follows")
-)]
 mod symbol;
 #[cfg(test)]
 mod symbol_spec;
+mod tables;
+mod tile;
 mod trace;
 
 pub use error::{Error, LimitKind, Result};
@@ -58,7 +63,7 @@ pub use frame::{
 pub use limits::Limits;
 pub use metadata::Metadata;
 pub use obu::{ObuHeader, ObuType};
-pub use parser::{Obu, Parser, Shown};
+pub use parser::{Obu, Parser, Shown, TileData};
 pub use refs::NUM_REF_FRAMES;
 pub use sequence::{ColorConfig, DecoderModelInfo, OperatingPoint, SequenceHeader, TimingInfo};
 pub use trace::{Element, Index};

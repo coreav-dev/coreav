@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""AV1 milestone 1 gate (docs/design/av1-decoder.md, "Gate G1"): every
-syntax element CoreAV's OBU reader reads, every frame header's sizes and
-every frame a stream shows, compared with the pinned oracle.
+"""AV1 milestone 1 and 2 gates (docs/design/av1-decoder.md, "Gate G1" and
+"Gate G2"): every syntax element CoreAV's OBU reader reads, every frame
+header's sizes and every frame a stream shows, compared with the pinned
+oracle; and the tiles of every intra frame, decoded through their exit
+process.
 
     av1_headers.py fetch --out DIR
     av1_headers.py generate --oracle-bin DIR --out DIR
@@ -15,8 +17,9 @@ files already there, and checks each against the manifest's SHA-256.
 encoder. `oracle` records, for each stream, the oracle's `trace_headers`
 log and its `ffprobe -show_frames` list. `compare` runs the native example
 (`crates/coreav-av1/examples/headers.rs`) on each stream and compares; it
-writes a JSON summary and exits 1 when any stream differs. Python standard
-library only.
+writes a JSON summary and exits 1 when any stream differs or no tile is
+decoded. Intra frames whose tiles the native reader does not decode yet are
+counted and listed by stream and frame. Python standard library only.
 """
 
 import argparse
@@ -220,7 +223,7 @@ def oracle_trace(text):
 def native_output(text, delimiters=True):
     """The native reader's record; without the temporal delimiters' elements
     if not `delimiters`."""
-    elements, frames, shown = [], [], []
+    elements, frames, shown, tiles = [], [], [], []
     error = None
     unit = -1
     obu = None
@@ -241,9 +244,12 @@ def native_output(text, delimiters=True):
             frames.append(tuple(int(v) for v in rest.split(' ')))
         elif kind == 'shown':
             shown.append((unit, tuple(int(v) for v in rest.split(' '))))
+        elif kind == 'tiles':
+            first, last, data = rest.split(' ')
+            tiles.append((len(frames) - 1, int(last) - int(first) + 1, data))
         elif kind == 'error':
             error = rest
-    return elements, frames, shown, error
+    return elements, frames, shown, tiles, error
 
 
 def pixel_format(bit_depth, ssx, ssy, mono, matrix):
@@ -310,7 +316,7 @@ def compare_stream(native_bin, oracle_out, stream):
     remuxed = oracle_out / f'{key}.ivf'
     native_input = str(remuxed) if remuxed.exists() else stream
     result = subprocess.run([str(native_bin), native_input], capture_output=True, timeout=TIMEOUT, text=True)
-    elements, frames, shown, error = native_output(result.stdout, delimiters=not remuxed.exists())
+    elements, frames, shown, tiles, error = native_output(result.stdout, delimiters=not remuxed.exists())
     problems = []
     if result.returncode != 0 or error:
         problems.append(f'native reader refused the stream: {error or result.stderr.strip()[:200]}')
@@ -341,6 +347,10 @@ def compare_stream(native_bin, oracle_out, stream):
         'frame_headers': len(frames),
         'oracle_frame_summaries': len(o_frames),
         'shown': len(got),
+        'tiles_decoded': sum(count for _, count, data in tiles if data == 'decoded'),
+        'intra_frames_decoded': len({frame for frame, _, data in tiles if data == 'decoded'}),
+        'intra_frames_not_decoded': sorted({(frame, data) for frame, _, data in tiles
+                                            if data not in ('decoded', 'inter-frame')}),
         'problems': problems,
     }
 
@@ -355,6 +365,9 @@ def compare(args):
         'elements': sum(r['elements'] for r in results),
         'frame_headers': sum(r['frame_headers'] for r in results),
         'shown': sum(r['shown'] for r in results),
+        'tiles_decoded': sum(r['tiles_decoded'] for r in results),
+        'intra_frames_decoded': sum(r['intra_frames_decoded'] for r in results),
+        'intra_frames_not_decoded': sum(len(r['intra_frames_not_decoded']) for r in results),
         'results': results,
     }
     out = pathlib.Path(args.out)
@@ -364,7 +377,12 @@ def compare(args):
         print(f"{r['stream']}: " + '; '.join(r['problems']))
     print(f"{len(results) - len(failed)} of {len(results)} streams agree: {summary['elements']} elements, "
           f"{summary['frame_headers']} frame headers, {summary['shown']} shown frames")
-    return 1 if failed or not results else 0
+    for r in results:
+        for frame, data in r['intra_frames_not_decoded']:
+            print(f"{r['stream']}: intra frame {frame} not decoded: {data}")
+    print(f"tiles: {summary['tiles_decoded']} decoded in {summary['intra_frames_decoded']} intra frames; "
+          f"{summary['intra_frames_not_decoded']} intra frames not decoded")
+    return 1 if failed or not results or not summary['tiles_decoded'] else 0
 
 
 def main():
