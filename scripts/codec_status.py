@@ -289,7 +289,8 @@ def call(command, target, env, diagnose=False, count=False):
     The wall time ends when a blocking wait4 returns, so it is not rounded
     up to a polling interval. The call runs in a session of its own, and a
     watchdog kills that whole process group after CALL_TIMEOUT or when the
-    run's budget ends, so no worker it started keeps its output open."""
+    run's budget ends, until its output is drained; whatever the group left
+    running is killed once the call is collected."""
     if target is not None and target.exists():
         target.unlink()
     allowed = left(CALL_TIMEOUT)
@@ -316,12 +317,16 @@ def call(command, target, env, diagnose=False, count=False):
         reader.start()
     try:
         _, status, _ = os.wait4(proc.pid, 0)
+        wall = time.perf_counter() - start
+        proc.returncode = os.waitstatus_to_exitcode(status)
+        for reader in readers:
+            reader.join()
     finally:
         watchdog.cancel()
-    wall = time.perf_counter() - start
-    proc.returncode = os.waitstatus_to_exitcode(status)
-    for reader in readers:
-        reader.join()
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
     for stream in (proc.stdout, proc.stderr):
         if stream:
             stream.close()

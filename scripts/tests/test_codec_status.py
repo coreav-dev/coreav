@@ -159,8 +159,35 @@ class Timing(unittest.TestCase):
             self.assertLess(time.monotonic() - start, 1.5)
             self.assertEqual(log.read_text().split(), ['run'])
             self.assertIsNone(cs.probe(slow, self.dir / 'x'))
+        finally:
+            cs._deadline = original
+
+    def test_a_descendant_holding_the_output_cannot_outlive_the_budget(self):
+        original = cs._deadline
+        cs._deadline = time.monotonic() + 0.2
+        try:
+            start = time.monotonic()
+            result = cs.call(['/bin/sh', '-c', 'sleep 2 & printf x'], None, {}, count=True)
+            self.assertEqual(result[1:], ('time budget', None))
+            self.assertLess(time.monotonic() - start, 1.5)
+        finally:
+            cs._deadline = original
+
+    def test_nothing_a_call_started_keeps_running_after_it(self):
+        marker = self.dir / 'late'
+        wall, error, _ = cs.call(['/bin/sh', '-c', f'(sleep 0.3; touch {marker}) & exit 0'], None, {})
+        self.assertIsNone(error)
+        time.sleep(0.5)
+        self.assertFalse(marker.exists())
+
+    def test_budget_spent_before_a_call(self):
+        log = self.dir / 'log'
+        slow = executable(self.dir, 'slow2', f'echo run >> {log}\n')
+        original = cs._deadline
+        cs._deadline = time.monotonic() - 1
+        try:
             self.assertEqual(cs.call([str(slow)], None, {})[1], 'time budget')
-            self.assertEqual(log.read_text().split(), ['run'])
+            self.assertFalse(log.exists())
         finally:
             cs._deadline = original
 
