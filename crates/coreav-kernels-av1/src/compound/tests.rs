@@ -425,5 +425,29 @@ fn blends_that_read_or_write_outside_their_inputs_write_nothing() {
         write_inter_intra(&mut plane, 0, 0, 9, 1, &pred, 8, &chroma, e),
         None
     );
+    let vertical = Mask {
+        weights: &weights,
+        stride: 8,
+        sub_x: false,
+        sub_y: true,
+    };
+    assert_eq!(
+        write_compound(
+            &mut plane,
+            0,
+            0,
+            8,
+            4,
+            [&pred, &pred],
+            8,
+            Blend::Mask(&vertical),
+            e
+        ),
+        None
+    );
+    assert_eq!(
+        write_inter_intra(&mut plane, 0, 0, 8, 4, &pred, 8, &vertical, e),
+        None
+    );
     assert!(out.iter().all(|&s| s == 9));
 }

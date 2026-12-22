@@ -81,8 +81,11 @@ impl Mask<'_> {
     }
 
     /// Whether `weights` holds every weight a `w` by `h` block of the
-    /// plane blended reads.
+    /// plane blended reads, for a subsampling an AV1 plane can have.
     fn covers(&self, w: usize, h: usize) -> bool {
+        if self.sub_y && !self.sub_x {
+            return false;
+        }
         let w = w << u8::from(self.sub_x);
         let h = h << u8::from(self.sub_y);
         w <= self.stride && holds_rows(self.weights.len(), w, h, self.stride)
@@ -96,7 +99,8 @@ impl Mask<'_> {
 ///
 /// Returns `None`, writing nothing, when the block is outside `plane`, `w`
 /// is above `stride`, a prediction holds fewer than `h` rows, or a mask
-/// holds fewer weights than the block reads.
+/// holds fewer weights than the block reads or is subsampled vertically
+/// only.
 #[allow(clippy::too_many_arguments)]
 pub fn write_compound<P: Pixel>(
     plane: &mut PlaneMut<'_, P>,
@@ -144,7 +148,7 @@ pub fn write_compound<P: Pixel>(
 ///
 /// Returns `None`, writing nothing, when the block is outside `plane`, `w`
 /// is above `stride`, `pred` holds fewer than `h` rows, or the mask holds
-/// fewer weights than the block reads.
+/// fewer weights than the block reads or is subsampled vertically only.
 #[allow(clippy::too_many_arguments)]
 pub fn write_inter_intra<P: Pixel>(
     plane: &mut PlaneMut<'_, P>,
