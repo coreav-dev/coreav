@@ -67,8 +67,11 @@ def main():
                 p.g1.same_planes(recon, own, len(raw))
                 p.decode_oracles(tools, args.jm.resolve(), stream, recon, case, width, height, frames)
                 (case / 'syntax.json').write_text(json.dumps(syntax, indent=2) + '\n')
+                selected = {picture['frame']: (b_qps if picture['type'] == 'B' else qps)[picture['frame']]
+                            for picture in syntax}
                 rows.append(dict(width=width, height=height, crf=crf, frames=frames,
-                                 interval=interval, deblocking=deblocking, qps=qps,
+                                 interval=interval, deblocking=deblocking,
+                                 qps=[selected[frame] for frame in range(frames)],
                                  stream_sha256=p.g1.digest(stream), conforming=True))
     (args.output / 'summary.json').write_text(json.dumps(dict(tools=receipt, cases=rows), indent=2) + '\n')
     print(f'CRF conformance: {len(rows)} cases, {sum(row["frames"] for row in rows)} pictures')

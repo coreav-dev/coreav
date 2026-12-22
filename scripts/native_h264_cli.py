@@ -304,13 +304,21 @@ def same_head_pictures(driver, ffmpeg, ffprobe, command, output, cache):
          f'{output.name}: same-head coded slices')
     same(sorted(set(n for n in stored if n[0] & 31 == 8)), sorted(set(n for n in pictures if n[0] & 31 == 8)),
          f'{output.name}: same-head picture parameter sets')
+    presentation_bound(ffprobe, output, elementary)
+    return reconstruction
+
+
+def presentation_bound(ffprobe, output, elementary):
+    """Requires each video packet of `output`, in decoding order, to carry
+    the presentation time at the output position of its picture in the
+    Annex B `elementary` stream, and returns the times in output order."""
     times = [int(packet['pts']) for packet in json.loads(run(
         [ffprobe, '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'packet=pts', '-of', 'json',
          output]).stdout)['packets']]
     presented = sorted(times)
     same(times, [presented[k] for k in output_positions(annexb_units(elementary.read_bytes()))],
          f'{output.name}: presentation time of each coded picture')
-    return reconstruction
+    return presented
 
 
 def encoder_output_changed(candidate, baseline, root):
@@ -1022,10 +1030,13 @@ def verify(args):
         output = root / f'{label}-native.mp4'
         run([args.candidate, '--native-h264-encoder', 'ffmpeg', '-i', clock, '-an', '-c:v', 'libx264', output],
             env=native_only)
-        packets = json.loads(run([tools.ffprobe, '-v', 'error', '-show_entries', 'packet=pts,dts',
-                                  '-of', 'json', output]).stdout)['packets']
-        same(sorted(int(p['pts']) for p in packets), [2 * timescale * i for i in range(4)], f'{label} presentation times')
-        same(any(p['pts'] != p['dts'] for p in packets), reordered, f'{label} reordering')
+        elementary = root / f'{label}-native.h264'
+        run([tools.ffmpeg, '-v', 'error', '-i', output, '-c:v', 'copy', '-an', '-bsf:v', 'h264_mp4toannexb',
+             '-f', 'h264', elementary])
+        same(presentation_bound(tools.ffprobe, output, elementary), [2 * timescale * i for i in range(4)],
+             f'{label} presentation times')
+        same(output_positions(annexb_units(elementary.read_bytes())) != list(range(4)), reordered,
+             f'{label} reordering')
         decoded = run([tools.ffmpeg, '-v', 'error', '-xerror', '-i', output, '-f', 'rawvideo', '-']).stdout
         own = run([args.candidate, 'ffmpeg', '-i', output, '-an', '-c:v', 'rawvideo', '-pix_fmt', 'yuv420p',
                    '-f', 'rawvideo', '-'], env=native_only).stdout

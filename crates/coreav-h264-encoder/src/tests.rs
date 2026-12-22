@@ -1634,7 +1634,7 @@ fn cabac_zero_words_complete_the_bin_bound_of_a_slice() {
 }
 
 fn moving_frame(kind: usize, width: usize, height: usize, t: usize) -> Vec<u8> {
-    let mut seed = 0x9e37_79b9u32 ^ (t as u32 * 0x85eb_ca6b) ^ kind as u32;
+    let mut seed = 0x9e37_79b9u32 ^ (t as u32).wrapping_mul(0x85eb_ca6b) ^ kind as u32;
     (0..width * height * 3 / 2)
         .map(|p| {
             seed ^= seed << 13;
