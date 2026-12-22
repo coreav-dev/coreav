@@ -388,7 +388,9 @@ def oracle_trace(text):
     SHOWN_EXISTING for a frame output only when a later
     `show_existing_frame` names the reference slot holding it (section
     7.20). A frame header copy, with no `frame_type` of its own, is the
-    frame before it; a fact the headers do not give is None."""
+    frame before it; a fact the headers do not give is None. Last, by
+    packet, the frame a packet's `show_existing_frame` outputs, for the
+    packets whose output it is."""
     elements, frames, facts = [], [], []
     origins, key_frames, slots, last_shown = [], [], [None] * 8, {}
     packet = -1
@@ -464,7 +466,8 @@ def oracle_trace(text):
             facts[i] = (intra, SHOWN_EXISTING)
         elif origins[i] is not None and shown is not None:
             facts[i] = (intra, origins[i] in direct)
-    return elements, frames, facts
+    shown_again = {packet: origin for packet, (origin, at_header) in last_shown.items() if not at_header}
+    return elements, frames, facts, shown_again
 
 
 def native_output(text, delimiters=True):
@@ -603,11 +606,11 @@ def frame_dispositions(dispositions, intra):
 def shown_frames(shown):
     """The frame the oracle outputs for each temporal unit: the last one
     shown, which is the highest spatial layer, with the index of the frame
-    header it completes (None for `show_existing_frame`) and the samples of
-    a frame shown by `show_existing_frame`."""
+    header it completes (None for `show_existing_frame`), the samples of a
+    frame shown by `show_existing_frame`, and the temporal unit."""
     by_unit = {}
     for unit, frame, source, existing in shown:
-        by_unit[unit] = (frame, source, existing)
+        by_unit[unit] = (frame, source, existing, unit)
     return [by_unit[u] for u in sorted(by_unit)]
 
 
@@ -616,19 +619,24 @@ def framemd5(text):
     return [line.rsplit(',', 1)[-1].strip() for line in text.splitlines() if line.strip() and not line.startswith('#')]
 
 
-def picture_dispositions(samples, outputs, oracle_md5s, required, facts):
+def picture_dispositions(samples, decoded, outputs, oracle_md5s, required, facts):
     """The number of output frames whose samples equal the oracle's, the
     output frames not compared with why, and the problems found. `samples`
-    are the states of the frames whose tiles were decoded, by frame;
+    are the states the decoder reports by frame, and every frame of
+    `decoded`, the frames whose tiles were decoded, must have one;
     `outputs` are the output frames (shown_frames) as (source, samples of a
-    frame shown again), whose MD5s are `oracle_md5s` in order; `facts` are
-    the oracle's facts of each frame (oracle_trace). An intra frame must be
-    final; an inter frame may be unpredicted, except in a `required` stream,
-    where every frame decoded must be final and every output frame
-    compared. A frame given out at its frame header must be one the oracle
-    outputs there, and one the oracle outputs there must be given out."""
+    frame shown again, the frame the oracle shows again), whose MD5s are
+    `oracle_md5s` in order; `facts` are the oracle's facts of each frame
+    (oracle_trace). An intra frame must be final; an inter frame may be
+    unpredicted, except in a `required` stream, where every frame decoded
+    must be final and every output frame compared. A frame given out at its
+    frame header must be one the oracle outputs there, and one the oracle
+    outputs there must be given out. A frame shown again must be one the
+    oracle shows again, with the samples state of that frame."""
     equal, listed, problems = 0, [], []
-    given_out = {source for source, _ in outputs if source is not None}
+    given_out = {source for source, _, _ in outputs if source is not None}
+    for frame in sorted(set(decoded) - set(samples)):
+        problems.append(f'frame {frame}: tiles decoded, but no samples reported')
     for frame, (state, _) in sorted(samples.items()):
         intra, output = facts[frame] if frame < len(facts) else (None, None)
         if output is True and frame not in given_out:
@@ -639,10 +647,14 @@ def picture_dispositions(samples, outputs, oracle_md5s, required, facts):
             problems.append(f'frame {frame}: tiles decoded but samples {state}')
         elif state != 'final' and required:
             problems.append(f'frame {frame}: samples {state} in a stream whose every frame must be compared')
-    for i, (source, existing) in enumerate(outputs):
+    for i, (source, existing, origin) in enumerate(outputs):
         state, md5 = (existing or (None, None)) if source is None else samples.get(source, (None, None))
         output = facts[source][1] if source is not None and source < len(facts) else None
-        if output is False or output == SHOWN_EXISTING:
+        shown_state = samples.get(origin, (None, None))[0]
+        if source is None and (origin is None or state != shown_state):
+            problems.append(f'output {i}: shown again with samples {state}, but the oracle shows again '
+                            + ('no frame' if origin is None else f'frame {origin}, whose samples are {shown_state}'))
+        elif output is False or output == SHOWN_EXISTING:
             why = 'not output' if output is False else SHOWN_EXISTING
             problems.append(f'output {i} (frame {source}): given out, but the oracle does not output the frame at '
                             f'its frame header ({why})')
@@ -687,7 +699,7 @@ def compare_stream(native_bin, oracle_out, stream):
         problems.append(f'native reader refused the stream: {error or result.stderr.strip()[:200]}')
     dispositions, tile_problems = tile_dispositions(frames, tiles)
     problems += tile_problems
-    o_elements, o_frames, o_facts = oracle_trace(trace_text)
+    o_elements, o_frames, o_facts, o_shown_again = oracle_trace(trace_text)
     if not o_elements:
         problems.append('the oracle trace holds no elements')
     for group in missing_witnesses(pathlib.Path(stream).stem, o_elements):
@@ -705,7 +717,7 @@ def compare_stream(native_bin, oracle_out, stream):
     intra_decoded, inter_decoded, type_problems = frame_dispositions(dispositions, [f[0] for f in o_facts])
     problems += type_problems
     outputs = shown_frames(shown)
-    got = [(f[0], f[1], pixel_format(f[2], f[3], f[4], f[5], f[9])) for f, _, _ in outputs]
+    got = [(f[0], f[1], pixel_format(f[2], f[3], f[4], f[5], f[9])) for f, _, _, _ in outputs]
     expected = [(f['width'], f['height'], f['pix_fmt']) for f in probe.get('frames', [])]
     if got != expected:
         first = next((i for i, (a, b) in enumerate(zip(got, expected)) if a != b),
@@ -716,8 +728,11 @@ def compare_stream(native_bin, oracle_out, stream):
     if len(oracle_md5s) != len(expected):
         problems.append(f'{len(oracle_md5s)} frame MD5s from the oracle, {len(expected)} frames')
     required = pathlib.Path(stream).stem.startswith(REQUIRED_PREFIXES)
+    decoded = [frame for frame, data in dispositions.items() if data == 'decoded']
+    pictures = [(source, existing, None if source is not None else o_shown_again.get(unit))
+                for _, source, existing, unit in outputs]
     equal, not_compared, picture_problems = picture_dispositions(
-        samples, [(source, existing) for _, source, existing in outputs], oracle_md5s, required, o_facts)
+        samples, decoded, pictures, oracle_md5s, required, o_facts)
     problems += picture_problems
     if required and not equal:
         problems.append('no frame compared in a stream whose every frame must be compared')

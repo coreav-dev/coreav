@@ -549,9 +549,11 @@ impl Writer {
     /// Encodes the tiles of the frame whose header the parser read last,
     /// each again from other symbols while a motion vector it chooses is
     /// not valid (6.10.25). `None` when a tile cannot be encoded or a
-    /// transform breaks a range requirement of section 7.13.2.
+    /// transform breaks a range requirement of section 7.13.2. Panics when
+    /// the frame fails after all its tiles were encoded.
     fn encode_tiles(&mut self) -> Option<(Vec<Vec<u8>>, FrameSamples)> {
         let mut tiles = Vec::new();
+        let mut tile_failed = false;
         let rng = &mut self.rng;
         let zero_bias = self.zero_bias;
         conformance_broken();
@@ -589,12 +591,20 @@ impl Writer {
                         *blocks = kept_blocks.clone();
                         *samples = kept_samples.clone();
                     }
-                    Err(e) => return Err(e),
+                    Err(e) => {
+                        tile_failed = true;
+                        return Err(e);
+                    }
                 }
             }
+            tile_failed = true;
             Err(Error::Invalid("no valid motion vectors in 100 tries"))
         };
-        let (_, samples) = self.parser.encode_frame(&mut tile_fn).ok()?;
+        let samples = match self.parser.encode_frame(&mut tile_fn) {
+            Ok((_, samples)) => samples,
+            Err(_) if tile_failed => return None,
+            Err(e) => panic!("the frame failed after its tiles: {e:?}"),
+        };
         (!conformance_broken()).then_some((tiles, samples))
     }
 
