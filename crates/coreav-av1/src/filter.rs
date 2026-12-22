@@ -1,12 +1,13 @@
-//! The processes of the decode frame wrapup process (7.4) between
-//! reconstruction and output that this decoder applies, the loop filter
-//! (7.14), CDEF (7.15), superres upscaling (7.16) and loop restoration
-//! (7.17), around the kernels of `coreav-kernels-av1`.
+//! The processes between reconstruction and output: those of the decode
+//! frame wrapup process (7.4), the loop filter (7.14), CDEF (7.15),
+//! superres upscaling (7.16) and loop restoration (7.17), and the film
+//! grain synthesis of the output process (7.18.3), around the kernels of
+//! `coreav-kernels-av1`.
 
 use coreav_kernels_av1::{
-    BitDepth, CdefStrength, FilterSize, Pass, Pixel, PlaneMut, RestorationBlock, Source, Strength,
-    Upscale, cdef_direction, cdef_filter, loop_filter_edge, self_guided_filter, superres_upscale,
-    wiener_filter,
+    BitDepth, CdefStrength, FilterSize, GrainFrame, Pass, Pixel, PlaneMut, RestorationBlock,
+    Source, Strength, Upscale, cdef_direction, cdef_filter, film_grain, loop_filter_edge,
+    self_guided_filter, superres_upscale, wiener_filter,
 };
 
 use crate::error::{Error, Result};
@@ -20,12 +21,45 @@ use crate::tables::{
 };
 use crate::tile::{FrameBlocks, at};
 
-/// Whether this decoder applies every process the decoding process runs on
-/// a frame's reconstructed samples before output (7.4, 7.18): the loop
-/// filter, CDEF, superres upscaling and loop restoration, which it applies,
-/// and no film grain, which it does not apply yet.
-pub(crate) fn applies_every_process(hdr: &FrameHeader) -> bool {
-    !hdr.film_grain.apply_grain
+/// The film grain synthesis process (7.18.3) on `LrFrame`, which the
+/// output process (7.18) gives out, when the frame's header applies film
+/// grain. The frame is changed in place, so it is no longer the one a
+/// later frame would reference.
+pub(crate) fn add_film_grain(
+    seq: &SequenceHeader,
+    hdr: &FrameHeader,
+    samples: &mut Samples,
+) -> Result<()> {
+    if !seq.film_grain_params_present || !hdr.film_grain.apply_grain {
+        return Ok(());
+    }
+    let c = &seq.color;
+    let bit_depth = BitDepth::from_bits(c.bit_depth).ok_or(Error::Invalid("BitDepth"))?;
+    let frame = GrainFrame {
+        w: hdr.size.upscaled_width as usize,
+        h: hdr.size.frame_height as usize,
+        sub_x: c.subsampling_x,
+        sub_y: c.subsampling_y,
+        mono_chrome: c.mono_chrome,
+        // MC_IDENTITY.
+        mc_identity: c.matrix_coefficients == 0,
+    };
+    let g = &hdr.film_grain;
+    match samples {
+        Samples::Eight(planes) => film_grain(
+            g,
+            &mut planes.planes_mut().ok_or(GRAIN_ERROR)?,
+            frame,
+            bit_depth,
+        ),
+        Samples::High(planes) => film_grain(
+            g,
+            &mut planes.planes_mut().ok_or(GRAIN_ERROR)?,
+            frame,
+            bit_depth,
+        ),
+    }
+    .ok_or(GRAIN_ERROR)
 }
 
 /// `Round2( x, n )` of a size.
@@ -82,6 +116,8 @@ struct Frame<'a> {
     sub_y: usize,
     num_planes: usize,
 }
+
+const GRAIN_ERROR: Error = Error::Invalid("film grain synthesis reads samples outside the frame");
 
 const FILTER_ERROR: Error = Error::Invalid("an in-loop filter reads samples outside the frame");
 

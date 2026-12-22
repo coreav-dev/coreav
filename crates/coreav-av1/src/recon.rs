@@ -59,6 +59,19 @@ impl<P: Pixel> Planes<P> {
         PlaneMut::new(self.data.get_mut(plane)?, stride, stride, rows)
     }
 
+    /// Every plane to write, or `None` when a plane's size is not its
+    /// samples'.
+    pub(crate) fn planes_mut(&mut self) -> Option<[PlaneMut<'_, P>; 3]> {
+        let [y, u, v] = &mut self.data;
+        let [sy, su, sv] = self.stride;
+        let [ry, ru, rv] = self.rows;
+        Some([
+            PlaneMut::new(y, sy, sy, ry)?,
+            PlaneMut::new(u, su, su, ru)?,
+            PlaneMut::new(v, sv, sv, rv)?,
+        ])
+    }
+
     /// The first `width` samples of the first `height` rows of `plane`.
     pub(crate) fn plane(&self, plane: usize, width: usize, height: usize) -> Option<Plane<'_, P>> {
         if height > *self.rows.get(plane)? {

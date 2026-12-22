@@ -1,9 +1,16 @@
 """The record normalization of scripts/av1_headers.py: what the oracle's
 trace prints otherwise than the native reader, and what must fail."""
 
+import contextlib
+import io
+import json
 import pathlib
+import subprocess
 import sys
+import tempfile
+import types
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 import av1_headers  # noqa: E402
@@ -105,14 +112,34 @@ class FrameSummaries(unittest.TestCase):
                       'Packet: 9 bytes', '25 frame_type 10 = 2', '26 show_frame 1 = 1', summary, summary)
         self.assertEqual([f[1] for f in av1_headers.oracle_trace(text)[2]], [False, True, True, True])
 
-    def test_each_frame_has_the_processes_its_header_turns_on_that_are_not_applied(self):
+    def test_a_hidden_frame_a_later_show_existing_frame_names_is_output_only_by_it(self):
         summary = self.SUMMARY
-        text = oracle('25 frame_type 00 = 0', '30 use_superres 0 = 0', '40 lr_type[0] 00 = 0',
-                      '42 lr_type[2] 10 = 2', '60 apply_grain 1 = 1', summary,
-                      '25 frame_type 00 = 0', '30 use_superres 1 = 1', '60 apply_grain 0 = 0', summary,
-                      '25 frame_type 00 = 0', summary, summary)
-        self.assertEqual([f[2] for f in av1_headers.oracle_trace(text)[2]],
-                         [('film grain',), (), (), ()])
+        hidden = ['24 show_existing_frame 0 = 0', '25 frame_type 00 = 0', '27 show_frame 0 = 0',
+                  '43 refresh_frame_flags 00000100 = 4', summary,
+                  '24 show_existing_frame 0 = 0', '25 frame_type 10 = 2', '27 show_frame 0 = 0',
+                  '43 refresh_frame_flags 00001000 = 8', summary]
+        existing = av1_headers.SHOWN_EXISTING
+        for slot, facts in ((2, [(True, existing), (True, False)]), (3, [(True, False), (True, existing)]),
+                            (5, [(True, False), (True, False)])):
+            text = oracle(*hidden, 'Packet: 5 bytes', '16 show_existing_frame 1 = 1',
+                          f'17 frame_to_show_map_idx {slot:03b} = {slot}')
+            self.assertEqual(av1_headers.oracle_trace(text)[2], facts, slot)
+
+    def test_showing_an_existing_key_frame_refreshes_every_slot_with_it(self):
+        summary = self.SUMMARY
+        text = oracle('25 frame_type 00 = 0', '27 show_frame 0 = 0', '43 refresh_frame_flags 00000001 = 1', summary,
+                      'Packet: 5 bytes', '16 show_existing_frame 1 = 1', '17 frame_to_show_map_idx 000 = 0',
+                      'Packet: 9 bytes', '25 frame_type 01 = 1', '27 show_frame 1 = 1', summary,
+                      'Packet: 5 bytes', '16 show_existing_frame 1 = 1', '17 frame_to_show_map_idx 110 = 6')
+        self.assertEqual(av1_headers.oracle_trace(text)[2], [(True, av1_headers.SHOWN_EXISTING), (False, True)])
+
+    def test_a_shown_frame_before_a_show_existing_frame_of_its_packet_is_not_output(self):
+        summary = self.SUMMARY
+        text = oracle('25 frame_type 10 = 2', '27 show_frame 0 = 0', '43 refresh_frame_flags 00000001 = 1', summary,
+                      'Packet: 9 bytes', '25 frame_type 10 = 2', '27 show_frame 1 = 1',
+                      '43 refresh_frame_flags 00000010 = 2', summary,
+                      '16 show_existing_frame 1 = 1', '17 frame_to_show_map_idx 000 = 0')
+        self.assertEqual(av1_headers.oracle_trace(text)[2], [(True, av1_headers.SHOWN_EXISTING), (True, False)])
 
 
 class FrameTypes(unittest.TestCase):
@@ -166,7 +193,7 @@ class TileGroups(unittest.TestCase):
 class Pictures(unittest.TestCase):
     dispositions = {0: 'decoded', 1: 'inter-frame', 2: 'decoded', 3: 'decoded'}
     outputs = [0, 1, 2, 3]
-    facts = [(True, True, ()), (False, True, ()), (True, True, ()), (True, True, ())]
+    facts = [(True, True), (False, True), (True, True), (True, True)]
 
     def compare(self, samples, required, md5s=('a', 'b', 'c', 'd'), facts=None, outputs=None):
         return av1_headers.picture_dispositions(
@@ -190,25 +217,12 @@ class Pictures(unittest.TestCase):
             equal, _, problems = self.compare(samples, False, md5s)
             self.assertEqual((equal, len(problems)), (2, 1), (samples, md5s))
 
-    def test_unfiltered_frames_are_listed_by_their_processes_unless_every_frame_is_required(self):
+    def test_samples_left_unfiltered_are_a_problem_even_in_a_frame_not_output(self):
         samples = {0: ('final', 'a'), 2: ('unfiltered', None), 3: ('final', 'd')}
-        facts = [(True, True, ()), (False, True, ()), (True, True, ('film grain',)), (True, True, ())]
-        self.assertEqual(self.compare(samples, False, facts=facts), (2, [(2, 'film grain')], []))
-        equal, listed, problems = self.compare(samples, True, facts=facts)
-        self.assertEqual((equal, listed, len(problems)), (2, [], 1))
-
-    def test_unfiltered_samples_of_a_frame_without_unapplied_processes_are_a_problem(self):
-        samples = {0: ('final', 'a'), 2: ('unfiltered', None), 3: ('final', 'd')}
-        for required in (False, True):
-            equal, listed, problems = self.compare(samples, required)
-            self.assertEqual((equal, listed, len(problems)), (2, [], 1))
-
-    def test_final_samples_of_a_frame_with_unapplied_processes_are_a_problem(self):
-        samples = {0: ('final', 'a'), 2: ('final', 'c'), 3: ('final', 'd')}
-        facts = [(True, True, ()), (False, True, ()), (True, True, ('film grain',)), (True, True, ())]
-        for required in (False, True):
-            equal, listed, problems = self.compare(samples, required, facts=facts)
-            self.assertEqual((equal, listed, len(problems)), (2, [], 1))
+        for facts in (self.facts, [(True, True), (False, True), (True, False), (True, True)]):
+            for required in (False, True):
+                equal, listed, problems = self.compare(samples, required, facts=facts)
+                self.assertEqual((equal, listed, len(problems)), (2, [], 1))
 
     def test_decoded_tiles_without_samples_are_a_problem(self):
         _, _, problems = self.compare({0: ('final', 'a'), 2: ('not-decoded', None), 3: ('final', 'd')}, False)
@@ -216,7 +230,7 @@ class Pictures(unittest.TestCase):
 
     def test_only_frames_the_oracle_makes_intra_are_compared(self):
         samples = {0: ('final', 'a'), 2: ('final', 'c'), 3: ('final', 'd')}
-        facts = [(True, True, ()), (False, True, ()), (False, True, ()), (None, None, None)]
+        facts = [(True, True), (False, True), (False, True), (None, None)]
         self.assertEqual(self.compare(samples, True, facts=facts), (1, [], []))
 
     def test_a_shown_intra_frame_the_decoder_does_not_give_out_is_a_problem(self):
@@ -227,11 +241,112 @@ class Pictures(unittest.TestCase):
 
     def test_an_intra_frame_the_oracle_does_not_show_is_listed_unless_every_frame_is_required(self):
         samples = {0: ('final', 'a'), 2: ('final', 'c'), 3: ('final', 'd')}
-        facts = [(True, True, ()), (False, True, ()), (True, False, ()), (True, True, ())]
+        facts = [(True, True), (False, True), (True, False), (True, True)]
         self.assertEqual(self.compare(samples, False, facts=facts, outputs=[0, 1, None, 3]),
                          (2, [(2, 'not output')], []))
         equal, listed, problems = self.compare(samples, True, facts=facts, outputs=[0, 1, None, 3])
         self.assertEqual((equal, listed, len(problems)), (2, [], 1))
+
+    def test_an_intra_frame_the_trace_gives_no_output_fact_for_is_compared(self):
+        samples = {0: ('final', 'a'), 2: ('final', 'c'), 3: ('final', 'd')}
+        facts = [(True, True), (False, True), (True, None), (True, True)]
+        self.assertEqual(self.compare(samples, False, facts=facts), (3, [], []))
+        equal, listed, problems = self.compare(samples, False, facts=facts, outputs=[0, 1, None, 3])
+        self.assertEqual((equal, listed, len(problems)), (2, [], 1))
+
+    def test_an_intra_frame_the_oracle_does_not_show_is_a_problem_when_given_out(self):
+        samples = {0: ('final', 'a'), 2: ('final', 'c'), 3: ('final', 'd')}
+        facts = [(True, True), (False, True), (True, False), (True, True)]
+        for required in (False, True):
+            equal, listed, problems = self.compare(samples, required, facts=facts)
+            self.assertEqual((equal, listed, len(problems)), (2, [], 1))
+
+
+class Streams(unittest.TestCase):
+    summary = 'Frame 0:  size 64x48  upscaled 64  render 64x48  subsample 2x2  bitdepth 8  tiles 1x1.'
+    md5 = '89d15851611da6393b2b5689acf673a1'
+    headers = [[('frame_type', '00', 0), ('show_frame', '1', 1)], [('frame_type', '01', 1), ('show_frame', '1', 1)]]
+
+    def trace(self):
+        lines = ['Packet: 100 bytes']
+        for frame in self.headers:
+            lines += [f'{25 + i * 2} {k} {b} = {v}' for i, (k, b, v) in enumerate(frame)] + [self.summary]
+        return '\n'.join(PREFIX + line for line in lines)
+
+    def record(self, upper_shown):
+        lines = ['unit 0']
+        for frame, headers in enumerate(self.headers):
+            lines += [f'element {25 + i * 2} {k} {len(b)} {v} {v}' for i, (k, b, v) in enumerate(headers)]
+            lines += ['frame 64 48 64 64 48 1 1 8 1 1', 'tiles 0 0 ' + ('inter-frame' if frame else 'decoded')]
+            if not frame:
+                lines += ['samples final ' + self.md5, 'shown 64 48 8 1 1 0 0 0 0 2']
+        if upper_shown:
+            lines += ['shown 64 48 8 1 1 0 0 0 1 2']
+        return '\n'.join(lines)
+
+    def compare(self, name, trace, record, md5s, required=True):
+        with tempfile.TemporaryDirectory() as directory:
+            d = pathlib.Path(directory)
+            stream = d / name
+            stream.write_bytes(b'not decoded: the native record is given')
+            key = av1_headers.stream_key(stream)
+            (d / f'{key}.trace').write_text(trace)
+            frames = {'frames': [{'width': 64, 'height': 48, 'pix_fmt': 'yuv420p'}] * len(md5s)}
+            (d / f'{key}.frames.json').write_text(json.dumps(frames))
+            (d / f'{key}.framemd5').write_text(''.join(f'0, {i}, {i}, 1, 4608, {m}\n' for i, m in enumerate(md5s)))
+            record = subprocess.CompletedProcess([], 0, stdout=record, stderr='')
+            with mock.patch.object(av1_headers.subprocess, 'run', return_value=record), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                status = av1_headers.compare(types.SimpleNamespace(
+                    native='native', oracle_out=d, out=d / 'result.json', streams=[str(stream)],
+                    require_pictures=required))
+            return status, json.loads((d / 'result.json').read_text())['results'][0]
+
+    def test_a_lower_layer_given_out_in_place_of_the_upper_one_fails_a_required_stream(self):
+        self.assertEqual(av1_headers.oracle_trace(self.trace())[2], [(True, False), (False, True)])
+        for upper_shown in (False, True):
+            status, result = self.compare('filtered-layers.ivf', self.trace(), self.record(upper_shown), [self.md5])
+            self.assertEqual((status, result['required'], result['pictures_equal']), (1, True, 0), upper_shown)
+
+    def test_an_intra_frame_shown_only_by_show_existing_frame_earns_no_md5_credit(self):
+        md5s = ['1' * 32, '2' * 32, '3' * 32]
+        key = [('show_existing_frame', 1, 0), ('frame_type', 2, 0), ('show_frame', 1, 1)]
+        hidden = [('show_existing_frame', 1, 0), ('frame_type', 2, 2), ('show_frame', 1, 0),
+                  ('refresh_frame_flags', 8, 1)]
+        inter = [('show_existing_frame', 1, 0), ('frame_type', 2, 1), ('show_frame', 1, 1),
+                 ('refresh_frame_flags', 8, 0)]
+        existing = [('show_existing_frame', 1, 1), ('frame_to_show_map_idx', 3, 0)]
+
+        def elements(fields, native=False):
+            return [f'element {i * 8} {name} {width} {value} {value}' if native
+                    else f'{i * 8} {name} {value:0{width}b} = {value}'
+                    for i, (name, width, value) in enumerate(fields)]
+
+        trace = '\n'.join(PREFIX + line for line in [
+            'Packet: 50 bytes', *elements(key), self.summary,
+            'Packet: 100 bytes', *elements(hidden), self.summary, *elements(inter), self.summary,
+            'Packet: 10 bytes', *elements(existing)])
+        frame, shown = 'frame 64 48 64 64 48 1 1 8 1 1', 'shown 64 48 8 1 1 0'
+
+        def record(hidden_given_out):
+            lines = ['unit 0', *elements(key, True), frame, 'tiles 0 0 decoded', 'samples final ' + md5s[0],
+                     shown + ' 0 0 0 2', 'unit 1', *elements(hidden, True), frame, 'tiles 0 0 decoded',
+                     'samples final ' + md5s[1]]
+            lines += [shown + ' 0 0 0 2'] if hidden_given_out else []
+            lines += [*elements(inter, True), frame, 'tiles 0 0 inter-frame']
+            lines += [] if hidden_given_out else [shown + ' 0 0 0 2']
+            return '\n'.join(lines + ['unit 2', *elements(existing, True), shown + ' 1 0 0 2'])
+
+        existing_only = av1_headers.SHOWN_EXISTING
+        self.assertEqual(av1_headers.oracle_trace(trace)[2], [(True, True), (True, existing_only), (False, True)])
+        for hidden_given_out in (False, True):
+            status, result = self.compare('filtered-show-existing.ivf', trace, record(hidden_given_out), md5s)
+            self.assertEqual((status, result['pictures_equal']), (1, 1), hidden_given_out)
+        status, result = self.compare('show-existing.ivf', trace, record(False), md5s, required=False)
+        self.assertEqual((status, result['pictures_equal'], result['intra_frames_not_compared']),
+                         (0, 1, [[1, existing_only]]))
+        status, _ = self.compare('show-existing.ivf', trace, record(True), md5s, required=False)
+        self.assertEqual(status, 1)
 
 
 class Witnesses(unittest.TestCase):

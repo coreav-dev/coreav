@@ -1,7 +1,8 @@
 //! Random intra frames over every bit depth, subsampling, quantizer delta,
 //! quantizer matrix, segment quantizer, loop filter level, loop filter,
-//! CDEF, superres and loop restoration setting and tool the sequence header
-//! enables, with and without screen content tools and intra block copy,
+//! CDEF, superres, loop restoration and film grain setting and tool the
+//! sequence header enables, with and without screen content tools and
+//! intra block copy,
 //! written as whole streams whose every tile is encoded from random symbols
 //! the tile decoder asks for. Each stream that meets the
 //! range requirements of section 7.13.2 must read back through the parser
@@ -15,8 +16,8 @@ use crate::Limits;
 use crate::bits::BitReader;
 use crate::cdf::DEFAULT_INTRABC_CDF;
 use crate::error::Error;
-use crate::filter::postfilter;
-use crate::frame::FrameHeader;
+use crate::filter::{add_film_grain, postfilter};
+use crate::frame::{FilmGrain, FrameHeader};
 use crate::parser::{FrameSamples, Obu, Parser};
 use crate::picture::Picture;
 use crate::recon::Samples;
@@ -76,6 +77,10 @@ struct Cfg {
     lr_type: [u32; 3],
     lr_unit_shift: (u32, u32),
     lr_uv_shift: u32,
+    /// `matrix_coefficients` `MC_IDENTITY`, in a color description.
+    mc_identity: bool,
+    /// `film_grain_params()` when `film_grain_params_present`.
+    film_grain: Option<FilmGrain>,
 }
 
 fn rand_cfg(rng: &mut Rng) -> Cfg {
@@ -212,7 +217,10 @@ fn rand_cfg(rng: &mut Rng) -> Cfg {
         }),
         screen_content: rng.chance(2),
         intrabc: !rng.chance(3),
+        mc_identity: false,
+        film_grain: None,
     };
+    draw_format_grain(rng, &mut c);
     if c.screen_content && c.intrabc {
         c.superres = None;
         c.w = c.w.max(321 + rng.below(400) as u32);
@@ -222,6 +230,168 @@ fn rand_cfg(rng: &mut Rng) -> Cfg {
         }
     }
     c
+}
+
+/// `matrix_coefficients` and `film_grain_params()` for the format of `c`:
+/// `MC_IDENTITY` only for 4:4:4, as section 6.4.2 requires.
+fn draw_format_grain(rng: &mut Rng, c: &mut Cfg) {
+    c.mc_identity = !c.mono && c.ss == (false, false) && rng.chance(3);
+    c.film_grain = (!rng.chance(3)).then(|| rand_grain(rng, c.mono, c.ss));
+}
+
+/// Up to `max` points of a piecewise linear scaling function: increasing
+/// values and any scalings. Returns their count.
+fn rand_points(rng: &mut Rng, max: usize, values: &mut [u8], scalings: &mut [u8]) -> u8 {
+    let n = match rng.below(4) {
+        0 => 0,
+        1 => 1,
+        2 => max,
+        _ => rng.below(max as u64 + 1) as usize,
+    };
+    let mut picked = [false; 256];
+    let mut chosen = 0;
+    while chosen < n {
+        let v = match rng.below(4) {
+            0 => 0,
+            1 => 255,
+            _ => rng.below(256) as usize,
+        };
+        if !picked[v] {
+            picked[v] = true;
+            chosen += 1;
+        }
+    }
+    let sorted = (0..256).filter(|&v| picked[v]);
+    for (i, v) in sorted.enumerate() {
+        values[i] = v as u8;
+        scalings[i] = [0, 255, rng.below(256) as u8][rng.below(3) as usize];
+    }
+    n as u8
+}
+
+/// Random `film_grain_params()` of a shown key frame, holding to what
+/// their semantics require: increasing points, and in 4:2:0 points for
+/// both chroma planes or neither.
+fn rand_grain(rng: &mut Rng, mono: bool, ss: (bool, bool)) -> FilmGrain {
+    let mut g = FilmGrain::NONE;
+    if rng.chance(5) {
+        return g;
+    }
+    g.apply_grain = true;
+    g.update_grain = true;
+    g.grain_seed = rng.below(1 << 16) as u16;
+    g.num_y_points = rand_points(rng, 14, &mut g.point_y_value, &mut g.point_y_scaling);
+    g.chroma_scaling_from_luma = !mono && rng.chance(4);
+    if !(mono || g.chroma_scaling_from_luma || (ss.0 && ss.1 && g.num_y_points == 0)) {
+        g.num_cb_points = rand_points(rng, 10, &mut g.point_cb_value, &mut g.point_cb_scaling);
+        g.num_cr_points = rand_points(rng, 10, &mut g.point_cr_value, &mut g.point_cr_scaling);
+        if ss.0 && ss.1 && (g.num_cb_points == 0) != (g.num_cr_points == 0) {
+            let none = FilmGrain::NONE;
+            (g.num_cb_points, g.point_cb_value, g.point_cb_scaling) =
+                (0, none.point_cb_value, none.point_cb_scaling);
+            (g.num_cr_points, g.point_cr_value, g.point_cr_scaling) =
+                (0, none.point_cr_value, none.point_cr_scaling);
+        }
+    }
+    g.grain_scaling_minus_8 = rng.below(4) as u8;
+    g.ar_coeff_lag = rng.below(4) as u8;
+    let lag = usize::from(g.ar_coeff_lag);
+    let num_pos_luma = 2 * lag * (lag + 1);
+    let coeff = |rng: &mut Rng| [0, 255, 128, rng.below(256) as u8][rng.below(4) as usize];
+    let num_pos_chroma = if g.num_y_points > 0 {
+        g.ar_coeffs_y_plus_128[..num_pos_luma].fill_with(|| coeff(rng));
+        num_pos_luma + 1
+    } else {
+        num_pos_luma
+    };
+    if g.chroma_scaling_from_luma || g.num_cb_points > 0 {
+        g.ar_coeffs_cb_plus_128[..num_pos_chroma].fill_with(|| coeff(rng));
+    }
+    if g.chroma_scaling_from_luma || g.num_cr_points > 0 {
+        g.ar_coeffs_cr_plus_128[..num_pos_chroma].fill_with(|| coeff(rng));
+    }
+    g.ar_coeff_shift_minus_6 = rng.below(4) as u8;
+    g.grain_scale_shift = rng.below(4) as u8;
+    if g.num_cb_points > 0 {
+        (g.cb_mult, g.cb_luma_mult) = (coeff(rng), coeff(rng));
+        g.cb_offset = rng.below(512) as u16;
+    }
+    if g.num_cr_points > 0 {
+        (g.cr_mult, g.cr_luma_mult) = (coeff(rng), coeff(rng));
+        g.cr_offset = rng.below(512) as u16;
+    }
+    g.overlap_flag = rng.chance(2);
+    g.clip_to_restricted_range = rng.chance(2);
+    g
+}
+
+/// The fields of `film_grain_params()` (5.9.30) for `g`, of a shown key
+/// frame of a sequence with `film_grain_params_present`.
+fn grain_fields(f: &mut Vec<(u32, u32)>, g: &FilmGrain, mono: bool, ss: (bool, bool)) {
+    f.push((u32::from(g.apply_grain), 1));
+    if !g.apply_grain {
+        return;
+    }
+    f.push((u32::from(g.grain_seed), 16));
+    let mut points = |n: u8, values: &[u8], scalings: &[u8], bits: u32| {
+        f.push((u32::from(n), bits));
+        for (&v, &s) in values.iter().zip(scalings).take(usize::from(n)) {
+            f.extend([(u32::from(v), 8), (u32::from(s), 8)]);
+        }
+    };
+    points(g.num_y_points, &g.point_y_value, &g.point_y_scaling, 4);
+    if !mono {
+        f.push((u32::from(g.chroma_scaling_from_luma), 1));
+    }
+    if !(mono || g.chroma_scaling_from_luma || (ss.0 && ss.1 && g.num_y_points == 0)) {
+        let mut points = |n: u8, values: &[u8], scalings: &[u8]| {
+            f.push((u32::from(n), 4));
+            for (&v, &s) in values.iter().zip(scalings).take(usize::from(n)) {
+                f.extend([(u32::from(v), 8), (u32::from(s), 8)]);
+            }
+        };
+        points(g.num_cb_points, &g.point_cb_value, &g.point_cb_scaling);
+        points(g.num_cr_points, &g.point_cr_value, &g.point_cr_scaling);
+    }
+    f.extend([
+        (u32::from(g.grain_scaling_minus_8), 2),
+        (u32::from(g.ar_coeff_lag), 2),
+    ]);
+    let lag = usize::from(g.ar_coeff_lag);
+    let num_pos_luma = 2 * lag * (lag + 1);
+    let num_pos_chroma = num_pos_luma + usize::from(g.num_y_points > 0);
+    let mut coeffs = |c: &[u8], n: usize| f.extend(c.iter().take(n).map(|&c| (u32::from(c), 8)));
+    if g.num_y_points > 0 {
+        coeffs(&g.ar_coeffs_y_plus_128, num_pos_luma);
+    }
+    if g.chroma_scaling_from_luma || g.num_cb_points > 0 {
+        coeffs(&g.ar_coeffs_cb_plus_128, num_pos_chroma);
+    }
+    if g.chroma_scaling_from_luma || g.num_cr_points > 0 {
+        coeffs(&g.ar_coeffs_cr_plus_128, num_pos_chroma);
+    }
+    f.extend([
+        (u32::from(g.ar_coeff_shift_minus_6), 2),
+        (u32::from(g.grain_scale_shift), 2),
+    ]);
+    if g.num_cb_points > 0 {
+        f.extend([
+            (u32::from(g.cb_mult), 8),
+            (u32::from(g.cb_luma_mult), 8),
+            (u32::from(g.cb_offset), 9),
+        ]);
+    }
+    if g.num_cr_points > 0 {
+        f.extend([
+            (u32::from(g.cr_mult), 8),
+            (u32::from(g.cr_luma_mult), 8),
+            (u32::from(g.cr_offset), 9),
+        ]);
+    }
+    f.extend([
+        (u32::from(g.overlap_flag), 1),
+        (u32::from(g.clip_to_restricted_range), 1),
+    ]);
 }
 
 fn seq_fields(c: &Cfg) -> Vec<(u32, u32)> {
@@ -248,7 +418,11 @@ fn seq_fields(c: &Cfg) -> Vec<(u32, u32)> {
     if c.profile != 1 {
         f.push((u32::from(c.mono), 1));
     }
-    f.push((0, 1));
+    if c.mc_identity {
+        f.extend([(1, 1), (2, 8), (2, 8), (0, 8)]);
+    } else {
+        f.push((0, 1));
+    }
     if c.mono {
         f.push((0, 1));
     } else {
@@ -264,7 +438,7 @@ fn seq_fields(c: &Cfg) -> Vec<(u32, u32)> {
         }
         f.push((u32::from(c.sep_uv), 1));
     }
-    f.push((0, 1));
+    f.push((u32::from(c.film_grain.is_some()), 1));
     f
 }
 
@@ -448,6 +622,9 @@ fn frame_fields(
         f.push((u32::from(c.tx_mode_select), 1));
     }
     f.push((u32::from(c.reduced_tx_set), 1));
+    if let Some(g) = &c.film_grain {
+        grain_fields(&mut f, g, c.mono, c.ss);
+    }
     (f, dq)
 }
 
@@ -568,6 +745,12 @@ fn build_from(rng: &mut Rng, c: Cfg) -> Option<Frame> {
     assert_eq!(hdr.segmentation.enabled, !c.segments.is_empty(), "{c:?}");
     assert_eq!(hdr.allow_screen_content_tools, c.screen_content, "{c:?}");
     assert_eq!(hdr.allow_intrabc, c.screen_content && c.intrabc, "{c:?}");
+    assert_eq!(
+        hdr.film_grain,
+        c.film_grain.unwrap_or(FilmGrain::NONE),
+        "{c:?}"
+    );
+    assert_eq!(seq.color.matrix_coefficients == 0, c.mc_identity, "{c:?}");
     let ssx = seq.color.subsampling_x;
     let s = &hdr.size;
     let upscales = |sub: bool| {
@@ -602,8 +785,10 @@ fn build_from(rng: &mut Rng, c: Cfg) -> Option<Frame> {
     if broken {
         return None;
     }
-    let samples = postfilter(&seq, &hdr, &written, samples)
+    let mut samples = postfilter(&seq, &hdr, &written, samples)
         .expect("the in-loop filters refuse a frame its tiles reconstructed");
+    add_film_grain(&seq, &hdr, &mut samples)
+        .expect("film grain synthesis refuses a frame the in-loop filters gave");
     let mut frame = bits(&ff);
     let n = tiles.len();
     if n > 1 {
@@ -730,6 +915,7 @@ fn intrabc_cfg(rng: &mut Rng, mode: u64) -> Cfg {
             c.tiles = (0, 0);
         }
     }
+    draw_format_grain(rng, &mut c);
     c
 }
 
@@ -935,13 +1121,14 @@ fn streams_with_flipped_bits_decode_or_fail_without_panicking() {
 /// Writes `COREAV_AV1_RANDOM_COUNT` random frames (default 200) from
 /// `COREAV_AV1_RANDOM_SEED` (default 1) into the directory
 /// `COREAV_AV1_RANDOM_OUT`, each as a one-frame IVF file named
-/// `filtered-random-<seed>-<n>.ivf`, and fails unless reading them back
-/// predicts palettes and intra block copies and inverse transforms
-/// coefficients of every transform type in intra block copy blocks, the
-/// only blocks of intra frames with flipped and one-dimensional ADSTs.
-/// With them it writes `COREAV_AV1_INTRABC_COUNT` frames (default 60) that
-/// allow intra block copy at tile and format edges ([`intrabc_cfg`]), named
-/// `filters-off-intrabc-<seed>-<n>.ivf`.
+/// `filtered-random-<seed>-<n>.ivf`. With them it writes
+/// `COREAV_AV1_INTRABC_COUNT` frames (default 60) that allow intra block
+/// copy at tile and format edges ([`intrabc_cfg`]), named
+/// `filters-off-intrabc-<seed>-<n>.ivf`. It fails unless reading the
+/// random frames back predicts palettes and intra block copies, and
+/// reading both sets back inverse transforms coefficients of every
+/// transform type in intra block copy blocks, the only blocks of intra
+/// frames with flipped and one-dimensional ADSTs.
 #[test]
 #[ignore = "writes streams for the oracle comparison when COREAV_AV1_RANDOM_OUT is set"]
 #[expect(
@@ -975,9 +1162,11 @@ fn write_random_streams() {
         )
         .unwrap();
     }
+    let inter_tx_types =
+        std::array::from_fn::<_, 16, _>(|t| seen.inter_tx_types[t] + edge_seen.inter_tx_types[t]);
     assert!(
-        seen.palettes > 0 && seen.intrabc_blocks > 0 && seen.inter_tx_types.iter().all(|&n| n > 0),
-        "{seen:?}"
+        seen.palettes > 0 && seen.intrabc_blocks > 0 && inter_tx_types.iter().all(|&n| n > 0),
+        "{seen:?} {edge_seen:?}"
     );
     for (n, frame) in frames.iter().enumerate() {
         std::fs::write(
