@@ -17,7 +17,10 @@ const STEPS: usize = 8;
 /// macroblock.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Lowres {
-    samples: Vec<u8>,
+    /// For each sample at (`x`, `y`) with three rows below it, that
+    /// sample and the three below it at `(y * width + x) * 4`, so that the
+    /// 4x4 block at (`x`, `y`) is the 16 bytes there, column by column.
+    columns: Vec<u8>,
     width: usize,
     height: usize,
 }
@@ -25,10 +28,12 @@ pub(crate) struct Lowres {
 impl Lowres {
     pub(crate) fn fill(&mut self, luma: Plane<'_>) -> Result<()> {
         let (width, height) = (luma.width / 4, luma.height / 4);
-        self.samples.clear();
-        self.samples
-            .try_reserve_exact(width * height)
+        let tops = height.saturating_sub(3);
+        self.columns.clear();
+        self.columns
+            .try_reserve_exact(tops * width * 4)
             .map_err(|_| Error::Allocation)?;
+        self.columns.resize(tops * width * 4, 0);
         for y in 0..height {
             let mut sums = [0u32; 480];
             let sums = sums.get_mut(..width).ok_or(Error::Internal)?;
@@ -42,46 +47,33 @@ impl Lowres {
                     *sum += block.iter().map(|&s| u32::from(s)).sum::<u32>();
                 }
             }
-            self.samples
-                .extend(sums.iter().map(|&sum| ((sum + 8) / 16) as u8));
+            for below in 0..4 {
+                let Some(top) = y.checked_sub(below).filter(|&top| top < tops) else {
+                    continue;
+                };
+                let row = self
+                    .columns
+                    .get_mut(top * width * 4..(top + 1) * width * 4)
+                    .ok_or(Error::Internal)?;
+                for (column, &sum) in row.chunks_exact_mut(4).zip(sums.iter()) {
+                    *column.get_mut(below).ok_or(Error::Internal)? = ((sum + 8) / 16) as u8;
+                }
+            }
         }
         self.width = width;
         self.height = height;
         Ok(())
     }
 
-    /// The SAD of the macroblock at (`bx`, `by`) against `reference` moved
-    /// by (`mx`, `my`), or a partial sum of at least `limit` once it reaches
-    /// it; `None` when the moved block leaves `reference`.
-    fn block_cost(
-        &self,
-        reference: &Self,
-        (bx, by): (usize, usize),
-        (mx, my): (i32, i32),
-        limit: u32,
-    ) -> Option<u32> {
-        let x = i32::try_from(bx * 4).ok()? + mx;
-        let y = i32::try_from(by * 4).ok()? + my;
+    /// The 4x4 samples whose top-left sample is at (`x`, `y`), column by
+    /// column, or `None` when they leave the picture.
+    fn block(&self, x: i32, y: i32) -> Option<&[u8; 16]> {
         let (x, y) = (usize::try_from(x).ok()?, usize::try_from(y).ok()?);
-        if x + 4 > reference.width || y + 4 > reference.height {
+        if x + 4 > self.width || y + 4 > self.height {
             return None;
         }
-        let mut sad = 0;
-        for row in 0..4 {
-            let at = (by * 4 + row) * self.width + bx * 4;
-            let current: &[u8; 4] = self.samples.get(at..at + 4)?.try_into().ok()?;
-            let at = (y + row) * reference.width + x;
-            let other: &[u8; 4] = reference.samples.get(at..at + 4)?.try_into().ok()?;
-            sad += current
-                .iter()
-                .zip(other)
-                .map(|(&a, &b)| u32::from(a.abs_diff(b)))
-                .sum::<u32>();
-            if sad >= limit {
-                break;
-            }
-        }
-        Some(sad)
+        let at = (y * self.width + x) * 4;
+        self.columns.get(at..at + 16)?.try_into().ok()
     }
 
     /// The sum over macroblocks of the least quarter-resolution SAD of
@@ -90,6 +82,7 @@ impl Lowres {
     /// macroblock starts from the best of the zero vector and the vectors
     /// chosen left, above and above right, searches the square of `RADIUS`
     /// around it, then steps to a better neighbouring position until none is.
+    /// The first of equally good positions in that order wins.
     pub(crate) fn search(&self, reference: &Self, vectors: &mut Vec<(i32, i32)>) -> Result<u64> {
         if (self.width, self.height) != (reference.width, reference.height) {
             return Err(Error::Internal);
@@ -118,9 +111,115 @@ impl Lowres {
                 } else {
                     None
                 };
+                let x = i32::try_from(bx * 4).map_err(|_| Error::Internal)?;
+                let y = i32::try_from(by * 4).map_err(|_| Error::Internal)?;
+                let current = self.block(x, y).ok_or(Error::Internal)?;
+                let mut best = (u32::MAX, (0, 0));
+                let consider = |best: &mut (u32, (i32, i32)), (mx, my): (i32, i32)| {
+                    if let Some(other) = reference.block(x + mx, y + my) {
+                        let sad = sad(current, other);
+                        if sad < best.0 {
+                            *best = (sad, (mx, my));
+                        }
+                    }
+                };
+                for vector in [Some((0, 0)), left, above, right].into_iter().flatten() {
+                    consider(&mut best, vector);
+                }
+                let centre = best.1;
+                for dy in -RADIUS..=RADIUS {
+                    for dx in -RADIUS..=RADIUS {
+                        if (dx, dy) != (0, 0) {
+                            consider(&mut best, (centre.0 + dx, centre.1 + dy));
+                        }
+                    }
+                }
+                let squared = |(vx, vy): (i32, i32)| {
+                    (vx - centre.0).abs() <= RADIUS && (vy - centre.1).abs() <= RADIUS
+                };
+                let mut previous = centre;
+                for _ in 0..STEPS {
+                    let from = best.1;
+                    for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                        let vector = (from.0 + dx, from.1 + dy);
+                        if vector != previous && !squared(vector) {
+                            consider(&mut best, vector);
+                        }
+                    }
+                    if best.1 == from {
+                        break;
+                    }
+                    previous = from;
+                }
+                vectors.push(best.1);
+                total += u64::from(best.0);
+            }
+        }
+        Ok(total)
+    }
+
+    /// The quarter-resolution macroblock columns and rows.
+    pub(crate) fn macroblocks(&self) -> (usize, usize) {
+        (self.width / 4, self.height / 4)
+    }
+
+    pub(crate) fn allocated(&self) -> bool {
+        self.columns.capacity() > 0
+    }
+
+    /// The macroblocks the cost counts.
+    pub(crate) fn blocks(&self) -> u64 {
+        ((self.width / 4) * (self.height / 4)) as u64
+    }
+}
+
+fn sad(a: &[u8; 16], b: &[u8; 16]) -> u32 {
+    a.iter()
+        .zip(b)
+        .map(|(&a, &b)| u32::from(a.abs_diff(b)))
+        .sum()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    /// The search as first written: every position the order names is
+    /// costed, repeats included, and a cost stops counting rows once it
+    /// reaches the best so far.
+    fn exhaustive(current: &Means, reference: &Means) -> (u64, Vec<(i32, i32)>) {
+        let cost = |(bx, by): (usize, usize), (mx, my): (i32, i32), limit: u32| {
+            let x = usize::try_from(bx as i32 * 4 + mx).ok()?;
+            let y = usize::try_from(by as i32 * 4 + my).ok()?;
+            if x + 4 > reference.width || y + 4 > reference.height {
+                return None;
+            }
+            let mut sad = 0;
+            for row in 0..4 {
+                for column in 0..4 {
+                    let a = current.samples[(by * 4 + row) * current.width + bx * 4 + column];
+                    let b = reference.samples[(y + row) * reference.width + x + column];
+                    sad += u32::from(a.abs_diff(b));
+                }
+                if sad >= limit {
+                    break;
+                }
+            }
+            Some(sad)
+        };
+        let (columns, rows) = (current.width / 4, current.height / 4);
+        let mut vectors: Vec<(i32, i32)> = Vec::new();
+        let mut total = 0;
+        for by in 0..rows {
+            for bx in 0..columns {
+                let at = by * columns + bx;
+                let left = (bx > 0).then(|| vectors[at - 1]);
+                let above = (by > 0).then(|| vectors[at - columns]);
+                let right = (by > 0 && bx + 1 < columns).then(|| vectors[at - columns + 1]);
                 let mut best = (u32::MAX, (0, 0));
                 let consider = |best: &mut (u32, (i32, i32)), vector: (i32, i32)| {
-                    if let Some(sad) = self.block_cost(reference, (bx, by), vector, best.0) {
+                    if let Some(sad) = cost((bx, by), vector, best.0) {
                         if sad < best.0 {
                             *best = (sad, vector);
                         }
@@ -148,20 +247,89 @@ impl Lowres {
                 total += u64::from(best.0);
             }
         }
-        Ok(total)
+        (total, vectors)
     }
 
-    /// The quarter-resolution macroblock columns and rows.
-    pub(crate) fn macroblocks(&self) -> (usize, usize) {
-        (self.width / 4, self.height / 4)
+    /// A picture's 4x4 means in raster order.
+    struct Means {
+        samples: Vec<u8>,
+        width: usize,
+        height: usize,
     }
 
-    pub(crate) fn allocated(&self) -> bool {
-        self.samples.capacity() > 0
+    fn lowres(width: usize, height: usize, sample: impl Fn(usize, usize) -> u8) -> (Lowres, Means) {
+        let bytes: Vec<u8> = (0..width * height)
+            .map(|at| sample(at % width, at / width))
+            .collect();
+        let mut lowres = Lowres::default();
+        lowres
+            .fill(Plane::new(&bytes, width, width, height).unwrap())
+            .unwrap();
+        let means = Means {
+            samples: (0..width / 4 * (height / 4))
+                .map(|at| {
+                    let (x, y) = (at % (width / 4) * 4, at / (width / 4) * 4);
+                    let sum: u32 = (0..16)
+                        .map(|i| u32::from(bytes[(y + i / 4) * width + x + i % 4]))
+                        .sum();
+                    ((sum + 8) / 16) as u8
+                })
+                .collect(),
+            width: width / 4,
+            height: height / 4,
+        };
+        (lowres, means)
     }
 
-    /// The macroblocks the cost counts.
-    pub(crate) fn blocks(&self) -> u64 {
-        ((self.width / 4) * (self.height / 4)) as u64
+    #[test]
+    fn search_matches_the_exhaustive_order_with_its_ties_and_edges() {
+        for (width, height) in [(176, 144), (172, 150)] {
+            matches_the_exhaustive_order(width, height);
+        }
+    }
+
+    fn matches_the_exhaustive_order(width: usize, height: usize) {
+        let mut seed = 0x9e37_79b9_u32;
+        let noise: Vec<u8> = (0..width * height)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed as u8
+            })
+            .collect();
+        let texture = |x: usize, y: usize| {
+            let (fx, fy) = (x as f64, y as f64);
+            (128.0 + 60.0 * (fx / 9.0).sin() * (fy / 7.0).cos() + 40.0 * ((fx + fy) / 23.0).sin())
+                as u8
+        };
+        let base = lowres(width, height, texture);
+        let flat = lowres(width, height, |_, _| 90);
+        let noisy = lowres(width, height, |x, y| noise[y * width + x]);
+        let mut cases = vec![(&flat, &flat), (&noisy, &flat), (&flat, &noisy)];
+        let moved: Vec<(Lowres, Means)> = [(5, 3), (-13, 9), (37, -21), (2, 0)]
+            .into_iter()
+            .map(|(dx, dy): (i64, i64)| {
+                lowres(width, height, |x, y| {
+                    let sx = (x as i64 + dx).clamp(0, width as i64 - 1) as usize;
+                    let sy = (y as i64 + dy).clamp(0, height as i64 - 1) as usize;
+                    texture(sx, sy).wrapping_add(noise[y * width + x] % 7)
+                })
+            })
+            .collect();
+        for picture in &moved {
+            cases.push((picture, &base));
+            cases.push((&base, picture));
+        }
+        cases.push((&moved[0], &moved[2]));
+        cases.push((&noisy, &base));
+        let mut vectors = Vec::new();
+        for ((current, current_means), (reference, reference_means)) in cases {
+            let total = current.search(reference, &mut vectors).unwrap();
+            assert_eq!(
+                (total, vectors.clone()),
+                exhaustive(current_means, reference_means)
+            );
+        }
     }
 }
