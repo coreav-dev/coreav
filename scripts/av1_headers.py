@@ -347,6 +347,7 @@ def record_oracle(args):
 
 
 KEY_FRAME, INTRA_ONLY_FRAME = 0, 2
+SHOWN_EXISTING = 'shown only by show_existing_frame'
 
 
 def oracle_trace(text):
@@ -356,12 +357,13 @@ def oracle_trace(text):
     `frame_type` of KEY_FRAME or INTRA_ONLY_FRAME or a reduced still picture
     header, which has no `frame_type` and only key frames; whether it is
     output, from `show_frame` or a reduced still picture header, which shows
-    every frame, or from a later `show_existing_frame` naming the reference
-    slot that holds it (section 7.20), unless a later frame of its packet is
-    shown: with spatial layers, the oracle outputs only the last frame a
-    temporal unit shows (section 7.18.1 leaves the choice to the
-    application). A frame header copy, with no `frame_type` of its own, is
-    the frame before it; a fact the headers do not give is None."""
+    every frame, unless a later frame of its packet is shown: with spatial
+    layers, the oracle outputs only the last frame a temporal unit shows
+    (section 7.18.1 leaves the choice to the application); and
+    SHOWN_EXISTING for a frame output only when a later
+    `show_existing_frame` names the reference slot holding it (section
+    7.20). A frame header copy, with no `frame_type` of its own, is the
+    frame before it; a fact the headers do not give is None."""
     elements, frames, facts = [], [], []
     origins, key_frames, slots, last_shown = [], [], [None] * 8, {}
     packet = -1
@@ -396,7 +398,7 @@ def oracle_trace(text):
                 existing = started and int(value) == 1
             elif name == 'frame_to_show_map_idx' and existing and 0 <= int(value) < len(slots):
                 origin = slots[int(value)]
-                last_shown[packet] = origin
+                last_shown[packet] = (origin, False)
                 if origin is not None and key_frames[origin]:
                     slots = [origin] * len(slots)
                 existing = False
@@ -422,7 +424,7 @@ def oracle_trace(text):
                     if (refresh or 0) >> slot & 1:
                         slots[slot] = len(facts) - 1
                 if facts[-1][1]:
-                    last_shown[packet] = len(facts) - 1
+                    last_shown[packet] = (len(facts) - 1, True)
             else:
                 facts.append(facts[-1] if facts else (None, None))
                 origins.append(origins[-1] if origins else None)
@@ -430,10 +432,13 @@ def oracle_trace(text):
             frame_type = None
             shown = None
             refresh = None
-    output = set(last_shown.values())
+    direct = {origin for origin, at_header in last_shown.values() if at_header}
+    existing = {origin for origin, at_header in last_shown.values() if not at_header} - direct
     for i, (intra, shown) in enumerate(facts):
-        if origins[i] is not None and (shown is not None or origins[i] in output):
-            facts[i] = (intra, origins[i] in output)
+        if origins[i] in existing:
+            facts[i] = (intra, SHOWN_EXISTING)
+        elif origins[i] is not None and shown is not None:
+            facts[i] = (intra, origins[i] in direct)
     return elements, frames, facts
 
 
@@ -588,9 +593,10 @@ def picture_dispositions(dispositions, samples, outputs, oracle_md5s, required, 
     were decoded (intra_dispositions judges the others). `outputs` are the
     shown frames' sources (shown_frames), whose MD5s are `oracle_md5s` in
     order. Every such frame's samples must be final, and only the oracle's
-    facts excuse one from comparison: a frame they say is not output, which
-    must not be given out either, is listed, and in a `required` stream is
-    a problem too."""
+    facts excuse one from comparison: a frame they say is not output, or
+    output only by a later `show_existing_frame`, which the native reader
+    does not give out with its samples; it must not be given out either,
+    and is listed, and in a `required` stream is a problem too."""
     output_of = {source: i for i, source in enumerate(outputs) if source is not None}
     equal, listed, problems = 0, [], []
     for frame, data in sorted(dispositions.items()):
@@ -601,13 +607,15 @@ def picture_dispositions(dispositions, samples, outputs, oracle_md5s, required, 
         if state != 'final':
             problems.append(f'frame {frame}: tiles decoded but samples {state}')
             continue
-        if output is False:
+        if output is not True:
+            why = 'not output' if output is False else SHOWN_EXISTING
             if frame in output_of:
-                problems.append(f'frame {frame}: samples given out, but the oracle does not output the frame')
+                problems.append(f'frame {frame}: samples given out, but the oracle does not output the frame '
+                                f'at its frame header ({why})')
             elif required:
-                problems.append(f'frame {frame}: not output in a stream whose every intra frame must be compared')
+                problems.append(f'frame {frame}: {why} in a stream whose every intra frame must be compared')
             else:
-                listed.append((frame, 'not output'))
+                listed.append((frame, why))
             continue
         if frame not in output_of:
             problems.append(f'frame {frame}: samples not given out, but the oracle outputs the frame')

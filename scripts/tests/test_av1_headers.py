@@ -112,13 +112,14 @@ class FrameSummaries(unittest.TestCase):
                       'Packet: 9 bytes', '25 frame_type 10 = 2', '26 show_frame 1 = 1', summary, summary)
         self.assertEqual([f[1] for f in av1_headers.oracle_trace(text)[2]], [False, True, True, True])
 
-    def test_a_hidden_frame_a_later_show_existing_frame_names_is_output(self):
+    def test_a_hidden_frame_a_later_show_existing_frame_names_is_output_only_by_it(self):
         summary = self.SUMMARY
         hidden = ['24 show_existing_frame 0 = 0', '25 frame_type 00 = 0', '27 show_frame 0 = 0',
                   '43 refresh_frame_flags 00000100 = 4', summary,
                   '24 show_existing_frame 0 = 0', '25 frame_type 10 = 2', '27 show_frame 0 = 0',
                   '43 refresh_frame_flags 00001000 = 8', summary]
-        for slot, facts in ((2, [(True, True), (True, False)]), (3, [(True, False), (True, True)]),
+        existing = av1_headers.SHOWN_EXISTING
+        for slot, facts in ((2, [(True, existing), (True, False)]), (3, [(True, False), (True, existing)]),
                             (5, [(True, False), (True, False)])):
             text = oracle(*hidden, 'Packet: 5 bytes', '16 show_existing_frame 1 = 1',
                           f'17 frame_to_show_map_idx {slot:03b} = {slot}')
@@ -130,7 +131,7 @@ class FrameSummaries(unittest.TestCase):
                       'Packet: 5 bytes', '16 show_existing_frame 1 = 1', '17 frame_to_show_map_idx 000 = 0',
                       'Packet: 9 bytes', '25 frame_type 01 = 1', '27 show_frame 1 = 1', summary,
                       'Packet: 5 bytes', '16 show_existing_frame 1 = 1', '17 frame_to_show_map_idx 110 = 6')
-        self.assertEqual(av1_headers.oracle_trace(text)[2], [(True, True), (False, True)])
+        self.assertEqual(av1_headers.oracle_trace(text)[2], [(True, av1_headers.SHOWN_EXISTING), (False, True)])
 
     def test_a_shown_frame_before_a_show_existing_frame_of_its_packet_is_not_output(self):
         summary = self.SUMMARY
@@ -138,7 +139,7 @@ class FrameSummaries(unittest.TestCase):
                       'Packet: 9 bytes', '25 frame_type 10 = 2', '27 show_frame 1 = 1',
                       '43 refresh_frame_flags 00000010 = 2', summary,
                       '16 show_existing_frame 1 = 1', '17 frame_to_show_map_idx 000 = 0')
-        self.assertEqual(av1_headers.oracle_trace(text)[2], [(True, True), (True, False)])
+        self.assertEqual(av1_headers.oracle_trace(text)[2], [(True, av1_headers.SHOWN_EXISTING), (True, False)])
 
 
 class FrameTypes(unittest.TestCase):
@@ -276,26 +277,69 @@ class Streams(unittest.TestCase):
             lines += ['shown 64 48 8 1 1 0 0 0 1 2']
         return '\n'.join(lines)
 
-    def test_a_lower_layer_given_out_in_place_of_the_upper_one_fails_a_required_stream(self):
+    def compare(self, name, trace, record, md5s, required=True):
         with tempfile.TemporaryDirectory() as directory:
             d = pathlib.Path(directory)
-            stream = d / 'filtered-layers.ivf'
+            stream = d / name
             stream.write_bytes(b'not decoded: the native record is given')
             key = av1_headers.stream_key(stream)
-            (d / f'{key}.trace').write_text(self.trace())
-            frames = {'frames': [{'width': 64, 'height': 48, 'pix_fmt': 'yuv420p'}]}
+            (d / f'{key}.trace').write_text(trace)
+            frames = {'frames': [{'width': 64, 'height': 48, 'pix_fmt': 'yuv420p'}] * len(md5s)}
             (d / f'{key}.frames.json').write_text(json.dumps(frames))
-            (d / f'{key}.framemd5').write_text(f'0, 0, 0, 1, 4608, {self.md5}\n')
-            self.assertEqual(av1_headers.oracle_trace(self.trace())[2], [(True, False), (False, True)])
-            for upper_shown in (False, True):
-                record = subprocess.CompletedProcess([], 0, stdout=self.record(upper_shown), stderr='')
-                with mock.patch.object(av1_headers.subprocess, 'run', return_value=record), \
-                        contextlib.redirect_stdout(io.StringIO()):
-                    status = av1_headers.compare(types.SimpleNamespace(
-                        native='native', oracle_out=d, out=d / 'result.json', streams=[str(stream)],
-                        require_pictures=True))
-                result = json.loads((d / 'result.json').read_text())['results'][0]
-                self.assertEqual((status, result['required'], result['pictures_equal']), (1, True, 0), upper_shown)
+            (d / f'{key}.framemd5').write_text(''.join(f'0, {i}, {i}, 1, 4608, {m}\n' for i, m in enumerate(md5s)))
+            record = subprocess.CompletedProcess([], 0, stdout=record, stderr='')
+            with mock.patch.object(av1_headers.subprocess, 'run', return_value=record), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                status = av1_headers.compare(types.SimpleNamespace(
+                    native='native', oracle_out=d, out=d / 'result.json', streams=[str(stream)],
+                    require_pictures=required))
+            return status, json.loads((d / 'result.json').read_text())['results'][0]
+
+    def test_a_lower_layer_given_out_in_place_of_the_upper_one_fails_a_required_stream(self):
+        self.assertEqual(av1_headers.oracle_trace(self.trace())[2], [(True, False), (False, True)])
+        for upper_shown in (False, True):
+            status, result = self.compare('filtered-layers.ivf', self.trace(), self.record(upper_shown), [self.md5])
+            self.assertEqual((status, result['required'], result['pictures_equal']), (1, True, 0), upper_shown)
+
+    def test_an_intra_frame_shown_only_by_show_existing_frame_earns_no_md5_credit(self):
+        md5s = ['1' * 32, '2' * 32, '3' * 32]
+        key = [('show_existing_frame', 1, 0), ('frame_type', 2, 0), ('show_frame', 1, 1)]
+        hidden = [('show_existing_frame', 1, 0), ('frame_type', 2, 2), ('show_frame', 1, 0),
+                  ('refresh_frame_flags', 8, 1)]
+        inter = [('show_existing_frame', 1, 0), ('frame_type', 2, 1), ('show_frame', 1, 1),
+                 ('refresh_frame_flags', 8, 0)]
+        existing = [('show_existing_frame', 1, 1), ('frame_to_show_map_idx', 3, 0)]
+
+        def elements(fields, native=False):
+            return [f'element {i * 8} {name} {width} {value} {value}' if native
+                    else f'{i * 8} {name} {value:0{width}b} = {value}'
+                    for i, (name, width, value) in enumerate(fields)]
+
+        trace = '\n'.join(PREFIX + line for line in [
+            'Packet: 50 bytes', *elements(key), self.summary,
+            'Packet: 100 bytes', *elements(hidden), self.summary, *elements(inter), self.summary,
+            'Packet: 10 bytes', *elements(existing)])
+        frame, shown = 'frame 64 48 64 64 48 1 1 8 1 1', 'shown 64 48 8 1 1 0'
+
+        def record(hidden_given_out):
+            lines = ['unit 0', *elements(key, True), frame, 'tiles 0 0 decoded', 'samples final ' + md5s[0],
+                     shown + ' 0 0 0 2', 'unit 1', *elements(hidden, True), frame, 'tiles 0 0 decoded',
+                     'samples final ' + md5s[1]]
+            lines += [shown + ' 0 0 0 2'] if hidden_given_out else []
+            lines += [*elements(inter, True), frame, 'tiles 0 0 inter-frame']
+            lines += [] if hidden_given_out else [shown + ' 0 0 0 2']
+            return '\n'.join(lines + ['unit 2', *elements(existing, True), shown + ' 1 0 0 2'])
+
+        existing_only = av1_headers.SHOWN_EXISTING
+        self.assertEqual(av1_headers.oracle_trace(trace)[2], [(True, True), (True, existing_only), (False, True)])
+        for hidden_given_out in (False, True):
+            status, result = self.compare('filtered-show-existing.ivf', trace, record(hidden_given_out), md5s)
+            self.assertEqual((status, result['pictures_equal']), (1, 1), hidden_given_out)
+        status, result = self.compare('show-existing.ivf', trace, record(False), md5s, required=False)
+        self.assertEqual((status, result['pictures_equal'], result['intra_frames_not_compared']),
+                         (0, 1, [[1, existing_only]]))
+        status, _ = self.compare('show-existing.ivf', trace, record(True), md5s, required=False)
+        self.assertEqual(status, 1)
 
 
 class Witnesses(unittest.TestCase):
