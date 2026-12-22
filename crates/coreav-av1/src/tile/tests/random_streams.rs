@@ -667,8 +667,9 @@ fn random_frames_read_back_to_the_samples_their_encoding_reconstructed() {
 #[test]
 fn intrabc_frames_at_tile_and_format_edges_read_back_and_damaged_ones_never_panic() {
     let mut rng = Rng(0x1bc0_0000_0000_0005);
+    let frames = intrabc_frames(5, 12);
     coverage::take();
-    for (i, frame) in intrabc_frames(5, 12).into_iter().enumerate() {
+    for (i, frame) in frames.into_iter().enumerate() {
         let parser = read(&frame.stream);
         let c = &frame.seq.color;
         let expected = Picture::new(
