@@ -111,6 +111,18 @@ impl MvStack {
     }
 }
 
+/// `Clip3( x, y, z )` (4.7), narrowed to a motion vector component.
+fn clip3(x: i64, y: i64, z: i64) -> i32 {
+    let v = if z < x {
+        x
+    } else if z > y {
+        y
+    } else {
+        z
+    };
+    v.clamp(i32::MIN.into(), i32::MAX.into()) as i32
+}
+
 /// `Round2Signed( x, n )` (4.7).
 fn round2signed(x: i64, n: u32) -> i64 {
     let round2 = |x: i64| (x + ((1 << n) >> 1)) >> n;
@@ -266,7 +278,7 @@ impl Search<'_> {
                 let g = |i: usize| i64::from(at(gm, i));
                 let xc = (g(2) - (1 << prec)) * x + g(3) * y + g(0);
                 let yc = g(4) * x + (g(5) - (1 << prec)) * y + g(1);
-                let narrow = |v: i64| v.clamp(i32::MIN.into(), i32::MAX.into()) as i32;
+                let narrow = |v: i64| clip3(i32::MIN.into(), i32::MAX.into(), v);
                 if self.hdr.allow_high_precision_mv {
                     [
                         narrow(round2signed(yc, prec - 3)),
@@ -597,7 +609,11 @@ impl Search<'_> {
         let mi_row = self.mi_row as i64;
         let mb_to_top_edge = -((mi_row * mi) * 8);
         let mb_to_bottom_edge = ((self.mi_rows as i64 - self.bh4() as i64 - mi_row) * mi) * 8;
-        i64::from(mvec).clamp(mb_to_top_edge - border, mb_to_bottom_edge + border) as i32
+        clip3(
+            mb_to_top_edge - border,
+            mb_to_bottom_edge + border,
+            i64::from(mvec),
+        )
     }
 
     /// `clamp_mv_col( mvec, border )` (5.11.54).
@@ -606,7 +622,67 @@ impl Search<'_> {
         let mi_col = self.mi_col as i64;
         let mb_to_left_edge = -((mi_col * mi) * 8);
         let mb_to_right_edge = ((self.mi_cols as i64 - self.bw4() as i64 - mi_col) * mi) * 8;
-        i64::from(mvec).clamp(mb_to_left_edge - border, mb_to_right_edge + border) as i32
+        clip3(
+            mb_to_left_edge - border,
+            mb_to_right_edge + border,
+            i64::from(mvec),
+        )
+    }
+
+    /// `is_mv_valid( 0 )` (6.10.25) for a block with `use_intrabc`, whose
+    /// chroma subsampling is `chroma_sub` when it has chroma, with 128x128
+    /// superblocks if `sb128`.
+    pub(crate) fn is_mv_valid(
+        &self,
+        mv: Mv,
+        chroma_sub: Option<(usize, usize)>,
+        sb128: bool,
+    ) -> bool {
+        if mv.iter().any(|v| v.unsigned_abs() >= 1 << 14) {
+            return false;
+        }
+        if mv[0] & 7 != 0 || mv[1] & 7 != 0 {
+            return false;
+        }
+        let mi = MI_SIZE as i64;
+        let bw = block_width(self.mi_size) as i64;
+        let bh = block_height(self.mi_size) as i64;
+        let delta_row = i64::from(mv[0] >> 3);
+        let delta_col = i64::from(mv[1] >> 3);
+        let mut src_top_edge = self.mi_row as i64 * mi + delta_row;
+        let mut src_left_edge = self.mi_col as i64 * mi + delta_col;
+        let src_bottom_edge = src_top_edge + bh;
+        let src_right_edge = src_left_edge + bw;
+        if let Some((sub_x, sub_y)) = chroma_sub {
+            if bw < 8 && sub_x == 1 {
+                src_left_edge -= 4;
+            }
+            if bh < 8 && sub_y == 1 {
+                src_top_edge -= 4;
+            }
+        }
+        if src_top_edge < self.mi_row_start as i64 * mi
+            || src_left_edge < self.mi_col_start as i64 * mi
+            || src_bottom_edge > self.mi_row_end as i64 * mi
+            || src_right_edge > self.mi_col_end as i64 * mi
+        {
+            return false;
+        }
+        let sb_h = if sb128 { 128 } else { 64 };
+        let active_sb_row = (self.mi_row as i64 * mi) / sb_h;
+        let active_sb64_col = (self.mi_col as i64 * mi) >> 6;
+        let src_sb_row = (src_bottom_edge - 1) / sb_h;
+        let src_sb64_col = (src_right_edge - 1) >> 6;
+        let total_sb64_per_row = ((self.mi_col_end as i64 - self.mi_col_start as i64 - 1) >> 4) + 1;
+        let active_sb64 = active_sb_row * total_sb64_per_row + active_sb64_col;
+        let src_sb64 = src_sb_row * total_sb64_per_row + src_sb64_col;
+        let delay = INTRABC_DELAY_SB64 as i64;
+        if src_sb64 >= active_sb64 - delay {
+            return false;
+        }
+        let gradient = 1 + delay + i64::from(sb128);
+        let wf_offset = gradient * (active_sb_row - src_sb_row);
+        !(src_sb_row > active_sb_row || src_sb64_col >= active_sb64_col - delay + wf_offset)
     }
 }
 
@@ -667,8 +743,10 @@ impl<S: Symbols> Tile<'_, S> {
                 [-(sb * 8), 0]
             };
         }
+        let chroma_sub = b.has_chroma.then_some((self.sub_x, self.sub_y));
+        let sb128 = self.seq.use_128x128_superblock;
         let mv = self.read_mv(pred_mv, MV_INTRABC_CONTEXT)?;
-        if !self.is_mv_valid(b, mv) {
+        if !self.search(b).is_mv_valid(mv, chroma_sub, sb128) {
             return Err(Error::Invalid(
                 "an intra block copy motion vector is not valid (6.10.25)",
             ));
@@ -749,57 +827,7 @@ impl<S: Symbols> Tile<'_, S> {
         let mag = mag as i32;
         Ok(if mv_sign { -mag } else { mag })
     }
-
-    /// `is_mv_valid( 0 )` (6.10.25) for a block with `use_intrabc`.
-    pub(crate) fn is_mv_valid(&self, b: &Block, mv: Mv) -> bool {
-        if mv.iter().any(|v| v.unsigned_abs() >= 1 << 14) {
-            return false;
-        }
-        if mv[0] & 7 != 0 || mv[1] & 7 != 0 {
-            return false;
-        }
-        let mi = MI_SIZE as i64;
-        let bw = block_width(b.mi_size) as i64;
-        let bh = block_height(b.mi_size) as i64;
-        let delta_row = i64::from(mv[0] >> 3);
-        let delta_col = i64::from(mv[1] >> 3);
-        let mut src_top_edge = b.mi_row as i64 * mi + delta_row;
-        let mut src_left_edge = b.mi_col as i64 * mi + delta_col;
-        let src_bottom_edge = src_top_edge + bh;
-        let src_right_edge = src_left_edge + bw;
-        if b.has_chroma {
-            if bw < 8 && self.sub_x == 1 {
-                src_left_edge -= 4;
-            }
-            if bh < 8 && self.sub_y == 1 {
-                src_top_edge -= 4;
-            }
-        }
-        if src_top_edge < self.mi_row_start as i64 * mi
-            || src_left_edge < self.mi_col_start as i64 * mi
-            || src_bottom_edge > self.mi_row_end as i64 * mi
-            || src_right_edge > self.mi_col_end as i64 * mi
-        {
-            return false;
-        }
-        let sb_h = if self.seq.use_128x128_superblock {
-            128
-        } else {
-            64
-        };
-        let active_sb_row = (b.mi_row as i64 * mi) / sb_h;
-        let active_sb64_col = (b.mi_col as i64 * mi) >> 6;
-        let src_sb_row = (src_bottom_edge - 1) / sb_h;
-        let src_sb64_col = (src_right_edge - 1) >> 6;
-        let total_sb64_per_row = ((self.mi_col_end as i64 - self.mi_col_start as i64 - 1) >> 4) + 1;
-        let active_sb64 = active_sb_row * total_sb64_per_row + active_sb64_col;
-        let src_sb64 = src_sb_row * total_sb64_per_row + src_sb64_col;
-        let delay = INTRABC_DELAY_SB64 as i64;
-        if src_sb64 >= active_sb64 - delay {
-            return false;
-        }
-        let gradient = 1 + delay + i64::from(self.seq.use_128x128_superblock);
-        let wf_offset = gradient * (active_sb_row - src_sb_row);
-        !(src_sb_row > active_sb_row || src_sb64_col >= active_sb64_col - delay + wf_offset)
-    }
 }
+
+#[cfg(test)]
+mod tests;

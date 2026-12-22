@@ -207,29 +207,7 @@ impl<S: Symbols> Tile<'_, S> {
         } else {
             Palette::default()
         };
-        let (above, left) = (above.colors(), left.colors());
-        let mut cache = Cache::default();
-        let (mut above_idx, mut left_idx) = (0, 0);
-        while let (Some(&above_c), Some(&left_c)) = (above.get(above_idx), left.get(left_idx)) {
-            if left_c < above_c {
-                cache.push(left_c);
-                left_idx += 1;
-            } else {
-                cache.push(above_c);
-                above_idx += 1;
-                if left_c == above_c {
-                    left_idx += 1;
-                }
-            }
-        }
-        for &val in above
-            .iter()
-            .skip(above_idx)
-            .chain(left.iter().skip(left_idx))
-        {
-            cache.push(val);
-        }
-        cache
+        palette_cache(above.colors(), left.colors())
     }
 
     /// `palette_tokens( )` (5.11.49): the block's `ColorMapY` and
@@ -287,6 +265,33 @@ impl<S: Symbols> Tile<'_, S> {
         }
         Ok(())
     }
+}
+
+/// The merge of `get_palette_cache( plane )` (5.11.46) of the above and
+/// left colors, each in ascending order.
+fn palette_cache(above: &[u16], left: &[u16]) -> Cache {
+    let mut cache = Cache::default();
+    let (mut above_idx, mut left_idx) = (0, 0);
+    while let (Some(&above_c), Some(&left_c)) = (above.get(above_idx), left.get(left_idx)) {
+        if left_c < above_c {
+            cache.push(left_c);
+            left_idx += 1;
+        } else {
+            cache.push(above_c);
+            above_idx += 1;
+            if left_c == above_c {
+                left_idx += 1;
+            }
+        }
+    }
+    for &val in above
+        .iter()
+        .skip(above_idx)
+        .chain(left.iter().skip(left_idx))
+    {
+        cache.push(val);
+    }
+    cache
 }
 
 /// `PaletteCache` and the number of colors in it.
@@ -463,3 +468,6 @@ fn get_palette_color_context(
         .sum();
     (hash, color_order)
 }
+
+#[cfg(test)]
+mod tests;
