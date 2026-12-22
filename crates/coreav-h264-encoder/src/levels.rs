@@ -53,7 +53,14 @@ impl Prediction {
         position: (usize, usize),
     ) -> Result<Self> {
         let mut prediction = Self::empty();
-        prediction.reset(candidate, base, cbases, available, reference, position)?;
+        prediction.reset(
+            candidate,
+            base,
+            cbases,
+            available,
+            [reference, None],
+            position,
+        )?;
         Ok(prediction)
     }
 
@@ -63,7 +70,7 @@ impl Prediction {
         base: &Tile,
         cbases: &[Tile; 2],
         available: IntraAvail,
-        reference: Option<&Reference>,
+        refs: inter::Refs<'_>,
         (mx, my): (usize, usize),
     ) -> Result<()> {
         self.luma.clone_from(base);
@@ -72,11 +79,10 @@ impl Prediction {
         self.available = available;
         if let Some(inter) = &candidate.inter {
             self.mode = LumaPrediction::Inter;
-            let reference = reference.ok_or(Error::Internal)?;
             for &part in inter.parts.iter().take(inter.len) {
-                inter::predict(reference, &mut self.luma, part, mx, my, 0)?;
+                inter::predict(refs, &mut self.luma, part, mx, my, 0)?;
                 for (c, tile) in self.chroma.iter_mut().enumerate() {
-                    inter::predict(reference, tile, part, mx, my, c + 1)?;
+                    inter::predict(refs, tile, part, mx, my, c + 1)?;
                 }
             }
         } else {
@@ -1006,6 +1012,7 @@ mod tests {
                     top: None,
                     left: None,
                     p_slice: true,
+                    b_slice: false,
                 },
                 contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
@@ -1041,6 +1048,7 @@ mod tests {
                             top: Some(&neighbour),
                             left: Some(&neighbour),
                             p_slice: true,
+                            b_slice: false,
                         };
                         let mut written = Bits::new(usize::MAX);
                         let written_state = macroblock(
@@ -1108,6 +1116,7 @@ mod tests {
                     top: None,
                     left: None,
                     p_slice: false,
+                    b_slice: false,
                 },
                 contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                 qp,

@@ -286,12 +286,14 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
                     .ok_or_else(overflow)?;
             }
             if let Some(cadence) = video_cadence {
-                if t.packets.windows(2).any(|w| match w {
-                    [a, b] => a.packet.pts_ns >= b.packet.pts_ns,
+                let mut presented: Vec<_> = t.packets.iter().map(|p| p.packet.pts_ns).collect();
+                presented.sort_unstable();
+                if presented.windows(2).any(|w| match w {
+                    [a, b] => a >= b,
                     _ => true,
                 }) {
                     return Err(unsupported(
-                        "video cadence needs increasing millisecond timestamps",
+                        "video cadence needs distinct millisecond timestamps",
                     ));
                 }
                 t.header.default_duration_ns = Some(cadence.default_duration_ns);

@@ -17,6 +17,9 @@ class CrfTests(unittest.TestCase):
             self.assertEqual(CRF.expected_qps(raw, width, height, 5, 23, 3), [22, 23, 24, 24, 25])
             self.assertEqual(CRF.expected_qps(raw, width, height, 5, 10, 3), [10, 10, 11, 11, 12])
             self.assertEqual(CRF.expected_qps(raw, width, height, 5, 51, 3), [50, 51, 51, 51, 51])
+            self.assertEqual(CRF.expected_qps(raw, width, height, 5, 23, 3, 2), [24, 25, 26, 26, 27])
+            self.assertEqual(CRF.expected_qps(raw, width, height, 5, 10, 3, 2), [11, 12, 13, 13, 14])
+            self.assertEqual(CRF.expected_qps(raw, width, height, 5, 51, 20, 2), [51] * 5)
             with self.assertRaises(ValueError):
                 CRF.expected_qps(raw[:-1], width, height, 5, 23, 3)
 
@@ -26,6 +29,8 @@ class CrfTests(unittest.TestCase):
             inspect(b'', 16, 16, 23, 2, picture_qps=[23])
         with self.assertRaisesRegex(ValueError, 'picture QP outside'):
             inspect(b'', 16, 16, 23, 2, picture_qps=[23, 52])
+        with self.assertRaisesRegex(ValueError, 'picture QP outside'):
+            inspect(b'', 16, 16, 23, 2, picture_qps=[23, 23], b_picture_qps=[9, 25])
 
     def test_workflow_runs_real_crf_conformance_and_retains_its_report(self):
         workflow = (ROOT / '.github/workflows/h264-encoder.yml').read_text()

@@ -90,7 +90,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/bin"
           for arm in candidate baseline; do
             [ -d "$arm" ] || continue
-            cp bench/h264-x264-reference/encode.rs "$arm/crates/coreav-h264-encoder/examples/x264_reference.rs"
+            cp "$arm/bench/h264-x264-reference/encode.rs" "$arm/crates/coreav-h264-encoder/examples/x264_reference.rs"
             (cd "$arm" && CARGO_PROFILE_DIST_DEBUG=1 cargo build --locked --profile dist -p coreav-h264-encoder --features full --example x264_reference)
             cp "$arm/target/dist/examples/x264_reference" "$RUNNER_TEMP/bin/native-$arm"
           done

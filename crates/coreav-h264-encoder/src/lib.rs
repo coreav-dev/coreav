@@ -20,6 +20,8 @@ mod deblock;
 #[cfg(feature = "full")]
 mod kernels;
 #[cfg(feature = "full")]
+mod lookahead;
+#[cfg(feature = "full")]
 mod motion;
 #[cfg(feature = "full")]
 mod rate;

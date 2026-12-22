@@ -57,22 +57,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         count => Encoder::with_threads(settings, limits, count)?,
     };
     let mut bytes = Vec::new();
-    let mut recon = Vec::new();
+    let mut recon = vec![0; size * n];
+    let mut write = |units: Vec<coreav_h264_encoder::AccessUnit>| -> Result<(), Box<dyn std::error::Error>> {
+        for unit in units {
+            for nal in unit.nals {
+                bytes.extend_from_slice(&[0, 0, 0, 1]);
+                bytes.extend_from_slice(&nal);
+            }
+            let at = usize::try_from(unit.presentation)? * size;
+            recon
+                .get_mut(at..at + size)
+                .ok_or("presentation index out of range")?
+                .copy_from_slice(&unit.reconstruction);
+        }
+        Ok(())
+    };
     let start = Instant::now();
     for frame in raw.chunks_exact(size).take(n) {
         let (y, chroma) = frame.split_at(w * h);
         let (cb, cr) = chroma.split_at(w * h / 4);
-        let unit = encoder.encode(Picture {
+        write(encoder.encode(Picture {
             y: Plane::new(y, w, w, h)?,
             cb: Plane::new(cb, w / 2, w / 2, h / 2)?,
             cr: Plane::new(cr, w / 2, w / 2, h / 2)?,
-        })?;
-        for nal in unit.nals {
-            bytes.extend_from_slice(&[0, 0, 0, 1]);
-            bytes.extend_from_slice(&nal);
-        }
-        recon.extend_from_slice(&unit.reconstruction);
+        })?)?;
     }
+    write(encoder.finish()?)?;
     let seconds = start.elapsed().as_secs_f64();
     fs::write(stream, &bytes)?;
     fs::write(reconstruction, &recon)?;

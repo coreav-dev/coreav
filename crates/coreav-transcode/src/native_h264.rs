@@ -43,11 +43,19 @@ pub(crate) fn aspect(value: Option<(u64, u64)>) -> Result<SampleAspectRatio, Err
     .map_err(ineligible)
 }
 
+/// The widest gap, in ticks of the sending clock, between a picture coded as
+/// a B picture and the next picture. The sample after a B picture in decoding
+/// order needs a composition offset of up to twice the widest such gap. MP4's
+/// `ctts` holds it in 32 bits, and FFmpeg reads offsets above `i32::MAX` as
+/// negative.
+const B_GAP: i128 = (i32::MAX / 2) as i128;
+
 pub(crate) struct Encoder<S> {
     encoder: coreav_h264_encoder::Encoder,
     sink: S,
     frames: u64,
     size: (u32, u32),
+    last_time: Option<i64>,
 }
 
 impl<S: Sink> Encoder<S> {
@@ -104,10 +112,14 @@ impl<S: Sink> Encoder<S> {
             sink,
             frames: 0,
             size: (settings.width, settings.height),
+            last_time: None,
         })
     }
 
-    pub(crate) fn send_frame(&mut self, pixels: Pixels) -> Result<(), Error> {
+    /// Encodes the picture presented at `time`. A picture waiting as a B
+    /// picture is coded as a reference picture first when `time` is more
+    /// than [`B_GAP`] after it.
+    pub(crate) fn send_frame(&mut self, pixels: Pixels, time: i64) -> Result<(), Error> {
         let picture = pixels
             .into_cpu()
             .map_err(|_| Error::NativeIneligible("native H.264 needs CPU planes"))?;
@@ -126,7 +138,14 @@ impl<S: Sink> Encoder<S> {
             Plane::new(plane.data(), plane.stride(), width, height).map_err(ineligible)
         };
         let (width, height) = (picture.width() as usize, picture.height() as usize);
-        let access = self
+        if self
+            .last_time
+            .is_some_and(|last| i128::from(time) - i128::from(last) > B_GAP)
+        {
+            let units = self.encoder.finish().map_err(ineligible)?;
+            self.write(units)?;
+        }
+        let units = self
             .encoder
             .encode(coreav_h264_encoder::Picture {
                 y: view(0, width, height)?,
@@ -134,18 +153,18 @@ impl<S: Sink> Encoder<S> {
                 cr: view(2, width / 2, height / 2)?,
             })
             .map_err(ineligible)?;
-        let idr = access
-            .nals
-            .iter()
-            .any(|nal| nal.first().is_some_and(|b| b & 31 == 5));
-        for nal in &access.nals {
-            if !idr && nal.first().is_some_and(|b| matches!(b & 31, 7 | 8)) {
-                continue;
-            }
-            self.sink.write(&[0, 0, 0, 1]).map_err(Error::Encode)?;
-            self.sink.write(nal).map_err(Error::Encode)?;
-        }
         self.frames += 1;
+        self.last_time = Some(time);
+        self.write(units)
+    }
+
+    fn write(&mut self, units: Vec<coreav_h264_encoder::AccessUnit>) -> Result<(), Error> {
+        for access in units {
+            for nal in &access.nals {
+                self.sink.write(&[0, 0, 0, 1]).map_err(Error::Encode)?;
+                self.sink.write(nal).map_err(Error::Encode)?;
+            }
+        }
         Ok(())
     }
 
@@ -153,8 +172,11 @@ impl<S: Sink> Encoder<S> {
         self.frames
     }
 
-    pub(crate) fn finish(self) -> S {
-        self.sink
+    /// Writes the pictures the encoder still holds and returns the sink.
+    pub(crate) fn finish(mut self) -> Result<S, Error> {
+        let units = self.encoder.finish().map_err(ineligible)?;
+        self.write(units)?;
+        Ok(self.sink)
     }
 }
 
@@ -216,11 +238,11 @@ mod tests {
                     Bytes::default(),
                 )
                 .unwrap();
-                for _ in 0..3 {
-                    encoder.send_frame(Pixels::Cpu(picture())).unwrap();
+                for time in 0..3 {
+                    encoder.send_frame(Pixels::Cpu(picture()), time).unwrap();
                 }
                 assert_eq!(encoder.frames_sent(), 3);
-                let bytes = encoder.finish().0;
+                let bytes = encoder.finish().unwrap().0;
                 assert!(!bytes.is_empty());
                 if let Some(expected) = &expected {
                     assert_eq!(&bytes, expected);
@@ -232,17 +254,44 @@ mod tests {
     }
 
     #[test]
+    fn a_gap_too_wide_for_mp4_composition_offsets_ends_a_b_picture_wait() {
+        let b_pictures = |gap: i64| {
+            let mut encoder = Encoder::new(
+                &settings(1),
+                NativeH264 {
+                    rate: RateMode::FixedQp(28),
+                },
+                1_000_000,
+                Bytes::default(),
+            )
+            .unwrap();
+            for time in [0, 10, 10 + gap, 20 + gap, 30 + gap] {
+                encoder.send_frame(Pixels::Cpu(picture()), time).unwrap();
+            }
+            let bytes = encoder.finish().unwrap().0;
+            bytes
+                .windows(5)
+                .filter(|unit| unit == &[0, 0, 0, 1, 0x01])
+                .count()
+        };
+        let widest = i64::from(i32::MAX / 2);
+        assert_eq!(b_pictures(10), 2);
+        assert_eq!(b_pictures(widest), 2);
+        assert_eq!(b_pictures(widest + 1), 1);
+    }
+
+    #[test]
     fn library_limits_are_retryable_without_counting_a_failed_picture() {
         let request = NativeH264 {
             rate: RateMode::Crf(23),
         };
         let mut encoder = Encoder::new(&settings(1), request, 1, Bytes::default()).unwrap();
         assert!(matches!(
-            encoder.send_frame(Pixels::Cpu(picture())),
+            encoder.send_frame(Pixels::Cpu(picture()), 0),
             Err(Error::NativeIneligible(_))
         ));
         assert_eq!(encoder.frames_sent(), 0);
-        assert!(encoder.finish().0.is_empty());
+        assert!(encoder.finish().unwrap().0.is_empty());
         for (width, height) in [(14, 16), (16, 14), (1922, 16), (16, 1082), (17, 16)] {
             let settings = EncoderSettings {
                 width,
@@ -301,8 +350,8 @@ mod tests {
                 Bytes::default(),
             )
             .unwrap();
-            encoder.send_frame(Pixels::Cpu(picture())).unwrap();
-            let bytes = encoder.finish().0;
+            encoder.send_frame(Pixels::Cpu(picture()), 0).unwrap();
+            let bytes = encoder.finish().unwrap().0;
             if let Some(previous) = &previous {
                 assert_eq!(&bytes, previous);
             }
@@ -331,10 +380,10 @@ mod tests {
                 Bytes::default(),
             )
             .unwrap();
-            for _ in 0..3 {
-                encoder.send_frame(Pixels::Cpu(picture())).unwrap();
+            for time in 0..3 {
+                encoder.send_frame(Pixels::Cpu(picture()), time).unwrap();
             }
-            let bytes = encoder.finish().0;
+            let bytes = encoder.finish().unwrap().0;
             if let Some(previous) = &previous {
                 assert_eq!(&bytes, previous);
             }

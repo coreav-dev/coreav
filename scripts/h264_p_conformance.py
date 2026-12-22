@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Independent bounded P-picture syntax and synthetic three-decoder conformance."""
+"""Independent bounded P- and B-picture syntax and synthetic three-decoder conformance."""
 import argparse
 from collections import Counter
 import hashlib
@@ -16,6 +16,12 @@ import h264_g1_conformance as g1
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 QPS = (10, 16, 28, 40, 51)
+# The pictures the encoder codes as B pictures between two reference
+# pictures, and how much coarser their QP is.
+B_PICTURES = 1
+B_QP_OFFSET = 4
+# Modes the generated sequences must select on their own.
+WITNESSES = ('P_Skip', 'P_L0_16x16', 'B_Skip', 'B_Direct_16x16', 'B_Bi_16x16')
 MODES = ('I_4x4', 'I_16x16', 'P_Skip', 'P_L0_16x16', 'P_L0_16x8',
          'P_L0_8x16', 'P_8x8', 'sub_8x8', 'sub_8x4', 'sub_4x8', 'sub_4x4')
 SUBCOUNTS = (1, 2, 2, 4)
@@ -122,10 +128,39 @@ def residual_block(r, maximum, nc, tables):
     return total
 
 
-def parameter_sets(sps, pps, width, height):
+def coding_order(kinds, frames, interval, b_pictures):
+    """The output index of each picture of `kinds`, its 'I', 'P' or 'B' in
+    decoding order, as (output index, kind). Each IDR or P picture comes right
+    before the at most `b_pictures` B pictures that precede it in output
+    order; pictures at multiples of `interval` are IDR pictures, so no B
+    picture waits across one, and the last picture is a reference picture."""
+    order, anchor, at = [], -1, 0
+    while at < len(kinds):
+        count = 0
+        while at + 1 + count < len(kinds) and kinds[at + 1 + count] == 'B':
+            count += 1
+        frame = anchor + count + 1
+        if count > b_pictures or any(index % interval == 0 for index in range(anchor + 1, frame)):
+            raise ValueError(f'GOP order: {count} B pictures before picture {frame}')
+        g1.require(kinds[at], 'I' if frame % interval == 0 else 'P', f'GOP order of picture {frame}')
+        order.append((frame, kinds[at]))
+        order.extend((index, 'B') for index in range(anchor + 1, frame))
+        anchor, at = frame, at + 1 + count
+    g1.require(anchor + 1, frames, 'GOP order picture count')
+    return order
+
+
+def reorders(interval, b_pictures):
+    return int(interval >= 3 and b_pictures > 0)
+
+
+def parameter_sets(sps, pps, width, height, reorder=0):
     r = rbsp(sps)
     g1.require((r.u(8), r.u(8), r.u(8)), (77, 0x40, 51), 'profile constraints level')
-    g1.require([r.ue() for _ in range(4)], [0, 0, 2, 1], 'SPS fixed fields')
+    if reorder:
+        g1.require([r.ue() for _ in range(5)], [0, 0, 0, 0, 2], 'SPS fixed fields with output order')
+    else:
+        g1.require([r.ue() for _ in range(4)], [0, 0, 2, 1], 'SPS fixed fields')
     g1.require(r.u(1), 0, 'frame number gaps')
     cw, ch = (r.ue() + 1) * 16, (r.ue() + 1) * 16
     g1.require((cw, ch), ((width + 15) // 16 * 16, (height + 15) // 16 * 16), 'coded geometry')
@@ -137,7 +172,11 @@ def parameter_sets(sps, pps, width, height):
     g1.require([r.u(8) for _ in range(3)], [1, 1, 1], 'BT.709 colour')
     g1.require((r.u(1), r.ue(), r.ue()), (1, 0, 0), 'left chroma location')
     g1.require((r.u(1), r.u(32), r.u(32), r.u(1)), (1, 1, 60, 1), 'nominal timing')
-    g1.require([r.u(1) for _ in range(4)], [0] * 4, 'HRD and restrictions')
+    g1.require([r.u(1) for _ in range(3)], [0] * 3, 'HRD')
+    g1.require(r.u(1), int(bool(reorder)), 'bitstream restriction')
+    if reorder:
+        g1.require((r.u(1), *(r.ue() for _ in range(6))), (1, 0, 0, 13, 11, reorder, 2),
+                   'reorder and buffering restriction')
     r.finish()
     g1.require(sorted(pps), [0, 1], 'CABAC and CAVLC picture parameter sets')
     for pps_id, nal in pps.items():
@@ -149,26 +188,27 @@ def parameter_sets(sps, pps, width, height):
         r.finish()
 
 
-def access_units(nals, frames, interval):
-    """Each access unit as (SPS, {pic_parameter_set_id: PPS}, slice): an IDR
-    access unit carries both picture parameter sets, another the one its
-    slice uses."""
+def access_units(nals):
+    """Each access unit as ('I', 'P' or 'B', {pic_parameter_set_id: PPS},
+    SPS or None, slice): an IDR access unit carries the sequence and both
+    picture parameter sets before its slice, another only its slice."""
     units, at = [], 0
-    for frame in range(frames):
-        idr = frame % interval == 0
-        count = 4 if idr else 3
+    while at < len(nals):
+        kind = {0x67: 'I', 0x61: 'P', 0x01: 'B'}.get(nals[at][0])
+        if kind is None:
+            raise ValueError(f'NAL headers: unexpected {nals[at][0]:#x} starting an access unit')
+        count = 4 if kind == 'I' else 1
         group = nals[at:at + count]
         at += count
-        g1.require([n[0] for n in group], [0x67] + [0x68] * (count - 2) + [0x65 if idr else 0x61],
-                   'NAL headers and GOP order')
+        if kind == 'I':
+            g1.require([n[0] for n in group], [0x67, 0x68, 0x68, 0x65], 'NAL headers')
         sets = {}
         for nal in group[1:-1]:
             pps_id = rbsp(nal).ue()
             if pps_id in sets:
                 raise ValueError('repeated picture parameter set in an access unit')
             sets[pps_id] = nal
-        units.append((group[0], sets, group[-1]))
-    g1.require(at, len(nals), 'NAL count')
+        units.append((kind, group[0] if kind == 'I' else None, sets, group[-1]))
     return units
 
 
@@ -206,24 +246,43 @@ class Picture:
             self.modes[('sub_8x8', 'sub_8x4', 'sub_4x8', 'sub_4x4')[s]] += 1
         self.partitions.append({'mode': mode, 'subtypes': list(subtypes)})
 
-    def skip(self, address):
+    def skip(self, address, b=False):
         for component, blocks in enumerate((4, 2, 2)):
             stride = self.mbw * blocks
             x, y = address % self.mbw * blocks, address // self.mbw * blocks
             for dy in range(blocks):
                 for dx in range(blocks):
                     self.grids[component][(y + dy) * stride + x + dx] = 0
-        self.admit(1, 'P_Skip', 0)
+        if b:
+            self.admit(cabac.DIRECT_VECTORS, 'B_Skip', 0)
+        else:
+            self.admit(1, 'P_Skip', 0)
 
-    def macroblock(self, r, address, inter):
+    def macroblock(self, r, address, inter, b=False):
         start = r.at
-        mbtype = bounded(r.ue(), 0, 29 if inter else 24, 'mb_type (I_PCM unsupported)')
-        intra = not inter or mbtype >= 5
-        t = mbtype - 5 if inter and intra else mbtype
+        if b:
+            mbtype = bounded(r.ue(), 0, 47, 'mb_type (I_PCM unsupported)')
+            if 4 <= mbtype < 23:
+                raise ValueError('B mb_type outside the encoder syntax')
+            intra = mbtype >= 23
+            t = mbtype - 23 if intra else mbtype
+        else:
+            mbtype = bounded(r.ue(), 0, 29 if inter else 24, 'mb_type (I_PCM unsupported)')
+            intra = not inter or mbtype >= 5
+            t = mbtype - 5 if inter and intra else mbtype
         i16 = intra and t != 0
         count = 0
         subtypes = ()
-        if intra:
+        if b and not intra:
+            if t == 0:
+                mode, count = 'B_Direct_16x16', cabac.DIRECT_VECTORS
+            else:
+                mode, lists = cabac.B_TYPES[t - 1]
+                for chosen in lists:
+                    for _ in range(2):
+                        bounded(r.se(), -32768, 32767, f'mvd_l{chosen} syntax in quarter samples')
+                count = len(lists)
+        elif intra:
             mode = 'I_16x16' if i16 else 'I_4x4'
             if not i16:
                 for _ in range(16):
@@ -262,7 +321,12 @@ class Picture:
         self.admit(count, mode, r.at - start, subtypes)
 
 
-def inspect(data, width, height, qp, frames, deblocking=False, interval=20, *, picture_qps=None):
+def inspect(data, width, height, qp, frames, deblocking=False, interval=20, *, picture_qps=None, b_picture_qps=None,
+            b_pictures=0):
+    """The syntax of each picture in decoding order. `picture_qps` holds the
+    QP of each picture in output order as an I or P picture, and
+    `b_picture_qps` as a B picture; without them, I and P pictures have `qp`
+    and B pictures B_QP_OFFSET more."""
     if width % 2 or height % 2:
         raise ValueError('4:2:0 geometry must be even')
     bounded(width, 16, 1920, 'width')
@@ -270,10 +334,11 @@ def inspect(data, width, height, qp, frames, deblocking=False, interval=20, *, p
     bounded(qp, 10, 51, 'QP')
     bounded(frames, 1, 120, 'frames')
     bounded(interval, 1, 120, 'IDR interval')
-    if picture_qps is not None:
-        g1.require(len(picture_qps), frames, 'picture QP count')
-        for value in picture_qps:
-            bounded(value, 10, 51, 'picture QP')
+    for qps in (picture_qps, b_picture_qps):
+        if qps is not None:
+            g1.require(len(qps), frames, 'picture QP count')
+            for value in qps:
+                bounded(value, 10, 51, 'picture QP')
     if len(data) > frames * 1000012:
         raise ValueError('sequence exceeds NAL byte envelope')
     nals = g1.units(data)
@@ -282,33 +347,56 @@ def inspect(data, width, height, qp, frames, deblocking=False, interval=20, *, p
     tables = cabac.spec_tables()
     vlc = cabac.vlc_tables(tables)
     pictures, previous, parameters = [], 0, None
-    for frame, (sps, sets, slice_nal) in enumerate(access_units(nals, frames, interval)):
-        idr = frame % interval == 0
+    units = access_units(nals)
+    order = coding_order([unit[0] for unit in units], frames, interval, b_pictures)
+    reorder = reorders(interval, b_pictures)
+    frame_num = 0
+    for position, ((frame, kind), (_, sps, sets, slice_nal)) in enumerate(zip(order, units)):
+        idr = kind == 'I'
+        b = kind == 'B'
+        if idr:
+            frame_num = 0
         slice_nal, words = cabac.strip_zero_words(slice_nal)
-        bounded(len(sps) + sum(map(len, sets.values())) + len(slice_nal) + 3 * words, 1, 1000000,
+        bounded(len(sps or b'') + sum(map(len, sets.values())) + len(slice_nal) + 3 * words, 1, 1000000,
                 'access unit NAL bytes')
-        if frame == 0:
-            parameter_sets(sps, sets, width, height)
+        if position == 0:
+            parameter_sets(sps, sets, width, height, reorder)
             parameters = (sps, dict(sets))
-        g1.require(sps, parameters[0], 'identical sequence parameter bytes')
-        for pps_id, nal in sets.items():
-            g1.require(nal, parameters[1][pps_id], 'identical picture parameter bytes')
+        if idr:
+            g1.require(sps, parameters[0], 'identical sequence parameter bytes')
+            g1.require(sets, parameters[1], 'identical picture parameter bytes')
         r = rbsp(slice_nal)
-        g1.require([r.ue(), r.ue()], [0, 7 if idr else 5], 'slice identity')
+        g1.require([r.ue(), r.ue()], [0, {'I': 7, 'P': 5, 'B': 6}[kind]], 'slice identity')
         pps_id = r.ue()
-        if pps_id not in sets:
-            raise ValueError('slice refers to a picture parameter set its access unit lacks')
+        if pps_id not in parameters[1]:
+            raise ValueError('slice refers to an unknown picture parameter set')
         entropy = 'CABAC' if pps_id == 0 else 'CAVLC'
         if words and entropy == 'CAVLC':
             raise ValueError('cabac_zero_word in a CAVLC slice')
-        g1.require(r.u(4), (frame % interval) % 16, 'frame_num')
+        g1.require(r.u(4), frame_num, 'frame_num')
         if idr:
-            g1.require((r.ue(), r.u(1), r.u(1)), ((frame // interval) % 2, 0, 0), 'IDR identity and marking')
+            g1.require(r.ue(), (frame // interval) % 2, 'IDR identity')
+        if reorder:
+            g1.require(r.u(4), 2 * (frame % interval) % 16, 'pic_order_cnt_lsb')
+        if idr:
+            g1.require((r.u(1), r.u(1)), (0, 0), 'IDR marking')
+        elif b:
+            g1.require([r.u(1) for _ in range(4)], [1, 0, 0, 0],
+                       'spatial direct, one reference in each list, no list modification')
         else:
             g1.require((r.u(1), r.u(1), r.u(1)), (0, 0, 0), 'one reference, no list modification, sliding marking')
-            if entropy == 'CABAC':
-                g1.require(r.ue(), 0, 'cabac_init_idc')
-        selected_qp = qp if picture_qps is None else picture_qps[frame]
+        if not idr and entropy == 'CABAC':
+            g1.require(r.ue(), 0, 'cabac_init_idc')
+        if not b:
+            frame_num = (frame_num + 1) % 16
+        if picture_qps is None:
+            selected_qp = min(51, qp + B_QP_OFFSET) if b else qp
+        elif b:
+            if b_picture_qps is None:
+                raise ValueError('B picture without a B picture QP')
+            selected_qp = b_picture_qps[frame]
+        else:
+            selected_qp = picture_qps[frame]
         g1.require(r.se(), selected_qp - 26, 'fixed slice QP' if picture_qps is None else 'CRF slice QP')
         g1.require(r.ue(), 0 if deblocking else 1, 'deblocking control')
         if deblocking:
@@ -319,7 +407,7 @@ def inspect(data, width, height, qp, frames, deblocking=False, interval=20, *, p
             while r.at % 8:
                 g1.require(r.u(1), 1, 'cabac_alignment_one_bit')
             data = bytes(r.data[r.at // 8:])
-            reader = cabac.Slice(data, tables, selected_qp, not idr, picture.mbw, picture.mbh)
+            reader = cabac.Slice(data, tables, selected_qp, not idr, picture.mbw, picture.mbh, b)
             reader.macroblocks(lambda count, mode, bits, subtypes: picture.admit(count, mode, bits, subtypes))
             if not cabac.bin_bound(reader.engine.bins, len(slice_nal) + 3 * words, total):
                 raise ValueError('slice exceeds the bin bound of clause 7.4.2.10')
@@ -331,15 +419,16 @@ def inspect(data, width, height, qp, frames, deblocking=False, interval=20, *, p
                 if not idr:
                     run = bounded(r.ue(), 0, total - address, 'mb_skip_run')
                     for _ in range(run):
-                        picture.skip(address)
+                        picture.skip(address, b)
                         address += 1
                     if address == total:
                         break
-                picture.macroblock(r, address, not idr)
+                picture.macroblock(r, address, not idr, b)
                 address += 1
             r.finish()
         previous = picture.previous
-        pictures.append({'frame': frame, 'idr': idr, 'frame_num': (frame % interval) % 16, 'entropy': entropy,
+        pictures.append({'frame': frame, 'type': kind, 'idr': idr, 'frame_num': (frame_num - (not b)) % 16,
+                         'entropy': entropy,
                          'mvcnt': picture.counts, 'macroblock_bits': picture.bits,
                          'partitions': picture.partitions,
                          'modes': dict(picture.modes)})
@@ -415,7 +504,7 @@ def synthetic(width, height, frames, kind, phase=(0, 0)):
 
 
 def cells():
-    base = (('integer', 16, 16, 3, 20, 10), ('cropped', 18, 22, 3, 20, 16),
+    base = (('integer', 32, 16, 3, 20, 10), ('cropped', 18, 22, 3, 20, 16),
             ('chroma', 16, 16, 3, 20, 28), ('opposing', 32, 16, 3, 20, 40),
             ('abrupt', 16, 16, 3, 20, 51), ('still', 16, 16, 19, 20, 28),
             ('reset', 16, 16, 7, 3, 28))
@@ -500,7 +589,7 @@ def compare(driver, tools, jm, raw, output, width, height, qp, frames, deblockin
     run([driver, width, height, qp, frames, raw, stream, recon, own,
          str(deblocking).lower(), interval], output)
     bounded(stream.stat().st_size, 1, frames * 1000012, 'sequence byte envelope')
-    syntax = inspect(stream.read_bytes(), width, height, qp, frames, deblocking, interval)
+    syntax = inspect(stream.read_bytes(), width, height, qp, frames, deblocking, interval, b_pictures=B_PICTURES)
     (output / 'syntax.json').write_text(json.dumps(syntax, indent=2) + '\n')
     size = width * height * 3 // 2 * frames
     g1.same_planes(recon, own, size)
@@ -544,7 +633,7 @@ def compare_forced(decoder, tools, jm, directory, entry, output):
     output.mkdir(parents=True, exist_ok=False)
     fixture_unchanged(directory, entry)
     stream, recon = (directory / entry[suffix]['name'] for suffix in ('h264', 'yuv'))
-    syntax = inspect(stream.read_bytes(), 16, 16, entry['qp'], 2, bool(entry['deblocking']), 32)
+    syntax = inspect(stream.read_bytes(), 16, 16, entry['qp'], 2, bool(entry['deblocking']), 32, b_pictures=B_PICTURES)
     (output / 'syntax.json').write_text(json.dumps(syntax, indent=2) + '\n')
     forced_layout(syntax, entry['layout'])
     own = output / 'coreav.yuv'
@@ -621,7 +710,7 @@ def main(argv=None):
             selected.update(result['modes'])
             report['unselected_modes'] = [mode for mode in MODES if not selected[mode]]
         g1.require(len(report['cells']), len(roster), 'complete P matrix')
-        for mode in ('P_Skip', 'P_L0_16x16'):
+        for mode in WITNESSES:
             if not selected[mode]:
                 raise ValueError(f'missing automatically selected witness {mode}')
         report['selected_modes'] = dict(selected)

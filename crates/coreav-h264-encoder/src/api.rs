@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use crate::{bits::Bits, codec, syntax};
+use crate::{bits::Bits, codec, lookahead::Lowres, syntax};
 
 /// A bounded encoding failure. No access unit is returned on failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,11 +156,13 @@ pub struct Settings {
 /// Picture quantization policy. Neither mode promises a bitrate or size cap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RateMode {
-    /// Use this luma QP for every picture, from 10 through 51.
+    /// Use this luma QP, from 10 through 51, for I and P pictures, and four
+    /// more, at most 51, for B pictures.
     FixedQp(u8),
     /// Use this quality value, from 10 through 51, as the neutral P-picture QP.
     /// Lower values request finer quantization; 10 is not lossless.
     /// Source activity and I-picture preference adjust QP from -1 through +2.
+    /// B pictures add four, at most 51.
     Crf(u8),
 }
 
@@ -282,15 +284,39 @@ pub struct Picture<'a> {
 /// One complete access unit and the encoder's visible reconstruction.
 #[derive(Debug)]
 pub struct AccessUnit {
-    /// Complete NAL units, without Annex B delimiters: the sequence
-    /// parameter set, the picture parameter sets, then the slice. The slice
-    /// is CABAC coded with picture parameter set 0, or CAVLC coded with set 1
-    /// when CABAC would exceed the 3,200-bit macroblock limit of clause
-    /// A.3.1. An IDR access unit carries both sets; another carries the one
-    /// its slice uses.
+    /// Complete NAL units, without Annex B delimiters. An IDR access unit
+    /// carries the sequence parameter set, both picture parameter sets, then
+    /// the slice; another carries only its slice. The slice is CABAC coded
+    /// with picture parameter set 0, or CAVLC coded with set 1 when CABAC
+    /// would exceed the 3,200-bit macroblock limit of clause A.3.1.
     pub nals: Vec<Vec<u8>>,
     /// Tightly packed visible Y, then Cb, then Cr samples.
     pub reconstruction: Vec<u8>,
+    /// The picture's position in output order: the number of pictures
+    /// passed to [`Encoder::encode`] before it.
+    pub presentation: u64,
+}
+
+/// The most B pictures coded between two reference pictures.
+pub(crate) const B_PICTURES: usize = 1;
+
+/// How much more predicting a picture from the last reference picture may
+/// cost than predicting it from the picture before it, as a fraction, before
+/// the run of B pictures ends; and the cost per macroblock below which a
+/// difference does not count.
+const RUN_END: (u64, u64) = (5, 4);
+const RUN_END_FLOOR: u64 = 4;
+
+/// A picture held until the reference picture that follows it in output
+/// order is coded: its visible planes, tightly packed, its
+/// quarter-resolution luma, and that luma's vectors and their total cost
+/// from the last reference picture's.
+#[derive(Default)]
+struct Held {
+    samples: Vec<u8>,
+    lowres: Lowres,
+    forward: Vec<(i32, i32)>,
+    cost: u64,
 }
 
 /// Sequence accounting. A failed call changes no sequence state.
@@ -310,6 +336,12 @@ pub struct Encoder {
     pub(crate) threads: usize,
     next_idr_id: u32,
     next_frame_num: u8,
+    held: Vec<Held>,
+    spare_held: Vec<Held>,
+    /// The quarter-resolution luma of the last reference picture.
+    anchor: Lowres,
+    /// The vectors of the newest picture from the picture before it.
+    near: Vec<(i32, i32)>,
 }
 
 impl Encoder {
@@ -375,11 +407,20 @@ impl Encoder {
             threads,
             next_idr_id: 0,
             next_frame_num: 0,
+            held: Vec::new(),
+            spare_held: Vec::new(),
+            anchor: Lowres::default(),
+            near: Vec::new(),
         })
     }
 
-    /// Encode one picture, committing reference and sequence state only on success.
-    pub fn encode(&mut self, picture: Picture<'_>) -> Result<AccessUnit> {
+    /// Takes one picture and returns the access units it completes, in
+    /// decoding order: none while the picture waits as a B picture for the
+    /// reference picture after it, otherwise that reference picture and the
+    /// B pictures before it in output order. [`Encoder::finish`] codes the
+    /// pictures still waiting. A failed call changes no sequence state and
+    /// keeps no part of the picture.
+    pub fn encode(&mut self, picture: Picture<'_>) -> Result<Vec<AccessUnit>> {
         for (p, scale) in [(picture.y, 1), (picture.cb, 2), (picture.cr, 2)] {
             if p.width != self.settings.width / scale || p.height != self.settings.height / scale {
                 return Err(Error::Settings);
@@ -388,21 +429,221 @@ impl Encoder {
         if self.frames >= self.limits.frames {
             return Err(Error::Limit);
         }
-        let mut sps = Bits::new(self.limits.access_unit_bytes);
-        syntax::sps(&mut sps, self)?;
-        let interval = match self.settings.gop {
+        let mut current = self.spare_held.pop().unwrap_or_default();
+        let units = self.place(picture, &mut current);
+        if units.is_ok() {
+            self.frames += 1;
+        }
+        if current.samples.capacity() > 0 || current.lowres.allocated() {
+            self.recycle(current);
+        }
+        units
+    }
+
+    /// Codes or holds `picture`, the next picture in output order. `current`
+    /// is a spare buffer for it, left empty when the picture keeps it.
+    fn place(&mut self, picture: Picture<'_>, current: &mut Held) -> Result<Vec<AccessUnit>> {
+        let index = self.frames;
+        let interval = self.interval();
+        let next = index + 1;
+        let idr = index % interval == 0;
+        let last = idr || next % interval == 0 || next >= self.limits.frames;
+        if self.reorders() != 0 {
+            current.lowres.fill(picture.y)?;
+            if !idr {
+                current.cost = current.lowres.search(&self.anchor, &mut current.forward)?;
+            }
+        }
+        let near = match self.held.last() {
+            Some(previous) if !last => {
+                Some(current.lowres.search(&previous.lowres, &mut self.near)?)
+            }
+            _ => None,
+        };
+        let ended = near.filter(|&near| {
+            current.cost * RUN_END.1 > RUN_END.0 * (near + RUN_END_FLOOR * current.lowres.blocks())
+        });
+        if let Some(near) = ended {
+            self.copy(picture, &mut current.samples)?;
+            let mut run = std::mem::take(&mut self.held);
+            let anchor = run.pop().ok_or(Error::Internal)?;
+            let coded = (|| {
+                let view = self.view(&anchor)?;
+                self.group(view, &anchor, index - 1, &run)
+            })();
+            return match coded {
+                Ok(units) => {
+                    self.ended(&mut run, anchor);
+                    std::mem::swap(&mut current.forward, &mut self.near);
+                    current.cost = near;
+                    run.push(std::mem::take(current));
+                    self.held = run;
+                    Ok(units)
+                }
+                Err(error) => {
+                    run.push(anchor);
+                    self.held = run;
+                    Err(error)
+                }
+            };
+        }
+        if last || self.held.len() >= self.b_pictures() {
+            let mut run = std::mem::take(&mut self.held);
+            return match self.group(picture, current, index, &run) {
+                Ok(units) => {
+                    std::mem::swap(&mut self.anchor, &mut current.lowres);
+                    while let Some(held) = run.pop() {
+                        self.recycle(held);
+                    }
+                    self.held = run;
+                    Ok(units)
+                }
+                Err(error) => {
+                    self.held = run;
+                    Err(error)
+                }
+            };
+        }
+        self.copy(picture, &mut current.samples)?;
+        self.held.try_reserve(1).map_err(|_| Error::Allocation)?;
+        self.held.push(std::mem::take(current));
+        Ok(Vec::new())
+    }
+
+    /// Recycles the B pictures of a run that `anchor` ended, which becomes
+    /// the last reference picture.
+    fn ended(&mut self, run: &mut Vec<Held>, mut anchor: Held) {
+        while let Some(held) = run.pop() {
+            self.recycle(held);
+        }
+        std::mem::swap(&mut self.anchor, &mut anchor.lowres);
+        self.recycle(anchor);
+    }
+
+    fn recycle(&mut self, held: Held) {
+        if self.spare_held.try_reserve(1).is_ok() {
+            self.spare_held.push(held);
+        }
+    }
+
+    /// Codes the pictures still waiting for a later reference picture, the
+    /// last of them as that reference picture, and returns their access
+    /// units in decoding order. Later pictures continue the sequence. A
+    /// failed call changes no sequence state.
+    pub fn finish(&mut self) -> Result<Vec<AccessUnit>> {
+        let mut run = std::mem::take(&mut self.held);
+        let Some(anchor) = run.pop() else {
+            self.held = run;
+            return Ok(Vec::new());
+        };
+        let coded = (|| {
+            let view = self.view(&anchor)?;
+            self.group(view, &anchor, self.frames - 1, &run)
+        })();
+        match coded {
+            Ok(units) => {
+                self.ended(&mut run, anchor);
+                self.held = run;
+                Ok(units)
+            }
+            Err(error) => {
+                run.push(anchor);
+                self.held = run;
+                Err(error)
+            }
+        }
+    }
+
+    /// Encodes a picture that completes exactly one access unit.
+    #[cfg(test)]
+    pub(crate) fn encode_one(&mut self, picture: Picture<'_>) -> Result<AccessUnit> {
+        let mut units = self.encode(picture)?;
+        assert_eq!(
+            units.len(),
+            1,
+            "the picture waited for a later reference picture"
+        );
+        units.pop().ok_or(Error::Internal)
+    }
+
+    fn interval(&self) -> u64 {
+        match self.settings.gop {
             Gop::AllIntra => 1,
             Gop::Fixed { idr_interval } => u64::from(idr_interval),
-        };
-        let idr = self.frames % interval == 0;
-        let slice = syntax::Slice {
-            idr,
-            id: self.next_idr_id,
-            frame_num: if idr { 0 } else { self.next_frame_num },
-            qp: crate::rate::picture_qp(self.settings.rate_mode, picture.y, idr)?,
-        };
-        let next = self.frames + 1;
-        let mut reference = if next % interval != 0 && next < self.limits.frames {
+        }
+    }
+
+    fn b_pictures(&self) -> usize {
+        #[cfg(test)]
+        return crate::tests::B_PICTURES.get();
+        #[cfg(not(test))]
+        B_PICTURES
+    }
+
+    /// max_num_reorder_frames: a B picture follows the reference picture
+    /// after it in decoding order.
+    pub(crate) fn reorders(&self) -> u8 {
+        u8::from(self.interval() >= 3 && self.b_pictures() > 0)
+    }
+
+    /// Copies the visible planes of `picture` into `samples`, tightly packed.
+    fn copy(&self, picture: Picture<'_>, samples: &mut Vec<u8>) -> Result<()> {
+        let (width, height) = (self.settings.width, self.settings.height);
+        samples.clear();
+        let size = width * height * 3 / 2;
+        samples
+            .try_reserve_exact(size)
+            .map_err(|_| Error::Allocation)?;
+        samples.resize(size, 0);
+        let mut rows = samples.chunks_exact_mut(width);
+        for y in 0..height {
+            picture
+                .y
+                .copy_row(rows.next().ok_or(Error::Internal)?, 0, y)?;
+        }
+        let mut rows = samples
+            .get_mut(width * height..)
+            .ok_or(Error::Internal)?
+            .chunks_exact_mut(width / 2);
+        for plane in [picture.cb, picture.cr] {
+            for y in 0..height / 2 {
+                plane.copy_row(rows.next().ok_or(Error::Internal)?, 0, y)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn view<'a>(&self, held: &'a Held) -> Result<Picture<'a>> {
+        let (width, height) = (self.settings.width, self.settings.height);
+        let (y, chroma) = held
+            .samples
+            .split_at_checked(width * height)
+            .ok_or(Error::Internal)?;
+        let (cb, cr) = chroma
+            .split_at_checked(width * height / 4)
+            .ok_or(Error::Internal)?;
+        Ok(Picture {
+            y: Plane::new(y, width, width, height)?,
+            cb: Plane::new(cb, width / 2, width / 2, height / 2)?,
+            cr: Plane::new(cr, width / 2, width / 2, height / 2)?,
+        })
+    }
+
+    /// Codes `anchor`, the picture at output position `index`, as an IDR or
+    /// P picture, then `held`, the pictures before it in output order, as B
+    /// pictures predicted from the reference picture before them and from
+    /// `anchor`. Sequence state changes only when every picture is coded.
+    fn group(
+        &mut self,
+        anchor: Picture<'_>,
+        look: &Held,
+        index: u64,
+        held: &[Held],
+    ) -> Result<Vec<AccessUnit>> {
+        let interval = self.interval();
+        let idr = index % interval == 0;
+        let next = index + 1;
+        let mut store = if !held.is_empty() || (next % interval != 0 && next < self.limits.frames) {
             Some(codec::Reference::reuse(
                 self.spare_reference.take(),
                 (self.coded_width, self.coded_height),
@@ -411,37 +652,195 @@ impl Encoder {
         } else {
             None
         };
+        let previous_mv_count = self.previous_mv_count;
+        let coded = self.code(anchor, look, index, held, store.as_mut());
+        match coded {
+            Ok((units, (bytes, frame_num), (planes, motion))) => {
+                self.bytes = bytes;
+                self.next_frame_num = frame_num;
+                if idr {
+                    self.next_idr_id ^= 1;
+                }
+                self.spare_reference = std::mem::replace(&mut self.reference, store);
+                self.spare_planes = Some(planes);
+                self.previous_motion = motion;
+                Ok(units)
+            }
+            Err(error) => {
+                self.previous_mv_count = previous_mv_count;
+                if store.is_some() {
+                    self.spare_reference = store;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn code(
+        &mut self,
+        anchor: Picture<'_>,
+        look: &Held,
+        index: u64,
+        held: &[Held],
+        mut store: Option<&mut codec::Reference>,
+    ) -> Result<(
+        Vec<AccessUnit>,
+        (u64, u8),
+        ([codec::FramePlane; 3], Vec<crate::motion::MotionMb>),
+    )> {
+        let interval = self.interval();
+        let idr = index % interval == 0;
+        if idr && !held.is_empty() {
+            return Err(Error::Internal);
+        }
+        let order = |i: u64| u32::try_from(i % interval).map_err(|_| Error::Internal);
+        let mut units = Vec::new();
+        units
+            .try_reserve_exact(held.len() + 1)
+            .map_err(|_| Error::Allocation)?;
+        let mut bytes = self.bytes;
+        let slice = syntax::Slice {
+            idr,
+            b: false,
+            id: self.next_idr_id,
+            frame_num: if idr { 0 } else { self.next_frame_num },
+            order: order(index)?,
+            qp: crate::rate::picture_qp(self.settings.rate_mode, anchor.y, idr, false)?,
+        };
+        let refs = if idr {
+            [None, None]
+        } else {
+            [Some(self.reference.as_ref().ok_or(Error::Internal)?), None]
+        };
+        let hints = if !idr && self.reorders() != 0 {
+            Some(self.hints(&look.lowres, &look.forward, &[])?)
+        } else {
+            None
+        };
         let spare = self.spare_planes.take();
-        let encoded = codec::picture(self, picture, slice, spare, reference.as_mut())?;
+        let encoded = codec::picture(
+            self,
+            anchor,
+            slice,
+            (refs, hints.as_deref().unwrap_or(&self.previous_motion), &[]),
+            spare,
+            store.as_deref_mut(),
+        )?;
+        self.previous_mv_count = encoded.previous_mv_count;
+        let frame_num = (slice.frame_num + 1) % 16;
+        units.push(self.unit(encoded.nal, idr, encoded.reconstruction, index, &mut bytes)?);
+        let mut planes = encoded.planes;
+        let motion = encoded.motion;
+        let first = index - held.len() as u64;
+        for (presentation, held) in (first..).zip(held) {
+            let mut backward = Vec::new();
+            held.lowres.search(&look.lowres, &mut backward)?;
+            let hints = self.hints(&held.lowres, &held.forward, &backward)?;
+            let picture = self.view(held)?;
+            let slice = syntax::Slice {
+                idr: false,
+                b: true,
+                id: self.next_idr_id,
+                frame_num,
+                order: order(presentation)?,
+                qp: crate::rate::picture_qp(self.settings.rate_mode, picture.y, false, true)?,
+            };
+            let refs = [
+                Some(self.reference.as_ref().ok_or(Error::Internal)?),
+                Some(store.as_deref().ok_or(Error::Internal)?),
+            ];
+            let encoded = codec::picture(
+                self,
+                picture,
+                slice,
+                (refs, &motion, &hints),
+                Some(planes),
+                None,
+            )?;
+            self.previous_mv_count = encoded.previous_mv_count;
+            units.push(self.unit(
+                encoded.nal,
+                false,
+                encoded.reconstruction,
+                presentation,
+                &mut bytes,
+            )?);
+            planes = encoded.planes;
+        }
+        Ok((units, (bytes, frame_num), (planes, motion)))
+    }
+
+    /// Search seeds for the picture with quarter-resolution luma `lowres`:
+    /// in each macroblock, its quarter-resolution `forward` vector from the
+    /// last reference picture's source in list 0 and its `backward` vector
+    /// from the next one's, when given, in list 1.
+    fn hints(
+        &self,
+        lowres: &Lowres,
+        forward: &[(i32, i32)],
+        backward: &[(i32, i32)],
+    ) -> Result<Vec<crate::motion::MotionMb>> {
+        let (columns, rows) = lowres.macroblocks();
+        let (width, height) = (self.coded_width / 16, self.coded_height / 16);
+        let mut field = Vec::new();
+        field
+            .try_reserve_exact(width * height)
+            .map_err(|_| Error::Allocation)?;
+        let vector = |vectors: &[(i32, i32)], at: usize| {
+            vectors.get(at).map(|&(x, y)| crate::motion::Mv {
+                x: x * 16,
+                y: y * 16,
+            })
+        };
+        for y in 0..height {
+            for x in 0..width {
+                let at = y.min(rows.saturating_sub(1)) * columns + x.min(columns.saturating_sub(1));
+                field.push(crate::motion::MotionMb {
+                    intra: false,
+                    vectors: [vector(forward, at).ok_or(Error::Internal)?; 16],
+                    back: [vector(backward, at).unwrap_or_default(); 16],
+                    lists: [crate::motion::L0; 16],
+                });
+            }
+        }
+        Ok(field)
+    }
+
+    /// The access unit of a coded slice, after the sequence and both picture
+    /// parameter sets when it is an IDR picture, counted into the sequence's
+    /// `bytes`.
+    fn unit(
+        &self,
+        slice: Vec<u8>,
+        idr: bool,
+        reconstruction: Vec<u8>,
+        presentation: u64,
+        bytes: &mut u64,
+    ) -> Result<AccessUnit> {
         let mut nals = Vec::new();
         nals.try_reserve_exact(4).map_err(|_| Error::Allocation)?;
-        nals.push(sps.nal(0x67)?);
-        for cabac in [true, false] {
-            if idr || cabac == encoded.cabac {
+        if idr {
+            let mut sps = Bits::new(self.limits.access_unit_bytes);
+            syntax::sps(&mut sps, self)?;
+            nals.push(sps.nal(0x67)?);
+            for set in [true, false] {
                 let mut pps = Bits::new(self.limits.access_unit_bytes);
-                syntax::pps(&mut pps, cabac)?;
+                syntax::pps(&mut pps, set)?;
                 nals.push(pps.nal(0x68)?);
             }
         }
-        nals.push(encoded.nal);
+        nals.push(slice);
         let size: usize = nals.iter().map(Vec::len).sum();
-        let total = self.bytes.checked_add(size as u64).ok_or(Error::Limit)?;
+        let total = bytes.checked_add(size as u64).ok_or(Error::Limit)?;
         if size > self.limits.access_unit_bytes || total > self.limits.total_bytes {
             return Err(Error::Limit);
         }
-        self.bytes = total;
-        self.frames += 1;
-        self.next_frame_num = (slice.frame_num + 1) % 16;
-        if idr {
-            self.next_idr_id ^= 1;
-        }
-        self.spare_reference = std::mem::replace(&mut self.reference, reference);
-        self.spare_planes = Some(encoded.planes);
-        self.previous_mv_count = encoded.previous_mv_count;
-        self.previous_motion = encoded.motion;
+        *bytes = total;
         Ok(AccessUnit {
             nals,
-            reconstruction: encoded.reconstruction,
+            reconstruction,
+            presentation,
         })
     }
 }

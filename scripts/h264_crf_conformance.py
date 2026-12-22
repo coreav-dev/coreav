@@ -9,7 +9,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import h264_p_conformance as p
 
 
-def expected_qps(raw, width, height, frames, crf, interval):
+def expected_qps(raw, width, height, frames, crf, interval, offset=0):
+    """The QP of each picture in output order, `offset` more for a B picture."""
     size = width * height * 3 // 2
     p.g1.require(len(raw), size * frames, 'complete CRF input')
     qps = []
@@ -25,7 +26,7 @@ def expected_qps(raw, width, height, frames, crf, interval):
         activity = sad // (width * height)
         correction = sum(activity >= threshold for threshold in (8, 12, 24)) - 1
         adjustment = max(-1, correction - int(frame % interval == 0))
-        qps.append(min(51, max(10, crf + adjustment)))
+        qps.append(min(51, max(10, crf + adjustment + offset)))
     return qps
 
 
@@ -60,13 +61,17 @@ def main():
                 p.run([args.driver.resolve(), width, height, f'crf:{crf}', frames, source,
                        stream, recon, own, str(deblocking).lower(), interval], case)
                 qps = expected_qps(raw, width, height, frames, crf, interval)
-                syntax = p.inspect(stream.read_bytes(), width, height, crf, frames,
-                                   deblocking, interval, picture_qps=qps)
+                b_qps = expected_qps(raw, width, height, frames, crf, interval, p.B_QP_OFFSET)
+                syntax = p.inspect(stream.read_bytes(), width, height, crf, frames, deblocking, interval,
+                                   picture_qps=qps, b_picture_qps=b_qps, b_pictures=p.B_PICTURES)
                 p.g1.same_planes(recon, own, len(raw))
                 p.decode_oracles(tools, args.jm.resolve(), stream, recon, case, width, height, frames)
                 (case / 'syntax.json').write_text(json.dumps(syntax, indent=2) + '\n')
+                selected = {picture['frame']: (b_qps if picture['type'] == 'B' else qps)[picture['frame']]
+                            for picture in syntax}
                 rows.append(dict(width=width, height=height, crf=crf, frames=frames,
-                                 interval=interval, deblocking=deblocking, qps=qps,
+                                 interval=interval, deblocking=deblocking,
+                                 qps=[selected[frame] for frame in range(frames)],
                                  stream_sha256=p.g1.digest(stream), conforming=True))
     (args.output / 'summary.json').write_text(json.dumps(dict(tools=receipt, cases=rows), indent=2) + '\n')
     print(f'CRF conformance: {len(rows)} cases, {sum(row["frames"] for row in rows)} pictures')

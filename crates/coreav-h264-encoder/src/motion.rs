@@ -33,35 +33,87 @@ impl Mv {
     }
 }
 
+/// Prediction from reference picture list 0.
+pub(crate) const L0: u8 = 1;
+/// Prediction from reference picture list 1.
+pub(crate) const L1: u8 = 2;
+/// Bi-prediction from both lists.
+pub(crate) const BI: u8 = L0 | L1;
+
+/// The motion of a macroblock's 4x4 blocks in raster order. Each list has
+/// one reference picture, so a block's reference indices are the lists it
+/// predicts from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MotionMb {
     pub(crate) intra: bool,
+    /// The list 0 vector of each block, zero where the block does not use
+    /// list 0.
     pub(crate) vectors: [Mv; 16],
+    /// The list 1 vector of each block, zero where the block does not use
+    /// list 1.
+    pub(crate) back: [Mv; 16],
+    /// The lists each block of an inter macroblock predicts from.
+    pub(crate) lists: [u8; 16],
 }
 impl Default for MotionMb {
     fn default() -> Self {
         Self {
             intra: true,
             vectors: [Mv::default(); 16],
+            back: [Mv::default(); 16],
+            lists: [L0; 16],
         }
     }
 }
 
+impl MotionMb {
+    fn list(&self, list: usize) -> &[Mv; 16] {
+        if list == 0 { &self.vectors } else { &self.back }
+    }
+}
+
+/// The neighbouring macroblocks' motion, read for the vectors of `list`.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Border<'a> {
     pub(crate) left: Option<&'a MotionMb>,
     pub(crate) top: Option<&'a MotionMb>,
     pub(crate) top_right: Option<&'a MotionMb>,
     pub(crate) top_left: Option<&'a MotionMb>,
+    pub(crate) list: usize,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+/// A partition and its motion: the lists it predicts from and its vector
+/// for each.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Part {
     pub(crate) x: usize,
     pub(crate) y: usize,
     pub(crate) width: usize,
     pub(crate) height: usize,
     pub(crate) mv: Mv,
+    pub(crate) back: Mv,
+    pub(crate) lists: u8,
+}
+
+impl Default for Part {
+    fn default() -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+            mv: Mv::default(),
+            back: Mv::default(),
+            lists: L0,
+        }
+    }
+}
+
+impl Part {
+    /// The vector of `list`.
+    pub(crate) fn vector(&self, list: usize) -> Mv {
+        if list == 0 { self.mv } else { self.back }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -98,7 +150,7 @@ impl Layout {
                     y: g / (16 / w) * h + s / (w / sw) * sh,
                     width: sw,
                     height: sh,
-                    mv: Mv::default(),
+                    ..Part::default()
                 };
                 len += 1;
             }
@@ -144,14 +196,14 @@ impl Border<'_> {
         let Some(mb) = mb else {
             return Ok(Sample::default());
         };
-        let mv = *mb
-            .vectors
-            .get((y.rem_euclid(16) / 4 * 4 + x.rem_euclid(16) / 4) as usize)
-            .ok_or(Error::Internal)?;
+        let block = (y.rem_euclid(16) / 4 * 4 + x.rem_euclid(16) / 4) as usize;
+        let reference =
+            !mb.intra && mb.lists.get(block).ok_or(Error::Internal)? >> self.list & 1 != 0;
+        let mv = *mb.list(self.list).get(block).ok_or(Error::Internal)?;
         Ok(Sample {
             available: true,
-            reference: !mb.intra,
-            mv,
+            reference,
+            mv: if reference { mv } else { Mv::default() },
         })
     }
 
@@ -231,6 +283,58 @@ impl Border<'_> {
     }
 }
 
+/// The motion of each 8x8 quadrant of a B_Skip or B_Direct_16x16
+/// macroblock: spatial direct prediction (clause 8.4.1.2.2) with
+/// direct_8x8_inference_flag, one reference picture per list and the
+/// co-located macroblock `colocated` of the first list 1 picture, a
+/// short-term reference picture that predicts from list 0 only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Direct {
+    pub(crate) quadrants: [(u8, Mv, Mv); 4],
+}
+
+impl Border<'_> {
+    pub(crate) fn direct(self, colocated: Option<&MotionMb>) -> Result<Direct> {
+        let whole = Part {
+            width: 16,
+            height: 16,
+            ..Part::default()
+        };
+        let mut lists = 0;
+        let mut vectors = [Mv::default(); 2];
+        for (list, vector) in vectors.iter_mut().enumerate() {
+            let border = Border { list, ..self };
+            if border
+                .neighbours(&[None; 16], whole)?
+                .iter()
+                .any(|sample| sample.reference)
+            {
+                lists |= 1 << list;
+                *vector = border.predictor(&[None; 16], whole, Layout::Whole)?;
+            }
+        }
+        let zero = lists == 0;
+        if zero {
+            lists = BI;
+        }
+        let mut quadrants = [(lists, Mv::default(), Mv::default()); 4];
+        for ((_, forward, backward), corner) in quadrants.iter_mut().zip([0, 3, 12, 15]) {
+            let still = colocated.is_some_and(|mb| {
+                !mb.intra
+                    && mb.lists.get(corner).is_some_and(|&l| l & L0 != 0)
+                    && mb
+                        .vectors
+                        .get(corner)
+                        .is_some_and(|mv| (-1..=1).contains(&mv.x) && (-1..=1).contains(&mv.y))
+            });
+            if !zero && !still {
+                [*forward, *backward] = vectors;
+            }
+        }
+        Ok(Direct { quadrants })
+    }
+}
+
 pub(crate) fn commit(grid: &mut [Option<Mv>; 16], part: Part) -> Result<()> {
     for y in (part.y..part.y + part.height).step_by(4) {
         for x in (part.x..part.x + part.width).step_by(4) {
@@ -262,6 +366,7 @@ mod tests {
         MotionMb {
             intra: false,
             vectors: [Mv { x, y }; 16],
+            ..MotionMb::default()
         }
     }
 
@@ -306,6 +411,7 @@ mod tests {
             top: Some(&b),
             top_right: Some(&c),
             top_left: Some(&d),
+            list: 0,
         };
         let part = Part {
             width: 16,
@@ -476,6 +582,7 @@ mod tests {
             let n = MotionMb {
                 intra: false,
                 vectors: [mv; 16],
+                ..MotionMb::default()
             };
             let skip = Border {
                 left: Some(&n),

@@ -6,6 +6,9 @@ use coreav_tables_h264 as tables;
 
 const CONTEXTS: usize = 460;
 const SKIP: usize = 11;
+const SKIP_B: usize = 24;
+const MB_TYPE_B: usize = 27;
+const MB_TYPE_B_INTRA: usize = 32;
 const MB_TYPE_I: usize = 3;
 const MB_TYPE_P: usize = 14;
 const MB_TYPE_P_INTRA: usize = 17;
@@ -505,12 +508,24 @@ impl Estimate<'_> {
     }
 
     /// The least rate of the macroblock type of an intra macroblock in a P
-    /// slice: the prefix bin and the cheaper value of the first bin after it.
-    pub(super) fn intra_floor(&mut self) {
-        self.decision(MB_TYPE_P, true);
-        self.rate += self
-            .cost(MB_TYPE_P_INTRA, false)
-            .min(self.cost(MB_TYPE_P_INTRA, true));
+    /// or B slice: its prefix with the least first-bin rate, and the cheaper
+    /// value of the first bin after it.
+    pub(super) fn intra_floor(&mut self, b: bool) {
+        let suffix = if b {
+            let first = self
+                .cost(MB_TYPE_B, true)
+                .min(self.cost(MB_TYPE_B + 1, true));
+            let first = first.min(self.cost(MB_TYPE_B + 2, true));
+            self.rate += first;
+            for (index, &bin) in B_INTRA_PREFIX.iter().enumerate().skip(1) {
+                self.decision(b_type_context(index, &B_INTRA_PREFIX, 0), bin);
+            }
+            MB_TYPE_B_INTRA
+        } else {
+            self.decision(MB_TYPE_P, true);
+            MB_TYPE_P_INTRA
+        };
+        self.rate += self.cost(suffix, false).min(self.cost(suffix, true));
     }
 }
 
@@ -793,18 +808,22 @@ impl Bins for Engine {
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(super) struct Mb {
     skip: bool,
+    /// B_Skip or B_Direct_16x16.
+    direct: bool,
     intra: bool,
     intra4: bool,
     cbp: u8,
     chroma_mode: u8,
     coded: u32,
-    mvd: [[u16; 2]; 16],
+    /// The absolute mvd_l0 and mvd_l1 of each 4x4 block.
+    mvd: [[[u16; 2]; 16]; 2],
 }
 
 impl Mb {
-    pub(super) fn skipped() -> Self {
+    pub(super) fn skipped(b: bool) -> Self {
         Self {
             skip: true,
+            direct: b,
             ..Self::default()
         }
     }
@@ -843,15 +862,18 @@ impl Mb {
 pub(super) struct Neighbours<'a> {
     pub(super) left: Option<&'a Mb>,
     pub(super) top: Option<&'a Mb>,
+    /// The macroblock is in a B slice.
+    pub(super) b: bool,
 }
 
 /// The macroblock syntax of clause 7.3.5 as bins (clause 9.3.2), with the
 /// context selection of clause 9.3.3.1.
 pub(super) trait Syntax: Bins {
-    /// mb_skip_flag of a P slice macroblock.
+    /// mb_skip_flag of a P or B slice macroblock.
     fn skip(&mut self, n: Neighbours<'_>, skip: bool) {
         let term = |m: Option<&Mb>| usize::from(m.is_some_and(|m| !m.skip));
-        self.decision(SKIP + term(n.left) + term(n.top), skip);
+        let base = if n.b { SKIP_B } else { SKIP };
+        self.decision(base + term(n.left) + term(n.top), skip);
     }
 
     /// end_of_slice_flag.
@@ -876,24 +898,28 @@ pub(super) trait Syntax: Bins {
         assert_eq!((cbpy, cbpc), patterns(luma, chroma, intra16));
         let mut mb = Mb {
             skip: false,
+            direct: prediction.is_some_and(|i| i.direct),
             intra: prediction.is_none(),
             intra4,
             cbp: cbpy | cbpc << 4,
             chroma_mode: if prediction.is_none() { chroma.mode } else { 0 },
             coded: 0,
-            mvd: [[0; 2]; 16],
+            mvd: [[[0; 2]; 16]; 2],
         };
         match prediction {
             Some(inter) => self.inter(inter, n, &mut mb)?,
             None => {
-                let prefix = if p_slice {
+                let (suffix, prefix) = if n.b {
+                    self.b_type(&B_INTRA_PREFIX, n);
+                    (Some(MB_TYPE_B_INTRA), MB_TYPE_B_INTRA)
+                } else if p_slice {
                     self.decision(MB_TYPE_P, true);
-                    MB_TYPE_P_INTRA
+                    (Some(MB_TYPE_P_INTRA), MB_TYPE_P_INTRA)
                 } else {
                     let term = |m: Option<&Mb>| usize::from(m.is_some_and(|m| !m.intra4));
-                    MB_TYPE_I + term(n.left) + term(n.top)
+                    (None, MB_TYPE_I + term(n.left) + term(n.top))
                 };
-                self.intra_type(luma.mode, cbpy, cbpc, p_slice, prefix);
+                self.intra_type(luma.mode, cbpy, cbpc, suffix, prefix);
                 if intra4 {
                     let mut modes = [2; 16];
                     for k in 0..16 {
@@ -996,28 +1022,65 @@ pub(super) trait Syntax: Bins {
         }
     }
 
-    fn intra_type(&mut self, mode: Option<u8>, cbpy: u8, cbpc: u8, p_slice: bool, first: usize) {
-        let base = if p_slice { MB_TYPE_P_INTRA } else { MB_TYPE_I };
+    /// The intra mb_type of Table 9-36, on its own in an I slice or as the
+    /// suffix at ctxIdxOffset `suffix` in a P or B slice.
+    fn intra_type(
+        &mut self,
+        mode: Option<u8>,
+        cbpy: u8,
+        cbpc: u8,
+        suffix: Option<usize>,
+        first: usize,
+    ) {
         let Some(mode) = mode else {
             return self.decision(first, false);
         };
-        let (pattern, chroma, high, low) = if p_slice {
-            (base + 1, base + 2, base + 3, base + 3)
-        } else {
-            (base + 3, base + 4, base + 6, base + 7)
+        let (pattern, chroma, second, high, low) = match suffix {
+            Some(base) => (base + 1, base + 2, base + 2, base + 3, base + 3),
+            None => {
+                let base = MB_TYPE_I;
+                (base + 3, base + 4, base + 5, base + 6, base + 7)
+            }
         };
         self.decision(first, true);
         self.terminate(false);
         self.decision(pattern, cbpy != 0);
         self.decision(chroma, cbpc != 0);
         if cbpc != 0 {
-            self.decision(if p_slice { base + 2 } else { base + 5 }, cbpc == 2);
+            self.decision(second, cbpc == 2);
         }
         self.decision(high, mode >> 1 & 1 == 1);
         self.decision(low, mode & 1 == 1);
     }
 
+    /// The bins of a B slice mb_type (Table 9-37) with their context
+    /// selection (clause 9.3.3.1.1.3 and Table 9-39).
+    fn b_type(&mut self, bins: &[bool], n: Neighbours<'_>) {
+        let term = |m: Option<&Mb>| usize::from(m.is_some_and(|m| !m.direct));
+        let inc = term(n.left) + term(n.top);
+        for (index, &bin) in bins.iter().enumerate() {
+            self.decision(b_type_context(index, bins, inc), bin);
+        }
+    }
+
     fn inter(&mut self, inter: &inter::Inter, n: Neighbours<'_>, mb: &mut Mb) -> Result<()> {
+        if inter.b {
+            let bins: &[bool] = match inter.b_type()? {
+                0 => &[false],
+                1 => &[true, false, false],
+                2 => &[true, false, true],
+                3 => &[true, true, false, false, false, false],
+                _ => return Err(Error::Internal),
+            };
+            self.b_type(bins, n);
+            for list in 0..2 {
+                if inter.direct {
+                    break;
+                }
+                self.differences(inter, list, n, mb)?;
+            }
+            return Ok(());
+        }
         let bins: &[bool] = match inter.layout {
             Layout::Whole => &[false, false, false],
             Layout::Horizontal => &[false, true, true],
@@ -1050,16 +1113,36 @@ pub(super) trait Syntax: Bins {
                 }
             }
         }
-        for (part, difference) in inter.parts.iter().zip(inter.differences()).take(inter.len) {
+        self.differences(inter, 0, n, mb)
+    }
+
+    /// mvd_lX of the partitions of `inter` that predict from `list`.
+    fn differences(
+        &mut self,
+        inter: &inter::Inter,
+        list: usize,
+        n: Neighbours<'_>,
+        mb: &mut Mb,
+    ) -> Result<()> {
+        for (part, difference) in inter
+            .parts
+            .iter()
+            .zip(inter.differences(list))
+            .take(inter.len)
+        {
+            if part.lists >> list & 1 == 0 {
+                continue;
+            }
             let p = part.y / 4 * 4 + part.x / 4;
             for (component, value) in [difference.x, difference.y].into_iter().enumerate() {
-                let inc = mvd_increment(mvd_neighbours(n, mb, p, component));
+                let inc = mvd_increment(mvd_neighbours(n, mb, p, component, list));
                 let base = *MVD.get(component).ok_or(Error::Internal)?;
                 self.mvd(base, value, inc);
                 let abs = u16::try_from(value.unsigned_abs()).map_err(|_| Error::Syntax)?;
+                let cells = mb.mvd.get_mut(list).ok_or(Error::Internal)?;
                 for y in (part.y / 4)..(part.y + part.height) / 4 {
                     for x in (part.x / 4)..(part.x + part.width) / 4 {
-                        let cell = mb.mvd.get_mut(y * 4 + x).ok_or(Error::Internal)?;
+                        let cell = cells.get_mut(y * 4 + x).ok_or(Error::Internal)?;
                         *cell.get_mut(component).ok_or(Error::Internal)? = abs;
                     }
                 }
@@ -1163,11 +1246,27 @@ fn level_limit(cat: usize) -> usize {
 
 impl<T: Bins> Syntax for T {}
 
-/// The sum of the absolute mvd_l0 `component` of the blocks left of and above
-/// block `p` of `mb`.
-fn mvd_neighbours(n: Neighbours<'_>, mb: &Mb, p: usize, component: usize) -> u32 {
+/// The prefix of the B slice mb_type of an intra macroblock (Table 9-37).
+const B_INTRA_PREFIX: [bool; 6] = [true, true, true, true, false, true];
+
+/// The context variable of bin `index` of the B slice mb_type `bins`, with
+/// ctxIdxInc `inc` for the first bin.
+fn b_type_context(index: usize, bins: &[bool], inc: usize) -> usize {
+    MB_TYPE_B
+        + match index {
+            0 => inc,
+            1 => 3,
+            2 if bins.get(1).copied().unwrap_or(false) => 4,
+            _ => 5,
+        }
+}
+
+/// The sum of the absolute mvd_lX `component` of the blocks left of and
+/// above block `p` of `mb`.
+fn mvd_neighbours(n: Neighbours<'_>, mb: &Mb, p: usize, component: usize, list: usize) -> u32 {
     let read = |m: Option<&Mb>, at: usize| {
-        m.and_then(|m| m.mvd.get(at))
+        m.and_then(|m| m.mvd.get(list))
+            .and_then(|cells| cells.get(at))
             .and_then(|c| c.get(component))
             .map_or(0, |&v| u32::from(v))
     };
@@ -1187,9 +1286,9 @@ fn mvd_neighbours(n: Neighbours<'_>, mb: &Mb, p: usize, component: usize) -> u32
 /// The ctxIdxInc of the first bins of the motion vector difference of a
 /// partition whose top-left block is `p`, read from the neighbouring
 /// macroblocks alone.
-pub(super) fn motion_increments(n: Neighbours<'_>, p: usize) -> [usize; 2] {
+pub(super) fn motion_increments(n: Neighbours<'_>, p: usize, list: usize) -> [usize; 2] {
     let mb = Mb::default();
-    [0, 1].map(|component| mvd_increment(mvd_neighbours(n, &mb, p, component)))
+    [0, 1].map(|component| mvd_increment(mvd_neighbours(n, &mb, p, component, list)))
 }
 
 /// ctxIdxInc of the first bin of mvd_l0 from the sum of the neighbouring
