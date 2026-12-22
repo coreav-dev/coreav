@@ -17,7 +17,7 @@ use super::{Rng, bits, coverage};
 use crate::Limits;
 use crate::cdf::Cdfs;
 use crate::error::{Error, Result};
-use crate::parser::{FrameSamples, Obu, Parser};
+use crate::parser::{Obu, Parser};
 use crate::symbol::Symbols;
 use crate::symbol::tests::Encoder;
 use crate::tables::SUPERRES_NUM;
@@ -93,6 +93,10 @@ struct Writer {
     m: Mode,
     hp_now: bool,
     seg_keep_now: bool,
+    /// `error_resilient_mode` of the current frame.
+    error_resilient_now: bool,
+    /// `enable_warped_motion`.
+    warped_motion: bool,
     /// The current frame's `coded_denom` when it is upscaled.
     superres: Option<u32>,
 }
@@ -128,13 +132,17 @@ struct Mode {
     /// where skip mode is allowed, and some of `enable_interintra_compound`,
     /// `enable_masked_compound` and `enable_jnt_comp`.
     compound: bool,
+    /// `is_motion_mode_switchable` in most inter frames, with
+    /// `enable_warped_motion` and then `allow_warped_motion` in most of
+    /// them, so that blocks use OBMC and local warp.
+    motion: bool,
 }
 
 impl Mode {
     fn random(rng: &mut Rng) -> Mode {
         let mut m = Mode {
             sct: rng.chance(5),
-            gm: rng.chance(4),
+            gm: rng.chance(2),
             short: rng.chance(4),
             wide: rng.chance(5),
             seg_keep: rng.chance(4),
@@ -142,6 +150,7 @@ impl Mode {
             filtered: rng.chance(2),
             grain: false,
             compound: !rng.chance(3),
+            motion: !rng.chance(5),
         };
         m.grain = m.filtered && rng.chance(2);
         m
@@ -309,7 +318,8 @@ impl Writer {
     /// random in-loop filters in a filtered stream and none otherwise,
     /// `reference_select` and `skip_mode_present` in most inter frames of
     /// a stream with compound prediction when it knows `refs`, the slots
-    /// the frame of order hint `hint` predicts from, and no warped motion.
+    /// the frame of order hint `hint` predicts from, and `allow_warped_motion`
+    /// in most frames that may set it.
     #[allow(clippy::too_many_arguments)]
     fn frame_tail(
         &mut self,
@@ -509,6 +519,9 @@ impl Writer {
                 f.push((u32::from(!self.rng.chance(3)), 1));
             }
         }
+        if !intra && !self.error_resilient_now && self.warped_motion {
+            f.push((u32::from(!self.rng.chance(8)), 1));
+        }
         f.push((u32::from(self.rng.chance(4)), 1));
         if !intra {
             if self.m.gm {
@@ -519,8 +532,9 @@ impl Writer {
         }
     }
 
-    /// A random `decode_subexp( numSyms )`.
-    fn subexp(&mut self, f: &mut Vec<(u32, u32)>, num_syms: u32) {
+    /// A random `decode_subexp( numSyms )`, or with `extreme` one of the
+    /// two ends of its last range.
+    fn subexp(&mut self, f: &mut Vec<(u32, u32)>, num_syms: u32, extreme: bool) {
         let (mut i, mut mk, k) = (0u32, 0u32, 3u32);
         loop {
             let b2 = if i > 0 { k + i - 1 } else { k };
@@ -529,14 +543,23 @@ impl Writer {
                 let n = num_syms - mk;
                 let w = 32 - n.leading_zeros();
                 let m = (1u32 << w) - n;
-                let v = self.rng.below(1 << (w - 1)) as u32;
+                let v = match (extreme, self.rng.chance(2)) {
+                    (false, _) => self.rng.below(1 << (w - 1)) as u32,
+                    (true, low) => {
+                        if low {
+                            0
+                        } else {
+                            (1 << (w - 1)) - 1
+                        }
+                    }
+                };
                 f.push((v, w - 1));
                 if v >= m {
-                    f.push((self.rng.below(2) as u32, 1));
+                    f.push((u32::from(extreme) | self.rng.below(2) as u32, 1));
                 }
                 return;
             }
-            let more = self.rng.chance(3);
+            let more = extreme || self.rng.chance(3);
             f.push((u32::from(more), 1));
             if more {
                 i += 1;
@@ -548,16 +571,17 @@ impl Writer {
         }
     }
 
-    /// Random `global_motion_params( )`, translation half of the time.
+    /// Random `global_motion_params( )`, translation a quarter of the time,
+    /// a quarter of the parameters at an end of their range.
     fn gm_params(&mut self, f: &mut Vec<(u32, u32)>) {
         let hp = self.hp_now;
         for _ in 0..7 {
-            let is_global = self.rng.chance(2);
+            let is_global = !self.rng.chance(3);
             f.push((u32::from(is_global), 1));
             if !is_global {
                 continue;
             }
-            let t = if self.rng.chance(2) {
+            let t = if self.rng.chance(4) {
                 TRANSLATION
             } else {
                 ROTZOOM + self.rng.below(2) as u32
@@ -578,17 +602,20 @@ impl Writer {
                 } else {
                     12
                 };
-                self.subexp(f, 2 * (1 << abs_bits) + 1);
+                let extreme = self.rng.chance(4);
+                self.subexp(f, 2 * (1 << abs_bits) + 1, extreme);
             }
         }
     }
 
     /// Encodes the tiles of the frame whose header the parser read last,
     /// each again from other symbols while a motion vector it chooses is
-    /// not valid (6.10.25). `None` when a tile cannot be encoded or a
-    /// transform breaks a range requirement of section 7.13.2. Panics when
-    /// the frame fails after all its tiles were encoded.
-    fn encode_tiles(&mut self) -> Option<(Vec<Vec<u8>>, FrameSamples)> {
+    /// not valid (6.10.25). `None` when a tile chooses a `segment_id` above
+    /// `LastActiveSegId` or a coefficient's Golomb code longer than 20 bits,
+    /// or a transform breaks a range requirement of section 7.13.2. Panics
+    /// on any other error of a tile, and when the frame fails after all its
+    /// tiles were encoded.
+    fn encode_tiles(&mut self) -> Option<Vec<Vec<u8>>> {
         let mut tiles = Vec::new();
         let mut tile_failed = false;
         let rng = &mut self.rng;
@@ -624,13 +651,19 @@ impl Writer {
                         tiles.push(chooser.encoder.finish(0));
                         return Ok(cdfs);
                     }
-                    Err(Error::Invalid(why)) if why.contains("6.10.25") => {
+                    Err(Error::Invalid(why))
+                        if why.contains("6.10.25")
+                            || why == "a partition gives chroma blocks of an invalid size" =>
+                    {
                         *blocks = kept_blocks.clone();
                         *samples = kept_samples.clone();
                     }
                     Err(e) => {
-                        use crate::prediction::{MASK_ERROR, READ_ERROR, WRITE_ERROR};
-                        assert!(![MASK_ERROR, READ_ERROR, WRITE_ERROR].contains(&e), "{e:?}");
+                        assert!(
+                            matches!(e, Error::Invalid(why) if why == "segment_id is above LastActiveSegId"
+                                || why.starts_with("a coefficient's golomb_length_bit is 0")),
+                            "a tile of a random stream failed: {e:?}"
+                        );
                         tile_failed = true;
                         return Err(e);
                     }
@@ -639,12 +672,12 @@ impl Writer {
             tile_failed = true;
             Err(Error::Invalid("no valid motion vectors in 100 tries"))
         };
-        let samples = match self.parser.encode_frame(&mut tile_fn) {
-            Ok((_, samples)) => samples,
+        match self.parser.encode_frame(&mut tile_fn) {
+            Ok(_) => {}
             Err(_) if tile_failed => return None,
             Err(e) => panic!("the frame failed after its tiles: {e:?}"),
-        };
-        (!conformance_broken()).then_some((tiles, samples))
+        }
+        (!conformance_broken()).then_some(tiles)
     }
 
     /// Writes one frame: a key frame, an inter or intra-only frame, shown
@@ -658,6 +691,7 @@ impl Writer {
         let shown_key = frame_type == KEY_FRAME && show_frame;
         let intra = frame_type != INTER_FRAME;
         let error_resilient = shown_key || self.rng.chance(6);
+        self.error_resilient_now = error_resilient;
         if !shown_key {
             f.push((u32::from(error_resilient), 1));
         }
@@ -669,16 +703,39 @@ impl Writer {
             f.push((u32::from(v), 1));
             fim |= v;
         }
-        let overridden = !self.rng.chance(4);
+        let overridden = if self.m.motion {
+            self.rng.chance(3)
+        } else {
+            !self.rng.chance(4)
+        };
         f.push((u32::from(overridden), 1));
         let mask = (1 << self.order_bits) - 1;
-        let frame_hint = if self.m.future && !show_frame && frame_type == INTER_FRAME {
+        let mut frame_hint = if self.m.future && !show_frame && frame_type == INTER_FRAME {
             (self.hint + 2 + self.rng.below(3) as u32) & mask
         } else if self.m.future && frame_type != KEY_FRAME {
             (self.hint + 64 + self.rng.below(7) as u32 - 3) & mask
         } else {
             self.hint & mask
         };
+        if self.m.compound && frame_type == INTER_FRAME && self.rng.chance(2) {
+            let bits = self.order_bits;
+            let tied: Vec<u32> = self
+                .slots
+                .iter()
+                .flat_map(|a| self.slots.iter().map(move |b| (a.hint, b.hint)))
+                .filter_map(|(a, b)| {
+                    let near = match rel(bits, b, a) {
+                        1 | 3 | 5 => 2,
+                        2 => 4,
+                        _ => return None,
+                    };
+                    Some((b + near) & mask)
+                })
+                .collect();
+            if !tied.is_empty() {
+                frame_hint = tied[self.rng.below(tied.len() as u64) as usize];
+            }
+        }
         f.push((frame_hint, self.order_bits));
         let primary = if intra || error_resilient || self.rng.chance(4) {
             PRIMARY_REF_NONE
@@ -776,7 +833,7 @@ impl Writer {
             if !switchable {
                 f.push((self.rng.below(4) as u32, 2));
             }
-            f.push((0, 1));
+            f.push((u32::from(self.m.motion && !self.rng.chance(8)), 1));
             if !error_resilient && self.ref_mvs {
                 f.push((u32::from(!self.rng.chance(3)), 1));
             }
@@ -794,6 +851,27 @@ impl Writer {
                 for r in refs.iter_mut().skip(BWDREF_INDEX) {
                     if !self.rng.chance(4) {
                         *r = ahead[self.rng.below(ahead.len() as u64) as usize];
+                    }
+                }
+            }
+            if self.m.compound && !self.rng.chance(3) {
+                let dist = |i: usize| {
+                    rel(self.order_bits, self.slots[i].hint, cur)
+                        .unsigned_abs()
+                        .min(31)
+                };
+                let ties: Vec<(usize, usize)> = (0..8)
+                    .flat_map(|far| (0..8).map(move |near| (far, near)))
+                    .filter(|&(far, near)| {
+                        let (d0, d1) = (dist(near), dist(far));
+                        d0 != 0 && d0 <= d1 && [3, 5, 7].iter().any(|c| d0 * c == d1 * 2)
+                    })
+                    .collect();
+                if !ties.is_empty() {
+                    let (far, near) = ties[self.rng.below(ties.len() as u64) as usize];
+                    refs[..4].copy_from_slice(&[far, near, near, far]);
+                    if self.rng.chance(2) {
+                        refs[BWDREF_INDEX..].fill(near);
                     }
                 }
             }
@@ -856,7 +934,7 @@ impl Writer {
             if !switchable {
                 f.push((self.rng.below(4) as u32, 2));
             }
-            f.push((0, 1));
+            f.push((u32::from(self.m.motion && !self.rng.chance(8)), 1));
             if !error_resilient && self.ref_mvs {
                 f.push((u32::from(!self.rng.chance(3)), 1));
             }
@@ -882,10 +960,7 @@ impl Writer {
             read => read.unwrap(),
         };
         assert!(matches!(obu_read, Obu::FrameHeader { .. }));
-        let (tiles, samples) = self.encode_tiles()?;
-        if samples != FrameSamples::Final {
-            return None;
-        }
+        let tiles = self.encode_tiles()?;
         if show_frame {
             self.outputs.push(rows(self.parser.picture()?));
         }
@@ -928,11 +1003,7 @@ impl Writer {
         let mut header = Vec::new();
         obu(3, &with_trailing(&[(1, 1), (idx as u32, 3)]), &mut header);
         let (obu_read, _) = self.parser.read_obu(&header).unwrap();
-        let Obu::FrameHeader {
-            samples: Some(FrameSamples::Final),
-            shown: Some(_),
-        } = obu_read
-        else {
+        let Obu::FrameHeader { shown: Some(_) } = obu_read else {
             panic!("{obu_read:?}");
         };
         self.outputs.push(rows(self.parser.picture()?));
@@ -956,12 +1027,16 @@ impl Writer {
 }
 
 /// A random stream of `units` temporal units from `rng`, or `None` when a
-/// frame of it cannot be written or needs a prediction tool the decoder
-/// does not apply yet (global motion other than translation).
+/// frame of it cannot be written.
 pub(super) fn build_stream(rng: &mut Rng, units: usize) -> Option<Stream> {
     let m = Mode::random(rng);
     let mut c = rand_cfg(rng);
-    let big = rng.chance(6) || m.wide;
+    if m.compound && rng.chance(3) {
+        while c.mono || c.ss != (true, false) {
+            c = rand_cfg(rng);
+        }
+    }
+    let big = rng.chance(6) || m.wide || m.motion && rng.chance(3);
     c.w = 1 + rng.below(if big { 300 } else { 100 }) as u32;
     c.h = 1 + rng.below(if big { 200 } else { 100 }) as u32;
     if m.wide {
@@ -972,6 +1047,7 @@ pub(super) fn build_stream(rng: &mut Rng, units: usize) -> Option<Stream> {
     let dual_filter = rng.chance(3) || !rng.chance(3);
     let ref_mvs = !rng.chance(4);
     let [interintra, masked, jnt] = std::array::from_fn(|_| m.compound && !rng.chance(4));
+    let warped_motion = m.motion && !rng.chance(8);
     let mut sf = vec![
         (c.profile, 3),
         (0, 1),
@@ -991,7 +1067,7 @@ pub(super) fn build_stream(rng: &mut Rng, units: usize) -> Option<Stream> {
         (u32::from(c.edge), 1),
         (u32::from(interintra), 1),
         (u32::from(masked), 1),
-        (0, 1),
+        (u32::from(warped_motion), 1),
         (u32::from(dual_filter), 1),
         (1, 1),
         (u32::from(jnt), 1),
@@ -1025,6 +1101,8 @@ pub(super) fn build_stream(rng: &mut Rng, units: usize) -> Option<Stream> {
         m,
         hp_now: false,
         seg_keep_now: false,
+        error_resilient_now: false,
+        warped_motion,
         superres: None,
     };
     obu(2, &[], &mut w.unit);
@@ -1083,8 +1161,7 @@ pub(super) fn streams(seed: u64, count: usize) -> Vec<Stream> {
 }
 
 /// The rows of each frame `stream` outputs, read back by a new parser,
-/// which must give out every frame it completes or shows with final
-/// samples.
+/// which must give out every frame it shows.
 pub(super) fn read_back(stream: &Stream) -> Vec<Vec<String>> {
     let mut parser = Parser::new(Limits::default());
     let mut outputs = Vec::new();
@@ -1092,14 +1169,9 @@ pub(super) fn read_back(stream: &Stream) -> Vec<Vec<String>> {
         let mut rest = unit.as_slice();
         while !rest.is_empty() {
             let (obu, used) = parser.read_obu(rest).unwrap();
-            if let Obu::FrameHeader { samples, shown } | Obu::TileGroup { samples, shown, .. } = obu
+            if let Obu::FrameHeader { shown: Some(_) } | Obu::TileGroup { shown: Some(_), .. } = obu
             {
-                if let Some(samples) = samples {
-                    assert_eq!(samples, FrameSamples::Final);
-                }
-                if shown.is_some() {
-                    outputs.push(rows(parser.picture().unwrap()));
-                }
+                outputs.push(rows(parser.picture().unwrap()));
             }
             rest = &rest[used..];
         }
@@ -1155,11 +1227,10 @@ fn frames_within(stream: &Stream, budget: u64, until: usize) -> (usize, Option<E
         while !rest.is_empty() && frames < until {
             match parser.read_obu(rest) {
                 Ok((obu, used)) => {
-                    if let Obu::FrameHeader {
-                        samples: Some(_), ..
-                    }
+                    if let Obu::FrameHeader { shown: Some(_) }
                     | Obu::TileGroup {
-                        samples: Some(_), ..
+                        frame_complete: true,
+                        ..
                     } = obu
                     {
                         frames += 1;
@@ -1223,5 +1294,57 @@ fn the_memory_budget_counts_the_frames_the_reference_slots_keep() {
         let whole = budget_for(&stream, all);
         assert!(whole >= largest_charge(&stream), "{whole}");
         assert_eq!(frames_within(&stream, whole - 1, all).1, memory);
+    }
+}
+
+/// Flips a bit, cuts, overwrites, repeats or drops a temporal unit of
+/// `units`.
+fn damage(rng: &mut Rng, units: &mut Vec<Vec<u8>>) {
+    if units.is_empty() {
+        return;
+    }
+    let i = rng.below(units.len() as u64) as usize;
+    let len = units[i].len();
+    let at = rng.below(len as u64 + 1) as usize;
+    match rng.below(5) {
+        0 if at < len => units[i][at] ^= 1 << rng.below(8),
+        1 => units[i].truncate(at),
+        2 => {
+            let n = (rng.below(16) as usize).min(len - at);
+            for b in &mut units[i][at..at + n] {
+                *b = rng.next() as u8;
+            }
+        }
+        3 => {
+            let unit = units[rng.below(units.len() as u64) as usize].clone();
+            units.insert(i, unit);
+        }
+        _ => {
+            units.remove(i);
+        }
+    }
+}
+
+#[test]
+fn damaged_inter_streams_never_panic() {
+    let mut rng = Rng(0xda3a_9ed0_0000_0001);
+    for stream in streams(7, 24) {
+        for _ in 0..6 {
+            let mut units = stream.units.clone();
+            for _ in 0..1 + rng.below(4) {
+                damage(&mut rng, &mut units);
+            }
+            let mut parser = Parser::new(Limits::default());
+            for unit in &units {
+                let mut rest = unit.as_slice();
+                while let Ok((_, used)) = parser.read_obu(rest) {
+                    let _ = parser.picture();
+                    match rest.get(used..) {
+                        Some(next) if used > 0 && !next.is_empty() => rest = next,
+                        _ => break,
+                    }
+                }
+            }
+        }
     }
 }

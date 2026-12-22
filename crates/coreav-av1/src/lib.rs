@@ -6,11 +6,9 @@
 //! reference state they depend on, tile group and tile list headers and
 //! metadata. It entropy-decodes the tiles of every frame, through each
 //! tile's exit process, keeping the reference frames' samples, CDF arrays,
-//! motion vectors and segment ids. It reconstructs intra blocks and inter
-//! blocks predicted from one reference by translation, applies the in-loop
-//! filters, and gives a frame's samples out ([`Parser::picture`]) when
-//! every block was predicted and no film grain, which it does not apply
-//! yet, would change them ([`FrameSamples`]). It is sans-IO: the caller
+//! motion vectors and segment ids. It reconstructs intra and inter blocks,
+//! applies the in-loop filters, and gives each shown frame's samples out
+//! with its film grain ([`Parser::picture`]). It is sans-IO: the caller
 //! hands it bytes and it reads no files. Hostile input produces an
 //! [`Error`], never a panic.
 //!
@@ -67,7 +65,7 @@ pub use frame::{
 pub use limits::Limits;
 pub use metadata::Metadata;
 pub use obu::{ObuHeader, ObuType};
-pub use parser::{FrameSamples, Obu, Parser, Shown};
+pub use parser::{Obu, Parser, Shown};
 pub use picture::{Picture, Row};
 pub use refs::NUM_REF_FRAMES;
 pub use sequence::{ColorConfig, DecoderModelInfo, OperatingPoint, SequenceHeader, TimingInfo};

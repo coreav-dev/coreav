@@ -163,10 +163,6 @@ pub(crate) struct FrameBlocks {
     /// plane is decoded.
     lr_units: [Vec<LrUnit>; 3],
     lr_cols: [usize; 3],
-    /// Whether a block's prediction was not made as the decoding process
-    /// makes it: a tool this decoder does not apply yet, or a reference
-    /// frame whose samples are not final.
-    pub(crate) unpredicted: bool,
 }
 
 impl FrameBlocks {
@@ -189,7 +185,6 @@ impl FrameBlocks {
             ],
             lr_units: Default::default(),
             lr_cols: [0; 3],
-            unpredicted: false,
         })
     }
 
@@ -535,6 +530,9 @@ pub(crate) struct Tile<'a, S> {
     /// `mask_stride` weights apart.
     pub(crate) mask: Vec<u8>,
     pub(crate) mask_stride: usize,
+    /// `LocalWarpParams` of the block being predicted when `LocalValid` is
+    /// 1.
+    pub(crate) local_warp: Option<[i64; 6]>,
     pub(crate) read_deltas: bool,
     pub(crate) current_q_index: i32,
     delta_lf: [i32; FRAME_LF_COUNT],
@@ -630,6 +628,7 @@ pub(crate) fn decode_tile<S: Symbols>(
         color_map_uv: [[0; MAP_SIZE]; MAP_SIZE],
         mask: vec![0; 128 * 128],
         mask_stride: 0,
+        local_warp: None,
         read_deltas: false,
         current_q_index: i32::from(hdr.quantization.base_q_idx),
         delta_lf: [0; FRAME_LF_COUNT],

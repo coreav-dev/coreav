@@ -7,7 +7,6 @@ use std::sync::Arc;
 use crate::cdf::Cdfs;
 use crate::frame::{FilmGrain, FrameType};
 use crate::mfmv::MotionField;
-use crate::parser::FrameSamples;
 use crate::recon::Samples;
 
 /// `NUM_REF_FRAMES`.
@@ -87,10 +86,6 @@ pub(crate) type RefSlots = [RefSlot; NUM_REF_FRAMES];
 pub(crate) struct Stored {
     /// `FrameStore`: the frame's samples after every in-loop process.
     pub(crate) samples: Arc<Samples>,
-    /// Whether `samples` are those the decoding process saves: `Final`
-    /// when every block is reconstructed from final references, after
-    /// every in-loop process and without film grain.
-    pub(crate) state: FrameSamples,
     /// The CDF arrays `save_cdfs` saves, counts included.
     pub(crate) cdfs: Box<Cdfs>,
     /// `SavedRefFrames` and `SavedMvs` at the odd rows and columns, the

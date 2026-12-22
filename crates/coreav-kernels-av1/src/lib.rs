@@ -42,6 +42,7 @@ mod restoration;
 mod superres;
 mod tables;
 mod transform;
+mod warp;
 
 pub use cdef::{CdefStrength, cdef_direction, cdef_filter};
 pub use compound::{
@@ -58,6 +59,9 @@ pub use superres::{Upscale, superres_upscale};
 #[cfg(feature = "conformance")]
 pub use transform::conformance_broken;
 pub use transform::{TxSize, TxType, inverse_transform_add};
+pub use warp::{
+    Shear, WarpBlock, block_warp, obmc_mask, overlap_blend, setup_shear, warp_estimation,
+};
 
 /// `BitDepth`: 8, 10 or 12 bits per sample (section 6.4.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

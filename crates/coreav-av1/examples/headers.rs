@@ -12,10 +12,9 @@
 //! `shown WIDTH HEIGHT BIT_DEPTH SUBSAMPLING_X SUBSAMPLING_Y MONO EXISTING TEMPORAL_ID SPATIAL_ID MATRIX`;
 //! `tiles FIRST LAST decoded` after each tile group, whose tiles were all
 //! decoded;
-//! `samples STATE [MD5]` after the tile group that completes a frame and
-//! after a frame header with `show_existing_frame`, where `STATE` is
-//! `final` or `unpredicted` ([`FrameSamples`]) and `MD5` the MD5 of a shown
-//! final frame's planes, each
+//! `samples final [MD5]` after the tile group that completes a frame and
+//! after a frame header with `show_existing_frame`, where `MD5` is the MD5
+//! of a shown frame's planes, each
 //! row's samples in order (two bytes each, least significant first, above
 //! 8 bits), as FFmpeg's `framemd5` hashes them;
 //! and, if the stream is refused, `error REASON` with exit status 1.
@@ -23,7 +22,7 @@
 use std::io::Write;
 use std::process::ExitCode;
 
-use coreav_av1::{FrameSamples, Limits, Obu, Parser, Picture, Row};
+use coreav_av1::{Limits, Obu, Parser, Picture, Row};
 use md5::{Digest, Md5};
 
 fn ivf_frames(data: &[u8]) -> Option<Vec<&[u8]>> {
@@ -107,20 +106,14 @@ fn run(data: &[u8], out: &mut impl Write) -> std::io::Result<Result<(), coreav_a
                 writeln!(out, "tiles {tg_start} {tg_end} decoded")?;
             }
             if let Obu::TileGroup {
-                samples: Some(samples),
+                frame_complete: true,
                 ..
             }
-            | Obu::FrameHeader {
-                samples: Some(samples),
-                ..
-            } = obu
+            | Obu::FrameHeader { shown: Some(_) } = obu
             {
-                match (samples, parser.picture()) {
-                    (FrameSamples::Final, Some(picture)) => {
-                        writeln!(out, "samples final {}", md5_hex(picture))?;
-                    }
-                    (FrameSamples::Final, None) => writeln!(out, "samples final")?,
-                    (FrameSamples::Unpredicted, _) => writeln!(out, "samples unpredicted")?,
+                match parser.picture() {
+                    Some(picture) => writeln!(out, "samples final {}", md5_hex(picture))?,
+                    None => writeln!(out, "samples final")?,
                 }
             }
             let shown = match obu {

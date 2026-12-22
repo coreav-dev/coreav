@@ -75,6 +75,22 @@ pub(crate) mod coverage {
         pub(crate) inter_intra_modes: [u32; 4],
         /// Luma predictions of blocks with `skip_mode`.
         pub(crate) skip_mode_blocks: u32,
+        /// Luma predictions by local warp (`useWarp` 1) and global warp
+        /// (2).
+        pub(crate) warps: [u32; 2],
+        /// Chroma predictions of a warped block by translation, the chroma
+        /// block being smaller than 8x8.
+        pub(crate) unwarped_chroma: u32,
+        /// `LOCALWARP` blocks whose `LocalValid` is 0.
+        pub(crate) invalid_local_warps: u32,
+        /// Overlapped predictions (7.11.3.9) of the luma and chroma planes,
+        /// from above and from the left.
+        pub(crate) overlaps: [[u32; 2]; 2],
+        /// Masked compound blends of a 4:2:2 chroma plane.
+        pub(crate) masked_422_chroma: u32,
+        /// Distance weights whose search (7.11.3.15) ends at an equal
+        /// product of a later reference.
+        pub(crate) distance_ties: u32,
     }
 
     thread_local! {
@@ -106,8 +122,20 @@ pub(crate) mod coverage {
         update(|c| c.intrabc_blocks += 1);
     }
 
-    pub(crate) fn inter_prediction(filter: [u8; 2], scaled: bool) {
+    /// A prediction from one reference: its filters, whether the
+    /// reference is of another size, at luma whether it warps locally or
+    /// globally, and at chroma whether a warped block's chroma is not.
+    pub(crate) fn inter_prediction(
+        filter: [u8; 2],
+        scaled: bool,
+        luma_warp: Option<bool>,
+        unwarped_chroma: bool,
+    ) {
         update(|c| {
+            if let Some(local) = luma_warp {
+                c.warps[usize::from(!local)] += 1;
+            }
+            c.unwarped_chroma += u32::from(unwarped_chroma);
             if let Some(n) = c
                 .inter_filters
                 .get_mut(usize::from(filter[0]))
@@ -129,6 +157,27 @@ pub(crate) mod coverage {
             }
             c.skip_mode_blocks += u32::from(skip_mode);
         });
+    }
+
+    pub(crate) fn invalid_local_warp() {
+        update(|c| c.invalid_local_warps += 1);
+    }
+
+    pub(crate) fn obmc(plane: usize, from_left: bool) {
+        update(|c| c.overlaps[usize::from(plane > 0)][usize::from(from_left)] += 1);
+    }
+
+    pub(crate) fn masked_422_chroma() {
+        update(|c| c.masked_422_chroma += 1);
+    }
+
+    /// Distance weights of the two distances `dist` of 7.11.3.15: a tie
+    /// when `order` is 1 and some step of the search compares equal
+    /// products, which only `>` and not `>=` passes.
+    pub(crate) fn distance(dist0: u32, dist1: u32) {
+        let (d0, d1) = (dist1.min(31), dist0.min(31));
+        let tie = d0 != 0 && d1 != 0 && d0 <= d1 && [3, 5, 7].iter().any(|&c| d0 * c == d1 * 2);
+        update(|c| c.distance_ties += u32::from(tie));
     }
 
     pub(crate) fn backward_projection() {
