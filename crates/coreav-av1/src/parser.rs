@@ -724,6 +724,10 @@ fn picture(
     let samples = if sequence.film_grain_params_present && header.film_grain.apply_grain {
         let mut grained = samples.try_clone()?;
         add_film_grain(sequence, header, &mut grained)?;
+        #[cfg(test)]
+        if header.show_existing_frame || !header.frame_type.is_intra() {
+            crate::tile::tests::coverage::grain_output();
+        }
         Arc::new(grained)
     } else {
         Arc::clone(samples)

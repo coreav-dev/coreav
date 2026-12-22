@@ -10,7 +10,8 @@
 //! comparison.
 
 use super::random_streams::{
-    Cfg, MIN_ORACLE_DOWNSCALED_WIDTH, color_config, delta, obu, rand_cfg, rows, with_trailing,
+    Cfg, MIN_ORACLE_DOWNSCALED_WIDTH, color_config, delta, grain_fields, obu, rand_cfg, rand_grain,
+    rows, with_trailing,
 };
 use super::{Rng, bits, coverage};
 use crate::Limits;
@@ -119,11 +120,15 @@ struct Mode {
     /// Random deblocking, CDEF, loop restoration and superres settings in
     /// every frame.
     filtered: bool,
+    /// `film_grain_params_present`, with random film grain in every frame,
+    /// loaded from a reference frame in some inter frames; only with
+    /// `filtered`.
+    grain: bool,
 }
 
 impl Mode {
     fn random(rng: &mut Rng) -> Mode {
-        Mode {
+        let mut m = Mode {
             sct: rng.chance(5),
             gm: rng.chance(4),
             short: rng.chance(4),
@@ -131,7 +136,10 @@ impl Mode {
             seg_keep: rng.chance(4),
             future: !rng.chance(4),
             filtered: rng.chance(2),
-        }
+            grain: false,
+        };
+        m.grain = m.filtered && rng.chance(2);
+        m
     }
 }
 
@@ -204,6 +212,26 @@ impl Writer {
         let up = if overridden { w } else { self.c.w };
         self.superres(f, up);
         f.push((0, 1));
+    }
+
+    /// Random `film_grain_params( )` (5.9.30) of a frame of type
+    /// `frame_type`, every frame being shown or showable. An inter frame
+    /// whose references `refs` are known may load its parameters from one
+    /// of them instead (`update_grain` 0).
+    fn film_grain(&mut self, f: &mut Vec<(u32, u32)>, frame_type: u32, refs: Option<&[usize]>) {
+        let g = rand_grain(&mut self.rng, self.c.mono, self.c.ss);
+        let inter = frame_type == INTER_FRAME;
+        if let Some(refs) = refs.filter(|_| inter && g.apply_grain && self.rng.chance(3)) {
+            let idx = refs[self.rng.below(refs.len() as u64) as usize];
+            f.extend([
+                (1, 1),
+                (u32::from(g.grain_seed), 16),
+                (0, 1),
+                (idx as u32, 3),
+            ]);
+            return;
+        }
+        grain_fields(f, &g, self.c.mono, self.c.ss, inter);
     }
 
     /// `superres_params( )` (5.9.8) of a frame `up` samples wide. A frame
@@ -627,6 +655,7 @@ impl Writer {
             }
         }
         let size;
+        let mut frame_refs = None;
         if intra {
             size = if overridden {
                 if self.m.wide {
@@ -664,6 +693,7 @@ impl Writer {
             let refs: Vec<usize> = (0..7)
                 .map(|_| valid[self.rng.below(valid.len() as u64) as usize])
                 .collect();
+            frame_refs = Some(refs.clone());
             for &r in &refs {
                 f.push((r as u32, 3));
             }
@@ -728,6 +758,7 @@ impl Writer {
                 for &r in &refs {
                     f.push((r as u32, 3));
                 }
+                frame_refs = Some(refs.clone());
             }
             if overridden && !error_resilient && !short {
                 let found = self.rng.chance(2).then(|| self.rng.below(7) as usize);
@@ -785,6 +816,9 @@ impl Writer {
             f.push((u32::from(self.rng.chance(3)), 1));
         }
         self.frame_tail(&mut f, intra, primary, size);
+        if self.m.grain {
+            self.film_grain(&mut f, frame_type, frame_refs.as_deref());
+        }
         let mut header = Vec::new();
         obu(3, &with_trailing(&f), &mut header);
         let (obu_read, _) = match self.parser.read_obu(&header) {
@@ -919,7 +953,7 @@ pub(super) fn build_stream(rng: &mut Rng, units: usize) -> Option<Stream> {
         (filters, 1),
     ]);
     color_config(&c, &mut sf);
-    sf.push((0, 1));
+    sf.push((u32::from(m.grain), 1));
     let mut w = Writer {
         rng: Rng(rng.next() | 1),
         zero_bias: rng.below(8),

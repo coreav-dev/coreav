@@ -273,7 +273,7 @@ fn rand_points(rng: &mut Rng, max: usize, values: &mut [u8], scalings: &mut [u8]
 /// Random `film_grain_params()` of a shown key frame, holding to what
 /// their semantics require: increasing points, and in 4:2:0 points for
 /// both chroma planes or neither.
-fn rand_grain(rng: &mut Rng, mono: bool, ss: (bool, bool)) -> FilmGrain {
+pub(super) fn rand_grain(rng: &mut Rng, mono: bool, ss: (bool, bool)) -> FilmGrain {
     let mut g = FilmGrain::NONE;
     if rng.chance(5) {
         return g;
@@ -326,14 +326,24 @@ fn rand_grain(rng: &mut Rng, mono: bool, ss: (bool, bool)) -> FilmGrain {
     g
 }
 
-/// The fields of `film_grain_params()` (5.9.30) for `g`, of a shown key
-/// frame of a sequence with `film_grain_params_present`.
-fn grain_fields(f: &mut Vec<(u32, u32)>, g: &FilmGrain, mono: bool, ss: (bool, bool)) {
+/// The fields of `film_grain_params()` (5.9.30) for `g`, of a frame of a
+/// sequence with `film_grain_params_present` that reads them, with
+/// `update_grain` 1 when the frame is an inter frame.
+pub(super) fn grain_fields(
+    f: &mut Vec<(u32, u32)>,
+    g: &FilmGrain,
+    mono: bool,
+    ss: (bool, bool),
+    inter: bool,
+) {
     f.push((u32::from(g.apply_grain), 1));
     if !g.apply_grain {
         return;
     }
     f.push((u32::from(g.grain_seed), 16));
+    if inter {
+        f.push((1, 1));
+    }
     let mut points = |n: u8, values: &[u8], scalings: &[u8], bits: u32| {
         f.push((u32::from(n), bits));
         for (&v, &s) in values.iter().zip(scalings).take(usize::from(n)) {
@@ -630,7 +640,7 @@ fn frame_fields(
     }
     f.push((u32::from(c.reduced_tx_set), 1));
     if let Some(g) = &c.film_grain {
-        grain_fields(&mut f, g, c.mono, c.ss);
+        grain_fields(&mut f, g, c.mono, c.ss, false);
     }
     (f, dq)
 }
@@ -1175,6 +1185,7 @@ fn write_random_streams() {
         inter_seen.scaled_predictions > 0
             && inter_seen.backward_projections > 0
             && inter_seen.upscaled_inter_frames > 0
+            && inter_seen.grain_outputs > 0
             && inter_seen
                 .inter_filters
                 .iter()
