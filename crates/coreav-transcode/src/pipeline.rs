@@ -2511,9 +2511,9 @@ mod tests {
             let data = movie(timescale);
             let backend = Opens(AtomicUsize::new(0));
             let options = TranscodeOptions {
-                native_h264: Some(crate::native_h264::NativeH264 {
-                    rate: crate::native_h264::RateMode::Crf(23),
-                }),
+                native_h264: Some(crate::native_h264::NativeH264::new(
+                    crate::native_h264::RateMode::Crf(23),
+                )),
                 matroska_output: doc_type,
                 ..TranscodeOptions::default()
             };

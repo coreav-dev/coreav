@@ -2,20 +2,27 @@
 """Compare the native H.264 encoder with the x264 program on inputs A to E.
 
 The method is the one in docs/design/h264-encoder-redesign.md, "Method":
-sixty prepared pictures per input, GOP 32 and deblocking for the native
-encoder, and three x264 anchors given the same raw samples:
+sixty prepared pictures per input, deblocking for the native encoder, and
+three x264 anchors given the same raw samples:
 
     matched      medium preset, PSNR tuning, Main profile (CABAC, 4x4 transform
-                 only), fixed QP, one reference, no B pictures, GOP 32 (the
-                 native settings)
+                 only), fixed QP, one reference, no B pictures, no scene cuts,
+                 the native IDR interval (the native settings)
     medium       medium preset at CRF Q with every other default
     medium-psnr  medium preset with PSNR tuning at CRF Q
+
+--gop selects the IDR interval basis. `default` (the default) codes the
+native encoder with the interval `coreav ffmpeg` uses without -g, libx264's
+250, and leaves x264's keyint at its default, 250. `32` codes both with an
+IDR interval of 32: the native encoder, and x264 medium with --keyint 32 and
+its other defaults (as `ffmpeg -c:v libx264 -g 32`), the basis of earlier
+runs' native arms.
 
 Speed is judged against `medium`, BD-rate against `medium-psnr`; `matched`
 is measured at every step as well.
 
     prepare WORK --oracle-bin DIR     download and prepare A to E (R2 credentials)
-    measure WORK --bin DIR --out DIR --candidate SHA [--baseline SHA] [--profile]
+    measure WORK --bin DIR --out DIR --candidate SHA [--baseline SHA] [--profile] [--gop default|32]
     summarize RESULTS                 print the Markdown summary
     check-result RESULTS --expected-candidate SHA
 
@@ -66,7 +73,7 @@ INPUTS = {
           '1ae5e766dfa9852948c7b1e5c22908a328684fc1b8d496ef084f7e81707f735c'),
 }
 FRAMES = 60
-GOP = 32
+GOPS = {'default': (250, None), '32': (32, 32)}
 QUALITY_QPS = tuple(int(q) for q in quantizer.QPS)
 TIMING_QPS = (22, 28)
 THREADS = ('1', 'default')
@@ -84,30 +91,30 @@ def digest(path):
         return hashlib.file_digest(f, 'sha256').hexdigest()
 
 
-def x264_options(anchor, q, threads):
+def x264_options(anchor, q, threads, gop):
+    native, keyint = GOPS[gop]
     if anchor == 'matched':
         options = ['--preset', 'medium', '--tune', 'psnr', '--profile', 'main', '--level', '3.0', '--qp', str(q),
-                   '--keyint', str(GOP), '--min-keyint', str(GOP), '--no-scenecut', '--bframes', '0', '--weightp', '0',
-                   '--ref', '1', '--rc-lookahead', '0', '--sync-lookahead', '0', '--ipratio', '1', '--pbratio', '1',
-                   '--chroma-qp-offset', '0']
-    elif anchor == 'medium':
-        options = ['--preset', 'medium', '--crf', str(q)]
-    elif anchor == 'medium-psnr':
-        options = ['--preset', 'medium', '--tune', 'psnr', '--crf', str(q)]
+                   '--keyint', str(native), '--min-keyint', str(native), '--no-scenecut', '--bframes', '0',
+                   '--weightp', '0', '--ref', '1', '--rc-lookahead', '0', '--sync-lookahead', '0', '--ipratio', '1',
+                   '--pbratio', '1', '--chroma-qp-offset', '0']
+    elif anchor in ('medium', 'medium-psnr'):
+        options = ['--preset', 'medium', *(['--tune', 'psnr'] if anchor == 'medium-psnr' else []), '--crf', str(q),
+                   *(['--keyint', str(keyint)] if keyint else [])]
     else:
         raise ValueError(f'unknown x264 anchor {anchor}')
     return options + (['--threads', '1'] if threads == '1' else [])
 
 
-def command(bins, arm, label, q, threads, source, stream, recon):
+def command(bins, arm, label, q, threads, source, stream, recon, gop):
     """The process for one call; one-thread calls are pinned to CPU 0."""
     _, _, w, h, _ = INPUTS[label]
     if arm.startswith('native-'):
-        argv = [str(bins / arm), str(w), str(h), str(q), str(FRAMES), str(source), str(stream), str(recon), str(GOP),
-                '1' if threads == '1' else '0']
+        argv = [str(bins / arm), str(w), str(h), str(q), str(FRAMES), str(source), str(stream), str(recon),
+                str(GOPS[gop][0]), '1' if threads == '1' else '0']
     else:
         anchor = arm.removeprefix('x264-').removesuffix('-avx2')
-        argv = [str(bins / 'x264'), *x264_options(anchor, q, threads)]
+        argv = [str(bins / 'x264'), *x264_options(anchor, q, threads, gop)]
         if arm.endswith('-avx2'):
             argv += ['--asm', AVX2_ONLY]
         argv += ['--input-res', f'{w}x{h}', '--fps', '30', '--input-csp', 'i420', '--input-range', 'tv', '--range', 'tv',
@@ -155,6 +162,13 @@ def encode_seconds(arm, call):
 
 def x264_info(stderr):
     return [line.removeprefix('x264 [info]: ') for line in stderr.splitlines() if line.startswith('x264 [info]: ')]
+
+
+def i_positions(ffprobe, stream):
+    """Presented positions of the stream's I pictures, IDR or not."""
+    frames = subprocess.run([str(ffprobe), '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'frame=pict_type',
+                             '-of', 'json', str(stream)], capture_output=True, text=True, check=True, timeout=600)
+    return [i for i, frame in enumerate(json.loads(frames.stdout)['frames']) if frame.get('pict_type') == 'I']
 
 
 def plane_errors(source, decoded, w, h):
@@ -208,7 +222,7 @@ def prepare(args):
     print('prepared A to E with matching digests')
 
 
-def quality(bins, work, natives):
+def quality(bins, work, natives, gop):
     cells = []
     scratch = work / 'scratch'
     scratch.mkdir(exist_ok=True)
@@ -219,7 +233,7 @@ def quality(bins, work, natives):
             for arm in [*natives, *(f'x264-{a}' for a in ANCHORS)]:
                 for threads in THREADS:
                     fresh(stream, recon, decoded)
-                    call = run(command(bins, arm, label, q, threads, source, stream, recon))
+                    call = run(command(bins, arm, label, q, threads, source, stream, recon, gop))
                     written = produced(stream)
                     subprocess.run(decode_command(bins / 'ffmpeg', stream, decoded), check=True, timeout=600)
                     cell = dict(input=label, q=q, arm=arm, threads=threads, bytes=stream.stat().st_size,
@@ -228,12 +242,13 @@ def quality(bins, work, natives):
                         cell['reconstruction_matches'] = produced(recon) == cell['decoded']
                     else:
                         cell['x264_info'] = x264_info(call['stderr'])
+                        cell['i_positions'] = i_positions(bins / 'ffprobe', stream)
                     cells.append(cell)
             print(f'quality {label} {q}', flush=True)
     return cells
 
 
-def timing(bins, work, natives, cells, seed):
+def timing(bins, work, natives, cells, seed, gop):
     expected = {(c['input'], c['q'], c['arm'], c['threads']): c['stream'] for c in cells}
     arms = [*natives, *(f'x264-{a}' for a in TIMED_X264)]
     order = random.Random(seed)
@@ -248,7 +263,7 @@ def timing(bins, work, natives, cells, seed):
                     order.shuffle(shuffled)
                     for arm in shuffled:
                         fresh(stream, recon)
-                        call = run(command(bins, arm, label, q, threads, source, stream, recon))
+                        call = run(command(bins, arm, label, q, threads, source, stream, recon, gop))
                         key = (label, q, arm.removesuffix('-avx2'), threads)
                         written = produced(stream)
                         calls.append(dict(input=label, q=q, arm=arm, threads=threads, warmup=round_ == 0,
@@ -265,7 +280,7 @@ def collected(stderr):
     return int(match.group(1))
 
 
-def profile(bins, work, natives, out, cells, calls):
+def profile(bins, work, natives, out, cells, calls, gop):
     """Instruction totals count only calls that wrote the stream their arm writes outside Valgrind.
 
     Valgrind exposes no AVX-512, so x264 is profiled with its instruction set capped at
@@ -288,7 +303,7 @@ def profile(bins, work, natives, out, cells, calls):
         for q in TIMING_QPS:
             for arm in [*natives, 'x264-matched', 'x264-medium']:
                 keep = arm.startswith('native-')
-                argv = command(bins, arm if keep else f'{arm}-avx2', label, q, '1', source, stream, recon)[3:]
+                argv = command(bins, arm if keep else f'{arm}-avx2', label, q, '1', source, stream, recon, gop)[3:]
                 record = reports / f'{arm}-{label}-{q}.callgrind'
                 fresh(stream, recon)
                 call = run(['valgrind', '--tool=callgrind', '--dump-instr=no',
@@ -322,8 +337,8 @@ def measure(args):
     args.out.mkdir(parents=True, exist_ok=True)
     version = subprocess.run([str(args.bin / 'x264'), '--version'], capture_output=True, text=True, check=True).stdout
     results = dict(method='docs/design/h264-encoder-redesign.md', candidate=args.candidate, baseline=args.baseline,
-                   host=host(), x264=version.splitlines()[0], complete=False)
-    results['quality'] = quality(args.bin, args.work, natives)
+                   host=host(), x264=version.splitlines()[0], gop=args.gop, complete=False)
+    results['quality'] = quality(args.bin, args.work, natives, args.gop)
     failures = [c for c in results['quality'] if c.get('reconstruction_matches') is False]
     for arm in natives:
         streams = {}
@@ -335,11 +350,12 @@ def measure(args):
     if failures:
         (args.out / 'results.json').write_text(json.dumps(results, indent=1), encoding='utf-8')
         raise SystemExit(f'native output failed verification in {len(failures)} cells')
-    results['timing'] = timing(args.bin, args.work, natives, results['quality'], args.seed)
+    results['timing'] = timing(args.bin, args.work, natives, results['quality'], args.seed, args.gop)
     if any(not c['stream_matches'] for c in results['timing'] if c['arm'].startswith('native-')):
         raise SystemExit('a timed native call produced a different stream')
     if args.profile:
-        results['instructions'] = profile(args.bin, args.work, natives, args.out, results['quality'], results['timing'])
+        results['instructions'] = profile(args.bin, args.work, natives, args.out, results['quality'], results['timing'],
+                                          args.gop)
     results['host_after'] = host()
     results['complete'] = True
     (args.out / 'results.json').write_text(json.dumps(results, indent=1), encoding='utf-8')
@@ -367,7 +383,14 @@ def bd(cells, reference, candidate, threads, label, plane):
 def summarize(results):
     cells = results['quality']
     summary = dict(candidate=results['candidate'], baseline=results['baseline'], host=results['host'],
-                   speed_anchor=SPEED_ANCHOR, bd_anchor=BD_ANCHOR, bd_rate={}, speed={}, instructions={})
+                   gop=results['gop'], speed_anchor=SPEED_ANCHOR, bd_anchor=BD_ANCHOR, bd_rate={}, speed={},
+                   instructions={}, x264_i_pictures={})
+    for c in cells:
+        if 'i_positions' in c:
+            positions = summary['x264_i_pictures'].setdefault(c['arm'], {}).setdefault(c['input'], [])
+            if c['i_positions'] not in positions:
+                positions.append(c['i_positions'])
+                positions.sort()
     references = [(f'x264-{a}', threads) for a in ANCHORS for threads in THREADS]
     if results.get('baseline'):
         references.append(('native-baseline', '1'))
@@ -413,8 +436,10 @@ def summarize(results):
 def markdown(summary):
     def number(value, sign=True):
         return 'n/a' if value is None else (f'{value:+.2f}' if sign else f'{value:.3f}')
+    native, keyint = GOPS[summary['gop']]
     lines = [f"# H.264 encoder against x264 at `{summary['candidate']}`", '',
              f"Host: {summary['host']['cpu']}, {summary['host']['logical_cpus']} logical CPUs.", '',
+             f"IDR interval: native {native}, x264 medium anchors {keyint or 'default (250)'}, matched {native}.", '',
              f"## Speed (native time / x264 time; the target anchor is `{summary['speed_anchor']}`)", '',
              '| Against | Threads | Wall | Wall range | Encode only |', '|---|---|---:|---|---:|']
     for key, row in summary['speed'].items():
@@ -429,6 +454,11 @@ def markdown(summary):
     for key, rows in summary['bd_rate'].items():
         for label, row in rows.items():
             lines.append(f'| {key} | {label} | ' + ' | '.join(number(row[p]) for p in quantizer.PLANES) + ' |')
+    lines += ['', '## Presented positions of x264 I pictures (each input; distinct sets over its quality points and threads)', '',
+              '| Anchor | ' + ' | '.join(INPUTS) + ' |', '|---|' + '---:|' * len(INPUTS)]
+    for arm, rows in summary['x264_i_pictures'].items():
+        lines.append(f'| {arm} | ' + ' | '.join(' / '.join(','.join(map(str, p)) for p in rows.get(label, [])) or 'n/a'
+                                               for label in INPUTS) + ' |')
     lines += ['', f"x264 timing calls whose stream differs from its quality call: {summary['x264_timing_stream_mismatches']}."]
     return '\n'.join(lines) + '\n'
 
@@ -459,6 +489,7 @@ def main():
     m.add_argument('--baseline')
     m.add_argument('--profile', action='store_true')
     m.add_argument('--seed', type=int, default=0)
+    m.add_argument('--gop', choices=sorted(GOPS), default='default')
     m.set_defaults(handler=measure)
     s = commands.add_parser('summarize')
     s.add_argument('results', type=Path)

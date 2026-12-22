@@ -49,6 +49,7 @@ jobs:
     with:
       candidate: ${{ needs.main.outputs.sha }}
       profile: true
+      gop32: false
     secrets: inherit
 
   timing:

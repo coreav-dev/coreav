@@ -2,6 +2,7 @@
 
 use coreav_frame::{ChromaLocation, ColorInfo, PixelFormat, Pixels};
 use coreav_h264_encoder::{Colour, Deblocking, Gop, Limits, Plane, SampleAspectRatio, Settings};
+use std::num::NonZeroU32;
 
 use crate::Error;
 use crate::encoder::{EncoderSettings, Sink};
@@ -13,6 +14,24 @@ pub use coreav_h264_encoder::RateMode;
 pub struct NativeH264 {
     /// Integer CRF or fixed QP, from 10 through 51.
     pub rate: RateMode,
+    /// Pictures from one IDR picture to the next, FFmpeg's `-g`.
+    pub idr_interval: NonZeroU32,
+}
+
+impl NativeH264 {
+    /// The IDR interval libx264 uses when FFmpeg is given no `-g`.
+    pub const DEFAULT_IDR_INTERVAL: NonZeroU32 = match NonZeroU32::new(250) {
+        Some(interval) => interval,
+        None => NonZeroU32::MIN,
+    };
+
+    /// `rate` with the default IDR interval.
+    pub fn new(rate: RateMode) -> Self {
+        Self {
+            rate,
+            idr_interval: Self::DEFAULT_IDR_INTERVAL,
+        }
+    }
 }
 
 pub(crate) fn color(color: ColorInfo) -> ColorInfo {
@@ -95,7 +114,9 @@ impl<S: Sink> Encoder<S> {
                 chroma_location: 0,
             },
             deblocking: Deblocking::Enabled,
-            gop: Gop::Fixed { idr_interval: 250 },
+            gop: Gop::Fixed {
+                idr_interval: request.idr_interval.get(),
+            },
         };
         let limits = Limits {
             frames: u64::MAX,
@@ -235,7 +256,7 @@ mod tests {
             for threads in [0, 1, 2, 8, 128] {
                 let mut encoder = Encoder::new(
                     &settings(threads),
-                    NativeH264 { rate },
+                    NativeH264::new(rate),
                     1_000_000,
                     Bytes::default(),
                 )
@@ -260,9 +281,7 @@ mod tests {
         let b_pictures = |gap: i64| {
             let mut encoder = Encoder::new(
                 &settings(1),
-                NativeH264 {
-                    rate: RateMode::FixedQp(28),
-                },
+                NativeH264::new(RateMode::FixedQp(28)),
                 1_000_000,
                 Bytes::default(),
             )
@@ -284,9 +303,7 @@ mod tests {
 
     #[test]
     fn library_limits_are_retryable_without_counting_a_failed_picture() {
-        let request = NativeH264 {
-            rate: RateMode::Crf(23),
-        };
+        let request = NativeH264::new(RateMode::Crf(23));
         let mut encoder = Encoder::new(&settings(1), request, 1, Bytes::default()).unwrap();
         assert!(matches!(
             encoder.send_frame(Pixels::Cpu(picture()), 0),
@@ -345,9 +362,7 @@ mod tests {
             };
             let mut encoder = Encoder::new(
                 &settings,
-                NativeH264 {
-                    rate: RateMode::Crf(23),
-                },
+                NativeH264::new(RateMode::Crf(23)),
                 1_000_000,
                 Bytes::default(),
             )
@@ -375,9 +390,7 @@ mod tests {
             };
             let mut encoder = Encoder::new(
                 &settings,
-                NativeH264 {
-                    rate: RateMode::FixedQp(28),
-                },
+                NativeH264::new(RateMode::FixedQp(28)),
                 1_000_000,
                 Bytes::default(),
             )

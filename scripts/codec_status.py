@@ -593,13 +593,13 @@ def x264_row(results, source, commit):
     bd = mean('x264-medium-psnr@1')
     compression = {'anchor': 'x264 --preset medium --tune psnr (CRF 22/28/34/40)', 'bd_rate_pct': bd,
                    'vs_medium_default_pct': mean('x264-medium@1'), 'vs_matched_pct': mean('x264-matched@1'),
-                   'source': source, 'measured_utc': measured,
+                   'idr_interval_basis': s['gop'], 'source': source, 'measured_utc': measured,
                    'note': 'positive = native needs more bits; PCHIP on log rate'}
     history = [{'codec': 'H.264', 'direction': 'encode', 'metric': 'speed_vs_x264_medium_1t', 'ratio': speed['ratio'],
                 'instructions_ratio': speed['ratio_instructions']}]
     if bd['y'] is not None:
         history.append({'codec': 'H.264', 'direction': 'encode', 'metric': 'bd_rate_pct_vs_x264_medium_psnr_y',
-                        'ratio': bd['y'], 'weighted': bd['weighted']})
+                        'ratio': bd['y'], 'weighted': bd['weighted'], 'idr_interval_basis': s['gop']})
     return {'id': 'h264-encode-native', 'codec': 'H.264', 'direction': 'encode', 'speed': speed,
             'compression': compression}, history
 

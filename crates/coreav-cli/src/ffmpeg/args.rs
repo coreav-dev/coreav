@@ -683,10 +683,14 @@ struct Grouped<'a> {
 }
 
 fn grouped(args: &[String]) -> Result<Grouped<'_>, Refusal> {
-    grouped_with_qp(args, false)
+    grouped_with(args, &[])
 }
 
-fn grouped_with_qp(args: &[String], native_qp: bool) -> Result<Grouped<'_>, Refusal> {
+/// Options only the native H.264 encoder reads, removed before the command is parsed.
+#[cfg(feature = "native-h264-encoder")]
+const NATIVE_H264: [&str; 2] = ["-qp", "-g"];
+
+fn grouped_with<'a>(args: &'a [String], native: &[&str]) -> Result<Grouped<'a>, Refusal> {
     let mut inputs: Vec<(&str, Group)> = Vec::new();
     let mut outputs: Vec<(&str, Group)> = Vec::new();
     let (mut yes, mut no) = (false, false);
@@ -716,7 +720,7 @@ fn grouped_with_qp(args: &[String], native_qp: bool) -> Result<Grouped<'_>, Refu
             .find(|(name, _)| *name == arg)
             .map(|(_, arity)| *arity)
             .or_else(|| {
-                (arg == "-i" || codec_option(arg).is_some() || native_qp && arg == "-qp")
+                (arg == "-i" || codec_option(arg).is_some() || native.contains(&arg))
                     .then_some(Arity::Value)
             });
         let Some(arity) = arity else {
@@ -817,21 +821,30 @@ pub fn parse(args: &[String]) -> Result<Command, Refusal> {
     parse_grouped(grouped(args)?)
 }
 
+/// The output's values of the options in [`NATIVE_H264`], the last of each.
 #[cfg(feature = "native-h264-encoder")]
-pub(super) fn native_h264(args: &[String]) -> Result<(Command, Option<String>), Refusal> {
-    let mut grouped = grouped_with_qp(args, true)?;
-    let mut qp = None;
+#[derive(Debug, Default)]
+pub(super) struct NativeH264Options {
+    pub qp: Option<String>,
+    pub gop: Option<String>,
+}
+
+#[cfg(feature = "native-h264-encoder")]
+pub(super) fn native_h264(args: &[String]) -> Result<(Command, NativeH264Options), Refusal> {
+    let mut grouped = grouped_with(args, &NATIVE_H264)?;
+    let mut native = NativeH264Options::default();
     if let [(_, options)] = grouped.outputs.as_mut_slice() {
         options.retain(|(option, value)| {
-            if *option == "-qp" {
-                qp = value.map(str::to_owned);
-                false
-            } else {
-                true
-            }
+            let slot = match *option {
+                "-qp" => &mut native.qp,
+                "-g" => &mut native.gop,
+                _ => return true,
+            };
+            *slot = value.map(str::to_owned);
+            false
         });
     }
-    Ok((parse_grouped(grouped)?, qp))
+    Ok((parse_grouped(grouped)?, native))
 }
 
 fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {

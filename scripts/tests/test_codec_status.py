@@ -299,7 +299,7 @@ def x264_results():
                     for label in 'ABCDE' for q in (22, 28)
                     for arm, count in (('native-candidate', 300), ('x264-medium', 100))]
     return {'candidate': 'a' * 40, 'baseline': None, 'host': {'cpu': 'Test CPU', 'logical_cpus': 4},
-            'quality': [], 'timing': timing, 'instructions': instructions, 'complete': True}
+            'quality': [], 'timing': timing, 'instructions': instructions, 'gop': 'default', 'complete': True}
 
 
 def timing_doc():
@@ -435,6 +435,11 @@ class Workflow(unittest.TestCase):
         self.assertIn('refs/heads/main', text)
         self.assertIn('candidate: ${{ needs.main.outputs.sha }}', text)
         self.assertIn('workflow_call:', (WORKFLOW.parent / 'h264-x264-reference.yml').read_text(encoding='utf-8'))
+
+    def test_the_weekly_x264_row_measures_only_the_default_gop_basis(self):
+        self.assertIn('gop32: false', WORKFLOW.read_text(encoding='utf-8'))
+        self.assertIn("fromJSON(inputs.gop32 && '[\"default\", \"32\"]' || '[\"default\"]')",
+                      (WORKFLOW.parent / 'h264-x264-reference.yml').read_text(encoding='utf-8'))
 
 
 if __name__ == '__main__':
