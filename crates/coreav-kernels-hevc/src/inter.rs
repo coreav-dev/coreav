@@ -853,53 +853,72 @@ fn combine(
     }
     #[cfg(any(feature = "scalar", not(target_arch = "x86_64")))]
     scalar_validation()?;
-    let width = output.width;
-    let height = output.height;
     let shift = weight.denom + 14 - depth.bits();
     let offset = i32::from(weight.offset) << (depth.bits() - 8);
-    let first_weight = i32::from(weight.weight);
-    if let Some((other_weight, other)) = second {
-        let second_weight = i32::from(other_weight.weight);
+    let combine = if let Some((other_weight, _)) = second {
         let other_offset = i32::from(other_weight.offset) << (depth.bits() - 8);
-        let bias = (offset + other_offset + 1) << shift;
-        for ((first, other), output) in first
-            .data
-            .chunks(first.stride)
-            .zip(other.data.chunks(other.stride))
-            .zip(output.data.chunks_mut(output.stride))
-            .take(height)
-        {
-            for ((&first, &other), output) in first
-                .get(..width)
-                .ok_or(Error::Buffer)?
-                .iter()
-                .zip(other.get(..width).ok_or(Error::Buffer)?)
-                .zip(output.get_mut(..width).ok_or(Error::Buffer)?)
-            {
-                let sample = (first * first_weight + other * second_weight + bias) >> (shift + 1);
-                *output = sample.clamp(0, max_sample) as u16;
-            }
+        Combine {
+            weights: [i32::from(weight.weight), i32::from(other_weight.weight)],
+            add: (offset + other_offset + 1) << shift,
+            shift: shift + 1,
+            offset: 0,
+            maximum: max_sample,
         }
     } else {
-        let rounding = 1 << (shift - 1);
-        for (first, output) in first
-            .data
-            .chunks(first.stride)
-            .zip(output.data.chunks_mut(output.stride))
-            .take(height)
-        {
-            for (&first, output) in first
-                .get(..width)
-                .ok_or(Error::Buffer)?
-                .iter()
-                .zip(output.get_mut(..width).ok_or(Error::Buffer)?)
-            {
-                let sample = ((first * first_weight + rounding) >> shift) + offset;
-                *output = sample.clamp(0, max_sample) as u16;
+        Combine {
+            weights: [i32::from(weight.weight), 0],
+            add: 1 << (shift - 1),
+            shift,
+            offset,
+            maximum: max_sample,
+        }
+    };
+    let second = second.map(|(_, other)| other);
+    #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
+    if let Some(vector) = super::simd::Avx2::detect() {
+        return vector.combine(combine, first, second, output);
+    }
+    let width = output.width;
+    let mut seconds = second.map(|other| other.data.chunks(other.stride));
+    for (first, output) in first
+        .data
+        .chunks(first.stride)
+        .zip(output.data.chunks_mut(output.stride))
+        .take(output.height)
+    {
+        let first = first.get(..width).ok_or(Error::Buffer)?;
+        let output = output.get_mut(..width).ok_or(Error::Buffer)?;
+        if let Some(rows) = seconds.as_mut() {
+            let other = rows
+                .next()
+                .and_then(|row| row.get(..width))
+                .ok_or(Error::Buffer)?;
+            for ((&first, &other), output) in first.iter().zip(other).zip(output) {
+                *output = combine.sample(first, other);
+            }
+        } else {
+            for (&first, output) in first.iter().zip(output) {
+                *output = combine.sample(first, 0);
             }
         }
     }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Combine {
+    pub(crate) weights: [i32; 2],
+    pub(crate) add: i32,
+    pub(crate) shift: u8,
+    pub(crate) offset: i32,
+    pub(crate) maximum: i32,
+}
+
+impl Combine {
+    pub(crate) fn sample(self, first: i32, second: i32) -> u16 {
+        let sum = first * self.weights[0] + second * self.weights[1] + self.add;
+        ((sum >> self.shift) + self.offset).clamp(0, self.maximum) as u16
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]

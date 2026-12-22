@@ -1,5 +1,6 @@
 use super::Avx2;
-use crate::{Error, Rect};
+use crate::inter::Combine;
+use crate::{Error, Rect, RectMut};
 use core::arch::x86_64::*;
 
 impl Avx2 {
@@ -11,6 +12,36 @@ impl Avx2 {
         maximum: i32,
     ) -> Result<(), Error> {
         unsafe { validate_predictors(first, second, minimum, maximum) }
+    }
+
+    pub(crate) fn combine(
+        self,
+        combine: Combine,
+        first: Rect<'_, i32>,
+        second: Option<Rect<'_, i32>>,
+        output: RectMut<'_, u16>,
+    ) -> Result<(), Error> {
+        let width = output.width;
+        let rows = output.data.chunks_mut(output.stride).take(output.height);
+        let mut firsts = first.data.chunks(first.stride);
+        let mut seconds = second.map(|other| other.data.chunks(other.stride));
+        for row in rows {
+            let destination = row.get_mut(..width).ok_or(Error::Buffer)?;
+            let first = firsts
+                .next()
+                .and_then(|row| row.get(..width))
+                .ok_or(Error::Buffer)?;
+            let second = match seconds.as_mut() {
+                Some(rows) => Some(
+                    rows.next()
+                        .and_then(|row| row.get(..width))
+                        .ok_or(Error::Buffer)?,
+                ),
+                None => None,
+            };
+            unsafe { combine_row(combine, first, second, destination) };
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -40,6 +71,43 @@ unsafe fn validate_predictors(
         }
     }
     Ok(())
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn combine_row(combine: Combine, first: &[i32], second: Option<&[i32]>, output: &mut [u16]) {
+    let first_weight = _mm256_set1_epi32(combine.weights[0]);
+    let second_weight = _mm256_set1_epi32(combine.weights[1]);
+    let add = _mm256_set1_epi32(combine.add);
+    let offset = _mm256_set1_epi32(combine.offset);
+    let maximum = _mm256_set1_epi32(combine.maximum);
+    let count = _mm_cvtsi32_si128(i32::from(combine.shift));
+    let lanes = output.len() / 8 * 8;
+    for x in (0..lanes).step_by(8) {
+        let mut sum = _mm256_mullo_epi32(
+            unsafe { _mm256_loadu_si256(first.as_ptr().add(x).cast()) },
+            first_weight,
+        );
+        if let Some(second) = second {
+            sum = _mm256_add_epi32(
+                sum,
+                _mm256_mullo_epi32(
+                    unsafe { _mm256_loadu_si256(second.as_ptr().add(x).cast()) },
+                    second_weight,
+                ),
+            );
+        }
+        let value = _mm256_add_epi32(_mm256_sra_epi32(_mm256_add_epi32(sum, add), count), offset);
+        let value = _mm256_min_epi32(_mm256_max_epi32(value, _mm256_setzero_si256()), maximum);
+        let packed = _mm256_packus_epi32(value, value);
+        let packed = _mm256_castsi256_si128(_mm256_permute4x64_epi64::<0x08>(packed));
+        unsafe { _mm_storeu_si128(output.as_mut_ptr().add(x).cast(), packed) };
+    }
+    for x in lanes..output.len() {
+        let other = second.and_then(|row| row.get(x)).copied().unwrap_or(0);
+        if let (Some(&sample), Some(value)) = (first.get(x), output.get_mut(x)) {
+            *value = combine.sample(sample, other);
+        }
+    }
 }
 
 #[inline]
