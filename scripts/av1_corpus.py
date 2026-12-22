@@ -4,13 +4,15 @@ CoreAV's native AV1 backend, by the method of bar 1 of docs/design/decode.md.
 
     av1_corpus.py fetch --dest DIR --shard I/N
         With the corpus store's read-only credentials: the `real` files of
-        corpus v1 whose video is AV1, in SHA-256 order, every Nth from the
+        corpus v1 with an AV1 video stream, in SHA-256 order, every Nth from the
         Ith, fetched into DIR as SHA256.EXT and checked against the SHA-256
         of the manifest.
 
     av1_corpus.py run --files DIR --decode-oracle PATH --ffmpeg PATH
                       --ffprobe PATH --out FILE [--timeout SECONDS]
-        Needs no credentials. The first 120 packets of each file go through
+        Needs no credentials. Of each file whose first video stream is AV1
+        (bar 1's set; the others are recorded as `other_codec` and counted
+        in neither denominator), the first 120 packets go through
         `decode-oracle --backend native`; the frames it returns below the
         cutoff must equal, in order, the first as many frames of the pinned
         FFmpeg's `framemd5` of the stream (scripts/thumbnail_oracle.py). A
@@ -69,9 +71,20 @@ def fetch(args):
     print(json.dumps({'selected': len(files), 'fetched': len(wanted)}))
 
 
+def first_video_codec(path, args):
+    r = subprocess.run([args.ffprobe, '-v', 'error', '-select_streams', 'v:0', '-show_entries',
+                        'stream=codec_name', '-of', 'csv=p=0', str(path)], capture_output=True, text=True,
+                       timeout=120, check=False, env=thumbnail_oracle.ENV)
+    return r.stdout.strip()
+
+
 def frames(path, args):
-    """Bar 1's comparison of one file, with a time limit on CoreAV's side."""
+    """Bar 1's comparison of one file, with a time limit on CoreAV's side.
+    Bar 1 takes a file whose first video stream is AV1; another is
+    `other_codec` and counts in neither denominator."""
     ext = path.suffix.lstrip('.').lower()
+    if first_video_codec(path, args) != 'av1':
+        return {'status': 'other_codec', 'compared': 0, 'equal': 0}
     try:
         r = subprocess.run([args.decode_oracle, str(path), '--packets', str(thumbnail_oracle.PACKETS),
                             '--backend', 'native'], capture_output=True, timeout=args.timeout,
@@ -115,6 +128,7 @@ def run(args):
 
 
 def counts(records):
+    records = [r for r in records if r['status'] != 'other_codec']
     return {
         'streams': len(records),
         'streams_agreeing': sum(r['status'] == 'agree' for r in records),
@@ -136,9 +150,10 @@ def summarize(args):
     total = counts(records)
     print(json.dumps(total))
     for r in records:
-        if r['status'] != 'agree':
+        if r['status'] not in ('agree', 'other_codec'):
             print(f"{r['sha256'][:12]}: {r['status']}, {r['equal']} of {r['compared']} frames equal")
-    if not records or total['streams_agreeing'] != total['streams'] or total['frames_agreeing'] != total['frames']:
+    print(f"{sum(r['status'] == 'other_codec' for r in records)} files whose first video stream is not AV1")
+    if not total['streams'] or total['streams_agreeing'] != total['streams'] or total['frames_agreeing'] != total['frames']:
         return 1
     return 0
 

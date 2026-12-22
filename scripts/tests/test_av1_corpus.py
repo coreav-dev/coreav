@@ -61,6 +61,11 @@ class Summary(unittest.TestCase):
     def test_fails_with_no_file(self):
         self.assertEqual(self.summarize([[], []]), 1)
 
+    def test_a_file_whose_first_video_is_not_av1_counts_in_neither_denominator(self):
+        other = dict(self.agree, status='other_codec', compared=0, equal=0)
+        self.assertEqual(self.summarize([[self.agree], [other]]), 0)
+        self.assertEqual(self.summarize([[other], [other]]), 1)
+
 
 if __name__ == '__main__':
     unittest.main()
