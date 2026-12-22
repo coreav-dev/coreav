@@ -6,7 +6,7 @@
 //! reconstruction read: block and transform geometry, mode and transform
 //! type mappings, the palette color contexts, the coefficient context
 //! offsets, the scans, the loop restoration limits, the quantizer lookups
-//! and matrices, and the intra prediction angles.
+//! and matrices, the intra prediction angles and the CDEF chroma directions.
 
 /// `BLOCK_INVALID`.
 pub(crate) const BLOCK_INVALID: usize = 22;
@@ -160,6 +160,10 @@ pub(crate) const SIG_COEF_CONTEXTS_EOB: usize = 4;
 pub(crate) const SIG_REF_DIFF_OFFSET_NUM: usize = 5;
 /// `SEG_LVL_SKIP`.
 pub(crate) const SEG_LVL_SKIP: usize = 6;
+/// `SEG_LVL_ALT_LF_Y_V`.
+pub(crate) const SEG_LVL_ALT_LF_Y_V: usize = 1;
+/// `NEARESTMV`.
+pub(crate) const NEARESTMV: usize = 14;
 /// `DELTA_Q_SMALL`.
 pub(crate) const DELTA_Q_SMALL: usize = 3;
 /// `DELTA_LF_SMALL`.
@@ -7693,3 +7697,16 @@ pub(crate) static QUANTIZER_MATRIX: [[[u8; 3344]; 2]; 15] = [
 /// `Mode_To_Angle`.
 #[rustfmt::skip]
 pub(crate) static MODE_TO_ANGLE: [u8; 13] = [0, 90, 180, 45, 135, 113, 157, 203, 67, 0, 0, 0, 0];
+
+/// `Cdef_Uv_Dir`.
+#[rustfmt::skip]
+pub(crate) static CDEF_UV_DIR: [[[u8; 8]; 2]; 2] = [
+    [
+        [0, 1, 2, 3, 4, 5, 6, 7],
+        [1, 2, 2, 2, 3, 4, 6, 0],
+    ],
+    [
+        [7, 0, 2, 4, 5, 6, 6, 6],
+        [0, 1, 2, 3, 4, 5, 6, 7],
+    ],
+];

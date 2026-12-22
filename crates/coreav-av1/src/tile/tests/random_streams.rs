@@ -1,8 +1,9 @@
 //! Random intra frames over every bit depth, subsampling, quantizer delta,
-//! quantizer matrix, segment quantizer and tool the sequence header
-//! enables, with and without screen content tools and intra block copy,
-//! written as whole streams whose every tile is encoded from random
-//! symbols the tile decoder asks for. Each stream that meets the
+//! quantizer matrix, segment quantizer, loop filter level, loop filter
+//! and CDEF setting and tool the sequence header enables, with and without
+//! screen content tools and intra block copy, written as whole streams
+//! whose every tile is encoded from random symbols the tile decoder asks
+//! for. Each stream that meets the
 //! range requirements of section 7.13.2 must read back through the parser
 //! to the samples its encoding reconstructed, and damaged tiles must fail
 //! with a symbol error, never a reconstruction one. With
@@ -14,6 +15,7 @@ use crate::Limits;
 use crate::bits::BitReader;
 use crate::cdf::DEFAULT_INTRABC_CDF;
 use crate::error::Error;
+use crate::filter::loop_filter_and_cdef;
 use crate::frame::FrameHeader;
 use crate::parser::{FrameSamples, Obu, Parser};
 use crate::picture::Picture;
@@ -23,6 +25,10 @@ use crate::symbol::tests::Encoder;
 use crate::symbol::{SymbolDecoder, Symbols};
 use crate::tile::{FrameBlocks, decode_tile};
 use coreav_kernels_av1::conformance_broken;
+
+/// The `loop_filter_ref_deltas` and `loop_filter_mode_deltas` a frame
+/// updates, by index.
+type LfDeltas = ([Option<i32>; 8], [Option<i32>; 2]);
 
 #[derive(Clone, Debug)]
 struct Cfg {
@@ -48,6 +54,20 @@ struct Cfg {
     delta_q_res: Option<u32>,
     screen_content: bool,
     intrabc: bool,
+    /// `delta_lf_res` and `delta_lf_multi`.
+    delta_lf: Option<(u32, bool)>,
+    /// `loop_filter_level`.
+    lf_level: [u32; 4],
+    lf_sharpness: u32,
+    /// `loop_filter_delta_enabled`, with the reference and mode deltas
+    /// it updates when `loop_filter_delta_update`.
+    lf_deltas: Option<Option<LfDeltas>>,
+    enable_cdef: bool,
+    cdef_damping_minus_3: u32,
+    cdef_bits: u32,
+    /// `cdef_y_pri_strength`, `cdef_y_sec_strength`,
+    /// `cdef_uv_pri_strength` and `cdef_uv_sec_strength` as read.
+    cdef_strengths: [[u32; 4]; 8],
 }
 
 fn rand_cfg(rng: &mut Rng) -> Cfg {
@@ -79,10 +99,14 @@ fn rand_cfg(rng: &mut Rng) -> Cfg {
             };
         }
     }
-    let big = rng.chance(5);
+    let (max_w, max_h, max_tiles_log2) = match rng.below(25) {
+        0 => (1100, 700, 5),
+        1..=5 => (300, 200, 3),
+        _ => (90, 90, 3),
+    };
     let mut c = Cfg {
-        w: 1 + rng.below(if big { 300 } else { 90 }) as u32,
-        h: 1 + rng.below(if big { 200 } else { 90 }) as u32,
+        w: 1 + rng.below(max_w) as u32,
+        h: 1 + rng.below(max_h) as u32,
         sb128: rng.chance(2),
         filter_intra: rng.chance(3) || !rng.chance(3),
         edge: !rng.chance(4),
@@ -98,7 +122,10 @@ fn rand_cfg(rng: &mut Rng) -> Cfg {
             let mut q = || [0, 14, 15, rng.below(16) as u32][rng.below(4) as usize];
             (q(), q(), q())
         }),
-        tiles: (rng.below(3) as u32, rng.below(3) as u32),
+        tiles: (
+            rng.below(max_tiles_log2) as u32,
+            rng.below(max_tiles_log2) as u32,
+        ),
         tx_mode_select: !rng.chance(3),
         reduced_tx_set: rng.chance(4),
         disable_cdf_update: rng.chance(4),
@@ -117,11 +144,59 @@ fn rand_cfg(rng: &mut Rng) -> Cfg {
                 }
             }
             v.push((7, 0, rng.below(60) as i32 - 30));
+            for s in 0..8 {
+                for feature in 1..5 {
+                    if rng.chance(3) {
+                        let val = [-63, 63, rng.below(127) as i32 - 63][rng.below(3) as usize];
+                        v.push((s, feature, val));
+                    }
+                }
+            }
             v
         } else {
             Vec::new()
         },
         delta_q_res: rng.chance(3).then(|| rng.below(4) as u32),
+        delta_lf: rng.chance(2).then(|| (rng.below(4) as u32, rng.chance(2))),
+        lf_level: if rng.chance(5) {
+            [0; 4]
+        } else {
+            let mut level = || [0, 63, 1 + rng.below(62) as u32][rng.below(3) as usize];
+            [level(), level(), level(), level()]
+        },
+        lf_sharpness: rng.below(8) as u32,
+        lf_deltas: rng.chance(2).then(|| {
+            rng.chance(2).then(|| {
+                let mut delta = || {
+                    rng.chance(2)
+                        .then(|| [-64, 63, rng.below(128) as i32 - 64][rng.below(3) as usize])
+                };
+                (
+                    [
+                        delta(),
+                        delta(),
+                        delta(),
+                        delta(),
+                        delta(),
+                        delta(),
+                        delta(),
+                        delta(),
+                    ],
+                    [delta(), delta()],
+                )
+            })
+        }),
+        enable_cdef: !rng.chance(5),
+        cdef_damping_minus_3: rng.below(4) as u32,
+        cdef_bits: rng.below(4) as u32,
+        cdef_strengths: std::array::from_fn(|_| {
+            [
+                rng.below(16) as u32,
+                rng.below(4) as u32,
+                rng.below(16) as u32,
+                rng.below(4) as u32,
+            ]
+        }),
         screen_content: rng.chance(2),
         intrabc: !rng.chance(3),
     };
@@ -149,7 +224,7 @@ fn seq_fields(c: &Cfg) -> Vec<(u32, u32)> {
         (u32::from(c.filter_intra), 1),
         (u32::from(c.edge), 1),
         (0, 1),
-        (0, 1),
+        (u32::from(c.enable_cdef), 1),
         (0, 1),
         (u32::from(c.high), 1),
     ];
@@ -293,7 +368,10 @@ fn frame_fields(
         if let Some(res) = c.delta_q_res {
             f.push((res, 2));
             if !intrabc {
-                f.push((0, 1));
+                f.push((u32::from(c.delta_lf.is_some()), 1));
+                if let Some((lf_res, multi)) = c.delta_lf {
+                    f.extend([(lf_res, 2), (u32::from(multi), 1)]);
+                }
             }
         }
     }
@@ -302,7 +380,32 @@ fn frame_fields(
         .unwrap_or(true);
     if !lossless {
         if !intrabc {
-            f.extend([(0, 6), (0, 6), (0, 3), (0, 1)]);
+            let [l0, l1, l2, l3] = c.lf_level;
+            f.extend([(l0, 6), (l1, 6)]);
+            if planes > 1 && (l0 != 0 || l1 != 0) {
+                f.extend([(l2, 6), (l3, 6)]);
+            }
+            f.extend([(c.lf_sharpness, 3), (u32::from(c.lf_deltas.is_some()), 1)]);
+            if let Some(update) = c.lf_deltas {
+                f.push((u32::from(update.is_some()), 1));
+                if let Some((refs, modes)) = update {
+                    for delta in refs.iter().chain(&modes) {
+                        f.push((u32::from(delta.is_some()), 1));
+                        if let Some(d) = delta {
+                            f.push(((*d as u32) & 0x7f, 7));
+                        }
+                    }
+                }
+            }
+            if c.enable_cdef {
+                f.extend([(c.cdef_damping_minus_3, 2), (c.cdef_bits, 2)]);
+                for s in c.cdef_strengths.iter().take(1 << c.cdef_bits) {
+                    f.extend([(s[0], 4), (s[1], 2)]);
+                    if planes > 1 {
+                        f.extend([(s[2], 4), (s[3], 2)]);
+                    }
+                }
+            }
         }
         f.push((u32::from(c.tx_mode_select), 1));
     }
@@ -443,6 +546,8 @@ fn build_from(rng: &mut Rng, c: Cfg) -> Option<Frame> {
     if broken {
         return None;
     }
+    loop_filter_and_cdef(&seq, &hdr, &written, &mut samples)
+        .expect("the in-loop filters refuse a frame its tiles reconstructed");
     let mut frame = bits(&ff);
     let n = tiles.len();
     if n > 1 {
@@ -751,10 +856,29 @@ fn damaged_tiles_fail_with_symbol_errors_never_reconstruction_ones() {
     }
 }
 
+#[test]
+fn streams_with_flipped_bits_decode_or_fail_without_panicking() {
+    let mut rng = Rng(0xf11b_0000_0000_0004);
+    for frame in frames(4, 30) {
+        for _ in 0..20 {
+            let mut stream = frame.stream.clone();
+            for _ in 0..1 + rng.below(6) {
+                let at = rng.below(stream.len() as u64) as usize;
+                stream[at] ^= 1 << rng.below(8);
+            }
+            let mut parser = Parser::new(Limits::default());
+            let mut rest = stream.as_slice();
+            while let Some(Ok((_, used))) = (!rest.is_empty()).then(|| parser.read_obu(rest)) {
+                rest = rest.get(used.max(1)..).unwrap_or_default();
+            }
+        }
+    }
+}
+
 /// Writes `COREAV_AV1_RANDOM_COUNT` random frames (default 200) from
 /// `COREAV_AV1_RANDOM_SEED` (default 1) into the directory
 /// `COREAV_AV1_RANDOM_OUT`, each as a one-frame IVF file named
-/// `filters-off-random-<seed>-<n>.ivf`, and fails unless reading them back
+/// `filtered-random-<seed>-<n>.ivf`, and fails unless reading them back
 /// predicts palettes and intra block copies and inverse transforms
 /// coefficients of every transform type in intra block copy blocks, the
 /// only blocks of intra frames with flipped and one-dimensional ADSTs.
@@ -800,7 +924,7 @@ fn write_random_streams() {
     );
     for (n, frame) in frames.iter().enumerate() {
         std::fs::write(
-            dir.join(format!("filters-off-random-{seed}-{n:04}.ivf")),
+            dir.join(format!("filtered-random-{seed}-{n:04}.ivf")),
             ivf(frame),
         )
         .unwrap();
