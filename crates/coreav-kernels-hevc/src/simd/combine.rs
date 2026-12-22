@@ -21,27 +21,7 @@ impl Avx2 {
         second: Option<Rect<'_, i32>>,
         output: RectMut<'_, u16>,
     ) -> Result<(), Error> {
-        let width = output.width;
-        let rows = output.data.chunks_mut(output.stride).take(output.height);
-        let mut firsts = first.data.chunks(first.stride);
-        let mut seconds = second.map(|other| other.data.chunks(other.stride));
-        for row in rows {
-            let destination = row.get_mut(..width).ok_or(Error::Buffer)?;
-            let first = firsts
-                .next()
-                .and_then(|row| row.get(..width))
-                .ok_or(Error::Buffer)?;
-            let second = match seconds.as_mut() {
-                Some(rows) => Some(
-                    rows.next()
-                        .and_then(|row| row.get(..width))
-                        .ok_or(Error::Buffer)?,
-                ),
-                None => None,
-            };
-            unsafe { combine_row(combine, first, second, destination) };
-        }
-        Ok(())
+        unsafe { combine_block(combine, first, second, output) }
     }
 
     #[cfg(test)]
@@ -73,6 +53,37 @@ unsafe fn validate_predictors(
     Ok(())
 }
 
+#[target_feature(enable = "avx2")]
+unsafe fn combine_block(
+    combine: Combine,
+    first: Rect<'_, i32>,
+    second: Option<Rect<'_, i32>>,
+    output: RectMut<'_, u16>,
+) -> Result<(), Error> {
+    let width = output.width;
+    let rows = output.data.chunks_mut(output.stride).take(output.height);
+    let mut firsts = first.data.chunks(first.stride);
+    let mut seconds = second.map(|other| other.data.chunks(other.stride));
+    for row in rows {
+        let destination = row.get_mut(..width).ok_or(Error::Buffer)?;
+        let first = firsts
+            .next()
+            .and_then(|row| row.get(..width))
+            .ok_or(Error::Buffer)?;
+        let second = match seconds.as_mut() {
+            Some(rows) => Some(
+                rows.next()
+                    .and_then(|row| row.get(..width))
+                    .ok_or(Error::Buffer)?,
+            ),
+            None => None,
+        };
+        unsafe { combine_row(combine, first, second, destination) };
+    }
+    Ok(())
+}
+
+#[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn combine_row(combine: Combine, first: &[i32], second: Option<&[i32]>, output: &mut [u16]) {
     let first_weight = _mm256_set1_epi32(combine.weights[0]);

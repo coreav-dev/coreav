@@ -64,50 +64,87 @@ fn pairs(filter: &[i32]) -> [i32; 4] {
 
 #[target_feature(enable = "avx2")]
 unsafe fn block(sources: &[&[u16]], taps: Taps, output: RectMut<'_, i32>) {
-    let width = output.width;
-    let stride = output.stride;
-    let destination = output.data.as_mut_ptr();
     match (taps.x_pairs, taps.y_pairs) {
         (0, 0) => {
             for (y, row) in sources.iter().enumerate() {
-                unsafe { copy_row(row, destination.add(y * stride), width, taps.internal_shift) };
-            }
-        }
-        (_, 0) => {
-            for (y, row) in sources.iter().enumerate() {
-                let sums = Sums::horizontal(row, taps.x, taps.x_pairs);
-                unsafe { sums.store_i32(destination.add(y * stride), width, taps.first_shift) };
-            }
-        }
-        (0, _) => {
-            for (y, rows) in sources.windows(2 * taps.y_pairs).enumerate() {
-                let sums = Sums::vertical(rows, taps.y, taps.y_pairs);
-                unsafe { sums.store_i32(destination.add(y * stride), width, taps.first_shift) };
-            }
-        }
-        _ => {
-            let mut ring = [[0i16; WIDTH]; RING];
-            let span = 2 * taps.y_pairs;
-            for (index, row) in sources.iter().enumerate() {
-                let Some(slot) = ring.get_mut(index % RING) else {
-                    return;
+                unsafe {
+                    copy_row(
+                        row,
+                        output.data.as_mut_ptr().add(y * output.stride),
+                        output.width,
+                        taps.internal_shift,
+                    )
                 };
-                let sums = Sums::horizontal(row, taps.x, taps.x_pairs);
-                unsafe { sums.store_i16(slot, width, taps.first_shift) };
-                let Some(y) = (index + 1).checked_sub(span) else {
-                    continue;
-                };
-                let mut rows: [&[i16]; RING] = [&[]; RING];
-                for (j, row) in rows.iter_mut().enumerate().take(span) {
-                    *row = ring
-                        .get((y + j) % RING)
-                        .and_then(|row| row.get(..width))
-                        .unwrap_or(&[]);
-                }
-                let sums = Sums::vertical(rows.get(..span).unwrap_or(&[]), taps.y, taps.y_pairs);
-                unsafe { sums.store_i32(destination.add(y * stride), width, 6) };
             }
         }
+        (2, 0) => unsafe { horizontal::<2>(sources, taps, output) },
+        (4, 0) => unsafe { horizontal::<4>(sources, taps, output) },
+        (0, 2) => unsafe { vertical::<2>(sources, taps, output) },
+        (0, 4) => unsafe { vertical::<4>(sources, taps, output) },
+        (2, 2) => unsafe { two_axis::<2, 2>(sources, taps, output) },
+        (2, 4) => unsafe { two_axis::<2, 4>(sources, taps, output) },
+        (4, 2) => unsafe { two_axis::<4, 2>(sources, taps, output) },
+        _ => unsafe { two_axis::<4, 4>(sources, taps, output) },
+    }
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn horizontal<const P: usize>(sources: &[&[u16]], taps: Taps, output: RectMut<'_, i32>) {
+    let destination = output.data.as_mut_ptr();
+    for (y, row) in sources.iter().enumerate() {
+        let sums = Sums::<_, P>::horizontal(row, taps.x);
+        unsafe {
+            sums.store_i32(
+                destination.add(y * output.stride),
+                output.width,
+                taps.first_shift,
+            )
+        };
+    }
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn vertical<const P: usize>(sources: &[&[u16]], taps: Taps, output: RectMut<'_, i32>) {
+    let destination = output.data.as_mut_ptr();
+    for (y, rows) in sources.windows(2 * P).enumerate() {
+        let sums = Sums::<_, P>::vertical(rows, taps.y);
+        unsafe {
+            sums.store_i32(
+                destination.add(y * output.stride),
+                output.width,
+                taps.first_shift,
+            )
+        };
+    }
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn two_axis<const X: usize, const Y: usize>(
+    sources: &[&[u16]],
+    taps: Taps,
+    output: RectMut<'_, i32>,
+) {
+    let width = output.width;
+    let destination = output.data.as_mut_ptr();
+    let mut ring = [[0i16; WIDTH]; RING];
+    for (index, row) in sources.iter().enumerate() {
+        let Some(slot) = ring.get_mut(index % RING) else {
+            return;
+        };
+        let sums = Sums::<_, X>::horizontal(row, taps.x);
+        unsafe { sums.store_i16(slot, width, taps.first_shift) };
+        let Some(y) = (index + 1).checked_sub(2 * Y) else {
+            continue;
+        };
+        let mut rows: [&[i16]; RING] = [&[]; RING];
+        for (j, row) in rows.iter_mut().enumerate().take(2 * Y) {
+            *row = ring
+                .get((y + j) % RING)
+                .and_then(|row| row.get(..width))
+                .unwrap_or(&[]);
+        }
+        let sums = Sums::<_, Y>::vertical(rows.get(..2 * Y).unwrap_or(&[]), taps.y);
+        unsafe { sums.store_i32(destination.add(y * output.stride), width, 6) };
     }
 }
 
@@ -141,40 +178,28 @@ impl Sample for i16 {
     }
 }
 
-enum Sums<'a, T> {
+enum Sums<'a, T, const P: usize> {
     Horizontal {
         row: &'a [T],
         weights: [i32; 4],
-        pairs: usize,
     },
     Vertical {
         rows: &'a [&'a [T]],
         weights: [i32; 4],
-        pairs: usize,
     },
 }
 
-impl<'a, T: Sample> Sums<'a, T> {
-    fn horizontal(row: &'a [T], weights: [i32; 4], pairs: usize) -> Self {
-        Self::Horizontal {
-            row,
-            weights,
-            pairs,
-        }
+impl<'a, T: Sample, const P: usize> Sums<'a, T, P> {
+    fn horizontal(row: &'a [T], weights: [i32; 4]) -> Self {
+        Self::Horizontal { row, weights }
     }
 
-    fn vertical(rows: &'a [&'a [T]], weights: [i32; 4], pairs: usize) -> Self {
-        Self::Vertical {
-            rows,
-            weights,
-            pairs,
-        }
+    fn vertical(rows: &'a [&'a [T]], weights: [i32; 4]) -> Self {
+        Self::Vertical { rows, weights }
     }
 
     fn pairs(&self) -> usize {
-        match self {
-            Self::Horizontal { pairs, .. } | Self::Vertical { pairs, .. } => *pairs,
-        }
+        P
     }
 
     fn weight(&self, pair: usize) -> i32 {
