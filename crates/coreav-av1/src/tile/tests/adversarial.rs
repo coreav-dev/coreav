@@ -9,6 +9,7 @@
 use super::{Config, Rng, headers};
 use crate::error::{Error, LimitKind, Result};
 use crate::frame::FrameHeader;
+use crate::recon::Samples;
 use crate::sequence::SequenceHeader;
 use crate::symbol::tests::Encoder;
 use crate::symbol::{SymbolDecoder, Symbols};
@@ -64,7 +65,8 @@ impl Symbols for Biased {
 fn decode(seq: &SequenceHeader, hdr: &FrameHeader, tile: &[u8], tile_num: u32) -> Result<()> {
     let mut blocks = FrameBlocks::new(hdr.size.mi_rows as usize, hdr.size.mi_cols as usize)?;
     let sd = SymbolDecoder::init_symbol(tile, hdr.disable_cdf_update);
-    decode_tile(sd, seq, hdr, &mut blocks, tile_num)?.exit_symbol()
+    let mut samples = Samples::new(seq, hdr)?;
+    decode_tile(sd, seq, hdr, &mut blocks, &mut samples, tile_num)?.exit_symbol()
 }
 
 fn random_config(rng: &mut Rng, big: bool) -> Config {
@@ -156,6 +158,7 @@ fn extreme_and_damaged_tiles_never_panic() {
         let seed = rng.next();
         let (rows, cols) = (hdr.size.mi_rows as usize, hdr.size.mi_cols as usize);
         let mut written = FrameBlocks::new(rows, cols).unwrap();
+        let mut samples = Samples::new(&seq, &hdr).unwrap();
         for tile_num in 0..hdr.tile_info.num_tiles() {
             let encoder = Biased {
                 encoder: Encoder::new(),
@@ -164,7 +167,9 @@ fn extreme_and_damaged_tiles_never_panic() {
                 policy,
                 budget: 200_000,
             };
-            let Ok(encoded) = decode_tile(encoder, &seq, &hdr, &mut written, tile_num) else {
+            let Ok(encoded) =
+                decode_tile(encoder, &seq, &hdr, &mut written, &mut samples, tile_num)
+            else {
                 break;
             };
             if encoded.budget == 0 {

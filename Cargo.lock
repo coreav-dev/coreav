@@ -232,6 +232,8 @@ dependencies = [
 name = "coreav-av1"
 version = "0.0.1"
 dependencies = [
+ "coreav-kernels-av1",
+ "md-5",
  "serde_json",
 ]
 
@@ -472,6 +474,10 @@ dependencies = [
 
 [[package]]
 name = "coreav-kernels-audio"
+version = "0.0.1"
+
+[[package]]
+name = "coreav-kernels-av1"
 version = "0.0.1"
 
 [[package]]

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""AV1 milestone 1 and 2 gates (docs/design/av1-decoder.md, "Gate G1" and
-"Gate G2"): every syntax element CoreAV's OBU reader reads, every frame
-header's sizes and every frame a stream shows, compared with the pinned
-oracle; and the tiles of every intra frame, decoded through their exit
-process.
+"""AV1 milestone 1 to 3 gates (docs/design/av1-decoder.md, "Gate G1",
+"Gate G2" and "Gate G3"): every syntax element CoreAV's OBU reader reads,
+every frame header's sizes and every frame a stream shows, compared with
+the pinned oracle; the tiles of every intra frame, decoded through their
+exit process; and the samples of every intra frame they reconstruct,
+compared with the oracle's frame MD5s.
 
     av1_headers.py fetch --out DIR
     av1_headers.py generate --oracle-bin DIR --out DIR
@@ -15,11 +16,16 @@ crates/coreav-av1/tests/data/vectors.json with their MD5 lists, keeping
 files already there, and checks each against the manifest's SHA-256.
 `generate` encodes the registered recipes (RECIPES) with the oracle's AV1
 encoder. `oracle` records, for each stream, the oracle's `trace_headers`
-log and its `ffprobe -show_frames` list. `compare` runs the native example
-(`crates/coreav-av1/examples/headers.rs`) on each stream and compares; it
-writes a JSON summary and exits 1 when any stream differs or no tile is
-decoded. Intra frames whose tiles the native reader does not decode yet are
-counted and listed by stream and frame. Python standard library only.
+log, its `ffprobe -show_frames` list and its `framemd5` list. `compare`
+runs the native example (`crates/coreav-av1/examples/headers.rs`) on each
+stream and compares; it writes a JSON summary and exits 1 when any stream
+differs or no tile is decoded, and with --require-pictures when no frame's
+samples were compared. Each frame whose samples the native decoder gives
+out must have the oracle's MD5; in the streams of FILTERS_OFF, whose
+in-loop filters are off, every intra frame must, except those that allow
+screen content tools. Intra frames whose tiles or samples are not compared
+are counted and listed by stream, frame and reason. Python standard
+library only.
 """
 
 import argparse
@@ -44,6 +50,13 @@ WIDE = ('-f', 'lavfi', '-i', 'testsrc2=size=1280x720:rate=25', '-frames:v', '6')
 SVT = ('-c:v', 'libsvtav1', '-preset', '10')
 SMALL = ('-f', 'lavfi', '-i', 'testsrc2=size=176x144:rate=25', '-frames:v', '6')
 AOM = ('-c:v', 'libaom-av1', '-cpu-used', '6')
+# Sources and settings of the streams whose in-loop filters are off, every
+# frame a key frame.
+FRACTAL = ('-f', 'lavfi', '-i', 'mandelbrot=size=352x288:rate=25', '-frames:v', '4')
+NOISY = ('-f', 'lavfi', '-i', 'testsrc2=size=352x288:rate=25', '-vf', 'noise=alls=30:allf=t', '-frames:v', '4')
+INTRA_OFF = 'enable-dlf=0:enable-cdef=0:enable-restoration=0:keyint=1:scm=0'
+SMALL_NOISY = ('-f', 'lavfi', '-i', 'testsrc2=size=176x144:rate=25', '-vf', 'noise=alls=30:allf=t', '-frames:v', '3')
+AOM_INTRA_OFF = ('-g', '1', '-aom-params', 'loopfilter-control=0:enable-cdef=0:enable-restoration=0')
 
 # Each recipe reaches syntax the published test vectors use rarely or not
 # at all. A recipe that fails to encode fails the gate.
@@ -84,7 +97,35 @@ RECIPES = {
     'no-order-hint': SMALL + AOM + ('-aom-params', 'reduced-tx-type-set=1:enable-order-hint=0'),
     'segmentation': SMALL + AOM + ('-aom-params', 'aq-mode=1'),
     'delta-lf': SMALL + AOM + ('-aom-params', 'delta-lf-mode=1:cdf-update-mode=0'),
+    'filters-off-intra': SOURCE + SVT + ('-svtav1-params', INTRA_OFF),
+    'filters-off-preset-2': FRACTAL + ('-c:v', 'libsvtav1', '-preset', '2', '-svtav1-params', INTRA_OFF),
+    'filters-off-preset-5': NOISY + ('-c:v', 'libsvtav1', '-preset', '5', '-svtav1-params', INTRA_OFF),
+    'filters-off-crf-5': FRACTAL + SVT + ('-crf', '5', '-svtav1-params', INTRA_OFF),
+    'filters-off-crf-63': FRACTAL + SVT + ('-crf', '63', '-svtav1-params', INTRA_OFF),
+    'filters-off-10-bit': NOISY + ('-pix_fmt', 'yuv420p10le', '-c:v', 'libsvtav1', '-preset', '3', '-crf', '20',
+                                   '-svtav1-params', INTRA_OFF),
+    'filters-off-quantizer-matrices': FRACTAL + SVT + (
+        '-svtav1-params', INTRA_OFF + ':enable-qm=1:qm-min=0:qm-max=15'),
+    'filters-off-lossless': NOISY + SVT + ('-svtav1-params', 'lossless=1:keyint=1:scm=0'),
+    'filters-off-superblock-128': NOISY + ('-c:v', 'libsvtav1', '-preset', '4', '-svtav1-params',
+                                           INTRA_OFF + ':sb-size=128'),
+    'filters-off-tiles': ('-f', 'lavfi', '-i', 'mandelbrot=size=1280x720:rate=25', '-frames:v', '2') + SVT + (
+        '-svtav1-params', INTRA_OFF + ':tile-columns=2:tile-rows=2'),
+    'filters-off-odd-size': ('-f', 'lavfi', '-i', 'mandelbrot=size=342x270:rate=25', '-frames:v', '3') + SVT + (
+        '-svtav1-params', INTRA_OFF),
+    'filters-off-tiny': ('-f', 'lavfi', '-i', 'testsrc2=size=66x34:rate=25', '-frames:v', '3') + SVT + (
+        '-svtav1-params', INTRA_OFF),
+    'filters-off-delta-q': NOISY + SVT + ('-svtav1-params', INTRA_OFF + ':aq-mode=1'),
+    'filters-off-aom': SMALL_NOISY + ('-c:v', 'libaom-av1', '-cpu-used', '2') + AOM_INTRA_OFF,
+    'filters-off-444': SMALL_NOISY + ('-pix_fmt', 'yuv444p') + AOM + AOM_INTRA_OFF,
+    'filters-off-gbr': SMALL_NOISY + ('-pix_fmt', 'gbrp') + AOM + AOM_INTRA_OFF,
+    'filters-off-422-10-bit': SMALL_NOISY + ('-pix_fmt', 'yuv422p10le') + AOM + AOM_INTRA_OFF,
+    'filters-off-12-bit': SMALL_NOISY + ('-pix_fmt', 'yuv420p12le') + AOM + AOM_INTRA_OFF,
+    'filters-off-monochrome': SMALL_NOISY + ('-pix_fmt', 'gray') + AOM + AOM_INTRA_OFF,
 }
+# The recipes whose in-loop filters are off (gate G3): each of their intra
+# frames must equal the oracle's, unless it allows screen content tools.
+FILTERS_OFF = {name for name in RECIPES if name.startswith('filters-off')}
 
 # Native names that the oracle's trace prints with a value of its own
 # derivation, under the name given: only their position and bits are
@@ -186,6 +227,9 @@ def record_oracle(args):
         frames = run([str(ffprobe), '-v', 'error', '-select_streams', 'v:0', '-show_entries',
                       'frame=width,height,pix_fmt', '-of', 'json', stream])
         (out / f'{key}.frames.json').write_bytes(frames.stdout)
+        md5s = run([str(ffmpeg), '-hide_banner', '-nostdin', '-loglevel', 'error', '-i', stream, '-map', '0:v:0',
+                    '-fps_mode', 'passthrough', '-f', 'framemd5', '-'])
+        (out / f'{key}.framemd5').write_bytes(md5s.stdout)
         if stream.endswith('.mkv'):
             # The native reader takes IVF; the packets are copied unchanged.
             run([str(ffmpeg), '-hide_banner', '-nostdin', '-loglevel', 'error', '-y', '-i', stream,
@@ -222,8 +266,10 @@ def oracle_trace(text):
 
 def native_output(text, delimiters=True):
     """The native reader's record; without the temporal delimiters' elements
-    if not `delimiters`."""
-    elements, frames, shown, tiles = [], [], [], []
+    if not `delimiters`. Each shown frame comes with the index of the frame
+    header it completes, or None when `show_existing_frame` shows it; each
+    frame's samples are its state and the MD5 of final samples."""
+    elements, frames, shown, tiles, samples = [], [], [], [], {}
     error = None
     unit = -1
     obu = None
@@ -243,13 +289,17 @@ def native_output(text, delimiters=True):
         elif kind == 'frame':
             frames.append(tuple(int(v) for v in rest.split(' ')))
         elif kind == 'shown':
-            shown.append((unit, tuple(int(v) for v in rest.split(' '))))
+            fields = tuple(int(v) for v in rest.split(' '))
+            shown.append((unit, fields, None if fields[6] else len(frames) - 1))
         elif kind == 'tiles':
             first, last, data = rest.split(' ')
             tiles.append((len(frames) - 1, int(last) - int(first) + 1, data))
+        elif kind == 'samples':
+            state, _, md5 = rest.partition(' ')
+            samples[len(frames) - 1] = (state, md5 or None)
         elif kind == 'error':
             error = rest
-    return elements, frames, shown, tiles, error
+    return elements, frames, shown, tiles, samples, error
 
 
 def pixel_format(bit_depth, ssx, ssy, mono, matrix):
@@ -325,11 +375,51 @@ def tile_dispositions(frames, tiles):
 
 def shown_frames(shown):
     """The frame the oracle outputs for each temporal unit: the last one
-    shown, which is the highest spatial layer."""
+    shown, which is the highest spatial layer, with the index of the frame
+    header it completes (None for `show_existing_frame`)."""
     by_unit = {}
-    for unit, frame in shown:
-        by_unit[unit] = frame
+    for unit, frame, source in shown:
+        by_unit[unit] = (frame, source)
     return [by_unit[u] for u in sorted(by_unit)]
+
+
+def framemd5(text):
+    """The MD5 of each frame of a `framemd5` list, in order."""
+    return [line.rsplit(',', 1)[-1].strip() for line in text.splitlines() if line.strip() and not line.startswith('#')]
+
+
+def picture_dispositions(dispositions, samples, outputs, oracle_md5s, filters_off):
+    """The number of intra frames whose samples equal the oracle's, the
+    intra frames not compared with why, and the problems found. `outputs`
+    are the shown frames' sources (shown_frames), whose MD5s are
+    `oracle_md5s` in order. In a stream whose in-loop filters are off, an
+    intra frame that is not compared is a problem unless it allows screen
+    content tools."""
+    output_of = {source: i for i, source in enumerate(outputs) if source is not None}
+    equal, listed, problems = 0, [], []
+    for frame, data in sorted(dispositions.items()):
+        if data == 'inter-frame':
+            continue
+        if data != 'decoded':
+            listed.append((frame, data))
+            continue
+        state, md5 = samples.get(frame, (None, None))
+        if state == 'final' and frame in output_of:
+            i = output_of[frame]
+            theirs = oracle_md5s[i] if i < len(oracle_md5s) else None
+            if md5 is not None and md5 == theirs:
+                equal += 1
+            else:
+                problems.append(f'frame {frame} (output {i}): samples MD5 {md5}, oracle {theirs}')
+            continue
+        reason = {'final': 'not shown', 'unfiltered': 'in-loop filters'}.get(state)
+        if reason is None:
+            problems.append(f'frame {frame}: tiles decoded but samples {state}')
+        elif filters_off:
+            problems.append(f'frame {frame}: {reason} in a stream whose in-loop filters are off')
+        else:
+            listed.append((frame, reason))
+    return equal, listed, problems
 
 
 def compare_stream(native_bin, oracle_out, stream):
@@ -341,7 +431,7 @@ def compare_stream(native_bin, oracle_out, stream):
     remuxed = oracle_out / f'{key}.ivf'
     native_input = str(remuxed) if remuxed.exists() else stream
     result = subprocess.run([str(native_bin), native_input], capture_output=True, timeout=TIMEOUT, text=True)
-    elements, frames, shown, tiles, error = native_output(result.stdout, delimiters=not remuxed.exists())
+    elements, frames, shown, tiles, samples, error = native_output(result.stdout, delimiters=not remuxed.exists())
     problems = []
     if result.returncode != 0 or error:
         problems.append(f'native reader refused the stream: {error or result.stderr.strip()[:200]}')
@@ -360,13 +450,21 @@ def compare_stream(native_bin, oracle_out, stream):
                      min(len(frames), len(o_frames)))
         problems.append(f'frame headers: {len(frames)} native, {len(o_frames)} oracle; first difference '
                         f'at {first}: {frames[first:first + 1]} against {o_frames[first:first + 1]}')
-    got = [(f[0], f[1], pixel_format(f[2], f[3], f[4], f[5], f[9])) for f in shown_frames(shown)]
+    outputs = shown_frames(shown)
+    got = [(f[0], f[1], pixel_format(f[2], f[3], f[4], f[5], f[9])) for f, _ in outputs]
     expected = [(f['width'], f['height'], f['pix_fmt']) for f in probe.get('frames', [])]
     if got != expected:
         first = next((i for i, (a, b) in enumerate(zip(got, expected)) if a != b),
                      min(len(got), len(expected)))
         problems.append(f'shown frames: {len(got)} native, {len(expected)} oracle; first difference '
                         f'at {first}: {got[first:first + 1]} against {expected[first:first + 1]}')
+    oracle_md5s = framemd5((oracle_out / f'{key}.framemd5').read_text())
+    if len(oracle_md5s) != len(expected):
+        problems.append(f'{len(oracle_md5s)} frame MD5s from the oracle, {len(expected)} frames')
+    filters_off = pathlib.Path(stream).stem in FILTERS_OFF
+    equal, not_compared, picture_problems = picture_dispositions(
+        dispositions, samples, [source for _, source in outputs], oracle_md5s, filters_off)
+    problems += picture_problems
     return {
         'stream': pathlib.Path(stream).name,
         'sha256': sha256(stream),
@@ -378,6 +476,9 @@ def compare_stream(native_bin, oracle_out, stream):
         'intra_frames_decoded': sum(1 for data in dispositions.values() if data == 'decoded'),
         'intra_frames_not_decoded': sorted((frame, data) for frame, data in dispositions.items()
                                            if data not in ('decoded', 'inter-frame')),
+        'filters_off': filters_off,
+        'pictures_equal': equal,
+        'intra_frames_not_compared': not_compared,
         'problems': problems,
     }
 
@@ -395,6 +496,9 @@ def compare(args):
         'tiles_decoded': sum(r['tiles_decoded'] for r in results),
         'intra_frames_decoded': sum(r['intra_frames_decoded'] for r in results),
         'intra_frames_not_decoded': sum(len(r['intra_frames_not_decoded']) for r in results),
+        'pictures_equal': sum(r['pictures_equal'] for r in results),
+        'pictures_equal_filters_off': sum(r['pictures_equal'] for r in results if r['filters_off']),
+        'intra_frames_not_compared': sum(len(r['intra_frames_not_compared']) for r in results),
         'results': results,
     }
     out = pathlib.Path(args.out)
@@ -409,7 +513,14 @@ def compare(args):
             print(f"{r['stream']}: intra frame {frame} not decoded: {data}")
     print(f"tiles: {summary['tiles_decoded']} decoded in {summary['intra_frames_decoded']} intra frames; "
           f"{summary['intra_frames_not_decoded']} intra frames not decoded")
-    return 1 if failed or not results or not summary['tiles_decoded'] else 0
+    for r in results:
+        for frame, why in r['intra_frames_not_compared']:
+            print(f"{r['stream']}: intra frame {frame} not compared: {why}")
+    print(f"samples: {summary['pictures_equal']} intra frames equal the oracle's MD5 "
+          f"({summary['pictures_equal_filters_off']} in streams whose in-loop filters are off); "
+          f"{summary['intra_frames_not_compared']} intra frames not compared")
+    no_pictures = args.require_pictures and not summary['pictures_equal_filters_off']
+    return 1 if failed or not results or not summary['tiles_decoded'] or no_pictures else 0
 
 
 def main():
@@ -428,6 +539,8 @@ def main():
     c.add_argument('--native', required=True)
     c.add_argument('--oracle-out', required=True)
     c.add_argument('--out', required=True)
+    c.add_argument('--require-pictures', action='store_true',
+                   help='fail when no intra frame of a stream whose in-loop filters are off was compared')
     c.add_argument('streams', nargs='+')
     args = parser.parse_args()
     if args.command == 'fetch':

@@ -1,9 +1,10 @@
 //! The test vectors of `tests/data/vectors.json` (`docs/design/av1-decoder.md`,
 //! gates G1 and G2): every OBU of every temporal unit parses to its end,
-//! the tiles of every intra frame decode through their exit process, and
-//! the frames the stream outputs, with their sizes, are the entries of the
-//! vector's published MD5 list. Intra frames whose tiles are not decoded
-//! yet are counted and listed.
+//! the tiles of every intra frame decode through their exit process, the
+//! frames the stream outputs, with their sizes, are the entries of the
+//! vector's published MD5 list, and each output frame whose samples the
+//! decoder gives out has its entry's MD5 (gate G3). Intra frames whose
+//! tiles are not decoded yet are counted and listed.
 //!
 //! The vectors are not committed. `COREAV_AV1_VECTORS` names a directory
 //! holding each vector and its `.md5` file, checked against the manifest's
@@ -18,7 +19,8 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use coreav_av1::{Limits, Obu, Parser, TileData};
+use coreav_av1::{FrameSamples, Limits, Obu, Parser, Picture, Row, TileData};
+use md5::{Digest, Md5};
 mod common;
 use common::{ivf_packets, manifest, webm_packets};
 
@@ -64,6 +66,9 @@ struct Read {
     /// The size of the frame each temporal unit outputs: the last one it
     /// shows, which is the highest spatial layer of the operating point.
     sizes: Vec<(u32, u32)>,
+    /// The MD5 of each output frame whose samples the decoder gave out, by
+    /// output number.
+    md5s: Vec<(usize, String)>,
     /// The tiles decoded.
     tiles: usize,
     /// Each intra frame, by its number in decoding order, whose tiles were
@@ -78,11 +83,19 @@ fn read(units: &[&[u8]]) -> Result<Read, coreav_av1::Error> {
     for unit in units {
         let mut rest = *unit;
         let mut last = None;
+        let mut last_md5 = None;
         while !rest.is_empty() {
             let (obu, used) = parser.read_obu(rest)?;
             if let Obu::FrameHeader { shown: Some(f) } | Obu::TileGroup { shown: Some(f), .. } = obu
             {
                 last = Some((f.width, f.height));
+                last_md5 = match obu {
+                    Obu::TileGroup {
+                        samples: Some(FrameSamples::Final),
+                        ..
+                    } => parser.picture().map(md5_hex),
+                    _ => None,
+                };
             }
             if let Obu::TileGroup {
                 tg_start,
@@ -104,9 +117,27 @@ fn read(units: &[&[u8]]) -> Result<Read, coreav_av1::Error> {
             }
             rest = &rest[used..];
         }
+        if let (Some(_), Some(md5)) = (last, last_md5) {
+            read.md5s.push((read.sizes.len(), md5));
+        }
         read.sizes.extend(last);
     }
     Ok(read)
+}
+
+/// The MD5 of a picture's planes, row by row, two bytes per sample above
+/// 8 bits, least significant first.
+fn md5_hex(picture: &Picture) -> String {
+    let mut md5 = Md5::new();
+    for plane in 0..picture.planes() {
+        for y in 0..picture.size(plane).unwrap().1 {
+            match picture.row(plane, y).unwrap() {
+                Row::Eight(row) => md5.update(row),
+                Row::High(row) => row.iter().for_each(|s| md5.update(s.to_le_bytes())),
+            }
+        }
+    }
+    format!("{:x}", md5.finalize())
 }
 
 #[expect(
@@ -127,13 +158,14 @@ fn every_vector_parses_and_outputs_its_published_frames() {
     let mut not_decoded = Vec::new();
     let mut frames = 0;
     let mut tiles = 0;
+    let mut pictures = 0;
     let vectors = manifest();
     for (name, _) in &vectors {
         let data = std::fs::read(dir.join(name)).unwrap();
         let list = std::fs::read_to_string(dir.join(format!("{name}.md5"))).unwrap();
-        let expected: Vec<(u32, u32)> = list
-            .lines()
-            .filter(|l| !l.trim().is_empty())
+        let entries: Vec<&str> = list.lines().filter(|l| !l.trim().is_empty()).collect();
+        let expected: Vec<(u32, u32)> = entries
+            .iter()
             .map(|l| entry_size(l.split_whitespace().nth(1).unwrap()))
             .collect();
         let units = if name.ends_with(".mkv") {
@@ -147,6 +179,18 @@ fn every_vector_parses_and_outputs_its_published_frames() {
                 not_decoded.extend(r.intra_not_decoded.iter().map(|(frame, why)| {
                     format!("{name}: intra frame {frame} not decoded: {why:?}")
                 }));
+                for (output, md5) in &r.md5s {
+                    let listed = entries
+                        .get(*output)
+                        .and_then(|l| l.split_whitespace().next());
+                    if listed == Some(md5.as_str()) {
+                        pictures += 1;
+                    } else {
+                        failures.push(format!(
+                            "{name}: output frame {output} has MD5 {md5}, the list {listed:?}"
+                        ));
+                    }
+                }
                 r.sizes
             });
         match result {
@@ -176,6 +220,7 @@ fn every_vector_parses_and_outputs_its_published_frames() {
         "tiles: {tiles} decoded; {} intra frames not decoded",
         not_decoded.len()
     );
+    println!("samples: {pictures} output frames equal their published MD5");
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     assert!(tiles > 0, "no tile was decoded");
 }

@@ -1,24 +1,26 @@
 name: av1-conformance
 
-# Gates G1 and G2 of docs/design/av1-decoder.md: every published test
+# Gates G1 to G3 of docs/design/av1-decoder.md: every published test
 # vector of crates/coreav-av1/tests/data/vectors.json, fetched from AOM's
 # test data bucket and checked against the SHA-256 the manifest pins, through
 # the crate's OBU reader and tile decoder, with the frames each outputs
 # against its published MD5 list; and every syntax element, frame header and
 # shown frame of those vectors and of the streams scripts/av1_headers.py
 # generates, against the pinned oracle's trace_headers log and ffprobe frame
-# list, with the tiles of their intra frames decoded. Also checks that
-# crates/coreav-av1/src/cdf.rs and tables.rs are what
+# list, with the tiles of their intra frames decoded and the samples of the
+# intra frames it reconstructs against the oracle's frame MD5s. Also checks
+# that crates/coreav-av1/src/cdf.rs and tables.rs and
+# crates/coreav-kernels-av1/src/tables.rs are what
 # crates/coreav-av1/tools/gen_cdfs.py and gen_tables.py read from the
 # specification.
 
 on:
   push:
     branches: [main]
-    paths: ["crates/coreav-av1/**", "scripts/av1_headers.py", "scripts/tests/test_av1_headers.py", "scripts/oracle-ffmpeg.env", "scripts/install-ci-oracle-ffmpeg.sh", ".github/actions/oracle-cache/action.yml", "scripts/oracle_pin.py", "scripts/oracle_from_r2.py", "Cargo.toml", "Cargo.lock", ".github/workflows/av1-conformance.yml"]
+    paths: ["crates/coreav-av1/**", "crates/coreav-kernels-av1/**", "scripts/av1_headers.py", "scripts/tests/test_av1_headers.py", "scripts/oracle-ffmpeg.env", "scripts/install-ci-oracle-ffmpeg.sh", ".github/actions/oracle-cache/action.yml", "scripts/oracle_pin.py", "scripts/oracle_from_r2.py", "Cargo.toml", "Cargo.lock", ".github/workflows/av1-conformance.yml"]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-    paths: ["crates/coreav-av1/**", "scripts/av1_headers.py", "scripts/tests/test_av1_headers.py", "scripts/oracle-ffmpeg.env", "scripts/install-ci-oracle-ffmpeg.sh", ".github/actions/oracle-cache/action.yml", "scripts/oracle_pin.py", "scripts/oracle_from_r2.py", "Cargo.toml", "Cargo.lock", ".github/workflows/av1-conformance.yml"]
+    paths: ["crates/coreav-av1/**", "crates/coreav-kernels-av1/**", "scripts/av1_headers.py", "scripts/tests/test_av1_headers.py", "scripts/oracle-ffmpeg.env", "scripts/install-ci-oracle-ffmpeg.sh", ".github/actions/oracle-cache/action.yml", "scripts/oracle_pin.py", "scripts/oracle_from_r2.py", "Cargo.toml", "Cargo.lock", ".github/workflows/av1-conformance.yml"]
   workflow_dispatch:
 
 permissions:
@@ -74,7 +76,8 @@ jobs:
           python3 -I -m unittest discover -s crates/coreav-av1/tools -p 'test_gen_tables.py'
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/av1-spec.html" https://aomediacodec.github.io/av1-spec/
           python3 -I crates/coreav-av1/tools/gen_cdfs.py --spec "$RUNNER_TEMP/av1-spec.html" --out crates/coreav-av1/src/cdf.rs --check
-          python3 -I crates/coreav-av1/tools/gen_tables.py --spec "$RUNNER_TEMP/av1-spec.html" --out crates/coreav-av1/src/tables.rs --check
+          python3 -I crates/coreav-av1/tools/gen_tables.py --spec "$RUNNER_TEMP/av1-spec.html" --out crates/coreav-av1/src/tables.rs \
+            --kernels-out crates/coreav-kernels-av1/src/tables.rs --check
       - run: cargo build --locked --release -p coreav-av1 --example headers
       - uses: ./.github/actions/oracle-cache
       - name: Install the pinned binary oracle
@@ -93,7 +96,7 @@ jobs:
           set -euo pipefail
           python3 -I scripts/av1_headers.py oracle --oracle-bin "$RUNNER_TEMP/oracle" --out "$RUNNER_TEMP/av1-oracle" \
             "$RUNNER_TEMP"/av1-vectors/*.ivf "$RUNNER_TEMP"/av1-vectors/*.mkv "$RUNNER_TEMP"/av1-generated/*.ivf
-      - name: Compare every element, frame header and shown frame
+      - name: Compare every element, frame header, shown frame and reconstructed intra frame
         run: |
           set -euo pipefail
           python3 -I scripts/av1_headers.py compare --native "$PWD/target/release/examples/headers" \
@@ -101,7 +104,7 @@ jobs:
             "$RUNNER_TEMP"/av1-vectors/*.ivf "$RUNNER_TEMP"/av1-vectors/*.mkv
           python3 -I scripts/av1_headers.py compare --native "$PWD/target/release/examples/headers" \
             --oracle-out "$RUNNER_TEMP/av1-oracle" --out "$RUNNER_TEMP/av1-result/generated.json" \
-            "$RUNNER_TEMP"/av1-generated/*.ivf
+            --require-pictures "$RUNNER_TEMP"/av1-generated/*.ivf
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:

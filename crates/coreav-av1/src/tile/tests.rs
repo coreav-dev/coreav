@@ -10,6 +10,7 @@ use crate::bits::BitReader;
 use crate::error::{Error, Result};
 use crate::frame::{Context, FrameHeader};
 use crate::limits::Limits;
+use crate::recon::Samples;
 use crate::refs::{RefSlot, RefSlots};
 use crate::sequence::SequenceHeader;
 use crate::symbol::tests::Encoder;
@@ -321,6 +322,8 @@ fn round_trip(seq: &SequenceHeader, hdr: &FrameHeader, seed: u64) -> Vec<(Vec<u8
     let (mi_rows, mi_cols) = (hdr.size.mi_rows as usize, hdr.size.mi_cols as usize);
     let mut written = FrameBlocks::new(mi_rows, mi_cols).unwrap();
     let mut read = FrameBlocks::new(mi_rows, mi_cols).unwrap();
+    let mut written_samples = Samples::new(seq, hdr).unwrap();
+    let mut read_samples = Samples::new(seq, hdr).unwrap();
     let mut out = Vec::new();
     for tile_num in 0..hdr.tile_info.num_tiles() {
         let scripted = Recorder {
@@ -331,7 +334,14 @@ fn round_trip(seq: &SequenceHeader, hdr: &FrameHeader, seed: u64) -> Vec<(Vec<u8
             },
             log: Vec::new(),
         };
-        let (want, scripted) = match decode_tile(scripted, seq, hdr, &mut written, tile_num) {
+        let (want, scripted) = match decode_tile(
+            scripted,
+            seq,
+            hdr,
+            &mut written,
+            &mut written_samples,
+            tile_num,
+        ) {
             Ok(s) => (Ok(()), s),
             Err(e) => {
                 out.push((Vec::new(), Err(e)));
@@ -343,14 +353,16 @@ fn round_trip(seq: &SequenceHeader, hdr: &FrameHeader, seed: u64) -> Vec<(Vec<u8
             inner: SymbolDecoder::init_symbol(&tile, hdr.disable_cdf_update),
             log: Vec::new(),
         };
-        let got = decode_tile(decoder, seq, hdr, &mut read, tile_num).and_then(|d| {
-            assert_eq!(d.log, scripted.log, "tile {tile_num}");
-            d.inner.exit_symbol()
-        });
+        let got =
+            decode_tile(decoder, seq, hdr, &mut read, &mut read_samples, tile_num).and_then(|d| {
+                assert_eq!(d.log, scripted.log, "tile {tile_num}");
+                d.inner.exit_symbol()
+            });
         assert_eq!(got, want, "tile {tile_num}");
         out.push((tile, got));
     }
     assert!(written == read);
+    assert!(written_samples == read_samples);
     out
 }
 
@@ -396,7 +408,8 @@ fn decode(seq: &SequenceHeader, hdr: &FrameHeader, tile: &[u8]) -> Result<()> {
     let mut blocks =
         FrameBlocks::new(hdr.size.mi_rows as usize, hdr.size.mi_cols as usize).unwrap();
     let sd = SymbolDecoder::init_symbol(tile, hdr.disable_cdf_update);
-    decode_tile(sd, seq, hdr, &mut blocks, 0)?.exit_symbol()
+    let mut samples = Samples::new(seq, hdr)?;
+    decode_tile(sd, seq, hdr, &mut blocks, &mut samples, 0)?.exit_symbol()
 }
 
 #[test]
@@ -438,7 +451,9 @@ fn a_tile_too_short_for_its_frame_stops_early() {
         inner: SymbolDecoder::init_symbol(&[0x80], false),
         log: Vec::new(),
     };
-    let result = decode_tile(counter, &seq, &hdr, &mut blocks, 0).map(|d| d.log.len());
+    let mut samples = Samples::new(&seq, &hdr).unwrap();
+    let result =
+        decode_tile(counter, &seq, &hdr, &mut blocks, &mut samples, 0).map(|d| d.log.len());
     assert_eq!(
         result,
         Err(Error::Invalid(

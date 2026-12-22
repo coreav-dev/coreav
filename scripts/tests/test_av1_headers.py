@@ -21,7 +21,7 @@ def native(*elements):
 
 class Elements(unittest.TestCase):
     def check(self, native_text, oracle_text):
-        mine, _, _, _, _ = av1_headers.native_output(native_text)
+        mine, _, _, _, _, _ = av1_headers.native_output(native_text)
         theirs, _ = av1_headers.oracle_trace(oracle_text)
         return av1_headers.compare_elements(mine, theirs)
 
@@ -99,6 +99,38 @@ class TileGroups(unittest.TestCase):
                       [(-1, 1, 'decoded'), (0, 2, 'decoded'), (1, 1, 'decoded')]):
             dispositions, problems = av1_headers.tile_dispositions(frames, tiles)
             self.assertTrue(problems, tiles)
+
+
+class Pictures(unittest.TestCase):
+    dispositions = {0: 'decoded', 1: 'inter-frame', 2: 'decoded', 3: 'screen-content-tools'}
+    outputs = [0, 1, 2, 3]
+
+    def compare(self, samples, filters_off, md5s=('a', 'b', 'c', 'd')):
+        return av1_headers.picture_dispositions(
+            self.dispositions, samples, self.outputs, list(md5s), filters_off)
+
+    def test_final_intra_frames_equal_to_the_oracle_are_counted(self):
+        samples = {0: ('final', 'a'), 2: ('final', 'c')}
+        for filters_off in (False, True):
+            self.assertEqual(self.compare(samples, filters_off),
+                             (2, [(3, 'screen-content-tools')], []))
+
+    def test_a_different_or_missing_md5_is_a_problem(self):
+        for samples, md5s in (({0: ('final', 'x'), 2: ('final', 'c')}, 'abcd'),
+                              ({0: ('final', 'a'), 2: ('final', 'c')}, 'ab')):
+            equal, _, problems = self.compare(samples, False, md5s)
+            self.assertEqual((equal, len(problems)), (1, 1), (samples, md5s))
+
+    def test_unfiltered_frames_are_listed_unless_the_filters_are_off(self):
+        samples = {0: ('final', 'a'), 2: ('unfiltered', None)}
+        self.assertEqual(self.compare(samples, False),
+                         (1, [(2, 'in-loop filters'), (3, 'screen-content-tools')], []))
+        equal, listed, problems = self.compare(samples, True)
+        self.assertEqual((equal, listed, len(problems)), (1, [(3, 'screen-content-tools')], 1))
+
+    def test_decoded_tiles_without_samples_are_a_problem(self):
+        _, _, problems = self.compare({0: ('final', 'a'), 2: ('not-decoded', None)}, False)
+        self.assertEqual(len(problems), 1)
 
 
 if __name__ == '__main__':

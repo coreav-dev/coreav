@@ -1,0 +1,211 @@
+//! Pixel kernels of CoreAV's AV1 decoder: the inverse transforms with the
+//! add of their output to the prediction, and the intra predictors,
+//! chroma from luma included.
+//!
+//! The kernels are pure arithmetic over samples. They hold no decoder state
+//! and read no bitstream. Each works in a plane view ([`PlaneMut`]) at a
+//! position the decoder gives, and returns `None`, writing nothing, when a
+//! sample it would read or write lies outside the view. Their other inputs
+//! are typed to the domains the specification gives them ([`BitDepth`],
+//! [`TxSize`], [`TxType`], [`IntraMode`]), and the coefficients are clamped
+//! to the range the dequantization process produces, so no input makes the
+//! arithmetic overflow. The kernels are written from sections 7.11.2,
+//! 7.11.5 and 7.13 of the AV1 Bitstream & Decoding Process Specification
+//! (version 1.0.0 with Errata 1).
+//!
+//! ```
+//! use coreav_kernels_av1::{BitDepth, PlaneMut, TxSize, TxType, inverse_transform_add};
+//!
+//! let mut samples = vec![100u8; 4 * 4];
+//! let mut plane = PlaneMut::new(&mut samples, 4, 4, 4).expect("the plane holds its rows");
+//! let mut dequant = [0i32; 16];
+//! dequant[0] = 32;
+//! // A 4x4 DCT whose only coefficient is a DC of 32 raises every sample by 1.
+//! inverse_transform_add(&mut plane, 0, 0, TxSize::Tx4x4, TxType::DctDct, false, &dequant, BitDepth::Eight)
+//!     .expect("the block is inside the plane");
+//! assert_eq!(samples, [101u8; 16]);
+//! ```
+
+#![forbid(unsafe_code)]
+
+mod intra;
+mod tables;
+mod transform;
+
+pub use intra::{Cfl, Intra, IntraMode, predict_cfl, predict_intra};
+pub use transform::{TxSize, TxType, inverse_transform_add};
+
+/// `BitDepth`: 8, 10 or 12 bits per sample (section 6.4.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BitDepth {
+    /// 8 bits.
+    Eight,
+    /// 10 bits.
+    Ten,
+    /// 12 bits.
+    Twelve,
+}
+
+impl BitDepth {
+    /// The depth of `bits` bits, or `None` unless it is 8, 10 or 12.
+    pub fn from_bits(bits: u8) -> Option<Self> {
+        Some(match bits {
+            8 => BitDepth::Eight,
+            10 => BitDepth::Ten,
+            12 => BitDepth::Twelve,
+            _ => return None,
+        })
+    }
+
+    /// Its number of bits.
+    pub fn bits(self) -> u32 {
+        match self {
+            BitDepth::Eight => 8,
+            BitDepth::Ten => 10,
+            BitDepth::Twelve => 12,
+        }
+    }
+
+    /// The largest sample, `(1 << BitDepth) - 1`.
+    fn max(self) -> i64 {
+        (1 << self.bits()) - 1
+    }
+}
+
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for u8 {}
+    impl Sealed for u16 {}
+}
+
+/// A sample: `u8` for 8-bit video, `u16` for 10 and 12 bits.
+///
+/// The trait is sealed: the kernels' arithmetic is bounded for samples of
+/// these two types, so no other type can be one.
+pub trait Pixel: sealed::Sealed + Copy + Default + core::fmt::Debug + PartialEq + 'static {
+    /// The sample's value.
+    fn get(self) -> i64;
+    /// `Clip1( v )` at `bit_depth`: `v` clamped to 0 and
+    /// `(1 << BitDepth) - 1`, and to the type's range.
+    fn clip(v: i64, bit_depth: BitDepth) -> Self;
+}
+
+impl Pixel for u8 {
+    fn get(self) -> i64 {
+        i64::from(self)
+    }
+
+    fn clip(v: i64, _bit_depth: BitDepth) -> Self {
+        v.clamp(0, 255) as u8
+    }
+}
+
+impl Pixel for u16 {
+    fn get(self) -> i64 {
+        i64::from(self)
+    }
+
+    fn clip(v: i64, bit_depth: BitDepth) -> Self {
+        v.clamp(0, bit_depth.max()) as u16
+    }
+}
+
+/// A plane of samples, `width` by `height`, whose rows are `stride`
+/// samples apart: the part of `CurrFrame[ plane ]` the decoder allocated.
+#[derive(Debug)]
+pub struct PlaneMut<'a, P> {
+    data: &'a mut [P],
+    stride: usize,
+    width: usize,
+    height: usize,
+}
+
+impl<'a, P: Pixel> PlaneMut<'a, P> {
+    /// The plane of `width` by `height` samples in `data`, or `None` when
+    /// `data` does not hold `height` rows of `stride` samples or a row is
+    /// wider than `stride`.
+    pub fn new(data: &'a mut [P], stride: usize, width: usize, height: usize) -> Option<Self> {
+        if width > stride || stride.checked_mul(height)? > data.len() {
+            return None;
+        }
+        Some(PlaneMut {
+            data,
+            stride,
+            width,
+            height,
+        })
+    }
+
+    /// A view that reads the same samples.
+    pub fn as_plane(&self) -> Plane<'_, P> {
+        Plane {
+            data: self.data,
+            stride: self.stride,
+            width: self.width,
+            height: self.height,
+        }
+    }
+
+    /// Whether the `w` by `h` samples at `(x, y)` are all inside.
+    fn holds(&self, x: usize, y: usize, w: usize, h: usize) -> bool {
+        x.checked_add(w).is_some_and(|e| e <= self.width)
+            && y.checked_add(h).is_some_and(|e| e <= self.height)
+    }
+
+    /// The `w` samples of row `y` from column `x`; the caller checked them
+    /// with [`PlaneMut::holds`].
+    fn row_mut(&mut self, x: usize, y: usize, w: usize) -> &mut [P] {
+        let start = y * self.stride + x;
+        self.data.get_mut(start..start + w).unwrap_or_default()
+    }
+}
+
+/// A plane to read, as [`PlaneMut`] describes it.
+#[derive(Clone, Copy, Debug)]
+pub struct Plane<'a, P> {
+    data: &'a [P],
+    stride: usize,
+    width: usize,
+    height: usize,
+}
+
+impl<'a, P: Pixel> Plane<'a, P> {
+    /// The plane of `width` by `height` samples in `data`, as
+    /// [`PlaneMut::new`].
+    pub fn new(data: &'a [P], stride: usize, width: usize, height: usize) -> Option<Self> {
+        if width > stride || stride.checked_mul(height)? > data.len() {
+            return None;
+        }
+        Some(Plane {
+            data,
+            stride,
+            width,
+            height,
+        })
+    }
+
+    /// The sample at `(x, y)`, which the caller checked is inside.
+    fn at(&self, x: usize, y: usize) -> i64 {
+        self.data.get(y * self.stride + x).map_or(0, |p| p.get())
+    }
+
+    fn holds(&self, x: usize, y: usize, w: usize, h: usize) -> bool {
+        x.checked_add(w).is_some_and(|e| e <= self.width)
+            && y.checked_add(h).is_some_and(|e| e <= self.height)
+    }
+}
+
+/// `Round2( x, n )` (section 4.7).
+fn round2(x: i64, n: u32) -> i64 {
+    if n == 0 { x } else { (x + (1 << (n - 1))) >> n }
+}
+
+/// `Round2Signed( x, n )` (section 4.7).
+fn round2_signed(x: i64, n: u32) -> i64 {
+    if x >= 0 { round2(x, n) } else { -round2(-x, n) }
+}
+
+/// `Clip1( x )` (section 4.7) at `bit_depth`.
+fn clip1(x: i64, bit_depth: BitDepth) -> i64 {
+    x.clamp(0, bit_depth.max())
+}

@@ -29,6 +29,9 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 [[package]]
 name = "coreav-av1"
 version = "0.0.1"
+dependencies = [
+ "coreav-kernels-av1",
+]
 
 [[package]]
 name = "coreav-av1-fuzz"
@@ -37,6 +40,10 @@ dependencies = [
  "coreav-av1",
  "libfuzzer-sys",
 ]
+
+[[package]]
+name = "coreav-kernels-av1"
+version = "0.0.1"
 
 [[package]]
 name = "find-msvc-tools"

@@ -3,6 +3,7 @@
 //! with the coefficient contexts of 8.3.2.
 
 use crate::error::{Error, Result};
+use crate::recon::Placed;
 use crate::symbol::Symbols;
 use crate::tables::{
     ADJUSTED_TX_SIZE, BLOCK_64X64, BR_CDF_SIZE, COEFF_BASE_CTX_OFFSET, COEFF_BASE_POS_CTX_OFFSET,
@@ -79,7 +80,7 @@ impl<S: Symbols> Tile<'_, S> {
         Ok(())
     }
 
-    fn subsampling(&self, plane: usize) -> (usize, usize) {
+    pub(crate) fn subsampling(&self, plane: usize) -> (usize, usize) {
         if plane > 0 {
             (self.sub_x, self.sub_y)
         } else {
@@ -106,8 +107,9 @@ impl<S: Symbols> Tile<'_, S> {
         uv_tx
     }
 
-    /// `transform_block( plane, baseX, baseY, txSz, x, y )` (5.11.35), as far
-    /// as it reads the stream.
+    /// `transform_block( plane, baseX, baseY, txSz, x, y )` (5.11.35) for
+    /// an intra block without a palette: its prediction, its coefficients and
+    /// its reconstruction.
     #[allow(clippy::too_many_arguments)]
     fn transform_block(
         &mut self,
@@ -127,6 +129,21 @@ impl<S: Symbols> Tile<'_, S> {
         if start_x >= max_x || start_y >= max_y {
             return Ok(());
         }
+        let p = Placed {
+            plane,
+            start_x,
+            start_y,
+            tx_sz,
+            x,
+            y,
+        };
+        self.predict_intra(b, p)?;
+        if plane == 0 {
+            self.max_luma = (
+                start_x + usize::from(at(&TX_WIDTH, tx_sz)),
+                start_y + usize::from(at(&TX_HEIGHT, tx_sz)),
+            );
+        }
         if !b.skip {
             let t = TxBlock {
                 plane,
@@ -134,8 +151,12 @@ impl<S: Symbols> Tile<'_, S> {
                 x4: start_x >> 2,
                 y4: start_y >> 2,
             };
-            self.coeffs(b, t)?;
+            let (eob, plane_tx_type) = self.coeffs(b, t)?;
+            if eob > 0 {
+                self.reconstruct(b, p, plane_tx_type)?;
+            }
         }
+        self.set_block_decoded(p);
         Ok(())
     }
 
@@ -204,9 +225,9 @@ impl<S: Symbols> Tile<'_, S> {
         tx_type
     }
 
-    /// `coeffs( plane, startX, startY, txSz )` (5.11.39). The coefficients
-    /// are left in `Quant`.
-    fn coeffs(&mut self, b: &Block, t: TxBlock) -> Result<usize> {
+    /// `coeffs( plane, startX, startY, txSz )` (5.11.39): `eob` and
+    /// `PlaneTxType`. The coefficients are left in `Quant`.
+    fn coeffs(&mut self, b: &Block, t: TxBlock) -> Result<(usize, usize)> {
         let TxBlock {
             plane,
             tx_sz,
@@ -226,6 +247,7 @@ impl<S: Symbols> Tile<'_, S> {
         };
         self.quant.iter_mut().take(seg_eob).for_each(|q| *q = 0);
         let mut eob = 0;
+        let mut plane_tx_type = DCT_DCT;
         let mut cul_level = 0u32;
         let mut dc_category = 0u8;
         let all_zero_ctx = self.all_zero_ctx(b, t, w4, h4);
@@ -242,7 +264,7 @@ impl<S: Symbols> Tile<'_, S> {
             } else {
                 DCT_DCT
             };
-            let plane_tx_type = self.compute_tx_type(b, t, luma_tx_type);
+            plane_tx_type = self.compute_tx_type(b, t, luma_tx_type);
             let scan = get_scan(tx_sz, plane_tx_type);
             let tx_class = get_tx_class(plane_tx_type);
             eob = self.read_eob(tx_sz, tx_sz_ctx, ptype, tx_class)?;
@@ -354,7 +376,7 @@ impl<S: Symbols> Tile<'_, S> {
         set(&mut self.above_dc, x4, w4, dc_category);
         set(&mut self.left_level, y4, h4, cul_level as u8);
         set(&mut self.left_dc, y4, h4, dc_category);
-        Ok(eob)
+        Ok((eob, plane_tx_type))
     }
 
     /// `eob_pt_*`, `eob_extra` and `eob_extra_bit` (5.11.39): `eob`.

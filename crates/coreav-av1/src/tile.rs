@@ -5,19 +5,21 @@
 use crate::cdf::{Cdfs, DEFAULT_INTRA_FRAME_Y_MODE_CDF};
 use crate::error::{Error, LimitKind, Result};
 use crate::frame::{FrameHeader, RestorationType, TxMode};
+use crate::recon::{BlockDecoded, Samples};
 use crate::sequence::SequenceHeader;
 use crate::symbol::Symbols;
 use crate::tables::{
-    BLOCK_4X4, BLOCK_8X8, BLOCK_64X64, BLOCK_128X128, BLOCK_INVALID, CFL_SIGN_ZERO, D67_PRED,
-    DC_PRED, DELTA_LF_SMALL, DELTA_Q_SMALL, FILTER_INTRA_MODE_TO_INTRA_DIR, FRAME_LF_COUNT,
-    INTRA_MODE_CONTEXT, MAX_LOOP_FILTER, MAX_TX_DEPTH, MAX_TX_SIZE_RECT, MI_HEIGHT_LOG2, MI_SIZE,
-    MI_WIDTH_LOG2, NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE, PARTITION_HORZ, PARTITION_HORZ_4,
-    PARTITION_HORZ_A, PARTITION_HORZ_B, PARTITION_NONE, PARTITION_SPLIT, PARTITION_SUBSIZE,
-    PARTITION_VERT, PARTITION_VERT_4, PARTITION_VERT_A, PARTITION_VERT_B, RESTORE_NONE,
-    RESTORE_SGRPROJ, RESTORE_WIENER, SEG_LVL_SKIP, SGR_PARAMS, SGRPROJ_PARAMS_BITS,
-    SGRPROJ_PRJ_BITS, SGRPROJ_PRJ_SUBEXP_K, SGRPROJ_XQD_MAX, SGRPROJ_XQD_MID, SGRPROJ_XQD_MIN,
-    SPLIT_TX_SIZE, SUBSAMPLED_SIZE, SUPERRES_NUM, TX_4X4, TX_HEIGHT, TX_WIDTH, UV_CFL_PRED, V_PRED,
-    WIENER_TAPS_K, WIENER_TAPS_MAX, WIENER_TAPS_MID, WIENER_TAPS_MIN,
+    BLOCK_4X4, BLOCK_8X8, BLOCK_64X64, BLOCK_128X128, BLOCK_INVALID, CFL_SIGN_NEG, CFL_SIGN_ZERO,
+    D67_PRED, DC_PRED, DELTA_LF_SMALL, DELTA_Q_SMALL, FILTER_INTRA_MODE_TO_INTRA_DIR,
+    FRAME_LF_COUNT, INTRA_MODE_CONTEXT, MAX_ANGLE_DELTA, MAX_LOOP_FILTER, MAX_TX_DEPTH,
+    MAX_TX_SIZE_RECT, MI_HEIGHT_LOG2, MI_SIZE, MI_WIDTH_LOG2, NUM_4X4_BLOCKS_HIGH,
+    NUM_4X4_BLOCKS_WIDE, PARTITION_HORZ, PARTITION_HORZ_4, PARTITION_HORZ_A, PARTITION_HORZ_B,
+    PARTITION_NONE, PARTITION_SPLIT, PARTITION_SUBSIZE, PARTITION_VERT, PARTITION_VERT_4,
+    PARTITION_VERT_A, PARTITION_VERT_B, RESTORE_NONE, RESTORE_SGRPROJ, RESTORE_WIENER,
+    SEG_LVL_SKIP, SGR_PARAMS, SGRPROJ_PARAMS_BITS, SGRPROJ_PRJ_BITS, SGRPROJ_PRJ_SUBEXP_K,
+    SGRPROJ_XQD_MAX, SGRPROJ_XQD_MID, SGRPROJ_XQD_MIN, SPLIT_TX_SIZE, SUBSAMPLED_SIZE,
+    SUPERRES_NUM, TX_4X4, TX_HEIGHT, TX_WIDTH, UV_CFL_PRED, V_PRED, WIENER_TAPS_K, WIENER_TAPS_MAX,
+    WIENER_TAPS_MID, WIENER_TAPS_MIN,
 };
 
 /// A vector of `len` copies of `value`, if `len` is known and the allocator
@@ -84,6 +86,8 @@ pub(crate) struct ModeInfo {
     pub(crate) segment_id: u8,
     /// `InterTxSizes`.
     pub(crate) inter_tx_size: u8,
+    /// `UVModes`.
+    pub(crate) uv_mode: u8,
 }
 
 /// The per-frame arrays that tiles write and read: the mode info of each
@@ -157,11 +161,17 @@ pub(crate) struct Block {
     pub(crate) has_chroma: bool,
     pub(crate) avail_u: bool,
     pub(crate) avail_l: bool,
+    pub(crate) avail_u_chroma: bool,
+    pub(crate) avail_l_chroma: bool,
     pub(crate) skip: bool,
     pub(crate) segment_id: usize,
     pub(crate) lossless: bool,
     pub(crate) y_mode: usize,
     pub(crate) uv_mode: usize,
+    pub(crate) angle_delta_y: i32,
+    pub(crate) angle_delta_uv: i32,
+    pub(crate) cfl_alpha_u: i32,
+    pub(crate) cfl_alpha_v: i32,
     pub(crate) use_filter_intra: bool,
     pub(crate) filter_intra_mode: usize,
     pub(crate) tx_size: usize,
@@ -194,24 +204,32 @@ pub(crate) struct Tile<'a, S> {
     pub(crate) left_dc: [Vec<u8>; 3],
     /// `Quant`.
     pub(crate) quant: Vec<i32>,
+    /// `CurrFrame`.
+    pub(crate) samples: &'a mut Samples,
+    /// `BlockDecoded` of the current superblock, with its border.
+    pub(crate) block_decoded: BlockDecoded,
+    /// `MaxLumaW` and `MaxLumaH`.
+    pub(crate) max_luma: (usize, usize),
     read_deltas: bool,
-    current_q_index: i32,
+    pub(crate) current_q_index: i32,
     delta_lf: [i32; FRAME_LF_COUNT],
     ref_lr_wiener: [[[i32; 3]; 2]; 3],
     ref_sgr_xqd: [[i32; 2]; 3],
 }
 
 /// Decodes the tile `tile_num` of an intra frame from `sd`, which holds
-/// its bytes: `CurrentQIndex = base_q_idx`, then `decode_tile( )`
-/// (5.11.2), with the tile's own copy of the frame's CDF arrays. An intra
-/// frame's arrays are those `init_non_coeff_cdfs` and `init_coeff_cdfs`
-/// set, since its `primary_ref_frame` is `PRIMARY_REF_NONE`. The caller
-/// runs the exit process.
+/// its bytes, and reconstructs its blocks in `samples`: `CurrentQIndex =
+/// base_q_idx`, then `decode_tile( )` (5.11.2), with the tile's own copy of
+/// the frame's CDF arrays. An intra frame's arrays are those
+/// `init_non_coeff_cdfs` and `init_coeff_cdfs` set, since its
+/// `primary_ref_frame` is `PRIMARY_REF_NONE`. The caller runs the exit
+/// process.
 pub(crate) fn decode_tile<S: Symbols>(
     sd: S,
     seq: &SequenceHeader,
     hdr: &FrameHeader,
     blocks: &mut FrameBlocks,
+    samples: &mut Samples,
     tile_num: u32,
 ) -> Result<S> {
     if !hdr.frame_type.is_intra() || hdr.allow_screen_content_tools {
@@ -251,6 +269,9 @@ pub(crate) fn decode_tile<S: Symbols>(
         left_level: rows(),
         left_dc: rows(),
         quant: vec![0; 1024],
+        samples,
+        block_decoded: BlockDecoded::default(),
+        max_luma: (0, 0),
         read_deltas: false,
         current_q_index: i32::from(hdr.quantization.base_q_idx),
         delta_lf: [0; FRAME_LF_COUNT],
@@ -277,6 +298,7 @@ impl<S: Symbols> Tile<'_, S> {
             for c in (self.mi_col_start..self.mi_col_end).step_by(sb_size4) {
                 self.read_deltas = self.hdr.delta_q_present;
                 self.clear_cdef(r, c);
+                self.clear_block_decoded_flags(r, c, sb_size4);
                 self.read_lr(r, c, sb_size);
                 self.decode_partition(r, c, sb_size)?;
             }
@@ -512,13 +534,33 @@ impl<S: Symbols> Tile<'_, S> {
         let has_chroma = !(bh4 == 1 && self.sub_y == 1 && r & 1 == 0)
             && !(bw4 == 1 && self.sub_x == 1 && c & 1 == 0)
             && self.num_planes > 1;
+        let avail_u = self.is_inside(r.checked_sub(1), Some(c));
+        let avail_l = self.is_inside(Some(r), c.checked_sub(1));
+        let (avail_u_chroma, avail_l_chroma) = if has_chroma {
+            (
+                if self.sub_y == 1 && bh4 == 1 {
+                    self.is_inside(r.checked_sub(2), Some(c))
+                } else {
+                    avail_u
+                },
+                if self.sub_x == 1 && bw4 == 1 {
+                    self.is_inside(Some(r), c.checked_sub(2))
+                } else {
+                    avail_l
+                },
+            )
+        } else {
+            (false, false)
+        };
         let mut b = Block {
             mi_row: r,
             mi_col: c,
             mi_size: sub_size,
             has_chroma,
-            avail_u: self.is_inside(r.checked_sub(1), Some(c)),
-            avail_l: self.is_inside(Some(r), c.checked_sub(1)),
+            avail_u,
+            avail_l,
+            avail_u_chroma,
+            avail_l_chroma,
             ..Block::default()
         };
         self.intra_frame_mode_info(&mut b)?;
@@ -533,8 +575,15 @@ impl<S: Symbols> Tile<'_, S> {
             skip: b.skip,
             segment_id: b.segment_id as u8,
             inter_tx_size: b.tx_size as u8,
+            uv_mode: b.uv_mode as u8,
         };
-        self.blocks.fill(r, c, bh4, bw4, |mi| *mi = info);
+        self.blocks.fill(r, c, bh4, bw4, |mi| {
+            let uv_mode = mi.uv_mode;
+            *mi = info;
+            if !has_chroma {
+                mi.uv_mode = uv_mode;
+            }
+        });
         Ok(())
     }
 
@@ -595,7 +644,7 @@ impl<S: Symbols> Tile<'_, S> {
                 .get_mut(above_ctx)
                 .and_then(|c| c.get_mut(left_ctx)),
         )?;
-        self.intra_angle_info(b, b.y_mode)?;
+        b.angle_delta_y = self.intra_angle_info(b, b.y_mode)?;
         if b.has_chroma {
             let cfl_allowed = if b.lossless {
                 self.residual_size(b.mi_size, 1) == BLOCK_4X4
@@ -611,9 +660,9 @@ impl<S: Symbols> Tile<'_, S> {
                 )?
             };
             if b.uv_mode == UV_CFL_PRED {
-                self.read_cfl_alphas()?;
+                (b.cfl_alpha_u, b.cfl_alpha_v) = self.read_cfl_alphas()?;
             }
-            self.intra_angle_info(b, b.uv_mode)?;
+            b.angle_delta_uv = self.intra_angle_info(b, b.uv_mode)?;
         }
         self.filter_intra_mode_info(b)
     }
@@ -787,28 +836,36 @@ impl<S: Symbols> Tile<'_, S> {
     }
 
     /// `intra_angle_info_y( )` and `intra_angle_info_uv( )` (5.11.42,
-    /// 5.11.43) for the block's luma or chroma `mode`.
-    fn intra_angle_info(&mut self, b: &Block, mode: usize) -> Result<()> {
+    /// 5.11.43) for the block's luma or chroma `mode`: `AngleDeltaY` or
+    /// `AngleDeltaUV`.
+    fn intra_angle_info(&mut self, b: &Block, mode: usize) -> Result<i32> {
         if b.mi_size >= BLOCK_8X8 && (V_PRED..=D67_PRED).contains(&mode) {
-            symbol(&mut self.sd, self.cdf.angle_delta.get_mut(mode - V_PRED))?;
+            let angle_delta = symbol(&mut self.sd, self.cdf.angle_delta.get_mut(mode - V_PRED))?;
+            return Ok(angle_delta as i32 - MAX_ANGLE_DELTA as i32);
         }
-        Ok(())
+        Ok(0)
     }
 
-    /// `read_cfl_alphas( )` (5.11.45).
-    fn read_cfl_alphas(&mut self) -> Result<()> {
+    /// `read_cfl_alphas( )` (5.11.45): `CflAlphaU` and `CflAlphaV`.
+    fn read_cfl_alphas(&mut self) -> Result<(i32, i32)> {
         let cfl_alpha_signs = symbol(&mut self.sd, Some(&mut self.cdf.cfl_sign))?;
         let sign_u = (cfl_alpha_signs + 1) / 3;
         let sign_v = (cfl_alpha_signs + 1) % 3;
-        if sign_u != CFL_SIGN_ZERO {
-            let ctx = (sign_u - 1) * 3 + sign_v;
-            symbol(&mut self.sd, self.cdf.cfl_alpha.get_mut(ctx))?;
-        }
-        if sign_v != CFL_SIGN_ZERO {
-            let ctx = (sign_v - 1) * 3 + sign_u;
-            symbol(&mut self.sd, self.cdf.cfl_alpha.get_mut(ctx))?;
-        }
-        Ok(())
+        let mut alpha = |sign: usize, other: usize| -> Result<i32> {
+            if sign == CFL_SIGN_ZERO {
+                return Ok(0);
+            }
+            let ctx = (sign - 1) * 3 + other;
+            let magnitude = 1 + symbol(&mut self.sd, self.cdf.cfl_alpha.get_mut(ctx))? as i32;
+            Ok(if sign == CFL_SIGN_NEG {
+                -magnitude
+            } else {
+                magnitude
+            })
+        };
+        let alpha_u = alpha(sign_u, sign_v)?;
+        let alpha_v = alpha(sign_v, sign_u)?;
+        Ok((alpha_u, alpha_v))
     }
 
     /// `filter_intra_mode_info( )` (5.11.24); `PaletteSizeY` is 0.
@@ -993,6 +1050,27 @@ impl<S: Symbols> Tile<'_, S> {
                     *reference = v;
                 }
             }
+        }
+    }
+
+    /// `get_qindex( 0, segmentId )` (7.12.2) for the block's segment.
+    pub(crate) fn qindex(&self, b: &Block) -> i32 {
+        if self.seg_feature_active(b, SEG_LVL_ALT_Q) {
+            let data = i32::from(at2(
+                &self.hdr.segmentation.feature_data,
+                b.segment_id,
+                SEG_LVL_ALT_Q,
+            ));
+            let base = if self.hdr.delta_q_present {
+                self.current_q_index
+            } else {
+                i32::from(self.hdr.quantization.base_q_idx)
+            };
+            (base + data).clamp(0, 255)
+        } else if self.hdr.delta_q_present {
+            self.current_q_index
+        } else {
+            i32::from(self.hdr.quantization.base_q_idx)
         }
     }
 

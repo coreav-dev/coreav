@@ -10,10 +10,13 @@ readme = "README.md"
 publish = false
 
 [dependencies]
+coreav-kernels-av1 = { path = "../coreav-kernels-av1" }
 
 [dev-dependencies]
 # The test vector manifest (tests/data/vectors.json); tests only.
 serde_json.workspace = true
+# Frame MD5s of the examples and the vector test.
+md-5 = "0.10"
 
 [lints]
 workspace = true

@@ -12,12 +12,18 @@
 //! `shown WIDTH HEIGHT BIT_DEPTH SUBSAMPLING_X SUBSAMPLING_Y MONO EXISTING TEMPORAL_ID SPATIAL_ID MATRIX`;
 //! `tiles FIRST LAST DATA` after each tile group, where `DATA` is `decoded`,
 //! `inter-frame` or `screen-content-tools` ([`TileData`]);
+//! `samples STATE [MD5]` after the tile group that completes a frame, where
+//! `STATE` is `final`, `unfiltered` or `not-decoded` ([`FrameSamples`]) and
+//! `MD5` the MD5 of a final frame's planes, each row's samples in order (two
+//! bytes each, least significant first, above 8 bits), as FFmpeg's
+//! `framemd5` hashes them;
 //! and, if the stream is refused, `error REASON` with exit status 1.
 
 use std::io::Write;
 use std::process::ExitCode;
 
-use coreav_av1::{Limits, Obu, Parser, TileData};
+use coreav_av1::{FrameSamples, Limits, Obu, Parser, Picture, Row, TileData};
+use md5::{Digest, Md5};
 
 fn ivf_frames(data: &[u8]) -> Option<Vec<&[u8]>> {
     if data.get(..4)? != b"DKIF" {
@@ -106,6 +112,19 @@ fn run(data: &[u8], out: &mut impl Write) -> std::io::Result<Result<(), coreav_a
                 };
                 writeln!(out, "tiles {tg_start} {tg_end} {data}")?;
             }
+            if let Obu::TileGroup {
+                samples: Some(samples),
+                ..
+            } = obu
+            {
+                match (samples, parser.picture()) {
+                    (FrameSamples::Final, Some(picture)) => {
+                        writeln!(out, "samples final {}", md5_hex(picture))?;
+                    }
+                    (FrameSamples::Unfiltered, _) => writeln!(out, "samples unfiltered")?,
+                    _ => writeln!(out, "samples not-decoded")?,
+                }
+            }
             let shown = match obu {
                 Obu::FrameHeader { shown } | Obu::TileGroup { shown, .. } => shown,
                 _ => None,
@@ -132,6 +151,25 @@ fn run(data: &[u8], out: &mut impl Write) -> std::io::Result<Result<(), coreav_a
         }
     }
     Ok(Ok(()))
+}
+
+fn md5_hex(picture: &Picture) -> String {
+    let mut md5 = Md5::new();
+    for plane in 0..picture.planes() {
+        let (_, height) = picture.size(plane).unwrap_or_default();
+        for y in 0..height {
+            match picture.row(plane, y) {
+                Some(Row::Eight(row)) => md5.update(row),
+                Some(Row::High(row)) => {
+                    for sample in row {
+                        md5.update(sample.to_le_bytes());
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    md5.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn obu_name(obu: &Obu) -> &'static str {
