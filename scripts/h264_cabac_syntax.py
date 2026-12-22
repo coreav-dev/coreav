@@ -27,8 +27,20 @@ SUB_PARTS = (((0, 0, 2, 2),), ((0, 0, 2, 1), (0, 1, 2, 1)), ((0, 0, 1, 2), (1, 0
 # Table 9-34: ctxIdxOffset by syntax element.
 SKIP, MB_TYPE_I, MB_TYPE_P, MB_TYPE_P_INTRA, SUB_MB_TYPE_P = 11, 3, 14, 17, 21
 SKIP_B, MB_TYPE_B, MB_TYPE_B_INTRA = 24, 27, 32
-# B mb_type 1 to 3 (Table 7-14): the reference lists of the 16x16 partition.
-B_TYPES = (('B_L0_16x16', (0,)), ('B_L1_16x16', (1,)), ('B_Bi_16x16', (0, 1)))
+_B_LISTS = {'L0': (0,), 'L1': (1,), 'Bi': (0, 1)}
+# B mb_type 1 to 21 (Table 7-14): the name, the partition shape as an index of
+# P_PARTS, and the reference lists of each partition.
+B_TYPES = tuple((f'B_{a}_16x16', 0, (_B_LISTS[a],)) for a in ('L0', 'L1', 'Bi')) + tuple(
+    (f'B_{a}_{b}_{size}', shape, (_B_LISTS[a], _B_LISTS[b]))
+    for a, b in (('L0', 'L0'), ('L1', 'L1'), ('L0', 'L1'), ('L1', 'L0'), ('L0', 'Bi'), ('L1', 'Bi'),
+                 ('Bi', 'L0'), ('Bi', 'L1'), ('Bi', 'Bi'))
+    for size, shape in (('16x8', 1), ('8x16', 2)))
+# Table 9-37: the bin string of each B slice mb_type, None for the intra prefix.
+B_BINS = {'0': 0, '100': 1, '101': 2, '110000': 3, '110001': 4, '110010': 5, '110011': 6, '110100': 7,
+          '110101': 8, '110110': 9, '110111': 10, '111110': 11, '1110000': 12, '1110001': 13, '1110010': 14,
+          '1110011': 15, '1110100': 16, '1110101': 17, '1110110': 18, '1110111': 19, '1111000': 20,
+          '1111001': 21, '111111': 22, '111101': None}
+B_8X8 = 22
 # MvCnt of a skipped or direct B macroblock: two lists in each 8x8 quadrant.
 DIRECT_VECTORS = 8
 MVD, QP_DELTA, CHROMA_MODE, PREVIOUS_MODE, REMAINING_MODE = (40, 47), 60, 64, 68, 69
@@ -298,15 +310,16 @@ class Slice:
         e = self.engine
         if self.b_slice:
             inc = sum(int(n is not None and not n.skip and not n.direct) for n in (left, top))
-            if not e.decision(MB_TYPE_B + inc):
-                return self.b_inter(left, top, None)
-            if not e.decision(MB_TYPE_B + 3):
-                return self.b_inter(left, top, e.decision(MB_TYPE_B + 5))
-            bins = tuple(e.decision(MB_TYPE_B + (4 if i == 0 else 5)) for i in range(4))
-            if bins == (0, 0, 0, 0):
-                return self.b_inter(left, top, 2)
-            if bins != (1, 1, 0, 1):
+            bins = ''
+            while bins not in B_BINS:
+                at = len(bins)
+                context = inc if at == 0 else 3 if at == 1 else 4 if at == 2 and bins[1] == '1' else 5
+                bins += str(e.decision(MB_TYPE_B + context))
+            mbtype = B_BINS[bins]
+            if mbtype == B_8X8:
                 raise ValueError('B mb_type outside the encoder syntax')
+            if mbtype is not None:
+                return self.b_inter(left, top, mbtype)
         inter = False
         if self.p_slice:
             if not e.decision(MB_TYPE_P):
@@ -366,19 +379,21 @@ class Slice:
                 raise ValueError('mb_qp_delta is not zero at a fixed QP')
         self.residual(mb, left, top, intra16, cbpy, cbpc)
 
-    def b_inter(self, left, top, kind):
-        """The rest of a B_Direct_16x16 macroblock (`kind` None) or of B mb_type
-        `kind` + 1."""
-        mb = Mb(direct=kind is None)
-        if kind is None:
+    def b_inter(self, left, top, mbtype):
+        """The rest of a macroblock of B mb_type `mbtype` from 0
+        (B_Direct_16x16) to 21."""
+        mb = Mb(direct=mbtype == 0)
+        if mbtype == 0:
             mode, count = 'B_Direct_16x16', DIRECT_VECTORS
         else:
-            mode, lists = B_TYPES[kind]
-            count = len(lists)
-            for chosen in lists:
-                (na, ba), (nb, bb) = _luma_neighbours(mb, left, top, 0)
-                for component in (0, 1):
-                    self.vector(mb, chosen, component, (na, ba), (nb, bb), 0, 0, 4, 4)
+            mode, shape, lists = B_TYPES[mbtype - 1]
+            count = sum(len(used) for used in lists)
+            for chosen in (0, 1):
+                for (x, y, w, h), used in zip(P_PARTS[shape], lists):
+                    if chosen in used:
+                        (na, ba), (nb, bb) = _luma_neighbours(mb, left, top, y * 4 + x)
+                        for component in (0, 1):
+                            self.vector(mb, chosen, component, (na, ba), (nb, bb), x, y, w, h)
         cbpy, cbpc = self.pattern(mb, left, top)
         self.coded(mb, False, cbpy, cbpc, left, top)
         return mb, mode, count, ()

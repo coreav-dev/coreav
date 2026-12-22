@@ -167,6 +167,11 @@ impl Layout {
     }
 }
 
+/// The 4x4 blocks of the macroblock being predicted, in raster order: None
+/// before their partition is coded, then the vector of the list being
+/// predicted, or None when their partition does not predict from it.
+pub(crate) type Grid = [Option<Option<Mv>>; 16];
+
 #[derive(Clone, Copy, Default)]
 struct Sample {
     available: bool,
@@ -175,15 +180,15 @@ struct Sample {
 }
 
 impl Border<'_> {
-    fn sample(self, grid: &[Option<Mv>; 16], x: i32, y: i32) -> Result<Sample> {
+    fn sample(self, grid: &Grid, x: i32, y: i32) -> Result<Sample> {
         if (0..16).contains(&x) && (0..16).contains(&y) {
             return Ok(grid
                 .get((y / 4 * 4 + x / 4) as usize)
                 .ok_or(Error::Internal)?
                 .map_or(Sample::default(), |mv| Sample {
                     available: true,
-                    reference: true,
-                    mv,
+                    reference: mv.is_some(),
+                    mv: mv.unwrap_or_default(),
                 }));
         }
         let mb = match (x, y) {
@@ -207,7 +212,7 @@ impl Border<'_> {
         })
     }
 
-    fn neighbours(self, grid: &[Option<Mv>; 16], part: Part) -> Result<[Sample; 3]> {
+    fn neighbours(self, grid: &Grid, part: Part) -> Result<[Sample; 3]> {
         let (x, y) = (part.x as i32, part.y as i32);
         let a = self.sample(grid, x - 1, y)?;
         let b = self.sample(grid, x, y - 1)?;
@@ -218,12 +223,7 @@ impl Border<'_> {
         Ok([a, b, c])
     }
 
-    pub(crate) fn predictor(
-        self,
-        grid: &[Option<Mv>; 16],
-        part: Part,
-        layout: Layout,
-    ) -> Result<Mv> {
+    pub(crate) fn predictor(self, grid: &Grid, part: Part, layout: Layout) -> Result<Mv> {
         let [a, mut b, mut c] = self.neighbours(grid, part)?;
         let preferred: Option<Sample> = match layout {
             Layout::Horizontal if part.y == 0 => Some(b),
@@ -256,11 +256,7 @@ impl Border<'_> {
         })
     }
 
-    pub(crate) fn neighbour_vectors(
-        self,
-        grid: &[Option<Mv>; 16],
-        part: Part,
-    ) -> Result<[Option<Mv>; 3]> {
+    pub(crate) fn neighbour_vectors(self, grid: &Grid, part: Part) -> Result<[Option<Mv>; 3]> {
         Ok(self
             .neighbours(grid, part)?
             .map(|sample| sample.reference.then_some(sample.mv)))
@@ -335,10 +331,16 @@ impl Border<'_> {
     }
 }
 
-pub(crate) fn commit(grid: &mut [Option<Mv>; 16], part: Part) -> Result<()> {
+pub(crate) fn commit(grid: &mut Grid, part: Part) -> Result<()> {
+    occupy(grid, part, Some(part.mv))
+}
+
+/// Marks the blocks of `part` coded, with the vector `mv` of the list
+/// being predicted or None when `part` does not predict from it.
+pub(crate) fn occupy(grid: &mut Grid, part: Part, mv: Option<Mv>) -> Result<()> {
     for y in (part.y..part.y + part.height).step_by(4) {
         for x in (part.x..part.x + part.width).step_by(4) {
-            *grid.get_mut(y / 4 * 4 + x / 4).ok_or(Error::Internal)? = Some(part.mv);
+            *grid.get_mut(y / 4 * 4 + x / 4).ok_or(Error::Internal)? = Some(mv);
         }
     }
     Ok(())
@@ -524,9 +526,9 @@ mod tests {
             height: 4,
             ..Part::default()
         };
-        grid[8] = Some(Mv { x: 7, y: 9 });
-        grid[9] = Some(Mv { x: 1, y: 2 });
-        grid[12] = Some(Mv { x: 4, y: 5 });
+        grid[8] = Some(Some(Mv { x: 7, y: 9 }));
+        grid[9] = Some(Some(Mv { x: 1, y: 2 }));
+        grid[12] = Some(Some(Mv { x: 4, y: 5 }));
         assert_eq!(
             Border::default()
                 .predictor(&grid, part, Layout::Sub([3; 4]))

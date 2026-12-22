@@ -262,7 +262,7 @@ class Picture:
         start = r.at
         if b:
             mbtype = bounded(r.ue(), 0, 47, 'mb_type (I_PCM unsupported)')
-            if 4 <= mbtype < 23:
+            if mbtype == cabac.B_8X8:
                 raise ValueError('B mb_type outside the encoder syntax')
             intra = mbtype >= 23
             t = mbtype - 23 if intra else mbtype
@@ -277,11 +277,13 @@ class Picture:
             if t == 0:
                 mode, count = 'B_Direct_16x16', cabac.DIRECT_VECTORS
             else:
-                mode, lists = cabac.B_TYPES[t - 1]
-                for chosen in lists:
-                    for _ in range(2):
-                        bounded(r.se(), -32768, 32767, f'mvd_l{chosen} syntax in quarter samples')
-                count = len(lists)
+                mode, _, lists = cabac.B_TYPES[t - 1]
+                count = sum(len(used) for used in lists)
+                for chosen in (0, 1):
+                    for used in lists:
+                        if chosen in used:
+                            for _ in range(2):
+                                bounded(r.se(), -32768, 32767, f'mvd_l{chosen} syntax in quarter samples')
         elif intra:
             mode = 'I_16x16' if i16 else 'I_4x4'
             if not i16:

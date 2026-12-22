@@ -8,6 +8,11 @@ std::thread_local! {
     pub(crate) static MOTION_RESERVE_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static SLOT_RESERVE_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static B_PICTURES: std::cell::Cell<usize> = const { std::cell::Cell::new(crate::api::B_PICTURES) };
+    pub(crate) static FORCED_B: std::cell::Cell<Option<(crate::motion::Layout, usize)>> = const { std::cell::Cell::new(None) };
+    pub(crate) static CAVLC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static MIXED_B: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    pub(crate) static MIXED_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(crate) static MIXED_FORCED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Codes every picture of a fixed GOP as an IDR or P picture, for tests of
@@ -1758,6 +1763,129 @@ fn b_pictures_decode_to_the_reconstruction_in_output_order() {
             }
         }
     }
+}
+
+#[test]
+fn every_two_partition_b_type_decodes_to_the_reconstruction_in_both_entropy_coders() {
+    let (width, height) = (64, 48);
+    let mut kinds = std::collections::BTreeSet::new();
+    for layout in [
+        crate::motion::Layout::Horizontal,
+        crate::motion::Layout::Vertical,
+    ] {
+        for pair in 0..9 {
+            for cavlc in [false, true] {
+                let mut s = settings(width, height, 24 + pair as u8 % 3 * 6);
+                s.gop = Gop::Fixed { idr_interval: 32 };
+                s.deblocking = if (pair + usize::from(cavlc)) % 2 == 0 {
+                    Deblocking::Enabled
+                } else {
+                    Deblocking::Disabled
+                };
+                B_PICTURES.set(1);
+                let mut encoder = Encoder::with_threads(s, Limits::default(), 1).unwrap();
+                let mut units = Vec::new();
+                for t in 0..3 {
+                    let raw = moving_frame(pair % 5, width, height, t);
+                    FORCED_B.set(Some((layout, pair)));
+                    CAVLC.set(cavlc);
+                    let coded = encoder.encode(raw_picture(&raw, width, height));
+                    FORCED_B.set(None);
+                    CAVLC.set(false);
+                    units.extend(coded.unwrap());
+                }
+                units.extend(encoder.finish().unwrap());
+                let headers: Vec<_> = units
+                    .iter()
+                    .map(|unit| (unit.presentation, slice_header(unit.nals.last().unwrap())))
+                    .collect();
+                let pps = u32::from(cavlc);
+                assert_eq!(headers, [(0, (7, pps)), (2, (5, pps)), (1, (6, pps))]);
+                if cavlc {
+                    let mut syntax = nal_reader(units[2].nals.last().unwrap());
+                    assert_eq!([syntax.ue(), syntax.ue(), syntax.ue()], [0, 6, 1]);
+                    syntax.u(8);
+                    assert_eq!(syntax.u(4), 0b1000);
+                    syntax.ue();
+                    if syntax.ue() == 0 {
+                        syntax.ue();
+                        syntax.ue();
+                    }
+                    assert_eq!(syntax.ue(), 0);
+                    let mb_type = syntax.ue();
+                    let expected =
+                        4 + 2 * pair + usize::from(layout == crate::motion::Layout::Vertical);
+                    assert_eq!(mb_type as usize, expected);
+                    kinds.insert(mb_type);
+                }
+                let nals: Vec<_> = units.iter().flat_map(|unit| unit.nals.clone()).collect();
+                let mut expected: Vec<_> = units.iter().collect();
+                expected.sort_by_key(|unit| unit.presentation);
+                let expected: Vec<_> = expected
+                    .iter()
+                    .map(|unit| unit.reconstruction.clone())
+                    .collect();
+                assert_eq!(
+                    decoded_pictures(&nals),
+                    expected,
+                    "{layout:?} pair {pair} CAVLC {cavlc}"
+                );
+            }
+        }
+    }
+    assert_eq!(kinds, (4..22).collect());
+}
+
+#[test]
+fn mixed_two_partition_b_macroblocks_decode_to_the_reconstruction() {
+    let mut forced = 0;
+    let sizes = [(64, 48), (50, 34), (32, 96), (112, 16)];
+    for (case, &(width, height)) in sizes.iter().enumerate() {
+        for cavlc in [false, true] {
+            let seed = 1000 * case as u64 + u64::from(cavlc);
+            let mut s = settings(width, height, [16, 26, 38, 30][case]);
+            s.gop = Gop::Fixed { idr_interval: 32 };
+            s.deblocking = if (case + usize::from(cavlc)) % 2 == 0 {
+                Deblocking::Enabled
+            } else {
+                Deblocking::Disabled
+            };
+            B_PICTURES.set(1 + case % 2);
+            MIXED_CALLS.set(0);
+            MIXED_FORCED.set(0);
+            let mut encoder = Encoder::with_threads(s, Limits::default(), 1).unwrap();
+            let mut units = Vec::new();
+            for t in 0..7 {
+                let raw = moving_frame(case + 1, width, height, t);
+                MIXED_B.set(Some(seed));
+                CAVLC.set(cavlc);
+                let coded = encoder.encode(raw_picture(&raw, width, height));
+                MIXED_B.set(None);
+                CAVLC.set(false);
+                units.extend(coded.unwrap());
+            }
+            MIXED_B.set(Some(seed));
+            CAVLC.set(cavlc);
+            let tail = encoder.finish();
+            MIXED_B.set(None);
+            CAVLC.set(false);
+            units.extend(tail.unwrap());
+            forced += MIXED_FORCED.get();
+            let nals: Vec<_> = units.iter().flat_map(|unit| unit.nals.clone()).collect();
+            let mut expected: Vec<_> = units.iter().collect();
+            expected.sort_by_key(|unit| unit.presentation);
+            let expected: Vec<_> = expected
+                .iter()
+                .map(|unit| unit.reconstruction.clone())
+                .collect();
+            assert_eq!(
+                decoded_pictures(&nals),
+                expected,
+                "{width}x{height} CAVLC {cavlc}"
+            );
+        }
+    }
+    assert!(forced >= 100, "{forced} forced macroblocks");
 }
 
 #[test]

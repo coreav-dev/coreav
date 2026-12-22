@@ -728,21 +728,25 @@ class NativeCli(unittest.TestCase):
         self.assertEqual(len(anchored), 1)
         self.assertIn('same_head_pictures(args.driver', ast.unparse(anchored[0]))
 
-    def test_encoder_identity_runs_both_drivers_on_the_same_sequence(self):
-        for base_stream, changed in ((b'stream', False), (b'other', True)):
-            with tempfile.TemporaryDirectory() as directory, self.subTest(changed=changed):
+    def test_encoder_identity_runs_both_drivers_on_the_same_sequences(self):
+        for changed_call in (None, 1, 3, 5, 7):
+            with tempfile.TemporaryDirectory() as directory, self.subTest(changed_call=changed_call):
                 calls = []
 
                 def execute(argv):
                     calls.append(argv)
-                    pathlib.Path(argv[6]).write_bytes(b'stream' if argv[0] == 'candidate' else base_stream)
+                    pathlib.Path(argv[6]).write_bytes(b'other' if len(calls) - 1 == changed_call else b'stream')
 
                 with mock.patch.object(cli, 'run', side_effect=execute):
                     self.assertEqual(cli.encoder_output_changed('candidate', 'base', pathlib.Path(directory) / 'identity'),
-                                     changed)
-                self.assertEqual([c[0] for c in calls], ['candidate', 'base'] * 2)
-                self.assertEqual([c[3] for c in calls], ['28', '28', 'crf:23', 'crf:23'])
-                self.assertEqual({str(c[5]) for c in calls}, {str(pathlib.Path(directory) / 'identity/source.yuv')})
+                                     changed_call is not None)
+                identity = pathlib.Path(directory) / 'identity'
+                self.assertEqual([c[0] for c in calls], ['candidate', 'base'] * 4)
+                self.assertEqual([c[3] for c in calls], ['28', '28', 'crf:23', 'crf:23'] * 2)
+                self.assertEqual([(c[1], c[2], c[4], str(c[5])) for c in calls[::2]],
+                                 [(18, 34, 4, str(identity / 'source.yuv'))] * 2
+                                 + [(48, 32, 6, str(identity / 'noise.yuv'))] * 2)
+                self.assertEqual((identity / 'noise.yuv').read_bytes(), cli.noise_pictures(48, 32, 6))
 
     def test_actual_base_comparison_reports_the_case_when_a_binary_fails(self):
         with mock.patch.object(cli, 'run', side_effect=ValueError('no encoder program')):
