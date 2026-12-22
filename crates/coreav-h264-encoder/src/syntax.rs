@@ -94,10 +94,10 @@ pub(crate) fn sps(w: &mut Bits, e: &Encoder) -> Result<()> {
     Ok(())
 }
 
-/// The bits of pic_order_cnt_lsb. Consecutive pictures in decoding order
-/// are at most 2 * (B_PICTURES + 1) apart in picture order count, which
-/// must stay below half of MaxPicOrderCntLsb (clause 8.2.1.1).
-const POC_LSB_BITS: u32 = 4;
+/// The bits of pic_order_cnt_lsb. A picture is at most 2 * (B_PICTURES + 1)
+/// in picture order count from the reference picture before it in decoding
+/// order, which must stay below half of MaxPicOrderCntLsb (clause 8.2.1.1).
+pub(crate) const POC_LSB_BITS: u32 = 5;
 const _: () = assert!(2 * (crate::api::B_PICTURES as u32 + 1) < 1 << (POC_LSB_BITS - 1));
 
 pub(crate) fn pps(w: &mut Bits, cabac: bool) -> Result<()> {

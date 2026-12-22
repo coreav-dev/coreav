@@ -16,10 +16,12 @@ import h264_g1_conformance as g1
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 QPS = (10, 16, 28, 40, 51)
-# The pictures the encoder codes as B pictures between two reference
+# The most B pictures the encoder codes between two reference
 # pictures, and how much coarser their QP is.
-B_PICTURES = 1
+B_PICTURES = 3
 B_QP_OFFSET = 4
+# The bits of pic_order_cnt_lsb when pictures are reordered.
+POC_LSB_BITS = 5
 # Modes the generated sequences must select on their own.
 WITNESSES = ('P_Skip', 'P_L0_16x16', 'B_Skip', 'B_Direct_16x16', 'B_Bi_16x16')
 MODES = ('I_4x4', 'I_16x16', 'P_Skip', 'P_L0_16x16', 'P_L0_16x8',
@@ -158,7 +160,7 @@ def parameter_sets(sps, pps, width, height, reorder=0):
     r = rbsp(sps)
     g1.require((r.u(8), r.u(8), r.u(8)), (77, 0x40, 51), 'profile constraints level')
     if reorder:
-        g1.require([r.ue() for _ in range(5)], [0, 0, 0, 0, 2], 'SPS fixed fields with output order')
+        g1.require([r.ue() for _ in range(5)], [0, 0, 0, POC_LSB_BITS - 4, 2], 'SPS fixed fields with output order')
     else:
         g1.require([r.ue() for _ in range(4)], [0, 0, 2, 1], 'SPS fixed fields')
     g1.require(r.u(1), 0, 'frame number gaps')
@@ -379,7 +381,7 @@ def inspect(data, width, height, qp, frames, deblocking=False, interval=20, *, p
         if idr:
             g1.require(r.ue(), (frame // interval) % 2, 'IDR identity')
         if reorder:
-            g1.require(r.u(4), 2 * (frame % interval) % 16, 'pic_order_cnt_lsb')
+            g1.require(r.u(POC_LSB_BITS), 2 * (frame % interval) % (1 << POC_LSB_BITS), 'pic_order_cnt_lsb')
         if idr:
             g1.require((r.u(1), r.u(1)), (0, 0), 'IDR marking')
         elif b:

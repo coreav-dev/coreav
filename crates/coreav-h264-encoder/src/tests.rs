@@ -1683,7 +1683,7 @@ fn b_pictures_decode_to_the_reconstruction_in_output_order() {
             for (interval, frames) in [(4, 9), (5, 12), (32, 10)] {
                 for kind in 0..5 {
                     let mut s = settings(width, height, qp);
-                    B_PICTURES.set(1 + (kind + qp as usize / 2) % 2);
+                    B_PICTURES.set(1 + (kind + qp as usize / 2) % 3);
                     s.gop = Gop::Fixed {
                         idr_interval: interval,
                     };
@@ -1804,7 +1804,7 @@ fn every_two_partition_b_type_decodes_to_the_reconstruction_in_both_entropy_code
                 if cavlc {
                     let mut syntax = nal_reader(units[2].nals.last().unwrap());
                     assert_eq!([syntax.ue(), syntax.ue(), syntax.ue()], [0, 6, 1]);
-                    syntax.u(8);
+                    syntax.u(4 + syntax::POC_LSB_BITS);
                     assert_eq!(syntax.u(4), 0b1000);
                     syntax.ue();
                     if syntax.ue() == 0 {
@@ -1990,8 +1990,9 @@ fn a_failed_b_picture_keeps_its_group_waiting_and_changes_no_sequence_state() {
         let lengths: Vec<_> = expected.iter().map(Vec::len).collect();
         assert!(lengths.contains(&2));
         if kind == 4 {
-            assert!(lengths[1..frames.len()].contains(&1));
+            assert_eq!(lengths.last(), Some(&3));
         } else {
+            assert!(lengths.contains(&4));
             assert_eq!(lengths.last(), Some(&1));
         }
     }
@@ -2032,5 +2033,45 @@ fn the_frame_limit_and_the_next_idr_picture_end_a_group_with_a_reference_picture
         );
         presented.sort_unstable();
         assert_eq!(presented, (0..frames).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn b_pictures_run_longer_only_after_b_pictures_that_cost_a_tenth_of_their_reference_picture() {
+    let (width, height) = (96, 64);
+    for (kind, longest) in [(0, 4), (1, 2), (3, 4)] {
+        let mut s = settings(width, height, 26);
+        s.gop = Gop::Fixed { idr_interval: 32 };
+        let mut encoder = Encoder::with_threads(s, Limits::default(), 1).unwrap();
+        let mut groups = Vec::new();
+        for t in 0..24 {
+            let raw = moving_frame(kind, width, height, t);
+            let units = encoder.encode(raw_picture(&raw, width, height)).unwrap();
+            if !units.is_empty() {
+                groups.push(units);
+            }
+        }
+        let size = |unit: &AccessUnit| unit.nals.iter().map(Vec::len).sum::<usize>();
+        let mut allowed = 2;
+        for group in &groups {
+            assert!(
+                group.len() <= allowed,
+                "kind {kind}: {} pictures",
+                group.len()
+            );
+            if group.len() > 1 {
+                let b: usize = group[1..].iter().map(size).sum();
+                allowed = if b * 10 < size(&group[0]) * (group.len() - 1) {
+                    api::B_PICTURES + 1
+                } else {
+                    2
+                };
+            }
+        }
+        assert_eq!(
+            groups.iter().map(Vec::len).max(),
+            Some(longest),
+            "kind {kind}"
+        );
     }
 }

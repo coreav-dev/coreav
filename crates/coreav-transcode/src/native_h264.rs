@@ -44,11 +44,11 @@ pub(crate) fn aspect(value: Option<(u64, u64)>) -> Result<SampleAspectRatio, Err
 }
 
 /// The widest gap, in ticks of the sending clock, between a picture coded as
-/// a B picture and the next picture. The sample after a B picture in decoding
-/// order needs a composition offset of up to twice the widest such gap. MP4's
-/// `ctts` holds it in 32 bits, and FFmpeg reads offsets above `i32::MAX` as
-/// negative.
-const B_GAP: i128 = (i32::MAX / 2) as i128;
+/// a B picture and the next picture. The reference picture after a run of B
+/// pictures needs a composition offset of up to one more such gap than the
+/// run holds pictures. MP4's `ctts` holds it in 32 bits, and FFmpeg reads
+/// offsets above `i32::MAX` as negative.
+const B_GAP: i128 = (i32::MAX / (coreav_h264_encoder::B_PICTURES as i32 + 1)) as i128;
 
 pub(crate) struct Encoder<S> {
     encoder: coreav_h264_encoder::Encoder,
@@ -274,7 +274,7 @@ mod tests {
                 .filter(|unit| unit == &[0, 0, 0, 1, 0x01])
                 .count()
         };
-        let widest = i64::from(i32::MAX / 2);
+        let widest = B_GAP as i64;
         assert_eq!(b_pictures(10), 2);
         assert_eq!(b_pictures(widest), 2);
         assert_eq!(b_pictures(widest + 1), 1);
