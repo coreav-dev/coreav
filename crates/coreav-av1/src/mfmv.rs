@@ -31,6 +31,13 @@ pub(crate) struct MotionField {
 }
 
 impl MotionField {
+    /// The bytes [`motion_field_estimation`] allocates for a frame of
+    /// `mi_rows` by `mi_cols` 4x4 blocks.
+    pub(crate) fn bytes_for(mi_rows: u32, mi_cols: u32) -> u64 {
+        let positions = u64::from(mi_rows >> 1) * u64::from(mi_cols >> 1);
+        positions * ALTREF_FRAME as u64 * size_of::<[i16; 2]>() as u64
+    }
+
     fn index(&self, ref_frame: usize, y8: usize, x8: usize) -> Option<usize> {
         let r = ref_frame.checked_sub(LAST_FRAME)?;
         (r < ALTREF_FRAME && y8 < self.h8 && x8 < self.w8)

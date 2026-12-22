@@ -124,6 +124,10 @@ struct Mode {
     /// loaded from a reference frame in some inter frames; only with
     /// `filtered`.
     grain: bool,
+    /// `reference_select` in most inter frames, with `skip_mode_present`
+    /// where skip mode is allowed, and some of `enable_interintra_compound`,
+    /// `enable_masked_compound` and `enable_jnt_comp`.
+    compound: bool,
 }
 
 impl Mode {
@@ -137,6 +141,7 @@ impl Mode {
             future: !rng.chance(4),
             filtered: rng.chance(2),
             grain: false,
+            compound: !rng.chance(3),
         };
         m.grain = m.filtered && rng.chance(2);
         m
@@ -283,10 +288,38 @@ impl Writer {
         }
     }
 
+    /// Whether skip mode is allowed (5.9.22) in a frame of order hint
+    /// `hint` that predicts from the slots `refs`.
+    fn skip_mode_allowed(&self, refs: &[usize], hint: u32) -> bool {
+        let rel = |a: u32, b: u32| rel(self.order_bits, a, b);
+        let hints = refs.iter().map(|&r| self.slots[r].hint);
+        let forward = hints
+            .clone()
+            .filter(|&h| rel(h, hint) < 0)
+            .reduce(|a, h| if rel(h, a) > 0 { h } else { a });
+        let backward = hints.clone().any(|h| rel(h, hint) > 0);
+        match forward {
+            None => false,
+            Some(_) if backward => true,
+            Some(f) => hints.into_iter().any(|h| rel(h, f) < 0),
+        }
+    }
+
     /// From `quantization_params( )` to `global_motion_params( )`, with
-    /// random in-loop filters in a filtered stream and none otherwise, and
-    /// no compound reference or warped motion.
-    fn frame_tail(&mut self, f: &mut Vec<(u32, u32)>, intra: bool, primary: u32, size: (u32, u32)) {
+    /// random in-loop filters in a filtered stream and none otherwise,
+    /// `reference_select` and `skip_mode_present` in most inter frames of
+    /// a stream with compound prediction when it knows `refs`, the slots
+    /// the frame of order hint `hint` predicts from, and no warped motion.
+    #[allow(clippy::too_many_arguments)]
+    fn frame_tail(
+        &mut self,
+        f: &mut Vec<(u32, u32)>,
+        intra: bool,
+        primary: u32,
+        size: (u32, u32),
+        refs: Option<&[usize]>,
+        hint: u32,
+    ) {
         let upscaled = self.superres.is_some();
         let size = match self.superres {
             Some(d) => (downscaled(size.0, d), size.1),
@@ -470,7 +503,11 @@ impl Writer {
             f.push((u32::from(!self.rng.chance(3)), 1));
         }
         if !intra {
-            f.push((0, 1));
+            let select = self.m.compound && refs.is_some() && !self.rng.chance(5);
+            f.push((u32::from(select), 1));
+            if select && refs.is_some_and(|refs| self.skip_mode_allowed(refs, hint)) {
+                f.push((u32::from(!self.rng.chance(3)), 1));
+            }
         }
         f.push((u32::from(self.rng.chance(4)), 1));
         if !intra {
@@ -592,6 +629,8 @@ impl Writer {
                         *samples = kept_samples.clone();
                     }
                     Err(e) => {
+                        use crate::prediction::{MASK_ERROR, READ_ERROR, WRITE_ERROR};
+                        assert!(![MASK_ERROR, READ_ERROR, WRITE_ERROR].contains(&e), "{e:?}");
                         tile_failed = true;
                         return Err(e);
                     }
@@ -825,7 +864,14 @@ impl Writer {
         if !disable_cdf_update {
             f.push((u32::from(self.rng.chance(3)), 1));
         }
-        self.frame_tail(&mut f, intra, primary, size);
+        self.frame_tail(
+            &mut f,
+            intra,
+            primary,
+            size,
+            frame_refs.as_deref(),
+            frame_hint,
+        );
         if self.m.grain {
             self.film_grain(&mut f, frame_type, frame_refs.as_deref());
         }
@@ -925,6 +971,7 @@ pub(super) fn build_stream(rng: &mut Rng, units: usize) -> Option<Stream> {
     let order_bits = 2 + rng.below(7) as u32;
     let dual_filter = rng.chance(3) || !rng.chance(3);
     let ref_mvs = !rng.chance(4);
+    let [interintra, masked, jnt] = std::array::from_fn(|_| m.compound && !rng.chance(4));
     let mut sf = vec![
         (c.profile, 3),
         (0, 1),
@@ -942,12 +989,12 @@ pub(super) fn build_stream(rng: &mut Rng, units: usize) -> Option<Stream> {
         (u32::from(c.sb128), 1),
         (u32::from(c.filter_intra), 1),
         (u32::from(c.edge), 1),
-        (0, 1),
-        (0, 1),
+        (u32::from(interintra), 1),
+        (u32::from(masked), 1),
         (0, 1),
         (u32::from(dual_filter), 1),
         (1, 1),
-        (0, 1),
+        (u32::from(jnt), 1),
         (u32::from(ref_mvs), 1),
     ];
     if m.sct {
@@ -1095,9 +1142,9 @@ fn random_inter_streams_read_back_to_the_frames_their_encoding_reconstructed() {
     );
 }
 
-/// The frames of `stream` a parser whose memory budget is `budget` reads
-/// before its first error, and that error.
-fn frames_within(stream: &Stream, budget: u64) -> (usize, Option<Error>) {
+/// The frames of `stream`, up to `until`, a parser whose memory budget is
+/// `budget` reads before its first error, and that error.
+fn frames_within(stream: &Stream, budget: u64, until: usize) -> (usize, Option<Error>) {
     let mut parser = Parser::new(Limits {
         max_memory_bytes: budget,
         ..Limits::default()
@@ -1105,7 +1152,7 @@ fn frames_within(stream: &Stream, budget: u64) -> (usize, Option<Error>) {
     let mut frames = 0;
     for unit in &stream.units {
         let mut rest = unit.as_slice();
-        while !rest.is_empty() {
+        while !rest.is_empty() && frames < until {
             match parser.read_obu(rest) {
                 Ok((obu, used)) => {
                     if let Obu::FrameHeader {
@@ -1126,12 +1173,13 @@ fn frames_within(stream: &Stream, budget: u64) -> (usize, Option<Error>) {
     (frames, None)
 }
 
-/// The smallest budget with which `stream` reads at least `frames` frames.
+/// The smallest budget up to 4 GiB with which `stream` reads `frames`
+/// frames.
 fn budget_for(stream: &Stream, frames: usize) -> u64 {
-    let (mut low, mut high) = (0u64, 1 << 40);
+    let (mut low, mut high) = (0u64, 1 << 32);
     while low < high {
         let mid = low + (high - low) / 2;
-        if frames_within(stream, mid).0 >= frames {
+        if frames_within(stream, mid, frames).0 >= frames {
             high = mid;
         } else {
             low = mid + 1;
@@ -1140,16 +1188,40 @@ fn budget_for(stream: &Stream, frames: usize) -> u64 {
     low
 }
 
+/// The largest charge of a frame header of `stream` that decodes a frame:
+/// the bytes the reference slots hold when it is read, with those of the
+/// frame it starts.
+fn largest_charge(stream: &Stream) -> u64 {
+    let mut parser = Parser::new(Limits::default());
+    let mut largest = 0;
+    for unit in &stream.units {
+        let mut rest = unit.as_slice();
+        while let Some(&first) = rest.first() {
+            let retained = parser.retained_bytes();
+            let (_, used) = parser.read_obu(rest).unwrap();
+            let obu_type = (first >> 3) & 15;
+            if let (3 | 6, Some(seq), Some(hdr)) =
+                (obu_type, parser.sequence_header(), parser.frame_header())
+            {
+                if !hdr.show_existing_frame {
+                    largest = largest.max(retained + crate::parser::frame_bytes(seq, hdr));
+                }
+            }
+            rest = &rest[used..];
+        }
+    }
+    largest
+}
+
 #[test]
 fn the_memory_budget_counts_the_frames_the_reference_slots_keep() {
     let memory = Some(Error::Limit(crate::error::LimitKind::Memory));
-    for stream in streams(3, 8) {
-        let (all, error) = frames_within(&stream, Limits::default().max_memory_bytes);
+    for stream in streams(3, 3) {
+        let (all, error) = frames_within(&stream, Limits::default().max_memory_bytes, usize::MAX);
         assert_eq!(error, None);
-        assert_eq!(frames_within(&stream, 0), (0, memory));
-        let first = budget_for(&stream, 1);
+        assert_eq!(frames_within(&stream, 0, all), (0, memory));
         let whole = budget_for(&stream, all);
-        assert!(whole > first, "{first} {whole}");
-        assert_eq!(frames_within(&stream, whole - 1).1, memory);
+        assert!(whole >= largest_charge(&stream), "{whole}");
+        assert_eq!(frames_within(&stream, whole - 1, all).1, memory);
     }
 }

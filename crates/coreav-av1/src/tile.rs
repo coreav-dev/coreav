@@ -531,6 +531,10 @@ pub(crate) struct Tile<'a, S> {
     /// `ColorMapY` and `ColorMapUV` of the block being decoded.
     pub(crate) color_map_y: ColorMap,
     pub(crate) color_map_uv: ColorMap,
+    /// `Mask` of the inter prediction process (7.11.3.1), its rows
+    /// `mask_stride` weights apart.
+    pub(crate) mask: Vec<u8>,
+    pub(crate) mask_stride: usize,
     pub(crate) read_deltas: bool,
     pub(crate) current_q_index: i32,
     delta_lf: [i32; FRAME_LF_COUNT],
@@ -624,6 +628,8 @@ pub(crate) fn decode_tile<S: Symbols>(
         left_palette: palettes(mi_rows)?,
         color_map_y: [[0; MAP_SIZE]; MAP_SIZE],
         color_map_uv: [[0; MAP_SIZE]; MAP_SIZE],
+        mask: vec![0; 128 * 128],
+        mask_stride: 0,
         read_deltas: false,
         current_q_index: i32::from(hdr.quantization.base_q_idx),
         delta_lf: [0; FRAME_LF_COUNT],

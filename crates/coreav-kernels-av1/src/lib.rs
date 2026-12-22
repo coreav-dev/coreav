@@ -1,8 +1,9 @@
 //! Pixel kernels of CoreAV's AV1 decoder: the inverse transforms with the
 //! add of their output to the prediction, the intra predictors, chroma
-//! from luma and palettes included, block inter prediction, the in-loop
-//! filters (deblocking, CDEF and loop restoration), superres upscaling and
-//! film grain synthesis.
+//! from luma and palettes included, block inter prediction with the masks
+//! and blends of compound and inter-intra prediction, the in-loop filters
+//! (deblocking, CDEF and loop restoration), superres upscaling and film
+//! grain synthesis.
 //!
 //! The kernels are pure arithmetic over samples. They hold no decoder state
 //! and read no bitstream. Each works in a plane view ([`PlaneMut`]) at a
@@ -31,6 +32,7 @@
 #![forbid(unsafe_code)]
 
 mod cdef;
+mod compound;
 mod deblock;
 mod grain;
 mod inter;
@@ -42,6 +44,10 @@ mod tables;
 mod transform;
 
 pub use cdef::{CdefStrength, cdef_direction, cdef_filter};
+pub use compound::{
+    Blend, InterIntraMode, Mask, difference_weight_mask, distance_weights, inter_intra_mask,
+    inter_post_round, wedge_mask, write_compound, write_inter_intra,
+};
 pub use deblock::{FilterSize, Pass, Strength, loop_filter_edge};
 pub use grain::{FilmGrain, GrainFrame, film_grain};
 pub use inter::{InterBlock, InterpFilter, block_inter_prediction, write_prediction};

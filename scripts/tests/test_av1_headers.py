@@ -289,6 +289,25 @@ class Pictures(unittest.TestCase):
                 self.assertEqual((equal, listed, len(problems)), (3, [], 1))
 
 
+class OutputEvents(unittest.TestCase):
+    oracle = {0: (0, True), 1: (2, True), 2: (1, False)}
+
+    def test_each_output_is_the_frame_the_oracle_outputs_for_its_temporal_unit(self):
+        self.assertEqual(av1_headers.output_events([(0, 0), (1, 2), (2, None)], self.oracle), [])
+
+    def test_a_hidden_frame_given_out_in_place_of_the_frame_the_oracle_outputs_is_a_problem(self):
+        problems = av1_headers.output_events([(0, 0), (1, 1), (2, None)], self.oracle)
+        self.assertEqual(problems, ['output 1 (frame 1) in temporal unit 1: the oracle outputs frame 2 at its '
+                                    'frame header there'])
+
+    def test_a_frame_shown_again_where_the_oracle_outputs_another_way_is_a_problem(self):
+        problems = av1_headers.output_events([(0, None), (1, 2), (3, None), (2, 1)], self.oracle)
+        self.assertEqual(problems, [
+            'output 0, shown again in temporal unit 0: the oracle outputs frame 0 at its frame header there',
+            'output 2, shown again in temporal unit 3: the oracle outputs no frame there',
+            'output 3 (frame 1) in temporal unit 2: the oracle outputs frame 1 again there'])
+
+
 class Streams(unittest.TestCase):
     summary = 'Frame 0:  size 64x48  upscaled 64  render 64x48  subsample 2x2  bitdepth 8  tiles 1x1.'
     md5 = '89d15851611da6393b2b5689acf673a1'

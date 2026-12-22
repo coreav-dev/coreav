@@ -11,7 +11,7 @@ use crate::filter::{add_film_grain, postfilter};
 use crate::frame::{Context, FrameHeader, FrameType, PRIMARY_REF_NONE, RestorationType};
 use crate::limits::Limits;
 use crate::metadata::Metadata;
-use crate::mfmv::{motion_field_estimation, stored_mvs};
+use crate::mfmv::{MotionField, motion_field_estimation, stored_mvs};
 use crate::obu::{ObuHeader, ObuType};
 use crate::picture::Picture;
 use crate::recon::Samples;
@@ -607,7 +607,7 @@ impl Parser {
     }
 
     /// The bytes the reference slots hold, each frame once.
-    fn retained_bytes(&self) -> u64 {
+    pub(crate) fn retained_bytes(&self) -> u64 {
         let mut counted: Vec<*const Stored> = Vec::new();
         let mut bytes = 0u64;
         for stored in self.stored.iter().flatten() {
@@ -733,10 +733,10 @@ fn finish(
 }
 
 /// The most bytes a frame of `header` holds while it is decoded: its block
-/// state and CDFs, and its samples with the copies the in-loop filters make
-/// of them (7.15 to 7.17), or with the copy of a shown frame that film grain
-/// is added to (7.18.3).
-fn frame_bytes(sequence: &SequenceHeader, header: &FrameHeader) -> u64 {
+/// state, CDFs, motion field (7.9) and loaded segment ids, and its samples
+/// with the copies the in-loop filters make of them (7.15 to 7.17), or with
+/// the copy of a shown frame that film grain is added to (7.18.3).
+pub(crate) fn frame_bytes(sequence: &SequenceHeader, header: &FrameHeader) -> u64 {
     let restored = header
         .loop_restoration
         .types
@@ -745,10 +745,23 @@ fn frame_bytes(sequence: &SequenceHeader, header: &FrameHeader) -> u64 {
     let filter_copies =
         1 + u64::from(sequence.enable_cdef) + u64::from(restored || header.size.use_superres);
     let copies = filter_copies.max(1 + u64::from(sequence.film_grain_params_present));
-    let blocks = FrameBlocks::bytes_for(header.size.mi_rows, header.size.mi_cols);
+    let (mi_rows, mi_cols) = (header.size.mi_rows, header.size.mi_cols);
+    let blocks = FrameBlocks::bytes_for(mi_rows, mi_cols);
+    let motion_field = if !header.frame_type.is_intra() && header.use_ref_frame_mvs {
+        MotionField::bytes_for(mi_rows, mi_cols)
+    } else {
+        0
+    };
+    let segment_ids = if header.segmentation.enabled {
+        u64::from(mi_rows) * u64::from(mi_cols)
+    } else {
+        0
+    };
     Samples::bytes_for(sequence, header)
         .saturating_mul(copies)
         .saturating_add(blocks)
+        .saturating_add(motion_field)
+        .saturating_add(segment_ids)
         .saturating_add(size_of::<Cdfs>() as u64)
 }
 

@@ -94,6 +94,13 @@ AOM_SINGLE_REF = ('-lag-in-frames', '0', '-aom-params', SINGLE_REF)
 # The same with deblocking and CDEF on, and with loop restoration, which the
 # encoder searches for only at its slower speeds.
 FILTERED_SINGLE_REF = ('-crf', '45', '-lag-in-frames', '0', '-aom-params', SINGLE_REF_TOOLS)
+# libaom with every compound and inter-intra tool and a lookahead, so frames
+# predict from references before and after them and skip mode is on, and
+# with the tools of a later pull request (OBMC, warped and global motion)
+# off.
+COMPOUND_TOOLS = 'enable-obmc=0:enable-warped-motion=0:enable-global-motion=0'
+AOM_COMPOUND = ('-cpu-used', '1', '-aom-params', 'loopfilter-control=0:enable-cdef=0:enable-restoration=0:' + COMPOUND_TOOLS)
+FILTERED_COMPOUND = ('-cpu-used', '1', '-crf', '45', '-aom-params', COMPOUND_TOOLS)
 FILTERED_SINGLE_REF_LR = ('-crf', '45', '-lag-in-frames', '0', '-aom-params', SINGLE_REF_TOOLS + ':enable-restoration=1')
 
 # Each recipe reaches syntax the published test vectors use rarely or not
@@ -219,6 +226,11 @@ RECIPES = {
     'filtered-inter-aom-10-bit': MOVING + ('-pix_fmt', 'yuv420p10le') + AOM + FILTERED_SINGLE_REF,
     'filtered-inter-aom-restoration': MOVING + ('-c:v', 'libaom-av1', '-cpu-used', '2') + FILTERED_SINGLE_REF_LR,
     'filters-off-inter-aom': MOVING + AOM + AOM_SINGLE_REF,
+    'filters-off-compound-aom': MOVING + AOM + AOM_COMPOUND,
+    'filters-off-compound-aom-10-bit': MOVING + ('-pix_fmt', 'yuv420p10le') + AOM + AOM_COMPOUND,
+    'filters-off-compound-aom-444': MOVING + ('-pix_fmt', 'yuv444p') + AOM + AOM_COMPOUND,
+    'filtered-compound-aom': MOVING + AOM + FILTERED_COMPOUND,
+    'filtered-compound-aom-12-bit': MOVING + ('-pix_fmt', 'yuv420p12le', '-profile:v', '2') + AOM + FILTERED_COMPOUND,
     'filters-off-inter-aom-10-bit': MOVING + ('-pix_fmt', 'yuv420p10le') + AOM + AOM_SINGLE_REF,
     'filters-off-inter-aom-444': MOVING + ('-pix_fmt', 'yuv444p') + AOM + AOM_SINGLE_REF,
     'filters-off-inter-aom-resize': MOVING + AOM + (
@@ -243,6 +255,7 @@ WITNESSES = {
     'filtered-superres-restoration': (('lr_type[0]', 'lr_type[1]', 'lr_type[2]'),),
     'filtered-superres-wide': (('lr_type[0]', 'lr_type[1]', 'lr_type[2]'),),
     'filtered-inter-aom-restoration': (('lr_type[0]', 'lr_type[1]', 'lr_type[2]'),),
+    '*-compound-aom*': (('reference_select',), ('skip_mode_present',)),
     '*superblock-128': (('use_128x128_superblock',),),
     'filtered-film-grain*': (('apply_grain',),),
     'filtered-film-grain-restricted': (('clip_to_restricted_range',),),
@@ -389,8 +402,8 @@ def oracle_trace(text):
     `show_existing_frame` names the reference slot holding it (section
     7.20). A frame header copy, with no `frame_type` of its own, is the
     frame before it; a fact the headers do not give is None. Last, by
-    packet, the frame a packet's `show_existing_frame` outputs, for the
-    packets whose output it is."""
+    packet, the frame the oracle outputs for the packet and whether it is
+    output at its frame header (or by `show_existing_frame`)."""
     elements, frames, facts = [], [], []
     origins, key_frames, slots, last_shown = [], [], [None] * 8, {}
     packet = -1
@@ -466,8 +479,7 @@ def oracle_trace(text):
             facts[i] = (intra, SHOWN_EXISTING)
         elif origins[i] is not None and shown is not None:
             facts[i] = (intra, origins[i] in direct)
-    shown_again = {packet: origin for packet, (origin, at_header) in last_shown.items() if not at_header}
-    return elements, frames, facts, shown_again
+    return elements, frames, facts, last_shown
 
 
 def native_output(text, delimiters=True):
@@ -619,6 +631,32 @@ def framemd5(text):
     return [line.rsplit(',', 1)[-1].strip() for line in text.splitlines() if line.strip() and not line.startswith('#')]
 
 
+def output_events(outputs, oracle_outputs):
+    """The problems of the output frames, given as (temporal unit, index of
+    the frame header a frame is given out at or None for one shown again)
+    in order: each must be the frame the oracle outputs for that temporal
+    unit (`oracle_outputs`, from oracle_trace), given out at its frame
+    header where the oracle outputs it there and shown again where the
+    oracle shows it again."""
+    def describe(output):
+        if output is None:
+            return 'no frame'
+        frame, at_header = output
+        return f'frame {frame} at its frame header' if at_header else f'frame {frame} again'
+
+    problems = []
+    for i, (unit, source) in enumerate(outputs):
+        theirs = oracle_outputs.get(unit)
+        ours = (source, True) if source is not None else None
+        if source is not None and theirs != ours:
+            problems.append(f'output {i} (frame {source}) in temporal unit {unit}: the oracle outputs '
+                            f'{describe(theirs)} there')
+        elif source is None and (theirs is None or theirs[1]):
+            problems.append(f'output {i}, shown again in temporal unit {unit}: the oracle outputs '
+                            f'{describe(theirs)} there')
+    return problems
+
+
 def picture_dispositions(samples, decoded, outputs, oracle_md5s, required, facts):
     """The number of output frames whose samples equal the oracle's, the
     output frames not compared with why, and the problems found. `samples`
@@ -699,7 +737,7 @@ def compare_stream(native_bin, oracle_out, stream):
         problems.append(f'native reader refused the stream: {error or result.stderr.strip()[:200]}')
     dispositions, tile_problems = tile_dispositions(frames, tiles)
     problems += tile_problems
-    o_elements, o_frames, o_facts, o_shown_again = oracle_trace(trace_text)
+    o_elements, o_frames, o_facts, o_outputs = oracle_trace(trace_text)
     if not o_elements:
         problems.append('the oracle trace holds no elements')
     for group in missing_witnesses(pathlib.Path(stream).stem, o_elements):
@@ -729,7 +767,9 @@ def compare_stream(native_bin, oracle_out, stream):
         problems.append(f'{len(oracle_md5s)} frame MD5s from the oracle, {len(expected)} frames')
     required = pathlib.Path(stream).stem.startswith(REQUIRED_PREFIXES)
     decoded = [frame for frame, data in dispositions.items() if data == 'decoded']
-    pictures = [(source, existing, None if source is not None else o_shown_again.get(unit))
+    problems += output_events([(unit, source) for _, source, _, unit in outputs], o_outputs)
+    shown_again = {unit: frame for unit, (frame, at_header) in o_outputs.items() if not at_header}
+    pictures = [(source, existing, None if source is not None else shown_again.get(unit))
                 for _, source, existing, unit in outputs]
     equal, not_compared, picture_problems = picture_dispositions(
         samples, decoded, pictures, oracle_md5s, required, o_facts)
