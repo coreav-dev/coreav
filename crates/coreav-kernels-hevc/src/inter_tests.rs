@@ -1030,3 +1030,75 @@ fn combination_ignores_input_padding_and_preserves_independent_output_stride() {
     .unwrap();
     assert_eq!(output, [5, 20, 999, 35, 50]);
 }
+
+#[test]
+fn interior_blocks_match_scalar_and_equations_for_every_width_height_and_phase() {
+    let mut seed = 0x6d2b_79f5_u32;
+    for bits in [8, 10] {
+        let max = (1u16 << bits) - 1;
+        let mut source = vec![u16::MAX; 151 * 99 + 147];
+        for y in 0..100 {
+            for x in 0..147 {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                source[y * 151 + x] = match seed % 5 {
+                    0 => 0,
+                    1 => max,
+                    _ => (seed >> 8) as u16 & max,
+                };
+            }
+        }
+        let reference = RefPlane::new(&source, 151, 147, 100).unwrap();
+        for component in [Component::Luma, Component::Chroma] {
+            let phases = if component == Component::Luma { 4 } else { 8 };
+            let limit = if component == Component::Luma { 64 } else { 32 };
+            for width in 1..=limit {
+                for (index, height) in [1, 2, 3, 4, 7, 8, 9, 16, 31, limit].into_iter().enumerate()
+                {
+                    let top = if index % 3 == 0 { 99 - height / 2 } else { 6 };
+                    for py in 0..phases {
+                        for px in 0..phases {
+                            let request = config(bits, component, 8, top, px, py).unwrap();
+                            let stride = width + 1 + index % 3;
+                            let length = stride * (height - 1) + width;
+                            let mut automatic = vec![i32::MIN; length + 2];
+                            let mut scalar = automatic.clone();
+                            interpolate_inter(
+                                request,
+                                reference,
+                                RectMut::new(&mut automatic, stride, width, height).unwrap(),
+                            )
+                            .unwrap();
+                            inter::interpolate_inter_scalar(
+                                request,
+                                reference,
+                                RectMut::new(&mut scalar, stride, width, height).unwrap(),
+                            )
+                            .unwrap();
+                            assert_eq!(
+                                automatic, scalar,
+                                "{bits}/{component:?}/{width}x{height}/{px}/{py}"
+                            );
+                            if (width + height + usize::from(px as u16 + py as u16)) % 7 == 0 {
+                                for y in 0..height {
+                                    for x in 0..width {
+                                        assert_eq!(
+                                            automatic[y * stride + x],
+                                            equation_sample(
+                                                request,
+                                                (&source, 151, 147, 100),
+                                                (x, y)
+                                            )
+                                            .unwrap()
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

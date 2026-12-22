@@ -565,6 +565,31 @@ fn interpolate(
     } else {
         coefficients(config.component, phase_y)?
     };
+    let source_width = output.width + x_filter.len().saturating_sub(1);
+    let consecutive = x_start >= 0 && x_start + source_width as i64 <= reference.width as i64;
+    #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
+    if let Some(vector) = vector
+        && consecutive
+    {
+        let mut sources: [&[u16]; 71] = [&[]; 71];
+        let count = output.height + y_filter.len().saturating_sub(1);
+        for (offset, source) in sources.iter_mut().enumerate().take(count) {
+            let row = (y_start + offset as i64).clamp(0, reference.height as i64 - 1) as usize;
+            let begin = row * reference.stride + x_start as usize;
+            *source = reference
+                .data
+                .get(begin..begin + source_width)
+                .ok_or(Error::Buffer)?;
+        }
+        return vector.interpolate_block(
+            sources.get(..count).ok_or(Error::Buffer)?,
+            x_filter,
+            y_filter,
+            first_shift,
+            internal_shift,
+            output,
+        );
+    }
     let mut owned;
     let mut columns;
     let mut source;
@@ -584,8 +609,6 @@ fn interpolate(
             owned.rows.as_flattened_mut(),
         )
     };
-    let source_width = output.width + x_filter.len().saturating_sub(1);
-    let consecutive = x_start >= 0 && x_start + source_width as i64 <= reference.width as i64;
     if !consecutive {
         for (x, column) in columns.iter_mut().take(source_width).enumerate() {
             *column = (x_start + x as i64).clamp(0, reference.width as i64 - 1) as usize;

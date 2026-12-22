@@ -4,6 +4,7 @@ use std::sync::OnceLock;
 
 mod combine;
 mod deblock;
+mod interpolate;
 mod inverse;
 mod loop_filter;
 
