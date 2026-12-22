@@ -1,0 +1,475 @@
+//! Reconstruction of intra blocks: the frame's samples (`CurrFrame`), the
+//! prediction and reconstruct calls of `transform_block( )` (5.11.35) with
+//! the availability of each transform block's neighbours, the intra filter
+//! type (7.11.2.8) and dequantization (7.12.3), around the kernels of
+//! `coreav-kernels-av1`.
+
+use coreav_kernels_av1::{
+    BitDepth, Cfl, Intra, IntraMode, Pixel, Plane, PlaneMut, TxSize, TxType, inverse_transform_add,
+    predict_cfl, predict_intra,
+};
+
+use crate::error::{Error, LimitKind, Result};
+use crate::frame::{FrameHeader, RestorationType};
+use crate::sequence::SequenceHeader;
+use crate::symbol::Symbols;
+use crate::tables::{
+    AC_QLOOKUP, ANGLE_STEP, D67_PRED, DC_PRED, DC_QLOOKUP, IDTX, INTRA_FRAME, MI_SIZE,
+    MODE_TO_ANGLE, PAETH_PRED, QM_OFFSET, QUANTIZER_MATRIX, SMOOTH_H_PRED, SMOOTH_PRED,
+    SMOOTH_V_PRED, TX_16X32, TX_16X64, TX_32X16, TX_32X32, TX_32X64, TX_64X16, TX_64X32, TX_64X64,
+    TX_HEIGHT, TX_HEIGHT_LOG2, TX_WIDTH, TX_WIDTH_LOG2, UV_CFL_PRED, V_PRED,
+};
+use crate::tile::{Block, Tile, at, at2};
+
+/// The planes of a frame of samples of type `P`, each `stride` samples
+/// wide and `rows` high: the decoded area (`MiCols * MI_SIZE` by `MiRows *
+/// MI_SIZE` luma samples) rounded up to 64 luma samples, which holds every
+/// transform block that starts inside it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Planes<P> {
+    data: [Vec<P>; 3],
+    stride: [usize; 3],
+    rows: [usize; 3],
+}
+
+impl<P: Pixel> Planes<P> {
+    fn new(sizes: [(usize, usize); 3]) -> Result<Self> {
+        let mut data: [Vec<P>; 3] = Default::default();
+        for (plane, &(w, h)) in data.iter_mut().zip(&sizes) {
+            let len = w.checked_mul(h).ok_or(Error::Limit(LimitKind::Memory))?;
+            plane
+                .try_reserve_exact(len)
+                .map_err(|_| Error::Limit(LimitKind::Memory))?;
+            plane.resize(len, P::default());
+        }
+        Ok(Planes {
+            data,
+            stride: sizes.map(|s| s.0),
+            rows: sizes.map(|s| s.1),
+        })
+    }
+
+    fn plane_mut(&mut self, plane: usize) -> Option<PlaneMut<'_, P>> {
+        let (stride, rows) = (*self.stride.get(plane)?, *self.rows.get(plane)?);
+        PlaneMut::new(self.data.get_mut(plane)?, stride, stride, rows)
+    }
+
+    /// The chroma plane `plane` to write and the luma plane to read.
+    fn chroma_and_luma(&mut self, plane: usize) -> Option<(PlaneMut<'_, P>, Plane<'_, P>)> {
+        let [y, u, v] = &mut self.data;
+        let chroma = match plane {
+            1 => u,
+            2 => v,
+            _ => return None,
+        };
+        let luma = Plane::new(y, self.stride[0], self.stride[0], self.rows[0])?;
+        let (stride, rows) = (*self.stride.get(plane)?, *self.rows.get(plane)?);
+        Some((PlaneMut::new(chroma, stride, stride, rows)?, luma))
+    }
+
+    /// Row `y` of `plane`, its first `width` samples.
+    pub(crate) fn row(&self, plane: usize, y: usize, width: usize) -> Option<&[P]> {
+        let stride = *self.stride.get(plane)?;
+        if width > stride || y >= *self.rows.get(plane)? {
+            return None;
+        }
+        self.data.get(plane)?.get(y * stride..y * stride + width)
+    }
+}
+
+/// `CurrFrame`: 8-bit samples, or 10- and 12-bit ones.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Samples {
+    /// `BitDepth` 8.
+    Eight(Planes<u8>),
+    /// `BitDepth` 10 or 12.
+    High(Planes<u16>),
+}
+
+impl Samples {
+    /// The samples of a frame of `hdr`'s size in `seq`'s format, or
+    /// `Error::Limit(LimitKind::Memory)` when they cannot be allocated.
+    pub(crate) fn new(seq: &SequenceHeader, hdr: &FrameHeader) -> Result<Samples> {
+        let align = |mi: u32| {
+            (mi as usize)
+                .checked_mul(MI_SIZE)
+                .and_then(|n| n.checked_next_multiple_of(64))
+                .ok_or(Error::Limit(LimitKind::Memory))
+        };
+        let (w, h) = (align(hdr.size.mi_cols)?, align(hdr.size.mi_rows)?);
+        let c = &seq.color;
+        let chroma = if c.num_planes() > 1 {
+            (
+                w >> u8::from(c.subsampling_x),
+                h >> u8::from(c.subsampling_y),
+            )
+        } else {
+            (0, 0)
+        };
+        let sizes = [(w, h), chroma, chroma];
+        Ok(if c.bit_depth == 8 {
+            Samples::Eight(Planes::new(sizes)?)
+        } else {
+            Samples::High(Planes::new(sizes)?)
+        })
+    }
+}
+
+/// Whether the decoding process leaves a frame's reconstructed samples as
+/// they are before output (7.12.3, 7.18): its deblocking filter levels are
+/// 0, CDEF filters nothing or with strengths of 0 (which leave every sample
+/// unchanged), loop restoration is off for every plane, the frame is not
+/// upscaled, and no film grain is added.
+pub(crate) fn final_after_reconstruction(seq: &SequenceHeader, hdr: &FrameHeader) -> bool {
+    let lf = hdr.loop_filter.level[0] == 0 && hdr.loop_filter.level[1] == 0;
+    let cdef = &hdr.cdef;
+    let strengths = 1usize << cdef.bits.min(3);
+    let cdef_off = hdr.coded_lossless
+        || hdr.allow_intrabc
+        || !seq.enable_cdef
+        || [
+            &cdef.y_pri_strength,
+            &cdef.y_sec_strength,
+            &cdef.uv_pri_strength,
+            &cdef.uv_sec_strength,
+        ]
+        .iter()
+        .all(|s| s.iter().take(strengths).all(|&v| v == 0));
+    let lr_off = hdr
+        .loop_restoration
+        .types
+        .iter()
+        .all(|&t| t == RestorationType::None);
+    lf && cdef_off && lr_off && !hdr.size.use_superres && !hdr.film_grain.apply_grain
+}
+
+/// `BlockDecoded[ plane ][ y ][ x ]` for y and x from -1 to 32, at
+/// `[ plane ][ (y + 1) * 34 + x + 1 ]`.
+#[derive(Clone, Debug)]
+pub(crate) struct BlockDecoded([[bool; 34 * 34]; 3]);
+
+impl Default for BlockDecoded {
+    fn default() -> Self {
+        BlockDecoded([[false; 34 * 34]; 3])
+    }
+}
+
+impl BlockDecoded {
+    fn slot(y: isize, x: isize) -> Option<usize> {
+        let (y, x) = (usize::try_from(y + 1).ok()?, usize::try_from(x + 1).ok()?);
+        (y < 34 && x < 34).then_some(y * 34 + x)
+    }
+
+    fn get(&self, plane: usize, y: isize, x: isize) -> bool {
+        Self::slot(y, x)
+            .and_then(|i| self.0.get(plane)?.get(i))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    fn set(&mut self, plane: usize, y: isize, x: isize, value: bool) {
+        if let Some(d) = Self::slot(y, x).and_then(|i| self.0.get_mut(plane)?.get_mut(i)) {
+            *d = value;
+        }
+    }
+}
+
+/// A transform block's place: the arguments of `transform_block( )`
+/// (5.11.35) with its `startX` and `startY`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Placed {
+    pub(crate) plane: usize,
+    pub(crate) start_x: usize,
+    pub(crate) start_y: usize,
+    pub(crate) tx_sz: usize,
+    /// `x` and `y`: the position in 4x4 units in the block.
+    pub(crate) x: usize,
+    pub(crate) y: usize,
+}
+
+impl<S: Symbols> Tile<'_, S> {
+    /// `clear_block_decoded_flags( r, c, sbSize4 )` (5.11.3).
+    pub(crate) fn clear_block_decoded_flags(&mut self, r: usize, c: usize, sb_size4: usize) {
+        for plane in 0..self.num_planes {
+            let (sub_x, sub_y) = self.subsampling(plane);
+            let sb_width4 = (self.mi_col_end.saturating_sub(c) >> sub_x) as isize;
+            let sb_height4 = (self.mi_row_end.saturating_sub(r) >> sub_y) as isize;
+            for y in -1..=(sb_size4 >> sub_y) as isize {
+                for x in -1..=(sb_size4 >> sub_x) as isize {
+                    let decoded = (y < 0 && x < sb_width4) || (x < 0 && y < sb_height4);
+                    self.block_decoded.set(plane, y, x, decoded);
+                }
+            }
+            self.block_decoded
+                .set(plane, (sb_size4 >> sub_y) as isize, -1, false);
+        }
+    }
+
+    /// The superblock mask of `transform_block( )`: `sbMask`.
+    fn sb_mask(&self) -> usize {
+        if self.seq.use_128x128_superblock {
+            31
+        } else {
+            15
+        }
+    }
+
+    /// The transform block's `subBlockMiRow >> subY` and `subBlockMiCol >>
+    /// subX`, and its `stepX` and `stepY`.
+    fn sub_block(&self, p: Placed) -> (isize, isize, isize, isize) {
+        let (sub_x, sub_y) = self.subsampling(p.plane);
+        let row = (p.start_y << sub_y) >> 2;
+        let col = (p.start_x << sub_x) >> 2;
+        let mask = self.sb_mask();
+        (
+            ((row & mask) >> sub_y) as isize,
+            ((col & mask) >> sub_x) as isize,
+            (usize::from(at(&TX_WIDTH, p.tx_sz)) >> 2) as isize,
+            (usize::from(at(&TX_HEIGHT, p.tx_sz)) >> 2) as isize,
+        )
+    }
+
+    /// The `BlockDecoded` loop at the end of `transform_block( )`.
+    pub(crate) fn set_block_decoded(&mut self, p: Placed) {
+        let (row, col, step_x, step_y) = self.sub_block(p);
+        for i in 0..step_y {
+            for j in 0..step_x {
+                self.block_decoded.set(p.plane, row + i, col + j, true);
+            }
+        }
+    }
+
+    /// `is_smooth( row, col, plane )` (7.11.2.8).
+    fn is_smooth(&self, row: usize, col: usize, plane: usize) -> bool {
+        let mi = self.blocks.mi(row, col);
+        let mode = if plane == 0 {
+            mi.y_mode
+        } else if i32::from(mi.ref_frame[0]) > INTRA_FRAME as i32 {
+            return false;
+        } else {
+            self.blocks.uv_mode(row, col)
+        };
+        (SMOOTH_PRED..=SMOOTH_H_PRED).contains(&usize::from(mode))
+    }
+
+    /// The intra filter type process (7.11.2.8): `get_filter_type( plane )`.
+    fn filter_type(&self, b: &Block, plane: usize) -> bool {
+        let (sub_x, sub_y) = (self.sub_x == 1, self.sub_y == 1);
+        let (avail_u, avail_l) = if plane == 0 {
+            (b.avail_u, b.avail_l)
+        } else {
+            (b.avail_u_chroma, b.avail_l_chroma)
+        };
+        let above = avail_u.then(|| {
+            let (mut r, mut c) = (b.mi_row.checked_sub(1), Some(b.mi_col));
+            if plane > 0 {
+                if sub_x && b.mi_col & 1 == 0 {
+                    c = c.map(|c| c + 1);
+                }
+                if sub_y && b.mi_row & 1 == 1 {
+                    r = r.and_then(|r| r.checked_sub(1));
+                }
+            }
+            r.zip(c).is_some_and(|(r, c)| self.is_smooth(r, c, plane))
+        });
+        let left = avail_l.then(|| {
+            let (mut r, mut c) = (Some(b.mi_row), b.mi_col.checked_sub(1));
+            if plane > 0 {
+                if sub_x && b.mi_col & 1 == 1 {
+                    c = c.and_then(|c| c.checked_sub(1));
+                }
+                if sub_y && b.mi_row & 1 == 0 {
+                    r = r.map(|r| r + 1);
+                }
+            }
+            r.zip(c).is_some_and(|(r, c)| self.is_smooth(r, c, plane))
+        });
+        above == Some(true) || left == Some(true)
+    }
+
+    /// The prediction of `transform_block( )` (5.11.35) for an intra block
+    /// without a palette: `predict_intra( )` (7.11.2), then for chroma from
+    /// luma `predict_chroma_from_luma( )` (7.11.5).
+    pub(crate) fn predict_intra(&mut self, b: &Block, p: Placed) -> Result<()> {
+        let plane = p.plane;
+        let (sub_x, sub_y) = self.subsampling(plane);
+        let (row, col, step_x, step_y) = self.sub_block(p);
+        let (avail_u, avail_l) = if plane == 0 {
+            (b.avail_u, b.avail_l)
+        } else {
+            (b.avail_u_chroma, b.avail_l_chroma)
+        };
+        let is_cfl = plane > 0 && b.uv_mode == UV_CFL_PRED;
+        let mode = if plane == 0 {
+            b.y_mode
+        } else if is_cfl {
+            DC_PRED
+        } else {
+            b.uv_mode
+        };
+        let angle_delta = if plane == 0 {
+            b.angle_delta_y
+        } else {
+            b.angle_delta_uv
+        };
+        let intra_mode = if plane == 0 && b.use_filter_intra {
+            IntraMode::Filter(b.filter_intra_mode as u8)
+        } else {
+            match mode {
+                DC_PRED => IntraMode::Dc,
+                V_PRED..=D67_PRED => IntraMode::Directional(
+                    i32::from(at(&MODE_TO_ANGLE, mode)) + angle_delta * ANGLE_STEP as i32,
+                ),
+                SMOOTH_PRED => IntraMode::Smooth,
+                SMOOTH_V_PRED => IntraMode::SmoothV,
+                SMOOTH_H_PRED => IntraMode::SmoothH,
+                PAETH_PRED => IntraMode::Paeth,
+                _ => return Err(Error::Invalid("an intra block's mode is out of range")),
+            }
+        };
+        let intra = Intra {
+            x: p.start_x,
+            y: p.start_y,
+            log2w: u32::from(at(&TX_WIDTH_LOG2, p.tx_sz)),
+            log2h: u32::from(at(&TX_HEIGHT_LOG2, p.tx_sz)),
+            have_left: avail_l || p.x > 0,
+            have_above: avail_u || p.y > 0,
+            have_above_right: self.block_decoded.get(plane, row - 1, col + step_x),
+            have_below_left: self.block_decoded.get(plane, row + step_y, col - 1),
+            max_x: ((self.mi_cols * MI_SIZE) >> sub_x).saturating_sub(1),
+            max_y: ((self.mi_rows * MI_SIZE) >> sub_y).saturating_sub(1),
+            mode: intra_mode,
+            edge_filter: self
+                .seq
+                .enable_intra_edge_filter
+                .then(|| self.filter_type(b, plane)),
+        };
+        let cfl = is_cfl.then_some(Cfl {
+            x: p.start_x,
+            y: p.start_y,
+            log2w: intra.log2w,
+            log2h: intra.log2h,
+            sub_x: sub_x == 1,
+            sub_y: sub_y == 1,
+            max_luma_w: self.max_luma.0,
+            max_luma_h: self.max_luma.1,
+            alpha: if plane == 1 {
+                b.cfl_alpha_u
+            } else {
+                b.cfl_alpha_v
+            },
+        });
+        let bit_depth = self.bit_depth()?;
+        let done = match &mut *self.samples {
+            Samples::Eight(planes) => predict(planes, plane, &intra, cfl.as_ref(), bit_depth),
+            Samples::High(planes) => predict(planes, plane, &intra, cfl.as_ref(), bit_depth),
+        };
+        done.ok_or(Error::Invalid(
+            "an intra prediction reads or writes samples outside the frame",
+        ))
+    }
+
+    fn bit_depth(&self) -> Result<BitDepth> {
+        BitDepth::from_bits(self.seq.color.bit_depth)
+            .ok_or(Error::Invalid("a bit depth other than 8, 10 and 12"))
+    }
+
+    /// `reconstruct( plane, x, y, txSz )` (7.12.3) of the coefficients in
+    /// `Quant`, whose transform type is `plane_tx_type`.
+    pub(crate) fn reconstruct(&mut self, b: &Block, p: Placed, plane_tx_type: usize) -> Result<()> {
+        let plane = p.plane;
+        let tx_sz = p.tx_sz;
+        let dq_denom = match tx_sz {
+            TX_32X32 | TX_16X32 | TX_32X16 | TX_16X64 | TX_64X16 => 2,
+            TX_64X64 | TX_32X64 | TX_64X32 => 4,
+            _ => 1,
+        };
+        let log2w = usize::from(at(&TX_WIDTH_LOG2, tx_sz));
+        let log2h = usize::from(at(&TX_HEIGHT_LOG2, tx_sz));
+        let tw = (1usize << log2w).min(32);
+        let th = (1usize << log2h).min(32);
+        let bit_depth = self.bit_depth()?;
+        let depth = usize::from(self.seq.color.bit_depth - 8) >> 1;
+        let q = &self.hdr.quantization;
+        let qindex = self.qindex(b);
+        let (dc_delta, ac_delta) = match plane {
+            0 => (q.delta_q_y_dc, 0),
+            1 => (q.delta_q_u_dc, q.delta_q_u_ac),
+            _ => (q.delta_q_v_dc, q.delta_q_v_ac),
+        };
+        let lookup = |table: &[[u16; 256]; 3], delta: i8| {
+            i64::from(at2(
+                table,
+                depth,
+                (qindex + i32::from(delta)).clamp(0, 255) as usize,
+            ))
+        };
+        let dc_quant = lookup(&DC_QLOOKUP, dc_delta);
+        let ac_quant = lookup(&AC_QLOOKUP, ac_delta);
+        let qm_level = usize::from(at2(&self.hdr.seg_qm_level, plane, b.segment_id));
+        let matrix = (q.using_qmatrix && plane_tx_type < IDTX && qm_level < 15)
+            .then(|| {
+                QUANTIZER_MATRIX
+                    .get(qm_level)
+                    .and_then(|m| m.get(usize::from(plane > 0)))
+            })
+            .flatten();
+        let qm_offset = usize::from(at(&QM_OFFSET, tx_sz));
+        let limit = 1i64 << (7 + self.seq.color.bit_depth);
+        let mut dequant = [0i32; 32 * 32];
+        for i in 0..th {
+            for j in 0..tw {
+                let k = i * tw + j;
+                let q = if k == 0 { dc_quant } else { ac_quant };
+                let q2 = match matrix {
+                    Some(m) => (q * i64::from(at(m, qm_offset + k)) + 16) >> 5,
+                    None => q,
+                };
+                let dq = i64::from(at(&self.quant, k)) * q2;
+                let magnitude = (dq.abs() & 0xFF_FFFF) / dq_denom;
+                let dq2 = if dq < 0 { -magnitude } else { magnitude };
+                if let Some(d) = dequant.get_mut(k) {
+                    *d = dq2.clamp(-limit, limit - 1) as i32;
+                }
+            }
+        }
+        let tx_size = TxSize::from_value(tx_sz);
+        let tx_type = TxType::from_value(plane_tx_type);
+        let (Some(tx_size), Some(tx_type)) = (tx_size, tx_type) else {
+            return Err(Error::Invalid("a transform size or type is out of range"));
+        };
+        let at = (p.start_x, p.start_y);
+        let lossless = b.lossless;
+        let done = match &mut *self.samples {
+            Samples::Eight(planes) => planes.plane_mut(plane).and_then(|mut plane| {
+                inverse_transform_add(
+                    &mut plane, at.0, at.1, tx_size, tx_type, lossless, &dequant, bit_depth,
+                )
+            }),
+            Samples::High(planes) => planes.plane_mut(plane).and_then(|mut plane| {
+                inverse_transform_add(
+                    &mut plane, at.0, at.1, tx_size, tx_type, lossless, &dequant, bit_depth,
+                )
+            }),
+        };
+        done.ok_or(Error::Invalid(
+            "a transform block is outside the frame or of a type its size does not have",
+        ))
+    }
+}
+
+/// Predicts one transform block of `plane` in `planes`.
+fn predict<P: Pixel>(
+    planes: &mut Planes<P>,
+    plane: usize,
+    intra: &Intra,
+    cfl: Option<&Cfl>,
+    bit_depth: BitDepth,
+) -> Option<()> {
+    predict_intra(&mut planes.plane_mut(plane)?, intra, bit_depth)?;
+    if let Some(cfl) = cfl {
+        let (mut chroma, luma) = planes.chroma_and_luma(plane)?;
+        predict_cfl(&mut chroma, &luma, cfl, bit_depth)?;
+    }
+    Some(())
+}

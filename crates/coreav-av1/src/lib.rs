@@ -6,8 +6,10 @@
 //! reference state they depend on, tile group and tile list headers and
 //! metadata. It entropy-decodes the tiles of intra frames without screen
 //! content tools, through each tile's exit process, and reports for each
-//! tile group whether it did ([`TileData`]); it does not reconstruct pixels
-//! yet. It is sans-IO: the caller
+//! tile group whether it did ([`TileData`]). It reconstructs the samples of
+//! those frames, and gives them out ([`Parser::picture`]) when nothing it
+//! does not apply yet, in-loop filtering, superres upscaling or film grain,
+//! would change them ([`FrameSamples`]). It is sans-IO: the caller
 //! hands it bytes and it reads no files. Hostile input produces an
 //! [`Error`], never a panic.
 //!
@@ -47,6 +49,8 @@ mod mv;
 mod obu;
 mod palette;
 mod parser;
+mod picture;
+mod recon;
 mod refs;
 mod sequence;
 mod symbol;
@@ -65,7 +69,8 @@ pub use frame::{
 pub use limits::Limits;
 pub use metadata::Metadata;
 pub use obu::{ObuHeader, ObuType};
-pub use parser::{Obu, Parser, Shown, TileData};
+pub use parser::{FrameSamples, Obu, Parser, Shown, TileData};
+pub use picture::{Picture, Row};
 pub use refs::NUM_REF_FRAMES;
 pub use sequence::{ColorConfig, DecoderModelInfo, OperatingPoint, SequenceHeader, TimingInfo};
 pub use trace::{Element, Index};

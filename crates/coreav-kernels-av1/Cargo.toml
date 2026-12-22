@@ -1,0 +1,20 @@
+[package]
+name = "coreav-kernels-av1"
+description = "Pixel kernels of the AV1 decoder: inverse transforms and intra prediction"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+publish = false
+
+[features]
+# Records the 7.13.2 range requirements a stream breaks, for test tools
+# that keep only conforming streams (`conformance_broken`).
+conformance = []
+
+[dependencies]
+
+[lints]
+workspace = true

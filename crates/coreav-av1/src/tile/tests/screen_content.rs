@@ -10,6 +10,7 @@ use crate::cdf::DEFAULT_INTRABC_CDF;
 use crate::error::{Error, Result};
 use crate::frame::FrameHeader;
 use crate::mv::{NONE, Search};
+use crate::recon::Samples;
 use crate::sequence::SequenceHeader;
 use crate::symbol::tests::Encoder;
 use crate::symbol::{SymbolDecoder, Symbols};
@@ -445,7 +446,8 @@ fn steered_tile(
             300_000,
             forced.clone(),
         );
-        let res = decode_tile(&mut st, seq, hdr, blocks, n).map(|_| ());
+        let mut samples = Samples::new(seq, hdr).unwrap();
+        let res = decode_tile(&mut st, seq, hdr, blocks, &mut samples, n).map(|_| ());
         match res {
             Ok(()) if st.budget > 0 => return (Ok(st.encoder.map(|e| e.finish(0))), attempt),
             Ok(()) => return (Ok(None), attempt),
@@ -546,7 +548,8 @@ fn decode_bytes(
     blocks: &mut FrameBlocks,
 ) -> Result<()> {
     let sd = SymbolDecoder::init_symbol(tile, hdr.disable_cdf_update);
-    decode_tile(sd, seq, hdr, blocks, n)?.exit_symbol()
+    let mut samples = Samples::new(seq, hdr)?;
+    decode_tile(sd, seq, hdr, blocks, &mut samples, n)?.exit_symbol()
 }
 
 #[test]
