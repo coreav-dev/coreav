@@ -824,4 +824,178 @@ mod tests {
             }
         }
     }
+    #[derive(Clone, Copy, Debug)]
+    enum Fault {
+        Fail(Error),
+        Unwind,
+    }
+
+    #[derive(Clone, Debug, Default)]
+    struct Faults {
+        decision: Vec<(usize, usize, Fault)>,
+        consumer: Vec<(usize, usize, Fault)>,
+        preparer: Option<(usize, usize, Error)>,
+    }
+
+    impl Fault {
+        fn raise(self) -> Result<()> {
+            match self {
+                Fault::Fail(error) => Err(error),
+                Fault::Unwind => panic!("injected fault"),
+            }
+        }
+
+        fn error(self) -> Error {
+            match self {
+                Fault::Fail(error) => error,
+                Fault::Unwind => Error::Internal,
+            }
+        }
+    }
+
+    impl Faults {
+        /// The first failing picture and its failure: decisions in raster
+        /// order, then entropy coding in row order, then reconstruction.
+        fn expected(&self, pictures: usize) -> Option<(usize, Error)> {
+            (0..pictures).find_map(|picture| {
+                let first = |faults: &[(usize, usize, Fault)]| {
+                    faults
+                        .iter()
+                        .filter(|f| f.0 == picture)
+                        .min_by_key(|f| f.1)
+                        .map(|f| f.2.error())
+                };
+                first(&self.decision)
+                    .or_else(|| first(&self.consumer))
+                    .or(self.preparer.filter(|f| f.0 == picture).map(|f| f.2))
+                    .map(|error| (picture, error))
+            })
+        }
+    }
+
+    #[test]
+    fn random_pictures_and_faults_keep_dependencies_order_and_the_first_failure() {
+        let mut seed = 0x1234_5678_9abc_def1_u64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let errors = [
+            Error::Limit,
+            Error::Coefficient,
+            Error::Syntax,
+            Error::Allocation,
+        ];
+        for case in 0..120 {
+            let (width, height, pictures) = (1 + next(9), 1 + next(9), 1 + next(4));
+            let mut faults = Faults::default();
+            let fault = |next: &mut dyn FnMut(usize) -> usize| {
+                if next(5) == 0 {
+                    Fault::Unwind
+                } else {
+                    Fault::Fail(errors[next(4)])
+                }
+            };
+            if case % 4 == 1 || case % 4 == 3 {
+                faults
+                    .decision
+                    .push((next(pictures), next(width * height), fault(&mut next)));
+            }
+            if case % 4 >= 2 {
+                faults
+                    .consumer
+                    .push((next(pictures), next(height), fault(&mut next)));
+            }
+            if case % 8 == 4 && faults.consumer.iter().all(|f| f.0 != 0) {
+                faults.preparer = Some((0, next(height), errors[next(4)]));
+            }
+            let expected = faults.expected(pictures);
+            let mut reference = None;
+            for threads in [1, 2, 3, 5, 8, 16] {
+                let consumed = Mutex::new(Vec::new());
+                let (tables, result) = fill(
+                    width,
+                    height,
+                    pictures,
+                    threads,
+                    |_: &mut (), picture, address, table: &[OnceLock<(usize, usize)>]| {
+                        if let Some(f) = faults
+                            .decision
+                            .iter()
+                            .find(|f| (f.0, f.1) == (picture, address))
+                        {
+                            f.2.raise()?;
+                        }
+                        let (x, y) = (address % width, address / width);
+                        let mut needed = Vec::new();
+                        if x > 0 {
+                            needed.push(address - 1);
+                        }
+                        if y > 0 {
+                            needed.push(address - width);
+                            needed.push((y - 1) * width + (x + 1).min(width - 1));
+                        }
+                        for at in needed {
+                            assert_eq!(table[at].get(), Some(&(picture, at)));
+                        }
+                        table[address]
+                            .set((picture, address))
+                            .map_err(|_| Error::Internal)
+                    },
+                    |picture, row, table| {
+                        assert!(
+                            table[row * width..(row + 1) * width]
+                                .iter()
+                                .all(|c| c.get().is_some_and(|c| c.0 == picture))
+                        );
+                        consumed.lock().unwrap().push((picture, row));
+                        match faults
+                            .consumer
+                            .iter()
+                            .find(|f| (f.0, f.1) == (picture, row))
+                        {
+                            Some(f) => f.2.raise(),
+                            None => Ok(()),
+                        }
+                    },
+                    |picture, table| match faults.preparer {
+                        Some((p, row, error))
+                            if p == picture
+                                && table[row * width..(row + 1) * width]
+                                    .iter()
+                                    .all(|c| c.get().is_some()) =>
+                        {
+                            Err(error)
+                        }
+                        _ => Ok(()),
+                    },
+                );
+                let context = format!("case {case}, {threads} threads, {faults:?}");
+                match expected {
+                    Some((picture, error)) => {
+                        assert_eq!((tables.len(), result), (picture, Err(error)), "{context}");
+                    }
+                    None => assert_eq!((tables.len(), result), (pictures, Ok(())), "{context}"),
+                }
+                for (picture, table) in tables.iter().enumerate() {
+                    for (address, cell) in table.iter().enumerate() {
+                        assert_eq!(cell.get(), Some(&(picture, address)), "{context}");
+                    }
+                }
+                let consumed = consumed.into_inner().unwrap();
+                for picture in 0..pictures {
+                    let rows: Vec<_> = consumed
+                        .iter()
+                        .filter(|c| c.0 == picture)
+                        .map(|c| c.1)
+                        .collect();
+                    assert_eq!(rows, (0..rows.len()).collect::<Vec<_>>(), "{context}");
+                }
+                let outcome = (tables.len(), result);
+                assert_eq!(*reference.get_or_insert(outcome), outcome, "{context}");
+            }
+        }
+    }
 }

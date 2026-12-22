@@ -2035,6 +2035,77 @@ fn an_earlier_b_picture_failure_wins_over_a_later_one_at_every_worker_count() {
 }
 
 #[test]
+fn worker_counts_preserve_streams_and_failures_for_every_b_run_length_and_size() {
+    let encode = |s: Settings, threads: usize, kind: usize, limit: Option<usize>| {
+        let mut encoder = Encoder::with_threads(s, Limits::default(), threads).unwrap();
+        let mut trace = Vec::new();
+        for t in 0..15 {
+            let raw = moving_frame(kind, s.width, s.height, t);
+            let picture = raw_picture(&raw, s.width, s.height);
+            if let Some(limit) = limit.filter(|_| t % 2 == 1) {
+                encoder.limits.access_unit_bytes = limit;
+            }
+            let first = encoder.encode(picture);
+            encoder.limits.access_unit_bytes = Limits::default().access_unit_bytes;
+            let units = match first {
+                Ok(units) => units,
+                Err(error) => {
+                    trace.push(Err((t, error)));
+                    encoder.encode(picture).unwrap()
+                }
+            };
+            trace.extend(
+                units
+                    .into_iter()
+                    .map(|u| Ok((u.nals, u.reconstruction, u.presentation))),
+            );
+        }
+        trace.extend(
+            encoder
+                .finish()
+                .unwrap()
+                .into_iter()
+                .map(|u| Ok((u.nals, u.reconstruction, u.presentation))),
+        );
+        trace
+    };
+    let mut failures = 0;
+    for (width, height) in [(16, 16), (64, 16), (34, 18), (96, 64)] {
+        for kind in [0, 1, 4] {
+            for most in 1..=3 {
+                for (deblocking, interval, qp) in
+                    [(Deblocking::Enabled, 32, 26), (Deblocking::Disabled, 7, 34)]
+                {
+                    B_PICTURES.set(most);
+                    let mut s = settings(width, height, qp);
+                    s.deblocking = deblocking;
+                    s.gop = Gop::Fixed {
+                        idr_interval: interval,
+                    };
+                    let limits: &[Option<usize>] = if (width, height) == (96, 64) && kind < 2 {
+                        &[None, Some(60), Some(200), Some(700)]
+                    } else {
+                        &[None]
+                    };
+                    for &limit in limits {
+                        let expected = encode(s, 1, kind, limit);
+                        failures += expected.iter().filter(|t| t.is_err()).count();
+                        for threads in [2, 3, 8] {
+                            assert!(
+                                encode(s, threads, kind, limit) == expected,
+                                "{width}x{height} kind {kind} at most {most} B, {interval}, limit {limit:?}, {threads} threads"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    B_PICTURES.set(crate::api::B_PICTURES);
+    assert!(failures > 0);
+}
+
+#[test]
 fn the_frame_limit_and_the_next_idr_picture_end_a_group_with_a_reference_picture() {
     let (width, height) = (32, 32);
     for (interval, frames, lengths) in [
