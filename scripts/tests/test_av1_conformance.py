@@ -77,11 +77,13 @@ class Shards(unittest.TestCase):
 
 class Frames(unittest.TestCase):
     def test_native_lines(self):
-        text = ('operating-points 2\nframe 64 48 10 1 1 0 2 ab\nformat-change 3\nframe 8 8 8 0 0 0 0 cd\n'
-                'frame 8 8 12 1 1 1 2 ef\noutput 12\noutput-luma 34\nerror unsupported: x\n')
+        text = ('operating-points 2\nframe 64 48 10 1 1 0 2 Key 0 0 0 ab\nformat-change 3\n'
+                'frame 8 8 8 0 0 0 0 Inter 1 1 0 cd\nframe 8 8 12 1 1 1 2 IntraOnly 0 0 1 ef\noutput 12\n'
+                'output-luma 34\nerror unsupported: x\n')
         out = av1_conformance.native_output(text)
         self.assertEqual(out['frames'], [(64, 48, 'yuv420p10le', 'ab'), (8, 8, 'gbrp', 'cd'),
                                          (8, 8, 'gray12le', 'ef')])
+        self.assertEqual(out['kinds'], ['Key T0S0', 'Inter shown again T1S0', 'IntraOnly T0S1'])
         self.assertEqual((out['operating_points'], out['format_changes'], out['output'], out['output-luma'],
                           out['error']), ([2], [3], '12', '34', 'unsupported: x'))
 

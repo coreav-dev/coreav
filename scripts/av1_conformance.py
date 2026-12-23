@@ -227,13 +227,14 @@ def native_output(text):
     counts, the temporal units that change the format, the MD5s of all its
     output (`output` and `output-luma`) and its error."""
     out = {'frames': [], 'operating_points': [], 'format_changes': [], 'output': None, 'output-luma': None,
-           'error': None, 'identity_matrix': False}
+           'error': None, 'identity_matrix': False, 'kinds': []}
     for line in text.splitlines():
         kind, _, rest = line.partition(' ')
         if kind == 'frame':
-            width, height, depth, ssx, ssy, mono, matrix, md5 = rest.split()
+            width, height, depth, ssx, ssy, mono, matrix, frame_type, existing, temporal, spatial, md5 = rest.split()
             out['frames'].append((int(width), int(height),
                                   pixel_format(int(depth), int(ssx), int(ssy), int(mono), int(matrix)), md5))
+            out['kinds'].append(f'{frame_type}{" shown again" if existing == "1" else ""} T{temporal}S{spatial}')
             out['identity_matrix'] |= int(matrix) == 0
         elif kind == 'operating-points':
             out['operating_points'].append(int(rest))
@@ -438,7 +439,8 @@ def judge(s, path, native, ffmpeg):
                 problems += compare_frames(frames, theirs)
             decoded[variant] = {'output': native_run['output'], 'output_luma': native_run['output-luma'],
                                 'problems': problems, 'seconds': seconds,
-                                'frames': len(frames), 'native_frames': frames[:40],
+                                'frames': len(frames),
+                                'native_frames': [[*f, k] for f, k in zip(frames, native_run['kinds'])][:40],
                                 'oracle_frames': (theirs or [])[:40]}
         d = decoded[variant]
         problems = list(d['problems'])

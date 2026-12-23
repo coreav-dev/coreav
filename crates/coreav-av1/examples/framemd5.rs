@@ -22,8 +22,9 @@
 //! last one printed;
 //! `format-change N` when a sequence header in temporal unit `N` (from 0)
 //! changes `color_config( )`;
-//! `frame WIDTH HEIGHT BIT_DEPTH SUBSAMPLING_X SUBSAMPLING_Y MONO MATRIX MD5`
-//! for each output frame, with `MATRIX` its `matrix_coefficients`, where `MD5` hashes its planes' rows in order (two
+//! `frame WIDTH HEIGHT BIT_DEPTH SUBSAMPLING_X SUBSAMPLING_Y MONO MATRIX TYPE EXISTING TEMPORAL_ID SPATIAL_ID MD5`
+//! for each output frame, with `MATRIX` its `matrix_coefficients`, `TYPE`
+//! its `frame_type` and `EXISTING` 1 when `show_existing_frame` shows it, where `MD5` hashes its planes' rows in order (two
 //! bytes a sample, least significant first, above 8 bits), as FFmpeg's
 //! `framemd5` does; then `output MD5`, the MD5 of all output frames one
 //! after another, each written as 4:2:0 when monochrome, with both chroma
@@ -136,11 +137,15 @@ fn frame(shown: Shown, matrix: u8, picture: &Picture) -> Frame {
     let (width, height) = picture.size(0).unwrap_or_default();
     let mono = picture.planes() == 1;
     let line = format!(
-        "frame {width} {height} {} {} {} {} {matrix} {md5}",
+        "frame {width} {height} {} {} {} {} {matrix} {:?} {} {} {} {md5}",
         picture.bit_depth(),
         u8::from(shown.subsampling_x),
         u8::from(shown.subsampling_y),
         u8::from(mono),
+        shown.frame_type,
+        u8::from(shown.existing),
+        shown.temporal_id,
+        shown.spatial_id,
     );
     let samples = bytes.len();
     if mono {
