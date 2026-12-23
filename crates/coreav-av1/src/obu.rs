@@ -66,6 +66,12 @@ impl ObuHeader {
         self.header_bytes + self.obu_size
     }
 
+    /// Reads the header of the OBU at the start of `data`, which fills
+    /// `data` when it has no size field.
+    pub fn read(data: &[u8]) -> Result<ObuHeader> {
+        Self::parse(&mut BitReader::new(data, None), data.len())
+    }
+
     /// Reads the header of the OBU at the start of `r`'s data, which is
     /// `sz` bytes long when the OBU has no size field.
     pub(crate) fn parse(r: &mut BitReader, sz: usize) -> Result<ObuHeader> {
@@ -111,7 +117,7 @@ mod tests {
     use super::*;
 
     fn parse(data: &[u8]) -> Result<ObuHeader> {
-        ObuHeader::parse(&mut BitReader::new(data, None), data.len())
+        ObuHeader::read(data)
     }
 
     #[test]

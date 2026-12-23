@@ -6,7 +6,7 @@
 use std::collections::VecDeque;
 use std::time::Instant;
 
-use coreav_av1::{ColorConfig, Obu, Parser, Picture as Av1Picture, Row, Shown};
+use coreav_av1::{ColorConfig, Obu, ObuHeader, ObuType, Parser, Picture as Av1Picture, Row, Shown};
 use coreav_decode::{
     Backend, BackendKind, Codec, ConfigKind, Decoder, DecoderInfo, Error, ErrorKind, Isolation,
     Limits, Packet, StreamConfig, StreamTraits, Support,
@@ -208,18 +208,19 @@ impl NativeDecoder {
         self.pending_memory = 0;
     }
 
-    /// Reads `configOBUs` up to the first OBU of a picture (a frame
-    /// header, frame, tile group, tile list or redundant frame header),
-    /// which this backend leaves unread so that no frame is decoded before
-    /// the first packet.
+    /// Reads the sequence headers and metadata of `configOBUs` and skips
+    /// their other OBUs, so that this backend decodes no frame before the
+    /// first packet.
     fn read_config(&mut self, mut obus: &[u8]) -> Result<(), Error> {
-        while let Some(&header) = obus.first() {
-            // `obu_type` (5.3.1).
-            if matches!((header >> 3) & 0xf, 3 | 4 | 6 | 7 | 8) {
-                break;
+        while !obus.is_empty() {
+            let header = ObuHeader::read(obus).map_err(codec_error)?;
+            let (obu, rest) = obus
+                .split_at_checked(header.total_bytes())
+                .ok_or(invalid("truncated av1C OBU"))?;
+            if matches!(header.obu_type, ObuType::SequenceHeader | ObuType::Metadata) {
+                self.parser.read_obu(obu).map_err(codec_error)?;
             }
-            let (_, used) = self.parser.read_obu(obus).map_err(codec_error)?;
-            obus = obus.get(used..).unwrap_or_default();
+            obus = rest;
         }
         Ok(())
     }

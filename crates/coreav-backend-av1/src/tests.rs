@@ -80,6 +80,7 @@ fn the_record_supplies_a_sequence_header_and_a_bad_record_is_left_to_the_samples
         SEQUENCE.to_vec(),
         [SEQUENCE.as_slice(), &PADDING].concat(),
         [SEQUENCE.as_slice(), &FRAME].concat(),
+        [FRAME.as_slice(), &PADDING, &SEQUENCE].concat(),
     ] {
         let mut decoder = open_with(&av1c(&record), &Limits::default()).unwrap();
         decoder.send_packet(&packet(&FRAME, 0)).unwrap();
