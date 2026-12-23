@@ -32,6 +32,7 @@
 
 mod annexb;
 mod bits;
+mod blocks;
 mod cdf;
 mod coeffs;
 mod error;

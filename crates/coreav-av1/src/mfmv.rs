@@ -3,6 +3,7 @@
 //! and the motion field motion vector storage process (7.19), which
 //! chooses the vectors a decoded frame saves.
 
+use crate::blocks::FrameBlocks;
 use crate::error::Result;
 use crate::frame::{FrameHeader, FrameType, get_relative_dist};
 use crate::mv::{Mv, NONE};
@@ -13,7 +14,7 @@ use crate::tables::{
     LAST2_FRAME, MAX_FRAME_DISTANCE, MAX_OFFSET_HEIGHT, MAX_OFFSET_WIDTH, MFMV_STACK_SIZE,
     MI_SIZE_LOG2,
 };
-use crate::tile::{FrameBlocks, at, filled};
+use crate::tile::{at, filled};
 
 /// `REFMVS_LIMIT`.
 const REFMVS_LIMIT: i32 = (1 << 12) - 1;

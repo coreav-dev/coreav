@@ -131,7 +131,7 @@ impl<S: Symbols> Tile<'_, S> {
         (w, h): (usize, usize),
         (cand_row, cand_col): (usize, usize),
     ) -> Result<()> {
-        let mi = self.blocks.mi(cand_row, cand_col);
+        let mi = *self.blocks.mi(cand_row, cand_col);
         let is_compound = mi.ref_frame[1] > INTRA_FRAME as i8;
         let inter_intra = b.ref_frame[1] == INTRA_FRAME as i8;
         let lists = if is_compound { 2 } else { 1 };
@@ -394,7 +394,7 @@ impl<S: Symbols> Tile<'_, S> {
             let limit = usize::from(at(&MI_WIDTH_LOG2, b.mi_size)).min(4);
             let (mut x4, mut count) = (b.mi_col, 0);
             while count < limit && x4 < self.mi_cols.min(b.mi_col + w4) {
-                let cand = self.blocks.mi(b.mi_row - 1, x4 | 1);
+                let cand = *self.blocks.mi(b.mi_row - 1, x4 | 1);
                 let step4 = usize::from(at(&NUM_4X4_BLOCKS_WIDE, usize::from(cand.mi_size)));
                 let step4 = step4.clamp(2, 16);
                 if cand.ref_frame[0] > INTRA_FRAME as i8 {
@@ -412,7 +412,7 @@ impl<S: Symbols> Tile<'_, S> {
             let limit = usize::from(at(&MI_HEIGHT_LOG2, b.mi_size)).min(4);
             let (mut y4, mut count) = (b.mi_row, 0);
             while count < limit && y4 < self.mi_rows.min(b.mi_row + h4) {
-                let cand = self.blocks.mi(y4 | 1, b.mi_col - 1);
+                let cand = *self.blocks.mi(y4 | 1, b.mi_col - 1);
                 let step4 = usize::from(at(&NUM_4X4_BLOCKS_HIGH, usize::from(cand.mi_size)));
                 let step4 = step4.clamp(2, 16);
                 if cand.ref_frame[0] > INTRA_FRAME as i8 {

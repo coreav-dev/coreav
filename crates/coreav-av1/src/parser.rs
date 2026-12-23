@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use crate::bits::BitReader;
+use crate::blocks::FrameBlocks;
 use crate::cdf::Cdfs;
 use crate::error::{Error, Result};
 use crate::filter::{add_film_grain, postfilter};
@@ -18,7 +19,7 @@ use crate::recon::Samples;
 use crate::refs::{FrameReferences, NUM_REF_FRAMES, RefSlot, RefSlots, Reference, Stored};
 use crate::sequence::SequenceHeader;
 use crate::symbol::SymbolDecoder;
-use crate::tile::{FrameBlocks, TileFrame, decode_tile};
+use crate::tile::{TileFrame, decode_tile};
 use crate::trace::Element;
 
 /// A frame the stream shows: a frame with `show_frame` equal to 1 once its
@@ -115,6 +116,8 @@ struct Frame {
     refs: FrameReferences,
 }
 
+const NO_TILE: Error = Error::Invalid("a tile outside the frame's tiles");
+
 impl Frame {
     /// The arrays and samples of a frame with `header`, its CDF arrays
     /// (`init_non_coeff_cdfs` and `init_coeff_cdfs`, or `load_cdfs`), and
@@ -180,7 +183,13 @@ impl Frame {
             refs.prev_segment_ids = p.stored.segment_ids.clone();
         }
         Ok(Frame {
-            blocks: FrameBlocks::new(header.size.mi_rows as usize, header.size.mi_cols as usize)?,
+            blocks: FrameBlocks::new(
+                header,
+                (
+                    usize::from(sequence.color.subsampling_x),
+                    usize::from(sequence.color.subsampling_y),
+                ),
+            )?,
             samples: Samples::new(sequence, header)?,
             cdfs,
             saved_cdfs: None,
@@ -555,7 +564,7 @@ impl Parser {
             };
             let sd = SymbolDecoder::init_symbol(tile, pending.header.disable_cdf_update);
             let tile_frame = TileFrame {
-                blocks: &mut frame.blocks,
+                blocks: frame.blocks.tile_mut(tile_num).ok_or(NO_TILE)?,
                 samples: &mut frame.samples,
                 cdfs: &frame.cdfs,
                 refs: &frame.refs,
@@ -624,7 +633,7 @@ impl Parser {
                 .as_mut()
                 .ok_or(Error::Invalid("a frame whose tiles are not decoded"))?;
             let tile_frame = TileFrame {
-                blocks: &mut frame.blocks,
+                blocks: frame.blocks.tile_mut(tile_num).ok_or(NO_TILE)?,
                 samples: &mut frame.samples,
                 cdfs: &frame.cdfs,
                 refs: &frame.refs,
@@ -759,12 +768,13 @@ fn finish(
     let seg = &header.segmentation;
     let segment_ids = if seg.enabled && !seg.update_map {
         if frame.refs.prev_segment_ids.is_empty() {
-            vec![0; frame.blocks.mi_count()]
+            let (rows, cols) = frame.blocks.mi_dims();
+            vec![0; rows * cols]
         } else {
             core::mem::take(&mut frame.refs.prev_segment_ids)
         }
     } else {
-        frame.blocks.segment_ids()
+        frame.blocks.segment_ids()?
     };
     let samples = postfilter(sequence, header, &frame.blocks, frame.samples)?;
     #[cfg(test)]

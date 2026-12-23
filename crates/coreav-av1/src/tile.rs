@@ -3,6 +3,8 @@
 //! in `inter`), transform size and residual, the CDEF, delta and loop
 //! restoration syntax, with the CDF selection of 8.3.2.
 
+pub(crate) use crate::blocks::ModeInfo;
+use crate::blocks::{LrUnit, TileBlocks};
 use crate::cdf::{Cdfs, DEFAULT_INTRA_FRAME_Y_MODE_CDF};
 use crate::error::{Error, LimitKind, Result};
 use crate::filter::restoration_units;
@@ -78,347 +80,6 @@ pub(crate) fn symbol<S: Symbols, const N: usize>(
         .ok_or(Error::Invalid("a symbol's context is out of range"))
 }
 
-/// What one 4x4 block of the frame holds once its block is decoded, as far
-/// as later blocks' contexts and motion vector candidates read it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ModeInfo {
-    /// `MiSizes`.
-    pub(crate) mi_size: u8,
-    /// `YModes`.
-    pub(crate) y_mode: u8,
-    /// `Skips`.
-    pub(crate) skip: bool,
-    /// `SegmentIds`.
-    pub(crate) segment_id: u8,
-    /// `InterTxSizes`.
-    pub(crate) inter_tx_size: u8,
-    /// `IsInters`.
-    pub(crate) is_inter: bool,
-    /// `RefFrames`: [`NONE`] in both lists where this frame has not
-    /// written them.
-    pub(crate) ref_frame: [i8; 2],
-    /// `Mvs`, written for the lists an inter block uses. Valid motion
-    /// vectors (6.10.25) fit 16 bits.
-    pub(crate) mv: [[i16; 2]; 2],
-    /// `SkipModes`.
-    pub(crate) skip_mode: bool,
-    /// `CompGroupIdxs`.
-    pub(crate) comp_group_idx: u8,
-    /// `CompoundIdxs`.
-    pub(crate) compound_idx: u8,
-    /// `InterpFilters`: index 0 filters vertically, index 1 horizontally.
-    pub(crate) interp_filter: [u8; 2],
-}
-
-const _: () = assert!(core::mem::size_of::<ModeInfo>() <= 22);
-
-impl Default for ModeInfo {
-    fn default() -> Self {
-        ModeInfo {
-            mi_size: 0,
-            y_mode: 0,
-            skip: false,
-            segment_id: 0,
-            inter_tx_size: 0,
-            is_inter: false,
-            ref_frame: [NONE; 2],
-            mv: [[0; 2]; 2],
-            skip_mode: false,
-            comp_group_idx: 0,
-            compound_idx: 0,
-            interp_filter: [0; 2],
-        }
-    }
-}
-
-impl ModeInfo {
-    /// `Mvs[ row ][ col ][ list ]`.
-    pub(crate) fn mv_at(&self, list: usize) -> Mv {
-        self.mv
-            .get(list)
-            .map_or([0, 0], |mv| [i32::from(mv[0]), i32::from(mv[1])])
-    }
-}
-
-/// The per-frame arrays that tiles write and read and the in-loop filters
-/// read: the mode info of each 4x4 block, `cdef_idx` of each 64x64 block,
-/// `DeltaLFs`, `LoopfilterTxSizes` and each loop restoration unit's
-/// parameters.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct FrameBlocks {
-    mi_rows: usize,
-    mi_cols: usize,
-    mi: Vec<ModeInfo>,
-    /// `UVModes`, apart from the mode info, which it would make larger.
-    uv_mode: Vec<u8>,
-    cdef_cols: usize,
-    cdef_idx: Vec<i8>,
-    /// `DeltaLFs`, each within `MAX_LOOP_FILTER` of 0.
-    delta_lf: Vec<[i8; FRAME_LF_COUNT]>,
-    /// `LoopfilterTxSizes` per plane, each indexed by the plane's 4x4 rows
-    /// and columns with a row length of `mi_cols`.
-    lf_tx_size: [Vec<u8>; 3],
-    /// The loop restoration units of each plane, row by row, with
-    /// `unitCols` per row; empty until a tile of a frame that restores the
-    /// plane is decoded.
-    lr_units: [Vec<LrUnit>; 3],
-    lr_cols: [usize; 3],
-}
-
-impl FrameBlocks {
-    /// The arrays of a frame of `mi_rows` by `mi_cols` 4x4 blocks, or
-    /// `Error::Limit(LimitKind::Memory)` when they cannot be allocated.
-    pub(crate) fn new(mi_rows: usize, mi_cols: usize) -> Result<FrameBlocks> {
-        let cdef_cols = mi_cols.div_ceil(16);
-        Ok(FrameBlocks {
-            mi_rows,
-            mi_cols,
-            mi: filled(mi_rows.checked_mul(mi_cols), ModeInfo::default())?,
-            uv_mode: filled(mi_rows.checked_mul(mi_cols), 0)?,
-            cdef_cols,
-            cdef_idx: filled(mi_rows.div_ceil(16).checked_mul(cdef_cols), -1)?,
-            delta_lf: filled(mi_rows.checked_mul(mi_cols), [0; FRAME_LF_COUNT])?,
-            lf_tx_size: [
-                filled(mi_rows.checked_mul(mi_cols), 0)?,
-                filled(mi_rows.checked_mul(mi_cols), 0)?,
-                filled(mi_rows.checked_mul(mi_cols), 0)?,
-            ],
-            lr_units: Default::default(),
-            lr_cols: [0; 3],
-        })
-    }
-
-    /// About the bytes [`FrameBlocks::new`] allocates for a frame of
-    /// `mi_rows` by `mi_cols` 4x4 blocks.
-    pub(crate) fn bytes_for(mi_rows: u32, mi_cols: u32) -> u64 {
-        let per_block = size_of::<ModeInfo>() + 1 + FRAME_LF_COUNT + 3;
-        u64::from(mi_rows) * u64::from(mi_cols) * per_block as u64
-    }
-
-    /// `MiRows * MiCols`.
-    pub(crate) fn mi_count(&self) -> usize {
-        self.mi.len()
-    }
-
-    /// `SegmentIds`, `MiRows` rows of `MiCols`.
-    pub(crate) fn segment_ids(&self) -> Vec<u8> {
-        self.mi.iter().map(|mi| mi.segment_id).collect()
-    }
-
-    /// The mode info at a position inside the frame.
-    pub(crate) fn mi(&self, row: usize, col: usize) -> ModeInfo {
-        if row < self.mi_rows && col < self.mi_cols {
-            at(&self.mi, row * self.mi_cols + col)
-        } else {
-            ModeInfo::default()
-        }
-    }
-
-    /// Sets the 4x4 blocks of a `rows` by `cols` area that lie inside the
-    /// frame.
-    pub(crate) fn fill(
-        &mut self,
-        row: usize,
-        col: usize,
-        rows: usize,
-        cols: usize,
-        f: impl Fn(&mut ModeInfo),
-    ) {
-        let cols = cols.min(self.mi_cols.saturating_sub(col));
-        for r in row..(row + rows).min(self.mi_rows) {
-            let start = r * self.mi_cols + col;
-            for mi in self.mi.iter_mut().skip(start).take(cols) {
-                f(mi);
-            }
-        }
-    }
-
-    /// `UVModes[ row ][ col ]`, `DC_PRED` outside the frame.
-    pub(crate) fn uv_mode(&self, row: usize, col: usize) -> u8 {
-        if row < self.mi_rows && col < self.mi_cols {
-            at(&self.uv_mode, row * self.mi_cols + col)
-        } else {
-            DC_PRED as u8
-        }
-    }
-
-    /// Sets `UVModes` over the 4x4 blocks of a `rows` by `cols` area that lie
-    /// inside the frame.
-    pub(crate) fn fill_uv_mode(
-        &mut self,
-        row: usize,
-        col: usize,
-        rows: usize,
-        cols: usize,
-        mode: u8,
-    ) {
-        let cols = cols.min(self.mi_cols.saturating_sub(col));
-        for r in row..(row + rows).min(self.mi_rows) {
-            let start = r * self.mi_cols + col;
-            self.uv_mode
-                .iter_mut()
-                .skip(start)
-                .take(cols)
-                .for_each(|m| *m = mode);
-        }
-    }
-
-    /// `MiRows` and `MiCols`.
-    pub(crate) fn mi_dims(&self) -> (usize, usize) {
-        (self.mi_rows, self.mi_cols)
-    }
-
-    /// `cdef_idx[ row ][ col ]`, -1 outside the frame.
-    pub(crate) fn cdef_idx(&self, row: usize, col: usize) -> i8 {
-        if row >= self.mi_rows || col >= self.mi_cols {
-            return -1;
-        }
-        self.cdef_idx
-            .get((row / 16) * self.cdef_cols + col / 16)
-            .copied()
-            .unwrap_or(-1)
-    }
-
-    /// `DeltaLFs[ row ][ col ]`, 0 outside the frame.
-    pub(crate) fn delta_lf(&self, row: usize, col: usize) -> [i8; FRAME_LF_COUNT] {
-        if row < self.mi_rows && col < self.mi_cols {
-            at(&self.delta_lf, row * self.mi_cols + col)
-        } else {
-            [0; FRAME_LF_COUNT]
-        }
-    }
-
-    /// Sets `DeltaLFs` over the 4x4 blocks of a `rows` by `cols` area that
-    /// lie inside the frame.
-    fn fill_delta_lf(
-        &mut self,
-        row: usize,
-        col: usize,
-        rows: usize,
-        cols: usize,
-        delta: [i8; FRAME_LF_COUNT],
-    ) {
-        let cols = cols.min(self.mi_cols.saturating_sub(col));
-        for r in row..(row + rows).min(self.mi_rows) {
-            let start = r * self.mi_cols + col;
-            self.delta_lf
-                .iter_mut()
-                .skip(start)
-                .take(cols)
-                .for_each(|d| *d = delta);
-        }
-    }
-
-    /// `LoopfilterTxSizes[ plane ][ row ][ col ]`, in the plane's 4x4
-    /// rows and columns; `TX_4X4` outside the frame.
-    pub(crate) fn lf_tx_size(&self, plane: usize, row: usize, col: usize) -> usize {
-        if row < self.mi_rows && col < self.mi_cols {
-            self.lf_tx_size
-                .get(plane)
-                .map_or(TX_4X4, |p| usize::from(at(p, row * self.mi_cols + col)))
-        } else {
-            TX_4X4
-        }
-    }
-
-    /// Sets `LoopfilterTxSizes[ plane ]` over a `rows` by `cols` area of
-    /// the plane's 4x4 blocks from `(row, col)`, where it lies inside the
-    /// frame.
-    pub(crate) fn fill_lf_tx_size(
-        &mut self,
-        plane: usize,
-        row: usize,
-        col: usize,
-        rows: usize,
-        cols: usize,
-        tx_sz: usize,
-    ) {
-        let mi_cols = self.mi_cols;
-        let cols = cols.min(mi_cols.saturating_sub(col));
-        let Some(sizes) = self.lf_tx_size.get_mut(plane) else {
-            return;
-        };
-        for r in row..(row + rows).min(self.mi_rows) {
-            sizes
-                .iter_mut()
-                .skip(r * mi_cols + col)
-                .take(cols)
-                .for_each(|s| *s = tx_sz as u8);
-        }
-    }
-
-    /// Allocates the loop restoration units of every plane `hdr` restores,
-    /// whose chroma subsampling is `sub`, unless they are; `Error::Limit(LimitKind::Memory)` when they cannot
-    /// be.
-    fn alloc_lr_units(
-        &mut self,
-        hdr: &FrameHeader,
-        sub: (usize, usize),
-        num_planes: usize,
-    ) -> Result<()> {
-        for plane in 0..num_planes {
-            if at(&hdr.loop_restoration.types, plane) == RestorationType::None {
-                continue;
-            }
-            let plane_sub = if plane == 0 { (0, 0) } else { sub };
-            let (rows, cols) = restoration_units(hdr, plane, plane_sub);
-            let Some(units) = self.lr_units.get_mut(plane) else {
-                continue;
-            };
-            if units.is_empty() {
-                *units = filled(rows.checked_mul(cols), LrUnit::default())?;
-                if let Some(c) = self.lr_cols.get_mut(plane) {
-                    *c = cols;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// `LrType`, `LrWiener`, `LrSgrSet` and `LrSgrXqd` of a unit;
-    /// `RESTORE_NONE` for a unit not read.
-    pub(crate) fn lr_unit(&self, plane: usize, row: usize, col: usize) -> LrUnit {
-        let cols = at(&self.lr_cols, plane);
-        if col >= cols {
-            return LrUnit::default();
-        }
-        self.lr_units
-            .get(plane)
-            .map_or(LrUnit::default(), |u| at(u, row * cols + col))
-    }
-
-    fn set_lr_unit(&mut self, plane: usize, row: usize, col: usize, unit: LrUnit) {
-        let cols = at(&self.lr_cols, plane);
-        if col < cols
-            && let Some(u) = self
-                .lr_units
-                .get_mut(plane)
-                .and_then(|u| u.get_mut(row * cols + col))
-        {
-            *u = unit;
-        }
-    }
-
-    fn cdef_slot(&mut self, row: usize, col: usize) -> Option<&mut i8> {
-        if row >= self.mi_rows || col >= self.mi_cols {
-            return None;
-        }
-        self.cdef_idx
-            .get_mut((row / 16) * self.cdef_cols + col / 16)
-    }
-}
-
-/// The parameters of one loop restoration unit (5.11.58): `LrType`, with
-/// `LrWiener` for `RESTORE_WIENER`, and `LrSgrSet` and `LrSgrXqd` for
-/// `RESTORE_SGRPROJ`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct LrUnit {
-    pub(crate) lr_type: u8,
-    pub(crate) wiener: [[i8; 3]; 2],
-    pub(crate) sgr_set: u8,
-    pub(crate) sgr_xqd: [i8; 2],
-}
-
 /// The variables the syntax of one block sets and its later syntax reads.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Block {
@@ -486,7 +147,7 @@ pub(crate) struct Tile<'a, S> {
     pub(crate) intra_frame_y_mode_cdf: [[[u16; 14]; 5]; 5],
     pub(crate) seq: &'a SequenceHeader,
     pub(crate) hdr: &'a FrameHeader,
-    pub(crate) blocks: &'a mut FrameBlocks,
+    pub(crate) blocks: &'a mut TileBlocks,
     /// The earlier frames this frame reads.
     pub(crate) refs: &'a FrameReferences,
     pub(crate) mi_row_start: usize,
@@ -554,7 +215,7 @@ pub(crate) struct Tile<'a, S> {
 /// The frame a tile is decoded into: the arrays its tiles write and read,
 /// its samples, and what it reads from earlier frames.
 pub(crate) struct TileFrame<'a> {
-    pub(crate) blocks: &'a mut FrameBlocks,
+    pub(crate) blocks: &'a mut TileBlocks,
     pub(crate) samples: &'a mut Samples,
     /// The frame's CDF arrays, which each tile copies.
     pub(crate) cdfs: &'a Cdfs,
@@ -588,12 +249,6 @@ pub(crate) fn decode_tile<S: Symbols>(
     );
     let mi_rows = hdr.size.mi_rows as usize;
     let mi_cols = hdr.size.mi_cols as usize;
-    let c = &seq.color;
-    blocks.alloc_lr_units(
-        hdr,
-        (usize::from(c.subsampling_x), usize::from(c.subsampling_y)),
-        c.num_planes(),
-    )?;
     let edge = |starts: &[u32], i: usize| at(starts, i) as usize;
     let planes = || std::array::from_fn(|_| vec![0u8; mi_cols + 32]);
     let rows = || std::array::from_fn(|_| vec![0u8; mi_rows + 32]);
@@ -1508,7 +1163,7 @@ impl<S: Symbols> Tile<'_, S> {
             for unit_row in unit_row_start..unit_row_end {
                 for unit_col in unit_col_start..unit_col_end {
                     let unit = self.read_lr_unit(plane, kind);
-                    self.blocks.set_lr_unit(plane, unit_row, unit_col, unit);
+                    self.blocks.push_lr_unit(plane, unit_row, unit_col, unit);
                 }
             }
         }

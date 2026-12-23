@@ -10,6 +10,7 @@ use coreav_kernels_av1::{
     self_guided_filter, superres_upscale, wiener_filter,
 };
 
+use crate::blocks::{FrameBlocks, TileBlocks};
 use crate::error::{Error, Result};
 use crate::frame::{FrameHeader, RestorationType};
 use crate::recon::{Planes, Samples};
@@ -19,7 +20,7 @@ use crate::tables::{
     NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE, RESTORE_SGRPROJ, RESTORE_WIENER, SEG_LVL_ALT_LF_Y_V,
     SGR_PARAMS, SUBSAMPLED_SIZE, TX_HEIGHT, TX_WIDTH,
 };
-use crate::tile::{FrameBlocks, at};
+use crate::tile::at;
 
 /// The film grain synthesis process (7.18.3) on `LrFrame`, which the
 /// output process (7.18) gives out, when the frame's header applies film
@@ -201,6 +202,7 @@ impl Frame<'_> {
         let (sub_x, sub_y) = self.subsampling(plane);
         let unit_size = usize::from(at(&self.hdr.loop_restoration.sizes, plane)).max(1);
         let (unit_rows, unit_cols) = restoration_units(self.hdr, plane, (sub_x, sub_y));
+        let units = self.blocks.lr_units(plane, unit_rows, unit_cols)?;
         let plane_end_x = round2(size.upscaled_width, sub_x).saturating_sub(1);
         let plane_end_y = round2(size.frame_height, sub_y).saturating_sub(1);
         let (w, h) = (plane_end_x + 1, plane_end_y + 1);
@@ -232,7 +234,7 @@ impl Frame<'_> {
                 } else {
                     (start + unit_size).min(plane_end_x + 1)
                 };
-                let unit = self.blocks.lr_unit(plane, unit_row, unit_col);
+                let unit = at(&units, unit_row * unit_cols + unit_col);
                 let mut x = start;
                 while x < end {
                     let block = RestorationBlock {
@@ -323,44 +325,50 @@ impl Frame<'_> {
             Pass::Horizontal => (row.checked_sub(1 << sub_y), Some(col)),
         };
         let (prev_row, prev_col) = (prev_row.ok_or(FILTER_ERROR)?, prev_col.ok_or(FILTER_ERROR)?);
-        let mi = self.blocks.mi(row, col);
-        let tx_sz = self.blocks.lf_tx_size(plane, row >> sub_y, col >> sub_x);
-        let prev_tx_sz = self
-            .blocks
-            .lf_tx_size(plane, prev_row >> sub_y, prev_col >> sub_x);
+        let blocks = self.blocks.tile_at(row, col).ok_or(FILTER_ERROR)?;
+        let tx_sz = blocks.lf_tx_size(plane, row, col);
+        let (at_edge, tx_side) = match pass {
+            Pass::Vertical => (x_p, &TX_WIDTH),
+            Pass::Horizontal => (y_p, &TX_HEIGHT),
+        };
+        let tx_side = |t: usize| usize::from(at(tx_side, t));
+        let multiple = |v: usize, of: usize| of != 0 && v % of == 0;
+        let is_tx_edge = multiple(at_edge, tx_side(tx_sz));
+        if !is_tx_edge {
+            return Ok(());
+        }
+        let mi = blocks.mi(row, col);
         let plane_size = SUBSAMPLED_SIZE
             .get(usize::from(mi.mi_size))
             .and_then(|s| s.get(sub_x))
             .and_then(|s| s.get(sub_y))
             .map_or(usize::MAX, |&s| usize::from(s));
         let is_intra = mi.ref_frame[0] <= INTRA_FRAME as i8;
-        let multiple = |v: usize, of: usize| of != 0 && v % of == 0;
-        let tx_w = |t: usize| usize::from(at(&TX_WIDTH, t));
-        let tx_h = |t: usize| usize::from(at(&TX_HEIGHT, t));
-        let (is_block_edge, is_tx_edge, base_size) = match pass {
-            Pass::Vertical => (
-                multiple(x_p, usize::from(at(&NUM_4X4_BLOCKS_WIDE, plane_size)) * 4),
-                multiple(x_p, tx_w(tx_sz)),
-                tx_w(prev_tx_sz).min(tx_w(tx_sz)),
-            ),
-            Pass::Horizontal => (
-                multiple(y_p, usize::from(at(&NUM_4X4_BLOCKS_HIGH, plane_size)) * 4),
-                multiple(y_p, tx_h(tx_sz)),
-                tx_h(prev_tx_sz).min(tx_h(tx_sz)),
-            ),
+        let block_side = match pass {
+            Pass::Vertical => &NUM_4X4_BLOCKS_WIDE,
+            Pass::Horizontal => &NUM_4X4_BLOCKS_HIGH,
         };
-        let apply_filter = is_tx_edge && (is_block_edge || !mi.skip || is_intra);
+        let is_block_edge = multiple(at_edge, usize::from(at(block_side, plane_size)) * 4);
+        if !is_block_edge && mi.skip && !is_intra {
+            return Ok(());
+        }
+        let prev = self
+            .blocks
+            .tile_at(prev_row, prev_col)
+            .ok_or(FILTER_ERROR)?;
+        let prev_tx_sz = prev.lf_tx_size(plane, prev_row, prev_col);
+        let base_size = tx_side(prev_tx_sz).min(tx_side(tx_sz));
         let filter_size = match base_size.min(if plane == 0 { 16 } else { 8 }) {
             16 => FilterSize::Sixteen,
             8 => FilterSize::Eight,
             _ => FilterSize::Four,
         };
-        let mut strength = self.strength(row, col, plane, pass);
+        let mut strength = self.strength(blocks, (row, col), plane, pass);
         if strength.0 == 0 {
-            strength = self.strength(prev_row, prev_col, plane, pass);
+            strength = self.strength(prev, (prev_row, prev_col), plane, pass);
         }
         let (lvl, strength) = strength;
-        if apply_filter && lvl > 0 {
+        if lvl > 0 {
             loop_filter_edge(
                 view,
                 x_p,
@@ -377,9 +385,15 @@ impl Frame<'_> {
     }
 
     /// The adaptive filter strength process (7.14.4): `lvl` with `limit`,
-    /// `blimit` and `thresh`.
-    fn strength(&self, row: usize, col: usize, plane: usize, pass: Pass) -> (i32, Strength) {
-        let mi = self.blocks.mi(row, col);
+    /// `blimit` and `thresh`, at a position `blocks` holds.
+    fn strength(
+        &self,
+        blocks: &TileBlocks,
+        (row, col): (usize, usize),
+        plane: usize,
+        pass: Pass,
+    ) -> (i32, Strength) {
+        let mi = blocks.mi(row, col);
         let mode = usize::from(mi.y_mode);
         let mode_type =
             usize::from(mode >= NEARESTMV && mode != GLOBALMV && mode != GLOBAL_GLOBALMV);
@@ -388,7 +402,7 @@ impl Frame<'_> {
             (0, Pass::Horizontal) => 1,
             _ => plane + 1,
         };
-        let delta_lf = self.blocks.delta_lf(row, col);
+        let delta_lf = blocks.delta_lf(row, col);
         let delta_lf = i32::from(at(&delta_lf, if self.hdr.delta_lf_multi { i } else { 0 }));
         let lvl = self.level(
             usize::from(mi.segment_id),
@@ -475,11 +489,16 @@ impl Frame<'_> {
             return Ok(None);
         }
         let mut cdef = curr.try_clone()?;
-        for r in (0..mi_rows).step_by(2) {
-            for c in (0..mi_cols).step_by(2) {
-                let idx = self.blocks.cdef_idx(r, c);
-                if idx != -1 {
-                    self.cdef_block(curr, &mut cdef, r, c, usize::try_from(idx).unwrap_or(0))?;
+        for r64 in (0..mi_rows).step_by(16) {
+            for c64 in (0..mi_cols).step_by(16) {
+                let blocks = self.blocks.tile_at(r64, c64).ok_or(FILTER_ERROR)?;
+                let Ok(idx) = usize::try_from(blocks.cdef_idx(r64, c64)) else {
+                    continue;
+                };
+                for r in (r64..mi_rows.min(r64 + 16)).step_by(2) {
+                    for c in (c64..mi_cols.min(c64 + 16)).step_by(2) {
+                        self.cdef_block(curr, &mut cdef, blocks, r, c, idx)?;
+                    }
                 }
             }
         }
@@ -492,13 +511,14 @@ impl Frame<'_> {
         &self,
         curr: &Planes<P>,
         dst: &mut Planes<P>,
+        blocks: &TileBlocks,
         r: usize,
         c: usize,
         idx: usize,
     ) -> Result<()> {
         let skip = [(r, c), (r + 1, c), (r, c + 1), (r + 1, c + 1)]
             .iter()
-            .all(|&(row, col)| self.blocks.mi(row, col).skip);
+            .all(|&(row, col)| blocks.mi(row, col).skip);
         if skip {
             return Ok(());
         }

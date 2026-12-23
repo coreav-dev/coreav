@@ -797,7 +797,7 @@ impl<S: Symbols> Tile<'_, S> {
         let get = |avail: bool, r: usize, c: usize| {
             avail.then(|| {
                 let mi = self.blocks.mi(r, c);
-                (mi.ref_frame, f(&mi))
+                (mi.ref_frame, f(mi))
             })
         };
         [
