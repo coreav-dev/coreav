@@ -184,6 +184,7 @@ struct Cell {
     edges: u8,
     transform_edges: u8,
     protected: bool,
+    pad: [u8; 8],
 }
 
 impl Cell {
@@ -200,6 +201,7 @@ impl Cell {
             edges: 0,
             transform_edges: 0,
             protected: false,
+            pad: [0; 8],
         }
     }
 }
@@ -407,6 +409,7 @@ impl RetainedPicture {
                     edges: 0,
                     transform_edges: 0,
                     protected: false,
+                    pad: [0; 8],
                 };
                 width * height / 16
             ],

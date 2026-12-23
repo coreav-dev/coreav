@@ -612,6 +612,7 @@ impl Frame {
                 edges: 0,
                 transform_edges: 0,
                 protected: false,
+                pad: [0; 8],
             });
         let columns = width.div_ceil(ctb);
         self.filter_ctus
