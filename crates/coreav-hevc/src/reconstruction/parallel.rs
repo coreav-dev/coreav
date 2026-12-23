@@ -508,7 +508,7 @@ impl Band {
 }
 
 impl Frame {
-    fn storage_lengths(&self) -> [usize; 14] {
+    fn storage_lengths(&self) -> [usize; 13] {
         let [y, cb, cr] = self.planes.each_ref().map(Vec::len);
         let [first, second] = self.scratch.predictors.each_ref().map(Vec::len);
         [
@@ -519,7 +519,6 @@ impl Frame {
             self.filter_ctus.len(),
             self.scratch.coefficients.len(),
             self.scratch.residual.len(),
-            self.scratch.prediction.len(),
             self.scratch.output.len(),
             self.scratch.scaling.values().len(),
             self.scratch.references.len(),
@@ -575,7 +574,6 @@ impl Frame {
         let super::Scratch {
             coefficients,
             residual,
-            prediction,
             output,
             scaling,
             references,
@@ -584,7 +582,6 @@ impl Frame {
         } = scratch;
         coefficients.copy_from_slice(&source.scratch.coefficients);
         residual.copy_from_slice(&source.scratch.residual);
-        prediction.copy_from_slice(&source.scratch.prediction);
         output.copy_from_slice(&source.scratch.output);
         scaling.copy_from(&source.scratch.scaling);
         references.copy_from_slice(&source.scratch.references);

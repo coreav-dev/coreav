@@ -28,6 +28,8 @@ pub(crate) enum Media {
     Video { matrix: [i32; 9], size: (u32, u32) },
     /// An audio track.
     Audio,
+    /// A QuickTime timecode track.
+    Timecode,
 }
 
 /// One edit list entry: a duration in movie ticks, a media time (-1 for an
@@ -364,6 +366,7 @@ pub(crate) fn trak<'a>(track: &'a TrackBox<'_>, tables: Vec<Node<'a>>) -> Node<'
         // graphicsmode 0 (copy), opcolor 0; flags 1 (14496-12 12.1.2).
         Media::Video { .. } => Node::full(b"vmhd", 0, 1, &[0; 8]),
         Media::Audio => Node::full(b"smhd", 0, 0, &[0; 4]),
+        Media::Timecode => Node::full(b"nmhd", 0, 0, &[]),
     };
     let minf = Node::parent(
         b"minf",
@@ -453,6 +456,7 @@ fn tkhd(track: &TrackBox<'_>) -> Node<'static> {
     let (volume, values, (width, height)) = match &track.media {
         Media::Video { matrix, size } => (0i16, matrix, *size),
         Media::Audio => (header.volume, &UNITY, (0, 0)),
+        Media::Timecode => (0, &UNITY, (0, 0)),
     };
     payload.extend_from_slice(&volume.to_be_bytes());
     payload.extend_from_slice(&[0; 2]);
@@ -510,6 +514,7 @@ fn hdlr(media: &Media, name: Option<&str>) -> Node<'static> {
     let (kind, generic) = match media {
         Media::Video { .. } => (b"vide", "VideoHandler"),
         Media::Audio => (b"soun", "SoundHandler"),
+        Media::Timecode => (b"tmcd", "VideoHandler"),
     };
     let name = name
         .and_then(|n| n.split('\0').next())
