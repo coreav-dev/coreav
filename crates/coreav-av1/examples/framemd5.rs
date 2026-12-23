@@ -51,7 +51,7 @@ struct Output<'w, W: Write> {
     unit: usize,
 }
 
-/// A frame's \`frame\` line, its bytes as \`output\` hashes them, and how
+/// A frame's `frame` line, its bytes as `output` hashes them, and how
 /// many of them are its planes' samples.
 type Frame = (String, Vec<u8>, usize);
 
