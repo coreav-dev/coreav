@@ -424,6 +424,7 @@ fn native_with_limits_for_test(limits: &Limits, threads: usize) -> Result<Native
         limits.deadline(),
         Default::default(),
         name.capacity(),
+        threads,
     )?;
     let mut core = PictureDecoder::new(DecodeLimits {
         max_memory_bytes: limits.max_memory_bytes as usize,
@@ -704,6 +705,7 @@ fn terminal_handoff_moves_only_packed_frames_after_decoder_teardown() -> Result<
         Limits::default().deadline(),
         frame.color,
         0,
+        1,
     )?;
     output
         .ready
@@ -830,6 +832,7 @@ fn crop_and_colour_apply_once_and_keep_absent_fields() -> Result<()> {
         Limits::default().deadline(),
         container,
         0,
+        1,
     )?;
     decoder.set_external_memory(output.retained_bytes()?)?;
     for set in &fixture.sets {

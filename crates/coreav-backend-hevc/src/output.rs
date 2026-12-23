@@ -1,6 +1,7 @@
-use std::{collections::VecDeque, time::Instant};
+use std::{collections::VecDeque, sync::Arc, time::Instant};
 
 use coreav_decode::native_hevc_private::OutputFrame;
+use coreav_decode::picture_pool::Pool;
 use coreav_decode::{Error, Limits};
 use coreav_frame::{Chroma, ChromaLocation, ColorInfo, Frame, Picture, PixelFormat, Pixels, Plane};
 use coreav_hevc::{
@@ -19,6 +20,8 @@ pub(super) struct Output {
     pending_memory: usize,
     decoded: u64,
     owner_bytes: usize,
+    pool: Arc<Pool>,
+    slots: usize,
 }
 
 impl Output {
@@ -27,6 +30,7 @@ impl Output {
         deadline: Instant,
         color: ColorInfo,
         name_capacity: usize,
+        threads: usize,
     ) -> Result<Self, Error> {
         check_deadline(deadline)?;
         let owner_bytes = core::mem::size_of::<super::NativeDecoder>()
@@ -41,6 +45,8 @@ impl Output {
             pending_memory: 0,
             decoded: 0,
             owner_bytes,
+            pool: Arc::default(),
+            slots: threads.clamp(1, 16) + 2,
         })
     }
 
@@ -209,60 +215,37 @@ impl Output {
                 .map_err(codec_error)?;
             memory.release(old).map_err(codec_error)?;
         }
-        let mut planes = Vec::new();
-        memory
-            .reserve(3 * core::mem::size_of::<Plane>())
-            .map_err(codec_error)?;
-        planes
-            .try_reserve_exact(3)
-            .map_err(|_| limit("HEVC plane descriptors allocation"))?;
-        let mut owned = planes
-            .capacity()
-            .checked_mul(core::mem::size_of::<Plane>())
-            .ok_or(limit("HEVC plane descriptor size overflow"))?;
+        let descriptors = 3 * core::mem::size_of::<Plane>();
+        let length = usize::try_from(bytes).map_err(|_| limit("HEVC output size overflow"))?;
+        memory.reserve(descriptors).map_err(codec_error)?;
+        memory.reserve(length).map_err(codec_error)?;
+        let (width, height) = (info.visible_width, info.visible_height);
+        let format = PixelFormat::Yuv {
+            chroma: Chroma::Cs420,
+            depth: info.bit_depth as u8,
+        };
+        self.pool.configure(
+            width,
+            height,
+            format,
+            bytes
+                .saturating_mul(self.slots as u64)
+                .min(self.limits.max_pending_bytes),
+            self.slots,
+        );
+        self.pool.pending(self.pending);
+        let mut pixels = self.pool.take(width, height, format)?;
+        let capacity = pixels.capacity_bytes();
         memory
             .reserve(
-                owned
-                    .checked_sub(3 * core::mem::size_of::<Plane>())
+                capacity
+                    .checked_sub(length)
                     .ok_or(invalid("HEVC plane capacity"))?,
             )
             .map_err(codec_error)?;
-        for component in 0..3 {
-            let scale = if component == 0 { 2usize } else { 1 };
-            let width = info.visible_width as usize * scale / 2;
-            let height = info.visible_height as usize * scale / 2;
-            let stride = width
-                .checked_mul(sample_bytes)
-                .ok_or(limit("HEVC row size overflow"))?;
-            let length = stride
-                .checked_mul(height)
-                .ok_or(limit("HEVC plane size overflow"))?;
-            memory.reserve(length).map_err(codec_error)?;
-            let mut data = Vec::new();
-            data.try_reserve_exact(length)
-                .map_err(|_| limit("HEVC plane allocation"))?;
-            memory
-                .reserve(
-                    data.capacity()
-                        .checked_sub(length)
-                        .ok_or(invalid("HEVC plane capacity"))?,
-                )
-                .map_err(codec_error)?;
-            owned = owned
-                .checked_add(data.capacity())
-                .ok_or(limit("HEVC output capacity overflow"))?;
-            data.resize(length, 0);
-            planes.push(Plane::new(data, stride));
-        }
-        let mut pixels = Picture::new(
-            info.visible_width,
-            info.visible_height,
-            PixelFormat::Yuv {
-                chroma: Chroma::Cs420,
-                depth: info.bit_depth as u8,
-            },
-            planes,
-        )?;
+        let owned = capacity
+            .checked_add(descriptors)
+            .ok_or(limit("HEVC output capacity overflow"))?;
         if let Some(sources) = sources {
             Self::fill_planes(info, sources, &mut pixels)?;
         }
@@ -639,6 +622,7 @@ mod tests {
                 Instant::now() + std::time::Duration::from_secs(30),
                 Default::default(),
                 0,
+                1,
             )?;
             for (width, height) in sizes {
                 output.ready.push_back(packed(width, height)?);
