@@ -7,10 +7,10 @@
 //! FFmpeg's `framemd5` hashes), plus `cutoff`, the smallest pts of the
 //! packets that follow (`docs/design/decode.md`, bar 1). Test-only, never
 //! shipped; it runs itself as the sandboxed worker. `--backend native`
-//! (feature `native-h264`) decodes H.264 with CoreAV's own decoder, in
-//! this process and with no other backend to fall back to: the native
-//! conformance of `coreav transcode`'s output (`docs/design/transcode.md`,
-//! bar B1).
+//! (feature `native-h264`) decodes H.264 with CoreAV's own decoder, and VP9
+//! and AV1 with `native-vp9` and `native-av1`, in this process and with no
+//! other backend to fall back to: the native conformance of `coreav
+//! transcode`'s output (`docs/design/transcode.md`, bar B1).
 //!
 //! `decode-oracle stream FILE` decodes the whole video stream as `coreav
 //! transcode` would and prints every frame's pts and MD5 with the outcome
@@ -177,8 +177,13 @@ fn run(args: &[String]) -> Result<Value, String> {
     };
     let native_backend = native_h264()?;
     let native_vp9_backend = native_vp9();
+    let native_av1_backend = native_av1();
     let backends: Vec<&dyn Backend> = if native {
-        vec![native_backend.as_ref(), native_vp9_backend.as_ref()]
+        vec![
+            native_backend.as_ref(),
+            native_vp9_backend.as_ref(),
+            native_av1_backend.as_ref(),
+        ]
     } else {
         vec![&sandboxed]
     };
@@ -492,10 +497,31 @@ fn native_vp9() -> Box<dyn Backend> {
     Box::new(Unavailable(coreav_decode::BackendKind::Native))
 }
 
-#[cfg(not(all(feature = "dav1d", feature = "native-h264", feature = "native-vp9")))]
+/// The native AV1 backend, for `--backend native`.
+#[cfg(feature = "native-av1")]
+fn native_av1() -> Box<dyn Backend> {
+    Box::new(coreav_backend_av1::NativeAv1::new())
+}
+
+#[cfg(not(feature = "native-av1"))]
+fn native_av1() -> Box<dyn Backend> {
+    Box::new(Unavailable(coreav_decode::BackendKind::Native))
+}
+
+#[cfg(not(all(
+    feature = "dav1d",
+    feature = "native-h264",
+    feature = "native-vp9",
+    feature = "native-av1"
+)))]
 struct Unavailable(coreav_decode::BackendKind);
 
-#[cfg(not(all(feature = "dav1d", feature = "native-h264", feature = "native-vp9")))]
+#[cfg(not(all(
+    feature = "dav1d",
+    feature = "native-h264",
+    feature = "native-vp9",
+    feature = "native-av1"
+)))]
 impl Backend for Unavailable {
     fn kind(&self) -> coreav_decode::BackendKind {
         self.0

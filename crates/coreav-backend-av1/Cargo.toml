@@ -1,0 +1,23 @@
+[package]
+name = "coreav-backend-av1"
+description = "CoreAV's opt-in native AV1 decode-boundary backend"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+publish = false
+
+[dependencies]
+coreav-av1 = { path = "../coreav-av1" }
+coreav-decode = { path = "../coreav-decode" }
+coreav-frame = { path = "../coreav-frame" }
+
+[dev-dependencies]
+serde_json.workspace = true
+md-5 = "0.10"
+sha2 = "0.10"
+
+[lints]
+workspace = true

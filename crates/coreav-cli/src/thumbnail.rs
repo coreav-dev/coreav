@@ -229,6 +229,7 @@ fn order(exact: bool) -> Vec<coreav_decode::BackendKind> {
         feature = "ffmpeg-fallback",
         feature = "native-h264",
         feature = "native-vp9",
+        feature = "native-av1",
         feature = "native-hevc",
         feature = "dav1d",
         feature = "libvpx"
@@ -247,6 +248,8 @@ pub(crate) fn backends(
     out.push(Box::new(coreav_backend_h264::NativeH264::new()));
     #[cfg(feature = "native-vp9")]
     out.push(Box::new(coreav_backend_vp9::NativeVp9::new()));
+    #[cfg(feature = "native-av1")]
+    out.push(Box::new(coreav_backend_av1::NativeAv1::new()));
     #[cfg(feature = "native-hevc")]
     out.push(Box::new(coreav_backend_hevc::NativeHevc::with_options(
         coreav_backend_hevc::NativeOptions {

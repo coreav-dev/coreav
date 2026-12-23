@@ -124,6 +124,13 @@ fn a_frame_over_the_limits_is_refused() {
             },
             LimitKind::Pixels,
         ),
+        (
+            Limits {
+                max_frame_bytes: 64 * 48 * 3 / 2 - 1,
+                ..Limits::default()
+            },
+            LimitKind::FrameBytes,
+        ),
     ] {
         let mut parser = Parser::new(limits);
         assert_eq!(read_all(&mut parser, &stream), Err(Error::Limit(kind)));

@@ -242,6 +242,18 @@ name = "coreav-avi"
 version = "0.0.1"
 
 [[package]]
+name = "coreav-backend-av1"
+version = "0.0.1"
+dependencies = [
+ "coreav-av1",
+ "coreav-decode",
+ "coreav-frame",
+ "md-5",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "coreav-backend-dav1d"
 version = "0.0.1"
 dependencies = [
@@ -332,6 +344,7 @@ dependencies = [
  "coreav-aac",
  "coreav-audio",
  "coreav-avi",
+ "coreav-backend-av1",
  "coreav-backend-dav1d",
  "coreav-backend-h264",
  "coreav-backend-hevc",
@@ -376,6 +389,7 @@ dependencies = [
 name = "coreav-decode-oracle"
 version = "0.0.1"
 dependencies = [
+ "coreav-backend-av1",
  "coreav-backend-dav1d",
  "coreav-backend-ffmpeg",
  "coreav-backend-h264",

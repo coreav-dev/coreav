@@ -58,6 +58,7 @@ const SPEC_LIMITS: Limits = Limits {
     max_width: 1 << 16,
     max_height: 1 << 16,
     max_pixels: 1 << 32,
+    max_frame_bytes: u64::MAX,
     max_memory_bytes: u64::MAX,
 };
 

@@ -1,6 +1,6 @@
 # AV1 decoding
 
-Status: In progress (milestone 5). This note is the plan of CoreAV's own AV1 decoder. Code: `crates/coreav-av1` (parsing, entropy decoding, control code), which holds milestone 1's OBU, sequence header and frame header reader, milestone 2's symbol decoder, default CDFs and the tile decoding of intra frames, milestone 3's reconstruction of those frames and milestone 4's in-loop filters; `crates/coreav-kernels-av1` (pixel kernels), which holds the inverse transforms, intra predictors and in-loop filters; `crates/coreav-backend-av1` (the decode-boundary backend) arrives with a later milestone. Like the native H.264, HEVC and VP9 decoders, it reaches users only through an opt-in backend of the decode boundary (`docs/design/decode.md`), never in a default build.
+Status: In progress (milestone B). This note is the plan of CoreAV's own AV1 decoder. Code: `crates/coreav-av1` (parsing, entropy decoding, control code), which holds milestone 1's OBU, sequence header and frame header reader, milestone 2's symbol decoder, default CDFs and the tile decoding of intra frames, milestone 3's reconstruction of those frames and milestone 4's in-loop filters; `crates/coreav-kernels-av1` (pixel kernels), which holds the inverse transforms, intra predictors and in-loop filters; `crates/coreav-backend-av1`, milestone B's backend of the decode boundary, behind the `native-av1` feature. Like the native H.264, HEVC and VP9 decoders, it reaches users only through an opt-in backend of the decode boundary (`docs/design/decode.md`), never in a default build.
 
 ## What this is
 
@@ -84,7 +84,7 @@ coreav-backend-av1              safe Rust, forbid(unsafe_code)
 
 **The kernel boundary** follows the H.264, HEVC and VP9 decoders: kernels take validated views, the scalar kernels are the shipped reference, and every faster implementation is compared with them bit for bit. Sample depth is a type parameter (8-bit in `u8`, 10 and 12 in `u16`).
 
-**The decode-boundary backend** is in-process, as `coreav-backend-h264` and `coreav-backend-vp9` are: one packet is one temporal unit, its shown frames come back with its pts, and the backend checks the boundary's frame, output, pending and deadline limits on every call.
+**The decode-boundary backend** is in-process, as `coreav-backend-h264` and `coreav-backend-vp9` are: one packet is one temporal unit, the frame it outputs comes back with its pts, and the backend checks the boundary's frame, output, pending and deadline limits on every call.
 
 ## The plan, in milestones
 
@@ -205,12 +205,22 @@ The published test vectors (`tests/vectors.rs`) and the generated streams (`scri
 
 On every published test vector and every generated stream: every OBU of every temporal unit parses to its end with its trailing bits as the specification requires; every syntax element read equals the oracle's trace in name, bit position and value, or in name, position and bits where the trace prints a value of its own derivation (a run of bits it reads as one element); tile sizes, which the trace leaves out, must fit their OBU; every frame header's frame, upscaled and render sizes, subsampling, bit depth and tile counts equal the trace's frame summary; and the frames the stream outputs (direct and by `show_existing_frame`, the highest spatial layer of each temporal unit), in order, with their size and pixel format, equal the oracle's `ffprobe -show_frames` list and, for the published vectors, the frame count and sizes that each vector's MD5 list names in its entries (its MD5 values need decoded pictures and wait for milestone 4). Hand-built streams check what conforming streams cannot show: the requirements on frame ids, `showable_frame`, whole frame OBUs and payload ends, and recovery after a lost or broken tile group. The oracle comparison runs on Linux and the MD5 list check on Linux and macOS, on each pull request that touches the crate; header parsing has no pixel work, so the whole set runs in a few minutes.
 
+### Milestone B: the backend
+
+`NativeAv1` (`crates/coreav-backend-av1`) reads each packet as one temporal unit, OBU by OBU, and gives out the last frame the unit shows: the highest spatial layer of the operating point, the frame FFmpeg outputs for the unit. The frame keeps the decoded size (`UpscaledWidth` by `FrameHeight`) in the planar Y'CbCr layout of its bit depth and subsampling, one plane for monochrome, samples above 8 bits in two little-endian bytes; an identity matrix (RGB) stays in that layout with its colour description. The colour description is the container's where it gives one, else the sequence header's `color_config`, with code 2 (unspecified) as none. The sequence headers and metadata of an `av1C` record are read before the first packet and its other OBUs are skipped, so that the backend decodes no frame before the first packet; a record that fails to parse is dropped and the stream's own sequence headers decide. A discarded packet is decoded and gives out nothing.
+
+Limits: the parser's memory budget before each OBU is the boundary's `max_memory_bytes` less the frames waiting to be received and the frame the unit has output so far, and the copy of an output frame is checked with the frames the reference slots hold and the film grain copy it was made from. The boundary's size and `max_frame_bytes` limits are the parser's, so a frame over them is refused when its header is read, before anything is allocated for it, and every output frame is checked again against the frame, decoded and pending limits; the deadline is checked before each OBU, the `av1C` record's included; eight reference frames must be allowed; a failed call ends the session and drops the frames waiting.
+
+The keyframe-only mode (`NativeOptions::keyframes_only`, `Parser::with_keyframes_only`) reads every frame header, so the reference state is the stream's, and decodes the tiles of key frames only. The slots another frame refreshes hold no samples; a unit gives out a frame only when the last frame it shows, directly or again from a slot, is a decoded key frame.
+
+The gate: bar C1 through the boundary, on the published vectors against their MD5 lists (`tests/vectors.rs`, with the keyframe-only mode giving each unit's listed frame or none) and on the vectors and generated streams against the oracle's `framemd5` (`tests/oracle.rs`), both in `av1-conformance.yml`; bar C2 in `av1-corpus.yml` (`scripts/av1_corpus.py`), on the files without Common Encryption, whose samples are not AV1 until decrypted (7 of the 95 AV1 files of corpus v1); bar C4 with the `headers` and `boundary` fuzz targets. The CLI and `tools/decode-oracle` reach the backend with their `native-av1` feature; in `coreav thumbnail` it comes where the policy puts `Native`.
+
 ### Bars
 
 | Bar | Set | Threshold |
 |---|---|---|
 | C1 conformance | streams 1 to 3 above | every shown frame equals the oracle's, in number and order, each with its size, format and MD5; every recorded divergence is checked on each run and fails when it disappears |
-| C2 corpus | the AV1 files of the registered corpus, by the method of the decode boundary's bar 1 | 100% of streams and frames equal to the oracle |
+| C2 corpus | the unencrypted AV1 files of the registered corpus, by the method of the decode boundary's bar 1 | 100% of streams and frames equal to the oracle |
 | C3 kernels | every SIMD kernel against the scalar reference | bit-identical in property tests over every block size, transform, filter and edge value, and in a differential fuzz target per kernel family |
 | C4 robustness | every fuzz target of the three crates | in CI on each pull request that can affect them; no crash, hang or out-of-memory report; the workspace's no-panic lints |
 

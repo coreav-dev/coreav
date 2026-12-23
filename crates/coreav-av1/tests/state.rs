@@ -349,3 +349,41 @@ fn a_hidden_key_frame_is_shown_once_whatever_slot_names_it() {
     let from_another_slot = obu(FRAME_HEADER, &payload(&[(1, 1), (1, 3), (2, 3)]));
     assert!(p.read_obu(&from_another_slot).is_err());
 }
+
+/// A shown key frame with id 1, then a hidden showable intra-only frame
+/// with id 2 in slot 0 whose tile group holds `tile`, read by `p`.
+fn hidden_intra_only(mut p: Parser, tile: &[u8]) -> (Parser, bool) {
+    p.read_obu(&obu(TD, &[])).unwrap();
+    p.read_obu(&sequence(64)).unwrap();
+    p.read_obu(&obu(FRAME_HEADER, &payload(&header(0, true, false, 1, 1))))
+        .unwrap();
+    p.read_obu(&obu(TILE_GROUP, &[TILE])).unwrap();
+    p.read_obu(&obu(TD, &[])).unwrap();
+    p.read_obu(&obu(FRAME_HEADER, &payload(&header(2, false, true, 2, 1))))
+        .unwrap();
+    let read = p.read_obu(&obu(TILE_GROUP, tile)).is_ok();
+    (p, read)
+}
+
+#[test]
+fn keyframes_only_decodes_no_other_frame_and_gives_no_picture_of_a_slot_it_refreshed() {
+    let bad = [0xff, 0xff, 0xff, 0xff];
+    assert!(!hidden_intra_only(Parser::new(Limits::default()), &bad).1);
+    let (mut p, read) =
+        hidden_intra_only(Parser::new(Limits::default()).with_keyframes_only(), &bad);
+    assert!(read);
+    assert!(matches!(
+        p.read_obu(&show_existing(2)),
+        Ok((Obu::FrameHeader { shown: Some(_), .. }, _))
+    ));
+    assert!(p.picture().is_none());
+    p.read_obu(&obu(TD, &[])).unwrap();
+    p.read_obu(&obu(FRAME_HEADER, &payload(&header(0, false, true, 3, 1))))
+        .unwrap();
+    p.read_obu(&obu(TILE_GROUP, &[TILE])).unwrap();
+    assert!(matches!(
+        p.read_obu(&show_existing(3)),
+        Ok((Obu::FrameHeader { shown: Some(_), .. }, _))
+    ));
+    assert!(p.picture().is_some());
+}

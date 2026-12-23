@@ -229,6 +229,7 @@ impl Decoders {
     #[cfg(any(
         feature = "native-h264",
         feature = "native-vp9",
+        feature = "native-av1",
         feature = "native-hevc"
     ))]
     pub(crate) fn push(&mut self, backend: Box<dyn Backend>) {
