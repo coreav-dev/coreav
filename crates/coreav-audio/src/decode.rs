@@ -187,7 +187,8 @@ pub trait Sink {
     fn write(&mut self, samples: &[u8]) -> Result<(), Error>;
     /// The samples per channel of the output the sink takes, asked once
     /// after [`Sink::start`]: the others are not written, and are not
-    /// decoded where that cannot change the ones that are
+    /// decoded where that cannot change the ones that are. Only damaged
+    /// packets among them can move the ones written
     /// (`docs/design/audio-decode.md`, "Part of a stream").
     fn wanted(&self) -> Range<u64> {
         0..u64::MAX

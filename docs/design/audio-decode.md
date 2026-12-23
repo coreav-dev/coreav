@@ -187,7 +187,8 @@ for 1, 2, 3, 8 threads and one per CPU, for FLAC and for MP3).
 A sink can ask for part of the output (`Sink::wanted`, a range of samples per
 channel, asked once the output's rate is known). It gets the samples a decode
 of the whole stream writes there, bit for bit, on any number of threads and
-with any conversion.
+with any conversion. The one exception is damage in packets that are passed
+over, below.
 
 What is outside the range is left undecoded only where that cannot change the
 samples inside it, on one thread, without a conversion, and when the output is
@@ -206,8 +207,16 @@ one span of the media (no edit list, or one media edit):
   a bounded number of packets. Matroska tracks are decoded whole.
 
 Damage in a packet that is not decoded is not reported and does not count
-towards `max_decode_errors`. A sink that wants the output's first sample gets
-every packet before it decoded, so damage there is reported as before.
+towards `max_decode_errors`, nor does damage in the packet decoded only for its
+overlap. A packet passed over counts as one frame of samples. A whole decode
+gives a damaged packet the duration the container states, which can differ from
+a frame when the track's timescale is not its sample rate: the samples after it
+then lie elsewhere than in a whole decode, where they lie in the undamaged
+stream. A sink that wants the output's first sample gets every packet before it
+decoded, so damage there is reported as before.
+
+A sink sees nothing while the samples before its range are decoded. A caller
+with a time limit checks it in the source's reads too, as the audio encode does.
 
 ## Edit lists
 
