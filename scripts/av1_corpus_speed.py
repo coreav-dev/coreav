@@ -161,8 +161,16 @@ def run(args):
     pathlib.Path(args.out).write_text(json.dumps(records, indent=1) + '\n')
 
 
+def is_av1(codec, why):
+    """Whether a file is one to measure, from what `default_video_codec` says
+    of it. A file whose codec is not known would leave the ratios unseen."""
+    if codec is None:
+        raise SystemExit(f'the codec of a file is not known: {why}')
+    return codec == 'av1'
+
+
 def measure(path, work, args):
-    if av1_corpus.default_video_codec(path, args)[0] != 'av1':
+    if not is_av1(*av1_corpus.default_video_codec(path, args)):
         return None
     stream = work / 'stream.ivf'
     index = thumbnail_oracle.default_video(path, args.ffmpeg, args.ffprobe)
@@ -218,8 +226,18 @@ def summary(records):
     return '\n'.join(lines)
 
 
+def shard_records(directory, shards):
+    """The records of every one of the `shards` shards: ratios over some of
+    them are not the corpus's."""
+    paths = [pathlib.Path(directory) / f'shard-{k}.json' for k in range(shards)]
+    missing = [path.name for path in paths if not path.is_file()]
+    if missing:
+        raise SystemExit(f'no records of {", ".join(missing)}')
+    return [r for path in paths for r in json.loads(path.read_text())]
+
+
 def summarize(args):
-    records = [r for path in sorted(pathlib.Path(args.records).glob('*.json')) for r in json.loads(path.read_text())]
+    records = shard_records(args.records, args.shards)
     if not records:
         raise SystemExit('no file was measured')
     print(summary(records))
@@ -237,6 +255,7 @@ def main():
     p.add_argument('--repeats', type=int, default=3)
     p = commands.add_parser('summarize')
     p.add_argument('--records', required=True)
+    p.add_argument('--shards', type=int, required=True)
     args = parser.parse_args()
     {'run': run, 'summarize': summarize}[args.command](args)
 
