@@ -2,6 +2,8 @@
 //! (section 7.11.3.1): the masks of sections 7.11.3.11 to 7.11.3.13, the
 //! mask blend of 7.11.3.14 and the distance weights of 7.11.3.15.
 
+#[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+use crate::simd::Avx2;
 use crate::tables::{
     II_WEIGHTS_1D, MASK_MASTER_SIZE, MAX_FRAME_DISTANCE, MAX_SB_SIZE, QUANT_DIST_LOOKUP,
     QUANT_DIST_WEIGHT, WEDGE_CODEBOOK, WEDGE_HORIZONTAL, WEDGE_MASTER_OBLIQUE_EVEN,
@@ -121,6 +123,12 @@ pub fn write_compound<P: Pixel>(
         return None;
     }
     let post = inter_post_round(bit_depth, true);
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if let Some(avx2) = Avx2::detect() {
+        let region = ((x, y), (w, h));
+        avx2.write_compound(plane, region, preds, stride, blend, post, bit_depth);
+        return Some(());
+    }
     for i in 0..h {
         let row = plane.row_mut(x, y + i, w);
         for (j, sample) in row.iter_mut().enumerate() {
@@ -167,6 +175,11 @@ pub fn write_inter_intra<P: Pixel>(
         || !mask.covers(w, h)
     {
         return None;
+    }
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if let Some(avx2) = Avx2::detect() {
+        avx2.write_inter_intra(plane, ((x, y), (w, h)), pred, stride, mask, bit_depth);
+        return Some(());
     }
     let post = inter_post_round(bit_depth, false);
     for i in 0..h {
@@ -283,6 +296,11 @@ pub fn difference_weight_mask(
         return None;
     }
     let shift = bit_depth.bits() - 8 + inter_post_round(bit_depth, true);
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if let Some(avx2) = Avx2::detect() {
+        avx2.difference_weight_mask(preds, (w, h), stride, mask_type, shift, mask);
+        return Some(());
+    }
     for i in 0..h {
         for j in 0..w {
             let p0 = i64::from(*preds[0].get(i * stride + j)?);

@@ -2,6 +2,8 @@
 //! reference, with the rounding variables of 7.11.3.2.
 
 use crate::compound::inter_rounds;
+#[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+use crate::simd::Avx2;
 use crate::tables::SUBPEL_FILTERS;
 use crate::{BitDepth, Pixel, Plane, PlaneMut, holds_rows, round2};
 
@@ -20,7 +22,7 @@ pub enum InterpFilter {
 
 impl InterpFilter {
     /// The first index of `Subpel_Filters` for a block side of `n` samples.
-    fn kernel(self, n: usize) -> usize {
+    pub(crate) fn kernel(self, n: usize) -> usize {
         match self {
             InterpFilter::EightTap | InterpFilter::EightTapSharp if n <= 4 => 4,
             InterpFilter::EightTapSmooth if n <= 4 => 5,
@@ -95,6 +97,10 @@ pub fn block_inter_prediction<P: Pixel>(
     {
         return None;
     }
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if let (1024, 1024, Some(avx2)) = (x_step, y_step, Avx2::detect()) {
+        return avx2.block_inter_prediction(reference, block, bit_depth, pred);
+    }
     let (round0, round1) = inter_rounds(bit_depth, compound);
     let intermediate_height = ((((h - 1) as i64 * y_step + (1 << 10) - 1) >> 10) + 8) as usize;
     let mut intermediate = vec![0i64; intermediate_height * w];
@@ -154,6 +160,11 @@ pub fn write_prediction<P: Pixel>(
 ) -> Option<()> {
     if !plane.holds(x, y, w, h) || w > stride || !holds_rows(pred.len(), w, h, stride) {
         return None;
+    }
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if let Some(avx2) = Avx2::detect() {
+        avx2.write_prediction(plane, ((x, y), (w, h)), pred, stride, bit_depth);
+        return Some(());
     }
     for i in 0..h {
         let source = pred.get(i * stride..i * stride + w)?;

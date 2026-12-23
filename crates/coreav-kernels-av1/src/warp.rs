@@ -2,6 +2,8 @@
 //! overlapped motion compensation (sections 7.11.3.9 and 7.11.3.10).
 
 use crate::compound::inter_rounds;
+#[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+use crate::simd::Avx2;
 use crate::tables::{
     DIV_LUT, DIV_LUT_BITS, DIV_LUT_PREC_BITS, LS_MV_MAX, OBMC_MASK_2, OBMC_MASK_4, OBMC_MASK_8,
     OBMC_MASK_16, OBMC_MASK_32, WARP_PARAM_REDUCE_BITS, WARPED_FILTERS, WARPEDDIFF_PREC_BITS,
@@ -295,6 +297,12 @@ pub fn overlap_blend<P: Pixel>(
         || mask.len() < if from_left { w } else { h }
     {
         return None;
+    }
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if let Some(avx2) = Avx2::detect() {
+        let region = ((x, y), (w, h));
+        avx2.overlap_blend(plane, region, pred, stride, mask, from_left, bit_depth);
+        return Some(());
     }
     for i in 0..h {
         for j in 0..w {
