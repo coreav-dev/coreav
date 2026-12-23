@@ -1268,3 +1268,32 @@ fn every_out_of_range_support_sample_is_rejected_like_the_scalar_path() {
         }
     }
 }
+
+#[test]
+fn huge_strides_reject_like_the_scalar_path() {
+    let source = [42u16];
+    for rows in [1, 2] {
+        let Ok(reference) = RefPlane::prefix(&source, usize::MAX, 1, 2, rows) else {
+            continue;
+        };
+        for (mx, my) in [(0, 0), (0, 4), (0, 1), (1, 1), (0, -4)] {
+            let request = config(8, Component::Luma, 0, 0, mx, my).unwrap();
+            let mut automatic = [i32::MIN; 1];
+            let mut scalar = automatic;
+            assert_eq!(
+                interpolate_inter(
+                    request,
+                    reference,
+                    RectMut::new(&mut automatic, 1, 1, 1).unwrap()
+                ),
+                inter::interpolate_inter_scalar(
+                    request,
+                    reference,
+                    RectMut::new(&mut scalar, 1, 1, 1).unwrap()
+                ),
+                "{rows}/{mx}/{my}"
+            );
+            assert_eq!(automatic, scalar);
+        }
+    }
+}

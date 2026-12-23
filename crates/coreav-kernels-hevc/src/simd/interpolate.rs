@@ -5,6 +5,9 @@ use core::arch::x86_64::*;
 const RING: usize = 8;
 const WIDTH: usize = 64;
 
+pub(crate) const BLOCK_SCRATCH_BYTES: usize =
+    core::mem::size_of::<[[i16; WIDTH]; RING]>() + core::mem::size_of::<[&[i16]; RING]>();
+
 pub(crate) enum Block<'a> {
     Predictor(RectMut<'a, i32>),
     Samples(RectMut<'a, u16>),
