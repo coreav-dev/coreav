@@ -213,6 +213,61 @@ fn inter_prediction_and_its_writes_equal_the_scalar_kernels() {
 }
 
 #[test]
+fn a_region_without_columns_or_rows_is_left_alone() {
+    with_avx2(|_| {
+        for (w, h) in [(0, 0), (0, 1), (0, 5), (1, 0), (20, 0)] {
+            for stride in [w, w + 3] {
+                let context = format!("{w}x{h} rows {stride} apart");
+                let mask = Mask {
+                    weights: &[],
+                    stride,
+                    sub_x: false,
+                    sub_y: false,
+                };
+                let bit_depth = BitDepth::Eight;
+                let written = |f: &dyn Fn(&mut PlaneMut<'_, u8>) -> Option<()>| {
+                    let mut data = [7; 32 * 8];
+                    let done = f(&mut PlaneMut::new(&mut data, 32, 32, 8).unwrap());
+                    assert_eq!(data, [7; 32 * 8]);
+                    done
+                };
+                same(&format!("write {context}"), || {
+                    written(&|p| write_prediction(p, 1, 1, w, h, &[], stride, bit_depth))
+                });
+                same(&format!("inter-intra {context}"), || {
+                    written(&|p| write_inter_intra(p, 1, 1, w, h, &[], stride, &mask, bit_depth))
+                });
+                for blend in [Blend::Average, Blend::Mask(&mask)] {
+                    let preds = [&[][..]; 2];
+                    same(&format!("compound {context}"), || {
+                        written(&|p| write_compound(p, 1, 1, w, h, preds, stride, blend, bit_depth))
+                    });
+                }
+                for from_left in [false, true] {
+                    same(&format!("overlap {context}"), || {
+                        let (at, size, weights) = ((1, 1), (w, h), [64; 32]);
+                        written(&|p| {
+                            overlap_blend(p, at, size, &[], stride, &weights, from_left, bit_depth)
+                        })
+                    });
+                }
+                let difference = same(&format!("difference {context}"), || {
+                    let mut mask = [9; 4];
+                    let preds = [&[][..]; 2];
+                    let done =
+                        difference_weight_mask(preds, w, h, stride, false, bit_depth, &mut mask);
+                    (done, mask)
+                });
+                assert_eq!(difference.1, [9; 4]);
+                if stride == 0 {
+                    assert_eq!(difference.0, Some(()));
+                }
+            }
+        }
+    });
+}
+
+#[test]
 fn eight_bit_filters_halve_without_loss() {
     assert!(
         SUBPEL_FILTERS

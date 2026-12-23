@@ -53,7 +53,7 @@ fn run<P: Pixel>(input: &mut Input<'_>, bit_depth: BitDepth) {
     let preds = [(); 2].map(|()| predict::<P>(input, bit_depth, true, (w, h)));
     let preds = [&preds[0][..], &preds[1][..]];
     let (x, y) = (input.size(0, 9), input.size(0, 2));
-    let (vw, vh) = (input.size(1, w), input.size(1, h));
+    let (vw, vh) = (input.size(0, w), input.size(0, h));
     let (sub_x, sub_y) = input.pick(&[(false, false), (true, false), (true, true)]);
     let from_left = input.byte() & 1 == 0;
     let mask_type = input.byte() & 1 == 0;
@@ -101,7 +101,7 @@ fn run<P: Pixel>(input: &mut Input<'_>, bit_depth: BitDepth) {
     });
     same(|| {
         let mut mask = vec![0; w * h];
-        difference_weight_mask(preds, w, h, w, mask_type, bit_depth, &mut mask).unwrap();
+        difference_weight_mask(preds, vw, vh, w, mask_type, bit_depth, &mut mask).unwrap();
         mask
     });
 }

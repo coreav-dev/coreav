@@ -12,7 +12,9 @@ target"). Reference numbers, not a bar.
         the arms taking turns, all on one CPU: crates/coreav-backend-av1/examples/decode.rs
         built from the candidate and from the baseline, and
         `ffmpeg -threads 1 -f null` with its default AV1 decoder. An arm's
-        time is its fastest run. `--profiled` and `--baseline-profiled` are
+        time is its fastest run. Every arm must show the same number of
+        frames, at least one; the oracle's are counted in a run of their own.
+        `--profiled` and `--baseline-profiled` are
         the same decoders with line tables at fixed addresses, each sampled
         once with `perf record`; a sample goes to the kernel function the
         decoder called, or else to the decoder's module. Files are named by
@@ -60,6 +62,24 @@ def seconds(command):
 def oracle_command(ffmpeg, stream):
     return [ffmpeg, '-hide_banner', '-nostdin', '-loglevel', 'error', '-threads', '1', '-i', stream, '-map', '0:v:0',
             '-fps_mode', 'passthrough', '-f', 'null', '-']
+
+
+def oracle_frames(ffmpeg, stream):
+    """The frames `oracle_command` decodes, counted by a run that is not
+    timed: `framecrc` writes a line for each, after its header's `#` lines."""
+    command = oracle_command(ffmpeg, stream)
+    command[command.index('null')] = 'framecrc'
+    lines = pinned(command).stdout.decode().splitlines()
+    return sum(1 for line in lines if line.strip() and not line.startswith('#'))
+
+
+def matched_frames(shown):
+    """The one number of frames every arm showed, from the numbers by arm:
+    times of arms that did different work, or none, are not comparable."""
+    counts = {count for numbers in shown.values() for count in numbers}
+    if len(counts) != 1 or min(counts) <= 0:
+        raise SystemExit(f'the arms did not show the same frames: { {arm: sorted(n) for arm, n in shown.items()} }')
+    return counts.pop()
 
 
 def family(frames):
@@ -156,19 +176,19 @@ def measure(path, work, args):
     if args.baseline:
         arms['baseline'] = [args.baseline, stream]
     times = {name: [] for name in arms}
-    shown = set()
+    shown = {name: set() for name in arms}
+    shown['oracle'].add(oracle_frames(args.ffmpeg, stream))
     for _ in range(args.repeats):
         for name, command in arms.items():
             elapsed, output = seconds(command)
             times[name].append(elapsed)
             if name != 'oracle':
-                shown.add(int(output))
-    if len(shown) != 1:
-        raise SystemExit(f'the arms show {sorted(shown)} frames')
+                shown[name].add(int(output))
+    frames = matched_frames(shown)
     profiles = {'candidate': args.profiled}
     if args.baseline_profiled:
         profiles['baseline'] = args.baseline_profiled
-    return {'width': video['width'], 'height': video['height'], 'format': video['pix_fmt'], 'frames': shown.pop(),
+    return {'width': video['width'], 'height': video['height'], 'format': video['pix_fmt'], 'frames': frames,
             'seconds': {name: min(t) for name, t in times.items()},
             'spread': {name: max(t) / min(t) for name, t in times.items()},
             'profile': {name: profile(binary, stream, work) for name, binary in profiles.items()}}

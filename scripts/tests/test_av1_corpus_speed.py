@@ -50,6 +50,17 @@ class Family(unittest.TestCase):
                          {16: [('f', 'a.rs:1'), ('g', 'b.rs:2')], 32: [('h', 'c.rs:3')]})
 
 
+class MatchedFrames(unittest.TestCase):
+    def test_arms_that_show_the_same_frames_are_comparable(self):
+        self.assertEqual(speed.matched_frames({'candidate': {60}, 'oracle': {60}, 'baseline': {60}}), 60)
+
+    def test_other_or_no_frames_are_refused(self):
+        for shown in ({'candidate': {60}, 'oracle': {59}}, {'candidate': {60, 59}, 'oracle': {60}},
+                      {'candidate': {0}, 'oracle': {0}}, {'candidate': {60}, 'oracle': set(), 'baseline': {58}}):
+            with self.assertRaises(SystemExit):
+                speed.matched_frames(shown)
+
+
 class Summary(unittest.TestCase):
     def test_files_weigh_the_same(self):
         text = speed.summary([
