@@ -456,7 +456,10 @@ fn restoration<P: Pixel>(random: &mut Random, bit_depth: BitDepth) {
         w,
         h,
     };
-    let (width, height) = (block.x + w + small(random), block.y + h + small(random));
+    let (width, height) = (
+        (block.x + w + small(random)).max(1),
+        (block.y + h + small(random)).max(1),
+    );
     let stride = width + small(random);
     // Samples close to each other, a flat area, or any.
     let spread = random.pick(&[0, 2, 12, 60]) << (bit_depth.bits() - 8);

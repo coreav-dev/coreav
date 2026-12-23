@@ -11,8 +11,8 @@ fn run<P: Pixel>(input: &mut Input<'_>, bit_depth: BitDepth) {
         w: input.size(0, 70),
         h: input.size(0, 12),
     };
-    let width = block.x + block.w + input.size(0, 9);
-    let height = block.y + block.h + input.size(0, 9);
+    let width = (block.x + block.w + input.size(0, 9)).max(1);
+    let height = (block.y + block.h + input.size(0, 9)).max(1);
     let stride = width + input.size(0, 9);
     let (above, below) = (input.size(0, 9), input.size(0, 9));
     // Beyond what a frame header can give, too.
