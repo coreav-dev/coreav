@@ -72,7 +72,7 @@ the existing single-input summary contract unchanged.
 
 ### Timecode tracks
 
-`RemuxOptions::timecodes` and `RemuxInputsOptions::timecodes` add one QuickTime timecode track (`tmcd`) after the copied streams for each video they name. The default is none, so native `coreav remux` still drops the source's track and reports it. `coreav ffmpeg -c copy` names every copied video that `coreav ffprobe` gives a `timecode` tag. A video without one takes the timecode in the first input's format, which is there when a file has a timecode track no video refers to.
+`RemuxOptions::timecodes` and `RemuxInputsOptions::timecodes` add one QuickTime timecode track (`tmcd`) after the copied streams for each video they name. The default is none, so native `coreav remux` still drops the source's track and reports it. `coreav ffmpeg -c copy` names every copied video that `coreav ffprobe` gives a `timecode` tag. A video without one takes the timecode in the first input's format, which is there when a file has a timecode track no video refers to, the first of them.
 
 As FFmpeg does, the writer makes a new track from the timecode's text and the video's average frame rate instead of copying the source's bytes:
 
@@ -88,6 +88,8 @@ The differences from FFmpeg:
 
 - A video with its own timecode keeps it. FFmpeg replaces it with a timecode in the first input's format.
 - A negative timecode is left out. FFmpeg writes it without its sign.
+- The track's edit ends with the video's media. FFmpeg's ends later when the video's frames are reordered: after 1.04 s for one second at 25 frames per second.
+- Text in the file's own metadata that is not exactly a timecode, such as `01:00:00.00`, a minute 60 or trailing characters, gives no track. FFmpeg reads a timecode from it.
 - `coreav ffprobe` does not read the timecode of a fragmented file, so its copy has none.
 
 The registered packet-copy oracle counts the track as a stream too many and stays as it is. Current writer CI requires the track to equal the pinned FFmpeg's and judges the rest of the copy as before (`tools/compat-corpus/timecode_copy_ci.py`).

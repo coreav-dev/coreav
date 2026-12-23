@@ -13,7 +13,7 @@ import tempfile
 import copy_check
 import late_copy_ci
 
-PARENTS = (b'moov', b'trak')
+PARENTS = (b'moov', b'trak', b'tref')
 
 
 def has_timecode(stream):
@@ -46,6 +46,43 @@ def description(ffprobe, path):
             'file': shown['format'].get('tags', {}).get('timecode')}
 
 
+def references(path):
+    """The `tmcd` references of every track, as positions of tracks."""
+    import remux_check
+    count = remux_check.trak_count(str(path))
+    headers = [remux_check.trak_box(str(path), i, ['tkhd']) for i in range(count)]
+    ids = [int.from_bytes(tkhd[at:at + 4], 'big') for tkhd in headers for at in [20 if tkhd[0] == 1 else 12]]
+    found = [remux_check.trak_box(str(path), i, ['tref', 'tmcd']) or b'' for i in range(count)]
+    named = [[int.from_bytes(tref[at:at + 4], 'big') for at in range(0, len(tref), 4)] for tref in found]
+    return [[ids.index(n) if n in ids else None for n in names] for names in named]
+
+
+def header_problems(output, reference, positions):
+    """The timecode tracks' header fields against the reference's, and their
+    one edit against their own media: with reordered video ffmpeg's lasts
+    longer than the video's media."""
+    import remux_check
+    found = []
+    clock = (remux_check.movie_header(str(output)) or (0, 0))[0]
+    for i in positions:
+        ours, theirs = (remux_check.trak_fields(str(path), i) for path in (output, reference))
+        if not ours or not theirs:
+            return [f'stream {i}: no readable track header']
+        media = [remux_check.media_header(str(path), i) for path in (output, reference)]
+        null = [remux_check.trak_box(str(path), i, ['mdia', 'minf', 'nmhd']) for path in (output, reference)]
+        found += [f'timecode stream {i} {name}: {a}, ffmpeg {b}' for name, (a, b) in (
+            ('flags', (ours['flags'], theirs['flags'])), ('media header', media), ('null media header', null)) if a != b]
+        timescale, duration = media[0] or (1, 0)
+        length = -(-duration * clock // timescale)
+        if ours['edits'] != [[length, 0, 1 << 16]] or ours['duration'] != length:
+            found.append(f"timecode stream {i} edit list: {ours['edits']} in a track of {ours['duration']}, "
+                         f'its media lasts {length}')
+    ours, theirs = references(output), references(reference)
+    if ours != theirs:
+        found.append(f'timecode references: {ours}, ffmpeg {theirs}')
+    return found
+
+
 def without_timecode(data):
     """The file with its timecode tracks and the references to them as free
     space, so that no other byte moves."""
@@ -64,10 +101,12 @@ def without_timecode(data):
     def visit(at, end):
         for start, stop, kind in boxes(at, end):
             if kind == b'trak' and b'hdlr' in data[start:stop] and data[
-                    data.index(b'hdlr', start, stop) + 12:][:4] == b'tmcd' or kind == b'tref':
+                    data.index(b'hdlr', start, stop) + 12:][:4] == b'tmcd' or kind == b'tmcd':
                 data[start + 4:start + 8] = b'free'
             elif kind in PARENTS:
                 visit(start + 8, stop)
+                if kind == b'tref' and all(name == b'free' for _, _, name in boxes(start + 8, stop)):
+                    data[start + 4:start + 8] = b'free'
 
     visit(0, len(data))
     return bytes(data)
@@ -82,5 +121,7 @@ def problems(record, tools, oracle):
         found = [f'timecode {key}: {ours[key]}, ffmpeg {theirs[key]}' for key in ours if ours[key] != theirs[key]]
         if not ours['tracks']:
             found.append('no timecode track')
+        elif not found:
+            found = header_problems(record['output'], reference, [s['index'] for s in ours['tracks']])
         rest.write_bytes(without_timecode(Path(record['output']).read_bytes()))
         return found + oracle({**record, 'output': str(rest)}, tools)

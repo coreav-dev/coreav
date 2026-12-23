@@ -33,6 +33,19 @@ class Scope(unittest.TestCase):
                 self.assertEqual(checker.applies(row, {'ffprobe': 'ffprobe'}), expected)
 
 
+class Boxes(unittest.TestCase):
+    def test_only_timecode_references_are_taken_out(self):
+        def box(kind, payload):
+            return (8 + len(payload)).to_bytes(4, 'big') + kind + payload
+
+        chapters, timecode, free = (box(kind, bytes(3) + b'\2') for kind in (b'chap', b'tmcd', b'free'))
+        for children, kind, expected in ((timecode, b'free', free), (chapters, b'tref', chapters),
+                                         (chapters + timecode, b'tref', chapters + free)):
+            with self.subTest(children=children):
+                self.assertEqual(checker.without_timecode(box(b'moov', box(b'trak', box(b'tref', children)))),
+                                 box(b'moov', box(b'trak', box(kind, expected))))
+
+
 @unittest.skipUnless(os.environ.get('COREAV_CURRENT_CI_ORACLE') == '1', 'needs generated current-CI records')
 class GeneratedRecords(unittest.TestCase):
     @classmethod
@@ -64,6 +77,27 @@ class GeneratedRecords(unittest.TestCase):
             with self.subTest(byte=at - media):
                 data = bytearray(self.output)
                 data[at] ^= 1
+                self.assertTrue(self.judge(data))
+
+    def test_wrong_headers_of_the_timecode_track_fail(self):
+        track = self.output.rindex(b'trak', 0, self.output.index(b'nmhd'))
+
+        def field(kind, offset):
+            at = self.output.index(kind, track) + 4 + offset
+            return at, 2 * int.from_bytes(self.output[at:at + 4], 'big')
+
+        edit = self.output.index(b'elst', track) + 4
+        self.assertEqual(self.output[edit], 0)
+        rate, null = edit + 16, self.output.index(b'nmhd')
+        reference = self.output.index(b'tmcd', self.output.index(b'tref'))
+        faults = {'track duration': field(b'tkhd', 20), 'media duration': field(b'mdhd', 16),
+                  'edit length': field(b'elst', 8), 'edit rate': (rate, 1 << 15),
+                  'null media header': (null, int.from_bytes(b'free', 'big')),
+                  'reference': (reference, int.from_bytes(b'chap', 'big'))}
+        for name, (at, value) in faults.items():
+            with self.subTest(fault=name):
+                data = bytearray(self.output)
+                data[at:at + 4] = value.to_bytes(4, 'big')
                 self.assertTrue(self.judge(data))
 
 

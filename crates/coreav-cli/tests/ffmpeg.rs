@@ -4140,6 +4140,26 @@ fn copies_keep_the_timecode_as_the_pinned_ffmpeg_does() {
     let reference = place(&common, b"tref");
     common[reference..reference + 4].copy_from_slice(b"free");
     std::fs::write(dir.join("common.mp4"), common).unwrap();
+    // Of two such tracks the first counts.
+    let both = ["-i", "pal.mp4", "-i", "drop.mp4", "-map", "0:v"];
+    run(
+        &[&both[..], &["-map", "1:v", "-c", "copy"]].concat(),
+        "two.mp4",
+    );
+    let mut two = bytes("two.mp4");
+    for _ in 0..2 {
+        let reference = place(&two, b"tref");
+        two[reference..reference + 4].copy_from_slice(b"free");
+    }
+    std::fs::write(dir.join("two.mp4"), two).unwrap();
+    // A reference names a track by its ID, here not its position.
+    let mut named = bytes("pal.mp4");
+    for (kind, offset) in [(b"tref", 12), (b"tkhd", 16)] {
+        let id = place(&named, kind) + offset;
+        assert_eq!(named[id..id + 4], [0, 0, 0, 3]);
+        named[id + 3] = 99;
+    }
+    std::fs::write(dir.join("named.mp4"), named).unwrap();
 
     let shown = |program: &mut Command, entries: &str, file: &str| {
         let result = program
@@ -4188,6 +4208,10 @@ fn copies_keep_the_timecode_as_the_pinned_ffmpeg_does() {
             false,
         ));
     }
+    cases.push((vec!["-i", "two.mp4"], true));
+    cases.push((vec!["-i", "named.mp4"], true));
+    let plain = ["-i", "named.mp4", "-i", "plain.mp4", "-map", "1:v"];
+    cases.push(([&plain[..], &["-map", "0:a"]].concat(), false));
     let two = ["-i", "pal.mp4", "-i", "drop.mp4"];
     cases.push(([&two[..], &["-map", "1:v", "-map", "0:v"]].concat(), true));
     cases.push(([&two[..], &["-map", "0:v", "-map", "1:v"]].concat(), true));
