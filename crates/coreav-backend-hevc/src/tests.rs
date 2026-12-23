@@ -128,6 +128,77 @@ fn native_frames_preserve_depth_pts_and_discard_through_eof() -> Result<()> {
 }
 
 #[test]
+fn dropped_output_pictures_are_reused_without_changing_later_or_held_frames() -> Result<()> {
+    for depth in [8, 10] {
+        let fixture = pcm::pcm_fixture(depth, depth, false)?;
+        let expected: Vec<Vec<u8>> = fixture
+            .planes
+            .iter()
+            .map(|samples| {
+                samples
+                    .iter()
+                    .flat_map(|value| {
+                        value
+                            .to_le_bytes()
+                            .into_iter()
+                            .take(depth.div_ceil(8) as usize)
+                    })
+                    .collect()
+            })
+            .collect();
+        for threads in [1, 2, 4] {
+            let mut decoder = NativeHevc::with_options(NativeOptions {
+                threads: Some(threads),
+            })
+            .open(&StreamConfig::new(Codec::Hevc), &Limits::default())?;
+            let unit = access_unit(fixture.sets.iter().chain([&fixture.nal]), false);
+            let mut addresses = Vec::new();
+            let mut held = Vec::new();
+            for index in 0..12 {
+                if index < 11 {
+                    decoder.send_packet(&packet(&unit, Some(index), false))?;
+                } else {
+                    decoder.send_eof()?;
+                }
+                while let Some(frame) = decoder.receive_frame()? {
+                    let Pixels::Cpu(mut picture) = frame.pixels else {
+                        return Err("not CPU output".into());
+                    };
+                    for (plane, samples) in picture.planes().iter().zip(&expected) {
+                        assert_eq!(plane.data(), samples);
+                    }
+                    addresses.push(picture.row(0, 0).ok_or("no first row")?.as_ptr());
+                    if addresses.len() == 3 {
+                        held.push(picture);
+                        continue;
+                    }
+                    for plane in 0..3 {
+                        for row in 0..if plane == 0 { 8 } else { 4 } {
+                            picture.row_mut(plane, row).ok_or("no row")?.fill(0xa5);
+                        }
+                    }
+                }
+            }
+            assert_eq!(addresses.len(), 11);
+            if threads == 1 {
+                assert_eq!(addresses[1], addresses[0]);
+                assert!(!addresses[3..].contains(&addresses[2]));
+                assert!(
+                    addresses[4..]
+                        .iter()
+                        .all(|address| *address == addresses[3])
+                );
+            }
+            drop(decoder);
+            for (plane, samples) in held[0].planes().iter().zip(&expected) {
+                assert_eq!(plane.data(), samples);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn stored_terminal_zero_padding_follows_the_annex_b_rule_in_configuration_and_packets() -> Result<()>
 {
     let fixture = pcm::pcm_fixture(8, 8, false)?;
