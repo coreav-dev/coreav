@@ -79,9 +79,12 @@ fn the_record_supplies_a_sequence_header_and_a_bad_record_is_left_to_the_samples
     decoder.send_packet(&packet(&FRAME, 0)).unwrap();
     check_still(&decoder.receive_frame().unwrap().unwrap(), 0);
 
-    let mut decoder = open_with(&av1c(&[0xff, 0xff]), &Limits::default()).unwrap();
-    decoder.send_packet(&packet(&unit(), 0)).unwrap();
-    check_still(&decoder.receive_frame().unwrap().unwrap(), 0);
+    for record in [&[0xff, 0xff][..], &[SEQUENCE.as_slice(), &FRAME].concat()] {
+        let mut decoder = open_with(&av1c(record), &Limits::default()).unwrap();
+        decoder.send_packet(&packet(&unit(), 0)).unwrap();
+        check_still(&decoder.receive_frame().unwrap().unwrap(), 0);
+        assert!(decoder.receive_frame().unwrap().is_none());
+    }
 }
 
 #[test]

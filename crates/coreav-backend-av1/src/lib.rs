@@ -208,8 +208,16 @@ impl NativeDecoder {
         self.pending_memory = 0;
     }
 
+    /// Reads `configOBUs`, which the AV1 ISOBMFF binding limits to sequence
+    /// headers and metadata, so no frame is decoded before the first packet.
     fn read_config(&mut self, mut obus: &[u8]) -> Result<(), Error> {
-        while !obus.is_empty() {
+        while let Some(&header) = obus.first() {
+            // `obu_type` (5.3.1): OBU_SEQUENCE_HEADER (1) or OBU_METADATA (5).
+            if !matches!((header >> 3) & 0xf, 1 | 5) {
+                return Err(invalid(
+                    "an av1C record holds an OBU other than a sequence header or metadata",
+                ));
+            }
             let (_, used) = self.parser.read_obu(obus).map_err(codec_error)?;
             obus = obus.get(used..).unwrap_or_default();
         }
