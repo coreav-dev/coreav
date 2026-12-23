@@ -1,167 +1,90 @@
 name: hevc-reference
-run-name: HEVC reference ${{ inputs.candidate }} (${{ inputs.only || 'all' }}, cap ${{ inputs.frames }})
-# workflow-check: not required
-
 on:
   workflow_dispatch:
     inputs:
-      inverse:
-        description: Run the same-host inverse reconstruction comparison
-        required: false
-        default: false
-        type: boolean
-      candidate:
-        description: Exact decoder commit
+      arms:
+        description: name=sha comma list, first is the baseline
         required: true
         type: string
-      baseline:
-        description: Optional full baseline SHA, or native for same-head row evidence
+      shards:
         required: false
-        default: ''
         type: string
-      sanitizer_only:
-        description: Run only the threading sanitizer stress check
-        required: false
-        default: false
-        type: boolean
-      thread_diagnostics_only:
-        description: Run only untimed 4T picture-job diagnostics on all 30 inputs
-        required: false
-        default: false
-        type: boolean
-      thread_dependencies_only:
-        description: Replay only header reference dependencies on all 30 inputs
-        required: false
-        default: false
-        type: boolean
-      thread_rows_only:
-        description: Decode only CTU-row reference reads on the 24 non-WPP inputs
-        required: false
-        default: false
-        type: boolean
-      only:
-        description: Optional comma-separated input IDs
-        required: false
-        default: ''
-        type: string
+        default: '["d00,d01,d02,d20","d04,d05,d08,d23","d09,d11,d12,d13","d15,d16,d17,d18","d19,d21,d24,d25","c00,c01,c02,c03"]'
       frames:
-        description: Maximum pictures per reference input
         required: false
-        default: 32
-        type: number
-      diagnose_only:
-        description: Compare pixels without timing or profiling
+        type: string
+        default: '8'
+      count:
         required: false
-        default: false
-        type: boolean
-
+        type: string
+        default: '1'
+      annotate:
+        required: false
+        type: string
+        default: ''
 permissions:
   contents: read
-
 jobs:
-  inverse-comparison:
-    if: inputs.inverse
-    uses: ./.github/workflows/hevc-inverse-reference.yml
-    with:
-      baseline: ${{ inputs.baseline }}
-      candidate: ${{ inputs.candidate }}
-      only: ${{ inputs.only }}
-    secrets: inherit
-
-  reference:
-    if: ${{ !inputs.inverse && inputs.baseline == '' && !inputs.sanitizer_only && !inputs.thread_diagnostics_only && !inputs.thread_dependencies_only && !inputs.thread_rows_only }}
+  measure:
+    name: measure (${{ matrix.only }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        only: ${{ fromJSON(inputs.shards) }}
     env:
-      CANDIDATE: ${{ inputs.candidate }}
-      ONLY: ${{ inputs.only }}
-      DIAGNOSE_ONLY: ${{ inputs.diagnose_only }}
-      FRAMES: ${{ inputs.frames }}
+      ARMS: ${{ inputs.arms }}
+      CARGO_PROFILE_RELEASE_DEBUG: '1'
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
+          fetch-depth: 0
           persist-credentials: false
-          path: driver
-      - name: Check reference process and comparison boundaries
-        run: python3 -m unittest discover -s driver/scripts/tests -p test_reference_hevc.py
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-          ref: ${{ env.CANDIDATE }}
-          path: candidate
-      - name: Admit only commits on this repository's branches
-        working-directory: candidate
-        run: |
-          set -euo pipefail
-          git fetch --quiet --unshallow --no-tags origin '+refs/heads/*:refs/remotes/origin/*'
-          test -n "$(git branch -r --contains "$CANDIDATE")"
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249
         with:
           toolchain: stable
-      - name: Build the opt-in scalar driver
-        working-directory: candidate
+      - run: sudo apt-get update -qq && sudo apt-get install -y valgrind
+      - name: Build arms serially
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$CANDIDATE"
-          cp ../driver/bench/hevc-reference/decode.rs crates/coreav-hevc/examples/reference.rs
-          CARGO_PROFILE_RELEASE_DEBUG=1 cargo build --locked --release -p coreav-hevc --features native-hevc --example reference
-          rustc -Vv > "$RUNNER_TEMP/compiler.txt"
-      - name: Install profiling tools
-        run: sudo apt-get update -qq && sudo apt-get install -y valgrind
-      - name: Install the pinned binary oracle
+          mkdir -p /tmp/m/bins /tmp/m/results
+          names=()
+          for pair in ${ARMS//,/ }; do
+            name="${pair%%=*}"; sha="${pair#*=}"; names+=("$name")
+            git worktree add --detach "/tmp/m/$name" "$sha"
+            (cd "/tmp/m/$name" && CARGO_TARGET_DIR=/tmp/m/target cargo build --locked --release -p coreav-backend-hevc --features native-hevc,test-support --example reference)
+            cp /tmp/m/target/release/examples/reference "/tmp/m/bins/$name.bin"
+          done
+          (IFS=,; echo "${names[*]}") > /tmp/m/names.txt
+          rustc -Vv > /tmp/m/results/compiler.txt
+      - name: Install qualified binary oracle
         env:
           R2_ENDPOINT: ${{ secrets.COREAV_CORPUS_R2_ENDPOINT }}
           R2_ACCESS_KEY_ID: ${{ secrets.COREAV_CORPUS_R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.COREAV_CORPUS_R2_SECRET_ACCESS_KEY }}
           R2_BUCKET: ${{ vars.COREAV_CORPUS_R2_BUCKET }}
-        run: driver/scripts/install-oracle-ffmpeg.sh "$RUNNER_TEMP/oracle"
-      - name: Compare pixels before decoder-only reference calls
+        run: scripts/install-oracle-ffmpeg.sh /tmp/m/oracle
+      - name: Verify, time and count
         env:
           R2_ENDPOINT: ${{ secrets.COREAV_CORPUS_R2_ENDPOINT }}
           R2_ACCESS_KEY_ID: ${{ secrets.COREAV_CORPUS_R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.COREAV_CORPUS_R2_SECRET_ACCESS_KEY }}
           R2_BUCKET: ${{ vars.COREAV_CORPUS_R2_BUCKET }}
+        run: python3 -I diagnostic/measure.py --bins /tmp/m/bins --arms "$(cat /tmp/m/names.txt)" --only '${{ matrix.only }}' --out /tmp/m/results --frames '${{ inputs.frames }}' --count '${{ inputs.count }}' --annotate '${{ inputs.annotate }}'
+      - name: Seal
+        if: always()
         run: |
-          EXTRA=()
-          if [ "$DIAGNOSE_ONLY" = true ]; then EXTRA+=(--diagnose-only); fi
-          python3 -I driver/scripts/hevc_reference.py \
-            --native "$PWD/candidate/target/release/examples/reference" \
-            --oracle-bin "$RUNNER_TEMP/oracle" --out "$RUNNER_TEMP/reference" \
-            --candidate "$CANDIDATE" --only "$ONLY" --frames "$FRAMES" "${EXTRA[@]}"
-      - name: Bind retained results to the dispatched decoder
-        run: |
-          python3 -I driver/scripts/hevc_reference.py check-result \
-            "$RUNNER_TEMP/reference/results.json" --expected-candidate "$CANDIDATE"
+          set -euo pipefail
+          mkdir -p /tmp/m/sealed
+          rm -f /tmp/m/results/*.callgrind
+          tar -C /tmp/m -czf /tmp/m/evidence.tgz results
+          openssl rand -hex -out /tmp/m/key.txt 32
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass file:/tmp/m/key.txt -in /tmp/m/evidence.tgz -out /tmp/m/sealed/evidence.tgz.enc
+          openssl pkeyutl -encrypt -pubin -inkey diagnostic/evidence-public.pem -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -in /tmp/m/key.txt -out /tmp/m/sealed/key.txt.enc
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: hevc-reference-${{ env.CANDIDATE }}
-          path: |
-            ${{ runner.temp }}/reference/results.json
-            ${{ runner.temp }}/compiler.txt
-          if-no-files-found: error
-          retention-days: 30
-
-  threading:
-    if: ${{ !inputs.inverse && inputs.baseline != 'native' && (inputs.baseline != '' || inputs.sanitizer_only || inputs.thread_diagnostics_only || inputs.thread_dependencies_only || inputs.thread_rows_only) }}
-    uses: ./.github/workflows/hevc-threading.yml
-    with:
-      candidate: ${{ inputs.candidate }}
-      baseline: ${{ inputs.baseline }}
-      sanitizer_only: ${{ inputs.sanitizer_only }}
-      thread_diagnostics_only: ${{ inputs.thread_diagnostics_only }}
-      thread_dependencies_only: ${{ inputs.thread_dependencies_only }}
-      thread_rows_only: ${{ inputs.thread_rows_only }}
-      only: ${{ inputs.only }}
-      frames: ${{ fromJSON(inputs.frames) }}
-    secrets: inherit
-
-  native-rows:
-    if: ${{ !inputs.inverse && inputs.baseline == 'native' }}
-    uses: ./.github/workflows/hevc-native-rows.yml
-    with:
-      candidate: ${{ inputs.candidate }}
-      mode: ${{ inputs.only != '' && 'reference' || inputs.diagnose_only && 'checks' || 'all' }}
-      only: ${{ inputs.only }}
-      frames: ${{ fromJSON(inputs.frames) }}
-    secrets: inherit
+          name: measure-${{ strategy.job-index }}
+          path: /tmp/m/sealed
+          retention-days: 2
