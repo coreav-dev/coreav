@@ -3699,6 +3699,63 @@ mod tests {
     }
 
     #[test]
+    fn chroma_blocks_use_their_own_references_and_residual_at_every_size() -> Result<()> {
+        for depth in [8, 10] {
+            for log2 in 2..=4 {
+                let side = 1usize << log2;
+                let fixture = fixture(64, 64, depth, false, 1)?;
+                let input = fixture.input(segment(&[], &[], &[]));
+                let mut frame = Frame::new(&input, 0, usize::MAX)?;
+                frame.contexts = Contexts::new(26, Initialization::I);
+                for (index, cell) in frame.cells.iter_mut().enumerate() {
+                    cell.slice = 1;
+                    cell.reconstructed = if index / 16 * 4 < 2 * side { 7 } else { 1 };
+                }
+                for (component, plane) in frame.planes.iter_mut().enumerate().skip(1) {
+                    for (index, sample) in plane.iter_mut().take(32 * side).enumerate() {
+                        *sample = (50 * component + index % 32) as u16;
+                    }
+                }
+                let mut walker = Walker {
+                    rows: crate::reconstruction::rows::SampleRows::full(),
+                    frame: &mut frame,
+                    input: &input,
+                    location: fixture.layout.at_raster(0)?,
+                    slice: 1,
+                    dpb: None,
+                };
+                for (component, lead, first) in [(1, 0, 51), (2, 0x50, 99)] {
+                    let mut budget = 64;
+                    let bytes = [lead, 0, 0, 0, 0, 0, 0, 0];
+                    let mut cabac = Cabac::new(&bytes, &mut budget)?;
+                    walker.reconstruct(
+                        &mut cabac,
+                        ReconstructionBlock {
+                            area: Area {
+                                x: 0,
+                                y: side,
+                                log2,
+                            },
+                            component,
+                            mode: Some(IntraMode::new(26)?),
+                            coded: true,
+                            bypass: true,
+                        },
+                    )?;
+                    let mut expected: Vec<_> =
+                        (0..side).map(|x| (50 * component + x) as u16).collect();
+                    expected[0] = first;
+                    for row in walker.frame.planes[component][32 * side..][..32 * side].chunks(32) {
+                        assert_eq!(row[..side], expected, "{depth} {log2} {component}");
+                        expected[0] = 50 * component as u16;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn luma_transform_marking_preserves_but_does_not_promote_internal_pu_edges() -> Result<()> {
         let fixture = fixture(16, 16, 8, false, 1)?;
         let input = fixture.input(segment(&[], &[], &[]));
