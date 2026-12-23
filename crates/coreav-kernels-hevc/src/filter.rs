@@ -627,6 +627,9 @@ impl SaoBand {
         size: [usize; 2],
     ) -> Result<u64, Error> {
         check_block(samples.len(), stride, size)?;
+        if size.contains(&0) {
+            return Ok(0);
+        }
         let mut changed = 0;
         for y in 0..size[1] {
             let row = samples
@@ -771,6 +774,9 @@ impl SaoEdge {
         size: [usize; 2],
     ) -> Result<u64, Error> {
         check_edge_block(source.len(), [start, neighbour], output.len(), stride, size)?;
+        if size.contains(&0) {
+            return Ok(0);
+        }
         let mut changed = 0;
         for y in 0..size[1] {
             let line = |from: usize| {
@@ -1242,6 +1248,22 @@ mod tests {
             assert_eq!(scalar, expected, "case {case}");
             changes[0] += counts[0];
             changes[1] += counts[1];
+
+            for empty in [[0, height], [width, 0]] {
+                let untouched = actual[0].clone();
+                let target = &mut actual[0][..];
+                assert_eq!(
+                    edge.apply_rows(&[], 0, neighbour, target, stride, empty),
+                    Ok(0)
+                );
+                assert_eq!(
+                    edge.apply_rows_scalar(&[], 0, neighbour, target, stride, empty),
+                    Ok(0)
+                );
+                assert_eq!(band.apply_rows(&mut [], stride, empty), Ok(0));
+                assert_eq!(band.apply_rows_scalar(&mut [], stride, empty), Ok(0));
+                assert_eq!(actual[0], untouched);
+            }
 
             let refusal = Err(Error::Buffer);
             let short = source.len() - 1;
