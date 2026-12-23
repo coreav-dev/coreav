@@ -13,7 +13,9 @@ use crate::sealed::{Samples, SamplesMut};
 mod blend;
 mod cdef;
 mod deblock;
+mod grain;
 mod inter;
+mod intra;
 mod restoration;
 #[cfg(test)]
 mod tests;
@@ -203,6 +205,9 @@ fn load_row<P: Pixel>(s: &[P]) -> __m256i {
 #[inline]
 #[target_feature(enable = "avx2")]
 fn store_row<P: Pixel>(s: &mut [P], v: __m256i) {
+    if s.len() == 4 {
+        return store_four(s, 0, _mm256_castsi256_si128(v));
+    }
     match P::samples_mut(s) {
         SamplesMut::Eight(s) => {
             let v = _mm256_permute4x64_epi64::<0b1000>(_mm256_packus_epi16(v, v));
