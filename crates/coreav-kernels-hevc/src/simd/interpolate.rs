@@ -1,5 +1,5 @@
 use super::Avx2;
-use crate::{Error, RectMut};
+use crate::{BitDepth, Error, RectMut};
 use core::arch::x86_64::*;
 
 const RING: usize = 8;
@@ -16,10 +16,11 @@ impl Avx2 {
         sources: &[&[u16]],
         x_filter: &[i32],
         y_filter: &[i32],
-        first_shift: u8,
-        internal_shift: u8,
+        depth: BitDepth,
         output: Block<'_>,
     ) -> Result<(), Error> {
+        let first_shift = depth.bits() - 8;
+        let internal_shift = 14 - depth.bits();
         let (width, height) = match &output {
             Block::Predictor(output) => (output.width, output.height),
             Block::Samples(output) => (output.width, output.height),
@@ -36,6 +37,9 @@ impl Avx2 {
         let source_rows = height + y_filter.len().saturating_sub(1);
         if sources.len() != source_rows || sources.iter().any(|row| row.len() != source_width) {
             return Err(Error::Buffer);
+        }
+        if unsafe { exceeds(sources, depth.max_sample()) } {
+            return Err(Error::Sample);
         }
         let taps = Taps {
             x: pairs(x_filter),
@@ -69,6 +73,39 @@ impl Avx2 {
         }
         Ok(())
     }
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn exceeds(rows: &[&[u16]], maximum: u16) -> bool {
+    let mut wide = _mm256_setzero_si256();
+    let mut narrow = _mm_setzero_si128();
+    let mut tail = 0;
+    for row in rows {
+        let mut groups = row.chunks_exact(16);
+        for group in groups.by_ref() {
+            let samples = unsafe { _mm256_loadu_si256(group.as_ptr().cast()) };
+            wide = _mm256_max_epu16(wide, samples);
+        }
+        let mut rest = groups.remainder().chunks_exact(8);
+        for group in rest.by_ref() {
+            let samples = unsafe { _mm_loadu_si128(group.as_ptr().cast()) };
+            narrow = _mm_max_epu16(narrow, samples);
+        }
+        tail = rest
+            .remainder()
+            .iter()
+            .fold(tail, |peak, &sample| peak.max(sample));
+    }
+    let peak = _mm_max_epu16(
+        narrow,
+        _mm_max_epu16(
+            _mm256_castsi256_si128(wide),
+            _mm256_extracti128_si256::<1>(wide),
+        ),
+    );
+    let limit = _mm_set1_epi16(maximum as i16);
+    _mm_movemask_epi8(_mm_cmpeq_epi16(_mm_max_epu16(peak, limit), limit)) != 0xffff
+        || tail > maximum
 }
 
 #[derive(Clone, Copy)]

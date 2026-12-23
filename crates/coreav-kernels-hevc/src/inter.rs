@@ -610,18 +610,6 @@ fn interpolate_into(
     if let Some(observer) = reference.read_observer {
         observer(*support.rows().start(), *support.rows().end());
     }
-    for y in support.rows() {
-        let begin = y * reference.stride;
-        let left = support.first[0];
-        let right = support.last[0];
-        let row = reference
-            .data
-            .get(begin + left..=begin + right)
-            .ok_or(Error::Buffer)?;
-        if crate::domain::exceeds(row, config.depth.max_sample()) {
-            return Err(Error::Sample);
-        }
-    }
     let first_shift = config.depth.bits() - 8;
     let internal_shift = 14 - config.depth.bits();
     let x_filter = if phase_x == 0 {
@@ -678,10 +666,21 @@ fn interpolate_into(
             sources.get(..count).ok_or(Error::Buffer)?,
             x_filter,
             y_filter,
-            first_shift,
-            internal_shift,
+            config.depth,
             block,
         );
+    }
+    for y in support.rows() {
+        let begin = y * reference.stride;
+        let left = support.first[0];
+        let right = support.last[0];
+        let row = reference
+            .data
+            .get(begin + left..=begin + right)
+            .ok_or(Error::Buffer)?;
+        if crate::domain::exceeds(row, config.depth.max_sample()) {
+            return Err(Error::Sample);
+        }
     }
     let Target::Predictor(output) = target else {
         return Err(Error::Buffer);

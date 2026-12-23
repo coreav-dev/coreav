@@ -1215,3 +1215,56 @@ fn fused_uni_prediction_rejects_before_writes() {
     );
     assert!(output.iter().all(|&value| value == 7));
 }
+
+#[test]
+fn every_out_of_range_support_sample_is_rejected_like_the_scalar_path() {
+    for bits in [8, 10] {
+        let max = (1u16 << bits) - 1;
+        for component in [Component::Luma, Component::Chroma] {
+            let phases = if component == Component::Luma { 4 } else { 8 };
+            let limit = if component == Component::Luma { 64 } else { 32 };
+            for width in [1, 3, 4, 7, 8, 15, 16, 17, 33, 64] {
+                if width > limit {
+                    continue;
+                }
+                for (px, py) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                    let request = config(bits, component, 5, 5, px, py + phases).unwrap();
+                    for position in 0..(width + 14) * 16 {
+                        let mut source = vec![max; 80 * 20];
+                        source[(position / (width + 14)) * 80 + position % (width + 14)] = max + 1;
+                        let reference = RefPlane::new(&source, 80, 80, 20).unwrap();
+                        let mut automatic = vec![i32::MIN; width * 2];
+                        let mut scalar = automatic.clone();
+                        let actual = interpolate_inter(
+                            request,
+                            reference,
+                            RectMut::new(&mut automatic, width, width, 2).unwrap(),
+                        );
+                        let expected = inter::interpolate_inter_scalar(
+                            request,
+                            reference,
+                            RectMut::new(&mut scalar, width, width, 2).unwrap(),
+                        );
+                        assert_eq!(
+                            actual, expected,
+                            "{bits}/{component:?}/{width}/{px}{py}/{position}"
+                        );
+                        assert_eq!(automatic, scalar);
+                        let mut samples = vec![7u16; width * 2];
+                        let fused = predict_inter_uni(
+                            request,
+                            reference,
+                            RectMut::new(&mut samples, width, width, 2).unwrap(),
+                            &mut [0; 128],
+                            &mut [0; 512],
+                        );
+                        assert_eq!(fused.is_err(), expected.is_err());
+                        if fused.is_err() {
+                            assert!(samples.iter().all(|&value| value == 7));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
