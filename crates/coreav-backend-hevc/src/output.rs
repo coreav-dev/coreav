@@ -17,6 +17,7 @@ pub(super) struct Output {
     color: ColorInfo,
     pub(super) ready: VecDeque<OutputFrame>,
     pending: u64,
+    queued: u64,
     pending_memory: usize,
     decoded: u64,
     owner_bytes: usize,
@@ -42,6 +43,7 @@ impl Output {
             color,
             ready: VecDeque::new(),
             pending: 0,
+            queued: 0,
             pending_memory: 0,
             decoded: 0,
             owner_bytes,
@@ -68,16 +70,16 @@ impl Output {
 
     /// Queued frames and idle pictures share one bound. A queued frame can outlast its
     /// share of `pending` (see `consume`), so the pool counts the queue itself.
-    fn share_bound(&self) {
-        self.pool
-            .pending(self.ready.iter().map(|entry| entry.bytes).sum());
+    fn set_queued(&mut self, bytes: u64) {
+        self.queued = bytes;
+        self.pool.pending(bytes);
     }
 
     pub(super) fn pop(&mut self) -> Option<Frame> {
         self.ready.pop_front().map(|entry| {
             self.pending -= entry.bytes;
             self.pending_memory -= entry.memory;
-            self.share_bound();
+            self.set_queued(self.queued - entry.bytes);
             entry.frame
         })
     }
@@ -97,7 +99,7 @@ impl Output {
     pub(super) fn pop_rows(&mut self) -> Option<Frame> {
         self.ready.pop_front().map(|entry| {
             self.pending_memory -= entry.memory;
-            self.share_bound();
+            self.set_queued(self.queued - entry.bytes);
             entry.frame
         })
     }
@@ -242,7 +244,7 @@ impl Output {
                 .min(self.limits.max_pending_bytes),
             self.slots,
         );
-        self.share_bound();
+        self.pool.pending(self.queued);
         let mut pixels = self.pool.take(width, height, format)?;
         let capacity = pixels.capacity_bytes();
         memory
@@ -285,7 +287,7 @@ impl Output {
             memory: owned,
         });
         self.pending = pending;
-        self.share_bound();
+        self.set_queued(self.queued + bytes);
         self.decoded = decoded;
         Ok(true)
     }
@@ -453,7 +455,7 @@ impl Output {
             }
         }
         self.pending = self.ready.iter().map(|entry| entry.bytes).sum();
-        self.share_bound();
+        self.set_queued(self.pending);
     }
 
     pub(super) fn cost(&self, debt: usize, frame_bytes: usize) -> coreav_hevc::Result<SinkCost> {

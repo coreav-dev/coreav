@@ -1137,6 +1137,7 @@ fn lagging_frames_and_idle_pictures_share_the_pending_byte_bound() -> Result<()>
                     "threads={threads}: {waiting} waiting and {} idle, limit {frames}",
                     idle.len()
                 );
+                assert_eq!(idle.is_empty(), waiting >= frames, "threads={threads}");
             }
         }
     }
