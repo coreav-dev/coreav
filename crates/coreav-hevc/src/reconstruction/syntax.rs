@@ -1,5 +1,6 @@
 use super::{
     Cell, Frame, Memory, Motion,
+    cell::{Fields, Marks},
     filter::{Ctu, Sao},
     inter::{self, Partition, Pu},
 };
@@ -774,6 +775,7 @@ impl Frame {
             .syntax
             .independent_address
             .checked_add(1)
+            .filter(|slice| *slice <= Cell::MAX_SLICE)
             .ok_or(Error::InvalidData("intra_slice_address"))?;
         let end = substreams.end;
         for (range_index, range) in ranges.iter().enumerate().take(end).skip(substreams.start) {
@@ -924,7 +926,7 @@ impl Frame {
                         ((location.x + 1) << input.sps.ctb_log2) as usize,
                         ((location.y - 1) << input.sps.ctb_log2) as usize,
                     )?
-                    .slice
+                    .slice()
                     == slice;
             self.contexts = if above_right {
                 self.wpp
@@ -1027,9 +1029,7 @@ impl Walker<'_, '_, '_> {
                 Err(Error::InvalidData("intra_cell_address"))
             };
         };
-        if cell.slice != self.slice
-            || cell.mode.is_none() && cell.motion.is_none() && cell.reconstructed == 0
-        {
+        if cell.slice() != self.slice || !cell.is_predicted() {
             return Ok(None);
         }
         if self.input.pps.tile_columns > 1 || self.input.pps.tile_rows > 1 {
@@ -1053,8 +1053,8 @@ impl Walker<'_, '_, '_> {
             if inside {
                 let left = self.neighbour(area.x.checked_sub(1), Some(area.y))?;
                 let above = self.neighbour(Some(area.x), area.y.checked_sub(1))?;
-                let index = usize::from(left.is_some_and(|cell| cell.depth > depth))
-                    + usize::from(above.is_some_and(|cell| cell.depth > depth));
+                let index = usize::from(left.is_some_and(|cell| cell.depth() > depth))
+                    + usize::from(above.is_some_and(|cell| cell.depth() > depth));
                 decision(cabac, &mut self.frame.contexts.split_cu, index)?
             } else {
                 true
@@ -1080,7 +1080,7 @@ impl Walker<'_, '_, '_> {
 
     fn protect(&mut self, area: Area) -> Result<()> {
         self.update_cells(area, |cell| {
-            cell.protected = true;
+            cell.set_protected(true);
         })
     }
 
@@ -1101,13 +1101,13 @@ impl Walker<'_, '_, '_> {
         let ctu_side = 1usize << self.input.sps.ctb_log2;
         let left = if x % ctu_side != 0 {
             self.neighbour(x.checked_sub(1), Some(y))?
-                .map(|cell| i32::from(cell.qp))
+                .map(|cell| i32::from(cell.qp()))
         } else {
             None
         };
         let above = if y % ctu_side != 0 {
             self.neighbour(Some(x), y.checked_sub(1))?
-                .map(|cell| i32::from(cell.qp))
+                .map(|cell| i32::from(cell.qp()))
         } else {
             None
         };
@@ -1122,27 +1122,31 @@ impl Walker<'_, '_, '_> {
     }
 
     fn initialize_cells(&mut self, area: Area, depth: u8, skipped: bool) -> Result<()> {
-        let template = Cell {
-            depth,
+        let mut template = Cell::from(Fields {
+            mode: None,
+            motion: None,
             skipped,
+            luma_residual: false,
+            depth,
+            reconstructed: 0,
             qp: self.frame.qp.current as i8,
             slice: self.slice,
-            ..Cell::empty()
-        };
+            edges: 0,
+            transform_edges: 0,
+            protected: false,
+        });
         let side = area.side();
         for (y, row) in self.cells_mut([area.x, area.y], [side, side])?.enumerate() {
             if row
                 .iter()
-                .any(|cell| cell.slice != 0 || cell.reconstructed != 0)
+                .any(|cell| cell.slice() != 0 || cell.reconstructed() != 0)
             {
                 return Err(Error::InvalidData("intra_cu_overlap"));
             }
-            row.fill(Cell {
-                edges: u8::from(y == 0) << 1,
-                ..template
-            });
+            template.set_edges(u8::from(y == 0) << 1);
+            row.fill(template);
             if let Some(cell) = row.first_mut() {
-                cell.edges |= 1;
+                cell.set_edges(cell.edges() | 1);
             }
         }
         Ok(())
@@ -1150,7 +1154,7 @@ impl Walker<'_, '_, '_> {
 
     fn set_mode(&mut self, area: Area, mode: IntraMode) -> Result<()> {
         self.update_cells(area, |cell| {
-            cell.mode = Some(mode);
+            cell.set_mode(Some(mode));
         })
     }
 
@@ -1162,13 +1166,13 @@ impl Walker<'_, '_, '_> {
     ) -> Result<IntraMode> {
         let left = self
             .neighbour(area.x.checked_sub(1), Some(area.y))?
-            .and_then(|cell| cell.mode)
+            .and_then(|cell| cell.mode())
             .map_or(1, IntraMode::number);
         let above = if area.y % (1usize << self.input.sps.ctb_log2) == 0 {
             1
         } else {
             self.neighbour(Some(area.x), area.y.checked_sub(1))?
-                .and_then(|cell| cell.mode)
+                .and_then(|cell| cell.mode())
                 .map_or(1, IntraMode::number)
         };
         let candidates = mpm_candidates(left, above);
@@ -1198,8 +1202,8 @@ impl Walker<'_, '_, '_> {
         let skipped = if self.input.syntax.kind != 2 {
             let left = self.neighbour(area.x.checked_sub(1), Some(area.y))?;
             let above = self.neighbour(Some(area.x), area.y.checked_sub(1))?;
-            let index = usize::from(left.is_some_and(|cell| cell.skipped))
-                + usize::from(above.is_some_and(|cell| cell.skipped));
+            let index = usize::from(left.is_some_and(|cell| cell.skipped()))
+                + usize::from(above.is_some_and(|cell| cell.skipped()));
             decision(
                 cabac,
                 &mut self
@@ -1258,7 +1262,7 @@ impl Walker<'_, '_, '_> {
         };
         let luma = self
             .cell(area.x, area.y)?
-            .mode
+            .mode()
             .ok_or(Error::InvalidData("intra_luma_mode"))?
             .number();
         let cu = Cu {
@@ -1368,7 +1372,7 @@ impl Walker<'_, '_, '_> {
             .inter
             .as_mut()
             .ok_or(Error::InvalidData("inter_context"))?;
-        if cell.skipped || cabac.decision(&mut contexts.merge)? {
+        if cell.skipped() || cabac.decision(&mut contexts.merge)? {
             let merge_index =
                 merge_index(cabac, &mut contexts.merge_idx, syntax.max_merge_candidates)?;
             let resolved = inter::merge(self, pu, cu, partition, index, merge_index)?;
@@ -1376,7 +1380,7 @@ impl Walker<'_, '_, '_> {
             return Ok(true);
         }
         let direction = match self.input.syntax.kind {
-            0 => inter_direction(cabac, &mut contexts.direction, cell.depth, pu)?,
+            0 => inter_direction(cabac, &mut contexts.direction, cell.depth(), pu)?,
             1 => 1,
             _ => return Err(Error::InvalidData("inter_slice")),
         };
@@ -1515,8 +1519,8 @@ impl Walker<'_, '_, '_> {
         let slice = self.slice;
         let qp = self.frame.qp.current as i8;
         self.update_cells(area, |cell| {
-            if cell.slice == slice {
-                cell.qp = qp;
+            if cell.slice() == slice {
+                cell.set_qp(qp);
             }
         })
     }
@@ -1582,7 +1586,7 @@ impl Walker<'_, '_, '_> {
             self.delta_qp(cabac, cu.area)?;
         }
         let mode = if intra {
-            let mode = self.cell(area.x, area.y)?.mode;
+            let mode = self.cell(area.x, area.y)?.mode();
             Some(mode.ok_or(Error::InvalidData("intra_luma_mode"))?)
         } else {
             None
@@ -1681,9 +1685,9 @@ impl Walker<'_, '_, '_> {
         let mask = 1 << block.component;
         let constrained = self.input.pps.constrained_intra;
         let available = |cell: &Cell| {
-            cell.slice == self.slice
-                && cell.reconstructed & mask != 0
-                && (!constrained || cell.mode.is_some())
+            cell.slice() == self.slice
+                && cell.reconstructed() & mask != 0
+                && (!constrained || cell.mode().is_some())
         };
         if let Some(column) = column {
             let cells = cells(column, luma_y)?.iter().step_by(columns);
@@ -1737,22 +1741,22 @@ impl Walker<'_, '_, '_> {
     fn mark_cells(&mut self, area: Area, mask: u8, transform: bool, coded: bool) -> Result<()> {
         let side = area.side();
         let slice = self.slice;
-        let edge = mask & 1;
-        let transform_edge = u8::from(transform);
+        let marks = |edges: u8| Marks {
+            reconstructed: mask,
+            luma_residual: coded,
+            edges: if mask & 1 != 0 { edges } else { 0 },
+            transform_edges: if transform { edges } else { 0 },
+        };
         for (row, line) in self.cells_mut([area.x, area.y], [side, side])?.enumerate() {
-            let above = u8::from(row == 0) << 1;
+            let above = marks(u8::from(row == 0) << 1);
             for cell in line.iter_mut() {
-                if cell.reconstructed & mask != 0 || cell.slice != slice {
+                if cell.reconstructed() & mask != 0 || cell.slice() != slice {
                     return Err(Error::InvalidData("intra_reconstruction_overlap"));
                 }
-                cell.reconstructed |= mask;
-                cell.luma_residual |= coded;
-                cell.edges |= above * edge;
-                cell.transform_edges |= above * transform_edge;
+                cell.mark(above);
             }
             if let Some(cell) = line.first_mut() {
-                cell.edges |= edge;
-                cell.transform_edges |= transform_edge;
+                cell.mark(marks(1));
             }
         }
         Ok(())
@@ -2557,12 +2561,12 @@ mod tests {
             actual
                 .cells
                 .iter()
-                .map(|c| (c.mode, c.motion, c.qp, c.slice, c.reconstructed))
+                .map(|c| (c.mode(), c.motion(), c.qp(), c.slice(), c.reconstructed()))
                 .collect::<Vec<_>>(),
             serial
                 .cells
                 .iter()
-                .map(|c| (c.mode, c.motion, c.qp, c.slice, c.reconstructed))
+                .map(|c| (c.mode(), c.motion(), c.qp(), c.slice(), c.reconstructed()))
                 .collect::<Vec<_>>()
         );
         for plane in &serial.retain(None, None)?.planes {
@@ -2906,11 +2910,11 @@ mod tests {
                     private
                         .cells
                         .iter()
-                        .map(|c| (c.mode, c.reconstructed, c.slice))
+                        .map(|c| (c.mode(), c.reconstructed(), c.slice()))
                         .collect::<Vec<_>>(),
                     serial.cells[4 * 4..12 * 4]
                         .iter()
-                        .map(|c| (c.mode, c.reconstructed, c.slice))
+                        .map(|c| (c.mode(), c.reconstructed(), c.slice()))
                         .collect::<Vec<_>>()
                 );
             }
@@ -2931,9 +2935,9 @@ mod tests {
             }
         }
         for cell in serial.cells.iter_mut().take(12 * 8) {
-            cell.mode = Some(IntraMode::new(1)?);
-            cell.reconstructed = 7;
-            cell.slice = 1;
+            cell.set_mode(Some(IntraMode::new(1)?));
+            cell.set_reconstructed(7);
+            cell.set_slice(1);
         }
         for (component, plane) in private.planes.iter_mut().enumerate() {
             let scale = if component == 0 { 1 } else { 2 };
@@ -2989,13 +2993,13 @@ mod tests {
             };
             walker.references(&block())?;
             assert_eq!(walker.frame.scratch.references, serial.scratch.references);
-            assert_eq!(walker.cell(16, 32)?.slice, 1);
+            assert_eq!(walker.cell(16, 32)?.slice(), 1);
             walker.protect(Area {
                 x: 16,
                 y: 32,
                 log2: 4,
             })?;
-            assert!(walker.cell(16, 32)?.protected);
+            assert!(walker.cell(16, 32)?.protected());
             if component == 2 {
                 walker.frame.cells.clear();
                 assert!(walker.neighbour(Some(16), Some(48))?.is_none());
@@ -3018,7 +3022,7 @@ mod tests {
         for saved in [false, true] {
             let mut serial = Frame::new(&input, 0, usize::MAX)?;
             let mut private = Frame::new(&input, 0, usize::MAX)?;
-            cell_mut(&mut serial, 16, 16)?.slice = 1;
+            cell_mut(&mut serial, 16, 16)?.set_slice(1);
             private.cells = serial.cells[4 * 8..12 * 8].to_vec();
             for (component, plane) in private.planes.iter_mut().enumerate() {
                 let scale = if component == 0 { 1 } else { 2 };
@@ -3161,14 +3165,14 @@ mod tests {
                 assert_eq!(budget, 0);
                 assert!(frame.complete());
                 assert_eq!(frame.stats.transform_units, 0);
-                assert!(frame.cells.iter().all(|cell| cell.transform_edges == 0));
+                assert!(frame.cells.iter().all(|cell| cell.transform_edges() == 0));
                 assert_eq!(frame.stats.qp_deltas, 0);
-                assert!(frame.cells.iter().all(|cell| cell.reconstructed == 7
-                    && cell.qp == 26
-                    && !cell.luma_residual
-                    && cell.skipped == skipped
-                    && cell.motion.is_some()
-                    && cell.mode.is_none()));
+                assert!(frame.cells.iter().all(|cell| cell.reconstructed() == 7
+                    && cell.qp() == 26
+                    && !cell.luma_residual()
+                    && cell.skipped() == skipped
+                    && cell.motion().is_some()
+                    && cell.mode().is_none()));
                 for (plane, value) in frame.planes.iter().zip([42, 43, 44]) {
                     assert!(plane.iter().all(|sample| *sample == value));
                 }
@@ -3300,7 +3304,7 @@ mod tests {
                     frame
                         .cells
                         .iter()
-                        .all(|cell| cell.mode.is_some() && cell.motion.is_none())
+                        .all(|cell| cell.mode().is_some() && cell.motion().is_none())
                 );
                 assert_eq!(frame.stats.transform_units, 3);
                 assert_eq!(frame.inter_stats.prediction_units, 0);
@@ -3335,7 +3339,7 @@ mod tests {
                 frame
                     .cells
                     .iter()
-                    .all(|cell| cell.mode.is_some() && cell.motion.is_none())
+                    .all(|cell| cell.mode().is_some() && cell.motion().is_none())
             );
             assert_eq!(frame.stats.pcm_units, 1);
         }
@@ -3396,7 +3400,7 @@ mod tests {
                     .frame
                     .cells
                     .iter()
-                    .all(|cell| cell.reconstructed == 7 && !cell.luma_residual)
+                    .all(|cell| cell.reconstructed() == 7 && !cell.luma_residual())
             );
             for (plane, value) in walker.frame.planes.iter().zip([42, 43, 44]) {
                 assert!(plane.iter().all(|sample| *sample == value));
@@ -3458,7 +3462,7 @@ mod tests {
                 .frame
                 .cells
                 .iter()
-                .all(|cell| cell.luma_residual && cell.reconstructed == 7)
+                .all(|cell| cell.luma_residual() && cell.reconstructed() == 7)
         );
         assert!(
             walker
@@ -3498,7 +3502,7 @@ mod tests {
             assert!(frame.complete());
             assert_eq!(frame.inter_stats.bi_units, 1);
             assert_eq!(frame.inter_stats.amvp_lists, 2);
-            assert!(frame.cells.iter().all(|cell| matches!(cell.motion,
+            assert!(frame.cells.iter().all(|cell| matches!(cell.motion(),
                 Some(Motion::Bi([first, second])) if first.vector == (kernels::MotionVector { x: 0, y: 0 })
                     && second.vector == first.vector)));
             for (plane, value) in frame.planes.iter().zip([42, 43, 44]) {
@@ -3528,9 +3532,9 @@ mod tests {
                     }
                 }
                 for cell in &mut frame.cells {
-                    cell.slice = 1;
-                    cell.reconstructed = 7;
-                    cell.mode = Some(IntraMode::new(1)?);
+                    cell.set_slice(1);
+                    cell.set_reconstructed(7);
+                    cell.set_mode(Some(IntraMode::new(1)?));
                 }
                 frame.scratch.references.fill(Some(u16::MAX));
                 let planes = frame.planes.clone();
@@ -3586,19 +3590,19 @@ mod tests {
                     let mut frame = Frame::new(&input, 0, usize::MAX)?;
                     for (index, cell) in frame.cells.iter_mut().enumerate() {
                         let state = index % 7;
-                        cell.slice = if state == 6 { 2 } else { 1 };
-                        cell.reconstructed = [0, 7, 1, 6, 0, 7, 7][state];
-                        cell.mode = if matches!(state, 1 | 2 | 6) {
+                        cell.set_slice(if state == 6 { 2 } else { 1 });
+                        cell.set_reconstructed([0, 7, 1, 6, 0, 7, 7][state]);
+                        cell.set_mode(if matches!(state, 1 | 2 | 6) {
                             Some(IntraMode::new(26)?)
                         } else {
                             None
-                        };
+                        });
                         if matches!(state, 3 | 4) {
-                            cell.motion = Some(Motion::L0(super::super::MotionReference {
+                            cell.set_motion(Some(Motion::L0(super::super::MotionReference {
                                 reference: 0,
                                 index: 0,
                                 vector: kernels::MotionVector { x: 0, y: 0 },
-                            }));
+                            })));
                         }
                     }
                     for (component, plane) in frame.planes.iter_mut().enumerate() {
@@ -3646,8 +3650,8 @@ mod tests {
                                         if walker
                                             .neighbour(Some(x * scale), Some(y * scale))?
                                             .is_some_and(|cell| {
-                                                cell.reconstructed & (1 << component) != 0
-                                                    && (!constrained || cell.mode.is_some())
+                                                cell.reconstructed() & (1 << component) != 0
+                                                    && (!constrained || cell.mode().is_some())
                                             })
                                         {
                                             Some(planes[component][y * width + x])
@@ -3701,15 +3705,15 @@ mod tests {
                     lists: Default::default(),
                 };
                 let cell = cell_mut(walker.frame, 0, 4)?;
-                cell.slice = 1;
-                cell.reconstructed = reconstructed;
+                cell.set_slice(1);
+                cell.set_reconstructed(reconstructed);
                 assert!(walker.neighbour(Some(3), Some(4))?.is_some() == (reconstructed != 0));
                 let cell = cell_mut(walker.frame, 0, 4)?;
-                cell.motion = Some(Motion::L0(super::super::MotionReference {
+                cell.set_motion(Some(Motion::L0(super::super::MotionReference {
                     reference: 0,
                     index: 0,
                     vector: kernels::MotionVector { x: 0, y: 0 },
-                }));
+                })));
                 assert!(walker.neighbour(Some(3), Some(4))?.is_some());
                 walker.references(&ReconstructionBlock {
                     area: Area {
@@ -3809,8 +3813,8 @@ mod tests {
             assert_eq!(walker.frame.stats.dst_blocks, 0);
             if component == 0 {
                 assert_eq!(walker.frame.stats.dct_blocks, [1, 0, 0, 0]);
-                assert!(walker.frame.cell(0, 0)?.luma_residual);
-                assert!(!walker.frame.cell(4, 0)?.luma_residual);
+                assert!(walker.frame.cell(0, 0)?.luma_residual());
+                assert!(!walker.frame.cell(4, 0)?.luma_residual());
                 assert_eq!(walker.frame.stats.scaling_list_blocks, 1);
                 let plane = walker
                     .frame
@@ -3826,7 +3830,7 @@ mod tests {
                     }
                 }
             } else {
-                assert!(walker.frame.cells.iter().all(|cell| !cell.luma_residual));
+                assert!(walker.frame.cells.iter().all(|cell| !cell.luma_residual()));
                 assert_eq!(
                     walker.frame.planes.get(1).and_then(|p| p.first()),
                     Some(&43)
@@ -3846,8 +3850,8 @@ mod tests {
                 let mut frame = Frame::new(&input, 0, usize::MAX)?;
                 frame.contexts = Contexts::new(26, Initialization::I);
                 for (index, cell) in frame.cells.iter_mut().enumerate() {
-                    cell.slice = 1;
-                    cell.reconstructed = if index / 16 * 4 < 2 * side { 7 } else { 1 };
+                    cell.set_slice(1);
+                    cell.set_reconstructed(if index / 16 * 4 < 2 * side { 7 } else { 1 });
                 }
                 for (component, plane) in frame.planes.iter_mut().enumerate().skip(1) {
                     for (index, sample) in plane.iter_mut().take(32 * side).enumerate() {
@@ -3915,18 +3919,19 @@ mod tests {
         };
         walker.initialize_cells(area, 0, false)?;
         for y in (0..16).step_by(4) {
-            cell_mut(walker.frame, 8, y)?.edges |= 1;
+            let cell = cell_mut(walker.frame, 8, y)?;
+            cell.set_edges(cell.edges() | 1);
         }
         walker.mark(area, 1)?;
-        assert_eq!(walker.frame.cell(8, 4)?.edges, 1);
-        assert_eq!(walker.frame.cell(8, 4)?.transform_edges, 0);
-        assert_eq!(walker.frame.cell(0, 4)?.transform_edges, 1);
-        assert_eq!(walker.frame.cell(8, 0)?.edges, 3);
-        assert_eq!(walker.frame.cell(8, 0)?.transform_edges, 2);
-        assert_eq!(walker.frame.cell(0, 0)?.transform_edges, 3);
+        assert_eq!(walker.frame.cell(8, 4)?.edges(), 1);
+        assert_eq!(walker.frame.cell(8, 4)?.transform_edges(), 0);
+        assert_eq!(walker.frame.cell(0, 4)?.transform_edges(), 1);
+        assert_eq!(walker.frame.cell(8, 0)?.edges(), 3);
+        assert_eq!(walker.frame.cell(8, 0)?.transform_edges(), 2);
+        assert_eq!(walker.frame.cell(0, 0)?.transform_edges(), 3);
         walker.mark(area, 6)?;
-        assert_eq!(walker.frame.cell(8, 4)?.transform_edges, 0);
-        assert_eq!(walker.frame.cell(0, 0)?.transform_edges, 3);
+        assert_eq!(walker.frame.cell(8, 4)?.transform_edges(), 0);
+        assert_eq!(walker.frame.cell(0, 0)?.transform_edges(), 3);
         Ok(())
     }
 
@@ -4199,7 +4204,7 @@ mod tests {
         let fixture = fixture(16, 32, 8, false, 1)?;
         let input = fixture.input(segment(&[], &[], &[]));
         let mut frame = Frame::new(&input, 0, usize::MAX)?;
-        *cell_mut(&mut frame, 0, 12)? = Cell {
+        *cell_mut(&mut frame, 0, 12)? = Cell::from(Fields {
             mode: Some(IntraMode::new(26)?),
             motion: None,
             skipped: false,
@@ -4211,7 +4216,7 @@ mod tests {
             edges: 0,
             transform_edges: 0,
             protected: false,
-        };
+        });
         let mut walker = Walker {
             rows: crate::reconstruction::rows::SampleRows::full(),
             frame: &mut frame,
@@ -4247,7 +4252,7 @@ mod tests {
         fixture.pps.qp_delta_depth = 1;
         let input = fixture.input(segment(&[], &[], &[]));
         let mut frame = Frame::new(&input, 0, usize::MAX)?;
-        let mut value = Cell {
+        let mut value = Cell::from(Fields {
             mode: Some(IntraMode::new(1)?),
             motion: None,
             skipped: false,
@@ -4259,9 +4264,9 @@ mod tests {
             edges: 0,
             transform_edges: 0,
             protected: false,
-        };
+        });
         *cell_mut(&mut frame, 4, 8)? = value;
-        value.qp = 30;
+        value.set_qp(30);
         *cell_mut(&mut frame, 8, 4)? = value;
         let location = fixture.layout.at_raster(0)?;
         let mut walker = Walker {
@@ -4281,7 +4286,7 @@ mod tests {
         assert_eq!(walker.frame.qp.current, 25);
         walker.frame.qp = Qp::new(22);
         walker.location = fixture.layout.at_raster(1)?;
-        value.qp = 44;
+        value.set_qp(44);
         *cell_mut(walker.frame, 12, 0)? = value;
         walker.begin_qp_group(Area {
             x: 16,
@@ -4337,12 +4342,12 @@ mod tests {
         )?;
         walker.delta_qp(&mut cabac, current)?;
         assert_eq!(walker.frame.qp.current, 29);
-        assert_eq!(walker.frame.cell(0, 0)?.qp, 26);
-        assert_eq!(walker.frame.cell(4, 4)?.qp, 26);
-        assert_eq!(walker.frame.cell(8, 0)?.qp, 29);
-        assert_eq!(walker.frame.cell(12, 4)?.qp, 29);
-        assert_eq!(walker.frame.cell(8, 0)?.reconstructed, 7);
-        assert_eq!(walker.frame.cell(0, 8)?.slice, 0);
+        assert_eq!(walker.frame.cell(0, 0)?.qp(), 26);
+        assert_eq!(walker.frame.cell(4, 4)?.qp(), 26);
+        assert_eq!(walker.frame.cell(8, 0)?.qp(), 29);
+        assert_eq!(walker.frame.cell(12, 4)?.qp(), 29);
+        assert_eq!(walker.frame.cell(8, 0)?.reconstructed(), 7);
+        assert_eq!(walker.frame.cell(0, 8)?.slice(), 0);
         assert_eq!(walker.frame.stats.qp_deltas, 1);
         assert_eq!(walker.frame.stats.nonzero_qp_deltas, 1);
         walker.delta_qp(&mut cabac, current)?;
@@ -4353,7 +4358,7 @@ mod tests {
         };
         walker.begin_qp_group(following)?;
         walker.initialize_cells(following, 1, false)?;
-        assert_eq!(walker.frame.cell(0, 8)?.qp, 29);
+        assert_eq!(walker.frame.cell(0, 8)?.qp(), 29);
         assert_eq!(budget, 0);
         Ok(())
     }
@@ -4512,7 +4517,7 @@ mod tests {
         assert_eq!(serial.planes[0][16 * 48 + 31], 64);
         assert_eq!(serial.stats.pcm_units, 3);
         assert_eq!(serial.stats.coding_units, 6);
-        assert_eq!(serial.cell(16, 16)?.mode, Some(IntraMode::new(34)?));
+        assert_eq!(serial.cell(16, 16)?.mode(), Some(IntraMode::new(34)?));
         for threads in [2, 4, 8] {
             let hook = std::sync::Arc::new(TestHook::new(TestFault::None, true));
             let mut frame = Frame::new(&input, 0, usize::MAX)?;
@@ -4716,14 +4721,14 @@ mod tests {
                             plane.fill(255);
                         }
                         for cell in &mut frame.cells {
-                            cell.slice = 1;
-                            cell.reconstructed = 7;
-                            cell.mode = Some(IntraMode::new(34)?);
-                            cell.depth = 3;
-                            cell.qp = 51;
-                            cell.edges = 3;
-                            cell.transform_edges = 3;
-                            cell.protected = true;
+                            cell.set_slice(1);
+                            cell.set_reconstructed(7);
+                            cell.set_mode(Some(IntraMode::new(34)?));
+                            cell.set_depth(3);
+                            cell.set_qp(51);
+                            cell.set_edges(3);
+                            cell.set_transform_edges(3);
+                            cell.set_protected(true);
                         }
                         for ctu in &mut frame.filter_ctus {
                             ctu.seen = true;
@@ -5174,10 +5179,10 @@ mod tests {
                             plane.fill(u16::MAX);
                         }
                         for cell in &mut frame.cells {
-                            cell.slice = 1;
-                            cell.reconstructed = 7;
-                            cell.mode = Some(IntraMode::new(34)?);
-                            cell.protected = true;
+                            cell.set_slice(1);
+                            cell.set_reconstructed(7);
+                            cell.set_mode(Some(IntraMode::new(34)?));
+                            cell.set_protected(true);
                         }
                     }
                 }
@@ -5459,16 +5464,16 @@ mod tests {
     fn assert_same_tiles(actual: &Frame, expected: &Frame) {
         let cell = |c: &Cell| {
             (
-                c.mode,
-                c.skipped,
-                c.luma_residual,
-                c.depth,
-                c.reconstructed,
-                c.qp,
-                c.slice,
-                c.edges,
-                c.transform_edges,
-                c.protected,
+                c.mode(),
+                c.skipped(),
+                c.luma_residual(),
+                c.depth(),
+                c.reconstructed(),
+                c.qp(),
+                c.slice(),
+                c.edges(),
+                c.transform_edges(),
+                c.protected(),
             )
         };
         let ctu =
@@ -5639,7 +5644,7 @@ mod tests {
                     frame
                         .cells
                         .iter()
-                        .all(|cell| cell.slice == 0 && cell.mode.is_none())
+                        .all(|cell| cell.slice() == 0 && cell.mode().is_none())
                 );
                 assert!(frame.filter_ctus.iter().all(|ctu| !ctu.seen));
                 let result = super::super::caught(|| {
@@ -5758,7 +5763,7 @@ mod tests {
             frame
                 .cells
                 .iter()
-                .all(|cell| cell.reconstructed == 0 && cell.mode.is_none())
+                .all(|cell| cell.reconstructed() == 0 && cell.mode().is_none())
         );
         let mut budget = BUDGET;
         frame.decode(inputs[0], &mut budget, 0, usize::MAX)?;
@@ -5814,14 +5819,19 @@ mod tests {
                 for plane in &mut frame.planes {
                     plane.fill(0x3ff);
                 }
-                frame.cells.fill(super::super::Cell {
-                    reconstructed: 7,
-                    slice: 9,
-                    depth: 3,
-                    qp: 40,
+                frame.cells.fill(Cell::from(Fields {
+                    mode: None,
+                    motion: None,
                     skipped: true,
-                    ..super::super::Cell::empty()
-                });
+                    luma_residual: false,
+                    depth: 3,
+                    reconstructed: 7,
+                    qp: 40,
+                    slice: 9,
+                    edges: 0,
+                    transform_edges: 0,
+                    protected: false,
+                }));
                 for ctu in &mut frame.filter_ctus {
                     ctu.seen = true;
                 }
@@ -6080,7 +6090,7 @@ mod tests {
             }
             for y in (0..16).step_by(4) {
                 for x in (0..16).step_by(4) {
-                    cell_mut(&mut frame, x, y)?.protected = protected;
+                    cell_mut(&mut frame, x, y)?.set_protected(protected);
                 }
             }
             frame.finalize(0, usize::MAX)?;
@@ -6132,7 +6142,7 @@ mod tests {
                 class: 0,
             };
         }
-        cell_mut(&mut frame, 0, 0)?.protected = true;
+        cell_mut(&mut frame, 0, 0)?.set_protected(true);
         frame.finalize(0, usize::MAX)?;
         assert_eq!(frame.planes[0][0], 100);
         assert_eq!(frame.planes[0][4], 102);
