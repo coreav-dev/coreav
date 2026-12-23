@@ -664,9 +664,10 @@ impl<'a> Filter<'a> {
     ) -> Result<usize> {
         let missing = Error::Internal("sao_source");
         let above = above.get_mut(component).ok_or(missing)?;
-        let width = self.info.width as usize / if component == 0 { 1 } else { 2 };
-        let start = rows.start * plane.len() / self.info.height as usize;
-        let end = rows.end * plane.len() / self.info.height as usize;
+        let scale = if component == 0 { 1 } else { 2 };
+        let width = self.info.width as usize / scale;
+        let start = rows.start / scale * width;
+        let end = rows.end / scale * width;
         let kept = if start == 0 { 0 } else { width };
         let edges = |ctu: &Ctu| ctu.sao.get(component).is_some_and(|sao| sao.kind > 1);
         if self.row_ctus(rows.start)?.iter().any(edges) {
