@@ -61,7 +61,7 @@ pub use inter::InterSupport;
 #[cfg(feature = "native-hevc")]
 pub use inter::{
     InterPrediction, MotionVector, PredictionWeight, RefPlane, interpolate_inter,
-    interpolate_inter_with_rows, predict_bi, predict_uni, weight_bi, weight_uni,
+    interpolate_inter_with_rows, predict_bi, predict_inter_uni, predict_uni, weight_bi, weight_uni,
 };
 #[cfg(all(feature = "native-hevc", feature = "test-support"))]
 #[doc(hidden)]
@@ -97,6 +97,8 @@ pub const SCRATCH_BYTES: usize = {
     any(feature = "scalar", not(target_arch = "x86_64"))
 ))]
 extern crate std;
+#[cfg(all(test, feature = "native-hevc"))]
+mod inter_adversarial_tests;
 #[cfg(all(test, feature = "native-hevc"))]
 mod inter_tests;
 #[cfg(all(test, feature = "native-hevc"))]

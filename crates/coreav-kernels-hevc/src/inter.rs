@@ -520,38 +520,165 @@ mod tests {
     }
 }
 
+/// Interpolates one predictor and rounds and clips it to samples with the
+/// default weighting of H.265 equation 8-262.
+///
+/// The result equals `interpolate_inter_with_rows` into `predictor` followed by
+/// `predict_uni`, including every rejection. `predictor` must hold the output's
+/// width times height values and `rows` at least 512; both may be overwritten.
+/// Output padding and outputs on rejected inputs are unchanged.
+pub fn predict_inter_uni(
+    config: InterPrediction,
+    reference: RefPlane<'_>,
+    output: RectMut<'_, u16>,
+    predictor: &mut [i32],
+    rows: &mut [i32],
+) -> Result<(), Error> {
+    let rows = rows.get_mut(..512).ok_or(Error::Buffer)?;
+    let length = output
+        .width
+        .checked_mul(output.height)
+        .ok_or(Error::Buffer)?;
+    let predictor = predictor.get_mut(..length).ok_or(Error::Buffer)?;
+    interpolate_into(
+        config,
+        reference,
+        Target::Samples(output, predictor),
+        true,
+        Some(rows),
+    )
+}
+
+fn validate_support(
+    config: InterPrediction,
+    reference: RefPlane<'_>,
+    support: &InterSupport,
+) -> Result<(), Error> {
+    let row = |y: usize, first: usize, last: usize| {
+        let begin = y.checked_mul(reference.stride)?;
+        reference
+            .data
+            .get(begin.checked_add(first)?..=begin.checked_add(last)?)
+    };
+    for y in support.rows() {
+        let samples = row(y, support.first[0], support.last[0]).ok_or(Error::Buffer)?;
+        if crate::domain::exceeds(samples, config.depth.max_sample()) {
+            return Err(Error::Sample);
+        }
+    }
+    for y in support.rows() {
+        row(y, 0, reference.width - 1).ok_or(Error::Buffer)?;
+    }
+    Ok(())
+}
+
+fn interpolate_then_round(
+    config: InterPrediction,
+    reference: RefPlane<'_>,
+    samples: RectMut<'_, u16>,
+    predictor: &mut [i32],
+    row_storage: Option<&mut [i32]>,
+) -> Result<(), Error> {
+    let (width, height) = (samples.width, samples.height);
+    interpolate(
+        config,
+        reference,
+        RectMut::new(predictor, width, width, height)?,
+        false,
+        row_storage,
+    )?;
+    predict_uni(
+        config.depth,
+        Rect::new(predictor, width, width, height)?,
+        samples,
+    )
+}
+
+enum Target<'a> {
+    Predictor(RectMut<'a, i32>),
+    Samples(RectMut<'a, u16>, &'a mut [i32]),
+}
+
+#[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
+const EDGE_BAND: usize = 32;
+
+#[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
+const VECTOR_SCRATCH_BYTES: usize = core::mem::size_of::<[[u16; 71]; EDGE_BAND + 7]>()
+    + core::mem::size_of::<[&[u16]; 71]>()
+    + crate::simd::BLOCK_SCRATCH_BYTES;
+
+#[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
+const _: () = assert!(VECTOR_SCRATCH_BYTES <= crate::SCRATCH_BYTES);
+
+#[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
+impl Target<'_> {
+    fn band(&mut self, first: usize, rows: usize) -> Result<crate::simd::Block<'_>, Error> {
+        Ok(match self {
+            Self::Predictor(output) => crate::simd::Block::Predictor(RectMut::new(
+                output
+                    .data
+                    .get_mut(first * output.stride..)
+                    .ok_or(Error::Buffer)?,
+                output.stride,
+                output.width,
+                rows,
+            )?),
+            Self::Samples(output, _) => crate::simd::Block::Samples(RectMut::new(
+                output
+                    .data
+                    .get_mut(first * output.stride..)
+                    .ok_or(Error::Buffer)?,
+                output.stride,
+                output.width,
+                rows,
+            )?),
+        })
+    }
+}
+
 fn interpolate(
     config: InterPrediction,
     reference: RefPlane<'_>,
     output: RectMut<'_, i32>,
+    automatic: bool,
+    row_storage: Option<&mut [i32]>,
+) -> Result<(), Error> {
+    interpolate_into(
+        config,
+        reference,
+        Target::Predictor(output),
+        automatic,
+        row_storage,
+    )
+}
+
+fn interpolate_into(
+    config: InterPrediction,
+    reference: RefPlane<'_>,
+    target: Target<'_>,
     _automatic: bool,
     row_storage: Option<&mut [i32]>,
 ) -> Result<(), Error> {
     #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
     let vector = _automatic.then(crate::simd::Avx2::detect).flatten();
-    let support = config.support(
-        reference.width,
-        reference.height,
-        output.width,
-        output.height,
-    )?;
+    #[cfg(any(feature = "scalar", not(target_arch = "x86_64")))]
+    let vector: Option<()> = None;
+    let target = match target {
+        Target::Samples(samples, predictor) if vector.is_none() => {
+            return interpolate_then_round(config, reference, samples, predictor, row_storage);
+        }
+        target => target,
+    };
+    let (width, height) = match &target {
+        Target::Predictor(output) => (output.width, output.height),
+        Target::Samples(output, _) => (output.width, output.height),
+    };
+    let support = config.support(reference.width, reference.height, width, height)?;
     let [phase_x, phase_y] = support.phase;
     let [x_start, y_start] = support.start;
     #[cfg(hevc_thread_diagnostics)]
     if let Some(observer) = reference.read_observer {
         observer(*support.rows().start(), *support.rows().end());
-    }
-    for y in support.rows() {
-        let begin = y * reference.stride;
-        let left = support.first[0];
-        let right = support.last[0];
-        let row = reference
-            .data
-            .get(begin + left..=begin + right)
-            .ok_or(Error::Buffer)?;
-        if crate::domain::exceeds(row, config.depth.max_sample()) {
-            return Err(Error::Sample);
-        }
     }
     let first_shift = config.depth.bits() - 8;
     let internal_shift = 14 - config.depth.bits();
@@ -565,6 +692,78 @@ fn interpolate(
     } else {
         coefficients(config.component, phase_y)?
     };
+    let source_width = width + x_filter.len().saturating_sub(1);
+    let consecutive = x_start >= 0 && x_start + source_width as i64 <= reference.width as i64;
+    #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
+    let target = 'vector: {
+        let Some(vector) = vector else {
+            break 'vector target;
+        };
+        let mut target = target;
+        let taps = y_filter.len().saturating_sub(1);
+        let row = |offset: usize| -> Option<&[u16]> {
+            let row = (y_start + offset as i64).clamp(0, reference.height as i64 - 1) as usize;
+            let begin = row.checked_mul(reference.stride)?;
+            reference
+                .data
+                .get(begin..begin.checked_add(reference.width)?)
+        };
+        if consecutive {
+            let mut sources: [&[u16]; 71] = [&[]; 71];
+            for (offset, source) in sources.iter_mut().enumerate().take(height + taps) {
+                let Some(samples) = row(offset)
+                    .and_then(|row| row.get(x_start as usize..x_start as usize + source_width))
+                else {
+                    break 'vector target;
+                };
+                *source = samples;
+            }
+            return vector.interpolate_block(
+                sources.get(..height + taps).ok_or(Error::Buffer)?,
+                x_filter,
+                y_filter,
+                config.depth,
+                target.band(0, height)?,
+            );
+        }
+        if validate_support(config, reference, &support).is_err() {
+            break 'vector target;
+        }
+        let mut storage = [[0; 71]; EDGE_BAND + 7];
+        for first in (0..height).step_by(EDGE_BAND) {
+            let rows = EDGE_BAND.min(height - first);
+            let mut sources: [&[u16]; EDGE_BAND + 7] = [&[]; EDGE_BAND + 7];
+            for ((offset, source), padded) in sources
+                .iter_mut()
+                .enumerate()
+                .zip(storage.iter_mut())
+                .take(rows + taps)
+            {
+                let samples = row(first + offset).ok_or(Error::Buffer)?;
+                let padded = padded.get_mut(..source_width).ok_or(Error::Buffer)?;
+                for (x, value) in padded.iter_mut().enumerate() {
+                    let column = (x_start + x as i64).clamp(0, reference.width as i64 - 1);
+                    *value = *samples.get(column as usize).ok_or(Error::Buffer)?;
+                }
+                *source = padded;
+            }
+            vector.interpolate_block(
+                sources.get(..rows + taps).ok_or(Error::Buffer)?,
+                x_filter,
+                y_filter,
+                config.depth,
+                target.band(first, rows)?,
+            )?;
+        }
+        return Ok(());
+    };
+    let output = match target {
+        Target::Predictor(output) => output,
+        Target::Samples(samples, predictor) => {
+            return interpolate_then_round(config, reference, samples, predictor, row_storage);
+        }
+    };
+    validate_support(config, reference, &support)?;
     let mut owned;
     let mut columns;
     let mut source;
@@ -584,8 +783,6 @@ fn interpolate(
             owned.rows.as_flattened_mut(),
         )
     };
-    let source_width = output.width + x_filter.len().saturating_sub(1);
-    let consecutive = x_start >= 0 && x_start + source_width as i64 <= reference.width as i64;
     if !consecutive {
         for (x, column) in columns.iter_mut().take(source_width).enumerate() {
             *column = (x_start + x as i64).clamp(0, reference.width as i64 - 1) as usize;
@@ -626,13 +823,6 @@ fn interpolate(
                     *value = i32::from(sample) << internal_shift;
                 }
             } else {
-                #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
-                if let Some(vector) = vector {
-                    vector.horizontal(input, x_filter, first_shift, row)?;
-                } else {
-                    horizontal_row(input, x_filter, first_shift, row)?;
-                }
-                #[cfg(any(feature = "scalar", not(target_arch = "x86_64")))]
                 horizontal_row(input, x_filter, first_shift, row)?;
             }
             next_row += 1;
@@ -650,13 +840,6 @@ fn interpolate(
             let begin = ((y + j) % 8) * 64;
             *row = intermediate.get(begin..begin + 64).ok_or(Error::Buffer)?;
         }
-        #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
-        if let Some(vector) = vector {
-            vector.vertical(&rows, y_filter, destination)?;
-        } else {
-            vertical_row(&rows, y_filter, destination)?;
-        }
-        #[cfg(any(feature = "scalar", not(target_arch = "x86_64")))]
         vertical_row(&rows, y_filter, destination)?;
     }
     Ok(())
@@ -830,53 +1013,72 @@ fn combine(
     }
     #[cfg(any(feature = "scalar", not(target_arch = "x86_64")))]
     scalar_validation()?;
-    let width = output.width;
-    let height = output.height;
     let shift = weight.denom + 14 - depth.bits();
     let offset = i32::from(weight.offset) << (depth.bits() - 8);
-    let first_weight = i32::from(weight.weight);
-    if let Some((other_weight, other)) = second {
-        let second_weight = i32::from(other_weight.weight);
+    let combine = if let Some((other_weight, _)) = second {
         let other_offset = i32::from(other_weight.offset) << (depth.bits() - 8);
-        let bias = (offset + other_offset + 1) << shift;
-        for ((first, other), output) in first
-            .data
-            .chunks(first.stride)
-            .zip(other.data.chunks(other.stride))
-            .zip(output.data.chunks_mut(output.stride))
-            .take(height)
-        {
-            for ((&first, &other), output) in first
-                .get(..width)
-                .ok_or(Error::Buffer)?
-                .iter()
-                .zip(other.get(..width).ok_or(Error::Buffer)?)
-                .zip(output.get_mut(..width).ok_or(Error::Buffer)?)
-            {
-                let sample = (first * first_weight + other * second_weight + bias) >> (shift + 1);
-                *output = sample.clamp(0, max_sample) as u16;
-            }
+        Combine {
+            weights: [i32::from(weight.weight), i32::from(other_weight.weight)],
+            add: (offset + other_offset + 1) << shift,
+            shift: shift + 1,
+            offset: 0,
+            maximum: max_sample,
         }
     } else {
-        let rounding = 1 << (shift - 1);
-        for (first, output) in first
-            .data
-            .chunks(first.stride)
-            .zip(output.data.chunks_mut(output.stride))
-            .take(height)
-        {
-            for (&first, output) in first
-                .get(..width)
-                .ok_or(Error::Buffer)?
-                .iter()
-                .zip(output.get_mut(..width).ok_or(Error::Buffer)?)
-            {
-                let sample = ((first * first_weight + rounding) >> shift) + offset;
-                *output = sample.clamp(0, max_sample) as u16;
+        Combine {
+            weights: [i32::from(weight.weight), 0],
+            add: 1 << (shift - 1),
+            shift,
+            offset,
+            maximum: max_sample,
+        }
+    };
+    let second = second.map(|(_, other)| other);
+    #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
+    if let Some(vector) = super::simd::Avx2::detect() {
+        return vector.combine(combine, first, second, output);
+    }
+    let width = output.width;
+    let mut seconds = second.map(|other| other.data.chunks(other.stride));
+    for (first, output) in first
+        .data
+        .chunks(first.stride)
+        .zip(output.data.chunks_mut(output.stride))
+        .take(output.height)
+    {
+        let first = first.get(..width).ok_or(Error::Buffer)?;
+        let output = output.get_mut(..width).ok_or(Error::Buffer)?;
+        if let Some(rows) = seconds.as_mut() {
+            let other = rows
+                .next()
+                .and_then(|row| row.get(..width))
+                .ok_or(Error::Buffer)?;
+            for ((&first, &other), output) in first.iter().zip(other).zip(output) {
+                *output = combine.sample(first, other);
+            }
+        } else {
+            for (&first, output) in first.iter().zip(output) {
+                *output = combine.sample(first, 0);
             }
         }
     }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Combine {
+    pub(crate) weights: [i32; 2],
+    pub(crate) add: i32,
+    pub(crate) shift: u8,
+    pub(crate) offset: i32,
+    pub(crate) maximum: i32,
+}
+
+impl Combine {
+    pub(crate) fn sample(self, first: i32, second: i32) -> u16 {
+        let sum = first * self.weights[0] + second * self.weights[1] + self.add;
+        ((sum >> self.shift) + self.offset).clamp(0, self.maximum) as u16
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
