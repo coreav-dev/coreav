@@ -5,6 +5,7 @@ import pathlib
 import platform
 import re
 import statistics
+import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -76,10 +77,14 @@ def main():
                 if args.count != '1':
                     continue
                 count = out / f'{identity}-{arm}.callgrind'
-                stdout, _ = ref.command(['taskset', '-c', str(cpu), 'valgrind', '--tool=callgrind',
-                    '--error-exitcode=99', '--cache-sim=no', '--branch-sim=no', '--collect-jumps=no',
-                    '--dump-instr=no', f'--callgrind-out-file={count}', binaries[arm], source, 'decode', '1'],
-                    timeout=7200)
+                try:
+                    stdout, _ = ref.command(['taskset', '-c', str(cpu), 'valgrind', '--tool=callgrind',
+                        '--error-exitcode=99', '--cache-sim=no', '--branch-sim=no', '--collect-jumps=no',
+                        '--dump-instr=no', f'--callgrind-out-file={count}', binaries[arm], source, 'decode', '1'],
+                        timeout=7200)
+                except subprocess.CalledProcessError as error:
+                    row['arms'][arm]['count_failure'] = (error.stderr or b'').decode(errors='replace')[-2000:]
+                    continue
                 ref.check_work('coreav', stdout, frames)
                 text = count.read_text()
                 total = re.search(r'^summary: (\d+)\s*$', text, re.M)
