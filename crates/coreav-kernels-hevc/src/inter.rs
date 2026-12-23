@@ -119,6 +119,15 @@ impl InterSupport {
     pub fn rows(self) -> core::ops::RangeInclusive<usize> {
         self.first[1]..=self.last[1]
     }
+
+    /// The horizontal and vertical filters; no coefficients at a full-sample position.
+    fn filters(&self, component: Component) -> Result<[&'static [i32]; 2], Error> {
+        let [x, y] = self.phase.map(|phase| match phase {
+            0 => Ok(&[][..]),
+            _ => coefficients(component, phase),
+        });
+        Ok([x?, y?])
+    }
 }
 
 impl InterPrediction {
@@ -621,15 +630,21 @@ enum Target<'a> {
 const EDGE_BAND: usize = 32;
 
 #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
-const VECTOR_SCRATCH_BYTES: usize = core::mem::size_of::<[[u16; 71]; EDGE_BAND + 7]>()
-    + core::mem::size_of::<[&[u16]; 71]>()
-    + crate::simd::BLOCK_SCRATCH_BYTES;
+const VECTOR_SCRATCH_BYTES: usize =
+    core::mem::size_of::<[[u16; 71]; EDGE_BAND + 7]>() + crate::simd::BLOCK_SCRATCH_BYTES;
 
 #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
 const _: () = assert!(VECTOR_SCRATCH_BYTES <= crate::SCRATCH_BYTES);
 
-#[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
 impl Target<'_> {
+    fn size(&self) -> (usize, usize) {
+        match self {
+            Self::Predictor(output) => (output.width, output.height),
+            Self::Samples(output, _) => (output.width, output.height),
+        }
+    }
+
+    #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
     fn band(&mut self, first: usize, rows: usize) -> Result<crate::simd::Block<'_>, Error> {
         Ok(match self {
             Self::Predictor(output) => crate::simd::Block::Predictor(RectMut::new(
@@ -652,6 +667,57 @@ impl Target<'_> {
             )?),
         })
     }
+}
+
+/// Interpolates a block whose filter support crosses the edge of the reference, from copies of
+/// the clamped source rows.
+#[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
+#[inline(never)]
+fn interpolate_edge(
+    vector: crate::simd::Avx2,
+    config: InterPrediction,
+    reference: RefPlane<'_>,
+    support: &InterSupport,
+    mut target: Target<'_>,
+) -> Result<(), Error> {
+    let (width, height) = target.size();
+    let [x_filter, y_filter] = support.filters(config.component)?;
+    let [x_start, y_start] = support.start;
+    let source_width = width + x_filter.len().saturating_sub(1);
+    let taps = y_filter.len().saturating_sub(1);
+    let [left, right] = [support.first[0], support.last[0]];
+    let before = (left as i64 - x_start).clamp(0, source_width as i64 - 1) as usize;
+    let mut storage = [0; 71 * (EDGE_BAND + 7)];
+    for first in (0..height).step_by(EDGE_BAND) {
+        let rows = EDGE_BAND.min(height - first);
+        for (offset, padded) in storage.chunks_exact_mut(71).enumerate().take(rows + taps) {
+            let row = y_start + (first + offset) as i64;
+            let row = row.clamp(0, reference.height as i64 - 1) as usize * reference.stride;
+            let samples = reference
+                .data
+                .get(row + left..=row + right)
+                .ok_or(Error::Buffer)?;
+            let [Some(&start), Some(&end)] = [samples.first(), samples.last()] else {
+                return Err(Error::Buffer);
+            };
+            let padded = padded.get_mut(..source_width).ok_or(Error::Buffer)?;
+            let (lead, rest) = padded.split_at_mut_checked(before).ok_or(Error::Buffer)?;
+            let (middle, tail) = rest
+                .split_at_mut_checked(samples.len())
+                .ok_or(Error::Buffer)?;
+            lead.fill(start);
+            middle.copy_from_slice(samples);
+            tail.fill(end);
+        }
+        vector.interpolate_block(
+            crate::simd::Source::new(&storage, 71, source_width, rows + taps)?,
+            x_filter,
+            y_filter,
+            config.depth,
+            target.band(first, rows)?,
+        )?;
+    }
+    Ok(())
 }
 
 fn interpolate(
@@ -687,12 +753,8 @@ fn interpolate_into(
         }
         target => target,
     };
-    let (width, height) = match &target {
-        Target::Predictor(output) => (output.width, output.height),
-        Target::Samples(output, _) => (output.width, output.height),
-    };
+    let (width, height) = target.size();
     let support = config.support(reference.width, reference.height, width, height)?;
-    let [phase_x, phase_y] = support.phase;
     let [x_start, y_start] = support.start;
     #[cfg(hevc_thread_diagnostics)]
     if let Some(observer) = reference.read_observer {
@@ -700,81 +762,44 @@ fn interpolate_into(
     }
     let first_shift = config.depth.bits() - 8;
     let internal_shift = 14 - config.depth.bits();
-    let x_filter = if phase_x == 0 {
-        &[][..]
-    } else {
-        coefficients(config.component, phase_x)?
-    };
-    let y_filter = if phase_y == 0 {
-        &[][..]
-    } else {
-        coefficients(config.component, phase_y)?
-    };
+    let [x_filter, y_filter] = support.filters(config.component)?;
     let source_width = width + x_filter.len().saturating_sub(1);
     let consecutive = x_start >= 0 && x_start + source_width as i64 <= reference.width as i64;
     #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
     let target = 'vector: {
+        use crate::simd::Source;
+
         let Some(vector) = vector else {
             break 'vector target;
         };
         let mut target = target;
-        let taps = y_filter.len().saturating_sub(1);
-        let row = |offset: usize| -> Option<&[u16]> {
-            let row = (y_start + offset as i64).clamp(0, reference.height as i64 - 1) as usize;
-            let begin = row.checked_mul(reference.stride)?;
-            reference
-                .data
-                .get(begin..begin.checked_add(reference.width)?)
-        };
-        if consecutive {
-            let mut sources: [&[u16]; 71] = [&[]; 71];
-            for (offset, source) in sources.iter_mut().enumerate().take(height + taps) {
-                let Some(samples) = row(offset)
-                    .and_then(|row| row.get(x_start as usize..x_start as usize + source_width))
-                else {
-                    break 'vector target;
-                };
-                *source = samples;
-            }
-            let sources = sources.get(..height + taps).ok_or(Error::Buffer)?;
-            let output = target.band(0, height)?;
+        let source_rows = height + y_filter.len().saturating_sub(1);
+        if consecutive && y_start >= 0 && y_start + source_rows as i64 <= reference.height as i64 {
+            let source = (y_start as usize)
+                .checked_mul(reference.stride)
+                .and_then(|row| reference.data.get(row.checked_add(x_start as usize)?..))
+                .ok_or(Error::Buffer)
+                .and_then(|data| Source::new(data, reference.stride, source_width, source_rows));
+            let Ok(source) = source else {
+                break 'vector target;
+            };
             if reference.fits(config.depth) {
-                vector.prefetch(sources);
-            } else if vector.exceeds(sources, config.depth) {
+                vector.prefetch(source);
+            } else if vector.exceeds(source, config.depth) {
                 return Err(Error::Sample);
             }
-            return vector.interpolate_block(sources, x_filter, y_filter, config.depth, output);
+            return vector.interpolate_block(
+                source,
+                x_filter,
+                y_filter,
+                config.depth,
+                target.band(0, height)?,
+            );
         }
         if validate_support(config, reference, &support).is_err() {
             break 'vector target;
         }
-        let mut storage = [[0; 71]; EDGE_BAND + 7];
-        for first in (0..height).step_by(EDGE_BAND) {
-            let rows = EDGE_BAND.min(height - first);
-            let mut sources: [&[u16]; EDGE_BAND + 7] = [&[]; EDGE_BAND + 7];
-            for ((offset, source), padded) in sources
-                .iter_mut()
-                .enumerate()
-                .zip(storage.iter_mut())
-                .take(rows + taps)
-            {
-                let samples = row(first + offset).ok_or(Error::Buffer)?;
-                let padded = padded.get_mut(..source_width).ok_or(Error::Buffer)?;
-                for (x, value) in padded.iter_mut().enumerate() {
-                    let column = (x_start + x as i64).clamp(0, reference.width as i64 - 1);
-                    *value = *samples.get(column as usize).ok_or(Error::Buffer)?;
-                }
-                *source = padded;
-            }
-            vector.interpolate_block(
-                sources.get(..rows + taps).ok_or(Error::Buffer)?,
-                x_filter,
-                y_filter,
-                config.depth,
-                target.band(first, rows)?,
-            )?;
-        }
-        return Ok(());
+        return interpolate_edge(vector, config, reference, &support, target);
     };
     let output = match target {
         Target::Predictor(output) => output,

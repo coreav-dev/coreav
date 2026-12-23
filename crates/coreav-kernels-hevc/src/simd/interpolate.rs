@@ -1,5 +1,5 @@
 use super::Avx2;
-use crate::{BitDepth, Error, RectMut};
+use crate::{BitDepth, Error, RectMut, domain::check_rectangle};
 use core::arch::x86_64::*;
 
 const WIDTH: usize = 64;
@@ -13,35 +13,67 @@ pub(crate) enum Block<'a> {
     Samples(RectMut<'a, u16>),
 }
 
+/// `rows` rows of `width` samples whose starts are `stride` samples apart, all inside `data`.
+#[derive(Clone, Copy)]
+pub(crate) struct Source<'a> {
+    data: &'a [u16],
+    stride: usize,
+    width: usize,
+    rows: usize,
+}
+
+impl<'a> Source<'a> {
+    #[inline]
+    pub(crate) fn new(
+        data: &'a [u16],
+        stride: usize,
+        width: usize,
+        rows: usize,
+    ) -> Result<Self, Error> {
+        check_rectangle(data.len(), stride, width, rows)?;
+        Ok(Self {
+            data,
+            stride,
+            width,
+            rows,
+        })
+    }
+
+    #[inline]
+    fn iter(self) -> impl Iterator<Item = &'a [u16]> {
+        self.data
+            .chunks(self.stride)
+            .take(self.rows)
+            .filter_map(move |row| row.get(..self.width))
+    }
+}
+
 impl Avx2 {
     /// Reports whether any sample is above the bit depth's maximum.
-    pub(crate) fn exceeds(self, rows: &[&[u16]], depth: BitDepth) -> bool {
-        unsafe { exceeds(rows, depth.max_sample()) }
+    pub(crate) fn exceeds(self, source: Source<'_>, depth: BitDepth) -> bool {
+        unsafe { exceeds(source, depth.max_sample()) }
     }
 
     /// Asks for the cache lines of a block before filtering starts to wait for them one by one.
     #[inline(always)]
-    pub(crate) fn prefetch(self, rows: &[&[u16]]) {
-        for row in rows {
-            let [Some(first), Some(last)] = [row.first(), row.last()] else {
-                continue;
-            };
-            unsafe {
-                _mm_prefetch::<_MM_HINT_T0>(core::ptr::from_ref(first).cast());
-                _mm_prefetch::<_MM_HINT_T0>(core::ptr::from_ref(last).cast());
+    pub(crate) fn prefetch(self, source: Source<'_>) {
+        let fetch = |at: usize| {
+            let line = source.data.as_ptr().wrapping_add(at);
+            unsafe { _mm_prefetch::<_MM_HINT_T0>(line.cast()) };
+        };
+        for row in 0..source.rows {
+            let start = row * source.stride;
+            for x in (0..source.width - 1).step_by(32) {
+                fetch(start + x);
             }
-            if row.len() > 33 {
-                for line in row.iter().skip(32).step_by(32) {
-                    unsafe { _mm_prefetch::<_MM_HINT_T0>(core::ptr::from_ref(line).cast()) };
-                }
-            }
+            fetch(start + source.width - 1);
         }
     }
 
     /// Filters source samples that fit `depth`.
     pub(crate) fn interpolate_block(
         self,
-        sources: &[&[u16]],
+        source: Source<'_>,
         x_filter: &[i32],
         y_filter: &[i32],
         depth: BitDepth,
@@ -61,9 +93,9 @@ impl Avx2 {
         {
             return Err(Error::Buffer);
         }
-        let source_width = width + x_filter.len().saturating_sub(1);
-        let source_rows = height + y_filter.len().saturating_sub(1);
-        if sources.len() != source_rows || sources.iter().any(|row| row.len() != source_width) {
+        if source.width != width + x_filter.len().saturating_sub(1)
+            || source.rows != height + y_filter.len().saturating_sub(1)
+        {
             return Err(Error::Buffer);
         }
         let taps = Taps {
@@ -83,7 +115,7 @@ impl Avx2 {
                     shift: internal_shift,
                     maximum: 0,
                 };
-                unsafe { block(sources, taps, out) };
+                unsafe { block(source, taps, out) };
             }
             Block::Samples(output) => {
                 let out = Out {
@@ -93,7 +125,7 @@ impl Avx2 {
                     shift: internal_shift,
                     maximum: (1 << (14 - internal_shift)) - 1,
                 };
-                unsafe { block(sources, taps, out) };
+                unsafe { block(source, taps, out) };
             }
         }
         Ok(())
@@ -101,11 +133,11 @@ impl Avx2 {
 }
 
 #[target_feature(enable = "avx2")]
-unsafe fn exceeds(rows: &[&[u16]], maximum: u16) -> bool {
+unsafe fn exceeds(source: Source<'_>, maximum: u16) -> bool {
     let mut wide = _mm256_setzero_si256();
     let mut narrow = _mm_setzero_si128();
     let mut tail = 0;
-    for row in rows {
+    for row in source.iter() {
         let mut groups = row.chunks_exact(16);
         for group in groups.by_ref() {
             let samples = unsafe { _mm256_loadu_si256(group.as_ptr().cast()) };
@@ -253,21 +285,21 @@ impl<E: Element> Out<E> {
 }
 
 #[target_feature(enable = "avx2")]
-unsafe fn block<E: Element>(sources: &[&[u16]], taps: Taps, out: Out<E>) {
+unsafe fn block<E: Element>(source: Source<'_>, taps: Taps, out: Out<E>) {
     match (taps.x_pairs, taps.y_pairs) {
         (0, 0) => {
-            for (y, row) in sources.iter().enumerate() {
+            for (y, row) in source.iter().enumerate() {
                 unsafe { copy_row(row, out, y, taps.internal_shift) };
             }
         }
-        (2, 0) => unsafe { filter::<E, 2, 0>(sources, taps, out) },
-        (4, 0) => unsafe { filter::<E, 4, 0>(sources, taps, out) },
-        (0, 2) => unsafe { filter::<E, 0, 2>(sources, taps, out) },
-        (0, 4) => unsafe { filter::<E, 0, 4>(sources, taps, out) },
-        (2, 2) => unsafe { filter::<E, 2, 2>(sources, taps, out) },
-        (2, 4) => unsafe { filter::<E, 2, 4>(sources, taps, out) },
-        (4, 2) => unsafe { filter::<E, 4, 2>(sources, taps, out) },
-        _ => unsafe { filter::<E, 4, 4>(sources, taps, out) },
+        (2, 0) => unsafe { filter::<E, 2, 0>(source, taps, out) },
+        (4, 0) => unsafe { filter::<E, 4, 0>(source, taps, out) },
+        (0, 2) => unsafe { filter::<E, 0, 2>(source, taps, out) },
+        (0, 4) => unsafe { filter::<E, 0, 4>(source, taps, out) },
+        (2, 2) => unsafe { filter::<E, 2, 2>(source, taps, out) },
+        (2, 4) => unsafe { filter::<E, 2, 4>(source, taps, out) },
+        (4, 2) => unsafe { filter::<E, 4, 2>(source, taps, out) },
+        _ => unsafe { filter::<E, 4, 4>(source, taps, out) },
     }
 }
 
@@ -275,31 +307,31 @@ unsafe fn block<E: Element>(sources: &[&[u16]], taps: Taps, out: Out<E>) {
 /// with `X` pairs of horizontal taps and `Y` pairs of vertical taps.
 #[target_feature(enable = "avx2")]
 unsafe fn filter<E: Element, const X: usize, const Y: usize>(
-    sources: &[&[u16]],
+    source: Source<'_>,
     taps: Taps,
     out: Out<E>,
 ) {
     let mut x = 0;
     while x + 16 <= out.width {
-        unsafe { column16::<E, X, Y>(sources, taps, out, x) };
+        unsafe { column16::<E, X, Y>(source, taps, out, x) };
         x += 16;
     }
     if x + 8 <= out.width {
-        unsafe { column8::<E, X, Y, true>(sources, taps, out, x) };
+        unsafe { column8::<E, X, Y, true>(source, taps, out, x) };
         x += 8;
     }
     if x + 4 <= out.width {
-        unsafe { column8::<E, X, Y, false>(sources, taps, out, x) };
+        unsafe { column8::<E, X, Y, false>(source, taps, out, x) };
         x += 4;
     }
     for x in x..out.width {
-        unsafe { column1::<E, X, Y>(sources, taps, out, x) };
+        unsafe { column1::<E, X, Y>(source, taps, out, x) };
     }
 }
 
 #[target_feature(enable = "avx2")]
 unsafe fn column16<E: Element, const X: usize, const Y: usize>(
-    sources: &[&[u16]],
+    source: Source<'_>,
     taps: Taps,
     out: Out<E>,
     x: usize,
@@ -308,8 +340,9 @@ unsafe fn column16<E: Element, const X: usize, const Y: usize>(
     let weights_y = taps.y.map(|weight| _mm256_set1_epi32(weight));
     let (first, second) = taps.shifts::<X>();
     let mut held = [_mm256_setzero_si256(); TAPS];
-    for (index, row) in sources.iter().enumerate() {
-        let at = row.as_ptr().cast::<i16>().wrapping_add(x);
+    for index in 0..source.rows {
+        let at = source.data.as_ptr().cast::<i16>();
+        let at = at.wrapping_add(index * source.stride + x);
         let line = if X == 0 {
             unsafe { _mm256_loadu_si256(at.cast()) }
         } else {
@@ -355,7 +388,7 @@ unsafe fn column16<E: Element, const X: usize, const Y: usize>(
 /// Filters eight columns, or four when `EIGHT` is false.
 #[target_feature(enable = "avx2")]
 unsafe fn column8<E: Element, const X: usize, const Y: usize, const EIGHT: bool>(
-    sources: &[&[u16]],
+    source: Source<'_>,
     taps: Taps,
     out: Out<E>,
     x: usize,
@@ -364,8 +397,9 @@ unsafe fn column8<E: Element, const X: usize, const Y: usize, const EIGHT: bool>
     let weights_y = taps.y.map(|weight| _mm_set1_epi32(weight));
     let (first, second) = taps.shifts::<X>();
     let mut held = [_mm_setzero_si128(); TAPS];
-    for (index, row) in sources.iter().enumerate() {
-        let at = row.as_ptr().cast::<i16>().wrapping_add(x);
+    for index in 0..source.rows {
+        let at = source.data.as_ptr().cast::<i16>();
+        let at = at.wrapping_add(index * source.stride + x);
         let line = if X == 0 {
             unsafe { load::<EIGHT>(at) }
         } else {
@@ -437,7 +471,7 @@ unsafe fn put<E: Element, const EIGHT: bool>(
 
 #[target_feature(enable = "avx2")]
 unsafe fn column1<E: Element, const X: usize, const Y: usize>(
-    sources: &[&[u16]],
+    source: Source<'_>,
     taps: Taps,
     out: Out<E>,
     x: usize,
@@ -452,7 +486,7 @@ unsafe fn column1<E: Element, const X: usize, const Y: usize>(
             .sum()
     };
     let mut held = [0; TAPS];
-    for (index, row) in sources.iter().enumerate() {
+    for (index, row) in source.iter().enumerate() {
         let mut values = [0; TAPS];
         for (value, &sample) in values.iter_mut().zip(row.iter().skip(x)).take(2 * X.max(1)) {
             *value = i32::from(sample);
