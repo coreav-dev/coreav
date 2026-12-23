@@ -386,6 +386,16 @@ impl Muxer {
         Ok(())
     }
 
+    /// Declares, before any sample is pushed, that every sample of the track
+    /// is a PCM frame of `bytes` bytes, whose size then costs no table memory
+    /// per frame. Chunks close only after a multiple of `group` frames, so a
+    /// reader that takes several frames of a chunk at once takes whole groups.
+    pub fn pcm_frames(&mut self, track: usize, bytes: u32, group: u32) -> Result<(), Error> {
+        self.open()?;
+        let t = self.tracks.get_mut(track).ok_or(Error::NoSuchTrack)?;
+        t.tables.pcm_frames(bytes, group)
+    }
+
     /// Appends one sample to a track, in decode order. Fails when the
     /// output tables of all tracks together exceed
     /// [`Limits::max_table_bytes`], or a value does not fit the tables.
@@ -831,6 +841,48 @@ pub fn audio_sample_entry(
     entry.extend_from_slice(&[0; 4]); // pre_defined, reserved
     entry.extend_from_slice(&(u32::from(rate) << 16).to_be_bytes());
     entry_box(fourcc, entry, children)
+}
+
+/// The `ipcm` sample entry of signed 16-bit little-endian PCM (ISO/IEC
+/// 23003-5 5.1), mono or stereo: for stereo a `chnl` box with the defined
+/// layout 2 (ISO/IEC 14496-12 12.2.4, ISO/IEC 23091-3), then `pcmC` and the
+/// constant bit rate in `btrt`. One MP4 sample is one frame: a value of
+/// every channel.
+pub fn pcm_s16_sample_entry(channels: u8, sample_rate: u32) -> Result<Vec<u8>, Error> {
+    let mut children = Vec::new();
+    match channels {
+        1 => {}
+        2 => children.push(RawBox {
+            kind: FourCc(*b"chnl"),
+            payload: vec![0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0],
+        }),
+        _ => {
+            return Err(Error::Unsupported {
+                reason: "PCM of other than one or two channels",
+            });
+        }
+    }
+    let bit_rate = u32::from(channels)
+        .checked_mul(16)
+        .and_then(|bits| bits.checked_mul(sample_rate))
+        .ok_or(Error::Overflow { offset: 0 })?;
+    children.extend([
+        RawBox {
+            kind: FourCc(*b"pcmC"),
+            payload: vec![0, 0, 0, 0, 1, 16],
+        },
+        RawBox {
+            kind: FourCc(*b"btrt"),
+            payload: [0, bit_rate, bit_rate].map(u32::to_be_bytes).concat(),
+        },
+    ]);
+    audio_sample_entry(
+        FourCc(*b"ipcm"),
+        u16::from(channels),
+        16,
+        sample_rate,
+        &children,
+    )
 }
 
 /// An `esds` payload (ISO/IEC 14496-1 7.2.6.5): an ES descriptor with a

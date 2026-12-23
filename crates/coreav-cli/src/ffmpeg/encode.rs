@@ -343,6 +343,7 @@ pub fn request(
         opus,
         aac,
         mp3,
+        pcm: None,
         aac_mp4_tail: true,
         limit: match (command.frames.limit, command.duration) {
             (Some(frames), _) => Some(coreav_transcode::OutputLimit::Frames(frames)),
@@ -356,7 +357,7 @@ pub fn request(
             )),
             (None, None) => None,
         },
-        copied_audio_bit_rate: audio_encoder.is_none().then(|| {
+        copied_audio_bit_rate: (audio_encoder.is_none() && job.pcm.is_none()).then(|| {
             audio_bitrate
                 .as_deref()
                 .and_then(bits)
@@ -609,7 +610,8 @@ fn check_source(
 }
 
 /// Encodes `video` and copies `audio` into the command's MP4 output, or
-/// encodes the one audio stream with libopus or aac (`audio_encoder`).
+/// encodes the one audio stream with libopus, aac or libmp3lame
+/// (`audio_encoder`), or decodes it to PCM (`pcm`).
 pub fn write(
     command: &Command,
     job: &TranscodeJob,
@@ -652,7 +654,7 @@ pub(super) fn write_inner(
     #[cfg(not(feature = "input-capture"))]
     let _ = capture;
     let input = Path::new(&command.input);
-    let copied = if job.audio_encoder.is_some() {
+    let copied = if job.audio_encoder.is_some() || job.pcm.is_some() {
         &[][..]
     } else {
         &job.audio[..]
@@ -662,6 +664,14 @@ pub(super) fn write_inner(
         .map_err(|_| Refusal::not_native("encoding without the path of the running program"))?;
     let path = PathBuf::from(&command.output);
     let force = super::check_output(command, &path)?;
+    let request = Request {
+        pcm: job
+            .pcm
+            .as_ref()
+            .map(|plan| super::raw_audio::spool(command, plan, &path))
+            .transpose()?,
+        ..request
+    };
     output::to_file(&path, force, |out| {
         let file = FileSource::open(input).map_err(WriteFailure::from)?;
         transcode::make(&request, Some(&this), BufferedSource::new(file), &path, out)
@@ -922,6 +932,7 @@ mod tests {
             video: 0,
             audio: vec![1],
             audio_encoder: Some(audio_encoder),
+            pcm: None,
             reordered: false,
             left_out_covers: Vec::new(),
         }

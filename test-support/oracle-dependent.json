@@ -156,6 +156,11 @@
   "crates/coreav-cli/tests/ffmpeg_pcm.rs": [
     "aac_raw_output_refuses_with_exact_pinned_fallback"
   ],
+  "crates/coreav-cli/tests/ffmpeg_pcm_mp4_video.rs": [
+    "an_opus_source_ends_where_its_edit_does",
+    "pcm_beside_encoded_video_matches_the_pinned_ffmpeg",
+    "unmatched_pcm_beside_video_refuses_without_touching_the_destination"
+  ],
   "crates/coreav-cli/tests/ffmpeg_video_quality.rs": [
     "h264_video_quality_is_ignored",
     "video_quality_refusals_preserve_destinations"

@@ -210,7 +210,9 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
         return Err(unsupported("video cadence needs an AVC replacement"));
     }
     if let Some(a) = &mut replacements.audio {
-        replace::validate_audio(a, limits).map_err(iso)?;
+        if replace::validate_audio(a, limits).map_err(iso)? == replace::EntryCodec::Pcm {
+            return Err(unsupported("a PCM replacement in Matroska output"));
+        }
     }
     let mut replacement_headers = Vec::new();
     if let Some(v) = &replacements.video {

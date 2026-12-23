@@ -66,6 +66,18 @@ coreav ffmpeg -i input.mp4 -c:a libmp3lame -b:a 128k output.mp4
 coreav ffmpeg -i input.mp4 -vn -c:a libmp3lame output.mp4
 ```
 
+### PCM in MP4
+
+`-c:a pcm_s16le` writes signed 16-bit PCM into MP4 beside video encoded with libx264. The PCM needs no external encoder.
+
+```sh
+coreav ffmpeg -i input.mp4 -c:a pcm_s16le output.mp4
+```
+
+The audio must be mono or stereo, start at time 0, and have a sample rate of at most 65,535 Hz. `-ar` and `-ac` are accepted only at the source's rate and channel count. Sources are 16-bit and 24-bit FLAC, qualified MP3 and Opus tracks in MP4, and AAC-LC tracks in MP4 with the `aac` feature. CoreAV's lossy decoders are not bit-exact with FFmpeg's, so PCM from MP3, Opus or AAC can differ in its lowest bits. PCM from an Opus source ends where the source's edit list ends; FFmpeg also writes the samples after it. Trim options, `-frames:v`, a second audio stream and Matroska output are refused. Without video, PCM in MP4 needs mono audio at 48 kHz.
+
+### AVI audio
+
 AVI output also accepts `-c:a pcm_s16le` or `pcm_u8` for mono or stereo audio that this build decodes. MP3 encoding (`-c:a libmp3lame`) needs the opt-in `transcode` feature, absent from default builds, and an external `ffmpeg` program with that encoder. Strict-safe mode refuses this external encoder even when the feature is enabled. AVI output is limited to files smaller than 1 GiB, with fixed-rate, non-reordered, zero-based H.264 video. [The AVI design note](https://github.com/coreav-dev/coreav/blob/main/docs/design/avi-write.md) lists the supported clocks and resource limits.
 
 Any other command line is refused in strict-safe mode, and goes to the real `ffmpeg` otherwise ([strict-safe mode and the fallback](/strict-safe)).

@@ -24,7 +24,9 @@ use coreav_audio::{OutputFormat, SampleFormat, Warning};
 use coreav_decode::ErrorKind;
 use coreav_isobmff::{BufferedSource, FileSource, FourCc, Rational, Source};
 use coreav_isobmff_write::AudioSample;
-use coreav_isobmff_write::mux::{RawBox, audio_sample_entry, esds, mpeg_audio_esds};
+use coreav_isobmff_write::mux::{
+    RawBox, audio_sample_entry, esds, mpeg_audio_esds, pcm_s16_sample_entry,
+};
 use coreav_worker::opus::{
     FRAME_SAMPLES, MAX_BITRATE, MAX_PRE_SKIP, MIN_BITRATE, PacketReader, ReadError, encode_args,
     packets_for,
@@ -34,6 +36,7 @@ use coreav_worker::{ExecLauncher, HugePages};
 use crate::aac::{self, AacAudio};
 use crate::encoder::{EncoderLimits, Process, Sink, command, is_path};
 use crate::mp3::{self, Mp3Audio};
+use crate::pcm::{PcmAudio, RUN_FRAMES};
 use crate::pipeline::{Error, Spool, spool_read};
 
 /// The sample rate of every Opus stream (RFC 7845 section 5.1): the
@@ -141,7 +144,7 @@ pub struct AudioSummary {
     pub sample_rate: u32,
     /// The source stream's channels.
     pub source_channels: u16,
-    /// The encoder: `libopus`, `aac`, or `libmp3lame`.
+    /// The encoder: `libopus`, `aac`, `libmp3lame`, or `pcm_s16le`.
     pub encoder: &'static str,
     /// The output's channels: 1 or 2, the source's.
     pub channels: u8,
@@ -152,7 +155,8 @@ pub struct AudioSummary {
     /// Opus, the source's for AAC and MP3): the decoded stream's.
     pub samples: u64,
     /// Audio packets written: Opus packets of 20 ms, AAC frames of 1,024
-    /// samples, or MP3 frames of 1,152 or 576 samples.
+    /// samples, MP3 frames of 1,152 or 576 samples, or runs of 1,024 PCM
+    /// samples.
     pub packets: u64,
     /// The encoded stream's presentation delay in output samples,
     /// including the MP3 decoder delay, when applicable.
@@ -202,7 +206,7 @@ pub struct EncodedAudio {
     pub(crate) start: u64,
     /// The packets, back to back in `spool`.
     pub(crate) samples: Vec<AudioSample>,
-    pub(crate) spool: Spool,
+    pub(crate) spool: Arc<Spool>,
 }
 
 enum Description {
@@ -211,6 +215,47 @@ enum Description {
 }
 
 impl EncodedAudio {
+    /// PCM the caller decoded, as runs of [`RUN_FRAMES`] frames.
+    pub(crate) fn pcm(audio: &PcmAudio) -> Result<Self, Error> {
+        let frames = u32::try_from(audio.frames).map_err(|_| {
+            Error::Unsupported("more than 2^32 - 1 PCM samples in MP4 output".into())
+        })?;
+        if frames == 0 {
+            return Err(Error::Unsupported("the audio stream has no samples".into()));
+        }
+        let entry = pcm_s16_sample_entry(audio.channels, audio.sample_rate)
+            .map_err(|e| Error::Unsupported(format!("PCM audio in MP4 output: {e}")))?;
+        let run = |duration: u32| AudioSample {
+            size: duration * 2 * u32::from(audio.channels),
+            duration,
+        };
+        let last = frames % RUN_FRAMES;
+        let samples: Vec<_> = std::iter::repeat_n(run(RUN_FRAMES), (frames / RUN_FRAMES) as usize)
+            .chain((last > 0).then(|| run(last)))
+            .collect();
+        Ok(Self {
+            summary: AudioSummary {
+                stream_index: audio.stream_index,
+                codec: audio.codec,
+                sample_rate: audio.sample_rate,
+                source_channels: u16::from(audio.channels),
+                encoder: "pcm_s16le",
+                channels: audio.channels,
+                bitrate: None,
+                samples: audio.frames,
+                packets: u64::try_from(samples.len()).unwrap_or(u64::MAX),
+                pre_skip: 0,
+                #[cfg(feature = "input-capture")]
+                input_capture: None,
+            },
+            description: Description::Mp4 { entry, roll: 0 },
+            timescale: audio.sample_rate,
+            start: 0,
+            samples,
+            spool: Arc::clone(&audio.spool),
+        })
+    }
+
     /// Retains the checked MP3 frames for a bounded, per-frame container writer.
     pub fn mp3_packets(&self, deadline: Instant, max_bytes: usize) -> Result<mp3::Packets, Error> {
         if !matches!(self.description, Description::Mp3(_)) {
@@ -793,7 +838,7 @@ fn encode_with(
             .into_iter()
             .map(|size| AudioSample { size, duration })
             .collect(),
-        spool,
+        spool: Arc::new(spool),
     })
 }
 

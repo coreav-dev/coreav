@@ -6,7 +6,7 @@
 
 use coreav_isobmff::{Error, FourCc, LimitKind, Limits, Source};
 
-use crate::mux::{Edit, RawBox};
+use crate::mux::{Edit, Muxer, RawBox, Sample};
 
 /// One sample of a [`Replacement`], in decode order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,6 +93,7 @@ pub(crate) enum EntryCodec {
     Vp9,
     Opus,
     Aac,
+    Pcm,
 }
 
 impl EntryCodec {
@@ -104,6 +105,7 @@ impl EntryCodec {
             Self::Vp9 => coreav_isobmff::Codec::Vp9,
             Self::Opus => coreav_isobmff::Codec::Opus,
             Self::Aac => coreav_isobmff::Codec::Aac,
+            Self::Pcm => coreav_isobmff::Codec::Pcm,
         }
     }
 
@@ -115,6 +117,7 @@ impl EntryCodec {
             Self::Vp9 => coreav_mkv::Codec::Vp9,
             Self::Opus => coreav_mkv::Codec::Opus,
             Self::Aac => coreav_mkv::Codec::Aac,
+            Self::Pcm => coreav_mkv::Codec::Pcm,
         }
     }
 }
@@ -294,7 +297,13 @@ pub fn mp4_audio_samples(
 /// Samples that replace one audio stream of a remuxed source: an encoded
 /// stream on a timeline of its own (Opus in ISOBMFF, opus-codec.org
 /// "Encapsulation of Opus in ISO Base Media File Format", 4.3 and 4.4; AAC
-/// or MP3 in `mp4a`, ISO/IEC 14496-14 and 14496-3 1.6).
+/// or MP3 in `mp4a`, ISO/IEC 14496-14 and 14496-3 1.6; PCM in `ipcm`,
+/// ISO/IEC 23003-5).
+///
+/// With an `ipcm` entry each of `samples` is a run of PCM frames, as many as
+/// its `duration`, and every frame is an MP4 sample of its own. The runs
+/// last the same except the last, which may be shorter, and a chunk holds
+/// whole runs.
 ///
 /// The output track keeps the source track's place in the track order and
 /// its language and flags (MP4 sources also keep its volume and
@@ -314,7 +323,7 @@ pub struct AudioReplacement<'a, R> {
     /// source, which must be an audio stream.
     pub stream_index: usize,
     /// One complete sample entry box, header included, for example from
-    /// [`crate::mux::audio_sample_entry`]. Its type must be `Opus` or `mp4a`, and it
+    /// [`crate::mux::audio_sample_entry`]. Its type must be `Opus`, `mp4a` or `ipcm`, and it
     /// must be an audio sample entry (ISO/IEC 14496-12 12.2.3) with data
     /// reference index 1; its contents are written as given.
     pub sample_entry: &'a [u8],
@@ -343,8 +352,8 @@ pub struct AudioReplacement<'a, R> {
 }
 
 /// Checks an audio replacement against itself, its data and `limits`,
-/// before anything is written: a sample entry of type `Opus` or `mp4a` that is one
-/// audio sample entry box with data reference 1, a timescale, at least one
+/// before anything is written: a sample entry of type `Opus`, `mp4a` or `ipcm`
+/// that is one audio sample entry box with data reference 1, a timescale, at least one
 /// sample, durations of at least 1, a presentation of at least one tick
 /// within the samples, a roll distance that fits, and every sample's bytes
 /// within the data. Returns the codec of the sample entry.
@@ -369,9 +378,10 @@ pub(crate) fn validate_audio<R: Source>(
     let codec = match entry.get(4..8) {
         Some(b"Opus") => EntryCodec::Opus,
         Some(b"mp4a") => EntryCodec::Aac,
+        Some(b"ipcm") => EntryCodec::Pcm,
         _ => {
             return Err(unsupported(
-                "the audio replacement's sample entry is not Opus or mp4a",
+                "the audio replacement's sample entry is not Opus, mp4a or ipcm",
             ));
         }
     };
@@ -400,10 +410,22 @@ pub(crate) fn validate_audio<R: Source>(
             "the audio replacement's roll distance is above 32767",
         ));
     }
+    let run = samples.first().copied().unwrap_or(AudioSample {
+        size: 0,
+        duration: 0,
+    });
     let (mut bytes, mut ticks) = (0u64, 0u64);
-    for sample in samples {
+    for (index, sample) in samples.iter().enumerate() {
         if sample.duration == 0 {
             return Err(unsupported("a replacement sample lasts 0"));
+        }
+        if codec == EntryCodec::Pcm
+            && (sample.duration > run.duration
+                || sample.duration < run.duration && index + 1 != samples.len()
+                || pcm_frame(sample).is_none()
+                || pcm_frame(sample) != pcm_frame(&run))
+        {
+            return Err(unsupported("PCM runs of unequal frames or lengths"));
         }
         if u64::from(sample.size) > limits.max_packet_bytes {
             return Err(Error::LimitExceeded {
@@ -436,6 +458,50 @@ pub(crate) fn validate_audio<R: Source>(
         ));
     }
     Ok(codec)
+}
+
+/// The bytes of one frame of a run of PCM frames, when they are whole.
+fn pcm_frame(run: &AudioSample) -> Option<u32> {
+    (run.size.checked_rem(run.duration) == Some(0))
+        .then(|| run.size / run.duration)
+        .filter(|bytes| *bytes > 0)
+}
+
+/// Pass 1 for an audio replacement: pushes its MP4 samples, every one a sync
+/// sample, to `track`.
+pub(crate) fn list_audio<R>(
+    muxer: &mut Muxer,
+    track: usize,
+    audio: &AudioReplacement<'_, R>,
+) -> Result<(), Error> {
+    let kind = audio.sample_entry.get(4..8);
+    let pcm = kind == Some(b"ipcm");
+    if let Some(run) = audio.samples.first().filter(|_| pcm) {
+        let bytes = pcm_frame(run).ok_or(Error::Unsupported {
+            reason: "PCM runs that do not hold whole frames",
+        })?;
+        muxer.pcm_frames(track, bytes, run.duration)?;
+    }
+    let mp4a_end = (audio.aac_mp4_tail && kind == Some(b"mp4a"))
+        .then(|| u64::from(audio.priming) + audio.presented);
+    for sample in mp4_audio_samples(audio.samples, mp4a_end) {
+        let (count, size, duration) = match pcm_frame(&sample).filter(|_| pcm) {
+            Some(frame) => (sample.duration, frame, 1),
+            None => (1, sample.size, sample.duration),
+        };
+        for _ in 0..count {
+            muxer.push_sample(
+                track,
+                Sample {
+                    size,
+                    duration,
+                    sync: true,
+                    composition_offset: 0,
+                },
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// The audio replacement's edit list in `movie_timescale` ticks, each

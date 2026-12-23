@@ -17,7 +17,7 @@ use crate::mux::{
     audio_sample_entry, visual_sample_entry,
 };
 use crate::replace::{
-    AudioReplacement, ReplacementSample, Replacements, audio_edits, audio_edits_exact, durations,
+    ReplacementSample, Replacements, audio_edits, audio_edits_exact, durations, list_audio,
     roll_boxes, validate, validate_audio,
 };
 use crate::sanitize::{AUDIO_KEPT, EntryBox, Removed, VISUAL_KEPT, describe, entry_box, rewrite};
@@ -548,7 +548,9 @@ fn remux<S: Source, R: Source, W: Write>(
                     .map(|first| (first, 0, None))
             }
             (Some(Replaced::Audio), _, Some(a)) => {
-                list_audio(&mut muxer, index, a).map(|()| (0, 0, None))
+                list_audio(&mut muxer, index, a)?;
+                muxer.finish_track(index);
+                Ok((0, 0, None))
             }
             (Some(_), _, _) => Err(overflow().into()),
             (None, _, _) => list(
@@ -2212,30 +2214,6 @@ fn list_replaced(
         .first()
         .ok_or(unsupported("the replacement has no samples"))?
         .decode_time)
-}
-
-/// Pass 1 for the replaced audio stream: pushes its samples, every one a
-/// sync sample.
-fn list_audio<R>(
-    muxer: &mut Muxer,
-    index: usize,
-    audio: &AudioReplacement<'_, R>,
-) -> Result<(), ExtractError> {
-    let mp4a_end = (audio.aac_mp4_tail && audio.sample_entry.get(4..8) == Some(b"mp4a"))
-        .then(|| u64::from(audio.priming) + audio.presented);
-    for sample in crate::mp4_audio_samples(audio.samples, mp4a_end) {
-        muxer.push_sample(
-            index,
-            Sample {
-                size: sample.size,
-                duration: sample.duration,
-                sync: true,
-                composition_offset: 0,
-            },
-        )?;
-    }
-    muxer.finish_track(index);
-    Ok(())
 }
 
 /// A media edit's duration: the source's, in its movie ticks, or computed,

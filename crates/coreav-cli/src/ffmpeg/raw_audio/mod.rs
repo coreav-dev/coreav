@@ -11,7 +11,7 @@ mod wav;
 use super::args::{self, AviAudio, Codec, Command, Encoding, MapMetadata, Muxer};
 use super::{Refusal, Stop};
 use crate::ffprobe::model::{Unit, Value};
-use crate::ffprobe::{Report, StreamKind};
+use crate::ffprobe::{Report, Stream, StreamKind};
 use crate::output::{self, WriteFailure};
 use coreav_audio::raw::{RawF32Format, RawF32Output, RawF32Stream};
 use coreav_audio::raw::{RawS16Format, RawS16Output, RawS16Stream};
@@ -52,6 +52,20 @@ pub struct Plan {
     output_rate: u32,
     output_format: SampleFormat,
     wav_metadata: bool,
+}
+
+#[cfg(feature = "transcode")]
+impl Plan {
+    /// The source stream's codec; `None` for a WAVE source's PCM.
+    fn source_codec(&self) -> Option<coreav_audio::Codec> {
+        match &self.decoder {
+            DecoderPlan::Builtin(index) | DecoderPlan::Flac(index) => {
+                exact::DECODERS.get(*index).map(|row| row.codec)
+            }
+            DecoderPlan::Recorded(admission) => Some(admission.codec),
+            DecoderPlan::Pcm(_) => None,
+        }
+    }
 }
 
 pub(super) fn legacy(command: &Command, report: &Report, selected: &[usize]) -> bool {
@@ -136,6 +150,56 @@ pub(super) fn plan(
             "raw audio with another effective output codec",
         ));
     }
+    admit(command, report, *index, stream, output_format, false)
+}
+
+/// The decode of the audio `stream` at `index` to the 16-bit PCM written in
+/// MP4 beside an encoded video, at the source's rate and channels.
+pub(super) fn plan_beside_video(
+    command: &Command,
+    report: &Report,
+    index: usize,
+    stream: &Stream,
+) -> Result<Plan, Refusal> {
+    if super::int(stream, "start_pts") != 0 {
+        return Err(Refusal::not_native(
+            "PCM beside video from an audio stream that does not start at time 0",
+        ));
+    }
+    let changed = |asked: Option<i64>, name: &str| {
+        asked.is_some_and(|asked| {
+            !stream.entries.iter().any(|(key, value)| {
+                *key == name
+                    && matches!(value, Value::Int(n) | Value::Unit(n, Unit::Hertz) if *n == asked)
+            })
+        })
+    };
+    if changed(command.sample_rate.map(i64::from), "sample_rate")
+        || changed(command.channels.map(i64::from), "channels")
+    {
+        return Err(Refusal::not_native(
+            "PCM beside video with a changed sample rate or channel count",
+        ));
+    }
+    let plan = admit(command, report, index, stream, SampleFormat::S16, true)?;
+    if u16::try_from(plan.output_rate).is_err() {
+        return Err(Refusal::not_native(
+            "PCM in MP4 above 65,535 Hz (its sample entry holds the rate in 16 bits)",
+        ));
+    }
+    Ok(plan)
+}
+
+/// Resolves the decoder and the conversions of `stream` to `output_format`,
+/// for an output of its own or `beside_video`.
+fn admit(
+    command: &Command,
+    report: &Report,
+    index: usize,
+    stream: &Stream,
+    output_format: SampleFormat,
+    beside_video: bool,
+) -> Result<Plan, Refusal> {
     let codec_name = stream.entries.iter().find_map(|(key, value)| match value {
         Value::Str(name) if *key == "codec_name" => Some(name.as_str()),
         _ => None,
@@ -189,8 +253,8 @@ pub(super) fn plan(
     let output_rate = command.sample_rate.unwrap_or(input_rate);
     let standalone_flac = super::format_name(report) == Some("flac");
     if command.muxer == Muxer::Mp4
-        && (!command.no_video
-            || args::stdout(&command.output)
+        && !beside_video
+        && (args::stdout(&command.output)
             || standalone_flac
             || output_format != SampleFormat::S16
             || channels != 1
@@ -300,7 +364,7 @@ pub(super) fn plan(
             .requirements
             .contains(&record::Requirement::OpusMapping0)
             && (admission.codec != coreav_audio::Codec::Opus
-                || !opus_mapping0(report, *index, channels, input_rate))
+                || !opus_mapping0(report, index, channels, input_rate))
         {
             return Err(Refusal::not_native(
                 "Opus PCM requires mapping family 0, zero gain and native 48 kHz mono or stereo",
@@ -319,7 +383,7 @@ pub(super) fn plan(
     Ok(Plan {
         eligibility,
         options: Options {
-            stream: Some(*index),
+            stream: Some(index),
             format: decoded_format,
             threads: if wave { 1 } else { command.decoder_threads()? },
             channels: channel_plan.decoder_channels(),
@@ -692,6 +756,32 @@ fn mpeg1_frames(mut bytes: &[u8]) -> bool {
         bytes = tail;
     }
     true
+}
+
+/// Decodes the stream of a [`plan_beside_video`] plan to a spool file next
+/// to `output`, and checks it against the source's packets.
+#[cfg(feature = "transcode")]
+pub(super) fn spool(
+    command: &Command,
+    plan: &Plan,
+    output: &Path,
+) -> Result<coreav_transcode::PcmAudio, Stop> {
+    let failed = |error| Stop::Failed(crate::transcode::failure(error));
+    let mut writer =
+        coreav_transcode::PcmWriter::create(output, coreav_transcode::pipeline::MAX_SPOOL_BYTES)
+            .map_err(failed)?;
+    let pass = decode(command, plan, &mut Bytes(&mut writer)).map_err(DecodeError::preflight)?;
+    packet_presentation(command, plan, &pass)?;
+    let (Some(stream), Some(codec), Ok(channels)) = (
+        plan.options.stream,
+        plan.source_codec(),
+        u8::try_from(plan.channels.output),
+    ) else {
+        return Err(Refusal::not_native("PCM of an unregistered source stream").into());
+    };
+    writer
+        .finish(stream, codec, plan.output_rate, channels)
+        .map_err(failed)
 }
 
 pub(super) fn write(command: &Command, plan: &Plan) -> Result<serde_json::Value, Stop> {
