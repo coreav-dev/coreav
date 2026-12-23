@@ -993,16 +993,21 @@ impl Walker<'_, '_, '_> {
             .filter_map(move |row| row.get_mut(..width / 4)))
     }
 
-    fn area_cells(&mut self, area: Area) -> Result<impl Iterator<Item = &mut Cell>> {
+    #[inline(always)]
+    fn update_cells(&mut self, area: Area, mut update: impl FnMut(&mut Cell)) -> Result<()> {
         let side = area.side();
-        Ok(self.cells_mut([area.x, area.y], [side, side])?.flatten())
+        for row in self.cells_mut([area.x, area.y], [side, side])? {
+            for cell in row {
+                update(cell);
+            }
+        }
+        Ok(())
     }
 
     fn protect(&mut self, area: Area) -> Result<()> {
-        for cell in self.area_cells(area)? {
+        self.update_cells(area, |cell| {
             cell.protected = true;
-        }
-        Ok(())
+        })
     }
 
     pub(super) fn neighbour(&self, x: Option<usize>, y: Option<usize>) -> Result<Option<Cell>> {
@@ -1022,12 +1027,16 @@ impl Walker<'_, '_, '_> {
         {
             return Ok(None);
         }
-        let raster = (y as u32 >> self.input.sps.ctb_log2) * self.input.layout.width
-            + (x as u32 >> self.input.sps.ctb_log2);
-        if (self.input.pps.tile_columns > 1 || self.input.pps.tile_rows > 1)
-            && self.input.layout.at_raster(raster)?.tile != self.location.tile
-        {
-            return Ok(None);
+        if self.input.pps.tile_columns > 1 || self.input.pps.tile_rows > 1 {
+            let ctb = [x, y].map(|position| position as u32 >> self.input.sps.ctb_log2);
+            let same_tile = ctb
+                .iter()
+                .zip(self.location.tile_origin)
+                .zip(self.location.tile_size)
+                .all(|((position, origin), size)| position.wrapping_sub(origin) < size);
+            if !same_tile {
+                return Ok(None);
+            }
         }
         Ok(Some(cell))
     }
@@ -1127,10 +1136,9 @@ impl Walker<'_, '_, '_> {
     }
 
     fn set_mode(&mut self, area: Area, mode: IntraMode) -> Result<()> {
-        for cell in self.area_cells(area)? {
+        self.update_cells(area, |cell| {
             cell.mode = Some(mode);
-        }
-        Ok(())
+        })
     }
 
     fn luma_mode(
@@ -1277,9 +1285,9 @@ impl Walker<'_, '_, '_> {
             )?
         };
         if skipped {
-            for cell in self.area_cells(area)? {
+            self.update_cells(area, |cell| {
                 cell.skipped = true;
-            }
+            })?;
         }
         let (units, count) = partition.units(area)?;
         let mut merged_full = false;
@@ -1495,12 +1503,11 @@ impl Walker<'_, '_, '_> {
         self.frame.stats.nonzero_qp_deltas += u64::from(delta != 0);
         let slice = self.slice;
         let qp = self.frame.qp.current as i8;
-        for cell in self.area_cells(area)? {
+        self.update_cells(area, |cell| {
             if cell.slice == slice {
                 cell.qp = qp;
             }
-        }
-        Ok(())
+        })
     }
 
     fn transform_tree(&mut self, cabac: &mut Cabac<'_, '_>, cu: Cu, node: Transform) -> Result<()> {
@@ -1853,9 +1860,9 @@ impl Walker<'_, '_, '_> {
             1 << block.component,
         )?;
         if block.component == 0 && block.coded {
-            for cell in self.area_cells(block.area)? {
+            self.update_cells(block.area, |cell| {
                 cell.luma_residual = true;
-            }
+            })?;
         }
         self.frame.stats.transform_units += 1;
         Ok(())

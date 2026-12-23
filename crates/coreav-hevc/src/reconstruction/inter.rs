@@ -353,10 +353,8 @@ fn spatial(
             |x: usize, y: usize| (y as u32 >> ctb_log2) * layout.width + (x as u32 >> ctb_log2);
         let neighbour = raster(x, y);
         let current = raster(pu.x, pu.y);
-        let same_ctu = neighbour == current;
-        if !same_ctu
-            && layout.at_raster(neighbour)?.tile_scan > layout.at_raster(current)?.tile_scan
-            || same_ctu
+        if neighbour > current
+            || neighbour == current
                 && morton(x, y, ctb_log2, walker.input.sps.min_tb_log2)
                     > morton(pu.x, pu.y, ctb_log2, walker.input.sps.min_tb_log2)
         {
@@ -960,16 +958,15 @@ pub(super) fn predict(
         }
     }
     let slice = walker.slice;
-    for cell in walker
-        .cells_mut([pu.x, pu.y], [pu.width, pu.height])?
-        .flatten()
-    {
-        if cell.slice != slice
-            || cell.motion.is_some()
-            || cell.mode.is_some()
-            || cell.reconstructed != 0
-        {
-            return Err(Error::InvalidData("inter_prediction_overlap"));
+    for row in walker.cells_mut([pu.x, pu.y], [pu.width, pu.height])? {
+        for cell in row {
+            if cell.slice != slice
+                || cell.motion.is_some()
+                || cell.mode.is_some()
+                || cell.reconstructed != 0
+            {
+                return Err(Error::InvalidData("inter_prediction_overlap"));
+            }
         }
     }
     let mut weighted = false;
