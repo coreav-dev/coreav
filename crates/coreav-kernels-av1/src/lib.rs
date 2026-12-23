@@ -11,9 +11,17 @@
 //! sample it would read or write lies outside the view. Their other inputs
 //! are typed to the domains the specification gives them ([`BitDepth`],
 //! [`TxSize`], [`TxType`], [`IntraMode`]), and the coefficients are clamped
-//! to the range the dequantization process produces, so no input makes the
-//! arithmetic overflow. The kernels are written from sections 7.11.2 to
-//! 7.11.5, 7.13, 7.14.6 to 7.17 and 7.18.3 of the AV1 Bitstream & Decoding Process Specification
+//! to the range the dequantization process produces, so no
+//! coefficient makes the arithmetic overflow.
+//!
+//! The samples of a plane must not exceed the bit depth, and the predictions
+//! a write or blend reads must be in the range [`block_inter_prediction`] and
+//! the warps give. Everything these kernels write is, so a decoder's always
+//! are. The result for other values is not specified and can depend on the
+//! CPU, but no sample outside the view is read or written.
+//!
+//! The kernels are written from sections 7.11.2 to 7.11.5, 7.13, 7.14.6 to
+//! 7.17 and 7.18.3 of the AV1 Bitstream & Decoding Process Specification
 //! (version 1.0.0 with Errata 1).
 //!
 //! ```

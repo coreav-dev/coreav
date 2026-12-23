@@ -223,4 +223,4 @@ jobs:
       - name: Ratios and profile
         run: |
           set -euo pipefail
-          python3 -I scripts/av1_corpus_speed.py summarize --records "$RUNNER_TEMP/records" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -I scripts/av1_corpus_speed.py summarize --records "$RUNNER_TEMP/records" --shards 8 | tee -a "$GITHUB_STEP_SUMMARY"

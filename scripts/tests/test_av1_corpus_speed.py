@@ -1,6 +1,8 @@
 """scripts/av1_corpus_speed.py: what each profile sample counts for, and the ratios."""
+import json
 import pathlib
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
@@ -59,6 +61,24 @@ class MatchedFrames(unittest.TestCase):
                       {'candidate': {0}, 'oracle': {0}}, {'candidate': {60}, 'oracle': set(), 'baseline': {58}}):
             with self.assertRaises(SystemExit):
                 speed.matched_frames(shown)
+
+
+class Coverage(unittest.TestCase):
+    def test_a_file_of_another_codec_is_left_out(self):
+        self.assertTrue(speed.is_av1('av1', None))
+        self.assertFalse(speed.is_av1('h264', None))
+
+    def test_a_file_whose_codec_is_not_known_is_refused(self):
+        with self.assertRaisesRegex(SystemExit, 'timeout'):
+            speed.is_av1(None, 'timeout')
+
+    def test_records_of_every_shard_are_read(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for k in range(3):
+                (pathlib.Path(directory) / f'shard-{k}.json').write_text(json.dumps([k]))
+            self.assertEqual(speed.shard_records(directory, 3), [0, 1, 2])
+            with self.assertRaisesRegex(SystemExit, 'shard-3.json'):
+                speed.shard_records(directory, 4)
 
 
 class Summary(unittest.TestCase):
