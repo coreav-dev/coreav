@@ -20,7 +20,7 @@ pub(super) struct Output {
     pending_memory: usize,
     decoded: u64,
     owner_bytes: usize,
-    pool: Arc<Pool>,
+    pub(super) pool: Arc<Pool>,
     slots: usize,
 }
 
@@ -66,9 +66,15 @@ impl Output {
             .ok_or(limit("HEVC output memory overflow"))
     }
 
+    /// Pending frames and idle pictures share one bound, so the pool follows every change.
+    fn set_pending(&mut self, bytes: u64) {
+        self.pending = bytes;
+        self.pool.pending(bytes);
+    }
+
     pub(super) fn pop(&mut self) -> Option<Frame> {
         self.ready.pop_front().map(|entry| {
-            self.pending -= entry.bytes;
+            self.set_pending(self.pending - entry.bytes);
             self.pending_memory -= entry.memory;
             entry.frame
         })
@@ -79,10 +85,11 @@ impl Output {
             .ready
             .get(offset)
             .ok_or(invalid("missing HEVC serial output"))?;
-        self.pending = self
+        let pending = self
             .pending
             .checked_sub(entry.bytes)
             .ok_or(invalid("HEVC pending byte underflow"))?;
+        self.set_pending(pending);
         Ok(())
     }
 
@@ -275,7 +282,7 @@ impl Output {
             bytes,
             memory: owned,
         });
-        self.pending = pending;
+        self.set_pending(pending);
         self.decoded = decoded;
         Ok(true)
     }
@@ -442,7 +449,7 @@ impl Output {
                 self.pending_memory -= entry.memory;
             }
         }
-        self.pending = self.ready.iter().map(|entry| entry.bytes).sum();
+        self.set_pending(self.ready.iter().map(|entry| entry.bytes).sum());
     }
 
     pub(super) fn cost(&self, debt: usize, frame_bytes: usize) -> coreav_hevc::Result<SinkCost> {

@@ -199,6 +199,42 @@ fn dropped_output_pictures_are_reused_without_changing_later_or_held_frames() ->
 }
 
 #[test]
+fn idle_pictures_and_pending_frames_share_the_pending_byte_bound() -> Result<()> {
+    let fixture = pcm::pcm_fixture(8, 8, false)?;
+    let unit = access_unit(fixture.sets.iter().chain([&fixture.nal]), false);
+    let limits = Limits {
+        max_pending_bytes: 3 * 96,
+        ..Limits::default()
+    };
+    let mut decoder = native_with_limits_for_test(&limits, 1)?;
+    let mut held = Vec::new();
+    while held.len() < 3 {
+        decoder.send_packet(&packet(&unit, Some(0), false))?;
+        while let Some(frame) = decoder.receive_frame()? {
+            let Pixels::Cpu(mut picture) = frame.pixels else {
+                return Err("not CPU output".into());
+            };
+            picture.row_mut(0, 0).ok_or("no first row")?.fill(0xa5);
+            held.push(picture);
+        }
+    }
+    while decoder.output.ready.len() < 3 {
+        decoder.send_packet(&packet(&unit, Some(0), false))?;
+    }
+    let format = held[0].format();
+    let first = |decoder: &NativeDecoder| -> Result<u8> {
+        let picture = decoder.output.pool.take(8, 8, format)?;
+        Ok(picture.row(0, 0).ok_or("no first row")?[0])
+    };
+    drop(held.pop());
+    assert_eq!(first(&decoder)?, 0, "idle picture beyond the bound");
+    assert!(decoder.receive_frame()?.is_some());
+    drop(held.pop());
+    assert_eq!(first(&decoder)?, 0xa5, "allowance not restored");
+    Ok(())
+}
+
+#[test]
 fn stored_terminal_zero_padding_follows_the_annex_b_rule_in_configuration_and_packets() -> Result<()>
 {
     let fixture = pcm::pcm_fixture(8, 8, false)?;
