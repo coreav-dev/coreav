@@ -638,15 +638,16 @@ fn interpolate_into(
     let consecutive = x_start >= 0 && x_start + source_width as i64 <= reference.width as i64;
     #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
     if let Some(vector) = vector {
-        let mut padded = [[0; 71]; 71];
+        let mut storage;
+        let mut padded = if consecutive {
+            [].iter_mut()
+        } else {
+            storage = [[0; 71]; 71];
+            storage.iter_mut()
+        };
         let mut sources: [&[u16]; 71] = [&[]; 71];
         let count = height + y_filter.len().saturating_sub(1);
-        for ((offset, source), padded) in sources
-            .iter_mut()
-            .enumerate()
-            .zip(padded.iter_mut())
-            .take(count)
-        {
+        for (offset, source) in sources.iter_mut().enumerate().take(count) {
             let row = (y_start + offset as i64).clamp(0, reference.height as i64 - 1) as usize;
             let begin = row * reference.stride;
             let samples = reference
@@ -658,7 +659,10 @@ fn interpolate_into(
                     .get(x_start as usize..x_start as usize + source_width)
                     .ok_or(Error::Buffer)?
             } else {
-                let padded = padded.get_mut(..source_width).ok_or(Error::Buffer)?;
+                let padded = padded
+                    .next()
+                    .and_then(|row| row.get_mut(..source_width))
+                    .ok_or(Error::Buffer)?;
                 for (x, value) in padded.iter_mut().enumerate() {
                     let column = (x_start + x as i64).clamp(0, reference.width as i64 - 1);
                     *value = *samples.get(column as usize).ok_or(Error::Buffer)?;
