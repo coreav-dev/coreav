@@ -13,6 +13,10 @@ use coreav_isobmff::Source;
 pub const DECODER_DELAY: u32 = 529;
 /// Largest frame at 320 kbit/s and 32 kHz, including padding.
 pub const MAX_FRAME_BYTES: u32 = 1441;
+/// Lowest constant rate asked of the encoder, in bits a second.
+pub const MIN_BITRATE: u32 = 8_000;
+/// Highest constant rate asked of the encoder, in bits a second.
+pub const MAX_BITRATE: u32 = 320_000;
 /// Largest delay or padding value in the 12-bit information-tag fields.
 pub const MAX_TRIM: u32 = 4095;
 

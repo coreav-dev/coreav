@@ -12,6 +12,7 @@
 //! decode, or one of more than two channels, is refused before the video
 //! encoder starts.
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -23,7 +24,7 @@ use coreav_audio::{OutputFormat, SampleFormat, Warning};
 use coreav_decode::ErrorKind;
 use coreav_isobmff::{BufferedSource, FileSource, FourCc, Rational, Source};
 use coreav_isobmff_write::AudioSample;
-use coreav_isobmff_write::mux::{RawBox, audio_sample_entry, esds};
+use coreav_isobmff_write::mux::{RawBox, audio_sample_entry, esds, mpeg_audio_esds};
 use coreav_worker::opus::{
     FRAME_SAMPLES, MAX_BITRATE, MAX_PRE_SKIP, MIN_BITRATE, PacketReader, ReadError, encode_args,
     packets_for,
@@ -248,10 +249,12 @@ impl EncodedAudio {
         })
     }
 
-    pub(crate) fn mp4_description(&self) -> Result<(&[u8], u16), Error> {
+    pub(crate) fn mp4_description(&self) -> Result<(Cow<'_, [u8]>, u16), Error> {
         match &self.description {
-            Description::Mp4 { entry, roll } => Ok((entry, *roll)),
-            Description::Mp3(_) => Err(Error::Unsupported("MP3 audio in MP4 output".into())),
+            Description::Mp4 { entry, roll } => Ok((Cow::Borrowed(entry), *roll)),
+            Description::Mp3(_) => {
+                mp3_sample_entry(self.timescale, self.summary.channels).map(|e| (Cow::Owned(e), 0))
+            }
         }
     }
 
@@ -333,9 +336,9 @@ impl EncodedAudio {
                 boxes: Vec::new(),
             })
             .map_err(writer)?;
-        let aac_end = (entry.get(4..8) == Some(b"mp4a"))
+        let mp4a_end = (entry.get(4..8) == Some(b"mp4a"))
             .then(|| u64::from(self.summary.pre_skip) + self.summary.samples);
-        for sample in coreav_isobmff_write::mp4_audio_samples(&self.samples, aac_end) {
+        for sample in coreav_isobmff_write::mp4_audio_samples(&self.samples, mp4a_end) {
             if Instant::now() >= deadline {
                 return Err(Error::Decode(coreav_decode::Error::new(
                     ErrorKind::Timeout,
@@ -497,7 +500,7 @@ fn encode_with(
                     return Err(Error::Unsupported("MP3 quality outside 0 to 9".into()));
                 }
             };
-            (s.stream, bitrate, 8_000..=320_000)
+            (s.stream, bitrate, mp3::MIN_BITRATE..=mp3::MAX_BITRATE)
         }
     };
     if bitrate.is_some_and(|b| !range.contains(&b)) {
@@ -974,6 +977,25 @@ pub fn aac_sample_entry(config: &[u8], rate: u32, channels: u8) -> Result<Vec<u8
         }],
     )
     .map_err(|e| encoder_error(format!("the AAC sample entry: {e}")))
+}
+
+/// The `mp4a` sample entry of MP3 at `rate` Hz (ISO/IEC 14496-14 5.6), at
+/// the sampling frequencies ISO/IEC 14496-1 has an object type for: not
+/// the 8, 11.025 and 12 kHz of MPEG-2.5.
+pub fn mp3_sample_entry(rate: u32, channels: u8) -> Result<Vec<u8>, Error> {
+    let payload = mpeg_audio_esds(rate)
+        .ok_or_else(|| Error::Unsupported(format!("MP3 audio at {rate} Hz in MP4 output")))?;
+    audio_sample_entry(
+        FourCc(*b"mp4a"),
+        u16::from(channels),
+        16,
+        rate,
+        &[RawBox {
+            kind: FourCc(*b"esds"),
+            payload,
+        }],
+    )
+    .map_err(|e| encoder_error(format!("the MP3 sample entry: {e}")))
 }
 
 fn encoder_error(message: String) -> Error {
@@ -1863,6 +1885,37 @@ mod tests {
         let e = result.unwrap_err();
         assert!(e.message.contains("more than its samples make"), "{e:?}");
         assert!(start.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn the_mp3_sample_entry_names_its_mpeg_audio_part_without_a_configuration() {
+        for (rate, object_type) in [
+            (48_000u32, 0x6B),
+            (44_100, 0x6B),
+            (32_000, 0x6B),
+            (24_000, 0x69),
+            (22_050, 0x69),
+            (16_000, 0x69),
+        ] {
+            let entry = mp3_sample_entry(rate, 1).unwrap();
+            assert_eq!(&entry[4..8], b"mp4a");
+            assert_eq!(&entry[24..26], &[0, 1]);
+            assert_eq!(&entry[32..36], &(rate << 16).to_be_bytes());
+            let mut esds = vec![0, 0, 0, 39];
+            esds.extend(b"esds");
+            esds.extend([0, 0, 0, 0, 3, 0x80, 0x80, 0x80, 27, 0, 0, 0]);
+            esds.extend([4, 0x80, 0x80, 0x80, 13, object_type, 0x15]);
+            esds.extend([0; 11]);
+            esds.extend([6, 0x80, 0x80, 0x80, 1, 2]);
+            esds[3] = u8::try_from(esds.len()).unwrap();
+            assert_eq!(&entry[36..], esds);
+        }
+        for rate in [8_000, 11_025, 12_000, 88_200] {
+            assert!(matches!(
+                mp3_sample_entry(rate, 2),
+                Err(Error::Unsupported(_))
+            ));
+        }
     }
 
     #[test]

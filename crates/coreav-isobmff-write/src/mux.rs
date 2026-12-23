@@ -837,6 +837,23 @@ pub fn audio_sample_entry(
 /// decoder configuration for AAC (object type 0x40, audio stream) holding
 /// `config`, and the predefined SL configuration 2.
 pub fn esds(config: &[u8]) -> Vec<u8> {
+    audio_esds(0x40, Some(config))
+}
+
+/// An `esds` payload like [`esds`]'s for MPEG audio, whose frames carry
+/// their own configuration (ISO/IEC 14496-1 7.2.6.6.2, Table 5): object
+/// type 0x6B for ISO/IEC 11172-3 at 32, 44.1 and 48 kHz, 0x69 for ISO/IEC
+/// 13818-3 at 16, 22.05 and 24 kHz, and none at another rate.
+pub fn mpeg_audio_esds(sample_rate: u32) -> Option<Vec<u8>> {
+    let object_type = match sample_rate {
+        32_000 | 44_100 | 48_000 => 0x6B,
+        16_000 | 22_050 | 24_000 => 0x69,
+        _ => return None,
+    };
+    Some(audio_esds(object_type, None))
+}
+
+fn audio_esds(object_type: u8, config: Option<&[u8]>) -> Vec<u8> {
     fn descriptor(tag: u8, body: &[u8]) -> Vec<u8> {
         let mut out = vec![tag];
         let mut len = body.len();
@@ -851,9 +868,11 @@ pub fn esds(config: &[u8]) -> Vec<u8> {
         out.extend_from_slice(body);
         out
     }
-    let mut decoder = vec![0x40, 0x15, 0, 0, 0];
+    let mut decoder = vec![object_type, 0x15, 0, 0, 0];
     decoder.extend_from_slice(&[0; 8]);
-    decoder.extend(descriptor(0x05, config));
+    if let Some(config) = config {
+        decoder.extend(descriptor(0x05, config));
+    }
     let mut es = vec![0, 0, 0];
     es.extend(descriptor(0x04, &decoder));
     es.extend(descriptor(0x06, &[0x02]));

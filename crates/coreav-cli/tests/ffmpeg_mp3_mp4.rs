@@ -1,0 +1,269 @@
+//! MP3 in MP4 (`-c:a libmp3lame`), alone and beside an encoded video, with
+//! the packets, times, durations and edits the pinned FFmpeg writes.
+#![cfg(all(
+    feature = "native-h264",
+    feature = "aac",
+    any(target_os = "linux", target_os = "macos")
+))]
+#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
+
+#[path = "../../../test-support/oracle.rs"]
+mod test_oracle;
+
+mod encoded_mp4;
+
+use std::path::Path;
+
+use encoded_mp4::{Fixture, ffmpeg, native, observed, probe};
+
+const VIDEO: &str = "testsrc2=size=64x48:rate=10:duration=2";
+
+/// `file` with ten frames a second of video and `audio`, a lavfi source,
+/// as FLAC with `options`.
+fn lossless(fixture: &Fixture, file: &str, audio: &str, options: &[&str]) {
+    let inputs = ["-f", "lavfi", "-i", VIDEO, "-f", "lavfi", "-i", audio];
+    let video = ["-c:v", "libx264", "-pix_fmt", "yuv420p"];
+    let codec = ["-c:a", "flac", "-strict", "-2"];
+    ffmpeg(
+        &[&inputs[..], &video, &codec, options, &[file]].concat(),
+        &fixture.0,
+    );
+}
+
+fn compared(dir: &Path, index: usize, source: &str, options: &[&str]) -> [String; 2] {
+    let (mine, theirs) = (format!("native-{index}.mp4"), format!("oracle-{index}.mp4"));
+    let result = native(dir, source, options, &mine);
+    assert!(result.status.success(), "{source} {options:?}: {result:?}");
+    ffmpeg(
+        &[&["-i", source], options, &[theirs.as_str()]].concat(),
+        dir,
+    );
+    [mine, theirs]
+}
+
+/// Every audio packet's times, size and content hash, in order.
+fn audio_packets(dir: &Path, output: &str) -> String {
+    probe(
+        dir,
+        &[
+            "-select_streams",
+            "a:0",
+            "-show_data_hash",
+            "sha256",
+            "-show_entries",
+            "packet=pts,dts,duration,size,data_hash",
+            "-of",
+            "csv=p=0",
+            output,
+        ],
+    )
+}
+
+#[test]
+fn mp3_in_mp4_matches_the_pinned_ffmpeg() {
+    let fixture = Fixture::new("mp3-mp4-match");
+    let dir = &fixture.0;
+    let sine = |rate: u32, samples: u32| {
+        format!("sine=frequency=440:sample_rate={rate},atrim=end_sample={samples}")
+    };
+    let noise = "anoisesrc=duration=1.5:color=pink:sample_rate=44100:amplitude=0.3:seed=1";
+    for (file, audio, options) in [
+        ("mono.mp4", sine(48_000, 96_000), &[][..]),
+        ("stereo.mp4", noise.to_owned(), &["-ac", "2"]),
+        ("longer.mp4", sine(32_000, 80_000), &[]),
+        ("low.mp4", sine(24_000, 30_001), &[]),
+        ("lower.mp4", sine(22_050, 40_000), &[]),
+        ("lowest.mp4", sine(16_000, 20_000), &[]),
+        ("whole.mp4", sine(48_000, 11_520), &[]),
+        ("tail.mp4", sine(48_000, 11_568), &[]),
+        ("tick.mp4", sine(48_000, 12_671), &[]),
+        ("short.mp4", sine(48_000, 100), &[]),
+    ] {
+        lossless(&fixture, file, &audio, options);
+    }
+    ffmpeg(
+        &[
+            "-i", "mono.mp4", "-c:v", "copy", "-c:a", "aac", "-aac_pns", "0", "aac.mp4",
+        ],
+        dir,
+    );
+    ffmpeg(
+        &["-ss", "0.5", "-i", "aac.mp4", "-c", "copy", "cut.mp4"],
+        dir,
+    );
+    let mp3 = ["-c:a", "libmp3lame"];
+    let cases: &[(&str, &[&str])] = &[
+        ("mono.mp4", &[]),
+        ("mono.mp4", &["-b:a", "128k"]),
+        ("mono.mp4", &["-ac", "1", "-ar", "48000", "-b:a", "128k"]),
+        ("mono.mp4", &["-movflags", "+faststart"]),
+        ("mono.mp4", &["-map", "0:a:0"]),
+        ("stereo.mp4", &[]),
+        ("stereo.mp4", &["-b:a", "320k"]),
+        ("stereo.mp4", &["-q:a", "2"]),
+        ("stereo.mp4", &["-q:a", "9"]),
+        ("longer.mp4", &[]),
+        ("low.mp4", &[]),
+        ("lower.mp4", &[]),
+        ("lowest.mp4", &[]),
+        ("whole.mp4", &[]),
+        ("tail.mp4", &[]),
+        ("tick.mp4", &[]),
+        ("short.mp4", &[]),
+        ("aac.mp4", &["-b:a", "128k"]),
+        ("cut.mp4", &["-b:a", "128k"]),
+    ];
+    let mut index = 0;
+    for (source, options) in cases {
+        for video in [&[][..], &["-vn"]] {
+            let options = [&mp3, *options, video].concat();
+            let [mine, theirs] = compared(dir, index, source, &options);
+            index += 1;
+            assert_eq!(
+                observed(dir, &mine),
+                observed(dir, &theirs),
+                "{source} {options:?}"
+            );
+            // CoreAV's AAC decode is not bit-exact with FFmpeg's, so the
+            // encoder's input is the same only from a lossless source.
+            if !matches!(*source, "aac.mp4" | "cut.mp4") {
+                assert_eq!(
+                    audio_packets(dir, &mine),
+                    audio_packets(dir, &theirs),
+                    "{source} {options:?}"
+                );
+            }
+        }
+    }
+}
+
+/// N samples of N mod 1,152 from 1 to 47: FFmpeg times the last packet less
+/// than a frame after the one before it, and up to 45 its edit presents
+/// some of the encoder's padding. An MP3 frame decodes to 1,152 samples, so the
+/// time between two samples is 1,152 (ISO/IEC 14496-12 8.6.1.2), and the
+/// edit presents the N samples encoded.
+#[test]
+fn boundary_lengths_keep_whole_frames_and_the_presented_samples() {
+    let fixture = Fixture::new("mp3-mp4-boundary");
+    let dir = &fixture.0;
+    for (index, (past, presented)) in [(1, 46), (46, 46), (47, 47)].into_iter().enumerate() {
+        let samples = 11_520 + past;
+        let audio = format!("sine=sample_rate=48000,atrim=end_sample={samples}");
+        lossless(&fixture, "source.mp4", &audio, &[]);
+        let [mine, theirs] = compared(dir, index, "source.mp4", &["-vn", "-c:a", "libmp3lame"]);
+        let edit = |file: &str| {
+            observed(dir, file)
+                .1
+                .into_iter()
+                .find(|line| line.starts_with("edit"))
+                .unwrap()
+        };
+        let expected = |samples: u32| {
+            let (mut a, mut b) = (samples, 48_000);
+            while b != 0 {
+                (a, b) = (b, a % b);
+            }
+            format!("edit {}/{} from 221/9600", samples / a, 48_000 / a)
+        };
+        assert_eq!(edit(&mine), expected(samples));
+        assert_eq!(edit(&theirs), expected(11_520 + presented));
+        let packets = |file: &str| -> Vec<(i64, String)> {
+            audio_packets(dir, file)
+                .lines()
+                .map(|line| {
+                    let fields: Vec<&str> = line.split(',').collect();
+                    let [pts, dts, duration, size, hash, ..] = fields.as_slice() else {
+                        panic!("{line}");
+                    };
+                    assert_eq!((pts, *duration), (dts, "1152"));
+                    (pts.parse().unwrap(), format!("{size} {hash}"))
+                })
+                .collect()
+        };
+        // The edit ends in the 11th frame, so FFmpeg's reader leaves the
+        // 12th out of CoreAV's file, where it starts a whole frame later.
+        assert!(observed(dir, &mine).0.contains(r#""nb_frames": "12""#));
+        ffmpeg(&["-i", &mine, "-f", "s16le", "mine.pcm"], dir);
+        let decoded = std::fs::metadata(dir.join("mine.pcm")).unwrap().len();
+        assert_eq!(decoded, 2 * u64::from(samples));
+        let (mine, theirs) = (packets(&mine), packets(&theirs));
+        let times: Vec<i64> = mine.iter().map(|packet| packet.0).collect();
+        assert_eq!(
+            times,
+            (0..11).map(|n| n * 1152 - 1105).collect::<Vec<i64>>()
+        );
+        let contents = |packets: &[(i64, String)]| -> Vec<String> {
+            packets.iter().take(11).map(|p| p.1.clone()).collect()
+        };
+        assert_eq!(contents(&mine), contents(&theirs));
+    }
+}
+
+#[test]
+fn unmatched_mp3_encodes_refuse_without_touching_the_destination() {
+    let fixture = Fixture::new("mp3-mp4-refuse");
+    let dir = &fixture.0;
+    let sine = "sine=frequency=440:sample_rate=48000:duration=2";
+    lossless(&fixture, "source.mp4", sine, &[]);
+    lossless(&fixture, "high.mp4", sine, &["-ar", "96000"]);
+    lossless(&fixture, "telephone.mp4", sine, &["-ar", "8000"]);
+    lossless(&fixture, "surround.mp4", sine, &["-ac", "6"]);
+    ffmpeg(
+        &[
+            "-i",
+            "source.mp4",
+            "-itsoffset",
+            "0.25",
+            "-i",
+            "source.mp4",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-c",
+            "copy",
+            "-strict",
+            "-2",
+            "delayed.mp4",
+        ],
+        dir,
+    );
+    let cases: &[(&str, &str, &[&str])] = &[
+        ("high.mp4", "kept.mp4", &[]),
+        ("high.mp4", "kept.mp4", &["-vn"]),
+        ("telephone.mp4", "kept.mp4", &[]),
+        ("telephone.mp4", "kept.mp4", &["-vn"]),
+        ("surround.mp4", "kept.mp4", &[]),
+        ("surround.mp4", "kept.mp4", &["-vn"]),
+        ("delayed.mp4", "kept.mp4", &[]),
+        ("delayed.mp4", "kept.mp4", &["-vn"]),
+        ("source.mp4", "kept.mkv", &[]),
+        ("source.mp4", "kept.m4a", &["-vn"]),
+        ("source.mp4", "kept.mp4", &["-c:v", "copy"]),
+        ("source.mp4", "kept.mp4", &["-t", "1"]),
+        ("source.mp4", "kept.mp4", &["-frames:v", "3"]),
+        ("source.mp4", "kept.mp4", &["-ss", "0.5"]),
+        ("source.mp4", "kept.mp4", &["-ar", "44100"]),
+        ("source.mp4", "kept.mp4", &["-ac", "2"]),
+        ("source.mp4", "kept.mp4", &["-b:a", "400k"]),
+        ("source.mp4", "kept.mp4", &["-b:a", "400k", "-vn"]),
+        ("source.mp4", "kept.mp4", &["-q:a", "10"]),
+        ("source.mp4", "kept.mp4", &["-q:a", "10", "-vn"]),
+    ];
+    for (source, file, options) in cases {
+        let output = dir.join(file);
+        std::fs::write(&output, b"kept").unwrap();
+        let options = [&["-c:a", "libmp3lame"], *options].concat();
+        let result = native(dir, source, &options, file);
+        assert_eq!(
+            result.status.code(),
+            Some(4),
+            "{source} {file} {options:?}: {result:?}"
+        );
+        assert_eq!(
+            std::fs::read(&output).unwrap(),
+            b"kept",
+            "{source} {file} {options:?}"
+        );
+    }
+}

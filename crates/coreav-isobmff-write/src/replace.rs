@@ -267,23 +267,23 @@ pub struct AudioSample {
     pub duration: u32,
 }
 
-/// Samples for an MP4 audio track. For AAC, `aac_end` is the media end
+/// Samples for an MP4 audio track. For AAC and MP3, `mp4a_end` is the media end
 /// (`priming + presented`); a partially presented final sample ends there.
 /// Wholly padded final samples and other codecs (`None`) keep their durations.
 pub fn mp4_audio_samples(
     samples: &[AudioSample],
-    mut aac_end: Option<u64>,
+    mut mp4a_end: Option<u64>,
 ) -> impl Iterator<Item = AudioSample> + '_ {
     samples.iter().enumerate().map(move |(index, sample)| {
         let duration = if index + 1 == samples.len() {
-            aac_end
+            mp4a_end
                 .and_then(|end| u32::try_from(end).ok())
                 .filter(|&end| end > 0 && end <= sample.duration)
                 .unwrap_or(sample.duration)
         } else {
             sample.duration
         };
-        aac_end = aac_end.and_then(|end| end.checked_sub(u64::from(sample.duration)));
+        mp4a_end = mp4a_end.and_then(|end| end.checked_sub(u64::from(sample.duration)));
         AudioSample {
             duration,
             ..*sample
@@ -294,7 +294,7 @@ pub fn mp4_audio_samples(
 /// Samples that replace one audio stream of a remuxed source: an encoded
 /// stream on a timeline of its own (Opus in ISOBMFF, opus-codec.org
 /// "Encapsulation of Opus in ISO Base Media File Format", 4.3 and 4.4; AAC
-/// in `mp4a`, ISO/IEC 14496-14 and 14496-3 1.6).
+/// or MP3 in `mp4a`, ISO/IEC 14496-14 and 14496-3 1.6).
 ///
 /// The output track keeps the source track's place in the track order and
 /// its language and flags (MP4 sources also keep its volume and
@@ -307,7 +307,7 @@ pub fn mp4_audio_samples(
 /// `roll` sample group (ISO/IEC 14496-12 10.1, `AudioRollRecoveryEntry`)
 /// of `roll` samples: every sample needs the `roll` before it decoded
 /// first, and the first `roll` samples, which have fewer before them, are
-/// left out of the group.
+/// left out of the group. A `roll` of 0 writes no group.
 #[derive(Clone, Copy, Debug)]
 pub struct AudioReplacement<'a, R> {
     /// The source stream replaced: its position among all tracks of the
@@ -330,11 +330,12 @@ pub struct AudioReplacement<'a, R> {
     /// Media ticks presented from `priming` on; at least 1, and at most
     /// what the samples hold after `priming`.
     pub presented: u64,
-    /// Shorten a partially presented final AAC sample in MP4 to the media
+    /// Shorten a partially presented final AAC or MP3 sample in MP4 to the media
     /// end. Other codecs and Matroska output keep the supplied durations.
     pub aac_mp4_tail: bool,
     /// The samples a decoder must decode before any one it starts at, at
-    /// most 32,767: the `roll` group's distance (written negative).
+    /// most 32,767: the `roll` group's distance (written negative), or 0
+    /// for no group.
     pub roll: u16,
     /// The samples' bytes back to back from offset 0. Bytes after the last
     /// sample are ignored.
@@ -495,8 +496,12 @@ pub(crate) fn roll_boxes_all(samples: u32, roll: u16) -> Vec<RawBox> {
 /// The audio replacement's `roll` sample group (ISO/IEC 14496-12 8.9.3
 /// and 8.9.2): a version 1 description of one `AudioRollRecoveryEntry`,
 /// and the first `roll` of `samples` samples outside the group, every
-/// later one in it.
+/// later one in it. No boxes for a `roll` of 0, which the entry reserves
+/// (10.1.1.3).
 pub fn roll_boxes(samples: u32, roll: u16) -> Vec<RawBox> {
+    if roll == 0 {
+        return Vec::new();
+    }
     let distance = i16::try_from(roll).unwrap_or(i16::MAX);
     let mut sgpd = vec![1, 0, 0, 0];
     sgpd.extend_from_slice(b"roll");
