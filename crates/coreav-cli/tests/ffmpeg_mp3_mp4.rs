@@ -102,6 +102,7 @@ fn mp3_in_mp4_matches_the_pinned_ffmpeg() {
         ("stereo.mp4", &["-b:a", "320k"]),
         ("stereo.mp4", &["-q:a", "2"]),
         ("stereo.mp4", &["-q:a", "9"]),
+        ("stereo.mp4", &["-q:a", "2", "-b:a", "400k"]),
         ("longer.mp4", &[]),
         ("low.mp4", &[]),
         ("lower.mp4", &[]),
@@ -239,6 +240,33 @@ fn boundary_lengths_keep_whole_frames_and_the_presented_samples() {
     }
 }
 
+/// `file`, whose last box is `moov`, with one more empty edit before those of
+/// its second track, and its media edit moved to 1 second (48,000 ticks), past
+/// the packets a probe of the start reads.
+fn two_empty_edits(mut file: Vec<u8>) -> Vec<u8> {
+    let find = |kind: &[u8; 4], from: usize| {
+        let at = file[from..].windows(4).position(|w| w == kind).unwrap();
+        from + at - 4
+    };
+    let moov = find(b"moov", 0);
+    let track = find(b"trak", find(b"trak", moov) + 8);
+    let edts = find(b"edts", track);
+    let elst = edts + 8;
+    let word = |file: &[u8], at: usize| u32::from_be_bytes(file[at..at + 4].try_into().unwrap());
+    assert_eq!(word(&file, elst + 8), 0, "a version 0 edit list");
+    assert_eq!(word(&file, elst + 12), 2, "an empty edit and a media edit");
+    for (at, value) in [moov, track, edts, elst]
+        .map(|at| (at, word(&file, at) + 12))
+        .into_iter()
+        .chain([(elst + 12, 3), (elst + 16 + 12 + 4, 48_000)])
+    {
+        file[at..at + 4].copy_from_slice(&value.to_be_bytes());
+    }
+    let empty = [1, u32::MAX, 0x0001_0000].map(u32::to_be_bytes).concat();
+    file.splice(elst + 16..elst + 16, empty);
+    file
+}
+
 #[test]
 fn unmatched_mp3_encodes_refuse_without_touching_the_destination() {
     let fixture = Fixture::new("mp3-mp4-refuse");
@@ -268,7 +296,11 @@ fn unmatched_mp3_encodes_refuse_without_touching_the_destination() {
         ],
         dir,
     );
+    let delayed = std::fs::read(dir.join("delayed.mp4")).unwrap();
+    std::fs::write(dir.join("late.mp4"), two_empty_edits(delayed)).unwrap();
     let cases: &[(&str, &str, &[&str])] = &[
+        ("late.mp4", "kept.mp4", &[]),
+        ("late.mp4", "kept.mp4", &["-vn"]),
         ("high.mp4", "kept.mp4", &[]),
         ("high.mp4", "kept.mp4", &["-vn"]),
         ("telephone.mp4", "kept.mp4", &[]),

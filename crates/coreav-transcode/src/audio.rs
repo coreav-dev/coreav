@@ -200,6 +200,8 @@ pub struct EncodedAudio {
     /// Matroska source's stream starts ([`matroska_start`]); 0 for an MP4
     /// source, whose leading empty edit the decoder writes as silence.
     pub(crate) start: u64,
+    /// Samples of silence the decoder wrote for leading empty edits.
+    leading_silence: u64,
     /// The packets, back to back in `spool`.
     pub(crate) samples: Vec<AudioSample>,
     pub(crate) spool: Spool,
@@ -253,6 +255,11 @@ impl EncodedAudio {
         match &self.description {
             Description::Mp4 { entry, roll } => Ok((Cow::Borrowed(entry), *roll)),
             Description::Mp3(info) => {
+                if self.leading_silence > 0 {
+                    return Err(Error::Unsupported(
+                        "MP3 in MP4 from an audio stream that does not start at time 0".into(),
+                    ));
+                }
                 let sizes: Vec<u32> = self.samples.iter().map(|sample| sample.size).collect();
                 let duration = self.samples.first().map_or(1, |sample| sample.duration);
                 let rates =
@@ -798,6 +805,7 @@ fn encode_with(
             .into_iter()
             .map(|size| AudioSample { size, duration })
             .collect(),
+        leading_silence: summary.timeline.start,
         spool,
     })
 }
