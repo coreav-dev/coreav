@@ -554,17 +554,20 @@ fn validate_support(
     reference: RefPlane<'_>,
     support: &InterSupport,
 ) -> Result<(), Error> {
-    for y in support.rows() {
-        let begin = y * reference.stride;
-        let left = support.first[0];
-        let right = support.last[0];
-        let row = reference
+    let row = |y: usize, first: usize, last: usize| {
+        let begin = y.checked_mul(reference.stride)?;
+        reference
             .data
-            .get(begin + left..=begin + right)
-            .ok_or(Error::Buffer)?;
-        if crate::domain::exceeds(row, config.depth.max_sample()) {
+            .get(begin.checked_add(first)?..=begin.checked_add(last)?)
+    };
+    for y in support.rows() {
+        let samples = row(y, support.first[0], support.last[0]).ok_or(Error::Buffer)?;
+        if crate::domain::exceeds(samples, config.depth.max_sample()) {
             return Err(Error::Sample);
         }
+    }
+    for y in support.rows() {
+        row(y, 0, reference.width - 1).ok_or(Error::Buffer)?;
     }
     Ok(())
 }

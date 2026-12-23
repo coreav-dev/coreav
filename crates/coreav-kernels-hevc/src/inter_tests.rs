@@ -1297,3 +1297,67 @@ fn huge_strides_reject_like_the_scalar_path() {
         }
     }
 }
+
+#[test]
+fn edge_blocks_with_short_reference_rows_write_nothing_on_rejection() {
+    let (stride, width, height, rows) = (100, 100, 80, 40);
+    let mut source = vec![7u16; 63 * stride + 12];
+    source[0] = 9;
+    let reference = RefPlane::prefix(&source, stride, width, height, rows).unwrap();
+    let request = config(8, Component::Luma, 0, 0, -16, 0).unwrap();
+    let mut samples = vec![0xbeef_u16; 16 * 64];
+    let mut predictor = vec![0; 16 * 64];
+    let mut scalar = vec![0; 16 * 64];
+    let fused = predict_inter_uni(
+        request,
+        reference,
+        RectMut::new(&mut samples, 16, 16, 64).unwrap(),
+        &mut predictor,
+        &mut [0; 512],
+    );
+    let expected = inter::interpolate_inter_scalar(
+        request,
+        reference,
+        RectMut::new(&mut scalar, 16, 16, 64).unwrap(),
+    );
+    assert!(expected.is_err());
+    assert_eq!(fused, expected);
+    assert!(samples.iter().all(|&value| value == 0xbeef));
+    let mut automatic = vec![i32::MIN; 16 * 64];
+    assert_eq!(
+        interpolate_inter(
+            request,
+            reference,
+            RectMut::new(&mut automatic, 16, 16, 64).unwrap()
+        ),
+        expected
+    );
+    assert!(automatic.iter().all(|&value| value == i32::MIN));
+}
+
+#[test]
+fn partial_reference_rows_are_rejected_before_any_write_on_both_paths() {
+    let (width, height, rows) = (40, 100, 67);
+    let source = vec![100u16; rows * width + 12];
+    let reference = RefPlane::prefix(&source, width, width, height, rows).unwrap();
+    for (mx, my) in [(1, 1), (1, 0), (0, 1), (0, 0)] {
+        let request = config(8, Component::Luma, 0, 0, mx, my).unwrap();
+        let mut automatic = vec![-7; 8 * 64];
+        let mut scalar = automatic.clone();
+        let actual = interpolate_inter(
+            request,
+            reference,
+            RectMut::new(&mut automatic, 8, 8, 64).unwrap(),
+        );
+        let expected = inter::interpolate_inter_scalar(
+            request,
+            reference,
+            RectMut::new(&mut scalar, 8, 8, 64).unwrap(),
+        );
+        assert_eq!(actual, expected, "{mx}/{my}");
+        assert_eq!(automatic, scalar, "{mx}/{my}");
+        if expected.is_err() {
+            assert!(scalar.iter().all(|&value| value == -7), "{mx}/{my}");
+        }
+    }
+}
