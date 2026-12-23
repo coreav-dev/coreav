@@ -301,13 +301,14 @@ def pixel_format(bit_depth, ssx, ssy, mono, matrix):
 UNSPECIFIED_COLOR = ['-bsf:v', 'av1_metadata=color_primaries=2:transfer_characteristics=2:matrix_coefficients=2']
 
 
-def oracle_frames(ffmpeg, stream, options, unspecified_color=False):
+def oracle_frames(ffmpeg, stream, options, unspecified_color=False, square_pixels=False):
     """The oracle's output frames: `(width, height, pixel format, MD5)`,
     or None and the end of its error output."""
     decoder = ['-oppoint', str(options['operating_point']), '-alllayers', str(int(options['all_layers'])),
                '-f', 'av1' if options['annexb'] else 'obu']
     md5s = subprocess.run([str(ffmpeg), '-hide_banner', '-nostdin', '-loglevel', 'error', *decoder,
                            '-i', str(stream), '-map', '0:v:0', *(UNSPECIFIED_COLOR if unspecified_color else []),
+                           *(['-vf', 'setsar=1'] if square_pixels else []),
                            '-fps_mode', 'passthrough', '-noautoscale', '-f', 'framemd5', '-'],
                           capture_output=True, timeout=TIMEOUT)
     if md5s.returncode != 0:
@@ -329,7 +330,7 @@ def oracle_error(stderr):
     """The last lines of FFmpeg's error output, without the addresses that
     change from run to run."""
     lines = re.sub(r' @ 0x[0-9a-f]+', '', stderr.decode(errors='replace')).strip().splitlines()
-    return ' / '.join(lines[-3:])
+    return ' / '.join(lines[-8:])
 
 
 def oracle_segments(ffmpeg, path, options, changes, identity_matrix):
@@ -344,8 +345,10 @@ def oracle_segments(ffmpeg, path, options, changes, identity_matrix):
         if piece is not None:
             part.write_bytes(piece)
         theirs, error = oracle_frames(ffmpeg, part, options)
+        if theirs is None:
+            theirs, error = oracle_frames(ffmpeg, part, options, square_pixels=True)
         if theirs is None and not identity_matrix:
-            theirs, error = oracle_frames(ffmpeg, part, options, unspecified_color=True)
+            theirs, error = oracle_frames(ffmpeg, part, options, unspecified_color=True, square_pixels=True)
         if piece is not None:
             part.unlink()
         if theirs is None:
