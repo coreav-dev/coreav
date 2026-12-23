@@ -112,6 +112,10 @@ impl Avx2 {
         Some(unsafe { satd_square(a, b, stride, width) })
     }
 
+    pub(crate) fn satd4(self, a: &[u8; 16], b: &[u8; 16]) -> u64 {
+        unsafe { satd4(a, b) }
+    }
+
     pub(crate) fn ssd(self, a: &[u8], b: &[u8], stride: usize, width: usize) -> Option<u64> {
         if !matches!(width, 4 | 8 | 16) || stride < width {
             return None;
@@ -121,6 +125,47 @@ impl Avx2 {
         let b = b.get(..extent)?;
         Some(unsafe { ssd_square(a, b, stride, width) })
     }
+}
+
+/// The SATD of one 4x4 block with its 16 residuals in raster order, so
+/// rows lie in the 64-bit groups of the register.
+#[target_feature(enable = "avx2")]
+unsafe fn satd4(a: &[u8; 16], b: &[u8; 16]) -> u64 {
+    let (a, b) = unsafe {
+        (
+            _mm_loadu_si128(a.as_ptr().cast()),
+            _mm_loadu_si128(b.as_ptr().cast()),
+        )
+    };
+    let residual = _mm256_sub_epi16(_mm256_cvtepu8_epi16(a), _mm256_cvtepu8_epi16(b));
+    let swapped = _mm256_shufflehi_epi16::<0xb1>(_mm256_shufflelo_epi16::<0xb1>(residual));
+    let pairs = _mm256_blend_epi16::<0xaa>(
+        _mm256_add_epi16(residual, swapped),
+        _mm256_sub_epi16(residual, swapped),
+    );
+    let swapped = _mm256_shuffle_epi32::<0xb1>(pairs);
+    let rows = _mm256_blend_epi16::<0xcc>(
+        _mm256_add_epi16(pairs, swapped),
+        _mm256_sub_epi16(pairs, swapped),
+    );
+    let swapped = _mm256_shuffle_epi32::<0x4e>(rows);
+    let rows = _mm256_blend_epi32::<0xcc>(
+        _mm256_add_epi16(rows, swapped),
+        _mm256_sub_epi16(rows, swapped),
+    );
+    let swapped = _mm256_permute2x128_si256::<0x01>(rows, rows);
+    let coefficients = _mm256_blend_epi32::<0xf0>(
+        _mm256_add_epi16(rows, swapped),
+        _mm256_sub_epi16(rows, swapped),
+    );
+    let sums = _mm256_madd_epi16(_mm256_abs_epi16(coefficients), _mm256_set1_epi16(1));
+    let sums = _mm_add_epi32(
+        _mm256_castsi256_si128(sums),
+        _mm256_extracti128_si256::<1>(sums),
+    );
+    let sums = _mm_add_epi32(sums, _mm_shuffle_epi32::<0x4e>(sums));
+    let sums = _mm_add_epi32(sums, _mm_shuffle_epi32::<0xb1>(sums));
+    (_mm_cvtsi128_si32(sums) as u32 / 2).into()
 }
 
 #[target_feature(enable = "avx2")]

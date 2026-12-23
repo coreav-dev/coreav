@@ -213,6 +213,15 @@ pub(crate) fn ssd_scalar(
     Ok(sum)
 }
 
+/// The SATD of one 4x4 block of raster samples.
+pub(crate) fn satd4(source: &[u8; 16], predicted: &[u8; 16]) -> Result<u64> {
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if let Some(simd) = arithmetic() {
+        return Ok(simd.satd4(source, predicted));
+    }
+    crate::transform::satd(source, predicted, 0, 4)
+}
+
 pub(crate) fn satd(
     source: &[u8],
     predicted: &[u8],
@@ -240,6 +249,35 @@ pub(crate) fn satd(
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_satd_matches_the_area_satd() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as u8
+        };
+        let mut cases = vec![([255; 16], [0; 16]), ([0; 16], [255; 16])];
+        for k in 0..16 {
+            let mut a = [0; 16];
+            a[k] = 255;
+            cases.push((a, [0; 16]));
+            cases.push(([0; 16], a));
+        }
+        cases.extend((0..2000).map(|_| {
+            (
+                std::array::from_fn(|_| next()),
+                std::array::from_fn(|_| next()),
+            )
+        }));
+        for (a, b) in cases {
+            let want = crate::transform::satd(&a, &b, 0, 4).unwrap();
+            assert_eq!(satd4(&a, &b), Ok(want));
+            assert_eq!(satd(&a, &b, 0, 4, 4), Ok(want));
+        }
+    }
 
     #[test]
     fn squared_differences_match_the_scalar_sum_and_refuse_bad_areas() {

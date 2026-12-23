@@ -92,6 +92,14 @@ impl Tile {
         }
         Ok(())
     }
+    fn block4(&self, x: usize, y: usize) -> Result<[u8; 16]> {
+        let mut block = [0; 16];
+        for (j, row) in block.chunks_exact_mut(4).enumerate() {
+            let at = Self::at(x, y + j);
+            row.copy_from_slice(self.0.get(at..at + 4).ok_or(Error::Internal)?);
+        }
+        Ok(block)
+    }
     fn forward(&self, source: &Self, x: usize, y: usize) -> Result<t::Forward> {
         t::forward(&source.0, &self.0, Self::at(x, y), STRIDE)
     }
@@ -927,15 +935,16 @@ impl Luma {
             let predicted = predicted_mode(&self.modes, top, left, p);
             let mut ranked = [UNRANKED; 9];
             let samples = self.tile.neighbours4(x, y, a)?;
+            let original = source.block4(x, y)?;
             for (slot, mode) in ranked.iter_mut().zip(0..9) {
                 if !legal(mode, 4, a) {
                     continue;
                 }
-                self.tile.put4(x, y, &samples.predict(mode))?;
                 let mut rate = contexts.estimate();
                 rate.intra4_mode(mode, predicted);
                 *slot = (
-                    self.tile.satd(source, x, y, 4)? + satd_rate(1 << (qp / 6), rate.rate),
+                    crate::kernels::satd4(&original, &samples.predict(mode))?
+                        + satd_rate(1 << (qp / 6), rate.rate),
                     mode,
                 );
             }
@@ -998,11 +1007,7 @@ impl Luma {
                     };
                     let score =
                         u64::from(cabac::BIT) * self.tile.error(source, x, y, 4)? + lambda * rate;
-                    let mut block = [0; 16];
-                    for (j, row) in block.chunks_exact_mut(4).enumerate() {
-                        let at = Tile::at(x, y + j);
-                        row.copy_from_slice(self.tile.0.get(at..at + 4).ok_or(Error::Internal)?);
-                    }
+                    let block = self.tile.block4(x, y)?;
                     Ok::<_, Error>(((score, rate, mode), block, levels, count))
                 })();
                 match result {
