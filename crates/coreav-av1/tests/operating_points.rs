@@ -181,6 +181,20 @@ fn a_length_delimited_stream_reads_with_or_without_obu_sizes() {
 }
 
 #[test]
+fn an_obu_size_near_the_largest_is_truncated() {
+    for obu in [
+        &[0x12, 0xff, 0xff, 0xff, 0xff, 0x0f][..],
+        &[0x16, 0x00, 0xfc, 0xff, 0xff, 0xff, 0x0f],
+    ] {
+        let mut parser = Parser::new(Limits::default());
+        assert_eq!(
+            parser.read_obu(obu),
+            Err(Error::Truncated("an OBU's payload"))
+        );
+    }
+}
+
+#[test]
 fn an_obu_size_shorter_than_its_obu_length_is_invalid() {
     let td = obu(TD, &[]);
     let frame_unit = delimited(&[td.as_slice(), &[0]].concat());
@@ -189,4 +203,22 @@ fn an_obu_size_shorter_than_its_obu_length_is_invalid() {
         shown_annexb(&stream),
         Err(Error::Invalid("obu_size disagrees with obu_length"))
     );
+}
+
+/// Each repeat of the stream starts a new coded video sequence with the
+/// same sequence header, and `choose_operating_point( )` runs at each
+/// sequence header (5.5.1).
+#[test]
+fn an_operating_point_applies_at_the_next_sequence_header() {
+    let mut parser = Parser::new(Limits::default());
+    let mut shown = Vec::new();
+    for op in [0, 1, 0] {
+        parser.set_operating_point(op);
+        for o in units().into_iter().flatten() {
+            if let (Obu::TileGroup { shown: Some(f), .. }, _) = parser.read_obu(&o).unwrap() {
+                shown.push((op, f.temporal_id));
+            }
+        }
+    }
+    assert_eq!(shown, [(0, 0), (0, 1), (1, 0), (0, 0), (0, 1)]);
 }

@@ -246,9 +246,9 @@ impl Parser {
         self.limits.max_memory_bytes = bytes;
     }
 
-    /// Selects operating point `op` (`choose_operating_point( )`) for the
-    /// coded video sequences whose sequence headers follow; a sequence with
-    /// fewer operating points selects its operating point 0.
+    /// Selects operating point `op` (`choose_operating_point( )`) from the
+    /// next sequence header on, also when it repeats the current one; a
+    /// sequence with fewer operating points selects its operating point 0.
     pub fn set_operating_point(&mut self, op: usize) {
         self.operating_point = op;
     }
@@ -468,6 +468,12 @@ impl Parser {
     }
 
     fn set_sequence(&mut self, sequence: SequenceHeader) -> Result<()> {
+        let op = if self.operating_point <= usize::from(sequence.operating_points_cnt_minus_1) {
+            self.operating_point
+        } else {
+            0
+        };
+        self.operating_point_idc = sequence.operating_points.get(op).map_or(0, |p| p.idc);
         if let Some(old) = &self.sequence {
             if old.same_sequence(&sequence) {
                 self.sequence = Some(sequence);
@@ -478,12 +484,6 @@ impl Parser {
             self.stored = Default::default();
         }
         self.prev_frame_id = None;
-        let op = if self.operating_point <= usize::from(sequence.operating_points_cnt_minus_1) {
-            self.operating_point
-        } else {
-            0
-        };
-        self.operating_point_idc = sequence.operating_points.get(op).map_or(0, |p| p.idc);
         self.sequence = Some(sequence);
         Ok(())
     }
