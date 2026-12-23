@@ -3,11 +3,7 @@
 //! its output to the prediction (step 3 of the reconstruct process,
 //! section 7.12.3).
 
-#[cfg(all(
-    target_arch = "x86_64",
-    not(feature = "scalar"),
-    any(feature = "test-support", not(feature = "conformance"))
-))]
+#[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
 use crate::simd::Avx2;
 use crate::tables::{
     COS128_LOOKUP, SINPI_1_9, SINPI_2_9, SINPI_3_9, SINPI_4_9, TRANSFORM_ROW_SHIFT,
@@ -736,22 +732,19 @@ pub fn inverse_transform_add<P: Pixel>(
     let col_clamp_range = (bd + 6).max(16);
     let col_min = -(1i64 << (col_clamp_range - 1));
     let col_max = (1i64 << (col_clamp_range - 1)) - 1;
-    // With `conformance` the scalar transforms run, which note what breaks
-    // the ranges, except where a test compares the two.
     #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
-    if (cfg!(feature = "test-support") || !cfg!(feature = "conformance"))
-        && !lossless
-        && let Some(avx2) = Avx2::detect()
-        && let Some(()) = avx2.inverse_transform_add(
-            plane,
-            (x, y),
-            (log2w, log2h),
-            tx_type.parts(),
-            row_shift,
-            dequant,
-            bit_depth,
-        )
-    {
+    let added = !lossless
+        && Avx2::detect().is_some_and(|avx2| {
+            let (at, log2, parts) = ((x, y), (log2w, log2h), tx_type.parts());
+            let done =
+                avx2.inverse_transform_add(plane, at, log2, parts, row_shift, dequant, bit_depth);
+            done.is_some()
+        });
+    #[cfg(not(all(target_arch = "x86_64", not(feature = "scalar"))))]
+    let added = false;
+    // With `conformance` the scalar transforms run as well, to report the
+    // values outside the ranges.
+    if added && !cfg!(feature = "conformance") {
         return Some(());
     }
     let mut residual = [0i64; 64 * 64];
@@ -789,6 +782,9 @@ pub fn inverse_transform_add<P: Pixel>(
                 *r = round2(t.get(i), col_shift);
             }
         }
+    }
+    if added {
+        return Some(());
     }
     for i in 0..h {
         let yy = if flip_ud { h - i - 1 } else { i };

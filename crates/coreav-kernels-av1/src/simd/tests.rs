@@ -340,7 +340,6 @@ fn transform<P: Pixel>(random: &mut Random, bit_depth: BitDepth) -> bool {
     true
 }
 
-#[cfg(any(feature = "test-support", not(feature = "conformance")))]
 #[test]
 fn inverse_transforms_equal_the_scalar_kernels() {
     with_avx2(|random| {
