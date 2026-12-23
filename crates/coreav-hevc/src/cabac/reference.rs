@@ -39,6 +39,7 @@ impl<'a, 'b> Cabac<'a, 'b> {
         self.input.position()
     }
 
+    #[cfg(test)]
     pub(crate) fn raw_bits(&mut self, width: u32) -> Result<u32> {
         if self.phase != Phase::Terminated || width > 32 {
             self.phase = Phase::Failed;
@@ -51,6 +52,7 @@ impl<'a, 'b> Cabac<'a, 'b> {
         result
     }
 
+    #[cfg(test)]
     pub(crate) fn restart(&mut self) -> Result<()> {
         if self.phase != Phase::Terminated || self.position() % 8 != 0 {
             self.phase = Phase::Failed;
@@ -90,6 +92,7 @@ impl<'a, 'b> Cabac<'a, 'b> {
         self.record(result)
     }
 
+    #[cfg(test)]
     pub(crate) fn terminate(&mut self) -> Result<bool> {
         self.start_bin()?;
         let result = self.decode_terminate();
@@ -174,6 +177,7 @@ impl<'a, 'b> Cabac<'a, 'b> {
         Ok(bin)
     }
 
+    #[cfg(test)]
     fn decode_terminate(&mut self) -> Result<bool> {
         self.range -= 2;
         if self.offset >= self.range {
