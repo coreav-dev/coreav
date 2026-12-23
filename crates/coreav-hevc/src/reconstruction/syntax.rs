@@ -1610,6 +1610,7 @@ impl Walker<'_, '_, '_> {
         Ok(())
     }
 
+    #[inline(never)]
     fn references(&mut self, block: &ReconstructionBlock) -> Result<()> {
         let side = block.area.side();
         let x = block.area.x;

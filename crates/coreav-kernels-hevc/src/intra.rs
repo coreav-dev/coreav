@@ -83,6 +83,7 @@ pub fn predict_intra(
     prediction_samples(config, &p, &mut output)
 }
 
+#[inline(never)]
 fn reference_samples(
     config: IntraPrediction,
     references: &[Option<u16>],
@@ -146,6 +147,7 @@ fn reference_samples(
     Ok(p)
 }
 
+#[inline(never)]
 fn prediction_samples(
     config: IntraPrediction,
     p: &[i32],

@@ -5,6 +5,7 @@ use coreav_kernels_hevc::{
     self as kernels, BitDepth, BoundaryStrength, EdgeAxis, EdgeSegment, SaoBand, SaoEdge,
 };
 
+#[inline(never)]
 fn transform_boundary(
     cell: Cell,
     position: [usize; 2],
@@ -27,6 +28,7 @@ fn nearby(first: MotionReference, second: MotionReference) -> bool {
         && (i32::from(first.vector.y) - i32::from(second.vector.y)).abs() < 4
 }
 
+#[inline(never)]
 fn strength(
     p: Cell,
     q: Cell,
