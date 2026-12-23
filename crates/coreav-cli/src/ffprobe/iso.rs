@@ -479,6 +479,7 @@ pub(super) fn probe<S: Source>(
             && t.rounded_presentation_offset(movie.timescale)
                 .is_some_and(|start| i64::try_from(start).is_ok())
     });
+    let mut copy_starts = Vec::new();
     for (i, original) in movie.tracks.iter().enumerate() {
         // A protected entry is described by the format it wraps, as
         // `ffprobe` reports it.
@@ -535,6 +536,7 @@ pub(super) fn probe<S: Source>(
         // model `ffprobe` states other starts in a movie with fragments, and
         // none of a track without samples or where it does not open the file.
         let simple = matches!(track.edit_list, coreav_isobmff::EditList::Simple { .. });
+        let from_packets = head.start;
         if track.edit_list != coreav_isobmff::EditList::None
             && (simple || (!movie.has_fragments() && signed_edits && head.first.is_some()))
             && movie.timescale > 0
@@ -548,6 +550,7 @@ pub(super) fn probe<S: Source>(
             }
             head.start = start;
         }
+        copy_starts.push(if simple { head.start } else { from_packets });
         priming.push(skip);
         shifts.push(dts_shift(movie, track, &mut *source, limits));
         steps.push(head.steps.first().copied());
@@ -744,6 +747,17 @@ pub(super) fn probe<S: Source>(
     );
     let output_timing = output_span(&spans);
     report.iso_format_output = Some(format_timing(probed.size, output_timing));
+    let copied: Vec<_> = spans
+        .iter()
+        .zip(copy_starts)
+        .map(|(&(kind, timescale, _, duration), start)| (kind, timescale, start, duration))
+        .collect();
+    if copied != spans {
+        report.copy_timing = Some(super::CopyTiming {
+            format: format(movie, &probed, name, span(&copied), meta.stream_group_count),
+            output: format_timing(probed.size, output_span(&copied)),
+        });
+    }
     summary_complete &= (start, duration) == output_timing
         && duration
             == movie

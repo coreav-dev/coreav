@@ -49,6 +49,7 @@ use coreav_isobmff_write::{
     JoinOptions, MatroskaRemuxOptions, OnUnsupported, Placement, RemuxInputsOptions, RemuxOptions,
     SplitAt, SplitOptions, StreamTimecode, Timecode, TrackChoice, VideoChoice,
 };
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// A command that is not run.
@@ -488,10 +489,13 @@ fn run_command(
                     .report,
             );
         }
-        let job = plan_inputs(&command, &reports)?;
-        return write(&command, &job);
+        let (job, corrected) = plan_admitted(&reports, |reports| plan_inputs(&command, reports))?;
+        return write(&command, &job, corrected.as_ref());
     }
-    let job = plan(&command, &report, list)?;
+    let (job, corrected) = plan_admitted(std::slice::from_ref(&report), |reports| {
+        let report = reports.first().unwrap_or(&report);
+        plan(&command, report, list.clone())
+    })?;
     #[cfg(feature = "native-h264-encoder")]
     if native.is_some() && !matches!(job, Job::Transcode(_)) {
         return Err(Refusal::not_native("native H.264 requires video encoding").into());
@@ -563,7 +567,7 @@ fn run_command(
     }
     drop(report);
     drop(file);
-    write(&command, &job)
+    write(&command, &job, corrected.as_ref())
 }
 
 fn probe_failure(failure: Failure) -> Stop {
@@ -1570,7 +1574,8 @@ fn concat_offsets(paths: &[PathBuf]) -> Result<Vec<Rational>, Stop> {
         let mut file = FileSource::open(path).map_err(WriteFailure::from)?;
         let report = crate::ffprobe::probe(&mut file, size, &path.display().to_string(), None)
             .map_err(WriteFailure::Rejected)?
-            .report;
+            .report
+            .for_copy();
         let (Some(start), Some(duration)) =
             (micros(&report, "start_time"), micros(&report, "duration"))
         else {
@@ -2039,11 +2044,106 @@ fn plan_inputs(command: &Command, reports: &[Report]) -> Result<Job, Refusal> {
         left_out_covers: left_out_covers(first, &first_streams),
         options: RemuxInputsOptions {
             interleave_packets: compatibility,
+            round_delays: false,
             rebuild_durations: compatibility,
             origins: reports.iter().map(copy_origin).collect(),
             timecodes,
         },
     })
+}
+
+impl Job {
+    /// Whether the output holds the packets of the input, not a decode of it.
+    fn copies(&self) -> bool {
+        matches!(
+            self,
+            Job::Remux { .. }
+                | Job::RemuxInputs { .. }
+                | Job::Clip(_)
+                | Job::AudioClip(_)
+                | Job::ExtractAudio { .. }
+                | Job::MatroskaOutput { .. }
+                | Job::Join { .. }
+                | Job::Split(_)
+                | Job::Mpegts { .. }
+        )
+    }
+}
+
+/// The job for these inputs. A stream copy is planned, and so admitted, with
+/// [`Report::for_copy`]; beside it comes the copy that subtracts the start
+/// `ffprobe` states, when that is another one.
+fn plan_admitted(
+    reports: &[Report],
+    plan: impl Fn(&[Report]) -> Result<Job, Refusal>,
+) -> Result<(Job, Option<Job>), Refusal> {
+    let stated = plan(reports);
+    if reports.iter().all(|r| r.copy_timing.is_none())
+        || stated.as_ref().is_ok_and(|job| !job.copies())
+    {
+        return stated.map(|job| (job, None));
+    }
+    let admitted: Vec<Report> = reports.iter().map(Report::for_copy).collect();
+    match plan(&admitted) {
+        Ok(job) if job.copies() => {
+            let corrected = stated.ok().filter(|other| *other != job);
+            Ok((job, corrected))
+        }
+        Ok(_) => stated.map(|job| (job, None)),
+        Err(refusal) => Err(stated.err().unwrap_or(refusal)),
+    }
+}
+
+/// An output that knows whether a writer has begun to write, which it does
+/// once it has checked its whole source. Without a destination it stops the
+/// writer there.
+struct Begun<'a> {
+    out: Option<&'a mut dyn Write>,
+    begun: bool,
+}
+
+impl Write for Begun<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.begun = true;
+        match &mut self.out {
+            Some(out) => out.write(bytes),
+            None => Err(std::io::Error::other("the copy is only checked")),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.as_mut().map_or(Ok(()), |out| out.flush())
+    }
+}
+
+/// Writes `job`, or `corrected` where the writer takes both. `write` is told
+/// whether to round delays between two ticks, which only `corrected` does.
+fn write_admitted<T>(
+    job: &Job,
+    corrected: Option<&Job>,
+    out: &mut dyn Write,
+    mut write: impl FnMut(&Job, bool, &mut dyn Write) -> Result<T, WriteFailure>,
+) -> Result<T, WriteFailure> {
+    let Some(corrected) = corrected else {
+        return write(job, false, out);
+    };
+    let mut check = Begun {
+        out: None,
+        begun: false,
+    };
+    if let Err(failure) = write(job, false, &mut check)
+        && !check.begun
+    {
+        return Err(failure);
+    }
+    let mut output = Begun {
+        out: Some(&mut *out),
+        begun: false,
+    };
+    match write(corrected, true, &mut output) {
+        Err(_) if !output.begun => write(job, false, out),
+        written => written,
+    }
 }
 
 /// The reason a writer gives for a source it does not implement, as
@@ -2099,7 +2199,7 @@ pub(crate) fn check_output(command: &Command, path: &Path) -> Result<bool, Refus
 /// Writes the output of `job`: to a temporary file next to each output,
 /// moved into place only once the whole job succeeded. A transcode is
 /// [`encode::write`]'s, in a build that has it.
-fn write(command: &Command, job: &Job) -> Result<serde_json::Value, Stop> {
+fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_json::Value, Stop> {
     if let Job::Mpegts { video } = job {
         return ts::write(command, *video);
     }
@@ -2175,7 +2275,7 @@ fn write(command: &Command, job: &Job) -> Result<serde_json::Value, Stop> {
         )
         .map_err(WriteFailure::from)?;
     }
-    let written = output::to_file(&path, force, |out| match job {
+    let copy = |job: &Job, round_delays: bool, out: &mut dyn Write| match job {
         Job::RemuxInputs {
             streams,
             left_out_covers,
@@ -2184,7 +2284,11 @@ fn write(command: &Command, job: &Job) -> Result<serde_json::Value, Stop> {
             let paths: Vec<&Path> = std::iter::once(input)
                 .chain(command.more_inputs.iter().map(Path::new))
                 .collect();
-            crate::remux::run_inputs(&paths, streams, left_out_covers, options, &allowlist, out)
+            let options = RemuxInputsOptions {
+                round_delays,
+                ..options.clone()
+            };
+            crate::remux::run_inputs(&paths, streams, left_out_covers, &options, &allowlist, out)
                 .map(|summary| crate::remux::document(&summary, &RemuxOptions::default()))
         }
         Job::MatroskaOutput { streams, matroska } => {
@@ -2221,6 +2325,7 @@ fn write(command: &Command, job: &Job) -> Result<serde_json::Value, Stop> {
         } => {
             let options = RemuxOptions {
                 interleave_packets: true,
+                round_delays,
                 rebuild_durations: true,
                 origin: *origin,
                 streams: Some(streams.clone()),
@@ -2302,6 +2407,9 @@ fn write(command: &Command, job: &Job) -> Result<serde_json::Value, Stop> {
         | Job::Pcm { .. }
         | Job::RawAudio(_)
         | Job::Frames { .. } => Ok(serde_json::Value::Null),
+    };
+    let written = output::to_file(&path, force, |out| {
+        write_admitted(job, corrected, out, copy)
     });
     match (written, refused) {
         (Err(_), Some(words)) => Err(Refusal::not_native(words).into()),
@@ -2680,6 +2788,7 @@ mod tests {
             summary: Default::default(),
             summary_aspects: Vec::new(),
             iso_format_output: None,
+            copy_timing: None,
             streams: vec![
                 stream(StreamKind::Video, vec![]),
                 stream(
@@ -2735,6 +2844,7 @@ mod tests {
             summary: Default::default(),
             summary_aspects: Vec::new(),
             iso_format_output: None,
+            copy_timing: None,
             streams: vec![
                 Stream {
                     kind: StreamKind::Video,

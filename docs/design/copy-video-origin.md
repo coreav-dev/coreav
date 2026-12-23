@@ -16,9 +16,11 @@ The writer uses ISO/IEC 14496-12 8.6.1.3 composition times and 8.6.6 edit mappin
 
 Alternatives: reusing the seek/clip writer did not produce exact output on an unedited source; changing native remux defaults would break its preservation contract. Refusing every positive origin would be safe, but files that start late are common enough to copy natively. The explicit, checked option separates those contracts.
 
-### Delays between two ticks
+### Files with edit lists beyond the simple model
 
-A delay that ends between two of its stream's media ticks is refused when packets are ordered, with one exception. In a file where some stream has several media edits, or an edit CoreAV does not apply (a repeated or overlapping edit, a rate other than 1), that stream can set the start of the file. Without it the other streams would start the file later, and their delays would come out exact. A copied stream of such a file is therefore ordered by the nearest media tick, as FFmpeg reads the delay, if it would need no rounding with the start of the other streams. Its edit is stored unchanged. Rounding in every file would make more copies native, but some of them differ from FFmpeg's in packet order, stream durations or the place of the video.
+A track with several media edits, or an edit CoreAV does not apply (a repeated or overlapping edit, a rate other than 1), starts after its leading empty edits, which its packets alone do not show. `Report` keeps the start its packets show in `copy_timing`, and a stream copy is planned with it and checked by the writer without output. Only a copy that passes is then written with the start `coreav ffprobe` prints. Where the writer refuses that start, the copy is written as it was checked. The reported start alone would make more copies native, but some of them differ from FFmpeg's in packet order, stream durations or the place of the video. A list of files to join is placed by `copy_timing` alone.
+
+The reported start can leave another stream of such a file with a delay that ends between two of its media ticks, which packet ordering otherwise refuses. `RemuxOptions::round_delays` orders the packets by the nearest tick then, as FFmpeg reads the delay, and stores the edit unchanged. It is set only for that second pass.
 
 ## Verification before delivery
 

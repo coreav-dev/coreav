@@ -607,9 +607,10 @@ fn a_late_edit_list_with_several_edits_starts_after_its_empty_edits() {
         "2.000000"
     );
 
-    // The repeated edits of the audio or the subtitle start this file at 0,
-    // so the video keeps its delay of 977 ms, which ends between two of its
-    // ticks. Only a file with such edits is copied then.
+    // The subtitle starts this file at 0, so the video keeps its delay of
+    // 977 ms, which ends between two of its ticks, and is refused. Where that
+    // subtitle has the repeated edits, the packets alone do not show its
+    // start, and the video is copied, with its delay.
     let text = "1\n00:00:00,000 --> 00:00:01,000\ntext\n";
     std::fs::write(dir.join("text.srt"), text).unwrap();
     let apart = ["-i", "both.mp4", "-i", "text.srt", "-map", "0", "-map", "1"];
@@ -629,7 +630,7 @@ fn a_late_edit_list_with_several_edits_starts_after_its_empty_edits() {
     assert!(result.status.success(), "{result:?}");
     edited(dir, "ticks.mp4", 0, &late, "ticks.mp4");
     for (sound, subtitle, copied) in [
-        (twice, once, true),
+        (twice, once, false),
         (late, twice, true),
         (once, once, false),
     ] {
@@ -679,17 +680,67 @@ fn a_late_edit_list_with_several_edits_starts_after_its_empty_edits() {
     }
     assert_eq!(start(dir, "beside.mp4"), 0.0);
 
-    // An edit that ends after its media ends with it in a copy of several
-    // inputs too.
+    // The first video is refused for its delay, whatever starts the second.
+    edited(dir, "ticks.mp4", 1, &late, "second.mp4");
+    edited(dir, "second.mp4", 2, &twice, "second.mp4");
+    let inputs = ["-i", "between.mp4", "-i", "second.mp4", "-map", "0:v"];
+    let copy = ["-map", "1:v", "-c", "copy", "pair.mp4"];
+    let result = native(dir, &[&inputs[..], &copy].concat());
+    let error = String::from_utf8_lossy(&result.stderr).into_owned();
+    assert!(error.contains("an exact edit delay"), "{error}");
+    // A list of files is placed by the starts their packets show.
+    edited(dir, "ticks.mp4", 1, &twice, "listed.mp4");
+    std::fs::write(dir.join("list.txt"), "file 'listed.mp4'\n".repeat(2)).unwrap();
+    let list = ["-f", "concat", "-i", "list.txt", "-map", "0:v"];
+    let result = native(dir, &[&list[..], &["-c", "copy", "list.mp4"]].concat());
+    let error = String::from_utf8_lossy(&result.stderr).into_owned();
+    assert!(error.contains("starts at a nonzero time"), "{error}");
+
+    // The video starts 6/7 s late, which is less in its ticks than in the
+    // microseconds of the file's start. The repeated edits of the audio start
+    // the file earlier, but the copy is refused as it is without them.
+    let copied = ["-i", "both.mp4", "-c", "copy", "-movie_timescale", "7"];
+    let ticks = ["-video_track_timescale", "10000000", "seven.mp4"];
+    ffmpeg(dir, &[&copied[..], &ticks].concat());
+    edited(
+        dir,
+        "seven.mp4",
+        0,
+        &[(858, None), (3000, Some(0.0))],
+        "seven.mp4",
+    );
+    edited(dir, "seven.mp4", 1, &again, "seven.mp4");
+    let copy = ["-i", "seven.mp4", "-map", "0:v", "-c", "copy", "sixth.mp4"];
+    let result = native(dir, &copy);
+    let error = String::from_utf8_lossy(&result.stderr).into_owned();
+    assert!(error.contains("starts before the origin"), "{error}");
+    assert!(!dir.join("sixth.mp4").exists());
+
+    // Video whose first of several edits begins inside a frame seems, from its
+    // packets, to start before 0, which refuses a copy of the audio beside it.
+    let source = "testsrc2=size=64x48:rate=25:duration=3";
+    let reordered = ["-f", "lavfi", "-i", source, "-i", "clean.mp4"];
+    let codecs = ["-c:v", "libx264", "-bf", "2", "-c:a", "copy"];
+    ffmpeg(
+        dir,
+        &[&reordered[..], &codecs, &clock, &["order.mp4"]].concat(),
+    );
+    let ahead = [(1000, Some(0.1)), (1000, Some(1.5))];
+    edited(dir, "order.mp4", 0, &ahead, "order.mp4");
+    let copy = ["-i", "order.mp4", "-map", "0:a", "-c", "copy", "ahead.mp4"];
+    let result = native(dir, &copy);
+    let error = String::from_utf8_lossy(&result.stderr).into_owned();
+    assert!(error.contains("this nonzero input origin"), "{error}");
+    assert!(!dir.join("ahead.mp4").exists());
+
+    // An edit that ends after its media is refused beside a late input.
     edited(dir, "clock.mp4", 0, &[(4000, Some(0.0))], "long.mp4");
     let joined = ["-i", "long.mp4", "-i", "clock.mp4"];
     let maps = ["-map", "0:a", "-map", "1:a", "-c", "copy"];
     let result = native(dir, &[&joined[..], &maps, &["joined.mp4"]].concat());
-    assert!(result.status.success(), "{result:?}");
-    let joined = std::fs::read(dir.join("joined.mp4")).unwrap();
-    let list = joined.windows(4).position(|kind| kind == b"elst").unwrap();
-    // One edit of 3000 ms, as long as the media.
-    assert_eq!(joined[list + 8..list + 16], [0, 0, 0, 1, 0, 0, 0x0b, 0xb8]);
+    let error = String::from_utf8_lossy(&result.stderr).into_owned();
+    assert!(error.contains("beyond the copied media"), "{error}");
+    assert!(!dir.join("joined.mp4").exists());
 
     // `ffprobe` states no such start of a fragmented movie's video.
     let fragments = "frag_keyframe+default_base_moof+delay_moov";

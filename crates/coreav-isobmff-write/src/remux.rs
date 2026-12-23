@@ -142,6 +142,7 @@ pub fn remux_mp4_inputs_with_options<S: Source, W: Write>(
     let options = RemuxOptions {
         timecodes: options.timecodes.clone(),
         interleave_packets: options.interleave_packets,
+        round_delays: options.round_delays,
         rebuild_durations: options.rebuild_durations,
         on_unsupported: OnUnsupported::Fail,
         left_out_covers: left_out_covers.to_vec(),
@@ -547,6 +548,9 @@ fn remux<S: Source, R: Source, W: Write>(
         && plans.iter().any(|plan| plan.track.kind == TrackKind::Video)
     {
         muxer.interleave_packets()?;
+        if options.round_delays {
+            muxer.round_delays();
+        }
     }
     let mut kept: Vec<Kept<'_>> = Vec::new();
     for mut plan in plans {
@@ -579,7 +583,6 @@ fn remux<S: Source, R: Source, W: Write>(
                 &mut plan.edits,
                 plan.declared,
                 rebuild_durations,
-                options.rebuild_durations,
                 &mut muxer,
                 index,
                 input_source,
@@ -804,16 +807,6 @@ fn remux<S: Source, R: Source, W: Write>(
             k.composition_end,
         );
         muxer.set_edits(index, edits?)?;
-    }
-
-    for (index, k) in kept.iter().enumerate() {
-        let source = match k.input.checked_sub(1) {
-            Some(other) => other_movies.get(other).ok_or_else(overflow)?,
-            None => &movie,
-        };
-        if rounds_delay(source, k.track) {
-            muxer.round_delay(index)?;
-        }
     }
 
     // The optional boxes of the kept streams and of the movie.
@@ -2461,9 +2454,7 @@ impl ReplacedEdits {
 
 /// Pass 1 for one stream: pushes every sample to the muxer and sets the
 /// declared durations; returns the first decode time, the last frame's
-/// composition end relative to it and the minimum composition time. Rebuilt
-/// durations end a simple edit with the copied samples. With
-/// `whole_presentation`, it must cover them too.
+/// composition end relative to it and the minimum composition time.
 #[allow(clippy::too_many_arguments)]
 fn list<S: Source>(
     movie: &Movie,
@@ -2471,7 +2462,6 @@ fn list<S: Source>(
     source_edits: &mut [Edit],
     declared: Option<u64>,
     rebuild_durations: bool,
-    whole_presentation: bool,
     muxer: &mut Muxer,
     index: usize,
     source: &mut S,
@@ -2489,7 +2479,6 @@ fn list<S: Source>(
     for packet in movie.packets(track.index, &mut *source, limits, budget)? {
         let packet = packet?;
         if rebuild_durations
-            && (whole_presentation || source_edits.is_empty())
             && track.kind == TrackKind::Video
             && packet.cts < *first_cts.get_or_insert(packet.cts)
         {
@@ -2549,7 +2538,6 @@ fn list<S: Source>(
             ..
         } = track.edit_list
         && !(movie.has_fragments() && segment == 0)
-        && (whole_presentation || end.is_some_and(|end| end > media_time))
     {
         let end = end.ok_or_else(overflow)?;
         let lower = if track.description.codec == Codec::Aac {
@@ -2565,18 +2553,14 @@ fn list<S: Source>(
         let scale = u128::from(track.timescale);
         let movie_scale = u128::from(movie.timescale);
         let boundary = u128::from(segment) * scale;
+        let lower = u128::from(relative(lower)?) * movie_scale;
         let end = u128::from(relative(end)?) * movie_scale;
         let upper = end.div_ceil(scale) * scale;
-        if whole_presentation {
-            let lower = u128::from(relative(lower)?) * movie_scale;
-            if boundary < lower || (track.description.codec == Codec::Aac && boundary == lower) {
-                return Err(
-                    unsupported("an edit changes the copied media's presentation end").into(),
-                );
-            }
+        if boundary < lower || (track.description.codec == Codec::Aac && boundary == lower) {
+            return Err(unsupported("an edit changes the copied media's presentation end").into());
         }
         if boundary > upper {
-            if whole_presentation && (track.description.codec != Codec::Aac || end % scale != 0) {
+            if track.description.codec != Codec::Aac || end % scale != 0 {
                 return Err(unsupported("an edit extends beyond the copied media").into());
             }
             source_edits.last_mut().ok_or_else(overflow)?.duration =
@@ -2681,7 +2665,9 @@ fn delay(movie: &Movie, k: &Kept<'_>, origin: Rational) -> Result<u64, Error> {
             .filter(|_| k.first_dts == 0)
             .map(i128::from)
     } else {
-        k.track.rounded_presentation_offset(movie.timescale)
+        k.track
+            .presentation_offset(movie.timescale)
+            .map(Rational::round)
     };
     start
         .ok_or(unsupported(
@@ -2690,48 +2676,6 @@ fn delay(movie: &Movie, k: &Kept<'_>, origin: Rational) -> Result<u64, Error> {
         .checked_sub(origin)
         .and_then(|delay| u64::try_from(delay).ok())
         .ok_or(unsupported("a stream that starts before the origin"))
-}
-
-/// Whether packet ordering counts a delay of `track` that ends between two
-/// of its ticks as the nearest one. Only in an unfragmented source where some
-/// track has more than one media edit or an edit the packets do not apply,
-/// and only a track that needs no rounding once the source starts
-/// with its other streams. Every other inexact delay is refused.
-fn rounds_delay(movie: &Movie, track: &Track) -> bool {
-    let streams = || {
-        movie
-            .tracks
-            .iter()
-            .filter(|t| matches!(t.kind, TrackKind::Video | TrackKind::Audio))
-    };
-    if movie.has_fragments()
-        || movie
-            .tracks
-            .iter()
-            .all(|t| matches!(t.edit_list, EditList::None | EditList::Simple { .. }))
-    {
-        return false;
-    }
-    let start = streams()
-        .filter(|t| t.edit_list != EditList::Unsupported)
-        .filter_map(|t| t.presentation(movie.timescale))
-        .map(|(start, _)| start)
-        .reduce(|a, b| if b.checked_lt(a) == Some(true) { b } else { a })
-        .filter(|start| start.num > 0);
-    let Some(start) = start else {
-        return track
-            .presentation_offset(movie.timescale)
-            .is_some_and(|delay| delay.den == 1);
-    };
-    let left = start
-        .num
-        .checked_mul(i128::from(track.timescale))
-        .and_then(|num| Rational::new(num, start.den))
-        .zip(track.rounded_presentation_offset(movie.timescale))
-        .and_then(|(first, own)| own.checked_sub(first.round()))
-        .and_then(|left| left.checked_mul(i128::from(movie.timescale)))
-        .and_then(|left| left.checked_rem(i128::from(track.timescale)));
-    left == Some(0) || lcm(movie.timescale, track.timescale).is_some()
 }
 
 /// The edit list of a copied stream whose source's presentation moves

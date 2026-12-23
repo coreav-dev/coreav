@@ -1625,6 +1625,7 @@ fn run_remux(args: &RemuxArgs, metadata: Metadata) -> ExitCode {
     let options = RemuxOptions {
         copied_audio_bit_rate: None,
         interleave_packets: false,
+        round_delays: false,
         origin: None,
         rebuild_durations: false,
         streams: args.streams.clone(),

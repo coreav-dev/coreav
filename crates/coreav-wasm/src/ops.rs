@@ -615,6 +615,7 @@ fn remux_document<S: Source, W: Write>(
         let remux_options = RemuxOptions {
             copied_audio_bit_rate: None,
             interleave_packets: false,
+            round_delays: false,
             origin: None,
             rebuild_durations: false,
             streams: options.streams.clone(),

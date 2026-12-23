@@ -181,7 +181,6 @@ impl Head {
 struct MuxTrack {
     header: TrackHeader,
     tables: Tables,
-    round_delay: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -201,6 +200,7 @@ pub struct Muxer {
     max_tracks: usize,
     table_limit: u64,
     table_used: u64,
+    round_delays: bool,
     /// The head is written: tracks, samples and headers are fixed.
     written: bool,
 }
@@ -219,6 +219,7 @@ impl Muxer {
             max_tracks: usize::try_from(limits.max_tracks).unwrap_or(usize::MAX),
             table_limit: limits.max_table_bytes,
             table_used: 0,
+            round_delays: false,
             written: false,
         })
     }
@@ -240,6 +241,12 @@ impl Muxer {
         }
         self.chunking = Chunking::Packets;
         Ok(())
+    }
+
+    /// Orders packets by the nearest media tick where a delay ends between
+    /// two, instead of refusing it.
+    pub(crate) fn round_delays(&mut self) {
+        self.round_delays = true;
     }
 
     /// Stores one audio track in one contiguous chunk. Select before adding
@@ -288,11 +295,7 @@ impl Muxer {
             Chunking::Packets => Tables::with_chunk_bytes(header.timescale, self.table_limit, 0),
             Chunking::Contiguous => Tables::contiguous(header.timescale, self.table_limit),
         };
-        self.tracks.push(MuxTrack {
-            header,
-            tables,
-            round_delay: false,
-        });
+        self.tracks.push(MuxTrack { header, tables });
         Ok(self.tracks.len().saturating_sub(1))
     }
 
@@ -334,15 +337,6 @@ impl Muxer {
         }
         let t = self.tracks.get_mut(track).ok_or(Error::NoSuchTrack)?;
         t.header.edits = edits;
-        Ok(())
-    }
-
-    /// Orders a track's packets by the nearest media tick where its delay
-    /// ends between two, instead of refusing it.
-    pub(crate) fn round_delay(&mut self, track: usize) -> Result<(), Error> {
-        self.open()?;
-        let t = self.tracks.get_mut(track).ok_or(Error::NoSuchTrack)?;
-        t.round_delay = true;
         Ok(())
     }
 
@@ -524,7 +518,7 @@ impl Muxer {
                     &track.header.edits,
                     track.header.timescale,
                     self.movie.timescale,
-                    track.round_delay,
+                    self.round_delays,
                 )?;
             }
             track.tables.finish();
