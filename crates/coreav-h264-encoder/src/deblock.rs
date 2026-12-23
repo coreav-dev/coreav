@@ -83,8 +83,9 @@ fn moved(q: &MotionMb, i: usize, p: &MotionMb, j: usize) -> u16 {
 
 /// One direction's edges: bit `i` of a block mask is the boundary before
 /// block `i`, from its left (`VERTICAL`) or upper neighbour block, which
-/// lies in `p` for the blocks of edge 0.
-fn direction<const VERTICAL: bool>(q: Side<'_>, p: Option<Side<'_>>) -> [u32; 4] {
+/// lies in `p` for the blocks of edge 0. `flat` says every block of `q`
+/// predicts alike.
+fn direction<const VERTICAL: bool>(q: Side<'_>, p: Option<Side<'_>>, flat: bool) -> [u32; 4] {
     let (step, inside, across) = if VERTICAL {
         (1, 0xeeee_u16, 3)
     } else {
@@ -102,6 +103,9 @@ fn direction<const VERTICAL: bool>(q: Side<'_>, p: Option<Side<'_>>) -> [u32; 4]
     let mut apart = 0;
     for i in 0..16 {
         apart |= if inside >> i & 1 != 0 {
+            if flat {
+                continue;
+            }
             moved(q.motion, i, q.motion, (i + 16 - step) % 16)
         } else {
             moved(q.motion, i, others, (i + across) % 16)
@@ -136,7 +140,20 @@ fn direction<const VERTICAL: bool>(q: Side<'_>, p: Option<Side<'_>>) -> [u32; 4]
 /// else 1 where they predict from different pictures or their vectors are
 /// far apart.
 pub(crate) fn strengths(q: Side<'_>, left: Option<Side<'_>>, top: Option<Side<'_>>) -> Strengths {
-    [direction::<true>(q, left), direction::<false>(q, top)]
+    let flat = uniform(q.motion);
+    [
+        direction::<true>(q, left, flat),
+        direction::<false>(q, top, flat),
+    ]
+}
+
+/// Whether every block of `m` predicts alike, so no edge inside it moves.
+fn uniform(m: &MotionMb) -> bool {
+    fn alike<T: PartialEq>(values: &[T; 16]) -> bool {
+        values.iter().all(|value| values.first() == Some(value))
+    }
+    let [first, second] = &m.refs;
+    alike(&m.lists) && alike(first) && alike(second) && alike(&m.vectors) && alike(&m.back)
 }
 
 pub(crate) fn rows(
