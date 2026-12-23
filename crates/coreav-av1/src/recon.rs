@@ -11,6 +11,7 @@ use coreav_kernels_av1::{
     write_prediction,
 };
 
+use crate::coeffs::get_scan;
 use crate::error::{Error, LimitKind, Result};
 use crate::frame::FrameHeader;
 use crate::mv::Mv;
@@ -532,7 +533,7 @@ impl<S: Symbols> Tile<'_, S> {
     }
 
     /// `reconstruct( plane, x, y, txSz )` (7.12.3) of the coefficients in
-    /// `Quant`, whose transform type is `plane_tx_type`.
+    /// `levels`, whose transform type is `plane_tx_type`.
     pub(crate) fn reconstruct(&mut self, b: &Block, p: Placed, plane_tx_type: usize) -> Result<()> {
         let plane = p.plane;
         let tx_sz = p.tx_sz;
@@ -541,10 +542,6 @@ impl<S: Symbols> Tile<'_, S> {
             TX_64X64 | TX_32X64 | TX_64X32 => 4,
             _ => 1,
         };
-        let log2w = usize::from(at(&TX_WIDTH_LOG2, tx_sz));
-        let log2h = usize::from(at(&TX_HEIGHT_LOG2, tx_sz));
-        let tw = (1usize << log2w).min(32);
-        let th = (1usize << log2h).min(32);
         let bit_depth = self.bit_depth()?;
         let depth = usize::from(self.seq.color.bit_depth - 8) >> 1;
         let q = &self.hdr.quantization;
@@ -573,21 +570,21 @@ impl<S: Symbols> Tile<'_, S> {
             .flatten();
         let qm_offset = usize::from(at(&QM_OFFSET, tx_sz));
         let limit = 1i64 << (7 + self.seq.color.bit_depth);
-        let mut dequant = [0i32; 32 * 32];
-        for i in 0..th {
-            for j in 0..tw {
-                let k = i * tw + j;
-                let q = if k == 0 { dc_quant } else { ac_quant };
-                let q2 = match matrix {
-                    Some(m) => (q * i64::from(at(m, qm_offset + k)) + 16) >> 5,
-                    None => q,
-                };
-                let dq = i64::from(at(&self.quant, k)) * q2;
-                let magnitude = (dq.abs() & 0xFF_FFFF) / dq_denom;
-                let dq2 = if dq < 0 { -magnitude } else { magnitude };
-                if let Some(d) = dequant.get_mut(k) {
-                    *d = dq2.clamp(-limit, limit - 1) as i32;
-                }
+        debug_assert!(self.dequant.iter().all(|&d| d == 0));
+        let scan = get_scan(tx_sz, plane_tx_type);
+        let scan = scan.get(..self.levels.len()).unwrap_or(scan);
+        for (&level, &k) in self.levels.iter().zip(scan) {
+            let k = usize::from(k);
+            let q = if k == 0 { dc_quant } else { ac_quant };
+            let q2 = match matrix {
+                Some(m) => (q * i64::from(at(m, qm_offset + k)) + 16) >> 5,
+                None => q,
+            };
+            let dq = i64::from(level) * q2;
+            let magnitude = (dq.abs() & 0xFF_FFFF) / dq_denom;
+            let dq2 = if dq < 0 { -magnitude } else { magnitude };
+            if let Some(d) = self.dequant.get_mut(k) {
+                *d = dq2.clamp(-limit, limit - 1) as i32;
             }
         }
         #[cfg(test)]
@@ -599,18 +596,24 @@ impl<S: Symbols> Tile<'_, S> {
         };
         let at = (p.start_x, p.start_y);
         let lossless = b.lossless;
+        let dequant = &self.dequant;
         let done = match &mut *self.samples {
             Samples::Eight(planes) => planes.plane_mut(plane).and_then(|mut plane| {
                 inverse_transform_add(
-                    &mut plane, at.0, at.1, tx_size, tx_type, lossless, &dequant, bit_depth,
+                    &mut plane, at.0, at.1, tx_size, tx_type, lossless, dequant, bit_depth,
                 )
             }),
             Samples::High(planes) => planes.plane_mut(plane).and_then(|mut plane| {
                 inverse_transform_add(
-                    &mut plane, at.0, at.1, tx_size, tx_type, lossless, &dequant, bit_depth,
+                    &mut plane, at.0, at.1, tx_size, tx_type, lossless, dequant, bit_depth,
                 )
             }),
         };
+        for &k in scan {
+            if let Some(d) = self.dequant.get_mut(usize::from(k)) {
+                *d = 0;
+            }
+        }
         done.ok_or(Error::Invalid(
             "a transform block is outside the frame or of a type its size does not have",
         ))
@@ -654,7 +657,7 @@ fn round2_signed(x: i64, n: u32) -> i64 {
 }
 
 /// Predicts the block `block` describes from `plane` of `planes` into the
-/// same plane at `(x, y)`, up to the plane's edges.
+/// same plane at `(x, y)`, up to the plane's edges, by way of `pred`.
 pub(crate) fn inter<P: Pixel>(
     planes: &mut Planes<P>,
     plane: usize,
@@ -662,13 +665,23 @@ pub(crate) fn inter<P: Pixel>(
     y: usize,
     block: &InterBlock,
     bit_depth: BitDepth,
+    pred: &mut Vec<i32>,
 ) -> Option<()> {
     let w = block.w.min(planes.stride.get(plane)?.checked_sub(x)?);
     let h = block.h.min(planes.rows.get(plane)?.checked_sub(y)?);
     let mut samples = planes.plane_mut(plane)?;
-    let mut pred = vec![0; block.w * block.h];
-    block_inter_prediction(&samples.as_plane(), block, bit_depth, &mut pred)?;
-    write_prediction(&mut samples, x, y, w, h, &pred, block.w, bit_depth)
+    let pred = room(pred, block.w * block.h);
+    block_inter_prediction(&samples.as_plane(), block, bit_depth, pred)?;
+    write_prediction(&mut samples, x, y, w, h, pred, block.w, bit_depth)
+}
+
+/// The first `len` values of `pred`, which grows to hold them. They are what
+/// an earlier prediction left there, for the caller to overwrite.
+pub(crate) fn room(pred: &mut Vec<i32>, len: usize) -> &mut [i32] {
+    if pred.len() < len {
+        pred.resize(len, 0);
+    }
+    pred.get_mut(..len).unwrap_or_default()
 }
 
 /// Predicts one transform block of `plane` in `planes`.

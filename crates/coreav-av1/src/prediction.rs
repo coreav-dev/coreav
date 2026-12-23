@@ -14,7 +14,7 @@ use coreav_kernels_av1::{
 use crate::error::{Error, Result};
 use crate::frame::get_relative_dist;
 use crate::mv::Mv;
-use crate::recon::{Planes, Samples, inter, motion_vector_scaling};
+use crate::recon::{Planes, Samples, inter, motion_vector_scaling, room};
 use crate::symbol::Symbols;
 use crate::tables::{
     BLOCK_8X8, COMPOUND_DIFFWTD, COMPOUND_DISTANCE, COMPOUND_INTRA, COMPOUND_WEDGE,
@@ -159,15 +159,17 @@ impl<S: Symbols> Tile<'_, S> {
                 filter,
                 compound: false,
             };
+            let pred = &mut self.preds[0];
             let done = match &mut *self.samples {
-                Samples::Eight(planes) => inter(planes, plane, x, y, &block, bit_depth),
-                Samples::High(planes) => inter(planes, plane, x, y, &block, bit_depth),
+                Samples::Eight(planes) => inter(planes, plane, x, y, &block, bit_depth, pred),
+                Samples::High(planes) => inter(planes, plane, x, y, &block, bit_depth, pred),
             };
             return done.ok_or(Error::Invalid(
                 "an intra block copy reads or writes samples outside the frame",
             ));
         }
-        let mut preds = [Vec::new(), Vec::new()];
+        // Put back once written; an error ends the tile.
+        let mut preds = core::mem::take(&mut self.preds);
         for (list, pred) in preds.iter_mut().enumerate().take(lists) {
             let ref_frame = at(&mi.ref_frame, list);
             let warp = self.warp_params(b, ref_frame, (w, h));
@@ -199,7 +201,6 @@ impl<S: Symbols> Tile<'_, S> {
                 pred,
             )?;
         }
-        let preds = &preds;
         if !is_compound && !inter_intra {
             let done = match &mut *self.samples {
                 Samples::Eight(planes) => {
@@ -210,6 +211,7 @@ impl<S: Symbols> Tile<'_, S> {
                 }
             };
             done.ok_or(WRITE_ERROR)?;
+            self.preds = preds;
             if b.motion_mode == OBMC {
                 self.overlapped_motion_compensation(b, plane, (w, h))?;
             }
@@ -223,7 +225,7 @@ impl<S: Symbols> Tile<'_, S> {
                 b.skip_mode,
             );
         }
-        self.prepare_mask(b, plane, (w, h), preds, bit_depth)?;
+        self.prepare_mask(b, plane, (w, h), &preds, bit_depth)?;
         let blend = match b.compound_type {
             COMPOUND_WEDGE | COMPOUND_DIFFWTD => None,
             COMPOUND_DISTANCE => {
@@ -256,7 +258,7 @@ impl<S: Symbols> Tile<'_, S> {
                 plane,
                 (x, y),
                 (w, h),
-                preds,
+                &preds,
                 blend,
                 &mask,
                 bit_depth,
@@ -266,12 +268,13 @@ impl<S: Symbols> Tile<'_, S> {
                 plane,
                 (x, y),
                 (w, h),
-                preds,
+                &preds,
                 blend,
                 &mask,
                 bit_depth,
             ),
         };
+        self.preds = preds;
         done.ok_or(WRITE_ERROR)
     }
 
@@ -318,7 +321,7 @@ impl<S: Symbols> Tile<'_, S> {
         let last_x = ((slot.upscaled_width as usize + sub_x) >> sub_x).saturating_sub(1);
         let last_y = ((slot.frame_height as usize + sub_y) >> sub_y).saturating_sub(1);
         let bit_depth = self.bit_depth()?;
-        *pred = vec![0; w * h];
+        let pred = room(pred, w * h);
         let done = if let Some(params) = warp {
             let block = WarpBlock {
                 params,
@@ -440,21 +443,23 @@ impl<S: Symbols> Tile<'_, S> {
         let (sub_x, sub_y) = self.subsampling(plane);
         let (x, y) = ((x4 * 4) >> sub_x, (y4 * 4) >> sub_y);
         let filter = cand.interp_filter.map(interp_filter);
-        let mut pred = Vec::new();
+        let mut preds = core::mem::take(&mut self.preds);
+        let pred = &mut preds[0];
         let region = ((x, y), (w, h));
         let (ref_frame, mv) = (cand.ref_frame[0], cand.mv_at(0));
-        self.reference_prediction(plane, ref_frame, mv, region, filter, false, None, &mut pred)?;
+        self.reference_prediction(plane, ref_frame, mv, region, filter, false, None, pred)?;
         #[cfg(test)]
         crate::tile::tests::coverage::obmc(plane, from_left);
         let bit_depth = self.bit_depth()?;
         let done = match &mut *self.samples {
             Samples::Eight(planes) => {
-                overlap_into(planes, plane, region, &pred, mask, from_left, bit_depth)
+                overlap_into(planes, plane, region, pred, mask, from_left, bit_depth)
             }
             Samples::High(planes) => {
-                overlap_into(planes, plane, region, &pred, mask, from_left, bit_depth)
+                overlap_into(planes, plane, region, pred, mask, from_left, bit_depth)
             }
         };
+        self.preds = preds;
         done.ok_or(WRITE_ERROR)
     }
 
