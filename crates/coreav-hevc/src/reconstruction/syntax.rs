@@ -1674,19 +1674,25 @@ impl Walker<'_, '_, '_> {
     }
 
     fn mark(&mut self, luma_area: Area, mask: u8) -> Result<()> {
-        let side = luma_area.side().max(4);
+        let side = luma_area.side();
+        let count = side.div_ceil(4);
+        let first = self.cell_index(luma_area.x, luma_area.y)?;
+        let last = self.cell_index(luma_area.x + 4 * (count - 1), luma_area.y + 4 * (count - 1))?;
+        let columns = self.frame.info.width as usize / 4;
         let slice = self.slice;
-        let luma = mask & 1 != 0;
-        let rows = self.cells_mut([luma_area.x, luma_area.y], [side, side])?;
-        for (y, row) in rows.enumerate() {
-            let top = if y == 0 { 2 } else { 0 };
-            for (x, cell) in row.iter_mut().enumerate() {
+        let cells = self
+            .frame
+            .cells
+            .get_mut(first..=last)
+            .ok_or(Error::InvalidData("intra_cell_address"))?;
+        for (row, line) in cells.chunks_mut(columns).enumerate() {
+            for (column, cell) in line.iter_mut().take(count).enumerate() {
                 if cell.reconstructed & mask != 0 || cell.slice != slice {
                     return Err(Error::InvalidData("intra_reconstruction_overlap"));
                 }
                 cell.reconstructed |= mask;
-                if luma {
-                    let edges = top | u8::from(x == 0);
+                if mask & 1 != 0 {
+                    let edges = u8::from(column == 0) | (u8::from(row == 0) << 1);
                     cell.edges |= edges;
                     if mask == 1 {
                         cell.transform_edges |= edges;
