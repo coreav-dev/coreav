@@ -209,6 +209,7 @@ fn diff(tile: &[u8], ops: &[Op], models: &[Vec<u16>], disable: bool) -> u8 {
                 assert_eq!(a[m], b[m]);
             }
         }
+        assert_eq!(d.exhausted(), r.max_bits < -14, "op {i} tile {tile:02x?}");
     }
     let k = r.exit();
     assert_eq!(
