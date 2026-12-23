@@ -33,12 +33,15 @@ fn strength(
     references: Option<&References>,
     transform: bool,
 ) -> Result<BoundaryStrength> {
-    let (Some(pmotion), Some(qmotion)) = (p.motion(), q.motion()) else {
+    if !p.has_motion() || !q.has_motion() {
         return Ok(BoundaryStrength::Two);
-    };
+    }
     if transform && (p.luma_residual() || q.luma_residual()) {
         return Ok(BoundaryStrength::One);
     }
+    let (Some(pmotion), Some(qmotion)) = (p.motion(), q.motion()) else {
+        return Ok(BoundaryStrength::Two);
+    };
     let references = references.ok_or(Error::InvalidData("filter_reference_catalog"))?;
     let same = |first: MotionReference, second: MotionReference| -> Result<bool> {
         let first = references
