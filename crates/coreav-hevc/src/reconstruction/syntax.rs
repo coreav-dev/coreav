@@ -4440,6 +4440,71 @@ mod tests {
     }
 
     #[test]
+    fn wavefront_warm_workers_follow_scaling_list_changes_between_pictures() -> Result<()> {
+        use super::super::Cache;
+        let rbsp = [
+            0x80, 0x68, 0xca, 0x61, 0x68, 0xc0, 0x6b, 0x66, 0x33, 0x02, 0x87, 0x74, 0x45, 0x7d,
+            0x30, 0xb3, 0x3c, 0xd4, 0xcd, 0x83, 0x80,
+        ];
+        let lengths = [5, 5, 5];
+        let original = escaped(&rbsp);
+        let mut writer = params::tests::Writer::default();
+        for size in 0..4 {
+            for _ in (0..6).step_by(if size == 3 { 3 } else { 1 }) {
+                writer.flag(true);
+                if size > 1 {
+                    writer.se(120);
+                }
+                writer.se(if size > 1 { 0 } else { 120 });
+                for _ in 1..if size == 0 { 16 } else { 64 } {
+                    writer.se(0);
+                }
+            }
+        }
+        let steep = crate::scaling::ScalingLists::parse(&mut Bits::new(&writer.bytes()))?;
+        let normative = crate::scaling::ScalingLists::normative();
+        let mut cache = Cache::default();
+        let mut pictures = Vec::new();
+        for (index, lists) in [Some(normative), Some(steep), None, Some(normative)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut fixture = fixture(16, 64, 8, true, 1)?;
+            fixture.sps.min_cb_log2 = 3;
+            fixture.sps.pcm = None;
+            fixture.sps.scaling_lists = lists.map(|_| crate::scaling::ScalingLists::flat());
+            fixture.pps.scaling_lists = lists;
+            let mut input = fixture.input(segment(&rbsp, &original, &lengths));
+            input.index = index as u64;
+            let mut serial = Frame::new(&input, 0, usize::MAX)?;
+            serial.decode(input, &mut 10_000_000, 0, usize::MAX)?;
+            assert!(serial.complete());
+            assert_eq!(
+                serial.stats.scaling_list_blocks,
+                if lists.is_some() { 8 } else { 0 }
+            );
+            let mut frame = Frame::new(&input, 0, usize::MAX)?;
+            frame.decode_common(
+                input,
+                None,
+                &mut 10_000_000,
+                0,
+                usize::MAX,
+                4,
+                Some(&mut cache),
+            )?;
+            assert_eq!(frame.workers, 4);
+            assert_eq!(frame.planes, serial.planes);
+            assert_eq!(frame.stats, serial.stats);
+            pictures.push(serial.planes);
+        }
+        assert_eq!(cache.hits(), 3);
+        assert_ne!(pictures[0], pictures[1]);
+        assert_eq!(pictures[0], pictures[3]);
+        Ok(())
+    }
+
+    #[test]
     fn wavefront_poisoned_worker_reuse_never_exposes_stale_prediction_samples() -> Result<()> {
         use super::super::Cache;
         for threads in [2, 4, 8] {
