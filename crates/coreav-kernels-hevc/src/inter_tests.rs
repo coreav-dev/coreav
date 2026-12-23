@@ -1409,3 +1409,251 @@ fn partial_reference_rows_are_rejected_before_any_write_on_both_paths() {
         }
     }
 }
+
+#[cfg(all(not(feature = "scalar"), target_arch = "x86_64", target_os = "linux"))]
+#[test]
+fn interpolation_accesses_only_the_source_rows_and_the_output() {
+    use crate::simd::fence::Fence;
+
+    let (mut sources, mut outputs) = (Fence::new(), Fence::new());
+    for (component, limit, taps) in [(Component::Luma, 64, 8), (Component::Chroma, 32, 4)] {
+        let lead = taps / 2 - 1;
+        for (width, height) in (1..=limit).flat_map(|width| [(width, 1), (width, 6)]) {
+            for (px, py) in [(0, 0), (1, 0), (0, 2), (3, 1)] {
+                let bits = if width % 2 == 0 { 8 } else { 10 };
+                let depth = BitDepth::new(bits).unwrap();
+                let [(x, source_width), (y, source_height)] =
+                    [(px, width), (py, height)].map(|(phase, size)| {
+                        if phase == 0 {
+                            (0, size)
+                        } else {
+                            (lead, size + taps - 1)
+                        }
+                    });
+                let source: Vec<u16> = (0..source_width * source_height)
+                    .map(|n| ((n as u32).wrapping_mul(0x9e37_79b9) >> (32 - bits)) as u16)
+                    .collect();
+                let request = config(bits, component, x, y, px, py).unwrap();
+                let mut expected = vec![0; width * height];
+                inter::interpolate_inter_scalar(
+                    request,
+                    RefPlane::new(&source, source_width, source_width, source_height).unwrap(),
+                    RectMut::new(&mut expected, width, width, height).unwrap(),
+                )
+                .unwrap();
+                let mut rounded = vec![0; width * height];
+                predict_uni(
+                    depth,
+                    Rect::new(&expected, width, width, height).unwrap(),
+                    RectMut::new(&mut rounded, width, width, height).unwrap(),
+                )
+                .unwrap();
+                for (against_start, marked) in
+                    [(false, false), (false, true), (true, false), (true, true)]
+                {
+                    let case = (component, width, height, px, py, against_start, marked);
+                    let held = sources.hold(&source, against_start);
+                    let held =
+                        RefPlane::new(held, source_width, source_width, source_height).unwrap();
+                    let held = if marked {
+                        held.checked_for(depth)
+                    } else {
+                        held
+                    };
+                    let mut predictor = vec![0; width * height];
+                    interpolate_inter(
+                        request,
+                        held,
+                        RectMut::new(&mut predictor, width, width, height).unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(predictor, expected, "{case:?}");
+                    let samples = outputs.hold(&vec![0xabcd; width * height], against_start);
+                    predict_inter_uni(
+                        request,
+                        held,
+                        RectMut::new(samples, width, width, height).unwrap(),
+                        &mut predictor,
+                        &mut [0; 512],
+                    )
+                    .unwrap();
+                    assert_eq!(*samples, rounded[..], "{case:?}");
+                    samples.fill(0xabcd);
+                    let mut rows = [0; 512];
+                    let size = [width, height];
+                    let first = predict_inter_first(request, held, size, &mut predictor, &mut rows)
+                        .unwrap();
+                    predict_inter_second(
+                        request,
+                        held,
+                        first,
+                        RectMut::new(samples, width, width, height).unwrap(),
+                        &mut vec![0; width * height],
+                        &mut rows,
+                    )
+                    .unwrap();
+                    assert_eq!(*samples, rounded[..], "{case:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn fused_bi_prediction_matches_two_interpolations_then_averaging() {
+    for bits in [8, 10] {
+        let depth = BitDepth::new(bits).unwrap();
+        let maximum = depth.max_sample();
+        let noise: Vec<u16> = (0..80 * 80)
+            .map(|n: u32| (n.wrapping_mul(0x9e37_79b9) >> (32 - bits)) as u16)
+            .collect();
+        let extremes: Vec<u16> = noise.iter().map(|&n| n % 2 * maximum).collect();
+        let flat = |value| vec![value; 80 * 80];
+        let sources = [noise, extremes, flat(0), flat(maximum)];
+        for (component, limit) in [(Component::Luma, 64), (Component::Chroma, 32)] {
+            for width in (1..=limit).filter(|width| width % 8 < 5 || *width < 16) {
+                for index in 0..16 {
+                    let height = [1, 4, limit, 7][index % 4];
+                    let phases = [(0, 0), (1, 0), (0, 2), (3, 1), (2, 2)];
+                    let origins = [0, 8, 79];
+                    let requests = [(index, 0), (index / 2, 1)].map(|(index, second)| {
+                        let (px, py) = phases[(index + second) % 5];
+                        let at = origins[(index + width + second) % 3];
+                        config(bits, component, at, at, px, py).unwrap()
+                    });
+                    let references = [index % 4, (index / 4) % 4]
+                        .map(|source| RefPlane::new(&sources[source], 80, 80, 80).unwrap());
+                    let stride = width + index % 3;
+                    let length = stride * (height - 1) + width;
+                    let mut actual = vec![0xabcd; length + 1];
+                    let mut expected = actual.clone();
+                    let mut predictors = [(); 2].map(|()| vec![i32::MIN; width * height]);
+                    let mut rows = [i32::MAX; 512];
+                    let [a, b] = &mut predictors;
+                    let first = predict_inter_first(
+                        requests[0],
+                        references[0],
+                        [width, height],
+                        a,
+                        &mut rows,
+                    )
+                    .unwrap();
+                    predict_inter_second(
+                        requests[1],
+                        references[1],
+                        first,
+                        RectMut::new(&mut actual, stride, width, height).unwrap(),
+                        b,
+                        &mut rows,
+                    )
+                    .unwrap();
+                    for (predictor, (request, reference)) in predictors
+                        .iter_mut()
+                        .zip(requests.into_iter().zip(references))
+                    {
+                        inter::interpolate_inter_scalar(
+                            request,
+                            reference,
+                            RectMut::new(predictor, width, width, height).unwrap(),
+                        )
+                        .unwrap();
+                    }
+                    let [a, b] = predictors
+                        .each_ref()
+                        .map(|values| Rect::new(values, width, width, height).unwrap());
+                    let output = RectMut::new(&mut expected, stride, width, height).unwrap();
+                    let one = PredictionWeight::new(0, 1, 0).unwrap();
+                    inter::combine_reference(depth, one, a, Some((one, b)), output).unwrap();
+                    assert_eq!(
+                        actual, expected,
+                        "{bits}/{component:?}/{width}x{height}/{index}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn fused_bi_prediction_rejects_before_writes() {
+    let good = vec![200u16; 40 * 40];
+    let mut bad = good.clone();
+    bad[20 * 40 + 20] = 256;
+    let [good, bad] = [&good, &bad].map(|source| RefPlane::new(source, 40, 40, 40).unwrap());
+    let request = config(8, Component::Luma, 16, 16, 1, 1).unwrap();
+    let mut held = vec![0; 64];
+    let mut predictor = vec![0; 64];
+    let mut rows = [0; 512];
+    let mut output = vec![7u16; 64];
+    let mut run = |references: [RefPlane<'_>; 2], bits, size: [usize; 2], room: usize| {
+        let request = InterPrediction {
+            depth: BitDepth::new(bits).unwrap(),
+            ..request
+        };
+        let first = predict_inter_first(
+            config(8, Component::Luma, 16, 16, 1, 1).unwrap(),
+            references[0],
+            [8, 8],
+            &mut held[..room],
+            &mut rows,
+        )?;
+        let result = predict_inter_second(
+            request,
+            references[1],
+            first,
+            RectMut::new(&mut output, 8, size[0], size[1]).unwrap(),
+            &mut predictor,
+            &mut rows,
+        );
+        if result.is_err() {
+            assert!(output.iter().all(|&value| value == 7));
+        }
+        result
+    };
+    assert_eq!(run([bad, good], 8, [8, 8], 64), Err(Error::Sample));
+    assert_eq!(run([good, bad], 8, [8, 8], 64), Err(Error::Sample));
+    assert_eq!(run([good, good], 10, [8, 8], 64), Err(Error::BitDepth));
+    assert_eq!(run([good, good], 8, [8, 7], 64), Err(Error::Rectangle));
+    assert_eq!(run([good, good], 8, [8, 8], 63), Err(Error::Buffer));
+    assert_eq!(run([good, good], 8, [8, 8], 64), Ok(()));
+    assert_eq!(output, [200; 64]);
+}
+
+#[test]
+fn fused_bi_prediction_clips_sums_that_leave_sixteen_bits() {
+    let rising = [false, true, false, true, true, false, true, false];
+    for bits in [8, 10] {
+        let depth = BitDepth::new(bits).unwrap();
+        let maximum = depth.max_sample();
+        for (highest, expected) in [(true, maximum), (false, 0)] {
+            let source: Vec<u16> = (0..40 * 40)
+                .map(|n| rising[n % 40 % 8] == rising[n / 40 % 8])
+                .map(|above| if above == highest { maximum } else { 0 })
+                .collect();
+            let reference = RefPlane::new(&source, 40, 40, 40).unwrap();
+            let request = config(bits, Component::Luma, 11, 11, 2, 2).unwrap();
+            for width in [1, 4, 8, 16] {
+                let mut predictors = [(); 2].map(|()| vec![0; width]);
+                let mut rows = [0; 512];
+                let mut output = vec![7; width];
+                interpolate_inter(
+                    request,
+                    reference,
+                    RectMut::new(&mut predictors[0], width, width, 1).unwrap(),
+                )
+                .unwrap();
+                assert!(
+                    (2 * (predictors[0][0] - 8192)).abs() > i32::from(i16::MAX),
+                    "{predictors:?}"
+                );
+                let [a, b] = &mut predictors;
+                let first =
+                    predict_inter_first(request, reference, [width, 1], a, &mut rows).unwrap();
+                let output_block = RectMut::new(&mut output, width, width, 1).unwrap();
+                predict_inter_second(request, reference, first, output_block, b, &mut rows)
+                    .unwrap();
+                assert_eq!(output[0], expected, "{bits}/{width}/{highest}");
+            }
+        }
+    }
+}
