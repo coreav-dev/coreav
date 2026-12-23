@@ -3741,6 +3741,7 @@ mod tests {
                     location: fixture.layout.at_raster(0)?,
                     slice: 1,
                     dpb: None,
+                    lists: Default::default(),
                 };
                 for (component, lead, first) in [(1, 0, 51), (2, 0x50, 99)] {
                     let mut budget = 64;
