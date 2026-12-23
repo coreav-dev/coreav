@@ -538,6 +538,22 @@ fn a_late_edit_list_with_several_edits_starts_after_its_empty_edits() {
         "2.000000"
     );
 
+    // A delay of 977 ms ends between two of the audio's samples.
+    let apart = ["-i", "apart.mp4", "-c", "copy"];
+    ffmpeg(dir, &[&apart[..], &clock, &["between.mp4"]].concat());
+    let between = [(977, None), (3000, Some(0.0))];
+    edited(dir, "between.mp4", 1, &between, "between.mp4");
+    let copy = ["-i", "between.mp4", "-c", "copy"];
+    let result = native(dir, &[&copy[..], &["mine.mp4"]].concat());
+    assert!(result.status.success(), "{result:?}");
+    ffmpeg(dir, &[&copy[..], &["theirs.mp4"]].concat());
+    let [mine, theirs] = ["mine.mp4", "theirs.mp4"].map(|file| {
+        let mut program = Command::new(test_oracle::require().ffprobe());
+        let packets = ["-show_entries", "packet=stream_index,pts,dts,duration,size"];
+        probe(&mut program, dir, &packets, file)
+    });
+    assert_eq!(mine, theirs);
+
     let video = [
         "-i",
         "both.mp4",

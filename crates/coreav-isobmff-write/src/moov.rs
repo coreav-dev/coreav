@@ -199,6 +199,9 @@ pub(crate) enum Ties {
     SmallerFirst,
 }
 
+/// The time at which a track with these edits starts to decode, in media
+/// ticks. A delay between two ticks counts as the nearest one, as `ffmpeg`
+/// reads it; its edit is stored unchanged.
 pub(crate) fn edited_decode_start(
     edits: &[EditEntry],
     media_timescale: u32,
@@ -216,13 +219,8 @@ pub(crate) fn edited_decode_start(
     if edits.iter().any(|edit| edit.rate != UNIT_RATE) {
         return Err(unsupported("packet ordering needs unit-rate edits"));
     }
-    let delay = u128::from(delay) * u128::from(media_timescale);
-    let clock = u128::from(movie_timescale);
-    if delay % clock != 0 {
-        return Err(unsupported("packet ordering needs an exact edit delay"));
-    }
-    let origin = i128::try_from(delay / clock).map_err(|_| overflow())?
-        - i128::from(media.map_or(0, |edit| edit.media_time));
+    let delay = rescale(delay, movie_timescale, media_timescale)?;
+    let origin = i128::from(delay) - i128::from(media.map_or(0, |edit| edit.media_time));
     i64::try_from(origin).map_err(|_| overflow())
 }
 
