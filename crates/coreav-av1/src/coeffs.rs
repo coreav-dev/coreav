@@ -861,3 +861,174 @@ pub(crate) fn get_scan(tx_sz: usize, plane_tx_type: usize) -> &'static [u16] {
         default
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Chooses each symbol at random and keeps which array was read, by the
+    /// mark in its first value.
+    struct Marks {
+        state: u64,
+        high: bool,
+        read: Vec<(u16, usize)>,
+    }
+
+    impl Marks {
+        fn below(&mut self, n: usize) -> usize {
+            self.state ^= self.state << 13;
+            self.state ^= self.state >> 7;
+            self.state ^= self.state << 17;
+            (self.state % n as u64) as usize
+        }
+    }
+
+    impl Symbols for Marks {
+        fn read_symbol(&mut self, cdf: &mut [u16]) -> usize {
+            let n = cdf.len() - 1;
+            let value = if self.high && self.below(4) > 0 {
+                n - 1
+            } else {
+                self.below(n)
+            };
+            self.read.push((cdf[0], value));
+            value
+        }
+        fn exhausted(&self) -> bool {
+            false
+        }
+    }
+
+    const EOB: u16 = 1000;
+    const BASE: u16 = 2000;
+    const BR: u16 = 3000;
+
+    /// The neighbours of `Sig_Ref_Diff_Offset` and
+    /// `Mag_Ref_Offset_With_Tx_Class` inside a `w` by `h` block, added up.
+    fn mag(quant: &[i32], (w, h): (usize, usize), pos: usize, by: &[[usize; 2]], most: i32) -> i32 {
+        by.iter()
+            .map(|&[r, c]| (pos / w + r, pos % w + c))
+            .filter(|&(r, c)| r < h && c < w)
+            .map(|(r, c)| quant[r * w + c].min(most))
+            .sum()
+    }
+
+    /// Every array `read_levels` reads, against `get_coeff_base_ctx( )` and
+    /// the context of `coeff_br` as 8.3.2 writes them.
+    #[test]
+    fn level_contexts_match_the_spec() {
+        const SIG: [[[usize; 2]; 5]; 3] = [
+            [[0, 1], [1, 0], [1, 1], [0, 2], [2, 0]],
+            [[0, 1], [1, 0], [0, 2], [0, 3], [0, 4]],
+            [[0, 1], [1, 0], [2, 0], [3, 0], [4, 0]],
+        ];
+        const MAG: [[[usize; 2]; 3]; 3] = [
+            [[0, 1], [1, 0], [1, 1]],
+            [[0, 1], [1, 0], [0, 2]],
+            [[0, 1], [1, 0], [2, 0]],
+        ];
+        let mut sd = Marks {
+            state: 0x9e37_79b9_7f4a_7c15,
+            high: false,
+            read: Vec::new(),
+        };
+        let mut base_eob: [[u16; 4]; SIG_COEF_CONTEXTS_EOB] =
+            core::array::from_fn(|i| [EOB + i as u16, 0, 0, 0]);
+        let mut base: [[u16; 5]; SIG_COEF_CONTEXTS] =
+            core::array::from_fn(|i| [BASE + i as u16, 0, 0, 0, 0]);
+        let mut br: [[u16; 5]; 21] = core::array::from_fn(|i| [BR + i as u16, 0, 0, 0, 0]);
+        let mut grid = vec![0u8; QUANT_SIZE];
+        for (tx_sz, offsets) in COEFF_BASE_CTX_OFFSET.iter().enumerate() {
+            let w = usize::from(at(&TX_WIDTH, tx_sz)).min(32);
+            let h = usize::from(at(&TX_HEIGHT, tx_sz)).min(32);
+            let bwl = w.ilog2() as usize;
+            for tx_type in 0..16 {
+                let class = get_tx_class(tx_type);
+                if w.max(h) == 32 && class != TX_CLASS_2D {
+                    continue;
+                }
+                let scan = get_scan(tx_sz, tx_type);
+                assert_eq!(scan.len(), w * h);
+                for round in 0..60 {
+                    let eob = if round == 0 {
+                        w * h
+                    } else {
+                        1 + sd.below(w * h)
+                    };
+                    sd.high = round % 2 == 0;
+                    sd.read.clear();
+                    let cdfs = LevelCdfs {
+                        base_eob: &mut base_eob,
+                        base: &mut base,
+                        br: &mut br,
+                    };
+                    let read = match class {
+                        TX_CLASS_2D => read_levels::<Marks, TX_CLASS_2D>,
+                        TX_CLASS_HORIZ => read_levels::<Marks, TX_CLASS_HORIZ>,
+                        _ => read_levels::<Marks, TX_CLASS_VERT>,
+                    };
+                    let eob_ctx = coeff_base_eob_ctx(eob - 1, bwl, h);
+                    let taken = &scan[..eob];
+                    read(&mut sd, cdfs, &mut grid, taken, tx_sz, bwl, eob_ctx).unwrap();
+                    let mut quant = vec![0i32; w * h];
+                    let mut reads = sd.read.iter();
+                    for (c, &pos) in taken.iter().enumerate().rev() {
+                        let pos = usize::from(pos);
+                        let (row, col) = (pos / w, pos % w);
+                        let (mark, value) = *reads.next().unwrap();
+                        let mut level = value as i32;
+                        if c == eob - 1 {
+                            let ctx = match c {
+                                0 => 0,
+                                _ if c <= w * h / 8 => 1,
+                                _ if c <= w * h / 4 => 2,
+                                _ => 3,
+                            };
+                            assert_eq!(mark, EOB + ctx);
+                            level += 1;
+                        } else {
+                            let ctx = (mag(&quant, (w, h), pos, &SIG[class], 3) + 1) / 2;
+                            let ctx = ctx.min(4) as usize;
+                            let ctx = match class {
+                                TX_CLASS_2D if pos == 0 => 0,
+                                TX_CLASS_2D => ctx + usize::from(offsets[row.min(4)][col.min(4)]),
+                                TX_CLASS_VERT => ctx + 26 + 5 * row.min(2),
+                                _ => ctx + 26 + 5 * col.min(2),
+                            };
+                            assert_eq!(mark, BASE + ctx as u16, "{tx_sz} {tx_type} {pos}");
+                        }
+                        if level > 2 {
+                            let ctx = ((mag(&quant, (w, h), pos, &MAG[class], 15) + 1) / 2).min(6);
+                            let near = match class {
+                                TX_CLASS_2D => row < 2 && col < 2,
+                                TX_CLASS_HORIZ => col == 0,
+                                _ => row == 0,
+                            };
+                            let ctx = match pos {
+                                0 => ctx,
+                                _ if near => ctx + 7,
+                                _ => ctx + 14,
+                            };
+                            for _ in 0..4 {
+                                let (mark, value) = *reads.next().unwrap();
+                                assert_eq!(mark, BR + ctx as u16, "{tx_sz} {tx_type} {pos}");
+                                level += value as i32;
+                                if value < 3 {
+                                    break;
+                                }
+                            }
+                        }
+                        quant[pos] = level;
+                    }
+                    assert!(reads.next().is_none());
+                    for (pos, &level) in quant.iter().enumerate() {
+                        let slot = &mut grid[quant_index(pos, bwl)];
+                        assert_eq!(i32::from(*slot), level);
+                        *slot = 0;
+                    }
+                    assert!(grid.iter().all(|&level| level == 0));
+                }
+            }
+        }
+    }
+}
