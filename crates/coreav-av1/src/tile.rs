@@ -508,8 +508,19 @@ pub(crate) struct Tile<'a, S> {
     /// `AboveSegPredContext` and `LeftSegPredContext`.
     pub(crate) above_seg_pred: Vec<u8>,
     pub(crate) left_seg_pred: Vec<u8>,
-    /// `Quant`.
-    pub(crate) quant: Vec<i32>,
+    /// The levels in `Quant`, up to 15, while a transform block's coefficients
+    /// are read, in rows with a border of zeros (`coeffs::QUANT_SIZE`), and
+    /// zeros between transform blocks.
+    pub(crate) quant: Vec<u8>,
+    /// The first `eob` coefficients of the transform block in the order of
+    /// its scan: what `Quant` holds after `coeffs( )`.
+    pub(crate) levels: Vec<i32>,
+    /// `Dequant` while a transform block is reconstructed, and zeros between
+    /// transform blocks.
+    pub(crate) dequant: Vec<i32>,
+    /// `preds` of the inter prediction process (7.11.3.1), kept to be
+    /// allocated once. What an earlier prediction left has no meaning.
+    pub(crate) preds: [Vec<i32>; 2],
     /// `CurrFrame`.
     pub(crate) samples: &'a mut Samples,
     /// `BlockDecoded` of the current superblock, with its border.
@@ -617,7 +628,10 @@ pub(crate) fn decode_tile<S: Symbols>(
         left_dc: rows(),
         above_seg_pred: vec![0; mi_cols + 32],
         left_seg_pred: vec![0; mi_rows + 32],
-        quant: vec![0; 1024],
+        quant: vec![0; crate::coeffs::QUANT_SIZE],
+        levels: Vec::new(),
+        dequant: vec![0; 1024],
+        preds: Default::default(),
         samples,
         block_decoded: BlockDecoded::default(),
         max_luma: (0, 0),
