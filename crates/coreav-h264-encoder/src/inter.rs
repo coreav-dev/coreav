@@ -471,30 +471,24 @@ fn luma_rows<const W: usize>(
     stride: usize,
     height: usize,
 ) -> Result<()> {
-    let out = tile.0.get_mut(at..).ok_or(Error::Internal)?;
-    let mut rows = 0;
-    for (out, (a, b)) in out
-        .chunks_mut(STRIDE)
-        .zip(a.chunks(stride).zip(b.chunks(stride)))
-        .take(height)
-    {
+    if stride < W {
+        return Err(Error::Internal);
+    }
+    for row in 0..height {
         let (Some(out), Some(a), Some(b)) = (
-            out.first_chunk_mut::<W>(),
-            a.first_chunk::<W>(),
-            b.first_chunk::<W>(),
+            tile.0
+                .get_mut(at + row * STRIDE..)
+                .and_then(<[u8]>::first_chunk_mut::<W>),
+            a.get(row * stride..).and_then(<[u8]>::first_chunk::<W>),
+            b.get(row * stride..).and_then(<[u8]>::first_chunk::<W>),
         ) else {
             return Err(Error::Internal);
         };
         for (out, (&a, &b)) in out.iter_mut().zip(a.iter().zip(b)) {
             *out = crate::kernels::average(a, b);
         }
-        rows += 1;
     }
-    if rows == height {
-        Ok(())
-    } else {
-        Err(Error::Internal)
-    }
+    Ok(())
 }
 
 /// The motion search and inter candidates of one macroblock. Motion is
