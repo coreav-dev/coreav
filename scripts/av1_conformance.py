@@ -227,13 +227,14 @@ def native_output(text):
     counts, the temporal units that change the format, the MD5s of all its
     output (`output` and `output-luma`) and its error."""
     out = {'frames': [], 'operating_points': [], 'format_changes': [], 'output': None, 'output-luma': None,
-           'error': None}
+           'error': None, 'identity_matrix': False}
     for line in text.splitlines():
         kind, _, rest = line.partition(' ')
         if kind == 'frame':
             width, height, depth, ssx, ssy, mono, matrix, md5 = rest.split()
             out['frames'].append((int(width), int(height),
                                   pixel_format(int(depth), int(ssx), int(ssy), int(mono), int(matrix)), md5))
+            out['identity_matrix'] |= int(matrix) == 0
         elif kind == 'operating-points':
             out['operating_points'].append(int(rest))
         elif kind == 'format-change':
@@ -292,21 +293,30 @@ def pixel_format(bit_depth, ssx, ssy, mono, matrix):
     return f'yuv{layout}p{suffix}'
 
 
-def oracle_frames(ffmpeg, stream, options):
+# The color description of each sequence header set to "unspecified": the
+# samples are decoded the same (of the three, only film grain synthesis
+# reads one value, MC_IDENTITY, and a stream with it is never rewritten),
+# but FFmpeg's command line then needs no conversion between color spaces
+# it cannot convert.
+UNSPECIFIED_COLOR = ['-bsf:v', 'av1_metadata=color_primaries=2:transfer_characteristics=2:matrix_coefficients=2']
+
+
+def oracle_frames(ffmpeg, stream, options, unspecified_color=False):
     """The oracle's output frames: `(width, height, pixel format, MD5)`,
     or None and the end of its error output."""
     decoder = ['-oppoint', str(options['operating_point']), '-alllayers', str(int(options['all_layers'])),
                '-f', 'av1' if options['annexb'] else 'obu']
     md5s = subprocess.run([str(ffmpeg), '-hide_banner', '-nostdin', '-loglevel', 'error', *decoder,
-                           '-i', str(stream), '-map', '0:v:0', '-fps_mode', 'passthrough', '-noautoscale',
-                           '-f', 'framemd5', '-'], capture_output=True, timeout=TIMEOUT)
+                           '-i', str(stream), '-map', '0:v:0', *(UNSPECIFIED_COLOR if unspecified_color else []),
+                           '-fps_mode', 'passthrough', '-noautoscale', '-f', 'framemd5', '-'],
+                          capture_output=True, timeout=TIMEOUT)
     if md5s.returncode != 0:
-        return None, md5s.stderr.decode(errors='replace')[-600:]
+        return None, oracle_error(md5s.stderr)
     probe = subprocess.run([str(ffmpeg.with_name('ffprobe')), '-v', 'error', *decoder, '-select_streams', 'v:0',
                             '-show_entries', 'frame=width,height,pix_fmt', '-of', 'json', str(stream)],
                            capture_output=True, timeout=TIMEOUT)
     if probe.returncode != 0:
-        return None, probe.stderr.decode(errors='replace')[-600:]
+        return None, oracle_error(probe.stderr)
     sizes = [(f['width'], f['height'], f['pix_fmt']) for f in json.loads(probe.stdout).get('frames', [])]
     hashes = [line.rsplit(',', 1)[-1].strip() for line in md5s.stdout.decode().splitlines()
               if line.strip() and not line.startswith('#')]
@@ -315,17 +325,29 @@ def oracle_frames(ffmpeg, stream, options):
     return [(w, h, f, md5) for (w, h, f), md5 in zip(sizes, hashes)], None
 
 
-def oracle_segments(ffmpeg, path, options, changes):
+def oracle_error(stderr):
+    """The last lines of FFmpeg's error output, without the addresses that
+    change from run to run."""
+    lines = re.sub(r' @ 0x[0-9a-f]+', '', stderr.decode(errors='replace')).strip().splitlines()
+    return ' / '.join(lines[-3:])
+
+
+def oracle_segments(ffmpeg, path, options, changes, identity_matrix):
     """The oracle's output frames, decoding the stream in pieces cut where
-    the format changes, which one FFmpeg output cannot follow."""
-    if not changes:
-        return oracle_frames(ffmpeg, path, options)
+    the format changes, which one FFmpeg output cannot follow; a piece that
+    fails is decoded again with an unspecified color description unless a
+    frame has identity matrix coefficients."""
     frames = []
-    for i, piece in enumerate(segments(path.read_bytes(), options['annexb'], changes)):
-        part = path.with_name(f'{path.name}.{i}')
-        part.write_bytes(piece)
+    pieces = segments(path.read_bytes(), options['annexb'], changes) if changes else [None]
+    for i, piece in enumerate(pieces):
+        part = path if piece is None else path.with_name(f'{path.name}.{i}')
+        if piece is not None:
+            part.write_bytes(piece)
         theirs, error = oracle_frames(ffmpeg, part, options)
-        part.unlink()
+        if theirs is None and not identity_matrix:
+            theirs, error = oracle_frames(ffmpeg, part, options, unspecified_color=True)
+        if piece is not None:
+            part.unlink()
         if theirs is None:
             return None, f'piece {i}: {error}'
         frames += theirs
@@ -405,10 +427,10 @@ def judge(s, path, native, ffmpeg):
             if result.returncode != 0:
                 problems.append(f'native exit status {result.returncode}: '
                                 f'{native_run["error"] or result.stderr.decode()[-500:]}')
-            theirs, oracle_error = oracle_segments(ffmpeg, path, {**options, 'operating_point': op},
-                                                   native_run['format_changes'])
+            theirs, failure = oracle_segments(ffmpeg, path, {**options, 'operating_point': op},
+                                              native_run['format_changes'], native_run['identity_matrix'])
             if theirs is None:
-                problems.append(f'oracle failed: {oracle_error}')
+                problems.append(f'oracle failed: {failure}')
             else:
                 problems += compare_frames(frames, theirs)
             decoded[variant] = {'output': native_run['output'], 'output_luma': native_run['output-luma'],
