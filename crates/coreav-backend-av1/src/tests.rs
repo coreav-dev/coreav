@@ -75,16 +75,21 @@ fn a_temporal_unit_gives_out_its_shown_frame_with_the_packet_pts() {
 
 #[test]
 fn the_record_supplies_a_sequence_header_and_a_bad_record_is_left_to_the_samples() {
-    let mut decoder = open_with(&av1c(&SEQUENCE), &Limits::default()).unwrap();
-    decoder.send_packet(&packet(&FRAME, 0)).unwrap();
-    check_still(&decoder.receive_frame().unwrap().unwrap(), 0);
-
-    for record in [&[0xff, 0xff][..], &[SEQUENCE.as_slice(), &FRAME].concat()] {
-        let mut decoder = open_with(&av1c(record), &Limits::default()).unwrap();
-        decoder.send_packet(&packet(&unit(), 0)).unwrap();
+    const PADDING: [u8; 3] = [0x7a, 0x01, 0x80];
+    for record in [
+        SEQUENCE.to_vec(),
+        [SEQUENCE.as_slice(), &PADDING].concat(),
+        [SEQUENCE.as_slice(), &FRAME].concat(),
+    ] {
+        let mut decoder = open_with(&av1c(&record), &Limits::default()).unwrap();
+        decoder.send_packet(&packet(&FRAME, 0)).unwrap();
         check_still(&decoder.receive_frame().unwrap().unwrap(), 0);
         assert!(decoder.receive_frame().unwrap().is_none());
     }
+
+    let mut decoder = open_with(&av1c(&[0xff, 0xff]), &Limits::default()).unwrap();
+    decoder.send_packet(&packet(&unit(), 0)).unwrap();
+    check_still(&decoder.receive_frame().unwrap().unwrap(), 0);
 }
 
 #[test]
