@@ -800,4 +800,103 @@ mod tests {
             assert_eq!(simd.sad_x4_avg(source, ss, pairs, cs, (w, h)), plain);
         }
     }
+
+    #[test]
+    fn block_forwards_read_only_checked_extents_next_to_guard_pages() {
+        let Some(simd) = avx2() else {
+            return;
+        };
+        let check = |a: &[u8], b: &[u8], at: usize, stride: usize, width: usize| {
+            if width == 16 {
+                let want = crate::transform::forward_blocks_scalar::<16, 16>(a, b, at, stride);
+                assert_eq!(
+                    simd.forward_blocks::<16, 16>(a, b, at, stride),
+                    want.ok().map(|blocks| blocks.map(|f| *f.coefficients()))
+                );
+            } else {
+                let want = crate::transform::forward_blocks_scalar::<8, 4>(a, b, at, stride);
+                assert_eq!(
+                    simd.forward_blocks::<8, 4>(a, b, at, stride),
+                    want.ok().map(|blocks| blocks.map(|f| *f.coefficients()))
+                );
+            }
+        };
+        let mut rng = Rng(0x1234_5678_9abc_def1);
+        let mut source = Fence::new();
+        let mut predicted = Fence::new();
+        for round in 0..3 {
+            source.fill(|| if round == 1 { 255 } else { rng.next() as u8 });
+            predicted.fill(|| if round == 1 { 0 } else { rng.next() as u8 });
+            for stride in 0..=40 {
+                for at in [0, 1, 7, 31] {
+                    for width in [8, 16] {
+                        let len = at + (width - 1) * stride + width;
+                        let (a, b) = (source.tail(len), predicted.tail(len));
+                        check(a, b, at, stride, width);
+                        check(source.head(len), predicted.head(len), at, stride, width);
+                        check(source.tail(len - 1), b, at, stride, width);
+                        check(a, predicted.tail(len - 1), at, stride, width);
+                    }
+                }
+            }
+        }
+        let (a, b) = (source.tail(400), predicted.tail(400));
+        assert_eq!(simd.forward_blocks::<16, 4>(a, b, 0, 16), None);
+        assert_eq!(simd.forward_blocks::<8, 16>(a, b, 0, 16), None);
+        assert_eq!(simd.forward_blocks::<16, 16>(a, b, usize::MAX, 16), None);
+        assert_eq!(simd.forward_blocks::<16, 16>(a, b, 0, usize::MAX / 2), None);
+    }
+
+    #[test]
+    fn squared_differences_read_only_checked_extents_next_to_guard_pages() {
+        let Some(simd) = avx2() else {
+            return;
+        };
+        let mut rng = Rng(0x0bad_f00d_1357_9bdf);
+        let mut source = Fence::new();
+        let mut predicted = Fence::new();
+        for round in 0..3 {
+            source.fill(|| if round == 1 { 255 } else { rng.next() as u8 });
+            predicted.fill(|| if round == 1 { 0 } else { rng.next() as u8 });
+            for width in [4, 8, 16] {
+                for stride in 0..=40 {
+                    for at in [0, 1, 5, 13] {
+                        let len = at + (width - 1) * stride + width;
+                        for (a, b) in [
+                            (source.tail(len), predicted.tail(len)),
+                            (source.head(len), predicted.head(len)),
+                            (source.tail(len - 1), predicted.tail(len)),
+                            (source.tail(len), predicted.tail(len - 1)),
+                        ] {
+                            let want =
+                                (stride >= width && a.len() == len && b.len() == len).then(|| {
+                                    crate::kernels::ssd_scalar(&a[at..], &b[at..], stride, width)
+                                        .unwrap()
+                                });
+                            let direct = simd.ssd(
+                                &a[at.min(a.len())..],
+                                &b[at.min(b.len())..],
+                                stride,
+                                width,
+                            );
+                            assert_eq!(direct, want, "width {width} stride {stride} at {at}");
+                            if round == 1 && want.is_some() {
+                                assert_eq!(want, Some((width * width * 255 * 255) as u64));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for width in [0, 1, 2, 3, 5, 12, 32] {
+            assert_eq!(
+                simd.ssd(source.tail(4096), predicted.tail(4096), 64, width),
+                None
+            );
+        }
+        assert_eq!(
+            simd.ssd(source.tail(4096), predicted.tail(4096), usize::MAX, 16),
+            None
+        );
+    }
 }
