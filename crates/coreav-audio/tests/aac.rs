@@ -12,6 +12,7 @@
     clippy::panic
 )]
 
+use core::ops::Range;
 use coreav_audio::{
     Codec, Error, LimitKind, Limits, Options, OutputFormat, SampleFormat, Sink, Summary, Warning,
     decode,
@@ -21,6 +22,7 @@ use coreav_isobmff::SliceSource;
 #[derive(Default)]
 struct Keep {
     format: Option<OutputFormat>,
+    wanted: Option<Range<u64>>,
     bytes: Vec<u8>,
 }
 
@@ -32,6 +34,9 @@ impl Sink for Keep {
     fn write(&mut self, samples: &[u8]) -> Result<(), Error> {
         self.bytes.extend_from_slice(samples);
         Ok(())
+    }
+    fn wanted(&self) -> Range<u64> {
+        self.wanted.clone().unwrap_or(0..u64::MAX)
     }
 }
 
@@ -379,6 +384,92 @@ fn threads_write_the_same_bytes() {
             assert_eq!(summary, one, "{channels} channels, {threads} threads");
             assert!(other == bytes, "{channels} channels, {threads} threads");
         }
+    }
+}
+
+/// A sink that wants part of the output gets those samples of a whole
+/// decode: from a frame's first sample, its last, and around a damaged
+/// packet, on one thread, on several, and converted.
+#[test]
+fn part_of_a_stream_is_that_part_of_the_whole() {
+    let frames = stream(200, 2, 9);
+    let info = esds(0x40, Some(&config(2, 2)), false);
+    let limits = Limits::default();
+    let ranges = [
+        0..1,
+        0..5000,
+        1023..1025,
+        1024..1024,
+        10_240..20_480,
+        10_239..20_481,
+        49 * 1024..52 * 1024,
+        51 * 1024..51 * 1024 + 1,
+        52 * 1024 + 7..u64::MAX,
+        199 * 1024 + 1000..300 * 1024,
+        200 * 1024..u64::MAX,
+        1 << 40..u64::MAX,
+    ];
+    for file in [mp4(&info, &frames), aac_file(2, &frames)] {
+        for (threads, sample_rate) in [(1, None), (3, None), (1, Some(48_000))] {
+            let options = Options {
+                threads,
+                sample_rate,
+                format: SampleFormat::F32,
+                ..Options::default()
+            };
+            let part = |wanted: Option<Range<u64>>| {
+                let mut sink = Keep {
+                    wanted,
+                    ..Keep::default()
+                };
+                let source = SliceSource::new(&file);
+                let summary = decode(source, &options, &limits, &mut sink).unwrap();
+                assert_eq!(summary.samples * 8, sink.bytes.len() as u64);
+                sink.bytes
+            };
+            let whole = part(None);
+            let samples = whole.len() as u64 / 8;
+            for wanted in &ranges {
+                let at = |n: u64| n.min(samples) as usize * 8;
+                assert!(
+                    part(Some(wanted.clone())) == whole[at(wanted.start)..at(wanted.end)],
+                    "{wanted:?}, {threads} threads, {sample_rate:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Packets that no wanted sample depends on are not decoded: damage in them
+/// is not met.
+#[test]
+fn packets_outside_the_wanted_part_are_not_decoded() {
+    let mut frames = stream(40, 2, 11);
+    for damaged in [3, 30] {
+        frames[damaged].truncate(3);
+    }
+    let file = mp4(&esds(0x40, Some(&config(2, 2)), false), &frames);
+    let limits = Limits {
+        max_decode_errors: 0,
+        ..Limits::default()
+    };
+    let run = |wanted| {
+        let mut sink = Keep {
+            wanted: Some(wanted),
+            ..Keep::default()
+        };
+        let options = Options::default();
+        decode(SliceSource::new(&file), &options, &limits, &mut sink)
+    };
+    assert!(run(10 * 1024..20 * 1024).unwrap().warnings.is_empty());
+    for wanted in [0..20 * 1024, 3 * 1024..5 * 1024, 10 * 1024..31 * 1024] {
+        assert!(
+            matches!(
+                run(wanted.clone()),
+                Err(Error::LimitExceeded(LimitKind::DecodeErrors))
+            ),
+            "{wanted:?}"
+        );
     }
 }
 

@@ -10,6 +10,7 @@
     clippy::panic
 )]
 
+use core::ops::Range;
 use coreav_audio::{
     Error, LimitKind, Limits, Options, OutputFormat, SampleFormat, SilenceSpan, Sink, Summary,
     decode,
@@ -21,7 +22,7 @@ const BLOCK: u16 = 1000;
 const PRE_SKIP: u16 = 312;
 
 #[derive(Default)]
-struct Keep(Vec<u8>);
+struct Keep(Vec<u8>, Option<Range<u64>>);
 
 impl Sink for Keep {
     fn start(&mut self, _: &OutputFormat) -> Result<(), Error> {
@@ -30,6 +31,9 @@ impl Sink for Keep {
     fn write(&mut self, samples: &[u8]) -> Result<(), Error> {
         self.0.extend_from_slice(samples);
         Ok(())
+    }
+    fn wanted(&self) -> Range<u64> {
+        self.1.clone().unwrap_or(0..u64::MAX)
     }
 }
 
@@ -313,6 +317,46 @@ fn informative_opus_preskip_cannot_shorten_a_finite_edit() {
                     Some(bytes) => assert_eq!(&sink.0, bytes),
                     None => baseline = Some(sink.0),
                 }
+            }
+        }
+    }
+}
+
+/// A wanted part counts in the output's samples, silence included, whatever
+/// the edits are.
+#[test]
+fn part_of_an_edited_stream_is_that_part_of_the_whole() {
+    let lists: [Option<&[(u64, i64)]>; 5] = [
+        None,
+        Some(&[(150, 1500)]),
+        Some(&[(100, -1), (150, 0)]),
+        Some(&[(50, 0), (50, -1), (50, 5000)]),
+        Some(&[(50, 0), (100, -1)]),
+    ];
+    for edits in lists {
+        let file = mp4(10, edits, 1000);
+        for threads in [1, 4] {
+            let options = Options {
+                threads,
+                ..Options::default()
+            };
+            let part = |wanted| {
+                let mut sink = Keep(Vec::new(), wanted);
+                let source = SliceSource::new(&file);
+                let summary = decode(source, &options, &Limits::default(), &mut sink).unwrap();
+                assert_eq!(summary.samples * 2, sink.0.len() as u64);
+                (sink.0, summary.timeline)
+            };
+            let (whole, timeline) = part(None);
+            let samples = whole.len() as u64 / 2;
+            for wanted in [0..1, 0..3000, 999..1001, 2205..4410, 4000..u64::MAX] {
+                let (bytes, partial) = part(Some(wanted.clone()));
+                let at = |n: u64| n.min(samples) as usize * 2;
+                assert!(
+                    bytes == whole[at(wanted.start)..at(wanted.end)],
+                    "{edits:?}, {wanted:?}, {threads} threads"
+                );
+                assert_eq!(partial, timeline, "{edits:?}, {wanted:?}");
             }
         }
     }

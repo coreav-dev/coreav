@@ -10,6 +10,7 @@
 use crate::conversion::Converter;
 use crate::stream::{Declared, Piece, Stream, Trim};
 use crate::{Error, LimitKind, Limits, Warning};
+use core::ops::Range;
 use coreav_isobmff::{self as mp4, Source};
 use coreav_mkv as mkv;
 use std::collections::VecDeque;
@@ -184,6 +185,13 @@ pub trait Sink {
     /// Interleaved little-endian samples of the output format: whole sample
     /// frames (one sample of every channel).
     fn write(&mut self, samples: &[u8]) -> Result<(), Error>;
+    /// The samples per channel of the output the sink takes, asked once
+    /// after [`Sink::start`]: the others are not written, and are not
+    /// decoded where that cannot change the ones that are
+    /// (`docs/design/audio-decode.md`, "Part of a stream").
+    fn wanted(&self) -> Range<u64> {
+        0..u64::MAX
+    }
 }
 
 /// What a request decoded.
@@ -197,7 +205,7 @@ pub struct Summary {
     pub output: OutputFormat,
     /// Packets read.
     pub packets: u64,
-    /// Samples written per channel.
+    /// Samples written per channel, without the ones the sink did not want.
     pub samples: u64,
     /// Where the presented media sits in the output: the silence written
     /// for empty edits (`docs/design/audio-decode.md`, "Edit lists").
@@ -454,7 +462,21 @@ fn decode_mp4<'scope, 'env, S: Source>(
     }
     stream.sink_started(sink)?;
     let mut next = first;
+    if let Some(skipped) = stream.skippable() {
+        next = skip_mp4(
+            skipped,
+            next,
+            &mut packets,
+            &mut data,
+            limits,
+            &mut stream,
+            sink,
+        )?;
+    }
     while let Some(packet) = next {
+        if stream.done() {
+            break;
+        }
         // The packet's start in samples from the first packet, compared
         // exactly: (dts - first) × rate ≥ end × timescale.
         let since = u128::try_from(i128::from(packet.dts) - i128::from(first_dts)).unwrap_or(0);
@@ -636,6 +658,68 @@ fn decode_matroska<'scope, 'env, S: Source>(
     match converter {
         Some(converter) => converter.finish(summary),
         None => Ok(summary),
+    }
+}
+
+/// What `wanted` holds of the `count` samples from sample `at` of the
+/// output: the samples to pass over, then the samples to write.
+pub(crate) fn part(at: u64, count: u64, wanted: &Range<u64>) -> (u64, u64) {
+    let first = at.max(wanted.start);
+    let last = at.saturating_add(count).min(wanted.end);
+    (first - at, last.saturating_sub(first))
+}
+
+/// Skips the first `count` packets, which end before the first sample the
+/// sink wants: `first`, whose bytes are in `data`, and the ones after it.
+/// Only the last of them is read, for what the next one takes from it.
+/// Returns the packet after them, its bytes in `data`.
+fn skip_mp4<S: Source>(
+    count: u64,
+    first: Option<mp4::Packet>,
+    packets: &mut mp4::Packets<'_, S>,
+    data: &mut Vec<u8>,
+    limits: &Limits,
+    stream: &mut Stream<'_>,
+    sink: &mut dyn Sink,
+) -> Result<Option<mp4::Packet>, Error> {
+    if first.is_none() || count == 0 {
+        return Ok(first);
+    }
+    let mut passed = 1;
+    while passed + 1 < count {
+        match packets.next() {
+            Some(Ok(_)) => passed += 1,
+            Some(Err(error)) => {
+                stream.skip(passed, None, sink)?;
+                stream.demux_error(error.into())?;
+                return Ok(None);
+            }
+            None => {
+                stream.skip(passed, None, sink)?;
+                return Ok(None);
+            }
+        }
+    }
+    let mut next = || next_mp4(packets, data, limits);
+    let last = if passed < count { next() } else { Ok(first) };
+    match last {
+        Ok(Some(_)) => stream.skip(count, Some(data), sink)?,
+        Ok(None) => {
+            stream.skip(passed, None, sink)?;
+            return Ok(None);
+        }
+        Err(error) => {
+            stream.skip(passed, None, sink)?;
+            stream.demux_error(error)?;
+            return Ok(None);
+        }
+    }
+    match next_mp4(packets, data, limits) {
+        Ok(next) => Ok(next),
+        Err(error) => {
+            stream.demux_error(error)?;
+            Ok(None)
+        }
     }
 }
 

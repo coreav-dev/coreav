@@ -8,10 +8,11 @@
 //! number of threads.
 
 use crate::convert::interleave;
-use crate::decode::{OutputFormat, SampleFormat, SilenceSpan, Sink, Summary};
+use crate::decode::{OutputFormat, SampleFormat, SilenceSpan, Sink, Summary, part};
 use crate::mix::{Matrix, deinterleave};
 use crate::resample::{Resampler, check_rates};
 use crate::{Error, LimitKind, Limits, Pcm};
+use core::ops::Range;
 
 /// The lowest and highest output sample rates.
 pub(crate) const RATES: core::ops::RangeInclusive<u32> = 1_000..=768_000;
@@ -91,7 +92,10 @@ struct Writer<'a> {
     sink: &'a mut dyn Sink,
     pcm: Pcm,
     bytes: Vec<u8>,
+    /// Samples per channel of the output so far, wanted by the sink or not.
     written: u64,
+    /// The samples per channel of the output the sink wants.
+    wanted: Range<u64>,
 }
 
 impl Writer<'_> {
@@ -107,12 +111,15 @@ impl Writer<'_> {
         }
         fill(self.pcm.float_buffer(channels, count));
         interleave(&self.pcm, 0, count, self.output.format, &mut self.bytes, 0);
-        let len = count
-            .saturating_mul(channels)
-            .saturating_mul(self.output.format.bytes());
-        self.sink.write(self.bytes.get(..len).unwrap_or_default())?;
+        let (passed, count) = part(self.written, count as u64, &self.wanted);
         self.written = written;
-        Ok(())
+        if count == 0 {
+            return Ok(());
+        }
+        let frame = channels.saturating_mul(self.output.format.bytes());
+        let at = |samples: u64| (samples as usize).saturating_mul(frame);
+        let bytes = self.bytes.get(at(passed)..at(passed + count));
+        self.sink.write(bytes.unwrap_or_default())
     }
 }
 
@@ -147,6 +154,7 @@ impl<'a> Converter<'a> {
                 pcm: Pcm::new(),
                 bytes: Vec::new(),
                 written: 0,
+                wanted: 0..u64::MAX,
             },
             matrix: plan.matrix,
             from: plan.from,
@@ -177,7 +185,7 @@ impl<'a> Converter<'a> {
             };
         }
         summary.output = self.writer.output;
-        summary.samples = self.writer.written;
+        summary.samples = part(0, self.writer.written, &self.writer.wanted).1;
         Ok(summary)
     }
 }
@@ -191,7 +199,9 @@ impl Sink for Converter<'_> {
             self.resampler = Some(Resampler::new(self.from, output.sample_rate, outputs)?);
         }
         self.planes = (0..outputs).map(|_| Vec::new()).collect();
-        self.writer.sink.start(&output)
+        self.writer.sink.start(&output)?;
+        self.writer.wanted = self.writer.sink.wanted();
+        Ok(())
     }
 
     fn write(&mut self, samples: &[u8]) -> Result<(), Error> {

@@ -182,6 +182,33 @@ for 1, 2, 3, 8 threads and one per CPU, for FLAC and for MP3).
   `ffmpeg` 0.40 s); a thread pool crate, which the standard library makes
   unnecessary.
 
+## Part of a stream
+
+A sink can ask for part of the output (`Sink::wanted`, a range of samples per
+channel, asked once the output's rate is known). It gets the samples a decode
+of the whole stream writes there, bit for bit, on any number of threads and
+with any conversion.
+
+What is outside the range is left undecoded only where that cannot change the
+samples inside it, on one thread, without a conversion, and when the output is
+one span of the media (no edit list, or one media edit):
+
+- **After the range**: decoding an MP4 track stops once the last wanted sample
+  is written, for every codec.
+- **Before the range**: packets of an AAC track in MP4 are passed over by
+  their entries in the sample tables. Every packet decodes to as many samples,
+  so the packet that holds the first wanted sample is known without reading
+  the others, and it needs the state of one packet before it ("Threads"). That
+  one is decoded and dropped. Noise bands keep their values, since they depend
+  on the packet's position in the stream.
+- FLAC, MP3 and Opus packets before the range are decoded: their sample counts
+  are only in the packets, and an MP3 frame's state can reach back further than
+  a bounded number of packets. Matroska tracks are decoded whole.
+
+Damage in a packet that is not decoded is not reported and does not count
+towards `max_decode_errors`. A sink that wants the output's first sample gets
+every packet before it decoded, so damage there is reported as before.
+
 ## Edit lists
 
 Status: Accepted. The rules and bars were fixed before the code and the

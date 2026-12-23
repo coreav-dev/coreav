@@ -1271,8 +1271,11 @@ starts it:
 
 `Replacement::own_timeline` writes the edit list from these times instead of
 the source's. Decoding the video starts at the last keyframe that no kept
-frame precedes; the audio is decoded from its start, so its samples are the
-ones an encode of the whole stream has. FFmpeg seeks in the audio as well.
+frame precedes. Of AAC audio, only the packets the output's samples depend
+on are decoded; audio of the other codecs is decoded from its start. Either
+way it stops at the last sample the output needs, and the samples are the ones
+a decode of the whole stream has ([`audio-decode.md`](audio-decode.md), "Part
+of a stream").
 
 An output `-frames:v N` (or `-vframes N`) or an output `-t D` ends an MP4
 encode early, where the pinned FFmpeg ends it:

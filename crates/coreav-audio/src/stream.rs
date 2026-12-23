@@ -9,10 +9,12 @@ use crate::conversion::Plan;
 use crate::convert::{default_mask, interleave};
 use crate::decode::{
     Codec, Options, OutputFormat, SampleFormat, SilenceSpan, Sink, StreamFormat, Summary, Timeline,
+    part,
 };
 use crate::flac::{FlacDecoder, StreamInfo};
 use crate::mp3::{self, Mp3Decoder};
 use crate::{Error, LimitKind, Limits, Pcm, Warning};
+use core::ops::Range;
 use coreav_opus::{Head, MultistreamDecoder};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, mpsc};
@@ -219,6 +221,16 @@ impl Worker {
         Ok(decoded)
     }
 
+    /// The samples per channel every packet decodes to, for a codec whose
+    /// packets all decode to as many.
+    fn packet_frames(&self) -> Option<u64> {
+        match &self.decoder {
+            Decoder::Flac(_) | Decoder::Mp3(_) | Decoder::Opus(_) => None,
+            #[cfg(feature = "aac")]
+            Decoder::Aac(decoder) => Some(decoder.frame_length() as u64),
+        }
+    }
+
     /// The samples per channel a packet will decode to, from its header.
     fn frames_hint(&self, data: &[u8]) -> Option<u64> {
         match &self.decoder {
@@ -422,8 +434,10 @@ pub(crate) struct Output {
     silence: Vec<SilenceSpan>,
     /// Samples per channel decoded so far, before trimming.
     decoded: u64,
-    /// Samples per channel written.
+    /// Samples per channel of the output so far, wanted by the sink or not.
     written: u64,
+    /// The samples per channel of the output the sink wants.
+    wanted: Range<u64>,
     packets: u64,
     /// Samples per channel of the last packet that decoded.
     last_frames: u64,
@@ -539,9 +553,10 @@ impl Output {
         Ok(())
     }
 
-    /// Writes `count` samples per channel from sample `offset` of `bytes`,
-    /// or `count` of silence: checked against `max_output_samples` before
-    /// anything is written, and silence in chunks of at most 4 KiB.
+    /// Writes what the sink wants of `count` samples per channel from sample
+    /// `offset` of `bytes`, or of `count` of silence: all of them checked
+    /// against `max_output_samples` before anything is written, and silence
+    /// in chunks of at most 4 KiB.
     fn write(
         &mut self,
         bytes: Option<&[u8]>,
@@ -557,6 +572,12 @@ impl Output {
         };
         if total > self.limits.max_output_samples {
             return Err(Error::LimitExceeded(LimitKind::OutputSamples));
+        }
+        let (passed, count) = part(self.written, count, &self.wanted);
+        let offset = offset.saturating_add(passed);
+        self.written = written;
+        if count == 0 {
+            return Ok(());
         }
         let frame = usize::from(self.output.channels).saturating_mul(self.output.format.bytes());
         let offset = usize::try_from(offset).unwrap_or(usize::MAX);
@@ -581,7 +602,6 @@ impl Output {
                 }
             }
         }
-        self.written = written;
         Ok(())
     }
 }
@@ -829,6 +849,7 @@ impl<'scope> Stream<'scope> {
                 silence: Vec::new(),
                 decoded: 0,
                 written: 0,
+                wanted: 0..u64::MAX,
                 packets: 0,
                 last_frames: 0,
                 concealed: 0,
@@ -846,7 +867,60 @@ impl<'scope> Stream<'scope> {
     }
 
     pub(crate) fn sink_started(&mut self, sink: &mut dyn Sink) -> Result<(), Error> {
-        sink.start(&self.out.output)
+        sink.start(&self.out.output)?;
+        self.out.wanted = sink.wanted();
+        Ok(())
+    }
+
+    /// The media sample the output's `sample` is, counted from the first
+    /// packet, when the output is one span of the media.
+    fn media_sample(&self, sample: u64) -> Option<u64> {
+        match (self.out.plan.as_slices(), self.reframer.is_none()) {
+            (([Piece::Media { from, .. }], []), true) => Some(from.saturating_add(sample)),
+            _ => None,
+        }
+    }
+
+    /// The packets before the one that holds the first sample the sink
+    /// wants, when they need not be decoded: AAC's, which all decode to as
+    /// many samples, and only on the caller's thread, whose decoder
+    /// [`Stream::skip`] sets. A sink that wants the start gets every
+    /// packet decoded, so that damage before an edit's start is reported.
+    pub(crate) fn skippable(&self) -> Option<u64> {
+        if self.out.wanted.start == 0 {
+            return None;
+        }
+        let frame = self
+            .worker
+            .packet_frames()
+            .filter(|_| self.pool.is_none())?;
+        self.media_sample(self.out.wanted.start)?.checked_div(frame)
+    }
+
+    /// Accounts for `count` packets of [`Stream::skippable`] left out, the
+    /// last of them `last`, which the next packet takes its overlap from.
+    pub(crate) fn skip(
+        &mut self,
+        count: u64,
+        last: Option<&[u8]>,
+        sink: &mut dyn Sink,
+    ) -> Result<(), Error> {
+        if let Some(last) = last {
+            self.worker.reset(count.saturating_sub(1));
+            let _ = self.worker.decode(last, &mut Vec::new(), 0);
+        }
+        let frame = self.worker.packet_frames().unwrap_or(0);
+        self.out.packets += count;
+        self.out.emit(count.saturating_mul(frame), None, sink)
+    }
+
+    /// Whether everything the sink wants has been written, when what is
+    /// left of the stream is more of the same span.
+    pub(crate) fn done(&self) -> bool {
+        self.pool.is_none()
+            && self
+                .media_sample(self.out.wanted.end)
+                .is_some_and(|end| end != u64::MAX && self.out.decoded >= end)
     }
 
     /// The demuxer failed after the stream started: before any packet it is
@@ -1014,7 +1088,7 @@ impl<'scope> Stream<'scope> {
             stream: out.format,
             output: out.output,
             packets: out.packets,
-            samples: out.written,
+            samples: part(0, out.written, &out.wanted).1,
             timeline: Timeline {
                 start: out.media_start.unwrap_or(out.written),
                 silence: out.silence,

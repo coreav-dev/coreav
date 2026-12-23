@@ -12,6 +12,7 @@
 //! decode, or one of more than two channels, is refused before the video
 //! encoder starts.
 
+use core::ops::Range;
 use std::borrow::Cow;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -593,7 +594,7 @@ fn encode_with(
         spool: raw.as_ref().unwrap_or(&spool),
         max_spool_bytes,
         range: part,
-        skip: 0,
+        wanted: 0..u64::MAX,
         bounds: None,
         received: 0,
         held: Vec::new(),
@@ -1115,8 +1116,9 @@ struct Feed<'a> {
     max_spool_bytes: u64,
     /// The part encoded.
     range: Option<AudioRange>,
-    /// Decoded samples still to drop before the first one encoded.
-    skip: u64,
+    /// The decoded samples to encode, and the one after them, which tells
+    /// that the stream goes on.
+    wanted: Range<u64>,
     /// The range's end in samples at the decoded rate, once the format is known:
     /// the samples sent at once, and those held back until the stream
     /// turns out to end by them.
@@ -1351,7 +1353,13 @@ impl coreav_audio::Sink for Feed<'_> {
                 .map(|end| end_samples(end, rate, self.encode))
                 .transpose();
             match (samples_in(range.start, rate).and_then(rounded), bounds) {
-                (Ok(skip), Ok(bounds)) => (self.skip, self.bounds) = (skip, bounds),
+                (Ok(start), Ok(bounds)) => {
+                    let end = bounds.map_or(u64::MAX, |(_, hold)| {
+                        start.saturating_add(hold).saturating_add(1)
+                    });
+                    self.wanted = start..end;
+                    self.bounds = bounds;
+                }
                 (Err(e), _) | (_, Err(e)) => return Err(self.stop(e)),
             }
         }
@@ -1376,22 +1384,9 @@ impl coreav_audio::Sink for Feed<'_> {
         };
         let frame = 4 * u64::from(started.channels);
         let mut count = u64::try_from(samples.len()).unwrap_or(u64::MAX) / frame;
-        let skipped = self.skip.min(count);
-        self.skip -= skipped;
-        count -= skipped;
-        if count == 0 {
-            return Ok(());
-        }
-        let samples = usize::try_from(skipped * frame)
-            .ok()
-            .and_then(|bytes| samples.get(bytes..))
-            .unwrap_or_default();
         if let Some((send, hold)) = self.bounds {
             let first = self.received;
             self.received = first.saturating_add(count);
-            if self.past {
-                return Ok(());
-            }
             let sent = send.saturating_sub(first).min(count);
             if self.received > hold {
                 self.past = true;
@@ -1417,6 +1412,10 @@ impl coreav_audio::Sink for Feed<'_> {
             Ok(()) => Ok(()),
             Err(e) => Err(self.stop(Error::Encode(e))),
         }
+    }
+
+    fn wanted(&self) -> Range<u64> {
+        self.wanted.clone()
     }
 }
 
