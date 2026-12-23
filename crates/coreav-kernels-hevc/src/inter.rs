@@ -131,6 +131,22 @@ impl InterSupport {
 }
 
 impl InterPrediction {
+    /// The last reference row that a block of `height` rows reads.
+    #[doc(hidden)]
+    pub fn last_row(self, reference_height: usize, height: usize) -> usize {
+        let (bits, reach) = match self.component {
+            Component::Luma => (2, 4),
+            Component::Chroma => (3, 2),
+        };
+        let below = if self.motion.y & ((1 << bits) - 1) == 0 {
+            0
+        } else {
+            reach
+        };
+        let last = self.y as i64 + i64::from(self.motion.y >> bits) + height as i64 - 1 + below;
+        last.min(reference_height as i64 - 1).max(0) as usize
+    }
+
     #[doc(hidden)]
     pub fn support(
         self,
@@ -372,6 +388,7 @@ mod support_tests {
                 motion: MotionVector { x: 0, y: motion },
             };
             assert_eq!(config.support(32, 32, 8, 4)?.rows(), first..=last);
+            assert_eq!(config.last_row(32, 4), last);
         }
         Ok(())
     }

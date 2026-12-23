@@ -138,10 +138,12 @@ pub(super) struct ResolvedList {
     pub temporal: bool,
 }
 
-#[derive(Clone, Copy)]
-struct Lists {
+/// The reference lists of a slice.
+pub(super) struct Lists {
     entries: [[Option<u8>; 15]; 2],
     active: [u8; 2],
+    /// The highest picture order count in either list.
+    latest: i32,
 }
 
 fn identity(references: &References, entry: u8) -> Result<ReferenceIdentity> {
@@ -207,6 +209,7 @@ impl Lists {
         let mut lists = Self {
             entries: [[None; 15]; 2],
             active: inter.active,
+            latest: i32::MIN,
         };
         for (list, entries) in lists.entries.iter_mut().enumerate() {
             let modification = *inter
@@ -241,6 +244,7 @@ impl Lists {
                     position - after
                 };
                 *entry = Some(catalog as u8);
+                lists.latest = lists.latest.max(identity(references, catalog as u8)?.poc);
             }
         }
         Ok(lists)
@@ -277,7 +281,7 @@ const ZERO: MotionVector = MotionVector { x: 0, y: 0 };
 
 fn state<'w, 'i>(
     walker: &'w syntax::Walker<'_, 'i, '_>,
-) -> Result<(&'w ReferenceState, &'i InterSlice, Lists)> {
+) -> Result<(&'w ReferenceState, &'i InterSlice, &'w Lists)> {
     let reference = walker
         .frame
         .reference
@@ -289,7 +293,13 @@ fn state<'w, 'i>(
         .inter
         .as_ref()
         .ok_or(Error::InvalidData("inter_slice_state"))?;
-    let lists = Lists::new(&reference.references, inter, walker.input.syntax.kind)?;
+    let lists = match walker.lists.get() {
+        Some(lists) => lists,
+        None => {
+            let lists = Lists::new(&reference.references, inter, walker.input.syntax.kind)?;
+            walker.lists.get_or_init(|| lists)
+        }
+    };
     Ok((reference, inter, lists))
 }
 
@@ -306,13 +316,13 @@ fn validate_partition(
     Ok(())
 }
 
-fn morton(x: usize, y: usize, ctb_log2: u32, min_log2: u32) -> usize {
-    let mut value = 0;
-    for bit in min_log2..ctb_log2 {
-        value |= ((x >> bit) & 1) << (2 * (bit - min_log2));
-        value |= ((y >> bit) & 1) << (2 * (bit - min_log2) + 1);
-    }
-    value
+/// Reports whether `a` comes after `b` in the z-scan of the minimum transform blocks of one CTB,
+/// where each bit of y ranks above the same bit of x.
+fn follows(a: [usize; 2], b: [usize; 2], ctb_log2: u32, min_log2: u32) -> bool {
+    let block = |at: usize| (at & ((1 << ctb_log2) - 1)) >> min_log2;
+    let ([ax, ay], [bx, by]) = (a.map(block), b.map(block));
+    let (x, y) = (ax ^ bx, ay ^ by);
+    if x > y && x ^ y > y { ax > bx } else { ay > by }
 }
 
 fn spatial(
@@ -355,8 +365,7 @@ fn spatial(
         let current = raster(pu.x, pu.y);
         if neighbour > current
             || neighbour == current
-                && morton(x, y, ctb_log2, walker.input.sps.min_tb_log2)
-                    > morton(pu.x, pu.y, ctb_log2, walker.input.sps.min_tb_log2)
+                && follows([x, y], [pu.x, pu.y], ctb_log2, walker.input.sps.min_tb_log2)
         {
             return Ok(None);
         }
@@ -454,14 +463,6 @@ fn temporal(
             scale: 1,
         });
     let target = identity(&current.references, lists.get(list, index, ZERO)?.reference)?;
-    let mut no_backward = true;
-    for entries in lists.entries {
-        for entry in entries.into_iter().flatten() {
-            if identity(&current.references, entry)?.poc > current.poc {
-                no_backward = false;
-            }
-        }
-    }
     let x = pu.x + pu.width;
     let y = pu.y + pu.height;
     let probe = |position: (usize, usize)| {
@@ -471,7 +472,7 @@ fn temporal(
             &picture,
             position,
             list,
-            no_backward,
+            lists.latest <= current.poc,
             collocated.from_l0,
             target,
             current.poc,
@@ -703,13 +704,13 @@ pub(super) fn merge(
         true,
     )?;
     let b2 = spatial(walker, area, cu, part_index, (left, above), true)?;
-    candidates.spatial([a1, b1, b0, a0, b2], &lists)?;
+    candidates.spatial([a1, b1, b0, a0, b2], lists)?;
     if candidates.count < candidates.limit {
-        let first = temporal(walker, (current, inter, &lists), area, 0, 0)?
+        let first = temporal(walker, (current, inter, lists), area, 0, 0)?
             .map(|v| lists.get(0, 0, v))
             .transpose()?;
         let second = if walker.input.syntax.kind == 0 {
-            temporal(walker, (current, inter, &lists), area, 1, 0)?
+            temporal(walker, (current, inter, lists), area, 1, 0)?
                 .map(|v| lists.get(1, 0, v))
                 .transpose()?
         } else {
@@ -719,7 +720,7 @@ pub(super) fn merge(
             candidates.push(motion(first, second)?, true)?;
         }
     }
-    candidates.complete(&current.references, &lists, walker.input.syntax.kind)?;
+    candidates.complete(&current.references, lists, walker.input.syntax.kind)?;
     let mut resolved = candidates.get(usize::from(merge_index))?;
     if pu.width + pu.height == 12 {
         if let Motion::Bi([first, _]) = resolved.motion {
@@ -868,7 +869,7 @@ pub(super) fn amvp(
         count += 1;
     }
     if count < 2 {
-        if let Some(value) = temporal(walker, (current, inter, &lists), pu, list, ref_idx)? {
+        if let Some(value) = temporal(walker, (current, inter, lists), pu, list, ref_idx)? {
             *predictors
                 .get_mut(count)
                 .ok_or(Error::InvalidData("inter_amvp_count"))? = (value, true);
@@ -901,7 +902,6 @@ pub(super) fn predict(
     merge: bool,
 ) -> Result<()> {
     let (current, inter, lists) = state(walker)?;
-    let current = *current;
     lists.validate(motion)?;
     if pu.width < 4
         || pu.height < 4
@@ -925,16 +925,8 @@ pub(super) fn predict(
     }
     let dpb = walker.dpb.ok_or(Error::InvalidData("inter_dpb"))?;
     let active = motion.lists();
-    let pictures = active.map(|value| {
-        value
-            .map(|value| {
-                identity(&current.references, value.reference)
-                    .and_then(|reference| dpb.reference_info(reference))
-            })
-            .transpose()
-    });
-    let [first, second] = pictures;
-    let pictures = [first?, second?];
+    let mut sources = [None; 2];
+    let mut same_format = true;
     let mut long_term = false;
     let mut fractional_luma = false;
     let mut fractional_chroma = false;
@@ -942,24 +934,29 @@ pub(super) fn predict(
     let mut modified = false;
     for (list, value) in active.into_iter().enumerate() {
         if let Some(value) = value {
-            long_term |= identity(&current.references, value.reference)?.long_term;
+            let reference = identity(&current.references, value.reference)?;
+            let picture = dpb.reference_info(reference)?;
+            same_format &= picture.width == walker.frame.info.width
+                && picture.height == walker.frame.info.height
+                && picture.bit_depth == walker.frame.info.bit_depth;
+            *sources
+                .get_mut(list)
+                .ok_or(Error::InvalidData("inter_reference_list"))? =
+                Some((value, reference, picture.ctb_log2));
+            long_term |= reference.long_term;
             fractional_luma |= value.vector.x & 3 != 0 || value.vector.y & 3 != 0;
             fractional_chroma |= value.vector.x & 7 != 0 || value.vector.y & 7 != 0;
             negative |= value.vector.x < 0 || value.vector.y < 0;
             modified |= inter.modifications.get(list).is_some_and(Option::is_some);
         }
     }
-    for picture in pictures.into_iter().flatten() {
-        if picture.width != walker.frame.info.width
-            || picture.height != walker.frame.info.height
-            || picture.bit_depth != walker.frame.info.bit_depth
-        {
-            return Err(Error::InvalidData("inter_reference_format"));
-        }
+    if !same_format {
+        return Err(Error::InvalidData("inter_reference_format"));
     }
     let slice = walker.slice;
-    for row in walker.cells_mut([pu.x, pu.y], [pu.width, pu.height])? {
-        for cell in row {
+    let rows = walker.cells_mut([pu.x, pu.y], [pu.width, pu.height])?;
+    for (y, row) in rows.enumerate() {
+        for (x, cell) in row.iter_mut().enumerate() {
             if cell.slice != slice
                 || cell.motion.is_some()
                 || cell.mode.is_some()
@@ -967,6 +964,8 @@ pub(super) fn predict(
             {
                 return Err(Error::InvalidData("inter_prediction_overlap"));
             }
+            cell.motion = Some(motion);
+            cell.edges |= u8::from(x == 0) | (u8::from(y == 0) << 1);
         }
     }
     let mut weighted = false;
@@ -981,15 +980,10 @@ pub(super) fn predict(
         let mut weights = [None; 2];
         let mut nondefault = false;
         let fused = inter.weights.is_none() && !matches!(motion, Motion::Bi(_));
-        for (list, value) in active.into_iter().enumerate() {
-            let Some(value) = value else {
+        for (list, source) in sources.into_iter().enumerate() {
+            let Some((value, identity, _ctb_log2)) = source else {
                 continue;
             };
-            let _picture = pictures
-                .get(list)
-                .copied()
-                .flatten()
-                .ok_or(Error::InvalidData("inter_reference_samples"))?;
             let config = kernels::InterPrediction {
                 depth: walker.frame.depth,
                 component: if component == 0 {
@@ -1001,12 +995,11 @@ pub(super) fn predict(
                 y,
                 motion: value.vector,
             };
-            let support = config.support(plane_width, plane_height, width, height)?;
             let guard = dpb.read_reference(
-                identity(&current.references, value.reference)?,
+                identity,
                 super::ReadSupport::Samples {
                     component,
-                    last_row: *support.rows().end(),
+                    last_row: config.last_row(plane_height, height),
                 },
             )?;
             let reference = guard.plane()?;
@@ -1015,8 +1008,8 @@ pub(super) fn predict(
                 crate::thread_diagnostics::ReadGuard::new(crate::thread_diagnostics::ReadContext {
                     picture: walker.frame.index,
                     row: pu.y >> walker.frame.info.ctb_log2,
-                    reference: identity(&current.references, value.reference)?,
-                    reference_ctb_log2: _picture.ctb_log2,
+                    reference: identity,
+                    reference_ctb_log2: _ctb_log2,
                     scale: divisor,
                 });
             #[cfg(hevc_thread_diagnostics)]
@@ -1168,13 +1161,6 @@ pub(super) fn predict(
                 .ok_or(Error::InvalidData("inter_component"))? += changed;
         }
     }
-    let rows = walker.cells_mut([pu.x, pu.y], [pu.width, pu.height])?;
-    for (y, row) in rows.enumerate() {
-        for (x, cell) in row.iter_mut().enumerate() {
-            cell.motion = Some(motion);
-            cell.edges |= u8::from(x == 0) | (u8::from(y == 0) << 1);
-        }
-    }
     let stats = &mut walker.frame.inter_stats;
     stats.prediction_units += 1;
     stats.p_units += u64::from(walker.input.syntax.kind == 1);
@@ -1202,7 +1188,7 @@ mod tests {
         index: u8,
     ) -> Result<Option<MotionVector>> {
         let (current, inter, lists) = state(walker)?;
-        super::temporal(walker, (current, inter, &lists), pu, list, index)
+        super::temporal(walker, (current, inter, lists), pu, list, index)
     }
 
     struct Fixture {
@@ -2107,6 +2093,7 @@ mod tests {
             location: fixture.layout.at_raster(0)?,
             slice: 1,
             dpb: Some(&dpb),
+            lists: Default::default(),
         };
         predict(
             &mut walker,
@@ -2136,6 +2123,33 @@ mod tests {
             (0, Some(1), None)
         );
         Ok(())
+    }
+
+    fn morton(x: usize, y: usize, ctb_log2: u32, min_log2: u32) -> usize {
+        let mut value = 0;
+        for bit in min_log2..ctb_log2 {
+            value |= ((x >> bit) & 1) << (2 * (bit - min_log2));
+            value |= ((y >> bit) & 1) << (2 * (bit - min_log2) + 1);
+        }
+        value
+    }
+
+    #[test]
+    fn z_scan_order_matches_morton_addresses() {
+        for (ctb_log2, min_log2) in [(4, 2), (5, 3), (6, 2), (6, 5)] {
+            let side = 2usize << ctb_log2;
+            let points = || (0..side * side).step_by(3).map(|n| [n % side, n / side]);
+            for a in points().step_by(7) {
+                for b in points() {
+                    assert_eq!(
+                        follows(a, b, ctb_log2, min_log2),
+                        morton(a[0], a[1], ctb_log2, min_log2)
+                            > morton(b[0], b[1], ctb_log2, min_log2),
+                        "{a:?} {b:?} {ctb_log2} {min_log2}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -2216,6 +2230,7 @@ mod tests {
                         slice: 1,
                         dpb: Some(&dpb),
                         rows: crate::reconstruction::rows::SampleRows::full(),
+                        lists: Default::default(),
                     };
                     let lists = state(&walker)?.2;
                     let motion = match direction {
@@ -2311,6 +2326,7 @@ mod tests {
                         slice: 1,
                         dpb: Some(&dpb),
                         rows: crate::reconstruction::rows::SampleRows::full(),
+                        lists: Default::default(),
                     },
                     pu,
                     motion,
@@ -2329,6 +2345,7 @@ mod tests {
                             above: None,
                             above_y: 0,
                         },
+                        lists: Default::default(),
                     },
                     pu,
                     motion,
@@ -2402,6 +2419,7 @@ mod tests {
                 location: fixture.layout.at_raster(0)?,
                 slice: 1,
                 dpb: Some(&dpb),
+                lists: Default::default(),
             };
             let area = syntax::Area {
                 x: 0,
@@ -2515,6 +2533,7 @@ mod tests {
                 location: fixture.layout.at_raster(0)?,
                 slice: 1,
                 dpb: Some(&dpb),
+                lists: Default::default(),
             };
             let lists = state(&walker)?.2;
             let value = if bi {
@@ -2579,6 +2598,7 @@ mod tests {
                 location: fixture.layout.at_raster(0)?,
                 slice: 1,
                 dpb: Some(&dpb),
+                lists: Default::default(),
             };
             let cu = syntax::Area {
                 x: 0,
@@ -2612,6 +2632,7 @@ mod tests {
             location: fixture.layout.at_raster(0)?,
             slice: 1,
             dpb: Some(&dpb),
+            lists: Default::default(),
         };
         let cu = syntax::Area {
             x: 0,
@@ -2645,6 +2666,7 @@ mod tests {
             location: fixture.layout.at_raster(0)?,
             slice: 1,
             dpb: Some(&dpb),
+            lists: Default::default(),
         };
         let cu = syntax::Area {
             x: 8,
@@ -2678,6 +2700,7 @@ mod tests {
             location: fixture.layout.at_raster(2)?,
             slice: 1,
             dpb: Some(&dpb),
+            lists: Default::default(),
         };
         let cu = syntax::Area {
             x: 32,
@@ -2733,6 +2756,7 @@ mod tests {
                 location: fixture.layout.at_raster(0)?,
                 slice: 1,
                 dpb: Some(&dpb),
+                lists: Default::default(),
             };
             let cu = syntax::Area {
                 x: 8,
@@ -2781,6 +2805,7 @@ mod tests {
             location: fixture.layout.at_raster(0)?,
             slice: 1,
             dpb: Some(&dpb),
+            lists: Default::default(),
         };
         assert_eq!(
             temporal(
@@ -2817,6 +2842,7 @@ mod tests {
             location: fixture.layout.at_raster(0)?,
             slice: 1,
             dpb: Some(&dpb),
+            lists: Default::default(),
         };
         let cu = syntax::Area {
             x: 0,
@@ -2827,16 +2853,8 @@ mod tests {
         let resolved = merge(&walker, pu, cu, Partition::Horizontal, 0, 0)?;
         assert!(matches!(resolved.motion, Motion::L0(_)));
         let lists = state(&walker)?.2;
-        assert!(
-            predict(
-                &mut walker,
-                pu,
-                Motion::Bi([lists.get(0, 0, ZERO)?, lists.get(1, 0, ZERO)?]),
-                false,
-                false
-            )
-            .is_err()
-        );
+        let bi = Motion::Bi([lists.get(0, 0, ZERO)?, lists.get(1, 0, ZERO)?]);
+        assert!(predict(&mut walker, pu, bi, false, false).is_err());
         assert_eq!(walker.frame.inter_stats.prediction_units, 0);
         let empty = crate::dpb::Dpb::new_reconstruction();
         walker.dpb = Some(&empty);
@@ -2864,6 +2882,7 @@ mod tests {
             location: fixture.layout.at_raster(0)?,
             slice: 1,
             dpb: Some(&empty),
+            lists: Default::default(),
         };
         assert!(temporal(&walker, pu, 0, 0).is_err());
         Ok(())

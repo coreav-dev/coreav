@@ -866,6 +866,7 @@ impl Frame {
             location,
             slice,
             dpb,
+            lists: Default::default(),
         }
         .coding_tree(
             cabac,
@@ -963,6 +964,7 @@ pub(super) struct Walker<'f, 'i, 'data> {
     pub(super) slice: u32,
     pub(super) dpb: Option<&'i dyn crate::dpb::ReferenceProvider>,
     pub(super) rows: super::rows::SampleRows<'i>,
+    pub(super) lists: core::cell::OnceCell<inter::Lists>,
 }
 
 impl Walker<'_, '_, '_> {
@@ -1350,6 +1352,7 @@ impl Walker<'_, '_, '_> {
             .input
             .syntax
             .inter
+            .as_ref()
             .ok_or(Error::InvalidData("inter_slice"))?;
         let cell = *self.cell(cu.x, cu.y)?;
         let contexts = self
@@ -2932,6 +2935,7 @@ mod tests {
                 slice: 1,
                 dpb: None,
                 rows: super::super::rows::SampleRows::full(),
+                lists: Default::default(),
             }
             .references(&block())?;
             let mut walker = Walker {
@@ -2945,6 +2949,7 @@ mod tests {
                     above: Some(&above),
                     above_y: 32,
                 },
+                lists: Default::default(),
             };
             walker.references(&block())?;
             assert_eq!(walker.frame.scratch.references, serial.scratch.references);
@@ -3233,6 +3238,7 @@ mod tests {
                 location: fixture.layout.at_raster(0)?,
                 slice: 1,
                 dpb: None,
+                lists: Default::default(),
             };
             let area = Area {
                 x: 0,
@@ -3292,6 +3298,7 @@ mod tests {
             location: fixture.layout.at_raster(0)?,
             slice: 1,
             dpb: None,
+            lists: Default::default(),
         };
         let area = Area {
             x: 0,
@@ -3425,6 +3432,7 @@ mod tests {
                     slice: 1,
                     dpb: None,
                     rows: super::super::rows::SampleRows::full(),
+                    lists: Default::default(),
                 };
                 walker.references(&ReconstructionBlock {
                     area: Area {
@@ -3483,6 +3491,7 @@ mod tests {
                         slice: 1,
                         dpb: None,
                         rows: super::super::rows::SampleRows::full(),
+                        lists: Default::default(),
                     };
                     for component in 0..3 {
                         let scale = if component == 0 { 1 } else { 2 };
@@ -3566,6 +3575,7 @@ mod tests {
                     location: fixture.layout.at_raster(0)?,
                     slice: 1,
                     dpb: None,
+                    lists: Default::default(),
                 };
                 let cell = cell_mut(walker.frame, 0, 4)?;
                 cell.slice = 1;
@@ -3640,6 +3650,7 @@ mod tests {
                 location: fixture.layout.at_raster(0)?,
                 slice: 1,
                 dpb: None,
+                lists: Default::default(),
             };
             walker.initialize_cells(
                 Area {
@@ -3713,6 +3724,7 @@ mod tests {
             location: fixture.layout.at_raster(0)?,
             slice: 1,
             dpb: None,
+            lists: Default::default(),
         };
         let area = Area {
             x: 0,
@@ -4025,6 +4037,7 @@ mod tests {
             location: fixture.layout.at_raster(1)?,
             slice: 1,
             dpb: None,
+            lists: Default::default(),
         };
         assert!(walker.neighbour(Some(0), Some(15))?.is_some());
         let mut budget = 1;
@@ -4076,6 +4089,7 @@ mod tests {
             location,
             slice: 1,
             dpb: None,
+            lists: Default::default(),
         };
         walker.begin_qp_group(Area {
             x: 8,
@@ -4116,6 +4130,7 @@ mod tests {
             location: fixture.layout.at_raster(0)?,
             slice: 1,
             dpb: None,
+            lists: Default::default(),
         };
         let earlier = Area {
             x: 0,
