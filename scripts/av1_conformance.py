@@ -44,6 +44,7 @@ import zlib
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import oracle_pin  # noqa: E402
+from oracle_audio import INPUT_ARGS as AUDIO_DECODE_INPUT  # noqa: E402
 
 SOURCE = {
     'url': 'https://aom-cwg-av1-argon-streams-public.s3.us-east-1.amazonaws.com/'
@@ -313,7 +314,7 @@ def oracle_frames(ffmpeg, stream, options, color=(), square_pixels=False):
     decoder = ['-oppoint', str(options['operating_point']), '-alllayers', str(int(options['all_layers'])),
                '-f', 'av1' if options['annexb'] else 'obu']
     md5s = subprocess.run([str(ffmpeg), '-hide_banner', '-nostdin', '-loglevel', 'error', *decoder,
-                           *color, '-i', str(stream), '-map', '0:v:0',
+                           *color, *AUDIO_DECODE_INPUT, '-i', str(stream), '-map', '0:v:0',
                            *(['-vf', 'setsar=1'] if square_pixels else []),
                            '-fps_mode', 'passthrough', '-noautoscale', '-f', 'framemd5', '-'],
                           capture_output=True, timeout=TIMEOUT)

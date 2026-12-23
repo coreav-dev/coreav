@@ -17,6 +17,8 @@ name: av1-conformance
 # must be the published lists' and the oracle's.
 # On main pushes, daily and on dispatch, bar C1 on AOM's AV1 conformance
 # streams (scripts/av1_conformance.py), in shards.
+#
+# workflow-check: not required
 
 on:
   push:
