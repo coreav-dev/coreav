@@ -1124,10 +1124,7 @@ impl Search<'_> {
             chroma.dc = [[0; 4]; 2];
         } else {
             let quant = t::Quant::of(self.decision.qp)?;
-            for (k, levels) in luma.levels.iter_mut().enumerate() {
-                let (x, y) = xy(k);
-                *levels = luma.tile.code(self.decision.source, x, y, quant)?;
-            }
+            luma.levels = luma.tile.code_luma(self.decision.source, quant)?;
             chroma.residual(self.decision.csources, t::chroma_qp(self.decision.qp))?;
         }
         self.decision.score(slot, 0, ceiling)
@@ -1439,9 +1436,8 @@ impl Search<'_> {
 
     fn quiet(&self, skip: &Candidate) -> Result<bool> {
         let quant = t::Quant::of(self.decision.qp)?;
-        for k in 0..16 {
-            let (x, y) = xy(k);
-            if !quant.zero(&skip.luma.tile.forward(self.decision.source, x, y)?, false) {
+        for block in &skip.luma.tile.forward_luma(self.decision.source)? {
+            if !quant.zero(block, false) {
                 return Ok(false);
             }
         }
@@ -1449,10 +1445,9 @@ impl Search<'_> {
         let quant = t::Quant::chroma_inter(qp)?;
         for (tile, source) in skip.chroma.tiles.iter().zip(self.decision.csources) {
             let mut sums = [0; 4];
-            for (k, sum) in sums.iter_mut().enumerate() {
-                let block = tile.forward(source, k % 2 * 4, k / 2 * 4)?;
+            for (sum, block) in sums.iter_mut().zip(&tile.forward_chroma(source)?) {
                 *sum = block.dc();
-                if !quant.zero(&block, true) {
+                if !quant.zero(block, true) {
                     return Ok(false);
                 }
             }
