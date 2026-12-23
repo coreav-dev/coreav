@@ -1249,7 +1249,7 @@ mod tests {
             changes[0] += counts[0];
             changes[1] += counts[1];
 
-            for empty in [[0, height], [width, 0]] {
+            for empty in [[0, usize::MAX], [usize::MAX, 0]] {
                 let untouched = actual[0].clone();
                 let target = &mut actual[0][..];
                 assert_eq!(

@@ -12,6 +12,22 @@ fn runtime_detection_reaches_the_vector_filters() {
     }
 }
 
+#[test]
+fn changed_sample_totals_pass_the_32_bit_range() {
+    #[target_feature(enable = "avx2")]
+    fn count(start: u32, lanes: usize) -> u64 {
+        let changed = _mm256_set1_epi64x(i64::from(start));
+        let value = _mm256_set1_epi16(1);
+        total(tally(changed, _mm256_setzero_si256(), value, lanes))
+    }
+    if Avx2::detect().is_some() {
+        for lanes in 0..=16 {
+            let expected = 4 * u64::from(u32::MAX) + lanes as u64;
+            assert_eq!(unsafe { count(u32::MAX, lanes) }, expected);
+        }
+    }
+}
+
 impl Avx2 {
     pub(crate) fn sao_band(
         self,
@@ -23,6 +39,9 @@ impl Avx2 {
         position: u8,
     ) -> Result<u64, Error> {
         check_block(samples.len(), stride, size)?;
+        if size.contains(&0) {
+            return Ok(0);
+        }
         let kernel = Band {
             shift: depth.bits() - 5,
             position,
@@ -73,7 +92,7 @@ impl Avx2 {
         offsets: [i16; 4],
     ) -> Result<u64, Error> {
         check_edge_block(source.len(), [start, neighbour], output.len(), stride, size)?;
-        if size[0] == 0 || size[1] == 0 {
+        if size.contains(&0) {
             return Ok(0);
         }
         let block = unsafe {
@@ -155,9 +174,9 @@ fn select(table: __m256i, index: __m256i) -> __m256i {
     _mm256_srai_epi16::<8>(_mm256_slli_epi16::<8>(_mm256_shuffle_epi8(table, index)))
 }
 
-static ACTIVE: [[u16; 16]; 2] = [[u16::MAX; 16], [0; 16]];
+static ACTIVE: [[u16; 16]; 2] = [[1; 16], [0; 16]];
 
-/// Adds the lanes below `count` where `original` and `value` differ.
+/// Adds the lanes below `count` where `original` and `value` differ to 64-bit totals.
 #[target_feature(enable = "avx2")]
 fn tally(changed: __m256i, original: __m256i, value: __m256i, count: usize) -> __m256i {
     let active = unsafe {
@@ -165,18 +184,17 @@ fn tally(changed: __m256i, original: __m256i, value: __m256i, count: usize) -> _
         _mm256_loadu_si256(lanes.add(16 - count.min(16)).cast())
     };
     let differs = _mm256_andnot_si256(_mm256_cmpeq_epi16(original, value), active);
-    _mm256_sub_epi32(changed, _mm256_madd_epi16(differs, _mm256_set1_epi16(1)))
+    _mm256_add_epi64(changed, _mm256_sad_epu8(differs, _mm256_setzero_si256()))
 }
 
 #[target_feature(enable = "avx2")]
 fn total(changed: __m256i) -> u64 {
-    let half = _mm_add_epi32(
+    let half = _mm_add_epi64(
         _mm256_castsi256_si128(changed),
         _mm256_extracti128_si256::<1>(changed),
     );
-    let quarter = _mm_add_epi32(half, _mm_shuffle_epi32::<0x4e>(half));
-    let sum = _mm_add_epi32(quarter, _mm_shuffle_epi32::<0xb1>(quarter));
-    u64::from(_mm_cvtsi128_si32(sum) as u32)
+    let sum = _mm_add_epi64(half, _mm_unpackhi_epi64(half, half));
+    _mm_cvtsi128_si64(sum) as u64
 }
 
 #[target_feature(enable = "avx2")]
