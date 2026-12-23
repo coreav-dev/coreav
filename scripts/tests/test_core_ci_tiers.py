@@ -148,6 +148,16 @@ class Tiers(unittest.TestCase):
         self.assertEqual(sum('--threads 1,2,8' in c for c in commands), 2)
         self.assertIn('cargo clippy -p coreav-h264 --no-default-features --all-targets -- -D warnings', json.dumps(full))
 
+    def test_the_merge_queue_compiles_the_native_hevc_unit_tests(self):
+        self.assertIn('check', self.ci['jobs']['ci-report']['needs'])
+        step, = [s for s in self.ci['jobs']['check']['steps'] if '-p coreav-hevc' in s.get('run', '')]
+        self.assertEqual(set(step), {'run'}, 'the step must run on every event')
+        words = shlex.split(step['run'])
+        crates = {words[i + 1] for i, word in enumerate(words) if word == '-p'}
+        self.assertEqual(crates, {'coreav-hevc', 'coreav-kernels-hevc', 'coreav-backend-hevc'})
+        self.assertIn('native-hevc', words[words.index('--features') + 1].split(','))
+        self.assertIn('--all-targets', words)
+
     def test_shared_fixtures_are_produced_once_and_consumed_without_generation(self):
         for name in ('isobmff-fixtures', 'isobmff-command-compat'):
             job = self.ci['jobs'][name]
