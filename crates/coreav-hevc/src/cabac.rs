@@ -327,7 +327,8 @@ impl<'a, 'b> Cabac<'a, 'b> {
         if self.phase != Phase::Active {
             return None;
         }
-        Some((self.value >> rest) as u32 / u32::from(self.range).max(1))
+        let reciprocal = RECIPROCALS.get(usize::from(self.range & 255))?;
+        Some(((self.value >> rest) * u64::from(*reciprocal) >> 39) as u32)
     }
 
     /// Consumes the first `count` bins of a `window` from [`Self::bypass_window`], or nothing
@@ -408,6 +409,18 @@ impl<'a, 'b> Cabac<'a, 'b> {
 }
 
 pub(crate) const BYPASS_WINDOW: u32 = 16;
+
+/// `2^39` divided by each range from 256 to 511, rounded up. A dividend below `2^25` times the
+/// rounding error stays below `2^-14`, less than the distance to the next quotient.
+static RECIPROCALS: [u32; 256] = {
+    let mut table = [0; 256];
+    let mut index = 0;
+    while index < 256 {
+        table[index] = (1u64 << 39).div_ceil(256 + index as u64) as u32;
+        index += 1;
+    }
+    table
+};
 
 const RANGE_TAB_LPS: [[u8; 4]; 64] = [
     [128, 176, 208, 240],
