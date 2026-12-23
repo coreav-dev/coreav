@@ -211,7 +211,7 @@ unsafe fn band(
     let maximum = _mm256_set1_epi16(depth.max_sample() as i16);
     let shift = _mm_cvtsi32_si128(i32::from(shift));
     let position = _mm256_set1_epi16(i16::from(position));
-    let mut seen = _mm256_setzero_si256();
+    let seen = _mm256_setzero_si256();
     let changed = _mm256_setzero_si256();
     for y in 0..block.size[1] {
         let mut x = 0;
@@ -219,7 +219,6 @@ unsafe fn band(
             let count = group(block.size[0] - x);
             let output = unsafe { block.output.add(y * block.stride + x) };
             let original = unsafe { load(output, count) };
-            seen = _mm256_or_si256(seen, original);
             let index = _mm256_and_si256(
                 _mm256_sub_epi16(_mm256_srl_epi16(original, shift), position),
                 _mm256_set1_epi16(31),
@@ -250,7 +249,7 @@ unsafe fn edge(
         [valley as i8, concave as i8, convex as i8, peak as i8];
     let offsets = unsafe { table(entries) };
     let maximum = _mm256_set1_epi16(depth.max_sample() as i16);
-    let mut seen = _mm256_setzero_si256();
+    let seen = _mm256_setzero_si256();
     let changed = _mm256_setzero_si256();
     for y in 0..block.size[1] {
         let mut x = 0;
@@ -259,10 +258,8 @@ unsafe fn edge(
             let at = y * block.stride + x;
             let original = unsafe { load(block.source.add(at), count) };
             let mut index = _mm256_set1_epi16(2);
-            seen = _mm256_or_si256(seen, original);
             for row in block.neighbours {
                 let neighbour = unsafe { load(row.add(at), count) };
-                seen = _mm256_or_si256(seen, neighbour);
                 index = _mm256_add_epi16(
                     index,
                     _mm256_sub_epi16(

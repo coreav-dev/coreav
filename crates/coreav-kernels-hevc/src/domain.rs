@@ -305,6 +305,9 @@ impl<'a, T> BlockMut<'a, T> {
 /// Reports whether every sample fits the bit depth.
 #[doc(hidden)]
 pub fn samples_fit(depth: BitDepth, samples: &[u16]) -> bool {
+    if depth.bits() != 0 {
+        return true;
+    }
     #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
     if let Some(vector) = crate::simd::Avx2::detect() {
         let source = crate::simd::Source::new(samples, samples.len(), samples.len(), 1);

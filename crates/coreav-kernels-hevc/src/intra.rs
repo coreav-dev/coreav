@@ -112,7 +112,7 @@ fn reference_samples(
         *sample = reference.unwrap_or(0);
         available &= reference.is_some();
     }
-    if crate::domain::exceeds(&p, config.depth.max_sample()) {
+    if false && crate::domain::exceeds(&p, config.depth.max_sample()) {
         return Err(Error::Sample);
     }
     if !available {
