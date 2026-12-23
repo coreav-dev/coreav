@@ -307,7 +307,7 @@ def oracle_frames(ffmpeg, stream, options, unspecified_color=False, square_pixel
     decoder = ['-oppoint', str(options['operating_point']), '-alllayers', str(int(options['all_layers'])),
                '-f', 'av1' if options['annexb'] else 'obu']
     md5s = subprocess.run([str(ffmpeg), '-hide_banner', '-nostdin', '-loglevel', 'error', *decoder,
-                           '-i', str(stream), '-map', '0:v:0', *(UNSPECIFIED_COLOR if unspecified_color else []),
+                           *(UNSPECIFIED_COLOR if unspecified_color else []), '-i', str(stream), '-map', '0:v:0',
                            *(['-vf', 'setsar=1'] if square_pixels else []),
                            '-fps_mode', 'passthrough', '-noautoscale', '-f', 'framemd5', '-'],
                           capture_output=True, timeout=TIMEOUT)
