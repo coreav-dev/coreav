@@ -79,6 +79,7 @@ pub use intra::{IntraPrediction, predict_intra};
 #[cfg(feature = "native-hevc")]
 pub use inverse::{
     InverseTransform, Reconstruction, add_residual, add_residual_in_place, inverse_residual,
+    reconstruct_residual, reconstruct_residual_scalar,
 };
 #[cfg(all(feature = "native-hevc", feature = "test-support"))]
 #[doc(hidden)]

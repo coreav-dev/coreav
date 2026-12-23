@@ -85,6 +85,93 @@ pub fn inverse_residual(
     inverse(config, coefficients, scaling, output, true)
 }
 
+/// Scales and transforms coefficient levels and adds the residual to `samples`, clipping to
+/// the sample depth (H.265 8.6.2-8.6.4 and equation 8-325).
+///
+/// `scaling` follows [`inverse_residual`]; `None` stands for a disabled scaling list. The
+/// block's current samples are its prediction and must fit the depth. Invalid inputs are
+/// rejected before any sample is written, and padding is untouched.
+pub fn reconstruct_residual(
+    config: Reconstruction,
+    coefficients: Block<'_, i16>,
+    scaling: Option<&[u8]>,
+    samples: BlockMut<'_, u16>,
+) -> Result<(), Error> {
+    #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
+    if !matches!(
+        config.transform,
+        InverseTransform::Skip | InverseTransform::Bypass
+    ) && let Some(vector) = crate::simd::Avx2::detect()
+    {
+        if coefficients.size != samples.size {
+            return Err(Error::BlockSize);
+        }
+        let n = coefficients.size.side();
+        if config.transform == InverseTransform::IntraLumaDst4 && n != 4 {
+            return Err(Error::Transform);
+        }
+        let scaling = check_scaling(config, n, scaling)?;
+        let quantizer = Quantizer::new(config, coefficients.size);
+        let max = config.depth.max_sample();
+        return match n {
+            4 => vector.reconstruct_4(
+                config.transform == InverseTransform::IntraLumaDst4,
+                quantizer,
+                coefficients,
+                scaling,
+                samples,
+                max,
+            ),
+            8 => vector.reconstruct::<8>(quantizer, coefficients, scaling, samples, max),
+            16 => vector.reconstruct::<16>(quantizer, coefficients, scaling, samples, max),
+            _ => vector.reconstruct::<32>(quantizer, coefficients, scaling, samples, max),
+        };
+    }
+    reconstruct_residual_scalar(config, coefficients, scaling, samples)
+}
+
+#[doc(hidden)]
+pub fn reconstruct_residual_scalar(
+    config: Reconstruction,
+    coefficients: Block<'_, i16>,
+    scaling: Option<&[u8]>,
+    samples: BlockMut<'_, u16>,
+) -> Result<(), Error> {
+    let size = coefficients.size;
+    if size != samples.size {
+        return Err(Error::BlockSize);
+    }
+    let mut residual = [0; 32 * 32];
+    inverse(
+        config,
+        coefficients,
+        scaling.unwrap_or(&FLAT),
+        BlockMut::new(&mut residual, size.side(), size)?,
+        false,
+    )?;
+    add_in_place_scalar(
+        config.depth,
+        Block::new(&residual, size.side(), size)?,
+        samples,
+    )
+}
+
+static FLAT: [u8; 32 * 32] = [16; 32 * 32];
+
+fn check_scaling(config: Reconstruction, n: usize, scaling: Option<&[u8]>) -> Result<&[u8], Error> {
+    if config.qp > 51 + 6 * (config.depth.bits() - 8) {
+        return Err(Error::Qp);
+    }
+    let Some(scaling) = scaling else {
+        return Ok(&FLAT);
+    };
+    let scaling = scaling.get(..n * n).ok_or(Error::Buffer)?;
+    if scaling.contains(&0) {
+        return Err(Error::Scaling);
+    }
+    Ok(scaling)
+}
+
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn inverse_residual_scalar(
