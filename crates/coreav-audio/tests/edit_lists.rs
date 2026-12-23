@@ -391,7 +391,7 @@ fn an_uncountable_leading_silence_is_refused() {
         &Limits::default(),
         &mut Keep::default(),
     );
-    assert!(matches!(result, Err(Error::Invalid(_))), "{result:?}");
+    assert!(matches!(result, Err(Error::Unsupported(_))), "{result:?}");
 }
 
 /// Every write is whole sample frames, as `Sink` promises, silence

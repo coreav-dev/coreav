@@ -394,8 +394,9 @@ impl EncodedAudio {
 /// samples before it are encoded, and a stream whose presentation does not
 /// start at zero is refused. With `start`, the audio starts there in the
 /// output, wherever it starts in the source, and an MP4 source's leading
-/// empty edits are not encoded as silence. Where nothing follows them, one
-/// empty edit is refused and several are encoded as silence.
+/// empty edits are not encoded as silence. Where they are all there is, they
+/// are refused, or encoded as silence if they are several and the media edits
+/// after them present none of the first packets, or one of them in part.
 #[allow(clippy::too_many_arguments)]
 pub fn encode<S: Source>(
     mut source: S,
@@ -437,7 +438,7 @@ pub fn encode<S: Source>(
             let start = start.filter(|_| summary.samples > 0);
             if summary.samples == 0 {
                 if options.skip_leading_silence
-                    && one_media_edit(&mut source, summary.stream_index, limits)
+                    && starts_late(&mut source, summary.stream_index, limits)
                 {
                     return Err(Error::Unsupported(
                         "audio that presents nothing after its delay".into(),
@@ -904,9 +905,12 @@ fn probe_encoder(
     Ok(())
 }
 
-/// Whether the stream `index` of an MP4 source has one media edit, after one
-/// empty edit or none.
-fn one_media_edit<S: Source>(source: &mut S, index: usize, limits: &coreav_audio::Limits) -> bool {
+/// How many packets [`starts_late`] reads.
+const START_PACKETS: usize = 64;
+
+/// Whether the media edits of the stream `index` of an MP4 source present its
+/// first packets, all after time 0, or, after one empty edit or none, only one media edit.
+fn starts_late<S: Source>(source: &mut S, index: usize, limits: &coreav_audio::Limits) -> bool {
     use coreav_isobmff as mp4;
     let audio = mp4::Allowlist::new(&[
         mp4::Codec::Aac,
@@ -915,10 +919,27 @@ fn one_media_edit<S: Source>(source: &mut S, index: usize, limits: &coreav_audio
         mp4::Codec::Flac,
         mp4::Codec::Pcm,
     ]);
-    mp4::probe(source, &limits.isobmff, &audio).is_ok_and(|movie| {
-        movie.tracks.iter().any(|track| {
-            track.stream_index == index && matches!(track.edit_list, mp4::EditList::Simple { .. })
-        })
+    mp4::probe(&mut *source, &limits.isobmff, &audio).is_ok_and(|movie| {
+        let mut budget = mp4::Budget::new(&limits.isobmff);
+        movie
+            .tracks
+            .iter()
+            .find(|track| track.stream_index == index)
+            .is_some_and(|track| {
+                matches!(track.edit_list, mp4::EditList::Simple { .. })
+                    || movie
+                        .packets(track.index, source, &limits.isobmff, &mut budget)
+                        .is_ok_and(|packets| {
+                            packets
+                                .take(START_PACKETS)
+                                .map_while(Result::ok)
+                                .filter(|packet| packet.presented)
+                                .filter_map(|packet| packet.pts)
+                                .map(mp4::Rational::round)
+                                .min()
+                                .is_some_and(|start| start > 0)
+                        })
+            })
     })
 }
 

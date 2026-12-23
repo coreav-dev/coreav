@@ -440,7 +440,7 @@ fn decode_mp4<'scope, 'env, S: Source>(
                 }
                 // The edits after it saturate too, and would present nothing.
                 if skipped == u64::MAX {
-                    return Err(Error::Invalid(
+                    return Err(Error::Unsupported(
                         "leading empty edits longer than 2^64 samples",
                     ));
                 }

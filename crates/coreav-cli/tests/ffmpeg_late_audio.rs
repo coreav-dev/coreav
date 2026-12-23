@@ -541,20 +541,32 @@ fn a_late_edit_list_with_several_edits_starts_after_its_empty_edits() {
     // One empty edit before such an edit is refused, however long.
     let hours = [(36_000_000, None), (1000, Some(5.0))];
     edited(dir, "clock.mp4", 0, &hours, "hours.mp4");
-    for output in ["hours.m4a", "hours.mp3"] {
-        let codec: &[_] = if output == "hours.m4a" {
+    // At 1 Hz the edit starts one second into the media, and the decoder
+    // finds nothing to present there.
+    let seconds = [(1000, None), (1000, None), (3000, Some(1.0 / RATE as f64))];
+    edited(dir, "clock.mp4", 0, &seconds, "hertz.mp4");
+    let mut bytes = std::fs::read(dir.join("hertz.mp4")).unwrap();
+    let kind = bytes.windows(4).position(|kind| kind == b"mdhd").unwrap();
+    bytes[kind + 16..kind + 20].copy_from_slice(&1u32.to_be_bytes());
+    std::fs::write(dir.join("hertz.mp4"), bytes).unwrap();
+    for (source, output) in [
+        ("hours.mp4", "delay.m4a"),
+        ("hours.mp4", "delay.mp3"),
+        ("hertz.mp4", "delay.m4a"),
+    ] {
+        let codec: &[_] = if output == "delay.m4a" {
             &["-c:a", "aac"]
         } else {
             &[]
         };
         let args = [
-            &["-i", "hours.mp4", "-vn"],
+            &["-i", source, "-vn"],
             codec,
             &["-map_metadata", "-1", output],
         ];
         let result = native(dir, &args.concat());
-        assert_eq!(result.status.code(), Some(4), "{output}: {result:?}");
-        assert!(!dir.join(output).exists(), "{output}");
+        assert_eq!(result.status.code(), Some(4), "{source}: {result:?}");
+        assert!(!dir.join(output).exists(), "{source}");
     }
     let kept = [&whole[..2 * RATE], &whole[3 * RATE..5 * RATE]].concat();
     for (options, output) in [
