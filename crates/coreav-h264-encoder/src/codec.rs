@@ -1369,6 +1369,39 @@ impl std::ops::DerefMut for Slot {
     }
 }
 
+pub(crate) use cabac::Mb as CodedMb;
+
+/// Emptied picture-sized tables, kept so that a later picture reuses their
+/// memory instead of returning it to the system and faulting it in again.
+pub(crate) struct Tables<T>(Mutex<Vec<Vec<T>>>);
+
+impl<T> Default for Tables<T> {
+    fn default() -> Self {
+        Self(Mutex::default())
+    }
+}
+
+impl<T> Tables<T> {
+    /// An empty table with room for `len` entries.
+    pub(crate) fn take(&self, len: usize) -> Result<Vec<T>> {
+        let spare = self.0.lock().map_err(|_| Error::Internal)?.pop();
+        let mut table = spare.unwrap_or_default();
+        table
+            .try_reserve_exact(len)
+            .map_err(|_| Error::Allocation)?;
+        Ok(table)
+    }
+
+    pub(crate) fn recycle(&self, mut table: Vec<T>) {
+        table.clear();
+        if let Ok(mut spares) = self.0.lock()
+            && spares.try_reserve(1).is_ok()
+        {
+            spares.push(table);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Spares(Mutex<Vec<Slot>>);
 
@@ -2266,16 +2299,10 @@ fn code(e: &Encoder, jobs: Vec<Job<'_>>, encoded: &mut Vec<EncodedPicture>) -> R
                     FramePlane::new(chroma.0, chroma.1)?,
                 ],
             };
-            let mut motion = Vec::new();
-            motion
-                .try_reserve_exact(macroblocks)
-                .map_err(|_| Error::Allocation)?;
+            let motion = e.spare_motion.take(macroblocks)?;
             let mut writer = Bits::new(e.limits.access_unit_bytes);
             syntax::slice(&mut writer, e, job.slice, true)?;
-            let mut coded = Vec::new();
-            coded
-                .try_reserve_exact(mb_width * mb_height)
-                .map_err(|_| Error::Allocation)?;
+            let coded = e.spare_coded.take(mb_width * mb_height)?;
             let output = PictureSyntax {
                 engine: cabac::Engine::new(
                     job.slice.qp,
@@ -2446,8 +2473,10 @@ fn code(e: &Encoder, jobs: Vec<Job<'_>>, encoded: &mut Vec<EncodedPicture>) -> R
     {
         let slice = slice_of(picture)?;
         let visible = e.settings.width * e.settings.height * 3 / 2;
-        let mut reconstruction = zeros(visible)?;
-        let mut offset = 0;
+        let mut reconstruction = Vec::new();
+        reconstruction
+            .try_reserve_exact(visible)
+            .map_err(|_| Error::Allocation)?;
         for (c, plane) in planes.iter().enumerate() {
             let scale = if c == 0 { 1 } else { 2 };
             let width = e.settings.width / scale;
@@ -2456,16 +2485,12 @@ fn code(e: &Encoder, jobs: Vec<Job<'_>>, encoded: &mut Vec<EncodedPicture>) -> R
                 return Err(Error::Internal);
             }
             for y in 0..height {
-                reconstruction
-                    .get_mut(offset..offset + width)
-                    .ok_or(Error::Internal)?
-                    .copy_from_slice(
-                        plane
-                            .data
-                            .get(y * plane.width..y * plane.width + width)
-                            .ok_or(Error::Internal)?,
-                    );
-                offset += width;
+                reconstruction.extend_from_slice(
+                    plane
+                        .data
+                        .get(y * plane.width..y * plane.width + width)
+                        .ok_or(Error::Internal)?,
+                );
             }
         }
         #[cfg(test)]
@@ -2479,6 +2504,7 @@ fn code(e: &Encoder, jobs: Vec<Job<'_>>, encoded: &mut Vec<EncodedPicture>) -> R
             writer.cabac_nal(slice.nal_header(), &data, bins, mb_width * mb_height)?
         };
         e.spare_decisions.recycle(candidates)?;
+        e.spare_coded.recycle(output.coded);
         encoded.push(EncodedPicture {
             nal,
             reconstruction,

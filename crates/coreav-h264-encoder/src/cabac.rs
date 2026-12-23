@@ -832,7 +832,7 @@ impl Bins for Engine {
 /// What the context selection of a later macroblock reads from a coded one
 /// (clause 9.3.3.1.1).
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-pub(super) struct Mb {
+pub(crate) struct Mb {
     skip: bool,
     /// B_Skip or B_Direct_16x16.
     direct: bool,
