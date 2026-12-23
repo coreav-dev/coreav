@@ -838,7 +838,7 @@ fn run_remux(
     let options = RemuxOptions {
         copied_audio_bit_rate: None,
         interleave_packets: false,
-        video_origin: None,
+        origin: None,
         rebuild_durations: false,
         streams: streams.clone(),
         on_unsupported,

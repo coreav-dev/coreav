@@ -90,7 +90,17 @@ pub fn remux_mp4<S: Source, W: Write>(
             })
             .collect()
     });
-    remux(vec![source], streams, limits, allowlist, options, none, out)
+    let origins: Vec<Rational> = options.origin.into_iter().collect();
+    remux(
+        vec![source],
+        streams,
+        limits,
+        allowlist,
+        options,
+        &origins,
+        none,
+        out,
+    )
 }
 
 /// Copies mapped streams from up to sixteen MP4/MOV sources, in map order.
@@ -128,6 +138,7 @@ pub fn remux_mp4_inputs_with_options<S: Source, W: Write>(
     options: &RemuxInputsOptions,
     out: W,
 ) -> Result<RemuxSummary, ExtractError> {
+    let origins = options.origins.clone();
     let options = RemuxOptions {
         interleave_packets: options.interleave_packets,
         rebuild_durations: options.rebuild_durations,
@@ -145,6 +156,7 @@ pub fn remux_mp4_inputs_with_options<S: Source, W: Write>(
         limits,
         allowlist,
         &options,
+        &origins,
         none,
         out,
     )
@@ -215,12 +227,14 @@ pub fn remux_mp4_replacing<S: Source, R: Source, W: Write>(
             })
             .collect()
     });
+    let origins: Vec<Rational> = options.origin.into_iter().collect();
     remux(
         vec![source],
         streams,
         limits,
         allowlist,
         options,
+        &origins,
         replacements,
         out,
     )
@@ -233,13 +247,16 @@ enum Replaced {
     Audio,
 }
 
-/// The full-file remux, with or without replaced streams.
+/// The full-file remux, with or without replaced streams. `origins` are
+/// the sources' origins ([`RemuxOptions::origin`]), in input order.
+#[allow(clippy::too_many_arguments)]
 fn remux<S: Source, R: Source, W: Write>(
     inputs: Vec<S>,
     selected: Option<Vec<InputStream>>,
     limits: &Limits,
     allowlist: &Allowlist,
     options: &RemuxOptions,
+    origins: &[Rational],
     replacements: Replacements<'_, R>,
     mut out: W,
 ) -> Result<RemuxSummary, ExtractError> {
@@ -251,14 +268,19 @@ fn remux<S: Source, R: Source, W: Write>(
     {
         return Err(unsupported("packet ordering with replacements").into());
     }
-    let rebuild_durations = options.rebuild_durations || options.video_origin.is_some();
+    let shifted = origins.iter().any(|o| o.num != 0);
+    let rebuild_durations = options.rebuild_durations || shifted || options.origin.is_some();
     if options.rebuild_durations && (replacements.video.is_some() || replacements.audio.is_some()) {
         return Err(unsupported("rebuilt durations with replacements").into());
     }
-    if options.video_origin.is_some()
-        && (multiple || replacements.video.is_some() || replacements.audio.is_some())
+    if (shifted || options.origin.is_some())
+        && (replacements.video.is_some() || replacements.audio.is_some())
     {
-        return Err(unsupported("a video origin with replacements or multiple inputs").into());
+        return Err(unsupported("an origin with replacements").into());
+    }
+    if options.origin.is_some_and(|o| o.num <= 0) || origins.iter().any(|o| o.num < 0 || o.den == 0)
+    {
+        return Err(unsupported("an origin that is not a positive time").into());
     }
     if multiple
         && (replacements.video.is_some()
@@ -478,18 +500,12 @@ fn remux<S: Source, R: Source, W: Write>(
     {
         return Err(unsupported("rebuilt durations need supported source edit timing").into());
     }
-    if let Some(origin) = options.video_origin {
-        if origin.num <= 0
-            || origin.den == 0
-            || movie.has_fragments()
-            || plans.len() != 1
-            || plans
-                .iter()
-                .any(|p| p.track.kind != TrackKind::Video || !p.edits.is_empty())
-        {
-            return Err(unsupported("a video origin needs one unedited unfragmented video").into());
+    if shifted {
+        if movie.has_fragments() {
+            return Err(unsupported("an origin of a fragmented source").into());
         }
-        retained.charge(core::mem::size_of::<Edit>() as u64, 0)?;
+        let edits = plans.len().saturating_mul(2 * core::mem::size_of::<Edit>());
+        retained.charge(edits as u64, 0)?;
     }
 
     // Pass 1: the output tables, one stream at a time.
@@ -621,11 +637,22 @@ fn remux<S: Source, R: Source, W: Write>(
     // becomes a common multiple of it and that stream's media timescale,
     // when one fits 32 bits. Most files keep theirs (and 32-bit headers).
     let mut movie_timescale = movie.timescale;
-    if options.video_origin.is_some() {
-        for k in &kept {
-            movie_timescale = lcm(movie_timescale, k.track.timescale).ok_or(unsupported(
-                "a video origin needs an exact 32-bit movie timescale",
+    let origin_of = |k: &Kept<'_>| origins.get(k.input).copied().filter(|o| o.num != 0);
+    for k in &kept {
+        let Some(origin) = origin_of(k) else {
+            continue;
+        };
+        let common = lcm(movie_timescale, k.track.timescale);
+        if k.edits.is_empty() {
+            movie_timescale = common.ok_or(unsupported(
+                "an origin needs an exact 32-bit movie timescale",
             ))?;
+        } else if u128::from(delay(&movie, k, origin)?)
+            .saturating_mul(u128::from(movie_timescale))
+            .checked_rem(u128::from(k.track.timescale))
+            .is_some_and(|r| r != 0)
+        {
+            movie_timescale = common.unwrap_or(movie_timescale);
         }
     }
     if movie.has_fragments() {
@@ -721,34 +748,10 @@ fn remux<S: Source, R: Source, W: Write>(
         }
     }
     for (index, k) in kept.iter().enumerate() {
-        if let Some(origin) = options.video_origin {
-            let media_time = origin
-                .num
-                .checked_mul(i128::from(k.track.timescale))
-                .and_then(|num| Rational::new(num, origin.den))
-                .map(Rational::round)
-                .and_then(|ticks| i64::try_from(ticks).ok())
-                .filter(|ticks| *ticks > 0)
-                .ok_or(unsupported(
-                    "a video origin cannot be represented in media ticks",
-                ))?;
-            if k.first_dts != 0 || k.composition_start != Some(media_time) {
-                return Err(
-                    unsupported("a video origin differs from the first composition time").into(),
-                );
-            }
-            let length = k
-                .composition_end
-                .checked_sub(u64::try_from(media_time).map_err(|_| overflow())?)
-                .filter(|length| *length > 0)
-                .ok_or(unsupported("a video origin leaves no presentation"))?;
+        if let Some(origin) = origin_of(k) {
             muxer.set_edits(
                 index,
-                vec![Edit {
-                    duration: rescale(length, k.track.timescale, movie_timescale)?,
-                    media_time,
-                    rate: Edit::UNIT_RATE,
-                }],
+                shifted_edits(&movie, k, origin, factor, movie_timescale)?,
             )?;
             continue;
         }
@@ -2597,6 +2600,92 @@ pub(crate) fn lcm(a: u32, b: u32) -> Option<u32> {
         .checked_mul(u64::from(b))
         .and_then(|l| u32::try_from(l).ok())
         .filter(|l| *l > 0)
+}
+
+/// How long after `origin` the stream `k` of an unfragmented source starts,
+/// in its media ticks: at the end of its leading empty edits, or without an
+/// edit list at its first composition time.
+fn delay(movie: &Movie, k: &Kept<'_>, origin: Rational) -> Result<u64, Error> {
+    let origin = origin
+        .num
+        .checked_mul(i128::from(k.track.timescale))
+        .and_then(|num| Rational::new(num, origin.den))
+        .map(Rational::round)
+        .ok_or(unsupported(
+            "an origin cannot be represented in media ticks",
+        ))?;
+    let start = if k.edits.is_empty() {
+        k.composition_start
+            .filter(|_| k.first_dts == 0)
+            .map(i128::from)
+    } else {
+        k.track
+            .presentation_offset(movie.timescale)
+            .map(Rational::round)
+    };
+    start
+        .ok_or(unsupported(
+            "an origin of a stream whose start is not known",
+        ))?
+        .checked_sub(origin)
+        .and_then(|delay| u64::try_from(delay).ok())
+        .ok_or(unsupported("a stream that starts before the origin"))
+}
+
+/// The edit list of a copied stream whose source's presentation moves
+/// `origin` earlier (ISO/IEC 14496-12 8.6.6): an empty edit up to the
+/// stream's own start, when that is later, then the source's media edits,
+/// or without an edit list one from the first composition time to the end of
+/// the frame presented last. `factor` turns the source's movie ticks into
+/// `movie_timescale`'s.
+fn shifted_edits(
+    movie: &Movie,
+    k: &Kept<'_>,
+    origin: Rational,
+    factor: u32,
+    movie_timescale: u32,
+) -> Result<Vec<Edit>, Error> {
+    let timescale = k.track.timescale;
+    let mut out = Vec::with_capacity(k.edits.len().saturating_add(2));
+    let empty = delay(movie, k, origin)?;
+    if empty > 0 {
+        out.push(Edit {
+            duration: rescale(empty, timescale, movie_timescale)?,
+            media_time: -1,
+            rate: Edit::UNIT_RATE,
+        });
+    }
+    if k.edits.is_empty() {
+        let media_time = k.composition_start.ok_or_else(overflow)?;
+        let length = u64::try_from(media_time)
+            .ok()
+            .and_then(|start| k.composition_end.checked_sub(start))
+            .filter(|length| *length > 0)
+            .ok_or(unsupported("an origin leaves no presentation"))?;
+        out.push(Edit {
+            duration: rescale(length, timescale, movie_timescale)?,
+            media_time,
+            rate: Edit::UNIT_RATE,
+        });
+        return Ok(out);
+    }
+    for e in k.edits.iter().skip_while(|e| e.media_time == -1) {
+        out.push(Edit {
+            duration: e
+                .duration
+                .checked_mul(u64::from(factor))
+                .ok_or_else(overflow)?,
+            media_time: match e.media_time {
+                -1 => -1,
+                time => time
+                    .checked_sub(k.first_dts)
+                    .filter(|t| *t >= 0)
+                    .ok_or(unsupported("an edit starts before the first sample"))?,
+            },
+            rate: e.rate,
+        });
+    }
+    Ok(out)
 }
 
 /// The output edit list, in `movie_timescale` ticks: the source's (already

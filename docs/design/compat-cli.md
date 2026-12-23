@@ -1198,8 +1198,9 @@ only streams selected from the named input. Movie metadata comes from
 input zero and stream metadata follows its stream.
 
 This path requires explicit maps and copied audio/video streams. Every
-input must start at presentation time zero, have the same movie timescale
-and be unfragmented. Automatic selection across files, input options,
+input must have the same movie timescale and be unfragmented. An input that
+starts later than presentation time zero is moved to start there, as
+`ffmpeg` does (`copy-video-origin.md`). Automatic selection across files, input options,
 trimming, encoding, chapters, selected cover pictures, other input/output
 containers, explicit metadata mapping and a stream type whose multiple
 mapped streams have no default disposition are refused by name. The output

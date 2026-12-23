@@ -291,22 +291,25 @@ pub struct RemuxOptions {
     /// Derive track and media durations from copied samples and validated
     /// edits instead of preserving declared header overrides. Single-source
     /// copy only, without replacements. The default keeps the native remux
-    /// preservation policy. A video origin also implies this policy.
+    /// preservation policy. An origin also recomputes the durations.
     /// Multiple or unmodeled edits and videos with a later sample composed
     /// before the first are refused before writing. A simple edit must cover
     /// the copied presentation, except for a partial final AAC sample. An
     /// overlong AAC edit is shortened only to an end exactly representable
     /// in the source movie clock; other out-of-range endpoints refuse.
     pub rebuild_durations: bool,
-    /// Subtract this positive presentation origin from one unedited,
-    /// unfragmented video track. Its first composition time must equal
-    /// the origin rounded to media ticks, be the earliest composition
-    /// time, and decoding must start at 0. Media duration is recomputed
-    /// from the complete copied sample durations.
-    /// Every sample is retained; an exact edit duration must fit a 32-bit
-    /// common movie timescale. Replacements are not accepted. `None`
+    /// Subtract this positive time from the presentation of every kept
+    /// stream of one unfragmented source: a file's start, for a copy that
+    /// starts at 0. Each stream must start at or after it, both in the
+    /// stream's media ticks: with an edit list at the end of its leading
+    /// empty edits, which become shorter; without one at its first composition
+    /// time, which must be the earliest, with decoding from 0. An unedited
+    /// stream gets an exact edit, whose clock must fit a 32-bit common movie
+    /// timescale. Every sample is retained, and durations are recomputed as
+    /// with `rebuild_durations`; several media edits are kept as they are
+    /// unless `rebuild_durations` refuses them. Replacements are not accepted. `None`
     /// preserves the source timeline, as the native remux command does.
-    pub video_origin: Option<Rational>,
+    pub origin: Option<Rational>,
     /// Stream indexes to keep (`Track::stream_index`), in the output's
     /// order, a stream named twice written as two tracks; `None` for every
     /// stream that can be copied, in source order. A named stream that
@@ -339,7 +342,7 @@ pub struct InputStream {
 
 /// Optional compatibility policies for [`remux_mp4_inputs_with_options`].
 /// Defaults retain the native layout and declared header durations.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RemuxInputsOptions {
     /// Order audiovisual chunks by final edited decode time, one sample each.
     /// Additional chunks consume the existing table allowance.
@@ -347,6 +350,9 @@ pub struct RemuxInputsOptions {
     /// Reconstruct header durations from complete validated sample/edit windows.
     /// Unsupported timing refuses before output rather than being approximated.
     pub rebuild_durations: bool,
+    /// The origin of each source, as [`RemuxOptions::origin`] describes it;
+    /// 0, or none for the last sources, preserves that source's timeline.
+    pub origins: Vec<Rational>,
 }
 
 /// The most source files accepted by [`remux_mp4_inputs`].
