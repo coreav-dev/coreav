@@ -105,17 +105,22 @@ pub fn deblock_luma_with_strength(
     strength: BoundaryStrength,
     protected: [bool; 2],
 ) -> Result<[[u16; 8]; 4], Error> {
-    #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
-    let avx2 = (depth.bits() == 8)
-        .then(crate::simd::Avx2::detect)
-        .flatten();
-    #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
-    if let Some(avx2) = avx2 {
-        return avx2.deblock_luma(edge, qp, offsets, strength, protected);
+    if crate::domain::exceeds(edge.as_flattened(), depth.max_sample()) {
+        return Err(Error::Sample);
     }
-    deblock_luma_scalar(depth, edge, qp, offsets, strength, protected)
+    let segment = EdgeSegment::luma(depth, qp, offsets, strength, protected)?;
+    let mut lines = edge;
+    deblock_luma_run(
+        depth,
+        lines.as_flattened_mut(),
+        8,
+        EdgeAxis::Vertical,
+        &[segment],
+    )?;
+    Ok(lines)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn deblock_luma_scalar(
     depth: BitDepth,
@@ -132,6 +137,15 @@ pub fn deblock_luma_scalar(
     if strength == BoundaryStrength::Zero {
         return Ok(edge);
     }
+    luma_lines(depth, edge, [beta, tc], protected)
+}
+
+fn luma_lines(
+    depth: BitDepth,
+    edge: [[u16; 8]; 4],
+    [beta, tc]: [i32; 2],
+    protected: [bool; 2],
+) -> Result<[[u16; 8]; 4], Error> {
     let first = *edge.first().ok_or(Error::Buffer)?;
     let last = *edge.last().ok_or(Error::Buffer)?;
     let [dp0, dq0] = curvature(first);
@@ -205,17 +219,22 @@ pub fn deblock_chroma(
     tc_offset: i32,
     protected: [bool; 2],
 ) -> Result<[[u16; 4]; 4], Error> {
-    #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
-    let avx2 = (depth.bits() == 8)
-        .then(crate::simd::Avx2::detect)
-        .flatten();
-    #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
-    if let Some(avx2) = avx2 {
-        return avx2.deblock_chroma(edge, qp, tc_offset, protected);
+    let segment = EdgeSegment::chroma(depth, qp, tc_offset, protected)?;
+    if crate::domain::exceeds(edge.as_flattened(), depth.max_sample()) {
+        return Err(Error::Sample);
     }
-    deblock_chroma_scalar(depth, edge, qp, tc_offset, protected)
+    let mut lines = edge;
+    deblock_chroma_run(
+        depth,
+        lines.as_flattened_mut(),
+        4,
+        EdgeAxis::Vertical,
+        &[segment],
+    )?;
+    Ok(lines)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn deblock_chroma_scalar(
     depth: BitDepth,
@@ -232,8 +251,16 @@ pub fn deblock_chroma_scalar(
     }
     let qp = crate::chroma_qp_index(qp)?;
     let tc = tc(qp + 2 + 2 * tc_offset) << (depth.bits() - 8);
-    let [protect_p, protect_q] = protected;
-    Ok(edge.map(|line| {
+    Ok(chroma_lines(depth, edge, tc, protected))
+}
+
+fn chroma_lines(
+    depth: BitDepth,
+    edge: [[u16; 4]; 4],
+    tc: i32,
+    [protect_p, protect_q]: [bool; 2],
+) -> [[u16; 4]; 4] {
+    edge.map(|line| {
         let [p1, p0, q0, q1] = line.map(i32::from);
         let delta = ((4 * (q0 - p0) + p1 - q1 + 4) >> 3).clamp(-tc, tc);
         [
@@ -250,7 +277,246 @@ pub fn deblock_chroma_scalar(
             },
             q1 as u16,
         ]
-    }))
+    })
+}
+
+/// Orientation of the block boundary that a run of segments follows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EdgeAxis {
+    /// Boundaries between horizontal neighbours, eight samples apart, over four lines.
+    Vertical,
+    /// One boundary between vertical neighbours, cut into four-sample segments.
+    Horizontal,
+}
+
+/// Effective filter parameters for four adjacent lines across one boundary.
+#[derive(Clone, Copy, Debug)]
+pub struct EdgeSegment {
+    pub(crate) beta: i16,
+    pub(crate) tc: i16,
+    pub(crate) strength: BoundaryStrength,
+    pub(crate) protected: [bool; 2],
+}
+
+impl EdgeSegment {
+    /// Leaves its samples unread and unchanged.
+    pub const SKIP: Self = Self {
+        beta: 0,
+        tc: 0,
+        strength: BoundaryStrength::Zero,
+        protected: [false; 2],
+    };
+
+    /// Derives luma parameters from the rounded mean QP of both sides.
+    #[inline]
+    pub fn luma(
+        depth: BitDepth,
+        qp: i32,
+        offsets: [i32; 2],
+        strength: BoundaryStrength,
+        protected: [bool; 2],
+    ) -> Result<Self, Error> {
+        let (beta, tc) = thresholds(depth, qp, offsets, strength)?;
+        if strength == BoundaryStrength::Zero || beta == 0 || tc == 0 || protected == [true; 2] {
+            return Ok(Self::SKIP);
+        }
+        Ok(Self {
+            beta: beta as i16,
+            tc: tc as i16,
+            strength,
+            protected,
+        })
+    }
+
+    /// Derives chroma parameters for a boundary of strength two.
+    /// `qp` includes only the averaged luma QP and picture-level chroma offset.
+    #[inline]
+    pub fn chroma(
+        depth: BitDepth,
+        qp: i32,
+        tc_offset: i32,
+        protected: [bool; 2],
+    ) -> Result<Self, Error> {
+        if !(-24..=63).contains(&qp) || !(-6..=6).contains(&tc_offset) {
+            return Err(Error::Qp);
+        }
+        let tc = tc(crate::chroma_qp_index(qp)? + 2 + 2 * tc_offset) << (depth.bits() - 8);
+        if tc == 0 || protected == [true; 2] {
+            return Ok(Self::SKIP);
+        }
+        Ok(Self {
+            beta: 0,
+            tc: tc as i16,
+            strength: BoundaryStrength::Two,
+            protected,
+        })
+    }
+
+    pub(crate) const fn active(self) -> bool {
+        self.tc != 0
+    }
+}
+
+pub(crate) fn check_run(
+    length: usize,
+    stride: usize,
+    axis: EdgeAxis,
+    taps: usize,
+    segments: usize,
+) -> Result<(), Error> {
+    if segments == 0 {
+        return Ok(());
+    }
+    let (lines, width) = match axis {
+        EdgeAxis::Vertical => (
+            4,
+            segments
+                .checked_mul(8)
+                .and_then(|n| n.checked_sub(8 - taps)),
+        ),
+        EdgeAxis::Horizontal => (taps, segments.checked_mul(4)),
+    };
+    let width = width.filter(|&n| n <= stride).ok_or(Error::Buffer)?;
+    stride
+        .checked_mul(lines - 1)
+        .and_then(|n| n.checked_add(width))
+        .filter(|&n| n <= length)
+        .map(|_| ())
+        .ok_or(Error::Buffer)
+}
+
+fn filter_run<const TAPS: usize>(
+    depth: BitDepth,
+    samples: &mut [u16],
+    stride: usize,
+    axis: EdgeAxis,
+    segments: &[EdgeSegment],
+    filter: impl Fn([[u16; TAPS]; 4], EdgeSegment) -> Result<[[u16; TAPS]; 4], Error>,
+) -> Result<[u64; 3], Error> {
+    check_run(samples.len(), stride, axis, TAPS, segments.len())?;
+    let mut changed = [0; 3];
+    for (index, &segment) in segments.iter().enumerate() {
+        if !segment.active() {
+            continue;
+        }
+        let (first, lines, length) = match axis {
+            EdgeAxis::Vertical => (index * 8, 4, TAPS),
+            EdgeAxis::Horizontal => (index * 4, TAPS, 4),
+        };
+        let place = |line, offset| match axis {
+            EdgeAxis::Vertical => [line, offset],
+            EdgeAxis::Horizontal => [offset, line],
+        };
+        let block = samples
+            .get_mut(first..first + (lines - 1) * stride + length)
+            .ok_or(Error::Buffer)?;
+        let mut edge = [[0; TAPS]; 4];
+        for (line, row) in block.chunks(stride).enumerate() {
+            for (offset, &value) in row.iter().take(length).enumerate() {
+                let [row, column] = place(line, offset);
+                if let Some(sample) = edge.get_mut(row).and_then(|row| row.get_mut(column)) {
+                    *sample = value;
+                }
+            }
+        }
+        if crate::domain::exceeds(edge.as_flattened(), depth.max_sample()) {
+            return Err(Error::Sample);
+        }
+        let result = filter(edge, segment)?;
+        if result == edge {
+            continue;
+        }
+        let total = changed
+            .get_mut(usize::from(segment.strength.value()))
+            .ok_or(Error::Buffer)?;
+        for (line, row) in block.chunks_mut(stride).enumerate() {
+            for (offset, target) in row.iter_mut().take(length).enumerate() {
+                let [row, column] = place(line, offset);
+                if let Some(&value) = result.get(row).and_then(|row| row.get(column)) {
+                    *total += u64::from(*target != value);
+                    *target = value;
+                }
+            }
+        }
+    }
+    Ok(changed)
+}
+
+/// Filters a run of luma segments in place and returns changed samples by strength.
+///
+/// `samples` starts four samples before the first boundary: segment `i` covers columns
+/// `8 * i..8 * i + 8` of four lines on a vertical axis, and columns `4 * i..4 * i + 4`
+/// of eight lines on a horizontal one. An out-of-range sample in an active segment
+/// refuses the run; segments already filtered stay written.
+pub fn deblock_luma_run(
+    depth: BitDepth,
+    samples: &mut [u16],
+    stride: usize,
+    axis: EdgeAxis,
+    segments: &[EdgeSegment],
+) -> Result<[u64; 3], Error> {
+    #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
+    if let Some(avx2) = crate::simd::Avx2::detect() {
+        return avx2.deblock_luma(depth, samples, stride, axis, segments);
+    }
+    deblock_luma_run_scalar(depth, samples, stride, axis, segments)
+}
+
+#[doc(hidden)]
+pub fn deblock_luma_run_scalar(
+    depth: BitDepth,
+    samples: &mut [u16],
+    stride: usize,
+    axis: EdgeAxis,
+    segments: &[EdgeSegment],
+) -> Result<[u64; 3], Error> {
+    filter_run::<8>(depth, samples, stride, axis, segments, |edge, segment| {
+        luma_lines(
+            depth,
+            edge,
+            [i32::from(segment.beta), i32::from(segment.tc)],
+            segment.protected,
+        )
+    })
+}
+
+/// Filters a run of chroma segments in place and returns the changed-sample count.
+///
+/// `samples` starts two samples before the first boundary: segment `i` covers columns
+/// `8 * i..8 * i + 4` of four lines on a vertical axis, and columns `4 * i..4 * i + 4`
+/// of four lines on a horizontal one. Refusals follow [`deblock_luma_run`].
+pub fn deblock_chroma_run(
+    depth: BitDepth,
+    samples: &mut [u16],
+    stride: usize,
+    axis: EdgeAxis,
+    segments: &[EdgeSegment],
+) -> Result<u64, Error> {
+    #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
+    if let Some(avx2) = crate::simd::Avx2::detect() {
+        return avx2.deblock_chroma(depth, samples, stride, axis, segments);
+    }
+    deblock_chroma_run_scalar(depth, samples, stride, axis, segments)
+}
+
+#[doc(hidden)]
+pub fn deblock_chroma_run_scalar(
+    depth: BitDepth,
+    samples: &mut [u16],
+    stride: usize,
+    axis: EdgeAxis,
+    segments: &[EdgeSegment],
+) -> Result<u64, Error> {
+    let [_, _, changed] =
+        filter_run::<4>(depth, samples, stride, axis, segments, |edge, segment| {
+            Ok(chroma_lines(
+                depth,
+                edge,
+                i32::from(segment.tc),
+                segment.protected,
+            ))
+        })?;
+    Ok(changed)
 }
 
 /// SAO classification inputs gathered from the unmodified deblocked component.
@@ -327,27 +593,79 @@ impl SaoBand {
         if crate::domain::exceeds(samples, self.depth.max_sample()) {
             return Err(Error::Sample);
         }
-        let (lanes, changed) = (0, 0);
+        let size = [samples.len(), 1];
+        self.apply_rows(samples, samples.len(), size)
+    }
+
+    /// Filters `[width, height]` samples in place and returns the changed-sample count.
+    /// An out-of-range sample refuses the block, whose samples are then unspecified.
+    pub fn apply_rows(
+        self,
+        samples: &mut [u16],
+        stride: usize,
+        size: [usize; 2],
+    ) -> Result<u64, Error> {
         #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
-        let (lanes, changed) = if self.depth.bits() == 8 {
-            crate::simd::Avx2::detect().map_or((lanes, changed), |avx2| {
-                avx2.sao_band(samples, self.offsets, self.position)
-            })
-        } else {
-            (lanes, changed)
-        };
-        let mut changed = changed;
-        for sample in samples.get_mut(lanes..).ok_or(Error::Buffer)? {
-            let original = *sample;
-            let index =
-                ((original >> (self.depth.bits() - 5)) + 32 - u16::from(self.position)) & 31;
-            if let Some(&offset) = self.offsets.get(usize::from(index)) {
-                *sample = self.depth.clip(i64::from(original) + i64::from(offset));
+        if let Some(avx2) = crate::simd::Avx2::detect() {
+            return avx2.sao_band(
+                self.depth,
+                samples,
+                stride,
+                size,
+                self.offsets,
+                self.position,
+            );
+        }
+        self.apply_rows_scalar(samples, stride, size)
+    }
+
+    #[doc(hidden)]
+    pub fn apply_rows_scalar(
+        self,
+        samples: &mut [u16],
+        stride: usize,
+        size: [usize; 2],
+    ) -> Result<u64, Error> {
+        check_block(samples.len(), stride, size)?;
+        if size.contains(&0) {
+            return Ok(0);
+        }
+        let mut changed = 0;
+        for y in 0..size[1] {
+            let row = samples
+                .get_mut(y * stride..y * stride + size[0])
+                .ok_or(Error::Buffer)?;
+            if crate::domain::exceeds(row, self.depth.max_sample()) {
+                return Err(Error::Sample);
             }
-            changed += u64::from(original != *sample);
+            for sample in row {
+                let original = *sample;
+                let index =
+                    ((original >> (self.depth.bits() - 5)) + 32 - u16::from(self.position)) & 31;
+                if let Some(&offset) = self.offsets.get(usize::from(index)) {
+                    *sample = self.depth.clip(i64::from(original) + i64::from(offset));
+                }
+                changed += u64::from(original != *sample);
+            }
         }
         Ok(changed)
     }
+}
+
+pub(crate) fn check_block(
+    length: usize,
+    stride: usize,
+    [width, height]: [usize; 2],
+) -> Result<(), Error> {
+    if width == 0 || height == 0 {
+        return Ok(());
+    }
+    (height - 1)
+        .checked_mul(stride)
+        .and_then(|n| n.checked_add(width))
+        .filter(|&n| width <= stride && n <= length)
+        .map(|_| ())
+        .ok_or(Error::Buffer)
 }
 
 /// Validated edge offsets shared by a complete SAO block.
@@ -381,24 +699,20 @@ impl SaoEdge {
         {
             return Err(Error::Sample);
         }
-        let (lanes, changed) = (0, 0);
         #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
-        let (lanes, changed) = if self.depth.bits() == 8 {
-            if let Some(avx2) = crate::simd::Avx2::detect() {
-                avx2.sao_edge(source, neighbours, output, self.offsets)?
-            } else {
-                (lanes, changed)
-            }
-        } else {
-            (lanes, changed)
-        };
-        let mut changed = changed;
-        let source = source.get(lanes..).ok_or(Error::Buffer)?;
-        let neighbours = [
-            neighbours[0].get(lanes..).ok_or(Error::Buffer)?,
-            neighbours[1].get(lanes..).ok_or(Error::Buffer)?,
-        ];
-        let output = output.get_mut(lanes..).ok_or(Error::Buffer)?;
+        if let Some(avx2) = crate::simd::Avx2::detect() {
+            return avx2.sao_edge_row(self.depth, source, neighbours, output, self.offsets);
+        }
+        self.row(source, neighbours, output)
+    }
+
+    fn row(
+        self,
+        source: &[u16],
+        neighbours: [&[u16]; 2],
+        output: &mut [u16],
+    ) -> Result<u64, Error> {
+        let mut changed = 0;
         for (((&sample, &a), &b), destination) in source
             .iter()
             .zip(neighbours[0])
@@ -419,6 +733,88 @@ impl SaoEdge {
         }
         Ok(changed)
     }
+
+    /// Filters `[width, height]` samples from `source`, starting at `start`, into `output`.
+    ///
+    /// Both buffers use `stride`, and the two neighbours of each sample lie `neighbour`
+    /// samples before and after it. Returns the changed-sample count. An out-of-range
+    /// sample refuses the block, whose output is then unspecified.
+    pub fn apply_rows(
+        self,
+        source: &[u16],
+        start: usize,
+        neighbour: usize,
+        output: &mut [u16],
+        stride: usize,
+        size: [usize; 2],
+    ) -> Result<u64, Error> {
+        #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
+        if let Some(avx2) = crate::simd::Avx2::detect() {
+            return avx2.sao_edge(
+                self.depth,
+                source,
+                [start, neighbour],
+                output,
+                stride,
+                size,
+                self.offsets,
+            );
+        }
+        self.apply_rows_scalar(source, start, neighbour, output, stride, size)
+    }
+
+    #[doc(hidden)]
+    pub fn apply_rows_scalar(
+        self,
+        source: &[u16],
+        start: usize,
+        neighbour: usize,
+        output: &mut [u16],
+        stride: usize,
+        size: [usize; 2],
+    ) -> Result<u64, Error> {
+        check_edge_block(source.len(), [start, neighbour], output.len(), stride, size)?;
+        if size.contains(&0) {
+            return Ok(0);
+        }
+        let mut changed = 0;
+        for y in 0..size[1] {
+            let line = |from: usize| {
+                source
+                    .get(from + y * stride..from + y * stride + size[0])
+                    .filter(|row| !crate::domain::exceeds(row, self.depth.max_sample()))
+                    .ok_or(Error::Sample)
+            };
+            let target = output
+                .get_mut(y * stride..y * stride + size[0])
+                .ok_or(Error::Buffer)?;
+            changed += self.row(
+                line(start)?,
+                [line(start - neighbour)?, line(start + neighbour)?],
+                target,
+            )?;
+        }
+        Ok(changed)
+    }
+}
+
+pub(crate) fn check_edge_block(
+    source: usize,
+    [start, neighbour]: [usize; 2],
+    output: usize,
+    stride: usize,
+    size: [usize; 2],
+) -> Result<(), Error> {
+    if size[0] == 0 || size[1] == 0 {
+        return Ok(());
+    }
+    check_block(output, stride, size)?;
+    let last = start.checked_add(neighbour).ok_or(Error::Buffer)?;
+    check_block(source.checked_sub(last).ok_or(Error::Buffer)?, stride, size)?;
+    if neighbour > start {
+        return Err(Error::Buffer);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -644,6 +1040,263 @@ mod tests {
             );
             assert_eq!(output, [123; 33]);
         }
+        Ok(())
+    }
+
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, limit: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % limit as u64) as usize
+        }
+
+        fn plane(&mut self, length: usize, maximum: u16) -> std::vec::Vec<u16> {
+            let base = self.below(usize::from(maximum) + 1) as u16;
+            let spread = [2, 6, 40, usize::from(maximum) + 1][self.below(4)];
+            (0..length)
+                .map(|_| (base + self.below(spread) as u16).min(maximum))
+                .collect()
+        }
+    }
+
+    fn random_segment(random: &mut Random, depth: BitDepth, luma: bool) -> EdgeSegment {
+        let protected = [random.below(6) == 0, random.below(6) == 0];
+        let offsets = [random.below(13) as i32 - 6, random.below(13) as i32 - 6];
+        let qp = random.below(36) as i32 + 16;
+        let strength = [
+            BoundaryStrength::Zero,
+            BoundaryStrength::One,
+            BoundaryStrength::Two,
+        ][random.below(3)];
+        if luma {
+            EdgeSegment::luma(depth, qp, offsets, strength, protected).unwrap()
+        } else {
+            EdgeSegment::chroma(depth, qp, offsets[1], protected).unwrap()
+        }
+    }
+
+    #[test]
+    fn segment_runs_match_scalar_with_exact_extents() -> Result<(), Error> {
+        let mut random = Random(0x9e37_79b9_7f4a_7c15);
+        let mut totals = [0; 4];
+        let mut refused = 0;
+        for case in 0..6000 {
+            let depth = BitDepth::new([8, 10][case % 2])?;
+            let luma = case % 3 != 0;
+            let taps = if luma { 8 } else { 4 };
+            let axis = [EdgeAxis::Vertical, EdgeAxis::Horizontal][random.below(2)];
+            let count = random.below(18);
+            let segments: std::vec::Vec<_> = (0..count)
+                .map(|_| {
+                    if random.below(4) == 0 {
+                        EdgeSegment::SKIP
+                    } else {
+                        random_segment(&mut random, depth, luma)
+                    }
+                })
+                .collect();
+            let (lines, width) = match axis {
+                EdgeAxis::Vertical => (4, (count * 8).saturating_sub(8 - taps)),
+                EdgeAxis::Horizontal => (taps, count * 4),
+            };
+            let stride = width.max(1) + random.below(9);
+            let length = if count == 0 {
+                0
+            } else {
+                stride * (lines - 1) + width
+            };
+            let mut input = random.plane(length, depth.max_sample());
+            let invalid = count != 0 && random.below(16) == 0;
+            if invalid {
+                let place = random.below(length);
+                input[place] = [depth.max_sample() + 1, 0x8000, u16::MAX][random.below(3)];
+            }
+            let (mut vector, mut scalar) = (input.clone(), input.clone());
+            if luma {
+                let expected = deblock_luma_run_scalar(depth, &mut scalar, stride, axis, &segments);
+                let actual = deblock_luma_run(depth, &mut vector, stride, axis, &segments);
+                assert_eq!(actual, expected, "case {case}");
+                if let Ok(changed) = expected {
+                    for (total, changed) in totals.iter_mut().zip(changed) {
+                        *total += changed;
+                    }
+                    let differing = input.iter().zip(&scalar).filter(|(a, b)| a != b).count();
+                    assert_eq!(changed.iter().sum::<u64>(), differing as u64);
+                }
+                refused += usize::from(expected.is_err());
+                if expected.is_err() {
+                    continue;
+                }
+            } else {
+                let expected =
+                    deblock_chroma_run_scalar(depth, &mut scalar, stride, axis, &segments);
+                let actual = deblock_chroma_run(depth, &mut vector, stride, axis, &segments);
+                assert_eq!(actual, expected, "case {case}");
+                refused += usize::from(expected.is_err());
+                match expected {
+                    Ok(changed) => totals[3] += changed,
+                    Err(_) => continue,
+                }
+            }
+            assert_eq!(vector, scalar, "case {case}");
+        }
+        assert_eq!(totals[0], 0);
+        assert!(totals[1..].iter().all(|&total| total > 1000), "{totals:?}");
+        assert!(refused > 100);
+        Ok(())
+    }
+
+    #[test]
+    fn segment_runs_refuse_every_short_buffer_and_stride() -> Result<(), Error> {
+        let depth = BitDepth::new(8)?;
+        let luma = EdgeSegment::luma(depth, 40, [0; 2], BoundaryStrength::Two, [false; 2])?;
+        let chroma = EdgeSegment::chroma(depth, 40, 0, [false; 2])?;
+        for count in 1..5 {
+            for (axis, luma_extent, chroma_extent) in [
+                (EdgeAxis::Vertical, (4, count * 8), (4, count * 8 - 4)),
+                (EdgeAxis::Horizontal, (8, count * 4), (4, count * 4)),
+            ] {
+                let mut samples = [100; 512];
+                let (lines, width) = luma_extent;
+                let length = (lines - 1) * width + width;
+                let run = &std::vec![luma; count];
+                let buffer = &mut samples[..length];
+                assert!(deblock_luma_run(depth, buffer, width, axis, run).is_ok());
+                let short = &mut samples[..length - 1];
+                let refusal = Err(Error::Buffer);
+                assert_eq!(deblock_luma_run(depth, short, width, axis, run), refusal);
+                assert_eq!(
+                    deblock_luma_run(depth, &mut samples, width - 1, axis, run),
+                    refusal
+                );
+                assert_eq!(
+                    deblock_luma_run(depth, &mut samples, usize::MAX, axis, run),
+                    refusal
+                );
+                let (lines, width) = chroma_extent;
+                let length = (lines - 1) * width + width;
+                let run = &std::vec![chroma; count];
+                let buffer = &mut samples[..length];
+                assert!(deblock_chroma_run(depth, buffer, width, axis, run).is_ok());
+                let short = &mut samples[..length - 1];
+                let refusal = Err(Error::Buffer);
+                assert_eq!(deblock_chroma_run(depth, short, width, axis, run), refusal);
+                assert_eq!(
+                    deblock_chroma_run(depth, &mut samples, width - 1, axis, run),
+                    refusal
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sao_blocks_match_literal_samples_with_exact_extents() -> Result<(), Error> {
+        let mut random = Random(0xd1b5_4a32_d192_ed03);
+        let mut changes = [0; 2];
+        for case in 0..3000 {
+            let depth = BitDepth::new([8, 10][case % 2])?;
+            let limit = (1usize << (depth.bits() - 5)) - 1;
+            let offsets: [i16; 4] =
+                core::array::from_fn(|_| random.below(2 * limit + 1) as i16 - limit as i16);
+            let size @ [width, height] = [1 + random.below(66), 1 + random.below(6)];
+            let stride = width + 1 + random.below(9);
+            let neighbour = [1, stride, stride + 1, stride - 1][random.below(4)];
+            let start = neighbour + random.below(3);
+            let extent = (height - 1) * stride + width;
+            let mut source = random.plane(start + extent + neighbour, depth.max_sample());
+            let position = random.below(32) as u8;
+            let output = random.plane(extent, depth.max_sample());
+            let edge = SaoEdge::new(depth, offsets)?;
+            let band = SaoBand::new(depth, offsets, position)?;
+            let mut expected = [output.clone(), output.clone()];
+            let mut counts = [0; 2];
+            for y in 0..height {
+                for x in 0..width {
+                    let at = y * stride + x;
+                    let sample = source[start + at];
+                    let pair = [
+                        source[start + at - neighbour],
+                        source[start + at + neighbour],
+                    ];
+                    expected[0][at] = sao_sample(depth, sample, offsets, SaoClass::Edge(pair))?;
+                    counts[0] += u64::from(expected[0][at] != sample);
+                    expected[1][at] =
+                        sao_sample(depth, output[at], offsets, SaoClass::Band(position))?;
+                    counts[1] += u64::from(expected[1][at] != output[at]);
+                }
+            }
+            let mut actual = [output.clone(), output.clone()];
+            let changed = [
+                edge.apply_rows(&source, start, neighbour, &mut actual[0], stride, size)?,
+                band.apply_rows(&mut actual[1], stride, size)?,
+            ];
+            assert_eq!(actual, expected, "case {case}");
+            assert_eq!(changed, counts, "case {case}");
+            let mut scalar = [output.clone(), output.clone()];
+            assert_eq!(
+                edge.apply_rows_scalar(&source, start, neighbour, &mut scalar[0], stride, size)?,
+                counts[0]
+            );
+            assert_eq!(
+                band.apply_rows_scalar(&mut scalar[1], stride, size)?,
+                counts[1]
+            );
+            assert_eq!(scalar, expected, "case {case}");
+            changes[0] += counts[0];
+            changes[1] += counts[1];
+
+            for empty in [[0, usize::MAX], [usize::MAX, 0]] {
+                let untouched = actual[0].clone();
+                let target = &mut actual[0][..];
+                assert_eq!(
+                    edge.apply_rows(&[], 0, neighbour, target, stride, empty),
+                    Ok(0)
+                );
+                assert_eq!(
+                    edge.apply_rows_scalar(&[], 0, neighbour, target, stride, empty),
+                    Ok(0)
+                );
+                assert_eq!(band.apply_rows(&mut [], stride, empty), Ok(0));
+                assert_eq!(band.apply_rows_scalar(&mut [], stride, empty), Ok(0));
+                assert_eq!(actual[0], untouched);
+            }
+
+            let refusal = Err(Error::Buffer);
+            let short = source.len() - 1;
+            let target = &mut actual[0];
+            assert_eq!(
+                edge.apply_rows(&source[..short], start, neighbour, target, stride, size),
+                refusal
+            );
+            assert_eq!(
+                edge.apply_rows(&source, neighbour - 1, neighbour, target, stride, size),
+                refusal
+            );
+            let target = &mut actual[0][..extent - 1];
+            assert_eq!(
+                edge.apply_rows(&source, start, neighbour, target, stride, size),
+                refusal
+            );
+            assert_eq!(band.apply_rows(target, stride, size), refusal);
+            let place = random.below(width) + random.below(height) * stride;
+            let side = [start - neighbour, start, start + neighbour][random.below(3)];
+            source[side + place] = [depth.max_sample() + 1, 0x8000, u16::MAX][random.below(3)];
+            let mut target = output.clone();
+            assert_eq!(
+                edge.apply_rows(&source, start, neighbour, &mut target, stride, size),
+                Err(Error::Sample)
+            );
+            target[place] = depth.max_sample() + 1;
+            assert_eq!(
+                band.apply_rows(&mut target, stride, size),
+                Err(Error::Sample)
+            );
+        }
+        assert!(changes.iter().all(|&count| count > 1000));
         Ok(())
     }
 
