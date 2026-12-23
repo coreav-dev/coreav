@@ -472,12 +472,13 @@ pub(super) fn probe<S: Source>(
     let meta = super::iso_meta::read(movie, &mut *source, limits)?;
     report.iso_names_supported = Some(meta.names_supported);
     // `ffprobe` reads an edit's duration as signed and does not open a file
-    // where one is negative.
-    let signed_edits = movie
-        .tracks
-        .iter()
-        .flat_map(|t| &t.edits)
-        .all(|e| i64::try_from(e.segment_duration).is_ok());
+    // where one is negative. A start past the signed range wraps there.
+    let signed_edits = movie.tracks.iter().all(|t| {
+        let mut durations = t.edits.iter().map(|e| e.segment_duration);
+        durations.all(|d| i64::try_from(d).is_ok())
+            && t.rounded_presentation_offset(movie.timescale)
+                .is_some_and(|start| i64::try_from(start).is_ok())
+    });
     for (i, original) in movie.tracks.iter().enumerate() {
         // A protected entry is described by the format it wraps, as
         // `ffprobe` reports it.

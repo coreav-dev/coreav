@@ -123,7 +123,7 @@ fn emptied(dir: &Path, source: &str, track: usize, output: &str) {
 }
 
 /// Writes `source` with the edit list of its track `track` replaced by
-/// `edits`, each a duration in milliseconds (`u64::MAX` for 2^63 ticks)
+/// `edits`, each a duration in milliseconds (at most 2^63 ticks)
 /// and a media time in seconds, or `None` for an empty edit. After the movie box come at most fragments, which
 /// count from their own start.
 fn edited(dir: &Path, source: &str, track: usize, edits: &[(u64, Option<f64>)], output: &str) {
@@ -151,9 +151,8 @@ fn edited(dir: &Path, source: &str, track: usize, edits: &[(u64, Option<f64>)], 
     list.extend(b"elst\x01\0\0\0");
     list.extend(u32::try_from(edits.len()).unwrap().to_be_bytes());
     for (milliseconds, time) in edits {
-        let duration = milliseconds
-            .checked_mul(u64::from(scale))
-            .map_or(1 << 63, |ticks| ticks / 1000);
+        let duration = u128::from(*milliseconds) * u128::from(scale) / 1000;
+        let duration = u64::try_from(duration.min(1 << 63)).unwrap();
         list.extend(duration.to_be_bytes());
         list.extend(
             time.map_or(-1, |t| (t * f64::from(media)).round() as i64)
@@ -607,6 +606,15 @@ fn a_late_edit_list_with_several_edits_starts_after_its_empty_edits() {
     let late = [(977, None), (3000, Some(0.0))];
     let twice = [(500, Some(1.0)), (500, Some(0.0))];
     let once = [(0, None), (3000, Some(0.0))];
+    // The video's start does not fit 63 bits, and the audio's repeated edits
+    // start more than a second after the subtitle.
+    let far = [(1 << 62, None), (3000, Some(0.0))];
+    edited(dir, "ticks.mp4", 0, &far, "wraps.mp4");
+    let apart = [(1500, None), again[1], again[2]];
+    edited(dir, "wraps.mp4", 1, &apart, "wraps.mp4");
+    let copy = ["-i", "wraps.mp4", "-map", "0:v", "-c", "copy", "kept.mp4"];
+    let result = native(dir, &copy);
+    assert!(result.status.success(), "{result:?}");
     edited(dir, "ticks.mp4", 0, &late, "ticks.mp4");
     for (sound, subtitle, copied) in [
         (twice, once, true),
