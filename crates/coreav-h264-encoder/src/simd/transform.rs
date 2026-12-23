@@ -65,6 +65,9 @@ impl Avx2 {
         quant: &Quant,
         separate_dc: bool,
     ) -> [i32; 16] {
+        if self.zero(coefficients, quant, separate_dc) {
+            return [0; 16];
+        }
         let (_, bias, reciprocal, _) = quant.parameters();
         let mut out = unsafe { levels4(coefficients.coefficients(), bias, reciprocal) };
         if separate_dc && let Some(dc) = out.first_mut() {
