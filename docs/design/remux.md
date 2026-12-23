@@ -82,6 +82,8 @@ As FFmpeg does, the writer makes a new track from the timecode's text and the vi
 
 A text that is not a timecode, a rate that rounds to 0 or above 255 frames per second, and drop-frame counting at a rate that does not round to a multiple of 30 give no track, and the copy has no timecode. FFmpeg fails such a copy above 255 frames per second.
 
+The timecode tracks count toward the writer's limits like any other track. When they do not fit beside the copied streams, or their durations do not fit their fields, all of them are left out and the copy has no timecode. For example, 512 copied videos with a timecode reach the default limit of 1,024 tracks, and 513 are copied without one. FFmpeg writes them all.
+
 The differences from FFmpeg:
 
 - A video with its own timecode keeps it. FFmpeg replaces it with a timecode in the first input's format.

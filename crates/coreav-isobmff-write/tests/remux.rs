@@ -18,7 +18,8 @@ use coreav_isobmff::{
 };
 use coreav_isobmff_write::{
     BoxDropReason, Cleared, ClearedField, ExtractError, Keep, Metadata, MetadataKind,
-    OnUnsupported, RemuxOptions, RemuxSummary, TrackDropReason, remux_mp4, sanitize_mp4,
+    OnUnsupported, RemuxOptions, RemuxSummary, StreamTimecode, Timecode, TrackDropReason,
+    remux_mp4, sanitize_mp4,
 };
 use std::io::{self, Write};
 use std::path::Path;
@@ -1508,6 +1509,41 @@ fn edit_lists_are_copied_as_stored() {
     .unwrap();
     assert_eq!(out.tracks[0].edit_list, EditList::Unsupported);
     assert_eq!(out.tracks[1].edit_list, EditList::None);
+}
+
+#[test]
+fn timecodes_that_do_not_fit_are_left_out() {
+    let source = build(&file(vec![video(50, 25)]));
+    let rate = coreav_isobmff::Rational::from_int(25);
+    let copy = |streams: usize, max_tracks: u32, timecodes: bool| {
+        let timecode = Timecode::parse("10:00:00:12", rate).unwrap();
+        let options = RemuxOptions {
+            streams: Some(vec![0; streams]),
+            timecodes: (0..if timecodes { streams } else { 0 })
+                .map(|stream| StreamTimecode { stream, timecode })
+                .collect(),
+            ..RemuxOptions::default()
+        };
+        let limits = Limits {
+            max_tracks,
+            ..Limits::default()
+        };
+        let mut output = Vec::new();
+        let sources = SliceSource::new(&source);
+        remux_mp4(
+            sources,
+            &limits,
+            &Allowlist::default(),
+            &options,
+            &mut output,
+        )
+        .unwrap();
+        output
+    };
+    let tracks = |output: &[u8]| output.windows(4).filter(|word| word == b"trak").count();
+    assert_eq!(tracks(&copy(2, 4, true)), 4);
+    assert_eq!(copy(2, 3, true), copy(2, 3, false));
+    assert_eq!(copy(3, 3, true), copy(3, 3, false));
 }
 
 #[test]

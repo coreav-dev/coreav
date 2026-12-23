@@ -946,6 +946,7 @@ fn remux<S: Source, R: Source, W: Write>(
         });
     drop(retained);
 
+    let mut timecodes = Vec::new();
     for (n, t) in options.timecodes.iter().enumerate() {
         if kept
             .get(t.stream)
@@ -958,7 +959,20 @@ fn remux<S: Source, R: Source, W: Write>(
         {
             return Err(Error::NoSuchTrack.into());
         }
-        t.timecode.add(&mut muxer, t.stream)?;
+        match t.timecode.add(&mut muxer, t.stream) {
+            Ok(track) => timecodes.push((t.stream, track)),
+            Err(Error::LimitExceeded { .. } | Error::Overflow { .. }) => {
+                timecodes.clear();
+                while muxer.track_count() > kept.len() {
+                    muxer.pop_track();
+                }
+                break;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    for (video, track) in timecodes {
+        crate::timecode::refer(&mut muxer, video, track)?;
     }
 
     let head = muxer.write_head(&mut out)?;

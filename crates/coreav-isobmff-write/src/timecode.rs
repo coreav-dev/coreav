@@ -78,9 +78,9 @@ impl Timecode {
         self.first.to_be_bytes()
     }
 
-    /// Adds the track, and to `video` the reference to it. It starts at
-    /// 0 and lasts as long as the video.
-    pub(crate) fn add(self, muxer: &mut Muxer, video: usize) -> Result<(), Error> {
+    /// Adds the track, which starts at 0 and lasts as long as `video`, and
+    /// returns its index.
+    pub(crate) fn add(self, muxer: &mut Muxer, video: usize) -> Result<usize, Error> {
         let movie_timescale = muxer.movie_timescale();
         let described = muxer.header(video).ok_or(Error::NoSuchTrack)?;
         let media = match described.media_duration {
@@ -102,7 +102,6 @@ impl Timecode {
             .and_then(|ticks| u32::try_from(ticks.round()).ok())
             .ok_or_else(overflow)?;
         let duration = rescale(media, described.timescale, timescale)?;
-        let mut boxes = described.boxes.clone();
         let track = muxer.add_track(TrackHeader {
             media: TrackMedia::Timecode,
             timescale,
@@ -132,17 +131,7 @@ impl Timecode {
                 composition_offset: 0,
             },
         )?;
-        let id = u32::try_from(track)
-            .ok()
-            .and_then(|i| i.checked_add(1))
-            .ok_or_else(overflow)?;
-        let mut payload = vec![0, 0, 0, 12, b't', b'm', b'c', b'd'];
-        payload.extend_from_slice(&id.to_be_bytes());
-        boxes.push(RawBox {
-            kind: FourCc(*b"tref"),
-            payload,
-        });
-        muxer.set_boxes(video, boxes)
+        Ok(track)
     }
 
     fn entry(self, timescale: u32, frame: u32) -> Vec<u8> {
@@ -156,6 +145,23 @@ impl Timecode {
         entry.extend_from_slice(&[self.frames, 0, 0, 0]);
         entry
     }
+}
+
+/// Adds to `video` the reference to its timecode `track`.
+pub(crate) fn refer(muxer: &mut Muxer, video: usize, track: usize) -> Result<(), Error> {
+    let described = muxer.header(video).ok_or(Error::NoSuchTrack)?;
+    let mut boxes = described.boxes.clone();
+    let id = u32::try_from(track)
+        .ok()
+        .and_then(|i| i.checked_add(1))
+        .ok_or_else(overflow)?;
+    let mut payload = vec![0, 0, 0, 12, b't', b'm', b'c', b'd'];
+    payload.extend_from_slice(&id.to_be_bytes());
+    boxes.push(RawBox {
+        kind: FourCc(*b"tref"),
+        payload,
+    });
+    muxer.set_boxes(video, boxes)
 }
 
 #[cfg(test)]

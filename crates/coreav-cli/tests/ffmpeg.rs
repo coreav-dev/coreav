@@ -4244,6 +4244,27 @@ fn copies_keep_the_timecode_as_the_pinned_ffmpeg_does() {
         shown(program.args(["-select_streams", "d"]), all, file)
     };
     assert_eq!(track("mine.mp4"), track("theirs.mp4"));
+
+    // Past the limit of 1,024 tracks the copy has no timecode.
+    generate(
+        "25",
+        &["-timecode", "10:00:00:12", "-frames:v", "1"],
+        "one.mp4",
+    );
+    for (copies, kept) in [(512, 512), (513, 0)] {
+        let result = Command::new(bin())
+            .args(["ffmpeg", "-v", "error", "-i", "one.mp4"])
+            .args(["-map", "0:v"].repeat(copies))
+            .args(["-c", "copy", "-y", "mine.mp4"])
+            .current_dir(&*dir)
+            .env("COREAV_FALLBACK", "none")
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{copies}: {result:?}");
+        let copied = bytes("mine.mp4");
+        let count = |kind: &[u8; 4]| copied.windows(4).filter(|word| word == kind).count();
+        assert_eq!((count(b"vmhd"), count(b"tref")), (copies, kept));
+    }
 }
 
 #[test]

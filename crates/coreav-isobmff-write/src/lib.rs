@@ -332,7 +332,9 @@ pub struct RemuxOptions {
     /// no item list, so it ignores this.
     pub left_out_covers: Vec<u64>,
     /// Timecode tracks to write after the copied streams, which the summary
-    /// does not list. Replacements are not accepted beside them.
+    /// does not list. All of them are left out when one cannot be counted or
+    /// does not fit the limits beside the copied streams. Replacements are
+    /// not accepted beside them.
     pub timecodes: Vec<StreamTimecode>,
 }
 
