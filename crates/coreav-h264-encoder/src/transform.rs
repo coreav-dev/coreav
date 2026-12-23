@@ -263,6 +263,9 @@ impl Quant {
         at: usize,
         stride: usize,
     ) -> Result<()> {
+        if dc.unwrap_or(0) == 0 && is_zero(levels) {
+            return Ok(());
+        }
         #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
         if let Some(simd) = crate::kernels::arithmetic()
             && stride >= 4
