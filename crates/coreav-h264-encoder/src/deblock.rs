@@ -156,13 +156,13 @@ fn uniform(m: &MotionMb) -> bool {
     alike(&m.lists) && alike(first) && alike(second) && alike(&m.vectors) && alike(&m.back)
 }
 
-pub(crate) fn rows(
+pub(crate) fn rows<S: std::borrow::Borrow<Strengths>>(
     data: &mut [u8],
     width: usize,
     qp: u8,
     chroma: bool,
     rows: std::ops::Range<usize>,
-    strengths: impl Fn(usize, usize) -> Result<Strengths>,
+    strengths: impl Fn(usize, usize) -> Result<S>,
 ) -> Result<()> {
     let index = usize::from(qp);
     let mut tc0 = [0; 8];
@@ -186,8 +186,8 @@ pub(crate) fn rows(
         for mx in 0..width / n {
             let x = mx * n;
             let mb = strengths(mx, my)?;
-            for (vertical, edges) in [true, false].into_iter().zip(mb) {
-                for (e, word) in edges.into_iter().enumerate().step_by(step) {
+            for (vertical, edges) in [true, false].into_iter().zip(mb.borrow()) {
+                for (e, &word) in edges.iter().enumerate().step_by(step) {
                     if word == 0 {
                         continue;
                     }

@@ -1266,11 +1266,11 @@ impl FramePlane {
             component != 0,
             rows,
             |mx, my| {
-                Ok(candidates
+                candidates
                     .get(my * mb_width + mx)
                     .and_then(OnceLock::get)
-                    .ok_or(Error::Internal)?
-                    .edges)
+                    .map(|candidate| &candidate.edges)
+                    .ok_or(Error::Internal)
             },
         )
     }
