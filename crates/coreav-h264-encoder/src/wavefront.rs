@@ -1,7 +1,95 @@
 #![forbid(unsafe_code)]
 
 use crate::{Error, Result};
-use std::sync::{Mutex, OnceLock, mpsc};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock, mpsc};
+
+/// How often a worker checks the row above it before it sleeps. A wait that
+/// ends in sleep halves the checks of the worker's next wait, and one that
+/// the checks end doubles them, so a worker whose upper row is not running
+/// gives its CPU back sooner.
+struct Spins(usize);
+
+impl Spins {
+    const MOST: usize = 1000;
+    const LEAST: usize = 31;
+
+    fn adapt(&mut self, slept: bool) {
+        self.0 = if slept {
+            (self.0 / 2).max(Self::LEAST)
+        } else {
+            (self.0 * 2).min(Self::MOST)
+        };
+    }
+}
+
+/// The completed entries of one row, which only the worker of the row below
+/// waits for.
+struct Progress {
+    done: AtomicUsize,
+    /// The count the row below sleeps for, or `AWAKE`.
+    needed: AtomicUsize,
+    lock: Mutex<()>,
+    wake: Condvar,
+}
+
+impl Progress {
+    /// A count above every row width: the row failed.
+    const FAILED: usize = usize::MAX - 1;
+    const AWAKE: usize = usize::MAX;
+
+    fn new() -> Self {
+        Self {
+            done: AtomicUsize::new(0),
+            needed: AtomicUsize::new(Self::AWAKE),
+            lock: Mutex::new(()),
+            wake: Condvar::new(),
+        }
+    }
+
+    /// Publishes a count. The store and the load here and in [`Self::wait`]
+    /// are sequentially consistent, so either this sees the sleeper's need
+    /// or the sleeper sees this count before it sleeps.
+    fn advance(&self, done: usize) {
+        self.done.store(done, Ordering::SeqCst);
+        if done >= self.needed.load(Ordering::SeqCst) {
+            drop(self.lock.lock());
+            self.wake.notify_one();
+        }
+    }
+
+    /// The count once it reaches `need`: checked up to `spins` times, then
+    /// slept for. Fails if the row failed.
+    fn wait(&self, need: usize, spins: &mut Spins) -> Result<usize> {
+        let mut done = self.done.load(Ordering::Acquire);
+        if done < need {
+            for _ in 0..spins.0 {
+                std::hint::spin_loop();
+                done = self.done.load(Ordering::Acquire);
+                if done >= need {
+                    break;
+                }
+            }
+            spins.adapt(done < need);
+        }
+        if done < need {
+            let mut guard = self.lock.lock().map_err(|_| Error::Internal)?;
+            self.needed.store(need, Ordering::SeqCst);
+            loop {
+                done = self.done.load(Ordering::SeqCst);
+                if done >= need {
+                    break;
+                }
+                guard = self.wake.wait(guard).map_err(|_| Error::Internal)?;
+            }
+            self.needed.store(Self::AWAKE, Ordering::SeqCst);
+        }
+        if done == Self::FAILED {
+            return Err(Error::Internal);
+        }
+        Ok(done)
+    }
+}
 
 /// Fills `pictures` independent tables of `width` by `height` entries, each
 /// entry computed after the one to its left and the two above it to the
@@ -103,8 +191,7 @@ fn fill_tables<T: Send + Sync, W: Default>(
         .try_reserve_exact(jobs)
         .map_err(|_| first(Error::Allocation))?;
     for _ in 0..jobs {
-        let (sender, receiver) = mpsc::sync_channel::<Result<usize>>(width);
-        progress.push((sender, Mutex::new(receiver)));
+        progress.push(Progress::new());
     }
     let mut outcomes = Vec::new();
     outcomes
@@ -134,6 +221,7 @@ fn fill_tables<T: Send + Sync, W: Default>(
     };
     let work = |complete: mpsc::SyncSender<()>| {
         let mut workspace = W::default();
+        let mut spins = Spins(Spins::MOST);
         loop {
             let index = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if index >= jobs {
@@ -146,20 +234,14 @@ fn fill_tables<T: Send + Sync, W: Default>(
                     let top = if row == 0 {
                         None
                     } else {
-                        Some(
-                            progress
-                                .get(at(picture, row - 1))
-                                .ok_or(Error::Internal)?
-                                .1
-                                .lock()
-                                .map_err(|_| Error::Internal)?,
-                        )
+                        Some(progress.get(at(picture, row - 1)).ok_or(Error::Internal)?)
                     };
                     let mut preceding = 0;
                     for x in 0..width {
                         if let Some(top) = &top {
-                            while preceding < (x + 2).min(width) {
-                                preceding = top.recv().map_err(|_| Error::Internal)??;
+                            let need = (x + 2).min(width);
+                            if preceding < need {
+                                preceding = top.wait(need, &mut spins)?;
                             }
                         }
                         compute(&mut workspace, picture, row * width + x, table)?;
@@ -167,17 +249,15 @@ fn fill_tables<T: Send + Sync, W: Default>(
                             progress
                                 .get(at(picture, row))
                                 .ok_or(Error::Internal)?
-                                .0
-                                .send(Ok(x + 1))
-                                .map_err(|_| Error::Internal)?;
+                                .advance(x + 1);
                         }
                     }
                     Ok(())
                 }))
                 .unwrap_or(Err(Error::Internal));
-            if let Err(error) = result {
-                if let Some((sender, _)) = progress.get(at(picture, row)) {
-                    let _ = sender.send(Err(error));
+            if result.is_err() {
+                if let Some(own) = progress.get(at(picture, row)) {
+                    own.advance(Progress::FAILED);
                 }
             }
             if let Some(outcome) = outcomes.get(at(picture, row)) {
@@ -331,6 +411,44 @@ mod tests {
     std::thread_local! {
         pub(super) static SPAWN_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
         pub(super) static TABLE_REFUSED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn a_sleeping_row_wakes_for_the_count_it_needs_and_for_a_failure() {
+        for (last, expected) in [(5, Ok(5)), (Progress::FAILED, Err(Error::Internal))] {
+            let row = Progress::new();
+            std::thread::scope(|scope| {
+                let waiter = scope.spawn(|| row.wait(4, &mut Spins(Spins::MOST)));
+                while row.needed.load(Ordering::SeqCst) != 4 {
+                    std::thread::yield_now();
+                }
+                row.advance(3);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                assert!(!waiter.is_finished());
+                row.advance(last);
+                assert_eq!(waiter.join().unwrap(), expected);
+            });
+            assert_eq!(row.needed.load(Ordering::SeqCst), Progress::AWAKE);
+        }
+    }
+
+    #[test]
+    fn checks_shrink_after_sleeping_and_grow_back_after_a_count_they_saw() {
+        let row = Progress::new();
+        row.advance(2);
+        let mut spins = Spins(Spins::MOST);
+        assert_eq!(row.wait(2, &mut spins), Ok(2));
+        assert_eq!(spins.0, Spins::MOST);
+        for _ in 0..10 {
+            spins.adapt(true);
+        }
+        assert_eq!(spins.0, Spins::LEAST);
+        spins.adapt(false);
+        assert_eq!(spins.0, 2 * Spins::LEAST);
+        for _ in 0..10 {
+            spins.adapt(false);
+        }
+        assert_eq!(spins.0, Spins::MOST);
     }
 
     #[test]
