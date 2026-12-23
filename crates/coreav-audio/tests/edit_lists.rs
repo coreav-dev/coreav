@@ -378,6 +378,22 @@ fn the_leading_silence_can_be_left_out() {
     }
 }
 
+/// A delay with no sample count is an error, not an empty output.
+#[test]
+fn an_uncountable_leading_silence_is_refused() {
+    let file = mp4(10, Some(&[(1 << 62, -1), (227, 0)]), 1000);
+    let result = decode(
+        SliceSource::new(&file),
+        &Options {
+            skip_leading_silence: true,
+            ..Options::default()
+        },
+        &Limits::default(),
+        &mut Keep::default(),
+    );
+    assert!(matches!(result, Err(Error::Invalid(_))), "{result:?}");
+}
+
 /// Every write is whole sample frames, as `Sink` promises, silence
 /// included: 4 KiB is not a multiple of a 3-byte frame.
 #[test]

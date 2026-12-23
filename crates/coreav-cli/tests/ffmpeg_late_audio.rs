@@ -89,7 +89,8 @@ fn start(dir: &Path, file: &str) -> f64 {
 
 /// Writes `source` with the edit list of its track `track` replaced by
 /// `edits`, each a duration in milliseconds and a media time in seconds, or
-/// `None` for an empty edit. The movie box is the file's last.
+/// `None` for an empty edit. After the movie box come at most fragments, which
+/// count from their own start.
 fn edited(dir: &Path, source: &str, track: usize, edits: &[(u32, Option<f64>)], output: &str) {
     fn child(bytes: &[u8], parent: usize, kind: &[u8; 4], nth: usize) -> usize {
         let word = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
@@ -112,7 +113,8 @@ fn edited(dir: &Path, source: &str, track: usize, edits: &[(u32, Option<f64>)], 
     while &bytes[moov + 4..moov + 8] != b"moov" {
         moov += word(&bytes, moov) as usize;
     }
-    assert_eq!(moov + word(&bytes, moov) as usize, bytes.len());
+    let next = moov + word(&bytes, moov) as usize;
+    assert!(next == bytes.len() || &bytes[next + 4..next + 8] == b"moof");
     let scale = word(&bytes, child(&bytes, moov, b"mvhd", 0) + 20);
     let trak = child(&bytes, moov, b"trak", track);
     let media = word(
@@ -553,6 +555,41 @@ fn a_late_edit_list_with_several_edits_starts_after_its_empty_edits() {
         assert!(result.status.success(), "{map}: {result:?}");
     }
     assert_eq!(start(dir, "beside.mp4"), 0.0);
+
+    // An edit that ends after its media ends with it in a copy of several
+    // inputs too.
+    edited(dir, "clock.mp4", 0, &[(4000, Some(0.0))], "long.mp4");
+    let joined = ["-i", "long.mp4", "-i", "clock.mp4"];
+    let maps = ["-map", "0:a", "-map", "1:a", "-c", "copy"];
+    let result = native(dir, &[&joined[..], &maps, &["joined.mp4"]].concat());
+    assert!(result.status.success(), "{result:?}");
+    let joined = std::fs::read(dir.join("joined.mp4")).unwrap();
+    let list = joined.windows(4).position(|kind| kind == b"elst").unwrap();
+    // One edit of 3000 ms, as long as the media.
+    assert_eq!(joined[list + 8..list + 16], [0, 0, 0, 1, 0, 0, 0x0b, 0xb8]);
+
+    // `ffprobe` states no such start of a fragmented movie's video.
+    let fragments = "frag_keyframe+default_base_moof+delay_moov";
+    ffmpeg(
+        dir,
+        &[
+            "-i",
+            "apart.mp4",
+            "-c",
+            "copy",
+            "-movflags",
+            fragments,
+            "fragments.mp4",
+        ],
+    );
+    edited(dir, "fragments.mp4", 0, &again, "unknown.mp4");
+    let encode = ["-i", "unknown.mp4", "-vn", "-c:a", "aac", "unknown.m4a"];
+    let result = native(dir, &encode);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        result.status.code() == Some(4) && stderr.contains("whose start is unknown"),
+        "{result:?}"
+    );
 
     let copy = ["-i", "track.mp4", "-map", "0:v", "-c", "copy"];
     let result = native(dir, &[&copy[..], &["mine.mp4"]].concat());

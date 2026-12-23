@@ -2409,8 +2409,9 @@ impl ReplacedEdits {
 
 /// Pass 1 for one stream: pushes every sample to the muxer and sets the
 /// declared durations; returns the first decode time, the last frame's
-/// composition end relative to it and the minimum composition time. With
-/// `whole_presentation`, a simple edit must cover the copied samples.
+/// composition end relative to it and the minimum composition time. Rebuilt
+/// durations end a simple edit with the copied samples. With
+/// `whole_presentation`, it must cover them too.
 #[allow(clippy::too_many_arguments)]
 fn list<S: Source>(
     movie: &Movie,
@@ -2489,13 +2490,14 @@ fn list<S: Source>(
         .and_then(|e| u64::try_from(e).ok())
         .filter(|e| *e > 0)
         .unwrap_or(sum);
-    if whole_presentation
+    if rebuild_durations
         && let EditList::Simple {
             media_time,
             segment,
             ..
         } = track.edit_list
         && !(movie.has_fragments() && segment == 0)
+        && (whole_presentation || end.is_some_and(|end| end > media_time))
     {
         let end = end.ok_or_else(overflow)?;
         let lower = if track.description.codec == Codec::Aac {
@@ -2511,14 +2513,18 @@ fn list<S: Source>(
         let scale = u128::from(track.timescale);
         let movie_scale = u128::from(movie.timescale);
         let boundary = u128::from(segment) * scale;
-        let lower = u128::from(relative(lower)?) * movie_scale;
         let end = u128::from(relative(end)?) * movie_scale;
         let upper = end.div_ceil(scale) * scale;
-        if boundary < lower || (track.description.codec == Codec::Aac && boundary == lower) {
-            return Err(unsupported("an edit changes the copied media's presentation end").into());
+        if whole_presentation {
+            let lower = u128::from(relative(lower)?) * movie_scale;
+            if boundary < lower || (track.description.codec == Codec::Aac && boundary == lower) {
+                return Err(
+                    unsupported("an edit changes the copied media's presentation end").into(),
+                );
+            }
         }
         if boundary > upper {
-            if track.description.codec != Codec::Aac || end % scale != 0 {
+            if whole_presentation && (track.description.codec != Codec::Aac || end % scale != 0) {
                 return Err(unsupported("an edit extends beyond the copied media").into());
             }
             source_edits.last_mut().ok_or_else(overflow)?.duration =
