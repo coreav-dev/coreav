@@ -1611,63 +1611,70 @@ impl Walker<'_, '_, '_> {
     }
 
     fn references(&mut self, block: &ReconstructionBlock) -> Result<()> {
+        let mut references = core::mem::take(&mut self.frame.scratch.references);
+        let gathered = self.gather_references(block, &mut references);
+        self.frame.scratch.references = references;
+        gathered
+    }
+
+    fn gather_references(
+        &self,
+        block: &ReconstructionBlock,
+        references: &mut [Option<u16>],
+    ) -> Result<()> {
         let side = block.area.side();
-        let x = block.area.x;
-        let y = block.area.y;
+        let (x, y) = (block.area.x, block.area.y);
         let scale = if block.component == 0 { 1 } else { 2 };
-        let luma_width = self.frame.info.width as usize;
-        let luma_height = self.frame.info.height as usize;
-        let width = luma_width / scale;
+        let width = self.frame.info.width as usize / scale;
+        let height = self.frame.info.height as usize / scale;
         let unit = 4 / scale;
         let left = 2 * side;
-        let mut index = 0;
-        while index < 4 * side + 1 {
-            let (nx, ny, count) = if index < left {
-                let last = y + left - 1 - index;
-                let count = (last % unit + 1).min(left - index);
-                (x.checked_sub(1), Some(last + 1 - count), count)
-            } else if index == left {
-                (x.checked_sub(1), y.checked_sub(1), 1)
-            } else {
-                let nx = x + index - left - 1;
-                let count = (unit - nx % unit).min(4 * side + 1 - index);
-                (Some(nx), y.checked_sub(1), count)
-            };
-            let available = self
-                .neighbour(nx.map(|nx| nx * scale), ny.map(|ny| ny * scale))?
+        let (below, rest) = references
+            .get_mut(..4 * side + 1)
+            .and_then(|values| values.split_at_mut_checked(left))
+            .ok_or(Error::InvalidData("intra_reference_count"))?;
+        let (corner, above) = rest
+            .split_first_mut()
+            .ok_or(Error::InvalidData("intra_reference_count"))?;
+        let (column, line) = (x.checked_sub(1), y.checked_sub(1));
+        let available = |x: Option<usize>, y: Option<usize>| -> Result<bool> {
+            Ok(self
+                .neighbour(x.map(|x| x * scale), y.map(|y| y * scale))?
                 .is_some_and(|cell| {
                     cell.reconstructed & (1 << block.component) != 0
                         && (!self.input.pps.constrained_intra || cell.mode.is_some())
-                });
-            let values = self
-                .frame
-                .scratch
-                .references
-                .get_mut(index..index + count)
-                .ok_or(Error::InvalidData("intra_reference_count"))?;
-            if let (true, Some(nx), Some(ny)) = (available, nx, ny) {
-                for (offset, value) in values.iter_mut().enumerate() {
-                    let (nx, ny) = if index < left {
-                        (nx, ny + count - 1 - offset)
-                    } else {
-                        (nx + offset, ny)
-                    };
-                    *value = if nx * scale < luma_width && ny * scale < luma_height {
-                        Some(self.rows.sample(
-                            &self.frame.planes,
-                            block.component,
-                            width,
-                            nx,
-                            ny,
-                        )?)
-                    } else {
-                        None
-                    };
+                }))
+        };
+        let samples = |x: usize, y: usize| {
+            self.rows
+                .samples(&self.frame.planes, block.component, width, x, y)
+        };
+        let missing = Error::InvalidData("intra_reference_sample");
+        for (index, values) in below.rchunks_mut(unit).enumerate() {
+            let y = y + index * unit;
+            values.fill(None);
+            if let (true, Some(x)) = (available(column, Some(y))?, column) {
+                let rows = samples(x, y)?;
+                let inside = height.saturating_sub(y).min(unit);
+                for (row, value) in values.iter_mut().rev().take(inside).enumerate() {
+                    *value = Some(*rows.get(row * width).ok_or(missing)?);
                 }
-            } else {
-                values.fill(None);
             }
-            index += count;
+        }
+        *corner = match (available(column, line)?, column, line) {
+            (true, Some(x), Some(y)) => Some(*samples(x, y)?.first().ok_or(missing)?),
+            _ => None,
+        };
+        for (index, values) in above.chunks_mut(unit).enumerate() {
+            let x = x + index * unit;
+            values.fill(None);
+            if let (true, Some(y)) = (available(Some(x), line)?, line) {
+                let inside = width.saturating_sub(x).min(unit);
+                let row = samples(x, y)?.get(..inside).ok_or(missing)?;
+                for (value, sample) in values.iter_mut().zip(row) {
+                    *value = Some(*sample);
+                }
+            }
         }
         Ok(())
     }
