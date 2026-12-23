@@ -89,6 +89,15 @@ pub fn predict_intra(
 }
 
 type References = [u16; crate::REFERENCE_SAMPLES];
+type MainReference = [u16; 98];
+
+/// The references and their unfiltered copy, the left column, the projected reference and
+/// the transposed block of a horizontal mode.
+const SCRATCH_BYTES: usize = 2 * core::mem::size_of::<References>()
+    + core::mem::size_of::<[u16; 32]>()
+    + core::mem::size_of::<MainReference>()
+    + core::mem::size_of::<[[u16; 32]; 32]>();
+const _: () = assert!(SCRATCH_BYTES <= crate::SCRATCH_BYTES);
 
 fn reference_samples(
     config: IntraPrediction,
@@ -170,7 +179,7 @@ fn row<const N: usize>(samples: &[u16], start: usize) -> Result<&[u16; N], Error
 }
 
 /// Every weighted sum below stays under 65,536: the weights of one sample add up to at most
-/// 64, and samples are at most 1,023.
+/// 64, rounding adds at most 32, and samples are at most 1,023.
 fn predict<const N: usize>(
     config: IntraPrediction,
     p: &References,
@@ -280,7 +289,7 @@ fn predict<const N: usize>(
 
 /// Projects both edges on the prediction direction. Index `N` holds the corner. The entry
 /// after the last reference is read only with weight zero.
-fn main_reference<const N: usize>(p: &References, mode: u8) -> Result<[u16; 98], Error> {
+fn main_reference<const N: usize>(p: &References, mode: u8) -> Result<MainReference, Error> {
     let c = 2 * N;
     let mut reference = [0; 98];
     let positive = reference.get_mut(N..=3 * N).ok_or(Error::Buffer)?;
@@ -307,8 +316,72 @@ pub fn predict_intra_reference(
     references: &[Option<u16>],
     mut output: BlockMut<'_, u16>,
 ) -> Result<(), Error> {
-    let p = reference_samples(config, references, output.size)?.map(i32::from);
+    let p = reference_samples_reference(config, references, output.size)?;
     prediction_samples_reference(config, &p, &mut output)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn reference_samples_reference(
+    config: IntraPrediction,
+    references: &[Option<u16>],
+    size: BlockSize,
+) -> Result<[i32; crate::REFERENCE_SAMPLES], Error> {
+    let n = size.side();
+    let count = 4 * n + 1;
+    let references = references.get(..count).ok_or(Error::Buffer)?;
+    if references
+        .iter()
+        .flatten()
+        .any(|&v| v > config.depth.max_sample())
+    {
+        return Err(Error::Sample);
+    }
+    let mut p = [0_i32; crate::REFERENCE_SAMPLES];
+    let mut previous = references
+        .iter()
+        .flatten()
+        .next()
+        .copied()
+        .unwrap_or(1 << (config.depth.bits() - 1));
+    for (reference, sample) in references.iter().zip(p.iter_mut()) {
+        previous = reference.unwrap_or(previous);
+        *sample = i32::from(previous);
+    }
+    let c = 2 * n;
+    let mode = config.mode.number();
+    let luma = config.component == Component::Luma;
+    let distance = i32::from(mode)
+        .abs_diff(26)
+        .min(i32::from(mode).abs_diff(10));
+    let threshold = match n {
+        8 => 7,
+        16 => 1,
+        _ => 0,
+    };
+    if luma && mode != 1 && n != 4 && distance > threshold {
+        let original = p;
+        let corner = get(&original, c)?;
+        let strong = config.strong_smoothing
+            && n == 32
+            && (corner + get(&original, 4 * n)? - 2 * get(&original, c + n)?).abs()
+                < (1 << (config.depth.bits() - 5))
+            && (corner + get(&original, 0)? - 2 * get(&original, n)?).abs()
+                < (1 << (config.depth.bits() - 5));
+        for i in 1..4 * n {
+            let value = if strong {
+                let (distance, endpoint) = if i < c {
+                    (c - i, get(&original, 0)?)
+                } else {
+                    (i - c, get(&original, 4 * n)?)
+                };
+                ((64 - distance as i32) * corner + distance as i32 * endpoint + 32) >> 6
+            } else {
+                (get(&original, i - 1)? + 2 * get(&original, i)? + get(&original, i + 1)? + 2) >> 2
+            };
+            *p.get_mut(i).ok_or(Error::Buffer)? = value;
+        }
+    }
+    Ok(p)
 }
 
 #[cfg(any(test, feature = "test-support"))]

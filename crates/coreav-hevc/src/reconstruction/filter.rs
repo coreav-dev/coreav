@@ -1253,7 +1253,6 @@ mod tests {
             scratch: Scratch {
                 coefficients: Vec::new(),
                 residual: Vec::new(),
-                prediction: Vec::new(),
                 output: Vec::new(),
                 scaling: crate::scaling::Factors::new(Vec::new()),
                 references: Vec::new(),
@@ -1682,7 +1681,6 @@ mod tests {
                 scratch: Scratch {
                     coefficients: Vec::new(),
                     residual: Vec::new(),
-                    prediction: Vec::new(),
                     output: Vec::new(),
                     scaling: crate::scaling::Factors::new(Vec::new()),
                     references: Vec::new(),

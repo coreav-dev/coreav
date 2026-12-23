@@ -205,7 +205,6 @@ impl Cell {
 struct Scratch {
     coefficients: Vec<i16>,
     residual: Vec<i32>,
-    prediction: Vec<u16>,
     output: Vec<u16>,
     scaling: Factors,
     references: Vec<Option<u16>>,
@@ -279,9 +278,7 @@ pub(crate) fn continuation_capacity(
         .and_then(|n| n.checked_add((area / 16).checked_mul(core::mem::size_of::<Cell>())?))
         .ok_or_else(overflow)?;
     let scratch = 1024
-        * (core::mem::size_of::<i16>()
-            + core::mem::size_of::<i32>()
-            + 2 * core::mem::size_of::<u16>())
+        * (core::mem::size_of::<i16>() + core::mem::size_of::<i32>() + core::mem::size_of::<u16>())
         + Factors::LEN
         + 129 * core::mem::size_of::<Option<u16>>()
         + 2 * 4096 * core::mem::size_of::<i32>()
@@ -314,7 +311,6 @@ impl Scratch {
         let bytes = [
             allocation_bytes(&self.coefficients)?,
             allocation_bytes(&self.residual)?,
-            allocation_bytes(&self.prediction)?,
             allocation_bytes(&self.output)?,
             allocation_bytes(self.scaling.values())?,
             allocation_bytes(&self.references)?,
@@ -579,7 +575,6 @@ impl Frame {
             scratch: Scratch {
                 coefficients: memory.allocate(1024, 0)?,
                 residual: memory.allocate(1024, 0)?,
-                prediction: memory.allocate(1024, 0)?,
                 output: memory.allocate(1024, 0)?,
                 scaling: Factors::new(memory.allocate(Factors::LEN, 0)?),
                 references: memory.allocate(129, None)?,
