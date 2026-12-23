@@ -168,6 +168,8 @@ jobs:
             cp crates/coreav-backend-av1/examples/decode.rs "$RUNNER_TEMP/baseline/crates/coreav-backend-av1/examples/"
             cd "$RUNNER_TEMP/baseline"
             cargo build --locked --profile dist -p coreav-backend-av1 --example decode --target-dir "$RUNNER_TEMP/baseline-target"
+            RUSTFLAGS='-C relocation-model=static' \
+              cargo build --locked --profile av1-measurement -p coreav-backend-av1 --example decode --target-dir "$RUNNER_TEMP/baseline-profiled"
           fi
       - name: Install perf
         run: |
@@ -185,7 +187,8 @@ jobs:
           lscpu | grep 'Model name'
           baseline=()
           if [ -d "$RUNNER_TEMP/baseline" ]; then
-            baseline=(--baseline "$RUNNER_TEMP/baseline-target/dist/examples/decode")
+            baseline=(--baseline "$RUNNER_TEMP/baseline-target/dist/examples/decode" \
+              --baseline-profiled "$RUNNER_TEMP/baseline-profiled/av1-measurement/examples/decode")
           fi
           python3 -I scripts/av1_corpus_speed.py run --files "$RUNNER_TEMP/media" \
             --candidate "$RUNNER_TEMP/candidate/dist/examples/decode" \

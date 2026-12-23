@@ -20,12 +20,30 @@ class Family(unittest.TestCase):
             ('coreav_av1::filter::restore', DECODER + 'filter.rs:3'),
         ]), 'kernel restoration: self_guided_filter')
 
+    def test_an_avx2_kernel_counts_for_the_module_it_is_named_after(self):
+        self.assertEqual(speed.family([
+            ('coreav_kernels_av1::simd::load::<u8>', KERNELS + 'simd.rs:9'),
+            ('coreav_kernels_av1::simd::inter::run::<u8, 3, 3>', KERNELS + 'simd/inter.rs:80'),
+        ]), 'kernel inter: run')
+        self.assertEqual(speed.family([
+            ('<coreav_kernels_av1::transform::Butterfly>::dct', KERNELS + 'transform.rs:80'),
+        ]), 'kernel transform: dct')
+        self.assertEqual(speed.family([
+            ('coreav_kernels_av1::simd::cdef::filter::{closure#0}', KERNELS + 'simd/cdef.rs:80'),
+        ]), 'kernel cdef: filter')
+
     def test_a_decoder_sample_goes_to_its_innermost_module(self):
         self.assertEqual(speed.family([
             ('coreav_av1::symbol::SymbolDecoder::read', DECODER + 'symbol.rs:7'),
             ('coreav_av1::tile::Tile<S>::block', DECODER + 'tile.rs:3'),
         ]), 'decoder symbol')
         self.assertEqual(speed.family([('memcpy', '??:0')]), 'other')
+
+    def test_a_library_sample_names_its_file(self):
+        self.assertEqual(speed.library('    7f12ab [unknown] (/usr/lib/x86_64-linux-gnu/libc.so.6)'),
+                         'library libc.so.6: [unknown]')
+        self.assertEqual(speed.library('ffffffff81 clear_page_erms ([kernel.kallsyms])'),
+                         'library [kernel.kallsyms]: clear_page_erms')
 
     def test_reads_every_inlined_frame_of_each_address(self):
         self.assertEqual(speed.chains('0x10\nf\na.rs:1\ng\nb.rs:2\n0x20\nh\nc.rs:3\n'),
@@ -35,8 +53,8 @@ class Family(unittest.TestCase):
 class Summary(unittest.TestCase):
     def test_files_weigh_the_same(self):
         text = speed.summary([
-            {'seconds': {'candidate': 2.0, 'oracle': 1.0, 'baseline': 4.0}, 'profile': {'a': 1.0}},
-            {'seconds': {'candidate': 80.0, 'oracle': 10.0, 'baseline': 40.0}, 'profile': {'b': 1.0}},
+            {'seconds': {'candidate': 2.0, 'oracle': 1.0, 'baseline': 4.0}, 'profile': {'candidate': {'a': 1.0}}},
+            {'seconds': {'candidate': 80.0, 'oracle': 10.0, 'baseline': 40.0}, 'profile': {'candidate': {'b': 1.0}}},
         ])
         self.assertIn('candidate / oracle: geometric mean 4.0000', text)
         self.assertIn('candidate / baseline: geometric mean 1.0000', text)

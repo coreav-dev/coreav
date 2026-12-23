@@ -5,16 +5,18 @@ target"). Reference numbers, not a bar.
 
     av1_corpus_speed.py run --files DIR --candidate BIN --profiled BIN
                             --ffmpeg PATH --ffprobe PATH --out FILE
-                            [--baseline BIN] [--packets N] [--repeats N]
+                            [--baseline BIN --baseline-profiled BIN]
+                            [--packets N] [--repeats N]
         Of each file whose default video stream is AV1, the first N packets
         are copied to an IVF file. Each arm decodes it `--repeats` times,
         the arms taking turns, all on one CPU: crates/coreav-backend-av1/examples/decode.rs
         built from the candidate and from the baseline, and
         `ffmpeg -threads 1 -f null` with its default AV1 decoder. An arm's
-        time is its fastest run. `--profiled` is the candidate with line
-        tables at fixed addresses, sampled once with `perf record`; each
-        sample goes to the kernel function the decoder called, or else to the
-        decoder's module. Files are named by their SHA-256.
+        time is its fastest run. `--profiled` and `--baseline-profiled` are
+        the same decoders with line tables at fixed addresses, each sampled
+        once with `perf record`; a sample goes to the kernel function the
+        decoder called, or else to the decoder's module. Files are named by
+        their SHA-256.
 
     av1_corpus_speed.py summarize --records DIR
         The geometric mean of each ratio, and each family's share of the
@@ -41,7 +43,7 @@ import test_oracle  # noqa: E402
 import thumbnail_oracle  # noqa: E402
 
 CPU = 1
-FRAME = re.compile(r'crates/coreav-(kernels-av1|av1)/src/(\w+)')
+FRAME = re.compile(r'crates/coreav-(kernels-av1|av1)/src/(?:simd/)?(\w+)')
 
 
 def pinned(command, **kwargs):
@@ -69,8 +71,9 @@ def family(frames):
         if not match:
             continue
         crate, module = match.groups()
-        name = re.sub(r'::<.*|<.*', '', name).rsplit('::', 1)[-1]
-        if crate == 'kernels-av1' and module != 'lib':
+        name = [word for word in re.findall(r'\w+', re.sub(r'::<.*>$', '', name))
+                if word != 'closure' and not word.isdigit()][-1]
+        if crate == 'kernels-av1' and module not in ('lib', 'simd'):
             kernel = f'kernel {module}: {name}'
         elif crate == 'av1' and decoder is None:
             decoder = f'decoder {module}'
@@ -87,6 +90,13 @@ def chains(text):
         elif frames is not None:
             frames.append((line, next(lines, '')))
     return found
+
+
+def library(line):
+    """What a sample outside the decoder counts for, from its line of
+    `perf script`: address, symbol and file."""
+    match = re.fullmatch(r'\s*\w+\s+(.*?)\s*\(([^()]*)\)\s*', line)
+    return f'library {pathlib.PurePath(match[2]).name}: {match[1]}' if match else 'library'
 
 
 def profile(binary, stream, work):
@@ -111,8 +121,7 @@ def profile(binary, stream, work):
         if address in resolved:
             counts[family(resolved[address])] += count
         else:
-            symbol = re.sub(r'[^\w]', ' ', names[address]).split()
-            counts['library ' + (symbol[1] if len(symbol) > 1 else '?')] += count
+            counts[library(names[address])] += count
     total = sum(counts.values())
     return {name: count / total for name, count in counts.most_common()}
 
@@ -156,10 +165,13 @@ def measure(path, work, args):
                 shown.add(int(output))
     if len(shown) != 1:
         raise SystemExit(f'the arms show {sorted(shown)} frames')
+    profiles = {'candidate': args.profiled}
+    if args.baseline_profiled:
+        profiles['baseline'] = args.baseline_profiled
     return {'width': video['width'], 'height': video['height'], 'format': video['pix_fmt'], 'frames': shown.pop(),
             'seconds': {name: min(t) for name, t in times.items()},
             'spread': {name: max(t) / min(t) for name, t in times.items()},
-            'profile': profile(args.profiled, stream, work)}
+            'profile': {name: profile(binary, stream, work) for name, binary in profiles.items()}}
 
 
 def geomean(values):
@@ -174,12 +186,15 @@ def summary(records):
         if ratios:
             lines.append(f'{a} / {b}: geometric mean {geomean(ratios):.4f}, median {statistics.median(ratios):.4f}, '
                          f'{min(ratios):.4f} to {max(ratios):.4f}')
-    lines += ['', '| Share | Where |', '|---|---|']
-    shares = collections.Counter()
-    for record in records:
-        for name, share in record['profile'].items():
-            shares[name] += share / len(records)
-    lines += [f'| {share:.2%} | {name} |' for name, share in shares.most_common() if share >= 0.002]
+    for arm in ('baseline', 'candidate'):
+        profiles = [r['profile'][arm] for r in records if arm in r['profile']]
+        if profiles:
+            shares = collections.Counter()
+            for shown in profiles:
+                for name, share in shown.items():
+                    shares[name] += share / len(profiles)
+            lines += ['', f'| Share of the {arm} | Where |', '|---|---|']
+            lines += [f'| {share:.2%} | {name} |' for name, share in shares.most_common() if share >= 0.002]
     return '\n'.join(lines)
 
 
@@ -197,6 +212,7 @@ def main():
     for name in ('files', 'candidate', 'profiled', 'ffmpeg', 'ffprobe', 'out'):
         p.add_argument('--' + name, required=True)
     p.add_argument('--baseline')
+    p.add_argument('--baseline-profiled')
     p.add_argument('--packets', type=int, default=60)
     p.add_argument('--repeats', type=int, default=3)
     p = commands.add_parser('summarize')
