@@ -236,10 +236,10 @@ On the corpus's 88 AV1 files (69 of 8-bit 4:2:0, 17 of 10-bit 4:2:0 and 2 of 10-
 
 | Decoder | Time over FFmpeg | Range over the files | Time over the scalar decoder |
 |---|---|---|---|
-| Scalar kernels | 24.1 | 2.0 to 76.5 | 1 |
-| AVX2 inter prediction, blends and CDEF | 6.3 | 1.0 to 16.2 | 0.26 (0.06 to 0.55) |
+| Scalar kernels | 24.5 | 2.2 to 62.8 | 1 |
+| AVX2 inter prediction, blends and CDEF | 6.3 | 1.1 to 16.1 | 0.26 (0.06 to 0.55) |
 
-The scalar decoder spends its time in block inter prediction (43%), CDEF (22%), the decoder's own filter control (8%), the inverse transforms (4%), loop restoration (4%), deblocking (2%) and the writes of predictions (1%). With the first AVX2 kernels the largest kernel families are the inverse transforms (15%), loop restoration (11%) and deblocking (8%). The shards ran on hosts with different CPUs, but each file's decoders ran in turn on one host.
+The scalar decoder spends its time in block inter prediction (43%), CDEF (22%), the decoder's own filter control (7%), the inverse transforms (4%), loop restoration (4%), deblocking (3%) and the writes of predictions (1%). With the first AVX2 kernels the largest kernel families are the inverse transforms (14%), loop restoration (11%) and deblocking (8%). Every decoder showed the same number of frames of each file. The shards ran on hosts with different CPUs, but each file's decoders ran in turn on one host.
 
 ## SIMD kernels
 
