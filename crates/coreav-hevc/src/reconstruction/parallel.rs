@@ -600,19 +600,7 @@ impl Frame {
         self.cells
             .get_mut(start / 4 * (width / 4)..end / 4 * (width / 4))
             .ok_or(Error::InvalidData("wpp_row_storage"))?
-            .fill(Cell {
-                mode: None,
-                motion: None,
-                skipped: false,
-                luma_residual: false,
-                depth: 0,
-                reconstructed: 0,
-                qp: 0,
-                slice: 0,
-                edges: 0,
-                transform_edges: 0,
-                protected: false,
-            });
+            .fill(Cell::empty());
         let columns = width.div_ceil(ctb);
         self.filter_ctus
             .get_mut(
@@ -842,6 +830,7 @@ fn decode_row(
         .syntax
         .independent_address
         .checked_add(1)
+        .filter(|slice| *slice <= Cell::MAX_SLICE)
         .ok_or(Error::InvalidData("intra_slice_address"))?;
     let mut cabac = Cabac::new(bytes, budget)?;
     for x in 0..width {
@@ -951,9 +940,9 @@ mod cache_tests {
                             plane.fill(255);
                         }
                         for cell in &mut frame.cells {
-                            cell.slice = 1;
-                            cell.reconstructed = 7;
-                            cell.mode = Some(coreav_kernels_hevc::IntraMode::new(34)?);
+                            cell.set_slice(1);
+                            cell.set_reconstructed(7);
+                            cell.set_mode(Some(coreav_kernels_hevc::IntraMode::new(34)?));
                         }
                         for ctu in &mut frame.filter_ctus {
                             ctu.seen = true;
@@ -965,7 +954,7 @@ mod cache_tests {
                         frame.reset_private(&source);
                         assert!(!frame.filtered && !frame.hash_seen && !frame.segment_closed);
                         assert_eq!(frame.next_ctu, 0);
-                        assert!(frame.cells.iter().all(|cell| cell.slice == 1));
+                        assert!(frame.cells.iter().all(|cell| cell.slice() == 1));
                         assert!(frame.filter_ctus.iter().all(|ctu| ctu.seen));
                         frame.reset_row(index)?;
                         let start = index.saturating_sub(1);
@@ -973,9 +962,9 @@ mod cache_tests {
                         for (at, cell) in frame.cells.iter().enumerate() {
                             let row = at / (64 * 64 / 16);
                             let reset = (start..end).contains(&row);
-                            assert_eq!(cell.slice == 0, reset);
-                            assert_eq!(cell.reconstructed == 0, reset);
-                            assert_eq!(cell.mode.is_none(), reset);
+                            assert_eq!(cell.slice() == 0, reset);
+                            assert_eq!(cell.reconstructed() == 0, reset);
+                            assert_eq!(cell.mode().is_none(), reset);
                         }
                         for (row, ctu) in frame.filter_ctus.iter().enumerate() {
                             assert_eq!(!ctu.seen, (start..end).contains(&row));

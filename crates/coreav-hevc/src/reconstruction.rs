@@ -2,8 +2,9 @@ use crate::dpb::References;
 use crate::intra::{IntraPicture, IntraPlane, IntraStats};
 use crate::scaling::Factors;
 use crate::{Error, PictureInfo, Result, SeiInfo, parser::SliceInput, picture_hash};
-use coreav_kernels_hevc::{self as kernels, BitDepth, IntraMode, MotionVector};
+use coreav_kernels_hevc::{self as kernels, BitDepth, MotionVector};
 
+mod cell;
 mod filter;
 mod inter;
 mod parallel;
@@ -13,6 +14,7 @@ mod rows;
 mod syntax;
 mod tiles;
 
+use cell::Cell;
 pub(crate) use parallel::Cache;
 #[cfg(test)]
 pub(crate) use parallel::WITHOUT_SPARES;
@@ -168,39 +170,6 @@ impl<'a> Memory<'a> {
         )?;
         data.resize(count, value);
         Ok(data)
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Cell {
-    mode: Option<IntraMode>,
-    motion: Option<Motion>,
-    skipped: bool,
-    luma_residual: bool,
-    depth: u8,
-    reconstructed: u8,
-    qp: i8,
-    slice: u32,
-    edges: u8,
-    transform_edges: u8,
-    protected: bool,
-}
-
-impl Cell {
-    const fn empty() -> Self {
-        Self {
-            mode: None,
-            motion: None,
-            skipped: false,
-            luma_residual: false,
-            depth: 0,
-            reconstructed: 0,
-            qp: 0,
-            slice: 0,
-            edges: 0,
-            transform_edges: 0,
-            protected: false,
-        }
     }
 }
 
@@ -395,8 +364,8 @@ impl RetainedPicture {
                 ReferencePlane::checked(plane, depth).unwrap()
             }),
             cells: vec![
-                Cell {
-                    mode: IntraMode::new(1).ok(),
+                Cell::from(cell::Fields {
+                    mode: kernels::IntraMode::new(1).ok(),
                     motion: None,
                     skipped: false,
                     luma_residual: false,
@@ -407,7 +376,7 @@ impl RetainedPicture {
                     edges: 0,
                     transform_edges: 0,
                     protected: false,
-                };
+                });
                 width * height / 16
             ],
             timestamp,
@@ -635,7 +604,7 @@ impl Frame {
         let ctb = 1 << self.info.ctb_log2;
         self.segment_closed
             && self.next_ctu == self.info.width.div_ceil(ctb) * self.info.height.div_ceil(ctb)
-            && self.cells.iter().all(|c| c.reconstructed == 7)
+            && self.cells.iter().all(|c| c.reconstructed() == 7)
     }
 
     pub(crate) fn hash(&mut self, sei: SeiInfo, fixed: usize, limit: usize) -> Result<usize> {
