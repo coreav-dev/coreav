@@ -14,6 +14,31 @@ pub(crate) enum Block<'a> {
 }
 
 impl Avx2 {
+    /// Reports whether any sample is above the bit depth's maximum.
+    pub(crate) fn exceeds(self, rows: &[&[u16]], depth: BitDepth) -> bool {
+        unsafe { exceeds(rows, depth.max_sample()) }
+    }
+
+    /// Asks for the cache lines of a block before filtering starts to wait for them one by one.
+    #[inline(always)]
+    pub(crate) fn prefetch(self, rows: &[&[u16]]) {
+        for row in rows {
+            let [Some(first), Some(last)] = [row.first(), row.last()] else {
+                continue;
+            };
+            unsafe {
+                _mm_prefetch::<_MM_HINT_T0>(core::ptr::from_ref(first).cast());
+                _mm_prefetch::<_MM_HINT_T0>(core::ptr::from_ref(last).cast());
+            }
+            if row.len() > 33 {
+                for line in row.iter().skip(32).step_by(32) {
+                    unsafe { _mm_prefetch::<_MM_HINT_T0>(core::ptr::from_ref(line).cast()) };
+                }
+            }
+        }
+    }
+
+    /// Filters source samples that fit `depth`.
     pub(crate) fn interpolate_block(
         self,
         sources: &[&[u16]],
@@ -40,9 +65,6 @@ impl Avx2 {
         let source_rows = height + y_filter.len().saturating_sub(1);
         if sources.len() != source_rows || sources.iter().any(|row| row.len() != source_width) {
             return Err(Error::Buffer);
-        }
-        if unsafe { exceeds(sources, depth.max_sample()) } {
-            return Err(Error::Sample);
         }
         let taps = Taps {
             x: pairs(x_filter),

@@ -1229,7 +1229,9 @@ mod tests {
             index: 0,
             info,
             depth: kernels::BitDepth::new(bits as u8)?,
-            planes: retained.planes,
+            planes: retained
+                .planes
+                .map(super::super::ReferencePlane::into_samples),
             cells: retained.cells,
             filter_ctus: vec![
                 Ctu {
@@ -1272,7 +1274,9 @@ mod tests {
         frame.info.ctb_log2 = ctb.trailing_zeros();
         frame.info.tiles = false;
         let retained = super::super::raster::tests::TestSink::new(frame.info).picture;
-        frame.planes = retained.planes;
+        frame.planes = retained
+            .planes
+            .map(super::super::ReferencePlane::into_samples);
         frame.cells = retained.cells;
         let count = width.div_ceil(ctb) * height.div_ceil(ctb);
         frame.next_ctu = count as u32;
@@ -1656,7 +1660,9 @@ mod tests {
                 index: 0,
                 info,
                 depth: kernels::BitDepth::new(bits as u8)?,
-                planes: retained.planes,
+                planes: retained
+                    .planes
+                    .map(super::super::ReferencePlane::into_samples),
                 cells: retained.cells,
                 filter_ctus: vec![Ctu {
                     seen: true,
@@ -1974,7 +1980,9 @@ mod tests {
         frame.info.ctb_log2 = ctb.trailing_zeros();
         frame.info.tiles = rng.chance(50);
         let retained = super::super::raster::tests::TestSink::new(frame.info).picture;
-        frame.planes = retained.planes;
+        frame.planes = retained
+            .planes
+            .map(super::super::ReferencePlane::into_samples);
         frame.cells = retained.cells;
         frame.reference = Some(ReferenceState {
             poc: 2,

@@ -73,15 +73,11 @@ impl<'a> ReferenceRead<'a> {
             .checked_add(1)
             .filter(|rows| *rows <= height)
             .ok_or(Error::InvalidData("inter_reference_rows"))?;
-        let length = rows.checked_mul(width).ok_or(Error::Limit("row_address"))?;
-        let data = picture
+        picture
             .planes
             .get(component)
-            .and_then(|plane| plane.get(..length))
-            .ok_or(Error::InvalidData("inter_reference_plane"))?;
-        Ok(coreav_kernels_hevc::RefPlane::prefix(
-            data, width, width, height, rows,
-        )?)
+            .ok_or(Error::InvalidData("inter_reference_plane"))?
+            .reference(width, height, rows)
     }
 
     pub(super) fn motion(&self, x: usize, y: usize) -> Result<MotionProbe> {

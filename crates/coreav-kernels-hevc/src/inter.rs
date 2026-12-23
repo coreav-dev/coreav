@@ -22,6 +22,7 @@ pub struct RefPlane<'a> {
     stride: usize,
     width: usize,
     height: usize,
+    checked: Option<BitDepth>,
     #[cfg(hevc_thread_diagnostics)]
     read_observer: Option<fn(usize, usize)>,
 }
@@ -53,9 +54,24 @@ impl<'a> RefPlane<'a> {
             stride,
             width,
             height,
+            checked: None,
             #[cfg(hevc_thread_diagnostics)]
             read_observer: None,
         })
+    }
+
+    /// States that every sample was already checked against `depth`, so interpolation at that
+    /// depth does not check its support again.
+    ///
+    /// A false statement gives wrong samples, never an access outside the plane.
+    #[doc(hidden)]
+    pub fn checked_for(mut self, depth: BitDepth) -> Self {
+        self.checked = Some(depth);
+        self
+    }
+
+    fn fits(&self, depth: BitDepth) -> bool {
+        self.checked == Some(depth)
     }
 
     #[cfg(hevc_thread_diagnostics)]
@@ -562,7 +578,9 @@ fn validate_support(
     };
     for y in support.rows() {
         let samples = row(y, support.first[0], support.last[0]).ok_or(Error::Buffer)?;
-        if crate::domain::exceeds(samples, config.depth.max_sample()) {
+        if !reference.fits(config.depth)
+            && crate::domain::exceeds(samples, config.depth.max_sample())
+        {
             return Err(Error::Sample);
         }
     }
@@ -718,13 +736,14 @@ fn interpolate_into(
                 };
                 *source = samples;
             }
-            return vector.interpolate_block(
-                sources.get(..height + taps).ok_or(Error::Buffer)?,
-                x_filter,
-                y_filter,
-                config.depth,
-                target.band(0, height)?,
-            );
+            let sources = sources.get(..height + taps).ok_or(Error::Buffer)?;
+            let output = target.band(0, height)?;
+            if reference.fits(config.depth) {
+                vector.prefetch(sources);
+            } else if vector.exceeds(sources, config.depth) {
+                return Err(Error::Sample);
+            }
+            return vector.interpolate_block(sources, x_filter, y_filter, config.depth, output);
         }
         if validate_support(config, reference, &support).is_err() {
             break 'vector target;

@@ -2483,7 +2483,7 @@ mod tests {
         }
         assert!(serial.complete());
         serial.finalize(0, usize::MAX)?;
-        let planes = sink.picture.planes.each_ref().map(|plane| plane.as_slice());
+        let planes = sink.picture.planes.each_ref().map(|plane| &**plane);
         use md5::{Digest, Md5};
         let hashes = planes.map(|plane| {
             let mut hash = Md5::new();
@@ -2787,10 +2787,7 @@ mod tests {
                     ..Default::default()
                 };
                 assert_eq!(
-                    producer.hash(
-                        hash,
-                        sink.picture.planes.each_ref().map(|plane| plane.as_slice())
-                    ),
+                    producer.hash(hash, sink.picture.planes.each_ref().map(|plane| &**plane)),
                     serial.hash(hash, 0, usize::MAX).map(|_| ())
                 );
                 let actual = sink.retain(producer.finish()?)?;

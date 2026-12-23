@@ -1104,6 +1104,54 @@ fn interior_blocks_match_scalar_and_equations_for_every_width_height_and_phase()
 }
 
 #[test]
+fn references_marked_as_checked_give_the_same_samples_and_only_at_their_depth() {
+    for bits in [8, 10] {
+        let depth = BitDepth::new(bits).unwrap();
+        let source: Vec<u16> = (0..80 * 80)
+            .map(|n: u32| (n.wrapping_mul(0x9e37_79b9) >> (32 - bits)) as u16)
+            .collect();
+        let reference = RefPlane::new(&source, 80, 80, 80).unwrap();
+        for component in [Component::Luma, Component::Chroma] {
+            for size in [2, 4, 8, 12, 16, 32] {
+                for origin in [0, 24, 80 - size] {
+                    for (px, py) in [(0, 0), (1, 0), (0, 2), (3, 1)] {
+                        let request = config(bits, component, origin, origin, px, py).unwrap();
+                        let [mut checked, mut scalar] = [(); 2].map(|()| vec![0; size * size]);
+                        interpolate_inter(
+                            request,
+                            reference.checked_for(depth),
+                            RectMut::new(&mut checked, size, size, size).unwrap(),
+                        )
+                        .unwrap();
+                        inter::interpolate_inter_scalar(
+                            request,
+                            reference,
+                            RectMut::new(&mut scalar, size, size, size).unwrap(),
+                        )
+                        .unwrap();
+                        assert_eq!(checked, scalar, "{bits}/{component:?}/{size}/{origin}");
+                    }
+                }
+            }
+        }
+    }
+    let source = [1023; 32 * 32];
+    let reference = RefPlane::new(&source, 32, 32, 32)
+        .unwrap()
+        .checked_for(BitDepth::new(10).unwrap());
+    let mut output = [7; 64];
+    assert_eq!(
+        interpolate_inter(
+            config(8, Component::Luma, 8, 8, 1, 1).unwrap(),
+            reference,
+            RectMut::new(&mut output, 8, 8, 8).unwrap(),
+        ),
+        Err(Error::Sample)
+    );
+    assert_eq!(output, [7; 64]);
+}
+
+#[test]
 fn fused_uni_prediction_matches_interpolation_then_rounding_everywhere() {
     let mut seed = 0x2f6b_1d93_u32;
     for bits in [8, 10] {
