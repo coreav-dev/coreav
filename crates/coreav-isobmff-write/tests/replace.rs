@@ -34,7 +34,7 @@ use coreav_isobmff_write::mux::{
 };
 use coreav_isobmff_write::{
     AudioReplacement, AudioSample, BoxDropReason, ExtractError, MatroskaRemuxError,
-    MatroskaRemuxOptions, MatroskaRemuxSummary, RemuxOptions, RemuxSummary, Replacement,
+    MatroskaRemuxOptions, MatroskaRemuxSummary, OwnEnd, RemuxOptions, RemuxSummary, Replacement,
     ReplacementSample, Replacements, remux_matroska, remux_matroska_replacing, remux_mp4,
     remux_mp4_replacing,
 };
@@ -93,7 +93,7 @@ impl Own {
                 height: self.height,
                 samples: &self.samples,
                 last_duration: self.last_duration,
-                own_timeline: false,
+                own_timeline: None,
                 data: SliceSource::new(&self.data),
             }),
             audio: None,
@@ -590,11 +590,15 @@ fn the_source_edits_own_gap_is_kept() {
 }
 
 /// Samples on the output's own timeline: the source's edit list does not
-/// move or lengthen them, and the time before the first frame is an empty
-/// edit.
+/// move or lengthen them, only shortens them when asked to, and the time
+/// before the first frame is an empty edit.
 #[test]
 fn a_replacement_on_its_own_timeline_leaves_the_source_edits() {
-    for edits in [vec![(500, -1), (2000, 512)], vec![]] {
+    let long = (vec![(500, -1), (2000, 512)], OwnEnd::LastFrame, None);
+    let none = (vec![], OwnEnd::SourceEdit, None);
+    let short = (vec![(500, 512)], OwnEnd::LastFrame, None);
+    let shortened = (vec![(500, 512)], OwnEnd::SourceEdit, Some(6400));
+    for (edits, own_end, shortened_to) in [long, none, short, shortened] {
         let source = offset_movie(edits);
         let mut own = own_samples(&source, 0);
         let first = own.samples.iter().map(|s| s.presentation_time).min();
@@ -606,7 +610,7 @@ fn a_replacement_on_its_own_timeline_leaves_the_source_edits() {
                 s.presentation_time += start - first;
             }
             let mut replacements = own.replacement();
-            replacements.video.as_mut().unwrap().own_timeline = true;
+            replacements.video.as_mut().unwrap().own_timeline = Some(own_end);
             let mut out = Vec::new();
             let result = remux_mp4_replacing(
                 SliceSource::new(&source),
@@ -641,7 +645,7 @@ fn a_replacement_on_its_own_timeline_leaves_the_source_edits() {
             };
             let ticks = i128::from(empty + segment) * scale / i128::from(movie.timescale);
             let end = start + last - first + i64::from(own.last_duration);
-            assert_eq!(ticks, i128::from(end));
+            assert_eq!(ticks, i128::from(shortened_to.unwrap_or(end)));
         }
     }
 }

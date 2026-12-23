@@ -63,7 +63,9 @@ fn audio(dir: &Path, file: &str) -> String {
 /// The seek times are on a frame, nearer the next frame, halfway to it and
 /// nearer the frame before; just below and at the times that round to the
 /// next video tick and audio sample; and less than a tick from halfway,
-/// where FFmpeg places the frame differently before and after `-i`.
+/// where FFmpeg places the frame differently before and after `-i`. The
+/// `-t` times end just before and after a frame, which FFmpeg cuts to a
+/// tick only when the first frame starts at time 0.
 #[test]
 fn seeks_match_the_pinned_ffmpeg() {
     let fixture = sources("match");
@@ -79,6 +81,13 @@ fn seeks_match_the_pinned_ffmpeg() {
         ("ten.mp4", "0.24", &["-frames:v", "1"]),
         ("ten.mp4", "0.24", &["-t", "0.3"]),
         ("ten.mp4", "0.24", &["-t", "1"]),
+        ("ten.mp4", "0.24", &["-an", "-t", "0.100001"]),
+        ("ten.mp4", "0.24", &["-t", "0.2"]),
+        ("ten.mp4", "0.24", &["-t", "0.200001"]),
+        ("ten.mp4", "0.2", &["-t", "0.200048"]),
+        ("ten.mp4", "0.2", &["-t", "0.200049"]),
+        ("ten.mp4", "0.26", &["-t", "0.200048"]),
+        ("ten.mp4", "0.26", &["-t", "0.200049"]),
         ("ten.mp4", "0.25", &["-frames:v", "3"]),
         ("ten.mp4", "0.249999", &["-frames:v", "3"]),
         ("ten.mp4", "0.250001", &["-frames:v", "3"]),
@@ -99,6 +108,8 @@ fn seeks_match_the_pinned_ffmpeg() {
         ("thirty.mp4", "0.21", &["-frames:v", "3"]),
         ("ntsc.mp4", "0.2", &["-frames:v", "3"]),
         ("ntsc.mp4", "1", &["-t", "0.5"]),
+        ("ntsc.mp4", "0.24", &["-t", "0.066733"]),
+        ("ntsc.mp4", "0.24", &["-t", "0.066734"]),
         ("ntsc.mp4", "0.05005", &["-frames:v", "2"]),
         ("ntsc.mp4", "0.06674", &["-frames:v", "2"]),
         ("ntsc.mp4", "0.06675", &["-frames:v", "2"]),

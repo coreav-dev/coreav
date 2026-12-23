@@ -1286,9 +1286,13 @@ encode early, where the pinned FFmpeg ends it:
   the video frames that start before D rounded to the nearest tick of the
   video's time base, and the first D seconds of audio, rounded to the
   nearest sample. After a seek, both count from S, with the frames at their
-  rounded times.
+  rounded times; when the first of them is not at time 0, D is not rounded
+  for the video.
 
-The video track's edit ends with its last kept frame. The source must be
+The video track's edit ends with its last kept frame or, without a seek,
+where the source's edit list ends the video, when that is sooner: a source
+whose edit ends inside its last frame keeps that end, as an encode of the
+whole source does. FFmpeg presents the whole frame. The source must be
 MP4 whose first presented video frame starts where its presentation
 starts, and whose audio, when selected, is encoded as AAC from a
 presentation that starts at zero with no empty edits. Both limits together,

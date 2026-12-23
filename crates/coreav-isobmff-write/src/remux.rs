@@ -17,7 +17,7 @@ use crate::mux::{
     audio_sample_entry, visual_sample_entry,
 };
 use crate::replace::{
-    ReplacementSample, Replacements, audio_edits, audio_edits_exact, durations, list_audio,
+    OwnEnd, ReplacementSample, Replacements, audio_edits, audio_edits_exact, durations, list_audio,
     roll_boxes, validate, validate_audio,
 };
 use crate::sanitize::{AUDIO_KEPT, EntryBox, Removed, VISUAL_KEPT, describe, entry_box, rewrite};
@@ -678,15 +678,20 @@ fn remux<S: Source, R: Source, W: Write>(
             .min()
             .ok_or_else(overflow)?;
         let source_first = match k.track.edit_list {
-            EditList::Simple { .. } if !r.own_timeline => {
+            EditList::Simple { .. } if r.own_timeline.is_none() => {
                 first_composition(&movie, k.track, &mut source, limits, &mut budget)?
             }
             _ => None,
         };
-        let planned = if r.own_timeline {
-            Some(ReplacedEdits::own(k.first_dts, p_min, end)?)
-        } else {
-            ReplacedEdits::plan(k.track, k.first_dts, p_min, source_first, end)?
+        let planned = match r.own_timeline {
+            Some(own) => {
+                let source = match (own, k.track.edit_list) {
+                    (OwnEnd::SourceEdit, EditList::Simple { segment, .. }) => Some(segment),
+                    _ => None,
+                };
+                Some(ReplacedEdits::own(k.first_dts, p_min, end, source)?)
+            }
+            None => ReplacedEdits::plan(k.track, k.first_dts, p_min, source_first, end)?,
         };
         // A switch would move the computed values of a fragmented source's
         // other tracks that round in the movie timescale (the plain remux
@@ -2236,13 +2241,17 @@ struct ReplacedEdits {
     extra: u64,
     media_time: i64,
     segment: Span,
+    /// The media ticks from `media_time` the media edit lasts at most.
+    cap: Option<u64>,
 }
 
 impl ReplacedEdits {
     /// The edits of [`Replacement::own_timeline`]: an empty edit up to the
     /// first frame's time `p_min`, then the media from that frame to `end`,
-    /// in output media ticks (the presentation time less `first`).
-    fn own(first: i64, p_min: i64, end: u64) -> Result<Self, Error> {
+    /// in output media ticks (the presentation time less `first`), but no
+    /// longer than `source` movie ticks when that is given and not 0, which
+    /// stands for an edit to the end of the media.
+    fn own(first: i64, p_min: i64, end: u64, source: Option<u64>) -> Result<Self, Error> {
         let media_time = p_min.checked_sub(first).ok_or_else(overflow)?;
         let (Ok(extra), Ok(before)) = (u64::try_from(p_min), u64::try_from(media_time)) else {
             return Err(unsupported(
@@ -2253,11 +2262,16 @@ impl ReplacedEdits {
             .checked_sub(before)
             .filter(|length| *length > 0)
             .ok_or(unsupported("nothing of the replacement is presented"))?;
+        let (segment, cap) = match source.filter(|ticks| *ticks > 0) {
+            Some(ticks) => (Span::Movie(ticks), Some(length)),
+            None => (Span::Media(length), None),
+        };
         Ok(Self {
             empty: 0,
             extra,
             media_time,
-            segment: Span::Media(length),
+            segment,
+            cap,
         })
     }
 
@@ -2336,6 +2350,7 @@ impl ReplacedEdits {
             extra,
             media_time,
             segment,
+            cap: None,
         }))
     }
 
@@ -2345,12 +2360,15 @@ impl ReplacedEdits {
             Span::Media(m) => Some(m),
             Span::Movie(_) => None,
         };
-        [Some(self.extra), media].into_iter().flatten().any(|v| {
-            u128::from(v)
-                .saturating_mul(u128::from(movie_timescale))
-                .checked_rem(u128::from(timescale))
-                .is_some_and(|r| r != 0)
-        })
+        [Some(self.extra), media, self.cap]
+            .into_iter()
+            .flatten()
+            .any(|v| {
+                u128::from(v)
+                    .saturating_mul(u128::from(movie_timescale))
+                    .checked_rem(u128::from(timescale))
+                    .is_some_and(|r| r != 0)
+            })
     }
 
     /// The edit list in `movie_timescale` ticks, `factor` times the
@@ -2364,12 +2382,18 @@ impl ReplacedEdits {
             .ok_or_else(overflow)?;
         let segment = match self.segment {
             Span::Media(m) => rescale(m, timescale, movie_timescale)?,
-            Span::Movie(s) => s
-                .checked_mul(u64::from(factor))
-                .ok_or_else(overflow)?
-                .checked_sub(extra)
-                .filter(|s| *s > 0)
-                .ok_or(unsupported("nothing of the replacement is presented"))?,
+            Span::Movie(s) => {
+                let s = s
+                    .checked_mul(u64::from(factor))
+                    .ok_or_else(overflow)?
+                    .checked_sub(extra)
+                    .filter(|s| *s > 0)
+                    .ok_or(unsupported("nothing of the replacement is presented"))?;
+                match self.cap {
+                    Some(cap) => s.min(rescale(cap, timescale, movie_timescale)?),
+                    None => s,
+                }
+            }
         };
         let mut list = Vec::with_capacity(2);
         if empty > 0 {

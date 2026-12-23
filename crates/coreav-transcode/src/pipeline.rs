@@ -36,7 +36,7 @@ use coreav_isobmff::{BufferedSource, FileSource, Rational, Source};
 use coreav_isobmff_write::mux::{Nclx, avc1_sample_entry};
 use coreav_isobmff_write::{
     AudioReplacement, ExtractError, MatroskaRemuxError, MatroskaRemuxOptions, MatroskaRemuxSummary,
-    Metadata, OnUnsupported, RemuxOptions, RemuxSummary, Replacement, ReplacementSample,
+    Metadata, OnUnsupported, OwnEnd, RemuxOptions, RemuxSummary, Replacement, ReplacementSample,
     Replacements, remux_matroska_replacing, remux_mp4_replacing,
 };
 use coreav_thumbnail::{Container, ThumbnailOptions, VideoStream};
@@ -894,7 +894,10 @@ fn execute<S: Source, W: Write>(
         height: completed.presentation_size.1,
         samples: &completed.samples,
         last_duration: completed.last_duration,
-        own_timeline: part,
+        own_timeline: part.then_some(match options.start {
+            Some(_) => OwnEnd::LastFrame,
+            None => OwnEnd::SourceEdit,
+        }),
         data,
     };
     let audio_description = audio
@@ -1251,12 +1254,20 @@ impl Presented {
         let keep = match limit {
             OutputLimit::Frames(frames) => usize::try_from(frames).unwrap_or(usize::MAX),
             OutputLimit::Duration(end) => {
-                // Frames that start before `end` rounded to the nearest tick,
-                // where the pinned FFmpeg cuts.
-                let ticks = ticks(end, time_base).ok_or_else(overflow)?.round();
+                // The pinned FFmpeg cuts at `end` rounded to the nearest
+                // tick when the first frame starts at 0, else at `end`.
+                let end = ticks(end, time_base).ok_or_else(overflow)?;
+                let end = match self.times.first() {
+                    Some(0) => Rational::from_int(end.round()),
+                    _ => end,
+                };
                 self.times
                     .iter()
-                    .take_while(|time| i128::from(**time) < ticks)
+                    .take_while(|time| {
+                        i128::from(**time)
+                            .checked_mul(i128::from(end.den))
+                            .is_some_and(|time| time < end.num)
+                    })
                     .count()
             }
         };

@@ -12,7 +12,7 @@ mod test_oracle;
 
 mod encoded_mp4;
 
-use encoded_mp4::{Fixture, ffmpeg, native, observed};
+use encoded_mp4::{Fixture, ffmpeg, movie_timing, native, observed};
 
 /// Sources whose audio frames line up with the video's end at different
 /// points: 10 and 30 frames a second beside 48 and 44.1 kHz AAC, audio
@@ -200,6 +200,36 @@ fn unmatched_limits_refuse_without_touching_the_destination() {
             std::fs::read(&output).unwrap(),
             b"kept",
             "{source} {options:?}"
+        );
+    }
+}
+
+/// A source whose edit ends inside its last frame: limits past its end keep
+/// that end, as an encode without a limit does.
+#[test]
+fn limits_past_the_end_keep_the_end_of_the_source_edit() {
+    let fixture = fixture("edit");
+    let dir = &fixture.0;
+    let mut source = std::fs::read(dir.join("ten.mp4")).unwrap();
+    let elst = source.windows(4).position(|kind| kind == b"elst").unwrap();
+    let duration = &mut source[elst + 12..elst + 16];
+    assert_eq!(*duration, 96_000u32.to_be_bytes());
+    duration.copy_from_slice(&93_600u32.to_be_bytes());
+    std::fs::write(dir.join("edit.mp4"), source).unwrap();
+    let limits: [&[&str]; 4] = [
+        &[],
+        &["-frames:v", "20"],
+        &["-frames:v", "100"],
+        &["-t", "4"],
+    ];
+    for options in limits {
+        let options = [&["-an"], options].concat();
+        let result = native(dir, &[], "edit.mp4", &options, "out.mp4");
+        assert!(result.status.success(), "{options:?}: {result:?}");
+        assert_eq!(
+            movie_timing(&dir.join("out.mp4")),
+            ["movie 39/20", "track 39/20", "edit 39/20 from 1/5"],
+            "{options:?}"
         );
     }
 }

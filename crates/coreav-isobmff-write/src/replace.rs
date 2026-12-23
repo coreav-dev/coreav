@@ -75,15 +75,25 @@ pub struct Replacement<'a, R> {
     /// Duration of the last sample (in decode order), in the units of the
     /// sample times; at least 1.
     pub last_duration: u32,
-    /// Whether the sample times count from the start of the output's
-    /// presentation, which then ends with the frame presented last, instead
-    /// of on the source's timeline (MP4 only): for samples that are part of
-    /// the source's. The source's edit list is not used, and no
-    /// presentation time may be negative.
-    pub own_timeline: bool,
+    /// `Some` when the sample times count from the start of the output's
+    /// presentation, which ends as it says, instead of on the source's
+    /// timeline (MP4 only): for samples that are part of the source's. The
+    /// source's edit list does not move them, and no presentation time may
+    /// be negative.
+    pub own_timeline: Option<OwnEnd>,
     /// The samples' bytes back to back from offset 0, in decode order (the
     /// transcoder's spool file). Bytes after the last sample are ignored.
     pub data: R,
+}
+
+/// Where the presentation of a [`Replacement::own_timeline`] ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnEnd {
+    /// With the frame presented last.
+    LastFrame,
+    /// With the frame presented last or, when that is sooner, after the
+    /// duration of the source's media edit: for the source's first samples.
+    SourceEdit,
 }
 
 /// The codec a replacement's sample entry type names.

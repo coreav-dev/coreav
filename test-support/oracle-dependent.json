@@ -95,6 +95,7 @@
   ],
   "crates/coreav-cli/tests/ffmpeg_encode_limits.rs": [
     "frame_and_time_limits_match_the_pinned_ffmpeg",
+    "limits_past_the_end_keep_the_end_of_the_source_edit",
     "unlimited_encodes_keep_their_decode_times",
     "unmatched_limits_refuse_without_touching_the_destination"
   ],
