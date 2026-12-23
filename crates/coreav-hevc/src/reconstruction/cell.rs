@@ -1,6 +1,7 @@
 //! Decoded state of one 4x4 luma block, packed into 16 bytes.
 
 use super::{Motion, MotionReference};
+use crate::{Error, Result};
 use coreav_kernels_hevc::{IntraMode, MotionVector};
 
 /// The values of one cell.
@@ -16,7 +17,7 @@ pub(super) struct Fields {
     pub(super) reconstructed: u8,
     /// Luma quantization parameter, -64 to 63.
     pub(super) qp: i8,
-    /// Number of the slice from 1 up to [`Cell::MAX_SLICE`], or 0 before the cell is decoded.
+    /// The slice's [`Cell::slice_number`], or 0 before the cell is decoded.
     pub(super) slice: u32,
     /// Prediction or transform block edges: bit 0 on the left, bit 1 above.
     pub(super) edges: u8,
@@ -81,7 +82,15 @@ const _: () = assert!(REFERENCES.shift + REFERENCES.width == u64::BITS);
 const _: () = assert!(size_of::<Cell>() == 16);
 
 impl Cell {
-    pub(super) const MAX_SLICE: u32 = (1 << SLICE.width) - 1;
+    const MAX_SLICE: u32 = (1 << SLICE.width) - 1;
+
+    /// The number that cells of the slice starting at `address` hold.
+    pub(super) fn slice_number(address: u32) -> Result<u32> {
+        address
+            .checked_add(1)
+            .filter(|number| *number <= Self::MAX_SLICE)
+            .ok_or(Error::InvalidData("intra_slice_address"))
+    }
 
     pub(super) const fn empty() -> Self {
         Self {
@@ -385,6 +394,15 @@ mod tests {
             }
         }
         assert_eq!(read(Cell::empty()), (None, None, [false; 3], [0; 4], 0, 0));
+    }
+
+    #[test]
+    fn slice_numbers_start_at_one_and_end_with_the_field() {
+        let refused = Err(Error::InvalidData("intra_slice_address"));
+        assert_eq!(Cell::slice_number(0), Ok(1));
+        assert_eq!(Cell::slice_number((1 << 21) - 2), Ok(Cell::MAX_SLICE));
+        assert_eq!(Cell::slice_number((1 << 21) - 1), refused);
+        assert_eq!(Cell::slice_number(u32::MAX), refused);
     }
 
     #[test]

@@ -826,12 +826,7 @@ fn decode_row(
         .get(range.clone())
         .ok_or(Error::InvalidData("intra_substream_range"))?;
     let width = input.layout.width as usize;
-    let slice = input
-        .syntax
-        .independent_address
-        .checked_add(1)
-        .filter(|slice| *slice <= Cell::MAX_SLICE)
-        .ok_or(Error::InvalidData("intra_slice_address"))?;
+    let slice = Cell::slice_number(input.syntax.independent_address)?;
     let mut cabac = Cabac::new(bytes, budget)?;
     for x in 0..width {
         if let Some(above) = index.checked_sub(1).and_then(|index| rows.get(index)) {

@@ -771,12 +771,7 @@ impl Frame {
             }
         }
         self.segment_closed = false;
-        let slice = input
-            .syntax
-            .independent_address
-            .checked_add(1)
-            .filter(|slice| *slice <= Cell::MAX_SLICE)
-            .ok_or(Error::InvalidData("intra_slice_address"))?;
+        let slice = Cell::slice_number(input.syntax.independent_address)?;
         let end = substreams.end;
         for (range_index, range) in ranges.iter().enumerate().take(end).skip(substreams.start) {
             let bytes = input
@@ -1122,7 +1117,7 @@ impl Walker<'_, '_, '_> {
     }
 
     fn initialize_cells(&mut self, area: Area, depth: u8, skipped: bool) -> Result<()> {
-        let mut template = Cell::from(Fields {
+        let template = Cell::from(Fields {
             mode: None,
             motion: None,
             skipped,
@@ -1136,18 +1131,14 @@ impl Walker<'_, '_, '_> {
             protected: false,
         });
         let side = area.side();
-        for (y, row) in self.cells_mut([area.x, area.y], [side, side])?.enumerate() {
+        for row in self.cells_mut([area.x, area.y], [side, side])? {
             if row
                 .iter()
                 .any(|cell| cell.slice() != 0 || cell.reconstructed() != 0)
             {
                 return Err(Error::InvalidData("intra_cu_overlap"));
             }
-            template.set_edges(u8::from(y == 0) << 1);
             row.fill(template);
-            if let Some(cell) = row.first_mut() {
-                cell.set_edges(cell.edges() | 1);
-            }
         }
         Ok(())
     }
@@ -3580,9 +3571,12 @@ mod tests {
     #[test]
     fn intra_reference_cells_match_uncached_neighbour_availability() -> Result<()> {
         for depth in [8, 10] {
-            for columns in [1, 2] {
+            for (columns, rows) in [(1, 1), (2, 1), (1, 2), (2, 2)] {
                 for constrained in [false, true] {
                     let mut fixture = fixture(32, 32, depth, true, columns)?;
+                    fixture.pps.tiles = columns * rows > 1;
+                    fixture.pps.tile_rows = rows;
+                    fixture.layout = Layout::new(&fixture.sps, &fixture.pps)?;
                     fixture.pps.constrained_intra = constrained;
                     let input = fixture.input(segment(&[], &[], &[]));
                     let mut frame = Frame::new(&input, 0, usize::MAX)?;
@@ -3893,6 +3887,41 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_coding_unit_cannot_start_on_decoded_cells() -> Result<()> {
+        let fixture = fixture(16, 16, 8, false, 1)?;
+        let input = fixture.input(segment(&[], &[], &[]));
+        let mut frame = Frame::new(&input, 0, usize::MAX)?;
+        let mut walker = Walker {
+            rows: crate::reconstruction::rows::SampleRows::full(),
+            frame: &mut frame,
+            input: &input,
+            location: fixture.layout.at_raster(0)?,
+            slice: 1,
+            dpb: None,
+            lists: Default::default(),
+        };
+        let last = Area {
+            x: 8,
+            y: 8,
+            log2: 3,
+        };
+        walker.initialize_cells(last, 1, false)?;
+        assert_eq!(
+            walker.initialize_cells(
+                Area {
+                    x: 0,
+                    y: 0,
+                    log2: 4,
+                },
+                0,
+                false,
+            ),
+            Err(Error::InvalidData("intra_cu_overlap"))
+        );
         Ok(())
     }
 
