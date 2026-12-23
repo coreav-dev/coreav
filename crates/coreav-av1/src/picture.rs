@@ -1,13 +1,20 @@
 //! The samples of a decoded frame, as the caller reads them.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
+use crate::error::Result;
 use crate::recon::Samples;
+use crate::stored::Stored;
+use crate::threads::Order;
 
 /// The samples of a decoded frame: its planes cropped to the frame's size.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Picture {
-    samples: Arc<Samples>,
+    stored: Arc<Stored>,
+    /// With threads, the number of the first frame after those this one is
+    /// given out after.
+    decoded: Option<(Arc<Order>, u64)>,
+    samples: OnceLock<Arc<Samples>>,
     sizes: [(usize, usize); 3],
     num_planes: usize,
     bit_depth: u8,
@@ -25,7 +32,8 @@ pub enum Row<'a> {
 impl Picture {
     /// The samples of a frame of `width` by `height` luma samples.
     pub(crate) fn new(
-        samples: Arc<Samples>,
+        stored: Arc<Stored>,
+        decoded: Option<(Arc<Order>, u64)>,
         width: usize,
         height: usize,
         subsampling: (bool, bool),
@@ -37,15 +45,45 @@ impl Picture {
             (height + usize::from(subsampling.1)) >> u8::from(subsampling.1),
         );
         Picture {
-            samples,
+            stored,
+            decoded,
+            samples: OnceLock::new(),
             sizes: [(width, height), chroma, chroma],
             num_planes,
             bit_depth,
         }
     }
 
-    pub(crate) fn samples(&self) -> &Arc<Samples> {
-        &self.samples
+    pub(crate) fn stored(&self) -> &Arc<Stored> {
+        &self.stored
+    }
+
+    #[cfg(test)]
+    pub(crate) fn samples(&self) -> Arc<Samples> {
+        self.stored.samples().unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Waits until the frame is decoded, with
+    /// [`Parser::with_threads`](crate::Parser::with_threads), and returns
+    /// the first error of the frames up to it in decoding order. The threads
+    /// stop with their parser: a frame they had not finished by then is an
+    /// error.
+    pub fn wait(&self) -> Result<()> {
+        if self.samples.get().is_some() {
+            return Ok(());
+        }
+        if let Some((order, end)) = &self.decoded {
+            order.wait(*end)?;
+        }
+        let samples = self.stored.samples()?;
+        self.samples.get_or_init(|| samples);
+        Ok(())
+    }
+
+    /// Whether [`Picture::wait`] returns without waiting.
+    pub fn is_ready(&self) -> bool {
+        let decoded = self.decoded.as_ref();
+        self.samples.get().is_some() || decoded.is_none_or(|(order, end)| order.is_finished(*end))
     }
 
     /// `BitDepth`.
@@ -66,13 +104,15 @@ impl Picture {
             .flatten()
     }
 
-    /// Row `y` of `plane`, or `None` outside the plane.
+    /// Row `y` of `plane`, or `None` outside the plane. Waits for the frame,
+    /// and is `None` when [`Picture::wait`] returns an error.
     pub fn row(&self, plane: usize, y: usize) -> Option<Row<'_>> {
         let (width, height) = self.size(plane)?;
         if y >= height {
             return None;
         }
-        Some(match &*self.samples {
+        self.wait().ok()?;
+        Some(match &**self.samples.get()? {
             Samples::Eight(p) => Row::Eight(p.row(plane, y, width)?),
             Samples::High(p) => Row::High(p.row(plane, y, width)?),
         })

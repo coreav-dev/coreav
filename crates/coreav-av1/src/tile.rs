@@ -3,15 +3,17 @@
 //! in `inter`), transform size and residual, the CDEF, delta and loop
 //! restoration syntax, with the CDF selection of 8.3.2.
 
+use std::ops::Range;
+
 pub(crate) use crate::blocks::ModeInfo;
-use crate::blocks::{LrUnit, TileBlocks};
+use crate::blocks::{FrameBlocks, LrUnit, TileBlocks};
 use crate::cdf::{Cdfs, DEFAULT_INTRA_FRAME_Y_MODE_CDF};
 use crate::error::{Error, LimitKind, Result};
 use crate::filter::restoration_units;
 use crate::frame::{FrameHeader, RestorationType, TxMode};
 use crate::mv::{Mv, NONE};
 use crate::palette::{ColorMap, MAP_SIZE, Palette, color_map_size};
-use crate::parsed::{ParsedBlock, ParsedSuperblock};
+use crate::parsed::{ParsedBlock, ParsedSuperblock, ParsedTransform, Superblock};
 use crate::recon::{Reconstruction, Samples, Scratch};
 use crate::refs::FrameReferences;
 use crate::sequence::SequenceHeader;
@@ -176,10 +178,7 @@ pub(crate) struct Tile<'a, S> {
     /// are read, in rows with a border of zeros (`coeffs::QUANT_SIZE`), and
     /// zeros between transform blocks.
     pub(crate) quant: Vec<u8>,
-    /// The coefficients of the superblock being parsed: for each transform
-    /// block the first `eob` in the order of its scan.
-    pub(crate) levels: Vec<i32>,
-    /// What the superblock being parsed leaves for reconstruction.
+    /// What the superblocks being parsed leave for reconstruction.
     pub(crate) parsed: ParsedSuperblock,
     /// `TxTypes` of the block being decoded, indexed by its 4x4 rows and
     /// columns from `MiRow` and `MiCol`.
@@ -208,6 +207,27 @@ pub(crate) struct TileFrame<'a> {
     pub(crate) refs: &'a FrameReferences,
 }
 
+/// The 4x4 rows and columns of a tile.
+struct TileArea {
+    rows: Range<usize>,
+    cols: Range<usize>,
+}
+
+impl TileArea {
+    fn new(hdr: &FrameHeader, tile_num: u32) -> TileArea {
+        let t = &hdr.tile_info;
+        let tile_cols = t.tile_cols.max(1);
+        let span = |starts: &[u32], i: u32, end: u32| {
+            let i = i as usize;
+            at(starts, i) as usize..at(starts, i + 1).min(end) as usize
+        };
+        TileArea {
+            rows: span(&t.mi_row_starts, tile_num / tile_cols, hdr.size.mi_rows),
+            cols: span(&t.mi_col_starts, tile_num % tile_cols, hdr.size.mi_cols),
+        }
+    }
+}
+
 /// Decodes the tile `tile_num` from `sd`, which holds its bytes, and
 /// reconstructs its blocks: `CurrentQIndex = base_q_idx`, then
 /// `decode_tile( )` (5.11.2), with the tile's own copy of the frame's CDF
@@ -227,92 +247,279 @@ pub(crate) fn decode_tile<S: Symbols>(
         cdfs,
         refs,
     } = frame;
-    let t = &hdr.tile_info;
-    let tile_cols = t.tile_cols.max(1);
-    let (tile_row, tile_col) = (
-        (tile_num / tile_cols) as usize,
-        (tile_num % tile_cols) as usize,
-    );
-    let mi_rows = hdr.size.mi_rows as usize;
-    let mi_cols = hdr.size.mi_cols as usize;
-    let edge = |starts: &[u32], i: usize| at(starts, i) as usize;
-    let planes = || std::array::from_fn(|_| vec![0u8; mi_cols + 32]);
-    let rows = || std::array::from_fn(|_| vec![0u8; mi_rows + 32]);
-    let palettes = |len: usize| {
-        let len = if hdr.allow_screen_content_tools {
-            len
-        } else {
-            0
-        };
-        filled(Some(len), [Palette::default(); 2])
-    };
-    let mut tile = Tile {
-        sd,
-        cdf: Box::new(cdfs.clone()),
-        intra_frame_y_mode_cdf: DEFAULT_INTRA_FRAME_Y_MODE_CDF,
-        seq,
-        hdr,
-        blocks,
-        refs,
-        mi_row_start: edge(&t.mi_row_starts, tile_row),
-        mi_row_end: edge(&t.mi_row_starts, tile_row + 1).min(mi_rows),
-        mi_col_start: edge(&t.mi_col_starts, tile_col),
-        mi_col_end: edge(&t.mi_col_starts, tile_col + 1).min(mi_cols),
-        mi_rows,
-        mi_cols,
-        num_planes: seq.color.num_planes(),
-        sub_x: usize::from(seq.color.subsampling_x),
-        sub_y: usize::from(seq.color.subsampling_y),
-        above_level: planes(),
-        above_dc: planes(),
-        left_level: rows(),
-        left_dc: rows(),
-        above_seg_pred: vec![0; mi_cols + 32],
-        left_seg_pred: vec![0; mi_rows + 32],
-        quant: vec![0; crate::coeffs::QUANT_SIZE],
-        levels: Vec::new(),
-        parsed: ParsedSuperblock::default(),
-        tx_types: [[0; 32]; 32],
-        above_palette: palettes(mi_cols)?,
-        left_palette: palettes(mi_rows)?,
-        color_map_y: [[0; MAP_SIZE]; MAP_SIZE],
-        color_map_uv: [[0; MAP_SIZE]; MAP_SIZE],
-        read_deltas: false,
-        current_q_index: i32::from(hdr.quantization.base_q_idx),
-        delta_lf: [0; FRAME_LF_COUNT],
-        ref_lr_wiener: [[WIENER_TAPS_MID; 2]; 3],
-        ref_sgr_xqd: [SGRPROJ_XQD_MID; 3],
-    };
-    tile.decode_tile(samples)?;
+    let mut scratch = Scratch::default();
+    scratch.start_frame(refs);
+    let mut tile = Tile::new(sd, seq, hdr, (blocks, cdfs, refs), tile_num)?;
+    tile.superblocks(|tile, at| {
+        let ends = (tile.mi_row_end, tile.mi_col_end);
+        Reconstruction::new((seq, hdr), tile.blocks, refs, ends, samples, &mut scratch)
+            .superblock(at, tile.parsed.superblock())?;
+        tile.parsed.clear();
+        Ok(())
+    })?;
     Ok((tile.sd, tile.cdf))
 }
 
-impl<S: Symbols> Tile<'_, S> {
-    /// `decode_tile( )` (5.11.2). The above contexts, `DeltaLF`,
-    /// `RefSgrXqd` and `RefLrWiener` start as the tile's construction set
-    /// them.
-    fn decode_tile(&mut self, samples: &mut Samples) -> Result<()> {
+/// The parsed tiles of a frame, whose reconstruction comes after them.
+#[derive(Default)]
+pub(crate) struct ParsedFrame {
+    records: ParsedSuperblock,
+    superblocks: Vec<Mark>,
+    /// What [`ParsedFrame::start`] allocated, for tests to check that it
+    /// was enough.
+    capacities: [usize; 5],
+}
+
+/// A superblock of a [`ParsedFrame`].
+struct Mark {
+    /// Its 4x4 position.
+    at: (usize, usize),
+    tile_num: u32,
+    /// Where its records end: blocks, transform blocks and coefficients.
+    ends: [usize; 3],
+    starts: [usize; 3],
+}
+
+impl ParsedFrame {
+    /// The most records a frame of `hdr` gives: blocks and transform blocks
+    /// of 4x4 samples, a coefficient for each sample of the transform blocks
+    /// and, with palettes, two color index maps.
+    fn capacities(seq: &SequenceHeader, hdr: &FrameHeader) -> [u64; 5] {
+        let (rows, cols) = (u64::from(hdr.size.mi_rows), u64::from(hdr.size.mi_cols));
+        let area = |rows: u64, cols: u64| {
+            let c = &seq.color;
+            let chroma = 2 * u64::from(!c.mono_chrome);
+            let shift = u32::from(c.subsampling_x) + u32::from(c.subsampling_y);
+            rows * cols + ((chroma * rows * cols) >> shift)
+        };
+        let samples = |mi: u64| (mi * MI_SIZE as u64).next_multiple_of(64);
+        let maps = if hdr.allow_screen_content_tools {
+            2 * samples(rows) * samples(cols)
+        } else {
+            0
+        };
+        [
+            rows * cols,
+            area(rows, cols),
+            area(samples(rows), samples(cols)),
+            maps,
+            rows.div_ceil(16) * cols.div_ceil(16),
+        ]
+    }
+
+    /// The bytes [`ParsedFrame::start`] makes room for.
+    pub(crate) fn bytes_for(seq: &SequenceHeader, hdr: &FrameHeader) -> u64 {
+        let sizes = [
+            size_of::<ParsedBlock>(),
+            size_of::<ParsedTransform>(),
+            size_of::<i32>(),
+            1,
+            size_of::<Mark>(),
+        ];
+        let capacities = ParsedFrame::capacities(seq, hdr);
+        capacities
+            .iter()
+            .zip(sizes)
+            .map(|(n, size)| n * size as u64)
+            .sum()
+    }
+
+    /// Makes room for every record of a frame of `hdr`, and no more, so that
+    /// parsing allocates nothing.
+    pub(crate) fn start(&mut self, seq: &SequenceHeader, hdr: &FrameHeader) -> Result<()> {
+        fn room<T>(records: &mut Vec<T>, len: u64) -> Result<()> {
+            let too_large = Error::Limit(LimitKind::Memory);
+            let len = usize::try_from(len).map_err(|_| too_large)?;
+            records.clear();
+            if records.capacity() != len {
+                *records = Vec::new();
+                records.try_reserve_exact(len).map_err(|_| too_large)?;
+            }
+            Ok(())
+        }
+        let [blocks, transforms, levels, maps, superblocks] = ParsedFrame::capacities(seq, hdr);
+        room(&mut self.records.blocks, blocks)?;
+        room(&mut self.records.transforms, transforms)?;
+        room(&mut self.records.levels, levels)?;
+        room(&mut self.records.color_maps, maps)?;
+        room(&mut self.superblocks, superblocks)?;
+        self.capacities = self.allocated();
+        Ok(())
+    }
+
+    fn allocated(&self) -> [usize; 5] {
+        let r = &self.records;
+        [
+            r.blocks.capacity(),
+            r.transforms.capacity(),
+            r.levels.capacity(),
+            r.color_maps.capacity(),
+            self.superblocks.capacity(),
+        ]
+    }
+
+    /// Parses the tile `tile_num` like [`decode_tile`], and keeps its records
+    /// instead of reconstructing its blocks.
+    pub(crate) fn parse_tile<S: Symbols>(
+        &mut self,
+        sd: S,
+        (seq, hdr): (&SequenceHeader, &FrameHeader),
+        (blocks, cdfs, refs): (&mut TileBlocks, &Cdfs, &FrameReferences),
+        tile_num: u32,
+    ) -> Result<(S, Box<Cdfs>)> {
+        let mut tile = Tile::new(sd, seq, hdr, (blocks, cdfs, refs), tile_num)?;
+        tile.parsed = core::mem::take(&mut self.records);
+        let ends = |p: &ParsedSuperblock| [p.blocks.len(), p.transforms.len(), p.levels.len()];
+        let mut starts = ends(&tile.parsed);
+        let superblocks = &mut self.superblocks;
+        let done = tile.superblocks(|tile, at| {
+            let ends = ends(&tile.parsed);
+            superblocks.push(Mark {
+                at,
+                tile_num,
+                starts: core::mem::replace(&mut starts, ends),
+                ends,
+            });
+            Ok(())
+        });
+        self.records = tile.parsed;
+        done.map(|()| (tile.sd, tile.cdf))
+    }
+
+    /// Orders the superblocks by rows of the frame, whatever their tiles.
+    pub(crate) fn order_by_rows(&mut self) {
+        debug_assert_eq!(self.capacities, self.allocated());
+        self.superblocks.sort_by_key(|mark| mark.at.0);
+    }
+
+    /// Reconstructs each row of superblocks in turn, then calls `row_done`
+    /// with the 4x4 row it ends at.
+    pub(crate) fn reconstruct(
+        &self,
+        headers: (&SequenceHeader, &FrameHeader),
+        blocks: &FrameBlocks,
+        refs: &FrameReferences,
+        samples: &mut Samples,
+        scratch: &mut Scratch,
+        mut row_done: impl FnMut(&mut Samples, usize) -> Result<()>,
+    ) -> Result<()> {
+        let (mi_rows, _) = blocks.mi_dims();
+        let sb_size4 = if headers.0.use_128x128_superblock {
+            32
+        } else {
+            16
+        };
+        for row in self.superblocks.chunk_by(|a, b| a.at.0 == b.at.0) {
+            for mark in row {
+                let area = TileArea::new(headers.1, mark.tile_num);
+                let ends = (area.rows.end, area.cols.end);
+                let tile = blocks
+                    .tile_at(mark.at.0, mark.at.1)
+                    .ok_or(Error::Invalid("a superblock outside the frame's tiles"))?;
+                Reconstruction::new(headers, tile, refs, ends, samples, scratch)
+                    .superblock(mark.at, self.superblock(mark))?;
+            }
+            let start = row.first().map_or(0, |mark| mark.at.0);
+            row_done(samples, (start + sb_size4).min(mi_rows))?;
+        }
+        Ok(())
+    }
+
+    fn superblock(&self, mark: &Mark) -> Superblock<'_> {
+        fn part<'a, T>(records: &'a [T], mark: &Mark, kind: usize) -> &'a [T] {
+            let (start, end) = (at(&mark.starts, kind), at(&mark.ends, kind));
+            records.get(start..end).unwrap_or_default()
+        }
+        Superblock {
+            blocks: part(&self.records.blocks, mark, 0),
+            transforms: part(&self.records.transforms, mark, 1),
+            levels: part(&self.records.levels, mark, 2),
+            color_maps: &self.records.color_maps,
+        }
+    }
+}
+
+impl<'a, S: Symbols> Tile<'a, S> {
+    fn new(
+        sd: S,
+        seq: &'a SequenceHeader,
+        hdr: &'a FrameHeader,
+        (blocks, cdfs, refs): (&'a mut TileBlocks, &Cdfs, &'a FrameReferences),
+        tile_num: u32,
+    ) -> Result<Self> {
+        let area = TileArea::new(hdr, tile_num);
+        let mi_rows = hdr.size.mi_rows as usize;
+        let mi_cols = hdr.size.mi_cols as usize;
+        let planes = || std::array::from_fn(|_| vec![0u8; mi_cols + 32]);
+        let rows = || std::array::from_fn(|_| vec![0u8; mi_rows + 32]);
+        let palettes = |len: usize| {
+            let len = if hdr.allow_screen_content_tools {
+                len
+            } else {
+                0
+            };
+            filled(Some(len), [Palette::default(); 2])
+        };
+        Ok(Tile {
+            sd,
+            cdf: Box::new(cdfs.clone()),
+            intra_frame_y_mode_cdf: DEFAULT_INTRA_FRAME_Y_MODE_CDF,
+            seq,
+            hdr,
+            blocks,
+            refs,
+            mi_row_start: area.rows.start,
+            mi_row_end: area.rows.end,
+            mi_col_start: area.cols.start,
+            mi_col_end: area.cols.end,
+            mi_rows,
+            mi_cols,
+            num_planes: seq.color.num_planes(),
+            sub_x: usize::from(seq.color.subsampling_x),
+            sub_y: usize::from(seq.color.subsampling_y),
+            above_level: planes(),
+            above_dc: planes(),
+            left_level: rows(),
+            left_dc: rows(),
+            above_seg_pred: vec![0; mi_cols + 32],
+            left_seg_pred: vec![0; mi_rows + 32],
+            quant: vec![0; crate::coeffs::QUANT_SIZE],
+            parsed: ParsedSuperblock::default(),
+            tx_types: [[0; 32]; 32],
+            above_palette: palettes(mi_cols)?,
+            left_palette: palettes(mi_rows)?,
+            color_map_y: [[0; MAP_SIZE]; MAP_SIZE],
+            color_map_uv: [[0; MAP_SIZE]; MAP_SIZE],
+            read_deltas: false,
+            current_q_index: i32::from(hdr.quantization.base_q_idx),
+            delta_lf: [0; FRAME_LF_COUNT],
+            ref_lr_wiener: [[WIENER_TAPS_MID; 2]; 3],
+            ref_sgr_xqd: [SGRPROJ_XQD_MID; 3],
+        })
+    }
+
+    /// `decode_tile( )` (5.11.2): parses each superblock after what `parsed`
+    /// holds, then calls `parsed` with its 4x4 position. The above contexts,
+    /// `DeltaLF`, `RefSgrXqd` and `RefLrWiener` start as the tile's
+    /// construction set them.
+    fn superblocks(
+        &mut self,
+        mut parsed: impl FnMut(&mut Self, (usize, usize)) -> Result<()>,
+    ) -> Result<()> {
         let sb_size = if self.seq.use_128x128_superblock {
             BLOCK_128X128
         } else {
             BLOCK_64X64
         };
         let sb_size4 = usize::from(at(&NUM_4X4_BLOCKS_WIDE, sb_size));
-        let mut scratch = Scratch::default();
         for r in (self.mi_row_start..self.mi_row_end).step_by(sb_size4) {
             self.clear_left_context();
             for c in (self.mi_col_start..self.mi_col_end).step_by(sb_size4) {
                 self.read_deltas = self.hdr.delta_q_present;
                 self.clear_cdef(r, c);
                 self.read_lr(r, c, sb_size);
-                self.parsed.clear();
-                self.levels.clear();
                 self.decode_partition(r, c, sb_size)?;
-                self.reconstruction(samples, &mut scratch).superblock(
-                    (r, c),
-                    &self.parsed,
-                    &self.levels,
-                )?;
+                parsed(self, (r, c))?;
             }
         }
         Ok(())
@@ -531,29 +738,6 @@ impl<S: Symbols> Tile<'_, S> {
             (self.sub_x, self.sub_y)
         } else {
             (0, 0)
-        }
-    }
-
-    /// The reconstruction of the tile's superblocks into `samples`.
-    fn reconstruction<'b>(
-        &'b self,
-        samples: &'b mut Samples,
-        scratch: &'b mut Scratch,
-    ) -> Reconstruction<'b> {
-        Reconstruction {
-            seq: self.seq,
-            hdr: self.hdr,
-            blocks: self.blocks,
-            refs: self.refs,
-            mi_row_end: self.mi_row_end,
-            mi_col_end: self.mi_col_end,
-            mi_rows: self.mi_rows,
-            mi_cols: self.mi_cols,
-            num_planes: self.num_planes,
-            sub_x: self.sub_x,
-            sub_y: self.sub_y,
-            samples,
-            scratch,
         }
     }
 

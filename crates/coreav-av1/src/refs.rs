@@ -4,10 +4,9 @@
 
 use std::sync::Arc;
 
-use crate::cdf::Cdfs;
 use crate::frame::{FilmGrain, FrameHeader, FrameType};
 use crate::mfmv::MotionField;
-use crate::recon::Samples;
+use crate::stored::Stored;
 use crate::tables::REF_SCALE_SHIFT;
 
 /// `NUM_REF_FRAMES`.
@@ -80,31 +79,6 @@ impl RefSlot {
 
 /// The eight slots.
 pub(crate) type RefSlots = [RefSlot; NUM_REF_FRAMES];
-
-/// What the reference frame update process (7.20) saves of a decoded frame
-/// beside its slot's header state, shared by every slot it refreshes.
-#[derive(Debug)]
-pub(crate) struct Stored {
-    /// `FrameStore`: the frame's samples after every in-loop process.
-    pub(crate) samples: Arc<Samples>,
-    /// The CDF arrays `save_cdfs` saves, counts included.
-    pub(crate) cdfs: Box<Cdfs>,
-    /// `SavedRefFrames` and `SavedMvs` at the odd rows and columns, the
-    /// only ones the decoding process reads: entry `y8 * (MiCols >> 1) + x8`
-    /// is the 4x4 block at row `2 * y8 + 1` and column `2 * x8 + 1`.
-    pub(crate) mvs: Vec<SavedMv>,
-    /// `SavedSegmentIds`, `MiRows` rows of `MiCols`.
-    pub(crate) segment_ids: Vec<u8>,
-}
-
-impl Stored {
-    /// The bytes it holds.
-    pub(crate) fn bytes(&self) -> u64 {
-        let rest =
-            size_of::<Cdfs>() + self.mvs.len() * size_of::<SavedMv>() + self.segment_ids.len();
-        self.samples.bytes() + rest as u64
-    }
-}
 
 /// A reference frame of the frame being decoded: the header state and the
 /// frame of the slot `ref_frame_idx` names.

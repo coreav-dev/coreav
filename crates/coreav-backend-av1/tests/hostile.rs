@@ -17,7 +17,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use coreav_backend_av1::{NativeAv1, NativeOptions};
-use coreav_decode::{Codec, CodecConfig, ConfigKind, Limits, Packet, Policy, StreamConfig};
+use coreav_decode::{
+    Codec, CodecConfig, ConfigKind, Error, ErrorKind, Limits, Packet, Policy, StreamConfig,
+};
 
 #[allow(dead_code, unused_imports, reason = "each test uses part of it")]
 mod support;
@@ -220,17 +222,23 @@ fn mutate(rng: &mut Rng, packets: &[Vec<u8>], pool: &[Vec<u8>]) -> Vec<Vec<u8>> 
     out
 }
 
-/// Sends every packet, receiving after each when `receive`; true when a
-/// call failed. After a failure every call must fail.
-fn hostile_run(packets: &[Vec<u8>], keyframes_only: bool, receive: bool, limits: &Limits) -> bool {
-    let backend = NativeAv1::with_options(NativeOptions { keyframes_only });
+/// Sends every packet, receiving after each when `receive`: the frames and
+/// the error of the call that failed. After a failure every call must fail.
+fn hostile_run(
+    packets: &[Vec<u8>],
+    options: NativeOptions,
+    receive: bool,
+    limits: &Limits,
+) -> (Vec<String>, Option<Error>) {
+    let mut frames = Vec::new();
+    let backend = NativeAv1::with_options(options);
     let Ok(opened) = coreav_decode::open(
         &StreamConfig::new(Codec::Av1),
         &Policy::default(),
         limits,
         &[&backend],
     ) else {
-        return true;
+        panic!("the backend opens every AV1 stream");
     };
     let mut decoder = opened.decoder;
     fn packet(data: &[u8], pts: i64) -> Packet<'_> {
@@ -242,38 +250,38 @@ fn hostile_run(packets: &[Vec<u8>], keyframes_only: bool, receive: bool, limits:
             discard: false,
         }
     }
-    let mut failed = false;
+    let mut failed = None;
     for (pts, data) in packets.iter().enumerate() {
-        failed = decoder.send_packet(&packet(data, pts as i64)).is_err();
-        while !failed && receive {
+        failed = decoder.send_packet(&packet(data, pts as i64)).err();
+        while failed.is_none() && receive {
             match decoder.receive_frame() {
-                Ok(Some(_)) => {}
+                Ok(Some(frame)) => frames.push(md5_hex(&frame)),
                 Ok(None) => break,
-                Err(_) => failed = true,
+                Err(e) => failed = Some(e),
             }
         }
-        if failed {
+        if failed.is_some() {
             break;
         }
     }
-    if !failed {
-        failed = decoder.send_eof().is_err();
-        while !failed {
+    if failed.is_none() {
+        failed = decoder.send_eof().err();
+        while failed.is_none() {
             match decoder.receive_frame() {
-                Ok(Some(_)) => {}
+                Ok(Some(frame)) => frames.push(md5_hex(&frame)),
                 Ok(None) => break,
-                Err(_) => failed = true,
+                Err(e) => failed = Some(e),
             }
         }
     }
-    if failed {
+    if failed.is_some() {
         for data in packets.iter().take(2) {
             assert!(decoder.send_packet(&packet(data, 0)).is_err());
             assert!(decoder.receive_frame().is_err());
         }
         assert!(decoder.send_eof().is_err());
     }
-    failed
+    (frames, failed)
 }
 
 #[test]
@@ -303,10 +311,25 @@ fn mutated_streams_fail_cleanly() {
         let receive = rng.below(4) != 0;
         let start = Instant::now();
         let result = catch_unwind(AssertUnwindSafe(|| {
-            hostile_run(&packets, keyframes_only, receive, &limits)
+            [1, 2 + rng.below(7)].map(|threads| {
+                let options = NativeOptions {
+                    keyframes_only,
+                    threads: Some(threads),
+                };
+                hostile_run(&packets, options, receive, &limits)
+            })
         }));
         worst = worst.max(start.elapsed());
-        failed += usize::from(result.unwrap_or_else(|_| panic!("run {run} panicked")));
+        let [one, many] = result.unwrap_or_else(|_| panic!("run {run} panicked"));
+        let kind = |outcome: &Option<Error>| outcome.as_ref().map(|e| e.kind);
+        let late = [&one.1, &many.1].map(|e| kind(e) == Some(ErrorKind::Timeout));
+        if receive && late == [false, false] {
+            assert!(one.0 == many.0, "run {run}");
+            let reason = |e: &Option<Error>| e.as_ref().map(|e| e.message.to_string());
+            assert_eq!(kind(&one.1), kind(&many.1), "run {run}");
+            assert_eq!(reason(&one.1), reason(&many.1), "run {run}");
+        }
+        failed += usize::from(one.1.is_some());
     }
     println!(
         "{runs} mutated streams of {} vectors: {failed} failed cleanly, the slowest in {worst:?}",

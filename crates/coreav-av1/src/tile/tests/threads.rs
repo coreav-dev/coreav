@@ -1,0 +1,169 @@
+//! Frames decoded at once give the frames, their order and the first error of
+//! one thread, whole streams and damaged ones, within any memory budget.
+
+use std::collections::VecDeque;
+
+use super::inter_streams::{Stream, damage, streams};
+use super::random_streams::rows;
+use super::{Rng, coverage};
+use crate::error::{Error, LimitKind};
+use crate::limits::Limits;
+use crate::parser::{Obu, Parser};
+use crate::picture::Picture;
+
+const THREADS: [usize; 4] = [2, 3, 8, 16];
+
+/// The rows of each frame `parser` gives out for `units` and the first
+/// error, holding as many pictures not waited for as it may.
+fn outcome(mut parser: Parser, units: &[Vec<u8>]) -> (Vec<Vec<String>>, Option<Error>) {
+    let mut held: VecDeque<Picture> = VecDeque::new();
+    let mut frames = Vec::new();
+    let mut take = |held: &mut VecDeque<Picture>, most: usize| {
+        while held.len() > most {
+            if let Some(picture) = held.pop_front() {
+                picture.wait()?;
+                frames.push(rows(&picture));
+            }
+        }
+        Ok(())
+    };
+    let mut error = None;
+    'units: for unit in units {
+        let mut rest = unit.as_slice();
+        while !rest.is_empty() {
+            match parser.read_obu(rest) {
+                Ok((obu, used)) => {
+                    if let Obu::FrameHeader { shown: Some(_) }
+                    | Obu::TileGroup { shown: Some(_), .. } = obu
+                    {
+                        held.push_back(parser.picture().unwrap().clone());
+                    }
+                    rest = &rest[used..];
+                }
+                Err(e) => {
+                    error = Some(e);
+                    break 'units;
+                }
+            }
+            if let Err(e) = take(&mut held, parser.frames_in_flight() - 1) {
+                error = Some(e);
+                break 'units;
+            }
+        }
+    }
+    let last = take(&mut held, 0).and_then(|()| parser.finish());
+    (frames, last.err().or(error))
+}
+
+fn within(budget: u64) -> Parser {
+    Parser::new(Limits {
+        max_memory_bytes: budget,
+        ..Limits::default()
+    })
+}
+
+fn same_at_every_count(units: &[Vec<u8>], budget: u64) -> Option<Error> {
+    let one = outcome(within(budget), units);
+    for threads in THREADS {
+        let many = outcome(within(budget).with_threads(threads), units);
+        assert!(many.0 == one.0, "{threads} threads, {:?}", one.1);
+        assert_eq!(many.1, one.1, "{threads} threads");
+    }
+    one.1
+}
+
+const ROOM: u64 = 8 << 30;
+
+#[test]
+fn threads_give_the_frames_of_one() {
+    for stream in streams(11, 40) {
+        assert_eq!(same_at_every_count(&stream.units, ROOM), None);
+    }
+}
+
+#[test]
+fn threads_give_the_first_error_of_one() {
+    let mut rng = Rng(0x7412_ead5_0000_0001);
+    let mut failed = 0;
+    for stream in streams(12, 24) {
+        for _ in 0..6 {
+            let mut units = stream.units.clone();
+            for _ in 0..1 + rng.below(4) {
+                damage(&mut rng, &mut units);
+            }
+            failed += usize::from(same_at_every_count(&units, ROOM).is_some());
+        }
+    }
+    assert!((40..144).contains(&failed), "{failed}");
+}
+
+#[test]
+fn a_smaller_budget_lowers_the_frames_in_flight_and_changes_nothing_else() {
+    let (mut refused, mut decoded, mut depths) = (0, 0, [0; 9]);
+    for stream in streams(13, 12) {
+        for shift in 0..12 {
+            match same_at_every_count(&stream.units, (64 << 20) >> shift) {
+                Some(Error::Limit(LimitKind::Memory)) => refused += 1,
+                error => {
+                    assert_eq!(error, None);
+                    decoded += 1;
+                }
+            }
+            let mut parser = within((64 << 20) >> shift).with_threads(8);
+            let first = &stream.units[0];
+            let mut rest = first.as_slice();
+            while let Ok((_, used)) = parser.read_obu(rest) {
+                rest = &rest[used..];
+                if rest.is_empty() {
+                    depths[parser.frames_in_flight()] += 1;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(refused > 0 && decoded > 0, "{refused} {decoded}");
+    assert!(depths[1] > 0 && depths[8] > 0, "{depths:?}");
+    assert!(depths[2..8].iter().any(|&n| n > 0), "{depths:?}");
+}
+
+/// Every reference read in runs of rows, whatever the threads would find.
+#[test]
+fn references_in_runs_of_rows_give_the_same_frames() {
+    let streams: Vec<Stream> = streams(14, 60);
+    coverage::take();
+    for stream in &streams {
+        let mut parser = within(ROOM);
+        parser.in_runs = true;
+        let (frames, error) = outcome(parser, &stream.units);
+        assert_eq!(error, None);
+        assert!(frames == stream.outputs);
+    }
+    let seen = coverage::take();
+    let [one, several] = seen.run_reads;
+    assert!(one > 500 && several > 200, "{seen:?}");
+    assert!(seen.scaled_predictions > 0, "{seen:?}");
+    assert!(seen.warps.iter().all(|&n| n > 0), "{seen:?}");
+}
+
+#[test]
+fn a_parser_dropped_with_frames_in_flight_stops_them() {
+    for stream in streams(15, 10) {
+        let mut parser = within(ROOM).with_threads(8);
+        let mut pictures = Vec::new();
+        for unit in &stream.units {
+            let mut rest = unit.as_slice();
+            while !rest.is_empty() {
+                let (_, used) = parser.read_obu(rest).unwrap();
+                pictures.extend(parser.picture().cloned());
+                rest = &rest[used..];
+            }
+        }
+        drop(parser);
+        for picture in &pictures {
+            assert!(picture.is_ready());
+            if picture.wait().is_err() {
+                assert!(picture.row(0, 0).is_none());
+            }
+        }
+    }
+}

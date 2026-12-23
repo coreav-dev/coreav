@@ -1,6 +1,6 @@
 //! Configuration padding does not change the decoded picture.
 
-use coreav_backend_av1::NativeAv1;
+use coreav_backend_av1::{NativeAv1, NativeOptions};
 use coreav_decode::{Backend, Codec, CodecConfig, ConfigKind, Limits, Packet, StreamConfig};
 
 #[test]
@@ -17,7 +17,11 @@ fn av1c_padding_does_not_discard_the_sequence_header() {
             }),
             ..StreamConfig::new(Codec::Av1)
         };
-        let mut decoder = NativeAv1::new().open(&stream, &Limits::default()).unwrap();
+        let backend = NativeAv1::with_options(NativeOptions {
+            threads: Some(1),
+            ..NativeOptions::default()
+        });
+        let mut decoder = backend.open(&stream, &Limits::default()).unwrap();
         decoder
             .send_packet(&Packet {
                 data: &sample,

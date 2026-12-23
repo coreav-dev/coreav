@@ -24,6 +24,7 @@ use crate::parser::{Obu, Parser};
 use crate::picture::Picture;
 use crate::recon::Samples;
 use crate::sequence::SequenceHeader;
+use crate::stored::Stored;
 use crate::symbol::tests::Encoder;
 use crate::symbol::{SymbolDecoder, Symbols};
 use coreav_kernels_av1::conformance_broken;
@@ -1014,7 +1015,8 @@ fn random_frames_read_back_to_the_samples_their_encoding_reconstructed() {
         let parser = read(&frame.stream);
         let c = &frame.seq.color;
         let expected = Picture::new(
-            frame.samples.into(),
+            Stored::of(frame.samples),
+            None,
             frame.hdr.size.upscaled_width as usize,
             frame.hdr.size.frame_height as usize,
             (c.subsampling_x, c.subsampling_y),
@@ -1039,7 +1041,8 @@ fn intrabc_frames_at_tile_and_format_edges_read_back_and_damaged_ones_never_pani
         let parser = read(&frame.stream);
         let c = &frame.seq.color;
         let expected = Picture::new(
-            frame.samples.into(),
+            Stored::of(frame.samples),
+            None,
             frame.hdr.size.upscaled_width as usize,
             frame.hdr.size.frame_height as usize,
             (c.subsampling_x, c.subsampling_y),

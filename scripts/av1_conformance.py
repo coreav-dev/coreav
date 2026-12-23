@@ -22,7 +22,8 @@ exits 1 on any problem. Python standard library only.
 
 A configuration is a reference command: the length-delimited format
 (Annex B) or not, an operating point, and whether every spatial layer is
-output. Each must give the reference MD5 of all its output frames; each
+output. It is decoded with one thread and with several, which must print
+the same. Each must give the reference MD5 of all its output frames; each
 frame must equal the oracle's in order, size, pixel format and MD5. An
 operating point the stream does not have selects operating point 0, so its
 reference MD5 must be that of operating point 0. The error streams have no
@@ -34,6 +35,7 @@ import argparse
 import collections
 import hashlib
 import json
+import os
 import pathlib
 import re
 import shlex
@@ -61,6 +63,8 @@ GROUPS = [f'profile{p}_{g}' for p in range(3) for g in JUDGED] + ['profile_switc
 ERROR_GROUPS = [f'profile{p}_error' for p in range(3)]
 TIMEOUT = 3600
 NATIVE_FAILURE = 1
+# The second decode of every configuration, at the threads of the host.
+THREADS = max(2, os.cpu_count() or 1)
 
 
 def fetch_range(start, length):
@@ -383,7 +387,19 @@ def run_native(native, stream, options):
         command.append('--no-film-grain')
     started = time.monotonic()
     result = subprocess.run(command, capture_output=True, timeout=TIMEOUT)
-    return result, time.monotonic() - started
+    seconds = time.monotonic() - started
+    threaded = subprocess.run([*command, '--threads', str(THREADS)], capture_output=True, timeout=TIMEOUT)
+    return result, seconds, threads_differ(result, threaded)
+
+
+def threads_differ(one, many):
+    """The problem of a decode with `THREADS` threads whose lines or exit
+    status are not those of one thread."""
+    if (one.returncode, one.stdout) == (many.returncode, many.stdout):
+        return []
+    lines = zip(one.stdout.decode().splitlines(), many.stdout.decode().splitlines())
+    first = next((i for i, (a, b) in enumerate(lines) if a != b), 'past the shorter output')
+    return [f'{THREADS} threads differ from one: exit status {many.returncode} for {one.returncode}, line {first}']
 
 
 def run(args):
@@ -424,8 +440,8 @@ def judge(s, path, native, ffmpeg):
     key = {'group': s['group'], 'stream': s['stream']}
     if s['error']:
         options = s['configurations'][0]
-        result, seconds = run_native(native, path, options)
-        problems = [] if result.returncode in (0, NATIVE_FAILURE) else [
+        result, seconds, differs = run_native(native, path, options)
+        problems = differs if result.returncode in (0, NATIVE_FAILURE) else [
             f'native exit status {result.returncode}: {result.stderr.decode(errors="replace")[-500:]}']
         return [{**key, 'command': options['command'], 'seconds': seconds, 'problems': problems}]
     decoded = {}
@@ -437,12 +453,12 @@ def judge(s, path, native, ffmpeg):
             op = 0
         variant = (options['annexb'], options['all_layers'], op)
         if variant not in decoded:
-            result, seconds = run_native(native, path, {**options, 'operating_point': op})
+            result, seconds, differs = run_native(native, path, {**options, 'operating_point': op})
             native_run = native_output(result.stdout.decode())
             frames = native_run['frames']
             if count is None:
                 count = max(native_run['operating_points'], default=1)
-            problems = []
+            problems = differs
             if result.returncode != 0:
                 problems.append(f'native exit status {result.returncode}: '
                                 f'{native_run["error"] or result.stderr.decode()[-500:]}')
@@ -469,7 +485,7 @@ def judge(s, path, native, ffmpeg):
         if options['md5'] not in (d['output'], d['output_luma']):
             problems.append(f'output MD5 {d["output"]}, reference {options["md5"]}')
             if 'without_grain' not in d:
-                plain, _ = run_native(native, path, {**options, 'operating_point': op, 'film_grain': False})
+                plain, *_ = run_native(native, path, {**options, 'operating_point': op, 'film_grain': False})
                 plain_run = native_output(plain.stdout.decode())
                 d['without_grain'] = (plain_run['output'], plain_run['output-luma'])
             detail = {'native_frames': d['native_frames'], 'oracle_frames': d['oracle_frames'],

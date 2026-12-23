@@ -19,6 +19,26 @@ pub struct NativeOptions {
     /// Decode key frames only: a temporal unit gives out a frame only when
     /// the last frame it shows is a decoded key frame.
     pub keyframes_only: bool,
+    /// Frames decoded at once, each on a thread of its own
+    /// ([`coreav_av1::Parser::with_threads`]); `None` takes the host's
+    /// cores, up to 16. The number is lowered, down to one, while the frames
+    /// in flight would not fit `Limits::max_memory_bytes`, and is one where
+    /// threads cannot be started. The frames and the error that ends the
+    /// stream are the same whatever the number, for a caller that receives
+    /// what is ready after each packet. With more than one, a frame
+    /// comes up to one packet per thread later, and the error of a packet
+    /// comes from [`Decoder::receive_frame`] after the frames before it.
+    pub threads: Option<usize>,
+}
+
+/// The most threads taken when the caller does not say how many.
+const MAX_HOST_THREADS: usize = 16;
+
+/// The threads to decode with where the caller does not say.
+fn host_threads() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(MAX_HOST_THREADS)
 }
 
 /// CoreAV's native AV1 backend, in the calling process.
@@ -81,16 +101,19 @@ impl Backend for NativeAv1 {
             max_memory_bytes: limits.max_memory_bytes,
         };
         let keyframes_only = self.options.keyframes_only;
+        let threads = self.options.threads.unwrap_or_else(host_threads).max(1);
         let parser = || {
-            let parser = Parser::new(own);
+            let parser = Parser::new(own).with_threads(threads);
             if keyframes_only {
                 parser.with_keyframes_only()
             } else {
                 parser
             }
         };
+        let first = parser();
         let mut decoder = NativeDecoder {
-            parser: parser(),
+            threads: first.frames_in_flight(),
+            parser: first,
             info: DecoderInfo {
                 backend: BackendKind::Native,
                 isolation: Isolation::InProcess,
@@ -99,12 +122,11 @@ impl Backend for NativeAv1 {
             limits: limits.clone(),
             deadline: limits.deadline(),
             color: stream.color,
-            ready: VecDeque::new(),
-            pending: 0,
-            pending_memory: 0,
+            units: VecDeque::new(),
             decoded: 0,
             keyframes_only,
             eof: false,
+            ended: None,
             failed: false,
         };
         // A sync sample carries its own sequence header; the record's copy
@@ -170,12 +192,44 @@ fn declared_bytes(traits: &StreamTraits, width: u32, height: u32) -> u64 {
     pixels.saturating_mul(sample * (8 + chroma_eighths)) / 8
 }
 
-/// A frame ready to be received, with its sample bytes and the heap
-/// memory it holds.
-struct Ready {
-    frame: Frame,
-    bytes: u64,
-    memory: u64,
+/// The frame a temporal unit gives out, to be received.
+struct Unit {
+    output: Output,
+    layout: Layout,
+    color: ColorInfo,
+    pts: Option<i64>,
+}
+
+enum Output {
+    /// A frame that may still be decoding.
+    Decoding(Av1Picture),
+    Ready(Frame),
+}
+
+impl Unit {
+    fn is_decoding(&self) -> bool {
+        matches!(self.output, Output::Decoding(_))
+    }
+
+    /// Whether [`Unit::frame`] returns without waiting.
+    fn is_ready(&self) -> bool {
+        match &self.output {
+            Output::Decoding(picture) => picture.is_ready(),
+            Output::Ready(_) => true,
+        }
+    }
+
+    /// The frame, once it is decoded, or the first error of the frames up to
+    /// it.
+    fn frame(self) -> Result<Frame, Error> {
+        match self.output {
+            Output::Decoding(picture) => {
+                picture.wait().map_err(codec_error)?;
+                convert(&picture, &self.layout, self.color, self.pts)
+            }
+            Output::Ready(frame) => Ok(frame),
+        }
+    }
 }
 
 struct NativeDecoder {
@@ -184,14 +238,19 @@ struct NativeDecoder {
     limits: Limits,
     deadline: Instant,
     color: ColorInfo,
-    ready: VecDeque<Ready>,
-    pending: u64,
-    pending_memory: u64,
+    threads: usize,
+    /// The units not received yet, those still decoding last.
+    units: VecDeque<Unit>,
     decoded: u64,
     keyframes_only: bool,
     eof: bool,
+    /// With threads, the error that ends the stream after `units`.
+    ended: Option<Error>,
     failed: bool,
 }
+
+/// The slots the queue starts with.
+const QUEUE_SLOTS: usize = 4;
 
 impl NativeDecoder {
     fn check(&self) -> Result<(), Error> {
@@ -206,9 +265,7 @@ impl NativeDecoder {
 
     fn fail(&mut self) {
         self.failed = true;
-        self.ready.clear();
-        self.pending = 0;
-        self.pending_memory = 0;
+        self.units.clear();
     }
 
     /// Reads the sequence headers and metadata of `configOBUs` and skips
@@ -229,33 +286,33 @@ impl NativeDecoder {
         Ok(())
     }
 
-    /// The bytes of memory the queue holds: its frames and its slots.
-    fn queue_memory(&self, extra_slots: usize) -> Result<u64, Error> {
-        self.ready
-            .capacity()
-            .max(self.ready.len() + extra_slots)
-            .checked_mul(size_of::<Ready>())
-            .and_then(|n| u64::try_from(n).ok())
-            .and_then(|n| n.checked_add(self.pending_memory))
+    /// The units a caller could have received: all but as many as the other
+    /// threads may still be decoding.
+    fn pending(&self) -> impl Iterator<Item = &Layout> {
+        let last = self.units.len().saturating_sub(self.threads - 1);
+        self.units.iter().take(last).map(|unit| &unit.layout)
+    }
+
+    /// The bytes of memory the pending units hold, with the queue's slots.
+    fn queue_memory(&self) -> Result<u64, Error> {
+        let slots = (self.pending().count() + 1).max(QUEUE_SLOTS) * size_of::<Unit>();
+        self.pending()
+            .try_fold(slots as u64, |sum, layout| sum.checked_add(layout.memory))
             .ok_or(limit("AV1 queue memory overflow"))
     }
 
     /// Reads the temporal unit `packet` and queues the last frame it shows.
     fn send(&mut self, packet: &Packet<'_>) -> Result<(), Error> {
-        self.check()?;
-        if self.eof {
-            return Err(invalid("a packet after the end of the stream"));
-        }
         self.limits.check_packet(packet)?;
         let mut rest = packet.data;
-        let mut shown: Option<Ready> = None;
+        let mut shown: Option<Unit> = None;
         while !rest.is_empty() {
             self.check()?;
-            let held = shown.as_ref().map_or(0, |s| s.memory);
+            let held = shown.as_ref().map_or(0, |s| s.layout.memory);
             let budget = self
                 .limits
                 .max_memory_bytes
-                .checked_sub(self.queue_memory(1)?)
+                .checked_sub(self.queue_memory()?)
                 .and_then(|n| n.checked_sub(held))
                 .ok_or(limit("pending AV1 frames exceed the memory budget"))?;
             self.parser.set_max_memory_bytes(budget);
@@ -281,47 +338,118 @@ impl NativeDecoder {
             let color = self
                 .color
                 .or(in_band(self.parser.sequence_header().map(|s| &s.color)));
-            let ready = convert(picture, &frame, color, packet.pts, &self.limits)?;
+            let layout = Layout::new(picture, &frame, &self.limits)?;
             let total = self
                 .parser
                 .held_bytes()
-                .checked_add(self.queue_memory(1)?)
-                .and_then(|n| n.checked_add(ready.memory))
+                .checked_add(self.queue_memory()?)
+                .and_then(|n| n.checked_add(layout.memory))
                 .ok_or(limit("AV1 memory overflow"))?;
             if total > self.limits.max_memory_bytes {
                 return Err(limit("AV1 frames exceed the memory budget"));
             }
-            shown = Some(ready);
+            let mut unit = Unit {
+                output: Output::Decoding(picture.clone()),
+                layout,
+                color,
+                pts: packet.pts,
+            };
+            if self.threads == 1 {
+                unit = ready(unit)?;
+            }
+            shown = Some(unit);
         }
-        if let Some(ready) = shown {
-            let decoded = self
+        if let Some(unit) = shown {
+            self.decoded = self
                 .decoded
-                .checked_add(ready.bytes)
+                .checked_add(unit.layout.bytes)
                 .filter(|n| *n <= self.limits.max_decoded_bytes)
                 .ok_or(limit("decoded AV1 frames exceed the output budget"))?;
-            let pending = self
-                .pending
-                .checked_add(ready.bytes)
-                .filter(|n| *n <= self.limits.max_pending_bytes)
-                .ok_or(limit("pending AV1 frames exceed the output budget"))?;
-            self.ready
+            self.units
                 .try_reserve(1)
                 .map_err(|_| limit("out of memory for pending AV1 frames"))?;
-            self.pending_memory = self
-                .pending_memory
-                .checked_add(ready.memory)
-                .ok_or(limit("AV1 memory overflow"))?;
-            self.ready.push_back(ready);
-            self.decoded = decoded;
-            self.pending = pending;
+            let bytes = unit.layout.bytes;
+            self.units.push_back(unit);
+            let pending = self
+                .pending()
+                .try_fold(0u64, |sum, layout| sum.checked_add(layout.bytes));
+            if pending.is_none_or(|n| n.max(bytes) > self.limits.max_pending_bytes) {
+                self.units.pop_back();
+                return Err(limit("pending AV1 frames exceed the output budget"));
+            }
         }
+        self.settle()?;
         self.check()
+    }
+
+    /// Waits for the units that decode with more frames after them than may
+    /// be in flight, so that no more pictures are held than the parser's
+    /// memory budget counts.
+    fn settle(&mut self) -> Result<(), Error> {
+        let decoding = self.units.iter().filter(|u| u.is_decoding()).count();
+        let first = self.units.len() - decoding;
+        for i in first..self.units.len() - decoding.min(self.parser.frames_in_flight() - 1) {
+            let rest = self.units.split_off(i);
+            let mut rest = rest.into_iter();
+            if let Some(unit) = rest.next() {
+                self.units.push_back(ready(unit)?);
+            }
+            self.units.extend(rest);
+        }
+        Ok(())
+    }
+}
+
+/// `unit` with its frame decoded and copied out.
+fn ready(unit: Unit) -> Result<Unit, Error> {
+    let (layout, color, pts) = (unit.layout, unit.color, unit.pts);
+    Ok(Unit {
+        output: Output::Ready(unit.frame()?),
+        layout,
+        color,
+        pts,
+    })
+}
+
+impl NativeDecoder {
+    /// The next frame, waiting for it when no packet follows.
+    fn receive(&mut self) -> Result<Option<Frame>, Error> {
+        let last = self.eof || self.ended.is_some();
+        if self.units.front().is_some_and(|u| last || u.is_ready())
+            && let Some(unit) = self.units.pop_front()
+        {
+            return unit.frame().map(Some);
+        }
+        if !last || !self.units.is_empty() {
+            return Ok(None);
+        }
+        match self.ended.take() {
+            Some(error) => Err(error),
+            None => self.parser.finish().map_err(codec_error).map(|()| None),
+        }
     }
 }
 
 impl Decoder for NativeDecoder {
     fn send_packet(&mut self, packet: &Packet<'_>) -> Result<(), Error> {
-        let result = self.send(packet);
+        let mut result = self.check();
+        if result.is_ok() && self.eof {
+            result = Err(invalid("a packet after the end of the stream"));
+        }
+        if result.is_ok() && self.ended.is_none() {
+            result = self.send(packet);
+            if self.threads > 1
+                && let Err(error) = result
+            {
+                if error.kind == ErrorKind::Timeout {
+                    self.fail();
+                    return Err(error);
+                }
+                let first = self.parser.finish().map_err(codec_error);
+                self.ended = Some(first.err().unwrap_or(error));
+                result = Ok(());
+            }
+        }
         if result.is_err() {
             self.fail();
         }
@@ -337,15 +465,11 @@ impl Decoder for NativeDecoder {
         Ok(())
     }
     fn receive_frame(&mut self) -> Result<Option<Frame>, Error> {
-        if let Err(error) = self.check() {
+        let result = self.check().and_then(|()| self.receive());
+        if result.is_err() {
             self.fail();
-            return Err(error);
         }
-        Ok(self.ready.pop_front().map(|ready| {
-            self.pending -= ready.bytes;
-            self.pending_memory -= ready.memory;
-            ready.frame
-        }))
+        result
     }
     fn info(&self) -> &DecoderInfo {
         &self.info
@@ -383,50 +507,82 @@ fn in_band(color: Option<&ColorConfig>) -> ColorInfo {
     }
 }
 
-/// Copies `picture`, the frame `shown`, into a packed frame.
+/// How a frame is packed.
+#[derive(Clone, Copy)]
+struct Layout {
+    format: PixelFormat,
+    width: u32,
+    height: u32,
+    /// The bytes of its samples, and of the heap memory it holds.
+    bytes: u64,
+    memory: u64,
+}
+
+impl Layout {
+    /// The layout of `picture`, the frame `shown`, which need not be decoded
+    /// yet, checked against the frame limits.
+    fn new(picture: &Av1Picture, shown: &Shown, limits: &Limits) -> Result<Layout, Error> {
+        let chroma = match (shown.mono_chrome, shown.subsampling_x, shown.subsampling_y) {
+            (true, _, _) => Chroma::Mono,
+            (false, true, true) => Chroma::Cs420,
+            (false, true, false) => Chroma::Cs422,
+            (false, false, false) => Chroma::Cs444,
+            (false, false, true) => return Err(invalid("AV1 subsampling of rows only")),
+        };
+        let format = PixelFormat::Yuv {
+            chroma,
+            depth: picture.bit_depth(),
+        };
+        if picture.planes() != format.plane_count() {
+            return Err(invalid("AV1 planes differ from the frame's format"));
+        }
+        let (width, height) = picture
+            .size(0)
+            .and_then(|(w, h)| Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?)))
+            .ok_or(invalid("AV1 frame size"))?;
+        let mut bytes = 0u64;
+        for plane in 0..format.plane_count() {
+            let rows = format
+                .plane_size(plane, width, height)
+                .map(|(_, rows)| u64::from(rows))
+                .zip(format.row_bytes(plane, width, height))
+                .and_then(|(rows, row)| rows.checked_mul(u64::try_from(row).ok()?))
+                .ok_or(limit("AV1 plane size overflow"))?;
+            bytes = bytes
+                .checked_add(rows)
+                .ok_or(limit("AV1 frame size overflow"))?;
+        }
+        limits.check_frame(width, height, bytes)?;
+        let memory = bytes
+            .checked_add((format.plane_count() * size_of::<Plane>()) as u64)
+            .ok_or(limit("AV1 memory overflow"))?;
+        Ok(Layout {
+            format,
+            width,
+            height,
+            bytes,
+            memory,
+        })
+    }
+}
+
+/// Copies `picture`, once decoded, into a packed frame.
 fn convert(
     picture: &Av1Picture,
-    shown: &Shown,
+    layout: &Layout,
     color: ColorInfo,
     pts: Option<i64>,
-    limits: &Limits,
-) -> Result<Ready, Error> {
-    let chroma = match (shown.mono_chrome, shown.subsampling_x, shown.subsampling_y) {
-        (true, _, _) => Chroma::Mono,
-        (false, true, true) => Chroma::Cs420,
-        (false, true, false) => Chroma::Cs422,
-        (false, false, false) => Chroma::Cs444,
-        (false, false, true) => return Err(invalid("AV1 subsampling of rows only")),
-    };
-    let format = PixelFormat::Yuv {
-        chroma,
-        depth: picture.bit_depth(),
-    };
-    if picture.planes() != format.plane_count() {
-        return Err(invalid("AV1 planes differ from the frame's format"));
-    }
-    let (width, height) = picture
-        .size(0)
-        .and_then(|(w, h)| Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?)))
-        .ok_or(invalid("AV1 frame size"))?;
-    let mut bytes = 0u64;
-    for plane in 0..format.plane_count() {
-        let rows = format
-            .plane_size(plane, width, height)
-            .map(|(_, rows)| u64::from(rows))
-            .zip(format.row_bytes(plane, width, height))
-            .and_then(|(rows, row)| rows.checked_mul(u64::try_from(row).ok()?))
-            .ok_or(limit("AV1 plane size overflow"))?;
-        bytes = bytes
-            .checked_add(rows)
-            .ok_or(limit("AV1 frame size overflow"))?;
-    }
-    limits.check_frame(width, height, bytes)?;
+) -> Result<Frame, Error> {
+    let Layout {
+        format,
+        width,
+        height,
+        ..
+    } = *layout;
     let mut planes = Vec::new();
     planes
         .try_reserve_exact(format.plane_count())
         .map_err(|_| limit("out of memory for AV1 plane descriptors"))?;
-    let mut memory = planes.capacity() * size_of::<Plane>();
     for plane in 0..format.plane_count() {
         let (columns, rows) = picture.size(plane).ok_or(invalid("AV1 plane size"))?;
         let row_bytes = format
@@ -450,18 +606,13 @@ fn convert(
                 _ => return Err(invalid("AV1 sample storage differs from its depth")),
             }
         }
-        memory += data.capacity();
         planes.push(Plane::new(data, row_bytes));
     }
     let pixels = Picture::new(width, height, format, planes)?;
-    Ok(Ready {
-        frame: Frame {
-            pts,
-            color,
-            pixels: Pixels::Cpu(pixels),
-        },
-        bytes,
-        memory: u64::try_from(memory).map_err(|_| limit("AV1 memory overflow"))?,
+    Ok(Frame {
+        pts,
+        color,
+        pixels: Pixels::Cpu(pixels),
     })
 }
 

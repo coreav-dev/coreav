@@ -6,7 +6,7 @@ target"). Reference numbers, not a bar.
     av1_corpus_speed.py run --files DIR --candidate BIN --profiled BIN
                             --ffmpeg PATH --ffprobe PATH --out FILE
                             [--baseline BIN --baseline-profiled BIN]
-                            [--packets N] [--repeats N]
+                            [--packets N] [--repeats N] [--threads N,N]
         Of each file whose default video stream is AV1, the first N packets
         are copied to an IVF file. Each arm decodes it `--repeats` times,
         the arms taking turns, all on one CPU: crates/coreav-backend-av1/examples/decode.rs
@@ -20,7 +20,8 @@ target"). Reference numbers, not a bar.
         the same decoders with line tables at fixed addresses, each sampled
         once with `perf record`; a sample goes to the kernel function the
         decoder called, or else to the decoder's module. Files are named by
-        their SHA-256.
+        their SHA-256. Last, the candidate and FFmpeg decode the file with
+        each number of `--threads`, on every CPU and taking turns.
 
     av1_corpus_speed.py summarize --records DIR
         The geometric mean of each ratio, and each family's share of the
@@ -62,8 +63,8 @@ def seconds(command):
     return time.perf_counter() - started, result.stdout
 
 
-def oracle_command(ffmpeg, stream):
-    return [ffmpeg, '-hide_banner', '-nostdin', '-loglevel', 'error', '-threads', '1', '-i', stream, '-map', '0:v:0',
+def oracle_command(ffmpeg, stream, threads=1):
+    return [ffmpeg, '-hide_banner', '-nostdin', '-loglevel', 'error', '-threads', str(threads), '-i', stream, '-map', '0:v:0',
             '-fps_mode', 'passthrough', '-f', 'null', '-']
 
 
@@ -74,6 +75,25 @@ def oracle_frames(ffmpeg, stream):
     command[command.index('null')] = 'framecrc'
     lines = pinned(command).stdout.decode().splitlines()
     return sum(1 for line in lines if line.strip() and not line.startswith('#'))
+
+
+def scaling(args, stream, frames):
+    """The seconds of the candidate and of FFmpeg at each number of threads,
+    on every CPU: the fastest of the runs."""
+    found = {}
+    for threads in args.threads:
+        arms = {'candidate': [args.candidate, '--threads', str(threads), stream],
+                'oracle': oracle_command(args.ffmpeg, stream, threads)}
+        times = {name: [] for name in arms}
+        for _ in range(args.repeats):
+            for name, command in arms.items():
+                started = time.perf_counter()
+                result = subprocess.run(list(map(str, command)), check=True, capture_output=True, timeout=3600)
+                times[name].append(time.perf_counter() - started)
+                if name == 'candidate' and int(result.stdout) != frames:
+                    raise SystemExit(f'{threads} threads show {int(result.stdout)} frames, one shows {frames}')
+        found[str(threads)] = {name: min(t) for name, t in times.items()}
+    return found
 
 
 def matched_frames(shown):
@@ -204,11 +224,33 @@ def measure(path, work, args):
             'spread': {name: max(t) / min(t) for name, t in times.items()},
             'instructions': {name: av1_speed.instructions(list(map(str, command)))
                              for name, command in arms.items() if name != 'oracle'},
-            'profile': {name: profile(binary, stream, work) for name, binary in profiles.items()}}
+            'profile': {name: profile(binary, stream, work) for name, binary in profiles.items()},
+            'scaling': scaling(args, stream, frames), 'cpus': os.cpu_count()}
 
 
 def geomean(values):
     return math.exp(statistics.fmean(map(math.log, values)))
+
+
+def scaling_summary(records):
+    """A row for each number of threads: the candidate's time over FFmpeg's at
+    the same number, and each one's over its own at the first."""
+    counts = list(records[0].get('scaling', {}))
+    if not counts:
+        return []
+    if any(list(r['scaling']) != counts for r in records):
+        raise SystemExit('the files were not all timed at the same numbers of threads')
+    cpus = sorted({r['cpus'] for r in records})
+    lines = ['', f'On {" and ".join(map(str, cpus))} CPUs:', '',
+             '| Threads | Candidate / oracle | Range | Candidate, of its first row | Oracle, of its first row |',
+             '|---|---|---|---|---|']
+    for count in counts:
+        over = [r['scaling'][count]['candidate'] / r['scaling'][count]['oracle'] for r in records]
+        own = [geomean([r['scaling'][count][arm] / r['scaling'][counts[0]][arm] for r in records])
+               for arm in ('candidate', 'oracle')]
+        lines.append(f'| {count} | {geomean(over):.4f} | {min(over):.4f} to {max(over):.4f} | '
+                     f'{own[0]:.4f} | {own[1]:.4f} |')
+    return lines
 
 
 def summary(records):
@@ -220,6 +262,7 @@ def summary(records):
         if ratios:
             lines.append(f'{unit}, {a} / {b}: geometric mean {geomean(ratios):.4f}, median {statistics.median(ratios):.4f}, '
                          f'{min(ratios):.4f} to {max(ratios):.4f}')
+    lines += scaling_summary(records)
     for arm in ('baseline', 'candidate'):
         profiles = [r['profile'][arm] for r in records if arm in r['profile']]
         if profiles:
@@ -259,6 +302,7 @@ def main():
     p.add_argument('--baseline-profiled')
     p.add_argument('--packets', type=int, default=60)
     p.add_argument('--repeats', type=int, default=3)
+    p.add_argument('--threads', type=lambda text: [int(n) for n in text.split(',')], default=[1, 4, 8])
     p = commands.add_parser('summarize')
     p.add_argument('--records', required=True)
     p.add_argument('--shards', type=int, required=True)

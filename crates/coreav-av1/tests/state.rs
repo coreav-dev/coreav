@@ -272,6 +272,42 @@ fn a_frame_obu_holds_every_tile() {
     assert!(p.read_obu(&partial).is_err());
 }
 
+/// One thread returns the error of a tile as it reads it; with threads it
+/// comes once the frame ends, also when its other tile groups are lost.
+#[test]
+fn a_bad_tile_of_a_frame_never_completed_is_reported_with_threads() {
+    let first_of_two = |tile: &[u8]| {
+        let mut p = Parser::new(Limits::default()).with_threads(2);
+        p.read_obu(&sequence(128)).unwrap();
+        p.read_obu(&obu(FRAME_HEADER, &payload(&header(0, true, false, 1, 2))))
+            .unwrap();
+        p.read_obu(&obu(TILE_GROUP, &[&[0x80], tile].concat()))
+            .unwrap();
+        p
+    };
+    let mut one = Parser::new(Limits::default());
+    one.read_obu(&still_sequence()).unwrap();
+    let error = one.read_obu(&still_frame(&[0x5a; 9])).unwrap_err();
+
+    let mut p = first_of_two(&[TILE]);
+    p.read_obu(&obu(TD, &[])).unwrap();
+    assert_eq!(p.finish(), Ok(()));
+
+    let mut p = first_of_two(&[0x5a; 9]);
+    p.read_obu(&obu(TD, &[])).unwrap();
+    assert_eq!(p.finish(), Err(error));
+    assert_eq!(p.read_obu(&obu(TD, &[])), Err(error));
+
+    assert_eq!(first_of_two(&[0x5a; 9]).finish(), Err(error));
+
+    let not_the_next = obu(TILE_GROUP, &[0x80, TILE]);
+    assert_eq!(first_of_two(&[0x5a; 9]).read_obu(&not_the_next), Err(error));
+    assert_eq!(
+        first_of_two(&[TILE]).read_obu(&not_the_next),
+        Err(Error::Invalid("tg_start is not the next tile"))
+    );
+}
+
 #[test]
 fn known_metadata_ends_in_its_trailing_bits() {
     let mut p = Parser::new(Limits::default());

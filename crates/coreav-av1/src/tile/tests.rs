@@ -22,6 +22,7 @@ mod adversarial;
 mod inter_streams;
 pub(crate) mod random_streams;
 mod screen_content;
+mod threads;
 
 /// Decodes the tile `tile_num` of a frame that reads no reference frame,
 /// from the default CDF arrays.
@@ -70,6 +71,9 @@ pub(crate) mod coverage {
         /// Inter frames and frames shown again given out with film grain
         /// (7.18.3).
         pub(crate) grain_outputs: u32,
+        /// Predictions from a reference in runs of rows: from one of them,
+        /// and from several.
+        pub(crate) run_reads: [u32; 2],
         /// Compound and inter-intra luma predictions by `compound_type`.
         pub(crate) blends: [u32; 5],
         /// Inter-intra luma predictions by `interintra_mode`.
@@ -191,6 +195,10 @@ pub(crate) mod coverage {
 
     pub(crate) fn grain_output() {
         update(|c| c.grain_outputs += 1);
+    }
+
+    pub(crate) fn run_read(several: bool) {
+        update(|c| c.run_reads[usize::from(several)] += 1);
     }
 
     /// The counts since the last call, which it clears.

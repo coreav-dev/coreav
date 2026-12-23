@@ -19,9 +19,10 @@ use crate::error::{Error, LimitKind, Result};
 use crate::frame::FrameHeader;
 use crate::mv::Mv;
 use crate::palette::color_map_size;
-use crate::parsed::{ParsedSuperblock, ParsedTransform};
+use crate::parsed::{ParsedTransform, Superblock};
 use crate::refs::FrameReferences;
 use crate::sequence::SequenceHeader;
+use crate::stored::View;
 use crate::tables::{
     AC_QLOOKUP, ANGLE_STEP, D67_PRED, DC_PRED, DC_QLOOKUP, H_PRED, IDTX, II_DC_PRED, II_H_PRED,
     II_SMOOTH_PRED, II_V_PRED, INTRA_FRAME, MI_SIZE, MODE_TO_ANGLE, PAETH_PRED, QM_OFFSET,
@@ -57,6 +58,14 @@ impl<P: Pixel> Planes<P> {
             stride: sizes.map(|s| s.0),
             rows: sizes.map(|s| s.1),
         })
+    }
+
+    fn empty() -> Self {
+        Planes {
+            data: Default::default(),
+            stride: [0; 3],
+            rows: [0; 3],
+        }
     }
 
     pub(crate) fn plane_mut(&mut self, plane: usize) -> Option<PlaneMut<'_, P>> {
@@ -126,6 +135,67 @@ impl<P: Pixel> Planes<P> {
         )
     }
 
+    /// A copy of the rows `rows` of each plane, the first of them row 0, or
+    /// `Error::Limit(LimitKind::Memory)` when it cannot be allocated.
+    pub(crate) fn copy_rows(&self, rows: [Range<usize>; 3]) -> Result<Self> {
+        let mut copy = Planes {
+            data: Default::default(),
+            stride: self.stride,
+            rows: [0; 3],
+        };
+        for (plane, ((data, height), rows)) in copy
+            .data
+            .iter_mut()
+            .zip(&mut copy.rows)
+            .zip(rows)
+            .enumerate()
+        {
+            if at(&self.rows, plane) == 0 {
+                continue;
+            }
+            *height = rows.len();
+            let from = self.rows(plane, rows).ok_or(ROWS_ERROR)?;
+            data.try_reserve_exact(from.len())
+                .map_err(|_| Error::Limit(LimitKind::Memory))?;
+            data.extend_from_slice(from);
+        }
+        Ok(copy)
+    }
+
+    /// Row `y` of `plane` to write.
+    pub(crate) fn row_mut(&mut self, plane: usize, y: usize) -> Option<&mut [P]> {
+        let stride = *self.stride.get(plane)?;
+        self.data
+            .get_mut(plane)?
+            .get_mut(y * stride..(y + 1) * stride)
+    }
+
+    /// Leaves `plane` with no row, and room in each for `width` samples and
+    /// for what the inter prediction kernels load past a block.
+    fn start_window(&mut self, plane: usize, width: usize) -> Option<()> {
+        self.data.get_mut(plane)?.clear();
+        *self.rows.get_mut(plane)? = 0;
+        *self.stride.get_mut(plane)? = width + LOADED_PAST;
+        Some(())
+    }
+
+    /// Appends the columns `cols` of row `y` of `plane` of `from`.
+    fn push_row(
+        &mut self,
+        plane: usize,
+        from: &Planes<P>,
+        y: usize,
+        cols: Range<usize>,
+    ) -> Option<()> {
+        let row = from.row(plane, y, cols.end)?.get(cols)?;
+        let data = self.data.get_mut(plane)?;
+        data.extend_from_slice(row);
+        let rows = self.rows.get_mut(plane)?;
+        *rows += 1;
+        data.resize(*rows * *self.stride.get(plane)?, P::default());
+        Some(())
+    }
+
     /// The samples of the rows `rows` of `plane`.
     pub(crate) fn rows(&self, plane: usize, rows: Range<usize>) -> Option<&[P]> {
         let stride = *self.stride.get(plane)?;
@@ -183,6 +253,11 @@ impl<P: Pixel> Planes<P> {
     }
 }
 
+/// The most samples a kernel loads past the columns a prediction reads.
+const LOADED_PAST: usize = 24;
+
+const ROWS_ERROR: Error = Error::Invalid("rows outside the frame");
+
 /// `CurrFrame`: 8-bit samples, or 10- and 12-bit ones.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Samples {
@@ -210,6 +285,49 @@ impl Samples {
             Samples::Eight(planes) => planes.bytes(),
             Samples::High(planes) => planes.bytes(),
         }
+    }
+
+    /// Each plane's row length and row count.
+    #[cfg(test)]
+    pub(crate) fn sizes(&self) -> [(usize, usize); 3] {
+        match self {
+            Samples::Eight(planes) => planes.sizes(),
+            Samples::High(planes) => planes.sizes(),
+        }
+    }
+
+    /// Planes of the same sample type with no sample.
+    pub(crate) fn empty(&self) -> Samples {
+        match self {
+            Samples::Eight(_) => Samples::Eight(Planes::empty()),
+            Samples::High(_) => Samples::High(Planes::empty()),
+        }
+    }
+
+    /// Makes `plane` a window of rows of `width` samples, none yet.
+    pub(crate) fn start_window(&mut self, plane: usize, width: usize) -> Result<()> {
+        match self {
+            Samples::Eight(planes) => planes.start_window(plane, width),
+            Samples::High(planes) => planes.start_window(plane, width),
+        }
+        .ok_or(ROWS_ERROR)
+    }
+
+    /// Appends the columns `cols` of row `y` of `plane` of `from` to the
+    /// window.
+    pub(crate) fn push_row(
+        &mut self,
+        plane: usize,
+        from: &Samples,
+        y: usize,
+        cols: Range<usize>,
+    ) -> Result<()> {
+        match (self, from) {
+            (Samples::Eight(window), Samples::Eight(from)) => window.push_row(plane, from, y, cols),
+            (Samples::High(window), Samples::High(from)) => window.push_row(plane, from, y, cols),
+            _ => None,
+        }
+        .ok_or(ROWS_ERROR)
     }
 
     /// The bytes of one row of every plane of a frame of `hdr`, upscaled when
@@ -336,6 +454,10 @@ pub(crate) struct Scratch {
     /// `LocalWarpParams` of the block being predicted when `LocalValid` is
     /// 1.
     pub(crate) local_warp: Option<[i64; 6]>,
+    /// What is final of each reference, from `LAST_FRAME` on.
+    pub(crate) views: Vec<View>,
+    /// The samples of a prediction that lie in several runs of rows.
+    pub(crate) window: Option<Samples>,
 }
 
 impl Default for Scratch {
@@ -348,6 +470,8 @@ impl Default for Scratch {
             mask: vec![0; 128 * 128],
             mask_stride: 0,
             local_warp: None,
+            views: Vec::new(),
+            window: None,
         }
     }
 }
@@ -372,19 +496,59 @@ pub(crate) struct Reconstruction<'a> {
     pub(crate) scratch: &'a mut Scratch,
 }
 
-impl Reconstruction<'_> {
+impl Scratch {
+    /// Reads the references `refs` from now on.
+    pub(crate) fn start_frame(&mut self, refs: &FrameReferences) {
+        self.end_frame();
+        self.views
+            .extend(refs.refs.iter().map(|r| View::new(&r.stored)));
+    }
+
+    /// Lets go of the references.
+    pub(crate) fn end_frame(&mut self) {
+        self.views.clear();
+        self.window = None;
+    }
+}
+
+impl<'a> Reconstruction<'a> {
+    /// The reconstruction of superblocks of the tile that `blocks` holds and
+    /// that ends at the 4x4 row and column of `ends`.
+    pub(crate) fn new(
+        (seq, hdr): (&'a SequenceHeader, &'a FrameHeader),
+        blocks: &'a TileBlocks,
+        refs: &'a FrameReferences,
+        ends: (usize, usize),
+        samples: &'a mut Samples,
+        scratch: &'a mut Scratch,
+    ) -> Self {
+        Reconstruction {
+            seq,
+            hdr,
+            blocks,
+            refs,
+            mi_row_end: ends.0,
+            mi_col_end: ends.1,
+            mi_rows: hdr.size.mi_rows as usize,
+            mi_cols: hdr.size.mi_cols as usize,
+            num_planes: seq.color.num_planes(),
+            sub_x: usize::from(seq.color.subsampling_x),
+            sub_y: usize::from(seq.color.subsampling_y),
+            samples,
+            scratch,
+        }
+    }
+
     /// Predicts and reconstructs the blocks of the superblock at the 4x4
-    /// position `(r, c)`, whose coefficients are `levels`.
+    /// position `(r, c)`.
     pub(crate) fn superblock(
         &mut self,
         (r, c): (usize, usize),
-        parsed: &ParsedSuperblock,
-        levels: &[i32],
+        parsed: Superblock<'_>,
     ) -> Result<()> {
         self.clear_block_decoded_flags(r, c, self.sb_mask() + 1);
-        let mut transforms = parsed.transforms.as_slice();
-        let mut levels = levels;
-        for parsed_block in &parsed.blocks {
+        let (mut transforms, mut levels) = (parsed.transforms, parsed.levels);
+        for parsed_block in parsed.blocks {
             let b = &parsed_block.block;
             self.compute_prediction(b)?;
             let (own, rest) = transforms
