@@ -894,6 +894,134 @@ fn add_motion(predictor: MotionVector, difference: MotionVector) -> MotionVector
     }
 }
 
+/// A reference that a prediction unit reads through one list.
+#[derive(Clone, Copy)]
+struct Source {
+    value: MotionReference,
+    identity: ReferenceIdentity,
+    #[cfg(hevc_thread_diagnostics)]
+    ctb_log2: u32,
+}
+
+/// The samples that a prediction unit covers in one component.
+#[derive(Clone, Copy)]
+struct ComponentBlock {
+    component: usize,
+    depth: kernels::BitDepth,
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+    plane_width: usize,
+    plane_height: usize,
+    #[cfg(hevc_thread_diagnostics)]
+    picture: u64,
+    #[cfg(hevc_thread_diagnostics)]
+    row: usize,
+}
+
+impl ComponentBlock {
+    fn new(frame: &super::Frame, pu: Pu, component: usize) -> Self {
+        let divisor = if component == 0 { 1 } else { 2 };
+        Self {
+            component,
+            depth: frame.depth,
+            x: pu.x / divisor,
+            y: pu.y / divisor,
+            width: pu.width / divisor,
+            height: pu.height / divisor,
+            plane_width: frame.info.width as usize / divisor,
+            plane_height: frame.info.height as usize / divisor,
+            #[cfg(hevc_thread_diagnostics)]
+            picture: frame.index,
+            #[cfg(hevc_thread_diagnostics)]
+            row: pu.y >> frame.info.ctb_log2,
+        }
+    }
+
+    /// Runs `predict` on the reference component, and releases the reference afterwards.
+    fn read<T>(
+        self,
+        dpb: &dyn crate::dpb::ReferenceProvider,
+        source: Source,
+        predict: impl FnOnce(
+            kernels::InterPrediction,
+            kernels::RefPlane<'_>,
+        ) -> core::result::Result<T, kernels::Error>,
+    ) -> Result<T> {
+        let config = kernels::InterPrediction {
+            depth: self.depth,
+            component: if self.component == 0 {
+                kernels::Component::Luma
+            } else {
+                kernels::Component::Chroma
+            },
+            x: self.x,
+            y: self.y,
+            motion: source.value.vector,
+        };
+        let guard = dpb.read_reference(
+            source.identity,
+            super::ReadSupport::Samples {
+                component: self.component,
+                last_row: config.last_row(self.plane_height, self.height),
+            },
+        )?;
+        let reference = guard.plane()?;
+        #[cfg(hevc_thread_diagnostics)]
+        let _row_read =
+            crate::thread_diagnostics::ReadGuard::new(crate::thread_diagnostics::ReadContext {
+                picture: self.picture,
+                row: self.row,
+                reference: source.identity,
+                reference_ctb_log2: source.ctb_log2,
+                scale: if self.component == 0 { 1 } else { 2 },
+            });
+        #[cfg(hevc_thread_diagnostics)]
+        let reference = reference.diagnostic_reads(crate::thread_diagnostics::sample_read);
+        Ok(predict(config, reference)?)
+    }
+}
+
+/// Predicts one component straight into the picture.
+fn predict_unweighted(
+    walker: &mut syntax::Walker<'_, '_, '_>,
+    dpb: &dyn crate::dpb::ReferenceProvider,
+    block: ComponentBlock,
+    sources: [Option<Source>; 2],
+) -> Result<()> {
+    let offset = (block.y * block.plane_width + block.x)
+        .checked_sub(walker.rows.offset(block.component, block.plane_width)?)
+        .ok_or(Error::InvalidData("inter_destination"))?;
+    let frame = &mut *walker.frame;
+    let destination = frame
+        .planes
+        .get_mut(block.component)
+        .and_then(|plane| plane.get_mut(offset..))
+        .ok_or(Error::InvalidData("inter_destination"))?;
+    let (width, height) = (block.width, block.height);
+    let output = kernels::RectMut::new(destination, block.plane_width, width, height)?;
+    let [first_values, second_values] = &mut frame.scratch.predictors;
+    let rows = &mut frame.scratch.residual;
+    match sources {
+        [Some(first), Some(second)] => {
+            let first = block.read(dpb, first, |config, reference| {
+                let size = [width, height];
+                kernels::predict_inter_first(config, reference, size, first_values, rows)
+            })?;
+            block.read(dpb, second, |config, reference| {
+                kernels::predict_inter_second(config, reference, first, output, second_values, rows)
+            })
+        }
+        [Some(source), None] | [None, Some(source)] => {
+            block.read(dpb, source, |config, reference| {
+                kernels::predict_inter_uni(config, reference, output, first_values, rows)
+            })
+        }
+        _ => Err(Error::InvalidData("inter_empty_motion")),
+    }
+}
+
 pub(super) fn predict(
     walker: &mut syntax::Walker<'_, '_, '_>,
     pu: Pu,
@@ -941,8 +1069,12 @@ pub(super) fn predict(
                 && picture.bit_depth == walker.frame.info.bit_depth;
             *sources
                 .get_mut(list)
-                .ok_or(Error::InvalidData("inter_reference_list"))? =
-                Some((value, reference, picture.ctb_log2));
+                .ok_or(Error::InvalidData("inter_reference_list"))? = Some(Source {
+                value,
+                identity: reference,
+                #[cfg(hevc_thread_diagnostics)]
+                ctb_log2: picture.ctb_log2,
+            });
             long_term |= reference.long_term;
             fractional_luma |= value.vector.x & 3 != 0 || value.vector.y & 3 != 0;
             fractional_chroma |= value.vector.x & 7 != 0 || value.vector.y & 7 != 0;
@@ -970,129 +1102,54 @@ pub(super) fn predict(
     }
     let mut weighted = false;
     for component in 0..3 {
-        let divisor = if component == 0 { 1 } else { 2 };
-        let width = pu.width / divisor;
-        let height = pu.height / divisor;
-        let plane_width = walker.frame.info.width as usize / divisor;
-        let plane_height = walker.frame.info.height as usize / divisor;
-        let x = pu.x / divisor;
-        let y = pu.y / divisor;
+        let block = ComponentBlock::new(walker.frame, pu, component);
+        let Some(parameters) = &inter.weights else {
+            predict_unweighted(walker, dpb, block, sources)?;
+            continue;
+        };
+        let ComponentBlock {
+            width,
+            height,
+            plane_width,
+            ..
+        } = block;
+        let frame = &mut *walker.frame;
         let mut weights = [None; 2];
         let mut nondefault = false;
-        let fused = inter.weights.is_none() && !matches!(motion, Motion::Bi(_));
         for (list, source) in sources.into_iter().enumerate() {
-            let Some((value, identity, _ctb_log2)) = source else {
+            let Some(source) = source else {
                 continue;
             };
-            let config = kernels::InterPrediction {
-                depth: walker.frame.depth,
-                component: if component == 0 {
-                    kernels::Component::Luma
-                } else {
-                    kernels::Component::Chroma
-                },
-                x,
-                y,
-                motion: value.vector,
-            };
-            let guard = dpb.read_reference(
-                identity,
-                super::ReadSupport::Samples {
-                    component,
-                    last_row: config.last_row(plane_height, height),
-                },
-            )?;
-            let reference = guard.plane()?;
-            #[cfg(hevc_thread_diagnostics)]
-            let _row_read =
-                crate::thread_diagnostics::ReadGuard::new(crate::thread_diagnostics::ReadContext {
-                    picture: walker.frame.index,
-                    row: pu.y >> walker.frame.info.ctb_log2,
-                    reference: identity,
-                    reference_ctb_log2: _ctb_log2,
-                    scale: divisor,
-                });
-            #[cfg(hevc_thread_diagnostics)]
-            let reference = reference.diagnostic_reads(crate::thread_diagnostics::sample_read);
-            if fused {
-                let offset = (y * plane_width + x)
-                    .checked_sub(walker.rows.offset(component, plane_width)?)
-                    .ok_or(Error::InvalidData("inter_destination"))?;
-                let frame = &mut *walker.frame;
-                let destination = frame
-                    .planes
-                    .get_mut(component)
-                    .and_then(|plane| plane.get_mut(offset..))
-                    .ok_or(Error::InvalidData("inter_destination"))?;
-                kernels::predict_inter_uni(
-                    config,
-                    reference,
-                    kernels::RectMut::new(destination, plane_width, width, height)?,
-                    frame
-                        .scratch
-                        .predictors
-                        .get_mut(list)
-                        .ok_or(Error::InvalidData("inter_predictor"))?,
-                    &mut frame.scratch.residual,
-                )?;
-                continue;
-            }
-            kernels::interpolate_inter_with_rows(
-                config,
-                reference,
-                kernels::RectMut::new(
-                    walker
-                        .frame
-                        .scratch
-                        .predictors
-                        .get_mut(list)
-                        .ok_or(Error::InvalidData("inter_predictor"))?,
-                    width,
-                    width,
-                    height,
-                )?,
-                &mut walker.frame.scratch.residual,
-            )?;
-            if let Some(parameters) = &inter.weights {
-                let denom = *parameters
-                    .denominators
-                    .get(usize::from(component != 0))
-                    .ok_or(Error::InvalidData("inter_weight_denom"))?;
-                let weight = *parameters
-                    .lists
-                    .get(list)
-                    .and_then(|values| values.get(usize::from(value.index)))
-                    .and_then(|values| values.get(component))
-                    .ok_or(Error::InvalidData("inter_weight_index"))?;
-                *weights
-                    .get_mut(list)
-                    .ok_or(Error::InvalidData("inter_weight_list"))? = Some(
-                    kernels::PredictionWeight::new(denom, weight.weight, weight.offset)?,
-                );
-                nondefault |= weight.weight != 1 << denom || weight.offset != 0;
-            }
+            let values = frame
+                .scratch
+                .predictors
+                .get_mut(list)
+                .ok_or(Error::InvalidData("inter_predictor"))?;
+            let rows = &mut frame.scratch.residual;
+            block.read(dpb, source, |config, reference| {
+                let output = kernels::RectMut::new(values, width, width, height)?;
+                kernels::interpolate_inter_with_rows(config, reference, output, rows)
+            })?;
+            let denom = *parameters
+                .denominators
+                .get(usize::from(component != 0))
+                .ok_or(Error::InvalidData("inter_weight_denom"))?;
+            let weight = *parameters
+                .lists
+                .get(list)
+                .and_then(|values| values.get(usize::from(source.value.index)))
+                .and_then(|values| values.get(component))
+                .ok_or(Error::InvalidData("inter_weight_index"))?;
+            *weights
+                .get_mut(list)
+                .ok_or(Error::InvalidData("inter_weight_list"))? = Some(
+                kernels::PredictionWeight::new(denom, weight.weight, weight.offset)?,
+            );
+            nondefault |= weight.weight != 1 << denom || weight.offset != 0;
         }
-        if fused {
-            continue;
-        }
-        let frame = &mut walker.frame;
-        let predictors = &frame.scratch.predictors;
-        let a = kernels::Rect::new(
-            predictors
-                .first()
-                .ok_or(Error::InvalidData("inter_predictor"))?,
-            width,
-            width,
-            height,
-        )?;
-        let b = kernels::Rect::new(
-            predictors
-                .get(1)
-                .ok_or(Error::InvalidData("inter_predictor"))?,
-            width,
-            width,
-            height,
-        )?;
+        let [a, b] = &frame.scratch.predictors;
+        let a = kernels::Rect::new(a, width, width, height)?;
+        let b = kernels::Rect::new(b, width, width, height)?;
         if nondefault {
             let output =
                 kernels::RectMut::new(&mut frame.scratch.inter_output, width, width, height)?;
@@ -1102,7 +1159,7 @@ pub(super) fn predict(
                 Motion::Bi(_) => kernels::predict_bi(frame.depth, a, b, output)?,
             }
         }
-        let offset = y * plane_width + x;
+        let offset = block.y * plane_width + block.x;
         let offset = offset
             .checked_sub(walker.rows.offset(component, plane_width)?)
             .ok_or(Error::InvalidData("inter_destination"))?;

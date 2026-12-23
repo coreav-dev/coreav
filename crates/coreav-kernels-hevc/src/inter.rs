@@ -591,6 +591,93 @@ pub fn predict_inter_uni(
     )
 }
 
+/// The first of the two predictors that `predict_inter_second` averages.
+#[derive(Debug)]
+pub struct FirstPredictor<'a> {
+    values: &'a [i32],
+    width: usize,
+    height: usize,
+    depth: BitDepth,
+    #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
+    packed: bool,
+}
+
+/// Interpolates the first of two equally weighted predictors.
+///
+/// `predictor` must hold `width` times `height` values and `rows` at least 512; both may be
+/// overwritten, also on rejected inputs. The form of the held values is private.
+pub fn predict_inter_first<'a>(
+    config: InterPrediction,
+    reference: RefPlane<'_>,
+    [width, height]: [usize; 2],
+    predictor: &'a mut [i32],
+    rows: &mut [i32],
+) -> Result<FirstPredictor<'a>, Error> {
+    let length = width.checked_mul(height).ok_or(Error::Buffer)?;
+    let predictor = predictor.get_mut(..length).ok_or(Error::Buffer)?;
+    #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
+    if crate::simd::Avx2::detect().is_some() {
+        let output = RectMut::new(crate::simd::halves(predictor), width, width, height)?;
+        interpolate_into(config, reference, Target::First(output), true, None)?;
+        return Ok(FirstPredictor {
+            values: predictor,
+            width,
+            height,
+            depth: config.depth,
+            packed: true,
+        });
+    }
+    let output = RectMut::new(predictor, width, width, height)?;
+    interpolate_inter_with_rows(config, reference, output, rows)?;
+    Ok(FirstPredictor {
+        values: predictor,
+        width,
+        height,
+        depth: config.depth,
+        #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
+        packed: false,
+    })
+}
+
+/// Interpolates a second predictor and averages, rounds and clips both to samples with H.265
+/// equation 8-264.
+///
+/// The result equals two calls of `interpolate_inter_with_rows` followed by `predict_bi`,
+/// including every rejection. `predictor` must hold the output's width times height values and
+/// `rows` at least 512; both may be overwritten. Output padding and outputs on rejected inputs
+/// are unchanged.
+pub fn predict_inter_second(
+    config: InterPrediction,
+    reference: RefPlane<'_>,
+    first: FirstPredictor<'_>,
+    output: RectMut<'_, u16>,
+    predictor: &mut [i32],
+    rows: &mut [i32],
+) -> Result<(), Error> {
+    let (width, height) = (first.width, first.height);
+    if output.width != width || output.height != height {
+        return Err(Error::Rectangle);
+    }
+    if config.depth != first.depth {
+        return Err(Error::BitDepth);
+    }
+    #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
+    if first.packed {
+        let held = Rect::new(crate::simd::halves_ref(first.values), width, width, height)?;
+        return interpolate_into(config, reference, Target::Second(output, held), true, None);
+    }
+    let length = first.values.len();
+    let predictor = predictor.get_mut(..length).ok_or(Error::Buffer)?;
+    let second = RectMut::new(predictor, width, width, height)?;
+    interpolate_inter_with_rows(config, reference, second, rows)?;
+    predict_bi(
+        config.depth,
+        Rect::new(first.values, width, width, height)?,
+        Rect::new(predictor, width, width, height)?,
+        output,
+    )
+}
+
 fn validate_support(
     config: InterPrediction,
     reference: RefPlane<'_>,
@@ -641,6 +728,10 @@ fn interpolate_then_round(
 enum Target<'a> {
     Predictor(RectMut<'a, i32>),
     Samples(RectMut<'a, u16>, &'a mut [i32]),
+    #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
+    First(RectMut<'a, i16>),
+    #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
+    Second(RectMut<'a, u16>, Rect<'a, i16>),
 }
 
 #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
@@ -658,30 +749,38 @@ impl Target<'_> {
         match self {
             Self::Predictor(output) => (output.width, output.height),
             Self::Samples(output, _) => (output.width, output.height),
+            #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
+            Self::First(output) => (output.width, output.height),
+            #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
+            Self::Second(output, _) => (output.width, output.height),
         }
     }
 
     #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
     fn band(&mut self, first: usize, rows: usize) -> Result<crate::simd::Block<'_>, Error> {
+        use crate::simd::Block;
+
+        fn part<'a, T>(
+            output: &'a mut RectMut<'_, T>,
+            first: usize,
+            rows: usize,
+        ) -> Result<RectMut<'a, T>, Error> {
+            let data = output.data.get_mut(first * output.stride..);
+            let data = data.ok_or(Error::Buffer)?;
+            RectMut::new(data, output.stride, output.width, rows)
+        }
         Ok(match self {
-            Self::Predictor(output) => crate::simd::Block::Predictor(RectMut::new(
-                output
-                    .data
-                    .get_mut(first * output.stride..)
-                    .ok_or(Error::Buffer)?,
-                output.stride,
-                output.width,
-                rows,
-            )?),
-            Self::Samples(output, _) => crate::simd::Block::Samples(RectMut::new(
-                output
-                    .data
-                    .get_mut(first * output.stride..)
-                    .ok_or(Error::Buffer)?,
-                output.stride,
-                output.width,
-                rows,
-            )?),
+            Self::Predictor(output) => Block::Predictor(part(output, first, rows)?),
+            Self::Samples(output, _) => Block::Samples(part(output, first, rows)?),
+            Self::First(output) => Block::First(part(output, first, rows)?),
+            Self::Second(output, held) => {
+                let data = held.data.get(first * held.stride..);
+                let data = data.ok_or(Error::Buffer)?;
+                Block::Second(
+                    part(output, first, rows)?,
+                    Rect::new(data, held.stride, held.width, rows)?,
+                )
+            }
         })
     }
 }
@@ -822,6 +921,10 @@ fn interpolate_into(
         Target::Predictor(output) => output,
         Target::Samples(samples, predictor) => {
             return interpolate_then_round(config, reference, samples, predictor, row_storage);
+        }
+        #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
+        Target::First(_) | Target::Second(..) => {
+            return validate_support(config, reference, &support).and(Err(Error::Buffer));
         }
     };
     validate_support(config, reference, &support)?;
