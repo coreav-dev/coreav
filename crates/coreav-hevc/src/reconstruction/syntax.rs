@@ -974,18 +974,40 @@ impl Walker<'_, '_, '_> {
         self.rows.cell(self.frame, x, y)
     }
 
-    fn protect(&mut self, area: Area) -> Result<()> {
-        for y in (area.y..area.y + area.side()).step_by(4) {
-            for x in (area.x..area.x + area.side()).step_by(4) {
-                let index = self.cell_index(x, y)?;
-                self.frame
-                    .cells
-                    .get_mut(index)
-                    .ok_or(Error::InvalidData("intra_cell_address"))?
-                    .protected = true;
+    /// Rows of the cells that cover a non-empty luma rectangle on the 4x4 grid.
+    pub(super) fn cells_mut(
+        &mut self,
+        [x, y]: [usize; 2],
+        [width, height]: [usize; 2],
+    ) -> Result<impl Iterator<Item = &mut [Cell]>> {
+        let first = self.cell_index(x, y)?;
+        let last = self.cell_index(x + width - 4, y + height - 4)?;
+        let columns = self.frame.info.width as usize / 4;
+        let cells = self
+            .frame
+            .cells
+            .get_mut(first..=last)
+            .ok_or(Error::InvalidData("intra_cell_address"))?;
+        Ok(cells
+            .chunks_mut(columns)
+            .filter_map(move |row| row.get_mut(..width / 4)))
+    }
+
+    #[inline(always)]
+    fn update_cells(&mut self, area: Area, mut update: impl FnMut(&mut Cell)) -> Result<()> {
+        let side = area.side();
+        for row in self.cells_mut([area.x, area.y], [side, side])? {
+            for cell in row {
+                update(cell);
             }
         }
         Ok(())
+    }
+
+    fn protect(&mut self, area: Area) -> Result<()> {
+        self.update_cells(area, |cell| {
+            cell.protected = true;
+        })
     }
 
     pub(super) fn neighbour(&self, x: Option<usize>, y: Option<usize>) -> Result<Option<Cell>> {
@@ -1005,12 +1027,16 @@ impl Walker<'_, '_, '_> {
         {
             return Ok(None);
         }
-        let raster = (y as u32 >> self.input.sps.ctb_log2) * self.input.layout.width
-            + (x as u32 >> self.input.sps.ctb_log2);
-        if (self.input.pps.tile_columns > 1 || self.input.pps.tile_rows > 1)
-            && self.input.layout.at_raster(raster)?.tile != self.location.tile
-        {
-            return Ok(None);
+        if self.input.pps.tile_columns > 1 || self.input.pps.tile_rows > 1 {
+            let ctb = [x, y].map(|position| position as u32 >> self.input.sps.ctb_log2);
+            let same_tile = ctb
+                .iter()
+                .zip(self.location.tile_origin)
+                .zip(self.location.tile_size)
+                .all(|((position, origin), size)| position.wrapping_sub(origin) < size);
+            if !same_tile {
+                return Ok(None);
+            }
         }
         Ok(Some(cell))
     }
@@ -1088,29 +1114,21 @@ impl Walker<'_, '_, '_> {
     }
 
     fn initialize_cells(&mut self, area: Area, depth: u8) -> Result<()> {
-        for y in (area.y..area.y + area.side()).step_by(4) {
-            for x in (area.x..area.x + area.side()).step_by(4) {
-                let index = self.cell_index(x, y)?;
-                let cell = self
-                    .frame
-                    .cells
-                    .get_mut(index)
-                    .ok_or(Error::InvalidData("intra_cell_address"))?;
+        let template = Cell {
+            depth,
+            qp: self.frame.qp.current as i8,
+            slice: self.slice,
+            ..Cell::empty()
+        };
+        let side = area.side();
+        for (y, row) in self.cells_mut([area.x, area.y], [side, side])?.enumerate() {
+            for (x, cell) in row.iter_mut().enumerate() {
                 if cell.slice != 0 || cell.reconstructed != 0 {
                     return Err(Error::InvalidData("intra_cu_overlap"));
                 }
                 *cell = Cell {
-                    mode: None,
-                    motion: None,
-                    skipped: false,
-                    luma_residual: false,
-                    depth,
-                    reconstructed: 0,
-                    qp: self.frame.qp.current as i8,
-                    slice: self.slice,
-                    edges: u8::from(x == area.x) | (u8::from(y == area.y) << 1),
-                    transform_edges: 0,
-                    protected: false,
+                    edges: u8::from(x == 0) | (u8::from(y == 0) << 1),
+                    ..template
                 };
             }
         }
@@ -1118,17 +1136,9 @@ impl Walker<'_, '_, '_> {
     }
 
     fn set_mode(&mut self, area: Area, mode: IntraMode) -> Result<()> {
-        for y in (area.y..area.y + area.side()).step_by(4) {
-            for x in (area.x..area.x + area.side()).step_by(4) {
-                let index = self.cell_index(x, y)?;
-                self.frame
-                    .cells
-                    .get_mut(index)
-                    .ok_or(Error::InvalidData("intra_cell_address"))?
-                    .mode = Some(mode);
-            }
-        }
-        Ok(())
+        self.update_cells(area, |cell| {
+            cell.mode = Some(mode);
+        })
     }
 
     fn luma_mode(
@@ -1275,16 +1285,9 @@ impl Walker<'_, '_, '_> {
             )?
         };
         if skipped {
-            for y in (area.y..area.y + area.side()).step_by(4) {
-                for x in (area.x..area.x + area.side()).step_by(4) {
-                    let index = self.cell_index(x, y)?;
-                    self.frame
-                        .cells
-                        .get_mut(index)
-                        .ok_or(Error::InvalidData("inter_cell"))?
-                        .skipped = true;
-                }
-            }
+            self.update_cells(area, |cell| {
+                cell.skipped = true;
+            })?;
         }
         let (units, count) = partition.units(area)?;
         let mut merged_full = false;
@@ -1498,20 +1501,13 @@ impl Walker<'_, '_, '_> {
         self.frame.qp.coded = true;
         self.frame.stats.qp_deltas += 1;
         self.frame.stats.nonzero_qp_deltas += u64::from(delta != 0);
-        for y in (area.y..area.y + area.side()).step_by(4) {
-            for x in (area.x..area.x + area.side()).step_by(4) {
-                let index = self.cell_index(x, y)?;
-                let cell = self
-                    .frame
-                    .cells
-                    .get_mut(index)
-                    .ok_or(Error::InvalidData("intra_cell_address"))?;
-                if cell.slice == self.slice {
-                    cell.qp = self.frame.qp.current as i8;
-                }
+        let slice = self.slice;
+        let qp = self.frame.qp.current as i8;
+        self.update_cells(area, |cell| {
+            if cell.slice == slice {
+                cell.qp = qp;
             }
-        }
-        Ok(())
+        })
     }
 
     fn transform_tree(&mut self, cabac: &mut Cabac<'_, '_>, cu: Cu, node: Transform) -> Result<()> {
@@ -1622,33 +1618,41 @@ impl Walker<'_, '_, '_> {
         let luma_width = self.frame.info.width as usize;
         let luma_height = self.frame.info.height as usize;
         let width = luma_width / scale;
-        let mut cached = None;
-        for index in 0..4 * side + 1 {
-            let (nx, ny) = if index < 2 * side {
-                (x.checked_sub(1), Some(y + 2 * side - 1 - index))
-            } else if index == 2 * side {
-                (x.checked_sub(1), y.checked_sub(1))
+        let unit = 4 / scale;
+        let left = 2 * side;
+        let mut index = 0;
+        while index < 4 * side + 1 {
+            let (nx, ny, count) = if index < left {
+                let last = y + left - 1 - index;
+                let count = (last % unit + 1).min(left - index);
+                (x.checked_sub(1), Some(last + 1 - count), count)
+            } else if index == left {
+                (x.checked_sub(1), y.checked_sub(1), 1)
             } else {
-                (Some(x + index - 2 * side - 1), y.checked_sub(1))
+                let nx = x + index - left - 1;
+                let count = (unit - nx % unit).min(4 * side + 1 - index);
+                (Some(nx), y.checked_sub(1), count)
             };
-            let value = match (nx, ny) {
-                (Some(nx), Some(ny)) if nx * scale < luma_width && ny * scale < luma_height => {
-                    let key = [nx * scale / 4, ny * scale / 4];
-                    let available = match cached {
-                        Some((previous, value)) if previous == key => value,
-                        _ => {
-                            let value = self
-                                .neighbour(Some(nx * scale), Some(ny * scale))?
-                                .is_some_and(|cell| {
-                                    cell.reconstructed & (1 << block.component) != 0
-                                        && (!self.input.pps.constrained_intra
-                                            || cell.mode.is_some())
-                                });
-                            cached = Some((key, value));
-                            value
-                        }
+            let available = self
+                .neighbour(nx.map(|nx| nx * scale), ny.map(|ny| ny * scale))?
+                .is_some_and(|cell| {
+                    cell.reconstructed & (1 << block.component) != 0
+                        && (!self.input.pps.constrained_intra || cell.mode.is_some())
+                });
+            let values = self
+                .frame
+                .scratch
+                .references
+                .get_mut(index..index + count)
+                .ok_or(Error::InvalidData("intra_reference_count"))?;
+            if let (true, Some(nx), Some(ny)) = (available, nx, ny) {
+                for (offset, value) in values.iter_mut().enumerate() {
+                    let (nx, ny) = if index < left {
+                        (nx, ny + count - 1 - offset)
+                    } else {
+                        (nx + offset, ny)
                     };
-                    if available {
+                    *value = if nx * scale < luma_width && ny * scale < luma_height {
                         Some(self.rows.sample(
                             &self.frame.planes,
                             block.component,
@@ -1658,16 +1662,12 @@ impl Walker<'_, '_, '_> {
                         )?)
                     } else {
                         None
-                    }
+                    };
                 }
-                _ => None,
-            };
-            *self
-                .frame
-                .scratch
-                .references
-                .get_mut(index)
-                .ok_or(Error::InvalidData("intra_reference_count"))? = value;
+            } else {
+                values.fill(None);
+            }
+            index += count;
         }
         Ok(())
     }
@@ -1780,15 +1780,9 @@ impl Walker<'_, '_, '_> {
                 .sps
                 .scaling_lists
                 .as_ref());
-            if let Some(lists) = lists {
-                lists.factors(
-                    block.area.log2,
-                    block.component + if block.mode.is_none() { 3 } else { 0 },
-                    &mut self.frame.scratch.scaling,
-                )?;
+            let matrix = block.component + if block.mode.is_none() { 3 } else { 0 };
+            if lists.is_some() {
                 self.frame.stats.scaling_list_blocks += u64::from(!block.bypass);
-            } else {
-                self.frame.scratch.scaling.fill(16);
             }
             let offset = 6 * (self.input.sps.bit_depth as i32 - 8);
             let chroma_offset = if block.component == 0 {
@@ -1811,7 +1805,10 @@ impl Walker<'_, '_, '_> {
                     qp,
                 },
                 Block::new(&self.frame.scratch.coefficients, side, size)?,
-                &self.frame.scratch.scaling,
+                self.frame
+                    .scratch
+                    .scaling
+                    .factors(lists, block.area.log2, matrix)?,
                 BlockMut::new(&mut self.frame.scratch.residual, side, size)?,
             )?;
         }
@@ -1863,16 +1860,9 @@ impl Walker<'_, '_, '_> {
             1 << block.component,
         )?;
         if block.component == 0 && block.coded {
-            for y in (block.area.y..block.area.y + side).step_by(4) {
-                for x in (block.area.x..block.area.x + side).step_by(4) {
-                    let index = self.cell_index(x, y)?;
-                    self.frame
-                        .cells
-                        .get_mut(index)
-                        .ok_or(Error::InvalidData("inter_cell"))?
-                        .luma_residual = true;
-                }
-            }
+            self.update_cells(block.area, |cell| {
+                cell.luma_residual = true;
+            })?;
         }
         self.frame.stats.transform_units += 1;
         Ok(())

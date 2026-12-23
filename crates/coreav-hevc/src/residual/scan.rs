@@ -1,4 +1,4 @@
-use super::Scan;
+use super::{SIGNIFICANCE_4X4, Scan};
 use crate::{Error, Result};
 
 struct Table {
@@ -43,6 +43,41 @@ const fn table(scan: Scan) -> Table {
     out
 }
 
+/// Index of the 4x4 transform block's increments, after the four neighbour patterns.
+pub(super) const SMALL: usize = 4;
+
+static SIGNIFICANCE: [[[u8; 16]; 5]; 3] = [
+    significance(Scan::Diagonal),
+    significance(Scan::Horizontal),
+    significance(Scan::Vertical),
+];
+
+/// Tabulates sigCtx of 9.3.4.2.5 by neighbour pattern and scan position, before the
+/// component, size and group offsets.
+#[allow(clippy::indexing_slicing)]
+const fn significance(scan: Scan) -> [[u8; 16]; 5] {
+    let table = table(scan);
+    let mut out = [[0; 16]; 5];
+    let mut position = 0;
+    while position < 16 {
+        let (x, y) = table.coordinates[5 + position];
+        out[0][position] = match x + y {
+            0 => 2,
+            1 | 2 => 1,
+            _ => 0,
+        };
+        out[1][position] = 2u8.saturating_sub(y);
+        out[2][position] = 2u8.saturating_sub(x);
+        out[3][position] = 2;
+        let raster = y as usize * 4 + x as usize;
+        if raster < SIGNIFICANCE_4X4.len() {
+            out[SMALL][position] = SIGNIFICANCE_4X4[raster] as u8;
+        }
+        position += 1;
+    }
+    out
+}
+
 pub(super) struct Order {
     coordinates: &'static [(u8, u8)],
     positions: &'static [u8],
@@ -50,6 +85,10 @@ pub(super) struct Order {
 }
 
 impl Scan {
+    pub(super) fn significance(self, pattern: usize) -> Option<&'static [u8; 16]> {
+        SIGNIFICANCE.get(self as usize)?.get(pattern)
+    }
+
     pub(super) fn order(self, side: usize) -> Result<Order> {
         let start = match side {
             1 => 0,

@@ -1,4 +1,4 @@
-use crate::cabac::{Cabac, Context, Initialization};
+use crate::cabac::{BYPASS_WINDOW, Cabac, Context, Initialization};
 use crate::{Error, Result};
 
 #[cfg(any(test, feature = "test-support"))]
@@ -142,6 +142,14 @@ impl Block {
 trait Bins {
     fn decision(&mut self, context: &mut Context) -> Result<bool>;
     fn bypass(&mut self) -> Result<bool>;
+
+    fn bypass_window(&mut self) -> Option<u32> {
+        None
+    }
+
+    fn consume_bypass(&mut self, _window: u32, _count: u32) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,12 +174,24 @@ impl LevelState {
 }
 
 impl Bins for Cabac<'_, '_> {
+    #[inline(always)]
     fn decision(&mut self, context: &mut Context) -> Result<bool> {
-        Cabac::decision(self, context)
+        self.decide(context)
     }
 
+    #[inline(always)]
     fn bypass(&mut self) -> Result<bool> {
         Cabac::bypass(self)
+    }
+
+    #[inline(always)]
+    fn bypass_window(&mut self) -> Option<u32> {
+        Cabac::bypass_window(self)
+    }
+
+    #[inline(always)]
+    fn consume_bypass(&mut self, window: u32, count: u32) -> bool {
+        Cabac::consume_bypass(self, window, count)
     }
 }
 
@@ -237,46 +257,40 @@ fn decode_block(
         if !coded {
             continue;
         }
-        let mut coefficients = [Coefficient::default(); 16];
+        let mut significance = 0u16;
         let end = if group == last_group {
-            coefficients
-                .get_mut(last_position)
-                .ok_or(Error::InvalidData("residual_last"))?
-                .significant = true;
+            significance = 1 << last_position;
             last_position
         } else {
             16
         };
-        let mut infer_dc = group != last_group && group != 0;
-        for (position, coefficient) in coefficients.iter_mut().enumerate().take(end).rev() {
-            let (x, y) = coefficient_scan.coordinate(position)?;
-            coefficient.significant = if position == 0 && infer_dc {
-                true
-            } else {
-                decision(
-                    bins,
-                    &mut contexts.significance,
-                    significance_context(block, gx * 4 + x, gy * 4 + y, neighbours)?,
-                )?
-            };
-            if coefficient.significant {
-                infer_dc = false;
-            }
+        let significance_contexts = SignificanceContexts::new(block, scan, (gx, gy), neighbours)?;
+        for position in (1..end).rev() {
+            let index = significance_contexts.get(position)?;
+            let significant = decision(bins, &mut contexts.significance, index)?;
+            significance |= u16::from(significant) << position;
+        }
+        if end > 0 {
+            let inferred = significance == 0 && group != 0;
+            let index = significance_contexts.get(0)?;
+            let significant = inferred || decision(bins, &mut contexts.significance, index)?;
+            significance |= u16::from(significant);
         }
         let levels = decode_levels(
             bins,
             contexts,
-            &mut coefficients,
+            significance,
             block.component,
             group,
             block.sign_data_hiding_enabled && !block.transquant_bypass,
             &mut level_state,
         )?;
-        for (position, level) in levels.into_iter().enumerate() {
+        for position in significant_positions(significance) {
             let (x, y) = coefficient_scan.coordinate(position)?;
             *output
                 .get_mut((gy * 4 + y) * side + gx * 4 + x)
-                .ok_or(Error::InvalidData("residual_output"))? = level;
+                .ok_or(Error::InvalidData("residual_output"))? =
+                levels.get(position).copied().unwrap_or(0);
         }
     }
     Ok(Decoded {
@@ -349,7 +363,18 @@ fn last_prefix(bins: &mut impl Bins, contexts: &mut [Context; 18], block: Block)
     Ok(maximum)
 }
 
+#[inline(always)]
 fn bypass_bits(bins: &mut impl Bins, width: u8) -> Result<u32> {
+    let width = u32::from(width);
+    if width == 0 {
+        return Ok(0);
+    }
+    if width <= BYPASS_WINDOW
+        && let Some(window) = bins.bypass_window()
+        && bins.consume_bypass(window, width)
+    {
+        return Ok(window >> (BYPASS_WINDOW - width));
+    }
     let mut value = 0;
     for _ in 0..width {
         value = (value << 1) | u32::from(bins.bypass()?);
@@ -381,6 +406,7 @@ fn subblock_context(component: Component, neighbours: u8) -> usize {
     component.chroma() * 2 + usize::from(neighbours != 0)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn significance_context(block: Block, x: usize, y: usize, neighbours: u8) -> Result<usize> {
     let chroma = block.component.chroma();
     if block.log2_size == 2 {
@@ -424,12 +450,59 @@ fn significance_context(block: Block, x: usize, y: usize, neighbours: u8) -> Res
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Coefficient {
-    significant: bool,
-    greater1: bool,
-    greater2: bool,
-    negative: bool,
+/// Context increments of 9.3.4.2.5 for one 4x4 group, indexed by scan position.
+struct SignificanceContexts {
+    first: usize,
+    base: usize,
+    increments: &'static [u8; 16],
+}
+
+impl SignificanceContexts {
+    fn new(block: Block, scan: Scan, (gx, gy): (usize, usize), neighbours: u8) -> Result<Self> {
+        let chroma = block.component.chroma() * 27;
+        let pattern = if block.log2_size == 2 {
+            scan::SMALL
+        } else {
+            usize::from(neighbours)
+        };
+        let increments = scan
+            .significance(pattern)
+            .ok_or(Error::InvalidData("residual_neighbours"))?;
+        let base = chroma
+            + match (block.log2_size, block.component) {
+                (2, _) => 0,
+                (3, Component::Luma) if scan == Scan::Diagonal => 9,
+                (3, Component::Luma) => 15,
+                (_, Component::Luma) => 21,
+                (3, Component::Chroma) => 9,
+                (_, Component::Chroma) => 12,
+            }
+            + if block.log2_size > 2 && chroma == 0 && gx + gy > 0 {
+                3
+            } else {
+                0
+            };
+        Ok(Self {
+            first: if gx + gy == 0 {
+                chroma
+            } else {
+                base + usize::from(increments.first().copied().unwrap_or(0))
+            },
+            base,
+            increments,
+        })
+    }
+
+    #[inline(always)]
+    fn get(&self, position: usize) -> Result<usize> {
+        if position == 0 {
+            return Ok(self.first);
+        }
+        self.increments
+            .get(position)
+            .map(|&increment| self.base + usize::from(increment))
+            .ok_or(Error::InvalidData("residual_significance"))
+    }
 }
 
 fn greater_context_set(component: Component, group: usize, previous: u8) -> usize {
@@ -455,100 +528,72 @@ fn significant_positions(mut mask: u16) -> impl Iterator<Item = usize> {
     })
 }
 
+#[inline(always)]
 fn decode_levels(
     bins: &mut impl Bins,
     contexts: &mut Contexts,
-    coefficients: &mut [Coefficient; 16],
+    significance: u16,
     component: Component,
     group: usize,
     sign_data_hiding: bool,
     state: &mut LevelState,
 ) -> Result<[i16; 16]> {
-    let set = greater_context_set(component, group, state.greater1);
-    let mut greater_context = 1;
-    let mut count = 0;
-    let mut first = 16;
-    let mut last = 0;
-    let mut first_greater1 = None;
-    let mut significance = 0u16;
-    for (position, coefficient) in coefficients.iter_mut().enumerate().rev() {
-        if !coefficient.significant {
-            continue;
-        }
-        significance |= 1 << position;
-        if count == 0 {
-            last = position;
-        }
-        first = position;
-        if count < 8 {
-            coefficient.greater1 = decision(
-                bins,
-                &mut contexts.greater1,
-                component.chroma() * 16 + set * 4 + usize::from(greater_context),
-            )?;
-            greater_context = advance_greater_context(greater_context, coefficient.greater1);
-            if coefficient.greater1 && first_greater1.is_none() {
-                first_greater1 = Some(position);
-            }
-        }
-        count += 1;
-    }
+    let mut levels = [0; 16];
+    let count = significance.count_ones();
     if count == 0 {
-        return Ok([0; 16]);
+        return Ok(levels);
+    }
+    let set = greater_context_set(component, group, state.greater1);
+    let greater1 = contexts
+        .greater1
+        .get_mut(component.chroma() * 16 + set * 4..)
+        .and_then(|contexts| contexts.first_chunk_mut::<4>())
+        .ok_or(Error::InvalidData("residual_context"))?;
+    let mut greater_context = 1;
+    let mut greater = 0u32;
+    for ordinal in 0..count.min(8) {
+        let flag = decision(bins, greater1, usize::from(greater_context))?;
+        greater_context = advance_greater_context(greater_context, flag);
+        greater |= u32::from(flag) << ordinal;
     }
     state.greater1 = greater_context;
-    if let Some(position) = first_greater1 {
-        coefficients
-            .get_mut(position)
-            .ok_or(Error::InvalidData("residual_greater2"))?
-            .greater2 = decision(bins, &mut contexts.greater2, component.chroma() * 4 + set)?;
-    }
+    let first_greater1 = greater.trailing_zeros();
+    let greater2 =
+        greater != 0 && decision(bins, &mut contexts.greater2, component.chroma() * 4 + set)?;
+    let first = significance.trailing_zeros();
+    let last = significance.ilog2();
     let hidden = sign_data_hiding && last - first > 3;
     state.hidden_groups += u64::from(hidden);
-    for position in significant_positions(significance) {
-        let coefficient = coefficients
-            .get_mut(position)
-            .ok_or(Error::InvalidData("residual_coefficient"))?;
-        if !(hidden && position == first) {
-            coefficient.negative = bins.bypass()?;
-        }
-    }
-    let mut levels = [0; 16];
+    let sign_count = count - u32::from(hidden);
+    let signs = bypass_bits(bins, sign_count as u8)? << (count - sign_count);
     let mut sum = 0;
     let mut rice = 0;
     let mut previous_abs = 0;
-    for (significant_count, position) in significant_positions(significance).enumerate() {
-        let coefficient = coefficients
-            .get(position)
-            .ok_or(Error::InvalidData("residual_coefficient"))?;
-        let level = levels
-            .get_mut(position)
-            .ok_or(Error::InvalidData("residual_coefficient"))?;
-        let base = 1 + u32::from(coefficient.greater1) + u32::from(coefficient.greater2);
-        let threshold = if significant_count < 8 {
-            if Some(position) == first_greater1 {
-                3
-            } else {
-                2
-            }
-        } else {
+    for (ordinal, position) in (0..count).zip(significant_positions(significance)) {
+        let base = 1 + (greater >> ordinal & 1) + u32::from(greater2 && ordinal == first_greater1);
+        let threshold = if ordinal >= 8 {
             1
-        };
-        let remaining = if base == threshold {
-            rice = next_rice(rice, previous_abs);
-            let value = remaining_level(bins, rice)?;
-            previous_abs = base + value;
-            value
+        } else if ordinal == first_greater1 {
+            3
         } else {
-            0
+            2
         };
-        let magnitude = base + remaining;
+        let mut magnitude = base;
+        if base == threshold {
+            rice = next_rice(rice, previous_abs);
+            magnitude += remaining_level(bins, rice)?;
+            previous_abs = magnitude;
+        }
         if magnitude > 32768 {
             return Err(Error::InvalidData("coefficient_level"));
         }
         sum += magnitude;
-        let negative = coefficient.negative || (hidden && position == first && sum & 1 != 0);
-        *level = signed_level(magnitude, negative)?;
+        let sign = signs >> (count - 1 - ordinal) & 1 != 0;
+        let negative = sign || (hidden && ordinal + 1 == count && sum & 1 != 0);
+        *levels
+            .get_mut(position)
+            .ok_or(Error::InvalidData("residual_coefficient"))? =
+            signed_level(magnitude, negative)?;
     }
     Ok(levels)
 }
@@ -561,77 +606,147 @@ fn signed_level(magnitude: u32, negative: bool) -> Result<i16> {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-#[doc = "Compares sparse and serial coefficient-level parsing on bounded input."]
-pub fn coefficient_levels_match_reference(data: &[u8]) -> bool {
-    let Some(header) = data.get(..3) else {
-        return true;
-    };
-    let Some(source) = data.get(3..data.len().min(4099)) else {
-        return true;
-    };
-    let mut header = header.iter().copied();
-    let mask = u16::from(header.next().unwrap_or(0)) | (u16::from(header.next().unwrap_or(0)) << 8);
-    let choice = header.next().unwrap_or(0);
-    let mut sparse_coefficients = [Coefficient::default(); 16];
-    for (position, coefficient) in sparse_coefficients.iter_mut().enumerate() {
-        coefficient.significant = mask & (1 << position) != 0;
+type Pair<'a, 'b> = (Cabac<'a, 'b>, crate::cabac::reference::Cabac<'a, 'b>);
+
+#[cfg(any(test, feature = "test-support"))]
+fn engines<'a, 'b>(source: &'a [u8], budgets: &'b mut [u64; 2]) -> Result<Option<Pair<'a, 'b>>> {
+    let [fast, serial] = budgets;
+    match (
+        Cabac::new(source, fast),
+        crate::cabac::reference::Cabac::new(source, serial),
+    ) {
+        (Ok(fast), Ok(serial)) => Ok(Some((fast, serial))),
+        (Err(a), Err(b)) if a == b => Ok(None),
+        _ => Err(Error::InvalidData("cabac_reference")),
     }
-    let mut serial_coefficients = sparse_coefficients;
-    let initialization = match choice % 3 {
-        0 => Initialization::I,
-        1 => Initialization::P,
-        _ => Initialization::B,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc = "Compares coefficient-level parsing with the serial reference on bounded input."]
+pub fn coefficient_levels_match_reference(data: &[u8]) -> bool {
+    let Some((&[low, high, choice], source)) = data.split_first_chunk::<3>() else {
+        return true;
     };
-    let mut sparse_contexts = Contexts::new(i32::from(choice >> 2), initialization);
-    let mut serial_contexts = sparse_contexts;
+    let source = source.get(..4096).unwrap_or(source);
+    let significance = u16::from_le_bytes([low, high]);
+    let mut contexts = Contexts::new(i32::from(choice >> 2), initialization(choice));
+    let mut serial_contexts = contexts;
     let component = if choice & 1 == 0 {
         Component::Luma
     } else {
         Component::Chroma
     };
     let group = usize::from(choice & 63);
-    let mut sparse_state = LevelState::new((choice >> 4) & 3);
-    let mut serial_state = sparse_state;
-    let mut sparse_budget = u64::from(choice & 15) * 32;
-    let mut serial_budget = sparse_budget;
-    let (mut sparse, mut serial) = match (
-        Cabac::new(source, &mut sparse_budget),
-        Cabac::new(source, &mut serial_budget),
-    ) {
-        (Ok(sparse), Ok(serial)) => (sparse, serial),
-        (Err(a), Err(b)) => return a == b,
-        _ => return false,
+    let mut state = LevelState::new((choice >> 4) & 3);
+    let mut serial_state = state;
+    let mut budgets = [u64::from(choice & 15) * 32; 2];
+    let (mut fast, mut serial) = match engines(source, &mut budgets) {
+        Ok(Some(engines)) => engines,
+        Ok(None) => return true,
+        Err(_) => return false,
     };
     let a = decode_levels(
-        &mut sparse,
-        &mut sparse_contexts,
-        &mut sparse_coefficients,
+        &mut fast,
+        &mut contexts,
+        significance,
         component,
         group,
         choice & 2 != 0,
-        &mut sparse_state,
+        &mut state,
     );
     let b = reference::decode_levels(
         &mut serial,
         &mut serial_contexts,
-        &mut serial_coefficients,
+        &mut reference::significant(significance),
         component,
         group,
         choice & 2 != 0,
         &mut serial_state,
     );
-    a == b
-        && sparse_coefficients == serial_coefficients
-        && sparse_contexts == serial_contexts
-        && sparse_state == serial_state
-        && sparse.snapshot() == serial.snapshot()
+    a == b && contexts == serial_contexts && state == serial_state && fast.agrees(&serial)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc = "Compares consecutive residual blocks with the serial reference on bounded input."]
+pub fn residual_blocks_match_reference(data: &[u8]) -> bool {
+    let Some((&[choice, shape, mode, budget], source)) = data.split_first_chunk::<4>() else {
+        return true;
+    };
+    let source = source.get(..4096).unwrap_or(source);
+    let mut contexts = Contexts::new(i32::from(choice >> 2), initialization(choice));
+    let mut serial_contexts = contexts;
+    let mut budgets = [u64::from(budget) * 256 + 255; 2];
+    let (mut fast, mut serial) = match engines(source, &mut budgets) {
+        Ok(Some(engines)) => engines,
+        Ok(None) => return true,
+        Err(_) => return false,
+    };
+    for index in 0..64u8 {
+        let block = Block {
+            log2_size: 2 + (shape.wrapping_add(index) & 3),
+            component: if shape.wrapping_add(index) & 4 == 0 {
+                Component::Luma
+            } else {
+                Component::Chroma
+            },
+            intra_mode: Some(mode.wrapping_add(index) % 36).filter(|mode| *mode < 35),
+            transform_skip_enabled: shape & 8 != 0,
+            transquant_bypass: shape & 16 != 0,
+            sign_data_hiding_enabled: shape & 32 != 0,
+        };
+        let mut output = [i16::MAX; 1024];
+        let mut serial_output = output;
+        let a = decode_block(&mut fast, &mut contexts, block, &mut output);
+        let b =
+            reference::decode_block(&mut serial, &mut serial_contexts, block, &mut serial_output);
+        if a != b || contexts != serial_contexts || output != serial_output || !fast.agrees(&serial)
+        {
+            return false;
+        }
+        if a.is_err() {
+            return true;
+        }
+    }
+    true
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn initialization(choice: u8) -> Initialization {
+    match choice % 3 {
+        0 => Initialization::I,
+        1 => Initialization::P,
+        _ => Initialization::B,
+    }
 }
 
 fn next_rice(previous_rice: u8, previous_abs: u32) -> u8 {
     (previous_rice + u8::from(previous_abs > (3 << previous_rice))).min(4)
 }
 
+/// Decodes coeff_abs_level_remaining of 9.3.3.11.
+#[inline(always)]
 fn remaining_level(bins: &mut impl Bins, rice: u8) -> Result<u32> {
+    if let Some(window) = bins.bypass_window() {
+        let rice = u32::from(rice);
+        let prefix = (!(window << BYPASS_WINDOW)).leading_zeros();
+        let (offset, width) = if prefix < 4 {
+            (prefix << rice, rice)
+        } else {
+            let width = prefix - 3 + rice;
+            ((1 << width) + (2 << rice), width)
+        };
+        let count = prefix + 1 + width;
+        if count <= BYPASS_WINDOW && bins.consume_bypass(window, count) {
+            let suffix = window >> (BYPASS_WINDOW - count) & ((1 << width) - 1);
+            return Ok(offset + suffix);
+        }
+    }
+    serial_remaining_level(bins, rice)
+}
+
+#[cold]
+#[inline(never)]
+fn serial_remaining_level(bins: &mut impl Bins, rice: u8) -> Result<u32> {
     for quotient in 0..4 {
         if !bins.bypass()? {
             return Ok((quotient << rice) + bypass_bits(bins, rice)?);
@@ -656,7 +771,89 @@ fn remaining_level(bins: &mut impl Bins, rice: u8) -> Result<u32> {
 
 #[cfg(test)]
 mod tests {
+    use super::reference::Coefficient;
     use super::*;
+
+    fn decode_levels(
+        bins: &mut impl Bins,
+        contexts: &mut Contexts,
+        coefficients: &mut [Coefficient; 16],
+        component: Component,
+        group: usize,
+        sign_data_hiding: bool,
+        state: &mut LevelState,
+    ) -> Result<[i16; 16]> {
+        let significance = coefficients.iter().rev().fold(0, |mask, coefficient| {
+            mask << 1 | u16::from(coefficient.significant)
+        });
+        super::decode_levels(
+            bins,
+            contexts,
+            significance,
+            component,
+            group,
+            sign_data_hiding,
+            state,
+        )
+    }
+
+    #[test]
+    fn residual_blocks_match_serial_on_random_streams() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..6_000u32 {
+            let length = 6 + next() as usize % 600;
+            let sparse = round % 4;
+            let mut data: Vec<u8> = (0..length)
+                .map(|_| (0..sparse).fold(next() as u8, |byte, _| byte & next() as u8))
+                .collect();
+            if round % 8 != 0
+                && let Some(budget) = data.get_mut(3)
+            {
+                *budget = 255;
+            }
+            assert!(residual_blocks_match_reference(&data), "{data:?}");
+        }
+    }
+
+    #[test]
+    fn tabulated_significance_contexts_match_the_derivation() -> Result<()> {
+        for component in [Component::Luma, Component::Chroma] {
+            for size in 2..=5 {
+                for mode in [0, 10, 26] {
+                    let block = block(size, component, mode);
+                    let scan = block.scan();
+                    let order = scan.order(4)?;
+                    for group in 0..1usize << (2 * (size - 2)) {
+                        let gx = group % (1 << (size - 2));
+                        let gy = group >> (size - 2);
+                        for neighbours in 0..=3 {
+                            let contexts =
+                                SignificanceContexts::new(block, scan, (gx, gy), neighbours)?;
+                            for position in 0..if size == 2 { 15 } else { 16 } {
+                                let (x, y) = order.coordinate(position)?;
+                                assert_eq!(
+                                    contexts.get(position)?,
+                                    significance_context(
+                                        block,
+                                        gx * 4 + x,
+                                        gy * 4 + y,
+                                        neighbours
+                                    )?
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn significant_positions_cover_every_mask_in_reverse_scan_order() {

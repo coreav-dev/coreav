@@ -11,6 +11,10 @@ impl<'a> Bits<'a> {
         Self { data, pos: 0 }
     }
 
+    pub(crate) fn at(data: &'a [u8], pos: usize) -> Self {
+        Self { data, pos }
+    }
+
     pub(crate) fn position(&self) -> usize {
         self.pos
     }
