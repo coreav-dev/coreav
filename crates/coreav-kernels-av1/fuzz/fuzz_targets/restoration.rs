@@ -14,7 +14,11 @@ fn run<P: Pixel>(input: &mut Input<'_>, bit_depth: BitDepth) {
     let width = (block.x + block.w + input.size(0, 9)).max(1);
     let height = (block.y + block.h + input.size(0, 9)).max(1);
     let stride = width + input.size(0, 9);
-    let (above, below) = (input.size(0, 9), input.size(0, 9));
+    // No stream has a block outside its stripe or past the plane's end.
+    let outside = if input.byte() & 3 == 0 { 3 } else { 0 };
+    let (above, below) = (input.range(-outside, 9), input.range(-outside, 9));
+    let past_x = input.size(0, outside as usize).min(width - 1);
+    let past_y = input.size(0, outside as usize).min(height - 1);
     // Beyond what a frame header can give, too.
     let any = input.byte() & 7 == 0;
     let reach = if any { 200 } else { 63 };
@@ -41,10 +45,10 @@ fn run<P: Pixel>(input: &mut Input<'_>, bit_depth: BitDepth) {
     let source = Source {
         curr: Plane::new(&curr, stride, width, height).unwrap(),
         cdef: Plane::new(&cdef, stride, width, height).unwrap(),
-        plane_end_x: width - 1,
-        plane_end_y: height - 1,
+        plane_end_x: width - 1 - past_x,
+        plane_end_y: height - 1 - past_y,
         stripe_start_y: block.y as isize - above as isize,
-        stripe_end_y: (block.y + block.h + below) as isize - 1,
+        stripe_end_y: (block.y + block.h) as isize - 1 + below as isize,
     };
     let restored = |f: &dyn Fn(&mut PlaneMut<'_, P>) -> Option<()>| {
         let mut data = vec![P::default(); stride * height];

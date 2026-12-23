@@ -41,7 +41,7 @@ impl Avx2 {
     }
 
     /// [`crate::self_guided_filter`] of a block the caller checked, or
-    /// `None`, with nothing written, for parameters no stream has.
+    /// `None`, with nothing written, for parameters or a block no stream has.
     pub(crate) fn self_guided_filter<P: Pixel>(
         self,
         src: &Source<'_, P>,
@@ -57,6 +57,16 @@ impl Avx2 {
             .iter()
             .any(|&(r, eps)| !(0..=2).contains(&r) || (r > 0 && !(1..=255).contains(&eps)))
             || xqd.iter().any(|w| !(-128..=128).contains(w))
+        {
+            return None;
+        }
+        // The filter also takes the block's samples as CDEF left them, which
+        // are the window's when the block is inside its stripe and the plane.
+        let (top, bottom) = (b.y as isize, (b.y + b.h) as isize);
+        if b.x + b.w > src.plane_end_x + 1
+            || b.y + b.h > src.plane_end_y + 1
+            || top < src.stripe_start_y
+            || bottom > src.stripe_end_y + 1
         {
             return None;
         }
