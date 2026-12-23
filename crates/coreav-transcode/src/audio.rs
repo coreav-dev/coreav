@@ -909,8 +909,8 @@ fn probe_encoder(
 const START_PACKETS: usize = 64;
 
 /// Whether the stream `index` of an MP4 source has a single media edit after
-/// at most one empty edit, or presents some of its first packets, all of them
-/// after time 0.
+/// at most one empty edit, or presents one of its first packets after time 0,
+/// with none of them before it.
 fn starts_late<S: Source>(source: &mut S, index: usize, limits: &coreav_audio::Limits) -> bool {
     use coreav_isobmff as mp4;
     let audio = mp4::Allowlist::new(&[
@@ -931,14 +931,13 @@ fn starts_late<S: Source>(source: &mut S, index: usize, limits: &coreav_audio::L
                     || movie
                         .packets(track.index, source, &limits.isobmff, &mut budget)
                         .is_ok_and(|packets| {
-                            packets
+                            let mut times = packets
                                 .take(START_PACKETS)
                                 .map_while(Result::ok)
-                                .filter(|packet| packet.presented)
-                                .filter_map(|packet| packet.pts)
-                                .map(mp4::Rational::round)
-                                .min()
-                                .is_some_and(|start| start > 0)
+                                .filter_map(|p| Some((p.pts?.round(), p.presented)))
+                                .peekable();
+                            times.peek().is_some_and(|(first, _)| *first >= 0)
+                                && times.any(|(time, presented)| presented && time > 0)
                         })
             })
     })
