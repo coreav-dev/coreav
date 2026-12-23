@@ -8,8 +8,8 @@ name: av1-corpus
 # files by SHA-256 only.
 #
 # Dispatched with `speed`, it instead times the same files at one thread and
-# at several against the pinned FFmpeg, and at one thread against the commit `baseline` when one is
-# given, and profiles where the decoder spends the time
+# at several against the pinned FFmpeg, and at one thread against the commit
+# `baseline` when one is given, and profiles where the decoder spends the time
 # (scripts/av1_corpus_speed.py).
 #
 # workflow-check: not required
