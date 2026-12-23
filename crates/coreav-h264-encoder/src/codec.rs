@@ -45,8 +45,9 @@ enum Trials {
     Cheap,
     Shortlist,
     /// The last resort when no shortlisted pair is admitted: every mode,
-    /// ranked by CAVLC rate so that the choice fits the macroblock limit of
-    /// clause A.3.1 in the CAVLC picture that a CABAC overflow falls back to.
+    /// ranked by CAVLC rate, weighted several times higher than elsewhere, so
+    /// that the choice fits the macroblock limit of clause A.3.1 in the CAVLC
+    /// picture that a CABAC overflow falls back to.
     Every,
 }
 
@@ -481,10 +482,11 @@ impl<'a> MbContext<'a> {
     }
 }
 
-/// `weight` times the rate `rate`, in the units of a sum of absolute
-/// transformed differences.
+/// The rate `rate` in 1/256 bit times `weight`, a
+/// [`t::absolute_rate_weight`], in the units of a sum of absolute transformed
+/// differences.
 fn satd_rate(weight: u64, rate: u32) -> u64 {
-    (weight * u64::from(rate) + u64::from(cabac::BIT / 2)) / u64::from(cabac::BIT)
+    (weight * u64::from(rate) + t::ABSOLUTE_UNIT / 2) / t::ABSOLUTE_UNIT
 }
 
 fn macroblock(
@@ -919,7 +921,12 @@ impl Luma {
         self.tile.clone_from(base);
         let mut counts = [0; 16];
         let quant = t::Quant::intra(qp)?;
-        let lambda = 1u64 << (qp / 3);
+        let lambda = if trials == Trials::Every {
+            512 << (qp / 3)
+        } else {
+            t::rate_weight(qp)?
+        };
+        let mode_weight = t::absolute_rate_weight(qp)?;
         let mut cheap_score = 0;
         let neighbours = cabac::Neighbours {
             left: left.map(|n| &n.cabac),
@@ -944,7 +951,7 @@ impl Luma {
                 rate.intra4_mode(mode, predicted);
                 *slot = (
                     crate::kernels::satd4(&original, &samples.predict(mode))?
-                        + satd_rate(1 << (qp / 6), rate.rate),
+                        + satd_rate(mode_weight, rate.rate),
                     mode,
                 );
             }
@@ -1005,8 +1012,8 @@ impl Luma {
                         rate.residual(cabac::Category::Luma, &t::scan(&levels)?, inc);
                         u64::from(rate.rate)
                     };
-                    let score =
-                        u64::from(cabac::BIT) * self.tile.error(source, x, y, 4)? + lambda * rate;
+                    let score = 512 * u64::from(cabac::BIT) * self.tile.error(source, x, y, 4)?
+                        + lambda * rate;
                     let block = self.tile.block4(x, y)?;
                     Ok::<_, Error>(((score, rate, mode), block, levels, count))
                 })();
@@ -1524,11 +1531,7 @@ struct Decision<'a> {
 impl Decision<'_> {
     /// The rate-distortion cost of `distortion` and `rate` in 1/256 bit.
     fn cost(&self, distortion: u64, rate: u32) -> Result<u64> {
-        let weight = if self.context.p_slice {
-            t::rate_weight(self.qp)?
-        } else {
-            512 * (1u64 << (self.qp / 3))
-        };
+        let weight = t::rate_weight(self.qp)?;
         Ok(512 * u64::from(cabac::BIT) * distortion + weight * u64::from(rate))
     }
 
@@ -1725,7 +1728,7 @@ impl Decision<'_> {
             if legal(mode, 8, a) {
                 let mut rate = self.contexts.estimate();
                 rate.chroma_mode(mode, self.context.cabac());
-                let mut score = satd_rate(1 << (self.qp / 6), rate.rate);
+                let mut score = satd_rate(t::absolute_rate_weight(self.qp)?, rate.rate);
                 for (tile, source) in scratch.chroma.tiles.iter_mut().zip(self.csources) {
                     tile.prediction(0, 0, 8, a, mode)?;
                     score += tile.satd(source, 0, 0, 8)?;
@@ -2745,11 +2748,7 @@ mod tests {
                     pending_skip: 0,
                 };
                 let v = [10u64, 11, 13, 14, 16, 18][usize::from(qp % 6)];
-                let weight = if p_slice {
-                    (v * v * (1 << (2 * (qp / 6)))) / 4
-                } else {
-                    512 * (1 << (qp / 3))
-                };
+                let weight = (v * v * (1 << (2 * (qp / 6)))) / 4;
                 for bits in [1, 9, 53, 3233] {
                     let floor = decision.cost(0, bits).unwrap();
                     assert_eq!(floor, weight * bits as u64);
@@ -2806,7 +2805,7 @@ mod tests {
                     let mut rate = contexts.estimate();
                     rate.intra4_mode(mode, predicted);
                     let key = (
-                        tile.satd(&source, x, y, 4).unwrap() + satd_rate(16, rate.rate),
+                        tile.satd(&source, x, y, 4).unwrap() + satd_rate(16 << 4, rate.rate),
                         mode,
                     );
                     if best.is_none_or(|old| key < old) {

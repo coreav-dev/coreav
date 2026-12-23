@@ -98,7 +98,10 @@ def payload(items):
 
 def slice_nal(frame, body, interval=20, qp=28, enabled=False, reorder=False, b=False, reference=False, release=False,
               active=1, **changes):
+    """One slice, `qp` being the QP of a P or B picture; an I picture that
+    others are predicted from is I_QP_OFFSET from it."""
     idr = frame % interval == 0
+    qp = max(10, qp + p.I_QP_OFFSET) if idr and interval > 1 else qp
     f = dict(slice_type=6 if b else 7 if idr else 5, pps=1, number=frame % interval % 16,
              id=frame // interval % 2, marking=0, override=0, modification=0,
              delta=qp - 26, idc=0 if enabled else 1, alpha=0, beta=0, poc=2 * (frame % interval) % (1 << p.POC_LSB_BITS))
@@ -150,11 +153,12 @@ def b_stream(pictures, width=16, height=16, qp=28, reorder=1, release=True, acti
     for frame, kind, items in pictures:
         body = ''.join(items) if kind == 'I' else payload(items)
         b = kind in 'BR'
-        offset = p.MIDDLE_QP_OFFSET if kind == 'R' else p.OUTER_QP_OFFSET if frame in outer else p.B_QP_OFFSET
+        offset = (0 if kind in 'IP' else p.MIDDLE_QP_OFFSET if kind == 'R'
+                  else p.OUTER_QP_OFFSET if frame in outer else p.B_QP_OFFSET)
         freed = kind == 'P' and pending and release
         active = (actives or {}).get(frame, min(p.REFERENCES, held)) if kind == 'P' else 1
         result.extend(parameters(width, height, kind == 'I', reorder)
-                      + slice_nal(frame, body, 20, qp + offset * b, reorder=True, b=b, reference=kind == 'R',
+                      + slice_nal(frame, body, 20, qp + offset, reorder=True, b=b, reference=kind == 'R',
                                   release=freed, number=number, active=active))
         if kind == 'I':
             held = 1
@@ -233,7 +237,7 @@ class Pyramid(unittest.TestCase):
                          [(frame, kind) for frame, kind, _ in self.PICTURES])
         self.assertEqual([picture['frame_num'] for picture in parsed], [0, 1, 2, 3, 3, 3, 4, 5, 5, 5])
         self.assertEqual([picture['qp'] for picture in parsed],
-                         [28, 28, 28 + p.MIDDLE_QP_OFFSET] + [28 + p.OUTER_QP_OFFSET] * 2 + [28,
+                         [28 + p.I_QP_OFFSET, 28, 28 + p.MIDDLE_QP_OFFSET] + [28 + p.OUTER_QP_OFFSET] * 2 + [28,
                           28 + p.MIDDLE_QP_OFFSET] + [28 + p.OUTER_QP_OFFSET] * 2 + [28])
 
     def test_a_middle_b_picture_left_in_the_buffer_or_a_wrong_depth_fails(self):
@@ -429,13 +433,14 @@ class Syntax(unittest.TestCase):
         repeated = base + parameters() + slice_nal(1, payload([inter()]))
         with self.assertRaisesRegex(ValueError, 'NAL headers'):
             p.inspect(repeated, 16, 16, 28, 2)
-        changed = base + parameters(full=1) + slice_nal(1, intra(), interval=1)
+        all_intra = parameters() + slice_nal(0, intra(), interval=1)
+        changed = all_intra + parameters(full=1) + slice_nal(1, intra(), interval=1)
         with self.assertRaisesRegex(ValueError, 'identical sequence parameter bytes'):
             p.inspect(changed, 16, 16, 28, 2, interval=1)
-        changed = base + parameters(constrained=0) + slice_nal(1, intra(), interval=1)
+        changed = all_intra + parameters(constrained=0) + slice_nal(1, intra(), interval=1)
         with self.assertRaisesRegex(ValueError, 'identical picture parameter bytes'):
             p.inspect(changed, 16, 16, 28, 2, interval=1)
-        p.inspect(base + parameters() + slice_nal(1, intra(), interval=1), 16, 16, 28, 2, interval=1)
+        p.inspect(all_intra + parameters() + slice_nal(1, intra(), interval=1), 16, 16, 28, 2, interval=1)
         unknown = base + slice_nal(1, payload([inter()]), pps=2)
         with self.assertRaisesRegex(ValueError, 'unknown picture parameter set'):
             p.inspect(unknown, 16, 16, 28, 2)

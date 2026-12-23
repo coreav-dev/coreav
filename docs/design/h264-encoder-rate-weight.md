@@ -1,5 +1,7 @@
 # Quantizer-aware H.264 mode decisions
 
+The weight derived here now applies to every picture type and to the estimates that rank candidates: see [rate weight for every picture type](h264-encoder-redesign.md#rate-weight-for-every-picture-type).
+
 ## Scope and starting point
 
 The maintainer approved calibrating the local rate weight after the byte-identical SIMD work in coreav-dev/coreav#454. This is one design-first change from `c6d0413ab1312efbdf9f3648588cc92da563ad47`. It changes encoder policy, not normative reconstruction, quantization, admission, SIMD arithmetic, default dependencies, licensing, or product commands. The [search design](h264-encoder-search.md) and its reviewed notes remain the implementation inputs. No other implementation source or unreviewed study output is an input.

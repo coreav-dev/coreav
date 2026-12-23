@@ -49,10 +49,24 @@ pub(crate) fn norm(qp: u8, position: usize) -> Result<i64> {
         .ok_or(Error::Internal)
 }
 
+fn step(qp: u8) -> Result<u64> {
+    Ok(norm(qp, 0)?.unsigned_abs() << (qp / 6))
+}
+
+/// The weight of a bit against squared error, in 1/512.
 pub(crate) fn rate_weight(qp: u8) -> Result<u64> {
-    let step = norm(qp, 0)?.unsigned_abs() << (qp / 6);
+    let step = step(qp)?;
     Ok(step * step / 4)
 }
+
+/// The weight of a bit against absolute error, the square root of
+/// [`rate_weight`], in 1/[`ABSOLUTE_UNIT`].
+pub(crate) fn absolute_rate_weight(qp: u8) -> Result<u64> {
+    step(qp)
+}
+
+/// 2 * sqrt(512) * 256, for rates in 1/256 bit.
+pub(crate) const ABSOLUTE_UNIT: u64 = 11585;
 
 fn rounded(numerator: i64, denominator: i64, offset: u64) -> Result<i32> {
     let magnitude = (numerator.unsigned_abs()

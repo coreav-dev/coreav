@@ -156,13 +156,15 @@ pub struct Settings {
 /// Picture quantization policy. Neither mode promises a bitrate or size cap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RateMode {
-    /// Use this luma QP, from 10 through 51, for I and P pictures, and four
-    /// more, at most 51, for B pictures.
+    /// Use this luma QP, from 10 through 51, for P pictures and for the
+    /// pictures of [`Gop::AllIntra`]; four to six more, at most 51, for B
+    /// pictures; and three less, at least 10, for other I pictures, unless a
+    /// macroblock would then pass the standard's size limit.
     FixedQp(u8),
     /// Use this quality value, from 10 through 51, as the neutral P-picture QP.
     /// Lower values request finer quantization; 10 is not lossless.
-    /// Source activity and I-picture preference adjust QP from -1 through +2.
-    /// B pictures add four, at most 51.
+    /// Source activity adjusts it from -1 through +2; I and B pictures then
+    /// differ from P pictures as with [`RateMode::FixedQp`].
     Crf(u8),
 }
 
@@ -733,7 +735,16 @@ impl Encoder {
             None
         };
         let middle = self.pyramid() && held.len() == 3;
-        let coded = self.code(anchor, look, index, held, store.as_mut(), middle);
+        let mut code =
+            |offset| self.code((anchor, offset), look, index, held, store.as_mut(), middle);
+        let coded = if idr && interval > 1 {
+            match code(crate::rate::I_QP_OFFSET) {
+                Err(Error::MacroblockLimit) => code(0),
+                coded => coded,
+            }
+        } else {
+            code(0)
+        };
         match coded {
             Ok((units, (bytes, frame_num), (planes, motion), kept)) => {
                 self.bytes = bytes;
@@ -760,7 +771,8 @@ impl Encoder {
         }
     }
 
-    /// Codes `anchor`, then the pictures of `held` together, and returns
+    /// Codes `anchor`, `offset` coarser than the P pictures, then the
+    /// pictures of `held` together, and returns
     /// their access units, the sequence's bytes and next `frame_num`, the
     /// spare reconstruction planes and `anchor`'s motion. With `middle`,
     /// the middle picture of `held` is coded first as a reference picture,
@@ -769,7 +781,7 @@ impl Encoder {
     #[allow(clippy::type_complexity)]
     fn code(
         &mut self,
-        anchor: Picture<'_>,
+        (anchor, offset): (Picture<'_>, i8),
         look: &Held,
         index: u64,
         held: &[Held],
@@ -818,7 +830,7 @@ impl Encoder {
             id: self.next_idr_id,
             frame_num: if idr { 0 } else { self.next_frame_num },
             order: order(index)?,
-            qp: crate::rate::picture_qp(self.settings.rate_mode, anchor.y, idr, 0)?,
+            qp: crate::rate::picture_qp(self.settings.rate_mode, anchor.y, interval == 1, offset)?,
         };
         let hints = if !idr && self.reorders() != 0 {
             Some(self.hints(&look.lowres, &look.forward, &[])?)

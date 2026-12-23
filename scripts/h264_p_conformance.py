@@ -17,10 +17,12 @@ import h264_g1_conformance as g1
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 QPS = (10, 16, 28, 40, 51)
 # The most B pictures the encoder codes between two reference
-# pictures, and how much coarser their QP is: B_QP_OFFSET outside a run of
-# three, MIDDLE_QP_OFFSET for the middle B picture of a run of three (a
+# pictures, and how much coarser than a P picture each picture is quantized:
+# I_QP_OFFSET for an I picture that others are predicted from, B_QP_OFFSET for
+# a B picture outside a run of three, MIDDLE_QP_OFFSET for the middle B picture of a run of three (a
 # reference picture) and OUTER_QP_OFFSET for the two around it.
 B_PICTURES = 3
+I_QP_OFFSET = -3
 B_QP_OFFSET = 4
 MIDDLE_QP_OFFSET = 5
 OUTER_QP_OFFSET = 6
@@ -371,8 +373,8 @@ def inspect(data, width, height, qp, frames, deblocking=False, interval=20, *, p
     QP of each picture in output order as an I or P picture, and
     `b_picture_qps` maps each B picture QP offset (B_QP_OFFSET,
     MIDDLE_QP_OFFSET, OUTER_QP_OFFSET) to the QP of each picture as such a B
-    picture; without them, I and P pictures have `qp` and B pictures their
-    offset more."""
+    picture; without them, P pictures have `qp`, I pictures I_QP_OFFSET more
+    unless every picture is one, and B pictures their offset more."""
     if width % 2 or height % 2:
         raise ValueError('4:2:0 geometry must be even')
     bounded(width, 16, 1920, 'width')
@@ -462,7 +464,8 @@ def inspect(data, width, height, qp, frames, deblocking=False, interval=20, *, p
         if kind != 'B':
             frame_num = (frame_num + 1) % 16
         if picture_qps is None:
-            selected_qp = min(51, qp + offset) if b else qp
+            finer = I_QP_OFFSET if idr and interval > 1 else 0
+            selected_qp = min(51, qp + offset) if b else max(10, qp + finer)
         elif b:
             if b_picture_qps is None or offset not in b_picture_qps:
                 raise ValueError('B picture without a B picture QP')

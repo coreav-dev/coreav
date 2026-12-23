@@ -530,6 +530,38 @@ Ceiling counted first, on the reference inputs with both encoders at their defau
 
 Searching every partition in every picture took about 1.35 times main's encoding time for three pictures; this design took about 1.1 times for four, in lab timings that ran cells in parallel. B loses 0.19 to 0.27% in every variant: its macroblocks code `ref_idx_l0` without choosing another picture.
 
+### Rate weight for every picture type
+
+One rate weight, derived from the quantizer step, prices bits in every decision, and I pictures are quantized finer than the P pictures predicted from them.
+
+- P and B macroblocks already weigh a bit at `q²/8` of squared error, `q` being the quantizer step ([derivation](h264-encoder-rate-weight.md)). I macroblocks used `2^(QP/3)`, rounded down to a power of two, 12 to 21 times as large, so an I picture gave up detail that the pictures after it paid to restore. They now use `q²/8` too.
+- Decisions that compare sums of absolute (transformed) differences weigh a bit at the square root of that, `q/sqrt(8)`: motion search, partition and reference choice, the choice of prediction direction in B pictures, and the ranking of intra 4x4 and chroma modes. They used `2^floor(QP/6)`, which is 2.5 to 4.5 times as large and ignores the QP's remainder modulo 6. `transform.rs` owns both weights.
+- An I picture is coded 3 QP finer than the P pictures, at least QP 10, at a fixed QP and at a CRF. Every picture up to the next I picture is predicted from it. When every picture is an I picture, its QP does not change.
+- A finer QP can push a noisy macroblock past the size limit of clause A.3.1. The I picture is then coded again at the P-picture QP, so no picture that could be coded before is refused.
+- The last-resort intra 4x4 trial, which runs when no shortlisted mode fits that limit, keeps the old, larger weight, because it needs the smallest macroblock rather than the best trade.
+
+Variants measured with the lab harness on 60 pictures at an IDR interval of 250, weighted BD-rate against main per input, percent:
+
+| I-picture offset | A | B | C | D | E | Mean |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0 | −2.09 | −0.91 | −2.23 | −2.91 | −3.22 | −2.27 |
+| −1 | −2.33 | −0.63 | −4.85 | −3.99 | −3.18 | −3.00 |
+| −2 | −4.72 | −0.34 | −5.67 | −4.24 | −2.88 | −3.57 |
+| −3, this design | −5.89 | −0.66 | −8.67 | −4.81 | −2.81 | −4.57 |
+| −4 | −5.99 | −0.92 | −9.21 | −4.90 | −2.39 | −4.68 |
+
+The gain levels off at −3; −4 adds 0.1% on average and loses on E. Scaling the absolute-error weight by 0.7, 0.9 or 1.25 changes the mean by less than 0.5%.
+
+This design in the other conditions, where the longer clips hold 300 pictures (61 for C):
+
+| IDR interval | Pictures | A | B | C | D | E | Mean |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 250 | longer | −8.11 | −12.48 | −8.88 | −4.52 | −2.09 | −7.22 |
+| 32 | 60 | −4.81 | −0.65 | −9.46 | −4.60 | −2.40 | −4.39 |
+| 32 | longer | −5.26 | −6.95 | −9.31 | −4.34 | −1.38 | −5.45 |
+
+The V plane of A does not follow the others. It is nearly flat and codes at 53 to 64 dB, where its PSNR does not fall steadily with QP: main gives 53.3 dB at QP 28 and 56.9 dB at QP 34. At QP 22, 28, 34 and 40 its BD-rate is +12.2% at an interval of 250 with 60 pictures and +26.2% at 32 with 300, and it is a gain in the other two conditions. Moving the four QPs moves the first figure between −35% and +74%, and unrelated changes measured the same way move between −26% and +43%. Its PSNR averaged over equal bitrates rises slightly in all four conditions. The V plane of B, over the same nine sets of QPs, has a median of +0.6% on 60 pictures and gains on 300.
+
 ## Comparison basis
 
 - Speed: x264 medium with its defaults, at one thread and at the default thread count, as x264 runs on the measuring host (AVX-512 included); the AVX2-limited figure is reported beside it.

@@ -686,6 +686,35 @@ fn every_access_unit_byte_cap_below_the_coded_size_is_a_prompt_refusal() {
 }
 
 #[test]
+fn an_i_picture_too_dense_for_its_finer_qp_is_coded_at_the_p_picture_qp() {
+    let bytes = dense_bytes();
+    let dense = Picture {
+        y: Plane::new(&bytes[..256], 16, 16, 16).unwrap(),
+        cb: Plane::new(&bytes[256..320], 8, 8, 8).unwrap(),
+        cr: Plane::new(&bytes[320..], 8, 8, 8).unwrap(),
+    };
+    let code = |gop, qp| {
+        let settings = Settings {
+            gop,
+            ..settings(16, 16, qp)
+        };
+        Encoder::new(settings, Limits::default())
+            .unwrap()
+            .encode_one(dense)
+            .map(|unit| unit.reconstruction)
+    };
+    let predicted = Gop::Fixed { idr_interval: 2 };
+    let mut retried = 0;
+    for qp in 10..=51u8 {
+        let finer = code(Gop::AllIntra, (qp - 3).max(10));
+        let same = code(Gop::AllIntra, qp);
+        retried += usize::from(finer.is_err() && same.is_ok());
+        assert_eq!(code(predicted, qp), finer.or(same), "QP {qp}");
+    }
+    assert_eq!(retried, 3);
+}
+
+#[test]
 fn dense_low_qp_content_is_refused_without_advancing_sequence_state() {
     let bytes = dense_bytes();
     let dense = Picture {
@@ -1024,7 +1053,7 @@ fn complete_skip_sequence_wraps_frame_numbers_then_resets_at_idr() {
             assert_eq!(reader.u(3), 0);
             assert_eq!(reader.ue(), 0);
         }
-        assert_eq!(reader.ue(), 15);
+        assert_eq!(reader.ue(), if idr { 9 } else { 15 });
         assert_eq!(reader.ue(), 1);
         while reader.at % 8 != 0 {
             assert_eq!(reader.bit(), 1);
@@ -1085,11 +1114,11 @@ fn complete_skip_sequence_wraps_frame_numbers_then_resets_at_idr() {
 fn disabled_all_intra_bytes_preserve_the_original_synthetic_stream() {
     let expected = concat!(
         "00000001674d4033da7a6a020203e0000003002000000790800000000168ee3e800000000168538fa000000001658884",
-        "22ad2e0fd30c9462198621febda5d8c1d2346c4b69a4c97693673292d03d2ced2bcee3d46ad711446ce000000001674d",
-        "4033da7a6a020203e0000003002000000790800000000168ee3e800000000168538fa00000000165888208bfb0322128",
-        "6ff38c43299422828c09d7b27c9de143076787d3a4031ac0fe69b9e95e771ea356b88a236700000001674d4033da7a6a",
-        "020203e0000003002000000790800000000168ee3e800000000168538fa00000000165888422af76549dfde71885fba2",
-        "227bf1ee250de57c335a2103f90ed4d4290b7133aaa579dc7a8d5ae2288d9c",
+        "22bb2d47dd93b37ca2063e10cf2db2d3dcc69120af311dd27b76a45622226bb9e95e771ea356b88a236700000001674d",
+        "4033da7a6a020203e0000003002000000790800000000168ee3e800000000168538fa00000000165888208bfbb1460b3",
+        "80f3e1d315ab87e4a0dde386dce7cd037c0d8143b7063581fcd373d2bcee3d46ad711446ce00000001674d4033da7a6a",
+        "020203e0000003002000000790800000000168ee3e800000000168538fa00000000165888422bb11d154b0671885fba1",
+        "feb9e27ab3f80e628efbb1e1f4c0ba85216e267554af3b8f51ab5c4511b380",
     );
     for gop in [Gop::AllIntra, Gop::Fixed { idr_interval: 1 }] {
         let mut s = settings(16, 16, 28);
@@ -1399,9 +1428,8 @@ fn crf_streams_preserve_worker_identity_and_failed_call_state() {
                         outputs.push(encoder.encode_one(picture).unwrap());
                     }
                     let correction = [-1, 0, 1, 2, 2][frame];
-                    let expected_qp = (i16::from(crf)
-                        + (correction - i16::from(frame % 3 == 0)).max(-1))
-                    .clamp(10, 51) as u8;
+                    let finer = if frame % 3 == 0 { 3 } else { 0 };
+                    let expected_qp = (i16::from(crf) + correction - finer).clamp(10, 51) as u8;
                     assert_eq!(slice_qp(outputs[0].nals.last().unwrap()), expected_qp);
                     let expected = control.encode_one(picture).unwrap();
                     assert_eq!(outputs[0].nals, expected.nals);
@@ -1647,6 +1675,10 @@ fn moving_frame(kind: usize, width: usize, height: usize, t: usize) -> Vec<u8> {
                 2 => (100 + (x / 8 + y / 8) % 2 * 40) as u8,
                 4 if t < 3 => (100 + (x / 8 + y / 8) % 2 * 40) as u8,
                 4 => (60 + (x + y) / 4 % 2 * 120) as u8,
+                5 => {
+                    let x = x + if y < height / 2 { t * 4 } else { 0 };
+                    (40 + (x * 5 + y * 3) % 97 + (x / 9 + y / 5) % 3 * 31) as u8
+                }
                 _ => {
                     let x = x + if y < height / 2 { t * 2 } else { 0 };
                     (60 + (x * x / 7 + y * 11) % 120 + seed as usize % 4) as u8
@@ -2158,7 +2190,7 @@ fn the_frame_limit_and_the_next_idr_picture_end_a_group_with_a_reference_picture
 #[test]
 fn b_pictures_run_longer_only_after_b_pictures_that_cost_a_tenth_of_their_reference_picture() {
     let (width, height) = (96, 64);
-    for (kind, longest) in [(0, 4), (1, 2), (3, 4)] {
+    for (kind, longest) in [(0, 4), (1, 2), (3, 2), (5, 4)] {
         let mut s = settings(width, height, 26);
         s.gop = Gop::Fixed { idr_interval: 32 };
         let mut encoder = Encoder::with_threads(s, Limits::default(), 1).unwrap();
@@ -2199,7 +2231,7 @@ fn b_pictures_run_longer_only_after_b_pictures_that_cost_a_tenth_of_their_refere
 #[test]
 fn runs_of_three_b_pictures_match_every_worker_count_and_decode_to_the_reconstruction() {
     let (width, height) = (96, 64);
-    for kind in [0, 3, 4] {
+    for kind in [0, 4, 5] {
         let mut s = settings(width, height, 26);
         s.gop = Gop::Fixed { idr_interval: 32 };
         s.deblocking = Deblocking::Enabled;
