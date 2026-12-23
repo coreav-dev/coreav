@@ -77,11 +77,23 @@ class Shards(unittest.TestCase):
 
 class Frames(unittest.TestCase):
     def test_native_lines(self):
-        text = ('operating-points 2\nframe 64 48 10 1 1 0 2 ab\nframe 8 8 8 0 0 0 0 cd\n'
-                'frame 8 8 12 1 1 1 2 ef\noutput 12\nerror unsupported: x\n')
-        frames, ops, output, error = av1_conformance.native_frames(text)
-        self.assertEqual(frames, [(64, 48, 'yuv420p10le', 'ab'), (8, 8, 'gbrp', 'cd'), (8, 8, 'gray12le', 'ef')])
-        self.assertEqual((ops, output, error), ([2], '12', 'unsupported: x'))
+        text = ('operating-points 2\nframe 64 48 10 1 1 0 2 ab\nformat-change 3\nframe 8 8 8 0 0 0 0 cd\n'
+                'frame 8 8 12 1 1 1 2 ef\noutput 12\noutput-luma 34\nerror unsupported: x\n')
+        out = av1_conformance.native_output(text)
+        self.assertEqual(out['frames'], [(64, 48, 'yuv420p10le', 'ab'), (8, 8, 'gbrp', 'cd'),
+                                         (8, 8, 'gray12le', 'ef')])
+        self.assertEqual((out['operating_points'], out['format_changes'], out['output'], out['output-luma'],
+                          out['error']), ([2], [3], '12', '34', 'unsupported: x'))
+
+    def test_streams_cut_at_temporal_units(self):
+        td = bytes([0x12, 0x00])
+        frame = bytes([0x32, 0x02, 0xAA, 0xBB])
+        section5 = td + frame + td + frame + td + frame
+        self.assertEqual(av1_conformance.unit_offsets(section5, False), [0, 6, 12])
+        self.assertEqual(av1_conformance.segments(section5, False, [2]), [section5[:12], section5[12:]])
+        annexb = bytes([3, 2, 0x12, 0x00, 1, 7, 0x81, 0x00]) + bytes(1)
+        self.assertEqual(av1_conformance.unit_offsets(annexb, True), [0, 4, 6])
+        self.assertEqual(av1_conformance.segments(annexb, True, [0, 1]), [annexb[:4], annexb[4:]])
 
     def test_frames_differ_in_count_or_any_field(self):
         a = [(8, 8, 'yuv420p', 'x')]

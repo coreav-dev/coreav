@@ -17,18 +17,21 @@
 //! Lines: `operating-points N` for each sequence header that starts a coded
 //! video sequence with `operating_points_cnt_minus_1 + 1` other than the
 //! last one printed;
+//! `format-change N` when a sequence header in temporal unit `N` (from 0)
+//! changes `color_config( )`;
 //! `frame WIDTH HEIGHT BIT_DEPTH SUBSAMPLING_X SUBSAMPLING_Y MONO MATRIX MD5`
 //! for each output frame, with `MATRIX` its `matrix_coefficients`, where `MD5` hashes its planes' rows in order (two
 //! bytes a sample, least significant first, above 8 bits), as FFmpeg's
 //! `framemd5` does; then `output MD5`, the MD5 of all output frames one
 //! after another, each written as 4:2:0 when monochrome, with both chroma
-//! planes holding `1 << (BitDepth - 1)`; and, if the stream is refused,
+//! planes holding `1 << (BitDepth - 1)`; then `output-luma MD5`, the same
+//! with monochrome frames written as their one plane; and, if the stream is refused,
 //! `error REASON` before it with exit status 1.
 
 use std::io::Write;
 use std::process::ExitCode;
 
-use coreav_av1::{LengthDelimited, Limits, Obu, Parser, Picture, Result, Row, Shown};
+use coreav_av1::{ColorConfig, LengthDelimited, Limits, Obu, Parser, Picture, Result, Row, Shown};
 use md5::{Digest, Md5};
 
 struct Options {
@@ -41,9 +44,16 @@ struct Options {
 struct Output<'w, W: Write> {
     out: &'w mut W,
     all: Md5,
-    pending: Option<(String, Vec<u8>)>,
+    luma: Md5,
+    pending: Option<Frame>,
     operating_points: Option<u8>,
+    color: Option<ColorConfig>,
+    unit: usize,
 }
+
+/// A frame's \`frame\` line, its bytes as \`output\` hashes them, and how
+/// many of them are its planes' samples.
+type Frame = (String, Vec<u8>, usize);
 
 impl<W: Write> Output<'_, W> {
     fn shown(
@@ -72,6 +82,10 @@ impl<W: Write> Output<'_, W> {
                 self.operating_points = Some(count);
                 writeln!(self.out, "operating-points {count}")?;
             }
+            if self.color.is_some_and(|c| c != sequence.color) {
+                writeln!(self.out, "format-change {}", self.unit)?;
+            }
+            self.color = Some(sequence.color);
         }
         if let (Some(shown), Some(picture)) = (shown(obu), parser.picture()) {
             self.shown(
@@ -91,14 +105,15 @@ impl<W: Write> Output<'_, W> {
         }
     }
 
-    fn write(&mut self, (line, bytes): (String, Vec<u8>)) -> std::io::Result<()> {
+    fn write(&mut self, (line, bytes, samples): Frame) -> std::io::Result<()> {
         self.all.update(&bytes);
+        self.luma.update(bytes.get(..samples).unwrap_or_default());
         writeln!(self.out, "{line}")
     }
 }
 
 /// A frame's `frame` line and its bytes as `output` hashes them.
-fn frame(shown: Shown, matrix: u8, picture: &Picture) -> (String, Vec<u8>) {
+fn frame(shown: Shown, matrix: u8, picture: &Picture) -> Frame {
     let mut bytes = Vec::new();
     for plane in 0..picture.planes() {
         let (_, height) = picture.size(plane).unwrap_or_default();
@@ -123,6 +138,7 @@ fn frame(shown: Shown, matrix: u8, picture: &Picture) -> (String, Vec<u8>) {
         u8::from(shown.subsampling_y),
         u8::from(mono),
     );
+    let samples = bytes.len();
     if mono {
         let samples = 2 * width.div_ceil(2) * height.div_ceil(2);
         let middle = 1u16 << (picture.bit_depth() - 1);
@@ -134,7 +150,7 @@ fn frame(shown: Shown, matrix: u8, picture: &Picture) -> (String, Vec<u8>) {
             }
         }
     }
-    (line, bytes)
+    (line, bytes, samples)
 }
 
 fn ivf_frames(data: &[u8]) -> Option<Vec<&[u8]>> {
@@ -175,7 +191,8 @@ fn decode<W: Write>(
     parser.set_operating_point(options.operating_point);
     parser.set_film_grain(options.film_grain);
     if options.annexb {
-        for unit in LengthDelimited::temporal_units(data) {
+        for (n, unit) in LengthDelimited::temporal_units(data).enumerate() {
+            output.unit = n;
             let unit = match unit {
                 Ok(unit) => unit,
                 Err(e) => return Ok(Err(e)),
@@ -193,7 +210,11 @@ fn decode<W: Write>(
     }
     let units = ivf_frames(data).unwrap_or_else(|| vec![data]);
     let ivf = data.starts_with(b"DKIF");
-    for mut rest in units {
+    let mut delimiters = 0;
+    for (n, mut rest) in units.into_iter().enumerate() {
+        if ivf {
+            output.unit = n;
+        }
         while !rest.is_empty() {
             let (obu, used) = match parser.read_obu(rest) {
                 Ok(read) => read,
@@ -201,6 +222,8 @@ fn decode<W: Write>(
             };
             if !ivf && obu == Obu::TemporalDelimiter {
                 output.end_unit()?;
+                output.unit = delimiters;
+                delimiters += 1;
             }
             output.obu(obu, &parser, options.all_layers)?;
             rest = rest.get(used..).unwrap_or_default();
@@ -249,8 +272,11 @@ fn main() -> ExitCode {
     let mut output = Output {
         out: &mut out,
         all: Md5::new(),
+        luma: Md5::new(),
         pending: None,
         operating_points: None,
+        color: None,
+        unit: 0,
     };
     let code = match decode(&data, &options, &mut output) {
         Ok(Ok(())) => ExitCode::SUCCESS,
@@ -269,7 +295,14 @@ fn main() -> ExitCode {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
+    let luma: String = output
+        .luma
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     let _ = writeln!(out, "output {all}");
+    let _ = writeln!(out, "output-luma {luma}");
     let _ = out.flush();
     code
 }

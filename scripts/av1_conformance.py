@@ -222,21 +222,64 @@ def shard_of(streams, shards):
     return assignment
 
 
-def native_frames(text):
-    frames, operating_points, output, error = [], [], None, None
+def native_output(text):
+    """What the native example printed: its frames, the operating point
+    counts, the temporal units that change the format, the MD5s of all its
+    output (`output` and `output-luma`) and its error."""
+    out = {'frames': [], 'operating_points': [], 'format_changes': [], 'output': None, 'output-luma': None,
+           'error': None}
     for line in text.splitlines():
         kind, _, rest = line.partition(' ')
         if kind == 'frame':
             width, height, depth, ssx, ssy, mono, matrix, md5 = rest.split()
-            frames.append((int(width), int(height), pixel_format(int(depth), int(ssx), int(ssy), int(mono),
-                                                                 int(matrix)), md5))
+            out['frames'].append((int(width), int(height),
+                                  pixel_format(int(depth), int(ssx), int(ssy), int(mono), int(matrix)), md5))
         elif kind == 'operating-points':
-            operating_points.append(int(rest))
-        elif kind == 'output':
-            output = rest
-        elif kind == 'error':
-            error = rest
-    return frames, operating_points, output, error
+            out['operating_points'].append(int(rest))
+        elif kind == 'format-change':
+            out['format_changes'].append(int(rest))
+        elif kind in ('output', 'output-luma', 'error'):
+            out[kind] = rest
+    return out
+
+
+def leb128(data, at):
+    value = 0
+    for i in range(8):
+        byte = data[at + i]
+        value |= (byte & 0x7F) << (7 * i)
+        if not byte & 0x80:
+            return value, at + i + 1
+    raise ValueError('leb128 continues past its eighth byte')
+
+
+def unit_offsets(data, annexb):
+    """The byte offset of each temporal unit of a stream: each
+    `temporal_unit_size` of the length-delimited format, or else each
+    temporal delimiter OBU."""
+    offsets, at = [], 0
+    while at < len(data):
+        if annexb:
+            offsets.append(at)
+            size, at = leb128(data, at)
+            at += size
+        else:
+            header = data[at]
+            extension = (header >> 2) & 1
+            if (header >> 3) & 15 == 2:
+                offsets.append(at)
+            if not (header >> 1) & 1:
+                break
+            size, end = leb128(data, at + 1 + extension)
+            at = end + size
+    return offsets
+
+
+def segments(data, annexb, changes):
+    """The stream cut before each temporal unit in `changes`."""
+    offsets = unit_offsets(data, annexb)
+    cuts = [0] + [offsets[u] for u in changes if 0 < u < len(offsets)] + [len(data)]
+    return [data[a:b] for a, b in zip(cuts, cuts[1:]) if b > a]
 
 
 def pixel_format(bit_depth, ssx, ssy, mono, matrix):
@@ -250,7 +293,7 @@ def pixel_format(bit_depth, ssx, ssy, mono, matrix):
 
 
 def oracle_frames(ffmpeg, stream, options):
-    """The oracle's output frames: \`(width, height, pixel format, MD5)\`,
+    """The oracle's output frames: `(width, height, pixel format, MD5)`,
     or None and the end of its error output."""
     decoder = ['-oppoint', str(options['operating_point']), '-alllayers', str(int(options['all_layers'])),
                '-f', 'av1' if options['annexb'] else 'obu']
@@ -270,6 +313,23 @@ def oracle_frames(ffmpeg, stream, options):
     if len(sizes) != len(hashes):
         return None, f'ffprobe lists {len(sizes)} frames, framemd5 {len(hashes)}'
     return [(w, h, f, md5) for (w, h, f), md5 in zip(sizes, hashes)], None
+
+
+def oracle_segments(ffmpeg, path, options, changes):
+    """The oracle's output frames, decoding the stream in pieces cut where
+    the format changes, which one FFmpeg output cannot follow."""
+    if not changes:
+        return oracle_frames(ffmpeg, path, options)
+    frames = []
+    for i, piece in enumerate(segments(path.read_bytes(), options['annexb'], changes)):
+        part = path.with_name(f'{path.name}.{i}')
+        part.write_bytes(piece)
+        theirs, error = oracle_frames(ffmpeg, part, options)
+        part.unlink()
+        if theirs is None:
+            return None, f'piece {i}: {error}'
+        frames += theirs
+    return frames, None
 
 
 def run_native(native, stream, options):
@@ -337,32 +397,41 @@ def judge(s, path, native, ffmpeg):
         variant = (options['annexb'], options['all_layers'], op)
         if variant not in decoded:
             result, seconds = run_native(native, path, {**options, 'operating_point': op})
-            frames, operating_points, output, error = native_frames(result.stdout.decode())
+            native_run = native_output(result.stdout.decode())
+            frames = native_run['frames']
             if count is None:
-                count = max(operating_points, default=1)
+                count = max(native_run['operating_points'], default=1)
             problems = []
             if result.returncode != 0:
-                problems.append(f'native exit status {result.returncode}: {error or result.stderr.decode()[-500:]}')
-            theirs, oracle_error = oracle_frames(ffmpeg, path, {**options, 'operating_point': op})
+                problems.append(f'native exit status {result.returncode}: '
+                                f'{native_run["error"] or result.stderr.decode()[-500:]}')
+            theirs, oracle_error = oracle_segments(ffmpeg, path, {**options, 'operating_point': op},
+                                                   native_run['format_changes'])
             if theirs is None:
                 problems.append(f'oracle failed: {oracle_error}')
             else:
                 problems += compare_frames(frames, theirs)
-            decoded[variant] = {'output': output, 'problems': problems, 'seconds': seconds,
+            decoded[variant] = {'output': native_run['output'], 'output_luma': native_run['output-luma'],
+                                'problems': problems, 'seconds': seconds,
                                 'frames': len(frames), 'native_frames': frames[:40],
                                 'oracle_frames': (theirs or [])[:40]}
         d = decoded[variant]
         problems = list(d['problems'])
         detail = {}
-        if d['output'] != options['md5']:
+        if d['output_luma'] == options['md5'] != d['output']:
+            detail['reference_hashes_monochrome_as'] = 'luma'
+        elif d['output'] == options['md5'] != d['output_luma']:
+            detail['reference_hashes_monochrome_as'] = '4:2:0'
+        if options['md5'] not in (d['output'], d['output_luma']):
             problems.append(f'output MD5 {d["output"]}, reference {options["md5"]}')
             if 'without_grain' not in d:
                 plain, _ = run_native(native, path, {**options, 'operating_point': op, 'film_grain': False})
-                d['without_grain'] = native_frames(plain.stdout.decode())[2]
+                plain_run = native_output(plain.stdout.decode())
+                d['without_grain'] = (plain_run['output'], plain_run['output-luma'])
             detail = {'native_frames': d['native_frames'], 'oracle_frames': d['oracle_frames'],
-                      'without_grain_matches': d['without_grain'] == options['md5_no_film_grain']}
+                      'without_grain_matches': options['md5_no_film_grain'] in d['without_grain']}
         elif d['problems']:
-            detail = {'native_frames': d['native_frames'], 'oracle_frames': d['oracle_frames']}
+            detail.update(native_frames=d['native_frames'], oracle_frames=d['oracle_frames'])
         if d.setdefault('described', False):
             detail.pop('native_frames', None)
             detail.pop('oracle_frames', None)
