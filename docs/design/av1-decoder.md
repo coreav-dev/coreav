@@ -71,8 +71,8 @@ coreav-kernels-av1              deny(unsafe_code), allowed in its private
               OBMC and warp; deblocking, CDEF, Wiener and self-guided
               filters; superres upscaling; grain synthesis; for 8-bit and
               16-bit samples
-  simd        later, behind the same interface, compared bit for bit with
-              scalar
+  simd        AVX2 kernels behind the same interface, compared bit for bit
+              with scalar ("SIMD kernels" below)
 
 coreav-backend-av1              safe Rust, forbid(unsafe_code)
   lib         the native AV1 backend of the decode boundary
@@ -229,6 +229,33 @@ The gate: bar C1 through the boundary, on the published vectors against their MD
 The reference is FFmpeg at the pinned revision with its default AV1 decoder and default threads, decoding to raw output on the same host. The target is a wall-clock ratio (CoreAV over FFmpeg) of at most 1.00 on 8-bit and 10-bit 4:2:0 streams at default threads, and at most 1.00 single-threaded.
 
 The default decoder is hand-written assembly, heavily threaded, so the scalar decoder will be several times slower; the target is reached, if at all, with milestones 7 and 8. Two checkpoints are reported before those milestones start, so their size is known: after milestone 6, the scalar decoder's one-thread instruction count and wall clock against FFmpeg on the conformance streams and the corpus's AV1 files, with FFmpeg profiled at function level only; after milestone 7, the same at default threads. Codec measurements are reference numbers taken on GitHub Actions (instruction counts) and a fixed cloud host class (wall clock), never on a development machine.
+
+Before those checkpoints, `scripts/av1_corpus_speed.py` gives the first size of the gap: the first 60 packets of each AV1 file of the registered corpus, decoded by CoreAV and by the pinned FFmpeg with `-threads 1`, both on one CPU of a hosted runner, each file's fastest of three runs. The same script profiles CoreAV and gives each kernel family's share, which orders milestone 8. `av1-corpus.yml` runs it on a manual dispatch with `speed`, and with `baseline` also times and profiles an earlier commit in turn with the branch.
+
+On the corpus's 88 AV1 files (69 of 8-bit 4:2:0, 17 of 10-bit 4:2:0 and 2 of 10-bit 4:2:2), each file weighing the same, the geometric means of the one-thread ratios are:
+
+| Decoder | Time over FFmpeg | Range over the files | Time over the scalar decoder |
+|---|---|---|---|
+| Scalar kernels | 24.5 | 2.2 to 62.8 | 1 |
+| AVX2 inter prediction, blends and CDEF | 6.3 | 1.1 to 16.1 | 0.26 (0.06 to 0.55) |
+
+The scalar decoder spends its time in block inter prediction (43%), CDEF (22%), the decoder's own filter control (7%), the inverse transforms (4%), loop restoration (4%), deblocking (3%) and the writes of predictions (1%). With the first AVX2 kernels the largest kernel families are the inverse transforms (14%), loop restoration (11%) and deblocking (8%). Every decoder showed the same number of frames of each file. The shards ran on hosts with different CPUs, but each file's decoders ran in turn on one host.
+
+## SIMD kernels
+
+Milestone 8 replaces kernels in the order of their share of the profile. A family is built when removing all of its time would save at least 2%, and kept when the measured gain is at least 1%.
+
+**Boundary.** The public kernel functions check their arguments as before, then run the AVX2 kernel when the crate is built for x86-64, the `scalar` feature is off and the CPU has AVX2. Otherwise the scalar kernel runs. The decoder crate does not know which one ran. An input outside what a frame header can ask for, such as a CDEF strength above the syntax's range, also goes to the scalar kernel, so the vector code need only be right where the specification's ranges hold.
+
+**Memory.** Every vector load and store goes through six functions of `src/simd.rs`, which take a slice and an index and check the range. A wrong index gives zeros or stores nothing; it cannot reach memory outside the slice. The kernels themselves are safe functions with `target_feature(enable = "avx2")`.
+
+**Block inter prediction** (7.11.3.4) covers references of the frame's own size, at every bit depth; a scaled reference stays scalar. It filters 16 columns at once. Every tap of the specification's subpel filters is even, so for 8-bit samples the taps are halved, fit signed bytes and use the byte multiply-add without saturating; the first rounding shift is one smaller to match. Outer pairs of taps that are 0 are left out, and a whole-sample position only scales. A block whose filter reaches past the picture, or whose vectors would load past the plane, is predicted from a copy with the edges repeated.
+
+**The writes of predictions** (7.11.3.1, 7.11.3.10, 7.11.3.12, 7.11.3.14) cover single, averaged, distance-weighted, masked and inter-intra predictions, overlap blending and the difference weight mask.
+
+**CDEF** (7.15) copies the block and the samples around it to a small buffer in 16 bits, in which a sample that is not available has a value so far from every other that the constraint function gives 0 for it. The filter then has no case for edges. The direction search adds the block's rows, each displaced by its direction, to make the partial sums.
+
+**How equality is checked (bar C3).** `src/simd/tests.rs` compares each kernel with its scalar one over every block size, filter, fraction and depth. The fuzz targets `inter` and `cdef` do so on inputs the fuzzer chooses. `av1-conformance.yml` runs the tests with `COREAV_REQUIRE_AVX2` set, which makes them fail rather than pass unrun on a CPU without AVX2, and again with the `scalar` feature.
 
 ## Risks
 

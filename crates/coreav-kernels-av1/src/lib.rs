@@ -11,9 +11,17 @@
 //! sample it would read or write lies outside the view. Their other inputs
 //! are typed to the domains the specification gives them ([`BitDepth`],
 //! [`TxSize`], [`TxType`], [`IntraMode`]), and the coefficients are clamped
-//! to the range the dequantization process produces, so no input makes the
-//! arithmetic overflow. The kernels are written from sections 7.11.2 to
-//! 7.11.5, 7.13, 7.14.6 to 7.17 and 7.18.3 of the AV1 Bitstream & Decoding Process Specification
+//! to the range the dequantization process produces, so no
+//! coefficient makes the arithmetic overflow.
+//!
+//! The samples of a plane must not exceed the bit depth, and the predictions
+//! a write or blend reads must be in the range [`block_inter_prediction`] and
+//! the warps give. Everything these kernels write is, so a decoder's always
+//! are. The result for other values is not specified and can depend on the
+//! CPU, but no sample outside the view is read or written.
+//!
+//! The kernels are written from sections 7.11.2 to 7.11.5, 7.13, 7.14.6 to
+//! 7.17 and 7.18.3 of the AV1 Bitstream & Decoding Process Specification
 //! (version 1.0.0 with Errata 1).
 //!
 //! ```
@@ -29,19 +37,34 @@
 //! assert_eq!(samples, [101u8; 16]);
 //! ```
 
-#![forbid(unsafe_code)]
+#![cfg_attr(feature = "scalar", forbid(unsafe_code))]
 
+#[forbid(unsafe_code)]
 mod cdef;
+#[forbid(unsafe_code)]
 mod compound;
+#[forbid(unsafe_code)]
 mod deblock;
+#[forbid(unsafe_code)]
 mod grain;
+#[forbid(unsafe_code)]
 mod inter;
+#[forbid(unsafe_code)]
 mod intra;
+#[forbid(unsafe_code)]
 mod palette;
+#[forbid(unsafe_code)]
 mod restoration;
+#[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+#[allow(unsafe_code)]
+mod simd;
+#[forbid(unsafe_code)]
 mod superres;
+#[forbid(unsafe_code)]
 mod tables;
+#[forbid(unsafe_code)]
 mod transform;
+#[forbid(unsafe_code)]
 mod warp;
 
 pub use cdef::{CdefStrength, cdef_direction, cdef_filter};
@@ -62,6 +85,17 @@ pub use transform::{TxSize, TxType, inverse_transform_add};
 pub use warp::{
     Shear, WarpBlock, block_warp, obmc_mask, overlap_blend, setup_shear, warp_estimation,
 };
+
+/// Runs `f` with the scalar kernels on this thread, for tests that compare
+/// the two.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn without_simd<T>(f: impl FnOnce() -> T) -> T {
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    return simd::disabled(f);
+    #[cfg(not(all(target_arch = "x86_64", not(feature = "scalar"))))]
+    f()
+}
 
 /// `BitDepth`: 8, 10 or 12 bits per sample (section 6.4.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,9 +135,40 @@ impl BitDepth {
 }
 
 mod sealed {
-    pub trait Sealed {}
-    impl Sealed for u8 {}
-    impl Sealed for u16 {}
+    /// A slice of samples by their type.
+    pub enum Samples<'a> {
+        Eight(&'a [u8]),
+        High(&'a [u16]),
+    }
+
+    /// As [`Samples`], to write.
+    pub enum SamplesMut<'a> {
+        Eight(&'a mut [u8]),
+        High(&'a mut [u16]),
+    }
+
+    pub trait Sealed: Sized {
+        fn samples(s: &[Self]) -> Samples<'_>;
+        fn samples_mut(s: &mut [Self]) -> SamplesMut<'_>;
+    }
+
+    impl Sealed for u8 {
+        fn samples(s: &[Self]) -> Samples<'_> {
+            Samples::Eight(s)
+        }
+        fn samples_mut(s: &mut [Self]) -> SamplesMut<'_> {
+            SamplesMut::Eight(s)
+        }
+    }
+
+    impl Sealed for u16 {
+        fn samples(s: &[Self]) -> Samples<'_> {
+            Samples::High(s)
+        }
+        fn samples_mut(s: &mut [Self]) -> SamplesMut<'_> {
+            SamplesMut::High(s)
+        }
+    }
 }
 
 /// A sample: `u8` for 8-bit video, `u16` for 10 and 12 bits.
