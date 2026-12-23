@@ -656,13 +656,14 @@ fn golomb_bins(value: u32, k: u32) -> u32 {
 }
 
 /// The arithmetic encoder of clause 9.3.4.2 with its context variables.
+/// `low` is codILow with the last `pending` bits PutBit resolves above its
+/// ten, and a carry out of them above those: a carry is added to `bytes`
+/// instead of counting the outstanding bits before it.
 pub(super) struct Engine {
-    low: u32,
+    low: u64,
     range: u32,
-    outstanding: u32,
-    first: bool,
-    byte: u32,
-    filled: u32,
+    /// Starts at -1 for the bit firstBitFlag drops.
+    pending: i32,
     bytes: Vec<u8>,
     limit: usize,
     fault: Option<Error>,
@@ -678,10 +679,7 @@ impl Engine {
         Ok(Self {
             low: 0,
             range: 510,
-            outstanding: 0,
-            first: true,
-            byte: 0,
-            filled: 0,
+            pending: -1,
             bytes: Vec::new(),
             limit,
             fault: None,
@@ -695,54 +693,53 @@ impl Engine {
         self.fault.get_or_insert(error);
     }
 
-    fn emit(&mut self, bit: u32) {
+    /// Moves the first `count` pending bytes and their carry to `bytes`.
+    #[cold]
+    fn flush(&mut self, count: usize) {
+        self.pending -= 8 * count as i32;
+        let at = self.pending + 10;
+        let out = self.low >> at;
+        self.low &= (1 << at) - 1;
         if self.fault.is_some() {
             return;
         }
-        self.byte = self.byte << 1 | bit;
-        self.filled += 1;
-        if self.filled == 8 {
-            if self.bytes.len() >= self.limit {
-                return self.fail(Error::Limit);
+        if self.bytes.len() + count > self.limit {
+            return self.fail(Error::Limit);
+        }
+        if self.bytes.capacity() - self.bytes.len() < count
+            && self.bytes.try_reserve(self.bytes.len().max(256)).is_err()
+        {
+            return self.fail(Error::Allocation);
+        }
+        if out >> (8 * count) != 0 {
+            for byte in self.bytes.iter_mut().rev() {
+                *byte = byte.wrapping_add(1);
+                if *byte != 0 {
+                    break;
+                }
             }
-            if self.bytes.len() == self.bytes.capacity()
-                && self.bytes.try_reserve(self.bytes.len().max(256)).is_err()
-            {
-                return self.fail(Error::Allocation);
-            }
-            self.bytes.push(self.byte as u8);
-            self.byte = 0;
-            self.filled = 0;
+        }
+        let encoded = (out as u32).to_be_bytes();
+        self.bytes
+            .extend_from_slice(encoded.get(4 - count..).unwrap_or(&[]));
+    }
+
+    /// Shifts `count` bits, at most 8, out of codILow.
+    #[inline]
+    fn shift(&mut self, count: u32) {
+        self.low <<= count;
+        self.pending += count as i32;
+        if self.pending >= 32 {
+            self.flush(4);
         }
     }
 
-    fn put(&mut self, bit: u32) {
-        if self.first {
-            self.first = false;
-        } else {
-            self.emit(bit);
-        }
-        while self.outstanding > 0 && self.fault.is_none() {
-            self.emit(1 - bit);
-            self.outstanding -= 1;
-        }
-    }
-
+    #[inline]
     fn renormalize(&mut self) {
-        while self.range < 256 {
-            if self.low < 256 {
-                self.put(0);
-            } else if self.low >= 512 {
-                self.low -= 512;
-                self.put(1);
-            } else {
-                self.low -= 256;
-                self.outstanding += 1;
-            }
-            self.range <<= 1;
-            self.low <<= 1;
-            self.shifts += 1;
-        }
+        let count = self.range.leading_zeros() - 23;
+        self.range <<= count;
+        self.shifts += count as usize;
+        self.shift(count);
     }
 
     /// The bits a decoder reads for the syntax coded since `start`, as
@@ -759,9 +756,8 @@ impl Engine {
     /// The slice data after end_of_slice_flag, byte aligned, and the number
     /// of bins it codes.
     pub(super) fn finish(mut self) -> Result<(Vec<u8>, usize)> {
-        while self.filled != 0 && self.fault.is_none() {
-            self.emit(0);
-        }
+        self.shift((-self.pending).rem_euclid(8) as u32);
+        self.flush(self.pending as usize / 8);
         match self.fault {
             Some(error) => Err(error),
             None => Ok((self.bytes, self.bins)),
@@ -778,11 +774,14 @@ impl Bins for Engine {
         let s = usize::from(*state);
         let q = (self.range >> 6 & 3) as usize;
         let lps = u32::from(*tables::RANGE_TAB_LPS_BY_STATE.get(s << 2 | q).unwrap_or(&2));
-        self.range -= lps;
-        if bin != (s & 1 == 1) {
-            self.low += self.range;
-            self.range = lps;
-        }
+        let mps = self.range - lps;
+        let (offset, range) = if bin != (s & 1 == 1) {
+            (mps, lps)
+        } else {
+            (0, mps)
+        };
+        self.low += u64::from(offset);
+        self.range = range;
         *state = next(*state, bin);
         self.bins += 1;
         self.renormalize();
@@ -790,21 +789,10 @@ impl Bins for Engine {
 
     /// EncodeBypass (clause 9.3.4.4).
     fn bypass(&mut self, bin: bool) {
-        self.low <<= 1;
-        if bin {
-            self.low += self.range;
-        }
-        if self.low >= 1024 {
-            self.put(1);
-            self.low -= 1024;
-        } else if self.low < 512 {
-            self.put(0);
-        } else {
-            self.low -= 512;
-            self.outstanding += 1;
-        }
         self.bins += 1;
         self.shifts += 1;
+        self.shift(1);
+        self.low += if bin { u64::from(self.range) } else { 0 };
     }
 
     /// EncodeTerminate (clause 9.3.4.5), followed by EncodeFlush when `bin`
@@ -813,12 +801,12 @@ impl Bins for Engine {
         self.range -= 2;
         self.bins += 1;
         if bin {
-            self.low += self.range;
+            self.low += u64::from(self.range);
             self.range = 2;
             self.renormalize();
-            self.put(self.low >> 9 & 1);
-            self.emit(self.low >> 8 & 1);
-            self.emit(1);
+            // PutBit of bit 9, then WriteBits of bit 8 and the stop bit.
+            self.low |= 1 << 7;
+            self.shift(3);
         } else {
             self.renormalize();
         }
