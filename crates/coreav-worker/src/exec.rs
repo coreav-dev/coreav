@@ -299,14 +299,15 @@ pub fn kill_group(_: &Child) {}
 
 /// Whether `child` has exited. It is left unreaped (`waitid` with
 /// `WNOWAIT`), so its process group id cannot be reused yet and
-/// [`kill_group`] stays safe.
+/// [`kill_group`] stays safe. macOS answers `WEXITED` for a stopped child
+/// as well, so the status is checked too.
 #[cfg(unix)]
 pub fn has_exited(child: &mut Child) -> bool {
     use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
     let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
     matches!(
         waitid(WaitId::Pid(Pid::from_child(child)), options),
-        Ok(Some(_))
+        Ok(Some(status)) if status.exited() || status.killed() || status.dumped()
     )
 }
 
@@ -353,6 +354,32 @@ mod tests {
         child.stdout.take().unwrap().read_to_end(&mut rest).unwrap();
         assert!(std::time::Instant::now() < deadline);
         assert_eq!(child.wait().unwrap().code(), Some(7));
+    }
+
+    /// A stopped child is still there: it can go on, and only a kill ends it.
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_child_has_not_exited() {
+        use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process, waitid};
+        use std::os::unix::process::CommandExt;
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "kill -STOP $$; exit 7"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = Pid::from_child(&child);
+        let stopped = WaitIdOptions::STOPPED | WaitIdOptions::NOWAIT;
+        let status = waitid(WaitId::Pid(pid), stopped).unwrap().unwrap();
+        assert!(status.stopped());
+        let while_stopped = has_exited(&mut child);
+        kill_process(pid, Signal::CONT).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !has_exited(&mut child) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        kill_group(&child);
+        assert_eq!(child.wait().unwrap().code(), Some(7));
+        assert!(!while_stopped);
     }
 
     #[test]

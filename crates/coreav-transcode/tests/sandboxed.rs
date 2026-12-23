@@ -39,7 +39,7 @@ fn main() -> ExitCode {
         eprintln!("skipping: the launcher needs Unix");
         return ExitCode::SUCCESS;
     }
-    let cases: [(&str, fn()); 18] = [
+    let cases: [(&str, fn()); 19] = [
         ("real encoders through the launcher", real_encoders),
         ("an encoder that exits early with an error", exits_early),
         (
@@ -70,6 +70,10 @@ fn main() -> ExitCode {
         (
             "an encoder that leaves a child behind",
             child_ends_with_the_encoder,
+        ),
+        (
+            "an encoder that leaves its group and stops",
+            stops_outside_its_group,
         ),
         ("an encoder that writes a file", writes_a_file),
         ("an encoder that is not there", missing_program),
@@ -477,6 +481,19 @@ fn child_ends_with_the_encoder() {
         state.trim().is_empty() || state.trim().starts_with('Z'),
         "{pid}: {state}"
     );
+}
+
+/// An encoder that moves to its parent's group, out of the group kill's
+/// reach, and stops there is still killed at the deadline.
+fn stops_outside_its_group() {
+    let p = script(
+        "stopped",
+        "exec perl -e 'setpgrp(0, getpgrp(getppid())) or die; kill STOP => $$; sleep 60'",
+    );
+    let (result, took) = run(&p, 3, 1 << 20);
+    let e = result.unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Timeout, "{e:?}");
+    assert!(took >= DEADLINE, "{took:?}");
 }
 
 fn writes_a_file() {
