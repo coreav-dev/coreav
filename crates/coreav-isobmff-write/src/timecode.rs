@@ -126,7 +126,7 @@ impl Timecode {
             track,
             Sample {
                 size: 4,
-                duration: u32::try_from(duration).unwrap_or(u32::MAX),
+                duration: u32::try_from(duration).map_err(|_| overflow())?,
                 sync: true,
                 composition_offset: 0,
             },

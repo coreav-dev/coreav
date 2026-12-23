@@ -1513,15 +1513,18 @@ fn edit_lists_are_copied_as_stored() {
 
 #[test]
 fn timecodes_that_do_not_fit_are_left_out() {
-    let source = build(&file(vec![video(50, 25)]));
+    let mut short = video(3, 1);
+    short.edits.clear();
+    let source = build(&file(vec![short.clone()]));
     let rate = coreav_isobmff::Rational::from_int(25);
-    let copy = |streams: usize, max_tracks: u32, timecodes: bool| {
+    let copy = |source: &[u8], streams: usize, max_tracks: u32, timecodes: bool| {
         let timecode = Timecode::parse("10:00:00:12", rate).unwrap();
         let options = RemuxOptions {
             streams: Some(vec![0; streams]),
             timecodes: (0..if timecodes { streams } else { 0 })
                 .map(|stream| StreamTimecode { stream, timecode })
                 .collect(),
+            rebuild_durations: true,
             ..RemuxOptions::default()
         };
         let limits = Limits {
@@ -1529,7 +1532,7 @@ fn timecodes_that_do_not_fit_are_left_out() {
             ..Limits::default()
         };
         let mut output = Vec::new();
-        let sources = SliceSource::new(&source);
+        let sources = SliceSource::new(source);
         remux_mp4(
             sources,
             &limits,
@@ -1541,9 +1544,17 @@ fn timecodes_that_do_not_fit_are_left_out() {
         output
     };
     let tracks = |output: &[u8]| output.windows(4).filter(|word| word == b"trak").count();
-    assert_eq!(tracks(&copy(2, 4, true)), 4);
-    assert_eq!(copy(2, 3, true), copy(2, 3, false));
-    assert_eq!(copy(3, 3, true), copy(3, 3, false));
+    assert_eq!(tracks(&copy(&source, 2, 4, true)), 4);
+    assert!(copy(&source, 2, 3, true) == copy(&source, 2, 3, false));
+    assert!(copy(&source, 3, 3, true) == copy(&source, 3, 3, false));
+
+    // The one sample cannot last as long as this video.
+    let mut long = short;
+    for sample in &mut long.samples {
+        sample.duration = 1 << 31;
+    }
+    let source = build(&file(vec![long]));
+    assert!(copy(&source, 1, 4, true) == copy(&source, 1, 4, false));
 }
 
 #[test]
