@@ -1,5 +1,6 @@
 use crate::dpb::References;
 use crate::intra::{IntraPicture, IntraPlane, IntraStats};
+use crate::scaling::Factors;
 use crate::{Error, PictureInfo, Result, SeiInfo, parser::SliceInput, picture_hash};
 use coreav_kernels_hevc::{self as kernels, BitDepth, IntraMode, MotionVector};
 
@@ -206,7 +207,7 @@ struct Scratch {
     residual: Vec<i32>,
     prediction: Vec<u16>,
     output: Vec<u16>,
-    scaling: Vec<u8>,
+    scaling: Factors,
     references: Vec<Option<u16>>,
     predictors: [Vec<i32>; 2],
     inter_output: Vec<u16>,
@@ -259,7 +260,7 @@ pub(crate) fn qualify_capacities(
         && [1024, 4096]
             .into_iter()
             .all(|count| probe.check::<i32>(count))
-        && probe.check::<u8>(1024)
+        && probe.check::<u8>(Factors::LEN)
         && probe.check::<Option<u16>>(129)
         && parallel::qualify_capacities(info, probe)
 }
@@ -280,8 +281,8 @@ pub(crate) fn continuation_capacity(
     let scratch = 1024
         * (core::mem::size_of::<i16>()
             + core::mem::size_of::<i32>()
-            + 2 * core::mem::size_of::<u16>()
-            + core::mem::size_of::<u8>())
+            + 2 * core::mem::size_of::<u16>())
+        + Factors::LEN
         + 129 * core::mem::size_of::<Option<u16>>()
         + 2 * 4096 * core::mem::size_of::<i32>()
         + 4096 * core::mem::size_of::<u16>();
@@ -315,7 +316,7 @@ impl Scratch {
             allocation_bytes(&self.residual)?,
             allocation_bytes(&self.prediction)?,
             allocation_bytes(&self.output)?,
-            allocation_bytes(&self.scaling)?,
+            allocation_bytes(self.scaling.values())?,
             allocation_bytes(&self.references)?,
             allocation_bytes(&self.inter_output)?,
         ]
@@ -580,7 +581,7 @@ impl Frame {
                 residual: memory.allocate(1024, 0)?,
                 prediction: memory.allocate(1024, 0)?,
                 output: memory.allocate(1024, 0)?,
-                scaling: memory.allocate(1024, 16)?,
+                scaling: Factors::new(memory.allocate(Factors::LEN, 0)?),
                 references: memory.allocate(129, None)?,
                 predictors: [
                     memory.allocate(if reference.is_some() { 4096 } else { 0 }, 0)?,

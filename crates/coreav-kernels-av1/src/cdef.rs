@@ -1,6 +1,8 @@
 //! The constrained directional enhancement filter: the CDEF direction
 //! process (section 7.15.2) and the CDEF filter process (section 7.15.3).
 
+#[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+use crate::simd::Avx2;
 use crate::tables::{CDEF_DIRECTIONS, CDEF_PRI_TAPS, CDEF_SEC_TAPS, DIV_TABLE};
 use crate::{BitDepth, Pixel, Plane, PlaneMut};
 
@@ -33,6 +35,11 @@ pub fn cdef_direction<P: Pixel>(
 ) -> Option<(usize, i64)> {
     if !plane.holds(x0, y0, 8, 8) {
         return None;
+    }
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if let Some(avx2) = Avx2::detect() {
+        let cost = avx2.cdef_direction(&plane, (x0, y0), bit_depth);
+        return Some(best_direction(&cost.map(i64::from)));
     }
     let mut cost = [0i64; 8];
     let mut partial = [[0i64; 15]; 8];
@@ -83,6 +90,11 @@ pub fn cdef_direction<P: Pixel>(
             *c += (sq(i, j) + sq(i, 10 - j)) * div_table(2 * j + 2);
         }
     }
+    Some(best_direction(&cost))
+}
+
+/// `yDir` and `var` from the `cost` of each direction.
+fn best_direction(cost: &[i64; 8]) -> (usize, i64) {
     let mut best_cost = 0;
     let mut y_dir = 0;
     for (i, &c) in cost.iter().enumerate() {
@@ -92,7 +104,7 @@ pub fn cdef_direction<P: Pixel>(
         }
     }
     let opposite = cost.get((y_dir + 4) & 7).copied().unwrap_or(0);
-    Some((y_dir, (best_cost - opposite) >> 10))
+    (y_dir, (best_cost - opposite) >> 10)
 }
 
 /// `FloorLog2( x )` for `x` above 0.
@@ -127,6 +139,12 @@ pub fn cdef_filter<P: Pixel>(
 ) -> Option<()> {
     if !src.holds(x0, y0, w, h) || !dst.holds(x0, y0, w, h) {
         return None;
+    }
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if let Some(avx2) = Avx2::detect()
+        && let Some(()) = avx2.cdef_filter(&src, dst, (x0, y0), (w, h), strength, bit_depth)
+    {
+        return Some(());
     }
     let coeff_shift = bit_depth.bits() - 8;
     let CdefStrength {

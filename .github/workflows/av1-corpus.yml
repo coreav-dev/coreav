@@ -7,18 +7,32 @@ name: av1-corpus
 # anything is built, and decodes them without the credentials. Records name
 # files by SHA-256 only.
 #
+# Dispatched with `speed`, it instead times the same files at one thread
+# against the pinned FFmpeg, and against the commit `baseline` when one is
+# given, and profiles where the decoder spends the time
+# (scripts/av1_corpus_speed.py).
+#
 # workflow-check: not required
 
 on:
   push:
     branches: [main]
-    paths: ["crates/coreav-av1/**", "crates/coreav-kernels-av1/**", "crates/coreav-backend-av1/**", "crates/coreav-decode/**", "crates/coreav-frame/**", "crates/coreav-isobmff/**", "crates/coreav-mkv/**", "crates/coreav-thumbnail/**", "tools/decode-oracle/**", "scripts/av1_corpus.py", "scripts/tests/test_av1_corpus.py", "scripts/thumbnail_oracle.py", "scripts/test_oracle.py", "tools/compat-corpus/round_files.py", "tools/stage3-report/r2pool.py", "scripts/oracle-ffmpeg.env", "scripts/install-ci-oracle-ffmpeg.sh", ".github/actions/oracle-cache/action.yml", "scripts/oracle_pin.py", "scripts/oracle_from_r2.py", "Cargo.toml", "Cargo.lock", ".github/workflows/av1-corpus.yml"]
+    paths: ["crates/coreav-av1/**", "crates/coreav-kernels-av1/**", "crates/coreav-backend-av1/**", "crates/coreav-decode/**", "crates/coreav-frame/**", "crates/coreav-isobmff/**", "crates/coreav-mkv/**", "crates/coreav-thumbnail/**", "tools/decode-oracle/**", "scripts/av1_corpus.py", "scripts/av1_corpus_speed.py", "scripts/tests/test_av1_corpus.py", "scripts/tests/test_av1_corpus_speed.py", "scripts/thumbnail_oracle.py", "scripts/test_oracle.py", "tools/compat-corpus/round_files.py", "tools/stage3-report/r2pool.py", "scripts/oracle-ffmpeg.env", "scripts/install-ci-oracle-ffmpeg.sh", ".github/actions/oracle-cache/action.yml", "scripts/oracle_pin.py", "scripts/oracle_from_r2.py", "Cargo.toml", "Cargo.lock", ".github/workflows/av1-corpus.yml"]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-    paths: ["crates/coreav-av1/**", "crates/coreav-kernels-av1/**", "crates/coreav-backend-av1/**", "crates/coreav-decode/**", "crates/coreav-frame/**", "crates/coreav-isobmff/**", "crates/coreav-mkv/**", "crates/coreav-thumbnail/**", "tools/decode-oracle/**", "scripts/av1_corpus.py", "scripts/tests/test_av1_corpus.py", "scripts/thumbnail_oracle.py", "scripts/test_oracle.py", "tools/compat-corpus/round_files.py", "tools/stage3-report/r2pool.py", "scripts/oracle-ffmpeg.env", "scripts/install-ci-oracle-ffmpeg.sh", ".github/actions/oracle-cache/action.yml", "scripts/oracle_pin.py", "scripts/oracle_from_r2.py", "Cargo.toml", "Cargo.lock", ".github/workflows/av1-corpus.yml"]
+    paths: ["crates/coreav-av1/**", "crates/coreav-kernels-av1/**", "crates/coreav-backend-av1/**", "crates/coreav-decode/**", "crates/coreav-frame/**", "crates/coreav-isobmff/**", "crates/coreav-mkv/**", "crates/coreav-thumbnail/**", "tools/decode-oracle/**", "scripts/av1_corpus.py", "scripts/av1_corpus_speed.py", "scripts/tests/test_av1_corpus.py", "scripts/tests/test_av1_corpus_speed.py", "scripts/thumbnail_oracle.py", "scripts/test_oracle.py", "tools/compat-corpus/round_files.py", "tools/stage3-report/r2pool.py", "scripts/oracle-ffmpeg.env", "scripts/install-ci-oracle-ffmpeg.sh", ".github/actions/oracle-cache/action.yml", "scripts/oracle_pin.py", "scripts/oracle_from_r2.py", "Cargo.toml", "Cargo.lock", ".github/workflows/av1-corpus.yml"]
   schedule:
     - cron: '23 16 * * 0'
   workflow_dispatch:
+    inputs:
+      speed:
+        description: Time and profile the files at one thread instead (scripts/av1_corpus_speed.py)
+        type: boolean
+        default: false
+      baseline:
+        description: The commit of this repository that the speed run compares the dispatched one with
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -29,13 +43,14 @@ concurrency:
 
 jobs:
   av1-c2-contract:
+    if: ${{ !inputs.speed }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - run: python3 -I -m unittest discover -s scripts/tests -p 'test_av1_corpus.py' -v
+      - run: python3 -I -m unittest discover -s scripts/tests -p 'test_av1_corpus*.py' -v
 
   av1-c2-corpus:
     needs: av1-c2-contract
@@ -107,3 +122,105 @@ jobs:
         run: |
           set -euo pipefail
           python3 -I scripts/av1_corpus.py summarize --records "$RUNNER_TEMP/records" --shards 8 | tee -a "$GITHUB_STEP_SUMMARY"
+
+  av1-speed:
+    if: github.repository == 'coreav-dev/coreav' && github.event_name == 'workflow_dispatch' && inputs.speed
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: The baseline is a commit the dispatched branch contains
+        if: inputs.baseline != ''
+        env:
+          BASELINE: ${{ inputs.baseline }}
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$BASELINE" HEAD
+          git worktree add --detach "$RUNNER_TEMP/baseline" "$BASELINE"
+      - name: Fetch the shard
+        env:
+          R2_ENDPOINT: ${{ secrets.COREAV_CORPUS_R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.COREAV_CORPUS_R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.COREAV_CORPUS_R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ vars.COREAV_CORPUS_R2_BUCKET }}
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 -I scripts/av1_corpus.py fetch --dest "$RUNNER_TEMP/media" --shard '${{ matrix.shard }}/8'
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          toolchain: stable
+      - name: Build the decoders
+        run: |
+          set -euo pipefail
+          cargo build --locked --profile dist -p coreav-backend-av1 --example decode --target-dir "$RUNNER_TEMP/candidate"
+          RUSTFLAGS='-C relocation-model=static' \
+            cargo build --locked --profile av1-measurement -p coreav-backend-av1 --example decode --target-dir "$RUNNER_TEMP/profiled"
+          if [ -d "$RUNNER_TEMP/baseline" ]; then
+            mkdir -p "$RUNNER_TEMP/baseline/crates/coreav-backend-av1/examples"
+            cp crates/coreav-backend-av1/examples/decode.rs "$RUNNER_TEMP/baseline/crates/coreav-backend-av1/examples/"
+            cd "$RUNNER_TEMP/baseline"
+            cargo build --locked --profile dist -p coreav-backend-av1 --example decode --target-dir "$RUNNER_TEMP/baseline-target"
+            RUSTFLAGS='-C relocation-model=static' \
+              cargo build --locked --profile av1-measurement -p coreav-backend-av1 --example decode --target-dir "$RUNNER_TEMP/baseline-profiled"
+          fi
+      - name: Install perf
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends "linux-tools-$(uname -r)" binutils
+          sudo sysctl -w kernel.perf_event_paranoid=1
+      - uses: ./.github/actions/oracle-cache
+      - name: Install the pinned binary oracle
+        run: scripts/install-ci-oracle-ffmpeg.sh "$RUNNER_TEMP/oracle"
+      - name: Time and profile each file
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/records"
+          lscpu | grep 'Model name'
+          baseline=()
+          if [ -d "$RUNNER_TEMP/baseline" ]; then
+            baseline=(--baseline "$RUNNER_TEMP/baseline-target/dist/examples/decode" \
+              --baseline-profiled "$RUNNER_TEMP/baseline-profiled/av1-measurement/examples/decode")
+          fi
+          python3 -I scripts/av1_corpus_speed.py run --files "$RUNNER_TEMP/media" \
+            --candidate "$RUNNER_TEMP/candidate/dist/examples/decode" \
+            --profiled "$RUNNER_TEMP/profiled/av1-measurement/examples/decode" "${baseline[@]}" \
+            --ffmpeg "$RUNNER_TEMP/oracle/ffmpeg" --ffprobe "$RUNNER_TEMP/oracle/ffprobe" \
+            --out "$RUNNER_TEMP/records/shard-${{ matrix.shard }}.json"
+      - name: Remove the media
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/media"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: av1-speed-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/records
+          if-no-files-found: ignore
+          retention-days: 30
+
+  av1-speed-summary:
+    needs: av1-speed
+    if: always() && needs.av1-speed.result != 'skipped'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: av1-speed-shard-*
+          path: ${{ runner.temp }}/records
+          merge-multiple: true
+      - name: Ratios and profile
+        run: |
+          set -euo pipefail
+          python3 -I scripts/av1_corpus_speed.py summarize --records "$RUNNER_TEMP/records" --shards 8 | tee -a "$GITHUB_STEP_SUMMARY"

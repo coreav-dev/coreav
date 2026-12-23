@@ -1,0 +1,70 @@
+# cargo-fuzz project (docs/design/fuzz-campaign.md); outside the
+# workspace, never published. Each target runs a family of kernels with and
+# without SIMD and requires the same output.
+[package]
+name = "coreav-kernels-av1-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+coreav-kernels-av1 = { path = "..", features = ["test-support"] }
+
+[[bin]]
+name = "inter"
+path = "fuzz_targets/inter.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cdef"
+path = "fuzz_targets/cdef.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "transform"
+path = "fuzz_targets/transform.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "deblock"
+path = "fuzz_targets/deblock.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "restoration"
+path = "fuzz_targets/restoration.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "intra"
+path = "fuzz_targets/intra.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "grain"
+path = "fuzz_targets/grain.rs"
+test = false
+doc = false
+bench = false
+
+[lints.rust]
+unsafe_code = "forbid"

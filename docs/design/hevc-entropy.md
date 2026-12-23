@@ -27,8 +27,8 @@ memory preconditions and compare both implementations on arbitrary bytes.
 Level decoding visits a 16-position group once to read greater-than-one
 flags. Retain that pass and collect the significant positions in a `u16`
 mask. The sign and remaining-level passes then visit only the set bits,
-from the highest scan position to the lowest. Coefficient storage,
-context transitions, sign hiding and Rice adaptation remain unchanged.
+from the highest scan position to the lowest. Context transitions, sign
+hiding and Rice adaptation remain unchanged.
 
 Keep the original three-pass implementation as a test-only reference.
 Compare output, coefficient flags, contexts, carried group state and the
@@ -36,3 +36,29 @@ complete CABAC state on arbitrary masks and byte sources, including
 truncation and exhausted bin budgets. Exhaust the position-mask domain in
 unit tests and run the differential target on Actions before measuring.
 This candidate uses checked access only and introduces no assembly.
+
+## Word-based arithmetic decoding
+
+The arithmetic decoder of 9.3.4.3 keeps its 9-bit offset above up to 54
+lookahead bits in one `u64`, and refills whole bytes when an operation needs
+more bits than remain. Renormalization then only lowers the lookahead
+count. The reported position, the bit before a terminating bin, the picture
+bin budget and every error stay those of the bit-serial decoder. After a
+failed read the interval is unspecified, because a failed engine decodes
+nothing more.
+
+A bypass bin is one step of a long division of the offset by the range, so
+one 32-bit division yields the next 16 bypass bins. Sign bits and
+`coeff_abs_level_remaining` codewords take the bins they need from that
+quotient. When fewer than 16 bits remain, when a codeword is longer or when
+the bin budget does not cover it, the bins are decoded one at a time, which
+gives the same bins, position and error as the serial order.
+
+Significance flags are collected directly in the position mask, with context
+increments tabulated by scan, neighbour pattern and scan position. A level
+that is not significant is never stored.
+
+The bit-serial decoder and the serial block parser stay as test-only
+references. Unit tests and the `levels` fuzz target compare results, output,
+contexts, position, budget and phase on arbitrary bytes, including truncation,
+exhausted budgets, PCM bits and restarts. All of it is safe code.

@@ -49,15 +49,13 @@ function run() {
     return;
   }
   let child;
-  try {
-    child = spawn(binary, process.argv.slice(2), { stdio: "inherit", windowsHide: true });
-  } catch {
-    // Errors that spawn throws at once (ENOEXEC on macOS): as below.
-    import("./wasi.mjs");
-    return;
-  }
   const forward = FORWARDED.map((signal) => {
     const handler = () => {
+      if (child?.pid === undefined) {
+        release();
+        process.kill(process.pid, signal);
+        return;
+      }
       try {
         child.kill(signal);
       } catch {
@@ -70,6 +68,20 @@ function run() {
   const release = () => {
     for (const [signal, handler] of forward) process.off(signal, handler);
   };
+  // Node.js calls signal handlers from its event loop, and drops a signal
+  // whose handler is gone by then: one turn of the loop before `release`
+  // lets a signal that arrived during `spawn` stop this process.
+  const fallback = () => setImmediate(() => {
+    release();
+    import("./wasi.mjs");
+  });
+  try {
+    child = spawn(binary, process.argv.slice(2), { stdio: "inherit", windowsHide: true });
+  } catch {
+    // Errors that spawn throws at once (ENOEXEC on macOS): as below.
+    fallback();
+    return;
+  }
   let started = false;
   child.on("spawn", () => {
     started = true;
@@ -81,8 +93,7 @@ function run() {
     // binary of another architecture starts through /bin/sh and exits
     // 126); the install script ran it once already.
     if (started) return;
-    release();
-    import("./wasi.mjs");
+    fallback();
   });
   child.on("exit", (code, signal) => {
     release();

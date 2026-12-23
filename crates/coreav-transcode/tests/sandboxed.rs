@@ -39,7 +39,7 @@ fn main() -> ExitCode {
         eprintln!("skipping: the launcher needs Unix");
         return ExitCode::SUCCESS;
     }
-    let cases: [(&str, fn()); 17] = [
+    let cases: [(&str, fn()); 19] = [
         ("real encoders through the launcher", real_encoders),
         ("an encoder that exits early with an error", exits_early),
         (
@@ -67,6 +67,14 @@ fn main() -> ExitCode {
             exits_without_reading,
         ),
         ("an encoder whose child keeps its pipes", child_keeps_pipes),
+        (
+            "an encoder that leaves a child behind",
+            child_ends_with_the_encoder,
+        ),
+        (
+            "an encoder that leaves its group and stops",
+            stops_outside_its_group,
+        ),
         ("an encoder that writes a file", writes_a_file),
         ("an encoder that is not there", missing_program),
         ("dropping an encoder returns at once", drop_returns_at_once),
@@ -423,9 +431,6 @@ fn exits_without_reading() {
 /// own redirections (POSIX; dash does, bash keeps `<&0`). The variant
 /// without a child is `exits_early`.
 fn fails_with_child_on_input() {
-    if !sees_the_exit() {
-        return;
-    }
     let p = script("boom", "echo boom >&2; exec 3<&0; sleep 60 <&3 & exit 3");
     let (result, took) = run(&p, 30, 1 << 20);
     let e = result.unwrap_err();
@@ -438,9 +443,6 @@ fn fails_with_child_on_input() {
 /// The same with a successful exit: the frames it never read make it an
 /// error, also at once.
 fn quits_with_child_on_input() {
-    if !sees_the_exit() {
-        return;
-    }
     let p = script("quit", "exec 3<&0; sleep 60 <&3 & exit 0");
     let (result, took) = run(&p, 30, 1 << 20);
     let e = result.unwrap_err();
@@ -448,22 +450,7 @@ fn quits_with_child_on_input() {
     assert!(took < WELL_BEFORE_THE_DEADLINE, "{took:?}");
 }
 
-/// Whether the encoder's exit is seen while a child holds its pipes, so the
-/// cases that call this end at once: only Linux's `waitid` with `WNOWAIT`
-/// sees it; elsewhere the encode ends at its deadline
-/// (`docs/design/transcode.md`, "Sandbox"). Says so when it is not.
-fn sees_the_exit() -> bool {
-    if cfg!(target_os = "linux") {
-        return true;
-    }
-    eprintln!("skipping: only Linux sees the encoder exit while its child holds its pipes");
-    false
-}
-
 fn child_keeps_pipes() {
-    if !sees_the_exit() {
-        return;
-    }
     // The encoder exits, its child (same process group) keeps the pipes
     // open: the group is killed when the encoder exits, so the output ends
     // without waiting for the deadline.
@@ -471,6 +458,47 @@ fn child_keeps_pipes() {
     let (result, took) = run(&p, 3, 1 << 20);
     assert_eq!(result.unwrap(), 0);
     assert!(took < DEADLINE, "{took:?}");
+}
+
+/// A process the encoder leaves in its group ends with it, also when it holds
+/// none of the pipes.
+fn child_ends_with_the_encoder() {
+    let p = script(
+        "parent",
+        "sleep 60 </dev/null >/dev/null 2>&1 & echo \"child $! left\" >&2; exit 3",
+    );
+    let (result, _) = run(&p, 3, 1 << 20);
+    let e = result.unwrap_err();
+    let pid = e.message.split("child ").nth(1).unwrap();
+    let pid = pid.split(' ').next().unwrap();
+    // Gone, or a zombie its new parent has not reaped yet. The kill is only
+    // sent by now, so it may take a moment.
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let state = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", pid])
+            .output()
+            .unwrap();
+        let state = String::from_utf8(state.stdout).unwrap();
+        if state.trim().is_empty() || state.trim().starts_with('Z') {
+            break;
+        }
+        assert!(Instant::now() < until, "{pid}: {state}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// An encoder that moves to its parent's group, out of the group kill's
+/// reach, and stops there is still killed at the deadline.
+fn stops_outside_its_group() {
+    let p = script(
+        "stopped",
+        "exec perl -e 'setpgrp(0, getpgrp(getppid())) or die; kill STOP => $$; sleep 60'",
+    );
+    let (result, took) = run(&p, 3, 1 << 20);
+    let e = result.unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Timeout, "{e:?}");
+    assert!(took >= DEADLINE, "{took:?}");
 }
 
 fn writes_a_file() {

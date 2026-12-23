@@ -98,6 +98,8 @@ esbuild and Biome:
   caller's arguments, streams and exit code. It passes SIGINT, SIGTERM
   and SIGHUP on to the binary, so that stopping the launcher stops the
   command, and it ends as the binary ended, also when a signal ended it.
+  It handles these signals from before it starts the binary, because a
+  signal between the start and the handlers would end only the launcher.
   Without a binary it runs the WASI build. It also falls back to the WASI
   build when the binary cannot be spawned (`ENOENT`, `EACCES`, or an
   error that `spawn` throws at once, as macOS does for `ENOEXEC`). A command

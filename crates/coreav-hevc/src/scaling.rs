@@ -151,10 +151,93 @@ impl ScalingLists {
     }
 }
 
+/// Expanded factors of one picture, whose slices share one set of scaling lists.
+///
+/// A block that starts with zero is not expanded yet: 7.4.5 makes every factor greater than zero.
+pub(crate) struct Factors(Vec<u8>);
+
+impl Factors {
+    /// Every matrix of every transform size: six 4x4, 8x8 and 16x16 and two 32x32 blocks.
+    pub(crate) const LEN: usize = 6 * (16 + 64 + 256) + 2 * 1024;
+
+    /// Takes `LEN` zeros.
+    pub(crate) fn new(values: Vec<u8>) -> Self {
+        Self(values)
+    }
+
+    pub(crate) fn values(&self) -> &Vec<u8> {
+        &self.0
+    }
+
+    pub(crate) fn copy_from(&mut self, source: &Self) {
+        self.0.copy_from_slice(&source.0);
+    }
+
+    /// Returns the factors of one block, expanding its matrix on first use.
+    pub(crate) fn factors(
+        &mut self,
+        lists: Option<&ScalingLists>,
+        log2_size: u32,
+        matrix: usize,
+    ) -> Result<&[u8]> {
+        let Some(lists) = lists else {
+            return Ok(&FLAT);
+        };
+        let (start, index) = match (log2_size, matrix) {
+            (2, 0..=5) => (0, matrix),
+            (3, 0..=5) => (96, matrix),
+            (4, 0..=5) => (480, matrix),
+            (5, 0 | 3) => (2016, matrix / 3),
+            _ => return Err(Error::InvalidData("scaling_factor_block")),
+        };
+        let area = 1usize << (2 * log2_size);
+        let start = start + index * area;
+        let output = self
+            .0
+            .get_mut(start..start + area)
+            .ok_or(Error::InvalidData("scaling_factor_output"))?;
+        if output.first() == Some(&0) {
+            lists.factors(log2_size, matrix, output)?;
+        }
+        Ok(output)
+    }
+}
+
+static FLAT: [u8; 1024] = [16; 1024];
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::params::tests::Writer;
+
+    #[test]
+    fn expanded_factors_match_a_fresh_expansion_for_every_block_in_any_order() -> Result<()> {
+        let mut lists = ScalingLists::normative();
+        let mut seed = 1u8;
+        for value in lists.values.iter_mut().flatten().flatten() {
+            seed = seed.wrapping_mul(29).wrapping_add(17);
+            *value = seed.max(1);
+        }
+        lists.dc = [[3, 5, 7, 11, 13, 17], [19, 23, 29, 31, 37, 41]];
+        let mut factors = Factors::new(vec![0; Factors::LEN]);
+        for _ in 0..2 {
+            for matrix in (0..6).rev() {
+                for log2 in 2..=5 {
+                    let mut expected = vec![0; 1 << (2 * log2)];
+                    let result = lists.factors(log2, matrix, &mut expected);
+                    let cached = factors.factors(Some(&lists), log2, matrix);
+                    assert_eq!(cached.is_ok(), result.is_ok());
+                    if result.is_ok() {
+                        assert_eq!(cached?, expected);
+                    }
+                }
+            }
+        }
+        assert!(factors.factors(None, 5, 0)?.iter().all(|v| *v == 16));
+        assert!(factors.factors(Some(&lists), 6, 0).is_err());
+        assert!(factors.factors(Some(&lists), 2, 6).is_err());
+        Ok(())
+    }
 
     #[test]
     fn disabled_lists_are_flat_at_every_transform_size() -> Result<()> {
