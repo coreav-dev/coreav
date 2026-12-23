@@ -1548,10 +1548,12 @@ fn timecodes_that_do_not_fit_are_left_out() {
     assert!(copy(&source, 2, 3, true) == copy(&source, 2, 3, false));
     assert!(copy(&source, 3, 3, true) == copy(&source, 3, 3, false));
 
-    // The one sample cannot last as long as this video.
+    // In the timecode's clock, twice as fine, one sample cannot last as long
+    // as this video.
     let mut long = short;
+    long.timescale = 5_000;
     for sample in &mut long.samples {
-        sample.duration = 1 << 31;
+        sample.duration = 1 << 30;
     }
     let source = build(&file(vec![long]));
     assert!(copy(&source, 1, 4, true) == copy(&source, 1, 4, false));
