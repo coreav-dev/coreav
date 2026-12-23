@@ -325,6 +325,7 @@ jobs:
           cargo clippy -p coreav-cli --no-default-features --features cli,native-vp9 --all-targets -- -D warnings
           cargo clippy -p coreav-cli --features native-vp9,native-h264,ffmpeg-fallback --all-targets -- -D warnings
           cargo clippy -p coreav-cli --no-default-features --features cli,native-av1 --all-targets -- -D warnings
+          cargo clippy -p coreav-cli --no-default-features --features cli,native-hevc --all-targets -- -D warnings
           cargo clippy -p coreav-decode-oracle --features native-vp9,native-h264,native-av1 --all-targets -- -D warnings
           cargo test -p coreav-backend-libopus --features libopus
           cargo test -p coreav-worker --features libopus

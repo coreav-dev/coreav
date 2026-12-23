@@ -157,6 +157,10 @@ class Tiers(unittest.TestCase):
         self.assertEqual(crates, {'coreav-hevc', 'coreav-kernels-hevc', 'coreav-backend-hevc'})
         self.assertIn('native-hevc', words[words.index('--features') + 1].split(','))
         self.assertIn('--all-targets', words)
+        commands = [line.strip() for s in self.ci['jobs']['check']['steps'] if 'if' not in s
+                    for line in s.get('run', '').splitlines()]
+        self.assertIn('cargo clippy -p coreav-cli --no-default-features --features cli,native-hevc --all-targets -- -D warnings',
+                      commands)
 
     def test_shared_fixtures_are_produced_once_and_consumed_without_generation(self):
         for name in ('isobmff-fixtures', 'isobmff-command-compat'):
