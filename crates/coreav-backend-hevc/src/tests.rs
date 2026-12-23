@@ -1094,3 +1094,98 @@ fn selected_native_errors_never_open_a_fallback() -> Result<()> {
     assert_eq!(spy.0.load(Ordering::Relaxed), 0);
     Ok(())
 }
+
+#[test]
+fn lagging_frames_and_idle_pictures_share_the_pending_byte_bound() -> Result<()> {
+    let fixture = pcm::pcm_fixture(8, 8, false)?;
+    let first = access_unit(fixture.sets.iter().chain([&fixture.nal]), false);
+    let next = access_unit([&fixture.nal], false);
+    for threads in [1usize, 2, 4, 8] {
+        for frames in [1usize, 2, 3, 6] {
+            let limits = Limits {
+                max_pending_bytes: frames as u64 * 96,
+                ..Limits::default()
+            };
+            let mut decoder = native_with_limits_for_test(&limits, threads)?;
+            let mut held = Vec::new();
+            for index in 0..60 {
+                let unit = if index == 0 { &first } else { &next };
+                decoder.send_packet(&packet(unit, Some(index), false))?;
+                if let Some(frame) = decoder.receive_frame()? {
+                    let Pixels::Cpu(mut picture) = frame.pixels else {
+                        return Err("not CPU output".into());
+                    };
+                    picture.row_mut(0, 0).ok_or("no first row")?.fill(0xa5);
+                    held.push(picture);
+                }
+                if held.len() < threads + 2 + frames {
+                    continue;
+                }
+                let format = held[0].format();
+                held.clear();
+                let mut idle = Vec::new();
+                loop {
+                    let picture = decoder.output.pool.take(8, 8, format)?;
+                    if picture.row(0, 0).ok_or("no first row")?[0] != 0xa5 {
+                        break;
+                    }
+                    idle.push(picture);
+                }
+                let waiting = decoder.output.ready.len();
+                assert!(
+                    idle.is_empty() || waiting + idle.len() <= frames,
+                    "threads={threads}: {waiting} waiting and {} idle, limit {frames}",
+                    idle.len()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_depth_change_at_the_same_size_never_reuses_the_other_format() -> Result<()> {
+    for threads in [1usize, 4] {
+        let mut decoder = NativeHevc::with_options(NativeOptions {
+            threads: Some(threads),
+        })
+        .open(&StreamConfig::new(Codec::Hevc), &Limits::default())?;
+        let fixtures = [
+            pcm::pcm_fixture(8, 8, false)?,
+            pcm::pcm_fixture(10, 10, false)?,
+        ];
+        let mut held = std::collections::VecDeque::new();
+        let mut seen = 0;
+        for index in 0..24usize {
+            if index < 23 {
+                let fixture = &fixtures[index / 4 % 2];
+                let unit = access_unit(fixture.sets.iter().chain([&fixture.nal]), false);
+                decoder.send_packet(&packet(&unit, Some(index as i64), false))?;
+            } else {
+                decoder.send_eof()?;
+            }
+            while let Some(frame) = decoder.receive_frame()? {
+                let at = frame.pts.ok_or("no timestamp")? as usize;
+                let bytes = 1 + at / 4 % 2;
+                let Pixels::Cpu(mut picture) = frame.pixels else {
+                    return Err("not CPU output".into());
+                };
+                for (plane, samples) in picture.planes().iter().zip(&fixtures[at / 4 % 2].planes) {
+                    let expected: Vec<u8> = samples
+                        .iter()
+                        .flat_map(|value| value.to_le_bytes().into_iter().take(bytes))
+                        .collect();
+                    assert_eq!(plane.data(), expected, "threads={threads}, picture={at}");
+                }
+                picture.row_mut(0, 0).ok_or("no row")?.fill(0xa5);
+                held.push_back(picture);
+                if held.len() > 2 {
+                    held.pop_front();
+                }
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 23);
+    }
+    Ok(())
+}

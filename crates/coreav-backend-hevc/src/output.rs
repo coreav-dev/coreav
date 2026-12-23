@@ -66,16 +66,18 @@ impl Output {
             .ok_or(limit("HEVC output memory overflow"))
     }
 
-    /// Pending frames and idle pictures share one bound, so the pool follows every change.
-    fn set_pending(&mut self, bytes: u64) {
-        self.pending = bytes;
-        self.pool.pending(bytes);
+    /// Queued frames and idle pictures share one bound. A queued frame can outlast its
+    /// share of `pending` (see `consume`), so the pool counts the queue itself.
+    fn share_bound(&self) {
+        self.pool
+            .pending(self.ready.iter().map(|entry| entry.bytes).sum());
     }
 
     pub(super) fn pop(&mut self) -> Option<Frame> {
         self.ready.pop_front().map(|entry| {
-            self.set_pending(self.pending - entry.bytes);
+            self.pending -= entry.bytes;
             self.pending_memory -= entry.memory;
+            self.share_bound();
             entry.frame
         })
     }
@@ -85,17 +87,17 @@ impl Output {
             .ready
             .get(offset)
             .ok_or(invalid("missing HEVC serial output"))?;
-        let pending = self
+        self.pending = self
             .pending
             .checked_sub(entry.bytes)
             .ok_or(invalid("HEVC pending byte underflow"))?;
-        self.set_pending(pending);
         Ok(())
     }
 
     pub(super) fn pop_rows(&mut self) -> Option<Frame> {
         self.ready.pop_front().map(|entry| {
             self.pending_memory -= entry.memory;
+            self.share_bound();
             entry.frame
         })
     }
@@ -240,7 +242,7 @@ impl Output {
                 .min(self.limits.max_pending_bytes),
             self.slots,
         );
-        self.pool.pending(self.pending);
+        self.share_bound();
         let mut pixels = self.pool.take(width, height, format)?;
         let capacity = pixels.capacity_bytes();
         memory
@@ -282,7 +284,8 @@ impl Output {
             bytes,
             memory: owned,
         });
-        self.set_pending(pending);
+        self.pending = pending;
+        self.share_bound();
         self.decoded = decoded;
         Ok(true)
     }
@@ -449,7 +452,8 @@ impl Output {
                 self.pending_memory -= entry.memory;
             }
         }
-        self.set_pending(self.ready.iter().map(|entry| entry.bytes).sum());
+        self.pending = self.ready.iter().map(|entry| entry.bytes).sum();
+        self.share_bound();
     }
 
     pub(super) fn cost(&self, debt: usize, frame_bytes: usize) -> coreav_hevc::Result<SinkCost> {
@@ -607,16 +611,23 @@ mod tests {
                         );
                     }
                 }
-                let mut excessive = planes.clone();
                 let last = (window[2] as usize * 2 + 1) * width + window[0] as usize * 2 + 1;
-                if let Some(sample) = excessive.get_mut(0).and_then(|plane| plane.get_mut(last)) {
-                    *sample = 1 << depth;
-                }
-                assert_eq!(
-                    Output::fill_planes(info, sources(&excessive, width, height), &mut destination)
+                let blank = planes.each_ref().map(|plane| vec![0; plane.len()]);
+                for mut excessive in [planes, blank] {
+                    if let Some(sample) = excessive.get_mut(0).and_then(|plane| plane.get_mut(last))
+                    {
+                        *sample = 1 << depth;
+                    }
+                    assert_eq!(
+                        Output::fill_planes(
+                            info,
+                            sources(&excessive, width, height),
+                            &mut destination
+                        )
                         .map_err(|error| error.to_string()),
-                    Err(invalid("HEVC output sample exceeds its depth").to_string())
-                );
+                        Err(invalid("HEVC output sample exceeds its depth").to_string())
+                    );
+                }
             }
         }
         Ok(())
