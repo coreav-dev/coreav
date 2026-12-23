@@ -256,13 +256,17 @@ Milestone 8 replaces kernels in the order of their share of the profile. A famil
 
 **The inverse transforms** (7.13.3) cover every size and type at 8 and 10 bits; 12 bits and the lossless transform stay scalar. The butterfly networks are written once, as a macro both the scalar and the vector code expand. Columns, and rows at 8 bits, run 16 at a time in 16-bit elements, in which the clamp of the butterfly additions is a saturating addition; rows at 10 bits run 8 at a time in 32-bit elements. Rows that hold no coefficient are skipped, and a DCT block with only its first coefficient adds one value. Section 7.13.2 requires that a stream keep the intermediate values in range and defines no output for one that does not. For such a stream every kernel, scalar or not, saturates the values of a transform with a 16-bit range to it, so the same file decodes to the same frames on every CPU. With the `conformance` feature the scalar transforms run after the AVX2 ones, only to report the values that leave the ranges.
 
+**Intra prediction** (7.11.2) covers the Paeth, smooth and directional predictors at every size, angle and bit depth. The edges are prepared by scalar code and lie in arrays with room for a vector to load around them. A directional prediction above 90 degrees is made column by column from the left edge and transposed, then the samples whose position is on the edge above replace theirs. The DC and recursive predictors and chroma from luma stay scalar.
+
 **Deblocking** (7.14.6) filters the four lines across an edge at once, in 16 bits. Vertical edges are transposed on the way in and out. The masks select, line by line, among the unfiltered, narrow and wide results.
 
 **CDEF** (7.15) copies the block and the samples around it to a small buffer in 16 bits, in which a sample that is not available has a value so far from every other that the constraint function gives 0 for it. The filter then has no case for edges. The direction search adds the block's rows, each displaced by its direction, to make the partial sums.
 
 **Loop restoration** (7.17) first copies the block and three samples around it through the get source sample process, so the filters have no case for stripes or picture edges. The Wiener filter runs 16 columns at once with 16-bit intermediates. The box filters run 8 columns at once in 32 bits; their division by `z + 1` is a division of floats, which rounds down to the same quotient for all 256 values of `z`.
 
-**How equality is checked (bar C3).** `src/simd/tests.rs` compares each kernel with its scalar one over every block size, filter, fraction and depth. The fuzz targets `inter`, `cdef`, `transform`, `deblock` and `restoration` do so on inputs the fuzzer chooses. `av1-conformance.yml` runs the tests with `COREAV_REQUIRE_AVX2` set, which makes them fail rather than pass unrun on a CPU without AVX2, and again with the `scalar` feature.
+**Film grain** (7.18.3) adds the noise 16 samples at once and computes the indexes of the chroma samples into the scaling table the same way. The table is expanded to one entry per sample value first, so the interpolation at 10 and 12 bits is done once per frame. Making the grain and the noise stripes stays scalar.
+
+**How equality is checked (bar C3).** `src/simd/tests.rs` compares each kernel with its scalar one over every block size, filter, fraction and depth. The fuzz targets `inter`, `intra`, `cdef`, `transform`, `deblock`, `restoration` and `grain` do so on inputs the fuzzer chooses. `av1-conformance.yml` runs the tests with `COREAV_REQUIRE_AVX2` set, which makes them fail rather than pass unrun on a CPU without AVX2, and again with the `scalar` feature.
 
 ## Risks
 
