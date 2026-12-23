@@ -2,13 +2,13 @@
 //! either fails with an error or writes an output that the parser accepts,
 //! with the movie box first, whose streams hold every sample of the kept
 //! source streams: the same bytes, decode durations and composition
-//! offsets, in order.
+//! offsets, in order, before any timecode track asked for.
 #![no_main]
 
 use coreav_isobmff::{
     Allowlist, Budget, BufferedSource, Limits, Packet, Rational, SliceSource, Source, probe,
 };
-use coreav_isobmff_write::{OnUnsupported, RemuxOptions, remux_mp4};
+use coreav_isobmff_write::{OnUnsupported, RemuxOptions, StreamTimecode, Timecode, remux_mp4};
 use libfuzzer_sys::fuzz_target;
 
 fn packets(data: &[u8], limits: &Limits, stream_index: Option<usize>, nth: usize) -> Vec<Packet> {
@@ -59,6 +59,14 @@ fuzz_target!(|data: &[u8]| {
         } else {
             OnUnsupported::Fail
         },
+        timecodes: (choice & 16 != 0)
+            .then(|| StreamTimecode {
+                stream: 0,
+                timecode: Timecode::parse("01:00:00;02", Rational::from_int(30))
+                    .expect("a timecode"),
+            })
+            .into_iter()
+            .collect(),
         ..RemuxOptions::default()
     };
     let mut out = Vec::new();
@@ -75,7 +83,8 @@ fuzz_target!(|data: &[u8]| {
     )
     .expect("the output parses");
     assert!(!movie.fragmented);
-    assert_eq!(movie.tracks.len(), summary.tracks.len());
+    let copied = summary.tracks.len();
+    assert_eq!(movie.tracks.len(), copied + options.timecodes.len());
     for (nth, kept) in summary.tracks.iter().enumerate() {
         let written = packets(&out, &Limits::default(), None, nth);
         let source = packets(input, &limits, Some(kept.stream_index), 0);

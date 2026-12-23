@@ -72,6 +72,8 @@ pub enum TrackMedia {
         /// Volume, 8.8 fixed point (`0x0100` is full volume).
         volume: i16,
     },
+    /// A QuickTime timecode track (handler `tmcd`, `nmhd`).
+    Timecode,
 }
 
 /// A box written into the output as given: its type and payload. The
@@ -377,6 +379,10 @@ impl Muxer {
         Ok(())
     }
 
+    pub(crate) fn movie_timescale(&self) -> u32 {
+        self.movie.timescale
+    }
+
     /// Sets a track's header duration in movie ticks; `None` for the sum of
     /// its edits, or its media duration without an edit list.
     pub fn set_duration(&mut self, track: usize, duration: Option<u64>) -> Result<(), Error> {
@@ -494,7 +500,12 @@ impl Muxer {
         }
         self.written = true;
         for track in &mut self.tracks {
-            if self.chunking == Chunking::Packets {
+            if track.header.media == TrackMedia::Timecode {
+                // Its one sample comes first, before any priming: as many
+                // seconds ahead in every clock, so that several keep the
+                // order of their tracks.
+                track.tables.decode_start = -(i64::from(track.header.timescale) << 31);
+            } else if self.chunking == Chunking::Packets {
                 track.tables.decode_start = crate::moov::edited_decode_start(
                     &track.header.edits,
                     track.header.timescale,
@@ -549,6 +560,15 @@ impl Muxer {
                         layer: h.layer,
                         alternate_group: h.alternate_group,
                         volume,
+                    },
+                ),
+                TrackMedia::Timecode => (
+                    Media::Timecode,
+                    TrackFlags {
+                        flags: h.flags,
+                        layer: h.layer,
+                        alternate_group: h.alternate_group,
+                        volume: 0,
                     },
                 ),
             };

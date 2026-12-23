@@ -53,6 +53,7 @@ mod sanitize;
 mod scan;
 mod split;
 mod tables;
+mod timecode;
 pub mod ts_output;
 
 pub use clip::{clip_audio_mp4, clip_mp4, clip_mp4_input_seek};
@@ -71,6 +72,7 @@ pub use replace::{
     roll_boxes,
 };
 pub use split::split_mp4;
+pub use timecode::Timecode;
 
 use core::fmt;
 use coreav_isobmff::{Codec, Error, FourCc, Rational, TrackKind};
@@ -329,6 +331,18 @@ pub struct RemuxOptions {
     /// with `NoSuchTrack` before anything is written. Sanitization writes
     /// no item list, so it ignores this.
     pub left_out_covers: Vec<u64>,
+    /// Timecode tracks to write after the copied streams, which the summary
+    /// does not list. Replacements are not accepted beside them.
+    pub timecodes: Vec<StreamTimecode>,
+}
+
+/// A timecode track to write for one video stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamTimecode {
+    /// Position of the video among the output's streams, each named once.
+    pub stream: usize,
+    /// The timecode of its first frame.
+    pub timecode: Timecode,
 }
 
 /// A stream of one source in [`remux_mp4_inputs`].
@@ -353,6 +367,8 @@ pub struct RemuxInputsOptions {
     /// The origin of each source, as [`RemuxOptions::origin`] describes it;
     /// 0, or none for the last sources, preserves that source's timeline.
     pub origins: Vec<Rational>,
+    /// As [`RemuxOptions::timecodes`].
+    pub timecodes: Vec<StreamTimecode>,
 }
 
 /// The most source files accepted by [`remux_mp4_inputs`].

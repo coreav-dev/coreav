@@ -917,6 +917,7 @@ fn execute<S: Source, W: Write>(
                         on_unsupported: OnUnsupported::Drop,
                         metadata: Metadata::Copy,
                         left_out_covers: options.left_out_covers.clone(),
+                        timecodes: Vec::new(),
                     },
                     replacements,
                     out,

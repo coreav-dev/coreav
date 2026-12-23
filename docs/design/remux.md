@@ -70,6 +70,24 @@ identity through `streams`. Dropped-track and dropped-box diagnostics,
 movie metadata and `source_moov_first` describe input zero only. This keeps
 the existing single-input summary contract unchanged.
 
+### Timecode tracks
+
+`RemuxOptions::timecodes` and `RemuxInputsOptions::timecodes` add one QuickTime timecode track (`tmcd`) after the copied streams for each video they name. The default is none, so native `coreav remux` still drops the source's track and reports it. `coreav ffmpeg -c copy` names every copied video that `coreav ffprobe` gives a `timecode` tag. A video without one takes the timecode in the first input's format, which is there when a file has a timecode track no video refers to.
+
+As FFmpeg does, the writer makes a new track from the timecode's text and the video's average frame rate instead of copying the source's bytes:
+
+- The sample entry counts the rate rounded to a whole number of frames per second, in the video's timescale, doubled until it is at least 10,000. The drop-frame flag is set for `HH:MM:SS;FF`.
+- The one sample is the number of the first frame, big-endian. Drop-frame counting leaves out two numbers per 30 frames in every minute but each tenth. The sample is stored before all others and lasts as long as the video.
+- The video's `tref` box names the track. The track is not enabled by default, starts at 0 wherever the source's track starts, and has a null media header (`nmhd`).
+
+A text that is not a timecode, a rate that rounds to 0 or above 255 frames per second, and drop-frame counting at a rate that does not round to a multiple of 30 give no track, and the copy has no timecode. FFmpeg fails such a copy above 255 frames per second.
+
+The differences from FFmpeg:
+
+- A video with its own timecode keeps it. FFmpeg replaces it with a timecode in the first input's format.
+- A negative timecode is left out. FFmpeg writes it without its sign.
+- `coreav ffprobe` does not read the timecode of a fragmented file, so its copy has none.
+
 ## The shared writer (`mux`)
 
 `Muxer` writes an MP4 file whose samples are copied from elsewhere, in two
