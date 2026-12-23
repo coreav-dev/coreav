@@ -30,6 +30,7 @@
 
 #![forbid(unsafe_code)]
 
+mod annexb;
 mod bits;
 mod cdf;
 mod coeffs;
@@ -56,6 +57,7 @@ mod tables;
 mod tile;
 mod trace;
 
+pub use annexb::LengthDelimited;
 pub use error::{Error, LimitKind, Result};
 pub use frame::{
     Cdef, FilmGrain, FrameHeader, FrameSize, FrameType, LoopFilter, LoopRestoration, MAX_SEGMENTS,
