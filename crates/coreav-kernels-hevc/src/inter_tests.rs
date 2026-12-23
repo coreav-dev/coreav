@@ -1409,3 +1409,77 @@ fn partial_reference_rows_are_rejected_before_any_write_on_both_paths() {
         }
     }
 }
+
+#[cfg(all(not(feature = "scalar"), target_arch = "x86_64", target_os = "linux"))]
+#[test]
+fn interpolation_accesses_only_the_source_rows_and_the_output() {
+    use crate::simd::fence::Fence;
+
+    let (mut sources, mut outputs) = (Fence::new(), Fence::new());
+    for (component, limit, taps) in [(Component::Luma, 64, 8), (Component::Chroma, 32, 4)] {
+        let lead = taps / 2 - 1;
+        for (width, height) in (1..=limit).flat_map(|width| [(width, 1), (width, 6)]) {
+            for (px, py) in [(0, 0), (1, 0), (0, 2), (3, 1)] {
+                let bits = if width % 2 == 0 { 8 } else { 10 };
+                let depth = BitDepth::new(bits).unwrap();
+                let [(x, source_width), (y, source_height)] =
+                    [(px, width), (py, height)].map(|(phase, size)| {
+                        if phase == 0 {
+                            (0, size)
+                        } else {
+                            (lead, size + taps - 1)
+                        }
+                    });
+                let source: Vec<u16> = (0..source_width * source_height)
+                    .map(|n| ((n as u32).wrapping_mul(0x9e37_79b9) >> (32 - bits)) as u16)
+                    .collect();
+                let request = config(bits, component, x, y, px, py).unwrap();
+                let mut expected = vec![0; width * height];
+                inter::interpolate_inter_scalar(
+                    request,
+                    RefPlane::new(&source, source_width, source_width, source_height).unwrap(),
+                    RectMut::new(&mut expected, width, width, height).unwrap(),
+                )
+                .unwrap();
+                let mut rounded = vec![0; width * height];
+                predict_uni(
+                    depth,
+                    Rect::new(&expected, width, width, height).unwrap(),
+                    RectMut::new(&mut rounded, width, width, height).unwrap(),
+                )
+                .unwrap();
+                for (against_start, marked) in
+                    [(false, false), (false, true), (true, false), (true, true)]
+                {
+                    let case = (component, width, height, px, py, against_start, marked);
+                    let held = sources.hold(&source, against_start);
+                    let held =
+                        RefPlane::new(held, source_width, source_width, source_height).unwrap();
+                    let held = if marked {
+                        held.checked_for(depth)
+                    } else {
+                        held
+                    };
+                    let mut predictor = vec![0; width * height];
+                    interpolate_inter(
+                        request,
+                        held,
+                        RectMut::new(&mut predictor, width, width, height).unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(predictor, expected, "{case:?}");
+                    let samples = outputs.hold(&vec![0xabcd; width * height], against_start);
+                    predict_inter_uni(
+                        request,
+                        held,
+                        RectMut::new(samples, width, width, height).unwrap(),
+                        &mut predictor,
+                        &mut [0; 512],
+                    )
+                    .unwrap();
+                    assert_eq!(*samples, rounded[..], "{case:?}");
+                }
+            }
+        }
+    }
+}

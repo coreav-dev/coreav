@@ -80,6 +80,11 @@ impl ReferencePlane {
     }
 
     #[cfg(test)]
+    pub(super) fn checked_samples(&self) -> usize {
+        self.checked as usize
+    }
+
+    #[cfg(test)]
     pub(crate) fn samples_mut(&mut self) -> &mut [u16] {
         self.checked = 0;
         &mut self.samples
@@ -161,6 +166,24 @@ mod tests {
         interpolate(&plane, 32)?;
         assert!(plane.write(32 * 32, &[0]).is_err());
         assert!(plane.check(32 * 32 + 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn only_rows_inside_the_checked_part_are_read_without_a_check() -> Result<()> {
+        let depth = kernels::BitDepth::new(8)?;
+        let mut plane = ReferencePlane::unchecked(vec![255; 32 * 32], depth);
+        plane.check(20 * 32)?;
+        plane.samples[3 * 32 + 9] = 256;
+        for rows in [8, 19, 20] {
+            assert!(interpolate(&plane, rows).is_ok(), "{rows}");
+        }
+        for rows in [21, 22, 32] {
+            assert!(interpolate(&plane, rows).is_err(), "{rows}");
+        }
+        plane.checked -= 1;
+        assert!(interpolate(&plane, 19).is_ok());
+        assert!(interpolate(&plane, 20).is_err());
         Ok(())
     }
 }

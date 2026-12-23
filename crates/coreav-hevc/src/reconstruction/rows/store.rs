@@ -503,7 +503,7 @@ impl crate::reconstruction::raster::Sink for RowPublisher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::reconstruction::{Memory, ReferenceState};
+    use crate::reconstruction::{Memory, ReferencePlane, ReferenceState};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
@@ -647,6 +647,34 @@ mod tests {
                 )?
                 .plane()
                 .is_ok()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn published_rows_are_checked_up_to_the_filtered_row() -> Result<()> {
+        let (store, mut publisher, source) = fixture()?;
+        let checked = |picture: &RetainedPicture| {
+            picture
+                .planes
+                .each_ref()
+                .map(ReferencePlane::checked_samples)
+        };
+        let planes = source.planes.each_ref().map(|plane| plane.to_vec());
+        publisher.motion(0..16, &source.cells[..32])?;
+        publisher.motion(16..32, &source.cells[32..])?;
+        for (dirty, filtered) in [(0..32, 16), (16..32, 32)] {
+            publisher.samples(0, dirty, filtered, &planes)?;
+            let storage = store.storage.read().unwrap();
+            assert_eq!(
+                checked(storage.as_ref().unwrap()),
+                [32 * filtered, 16 * filtered / 2, 16 * filtered / 2]
+            );
+        }
+        publisher.finish(Ok)?;
+        assert_eq!(
+            checked(store.picture().unwrap()),
+            [32 * 32, 16 * 16, 16 * 16]
         );
         Ok(())
     }

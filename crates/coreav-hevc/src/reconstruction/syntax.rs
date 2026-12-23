@@ -2526,6 +2526,9 @@ mod tests {
                 .map(|c| (c.mode, c.motion, c.qp, c.slice, c.reconstructed))
                 .collect::<Vec<_>>()
         );
+        for plane in &serial.retain(None, None)?.planes {
+            assert_eq!(plane.checked_samples(), plane.len());
+        }
         Ok(())
     }
 
