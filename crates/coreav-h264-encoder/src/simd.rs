@@ -112,6 +112,33 @@ impl Avx2 {
         Some(unsafe { satd_square(a, b, stride, width) })
     }
 
+    pub(crate) fn average_rows(
+        self,
+        out: &mut [u8],
+        out_stride: usize,
+        [a, b]: [&[u8]; 2],
+        stride: usize,
+        (width, height): (usize, usize),
+    ) -> Option<()> {
+        if !matches!(width, 4 | 8 | 16)
+            || !(1..=16).contains(&height)
+            || out_stride < width
+            || stride < width
+        {
+            return None;
+        }
+        let extent = |stride: usize| (height - 1).checked_mul(stride)?.checked_add(width);
+        let out = out.get_mut(..extent(out_stride)?)?;
+        let extent = extent(stride)?;
+        let sources = [a.get(..extent)?, b.get(..extent)?];
+        match width {
+            4 => unsafe { average_rows::<4>(out, out_stride, sources, stride, height) },
+            8 => unsafe { average_rows::<8>(out, out_stride, sources, stride, height) },
+            _ => unsafe { average_rows::<16>(out, out_stride, sources, stride, height) },
+        }
+        Some(())
+    }
+
     pub(crate) fn satd4(self, a: &[u8; 16], b: &[u8; 16]) -> u64 {
         unsafe { satd4(a, b) }
     }
@@ -124,6 +151,31 @@ impl Avx2 {
         let a = a.get(..extent)?;
         let b = b.get(..extent)?;
         Some(unsafe { ssd_square(a, b, stride, width) })
+    }
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn average_rows<const W: usize>(
+    out: &mut [u8],
+    out_stride: usize,
+    [a, b]: [&[u8]; 2],
+    stride: usize,
+    height: usize,
+) {
+    let (out, a, b) = (out.as_mut_ptr(), a.as_ptr(), b.as_ptr());
+    for y in 0..height {
+        unsafe {
+            let mean = _mm_avg_epu8(
+                rows(a.add(y * stride), 0, W, false),
+                rows(b.add(y * stride), 0, W, false),
+            );
+            let out = out.add(y * out_stride);
+            match W {
+                4 => out.cast::<i32>().write_unaligned(_mm_cvtsi128_si32(mean)),
+                8 => _mm_storel_epi64(out.cast(), mean),
+                _ => _mm_storeu_si128(out.cast(), mean),
+            }
+        }
     }
 }
 

@@ -445,14 +445,12 @@ pub(super) fn predict_one(
 ) -> Result<()> {
     if component == 0 {
         let samples = reference.luma((mx * 16 + part.x, my * 16 + part.y), mv)?;
-        let stride = reference.luma_stride();
-        let at = Tile::at(part.x, part.y);
-        return match part.width {
-            4 => luma_rows::<4>(tile, at, samples, stride, part.height),
-            8 => luma_rows::<8>(tile, at, samples, stride, part.height),
-            16 => luma_rows::<16>(tile, at, samples, stride, part.height),
-            _ => Err(Error::Internal),
-        };
+        let out = tile
+            .0
+            .get_mut(Tile::at(part.x, part.y)..)
+            .ok_or(Error::Internal)?;
+        let shape = (part.width, part.height);
+        return crate::kernels::average_rows(out, STRIDE, samples, reference.luma_stride(), shape);
     }
     let (x, y) = (part.x / 2, part.y / 2);
     let (width, height) = (part.width / 2, part.height / 2);
@@ -461,33 +459,6 @@ pub(super) fn predict_one(
     let dst = BlockMut::new(&mut tile.0, Tile::at(x, y), STRIDE, width, height)
         .map_err(|_| Error::Internal)?;
     crate::kernels::pixels().chroma_mc(dst, src, xf, yf);
-    Ok(())
-}
-
-fn luma_rows<const W: usize>(
-    tile: &mut Tile,
-    at: usize,
-    [a, b]: [&[u8]; 2],
-    stride: usize,
-    height: usize,
-) -> Result<()> {
-    if stride < W {
-        return Err(Error::Internal);
-    }
-    for row in 0..height {
-        let (Some(out), Some(a), Some(b)) = (
-            tile.0
-                .get_mut(at + row * STRIDE..)
-                .and_then(<[u8]>::first_chunk_mut::<W>),
-            a.get(row * stride..).and_then(<[u8]>::first_chunk::<W>),
-            b.get(row * stride..).and_then(<[u8]>::first_chunk::<W>),
-        ) else {
-            return Err(Error::Internal);
-        };
-        for (out, (&a, &b)) in out.iter_mut().zip(a.iter().zip(b)) {
-            *out = crate::kernels::average(a, b);
-        }
-    }
     Ok(())
 }
 

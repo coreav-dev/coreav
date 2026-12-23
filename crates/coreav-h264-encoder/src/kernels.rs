@@ -151,6 +151,58 @@ pub(crate) fn arithmetic() -> Option<crate::simd::Avx2> {
     *SIMD.get_or_init(crate::simd::Avx2::detect)
 }
 
+/// Writes the rounded averages of the `width` by `height` samples of `a` and
+/// `b`, whose rows are `stride` apart, to `out`, for widths 4, 8 and 16 and
+/// up to 16 rows.
+pub(crate) fn average_rows(
+    out: &mut [u8],
+    out_stride: usize,
+    [a, b]: [&[u8]; 2],
+    stride: usize,
+    (width, height): (usize, usize),
+) -> Result<()> {
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if let Some(simd) = arithmetic() {
+        return simd
+            .average_rows(out, out_stride, [a, b], stride, (width, height))
+            .ok_or(Error::Internal);
+    }
+    average_rows_scalar(out, out_stride, [a, b], stride, (width, height))
+}
+
+pub(crate) fn average_rows_scalar(
+    out: &mut [u8],
+    out_stride: usize,
+    [a, b]: [&[u8]; 2],
+    stride: usize,
+    (width, height): (usize, usize),
+) -> Result<()> {
+    if !matches!(width, 4 | 8 | 16)
+        || !(1..=16).contains(&height)
+        || out_stride < width
+        || stride < width
+    {
+        return Err(Error::Internal);
+    }
+    let extent = |stride: usize| (height - 1).checked_mul(stride)?.checked_add(width);
+    let out = extent(out_stride)
+        .and_then(|extent| out.get_mut(..extent))
+        .ok_or(Error::Internal)?;
+    let within = |plane: &[u8]| extent(stride).is_some_and(|extent| extent <= plane.len());
+    if !within(a) || !within(b) {
+        return Err(Error::Internal);
+    }
+    for (out, (a, b)) in out
+        .chunks_mut(out_stride)
+        .zip(a.chunks(stride).zip(b.chunks(stride)))
+    {
+        for (out, (&a, &b)) in out.iter_mut().zip(a.iter().zip(b)).take(width) {
+            *out = average(a, b);
+        }
+    }
+    Ok(())
+}
+
 /// The `width` by `width` areas at `at` of both planes, for widths 4, 8
 /// and 16 and a stride of at least the width.
 fn square<'a>(
