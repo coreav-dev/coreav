@@ -486,20 +486,23 @@ def compare_frames(ours, theirs):
 
 
 def report(args):
+    """Fails on a stream with a problem that is not its recorded divergence,
+    and on a recorded divergence whose problems changed or disappeared. A
+    stream's problems are the distinct problems of its reference commands."""
     results = [r for path in args.results for r in json.loads(pathlib.Path(path).read_text())]
     divergences = json.loads(pathlib.Path(args.divergences).read_text()) if args.divergences else []
-    known = {(d['group'], d['stream'], d['command']): d for d in divergences}
-    failures, stale = [], []
+    known = {(d['group'], d['stream']): d for d in divergences}
+    streams = {}
     for r in results:
-        k = (r['group'], r['stream'], r['command'])
+        streams.setdefault((r['group'], r['stream']), set()).update(r['problems'])
+    failures, stale = [], []
+    for k, problems in sorted(streams.items()):
         if k in known:
-            if r['problems'] != known[k]['problems']:
-                stale.append(f'{"/".join(k)}: recorded {known[k]["problems"]}, now {r["problems"]}')
-        elif r['problems']:
-            failures.append(f'{"/".join(k)}: {"; ".join(r["problems"])}')
-    seen = {(r['group'], r['stream'], r['command']) for r in results}
-    stale += [f'{"/".join(k)}: recorded but not run' for k in known if k not in seen]
-    streams = {(r['group'], r['stream']) for r in results}
+            if sorted(problems) != sorted(known[k]['problems']):
+                stale.append(f'{"/".join(k)}: recorded {sorted(known[k]["problems"])}, now {sorted(problems)}')
+        elif problems:
+            failures.append(f'{"/".join(k)}: {"; ".join(sorted(problems))}')
+    stale += [f'{"/".join(k)}: recorded but not run' for k in known if k not in streams]
     print(f'{len(streams)} streams, {len(results)} reference commands, '
           f'{sum(r.get("frames", 0) for r in results)} output frames, {len(failures)} failing, '
           f'{len(known)} recorded divergences, {len(stale)} stale')

@@ -134,11 +134,13 @@ class Report(unittest.TestCase):
     def test_a_problem_fails_unless_recorded(self):
         self.assertEqual(self.report([self.result([])], [])[0], 0)
         self.assertEqual(self.report([self.result(['x'])], [])[0], 1)
-        recorded = [{'group': 'g', 'stream': 's', 'command': 'c.sh', 'problems': ['x'], 'reason': 'r'}]
+        recorded = [{'group': 'g', 'stream': 's', 'problems': ['x'], 'reason': 'r'}]
         self.assertEqual(self.report([self.result(['x'])], recorded)[0], 0)
+        self.assertEqual(self.report([self.result(['x']), {**self.result(['x']), 'command': 'd.sh'}],
+                                     recorded)[0], 0)
 
     def test_a_divergence_that_disappears_or_changes_fails(self):
-        recorded = [{'group': 'g', 'stream': 's', 'command': 'c.sh', 'problems': ['x'], 'reason': 'r'}]
+        recorded = [{'group': 'g', 'stream': 's', 'problems': ['x'], 'reason': 'r'}]
         self.assertEqual(self.report([self.result([])], recorded)[0], 1)
         self.assertEqual(self.report([self.result(['y'])], recorded)[0], 1)
         self.assertEqual(self.report([], recorded)[0], 1)
