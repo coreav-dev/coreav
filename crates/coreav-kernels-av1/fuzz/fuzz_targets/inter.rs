@@ -21,18 +21,21 @@ fn predict<P: Pixel>(
 ) -> Vec<i32> {
     let (width, height) = (input.size(1, 160), input.size(1, 160));
     let stride = width + input.size(0, 31);
+    // The picture can end before the plane that holds it.
+    let last_x = width - 1 - input.size(0, 9).min(width - 1);
+    let last_y = height - 1 - input.size(0, 9).min(height - 1);
     let position = |input: &mut Input<'_>, side: usize, last: usize| {
         input.range(-(side as i64) - 12, last as i64 + 12) * 1024 + input.range(0, 1023)
     };
     let block = InterBlock {
-        x: position(input, w, width - 1),
-        y: position(input, h, height - 1),
+        x: position(input, w, last_x),
+        y: position(input, h, last_y),
         x_step: 1024,
         y_step: 1024,
         w,
         h,
-        last_x: width - 1,
-        last_y: height - 1,
+        last_x,
+        last_y,
         filter: [input.pick(&FILTERS), input.pick(&FILTERS)],
         compound,
     };
