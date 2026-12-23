@@ -499,6 +499,24 @@ fn a_late_edit_list_with_several_edits_starts_after_its_empty_edits() {
         assert!(result.status.success(), "{output}: {result:?}");
         assert!(!samples(dir, &name).is_empty(), "{output}");
     }
+    // One empty edit before such an edit is refused, however long.
+    let hours = [(36_000_000, None), (1000, Some(5.0))];
+    edited(dir, "clock.mp4", 0, &hours, "hours.mp4");
+    for output in ["hours.m4a", "hours.mp3"] {
+        let codec: &[_] = if output == "hours.m4a" {
+            &["-c:a", "aac"]
+        } else {
+            &[]
+        };
+        let args = [
+            &["-i", "hours.mp4", "-vn"],
+            codec,
+            &["-map_metadata", "-1", output],
+        ];
+        let result = native(dir, &args.concat());
+        assert_eq!(result.status.code(), Some(4), "{output}: {result:?}");
+        assert!(!dir.join(output).exists(), "{output}");
+    }
     let kept = [&whole[..2 * RATE], &whole[3 * RATE..5 * RATE]].concat();
     for (options, output) in [
         (&["-map_metadata", "-1"][..], "wav"),
