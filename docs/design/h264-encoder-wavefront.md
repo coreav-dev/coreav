@@ -35,7 +35,7 @@ Each worker starts with 1,000 checks per wait. A wait that ends in sleep halves 
 | 100 checks, then up to 20 yields | 0.965 to 0.992 | 1.018 to 1.037 | 1.006 to 1.019 | 1.018 to 1.034 | 0.997 to 1.007 | 1.577 to 1.656 |
 | Up to 1,000, halved and doubled (this design) | 0.959 to 0.985 | 0.996 to 1.014 | 0.961 to 0.989 | 0.968 to 0.997 | 0.982 to 1.004 | 0.754 to 0.974 |
 
-The progress records hold no allocation of their own, and their size does not depend on the row width.
+A progress record's size does not depend on the row width. On platforms whose standard-library mutex and condition variable wrap the system's, such as macOS, each allocates once when first used.
 
 A row failure stores a count above every row width that marks the row as failed, so downstream rows stop before reading an unpublished dependency. Earlier rows continue to completion or their own failure. After joining the workers, outcomes are read in row order to select the first raster error. Both the direct one-worker loop and parallel decisions map unwind to `Internal`; ordinary decision errors retain their first-raster order. A failed thread start keeps all workers already started. If no thread starts, the caller runs the same row loop: rows are taken in order, so every row above is complete before the next one reads its count. The picture is discarded on any decision error. Failed rows and poisoned coordination become errors rather than hangs. Running work may finish after another row fails, but cannot mutate encoder sequence state.
 
