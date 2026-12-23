@@ -685,33 +685,41 @@ fn every_access_unit_byte_cap_below_the_coded_size_is_a_prompt_refusal() {
     }
 }
 
+/// 32x32 noise whose macroblocks fit clause A.3.1's limit at QP 14 only when
+/// intra bits weigh more than the rate weight.
+fn noisy_bytes() -> Vec<u8> {
+    let mut state = 19u32;
+    (0..32 * 32 * 3 / 2)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (128 + ((state & 255) as i32 - 128) * 96 / 128) as u8
+        })
+        .collect()
+}
+
 #[test]
-fn an_i_picture_too_dense_for_its_finer_qp_is_coded_at_the_p_picture_qp() {
-    let bytes = dense_bytes();
-    let dense = Picture {
-        y: Plane::new(&bytes[..256], 16, 16, 16).unwrap(),
-        cb: Plane::new(&bytes[256..320], 8, 8, 8).unwrap(),
-        cr: Plane::new(&bytes[320..], 8, 8, 8).unwrap(),
-    };
-    let code = |gop, qp| {
-        let settings = Settings {
-            gop,
-            ..settings(16, 16, qp)
-        };
-        Encoder::new(settings, Limits::default())
-            .unwrap()
-            .encode_one(dense)
-            .map(|unit| unit.reconstruction)
-    };
-    let predicted = Gop::Fixed { idr_interval: 2 };
-    let mut retried = 0;
-    for qp in 10..=51u8 {
-        let finer = code(Gop::AllIntra, (qp - 3).max(10));
-        let same = code(Gop::AllIntra, qp);
-        retried += usize::from(finer.is_err() && same.is_ok());
-        assert_eq!(code(predicted, qp), finer.or(same), "QP {qp}");
+fn an_i_picture_too_dense_for_its_finer_qp_is_coded_as_in_an_all_intra_sequence() {
+    let noisy = noisy_bytes();
+    let dense = dense_bytes();
+    let mut fallen_back = 0;
+    for (raw, size) in [(&noisy[..], 32), (&dense[..], 16)] {
+        for qp in 10..=24 {
+            let [intra, predicted] = [Gop::AllIntra, Gop::Fixed { idr_interval: 250 }].map(|gop| {
+                let mut s = settings(size, size, qp);
+                s.gop = gop;
+                Encoder::new(s, Limits::default())
+                    .unwrap()
+                    .encode_one(raw_picture(raw, size, size))
+                    .map(|unit| unit.reconstruction)
+            });
+            assert_eq!(predicted.is_ok(), intra.is_ok(), "{size}, QP {qp}");
+            assert!(predicted.is_ok() || size == 16 || qp < 14, "QP {qp}");
+            fallen_back += usize::from(predicted.is_ok() && predicted == intra);
+        }
     }
-    assert_eq!(retried, 3);
+    assert!(fallen_back > 0);
 }
 
 #[test]

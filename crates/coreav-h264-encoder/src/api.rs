@@ -736,14 +736,10 @@ impl Encoder {
         };
         let middle = self.pyramid() && held.len() == 3;
         let mut code =
-            |offset| self.code((anchor, offset), look, index, held, store.as_mut(), middle);
-        let coded = if idr && interval > 1 {
-            match code(crate::rate::I_QP_OFFSET) {
-                Err(Error::MacroblockLimit) => code(0),
-                coded => coded,
-            }
-        } else {
-            code(0)
+            |compact| self.code((anchor, compact), look, index, held, store.as_mut(), middle);
+        let coded = match code(false) {
+            Err(Error::MacroblockLimit) => code(true),
+            coded => coded,
         };
         match coded {
             Ok((units, (bytes, frame_num), (planes, motion), kept)) => {
@@ -771,17 +767,18 @@ impl Encoder {
         }
     }
 
-    /// Codes `anchor`, `offset` coarser than the P pictures, then the
-    /// pictures of `held` together, and returns
+    /// Codes `anchor`, then the pictures of `held` together, and returns
     /// their access units, the sequence's bytes and next `frame_num`, the
     /// spare reconstruction planes and `anchor`'s motion. With `middle`,
     /// the middle picture of `held` is coded first as a reference picture,
     /// and each outer picture is predicted from it and from the reference
-    /// picture on its other side.
+    /// picture on its other side. With `compact`, intra macroblocks are
+    /// decided for size, and an I picture keeps the QP it has in a sequence
+    /// of I pictures alone.
     #[allow(clippy::type_complexity)]
     fn code(
         &mut self,
-        (anchor, offset): (Picture<'_>, i8),
+        (anchor, compact): (Picture<'_>, bool),
         look: &Held,
         index: u64,
         held: &[Held],
@@ -830,7 +827,17 @@ impl Encoder {
             id: self.next_idr_id,
             frame_num: if idr { 0 } else { self.next_frame_num },
             order: order(index)?,
-            qp: crate::rate::picture_qp(self.settings.rate_mode, anchor.y, interval == 1, offset)?,
+            qp: crate::rate::picture_qp(
+                self.settings.rate_mode,
+                anchor.y,
+                interval == 1 || (idr && compact),
+                if idr && interval > 1 && !compact {
+                    crate::rate::I_QP_OFFSET
+                } else {
+                    0
+                },
+            )?,
+            compact,
         };
         let hints = if !idr && self.reorders() != 0 {
             Some(self.hints(&look.lowres, &look.forward, &[])?)
@@ -907,6 +914,7 @@ impl Encoder {
                                 crate::rate::OUTER_QP_OFFSET
                             },
                         )?,
+                        compact,
                     })
                 };
             let input = self.view(centre)?;
@@ -1035,6 +1043,7 @@ impl Encoder {
                             false,
                             crate::rate::B_QP_OFFSET,
                         )?,
+                        compact,
                     },
                     refs,
                     distances: [1; REFERENCES],

@@ -2250,6 +2250,7 @@ mod tests {
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
+            compact: false,
             pending_skip: 0,
         };
         let search = Search {
@@ -2321,6 +2322,7 @@ mod tests {
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
+            compact: false,
             pending_skip: 0,
         };
         let search = Search {
@@ -2383,6 +2385,7 @@ mod tests {
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
+            compact: false,
             pending_skip: 0,
         };
         for phase in 0..4 {
@@ -2496,6 +2499,7 @@ mod tests {
                 },
                 contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
+                compact: false,
                 pending_skip: 0,
             };
             let search = Search {
@@ -2573,6 +2577,7 @@ mod tests {
                     },
                     contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                     qp,
+                    compact: false,
                     pending_skip: 0,
                 };
                 let search = Search {
@@ -2644,6 +2649,7 @@ mod tests {
                 },
                 contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
+                compact: false,
                 pending_skip: 0,
             };
             let search = Search {
@@ -2737,6 +2743,7 @@ mod tests {
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
+            compact: false,
             pending_skip: 0,
         };
         let mut estimate = decision.contexts.estimate();
@@ -2832,6 +2839,7 @@ mod tests {
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
+            compact: false,
             pending_skip: 0,
         };
         let moving = MotionMb {
@@ -2938,6 +2946,7 @@ mod tests {
                 },
                 contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
+                compact: false,
                 pending_skip: 0,
             };
             let search = Search {
@@ -3013,6 +3022,7 @@ mod tests {
                 },
                 contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
+                compact: false,
                 pending_skip: 0,
             };
             let search = Search {
@@ -3078,6 +3088,7 @@ mod tests {
             },
             contexts: &cabac::Contexts::new(22, 1).unwrap(),
             qp: 22,
+            compact: false,
             pending_skip: 0,
         };
         let search = Search {
@@ -3159,6 +3170,7 @@ mod tests {
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
+            compact: false,
             pending_skip: 0,
         };
         for previous in [0, 12, 15, 16] {
@@ -3382,6 +3394,7 @@ mod tests {
                             },
                             contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                             qp,
+                            compact: false,
                             pending_skip: 7,
                         };
                         let search = Search {
@@ -3490,6 +3503,7 @@ mod tests {
                     },
                     contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                     qp,
+                    compact: false,
                     pending_skip: 7,
                 };
                 let search = Search {
@@ -3625,6 +3639,7 @@ mod tests {
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
+            compact: false,
             pending_skip: 0,
         };
         let edges = |extent: i32| {
@@ -3802,6 +3817,7 @@ mod tests {
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
+            compact: false,
             pending_skip: 0,
         };
         for (width, height) in [(4, 4), (4, 8), (8, 4), (16, 8), (8, 16), (16, 16)] {
@@ -3887,6 +3903,7 @@ mod tests {
                     },
                     contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                     qp,
+                    compact: false,
                     pending_skip: 0,
                 };
                 for origin in [0, 1] {
@@ -3981,6 +3998,7 @@ mod tests {
             },
             contexts: &cabac::Contexts::new(10, 1).unwrap(),
             qp: 10,
+            compact: false,
             pending_skip: 0,
         };
         let search = Search {
@@ -4080,6 +4098,7 @@ mod tests {
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
+            compact: false,
             pending_skip: 0,
         };
         let search = Search {
@@ -4165,6 +4184,7 @@ mod tests {
                 context,
                 contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                 qp,
+                compact: false,
                 pending_skip: 7,
             };
             for corner in [0, 1] {
@@ -4458,6 +4478,7 @@ mod tests {
                         context,
                         contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                         qp,
+                        compact: false,
                         pending_skip: 0,
                     };
                     let search = Search {
@@ -4506,6 +4527,7 @@ mod tests {
                         id: 0,
                         frame_num: 1,
                         qp,
+                        compact: false,
                     };
                     syntax::slice(&mut header, &encoder, slice, true).unwrap();
                     let mut engine = cabac::Engine::new(qp, 1, 100_000).unwrap();
@@ -4678,6 +4700,7 @@ mod tests {
             context,
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
+            compact: false,
             pending_skip: 0,
         };
         let search = Search {
@@ -4763,6 +4786,7 @@ mod tests {
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
+            compact: false,
             pending_skip: 0,
         };
         for mv in [Mv { x: -8192, y: -2048 }, Mv { x: 8191, y: 2047 }] {
@@ -4856,6 +4880,7 @@ mod tests {
                 context,
                 contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
+                compact: false,
                 pending_skip,
             };
             for skip in [false, true] {
@@ -4910,6 +4935,7 @@ mod tests {
             context,
             contexts: &cabac::Contexts::new(10, 1).unwrap(),
             qp: 10,
+            compact: false,
             pending_skip: 0,
         };
         let prediction = Inter::new(Layout::Whole).unwrap();
@@ -4987,6 +5013,7 @@ mod tests {
         let payload = layer_bits(&luma, &chroma);
         assert!((3138..=3200).contains(&payload));
         let with_run = Decision {
+            compact: false,
             pending_skip: u32::MAX - 1,
             ..decision
         };
