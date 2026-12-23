@@ -338,7 +338,7 @@ fn keep(mut child: Child, deadline: Instant, orders: &Receiver<Order>) {
         Ok(Order::Kill(reply)) => Some(reply),
         Ok(Order::Close) | Err(_) => None,
     };
-    let exited = matches!(has_exited(&mut child), Ok(true));
+    let exited = has_exited(&mut child);
     kill_group(&child);
     let _ = child.kill();
     let status = child.wait().ok();

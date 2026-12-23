@@ -262,10 +262,10 @@ same rule (`decode.md`, "The FFmpeg fallback").
   reaps it and ends the session at once with its status, so neither an
   encoder that fails early nor a process that inherited its pipes holds
   the transcode until the deadline. Killing before reaping keeps the
-  group's id from being reused in between. When the host program reaps the
-  encoder itself or ignores `SIGCHLD`, `waitid` fails instead: the keeper
-  kills the group all the same and the transcode fails at once, because the
-  encoder's status is lost. Systems other than Unix have no
+  group's id from being reused in between. A `waitid` error does not count
+  as an exit. So when the host program reaps the encoder itself or ignores
+  `SIGCHLD`, the keeper never sees the exit, and the transcode fails at its
+  deadline. Systems other than Unix have no
   process groups: there only the encoder itself is waited for and killed.
   Reaching the CPU limit is a `SIGKILL` (the
   limit is both soft and hard), reported as the encoder's failure like any

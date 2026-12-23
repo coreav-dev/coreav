@@ -614,7 +614,6 @@ dependencies = [
  "coreav-mkv",
  "coreav-thumbnail",
  "coreav-worker",
- "rustix",
  "serde",
  "sha2",
 ]

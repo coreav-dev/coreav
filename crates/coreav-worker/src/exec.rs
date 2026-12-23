@@ -301,28 +301,21 @@ pub fn kill_group(_: &Child) {}
 /// `WNOWAIT`), so its process group id cannot be reused yet and
 /// [`kill_group`] stays safe. macOS answers `WEXITED` for a stopped child
 /// as well, so the status is checked too.
-///
-/// # Errors
-///
-/// The system no longer knows the child: the host program reaped it, or
-/// ignores `SIGCHLD`. It has ended, and how cannot be read any more.
 #[cfg(unix)]
-pub fn has_exited(child: &mut Child) -> std::io::Result<bool> {
+pub fn has_exited(child: &mut Child) -> bool {
     use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
     let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
-    let status = waitid(WaitId::Pid(Pid::from_child(child)), options)?;
-    Ok(status.is_some_and(|s| s.exited() || s.killed() || s.dumped()))
+    matches!(
+        waitid(WaitId::Pid(Pid::from_child(child)), options),
+        Ok(Some(status)) if status.exited() || status.killed() || status.dumped()
+    )
 }
 
 /// Whether `child` has exited. Without process groups (not Unix) there is
 /// no id to keep, so this may reap it.
-///
-/// # Errors
-///
-/// The child's status cannot be read.
 #[cfg(not(unix))]
-pub fn has_exited(child: &mut Child) -> std::io::Result<bool> {
-    Ok(child.try_wait()?.is_some())
+pub fn has_exited(child: &mut Child) -> bool {
+    matches!(child.try_wait(), Ok(Some(_)))
 }
 
 #[cfg(test)]
@@ -347,14 +340,14 @@ mod tests {
             .process_group(0)
             .spawn()
             .unwrap();
-        assert!(!has_exited(&mut child).unwrap());
+        assert!(!has_exited(&mut child));
         drop(child.stdin.take());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while !has_exited(&mut child).unwrap() {
+        while !has_exited(&mut child) {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        assert!(has_exited(&mut child).unwrap());
+        assert!(has_exited(&mut child));
         kill_group(&child);
         // `sleep` held the output open; it ends with the group.
         let mut rest = Vec::new();
@@ -378,28 +371,15 @@ mod tests {
         let stopped = WaitIdOptions::STOPPED | WaitIdOptions::NOWAIT;
         let status = waitid(WaitId::Pid(pid), stopped).unwrap().unwrap();
         assert!(status.stopped());
-        let while_stopped = has_exited(&mut child).unwrap();
+        let while_stopped = has_exited(&mut child);
         kill_process(pid, Signal::CONT).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while !has_exited(&mut child).unwrap() && std::time::Instant::now() < deadline {
+        while !has_exited(&mut child) && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         kill_group(&child);
         assert_eq!(child.wait().unwrap().code(), Some(7));
         assert!(!while_stopped);
-    }
-
-    /// A child someone else reaped is not taken for one that still runs.
-    #[cfg(unix)]
-    #[test]
-    fn a_child_reaped_elsewhere_is_an_error() {
-        let mut child = std::process::Command::new("/bin/sh")
-            .args(["-c", "exit 0"])
-            .spawn()
-            .unwrap();
-        let pid = rustix::process::Pid::from_child(&child);
-        rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::empty()).unwrap();
-        assert!(has_exited(&mut child).is_err());
     }
 
     #[test]
