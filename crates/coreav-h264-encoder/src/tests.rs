@@ -655,53 +655,62 @@ fn every_access_unit_byte_cap_below_the_coded_size_is_a_prompt_refusal() {
         cb: Plane::new(&bytes[256..320], 8, 8, 8).unwrap(),
         cr: Plane::new(&bytes[320..], 8, 8, 8).unwrap(),
     };
-    let size = |cap| {
-        let limits = Limits {
-            access_unit_bytes: cap,
-            ..Limits::default()
+    for gop in [Gop::AllIntra, Gop::Fixed { idr_interval: 250 }] {
+        let size = |cap| {
+            let limits = Limits {
+                access_unit_bytes: cap,
+                ..Limits::default()
+            };
+            let mut s = settings(16, 16, 28);
+            s.gop = gop;
+            let mut encoder = Encoder::with_threads(s, limits, 1).unwrap();
+            encoder
+                .encode_one(picture)
+                .map(|au| au.nals.iter().map(Vec::len).sum::<usize>())
         };
-        let mut encoder = Encoder::with_threads(settings(16, 16, 28), limits, 1).unwrap();
-        encoder
-            .encode_one(picture)
-            .map(|au| au.nals.iter().map(Vec::len).sum::<usize>())
-    };
-    let total = size(Limits::default().access_unit_bytes).unwrap();
-    for cap in 1..total + 8 {
-        let start = std::time::Instant::now();
-        let result = size(cap);
-        assert!(
-            start.elapsed() < std::time::Duration::from_secs(1),
-            "cap {cap}"
-        );
-        assert_eq!(
-            result,
-            if cap < total {
-                Err(Error::Limit)
-            } else {
-                Ok(total)
-            },
-            "cap {cap}"
-        );
+        let total = size(Limits::default().access_unit_bytes).unwrap();
+        let least = size(total - 1).unwrap();
+        assert!(least < total);
+        for cap in 1..total + 8 {
+            let start = std::time::Instant::now();
+            let result = size(cap);
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(1),
+                "cap {cap}"
+            );
+            assert_eq!(
+                result,
+                if cap < least {
+                    Err(Error::Limit)
+                } else if cap < total {
+                    Ok(least)
+                } else {
+                    Ok(total)
+                },
+                "{gop:?}, cap {cap}"
+            );
+        }
     }
 }
 
-/// 32x32 noise whose macroblocks fit clause A.3.1's limit at QP 14 only when
-/// intra bits weigh more than the rate weight.
-fn noisy_bytes() -> Vec<u8> {
+/// Noise `spread` 1/128 of full range wide around mid-grey. With a spread of
+/// 96, 32x32 macroblocks fit clause A.3.1's limit at QP 14 only when intra
+/// bits weigh more than the rate weight.
+fn noisy_bytes(width: usize, height: usize, spread: i32) -> Vec<u8> {
     let mut state = 19u32;
-    (0..32 * 32 * 3 / 2)
+    (0..width * height * 3 / 2)
         .map(|_| {
             state ^= state << 13;
             state ^= state >> 17;
             state ^= state << 5;
-            (128 + ((state & 255) as i32 - 128) * 96 / 128) as u8
+            (128 + ((state & 255) as i32 - 128) * spread / 128) as u8
         })
         .collect()
 }
 
 #[test]
 fn an_i_picture_too_dense_for_its_finer_qp_is_coded_as_in_an_all_intra_sequence() {
-    let noisy = noisy_bytes();
+    let noisy = noisy_bytes(32, 32, 96);
     let dense = dense_bytes();
     let mut fallen_back = 0;
     for (raw, size) in [(&noisy[..], 32), (&dense[..], 16)] {

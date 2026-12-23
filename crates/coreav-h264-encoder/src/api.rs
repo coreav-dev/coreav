@@ -158,8 +158,8 @@ pub struct Settings {
 pub enum RateMode {
     /// Use this luma QP, from 10 through 51, for P pictures and for the
     /// pictures of [`Gop::AllIntra`]; four to six more, at most 51, for B
-    /// pictures; and three less, at least 10, for other I pictures, unless a
-    /// macroblock would then pass the standard's size limit.
+    /// pictures; and three less, at least 10, for other I pictures, unless the
+    /// picture would then pass a size limit.
     FixedQp(u8),
     /// Use this quality value, from 10 through 51, as the neutral P-picture QP.
     /// Lower values request finer quantization; 10 is not lossless.
@@ -738,7 +738,9 @@ impl Encoder {
         let mut code =
             |compact| self.code((anchor, compact), look, index, held, store.as_mut(), middle);
         let coded = match code(false) {
-            Err(Error::MacroblockLimit) => code(true),
+            Err(Error::MacroblockLimit | Error::Limit | Error::Coefficient | Error::Syntax) => {
+                code(true)
+            }
             coded => coded,
         };
         match coded {
