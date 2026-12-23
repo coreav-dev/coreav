@@ -128,6 +128,113 @@ fn native_frames_preserve_depth_pts_and_discard_through_eof() -> Result<()> {
 }
 
 #[test]
+fn dropped_output_pictures_are_reused_without_changing_later_or_held_frames() -> Result<()> {
+    for depth in [8, 10] {
+        let fixture = pcm::pcm_fixture(depth, depth, false)?;
+        let expected: Vec<Vec<u8>> = fixture
+            .planes
+            .iter()
+            .map(|samples| {
+                samples
+                    .iter()
+                    .flat_map(|value| {
+                        value
+                            .to_le_bytes()
+                            .into_iter()
+                            .take(depth.div_ceil(8) as usize)
+                    })
+                    .collect()
+            })
+            .collect();
+        for threads in [1, 2, 4] {
+            let mut decoder = NativeHevc::with_options(NativeOptions {
+                threads: Some(threads),
+            })
+            .open(&StreamConfig::new(Codec::Hevc), &Limits::default())?;
+            let unit = access_unit(fixture.sets.iter().chain([&fixture.nal]), false);
+            let mut addresses = Vec::new();
+            let mut held = Vec::new();
+            for index in 0..12 {
+                if index < 11 {
+                    decoder.send_packet(&packet(&unit, Some(index), false))?;
+                } else {
+                    decoder.send_eof()?;
+                }
+                while let Some(frame) = decoder.receive_frame()? {
+                    let Pixels::Cpu(mut picture) = frame.pixels else {
+                        return Err("not CPU output".into());
+                    };
+                    for (plane, samples) in picture.planes().iter().zip(&expected) {
+                        assert_eq!(plane.data(), samples);
+                    }
+                    addresses.push(picture.row(0, 0).ok_or("no first row")?.as_ptr());
+                    if addresses.len() == 3 {
+                        held.push(picture);
+                        continue;
+                    }
+                    for plane in 0..3 {
+                        for row in 0..if plane == 0 { 8 } else { 4 } {
+                            picture.row_mut(plane, row).ok_or("no row")?.fill(0xa5);
+                        }
+                    }
+                }
+            }
+            assert_eq!(addresses.len(), 11);
+            if threads == 1 {
+                assert_eq!(addresses[1], addresses[0]);
+                assert!(!addresses[3..].contains(&addresses[2]));
+                assert!(
+                    addresses[4..]
+                        .iter()
+                        .all(|address| *address == addresses[3])
+                );
+            }
+            drop(decoder);
+            for (plane, samples) in held[0].planes().iter().zip(&expected) {
+                assert_eq!(plane.data(), samples);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn idle_pictures_and_pending_frames_share_the_pending_byte_bound() -> Result<()> {
+    let fixture = pcm::pcm_fixture(8, 8, false)?;
+    let unit = access_unit(fixture.sets.iter().chain([&fixture.nal]), false);
+    let limits = Limits {
+        max_pending_bytes: 3 * 96,
+        ..Limits::default()
+    };
+    let mut decoder = native_with_limits_for_test(&limits, 1)?;
+    let mut held = Vec::new();
+    while held.len() < 3 {
+        decoder.send_packet(&packet(&unit, Some(0), false))?;
+        while let Some(frame) = decoder.receive_frame()? {
+            let Pixels::Cpu(mut picture) = frame.pixels else {
+                return Err("not CPU output".into());
+            };
+            picture.row_mut(0, 0).ok_or("no first row")?.fill(0xa5);
+            held.push(picture);
+        }
+    }
+    while decoder.output.ready.len() < 3 {
+        decoder.send_packet(&packet(&unit, Some(0), false))?;
+    }
+    let format = held[0].format();
+    let first = |decoder: &NativeDecoder| -> Result<u8> {
+        let picture = decoder.output.pool.take(8, 8, format)?;
+        Ok(picture.row(0, 0).ok_or("no first row")?[0])
+    };
+    drop(held.pop());
+    assert_eq!(first(&decoder)?, 0, "idle picture beyond the bound");
+    assert!(decoder.receive_frame()?.is_some());
+    drop(held.pop());
+    assert_eq!(first(&decoder)?, 0xa5, "allowance not restored");
+    Ok(())
+}
+
+#[test]
 fn stored_terminal_zero_padding_follows_the_annex_b_rule_in_configuration_and_packets() -> Result<()>
 {
     let fixture = pcm::pcm_fixture(8, 8, false)?;
@@ -424,6 +531,7 @@ fn native_with_limits_for_test(limits: &Limits, threads: usize) -> Result<Native
         limits.deadline(),
         Default::default(),
         name.capacity(),
+        threads,
     )?;
     let mut core = PictureDecoder::new(DecodeLimits {
         max_memory_bytes: limits.max_memory_bytes as usize,
@@ -704,6 +812,7 @@ fn terminal_handoff_moves_only_packed_frames_after_decoder_teardown() -> Result<
         Limits::default().deadline(),
         frame.color,
         0,
+        1,
     )?;
     output
         .ready
@@ -830,6 +939,7 @@ fn crop_and_colour_apply_once_and_keep_absent_fields() -> Result<()> {
         Limits::default().deadline(),
         container,
         0,
+        1,
     )?;
     decoder.set_external_memory(output.retained_bytes()?)?;
     for set in &fixture.sets {
@@ -982,5 +1092,101 @@ fn selected_native_errors_never_open_a_fallback() -> Result<()> {
     );
     terminal(&mut *opened.decoder);
     assert_eq!(spy.0.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[test]
+fn lagging_frames_and_idle_pictures_share_the_pending_byte_bound() -> Result<()> {
+    let fixture = pcm::pcm_fixture(8, 8, false)?;
+    let first = access_unit(fixture.sets.iter().chain([&fixture.nal]), false);
+    let next = access_unit([&fixture.nal], false);
+    for threads in [1usize, 2, 4, 8] {
+        for frames in [1usize, 2, 3, 6] {
+            let limits = Limits {
+                max_pending_bytes: frames as u64 * 96,
+                ..Limits::default()
+            };
+            let mut decoder = native_with_limits_for_test(&limits, threads)?;
+            let mut held = Vec::new();
+            for index in 0..60 {
+                let unit = if index == 0 { &first } else { &next };
+                decoder.send_packet(&packet(unit, Some(index), false))?;
+                if let Some(frame) = decoder.receive_frame()? {
+                    let Pixels::Cpu(mut picture) = frame.pixels else {
+                        return Err("not CPU output".into());
+                    };
+                    picture.row_mut(0, 0).ok_or("no first row")?.fill(0xa5);
+                    held.push(picture);
+                }
+                if held.len() < threads + 2 + frames {
+                    continue;
+                }
+                let format = held[0].format();
+                held.clear();
+                let mut idle = Vec::new();
+                loop {
+                    let picture = decoder.output.pool.take(8, 8, format)?;
+                    if picture.row(0, 0).ok_or("no first row")?[0] != 0xa5 {
+                        break;
+                    }
+                    idle.push(picture);
+                }
+                let waiting = decoder.output.ready.len();
+                assert!(
+                    idle.is_empty() || waiting + idle.len() <= frames,
+                    "threads={threads}: {waiting} waiting and {} idle, limit {frames}",
+                    idle.len()
+                );
+                assert_eq!(idle.is_empty(), waiting >= frames, "threads={threads}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_depth_change_at_the_same_size_never_reuses_the_other_format() -> Result<()> {
+    for threads in [1usize, 4] {
+        let mut decoder = NativeHevc::with_options(NativeOptions {
+            threads: Some(threads),
+        })
+        .open(&StreamConfig::new(Codec::Hevc), &Limits::default())?;
+        let fixtures = [
+            pcm::pcm_fixture(8, 8, false)?,
+            pcm::pcm_fixture(10, 10, false)?,
+        ];
+        let mut held = std::collections::VecDeque::new();
+        let mut seen = 0;
+        for index in 0..24usize {
+            if index < 23 {
+                let fixture = &fixtures[index / 4 % 2];
+                let unit = access_unit(fixture.sets.iter().chain([&fixture.nal]), false);
+                decoder.send_packet(&packet(&unit, Some(index as i64), false))?;
+            } else {
+                decoder.send_eof()?;
+            }
+            while let Some(frame) = decoder.receive_frame()? {
+                let at = frame.pts.ok_or("no timestamp")? as usize;
+                let bytes = 1 + at / 4 % 2;
+                let Pixels::Cpu(mut picture) = frame.pixels else {
+                    return Err("not CPU output".into());
+                };
+                for (plane, samples) in picture.planes().iter().zip(&fixtures[at / 4 % 2].planes) {
+                    let expected: Vec<u8> = samples
+                        .iter()
+                        .flat_map(|value| value.to_le_bytes().into_iter().take(bytes))
+                        .collect();
+                    assert_eq!(plane.data(), expected, "threads={threads}, picture={at}");
+                }
+                picture.row_mut(0, 0).ok_or("no row")?.fill(0xa5);
+                held.push_back(picture);
+                if held.len() > 2 {
+                    held.pop_front();
+                }
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 23);
+    }
     Ok(())
 }

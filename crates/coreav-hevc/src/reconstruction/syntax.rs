@@ -866,6 +866,7 @@ impl Frame {
             location,
             slice,
             dpb,
+            lists: Default::default(),
         }
         .coding_tree(
             cabac,
@@ -963,6 +964,7 @@ pub(super) struct Walker<'f, 'i, 'data> {
     pub(super) slice: u32,
     pub(super) dpb: Option<&'i dyn crate::dpb::ReferenceProvider>,
     pub(super) rows: super::rows::SampleRows<'i>,
+    pub(super) lists: core::cell::OnceCell<inter::Lists>,
 }
 
 impl Walker<'_, '_, '_> {
@@ -1004,12 +1006,6 @@ impl Walker<'_, '_, '_> {
         Ok(())
     }
 
-    fn protect(&mut self, area: Area) -> Result<()> {
-        self.update_cells(area, |cell| {
-            cell.protected = true;
-        })
-    }
-
     pub(super) fn neighbour(&self, x: Option<usize>, y: Option<usize>) -> Result<Option<&Cell>> {
         let (Some(x), Some(y)) = (x, y) else {
             return Ok(None);
@@ -1019,7 +1015,12 @@ impl Walker<'_, '_, '_> {
         }
         let ctb_log2 = self.input.sps.ctb_log2;
         let row = y as u32 >> ctb_log2;
-        let Some(cell) = self.frame.cells.get(self.cell_index(x, y)?) else {
+        let columns = self.frame.info.width as usize / 4;
+        let line = y
+            .checked_sub(self.rows.origin)
+            .ok_or(Error::InvalidData("intra_cell_address"))?
+            / 4;
+        let Some(cell) = self.frame.cells.get(line * columns + x / 4) else {
             return if row > self.location.y {
                 Ok(None)
             } else {
@@ -1077,6 +1078,12 @@ impl Walker<'_, '_, '_> {
         self.coding_unit(cabac, area, depth)
     }
 
+    fn protect(&mut self, area: Area) -> Result<()> {
+        self.update_cells(area, |cell| {
+            cell.protected = true;
+        })
+    }
+
     fn begin_qp_group(&mut self, area: Area) -> Result<()> {
         let group_log2 = self
             .input
@@ -1114,9 +1121,10 @@ impl Walker<'_, '_, '_> {
         Ok(())
     }
 
-    fn initialize_cells(&mut self, area: Area, depth: u8) -> Result<()> {
+    fn initialize_cells(&mut self, area: Area, depth: u8, skipped: bool) -> Result<()> {
         let template = Cell {
             depth,
+            skipped,
             qp: self.frame.qp.current as i8,
             slice: self.slice,
             ..Cell::empty()
@@ -1177,13 +1185,11 @@ impl Walker<'_, '_, '_> {
 
     fn coding_unit(&mut self, cabac: &mut Cabac<'_, '_>, area: Area, depth: u8) -> Result<()> {
         self.begin_qp_group(area)?;
-        self.initialize_cells(area, depth)?;
         self.frame.stats.coding_units += 1;
         let bypass =
             self.input.pps.transquant_bypass && cabac.decision(&mut self.frame.contexts.bypass)?;
         if bypass {
             self.frame.stats.transquant_bypass_units += 1;
-            self.protect(area)?;
         }
         let skipped = if self.input.syntax.kind != 2 {
             let left = self.neighbour(area.x.checked_sub(1), Some(area.y))?;
@@ -1204,6 +1210,10 @@ impl Walker<'_, '_, '_> {
         } else {
             false
         };
+        self.initialize_cells(area, depth, skipped)?;
+        if bypass {
+            self.protect(area)?;
+        }
         let intra = self.input.syntax.kind == 2
             || !skipped
                 && cabac.decision(
@@ -1285,11 +1295,6 @@ impl Walker<'_, '_, '_> {
                 self.input.sps.amp,
             )?
         };
-        if skipped {
-            self.update_cells(area, |cell| {
-                cell.skipped = true;
-            })?;
-        }
         let (units, count) = partition.units(area)?;
         let mut merged_full = false;
         for (index, pu) in units.into_iter().take(count).enumerate() {
@@ -1350,6 +1355,7 @@ impl Walker<'_, '_, '_> {
             .input
             .syntax
             .inter
+            .as_ref()
             .ok_or(Error::InvalidData("inter_slice"))?;
         let cell = *self.cell(cu.x, cu.y)?;
         let contexts = self
@@ -2521,6 +2527,9 @@ mod tests {
                 .map(|c| (c.mode, c.motion, c.qp, c.slice, c.reconstructed))
                 .collect::<Vec<_>>()
         );
+        for plane in &serial.retain(None, None)?.planes {
+            assert_eq!(plane.checked_samples(), plane.len());
+        }
         Ok(())
     }
 
@@ -2924,6 +2933,7 @@ mod tests {
                 slice: 1,
                 dpb: None,
                 rows: super::super::rows::SampleRows::full(),
+                lists: Default::default(),
             }
             .references(&block())?;
             let mut walker = Walker {
@@ -2937,6 +2947,7 @@ mod tests {
                     above: Some(&above),
                     above_y: 32,
                 },
+                lists: Default::default(),
             };
             walker.references(&block())?;
             assert_eq!(walker.frame.scratch.references, serial.scratch.references);
@@ -3225,13 +3236,14 @@ mod tests {
                 location: fixture.layout.at_raster(0)?,
                 slice: 1,
                 dpb: None,
+                lists: Default::default(),
             };
             let area = Area {
                 x: 0,
                 y: 0,
                 log2: 3,
             };
-            walker.initialize_cells(area, 0)?;
+            walker.initialize_cells(area, 0, false)?;
             let mut budget = 6;
             let mut cabac = Cabac::new(&[0; 8], &mut budget)?;
             walker.transform_tree(
@@ -3284,6 +3296,7 @@ mod tests {
             location: fixture.layout.at_raster(0)?,
             slice: 1,
             dpb: None,
+            lists: Default::default(),
         };
         let area = Area {
             x: 0,
@@ -3291,7 +3304,7 @@ mod tests {
             log2: 3,
         };
         walker.begin_qp_group(area)?;
-        walker.initialize_cells(area, 0)?;
+        walker.initialize_cells(area, 0, false)?;
         let mut budget = 6;
         let mut cabac = Cabac::new(&[0xc2, 0, 0, 0], &mut budget)?;
         walker.transform_tree(
@@ -3417,6 +3430,7 @@ mod tests {
                     slice: 1,
                     dpb: None,
                     rows: super::super::rows::SampleRows::full(),
+                    lists: Default::default(),
                 };
                 walker.references(&ReconstructionBlock {
                     area: Area {
@@ -3475,6 +3489,7 @@ mod tests {
                         slice: 1,
                         dpb: None,
                         rows: super::super::rows::SampleRows::full(),
+                        lists: Default::default(),
                     };
                     for component in 0..3 {
                         let scale = if component == 0 { 1 } else { 2 };
@@ -3558,6 +3573,7 @@ mod tests {
                     location: fixture.layout.at_raster(0)?,
                     slice: 1,
                     dpb: None,
+                    lists: Default::default(),
                 };
                 let cell = cell_mut(walker.frame, 0, 4)?;
                 cell.slice = 1;
@@ -3632,6 +3648,7 @@ mod tests {
                 location: fixture.layout.at_raster(0)?,
                 slice: 1,
                 dpb: None,
+                lists: Default::default(),
             };
             walker.initialize_cells(
                 Area {
@@ -3640,6 +3657,7 @@ mod tests {
                     log2: 3,
                 },
                 0,
+                false,
             )?;
             let bytes = if component == 0 {
                 [0xe0, 0x80, 0, 0]
@@ -3694,6 +3712,64 @@ mod tests {
     }
 
     #[test]
+    fn chroma_blocks_use_their_own_references_and_residual_at_every_size() -> Result<()> {
+        for depth in [8, 10] {
+            for log2 in 2..=4 {
+                let side = 1usize << log2;
+                let fixture = fixture(64, 64, depth, false, 1)?;
+                let input = fixture.input(segment(&[], &[], &[]));
+                let mut frame = Frame::new(&input, 0, usize::MAX)?;
+                frame.contexts = Contexts::new(26, Initialization::I);
+                for (index, cell) in frame.cells.iter_mut().enumerate() {
+                    cell.slice = 1;
+                    cell.reconstructed = if index / 16 * 4 < 2 * side { 7 } else { 1 };
+                }
+                for (component, plane) in frame.planes.iter_mut().enumerate().skip(1) {
+                    for (index, sample) in plane.iter_mut().take(32 * side).enumerate() {
+                        *sample = (50 * component + index % 32) as u16;
+                    }
+                }
+                let mut walker = Walker {
+                    rows: crate::reconstruction::rows::SampleRows::full(),
+                    frame: &mut frame,
+                    input: &input,
+                    location: fixture.layout.at_raster(0)?,
+                    slice: 1,
+                    dpb: None,
+                    lists: Default::default(),
+                };
+                for (component, lead, first) in [(1, 0, 51), (2, 0x50, 99)] {
+                    let mut budget = 64;
+                    let bytes = [lead, 0, 0, 0, 0, 0, 0, 0];
+                    let mut cabac = Cabac::new(&bytes, &mut budget)?;
+                    walker.reconstruct(
+                        &mut cabac,
+                        ReconstructionBlock {
+                            area: Area {
+                                x: 0,
+                                y: side,
+                                log2,
+                            },
+                            component,
+                            mode: Some(IntraMode::new(26)?),
+                            coded: true,
+                            bypass: true,
+                        },
+                    )?;
+                    let mut expected: Vec<_> =
+                        (0..side).map(|x| (50 * component + x) as u16).collect();
+                    expected[0] = first;
+                    for row in walker.frame.planes[component][32 * side..][..32 * side].chunks(32) {
+                        assert_eq!(row[..side], expected, "{depth} {log2} {component}");
+                        expected[0] = 50 * component as u16;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn luma_transform_marking_preserves_but_does_not_promote_internal_pu_edges() -> Result<()> {
         let fixture = fixture(16, 16, 8, false, 1)?;
         let input = fixture.input(segment(&[], &[], &[]));
@@ -3705,13 +3781,14 @@ mod tests {
             location: fixture.layout.at_raster(0)?,
             slice: 1,
             dpb: None,
+            lists: Default::default(),
         };
         let area = Area {
             x: 0,
             y: 0,
             log2: 4,
         };
-        walker.initialize_cells(area, 0)?;
+        walker.initialize_cells(area, 0, false)?;
         for y in (0..16).step_by(4) {
             cell_mut(walker.frame, 8, y)?.edges |= 1;
         }
@@ -4017,6 +4094,7 @@ mod tests {
             location: fixture.layout.at_raster(1)?,
             slice: 1,
             dpb: None,
+            lists: Default::default(),
         };
         assert!(walker.neighbour(Some(0), Some(15))?.is_some());
         let mut budget = 1;
@@ -4068,6 +4146,7 @@ mod tests {
             location,
             slice: 1,
             dpb: None,
+            lists: Default::default(),
         };
         walker.begin_qp_group(Area {
             x: 8,
@@ -4108,6 +4187,7 @@ mod tests {
             location: fixture.layout.at_raster(0)?,
             slice: 1,
             dpb: None,
+            lists: Default::default(),
         };
         let earlier = Area {
             x: 0,
@@ -4119,9 +4199,9 @@ mod tests {
             y: 0,
             log2: 3,
         };
-        walker.initialize_cells(earlier, 1)?;
+        walker.initialize_cells(earlier, 1, false)?;
         walker.mark(earlier, 7)?;
-        walker.initialize_cells(current, 1)?;
+        walker.initialize_cells(current, 1, false)?;
         walker.mark(
             Area {
                 x: 8,
@@ -4147,7 +4227,7 @@ mod tests {
             log2: 3,
         };
         walker.begin_qp_group(following)?;
-        walker.initialize_cells(following, 1)?;
+        walker.initialize_cells(following, 1, false)?;
         assert_eq!(walker.frame.cell(0, 8)?.qp, 29);
         assert_eq!(budget, 0);
         Ok(())

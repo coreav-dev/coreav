@@ -1,5 +1,5 @@
 use coreav_kernels_hevc::{
-    BitDepth, Component, InterPrediction, MotionVector, Rect, RectMut, RefPlane,
+    BitDepth, Component, InterPrediction, MotionVector, PredictionWeight, Rect, RectMut, RefPlane,
 };
 
 pub fn compare(data: &[u8], fractional: Option<bool>) {
@@ -113,4 +113,54 @@ pub fn compare(data: &[u8], fractional: Option<bool>) {
     });
     assert_eq!(fused_result, rounded_result);
     assert_eq!(fused, rounded);
+
+    let other = InterPrediction {
+        motion: MotionVector {
+            x: my,
+            y: config.motion.x,
+        },
+        ..config
+    };
+    let mut averaged = vec![u16::MAX; output_stride * (height - 1) + width];
+    let mut separate = averaged.clone();
+    let mut second = vec![0; width * height];
+    let mut rows = [0; 512];
+    let averaged_result = coreav_kernels_hevc::predict_inter_first(
+        config,
+        reference,
+        [width, height],
+        &mut predictor,
+        &mut rows,
+    )
+    .and_then(|first| {
+        coreav_kernels_hevc::predict_inter_second(
+            other,
+            reference,
+            first,
+            RectMut::new(&mut averaged, output_stride, width, height).unwrap(),
+            &mut second,
+            &mut rows,
+        )
+    });
+    let interpolated = [(config, &mut dense), (other, &mut second)]
+        .into_iter()
+        .try_for_each(|(config, values)| {
+            coreav_kernels_hevc::interpolate_inter_scalar(
+                config,
+                reference,
+                RectMut::new(values, width, width, height).unwrap(),
+            )
+        });
+    let separate_result = interpolated.and_then(|()| {
+        let one = PredictionWeight::new(0, 1, 0).unwrap();
+        coreav_kernels_hevc::combine_reference(
+            depth,
+            one,
+            Rect::new(&dense, width, width, height).unwrap(),
+            Some((one, Rect::new(&second, width, width, height).unwrap())),
+            RectMut::new(&mut separate, output_stride, width, height).unwrap(),
+        )
+    });
+    assert_eq!(averaged_result, separate_result);
+    assert_eq!(averaged, separate);
 }

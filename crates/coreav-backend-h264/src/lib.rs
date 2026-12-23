@@ -37,15 +37,14 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Instant;
 
+use coreav_decode::picture_pool::Pool;
 use coreav_decode::{
     Backend, BackendKind, Codec, ConfigKind, Decoder, DecoderInfo, Error, ErrorKind, Isolation,
     Limits, Packet, StreamConfig, StreamTraits, Support,
 };
-use coreav_frame::{Chroma, ColorInfo, Frame, Picture, Pixels};
+use coreav_frame::{Chroma, ColorInfo, Frame, Picture, PixelFormat, Pixels};
 pub use coreav_h264::OneIdrGeometry;
 use coreav_h264::{Auto, Mode, PlaneRef};
-
-mod pool;
 
 /// A caller's geometry policy, invoked before one-IDR picture allocation.
 /// Receives codec-validated geometry and this request's decode limits.
@@ -253,7 +252,7 @@ struct Mark {
 /// caller no way to carry on after an error, and this decoder does not
 /// invent one.
 struct NativeDecoder {
-    pool: Arc<pool::Pool>,
+    pool: Arc<Pool>,
     decoder: coreav_h264::Decoder<Auto>,
     one_idr: bool,
     one_idr_failed: bool,
@@ -467,13 +466,14 @@ impl NativeDecoder {
         self.pool.configure(
             width,
             height,
+            PixelFormat::YUV420P,
             bytes
                 .saturating_mul(slots as u64)
                 .min(self.limits.max_pending_bytes),
             slots,
         );
         self.pool.pending(self.pending_bytes);
-        let mut picture = self.pool.take(width, height)?;
+        let mut picture = self.pool.take(width, height, PixelFormat::YUV420P)?;
         for (plane, rows) in [luma, cb, cr].into_iter().enumerate() {
             packed(&mut picture, plane, rows)?;
         }

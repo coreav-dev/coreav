@@ -307,7 +307,8 @@ impl<'a, T> BlockMut<'a, T> {
 pub fn samples_fit(depth: BitDepth, samples: &[u16]) -> bool {
     #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
     if let Some(vector) = crate::simd::Avx2::detect() {
-        return !vector.exceeds(&[samples], depth);
+        let source = crate::simd::Source::new(samples, samples.len(), samples.len(), 1);
+        return source.map_or(samples.is_empty(), |source| !vector.exceeds(source, depth));
     }
     !exceeds(samples, depth.max_sample())
 }

@@ -21,9 +21,9 @@ enum ReadPicture<'a> {
     Building(RwLockReadGuard<'a, Option<RetainedPicture>>),
 }
 
-pub(super) struct MotionProbe {
+pub(super) struct MotionProbe<'a> {
     pub(super) motion: Option<Motion>,
-    pub(super) reference: Option<ReferenceState>,
+    pub(super) reference: Option<&'a ReferenceState>,
 }
 
 impl<'a> ReferenceRead<'a> {
@@ -80,7 +80,7 @@ impl<'a> ReferenceRead<'a> {
             .reference(width, height, rows)
     }
 
-    pub(super) fn motion(&self, x: usize, y: usize) -> Result<MotionProbe> {
+    pub(super) fn motion(&self, x: usize, y: usize) -> Result<MotionProbe<'_>> {
         let ReadSupport::Motion { row } = self.support else {
             return Err(Error::Internal("reference_read_kind"));
         };
@@ -94,7 +94,7 @@ impl<'a> ReferenceRead<'a> {
             .ok_or(Error::InvalidData("inter_collocated_cell"))?;
         Ok(MotionProbe {
             motion,
-            reference: picture.reference,
+            reference: picture.reference.as_ref(),
         })
     }
 }
