@@ -29,6 +29,14 @@ pub(super) fn plan(
     if trims {
         return Err(Refusal::not_native("seeking or trimming while encoding"));
     }
+    if command.muxer != Muxer::Mp3
+        && super::delay(report, stream).is_some()
+        && !super::start_known(report)
+    {
+        return Err(Refusal::not_native(
+            "an audio-only encode of a delayed stream beside one whose start is unknown",
+        ));
+    }
     if !matches!(
         (command.muxer, encoder),
         (Muxer::Mp4, AudioEncoder::Aac | AudioEncoder::Libopus)

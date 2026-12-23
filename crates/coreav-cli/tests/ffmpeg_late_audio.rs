@@ -195,7 +195,14 @@ fn lossless_outputs_have_no_silence_before_late_audio() {
         "alone.mkv",
         "apart.mkv",
     ] {
-        for limit in [&[][..], &["-t", "2"], &["-to", "1.5"], &["-t", "0.5"]] {
+        for limit in [
+            &[][..],
+            &["-t", "2"],
+            &["-to", "1.5"],
+            &["-t", "0.5"],
+            &["-ss", "0", "-t", "2"],
+            &["-ss", "0", "-to", "0.5"],
+        ] {
             for output in ["wav", "flac"] {
                 let case = format!("{source} {limit:?} {output}");
                 let (mine, theirs) = (format!("mine.{output}"), format!("theirs.{output}"));
@@ -284,13 +291,15 @@ fn a_subtitle_less_than_a_second_ahead_sets_the_files_start() {
 fn encoded_outputs_place_late_audio_after_the_files_start() {
     let fixture = fixture("encoded");
     let dir = &fixture.0;
-    let encodes: [(&[&str], &str); 4] = [
+    let encodes: &[(&[&str], &str)] = &[
         (&["-c:a", "aac", "-map_metadata", "-1"], "m4a"),
+        #[cfg(feature = "libopus")]
+        (&["-c:a", "libopus"], "mp4"),
         (&["-map_metadata", "-1"], "mp3"),
         (&[], "avi"),
         (&["-c:a", "pcm_s16le"], "avi"),
     ];
-    for (options, output) in encodes {
+    for &(options, output) in encodes {
         let encode = |source: &str| {
             let name = format!("{source}.{output}");
             let result = native(dir, &[&["-i", source, "-vn"], options, &[&name]].concat());
@@ -321,6 +330,16 @@ fn encoded_outputs_place_late_audio_after_the_files_start() {
                     (theirs - 1.0).abs() <= 1024.0 / RATE as f64 + 1e-6,
                     "{theirs}"
                 );
+            }
+            #[cfg(feature = "libopus")]
+            "mp4" => {
+                assert_eq!(start(dir, &name), 1.0);
+                ffmpeg(
+                    dir,
+                    &["-i", "apart.mp4", "-vn", "-c:a", "libopus", "theirs.mp4"],
+                );
+                let theirs = start(dir, "theirs.mp4");
+                assert!((theirs - 1.0).abs() <= 312.0 / 48_000.0 + 1e-6, "{theirs}");
             }
             _ if !options.is_empty() => {
                 let mut late = vec![0; 2 * RATE];
@@ -399,6 +418,25 @@ fn a_late_edit_list_with_several_edits_starts_after_its_empty_edits() {
         &[(3, None), (3, None), two[1]],
         "down.mp4",
     );
+    // A repeated edit and a list without media, which CoreAV does not apply.
+    let again = [(500, None), (500, Some(1.0)), (500, Some(0.0))];
+    edited(dir, "both.mp4", 0, &again, "again.mp4");
+    edited(dir, "both.mp4", 0, &[(500, None)], "empty.mp4");
+    let result = native(
+        dir,
+        &[
+            "-i",
+            "again.mp4",
+            "-vn",
+            "-c:a",
+            "aac",
+            "-map_metadata",
+            "-1",
+            "again.m4a",
+        ],
+    );
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(start(dir, "again.m4a"), 0.5);
     let entries = [
         "-show_entries",
         "stream=start_pts,start_time:format=start_time",
@@ -410,6 +448,8 @@ fn a_late_edit_list_with_several_edits_starts_after_its_empty_edits() {
         "video.mp4",
         "half.mp4",
         "down.mp4",
+        "again.mp4",
+        "empty.mp4",
     ] {
         let mine = probe(
             Command::new(env!("CARGO_BIN_EXE_coreav"))
@@ -428,7 +468,35 @@ fn a_late_edit_list_with_several_edits_starts_after_its_empty_edits() {
         assert_eq!(mine, theirs, "{file}");
     }
 
+    let result = native(
+        dir,
+        &["-i", "down.mp4", "-vn", "-c:a", "pcm_s16le", "down.avi"],
+    );
+    assert!(result.status.success(), "{result:?}");
     let whole = samples(dir, "clean.mp4");
+    assert!(samples(dir, "down.avi") == whole[..2 * RATE]);
+    // A limit on the input counts the audio's own samples.
+    let limited = ["-t", "1", "-i", "apart.mp4", "-vn", "-map_metadata", "-1"];
+    let result = native(dir, &[&limited[..], &["mine.wav"]].concat());
+    assert!(result.status.success(), "{result:?}");
+    ffmpeg(dir, &[&limited[..5], &["theirs.wav"]].concat());
+    assert!(samples(dir, "mine.wav") == samples(dir, "theirs.wav"));
+    // Edits past the end of the media leave only the delay, as silence.
+    let past = [(500, None), (500, None), (1000, Some(5.0))];
+    edited(dir, "alone.mp4", 0, &past, "past.mp4");
+    for (options, output) in [
+        (&["-c:a", "aac", "-map_metadata", "-1"][..], "m4a"),
+        (&["-map_metadata", "-1"], "mp3"),
+        (&["-c:a", "pcm_s16le"], "avi"),
+    ] {
+        let name = format!("past.{output}");
+        let result = native(
+            dir,
+            &[&["-i", "past.mp4", "-vn"], options, &[name.as_str()]].concat(),
+        );
+        assert!(result.status.success(), "{output}: {result:?}");
+        assert!(!samples(dir, &name).is_empty(), "{output}");
+    }
     let kept = [&whole[..2 * RATE], &whole[3 * RATE..5 * RATE]].concat();
     for (options, output) in [
         (&["-map_metadata", "-1"][..], "wav"),
@@ -467,6 +535,24 @@ fn a_late_edit_list_with_several_edits_starts_after_its_empty_edits() {
         .trim(),
         "2.000000"
     );
+
+    let video = [
+        "-i",
+        "both.mp4",
+        "-an",
+        "-c",
+        "copy",
+        "-timecode",
+        "01:00:00:00",
+    ];
+    ffmpeg(dir, &[&video[..], &clock, &["timecode.mp4"]].concat());
+    let beside = ["-i", "timecode.mp4", "-i", "half.mp4"];
+    for map in ["0:v", "1:a"] {
+        let copy = ["-map", map, "-c", "copy", "beside.mp4"];
+        let result = native(dir, &[&beside[..], &copy].concat());
+        assert!(result.status.success(), "{map}: {result:?}");
+    }
+    assert_eq!(start(dir, "beside.mp4"), 0.0);
 
     let copy = ["-i", "track.mp4", "-map", "0:v", "-c", "copy"];
     let result = native(dir, &[&copy[..], &["mine.mp4"]].concat());

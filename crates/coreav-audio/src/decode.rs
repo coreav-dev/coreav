@@ -433,8 +433,16 @@ fn decode_mp4<'scope, 'env, S: Source>(
                 u64::from(movie.timescale),
             );
             if options.skip_leading_silence {
-                while matches!(stream.out.plan.front(), Some(Piece::Silence(_))) {
+                let mut skipped = 0u64;
+                while let Some(Piece::Silence(samples)) = stream.out.plan.front() {
+                    skipped = skipped.saturating_add(*samples);
                     stream.out.plan.pop_front();
+                }
+                // The edits after it saturate too, and would present nothing.
+                if skipped == u64::MAX {
+                    return Err(Error::Invalid(
+                        "leading empty edits longer than 2^64 samples",
+                    ));
                 }
             }
             // Past the last media edit nothing is presented: packets that

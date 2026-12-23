@@ -116,10 +116,10 @@ pub enum Job {
     RawAudio(raw_audio::Plan),
     /// Selected streams written to AVI, with explicit audio jobs.
     Avi {
-        /// Source stream indexes and their codecs, in output order.
-        streams: Vec<(usize, Codec)>,
-        /// The input's start time, where the output starts.
-        start: Rational,
+        /// Source stream indexes, their codecs and, in an input that does
+        /// not start at 0, how long after its start each one starts, in
+        /// output order.
+        streams: Vec<(usize, Codec, Option<std::time::Duration>)>,
     },
     /// Mapped streams copied from several MP4/MOV sources.
     RemuxInputs {
@@ -506,10 +506,10 @@ fn run_command(
         return Err(Refusal::not_native("image capture requires a PNG or BMP frame job").into());
     }
     #[cfg(feature = "transcode")]
-    if let Job::Avi { streams, .. } = &job
+    if let Job::Avi { streams } = &job
         && streams
             .iter()
-            .any(|(_, c)| *c == Codec::AviAudio(args::AviAudio::Mp3))
+            .any(|(_, c, _)| *c == Codec::AviAudio(args::AviAudio::Mp3))
     {
         encode::authorize_audio(args::AudioEncoder::Libmp3lame, strict_safe)?;
     }
@@ -1077,6 +1077,7 @@ pub fn plan(
             || !pictures.is_empty()
             || !report.chapters.is_empty()
             || report.streams.iter().any(|s| tag(s, "timecode").is_some())
+                && of(StreamKind::Video).next().is_some()
             || tracks.iter().any(|index| {
                 report
                     .streams
@@ -1445,6 +1446,30 @@ fn delay(report: &Report, stream: &Stream) -> Option<std::time::Duration> {
         .checked_div(i128::from(origin.den))?;
     let delay = u64::try_from(start.saturating_sub(origin)).unwrap_or(0);
     Some(std::time::Duration::from_micros(delay))
+}
+
+/// Whether `ffprobe` states the start of every audio and video stream, and so
+/// the file's.
+fn start_known(report: &Report) -> bool {
+    report
+        .streams
+        .iter()
+        .filter(|s| matches!(s.kind, StreamKind::Video | StreamKind::Audio))
+        .all(|s| entry_micros(&s.entries, "start_time").is_some())
+}
+
+/// [`delay`] in samples of `rate`, each time rounded on its own as `ffmpeg`
+/// rounds it, the file's start half away from zero.
+fn delay_samples(report: &Report, stream: &Stream, rate: u64) -> u64 {
+    let samples = |time: Rational| {
+        let scaled = time.num.saturating_mul(i128::from(rate));
+        Rational::new(scaled, time.den).map_or(0, Rational::round)
+    };
+    entry_micros(&stream.entries, "start_time")
+        .and_then(|us| Rational::new(us, 1_000_000))
+        .map(|start| samples(start).saturating_sub(samples(copy_origin(report))))
+        .and_then(|delay| u64::try_from(delay).ok())
+        .unwrap_or(0)
 }
 
 /// The time `ffmpeg` subtracts from every stream of a file it copies or
@@ -1887,16 +1912,6 @@ fn plan_inputs(command: &Command, reports: &[Report]) -> Result<Job, Refusal> {
             return Err(Refusal::not_native("chapters with several inputs"));
         }
     }
-    if reports.iter().any(|report| input_start(report).num > 0)
-        && reports
-            .iter()
-            .flat_map(|report| &report.streams)
-            .any(|s| tag(s, "timecode").is_some())
-    {
-        return Err(Refusal::not_native(
-            "a timecode in several inputs of which one starts late",
-        ));
-    }
     let mut streams = Vec::new();
     let mut ranges = Vec::new();
     for report in reports {
@@ -1952,6 +1967,21 @@ fn plan_inputs(command: &Command, reports: &[Report]) -> Result<Job, Refusal> {
             ));
         }
         mapped.push(InputStream { input, stream });
+    }
+    // `ffmpeg` writes a timecode only beside a video.
+    if output
+        .iter()
+        .any(|(_, stream)| stream.kind == StreamKind::Video)
+        && streams.iter().any(|s| tag(s, "timecode").is_some())
+        && mapped.iter().any(|stream| {
+            reports
+                .get(stream.input)
+                .is_some_and(|report| input_start(report).num > 0)
+        })
+    {
+        return Err(Refusal::not_native(
+            "a timecode in several inputs of which one starts late",
+        ));
     }
     let first_streams: Vec<usize> = mapped
         .iter()
@@ -2043,8 +2073,8 @@ fn write(command: &Command, job: &Job) -> Result<serde_json::Value, Stop> {
     if let Job::RawAudio(plan) = job {
         return raw_audio::write(command, plan);
     }
-    if let Job::Avi { streams, start } = job {
-        return avi::write(command, streams, *start);
+    if let Job::Avi { streams } = job {
+        return avi::write(command, streams);
     }
     if let Job::Pcm {
         stream,

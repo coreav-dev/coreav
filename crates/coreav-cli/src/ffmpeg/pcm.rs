@@ -170,7 +170,7 @@ pub(super) fn plan(
     {
         return Err(Refusal::not_native("mixing PCM output channels"));
     }
-    let delay = super::delay(report, stream).unwrap_or_default();
+    let late = super::delay_samples(report, stream, rate.unwrap_or(0));
     let mut samples = None;
     let mut frames_before = None;
     for (input, duration, until) in [
@@ -195,11 +195,18 @@ pub(super) fn plan(
             .ok_or_else(|| {
                 Refusal::not_native("a lossless audio duration that is not a whole sample count")
             })?;
-        samples = Some(samples.map_or(count, |before: u64| before.min(count)));
+        let mut kept = count;
         if !input {
-            let late = (delay.as_micros() * u128::from(rate.unwrap_or(0)) + 500_000) / 1_000_000;
-            frames_before = Some(count.saturating_sub(u64::try_from(late).unwrap_or(u64::MAX)));
+            let before = count.saturating_sub(late);
+            // With an output `-ss`, `ffmpeg` ends the output at that very
+            // sample.
+            if command.seek.is_some() {
+                kept = before;
+            } else {
+                frames_before = Some(before);
+            }
         }
+        samples = Some(samples.map_or(kept, |other: u64| other.min(kept)));
     }
     let mask = if matches!(command.muxer, Muxer::Wav | Muxer::Flac)
         && super::int(stream, "channels") > 2

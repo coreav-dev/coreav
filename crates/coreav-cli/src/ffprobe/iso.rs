@@ -523,16 +523,17 @@ pub(super) fn probe<S: Source>(
             head.start = head.first_pts.and_then(|p| p.checked_add(skip));
         }
         // Presentation starts after the leading empty edits, in the track's
-        // ticks, however many media edits follow.
-        if matches!(
-            track.edit_list,
-            coreav_isobmff::EditList::Simple { .. } | coreav_isobmff::EditList::Multiple
-        ) && movie.timescale > 0
+        // ticks, whatever media edits follow. In a movie with fragments
+        // `ffprobe` states other starts for lists beyond the simple model.
+        let simple = matches!(track.edit_list, coreav_isobmff::EditList::Simple { .. });
+        if track.edit_list != coreav_isobmff::EditList::None
+            && (simple || !movie.has_fragments())
+            && movie.timescale > 0
         {
             let start = track
                 .rounded_presentation_offset(movie.timescale)
                 .and_then(|start| i64::try_from(start).ok());
-            if track.edit_list != coreav_isobmff::EditList::Multiple {
+            if simple {
                 summary_complete &=
                     track.kind != TrackKind::Video || (head.start.is_some() && head.start == start);
             }

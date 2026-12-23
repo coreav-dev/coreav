@@ -982,7 +982,8 @@ rest of its delay as an empty edit in MP4 and M4A, before the edit that
 removes the encoder's delay, so the first sample is presented at its own
 time. FFmpeg presents the encoder's delay as sound there and states a start
 earlier by it. An MP3 file has no start, so its first sample is the audio's.
-No silence is encoded for a leading empty edit.
+No silence is encoded for a leading empty edit, unless the edits after it
+present nothing: then that silence is the whole output.
 
 Commands selecting other streams beside the encoded audio, multiple audio
 streams, video encoder settings, trim options, chapters or source metadata
@@ -997,7 +998,7 @@ Missing encoder programs and unsupported sources leave no published output.
 Fixed before the first audio-only comparison: correctness requires the
 output codec, profile, sample rate, channel count, start time and
 presentation duration to agree with the pinned FFmpeg for the same
-supported command. The start of a delayed AAC stream is the exception:
+supported command. The start of a delayed AAC or Opus stream is the exception:
 it is the source's own, and FFmpeg's is earlier by the encoder's delay. The output must decode without errors. Source trimming
 is applied once, and output encoder delay and padding are removed once.
 AAC sources run only with the `aac` feature. No size or speed claim is

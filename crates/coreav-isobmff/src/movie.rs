@@ -410,9 +410,10 @@ impl Track {
 
     /// [`Track::presentation_offset`] in whole media ticks, with each leading
     /// empty edit rounded to the nearest tick, half up, before they are
-    /// added: the start `ffprobe` states and `ffmpeg` uses.
+    /// added: the start `ffprobe` states and `ffmpeg` uses. Also for
+    /// [`EditList::Unsupported`], whose leading empty edits still delay it.
     pub fn rounded_presentation_offset(&self, movie_timescale: u32) -> Option<u64> {
-        if self.edit_list == EditList::Unsupported || movie_timescale == 0 {
+        if movie_timescale == 0 {
             return None;
         }
         let scale = u128::from(movie_timescale);

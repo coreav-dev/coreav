@@ -394,7 +394,7 @@ impl EncodedAudio {
 /// samples before it are encoded, and a stream whose presentation does not
 /// start at zero is refused. With `start`, the audio starts there in the
 /// output, wherever it starts in the source, and an MP4 source's leading
-/// empty edits are not encoded as silence.
+/// empty edits are not encoded as silence, unless nothing follows them.
 #[allow(clippy::too_many_arguments)]
 pub fn encode<S: Source>(
     mut source: S,
@@ -416,7 +416,7 @@ pub fn encode<S: Source>(
                 }
                 Encode::Opus(_) => {}
             }
-            let options = coreav_audio::Options {
+            let mut options = coreav_audio::Options {
                 stream: requested,
                 format: SampleFormat::F32,
                 threads: 1,
@@ -427,8 +427,18 @@ pub fn encode<S: Source>(
                 channels: None,
                 skip_leading_silence: start.is_some(),
             };
-            let summary =
-                coreav_audio::decode(&mut source, &options, limits, feed).map_err(Error::Audio)?;
+            let mut late = LateStart { feed, format: None };
+            let mut summary = coreav_audio::decode(&mut source, &options, limits, &mut late)
+                .map_err(Error::Audio)?;
+            let feed = late.feed;
+            // Audio that presents nothing after its delay has only the
+            // delay's silence to encode.
+            let start = start.filter(|_| summary.samples > 0);
+            if summary.samples == 0 {
+                options.skip_leading_silence = false;
+                summary = coreav_audio::decode(&mut source, &options, limits, feed)
+                    .map_err(Error::Audio)?;
+            }
             let start = match start {
                 Some(start) => u64::try_from(start.as_nanos())
                     .map_err(|_| Error::Unsupported("an audio start past 2^64 ns".into()))?,
@@ -1269,6 +1279,27 @@ impl Feed<'_> {
             #[cfg(feature = "input-capture")]
             capture,
         })
+    }
+}
+
+/// Starts the encoder with the first samples, so that a decode without any
+/// leaves the feed unused.
+struct LateStart<'a, 'b> {
+    feed: &'a mut Feed<'b>,
+    format: Option<OutputFormat>,
+}
+
+impl coreav_audio::Sink for LateStart<'_, '_> {
+    fn start(&mut self, format: &OutputFormat) -> Result<(), coreav_audio::Error> {
+        self.format = Some(*format);
+        Ok(())
+    }
+
+    fn write(&mut self, samples: &[u8]) -> Result<(), coreav_audio::Error> {
+        if let Some(format) = self.format.take() {
+            self.feed.start(&format)?;
+        }
+        self.feed.write(samples)
     }
 }
 

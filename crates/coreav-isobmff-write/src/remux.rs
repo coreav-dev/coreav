@@ -573,6 +573,7 @@ fn remux<S: Source, R: Source, W: Write>(
                 &mut plan.edits,
                 plan.declared,
                 rebuild_durations,
+                options.rebuild_durations,
                 &mut muxer,
                 index,
                 input_source,
@@ -2408,7 +2409,8 @@ impl ReplacedEdits {
 
 /// Pass 1 for one stream: pushes every sample to the muxer and sets the
 /// declared durations; returns the first decode time, the last frame's
-/// composition end relative to it and the minimum composition time.
+/// composition end relative to it and the minimum composition time. With
+/// `whole_presentation`, a simple edit must cover the copied samples.
 #[allow(clippy::too_many_arguments)]
 fn list<S: Source>(
     movie: &Movie,
@@ -2416,6 +2418,7 @@ fn list<S: Source>(
     source_edits: &mut [Edit],
     declared: Option<u64>,
     rebuild_durations: bool,
+    whole_presentation: bool,
     muxer: &mut Muxer,
     index: usize,
     source: &mut S,
@@ -2433,6 +2436,7 @@ fn list<S: Source>(
     for packet in movie.packets(track.index, &mut *source, limits, budget)? {
         let packet = packet?;
         if rebuild_durations
+            && (whole_presentation || source_edits.is_empty())
             && track.kind == TrackKind::Video
             && packet.cts < *first_cts.get_or_insert(packet.cts)
         {
@@ -2485,7 +2489,7 @@ fn list<S: Source>(
         .and_then(|e| u64::try_from(e).ok())
         .filter(|e| *e > 0)
         .unwrap_or(sum);
-    if rebuild_durations
+    if whole_presentation
         && let EditList::Simple {
             media_time,
             segment,

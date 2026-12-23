@@ -1890,8 +1890,10 @@ stream oracle checks. The other fields include:
 - `avg_frame_rate`: frames over the decode durations of every sample, in
   lowest terms.
 - `start_pts`: with an edit list, the end of its leading empty edits in the
-  track's ticks, however many media edits follow (ISO/IEC 14496-12 8.6.6),
+  track's ticks, whatever media edits follow (ISO/IEC 14496-12 8.6.6),
   each empty edit rounded to the nearest tick, half up, before they are added;
+  with fragments, `N/A` for a list of more than leading empty edits and one
+  media edit;
   without an edit list, the first packets' earliest time; for audio, after
   the samples the first packet skips.
 - Audio priming and padding: the samples the edit list cuts from the
