@@ -84,12 +84,20 @@ class Coverage(unittest.TestCase):
 class Summary(unittest.TestCase):
     def test_files_weigh_the_same(self):
         text = speed.summary([
-            {'seconds': {'candidate': 2.0, 'oracle': 1.0, 'baseline': 4.0}, 'profile': {'candidate': {'a': 1.0}}},
-            {'seconds': {'candidate': 80.0, 'oracle': 10.0, 'baseline': 40.0}, 'profile': {'candidate': {'b': 1.0}}},
+            {'seconds': {'candidate': 2.0, 'oracle': 1.0, 'baseline': 4.0},
+             'instructions': {'candidate': 300, 'baseline': 100}, 'profile': {'candidate': {'a': 1.0}}},
+            {'seconds': {'candidate': 80.0, 'oracle': 10.0, 'baseline': 40.0},
+             'instructions': {'candidate': 300, 'baseline': 900}, 'profile': {'candidate': {'b': 1.0}}},
         ])
-        self.assertIn('candidate / oracle: geometric mean 4.0000', text)
-        self.assertIn('candidate / baseline: geometric mean 1.0000', text)
+        self.assertIn('seconds, candidate / oracle: geometric mean 4.0000', text)
+        self.assertIn('seconds, candidate / baseline: geometric mean 1.0000', text)
+        self.assertIn('instructions, candidate / baseline: geometric mean 1.0000', text)
         self.assertIn('| 50.00% | a |', text)
+
+    def test_a_run_without_a_baseline_has_no_ratio_to_it(self):
+        text = speed.summary([{'seconds': {'candidate': 2.0, 'oracle': 1.0}, 'instructions': {'candidate': 300},
+                               'profile': {'candidate': {'a': 1.0}}}])
+        self.assertNotIn('baseline', text)
 
 
 if __name__ == '__main__':

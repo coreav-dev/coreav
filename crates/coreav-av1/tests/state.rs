@@ -10,7 +10,7 @@
     clippy::indexing_slicing
 )]
 
-use coreav_av1::{Limits, Metadata, Obu, Parser};
+use coreav_av1::{Error, Limits, Metadata, Obu, Parser};
 mod build;
 use build::{bits, obu, payload};
 
@@ -107,6 +107,24 @@ fn a_bad_tile_group_ends_at_the_next_temporal_unit() {
     assert!(p.read_obu(&still_frame(&[])).is_err());
     p.read_obu(&obu(TD, &[])).unwrap();
     assert!(shown(p.read_obu(&still_frame(&[TILE]))));
+}
+
+#[test]
+fn a_frame_whose_tile_group_failed_takes_no_other() {
+    let mut p = Parser::new(Limits::default());
+    p.read_obu(&still_sequence()).unwrap();
+    let header = obu(FRAME_HEADER, &payload(&still_frame_fields()));
+    let failing = obu(TILE_GROUP, &[0x5a; 9]);
+    let held = p.held_bytes();
+    p.read_obu(&header).unwrap();
+    assert!(p.read_obu(&failing).is_err());
+    for again in [&failing, &obu(TILE_GROUP, &[TILE])] {
+        let refused = p.read_obu(again).unwrap_err();
+        assert_eq!(refused, Error::Invalid("a tile group outside a frame"));
+        assert_eq!(p.held_bytes(), held);
+    }
+    p.read_obu(&header).unwrap();
+    assert!(shown(p.read_obu(&obu(TILE_GROUP, &[TILE]))));
 }
 
 #[test]

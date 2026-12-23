@@ -19,6 +19,17 @@ pub(crate) const MAP_SIZE: usize = 64;
 /// column.
 pub(crate) type ColorMap = [[u8; MAP_SIZE]; MAP_SIZE];
 
+/// The width and height of the color index map of a block of size `mi_size`
+/// in a plane whose subsampling is `(sub_x, sub_y)`: `blockWidth` and
+/// `blockHeight` of `palette_tokens( )` (5.11.49), where a chroma side of 2
+/// samples, of a 4x16 or 16x4 block, becomes 4.
+pub(crate) fn color_map_size(mi_size: usize, (sub_x, sub_y): (usize, usize)) -> (usize, usize) {
+    (
+        (block_width(mi_size) >> sub_x).max(4),
+        (block_height(mi_size) >> sub_y).max(4),
+    )
+}
+
 /// One plane's palette of a block: `PaletteSizes[ plane ]` and
 /// `PaletteColors[ plane ]`, where plane 1 holds the U colors.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -2,11 +2,11 @@ use super::Avx2;
 use crate::{BitDepth, Error, RectMut};
 use core::arch::x86_64::*;
 
-const RING: usize = 8;
 const WIDTH: usize = 64;
+const TAPS: usize = 8;
 
 pub(crate) const BLOCK_SCRATCH_BYTES: usize =
-    core::mem::size_of::<[[i16; WIDTH]; RING]>() + core::mem::size_of::<[&[i16]; RING]>();
+    core::mem::size_of::<[__m256i; TAPS]>() + 2 * core::mem::size_of::<[__m256i; TAPS / 2]>();
 
 pub(crate) enum Block<'a> {
     Predictor(RectMut<'a, i32>),
@@ -14,6 +14,31 @@ pub(crate) enum Block<'a> {
 }
 
 impl Avx2 {
+    /// Reports whether any sample is above the bit depth's maximum.
+    pub(crate) fn exceeds(self, rows: &[&[u16]], depth: BitDepth) -> bool {
+        unsafe { exceeds(rows, depth.max_sample()) }
+    }
+
+    /// Asks for the cache lines of a block before filtering starts to wait for them one by one.
+    #[inline(always)]
+    pub(crate) fn prefetch(self, rows: &[&[u16]]) {
+        for row in rows {
+            let [Some(first), Some(last)] = [row.first(), row.last()] else {
+                continue;
+            };
+            unsafe {
+                _mm_prefetch::<_MM_HINT_T0>(core::ptr::from_ref(first).cast());
+                _mm_prefetch::<_MM_HINT_T0>(core::ptr::from_ref(last).cast());
+            }
+            if row.len() > 33 {
+                for line in row.iter().skip(32).step_by(32) {
+                    unsafe { _mm_prefetch::<_MM_HINT_T0>(core::ptr::from_ref(line).cast()) };
+                }
+            }
+        }
+    }
+
+    /// Filters source samples that fit `depth`.
     pub(crate) fn interpolate_block(
         self,
         sources: &[&[u16]],
@@ -40,9 +65,6 @@ impl Avx2 {
         let source_rows = height + y_filter.len().saturating_sub(1);
         if sources.len() != source_rows || sources.iter().any(|row| row.len() != source_width) {
             return Err(Error::Buffer);
-        }
-        if unsafe { exceeds(sources, depth.max_sample()) } {
-            return Err(Error::Sample);
         }
         let taps = Taps {
             x: pairs(x_filter),
@@ -121,6 +143,17 @@ struct Taps {
     internal_shift: u8,
 }
 
+impl Taps {
+    /// The shifts after a horizontal filter with `X` pairs of taps and after a vertical one.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn shifts<const X: usize>(self) -> (__m128i, __m128i) {
+        let first = _mm_cvtsi32_si128(i32::from(self.first_shift));
+        let second = if X == 0 { first } else { _mm_cvtsi32_si128(6) };
+        (first, second)
+    }
+}
+
 fn pairs(filter: &[i32]) -> [i32; 4] {
     let mut packed = [0; 4];
     for (value, pair) in packed.iter_mut().zip(filter.chunks_exact(2)) {
@@ -162,6 +195,22 @@ impl<E: Element> Out<E> {
             _mm256_max_epi32(shifted, _mm256_setzero_si256()),
             _mm256_set1_epi32(self.maximum),
         )
+    }
+
+    /// Stores sixteen values whose halves are interleaved by 128-bit lane, as unpacking leaves them.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn sixteen(self, y: usize, x: usize, low: __m256i, high: __m256i) {
+        if E::SAMPLES {
+            let at = self.data.wrapping_add(y * self.stride + x);
+            let (low, high) = unsafe { (self.finish8(low), self.finish8(high)) };
+            unsafe { _mm256_storeu_si256(at.cast(), _mm256_packus_epi32(low, high)) };
+        } else {
+            unsafe {
+                self.eight(y, x, _mm256_permute2x128_si256::<0x20>(low, high));
+                self.eight(y, x + 8, _mm256_permute2x128_si256::<0x31>(low, high));
+            }
+        }
     }
 
     #[inline]
@@ -211,59 +260,219 @@ unsafe fn block<E: Element>(sources: &[&[u16]], taps: Taps, out: Out<E>) {
                 unsafe { copy_row(row, out, y, taps.internal_shift) };
             }
         }
-        (2, 0) => unsafe { horizontal::<E, 2>(sources, taps, out) },
-        (4, 0) => unsafe { horizontal::<E, 4>(sources, taps, out) },
-        (0, 2) => unsafe { vertical::<E, 2>(sources, taps, out) },
-        (0, 4) => unsafe { vertical::<E, 4>(sources, taps, out) },
-        (2, 2) => unsafe { two_axis::<E, 2, 2>(sources, taps, out) },
-        (2, 4) => unsafe { two_axis::<E, 2, 4>(sources, taps, out) },
-        (4, 2) => unsafe { two_axis::<E, 4, 2>(sources, taps, out) },
-        _ => unsafe { two_axis::<E, 4, 4>(sources, taps, out) },
+        (2, 0) => unsafe { filter::<E, 2, 0>(sources, taps, out) },
+        (4, 0) => unsafe { filter::<E, 4, 0>(sources, taps, out) },
+        (0, 2) => unsafe { filter::<E, 0, 2>(sources, taps, out) },
+        (0, 4) => unsafe { filter::<E, 0, 4>(sources, taps, out) },
+        (2, 2) => unsafe { filter::<E, 2, 2>(sources, taps, out) },
+        (2, 4) => unsafe { filter::<E, 2, 4>(sources, taps, out) },
+        (4, 2) => unsafe { filter::<E, 4, 2>(sources, taps, out) },
+        _ => unsafe { filter::<E, 4, 4>(sources, taps, out) },
     }
 }
 
+/// Filters a block in columns of 16, 8, 4 and 1 samples, each from the first row to the last,
+/// with `X` pairs of horizontal taps and `Y` pairs of vertical taps.
 #[target_feature(enable = "avx2")]
-unsafe fn horizontal<E: Element, const P: usize>(sources: &[&[u16]], taps: Taps, out: Out<E>) {
-    for (y, row) in sources.iter().enumerate() {
-        let sums = Sums::<_, P>::horizontal(row, taps.x);
-        unsafe { sums.store(out, y, taps.first_shift) };
-    }
-}
-
-#[target_feature(enable = "avx2")]
-unsafe fn vertical<E: Element, const P: usize>(sources: &[&[u16]], taps: Taps, out: Out<E>) {
-    for (y, rows) in sources.windows(2 * P).enumerate() {
-        let sums = Sums::<_, P>::vertical(rows, taps.y);
-        unsafe { sums.store(out, y, taps.first_shift) };
-    }
-}
-
-#[target_feature(enable = "avx2")]
-unsafe fn two_axis<E: Element, const X: usize, const Y: usize>(
+unsafe fn filter<E: Element, const X: usize, const Y: usize>(
     sources: &[&[u16]],
     taps: Taps,
     out: Out<E>,
 ) {
-    let width = out.width;
-    let mut ring = [[0i16; WIDTH]; RING];
+    let mut x = 0;
+    while x + 16 <= out.width {
+        unsafe { column16::<E, X, Y>(sources, taps, out, x) };
+        x += 16;
+    }
+    if x + 8 <= out.width {
+        unsafe { column8::<E, X, Y, true>(sources, taps, out, x) };
+        x += 8;
+    }
+    if x + 4 <= out.width {
+        unsafe { column8::<E, X, Y, false>(sources, taps, out, x) };
+        x += 4;
+    }
+    for x in x..out.width {
+        unsafe { column1::<E, X, Y>(sources, taps, out, x) };
+    }
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn column16<E: Element, const X: usize, const Y: usize>(
+    sources: &[&[u16]],
+    taps: Taps,
+    out: Out<E>,
+    x: usize,
+) {
+    let weights_x = taps.x.map(|weight| _mm256_set1_epi32(weight));
+    let weights_y = taps.y.map(|weight| _mm256_set1_epi32(weight));
+    let (first, second) = taps.shifts::<X>();
+    let mut held = [_mm256_setzero_si256(); TAPS];
     for (index, row) in sources.iter().enumerate() {
-        let Some(slot) = ring.get_mut(index % RING) else {
-            return;
+        let at = row.as_ptr().cast::<i16>().wrapping_add(x);
+        let line = if X == 0 {
+            unsafe { _mm256_loadu_si256(at.cast()) }
+        } else {
+            let mut low = _mm256_setzero_si256();
+            let mut high = _mm256_setzero_si256();
+            for (pair, &weight) in weights_x.iter().enumerate().take(X) {
+                let a = unsafe { _mm256_loadu_si256(at.wrapping_add(2 * pair).cast()) };
+                let b = unsafe { _mm256_loadu_si256(at.wrapping_add(2 * pair + 1).cast()) };
+                let (l, h) = (_mm256_unpacklo_epi16(a, b), _mm256_unpackhi_epi16(a, b));
+                low = _mm256_add_epi32(low, _mm256_madd_epi16(l, weight));
+                high = _mm256_add_epi32(high, _mm256_madd_epi16(h, weight));
+            }
+            let (low, high) = (_mm256_sra_epi32(low, first), _mm256_sra_epi32(high, first));
+            if Y == 0 {
+                unsafe { out.sixteen(index, x, low, high) };
+                continue;
+            }
+            _mm256_packs_epi32(low, high)
         };
-        let sums = Sums::<_, X>::horizontal(row, taps.x);
-        unsafe { sums.store_i16(slot, width, taps.first_shift) };
+        let [_, b, c, d, e, f, g, h] = held;
+        held = [b, c, d, e, f, g, h, line];
         let Some(y) = (index + 1).checked_sub(2 * Y) else {
             continue;
         };
-        let mut rows: [&[i16]; RING] = [&[]; RING];
-        for (j, row) in rows.iter_mut().enumerate().take(2 * Y) {
-            *row = ring
-                .get((y + j) % RING)
-                .and_then(|row| row.get(..width))
-                .unwrap_or(&[]);
+        let mut low = _mm256_setzero_si256();
+        let mut high = _mm256_setzero_si256();
+        let pairs = held.chunks_exact(2).skip(TAPS / 2 - Y);
+        for (pair, &weight) in pairs.zip(&weights_y) {
+            if let [a, b] = *pair {
+                let (l, h) = (_mm256_unpacklo_epi16(a, b), _mm256_unpackhi_epi16(a, b));
+                low = _mm256_add_epi32(low, _mm256_madd_epi16(l, weight));
+                high = _mm256_add_epi32(high, _mm256_madd_epi16(h, weight));
+            }
         }
-        let sums = Sums::<_, Y>::vertical(rows.get(..2 * Y).unwrap_or(&[]), taps.y);
-        unsafe { sums.store(out, y, 6) };
+        let (low, high) = (
+            _mm256_sra_epi32(low, second),
+            _mm256_sra_epi32(high, second),
+        );
+        unsafe { out.sixteen(y, x, low, high) };
+    }
+}
+
+/// Filters eight columns, or four when `EIGHT` is false.
+#[target_feature(enable = "avx2")]
+unsafe fn column8<E: Element, const X: usize, const Y: usize, const EIGHT: bool>(
+    sources: &[&[u16]],
+    taps: Taps,
+    out: Out<E>,
+    x: usize,
+) {
+    let weights_x = taps.x.map(|weight| _mm_set1_epi32(weight));
+    let weights_y = taps.y.map(|weight| _mm_set1_epi32(weight));
+    let (first, second) = taps.shifts::<X>();
+    let mut held = [_mm_setzero_si128(); TAPS];
+    for (index, row) in sources.iter().enumerate() {
+        let at = row.as_ptr().cast::<i16>().wrapping_add(x);
+        let line = if X == 0 {
+            unsafe { load::<EIGHT>(at) }
+        } else {
+            let mut low = _mm_setzero_si128();
+            let mut high = _mm_setzero_si128();
+            for (pair, &weight) in weights_x.iter().enumerate().take(X) {
+                let a = unsafe { load::<EIGHT>(at.wrapping_add(2 * pair)) };
+                let b = unsafe { load::<EIGHT>(at.wrapping_add(2 * pair + 1)) };
+                let (l, h) = (_mm_unpacklo_epi16(a, b), _mm_unpackhi_epi16(a, b));
+                low = _mm_add_epi32(low, _mm_madd_epi16(l, weight));
+                if EIGHT {
+                    high = _mm_add_epi32(high, _mm_madd_epi16(h, weight));
+                }
+            }
+            let (low, high) = (_mm_sra_epi32(low, first), _mm_sra_epi32(high, first));
+            if Y == 0 {
+                unsafe { put::<E, EIGHT>(out, index, x, low, high) };
+                continue;
+            }
+            _mm_packs_epi32(low, high)
+        };
+        let [_, b, c, d, e, f, g, h] = held;
+        held = [b, c, d, e, f, g, h, line];
+        let Some(y) = (index + 1).checked_sub(2 * Y) else {
+            continue;
+        };
+        let mut low = _mm_setzero_si128();
+        let mut high = _mm_setzero_si128();
+        let pairs = held.chunks_exact(2).skip(TAPS / 2 - Y);
+        for (pair, &weight) in pairs.zip(&weights_y) {
+            if let [a, b] = *pair {
+                let (l, h) = (_mm_unpacklo_epi16(a, b), _mm_unpackhi_epi16(a, b));
+                low = _mm_add_epi32(low, _mm_madd_epi16(l, weight));
+                if EIGHT {
+                    high = _mm_add_epi32(high, _mm_madd_epi16(h, weight));
+                }
+            }
+        }
+        let (low, high) = (_mm_sra_epi32(low, second), _mm_sra_epi32(high, second));
+        unsafe { put::<E, EIGHT>(out, y, x, low, high) };
+    }
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn load<const EIGHT: bool>(at: *const i16) -> __m128i {
+    if EIGHT {
+        unsafe { _mm_loadu_si128(at.cast()) }
+    } else {
+        unsafe { _mm_loadl_epi64(at.cast()) }
+    }
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn put<E: Element, const EIGHT: bool>(
+    out: Out<E>,
+    y: usize,
+    x: usize,
+    low: __m128i,
+    high: __m128i,
+) {
+    if EIGHT {
+        unsafe { out.eight(y, x, _mm256_set_m128i(high, low)) };
+    } else {
+        unsafe { out.four(y, x, low) };
+    }
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn column1<E: Element, const X: usize, const Y: usize>(
+    sources: &[&[u16]],
+    taps: Taps,
+    out: Out<E>,
+    x: usize,
+) {
+    let apply = |values: &[i32], weights: &[i32; 4]| -> i32 {
+        let pairs = values.chunks_exact(2).zip(weights);
+        pairs
+            .map(|(pair, &weight)| match *pair {
+                [a, b] => a * i32::from(weight as i16) + b * (weight >> 16),
+                _ => 0,
+            })
+            .sum()
+    };
+    let mut held = [0; TAPS];
+    for (index, row) in sources.iter().enumerate() {
+        let mut values = [0; TAPS];
+        for (value, &sample) in values.iter_mut().zip(row.iter().skip(x)).take(2 * X.max(1)) {
+            *value = i32::from(sample);
+        }
+        let line = if X == 0 {
+            values[0]
+        } else {
+            apply(&values, &taps.x) >> taps.first_shift
+        };
+        if Y == 0 {
+            unsafe { out.one(index, x, line) };
+            continue;
+        }
+        let [_, b, c, d, e, f, g, h] = held;
+        held = [b, c, d, e, f, g, h, line];
+        if let Some(y) = (index + 1).checked_sub(2 * Y) {
+            let shift = if X == 0 { taps.first_shift } else { 6 };
+            let sum = apply(held.get(TAPS - 2 * Y..).unwrap_or(&[]), &taps.y);
+            unsafe { out.one(y, x, sum >> shift) };
+        }
     }
 }
 
@@ -289,197 +498,6 @@ unsafe fn copy_row<E: Element>(row: &[u16], out: Out<E>, y: usize, shift: u8) {
             unsafe { at.cast::<u16>().write(sample) };
         } else {
             unsafe { at.cast::<i32>().write(i32::from(sample) << shift) };
-        }
-    }
-}
-
-trait Sample: Copy {
-    fn widen(self) -> i32;
-}
-
-impl Sample for u16 {
-    fn widen(self) -> i32 {
-        i32::from(self)
-    }
-}
-
-impl Sample for i16 {
-    fn widen(self) -> i32 {
-        i32::from(self)
-    }
-}
-
-enum Sums<'a, T, const P: usize> {
-    Horizontal {
-        row: &'a [T],
-        weights: [i32; 4],
-    },
-    Vertical {
-        rows: &'a [&'a [T]],
-        weights: [i32; 4],
-    },
-}
-
-impl<'a, T: Sample, const P: usize> Sums<'a, T, P> {
-    fn horizontal(row: &'a [T], weights: [i32; 4]) -> Self {
-        Self::Horizontal { row, weights }
-    }
-
-    fn vertical(rows: &'a [&'a [T]], weights: [i32; 4]) -> Self {
-        Self::Vertical { rows, weights }
-    }
-
-    fn weight(&self, pair: usize) -> i32 {
-        let (Self::Horizontal { weights, .. } | Self::Vertical { weights, .. }) = self;
-        weights.get(pair).copied().unwrap_or(0)
-    }
-
-    fn sources(&self, pair: usize, x: usize) -> (*const i16, *const i16) {
-        match self {
-            Self::Horizontal { row, .. } => {
-                let base = row.as_ptr().cast::<i16>();
-                (
-                    base.wrapping_add(x + 2 * pair),
-                    base.wrapping_add(x + 2 * pair + 1),
-                )
-            }
-            Self::Vertical { rows, .. } => {
-                let row = |index: usize| {
-                    rows.get(index).map_or(core::ptr::null(), |row| {
-                        row.as_ptr().cast::<i16>().wrapping_add(x)
-                    })
-                };
-                (row(2 * pair), row(2 * pair + 1))
-            }
-        }
-    }
-
-    fn scalar(&self, x: usize) -> i32 {
-        let mut sum = 0;
-        for pair in 0..P {
-            let weight = self.weight(pair);
-            let (low, high) = (weight as i16 as i32, weight >> 16);
-            let (first, second) = match self {
-                Self::Horizontal { row, .. } => (
-                    row.get(x + 2 * pair).map_or(0, |v| v.widen()),
-                    row.get(x + 2 * pair + 1).map_or(0, |v| v.widen()),
-                ),
-                Self::Vertical { rows, .. } => (
-                    rows.get(2 * pair)
-                        .and_then(|r| r.get(x))
-                        .map_or(0, |v| v.widen()),
-                    rows.get(2 * pair + 1)
-                        .and_then(|r| r.get(x))
-                        .map_or(0, |v| v.widen()),
-                ),
-            };
-            sum += low * first + high * second;
-        }
-        sum
-    }
-
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    unsafe fn sixteen(&self, x: usize) -> (__m256i, __m256i) {
-        let mut low = _mm256_setzero_si256();
-        let mut high = _mm256_setzero_si256();
-        for pair in 0..P {
-            let (first, second) = self.sources(pair, x);
-            let a = unsafe { _mm256_loadu_si256(first.cast()) };
-            let b = unsafe { _mm256_loadu_si256(second.cast()) };
-            let weight = _mm256_set1_epi32(self.weight(pair));
-            low = _mm256_add_epi32(low, _mm256_madd_epi16(_mm256_unpacklo_epi16(a, b), weight));
-            high = _mm256_add_epi32(high, _mm256_madd_epi16(_mm256_unpackhi_epi16(a, b), weight));
-        }
-        (low, high)
-    }
-
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    unsafe fn eight(&self, x: usize) -> (__m128i, __m128i) {
-        let mut low = _mm_setzero_si128();
-        let mut high = _mm_setzero_si128();
-        for pair in 0..P {
-            let (first, second) = self.sources(pair, x);
-            let a = unsafe { _mm_loadu_si128(first.cast()) };
-            let b = unsafe { _mm_loadu_si128(second.cast()) };
-            let weight = _mm_set1_epi32(self.weight(pair));
-            low = _mm_add_epi32(low, _mm_madd_epi16(_mm_unpacklo_epi16(a, b), weight));
-            high = _mm_add_epi32(high, _mm_madd_epi16(_mm_unpackhi_epi16(a, b), weight));
-        }
-        (low, high)
-    }
-
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    unsafe fn four(&self, x: usize) -> __m128i {
-        let mut sum = _mm_setzero_si128();
-        for pair in 0..P {
-            let (first, second) = self.sources(pair, x);
-            let a = unsafe { _mm_loadl_epi64(first.cast()) };
-            let b = unsafe { _mm_loadl_epi64(second.cast()) };
-            let weight = _mm_set1_epi32(self.weight(pair));
-            sum = _mm_add_epi32(sum, _mm_madd_epi16(_mm_unpacklo_epi16(a, b), weight));
-        }
-        sum
-    }
-
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    unsafe fn store<E: Element>(&self, out: Out<E>, y: usize, shift: u8) {
-        let count = _mm_cvtsi32_si128(i32::from(shift));
-        let width = out.width;
-        let mut x = 0;
-        while x + 16 <= width {
-            let (low, high) = unsafe { self.sixteen(x) };
-            let (low, high) = (_mm256_sra_epi32(low, count), _mm256_sra_epi32(high, count));
-            unsafe {
-                out.eight(y, x, _mm256_permute2x128_si256::<0x20>(low, high));
-                out.eight(y, x + 8, _mm256_permute2x128_si256::<0x31>(low, high));
-            }
-            x += 16;
-        }
-        if x + 8 <= width {
-            let (low, high) = unsafe { self.eight(x) };
-            let values = _mm256_set_m128i(_mm_sra_epi32(high, count), _mm_sra_epi32(low, count));
-            unsafe { out.eight(y, x, values) };
-            x += 8;
-        }
-        if x + 4 <= width {
-            let sum = unsafe { self.four(x) };
-            unsafe { out.four(y, x, _mm_sra_epi32(sum, count)) };
-            x += 4;
-        }
-        for x in x..width {
-            unsafe { out.one(y, x, self.scalar(x) >> shift) };
-        }
-    }
-
-    #[target_feature(enable = "avx2")]
-    unsafe fn store_i16(&self, destination: &mut [i16; WIDTH], width: usize, shift: u8) {
-        let count = _mm_cvtsi32_si128(i32::from(shift));
-        let pointer = destination.as_mut_ptr();
-        let mut x = 0;
-        while x + 16 <= width {
-            let (low, high) = unsafe { self.sixteen(x) };
-            let packed =
-                _mm256_packs_epi32(_mm256_sra_epi32(low, count), _mm256_sra_epi32(high, count));
-            unsafe { _mm256_storeu_si256(pointer.add(x).cast(), packed) };
-            x += 16;
-        }
-        if x + 8 <= width {
-            let (low, high) = unsafe { self.eight(x) };
-            let packed = _mm_packs_epi32(_mm_sra_epi32(low, count), _mm_sra_epi32(high, count));
-            unsafe { _mm_storeu_si128(pointer.add(x).cast(), packed) };
-            x += 8;
-        }
-        if x + 4 <= width {
-            let sum = _mm_sra_epi32(unsafe { self.four(x) }, count);
-            unsafe { _mm_storel_epi64(pointer.add(x).cast(), _mm_packs_epi32(sum, sum)) };
-            x += 4;
-        }
-        for (x, value) in destination.iter_mut().enumerate().take(width).skip(x) {
-            *value = (self.scalar(x) >> shift) as i16;
         }
     }
 }

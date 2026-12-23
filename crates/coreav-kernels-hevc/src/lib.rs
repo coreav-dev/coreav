@@ -43,6 +43,9 @@ extern crate std;
 mod simd;
 
 #[cfg(feature = "native-hevc")]
+#[doc(hidden)]
+pub use domain::samples_fit;
+#[cfg(feature = "native-hevc")]
 pub use domain::{
     BitDepth, Block, BlockMut, BlockSize, Component, Error, IntraMode, Rect, RectMut,
     chroma_qp_index,

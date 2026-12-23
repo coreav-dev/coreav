@@ -1010,17 +1010,21 @@ impl Walker<'_, '_, '_> {
         })
     }
 
-    pub(super) fn neighbour(&self, x: Option<usize>, y: Option<usize>) -> Result<Option<Cell>> {
+    pub(super) fn neighbour(&self, x: Option<usize>, y: Option<usize>) -> Result<Option<&Cell>> {
         let (Some(x), Some(y)) = (x, y) else {
             return Ok(None);
         };
         if x >= self.frame.info.width as usize || y >= self.frame.info.height as usize {
             return Ok(None);
         }
-        let cell = match self.frame.cells.get(self.cell_index(x, y)?) {
-            Some(cell) => *cell,
-            None if y >> self.input.sps.ctb_log2 > self.location.y as usize => return Ok(None),
-            None => return Err(Error::InvalidData("intra_cell_address")),
+        let ctb_log2 = self.input.sps.ctb_log2;
+        let row = y as u32 >> ctb_log2;
+        let Some(cell) = self.frame.cells.get(self.cell_index(x, y)?) else {
+            return if row > self.location.y {
+                Ok(None)
+            } else {
+                Err(Error::InvalidData("intra_cell_address"))
+            };
         };
         if cell.slice != self.slice
             || cell.mode.is_none() && cell.motion.is_none() && cell.reconstructed == 0
@@ -1028,13 +1032,10 @@ impl Walker<'_, '_, '_> {
             return Ok(None);
         }
         if self.input.pps.tile_columns > 1 || self.input.pps.tile_rows > 1 {
-            let ctb = [x, y].map(|position| position as u32 >> self.input.sps.ctb_log2);
-            let same_tile = ctb
-                .iter()
-                .zip(self.location.tile_origin)
-                .zip(self.location.tile_size)
-                .all(|((position, origin), size)| position.wrapping_sub(origin) < size);
-            if !same_tile {
+            let [left, top] = self.location.tile_origin;
+            let [columns, rows] = self.location.tile_size;
+            let column = x as u32 >> ctb_log2;
+            if column.wrapping_sub(left) >= columns || row.wrapping_sub(top) >= rows {
                 return Ok(None);
             }
         }
@@ -2483,7 +2484,7 @@ mod tests {
         }
         assert!(serial.complete());
         serial.finalize(0, usize::MAX)?;
-        let planes = sink.picture.planes.each_ref().map(|plane| plane.as_slice());
+        let planes = sink.picture.planes.each_ref().map(|plane| &**plane);
         use md5::{Digest, Md5};
         let hashes = planes.map(|plane| {
             let mut hash = Md5::new();
@@ -2787,10 +2788,7 @@ mod tests {
                     ..Default::default()
                 };
                 assert_eq!(
-                    producer.hash(
-                        hash,
-                        sink.picture.planes.each_ref().map(|plane| plane.as_slice())
-                    ),
+                    producer.hash(hash, sink.picture.planes.each_ref().map(|plane| &**plane)),
                     serial.hash(hash, 0, usize::MAX).map(|_| ())
                 );
                 let actual = sink.retain(producer.finish()?)?;
@@ -4488,6 +4486,71 @@ mod tests {
             rbsp.extend(body);
         }
         Ok((fixture, rbsp, lengths))
+    }
+
+    #[test]
+    fn wavefront_warm_workers_follow_scaling_list_changes_between_pictures() -> Result<()> {
+        use super::super::Cache;
+        let rbsp = [
+            0x80, 0x68, 0xca, 0x61, 0x68, 0xc0, 0x6b, 0x66, 0x33, 0x02, 0x87, 0x74, 0x45, 0x7d,
+            0x30, 0xb3, 0x3c, 0xd4, 0xcd, 0x83, 0x80,
+        ];
+        let lengths = [5, 5, 5];
+        let original = escaped(&rbsp);
+        let mut writer = params::tests::Writer::default();
+        for size in 0..4 {
+            for _ in (0..6).step_by(if size == 3 { 3 } else { 1 }) {
+                writer.flag(true);
+                if size > 1 {
+                    writer.se(120);
+                }
+                writer.se(if size > 1 { 0 } else { 120 });
+                for _ in 1..if size == 0 { 16 } else { 64 } {
+                    writer.se(0);
+                }
+            }
+        }
+        let steep = crate::scaling::ScalingLists::parse(&mut Bits::new(&writer.bytes()))?;
+        let normative = crate::scaling::ScalingLists::normative();
+        let mut cache = Cache::default();
+        let mut pictures = Vec::new();
+        for (index, lists) in [Some(normative), Some(steep), None, Some(normative)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut fixture = fixture(16, 64, 8, true, 1)?;
+            fixture.sps.min_cb_log2 = 3;
+            fixture.sps.pcm = None;
+            fixture.sps.scaling_lists = lists.map(|_| crate::scaling::ScalingLists::flat());
+            fixture.pps.scaling_lists = lists;
+            let mut input = fixture.input(segment(&rbsp, &original, &lengths));
+            input.index = index as u64;
+            let mut serial = Frame::new(&input, 0, usize::MAX)?;
+            serial.decode(input, &mut 10_000_000, 0, usize::MAX)?;
+            assert!(serial.complete());
+            assert_eq!(
+                serial.stats.scaling_list_blocks,
+                if lists.is_some() { 8 } else { 0 }
+            );
+            let mut frame = Frame::new(&input, 0, usize::MAX)?;
+            frame.decode_common(
+                input,
+                None,
+                &mut 10_000_000,
+                0,
+                usize::MAX,
+                4,
+                Some(&mut cache),
+            )?;
+            assert_eq!(frame.workers, 4);
+            assert_eq!(frame.planes, serial.planes);
+            assert_eq!(frame.stats, serial.stats);
+            pictures.push(serial.planes);
+        }
+        assert_eq!(cache.hits(), 3);
+        assert_ne!(pictures[0], pictures[1]);
+        assert_eq!(pictures[0], pictures[3]);
+        Ok(())
     }
 
     #[test]
