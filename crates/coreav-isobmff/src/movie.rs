@@ -412,7 +412,7 @@ impl Track {
     /// empty edit rounded to the nearest tick, half up, before they are
     /// added: the start `ffprobe` states and `ffmpeg` uses. Also for
     /// [`EditList::Unsupported`], whose leading empty edits still delay it.
-    pub fn rounded_presentation_offset(&self, movie_timescale: u32) -> Option<u64> {
+    pub fn rounded_presentation_offset(&self, movie_timescale: u32) -> Option<i128> {
         if movie_timescale == 0 {
             return None;
         }
@@ -420,12 +420,12 @@ impl Track {
         self.edits
             .iter()
             .take_while(|e| e.is_empty_edit())
-            .try_fold(0u64, |sum, e| {
+            .try_fold(0i128, |sum, e| {
                 let ticks = u128::from(e.segment_duration)
                     .checked_mul(u128::from(self.timescale))?
                     .checked_add(scale / 2)?
                     / scale;
-                sum.checked_add(u64::try_from(ticks).ok()?)
+                sum.checked_add(i128::try_from(ticks).ok()?)
             })
     }
 

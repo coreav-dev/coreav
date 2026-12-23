@@ -2681,9 +2681,7 @@ fn delay(movie: &Movie, k: &Kept<'_>, origin: Rational) -> Result<u64, Error> {
             .filter(|_| k.first_dts == 0)
             .map(i128::from)
     } else {
-        k.track
-            .rounded_presentation_offset(movie.timescale)
-            .map(i128::from)
+        k.track.rounded_presentation_offset(movie.timescale)
     };
     start
         .ok_or(unsupported(
@@ -2730,7 +2728,7 @@ fn rounds_delay(movie: &Movie, track: &Track) -> bool {
         .checked_mul(i128::from(track.timescale))
         .and_then(|num| Rational::new(num, start.den))
         .zip(track.rounded_presentation_offset(movie.timescale))
-        .and_then(|(first, own)| i128::from(own).checked_sub(first.round()))
+        .and_then(|(first, own)| own.checked_sub(first.round()))
         .and_then(|left| left.checked_mul(i128::from(movie.timescale)))
         .and_then(|left| left.checked_rem(i128::from(track.timescale)));
     left == Some(0) || lcm(movie.timescale, track.timescale).is_some()

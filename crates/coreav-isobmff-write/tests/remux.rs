@@ -1668,6 +1668,28 @@ fn video_origin_refuses_ineligible_sources_before_writing() {
 }
 
 #[test]
+fn an_origin_past_64_bits_of_ticks_is_subtracted() {
+    let mut late = aac(95, false);
+    late.timescale = u32::MAX;
+    // The media, less than a millisecond, in the movie's ticks.
+    late.edits = vec![(1, 0, 0x10000)];
+    let seconds = 4_294_967;
+    for _ in 0..1_100 {
+        late.edits.insert(0, (seconds * 1_000, -1, 0x10000));
+    }
+    let options = RemuxOptions {
+        origin: Some(coreav_isobmff::Rational::from_int(
+            i128::from(seconds) * 1_100,
+        )),
+        ..RemuxOptions::default()
+    };
+    let (_, output) = remux(&build(&file(vec![late])), &options).unwrap();
+    let source = SliceSource::new(&output);
+    let out = probe(source, &Limits::default(), &Allowlist::default()).unwrap();
+    assert_eq!(out.tracks[0].edits.len(), 1);
+}
+
+#[test]
 fn an_origin_shortens_the_delay_of_every_stream() {
     use coreav_isobmff::Rational;
     let mut edited = video(50, 25);
