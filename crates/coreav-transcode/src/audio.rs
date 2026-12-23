@@ -908,8 +908,9 @@ fn probe_encoder(
 /// How many packets [`starts_late`] reads.
 const START_PACKETS: usize = 64;
 
-/// Whether the media edits of the stream `index` of an MP4 source present its
-/// first packets, all after time 0, or, after one empty edit or none, only one media edit.
+/// Whether the stream `index` of an MP4 source has a single media edit after
+/// at most one empty edit, or presents some of its first packets, all of them
+/// after time 0.
 fn starts_late<S: Source>(source: &mut S, index: usize, limits: &coreav_audio::Limits) -> bool {
     use coreav_isobmff as mp4;
     let audio = mp4::Allowlist::new(&[
