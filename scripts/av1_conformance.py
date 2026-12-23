@@ -48,10 +48,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import oracle_pin  # noqa: E402
 from oracle_audio import INPUT_ARGS as AUDIO_DECODE_INPUT  # noqa: E402
 
-# The publisher offers the archive as open source and freely available
-# (https://aomedia.org/av1-video-decoder-verification-tool/). Neither the
-# archive, its manual nor the generator's repository holds a licence text, so
-# its streams are read here and never redistributed.
+# Downloaded in CI for testing; no streams are redistributed.
 SOURCE = {
     'url': 'https://aom-cwg-av1-argon-streams-public.s3.us-east-1.amazonaws.com/'
            'argon_coveragetool_av1_base_and_extended_profiles_v2.1.1.zip',
