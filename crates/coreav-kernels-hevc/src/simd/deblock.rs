@@ -220,7 +220,7 @@ unsafe fn luma<const VERTICAL: bool>(
     segments: &[EdgeSegment],
 ) -> Result<[u64; 3], Error> {
     let maximum = _mm256_set1_epi16(depth.max_sample() as i16);
-    let mut changed = [0; 3];
+    let changed = [0; 3];
     for (index, chunk) in segments.chunks(2).enumerate() {
         let Some(pair) = Pair::new(chunk) else {
             continue;
@@ -290,12 +290,6 @@ unsafe fn luma<const VERTICAL: bool>(
                         value,
                     );
                 }
-            }
-        }
-        let counts = differences([before[1], before[2], before[3]], after);
-        for (segment, count) in pair.segments.into_iter().zip(counts) {
-            if let Some(total) = changed.get_mut(usize::from(segment.strength.value())) {
-                *total += count;
             }
         }
     }
@@ -416,7 +410,7 @@ unsafe fn chroma<const VERTICAL: bool>(
 ) -> Result<u64, Error> {
     let zero = _mm256_setzero_si256();
     let maximum = _mm256_set1_epi16(depth.max_sample() as i16);
-    let mut changed = 0;
+    let changed = 0;
     for (index, chunk) in segments.chunks(2).enumerate() {
         let Some(pair) = Pair::new(chunk) else {
             continue;
@@ -482,8 +476,6 @@ unsafe fn chroma<const VERTICAL: bool>(
         } else {
             unsafe { store_sides(at.add(stride), at.add(2 * stride), pair.both, value) };
         }
-        let [first, second] = differences([center], [value]);
-        changed += first + second;
     }
     Ok(changed)
 }

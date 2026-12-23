@@ -212,7 +212,7 @@ unsafe fn band(
     let shift = _mm_cvtsi32_si128(i32::from(shift));
     let position = _mm256_set1_epi16(i16::from(position));
     let mut seen = _mm256_setzero_si256();
-    let mut changed = _mm256_setzero_si256();
+    let changed = _mm256_setzero_si256();
     for y in 0..block.size[1] {
         let mut x = 0;
         while x < block.size[0] {
@@ -229,7 +229,6 @@ unsafe fn band(
                 _mm256_max_epi16(_mm256_add_epi16(original, offset), _mm256_setzero_si256()),
                 maximum,
             );
-            changed = tally(changed, original, value, count);
             unsafe { store(output, count, value) };
             x += count;
         }
@@ -252,7 +251,7 @@ unsafe fn edge(
     let offsets = unsafe { table(entries) };
     let maximum = _mm256_set1_epi16(depth.max_sample() as i16);
     let mut seen = _mm256_setzero_si256();
-    let mut changed = _mm256_setzero_si256();
+    let changed = _mm256_setzero_si256();
     for y in 0..block.size[1] {
         let mut x = 0;
         while x < block.size[0] {
@@ -277,7 +276,6 @@ unsafe fn edge(
                 _mm256_max_epi16(_mm256_add_epi16(original, offset), _mm256_setzero_si256()),
                 maximum,
             );
-            changed = tally(changed, original, value, count);
             unsafe { store(block.output.add(at), count, value) };
             x += count;
         }

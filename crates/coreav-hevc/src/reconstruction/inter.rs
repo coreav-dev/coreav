@@ -1150,15 +1150,6 @@ pub(super) fn predict(
         let [a, b] = &frame.scratch.predictors;
         let a = kernels::Rect::new(a, width, width, height)?;
         let b = kernels::Rect::new(b, width, width, height)?;
-        if nondefault {
-            let output =
-                kernels::RectMut::new(&mut frame.scratch.inter_output, width, width, height)?;
-            match motion {
-                Motion::L0(_) => kernels::predict_uni(frame.depth, a, output)?,
-                Motion::L1(_) => kernels::predict_uni(frame.depth, b, output)?,
-                Motion::Bi(_) => kernels::predict_bi(frame.depth, a, b, output)?,
-            }
-        }
         let offset = block.y * plane_width + block.x;
         let offset = offset
             .checked_sub(walker.rows.offset(component, plane_width)?)
@@ -1197,23 +1188,6 @@ pub(super) fn predict(
         }
         if nondefault {
             weighted = true;
-            let mut changed = 0;
-            let rows = plane
-                .get(offset..)
-                .ok_or(Error::InvalidData("inter_destination"))?;
-            let expected = frame.scratch.inter_output.chunks_exact(width);
-            for (row, expected) in rows.chunks(plane_width).zip(expected).take(height) {
-                let differing = row
-                    .iter()
-                    .zip(expected)
-                    .map(|(actual, expected)| u32::from(actual != expected));
-                changed += u64::from(differing.sum::<u32>());
-            }
-            *frame
-                .inter_stats
-                .weighted_changed_samples
-                .get_mut(component)
-                .ok_or(Error::InvalidData("inter_component"))? += changed;
         }
     }
     let stats = &mut walker.frame.inter_stats;
