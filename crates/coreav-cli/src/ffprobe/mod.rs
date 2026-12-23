@@ -189,10 +189,12 @@ pub trait PacketSource {
 #[cfg(test)]
 mod frames_tests;
 
-/// Format timing values that may differ only at the output boundary.
+/// Format timing values as `ffprobe` prints them, where they may differ from
+/// the planning report's.
 #[derive(Clone, Debug)]
 pub struct FormatTiming {
-    start: Value,
+    /// The file's start time.
+    pub start: Value,
     duration: Value,
     bit_rate: Value,
 }

@@ -1062,7 +1062,9 @@ pub fn plan(
     let origin = if start == Rational::from_int(0) {
         None
     } else {
+        let origin = copy_origin(report);
         if start.num < 0
+            || origin.num < 0
             || container != Container::Isobmff
             || !pictures.is_empty()
             || !report.chapters.is_empty()
@@ -1078,7 +1080,7 @@ pub fn plan(
                 "normalizing this nonzero input origin while copying",
             ));
         }
-        Some(start)
+        Some(origin).filter(|origin| origin.num != 0)
     };
     Ok(Job::Remux {
         origin,
@@ -1423,12 +1425,37 @@ fn input_start(report: &Report) -> Rational {
         .unwrap_or(Rational::from_int(0))
 }
 
+/// The time `ffmpeg` subtracts from every stream of a copied file: the start
+/// time `ffprobe` prints, which a subtitle or data track less than a second
+/// ahead of the audio and video sets. 0 for a file whose audio and video
+/// start at 0.
+fn copy_origin(report: &Report) -> Rational {
+    let start = input_start(report);
+    if start.num == 0 {
+        return start;
+    }
+    report
+        .iso_format_output
+        .as_ref()
+        .and_then(|timing| whole_micros(&timing.start))
+        .and_then(|us| Rational::new(us, 1_000_000))
+        .unwrap_or(start)
+}
+
 /// A time of the format as `ffprobe` prints it, in whole microseconds.
 fn micros(report: &Report, key: &str) -> Option<i128> {
-    report.format.iter().find_map(|(name, value)| match value {
-        Value::Time(seconds) if *name == key => Some(i128::from((seconds * 1e6).round() as i64)),
+    report
+        .format
+        .iter()
+        .find(|(name, _)| *name == key)
+        .and_then(|(_, value)| whole_micros(value))
+}
+
+fn whole_micros(value: &Value) -> Option<i128> {
+    match value {
+        Value::Time(seconds) => Some(i128::from((seconds * 1e6).round() as i64)),
         _ => None,
-    })
+    }
 }
 
 /// Where the concat demuxer of `ffmpeg` places each listed file: the output
@@ -1825,7 +1852,7 @@ fn plan_inputs(command: &Command, reports: &[Report]) -> Result<Job, Refusal> {
                 "multiple inputs of other containers than MP4/MOV",
             ));
         }
-        if input_start(report).num < 0 {
+        if input_start(report).num < 0 || copy_origin(report).num < 0 {
             return Err(Refusal::not_native(
                 "multiple inputs whose presentation starts before time zero",
             ));
@@ -1833,13 +1860,16 @@ fn plan_inputs(command: &Command, reports: &[Report]) -> Result<Job, Refusal> {
         if !report.chapters.is_empty() {
             return Err(Refusal::not_native("chapters with several inputs"));
         }
-        if input_start(report).num > 0
-            && report.streams.iter().any(|s| tag(s, "timecode").is_some())
-        {
-            return Err(Refusal::not_native(
-                "a late input with a timecode among several inputs",
-            ));
-        }
+    }
+    if reports.iter().any(|report| input_start(report).num > 0)
+        && reports
+            .iter()
+            .flat_map(|report| &report.streams)
+            .any(|s| tag(s, "timecode").is_some())
+    {
+        return Err(Refusal::not_native(
+            "a timecode in several inputs of which one starts late",
+        ));
     }
     let mut streams = Vec::new();
     let mut ranges = Vec::new();
@@ -1907,7 +1937,7 @@ fn plan_inputs(command: &Command, reports: &[Report]) -> Result<Job, Refusal> {
             left_out_covers: left_out_covers(first, &first_streams),
             streams: first_streams,
             matroska: false,
-            origin: Some(input_start(first)).filter(|start| start.num != 0),
+            origin: Some(copy_origin(first)).filter(|start| start.num != 0),
         });
     }
     let compatibility = output
@@ -1922,7 +1952,7 @@ fn plan_inputs(command: &Command, reports: &[Report]) -> Result<Job, Refusal> {
         options: RemuxInputsOptions {
             interleave_packets: compatibility,
             rebuild_durations: compatibility,
-            origins: reports.iter().map(input_start).collect(),
+            origins: reports.iter().map(copy_origin).collect(),
         },
     })
 }
