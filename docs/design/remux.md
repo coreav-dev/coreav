@@ -70,6 +70,30 @@ identity through `streams`. Dropped-track and dropped-box diagnostics,
 movie metadata and `source_moov_first` describe input zero only. This keeps
 the existing single-input summary contract unchanged.
 
+### Timecode tracks
+
+`RemuxOptions::timecodes` and `RemuxInputsOptions::timecodes` add one QuickTime timecode track (`tmcd`) after the copied streams for each video they name. The default is none, so native `coreav remux` still drops the source's track and reports it. `coreav ffmpeg -c copy` names every copied video that `coreav ffprobe` gives a `timecode` tag. A video without one takes the timecode in the first input's format, which is there when a file has a timecode track no video refers to, the first of them.
+
+As FFmpeg does, the writer makes a new track from the timecode's text and the video's average frame rate instead of copying the source's bytes:
+
+- The sample entry counts the rate rounded to a whole number of frames per second, in the video's timescale, doubled until it is at least 10,000. The drop-frame flag is set for `HH:MM:SS;FF`.
+- The one sample is the number of the first frame, big-endian. Drop-frame counting leaves out two numbers per 30 frames in every minute but each tenth. The sample is stored before all others and lasts as long as the video.
+- The video's `tref` box names the track. The track is not enabled by default, starts at 0 wherever the source's track starts, and has a null media header (`nmhd`).
+
+A text that is not a timecode, a rate that rounds to 0 or above 255 frames per second, and drop-frame counting at a rate that does not round to a multiple of 30 give no track, and the copy has no timecode. FFmpeg fails such a copy above 255 frames per second.
+
+The timecode tracks count toward the writer's limits like any other track. When they do not fit beside the copied streams, or their durations do not fit their fields, all of them are left out and the copy has no timecode. For example, 512 copied videos with a timecode reach the default limit of 1,024 tracks, and 513 are copied without one. FFmpeg writes them all. The one sample lasts at most 2^32 - 1 ticks, 13 hours at 90,000 per second. FFmpeg fails a copy with a timecode past half of that.
+
+The differences from FFmpeg:
+
+- A video with its own timecode keeps it. FFmpeg replaces it with a timecode in the first input's format.
+- A negative timecode is left out. FFmpeg writes it without its sign.
+- The track's edit ends with the video's media. FFmpeg's ends later when the video's frames are reordered: after 1.04 s for one second at 25 frames per second.
+- Text in the file's own metadata that is not exactly a timecode, such as `01:00:00.00`, a minute 60 or trailing characters, gives no track. FFmpeg reads a timecode from it.
+- `coreav ffprobe` does not read the timecode of a fragmented file, so its copy has none.
+
+The registered packet-copy oracle counts the track as a stream too many and stays as it is. Current writer CI requires the track to equal the pinned FFmpeg's and judges the rest of the copy as before (`tools/compat-corpus/timecode_copy_ci.py`).
+
 ## The shared writer (`mux`)
 
 `Muxer` writes an MP4 file whose samples are copied from elsewhere, in two

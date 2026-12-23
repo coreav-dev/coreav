@@ -110,7 +110,7 @@ pub(super) struct SampleRows<'a> {
     pub(super) above_y: usize,
 }
 
-impl SampleRows<'_> {
+impl<'a> SampleRows<'a> {
     pub(super) fn cell_index(self, frame: &Frame, x: usize, y: usize) -> Result<usize> {
         self.cell_at(frame.info, x, y)
     }
@@ -155,30 +155,30 @@ impl SampleRows<'_> {
             .ok_or(Error::Limit("row_address"))
     }
 
-    pub(super) fn sample(
+    /// Returns the samples of row `y` from column `x` on, and those of the rows below it in
+    /// the same storage.
+    pub(super) fn samples(
         self,
-        planes: &[Vec<u16>; 3],
+        planes: &'a [Vec<u16>; 3],
         component: usize,
         width: usize,
         x: usize,
         y: usize,
-    ) -> Result<u16> {
+    ) -> Result<&'a [u16]> {
         let offset = self.offset(component, width)?;
         let scale = if component == 0 { 1 } else { 2 };
         if let Some(above) = self.above {
             if y.checked_add(1) == Some(self.above_y / scale) {
                 return above
                     .get(component)
-                    .and_then(|plane| plane.get(x))
-                    .copied()
+                    .and_then(|plane| plane.get(x..))
                     .ok_or(Error::InvalidData("row_intra_border"));
             }
         }
         y.checked_mul(width)
             .and_then(|n| n.checked_add(x))
             .and_then(|n| n.checked_sub(offset))
-            .and_then(|n| planes.get(component).and_then(|plane| plane.get(n)))
-            .copied()
+            .and_then(|n| planes.get(component).and_then(|plane| plane.get(n..)))
             .ok_or(Error::InvalidData("intra_reference_sample"))
     }
 }

@@ -47,7 +47,7 @@ use coreav_isobmff::{FileSource, Limits, Rational};
 use coreav_isobmff_write::{
     AudioChoice, AudioClipOptions, ClipOptions, HeaderMetadata, InputStream, JoinAudio,
     JoinOptions, MatroskaRemuxOptions, OnUnsupported, Placement, RemuxInputsOptions, RemuxOptions,
-    SplitAt, SplitOptions, TrackChoice, VideoChoice,
+    SplitAt, SplitOptions, StreamTimecode, Timecode, TrackChoice, VideoChoice,
 };
 use std::path::{Path, PathBuf};
 
@@ -160,6 +160,8 @@ pub enum Job {
         /// The cover pictures that are not selected, as
         /// `RemuxOptions::left_out_covers` names them.
         left_out_covers: Vec<u64>,
+        /// The timecode tracks to write, from an MP4 or MOV input.
+        timecodes: Vec<StreamTimecode>,
         /// The input is Matroska or WebM.
         matroska: bool,
     },
@@ -1076,8 +1078,6 @@ pub fn plan(
             || container != Container::Isobmff
             || !pictures.is_empty()
             || !report.chapters.is_empty()
-            || report.streams.iter().any(|s| tag(s, "timecode").is_some())
-                && of(StreamKind::Video).next().is_some()
             || tracks.iter().any(|index| {
                 report
                     .streams
@@ -1091,9 +1091,19 @@ pub fn plan(
         }
         Some(origin).filter(|origin| origin.num != 0)
     };
+    let timecodes = if container == Container::Isobmff {
+        let mapped = tracks.iter().map(|stream| InputStream {
+            input: 0,
+            stream: *stream,
+        });
+        timecodes(std::slice::from_ref(report), mapped)
+    } else {
+        Vec::new()
+    };
     Ok(Job::Remux {
         origin,
         left_out_covers: left_out_covers(report, &selected),
+        timecodes,
         streams: tracks,
         matroska: container == Container::Matroska,
     })
@@ -1107,6 +1117,41 @@ fn left_out_covers(report: &Report, selected: &[usize]) -> Vec<u64> {
         .iter()
         .filter(|(i, _)| !selected.contains(i))
         .map(|(_, at)| *at)
+        .collect()
+}
+
+/// The timecode tracks of an MP4 copy of `streams`, in the output's order: one
+/// for every video with a `timecode` tag, or with none beside one of the first
+/// input's format, which `ffprobe` prints there when no stream refers to its
+/// track.
+fn timecodes(
+    reports: &[Report],
+    streams: impl Iterator<Item = InputStream>,
+) -> Vec<StreamTimecode> {
+    let common = reports.first().and_then(|first| {
+        let mut tags = first.format_tags.iter();
+        tags.find(|(key, _)| key == "timecode")
+            .map(|(_, text)| text.as_str())
+    });
+    streams
+        .enumerate()
+        .filter_map(|(position, mapped)| {
+            let report = reports.get(mapped.input)?;
+            let video = report
+                .streams
+                .get(mapped.stream)
+                .filter(|s| s.kind == StreamKind::Video)?;
+            let text = tag(video, "timecode").or(common)?;
+            let rate = video.entries.iter().find_map(|(key, value)| match value {
+                Value::Str(rate) if *key == "avg_frame_rate" => rate.split_once('/'),
+                _ => None,
+            })?;
+            let rate = Rational::new(rate.0.parse().ok()?, rate.1.parse().ok()?)?;
+            Some(StreamTimecode {
+                stream: position,
+                timecode: Timecode::parse(text, rate)?,
+            })
+        })
         .collect()
 }
 
@@ -1968,21 +2013,6 @@ fn plan_inputs(command: &Command, reports: &[Report]) -> Result<Job, Refusal> {
         }
         mapped.push(InputStream { input, stream });
     }
-    // `ffmpeg` writes a timecode only beside a video.
-    if output
-        .iter()
-        .any(|(_, stream)| stream.kind == StreamKind::Video)
-        && streams.iter().any(|s| tag(s, "timecode").is_some())
-        && mapped.iter().any(|stream| {
-            reports
-                .get(stream.input)
-                .is_some_and(|report| input_start(report).num > 0)
-        })
-    {
-        return Err(Refusal::not_native(
-            "a timecode in several inputs of which one starts late",
-        ));
-    }
     let first_streams: Vec<usize> = mapped
         .iter()
         .filter(|s| s.input == 0)
@@ -1991,6 +2021,7 @@ fn plan_inputs(command: &Command, reports: &[Report]) -> Result<Job, Refusal> {
     if mapped.iter().all(|stream| stream.input == 0) {
         return Ok(Job::Remux {
             left_out_covers: left_out_covers(first, &first_streams),
+            timecodes: timecodes(reports, mapped.into_iter()),
             streams: first_streams,
             matroska: false,
             origin: Some(copy_origin(first)).filter(|start| start.num != 0),
@@ -2002,6 +2033,7 @@ fn plan_inputs(command: &Command, reports: &[Report]) -> Result<Job, Refusal> {
         && mapped
             .first()
             .is_some_and(|first| mapped.iter().any(|stream| stream.input != first.input));
+    let timecodes = timecodes(reports, mapped.iter().copied());
     Ok(Job::RemuxInputs {
         streams: mapped,
         left_out_covers: left_out_covers(first, &first_streams),
@@ -2009,6 +2041,7 @@ fn plan_inputs(command: &Command, reports: &[Report]) -> Result<Job, Refusal> {
             interleave_packets: compatibility,
             rebuild_durations: compatibility,
             origins: reports.iter().map(copy_origin).collect(),
+            timecodes,
         },
     })
 }
@@ -2182,6 +2215,7 @@ fn write(command: &Command, job: &Job) -> Result<serde_json::Value, Stop> {
         Job::Remux {
             streams,
             left_out_covers,
+            timecodes,
             matroska: false,
             origin,
         } => {
@@ -2192,6 +2226,7 @@ fn write(command: &Command, job: &Job) -> Result<serde_json::Value, Stop> {
                 streams: Some(streams.clone()),
                 on_unsupported: OnUnsupported::Fail,
                 left_out_covers: left_out_covers.clone(),
+                timecodes: timecodes.clone(),
                 ..RemuxOptions::default()
             };
             crate::remux::run(input, &options, &allowlist, out)
@@ -2499,11 +2534,12 @@ mod tests {
             stream
                 .tags
                 .push(("timecode".to_owned(), "01:00:00:00".to_owned()));
+            let rate = Value::Str("25/1".to_owned());
+            stream.entries.push(("avg_frame_rate", rate));
         });
-        assert!(matches!(
-            plan(&command, &report, None),
-            Err(Refusal::NotNative(_))
-        ));
+        assert!(matches!(plan(&command, &report, None),
+            Ok(Job::Remux { origin: Some(value), timecodes, .. })
+                if value == origin && timecodes.len() == 1));
         report
             .streams
             .iter_mut()

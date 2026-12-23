@@ -1078,8 +1078,27 @@ mod tests {
         }
     }
 
+    #[cfg(all(not(feature = "scalar"), target_arch = "x86_64", target_os = "linux"))]
+    use crate::simd::fence::Fence;
+
+    #[cfg(not(all(not(feature = "scalar"), target_arch = "x86_64", target_os = "linux")))]
+    struct Fence(std::vec::Vec<u16>);
+
+    #[cfg(not(all(not(feature = "scalar"), target_arch = "x86_64", target_os = "linux")))]
+    impl Fence {
+        fn new() -> Self {
+            Self(std::vec::Vec::new())
+        }
+
+        fn hold(&mut self, values: &[u16], _: bool) -> &mut [u16] {
+            self.0 = values.to_vec();
+            &mut self.0
+        }
+    }
+
     #[test]
     fn segment_runs_match_scalar_with_exact_extents() -> Result<(), Error> {
+        let mut fence = Fence::new();
         let mut random = Random(0x9e37_79b9_7f4a_7c15);
         let mut totals = [0; 4];
         let mut refused = 0;
@@ -1114,11 +1133,15 @@ mod tests {
                 let place = random.below(length);
                 input[place] = [depth.max_sample() + 1, 0x8000, u16::MAX][random.below(3)];
             }
-            let (mut vector, mut scalar) = (input.clone(), input.clone());
+            let mut scalar = input.clone();
             if luma {
                 let expected = deblock_luma_run_scalar(depth, &mut scalar, stride, axis, &segments);
-                let actual = deblock_luma_run(depth, &mut vector, stride, axis, &segments);
-                assert_eq!(actual, expected, "case {case}");
+                for against_start in [false, true] {
+                    let vector = fence.hold(&input, against_start);
+                    let actual = deblock_luma_run(depth, vector, stride, axis, &segments);
+                    assert_eq!(actual, expected, "case {case}");
+                    assert!(expected.is_err() || *vector == scalar[..], "case {case}");
+                }
                 if let Ok(changed) = expected {
                     for (total, changed) in totals.iter_mut().zip(changed) {
                         *total += changed;
@@ -1127,21 +1150,18 @@ mod tests {
                     assert_eq!(changed.iter().sum::<u64>(), differing as u64);
                 }
                 refused += usize::from(expected.is_err());
-                if expected.is_err() {
-                    continue;
-                }
             } else {
                 let expected =
                     deblock_chroma_run_scalar(depth, &mut scalar, stride, axis, &segments);
-                let actual = deblock_chroma_run(depth, &mut vector, stride, axis, &segments);
-                assert_eq!(actual, expected, "case {case}");
-                refused += usize::from(expected.is_err());
-                match expected {
-                    Ok(changed) => totals[3] += changed,
-                    Err(_) => continue,
+                for against_start in [false, true] {
+                    let vector = fence.hold(&input, against_start);
+                    let actual = deblock_chroma_run(depth, vector, stride, axis, &segments);
+                    assert_eq!(actual, expected, "case {case}");
+                    assert!(expected.is_err() || *vector == scalar[..], "case {case}");
                 }
+                refused += usize::from(expected.is_err());
+                totals[3] += expected.unwrap_or(0);
             }
-            assert_eq!(vector, scalar, "case {case}");
         }
         assert_eq!(totals[0], 0);
         assert!(totals[1..].iter().all(|&total| total > 1000), "{totals:?}");
@@ -1195,6 +1215,7 @@ mod tests {
 
     #[test]
     fn sao_blocks_match_literal_samples_with_exact_extents() -> Result<(), Error> {
+        let mut fences = [Fence::new(), Fence::new()];
         let mut random = Random(0xd1b5_4a32_d192_ed03);
         let mut changes = [0; 2];
         for case in 0..3000 {
@@ -1236,6 +1257,16 @@ mod tests {
             ];
             assert_eq!(actual, expected, "case {case}");
             assert_eq!(changed, counts, "case {case}");
+            for against_start in [false, true] {
+                let [first, second] = &mut fences;
+                let held = first.hold(&source, against_start);
+                let target = second.hold(&output, against_start);
+                let changed = edge.apply_rows(held, start, neighbour, target, stride, size)?;
+                assert_eq!((&*target, changed), (&expected[0][..], counts[0]));
+                let target = second.hold(&output, against_start);
+                let changed = band.apply_rows(target, stride, size)?;
+                assert_eq!((&*target, changed), (&expected[1][..], counts[1]));
+            }
             let mut scalar = [output.clone(), output.clone()];
             assert_eq!(
                 edge.apply_rows_scalar(&source, start, neighbour, &mut scalar[0], stride, size)?,

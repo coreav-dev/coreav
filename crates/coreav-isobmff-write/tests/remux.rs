@@ -18,7 +18,8 @@ use coreav_isobmff::{
 };
 use coreav_isobmff_write::{
     BoxDropReason, Cleared, ClearedField, ExtractError, Keep, Metadata, MetadataKind,
-    OnUnsupported, RemuxOptions, RemuxSummary, TrackDropReason, remux_mp4, sanitize_mp4,
+    OnUnsupported, RemuxOptions, RemuxSummary, StreamTimecode, Timecode, TrackDropReason,
+    remux_mp4, sanitize_mp4,
 };
 use std::io::{self, Write};
 use std::path::Path;
@@ -1508,6 +1509,54 @@ fn edit_lists_are_copied_as_stored() {
     .unwrap();
     assert_eq!(out.tracks[0].edit_list, EditList::Unsupported);
     assert_eq!(out.tracks[1].edit_list, EditList::None);
+}
+
+#[test]
+fn timecodes_that_do_not_fit_are_left_out() {
+    let mut short = video(3, 1);
+    short.edits.clear();
+    let source = build(&file(vec![short.clone()]));
+    let rate = coreav_isobmff::Rational::from_int(25);
+    let copy = |source: &[u8], streams: usize, max_tracks: u32, timecodes: bool| {
+        let timecode = Timecode::parse("10:00:00:12", rate).unwrap();
+        let options = RemuxOptions {
+            streams: Some(vec![0; streams]),
+            timecodes: (0..if timecodes { streams } else { 0 })
+                .map(|stream| StreamTimecode { stream, timecode })
+                .collect(),
+            rebuild_durations: true,
+            ..RemuxOptions::default()
+        };
+        let limits = Limits {
+            max_tracks,
+            ..Limits::default()
+        };
+        let mut output = Vec::new();
+        let sources = SliceSource::new(source);
+        remux_mp4(
+            sources,
+            &limits,
+            &Allowlist::default(),
+            &options,
+            &mut output,
+        )
+        .unwrap();
+        output
+    };
+    let tracks = |output: &[u8]| output.windows(4).filter(|word| word == b"trak").count();
+    assert_eq!(tracks(&copy(&source, 2, 4, true)), 4);
+    assert!(copy(&source, 2, 3, true) == copy(&source, 2, 3, false));
+    assert!(copy(&source, 3, 3, true) == copy(&source, 3, 3, false));
+
+    // In the timecode's clock, twice as fine, one sample cannot last as long
+    // as this video.
+    let mut long = short;
+    long.timescale = 5_000;
+    for sample in &mut long.samples {
+        sample.duration = 1 << 30;
+    }
+    let source = build(&file(vec![long]));
+    assert!(copy(&source, 1, 4, true) == copy(&source, 1, 4, false));
 }
 
 #[test]
