@@ -132,3 +132,23 @@ fn blocks_outside_the_planes_are_refused() {
         None
     );
 }
+
+#[test]
+fn stripes_whose_rows_are_outside_the_planes_are_refused() {
+    let plane = vec![0u8; 32 * 32];
+    for (stripe, done) in [
+        ((-8, 55), true),
+        ((33, 55), true),
+        ((34, 55), false),
+        ((-64, -2), true),
+        ((-64, -3), false),
+    ] {
+        let src = source(&plane, &plane, stripe);
+        assert_eq!(wiener(&src, [[0; 3]; 2]).is_some(), done, "{stripe:?}");
+        assert_eq!(
+            sgr(&src, [2, 12, 1, 4], [0, 0]).is_some(),
+            done,
+            "{stripe:?}"
+        );
+    }
+}
