@@ -148,34 +148,7 @@ impl Tile {
         Ok(levels)
     }
     fn error(&self, source: &Self, x: usize, y: usize, n: usize) -> Result<u64> {
-        match n {
-            4 => self.squared::<4>(source, x, y),
-            8 => self.squared::<8>(source, x, y),
-            16 => self.squared::<16>(source, x, y),
-            _ => Err(Error::Internal),
-        }
-    }
-    fn squared<const N: usize>(&self, source: &Self, x: usize, y: usize) -> Result<u64> {
-        let start = Self::at(x, y);
-        let block = start..start + (N - 1) * STRIDE + N;
-        let source = source.0.get(block.clone()).ok_or(Error::Internal)?;
-        let samples = self.0.get(block).ok_or(Error::Internal)?;
-        let mut sum = 0u32;
-        for j in 0..N {
-            let a = source
-                .get(j * STRIDE..)
-                .and_then(<[u8]>::first_chunk::<N>)
-                .ok_or(Error::Internal)?;
-            let b = samples
-                .get(j * STRIDE..)
-                .and_then(<[u8]>::first_chunk::<N>)
-                .ok_or(Error::Internal)?;
-            for (&a, &b) in a.iter().zip(b) {
-                let d = u32::from(a.abs_diff(b));
-                sum += d * d;
-            }
-        }
-        Ok(u64::from(sum))
+        crate::kernels::ssd(&source.0, &self.0, Self::at(x, y), STRIDE, n)
     }
 
     fn satd(&self, source: &Self, x: usize, y: usize, n: usize) -> Result<u64> {
