@@ -49,12 +49,14 @@ pub use domain::{
 };
 #[cfg(feature = "native-hevc")]
 pub use filter::{
-    BoundaryStrength, SaoBand, SaoClass, SaoEdge, deblock_chroma, deblock_luma,
-    deblock_luma_with_strength, sao_sample,
+    BoundaryStrength, EdgeAxis, EdgeSegment, SaoBand, SaoClass, SaoEdge, deblock_chroma,
+    deblock_chroma_run, deblock_luma, deblock_luma_run, deblock_luma_with_strength, sao_sample,
 };
 #[cfg(all(feature = "native-hevc", feature = "test-support"))]
 #[doc(hidden)]
-pub use filter::{deblock_chroma_scalar, deblock_luma_scalar};
+pub use filter::{
+    deblock_chroma_run_scalar, deblock_chroma_scalar, deblock_luma_run_scalar, deblock_luma_scalar,
+};
 #[cfg(feature = "native-hevc")]
 #[doc(hidden)]
 pub use inter::InterSupport;
