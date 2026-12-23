@@ -74,19 +74,22 @@ def fetch(args):
 
 def default_video_codec(path, args):
     """The codec of the video stream FFmpeg and CoreAV decode by default
-    (scripts/thumbnail_oracle.py, `default_video`), or None when the probe
-    does not name one."""
+    (scripts/thumbnail_oracle.py, `default_video`) and None, or None and
+    why the probe does not name one."""
     stream = thumbnail_oracle.default_video(path, args.ffmpeg, args.ffprobe)
     if stream is None:
-        return None
+        return None, 'no default video stream'
     try:
         r = subprocess.run([args.ffprobe, '-v', 'error', '-select_streams', str(stream), '-show_entries',
                             'stream=codec_name', '-of', 'csv=p=0', str(path)], capture_output=True,
                            text=True, timeout=120, check=False, env=thumbnail_oracle.ENV)
     except subprocess.TimeoutExpired:
-        return None
+        return None, 'timeout'
     codec = r.stdout.strip()
-    return codec if r.returncode == 0 and re.fullmatch(r'[a-z0-9_]+', codec) else None
+    if r.returncode == 0 and re.fullmatch(r'[a-z0-9_]+', codec):
+        return codec, None
+    error = (r.stderr.strip().splitlines() or [''])[-1].replace(str(path), 'FILE')
+    return None, f'exit {r.returncode}, output {codec[:60]!r}, {error[:160]!r}'
 
 
 def frames(path, args):
@@ -95,9 +98,9 @@ def frames(path, args):
     `other_codec` and counts in neither denominator; one the probe names no
     codec for is `probe_failed` and disagrees."""
     ext = path.suffix.lstrip('.').lower()
-    codec = default_video_codec(path, args)
+    codec, failure = default_video_codec(path, args)
     if codec is None:
-        return {'status': 'probe_failed', 'compared': 0, 'equal': 0}
+        return {'status': 'probe_failed', 'compared': 0, 'equal': 0, 'probe': failure}
     if codec != 'av1':
         return {'status': 'other_codec', 'compared': 0, 'equal': 0, 'codec': codec}
     try:
@@ -168,7 +171,7 @@ def summarize(args):
     for r in records:
         if r['status'] not in ('agree', 'other_codec'):
             print(f"{r['sha256'][:12]}: {r['status']}, {r['equal']} of {r['compared']} frames equal"
-                  + (f": {r['error']}" if r.get('error') else ''))
+                  + ''.join(f": {r[k]}" for k in ('error', 'probe') if r.get(k)))
     print(f"{sum(r['status'] == 'other_codec' for r in records)} files whose default video stream is not AV1")
     if not total['streams'] or total['streams_agreeing'] != total['streams'] or total['frames_agreeing'] != total['frames']:
         return 1
