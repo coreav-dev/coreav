@@ -92,8 +92,37 @@ impl Tile {
         }
         Ok(())
     }
+    fn block4(&self, x: usize, y: usize) -> Result<[u8; 16]> {
+        let mut block = [0; 16];
+        for (j, row) in block.chunks_exact_mut(4).enumerate() {
+            let at = Self::at(x, y + j);
+            row.copy_from_slice(self.0.get(at..at + 4).ok_or(Error::Internal)?);
+        }
+        Ok(block)
+    }
     fn forward(&self, source: &Self, x: usize, y: usize) -> Result<t::Forward> {
         t::forward(&source.0, &self.0, Self::at(x, y), STRIDE)
+    }
+    /// The transforms of the 16 luma blocks, by `y / 4 * 4 + x / 4`.
+    fn forward_luma(&self, source: &Self) -> Result<[t::Forward; 16]> {
+        t::forward_blocks::<16, 16>(&source.0, &self.0, ORIGIN, STRIDE)
+    }
+    /// The transforms of the four chroma blocks, by `y / 4 * 2 + x / 4`.
+    fn forward_chroma(&self, source: &Self) -> Result<[t::Forward; 4]> {
+        t::forward_blocks::<8, 4>(&source.0, &self.0, ORIGIN, STRIDE)
+    }
+    /// Codes every luma block of an inter prediction as [`Tile::code`] does,
+    /// by block index `k`.
+    fn code_luma(&mut self, source: &Self, quant: &t::Quant) -> Result<[[i32; 16]; 16]> {
+        let blocks = self.forward_luma(source)?;
+        let mut out = [[0; 16]; 16];
+        for (k, levels) in out.iter_mut().enumerate() {
+            let (x, y) = xy(k);
+            let block = blocks.get(y / 4 * 4 + x / 4).ok_or(Error::Internal)?;
+            *levels = quant.levels(block, false);
+            self.reconstruct(x, y, levels, quant, None)?;
+        }
+        Ok(out)
     }
     fn reconstruct(
         &mut self,
@@ -127,34 +156,7 @@ impl Tile {
         Ok(levels)
     }
     fn error(&self, source: &Self, x: usize, y: usize, n: usize) -> Result<u64> {
-        match n {
-            4 => self.squared::<4>(source, x, y),
-            8 => self.squared::<8>(source, x, y),
-            16 => self.squared::<16>(source, x, y),
-            _ => Err(Error::Internal),
-        }
-    }
-    fn squared<const N: usize>(&self, source: &Self, x: usize, y: usize) -> Result<u64> {
-        let start = Self::at(x, y);
-        let block = start..start + (N - 1) * STRIDE + N;
-        let source = source.0.get(block.clone()).ok_or(Error::Internal)?;
-        let samples = self.0.get(block).ok_or(Error::Internal)?;
-        let mut sum = 0u32;
-        for j in 0..N {
-            let a = source
-                .get(j * STRIDE..)
-                .and_then(<[u8]>::first_chunk::<N>)
-                .ok_or(Error::Internal)?;
-            let b = samples
-                .get(j * STRIDE..)
-                .and_then(<[u8]>::first_chunk::<N>)
-                .ok_or(Error::Internal)?;
-            for (&a, &b) in a.iter().zip(b) {
-                let d = u32::from(a.abs_diff(b));
-                sum += d * d;
-            }
-        }
-        Ok(u64::from(sum))
+        crate::kernels::ssd(&source.0, &self.0, Self::at(x, y), STRIDE, n)
     }
 
     fn satd(&self, source: &Self, x: usize, y: usize, n: usize) -> Result<u64> {
@@ -884,11 +886,13 @@ impl Luma {
         self.tile.prediction(0, 0, 16, a, mode)?;
         let quant = t::Quant::intra(qp)?;
         let mut sums = [0; 16];
+        let blocks = self.tile.forward_luma(source)?;
         for (k, levels) in self.levels.iter_mut().enumerate() {
             let (x, y) = xy(k);
-            let coefficients = self.tile.forward(source, x, y)?;
-            *sums.get_mut(y / 4 * 4 + x / 4).ok_or(Error::Internal)? = coefficients.dc();
-            *levels = quant.levels(&coefficients, true);
+            let p = y / 4 * 4 + x / 4;
+            let coefficients = blocks.get(p).ok_or(Error::Internal)?;
+            *sums.get_mut(p).ok_or(Error::Internal)? = coefficients.dc();
+            *levels = quant.levels(coefficients, true);
         }
         let (levels, dc) = t::luma_dc(sums, qp)?;
         self.dc = levels;
@@ -931,15 +935,16 @@ impl Luma {
             let predicted = predicted_mode(&self.modes, top, left, p);
             let mut ranked = [UNRANKED; 9];
             let samples = self.tile.neighbours4(x, y, a)?;
+            let original = source.block4(x, y)?;
             for (slot, mode) in ranked.iter_mut().zip(0..9) {
                 if !legal(mode, 4, a) {
                     continue;
                 }
-                self.tile.put4(x, y, &samples.predict(mode))?;
                 let mut rate = contexts.estimate();
                 rate.intra4_mode(mode, predicted);
                 *slot = (
-                    self.tile.satd(source, x, y, 4)? + satd_rate(1 << (qp / 6), rate.rate),
+                    crate::kernels::satd4(&original, &samples.predict(mode))?
+                        + satd_rate(1 << (qp / 6), rate.rate),
                     mode,
                 );
             }
@@ -1002,11 +1007,7 @@ impl Luma {
                     };
                     let score =
                         u64::from(cabac::BIT) * self.tile.error(source, x, y, 4)? + lambda * rate;
-                    let mut block = [0; 16];
-                    for (j, row) in block.chunks_exact_mut(4).enumerate() {
-                        let at = Tile::at(x, y + j);
-                        row.copy_from_slice(self.tile.0.get(at..at + 4).ok_or(Error::Internal)?);
-                    }
+                    let block = self.tile.block4(x, y)?;
                     Ok::<_, Error>(((score, rate, mode), block, levels, count))
                 })();
                 match result {
@@ -1081,10 +1082,10 @@ impl Chroma {
             .zip(&mut sums)
             .zip(&mut self.levels)
         {
-            for (k, (sum, levels)) in sums.iter_mut().zip(levels).enumerate() {
-                let coefficients = tile.forward(original, k % 2 * 4, k / 2 * 4)?;
+            let blocks = tile.forward_chroma(original)?;
+            for ((sum, levels), coefficients) in sums.iter_mut().zip(levels).zip(&blocks) {
                 *sum = coefficients.dc();
-                *levels = quant.levels(&coefficients, true);
+                *levels = quant.levels(coefficients, true);
             }
         }
         self.finish(&sums, qp, quant)

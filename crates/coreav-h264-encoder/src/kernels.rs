@@ -151,13 +151,15 @@ pub(crate) fn arithmetic() -> Option<crate::simd::Avx2> {
     *SIMD.get_or_init(crate::simd::Avx2::detect)
 }
 
-pub(crate) fn satd(
-    source: &[u8],
-    predicted: &[u8],
+/// The `width` by `width` areas at `at` of both planes, for widths 4, 8
+/// and 16 and a stride of at least the width.
+fn square<'a>(
+    source: &'a [u8],
+    predicted: &'a [u8],
     at: usize,
     stride: usize,
     width: usize,
-) -> Result<u64> {
+) -> Result<(&'a [u8], &'a [u8])> {
     if !matches!(width, 4 | 8 | 16) || stride < width {
         return Err(Error::Internal);
     }
@@ -165,14 +167,69 @@ pub(crate) fn satd(
         .checked_mul(stride)
         .and_then(|n| n.checked_add(width))
         .ok_or(Error::Internal)?;
-    let source = source
-        .get(at..)
-        .and_then(|s| s.get(..extent))
-        .ok_or(Error::Internal)?;
-    let predicted = predicted
-        .get(at..)
-        .and_then(|s| s.get(..extent))
-        .ok_or(Error::Internal)?;
+    let area = |plane: &'a [u8]| {
+        plane
+            .get(at..)
+            .and_then(|s| s.get(..extent))
+            .ok_or(Error::Internal)
+    };
+    Ok((area(source)?, area(predicted)?))
+}
+
+/// The sum of squared differences of a `width` by `width` area.
+pub(crate) fn ssd(
+    source: &[u8],
+    predicted: &[u8],
+    at: usize,
+    stride: usize,
+    width: usize,
+) -> Result<u64> {
+    let (source, predicted) = square(source, predicted, at, stride, width)?;
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if let Some(simd) = arithmetic() {
+        return simd
+            .ssd(source, predicted, stride, width)
+            .ok_or(Error::Internal);
+    }
+    ssd_scalar(source, predicted, stride, width)
+}
+
+pub(crate) fn ssd_scalar(
+    source: &[u8],
+    predicted: &[u8],
+    stride: usize,
+    width: usize,
+) -> Result<u64> {
+    let mut sum = 0u64;
+    for y in 0..width {
+        let start = y * stride;
+        let a = source.get(start..start + width).ok_or(Error::Internal)?;
+        let b = predicted.get(start..start + width).ok_or(Error::Internal)?;
+        for (&a, &b) in a.iter().zip(b) {
+            let d = u64::from(a.abs_diff(b));
+            sum += d * d;
+        }
+    }
+    Ok(sum)
+}
+
+/// The SATD of one 4x4 block of raster samples.
+pub(crate) fn satd4(source: &[u8; 16], predicted: &[u8; 16]) -> Result<u64> {
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if let Some(simd) = arithmetic() {
+        return Ok(simd.satd4(source, predicted));
+    }
+    crate::transform::satd(source, predicted, 0, 4)
+}
+
+pub(crate) fn satd(
+    source: &[u8],
+    predicted: &[u8],
+    at: usize,
+    stride: usize,
+    width: usize,
+) -> Result<u64> {
+    let (source, predicted) = square(source, predicted, at, stride, width)?;
     #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
     if let Some(simd) = arithmetic() {
         return simd
@@ -192,6 +249,78 @@ pub(crate) fn satd(
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_satd_matches_the_area_satd() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as u8
+        };
+        let mut cases = vec![([255; 16], [0; 16]), ([0; 16], [255; 16])];
+        for k in 0..16 {
+            let mut a = [0; 16];
+            a[k] = 255;
+            cases.push((a, [0; 16]));
+            cases.push(([0; 16], a));
+        }
+        cases.extend((0..2000).map(|_| {
+            (
+                std::array::from_fn(|_| next()),
+                std::array::from_fn(|_| next()),
+            )
+        }));
+        for (a, b) in cases {
+            let want = crate::transform::satd(&a, &b, 0, 4).unwrap();
+            assert_eq!(satd4(&a, &b), Ok(want));
+            assert_eq!(satd(&a, &b, 0, 4, 4), Ok(want));
+        }
+    }
+
+    #[test]
+    fn squared_differences_match_the_scalar_sum_and_refuse_bad_areas() {
+        let buffer: Vec<u8> = (0..4096usize).map(|i| (i * 167 + i / 7) as u8).collect();
+        for width in [4, 8, 16] {
+            for stride in [width, width + 1, 24, 48] {
+                let extent = (width - 1) * stride + width;
+                for at in [0, 1, 5, 31] {
+                    let a = &buffer[..at + extent];
+                    let b = &buffer[100..100 + at + extent];
+                    let want = ssd_scalar(&a[at..], &b[at..], stride, width).unwrap();
+                    let mut naive = 0;
+                    for y in 0..width {
+                        for x in 0..width {
+                            let d =
+                                u64::from(a[at + y * stride + x].abs_diff(b[at + y * stride + x]));
+                            naive += d * d;
+                        }
+                    }
+                    assert_eq!(want, naive);
+                    assert_eq!(ssd(a, b, at, stride, width), Ok(want));
+                    assert_eq!(
+                        ssd(&a[..a.len() - 1], b, at, stride, width),
+                        Err(Error::Internal)
+                    );
+                    assert_eq!(
+                        ssd(a, &b[..b.len() - 1], at, stride, width),
+                        Err(Error::Internal)
+                    );
+                }
+            }
+            let white = vec![255; (width - 1) * 32 + width];
+            let black = vec![0; white.len()];
+            let most = (width * width * 255 * 255) as u64;
+            assert_eq!(ssd(&white, &black, 0, 32, width), Ok(most));
+            assert_eq!(ssd(&black, &white, 0, 32, width), Ok(most));
+            assert_eq!(
+                ssd(&white, &black, 0, width - 1, width),
+                Err(Error::Internal)
+            );
+        }
+        assert_eq!(ssd(&buffer, &buffer, 0, 16, 12), Err(Error::Internal));
+    }
 
     #[test]
     fn averaged_four_candidate_sad_sums_rounded_up_means_and_refuses_unadmitted_shapes() {

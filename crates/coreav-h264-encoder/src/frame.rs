@@ -156,6 +156,23 @@ impl Reference {
         Ok([samples(a)?, samples(b)?])
     }
 
+    /// The offsets in [`Reference::luma_planes`] of the two borrows that
+    /// [`Reference::luma`] gives.
+    #[inline]
+    pub(super) fn luma_offsets(&self, (x, y): (usize, usize), mv: Mv) -> [usize; 2] {
+        let at = self
+            .luma
+            .window(x as i32 + (mv.x >> 2), y as i32 + (mv.y >> 2), LUMA_WINDOW);
+        self.quarter
+            .get((mv.x & 3 | (mv.y & 3) << 2) as usize)
+            .map_or([0; 2], |[a, b]| [a.start + at, b.start + at])
+    }
+
+    /// The luma plane and its half-sample planes, one after another.
+    pub(super) fn luma_planes(&self) -> &[u8] {
+        &self.planes
+    }
+
     pub(super) fn luma_stride(&self) -> usize {
         self.luma.stride()
     }
