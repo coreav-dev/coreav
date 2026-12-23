@@ -53,9 +53,13 @@ coreav-av1                      safe Rust, forbid(unsafe_code)
               modes, scans, coefficient contexts, restoration (generated)
   tile        decode_tile: partition, mode info, palette, intrabc, segment
               ids, cdef and delta syntax, transform size and type (5.11)
-  coeffs      coefficients, scans and their contexts; dequantization (5.11.39, 7.12)
+  blocks      the block information a tile gives, in arrays the tile owns
+  residual    residual syntax: transform blocks and trees (5.11.34 to 5.11.37)
+  coeffs      coefficients, scans and their contexts (5.11.39)
+  parsed      what parsing a superblock leaves for its reconstruction
   mvpred      reference MV stacks and motion field estimation (7.9, 7.10)
-  recon       prediction and reconstruction control (7.11 to 7.13)
+  recon       prediction, dequantization and reconstruction control (7.11 to
+              7.13)
   filter      deblocking, CDEF, superres upscaling and loop restoration
               control (7.14 to 7.17)
   grain       film grain synthesis (7.18.3)

@@ -45,11 +45,13 @@ mod mfmv;
 mod mv;
 mod obu;
 mod palette;
+mod parsed;
 mod parser;
 mod picture;
 mod prediction;
 mod recon;
 mod refs;
+mod residual;
 mod sequence;
 mod symbol;
 #[cfg(test)]

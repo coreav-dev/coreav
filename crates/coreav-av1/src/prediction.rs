@@ -11,18 +11,18 @@ use coreav_kernels_av1::{
     write_inter_intra, write_prediction,
 };
 
+use crate::blocks::ModeInfo;
 use crate::error::{Error, Result};
 use crate::frame::get_relative_dist;
 use crate::mv::Mv;
-use crate::recon::{Planes, Samples, inter, motion_vector_scaling, room};
-use crate::symbol::Symbols;
+use crate::recon::{Planes, Reconstruction, Samples, inter, motion_vector_scaling, room};
 use crate::tables::{
     BLOCK_8X8, COMPOUND_DIFFWTD, COMPOUND_DISTANCE, COMPOUND_INTRA, COMPOUND_WEDGE,
     GLOBAL_GLOBALMV, GLOBALMV, II_DC_PRED, II_H_PRED, II_V_PRED, INTRA_FRAME, LOCALWARP,
     MI_HEIGHT_LOG2, MI_SIZE, MI_WIDTH_LOG2, NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE, OBMC,
     TRANSLATION,
 };
-use crate::tile::{Block, ModeInfo, Tile, at, block_height, block_width};
+use crate::tile::{Block, at, block_height, block_width, plane_residual_size};
 
 /// The interpolation filter `InterpFilters` holds.
 fn interp_filter(value: u8) -> InterpFilter {
@@ -50,7 +50,7 @@ const MASK_ERROR: Error = Error::Invalid("a compound or inter-intra mask is outs
 const READ_ERROR: Error = Error::Invalid("an inter prediction reads samples outside its reference");
 const WRITE_ERROR: Error = Error::Invalid("an inter prediction writes samples outside the frame");
 
-impl<S: Symbols> Tile<'_, S> {
+impl Reconstruction<'_> {
     /// `compute_prediction( )` (5.11.33): the inter prediction of each plane
     /// of an inter block, in pieces whose motion vectors are those of the
     /// luma blocks they cover where a chroma block covers several and none
@@ -60,7 +60,7 @@ impl<S: Symbols> Tile<'_, S> {
         if !b.is_inter {
             return Ok(());
         }
-        self.local_warp = if b.motion_mode == LOCALWARP {
+        self.scratch.local_warp = if b.motion_mode == LOCALWARP {
             let samples = b.cand_list.get(..b.num_samples).unwrap_or_default();
             let size = (
                 usize::from(at(&NUM_4X4_BLOCKS_WIDE, b.mi_size)),
@@ -72,7 +72,7 @@ impl<S: Symbols> Tile<'_, S> {
             None
         };
         #[cfg(test)]
-        if b.motion_mode == LOCALWARP && self.local_warp.is_none() {
+        if b.motion_mode == LOCALWARP && self.scratch.local_warp.is_none() {
             crate::tile::tests::coverage::invalid_local_warp();
         }
         #[cfg(test)]
@@ -81,7 +81,7 @@ impl<S: Symbols> Tile<'_, S> {
         }
         let inter_intra = b.ref_frame[1] == INTRA_FRAME as i8;
         for plane in 0..if b.has_chroma { 3 } else { 1 } {
-            let plane_sz = self.residual_size(b.mi_size, plane);
+            let plane_sz = plane_residual_size(self.subsampling(plane), b.mi_size);
             let num4x4_w = usize::from(at(&NUM_4X4_BLOCKS_WIDE, plane_sz));
             let num4x4_h = usize::from(at(&NUM_4X4_BLOCKS_HIGH, plane_sz));
             let (sub_x, sub_y) = self.subsampling(plane);
@@ -131,7 +131,7 @@ impl<S: Symbols> Tile<'_, S> {
         (w, h): (usize, usize),
         (cand_row, cand_col): (usize, usize),
     ) -> Result<()> {
-        let mi = *self.blocks.mi(cand_row, cand_col);
+        let mi = self.blocks.mi(cand_row, cand_col);
         let is_compound = mi.ref_frame[1] > INTRA_FRAME as i8;
         let inter_intra = b.ref_frame[1] == INTRA_FRAME as i8;
         let lists = if is_compound { 2 } else { 1 };
@@ -159,7 +159,7 @@ impl<S: Symbols> Tile<'_, S> {
                 filter,
                 compound: false,
             };
-            let pred = &mut self.preds[0];
+            let pred = &mut self.scratch.preds[0];
             let done = match &mut *self.samples {
                 Samples::Eight(planes) => inter(planes, plane, x, y, &block, bit_depth, pred),
                 Samples::High(planes) => inter(planes, plane, x, y, &block, bit_depth, pred),
@@ -169,14 +169,14 @@ impl<S: Symbols> Tile<'_, S> {
             ));
         }
         // Put back once written; an error ends the tile.
-        let mut preds = core::mem::take(&mut self.preds);
+        let mut preds = core::mem::take(&mut self.scratch.preds);
         for (list, pred) in preds.iter_mut().enumerate().take(lists) {
             let ref_frame = at(&mi.ref_frame, list);
             let warp = self.warp_params(b, ref_frame, (w, h));
             #[cfg(test)]
             crate::tile::tests::coverage::inter_prediction(
                 mi.interp_filter,
-                self.is_scaled(ref_frame),
+                self.refs.is_scaled(self.hdr, ref_frame),
                 warp.filter(|_| plane == 0)
                     .map(|_| b.motion_mode == LOCALWARP),
                 plane > 0
@@ -211,7 +211,7 @@ impl<S: Symbols> Tile<'_, S> {
                 }
             };
             done.ok_or(WRITE_ERROR)?;
-            self.preds = preds;
+            self.scratch.preds = preds;
             if b.motion_mode == OBMC {
                 self.overlapped_motion_compensation(b, plane, (w, h))?;
             }
@@ -242,8 +242,8 @@ impl<S: Symbols> Tile<'_, S> {
             _ => Some(Blend::Average),
         };
         let mask = Mask {
-            weights: &self.mask,
-            stride: self.mask_stride,
+            weights: &self.scratch.mask,
+            stride: self.scratch.mask_stride,
             sub_x: sub_x == 1 && b.compound_type != COMPOUND_INTRA,
             sub_y: sub_y == 1 && b.compound_type != COMPOUND_INTRA,
         };
@@ -274,7 +274,7 @@ impl<S: Symbols> Tile<'_, S> {
                 bit_depth,
             ),
         };
-        self.preds = preds;
+        self.scratch.preds = preds;
         done.ok_or(WRITE_ERROR)
     }
 
@@ -286,14 +286,15 @@ impl<S: Symbols> Tile<'_, S> {
         if w < 8 || h < 8 || self.hdr.force_integer_mv {
             return None;
         }
-        if b.motion_mode == LOCALWARP && self.local_warp.is_some() {
-            return self.local_warp;
+        if b.motion_mode == LOCALWARP && self.scratch.local_warp.is_some() {
+            return self.scratch.local_warp;
         }
         let r = usize::try_from(ref_frame).ok()?;
         let global = (b.y_mode == GLOBALMV || b.y_mode == GLOBAL_GLOBALMV)
             && usize::from(*self.hdr.gm_type.get(r)?) > TRANSLATION;
         let params = self.hdr.gm_params.get(r)?.map(i64::from);
-        (global && !self.is_scaled(ref_frame) && setup_shear(&params).is_some()).then_some(params)
+        (global && !self.refs.is_scaled(self.hdr, ref_frame) && setup_shear(&params).is_some())
+            .then_some(params)
     }
 
     /// Sets `pred` to `preds[ refList ]` of the inter prediction process
@@ -389,12 +390,12 @@ impl<S: Symbols> Tile<'_, S> {
         (w, h): (usize, usize),
     ) -> Result<()> {
         let (sub_x, sub_y) = self.subsampling(plane);
-        if b.avail_u && self.residual_size(b.mi_size, plane) >= BLOCK_8X8 {
+        if b.avail_u && plane_residual_size(self.subsampling(plane), b.mi_size) >= BLOCK_8X8 {
             let w4 = usize::from(at(&NUM_4X4_BLOCKS_WIDE, b.mi_size));
             let limit = usize::from(at(&MI_WIDTH_LOG2, b.mi_size)).min(4);
             let (mut x4, mut count) = (b.mi_col, 0);
             while count < limit && x4 < self.mi_cols.min(b.mi_col + w4) {
-                let cand = *self.blocks.mi(b.mi_row - 1, x4 | 1);
+                let cand = self.blocks.mi(b.mi_row - 1, x4 | 1);
                 let step4 = usize::from(at(&NUM_4X4_BLOCKS_WIDE, usize::from(cand.mi_size)));
                 let step4 = step4.clamp(2, 16);
                 if cand.ref_frame[0] > INTRA_FRAME as i8 {
@@ -402,7 +403,7 @@ impl<S: Symbols> Tile<'_, S> {
                     let pred_w = w.min((step4 * MI_SIZE) >> sub_x);
                     let pred_h = (h >> 1).min(32 >> sub_y);
                     let region = ((x4, b.mi_row), (pred_w, pred_h));
-                    self.predict_overlap(plane, &cand, region, obmc_mask(pred_h), false)?;
+                    self.predict_overlap(plane, cand, region, obmc_mask(pred_h), false)?;
                 }
                 x4 += step4;
             }
@@ -412,7 +413,7 @@ impl<S: Symbols> Tile<'_, S> {
             let limit = usize::from(at(&MI_HEIGHT_LOG2, b.mi_size)).min(4);
             let (mut y4, mut count) = (b.mi_row, 0);
             while count < limit && y4 < self.mi_rows.min(b.mi_row + h4) {
-                let cand = *self.blocks.mi(y4 | 1, b.mi_col - 1);
+                let cand = self.blocks.mi(y4 | 1, b.mi_col - 1);
                 let step4 = usize::from(at(&NUM_4X4_BLOCKS_HIGH, usize::from(cand.mi_size)));
                 let step4 = step4.clamp(2, 16);
                 if cand.ref_frame[0] > INTRA_FRAME as i8 {
@@ -420,7 +421,7 @@ impl<S: Symbols> Tile<'_, S> {
                     let pred_w = (w >> 1).min(32 >> sub_x);
                     let pred_h = h.min((step4 * MI_SIZE) >> sub_y);
                     let region = ((b.mi_col, y4), (pred_w, pred_h));
-                    self.predict_overlap(plane, &cand, region, obmc_mask(pred_w), true)?;
+                    self.predict_overlap(plane, cand, region, obmc_mask(pred_w), true)?;
                 }
                 y4 += step4;
             }
@@ -443,7 +444,7 @@ impl<S: Symbols> Tile<'_, S> {
         let (sub_x, sub_y) = self.subsampling(plane);
         let (x, y) = ((x4 * 4) >> sub_x, (y4 * 4) >> sub_y);
         let filter = cand.interp_filter.map(interp_filter);
-        let mut preds = core::mem::take(&mut self.preds);
+        let mut preds = core::mem::take(&mut self.scratch.preds);
         let pred = &mut preds[0];
         let region = ((x, y), (w, h));
         let (ref_frame, mv) = (cand.ref_frame[0], cand.mv_at(0));
@@ -459,7 +460,7 @@ impl<S: Symbols> Tile<'_, S> {
                 overlap_into(planes, plane, region, pred, mask, from_left, bit_depth)
             }
         };
-        self.preds = preds;
+        self.scratch.preds = preds;
         done.ok_or(WRITE_ERROR)
     }
 
@@ -477,21 +478,26 @@ impl<S: Symbols> Tile<'_, S> {
     ) -> Result<()> {
         let done = match b.compound_type {
             COMPOUND_WEDGE if plane == 0 => {
-                self.mask_stride = block_width(b.mi_size);
+                self.scratch.mask_stride = block_width(b.mi_size);
                 wedge_mask(
                     block_width(b.mi_size),
                     block_height(b.mi_size),
                     b.wedge_index,
                     b.wedge_sign,
-                    &mut self.mask,
+                    &mut self.scratch.mask,
                 )
             }
             COMPOUND_INTRA => {
-                self.mask_stride = w;
-                inter_intra_mask(inter_intra_mode(b.interintra_mode), w, h, &mut self.mask)
+                self.scratch.mask_stride = w;
+                inter_intra_mask(
+                    inter_intra_mode(b.interintra_mode),
+                    w,
+                    h,
+                    &mut self.scratch.mask,
+                )
             }
             COMPOUND_DIFFWTD if plane == 0 => {
-                self.mask_stride = w;
+                self.scratch.mask_stride = w;
                 difference_weight_mask(
                     [&preds[0], &preds[1]],
                     w,
@@ -499,7 +505,7 @@ impl<S: Symbols> Tile<'_, S> {
                     w,
                     b.mask_type == 1,
                     bit_depth,
-                    &mut self.mask,
+                    &mut self.scratch.mask,
                 )
             }
             _ => Some(()),

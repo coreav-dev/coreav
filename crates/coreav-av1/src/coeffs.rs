@@ -1,232 +1,42 @@
-//! The residual of a block (sections 5.11.34 to 5.11.41, 5.11.47 and
-//! 5.11.48): transform blocks and trees, transform types, scans and
-//! coefficients, with the coefficient contexts of 8.3.2.
+//! The coefficients of a transform block (sections 5.11.39 to 5.11.41,
+//! 5.11.47 and 5.11.48): transform types, scans and levels, with the
+//! coefficient contexts of 8.3.2.
 
 use crate::error::{Error, Result};
-use crate::recon::Placed;
 use crate::symbol::Symbols;
 use crate::tables::{
-    ADJUSTED_TX_SIZE, BLOCK_64X64, BR_CDF_SIZE, COEFF_BASE_CTX_OFFSET, COEFF_BASE_POS_CTX_OFFSET,
+    ADJUSTED_TX_SIZE, BR_CDF_SIZE, COEFF_BASE_CTX_OFFSET, COEFF_BASE_POS_CTX_OFFSET,
     COEFF_BASE_RANGE, DCT_DCT, DEFAULT_SCAN_4X4, DEFAULT_SCAN_4X8, DEFAULT_SCAN_4X16,
     DEFAULT_SCAN_8X4, DEFAULT_SCAN_8X8, DEFAULT_SCAN_8X16, DEFAULT_SCAN_8X32, DEFAULT_SCAN_16X4,
     DEFAULT_SCAN_16X8, DEFAULT_SCAN_16X16, DEFAULT_SCAN_16X32, DEFAULT_SCAN_32X8,
     DEFAULT_SCAN_32X16, DEFAULT_SCAN_32X32, H_ADST, H_DCT, H_FLIPADST, IDTX,
-    MAG_REF_OFFSET_WITH_TX_CLASS, MAX_TX_SIZE_RECT, MCOL_SCAN_4X4, MCOL_SCAN_4X8, MCOL_SCAN_4X16,
-    MCOL_SCAN_8X4, MCOL_SCAN_8X8, MCOL_SCAN_8X16, MCOL_SCAN_16X4, MCOL_SCAN_16X8, MCOL_SCAN_16X16,
-    MI_SIZE, MODE_TO_TXFM, MROW_SCAN_4X4, MROW_SCAN_4X8, MROW_SCAN_4X16, MROW_SCAN_8X4,
-    MROW_SCAN_8X8, MROW_SCAN_8X16, MROW_SCAN_16X4, MROW_SCAN_16X8, MROW_SCAN_16X16,
-    NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE, NUM_BASE_LEVELS, SIG_COEF_CONTEXTS,
-    SIG_COEF_CONTEXTS_EOB, SIG_REF_DIFF_OFFSET, SIG_REF_DIFF_OFFSET_NUM, TX_4X4, TX_16X16,
-    TX_16X32, TX_16X64, TX_32X16, TX_32X32, TX_64X16, TX_64X64, TX_CLASS_2D, TX_CLASS_HORIZ,
-    TX_CLASS_VERT, TX_HEIGHT, TX_HEIGHT_LOG2, TX_SET_DCTONLY, TX_SET_INTRA_1, TX_SET_INTRA_2,
-    TX_SIZE_SQR, TX_SIZE_SQR_UP, TX_TYPE_IN_SET_INTRA, TX_TYPE_INTRA_INV_SET1,
-    TX_TYPE_INTRA_INV_SET2, TX_WIDTH, TX_WIDTH_LOG2, V_ADST, V_DCT, V_FLIPADST,
+    MAG_REF_OFFSET_WITH_TX_CLASS, MCOL_SCAN_4X4, MCOL_SCAN_4X8, MCOL_SCAN_4X16, MCOL_SCAN_8X4,
+    MCOL_SCAN_8X8, MCOL_SCAN_8X16, MCOL_SCAN_16X4, MCOL_SCAN_16X8, MCOL_SCAN_16X16, MODE_TO_TXFM,
+    MROW_SCAN_4X4, MROW_SCAN_4X8, MROW_SCAN_4X16, MROW_SCAN_8X4, MROW_SCAN_8X8, MROW_SCAN_8X16,
+    MROW_SCAN_16X4, MROW_SCAN_16X8, MROW_SCAN_16X16, NUM_BASE_LEVELS, SIG_COEF_CONTEXTS,
+    SIG_COEF_CONTEXTS_EOB, SIG_REF_DIFF_OFFSET, SIG_REF_DIFF_OFFSET_NUM, TX_16X16, TX_16X64,
+    TX_32X32, TX_64X16, TX_64X64, TX_CLASS_2D, TX_CLASS_HORIZ, TX_CLASS_VERT, TX_HEIGHT,
+    TX_HEIGHT_LOG2, TX_SET_DCTONLY, TX_SET_INTRA_1, TX_SET_INTRA_2, TX_SIZE_SQR, TX_SIZE_SQR_UP,
+    TX_TYPE_IN_SET_INTRA, TX_TYPE_INTRA_INV_SET1, TX_TYPE_INTRA_INV_SET2, TX_WIDTH, TX_WIDTH_LOG2,
+    V_ADST, V_DCT, V_FLIPADST,
 };
 use crate::tables::{
-    TX_SET_INTER_1, TX_SET_INTER_2, TX_SET_INTER_3, TX_SIZES_ALL, TX_TYPE_IN_SET_INTER,
-    TX_TYPE_INTER_INV_SET1, TX_TYPE_INTER_INV_SET2, TX_TYPE_INTER_INV_SET3,
+    TX_SET_INTER_1, TX_SET_INTER_2, TX_SET_INTER_3, TX_TYPE_IN_SET_INTER, TX_TYPE_INTER_INV_SET1,
+    TX_TYPE_INTER_INV_SET2, TX_TYPE_INTER_INV_SET3,
 };
-use crate::tile::{Block, Tile, at, at2, block_height, block_width, find_tx_size, symbol};
+use crate::tile::{Block, Tile, at, at2, block_height, block_width, symbol};
 
 /// A transform block of a plane: its size and position in 4x4 units of
 /// the plane.
 #[derive(Clone, Copy)]
-struct TxBlock {
-    plane: usize,
-    tx_sz: usize,
-    x4: usize,
-    y4: usize,
+pub(crate) struct TxBlock {
+    pub(crate) plane: usize,
+    pub(crate) tx_sz: usize,
+    pub(crate) x4: usize,
+    pub(crate) y4: usize,
 }
 
 impl<S: Symbols> Tile<'_, S> {
-    /// `residual( )` (5.11.34).
-    pub(crate) fn residual(&mut self, b: &Block) -> Result<()> {
-        let width_chunks = (block_width(b.mi_size) >> 6).max(1);
-        let height_chunks = (block_height(b.mi_size) >> 6).max(1);
-        let mi_size_chunk = if width_chunks > 1 || height_chunks > 1 {
-            BLOCK_64X64
-        } else {
-            b.mi_size
-        };
-        let planes = if b.has_chroma { 3 } else { 1 };
-        for chunk_y in 0..height_chunks {
-            for chunk_x in 0..width_chunks {
-                for plane in 0..planes {
-                    let tx_sz = if b.lossless {
-                        TX_4X4
-                    } else {
-                        self.get_tx_size(b, plane, b.tx_size)
-                    };
-                    let step_x = (usize::from(at(&TX_WIDTH, tx_sz)) >> 2).max(1);
-                    let step_y = (usize::from(at(&TX_HEIGHT, tx_sz)) >> 2).max(1);
-                    let plane_sz = self.residual_size(mi_size_chunk, plane);
-                    let num4x4_w = usize::from(at(&NUM_4X4_BLOCKS_WIDE, plane_sz));
-                    let num4x4_h = usize::from(at(&NUM_4X4_BLOCKS_HIGH, plane_sz));
-                    let (sx, sy) = self.subsampling(plane);
-                    if b.is_inter && !b.lossless && plane == 0 {
-                        let base_x = (b.mi_col + (chunk_x << 4)) * MI_SIZE;
-                        let base_y = (b.mi_row + (chunk_y << 4)) * MI_SIZE;
-                        self.transform_tree(b, base_x, base_y, num4x4_w * 4, num4x4_h * 4)?;
-                        continue;
-                    }
-                    let base_x_block = (b.mi_col >> sx) * MI_SIZE;
-                    let base_y_block = (b.mi_row >> sy) * MI_SIZE;
-                    for y in (0..num4x4_h).step_by(step_y) {
-                        for x in (0..num4x4_w).step_by(step_x) {
-                            self.transform_block(
-                                b,
-                                plane,
-                                base_x_block,
-                                base_y_block,
-                                tx_sz,
-                                x + ((chunk_x << 4) >> sx),
-                                y + ((chunk_y << 4) >> sy),
-                            )?;
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    pub(crate) fn subsampling(&self, plane: usize) -> (usize, usize) {
-        if plane > 0 {
-            (self.sub_x, self.sub_y)
-        } else {
-            (0, 0)
-        }
-    }
-
-    /// `transform_tree( startX, startY, w, h )` (5.11.36), the luma
-    /// transform blocks of an inter block by its `InterTxSizes`.
-    fn transform_tree(
-        &mut self,
-        b: &Block,
-        start_x: usize,
-        start_y: usize,
-        w: usize,
-        h: usize,
-    ) -> Result<()> {
-        let max_x = self.mi_cols * MI_SIZE;
-        let max_y = self.mi_rows * MI_SIZE;
-        if start_x >= max_x || start_y >= max_y {
-            return Ok(());
-        }
-        let row = start_y >> 2;
-        let col = start_x >> 2;
-        let luma_tx_sz = usize::from(self.blocks.mi(row, col).inter_tx_size);
-        let luma_w = usize::from(at(&TX_WIDTH, luma_tx_sz));
-        let luma_h = usize::from(at(&TX_HEIGHT, luma_tx_sz));
-        if w <= luma_w && h <= luma_h {
-            let tx_sz = find_tx_size(w, h);
-            if tx_sz == TX_SIZES_ALL {
-                return Err(Error::Invalid("a transform tree has no transform size"));
-            }
-            return self.transform_block(b, 0, start_x, start_y, tx_sz, 0, 0);
-        }
-        let (hw, hh) = (w / 2, h / 2);
-        if w > h {
-            self.transform_tree(b, start_x, start_y, hw, h)?;
-            self.transform_tree(b, start_x + hw, start_y, hw, h)
-        } else if w < h {
-            self.transform_tree(b, start_x, start_y, w, hh)?;
-            self.transform_tree(b, start_x, start_y + hh, w, hh)
-        } else {
-            self.transform_tree(b, start_x, start_y, hw, hh)?;
-            self.transform_tree(b, start_x + hw, start_y, hw, hh)?;
-            self.transform_tree(b, start_x, start_y + hh, hw, hh)?;
-            self.transform_tree(b, start_x + hw, start_y + hh, hw, hh)
-        }
-    }
-
-    /// `get_tx_size( plane, txSz )` (5.11.37).
-    fn get_tx_size(&self, b: &Block, plane: usize, tx_sz: usize) -> usize {
-        if plane == 0 {
-            return tx_sz;
-        }
-        let uv_tx = usize::from(at(&MAX_TX_SIZE_RECT, self.residual_size(b.mi_size, plane)));
-        let (w, h) = (at(&TX_WIDTH, uv_tx), at(&TX_HEIGHT, uv_tx));
-        if w == 64 || h == 64 {
-            if w == 16 {
-                return TX_16X32;
-            }
-            if h == 16 {
-                return TX_32X16;
-            }
-            return TX_32X32;
-        }
-        uv_tx
-    }
-
-    /// `transform_block( plane, baseX, baseY, txSz, x, y )` (5.11.35): the
-    /// palette or intra prediction of an intra block, the coefficients and
-    /// the reconstruction.
-    #[allow(clippy::too_many_arguments)]
-    fn transform_block(
-        &mut self,
-        b: &Block,
-        plane: usize,
-        base_x: usize,
-        base_y: usize,
-        tx_sz: usize,
-        x: usize,
-        y: usize,
-    ) -> Result<()> {
-        let start_x = base_x + 4 * x;
-        let start_y = base_y + 4 * y;
-        let (sx, sy) = self.subsampling(plane);
-        let max_x = (self.mi_cols * MI_SIZE) >> sx;
-        let max_y = (self.mi_rows * MI_SIZE) >> sy;
-        if start_x >= max_x || start_y >= max_y {
-            return Ok(());
-        }
-        let p = Placed {
-            plane,
-            start_x,
-            start_y,
-            tx_sz,
-            x,
-            y,
-        };
-        if !b.is_inter {
-            if at(&b.palette, usize::from(plane > 0)).size > 0 {
-                self.predict_palette(b, p)?;
-            } else {
-                self.predict_intra(b, p)?;
-            }
-            if plane == 0 {
-                self.max_luma = (
-                    start_x + usize::from(at(&TX_WIDTH, tx_sz)),
-                    start_y + usize::from(at(&TX_HEIGHT, tx_sz)),
-                );
-            }
-        }
-        if !b.skip {
-            let t = TxBlock {
-                plane,
-                tx_sz,
-                x4: start_x >> 2,
-                y4: start_y >> 2,
-            };
-            self.levels.clear();
-            let (eob, plane_tx_type) = self.coeffs(b, t)?;
-            if eob > 0 {
-                self.reconstruct(b, p, plane_tx_type)?;
-            }
-        }
-        self.set_block_decoded(p);
-        self.blocks.fill_lf_tx_size(
-            plane,
-            start_y >> 2,
-            start_x >> 2,
-            usize::from(at(&TX_HEIGHT, tx_sz)) >> 2,
-            usize::from(at(&TX_WIDTH, tx_sz)) >> 2,
-            tx_sz,
-        );
-        Ok(())
-    }
-
     /// `get_tx_set( txSz )` (5.11.48).
     fn get_tx_set(&self, b: &Block, tx_sz: usize) -> usize {
         let tx_sz_sqr = usize::from(at(&TX_SIZE_SQR, tx_sz));
@@ -357,7 +167,7 @@ impl<S: Symbols> Tile<'_, S> {
     /// `coeffs( plane, startX, startY, txSz )` (5.11.39): `eob` and
     /// `PlaneTxType`. Appends the first `eob` coefficients to `levels`, in
     /// the order of the scan; the others are 0.
-    fn coeffs(&mut self, b: &Block, t: TxBlock) -> Result<(usize, usize)> {
+    pub(crate) fn coeffs(&mut self, b: &Block, t: TxBlock) -> Result<(usize, usize)> {
         let TxBlock {
             plane,
             tx_sz,
