@@ -1433,7 +1433,7 @@ jobs:
         run: |
           cargo test --locked --release -p coreav-cli --features native-h264,aac,libopus \
             --test ffmpeg_encode_limits --target-dir target/fallback
-      - name: Identity audio options and late audio run without whole-command fallback
+      - name: Identity audio options run without whole-command fallback
         env:
           COREAV_REQUIRE_FFMPEG: '1'
           COREAV_FFMPEG: ${{ runner.temp }}/coreav-oracle-bin/ffmpeg
