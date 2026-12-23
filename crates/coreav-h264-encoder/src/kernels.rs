@@ -259,12 +259,11 @@ mod tests {
             seed ^= seed << 17;
             seed as u8
         };
-        let mut cases = vec![([255; 16], [0; 16]), ([0; 16], [255; 16])];
-        for k in 0..16 {
-            let mut a = [0; 16];
-            a[k] = 255;
+        let mut cases = Vec::new();
+        for pattern in 0..1u32 << 16 {
+            let a: [u8; 16] = std::array::from_fn(|k| if pattern >> k & 1 != 0 { 255 } else { 0 });
+            cases.push((a, a.map(|v| 255 - v)));
             cases.push((a, [0; 16]));
-            cases.push(([0; 16], a));
         }
         cases.extend((0..2000).map(|_| {
             (
