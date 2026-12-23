@@ -75,6 +75,19 @@ pub fn compare(data: &[u8], fractional: Option<bool>) {
     if actual.is_err() {
         assert!(automatic.iter().all(|&value| value == i32::MAX));
     }
+    if source
+        .chunks(source_stride)
+        .all(|row| coreav_kernels_hevc::samples_fit(depth, &row[..source_width]))
+    {
+        let mut checked = vec![i32::MAX; output_stride * (height - 1) + width];
+        let result = coreav_kernels_hevc::interpolate_inter(
+            config,
+            reference.checked_for(depth),
+            RectMut::new(&mut checked, output_stride, width, height).unwrap(),
+        );
+        assert_eq!(result, expected);
+        assert_eq!(checked, scalar);
+    }
     let mut fused = vec![u16::MAX; output_stride * (height - 1) + width];
     let mut rounded = fused.clone();
     let mut predictor = vec![0; width * height];

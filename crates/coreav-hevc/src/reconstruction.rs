@@ -7,6 +7,7 @@ use coreav_kernels_hevc::{self as kernels, BitDepth, IntraMode, MotionVector};
 mod filter;
 mod inter;
 mod parallel;
+mod plane;
 pub(crate) mod raster;
 mod rows;
 mod syntax;
@@ -15,6 +16,7 @@ mod tiles;
 pub(crate) use parallel::Cache;
 #[cfg(test)]
 pub(crate) use parallel::WITHOUT_SPARES;
+use plane::ReferencePlane;
 pub(crate) use rows::{ReadSupport, ReferenceRead, RowPublisher, RowStore};
 pub(crate) use tiles::SliceSource;
 
@@ -364,7 +366,7 @@ pub(crate) struct Frame {
 pub(crate) struct RetainedPicture {
     index: u64,
     info: PictureInfo,
-    planes: [Vec<u16>; 3],
+    planes: [ReferencePlane; 3],
     cells: Vec<Cell>,
     timestamp: Option<i64>,
     origin: Option<u64>,
@@ -387,7 +389,11 @@ impl RetainedPicture {
                 vec![42; width * height],
                 vec![43; width * height / 4],
                 vec![44; width * height / 4],
-            ],
+            ]
+            .map(|plane| {
+                let depth = kernels::BitDepth::new(info.bit_depth as u8).unwrap();
+                ReferencePlane::checked(plane, depth).unwrap()
+            }),
             cells: vec![
                 Cell {
                     mode: IntraMode::new(1).ok(),
@@ -433,18 +439,22 @@ impl RetainedPicture {
     }
 
     pub(crate) fn heap_bytes(&self) -> Result<usize> {
-        sample_bytes(&self.planes, self.cells.capacity())
+        sample_bytes(
+            self.planes.each_ref().map(|plane| plane.len()),
+            self.cells.capacity(),
+        )
     }
 
     pub(crate) fn view(&self) -> IntraPicture<'_> {
-        picture_view(self.index, self.info, self.stats, &self.planes)
+        let planes = self.planes.each_ref().map(|plane| &**plane);
+        picture_view(self.index, self.info, self.stats, planes)
     }
 }
 
-fn sample_bytes(planes: &[Vec<u16>; 3], cells: usize) -> Result<usize> {
+fn sample_bytes(planes: [usize; 3], cells: usize) -> Result<usize> {
     planes
         .iter()
-        .try_fold(0usize, |n, p| n.checked_add(p.capacity()))
+        .try_fold(0usize, |n, &capacity| n.checked_add(capacity))
         .and_then(|n| n.checked_mul(core::mem::size_of::<u16>()))
         .and_then(|n| {
             cells
@@ -522,15 +532,13 @@ impl Frame {
         let cells = (width / 4)
             .checked_mul(height / 4)
             .ok_or(Error::Limit("picture_cells"))?;
-        let exact =
-            |length: usize, capacity: usize, wanted: usize| length == wanted && capacity == wanted;
         let spare = spare.filter(|spare| {
             let [y, cb, cr] = &spare.planes;
-            exact(y.len(), y.capacity(), luma)
-                && [cb, cr]
-                    .iter()
-                    .all(|plane| exact(plane.len(), plane.capacity(), chroma))
-                && exact(spare.cells.len(), spare.cells.capacity(), cells)
+            y.len() == luma
+                && cb.len() == chroma
+                && cr.len() == chroma
+                && spare.cells.len() == cells
+                && spare.cells.capacity() == cells
         });
         let (planes, cells) = match spare {
             Some(RetainedPicture {
@@ -538,7 +546,9 @@ impl Frame {
                 cells: mut reused,
                 ..
             }) => {
-                memory.charge(sample_bytes(&planes, reused.capacity())?)?;
+                let planes = planes.map(ReferencePlane::into_samples);
+                let capacities = planes.each_ref().map(Vec::capacity);
+                memory.charge(sample_bytes(capacities, reused.capacity())?)?;
                 reused.fill(Cell::empty());
                 (planes, reused)
             }
@@ -607,15 +617,18 @@ impl Frame {
 
     pub(crate) fn heap_bytes(&self) -> Result<usize> {
         let scratch = self.scratch.heap_bytes()?;
-        sample_bytes(&self.planes, self.cells.capacity())?
-            .checked_add(
-                self.filter_ctus
-                    .capacity()
-                    .checked_mul(core::mem::size_of::<filter::Ctu>())
-                    .ok_or(Error::Limit("reconstruction_memory"))?,
-            )
-            .and_then(|n| n.checked_add(scratch))
-            .ok_or(Error::Limit("reconstruction_memory"))
+        sample_bytes(
+            self.planes.each_ref().map(Vec::capacity),
+            self.cells.capacity(),
+        )?
+        .checked_add(
+            self.filter_ctus
+                .capacity()
+                .checked_mul(core::mem::size_of::<filter::Ctu>())
+                .ok_or(Error::Limit("reconstruction_memory"))?,
+        )
+        .and_then(|n| n.checked_add(scratch))
+        .ok_or(Error::Limit("reconstruction_memory"))
     }
 
     pub(crate) fn complete(&self) -> bool {
@@ -660,7 +673,8 @@ impl Frame {
     }
 
     pub(crate) fn view(&self) -> IntraPicture<'_> {
-        picture_view(self.index, self.info, self.stats, &self.planes)
+        let planes = self.planes.each_ref().map(Vec::as_slice);
+        picture_view(self.index, self.info, self.stats, planes)
     }
 
     pub(crate) fn retain(
@@ -671,10 +685,13 @@ impl Frame {
         if !self.complete() || !self.filtered {
             return Err(Error::InvalidData("unfinalized_reference_picture"));
         }
+        let [y, cb, cr] = self
+            .planes
+            .map(|plane| ReferencePlane::checked(plane, self.depth));
         Ok(RetainedPicture {
             index: self.index,
             info: self.info,
-            planes: self.planes,
+            planes: [y?, cb?, cr?],
             cells: self.cells,
             timestamp,
             origin,
@@ -693,7 +710,7 @@ fn picture_view(
     index: u64,
     info: PictureInfo,
     stats: IntraStats,
-    planes: &[Vec<u16>; 3],
+    planes: [&[u16]; 3],
 ) -> IntraPicture<'_> {
     let width = info.width as usize;
     let height = info.height as usize;

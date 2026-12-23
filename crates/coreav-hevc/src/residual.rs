@@ -139,9 +139,25 @@ impl Block {
     }
 }
 
-trait Bins {
+trait Bins: Sized {
     fn decision(&mut self, context: &mut Context) -> Result<bool>;
     fn bypass(&mut self) -> Result<bool>;
+
+    /// Decodes one flag per scan position from `positions - 1` down to 1, first flag highest.
+    fn decision_run(
+        &mut self,
+        contexts: &mut [Context],
+        base: usize,
+        increments: &[u8; 16],
+        positions: usize,
+    ) -> Result<u16> {
+        let mut flags = 0;
+        for &increment in increments.iter().take(positions).skip(1).rev() {
+            let flag = decision(self, contexts, base + usize::from(increment))?;
+            flags = flags << 1 | u16::from(flag);
+        }
+        Ok(flags)
+    }
 
     fn bypass_window(&mut self) -> Option<u32> {
         None
@@ -182,6 +198,17 @@ impl Bins for Cabac<'_, '_> {
     #[inline(always)]
     fn bypass(&mut self) -> Result<bool> {
         Cabac::bypass(self)
+    }
+
+    #[inline(always)]
+    fn decision_run(
+        &mut self,
+        contexts: &mut [Context],
+        base: usize,
+        increments: &[u8; 16],
+        positions: usize,
+    ) -> Result<u16> {
+        Cabac::decision_run(self, contexts, base, increments, positions)
     }
 
     #[inline(always)]
@@ -259,22 +286,26 @@ fn decode_block(
         }
         let mut significance = 0u16;
         let end = if group == last_group {
-            significance = 1 << last_position;
+            significance = 1;
             last_position
         } else {
             16
         };
         let significance_contexts = SignificanceContexts::new(block, scan, (gx, gy), neighbours)?;
-        for position in (1..end).rev() {
-            let index = significance_contexts.get(position)?;
-            let significant = decision(bins, &mut contexts.significance, index)?;
-            significance |= u16::from(significant) << position;
+        if end > 1 {
+            let flags = bins.decision_run(
+                &mut contexts.significance,
+                significance_contexts.base,
+                significance_contexts.increments,
+                end,
+            )?;
+            significance = significance << (end - 1) | flags;
         }
         if end > 0 {
             let inferred = significance == 0 && group != 0;
-            let index = significance_contexts.get(0)?;
+            let index = significance_contexts.first;
             let significant = inferred || decision(bins, &mut contexts.significance, index)?;
-            significance |= u16::from(significant);
+            significance = significance << 1 | u16::from(significant);
         }
         let levels = decode_levels(
             bins,
@@ -493,7 +524,7 @@ impl SignificanceContexts {
         })
     }
 
-    #[inline(always)]
+    #[cfg(test)]
     fn get(&self, position: usize) -> Result<usize> {
         if position == 0 {
             return Ok(self.first);
@@ -696,7 +727,7 @@ pub fn residual_blocks_match_reference(data: &[u8]) -> bool {
         };
         let mut output = [i16::MAX; 1024];
         let mut serial_output = output;
-        let a = decode_block(&mut fast, &mut contexts, block, &mut output);
+        let a = decode(&mut fast, &mut contexts, block, &mut output);
         let b =
             reference::decode_block(&mut serial, &mut serial_contexts, block, &mut serial_output);
         if a != b || contexts != serial_contexts || output != serial_output || !fast.agrees(&serial)
