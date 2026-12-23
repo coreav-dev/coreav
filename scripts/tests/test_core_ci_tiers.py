@@ -150,17 +150,14 @@ class Tiers(unittest.TestCase):
 
     def test_the_merge_queue_compiles_the_native_hevc_unit_tests(self):
         self.assertIn('check', self.ci['jobs']['ci-report']['needs'])
-        step, = [s for s in self.ci['jobs']['check']['steps'] if '-p coreav-hevc' in s.get('run', '')]
-        self.assertEqual(set(step), {'run'}, 'the step must run on every event')
-        words = shlex.split(step['run'])
-        crates = {words[i + 1] for i, word in enumerate(words) if word == '-p'}
-        self.assertEqual(crates, {'coreav-hevc', 'coreav-kernels-hevc', 'coreav-backend-hevc'})
-        self.assertIn('native-hevc', words[words.index('--features') + 1].split(','))
-        self.assertIn('--all-targets', words)
-        commands = [line.strip() for s in self.ci['jobs']['check']['steps'] if 'if' not in s
-                    for line in s.get('run', '').splitlines()]
-        self.assertIn('cargo clippy -p coreav-cli --no-default-features --features cli,native-hevc --all-targets -- -D warnings',
-                      commands)
+        check = self.ci['jobs']['check']
+        self.assertNotIn('continue-on-error', check)
+        for command in (
+                'cargo clippy -p coreav-hevc -p coreav-kernels-hevc -p coreav-backend-hevc'
+                ' --features native-hevc,test-support --all-targets -- -D warnings',
+                'cargo clippy -p coreav-cli --no-default-features --features cli,native-hevc --all-targets -- -D warnings'):
+            self.assertIn({'run': command}, check['steps'],
+                          'a step of `check` must hold only this command, with no condition or other key')
 
     def test_shared_fixtures_are_produced_once_and_consumed_without_generation(self):
         for name in ('isobmff-fixtures', 'isobmff-command-compat'):
