@@ -145,8 +145,8 @@ pub enum Job {
     },
     /// The whole input, these streams (`coreav_isobmff::Track::stream_index`), as MP4.
     Remux {
-        /// The nonzero input origin for checked single-video normalization.
-        video_origin: Option<Rational>,
+        /// The input's start when it is not 0, for the writer to subtract.
+        origin: Option<Rational>,
         /// The tracks, in the output's order, a stream mapped twice twice.
         streams: Vec<usize>,
         /// The cover pictures that are not selected, as
@@ -1058,13 +1058,12 @@ pub fn plan(
             "cover pictures alone (ffmpeg writes an MP4 file without a track, which ISO/IEC 14496-12 8.3.1 does not allow)",
         ));
     }
-    let origin = input_start(report);
-    let video_origin = if origin == Rational::from_int(0) {
+    let start = input_start(report);
+    let origin = if start == Rational::from_int(0) {
         None
     } else {
-        if origin.num < 0
+        if start.num < 0
             || container != Container::Isobmff
-            || tracks.len() != 1
             || !pictures.is_empty()
             || !report.chapters.is_empty()
             || report.streams.iter().any(|s| tag(s, "timecode").is_some())
@@ -1072,17 +1071,17 @@ pub fn plan(
                 report
                     .streams
                     .get(*index)
-                    .is_none_or(|s| s.kind != StreamKind::Video)
+                    .is_none_or(|s| !matches!(s.kind, StreamKind::Video | StreamKind::Audio))
             })
         {
             return Err(Refusal::not_native(
                 "normalizing this nonzero input origin while copying",
             ));
         }
-        Some(origin)
+        Some(start)
     };
     Ok(Job::Remux {
-        video_origin,
+        origin,
         left_out_covers: left_out_covers(report, &selected),
         streams: tracks,
         matroska: container == Container::Matroska,
@@ -1826,9 +1825,9 @@ fn plan_inputs(command: &Command, reports: &[Report]) -> Result<Job, Refusal> {
                 "multiple inputs of other containers than MP4/MOV",
             ));
         }
-        if input_start(report) != Rational::from_int(0) {
+        if input_start(report).num < 0 {
             return Err(Refusal::not_native(
-                "multiple inputs whose presentation starts outside time zero",
+                "multiple inputs whose presentation starts before time zero",
             ));
         }
         if !report.chapters.is_empty() {
@@ -1901,7 +1900,7 @@ fn plan_inputs(command: &Command, reports: &[Report]) -> Result<Job, Refusal> {
             left_out_covers: left_out_covers(first, &first_streams),
             streams: first_streams,
             matroska: false,
-            video_origin: None,
+            origin: Some(input_start(first)).filter(|start| start.num != 0),
         });
     }
     let compatibility = output
@@ -1916,6 +1915,7 @@ fn plan_inputs(command: &Command, reports: &[Report]) -> Result<Job, Refusal> {
         options: RemuxInputsOptions {
             interleave_packets: compatibility,
             rebuild_durations: compatibility,
+            origins: reports.iter().map(input_start).collect(),
         },
     })
 }
@@ -2089,12 +2089,12 @@ fn write(command: &Command, job: &Job) -> Result<serde_json::Value, Stop> {
             streams,
             left_out_covers,
             matroska: false,
-            video_origin,
+            origin,
         } => {
             let options = RemuxOptions {
                 interleave_packets: true,
                 rebuild_durations: true,
-                video_origin: *video_origin,
+                origin: *origin,
                 streams: Some(streams.clone()),
                 on_unsupported: OnUnsupported::Fail,
                 left_out_covers: left_out_covers.clone(),
@@ -2353,7 +2353,7 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_copy_origin_plans_only_one_iso_video() {
+    fn ordinary_copy_origin_plans_iso_audio_and_video() {
         let mut report = Report {
             streams: vec![Stream {
                 kind: StreamKind::Video,
@@ -2377,7 +2377,7 @@ mod tests {
                 .unwrap();
         let origin = Rational::new(2, 25).unwrap();
         assert!(matches!(plan(&command, &report, None),
-            Ok(Job::Remux { video_origin: Some(value), .. }) if value == origin));
+            Ok(Job::Remux { origin: Some(value), .. }) if value == origin));
         let set_start = |report: &mut Report, seconds| {
             report.format.retain(|(key, _)| *key != "start_time");
             report.format.push(("start_time", Value::Time(seconds)));
@@ -2385,10 +2385,7 @@ mod tests {
         set_start(&mut report, 0.0);
         assert!(matches!(
             plan(&command, &report, None),
-            Ok(Job::Remux {
-                video_origin: None,
-                ..
-            })
+            Ok(Job::Remux { origin: None, .. })
         ));
         set_start(&mut report, -0.08);
         assert!(matches!(
@@ -2397,10 +2394,12 @@ mod tests {
         ));
         set_start(&mut report, 0.08);
         report.streams.extend(report.streams.clone());
-        assert!(matches!(
-            plan(&command, &report, None),
-            Err(Refusal::NotNative(_))
-        ));
+        assert!(matches!(plan(&command, &report, None),
+            Ok(Job::Remux { origin: Some(value), .. }) if value == origin));
+        for (kind, native) in [(StreamKind::Audio, true), (StreamKind::Subtitle, false)] {
+            report.streams.last_mut().unwrap().kind = kind;
+            assert_eq!(plan(&command, &report, None).is_ok(), native, "{kind:?}");
+        }
         report.streams.truncate(1);
         report.streams.iter_mut().for_each(|stream| {
             stream

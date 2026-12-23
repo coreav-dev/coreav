@@ -46,7 +46,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let options = RemuxOptions {
-        video_origin: (choice & 4 != 0).then(|| match choice >> 6 {
+        origin: (choice & 4 != 0).then(|| match choice >> 6 {
             0 => Rational::new(1, 12).expect("nonzero denominator"),
             1 => Rational::new(2, 25).expect("nonzero denominator"),
             2 => Rational::from_int(0),

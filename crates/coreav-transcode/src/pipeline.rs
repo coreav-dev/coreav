@@ -911,7 +911,7 @@ fn execute<S: Source, W: Write>(
                     &RemuxOptions {
                         copied_audio_bit_rate: options.copied_audio_bit_rate,
                         interleave_packets: false,
-                        video_origin: None,
+                        origin: None,
                         rebuild_durations: false,
                         streams,
                         on_unsupported: OnUnsupported::Drop,

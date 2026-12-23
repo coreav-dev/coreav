@@ -1624,7 +1624,7 @@ fn run_remux(args: &RemuxArgs, metadata: Metadata) -> ExitCode {
     let options = RemuxOptions {
         copied_audio_bit_rate: None,
         interleave_packets: false,
-        video_origin: None,
+        origin: None,
         rebuild_durations: false,
         streams: args.streams.clone(),
         on_unsupported: if args.fail_on_unsupported {
