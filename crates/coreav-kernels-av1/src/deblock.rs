@@ -1,6 +1,8 @@
 //! The sample filtering process of the loop filter (section 7.14.6): the
 //! filter masks, the narrow filter and the wide filters across one edge.
 
+#[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+use crate::simd::Avx2;
 use crate::{BitDepth, Pixel, PlaneMut, round2};
 
 /// The edges one pass of the loop filter filters (section 7.14.1).
@@ -83,6 +85,14 @@ pub fn loop_filter_edge<P: Pixel>(
     };
     if !holds {
         return None;
+    }
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if let Some(avx2) = Avx2::detect() {
+        let at = (x, y);
+        let done = avx2.loop_filter_edge(plane, at, pass, reach, size, chroma, strength, bit_depth);
+        if done.is_some() {
+            return Some(());
+        }
     }
     let reach = reach as i64;
     for i in 0..4 {

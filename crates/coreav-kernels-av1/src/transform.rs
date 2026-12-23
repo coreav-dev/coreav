@@ -3,6 +3,12 @@
 //! its output to the prediction (step 3 of the reconstruct process,
 //! section 7.12.3).
 
+#[cfg(all(
+    target_arch = "x86_64",
+    not(feature = "scalar"),
+    any(feature = "test-support", not(feature = "conformance"))
+))]
+use crate::simd::Avx2;
 use crate::tables::{
     COS128_LOOKUP, SINPI_1_9, SINPI_2_9, SINPI_3_9, SINPI_4_9, TRANSFORM_ROW_SHIFT,
 };
@@ -91,7 +97,7 @@ impl TxSize {
 
 /// A 1D inverse transform.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     Dct,
     Adst,
     Identity,
@@ -229,12 +235,12 @@ fn require(value: i64, bits: u32) {
 fn require(_: i64, _: u32) {}
 
 /// `brev( numBits, x )`.
-fn brev(num_bits: u32, x: usize) -> usize {
+pub(crate) fn brev(num_bits: u32, x: usize) -> usize {
     (0..num_bits).fold(0, |t, i| t | (((x >> i) & 1) << (num_bits - 1 - i)))
 }
 
 /// `cos128( angle )`.
-fn cos128(angle: i32) -> i64 {
+pub(crate) fn cos128(angle: i32) -> i64 {
     let angle2 = (angle & 255) as usize;
     let at = |i: usize| i64::from(COS128_LOOKUP.get(i).copied().unwrap_or(0));
     match angle2 {
@@ -246,53 +252,28 @@ fn cos128(angle: i32) -> i64 {
 }
 
 /// `sin128( angle )`.
-fn sin128(angle: i32) -> i64 {
+pub(crate) fn sin128(angle: i32) -> i64 {
     cos128(angle - 64)
 }
 
-impl Butterfly {
-    fn get(&self, i: usize) -> i64 {
-        self.t.get(i).copied().unwrap_or(0)
-    }
-
-    fn set(&mut self, i: usize, v: i64) {
-        if let Some(t) = self.t.get_mut(i) {
-            *t = v;
-        }
-    }
-
-    /// `B( a, b, angle, flip, r )`.
-    fn b(&mut self, a: usize, b: usize, angle: i32, flip: bool) {
-        let (ta, tb) = (self.get(a), self.get(b));
-        let x = ta * cos128(angle) - tb * sin128(angle);
-        let y = ta * sin128(angle) + tb * cos128(angle);
-        let (x, y) = (round2(x, 12), round2(y, 12));
-        require(x, self.r);
-        require(y, self.r);
-        let (x, y) = if flip { (y, x) } else { (x, y) };
-        self.set(a, x);
-        self.set(b, y);
-    }
-
-    /// `H( a, b, flip, r )`.
-    fn h(&mut self, a: usize, b: usize, flip: bool, r: u32) {
-        let (a, b) = if flip { (b, a) } else { (a, b) };
-        let (x, y) = (self.get(a), self.get(b));
-        let max = (1i64 << (r - 1)) - 1;
-        let min = -(1i64 << (r - 1));
-        self.set(a, (x + y).clamp(min, max));
-        self.set(b, (x - y).clamp(min, max));
-    }
-
+/// The DCTs and the ADSTs of 8 and 16 points as methods of a type whose
+/// `t` is the array `T`, over its `get`, `set`, `b`, `h`, `minus` and
+/// `zero`: one sequence of butterflies for the scalar kernels and for the
+/// vector ones, whose elements are the `T` of several rows or columns.
+/// Each method gets the attributes given.
+macro_rules! butterfly_networks {
+    ($(#[$attribute:meta])*) => {
     /// The inverse DCT array permutation process (section 7.13.2.2).
+    $(#[$attribute])*
     fn dct_permutation(&mut self, n: u32) {
         let copy = self.t;
         for i in 0..1usize << n {
-            self.set(i, copy.get(brev(n, i)).copied().unwrap_or(0));
+            self.set(i, copy.get(brev(n, i)).copied().unwrap_or(self.zero()));
         }
     }
 
     /// The inverse DCT process (section 7.13.2.3).
+    $(#[$attribute])*
     fn dct(&mut self, n: u32, r: u32) {
         self.dct_permutation(n);
         let n = n as usize;
@@ -468,16 +449,18 @@ impl Butterfly {
     }
 
     /// The inverse ADST input array permutation process (section 7.13.2.4).
+    $(#[$attribute])*
     fn adst_input_permutation(&mut self, n: u32) {
         let n0 = 1usize << n;
         let copy = self.t;
         for i in 0..n0 {
             let idx = if i & 1 == 1 { i - 1 } else { n0 - i - 1 };
-            self.set(i, copy.get(idx).copied().unwrap_or(0));
+            self.set(i, copy.get(idx).copied().unwrap_or(self.zero()));
         }
     }
 
     /// The inverse ADST output array permutation process (section 7.13.2.5).
+    $(#[$attribute])*
     fn adst_output_permutation(&mut self, n: u32) {
         let n0 = 1usize << n;
         let copy = self.t;
@@ -487,10 +470,116 @@ impl Butterfly {
             let c = ((i >> 1) & 1) ^ ((i >> 2) & 1);
             let d = (i & 1) ^ ((i >> 1) & 1);
             let idx = ((d << 3) | (c << 2) | (b << 1) | a) >> (4 - n);
-            let v = copy.get(idx).copied().unwrap_or(0);
-            self.set(i, if i & 1 == 1 { -v } else { v });
+            let v = copy.get(idx).copied().unwrap_or(self.zero());
+            self.set(i, if i & 1 == 1 { self.minus(v) } else { v });
         }
     }
+
+    /// The inverse ADST8 process (section 7.13.2.7).
+    $(#[$attribute])*
+    fn adst8(&mut self, r: u32) {
+        self.adst_input_permutation(3);
+        for i in 0..4 {
+            self.b(2 * i, 2 * i + 1, 60 - 16 * i as i32, true);
+        }
+        for i in 0..4 {
+            self.h(i, 4 + i, false, r);
+        }
+        for i in 0..2 {
+            self.b(4 + 3 * i, 5 + i, 48 - 32 * i as i32, true);
+        }
+        for i in 0..2 {
+            for j in 0..2 {
+                self.h(4 * j + i, 2 + 4 * j + i, false, r);
+            }
+        }
+        for i in 0..2 {
+            self.b(2 + 4 * i, 3 + 4 * i, 32, true);
+        }
+        self.adst_output_permutation(3);
+    }
+
+    /// The inverse ADST16 process (section 7.13.2.8).
+    $(#[$attribute])*
+    fn adst16(&mut self, r: u32) {
+        self.adst_input_permutation(4);
+        for i in 0..8 {
+            self.b(2 * i, 2 * i + 1, 62 - 8 * i as i32, true);
+        }
+        for i in 0..8 {
+            self.h(i, 8 + i, false, r);
+        }
+        for i in 0..2 {
+            self.b(8 + 2 * i, 9 + 2 * i, 56 - 32 * i as i32, true);
+            self.b(13 + 2 * i, 12 + 2 * i, 8 + 32 * i as i32, true);
+        }
+        for i in 0..4 {
+            for j in 0..2 {
+                self.h(8 * j + i, 4 + 8 * j + i, false, r);
+            }
+        }
+        for i in 0..2 {
+            for j in 0..2 {
+                self.b(4 + 8 * j + 3 * i, 5 + 8 * j + i, 48 - 32 * i as i32, true);
+            }
+        }
+        for i in 0..2 {
+            for j in 0..4 {
+                self.h(4 * j + i, 2 + 4 * j + i, false, r);
+            }
+        }
+        for i in 0..4 {
+            self.b(2 + 4 * i, 3 + 4 * i, 32, true);
+        }
+        self.adst_output_permutation(4);
+    }
+    };
+}
+pub(crate) use butterfly_networks;
+
+impl Butterfly {
+    fn get(&self, i: usize) -> i64 {
+        self.t.get(i).copied().unwrap_or(0)
+    }
+
+    fn set(&mut self, i: usize, v: i64) {
+        if let Some(t) = self.t.get_mut(i) {
+            *t = v;
+        }
+    }
+
+    fn minus(&self, v: i64) -> i64 {
+        -v
+    }
+
+    fn zero(&self) -> i64 {
+        0
+    }
+
+    /// `B( a, b, angle, flip, r )`.
+    fn b(&mut self, a: usize, b: usize, angle: i32, flip: bool) {
+        let (ta, tb) = (self.get(a), self.get(b));
+        let x = ta * cos128(angle) - tb * sin128(angle);
+        let y = ta * sin128(angle) + tb * cos128(angle);
+        let (x, y) = (round2(x, 12), round2(y, 12));
+        require(x, self.r);
+        require(y, self.r);
+        let (x, y) = if flip { (y, x) } else { (x, y) };
+        self.set(a, x);
+        self.set(b, y);
+    }
+
+    /// `H( a, b, flip, r )`.
+    fn h(&mut self, a: usize, b: usize, flip: bool, r: u32) {
+        let (a, b) = if flip { (b, a) } else { (a, b) };
+        let (x, y) = (self.get(a), self.get(b));
+        let max = (1i64 << (r - 1)) - 1;
+        let min = -(1i64 << (r - 1));
+        self.set(a, (x + y).clamp(min, max));
+        self.set(b, (x - y).clamp(min, max));
+    }
+
+    butterfly_networks!();
 
     /// The inverse ADST4 process (section 7.13.2.6).
     fn adst4(&mut self) {
@@ -535,63 +624,6 @@ impl Butterfly {
         for (i, x) in x.into_iter().enumerate() {
             self.set(i, round2(x, 12));
         }
-    }
-
-    /// The inverse ADST8 process (section 7.13.2.7).
-    fn adst8(&mut self, r: u32) {
-        self.adst_input_permutation(3);
-        for i in 0..4 {
-            self.b(2 * i, 2 * i + 1, 60 - 16 * i as i32, true);
-        }
-        for i in 0..4 {
-            self.h(i, 4 + i, false, r);
-        }
-        for i in 0..2 {
-            self.b(4 + 3 * i, 5 + i, 48 - 32 * i as i32, true);
-        }
-        for i in 0..2 {
-            for j in 0..2 {
-                self.h(4 * j + i, 2 + 4 * j + i, false, r);
-            }
-        }
-        for i in 0..2 {
-            self.b(2 + 4 * i, 3 + 4 * i, 32, true);
-        }
-        self.adst_output_permutation(3);
-    }
-
-    /// The inverse ADST16 process (section 7.13.2.8).
-    fn adst16(&mut self, r: u32) {
-        self.adst_input_permutation(4);
-        for i in 0..8 {
-            self.b(2 * i, 2 * i + 1, 62 - 8 * i as i32, true);
-        }
-        for i in 0..8 {
-            self.h(i, 8 + i, false, r);
-        }
-        for i in 0..2 {
-            self.b(8 + 2 * i, 9 + 2 * i, 56 - 32 * i as i32, true);
-            self.b(13 + 2 * i, 12 + 2 * i, 8 + 32 * i as i32, true);
-        }
-        for i in 0..4 {
-            for j in 0..2 {
-                self.h(8 * j + i, 4 + 8 * j + i, false, r);
-            }
-        }
-        for i in 0..2 {
-            for j in 0..2 {
-                self.b(4 + 8 * j + 3 * i, 5 + 8 * j + i, 48 - 32 * i as i32, true);
-            }
-        }
-        for i in 0..2 {
-            for j in 0..4 {
-                self.h(4 * j + i, 2 + 4 * j + i, false, r);
-            }
-        }
-        for i in 0..4 {
-            self.b(2 + 4 * i, 3 + 4 * i, 32, true);
-        }
-        self.adst_output_permutation(4);
     }
 
     /// The inverse identity transform process (section 7.13.2.15).
@@ -703,6 +735,27 @@ pub fn inverse_transform_add<P: Pixel>(
     let col_clamp_range = (bd + 6).max(16);
     let col_min = -(1i64 << (col_clamp_range - 1));
     let col_max = (1i64 << (col_clamp_range - 1)) - 1;
+    // With `conformance` the scalar transforms run, which note what breaks
+    // the ranges, except where a test compares the two.
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(feature = "scalar"),
+        any(feature = "test-support", not(feature = "conformance"))
+    ))]
+    if !lossless
+        && let Some(avx2) = Avx2::detect()
+        && let Some(()) = avx2.inverse_transform_add(
+            plane,
+            (x, y),
+            (log2w, log2h),
+            tx_type.parts(),
+            row_shift,
+            dequant,
+            bit_depth,
+        )
+    {
+        return Some(());
+    }
     let mut residual = [0i64; 64 * 64];
     let mut t = Butterfly { t: [0; 64], r: 0 };
     for i in 0..h {

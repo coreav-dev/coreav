@@ -3,9 +3,10 @@
 
 use crate::tables::SUBPEL_FILTERS;
 use crate::{
-    BitDepth, Blend, CdefStrength, InterBlock, InterpFilter, Mask, Pixel, Plane, PlaneMut,
-    block_inter_prediction, cdef_direction, cdef_filter, difference_weight_mask, overlap_blend,
-    without_simd, write_compound, write_inter_intra, write_prediction,
+    BitDepth, Blend, CdefStrength, FilterSize, InterBlock, InterpFilter, Mask, Pass, Pixel, Plane,
+    PlaneMut, Strength, TxSize, TxType, block_inter_prediction, cdef_direction, cdef_filter,
+    difference_weight_mask, inverse_transform_add, loop_filter_edge, overlap_blend, without_simd,
+    write_compound, write_inter_intra, write_prediction,
 };
 
 pub(super) struct Random(u64);
@@ -267,6 +268,142 @@ fn cdef_equals_the_scalar_kernels() {
             cdef::<u8>(random, BitDepth::Eight);
             cdef::<u16>(random, BitDepth::Ten);
             cdef::<u16>(random, BitDepth::Twelve);
+        }
+    });
+}
+
+/// Whether the last transform kept every value in the range section 7.13.2
+/// requires, which the scalar kernels note with the `conformance` feature.
+fn conforming() -> bool {
+    #[cfg(feature = "conformance")]
+    return !crate::conformance_broken();
+    #[cfg(not(feature = "conformance"))]
+    true
+}
+
+/// Coefficients at the ends of their range in some, all or one of the
+/// first rows and columns; or, unless the caller can tell which transforms
+/// conform, few enough of them that all do.
+fn coefficients(random: &mut Random, (w, h): (usize, usize), bit_depth: BitDepth) -> Vec<i32> {
+    let mut left = if cfg!(feature = "conformance") {
+        i64::MAX
+    } else {
+        32 << bit_depth.bits()
+    };
+    let largest = 1i64 << random.range(1, 7 + i64::from(bit_depth.bits()));
+    let (columns, rows) = (random.range(1, w as i64), random.range(1, h as i64));
+    let sparse = random.pick(&[0, 1, 7, 60]);
+    let mut out = vec![0; w * h];
+    for (i, c) in out.iter_mut().enumerate() {
+        let (x, y) = ((i % w) as i64, (i / w) as i64);
+        if x < columns && y < rows && random.range(0, sparse) == 0 {
+            let v = random.range(-largest, largest - 1).clamp(-left, left);
+            left -= v.abs();
+            *c = v as i32;
+        }
+    }
+    out
+}
+
+fn transform<P: Pixel>(random: &mut Random, bit_depth: BitDepth) -> bool {
+    let (size, ty, w, h) = loop {
+        let size = TxSize::from_value(random.range(0, 18) as usize).unwrap();
+        let ty = TxType::from_value(random.range(0, 15) as usize).unwrap();
+        let (w, h) = size.log2();
+        let mut plane = [P::default(); 64 * 64];
+        let mut plane = PlaneMut::new(&mut plane, 64, 64, 64).unwrap();
+        if inverse_transform_add(&mut plane, 0, 0, size, ty, false, &[0; 1024], bit_depth).is_some()
+        {
+            break (size, ty, 1usize << w, 1usize << h);
+        }
+    };
+    let dequant = coefficients(random, (w.min(32), h.min(32)), bit_depth);
+    let (x, y) = (random.range(0, 20) as usize, random.range(0, 2) as usize);
+    let stride = x + w + random.range(0, 20) as usize;
+    let before = random.samples::<P>(stride * (y + h), bit_depth);
+    let run = || {
+        let mut data = before.clone();
+        let mut plane = PlaneMut::new(&mut data, stride, stride, y + h).unwrap();
+        inverse_transform_add(&mut plane, x, y, size, ty, false, &dequant, bit_depth).unwrap();
+        data
+    };
+    conforming();
+    let expected = without_simd(run);
+    if !conforming() {
+        return false;
+    }
+    assert!(
+        run() == expected,
+        "{size:?} {ty:?} {bit_depth:?} {dequant:?}"
+    );
+    true
+}
+
+#[cfg(any(feature = "test-support", not(feature = "conformance")))]
+#[test]
+fn inverse_transforms_equal_the_scalar_kernels() {
+    with_avx2(|random| {
+        let mut compared = 0;
+        for _ in 0..30000 {
+            compared += usize::from(transform::<u8>(random, BitDepth::Eight));
+            compared += usize::from(transform::<u16>(random, BitDepth::Eight));
+            compared += usize::from(transform::<u16>(random, BitDepth::Ten));
+        }
+        assert!(compared > 45000, "only {compared} transforms conform");
+    });
+}
+
+fn deblock<P: Pixel>(random: &mut Random, bit_depth: BitDepth) {
+    let size = random.pick(&[FilterSize::Four, FilterSize::Eight, FilterSize::Sixteen]);
+    let pass = random.pick(&[Pass::Vertical, Pass::Horizontal]);
+    let chroma = random.next() & 1 == 0;
+    let (x, y) = (random.range(7, 9) as usize, random.range(7, 9) as usize);
+    let (width, height) = (
+        x + random.range(7, 9) as usize,
+        y + random.range(7, 9) as usize,
+    );
+    let stride = width + random.range(0, 3) as usize;
+    let mut data = random.samples::<P>(stride * height, bit_depth);
+    // Samples close to each other, on which the wide filters run, a step at
+    // the edge, or any.
+    let shift = bit_depth.bits() - 8;
+    let step = random.pick(&[0, 0, 2, 9, 40]) << shift;
+    if random.range(0, 7) != 0 {
+        let (middle, reach) = (
+            random.range(0, bit_depth.max()),
+            random.pick(&[0, 1, 1, 2, 6]) << shift,
+        );
+        for (i, sample) in data.iter_mut().enumerate() {
+            let past = match pass {
+                Pass::Vertical => i % stride >= x,
+                Pass::Horizontal => i / stride >= y,
+            };
+            let near = middle + random.range(-reach, reach) / 2;
+            *sample = P::clip(near + if past { step } else { 0 }, bit_depth);
+        }
+    }
+    let any = |random: &mut Random| random.range(0, 255) as u8;
+    let strength = Strength {
+        limit: random.pick(&[1, 5, 20, 63, 255]),
+        blimit: any(random),
+        thresh: random.pick(&[0, 1, 3, 255]),
+    };
+    let context = format!("{size:?} {pass:?} chroma {chroma} {strength:?} {bit_depth:?}");
+    same(&context, || {
+        let mut data = data.clone();
+        let mut plane = PlaneMut::new(&mut data, stride, width, height).unwrap();
+        loop_filter_edge(&mut plane, x, y, pass, size, chroma, strength, bit_depth).unwrap();
+        data
+    });
+}
+
+#[test]
+fn deblocking_equals_the_scalar_kernel() {
+    with_avx2(|random| {
+        for _ in 0..100_000 {
+            deblock::<u8>(random, BitDepth::Eight);
+            deblock::<u16>(random, BitDepth::Ten);
+            deblock::<u16>(random, BitDepth::Twelve);
         }
     });
 }

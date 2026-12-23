@@ -12,9 +12,11 @@ use crate::sealed::{Samples, SamplesMut};
 
 mod blend;
 mod cdef;
+mod deblock;
 mod inter;
 #[cfg(test)]
 mod tests;
+mod transform;
 
 /// Proof that the CPU has AVX2: only [`Avx2::detect`] makes one.
 #[derive(Clone, Copy)]
@@ -141,6 +143,36 @@ fn store_quarter<T: Word>(s: &mut [T], at: usize, v: __m128i) {
     }
 }
 
+/// The 4 samples of `s` from `at`, each in 16 bits; zeros when they are not
+/// all inside.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn load_four<P: Pixel>(s: &[P], at: usize) -> __m128i {
+    match P::samples(s) {
+        Samples::Eight(s) => {
+            let four = s.get(at..).and_then(|s| s.first_chunk());
+            let four = i32::from_le_bytes(four.copied().unwrap_or_default());
+            _mm_cvtepu8_epi16(_mm_cvtsi32_si128(four))
+        }
+        Samples::High(s) => load_quarter(s, at),
+    }
+}
+
+/// Sets the 4 samples of `s` from `at` to the low 4 values of `v`, each 0 to
+/// the largest sample; nothing when they are not all inside.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn store_four<P: Pixel>(s: &mut [P], at: usize, v: __m128i) {
+    match P::samples_mut(s) {
+        SamplesMut::Eight(s) => {
+            if let Some(to) = s.get_mut(at..).and_then(|s| s.first_chunk_mut()) {
+                *to = _mm_cvtsi128_si32(_mm_packus_epi16(v, v)).to_le_bytes();
+            }
+        }
+        SamplesMut::High(s) => store_quarter(s, at, v),
+    }
+}
+
 /// The 16 samples of `s` from `at`, each in 16 bits.
 #[inline]
 #[target_feature(enable = "avx2")]
@@ -194,6 +226,13 @@ fn store_row<P: Pixel>(s: &mut [P], v: __m256i) {
             }
         },
     }
+}
+
+/// `Clip1( v )` with `max` the largest sample.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn clip(v: __m256i, max: __m256i) -> __m256i {
+    _mm256_min_epi16(_mm256_max_epi16(v, _mm256_setzero_si256()), max)
 }
 
 #[inline]

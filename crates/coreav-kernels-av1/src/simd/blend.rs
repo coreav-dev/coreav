@@ -5,7 +5,7 @@
 
 use core::arch::x86_64::*;
 
-use super::{Avx2, copy, load, load_row, store_row};
+use super::{Avx2, clip, copy, load, load_row, store_row};
 use crate::{BitDepth, Blend, Mask, Pixel, PlaneMut};
 
 /// The columns written at once.
@@ -126,13 +126,6 @@ impl Pred<'_> {
 #[target_feature(enable = "avx2")]
 fn narrow([low, high]: [__m256i; 2]) -> __m256i {
     _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packs_epi32(low, high))
-}
-
-/// `Clip1( v )` with `max` the largest sample.
-#[inline]
-#[target_feature(enable = "avx2")]
-fn clip(v: __m256i, max: __m256i) -> __m256i {
-    _mm256_min_epi16(_mm256_max_epi16(v, _mm256_setzero_si256()), max)
 }
 
 #[inline]
