@@ -1,0 +1,86 @@
+"""Current fixture CI policy for whole MP4 and MOV copies of a video with a
+timecode. Never use this adapter to judge a frozen round.
+
+The registered oracle takes the timecode track an ffmpeg copy has for a stream
+too many. Here that track must be the pinned ffmpeg's, and the copy without it
+is judged as every other one.
+"""
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+
+import copy_check
+import late_copy_ci
+
+PARENTS = (b'moov', b'trak')
+
+
+def has_timecode(stream):
+    return stream.get('codec_type') == 'video' and 'timecode' in stream.get('tags', {})
+
+
+def applies(record, tools):
+    detail = record.get('detail')
+    if (not isinstance(detail, dict) or 'streams' not in detail or record.get('job') in ('clip', 'split', 'join')
+            or record['source'].endswith(copy_check.MATROSKA)):
+        return False
+    kept = {s['stream_index'] for s in detail['streams']}
+    return any(s['index'] in kept and has_timecode(s)
+               for s in copy_check.streams(tools['ffprobe'], record['source']) or [])
+
+
+def description(ffprobe, path):
+    """Every field of the timecode tracks, their packets but for the place in
+    the file, and the tags they give the other streams and the file."""
+    done = subprocess.run([ffprobe, '-v', 'error', '-of', 'json', '-show_streams', '-show_format', '-show_packets',
+                           '-show_data_hash', 'SHA256', str(path)], capture_output=True, timeout=copy_check.TIMEOUT,
+                          check=True)
+    shown = json.loads(done.stdout)
+    tracks = [s for s in shown['streams'] if s.get('codec_tag_string') == 'tmcd']
+    indexes = {s['index'] for s in tracks}
+    return {'tracks': tracks,
+            'packets': [{k: v for k, v in p.items() if k != 'pos'} for p in shown['packets']
+                        if p['stream_index'] in indexes],
+            'tags': [s.get('tags', {}).get('timecode') for s in shown['streams']],
+            'file': shown['format'].get('tags', {}).get('timecode')}
+
+
+def without_timecode(data):
+    """The file with its timecode tracks and the references to them as free
+    space, so that no other byte moves."""
+    data = bytearray(data)
+
+    def boxes(at, end):
+        while at + 8 <= end:
+            size = int.from_bytes(data[at:at + 4], 'big')
+            if size == 1:
+                size = int.from_bytes(data[at + 8:at + 16], 'big')
+            if size < 8 or at + size > end:
+                raise ValueError('stage=timecode_copy_boxes')
+            yield at, at + size, bytes(data[at + 4:at + 8])
+            at += size
+
+    def visit(at, end):
+        for start, stop, kind in boxes(at, end):
+            if kind == b'trak' and b'hdlr' in data[start:stop] and data[
+                    data.index(b'hdlr', start, stop) + 12:][:4] == b'tmcd' or kind == b'tref':
+                data[start + 4:start + 8] = b'free'
+            elif kind in PARENTS:
+                visit(start + 8, stop)
+
+    visit(0, len(data))
+    return bytes(data)
+
+
+def problems(record, tools, oracle):
+    with tempfile.TemporaryDirectory(prefix='timecode-copy-ci-') as temporary:
+        name = Path(record['output']).name
+        reference, rest = Path(temporary) / f'reference-{name}', Path(temporary) / name
+        late_copy_ci.pinned_copy(record, tools, reference)
+        ours, theirs = (description(tools['ffprobe'], path) for path in (record['output'], reference))
+        found = [f'timecode {key}: {ours[key]}, ffmpeg {theirs[key]}' for key in ours if ours[key] != theirs[key]]
+        if not ours['tracks']:
+            found.append('no timecode track')
+        rest.write_bytes(without_timecode(Path(record['output']).read_bytes()))
+        return found + oracle({**record, 'output': str(rest)}, tools)

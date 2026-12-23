@@ -26,9 +26,10 @@ def applies(record, tools):
             and copy_check.start_time(tools['ffprobe'], record['source']) > 0)
 
 
-def pinned_copy(record, tools, target):
-    args = [record.get('input', record['source']) if a == 'INPUT' else str(target) if a == 'OUTPUT' else a
-            for a in record['args']]
+def pinned_copy(record, tools, target, options=()):
+    args = []
+    for a in record['args']:
+        args += [record.get('input', record['source'])] if a == 'INPUT' else [*options, str(target)] if a == 'OUTPUT' else [a]
     done = subprocess.run([tools['ffmpeg'], '-nostdin', '-v', 'error', *args], capture_output=True,
                           timeout=copy_check.TIMEOUT, check=False)
     if done.returncode != 0 or not target.is_file():
@@ -91,5 +92,6 @@ def problems(record, tools):
         result.append('the copy of a late file keeps its times')
     with tempfile.TemporaryDirectory(prefix='late-copy-ci-') as temporary:
         reference = Path(temporary) / Path(record['output']).name
-        pinned_copy(record, tools, reference)
+        # timecode_copy_ci judges a timecode track and takes it out of the output first.
+        pinned_copy(record, tools, reference, ('-write_tmcd', '0'))
         return result + time_problems(record['output'], reference, tools)

@@ -88,6 +88,8 @@ The differences from FFmpeg:
 - A negative timecode is left out. FFmpeg writes it without its sign.
 - `coreav ffprobe` does not read the timecode of a fragmented file, so its copy has none.
 
+The registered packet-copy oracle counts the track as a stream too many and stays as it is. Current writer CI requires the track to equal the pinned FFmpeg's and judges the rest of the copy as before (`tools/compat-corpus/timecode_copy_ci.py`).
+
 ## The shared writer (`mux`)
 
 `Muxer` writes an MP4 file whose samples are copied from elsewhere, in two
