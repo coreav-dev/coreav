@@ -15,7 +15,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-coreav-kernels-av1 = { path = "..", features = ["conformance", "test-support"] }
+coreav-kernels-av1 = { path = "..", features = ["test-support"] }
 
 [[bin]]
 name = "inter"

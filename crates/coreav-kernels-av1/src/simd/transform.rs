@@ -3,11 +3,10 @@
 //!
 //! The transforms of the columns, and at 8 bits those of the rows, are in
 //! 16-bit elements: the clamping range of both is 16 bits, so the clamps of
-//! `H` are saturating additions, and section 7.13.2 requires every other
-//! value stored in `T` to fit. At 10 bits the rows have 18 bits and are in
-//! 32-bit elements. A stream that breaks that requirement, whose output the
-//! specification does not define, can get other samples than from the scalar
-//! kernel.
+//! `H` are saturating additions. Section 7.13.2 requires every other value
+//! stored in `T` to fit; one that does not, for which the specification
+//! defines no output, saturates as in the scalar kernel. At 10 bits the rows
+//! have 18 bits and are in 32-bit elements, which hold every value.
 
 use core::arch::x86_64::*;
 

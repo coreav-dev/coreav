@@ -547,7 +547,19 @@ impl Butterfly {
     }
 
     fn minus(&self, v: i64) -> i64 {
-        -v
+        self.stored(-v)
+    }
+
+    /// `v` as `T` holds it. In a transform with a 16-bit range a value
+    /// outside it saturates. Section 7.13.2 has no such value in a
+    /// conforming stream and defines no output for another one; this gives
+    /// every kernel the same.
+    fn stored(&self, v: i64) -> i64 {
+        if self.r == 16 {
+            v.clamp(i64::from(i16::MIN), i64::from(i16::MAX))
+        } else {
+            v
+        }
     }
 
     /// `B( a, b, angle, flip, r )`.
@@ -559,8 +571,8 @@ impl Butterfly {
         require(x, self.r);
         require(y, self.r);
         let (x, y) = if flip { (y, x) } else { (x, y) };
-        self.set(a, x);
-        self.set(b, y);
+        self.set(a, self.stored(x));
+        self.set(b, self.stored(y));
     }
 
     /// `H( a, b, flip, r )`.
@@ -629,7 +641,7 @@ impl Butterfly {
             require(*v, self.r + 12);
         }
         for (i, x) in x.into_iter().enumerate() {
-            self.set(i, round2(x, 12));
+            self.set(i, self.stored(round2(x, 12)));
         }
     }
 
