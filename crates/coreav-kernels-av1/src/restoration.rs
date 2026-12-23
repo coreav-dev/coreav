@@ -33,7 +33,10 @@ impl<P: Pixel> Source<'_, P> {
     /// inside both planes.
     fn holds(&self) -> bool {
         let (w, h) = (self.plane_end_x + 1, self.plane_end_y + 1);
-        self.curr.holds(0, 0, w, h) && self.cdef.holds(0, 0, w, h)
+        self.curr.holds(0, 0, w, h)
+            && self.cdef.holds(0, 0, w, h)
+            && self.stripe_start_y <= self.plane_end_y as isize + 2
+            && self.stripe_end_y >= -2
     }
 
     /// `get_source_sample( plane, x, y )`.

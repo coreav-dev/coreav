@@ -541,11 +541,14 @@ fn restoration<P: Pixel>(random: &mut Random, bit_depth: BitDepth) {
         stripe_start_y,
         stripe_end_y: (block.y + h) as isize - 1 + random.pick(&[-2, 0, 1, 2, 3, 30]),
     };
+    let read_inside =
+        stripe_start_y <= source.plane_end_y as isize + 2 && source.stripe_end_y >= -2;
     let ends = (source.plane_end_x, source.plane_end_y, source.stripe_end_y);
     let context = format!("{block:?} to {ends:?} from {stripe_start_y} {bit_depth:?}");
     let restored = |f: &dyn Fn(&mut PlaneMut<'_, P>) -> Option<()>| {
         let mut data = vec![P::default(); stride * height];
-        f(&mut PlaneMut::new(&mut data, stride, width, height).unwrap()).unwrap();
+        let done = f(&mut PlaneMut::new(&mut data, stride, width, height).unwrap());
+        assert_eq!(done.is_some(), read_inside, "{context}");
         data
     };
     let coeffs = [(); 2].map(|()| {
