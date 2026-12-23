@@ -3,7 +3,8 @@
 //!
 //! ```text
 //! cargo run --release -p coreav-av1 --example framemd5 -- [--annexb]
-//!     [--operating-point N] [--all-layers] [--no-film-grain] STREAM
+//!     [--operating-point N] [--all-layers] [--no-film-grain] [--decode-only]
+//!     STREAM
 //! ```
 //!
 //! The stream is IVF, a length-delimited bitstream (Annex B) with
@@ -12,7 +13,9 @@
 //! point (`choose_operating_point( )`, default 0). Of each temporal unit the
 //! decoder outputs its last shown frame, which is the highest spatial layer
 //! of the operating point (7.18.1), or with `--all-layers` every shown
-//! frame. `--no-film-grain` outputs frames without their film grain.
+//! frame. `--no-film-grain` outputs frames without their film grain;
+//! `--decode-only` decodes and prints only the `output` lines, of nothing,
+//! for timing.
 //!
 //! Lines: `operating-points N` for each sequence header that starts a coded
 //! video sequence with `operating_points_cnt_minus_1 + 1` other than the
@@ -39,6 +42,7 @@ struct Options {
     operating_point: usize,
     all_layers: bool,
     film_grain: bool,
+    decode_only: bool,
 }
 
 struct Output<'w, W: Write> {
@@ -202,7 +206,9 @@ fn decode<W: Write>(
                     Ok(obu) => obu,
                     Err(e) => return Ok(Err(e)),
                 };
-                output.obu(obu, &parser, options.all_layers)?;
+                if !options.decode_only {
+                    output.obu(obu, &parser, options.all_layers)?;
+                }
             }
             output.end_unit()?;
         }
@@ -225,7 +231,9 @@ fn decode<W: Write>(
                 output.unit = delimiters;
                 delimiters += 1;
             }
-            output.obu(obu, &parser, options.all_layers)?;
+            if !options.decode_only {
+                output.obu(obu, &parser, options.all_layers)?;
+            }
             rest = rest.get(used..).unwrap_or_default();
         }
         output.end_unit()?;
@@ -239,6 +247,7 @@ fn main() -> ExitCode {
         operating_point: 0,
         all_layers: false,
         film_grain: true,
+        decode_only: false,
     };
     let mut path = None;
     let mut args = std::env::args_os().skip(1);
@@ -247,6 +256,7 @@ fn main() -> ExitCode {
             Some("--annexb") => options.annexb = true,
             Some("--all-layers") => options.all_layers = true,
             Some("--no-film-grain") => options.film_grain = false,
+            Some("--decode-only") => options.decode_only = true,
             Some("--operating-point") => match args.next().and_then(|n| n.to_str()?.parse().ok()) {
                 Some(op) => options.operating_point = op,
                 None => path = None,
@@ -256,7 +266,8 @@ fn main() -> ExitCode {
     }
     let Some(path) = path else {
         eprintln!(
-            "usage: framemd5 [--annexb] [--operating-point N] [--all-layers] [--no-film-grain] STREAM"
+            "usage: framemd5 [--annexb] [--operating-point N] [--all-layers] [--no-film-grain] \
+             [--decode-only] STREAM"
         );
         return ExitCode::from(2);
     };
