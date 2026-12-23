@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import sys
 import tempfile
 import unittest
@@ -53,6 +54,23 @@ class Scope(unittest.TestCase):
         self.assertEqual(self.judge([]), ['the copy of a late file keeps its times'])
 
 
+def edit_list(data, track):
+    """The position of a track's version 0 edit list box."""
+    def child(start, end, kind, nth=0):
+        while start < end:
+            size = int.from_bytes(data[start:start + 4], 'big')
+            if data[start + 4:start + 8] == kind:
+                if nth == 0:
+                    return start, start + size
+                nth -= 1
+            start += size
+        raise ValueError(kind)
+    at, end = child(0, len(data), b'moov')
+    for kind, nth in ((b'trak', track), (b'edts', 0), (b'elst', 0)):
+        at, end = child(at + 8, end, kind, nth)
+    return at
+
+
 @unittest.skipUnless(os.environ.get('COREAV_CURRENT_CI_ORACLE') == '1', 'needs generated current-CI records')
 class GeneratedRecords(unittest.TestCase):
     @classmethod
@@ -80,6 +98,27 @@ class GeneratedRecords(unittest.TestCase):
                     Path(changed['output']).write_bytes(data)
                 with self.subTest(output=name):
                     self.assertTrue(flac_concat_ci.current_oracle(changed, self.tools))
+
+    def test_a_copy_with_a_damaged_edit_list_fails(self):
+        import remux_check
+        source = Path(self.record['output'])
+        original = source.read_bytes()
+        clock = remux_check.movie_header(str(source))[0]
+        with tempfile.TemporaryDirectory() as temporary:
+            for track in range(remux_check.trak_count(str(source))):
+                length, media_time, rate = remux_check.trak_fields(str(source), track)['edits'][-1]
+                stored = struct.pack('>Iii', length, media_time, rate)
+                at = edit_list(original, track) + 16 + 12 * (len(remux_check.trak_fields(str(source), track)['edits']) - 1)
+                self.assertEqual(original[at:at + 12], stored)
+                for fault in ((length, media_time, 0), (length, media_time, rate // 2),
+                              (length, media_time + 1, rate), (length + 10 * clock, media_time, rate),
+                              (length - clock // 100, media_time, rate)):
+                    with self.subTest(track=track, edit=fault):
+                        changed = copy.deepcopy(self.record)
+                        changed['output'] = str(Path(temporary) / 'fault.mp4')
+                        Path(changed['output']).write_bytes(
+                            original[:at] + struct.pack('>Iii', *fault) + original[at + 12:])
+                        self.assertTrue(flac_concat_ci.current_oracle(changed, self.tools))
 
 
 if __name__ == '__main__':

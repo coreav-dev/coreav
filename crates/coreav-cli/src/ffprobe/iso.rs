@@ -2405,32 +2405,41 @@ fn extradata_size(track: &Track) -> Option<usize> {
 }
 
 /// The format's start and duration in microseconds, as `ffprobe` counts
-/// them from the streams: every known start contributes. The latest ancillary
-/// end extends the audio/video end only when it is less than one second later.
+/// them from the streams. The earliest ancillary start comes before the first
+/// audio/video start only when it is less than one second earlier, and the
+/// latest ancillary end extends the audio/video end only when it is less than
+/// one second later.
 /// Each start and duration is rounded to microseconds before taking the bounds.
 fn output_span(
     streams: &[(StreamKind, i64, Option<i64>, Option<i64>)],
 ) -> (Option<i64>, Option<i64>) {
-    let mut first: Option<i64> = None;
+    let mut av_start: Option<i64> = None;
+    let mut other_start: Option<i64> = None;
     let mut av_end: Option<i64> = None;
     let mut other_end: Option<i64> = None;
     for (kind, timescale, start, duration) in streams {
         let Some(start) = start.and_then(|s| us(s, *timescale)) else {
             continue;
         };
-        first = Some(first.map_or(start, |f| f.min(start)));
+        let (first, last) = if matches!(kind, StreamKind::Video | StreamKind::Audio) {
+            (&mut av_start, &mut av_end)
+        } else {
+            (&mut other_start, &mut other_end)
+        };
+        *first = Some(first.map_or(start, |f| f.min(start)));
         if let Some(end) = duration
             .and_then(|d| us(d, *timescale))
             .and_then(|d| start.checked_add(d))
         {
-            let last = if matches!(kind, StreamKind::Video | StreamKind::Audio) {
-                &mut av_end
-            } else {
-                &mut other_end
-            };
             *last = Some(last.map_or(end, |l| l.max(end)));
         }
     }
+    let first = match (av_start, other_start) {
+        (Some(av), Some(other)) if i128::from(other) > i128::from(av) - 1_000_000 => {
+            Some(av.min(other))
+        }
+        (av, other) => av.or(other),
+    };
     let last = match (av_end, other_end) {
         (Some(av), Some(other)) if i128::from(other) < i128::from(av) + 1_000_000 => {
             Some(av.max(other))
@@ -4351,6 +4360,31 @@ mod tests {
                     "{kind:?} {start} {duration}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn format_span_ignores_ancillary_starts_a_second_or_more_ahead() {
+        for (av, others, expected) in [
+            (500, [0, 0], 0),
+            (999, [0, 0], 0),
+            (1000, [0, 0], 1000),
+            (1500, [0, 700], 1500),
+            (1500, [700, 0], 1500),
+            (1500, [700, 800], 700),
+            (500, [700, 800], 500),
+        ] {
+            let [near, far] = others;
+            assert_eq!(
+                output_span(&[
+                    (StreamKind::Subtitle, 1000, Some(near), None),
+                    (StreamKind::Video, 1000, Some(av), None),
+                    (StreamKind::Data, 1000, Some(far), None),
+                ])
+                .0,
+                Some(expected * 1000),
+                "{av} {others:?}"
+            );
         }
     }
 

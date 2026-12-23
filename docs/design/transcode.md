@@ -975,8 +975,9 @@ own writer adapter.
 encoder defaults are the same as for video transcodes. The standalone
 `coreav transcode` command still requires video.
 
-The output starts at the input's start time, the time its first stream
-starts, selected or not, as with `ffmpeg`. Audio that starts later keeps the
+The output starts at the input's start time, the time its first audio or
+video stream starts, selected or not, or a subtitle or data stream less than
+a second before it, as with `ffmpeg`. Audio that starts later keeps the
 rest of its delay as an empty edit in MP4 and M4A, before the edit that
 removes the encoder's delay, so the first sample is presented at its own
 time. FFmpeg presents the encoder's delay as sound there and states a start

@@ -4019,12 +4019,72 @@ fn copies_of_late_files_match_the_pinned_ffmpeg() {
             assert!(observed(&mine)[0].contains("format|start_time=0.000000"));
         }
     }
+    std::fs::write(
+        dir.join("subtitle.srt"),
+        "1\n00:00:00,000 --> 00:00:01,000\ntext\n",
+    )
+    .unwrap();
+    for (delay, first) in [("0.5", "0.000000"), ("1.5", "1.47")] {
+        let file = format!("subtitle-{delay}.mp4");
+        let sources = ["-itsoffset", delay, "-i", "zero.mp4", "-i", "subtitle.srt"];
+        let muxed = ["-map", "0", "-map", "1", "-c", "copy", "-c:s", "mov_text"];
+        run(
+            &[&sources[..], &muxed, &["-copyts"], &clock].concat(),
+            &file,
+        );
+        let start = ["-show_entries", "format=start_time", "-of", "csv=p=0"];
+        let start = [&start[..], &[&file]].concat();
+        let printed = stdout(&ffprobe_bin, &start);
+        assert!(printed.starts_with(first), "{file}: {printed}");
+        let mine = Command::new(bin())
+            .args(["ffprobe", "-v", "error"])
+            .args(&start)
+            .current_dir(&*dir)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8(mine.stdout).unwrap(), printed, "{file}");
+        for (n, case) in [
+            &["-i", &file, "-map", "0:v"][..],
+            &["-i", &file, "-map", "0:a"],
+            &["-i", &file, "-map", "0:v", "-map", "0:a"],
+            &["-i", &file, "-i", "zero.mp4", "-map", "0:v", "-map", "1:a"],
+            &["-i", "zero.mp4", "-i", &file, "-map", "0:v", "-map", "1:a"],
+        ]
+        .iter()
+        .enumerate()
+        {
+            let (mine, theirs) = (
+                format!("{delay}-{n}-coreav.mp4"),
+                format!("{delay}-{n}-ffmpeg.mp4"),
+            );
+            let copy = [case, &["-c", "copy"][..]].concat();
+            run(&copy, &theirs);
+            let result = Command::new(bin())
+                .args(["ffmpeg", "-v", "error"])
+                .args(&copy)
+                .arg(&mine)
+                .current_dir(&*dir)
+                .env("COREAV_FALLBACK", "none")
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{case:?}: {result:?}");
+            assert_eq!(observed(&mine), observed(&theirs), "{case:?}");
+        }
+    }
     let timecode = ["-i", "late.mp4", "-c", "copy", "-copyts"];
     run(
         &[&timecode[..], &clock, &["-timecode", "01:00:00:00"]].concat(),
         "timecode.mp4",
     );
-    for (video, audio) in [("timecode.mp4", "zero.mp4"), ("zero.mp4", "timecode.mp4")] {
+    run(
+        &["-i", "zero.mp4", "-c", "copy", "-timecode", "01:00:00:00"],
+        "zero-timecode.mp4",
+    );
+    for (video, audio) in [
+        ("timecode.mp4", "zero.mp4"),
+        ("zero.mp4", "timecode.mp4"),
+        ("zero-timecode.mp4", "late.mp4"),
+    ] {
         let result = Command::new(bin())
             .args(["ffmpeg", "-v", "error", "-i", video, "-i", audio])
             .args(["-map", "0:v", "-map", "1:a", "-c", "copy", "refused.mp4"])
@@ -4034,7 +4094,7 @@ fn copies_of_late_files_match_the_pinned_ffmpeg() {
             .unwrap();
         let error = String::from_utf8_lossy(&result.stderr);
         assert!(!result.status.success(), "{video} {audio}");
-        assert!(error.contains("a late input with a timecode"), "{error}");
+        assert!(error.contains("a timecode in several inputs"), "{error}");
         assert!(!dir.join("refused.mp4").exists());
     }
 }

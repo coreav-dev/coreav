@@ -219,6 +219,68 @@ fn lossless_outputs_have_no_silence_before_late_audio() {
 }
 
 #[test]
+fn a_subtitle_less_than_a_second_ahead_sets_the_files_start() {
+    let fixture = fixture("subtitle");
+    let dir = &fixture.0;
+    std::fs::write(
+        dir.join("text.srt"),
+        "1\n00:00:00,000 --> 00:00:01,000\ntext\n",
+    )
+    .unwrap();
+    for (delay, placed) in [("0.5", 0.5), ("1.5", 0.0)] {
+        let source = format!("subtitle-{delay}.mp4");
+        ffmpeg(
+            dir,
+            &[
+                "-itsoffset",
+                delay,
+                "-i",
+                "clean.mp4",
+                "-i",
+                "text.srt",
+                "-map",
+                "0",
+                "-map",
+                "1",
+                "-c",
+                "copy",
+                "-c:s",
+                "mov_text",
+                "-copyts",
+                &source,
+            ],
+        );
+        for (options, output) in [
+            (&["-t", "2", "-map_metadata", "-1"][..], "wav"),
+            (&["-map_metadata", "-1"], "wav"),
+            (&["-c:a", "pcm_s16le"], "avi"),
+            (&["-c:a", "aac", "-map_metadata", "-1"], "m4a"),
+        ] {
+            let case = format!("{source} {options:?} {output}");
+            let (mine, theirs) = (format!("mine.{output}"), format!("theirs.{output}"));
+            let command = [&["-i", &source, "-map", "0:a"], options].concat();
+            let result = native(dir, &[&command[..], &[&mine]].concat());
+            assert!(result.status.success(), "{case}: {result:?}");
+            ffmpeg(dir, &[&command[..], &[&theirs]].concat());
+            if output == "m4a" {
+                assert_eq!(start(dir, &mine), placed, "{case}");
+                let theirs = start(dir, &theirs);
+                assert!(
+                    (theirs - placed).abs() <= 1024.0 / RATE as f64 + 1e-6,
+                    "{case}: {theirs}"
+                );
+            } else {
+                // FFmpeg's AVI drops the delay; this one holds it as silence.
+                let silence = if output == "avi" { placed } else { 0.0 };
+                let mut expected = vec![0; 2 * (silence * RATE as f64) as usize];
+                expected.extend(samples(dir, &theirs));
+                assert!(samples(dir, &mine) == expected, "{case}");
+            }
+        }
+    }
+}
+
+#[test]
 fn encoded_outputs_place_late_audio_after_the_files_start() {
     let fixture = fixture("encoded");
     let dir = &fixture.0;

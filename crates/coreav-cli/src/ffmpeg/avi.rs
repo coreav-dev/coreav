@@ -119,7 +119,7 @@ pub(super) fn job(
     }
     Ok(Job::Avi {
         streams: jobs,
-        start: super::input_start(report),
+        start: super::copy_origin(report),
     })
 }
 
