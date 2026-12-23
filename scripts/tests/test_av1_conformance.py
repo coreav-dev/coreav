@@ -97,11 +97,24 @@ class Frames(unittest.TestCase):
         self.assertEqual(av1_conformance.unit_offsets(annexb, True), [0, 4, 6])
         self.assertEqual(av1_conformance.segments(annexb, True, [0, 1]), [annexb[:4], annexb[4:]])
 
-    def test_frames_differ_in_count_or_any_field(self):
-        a = [(8, 8, 'yuv420p', 'x')]
+    def test_equal_frames_and_frames_without_an_md5(self):
+        a = [(8, 8, 'yuv420p', 'x'), (8, 8, 'yuv420p', 'y')]
         self.assertEqual(av1_conformance.compare_frames(a, a), [])
-        self.assertEqual(len(av1_conformance.compare_frames(a, a + a)), 1)
-        self.assertEqual(len(av1_conformance.compare_frames(a, [(8, 8, 'yuv420p', 'y')])), 1)
+        self.assertEqual(av1_conformance.compare_frames(a, [(8, 8, 'yuv420p', None)] * 2), [])
+        self.assertFalse(self.recordable(av1_conformance.compare_frames(a, [(8, 9, 'yuv420p', None)] * 2)))
+
+    def test_an_omission_needs_every_other_frame_equal(self):
+        a = [(8, 8, 'yuv420p', c) for c in 'abcde']
+        omits = av1_conformance.compare_frames(a, a[:1] + a[2:])
+        self.assertEqual(omits, ["the oracle omits output frame 1 of 5: (8, 8, 'yuv420p', 'b')"])
+        self.assertEqual(len(av1_conformance.compare_frames(a, a[1:4])), 2)
+        for theirs in (a[:1] + a[2:4] + [(8, 8, 'yuv420p', 'z')], a + a[:1], a[::-1], a[:4] + [(8, 8, 'gray', 'e')]):
+            problems = av1_conformance.compare_frames(a, theirs)
+            self.assertEqual(len(problems), 1)
+            self.assertFalse(self.recordable(problems))
+
+    def recordable(self, problems):
+        return all(p.startswith((av1_conformance.OMITS, av1_conformance.NO_MD5)) for p in problems)
 
 
 class Oracle(unittest.TestCase):
@@ -113,42 +126,87 @@ class Oracle(unittest.TestCase):
 
 
 class Report(unittest.TestCase):
-    def report(self, results, divergences):
+    OMITS = av1_conformance.OMITS + '3 of 9'
+    PLAN = {'source': av1_conformance.SOURCE, 'streams': [
+        {'group': 'g', 'stream': f's{i}', 'error': i == 5, 'member': ['m', 0, 0, 0, 1000 + i, 0],
+         'configurations': [{'command': 'c.sh', 'operating_point': 0}, {'command': 'd.sh', 'operating_point': 1}]}
+        for i in range(6)]}
+
+    def shards(self, select=None, split=2, problems=None):
+        """The shard results of PLAN; `problems` by stream and operating
+        point."""
+        assignment = av1_conformance.shard_of(self.PLAN['streams'], split)
+        shards = [{'shard': i, 'shards': split, 'select': select, 'results': []} for i in range(split)]
+        for s in self.PLAN['streams']:
+            if select and select not in f'{s["group"]}/{s["stream"]}':
+                continue
+            for op, c in enumerate(s['configurations'][:1 if s['error'] else 2]):
+                shards[assignment[('g', s['stream'])]]['results'].append(
+                    {'group': 'g', 'stream': s['stream'], 'command': c['command'], 'variant': f'op {op}', 'frames': 2,
+                     'problems': (problems or {}).get((s['stream'], op), [])})
+        return shards
+
+    def divergence(self, problem, variants=('op 1',), stream='s1'):
+        return [{'group': 'g', 'stream': stream, 'reason': 'r',
+                 'problems': [{'problem': problem, 'variants': list(variants)}]}]
+
+    def report(self, shards, divergences=(), select=None):
         with tempfile.TemporaryDirectory() as d:
-            r = pathlib.Path(d, 'r.json')
-            r.write_text(json.dumps(results))
-            v = pathlib.Path(d, 'v.json')
-            v.write_text(json.dumps(divergences))
-            args = type('Args', (), {'results': [str(r)], 'divergences': str(v)})
-            out = io.StringIO()
-            with contextlib.redirect_stdout(out):
+            paths = {}
+            for name, value in [('plan', self.PLAN), ('divergences', list(divergences)),
+                                *((f'shard-{i}', s) for i, s in enumerate(shards))]:
+                paths[name] = str(pathlib.Path(d, f'{name}.json'))
+                pathlib.Path(paths[name]).write_text(json.dumps(value))
+            args = type('Args', (), {'plan': paths.pop('plan'), 'divergences': paths.pop('divergences'),
+                                     'select': select, 'results': list(paths.values())})
+            with contextlib.redirect_stdout(io.StringIO()):
                 try:
                     av1_conformance.report(args)
-                    return 0, out.getvalue()
-                except SystemExit as e:
-                    return e.code, out.getvalue()
+                    return True
+                except SystemExit:
+                    return False
 
-    def result(self, problems):
-        return {'group': 'g', 'stream': 's', 'command': 'c.sh', 'frames': 2, 'problems': problems}
+    def test_the_results_are_the_plans(self):
+        self.assertTrue(self.report(self.shards()))
+        self.assertTrue(self.report(self.shards(split=3)))
+        self.assertFalse(self.report(self.shards()[:1]))
+        self.assertFalse(self.report(self.shards()[:1] * 2))
+        self.assertFalse(self.report(self.shards(split=2)[:1] + self.shards(split=3)[1:]))
 
-    def test_a_problem_fails_unless_recorded(self):
-        self.assertEqual(self.report([self.result([])], [])[0], 0)
-        self.assertEqual(self.report([self.result(['x'])], [])[0], 1)
-        recorded = [{'group': 'g', 'stream': 's', 'problems': ['x'], 'reason': 'r'}]
-        self.assertEqual(self.report([self.result(['x'])], recorded)[0], 0)
-        self.assertEqual(self.report([self.result(['x']), {**self.result(['x']), 'command': 'd.sh'}],
-                                     recorded)[0], 0)
+    def test_a_missing_repeated_or_misplaced_result_fails(self):
+        for change in (lambda a, b: a.pop(), lambda a, b: a.append(a[0]), lambda a, b: b.append(a.pop()),
+                       lambda a, b: a[0].update(command='e.sh')):
+            shards = self.shards()
+            change(shards[0]['results'], shards[1]['results'])
+            self.assertFalse(self.report(shards))
+
+    def test_a_filtered_run_is_not_a_full_one(self):
+        self.assertTrue(self.report(self.shards(select='s1'), select='s1'))
+        self.assertFalse(self.report(self.shards(select='s1')))
+        self.assertFalse(self.report(self.shards(), select='s1'))
+        self.assertTrue(self.report(self.shards(select='s2'), self.divergence(self.OMITS), select='s2'))
+
+    def test_a_problem_fails_unless_recorded_for_its_variant(self):
+        shards = self.shards(problems={('s1', 1): [self.OMITS]})
+        self.assertFalse(self.report(shards))
+        self.assertTrue(self.report(shards, self.divergence(self.OMITS)))
+        self.assertFalse(self.report(shards, self.divergence(self.OMITS, ['op 0'])))
+        self.assertFalse(self.report(shards, self.divergence(self.OMITS, stream='s2')))
+        self.assertFalse(self.report(shards, self.divergence(self.OMITS, ['op 0', 'op 1'])))
 
     def test_a_divergence_that_disappears_or_changes_fails(self):
-        recorded = [{'group': 'g', 'stream': 's', 'problems': ['x'], 'reason': 'r'}]
-        self.assertEqual(self.report([self.result([])], recorded)[0], 1)
-        self.assertEqual(self.report([self.result(['y'])], recorded)[0], 1)
-        self.assertEqual(self.report([], recorded)[0], 1)
+        recorded = self.divergence(self.OMITS)
+        self.assertFalse(self.report(self.shards(), recorded))
+        self.assertFalse(self.report(self.shards(problems={('s1', 1): [av1_conformance.OMITS + '4 of 9']}), recorded))
+        self.assertFalse(self.report(self.shards(), self.divergence(self.OMITS, ['op 7'])))
 
-    def test_a_decoder_problem_fails_even_when_recorded(self):
-        for problem in ['output MD5 a, reference b', 'native exit status 1: e']:
-            recorded = [{'group': 'g', 'stream': 's', 'problems': [problem], 'reason': 'r'}]
-            self.assertEqual(self.report([self.result([problem])], recorded)[0], 1)
+    def test_only_what_the_oracle_does_not_give_can_be_recorded(self):
+        for problem in ('output MD5 a, reference b', 'native exit status 1: e', 'the oracle gives no frames: e',
+                        *av1_conformance.compare_frames([(8, 8, 'gray', 'a')], [(8, 8, 'gray', 'b')])):
+            shards = self.shards(problems={('s1', 1): [problem]})
+            self.assertFalse(self.report(shards, self.divergence(problem)))
+        no_md5 = av1_conformance.NO_MD5 + 'piece 0: e'
+        self.assertTrue(self.report(self.shards(problems={('s1', 1): [no_md5]}), self.divergence(no_md5)))
 
 
 if __name__ == '__main__':

@@ -73,6 +73,10 @@ jobs:
         env:
           COREAV_AV1_VECTORS: ${{ runner.temp }}/av1-vectors
         run: cargo test --locked --release -p coreav-av1 --test vectors -- --include-ignored --nocapture
+      - name: Rewrite vectors in the length-delimited format, layer and damage them, with overflow checks
+        env:
+          COREAV_AV1_VECTORS: ${{ runner.temp }}/av1-vectors
+        run: cargo test --locked -p coreav-av1 --test length_delimited -- --include-ignored --nocapture
       - name: Read every vector through the decode boundary and compare its frames with its MD5 list
         env:
           COREAV_AV1_VECTORS: ${{ runner.temp }}/av1-vectors
@@ -190,7 +194,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
         with:
           toolchain: stable
-      - run: cargo build --locked --release -p coreav-av1 --example framemd5
+      - name: Build the decoder with overflow checks, so that an overflow is a crash
+        env:
+          CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS: 'true'
+        run: cargo build --locked --release -p coreav-av1 --example framemd5
       - name: Read the reference commands and MD5s of every stream
         run: python3 -I scripts/av1_conformance.py plan --out "$RUNNER_TEMP/plan/plan.json"
       - run: cp target/release/examples/framemd5 "$RUNNER_TEMP/plan/"
@@ -252,14 +259,11 @@ jobs:
           path: ${{ runner.temp }}/results
           merge-multiple: true
       - name: Every stream's output frames, against the recorded divergences
+        env:
+          SELECT: ${{ inputs.select }}
         run: |
           set -euo pipefail
-          count=$(find "$RUNNER_TEMP/results" -name 'shard-*.json' | wc -l)
-          if [ "$count" -ne 24 ]; then
-            echo "::error::$count shard results, 24 expected"
-            exit 1
-          fi
-          python3 -I scripts/av1_conformance.py report \
+          python3 -I scripts/av1_conformance.py report --plan "$RUNNER_TEMP/results/plan.json" --select "$SELECT" \
             --divergences crates/coreav-av1/tests/data/conformance-divergences.json \
             "$RUNNER_TEMP"/results/shard-*.json
 

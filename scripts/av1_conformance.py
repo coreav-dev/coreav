@@ -7,7 +7,7 @@ the pinned oracle.
     av1_conformance.py plan --out PLAN
     av1_conformance.py run --plan PLAN --shard I --shards N --native BIN
         --oracle-bin DIR --work DIR --out FILE
-    av1_conformance.py report --divergences FILE RESULT...
+    av1_conformance.py report --plan PLAN --divergences FILE [--select REGEX] RESULT...
 
 The streams come in one archive (SOURCE). Nothing else of it is fetched:
 `plan` reads its central directory, which must have the pinned SHA-256, and
@@ -16,8 +16,9 @@ configurations to decode. `run` fetches the streams of one shard by range,
 each checked against the CRC-32 and size the pinned directory gives, and
 decodes each configuration with the native example
 (crates/coreav-av1/examples/framemd5.rs) and with the oracle. `report`
-joins the shards' results, checks the recorded divergences and exits 1 on
-any problem. Python standard library only.
+checks that the shards' results are those of every reference command of the
+plan, each once and from its own shard, checks the recorded divergences and
+exits 1 on any problem. Python standard library only.
 
 A configuration is a reference command: the length-delimited format
 (Annex B) or not, an operating point, and whether every spatial layer is
@@ -25,11 +26,12 @@ output. Each must give the reference MD5 of all its output frames; each
 frame must equal the oracle's in order, size, pixel format and MD5. An
 operating point the stream does not have selects operating point 0, so its
 reference MD5 must be that of operating point 0. The error streams have no
-reference output: the decoder must refuse them or decode them without a
-crash. Large-scale tile streams are outside the decoding scope.
+reference output: the decoder, built with overflow checks, must refuse them
+or decode them without a crash. Large-scale tile streams are outside the decoding scope.
 """
 
 import argparse
+import collections
 import hashlib
 import json
 import pathlib
@@ -46,6 +48,10 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import oracle_pin  # noqa: E402
 from oracle_audio import INPUT_ARGS as AUDIO_DECODE_INPUT  # noqa: E402
 
+# The publisher offers the archive as open source and freely available
+# (https://aomedia.org/av1-video-decoder-verification-tool/). Neither the
+# archive, its manual nor the generator's repository holds a licence text, so
+# its streams are read here and never redistributed.
 SOURCE = {
     'url': 'https://aom-cwg-av1-argon-streams-public.s3.us-east-1.amazonaws.com/'
            'argon_coveragetool_av1_base_and_extended_profiles_v2.1.1.zip',
@@ -308,29 +314,35 @@ def neutral_color(identity_matrix):
     return ['-bsf:v', f'av1_metadata={values}']
 
 
-def oracle_frames(ffmpeg, stream, options, color=(), square_pixels=False):
-    """The oracle's output frames: `(width, height, pixel format, MD5)`,
-    or None and the end of its error output."""
+def oracle_frames(ffmpeg, stream, options):
+    """The oracle's output frames, `(width, height, pixel format, MD5)`, and
+    the end of its error output when it gives no frames (None) or no MD5s
+    (each None). FFmpeg's command line hashes frames through an encoder; when
+    that fails, the stream is hashed again with square pixels, then also with
+    a neutral color description (neutral_color)."""
     decoder = ['-oppoint', str(options['operating_point']), '-alllayers', str(int(options['all_layers'])),
                '-f', 'av1' if options['annexb'] else 'obu']
-    md5s = subprocess.run([str(ffmpeg), '-hide_banner', '-nostdin', '-loglevel', 'error', *decoder,
-                           *color, *AUDIO_DECODE_INPUT, '-i', str(stream), '-map', '0:v:0',
-                           *(['-vf', 'setsar=1'] if square_pixels else []),
-                           '-fps_mode', 'passthrough', '-noautoscale', '-f', 'framemd5', '-'],
-                          capture_output=True, timeout=TIMEOUT)
-    if md5s.returncode != 0:
-        return None, oracle_error(md5s.stderr)
     probe = subprocess.run([str(ffmpeg.with_name('ffprobe')), '-v', 'error', *decoder, '-select_streams', 'v:0',
                             '-show_entries', 'frame=width,height,pix_fmt', '-of', 'json', str(stream)],
                            capture_output=True, timeout=TIMEOUT)
     if probe.returncode != 0:
         return None, oracle_error(probe.stderr)
     sizes = [(f['width'], f['height'], f['pix_fmt']) for f in json.loads(probe.stdout).get('frames', [])]
+    square = ['-vf', 'setsar=1']
+    for color, filters in (([], []), ([], square), (neutral_color(options['identity_matrix']), square)):
+        md5s = subprocess.run([str(ffmpeg), '-hide_banner', '-nostdin', '-loglevel', 'error', *decoder,
+                               *color, *AUDIO_DECODE_INPUT, '-i', str(stream), '-map', '0:v:0', *filters,
+                               '-fps_mode', 'passthrough', '-noautoscale', '-f', 'framemd5', '-'],
+                              capture_output=True, timeout=TIMEOUT)
+        if md5s.returncode == 0:
+            break
+    else:
+        return [(*size, None) for size in sizes], oracle_error(md5s.stderr)
     hashes = [line.rsplit(',', 1)[-1].strip() for line in md5s.stdout.decode().splitlines()
               if line.strip() and not line.startswith('#')]
     if len(sizes) != len(hashes):
         return None, f'ffprobe lists {len(sizes)} frames, framemd5 {len(hashes)}'
-    return [(w, h, f, md5) for (w, h, f), md5 in zip(sizes, hashes)], None
+    return [(*size, md5) for size, md5 in zip(sizes, hashes)], None
 
 
 def oracle_error(stderr):
@@ -341,28 +353,26 @@ def oracle_error(stderr):
     return ' / '.join(negotiation[-6:] + lines[-4:])
 
 
-def oracle_segments(ffmpeg, path, options, changes, identity_matrix):
-    """The oracle's output frames, decoding the stream in pieces cut where
-    the format changes, which one FFmpeg output cannot follow; a piece that
-    fails is decoded again with square pixels, then also with a neutral
-    color description (neutral_color)."""
-    frames = []
+def oracle_segments(ffmpeg, path, options, changes):
+    """The oracle's output frames, and the errors of the pieces whose frames
+    it gives without MD5s, decoding the stream in pieces cut where the format
+    changes, which one FFmpeg output cannot follow. None for the frames when
+    a piece gives none."""
+    frames, errors = [], []
     pieces = segments(path.read_bytes(), options['annexb'], changes) if changes else [None]
     for i, piece in enumerate(pieces):
         part = path if piece is None else path.with_name(f'{path.name}.{i}')
         if piece is not None:
             part.write_bytes(piece)
         theirs, error = oracle_frames(ffmpeg, part, options)
-        if theirs is None:
-            theirs, error = oracle_frames(ffmpeg, part, options, square_pixels=True)
-        if theirs is None:
-            theirs, error = oracle_frames(ffmpeg, part, options, neutral_color(identity_matrix), square_pixels=True)
         if piece is not None:
             part.unlink()
         if theirs is None:
-            return None, f'piece {i}: {error}'
+            return None, [f'piece {i}: {error}']
+        if error:
+            errors.append(f'piece {i}: {error}')
         frames += theirs
-    return frames, None
+    return frames, errors
 
 
 def run_native(native, stream, options):
@@ -400,7 +410,8 @@ def run(args):
         path.unlink()
         print(f'{s["group"]}/{s["stream"]}: {sum(1 for r in results if r["stream"] == s["stream"] and r["problems"])} '
               f'configurations with problems', flush=True)
-    pathlib.Path(args.out).write_text(json.dumps(results, indent=0))
+    pathlib.Path(args.out).write_text(json.dumps(
+        {'shard': args.shard, 'shards': args.shards, 'select': args.select or None, 'results': results}, indent=0))
 
 
 def oracle_pin_bin(directory):
@@ -438,12 +449,14 @@ def judge(s, path, native, ffmpeg):
             if result.returncode != 0:
                 problems.append(f'native exit status {result.returncode}: '
                                 f'{native_run["error"] or result.stderr.decode()[-500:]}')
-            theirs, failure = oracle_segments(ffmpeg, path, {**options, 'operating_point': op},
-                                              native_run['format_changes'], native_run['identity_matrix'])
+            theirs, errors = oracle_segments(
+                ffmpeg, path, {**options, 'operating_point': op, 'identity_matrix': native_run['identity_matrix']},
+                native_run['format_changes'])
             if theirs is None:
-                problems.append(f'oracle failed: {failure}')
+                problems.append(f'the oracle gives no frames: {errors[0]}')
             else:
                 problems += compare_frames(frames, theirs)
+                problems += [f'{NO_MD5}{error}' for error in errors]
             decoded[variant] = {'output': native_run['output'], 'output_luma': native_run['output-luma'],
                                 'problems': problems, 'seconds': seconds,
                                 'frames': len(frames),
@@ -470,53 +483,107 @@ def judge(s, path, native, ffmpeg):
             detail.pop('native_frames', None)
             detail.pop('oracle_frames', None)
         d['described'] = d['described'] or bool(detail)
-        results.append({**key, 'command': options['command'], 'operating_point': op, 'seconds': d['seconds'],
+        results.append({**key, 'command': options['command'], 'variant': variant_name(*variant), 'seconds': d['seconds'],
                         'frames': d['frames'], 'problems': problems, **detail})
     return results
 
 
+def variant_name(annexb, all_layers, operating_point):
+    return ' '.join([*['annexb'] * annexb, *['all-layers'] * all_layers, f'op {operating_point}'])
+
+
+OMITS = 'the oracle omits output frame '
+NO_MD5 = 'the oracle gives no MD5s: '
+
+
 def compare_frames(ours, theirs):
+    """Nothing when the frames are equal in order, a frame whose MD5 the
+    oracle does not give being compared by size and format. When the oracle's
+    frames are ours without some of them, those omitted; the others are then
+    equal. Otherwise the first difference."""
+    def same(a, b):
+        return a[:3] == b[:3] and b[3] in (None, a[3])
+    omitted, at = [], 0
+    for i, frame in enumerate(ours):
+        if at < len(theirs) and same(frame, theirs[at]):
+            at += 1
+        else:
+            omitted.append(i)
+    if at == len(theirs):
+        return [f'{OMITS}{i} of {len(ours)}: {ours[i]}' for i in omitted]
+    first = next((i for i, (a, b) in enumerate(zip(ours, theirs)) if not same(a, b)), min(len(ours), len(theirs)))
+    return [f'{len(ours)} output frames, the oracle {len(theirs)}; frame {first}: '
+            f'{ours[first] if first < len(ours) else None}, the oracle '
+            f'{theirs[first] if first < len(theirs) else None}']
+
+
+def incomplete(plan, shards, select):
+    """How the shards' results differ from the plan: each shard once, all of
+    one split and of `select`, each with the reference commands of its
+    streams, each once."""
+    split = {s['shards'] for s in shards}
+    if len(split) != 1:
+        return [f'results of splits into {sorted(split)} shards']
+    split, = split
+    found = sorted(s['shard'] for s in shards)
+    if found != list(range(split)):
+        return [f'shards {found}, not each of {split} once']
+    assignment = shard_of(plan['streams'], split)
+    expected = {i: [] for i in range(split)}
+    for s in plan['streams']:
+        k = (s['group'], s['stream'])
+        if not select or re.search(select, '/'.join(k)):
+            commands = s['configurations'][:1] if s['error'] else s['configurations']
+            expected[assignment[k]] += [(*k, c['command']) for c in commands]
     problems = []
-    if len(ours) != len(theirs):
-        problems.append(f'{len(ours)} output frames, the oracle {len(theirs)}')
-    for i, (a, b) in enumerate(zip(ours, theirs)):
-        if a != b:
-            problems.append(f'frame {i}: {a}, the oracle {b}')
-            break
+    for shard in shards:
+        i = shard['shard']
+        if shard['select'] != select:
+            problems.append(f'shard {i} selected {shard["select"]!r}, not {select!r}')
+        want = collections.Counter(expected[i])
+        got = collections.Counter((r['group'], r['stream'], r['command']) for r in shard['results'])
+        problems += [f'shard {i}: no result of {"/".join(k)}' for k in sorted((want - got))]
+        problems += [f'shard {i}: an unexpected result of {"/".join(k)}' for k in sorted((got - want))]
     return problems
 
 
-DECODER_PROBLEMS = ('native exit status ', 'output MD5 ')
-
-
 def report(args):
-    """Fails on a stream with a problem that is not its recorded divergence,
-    and on a recorded divergence whose problems changed or disappeared. A
-    stream's problems are the distinct problems of its reference commands.
-    A failed decode or an output MD5 that is not the reference fails even
-    when recorded: only disagreements with the oracle can be divergences."""
-    results = [r for path in args.results for r in json.loads(pathlib.Path(path).read_text())]
-    divergences = json.loads(pathlib.Path(args.divergences).read_text()) if args.divergences else []
-    known = {(d['group'], d['stream']): d for d in divergences}
-    streams = {}
+    """Fails when the results are not those of the plan, on a problem that is
+    not the recorded divergence of its stream and variant, and on a recorded
+    divergence that changed or disappeared. Only frames the oracle omits,
+    with every other frame equal, and frames it gives no MD5 of can be
+    recorded: any other problem fails."""
+    plan = json.loads(pathlib.Path(args.plan).read_text())
+    if plan['source'] != SOURCE:
+        raise SystemExit('the plan was made from another source')
+    shards = [json.loads(pathlib.Path(path).read_text()) for path in args.results]
+    results = [r for s in shards for r in s['results']]
+    known = {}
+    for d in json.loads(pathlib.Path(args.divergences).read_text()):
+        if args.select and not re.search(args.select, f'{d["group"]}/{d["stream"]}'):
+            continue
+        for p in d['problems']:
+            if not p['problem'].startswith((OMITS, NO_MD5)):
+                raise SystemExit(f'{d["group"]}/{d["stream"]}: not a divergence of the oracle: {p["problem"]}')
+            for variant in p['variants']:
+                known.setdefault((d['group'], d['stream'], variant), set()).add(p['problem'])
+    failures = incomplete(plan, shards, args.select or None)
+    seen = set()
     for r in results:
-        streams.setdefault((r['group'], r['stream']), set()).update(r['problems'])
-    failures, stale = [], []
-    for k, problems in sorted(streams.items()):
-        if any(p.startswith(DECODER_PROBLEMS) for p in problems):
-            failures.append(f'{"/".join(k)}: {"; ".join(sorted(problems))}')
-        elif k in known:
-            if sorted(problems) != sorted(known[k]['problems']):
-                stale.append(f'{"/".join(k)}: recorded {sorted(known[k]["problems"])}, now {sorted(problems)}')
-        elif problems:
-            failures.append(f'{"/".join(k)}: {"; ".join(sorted(problems))}')
-    stale += [f'{"/".join(k)}: recorded but not run' for k in known if k not in streams]
-    print(f'{len(streams)} streams, {len(results)} reference commands, '
-          f'{sum(r.get("frames", 0) for r in results)} output frames, {len(failures)} failing, '
-          f'{len(known)} recorded divergences, {len(stale)} stale')
-    for line in failures[:200] + stale:
+        k = (r['group'], r['stream'], r.get('variant'))
+        seen.add(k)
+        for problem in sorted(set(r['problems']) - known.get(k, set())):
+            failures.append(f'{r["group"]}/{r["stream"]} {r["command"]}: {problem}')
+        for problem in sorted(known.get(k, set()) - set(r['problems'])):
+            failures.append(f'{r["group"]}/{r["stream"]} {r["command"]}: recorded, but gone: {problem}')
+    failures += [f'{"/".join(k[:2])} {k[2]}: recorded, but not run' for k in sorted(known.keys() - seen)]
+    print(f'{len({(r["group"], r["stream"]) for r in results})} streams, {len(results)} reference commands, '
+          f'{sum(r.get("frames", 0) for r in results)} output frames, {len(failures)} failures, '
+          f'{len({k[:2] for k in known})} streams with recorded divergences'
+          + (f', only the streams that match {args.select!r}' if args.select else ''))
+    for line in failures[:200]:
         print(line)
-    if failures or stale:
+    if failures:
         raise SystemExit(1)
 
 
@@ -535,7 +602,9 @@ def main():
     r.add_argument('--out', required=True)
     r.add_argument('--select', help='only the streams whose GROUP/STREAM matches this regular expression')
     o = sub.add_parser('report')
-    o.add_argument('--divergences')
+    o.add_argument('--plan', required=True)
+    o.add_argument('--divergences', required=True)
+    o.add_argument('--select', help='the regular expression the run was given')
     o.add_argument('results', nargs='+')
     args = parser.parse_args()
     {'plan': plan, 'run': run, 'report': report}[args.command](args)
