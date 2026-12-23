@@ -17,10 +17,10 @@ name: av1-corpus
 on:
   push:
     branches: [main]
-    paths: ["crates/coreav-av1/**", "crates/coreav-kernels-av1/**", "crates/coreav-backend-av1/**", "crates/coreav-decode/**", "crates/coreav-frame/**", "crates/coreav-isobmff/**", "crates/coreav-mkv/**", "crates/coreav-thumbnail/**", "tools/decode-oracle/**", "scripts/av1_corpus.py", "scripts/av1_corpus_speed.py", "scripts/tests/test_av1_corpus.py", "scripts/tests/test_av1_corpus_speed.py", "scripts/thumbnail_oracle.py", "scripts/test_oracle.py", "tools/compat-corpus/round_files.py", "tools/stage3-report/r2pool.py", "scripts/oracle-ffmpeg.env", "scripts/install-ci-oracle-ffmpeg.sh", ".github/actions/oracle-cache/action.yml", "scripts/oracle_pin.py", "scripts/oracle_from_r2.py", "Cargo.toml", "Cargo.lock", ".github/workflows/av1-corpus.yml"]
+    paths: ["crates/coreav-av1/**", "crates/coreav-kernels-av1/**", "crates/coreav-backend-av1/**", "crates/coreav-decode/**", "crates/coreav-frame/**", "crates/coreav-isobmff/**", "crates/coreav-mkv/**", "crates/coreav-thumbnail/**", "tools/decode-oracle/**", "scripts/av1_corpus.py", "scripts/av1_corpus_speed.py", "scripts/av1_speed.py", "scripts/av1_conformance.py", "scripts/tests/test_av1_corpus.py", "scripts/tests/test_av1_corpus_speed.py", "scripts/thumbnail_oracle.py", "scripts/test_oracle.py", "tools/compat-corpus/round_files.py", "tools/stage3-report/r2pool.py", "scripts/oracle-ffmpeg.env", "scripts/install-ci-oracle-ffmpeg.sh", ".github/actions/oracle-cache/action.yml", "scripts/oracle_pin.py", "scripts/oracle_from_r2.py", "Cargo.toml", "Cargo.lock", ".github/workflows/av1-corpus.yml"]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-    paths: ["crates/coreav-av1/**", "crates/coreav-kernels-av1/**", "crates/coreav-backend-av1/**", "crates/coreav-decode/**", "crates/coreav-frame/**", "crates/coreav-isobmff/**", "crates/coreav-mkv/**", "crates/coreav-thumbnail/**", "tools/decode-oracle/**", "scripts/av1_corpus.py", "scripts/av1_corpus_speed.py", "scripts/tests/test_av1_corpus.py", "scripts/tests/test_av1_corpus_speed.py", "scripts/thumbnail_oracle.py", "scripts/test_oracle.py", "tools/compat-corpus/round_files.py", "tools/stage3-report/r2pool.py", "scripts/oracle-ffmpeg.env", "scripts/install-ci-oracle-ffmpeg.sh", ".github/actions/oracle-cache/action.yml", "scripts/oracle_pin.py", "scripts/oracle_from_r2.py", "Cargo.toml", "Cargo.lock", ".github/workflows/av1-corpus.yml"]
+    paths: ["crates/coreav-av1/**", "crates/coreav-kernels-av1/**", "crates/coreav-backend-av1/**", "crates/coreav-decode/**", "crates/coreav-frame/**", "crates/coreav-isobmff/**", "crates/coreav-mkv/**", "crates/coreav-thumbnail/**", "tools/decode-oracle/**", "scripts/av1_corpus.py", "scripts/av1_corpus_speed.py", "scripts/av1_speed.py", "scripts/av1_conformance.py", "scripts/tests/test_av1_corpus.py", "scripts/tests/test_av1_corpus_speed.py", "scripts/thumbnail_oracle.py", "scripts/test_oracle.py", "tools/compat-corpus/round_files.py", "tools/stage3-report/r2pool.py", "scripts/oracle-ffmpeg.env", "scripts/install-ci-oracle-ffmpeg.sh", ".github/actions/oracle-cache/action.yml", "scripts/oracle_pin.py", "scripts/oracle_from_r2.py", "Cargo.toml", "Cargo.lock", ".github/workflows/av1-corpus.yml"]
   schedule:
     - cron: '23 16 * * 0'
   workflow_dispatch:
@@ -171,16 +171,16 @@ jobs:
             RUSTFLAGS='-C relocation-model=static' \
               cargo build --locked --profile av1-measurement -p coreav-backend-av1 --example decode --target-dir "$RUNNER_TEMP/baseline-profiled"
           fi
-      - name: Install perf
+      - name: Install perf and Callgrind
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends "linux-tools-$(uname -r)" binutils
+          sudo apt-get install -y -qq --no-install-recommends "linux-tools-$(uname -r)" binutils valgrind
           sudo sysctl -w kernel.perf_event_paranoid=1
       - uses: ./.github/actions/oracle-cache
       - name: Install the pinned binary oracle
         run: scripts/install-ci-oracle-ffmpeg.sh "$RUNNER_TEMP/oracle"
-      - name: Time and profile each file
+      - name: Time, count and profile each file
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/records"
