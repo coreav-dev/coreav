@@ -36,6 +36,28 @@ pub(crate) struct Context {
 }
 
 impl Context {
+    /// The width of the less probable part of `range`, and the state index for [`Self::advance`].
+    #[inline(always)]
+    fn interval(self, range: u32) -> (u32, u8) {
+        let state = (self.state & 63) << 2;
+        let column = (range >> 6) as u8 & 3;
+        let lps_range = LPS_RANGES
+            .get(usize::from(state | column))
+            .map_or(0, |&range| u32::from(range));
+        (lps_range, state)
+    }
+
+    /// Applies the transition after a bin and returns the bin.
+    #[inline(always)]
+    fn advance(&mut self, state: u8, lps: bool) -> bool {
+        let bin = self.mps ^ lps;
+        let index = state | u8::from(self.mps) << 1 | u8::from(lps);
+        if let Some(next) = TRANSITIONS.get(usize::from(index)) {
+            *self = *next;
+        }
+        bin
+    }
+
     pub(crate) fn new(init_value: u8, slice_qp_y: i32) -> Self {
         let slope = i32::from(init_value >> 4) * 5 - 45;
         let offset = i32::from(init_value & 15) * 8 - 16;
@@ -200,24 +222,79 @@ impl<'a, 'b> Cabac<'a, 'b> {
     #[inline(always)]
     pub(crate) fn decide(&mut self, context: &mut Context) -> Result<bool> {
         self.start_bin()?;
-        let state = context.state & 63;
-        let column = (self.range >> 6) as u8 & 3;
-        let lps_range = LPS_RANGES
-            .get(usize::from(state << 2 | column))
-            .map_or(0, |&range| u32::from(range));
+        let (lps_range, state) = context.interval(u32::from(self.range));
         let mps_range = u32::from(self.range) - lps_range;
         let threshold = u64::from(mps_range) << self.lookahead;
         let lps = self.value >= threshold;
         let mask = u64::from(lps).wrapping_neg();
         self.value -= threshold & mask;
         self.renormalize(mps_range ^ ((mps_range ^ lps_range) & mask as u32))?;
-        let bin = context.mps ^ lps;
-        if let Some(next) = TRANSITIONS.get(usize::from(
-            state << 2 | u8::from(context.mps) << 1 | u8::from(lps),
-        )) {
-            *context = *next;
+        Ok(context.advance(state, lps))
+    }
+
+    /// Decodes one flag per position from `positions - 1` down to 1, first flag highest, with
+    /// the context at `base` plus that position's increment.
+    ///
+    /// The interval stays in local variables between refills, and the bin budget is charged
+    /// once; a failure refunds the bins that were not started.
+    #[inline(never)]
+    pub(crate) fn decision_run(
+        &mut self,
+        contexts: &mut [Context],
+        base: usize,
+        increments: &[u8; 16],
+        positions: usize,
+    ) -> Result<u16> {
+        let count = positions.clamp(1, 16) - 1;
+        let contexts = contexts.get_mut(base..).unwrap_or(&mut []);
+        let budget = self.remaining_bin_budget.checked_sub(count as u64);
+        let (Phase::Active, Some(budget)) = (self.phase, budget) else {
+            let mut flags = 0;
+            for &increment in increments.iter().take(count + 1).skip(1).rev() {
+                let context = contexts
+                    .get_mut(usize::from(increment))
+                    .ok_or(Error::InvalidData("residual_context"))?;
+                flags = flags << 1 | u16::from(self.decide(context)?);
+            }
+            return Ok(flags);
+        };
+        *self.remaining_bin_budget = budget;
+        let mut flags = 0u32;
+        let mut value = self.value;
+        let mut lookahead = self.lookahead;
+        let mut range = u32::from(self.range);
+        for (left, &increment) in increments.iter().take(count + 1).enumerate().skip(1).rev() {
+            let Some(context) = contexts.get_mut(usize::from(increment)) else {
+                *self.remaining_bin_budget += left as u64;
+                self.phase = Phase::Failed;
+                return Err(Error::InvalidData("residual_context"));
+            };
+            let (lps_range, state) = context.interval(range);
+            range -= lps_range;
+            let threshold = u64::from(range) << lookahead;
+            let lps = value >= threshold;
+            if lps {
+                value -= threshold;
+                range = lps_range;
+            }
+            let shift = range.leading_zeros().saturating_sub(23);
+            if shift > lookahead {
+                (self.value, self.lookahead) = (value, lookahead);
+                self.refill();
+                (value, lookahead) = (self.value, self.lookahead);
+                if shift > lookahead {
+                    *self.remaining_bin_budget += left as u64 - 1;
+                    return self.truncated();
+                }
+            }
+            lookahead -= shift;
+            range <<= shift;
+            flags = flags << 1 | u32::from(context.advance(state, lps));
         }
-        Ok(bin)
+        self.value = value;
+        self.lookahead = lookahead;
+        self.range = range as u16;
+        Ok(flags as u16)
     }
 
     #[inline(always)]

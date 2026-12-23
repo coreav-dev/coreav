@@ -1010,17 +1010,21 @@ impl Walker<'_, '_, '_> {
         })
     }
 
-    pub(super) fn neighbour(&self, x: Option<usize>, y: Option<usize>) -> Result<Option<Cell>> {
+    pub(super) fn neighbour(&self, x: Option<usize>, y: Option<usize>) -> Result<Option<&Cell>> {
         let (Some(x), Some(y)) = (x, y) else {
             return Ok(None);
         };
         if x >= self.frame.info.width as usize || y >= self.frame.info.height as usize {
             return Ok(None);
         }
-        let cell = match self.frame.cells.get(self.cell_index(x, y)?) {
-            Some(cell) => *cell,
-            None if y >> self.input.sps.ctb_log2 > self.location.y as usize => return Ok(None),
-            None => return Err(Error::InvalidData("intra_cell_address")),
+        let ctb_log2 = self.input.sps.ctb_log2;
+        let row = y as u32 >> ctb_log2;
+        let Some(cell) = self.frame.cells.get(self.cell_index(x, y)?) else {
+            return if row > self.location.y {
+                Ok(None)
+            } else {
+                Err(Error::InvalidData("intra_cell_address"))
+            };
         };
         if cell.slice != self.slice
             || cell.mode.is_none() && cell.motion.is_none() && cell.reconstructed == 0
@@ -1028,13 +1032,10 @@ impl Walker<'_, '_, '_> {
             return Ok(None);
         }
         if self.input.pps.tile_columns > 1 || self.input.pps.tile_rows > 1 {
-            let ctb = [x, y].map(|position| position as u32 >> self.input.sps.ctb_log2);
-            let same_tile = ctb
-                .iter()
-                .zip(self.location.tile_origin)
-                .zip(self.location.tile_size)
-                .all(|((position, origin), size)| position.wrapping_sub(origin) < size);
-            if !same_tile {
+            let [left, top] = self.location.tile_origin;
+            let [columns, rows] = self.location.tile_size;
+            let column = x as u32 >> ctb_log2;
+            if column.wrapping_sub(left) >= columns || row.wrapping_sub(top) >= rows {
                 return Ok(None);
             }
         }
@@ -1673,25 +1674,19 @@ impl Walker<'_, '_, '_> {
     }
 
     fn mark(&mut self, luma_area: Area, mask: u8) -> Result<()> {
-        let side = luma_area.side();
-        let count = side.div_ceil(4);
-        let first = self.cell_index(luma_area.x, luma_area.y)?;
-        let last = self.cell_index(luma_area.x + 4 * (count - 1), luma_area.y + 4 * (count - 1))?;
-        let columns = self.frame.info.width as usize / 4;
+        let side = luma_area.side().max(4);
         let slice = self.slice;
-        let cells = self
-            .frame
-            .cells
-            .get_mut(first..=last)
-            .ok_or(Error::InvalidData("intra_cell_address"))?;
-        for (row, line) in cells.chunks_mut(columns).enumerate() {
-            for (column, cell) in line.iter_mut().take(count).enumerate() {
+        let luma = mask & 1 != 0;
+        let rows = self.cells_mut([luma_area.x, luma_area.y], [side, side])?;
+        for (y, row) in rows.enumerate() {
+            let top = if y == 0 { 2 } else { 0 };
+            for (x, cell) in row.iter_mut().enumerate() {
                 if cell.reconstructed & mask != 0 || cell.slice != slice {
                     return Err(Error::InvalidData("intra_reconstruction_overlap"));
                 }
                 cell.reconstructed |= mask;
-                if mask & 1 != 0 {
-                    let edges = u8::from(column == 0) | (u8::from(row == 0) << 1);
+                if luma {
+                    let edges = top | u8::from(x == 0);
                     cell.edges |= edges;
                     if mask == 1 {
                         cell.transform_edges |= edges;
