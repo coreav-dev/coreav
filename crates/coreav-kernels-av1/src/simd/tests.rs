@@ -528,16 +528,20 @@ fn restoration<P: Pixel>(random: &mut Random, bit_depth: BitDepth) {
         data
     };
     let (curr, cdef) = (samples(), samples());
-    let stripe_start_y = block.y as isize - random.pick(&[0, 1, 2, 3, 8, 60]);
+    // No stream has a block outside its stripe or past the plane's end.
+    let past =
+        |random: &mut Random, side: usize| (random.pick(&[0, 0, 0, 1, 9]) as usize).min(side - 1);
+    let stripe_start_y = block.y as isize - random.pick(&[-2, 0, 1, 2, 3, 8, 60]);
     let source = Source {
         curr: Plane::new(&curr, stride, width, height).unwrap(),
         cdef: Plane::new(&cdef, stride, width, height).unwrap(),
-        plane_end_x: width - 1,
-        plane_end_y: height - 1,
+        plane_end_x: width - 1 - past(random, width),
+        plane_end_y: height - 1 - past(random, height),
         stripe_start_y,
-        stripe_end_y: (block.y + h) as isize - 1 + random.pick(&[0, 1, 2, 3, 30]),
+        stripe_end_y: (block.y + h) as isize - 1 + random.pick(&[-2, 0, 1, 2, 3, 30]),
     };
-    let context = format!("{block:?} of {width}x{height} from {stripe_start_y} {bit_depth:?}");
+    let ends = (source.plane_end_x, source.plane_end_y, source.stripe_end_y);
+    let context = format!("{block:?} to {ends:?} from {stripe_start_y} {bit_depth:?}");
     let restored = |f: &dyn Fn(&mut PlaneMut<'_, P>) -> Option<()>| {
         let mut data = vec![P::default(); stride * height];
         f(&mut PlaneMut::new(&mut data, stride, width, height).unwrap()).unwrap();
