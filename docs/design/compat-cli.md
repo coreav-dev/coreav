@@ -1892,8 +1892,9 @@ stream oracle checks. The other fields include:
 - `start_pts`: with an edit list, the end of its leading empty edits in the
   track's ticks, whatever media edits follow (ISO/IEC 14496-12 8.6.6),
   each empty edit rounded to the nearest tick, half up, before they are added;
-  with fragments, `N/A` for a list of more than leading empty edits and one
-  media edit;
+  for a list of more than leading empty edits and one media edit, `N/A`
+  with fragments, without samples, and in a file with an edit duration of
+  2^63 ticks or more, which `ffprobe` does not open;
   without an edit list, the first packets' earliest time; for audio, after
   the samples the first packet skips.
 - Audio priming and padding: the samples the edit list cuts from the
