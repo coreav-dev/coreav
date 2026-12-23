@@ -84,7 +84,7 @@ jobs:
           cargo test --locked -p coreav-hevc --features native-hevc-rows-private,test-support --lib decoder::scheduler::tests
           cargo test --locked -p coreav-backend-hevc --features native-hevc,test-support --example reference
           cargo build --locked --release -p coreav-backend-hevc --features native-hevc,test-support --example reference
-          git worktree add --detach "$RUNNER_TEMP/parent" 3f6d45b412400e6cb90d9d1010f3c00d331bc383
+          git worktree add --detach "$RUNNER_TEMP/parent" 407e24d66cdf47075de6627de2164c63a57a4e30
           (cd "$RUNNER_TEMP/parent" && CARGO_TARGET_DIR="$RUNNER_TEMP/parent-target" cargo build --locked --release -p coreav-backend-hevc --features native-hevc,test-support --example reference)
       - name: Install the pinned binary oracle
         env:
