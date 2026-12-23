@@ -3183,6 +3183,93 @@ mod tests {
     }
 
     #[test]
+    fn each_slice_predicts_from_its_own_reference_lists() -> Result<()> {
+        for depth in [8, 10] {
+            let mut fixture = fixture(48, 16, depth, false, 1)?;
+            fixture.sps.pcm = None;
+            fixture.sps.conformance_window = [0; 4];
+            fixture.sps.max_dpb = [4; 7];
+            fixture.sps.max_reorder = [0; 7];
+            let rbsp = [0x80, 0xfe, 0xe0];
+            let original = escaped(&rbsp);
+            let slices = [[0, 1], [1, 1], [0, 0]].map(|positions| {
+                let mut input = inter_input(&fixture, &rbsp, &original, Initialization::B);
+                let mut inter = input.syntax.inter.take()?;
+                input.index = 2;
+                inter.modifications = positions.map(|position| Some([position; 15]));
+                input.syntax.inter = Some(inter);
+                input.header.inter = Some(inter);
+                input.header.poc_lsb = Some(2);
+                let rps = &mut input.header.short_term_rps;
+                (rps.count, rps.negative_count) = (2, 2);
+                rps.delta[..2].copy_from_slice(&[-1, -2]);
+                rps.used[..2].fill(true);
+                Some(input)
+            });
+            let first = slices[0].as_ref().ok_or(Error::Internal("test_slice"))?;
+            let bits = kernels::BitDepth::new(depth as u8)?;
+            let mut dpb = crate::dpb::Dpb::new_reconstruction();
+            for (index, value) in [(0, 100), (1, 42)] {
+                let mut header = first.header;
+                header.poc_lsb = Some(index as u32);
+                if index == 0 {
+                    header.slice_type = Some(2);
+                    header.short_term_rps = Rps::default();
+                    header.inter = None;
+                } else {
+                    header.short_term_rps.count = 1;
+                    header.short_term_rps.negative_count = 1;
+                }
+                let nal = crate::NalHeader {
+                    unit_type: if index == 0 { 19 } else { 1 },
+                    layer_id: 0,
+                    temporal_id: 0,
+                };
+                dpb.picture(nal, &header, first.sps, &Limits::default(), |_| Ok(()))?;
+                let mut picture =
+                    super::super::RetainedPicture::for_test(index, first.picture, None);
+                for plane in &mut picture.planes {
+                    let samples = vec![value; plane.len()];
+                    *plane = super::super::ReferencePlane::checked(samples, bits)?;
+                }
+                dpb.attach(picture)?;
+                dpb.resume(|_| Ok(()))?;
+            }
+            let nal = crate::NalHeader {
+                unit_type: 1,
+                layer_id: 0,
+                temporal_id: 0,
+            };
+            dpb.picture(
+                nal,
+                &first.header,
+                first.sps,
+                &Limits::default(),
+                |_| Ok(()),
+            )?;
+            let mut frame =
+                Frame::new_full(first, 2, dpb.current_references(), 0, usize::MAX, None)?;
+            for (address, input) in slices.into_iter().enumerate() {
+                let mut input = input.ok_or(Error::Internal("test_slice"))?;
+                input.header.first = address == 0;
+                input.header.address = address as u32;
+                input.syntax.independent_address = address as u32;
+                let mut budget = 2;
+                frame.decode_full(input, &dpb, &mut budget, 0, usize::MAX, 1, None)?;
+                assert_eq!(budget, 0);
+            }
+            assert!(frame.complete());
+            assert_eq!(frame.inter_stats.bi_units, 3);
+            for (plane, width) in frame.planes.iter().zip([48, 24, 24]) {
+                for (index, sample) in plane.iter().enumerate() {
+                    assert_eq!(*sample, [71, 100, 42][index % width * 3 / width]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn actual_p_b_intra_units_share_the_existing_reconstruction_walker() -> Result<()> {
         for depth in [8, 10] {
             for (initialization, body) in [
