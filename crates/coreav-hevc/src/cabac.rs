@@ -273,10 +273,9 @@ impl<'a, 'b> Cabac<'a, 'b> {
             range -= lps_range;
             let threshold = u64::from(range) << lookahead;
             let lps = value >= threshold;
-            if lps {
-                value -= threshold;
-                range = lps_range;
-            }
+            let mask = u64::from(lps).wrapping_neg();
+            value -= threshold & mask;
+            range ^= (range ^ lps_range) & mask as u32;
             let shift = range.leading_zeros().saturating_sub(23);
             if shift > lookahead {
                 (self.value, self.lookahead) = (value, lookahead);
