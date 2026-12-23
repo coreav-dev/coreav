@@ -18,6 +18,8 @@ For this decoded-container adapter, resampling, channel mixing, raw input, multi
 
 An [explicit raw S16 adapter](audio-swr-parity-plan.md) separately reuses this output owner, with byte-preserving identity or its own compatibility rate kernel. It does not broaden the decoded-container adapter's source or rate eligibility.
 
+WAV, FLAC and raw files have no timestamps, so an MP4 source's leading empty edits write nothing: the first sample is the audio's own, as in FFmpeg's file. Output `-t` and `-to` count from the input's start time. Where the audio starts later, FFmpeg keeps every source frame that starts before the limit whole, and never more samples than the limit; so does this writer. Input `-t` and `-to` count the audio's own samples.
+
 The compatibility command does not suppress decoder warnings. An ignored edit list is a compatibility refusal. Other decoder warnings fail the command, and a WAV file beyond the RIFF size limit is refused. Neither case publishes the staged file.
 
 Input seeking is supported only for FLAC at zero. FFmpeg's input `-ss 0` can change AAC priming even though its requested time is zero, so stateful-codec input seeking is refused. Output `-ss 0` keeps the decoded presentation. An input `-t 0` means unlimited input, an output `-t 0` means empty output, and an effective `-to 0` is a usage error. Within each input or output group, `-t` overrides `-to`.

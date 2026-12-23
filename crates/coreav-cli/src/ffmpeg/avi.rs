@@ -117,7 +117,10 @@ pub(super) fn job(
             "MP3 encoding in a build without the transcode feature",
         ));
     }
-    Ok(Job::Avi(jobs))
+    Ok(Job::Avi {
+        streams: jobs,
+        start: super::input_start(report),
+    })
 }
 
 enum Location {
@@ -413,6 +416,7 @@ fn encoded_audio(
     stream: usize,
     output: usize,
     encoder: AviAudio,
+    start: Rational,
     chunks: &mut Vec<Chunk>,
     buffers: &mut Vec<Vec<u8>>,
 ) -> Result<Track, Stop> {
@@ -439,13 +443,29 @@ fn encoded_audio(
         max_decode_errors: 0,
         ..Default::default()
     };
-    let summary = coreav_audio::decode(source, &options, &limits, &mut samples)
+    let mut summary = coreav_audio::decode(source, &options, &limits, &mut samples)
         .map_err(WriteFailure::from)?;
     if !summary.warnings.is_empty() || summary.samples == 0 {
         return Err(refused("AVI audio decoding warnings or an empty stream"));
     }
     let rate = summary.output.sample_rate;
     let channels = summary.output.channels;
+    // The output starts at the input's start time, so that much of the
+    // leading empty edits' silence is not written.
+    let early = start
+        .num
+        .checked_mul(i128::from(rate))
+        .and_then(|num| Rational::new(num, start.den))
+        .and_then(|samples| u64::try_from(samples.round()).ok())
+        .unwrap_or(0)
+        .min(summary.timeline.start);
+    let frame = u64::from(channels) * options.format.bytes() as u64;
+    samples.data.drain(
+        ..usize::try_from(early * frame)
+            .unwrap_or(usize::MAX)
+            .min(samples.data.len()),
+    );
+    summary.samples -= early;
     let buffer = buffers.len();
     if encoder == AviAudio::Mp3 {
         #[cfg(feature = "transcode")]
@@ -561,7 +581,11 @@ fn encoded_audio(
     })
 }
 
-pub(super) fn write(command: &Command, jobs: &[(usize, Codec)]) -> Result<serde_json::Value, Stop> {
+pub(super) fn write(
+    command: &Command,
+    jobs: &[(usize, Codec)],
+    start: Rational,
+) -> Result<serde_json::Value, Stop> {
     let path = Path::new(&command.output);
     let force = super::check_output(command, path)?;
     let mut source =
@@ -588,6 +612,7 @@ pub(super) fn write(command: &Command, jobs: &[(usize, Codec)]) -> Result<serde_
                 *stream,
                 output,
                 *encoder,
+                start,
                 &mut chunks,
                 &mut buffers,
             )?,

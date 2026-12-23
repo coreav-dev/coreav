@@ -533,6 +533,10 @@ pub(super) fn probe<S: Source>(
                     track.kind != TrackKind::Video || (head.start.is_some() && head.start == start);
                 head.start = start;
             }
+        } else if track.edit_list == coreav_isobmff::EditList::Multiple {
+            head.start = track
+                .presentation_offset(movie.timescale)
+                .and_then(|offset| i64::try_from(offset.round()).ok());
         }
         priming.push(skip);
         shifts.push(dts_shift(movie, track, &mut *source, limits));

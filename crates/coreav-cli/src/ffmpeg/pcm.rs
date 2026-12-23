@@ -170,7 +170,9 @@ pub(super) fn plan(
     {
         return Err(Refusal::not_native("mixing PCM output channels"));
     }
+    let delay = super::delay(report, stream).unwrap_or_default();
     let mut samples = None;
+    let mut frames_before = None;
     for (input, duration, until) in [
         (true, command.input_duration, command.input_until),
         (false, command.duration, command.until),
@@ -194,6 +196,10 @@ pub(super) fn plan(
                 Refusal::not_native("a lossless audio duration that is not a whole sample count")
             })?;
         samples = Some(samples.map_or(count, |before: u64| before.min(count)));
+        if !input {
+            let late = (delay.as_micros() * u128::from(rate.unwrap_or(0)) + 500_000) / 1_000_000;
+            frames_before = Some(count.saturating_sub(u64::try_from(late).unwrap_or(u64::MAX)));
+        }
     }
     let mask = if matches!(command.muxer, Muxer::Wav | Muxer::Flac)
         && super::int(stream, "channels") > 2
@@ -241,6 +247,7 @@ pub(super) fn plan(
     Ok(Job::Pcm {
         stream: *index,
         samples,
+        frames_before,
         mask,
         format,
     })
@@ -369,7 +376,14 @@ pub(super) fn write_raw(
 
 struct Samples<'a> {
     output: Output<'a>,
+    /// Samples per channel still to write.
     remaining: Option<u64>,
+    /// Samples per channel before the output's end. `ffmpeg` keeps the
+    /// source frames that start by it whole, so they are written up to
+    /// `remaining`.
+    frames_before: Option<u64>,
+    /// Samples per channel the decoder wrote.
+    received: u64,
     frame_bytes: usize,
     mask: Option<u32>,
 }
@@ -386,6 +400,11 @@ impl Sink for Samples<'_> {
 
     fn write(&mut self, samples: &[u8]) -> Result<(), Error> {
         let count = samples.len().checked_div(self.frame_bytes).unwrap_or(0);
+        let ended = self.frames_before.is_some_and(|end| self.received >= end);
+        self.received = self.received.saturating_add(count as u64);
+        if ended {
+            return Ok(());
+        }
         let count = self.remaining.map_or(count, |left| {
             count.min(usize::try_from(left).unwrap_or(usize::MAX))
         });
@@ -401,6 +420,7 @@ pub(super) fn write(
     command: &Command,
     stream: usize,
     samples: Option<u64>,
+    frames_before: Option<u64>,
     mask: Option<u32>,
     format: SampleFormat,
 ) -> Result<serde_json::Value, Stop> {
@@ -420,6 +440,8 @@ pub(super) fn write(
         let mut sink = Samples {
             output,
             remaining: samples,
+            frames_before,
+            received: 0,
             frame_bytes: 0,
             mask,
         };
@@ -427,6 +449,7 @@ pub(super) fn write(
             stream: Some(stream),
             format,
             threads,
+            skip_leading_silence: true,
             ..Options::default()
         };
         let summary = coreav_audio::decode(source, &options, &Limits::default(), &mut sink)

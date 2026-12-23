@@ -17,7 +17,7 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use coreav_audio::{OutputFormat, SampleFormat, Warning};
 use coreav_decode::ErrorKind;
@@ -195,9 +195,10 @@ pub struct EncodedAudio {
     description: Description,
     /// The media timescale: the output's sample rate.
     pub(crate) timescale: u32,
-    /// Media ticks of silence before the first presented sample: where a
-    /// Matroska source's stream starts ([`matroska_start`]); 0 for an MP4
-    /// source, whose leading empty edit the decoder writes as silence.
+    /// Media ticks before the first presented sample: where the caller of
+    /// [`encode`] placed it, or where a Matroska source's stream starts
+    /// ([`matroska_start`]); otherwise 0 for an MP4 source, whose leading
+    /// empty edit the decoder writes as silence.
     pub(crate) start: u64,
     /// The packets, back to back in `spool`.
     pub(crate) samples: Vec<AudioSample>,
@@ -391,11 +392,14 @@ impl EncodedAudio {
 /// tests) and is killed at `deadline`; its packets go to a spool file next
 /// to `output`, at most `max_spool_bytes` of them. With `end`, only the
 /// samples before it are encoded, and a stream whose presentation does not
-/// start at zero is refused.
+/// start at zero is refused. With `start`, the audio starts there in the
+/// output, wherever it starts in the source, and an MP4 source's leading
+/// empty edits are not encoded as silence.
 #[allow(clippy::too_many_arguments)]
 pub fn encode<S: Source>(
     mut source: S,
     encode: &Encode<'_>,
+    start: Option<Duration>,
     end: Option<AudioEnd>,
     limits: &coreav_audio::Limits,
     launcher: Option<&ExecLauncher>,
@@ -421,10 +425,15 @@ pub fn encode<S: Source>(
                     Encode::Aac(..) | Encode::Mp3(..) => None,
                 },
                 channels: None,
+                skip_leading_silence: start.is_some(),
             };
             let summary =
                 coreav_audio::decode(&mut source, &options, limits, feed).map_err(Error::Audio)?;
-            let start = matroska_start(&mut source, Some(summary.stream_index), limits)?;
+            let start = match start {
+                Some(start) => u64::try_from(start.as_nanos())
+                    .map_err(|_| Error::Unsupported("an audio start past 2^64 ns".into()))?,
+                None => matroska_start(&mut source, Some(summary.stream_index), limits)?,
+            };
             Ok((summary, start))
         },
         encode,

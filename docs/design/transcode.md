@@ -975,8 +975,16 @@ own writer adapter.
 encoder defaults are the same as for video transcodes. The standalone
 `coreav transcode` command still requires video.
 
+The output starts at the input's start time, the time its first stream
+starts, selected or not, as with `ffmpeg`. Audio that starts later keeps the
+rest of its delay as an empty edit in MP4 and M4A, before the edit that
+removes the encoder's delay, so the first sample is presented at its own
+time. FFmpeg presents the encoder's delay as sound there and states a start
+earlier by it. An MP3 file has no start, so its first sample is the audio's.
+No silence is encoded for a leading empty edit.
+
 Commands selecting other streams beside the encoded audio, multiple audio
-streams, delayed source audio, video encoder settings, trim options, chapters or source metadata
+streams, video encoder settings, trim options, chapters or source metadata
 that this writer does not preserve are refused before encoding. M4A accepts
 AAC only. `-map_metadata -1` on M4A discards source tags. Encoder-generated
 container tags, file sizes and compressed bit rates need not be identical

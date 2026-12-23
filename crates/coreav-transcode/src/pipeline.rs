@@ -674,6 +674,7 @@ fn execute<S: Source, W: Write>(
         Some(encode) => Some(crate::audio::encode(
             &mut source,
             &encode,
+            None,
             audio_end,
             &coreav_audio::Limits {
                 isobmff: options.isobmff_limits,

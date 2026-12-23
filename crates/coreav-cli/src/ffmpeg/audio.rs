@@ -29,15 +29,6 @@ pub(super) fn plan(
     if trims {
         return Err(Refusal::not_native("seeking or trimming while encoding"));
     }
-    if stream
-        .entries
-        .iter()
-        .any(|(key, value)| *key == "start_pts" && matches!(value, Value::Int(n) if *n > 0))
-    {
-        return Err(Refusal::not_native(
-            "an audio-only encode with a delayed source stream",
-        ));
-    }
     if !matches!(
         (command.muxer, encoder),
         (Muxer::Mp4, AudioEncoder::Aac | AudioEncoder::Libopus)
@@ -197,6 +188,10 @@ pub(super) fn write(
             args: strict_safe.entry(EXEC_ARG),
         },
     };
+    let start = report
+        .streams
+        .get(stream)
+        .and_then(|audio| super::delay(report, audio));
     let deadline = Instant::now() + super::ENCODE_LIMIT;
     output::to_file(path, force, |out| {
         let source = BufferedSource::new(FileSource::open(input).map_err(WriteFailure::from)?);
@@ -204,6 +199,7 @@ pub(super) fn write(
         let encoded = audio::encode(
             source,
             &encode,
+            start,
             None,
             &limits,
             Some(&launcher),

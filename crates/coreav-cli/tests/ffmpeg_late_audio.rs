@@ -1,0 +1,387 @@
+//! Audio-only outputs of files whose audio starts after time 0 start where
+//! the pinned FFmpeg starts them, and `coreav ffprobe` reports that start.
+#![cfg(all(
+    feature = "native-h264",
+    feature = "aac",
+    any(target_os = "linux", target_os = "macos")
+))]
+#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
+
+#[path = "../../../test-support/oracle.rs"]
+mod test_oracle;
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const RATE: usize = 44_100;
+
+struct Fixture(PathBuf);
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+fn success(result: Output) -> Vec<u8> {
+    assert!(result.status.success(), "{result:?}");
+    result.stdout
+}
+
+fn policy() -> impl Iterator<Item = &'static str> {
+    include_str!("../../../scripts/oracle-audio-args.txt").split_whitespace()
+}
+
+fn ffmpeg(dir: &Path, args: &[&str]) -> Vec<u8> {
+    success(
+        Command::new(test_oracle::require().ffmpeg())
+            .args(["-nostdin", "-v", "error", "-y"])
+            .args(policy())
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap(),
+    )
+}
+
+fn native(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_coreav"))
+        .args(["ffmpeg", "-y"])
+        .args(args)
+        .current_dir(dir)
+        .env("COREAV_FFMPEG", test_oracle::require().ffmpeg())
+        .env("COREAV_FALLBACK", dir.join("no-whole-command-fallback"))
+        .env_remove("COREAV_FALLBACK_ACTIVE")
+        .env_remove("COREAV_STRICT_SAFE")
+        .output()
+        .unwrap()
+}
+
+/// The audio's samples, as the pinned FFmpeg decodes them.
+fn samples(dir: &Path, file: &str) -> Vec<u8> {
+    ffmpeg(dir, &["-i", file, "-map", "0:a", "-f", "s16le", "-"])
+}
+
+fn probe(program: &mut Command, dir: &Path, args: &[&str], file: &str) -> String {
+    String::from_utf8(success(
+        program
+            .args(["-v", "error"])
+            .args(args)
+            .args(["-of", "csv=p=0", file])
+            .current_dir(dir)
+            .output()
+            .unwrap(),
+    ))
+    .unwrap()
+}
+
+fn start(dir: &Path, file: &str) -> f64 {
+    probe(
+        &mut Command::new(test_oracle::require().ffprobe()),
+        dir,
+        &["-select_streams", "a", "-show_entries", "stream=start_time"],
+        file,
+    )
+    .trim()
+    .parse()
+    .unwrap()
+}
+
+/// Writes `source` with the edit list of its track `track` replaced by
+/// `edits`, each a duration in milliseconds and a media time in seconds, or
+/// `None` for an empty edit. The movie box is the file's last.
+fn edited(dir: &Path, source: &str, track: usize, edits: &[(u32, Option<f64>)], output: &str) {
+    fn child(bytes: &[u8], parent: usize, kind: &[u8; 4], nth: usize) -> usize {
+        let word = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+        let mut at = parent + 8;
+        let mut seen = 0;
+        while at < parent + word(parent) {
+            if &bytes[at + 4..at + 8] == kind {
+                if seen == nth {
+                    return at;
+                }
+                seen += 1;
+            }
+            at += word(at);
+        }
+        panic!("no {}", String::from_utf8_lossy(kind));
+    }
+    let mut bytes = std::fs::read(dir.join(source)).unwrap();
+    let word = |bytes: &[u8], at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+    let mut moov = 0;
+    while &bytes[moov + 4..moov + 8] != b"moov" {
+        moov += word(&bytes, moov) as usize;
+    }
+    assert_eq!(moov + word(&bytes, moov) as usize, bytes.len());
+    let scale = word(&bytes, child(&bytes, moov, b"mvhd", 0) + 20);
+    let trak = child(&bytes, moov, b"trak", track);
+    let media = word(
+        &bytes,
+        child(&bytes, child(&bytes, trak, b"mdia", 0), b"mdhd", 0) + 20,
+    );
+    let edts = child(&bytes, trak, b"edts", 0);
+    let elst = child(&bytes, edts, b"elst", 0);
+    let old = word(&bytes, elst) as usize;
+    let mut list = u32::try_from(16 + 12 * edits.len())
+        .unwrap()
+        .to_be_bytes()
+        .to_vec();
+    list.extend(b"elst\0\0\0\0");
+    list.extend(u32::try_from(edits.len()).unwrap().to_be_bytes());
+    for (milliseconds, time) in edits {
+        let duration = u64::from(*milliseconds) * u64::from(scale) / 1000;
+        list.extend(u32::try_from(duration).unwrap().to_be_bytes());
+        list.extend(
+            time.map_or(-1, |t| (t * f64::from(media)).round() as i32)
+                .to_be_bytes(),
+        );
+        list.extend(0x10000u32.to_be_bytes());
+    }
+    for at in [moov, trak, edts] {
+        let size = word(&bytes, at) as usize + list.len() - old;
+        bytes[at..at + 4].copy_from_slice(&u32::try_from(size).unwrap().to_be_bytes());
+    }
+    bytes.splice(elst..elst + old, list);
+    std::fs::write(dir.join(output), bytes).unwrap();
+}
+
+/// Three seconds of FLAC audio: from time 0 (`clean`), one second late alone
+/// and with its video (`alone`, `both`), and one second after its video
+/// (`apart`).
+fn fixture(name: &str) -> Fixture {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("late-audio-{name}-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let video = [
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=64x48:rate=25:duration=3",
+    ];
+    let audio = [
+        "-f",
+        "lavfi",
+        "-i",
+        "aevalsrc='0.4*sin(2000*t)+0.1*sin(900*t*t)':s=44100:d=3",
+    ];
+    let codecs = [
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-bf", "0", "-c:a", "flac",
+    ];
+    let late = ["-output_ts_offset", "1"];
+    let alone = [&audio[..], &codecs].concat();
+    let both = [&video[..], &audio, &codecs].concat();
+    ffmpeg(&dir, &[&alone[..], &["clean.mp4"]].concat());
+    for file in ["alone.mp4", "alone.mkv"] {
+        ffmpeg(&dir, &[&alone[..], &late, &[file]].concat());
+    }
+    ffmpeg(&dir, &[&both[..], &late, &["both.mp4"]].concat());
+    for file in ["apart.mp4", "apart.mkv"] {
+        ffmpeg(
+            &dir,
+            &[&video[..], &["-itsoffset", "1"], &audio, &codecs, &[file]].concat(),
+        );
+    }
+    Fixture(dir)
+}
+
+#[test]
+fn lossless_outputs_have_no_silence_before_late_audio() {
+    let fixture = fixture("lossless");
+    let dir = &fixture.0;
+    for source in [
+        "alone.mp4",
+        "both.mp4",
+        "apart.mp4",
+        "alone.mkv",
+        "apart.mkv",
+    ] {
+        for limit in [&[][..], &["-t", "2"], &["-to", "1.5"], &["-t", "0.5"]] {
+            for output in ["wav", "flac"] {
+                let case = format!("{source} {limit:?} {output}");
+                let (mine, theirs) = (format!("mine.{output}"), format!("theirs.{output}"));
+                let args = [
+                    &["-i", source, "-vn", "-map_metadata", "-1"],
+                    limit,
+                    &[&mine],
+                ]
+                .concat();
+                let result = native(dir, &args);
+                assert!(result.status.success(), "{case}: {result:?}");
+                ffmpeg(
+                    dir,
+                    &[&["-i", source, "-vn"], limit, &[theirs.as_str()]].concat(),
+                );
+                let (mine, theirs) = (samples(dir, &mine), samples(dir, &theirs));
+                assert!(mine == theirs, "{case}: {} {}", mine.len(), theirs.len());
+            }
+        }
+    }
+}
+
+#[test]
+fn encoded_outputs_place_late_audio_after_the_files_start() {
+    let fixture = fixture("encoded");
+    let dir = &fixture.0;
+    let encodes: [(&[&str], &str); 4] = [
+        (&["-c:a", "aac", "-map_metadata", "-1"], "m4a"),
+        (&["-map_metadata", "-1"], "mp3"),
+        (&[], "avi"),
+        (&["-c:a", "pcm_s16le"], "avi"),
+    ];
+    for (options, output) in encodes {
+        let encode = |source: &str| {
+            let name = format!("{source}.{output}");
+            let result = native(dir, &[&["-i", source, "-vn"], options, &[&name]].concat());
+            assert!(
+                result.status.success(),
+                "{source} {options:?} {output}: {result:?}"
+            );
+            (std::fs::read(dir.join(&name)).unwrap(), name)
+        };
+        let clean = encode("clean.mp4").0;
+        for source in ["alone.mp4", "both.mp4"] {
+            assert!(
+                encode(source).0 == clean,
+                "{source} {options:?} {output}: not the encode of the same audio from 0"
+            );
+        }
+        let (bytes, name) = encode("apart.mp4");
+        match output {
+            "mp3" => assert!(bytes == clean, "an MP3 file has no start"),
+            "m4a" => {
+                assert_eq!(start(dir, &name), 1.0);
+                ffmpeg(
+                    dir,
+                    &["-i", "apart.mp4", "-vn", "-c:a", "aac", "theirs.m4a"],
+                );
+                let theirs = start(dir, "theirs.m4a");
+                assert!(
+                    (theirs - 1.0).abs() <= 1024.0 / RATE as f64 + 1e-6,
+                    "{theirs}"
+                );
+            }
+            _ if !options.is_empty() => {
+                let mut late = vec![0; 2 * RATE];
+                late.extend(samples(dir, "clean.mp4"));
+                assert!(
+                    samples(dir, &name) == late,
+                    "AVI keeps the delay as silence"
+                );
+            }
+            _ => {}
+        }
+    }
+    for (source, expected) in [("alone.mkv", 0.0), ("apart.mkv", 1.0)] {
+        for (options, output) in [
+            (&["-c:a", "aac", "-map_metadata", "-1"][..], "m4a"),
+            (&[], "mp3"),
+        ] {
+            let name = format!("{source}.{output}");
+            let result = native(
+                dir,
+                &[&["-i", source, "-vn"], options, &[name.as_str()]].concat(),
+            );
+            assert!(result.status.success(), "{source} {output}: {result:?}");
+            if output == "m4a" {
+                assert_eq!(start(dir, &name), expected, "{source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_late_edit_list_with_several_edits_starts_after_its_empty_edits() {
+    let fixture = fixture("edits");
+    let dir = &fixture.0;
+    let two = [(1000, None), (1000, Some(0.0)), (1000, Some(1.5))];
+    edited(dir, "alone.mp4", 0, &two, "edits.mp4");
+    let far = [(400, None), (600, None), (500, Some(2.0)), (500, Some(2.5))];
+    edited(dir, "alone.mp4", 0, &far, "far.mp4");
+    edited(
+        dir,
+        "both.mp4",
+        1,
+        &[(2000, None), two[1], two[2]],
+        "track.mp4",
+    );
+    edited(
+        dir,
+        "both.mp4",
+        0,
+        &[(500, None), two[1], two[2]],
+        "video.mp4",
+    );
+    let entries = [
+        "-show_entries",
+        "stream=start_pts,start_time:format=start_time",
+    ];
+    for file in ["edits.mp4", "far.mp4", "track.mp4", "video.mp4"] {
+        let mine = probe(
+            Command::new(env!("CARGO_BIN_EXE_coreav")).arg("ffprobe"),
+            dir,
+            &entries,
+            file,
+        );
+        let theirs = probe(
+            &mut Command::new(test_oracle::require().ffprobe()),
+            dir,
+            &entries,
+            file,
+        );
+        assert_eq!(mine, theirs, "{file}");
+    }
+
+    let whole = samples(dir, "clean.mp4");
+    let kept = [&whole[..2 * RATE], &whole[3 * RATE..5 * RATE]].concat();
+    for (options, output) in [
+        (&["-map_metadata", "-1"][..], "wav"),
+        (&["-c:a", "pcm_s16le"], "avi"),
+    ] {
+        let name = format!("edits.{output}");
+        let result = native(
+            dir,
+            &[&["-i", "edits.mp4", "-vn"], options, &[name.as_str()]].concat(),
+        );
+        assert!(result.status.success(), "{output}: {result:?}");
+        assert!(samples(dir, &name) == kept, "{output}");
+    }
+    let result = native(
+        dir,
+        &[
+            "-i",
+            "edits.mp4",
+            "-vn",
+            "-c:a",
+            "aac",
+            "-map_metadata",
+            "-1",
+            "edits.m4a",
+        ],
+    );
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(start(dir, "edits.m4a"), 0.0);
+    assert_eq!(
+        probe(
+            &mut Command::new(test_oracle::require().ffprobe()),
+            dir,
+            &["-show_entries", "stream=duration"],
+            "edits.m4a"
+        )
+        .trim(),
+        "2.000000"
+    );
+
+    let copy = ["-i", "track.mp4", "-map", "0:v", "-c", "copy"];
+    let result = native(dir, &[&copy[..], &["mine.mp4"]].concat());
+    assert!(result.status.success(), "{result:?}");
+    ffmpeg(dir, &[&copy[..], &["theirs.mp4"]].concat());
+    let packets = |file| {
+        probe(
+            &mut Command::new(test_oracle::require().ffprobe()),
+            dir,
+            &["-show_entries", "packet=pts,dts,duration,size"],
+            file,
+        )
+    };
+    assert_eq!(packets("mine.mp4"), packets("theirs.mp4"));
+}

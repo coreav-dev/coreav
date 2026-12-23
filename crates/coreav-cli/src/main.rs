@@ -1527,6 +1527,7 @@ fn run_decode_audio(args: &DecodeAudioArgs) -> ExitCode {
         threads: usize::from(args.threads),
         sample_rate: args.rate,
         channels: args.channels,
+        skip_leading_silence: false,
     };
     let mut remote = match open_remote(&args.input) {
         Ok(remote) => remote,

@@ -115,7 +115,12 @@ pub enum Job {
     /// A fully registered raw audio conversion.
     RawAudio(raw_audio::Plan),
     /// Selected streams written to AVI, with explicit audio jobs.
-    Avi(Vec<(usize, Codec)>),
+    Avi {
+        /// Source stream indexes and their codecs, in output order.
+        streams: Vec<(usize, Codec)>,
+        /// The input's start time, where the output starts.
+        start: Rational,
+    },
     /// Mapped streams copied from several MP4/MOV sources.
     RemuxInputs {
         /// Input-file and stream indexes in output order.
@@ -131,6 +136,9 @@ pub enum Job {
         stream: usize,
         /// The duration limit in sample frames, or the whole presentation.
         samples: Option<u64>,
+        /// The sample frames from the stream's start to the output's end,
+        /// by which every kept source frame starts.
+        frames_before: Option<u64>,
         /// The selected stream's reported speaker positions for the writer.
         mask: Option<u32>,
         /// The exact integer representation supplied to the writer.
@@ -498,7 +506,7 @@ fn run_command(
         return Err(Refusal::not_native("image capture requires a PNG or BMP frame job").into());
     }
     #[cfg(feature = "transcode")]
-    if let Job::Avi(streams) = &job
+    if let Job::Avi { streams, .. } = &job
         && streams
             .iter()
             .any(|(_, c)| *c == Codec::AviAudio(args::AviAudio::Mp3))
@@ -1423,9 +1431,24 @@ fn input_start(report: &Report) -> Rational {
         .unwrap_or(Rational::from_int(0))
 }
 
+/// How long after the input's start time a stream starts, both as `ffprobe`
+/// prints them: where `ffmpeg` places it in an output of its own. `None`
+/// for a stream that does not start after time 0.
+fn delay(report: &Report, stream: &Stream) -> Option<std::time::Duration> {
+    let start = entry_micros(&stream.entries, "start_time").filter(|us| *us > 0)?;
+    let origin = micros(report, "start_time").unwrap_or(0);
+    let delay = u64::try_from(start.saturating_sub(origin)).unwrap_or(0);
+    Some(std::time::Duration::from_micros(delay))
+}
+
 /// A time of the format as `ffprobe` prints it, in whole microseconds.
 fn micros(report: &Report, key: &str) -> Option<i128> {
-    report.format.iter().find_map(|(name, value)| match value {
+    entry_micros(&report.format, key)
+}
+
+/// A time among the entries of a stream or the format, in whole microseconds.
+fn entry_micros(entries: &[(&'static str, Value)], key: &str) -> Option<i128> {
+    entries.iter().find_map(|(name, value)| match value {
         Value::Time(seconds) if *name == key => Some(i128::from((seconds * 1e6).round() as i64)),
         _ => None,
     })
@@ -1987,17 +2010,18 @@ fn write(command: &Command, job: &Job) -> Result<serde_json::Value, Stop> {
     if let Job::RawAudio(plan) = job {
         return raw_audio::write(command, plan);
     }
-    if let Job::Avi(streams) = job {
-        return avi::write(command, streams);
+    if let Job::Avi { streams, start } = job {
+        return avi::write(command, streams, *start);
     }
     if let Job::Pcm {
         stream,
         samples,
+        frames_before,
         mask,
         format,
     } = job
     {
-        return pcm::write(command, *stream, *samples, *mask, *format);
+        return pcm::write(command, *stream, *samples, *frames_before, *mask, *format);
     }
     let input = Path::new(&command.input);
     let (allowlist, mkv_allowlist) = crate::matroska::allowlists(None, false).map_err(|_| {
@@ -2172,7 +2196,7 @@ fn write(command: &Command, job: &Job) -> Result<serde_json::Value, Stop> {
             Ok(crate::join::document(&summary, paths))
         }
         Job::Mpegts { .. }
-        | Job::Avi(_)
+        | Job::Avi { .. }
         | Job::Split(_)
         | Job::Transcode(_)
         | Job::Ffv1 { .. }
