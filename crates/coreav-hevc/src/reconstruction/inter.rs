@@ -1198,18 +1198,16 @@ pub(super) fn predict(
         if nondefault {
             weighted = true;
             let mut changed = 0;
-            for dy in 0..height {
-                for dx in 0..width {
-                    let expected = frame
-                        .scratch
-                        .inter_output
-                        .get(dy * width + dx)
-                        .ok_or(Error::InvalidData("inter_weight_comparison"))?;
-                    let actual = plane
-                        .get(offset + dy * plane_width + dx)
-                        .ok_or(Error::InvalidData("inter_destination"))?;
-                    changed += u64::from(actual != expected);
-                }
+            let rows = plane
+                .get(offset..)
+                .ok_or(Error::InvalidData("inter_destination"))?;
+            let expected = frame.scratch.inter_output.chunks_exact(width);
+            for (row, expected) in rows.chunks(plane_width).zip(expected).take(height) {
+                let differing = row
+                    .iter()
+                    .zip(expected)
+                    .map(|(actual, expected)| u32::from(actual != expected));
+                changed += u64::from(differing.sum::<u32>());
             }
             *frame
                 .inter_stats

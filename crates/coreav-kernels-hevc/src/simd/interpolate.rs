@@ -653,6 +653,12 @@ unsafe fn copy_row<E: Element>(row: &[u16], out: Out<E>, y: usize, shift: u8) {
         }
         x += 8;
     }
+    if x + 4 <= width {
+        let samples = unsafe { _mm_loadl_epi64(row.as_ptr().add(x).cast()) };
+        let values = _mm_sll_epi32(_mm_cvtepu16_epi32(samples), count);
+        unsafe { out.four(y, x, values) };
+        x += 4;
+    }
     for (x, &sample) in row.iter().enumerate().take(width).skip(x) {
         unsafe { out.one(y, x, i32::from(sample) << shift) };
     }
