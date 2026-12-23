@@ -140,6 +140,7 @@ pub fn remux_mp4_inputs_with_options<S: Source, W: Write>(
 ) -> Result<RemuxSummary, ExtractError> {
     let origins = options.origins.clone();
     let options = RemuxOptions {
+        timecodes: options.timecodes.clone(),
         interleave_packets: options.interleave_packets,
         rebuild_durations: options.rebuild_durations,
         on_unsupported: OnUnsupported::Fail,
@@ -277,6 +278,11 @@ fn remux<S: Source, R: Source, W: Write>(
         && (replacements.video.is_some() || replacements.audio.is_some())
     {
         return Err(unsupported("an origin with replacements").into());
+    }
+    if !options.timecodes.is_empty()
+        && (replacements.video.is_some() || replacements.audio.is_some())
+    {
+        return Err(unsupported("a timecode with replacements").into());
     }
     if options.origin.is_some_and(|o| o.num <= 0) || origins.iter().any(|o| o.num < 0 || o.den == 0)
     {
@@ -940,6 +946,35 @@ fn remux<S: Source, R: Source, W: Write>(
         });
     drop(retained);
 
+    let mut timecodes = Vec::new();
+    for (n, t) in options.timecodes.iter().enumerate() {
+        if kept
+            .get(t.stream)
+            .is_none_or(|k| k.track.kind != TrackKind::Video)
+            || options
+                .timecodes
+                .iter()
+                .take(n)
+                .any(|other| other.stream == t.stream)
+        {
+            return Err(Error::NoSuchTrack.into());
+        }
+        match t.timecode.add(&mut muxer, t.stream) {
+            Ok(track) => timecodes.push((t.stream, track)),
+            Err(Error::LimitExceeded { .. } | Error::Overflow { .. }) => {
+                timecodes.clear();
+                while muxer.track_count() > kept.len() {
+                    muxer.pop_track();
+                }
+                break;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    for (video, track) in timecodes {
+        crate::timecode::refer(&mut muxer, video, track)?;
+    }
+
     let head = muxer.write_head(&mut out)?;
 
     // Pass 2: the samples, in the order of the chunks in `mdat`.
@@ -997,6 +1032,13 @@ fn remux<S: Source, R: Source, W: Write>(
         }
         let mut windows: Vec<CopyWindow> = shared.iter().map(|_| CopyWindow::new()).collect();
         muxer.for_each_chunk(|track, samples| -> Result<(), ExtractError> {
+            if let Some(t) = track
+                .checked_sub(kept.len())
+                .and_then(|i| options.timecodes.get(i))
+            {
+                out.write_all(&t.timecode.sample())?;
+                return Ok(());
+            }
             let cursor = cursors.get_mut(track).ok_or_else(overflow)?;
             for _ in 0..samples {
                 let packet = cursor.packets.next().ok_or(ExtractError::SourceChanged)??;
@@ -1995,7 +2037,7 @@ fn plan<'m, S: Source>(
     // size (`replaced_matrix`).
     let mut matrix = match media {
         TrackMedia::Video { matrix, .. } => matrix,
-        TrackMedia::Audio { .. } => track.matrix,
+        TrackMedia::Audio { .. } | TrackMedia::Timecode => track.matrix,
     };
     let mut language = track_language(track, trak);
     let (mut created, mut media_created) = (track.creation_time, track.media_creation_time);
@@ -2019,7 +2061,7 @@ fn plan<'m, S: Source>(
             width,
             height,
         },
-        audio @ TrackMedia::Audio { .. } => audio,
+        other @ (TrackMedia::Audio { .. } | TrackMedia::Timecode) => other,
     };
     // A replaced stream's edits are computed from the probe's model of the
     // source's (`ReplacedEdits`).

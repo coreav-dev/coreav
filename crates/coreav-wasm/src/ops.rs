@@ -621,6 +621,7 @@ fn remux_document<S: Source, W: Write>(
             on_unsupported,
             metadata,
             left_out_covers: Vec::new(),
+            timecodes: Vec::new(),
         };
         let summary = remux_mp4(source, &limits, &allowlist, &remux_options, &mut out)
             .map_err(|error| to_failure(ClipFailure::from(error)))?;

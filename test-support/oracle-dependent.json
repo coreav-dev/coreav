@@ -53,6 +53,7 @@
     "copied_video_aac_encoding_preserves_destinations_and_exact_fallback",
     "copied_video_reconstructs_conflicting_declared_media_durations",
     "copied_video_refuses_a_later_sample_before_its_first_composition",
+    "copies_keep_the_timecode_as_the_pinned_ffmpeg_does",
     "copies_of_late_files_match_the_pinned_ffmpeg",
     "cover_selections_agree_with_the_pinned_ffmpeg",
     "first_input_only_maps_reuse_ordinary_copy_timing",

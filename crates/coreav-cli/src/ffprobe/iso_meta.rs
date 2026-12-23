@@ -36,8 +36,8 @@
 //!   `descriptions`.
 //! - A timecode track's first sample, a frame number, is printed with the
 //!   rate its sample description gives; streams whose `tmcd` reference
-//!   names it repeat it, and the format has it when no `tmcd` reference
-//!   names its position plus one.
+//!   names it repeat it, and the format has the first that no `tmcd`
+//!   reference names.
 //! - Chapters are the samples of the QuickTime chapter track, when a `chap`
 //!   reference names one with samples (time base 1/its timescale, each
 //!   ending where its sample ends), else the Nero `chpl` list (time base
@@ -848,13 +848,17 @@ fn format_tags(meta: &Metadata, timecodes: &[Option<String>], names_supported: &
             .filter(|r| r.kind == FourCc(*b"tmcd"))
             .flat_map(|r| r.track_ids.iter().copied())
             .collect();
-        for (index, timecode) in timecodes.iter().enumerate() {
-            let position = u32::try_from(index).ok().and_then(|i| i.checked_add(1));
-            if let (Some(timecode), Some(position)) = (timecode, position) {
-                if !named.contains(&position) {
-                    dict.set("timecode", timecode.clone());
-                }
-            }
+        let mut common = meta
+            .tracks
+            .iter()
+            .zip(timecodes)
+            .filter_map(|(track, timecode)| {
+                timecode
+                    .as_ref()
+                    .filter(|_| track.track_id.is_none_or(|id| !named.contains(&id)))
+            });
+        if let Some(timecode) = common.next() {
+            dict.set("timecode", timecode.clone());
         }
     }
     dict

@@ -844,6 +844,7 @@ fn run_remux(
         on_unsupported,
         metadata,
         left_out_covers: Vec::new(),
+        timecodes: Vec::new(),
     };
     let mkv_options = MatroskaRemuxOptions {
         streams,

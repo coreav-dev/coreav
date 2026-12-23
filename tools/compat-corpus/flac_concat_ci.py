@@ -16,6 +16,7 @@ import copy_check
 import decoded_output
 import join_check
 import late_copy_ci
+import timecode_copy_ci
 from oracle_audio import INPUT_ARGS as AUDIO_DECODE_INPUT
 
 LEGACY_ORACLE = copy_check.oracle
@@ -254,6 +255,12 @@ def exact_cases(records):
 
 
 def current_oracle(record, tools):
+    if timecode_copy_ci.applies(record, tools):
+        return timecode_copy_ci.problems(record, tools, untimed_oracle)
+    return untimed_oracle(record, tools)
+
+
+def untimed_oracle(record, tools):
     if late_copy_ci.applies(record, tools):
         return late_copy_ci.problems(record, tools)
     expected_format = qualified_format(record, tools)

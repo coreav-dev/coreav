@@ -239,8 +239,10 @@ file names.
 - What each reports: `ffprobe` shows the timecode track's start as a
   `timecode` tag of the video stream it refers to, and of the file; without
   the timecode track the output has no such tag.
-- Why: MP4 has no timecode track; the remux drops streams it cannot carry
-  and lists them (`design/remux.md`, "Streams").
+- Why: ISO/IEC 14496-12 defines no timecode track; `coreav remux` drops
+  streams it cannot carry and lists them (`design/remux.md`, "Streams").
+  `coreav ffmpeg -c copy` writes the track, as FFmpeg does ("Timecode
+  tracks" there).
 - Coverage requires: the tag in the source and not in the output, and a
   source stream with the `tmcd` sample entry among the reported dropped
   streams.
