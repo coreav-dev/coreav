@@ -4,6 +4,8 @@ pub(crate) use interpolate::{BLOCK_SCRATCH_BYTES, Block};
 
 mod combine;
 mod deblock;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod fence;
 mod interpolate;
 mod inverse;
 mod loop_filter;
