@@ -829,7 +829,8 @@ impl FrameHeader {
             + u64::from(s.superres_denom / 2))
         .checked_div(u64::from(s.superres_denom))
         .unwrap_or(0) as u32;
-        cx.limits.check_size(s.upscaled_width, s.frame_height)?;
+        cx.limits
+            .check_size(s.upscaled_width, s.frame_height, &cx.sequence.color)?;
         s.mi_cols = 2 * ((s.frame_width + 7) >> 3);
         s.mi_rows = 2 * ((s.frame_height + 7) >> 3);
         Ok(())

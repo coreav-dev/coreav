@@ -77,6 +77,7 @@ impl Backend for NativeAv1 {
             max_width: limits.max_width,
             max_height: limits.max_height,
             max_pixels: limits.max_pixels,
+            max_frame_bytes: limits.max_frame_bytes,
             max_memory_bytes: limits.max_memory_bytes,
         };
         let keyframes_only = self.options.keyframes_only;
@@ -109,8 +110,10 @@ impl Backend for NativeAv1 {
         // A sync sample carries its own sequence header; the record's copy
         // only serves a stream whose first sample lacks it, so a record the
         // parser refuses leaves the decision to the samples.
-        if decoder.read_config(obus).is_err() {
-            decoder.parser = parser();
+        match decoder.read_config(obus) {
+            Err(error) if error.kind == ErrorKind::Timeout => return Err(error),
+            Err(_) => decoder.parser = parser(),
+            Ok(()) => {}
         }
         Ok(Box::new(decoder))
     }
@@ -213,6 +216,7 @@ impl NativeDecoder {
     /// first packet.
     fn read_config(&mut self, mut obus: &[u8]) -> Result<(), Error> {
         while !obus.is_empty() {
+            self.check()?;
             let header = ObuHeader::read(obus).map_err(codec_error)?;
             let (obu, rest) = obus
                 .split_at_checked(header.total_bytes())
@@ -280,7 +284,7 @@ impl NativeDecoder {
             let ready = convert(picture, &frame, color, packet.pts, &self.limits)?;
             let total = self
                 .parser
-                .retained_bytes()
+                .held_bytes()
                 .checked_add(self.queue_memory(1)?)
                 .and_then(|n| n.checked_add(ready.memory))
                 .ok_or(limit("AV1 memory overflow"))?;

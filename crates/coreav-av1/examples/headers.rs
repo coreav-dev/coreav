@@ -46,6 +46,7 @@ fn run(data: &[u8], out: &mut impl Write) -> std::io::Result<Result<(), coreav_a
         max_width: 1 << 16,
         max_height: 1 << 16,
         max_pixels: 1 << 32,
+        max_frame_bytes: u64::MAX,
         max_memory_bytes: u64::MAX,
     };
     let mut parser = Parser::new(limits);

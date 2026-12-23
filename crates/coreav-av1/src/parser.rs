@@ -603,6 +603,24 @@ impl Parser {
         self.complete(pending, &sequence)
     }
 
+    /// The bytes the reference slots hold, each frame once, and those of
+    /// [`Parser::picture`] when it is a film grain copy that no slot holds.
+    pub fn held_bytes(&self) -> u64 {
+        let own = self
+            .picture
+            .as_ref()
+            .map(Picture::samples)
+            .filter(|samples| {
+                !self
+                    .stored
+                    .iter()
+                    .flatten()
+                    .any(|stored| Arc::ptr_eq(&stored.samples, samples))
+            });
+        self.retained_bytes()
+            .saturating_add(own.map_or(0, |samples| samples.bytes()))
+    }
+
     /// The bytes the reference slots hold, each frame once.
     pub fn retained_bytes(&self) -> u64 {
         let mut counted: Vec<*const Stored> = Vec::new();

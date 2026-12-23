@@ -12,6 +12,8 @@ pub enum LimitKind {
     Height,
     /// `max_pixels`: luma samples of one frame.
     Pixels,
+    /// `max_frame_bytes`: packed bytes of one frame's samples.
+    FrameBytes,
     /// The allocator refused the memory a frame's arrays need.
     Memory,
 }
@@ -22,6 +24,7 @@ impl LimitKind {
             LimitKind::Width => "max_width",
             LimitKind::Height => "max_height",
             LimitKind::Pixels => "max_pixels",
+            LimitKind::FrameBytes => "max_frame_bytes",
             LimitKind::Memory => "memory",
         }
     }

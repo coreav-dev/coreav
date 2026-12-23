@@ -96,8 +96,7 @@ def default_video_codec(path, args):
     codec = streams[0].get('codec_name') if len(streams) == 1 else None
     if r.returncode == 0 and isinstance(codec, str) and re.fullmatch(r'[a-z0-9_]+', codec):
         return codec, None
-    error = (r.stderr.strip().splitlines() or [''])[-1].replace(str(path), 'FILE')
-    return None, f'exit {r.returncode}, {len(streams)} streams, {error[:160]!r}'
+    return None, f'exit {r.returncode}, {len(streams)} streams'
 
 
 def frames(path, args):
@@ -165,9 +164,10 @@ def counts(records):
 
 
 def summarize(args):
-    paths = sorted(pathlib.Path(args.records).glob('*.json'))
-    if len(paths) != args.shards:
-        raise SystemExit(f'{len(paths)} shard records, {args.shards} expected')
+    paths = [pathlib.Path(args.records) / f'shard-{i}.json' for i in range(args.shards)]
+    found = sorted(pathlib.Path(args.records).glob('*.json'))
+    if found != sorted(paths):
+        raise SystemExit(f'{len(found)} records, not shard-0.json to shard-{args.shards - 1}.json')
     records = []
     for path in paths:
         data = json.loads(path.read_text())

@@ -44,6 +44,10 @@ impl Picture {
         }
     }
 
+    pub(crate) fn samples(&self) -> &Arc<Samples> {
+        &self.samples
+    }
+
     /// `BitDepth`.
     pub fn bit_depth(&self) -> u8 {
         self.bit_depth

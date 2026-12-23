@@ -1297,6 +1297,36 @@ fn the_memory_budget_counts_the_frames_the_reference_slots_keep() {
     }
 }
 
+#[test]
+fn the_held_bytes_count_the_picture_no_slot_holds() {
+    let mut grained = 0;
+    for stream in streams(1, 40) {
+        let mut parser = Parser::new(Limits::default());
+        for unit in &stream.units {
+            let mut rest = unit.as_slice();
+            while !rest.is_empty() {
+                let (_, used) = parser.read_obu(rest).unwrap();
+                rest = &rest[used..];
+                let (held, retained) = (parser.held_bytes(), parser.retained_bytes());
+                let Some(picture) = parser.picture() else {
+                    assert_eq!(held, retained);
+                    continue;
+                };
+                let own = retained + picture.samples().bytes();
+                let grain = parser.sequence_header().unwrap().film_grain_params_present
+                    && parser.frame_header().unwrap().film_grain.apply_grain;
+                if grain {
+                    grained += 1;
+                    assert_eq!(held, own);
+                } else {
+                    assert!(held == retained || held == own, "{held} {retained} {own}");
+                }
+            }
+        }
+    }
+    assert!(grained > 0);
+}
+
 /// Flips a bit, cuts, overwrites, repeats or drops a temporal unit of
 /// `units`.
 fn damage(rng: &mut Rng, units: &mut Vec<Vec<u8>>) {

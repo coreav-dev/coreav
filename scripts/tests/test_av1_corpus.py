@@ -87,6 +87,13 @@ class Summary(unittest.TestCase):
         self.assertEqual(self.summarize([[self.agree]]), 'refused')
         self.assertEqual(self.summarize([[self.agree], (2, [self.agree])]), 'refused')
 
+    def test_refuses_another_file_in_place_of_a_shard(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name in ('shard-0.json', 'backup.json'):
+                (pathlib.Path(d) / name).write_text(json.dumps({'files': 1, 'records': [self.agree]}))
+            with self.assertRaises(SystemExit):
+                av1_corpus.summarize(type('Args', (), {'records': d, 'shards': 2}))
+
     def test_fails_with_no_file(self):
         self.assertEqual(self.summarize([[], []]), 1)
 

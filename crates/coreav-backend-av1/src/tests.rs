@@ -240,7 +240,14 @@ fn every_boundary_limit_is_checked() {
         timeout: Duration::ZERO,
         ..Limits::default()
     };
-    assert_eq!(send(expired, 1), Some(ErrorKind::Timeout));
+    assert_eq!(send(expired.clone(), 1), Some(ErrorKind::Timeout));
+    assert_eq!(
+        NativeAv1::new()
+            .open(&av1c(&SEQUENCE), &expired)
+            .err()
+            .map(|e| e.kind),
+        Some(ErrorKind::Timeout)
+    );
 }
 
 #[test]
