@@ -4,9 +4,10 @@
 use crate::tables::SUBPEL_FILTERS;
 use crate::{
     BitDepth, Blend, CdefStrength, FilterSize, InterBlock, InterpFilter, Mask, Pass, Pixel, Plane,
-    PlaneMut, Strength, TxSize, TxType, block_inter_prediction, cdef_direction, cdef_filter,
-    difference_weight_mask, inverse_transform_add, loop_filter_edge, overlap_blend, without_simd,
-    write_compound, write_inter_intra, write_prediction,
+    PlaneMut, RestorationBlock, Source, Strength, TxSize, TxType, block_inter_prediction,
+    cdef_direction, cdef_filter, difference_weight_mask, inverse_transform_add, loop_filter_edge,
+    overlap_blend, self_guided_filter, wiener_filter, without_simd, write_compound,
+    write_inter_intra, write_prediction,
 };
 
 pub(super) struct Random(u64);
@@ -404,6 +405,86 @@ fn deblocking_equals_the_scalar_kernel() {
             deblock::<u8>(random, BitDepth::Eight);
             deblock::<u16>(random, BitDepth::Ten);
             deblock::<u16>(random, BitDepth::Twelve);
+        }
+    });
+}
+
+fn restoration<P: Pixel>(random: &mut Random, bit_depth: BitDepth) {
+    let small = |random: &mut Random| random.pick(&[0, 1, 2, 3, 5, 20]) as usize;
+    let (w, h) = (
+        random.pick(&[1, 2, 7, 8, 15, 16, 17, 40, 64, 64, 100, 256]),
+        random.pick(&[1, 2, 4, 4, 7, 32, 64]),
+    );
+    let block = RestorationBlock {
+        x: small(random),
+        y: small(random),
+        w,
+        h,
+    };
+    let (width, height) = (block.x + w + small(random), block.y + h + small(random));
+    let stride = width + small(random);
+    // Samples close to each other, a flat area, or any.
+    let spread = random.pick(&[0, 2, 12, 60]) << (bit_depth.bits() - 8);
+    let near = random.range(0, 2) != 0;
+    let middle = random.range(0, bit_depth.max());
+    let mut samples = || {
+        let mut data = random.samples::<P>(stride * height, bit_depth);
+        if near {
+            for sample in &mut data {
+                *sample = P::clip(middle + random.range(-spread, spread), bit_depth);
+            }
+        }
+        data
+    };
+    let (curr, cdef) = (samples(), samples());
+    let stripe_start_y = block.y as isize - random.pick(&[0, 1, 2, 3, 8, 60]);
+    let source = Source {
+        curr: Plane::new(&curr, stride, width, height).unwrap(),
+        cdef: Plane::new(&cdef, stride, width, height).unwrap(),
+        plane_end_x: width - 1,
+        plane_end_y: height - 1,
+        stripe_start_y,
+        stripe_end_y: (block.y + h) as isize - 1 + random.pick(&[0, 1, 2, 3, 30]),
+    };
+    let context = format!("{block:?} of {width}x{height} from {stripe_start_y} {bit_depth:?}");
+    let restored = |f: &dyn Fn(&mut PlaneMut<'_, P>) -> Option<()>| {
+        let mut data = vec![P::default(); stride * height];
+        f(&mut PlaneMut::new(&mut data, stride, width, height).unwrap()).unwrap();
+        data
+    };
+    let coeffs = [(); 2].map(|()| {
+        random.pick(&[
+            [10, 8, 46],
+            [-5, -23, -17],
+            [10, -23, 46],
+            [3, -7, 15],
+            [0, 0, 0],
+        ])
+    });
+    same(&format!("wiener {coeffs:?} {context}"), || {
+        restored(&|to| wiener_filter(&source, to, block, coeffs, bit_depth))
+    });
+    let params = random.pick(&[
+        [2, 12, 1, 4],
+        [2, 29, 1, 11],
+        [2, 68, 1, 15],
+        [0, 0, 1, 5],
+        [2, 75, 0, 0],
+        [1, 1, 2, 255],
+    ]);
+    let xqd = [random.range(-96, 31) as i32, random.range(-32, 95) as i32];
+    same(&format!("self guided {params:?} {xqd:?} {context}"), || {
+        restored(&|to| self_guided_filter(&source, to, block, params, xqd, bit_depth))
+    });
+}
+
+#[test]
+fn loop_restoration_equals_the_scalar_kernels() {
+    with_avx2(|random| {
+        for _ in 0..1500 {
+            restoration::<u8>(random, BitDepth::Eight);
+            restoration::<u16>(random, BitDepth::Ten);
+            restoration::<u16>(random, BitDepth::Twelve);
         }
     });
 }

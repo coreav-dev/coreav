@@ -535,6 +535,7 @@ macro_rules! butterfly_networks {
     }
     };
 }
+#[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
 pub(crate) use butterfly_networks;
 
 impl Butterfly {
@@ -737,12 +738,9 @@ pub fn inverse_transform_add<P: Pixel>(
     let col_max = (1i64 << (col_clamp_range - 1)) - 1;
     // With `conformance` the scalar transforms run, which note what breaks
     // the ranges, except where a test compares the two.
-    #[cfg(all(
-        target_arch = "x86_64",
-        not(feature = "scalar"),
-        any(feature = "test-support", not(feature = "conformance"))
-    ))]
-    if !lossless
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if (cfg!(feature = "test-support") || !cfg!(feature = "conformance"))
+        && !lossless
         && let Some(avx2) = Avx2::detect()
         && let Some(()) = avx2.inverse_transform_add(
             plane,

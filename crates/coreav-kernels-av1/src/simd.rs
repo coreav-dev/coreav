@@ -14,6 +14,7 @@ mod blend;
 mod cdef;
 mod deblock;
 mod inter;
+mod restoration;
 #[cfg(test)]
 mod tests;
 mod transform;

@@ -2,6 +2,8 @@
 //! process, the self guided filter process with its box filters, and the
 //! get source sample process they read through.
 
+#[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+use crate::simd::Avx2;
 use crate::tables::{
     FILTER_BITS, SGRPROJ_MTABLE_BITS, SGRPROJ_PRJ_BITS, SGRPROJ_RECIP_BITS, SGRPROJ_RST_BITS,
     SGRPROJ_SGR_BITS,
@@ -74,7 +76,7 @@ fn checks<P: Pixel>(src: &Source<'_, P>, dst: &PlaneMut<'_, P>, b: Block) -> boo
 }
 
 /// The Wiener coefficient process (section 7.17.5).
-fn wiener_coefficients(coeff: [i32; 3]) -> [i64; 7] {
+pub(crate) fn wiener_coefficients(coeff: [i32; 3]) -> [i64; 7] {
     let mut filter = [0i64; 7];
     filter[3] = 128;
     for (i, &c) in coeff.iter().enumerate() {
@@ -104,6 +106,12 @@ pub fn wiener_filter<P: Pixel>(
 ) -> Option<()> {
     if !checks(src, dst, b) {
         return None;
+    }
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if let Some(avx2) = Avx2::detect()
+        && let Some(()) = avx2.wiener_filter(src, dst, b, coeffs, bit_depth)
+    {
+        return Some(());
     }
     let bits = bit_depth.bits();
     let inter_round0: u32 = if bits == 12 { 5 } else { 3 };
@@ -151,6 +159,12 @@ pub fn self_guided_filter<P: Pixel>(
 ) -> Option<()> {
     if !checks(src, dst, b) {
         return None;
+    }
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if let Some(avx2) = Avx2::detect()
+        && let Some(()) = avx2.self_guided_filter(src, dst, b, params, xqd, bit_depth)
+    {
+        return Some(());
     }
     let flt0 = box_filter(src, b, params[0], params[1], 0, bit_depth);
     let flt1 = box_filter(src, b, params[2], params[3], 1, bit_depth);

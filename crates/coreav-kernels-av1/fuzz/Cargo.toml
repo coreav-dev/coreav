@@ -45,5 +45,12 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "restoration"
+path = "fuzz_targets/restoration.rs"
+test = false
+doc = false
+bench = false
+
 [lints.rust]
 unsafe_code = "forbid"

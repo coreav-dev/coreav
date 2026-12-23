@@ -250,7 +250,9 @@ Milestone 8 replaces kernels in the order of their share of the profile. A famil
 
 **CDEF** (7.15) copies the block and the samples around it to a small buffer in 16 bits, in which a sample that is not available has a value so far from every other that the constraint function gives 0 for it. The filter then has no case for edges. The direction search adds the block's rows, each displaced by its direction, to make the partial sums.
 
-**How equality is checked (bar C3).** `src/simd/tests.rs` compares each kernel with its scalar one over every block size, filter, fraction and depth. The fuzz targets `inter`, `cdef`, `transform` and `deblock` do so on inputs the fuzzer chooses. `av1-conformance.yml` runs the tests with `COREAV_REQUIRE_AVX2` set, which makes them fail rather than pass unrun on a CPU without AVX2, and again with the `scalar` feature.
+**Loop restoration** (7.17) first copies the block and three samples around it through the get source sample process, so the filters have no case for stripes or picture edges. The Wiener filter runs 16 columns at once with 16-bit intermediates. The box filters run 8 columns at once in 32 bits; their division by `z + 1` is a division of floats, which rounds down to the same quotient for all 256 values of `z`.
+
+**How equality is checked (bar C3).** `src/simd/tests.rs` compares each kernel with its scalar one over every block size, filter, fraction and depth. The fuzz targets `inter`, `cdef`, `transform`, `deblock` and `restoration` do so on inputs the fuzzer chooses. `av1-conformance.yml` runs the tests with `COREAV_REQUIRE_AVX2` set, which makes them fail rather than pass unrun on a CPU without AVX2, and again with the `scalar` feature.
 
 ## Risks
 
