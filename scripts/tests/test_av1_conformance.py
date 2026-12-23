@@ -208,6 +208,37 @@ class Report(unittest.TestCase):
         no_md5 = av1_conformance.NO_MD5 + 'piece 0: e'
         self.assertTrue(self.report(self.shards(problems={('s1', 1): [no_md5]}), self.divergence(no_md5)))
 
+    LINK = "Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default':"
+    CAUSE = f'{av1_conformance.NO_MD5}piece 1: {LINK} / src: / dst: unknown gbr bt709'
+    FILTER, OPEN, FINISHED, STOPPED, EMPTY = (
+        '[vf#0:0] Terminating thread with return code -38 (Function not implemented)',
+        '[vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF',
+        '[vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument)',
+        '[vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument)',
+        '[out#0/framemd5] Nothing was written into output file, because at least one of its streams received no '
+        'packets.')
+
+    def negotiation(self, *closing, cause=CAUSE):
+        return self.shards(problems={('s1', 1): [' / '.join([cause, *closing])]})
+
+    def test_a_failed_negotiation_is_the_same_in_any_closing_order(self):
+        for closing in ((self.OPEN, self.FINISHED, self.STOPPED, self.EMPTY),
+                        (self.FINISHED, self.STOPPED, self.FILTER, self.EMPTY),
+                        (self.FINISHED, self.FILTER, self.STOPPED, self.EMPTY)):
+            self.assertTrue(self.report(self.negotiation(*closing), self.divergence(self.CAUSE)))
+
+    def test_a_failed_negotiation_with_another_cause_fails(self):
+        closing = (self.FINISHED, self.STOPPED, self.EMPTY)
+        recorded = self.divergence(self.CAUSE)
+        for change in (('bt709', 'bt2020nc'), ('auto_scale_0', 'auto_scale_1'), ('piece 1', 'piece 2'),
+                       ('src:', 'src: ycgco'), (self.LINK, 'no link')):
+            self.assertFalse(self.report(self.negotiation(*closing, cause=self.CAUSE.replace(*change)), recorded))
+        for line in ('[av1] Error parsing OBU data', self.FINISHED.replace('-22 (Invalid', '-12 (Cannot allocate'),
+                     self.FILTER.replace('vf#0:0', 'vf#0:1')):
+            self.assertFalse(self.report(self.negotiation(line, *closing), recorded))
+        self.assertFalse(self.report(self.negotiation(*closing, cause=av1_conformance.NO_MD5 + 'piece 1: e'),
+                                     self.divergence(av1_conformance.NO_MD5 + 'piece 1: e')))
+
 
 if __name__ == '__main__':
     unittest.main()

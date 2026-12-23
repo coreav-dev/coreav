@@ -492,6 +492,25 @@ def variant_name(annexb, all_layers, operating_point):
 OMITS = 'the oracle omits output frame '
 NO_MD5 = 'the oracle gives no MD5s: '
 
+# What FFmpeg's threads log as they stop after a failed format negotiation, in
+# an order that changes from run to run, so that oracle_error keeps some of it.
+CLOSING = frozenset({
+    '[vf#0:0] Terminating thread with return code -38 (Function not implemented)',
+    '[vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF',
+    '[vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument)',
+    '[vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument)',
+    '[out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets.',
+})
+
+
+def stable(problem):
+    """A failed format negotiation by its cause, the filter links and the
+    color spaces each side takes, without the CLOSING lines. Every other line
+    stays, and so does the whole of any other problem."""
+    if not re.match(rf'{NO_MD5}piece \d+: Link ', problem):
+        return problem
+    return ' / '.join(line for line in problem.split(' / ') if line not in CLOSING)
+
 
 def compare_frames(ours, theirs):
     """Nothing when the frames are equal in order, a frame whose MD5 the
@@ -549,7 +568,8 @@ def report(args):
     not the recorded divergence of its stream and variant, and on a recorded
     divergence that changed or disappeared. Only frames the oracle omits,
     with every other frame equal, and frames it gives no MD5 of can be
-    recorded: any other problem fails."""
+    recorded: any other problem fails. Problems are compared as `stable`
+    gives them."""
     plan = json.loads(pathlib.Path(args.plan).read_text())
     if plan['source'] != SOURCE:
         raise SystemExit('the plan was made from another source')
@@ -569,9 +589,10 @@ def report(args):
     for r in results:
         k = (r['group'], r['stream'], r.get('variant'))
         seen.add(k)
-        for problem in sorted(set(r['problems']) - known.get(k, set())):
+        problems = {stable(p) for p in r['problems']}
+        for problem in sorted(problems - known.get(k, set())):
             failures.append(f'{r["group"]}/{r["stream"]} {r["command"]}: {problem}')
-        for problem in sorted(known.get(k, set()) - set(r['problems'])):
+        for problem in sorted(known.get(k, set()) - problems):
             failures.append(f'{r["group"]}/{r["stream"]} {r["command"]}: recorded, but gone: {problem}')
     failures += [f'{"/".join(k[:2])} {k[2]}: recorded, but not run' for k in sorted(known.keys() - seen)]
     print(f'{len({(r["group"], r["stream"]) for r in results})} streams, {len(results)} reference commands, '
