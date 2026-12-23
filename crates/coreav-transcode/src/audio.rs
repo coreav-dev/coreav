@@ -252,8 +252,13 @@ impl EncodedAudio {
     pub(crate) fn mp4_description(&self) -> Result<(Cow<'_, [u8]>, u16), Error> {
         match &self.description {
             Description::Mp4 { entry, roll } => Ok((Cow::Borrowed(entry), *roll)),
-            Description::Mp3(_) => {
-                mp3_sample_entry(self.timescale, self.summary.channels).map(|e| (Cow::Owned(e), 0))
+            Description::Mp3(info) => {
+                let sizes: Vec<u32> = self.samples.iter().map(|sample| sample.size).collect();
+                let duration = self.samples.first().map_or(1, |sample| sample.duration);
+                let rates =
+                    mp3::decoder_rates(&sizes, duration, self.timescale, info.constant_rate());
+                mp3_sample_entry(self.timescale, self.summary.channels, rates)
+                    .map(|entry| (Cow::Owned(entry), 0))
             }
         }
     }
@@ -982,8 +987,11 @@ pub fn aac_sample_entry(config: &[u8], rate: u32, channels: u8) -> Result<Vec<u8
 /// The `mp4a` sample entry of MP3 at `rate` Hz (ISO/IEC 14496-14 5.6), at
 /// the sampling frequencies ISO/IEC 14496-1 has an object type for: not
 /// the 8, 11.025 and 12 kHz of MPEG-2.5.
-pub fn mp3_sample_entry(rate: u32, channels: u8) -> Result<Vec<u8>, Error> {
-    let payload = mpeg_audio_esds(rate)
+///
+/// `rates` are its decoding buffer in bytes, and its maximum and average bit
+/// rates.
+pub fn mp3_sample_entry(rate: u32, channels: u8, rates: [u32; 3]) -> Result<Vec<u8>, Error> {
+    let payload = mpeg_audio_esds(rate, rates)
         .ok_or_else(|| Error::Unsupported(format!("MP3 audio at {rate} Hz in MP4 output")))?;
     audio_sample_entry(
         FourCc(*b"mp4a"),
@@ -1897,7 +1905,7 @@ mod tests {
             (22_050, 0x69),
             (16_000, 0x69),
         ] {
-            let entry = mp3_sample_entry(rate, 1).unwrap();
+            let entry = mp3_sample_entry(rate, 1, [0x12_0345, 0x2_0001, 0x1_f400]).unwrap();
             assert_eq!(&entry[4..8], b"mp4a");
             assert_eq!(&entry[24..26], &[0, 1]);
             assert_eq!(&entry[32..36], &(rate << 16).to_be_bytes());
@@ -1905,14 +1913,14 @@ mod tests {
             esds.extend(b"esds");
             esds.extend([0, 0, 0, 0, 3, 0x80, 0x80, 0x80, 27, 0, 0, 0]);
             esds.extend([4, 0x80, 0x80, 0x80, 13, object_type, 0x15]);
-            esds.extend([0; 11]);
+            esds.extend([0x12, 3, 0x45, 0, 2, 0, 1, 0, 1, 0xf4, 0]);
             esds.extend([6, 0x80, 0x80, 0x80, 1, 2]);
             esds[3] = u8::try_from(esds.len()).unwrap();
             assert_eq!(&entry[36..], esds);
         }
         for rate in [8_000, 11_025, 12_000, 88_200] {
             assert!(matches!(
-                mp3_sample_entry(rate, 2),
+                mp3_sample_entry(rate, 2, [0; 3]),
                 Err(Error::Unsupported(_))
             ));
         }

@@ -137,6 +137,46 @@ fn mp3_in_mp4_matches_the_pinned_ffmpeg() {
     }
 }
 
+/// The object type and rates of an `esds` with the 13-byte decoder
+/// configuration of MPEG audio, whose descriptor lengths take four bytes.
+fn decoder_configuration(path: &Path) -> [u32; 4] {
+    let bytes = std::fs::read(path).unwrap();
+    let at = bytes.windows(4).position(|w| w == b"esds").unwrap() + 21;
+    let word = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+    let kind = u32::from(bytes[at]);
+    [kind, word(at + 1) & 0xFF_FFFF, word(at + 5), word(at + 9)]
+}
+
+/// The rates of the `esds` (ISO/IEC 14496-1 7.2.6.6.2): the buffer, the
+/// busiest second and the constant rate, 0 for a variable one. FFmpeg
+/// writes no buffer and the measured average twice.
+#[test]
+fn the_esds_states_the_buffer_and_the_bit_rates() {
+    let fixture = Fixture::new("mp3-mp4-rates");
+    let noise = "anoisesrc=duration=3:sample_rate=48000:amplitude=0.3:seed=1";
+    lossless(&fixture, "source.mp4", noise, &["-ac", "2"]);
+    let dir = &fixture.0;
+    let mp3 = ["-vn", "-c:a", "libmp3lame"];
+    let constant = [&mp3[..], &["-b:a", "128k"]].concat();
+    let [mine, theirs] = compared(dir, 0, "source.mp4", &constant);
+    assert_eq!(
+        decoder_configuration(&dir.join(mine)),
+        [0x6B, 384, 42 * 384 * 8, 128_000]
+    );
+    let [_, buffer, maximum, average] = decoder_configuration(&dir.join(theirs));
+    assert_eq!((buffer, maximum), (0, average));
+    let variable = [&mp3[..], &["-q:a", "2"]].concat();
+    let [mine, _] = compared(dir, 1, "source.mp4", &variable);
+    let sizes: Vec<u32> = audio_packets(dir, &mine)
+        .lines()
+        .map(|line| line.split(',').nth(3).unwrap().parse().unwrap())
+        .collect();
+    let busiest = sizes.windows(42).map(|w| w.iter().sum::<u32>() * 8).max();
+    let [_, buffer, maximum, average] = decoder_configuration(&dir.join(&mine));
+    assert_eq!((Some(maximum), average), (busiest, 0));
+    assert!(buffer >= *sizes.iter().max().unwrap());
+}
+
 /// N samples of N mod 1,152 from 1 to 47: FFmpeg times the last packet less
 /// than a frame after the one before it, and up to 45 its edit presents
 /// some of the encoder's padding. An MP3 frame decodes to 1,152 samples, so the

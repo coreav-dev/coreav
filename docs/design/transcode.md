@@ -1132,6 +1132,12 @@ the decoder's delay, and presents the N samples encoded. There is no `roll`
 sample group. An audio stream that does not start at time 0, copied audio
 beside it, `-frames:v`, a trim and Matroska output are refused.
 
+The `esds` states the decoding buffer and the bit rates ISO/IEC 14496-1
+7.2.6.6.2 defines: `maxBitrate` is the most bits of the frames that start
+within one second, `avgBitrate` the frames' bit rate, or 0 when they differ,
+and `bufferSizeDB` the bytes a buffer filled at `maxBitrate` must hold.
+FFmpeg writes a buffer size of 0 and the measured average in both rates.
+
 The boundary difference has another form here: for r from 1 to 45 the
 pinned FFmpeg's edit presents N + (46 - r) samples, and for r from 1 to 47
 it times the last, wholly padded, frame less than a frame after the one

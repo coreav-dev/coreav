@@ -149,6 +149,55 @@ pub(crate) struct Info {
     music_crc: u16,
 }
 
+impl Info {
+    /// The bit rate of every frame, `None` when frames differ.
+    pub(crate) fn constant_rate(&self) -> Option<u32> {
+        Header::parse(&self.header.to_be_bytes())
+            .ok()
+            .filter(|_| !self.variable)
+            .map(|header| header.bit_rate)
+    }
+}
+
+/// The decoding buffer in bytes and the maximum and average bit rates of an
+/// `esds` (ISO/IEC 14496-1 7.2.6.6.2) for frames of `sizes` bytes and
+/// `duration` samples at `rate` Hz: the most bits of the frames that start
+/// within one second, but at least `constant`, the bit rate of every frame;
+/// the buffer that never runs empty when filled at that rate; and
+/// `constant`, or 0 for a variable bit rate.
+pub(crate) fn decoder_rates(
+    sizes: &[u32],
+    duration: u32,
+    rate: u32,
+    constant: Option<u32>,
+) -> [u32; 3] {
+    let second = usize::try_from(rate.div_ceil(duration.max(1))).unwrap_or(usize::MAX);
+    let mut window = 0u64;
+    let mut most = 0u64;
+    for (at, size) in sizes.iter().enumerate() {
+        window += u64::from(*size);
+        if let Some(gone) = at.checked_sub(second).and_then(|at| sizes.get(at)) {
+            window -= u64::from(*gone);
+        }
+        most = most.max(window);
+    }
+    let maximum = (most * 8).max(constant.map_or(0, u64::from));
+    // In bytes times 8 x `rate`, so that nothing rounds.
+    let scale = 8 * u64::from(rate);
+    let filled = maximum.saturating_mul(u64::from(duration));
+    let (mut held, mut buffer) = (0u64, 0u64);
+    for size in sizes.iter().rev() {
+        held = held.saturating_sub(filled) + u64::from(*size) * scale;
+        buffer = buffer.max(held);
+    }
+    let field = |value: u64| u32::try_from(value).unwrap_or(u32::MAX);
+    [
+        field(buffer.div_ceil(scale.max(1))),
+        field(maximum),
+        constant.unwrap_or(0),
+    ]
+}
+
 /// An encoder output that does not describe the submitted PCM.
 #[derive(Debug)]
 pub struct ReadError(String);
@@ -577,6 +626,29 @@ pub(crate) mod tests {
         ] {
             assert!(encoder_identity(&text).is_err());
         }
+    }
+
+    #[test]
+    fn the_decoder_rates_state_the_busiest_second_and_its_buffer() {
+        // 48,000 / 1,152 = 41.7: 42 frames start within a second.
+        assert_eq!(
+            decoder_rates(&[384; 100], 1152, 48_000, Some(128_000)),
+            [384, 42 * 384 * 8, 128_000]
+        );
+        assert_eq!(
+            decoder_rates(&[384; 2], 1152, 48_000, Some(128_000)),
+            [384, 128_000, 128_000]
+        );
+        // At 9,600 bits a second a frame's time brings 1,200 bits, 150
+        // bytes: the 600-byte frames need 450 bytes before their own time.
+        assert_eq!(
+            decoder_rates(&[100, 600, 100, 100, 100, 100, 100], 1, 8, None),
+            [600, 9_600, 0]
+        );
+        assert_eq!(
+            decoder_rates(&[100, 600, 600, 0, 0, 0, 0, 0, 0], 1, 8, None),
+            [1038, 10_400, 0]
+        );
     }
 
     #[test]

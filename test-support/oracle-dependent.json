@@ -146,6 +146,7 @@
   "crates/coreav-cli/tests/ffmpeg_mp3_mp4.rs": [
     "boundary_lengths_keep_whole_frames_and_the_presented_samples",
     "mp3_in_mp4_matches_the_pinned_ffmpeg",
+    "the_esds_states_the_buffer_and_the_bit_rates",
     "unmatched_mp3_encodes_refuse_without_touching_the_destination"
   ],
   "crates/coreav-cli/tests/ffmpeg_mpegts.rs": [
