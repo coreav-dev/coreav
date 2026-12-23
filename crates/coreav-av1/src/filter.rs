@@ -122,6 +122,11 @@ const GRAIN_ERROR: Error = Error::Invalid("film grain synthesis reads samples ou
 
 const FILTER_ERROR: Error = Error::Invalid("an in-loop filter reads samples outside the frame");
 
+/// The luma rows of a loop restoration stripe, and how far each lies above
+/// a multiple of them (7.17.1).
+const STRIPE_HEIGHT: usize = 64;
+const STRIPE_OFFSET: usize = 8;
+
 impl Frame<'_> {
     fn filter<P: Pixel>(&self, mut curr: Planes<P>) -> Result<Planes<P>> {
         let level = self.hdr.loop_filter.level;
@@ -190,7 +195,8 @@ impl Frame<'_> {
     /// The loop restoration process (7.17) of `plane`, from `curr`
     /// (`UpscaledCurrFrame`) and `cdef` (`UpscaledCdefFrame`) to `lr`
     /// (`LrFrame`): the loop restore block process (7.17.1) of every 4x4
-    /// block, run on the blocks of one 4x4 row that share a unit at once.
+    /// block, run at once on the blocks of a stripe (`StripeNum`) that share
+    /// a unit.
     fn restore_plane<P: Pixel>(
         &self,
         curr: &Planes<P>,
@@ -209,24 +215,25 @@ impl Frame<'_> {
         let curr_view = curr.plane(plane, w, h).ok_or(FILTER_ERROR)?;
         let cdef_view = cdef.plane(plane, w, h).ok_or(FILTER_ERROR)?;
         let mut dst = lr.plane_mut(plane).ok_or(FILTER_ERROR)?;
-        for row in 0..(size.frame_height as usize).div_ceil(MI_SIZE) {
-            let luma_y = row * MI_SIZE;
-            let y = luma_y >> sub_y;
+        let stripes = (size.frame_height as usize + STRIPE_OFFSET).div_ceil(STRIPE_HEIGHT);
+        for stripe_num in 0..stripes {
+            let stripe_start_y =
+                (stripe_num as isize * STRIPE_HEIGHT as isize - STRIPE_OFFSET as isize) >> sub_y;
+            let stripe_end_y = stripe_start_y + (STRIPE_HEIGHT >> sub_y) as isize - 1;
+            let y = stripe_start_y.max(0) as usize;
             if y > plane_end_y {
-                continue;
+                break;
             }
-            let stripe_num = (luma_y + 8) / 64;
-            let stripe_start_y = (stripe_num as isize * 64 - 8) >> sub_y;
             let source = Source {
                 curr: curr_view,
                 cdef: cdef_view,
                 plane_end_x,
                 plane_end_y,
                 stripe_start_y,
-                stripe_end_y: stripe_start_y + (64 >> sub_y) - 1,
+                stripe_end_y,
             };
-            let unit_row = (unit_rows - 1).min(((luma_y + 8) >> sub_y) / unit_size);
-            let h = (MI_SIZE >> sub_y).min(plane_end_y - y + 1);
+            let unit_row = (unit_rows - 1).min(((stripe_num * STRIPE_HEIGHT) >> sub_y) / unit_size);
+            let h = plane_end_y.min(stripe_end_y as usize) + 1 - y;
             for unit_col in 0..unit_cols {
                 let start = unit_col * unit_size;
                 let end = if unit_col + 1 == unit_cols {
