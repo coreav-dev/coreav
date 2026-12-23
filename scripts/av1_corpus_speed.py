@@ -8,7 +8,7 @@ target"). Reference numbers, not a bar.
                             [--baseline BIN] [--packets N] [--repeats N]
         Of each file whose default video stream is AV1, the first N packets
         are copied to an IVF file. Each arm decodes it `--repeats` times,
-        the arms taking turns, all on one CPU: crates/coreav-av1/examples/decode.rs
+        the arms taking turns, all on one CPU: crates/coreav-backend-av1/examples/decode.rs
         built from the candidate and from the baseline, and
         `ffmpeg -threads 1 -f null` with its default AV1 decoder. An arm's
         time is its fastest run. `--profiled` is the candidate with line

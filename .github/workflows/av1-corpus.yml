@@ -160,13 +160,14 @@ jobs:
       - name: Build the decoders
         run: |
           set -euo pipefail
-          cargo build --locked --profile dist -p coreav-av1 --example decode --target-dir "$RUNNER_TEMP/candidate"
+          cargo build --locked --profile dist -p coreav-backend-av1 --example decode --target-dir "$RUNNER_TEMP/candidate"
           RUSTFLAGS='-C relocation-model=static' \
-            cargo build --locked --profile av1-measurement -p coreav-av1 --example decode --target-dir "$RUNNER_TEMP/profiled"
+            cargo build --locked --profile av1-measurement -p coreav-backend-av1 --example decode --target-dir "$RUNNER_TEMP/profiled"
           if [ -d "$RUNNER_TEMP/baseline" ]; then
-            cp crates/coreav-av1/examples/decode.rs "$RUNNER_TEMP/baseline/crates/coreav-av1/examples/decode.rs"
+            mkdir -p "$RUNNER_TEMP/baseline/crates/coreav-backend-av1/examples"
+            cp crates/coreav-backend-av1/examples/decode.rs "$RUNNER_TEMP/baseline/crates/coreav-backend-av1/examples/"
             cd "$RUNNER_TEMP/baseline"
-            cargo build --locked --profile dist -p coreav-av1 --example decode --target-dir "$RUNNER_TEMP/baseline-target"
+            cargo build --locked --profile dist -p coreav-backend-av1 --example decode --target-dir "$RUNNER_TEMP/baseline-target"
           fi
       - name: Install perf
         run: |

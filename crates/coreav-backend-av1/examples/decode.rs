@@ -2,7 +2,7 @@
 //! for `scripts/av1_corpus_speed.py`.
 //!
 //! ```text
-//! cargo run --release -p coreav-av1 --example decode -- STREAM.ivf
+//! cargo run --release -p coreav-backend-av1 --example decode -- STREAM.ivf
 //! ```
 
 use std::process::ExitCode;
