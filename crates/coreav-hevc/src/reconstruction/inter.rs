@@ -975,6 +975,7 @@ pub(super) fn predict(
         let y = pu.y / divisor;
         let mut weights = [None; 2];
         let mut nondefault = false;
+        let fused = inter.weights.is_none() && !matches!(motion, Motion::Bi(_));
         for (list, value) in active.into_iter().enumerate() {
             let Some(value) = value else {
                 continue;
@@ -1015,6 +1016,29 @@ pub(super) fn predict(
                 });
             #[cfg(hevc_thread_diagnostics)]
             let reference = reference.diagnostic_reads(crate::thread_diagnostics::sample_read);
+            if fused {
+                let offset = (y * plane_width + x)
+                    .checked_sub(walker.rows.offset(component, plane_width)?)
+                    .ok_or(Error::InvalidData("inter_destination"))?;
+                let frame = &mut *walker.frame;
+                let destination = frame
+                    .planes
+                    .get_mut(component)
+                    .and_then(|plane| plane.get_mut(offset..))
+                    .ok_or(Error::InvalidData("inter_destination"))?;
+                kernels::predict_inter_uni(
+                    config,
+                    reference,
+                    kernels::RectMut::new(destination, plane_width, width, height)?,
+                    frame
+                        .scratch
+                        .predictors
+                        .get_mut(list)
+                        .ok_or(Error::InvalidData("inter_predictor"))?,
+                    &mut frame.scratch.residual,
+                )?;
+                continue;
+            }
             kernels::interpolate_inter_with_rows(
                 config,
                 reference,
@@ -1049,6 +1073,9 @@ pub(super) fn predict(
                 );
                 nondefault |= weight.weight != 1 << denom || weight.offset != 0;
             }
+        }
+        if fused {
+            continue;
         }
         let frame = &mut walker.frame;
         let predictors = &frame.scratch.predictors;
