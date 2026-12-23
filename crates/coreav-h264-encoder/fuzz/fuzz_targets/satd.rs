@@ -46,6 +46,24 @@ fuzz_target!(|data: &[u8]| {
         Err(Error::Internal)
     };
     assert_eq!(kernels::satd(a, b, offset, stride, width), want);
+    let block = |plane: &[u8]| -> [u8; 16] { std::array::from_fn(|i| byte_at(plane, offset + i)) };
+    let (a4, b4) = (block(a), block(b));
+    let block_want = transform::satd(&a4, &b4, 0, 4);
+    assert_eq!(kernels::satd4(&a4, &b4), block_want);
+    let squared = if want.is_ok() {
+        let mut sum = 0u64;
+        for y in 0..width {
+            for x in 0..width {
+                let at = offset + y * stride + x;
+                let d = u64::from(byte_at(a, at).abs_diff(byte_at(b, at)));
+                sum += d * d;
+            }
+        }
+        Ok(sum)
+    } else {
+        Err(Error::Internal)
+    };
+    assert_eq!(kernels::ssd(a, b, offset, stride, width), squared);
     #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
     if let Some(simd) = simd::Avx2::detect() {
         let direct = a
@@ -53,5 +71,15 @@ fuzz_target!(|data: &[u8]| {
             .zip(b.get(offset..))
             .and_then(|(a, b)| simd.satd(a, b, stride, width));
         assert_eq!(direct, want.ok());
+        let direct = a
+            .get(offset..)
+            .zip(b.get(offset..))
+            .and_then(|(a, b)| simd.ssd(a, b, stride, width));
+        assert_eq!(direct, squared.ok());
+        assert_eq!(Ok(simd.satd4(&a4, &b4)), block_want);
     }
 });
+
+fn byte_at(plane: &[u8], at: usize) -> u8 {
+    plane.get(at).copied().unwrap_or(0)
+}

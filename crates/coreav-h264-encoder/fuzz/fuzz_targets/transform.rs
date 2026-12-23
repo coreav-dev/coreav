@@ -30,6 +30,8 @@ fuzz_target!(|data: &[u8]| {
         transform::forward(a, b, at, stride).map(|v| *v.coefficients()),
         scalar.as_ref().map(|v| *v.coefficients()).map_err(|e| *e)
     );
+    blocks::<8, 4>(&byte, a, b, at);
+    blocks::<16, 16>(&byte, a, b, at);
     let qp = byte(4) % 52;
     let separate_dc = byte(5) % 2 != 0;
     let Ok(quant) = transform::Quant::of(qp) else {
@@ -106,3 +108,39 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(quant.reconstruct(&levels, dc, &mut actual, 0, 4), want);
     assert_eq!(actual, expected);
 });
+
+fn blocks<const W: usize, const N: usize>(
+    byte: &dyn Fn(usize) -> u8,
+    a: &[u8],
+    b: &[u8],
+    at: usize,
+) {
+    let stride = usize::from(byte(1) % 40);
+    let extent = at + (W - 1) * stride + W;
+    let source: Vec<_> = (0..extent)
+        .map(|i| a.get(i % a.len().max(1)).copied().unwrap_or(0) ^ byte(i % 7))
+        .collect();
+    let predicted: Vec<_> = (0..extent)
+        .map(|i| b.get(i % b.len().max(1)).copied().unwrap_or(0) ^ byte(600 + i % 5))
+        .collect();
+    let source = source
+        .get(..extent.saturating_sub(usize::from(byte(2) % 2)))
+        .unwrap_or_default();
+    let predicted = predicted
+        .get(..extent.saturating_sub(usize::from(byte(3) % 2)))
+        .unwrap_or_default();
+    let values = |blocks: [transform::Forward; N]| blocks.map(|v| *v.coefficients());
+    let scalar =
+        transform::forward_blocks_scalar::<W, N>(source, predicted, at, stride).map(values);
+    assert_eq!(
+        transform::forward_blocks::<W, N>(source, predicted, at, stride).map(values),
+        scalar
+    );
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if let Some(simd) = simd::Avx2::detect() {
+        assert_eq!(
+            simd.forward_blocks::<W, N>(source, predicted, at, stride),
+            scalar.ok()
+        );
+    }
+}

@@ -18,6 +18,42 @@ impl Avx2 {
         Some(unsafe { forward4(source, predicted, stride) })
     }
 
+    /// The forward core transforms of the 4x4 blocks of a `W` by `W` area
+    /// (`W` 8 or 16), in raster order of the blocks.
+    pub(crate) fn forward_blocks<const W: usize, const N: usize>(
+        self,
+        source: &[u8],
+        predicted: &[u8],
+        at: usize,
+        stride: usize,
+    ) -> Option<[[i32; 16]; N]> {
+        if !matches!((W, N), (8, 4) | (16, 16)) || stride < W {
+            return None;
+        }
+        let extent = stride.checked_mul(W - 1)?.checked_add(W)?;
+        let source = source.get(at..)?.get(..extent)?;
+        let predicted = predicted.get(at..)?.get(..extent)?;
+        let mut out = [[0; 16]; N];
+        if W == 16 {
+            for band in 0..4 {
+                let start = band * 4 * stride;
+                let rows = unsafe {
+                    forward_band16(
+                        source.as_ptr().add(start),
+                        predicted.as_ptr().add(start),
+                        stride,
+                    )
+                };
+                let blocks = out.get_mut(band * 4..band * 4 + 4)?;
+                unsafe { store_blocks(rows, blocks) };
+            }
+        } else {
+            let rows = unsafe { forward_band8x2(source.as_ptr(), predicted.as_ptr(), stride) };
+            unsafe { store_blocks(rows, &mut out) };
+        }
+        Some(out)
+    }
+
     pub(crate) fn zero(self, coefficients: &Forward, quant: &Quant, separate_dc: bool) -> bool {
         let (zero, _, _, _) = quant.parameters();
         unsafe { zero4(coefficients.coefficients(), zero, separate_dc) }
@@ -29,6 +65,9 @@ impl Avx2 {
         quant: &Quant,
         separate_dc: bool,
     ) -> [i32; 16] {
+        if self.zero(coefficients, quant, separate_dc) {
+            return [0; 16];
+        }
         let (_, bias, reciprocal, _) = quant.parameters();
         let mut out = unsafe { levels4(coefficients.coefficients(), bias, reciprocal) };
         if separate_dc && let Some(dc) = out.first_mut() {
@@ -52,11 +91,22 @@ impl Avx2 {
         unsafe { inverse4(coefficients) }
     }
 
+    #[cfg(test)]
     pub(crate) fn inverse_add(self, coefficients: &[i32; 16], rows: [u32; 4]) -> Option<[u32; 4]> {
-        if !inverse_input_valid(coefficients) {
-            return None;
-        }
-        unsafe { inverse_add4(coefficients, rows) }
+        self.reconstruct(coefficients, &[1; 16], None, rows)
+    }
+
+    /// The sample rows `rows` with the residual of `levels` added, or `None`
+    /// where a scaled coefficient, `dc` in the first one's place or a value
+    /// of the inverse transform is out of range.
+    pub(crate) fn reconstruct(
+        self,
+        levels: &[i32; 16],
+        scale: &[i32; 16],
+        dc: Option<i32>,
+        rows: [u32; 4],
+    ) -> Option<[u32; 4]> {
+        unsafe { reconstruct4(levels, scale, dc, rows) }
     }
 }
 
@@ -100,6 +150,104 @@ fn forward_line(input: __m256i) -> __m256i {
         _mm256_sub_epi32(p, q),
         _mm256_sub_epi32(r, _mm256_add_epi32(s, s)),
     )
+}
+
+/// The forward core transform of every four consecutive 16-bit lanes of
+/// `x` as one row of a block.
+#[target_feature(enable = "avx2")]
+fn forward_rows16(x: __m256i) -> __m256i {
+    let a = _mm256_shufflehi_epi16::<0x00>(_mm256_shufflelo_epi16::<0x00>(x));
+    let b = _mm256_shufflehi_epi16::<0x55>(_mm256_shufflelo_epi16::<0x55>(x));
+    let c = _mm256_shufflehi_epi16::<0xaa>(_mm256_shufflelo_epi16::<0xaa>(x));
+    let d = _mm256_shufflehi_epi16::<0xff>(_mm256_shufflelo_epi16::<0xff>(x));
+    let p = _mm256_add_epi16(a, d);
+    let q = _mm256_add_epi16(b, c);
+    let r = _mm256_sub_epi16(a, d);
+    let s = _mm256_sub_epi16(b, c);
+    let first = _mm256_add_epi16(p, q);
+    let second = _mm256_add_epi16(_mm256_add_epi16(r, r), s);
+    let third = _mm256_sub_epi16(p, q);
+    let fourth = _mm256_sub_epi16(r, _mm256_add_epi16(s, s));
+    _mm256_blend_epi16::<0xcc>(
+        _mm256_blend_epi16::<0x22>(first, second),
+        _mm256_blend_epi16::<0x88>(third, fourth),
+    )
+}
+
+/// The forward core transform down the four rows `[a, b, c, d]`, lane by
+/// lane.
+#[target_feature(enable = "avx2")]
+fn forward_columns16([a, b, c, d]: [__m256i; 4]) -> [__m256i; 4] {
+    let p = _mm256_add_epi16(a, d);
+    let q = _mm256_add_epi16(b, c);
+    let r = _mm256_sub_epi16(a, d);
+    let s = _mm256_sub_epi16(b, c);
+    [
+        _mm256_add_epi16(p, q),
+        _mm256_add_epi16(_mm256_add_epi16(r, r), s),
+        _mm256_sub_epi16(p, q),
+        _mm256_sub_epi16(r, _mm256_add_epi16(s, s)),
+    ]
+}
+
+/// The transforms of the four 4x4 blocks of a 16 by 4 band whose first
+/// rows start at `source` and `predicted`: lane `4 * b + j` of row `i` is
+/// coefficient `(i, j)` of block `b`. Residuals of 8-bit samples keep every
+/// value within 36 * 255 in magnitude.
+#[target_feature(enable = "avx2")]
+unsafe fn forward_band16(source: *const u8, predicted: *const u8, stride: usize) -> [__m256i; 4] {
+    let row = |j: usize| {
+        let (a, b) = unsafe {
+            (
+                _mm_loadu_si128(source.add(j * stride).cast()),
+                _mm_loadu_si128(predicted.add(j * stride).cast()),
+            )
+        };
+        forward_rows16(_mm256_sub_epi16(
+            _mm256_cvtepu8_epi16(a),
+            _mm256_cvtepu8_epi16(b),
+        ))
+    };
+    forward_columns16([row(0), row(1), row(2), row(3)])
+}
+
+/// The transforms of the four 4x4 blocks of an 8 by 8 area, the upper band
+/// in the low 128 bits of each row and the lower band in the high.
+#[target_feature(enable = "avx2")]
+unsafe fn forward_band8x2(source: *const u8, predicted: *const u8, stride: usize) -> [__m256i; 4] {
+    let half = |j: usize| {
+        let (a, b) = unsafe {
+            (
+                _mm_loadl_epi64(source.add(j * stride).cast()),
+                _mm_loadl_epi64(predicted.add(j * stride).cast()),
+            )
+        };
+        _mm_sub_epi16(_mm_cvtepu8_epi16(a), _mm_cvtepu8_epi16(b))
+    };
+    let row = |j: usize| forward_rows16(_mm256_set_m128i(half(j + 4), half(j)));
+    forward_columns16([row(0), row(1), row(2), row(3)])
+}
+
+/// Writes the coefficients of the blocks of `rows`, laid out as
+/// [`forward_band16`] gives them, as 32-bit raster rows of `blocks`.
+#[target_feature(enable = "avx2")]
+unsafe fn store_blocks(rows: [__m256i; 4], blocks: &mut [[i32; 16]]) {
+    if blocks.len() < 4 {
+        return;
+    }
+    for (i, row) in rows.into_iter().enumerate() {
+        let low = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(row));
+        let high = _mm256_cvtepi16_epi32(_mm256_extracti128_si256::<1>(row));
+        let halves = [
+            _mm256_castsi256_si128(low),
+            _mm256_extracti128_si256::<1>(low),
+            _mm256_castsi256_si128(high),
+            _mm256_extracti128_si256::<1>(high),
+        ];
+        for (block, half) in blocks.iter_mut().zip(halves) {
+            unsafe { _mm_storeu_si128(block.as_mut_ptr().add(i * 4).cast(), half) };
+        }
+    }
 }
 
 #[target_feature(enable = "avx2")]
@@ -252,9 +400,37 @@ unsafe fn inverse4(coefficients: &[i32; 16]) -> Option<[i32; 16]> {
 }
 
 #[target_feature(enable = "avx2")]
-unsafe fn inverse_add4(coefficients: &[i32; 16], rows: [u32; 4]) -> Option<[u32; 4]> {
-    let a = unsafe { _mm256_loadu_si256(coefficients.as_ptr().cast()) };
-    let b = unsafe { _mm256_loadu_si256(coefficients.as_ptr().add(8).cast()) };
+unsafe fn reconstruct4(
+    levels: &[i32; 16],
+    scale: &[i32; 16],
+    dc: Option<i32>,
+    rows: [u32; 4],
+) -> Option<[u32; 4]> {
+    let scaled = |at: usize| {
+        let (levels, scale) = unsafe {
+            (
+                _mm256_loadu_si256(levels.as_ptr().add(at).cast()),
+                _mm256_loadu_si256(scale.as_ptr().add(at).cast()),
+            )
+        };
+        _mm256_mullo_epi32(levels, scale)
+    };
+    let (mut a, b) = (scaled(0), scaled(8));
+    let bias = _mm256_set1_epi32(32768);
+    let wide = _mm256_or_si256(_mm256_add_epi32(a, bias), _mm256_add_epi32(b, bias));
+    if _mm256_testz_si256(wide, _mm256_set1_epi32(-65536)) == 0 {
+        return None;
+    }
+    if let Some(dc) = dc {
+        if i16::try_from(dc).is_err() {
+            return None;
+        }
+        a = _mm256_blend_epi32::<1>(a, _mm256_castsi128_si256(_mm_cvtsi32_si128(dc)));
+    }
+    let any = _mm256_or_si256(a, b);
+    if _mm256_testz_si256(any, any) != 0 {
+        return Some(rows);
+    }
     let (a, b) = inverse_lanes(a, b)?;
     let round = _mm256_set1_epi32(32);
     let residual = _mm256_packs_epi32(
