@@ -12,9 +12,11 @@ import tempfile
 
 import copy_check
 
-TIMING = re.compile(r'stream:\d+:(packet:\d+|start_pts)|box:\d+:(edits|duration)|mediainfo:\d+:Duration')
+TIMING = re.compile(r'stream:\d+:(packet:\d+|start_pts)|box:\d+:(edits|duration)|mediainfo:\d+:(Duration|FrameCount)')
 STREAM_TIMES = ('start_pts', 'duration_ts', 'time_base', 'nb_frames')
 FORMAT_TIMES = ('start_time', 'duration')
+# MediaInfo counts the frames a track's duration has room for, its empty edit included.
+MEDIAINFO_TIMES = ('Duration', 'FrameCount')
 
 
 def applies(record, tools):
@@ -46,10 +48,10 @@ def time_problems(output, reference, tools):
         lines = [remux_check.framemd5(tools['ffmpeg'], str(path), i) for path in (reference, output)]
         found += [p['message'] for p in remux_check.compare_framemd5(i, *lines, extradata=False)[0]]
     if tools['mediainfo']:
-        ours, theirs = ([t.get('Duration') for t in remux_check.mediainfo_tracks(tools['mediainfo'], str(path))]
+        ours, theirs = ([[t.get(k) for k in MEDIAINFO_TIMES] for t in remux_check.mediainfo_tracks(tools['mediainfo'], str(path))]
                         for path in (output, reference))
         if ours != theirs:
-            found.append(f'MediaInfo durations: {ours}, ffmpeg {theirs}')
+            found.append(f'MediaInfo durations and frame counts: {ours}, ffmpeg {theirs}')
     return found
 
 

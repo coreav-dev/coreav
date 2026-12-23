@@ -40,7 +40,8 @@ class Scope(unittest.TestCase):
             return checker.problems(record(), {'ffmpeg': '', 'ffprobe': '', 'mediainfo': None})
 
     def test_only_times_are_judged_by_the_reference(self):
-        moved = ['stream:0:packet:0', 'stream:1:start_pts', 'box:0:edits', 'box:1:duration', 'mediainfo:0:Duration']
+        moved = ['stream:0:packet:0', 'stream:1:start_pts', 'box:0:edits', 'box:1:duration', 'mediainfo:0:Duration',
+                 'mediainfo:1:FrameCount']
         self.assertEqual(self.judge(moved), [])
         self.assertEqual(self.judge(moved, ['stream 0 start_pts']), ['stream 0 start_pts'])
         for field in ('stream:0:packets:count', 'stream:0:framemd5:header', 'stream:0:codec_name', 'box:0:matrix',
