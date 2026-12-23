@@ -1641,55 +1641,88 @@ impl Walker<'_, '_, '_> {
         let side = block.area.side();
         let (x, y) = (block.area.x, block.area.y);
         let scale = if block.component == 0 { 1 } else { 2 };
-        let width = self.frame.info.width as usize / scale;
-        let height = self.frame.info.height as usize / scale;
+        let info = self.frame.info;
+        let width = info.width as usize / scale;
+        let columns = info.width as usize / 4;
         let unit = 4 / scale;
-        let left = 2 * side;
-        let (below, rest) = references
+        let references = references
             .get_mut(..4 * side + 1)
-            .and_then(|values| values.split_at_mut_checked(left))
+            .ok_or(Error::InvalidData("intra_reference_count"))?;
+        references.fill(None);
+        let (below, rest) = references
+            .split_at_mut_checked(2 * side)
             .ok_or(Error::InvalidData("intra_reference_count"))?;
         let (corner, above) = rest
             .split_first_mut()
             .ok_or(Error::InvalidData("intra_reference_count"))?;
-        let (column, line) = (x.checked_sub(1), y.checked_sub(1));
-        let available = |x: Option<usize>, y: Option<usize>| -> Result<bool> {
-            Ok(self
-                .neighbour(x.map(|x| x * scale), y.map(|y| y * scale))?
-                .is_some_and(|cell| {
-                    cell.reconstructed & (1 << block.component) != 0
-                        && (!self.input.pps.constrained_intra || cell.mode.is_some())
-                }))
+        let ctb_log2 = self.input.sps.ctb_log2;
+        let start = self
+            .location
+            .tile_origin
+            .map(|at| (at as usize) << ctb_log2);
+        let [right, bottom] = [info.width, info.height].map(|size| size as usize);
+        let [tile_width, tile_height] = self.location.tile_size;
+        let right = right.min(start[0] + ((tile_width as usize) << ctb_log2));
+        let bottom = bottom.min(start[1] + ((tile_height as usize) << ctb_log2));
+        let (luma_x, luma_y) = (x * scale, y * scale);
+        let column = (luma_x > start[0]).then(|| luma_x - 1);
+        let line = (luma_y > start[1]).then(|| luma_y - 1);
+        let units =
+            |from: usize, end: usize| end.saturating_sub(from).min(2 * side * scale).div_ceil(4);
+        let cells = |x: usize, y: usize| {
+            y.checked_sub(self.rows.origin)
+                .and_then(|y| self.frame.cells.get(y / 4 * columns + x / 4..))
+                .ok_or(Error::InvalidData("intra_cell_address"))
         };
         let samples = |x: usize, y: usize| {
             self.rows
                 .samples(&self.frame.planes, block.component, width, x, y)
         };
-        let missing = Error::InvalidData("intra_reference_sample");
-        for (index, values) in below.rchunks_mut(unit).enumerate() {
-            let y = y + index * unit;
-            values.fill(None);
-            if let (true, Some(x)) = (available(column, Some(y))?, column) {
-                let rows = samples(x, y)?;
-                let inside = height.saturating_sub(y).min(unit);
-                for (row, value) in values.iter_mut().rev().take(inside).enumerate() {
-                    *value = Some(*rows.get(row * width).ok_or(missing)?);
+        let mask = 1 << block.component;
+        let constrained = self.input.pps.constrained_intra;
+        let available = |cell: &Cell| {
+            cell.slice == self.slice
+                && cell.reconstructed & mask != 0
+                && (!constrained || cell.mode.is_some())
+        };
+        if let Some(column) = column {
+            let cells = cells(column, luma_y)?.iter().step_by(columns);
+            let mut rows = samples(x - 1, y)?.iter().step_by(width);
+            for (values, cell) in below
+                .rchunks_mut(unit)
+                .zip(cells)
+                .take(units(luma_y, bottom))
+            {
+                let rows = rows.by_ref().take(unit);
+                if available(cell) {
+                    for (value, sample) in values.iter_mut().rev().zip(rows) {
+                        *value = Some(*sample);
+                    }
+                } else {
+                    rows.for_each(drop);
                 }
             }
         }
-        *corner = match (available(column, line)?, column, line) {
-            (true, Some(x), Some(y)) => Some(*samples(x, y)?.first().ok_or(missing)?),
-            _ => None,
-        };
-        for (index, values) in above.chunks_mut(unit).enumerate() {
-            let x = x + index * unit;
-            values.fill(None);
-            if let (true, Some(y)) = (available(Some(x), line)?, line) {
-                let inside = width.saturating_sub(x).min(unit);
-                let row = samples(x, y)?.get(..inside).ok_or(missing)?;
-                for (value, sample) in values.iter_mut().zip(row) {
-                    *value = Some(*sample);
+        if let (Some(column), Some(line)) = (column, line) {
+            if cells(column, line)?.first().is_some_and(available) {
+                *corner = samples(x - 1, y - 1)?.first().copied();
+            }
+        }
+        if let Some(line) = line {
+            let cells = cells(luma_x, line)?;
+            let cells = cells.get(..units(luma_x, right)).unwrap_or(cells);
+            let row = samples(x, y - 1)?;
+            let row = row.get(..width - x).unwrap_or(row);
+            let mut from = 0;
+            for run in cells.chunk_by(|a, b| available(a) == available(b)) {
+                let end = from + run.len() * unit;
+                if run.first().is_some_and(available) {
+                    let values = above.iter_mut().zip(row).take(end).skip(from);
+                    for (value, sample) in values {
+                        *value = Some(*sample);
+                    }
                 }
+                from = end;
             }
         }
         Ok(())
