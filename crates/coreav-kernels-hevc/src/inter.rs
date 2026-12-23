@@ -549,6 +549,28 @@ pub fn predict_inter_uni(
     )
 }
 
+fn interpolate_then_round(
+    config: InterPrediction,
+    reference: RefPlane<'_>,
+    samples: RectMut<'_, u16>,
+    predictor: &mut [i32],
+    row_storage: Option<&mut [i32]>,
+) -> Result<(), Error> {
+    let (width, height) = (samples.width, samples.height);
+    interpolate(
+        config,
+        reference,
+        RectMut::new(predictor, width, width, height)?,
+        false,
+        row_storage,
+    )?;
+    predict_uni(
+        config.depth,
+        Rect::new(predictor, width, width, height)?,
+        samples,
+    )
+}
+
 enum Target<'a> {
     Predictor(RectMut<'a, i32>),
     Samples(RectMut<'a, u16>, &'a mut [i32]),
@@ -583,19 +605,7 @@ fn interpolate_into(
     let vector: Option<()> = None;
     let target = match target {
         Target::Samples(samples, predictor) if vector.is_none() => {
-            let (width, height) = (samples.width, samples.height);
-            interpolate_into(
-                config,
-                reference,
-                Target::Predictor(RectMut::new(predictor, width, width, height)?),
-                _automatic,
-                row_storage,
-            )?;
-            return predict_uni(
-                config.depth,
-                Rect::new(predictor, width, width, height)?,
-                samples,
-            );
+            return interpolate_then_round(config, reference, samples, predictor, row_storage);
         }
         target => target,
     };
@@ -625,7 +635,10 @@ fn interpolate_into(
     let source_width = width + x_filter.len().saturating_sub(1);
     let consecutive = x_start >= 0 && x_start + source_width as i64 <= reference.width as i64;
     #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
-    if let Some(vector) = vector {
+    let target = 'vector: {
+        let Some(vector) = vector else {
+            break 'vector target;
+        };
         let mut storage;
         let mut padded = if consecutive {
             [].iter_mut()
@@ -638,19 +651,19 @@ fn interpolate_into(
         for (offset, source) in sources.iter_mut().enumerate().take(count) {
             let row = (y_start + offset as i64).clamp(0, reference.height as i64 - 1) as usize;
             let begin = row * reference.stride;
-            let samples = reference
-                .data
-                .get(begin..begin + reference.width)
-                .ok_or(Error::Buffer)?;
+            let Some(samples) = reference.data.get(begin..begin + reference.width) else {
+                break 'vector target;
+            };
             *source = if consecutive {
+                let Some(samples) = samples.get(x_start as usize..x_start as usize + source_width)
+                else {
+                    break 'vector target;
+                };
                 samples
-                    .get(x_start as usize..x_start as usize + source_width)
-                    .ok_or(Error::Buffer)?
             } else {
-                let padded = padded
-                    .next()
-                    .and_then(|row| row.get_mut(..source_width))
-                    .ok_or(Error::Buffer)?;
+                let Some(padded) = padded.next().and_then(|row| row.get_mut(..source_width)) else {
+                    break 'vector target;
+                };
                 for (x, value) in padded.iter_mut().enumerate() {
                     let column = (x_start + x as i64).clamp(0, reference.width as i64 - 1);
                     *value = *samples.get(column as usize).ok_or(Error::Buffer)?;
@@ -669,7 +682,13 @@ fn interpolate_into(
             config.depth,
             block,
         );
-    }
+    };
+    let output = match target {
+        Target::Predictor(output) => output,
+        Target::Samples(samples, predictor) => {
+            return interpolate_then_round(config, reference, samples, predictor, row_storage);
+        }
+    };
     for y in support.rows() {
         let begin = y * reference.stride;
         let left = support.first[0];
@@ -682,9 +701,6 @@ fn interpolate_into(
             return Err(Error::Sample);
         }
     }
-    let Target::Predictor(output) = target else {
-        return Err(Error::Buffer);
-    };
     let mut owned;
     let mut columns;
     let mut source;

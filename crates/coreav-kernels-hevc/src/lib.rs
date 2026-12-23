@@ -98,6 +98,8 @@ pub const SCRATCH_BYTES: usize = {
 ))]
 extern crate std;
 #[cfg(all(test, feature = "native-hevc"))]
+mod inter_adversarial_tests;
+#[cfg(all(test, feature = "native-hevc"))]
 mod inter_tests;
 #[cfg(all(test, feature = "native-hevc"))]
 mod tests;
