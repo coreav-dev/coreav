@@ -15,15 +15,30 @@ name: av1-conformance
 # specification. The same vectors and streams then go through the native
 # backend of the decode boundary (crates/coreav-backend-av1), whose frames
 # must be the published lists' and the oracle's.
+# Daily and on dispatch, bar C1 on AOM's AV1 conformance
+# streams (scripts/av1_conformance.py), in shards.
+#
+# workflow-check: not required
 
 on:
   push:
     branches: [main]
-    paths: ["crates/coreav-av1/**", "crates/coreav-kernels-av1/**", "crates/coreav-backend-av1/**", "crates/coreav-decode/**", "crates/coreav-frame/**", "scripts/av1_headers.py", "scripts/oracle_audio.py", "scripts/oracle-audio-args.txt", "scripts/tests/test_av1_headers.py", "scripts/oracle-ffmpeg.env", "scripts/install-ci-oracle-ffmpeg.sh", ".github/actions/oracle-cache/action.yml", "scripts/oracle_pin.py", "scripts/oracle_from_r2.py", "Cargo.toml", "Cargo.lock", ".github/workflows/av1-conformance.yml"]
+    paths: ["crates/coreav-av1/**", "crates/coreav-kernels-av1/**", "crates/coreav-backend-av1/**", "crates/coreav-decode/**", "crates/coreav-frame/**", "scripts/av1_headers.py", "scripts/av1_conformance.py", "scripts/tests/test_av1_conformance.py", "scripts/oracle_audio.py", "scripts/oracle-audio-args.txt", "scripts/tests/test_av1_headers.py", "scripts/oracle-ffmpeg.env", "scripts/install-ci-oracle-ffmpeg.sh", ".github/actions/oracle-cache/action.yml", "scripts/oracle_pin.py", "scripts/oracle_from_r2.py", "Cargo.toml", "Cargo.lock", ".github/workflows/av1-conformance.yml"]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-    paths: ["crates/coreav-av1/**", "crates/coreav-kernels-av1/**", "crates/coreav-backend-av1/**", "crates/coreav-decode/**", "crates/coreav-frame/**", "scripts/av1_headers.py", "scripts/oracle_audio.py", "scripts/oracle-audio-args.txt", "scripts/tests/test_av1_headers.py", "scripts/oracle-ffmpeg.env", "scripts/install-ci-oracle-ffmpeg.sh", ".github/actions/oracle-cache/action.yml", "scripts/oracle_pin.py", "scripts/oracle_from_r2.py", "Cargo.toml", "Cargo.lock", ".github/workflows/av1-conformance.yml"]
+    paths: ["crates/coreav-av1/**", "crates/coreav-kernels-av1/**", "crates/coreav-backend-av1/**", "crates/coreav-decode/**", "crates/coreav-frame/**", "scripts/av1_headers.py", "scripts/av1_conformance.py", "scripts/tests/test_av1_conformance.py", "scripts/oracle_audio.py", "scripts/oracle-audio-args.txt", "scripts/tests/test_av1_headers.py", "scripts/oracle-ffmpeg.env", "scripts/install-ci-oracle-ffmpeg.sh", ".github/actions/oracle-cache/action.yml", "scripts/oracle_pin.py", "scripts/oracle_from_r2.py", "Cargo.toml", "Cargo.lock", ".github/workflows/av1-conformance.yml"]
+  schedule:
+    - cron: '23 17 * * *'
   workflow_dispatch:
+    inputs:
+      select:
+        description: Only the conformance streams whose GROUP/STREAM matches this regular expression
+        required: false
+        default: ''
+      speed:
+        description: Also run the speed checkpoint (scripts/av1_speed.py)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -66,6 +81,10 @@ jobs:
         env:
           COREAV_AV1_VECTORS: ${{ runner.temp }}/av1-vectors
         run: cargo test --locked --release -p coreav-av1 --test vectors -- --include-ignored --nocapture
+      - name: Rewrite vectors in the length-delimited format, layer and damage them, with overflow checks
+        env:
+          COREAV_AV1_VECTORS: ${{ runner.temp }}/av1-vectors
+        run: cargo test --locked -p coreav-av1 --test length_delimited -- --include-ignored --nocapture
       - name: Read every vector through the decode boundary and compare its frames with its MD5 list
         env:
           COREAV_AV1_VECTORS: ${{ runner.temp }}/av1-vectors
@@ -85,8 +104,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
         with:
           toolchain: stable
-      - name: Check the record normalization
-        run: python3 -I -m unittest discover -s scripts/tests -p 'test_av1_headers.py'
+      - name: Check the record normalization and the conformance stream runner
+        run: |
+          python3 -I -m unittest discover -s scripts/tests -p 'test_av1_headers.py'
+          python3 -I -m unittest discover -s scripts/tests -p 'test_av1_conformance.py'
       - name: The default CDFs and the other tables are the specification's
         run: |
           set -euo pipefail
@@ -167,5 +188,122 @@ jobs:
         with:
           name: av1-headers
           path: ${{ runner.temp }}/av1-result
+          if-no-files-found: ignore
+          retention-days: 30
+
+  av1-streams-plan:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          toolchain: stable
+      - name: Build the decoder with overflow checks, so that an overflow is a crash
+        env:
+          CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS: 'true'
+        run: cargo build --locked --release -p coreav-av1 --example framemd5
+      - name: Read the reference commands and MD5s of every stream
+        run: python3 -I scripts/av1_conformance.py plan --out "$RUNNER_TEMP/plan/plan.json"
+      - run: cp target/release/examples/framemd5 "$RUNNER_TEMP/plan/"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: av1-streams-plan
+          path: ${{ runner.temp }}/plan
+          retention-days: 7
+
+  av1-streams:
+    needs: av1-streams-plan
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: av1-streams-plan
+          path: ${{ runner.temp }}/plan
+      - uses: ./.github/actions/oracle-cache
+      - name: Install the pinned binary oracle
+        run: scripts/install-ci-oracle-ffmpeg.sh "$RUNNER_TEMP/oracle"
+      - name: Decode the shard's streams and compare them with their reference MD5s and the oracle
+        env:
+          SELECT: ${{ inputs.select }}
+        run: |
+          chmod +x "$RUNNER_TEMP/plan/framemd5"
+          mkdir -p "$RUNNER_TEMP/result"
+          python3 -I scripts/av1_conformance.py run --plan "$RUNNER_TEMP/plan/plan.json" \
+            --shard ${{ matrix.shard }} --shards 24 --native "$RUNNER_TEMP/plan/framemd5" \
+            --oracle-bin "$RUNNER_TEMP/oracle" --work "$RUNNER_TEMP/work" \
+            --out "$RUNNER_TEMP/result/shard-${{ matrix.shard }}.json" --select "$SELECT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: av1-streams-${{ matrix.shard }}
+          path: ${{ runner.temp }}/result
+          if-no-files-found: ignore
+          retention-days: 30
+
+  av1-streams-report:
+    needs: av1-streams
+    if: always() && needs.av1-streams.result != 'skipped'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: av1-streams-*
+          path: ${{ runner.temp }}/results
+          merge-multiple: true
+      - name: Every stream's output frames, against the recorded divergences
+        env:
+          SELECT: ${{ inputs.select }}
+        run: |
+          set -euo pipefail
+          python3 -I scripts/av1_conformance.py report --plan "$RUNNER_TEMP/results/plan.json" --select "$SELECT" \
+            --divergences crates/coreav-av1/tests/data/conformance-divergences.json \
+            "$RUNNER_TEMP"/results/shard-*.json
+
+  av1-conformance-speed:
+    if: github.event_name == 'workflow_dispatch' && inputs.speed
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          toolchain: stable
+      - run: cargo build --locked --release -p coreav-av1 --example framemd5
+      - run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends valgrind
+      - uses: ./.github/actions/oracle-cache
+      - name: Install the pinned binary oracle
+        run: scripts/install-ci-oracle-ffmpeg.sh "$RUNNER_TEMP/oracle"
+      - name: Fetch the vectors and generate the streams
+        run: |
+          python3 -I scripts/av1_headers.py fetch --out "$RUNNER_TEMP/av1-vectors"
+          python3 -I scripts/av1_headers.py generate --oracle-bin "$RUNNER_TEMP/oracle" --out "$RUNNER_TEMP/av1-generated"
+      - name: One-thread instructions and time against the oracle
+        run: |
+          mkdir -p "$RUNNER_TEMP/speed"
+          python3 -I scripts/av1_speed.py --native target/release/examples/framemd5 --oracle-bin "$RUNNER_TEMP/oracle" \
+            --out "$RUNNER_TEMP/speed/speed.json" "$RUNNER_TEMP"/av1-vectors/*.ivf "$RUNNER_TEMP"/av1-generated/*.ivf
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: av1-conformance-speed
+          path: ${{ runner.temp }}/speed
           if-no-files-found: ignore
           retention-days: 30

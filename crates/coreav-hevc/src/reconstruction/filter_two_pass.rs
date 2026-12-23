@@ -1,5 +1,12 @@
 use super::*;
 impl<'a> Filter<'a> {
+    fn cell(&self, x: usize, y: usize) -> Result<Cell> {
+        self.cells
+            .get(rows(self.cell_origin).cell_at(self.info, x, y)?)
+            .copied()
+            .ok_or(Error::InvalidData("intra_cell_address"))
+    }
+
     pub(super) fn deblock_two_pass(
         &self,
         planes: &mut [&mut [u16]; 3],

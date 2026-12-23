@@ -48,7 +48,7 @@ The filter code takes shared picture metadata (cells, filter parameters, the ref
 
 1. Vertical-edge deblocking of luma and chroma in CTU-row bands. A vertical edge reads and writes only the rows of its own segment.
 2. Horizontal-edge deblocking in bands cut 4 luma rows below each CTU-row boundary. An edge at row 8k reads rows 8k-4 to 8k+3 and writes inside them, and a chroma edge at chroma row 8j reads chroma rows 8j-2 to 8j+1, so each band's reads and writes stay inside its band.
-3. SAO per component in CTU-row bands, reading the same read-only deblocked copy the serial path makes.
+3. SAO per component in CTU-row bands, reading one read-only deblocked copy of the component.
 
 H.265 clause 8.7.2 filters all vertical edges of the picture before any horizontal edge, and clause 8.7.3 applies SAO to the deblocked picture; the phase barriers keep that order. Counters are summed over bands. A band error fails the picture with the error of the lowest failing band of the earliest phase; on a completely reconstructed picture the deadline is the only reachable filter error. Extra filter threads and their stacks are charged before starting, with serial filtering when they do not fit.
 
