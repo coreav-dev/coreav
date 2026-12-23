@@ -5,6 +5,8 @@
 //! (7.11.4), the prediction of intra block copy (5.11.33, 7.11.3) and
 //! dequantization (7.12.3), around the kernels of `coreav-kernels-av1`.
 
+use std::ops::Range;
+
 use coreav_kernels_av1::{
     BitDepth, Cfl, InterBlock, Intra, IntraMode, Pixel, Plane, PlaneMut, TxSize, TxType,
     block_inter_prediction, inverse_transform_add, predict_cfl, predict_intra, predict_palette,
@@ -92,6 +94,44 @@ impl<P: Pixel> Planes<P> {
             width,
             height,
         )
+    }
+
+    /// The first `width` samples of the rows `rows` of `plane`, the first of
+    /// them row 0.
+    pub(crate) fn band(
+        &self,
+        plane: usize,
+        rows: Range<usize>,
+        width: usize,
+    ) -> Option<Plane<'_, P>> {
+        let stride = *self.stride.get(plane)?;
+        let data = self.data.get(plane)?;
+        Plane::new(
+            data.get(rows.start * stride..rows.end * stride)?,
+            stride,
+            width,
+            rows.len(),
+        )
+    }
+
+    /// The rows `rows` of `plane` to write, the first of them row 0.
+    pub(crate) fn band_mut(&mut self, plane: usize, rows: Range<usize>) -> Option<PlaneMut<'_, P>> {
+        let stride = *self.stride.get(plane)?;
+        let data = self.data.get_mut(plane)?;
+        PlaneMut::new(
+            data.get_mut(rows.start * stride..rows.end * stride)?,
+            stride,
+            stride,
+            rows.len(),
+        )
+    }
+
+    /// The samples of the rows `rows` of `plane`.
+    pub(crate) fn rows(&self, plane: usize, rows: Range<usize>) -> Option<&[P]> {
+        let stride = *self.stride.get(plane)?;
+        self.data
+            .get(plane)?
+            .get(rows.start * stride..rows.end * stride)
     }
 
     /// Each plane's row length and row count.

@@ -4,14 +4,16 @@
 //! grain synthesis of the output process (7.18.3), around the kernels of
 //! `coreav-kernels-av1`.
 
+use std::ops::Range;
+
 use coreav_kernels_av1::{
-    BitDepth, CdefStrength, FilterSize, GrainFrame, Pass, Pixel, PlaneMut, RestorationBlock,
+    BitDepth, CdefStrength, FilterSize, GrainFrame, Pass, Pixel, Plane, PlaneMut, RestorationBlock,
     Source, Strength, Upscale, cdef_direction, cdef_filter, film_grain, loop_filter_edge,
     self_guided_filter, superres_upscale, wiener_filter,
 };
 
-use crate::blocks::{FrameBlocks, TileBlocks};
-use crate::error::{Error, Result};
+use crate::blocks::{FrameBlocks, LrUnit, TileBlocks};
+use crate::error::{Error, LimitKind, Result};
 use crate::frame::{FrameHeader, RestorationType};
 use crate::recon::{Planes, Samples};
 use crate::sequence::SequenceHeader;
@@ -122,154 +124,24 @@ const GRAIN_ERROR: Error = Error::Invalid("film grain synthesis reads samples ou
 
 const FILTER_ERROR: Error = Error::Invalid("an in-loop filter reads samples outside the frame");
 
+/// The luma rows of a loop restoration stripe, and how far each lies above
+/// a multiple of them (7.17.1).
+const STRIPE_HEIGHT: usize = 64;
+const STRIPE_OFFSET: usize = 8;
+
 impl Frame<'_> {
-    fn filter<P: Pixel>(&self, mut curr: Planes<P>) -> Result<Planes<P>> {
-        let level = self.hdr.loop_filter.level;
-        if level[0] != 0 || level[1] != 0 {
-            for plane in 0..self.num_planes {
-                if plane == 0 || at(&level, 1 + plane) != 0 {
-                    let mut view = curr.plane_mut(plane).ok_or(FILTER_ERROR)?;
-                    for pass in [Pass::Vertical, Pass::Horizontal] {
-                        self.loop_filter_plane(&mut view, plane, pass)?;
-                    }
-                }
-            }
+    fn filter<P: Pixel>(&self, curr: Planes<P>) -> Result<Planes<P>> {
+        #[cfg(test)]
+        let at_once = FilterRows::new(self, curr.clone())?.finish()?;
+        let mut rows = FilterRows::new(self, curr)?;
+        let (mi_rows, _) = self.blocks.mi_dims();
+        for end in (0..mi_rows).step_by(16).skip(1) {
+            rows.advance(end)?;
         }
-        let mut cdef = self.cdef(&curr)?;
-        if self.hdr.size.use_superres {
-            curr = self.upscale(&curr)?;
-            cdef = cdef.map(|c| self.upscale(&c)).transpose()?;
-        }
-        let uses_lr = self
-            .hdr
-            .loop_restoration
-            .types
-            .iter()
-            .any(|&t| t != RestorationType::None);
-        if !uses_lr {
-            return Ok(cdef.unwrap_or(curr));
-        }
-        let cdef_frame = cdef.as_ref().unwrap_or(&curr);
-        let mut lr = cdef_frame.try_clone()?;
-        for plane in 0..self.num_planes {
-            if at(&self.hdr.loop_restoration.types, plane) != RestorationType::None {
-                self.restore_plane(&curr, cdef_frame, &mut lr, plane)?;
-            }
-        }
-        Ok(lr)
-    }
-
-    /// The upscaling process (7.16): the frame `UpscaledWidth` wide.
-    fn upscale<P: Pixel>(&self, frame: &Planes<P>) -> Result<Planes<P>> {
-        let size = &self.hdr.size;
-        let aligned = (size.upscaled_width as usize).next_multiple_of(64);
-        let rows = frame.sizes().map(|s| s.1);
-        let mut sizes = [(aligned, at(&rows, 0)), (0, 0), (0, 0)];
-        for plane in 1..self.num_planes {
-            if let Some(s) = sizes.get_mut(plane) {
-                *s = (aligned >> self.sub_x, at(&rows, plane));
-            }
-        }
-        let mut out = Planes::new(sizes)?;
-        let (_, mi_cols) = self.blocks.mi_dims();
-        for plane in 0..self.num_planes {
-            let (sub_x, sub_y) = self.subsampling(plane);
-            let up = Upscale {
-                downscaled_w: round2(size.frame_width, sub_x),
-                upscaled_w: round2(size.upscaled_width, sub_x),
-                h: round2(size.frame_height, sub_y),
-                src_w: (mi_cols >> sub_x) * MI_SIZE,
-            };
-            let src = frame.plane(plane, up.src_w, up.h).ok_or(FILTER_ERROR)?;
-            let mut dst = out.plane_mut(plane).ok_or(FILTER_ERROR)?;
-            superres_upscale(src, &mut dst, up, self.bit_depth).ok_or(FILTER_ERROR)?;
-        }
-        Ok(out)
-    }
-
-    /// The loop restoration process (7.17) of `plane`, from `curr`
-    /// (`UpscaledCurrFrame`) and `cdef` (`UpscaledCdefFrame`) to `lr`
-    /// (`LrFrame`): the loop restore block process (7.17.1) of every 4x4
-    /// block, run on the blocks of one 4x4 row that share a unit at once.
-    fn restore_plane<P: Pixel>(
-        &self,
-        curr: &Planes<P>,
-        cdef: &Planes<P>,
-        lr: &mut Planes<P>,
-        plane: usize,
-    ) -> Result<()> {
-        let size = &self.hdr.size;
-        let (sub_x, sub_y) = self.subsampling(plane);
-        let unit_size = usize::from(at(&self.hdr.loop_restoration.sizes, plane)).max(1);
-        let (unit_rows, unit_cols) = restoration_units(self.hdr, plane, (sub_x, sub_y));
-        let units = self.blocks.lr_units(plane, unit_rows, unit_cols)?;
-        let plane_end_x = round2(size.upscaled_width, sub_x).saturating_sub(1);
-        let plane_end_y = round2(size.frame_height, sub_y).saturating_sub(1);
-        let (w, h) = (plane_end_x + 1, plane_end_y + 1);
-        let curr_view = curr.plane(plane, w, h).ok_or(FILTER_ERROR)?;
-        let cdef_view = cdef.plane(plane, w, h).ok_or(FILTER_ERROR)?;
-        let mut dst = lr.plane_mut(plane).ok_or(FILTER_ERROR)?;
-        for row in 0..(size.frame_height as usize).div_ceil(MI_SIZE) {
-            let luma_y = row * MI_SIZE;
-            let y = luma_y >> sub_y;
-            if y > plane_end_y {
-                continue;
-            }
-            let stripe_num = (luma_y + 8) / 64;
-            let stripe_start_y = (stripe_num as isize * 64 - 8) >> sub_y;
-            let source = Source {
-                curr: curr_view,
-                cdef: cdef_view,
-                plane_end_x,
-                plane_end_y,
-                stripe_start_y,
-                stripe_end_y: stripe_start_y + (64 >> sub_y) - 1,
-            };
-            let unit_row = (unit_rows - 1).min(((luma_y + 8) >> sub_y) / unit_size);
-            let h = (MI_SIZE >> sub_y).min(plane_end_y - y + 1);
-            for unit_col in 0..unit_cols {
-                let start = unit_col * unit_size;
-                let end = if unit_col + 1 == unit_cols {
-                    plane_end_x + 1
-                } else {
-                    (start + unit_size).min(plane_end_x + 1)
-                };
-                let unit = at(&units, unit_row * unit_cols + unit_col);
-                let mut x = start;
-                while x < end {
-                    let block = RestorationBlock {
-                        x,
-                        y,
-                        w: (end - x).min(64),
-                        h,
-                    };
-                    let done = match usize::from(unit.lr_type) {
-                        RESTORE_WIENER => wiener_filter(
-                            &source,
-                            &mut dst,
-                            block,
-                            unit.wiener.map(|p| p.map(i32::from)),
-                            self.bit_depth,
-                        ),
-                        RESTORE_SGRPROJ => self_guided_filter(
-                            &source,
-                            &mut dst,
-                            block,
-                            SGR_PARAMS
-                                .get(usize::from(unit.sgr_set))
-                                .copied()
-                                .unwrap_or_default(),
-                            unit.sgr_xqd.map(i32::from),
-                            self.bit_depth,
-                        ),
-                        _ => Some(()),
-                    };
-                    done.ok_or(FILTER_ERROR)?;
-                    x += block.w;
-                }
-            }
-        }
-        Ok(())
+        let filtered = rows.finish()?;
+        #[cfg(test)]
+        assert!(filtered == at_once, "filtering by rows changes the frame");
+        Ok(filtered)
     }
 
     fn subsampling(&self, plane: usize) -> (usize, usize) {
@@ -280,16 +152,49 @@ impl Frame<'_> {
         }
     }
 
-    /// One pass of the loop filter over `plane` (7.14.1).
+    /// The upscaling process (7.16) of the rows `rows` of `plane` of `frame`
+    /// into the first rows of `dst`.
+    fn upscale<P: Pixel>(
+        &self,
+        frame: &Planes<P>,
+        plane: usize,
+        rows: Range<usize>,
+        dst: &mut PlaneMut<'_, P>,
+    ) -> Result<()> {
+        let size = &self.hdr.size;
+        let (sub_x, _) = self.subsampling(plane);
+        let (_, mi_cols) = self.blocks.mi_dims();
+        let up = Upscale {
+            downscaled_w: round2(size.frame_width, sub_x),
+            upscaled_w: round2(size.upscaled_width, sub_x),
+            h: rows.len(),
+            src_w: (mi_cols >> sub_x) * MI_SIZE,
+        };
+        let src = frame.band(plane, rows, up.src_w).ok_or(FILTER_ERROR)?;
+        superres_upscale(src, dst, up, self.bit_depth).ok_or(FILTER_ERROR)
+    }
+
+    /// The samples of the band that CDEF may read of `plane`: those inside
+    /// the frame's 4x4 columns.
+    fn cdef_source<'b, P: Pixel>(&self, band: &'b Band<P>, plane: usize) -> Result<Plane<'b, P>> {
+        let (_, mi_cols) = self.blocks.mi_dims();
+        let (sub_x, _) = self.subsampling(plane);
+        band.view(plane, (mi_cols * MI_SIZE) >> sub_x)
+            .ok_or(FILTER_ERROR)
+    }
+
+    /// One pass of the loop filter over the 4x4 rows `rows` of `plane`
+    /// (7.14.1).
     fn loop_filter_plane<P: Pixel>(
         &self,
         view: &mut PlaneMut<'_, P>,
         plane: usize,
         pass: Pass,
+        rows: Range<usize>,
     ) -> Result<()> {
         let (sub_x, sub_y) = self.subsampling(plane);
-        let (mi_rows, mi_cols) = self.blocks.mi_dims();
-        for row in (0..mi_rows).step_by(1 << sub_y) {
+        let (_, mi_cols) = self.blocks.mi_dims();
+        for row in rows.step_by(1 << sub_y) {
             for col in (0..mi_cols).step_by(1 << sub_x) {
                 self.edge(view, plane, pass, row, col)?;
             }
@@ -475,41 +380,12 @@ impl Frame<'_> {
         lvl_seg
     }
 
-    /// The CDEF process (7.15): `CdefFrame` from `curr` (`CurrFrame`), or
-    /// `None` when it filters no block, which leaves `CdefFrame` equal to
-    /// `CurrFrame`.
-    fn cdef<P: Pixel>(&self, curr: &Planes<P>) -> Result<Option<Planes<P>>> {
-        let (mi_rows, mi_cols) = self.blocks.mi_dims();
-        let filtered = (0..mi_rows).step_by(16).any(|r| {
-            (0..mi_cols)
-                .step_by(16)
-                .any(|c| self.blocks.cdef_idx(r, c) != -1)
-        });
-        if !filtered {
-            return Ok(None);
-        }
-        let mut cdef = curr.try_clone()?;
-        for r64 in (0..mi_rows).step_by(16) {
-            for c64 in (0..mi_cols).step_by(16) {
-                let blocks = self.blocks.tile_at(r64, c64).ok_or(FILTER_ERROR)?;
-                let Ok(idx) = usize::try_from(blocks.cdef_idx(r64, c64)) else {
-                    continue;
-                };
-                for r in (r64..mi_rows.min(r64 + 16)).step_by(2) {
-                    for c in (c64..mi_cols.min(c64 + 16)).step_by(2) {
-                        self.cdef_block(curr, &mut cdef, blocks, r, c, idx)?;
-                    }
-                }
-            }
-        }
-        Ok(Some(cdef))
-    }
-
-    /// The CDEF block process (7.15.1) for the 8x8 block at `(r, c)`, whose
-    /// copy to `CdefFrame` `dst` already holds.
+    /// The CDEF block process (7.15.1) for the 8x8 block at `(r, c)`, from
+    /// `src`, rows of `CurrFrame`, to `dst`, which holds the same
+    /// samples there.
     fn cdef_block<P: Pixel>(
         &self,
-        curr: &Planes<P>,
+        src: &Band<P>,
         dst: &mut Planes<P>,
         blocks: &TileBlocks,
         r: usize,
@@ -522,19 +398,14 @@ impl Frame<'_> {
         if skip {
             return Ok(());
         }
-        let (mi_rows, mi_cols) = self.blocks.mi_dims();
-        let region = |plane: usize| {
-            let (sub_x, sub_y) = self.subsampling(plane);
-            curr.plane(
-                plane,
-                (mi_cols * MI_SIZE) >> sub_x,
-                (mi_rows * MI_SIZE) >> sub_y,
-            )
-            .ok_or(FILTER_ERROR)
-        };
         let coeff_shift = self.bit_depth.bits() - 8;
-        let (y_dir, var) = cdef_direction(region(0)?, c * MI_SIZE, r * MI_SIZE, self.bit_depth)
-            .ok_or(FILTER_ERROR)?;
+        let (y_dir, var) = cdef_direction(
+            self.cdef_source(src, 0)?,
+            c * MI_SIZE,
+            r * MI_SIZE - src.first_row(0),
+            self.bit_depth,
+        )
+        .ok_or(FILTER_ERROR)?;
         let cdef = &self.hdr.cdef;
         let pri_str = i64::from(at(&cdef.y_pri_strength, idx)) << coeff_shift;
         let sec_str = i64::from(at(&cdef.y_sec_strength, idx)) << coeff_shift;
@@ -551,7 +422,7 @@ impl Frame<'_> {
         };
         let damping = i64::from(cdef.damping) + i64::from(coeff_shift);
         self.cdef_filter(
-            region(0)?,
+            src,
             dst,
             0,
             r,
@@ -584,7 +455,7 @@ impl Frame<'_> {
             dir,
         };
         for plane in 1..3 {
-            self.cdef_filter(region(plane)?, dst, plane, r, c, strength)?;
+            self.cdef_filter(src, dst, plane, r, c, strength)?;
         }
         Ok(())
     }
@@ -593,7 +464,7 @@ impl Frame<'_> {
     /// `(r, c)`.
     fn cdef_filter<P: Pixel>(
         &self,
-        src: coreav_kernels_av1::Plane<'_, P>,
+        src: &Band<P>,
         dst: &mut Planes<P>,
         plane: usize,
         r: usize,
@@ -601,17 +472,431 @@ impl Frame<'_> {
         strength: CdefStrength,
     ) -> Result<()> {
         let (sub_x, sub_y) = self.subsampling(plane);
-        let mut view = dst.plane_mut(plane).ok_or(FILTER_ERROR)?;
+        let first = src.first_row(plane);
+        let rows = first..src.end(plane);
+        let mut view = dst.band_mut(plane, rows).ok_or(FILTER_ERROR)?;
         cdef_filter(
-            src,
+            self.cdef_source(src, plane)?,
             &mut view,
             (c * MI_SIZE) >> sub_x,
-            (r * MI_SIZE) >> sub_y,
+            ((r * MI_SIZE) >> sub_y) - first,
             8 >> sub_x,
             8 >> sub_y,
             strength,
             self.bit_depth,
         )
         .ok_or(FILTER_ERROR)
+    }
+}
+
+/// Consecutive rows of each plane of a frame, copied from it.
+struct Band<P> {
+    data: [Vec<P>; 3],
+    first: [usize; 3],
+    stride: [usize; 3],
+}
+
+impl<P: Pixel> Band<P> {
+    /// An empty band, with room for `rows` rows of each plane of `frame`, or
+    /// `Error::Limit(LimitKind::Memory)` when they cannot be allocated.
+    fn new(frame: &Planes<P>, rows: usize) -> Result<Band<P>> {
+        let stride = frame.sizes().map(|s| s.0);
+        let mut data: [Vec<P>; 3] = Default::default();
+        for (plane, stride) in data.iter_mut().zip(stride) {
+            plane
+                .try_reserve_exact(stride.saturating_mul(rows))
+                .map_err(|_| Error::Limit(LimitKind::Memory))?;
+        }
+        Ok(Band {
+            data,
+            first: [0; 3],
+            stride,
+        })
+    }
+
+    fn first_row(&self, plane: usize) -> usize {
+        at(&self.first, plane)
+    }
+
+    /// The row after the last one.
+    fn end(&self, plane: usize) -> usize {
+        let samples = self.data.get(plane).map_or(0, Vec::len);
+        self.first_row(plane) + samples / at(&self.stride, plane).max(1)
+    }
+
+    /// The first `width` samples of each row.
+    fn view(&self, plane: usize, width: usize) -> Option<Plane<'_, P>> {
+        let rows = self.end(plane) - self.first_row(plane);
+        Plane::new(self.data.get(plane)?, *self.stride.get(plane)?, width, rows)
+    }
+
+    /// The rows `rows` of `plane`.
+    fn rows(&self, plane: usize, rows: Range<usize>) -> Option<&[P]> {
+        let stride = *self.stride.get(plane)?;
+        let first = self.first_row(plane);
+        let start = rows.start.checked_sub(first)? * stride;
+        let end = rows.end.checked_sub(first)? * stride;
+        self.data.get(plane)?.get(start..end)
+    }
+
+    /// Drops the rows of `plane` above row `first`, where the band starts
+    /// from now on.
+    fn start(&mut self, plane: usize, first: usize) {
+        let dropped = first.saturating_sub(self.first_row(plane)) * at(&self.stride, plane);
+        if let (Some(data), Some(row)) = (self.data.get_mut(plane), self.first.get_mut(plane)) {
+            data.drain(..dropped.min(data.len()));
+            *row = first;
+        }
+    }
+
+    /// Drops every row of `plane`: the band starts at row 0.
+    fn clear(&mut self, plane: usize) {
+        if let (Some(data), Some(row)) = (self.data.get_mut(plane), self.first.get_mut(plane)) {
+            data.clear();
+            *row = 0;
+        }
+    }
+
+    /// Appends the samples of whole rows to `plane`.
+    fn push(&mut self, plane: usize, rows: Option<&[P]>) -> Result<()> {
+        let rows = rows.ok_or(FILTER_ERROR)?;
+        let data = self.data.get_mut(plane).ok_or(FILTER_ERROR)?;
+        data.try_reserve(rows.len())
+            .map_err(|_| Error::Limit(LimitKind::Memory))?;
+        data.extend_from_slice(rows);
+        Ok(())
+    }
+
+    /// Appends `rows` rows of zeros to `plane`, and gives them to write.
+    fn push_zeros(&mut self, plane: usize, rows: usize) -> Result<PlaneMut<'_, P>> {
+        let stride = at(&self.stride, plane);
+        let data = self.data.get_mut(plane).ok_or(FILTER_ERROR)?;
+        let (start, len) = (data.len(), rows * stride);
+        data.try_reserve(len)
+            .map_err(|_| Error::Limit(LimitKind::Memory))?;
+        data.resize(start + len, P::default());
+        data.get_mut(start..)
+            .and_then(|d| PlaneMut::new(d, stride, stride, rows))
+            .ok_or(FILTER_ERROR)
+    }
+}
+
+/// The loop restoration units of a plane.
+struct Units {
+    units: Vec<LrUnit>,
+    rows: usize,
+    cols: usize,
+}
+
+/// The in-loop filters of a frame, run in place on the rows reconstructed
+/// so far. Every filter stops 8 luma rows (`STRIPE_OFFSET`) above the last
+/// one: deblocking the next superblock row changes at most the 6 luma or 2
+/// chroma rows above it, and CDEF reads 2 rows below those it filters. A
+/// stripe of loop restoration ends there, and reads 2 rows below as well.
+struct FilterRows<'a, P> {
+    f: &'a Frame<'a>,
+    /// `CurrFrame`, whose first rows are already `CdefFrame`, and without
+    /// superres `LrFrame`.
+    curr: Planes<P>,
+    /// `UpscaledCdefFrame`, whose first stripes are already `LrFrame`, with
+    /// superres.
+    upscaled: Option<Planes<P>>,
+    /// The units of each plane that uses loop restoration.
+    units: [Option<Units>; 3],
+    /// The 4x4 rows deblocked.
+    deblocked: usize,
+    /// The 4x4 rows CDEF, and upscaling, are done with.
+    cdef: usize,
+    /// The stripes restored.
+    stripes: usize,
+    /// `CurrFrame` in the rows CDEF reads.
+    band: Band<P>,
+    /// `UpscaledCurrFrame` in two rows on each side of the start of each
+    /// stripe after the first.
+    edges: Band<P>,
+    /// How many stripes `edges` has.
+    stripe_edges: usize,
+    /// What loop restoration reads for a stripe.
+    stripe: Band<P>,
+}
+
+/// The rows of `edges` for one stripe.
+const EDGE_ROWS: usize = 4;
+
+/// The most rows `band` and `stripe` hold: a superblock row of 64 luma rows,
+/// the 8 the one before it kept back, and 2 on each side.
+const BAND_ROWS: usize = 76;
+
+/// At least as many luma rows as the buffers of [`FilterRows`] hold in the
+/// filtering of a frame `rows` luma rows high, a multiple of 64.
+pub(crate) fn buffered_rows(rows: u64) -> u64 {
+    // Chroma rows count twice when they are half as many.
+    2 * (2 * BAND_ROWS as u64 + rows / STRIPE_HEIGHT as u64 * EDGE_ROWS as u64)
+}
+
+impl<'a, P: Pixel> FilterRows<'a, P> {
+    fn new(f: &'a Frame<'a>, curr: Planes<P>) -> Result<Self> {
+        let size = &f.hdr.size;
+        let upscaled = if size.use_superres {
+            let aligned = (size.upscaled_width as usize).next_multiple_of(64);
+            let mut sizes = curr.sizes();
+            for (plane, s) in sizes.iter_mut().enumerate().take(f.num_planes) {
+                s.0 = aligned >> f.subsampling(plane).0;
+            }
+            Some(Planes::new(sizes)?)
+        } else {
+            None
+        };
+        let mut units = [None, None, None];
+        for (plane, units) in units.iter_mut().enumerate().take(f.num_planes) {
+            if at(&f.hdr.loop_restoration.types, plane) != RestorationType::None {
+                let (rows, cols) = restoration_units(f.hdr, plane, f.subsampling(plane));
+                *units = Some(Units {
+                    units: f.blocks.lr_units(plane, rows, cols)?,
+                    rows,
+                    cols,
+                });
+            }
+        }
+        let filtered = upscaled.as_ref().unwrap_or(&curr);
+        let restored = units.iter().any(Option::is_some);
+        let edge_rows = at(&filtered.sizes(), 0).1 / STRIPE_HEIGHT * EDGE_ROWS;
+        Ok(FilterRows {
+            f,
+            band: Band::new(&curr, BAND_ROWS)?,
+            edges: Band::new(filtered, if restored { edge_rows } else { 0 })?,
+            stripe: Band::new(filtered, BAND_ROWS)?,
+            curr,
+            upscaled,
+            units,
+            deblocked: 0,
+            cdef: 0,
+            stripes: 0,
+            stripe_edges: 0,
+        })
+    }
+
+    /// Filters what the first `end` 4x4 rows allow, a multiple of 16 unless
+    /// they are all of the frame's.
+    fn advance(&mut self, end: usize) -> Result<()> {
+        let (mi_rows, _) = self.f.blocks.mi_dims();
+        self.deblock(end)?;
+        while (self.stripe_edges + 1) * STRIPE_HEIGHT <= end * MI_SIZE {
+            self.save_edges()?;
+        }
+        let start = self.cdef;
+        self.cdef_rows(if end == mi_rows {
+            end
+        } else {
+            end - STRIPE_OFFSET / MI_SIZE
+        })?;
+        self.upscale(start)?;
+        let stripes = (self.cdef * MI_SIZE + STRIPE_OFFSET).div_ceil(STRIPE_HEIGHT);
+        while self.stripes < stripes {
+            for plane in 0..self.f.num_planes {
+                self.restore(plane)?;
+            }
+            self.stripes += 1;
+        }
+        Ok(())
+    }
+
+    /// `LrFrame`, once every row is filtered.
+    fn finish(mut self) -> Result<Planes<P>> {
+        let (mi_rows, _) = self.f.blocks.mi_dims();
+        self.advance(mi_rows)?;
+        Ok(self.upscaled.unwrap_or(self.curr))
+    }
+
+    /// The loop filter process (7.14) up to the 4x4 row `end`. An edge
+    /// between two rows changes only samples of the two transform blocks it
+    /// divides, so the rows below need not be there.
+    fn deblock(&mut self, end: usize) -> Result<()> {
+        let rows = self.deblocked..end;
+        self.deblocked = end;
+        let level = self.f.hdr.loop_filter.level;
+        if level[0] == 0 && level[1] == 0 {
+            return Ok(());
+        }
+        for plane in 0..self.f.num_planes {
+            if plane == 0 || at(&level, 1 + plane) != 0 {
+                let mut view = self.curr.plane_mut(plane).ok_or(FILTER_ERROR)?;
+                for pass in [Pass::Vertical, Pass::Horizontal] {
+                    self.f
+                        .loop_filter_plane(&mut view, plane, pass, rows.clone())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Keeps the deblocked rows around the start of the next stripe that has
+    /// none kept, before CDEF changes them.
+    fn save_edges(&mut self) -> Result<()> {
+        self.stripe_edges += 1;
+        let start = self.stripe_edges * STRIPE_HEIGHT - STRIPE_OFFSET;
+        for plane in 0..self.f.num_planes {
+            if self.units.get(plane).is_none_or(Option::is_none) {
+                continue;
+            }
+            let first = (start >> self.f.subsampling(plane).1) - EDGE_ROWS / 2;
+            let rows = first..first + EDGE_ROWS;
+            if self.f.hdr.size.use_superres {
+                let mut dst = self.edges.push_zeros(plane, EDGE_ROWS)?;
+                self.f.upscale(&self.curr, plane, rows, &mut dst)?;
+            } else {
+                self.edges.push(plane, self.curr.rows(plane, rows))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The CDEF process (7.15) up to the 4x4 row `end`.
+    fn cdef_rows(&mut self, end: usize) -> Result<()> {
+        let (mi_rows, mi_cols) = self.f.blocks.mi_dims();
+        let rows = self.cdef..end.max(self.cdef);
+        self.cdef = rows.end;
+        let filtered = rows.clone().step_by(2).any(|r| {
+            (0..mi_cols)
+                .step_by(16)
+                .any(|c| self.f.blocks.cdef_idx(r, c) != -1)
+        });
+        if !filtered {
+            return Ok(());
+        }
+        for plane in 0..self.f.num_planes {
+            let sub_y = self.f.subsampling(plane).1;
+            let row = |mi_row: usize| (mi_row * MI_SIZE) >> sub_y;
+            self.band.start(plane, row(rows.start).saturating_sub(2));
+            let new = self.band.end(plane)..(row(rows.end) + 2).min(row(mi_rows));
+            self.band.push(plane, self.curr.rows(plane, new))?;
+        }
+        for r in rows.step_by(2) {
+            for c64 in (0..mi_cols).step_by(16) {
+                let blocks = self.f.blocks.tile_at(r, c64).ok_or(FILTER_ERROR)?;
+                let Ok(idx) = usize::try_from(blocks.cdef_idx(r, c64)) else {
+                    continue;
+                };
+                for c in (c64..mi_cols.min(c64 + 16)).step_by(2) {
+                    self.f
+                        .cdef_block(&self.band, &mut self.curr, blocks, r, c, idx)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The upscaling process (7.16) of the rows CDEF is done with, from the
+    /// 4x4 row `start`.
+    fn upscale(&mut self, start: usize) -> Result<()> {
+        let Some(upscaled) = &mut self.upscaled else {
+            return Ok(());
+        };
+        for plane in 0..self.f.num_planes {
+            let sub_y = self.f.subsampling(plane).1;
+            let height = round2(self.f.hdr.size.frame_height, sub_y);
+            let row = |mi_row: usize| ((mi_row * MI_SIZE) >> sub_y).min(height);
+            let rows = row(start)..row(self.cdef);
+            let mut dst = upscaled.band_mut(plane, rows.clone()).ok_or(FILTER_ERROR)?;
+            self.f.upscale(&self.curr, plane, rows, &mut dst)?;
+        }
+        Ok(())
+    }
+
+    /// The loop restoration process (7.17) of the next stripe of `plane`:
+    /// the loop restore block process (7.17.1) of every 4x4 block, run at
+    /// once on those that share a unit.
+    fn restore(&mut self, plane: usize) -> Result<()> {
+        let Some(Some(units)) = self.units.get(plane) else {
+            return Ok(());
+        };
+        let size = &self.f.hdr.size;
+        let (sub_x, sub_y) = self.f.subsampling(plane);
+        let unit_size = usize::from(at(&self.f.hdr.loop_restoration.sizes, plane)).max(1);
+        let (w, height) = (
+            round2(size.upscaled_width, sub_x),
+            round2(size.frame_height, sub_y),
+        );
+        let row = |stripe: usize| {
+            ((stripe * STRIPE_HEIGHT).saturating_sub(STRIPE_OFFSET) >> sub_y).min(height)
+        };
+        let rows = row(self.stripes)..row(self.stripes + 1);
+        let unit_row = (units.rows - 1).min(((self.stripes * STRIPE_HEIGHT) >> sub_y) / unit_size);
+        let units_of_row = units
+            .units
+            .get(unit_row * units.cols..(unit_row + 1) * units.cols)
+            .ok_or(FILTER_ERROR)?;
+        let restores =
+            |u: &LrUnit| [RESTORE_WIENER, RESTORE_SGRPROJ].contains(&usize::from(u.lr_type));
+        if rows.is_empty() || !units_of_row.iter().any(restores) {
+            return Ok(());
+        }
+        let frame = self.upscaled.as_mut().unwrap_or(&mut self.curr);
+        let above = if self.stripes == 0 { 0 } else { EDGE_ROWS / 2 };
+        let below = (height - rows.end).min(EDGE_ROWS / 2);
+        let edge = |stripe: usize| (stripe - 1) * EDGE_ROWS;
+        self.stripe.clear(plane);
+        if above > 0 {
+            let first = edge(self.stripes);
+            let kept = self.edges.rows(plane, first..first + above);
+            self.stripe.push(plane, kept)?;
+        }
+        self.stripe.push(plane, frame.rows(plane, rows.clone()))?;
+        if below > 0 {
+            let first = edge(self.stripes + 1) + EDGE_ROWS / 2;
+            let kept = self.edges.rows(plane, first..first + below);
+            self.stripe.push(plane, kept)?;
+        }
+        let view = self.stripe.view(plane, w).ok_or(FILTER_ERROR)?;
+        let source = Source {
+            curr: view,
+            cdef: view,
+            plane_end_x: w - 1,
+            plane_end_y: above + rows.len() + below - 1,
+            stripe_start_y: above as isize,
+            stripe_end_y: (above + rows.len() - 1) as isize,
+        };
+        let mut dst = frame
+            .band_mut(plane, rows.start - above..rows.end)
+            .ok_or(FILTER_ERROR)?;
+        for (unit_col, unit) in units_of_row.iter().enumerate() {
+            let start = unit_col * unit_size;
+            let end = if unit_col + 1 == units.cols {
+                w
+            } else {
+                (start + unit_size).min(w)
+            };
+            for x in (start..end).step_by(64) {
+                let block = RestorationBlock {
+                    x,
+                    y: above,
+                    w: (end - x).min(64),
+                    h: rows.len(),
+                };
+                let done = match usize::from(unit.lr_type) {
+                    RESTORE_WIENER => wiener_filter(
+                        &source,
+                        &mut dst,
+                        block,
+                        unit.wiener.map(|p| p.map(i32::from)),
+                        self.f.bit_depth,
+                    ),
+                    RESTORE_SGRPROJ => self_guided_filter(
+                        &source,
+                        &mut dst,
+                        block,
+                        SGR_PARAMS
+                            .get(usize::from(unit.sgr_set))
+                            .copied()
+                            .unwrap_or_default(),
+                        unit.sgr_xqd.map(i32::from),
+                        self.f.bit_depth,
+                    ),
+                    _ => Some(()),
+                };
+                done.ok_or(FILTER_ERROR)?;
+            }
+        }
+        Ok(())
     }
 }
