@@ -471,16 +471,21 @@ fn child_ends_with_the_encoder() {
     let e = result.unwrap_err();
     let pid = e.message.split("child ").nth(1).unwrap();
     let pid = pid.split(' ').next().unwrap();
-    // Gone, or a zombie its new parent has not reaped yet.
-    let state = std::process::Command::new("ps")
-        .args(["-o", "stat=", "-p", pid])
-        .output()
-        .unwrap();
-    let state = String::from_utf8(state.stdout).unwrap();
-    assert!(
-        state.trim().is_empty() || state.trim().starts_with('Z'),
-        "{pid}: {state}"
-    );
+    // Gone, or a zombie its new parent has not reaped yet. The kill is only
+    // sent by now, so it may take a moment.
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let state = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", pid])
+            .output()
+            .unwrap();
+        let state = String::from_utf8(state.stdout).unwrap();
+        if state.trim().is_empty() || state.trim().starts_with('Z') {
+            break;
+        }
+        assert!(Instant::now() < until, "{pid}: {state}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// An encoder that moves to its parent's group, out of the group kill's
