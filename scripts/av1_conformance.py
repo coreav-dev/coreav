@@ -417,7 +417,7 @@ def judge(s, path, native, ffmpeg):
         options = s['configurations'][0]
         result, seconds = run_native(native, path, options)
         problems = [] if result.returncode in (0, NATIVE_FAILURE) else [
-            f'exit status {result.returncode}: {result.stderr.decode(errors="replace")[-500:]}']
+            f'native exit status {result.returncode}: {result.stderr.decode(errors="replace")[-500:]}']
         return [{**key, 'command': options['command'], 'seconds': seconds, 'problems': problems}]
     decoded = {}
     count = None
