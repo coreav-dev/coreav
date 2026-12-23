@@ -1,7 +1,9 @@
 use super::{Cell, Frame, Memory, Motion, MotionReference, ReclaimMemory, rows::SampleRows};
 use crate::{Error, PictureInfo, Result, dpb::References};
 use core::ops::Range;
-use coreav_kernels_hevc::{self as kernels, BitDepth, BoundaryStrength, SaoBand, SaoEdge};
+use coreav_kernels_hevc::{
+    self as kernels, BitDepth, BoundaryStrength, EdgeAxis, EdgeSegment, SaoBand, SaoEdge,
+};
 
 fn transform_boundary(
     cell: Cell,
@@ -142,6 +144,17 @@ struct Filter<'a> {
     cell_origin: usize,
 }
 
+/// Working lines for SAO over a picture filtered one CTU row at a time.
+#[derive(Default)]
+struct SaoRows {
+    /// The strongest SAO kind each component uses anywhere in the picture.
+    used: [u8; 3],
+    /// Deblocked samples of the current row and one line on each side.
+    source: Vec<u16>,
+    /// The last deblocked line above the current row.
+    above: [Vec<u16>; 3],
+}
+
 fn rows(origin: usize) -> SampleRows<'static> {
     SampleRows {
         origin,
@@ -268,13 +281,6 @@ impl<'a> Filter<'a> {
         Ok(())
     }
 
-    fn cell(&self, x: usize, y: usize) -> Result<Cell> {
-        self.cells
-            .get(rows(self.cell_origin).cell_at(self.info, x, y)?)
-            .copied()
-            .ok_or(Error::InvalidData("intra_cell_address"))
-    }
-
     fn filter_ctu(&self, x: usize, y: usize) -> Result<&'a Ctu> {
         let columns = self.info.width.div_ceil(1 << self.info.ctb_log2) as usize;
         self.ctus
@@ -302,6 +308,14 @@ impl<'a> Filter<'a> {
             })
     }
 
+    fn cell_row(&self, y: usize) -> Result<&'a [Cell]> {
+        let columns = self.info.width as usize / 4;
+        let first = rows(self.cell_origin).cell_at(self.info, 0, y)?;
+        self.cells
+            .get(first..first + columns)
+            .ok_or(Error::InvalidData("intra_cell_address"))
+    }
+
     fn deblock(
         &self,
         planes: &mut [&mut [u16]; 3],
@@ -310,149 +324,198 @@ impl<'a> Filter<'a> {
         rows: Range<usize>,
         counts: &mut Counts,
     ) -> Result<()> {
-        let width = self.info.width as usize;
         let height = self.info.height as usize;
         if rows.start > rows.end || rows.end > height || rows.start % 8 != 0 || rows.end % 8 != 0 {
             return Err(Error::InvalidData("filter_row_range"));
         }
-        if self.cell_origin % 4 != 0 {
-            return Err(Error::InvalidData("row_origin"));
-        }
-        let luma_origin = self::rows(sample_origin).offset(0, width)?;
-        let chroma_origin = self::rows(sample_origin).offset(1, width / 2)?;
-        let ctb_log2 = self.info.ctb_log2;
-        let ctu_columns = width.div_ceil(1 << ctb_log2);
-        let columns = width / 4;
-        let bit = 1u8 << u8::from(horizontal);
-        let (edge_extent, along_range) = if horizontal {
-            (height, 0..width)
+        let (lines, step) = if horizontal {
+            (rows.start + 8..(rows.end + 1).min(height), 8)
         } else {
-            (width, rows.clone())
+            (rows, 4)
         };
-        let [luma, cb, cr] = planes;
-        for edge in (8..edge_extent).step_by(8) {
-            if horizontal && (edge <= rows.start || edge > rows.end) {
-                continue;
+        let ctus = (self.info.width as usize).div_ceil(1 << self.info.ctb_log2);
+        for y in lines.step_by(step) {
+            if y % 8 == 0 {
+                self.check_deadline()?;
             }
-            self.check_deadline()?;
-            let crosses_ctu = edge % (1 << ctb_log2) == 0;
-            let chroma_edge = edge % 16 == 0;
-            let mut current = usize::MAX;
-            let mut ctu = None;
-            let mut across = None;
-            for along in along_range.clone().step_by(4) {
-                let [x, y] = if horizontal {
-                    [along, edge]
-                } else {
-                    [edge, along]
-                };
-                let row = y
-                    .checked_sub(self.cell_origin)
-                    .filter(|_| x < width && y < height)
-                    .ok_or(Error::InvalidData("intra_cell_address"))?
-                    / 4;
-                let q = row * columns + x / 4;
-                let p = if horizontal {
-                    q.checked_sub(columns)
-                } else {
-                    q.checked_sub(1)
-                }
-                .ok_or(Error::InvalidData("intra_cell_address"))?;
-                let (Some(qcell), Some(pcell)) = (self.cells.get(q), self.cells.get(p)) else {
-                    return Err(Error::InvalidData("intra_cell_address"));
-                };
-                let index = (y >> ctb_log2) * ctu_columns + (x >> ctb_log2);
-                if index != current {
-                    current = index;
-                    ctu = Some(self.filter_ctu(x, y)?);
-                    across = None;
-                }
-                let ctu = ctu.ok_or(Error::Internal("filter_ctu_address"))?;
-                if qcell.edges & bit == 0 || ctu.deblock_disabled {
-                    continue;
-                }
-                if crosses_ctu {
-                    let permitted = match across {
-                        Some(permitted) => permitted,
-                        None => {
-                            let neighbour = if horizontal { [x, y - 1] } else { [x - 1, y] };
-                            *across.insert(self.across([x, y], neighbour)?)
-                        }
-                    };
-                    if !permitted {
-                        continue;
-                    }
-                }
-                let strength = strength(
-                    *pcell,
-                    *qcell,
-                    self.references,
-                    transform_boundary(*qcell, [x, y], ctb_log2, horizontal)?,
-                )?;
-                *counts
-                    .boundary_strengths
-                    .get_mut(usize::from(strength.value()))
-                    .ok_or(Error::InvalidData("filter_boundary_strength"))? += 1;
-                if strength == BoundaryStrength::Zero {
-                    continue;
-                }
-                let qp = (i32::from(qcell.qp) + i32::from(pcell.qp) + 1) >> 1;
-                let protected = [pcell.protected, qcell.protected];
-                let changed = filter_edge::<8>(
-                    luma,
-                    [luma_origin, width],
+            let near = self.cell_row(y)?;
+            let far = if horizontal {
+                self.cell_row(y - 4)?
+            } else {
+                near
+            };
+            for column in 0..ctus {
+                self.deblock_ctu(
+                    planes,
+                    sample_origin,
                     horizontal,
-                    [edge, along],
-                    |samples| {
-                        Ok(kernels::deblock_luma_with_strength(
-                            self.depth,
-                            samples,
-                            qp,
-                            ctu.offsets,
-                            strength,
-                            protected,
-                        )?)
-                    },
+                    [column, y],
+                    [far, near],
+                    counts,
                 )?;
-                count_changed(counts, 0, strength, changed)?;
-                counts.deblock_edges[0] += 1;
-                if !chroma_edge || along % 8 != 0 || strength != BoundaryStrength::Two {
-                    continue;
-                }
-                let place = [edge / 2, along / 2];
-                for (component, (plane, offset)) in [
-                    (&mut *cb, ctu.chroma_offsets[0]),
-                    (&mut *cr, ctu.chroma_offsets[1]),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    let changed = filter_edge::<4>(
-                        plane,
-                        [chroma_origin, width / 2],
-                        horizontal,
-                        place,
-                        |samples| {
-                            Ok(kernels::deblock_chroma(
-                                self.depth,
-                                samples,
-                                qp + offset,
-                                ctu.offsets[1],
-                                protected,
-                            )?)
-                        },
-                    )?;
-                    count_changed(counts, component + 1, strength, changed)?;
-                    *counts
-                        .deblock_edges
-                        .get_mut(component + 1)
-                        .ok_or(Error::InvalidData("filter_component"))? += 1;
-                }
             }
         }
         Ok(())
     }
 
+    /// Filters the boundaries of one CTU column at luma row `y`: every vertical boundary
+    /// over four lines, or the one horizontal boundary above `y`.
+    fn deblock_ctu(
+        &self,
+        planes: &mut [&mut [u16]; 3],
+        sample_origin: usize,
+        horizontal: bool,
+        [column, y]: [usize; 2],
+        [far, near]: [&[Cell]; 2],
+        counts: &mut Counts,
+    ) -> Result<()> {
+        let log2 = self.info.ctb_log2;
+        let width = self.info.width as usize;
+        let left = column << log2;
+        let right = (left + (1 << log2)).min(width);
+        let ctu = self.filter_ctu(left, y)?;
+        if ctu.deblock_disabled {
+            return Ok(());
+        }
+        let missing = Error::InvalidData("intra_cell_address");
+        let (first, axis, chroma_row) = if horizontal {
+            (left, EdgeAxis::Horizontal, y % 16 == 0)
+        } else {
+            (left.max(8), EdgeAxis::Vertical, y % 8 == 0)
+        };
+        let near_cells = near.get(first / 4..right / 4).ok_or(missing)?;
+        let far_cells = if horizontal {
+            far.get(first / 4..right / 4)
+        } else {
+            far.get(first / 4 - 1..right / 4 - 1)
+        }
+        .ok_or(missing)?;
+        let pitch = if horizontal { 1 } else { 2 };
+        let mut coded = 0u32;
+        for (index, cells) in near_cells.chunks_exact(pitch).enumerate() {
+            let edges = cells.first().map_or(0, |cell| cell.edges);
+            coded |= u32::from(edges >> u8::from(horizontal) & 1) << index;
+        }
+        if coded == 0 {
+            return Ok(());
+        }
+        let mut luma = [EdgeSegment::SKIP; 16];
+        let mut chroma = [[EdgeSegment::SKIP; 8]; 2];
+        let (mut any_luma, mut any_chroma) = (false, false);
+        let mut across = None;
+        while coded != 0 {
+            let index = coded.trailing_zeros() as usize;
+            coded &= coded - 1;
+            let (Some(p), Some(q), Some(segment)) = (
+                far_cells.get(index * pitch),
+                near_cells.get(index * pitch),
+                luma.get_mut(index),
+            ) else {
+                return Err(missing);
+            };
+            let x = first + index * 4 * pitch;
+            let position = [x, y];
+            if (if horizontal { y } else { x }) % (1 << log2) == 0 {
+                let permitted = match across {
+                    Some(permitted) => permitted,
+                    None => {
+                        let neighbour = if horizontal { [x, y - 1] } else { [x - 1, y] };
+                        *across.insert(self.across(position, neighbour)?)
+                    }
+                };
+                if !permitted {
+                    continue;
+                }
+            }
+            let residual = p.luma_residual || q.luma_residual;
+            let transform = residual && transform_boundary(*q, position, log2, horizontal)?;
+            let strength = strength(*p, *q, self.references, transform)?;
+            *counts
+                .boundary_strengths
+                .get_mut(usize::from(strength.value()))
+                .ok_or(Error::InvalidData("filter_boundary_strength"))? += 1;
+            if strength == BoundaryStrength::Zero {
+                continue;
+            }
+            let qp = (i32::from(q.qp) + i32::from(p.qp) + 1) >> 1;
+            let protected = [p.protected, q.protected];
+            *segment = EdgeSegment::luma(self.depth, qp, ctu.offsets, strength, protected)?;
+            any_luma = true;
+            counts.deblock_edges[0] += 1;
+            if !chroma_row || strength != BoundaryStrength::Two {
+                continue;
+            }
+            let slot = if horizontal {
+                (x % 8 == 0).then_some(index / 2)
+            } else {
+                (x % 16 == 0).then_some((x - left) / 16)
+            };
+            let Some(slot) = slot else {
+                continue;
+            };
+            for (segments, offset) in chroma.iter_mut().zip(ctu.chroma_offsets) {
+                *segments
+                    .get_mut(slot)
+                    .ok_or(Error::InvalidData("filter_component"))? =
+                    EdgeSegment::chroma(self.depth, qp + offset, ctu.offsets[1], protected)?;
+            }
+            any_chroma = true;
+            counts.deblock_edges[1] += 1;
+            counts.deblock_edges[2] += 1;
+        }
+        let missing = Error::InvalidData("deblock_sample");
+        let [plane, cb, cr] = planes;
+        if any_luma {
+            let origin = self::rows(sample_origin).offset(0, width)?;
+            let start = if horizontal {
+                (y - 4) * width + left
+            } else {
+                y * width + first - 4
+            };
+            let window = start
+                .checked_sub(origin)
+                .and_then(|start| plane.get_mut(start..))
+                .ok_or(missing)?;
+            let segments = luma
+                .get(..near_cells.len().div_ceil(pitch))
+                .ok_or(missing)?;
+            let changed = kernels::deblock_luma_run(self.depth, window, width, axis, segments)?;
+            for (strength, changed) in changed.into_iter().enumerate() {
+                count_changed(counts, 0, strength, changed)?;
+            }
+        }
+        if any_chroma {
+            let width = width / 2;
+            let origin = self::rows(sample_origin).offset(1, width)?;
+            let skipped = usize::from(!horizontal && left == 0);
+            let start = if horizontal {
+                (y / 2 - 2) * width + left / 2
+            } else {
+                y / 2 * width + left / 2 + skipped * 8 - 2
+            };
+            let count = if horizontal {
+                (right - left) / 8
+            } else {
+                (right - left).div_ceil(16)
+            };
+            for (component, (plane, segments)) in
+                [&mut *cb, &mut *cr].into_iter().zip(&chroma).enumerate()
+            {
+                let window = start
+                    .checked_sub(origin)
+                    .and_then(|start| plane.get_mut(start..))
+                    .ok_or(missing)?;
+                let segments = segments.get(skipped..count).ok_or(missing)?;
+                let changed =
+                    kernels::deblock_chroma_run(self.depth, window, width, axis, segments)?;
+                count_changed(counts, component + 1, 2, changed)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies SAO to whole CTU rows of one component. `source` holds its deblocked samples
+    /// from sample `source_start`, one line beyond `rows` where the picture has one.
     #[expect(
         clippy::too_many_arguments,
         reason = "separate source and output windows of one SAO band"
@@ -461,7 +524,7 @@ impl<'a> Filter<'a> {
         &self,
         component: usize,
         source: Option<&[u16]>,
-        source_origin: usize,
+        source_start: usize,
         output: &mut [u16],
         output_origin: usize,
         rows: Range<usize>,
@@ -478,9 +541,8 @@ impl<'a> Filter<'a> {
         let scale = if component == 0 { 1 } else { 2 };
         let width = self.info.width as usize / scale;
         let height = self.info.height as usize / scale;
-        let side = (1usize << self.info.ctb_log2) / scale;
+        let side = ctb / scale;
         let origin = self::rows(output_origin).offset(component, width)?;
-        let source_offset = self::rows(source_origin).offset(component, width)?;
         for cy in (rows.start / scale..rows.end / scale).step_by(side) {
             self.check_deadline()?;
             for cx in (0..width).step_by(side) {
@@ -496,186 +558,239 @@ impl<'a> Filter<'a> {
                     .sao_blocks
                     .get_mut(component)
                     .ok_or(Error::InvalidData("sao_component"))? += 1;
-                let ex = (cx + side).min(width);
-                let ey = (cy + side).min(height);
-                let band = if sao.kind == 1 {
-                    Some(SaoBand::new(self.depth, sao.offsets, sao.band)?)
+                let block = [cx, cy, (cx + side).min(width), (cy + side).min(height)];
+                let mut changed = 0;
+                if sao.kind == 1 {
+                    let band = SaoBand::new(self.depth, sao.offsets, sao.band)?;
+                    self.unprotected(block, scale, |[x0, y0, x1, y1]| {
+                        let window = (y0 * width + x0)
+                            .checked_sub(origin)
+                            .and_then(|start| output.get_mut(start..))
+                            .ok_or(Error::InvalidData("sao_sample"))?;
+                        changed += band.apply_rows(window, width, [x1 - x0, y1 - y0])?;
+                        Ok(())
+                    })?;
                 } else {
-                    None
-                };
-                let edge = if band.is_none() {
-                    Some(SaoEdge::new(self.depth, sao.offsets)?)
-                } else {
-                    None
-                };
-                let [dx, dy] = if band.is_some() {
-                    [0, 0]
-                } else {
-                    match sao.class {
-                        0 => [1, 0],
-                        1 => [0, 1],
-                        2 => [1, 1],
-                        3 => [-1, 1],
+                    let edge = SaoEdge::new(self.depth, sao.offsets)?;
+                    let source = source.ok_or(Error::InvalidData("sao_source"))?;
+                    let (direction, neighbour) = match sao.class {
+                        0 => ([1, 0], 1),
+                        1 => ([0, 1], width),
+                        2 => ([1, 1], width + 1),
+                        3 => ([-1, 1], width - 1),
                         _ => return Err(Error::InvalidData("sao_class")),
-                    }
-                };
-                let xs = if band.is_some() {
-                    [cx, cx, ex, ex]
-                } else {
-                    [cx, cx + 1, ex - 1, ex]
-                };
-                let ys = if band.is_some() {
-                    [cy, cy, ey, ey]
-                } else {
-                    [cy, cy + 1, ey - 1, ey]
-                };
-                for yr in ys.windows(2) {
-                    for xr in xs.windows(2) {
-                        let (&[x0, x1], &[y0, y1]) = (xr, yr) else {
-                            return Err(Error::InvalidData("sao_rectangle"));
-                        };
-                        if x0 >= x1 || y0 >= y1 {
-                            continue;
+                    };
+                    self.available(block, [width, height], scale, direction, |run| {
+                        self.unprotected(run, scale, |[x0, y0, x1, y1]| {
+                            let first = y0 * width + x0;
+                            let window = first
+                                .checked_sub(origin)
+                                .and_then(|start| output.get_mut(start..))
+                                .ok_or(Error::InvalidData("sao_sample"))?;
+                            let start = first
+                                .checked_sub(source_start)
+                                .ok_or(Error::InvalidData("sao_sample"))?;
+                            changed += edge.apply_rows(
+                                source,
+                                start,
+                                neighbour,
+                                window,
+                                width,
+                                [x1 - x0, y1 - y0],
+                            )?;
+                            Ok(())
+                        })
+                    })?;
+                }
+                *counts
+                    .sao_changed_samples
+                    .get_mut(component)
+                    .ok_or(Error::InvalidData("sao_component"))? += changed;
+            }
+        }
+        Ok(())
+    }
+
+    /// Filters one CTU row at a time: its vertical boundaries, then the horizontal
+    /// boundaries and SAO of the row above, whose last lines they complete.
+    fn filter_rows(
+        &self,
+        planes: &mut [&mut [u16]; 3],
+        sao: &mut SaoRows,
+        counts: &mut Counts,
+    ) -> Result<()> {
+        let height = self.info.height as usize;
+        let ctb = 1usize << self.info.ctb_log2;
+        for start in (0..height).step_by(ctb) {
+            let end = (start + ctb).min(height);
+            self.deblock(planes, 0, false, start..end, counts)?;
+            if start != 0 {
+                self.finish_row(planes, start - ctb..start, sao, counts)?;
+            }
+            if end == height {
+                self.finish_row(planes, start..end, sao, counts)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_row(
+        &self,
+        planes: &mut [&mut [u16]; 3],
+        rows: Range<usize>,
+        sao: &mut SaoRows,
+        counts: &mut Counts,
+    ) -> Result<()> {
+        self.deblock(planes, 0, true, rows.clone(), counts)?;
+        for (component, plane) in planes.iter_mut().enumerate() {
+            if sao.used.get(component).is_none_or(|&kind| kind == 0) {
+                continue;
+            }
+            let start = self.sao_source(component, plane, &rows, sao)?;
+            let source = Some(sao.source.as_slice());
+            self.sao(component, source, start, plane, 0, rows.clone(), counts)?;
+        }
+        Ok(())
+    }
+
+    /// Copies the deblocked lines that SAO reads for `rows` and keeps the last of them
+    /// for the next row. Returns the component sample at which the copy starts.
+    fn sao_source(
+        &self,
+        component: usize,
+        plane: &[u16],
+        rows: &Range<usize>,
+        SaoRows { source, above, .. }: &mut SaoRows,
+    ) -> Result<usize> {
+        let missing = Error::Internal("sao_source");
+        let above = above.get_mut(component).ok_or(missing)?;
+        let width = self.info.width as usize / if component == 0 { 1 } else { 2 };
+        let start = rows.start * plane.len() / self.info.height as usize;
+        let end = rows.end * plane.len() / self.info.height as usize;
+        let kept = if start == 0 { 0 } else { width };
+        let edges = |ctu: &Ctu| ctu.sao.get(component).is_some_and(|sao| sao.kind > 1);
+        if self.row_ctus(rows.start)?.iter().any(edges) {
+            let lines = plane
+                .get(start..(end + width).min(plane.len()))
+                .ok_or(missing)?;
+            let (first, rest) = source.split_at_mut_checked(kept).ok_or(missing)?;
+            first.copy_from_slice(above.get(..kept).ok_or(missing)?);
+            rest.get_mut(..lines.len())
+                .ok_or(missing)?
+                .copy_from_slice(lines);
+        }
+        if end < plane.len() && !above.is_empty() {
+            above.copy_from_slice(plane.get(end - width..end).ok_or(missing)?);
+        }
+        Ok(start - kept)
+    }
+
+    fn row_ctus(&self, y: usize) -> Result<&'a [Ctu]> {
+        let columns = (self.info.width as usize).div_ceil(1 << self.info.ctb_log2);
+        let first = (y >> self.info.ctb_log2) * columns;
+        self.ctus
+            .get(first..first + columns)
+            .ok_or(Error::InvalidData("filter_ctu_address"))
+    }
+
+    /// Visits the widest rectangles of one block whose samples have both edge neighbours.
+    /// Neighbour availability is constant over the block's corners, sides and interior.
+    fn available(
+        &self,
+        [cx, cy, ex, ey]: [usize; 4],
+        [width, height]: [usize; 2],
+        scale: usize,
+        [dx, dy]: [isize; 2],
+        mut visit: impl FnMut([usize; 4]) -> Result<()>,
+    ) -> Result<()> {
+        for [y0, y1] in [[cy, cy + 1], [cy + 1, ey - 1], [ey - 1, ey]] {
+            if y0 >= y1 {
+                continue;
+            }
+            let mut run = cx..cx;
+            for [x0, x1] in [[cx, cx + 1], [cx + 1, ex - 1], [ex - 1, ex]] {
+                if x0 >= x1 {
+                    continue;
+                }
+                let mut available = true;
+                for sign in [-1, 1] {
+                    let neighbour = x0
+                        .checked_add_signed(sign * dx)
+                        .zip(y0.checked_add_signed(sign * dy))
+                        .filter(|&(x, y)| x < width && y < height);
+                    available = match neighbour {
+                        Some((x, y)) => {
+                            self.across([x0 * scale, y0 * scale], [x * scale, y * scale])?
                         }
-                        let mut available = true;
-                        for sign in [-1, 1] {
-                            let (Some(nx), Some(ny)) = (
-                                x0.checked_add_signed(sign * dx),
-                                y0.checked_add_signed(sign * dy),
-                            ) else {
-                                available = false;
-                                break;
-                            };
-                            if nx >= width
-                                || ny >= height
-                                || !self
-                                    .across([x0 * scale, y0 * scale], [nx * scale, ny * scale])?
-                            {
-                                available = false;
-                                break;
-                            }
-                        }
-                        if !available {
-                            continue;
-                        }
-                        for y in y0..y1 {
-                            let mut x = x0;
-                            while x < x1 {
-                                let start = x;
-                                let protected = self.cell(x * scale, y * scale)?.protected;
-                                x = ((x / (4 / scale) + 1) * (4 / scale)).min(x1);
-                                while x < x1
-                                    && self.cell(x * scale, y * scale)?.protected == protected
-                                {
-                                    x = (x + 4 / scale).min(x1);
-                                }
-                                if protected {
-                                    continue;
-                                }
-                                let begin = (y * width + start)
-                                    .checked_sub(origin)
-                                    .ok_or(Error::InvalidData("sao_sample"))?;
-                                let destination = output
-                                    .get_mut(begin..begin + x - start)
-                                    .ok_or(Error::InvalidData("sao_sample"))?;
-                                let changed = if let Some(band) = band {
-                                    band.apply(destination)?
-                                } else {
-                                    let source = source.ok_or(Error::InvalidData("sao_source"))?;
-                                    let begin = (y * width + start)
-                                        .checked_sub(source_offset)
-                                        .ok_or(Error::InvalidData("sao_sample"))?;
-                                    let samples = source
-                                        .get(begin..begin + x - start)
-                                        .ok_or(Error::InvalidData("sao_sample"))?;
-                                    let neighbour = |sign| -> Result<&[u16]> {
-                                        let nx = start
-                                            .checked_add_signed(sign * dx)
-                                            .ok_or(Error::InvalidData("sao_neighbour"))?;
-                                        let ny = y
-                                            .checked_add_signed(sign * dy)
-                                            .ok_or(Error::InvalidData("sao_neighbour"))?;
-                                        let begin = (ny * width + nx)
-                                            .checked_sub(source_offset)
-                                            .ok_or(Error::InvalidData("sao_neighbour"))?;
-                                        source
-                                            .get(begin..begin + x - start)
-                                            .ok_or(Error::InvalidData("sao_neighbour"))
-                                    };
-                                    edge.ok_or(Error::InvalidData("sao_class"))?.apply(
-                                        samples,
-                                        [neighbour(-1)?, neighbour(1)?],
-                                        destination,
-                                    )?
-                                };
-                                *counts
-                                    .sao_changed_samples
-                                    .get_mut(component)
-                                    .ok_or(Error::InvalidData("sao_component"))? += changed;
-                            }
-                        }
+                        None => false,
+                    };
+                    if !available {
+                        break;
                     }
                 }
+                if available && run.end == x0 {
+                    run.end = x1;
+                    continue;
+                }
+                if !run.is_empty() {
+                    visit([run.start, y0, run.end, y1])?;
+                }
+                run = if available { x0..x1 } else { x1..x1 };
+            }
+            if !run.is_empty() {
+                visit([run.start, y0, run.end, y1])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Visits the parts of one rectangle outside lossless and PCM-protected cells.
+    fn unprotected(
+        &self,
+        [x0, y0, x1, y1]: [usize; 4],
+        scale: usize,
+        mut visit: impl FnMut([usize; 4]) -> Result<()>,
+    ) -> Result<()> {
+        let side = 4 / scale;
+        let cells = |y: usize| {
+            self.cell_row(y * scale)?
+                .get(x0 / side..x1.div_ceil(side))
+                .ok_or(Error::InvalidData("intra_cell_address"))
+        };
+        let mut protected = false;
+        for y in (y0 / side * side..y1).step_by(side) {
+            protected |= cells(y)?
+                .iter()
+                .fold(false, |any, cell| any | cell.protected);
+        }
+        if !protected {
+            return visit([x0, y0, x1, y1]);
+        }
+        for y in (y0 / side * side..y1).step_by(side) {
+            let mut start = None;
+            for (index, cell) in cells(y)?.iter().enumerate() {
+                let x = ((x0 / side + index) * side).max(x0);
+                match (start, cell.protected) {
+                    (None, false) => start = Some(x),
+                    (Some(first), true) => {
+                        visit([first, y.max(y0), x, (y + side).min(y1)])?;
+                        start = None;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(first) = start {
+                visit([first, y.max(y0), x1, (y + side).min(y1)])?;
             }
         }
         Ok(())
     }
 }
 
-fn filter_edge<const N: usize>(
-    plane: &mut [u16],
-    [origin, width]: [usize; 2],
-    horizontal: bool,
-    [edge, along]: [usize; 2],
-    filter: impl FnOnce([[u16; N]; 4]) -> Result<[[u16; N]; 4]>,
-) -> Result<u64> {
-    let (first, lines, length) = if horizontal {
-        ((edge - N / 2) * width + along, N, 4)
-    } else {
-        (along * width + edge - N / 2, 4, N)
-    };
-    let block = first
-        .checked_sub(origin)
-        .and_then(|start| plane.get_mut(start..start + (lines - 1) * width + length))
-        .ok_or(Error::InvalidData("deblock_sample"))?;
-    let mut samples = [[0; N]; 4];
-    for (index, line) in block.chunks(width).enumerate() {
-        for (offset, &value) in line.iter().take(length).enumerate() {
-            let [row, column] = if horizontal {
-                [offset, index]
-            } else {
-                [index, offset]
-            };
-            if let Some(sample) = samples.get_mut(row).and_then(|row| row.get_mut(column)) {
-                *sample = value;
-            }
-        }
-    }
-    let result = filter(samples)?;
-    if result == samples {
-        return Ok(0);
-    }
-    let mut changed = 0;
-    for (index, line) in block.chunks_mut(width).enumerate() {
-        for (offset, target) in line.iter_mut().take(length).enumerate() {
-            let [row, column] = if horizontal {
-                [offset, index]
-            } else {
-                [index, offset]
-            };
-            if let Some(&value) = result.get(row).and_then(|row| row.get(column)) {
-                changed += u64::from(*target != value);
-                *target = value;
-            }
-        }
-    }
-    Ok(changed)
-}
-
 fn count_changed(
     counts: &mut Counts,
     component: usize,
-    strength: BoundaryStrength,
+    strength: usize,
     changed: u64,
 ) -> Result<()> {
     *counts
@@ -684,7 +799,7 @@ fn count_changed(
         .ok_or(Error::InvalidData("filter_component"))? += changed;
     *counts
         .boundary_changed_samples
-        .get_mut(usize::from(strength.value()))
+        .get_mut(strength)
         .and_then(|row| row.get_mut(component))
         .ok_or(Error::InvalidData("filter_component"))? += changed;
     Ok(())
@@ -807,6 +922,11 @@ impl Frame {
             return Ok(0);
         }
         let bands = self.filter_bands(fixed, limit, threads);
+        if bands == 1 {
+            let peak = self.filter_rows(fixed, limit, reclaim)?;
+            self.filtered = true;
+            return Ok(peak);
+        }
         let fixed = fixed
             .checked_add((bands - 1) * STACK_BYTES)
             .ok_or(Error::Limit("reconstruction_memory"))?;
@@ -840,29 +960,23 @@ impl Frame {
                 start(index)..end(index),
             );
         }
-        if bands == 1 {
-            for horizontal in [false, true] {
-                self.deblock_rows(horizontal, 0..height, rows(0))?;
-            }
-        } else {
-            let width = self.info.width as usize;
-            for (spans, horizontal) in [(&vertical, false), (&horizontal, true)] {
-                let spans = spans.get(..bands).ok_or(Error::Internal("filter_band"))?;
-                let (counts, result) = {
-                    let (filter, planes) = self.filter_parts(0);
-                    in_bands(split_bands(planes, width, spans)?, |mut band, counts| {
-                        filter.deblock(
-                            &mut band.planes,
-                            band.origin,
-                            horizontal,
-                            band.edges.clone(),
-                            counts,
-                        )
-                    })
-                };
-                self.add_counts(counts);
-                result?;
-            }
+        let width = self.info.width as usize;
+        for (spans, horizontal) in [(&vertical, false), (&horizontal, true)] {
+            let spans = spans.get(..bands).ok_or(Error::Internal("filter_band"))?;
+            let (counts, result) = {
+                let (filter, planes) = self.filter_parts(0);
+                in_bands(split_bands(planes, width, spans)?, |mut band, counts| {
+                    filter.deblock(
+                        &mut band.planes,
+                        band.origin,
+                        horizontal,
+                        band.edges.clone(),
+                        counts,
+                    )
+                })
+            };
+            self.add_counts(counts);
+            result?;
         }
         let mut peak = 0;
         for component in 0..3 {
@@ -903,21 +1017,9 @@ impl Frame {
                     .get_mut(component)
                     .ok_or(Error::InvalidData("sao_component"))?,
             );
-            let (counts, result) = if bands == 1 {
-                let mut counts = Counts::default();
-                let result = self.filter_view(0).sao(
-                    component,
-                    source.as_deref(),
-                    0,
-                    &mut output,
-                    0,
-                    0..height,
-                    &mut counts,
-                );
-                (counts, result)
-            } else {
+            let (counts, result) = {
                 let scale = if component == 0 { 1 } else { 2 };
-                let width = self.info.width as usize / scale;
+                let width = width / scale;
                 let filter = self.filter_view(0);
                 let spans = vertical
                     .get(..bands)
@@ -939,10 +1041,48 @@ impl Frame {
             self.add_counts(counts);
             result?;
         }
-        if bands > 1 {
-            peak = peak.max(fixed.saturating_add(self.heap_bytes()?));
-        }
+        peak = peak.max(fixed.saturating_add(self.heap_bytes()?));
         self.filtered = true;
+        Ok(peak)
+    }
+
+    fn filter_rows(
+        &mut self,
+        fixed: usize,
+        limit: usize,
+        reclaim: Option<&mut dyn ReclaimMemory>,
+    ) -> Result<usize> {
+        let width = self.info.width as usize;
+        let height = self.info.height as usize;
+        let ctb = 1usize << self.info.ctb_log2;
+        let mut sao = SaoRows::default();
+        for ctu in &self.filter_ctus {
+            for (sao, used) in ctu.sao.iter().zip(&mut sao.used) {
+                *used = (*used).max(sao.kind);
+            }
+        }
+        let mut peak = 0;
+        if sao.used.iter().any(|&kind| kind > 1) {
+            let mut memory = Memory::with_reclaim(fixed, limit, reclaim)?;
+            memory.charge(self.heap_bytes()?)?;
+            let scale = if sao.used[0] > 1 { 1 } else { 2 };
+            let lines = (ctb / scale + 2).min(height / scale);
+            sao.source = memory.allocate(lines * (width / scale), 0)?;
+            for (component, line) in sao.above.iter_mut().enumerate() {
+                if height > ctb && sao.used.get(component).is_some_and(|&kind| kind > 1) {
+                    *line = memory.allocate(width / if component == 0 { 1 } else { 2 }, 0)?;
+                }
+            }
+            peak = memory.peak();
+        }
+        let mut counts = Counts::default();
+        let result = {
+            let (filter, planes) = self.filter_parts(0);
+            let mut planes = planes.each_mut().map(Vec::as_mut_slice);
+            filter.filter_rows(&mut planes, &mut sao, &mut counts)
+        };
+        self.add_counts(counts);
+        result?;
         Ok(peak)
     }
 
@@ -997,10 +1137,11 @@ impl Frame {
         storage: SampleRows<'_>,
     ) -> Result<()> {
         let mut counts = Counts::default();
+        let width = self.info.width as usize / if component == 0 { 1 } else { 2 };
         let result = self.filter_view(storage.origin).sao(
             component,
             source,
-            storage.origin,
+            storage.offset(component, width)?,
             output,
             storage.origin,
             rows,
@@ -2026,6 +2167,127 @@ mod tests {
         eprintln!(
             "deblock differential: {compared} comparisons, {errors} errors, changed samples {changed:?}"
         );
+        assert!(changed.iter().all(|&count| count > 0));
+        Ok(())
+    }
+
+    /// Applies SAO sample by sample from the deblocked planes and counts changed samples.
+    fn literal_sao(frame: &mut Frame) -> Result<[u64; 3]> {
+        let source = frame.planes.clone();
+        let mut changed = [0; 3];
+        for (component, source) in source.iter().enumerate() {
+            let scale = if component == 0 { 1 } else { 2 };
+            let width = frame.info.width as usize / scale;
+            let height = frame.info.height as usize / scale;
+            for y in 0..height {
+                for x in 0..width {
+                    let here = [x * scale, y * scale];
+                    let sao = frame.filter_ctu(here[0], here[1])?.sao[component];
+                    let cell = here[1] / 4 * (frame.info.width as usize / 4) + here[0] / 4;
+                    if sao.kind == 0 || frame.cells[cell].protected {
+                        continue;
+                    }
+                    let class = if sao.kind == 1 {
+                        kernels::SaoClass::Band(sao.band)
+                    } else {
+                        let [dx, dy] = [[1, 0], [0, 1], [1, 1], [-1, 1]][usize::from(sao.class)];
+                        let mut neighbours = Vec::new();
+                        for sign in [-1, 1] {
+                            let (nx, ny) = (x as isize + sign * dx, y as isize + sign * dy);
+                            if nx < 0 || ny < 0 || nx >= width as isize || ny >= height as isize {
+                                continue;
+                            }
+                            let [nx, ny] = [nx as usize, ny as usize];
+                            if frame.across(here, [nx * scale, ny * scale])? {
+                                neighbours.push(source[ny * width + nx]);
+                            }
+                        }
+                        let &[a, b] = neighbours.as_slice() else {
+                            continue;
+                        };
+                        kernels::SaoClass::Edge([a, b])
+                    };
+                    let at = y * width + x;
+                    let value = kernels::sao_sample(frame.depth, source[at], sao.offsets, class)?;
+                    changed[component] += u64::from(value != source[at]);
+                    frame.planes[component][at] = value;
+                }
+            }
+        }
+        Ok(changed)
+    }
+
+    #[test]
+    fn row_and_band_filtering_match_whole_picture_phases_on_random_frames() -> Result<()> {
+        let mut rng = DiffRng(0x5851_f42d_4c95_7f2d);
+        let mut changed = [0; 3];
+        for case in 0..150 {
+            let ctb = [16, 32, 64][rng.below(3) as usize];
+            let width = 8 * (2 + rng.below((3 * ctb / 8 + 2) as u64) as usize);
+            let height = 8 * (2 + rng.below((3 * ctb / 8 + 2) as u64) as usize);
+            let bits = if rng.chance(50) { 8 } else { 10 };
+            let mut frame = diff_frame(&mut rng, ctb, width, height, bits)?;
+            let edge_free = rng.below(4) as usize;
+            for ctu in &mut frame.filter_ctus {
+                for (component, sao) in ctu.sao.iter_mut().enumerate() {
+                    let limit = (1 << (bits - 5)) - 1;
+                    *sao = Sao {
+                        kind: rng.below(if component == edge_free { 2 } else { 3 }) as u8,
+                        offsets: core::array::from_fn(|_| {
+                            rng.below(2 * limit + 1) as i16 - limit as i16
+                        }),
+                        class: rng.below(4) as u8,
+                        band: rng.below(32) as u8,
+                    };
+                }
+            }
+            let copy = || {
+                let mut copy = sao_frame(bits)?;
+                copy.info = frame.info;
+                copy.planes = frame.planes.clone();
+                copy.cells = frame.cells.clone();
+                copy.filter_ctus = frame.filter_ctus.clone();
+                copy.next_ctu = frame.next_ctu;
+                copy.reference = frame.reference;
+                Ok::<_, Error>(copy)
+            };
+            let mut expected = copy()?;
+            let mut counts = Counts::default();
+            for horizontal in [false, true] {
+                let (filter, planes) = expected.filter_parts(0);
+                let mut planes = planes.each_mut().map(Vec::as_mut_slice);
+                for component in 0..2 {
+                    filter.deblock_two_pass(
+                        &mut planes,
+                        0,
+                        component,
+                        horizontal,
+                        0..height,
+                        &mut counts,
+                    )?;
+                }
+            }
+            let sao = literal_sao(&mut expected)?;
+            for threads in [1, 2, 5] {
+                let mut actual = copy()?;
+                actual.finalize_threads(0, usize::MAX, None, threads)?;
+                let label = format!("case {case} ctb {ctb} {width}x{height} threads {threads}");
+                assert!(actual.planes == expected.planes, "{label}: planes differ");
+                assert_eq!(actual.stats.sao_changed_samples, sao, "{label}");
+                assert_eq!(actual.stats.deblock_edges, counts.deblock_edges, "{label}");
+                assert_eq!(
+                    actual.stats.deblock_changed_samples, counts.deblock_changed_samples,
+                    "{label}"
+                );
+                assert_eq!(
+                    actual.inter_stats.boundary_changed_samples, counts.boundary_changed_samples,
+                    "{label}"
+                );
+            }
+            for (total, count) in changed.iter_mut().zip(sao) {
+                *total += count;
+            }
+        }
         assert!(changed.iter().all(|&count| count > 0));
         Ok(())
     }
