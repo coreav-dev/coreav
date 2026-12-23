@@ -259,11 +259,19 @@ mod tests {
             seed ^= seed << 17;
             seed as u8
         };
+        #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+        if std::is_x86_feature_detected!("avx2") {
+            assert!(
+                arithmetic().is_some(),
+                "AVX2 hosts must test the vector SATD"
+            );
+        }
         let mut cases = Vec::new();
         for pattern in 0..1u32 << 16 {
             let a: [u8; 16] = std::array::from_fn(|k| if pattern >> k & 1 != 0 { 255 } else { 0 });
             cases.push((a, a.map(|v| 255 - v)));
             cases.push((a, [0; 16]));
+            cases.push(([0; 16], a));
         }
         cases.extend((0..2000).map(|_| {
             (
