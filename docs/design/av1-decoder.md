@@ -220,7 +220,7 @@ The gate: bar C1 through the boundary, on the published vectors against their MD
 | Bar | Set | Threshold |
 |---|---|---|
 | C1 conformance | streams 1 to 3 above | every shown frame equals the oracle's, in number and order, each with its size, format and MD5; every recorded divergence is checked on each run and fails when it disappears |
-| C2 corpus | the AV1 files of the registered corpus, by the method of the decode boundary's bar 1 | 100% of streams and frames equal to the oracle |
+| C2 corpus | the unencrypted AV1 files of the registered corpus, by the method of the decode boundary's bar 1 | 100% of streams and frames equal to the oracle |
 | C3 kernels | every SIMD kernel against the scalar reference | bit-identical in property tests over every block size, transform, filter and edge value, and in a differential fuzz target per kernel family |
 | C4 robustness | every fuzz target of the three crates | in CI on each pull request that can affect them; no crash, hang or out-of-memory report; the workspace's no-panic lints |
 

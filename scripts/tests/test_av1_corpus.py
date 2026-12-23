@@ -17,10 +17,10 @@ def entry(sha, tags=('v:av1',), set_='real', ext='mp4', key='a/b.mp4'):
 
 
 class Selection(unittest.TestCase):
-    def test_takes_real_av1_files_in_sha256_order(self):
+    def test_takes_unencrypted_real_av1_files_in_sha256_order(self):
         files = av1_corpus.selected([
             entry('c'), entry('a', ext='webm'), entry('b', tags=('v:vp9',)), entry('d', set_='edge'),
-            entry('e', ext='avif'),
+            entry('e', ext='avif'), entry('f', tags=('v:av1', 'encrypted')),
         ])
         self.assertEqual([e['sha256'] for e in files], ['a', 'c'])
 

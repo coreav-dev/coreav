@@ -4,7 +4,9 @@ CoreAV's native AV1 backend, by the method of bar 1 of docs/design/decode.md.
 
     av1_corpus.py fetch --dest DIR --shard I/N
         With the corpus store's read-only credentials: the `real` files of
-        corpus v1 with an AV1 video stream, in SHA-256 order, every Nth from the
+        corpus v1 with an AV1 video stream and no encryption (Common
+        Encryption samples are not AV1 until decrypted), in SHA-256 order,
+        every Nth from the
         Ith, fetched into DIR as SHA256.EXT and checked against the SHA-256
         of the manifest.
 
@@ -48,9 +50,11 @@ def shard(value):
 
 
 def selected(manifest):
-    """The `real` files of the manifest whose video is AV1, by SHA-256."""
+    """The unencrypted `real` files of the manifest whose video is AV1, by
+    SHA-256."""
     files = [e for e in manifest
-             if e.get('set') == 'real' and 'v:av1' in e.get('tags', ()) and e.get('ext') in EXTS]
+             if e.get('set') == 'real' and 'v:av1' in e.get('tags', ()) and 'encrypted' not in e.get('tags', ())
+             and e.get('ext') in EXTS]
     for e in files:
         key = e.get('key')
         if not isinstance(key, str) or not key or '..' in key.split('/'):

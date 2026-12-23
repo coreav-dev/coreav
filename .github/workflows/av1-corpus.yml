@@ -1,7 +1,7 @@
 name: av1-corpus
-# Bar C2 of docs/design/av1-decoder.md: the `real` AV1 files of corpus v1
-# through CoreAV's native AV1 backend (decode-oracle --backend native, feature
-# native-av1), each against the pinned FFmpeg's framemd5 of the same file by
+# Bar C2 of docs/design/av1-decoder.md: the unencrypted `real` AV1 files of
+# corpus v1 through CoreAV's native AV1 backend (decode-oracle --backend
+# native, feature native-av1), each against the pinned FFmpeg's framemd5 of the same file by
 # the method of bar 1 of docs/design/decode.md (scripts/av1_corpus.py). Each
 # shard fetches its files with the corpus store's read-only credentials before
 # anything is built, and decodes them without the credentials. Records name
