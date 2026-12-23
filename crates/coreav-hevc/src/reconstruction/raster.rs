@@ -1,6 +1,6 @@
 use super::{
-    Cell, Frame, InterStats, Memory, ReferenceState, RetainedPicture, allocation_bytes,
-    rows::SampleRows,
+    Cell, Frame, InterStats, Memory, ReferencePlane, ReferenceState, RetainedPicture,
+    allocation_bytes, rows::SampleRows,
 };
 use crate::{Error, PictureInfo, Result, intra::IntraStats, parser::SliceInput};
 use core::ops::Range;
@@ -48,7 +48,7 @@ pub(crate) struct Completion {
 impl Completion {
     pub(super) fn retain(
         self,
-        planes: [Vec<u16>; 3],
+        planes: [ReferencePlane; 3],
         cells: Vec<Cell>,
         timestamp: Option<i64>,
         origin: Option<u64>,
@@ -135,7 +135,8 @@ impl Producer {
         let backing = RetainedPicture {
             index: frame.index,
             info: frame.info,
-            planes: core::mem::replace(&mut frame.planes, planes),
+            planes: core::mem::replace(&mut frame.planes, planes)
+                .map(|plane| ReferencePlane::unchecked(plane, frame.depth)),
             cells: core::mem::replace(&mut frame.cells, cells),
             timestamp: None,
             origin: None,
@@ -650,7 +651,11 @@ pub(in crate::reconstruction) mod tests {
                 vec![0; width * height],
                 vec![0; width / 2 * (height / 2)],
                 vec![0; width / 2 * (height / 2)],
-            ];
+            ]
+            .map(|plane| {
+                let depth = coreav_kernels_hevc::BitDepth::new(info.bit_depth as u8).unwrap();
+                ReferencePlane::unchecked(plane, depth)
+            });
             picture.cells = vec![picture.cells[0]; width / 4 * (height / 4)];
             Self::from_backing(picture)
         }
@@ -696,8 +701,7 @@ pub(in crate::reconstruction) mod tests {
                 let begin = band.dirty.start / scale * width;
                 let end = band.dirty.end / scale * width;
                 let origin = band.origin / scale * width;
-                plane[begin..end]
-                    .copy_from_slice(&band.planes[component][begin - origin..end - origin]);
+                plane.write(begin, &band.planes[component][begin - origin..end - origin])?;
                 assert_eq!(&plane[..prefix], &self.prefix[component]);
                 self.prefix[component] = plane[..band.filtered_through / scale * width].to_vec();
             }

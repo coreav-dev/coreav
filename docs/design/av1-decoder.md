@@ -53,9 +53,13 @@ coreav-av1                      safe Rust, forbid(unsafe_code)
               modes, scans, coefficient contexts, restoration (generated)
   tile        decode_tile: partition, mode info, palette, intrabc, segment
               ids, cdef and delta syntax, transform size and type (5.11)
-  coeffs      coefficients, scans and their contexts; dequantization (5.11.39, 7.12)
+  blocks      the block information a tile gives, in arrays the tile owns
+  residual    residual syntax: transform blocks and trees (5.11.34 to 5.11.37)
+  coeffs      coefficients, scans and their contexts (5.11.39)
+  parsed      what parsing a superblock leaves for its reconstruction
   mvpred      reference MV stacks and motion field estimation (7.9, 7.10)
-  recon       prediction and reconstruction control (7.11 to 7.13)
+  recon       prediction, dequantization and reconstruction control (7.11 to
+              7.13)
   filter      deblocking, CDEF, superres upscaling and loop restoration
               control (7.14 to 7.17)
   grain       film grain synthesis (7.18.3)
@@ -100,7 +104,7 @@ Each row is one or more pull requests, each reviewed independently. A milestone'
 | 5 | Inter frames: CDF saving, loading and the frame end update, motion field estimation and reference MV stacks, inter mode info, every interpolation filter with reference scaling, compound modes (average, distance, geometric mask, difference), inter-intra, OBMC, local and global warp, skip mode, frame-end CDF update, reference update | 3 | G5: bar C1 on the streams milestones 2 to 5 cover (8-bit 4:2:0, no film grain, no layers, low-overhead format, no `show_existing_frame` of a key frame) |
 | 6 | Everything else: 10 and 12 bits, 4:4:4, 4:2:2 and monochrome, Annex B, operating points and layers, `show_existing_frame` of key frames | 2 | Bar C1 on every stream, film grain applied as the oracle applies it |
 | B | The backend: `coreav-backend-av1`, the `native-av1` feature of the CLI and `tools/decode-oracle`, a keyframe-only mode, the boundary's limits, a backend fuzz target | 1 | Bars C1, C2 and C4 |
-| 7 | Threading: tiles, then deblocking, CDEF and restoration by superblock rows, then frames in flight with per-row progress | 2 to 3 | Output identical to one thread at every thread count; speed checkpoint |
+| 7 | Threading: parsing split from reconstruction, then tiles and the in-loop filters by superblock rows, then frames in flight with per-row progress | 3 | Output identical to one thread at every thread count; speed checkpoint |
 | 8 | SIMD kernels: inverse transforms, convolution and compound, deblocking, CDEF, restoration, intra prediction, grain; AVX2 first, then NEON; each family a round with its ceiling counted first | 4 to 6 | Bar C3 for each kernel; C1 with SIMD on; each round's measured gain |
 
 About 20 to 25 pull requests in total: 12 to 15 to a complete, correct, scalar decoder with its backend (milestones 1 to 6 and B), then 6 to 10 for threading and SIMD.
@@ -197,6 +201,48 @@ The oracle omits one frame of three streams, whether the stream is decoded whole
 - In the third no operating point is in use, so every shown frame is output. Its first temporal unit has a sequence header and a key frame with `show_frame` 0 that refreshes slot 1; its second shows slot 1 with `show_existing_frame`. That is a delayed random access point and, immediately after it, its key frame dependent recovery point (7.6.2), a stream a conformant decoder is required to decode (7.6.3), although its first frame is not the shown key frame that 7.5 asks a coded video sequence to start with. The oracle's output starts at the third temporal unit.
 
 The oracle is FFmpeg's command line, which cannot follow some valid streams with one output: the encoder that `framemd5` hashes through keeps the pixel format and color space of the first frame. The stream is therefore cut into pieces where a sequence header changes `color_config( )`, each starting with that sequence header, and each piece is decoded on its own. A piece that still fails is hashed with `setsar=1` (the sample aspect ratio a render size gives may be one FFmpeg's encoder refuses), and then also with `av1_metadata` setting the color primaries and transfer characteristics to unspecified, the matrix coefficients to unspecified unless they are the identity, and the color range to full: of those values the decoding process reads only `MC_IDENTITY` (film grain, 7.18.3.5), which is kept, so the samples do not change.
+
+### Milestone 7: threading
+
+**What limits it.** One-thread profiles of the 88 corpus files with the AVX2 inter prediction, CDEF, transform, deblocking and restoration kernels, 60 frames each, at 4.0 times FFmpeg's time, split the time into tile decoding and reconstruction (57%), the in-loop filters (21%), motion field estimation (5%), film grain (2%) and library copies, clears and the rest (15%). From each file's own shares, as the geometric mean of the time left at 4 and 8 threads:
+
+| What runs in parallel | 4 threads | 8 threads |
+|---|---:|---:|
+| The in-loop filters only | 0.84 | 0.81 |
+| Frames, with entropy decoding serial from frame to frame | 0.36 | 0.35 |
+| The same, with all library time counted as serial | 0.49 | 0.48 |
+| Tiles and filters, if every frame had a tile per thread | 0.41 | 0.31 |
+
+These are bounds, not forecasts: they leave out waiting for reference rows. 71 of the 88 files have one tile per frame, among them 19 of the 27 above 1080p, so the tile row does not apply to most files. Frames in flight are therefore what the milestone is built around.
+
+**Entropy decoding is what makes frames wait.** A frame whose `primary_ref_frame` is not `PRIMARY_REF_NONE` starts from the CDF arrays that reference saved (7.20), and with `disable_frame_end_update_cdf` 0 those are known only when the reference's tile `context_update_tile_id` has been read to its end. Its motion field and `PrevSegmentIds` also come from what its references' syntax gave. None of these needs a sample. So decoding splits in two: *parsing*, which reads the tiles' symbols and gives block information and coefficients, and *reconstruction*, which predicts, adds residuals and filters. A frame parses once the frames it reads parsed state from have parsed, and reconstructs as its references' rows become final.
+
+**Ownership, without `unsafe`.** The decoder crate stays `forbid(unsafe_code)`, so no two threads may hold parts of one buffer unless it is split first.
+
+- *Block information belongs to its tile.* Each tile owns the arrays of its own rectangle, and a frame holds its tiles' arrays. Parsing a tile reads no block of another tile (every neighbour passes `is_inside`), so tiles could parse in parallel with no copy to merge them. The filters, which do read across tiles, look a position up through its tile.
+- *Samples belong to a superblock row.* One job reconstructs one superblock row across the whole frame, so it owns whole rows and tile columns never split a buffer. Superblock rows of one frame reconstruct in order; frames overlap instead.
+- *Rows are published once final.* A finished run of rows moves into a `OnceLock` of the shared frame and wakes the frames waiting for it. Final rows trail reconstruction by 8 luma rows, whichever filters are on: deblocking the next superblock row changes at most the 6 luma or 2 chroma rows above it, CDEF reads 2 rows below those it filters (7.15), and a restoration stripe ends 8 luma rows above a multiple of 64 (7.17). In the corpus, with runs of 64, 128 or 256 luma rows, a mean of 92%, 73% or 37% of the predicted samples come from a reference block that touches two runs, so copying each such block into a window of its own would be the usual case. A run therefore also holds copies of the first rows of the next one, as many as the tallest unscaled block reads past its first row, and is published once those are final: such a block then lies in the run its first row is in. Only blocks from scaled references and blocks across the frame's edge are copied into a contiguous window, so the kernels keep the views they take today. The window also holds what the AVX2 filter loads past the block (the width rounded up to 16 columns, plus 8, over 7 more rows than the block); without that margin the kernel would copy the block a second time. In the median file, half of the frames read no further below the 64-row superblock row being predicted than 2.7% of the frame's height, and nine in ten no further than 4.7%, so a frame can follow its references closely.
+- *A frame waits only for frames before it in decoding order,* each of which has its own running job, so every wait ends. A job that fails or panics wakes its waiters with the failure.
+
+**One thread runs the same code.** It parses one superblock and reconstructs it before the next, with a whole-frame buffer and no waiting. No thread starts unless the caller asks.
+
+**Motion field.** `MotionFieldMvs` keeps seven projections per 8x8 block, all made from one saved vector and its distance, and written together. Keeping that vector and distance and projecting when a block reads one gives the same values, with one write in place of seven. The estimation is up to 36% of a file's time today, and it is in the part frames wait for.
+
+**Results do not depend on the thread count.** The frames, their order and the first error are those of one thread. The memory budget charges every frame in flight, with its motion field, segment ids and coefficients; a frame that does not fit waits for an earlier one instead of failing. Frames that use intra block copy, whose in-loop filters are off, take the same path and read rows of their own frame.
+
+**Pull requests.**
+
+1. Parsing split from reconstruction, block information owned by tiles, the smaller motion field. No threads.
+2. The in-loop filters run by superblock rows, in place, with the rows a filter still needs kept in small buffers instead of copies of the frame. Loop restoration calls its kernel on blocks a whole stripe high instead of 4 luma rows high: the kernel copies three samples around whatever it is given, so each strip filtered again rows that its neighbours filter. No threads.
+3. Frames in flight over published rows, and the speed checkpoint at default threads.
+
+Tiles of one frame are not parsed in parallel: 17 of the 88 corpus files have more than one. It can be added later, since each tile already owns what parsing it writes.
+
+**Gate.**
+
+- **T1, exact.** The published vectors and the generated streams at 1, 2, 3, 8 and 16 threads give the same frames, order and errors as one thread; the conformance streams give their reference MD5s at one thread and at the default count; a `threads` fuzz target compares 1 and 3 threads.
+- **T2, one thread.** The geometric mean of one-thread instructions over the corpus files is at most 1.01 times the parent's for each pull request.
+- **T3, scaling.** Reported at the checkpoint, at 1, 4 and 8 threads beside FFmpeg's at the same counts.
 
 ### Gate G5a (milestone 5, first pull request)
 

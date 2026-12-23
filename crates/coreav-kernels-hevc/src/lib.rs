@@ -43,6 +43,9 @@ extern crate std;
 mod simd;
 
 #[cfg(feature = "native-hevc")]
+#[doc(hidden)]
+pub use domain::samples_fit;
+#[cfg(feature = "native-hevc")]
 pub use domain::{
     BitDepth, Block, BlockMut, BlockSize, Component, Error, IntraMode, Rect, RectMut,
     chroma_qp_index,
@@ -62,8 +65,9 @@ pub use filter::{
 pub use inter::InterSupport;
 #[cfg(feature = "native-hevc")]
 pub use inter::{
-    InterPrediction, MotionVector, PredictionWeight, RefPlane, interpolate_inter,
-    interpolate_inter_with_rows, predict_bi, predict_inter_uni, predict_uni, weight_bi, weight_uni,
+    FirstPredictor, InterPrediction, MotionVector, PredictionWeight, RefPlane, interpolate_inter,
+    interpolate_inter_with_rows, predict_bi, predict_inter_first, predict_inter_second,
+    predict_inter_uni, predict_uni, weight_bi, weight_uni,
 };
 #[cfg(all(feature = "native-hevc", feature = "test-support"))]
 #[doc(hidden)]

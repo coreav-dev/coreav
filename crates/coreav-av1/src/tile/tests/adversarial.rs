@@ -8,13 +8,13 @@
 
 use super::decode_tile;
 use super::{Config, Rng, headers};
+use crate::blocks::TileBlocks;
 use crate::error::{Error, LimitKind, Result};
 use crate::frame::FrameHeader;
 use crate::recon::Samples;
 use crate::sequence::SequenceHeader;
 use crate::symbol::tests::Encoder;
 use crate::symbol::{SymbolDecoder, Symbols};
-use crate::tile::FrameBlocks;
 
 #[derive(Clone, Copy, Debug)]
 enum Policy {
@@ -64,7 +64,7 @@ impl Symbols for Biased {
 }
 
 fn decode(seq: &SequenceHeader, hdr: &FrameHeader, tile: &[u8], tile_num: u32) -> Result<()> {
-    let mut blocks = FrameBlocks::new(hdr.size.mi_rows as usize, hdr.size.mi_cols as usize)?;
+    let mut blocks = TileBlocks::whole(hdr.size.mi_rows as usize, hdr.size.mi_cols as usize)?;
     let sd = SymbolDecoder::init_symbol(tile, hdr.disable_cdf_update);
     let mut samples = Samples::new(seq, hdr)?;
     decode_tile(sd, seq, hdr, &mut blocks, &mut samples, tile_num)?.exit_symbol()
@@ -157,7 +157,7 @@ fn extreme_and_damaged_tiles_never_panic() {
         let policy = POLICIES[i % 4];
         let seed = rng.next();
         let (rows, cols) = (hdr.size.mi_rows as usize, hdr.size.mi_cols as usize);
-        let mut written = FrameBlocks::new(rows, cols).unwrap();
+        let mut written = TileBlocks::whole(rows, cols).unwrap();
         let mut samples = Samples::new(&seq, &hdr).unwrap();
         for tile_num in 0..hdr.tile_info.num_tiles() {
             let encoder = Biased {
@@ -216,7 +216,7 @@ fn random_bytes_as_tiles_never_panic() {
 #[test]
 fn arrays_that_cannot_be_allocated_are_a_limit_error() {
     let memory = Err(Error::Limit(LimitKind::Memory));
-    assert_eq!(FrameBlocks::new(usize::MAX, 2).map(|_| ()), memory);
-    assert_eq!(FrameBlocks::new(1 << 31, 1 << 31).map(|_| ()), memory);
-    assert!(FrameBlocks::new(4, 4).is_ok());
+    assert_eq!(TileBlocks::whole(usize::MAX, 2).map(|_| ()), memory);
+    assert_eq!(TileBlocks::whole(1 << 31, 1 << 31).map(|_| ()), memory);
+    assert!(TileBlocks::whole(4, 4).is_ok());
 }

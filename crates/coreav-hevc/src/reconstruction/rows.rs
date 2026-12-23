@@ -21,9 +21,9 @@ enum ReadPicture<'a> {
     Building(RwLockReadGuard<'a, Option<RetainedPicture>>),
 }
 
-pub(super) struct MotionProbe {
+pub(super) struct MotionProbe<'a> {
     pub(super) motion: Option<Motion>,
-    pub(super) reference: Option<ReferenceState>,
+    pub(super) reference: Option<&'a ReferenceState>,
 }
 
 impl<'a> ReferenceRead<'a> {
@@ -73,18 +73,14 @@ impl<'a> ReferenceRead<'a> {
             .checked_add(1)
             .filter(|rows| *rows <= height)
             .ok_or(Error::InvalidData("inter_reference_rows"))?;
-        let length = rows.checked_mul(width).ok_or(Error::Limit("row_address"))?;
-        let data = picture
+        picture
             .planes
             .get(component)
-            .and_then(|plane| plane.get(..length))
-            .ok_or(Error::InvalidData("inter_reference_plane"))?;
-        Ok(coreav_kernels_hevc::RefPlane::prefix(
-            data, width, width, height, rows,
-        )?)
+            .ok_or(Error::InvalidData("inter_reference_plane"))?
+            .reference(width, height, rows)
     }
 
-    pub(super) fn motion(&self, x: usize, y: usize) -> Result<MotionProbe> {
+    pub(super) fn motion(&self, x: usize, y: usize) -> Result<MotionProbe<'_>> {
         let ReadSupport::Motion { row } = self.support else {
             return Err(Error::Internal("reference_read_kind"));
         };
@@ -98,7 +94,7 @@ impl<'a> ReferenceRead<'a> {
             .ok_or(Error::InvalidData("inter_collocated_cell"))?;
         Ok(MotionProbe {
             motion,
-            reference: picture.reference,
+            reference: picture.reference.as_ref(),
         })
     }
 }

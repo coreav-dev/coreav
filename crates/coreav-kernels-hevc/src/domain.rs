@@ -301,6 +301,17 @@ impl<'a, T> BlockMut<'a, T> {
     }
 }
 
+/// Reports whether every sample fits the bit depth.
+#[doc(hidden)]
+pub fn samples_fit(depth: BitDepth, samples: &[u16]) -> bool {
+    #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
+    if let Some(vector) = crate::simd::Avx2::detect() {
+        let source = crate::simd::Source::new(samples, samples.len(), samples.len(), 1);
+        return source.map_or(samples.is_empty(), |source| !vector.exceeds(source, depth));
+    }
+    !exceeds(samples, depth.max_sample())
+}
+
 pub(crate) fn exceeds(samples: &[u16], max: u16) -> bool {
     samples.iter().fold(0, |peak, &sample| peak.max(sample)) > max
 }
@@ -314,10 +325,13 @@ mod tests {
         for max in [255u16, 1023] {
             let mut samples = [max; 80];
             for length in 0..=samples.len() {
+                let depth = super::BitDepth::new(max.count_ones() as u8).unwrap();
                 assert!(!exceeds(&samples[..length], max));
+                assert!(super::samples_fit(depth, &samples[..length]));
                 for position in 0..length {
                     samples[position] = max + 1;
                     assert!(exceeds(&samples[..length], max));
+                    assert!(!super::samples_fit(depth, &samples[..length]));
                     samples[position] = u16::MAX;
                     assert!(exceeds(&samples[..length], max));
                     samples[position] = max;

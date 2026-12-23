@@ -27,6 +27,9 @@ mod buffer;
 mod error;
 mod stream;
 
+#[doc(hidden)]
+pub mod picture_pool;
+
 #[cfg(feature = "native-hevc-private")]
 #[doc(hidden)]
 pub mod native_hevc_private;
