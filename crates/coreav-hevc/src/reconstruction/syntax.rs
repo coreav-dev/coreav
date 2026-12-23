@@ -1760,6 +1760,12 @@ impl Walker<'_, '_, '_> {
                     .ok_or(Error::InvalidData("intra_transform_size"))? += 1;
             }
         }
+        let scale = if block.component == 0 { 1 } else { 2 };
+        let width = self.frame.info.width as usize / scale;
+        let origin = self.rows.offset(block.component, width)?;
+        let dest = (block.area.y * width + block.area.x)
+            .checked_sub(origin)
+            .ok_or(Error::InvalidData("intra_sample_address"))?;
         if let Some(mode) = block.mode {
             self.references(&block)?;
             kernels::predict_intra(
@@ -1770,7 +1776,15 @@ impl Walker<'_, '_, '_> {
                     strong_smoothing: self.input.sps.strong_smoothing,
                 },
                 &self.frame.scratch.references,
-                BlockMut::new(&mut self.frame.scratch.prediction, side, size)?,
+                BlockMut::new(
+                    self.frame
+                        .planes
+                        .get_mut(block.component)
+                        .and_then(|plane| plane.get_mut(dest..))
+                        .ok_or(Error::InvalidData("intra_sample_address"))?,
+                    width,
+                    size,
+                )?,
             )?;
             let mode_counts = if block.component == 0 {
                 &mut self.frame.stats.luma_modes
@@ -1819,44 +1833,18 @@ impl Walker<'_, '_, '_> {
                 BlockMut::new(&mut self.frame.scratch.residual, side, size)?,
             )?;
         }
-        let scale = if block.component == 0 { 1 } else { 2 };
-        let width = self.frame.info.width as usize / scale;
-        let origin = self.rows.offset(block.component, width)?;
-        let dest = (block.area.y * width + block.area.x)
-            .checked_sub(origin)
-            .ok_or(Error::InvalidData("intra_sample_address"))?;
-        let plane = self
-            .frame
-            .planes
-            .get_mut(block.component)
-            .ok_or(Error::InvalidData("intra_plane"))?
-            .get_mut(dest..)
-            .ok_or(Error::InvalidData("intra_sample_address"))?;
-        match (block.mode.is_some(), block.coded) {
-            (true, true) => kernels::add_residual(
-                self.frame.depth,
-                Block::new(&self.frame.scratch.prediction, side, size)?,
-                Block::new(&self.frame.scratch.residual, side, size)?,
-                BlockMut::new(plane, width, size)?,
-            )?,
-            (true, false) => {
-                BlockMut::new(&mut *plane, width, size)?;
-                for (row, prediction) in plane
-                    .chunks_mut(width)
-                    .zip(self.frame.scratch.prediction.chunks(side))
-                    .take(side)
-                {
-                    row.get_mut(..side)
-                        .ok_or(Error::InvalidData("intra_sample_address"))?
-                        .copy_from_slice(prediction);
-                }
-            }
-            (false, true) => kernels::add_residual_in_place(
+        if block.coded {
+            let plane = self
+                .frame
+                .planes
+                .get_mut(block.component)
+                .and_then(|plane| plane.get_mut(dest..))
+                .ok_or(Error::InvalidData("intra_sample_address"))?;
+            kernels::add_residual_in_place(
                 self.frame.depth,
                 Block::new(&self.frame.scratch.residual, side, size)?,
                 BlockMut::new(plane, width, size)?,
-            )?,
-            (false, false) => {}
+            )?;
         }
         self.mark(
             Area {
