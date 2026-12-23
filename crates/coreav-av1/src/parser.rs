@@ -197,7 +197,9 @@ const HEADER_COPY_BYTES: usize = 1024;
 pub struct Parser {
     limits: Limits,
     sequence: Option<SequenceHeader>,
+    operating_point: usize,
     operating_point_idc: u16,
+    film_grain: bool,
     refs: RefSlots,
     /// The frame each slot holds beside its header state.
     stored: [Option<Arc<Stored>>; NUM_REF_FRAMES],
@@ -215,7 +217,9 @@ impl Parser {
         Parser {
             limits,
             sequence: None,
+            operating_point: 0,
             operating_point_idc: 0,
+            film_grain: true,
             refs: [RefSlot::EMPTY; 8],
             stored: Default::default(),
             pending: None,
@@ -240,6 +244,19 @@ impl Parser {
     /// Sets [`Limits::max_memory_bytes`] for the frames that follow.
     pub fn set_max_memory_bytes(&mut self, bytes: u64) {
         self.limits.max_memory_bytes = bytes;
+    }
+
+    /// Selects operating point `op` (`choose_operating_point( )`) from the
+    /// next sequence header on, also when it repeats the current one; a
+    /// sequence with fewer operating points selects its operating point 0.
+    pub fn set_operating_point(&mut self, op: usize) {
+        self.operating_point = op;
+    }
+
+    /// Whether shown frames get the film grain their headers apply (7.18.3);
+    /// on by default. Frames kept for reference never have it.
+    pub fn set_film_grain(&mut self, apply: bool) {
+        self.film_grain = apply;
     }
 
     /// Records every syntax element of each following OBU, until turned
@@ -285,6 +302,18 @@ impl Parser {
         let result = self.read_traced(data, trace.as_mut());
         self.trace = trace;
         result
+    }
+
+    /// Reads one OBU that fills all of `obu`, as an `obu_length` of the
+    /// length-delimited format delimits it (Annex B,
+    /// [`crate::LengthDelimited::obus`]). An `obu_size` that disagrees with
+    /// that length is an error.
+    pub fn read_whole_obu(&mut self, obu: &[u8]) -> Result<Obu> {
+        let (event, used) = self.read_obu(obu)?;
+        if used != obu.len() {
+            return Err(Error::Invalid("obu_size disagrees with obu_length"));
+        }
+        Ok(event)
     }
 
     fn read_traced(
@@ -439,6 +468,12 @@ impl Parser {
     }
 
     fn set_sequence(&mut self, sequence: SequenceHeader) -> Result<()> {
+        let op = if self.operating_point <= usize::from(sequence.operating_points_cnt_minus_1) {
+            self.operating_point
+        } else {
+            0
+        };
+        self.operating_point_idc = sequence.operating_points.get(op).map_or(0, |p| p.idc);
         if let Some(old) = &self.sequence {
             if old.same_sequence(&sequence) {
                 self.sequence = Some(sequence);
@@ -449,7 +484,6 @@ impl Parser {
             self.stored = Default::default();
         }
         self.prev_frame_id = None;
-        self.operating_point_idc = sequence.operating_points[0].idc;
         self.sequence = Some(sequence);
         Ok(())
     }
@@ -561,6 +595,7 @@ impl Parser {
                 &header.saved(sequence),
                 sequence,
                 &header,
+                self.film_grain,
             )?);
         }
         Ok(self.wrapup(&header, sequence, Some(stored_frame)))
@@ -642,11 +677,20 @@ impl Parser {
         let slot = self.refs.get(i).copied().unwrap_or(RefSlot::EMPTY);
         let stored = self.stored.get(i).cloned().flatten();
         if let Some(s) = &stored {
-            if sequence.film_grain_params_present && header.film_grain.apply_grain {
+            if self.film_grain
+                && sequence.film_grain_params_present
+                && header.film_grain.apply_grain
+            {
                 self.limits
                     .check_memory(self.retained_bytes().saturating_add(s.samples.bytes()))?;
             }
-            self.picture = Some(picture(&s.samples, &slot, sequence, header)?);
+            self.picture = Some(picture(
+                &s.samples,
+                &slot,
+                sequence,
+                header,
+                self.film_grain,
+            )?);
         }
         let shown = self.wrapup(header, sequence, stored);
         Ok(Obu::FrameHeader { shown })
@@ -778,18 +822,20 @@ fn picture(
     slot: &RefSlot,
     sequence: &SequenceHeader,
     header: &FrameHeader,
+    film_grain: bool,
 ) -> Result<Picture> {
-    let samples = if sequence.film_grain_params_present && header.film_grain.apply_grain {
-        let mut grained = samples.try_clone()?;
-        add_film_grain(sequence, header, &mut grained)?;
-        #[cfg(test)]
-        if header.show_existing_frame || !header.frame_type.is_intra() {
-            crate::tile::tests::coverage::grain_output();
-        }
-        Arc::new(grained)
-    } else {
-        Arc::clone(samples)
-    };
+    let samples =
+        if film_grain && sequence.film_grain_params_present && header.film_grain.apply_grain {
+            let mut grained = samples.try_clone()?;
+            add_film_grain(sequence, header, &mut grained)?;
+            #[cfg(test)]
+            if header.show_existing_frame || !header.frame_type.is_intra() {
+                crate::tile::tests::coverage::grain_output();
+            }
+            Arc::new(grained)
+        } else {
+            Arc::clone(samples)
+        };
     let c = &sequence.color;
     Ok(Picture::new(
         samples,

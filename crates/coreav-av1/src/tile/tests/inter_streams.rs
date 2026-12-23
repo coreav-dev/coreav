@@ -572,7 +572,8 @@ impl Writer {
     }
 
     /// Random `global_motion_params( )`, translation a quarter of the time,
-    /// a quarter of the parameters at an end of their range.
+    /// a quarter of the parameters coded at an end of the last bucket of
+    /// their subexponential code.
     fn gm_params(&mut self, f: &mut Vec<(u32, u32)>) {
         let hp = self.hp_now;
         for _ in 0..7 {
@@ -962,7 +963,9 @@ impl Writer {
         assert!(matches!(obu_read, Obu::FrameHeader { .. }));
         let tiles = self.encode_tiles()?;
         if show_frame {
-            self.outputs.push(rows(self.parser.picture()?));
+            self.outputs.push(rows(
+                self.parser.picture().expect("a shown frame has samples"),
+            ));
         }
         let hdr = self.parser.frame_header()?;
         let tile_size_bytes = hdr.tile_info.tile_size_bytes as usize;
@@ -1006,7 +1009,9 @@ impl Writer {
         let Obu::FrameHeader { shown: Some(_) } = obu_read else {
             panic!("{obu_read:?}");
         };
-        self.outputs.push(rows(self.parser.picture()?));
+        self.outputs.push(rows(
+            self.parser.picture().expect("a shown frame has samples"),
+        ));
         self.unit.extend(header);
         let slot = self.slots[idx];
         if slot.key {

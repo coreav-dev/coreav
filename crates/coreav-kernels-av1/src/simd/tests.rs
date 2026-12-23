@@ -3,11 +3,12 @@
 
 use crate::tables::SUBPEL_FILTERS;
 use crate::{
-    BitDepth, Blend, CdefStrength, FilterSize, InterBlock, InterpFilter, Mask, Pass, Pixel, Plane,
-    PlaneMut, RestorationBlock, Source, Strength, TxSize, TxType, block_inter_prediction,
-    cdef_direction, cdef_filter, difference_weight_mask, inverse_transform_add, loop_filter_edge,
-    overlap_blend, self_guided_filter, wiener_filter, without_simd, write_compound,
-    write_inter_intra, write_prediction,
+    BitDepth, Blend, CdefStrength, FilmGrain, FilterSize, GrainFrame, InterBlock, InterpFilter,
+    Intra, IntraMode, Mask, Pass, Pixel, Plane, PlaneMut, RestorationBlock, Source, Strength,
+    TxSize, TxType, block_inter_prediction, cdef_direction, cdef_filter, difference_weight_mask,
+    film_grain, inverse_transform_add, loop_filter_edge, overlap_blend, predict_intra,
+    self_guided_filter, wiener_filter, without_simd, write_compound, write_inter_intra,
+    write_prediction,
 };
 
 pub(super) struct Random(u64);
@@ -583,6 +584,154 @@ fn loop_restoration_equals_the_scalar_kernels() {
             restoration::<u8>(random, BitDepth::Eight);
             restoration::<u16>(random, BitDepth::Ten);
             restoration::<u16>(random, BitDepth::Twelve);
+        }
+    });
+}
+
+fn intra<P: Pixel>(random: &mut Random, bit_depth: BitDepth) {
+    let (log2w, log2h) = (random.range(2, 6) as u32, random.range(2, 6) as u32);
+    let (w, h) = (1usize << log2w, 1usize << log2h);
+    let coin = |random: &mut Random| random.next() & 1 == 0;
+    let (have_left, have_above) = (random.range(0, 5) != 0, random.range(0, 5) != 0);
+    let (x, y) = (
+        usize::from(have_left) + random.range(0, 5) as usize,
+        usize::from(have_above) + random.range(0, 5) as usize,
+    );
+    let (width, height) = (
+        x + w + random.range(0, 70) as usize,
+        y + h + random.range(0, 70) as usize,
+    );
+    let stride = width + random.range(0, 3) as usize;
+    let mode = match random.range(0, 11) {
+        0 => IntraMode::Dc,
+        1 => IntraMode::Smooth,
+        2 => IntraMode::SmoothV,
+        3 => IntraMode::SmoothH,
+        4 => IntraMode::Paeth,
+        5 => IntraMode::Filter(random.range(0, 4) as u8),
+        6 => IntraMode::Directional(random.pick(&[90, 180])),
+        // Any angle, and those a stream can have.
+        7 => IntraMode::Directional(random.range(36, 212) as i32),
+        _ => IntraMode::Directional(3 * random.range(12, 70) as i32),
+    };
+    let intra = Intra {
+        x,
+        y,
+        log2w,
+        log2h,
+        have_left,
+        have_above,
+        have_above_right: coin(random),
+        have_below_left: coin(random),
+        max_x: random.range(x as i64, width as i64 - 1) as usize,
+        max_y: random.range(y as i64, height as i64 - 1) as usize,
+        mode,
+        edge_filter: random.pick(&[None, Some(false), Some(true)]),
+    };
+    let before = random.samples::<P>(stride * height, bit_depth);
+    same(&format!("{intra:?} {bit_depth:?}"), || {
+        let mut data = before.clone();
+        let mut plane = PlaneMut::new(&mut data, stride, width, height).unwrap();
+        predict_intra(&mut plane, &intra, bit_depth).unwrap();
+        data
+    });
+}
+
+#[test]
+fn intra_prediction_equals_the_scalar_kernels() {
+    with_avx2(|random| {
+        for _ in 0..40000 {
+            intra::<u8>(random, BitDepth::Eight);
+            intra::<u16>(random, BitDepth::Ten);
+            intra::<u16>(random, BitDepth::Twelve);
+        }
+    });
+}
+
+/// Up to `most` scaling points in increasing order.
+fn points<const N: usize>(random: &mut Random, most: usize) -> (u8, [u8; N], [u8; N]) {
+    let count = random.range(0, most as i64) as usize;
+    let (mut values, mut scalings) = ([0; N], [0; N]);
+    let mut next = random.range(0, 40);
+    for (value, scaling) in values.iter_mut().zip(&mut scalings).take(count) {
+        *value = next as u8;
+        *scaling = random.pick(&[0, 40, 96, 255, 255]);
+        next += random
+            .range(1, (255 - next) / 14 + 1)
+            .min(255 - next)
+            .max(1);
+    }
+    (count as u8, values, scalings)
+}
+
+fn grain<P: Pixel>(random: &mut Random, bit_depth: BitDepth) {
+    let coin = |random: &mut Random| random.next() & 1 == 0;
+    let (num_y_points, point_y_value, point_y_scaling) = points(random, 14);
+    let (num_cb_points, point_cb_value, point_cb_scaling) = points(random, 10);
+    let (num_cr_points, point_cr_value, point_cr_scaling) = points(random, 10);
+    let grain = FilmGrain {
+        apply_grain: true,
+        grain_seed: random.next() as u16,
+        num_y_points,
+        point_y_value,
+        point_y_scaling,
+        chroma_scaling_from_luma: random.range(0, 3) == 0,
+        num_cb_points,
+        point_cb_value,
+        point_cb_scaling,
+        num_cr_points,
+        point_cr_value,
+        point_cr_scaling,
+        grain_scaling_minus_8: random.range(0, 3) as u8,
+        ar_coeff_lag: random.range(0, 3) as u8,
+        ar_coeffs_y_plus_128: [(); 24].map(|()| random.range(100, 156) as u8),
+        ar_coeffs_cb_plus_128: [(); 25].map(|()| random.range(100, 156) as u8),
+        ar_coeffs_cr_plus_128: [(); 25].map(|()| random.range(100, 156) as u8),
+        ar_coeff_shift_minus_6: random.range(0, 3) as u8,
+        grain_scale_shift: random.range(0, 3) as u8,
+        cb_mult: random.next() as u8,
+        cb_luma_mult: random.next() as u8,
+        cb_offset: random.range(0, 511) as u16,
+        cr_mult: random.next() as u8,
+        cr_luma_mult: random.next() as u8,
+        cr_offset: random.range(0, 511) as u16,
+        overlap_flag: coin(random),
+        clip_to_restricted_range: coin(random),
+        ..FilmGrain::NONE
+    };
+    let (sub_x, sub_y) = random.pick(&[(false, false), (true, false), (true, true)]);
+    let frame = GrainFrame {
+        w: random.range(1, 90) as usize,
+        h: random.range(1, 80) as usize,
+        sub_x,
+        sub_y,
+        mono_chrome: random.range(0, 5) == 0,
+        mc_identity: coin(random),
+    };
+    let sides = [(false, false), (sub_x, sub_y), (sub_x, sub_y)].map(|(x, y)| {
+        let halved = |side: usize, sub: bool| (side + usize::from(sub)) >> u8::from(sub);
+        (halved(frame.w, x), halved(frame.h, y))
+    });
+    let before = sides.map(|(w, h)| random.samples::<P>((w + 2) * h, bit_depth));
+    same(&format!("{grain:?} {frame:?} {bit_depth:?}"), || {
+        let mut data = before.clone();
+        let mut sides = sides.iter();
+        let mut planes = data.each_mut().map(|data| {
+            let &(w, h) = sides.next().unwrap();
+            PlaneMut::new(data, w + 2, w, h).unwrap()
+        });
+        film_grain(&grain, &mut planes, frame, bit_depth).unwrap();
+        data
+    });
+}
+
+#[test]
+fn film_grain_equals_the_scalar_kernels() {
+    with_avx2(|random| {
+        for _ in 0..700 {
+            grain::<u8>(random, BitDepth::Eight);
+            grain::<u16>(random, BitDepth::Ten);
+            grain::<u16>(random, BitDepth::Twelve);
         }
     });
 }

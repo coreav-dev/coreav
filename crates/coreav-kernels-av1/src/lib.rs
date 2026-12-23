@@ -324,3 +324,13 @@ fn round2_signed(x: i64, n: u32) -> i64 {
 fn clip1(x: i64, bit_depth: BitDepth) -> i64 {
     x.clamp(0, bit_depth.max())
 }
+
+/// `hash` continued over `samples` (FNV-1a over 16-bit values), which tests
+/// compare with a known one.
+#[cfg(test)]
+fn hash_samples<'a>(hash: u64, samples: impl IntoIterator<Item = &'a u16>) -> u64 {
+    let start = hash ^ 0xcbf2_9ce4_8422_2325;
+    samples.into_iter().fold(start, |hash, &v| {
+        (hash ^ u64::from(v)).wrapping_mul(0x100_0000_01b3)
+    })
+}

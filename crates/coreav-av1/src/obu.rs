@@ -98,17 +98,19 @@ impl ObuHeader {
             sz.checked_sub(header_bytes)
                 .ok_or(Error::Truncated("obu_header"))?
         };
-        let header = ObuHeader {
+        if sz
+            .checked_sub(header_bytes)
+            .is_none_or(|rest| obu_size > rest)
+        {
+            return Err(Error::Truncated("an OBU's payload"));
+        }
+        Ok(ObuHeader {
             obu_type,
             extension,
             has_size_field,
             header_bytes,
             obu_size,
-        };
-        if header.total_bytes() > sz {
-            return Err(Error::Truncated("an OBU's payload"));
-        }
-        Ok(header)
+        })
     }
 }
 
