@@ -781,17 +781,7 @@ fn compatibility_decode_start(
     if primed && multiple {
         return Ok(0);
     }
-    let whole = |edit: &EditEntry| {
-        edit.media_time >= 0
-            || (u128::from(edit.duration) * u128::from(media_timescale))
-                .is_multiple_of(u128::from(movie_timescale))
-    };
-    if !edits.iter().all(whole) {
-        return Err(Error::Unsupported {
-            reason: "packet ordering needs an exact edit delay",
-        });
-    }
-    edited_decode_start(edits, media_timescale, movie_timescale)
+    edited_decode_start(edits, media_timescale, movie_timescale, false)
 }
 
 fn joined_audio_entry(

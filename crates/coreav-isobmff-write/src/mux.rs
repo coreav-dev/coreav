@@ -179,6 +179,7 @@ impl Head {
 struct MuxTrack {
     header: TrackHeader,
     tables: Tables,
+    round_delay: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -285,7 +286,11 @@ impl Muxer {
             Chunking::Packets => Tables::with_chunk_bytes(header.timescale, self.table_limit, 0),
             Chunking::Contiguous => Tables::contiguous(header.timescale, self.table_limit),
         };
-        self.tracks.push(MuxTrack { header, tables });
+        self.tracks.push(MuxTrack {
+            header,
+            tables,
+            round_delay: false,
+        });
         Ok(self.tracks.len().saturating_sub(1))
     }
 
@@ -327,6 +332,15 @@ impl Muxer {
         }
         let t = self.tracks.get_mut(track).ok_or(Error::NoSuchTrack)?;
         t.header.edits = edits;
+        Ok(())
+    }
+
+    /// Orders a track's packets by the nearest media tick where its delay
+    /// ends between two, instead of refusing it.
+    pub(crate) fn round_delay(&mut self, track: usize) -> Result<(), Error> {
+        self.open()?;
+        let t = self.tracks.get_mut(track).ok_or(Error::NoSuchTrack)?;
+        t.round_delay = true;
         Ok(())
     }
 
@@ -499,6 +513,7 @@ impl Muxer {
                     &track.header.edits,
                     track.header.timescale,
                     self.movie.timescale,
+                    track.round_delay,
                 )?;
             }
             track.tables.finish();
@@ -1172,7 +1187,7 @@ mod tests {
     }
 
     #[test]
-    fn packet_chunks_round_an_inexact_edit_delay() {
+    fn packet_chunks_refuse_an_inexact_edit_delay_before_output() {
         let mut muxer = Muxer::new(
             FileType {
                 major: FourCc(*b"isom"),
@@ -1188,46 +1203,31 @@ mod tests {
         )
         .unwrap();
         muxer.interleave_packets().unwrap();
-        // One tick of 1001 is 47.95 of the audio's ticks, which count as 48.
-        for (delay, size) in [(1, 1), (0, 2)] {
-            let mut h = header(
-                TrackMedia::Audio { volume: 0x0100 },
-                audio_sample_entry(FourCc(*b"mp4a"), 2, 16, 48_000, &[]).unwrap(),
-            );
-            h.timescale = 48_000;
-            h.edits = vec![
-                Edit {
-                    duration: delay,
-                    media_time: -1,
-                    rate: Edit::UNIT_RATE,
-                },
-                Edit {
-                    duration: 1,
-                    media_time: 0,
-                    rate: Edit::UNIT_RATE,
-                },
-            ];
-            let track = muxer.add_track(h).unwrap();
-            for _ in 0..2 {
-                let sample = Sample {
-                    size,
-                    duration: 48,
-                    sync: true,
-                    composition_offset: 0,
-                };
-                muxer.push_sample(track, sample).unwrap();
-            }
-        }
-        muxer.write_head(&mut Vec::new()).unwrap();
-        let mut order = Vec::new();
-        muxer
-            .for_each_chunk(|track, _| -> Result<(), Error> {
-                order.push(track);
-                Ok(())
-            })
-            .unwrap();
-        // The delayed track's first sample ties with the other's second.
-        assert_eq!(order, [1, 0, 1, 0]);
+        let mut h = header(
+            TrackMedia::Audio { volume: 0x0100 },
+            audio_sample_entry(FourCc(*b"mp4a"), 2, 16, 48_000, &[]).unwrap(),
+        );
+        h.edits = vec![
+            Edit {
+                duration: 1,
+                media_time: -1,
+                rate: Edit::UNIT_RATE,
+            },
+            Edit {
+                duration: 1,
+                media_time: 0,
+                rate: Edit::UNIT_RATE,
+            },
+        ];
+        muxer.add_track(h).unwrap();
+        let mut out = Vec::new();
+        assert_eq!(
+            muxer.write_head(&mut out),
+            Err(ExtractError::Source(Error::Unsupported {
+                reason: "packet ordering needs an exact edit delay",
+            }))
+        );
+        assert!(out.is_empty());
     }
 
     #[test]

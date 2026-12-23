@@ -538,21 +538,43 @@ fn a_late_edit_list_with_several_edits_starts_after_its_empty_edits() {
         "2.000000"
     );
 
-    // A delay of 977 ms ends between two of the audio's samples.
-    let apart = ["-i", "apart.mp4", "-c", "copy"];
-    ffmpeg(dir, &[&apart[..], &clock, &["between.mp4"]].concat());
-    let between = [(977, None), (3000, Some(0.0))];
-    edited(dir, "between.mp4", 1, &between, "between.mp4");
-    let copy = ["-i", "between.mp4", "-c", "copy"];
-    let result = native(dir, &[&copy[..], &["mine.mp4"]].concat());
-    assert!(result.status.success(), "{result:?}");
-    ffmpeg(dir, &[&copy[..], &["theirs.mp4"]].concat());
-    let [mine, theirs] = ["mine.mp4", "theirs.mp4"].map(|file| {
-        let mut program = Command::new(test_oracle::require().ffprobe());
-        let packets = ["-show_entries", "packet=stream_index,pts,dts,duration,size"];
-        probe(&mut program, dir, &packets, file)
-    });
-    assert_eq!(mine, theirs);
+    // The repeated edits start this file at 0, so the video keeps its delay
+    // of 977 ms, which ends between two of its ticks. Only a file with such
+    // edits is copied then.
+    let apart = ["-i", "both.mp4", "-c", "copy"];
+    ffmpeg(dir, &[&apart[..], &clock, &["ticks.mp4"]].concat());
+    let video = [(977, None), (3000, Some(0.0))];
+    edited(dir, "ticks.mp4", 0, &video, "ticks.mp4");
+    for (sound, copied) in [
+        ([(500, Some(1.0)), (500, Some(0.0))], true),
+        ([(0, None), (3000, Some(0.0))], false),
+    ] {
+        edited(dir, "ticks.mp4", 1, &sound, "between.mp4");
+        let copy = [
+            "-i",
+            "between.mp4",
+            "-map",
+            "0:v",
+            "-map",
+            "0:v",
+            "-c",
+            "copy",
+        ];
+        let result = native(dir, &[&copy[..], &["mine.mp4"]].concat());
+        assert_eq!(result.status.success(), copied, "{result:?}");
+        if !copied {
+            let error = String::from_utf8_lossy(&result.stderr).into_owned();
+            assert!(error.contains("an exact edit delay"), "{error}");
+            continue;
+        }
+        ffmpeg(dir, &[&copy[..], &["theirs.mp4"]].concat());
+        let [mine, theirs] = ["mine.mp4", "theirs.mp4"].map(|file| {
+            let mut program = Command::new(test_oracle::require().ffprobe());
+            let packets = ["-show_entries", "packet=stream_index,pts,dts,duration,size"];
+            probe(&mut program, dir, &packets, file)
+        });
+        assert_eq!(mine, theirs);
+    }
 
     let video = [
         "-i",

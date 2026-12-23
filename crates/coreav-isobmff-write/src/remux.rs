@@ -800,6 +800,16 @@ fn remux<S: Source, R: Source, W: Write>(
         muxer.set_edits(index, edits?)?;
     }
 
+    for (index, k) in kept.iter().enumerate() {
+        let source = match k.input.checked_sub(1) {
+            Some(other) => other_movies.get(other).ok_or_else(overflow)?,
+            None => &movie,
+        };
+        if rounds_delay(source, k.track) {
+            muxer.round_delay(index)?;
+        }
+    }
+
     // The optional boxes of the kept streams and of the movie.
     let fragmented = movie.has_fragments();
     let sanitize = match options.metadata {
@@ -2640,6 +2650,45 @@ fn delay(movie: &Movie, k: &Kept<'_>, origin: Rational) -> Result<u64, Error> {
         .checked_sub(origin)
         .and_then(|delay| u64::try_from(delay).ok())
         .ok_or(unsupported("a stream that starts before the origin"))
+}
+
+/// Whether packet ordering counts a delay of `track` that ends between two
+/// of its ticks as the nearest one. Only in an unfragmented source where some
+/// audio or video has more than one media edit or an edit the packets do not
+/// apply, and only a track that needs no rounding once the source starts
+/// with its other streams. Every other inexact delay is refused.
+fn rounds_delay(movie: &Movie, track: &Track) -> bool {
+    let streams = || {
+        movie
+            .tracks
+            .iter()
+            .filter(|t| matches!(t.kind, TrackKind::Video | TrackKind::Audio))
+    };
+    if movie.has_fragments()
+        || streams().all(|t| matches!(t.edit_list, EditList::None | EditList::Simple { .. }))
+    {
+        return false;
+    }
+    let start = streams()
+        .filter(|t| t.edit_list != EditList::Unsupported)
+        .filter_map(|t| t.presentation(movie.timescale))
+        .map(|(start, _)| start)
+        .reduce(|a, b| if b.checked_lt(a) == Some(true) { b } else { a })
+        .filter(|start| start.num > 0);
+    let Some(start) = start else {
+        return track
+            .presentation_offset(movie.timescale)
+            .is_some_and(|delay| delay.den == 1);
+    };
+    let left = start
+        .num
+        .checked_mul(i128::from(track.timescale))
+        .and_then(|num| Rational::new(num, start.den))
+        .zip(track.rounded_presentation_offset(movie.timescale))
+        .and_then(|(first, own)| i128::from(own).checked_sub(first.round()))
+        .and_then(|left| left.checked_mul(i128::from(movie.timescale)))
+        .and_then(|left| left.checked_rem(i128::from(track.timescale)));
+    left == Some(0) || lcm(movie.timescale, track.timescale).is_some()
 }
 
 /// The edit list of a copied stream whose source's presentation moves

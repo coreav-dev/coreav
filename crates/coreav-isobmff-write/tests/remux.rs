@@ -899,7 +899,9 @@ fn mapped_input_policies_preserve_defaults_and_apply_source_timing_admission() {
     ambiguous.samples[0].offset = 4096;
     let mut trimmed = video(50, 25);
     trimmed.edits = vec![(100, 0, 0x10000)];
-    let malformed = [ambiguous, trimmed];
+    let mut inexact = video(50, 25);
+    inexact.edits = vec![(1, -1, 0x10000), (2000, 0, 0x10000)];
+    let malformed = [ambiguous, trimmed, inexact];
     for track in malformed {
         let bad = build(&file(vec![track, aac(95, false)]));
         for input in [0, 1] {
