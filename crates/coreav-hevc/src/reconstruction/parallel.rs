@@ -521,7 +521,7 @@ impl Frame {
             self.scratch.residual.len(),
             self.scratch.prediction.len(),
             self.scratch.output.len(),
-            self.scratch.scaling.len(),
+            self.scratch.scaling.values().len(),
             self.scratch.references.len(),
             first,
             second,
@@ -586,7 +586,7 @@ impl Frame {
         residual.copy_from_slice(&source.scratch.residual);
         prediction.copy_from_slice(&source.scratch.prediction);
         output.copy_from_slice(&source.scratch.output);
-        scaling.copy_from_slice(&source.scratch.scaling);
+        scaling.copy_from(&source.scratch.scaling);
         references.copy_from_slice(&source.scratch.references);
         for (target, source) in predictors.iter_mut().zip(&source.scratch.predictors) {
             target.copy_from_slice(source);

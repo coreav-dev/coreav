@@ -1,5 +1,8 @@
 use crate::{Error, Result, bits::Bits};
 
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod reference;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Initialization {
     I,
@@ -53,25 +56,26 @@ enum Phase {
 }
 
 pub(crate) struct Cabac<'a, 'b> {
-    input: Bits<'a>,
+    data: &'a [u8],
+    next: usize,
+    value: u64,
+    lookahead: u32,
     range: u16,
-    offset: u16,
-    last_bit: bool,
     phase: Phase,
     remaining_bin_budget: &'b mut u64,
 }
 
 impl<'a, 'b> Cabac<'a, 'b> {
+    /// Compares every observable field with the serial engine. A failed engine decodes nothing
+    /// more, so its interval is not observable.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn snapshot(&self) -> (usize, u16, u16, bool, u8, u64) {
-        (
-            self.position(),
-            self.range,
-            self.offset,
-            self.last_bit,
-            self.phase as u8,
-            *self.remaining_bin_budget,
-        )
+    pub(crate) fn agrees(&self, serial: &reference::Cabac<'_, '_>) -> bool {
+        let (position, range, offset, last_bit, phase, budget) = serial.snapshot();
+        self.position() == position
+            && self.phase as u8 == phase
+            && *self.remaining_bin_budget == budget
+            && (self.phase == Phase::Failed
+                || (self.range, self.offset(), self.last_bit()) == (range, offset, last_bit))
     }
 
     pub(crate) fn max_bins(bytes: usize) -> u64 {
@@ -83,10 +87,11 @@ impl<'a, 'b> Cabac<'a, 'b> {
 
     pub(crate) fn new(bytes: &'a [u8], remaining_bin_budget: &'b mut u64) -> Result<Self> {
         let mut decoder = Self {
-            input: Bits::new(bytes),
+            data: bytes,
+            next: 0,
+            value: 0,
+            lookahead: 0,
             range: 510,
-            offset: 0,
-            last_bit: false,
             phase: Phase::Active,
             remaining_bin_budget,
         };
@@ -95,7 +100,25 @@ impl<'a, 'b> Cabac<'a, 'b> {
     }
 
     pub(crate) fn position(&self) -> usize {
-        self.input.position()
+        self.next * 8 - self.lookahead as usize
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn offset(&self) -> u16 {
+        (self.value >> self.lookahead) as u16
+    }
+
+    #[cfg(test)]
+    fn set_offset(&mut self, offset: u16) {
+        let lookahead = self.value & ((1 << self.lookahead) - 1);
+        self.value = u64::from(offset) << self.lookahead | lookahead;
+    }
+
+    fn last_bit(&self) -> bool {
+        let last = self.position().wrapping_sub(1);
+        self.data
+            .get(last / 8)
+            .is_some_and(|byte| (byte >> (7 - last % 8)) & 1 != 0)
     }
 
     pub(crate) fn raw_bits(&mut self, width: u32) -> Result<u32> {
@@ -103,7 +126,9 @@ impl<'a, 'b> Cabac<'a, 'b> {
             self.phase = Phase::Failed;
             return Err(Error::InvalidData("cabac_raw_state"));
         }
-        let result = self.input.u(width);
+        let mut input = Bits::at(self.data, self.position());
+        let result = input.u(width);
+        self.seek(input.position());
         if result.is_err() {
             self.phase = Phase::Failed;
         }
@@ -115,9 +140,8 @@ impl<'a, 'b> Cabac<'a, 'b> {
             self.phase = Phase::Failed;
             return Err(Error::InvalidData("cabac_restart_state"));
         }
+        self.seek(self.position());
         self.range = 510;
-        self.offset = 0;
-        self.last_bit = false;
         let result = self.initialize();
         self.phase = if result.is_ok() {
             Phase::Active
@@ -127,125 +151,186 @@ impl<'a, 'b> Cabac<'a, 'b> {
         result
     }
 
+    fn seek(&mut self, position: usize) {
+        self.next = position.div_ceil(8);
+        self.lookahead = (self.next * 8 - position) as u32;
+        self.value = self
+            .next
+            .checked_sub(1)
+            .and_then(|last| self.data.get(last))
+            .map_or(0, |&byte| u64::from(byte) & ((1 << self.lookahead) - 1));
+    }
+
     fn initialize(&mut self) -> Result<()> {
-        for _ in 0..9 {
-            self.offset = (self.offset << 1) | self.read_bit()?;
-        }
-        if self.offset >= 510 {
+        self.refill();
+        let Some(lookahead) = self.lookahead.checked_sub(9) else {
+            return self.truncated();
+        };
+        self.lookahead = lookahead;
+        if self.value >> self.lookahead >= 510 {
             return Err(Error::InvalidData("cabac_initial_offset"));
         }
         Ok(())
     }
 
-    pub(crate) fn decision(&mut self, context: &mut Context) -> Result<bool> {
-        self.start_bin()?;
-        let result = self.decode_decision(context);
-        self.record(result)
+    /// Appends whole input bytes while the offset and its lookahead fit in 63 bits. Callers hold
+    /// fewer than [`BYPASS_WINDOW`] lookahead bits.
+    #[inline(never)]
+    fn refill(&mut self) {
+        let count = ((54 - self.lookahead) / 8) as usize;
+        let rest = self.data.get(self.next..).unwrap_or(&[]);
+        if let Some(word) = rest.first_chunk::<8>() {
+            self.value =
+                (self.value << (8 * count)) | (u64::from_be_bytes(*word) >> (64 - 8 * count));
+            self.next += count;
+            self.lookahead += 8 * count as u32;
+            return;
+        }
+        for &byte in rest.iter().take(count) {
+            self.value = (self.value << 8) | u64::from(byte);
+            self.next += 1;
+            self.lookahead += 8;
+        }
     }
 
+    pub(crate) fn decision(&mut self, context: &mut Context) -> Result<bool> {
+        self.decide(context)
+    }
+
+    #[inline(always)]
+    pub(crate) fn decide(&mut self, context: &mut Context) -> Result<bool> {
+        self.start_bin()?;
+        let state = context.state & 63;
+        let column = (self.range >> 6) as u8 & 3;
+        let lps_range = LPS_RANGES
+            .get(usize::from(state << 2 | column))
+            .map_or(0, |&range| u32::from(range));
+        let mps_range = u32::from(self.range) - lps_range;
+        let threshold = u64::from(mps_range) << self.lookahead;
+        let lps = self.value >= threshold;
+        let mask = u64::from(lps).wrapping_neg();
+        self.value -= threshold & mask;
+        self.renormalize(mps_range ^ ((mps_range ^ lps_range) & mask as u32))?;
+        let bin = context.mps ^ lps;
+        if let Some(next) = TRANSITIONS.get(usize::from(
+            state << 2 | u8::from(context.mps) << 1 | u8::from(lps),
+        )) {
+            *context = *next;
+        }
+        Ok(bin)
+    }
+
+    #[inline(always)]
     pub(crate) fn bypass(&mut self) -> Result<bool> {
         self.start_bin()?;
-        let result = self.decode_bypass();
-        self.record(result)
+        if self.lookahead == 0 {
+            self.refill();
+            if self.lookahead == 0 {
+                return self.truncated();
+            }
+        }
+        self.lookahead -= 1;
+        let threshold = u64::from(self.range) << self.lookahead;
+        let bin = self.value >= threshold;
+        self.value -= threshold & u64::from(bin).wrapping_neg();
+        Ok(bin)
+    }
+
+    /// Returns the next [`BYPASS_WINDOW`] bypass bins without consuming them, first bin highest,
+    /// or `None` when the engine has ended or fewer bits remain.
+    ///
+    /// Each bypass bin of 9.3.4.3.4 is one step of a long division, so the bins are the
+    /// quotient of the offset extended by as many bits and the range.
+    #[inline(always)]
+    pub(crate) fn bypass_window(&mut self) -> Option<u32> {
+        if self.lookahead < BYPASS_WINDOW {
+            self.refill();
+        }
+        let rest = self.lookahead.checked_sub(BYPASS_WINDOW)?;
+        if self.phase != Phase::Active {
+            return None;
+        }
+        Some((self.value >> rest) as u32 / u32::from(self.range).max(1))
+    }
+
+    /// Consumes the first `count` bins of a `window` from [`Self::bypass_window`], or nothing
+    /// when the bin budget does not cover them.
+    #[inline(always)]
+    pub(crate) fn consume_bypass(&mut self, window: u32, count: u32) -> bool {
+        let budget = self.remaining_bin_budget.checked_sub(u64::from(count));
+        let (Some(budget), Some(lookahead), Some(unused)) = (
+            budget,
+            self.lookahead.checked_sub(count),
+            BYPASS_WINDOW.checked_sub(count),
+        ) else {
+            return false;
+        };
+        *self.remaining_bin_budget = budget;
+        self.lookahead = lookahead;
+        self.value -= u64::from((window >> unused) * u32::from(self.range)) << lookahead;
+        true
     }
 
     pub(crate) fn terminate(&mut self) -> Result<bool> {
         self.start_bin()?;
-        let result = self.decode_terminate();
-        self.record(result)
-    }
-
-    fn start_bin(&mut self) -> Result<()> {
-        if self.phase != Phase::Active {
-            self.phase = Phase::Failed;
-            return Err(Error::InvalidData("cabac_ended"));
-        }
-        let Some(remaining) = self.remaining_bin_budget.checked_sub(1) else {
-            self.phase = Phase::Failed;
-            return Err(Error::Limit("cabac_bin_budget"));
-        };
-        *self.remaining_bin_budget = remaining;
-        Ok(())
-    }
-
-    fn record(&mut self, result: Result<bool>) -> Result<bool> {
-        if result.is_err() {
-            self.phase = Phase::Failed;
-        }
-        result
-    }
-
-    fn read_bit(&mut self) -> Result<u16> {
-        self.last_bit = self
-            .input
-            .flag()
-            .map_err(|_| Error::InvalidData("cabac_truncated"))?;
-        Ok(u16::from(self.last_bit))
-    }
-
-    fn decode_decision(&mut self, context: &mut Context) -> Result<bool> {
-        let column = usize::from((self.range >> 6) & 3);
-        let lps_range = RANGE_TAB_LPS
-            .get(usize::from(context.state))
-            .and_then(|row| row.get(column))
-            .copied()
-            .ok_or(Error::InvalidData("cabac_context"))?;
-        self.range -= u16::from(lps_range);
-        let lps = self.offset >= self.range;
-        if lps {
-            self.offset -= self.range;
-            self.range = u16::from(lps_range);
-        }
-        let bin = context.mps ^ lps;
-        let transitions = if lps { &TRANS_IDX_LPS } else { &TRANS_IDX_MPS };
-        let state = transitions
-            .get(usize::from(context.state))
-            .copied()
-            .ok_or(Error::InvalidData("cabac_context"))?;
-        self.renormalize()?;
-        if lps && context.state == 0 {
-            context.mps = !context.mps;
-        }
-        context.state = state;
-        Ok(bin)
-    }
-
-    fn renormalize(&mut self) -> Result<()> {
-        while self.range < 256 {
-            self.range <<= 1;
-            self.offset = (self.offset << 1) | self.read_bit()?;
-        }
-        if self.offset >= self.range {
-            return Err(Error::InvalidData("cabac_offset"));
-        }
-        Ok(())
-    }
-
-    fn decode_bypass(&mut self) -> Result<bool> {
-        self.offset = (self.offset << 1) | self.read_bit()?;
-        let bin = self.offset >= self.range;
-        if bin {
-            self.offset -= self.range;
-        }
-        if self.offset >= self.range {
-            return Err(Error::InvalidData("cabac_offset"));
-        }
-        Ok(bin)
-    }
-
-    fn decode_terminate(&mut self) -> Result<bool> {
         self.range -= 2;
-        if self.offset >= self.range {
-            if !self.last_bit {
+        if self.value >= u64::from(self.range) << self.lookahead {
+            if !self.last_bit() {
+                self.phase = Phase::Failed;
                 return Err(Error::InvalidData("cabac_termination_bit"));
             }
             self.phase = Phase::Terminated;
             return Ok(true);
         }
-        self.renormalize()?;
+        self.renormalize(u32::from(self.range))?;
         Ok(false)
     }
+
+    #[inline(always)]
+    fn start_bin(&mut self) -> Result<()> {
+        if self.phase != Phase::Active || *self.remaining_bin_budget == 0 {
+            return self.refuse();
+        }
+        *self.remaining_bin_budget -= 1;
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refuse(&mut self) -> Result<()> {
+        let error = if self.phase == Phase::Active {
+            Error::Limit("cabac_bin_budget")
+        } else {
+            Error::InvalidData("cabac_ended")
+        };
+        self.phase = Phase::Failed;
+        Err(error)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn truncated<T>(&mut self) -> Result<T> {
+        self.phase = Phase::Failed;
+        self.lookahead = 0;
+        Err(Error::InvalidData("cabac_truncated"))
+    }
+
+    #[inline(always)]
+    fn renormalize(&mut self, range: u32) -> Result<()> {
+        let shift = range.leading_zeros().saturating_sub(23);
+        if shift > self.lookahead {
+            self.refill();
+            if shift > self.lookahead {
+                return self.truncated();
+            }
+        }
+        self.lookahead -= shift;
+        self.range = (range << shift) as u16;
+        Ok(())
+    }
 }
+
+pub(crate) const BYPASS_WINDOW: u32 = 16;
 
 const RANGE_TAB_LPS: [[u8; 4]; 64] = [
     [128, 176, 208, 240],
@@ -326,6 +411,44 @@ const TRANS_IDX_MPS: [u8; 64] = [
     51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 62, 63,
 ];
 
+static LPS_RANGES: [u8; 256] = lps_ranges();
+
+/// Indexed by `state << 2 | mps << 1 | lps`.
+static TRANSITIONS: [Context; 256] = transitions();
+
+#[allow(clippy::indexing_slicing)]
+const fn lps_ranges() -> [u8; 256] {
+    let mut out = [0; 256];
+    let mut index = 0;
+    while index < out.len() {
+        out[index] = RANGE_TAB_LPS[index / 4][index % 4];
+        index += 1;
+    }
+    out
+}
+
+#[allow(clippy::indexing_slicing)]
+const fn transitions() -> [Context; 256] {
+    let mut out = [Context {
+        state: 0,
+        mps: false,
+    }; 256];
+    let mut index = 0;
+    while index < out.len() {
+        let (state, mps, lps) = (index / 4, index & 2 != 0, index & 1 != 0);
+        out[index] = Context {
+            state: if lps {
+                TRANS_IDX_LPS[state]
+            } else {
+                TRANS_IDX_MPS[state]
+            },
+            mps: mps ^ (lps && state == 0),
+        };
+        index += 1;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Cabac, Context, Initialization};
@@ -358,6 +481,83 @@ mod tests {
                 }
             }
             assert!(remaining > 0);
+        }
+    }
+
+    #[test]
+    fn every_operation_matches_the_serial_engine_through_errors_and_restarts() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..10_000u64 {
+            let bytes: Vec<u8> = (0..next() % 80)
+                .map(|_| if round % 3 == 0 { 0xfe } else { next() as u8 })
+                .collect();
+            let budget = if round % 5 == 0 { next() % 200 } else { 4000 };
+            let (mut fast_budget, mut serial_budget) = (budget, budget);
+            let (mut fast, mut serial) = match (
+                Cabac::new(&bytes, &mut fast_budget),
+                super::reference::Cabac::new(&bytes, &mut serial_budget),
+            ) {
+                (Ok(fast), Ok(serial)) => (fast, serial),
+                (fast, serial) => {
+                    assert_eq!(fast.err(), serial.err());
+                    continue;
+                }
+            };
+            let mut contexts = [Context::new(next() as u8, (next() % 52) as i32); 2];
+            loop {
+                let [a, b] = &mut contexts;
+                let choice = next() % 64;
+                let (x, y) = match choice {
+                    0 => (
+                        fast.terminate().map(u32::from),
+                        serial.terminate().map(u32::from),
+                    ),
+                    1..=20 => {
+                        let count = (choice % 16) as u32 + 1;
+                        let window = fast.bypass_window();
+                        match window {
+                            Some(window) if fast.consume_bypass(window, count) => (
+                                Ok(window >> (super::BYPASS_WINDOW - count)),
+                                (0..count).try_fold(0, |bins, _| {
+                                    Ok(bins << 1 | u32::from(serial.bypass()?))
+                                }),
+                            ),
+                            _ => (fast.bypass().map(u32::from), serial.bypass().map(u32::from)),
+                        }
+                    }
+                    21..=30 => (fast.bypass().map(u32::from), serial.bypass().map(u32::from)),
+                    _ => (
+                        fast.decision(a).map(u32::from),
+                        serial.decision(b).map(u32::from),
+                    ),
+                };
+                assert_eq!(x, y);
+                assert_eq!(a, b);
+                assert!(fast.agrees(&serial));
+                if x.is_err() {
+                    assert_eq!(fast.bypass(), serial.bypass());
+                    break;
+                }
+                if choice == 0 && x == Ok(1) {
+                    let width = (next() % 33) as u32;
+                    assert_eq!(fast.raw_bits(width), serial.raw_bits(width));
+                    let padding = (8 - fast.position() as u32 % 8) % 8;
+                    assert_eq!(fast.raw_bits(padding), serial.raw_bits(padding));
+                    assert_eq!(fast.position(), serial.position());
+                    let restarted = fast.restart();
+                    assert_eq!(restarted, serial.restart());
+                    if restarted.is_err() {
+                        break;
+                    }
+                    assert!(fast.agrees(&serial));
+                }
+            }
         }
     }
 
@@ -526,11 +726,11 @@ mod tests {
                         let mut budget = 1;
                         let mut engine = Cabac::new(&[0, 0, 0], &mut budget).unwrap();
                         engine.range = range;
-                        engine.offset = offset;
+                        engine.set_offset(offset);
                         let mut ctx = Context { state, mps };
                         assert_eq!(engine.decision(&mut ctx).unwrap(), mps ^ lps);
                         assert_eq!(engine.range, reduced_range << shift);
-                        assert_eq!(engine.offset, reduced_offset << shift);
+                        assert_eq!(engine.offset(), reduced_offset << shift);
                         assert_eq!(engine.position(), 9 + shift as usize);
                         assert_eq!(ctx.mps, mps ^ (lps && state == 0));
                         assert_eq!(
@@ -559,12 +759,12 @@ mod tests {
             mps: false,
         };
         assert_eq!(
-            (engine.range, engine.offset, engine.position()),
+            (engine.range, engine.offset(), engine.position()),
             (510, 271, 9)
         );
         assert_eq!(engine.decision(&mut ctx), Ok(true));
         assert_eq!(
-            (engine.range, engine.offset, engine.position()),
+            (engine.range, engine.offset(), engine.position()),
             (480, 2, 10)
         );
         assert_eq!(
@@ -576,12 +776,12 @@ mod tests {
         );
         assert_eq!(engine.bypass(), Ok(false));
         assert_eq!(
-            (engine.range, engine.offset, engine.position()),
+            (engine.range, engine.offset(), engine.position()),
             (480, 5, 11)
         );
         assert_eq!(engine.decision(&mut ctx), Ok(true));
         assert_eq!(
-            (engine.range, engine.offset, engine.position()),
+            (engine.range, engine.offset(), engine.position()),
             (480, 10, 12)
         );
         assert_eq!(
@@ -593,7 +793,7 @@ mod tests {
         );
         assert_eq!(engine.terminate(), Ok(false));
         assert_eq!(
-            (engine.range, engine.offset, engine.position()),
+            (engine.range, engine.offset(), engine.position()),
             (478, 10, 12)
         );
         assert_eq!(*engine.remaining_bin_budget, 0);
@@ -611,7 +811,7 @@ mod tests {
         }
         let mut budget = 0;
         let engine = Cabac::new(&[254, 128], &mut budget).unwrap();
-        assert_eq!(engine.offset, 509);
+        assert_eq!(engine.offset(), 509);
         assert_eq!(engine.position(), 9);
     }
 
@@ -639,7 +839,7 @@ mod tests {
             let mut engine = Cabac::new(&bytes, &mut budget).unwrap();
             assert_eq!(engine.bypass(), Ok(bin));
             assert_eq!(engine.range, 510);
-            assert_eq!(engine.offset, offset);
+            assert_eq!(engine.offset(), offset);
             assert_eq!(engine.position(), 10);
         }
     }
@@ -668,7 +868,7 @@ mod tests {
         };
         assert_eq!(engine.decision(&mut ctx), Ok(true));
         assert_eq!(
-            (engine.range, engine.offset, engine.position()),
+            (engine.range, engine.offset(), engine.position()),
             (256, 128, 16)
         );
         assert_eq!(
@@ -696,8 +896,8 @@ mod tests {
     fn truncated_renormalization_does_not_publish_a_context_transition() {
         let mut budget = 1;
         let mut engine = Cabac::new(&[0, 0], &mut budget).unwrap();
-        engine.input.skip(7).unwrap();
-        engine.offset = 270;
+        engine.seek(16);
+        engine.set_offset(270);
         let mut ctx = Context {
             state: 0,
             mps: false,
@@ -726,7 +926,7 @@ mod tests {
         let mut engine = Cabac::new(&[254, 128], &mut budget).unwrap();
         assert_eq!(engine.terminate(), Ok(true));
         assert_eq!(
-            (engine.range, engine.offset, engine.position()),
+            (engine.range, engine.offset(), engine.position()),
             (508, 509, 9)
         );
         assert_eq!(*engine.remaining_bin_budget, 2);
@@ -761,12 +961,12 @@ mod tests {
             assert_eq!(engine.terminate(), Ok(false));
             if range < 258 {
                 assert_eq!(
-                    (engine.range, engine.offset, engine.position()),
+                    (engine.range, engine.offset(), engine.position()),
                     ((range - 2) * 2, 1, 10)
                 );
             } else {
                 assert_eq!(
-                    (engine.range, engine.offset, engine.position()),
+                    (engine.range, engine.offset(), engine.position()),
                     (range - 2, 0, 9)
                 );
             }
@@ -787,7 +987,7 @@ mod tests {
             };
             assert_eq!(result, Err(Error::Limit("cabac_bin_budget")));
             assert_eq!(
-                (engine.range, engine.offset, engine.position()),
+                (engine.range, engine.offset(), engine.position()),
                 (510, 0, 9)
             );
             assert_eq!(ctx, before);
@@ -814,7 +1014,7 @@ mod tests {
         let saved_context = ctx;
         {
             let mut next = Cabac::new(&[0, 0], &mut budget).unwrap();
-            assert_eq!((next.range, next.offset, next.position()), (510, 0, 9));
+            assert_eq!((next.range, next.offset(), next.position()), (510, 0, 9));
             assert_eq!(next.decision(&mut ctx), Ok(true));
             assert_eq!(
                 ctx,
