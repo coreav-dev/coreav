@@ -112,6 +112,33 @@ impl Avx2 {
         Some(unsafe { satd_square(a, b, stride, width) })
     }
 
+    pub(crate) fn average_rows(
+        self,
+        out: &mut [u8],
+        out_stride: usize,
+        [a, b]: [&[u8]; 2],
+        stride: usize,
+        (width, height): (usize, usize),
+    ) -> Option<()> {
+        if !matches!(width, 4 | 8 | 16)
+            || !(1..=16).contains(&height)
+            || out_stride < width
+            || stride < width
+        {
+            return None;
+        }
+        let extent = |stride: usize| (height - 1).checked_mul(stride)?.checked_add(width);
+        let out = out.get_mut(..extent(out_stride)?)?;
+        let extent = extent(stride)?;
+        let sources = [a.get(..extent)?, b.get(..extent)?];
+        match width {
+            4 => unsafe { average_rows::<4>(out, out_stride, sources, stride, height) },
+            8 => unsafe { average_rows::<8>(out, out_stride, sources, stride, height) },
+            _ => unsafe { average_rows::<16>(out, out_stride, sources, stride, height) },
+        }
+        Some(())
+    }
+
     pub(crate) fn satd4(self, a: &[u8; 16], b: &[u8; 16]) -> u64 {
         unsafe { satd4(a, b) }
     }
@@ -124,6 +151,31 @@ impl Avx2 {
         let a = a.get(..extent)?;
         let b = b.get(..extent)?;
         Some(unsafe { ssd_square(a, b, stride, width) })
+    }
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn average_rows<const W: usize>(
+    out: &mut [u8],
+    out_stride: usize,
+    [a, b]: [&[u8]; 2],
+    stride: usize,
+    height: usize,
+) {
+    let (out, a, b) = (out.as_mut_ptr(), a.as_ptr(), b.as_ptr());
+    for y in 0..height {
+        unsafe {
+            let mean = _mm_avg_epu8(
+                rows(a.add(y * stride), 0, W, false),
+                rows(b.add(y * stride), 0, W, false),
+            );
+            let out = out.add(y * out_stride);
+            match W {
+                4 => out.cast::<i32>().write_unaligned(_mm_cvtsi128_si32(mean)),
+                8 => _mm_storel_epi64(out.cast(), mean),
+                _ => _mm_storeu_si128(out.cast(), mean),
+            }
+        }
     }
 }
 
@@ -402,9 +454,28 @@ mod tests {
             unsafe { std::slice::from_raw_parts(self.0.add(DATA - len), len) }
         }
 
+        fn tail_mut(&mut self, len: usize) -> &mut [u8] {
+            assert!(len <= DATA);
+            unsafe { std::slice::from_raw_parts_mut(self.0.add(DATA - len), len) }
+        }
+
+        fn head_mut(&mut self, len: usize) -> &mut [u8] {
+            assert!(len <= DATA);
+            unsafe { std::slice::from_raw_parts_mut(self.0, len) }
+        }
+
         fn head(&self, len: usize) -> &[u8] {
             assert!(len <= DATA);
             unsafe { std::slice::from_raw_parts(self.0, len) }
+        }
+
+        fn words(&mut self, tail: bool) -> &mut [i32; 16] {
+            let at = if tail {
+                DATA - size_of::<[i32; 16]>()
+            } else {
+                0
+            };
+            unsafe { &mut *self.0.add(at).cast() }
         }
     }
 
@@ -423,6 +494,36 @@ mod tests {
             self.0 ^= self.0 << 17;
             self.0
         }
+
+        fn below(&mut self, n: u64) -> u64 {
+            (self.next() >> 16) % n
+        }
+    }
+
+    /// `rows` with the residual of `levels` added, from the scalar inverse
+    /// transform.
+    fn reconstructed(
+        levels: &[i32; 16],
+        scale: &[i32; 16],
+        dc: Option<i32>,
+        rows: [u32; 4],
+    ) -> Option<[u32; 4]> {
+        let mut scaled: [i32; 16] = std::array::from_fn(|i| levels[i].wrapping_mul(scale[i]));
+        if scaled.iter().any(|&c| i16::try_from(c).is_err()) {
+            return None;
+        }
+        if let Some(dc) = dc {
+            scaled[0] = dc;
+        }
+        if scaled == [0; 16] {
+            return Some(rows);
+        }
+        let residual = crate::transform::inverse_scalar(scaled)?;
+        let mut samples = rows.map(u32::to_ne_bytes);
+        for (sample, r) in samples.as_flattened_mut().iter_mut().zip(residual) {
+            *sample = (i32::from(*sample) + ((r + 32) >> 6)).clamp(0, 255) as u8;
+        }
+        Some(samples.map(u32::from_ne_bytes))
     }
 
     fn naive(s: &[u8], ss: usize, c: &[u8], cs: usize, w: usize, h: usize) -> u64 {
@@ -845,6 +946,134 @@ mod tests {
         assert_eq!(simd.forward_blocks::<8, 16>(a, b, 0, 16), None);
         assert_eq!(simd.forward_blocks::<16, 16>(a, b, usize::MAX, 16), None);
         assert_eq!(simd.forward_blocks::<16, 16>(a, b, 0, usize::MAX / 2), None);
+    }
+
+    #[test]
+    fn average_rows_stay_in_checked_extents_next_to_guard_pages() {
+        let Some(simd) = avx2() else {
+            return;
+        };
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        let mut out = Fence::new();
+        let mut first = Fence::new();
+        let mut second = Fence::new();
+        first.fill(|| rng.next() as u8);
+        second.fill(|| rng.next() as u8);
+        for width in [0, 3, 4, 8, 12, 16] {
+            for height in 0..=17 {
+                for (out_stride, stride) in [
+                    (width, width),
+                    (21, 80),
+                    (32, 17),
+                    (width, 3),
+                    (3, width),
+                    (21, usize::MAX),
+                ] {
+                    let extent = |stride| {
+                        extent(height, stride, width)
+                            .filter(|&len| len <= DATA)
+                            .unwrap_or(400)
+                    };
+                    let (written, read) = (extent(out_stride), extent(stride));
+                    for short in 0..4 {
+                        let len =
+                            |k: usize, len: usize| len.saturating_sub(usize::from(short == k));
+                        let (written, a, b) = (len(1, written), len(2, read), len(3, read));
+                        let shape = (width, height);
+                        let check = |out: &mut [u8], sources: [&[u8]; 2]| {
+                            out.fill(0xa5);
+                            let mut want = out.to_vec();
+                            let scalar = crate::kernels::average_rows_scalar(
+                                &mut want, out_stride, sources, stride, shape,
+                            );
+                            let got = simd.average_rows(out, out_stride, sources, stride, shape);
+                            assert_eq!(got, scalar.ok(), "{shape:?} {out_stride} {stride} {short}");
+                            assert_eq!(out, want, "{shape:?} {out_stride} {stride} {short}");
+                        };
+                        check(out.tail_mut(written), [first.tail(a), second.tail(b)]);
+                        check(out.head_mut(written), [first.head(a), second.head(b)]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reconstruction_matches_the_scalar_transform_next_to_guard_pages() {
+        let Some(simd) = avx2() else {
+            return;
+        };
+        let mut rng = Rng(0x0f1e_2d3c_4b5a_6978);
+        let (mut coefficients, mut factors) = (Fence::new(), Fence::new());
+        let mut outcomes = [0u64; 3];
+        for round in 0..200_000u64 {
+            let tail = round % 2 == 0;
+            let (levels, scale) = (coefficients.words(tail), factors.words(tail));
+            let unit = rng.below(3) == 0;
+            let bound =
+                [1u64, 3, 40, 255, 1023, 4095, 8191, 16383, 32768, 33000][rng.below(10) as usize];
+            let dense = 1 + rng.below(16);
+            for (level, factor) in levels.iter_mut().zip(scale.iter_mut()) {
+                *factor = if unit {
+                    1
+                } else {
+                    [10, 13, 16, 20, 29, 160, 928, 7424, 65536, i32::MAX][rng.below(10) as usize]
+                };
+                *level = if rng.below(16) >= dense {
+                    0
+                } else if !unit && rng.below(30) == 0 {
+                    rng.next() as i32
+                } else {
+                    let value = rng.below(2 * bound + 1) as i32 - bound as i32;
+                    value / (*factor).clamp(1, 9000)
+                };
+            }
+            if round % 97 == 0 {
+                levels[rng.below(16) as usize] = [
+                    i32::MIN,
+                    i32::MAX,
+                    -32769,
+                    -32768,
+                    32735,
+                    32736,
+                    32767,
+                    32768,
+                    65536,
+                ][rng.below(9) as usize];
+            }
+            let dc = match rng.below(5) {
+                0 => Some(0),
+                1 => Some(
+                    [
+                        i32::MIN,
+                        i32::MAX,
+                        -32769,
+                        -32768,
+                        32735,
+                        32736,
+                        32767,
+                        32768,
+                        65536,
+                    ][rng.below(9) as usize],
+                ),
+                2 => Some(rng.below(2 * bound + 1) as i32 - bound as i32),
+                _ => None,
+            };
+            let rows = std::array::from_fn(|_| match rng.below(4) {
+                0 => 0,
+                1 => u32::MAX,
+                _ => rng.next() as u32,
+            });
+            let want = reconstructed(levels, scale, dc, rows);
+            let got = simd.reconstruct(levels, scale, dc, rows);
+            assert_eq!(got, want, "{levels:?} {scale:?} {dc:?} {rows:?}");
+            outcomes[match want {
+                None => 0,
+                Some(out) if out == rows => 1,
+                Some(_) => 2,
+            }] += 1;
+        }
+        assert!(outcomes.iter().all(|&n| n > 5_000), "{outcomes:?}");
     }
 
     #[test]

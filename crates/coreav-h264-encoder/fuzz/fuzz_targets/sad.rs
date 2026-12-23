@@ -133,6 +133,7 @@ fn averaged(data: &[u8]) {
     let pair = |k: usize| [&blocks[2 * k][..], &blocks[2 * k + 1][..]];
     let candidates = [pair(0), pair(1), pair(2), pair(3)];
     let admitted = matches!(width, 4 | 8 | 16) && (1..=16).contains(&height) && short == 8;
+    average_rows(candidates, stride, (width, height));
     let want: Result<[u64; 4]> = if admitted {
         Ok(candidates.map(|[a, b]| {
             (0..height)
@@ -157,5 +158,30 @@ fn averaged(data: &[u8]) {
             simd.sad_x4_avg(&source, source_stride, candidates, stride, (width, height)),
             want.ok()
         );
+    }
+}
+
+fn average_rows(candidates: [[&[u8]; 2]; 4], stride: usize, shape: (usize, usize)) {
+    let (width, height) = shape;
+    let out_stride = width + 5;
+    let len = height.saturating_sub(1) * out_stride + width;
+    for sources in candidates {
+        let mut want = vec![0; len];
+        let scalar = kernels::average_rows_scalar(&mut want, out_stride, sources, stride, shape);
+        let mut out = vec![0; len];
+        assert_eq!(
+            kernels::average_rows(&mut out, out_stride, sources, stride, shape),
+            scalar
+        );
+        assert_eq!(out, want);
+        #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+        if let Some(simd) = simd::Avx2::detect() {
+            let mut out = vec![0; len];
+            assert_eq!(
+                simd.average_rows(&mut out, out_stride, sources, stride, shape),
+                scalar.ok()
+            );
+            assert_eq!(out, want);
+        }
     }
 }
