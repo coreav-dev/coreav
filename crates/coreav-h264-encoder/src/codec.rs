@@ -508,14 +508,35 @@ impl IntraWeight {
         }
     }
 
+    /// The weight of a bit against a sum of absolute transformed differences.
+    fn satd(self) -> Result<SatdWeight> {
+        Ok(SatdWeight {
+            weight: if self.compact {
+                1 << (self.qp / 6)
+            } else {
+                t::absolute_rate_weight(self.qp)?
+            },
+            compact: self.compact,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SatdWeight {
+    /// Of a bit when `compact`, otherwise a [`t::absolute_rate_weight`].
+    weight: u64,
+    compact: bool,
+}
+
+impl SatdWeight {
     /// The rate `rate` in 1/256 bit in the units of a sum of absolute
     /// transformed differences.
-    fn satd(self, rate: u32) -> Result<u64> {
+    fn cost(self, rate: u32) -> u64 {
         if self.compact {
             let unit = u64::from(cabac::BIT);
-            Ok(((u64::from(rate) << (self.qp / 6)) + unit / 2) / unit)
+            (self.weight * u64::from(rate) + unit / 2) / unit
         } else {
-            Ok(satd_rate(t::absolute_rate_weight(self.qp)?, rate))
+            satd_rate(self.weight, rate)
         }
     }
 }
@@ -958,6 +979,7 @@ impl Luma {
             compact: compact || trials == Trials::Every,
         }
         .squared()?;
+        let satd = weight.satd()?;
         let mut cheap_score = 0;
         let neighbours = cabac::Neighbours {
             left: left.map(|n| &n.cabac),
@@ -982,7 +1004,7 @@ impl Luma {
                 rate.intra4_mode(mode, predicted);
                 *slot = (
                     crate::kernels::satd4(&original, &samples.predict(mode))?
-                        + weight.satd(rate.rate)?,
+                        + satd.cost(rate.rate),
                     mode,
                 );
             }
@@ -1779,7 +1801,7 @@ impl Decision<'_> {
             if legal(mode, 8, a) {
                 let mut rate = self.contexts.estimate();
                 rate.chroma_mode(mode, self.context.cabac());
-                let mut score = self.intra_weight().satd(rate.rate)?;
+                let mut score = self.intra_weight().satd()?.cost(rate.rate);
                 for (tile, source) in scratch.chroma.tiles.iter_mut().zip(self.csources) {
                     tile.prediction(0, 0, 8, a, mode)?;
                     score += tile.satd(source, 0, 0, 8)?;
