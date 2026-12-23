@@ -410,26 +410,20 @@ impl Contexts {
 
     /// The rate of the motion vector difference (`x`, `y`) whose components
     /// have the ctxIdxInc `increments` for their first bins.
+    #[cfg(test)]
     pub(super) fn motion_rate(&self, increments: [usize; 2], x: i32, y: i32) -> u32 {
-        let [a, b] = increments;
-        self.mvd_rate(0, a, x) + self.mvd_rate(1, b, y)
+        self.motion_rates(increments).rate(x, y)
     }
 
-    /// The rate of mvd_l0 `value` of `component` whose first bin has
-    /// ctxIdxInc `inc`. Only [`Residual`] adapts these states, and it leaves
-    /// the mvd contexts at their initial states.
-    fn mvd_rate(&self, component: usize, inc: usize, value: i32) -> u32 {
-        let Some(row) = self.mvd.get(component).and_then(|rows| rows.get(inc)) else {
-            return 0;
-        };
-        let abs = value.unsigned_abs();
-        match row.get(abs as usize) {
-            Some(&rate) => rate,
-            None => {
-                row.last().copied().unwrap_or(0)
-                    + (golomb_bins(abs - 9, 3) - golomb_bins(0, 3)) * BIT
-            }
-        }
+    /// The rates of motion vector differences whose components have the
+    /// ctxIdxInc `increments` for their first bins. Only [`Residual`] adapts
+    /// these states, and it leaves the mvd contexts at their initial states.
+    pub(super) fn motion_rates(&self, increments: [usize; 2]) -> MotionRates<'_> {
+        MotionRates([0, 1].map(|component| {
+            self.mvd
+                .get(component)
+                .and_then(|rows| rows.get(increments.get(component).copied()?))
+        }))
     }
 
     /// A sink that adapts these states to the residual bins coded into it,
@@ -437,6 +431,30 @@ impl Contexts {
     /// its state.
     pub(super) fn residual(&mut self) -> Residual<'_> {
         Residual(self)
+    }
+}
+
+/// The rates of [`Contexts::motion_rate`] for one pair of ctxIdxInc.
+#[derive(Clone, Copy)]
+pub(super) struct MotionRates<'a>([Option<&'a [u32; 10]>; 2]);
+
+impl MotionRates<'_> {
+    pub(super) fn rate(self, x: i32, y: i32) -> u32 {
+        let [a, b] = self.0;
+        mvd_row_rate(a, x) + mvd_row_rate(b, y)
+    }
+}
+
+fn mvd_row_rate(row: Option<&[u32; 10]>, value: i32) -> u32 {
+    let Some(row) = row else {
+        return 0;
+    };
+    let abs = value.unsigned_abs();
+    match row.get(abs as usize) {
+        Some(&rate) => rate,
+        None => {
+            row.last().copied().unwrap_or(0) + (golomb_bins(abs - 9, 3) - golomb_bins(0, 3)) * BIT
+        }
     }
 }
 
@@ -552,7 +570,13 @@ impl Bins for Estimate<'_> {
 
     fn mvd(&mut self, base: usize, value: i32, inc: usize) {
         let component = usize::from(base != MVD[0]);
-        self.rate += self.contexts.mvd_rate(component, inc, value);
+        self.rate += mvd_row_rate(
+            self.contexts
+                .mvd
+                .get(component)
+                .and_then(|rows| rows.get(inc)),
+            value,
+        );
     }
 
     fn coefficients(&mut self, category: Category, levels: &[i32]) {
