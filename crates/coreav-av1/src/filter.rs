@@ -95,15 +95,7 @@ pub(crate) fn postfilter(
     blocks: &FrameBlocks,
     samples: Samples,
 ) -> Result<Samples> {
-    let c = &seq.color;
-    let f = Frame {
-        hdr,
-        blocks,
-        bit_depth: BitDepth::from_bits(c.bit_depth).ok_or(Error::Invalid("BitDepth"))?,
-        sub_x: usize::from(c.subsampling_x),
-        sub_y: usize::from(c.subsampling_y),
-        num_planes: c.num_planes(),
-    };
+    let f = Frame::new(seq, hdr, blocks)?;
     Ok(match samples {
         Samples::Eight(planes) => Samples::Eight(f.filter(planes)?),
         Samples::High(planes) => Samples::High(f.filter(planes)?),
@@ -118,6 +110,7 @@ struct Frame<'a> {
     sub_x: usize,
     sub_y: usize,
     num_planes: usize,
+    buffers: BufferRows,
 }
 
 const GRAIN_ERROR: Error = Error::Invalid("film grain synthesis reads samples outside the frame");
@@ -129,7 +122,20 @@ const FILTER_ERROR: Error = Error::Invalid("an in-loop filter reads samples outs
 const STRIPE_HEIGHT: usize = 64;
 const STRIPE_OFFSET: usize = 8;
 
-impl Frame<'_> {
+impl<'a> Frame<'a> {
+    fn new(seq: &SequenceHeader, hdr: &'a FrameHeader, blocks: &'a FrameBlocks) -> Result<Self> {
+        let c = &seq.color;
+        Ok(Frame {
+            hdr,
+            blocks,
+            bit_depth: BitDepth::from_bits(c.bit_depth).ok_or(Error::Invalid("BitDepth"))?,
+            sub_x: usize::from(c.subsampling_x),
+            sub_y: usize::from(c.subsampling_y),
+            num_planes: c.num_planes(),
+            buffers: BufferRows::new(seq, hdr),
+        })
+    }
+
     fn filter<P: Pixel>(&self, curr: Planes<P>) -> Result<Planes<P>> {
         #[cfg(test)]
         let at_once = FilterRows::new(self, curr.clone())?.finish()?;
@@ -627,11 +633,45 @@ const EDGE_ROWS: usize = 4;
 /// the 8 the one before it kept back, and 2 on each side.
 const BAND_ROWS: usize = 76;
 
-/// At least as many luma rows as the buffers of [`FilterRows`] hold in the
-/// filtering of a frame `rows` luma rows high, a multiple of 64.
-pub(crate) fn buffered_rows(rows: u64) -> u64 {
-    // Chroma rows count twice when they are half as many.
-    2 * (2 * BAND_ROWS as u64 + rows / STRIPE_HEIGHT as u64 * EDGE_ROWS as u64)
+/// How many rows of each plane `band`, `edges` and `stripe` have room for.
+#[derive(Clone, Copy)]
+struct BufferRows {
+    band: usize,
+    edges: usize,
+    stripe: usize,
+}
+
+impl BufferRows {
+    /// Room only for what the filters of the frame use. CDEF filters no
+    /// block when `read_cdef` reads none (5.11.56).
+    fn new(seq: &SequenceHeader, hdr: &FrameHeader) -> BufferRows {
+        let cdef = seq.enable_cdef && !hdr.coded_lossless && !hdr.allow_intrabc;
+        let restored = hdr
+            .loop_restoration
+            .types
+            .iter()
+            .any(|&t| t != RestorationType::None);
+        let stripes = (hdr.size.mi_rows as usize * MI_SIZE).div_ceil(STRIPE_HEIGHT);
+        BufferRows {
+            band: if cdef { BAND_ROWS } else { 0 },
+            edges: if restored { stripes * EDGE_ROWS } else { 0 },
+            stripe: if restored { BAND_ROWS } else { 0 },
+        }
+    }
+}
+
+/// The bytes the in-loop filters of a frame allocate: the rows they buffer
+/// and the upscaled frame.
+pub(crate) fn filter_bytes(seq: &SequenceHeader, hdr: &FrameHeader) -> u64 {
+    let rows = BufferRows::new(seq, hdr);
+    let upscaled = if hdr.size.use_superres {
+        Samples::bytes_for(seq, hdr)
+    } else {
+        0
+    };
+    Samples::row_bytes(seq, hdr)
+        .saturating_mul((rows.band + rows.edges + rows.stripe) as u64)
+        .saturating_add(upscaled)
 }
 
 impl<'a, P: Pixel> FilterRows<'a, P> {
@@ -659,13 +699,11 @@ impl<'a, P: Pixel> FilterRows<'a, P> {
             }
         }
         let filtered = upscaled.as_ref().unwrap_or(&curr);
-        let restored = units.iter().any(Option::is_some);
-        let edge_rows = at(&filtered.sizes(), 0).1 / STRIPE_HEIGHT * EDGE_ROWS;
         Ok(FilterRows {
             f,
-            band: Band::new(&curr, BAND_ROWS)?,
-            edges: Band::new(filtered, if restored { edge_rows } else { 0 })?,
-            stripe: Band::new(filtered, BAND_ROWS)?,
+            band: Band::new(&curr, f.buffers.band)?,
+            edges: Band::new(filtered, f.buffers.edges)?,
+            stripe: Band::new(filtered, f.buffers.stripe)?,
             curr,
             upscaled,
             units,
@@ -898,5 +936,53 @@ impl<'a, P: Pixel> FilterRows<'a, P> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::frame_bytes;
+    use crate::tile::tests::random_streams::frames;
+
+    fn allocated<P: Pixel>(f: &Frame<'_>, planes: Planes<P>) -> u64 {
+        let rows = FilterRows::new(f, planes).unwrap();
+        let buffered: usize = [&rows.band, &rows.edges, &rows.stripe]
+            .iter()
+            .flat_map(|b| &b.data)
+            .map(|d| d.capacity() * size_of::<P>())
+            .sum();
+        buffered as u64 + rows.upscaled.map_or(0, |u| u.bytes())
+    }
+
+    #[test]
+    fn the_budget_covers_the_filters_and_the_grain_copy() {
+        let (mut none, mut buffered, mut upscaled, mut grained) = (0, 0, 0, 0);
+        for frame in frames(21, 200) {
+            let (seq, hdr) = (&frame.seq, &frame.hdr);
+            let sub = (
+                usize::from(seq.color.subsampling_x),
+                usize::from(seq.color.subsampling_y),
+            );
+            let blocks = FrameBlocks::new(hdr, sub).unwrap();
+            let f = Frame::new(seq, hdr, &blocks).unwrap();
+            let samples = Samples::new(seq, hdr).unwrap();
+            let own = samples.bytes();
+            let filters = match samples {
+                Samples::Eight(planes) => allocated(&f, planes),
+                Samples::High(planes) => allocated(&f, planes),
+            };
+            assert!(filter_bytes(seq, hdr) >= filters);
+            let charged = frame_bytes(seq, hdr);
+            assert!(charged >= own + filters, "{charged} {own} {filters}");
+            none += usize::from(filter_bytes(seq, hdr) == 0);
+            buffered += usize::from(filters > 0);
+            upscaled += usize::from(hdr.size.use_superres);
+            if seq.film_grain_params_present {
+                grained += 1;
+                assert!(charged >= 2 * own);
+            }
+        }
+        assert!(none > 0 && buffered > 0 && upscaled > 0 && grained > 0);
     }
 }

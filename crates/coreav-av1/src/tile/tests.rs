@@ -20,7 +20,7 @@ use crate::symbol::{SymbolDecoder, Symbols};
 
 mod adversarial;
 mod inter_streams;
-mod random_streams;
+pub(crate) mod random_streams;
 mod screen_content;
 
 /// Decodes the tile `tile_num` of a frame that reads no reference frame,

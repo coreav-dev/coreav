@@ -65,7 +65,7 @@ impl<P: Pixel> Planes<P> {
     }
 
     /// The bytes of the samples.
-    fn bytes(&self) -> u64 {
+    pub(crate) fn bytes(&self) -> u64 {
         let samples: usize = self.data.iter().map(Vec::len).sum();
         samples as u64 * size_of::<P>() as u64
     }
@@ -210,6 +210,21 @@ impl Samples {
             Samples::Eight(planes) => planes.bytes(),
             Samples::High(planes) => planes.bytes(),
         }
+    }
+
+    /// The bytes of one row of every plane of a frame of `hdr`, upscaled when
+    /// that makes them longer.
+    pub(crate) fn row_bytes(seq: &SequenceHeader, hdr: &FrameHeader) -> u64 {
+        let w = (u64::from(hdr.size.mi_cols) * MI_SIZE as u64)
+            .max(u64::from(hdr.size.upscaled_width))
+            .next_multiple_of(64);
+        let c = &seq.color;
+        let chroma = if c.num_planes() > 1 {
+            2 * (w >> u8::from(c.subsampling_x))
+        } else {
+            0
+        };
+        (w + chroma) * if c.bit_depth == 8 { 1 } else { 2 }
     }
 
     /// The bytes of the samples [`Samples::new`] allocates for a frame of

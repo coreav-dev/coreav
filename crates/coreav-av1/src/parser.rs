@@ -8,7 +8,7 @@ use crate::bits::BitReader;
 use crate::blocks::FrameBlocks;
 use crate::cdf::Cdfs;
 use crate::error::{Error, Result};
-use crate::filter::{add_film_grain, buffered_rows, postfilter};
+use crate::filter::{add_film_grain, filter_bytes, postfilter};
 use crate::frame::{Context, FrameHeader, FrameType, PRIMARY_REF_NONE};
 use crate::limits::Limits;
 use crate::metadata::Metadata;
@@ -19,7 +19,6 @@ use crate::recon::Samples;
 use crate::refs::{FrameReferences, NUM_REF_FRAMES, RefSlot, RefSlots, Reference, Stored};
 use crate::sequence::SequenceHeader;
 use crate::symbol::SymbolDecoder;
-use crate::tables::MI_SIZE;
 use crate::tile::{TileFrame, decode_tile};
 use crate::trace::Element;
 
@@ -813,10 +812,6 @@ fn finish(
 /// or with the copy of a shown frame that film grain is added to (7.18.3).
 pub(crate) fn frame_bytes(sequence: &SequenceHeader, header: &FrameHeader) -> u64 {
     let samples = Samples::bytes_for(sequence, header);
-    let rows = (u64::from(header.size.mi_rows) * MI_SIZE as u64).next_multiple_of(64);
-    let filtering = (samples / rows.max(1))
-        .saturating_mul(buffered_rows(rows))
-        .saturating_add(if header.size.use_superres { samples } else { 0 });
     let grain = if sequence.film_grain_params_present {
         samples
     } else {
@@ -835,7 +830,7 @@ pub(crate) fn frame_bytes(sequence: &SequenceHeader, header: &FrameHeader) -> u6
         0
     };
     samples
-        .saturating_add(filtering.max(grain))
+        .saturating_add(filter_bytes(sequence, header).max(grain))
         .saturating_add(blocks)
         .saturating_add(motion_field)
         .saturating_add(segment_ids)

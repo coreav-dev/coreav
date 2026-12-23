@@ -729,9 +729,9 @@ pub(super) fn with_trailing(fields: &[(u32, u32)]) -> Vec<u8> {
 /// OBUs), its encoded tiles and the samples their encoding reconstructed.
 /// `None` when the configuration is one the stream cannot carry or its
 /// samples break a range requirement.
-struct Frame {
-    seq: SequenceHeader,
-    hdr: FrameHeader,
+pub(crate) struct Frame {
+    pub(crate) seq: SequenceHeader,
+    pub(crate) hdr: FrameHeader,
     stream: Vec<u8>,
     tiles: Vec<Vec<u8>>,
     samples: Samples,
@@ -877,7 +877,7 @@ fn encode_tile(
 }
 
 /// `count` random frames from `seed`.
-fn frames(seed: u64, count: usize) -> Vec<Frame> {
+pub(crate) fn frames(seed: u64, count: usize) -> Vec<Frame> {
     let mut rng = Rng(0x5eed_0000_0000_0001 ^ seed.wrapping_mul(0x9e37_79b9));
     let mut made = Vec::new();
     let mut tries = 0;
