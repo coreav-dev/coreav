@@ -104,6 +104,14 @@ class Frames(unittest.TestCase):
         self.assertEqual(len(av1_conformance.compare_frames(a, [(8, 8, 'yuv420p', 'y')])), 1)
 
 
+class Oracle(unittest.TestCase):
+    def test_the_neutral_color_keeps_identity_matrix_coefficients(self):
+        self.assertNotIn('matrix_coefficients', av1_conformance.neutral_color(True)[1])
+        self.assertIn('matrix_coefficients=2', av1_conformance.neutral_color(False)[1])
+        for identity in (True, False):
+            self.assertIn('color_range=pc', av1_conformance.neutral_color(identity)[1])
+
+
 class Report(unittest.TestCase):
     def report(self, results, divergences):
         with tempfile.TemporaryDirectory() as d:

@@ -294,21 +294,26 @@ def pixel_format(bit_depth, ssx, ssy, mono, matrix):
     return f'yuv{layout}p{suffix}'
 
 
-# The color description of each sequence header set to "unspecified": the
-# samples are decoded the same (of the three, only film grain synthesis
-# reads one value, MC_IDENTITY, and a stream with it is never rewritten),
-# but FFmpeg's command line then needs no conversion between color spaces
-# it cannot convert.
-UNSPECIFIED_COLOR = ['-bsf:v', 'av1_metadata=color_primaries=2:transfer_characteristics=2:matrix_coefficients=2']
+def neutral_color(identity_matrix):
+    """A bitstream filter that sets the color description of each sequence
+    header to unspecified, keeping identity matrix coefficients, and the
+    color range to full. The samples decode the same: of these values the
+    decoding process reads only MC_IDENTITY (film grain, 7.18.3.5). FFmpeg's
+    command line then needs no conversion between color spaces or ranges it
+    cannot convert."""
+    values = 'color_primaries=2:transfer_characteristics=2:color_range=pc'
+    if not identity_matrix:
+        values += ':matrix_coefficients=2'
+    return ['-bsf:v', f'av1_metadata={values}']
 
 
-def oracle_frames(ffmpeg, stream, options, unspecified_color=False, square_pixels=False):
+def oracle_frames(ffmpeg, stream, options, color=(), square_pixels=False):
     """The oracle's output frames: `(width, height, pixel format, MD5)`,
     or None and the end of its error output."""
     decoder = ['-oppoint', str(options['operating_point']), '-alllayers', str(int(options['all_layers'])),
                '-f', 'av1' if options['annexb'] else 'obu']
     md5s = subprocess.run([str(ffmpeg), '-hide_banner', '-nostdin', '-loglevel', 'error', *decoder,
-                           *(UNSPECIFIED_COLOR if unspecified_color else []), '-i', str(stream), '-map', '0:v:0',
+                           *color, '-i', str(stream), '-map', '0:v:0',
                            *(['-vf', 'setsar=1'] if square_pixels else []),
                            '-fps_mode', 'passthrough', '-noautoscale', '-f', 'framemd5', '-'],
                           capture_output=True, timeout=TIMEOUT)
@@ -337,8 +342,8 @@ def oracle_error(stderr):
 def oracle_segments(ffmpeg, path, options, changes, identity_matrix):
     """The oracle's output frames, decoding the stream in pieces cut where
     the format changes, which one FFmpeg output cannot follow; a piece that
-    fails is decoded again with an unspecified color description unless a
-    frame has identity matrix coefficients."""
+    fails is decoded again with square pixels, then also with a neutral
+    color description (neutral_color)."""
     frames = []
     pieces = segments(path.read_bytes(), options['annexb'], changes) if changes else [None]
     for i, piece in enumerate(pieces):
@@ -348,8 +353,8 @@ def oracle_segments(ffmpeg, path, options, changes, identity_matrix):
         theirs, error = oracle_frames(ffmpeg, part, options)
         if theirs is None:
             theirs, error = oracle_frames(ffmpeg, part, options, square_pixels=True)
-        if theirs is None and not identity_matrix:
-            theirs, error = oracle_frames(ffmpeg, part, options, unspecified_color=True, square_pixels=True)
+        if theirs is None:
+            theirs, error = oracle_frames(ffmpeg, part, options, neutral_color(identity_matrix), square_pixels=True)
         if piece is not None:
             part.unlink()
         if theirs is None:
