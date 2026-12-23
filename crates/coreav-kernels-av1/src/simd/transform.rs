@@ -373,7 +373,7 @@ impl<const N: usize> Longs<N> {
 /// the high halves of 8 vectors.
 #[inline]
 #[target_feature(enable = "avx2")]
-fn transpose8_halves(mut rows: [__m256i; 8]) -> [__m256i; 8] {
+pub(super) fn transpose8_halves(mut rows: [__m256i; 8]) -> [__m256i; 8] {
     // Interleaving each row with the one 4 below turns the 6 bits of an
     // element's place, 3 of the row then 3 of the column, by one bit.
     for _ in 0..3 {
@@ -396,7 +396,7 @@ fn transpose8_halves(mut rows: [__m256i; 8]) -> [__m256i; 8] {
 /// rows are `top` and `bottom`.
 #[inline]
 #[target_feature(enable = "avx2")]
-fn transpose16([top, bottom]: [[__m256i; 8]; 2]) -> [[__m256i; 8]; 2] {
+pub(super) fn transpose16([top, bottom]: [[__m256i; 8]; 2]) -> [[__m256i; 8]; 2] {
     let (top, bottom) = (transpose8_halves(top), transpose8_halves(bottom));
     let mut out = [[_mm256_setzero_si256(); 8]; 2];
     let [low, high] = &mut out;

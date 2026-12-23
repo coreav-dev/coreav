@@ -52,5 +52,19 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "intra"
+path = "fuzz_targets/intra.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "grain"
+path = "fuzz_targets/grain.rs"
+test = false
+doc = false
+bench = false
+
 [lints.rust]
 unsafe_code = "forbid"

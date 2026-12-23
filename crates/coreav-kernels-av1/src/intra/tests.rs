@@ -1,4 +1,5 @@
 use super::*;
+use crate::hash_samples;
 
 const DEPTH: BitDepth = BitDepth::Eight;
 
@@ -204,4 +205,56 @@ fn cfl_adds_the_scaled_luma_ac_to_the_dc() {
     for c in flat {
         assert_eq!(predict_cfl(&mut plane, &luma, &c, DEPTH), None, "{c:?}");
     }
+}
+
+/// The hash is that of the kernels written from the specification's text,
+/// one sample at a time.
+#[test]
+fn random_blocks_keep_their_known_samples() {
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut below = |n: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 8) as usize % n
+    };
+    let mut hash = 0;
+    for _ in 0..6000 {
+        let bit_depth = [BitDepth::Eight, BitDepth::Ten, BitDepth::Twelve][below(3)];
+        let (log2w, log2h) = (2 + below(5) as u32, 2 + below(5) as u32);
+        let (have_left, have_above) = (below(6) != 0, below(6) != 0);
+        let x = usize::from(have_left) + below(6);
+        let y = usize::from(have_above) + below(6);
+        let width = x + (1 << log2w) + below(70);
+        let height = y + (1 << log2h) + below(70);
+        let mode = match below(10) {
+            0 => IntraMode::Dc,
+            1 => IntraMode::Smooth,
+            2 => IntraMode::SmoothV,
+            3 => IntraMode::SmoothH,
+            4 => IntraMode::Paeth,
+            5 => IntraMode::Filter(below(5) as u8),
+            _ => IntraMode::Directional(36 + below(177) as i32),
+        };
+        let block = Intra {
+            x,
+            y,
+            log2w,
+            log2h,
+            have_left,
+            have_above,
+            have_above_right: below(2) == 0,
+            have_below_left: below(2) == 0,
+            max_x: x + below(width - x),
+            max_y: y + below(height - y),
+            mode,
+            edge_filter: [None, Some(false), Some(true)][below(3)],
+        };
+        let max = bit_depth.max() as usize;
+        let mut samples: Vec<u16> = (0..width * height).map(|_| below(max + 1) as u16).collect();
+        let mut plane = PlaneMut::new(&mut samples, width, width, height).unwrap();
+        predict_intra(&mut plane, &block, bit_depth).unwrap();
+        hash = hash_samples(hash, &samples);
+    }
+    assert_eq!(hash, 0xb430_dc00_6028_38b2);
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::hash_samples;
 
 const W: usize = 70;
 const H: usize = 40;
@@ -290,52 +291,71 @@ fn add_grain<P: Pixel>(
     film_grain(g, &mut planes, frame, bit_depth)
 }
 
+/// The planes of a random frame with random grain added, or `None` when the
+/// grain is refused, and its largest sample.
+fn random_frame(draw: &mut Draw) -> (Option<[Vec<u16>; 3]>, u16) {
+    let g = draw.grain();
+    let bits = draw.pick(&[8u8, 10, 12]);
+    let bit_depth = BitDepth::from_bits(bits).unwrap();
+    let (mono_chrome, sub_x, sub_y) = draw.pick(&[
+        (true, true, true),
+        (false, true, true),
+        (false, true, false),
+        (false, false, false),
+    ]);
+    let (w, h) = (draw.size(), draw.size());
+    let frame = GrainFrame {
+        w,
+        h,
+        sub_x,
+        sub_y,
+        mono_chrome,
+        mc_identity: draw.below(2) == 0,
+    };
+    let chroma = (
+        (w + sub_x as usize) >> sub_x as usize,
+        (h + sub_y as usize) >> sub_y as usize,
+    );
+    let max = (1u64 << bits) - 1;
+    let mut data = [
+        draw.samples(w * h, max),
+        draw.samples(chroma.0 * chroma.1, max),
+        draw.samples(chroma.0 * chroma.1, max),
+    ];
+    let result = if bits == 8 {
+        let mut bytes = data.map(|plane| plane.into_iter().map(|s| s as u8).collect::<Vec<_>>());
+        let result = add_grain(&g, frame, bit_depth, &mut bytes, chroma);
+        data = bytes.map(|plane| plane.into_iter().map(u16::from).collect());
+        result
+    } else {
+        add_grain(&g, frame, bit_depth, &mut data, chroma)
+    };
+    (result.map(|()| data), max as u16)
+}
+
 #[test]
 fn random_parameters_and_sizes_keep_every_sample_in_range() {
     let mut draw = Draw(0x9e37_79b9_7f4a_7c15);
     let mut applied = 0;
-    for _ in 0..1500 {
-        let g = draw.grain();
-        let bits = draw.pick(&[8u8, 10, 12]);
-        let bit_depth = BitDepth::from_bits(bits).unwrap();
-        let (mono_chrome, sub_x, sub_y) = draw.pick(&[
-            (true, true, true),
-            (false, true, true),
-            (false, true, false),
-            (false, false, false),
-        ]);
-        let (w, h) = (draw.size(), draw.size());
-        let frame = GrainFrame {
-            w,
-            h,
-            sub_x,
-            sub_y,
-            mono_chrome,
-            mc_identity: draw.below(2) == 0,
-        };
-        let chroma = (
-            (w + sub_x as usize) >> sub_x as usize,
-            (h + sub_y as usize) >> sub_y as usize,
-        );
-        let max = (1u64 << bits) - 1;
-        let mut data = [
-            draw.samples(w * h, max),
-            draw.samples(chroma.0 * chroma.1, max),
-            draw.samples(chroma.0 * chroma.1, max),
-        ];
-        let result = if bits == 8 {
-            let mut bytes =
-                data.map(|plane| plane.into_iter().map(|s| s as u8).collect::<Vec<_>>());
-            add_grain(&g, frame, bit_depth, &mut bytes, chroma)
-        } else {
-            let result = add_grain(&g, frame, bit_depth, &mut data, chroma);
-            assert!(
-                data.iter().flatten().all(|&s| u64::from(s) <= max),
-                "{g:?} {frame:?}"
-            );
-            result
-        };
-        applied += usize::from(result.is_some());
+    for k in 0..1500 {
+        let (data, max) = random_frame(&mut draw);
+        if let Some(data) = data {
+            assert!(data.iter().flatten().all(|&s| s <= max), "frame {k}");
+            applied += 1;
+        }
     }
     assert!(applied > 500, "{applied}");
+}
+
+/// The hash is that of the kernels written from the specification's text,
+/// one sample at a time, before they worked in rows.
+#[test]
+fn random_frames_keep_their_known_samples() {
+    let mut draw = Draw(0x2545_f491_4f6c_dd1d);
+    let mut hash = 0;
+    for _ in 0..600 {
+        let (data, _) = random_frame(&mut draw);
+        hash = hash_samples(hash, data.iter().flatten().flatten());
+    }
+    assert_eq!(hash, 0x00e1_452b_cd67_ef20);
 }
