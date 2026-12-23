@@ -568,7 +568,7 @@ class Residuals(unittest.TestCase):
 class Synthetic(unittest.TestCase):
     def test_roster_is_tiny_bounded_and_explicit(self):
         roster = p.cells()
-        self.assertEqual(len(roster), 52)
+        self.assertEqual(len(roster), 54)
         self.assertEqual({c['qp'] for c in roster}, {10, 16, 28, 40, 51})
         self.assertEqual({tuple(c['phase']) for c in roster if c['kind'] == 'phase'},
                          {(x, y) for x in range(4) for y in range(4)})
@@ -592,7 +592,7 @@ class Synthetic(unittest.TestCase):
         self.assertEqual(p.chroma_sample(impulse, 4, 4), 64)
 
     def test_generated_planes_are_deterministic_synthetic_and_independent(self):
-        for kind in ('still', 'reset', 'integer', 'cropped', 'chroma', 'opposing', 'abrupt', 'phase'):
+        for kind in ('still', 'reset', 'integer', 'cropped', 'chroma', 'opposing', 'abrupt', 'phase', 'fade'):
             raw = p.synthetic(18, 22, 2, kind, (1, 3))
             self.assertEqual(len(raw), 18 * 22 * 3)
             self.assertEqual(raw, p.synthetic(18, 22, 2, kind, (1, 3)))
@@ -901,8 +901,8 @@ class Report(unittest.TestCase):
             p.main(self.argv)
         report = self.report()
         self.assertTrue(report['complete'])
-        self.assertEqual(call.call_count, 52)
-        self.assertEqual(len(report['cells']), 52)
+        self.assertEqual(call.call_count, 54)
+        self.assertEqual(len(report['cells']), 54)
         self.assertIn('sub_4x4', report['unselected_modes'])
         self.assertNotIn('P_Skip', report['unselected_modes'])
         self.assertEqual(len(report['limitations']), 3)
@@ -1000,7 +1000,7 @@ class Report(unittest.TestCase):
                         p.main(self.argv)
                 report = self.report()
                 self.assertFalse(report['complete'])
-                self.assertEqual(len(report['cells']), 0 if fault == 'inventory' else 52)
+                self.assertEqual(len(report['cells']), 0 if fault == 'inventory' else 54)
                 self.assertEqual(len(report['forced_cells']), 2 if fault == 'decoder' else 0 if fault == 'inventory' else 80)
 
 

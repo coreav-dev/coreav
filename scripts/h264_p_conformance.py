@@ -545,7 +545,8 @@ def chroma_sample(sample, xq, yq):
 
 
 def synthetic(width, height, frames, kind, phase=(0, 0)):
-    if kind not in ('still', 'reset', 'integer', 'cropped', 'chroma', 'opposing', 'abrupt', 'phase', 'cycle', 'blocks'):
+    if kind not in ('still', 'reset', 'integer', 'cropped', 'chroma', 'opposing', 'abrupt', 'phase', 'cycle', 'blocks',
+                    'fade'):
         raise ValueError('unknown P fixture')
     out = bytearray()
     for frame in range(frames):
@@ -567,7 +568,7 @@ def synthetic(width, height, frames, kind, phase=(0, 0)):
                         state = (frame + key) % (2, 3, 5, 6, 7)[key % 5]
                         dx = (((key % 3) - 1) * 2 * frame + 13 * state) * 4
                         dy = (((key // 3 % 3) - 1) * frame + 11 * state) * 4
-                    elif kind in ('integer', 'cropped'):
+                    elif kind in ('integer', 'cropped', 'fade'):
                         dx, dy = -4 * frame, 4 * frame
                     elif kind == 'phase' and frame:
                         dx, dy = phase[0] - 4, phase[1] - 4
@@ -584,6 +585,8 @@ def synthetic(width, height, frames, kind, phase=(0, 0)):
                     else:
                         value = (luma_sample(sample, x * 4 + dx, y * 4 + dy) if component == 0
                                  else chroma_sample(sample, x * 8 + dx, y * 8 + dy))
+                    if kind == 'fade':
+                        value = (value * (frames - frame) + (255 - value) * frame) // frames
                     out.append(value)
     return bytes(out)
 
@@ -593,7 +596,7 @@ def cells():
             ('chroma', 16, 16, 3, 20, 28), ('opposing', 32, 16, 3, 20, 40),
             ('abrupt', 16, 16, 3, 20, 51), ('still', 16, 16, 19, 20, 28),
             ('reset', 16, 16, 7, 3, 28), ('chroma', 32, 32, 19, 20, 28), ('cycle', 32, 32, 19, 20, 28),
-            ('blocks', 66, 38, 24, 32, 28))
+            ('blocks', 66, 38, 24, 32, 28), ('fade', 32, 32, 19, 20, 28))
     result = []
     for kind, width, height, frames, interval, qp in base:
         for enabled in (False, True):
