@@ -1006,12 +1006,6 @@ impl Walker<'_, '_, '_> {
         Ok(())
     }
 
-    fn protect(&mut self, area: Area) -> Result<()> {
-        self.update_cells(area, |cell| {
-            cell.protected = true;
-        })
-    }
-
     pub(super) fn neighbour(&self, x: Option<usize>, y: Option<usize>) -> Result<Option<&Cell>> {
         let (Some(x), Some(y)) = (x, y) else {
             return Ok(None);
@@ -1021,7 +1015,12 @@ impl Walker<'_, '_, '_> {
         }
         let ctb_log2 = self.input.sps.ctb_log2;
         let row = y as u32 >> ctb_log2;
-        let Some(cell) = self.frame.cells.get(self.cell_index(x, y)?) else {
+        let columns = self.frame.info.width as usize / 4;
+        let line = y
+            .checked_sub(self.rows.origin)
+            .ok_or(Error::InvalidData("intra_cell_address"))?
+            / 4;
+        let Some(cell) = self.frame.cells.get(line * columns + x / 4) else {
             return if row > self.location.y {
                 Ok(None)
             } else {
@@ -1079,6 +1078,12 @@ impl Walker<'_, '_, '_> {
         self.coding_unit(cabac, area, depth)
     }
 
+    fn protect(&mut self, area: Area) -> Result<()> {
+        self.update_cells(area, |cell| {
+            cell.protected = true;
+        })
+    }
+
     fn begin_qp_group(&mut self, area: Area) -> Result<()> {
         let group_log2 = self
             .input
@@ -1116,9 +1121,10 @@ impl Walker<'_, '_, '_> {
         Ok(())
     }
 
-    fn initialize_cells(&mut self, area: Area, depth: u8) -> Result<()> {
+    fn initialize_cells(&mut self, area: Area, depth: u8, skipped: bool) -> Result<()> {
         let template = Cell {
             depth,
+            skipped,
             qp: self.frame.qp.current as i8,
             slice: self.slice,
             ..Cell::empty()
@@ -1179,13 +1185,11 @@ impl Walker<'_, '_, '_> {
 
     fn coding_unit(&mut self, cabac: &mut Cabac<'_, '_>, area: Area, depth: u8) -> Result<()> {
         self.begin_qp_group(area)?;
-        self.initialize_cells(area, depth)?;
         self.frame.stats.coding_units += 1;
         let bypass =
             self.input.pps.transquant_bypass && cabac.decision(&mut self.frame.contexts.bypass)?;
         if bypass {
             self.frame.stats.transquant_bypass_units += 1;
-            self.protect(area)?;
         }
         let skipped = if self.input.syntax.kind != 2 {
             let left = self.neighbour(area.x.checked_sub(1), Some(area.y))?;
@@ -1206,6 +1210,10 @@ impl Walker<'_, '_, '_> {
         } else {
             false
         };
+        self.initialize_cells(area, depth, skipped)?;
+        if bypass {
+            self.protect(area)?;
+        }
         let intra = self.input.syntax.kind == 2
             || !skipped
                 && cabac.decision(
@@ -1287,11 +1295,6 @@ impl Walker<'_, '_, '_> {
                 self.input.sps.amp,
             )?
         };
-        if skipped {
-            self.update_cells(area, |cell| {
-                cell.skipped = true;
-            })?;
-        }
         let (units, count) = partition.units(area)?;
         let mut merged_full = false;
         for (index, pu) in units.into_iter().take(count).enumerate() {
@@ -3245,7 +3248,7 @@ mod tests {
                 y: 0,
                 log2: 3,
             };
-            walker.initialize_cells(area, 0)?;
+            walker.initialize_cells(area, 0, false)?;
             let mut budget = 6;
             let mut cabac = Cabac::new(&[0; 8], &mut budget)?;
             walker.transform_tree(
@@ -3306,7 +3309,7 @@ mod tests {
             log2: 3,
         };
         walker.begin_qp_group(area)?;
-        walker.initialize_cells(area, 0)?;
+        walker.initialize_cells(area, 0, false)?;
         let mut budget = 6;
         let mut cabac = Cabac::new(&[0xc2, 0, 0, 0], &mut budget)?;
         walker.transform_tree(
@@ -3659,6 +3662,7 @@ mod tests {
                     log2: 3,
                 },
                 0,
+                false,
             )?;
             let bytes = if component == 0 {
                 [0xe0, 0x80, 0, 0]
@@ -3731,7 +3735,7 @@ mod tests {
             y: 0,
             log2: 4,
         };
-        walker.initialize_cells(area, 0)?;
+        walker.initialize_cells(area, 0, false)?;
         for y in (0..16).step_by(4) {
             cell_mut(walker.frame, 8, y)?.edges |= 1;
         }
@@ -4142,9 +4146,9 @@ mod tests {
             y: 0,
             log2: 3,
         };
-        walker.initialize_cells(earlier, 1)?;
+        walker.initialize_cells(earlier, 1, false)?;
         walker.mark(earlier, 7)?;
-        walker.initialize_cells(current, 1)?;
+        walker.initialize_cells(current, 1, false)?;
         walker.mark(
             Area {
                 x: 8,
@@ -4170,7 +4174,7 @@ mod tests {
             log2: 3,
         };
         walker.begin_qp_group(following)?;
-        walker.initialize_cells(following, 1)?;
+        walker.initialize_cells(following, 1, false)?;
         assert_eq!(walker.frame.cell(0, 8)?.qp, 29);
         assert_eq!(budget, 0);
         Ok(())
