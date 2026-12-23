@@ -82,7 +82,7 @@ pub fn inverse_residual(
     scaling: &[u8],
     output: BlockMut<'_, i32>,
 ) -> Result<(), Error> {
-    inverse(config, coefficients, scaling, output, true)
+    inverse(config, coefficients, scaling, output)
 }
 
 /// Scales and transforms coefficient levels and adds the residual to `samples`, clipping to
@@ -137,19 +137,29 @@ pub fn reconstruct_residual_scalar(
     scaling: Option<&[u8]>,
     samples: BlockMut<'_, u16>,
 ) -> Result<(), Error> {
+    let scaling = scaling.unwrap_or(&FLAT);
+    match coefficients.size.side() {
+        4 => inverse_then_add::<16>(config, coefficients, scaling, samples),
+        8 => inverse_then_add::<64>(config, coefficients, scaling, samples),
+        16 => inverse_then_add::<256>(config, coefficients, scaling, samples),
+        _ => inverse_then_add::<1024>(config, coefficients, scaling, samples),
+    }
+}
+
+fn inverse_then_add<const AREA: usize>(
+    config: Reconstruction,
+    coefficients: Block<'_, i16>,
+    scaling: &[u8],
+    samples: BlockMut<'_, u16>,
+) -> Result<(), Error> {
     let size = coefficients.size;
     if size != samples.size {
         return Err(Error::BlockSize);
     }
-    let mut residual = [0; 32 * 32];
-    inverse(
-        config,
-        coefficients,
-        scaling.unwrap_or(&FLAT),
-        BlockMut::new(&mut residual, size.side(), size)?,
-        false,
-    )?;
-    add_in_place_scalar(
+    let mut residual = [0; AREA];
+    let output = BlockMut::new(&mut residual, size.side(), size)?;
+    inverse(config, coefficients, scaling, output)?;
+    add_in_place(
         config.depth,
         Block::new(&residual, size.side(), size)?,
         samples,
@@ -180,7 +190,7 @@ pub fn inverse_residual_scalar(
     scaling: &[u8],
     output: BlockMut<'_, i32>,
 ) -> Result<(), Error> {
-    inverse(config, coefficients, scaling, output, false)
+    inverse(config, coefficients, scaling, output)
 }
 
 #[derive(Clone, Copy)]
@@ -214,7 +224,6 @@ fn inverse(
     coefficients: Block<'_, i16>,
     scaling: &[u8],
     mut output: BlockMut<'_, i32>,
-    _automatic: bool,
 ) -> Result<(), Error> {
     if coefficients.size != output.size {
         return Err(Error::BlockSize);
@@ -235,32 +244,7 @@ fn inverse(
         }
         return Ok(());
     }
-    if config.qp > 51 + 6 * (config.depth.bits() - 8) {
-        return Err(Error::Qp);
-    }
-    let scaling = scaling.get(..n * n).ok_or(Error::Buffer)?;
-    if scaling.contains(&0) {
-        return Err(Error::Scaling);
-    }
-    #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
-    if let Some(vector) = _automatic.then(crate::simd::Avx2::detect).flatten() {
-        let quantizer = Quantizer::new(config, coefficients.size);
-        match (n, config.transform) {
-            (_, InverseTransform::Skip | InverseTransform::Bypass) => {}
-            (4, transform) => {
-                return vector.inverse_4(
-                    transform == InverseTransform::IntraLumaDst4,
-                    quantizer,
-                    coefficients,
-                    scaling,
-                    output,
-                );
-            }
-            (8, _) => return vector.inverse::<8>(quantizer, coefficients, scaling, output),
-            (16, _) => return vector.inverse::<16>(quantizer, coefficients, scaling, output),
-            _ => return vector.inverse::<32>(quantizer, coefficients, scaling, output),
-        }
-    }
+    let scaling = check_scaling(config, n, Some(scaling))?;
     match (n, config.transform) {
         (4, InverseTransform::IntraLumaDst4) => {
             transform(config, &DST_4, coefficients, scaling, output)
@@ -462,10 +446,6 @@ pub fn add_residual(
     if prediction.size != residual.size || prediction.size != output.size {
         return Err(Error::BlockSize);
     }
-    #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
-    if let Some(vector) = crate::simd::Avx2::detect() {
-        return vector.add_residual(prediction, residual, output, depth.max_sample());
-    }
     add_scalar(depth, prediction, residual, output)
 }
 
@@ -482,11 +462,7 @@ pub fn add_residual_in_place(
     if residual.size != samples.size {
         return Err(Error::BlockSize);
     }
-    #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
-    if let Some(vector) = crate::simd::Avx2::detect() {
-        return vector.add_residual_in_place(residual, samples, depth.max_sample());
-    }
-    add_in_place_scalar(depth, residual, samples)
+    add_in_place(depth, residual, samples)
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -513,10 +489,10 @@ pub fn add_residual_in_place_scalar(
     if residual.size != samples.size {
         return Err(Error::BlockSize);
     }
-    add_in_place_scalar(depth, residual, samples)
+    add_in_place(depth, residual, samples)
 }
 
-fn add_in_place_scalar(
+fn add_in_place(
     depth: BitDepth,
     residual: Block<'_, i32>,
     samples: BlockMut<'_, u16>,

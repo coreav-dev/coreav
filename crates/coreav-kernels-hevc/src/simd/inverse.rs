@@ -57,49 +57,6 @@ static BUTTERFLY_DCT_16: Butterfly = butterfly(&DCT_16);
 static BUTTERFLY_DCT_32: Butterfly = butterfly(&DCT_32);
 
 impl Avx2 {
-    pub(crate) fn inverse_4(
-        self,
-        dst: bool,
-        quantizer: Quantizer,
-        coefficients: Block<'_, i16>,
-        scaling: &[u8],
-        output: BlockMut<'_, i32>,
-    ) -> Result<(), Error> {
-        if coefficients.size.side() != 4 || output.size.side() != 4 {
-            return Err(Error::BlockSize);
-        }
-        let factors = scaling.first_chunk::<16>().ok_or(Error::Buffer)?;
-        let table = if dst { &PAIRS_DST_4 } else { &PAIRS_DCT_4 };
-        unsafe { transform_4(quantizer, coefficients, factors, table, output) };
-        Ok(())
-    }
-
-    pub(crate) fn inverse<const N: usize>(
-        self,
-        quantizer: Quantizer,
-        coefficients: Block<'_, i16>,
-        scaling: &[u8],
-        output: BlockMut<'_, i32>,
-    ) -> Result<(), Error> {
-        let (pairs, butterfly) = match N {
-            8 => (&PAIRS_DCT_8, &BUTTERFLY_DCT_8),
-            16 => (&PAIRS_DCT_16, &BUTTERFLY_DCT_16),
-            32 => (&PAIRS_DCT_32, &BUTTERFLY_DCT_32),
-            _ => return Err(Error::BlockSize),
-        };
-        if coefficients.size.side() != N || output.size.side() != N || scaling.len() < N * N {
-            return Err(Error::BlockSize);
-        }
-        let mut scaled = [[0; N]; N];
-        let mut intermediate = [[0; N]; N];
-        let (rows, columns) = unsafe { dequantize(quantizer, coefficients, scaling, &mut scaled) };
-        unsafe {
-            vertical(&scaled, rows, columns, butterfly, &mut intermediate);
-            horizontal(&intermediate, columns, pairs, quantizer.shift, output);
-        }
-        Ok(())
-    }
-
     pub(crate) fn reconstruct_4(
         self,
         dst: bool,
@@ -163,59 +120,6 @@ impl Avx2 {
         }
         Ok(())
     }
-
-    pub(crate) fn add_residual(
-        self,
-        prediction: Block<'_, u16>,
-        residual: Block<'_, i32>,
-        output: BlockMut<'_, u16>,
-        max: u16,
-    ) -> Result<(), Error> {
-        let n = prediction.size.side();
-        if residual.size.side() != n || output.size.side() != n {
-            return Err(Error::BlockSize);
-        }
-        if exceeds(prediction, max)? {
-            return Err(Error::Sample);
-        }
-        unsafe { add(Some(prediction), residual, output, max) };
-        Ok(())
-    }
-
-    pub(crate) fn add_residual_in_place(
-        self,
-        residual: Block<'_, i32>,
-        samples: BlockMut<'_, u16>,
-        max: u16,
-    ) -> Result<(), Error> {
-        if residual.size.side() != samples.size.side() {
-            return Err(Error::BlockSize);
-        }
-        let current = Block {
-            data: &*samples.data,
-            stride: samples.stride,
-            size: samples.size,
-        };
-        if exceeds(current, max)? {
-            return Err(Error::Sample);
-        }
-        unsafe { add(None, residual, samples, max) };
-        Ok(())
-    }
-}
-
-fn exceeds(block: Block<'_, u16>, max: u16) -> Result<bool, Error> {
-    let n = block.size.side();
-    for y in 0..n {
-        let row = block
-            .data
-            .get(y * block.stride..y * block.stride + n)
-            .ok_or(Error::Buffer)?;
-        if crate::domain::exceeds(row, max) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 #[inline]
@@ -368,38 +272,6 @@ unsafe fn vertical<const N: usize>(
     }
 }
 
-#[target_feature(enable = "avx2")]
-unsafe fn horizontal<const N: usize>(
-    intermediate: &[[i16; N]; N],
-    columns: usize,
-    pairs: &Pairs,
-    shift: u32,
-    output: BlockMut<'_, i32>,
-) {
-    let count = _mm_cvtsi32_si128(shift as i32);
-    let round = _mm256_set1_epi32(1 << (shift - 1));
-    let used = columns.div_ceil(2).min(N / 2);
-    for (y, row) in intermediate.iter().enumerate() {
-        let mut sums = [_mm256_setzero_si256(); 4];
-        for (pair, weights) in pairs.iter().enumerate().take(used) {
-            let (low, high) = row
-                .get(2 * pair)
-                .zip(row.get(2 * pair + 1))
-                .map_or((0, 0), |(&low, &high)| (low, high));
-            let values = _mm256_set1_epi32(pack(i32::from(low), i32::from(high)));
-            for (part, sum) in sums.iter_mut().enumerate().take(N / 8) {
-                let weight = unsafe { _mm256_loadu_si256(weights.as_ptr().add(16 * part).cast()) };
-                *sum = _mm256_add_epi32(*sum, _mm256_madd_epi16(values, weight));
-            }
-        }
-        let destination = unsafe { output.data.as_mut_ptr().add(y * output.stride) };
-        for (part, sum) in sums.iter().enumerate().take(N / 8) {
-            let value = _mm256_sra_epi32(_mm256_add_epi32(*sum, round), count);
-            unsafe { _mm256_storeu_si256(destination.add(8 * part).cast(), value) };
-        }
-    }
-}
-
 /// Whether an active sample exceeds `max`.
 #[target_feature(enable = "avx2")]
 unsafe fn out_of_range(samples: &BlockMut<'_, u16>, max: u16) -> bool {
@@ -534,20 +406,6 @@ unsafe fn add_rows_4(rows: [__m128i; 4], samples: BlockMut<'_, u16>, max: u16) {
 }
 
 #[target_feature(enable = "avx2")]
-unsafe fn transform_4(
-    quantizer: Quantizer,
-    coefficients: Block<'_, i16>,
-    factors: &[u8; 16],
-    table: &Pairs,
-    output: BlockMut<'_, i32>,
-) {
-    let rows = unsafe { transform_rows_4(quantizer, coefficients, factors, table) };
-    for (y, row) in rows.into_iter().enumerate() {
-        unsafe { _mm_storeu_si128(output.data.as_mut_ptr().add(y * output.stride).cast(), row) };
-    }
-}
-
-#[target_feature(enable = "avx2")]
 unsafe fn transform_rows_4(
     quantizer: Quantizer,
     coefficients: Block<'_, i16>,
@@ -613,53 +471,4 @@ unsafe fn transform_rows_4(
         let second = _mm_madd_epi16(_mm_set1_epi32(pack(i32::from(c), i32::from(d))), high);
         _mm_sra_epi32(_mm_add_epi32(_mm_add_epi32(first, second), round), count)
     })
-}
-
-#[target_feature(enable = "avx2")]
-unsafe fn add(
-    prediction: Option<Block<'_, u16>>,
-    residual: Block<'_, i32>,
-    output: BlockMut<'_, u16>,
-    max: u16,
-) {
-    let n = output.size.side();
-    let destination = output.data.as_mut_ptr();
-    let (source, source_stride) = match prediction {
-        Some(block) => (block.data.as_ptr(), block.stride),
-        None => (destination.cast_const(), output.stride),
-    };
-    let low = _mm256_set1_epi32(-65536);
-    let high = _mm256_set1_epi32(65536);
-    let top = _mm256_set1_epi32(i32::from(max));
-    let zero = _mm256_setzero_si256();
-    for y in 0..n {
-        let source = unsafe { source.add(y * source_stride) };
-        let residuals = unsafe { residual.data.as_ptr().add(y * residual.stride) };
-        let destination = unsafe { destination.add(y * output.stride) };
-        if n == 4 {
-            let samples = _mm_cvtepu16_epi32(unsafe { _mm_loadl_epi64(source.cast()) });
-            let values = unsafe { _mm_loadu_si128(residuals.cast()) };
-            let values = _mm_min_epi32(
-                _mm_max_epi32(values, _mm256_castsi256_si128(low)),
-                _mm256_castsi256_si128(high),
-            );
-            let sum = _mm_min_epi32(
-                _mm_max_epi32(_mm_add_epi32(samples, values), _mm_setzero_si128()),
-                _mm256_castsi256_si128(top),
-            );
-            unsafe { _mm_storel_epi64(destination.cast(), _mm_packus_epi32(sum, sum)) };
-            continue;
-        }
-        for x in (0..n).step_by(8) {
-            let samples = _mm256_cvtepu16_epi32(unsafe { _mm_loadu_si128(source.add(x).cast()) });
-            let values = unsafe { _mm256_loadu_si256(residuals.add(x).cast()) };
-            let values = _mm256_min_epi32(_mm256_max_epi32(values, low), high);
-            let sum = _mm256_min_epi32(
-                _mm256_max_epi32(_mm256_add_epi32(samples, values), zero),
-                top,
-            );
-            let packed = _mm256_permute4x64_epi64::<0b1000>(_mm256_packus_epi32(sum, sum));
-            unsafe { _mm_storeu_si128(destination.add(x).cast(), _mm256_castsi256_si128(packed)) };
-        }
-    }
 }
