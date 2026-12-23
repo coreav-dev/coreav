@@ -3,6 +3,7 @@
 use super::*;
 use crate::api::REFERENCES;
 use crate::motion::{Layout, Part};
+use std::num::NonZeroU64;
 
 const SPLIT_SATD: u64 = 64;
 const SETTLED_SPLIT_SATD: u64 = 4 * SPLIT_SATD;
@@ -504,13 +505,81 @@ impl<'a> Search<'a> {
 
 type Ranked = (u64, u32, Mv);
 
+/// A probed vector as one integer: the complement of its score, its vector
+/// rate and the vector, from the most significant bits down. Integers compare
+/// in the reverse order of the tuples of the three, and no vector is 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Probed(NonZeroU64);
+
+impl Probed {
+    const VECTOR: u32 = 26;
+    const RATE: u32 = 19;
+    const SCORE: u32 = 19;
+
+    fn new(score: u64, rate: u32, mv: Mv) -> Result<Self> {
+        if score >= (1 << Self::SCORE) - 1 || rate >> Self::RATE != 0 || !mv.valid() {
+            return Err(Error::Internal);
+        }
+        let key = (score << Self::RATE | u64::from(rate)) << Self::VECTOR | Self::vector(mv);
+        NonZeroU64::new(!key).map(Self).ok_or(Error::Internal)
+    }
+
+    /// This vector with `sad` added to its score.
+    fn plus(self, sad: u64) -> Result<Self> {
+        if sad >= self.score() ^ ((1 << Self::SCORE) - 1) {
+            return Err(Error::Internal);
+        }
+        NonZeroU64::new(self.0.get() - (sad << (Self::RATE + Self::VECTOR)))
+            .map(Self)
+            .ok_or(Error::Internal)
+    }
+
+    fn vector(mv: Mv) -> u64 {
+        u64::from((mv.x + 8192) as u32) << 12 | u64::from((mv.y + 2048) as u32)
+    }
+
+    fn key(held: Option<Self>) -> u64 {
+        held.map_or(0, |held| held.0.get())
+    }
+
+    /// The better of two vectors.
+    fn best(a: Option<Self>, b: Option<Self>) -> Option<Self> {
+        NonZeroU64::new(Self::key(a).max(Self::key(b))).map(Self)
+    }
+
+    /// The worse of two vectors, or none when either is missing.
+    fn worst(a: Option<Self>, b: Option<Self>) -> Option<Self> {
+        NonZeroU64::new(Self::key(a).min(Self::key(b))).map(Self)
+    }
+
+    fn score(self) -> u64 {
+        !self.0.get() >> (Self::RATE + Self::VECTOR)
+    }
+
+    fn rate(self) -> u32 {
+        (!self.0.get() >> Self::VECTOR) as u32 & ((1 << Self::RATE) - 1)
+    }
+
+    fn mv(self) -> Mv {
+        let key = !self.0.get();
+        Mv {
+            x: (key >> 12 & 0x3fff) as i32 - 8192,
+            y: (key & 0xfff) as i32 - 2048,
+        }
+    }
+
+    fn is(self, mv: Mv) -> bool {
+        !self.0.get() & ((1 << Self::VECTOR) - 1) == Self::vector(mv)
+    }
+}
+
 pub(super) struct Motions {
-    seen: [Option<Ranked>; SEARCH_POSITIONS],
+    seen: [Option<Probed>; SEARCH_POSITIONS],
     len: usize,
     index: [(u32, u8); 256],
     stamp: u32,
-    ranked: [Option<Ranked>; 4],
-    integer: Option<Ranked>,
+    ranked: [Option<Probed>; 4],
+    integer: Option<Probed>,
     /// The highest score that can still enter `ranked` or `integer`.
     limit: u64,
     /// The luma predictions of the last two rescored vectors; `kept` holds
@@ -560,7 +629,7 @@ impl Motions {
         (key >> 24) as usize
     }
 
-    fn find(&self, mv: Mv) -> Result<Option<Ranked>> {
+    fn find(&self, mv: Mv) -> Result<Option<Probed>> {
         let mut slot = Self::slot(mv);
         loop {
             let &(stamp, at) = self.index.get(slot).ok_or(Error::Internal)?;
@@ -573,16 +642,17 @@ impl Motions {
                 .copied()
                 .flatten()
                 .ok_or(Error::Internal)?;
-            if value.2 == mv {
+            if value.is(mv) {
                 return Ok(Some(value));
             }
             slot = (slot + 1) % self.index.len();
         }
     }
 
-    fn insert(&mut self, value: Ranked) -> Result<()> {
+    fn insert(&mut self, value: Probed) -> Result<()> {
         *self.seen.get_mut(self.len).ok_or(Error::Internal)? = Some(value);
-        let mut slot = Self::slot(value.2);
+        let mv = value.mv();
+        let mut slot = Self::slot(mv);
         while self.index.get(slot).ok_or(Error::Internal)?.0 == self.stamp {
             slot = (slot + 1) % self.index.len();
         }
@@ -591,33 +661,17 @@ impl Motions {
             u8::try_from(self.len).map_err(|_| Error::Internal)?,
         );
         self.len += 1;
-        if value.2.x % 4 == 0 && value.2.y % 4 == 0 && self.integer.is_none_or(|best| value < best)
-        {
-            self.integer = Some(value);
+        if (mv.x | mv.y) & 3 == 0 {
+            self.integer = Probed::best(self.integer, Some(value));
         }
-        let [first, second, third, fourth] = &mut self.ranked;
-        let before = |held: &Option<Ranked>| held.is_none_or(|held| value < held);
-        if before(fourth) {
-            if before(second) {
-                *fourth = *third;
-                *third = *second;
-                if before(first) {
-                    *second = *first;
-                    *first = Some(value);
-                } else {
-                    *second = Some(value);
-                }
-            } else if before(third) {
-                *fourth = *third;
-                *third = Some(value);
-            } else {
-                *fourth = Some(value);
-            }
+        let mut next = Some(value);
+        for held in &mut self.ranked {
+            let worse = Probed::worst(*held, next);
+            *held = Probed::best(*held, next);
+            next = worse;
         }
-        let worst = fourth.map_or(u64::MAX, |worst| worst.0);
-        self.limit = self
-            .integer
-            .map_or(u64::MAX, |integer| worst.max(integer.0));
+        let [.., fourth] = self.ranked;
+        self.limit = Probed::worst(fourth, self.integer).map_or(u64::MAX, Probed::score);
         Ok(())
     }
 
@@ -629,7 +683,7 @@ impl Motions {
             .ranked
             .iter()
             .flatten()
-            .map(|value| value.2)
+            .map(|value| value.mv())
             .chain([Mv::default(), predictor])
         {
             if finalists.contains(&Some(mv))
@@ -639,7 +693,7 @@ impl Motions {
                     .ok_or(Error::Internal)?
                     .iter()
                     .flatten()
-                    .any(|value| value.2 == mv)
+                    .any(|value| value.is(mv))
             {
                 continue;
             }
@@ -671,15 +725,15 @@ fn probe(
     mvs: &[Mv],
     distinct: bool,
     motions: &mut Motions,
-) -> Result<Option<Ranked>> {
+) -> Result<Option<Probed>> {
     let limit = motions.limit;
-    let mut entries = [(Mv::default(), 0, 0); 12];
+    let mut entries: [Option<Probed>; 12] = [None; 12];
     let mut offsets = [[0; 2]; 12];
     let mut sads = [0; 12];
     let mut kinds = [[0u8; 12]; 2];
     let mut lens = [0; 2];
     let mut len = 0;
-    let mut least: Option<Ranked> = None;
+    let mut least = None;
     for &mv in mvs {
         #[cfg(test)]
         tests::PROBES.with(|count| count.set(count.get() + 1));
@@ -688,11 +742,11 @@ fn probe(
             Err(Error::Syntax) => continue,
             Err(e) => return Err(e),
         };
-        if !distinct && entries.iter().take(len).any(|entry| entry.0 == mv) {
+        if !distinct && entries.iter().flatten().any(|entry| entry.is(mv)) {
             continue;
         }
         if let Some(seen) = motions.find(mv)? {
-            least = Some(least.map_or(seen, |old| old.min(seen)));
+            least = Probed::best(least, Some(seen));
             continue;
         }
         let bits = at.rates.rate(difference.x, difference.y);
@@ -700,7 +754,7 @@ fn probe(
         if rate > limit {
             continue;
         }
-        *entries.get_mut(len).ok_or(Error::Internal)? = (mv, bits, rate);
+        *entries.get_mut(len).ok_or(Error::Internal)? = Some(Probed::new(rate, bits, mv)?);
         *offsets.get_mut(len).ok_or(Error::Internal)? = at.offsets.of(mv);
         let kind = usize::from((mv.x | mv.y) & 1 != 0);
         let count = lens.get_mut(kind).ok_or(Error::Internal)?;
@@ -743,11 +797,11 @@ fn probe(
             *sads.get_mut(usize::from(index)).ok_or(Error::Internal)? = total;
         }
     }
-    for (&(mv, bits, rate), sad) in entries.iter().zip(sads).take(len) {
-        let value = (rate + sad, bits, mv);
-        if value.0 <= motions.limit {
+    for (entry, &sad) in entries.iter().flatten().zip(&sads) {
+        let value = entry.plus(sad)?;
+        if value.score() <= motions.limit {
             motions.insert(value)?;
-            least = Some(least.map_or(value, |old| old.min(value)));
+            least = Probed::best(least, Some(value));
         }
     }
     Ok(least)
@@ -869,7 +923,9 @@ impl Search<'_> {
         motions: &mut Motions,
     ) -> Result<Option<Ranked>> {
         self.probe(part, &[mv], predictor, motions)?;
-        motions.find(mv)
+        Ok(motions
+            .find(mv)?
+            .map(|value| (value.score(), value.rate(), value.mv())))
     }
 
     #[cfg(test)]
@@ -888,7 +944,7 @@ impl Search<'_> {
         )?;
         for step in [64, 32, 16, 8, 4] {
             for _ in 0..2 {
-                let centre = motions.integer.ok_or(Error::Internal)?.2;
+                let centre = motions.integer.ok_or(Error::Internal)?.mv();
                 for dx in [-step, 0, step] {
                     for dy in [-step, 0, step] {
                         let mv = Mv {
@@ -903,12 +959,13 @@ impl Search<'_> {
                         }
                     }
                 }
-                if motions.integer.ok_or(Error::Internal)?.2 == centre {
+                if motions.integer.ok_or(Error::Internal)?.mv() == centre {
                     break;
                 }
             }
         }
-        let mut centre = motions.integer.ok_or(Error::Internal)?;
+        let centre = motions.integer.ok_or(Error::Internal)?;
+        let mut centre = (centre.score(), centre.rate(), centre.mv());
         for step in [2, 1] {
             let origin = centre.2;
             for dx in [-step, 0, step] {
@@ -1224,7 +1281,7 @@ impl Search<'_> {
         let near = |motions: &Motions| {
             motions
                 .integer
-                .is_some_and(|best| best.0 * NEAR_DIVISOR <= quantum)
+                .is_some_and(|best| best.score() * NEAR_DIVISOR <= quantum)
         };
         if !near(motions) {
             for _ in 0..if pattern == Pattern::Hexagon {
@@ -1232,28 +1289,28 @@ impl Search<'_> {
             } else {
                 0
             } {
-                let origin = motions.integer.ok_or(Error::Internal)?.2;
+                let origin = motions.integer.ok_or(Error::Internal)?.mv();
                 let points =
                     [(8, 0), (-8, 0), (4, 8), (-4, 8), (4, -8), (-4, -8)].map(|(dx, dy)| Mv {
                         x: origin.x + dx,
                         y: origin.y + dy,
                     });
                 probe(&at, &points, true, motions)?;
-                if motions.integer.ok_or(Error::Internal)?.2 == origin {
+                if motions.integer.ok_or(Error::Internal)?.mv() == origin {
                     break;
                 }
             }
-            let origin = motions.integer.ok_or(Error::Internal)?.2;
+            let origin = motions.integer.ok_or(Error::Internal)?.mv();
             let points = [(4, 0), (-4, 0), (0, 4), (0, -4)].map(|(dx, dy)| Mv {
                 x: origin.x + dx,
                 y: origin.y + dy,
             });
             probe(&at, &points, true, motions)?;
         }
-        let mut centre = motions.integer.ok_or(Error::Internal)?;
+        let mut centre = motions.integer;
         for step in [2, 1] {
             for _ in 0..SUBPEL_ROUNDS {
-                let origin = centre.2;
+                let origin = centre.ok_or(Error::Internal)?.mv();
                 let points = [
                     (step, 0),
                     (-step, 0),
@@ -1268,10 +1325,8 @@ impl Search<'_> {
                     x: origin.x + dx,
                     y: origin.y + dy,
                 });
-                if let Some(value) = probe(&at, &points, true, motions)? {
-                    centre = centre.min(value);
-                }
-                if centre.2 == origin {
+                centre = Probed::best(centre, probe(&at, &points, true, motions)?);
+                if centre.is_some_and(|centre| centre.is(origin)) {
                     break;
                 }
             }
@@ -1283,10 +1338,11 @@ impl Search<'_> {
         ];
         let mut best = None;
         for (index, value) in retained.iter().enumerate() {
-            let Some((_, bits, mv)) = *value else {
+            let Some(value) = *value else {
                 continue;
             };
-            if retained.iter().take(index).flatten().any(|old| old.2 == mv) {
+            let (bits, mv) = (value.rate(), value.mv());
+            if retained.iter().take(index).flatten().any(|old| old.is(mv)) {
                 continue;
             }
             #[cfg(test)]
@@ -2034,6 +2090,47 @@ mod tests {
     use super::*;
     use crate::{Colour, Gop, Limits, Settings};
     use coreav_kernels_h264::Block;
+
+    fn probed((score, rate, mv): Ranked) -> Probed {
+        Probed::new(score, rate, mv).unwrap()
+    }
+
+    #[test]
+    fn probed_vectors_keep_their_fields_and_reverse_the_order_of_their_tuples() {
+        let mut values = Vec::new();
+        for score in [0, 1, 65280, (1 << 19) - 2] {
+            for rate in [0, 1, (1 << 19) - 1] {
+                for x in [-8192, -1, 0, 8191] {
+                    for y in [-2048, -1, 0, 2047] {
+                        values.push((score, rate, Mv { x, y }));
+                    }
+                }
+            }
+        }
+        for &a in &values {
+            let packed = probed(a);
+            assert_eq!((packed.score(), packed.rate(), packed.mv()), a);
+            assert_eq!(probed((0, a.1, a.2)).plus(a.0).unwrap(), packed);
+            assert!(packed.plus((1 << 19) - 1 - a.0).is_err());
+            for &b in &values {
+                let other = probed(b);
+                assert_eq!(packed.is(b.2), a.2 == b.2);
+                assert_eq!(
+                    Probed::best(Some(packed), Some(other)),
+                    Some(probed(a.min(b)))
+                );
+                assert_eq!(
+                    Probed::worst(Some(packed), Some(other)),
+                    Some(probed(a.max(b)))
+                );
+            }
+            assert_eq!(Probed::best(None, Some(packed)), Some(packed));
+            assert_eq!(Probed::worst(None, Some(packed)), None);
+        }
+        assert!(Probed::new((1 << 19) - 1, 0, Mv::default()).is_err());
+        assert!(Probed::new(0, 1 << 19, Mv::default()).is_err());
+        assert!(Probed::new(0, 0, Mv { x: 8192, y: 0 }).is_err());
+    }
 
     #[test]
     fn reference_indices_are_coded_as_te_before_the_vector_differences() {
@@ -3785,15 +3882,15 @@ mod tests {
                                     .unwrap();
                                 let bounded =
                                     search.score(part, mv, predictor, &mut actual).unwrap();
-                                if !expected.seen.iter().flatten().any(|value| value.2 == mv) {
-                                    expected.insert(complete).unwrap();
+                                if !expected.seen.iter().flatten().any(|value| value.is(mv)) {
+                                    expected.insert(probed(complete)).unwrap();
                                 }
                                 if let Some(value) = bounded {
                                     assert_eq!(value, complete);
                                 } else {
                                     rejected += 1;
-                                    assert!(complete.0 > expected.ranked[3].unwrap().0);
-                                    assert!(complete.0 > expected.integer.unwrap().0);
+                                    assert!(complete.0 > expected.ranked[3].unwrap().score());
+                                    assert!(complete.0 > expected.integer.unwrap().score());
                                 }
                                 assert_eq!(actual.ranked, expected.ranked);
                                 assert_eq!(actual.integer, expected.integer);
@@ -3848,30 +3945,36 @@ mod tests {
         };
         let part = Inter::new(Layout::Whole).unwrap().parts[0];
         let mut motions = Motions::new();
-        motions.insert((200, 2, Mv::default())).unwrap();
+        motions.insert(probed((200, 2, Mv::default()))).unwrap();
         for x in 1..=4 {
-            motions.insert((x as u64, 2, Mv { x, y: 1 })).unwrap();
+            motions
+                .insert(probed((x as u64, 2, Mv { x, y: 1 })))
+                .unwrap();
         }
         let candidate = search
             .score(part, Mv { x: 4, y: 0 }, Mv::default(), &mut motions)
             .unwrap()
             .unwrap();
-        assert_eq!(motions.integer, Some(candidate));
-        assert!(candidate.0 > motions.ranked[3].unwrap().0);
+        assert_eq!(motions.integer, Some(probed(candidate)));
+        assert!(candidate.0 > motions.ranked[3].unwrap().score());
 
         let mv = Mv { x: -4, y: 0 };
         let rate = search.motion_rate(part, mv);
         let cost = search.motion_cost(rate);
         let mut motions = Motions::new();
-        motions.insert((cost / 2, 2, Mv::default())).unwrap();
+        motions
+            .insert(probed((cost / 2, 2, Mv::default())))
+            .unwrap();
         for y in 1..=3 {
-            motions.insert((cost, rate, Mv { x: 3, y })).unwrap();
+            motions
+                .insert(probed((cost, rate, Mv { x: 3, y })))
+                .unwrap();
         }
         assert_eq!(
             search.score(part, mv, Mv::default(), &mut motions).unwrap(),
             Some((cost, rate, mv))
         );
-        assert!(motions.ranked.contains(&Some((cost, rate, mv))));
+        assert!(motions.ranked.contains(&Some(probed((cost, rate, mv)))));
     }
 
     #[test]
@@ -3886,10 +3989,10 @@ mod tests {
             (10, Mv { x: -4, y: 0 }),
             (10, Mv { x: 0, y: -4 }),
         ] {
-            motions.insert((cost, 2, mv)).unwrap();
+            motions.insert(probed((cost, 2, mv))).unwrap();
         }
         assert_eq!(
-            motions.ranked.map(|value| value.unwrap().2),
+            motions.ranked.map(|value| value.unwrap().mv()),
             [
                 Mv { x: -4, y: 0 },
                 Mv { x: 0, y: -4 },
@@ -3949,7 +4052,12 @@ mod tests {
         ] {
             let motions = search.motions(part, predictor).unwrap();
             assert!(motions.len <= 99);
-            let vectors: Vec<_> = motions.seen.iter().flatten().map(|value| value.2).collect();
+            let vectors: Vec<_> = motions
+                .seen
+                .iter()
+                .flatten()
+                .map(|value| value.mv())
+                .collect();
             let distinct: std::collections::BTreeSet<_> = vectors.iter().copied().collect();
             assert_eq!(vectors.len(), distinct.len());
             assert!(vectors.iter().all(|mv| mv.valid()));
