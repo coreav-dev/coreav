@@ -529,6 +529,8 @@ pub(super) struct Motions {
     stamp: u32,
     ranked: [Option<Ranked>; 4],
     integer: Option<Ranked>,
+    /// The highest score that can still enter `ranked` or `integer`.
+    limit: u64,
     /// The luma predictions of the last two rescored vectors; `kept` holds
     /// the best of the last [`Search::compact`].
     predicted: [Tile; 2],
@@ -547,6 +549,7 @@ impl Motions {
             stamp: 1,
             ranked: [None; 4],
             integer: None,
+            limit: u64::MAX,
             predicted: [Tile::empty(), Tile::empty()],
             kept: 0,
             skip: (Tile::empty(), [Tile::empty(), Tile::empty()]),
@@ -562,6 +565,7 @@ impl Motions {
         }
         self.ranked = [None; 4];
         self.integer = None;
+        self.limit = u64::MAX;
     }
 
     /// The luma prediction of the vector the last [`Search::compact`] gave.
@@ -594,15 +598,6 @@ impl Motions {
         }
     }
 
-    fn cutoff(&self) -> Option<u64> {
-        self.ranked
-            .last()
-            .copied()
-            .flatten()
-            .zip(self.integer)
-            .map(|(ranked, integer)| ranked.0.max(integer.0))
-    }
-
     fn insert(&mut self, value: Ranked) -> Result<()> {
         *self.seen.get_mut(self.len).ok_or(Error::Internal)? = Some(value);
         let mut slot = Self::slot(value.2);
@@ -618,21 +613,29 @@ impl Motions {
         {
             self.integer = Some(value);
         }
-        if self
-            .ranked
-            .last()
-            .copied()
-            .flatten()
-            .is_some_and(|worst| value >= worst)
-        {
-            return Ok(());
-        }
-        let mut next = Some(value);
-        for slot in &mut self.ranked {
-            if next.is_some_and(|value| slot.is_none_or(|best| value < best)) {
-                std::mem::swap(slot, &mut next);
+        let [first, second, third, fourth] = &mut self.ranked;
+        let before = |held: &Option<Ranked>| held.is_none_or(|held| value < held);
+        if before(fourth) {
+            if before(second) {
+                *fourth = *third;
+                *third = *second;
+                if before(first) {
+                    *second = *first;
+                    *first = Some(value);
+                } else {
+                    *second = Some(value);
+                }
+            } else if before(third) {
+                *fourth = *third;
+                *third = Some(value);
+            } else {
+                *fourth = Some(value);
             }
         }
+        let worst = fourth.map_or(u64::MAX, |worst| worst.0);
+        self.limit = self
+            .integer
+            .map_or(u64::MAX, |integer| worst.max(integer.0));
         Ok(())
     }
 
@@ -670,20 +673,28 @@ struct Probing<'a> {
     part: Part,
     predictor: Mv,
     source: &'a [u8],
-    origin: (usize, usize),
-    reference: &'a Reference,
+    offsets: super::frame::LumaOffsets<'a>,
+    planes: &'a [u8],
+    stride: usize,
     rates: cabac::MotionRates<'a>,
     weight: u64,
 }
 
 /// Scores the vectors of `mvs` that `motions` has not seen by SAD and
-/// vector rate, and keeps those within its cutoff. Gives the least of the
-/// scores `motions` holds for `mvs` afterwards.
-fn probe(at: &Probing<'_>, mvs: &[Mv], motions: &mut Motions) -> Result<Option<Ranked>> {
-    let cutoff = motions.cutoff();
+/// vector rate, and keeps those within its limit. Gives the least of the
+/// scores `motions` holds for `mvs` afterwards. `distinct` says no vector
+/// is twice in `mvs`.
+fn probe(
+    at: &Probing<'_>,
+    mvs: &[Mv],
+    distinct: bool,
+    motions: &mut Motions,
+) -> Result<Option<Ranked>> {
+    let limit = motions.limit;
     let mut entries = [(Mv::default(), 0, 0); 12];
     let mut offsets = [[0; 2]; 12];
-    let mut kinds = [[0; 12]; 2];
+    let mut sads = [0; 12];
+    let mut kinds = [[0u8; 12]; 2];
     let mut lens = [0; 2];
     let mut len = 0;
     let mut least: Option<Ranked> = None;
@@ -695,8 +706,7 @@ fn probe(at: &Probing<'_>, mvs: &[Mv], motions: &mut Motions) -> Result<Option<R
             Err(Error::Syntax) => continue,
             Err(e) => return Err(e),
         };
-        let accepted = entries.get(..len).ok_or(Error::Internal)?;
-        if accepted.iter().any(|entry| entry.0 == mv) {
+        if !distinct && entries.iter().take(len).any(|entry| entry.0 == mv) {
             continue;
         }
         if let Some(seen) = motions.find(mv)? {
@@ -704,57 +714,56 @@ fn probe(at: &Probing<'_>, mvs: &[Mv], motions: &mut Motions) -> Result<Option<R
             continue;
         }
         let bits = at.rates.rate(difference.x, difference.y);
-        if cutoff.is_some_and(|limit| satd_rate(at.weight, bits) > limit) {
+        let rate = satd_rate(at.weight, bits);
+        if rate > limit {
             continue;
         }
-        *entries.get_mut(len).ok_or(Error::Internal)? = (mv, bits, 0);
-        *offsets.get_mut(len).ok_or(Error::Internal)? = at.reference.luma_offsets(at.origin, mv);
-        let kind = usize::from(mv.x % 2 != 0 || mv.y % 2 != 0);
+        *entries.get_mut(len).ok_or(Error::Internal)? = (mv, bits, rate);
+        *offsets.get_mut(len).ok_or(Error::Internal)? = at.offsets.of(mv);
+        let kind = usize::from((mv.x | mv.y) & 1 != 0);
         let count = lens.get_mut(kind).ok_or(Error::Internal)?;
         *kinds
             .get_mut(kind)
             .and_then(|kind| kind.get_mut(*count))
-            .ok_or(Error::Internal)? = len;
+            .ok_or(Error::Internal)? = len as u8;
         *count += 1;
         len += 1;
     }
-    let [single, averaged] = kinds;
+    let [single, averaged] = &kinds;
     let [singles, averages] = lens;
-    let planes = at.reference.luma_planes();
-    let stride = at.reference.luma_stride();
-    let shape = (at.part.width, at.part.height);
-    let block = |index: usize| -> Result<[&[u8]; 2]> {
-        let [a, b] = offsets.get(index).copied().ok_or(Error::Internal)?;
+    let block = |index: u8| -> Result<[&[u8]; 2]> {
+        let [a, b] = *offsets.get(usize::from(index)).ok_or(Error::Internal)?;
         Ok([
-            planes.get(a..).ok_or(Error::Internal)?,
-            planes.get(b..).ok_or(Error::Internal)?,
+            at.planes.get(a..).ok_or(Error::Internal)?,
+            at.planes.get(b..).ok_or(Error::Internal)?,
         ])
     };
+    let shape = (at.part.width, at.part.height);
     for batch in single.get(..singles).ok_or(Error::Internal)?.chunks(4) {
         let [first, _] = block(*batch.first().ok_or(Error::Internal)?)?;
         let mut blocks = [first; 4];
-        for (block_samples, &index) in blocks.iter_mut().zip(batch) {
-            [*block_samples, _] = block(index)?;
+        for (samples, &index) in blocks.iter_mut().zip(batch).skip(1) {
+            [*samples, _] = block(index)?;
         }
-        let totals = crate::kernels::sad_x4(at.source, STRIDE, blocks, stride, shape)?;
+        let totals = crate::kernels::sad_x4(at.source, STRIDE, blocks, at.stride, shape)?;
         for (&index, total) in batch.iter().zip(totals) {
-            entries.get_mut(index).ok_or(Error::Internal)?.2 = total;
+            *sads.get_mut(usize::from(index)).ok_or(Error::Internal)? = total;
         }
     }
     for batch in averaged.get(..averages).ok_or(Error::Internal)?.chunks(4) {
         let first = block(*batch.first().ok_or(Error::Internal)?)?;
         let mut blocks = [first; 4];
-        for (block_samples, &index) in blocks.iter_mut().zip(batch) {
-            *block_samples = block(index)?;
+        for (samples, &index) in blocks.iter_mut().zip(batch).skip(1) {
+            *samples = block(index)?;
         }
-        let totals = crate::kernels::sad_x4_avg(at.source, STRIDE, blocks, stride, shape)?;
+        let totals = crate::kernels::sad_x4_avg(at.source, STRIDE, blocks, at.stride, shape)?;
         for (&index, total) in batch.iter().zip(totals) {
-            entries.get_mut(index).ok_or(Error::Internal)?.2 = total;
+            *sads.get_mut(usize::from(index)).ok_or(Error::Internal)? = total;
         }
     }
-    for &(mv, bits, sad) in entries.get(..len).ok_or(Error::Internal)? {
-        let value = (satd_rate(at.weight, bits) + sad, bits, mv);
-        if motions.cutoff().is_none_or(|limit| value.0 <= limit) {
+    for (&(mv, bits, rate), sad) in entries.iter().zip(sads).take(len) {
+        let value = (rate + sad, bits, mv);
+        if value.0 <= motions.limit {
             motions.insert(value)?;
             least = Some(least.map_or(value, |old| old.min(value)));
         }
@@ -778,10 +787,11 @@ fn overlaps(part: Part, x: usize, y: usize, size: usize) -> bool {
 impl Search<'_> {
     #[cfg(test)]
     fn probe(&self, part: Part, mvs: &[Mv], predictor: Mv, motions: &mut Motions) -> Result<()> {
-        probe(&self.probing(part, predictor)?, mvs, motions).map(|_| ())
+        probe(&self.probing(part, predictor)?, mvs, false, motions).map(|_| ())
     }
 
     fn probing(&self, part: Part, predictor: Mv) -> Result<Probing<'_>> {
+        let reference = self.reference()?;
         Ok(Probing {
             part,
             predictor,
@@ -791,8 +801,9 @@ impl Search<'_> {
                 .0
                 .get(Tile::at(part.x, part.y)..)
                 .ok_or(Error::Internal)?,
-            origin: (self.mx * 16 + part.x, self.my * 16 + part.y),
-            reference: self.reference()?,
+            offsets: reference.luma_offsets((self.mx * 16 + part.x, self.my * 16 + part.y)),
+            planes: reference.luma_planes(),
+            stride: reference.luma_stride(),
             rates: self
                 .decision
                 .contexts
@@ -1221,7 +1232,12 @@ impl Search<'_> {
             len += 1;
         }
         let at = self.probing(part, predictor)?;
-        probe(&at, starts.get(..len).ok_or(Error::Internal)?, motions)?;
+        probe(
+            &at,
+            starts.get(..len).ok_or(Error::Internal)?,
+            false,
+            motions,
+        )?;
         let quantum = (part.width * part.height) as u64 * (1u64 << (self.decision.qp / 6));
         let near = |motions: &Motions| {
             motions
@@ -1240,7 +1256,7 @@ impl Search<'_> {
                         x: origin.x + dx,
                         y: origin.y + dy,
                     });
-                probe(&at, &points, motions)?;
+                probe(&at, &points, true, motions)?;
                 if motions.integer.ok_or(Error::Internal)?.2 == origin {
                     break;
                 }
@@ -1250,7 +1266,7 @@ impl Search<'_> {
                 x: origin.x + dx,
                 y: origin.y + dy,
             });
-            probe(&at, &points, motions)?;
+            probe(&at, &points, true, motions)?;
         }
         let mut centre = motions.integer.ok_or(Error::Internal)?;
         for step in [2, 1] {
@@ -1270,7 +1286,7 @@ impl Search<'_> {
                     x: origin.x + dx,
                     y: origin.y + dy,
                 });
-                if let Some(value) = probe(&at, &points, motions)? {
+                if let Some(value) = probe(&at, &points, true, motions)? {
                     centre = centre.min(value);
                 }
                 if centre.2 == origin {

@@ -15,8 +15,8 @@ impl Mv {
 
     pub(crate) fn difference(self, predictor: Self) -> Result<Self> {
         let d = Self {
-            x: self.x.checked_sub(predictor.x).ok_or(Error::Syntax)?,
-            y: self.y.checked_sub(predictor.y).ok_or(Error::Syntax)?,
+            x: self.x.wrapping_sub(predictor.x),
+            y: self.y.wrapping_sub(predictor.y),
         };
         if !self.valid() || !(-32768..=32767).contains(&d.x) || !(-32768..=32767).contains(&d.y) {
             return Err(Error::Syntax);
