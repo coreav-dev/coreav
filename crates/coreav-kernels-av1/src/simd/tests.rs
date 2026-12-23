@@ -101,7 +101,12 @@ fn prediction<P: Pixel>(
         };
         whole * 1024 + fraction
     };
-    let (last_x, last_y) = (width - 1, height - 1);
+    // The picture can end before the plane that holds it.
+    let last = |random: &mut Random, side: usize| {
+        let past = random.pick(&[0, 0, 1, 2, 9]).min(side as i64 - 1);
+        side - 1 - past as usize
+    };
+    let (last_x, last_y) = (last(random, width), last(random, height));
     let block = InterBlock {
         x: at(random, last_x, w),
         y: at(random, last_y, h),
@@ -121,6 +126,54 @@ fn prediction<P: Pixel>(
         block_inter_prediction(&reference, &block, bit_depth, &mut pred).unwrap();
         pred
     })
+}
+
+/// Predictions at every whole position around each edge and corner of a
+/// picture that ends before its plane does.
+fn inter_edges<P: Pixel>(random: &mut Random, bit_depth: BitDepth) {
+    for (w, h) in [(2, 8), (4, 4), (8, 8), (12, 3), (16, 8), (17, 5), (64, 2)] {
+        for (right, below) in [(0, 0), (1, 2), (24, 1), (40, 0)] {
+            let (last_x, last_y) = (w + 23, h + 23);
+            let (width, height) = (last_x + 1 + right, last_y + 1 + below);
+            let data = random.samples::<P>(width * height, bit_depth);
+            let around = |last: usize, side: usize| {
+                let end = (last - side) as i64;
+                (-9..=4).chain(end - 6..=end + 3)
+            };
+            let inside = 9;
+            let along_x = around(last_x, w).map(|x| (x, inside));
+            let along_y = around(last_y, h).flat_map(|y| [(inside, y), (3, y), (-2, y)]);
+            for (x, y) in along_x.chain(along_y) {
+                let block = InterBlock {
+                    x: x * 1024 + 7 * 64,
+                    y: y * 1024 + 9 * 64,
+                    x_step: 1024,
+                    y_step: 1024,
+                    w,
+                    h,
+                    last_x,
+                    last_y,
+                    filter: [InterpFilter::EightTapSharp; 2],
+                    compound: random.next() & 1 == 0,
+                };
+                same(&format!("{block:?} {bit_depth:?} {width} {height}"), || {
+                    let reference = Plane::new(&data, width, width, height).unwrap();
+                    let mut pred = vec![i32::MIN; w * h];
+                    block_inter_prediction(&reference, &block, bit_depth, &mut pred).unwrap();
+                    pred
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn inter_prediction_repeats_the_edges_of_a_picture_smaller_than_its_plane() {
+    with_avx2(|random| {
+        inter_edges::<u8>(random, BitDepth::Eight);
+        inter_edges::<u16>(random, BitDepth::Ten);
+        inter_edges::<u16>(random, BitDepth::Twelve);
+    });
 }
 
 fn inter<P: Pixel>(random: &mut Random, bit_depth: BitDepth) {
