@@ -1,5 +1,5 @@
 use crate::tables::{DCT_BASIS, DST_BASIS};
-use crate::{BitDepth, Block, BlockMut, Error};
+use crate::{BitDepth, Block, BlockMut, BlockSize, Error};
 
 pub(crate) struct Scratch<const N: usize> {
     scaled: [[i32; N]; N],
@@ -82,7 +82,18 @@ pub fn inverse_residual(
     scaling: &[u8],
     output: BlockMut<'_, i32>,
 ) -> Result<(), Error> {
-    inverse(config, coefficients, scaling, output)
+    if coefficients.size != output.size {
+        return Err(Error::BlockSize);
+    }
+    let scaling = check(config, coefficients.size, Some(scaling))?;
+    let BlockMut { data, stride, .. } = output;
+    residual_rows(config, coefficients, scaling, |y, residuals| {
+        let start = y * stride;
+        data.get_mut(start..start + residuals.len())
+            .ok_or(Error::Buffer)?
+            .copy_from_slice(residuals);
+        Ok(())
+    })
 }
 
 /// Scales and transforms coefficient levels and adds the residual to `samples`, clipping to
@@ -106,14 +117,10 @@ pub fn reconstruct_residual(
         if coefficients.size != samples.size {
             return Err(Error::BlockSize);
         }
-        let n = coefficients.size.side();
-        if config.transform == InverseTransform::IntraLumaDst4 && n != 4 {
-            return Err(Error::Transform);
-        }
-        let scaling = check_scaling(config, n, scaling)?;
+        let scaling = check(config, coefficients.size, scaling)?;
         let quantizer = Quantizer::new(config, coefficients.size);
         let max = config.depth.max_sample();
-        return match n {
+        return match coefficients.size.side() {
             4 => vector.reconstruct_4(
                 config.transform == InverseTransform::IntraLumaDst4,
                 quantizer,
@@ -137,38 +144,48 @@ pub fn reconstruct_residual_scalar(
     scaling: Option<&[u8]>,
     samples: BlockMut<'_, u16>,
 ) -> Result<(), Error> {
-    let scaling = scaling.unwrap_or(&FLAT);
-    match coefficients.size.side() {
-        4 => inverse_then_add::<16>(config, coefficients, scaling, samples),
-        8 => inverse_then_add::<64>(config, coefficients, scaling, samples),
-        16 => inverse_then_add::<256>(config, coefficients, scaling, samples),
-        _ => inverse_then_add::<1024>(config, coefficients, scaling, samples),
-    }
-}
-
-fn inverse_then_add<const AREA: usize>(
-    config: Reconstruction,
-    coefficients: Block<'_, i16>,
-    scaling: &[u8],
-    samples: BlockMut<'_, u16>,
-) -> Result<(), Error> {
-    let size = coefficients.size;
-    if size != samples.size {
+    if coefficients.size != samples.size {
         return Err(Error::BlockSize);
     }
-    let mut residual = [0; AREA];
-    let output = BlockMut::new(&mut residual, size.side(), size)?;
-    inverse(config, coefficients, scaling, output)?;
-    add_in_place(
-        config.depth,
-        Block::new(&residual, size.side(), size)?,
-        samples,
-    )
+    let scaling = check(config, coefficients.size, scaling)?;
+    let n = samples.size.side();
+    let max = config.depth.max_sample();
+    let BlockMut { data, stride, .. } = samples;
+    for y in 0..n {
+        let row = data.get(y * stride..y * stride + n).ok_or(Error::Buffer)?;
+        if crate::domain::exceeds(row, max) {
+            return Err(Error::Sample);
+        }
+    }
+    residual_rows(config, coefficients, scaling, |y, residuals| {
+        let start = y * stride;
+        let row = data
+            .get_mut(start..start + residuals.len())
+            .ok_or(Error::Buffer)?;
+        for (sample, &residual) in row.iter_mut().zip(residuals) {
+            *sample = residual
+                .saturating_add(i32::from(*sample))
+                .clamp(0, i32::from(max)) as u16;
+        }
+        Ok(())
+    })
 }
 
 static FLAT: [u8; 32 * 32] = [16; 32 * 32];
 
-fn check_scaling(config: Reconstruction, n: usize, scaling: Option<&[u8]>) -> Result<&[u8], Error> {
+/// The block's scaling factors, or why the block cannot be transformed.
+fn check(config: Reconstruction, size: BlockSize, scaling: Option<&[u8]>) -> Result<&[u8], Error> {
+    let n = size.side();
+    if matches!(
+        config.transform,
+        InverseTransform::Skip | InverseTransform::IntraLumaDst4
+    ) && n != 4
+    {
+        return Err(Error::Transform);
+    }
+    if config.transform == InverseTransform::Bypass {
+        return Ok(&FLAT);
+    }
     if config.qp > 51 + 6 * (config.depth.bits() - 8) {
         return Err(Error::Qp);
     }
@@ -182,17 +199,6 @@ fn check_scaling(config: Reconstruction, n: usize, scaling: Option<&[u8]>) -> Re
     Ok(scaling)
 }
 
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub fn inverse_residual_scalar(
-    config: Reconstruction,
-    coefficients: Block<'_, i16>,
-    scaling: &[u8],
-    output: BlockMut<'_, i32>,
-) -> Result<(), Error> {
-    inverse(config, coefficients, scaling, output)
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct Quantizer {
     pub(crate) level_scale: i32,
@@ -202,7 +208,7 @@ pub(crate) struct Quantizer {
 }
 
 impl Quantizer {
-    fn new(config: Reconstruction, size: crate::BlockSize) -> Self {
+    fn new(config: Reconstruction, size: BlockSize) -> Self {
         Self {
             level_scale: match config.qp % 6 {
                 0 => 40,
@@ -219,61 +225,34 @@ impl Quantizer {
     }
 }
 
-fn inverse(
+/// Passes each row of the block's residual to `write`, from the top.
+fn residual_rows(
     config: Reconstruction,
     coefficients: Block<'_, i16>,
     scaling: &[u8],
-    mut output: BlockMut<'_, i32>,
+    mut write: impl FnMut(usize, &[i32]) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    if coefficients.size != output.size {
-        return Err(Error::BlockSize);
-    }
     let n = coefficients.size.side();
-    if matches!(
-        config.transform,
-        InverseTransform::Skip | InverseTransform::IntraLumaDst4
-    ) && n != 4
-    {
-        return Err(Error::Transform);
-    }
     if config.transform == InverseTransform::Bypass {
+        let mut residuals = [0; 32];
+        let residuals = residuals.get_mut(..n).ok_or(Error::BlockSize)?;
         for y in 0..n {
-            for x in 0..n {
-                output.put(x, y, i32::from(coefficients.at(x, y)?))?;
+            for (x, residual) in residuals.iter_mut().enumerate() {
+                *residual = i32::from(coefficients.at(x, y)?);
             }
+            write(y, residuals)?;
         }
         return Ok(());
     }
-    let scaling = check_scaling(config, n, Some(scaling))?;
     match (n, config.transform) {
         (4, InverseTransform::IntraLumaDst4) => {
-            transform(config, &DST_4, coefficients, scaling, output)
+            multiply::<4, false>(config, &DST_4, coefficients, scaling, write)
         }
-        (4, _) => transform(config, &DCT_4, coefficients, scaling, output),
-        (8, _) => mirrored(config, &DCT_8, coefficients, scaling, output),
-        (16, _) => mirrored(config, &DCT_16, coefficients, scaling, output),
-        _ => mirrored(config, &DCT_32, coefficients, scaling, output),
+        (4, _) => multiply::<4, false>(config, &DCT_4, coefficients, scaling, write),
+        (8, _) => multiply::<8, true>(config, &DCT_8, coefficients, scaling, write),
+        (16, _) => multiply::<16, true>(config, &DCT_16, coefficients, scaling, write),
+        _ => multiply::<32, true>(config, &DCT_32, coefficients, scaling, write),
     }
-}
-
-fn transform<const N: usize>(
-    config: Reconstruction,
-    matrix: &[[i32; N]; N],
-    coefficients: Block<'_, i16>,
-    scaling: &[u8],
-    output: BlockMut<'_, i32>,
-) -> Result<(), Error> {
-    multiply::<N, false>(config, matrix, coefficients, scaling, output)
-}
-
-fn mirrored<const N: usize>(
-    config: Reconstruction,
-    matrix: &[[i32; N]; N],
-    coefficients: Block<'_, i16>,
-    scaling: &[u8],
-    output: BlockMut<'_, i32>,
-) -> Result<(), Error> {
-    multiply::<N, true>(config, matrix, coefficients, scaling, output)
 }
 
 fn multiply<const N: usize, const MIRRORED: bool>(
@@ -281,7 +260,7 @@ fn multiply<const N: usize, const MIRRORED: bool>(
     matrix: &[[i32; N]; N],
     coefficients: Block<'_, i16>,
     scaling: &[u8],
-    output: BlockMut<'_, i32>,
+    mut write: impl FnMut(usize, &[i32]) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let mut scratch = Scratch::<N> {
         scaled: [[0; N]; N],
@@ -321,14 +300,10 @@ fn multiply<const N: usize, const MIRRORED: bool>(
     if config.transform == InverseTransform::Skip {
         let ts_shift = 5 + coefficients.size.log2();
         for (y, scaled) in scratch.scaled.iter().enumerate() {
-            let residuals = output
-                .data
-                .get_mut(y * output.stride..)
-                .and_then(<[i32]>::first_chunk_mut::<N>)
-                .ok_or(Error::Buffer)?;
-            for (residual, &value) in residuals.iter_mut().zip(scaled) {
-                *residual = ((value << ts_shift) + round) >> shift;
-            }
+            write(
+                y,
+                &scaled.map(|value| ((value << ts_shift) + round) >> shift),
+            )?;
         }
         return Ok(());
     }
@@ -372,11 +347,7 @@ fn multiply<const N: usize, const MIRRORED: bool>(
         }
     }
     for (y, intermediate) in scratch.intermediate.iter().enumerate() {
-        let residuals = output
-            .data
-            .get_mut(y * output.stride..)
-            .and_then(<[i32]>::first_chunk_mut::<N>)
-            .ok_or(Error::Buffer)?;
+        let mut residuals = [0; N];
         if MIRRORED {
             let mut parts = [[0; N]; 2];
             for (position, (&value, weights)) in
@@ -408,6 +379,7 @@ fn multiply<const N: usize, const MIRRORED: bool>(
                 *residual = (sum + round) >> shift;
             }
         }
+        write(y, &residuals)?;
     }
     Ok(())
 }
@@ -446,92 +418,6 @@ pub fn add_residual(
     if prediction.size != residual.size || prediction.size != output.size {
         return Err(Error::BlockSize);
     }
-    add_scalar(depth, prediction, residual, output)
-}
-
-/// Adds a residual to the samples it reconstructs, clipping to the sample depth.
-///
-/// The block's current samples are the prediction of equation 8-325 and must fit
-/// `depth`; residuals may span all of `i32`. Sizes must agree, strides may
-/// differ, and padding is untouched. Invalid inputs are rejected before writes.
-pub fn add_residual_in_place(
-    depth: BitDepth,
-    residual: Block<'_, i32>,
-    samples: BlockMut<'_, u16>,
-) -> Result<(), Error> {
-    if residual.size != samples.size {
-        return Err(Error::BlockSize);
-    }
-    add_in_place(depth, residual, samples)
-}
-
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub fn add_residual_scalar(
-    depth: BitDepth,
-    prediction: Block<'_, u16>,
-    residual: Block<'_, i32>,
-    output: BlockMut<'_, u16>,
-) -> Result<(), Error> {
-    if prediction.size != residual.size || prediction.size != output.size {
-        return Err(Error::BlockSize);
-    }
-    add_scalar(depth, prediction, residual, output)
-}
-
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub fn add_residual_in_place_scalar(
-    depth: BitDepth,
-    residual: Block<'_, i32>,
-    samples: BlockMut<'_, u16>,
-) -> Result<(), Error> {
-    if residual.size != samples.size {
-        return Err(Error::BlockSize);
-    }
-    add_in_place(depth, residual, samples)
-}
-
-fn add_in_place(
-    depth: BitDepth,
-    residual: Block<'_, i32>,
-    samples: BlockMut<'_, u16>,
-) -> Result<(), Error> {
-    let n = samples.size.side();
-    let max = depth.max_sample();
-    for y in 0..n {
-        let row = samples
-            .data
-            .get(y * samples.stride..y * samples.stride + n)
-            .ok_or(Error::Buffer)?;
-        if crate::domain::exceeds(row, max) {
-            return Err(Error::Sample);
-        }
-    }
-    for y in 0..n {
-        let residual = residual
-            .data
-            .get(y * residual.stride..y * residual.stride + n)
-            .ok_or(Error::Buffer)?;
-        let row = samples
-            .data
-            .get_mut(y * samples.stride..y * samples.stride + n)
-            .ok_or(Error::Buffer)?;
-        for (sample, &residual) in row.iter_mut().zip(residual) {
-            *sample = residual
-                .saturating_add(i32::from(*sample))
-                .clamp(0, i32::from(max)) as u16;
-        }
-    }
-    Ok(())
-}
-
-fn add_scalar(
-    depth: BitDepth,
-    prediction: Block<'_, u16>,
-    residual: Block<'_, i32>,
-    output: BlockMut<'_, u16>,
-) -> Result<(), Error> {
     match (depth.bits(), prediction.size.side()) {
         (8, 4) => add_rows::<4, 255>(prediction, residual, output),
         (8, 8) => add_rows::<8, 255>(prediction, residual, output),

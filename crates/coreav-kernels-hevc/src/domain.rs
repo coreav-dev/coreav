@@ -292,6 +292,7 @@ impl<'a, T> BlockMut<'a, T> {
         self.size
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn put(&mut self, x: usize, y: usize, value: T) -> Result<(), Error> {
         *self
             .data
