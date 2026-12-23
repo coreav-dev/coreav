@@ -43,9 +43,11 @@ class Probe(unittest.TestCase):
             return av1_corpus.frames(pathlib.Path('x.mp4'), self.args)['status']
 
     def test_only_a_named_other_codec_is_excluded(self):
-        self.assertEqual(self.status(0, subprocess.CompletedProcess([], 0, 'h264\n', '')), 'other_codec')
+        named = '{"streams": [{"codec_name": "h264", "side_data_list": [{}]}]}'
+        self.assertEqual(self.status(0, subprocess.CompletedProcess([], 0, named, '')), 'other_codec')
         for default, probe in ((0, subprocess.CompletedProcess([], 1, '', 'failed')),
                                (0, subprocess.CompletedProcess([], 0, '', '')),
+                               (0, subprocess.CompletedProcess([], 0, '{"streams": [{}]}', '')),
                                (None, None)):
             self.assertEqual(self.status(default, probe), 'probe_failed')
 

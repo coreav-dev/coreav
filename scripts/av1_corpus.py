@@ -81,15 +81,19 @@ def default_video_codec(path, args):
         return None, 'no default video stream'
     try:
         r = subprocess.run([args.ffprobe, '-v', 'error', '-select_streams', str(stream), '-show_entries',
-                            'stream=codec_name', '-of', 'csv=p=0', str(path)], capture_output=True,
+                            'stream=codec_name', '-of', 'json', str(path)], capture_output=True,
                            text=True, timeout=120, check=False, env=thumbnail_oracle.ENV)
     except subprocess.TimeoutExpired:
         return None, 'timeout'
-    codec = r.stdout.strip()
-    if r.returncode == 0 and re.fullmatch(r'[a-z0-9_]+', codec):
+    try:
+        streams = json.loads(r.stdout or '{}').get('streams', [])
+    except ValueError:
+        streams = []
+    codec = streams[0].get('codec_name') if len(streams) == 1 else None
+    if r.returncode == 0 and isinstance(codec, str) and re.fullmatch(r'[a-z0-9_]+', codec):
         return codec, None
     error = (r.stderr.strip().splitlines() or [''])[-1].replace(str(path), 'FILE')
-    return None, f'exit {r.returncode}, output {codec[:60]!r}, {error[:160]!r}'
+    return None, f'exit {r.returncode}, {len(streams)} streams, {error[:160]!r}'
 
 
 def frames(path, args):
