@@ -1097,6 +1097,9 @@ pub(super) fn predict(
                 return Err(Error::InvalidData("inter_prediction_overlap"));
             }
             cell.motion = Some(motion);
+            if cell.skipped {
+                cell.reconstructed = 7;
+            }
             cell.edges |= u8::from(x == 0) | (u8::from(y == 0) << 1);
         }
     }
