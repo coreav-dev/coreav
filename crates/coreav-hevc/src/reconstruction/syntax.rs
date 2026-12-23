@@ -1685,9 +1685,7 @@ impl Walker<'_, '_, '_> {
         let mask = 1 << block.component;
         let constrained = self.input.pps.constrained_intra;
         let available = |cell: &Cell| {
-            cell.slice() == self.slice
-                && cell.reconstructed() & mask != 0
-                && (!constrained || cell.mode().is_some())
+            cell.has_samples(self.slice, mask) && (!constrained || cell.mode().is_some())
         };
         if let Some(column) = column {
             let cells = cells(column, luma_y)?.iter().step_by(columns);
@@ -1750,7 +1748,7 @@ impl Walker<'_, '_, '_> {
         for (row, line) in self.cells_mut([area.x, area.y], [side, side])?.enumerate() {
             let above = marks(u8::from(row == 0) << 1);
             for cell in line.iter_mut() {
-                if cell.reconstructed() & mask != 0 || cell.slice() != slice {
+                if !cell.lacks_samples(slice, mask) {
                     return Err(Error::InvalidData("intra_reconstruction_overlap"));
                 }
                 cell.mark(above);

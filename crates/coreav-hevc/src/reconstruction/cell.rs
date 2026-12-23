@@ -115,6 +115,10 @@ impl Cell {
         }
     }
 
+    pub(super) const fn has_motion(self) -> bool {
+        self.bits & LISTS.mask() != 0
+    }
+
     pub(super) const fn skipped(self) -> bool {
         self.bits & SKIPPED.mask() != 0
     }
@@ -151,6 +155,17 @@ impl Cell {
         self.bits & PROTECTED.mask() != 0
     }
 
+    /// Whether the cell belongs to `slice` and has samples of all of `components`.
+    pub(super) const fn has_samples(self, slice: u32, components: u8) -> bool {
+        let wanted = SLICE.of(slice as u64) | RECONSTRUCTED.of(components as u64);
+        self.bits & (SLICE.mask() | RECONSTRUCTED.of(components as u64)) == wanted
+    }
+
+    /// Whether the cell belongs to `slice` and has samples of none of `components`.
+    pub(super) const fn lacks_samples(self, slice: u32, components: u8) -> bool {
+        self.bits & (SLICE.mask() | RECONSTRUCTED.of(components as u64)) == SLICE.of(slice as u64)
+    }
+
     /// Whether the cell has a mode, motion or samples.
     pub(super) const fn is_predicted(self) -> bool {
         self.bits & (MODE.mask() | LISTS.mask() | RECONSTRUCTED.mask()) != 0
@@ -176,6 +191,7 @@ impl Cell {
         self.set(MODE, mode.map_or(0, |mode| u64::from(mode.number()) + 1));
     }
 
+    #[inline]
     pub(super) fn set_motion(&mut self, motion: Option<Motion>) {
         let lists = motion.map_or([None; 2], Motion::lists);
         let (mut used, mut references) = (0, 0);
@@ -249,6 +265,7 @@ impl Cell {
 }
 
 impl From<Fields> for Cell {
+    #[inline]
     fn from(fields: Fields) -> Self {
         let mut cell = Self::empty();
         cell.set_mode(fields.mode);
@@ -263,5 +280,161 @@ impl From<Fields> for Cell {
         cell.set(TRANSFORM_EDGES, u64::from(fields.transform_edges));
         cell.set_protected(fields.protected);
         cell
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Values = (
+        Option<IntraMode>,
+        Option<Motion>,
+        [bool; 3],
+        [u8; 4],
+        i8,
+        u32,
+    );
+
+    fn read(cell: Cell) -> Values {
+        (
+            cell.mode(),
+            cell.motion(),
+            [cell.skipped(), cell.luma_residual(), cell.protected()],
+            [
+                cell.depth(),
+                cell.reconstructed(),
+                cell.edges(),
+                cell.transform_edges(),
+            ],
+            cell.qp(),
+            cell.slice(),
+        )
+    }
+
+    fn reference(reference: u8, index: u8, x: i16, y: i16) -> MotionReference {
+        MotionReference {
+            reference,
+            index,
+            vector: MotionVector { x, y },
+        }
+    }
+
+    fn cells() -> impl Iterator<Item = (Cell, Values)> {
+        let modes = [None, IntraMode::new(0).ok(), IntraMode::new(34).ok()];
+        let first = reference(15, 0, i16::MIN, i16::MAX);
+        let second = reference(0, 15, -1, 1);
+        let motions = [
+            None,
+            Some(Motion::L0(first)),
+            Some(Motion::L1(first)),
+            Some(Motion::Bi([first, second])),
+            Some(Motion::Bi([second, first])),
+        ];
+        (0..720usize).map(move |n| {
+            let flags = [n % 2 == 0, n / 2 % 2 == 0, n / 4 % 2 == 0];
+            let small = [
+                (n % 4) as u8,
+                (n / 3 % 8) as u8,
+                (n / 5 % 4) as u8,
+                (n / 7 % 4) as u8,
+            ];
+            let qp = [-64, -13, -1, 0, 51, 63][n % 6];
+            let slice = [0, 1, 1 << 20, Cell::MAX_SLICE][n / 6 % 4];
+            let (mode, motion) = (modes[n % 3], motions[n / 3 % 5]);
+            let cell = Cell::from(Fields {
+                mode,
+                motion,
+                skipped: flags[0],
+                luma_residual: flags[1],
+                depth: small[0],
+                reconstructed: small[1],
+                qp,
+                slice,
+                edges: small[2],
+                transform_edges: small[3],
+                protected: flags[2],
+            });
+            (cell, (mode, motion, flags, small, qp, slice))
+        })
+    }
+
+    #[test]
+    fn every_field_keeps_its_value_next_to_the_others() {
+        for (cell, values) in cells() {
+            assert_eq!(read(cell), values);
+            let (mode, motion, ..) = values;
+            assert_eq!(cell.has_motion(), motion.is_some());
+            assert_eq!(
+                cell.is_predicted(),
+                mode.is_some() || motion.is_some() || cell.reconstructed() != 0
+            );
+        }
+        for (cell, (.., [_, done, ..], _, slice)) in cells() {
+            for components in [1, 2, 4, 6, 7] {
+                for other in [slice, slice ^ 1] {
+                    assert_eq!(
+                        cell.has_samples(other, components),
+                        other == slice && done & components == components
+                    );
+                    assert_eq!(
+                        cell.lacks_samples(other, components),
+                        other == slice && done & components == 0
+                    );
+                }
+            }
+        }
+        assert_eq!(read(Cell::empty()), (None, None, [false; 3], [0; 4], 0, 0));
+    }
+
+    #[test]
+    fn a_setter_changes_only_its_own_field() {
+        for (start, old) in cells() {
+            for (other, new) in cells().step_by(37) {
+                let mut cell = start;
+                cell.set_mode(other.mode());
+                assert_eq!(read(cell), (new.0, old.1, old.2, old.3, old.4, old.5));
+                cell.set_motion(other.motion());
+                assert_eq!(read(cell), (new.0, new.1, old.2, old.3, old.4, old.5));
+                cell.set_protected(other.protected());
+                let flags = [old.2[0], old.2[1], new.2[2]];
+                assert_eq!(read(cell), (new.0, new.1, flags, old.3, old.4, old.5));
+                cell.set_qp(other.qp());
+                assert_eq!(read(cell), (new.0, new.1, flags, old.3, new.4, old.5));
+                cell.set_reconstructed(other.reconstructed());
+                cell.set_edges(other.edges());
+                let small = [old.3[0], new.3[1], new.3[2], old.3[3]];
+                assert_eq!(read(cell), (new.0, new.1, flags, small, new.4, old.5));
+            }
+        }
+    }
+
+    #[test]
+    fn marks_and_motion_add_to_what_a_cell_holds() {
+        for (start, old) in cells() {
+            for (other, new) in cells().step_by(37) {
+                let mut cell = start;
+                cell.mark(Marks {
+                    reconstructed: other.reconstructed(),
+                    luma_residual: other.luma_residual(),
+                    edges: other.edges(),
+                    transform_edges: other.transform_edges(),
+                });
+                let flags = [old.2[0], old.2[1] || new.2[1], old.2[2]];
+                let small = [
+                    old.3[0],
+                    old.3[1] | new.3[1],
+                    old.3[2] | new.3[2],
+                    old.3[3] | new.3[3],
+                ];
+                assert_eq!(read(cell), (old.0, old.1, flags, small, old.4, old.5));
+                let mut predicted = Cell::empty();
+                predicted.set_motion(new.1);
+                predicted.set_edges(other.edges());
+                cell.set_motion(None);
+                cell.predict(predicted);
+                assert_eq!(read(cell), (old.0, new.1, flags, small, old.4, old.5));
+            }
+        }
     }
 }
