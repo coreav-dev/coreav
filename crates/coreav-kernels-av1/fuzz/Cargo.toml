@@ -31,5 +31,26 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "transform"
+path = "fuzz_targets/transform.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "deblock"
+path = "fuzz_targets/deblock.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "restoration"
+path = "fuzz_targets/restoration.rs"
+test = false
+doc = false
+bench = false
+
 [lints.rust]
 unsafe_code = "forbid"
