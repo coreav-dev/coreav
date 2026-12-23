@@ -15,7 +15,7 @@ name: av1-conformance
 # specification. The same vectors and streams then go through the native
 # backend of the decode boundary (crates/coreav-backend-av1), whose frames
 # must be the published lists' and the oracle's.
-# On main pushes, daily and on dispatch, bar C1 on AOM's AV1 conformance
+# Daily and on dispatch, bar C1 on AOM's AV1 conformance
 # streams (scripts/av1_conformance.py), in shards.
 #
 # workflow-check: not required
@@ -180,7 +180,7 @@ jobs:
           retention-days: 30
 
   av1-streams-plan:
-    if: github.event_name != 'pull_request'
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
