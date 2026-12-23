@@ -2,11 +2,13 @@
 //! either fails with an error or writes an output that the parser accepts,
 //! with the movie box first, whose streams hold every sample of the kept
 //! source streams: the same bytes, decode durations and composition
-//! offsets, in order, before any timecode track asked for.
+//! offsets, in order, before every timecode track asked for or, where they
+//! do not fit, none.
 #![no_main]
 
 use coreav_isobmff::{
-    Allowlist, Budget, BufferedSource, Limits, Packet, Rational, SliceSource, Source, probe,
+    Allowlist, Budget, BufferedSource, Limits, Packet, Rational, SliceSource, Source, TrackKind,
+    probe,
 };
 use coreav_isobmff_write::{OnUnsupported, RemuxOptions, StreamTimecode, Timecode, remux_mp4};
 use libfuzzer_sys::fuzz_target;
@@ -84,7 +86,9 @@ fuzz_target!(|data: &[u8]| {
     .expect("the output parses");
     assert!(!movie.fragmented);
     let copied = summary.tracks.len();
-    assert_eq!(movie.tracks.len(), copied + options.timecodes.len());
+    let timecodes = movie.tracks.get(copied..).expect("every kept stream");
+    assert!(timecodes.is_empty() || timecodes.len() == options.timecodes.len());
+    assert!(timecodes.iter().all(|t| t.kind == TrackKind::Timecode));
     for (nth, kept) in summary.tracks.iter().enumerate() {
         let written = packets(&out, &Limits::default(), None, nth);
         let source = packets(input, &limits, Some(kept.stream_index), 0);

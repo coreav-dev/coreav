@@ -14,10 +14,14 @@ import copy_check
 import late_copy_ci
 
 PARENTS = (b'moov', b'trak', b'tref')
+HEADER = ('flags', 'layer', 'alternate_group', 'volume', 'matrix', 'width', 'height')
 
 
-def has_timecode(stream):
-    return stream.get('codec_type') == 'video' and 'timecode' in stream.get('tags', {})
+def file_timecode(ffprobe, path):
+    """The timecode ffprobe prints for the file, which no stream refers to."""
+    done = subprocess.run([ffprobe, '-v', 'error', '-show_entries', 'format_tags=timecode', '-of', 'csv=p=0', str(path)],
+                          capture_output=True, timeout=copy_check.TIMEOUT, check=True, text=True)
+    return done.stdout.strip()
 
 
 def applies(record, tools):
@@ -26,8 +30,11 @@ def applies(record, tools):
             or record['source'].endswith(copy_check.MATROSKA)):
         return False
     kept = {s['stream_index'] for s in detail['streams']}
-    return any(s['index'] in kept and has_timecode(s)
-               for s in copy_check.streams(tools['ffprobe'], record['source']) or [])
+    videos = [s for s in copy_check.streams(tools['ffprobe'], record['source']) or []
+              if s['index'] in kept and s.get('codec_type') == 'video'
+              and not s.get('disposition', {}).get('attached_pic')]
+    return bool(videos) and (any('timecode' in s.get('tags', {}) for s in videos)
+                             or bool(file_timecode(tools['ffprobe'], record['source'])))
 
 
 def description(ffprobe, path):
@@ -71,7 +78,8 @@ def header_problems(output, reference, positions):
         media = [remux_check.media_header(str(path), i) for path in (output, reference)]
         null = [remux_check.trak_box(str(path), i, ['mdia', 'minf', 'nmhd']) for path in (output, reference)]
         found += [f'timecode stream {i} {name}: {a}, ffmpeg {b}' for name, (a, b) in (
-            ('flags', (ours['flags'], theirs['flags'])), ('media header', media), ('null media header', null)) if a != b]
+            *((key, (ours[key], theirs[key])) for key in HEADER),
+            ('media header', media), ('null media header', null)) if a != b]
         timescale, duration = media[0] or (1, 0)
         length = -(-duration * clock // timescale)
         if ours['edits'] != [[length, 0, 1 << 16]] or ours['duration'] != length:

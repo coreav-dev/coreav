@@ -23,13 +23,19 @@ def record(kept=(0, 1), **changes):
 
 class Scope(unittest.TestCase):
     def test_only_whole_iso_copies_of_a_video_with_a_timecode_leave_the_registered_oracle(self):
-        cases = [(record(), [VIDEO, AUDIO], True), (record(kept=[1]), [VIDEO, AUDIO], False),
-                 (record(), [{**VIDEO, 'tags': {}}, AUDIO], False), (record(), None, False),
-                 (record(source='in.mkv'), [VIDEO, AUDIO], False), (record(detail={'stream': {}}), [VIDEO], False),
-                 *((record(job=job), [VIDEO, AUDIO], False) for job in ('clip', 'split', 'join'))]
-        for row, streams, expected in cases:
-            with self.subTest(record=row, streams=streams), \
-                    mock.patch.object(copy_check, 'streams', return_value=streams):
+        plain = {**VIDEO, 'tags': {}}
+        cover = {**plain, 'disposition': {'attached_pic': 1}}
+        cases = [(record(), [VIDEO, AUDIO], '', True), (record(kept=[1]), [VIDEO, AUDIO], '', False),
+                 (record(), [plain, AUDIO], '', False), (record(), None, '', False),
+                 (record(), [plain, AUDIO], '01:00:00:00', True), (record(), [cover, AUDIO], '01:00:00:00', False),
+                 (record(kept=[1]), [plain, AUDIO], '01:00:00:00', False),
+                 (record(source='in.mkv'), [VIDEO, AUDIO], '', False),
+                 (record(detail={'stream': {}}), [VIDEO], '', False),
+                 *((record(job=job), [VIDEO, AUDIO], '', False) for job in ('clip', 'split', 'join'))]
+        for row, streams, common, expected in cases:
+            with self.subTest(record=row, streams=streams, file=common), \
+                    mock.patch.object(copy_check, 'streams', return_value=streams), \
+                    mock.patch.object(checker, 'file_timecode', return_value=common):
                 self.assertEqual(checker.applies(row, {'ffprobe': 'ffprobe'}), expected)
 
 
@@ -68,6 +74,17 @@ class GeneratedRecords(unittest.TestCase):
         self.assertEqual(flac_concat_ci.current_oracle(self.record, self.tools), [])
         self.assertTrue(copy_check.oracle(self.record, self.tools))
 
+    def test_a_timecode_no_stream_refers_to_is_judged_too(self):
+        source = Path(self.record['source']).read_bytes()
+        self.assertEqual(source.count(b'tref'), 1)
+        with tempfile.TemporaryDirectory() as temporary:
+            alone = Path(temporary) / 'alone.mov'
+            alone.write_bytes(source.replace(b'tref', b'free'))
+            row = {**self.record, 'source': str(alone), 'input': str(alone)}
+            self.assertEqual(checker.file_timecode(self.tools['ffprobe'], alone),
+                             checker.description(self.tools['ffprobe'], self.record['source'])['tags'][0])
+            self.assertEqual(flac_concat_ci.current_oracle(row, self.tools), [])
+
     def test_a_copy_without_the_timecode_fails(self):
         self.assertIn('no timecode track', self.judge(checker.without_timecode(self.output)))
 
@@ -89,9 +106,13 @@ class GeneratedRecords(unittest.TestCase):
         edit = self.output.index(b'elst', track) + 4
         self.assertEqual(self.output[edit], 0)
         rate, null = edit + 16, self.output.index(b'nmhd')
+        header = self.output.index(b'tkhd', track) + 4
         reference = self.output.index(b'tmcd', self.output.index(b'tref'))
         faults = {'track duration': field(b'tkhd', 20), 'media duration': field(b'mdhd', 16),
                   'edit length': field(b'elst', 8), 'edit rate': (rate, 1 << 15),
+                  'layer': (header + 32, 1 << 16), 'alternate group': (header + 32, 1),
+                  'volume': (header + 36, 1 << 24), 'matrix': (header + 40, 1 << 15),
+                  'width': (header + 76, 1 << 16), 'height': (header + 80, 1 << 16),
                   'null media header': (null, int.from_bytes(b'free', 'big')),
                   'reference': (reference, int.from_bytes(b'chap', 'big'))}
         for name, (at, value) in faults.items():
