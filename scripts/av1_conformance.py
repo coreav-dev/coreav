@@ -336,7 +336,8 @@ def oracle_error(stderr):
     """The last lines of FFmpeg's error output, without the addresses that
     change from run to run."""
     lines = re.sub(r' @ 0x[0-9a-f]+', '', stderr.decode(errors='replace')).strip().splitlines()
-    return ' / '.join(lines[-8:])
+    negotiation = [line.strip() for line in lines if line.strip().startswith(('Link ', 'src:', 'dst:'))]
+    return ' / '.join(negotiation[-6:] + lines[-4:])
 
 
 def oracle_segments(ffmpeg, path, options, changes, identity_matrix):
