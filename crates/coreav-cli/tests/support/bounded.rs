@@ -111,7 +111,7 @@ fn run(
         receive(&written, &mut stdin);
         let complete = stdout.is_some() && stderr.is_some() && stdin.is_some();
         #[cfg(target_os = "linux")]
-        if exited.is_none() && coreav_worker::exec::has_exited(&mut child) {
+        if exited.is_none() && coreav_worker::exec::has_exited(&mut child)? {
             exited = Some(Instant::now());
             coreav_worker::exec::kill_group(&child);
         }

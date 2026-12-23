@@ -1598,9 +1598,12 @@ fn keep(mut child: Child, deadline: Instant, orders: &Receiver<()>, shared: &Sha
             Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {}
         }
-        if exec::has_exited(&mut child) {
+        // An error says the encoder has ended too: someone else reaped it.
+        // Its status is lost, which `finish` reports.
+        if exec::has_exited(&mut child).unwrap_or(true) {
             // What is left of the group (a process that inherited the
-            // pipes) ends with it.
+            // pipes) ends with it. After an error too: the system gives
+            // the group's id to no other while a process is left in it.
             exec::kill_group(&child);
             let status = child.wait().ok();
             shared.ended(Exit {
@@ -1615,7 +1618,7 @@ fn keep(mut child: Child, deadline: Instant, orders: &Receiver<()>, shared: &Sha
             break;
         }
     }
-    let exited = exec::has_exited(&mut child);
+    let exited = matches!(exec::has_exited(&mut child), Ok(true));
     exec::kill_group(&child);
     let _ = child.kill();
     let status = child.wait().ok();

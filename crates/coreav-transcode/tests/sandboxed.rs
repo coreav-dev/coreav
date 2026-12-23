@@ -39,7 +39,7 @@ fn main() -> ExitCode {
         eprintln!("skipping: the launcher needs Unix");
         return ExitCode::SUCCESS;
     }
-    let cases: [(&str, fn()); 19] = [
+    let cases: [(&str, fn()); 20] = [
         ("real encoders through the launcher", real_encoders),
         ("an encoder that exits early with an error", exits_early),
         (
@@ -71,6 +71,7 @@ fn main() -> ExitCode {
             "an encoder that leaves a child behind",
             child_ends_with_the_encoder,
         ),
+        ("an encoder the host program reaps", reaped_by_the_host),
         (
             "an encoder that leaves its group and stops",
             stops_outside_its_group,
@@ -460,16 +461,14 @@ fn child_keeps_pipes() {
     assert!(took < DEADLINE, "{took:?}");
 }
 
-/// A process the encoder leaves in its group ends with it, also when it holds
-/// none of the pipes.
-fn child_ends_with_the_encoder() {
-    let p = script(
-        "parent",
-        "sleep 60 </dev/null >/dev/null 2>&1 & echo \"child $! left\" >&2; exit 3",
-    );
-    let (result, _) = run(&p, 3, 1 << 20);
-    let e = result.unwrap_err();
-    let pid = e.message.split("child ").nth(1).unwrap();
+/// An encoder that exits with an error and leaves a process in its group,
+/// which holds none of the pipes.
+const LEAVES_A_CHILD: &str =
+    "sleep 60 </dev/null >/dev/null 2>&1 & echo \"child $! left\" >&2; exit 3";
+
+/// Asserts that the process the encoder of `error` left behind has ended.
+fn left_behind_is_gone(error: &Error) {
+    let pid = error.message.split("child ").nth(1).unwrap();
     let pid = pid.split(' ').next().unwrap();
     // Gone, or a zombie its new parent has not reaped yet. The kill is only
     // sent by now, so it may take a moment.
@@ -487,6 +486,56 @@ fn child_ends_with_the_encoder() {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+/// A process the encoder leaves in its group ends with it, also when it holds
+/// none of the pipes.
+fn child_ends_with_the_encoder() {
+    let p = script("parent", LEAVES_A_CHILD);
+    let (result, _) = run(&p, 3, 1 << 20);
+    left_behind_is_gone(&result.unwrap_err());
+}
+
+/// The host program reaps the encoder before CoreAV does (or ignores
+/// `SIGCHLD`): the encode fails at once, not at the deadline, and what the
+/// encoder left in its group still ends.
+#[cfg(unix)]
+fn reaped_by_the_host() {
+    use rustix::process::{WaitOptions, wait};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    // It reads all its input, so only its exit can end the encode.
+    let p = script("reaped", &format!("cat >/dev/null; {LEAVES_A_CHILD}"));
+    // CoreAV may still win the race for one encoder.
+    for _ in 0..10 {
+        let done = Arc::new(AtomicBool::new(false));
+        let reaper = std::thread::spawn({
+            let done = Arc::clone(&done);
+            move || {
+                while !done.load(Ordering::SeqCst) {
+                    if matches!(wait(WaitOptions::NOHANG), Ok(Some(_))) {
+                        return true;
+                    }
+                    std::thread::yield_now();
+                }
+                false
+            }
+        });
+        let (result, took) = run(&p, 3, 1 << 20);
+        done.store(true, Ordering::SeqCst);
+        let reaped = reaper.join().unwrap();
+        let e = result.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Backend, "{e:?}");
+        left_behind_is_gone(&e);
+        if reaped {
+            assert!(e.message.contains("cannot read how"), "{e:?}");
+            assert!(took < WELL_BEFORE_THE_DEADLINE, "{took:?}");
+            return;
+        }
+    }
+    panic!("the encoder was never reaped by the host");
+}
+
+#[cfg(not(unix))]
+fn reaped_by_the_host() {}
 
 /// An encoder that moves to its parent's group, out of the group kill's
 /// reach, and stops there is still killed at the deadline.

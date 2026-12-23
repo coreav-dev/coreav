@@ -262,7 +262,10 @@ same rule (`decode.md`, "The FFmpeg fallback").
   reaps it and ends the session at once with its status, so neither an
   encoder that fails early nor a process that inherited its pipes holds
   the transcode until the deadline. Killing before reaping keeps the
-  group's id from being reused in between. Systems other than Unix have no
+  group's id from being reused in between. When the host program reaps the
+  encoder itself or ignores `SIGCHLD`, `waitid` fails instead: the keeper
+  kills the group all the same and the transcode fails at once, because the
+  encoder's status is lost. Systems other than Unix have no
   process groups: there only the encoder itself is waited for and killed.
   Reaching the CPU limit is a `SIGKILL` (the
   limit is both soft and hard), reported as the encoder's failure like any
@@ -271,7 +274,8 @@ same rule (`decode.md`, "The FFmpeg fallback").
   server-hardening item): a process the encoder starts in a session or
   group of its own (`setsid`) is outside the group kill, and only the
   `RLIMIT_CPU` it inherited bounds it; the transcode still ends at its
-  deadline.
+  deadline. Known limitation: on macOS a process that forks constantly can,
+  rarely, escape the group kill.
 - **Rate control and timestamps.** Frames are written in presentation
   order, each with its source presentation time, as FFmpeg hands libx264
   the decoded frames' own times when it reads the source itself; the
