@@ -1131,14 +1131,18 @@ impl Walker<'_, '_, '_> {
         };
         let side = area.side();
         for (y, row) in self.cells_mut([area.x, area.y], [side, side])?.enumerate() {
-            for (x, cell) in row.iter_mut().enumerate() {
-                if cell.slice != 0 || cell.reconstructed != 0 {
-                    return Err(Error::InvalidData("intra_cu_overlap"));
-                }
-                *cell = Cell {
-                    edges: u8::from(x == 0) | (u8::from(y == 0) << 1),
-                    ..template
-                };
+            if row
+                .iter()
+                .any(|cell| cell.slice != 0 || cell.reconstructed != 0)
+            {
+                return Err(Error::InvalidData("intra_cu_overlap"));
+            }
+            row.fill(Cell {
+                edges: u8::from(y == 0) << 1,
+                ..template
+            });
+            if let Some(cell) = row.first_mut() {
+                cell.edges |= 1;
             }
         }
         Ok(())
@@ -1330,7 +1334,7 @@ impl Walker<'_, '_, '_> {
                     parent_chroma: [false; 2],
                 },
             )?;
-        } else {
+        } else if !skipped {
             self.mark(area, 7)?;
         }
         self.frame.inter_stats.skip_units += u64::from(skipped);
@@ -1577,10 +1581,12 @@ impl Walker<'_, '_, '_> {
         if luma || chroma.into_iter().any(|value| value) {
             self.delta_qp(cabac, cu.area)?;
         }
-        let mode = self.cell(area.x, area.y)?.mode;
-        if intra && mode.is_none() {
-            return Err(Error::InvalidData("intra_luma_mode"));
-        }
+        let mode = if intra {
+            let mode = self.cell(area.x, area.y)?.mode;
+            Some(mode.ok_or(Error::InvalidData("intra_luma_mode"))?)
+        } else {
+            None
+        };
         self.reconstruct(
             cabac,
             ReconstructionBlock {
@@ -1612,6 +1618,9 @@ impl Walker<'_, '_, '_> {
                         bypass: cu.bypass,
                     },
                 )?;
+            }
+            if area.log2 == 2 {
+                self.mark(Area { x, y, log2: 3 }, 6)?;
             }
         }
         Ok(())
@@ -1687,30 +1696,30 @@ impl Walker<'_, '_, '_> {
     }
 
     fn mark(&mut self, luma_area: Area, mask: u8) -> Result<()> {
-        let side = luma_area.side();
-        let count = side.div_ceil(4);
-        let first = self.cell_index(luma_area.x, luma_area.y)?;
-        let last = self.cell_index(luma_area.x + 4 * (count - 1), luma_area.y + 4 * (count - 1))?;
-        let columns = self.frame.info.width as usize / 4;
+        self.mark_cells(luma_area, mask, mask == 1, false)
+    }
+
+    /// Records that the components in `mask` of a block are reconstructed. A block that is a
+    /// luma transform block also records its edges and whether it has coefficients.
+    fn mark_cells(&mut self, area: Area, mask: u8, transform: bool, coded: bool) -> Result<()> {
+        let side = area.side();
         let slice = self.slice;
-        let cells = self
-            .frame
-            .cells
-            .get_mut(first..=last)
-            .ok_or(Error::InvalidData("intra_cell_address"))?;
-        for (row, line) in cells.chunks_mut(columns).enumerate() {
-            for (column, cell) in line.iter_mut().take(count).enumerate() {
+        let edge = mask & 1;
+        let transform_edge = u8::from(transform);
+        for (row, line) in self.cells_mut([area.x, area.y], [side, side])?.enumerate() {
+            let above = u8::from(row == 0) << 1;
+            for cell in line.iter_mut() {
                 if cell.reconstructed & mask != 0 || cell.slice != slice {
                     return Err(Error::InvalidData("intra_reconstruction_overlap"));
                 }
                 cell.reconstructed |= mask;
-                if mask & 1 != 0 {
-                    let edges = u8::from(column == 0) | (u8::from(row == 0) << 1);
-                    cell.edges |= edges;
-                    if mask == 1 {
-                        cell.transform_edges |= edges;
-                    }
-                }
+                cell.luma_residual |= coded;
+                cell.edges |= above * edge;
+                cell.transform_edges |= above * transform_edge;
+            }
+            if let Some(cell) = line.first_mut() {
+                cell.edges |= edge;
+                cell.transform_edges |= transform_edge;
             }
         }
         Ok(())
@@ -1853,18 +1862,9 @@ impl Walker<'_, '_, '_> {
                 BlockMut::new(plane, width, size)?,
             )?;
         }
-        self.mark(
-            Area {
-                x: block.area.x * scale,
-                y: block.area.y * scale,
-                log2: block.area.log2 + u32::from(block.component != 0),
-            },
-            1 << block.component,
-        )?;
-        if block.component == 0 && block.coded {
-            self.update_cells(block.area, |cell| {
-                cell.luma_residual = true;
-            })?;
+        if block.component == 0 {
+            let mask = if block.area.log2 > 2 { 7 } else { 1 };
+            self.mark_cells(block.area, mask, true, block.coded)?;
         }
         self.frame.stats.transform_units += 1;
         Ok(())
