@@ -339,6 +339,40 @@ mod tests {
     }
 
     #[test]
+    fn averaged_rows_round_up_and_leave_other_samples() {
+        for width in [4, 8, 16] {
+            for height in 1..=16 {
+                let extent = (height - 1) * 40 + width;
+                let a: Vec<u8> = (0..extent).map(|i| (i * 167 + i / 7) as u8).collect();
+                let b: Vec<u8> = (0..extent).map(|i| (i * 59 + 13) as u8).collect();
+                let mut out = vec![7; (height - 1) * 21 + width];
+                let len = out.len();
+                let want: Vec<u8> = (0..len)
+                    .map(|i| {
+                        let (y, x) = (i / 21, i % 21);
+                        if x < width {
+                            let at = y * 40 + x;
+                            (u16::from(a[at]) + u16::from(b[at])).div_ceil(2) as u8
+                        } else {
+                            7
+                        }
+                    })
+                    .collect();
+                let shape = (width, height);
+                assert_eq!(average_rows(&mut out, 21, [&a, &b], 40, shape), Ok(()));
+                assert_eq!(out, want);
+                let refused = Err(Error::Internal);
+                let short = &a[..extent - 1];
+                assert_eq!(average_rows(&mut out, 21, [short, &b], 40, shape), refused);
+                assert_eq!(average_rows(&mut out, 21, [&b, short], 40, shape), refused);
+                let short = &mut out[..len - 1];
+                assert_eq!(average_rows(short, 21, [&a, &b], 40, shape), refused);
+                assert_eq!(out, want);
+            }
+        }
+    }
+
+    #[test]
     fn squared_differences_match_the_scalar_sum_and_refuse_bad_areas() {
         let buffer: Vec<u8> = (0..4096usize).map(|i| (i * 167 + i / 7) as u8).collect();
         for width in [4, 8, 16] {

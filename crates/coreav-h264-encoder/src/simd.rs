@@ -454,6 +454,16 @@ mod tests {
             unsafe { std::slice::from_raw_parts(self.0.add(DATA - len), len) }
         }
 
+        fn tail_mut(&mut self, len: usize) -> &mut [u8] {
+            assert!(len <= DATA);
+            unsafe { std::slice::from_raw_parts_mut(self.0.add(DATA - len), len) }
+        }
+
+        fn head_mut(&mut self, len: usize) -> &mut [u8] {
+            assert!(len <= DATA);
+            unsafe { std::slice::from_raw_parts_mut(self.0, len) }
+        }
+
         fn head(&self, len: usize) -> &[u8] {
             assert!(len <= DATA);
             unsafe { std::slice::from_raw_parts(self.0, len) }
@@ -897,6 +907,56 @@ mod tests {
         assert_eq!(simd.forward_blocks::<8, 16>(a, b, 0, 16), None);
         assert_eq!(simd.forward_blocks::<16, 16>(a, b, usize::MAX, 16), None);
         assert_eq!(simd.forward_blocks::<16, 16>(a, b, 0, usize::MAX / 2), None);
+    }
+
+    #[test]
+    fn average_rows_stay_in_checked_extents_next_to_guard_pages() {
+        let Some(simd) = avx2() else {
+            return;
+        };
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        let mut out = Fence::new();
+        let mut first = Fence::new();
+        let mut second = Fence::new();
+        first.fill(|| rng.next() as u8);
+        second.fill(|| rng.next() as u8);
+        for width in [0, 3, 4, 8, 12, 16] {
+            for height in 0..=17 {
+                for (out_stride, stride) in [
+                    (width, width),
+                    (21, 80),
+                    (32, 17),
+                    (width, 3),
+                    (3, width),
+                    (21, usize::MAX),
+                ] {
+                    let extent = |stride| {
+                        extent(height, stride, width)
+                            .filter(|&len| len <= DATA)
+                            .unwrap_or(400)
+                    };
+                    let (written, read) = (extent(out_stride), extent(stride));
+                    for short in 0..4 {
+                        let len =
+                            |k: usize, len: usize| len.saturating_sub(usize::from(short == k));
+                        let (written, a, b) = (len(1, written), len(2, read), len(3, read));
+                        let shape = (width, height);
+                        let check = |out: &mut [u8], sources: [&[u8]; 2]| {
+                            out.fill(0xa5);
+                            let mut want = out.to_vec();
+                            let scalar = crate::kernels::average_rows_scalar(
+                                &mut want, out_stride, sources, stride, shape,
+                            );
+                            let got = simd.average_rows(out, out_stride, sources, stride, shape);
+                            assert_eq!(got, scalar.ok(), "{shape:?} {out_stride} {stride} {short}");
+                            assert_eq!(out, want, "{shape:?} {out_stride} {stride} {short}");
+                        };
+                        check(out.tail_mut(written), [first.tail(a), second.tail(b)]);
+                        check(out.head_mut(written), [first.head(a), second.head(b)]);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

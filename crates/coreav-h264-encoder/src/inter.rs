@@ -399,6 +399,17 @@ pub(super) fn predict_inter(
 /// Replaces the samples of `out` in the area of `part` by their rounded
 /// average with those of `other` (Equation 8-273).
 fn average(out: &mut Tile, other: &Tile, part: Part) -> Result<()> {
+    if part.width >= 4 {
+        let own = out.clone();
+        let at = Tile::at(part.x, part.y);
+        return crate::kernels::average_rows(
+            out.0.get_mut(at..).ok_or(Error::Internal)?,
+            STRIDE,
+            [&own.0, &other.0].map(|tile| tile.get(at..).unwrap_or_default()),
+            STRIDE,
+            (part.width, part.height),
+        );
+    }
     for row in part.y..part.y + part.height {
         let at = Tile::at(part.x, row);
         let out = out.0.get_mut(at..at + part.width).ok_or(Error::Internal)?;
