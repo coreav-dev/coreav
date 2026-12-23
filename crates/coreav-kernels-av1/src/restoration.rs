@@ -107,6 +107,9 @@ pub fn wiener_filter<P: Pixel>(
     if !checks(src, dst, b) {
         return None;
     }
+    if b.w == 0 || b.h == 0 {
+        return Some(());
+    }
     #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
     if let Some(avx2) = Avx2::detect()
         && let Some(()) = avx2.wiener_filter(src, dst, b, coeffs, bit_depth)
@@ -159,6 +162,9 @@ pub fn self_guided_filter<P: Pixel>(
 ) -> Option<()> {
     if !checks(src, dst, b) {
         return None;
+    }
+    if b.w == 0 || b.h == 0 {
+        return Some(());
     }
     #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
     if let Some(avx2) = Avx2::detect()

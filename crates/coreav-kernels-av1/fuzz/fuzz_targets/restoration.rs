@@ -8,8 +8,8 @@ fn run<P: Pixel>(input: &mut Input<'_>, bit_depth: BitDepth) {
     let block = RestorationBlock {
         x: input.size(0, 9),
         y: input.size(0, 9),
-        w: input.size(1, 70),
-        h: input.size(1, 12),
+        w: input.size(0, 70),
+        h: input.size(0, 12),
     };
     let width = block.x + block.w + input.size(0, 9);
     let height = block.y + block.h + input.size(0, 9);

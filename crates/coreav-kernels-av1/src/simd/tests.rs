@@ -447,8 +447,8 @@ fn deblocking_equals_the_scalar_kernel() {
 fn restoration<P: Pixel>(random: &mut Random, bit_depth: BitDepth) {
     let small = |random: &mut Random| random.pick(&[0, 1, 2, 3, 5, 20]) as usize;
     let (w, h) = (
-        random.pick(&[1, 2, 7, 8, 15, 16, 17, 40, 64, 64, 100, 256]),
-        random.pick(&[1, 2, 4, 4, 7, 32, 64]),
+        random.pick(&[0, 1, 2, 7, 8, 15, 16, 17, 40, 64, 64, 100, 256]),
+        random.pick(&[0, 1, 2, 4, 4, 7, 32, 64]),
     );
     let block = RestorationBlock {
         x: small(random),
