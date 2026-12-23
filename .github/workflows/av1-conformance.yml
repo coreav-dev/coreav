@@ -275,7 +275,7 @@ jobs:
             --divergences crates/coreav-av1/tests/data/conformance-divergences.json \
             "$RUNNER_TEMP"/results/shard-*.json
 
-  av1-speed:
+  av1-conformance-speed:
     if: github.event_name == 'workflow_dispatch' && inputs.speed
     runs-on: ubuntu-24.04
     timeout-minutes: 300
@@ -303,7 +303,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
-          name: av1-speed
+          name: av1-conformance-speed
           path: ${{ runner.temp }}/speed
           if-no-files-found: ignore
           retention-days: 30
