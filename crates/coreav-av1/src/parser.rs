@@ -497,11 +497,27 @@ impl Parser {
         Ok(())
     }
 
+    /// [`Parser::read_tile_group`], after whose failure the frame has no more
+    /// tile groups: its blocks hold a part of the tile that failed.
+    fn tile_group(
+        &mut self,
+        r: &mut BitReader,
+        obu: &[u8],
+        sequence: &SequenceHeader,
+        frame_obu: bool,
+    ) -> Result<Obu> {
+        let group = self.read_tile_group(r, obu, sequence, frame_obu);
+        if group.is_err() {
+            self.pending = None;
+        }
+        group
+    }
+
     /// `tile_group_obu( sz )` (5.11.1) of the OBU `obu`, which `r` reads:
     /// its header, the tile sizes, which must fit the OBU, and each tile,
     /// decoded with exactly its bytes when the frame's tiles are decoded. In
     /// a frame OBU the group holds every tile (6.11.1).
-    fn tile_group(
+    fn read_tile_group(
         &mut self,
         r: &mut BitReader,
         obu: &[u8],

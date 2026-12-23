@@ -451,6 +451,15 @@ pub(crate) struct LrUnit {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_budget_covers_the_arrays_of_a_frame() {
+        let t = TileBlocks::new(0..40, 0..70, (1, 1)).unwrap();
+        let lf_tx_size: usize = t.lf_tx_size.iter().map(Vec::len).sum();
+        let bytes =
+            size_of_val(&t.mi[..]) + size_of_val(&t.delta_lf[..]) + t.uv_mode.len() + lf_tx_size;
+        assert_eq!(FrameBlocks::bytes_for(40, 70), bytes as u64);
+    }
+
     /// A frame of 40 by 70 4x4 blocks in 4:2:0, in 3 by 3 tiles, holds what
     /// the same writes leave in one rectangle.
     #[test]

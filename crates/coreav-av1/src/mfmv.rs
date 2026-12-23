@@ -83,6 +83,10 @@ pub(crate) fn motion_field_estimation(
         ref_to_dst: std::array::from_fn(|r| dist(hdr.order_hint, hint(r))),
         projected: filled(w8.checked_mul(h8), Projected::default())?,
     };
+    debug_assert_eq!(
+        size_of_val(&field.projected[..]) as u64,
+        MotionField::bytes_for(hdr.size.mi_rows, hdr.size.mi_cols)
+    );
     let mut project =
         |src: usize, dst_sign: i32| projection(seq, hdr, refs, &mut field, src, dst_sign);
     let last_alt_order_hint = refs
