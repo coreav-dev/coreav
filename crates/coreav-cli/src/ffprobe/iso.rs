@@ -532,10 +532,10 @@ pub(super) fn probe<S: Source>(
         // Presentation starts after the leading empty edits, in the track's
         // ticks, whatever media edits follow. For lists beyond the simple
         // model `ffprobe` states other starts in a movie with fragments, and
-        // none where it does not open the file.
+        // none of a track without samples or where it does not open the file.
         let simple = matches!(track.edit_list, coreav_isobmff::EditList::Simple { .. });
         if track.edit_list != coreav_isobmff::EditList::None
-            && (simple || (!movie.has_fragments() && signed_edits))
+            && (simple || (!movie.has_fragments() && signed_edits && head.first.is_some()))
             && movie.timescale > 0
         {
             let start = track

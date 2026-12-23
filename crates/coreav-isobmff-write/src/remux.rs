@@ -2654,8 +2654,8 @@ fn delay(movie: &Movie, k: &Kept<'_>, origin: Rational) -> Result<u64, Error> {
 
 /// Whether packet ordering counts a delay of `track` that ends between two
 /// of its ticks as the nearest one. Only in an unfragmented source where some
-/// audio or video has more than one media edit or an edit the packets do not
-/// apply, and only a track that needs no rounding once the source starts
+/// track has more than one media edit or an edit the packets do not apply,
+/// and only a track that needs no rounding once the source starts
 /// with its other streams. Every other inexact delay is refused.
 fn rounds_delay(movie: &Movie, track: &Track) -> bool {
     let streams = || {
@@ -2665,7 +2665,10 @@ fn rounds_delay(movie: &Movie, track: &Track) -> bool {
             .filter(|t| matches!(t.kind, TrackKind::Video | TrackKind::Audio))
     };
     if movie.has_fragments()
-        || streams().all(|t| matches!(t.edit_list, EditList::None | EditList::Simple { .. }))
+        || movie
+            .tracks
+            .iter()
+            .all(|t| matches!(t.edit_list, EditList::None | EditList::Simple { .. }))
     {
         return false;
     }

@@ -87,26 +87,46 @@ fn start(dir: &Path, file: &str) -> f64 {
     .unwrap()
 }
 
+/// The offset of the box `kind`, the `nth` one in the box at `parent`.
+fn child(bytes: &[u8], parent: usize, kind: &[u8; 4], nth: usize) -> usize {
+    let word = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+    let mut at = parent + 8;
+    let mut seen = 0;
+    while at < parent + word(parent) {
+        if &bytes[at + 4..at + 8] == kind {
+            if seen == nth {
+                return at;
+            }
+            seen += 1;
+        }
+        at += word(at);
+    }
+    panic!("no {}", String::from_utf8_lossy(kind));
+}
+
+/// Writes `source` with no samples in its track `track`.
+fn emptied(dir: &Path, source: &str, track: usize, output: &str) {
+    let mut bytes = std::fs::read(dir.join(source)).unwrap();
+    let mut moov = 0;
+    while &bytes[moov + 4..moov + 8] != b"moov" {
+        moov += u32::from_be_bytes(bytes[moov..moov + 4].try_into().unwrap()) as usize;
+    }
+    let mut table = child(&bytes, moov, b"trak", track);
+    for kind in [b"mdia", b"minf", b"stbl"] {
+        table = child(&bytes, table, kind, 0);
+    }
+    for (kind, count) in [(b"stts", 12), (b"stsc", 12), (b"stco", 12), (b"stsz", 16)] {
+        let at = child(&bytes, table, kind, 0) + count;
+        bytes[at..at + 4].fill(0);
+    }
+    std::fs::write(dir.join(output), bytes).unwrap();
+}
+
 /// Writes `source` with the edit list of its track `track` replaced by
 /// `edits`, each a duration in milliseconds (`u64::MAX` for 2^63 ticks)
 /// and a media time in seconds, or `None` for an empty edit. After the movie box come at most fragments, which
 /// count from their own start.
 fn edited(dir: &Path, source: &str, track: usize, edits: &[(u64, Option<f64>)], output: &str) {
-    fn child(bytes: &[u8], parent: usize, kind: &[u8; 4], nth: usize) -> usize {
-        let word = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
-        let mut at = parent + 8;
-        let mut seen = 0;
-        while at < parent + word(parent) {
-            if &bytes[at + 4..at + 8] == kind {
-                if seen == nth {
-                    return at;
-                }
-                seen += 1;
-            }
-            at += word(at);
-        }
-        panic!("no {}", String::from_utf8_lossy(kind));
-    }
     let mut bytes = std::fs::read(dir.join(source)).unwrap();
     let word = |bytes: &[u8], at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
     let mut moov = 0;
@@ -426,6 +446,7 @@ fn a_late_edit_list_with_several_edits_starts_after_its_empty_edits() {
     let again = [(500, None), (500, Some(1.0)), (500, Some(0.0))];
     edited(dir, "both.mp4", 0, &again, "again.mp4");
     edited(dir, "both.mp4", 0, &[(500, None)], "empty.mp4");
+    emptied(dir, "again.mp4", 0, "none.mp4");
     let result = native(
         dir,
         &[
@@ -479,6 +500,15 @@ fn a_late_edit_list_with_several_edits_starts_after_its_empty_edits() {
         );
         assert_eq!(mine, theirs, "{file}");
     }
+    // A track without samples does not set the file's start.
+    let copy = ["-i", "none.mp4", "-map", "0:a", "-c", "copy", "kept.mp4"];
+    let result = native(dir, &copy);
+    assert!(result.status.success(), "{result:?}");
+    let file = ["-show_entries", "format=start_time"];
+    let mut coreav = Command::new(env!("CARGO_BIN_EXE_coreav"));
+    let mine = probe(coreav.arg("ffprobe"), dir, &file, "none.mp4");
+    let mut ffprobe = Command::new(test_oracle::require().ffprobe());
+    assert_eq!(mine, probe(&mut ffprobe, dir, &file, "none.mp4"));
 
     let result = native(
         dir,
@@ -566,18 +596,25 @@ fn a_late_edit_list_with_several_edits_starts_after_its_empty_edits() {
         "2.000000"
     );
 
-    // The repeated edits start this file at 0, so the video keeps its delay
-    // of 977 ms, which ends between two of its ticks. Only a file with such
-    // edits is copied then.
-    let apart = ["-i", "both.mp4", "-c", "copy"];
-    ffmpeg(dir, &[&apart[..], &clock, &["ticks.mp4"]].concat());
-    let video = [(977, None), (3000, Some(0.0))];
-    edited(dir, "ticks.mp4", 0, &video, "ticks.mp4");
-    for (sound, copied) in [
-        ([(500, Some(1.0)), (500, Some(0.0))], true),
-        ([(0, None), (3000, Some(0.0))], false),
+    // The repeated edits of the audio or the subtitle start this file at 0,
+    // so the video keeps its delay of 977 ms, which ends between two of its
+    // ticks. Only a file with such edits is copied then.
+    let text = "1\n00:00:00,000 --> 00:00:01,000\ntext\n";
+    std::fs::write(dir.join("text.srt"), text).unwrap();
+    let apart = ["-i", "both.mp4", "-i", "text.srt", "-map", "0", "-map", "1"];
+    let codecs = ["-c", "copy", "-c:s", "mov_text"];
+    ffmpeg(dir, &[&apart[..], &codecs, &clock, &["ticks.mp4"]].concat());
+    let late = [(977, None), (3000, Some(0.0))];
+    let twice = [(500, Some(1.0)), (500, Some(0.0))];
+    let once = [(0, None), (3000, Some(0.0))];
+    edited(dir, "ticks.mp4", 0, &late, "ticks.mp4");
+    for (sound, subtitle, copied) in [
+        (twice, once, true),
+        (late, twice, true),
+        (once, once, false),
     ] {
         edited(dir, "ticks.mp4", 1, &sound, "between.mp4");
+        edited(dir, "between.mp4", 2, &subtitle, "between.mp4");
         let copy = [
             "-i",
             "between.mp4",

@@ -18,7 +18,7 @@ Alternatives: reusing the seek/clip writer did not produce exact output on an un
 
 ### Delays between two ticks
 
-A delay that ends between two of its stream's media ticks is refused when packets are ordered, with one exception. In a file where some audio or video has several media edits, or an edit CoreAV does not apply (a repeated or overlapping edit, a rate other than 1), that stream can set the start of the file. Without it the other streams would start the file later, and their delays would come out exact. A copied stream of such a file is therefore ordered by the nearest media tick, as FFmpeg reads the delay, if it would need no rounding with the start of the other streams. Its edit is stored unchanged. Rounding in every file would make more copies native, but some of them differ from FFmpeg's in packet order, stream durations or the place of the video.
+A delay that ends between two of its stream's media ticks is refused when packets are ordered, with one exception. In a file where some stream has several media edits, or an edit CoreAV does not apply (a repeated or overlapping edit, a rate other than 1), that stream can set the start of the file. Without it the other streams would start the file later, and their delays would come out exact. A copied stream of such a file is therefore ordered by the nearest media tick, as FFmpeg reads the delay, if it would need no rounding with the start of the other streams. Its edit is stored unchanged. Rounding in every file would make more copies native, but some of them differ from FFmpeg's in packet order, stream durations or the place of the video.
 
 ## Verification before delivery
 
