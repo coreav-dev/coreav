@@ -867,11 +867,14 @@ def verify(args):
                     prefix.with_suffix('.recon.yuv'), prefix.with_suffix('.own.yuv'), 'true', 250], success=False)
         if scan.returncode == 0:
             fallback_slices = cavlc_slices(prefix.with_suffix('.h264').read_bytes())
-            if fallback_slices:
+            base = prefix.with_name(prefix.name + '-base')
+            if fallback_slices and run([args.baseline_driver, 48, 32, f'crf:{quality}', 6, decoded_noise,
+                                        base.with_suffix('.h264'), base.with_suffix('.recon.yuv'),
+                                        base.with_suffix('.own.yuv'), 'true', 250], success=False).returncode == 0:
                 fallback_crf = quality
                 break
     if fallback_crf is None:
-        raise ValueError('no CRF from 10 to 30 codes the noise source with a CAVLC fallback picture')
+        raise ValueError('no CRF from 10 to 30 at which the base codes the noise source gives a CAVLC fallback picture')
     for container in ('mp4', 'mkv'):
         output = root / f'cavlc-fallback-native.{container}'
         command = ['-i', noise_source, '-an', '-c:v', 'libx264', '-crf', fallback_crf, output]
