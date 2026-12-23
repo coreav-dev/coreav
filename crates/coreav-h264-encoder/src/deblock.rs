@@ -511,6 +511,85 @@ mod tests {
         }
     }
 
+    /// Blocks that agree in all but one field of one block, which the check
+    /// for a macroblock that predicts alike must not skip.
+    #[test]
+    fn a_block_that_differs_in_one_field_sets_the_edges_around_it() {
+        let mut state = 0x1357_9bdf_2468_ace1_u64;
+        let mut below = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 16) % n
+        };
+        let moved = |m: &MotionMb, i: usize, j: usize| {
+            let uses = |list: usize| m.lists[i] >> list & 1 != 0;
+            let far = |v: &[Mv; 16]| (v[i].x - v[j].x).abs() >= 4 || (v[i].y - v[j].y).abs() >= 4;
+            m.lists[i] != m.lists[j]
+                || (0..2).any(|list| uses(list) && m.refs[list][i] != m.refs[list][j])
+                || uses(0) && far(&m.vectors)
+                || uses(1) && far(&m.back)
+        };
+        let mut set = [0u32; 5];
+        for _ in 0..50_000 {
+            let mut vector = || Mv {
+                x: below(9) as i32 - 4,
+                y: below(9) as i32 - 4,
+            };
+            let (first, second) = (vector(), vector());
+            let lists = 1 + below(3) as u8;
+            let mut motion = MotionMb {
+                intra: false,
+                vectors: [first; 16],
+                back: [second; 16],
+                lists: [lists; 16],
+                refs: [[below(4) as u8; 16], [below(2) as u8; 16]],
+            };
+            let (block, field) = (below(16) as usize, below(5) as usize);
+            match field {
+                0 => motion.vectors[block].x += 4,
+                1 => motion.back[block].y -= 4,
+                2 => motion.lists[block] = 1 + (lists + below(2) as u8) % 3,
+                3 => motion.refs[0][block] ^= 1,
+                _ => motion.refs[1][block] ^= 1,
+            }
+            let nonzero = if below(2) == 0 {
+                0
+            } else {
+                (below(1 << 16) & below(1 << 16)) as u16
+            };
+            let side = Side {
+                motion: &motion,
+                nonzero,
+            };
+            let got = strengths(side, None, None);
+            for (direction, words) in got.into_iter().enumerate() {
+                assert_eq!(words[0], 0);
+                for (edge, word) in words.into_iter().enumerate().skip(1) {
+                    for segment in 0..4 {
+                        let (i, j) = if direction == 0 {
+                            (segment * 4 + edge, segment * 4 + edge - 1)
+                        } else {
+                            (edge * 4 + segment, edge * 4 + segment - 4)
+                        };
+                        let expected = if nonzero >> i & 1 != 0 || nonzero >> j & 1 != 0 {
+                            2
+                        } else {
+                            u32::from(moved(&motion, i, j))
+                        };
+                        assert_eq!(
+                            word >> (8 * segment) & 0xff,
+                            expected,
+                            "{motion:?} {nonzero:#x} direction {direction} edge {edge}"
+                        );
+                    }
+                }
+            }
+            set[field] += u32::from(nonzero == 0 && got != [[0; 4]; 2]);
+        }
+        assert!(set.iter().all(|&n| n > 1_000), "{set:?}");
+    }
+
     #[test]
     fn inter_strengths_follow_intra_then_coefficients_then_component_differences() {
         let edge0 = |p: &Record, q: &Record| strengths(q.side(), Some(p.side()), None)[0][0] & 0xff;

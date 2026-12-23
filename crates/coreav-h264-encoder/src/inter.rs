@@ -2132,6 +2132,60 @@ mod tests {
     }
 
     #[test]
+    fn probes_rank_as_sorted_tuples_of_score_rate_and_vector() {
+        let mut state = 0xc0ff_ee00_dead_10cc_u64;
+        let mut below = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 16) % n
+        };
+        let tuple = |p: Option<Probed>| p.map(|p| (p.score(), p.rate(), p.mv()));
+        let mut motions = Motions::new();
+        let (mut inserted, mut at_limit) = (0u32, 0u32);
+        for _ in 0..10_000 {
+            motions.clear();
+            let mut seen: Vec<Ranked> = Vec::new();
+            let span = [3, 9, 8000][below(3) as usize];
+            let scores = [2, 6, 100_000][below(3) as usize];
+            for _ in 0..below(100) {
+                let mut axis =
+                    |most: i32| (below(2 * span + 1) as i32 - span as i32).clamp(-most, most - 1);
+                let mv = Mv {
+                    x: axis(8192),
+                    y: axis(2048),
+                };
+                let found = seen.iter().copied().find(|value| value.2 == mv);
+                assert_eq!(tuple(motions.find(mv).unwrap()), found);
+                if found.is_some() {
+                    continue;
+                }
+                let value = (below(scores), below(3) as u32, mv);
+                at_limit += u32::from(value.0 == motions.limit);
+                if value.0 > motions.limit {
+                    continue;
+                }
+                motions.insert(probed(value)).unwrap();
+                seen.push(value);
+                inserted += 1;
+                let mut sorted = seen.clone();
+                sorted.sort_unstable();
+                let ranked: [_; 4] = std::array::from_fn(|i| sorted.get(i).copied());
+                let whole = |value: &&Ranked| value.2.x % 4 == 0 && value.2.y % 4 == 0;
+                let integer = sorted.iter().find(whole).copied();
+                assert_eq!(motions.ranked.map(tuple), ranked);
+                assert_eq!(tuple(motions.integer), integer);
+                let limit = ranked[3].zip(integer).map(|(r, i)| r.0.max(i.0));
+                assert_eq!(motions.limit, limit.unwrap_or(u64::MAX));
+            }
+        }
+        assert!(
+            inserted > 100_000 && at_limit > 10_000,
+            "{inserted} {at_limit}"
+        );
+    }
+
+    #[test]
     fn reference_indices_are_coded_as_te_before_the_vector_differences() {
         let coded = |refs: [u8; 5], active: u8| {
             let mut inter = Inter::new(Layout::Sub([0, 1, 0, 0])).unwrap();

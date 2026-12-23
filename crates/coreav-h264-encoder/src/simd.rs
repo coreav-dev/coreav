@@ -468,6 +468,15 @@ mod tests {
             assert!(len <= DATA);
             unsafe { std::slice::from_raw_parts(self.0, len) }
         }
+
+        fn words(&mut self, tail: bool) -> &mut [i32; 16] {
+            let at = if tail {
+                DATA - size_of::<[i32; 16]>()
+            } else {
+                0
+            };
+            unsafe { &mut *self.0.add(at).cast() }
+        }
     }
 
     impl Drop for Fence {
@@ -485,6 +494,36 @@ mod tests {
             self.0 ^= self.0 << 17;
             self.0
         }
+
+        fn below(&mut self, n: u64) -> u64 {
+            (self.next() >> 16) % n
+        }
+    }
+
+    /// `rows` with the residual of `levels` added, from the scalar inverse
+    /// transform.
+    fn reconstructed(
+        levels: &[i32; 16],
+        scale: &[i32; 16],
+        dc: Option<i32>,
+        rows: [u32; 4],
+    ) -> Option<[u32; 4]> {
+        let mut scaled: [i32; 16] = std::array::from_fn(|i| levels[i].wrapping_mul(scale[i]));
+        if scaled.iter().any(|&c| i16::try_from(c).is_err()) {
+            return None;
+        }
+        if let Some(dc) = dc {
+            scaled[0] = dc;
+        }
+        if scaled == [0; 16] {
+            return Some(rows);
+        }
+        let residual = crate::transform::inverse_scalar(scaled)?;
+        let mut samples = rows.map(u32::to_ne_bytes);
+        for (sample, r) in samples.as_flattened_mut().iter_mut().zip(residual) {
+            *sample = (i32::from(*sample) + ((r + 32) >> 6)).clamp(0, 255) as u8;
+        }
+        Some(samples.map(u32::from_ne_bytes))
     }
 
     fn naive(s: &[u8], ss: usize, c: &[u8], cs: usize, w: usize, h: usize) -> u64 {
@@ -957,6 +996,84 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn reconstruction_matches_the_scalar_transform_next_to_guard_pages() {
+        let Some(simd) = avx2() else {
+            return;
+        };
+        let mut rng = Rng(0x0f1e_2d3c_4b5a_6978);
+        let (mut coefficients, mut factors) = (Fence::new(), Fence::new());
+        let mut outcomes = [0u64; 3];
+        for round in 0..200_000u64 {
+            let tail = round % 2 == 0;
+            let (levels, scale) = (coefficients.words(tail), factors.words(tail));
+            let unit = rng.below(3) == 0;
+            let bound =
+                [1u64, 3, 40, 255, 1023, 4095, 8191, 16383, 32768, 33000][rng.below(10) as usize];
+            let dense = 1 + rng.below(16);
+            for (level, factor) in levels.iter_mut().zip(scale.iter_mut()) {
+                *factor = if unit {
+                    1
+                } else {
+                    [10, 13, 16, 20, 29, 160, 928, 7424, 65536, i32::MAX][rng.below(10) as usize]
+                };
+                *level = if rng.below(16) >= dense {
+                    0
+                } else if !unit && rng.below(30) == 0 {
+                    rng.next() as i32
+                } else {
+                    let value = rng.below(2 * bound + 1) as i32 - bound as i32;
+                    value / (*factor).clamp(1, 9000)
+                };
+            }
+            if round % 97 == 0 {
+                levels[rng.below(16) as usize] = [
+                    i32::MIN,
+                    i32::MAX,
+                    -32769,
+                    -32768,
+                    32735,
+                    32736,
+                    32767,
+                    32768,
+                    65536,
+                ][rng.below(9) as usize];
+            }
+            let dc = match rng.below(5) {
+                0 => Some(0),
+                1 => Some(
+                    [
+                        i32::MIN,
+                        i32::MAX,
+                        -32769,
+                        -32768,
+                        32735,
+                        32736,
+                        32767,
+                        32768,
+                        65536,
+                    ][rng.below(9) as usize],
+                ),
+                2 => Some(rng.below(2 * bound + 1) as i32 - bound as i32),
+                _ => None,
+            };
+            let rows = std::array::from_fn(|_| match rng.below(4) {
+                0 => 0,
+                1 => u32::MAX,
+                _ => rng.next() as u32,
+            });
+            let want = reconstructed(levels, scale, dc, rows);
+            let got = simd.reconstruct(levels, scale, dc, rows);
+            assert_eq!(got, want, "{levels:?} {scale:?} {dc:?} {rows:?}");
+            outcomes[match want {
+                None => 0,
+                Some(out) if out == rows => 1,
+                Some(_) => 2,
+            }] += 1;
+        }
+        assert!(outcomes.iter().all(|&n| n > 5_000), "{outcomes:?}");
     }
 
     #[test]
