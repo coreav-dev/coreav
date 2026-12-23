@@ -3724,9 +3724,10 @@ mod tests {
                     slice: 1,
                     dpb: None,
                 };
-                let mut budget = 64;
-                let mut cabac = Cabac::new(&[0; 8], &mut budget)?;
-                for component in 1..3 {
+                for (component, lead, first) in [(1, 0, 51), (2, 0x50, 99)] {
+                    let mut budget = 64;
+                    let bytes = [lead, 0, 0, 0, 0, 0, 0, 0];
+                    let mut cabac = Cabac::new(&bytes, &mut budget)?;
                     walker.reconstruct(
                         &mut cabac,
                         ReconstructionBlock {
@@ -3743,7 +3744,7 @@ mod tests {
                     )?;
                     let mut expected: Vec<_> =
                         (0..side).map(|x| (50 * component + x) as u16).collect();
-                    expected[0] += 1;
+                    expected[0] = first;
                     for row in walker.frame.planes[component][32 * side..][..32 * side].chunks(32) {
                         assert_eq!(row[..side], expected, "{depth} {log2} {component}");
                         expected[0] = 50 * component as u16;
