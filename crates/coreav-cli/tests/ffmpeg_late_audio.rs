@@ -88,10 +88,10 @@ fn start(dir: &Path, file: &str) -> f64 {
 }
 
 /// Writes `source` with the edit list of its track `track` replaced by
-/// `edits`, each a duration in milliseconds and a media time in seconds, or
-/// `None` for an empty edit. After the movie box come at most fragments, which
+/// `edits`, each a duration in milliseconds (`u64::MAX` for 2^63 ticks)
+/// and a media time in seconds, or `None` for an empty edit. After the movie box come at most fragments, which
 /// count from their own start.
-fn edited(dir: &Path, source: &str, track: usize, edits: &[(u32, Option<f64>)], output: &str) {
+fn edited(dir: &Path, source: &str, track: usize, edits: &[(u64, Option<f64>)], output: &str) {
     fn child(bytes: &[u8], parent: usize, kind: &[u8; 4], nth: usize) -> usize {
         let word = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
         let mut at = parent + 8;
@@ -124,17 +124,19 @@ fn edited(dir: &Path, source: &str, track: usize, edits: &[(u32, Option<f64>)], 
     let edts = child(&bytes, trak, b"edts", 0);
     let elst = child(&bytes, edts, b"elst", 0);
     let old = word(&bytes, elst) as usize;
-    let mut list = u32::try_from(16 + 12 * edits.len())
+    let mut list = u32::try_from(16 + 20 * edits.len())
         .unwrap()
         .to_be_bytes()
         .to_vec();
-    list.extend(b"elst\0\0\0\0");
+    list.extend(b"elst\x01\0\0\0");
     list.extend(u32::try_from(edits.len()).unwrap().to_be_bytes());
     for (milliseconds, time) in edits {
-        let duration = u64::from(*milliseconds) * u64::from(scale) / 1000;
-        list.extend(u32::try_from(duration).unwrap().to_be_bytes());
+        let duration = milliseconds
+            .checked_mul(u64::from(scale))
+            .map_or(1 << 63, |ticks| ticks / 1000);
+        list.extend(duration.to_be_bytes());
         list.extend(
-            time.map_or(-1, |t| (t * f64::from(media)).round() as i32)
+            time.map_or(-1, |t| (t * f64::from(media)).round() as i64)
                 .to_be_bytes(),
         );
         list.extend(0x10000u32.to_be_bytes());
@@ -439,6 +441,14 @@ fn a_late_edit_list_with_several_edits_starts_after_its_empty_edits() {
     );
     assert!(result.status.success(), "{result:?}");
     assert_eq!(start(dir, "again.m4a"), 0.5);
+    // FFmpeg reads such a duration as negative and does not open the file. The
+    // copy keeps its edits.
+    let endless = [(u64::MAX, None), (3000, Some(0.0))];
+    edited(dir, "both.mp4", 1, &again, "beside.mp4");
+    edited(dir, "beside.mp4", 0, &endless, "endless.mp4");
+    let copy = ["-i", "endless.mp4", "-map", "0:v", "-c", "copy", "kept.mp4"];
+    let result = native(dir, &copy);
+    assert!(result.status.success(), "{result:?}");
     let entries = [
         "-show_entries",
         "stream=start_pts,start_time:format=start_time",

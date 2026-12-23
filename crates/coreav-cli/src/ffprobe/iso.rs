@@ -471,6 +471,13 @@ pub(super) fn probe<S: Source>(
     // as `ffprobe` reads them from the boxes (`iso_meta`).
     let meta = super::iso_meta::read(movie, &mut *source, limits)?;
     report.iso_names_supported = Some(meta.names_supported);
+    // `ffprobe` reads an edit's duration as signed and does not open a file
+    // where one is negative.
+    let signed_edits = movie
+        .tracks
+        .iter()
+        .flat_map(|t| &t.edits)
+        .all(|e| i64::try_from(e.segment_duration).is_ok());
     for (i, original) in movie.tracks.iter().enumerate() {
         // A protected entry is described by the format it wraps, as
         // `ffprobe` reports it.
@@ -523,11 +530,12 @@ pub(super) fn probe<S: Source>(
             head.start = head.first_pts.and_then(|p| p.checked_add(skip));
         }
         // Presentation starts after the leading empty edits, in the track's
-        // ticks, whatever media edits follow. In a movie with fragments
-        // `ffprobe` states other starts for lists beyond the simple model.
+        // ticks, whatever media edits follow. For lists beyond the simple
+        // model `ffprobe` states other starts in a movie with fragments, and
+        // none where it does not open the file.
         let simple = matches!(track.edit_list, coreav_isobmff::EditList::Simple { .. });
         if track.edit_list != coreav_isobmff::EditList::None
-            && (simple || !movie.has_fragments())
+            && (simple || (!movie.has_fragments() && signed_edits))
             && movie.timescale > 0
         {
             let start = track
