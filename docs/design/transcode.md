@@ -257,15 +257,14 @@ same rule (`decode.md`, "The FFmpeg fallback").
   pages"). 8-bit input and `ffmpeg` keep them. It runs in its own process group with a
   cleared environment, and is killed with its group at the deadline, on an
   error, or when the transcode is dropped. Its keeper looks every 20 ms
-  whether it has exited (Linux's `waitid` with `WNOWAIT`, which leaves it
+  whether it has exited (`waitid` with `WNOWAIT`, which leaves it
   unreaped); when it has, the keeper kills what is left of its group,
   reaps it and ends the session at once with its status, so neither an
   encoder that fails early nor a process that inherited its pipes holds
-  the transcode until the deadline. On other Unix systems an exit cannot be
-  seen without reaping, which would let the group's id be reused before
-  the kill: there the encoder counts as exited 0.5 s after its output
-  ended, and is then killed with its group and reaped (one that had
-  exited keeps its own status). Reaching the CPU limit is a `SIGKILL` (the
+  the transcode until the deadline. Killing before reaping keeps the
+  group's id from being reused in between. Systems other than Unix have no
+  process groups: there only the encoder itself is waited for and killed.
+  Reaching the CPU limit is a `SIGKILL` (the
   limit is both soft and hard), reported as the encoder's failure like any
   other signal. Like the decode worker, this gives crash isolation and
   resource bounds, not confinement (seccomp and namespaces are the stage 5

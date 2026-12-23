@@ -297,11 +297,10 @@ pub fn kill_group(child: &Child) {
 #[cfg(not(unix))]
 pub fn kill_group(_: &Child) {}
 
-/// Whether `child` has exited, without reaping it: Linux's `waitid` with
-/// `WNOWAIT`, so its process group id cannot be reused yet and
-/// [`kill_group`] stays safe. Elsewhere it says no (an exit cannot be seen
-/// there without reaping).
-#[cfg(target_os = "linux")]
+/// Whether `child` has exited. It is left unreaped (`waitid` with
+/// `WNOWAIT`), so its process group id cannot be reused yet and
+/// [`kill_group`] stays safe.
+#[cfg(unix)]
 pub fn has_exited(child: &mut Child) -> bool {
     use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
     let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
@@ -311,11 +310,11 @@ pub fn has_exited(child: &mut Child) -> bool {
     )
 }
 
-/// Whether `child` has exited, without reaping it: not known outside
-/// Linux, so no.
-#[cfg(not(target_os = "linux"))]
-pub fn has_exited(_: &mut Child) -> bool {
-    false
+/// Whether `child` has exited. Without process groups (not Unix) there is
+/// no id to keep, so this may reap it.
+#[cfg(not(unix))]
+pub fn has_exited(child: &mut Child) -> bool {
+    matches!(child.try_wait(), Ok(Some(_)))
 }
 
 #[cfg(test)]
@@ -324,6 +323,36 @@ mod tests {
 
     fn os(args: &[&str]) -> Vec<OsString> {
         args.iter().map(OsString::from).collect()
+    }
+
+    /// An exit is seen before the child is reaped: what it left in its group
+    /// is still there to kill, and its own status is still there to read.
+    #[cfg(unix)]
+    #[test]
+    fn an_exit_is_seen_without_reaping() {
+        use std::io::Read;
+        use std::os::unix::process::CommandExt;
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "read line; sleep 60 & exit 7"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        assert!(!has_exited(&mut child));
+        drop(child.stdin.take());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !has_exited(&mut child) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(has_exited(&mut child));
+        kill_group(&child);
+        // `sleep` held the output open; it ends with the group.
+        let mut rest = Vec::new();
+        child.stdout.take().unwrap().read_to_end(&mut rest).unwrap();
+        assert!(std::time::Instant::now() < deadline);
+        assert_eq!(child.wait().unwrap().code(), Some(7));
     }
 
     #[test]
