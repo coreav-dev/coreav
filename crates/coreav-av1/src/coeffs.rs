@@ -209,6 +209,7 @@ impl<S: Symbols> Tile<'_, S> {
                 x4: start_x >> 2,
                 y4: start_y >> 2,
             };
+            self.levels.clear();
             let (eob, plane_tx_type) = self.coeffs(b, t)?;
             if eob > 0 {
                 self.reconstruct(b, p, plane_tx_type)?;
@@ -354,7 +355,8 @@ impl<S: Symbols> Tile<'_, S> {
     }
 
     /// `coeffs( plane, startX, startY, txSz )` (5.11.39): `eob` and
-    /// `PlaneTxType`. The coefficients are left in `Quant`.
+    /// `PlaneTxType`. Appends the first `eob` coefficients to `levels`, in
+    /// the order of the scan; the others are 0.
     fn coeffs(&mut self, b: &Block, t: TxBlock) -> Result<(usize, usize)> {
         let TxBlock {
             plane,
@@ -368,12 +370,7 @@ impl<S: Symbols> Tile<'_, S> {
             (usize::from(at(&TX_SIZE_SQR, tx_sz)) + usize::from(at(&TX_SIZE_SQR_UP, tx_sz)) + 1)
                 >> 1;
         let ptype = usize::from(plane > 0);
-        let seg_eob = if tx_sz == TX_16X64 || tx_sz == TX_64X16 {
-            512
-        } else {
-            (usize::from(at(&TX_WIDTH, tx_sz)) * usize::from(at(&TX_HEIGHT, tx_sz))).min(1024)
-        };
-        self.quant.iter_mut().take(seg_eob).for_each(|q| *q = 0);
+        debug_assert!(self.quant.iter().all(|&q| q == 0));
         let mut eob = 0;
         let mut plane_tx_type = DCT_DCT;
         let mut cul_level = 0u32;
@@ -488,8 +485,9 @@ impl<S: Symbols> Tile<'_, S> {
                 if sign {
                     q = -q;
                 }
+                self.levels.push(q);
                 if let Some(slot) = self.quant.get_mut(pos) {
-                    *slot = q;
+                    *slot = 0;
                 }
             }
             cul_level = cul_level.min(63);
@@ -763,7 +761,7 @@ fn get_tx_class(tx_type: usize) -> usize {
 }
 
 /// `get_scan( txSz )` (5.11.41) for `PlaneTxType`.
-fn get_scan(tx_sz: usize, plane_tx_type: usize) -> &'static [u16] {
+pub(crate) fn get_scan(tx_sz: usize, plane_tx_type: usize) -> &'static [u16] {
     if tx_sz == TX_16X64 {
         return &DEFAULT_SCAN_16X32;
     }
