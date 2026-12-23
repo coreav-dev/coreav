@@ -2880,6 +2880,58 @@ mod tests {
     }
 
     #[test]
+    fn a_later_reference_in_either_list_changes_the_collocated_list() -> Result<()> {
+        let fixture = Fixture::new(8, 1)?;
+        let [first, second] = [vector(12, 20), vector(-8, 4)].map(|vector| MotionReference {
+            reference: 0,
+            index: 0,
+            vector,
+        });
+        let dpb = fixture.dpb_with(|picture| {
+            for cell in &mut picture.cells {
+                cell.motion = Some(Motion::Bi([first, second]));
+            }
+        })?;
+        let mut later = dpb.current_references();
+        later.after = 1;
+        later.entries[1] = Some(ReferenceIdentity {
+            index: 7,
+            poc: 8,
+            long_term: false,
+        });
+        for (references, expected) in [
+            (dpb.current_references(), first.vector),
+            (later, second.vector),
+        ] {
+            let mut inter = controls([1, 2]);
+            inter.collocated = Some(crate::slice::Collocated {
+                from_l0: true,
+                index: 0,
+            });
+            let input = fixture.input(0, inter);
+            let mut frame =
+                super::super::Frame::new_full(&input, 2, references, 0, 1_000_000, None)?;
+            let walker = syntax::Walker {
+                rows: crate::reconstruction::rows::SampleRows::full(),
+                frame: &mut frame,
+                input: &input,
+                location: fixture.layout.at_raster(0)?,
+                slice: 1,
+                dpb: Some(&dpb),
+                lists: Default::default(),
+            };
+            let pu = Pu {
+                x: 8,
+                y: 8,
+                width: 8,
+                height: 8,
+            };
+            assert_eq!(temporal(&walker, pu, 0, 0)?, Some(expected));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn four_by_eight_merge_restricts_bipred_and_missing_dpb_samples_never_become_zero_pixels()
     -> Result<()> {
         let fixture = Fixture::new(8, 1)?;

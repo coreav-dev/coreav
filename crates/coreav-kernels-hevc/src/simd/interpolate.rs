@@ -663,3 +663,19 @@ unsafe fn copy_row<E: Element>(row: &[u16], out: Out<E>, y: usize, shift: u8) {
         unsafe { out.one(y, x, i32::from(sample) << shift) };
     }
 }
+
+#[test]
+fn a_source_must_lie_inside_its_samples() {
+    let samples = [0; 5 * 20 + 9];
+    let source = |length: usize, stride, width, rows| {
+        Source::new(&samples[..length], stride, width, rows).is_ok()
+    };
+    assert!(source(5 * 20 + 9, 20, 9, 6));
+    assert!(!source(5 * 20 + 8, 20, 9, 6));
+    assert!(!source(5 * 20 + 9, 20, 9, 7));
+    assert!(!source(5 * 20 + 9, 20, 10, 6));
+    assert!(!source(5 * 20 + 9, 8, 9, 6));
+    assert!(!source(5 * 20 + 9, usize::MAX, 9, 6));
+    assert!(!source(5 * 20 + 9, 20, 0, 6));
+    assert!(!source(5 * 20 + 9, 20, 9, 0));
+}

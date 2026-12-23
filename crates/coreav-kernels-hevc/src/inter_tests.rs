@@ -1618,3 +1618,42 @@ fn fused_bi_prediction_rejects_before_writes() {
     assert_eq!(run([good, good], 8, [8, 8], 64), Ok(()));
     assert_eq!(output, [200; 64]);
 }
+
+#[test]
+fn fused_bi_prediction_clips_sums_that_leave_sixteen_bits() {
+    let rising = [false, true, false, true, true, false, true, false];
+    for bits in [8, 10] {
+        let depth = BitDepth::new(bits).unwrap();
+        let maximum = depth.max_sample();
+        for (highest, expected) in [(true, maximum), (false, 0)] {
+            let source: Vec<u16> = (0..40 * 40)
+                .map(|n| rising[n % 40 % 8] == rising[n / 40 % 8])
+                .map(|above| if above == highest { maximum } else { 0 })
+                .collect();
+            let reference = RefPlane::new(&source, 40, 40, 40).unwrap();
+            let request = config(bits, Component::Luma, 11, 11, 2, 2).unwrap();
+            for width in [1, 4, 8, 16] {
+                let mut predictors = [(); 2].map(|()| vec![0; width]);
+                let mut rows = [0; 512];
+                let mut output = vec![7; width];
+                interpolate_inter(
+                    request,
+                    reference,
+                    RectMut::new(&mut predictors[0], width, width, 1).unwrap(),
+                )
+                .unwrap();
+                assert!(
+                    (2 * (predictors[0][0] - 8192)).abs() > i32::from(i16::MAX),
+                    "{predictors:?}"
+                );
+                let [a, b] = &mut predictors;
+                let first =
+                    predict_inter_first(request, reference, [width, 1], a, &mut rows).unwrap();
+                let output_block = RectMut::new(&mut output, width, width, 1).unwrap();
+                predict_inter_second(request, reference, first, output_block, b, &mut rows)
+                    .unwrap();
+                assert_eq!(output[0], expected, "{bits}/{width}/{highest}");
+            }
+        }
+    }
+}
