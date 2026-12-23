@@ -485,10 +485,15 @@ def compare_frames(ours, theirs):
     return problems
 
 
+DECODER_PROBLEMS = ('native exit status ', 'output MD5 ')
+
+
 def report(args):
     """Fails on a stream with a problem that is not its recorded divergence,
     and on a recorded divergence whose problems changed or disappeared. A
-    stream's problems are the distinct problems of its reference commands."""
+    stream's problems are the distinct problems of its reference commands.
+    A failed decode or an output MD5 that is not the reference fails even
+    when recorded: only disagreements with the oracle can be divergences."""
     results = [r for path in args.results for r in json.loads(pathlib.Path(path).read_text())]
     divergences = json.loads(pathlib.Path(args.divergences).read_text()) if args.divergences else []
     known = {(d['group'], d['stream']): d for d in divergences}
@@ -497,7 +502,9 @@ def report(args):
         streams.setdefault((r['group'], r['stream']), set()).update(r['problems'])
     failures, stale = [], []
     for k, problems in sorted(streams.items()):
-        if k in known:
+        if any(p.startswith(DECODER_PROBLEMS) for p in problems):
+            failures.append(f'{"/".join(k)}: {"; ".join(sorted(problems))}')
+        elif k in known:
             if sorted(problems) != sorted(known[k]['problems']):
                 stale.append(f'{"/".join(k)}: recorded {sorted(known[k]["problems"])}, now {sorted(problems)}')
         elif problems:

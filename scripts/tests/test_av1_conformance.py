@@ -145,6 +145,11 @@ class Report(unittest.TestCase):
         self.assertEqual(self.report([self.result(['y'])], recorded)[0], 1)
         self.assertEqual(self.report([], recorded)[0], 1)
 
+    def test_a_decoder_problem_fails_even_when_recorded(self):
+        for problem in ['output MD5 a, reference b', 'native exit status 1: e']:
+            recorded = [{'group': 'g', 'stream': 's', 'problems': [problem], 'reason': 'r'}]
+            self.assertEqual(self.report([self.result([problem])], recorded)[0], 1)
+
 
 if __name__ == '__main__':
     unittest.main()
