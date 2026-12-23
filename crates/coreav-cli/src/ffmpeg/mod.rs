@@ -1833,6 +1833,13 @@ fn plan_inputs(command: &Command, reports: &[Report]) -> Result<Job, Refusal> {
         if !report.chapters.is_empty() {
             return Err(Refusal::not_native("chapters with several inputs"));
         }
+        if input_start(report).num > 0
+            && report.streams.iter().any(|s| tag(s, "timecode").is_some())
+        {
+            return Err(Refusal::not_native(
+                "a late input with a timecode among several inputs",
+            ));
+        }
     }
     let mut streams = Vec::new();
     let mut ranges = Vec::new();

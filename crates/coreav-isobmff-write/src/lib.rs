@@ -291,7 +291,7 @@ pub struct RemuxOptions {
     /// Derive track and media durations from copied samples and validated
     /// edits instead of preserving declared header overrides. Single-source
     /// copy only, without replacements. The default keeps the native remux
-    /// preservation policy. An origin also implies this policy.
+    /// preservation policy. An origin also recomputes the durations.
     /// Multiple or unmodeled edits and videos with a later sample composed
     /// before the first are refused before writing. A simple edit must cover
     /// the copied presentation, except for a partial final AAC sample. An
@@ -306,7 +306,8 @@ pub struct RemuxOptions {
     /// time, which must be the earliest, with decoding from 0. An unedited
     /// stream gets an exact edit, whose clock must fit a 32-bit common movie
     /// timescale. Every sample is retained, and durations are recomputed as
-    /// with `rebuild_durations`. Replacements are not accepted. `None`
+    /// with `rebuild_durations`; several media edits are kept as they are
+    /// unless `rebuild_durations` refuses them. Replacements are not accepted. `None`
     /// preserves the source timeline, as the native remux command does.
     pub origin: Option<Rational>,
     /// Stream indexes to keep (`Track::stream_index`), in the output's

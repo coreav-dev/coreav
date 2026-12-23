@@ -4019,6 +4019,24 @@ fn copies_of_late_files_match_the_pinned_ffmpeg() {
             assert!(observed(&mine)[0].contains("format|start_time=0.000000"));
         }
     }
+    let timecode = ["-i", "late.mp4", "-c", "copy", "-copyts"];
+    run(
+        &[&timecode[..], &clock, &["-timecode", "01:00:00:00"]].concat(),
+        "timecode.mp4",
+    );
+    for (video, audio) in [("timecode.mp4", "zero.mp4"), ("zero.mp4", "timecode.mp4")] {
+        let result = Command::new(bin())
+            .args(["ffmpeg", "-v", "error", "-i", video, "-i", audio])
+            .args(["-map", "0:v", "-map", "1:a", "-c", "copy", "refused.mp4"])
+            .current_dir(&*dir)
+            .env("COREAV_FALLBACK", "none")
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success(), "{video} {audio}");
+        assert!(error.contains("a late input with a timecode"), "{error}");
+        assert!(!dir.join("refused.mp4").exists());
+    }
 }
 
 #[test]
