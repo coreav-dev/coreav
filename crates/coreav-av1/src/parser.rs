@@ -8,8 +8,8 @@ use crate::bits::BitReader;
 use crate::blocks::FrameBlocks;
 use crate::cdf::Cdfs;
 use crate::error::{Error, Result};
-use crate::filter::{add_film_grain, postfilter};
-use crate::frame::{Context, FrameHeader, FrameType, PRIMARY_REF_NONE, RestorationType};
+use crate::filter::{add_film_grain, buffered_rows, postfilter};
+use crate::frame::{Context, FrameHeader, FrameType, PRIMARY_REF_NONE};
 use crate::limits::Limits;
 use crate::metadata::Metadata;
 use crate::mfmv::{MotionField, motion_field_estimation, stored_mvs};
@@ -19,6 +19,7 @@ use crate::recon::Samples;
 use crate::refs::{FrameReferences, NUM_REF_FRAMES, RefSlot, RefSlots, Reference, Stored};
 use crate::sequence::SequenceHeader;
 use crate::symbol::SymbolDecoder;
+use crate::tables::MI_SIZE;
 use crate::tile::{TileFrame, decode_tile};
 use crate::trace::Element;
 
@@ -808,17 +809,19 @@ fn finish(
 
 /// The most bytes a frame of `header` holds while it is decoded: its block
 /// state, CDFs, motion field (7.9) and loaded segment ids, and its samples
-/// with the copies the in-loop filters make of them (7.15 to 7.17), or with
-/// the copy of a shown frame that film grain is added to (7.18.3).
+/// with the upscaled frame (7.16) and the rows the in-loop filters buffer,
+/// or with the copy of a shown frame that film grain is added to (7.18.3).
 pub(crate) fn frame_bytes(sequence: &SequenceHeader, header: &FrameHeader) -> u64 {
-    let restored = header
-        .loop_restoration
-        .types
-        .iter()
-        .any(|&t| t != RestorationType::None);
-    let filter_copies =
-        1 + u64::from(sequence.enable_cdef) + u64::from(restored || header.size.use_superres);
-    let copies = filter_copies.max(1 + u64::from(sequence.film_grain_params_present));
+    let samples = Samples::bytes_for(sequence, header);
+    let rows = (u64::from(header.size.mi_rows) * MI_SIZE as u64).next_multiple_of(64);
+    let filtering = (samples / rows.max(1))
+        .saturating_mul(buffered_rows(rows))
+        .saturating_add(if header.size.use_superres { samples } else { 0 });
+    let grain = if sequence.film_grain_params_present {
+        samples
+    } else {
+        0
+    };
     let (mi_rows, mi_cols) = (header.size.mi_rows, header.size.mi_cols);
     let blocks = FrameBlocks::bytes_for(mi_rows, mi_cols);
     let motion_field = if !header.frame_type.is_intra() && header.use_ref_frame_mvs {
@@ -831,8 +834,8 @@ pub(crate) fn frame_bytes(sequence: &SequenceHeader, header: &FrameHeader) -> u6
     } else {
         0
     };
-    Samples::bytes_for(sequence, header)
-        .saturating_mul(copies)
+    samples
+        .saturating_add(filtering.max(grain))
         .saturating_add(blocks)
         .saturating_add(motion_field)
         .saturating_add(segment_ids)
