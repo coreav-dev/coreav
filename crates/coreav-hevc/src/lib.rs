@@ -59,7 +59,7 @@ pub use parser::{HeaderParser, NalInfo, PictureInfo, Summary};
 pub use reconstruction::InterStats;
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
-pub use residual::coefficient_levels_match_reference;
+pub use residual::{coefficient_levels_match_reference, residual_blocks_match_reference};
 pub use rps::Rps;
 pub use sei::{PictureHash, SeiInfo};
 pub use slice::{LongTermRef, SliceHeader};
