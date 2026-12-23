@@ -1652,6 +1652,156 @@ mod tests {
         }
     }
 
+    /// The encoder of clause 9.3.4 as its flowcharts state it, one output
+    /// bit at a time.
+    struct Flowchart {
+        low: u32,
+        range: u32,
+        outstanding: usize,
+        longest: usize,
+        first: bool,
+        bits: Vec<bool>,
+        contexts: [u8; CONTEXTS],
+    }
+
+    impl Flowchart {
+        fn put(&mut self, bit: bool) {
+            if self.first {
+                self.first = false;
+            } else {
+                self.bits.push(bit);
+            }
+            self.longest = self.longest.max(self.outstanding);
+            for _ in 0..std::mem::take(&mut self.outstanding) {
+                self.bits.push(!bit);
+            }
+        }
+
+        fn renormalize(&mut self) {
+            while self.range < 256 {
+                if self.low < 256 {
+                    self.put(false);
+                } else if self.low >= 512 {
+                    self.low -= 512;
+                    self.put(true);
+                } else {
+                    self.low -= 256;
+                    self.outstanding += 1;
+                }
+                self.range <<= 1;
+                self.low <<= 1;
+            }
+        }
+
+        fn decision(&mut self, context: usize, bin: bool) {
+            let state = self.contexts[context];
+            let q = (self.range >> 6 & 3) as usize;
+            let lps = u32::from(tables::RANGE_TAB_LPS_BY_STATE[usize::from(state) << 2 | q]);
+            self.range -= lps;
+            if bin != (state & 1 == 1) {
+                self.low += self.range;
+                self.range = lps;
+            }
+            self.contexts[context] = super::next(state, bin);
+            self.renormalize();
+        }
+
+        fn bypass(&mut self, bin: bool) {
+            self.low <<= 1;
+            if bin {
+                self.low += self.range;
+            }
+            if self.low >= 1024 {
+                self.put(true);
+                self.low -= 1024;
+            } else if self.low < 512 {
+                self.put(false);
+            } else {
+                self.low -= 512;
+                self.outstanding += 1;
+            }
+        }
+
+        fn terminate(&mut self, end: bool) {
+            self.range -= 2;
+            if end {
+                self.low += self.range;
+                self.range = 2;
+                self.renormalize();
+                self.put(self.low >> 9 & 1 == 1);
+                self.bits.push(self.low >> 8 & 1 == 1);
+                self.bits.push(true);
+            } else {
+                self.renormalize();
+            }
+        }
+
+        fn bytes(&self) -> Vec<u8> {
+            self.bits
+                .chunks(8)
+                .map(|bits| {
+                    bits.iter()
+                        .enumerate()
+                        .fold(0, |byte, (i, &bit)| byte | u8::from(bit) << (7 - i))
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn engine_bytes_match_the_flowcharts_through_long_runs_of_outstanding_bits() {
+        let mut state = 0x6a09_e667u32;
+        let mut random = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        let mut longest = 0;
+        for round in 0..600 {
+            let mut engine = Engine::new(28, round % 4, usize::MAX).unwrap();
+            let mut expected = Flowchart {
+                low: 0,
+                range: 510,
+                outstanding: 0,
+                longest: 0,
+                first: true,
+                bits: Vec::new(),
+                contexts: engine.contexts,
+            };
+            for _ in 0..random() % 400 {
+                let r = random();
+                match r % 16 {
+                    0..=8 => {
+                        let (context, bin) = ((r >> 4) as usize % 460, r >> 20 & 7 == 0);
+                        engine.decision(context, bin);
+                        expected.decision(context, bin);
+                    }
+                    9 => {
+                        engine.terminate(false);
+                        expected.terminate(false);
+                    }
+                    10 if round % 2 == 0 => {
+                        for _ in 0..r >> 8 & 127 {
+                            let bin = expected.low + expected.range / 2 < 512;
+                            engine.bypass(bin);
+                            expected.bypass(bin);
+                        }
+                    }
+                    _ => {
+                        engine.bypass(r >> 8 & 1 == 1);
+                        expected.bypass(r >> 8 & 1 == 1);
+                    }
+                }
+            }
+            engine.terminate(true);
+            expected.terminate(true);
+            longest = longest.max(expected.longest);
+            assert_eq!(engine.finish().unwrap().0, expected.bytes());
+        }
+        assert!(longest > 64, "{longest}");
+    }
+
     #[test]
     fn an_exhausted_limit_is_a_typed_refusal() {
         let mut engine = Engine::new(26, 0, 4).unwrap();

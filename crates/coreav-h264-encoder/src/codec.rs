@@ -2529,6 +2529,20 @@ mod tests {
     }
 
     #[test]
+    fn recycled_tables_come_back_empty_with_their_memory() {
+        let tables = Tables::default();
+        let mut table = tables.take(100).unwrap();
+        table.extend([7u32; 100]);
+        let memory = table.as_ptr();
+        tables.recycle(table);
+        let table = tables.take(100).unwrap();
+        assert!(table.is_empty());
+        assert_eq!(table.as_ptr(), memory);
+        assert!(tables.take(100).unwrap().is_empty());
+        assert_eq!(tables.take(usize::MAX), Err(Error::Allocation));
+    }
+
+    #[test]
     fn stale_decision_storage_never_reaches_the_stream_or_reconstruction() {
         crate::tests::p_only();
         let (width, height) = (64, 48);
