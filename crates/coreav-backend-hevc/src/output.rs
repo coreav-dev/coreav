@@ -416,19 +416,20 @@ impl Output {
                 let target = destination
                     .row_mut(component, row)
                     .ok_or(invalid("prepared HEVC row is short"))?;
-                if u32::from(samples.iter().fold(0, |high, sample| high.max(*sample)))
-                    >= 1u32 << info.bit_depth
-                {
-                    return Err(invalid("HEVC output sample exceeds its depth"));
-                }
+                let mut high = 0;
                 if sample_bytes == 1 {
                     for (packed, sample) in target.iter_mut().zip(samples) {
+                        high |= *sample;
                         *packed = *sample as u8;
                     }
                 } else {
                     for (packed, sample) in target.chunks_exact_mut(2).zip(samples) {
+                        high |= *sample;
                         packed.copy_from_slice(&sample.to_le_bytes());
                     }
+                }
+                if u32::from(high) >= 1u32 << info.bit_depth {
+                    return Err(invalid("HEVC output sample exceeds its depth"));
                 }
             }
         }
