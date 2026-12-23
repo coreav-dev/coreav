@@ -522,21 +522,21 @@ pub(super) fn probe<S: Source>(
         if skip > 0 {
             head.start = head.first_pts.and_then(|p| p.checked_add(skip));
         }
-        // With one edit, presentation starts at the leading empty edit, in
-        // the track's ticks.
-        if let coreav_isobmff::EditList::Simple { empty, .. } = track.edit_list {
-            if movie.timescale > 0 {
-                let ticks = u128::from(empty) * u128::from(track.timescale);
-                let den = u128::from(movie.timescale);
-                let start = i64::try_from((ticks + den / 2) / den).ok();
+        // Presentation starts after the leading empty edits, in the track's
+        // ticks, however many media edits follow.
+        if matches!(
+            track.edit_list,
+            coreav_isobmff::EditList::Simple { .. } | coreav_isobmff::EditList::Multiple
+        ) && movie.timescale > 0
+        {
+            let start = track
+                .rounded_presentation_offset(movie.timescale)
+                .and_then(|start| i64::try_from(start).ok());
+            if track.edit_list != coreav_isobmff::EditList::Multiple {
                 summary_complete &=
                     track.kind != TrackKind::Video || (head.start.is_some() && head.start == start);
-                head.start = start;
             }
-        } else if track.edit_list == coreav_isobmff::EditList::Multiple {
-            head.start = track
-                .presentation_offset(movie.timescale)
-                .and_then(|offset| i64::try_from(offset.round()).ok());
+            head.start = start;
         }
         priming.push(skip);
         shifts.push(dts_shift(movie, track, &mut *source, limits));

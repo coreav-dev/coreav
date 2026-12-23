@@ -373,13 +373,48 @@ fn a_late_edit_list_with_several_edits_starts_after_its_empty_edits() {
         &[(500, None), two[1], two[2]],
         "video.mp4",
     );
+    // Each empty edit is rounded to the track's clock on its own: 5 ms are
+    // 220.5 samples and 3 ms are 132.3.
+    let clock = ["-movie_timescale", "1000"];
+    ffmpeg(
+        dir,
+        &[
+            &["-i", "alone.mp4", "-c", "copy", "-copyts"][..],
+            &clock,
+            &["clock.mp4"],
+        ]
+        .concat(),
+    );
+    edited(
+        dir,
+        "clock.mp4",
+        0,
+        &[(5, None), (5, None), two[1], two[2]],
+        "half.mp4",
+    );
+    edited(
+        dir,
+        "clock.mp4",
+        0,
+        &[(3, None), (3, None), two[1]],
+        "down.mp4",
+    );
     let entries = [
         "-show_entries",
         "stream=start_pts,start_time:format=start_time",
     ];
-    for file in ["edits.mp4", "far.mp4", "track.mp4", "video.mp4"] {
+    for file in [
+        "edits.mp4",
+        "far.mp4",
+        "track.mp4",
+        "video.mp4",
+        "half.mp4",
+        "down.mp4",
+    ] {
         let mine = probe(
-            Command::new(env!("CARGO_BIN_EXE_coreav")).arg("ffprobe"),
+            Command::new(env!("CARGO_BIN_EXE_coreav"))
+                .arg("ffprobe")
+                .env("COREAV_FALLBACK", dir.join("no-whole-command-fallback")),
             dir,
             &entries,
             file,

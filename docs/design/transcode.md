@@ -997,7 +997,8 @@ Missing encoder programs and unsupported sources leave no published output.
 Fixed before the first audio-only comparison: correctness requires the
 output codec, profile, sample rate, channel count, start time and
 presentation duration to agree with the pinned FFmpeg for the same
-supported command. The output must decode without errors. Source trimming
+supported command. The start of a delayed AAC stream is the exception:
+it is the source's own, and FFmpeg's is earlier by the encoder's delay. The output must decode without errors. Source trimming
 is applied once, and output encoder delay and padding are removed once.
 AAC sources run only with the `aac` feature. No size or speed claim is
 made, and lossy output does not have a bit-identity bar.

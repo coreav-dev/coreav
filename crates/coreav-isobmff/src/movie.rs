@@ -408,6 +408,26 @@ impl Track {
         }
     }
 
+    /// [`Track::presentation_offset`] in whole media ticks, with each leading
+    /// empty edit rounded to the nearest tick, half up, before they are
+    /// added: the start `ffprobe` states and `ffmpeg` uses.
+    pub fn rounded_presentation_offset(&self, movie_timescale: u32) -> Option<u64> {
+        if self.edit_list == EditList::Unsupported || movie_timescale == 0 {
+            return None;
+        }
+        let scale = u128::from(movie_timescale);
+        self.edits
+            .iter()
+            .take_while(|e| e.is_empty_edit())
+            .try_fold(0u64, |sum, e| {
+                let ticks = u128::from(e.segment_duration)
+                    .checked_mul(u128::from(self.timescale))?
+                    .checked_add(scale / 2)?
+                    / scale;
+                sum.checked_add(u64::try_from(ticks).ok()?)
+            })
+    }
+
     /// Sum of the entries from the first media edit through the last one,
     /// empty edits between them included, in movie ticks.
     fn media_edit_span(&self) -> Option<u64> {

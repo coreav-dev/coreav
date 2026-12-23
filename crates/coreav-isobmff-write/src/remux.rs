@@ -2620,8 +2620,8 @@ fn delay(movie: &Movie, k: &Kept<'_>, origin: Rational) -> Result<u64, Error> {
             .map(i128::from)
     } else {
         k.track
-            .presentation_offset(movie.timescale)
-            .map(Rational::round)
+            .rounded_presentation_offset(movie.timescale)
+            .map(i128::from)
     };
     start
         .ok_or(unsupported(
