@@ -58,6 +58,15 @@ Significance flags are collected directly in the position mask, with context
 increments tabulated by scan, neighbour pattern and scan position. A level
 that is not significant is never stored.
 
+The flags of one position group are decoded by one small function,
+`decision_run`. It keeps the interval in local variables between refills and
+charges the bin budget once for the whole run. A read past the end refunds the
+bins that were not started, and a budget that does not cover the run falls back
+to one flag at a time, so position, budget and error stay those of the serial
+order. Holding the interval in local variables for a whole transform block was
+also measured: it lowered the instruction count, but the state no longer fitted
+in registers and time did not improve.
+
 The bit-serial decoder and the serial block parser stay as test-only
 references. Unit tests and the `levels` fuzz target compare results, output,
 contexts, position, budget and phase on arbitrary bytes, including truncation,
