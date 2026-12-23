@@ -85,6 +85,29 @@ pub(crate) struct Reference {
     chroma_planes: [Vec<u8>; 2],
 }
 
+/// Where [`Reference::luma`] finds one block's samples for each vector.
+pub(super) struct LumaOffsets<'a> {
+    origin: [i32; 2],
+    last: [i32; 2],
+    stride: usize,
+    quarter: &'a [[Range<usize>; 2]; 16],
+}
+
+impl LumaOffsets<'_> {
+    /// The offsets in [`Reference::luma_planes`] of the two borrows that
+    /// [`Reference::luma`] gives for `mv`.
+    #[inline]
+    pub(super) fn of(&self, mv: Mv) -> [usize; 2] {
+        let ([x, y], [right, bottom]) = (self.origin, self.last);
+        let x = (x + (mv.x >> 2)).max(0).min(right) as usize;
+        let y = (y + (mv.y >> 2)).max(0).min(bottom) as usize;
+        let at = y * self.stride + x;
+        self.quarter
+            .get((mv.x & 3 | (mv.y & 3) << 2) as usize)
+            .map_or([0; 2], |[a, b]| [a.start + at, b.start + at])
+    }
+}
+
 impl Reference {
     /// A reference for pictures of `luma` and `chroma` samples, in `spare`'s
     /// buffers when they have its geometry. Its planes are written by
@@ -156,16 +179,20 @@ impl Reference {
         Ok([samples(a)?, samples(b)?])
     }
 
-    /// The offsets in [`Reference::luma_planes`] of the two borrows that
-    /// [`Reference::luma`] gives.
-    #[inline]
-    pub(super) fn luma_offsets(&self, (x, y): (usize, usize), mv: Mv) -> [usize; 2] {
-        let at = self
-            .luma
-            .window(x as i32 + (mv.x >> 2), y as i32 + (mv.y >> 2), LUMA_WINDOW);
-        self.quarter
-            .get((mv.x & 3 | (mv.y & 3) << 2) as usize)
-            .map_or([0; 2], |[a, b]| [a.start + at, b.start + at])
+    /// The offsets of the predictions of the luma block whose first sample
+    /// is at (`x`, `y`).
+    pub(super) fn luma_offsets(&self, (x, y): (usize, usize)) -> LumaOffsets<'_> {
+        let Geometry {
+            width,
+            height,
+            border,
+        } = self.luma;
+        LumaOffsets {
+            origin: [x + border, y + border].map(|v| v as i32),
+            last: [width, height].map(|v| (v + 2 * border - LUMA_WINDOW) as i32),
+            stride: self.luma.stride(),
+            quarter: &self.quarter,
+        }
     }
 
     /// The luma plane and its half-sample planes, one after another.

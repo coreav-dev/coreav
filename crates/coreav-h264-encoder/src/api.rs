@@ -340,6 +340,8 @@ pub struct Encoder {
     middle: bool,
     spare_planes: Vec<[codec::FramePlane; 3]>,
     pub(crate) spare_decisions: codec::Spares,
+    pub(crate) spare_motion: codec::Tables<crate::motion::MotionMb>,
+    pub(crate) spare_coded: codec::Tables<codec::CodedMb>,
     pub(crate) previous_motion: Vec<crate::motion::MotionMb>,
     pub(crate) threads: usize,
     next_idr_id: u32,
@@ -413,6 +415,8 @@ impl Encoder {
             middle: false,
             spare_planes: Vec::new(),
             spare_decisions: codec::Spares::default(),
+            spare_motion: codec::Tables::default(),
+            spare_coded: codec::Tables::default(),
             previous_motion: Vec::new(),
             threads,
             next_idr_id: 0,
@@ -666,10 +670,9 @@ impl Encoder {
     /// Copies the visible planes of `picture` into `samples`, tightly packed.
     fn copy(&self, picture: Picture<'_>, samples: &mut Vec<u8>) -> Result<()> {
         let (width, height) = (self.settings.width, self.settings.height);
-        samples.clear();
         let size = width * height * 3 / 2;
         samples
-            .try_reserve_exact(size)
+            .try_reserve_exact(size.saturating_sub(samples.len()))
             .map_err(|_| Error::Allocation)?;
         samples.resize(size, 0);
         let mut rows = samples.chunks_exact_mut(width);
@@ -742,7 +745,8 @@ impl Encoder {
                 }
                 self.mark(idr, released, store, index, kept);
                 self.spare_planes = planes;
-                self.previous_motion = motion;
+                let previous = std::mem::replace(&mut self.previous_motion, motion);
+                self.spare_motion.recycle(previous);
                 Ok(units)
             }
             Err(error) => {
@@ -838,6 +842,9 @@ impl Encoder {
                 reference: store.as_deref_mut(),
             },
         )?;
+        if let Some(hints) = hints {
+            self.spare_motion.recycle(hints);
+        }
         let frame_num = (slice.frame_num + 1) % 16;
         units.push(self.unit(encoded.nal, idr, encoded.reconstruction, index, &mut bytes)?);
         spares.push(encoded.planes);
@@ -946,7 +953,11 @@ impl Encoder {
                 });
             }
             let (encoded, coded) = codec::pictures(self, jobs);
+            for table in [centre_motion, centre_hints, before_hints, after_hints] {
+                self.spare_motion.recycle(table);
+            }
             for (presentation, encoded) in [first, first + 2].into_iter().zip(encoded) {
+                self.spare_motion.recycle(encoded.motion);
                 units.push(self.unit(
                     encoded.nal,
                     false,
@@ -1033,7 +1044,11 @@ impl Encoder {
             }
         }
         let (encoded, coded) = codec::pictures(self, jobs);
+        for table in hints {
+            self.spare_motion.recycle(table);
+        }
         for (presentation, encoded) in (first..).zip(encoded) {
+            self.spare_motion.recycle(encoded.motion);
             units.push(self.unit(
                 encoded.nal,
                 false,
@@ -1059,10 +1074,7 @@ impl Encoder {
     ) -> Result<Vec<crate::motion::MotionMb>> {
         let (columns, rows) = lowres.macroblocks();
         let (width, height) = (self.coded_width / 16, self.coded_height / 16);
-        let mut field = Vec::new();
-        field
-            .try_reserve_exact(width * height)
-            .map_err(|_| Error::Allocation)?;
+        let mut field = self.spare_motion.take(width * height)?;
         let vector = |vectors: &[(i32, i32)], at: usize| {
             vectors.get(at).map(|&(x, y)| crate::motion::Mv {
                 x: x * 16,

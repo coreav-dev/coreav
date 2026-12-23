@@ -656,13 +656,14 @@ fn golomb_bins(value: u32, k: u32) -> u32 {
 }
 
 /// The arithmetic encoder of clause 9.3.4.2 with its context variables.
+/// `low` is codILow with the last `pending` bits PutBit resolves above its
+/// ten, and a carry out of them above those: a carry is added to `bytes`
+/// instead of counting the outstanding bits before it.
 pub(super) struct Engine {
-    low: u32,
+    low: u64,
     range: u32,
-    outstanding: u32,
-    first: bool,
-    byte: u32,
-    filled: u32,
+    /// Starts at -1 for the bit firstBitFlag drops.
+    pending: i32,
     bytes: Vec<u8>,
     limit: usize,
     fault: Option<Error>,
@@ -678,10 +679,7 @@ impl Engine {
         Ok(Self {
             low: 0,
             range: 510,
-            outstanding: 0,
-            first: true,
-            byte: 0,
-            filled: 0,
+            pending: -1,
             bytes: Vec::new(),
             limit,
             fault: None,
@@ -695,54 +693,53 @@ impl Engine {
         self.fault.get_or_insert(error);
     }
 
-    fn emit(&mut self, bit: u32) {
+    /// Moves the first `count` pending bytes and their carry to `bytes`.
+    #[cold]
+    fn flush(&mut self, count: usize) {
+        self.pending -= 8 * count as i32;
+        let at = self.pending + 10;
+        let out = self.low >> at;
+        self.low &= (1 << at) - 1;
         if self.fault.is_some() {
             return;
         }
-        self.byte = self.byte << 1 | bit;
-        self.filled += 1;
-        if self.filled == 8 {
-            if self.bytes.len() >= self.limit {
-                return self.fail(Error::Limit);
+        if self.bytes.len() + count > self.limit {
+            return self.fail(Error::Limit);
+        }
+        if self.bytes.capacity() - self.bytes.len() < count
+            && self.bytes.try_reserve(self.bytes.len().max(256)).is_err()
+        {
+            return self.fail(Error::Allocation);
+        }
+        if out >> (8 * count) != 0 {
+            for byte in self.bytes.iter_mut().rev() {
+                *byte = byte.wrapping_add(1);
+                if *byte != 0 {
+                    break;
+                }
             }
-            if self.bytes.len() == self.bytes.capacity()
-                && self.bytes.try_reserve(self.bytes.len().max(256)).is_err()
-            {
-                return self.fail(Error::Allocation);
-            }
-            self.bytes.push(self.byte as u8);
-            self.byte = 0;
-            self.filled = 0;
+        }
+        let encoded = (out as u32).to_be_bytes();
+        self.bytes
+            .extend_from_slice(encoded.get(4 - count..).unwrap_or(&[]));
+    }
+
+    /// Shifts `count` bits, at most 8, out of codILow.
+    #[inline]
+    fn shift(&mut self, count: u32) {
+        self.low <<= count;
+        self.pending += count as i32;
+        if self.pending >= 32 {
+            self.flush(4);
         }
     }
 
-    fn put(&mut self, bit: u32) {
-        if self.first {
-            self.first = false;
-        } else {
-            self.emit(bit);
-        }
-        while self.outstanding > 0 && self.fault.is_none() {
-            self.emit(1 - bit);
-            self.outstanding -= 1;
-        }
-    }
-
+    #[inline]
     fn renormalize(&mut self) {
-        while self.range < 256 {
-            if self.low < 256 {
-                self.put(0);
-            } else if self.low >= 512 {
-                self.low -= 512;
-                self.put(1);
-            } else {
-                self.low -= 256;
-                self.outstanding += 1;
-            }
-            self.range <<= 1;
-            self.low <<= 1;
-            self.shifts += 1;
-        }
+        let count = self.range.leading_zeros() - 23;
+        self.range <<= count;
+        self.shifts += count as usize;
+        self.shift(count);
     }
 
     /// The bits a decoder reads for the syntax coded since `start`, as
@@ -759,9 +756,8 @@ impl Engine {
     /// The slice data after end_of_slice_flag, byte aligned, and the number
     /// of bins it codes.
     pub(super) fn finish(mut self) -> Result<(Vec<u8>, usize)> {
-        while self.filled != 0 && self.fault.is_none() {
-            self.emit(0);
-        }
+        self.shift((-self.pending).rem_euclid(8) as u32);
+        self.flush(self.pending as usize / 8);
         match self.fault {
             Some(error) => Err(error),
             None => Ok((self.bytes, self.bins)),
@@ -778,11 +774,14 @@ impl Bins for Engine {
         let s = usize::from(*state);
         let q = (self.range >> 6 & 3) as usize;
         let lps = u32::from(*tables::RANGE_TAB_LPS_BY_STATE.get(s << 2 | q).unwrap_or(&2));
-        self.range -= lps;
-        if bin != (s & 1 == 1) {
-            self.low += self.range;
-            self.range = lps;
-        }
+        let mps = self.range - lps;
+        let (offset, range) = if bin != (s & 1 == 1) {
+            (mps, lps)
+        } else {
+            (0, mps)
+        };
+        self.low += u64::from(offset);
+        self.range = range;
         *state = next(*state, bin);
         self.bins += 1;
         self.renormalize();
@@ -790,21 +789,10 @@ impl Bins for Engine {
 
     /// EncodeBypass (clause 9.3.4.4).
     fn bypass(&mut self, bin: bool) {
-        self.low <<= 1;
-        if bin {
-            self.low += self.range;
-        }
-        if self.low >= 1024 {
-            self.put(1);
-            self.low -= 1024;
-        } else if self.low < 512 {
-            self.put(0);
-        } else {
-            self.low -= 512;
-            self.outstanding += 1;
-        }
         self.bins += 1;
         self.shifts += 1;
+        self.shift(1);
+        self.low += if bin { u64::from(self.range) } else { 0 };
     }
 
     /// EncodeTerminate (clause 9.3.4.5), followed by EncodeFlush when `bin`
@@ -813,12 +801,12 @@ impl Bins for Engine {
         self.range -= 2;
         self.bins += 1;
         if bin {
-            self.low += self.range;
+            self.low += u64::from(self.range);
             self.range = 2;
             self.renormalize();
-            self.put(self.low >> 9 & 1);
-            self.emit(self.low >> 8 & 1);
-            self.emit(1);
+            // PutBit of bit 9, then WriteBits of bit 8 and the stop bit.
+            self.low |= 1 << 7;
+            self.shift(3);
         } else {
             self.renormalize();
         }
@@ -832,7 +820,7 @@ impl Bins for Engine {
 /// What the context selection of a later macroblock reads from a coded one
 /// (clause 9.3.3.1.1).
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-pub(super) struct Mb {
+pub(crate) struct Mb {
     skip: bool,
     /// B_Skip or B_Direct_16x16.
     direct: bool,
@@ -1662,6 +1650,156 @@ mod tests {
                 "{estimated} {written}"
             );
         }
+    }
+
+    /// The encoder of clause 9.3.4 as its flowcharts state it, one output
+    /// bit at a time.
+    struct Flowchart {
+        low: u32,
+        range: u32,
+        outstanding: usize,
+        longest: usize,
+        first: bool,
+        bits: Vec<bool>,
+        contexts: [u8; CONTEXTS],
+    }
+
+    impl Flowchart {
+        fn put(&mut self, bit: bool) {
+            if self.first {
+                self.first = false;
+            } else {
+                self.bits.push(bit);
+            }
+            self.longest = self.longest.max(self.outstanding);
+            for _ in 0..std::mem::take(&mut self.outstanding) {
+                self.bits.push(!bit);
+            }
+        }
+
+        fn renormalize(&mut self) {
+            while self.range < 256 {
+                if self.low < 256 {
+                    self.put(false);
+                } else if self.low >= 512 {
+                    self.low -= 512;
+                    self.put(true);
+                } else {
+                    self.low -= 256;
+                    self.outstanding += 1;
+                }
+                self.range <<= 1;
+                self.low <<= 1;
+            }
+        }
+
+        fn decision(&mut self, context: usize, bin: bool) {
+            let state = self.contexts[context];
+            let q = (self.range >> 6 & 3) as usize;
+            let lps = u32::from(tables::RANGE_TAB_LPS_BY_STATE[usize::from(state) << 2 | q]);
+            self.range -= lps;
+            if bin != (state & 1 == 1) {
+                self.low += self.range;
+                self.range = lps;
+            }
+            self.contexts[context] = super::next(state, bin);
+            self.renormalize();
+        }
+
+        fn bypass(&mut self, bin: bool) {
+            self.low <<= 1;
+            if bin {
+                self.low += self.range;
+            }
+            if self.low >= 1024 {
+                self.put(true);
+                self.low -= 1024;
+            } else if self.low < 512 {
+                self.put(false);
+            } else {
+                self.low -= 512;
+                self.outstanding += 1;
+            }
+        }
+
+        fn terminate(&mut self, end: bool) {
+            self.range -= 2;
+            if end {
+                self.low += self.range;
+                self.range = 2;
+                self.renormalize();
+                self.put(self.low >> 9 & 1 == 1);
+                self.bits.push(self.low >> 8 & 1 == 1);
+                self.bits.push(true);
+            } else {
+                self.renormalize();
+            }
+        }
+
+        fn bytes(&self) -> Vec<u8> {
+            self.bits
+                .chunks(8)
+                .map(|bits| {
+                    bits.iter()
+                        .enumerate()
+                        .fold(0, |byte, (i, &bit)| byte | u8::from(bit) << (7 - i))
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn engine_bytes_match_the_flowcharts_through_long_runs_of_outstanding_bits() {
+        let mut state = 0x6a09_e667u32;
+        let mut random = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        let mut longest = 0;
+        for round in 0..600 {
+            let mut engine = Engine::new(28, round % 4, usize::MAX).unwrap();
+            let mut expected = Flowchart {
+                low: 0,
+                range: 510,
+                outstanding: 0,
+                longest: 0,
+                first: true,
+                bits: Vec::new(),
+                contexts: engine.contexts,
+            };
+            for _ in 0..random() % 400 {
+                let r = random();
+                match r % 16 {
+                    0..=8 => {
+                        let (context, bin) = ((r >> 4) as usize % 460, r >> 20 & 7 == 0);
+                        engine.decision(context, bin);
+                        expected.decision(context, bin);
+                    }
+                    9 => {
+                        engine.terminate(false);
+                        expected.terminate(false);
+                    }
+                    10 if round % 2 == 0 => {
+                        for _ in 0..r >> 8 & 127 {
+                            let bin = expected.low + expected.range / 2 < 512;
+                            engine.bypass(bin);
+                            expected.bypass(bin);
+                        }
+                    }
+                    _ => {
+                        engine.bypass(r >> 8 & 1 == 1);
+                        expected.bypass(r >> 8 & 1 == 1);
+                    }
+                }
+            }
+            engine.terminate(true);
+            expected.terminate(true);
+            longest = longest.max(expected.longest);
+            assert_eq!(engine.finish().unwrap().0, expected.bytes());
+        }
+        assert!(longest > 64, "{longest}");
     }
 
     #[test]
