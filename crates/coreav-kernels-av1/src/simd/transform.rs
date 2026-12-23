@@ -13,7 +13,10 @@ use core::arch::x86_64::*;
 
 use super::{Avx2, clip, copy, load, load_half, load_row, store, store_half, store_row};
 use crate::tables::{SINPI_1_9, SINPI_2_9, SINPI_3_9, SINPI_4_9};
-use crate::transform::{Kind, brev, butterfly_networks, cos128, sin128};
+use crate::transform::{
+    Kind, adst_input_permutation, adst_output_permutation, brev, butterflies, cos128,
+    dct_permutation, sin128,
+};
 use crate::{BitDepth, Pixel, PlaneMut, round2};
 
 /// The elements of a [`Words`] vector and of a [`Longs`] vector.
@@ -101,15 +104,25 @@ struct Words<const N: usize> {
 }
 
 impl<const N: usize> Words<N> {
-    butterfly_networks!(
-        #[inline]
-        #[target_feature(enable = "avx2")]
-    );
-
+    /// The inverse DCT process (section 7.13.2.3).
     #[inline]
     #[target_feature(enable = "avx2")]
-    fn zero(&self) -> __m256i {
-        _mm256_setzero_si256()
+    fn dct(&mut self, n: u32, r: u32) {
+        butterflies!(dct self, n, r)
+    }
+
+    /// The inverse ADST8 process (section 7.13.2.7).
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn adst8(&mut self, r: u32) {
+        butterflies!(adst8 self, r)
+    }
+
+    /// The inverse ADST16 process (section 7.13.2.8).
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn adst16(&mut self, r: u32) {
+        butterflies!(adst16 self, r)
     }
 
     #[inline]
@@ -239,15 +252,25 @@ struct Longs<const N: usize> {
 }
 
 impl<const N: usize> Longs<N> {
-    butterfly_networks!(
-        #[inline]
-        #[target_feature(enable = "avx2")]
-    );
-
+    /// The inverse DCT process (section 7.13.2.3).
     #[inline]
     #[target_feature(enable = "avx2")]
-    fn zero(&self) -> __m256i {
-        _mm256_setzero_si256()
+    fn dct(&mut self, n: u32, r: u32) {
+        butterflies!(dct self, n, r)
+    }
+
+    /// The inverse ADST8 process (section 7.13.2.7).
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn adst8(&mut self, r: u32) {
+        butterflies!(adst8 self, r)
+    }
+
+    /// The inverse ADST16 process (section 7.13.2.8).
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn adst16(&mut self, r: u32) {
+        butterflies!(adst16 self, r)
     }
 
     #[inline]
