@@ -7,6 +7,7 @@
 
 use super::decode_tile;
 use super::{Config, Rng, headers};
+use crate::blocks::TileBlocks;
 use crate::cdf::DEFAULT_INTRABC_CDF;
 use crate::error::{Error, Result};
 use crate::frame::FrameHeader;
@@ -15,7 +16,7 @@ use crate::recon::Samples;
 use crate::sequence::SequenceHeader;
 use crate::symbol::tests::Encoder;
 use crate::symbol::{SymbolDecoder, Symbols};
-use crate::tile::{FrameBlocks, ModeInfo, block_height, block_width};
+use crate::tile::{ModeInfo, block_height, block_width};
 
 const SIZES: usize = 22;
 const ITERATIONS: usize = 80;
@@ -124,7 +125,7 @@ fn hdr() -> (SequenceHeader, FrameHeader) {
 }
 
 fn search<'a>(
-    blocks: &'a FrameBlocks,
+    blocks: &'a TileBlocks,
     hdr: &'a FrameHeader,
     (mi_row, mi_col, mi_size): (usize, usize, usize),
     (mi_rows, mi_cols): (usize, usize),
@@ -151,7 +152,7 @@ fn search<'a>(
 #[test]
 fn is_mv_valid_matches_the_spec_and_never_points_ahead() {
     let (_, hdr) = hdr();
-    let blocks = FrameBlocks::new(1, 1).unwrap();
+    let blocks = TileBlocks::whole(1, 1).unwrap();
     let mut rng = Rng(0x5c_0000_0001);
     let (mut accepted, mut checked) = (0u64, 0u64);
     for g in 0..100 {
@@ -285,7 +286,7 @@ fn mv_stack_reads_only_the_tile_and_stays_bounded() {
         let mi_col = cs + rng.below((ce - cs) as u64) as usize;
         let seed = rng.next();
         let fill = |outside_seed: u64| {
-            let mut b = FrameBlocks::new(mi_rows, mi_cols).unwrap();
+            let mut b = TileBlocks::whole(mi_rows, mi_cols).unwrap();
             let mut inner = Rng(seed | 1);
             let mut outer = Rng(outside_seed | 1);
             for r in 0..mi_rows {
@@ -430,7 +431,7 @@ impl Symbols for &mut Steer {
 fn steered_tile(
     seq: &SequenceHeader,
     hdr: &FrameHeader,
-    blocks: &mut FrameBlocks,
+    blocks: &mut TileBlocks,
     n: u32,
     encode: bool,
     rng: &mut Rng,
@@ -493,7 +494,7 @@ fn screen_config(rng: &mut Rng) -> Config {
 fn check_intrabc(
     seq: &SequenceHeader,
     hdr: &FrameHeader,
-    blocks: &FrameBlocks,
+    blocks: &TileBlocks,
     rows: usize,
     cols: usize,
 ) -> usize {
@@ -545,7 +546,7 @@ fn decode_bytes(
     hdr: &FrameHeader,
     tile: &[u8],
     n: u32,
-    blocks: &mut FrameBlocks,
+    blocks: &mut TileBlocks,
 ) -> Result<()> {
     let sd = SymbolDecoder::init_symbol(tile, hdr.disable_cdf_update);
     let mut samples = Samples::new(seq, hdr)?;
@@ -564,7 +565,7 @@ fn screen_content_tiles_steered_then_damaged() {
         };
         seq.color.bit_depth = [8, 10, 12][i % 3];
         let (rows, cols) = (hdr.size.mi_rows as usize, hdr.size.mi_cols as usize);
-        let mut written = FrameBlocks::new(rows, cols).unwrap();
+        let mut written = TileBlocks::whole(rows, cols).unwrap();
         let mut good = Vec::new();
         for n in 0..hdr.tile_info.num_tiles() {
             let before = written.clone();
@@ -619,7 +620,7 @@ fn screen_content_tiles_steered_then_damaged() {
                 ibc += check_intrabc(&seq, &hdr, &blocks, rows, cols);
             }
         }
-        let mut blocks = FrameBlocks::new(rows, cols).unwrap();
+        let mut blocks = TileBlocks::whole(rows, cols).unwrap();
         for n in 0..hdr.tile_info.num_tiles() {
             let (r, _) = steered_tile(&seq, &hdr, &mut blocks, n, false, &mut rng);
             if !matches!(r, Ok(Some(_)) | Ok(None)) {

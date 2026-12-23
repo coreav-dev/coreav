@@ -3,6 +3,7 @@
 //! and the motion field motion vector storage process (7.19), which
 //! chooses the vectors a decoded frame saves.
 
+use crate::blocks::FrameBlocks;
 use crate::error::Result;
 use crate::frame::{FrameHeader, FrameType, get_relative_dist};
 use crate::mv::{Mv, NONE};
@@ -13,21 +14,32 @@ use crate::tables::{
     LAST2_FRAME, MAX_FRAME_DISTANCE, MAX_OFFSET_HEIGHT, MAX_OFFSET_WIDTH, MFMV_STACK_SIZE,
     MI_SIZE_LOG2,
 };
-use crate::tile::{FrameBlocks, at, filled};
+use crate::tile::{at, filled};
 
 /// `REFMVS_LIMIT`.
 const REFMVS_LIMIT: i32 = (1 << 12) - 1;
 
-/// The invalid motion vector component that `MotionFieldMvs` starts with.
-const INVALID: i16 = i16::MIN;
+/// What the projection process (7.9.2) writes at one position of
+/// `MotionFieldMvs`: the saved motion vector and `refOffset`, the distance
+/// it spans, from which `MotionFieldMvs[ ref ]` follows for every `ref`.
+/// The distance is above 0, or 0 where no vector was projected.
+#[derive(Clone, Copy, Debug, Default)]
+struct Projected {
+    mv: [i16; 2],
+    ref_offset: u8,
+}
 
 /// `MotionFieldMvs`: for each reference frame from `LAST_FRAME` to
-/// `ALTREF_FRAME`, a motion vector on the 8x8 luma grid of the frame.
+/// `ALTREF_FRAME`, a motion vector on the 8x8 luma grid of the frame. The
+/// projection process writes all of a position's vectors at once and from
+/// one saved vector, so that vector is kept and scaled when it is read.
 #[derive(Clone, Debug)]
 pub(crate) struct MotionField {
     w8: usize,
     h8: usize,
-    mvs: Vec<[i16; 2]>,
+    /// `refToDst`: the distance from the frame to each reference frame.
+    ref_to_dst: [i32; ALTREF_FRAME + 1],
+    projected: Vec<Projected>,
 }
 
 impl MotionField {
@@ -35,30 +47,22 @@ impl MotionField {
     /// `mi_rows` by `mi_cols` 4x4 blocks.
     pub(crate) fn bytes_for(mi_rows: u32, mi_cols: u32) -> u64 {
         let positions = u64::from(mi_rows >> 1) * u64::from(mi_cols >> 1);
-        positions * ALTREF_FRAME as u64 * size_of::<[i16; 2]>() as u64
-    }
-
-    fn index(&self, ref_frame: usize, y8: usize, x8: usize) -> Option<usize> {
-        let r = ref_frame.checked_sub(LAST_FRAME)?;
-        (r < ALTREF_FRAME && y8 < self.h8 && x8 < self.w8)
-            .then(|| (r * self.h8 + y8) * self.w8 + x8)
+        positions * size_of::<Projected>() as u64
     }
 
     /// `MotionFieldMvs[ refFrame ][ y8 ][ x8 ]`, or `None` where it holds
     /// the invalid motion vector.
     pub(crate) fn get(&self, ref_frame: i8, y8: usize, x8: usize) -> Option<Mv> {
-        let i = self.index(usize::try_from(ref_frame).ok()?, y8, x8)?;
-        let mv = *self.mvs.get(i)?;
-        (mv[0] != INVALID).then(|| [i32::from(mv[0]), i32::from(mv[1])])
-    }
-
-    fn set(&mut self, ref_frame: usize, y8: usize, x8: usize, mv: Mv) {
-        if let Some(slot) = self
-            .index(ref_frame, y8, x8)
-            .and_then(|i| self.mvs.get_mut(i))
-        {
-            *slot = [mv[0] as i16, mv[1] as i16];
+        let r = usize::try_from(ref_frame)
+            .ok()
+            .filter(|&r| r >= LAST_FRAME)?;
+        let ref_to_dst = *self.ref_to_dst.get(r)?;
+        if y8 >= self.h8 || x8 >= self.w8 {
+            return None;
         }
+        let p = self.projected.get(y8 * self.w8 + x8)?;
+        (p.ref_offset != 0)
+            .then(|| get_mv_projection(p.mv.map(i32::from), ref_to_dst, i32::from(p.ref_offset)))
     }
 }
 
@@ -71,14 +75,18 @@ pub(crate) fn motion_field_estimation(
 ) -> Result<MotionField> {
     let w8 = hdr.size.mi_cols as usize >> 1;
     let h8 = hdr.size.mi_rows as usize >> 1;
-    let len = w8.checked_mul(h8).and_then(|n| n.checked_mul(ALTREF_FRAME));
+    let dist = |a: u32, b: u32| get_relative_dist(seq, a, b);
+    let hint = |r: usize| at(&hdr.order_hints, r);
     let mut field = MotionField {
         w8,
         h8,
-        mvs: filled(len, [INVALID; 2])?,
+        ref_to_dst: std::array::from_fn(|r| dist(hdr.order_hint, hint(r))),
+        projected: filled(w8.checked_mul(h8), Projected::default())?,
     };
-    let dist = |a: u32, b: u32| get_relative_dist(seq, a, b);
-    let hint = |r: usize| at(&hdr.order_hints, r);
+    debug_assert_eq!(
+        size_of_val(&field.projected[..]) as u64,
+        MotionField::bytes_for(hdr.size.mi_rows, hdr.size.mi_cols)
+    );
     let mut project =
         |src: usize, dst_sign: i32| projection(seq, hdr, refs, &mut field, src, dst_sign);
     let last_alt_order_hint = refs
@@ -122,28 +130,33 @@ fn projection(
     {
         return false;
     }
-    let dist = |a: u32, b: u32| get_relative_dist(seq, a, b);
-    let hint = |r: usize| at(&hdr.order_hints, r);
+    let max = MAX_FRAME_DISTANCE as i32;
+    let src_hint = at(&hdr.order_hints, src);
+    let ref_to_cur = get_relative_dist(seq, src_hint, hdr.order_hint);
+    if ref_to_cur.abs() > max {
+        return true;
+    }
+    // `refOffset` for each `srcRef`, 0 where the process projects nothing.
+    let ref_offsets: [u8; ALTREF_FRAME + 1] = std::array::from_fn(|src_ref| {
+        let offset = get_relative_dist(seq, src_hint, at(&r.slot.saved_order_hints, src_ref));
+        if src_ref != INTRA_FRAME && (1..=max).contains(&offset) {
+            offset as u8
+        } else {
+            0
+        }
+    });
     let (w8, h8) = (field.w8, field.h8);
-    for y8 in 0..h8 {
-        for x8 in 0..w8 {
-            let Some(saved) = r.stored.mvs.get(y8 * w8 + x8) else {
-                continue;
-            };
-            let Ok(src_ref) = usize::try_from(saved.ref_frame) else {
-                continue;
-            };
-            if src_ref == INTRA_FRAME {
+    if w8 == 0 {
+        return true;
+    }
+    for (y8, row) in r.stored.mvs.chunks_exact(w8).take(h8).enumerate() {
+        for (x8, saved) in row.iter().enumerate() {
+            let ref_offset = usize::try_from(saved.ref_frame).map_or(0, |i| at(&ref_offsets, i));
+            if ref_offset == 0 {
                 continue;
             }
-            let ref_to_cur = dist(hint(src), hdr.order_hint);
-            let ref_offset = dist(hint(src), at(&r.slot.saved_order_hints, src_ref));
-            let max = MAX_FRAME_DISTANCE as i32;
-            if ref_to_cur.abs() > max || ref_offset.abs() > max || ref_offset <= 0 {
-                continue;
-            }
-            let mv = [i32::from(saved.mv[0]), i32::from(saved.mv[1])];
-            let proj_mv = get_mv_projection(mv, ref_to_cur * dst_sign, ref_offset);
+            let mv = saved.mv.map(i32::from);
+            let proj_mv = get_mv_projection(mv, ref_to_cur * dst_sign, i32::from(ref_offset));
             let pos_y8 = project(y8, proj_mv[0], dst_sign, h8, MAX_OFFSET_HEIGHT);
             let pos_x8 = project(x8, proj_mv[1], dst_sign, w8, MAX_OFFSET_WIDTH);
             let (Some(pos_y8), Some(pos_x8)) = (pos_y8, pos_x8) else {
@@ -153,14 +166,11 @@ fn projection(
             if dst_sign > 0 {
                 crate::tile::tests::coverage::backward_projection();
             }
-            for dst in LAST_FRAME..=ALTREF_FRAME {
-                let ref_to_dst = dist(hdr.order_hint, hint(dst));
-                field.set(
-                    dst,
-                    pos_y8,
-                    pos_x8,
-                    get_mv_projection(mv, ref_to_dst, ref_offset),
-                );
+            if let Some(p) = field.projected.get_mut(pos_y8 * w8 + pos_x8) {
+                *p = Projected {
+                    mv: saved.mv,
+                    ref_offset,
+                };
             }
         }
     }

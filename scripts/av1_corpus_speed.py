@@ -14,6 +14,8 @@ target"). Reference numbers, not a bar.
         `ffmpeg -threads 1 -f null` with its default AV1 decoder. An arm's
         time is its fastest run. Every arm must show the same number of
         frames, at least one; the oracle's are counted in a run of their own.
+        Callgrind then counts the instructions of one decode by each
+        decoder, process start included.
         `--profiled` and `--baseline-profiled` are
         the same decoders with line tables at fixed addresses, each sampled
         once with `perf record`; a sample goes to the kernel function the
@@ -41,6 +43,7 @@ import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import av1_corpus  # noqa: E402
+import av1_speed  # noqa: E402
 import test_oracle  # noqa: E402
 import thumbnail_oracle  # noqa: E402
 
@@ -199,6 +202,8 @@ def measure(path, work, args):
     return {'width': video['width'], 'height': video['height'], 'format': video['pix_fmt'], 'frames': frames,
             'seconds': {name: min(t) for name, t in times.items()},
             'spread': {name: max(t) / min(t) for name, t in times.items()},
+            'instructions': {name: av1_speed.instructions(list(map(str, command)))
+                             for name, command in arms.items() if name != 'oracle'},
             'profile': {name: profile(binary, stream, work) for name, binary in profiles.items()}}
 
 
@@ -208,11 +213,12 @@ def geomean(values):
 
 def summary(records):
     lines = [f'{len(records)} files']
-    pairs = [('candidate', 'oracle'), ('baseline', 'oracle'), ('candidate', 'baseline')]
-    for a, b in pairs:
-        ratios = [r['seconds'][a] / r['seconds'][b] for r in records if a in r['seconds'] and b in r['seconds']]
+    pairs = [('seconds', 'candidate', 'oracle'), ('seconds', 'baseline', 'oracle'),
+             ('seconds', 'candidate', 'baseline'), ('instructions', 'candidate', 'baseline')]
+    for unit, a, b in pairs:
+        ratios = [r[unit][a] / r[unit][b] for r in records if a in r[unit] and b in r[unit]]
         if ratios:
-            lines.append(f'{a} / {b}: geometric mean {geomean(ratios):.4f}, median {statistics.median(ratios):.4f}, '
+            lines.append(f'{unit}, {a} / {b}: geometric mean {geomean(ratios):.4f}, median {statistics.median(ratios):.4f}, '
                          f'{min(ratios):.4f} to {max(ratios):.4f}')
     for arm in ('baseline', 'candidate'):
         profiles = [r['profile'][arm] for r in records if arm in r['profile']]

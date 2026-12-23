@@ -4,6 +4,7 @@
 //! prediction from the frame's per-4x4 mode info and, with
 //! `use_ref_frame_mvs`, the motion field of the reference frames.
 
+use crate::blocks::{ModeInfo, TileBlocks};
 use crate::error::{Error, Result};
 use crate::frame::FrameHeader;
 use crate::mfmv::MotionField;
@@ -15,7 +16,7 @@ use crate::tables::{
     NEW_NEWMV, NEWMV, NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE, REF_CAT_LEVEL, TRANSLATION,
     WARPEDMODEL_PREC_BITS,
 };
-use crate::tile::{Block, FrameBlocks, ModeInfo, Tile, at, block_height, block_width, symbol};
+use crate::tile::{Block, Tile, at, block_height, block_width, symbol};
 
 /// A motion vector: its row and column components, in eighths of a luma
 /// sample.
@@ -32,7 +33,7 @@ const MV_JOINT_HNZVNZ: usize = 3;
 /// The block and tile the stack is built for, and the frame's arrays it
 /// reads candidates from.
 pub(crate) struct Search<'a> {
-    pub(crate) blocks: &'a FrameBlocks,
+    pub(crate) blocks: &'a TileBlocks,
     pub(crate) hdr: &'a FrameHeader,
     pub(crate) mi_row: usize,
     pub(crate) mi_col: usize,
@@ -178,7 +179,7 @@ impl Search<'_> {
     fn candidate(&self, delta_row: isize, delta_col: isize) -> Option<ModeInfo> {
         let r = (self.mi_row as isize).checked_add(delta_row)?;
         let c = (self.mi_col as isize).checked_add(delta_col)?;
-        self.inside(r, c).map(|(r, c)| self.blocks.mi(r, c))
+        self.inside(r, c).map(|(r, c)| *self.blocks.mi(r, c))
     }
 
     fn bw4(&self) -> usize {
