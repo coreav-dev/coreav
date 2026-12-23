@@ -122,6 +122,9 @@ pub fn write_compound<P: Pixel>(
     {
         return None;
     }
+    if w == 0 || h == 0 {
+        return Some(());
+    }
     let post = inter_post_round(bit_depth, true);
     #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
     if let Some(avx2) = Avx2::detect() {
@@ -175,6 +178,9 @@ pub fn write_inter_intra<P: Pixel>(
         || !mask.covers(w, h)
     {
         return None;
+    }
+    if w == 0 || h == 0 {
+        return Some(());
     }
     #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
     if let Some(avx2) = Avx2::detect() {
@@ -294,6 +300,9 @@ pub fn difference_weight_mask(
     if w > stride || !preds.iter().all(|p| holds_rows(p.len(), w, h, stride)) || mask.len() < w * h
     {
         return None;
+    }
+    if w == 0 || h == 0 {
+        return Some(());
     }
     let shift = bit_depth.bits() - 8 + inter_post_round(bit_depth, true);
     #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]

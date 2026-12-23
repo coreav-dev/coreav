@@ -161,6 +161,9 @@ pub fn write_prediction<P: Pixel>(
     if !plane.holds(x, y, w, h) || w > stride || !holds_rows(pred.len(), w, h, stride) {
         return None;
     }
+    if w == 0 || h == 0 {
+        return Some(());
+    }
     #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
     if let Some(avx2) = Avx2::detect() {
         avx2.write_prediction(plane, ((x, y), (w, h)), pred, stride, bit_depth);

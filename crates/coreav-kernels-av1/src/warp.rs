@@ -298,6 +298,9 @@ pub fn overlap_blend<P: Pixel>(
     {
         return None;
     }
+    if w == 0 || h == 0 {
+        return Some(());
+    }
     #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
     if let Some(avx2) = Avx2::detect() {
         let region = ((x, y), (w, h));
