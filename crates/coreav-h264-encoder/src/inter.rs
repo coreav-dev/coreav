@@ -767,35 +767,34 @@ fn probe(
     }
     let [single, averaged] = &kinds;
     let [singles, averages] = lens;
-    let block = |index: u8| -> Result<[&[u8]; 2]> {
-        let [a, b] = *offsets.get(usize::from(index)).ok_or(Error::Internal)?;
-        Ok([
-            at.planes.get(a..).ok_or(Error::Internal)?,
-            at.planes.get(b..).ok_or(Error::Internal)?,
-        ])
-    };
     let shape = (at.part.width, at.part.height);
-    for batch in single.get(..singles).ok_or(Error::Internal)?.chunks(4) {
-        let [first, _] = block(*batch.first().ok_or(Error::Internal)?)?;
-        let mut blocks = [first; 4];
-        for (samples, &index) in blocks.iter_mut().zip(batch).skip(1) {
-            [*samples, _] = block(index)?;
+    let plane = |offset: usize| at.planes.get(offset..).ok_or(Error::Internal);
+    let mut score = |batch: &[u8], averaged: bool| -> Result<()> {
+        let mut held = [[0; 2]; 4];
+        let first = usize::from(*batch.first().ok_or(Error::Internal)?);
+        for (i, held) in held.iter_mut().enumerate() {
+            let index = batch.get(i).map_or(first, |&index| usize::from(index));
+            *held = *offsets.get(index).ok_or(Error::Internal)?;
         }
-        let totals = crate::kernels::sad_x4(at.source, STRIDE, blocks, at.stride, shape)?;
-        for (&index, total) in batch.iter().zip(totals) {
+        let [a, b, c, d] = held;
+        let totals = if averaged {
+            let pair = |[a, b]: [usize; 2]| Ok([plane(a)?, plane(b)?]);
+            let blocks = [pair(a)?, pair(b)?, pair(c)?, pair(d)?];
+            crate::kernels::sad_x4_avg(at.source, STRIDE, blocks, at.stride, shape)?
+        } else {
+            let blocks = [plane(a[0])?, plane(b[0])?, plane(c[0])?, plane(d[0])?];
+            crate::kernels::sad_x4(at.source, STRIDE, blocks, at.stride, shape)?
+        };
+        for (&index, &total) in batch.iter().zip(&totals) {
             *sads.get_mut(usize::from(index)).ok_or(Error::Internal)? = total;
         }
+        Ok(())
+    };
+    for batch in single.get(..singles).ok_or(Error::Internal)?.chunks(4) {
+        score(batch, false)?;
     }
     for batch in averaged.get(..averages).ok_or(Error::Internal)?.chunks(4) {
-        let first = block(*batch.first().ok_or(Error::Internal)?)?;
-        let mut blocks = [first; 4];
-        for (samples, &index) in blocks.iter_mut().zip(batch).skip(1) {
-            *samples = block(index)?;
-        }
-        let totals = crate::kernels::sad_x4_avg(at.source, STRIDE, blocks, at.stride, shape)?;
-        for (&index, total) in batch.iter().zip(totals) {
-            *sads.get_mut(usize::from(index)).ok_or(Error::Internal)? = total;
-        }
+        score(batch, true)?;
     }
     for (entry, &sad) in entries.iter().flatten().zip(&sads) {
         let value = entry.plus(sad)?;
