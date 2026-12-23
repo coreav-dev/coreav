@@ -144,7 +144,7 @@ struct Lists {
     active: [u8; 2],
 }
 
-fn identity(references: References, entry: u8) -> Result<ReferenceIdentity> {
+fn identity(references: &References, entry: u8) -> Result<ReferenceIdentity> {
     let count = usize::from(references.before)
         + usize::from(references.after)
         + usize::from(references.long_term);
@@ -169,8 +169,8 @@ pub(crate) fn diagnostic_active_references(
         return Ok([None; 16]);
     }
     let lists = Lists::new(
-        references,
-        inter.ok_or(Error::InvalidData("dependency_inter_slice"))?,
+        &references,
+        &inter.ok_or(Error::InvalidData("dependency_inter_slice"))?,
         kind,
     )?;
     let mut selected = [None; 16];
@@ -178,13 +178,13 @@ pub(crate) fn diagnostic_active_references(
         *selected
             .get_mut(usize::from(*entry))
             .ok_or(Error::InvalidData("inter_reference_catalog"))? =
-            Some(identity(references, *entry)?);
+            Some(identity(&references, *entry)?);
     }
     Ok(selected)
 }
 
 impl Lists {
-    fn new(references: References, inter: InterSlice, kind: u32) -> Result<Self> {
+    fn new(references: &References, inter: &InterSlice, kind: u32) -> Result<Self> {
         let before = usize::from(references.before);
         let after = usize::from(references.after);
         let total = before + after + usize::from(references.long_term);
@@ -246,7 +246,7 @@ impl Lists {
         Ok(lists)
     }
 
-    fn get(self, list: usize, index: u8, vector: MotionVector) -> Result<MotionReference> {
+    fn get(&self, list: usize, index: u8, vector: MotionVector) -> Result<MotionReference> {
         let reference = self
             .entries
             .get(list)
@@ -261,7 +261,7 @@ impl Lists {
         })
     }
 
-    fn validate(self, motion: Motion) -> Result<()> {
+    fn validate(&self, motion: Motion) -> Result<()> {
         for (list, value) in motion.lists().into_iter().enumerate() {
             if let Some(value) = value {
                 if self.get(list, value.index, value.vector)? != value {
@@ -275,17 +275,21 @@ impl Lists {
 
 const ZERO: MotionVector = MotionVector { x: 0, y: 0 };
 
-fn state(walker: &syntax::Walker<'_, '_, '_>) -> Result<(ReferenceState, InterSlice, Lists)> {
+fn state<'w, 'i>(
+    walker: &'w syntax::Walker<'_, 'i, '_>,
+) -> Result<(&'w ReferenceState, &'i InterSlice, Lists)> {
     let reference = walker
         .frame
         .reference
+        .as_ref()
         .ok_or(Error::InvalidData("inter_picture_state"))?;
     let inter = walker
         .input
         .syntax
         .inter
+        .as_ref()
         .ok_or(Error::InvalidData("inter_slice_state"))?;
-    let lists = Lists::new(reference.references, inter, walker.input.syntax.kind)?;
+    let lists = Lists::new(&reference.references, inter, walker.input.syntax.kind)?;
     Ok((reference, inter, lists))
 }
 
@@ -344,13 +348,15 @@ fn spatial(
     };
     if !same_cu {
         let ctb_log2 = walker.input.sps.ctb_log2;
-        let raster = (y as u32 >> ctb_log2) * walker.input.layout.width + (x as u32 >> ctb_log2);
-        let neighbour = walker.input.layout.at_raster(raster)?;
-        let current = walker.input.layout.at_raster(
-            (pu.y as u32 >> ctb_log2) * walker.input.layout.width + (pu.x as u32 >> ctb_log2),
-        )?;
-        if neighbour.tile_scan > current.tile_scan
-            || neighbour.tile_scan == current.tile_scan
+        let layout = walker.input.layout;
+        let raster =
+            |x: usize, y: usize| (y as u32 >> ctb_log2) * layout.width + (x as u32 >> ctb_log2);
+        let neighbour = raster(x, y);
+        let current = raster(pu.x, pu.y);
+        let same_ctu = neighbour == current;
+        if !same_ctu
+            && layout.at_raster(neighbour)?.tile_scan > layout.at_raster(current)?.tile_scan
+            || same_ctu
                 && morton(x, y, ctb_log2, walker.input.sps.min_tb_log2)
                     > morton(pu.x, pu.y, ctb_log2, walker.input.sps.min_tb_log2)
         {
@@ -410,7 +416,7 @@ fn collocated_vector(
     let catalog = probe
         .reference
         .ok_or(Error::InvalidData("inter_collocated_catalog"))?;
-    let source = identity(catalog.references, selected.reference)?;
+    let source = identity(&catalog.references, selected.reference)?;
     if source.long_term != target.long_term {
         return Ok(None);
     }
@@ -424,11 +430,11 @@ fn collocated_vector(
 
 fn temporal(
     walker: &syntax::Walker<'_, '_, '_>,
+    (current, inter, lists): (&ReferenceState, &InterSlice, &Lists),
     pu: Pu,
     list: usize,
     index: u8,
 ) -> Result<Option<MotionVector>> {
-    let (current, inter, lists) = state(walker)?;
     let Some(collocated) = inter.collocated else {
         return Ok(None);
     };
@@ -438,22 +444,22 @@ fn temporal(
         collocated.index,
         ZERO,
     )?;
-    let reference_id = identity(current.references, selected.reference)?;
+    let reference_id = identity(&current.references, selected.reference)?;
     let _picture = dpb.reference_info(reference_id)?;
     #[cfg(hevc_thread_diagnostics)]
     let _row_read =
         crate::thread_diagnostics::ReadGuard::new(crate::thread_diagnostics::ReadContext {
             picture: walker.frame.index,
             row: pu.y >> walker.frame.info.ctb_log2,
-            reference: identity(current.references, selected.reference)?,
+            reference: identity(&current.references, selected.reference)?,
             reference_ctb_log2: _picture.ctb_log2,
             scale: 1,
         });
-    let target = identity(current.references, lists.get(list, index, ZERO)?.reference)?;
+    let target = identity(&current.references, lists.get(list, index, ZERO)?.reference)?;
     let mut no_backward = true;
     for entries in lists.entries {
         for entry in entries.into_iter().flatten() {
-            if identity(current.references, entry)?.poc > current.poc {
+            if identity(&current.references, entry)?.poc > current.poc {
                 no_backward = false;
             }
         }
@@ -534,7 +540,7 @@ impl Candidates {
             .ok_or(Error::InvalidData("inter_merge_index"))
     }
 
-    fn spatial(&mut self, neighbours: [Option<Motion>; 5], lists: Lists) -> Result<()> {
+    fn spatial(&mut self, neighbours: [Option<Motion>; 5], lists: &Lists) -> Result<()> {
         let [a1, b1, b0, a0, b2] = neighbours;
         let kept = [
             a1,
@@ -555,7 +561,7 @@ impl Candidates {
         Ok(())
     }
 
-    fn complete(&mut self, references: References, lists: Lists, kind: u32) -> Result<()> {
+    fn complete(&mut self, references: &References, lists: &Lists, kind: u32) -> Result<()> {
         let original = self.count;
         if kind == 0 && original > 1 && original < self.limit {
             for (first, second) in [
@@ -699,13 +705,13 @@ pub(super) fn merge(
         true,
     )?;
     let b2 = spatial(walker, area, cu, part_index, (left, above), true)?;
-    candidates.spatial([a1, b1, b0, a0, b2], lists)?;
+    candidates.spatial([a1, b1, b0, a0, b2], &lists)?;
     if candidates.count < candidates.limit {
-        let first = temporal(walker, area, 0, 0)?
+        let first = temporal(walker, (current, inter, &lists), area, 0, 0)?
             .map(|v| lists.get(0, 0, v))
             .transpose()?;
         let second = if walker.input.syntax.kind == 0 {
-            temporal(walker, area, 1, 0)?
+            temporal(walker, (current, inter, &lists), area, 1, 0)?
                 .map(|v| lists.get(1, 0, v))
                 .transpose()?
         } else {
@@ -715,7 +721,7 @@ pub(super) fn merge(
             candidates.push(motion(first, second)?, true)?;
         }
     }
-    candidates.complete(current.references, lists, walker.input.syntax.kind)?;
+    candidates.complete(&current.references, &lists, walker.input.syntax.kind)?;
     let mut resolved = candidates.get(usize::from(merge_index))?;
     if pu.width + pu.height == 12 {
         if let Motion::Bi([first, _]) = resolved.motion {
@@ -727,7 +733,7 @@ pub(super) fn merge(
 
 fn spatial_predictor(
     pool: &[Option<Motion>],
-    references: ReferenceState,
+    references: &ReferenceState,
     target: ReferenceIdentity,
     list: usize,
     scaling: bool,
@@ -738,7 +744,7 @@ fn spatial_predictor(
             let Some(value) = values.get(selected).copied().flatten() else {
                 continue;
             };
-            let source = identity(references.references, value.reference)?;
+            let source = identity(&references.references, value.reference)?;
             if !scaling && source.poc == target.poc {
                 return Ok(Some(value.vector));
             }
@@ -761,7 +767,7 @@ fn spatial_predictor(
 fn spatial_predictors(
     left: [Option<Motion>; 2],
     above: [Option<Motion>; 3],
-    references: ReferenceState,
+    references: &ReferenceState,
     target: ReferenceIdentity,
     list: usize,
 ) -> Result<[Option<MotionVector>; 2]> {
@@ -799,7 +805,7 @@ pub(super) fn amvp(
     if list > 1 {
         return Err(Error::InvalidData("inter_reference_list"));
     }
-    let (current, _, lists) = state(walker)?;
+    let (current, inter, lists) = state(walker)?;
     let target = lists.get(list, ref_idx, ZERO)?;
     let left = [
         spatial(
@@ -852,7 +858,7 @@ pub(super) fn amvp(
         left,
         above,
         current,
-        identity(current.references, target.reference)?,
+        identity(&current.references, target.reference)?,
         list,
     )?;
     let mut predictors = [(ZERO, false); 2];
@@ -864,7 +870,7 @@ pub(super) fn amvp(
         count += 1;
     }
     if count < 2 {
-        if let Some(value) = temporal(walker, pu, list, ref_idx)? {
+        if let Some(value) = temporal(walker, (current, inter, &lists), pu, list, ref_idx)? {
             *predictors
                 .get_mut(count)
                 .ok_or(Error::InvalidData("inter_amvp_count"))? = (value, true);
@@ -897,6 +903,7 @@ pub(super) fn predict(
     merge: bool,
 ) -> Result<()> {
     let (current, inter, lists) = state(walker)?;
+    let current = *current;
     lists.validate(motion)?;
     if pu.width < 4
         || pu.height < 4
@@ -923,7 +930,7 @@ pub(super) fn predict(
     let pictures = active.map(|value| {
         value
             .map(|value| {
-                identity(current.references, value.reference)
+                identity(&current.references, value.reference)
                     .and_then(|reference| dpb.reference_info(reference))
             })
             .transpose()
@@ -937,7 +944,7 @@ pub(super) fn predict(
     let mut modified = false;
     for (list, value) in active.into_iter().enumerate() {
         if let Some(value) = value {
-            long_term |= identity(current.references, value.reference)?.long_term;
+            long_term |= identity(&current.references, value.reference)?.long_term;
             fractional_luma |= value.vector.x & 3 != 0 || value.vector.y & 3 != 0;
             fractional_chroma |= value.vector.x & 7 != 0 || value.vector.y & 7 != 0;
             negative |= value.vector.x < 0 || value.vector.y < 0;
@@ -952,16 +959,17 @@ pub(super) fn predict(
             return Err(Error::InvalidData("inter_reference_format"));
         }
     }
-    for y in (pu.y..pu.y + pu.height).step_by(4) {
-        for x in (pu.x..pu.x + pu.width).step_by(4) {
-            let cell = walker.cell(x, y)?;
-            if cell.slice != walker.slice
-                || cell.motion.is_some()
-                || cell.mode.is_some()
-                || cell.reconstructed != 0
-            {
-                return Err(Error::InvalidData("inter_prediction_overlap"));
-            }
+    let slice = walker.slice;
+    for cell in walker
+        .cells_mut([pu.x, pu.y], [pu.width, pu.height])?
+        .flatten()
+    {
+        if cell.slice != slice
+            || cell.motion.is_some()
+            || cell.mode.is_some()
+            || cell.reconstructed != 0
+        {
+            return Err(Error::InvalidData("inter_prediction_overlap"));
         }
     }
     let mut weighted = false;
@@ -998,7 +1006,7 @@ pub(super) fn predict(
             };
             let support = config.support(plane_width, plane_height, width, height)?;
             let guard = dpb.read_reference(
-                identity(current.references, value.reference)?,
+                identity(&current.references, value.reference)?,
                 super::ReadSupport::Samples {
                     component,
                     last_row: *support.rows().end(),
@@ -1010,7 +1018,7 @@ pub(super) fn predict(
                 crate::thread_diagnostics::ReadGuard::new(crate::thread_diagnostics::ReadContext {
                     picture: walker.frame.index,
                     row: pu.y >> walker.frame.info.ctb_log2,
-                    reference: identity(current.references, value.reference)?,
+                    reference: identity(&current.references, value.reference)?,
                     reference_ctb_log2: _picture.ctb_log2,
                     scale: divisor,
                 });
@@ -1055,7 +1063,7 @@ pub(super) fn predict(
                 )?,
                 &mut walker.frame.scratch.residual,
             )?;
-            if let Some(parameters) = inter.weights {
+            if let Some(parameters) = &inter.weights {
                 let denom = *parameters
                     .denominators
                     .get(usize::from(component != 0))
@@ -1163,16 +1171,11 @@ pub(super) fn predict(
                 .ok_or(Error::InvalidData("inter_component"))? += changed;
         }
     }
-    for y in (pu.y..pu.y + pu.height).step_by(4) {
-        for x in (pu.x..pu.x + pu.width).step_by(4) {
-            let index = walker.cell_index(x, y)?;
-            let cell = walker
-                .frame
-                .cells
-                .get_mut(index)
-                .ok_or(Error::InvalidData("inter_cell"))?;
+    let rows = walker.cells_mut([pu.x, pu.y], [pu.width, pu.height])?;
+    for (y, row) in rows.enumerate() {
+        for (x, cell) in row.iter_mut().enumerate() {
             cell.motion = Some(motion);
-            cell.edges |= u8::from(x == pu.x) | (u8::from(y == pu.y) << 1);
+            cell.edges |= u8::from(x == 0) | (u8::from(y == 0) << 1);
         }
     }
     let stats = &mut walker.frame.inter_stats;
@@ -1194,6 +1197,16 @@ pub(super) fn predict(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temporal(
+        walker: &syntax::Walker<'_, '_, '_>,
+        pu: Pu,
+        list: usize,
+        index: u8,
+    ) -> Result<Option<MotionVector>> {
+        let (current, inter, lists) = state(walker)?;
+        super::temporal(walker, (current, inter, &lists), pu, list, index)
+    }
 
     struct Fixture {
         sps: crate::params::Sps,
@@ -1567,7 +1580,7 @@ mod tests {
     #[test]
     fn reference_lists_repeat_before_after_long_order_and_preserve_active_indices() -> Result<()> {
         let references = catalog();
-        let lists = Lists::new(references, controls([6, 5]), 0)?;
+        let lists = Lists::new(&references, &controls([6, 5]), 0)?;
         for (list, expected) in [(0, vec![0, 1, 2, 3, 0, 1]), (1, vec![2, 0, 1, 3, 2])] {
             for (i, reference) in expected.into_iter().enumerate() {
                 let value = lists.get(list, i as u8, vector(-7, 9))?;
@@ -1587,7 +1600,7 @@ mod tests {
         let mut second = [0; 15];
         second[..3].copy_from_slice(&[1, 0, 2]);
         inter.modifications = [Some(first), Some(second)];
-        let modified = Lists::new(references, inter, 0)?;
+        let modified = Lists::new(&references, &inter, 0)?;
         assert_eq!(modified.get(0, 0, ZERO)?.reference, 3);
         assert_eq!(modified.get(0, 1, ZERO)?.reference, 0);
         assert_eq!(modified.get(0, 2, ZERO)?.reference, 0);
@@ -1609,20 +1622,20 @@ mod tests {
             (controls([1, 16]), 0),
             (controls([1, 0]), 2),
         ] {
-            assert!(Lists::new(references, inter, kind).is_err());
+            assert!(Lists::new(&references, &inter, kind).is_err());
         }
-        assert!(Lists::new(References::default(), controls([1, 0]), 1).is_err());
+        assert!(Lists::new(&References::default(), &controls([1, 0]), 1).is_err());
         let mut missing = references;
         missing.entries[1] = None;
-        assert!(Lists::new(missing, controls([1, 0]), 1).is_err());
+        assert!(Lists::new(&missing, &controls([1, 0]), 1).is_err());
         let mut wrong = references;
         wrong.before = 1;
-        assert!(Lists::new(wrong, controls([1, 0]), 1).is_err());
-        assert!(identity(references, 4).is_err());
+        assert!(Lists::new(&wrong, &controls([1, 0]), 1).is_err());
+        assert!(identity(&references, 4).is_err());
         let mut inter = controls([1, 0]);
         inter.modifications[0] = Some([4; 15]);
-        assert!(Lists::new(references, inter, 1).is_err());
-        let lists = Lists::new(references, controls([1, 0]), 1)?;
+        assert!(Lists::new(&references, &inter, 1).is_err());
+        let lists = Lists::new(&references, &controls([1, 0]), 1)?;
         assert!(lists.get(2, 0, ZERO).is_err());
         assert!(lists.get(1, 0, ZERO).is_err());
         assert!(lists.get(0, 1, ZERO).is_err());
@@ -1642,7 +1655,7 @@ mod tests {
     #[test]
     fn spatial_merge_prunes_only_the_specified_pairs_and_caps_four_spatial_entries() -> Result<()> {
         let references = catalog();
-        let lists = Lists::new(references, controls([4, 4]), 0)?;
+        let lists = Lists::new(&references, &controls([4, 4]), 0)?;
         let a = Motion::L0(lists.get(0, 0, vector(4, 0))?);
         let b = Motion::L0(lists.get(0, 1, vector(8, 0))?);
         let c = Motion::L1(lists.get(1, 0, vector(12, 0))?);
@@ -1652,20 +1665,20 @@ mod tests {
             lists.get(1, 0, vector(24, 0))?,
         ]);
         let mut candidates = Candidates::new(5)?;
-        candidates.spatial([Some(a), Some(a), Some(a), Some(a), Some(e)], lists)?;
+        candidates.spatial([Some(a), Some(a), Some(a), Some(a), Some(e)], &lists)?;
         assert_eq!(candidates.count, 2);
         assert_eq!(candidates.get(0)?.motion, a);
         assert_eq!(candidates.get(1)?.motion, e);
         let mut candidates = Candidates::new(5)?;
-        candidates.spatial([Some(a), Some(b), Some(a), Some(b), Some(e)], lists)?;
+        candidates.spatial([Some(a), Some(b), Some(a), Some(b), Some(e)], &lists)?;
         assert_eq!(candidates.count, 4);
         assert_eq!(candidates.get(2)?.motion, a);
         assert_eq!(candidates.get(3)?.motion, b);
         let mut candidates = Candidates::new(5)?;
-        candidates.spatial([Some(a), Some(b), Some(c), Some(d), Some(e)], lists)?;
+        candidates.spatial([Some(a), Some(b), Some(c), Some(d), Some(e)], &lists)?;
         assert_eq!(candidates.count, 4);
         let mut candidates = Candidates::new(1)?;
-        candidates.spatial([Some(a), Some(b), Some(c), Some(d), Some(e)], lists)?;
+        candidates.spatial([Some(a), Some(b), Some(c), Some(d), Some(e)], &lists)?;
         assert_eq!(candidates.count, 1);
         assert!(candidates.get(1).is_err());
         assert!(Candidates::new(0).is_err());
@@ -1677,7 +1690,7 @@ mod tests {
     fn combined_merge_follows_table_order_and_propagates_selected_temporal_provenance() -> Result<()>
     {
         let references = catalog();
-        let lists = Lists::new(references, controls([4, 4]), 0)?;
+        let lists = Lists::new(&references, &controls([4, 4]), 0)?;
         let a = lists.get(0, 0, vector(4, 8))?;
         let b = lists.get(0, 1, vector(12, 16))?;
         let c = lists.get(1, 0, vector(20, 24))?;
@@ -1685,7 +1698,7 @@ mod tests {
         candidates.push(Motion::L0(a), false)?;
         candidates.push(Motion::L0(b), true)?;
         candidates.push(Motion::L1(c), false)?;
-        candidates.complete(references, lists, 0)?;
+        candidates.complete(&references, &lists, 0)?;
         assert_eq!(candidates.get(3)?.motion, Motion::Bi([a, c]));
         assert!(!candidates.get(3)?.temporal);
         assert_eq!(candidates.get(4)?.motion, Motion::Bi([b, c]));
@@ -1694,7 +1707,7 @@ mod tests {
         let same = lists.get(1, 1, a.vector)?;
         candidates.push(Motion::L0(a), false)?;
         candidates.push(Motion::L1(same), false)?;
-        candidates.complete(references, lists, 0)?;
+        candidates.complete(&references, &lists, 0)?;
         assert_eq!(
             candidates.get(2)?.motion,
             Motion::Bi([lists.get(0, 0, ZERO)?, lists.get(1, 0, ZERO)?])
@@ -1710,9 +1723,9 @@ mod tests {
             (0, [4, 2], [0, 1, 0, 0, 0]),
             (0, [1, 4], [0, 0, 0, 0, 0]),
         ] {
-            let lists = Lists::new(references, controls(active), kind)?;
+            let lists = Lists::new(&references, &controls(active), kind)?;
             let mut candidates = Candidates::new(5)?;
-            candidates.complete(references, lists, kind)?;
+            candidates.complete(&references, &lists, kind)?;
             for (i, index) in expected.into_iter().enumerate() {
                 let candidate = candidates.get(i)?;
                 assert!(!candidate.temporal);
@@ -1769,8 +1782,8 @@ mod tests {
             poc: 10,
             references: catalog(),
         };
-        let lists = Lists::new(current.references, controls([4, 4]), 0)?;
-        let target = identity(current.references, 0)?;
+        let lists = Lists::new(&current.references, &controls([4, 4]), 0)?;
+        let target = identity(&current.references, 0)?;
         let a0 = Motion::L0(lists.get(0, 1, vector(80, 40))?);
         let a1 = Motion::Bi([
             lists.get(0, 0, vector(12, 16))?,
@@ -1778,36 +1791,42 @@ mod tests {
         ]);
         let left = [Some(a0), Some(a1)];
         assert_eq!(
-            spatial_predictors(left, [None; 3], current, target, 0)?,
+            spatial_predictors(left, [None; 3], &current, target, 0)?,
             [Some(vector(12, 16)), None]
         );
         let opposite = Motion::L1(lists.get(1, 1, vector(28, 32))?);
         assert_eq!(
-            spatial_predictors([Some(a0), Some(opposite)], [None; 3], current, target, 0)?,
+            spatial_predictors([Some(a0), Some(opposite)], [None; 3], &current, target, 0)?,
             [Some(vector(28, 32)), None]
         );
         assert_eq!(
-            spatial_predictors([Some(a0), None], [None; 3], current, target, 0)?,
+            spatial_predictors([Some(a0), None], [None; 3], &current, target, 0)?,
             [Some(vector(40, 20)), None]
         );
         let b0 = Motion::L0(lists.get(0, 1, vector(80, 40))?);
         let b1 = Motion::L0(lists.get(0, 0, vector(12, 16))?);
         assert_eq!(
-            spatial_predictors([None; 2], [Some(b0), Some(b1), None], current, target, 0)?,
+            spatial_predictors([None; 2], [Some(b0), Some(b1), None], &current, target, 0)?,
             [Some(vector(12, 16)), Some(vector(40, 20))]
         );
         assert_eq!(
-            spatial_predictors([Some(a0), None], [Some(b0), None, None], current, target, 0)?,
+            spatial_predictors(
+                [Some(a0), None],
+                [Some(b0), None, None],
+                &current,
+                target,
+                0
+            )?,
             [Some(vector(40, 20)), None]
         );
-        let long = identity(current.references, 3)?;
+        let long = identity(&current.references, 3)?;
         assert_eq!(
-            spatial_predictors([Some(a0), None], [None; 3], current, long, 0)?,
+            spatial_predictors([Some(a0), None], [None; 3], &current, long, 0)?,
             [None, None]
         );
         let long_motion = Motion::L0(lists.get(0, 3, vector(32767, -32768))?);
         assert_eq!(
-            spatial_predictors([Some(long_motion), None], [None; 3], current, long, 0)?,
+            spatial_predictors([Some(long_motion), None], [None; 3], &current, long, 0)?,
             [Some(vector(32767, -32768)), None]
         );
         Ok(())
@@ -1833,7 +1852,7 @@ mod tests {
             poc: 10,
             references: catalog(),
         });
-        let lists = Lists::new(catalog(), controls([4, 4]), 0)?;
+        let lists = Lists::new(&catalog(), &controls([4, 4]), 0)?;
         let a = lists.get(0, 0, vector(80, 40))?;
         let b = lists.get(1, 2, vector(20, 12))?;
         picture.cells[36].mode = None;
@@ -2083,7 +2102,7 @@ mod tests {
         }
         crate::thread_diagnostics::begin_rows()?;
         crate::thread_diagnostics::row_picture(1, 2, fixture.info)?;
-        let value = Lists::new(dpb.current_references(), inter, 1)?.get(0, 0, vector(0, 12))?;
+        let value = Lists::new(&dpb.current_references(), &inter, 1)?.get(0, 0, vector(0, 12))?;
         let mut walker = syntax::Walker {
             rows: crate::reconstruction::rows::SampleRows::full(),
             frame: &mut frame,
