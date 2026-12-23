@@ -250,11 +250,11 @@ fn shown(parser: &Parser, obu: &Obu) -> Option<Vec<u16>> {
 }
 
 const LIMITS: Limits = Limits {
-    max_width: 1024,
-    max_height: 1024,
-    max_pixels: 1 << 20,
+    max_width: 8192,
+    max_height: 8192,
+    max_pixels: 1 << 24,
     max_frame_bytes: u64::MAX,
-    max_memory_bytes: 64 << 20,
+    max_memory_bytes: 1 << 30,
 };
 
 fn frames(units: &[Unit]) -> Vec<Vec<u16>> {
@@ -410,6 +410,8 @@ fn damaged(streams: &[Vec<Unit>], rng: &mut Rng) -> Vec<u8> {
 fn decode_damaged(data: &[u8], rng: &mut Rng) -> usize {
     let budget = 1u64 << (17 + rng.below(10));
     let mut parser = Parser::new(Limits {
+        max_width: 1024,
+        max_height: 1024,
         max_memory_bytes: budget,
         ..LIMITS
     });

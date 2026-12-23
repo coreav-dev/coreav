@@ -2,230 +2,543 @@
  {
   "group": "profile0_core",
   "stream": "test659_7049.obu",
+  "reason": "An operating point is in use (OperatingPointIdc is not 0), so which frames are output is the application's choice (7.18.1). The reference output has every shown frame of the operating point's layers. The oracle, asked for every layer, leaves out this one, which its header trace shows with show_frame 1 in a layer of the operating point.",
   "problems": [
-   "10 output frames, the oracle 9",
-   "11 output frames, the oracle 10",
-   "12 output frames, the oracle 11",
-   "13 output frames, the oracle 12",
-   "15 output frames, the oracle 14",
-   "16 output frames, the oracle 15",
-   "frame 9: (101, 511, 'gray10le', '5339a7f61f963fc1745c83e59e3420f0'), the oracle (27, 90, 'gray10le', 'beebfd047f780ff574402b3d55f405bc')",
-   "frame 9: (17, 44, 'gray10le', 'addd0453b3c2801339f55093f89376a7'), the oracle (24, 123, 'gray10le', '2bec16c900d54751a3d4c02985d6598c')",
-   "frame 9: (24, 123, 'gray10le', '2bec16c900d54751a3d4c02985d6598c'), the oracle (27, 90, 'gray10le', 'beebfd047f780ff574402b3d55f405bc')",
-   "frame 9: (49, 204, 'gray10le', '4075e02baa99962b998e95de2d0f41ef'), the oracle (17, 44, 'gray10le', 'addd0453b3c2801339f55093f89376a7')",
-   "frame 9: (49, 204, 'gray10le', '4075e02baa99962b998e95de2d0f41ef'), the oracle (24, 123, 'gray10le', '2bec16c900d54751a3d4c02985d6598c')"
-  ],
-  "reason": "With all layers output, the oracle omits a shown frame of a higher spatial layer within the operating point that the reference output includes; every shown frame within the operating point is output (7.18.1)."
+   {
+    "problem": "the oracle omits output frame 9 of 10: (27, 90, 'gray10le', 'beebfd047f780ff574402b3d55f405bc')",
+    "variants": [
+     "annexb all-layers op 7",
+     "annexb all-layers op 8"
+    ]
+   },
+   {
+    "problem": "the oracle omits output frame 9 of 11: (101, 511, 'gray10le', '5339a7f61f963fc1745c83e59e3420f0')",
+    "variants": [
+     "annexb all-layers op 6"
+    ]
+   },
+   {
+    "problem": "the oracle omits output frame 9 of 11: (24, 123, 'gray10le', '2bec16c900d54751a3d4c02985d6598c')",
+    "variants": [
+     "annexb all-layers op 5"
+    ]
+   },
+   {
+    "problem": "the oracle omits output frame 9 of 12: (49, 204, 'gray10le', '4075e02baa99962b998e95de2d0f41ef')",
+    "variants": [
+     "annexb all-layers op 4"
+    ]
+   },
+   {
+    "problem": "the oracle omits output frame 9 of 13: (17, 44, 'gray10le', 'addd0453b3c2801339f55093f89376a7')",
+    "variants": [
+     "annexb all-layers op 2"
+    ]
+   },
+   {
+    "problem": "the oracle omits output frame 9 of 13: (49, 204, 'gray10le', '4075e02baa99962b998e95de2d0f41ef')",
+    "variants": [
+     "annexb all-layers op 3"
+    ]
+   },
+   {
+    "problem": "the oracle omits output frame 9 of 15: (49, 204, 'gray10le', '4075e02baa99962b998e95de2d0f41ef')",
+    "variants": [
+     "annexb all-layers op 1"
+    ]
+   },
+   {
+    "problem": "the oracle omits output frame 9 of 16: (49, 204, 'gray10le', '4075e02baa99962b998e95de2d0f41ef')",
+    "variants": [
+     "annexb all-layers op 0"
+    ]
+   }
+  ]
  },
  {
   "group": "profile1_core",
   "stream": "test1232_4003_4557.obu",
+  "reason": "FFmpeg's command line finds no path in its format negotiation from the color space of these frames to its framemd5 output, even with a neutral color description and square pixels, so it gives no MD5s. The count, sizes and formats of its frames are compared, and the reference MD5 judges the samples.",
   "problems": [
-   "oracle failed: piece 1: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets."
-  ],
-  "reason": "FFmpeg's command line cannot pass these frames to its framemd5 output: the color space of the decoded frames is one its format negotiation offers no path from, even with a neutral color description and square pixels, so the oracle gives no frames. The reference MD5 still judges every output frame."
+   {
+    "problem": "the oracle gives no MD5s: piece 1: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets.",
+    "variants": [
+     "annexb all-layers op 0",
+     "annexb all-layers op 1",
+     "annexb all-layers op 2",
+     "annexb all-layers op 3"
+    ]
+   }
+  ]
  },
  {
   "group": "profile1_core",
   "stream": "test1274_7478.obu",
+  "reason": "FFmpeg's command line finds no path in its format negotiation from the color space of these frames to its framemd5 output, even with a neutral color description and square pixels, so it gives no MD5s. The count, sizes and formats of its frames are compared, and the reference MD5 judges the samples.",
   "problems": [
-   "oracle failed: piece 0: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets."
-  ],
-  "reason": "FFmpeg's command line cannot pass these frames to its framemd5 output: the color space of the decoded frames is one its format negotiation offers no path from, even with a neutral color description and square pixels, so the oracle gives no frames. The reference MD5 still judges every output frame."
+   {
+    "problem": "the oracle gives no MD5s: piece 0: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets.",
+    "variants": [
+     "annexb all-layers op 0",
+     "annexb all-layers op 1",
+     "annexb all-layers op 2",
+     "annexb all-layers op 3",
+     "annexb all-layers op 4",
+     "annexb all-layers op 5"
+    ]
+   }
+  ]
  },
  {
   "group": "profile1_core",
   "stream": "test1556_273_5657.obu",
+  "reason": "FFmpeg's command line finds no path in its format negotiation from the color space of these frames to its framemd5 output, even with a neutral color description and square pixels, so it gives no MD5s. The count, sizes and formats of its frames are compared, and the reference MD5 judges the samples.",
   "problems": [
-   "oracle failed: piece 0: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets."
-  ],
-  "reason": "FFmpeg's command line cannot pass these frames to its framemd5 output: the color space of the decoded frames is one its format negotiation offers no path from, even with a neutral color description and square pixels, so the oracle gives no frames. The reference MD5 still judges every output frame."
+   {
+    "problem": "the oracle gives no MD5s: piece 0: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets.",
+    "variants": [
+     "annexb all-layers op 0",
+     "annexb all-layers op 1",
+     "annexb all-layers op 2"
+    ]
+   }
+  ]
  },
  {
   "group": "profile1_core",
   "stream": "test170_1770_5900.obu",
+  "reason": "FFmpeg's command line finds no path in its format negotiation from the color space of these frames to its framemd5 output, even with a neutral color description and square pixels, so it gives no MD5s. The count, sizes and formats of its frames are compared, and the reference MD5 judges the samples.",
   "problems": [
-   "oracle failed: piece 0: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets."
-  ],
-  "reason": "FFmpeg's command line cannot pass these frames to its framemd5 output: the color space of the decoded frames is one its format negotiation offers no path from, even with a neutral color description and square pixels, so the oracle gives no frames. The reference MD5 still judges every output frame."
+   {
+    "problem": "the oracle gives no MD5s: piece 0: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets.",
+    "variants": [
+     "annexb all-layers op 0"
+    ]
+   }
+  ]
  },
  {
   "group": "profile1_core",
   "stream": "test1844_5435.obu",
+  "reason": "FFmpeg's command line finds no path in its format negotiation from the color space of these frames to its framemd5 output, even with a neutral color description and square pixels, so it gives no MD5s. The count, sizes and formats of its frames are compared, and the reference MD5 judges the samples.",
   "problems": [
-   "oracle failed: piece 1: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets."
-  ],
-  "reason": "FFmpeg's command line cannot pass these frames to its framemd5 output: the color space of the decoded frames is one its format negotiation offers no path from, even with a neutral color description and square pixels, so the oracle gives no frames. The reference MD5 still judges every output frame."
+   {
+    "problem": "the oracle gives no MD5s: piece 1: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets.",
+    "variants": [
+     "annexb all-layers op 0"
+    ]
+   }
+  ]
  },
  {
   "group": "profile1_core",
   "stream": "test2185_7042_6633.obu",
+  "reason": "FFmpeg's command line finds no path in its format negotiation from the color space of these frames to its framemd5 output, even with a neutral color description and square pixels, so it gives no MD5s. The count, sizes and formats of its frames are compared, and the reference MD5 judges the samples.",
   "problems": [
-   "oracle failed: piece 0: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets."
-  ],
-  "reason": "FFmpeg's command line cannot pass these frames to its framemd5 output: the color space of the decoded frames is one its format negotiation offers no path from, even with a neutral color description and square pixels, so the oracle gives no frames. The reference MD5 still judges every output frame."
+   {
+    "problem": "the oracle gives no MD5s: piece 0: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets.",
+    "variants": [
+     "annexb all-layers op 0"
+    ]
+   }
+  ]
  },
  {
   "group": "profile1_core",
   "stream": "test2956_7182.obu",
+  "reason": "FFmpeg's command line finds no path in its format negotiation from the color space of these frames to its framemd5 output, even with a neutral color description and square pixels, so it gives no MD5s. The count, sizes and formats of its frames are compared, and the reference MD5 judges the samples.",
   "problems": [
-   "oracle failed: piece 1: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets."
-  ],
-  "reason": "FFmpeg's command line cannot pass these frames to its framemd5 output: the color space of the decoded frames is one its format negotiation offers no path from, even with a neutral color description and square pixels, so the oracle gives no frames. The reference MD5 still judges every output frame."
+   {
+    "problem": "the oracle gives no MD5s: piece 1: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets.",
+    "variants": [
+     "annexb all-layers op 0"
+    ]
+   }
+  ]
  },
  {
   "group": "profile1_core",
   "stream": "test3548_1239_5787.obu",
+  "reason": "FFmpeg's command line finds no path in its format negotiation from the color space of these frames to its framemd5 output, even with a neutral color description and square pixels, so it gives no MD5s. The count, sizes and formats of its frames are compared, and the reference MD5 judges the samples.",
   "problems": [
-   "oracle failed: piece 0: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets."
-  ],
-  "reason": "FFmpeg's command line cannot pass these frames to its framemd5 output: the color space of the decoded frames is one its format negotiation offers no path from, even with a neutral color description and square pixels, so the oracle gives no frames. The reference MD5 still judges every output frame."
+   {
+    "problem": "the oracle gives no MD5s: piece 0: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets.",
+    "variants": [
+     "annexb all-layers op 0",
+     "annexb all-layers op 1",
+     "annexb all-layers op 2",
+     "annexb all-layers op 3",
+     "annexb all-layers op 4",
+     "annexb all-layers op 5",
+     "annexb all-layers op 6",
+     "annexb all-layers op 7",
+     "annexb all-layers op 8",
+     "annexb all-layers op 11",
+     "annexb all-layers op 12",
+     "annexb all-layers op 15"
+    ]
+   }
+  ]
  },
  {
   "group": "profile1_core",
   "stream": "test3565_7269_2781.obu",
+  "reason": "FFmpeg's command line finds no path in its format negotiation from the color space of these frames to its framemd5 output, even with a neutral color description and square pixels, so it gives no MD5s. The count, sizes and formats of its frames are compared, and the reference MD5 judges the samples.",
   "problems": [
-   "oracle failed: piece 2: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets."
-  ],
-  "reason": "FFmpeg's command line cannot pass these frames to its framemd5 output: the color space of the decoded frames is one its format negotiation offers no path from, even with a neutral color description and square pixels, so the oracle gives no frames. The reference MD5 still judges every output frame."
+   {
+    "problem": "the oracle gives no MD5s: piece 2: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets.",
+    "variants": [
+     "annexb all-layers op 0"
+    ]
+   }
+  ]
  },
  {
   "group": "profile1_core",
   "stream": "test463_1013_5244.obu",
+  "reason": "FFmpeg's command line finds no path in its format negotiation from the color space of these frames to its framemd5 output, even with a neutral color description and square pixels, so it gives no MD5s. The count, sizes and formats of its frames are compared, and the reference MD5 judges the samples.",
   "problems": [
-   "oracle failed: piece 1: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets."
-  ],
-  "reason": "FFmpeg's command line cannot pass these frames to its framemd5 output: the color space of the decoded frames is one its format negotiation offers no path from, even with a neutral color description and square pixels, so the oracle gives no frames. The reference MD5 still judges every output frame."
+   {
+    "problem": "the oracle gives no MD5s: piece 1: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets.",
+    "variants": [
+     "annexb all-layers op 0",
+     "annexb all-layers op 1",
+     "annexb all-layers op 2",
+     "annexb all-layers op 3",
+     "annexb all-layers op 4",
+     "annexb all-layers op 5",
+     "annexb all-layers op 6",
+     "annexb all-layers op 7",
+     "annexb all-layers op 8",
+     "annexb all-layers op 9",
+     "annexb all-layers op 10",
+     "annexb all-layers op 11",
+     "annexb all-layers op 12",
+     "annexb all-layers op 13",
+     "annexb all-layers op 14",
+     "annexb all-layers op 15",
+     "annexb all-layers op 16",
+     "annexb all-layers op 17",
+     "annexb all-layers op 18",
+     "annexb all-layers op 19",
+     "annexb all-layers op 20",
+     "annexb all-layers op 21",
+     "annexb all-layers op 22",
+     "annexb all-layers op 23",
+     "annexb all-layers op 24",
+     "annexb all-layers op 25",
+     "annexb all-layers op 26",
+     "annexb all-layers op 27"
+    ]
+   }
+  ]
  },
  {
   "group": "profile1_core",
   "stream": "test4673_7080.obu",
+  "reason": "FFmpeg's command line finds no path in its format negotiation from the color space of these frames to its framemd5 output, even with a neutral color description and square pixels, so it gives no MD5s. The count, sizes and formats of its frames are compared, and the reference MD5 judges the samples.",
   "problems": [
-   "oracle failed: piece 0: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets."
-  ],
-  "reason": "FFmpeg's command line cannot pass these frames to its framemd5 output: the color space of the decoded frames is one its format negotiation offers no path from, even with a neutral color description and square pixels, so the oracle gives no frames. The reference MD5 still judges every output frame."
+   {
+    "problem": "the oracle gives no MD5s: piece 0: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets.",
+    "variants": [
+     "annexb all-layers op 0"
+    ]
+   }
+  ]
  },
  {
   "group": "profile1_core",
   "stream": "test5883_3500.obu",
+  "reason": "FFmpeg's command line finds no path in its format negotiation from the color space of these frames to its framemd5 output, even with a neutral color description and square pixels, so it gives no MD5s. The count, sizes and formats of its frames are compared, and the reference MD5 judges the samples.",
   "problems": [
-   "oracle failed: piece 1: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets."
-  ],
-  "reason": "FFmpeg's command line cannot pass these frames to its framemd5 output: the color space of the decoded frames is one its format negotiation offers no path from, even with a neutral color description and square pixels, so the oracle gives no frames. The reference MD5 still judges every output frame."
+   {
+    "problem": "the oracle gives no MD5s: piece 1: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [vf#0:0] Terminating thread with return code -38 (Function not implemented) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets.",
+    "variants": [
+     "annexb all-layers op 0"
+    ]
+   }
+  ]
  },
  {
   "group": "profile1_core",
   "stream": "test7029_2405.obu",
+  "reason": "FFmpeg's command line finds no path in its format negotiation from the color space of these frames to its framemd5 output, even with a neutral color description and square pixels, so it gives no MD5s. The count, sizes and formats of its frames are compared, and the reference MD5 judges the samples.",
   "problems": [
-   "oracle failed: piece 1: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets."
-  ],
-  "reason": "FFmpeg's command line cannot pass these frames to its framemd5 output: the color space of the decoded frames is one its format negotiation offers no path from, even with a neutral color description and square pixels, so the oracle gives no frames. The reference MD5 still judges every output frame."
+   {
+    "problem": "the oracle gives no MD5s: piece 1: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets.",
+    "variants": [
+     "annexb all-layers op 0",
+     "annexb all-layers op 1",
+     "annexb all-layers op 2",
+     "annexb all-layers op 3",
+     "annexb all-layers op 4",
+     "annexb all-layers op 5",
+     "annexb all-layers op 6",
+     "annexb all-layers op 7",
+     "annexb all-layers op 8",
+     "annexb all-layers op 9",
+     "annexb all-layers op 10",
+     "annexb all-layers op 11"
+    ]
+   }
+  ]
  },
  {
   "group": "profile1_core",
   "stream": "test7061_4978_4052.obu",
+  "reason": "FFmpeg's command line finds no path in its format negotiation from the color space of these frames to its framemd5 output, even with a neutral color description and square pixels, so it gives no MD5s. The count, sizes and formats of its frames are compared, and the reference MD5 judges the samples.",
   "problems": [
-   "oracle failed: piece 0: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets."
-  ],
-  "reason": "FFmpeg's command line cannot pass these frames to its framemd5 output: the color space of the decoded frames is one its format negotiation offers no path from, even with a neutral color description and square pixels, so the oracle gives no frames. The reference MD5 still judges every output frame."
+   {
+    "problem": "the oracle gives no MD5s: piece 0: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets.",
+    "variants": [
+     "annexb all-layers op 0",
+     "annexb all-layers op 1",
+     "annexb all-layers op 2",
+     "annexb all-layers op 3",
+     "annexb all-layers op 4",
+     "annexb all-layers op 5"
+    ]
+   },
+   {
+    "problem": "the oracle gives no MD5s: piece 1: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets.",
+    "variants": [
+     "annexb all-layers op 0",
+     "annexb all-layers op 1",
+     "annexb all-layers op 2",
+     "annexb all-layers op 3",
+     "annexb all-layers op 4",
+     "annexb all-layers op 5"
+    ]
+   }
+  ]
  },
  {
   "group": "profile1_core",
   "stream": "test7317_5879_4699.obu",
+  "reason": "FFmpeg's command line finds no path in its format negotiation from the color space of these frames to its framemd5 output, even with a neutral color description and square pixels, so it gives no MD5s. The count, sizes and formats of its frames are compared, and the reference MD5 judges the samples.",
   "problems": [
-   "oracle failed: piece 0: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets."
-  ],
-  "reason": "FFmpeg's command line cannot pass these frames to its framemd5 output: the color space of the decoded frames is one its format negotiation offers no path from, even with a neutral color description and square pixels, so the oracle gives no frames. The reference MD5 still judges every output frame."
+   {
+    "problem": "the oracle gives no MD5s: piece 0: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets.",
+    "variants": [
+     "annexb all-layers op 0",
+     "annexb all-layers op 1",
+     "annexb all-layers op 2"
+    ]
+   },
+   {
+    "problem": "the oracle gives no MD5s: piece 2: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets.",
+    "variants": [
+     "annexb all-layers op 0",
+     "annexb all-layers op 1",
+     "annexb all-layers op 2"
+    ]
+   }
+  ]
  },
  {
   "group": "profile1_not_annexb",
   "stream": "test8640_8699_8672.obu",
+  "reason": "FFmpeg's command line finds no path in its format negotiation from the color space of these frames to its framemd5 output, even with a neutral color description and square pixels, so it gives no MD5s. The count, sizes and formats of its frames are compared, and the reference MD5 judges the samples.",
   "problems": [
-   "oracle failed: piece 1: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets."
-  ],
-  "reason": "FFmpeg's command line cannot pass these frames to its framemd5 output: the color space of the decoded frames is one its format negotiation offers no path from, even with a neutral color description and square pixels, so the oracle gives no frames. The reference MD5 still judges every output frame."
+   {
+    "problem": "the oracle gives no MD5s: piece 1: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets.",
+    "variants": [
+     "all-layers op 0",
+     "all-layers op 1",
+     "all-layers op 2",
+     "all-layers op 3",
+     "all-layers op 4",
+     "all-layers op 5",
+     "all-layers op 6",
+     "all-layers op 7",
+     "all-layers op 8",
+     "all-layers op 9"
+    ]
+   }
+  ]
  },
  {
   "group": "profile2_core",
   "stream": "test10443_15654_4261.obu",
+  "reason": "FFmpeg's command line finds no path in its format negotiation from the color space of these frames to its framemd5 output, even with a neutral color description and square pixels, so it gives no MD5s. The count, sizes and formats of its frames are compared, and the reference MD5 judges the samples.",
   "problems": [
-   "oracle failed: piece 0: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets."
-  ],
-  "reason": "FFmpeg's command line cannot pass these frames to its framemd5 output: the color space of the decoded frames is one its format negotiation offers no path from, even with a neutral color description and square pixels, so the oracle gives no frames. The reference MD5 still judges every output frame."
+   {
+    "problem": "the oracle gives no MD5s: piece 0: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets.",
+    "variants": [
+     "annexb all-layers op 0",
+     "annexb all-layers op 1",
+     "annexb all-layers op 2",
+     "annexb all-layers op 3",
+     "annexb all-layers op 4",
+     "annexb all-layers op 5",
+     "annexb all-layers op 6",
+     "annexb all-layers op 7",
+     "annexb all-layers op 8",
+     "annexb all-layers op 9",
+     "annexb all-layers op 10",
+     "annexb all-layers op 11",
+     "annexb all-layers op 12",
+     "annexb all-layers op 13",
+     "annexb all-layers op 14",
+     "annexb all-layers op 15",
+     "annexb all-layers op 16",
+     "annexb all-layers op 17",
+     "annexb all-layers op 18",
+     "annexb all-layers op 19",
+     "annexb all-layers op 20",
+     "annexb all-layers op 21",
+     "annexb all-layers op 22",
+     "annexb all-layers op 23",
+     "annexb all-layers op 24",
+     "annexb all-layers op 25",
+     "annexb all-layers op 26",
+     "annexb all-layers op 27",
+     "annexb all-layers op 28",
+     "annexb all-layers op 29",
+     "annexb all-layers op 30",
+     "annexb all-layers op 31"
+    ]
+   }
+  ]
  },
  {
   "group": "profile2_core",
   "stream": "test13515_11164.obu",
+  "reason": "FFmpeg's command line finds no path in its format negotiation from the color space of these frames to its framemd5 output, even with a neutral color description and square pixels, so it gives no MD5s. The count, sizes and formats of its frames are compared, and the reference MD5 judges the samples.",
   "problems": [
-   "oracle failed: piece 1: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets."
-  ],
-  "reason": "FFmpeg's command line cannot pass these frames to its framemd5 output: the color space of the decoded frames is one its format negotiation offers no path from, even with a neutral color description and square pixels, so the oracle gives no frames. The reference MD5 still judges every output frame."
+   {
+    "problem": "the oracle gives no MD5s: piece 1: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets.",
+    "variants": [
+     "annexb all-layers op 0"
+    ]
+   }
+  ]
  },
  {
   "group": "profile2_core",
   "stream": "test15053_3606_6900.obu",
+  "reason": "An operating point is in use (OperatingPointIdc is not 0), so which frames are output is the application's choice (7.18.1). The reference output has every shown frame of the operating point's layers. The oracle, asked for every layer, leaves out this one, which its header trace shows with show_frame 1 in a layer of the operating point.",
   "problems": [
-   "15 output frames, the oracle 14",
-   "frame 12: (19, 987, 'yuv422p', '4f66fa83bf33d0f9f3733cb8ce616b0c'), the oracle (17, 1076, 'yuv422p', 'cc6519f9bf4010f46cd32b439f88266e')",
-   "frame 13: (18, 461, 'yuv422p', '81d09d1b23b293be0b2ecf4e815041b1'), the oracle (20, 672, 'yuv422p', 'ffb5017d996b99248c3a81103b1bbf31')"
-  ],
-  "reason": "With all layers output, the oracle omits a shown frame of a higher spatial layer within the operating point that the reference output includes; every shown frame within the operating point is output (7.18.1)."
+   {
+    "problem": "the oracle omits output frame 12 of 15: (19, 987, 'yuv422p', '4f66fa83bf33d0f9f3733cb8ce616b0c')",
+    "variants": [
+     "annexb all-layers op 0"
+    ]
+   },
+   {
+    "problem": "the oracle omits output frame 13 of 15: (18, 461, 'yuv422p', '81d09d1b23b293be0b2ecf4e815041b1')",
+    "variants": [
+     "annexb all-layers op 1"
+    ]
+   }
+  ]
  },
  {
   "group": "profile2_core",
   "stream": "test15586_10393.obu",
+  "reason": "FFmpeg's command line finds no path in its format negotiation from the color space of these frames to its framemd5 output, even with a neutral color description and square pixels, so it gives no MD5s. The count, sizes and formats of its frames are compared, and the reference MD5 judges the samples.",
   "problems": [
-   "oracle failed: piece 1: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets."
-  ],
-  "reason": "FFmpeg's command line cannot pass these frames to its framemd5 output: the color space of the decoded frames is one its format negotiation offers no path from, even with a neutral color description and square pixels, so the oracle gives no frames. The reference MD5 still judges every output frame."
+   {
+    "problem": "the oracle gives no MD5s: piece 1: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets.",
+    "variants": [
+     "annexb all-layers op 0",
+     "annexb all-layers op 1",
+     "annexb all-layers op 2",
+     "annexb all-layers op 3",
+     "annexb all-layers op 4",
+     "annexb all-layers op 5"
+    ]
+   }
+  ]
  },
  {
   "group": "profile2_core",
   "stream": "test15659_5636_15450.obu",
+  "reason": "FFmpeg's command line finds no path in its format negotiation from the color space of these frames to its framemd5 output, even with a neutral color description and square pixels, so it gives no MD5s. The count, sizes and formats of its frames are compared, and the reference MD5 judges the samples.",
   "problems": [
-   "oracle failed: piece 2: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets."
-  ],
-  "reason": "FFmpeg's command line cannot pass these frames to its framemd5 output: the color space of the decoded frames is one its format negotiation offers no path from, even with a neutral color description and square pixels, so the oracle gives no frames. The reference MD5 still judges every output frame."
+   {
+    "problem": "the oracle gives no MD5s: piece 2: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets.",
+    "variants": [
+     "annexb all-layers op 0"
+    ]
+   }
+  ]
  },
  {
   "group": "profile2_core",
   "stream": "test2708.obu",
+  "reason": "No operating point is in use, so every shown frame is output (7.18.1). The first temporal unit holds a sequence header and a key frame with show_frame 0 that refreshes slot 1, and the second shows slot 1 with show_existing_frame: a delayed random access point and its key frame dependent recovery point (7.6.2), which a decoder is required to decode (7.6.3). The oracle does not output the frame.",
   "problems": [
-   "8 output frames, the oracle 7",
-   "frame 0: (17, 43, 'gbrp12le', '6a3932c6a2e2a65d50e2a51d0a5a5c90'), the oracle (80, 70, 'gbrp12le', 'db49eb3a9d81299a2ad478b6a4821d32')"
-  ],
-  "reason": "The oracle outputs no frame for the stream's first temporal unit, whose frame header shows a key frame again with show_existing_frame. Such a frame header outputs the frame it names (6.8.2, show_existing_frame), and the reference output includes it."
+   {
+    "problem": "the oracle omits output frame 0 of 8: (17, 43, 'gbrp12le', '6a3932c6a2e2a65d50e2a51d0a5a5c90')",
+    "variants": [
+     "annexb all-layers op 0"
+    ]
+   }
+  ]
  },
  {
   "group": "profile2_core",
   "stream": "test2934_15781.obu",
+  "reason": "FFmpeg's command line finds no path in its format negotiation from the color space of these frames to its framemd5 output, even with a neutral color description and square pixels, so it gives no MD5s. The count, sizes and formats of its frames are compared, and the reference MD5 judges the samples.",
   "problems": [
-   "oracle failed: piece 0: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets."
-  ],
-  "reason": "FFmpeg's command line cannot pass these frames to its framemd5 output: the color space of the decoded frames is one its format negotiation offers no path from, even with a neutral color description and square pixels, so the oracle gives no frames. The reference MD5 still judges every output frame."
+   {
+    "problem": "the oracle gives no MD5s: piece 0: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets.",
+    "variants": [
+     "annexb all-layers op 0",
+     "annexb all-layers op 1",
+     "annexb all-layers op 2",
+     "annexb all-layers op 3",
+     "annexb all-layers op 4",
+     "annexb all-layers op 5"
+    ]
+   }
+  ]
  },
  {
   "group": "profile2_core",
   "stream": "test6147_3435_1632.obu",
+  "reason": "FFmpeg's command line finds no path in its format negotiation from the color space of these frames to its framemd5 output, even with a neutral color description and square pixels, so it gives no MD5s. The count, sizes and formats of its frames are compared, and the reference MD5 judges the samples.",
   "problems": [
-   "oracle failed: piece 0: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets."
-  ],
-  "reason": "FFmpeg's command line cannot pass these frames to its framemd5 output: the color space of the decoded frames is one its format negotiation offers no path from, even with a neutral color description and square pixels, so the oracle gives no frames. The reference MD5 still judges every output frame."
+   {
+    "problem": "the oracle gives no MD5s: piece 0: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets.",
+    "variants": [
+     "annexb all-layers op 0",
+     "annexb all-layers op 1",
+     "annexb all-layers op 2"
+    ]
+   }
+  ]
  },
  {
   "group": "profile2_core",
   "stream": "test9009_5291_5254.obu",
+  "reason": "FFmpeg's command line finds no path in its format negotiation from the color space of these frames to its framemd5 output, even with a neutral color description and square pixels, so it gives no MD5s. The count, sizes and formats of its frames are compared, and the reference MD5 judges the samples.",
   "problems": [
-   "oracle failed: piece 0: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets."
-  ],
-  "reason": "FFmpeg's command line cannot pass these frames to its framemd5 output: the color space of the decoded frames is one its format negotiation offers no path from, even with a neutral color description and square pixels, so the oracle gives no frames. The reference MD5 still judges every output frame."
+   {
+    "problem": "the oracle gives no MD5s: piece 0: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets.",
+    "variants": [
+     "annexb all-layers op 0"
+    ]
+   }
+  ]
  },
  {
   "group": "profile2_core",
   "stream": "test940_15331_12296.obu",
+  "reason": "FFmpeg's command line finds no path in its format negotiation from the color space of these frames to its framemd5 output, even with a neutral color description and square pixels, so it gives no MD5s. The count, sizes and formats of its frames are compared, and the reference MD5 judges the samples.",
   "problems": [
-   "oracle failed: piece 2: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets."
-  ],
-  "reason": "FFmpeg's command line cannot pass these frames to its framemd5 output: the color space of the decoded frames is one its format negotiation offers no path from, even with a neutral color description and square pixels, so the oracle gives no frames. The reference MD5 still judges every output frame."
+   {
+    "problem": "the oracle gives no MD5s: piece 2: Link 'graph -1 input from stream 0:0.default' -> 'auto_scale_0.default': / src: / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / Link 'auto_scale_0.default' -> 'Parsed_setsar_0.default': / src: unknown gbr bt709 fcc bt470bg smpte170m smpte240m bt2020nc / dst: unknown gbr bt709 fcc bt470bg smpte170m smpte240m ycgco bt2020nc bt2020c smpte2085 chroma-derived-nc chroma-derived-c ictcp ipt-c2 ycgco-re ycgco-ro / [vost#0:0/rawvideo] [enc:rawvideo] Could not open encoder before EOF / [vost#0:0/rawvideo] Task finished with error code: -22 (Invalid argument) / [vost#0:0/rawvideo] Terminating thread with return code -22 (Invalid argument) / [out#0/framemd5] Nothing was written into output file, because at least one of its streams received no packets.",
+    "variants": [
+     "annexb all-layers op 0",
+     "annexb all-layers op 1",
+     "annexb all-layers op 2",
+     "annexb all-layers op 3",
+     "annexb all-layers op 4",
+     "annexb all-layers op 5"
+    ]
+   }
+  ]
  }
 ]
