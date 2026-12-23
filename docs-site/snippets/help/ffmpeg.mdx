@@ -43,6 +43,8 @@ For MP3, use a .mp3 output (or -f mp3), or an MP4 output with
 -c:a libmp3lame, alone or beside encoded video; -b:a, or -q:a/-qscale:a 0 to 9.
 For 16-bit PCM in MP4, use -c:a pcm_s16le, beside encoded video or, for
 mono 48 kHz audio, alone.
+From MP4 to MP4 without audio or with AAC audio, an encode of the video
+also takes -ss before or after -i, with an output -t or -frames:v.
 Use -vn or -map a to select audio only. Audio encoding needs no video decoder.
 
 Builds with a decoder backend also write .png, .bmp, .yuv and .y4m video outputs:

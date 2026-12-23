@@ -130,7 +130,7 @@ fn frame_and_time_limits_match_the_pinned_ffmpeg() {
     ];
     for (index, (source, options)) in cases.iter().enumerate() {
         let (mine, theirs) = (format!("native-{index}.mp4"), format!("oracle-{index}.mp4"));
-        let result = native(dir, source, options, &mine);
+        let result = native(dir, &[], source, options, &mine);
         assert!(result.status.success(), "{source} {options:?}: {result:?}");
         ffmpeg(
             &[&["-i", source], *options, &[theirs.as_str()]].concat(),
@@ -154,7 +154,7 @@ fn unmatched_limits_refuse_without_touching_the_destination() {
         ("ten.mp4", &["-c", "copy", "-frames:v", "3"]),
         ("ten.mp4", &["-vn", "-frames:v", "3"]),
         ("ten.mp4", &["-frames:v", "3", "-t", "1"]),
-        ("ten.mp4", &["-ss", "0.5", "-t", "1"]),
+        ("ten.mp4", &["-ss", "0.5", "-to", "1"]),
         ("ten.mp4", &["-t", "1", "-to", "1.5"]),
         ("ten.mp4", &["-frames:v", "0"]),
         ("ten.mp4", &["-fps_mode", "passthrough", "-t", "1"]),
@@ -186,7 +186,7 @@ fn unmatched_limits_refuse_without_touching_the_destination() {
     for (source, options) in cases {
         let output = dir.join("kept.mp4");
         std::fs::write(&output, b"kept").unwrap();
-        let result = native(dir, source, options, "kept.mp4");
+        let result = native(dir, &[], source, options, "kept.mp4");
         assert_eq!(
             result.status.code(),
             Some(4),
@@ -208,6 +208,6 @@ fn unmatched_limits_refuse_without_touching_the_destination() {
 fn unlimited_encodes_keep_their_decode_times() {
     let fixture = fixture("unlimited");
     let dir = &fixture.0;
-    let result = native(dir, "slow.mp4", &["-an"], "out.mp4");
+    let result = native(dir, &[], "slow.mp4", &["-an"], "out.mp4");
     assert!(result.status.success(), "{result:?}");
 }

@@ -122,8 +122,17 @@ impl Encode<'_> {
     }
 }
 
-/// Where an encode's audio ends, in seconds from the start of its
-/// presentation.
+/// The part of a stream's presentation that is encoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioRange {
+    /// Seconds from the start of the presentation to the first sample
+    /// encoded, the one nearest this time, halves rounded up.
+    pub start: Rational,
+    /// Where it ends; `None` for the stream's end.
+    pub end: Option<AudioEnd>,
+}
+
+/// Where an encode's audio ends, in seconds from its first sample.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AudioEnd {
     /// At the sample nearest this time, halves rounded up.
@@ -437,14 +446,14 @@ impl EncodedAudio {
 /// Decodes the stream `encode` names from `source` and encodes it. The
 /// encoder runs through `launcher` (or directly when it is `None`; for
 /// tests) and is killed at `deadline`; its packets go to a spool file next
-/// to `output`, at most `max_spool_bytes` of them. With `end`, only the
-/// samples before it are encoded, and a stream whose presentation does not
-/// start at zero is refused.
+/// to `output`, at most `max_spool_bytes` of them. With `range`, only
+/// its samples are encoded, and a stream whose presentation does not start
+/// at zero is refused.
 #[allow(clippy::too_many_arguments)]
 pub fn encode<S: Source>(
     mut source: S,
     encode: &Encode<'_>,
-    end: Option<AudioEnd>,
+    range: Option<AudioRange>,
     limits: &coreav_audio::Limits,
     launcher: Option<&ExecLauncher>,
     deadline: Instant,
@@ -476,7 +485,7 @@ pub fn encode<S: Source>(
             Ok((summary, start))
         },
         encode,
-        end,
+        range,
         limits,
         launcher,
         deadline,
@@ -527,7 +536,7 @@ pub fn encode_pcm(
 fn encode_with(
     decode: impl FnOnce(Option<usize>, &mut Feed<'_>) -> Result<(coreav_audio::Summary, u64), Error>,
     encode: &Encode<'_>,
-    end: Option<AudioEnd>,
+    part: Option<AudioRange>,
     limits: &coreav_audio::Limits,
     launcher: Option<&ExecLauncher>,
     deadline: Instant,
@@ -583,7 +592,8 @@ fn encode_with(
         deadline,
         spool: raw.as_ref().unwrap_or(&spool),
         max_spool_bytes,
-        end,
+        range: part,
+        skip: 0,
         bounds: None,
         received: 0,
         held: Vec::new(),
@@ -617,11 +627,11 @@ fn encode_with(
         // The decoded samples would not be the stream's presentation.
         return Err(Error::Unsupported(format!("the audio stream: {warning}")));
     }
-    if end.is_some()
+    if part.is_some()
         && (start_ns != 0 || summary.timeline.start != 0 || !summary.timeline.silence.is_empty())
     {
         return Err(Error::Unsupported(
-            "an output limit beside audio with empty edits or a later start".into(),
+            "a seek or an output limit beside audio with empty edits or a later start".into(),
         ));
     }
     if let Some(started) = started.as_mut().filter(|_| !past && !held.is_empty()) {
@@ -1103,13 +1113,15 @@ struct Feed<'a> {
     /// encoder's Matroska.
     spool: &'a Spool,
     max_spool_bytes: u64,
-    /// Where the encoded audio ends.
-    end: Option<AudioEnd>,
-    /// `end` in samples at the decoded rate, once the format is known:
+    /// The part encoded.
+    range: Option<AudioRange>,
+    /// Decoded samples still to drop before the first one encoded.
+    skip: u64,
+    /// The range's end in samples at the decoded rate, once the format is known:
     /// the samples sent at once, and those held back until the stream
     /// turns out to end by them.
     bounds: Option<(u64, u64)>,
-    /// Samples written by the decoder.
+    /// Samples written by the decoder from the first one encoded.
     received: u64,
     /// The held-back samples.
     held: Vec<u8>,
@@ -1332,10 +1344,15 @@ impl Feed<'_> {
 
 impl coreav_audio::Sink for Feed<'_> {
     fn start(&mut self, format: &OutputFormat) -> Result<(), coreav_audio::Error> {
-        if let Some(end) = self.end {
-            match end_samples(end, format.sample_rate, self.encode) {
-                Ok(bounds) => self.bounds = Some(bounds),
-                Err(e) => return Err(self.stop(e)),
+        if let Some(range) = self.range {
+            let rate = format.sample_rate;
+            let bounds = range
+                .end
+                .map(|end| end_samples(end, rate, self.encode))
+                .transpose();
+            match (samples_in(range.start, rate).and_then(rounded), bounds) {
+                (Ok(skip), Ok(bounds)) => (self.skip, self.bounds) = (skip, bounds),
+                (Err(e), _) | (_, Err(e)) => return Err(self.stop(e)),
             }
         }
         match self.start_encoder(format) {
@@ -1359,6 +1376,16 @@ impl coreav_audio::Sink for Feed<'_> {
         };
         let frame = 4 * u64::from(started.channels);
         let mut count = u64::try_from(samples.len()).unwrap_or(u64::MAX) / frame;
+        let skipped = self.skip.min(count);
+        self.skip -= skipped;
+        count -= skipped;
+        if count == 0 {
+            return Ok(());
+        }
+        let samples = usize::try_from(skipped * frame)
+            .ok()
+            .and_then(|bytes| samples.get(bytes..))
+            .unwrap_or_default();
         if let Some((send, hold)) = self.bounds {
             let first = self.received;
             self.received = first.saturating_add(count);
@@ -1393,20 +1420,33 @@ impl coreav_audio::Sink for Feed<'_> {
     }
 }
 
-/// `end` in samples at `rate`: the samples to send, and the samples to
-/// hold back and send only when the stream ends by them.
-fn end_samples(end: AudioEnd, rate: u32, encode: &Encode<'_>) -> Result<(u64, u64), Error> {
-    let overflow = || Error::Unsupported("an audio end that overflows".into());
-    let (AudioEnd::At(seconds) | AudioEnd::FramesBy(seconds)) = end;
-    let samples = seconds
+fn range_overflow() -> Error {
+    Error::Unsupported("an audio range that overflows".into())
+}
+
+/// `seconds` in samples at `rate`, not below 0.
+fn samples_in(seconds: Rational, rate: u32) -> Result<Rational, Error> {
+    seconds
         .num
         .checked_mul(i128::from(rate))
         .and_then(|num| Rational::new(num.max(0), seconds.den))
-        .ok_or_else(overflow)?;
-    let count = |n: i128| u64::try_from(n).map_err(|_| overflow());
+        .ok_or_else(range_overflow)
+}
+
+/// The nearest whole count of `samples`, halves rounded up.
+fn rounded(samples: Rational) -> Result<u64, Error> {
+    u64::try_from(samples.round()).map_err(|_| range_overflow())
+}
+
+/// `end` in samples at `rate`: the samples to send, and the samples to
+/// hold back and send only when the stream ends by them.
+fn end_samples(end: AudioEnd, rate: u32, encode: &Encode<'_>) -> Result<(u64, u64), Error> {
+    let count = |n: i128| u64::try_from(n).map_err(|_| range_overflow());
+    let (AudioEnd::At(seconds) | AudioEnd::FramesBy(seconds)) = end;
+    let samples = samples_in(seconds, rate)?;
     match end {
         AudioEnd::At(_) => {
-            let at = count(samples.round())?;
+            let at = rounded(samples)?;
             Ok((at, at))
         }
         AudioEnd::FramesBy(_) => {

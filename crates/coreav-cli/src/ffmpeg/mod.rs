@@ -280,6 +280,8 @@ For MP3, use a .mp3 output (or -f mp3), or an MP4 output with
 -c:a libmp3lame, alone or beside encoded video; -b:a, or -q:a/-qscale:a 0 to 9.
 For 16-bit PCM in MP4, use -c:a pcm_s16le, beside encoded video or, for
 mono 48 kHz audio, alone.
+From MP4 to MP4 without audio or with AAC audio, an encode of the video
+also takes -ss before or after -i, with an output -t or -frames:v.
 Use -vn or -map a to select audio only. Audio encoding needs no video decoder.
 
 Builds with a decoder backend also write .png, .bmp, .yuv and .y4m video outputs:
@@ -1190,18 +1192,16 @@ fn transcode_job(
             "H.264 video in WebM (WebM permits VP8, VP9 or AV1)",
         ));
     }
-    let output_duration = command.duration.is_some()
-        && [
-            command.input_seek,
-            command.input_duration,
-            command.input_until,
-            command.seek,
-            command.until,
-        ]
-        .iter()
-        .all(Option::is_none);
-    if trims && !output_duration {
-        return Err(Refusal::not_native("seeking or trimming while encoding"));
+    let ends = [command.input_duration, command.input_until, command.until];
+    if ends.iter().any(Option::is_some) {
+        return Err(Refusal::not_native(
+            "an input -t or -to, or an output -to, while encoding",
+        ));
+    }
+    if command.input_seek.is_some() && command.seek.is_some() {
+        return Err(Refusal::not_native(
+            "an input -ss beside an output -ss while encoding",
+        ));
     }
     if !report.chapters.is_empty() || report.streams.iter().any(|s| tag(s, "timecode").is_some()) {
         return Err(Refusal::not_native(
@@ -1288,7 +1288,14 @@ fn transcode_job(
             ));
         }
     };
-    if command.frames.limit.is_some() || command.duration.is_some() {
+    if (command.input_seek.is_some() || command.seek.is_some())
+        && input_start(report) != Rational::from_int(0)
+    {
+        return Err(Refusal::not_native(
+            "seeking while encoding in an input that does not start at time 0",
+        ));
+    }
+    if trims || command.frames.limit.is_some() {
         limit_admission(command, container, &others, audio_encoder)?;
     }
     let selected: Vec<usize> = output.iter().map(|(i, _)| *i).collect();
@@ -1304,10 +1311,11 @@ fn transcode_job(
     }))
 }
 
-/// The refusals of an encode that `-frames:v` or `-t` ends early where it
-/// would not end as `ffmpeg` ends it: outside MP4 output from an ISO
-/// source, beside copied or libopus audio, with both limits, with
-/// `-fps_mode passthrough`, or with a limit that keeps nothing.
+/// The refusals of an encode that `-ss` starts late, or `-frames:v` or `-t`
+/// ends early, where it would not start or end as `ffmpeg` does: outside
+/// MP4 output from an ISO source, beside audio other than one aac encode,
+/// with both limits, with `-fps_mode passthrough`, with a seek before the
+/// start, or with a limit that keeps nothing.
 fn limit_admission(
     command: &Command,
     container: Container,
@@ -1319,17 +1327,23 @@ fn limit_admission(
         return refuse("-frames:v beside -t while encoding");
     }
     if command.muxer != Muxer::Mp4 || container != Container::Isobmff {
-        return refuse("a frame or time limit on an encode other than MP4 from an MP4 source");
+        return refuse(
+            "a seek, frame limit or time limit on an encode other than MP4 from an MP4 source",
+        );
     }
     if command.encoding.passthrough {
-        return refuse("a frame or time limit with -fps_mode passthrough");
+        return refuse("a seek, frame limit or time limit with -fps_mode passthrough");
     }
     if command.frames.limit == Some(0) || command.duration.is_some_and(|d| d.num <= 0) {
         return refuse("a frame or time limit that keeps nothing");
     }
+    let seek = command.input_seek.or(command.seek);
+    if seek.is_some_and(|seconds| seconds.num < 0) {
+        return refuse("a seek to before the start while encoding");
+    }
     match (audio_encoder, others) {
         (None, []) | (Some(args::AudioEncoder::Aac), [_]) => Ok(()),
-        _ => refuse("a frame or time limit beside audio other than one aac encode"),
+        _ => refuse("a seek, frame limit or time limit beside audio other than one aac encode"),
     }
 }
 

@@ -627,6 +627,29 @@ impl VideoStream {
         &self.prefix
     }
 
+    /// The packet, in decode order, a decoder may start at and still return
+    /// every presented frame: the last keyframe at or before the first
+    /// presented packet that no presented frame precedes. The first packet
+    /// when there is none, or when parameter sets change between packets,
+    /// which a later start would miss.
+    pub fn first_needed(&self) -> usize {
+        let presented = || self.packets.iter().filter(|p| p.presented);
+        let (Some(first), Some(earliest)) = (
+            self.packets.iter().position(|p| p.presented),
+            presented().map(|p| p.pts).min(),
+        ) else {
+            return 0;
+        };
+        if !self.in_band.before.is_empty() {
+            return 0;
+        }
+        self.packets
+            .iter()
+            .take(first + 1)
+            .rposition(|p| p.keyframe && p.pts <= earliest)
+            .unwrap_or(0)
+    }
+
     /// Reads packet `index`'s bytes as a decoder takes them, the stripped
     /// header first, or for the first packet of an MP4 track's sample
     /// description, or a sync sample of one, the parameter sets of that

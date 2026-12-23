@@ -345,16 +345,17 @@ pub fn request(
         mp3,
         pcm: None,
         aac_mp4_tail: true,
+        start: match (command.input_seek, command.seek) {
+            (Some(seconds), _) => Some(coreav_transcode::OutputStart::Input(whole_micros(seconds))),
+            (None, seconds) => {
+                seconds.map(|s| coreav_transcode::OutputStart::Output(whole_micros(s)))
+            }
+        },
         limit: match (command.frames.limit, command.duration) {
             (Some(frames), _) => Some(coreav_transcode::OutputLimit::Frames(frames)),
-            // ffmpeg reads a time to whole microseconds, dropping the rest.
-            (None, Some(seconds)) => Some(coreav_transcode::OutputLimit::Duration(
-                seconds
-                    .num
-                    .checked_mul(1_000_000)
-                    .and_then(|us| Rational::new(us / i128::from(seconds.den), 1_000_000))
-                    .unwrap_or(seconds),
-            )),
+            (None, Some(seconds)) => Some(coreav_transcode::OutputLimit::Duration(whole_micros(
+                seconds,
+            ))),
             (None, None) => None,
         },
         copied_audio_bit_rate: (audio_encoder.is_none() && job.pcm.is_none()).then(|| {
@@ -378,6 +379,15 @@ pub fn request(
         timeout: super::ENCODE_LIMIT.as_secs(),
         strict_safe,
     })
+}
+
+/// A time as `ffmpeg` reads it: to whole microseconds, dropping the rest.
+fn whole_micros(seconds: Rational) -> Rational {
+    seconds
+        .num
+        .checked_mul(1_000_000)
+        .and_then(|us| Rational::new(us / i128::from(seconds.den), 1_000_000))
+        .unwrap_or(seconds)
 }
 
 fn literal_crop(text: &str) -> Option<Rect> {

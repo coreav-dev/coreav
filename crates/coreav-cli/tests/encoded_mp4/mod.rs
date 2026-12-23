@@ -47,10 +47,13 @@ pub fn ffmpeg(args: &[&str], dir: &Path) {
 
 /// CoreAV with the pinned FFmpeg's libx264 as its H.264 encoder program,
 /// the encoder the compared outputs come from: the x264 program's MB-tree
-/// can code a short stream's frames differently.
-pub fn native(dir: &Path, source: &str, options: &[&str], output: &str) -> Output {
+/// can code a short stream's frames differently. `input` are the options
+/// before `-i`.
+pub fn native(dir: &Path, input: &[&str], source: &str, options: &[&str], output: &str) -> Output {
     Command::new(env!("CARGO_BIN_EXE_coreav"))
-        .args(["ffmpeg", "-y", "-i", source])
+        .args(["ffmpeg", "-y"])
+        .args(input)
+        .args(["-i", source])
         .args(options)
         .arg(output)
         .current_dir(dir)
