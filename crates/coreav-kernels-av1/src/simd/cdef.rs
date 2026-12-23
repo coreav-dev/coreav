@@ -2,7 +2,7 @@
 
 use core::arch::x86_64::*;
 
-use super::{Avx2, copy, load, load_half, load_quarter, load_samples, store, store_quarter};
+use super::{Avx2, copy, load_half, load_quarter, load_samples, store, store_quarter};
 use crate::sealed::SamplesMut;
 use crate::tables::{CDEF_DIRECTIONS, CDEF_PRI_TAPS, CDEF_SEC_TAPS, DIV_TABLE};
 use crate::{BitDepth, CdefStrength, Pixel, Plane, PlaneMut};
