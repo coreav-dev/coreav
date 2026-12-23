@@ -1,0 +1,67 @@
+"""Current fixture CI policy for whole copies of MP4 and MOV files that start
+after time 0. Never use this adapter to judge a frozen round.
+
+The registered oracle requires the source's own times, and ffmpeg subtracts
+the file's start from them. Everything but the times is judged by that oracle;
+the times must be those of the pinned ffmpeg's copy.
+"""
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+import copy_check
+
+TIMING = re.compile(r'stream:\d+:(packet:\d+|start_pts)|box:\d+:(edits|duration)|mediainfo:\d+:Duration')
+STREAM_TIMES = ('start_pts', 'duration_ts', 'time_base', 'nb_frames')
+FORMAT_TIMES = ('start_time', 'duration')
+
+
+def applies(record, tools):
+    detail = record.get('detail')
+    return (isinstance(detail, dict) and 'streams' in detail and record.get('job') not in ('clip', 'split', 'join')
+            and not record['source'].endswith(copy_check.MATROSKA)
+            and copy_check.start_time(tools['ffprobe'], record['source']) > 0)
+
+
+def pinned_copy(record, tools, target):
+    args = [record.get('input', record['source']) if a == 'INPUT' else str(target) if a == 'OUTPUT' else a
+            for a in record['args']]
+    done = subprocess.run([tools['ffmpeg'], '-nostdin', '-v', 'error', *args], capture_output=True,
+                          timeout=copy_check.TIMEOUT, check=False)
+    if done.returncode != 0 or not target.is_file():
+        raise ValueError('stage=late_copy_reference')
+
+
+def time_problems(output, reference, tools):
+    import remux_check
+    ours, theirs = (remux_check.ffprobe(tools['ffprobe'], str(path)) for path in (output, reference))
+    if len(ours['streams']) != len(theirs['streams']) or not theirs['streams']:
+        return [f"streams: {len(ours['streams'])}, ffmpeg {len(theirs['streams'])}"]
+    found = [f"format {key}: {ours['format'].get(key)}, ffmpeg {theirs['format'].get(key)}"
+             for key in FORMAT_TIMES if ours['format'].get(key) != theirs['format'].get(key)]
+    for i, (a, b) in enumerate(zip(ours['streams'], theirs['streams'])):
+        found += [f'stream {i} {key}: {a.get(key)}, ffmpeg {b.get(key)}'
+                  for key in STREAM_TIMES if a.get(key) != b.get(key)]
+        lines = [remux_check.framemd5(tools['ffmpeg'], str(path), i) for path in (reference, output)]
+        found += [p['message'] for p in remux_check.compare_framemd5(i, *lines, extradata=False)[0]]
+    if tools['mediainfo']:
+        ours, theirs = ([t.get('Duration') for t in remux_check.mediainfo_tracks(tools['mediainfo'], str(path))]
+                        for path in (output, reference))
+        if ours != theirs:
+            found.append(f'MediaInfo durations: {ours}, ffmpeg {theirs}')
+    return found
+
+
+def problems(record, tools):
+    import remux_check
+    source = record['source']
+    item = copy_check.entry(record, None, copy_check.streams(tools['ffprobe'], source) or [])
+    found = remux_check.check(item, tools['ffprobe'], tools['ffmpeg'], tools['mediainfo'])[0]
+    result = [p['message'] for p in found if not TIMING.fullmatch(p['field'])]
+    if len(result) == len(found):
+        result.append('the copy of a late file keeps its times')
+    with tempfile.TemporaryDirectory(prefix='late-copy-ci-') as temporary:
+        reference = Path(temporary) / Path(record['output']).name
+        pinned_copy(record, tools, reference)
+        return result + time_problems(record['output'], reference, tools)
