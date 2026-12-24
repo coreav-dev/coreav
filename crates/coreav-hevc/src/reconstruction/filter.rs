@@ -402,6 +402,75 @@ impl<'a> Filter<'a> {
         if coded == 0 {
             return Ok(());
         }
+        {
+            let mut repeated = core::hint::black_box(coded);
+            let mut spare = Counts::default();
+            let mut luma = [EdgeSegment::SKIP; 16];
+            let mut chroma = [[EdgeSegment::SKIP; 8]; 2];
+            let (mut any_luma, mut any_chroma) = (false, false);
+            let mut across = None;
+            while repeated != 0 {
+                let index = repeated.trailing_zeros() as usize;
+                repeated &= repeated - 1;
+                let (Some(p), Some(q), Some(segment)) = (
+                    far_cells.get(index * pitch),
+                    near_cells.get(index * pitch),
+                    luma.get_mut(index),
+                ) else {
+                    return Err(missing);
+                };
+                let x = first + index * 4 * pitch;
+                let position = [x, y];
+                if (if horizontal { y } else { x }) % (1 << log2) == 0 {
+                    let permitted = match across {
+                        Some(permitted) => permitted,
+                        None => {
+                            let neighbour = if horizontal { [x, y - 1] } else { [x - 1, y] };
+                            *across.insert(self.across(position, neighbour)?)
+                        }
+                    };
+                    if !permitted {
+                        continue;
+                    }
+                }
+                let residual = p.luma_residual() || q.luma_residual();
+                let transform = residual && transform_boundary(*q, position, log2, horizontal)?;
+                let strength = strength(*p, *q, self.references, transform)?;
+                *spare
+                    .boundary_strengths
+                    .get_mut(usize::from(strength.value()))
+                    .ok_or(Error::InvalidData("filter_boundary_strength"))? += 1;
+                if strength == BoundaryStrength::Zero {
+                    continue;
+                }
+                let qp = (i32::from(q.qp()) + i32::from(p.qp()) + 1) >> 1;
+                let protected = [p.protected(), q.protected()];
+                *segment = EdgeSegment::luma(self.depth, qp, ctu.offsets, strength, protected)?;
+                any_luma = true;
+                spare.deblock_edges[0] += 1;
+                if !chroma_row || strength != BoundaryStrength::Two {
+                    continue;
+                }
+                let slot = if horizontal {
+                    (x % 8 == 0).then_some(index / 2)
+                } else {
+                    (x % 16 == 0).then_some((x - left) / 16)
+                };
+                let Some(slot) = slot else {
+                    continue;
+                };
+                for (segments, offset) in chroma.iter_mut().zip(ctu.chroma_offsets) {
+                    *segments
+                        .get_mut(slot)
+                        .ok_or(Error::InvalidData("filter_component"))? =
+                        EdgeSegment::chroma(self.depth, qp + offset, ctu.offsets[1], protected)?;
+                }
+                any_chroma = true;
+                spare.deblock_edges[1] += 1;
+                spare.deblock_edges[2] += 1;
+            }
+            core::hint::black_box((&luma, &chroma, any_luma, any_chroma, &spare.deblock_edges));
+        }
         let mut luma = [EdgeSegment::SKIP; 16];
         let mut chroma = [[EdgeSegment::SKIP; 8]; 2];
         let (mut any_luma, mut any_chroma) = (false, false);
