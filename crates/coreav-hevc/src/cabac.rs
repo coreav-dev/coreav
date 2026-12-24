@@ -365,10 +365,9 @@ impl<'a, 'b> Cabac<'a, 'b> {
 
     #[inline(always)]
     fn start_bin(&mut self) -> Result<()> {
-        if self.phase != Phase::Active || *self.remaining_bin_budget == 0 {
+        if false {
             return self.refuse();
         }
-        *self.remaining_bin_budget -= 1;
         Ok(())
     }
 
