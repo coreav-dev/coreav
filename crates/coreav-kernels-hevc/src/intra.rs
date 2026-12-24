@@ -214,22 +214,31 @@ impl IntraReferences {
         for (sample, &value) in left.iter_mut().rev().zip(&mut column) {
             *sample = value;
         }
-        let missing = N - below;
-        for (sample, &value) in after.iter_mut().rev().zip(column.take(below)) {
-            *sample = value;
-        }
-        if missing != 0 {
-            let nearest = *after.get(missing).or(left.first()).ok_or(Error::Buffer)?;
-            after.get_mut(..missing).ok_or(Error::Buffer)?.fill(nearest);
+        if below == N {
+            for (sample, &value) in after.iter_mut().rev().zip(column) {
+                *sample = value;
+            }
+        } else {
+            let (missing, available) =
+                after.split_at_mut_checked(N - below).ok_or(Error::Buffer)?;
+            for (sample, &value) in available.iter_mut().rev().zip(column) {
+                *sample = value;
+            }
+            let nearest = available.first().or(left.first()).ok_or(Error::Buffer)?;
+            missing.fill(*nearest);
         }
 
         *first = corner;
         let (near, far) = row.split_first_chunk::<N>().ok_or(Error::Buffer)?;
         *above = *near;
-        let (available, missing) = right.split_at_mut_checked(beyond).ok_or(Error::Buffer)?;
-        available.copy_from_slice(far.get(..beyond).ok_or(Error::Buffer)?);
-        let nearest = *available.last().or(near.last()).ok_or(Error::Buffer)?;
-        missing.fill(nearest);
+        if beyond == N {
+            right.copy_from_slice(far.first_chunk::<N>().ok_or(Error::Buffer)?);
+        } else {
+            let (available, missing) = right.split_at_mut_checked(beyond).ok_or(Error::Buffer)?;
+            available.copy_from_slice(far.get(..beyond).ok_or(Error::Buffer)?);
+            let nearest = available.last().or(near.last()).ok_or(Error::Buffer)?;
+            missing.fill(*nearest);
+        }
 
         self.previous = *right.last().ok_or(Error::Buffer)?;
         self.found = true;

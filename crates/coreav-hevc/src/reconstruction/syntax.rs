@@ -1688,22 +1688,21 @@ impl Walker<'_, '_, '_> {
             // this size is inside one CTB, so its cells have one state and the first tells it.
             let side_cells = side >> unit;
             let first = |cells: &[Cell]| cells.first().is_some_and(available);
-            let uniform = |cells: &[Cell], step: usize, count: usize| {
-                let mut cells = cells.iter().step_by(step).take(count).map(available);
-                cells
-                    .next()
-                    .is_none_or(|first| cells.all(|other| other == first))
+            let uniform = |cells: &[Cell], step: usize, count: usize, state: bool| {
+                let mut cells = cells.iter().step_by(step).take(count);
+                cells.all(|cell| available(cell) == state)
             };
             let left = cells(column, luma_y)?;
             let above = cells(luma_x, line)?;
             if first(left) && first(above) && first(cells(column, line)?) {
-                debug_assert!(uniform(left, columns, side_cells) && uniform(above, 1, side_cells));
+                debug_assert!(uniform(left, columns, side_cells, true));
+                debug_assert!(uniform(above, 1, side_cells, true));
                 let mut below = inside(luma_y, bottom).saturating_sub(side);
                 let mut beyond = inside(luma_x, right).saturating_sub(side);
                 let left = left.get(side_cells * columns..).unwrap_or_default();
                 let above = above.get(side_cells..).unwrap_or_default();
-                debug_assert!(uniform(left, columns, units(below)));
-                debug_assert!(uniform(above, 1, units(beyond)));
+                debug_assert!(uniform(left, columns, units(below), first(left)));
+                debug_assert!(uniform(above, 1, units(beyond), first(above)));
                 if !first(left) {
                     below = 0;
                 }
@@ -3769,11 +3768,19 @@ mod tests {
                 z | (x / 4 >> bit & 1) << (2 * bit) | (y / 4 >> bit & 1) << (2 * bit + 1)
             })
         };
-        for (columns, rows) in [(1, 1), (2, 1), (1, 2), (2, 2)] {
+        for (columns, rows, constrained) in [
+            (1, 1, false),
+            (2, 1, false),
+            (1, 2, false),
+            (2, 2, false),
+            (1, 1, true),
+            (2, 2, true),
+        ] {
             let mut fixture = fixture(width as u32, height as u32, 8, false, columns)?;
             fixture.pps.tiles = columns * rows > 1;
             fixture.pps.tile_rows = rows;
             fixture.layout = Layout::new(&fixture.sps, &fixture.pps)?;
+            fixture.pps.constrained_intra = constrained;
             let input = fixture.input(segment(&[], &[], &[]));
             let location =
                 |x: usize, y: usize| fixture.layout.at_raster((y / 16 * 3 + x / 16) as u32);
@@ -3799,7 +3806,9 @@ mod tests {
                         cell.set_slice(if decoded { slice(ctb.tile_scan) } else { 0 });
                         cell.set_reconstructed(if decoded { 7 } else { 0 });
                         cell.set_mode(None);
-                        if decoded {
+                        if decoded && (x_cell / 4 + y_cell / 2) % 5 < 3 {
+                            cell.set_mode(Some(IntraMode::new(1)?));
+                        } else if decoded {
                             cell.set_motion(Some(Motion::L0(super::super::MotionReference {
                                 reference: 0,
                                 index: 0,
@@ -3830,7 +3839,11 @@ mod tests {
                                 let cell =
                                     walker.neighbour(x.map(|x| x * scale), y.map(|y| y * scale))?;
                                 Ok(match (x, y) {
-                                    (Some(x), Some(y)) if cell.is_some() => {
+                                    (Some(x), Some(y))
+                                        if cell.is_some_and(|cell| {
+                                            !constrained || cell.mode().is_some()
+                                        }) =>
+                                    {
                                         Some(planes[component][y * (width / scale) + x])
                                     }
                                     _ => None,
