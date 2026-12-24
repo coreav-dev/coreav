@@ -1,24 +1,47 @@
-# Keep copied-video AAC encoding on exact fallback
+# Copied video beside encoded AAC
 
 ## Scope
 
-Commands that copy video while encoding AAC already refuse the combined stream set. The current AAC encoder runs an external FFmpeg program, which strict-safe mode forbids. Exposing encoded-audio replacement data would not supply a native encoder or establish exact decoding, encoder delay, packet timing, or container output.
+A command that copies one video stream and encodes one audio stream with FFmpeg's `aac` into MP4, such as `-c:v copy -c:a aac`, runs natively in a build with the `transcode` feature. The streams are selected as in any other command, mapped or automatic, and can come from different MP4 or MOV inputs. Every other command of this kind stays on the fallback.
 
-Keep that admission boundary. This change adds regression coverage, not new native coverage. Do not add a replacement API, invoke an oracle inside strict-safe mode, or treat copied video as proof that the encoded audio matches.
+## How it is written
 
-## Contract
+The audio is decoded and encoded as in an audio-only encode ([transcode.md](transcode.md), "Audio-only output"), with its delay from the start of its own input. The encoded track is then read as one more MP4 input: its boxes are made in memory, and its packets stay in the encoder's spool file, so nothing is copied twice. The several-input copy writes both streams.
 
-For selected video beside AAC encoding, strict-safe mode must exit 4 with empty stdout. It must preserve an absent or existing destination and leave neighboring files unchanged. Normal mode must retain the original arguments, including input order, stream maps, codec selectors and the legacy `-strict -2` option, through the existing fallback.
+The output keeps the first input's movie timescale when that holds the start and end of the audio exactly. Otherwise it takes the least common multiple of that and the audio's sample rate, so that the edit list starts and ends the audio at its own samples, however coarse the first input's clock is.
 
-The fallback reference is the pinned FFmpeg 9.0.2 program. Compare its successful exit, stdout and complete output bytes. Do not discard packet hashes, timing, encoder delay, metadata or container layout from the comparison. Exact argument replay also retains the existing `-hide_banner` prefix and propagates the child exit status.
+The video therefore keeps what a plain `-c copy` keeps: packets, times, edit list, rotation, language and timecode, with the movie's tags from the first input and the packet order of the pinned FFmpeg. Replacing the source's audio track instead would need an audio track in the video's file, and that writer has neither FFmpeg's packet order nor a moved origin.
 
-Build paired reference and fallback arguments from `scripts/oracle-audio-args.txt` before every encoded input. Also retain strict-safe controls without those oracle-only options, so an unsupported thread option cannot hide accidental admission of the copied-video AAC command itself.
+The video copy is checked before the audio is encoded, so a file the copy refuses costs no encode.
+
+## What stays on the fallback
+
+- Containers other than MP4 and MOV on either side, and a fragmented first input or video source. Audio from a later fragmented input is encoded.
+- More than one video or audio stream, cover pictures, subtitles and chapters in any input.
+- Seeking, trimming and video encoder options.
+- A selected stream without the default disposition, which FFmpeg sets when the output has none of its type.
+- Audio with a name, a tag other than its language, or another disposition; audio the AAC encode does not take ([transcode.md](transcode.md)).
+- Video from another input than the first when their movie timescales differ.
+- A command whose output would need a movie timescale above 2^31 - 1, which FFmpeg reads as negative. Audio that starts or ends between two ticks of the first input's timescale raises it to the least common multiple with the audio's sample rate. A copied video that is moved to start at 0, or that starts later than its input, can raise it again to a multiple of its media timescale. The final value is checked before the output is written. A smaller timescale might hold every time, but is not looked for. Plain copies have no such limit.
+- A source found damaged while its audio is decoded or its video is copied, because FFmpeg may still convert it. The destination is unchanged until then. Damage that stops the first read of a file ends the command with exit status 1, as for every other command, and a damaged audio packet inside a readable file is concealed ([audio-decode.md](audio-decode.md)).
+
+## `-strict -2`
+
+The option after the inputs changes the copy of an H.264 stream only when the file has a stereo, spherical or Dolby Vision configuration, which the pinned FFmpeg then writes to the output. The command is native when no `st3d`, `sv3d`, `uuid`, `vexu`, `hfov`, `cmov`, `dvcC`, `dvvC`, `dvwC`, `hvcE` or `avcE` stands anywhere outside the video file's media data, and at most 16 MiB does. This refuses some files FFmpeg copies unchanged. Frame packing messages inside the stream do not matter, because the packets are copied. Copied video of other codecs stays on the fallback with this option.
+
+## Differences from FFmpeg
+
+There are none beyond those of the two parts. A plain copy keeps the source's media timescale and names handlers by their type. An audio-only encode keeps the source's presentation: late audio starts at its own time, where FFmpeg's starts earlier by the encoder's delay, and Opus sources and audio edited inside a packet are encoded from the samples the source presents.
+
+## Strict-safe mode
+
+The AAC encoder is an external FFmpeg program, which strict-safe mode forbids. The command then exits with status 4 and empty stdout, preserves an absent or existing destination and leaves neighboring files unchanged.
+
+Input options that CoreAV does not take, such as `-threads:a 1`, keep the whole command on the fallback, which replays the original arguments and returns the child's exit status, stdout and output bytes.
 
 ## Verification
 
-- Generate independent H.264/AAC inputs with distinct dimensions, audio rates and tones. Include B-frames, AAC priming and a delayed audio edit.
-- Cover one input, two automatically selected inputs, explicit maps across inputs, input-zero maps, codec overrides, indexed codec selectors and faststart.
-- Check both absent and existing destinations, directory entries and a neighboring sentinel. On Unix, record the complete fallback argument vector and prove strict-safe mode never invokes that recorder.
-- Run the regression with the default CLI and the AAC-enabled transcode build, plus the affected CLI target, Clippy, formatting, pin, public-text and shape checks. Obtain an exact-head canonical similarity result before readiness.
-
-This work changes no frozen commands, judging rules, baselines, limits, tolerances or coverage records. Seeking, concat, audio-only encoding, native AAC encoding and MPEG-TS output remain outside this change.
+- `ffmpeg_copied_video.rs` compares complete listings with the pinned FFmpeg 9.0.2: one and several inputs, automatic selection and explicit maps in both orders, late video, streams that both start late, a timecode, tags, bit rates and faststart.
+- `ffmpeg_strict.rs` runs FFmpeg with and without `-strict -2` on copies: where its output changes, CoreAV must refuse; where CoreAV is native, both outputs must stay the same.
+- The first target also covers the late-audio start with movie timescales from 1 to 1000, each step that raises the output's movie timescale on both sides of its limit, damaged audio that reaches the fallback, every refusal above that a generated file can show, strict-safe mode and an output that names an input.
+- `copied_video_aac_encoding_preserves_destinations_and_exact_fallback` covers strict-safe mode with a program that records any call, and the exact fallback.

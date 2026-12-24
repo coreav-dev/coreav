@@ -1816,6 +1816,52 @@ fn every_input_has_its_own_origin() {
 }
 
 #[test]
+fn a_finer_movie_timescale_keeps_every_edit_exact() {
+    use coreav_isobmff_write::{InputStream, RemuxInputsOptions, remux_mp4_inputs_with_options};
+    let first = build(&file(vec![video(50, 25)]));
+    let mut audio = aac(95, false);
+    audio.edits = vec![(95_001, 2112, 0x10000)];
+    let mut second = build(&file(vec![audio]));
+    let clock = second.windows(4).position(|kind| kind == b"mvhd").unwrap() + 16;
+    assert_eq!(second[clock..clock + 4], 1000u32.to_be_bytes());
+    second[clock..clock + 4].copy_from_slice(&48_000u32.to_be_bytes());
+    let (limits, allowlist) = (Limits::default(), Allowlist::default());
+    let streams = [0, 1].map(|input| InputStream { input, stream: 0 });
+    let copy = |movie_timescale: Option<u32>| {
+        let mut out = Vec::new();
+        remux_mp4_inputs_with_options(
+            vec![SliceSource::new(&first), SliceSource::new(&second)],
+            &streams,
+            &[],
+            &limits,
+            &allowlist,
+            &RemuxInputsOptions {
+                rebuild_durations: true,
+                movie_timescale,
+                ..RemuxInputsOptions::default()
+            },
+            &mut out,
+        )
+        .map(|_| out)
+    };
+    let out = copy(Some(48_000)).unwrap();
+    let movie = probe(SliceSource::new(&out), &limits, &allowlist).unwrap();
+    assert_eq!(movie.timescale, 48_000);
+    let lengths: Vec<u64> = movie
+        .tracks
+        .iter()
+        .map(|track| match track.edit_list {
+            EditList::Simple { segment, .. } => segment,
+            _ => panic!("{:?}", track.edit_list),
+        })
+        .collect();
+    assert_eq!(lengths, [2000 * 48, 95_001]);
+    // Unequal timescales, and one that is no multiple of the first input's.
+    assert!(copy(None).is_err());
+    assert!(copy(Some(1500)).is_err());
+}
+
+#[test]
 fn video_origin_requires_the_first_decoded_sample_to_present_first() {
     let mut video = video(77, 25);
     video.edits.clear();

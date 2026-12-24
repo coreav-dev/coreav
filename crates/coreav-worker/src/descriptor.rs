@@ -33,7 +33,7 @@ pub trait SlotMemory {
 /// Plain memory, for tests and fuzzing.
 impl SlotMemory for Vec<u8> {
     fn len(&self) -> usize {
-        self.as_slice().len()
+        Vec::len(self)
     }
 
     fn copy_out(&self, start: usize, out: &mut [u8]) -> Option<()> {

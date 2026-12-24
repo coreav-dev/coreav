@@ -1449,6 +1449,7 @@ jobs:
           cargo test --locked --release -p coreav-cli --features native-h264,aac,libopus \
             --test ffmpeg_audio_options --test ffmpeg_late_audio --test ffmpeg_inputs \
             --test ffmpeg_ogg --test ffmpeg_opus_matroska --test ffmpeg_strict \
+            --test ffmpeg_copied_video \
             --target-dir target/fallback
 
   # `coreav transcode` and the audio encoders on the ISO base media fixtures,
@@ -2618,7 +2619,7 @@ jobs:
       - uses: ./.github/actions/oracle-cache
       - run: scripts/install-ci-oracle-ffmpeg.sh "$RUNNER_TEMP/coreav-oracle-bin"
       - name: Test AV1 frame ownership and worker protocol
-        run: cargo test -p coreav-transcode --features svt-av1 --lib --test av1 --test av1_timeline --test av1_process --test contracts --locked
+        run: cargo test -p coreav-transcode --features svt-av1,input-capture --lib --test av1 --test av1_timeline --test av1_process --test contracts --locked
       - name: Build the opt-in sandboxed AV1 CLI
         env:
           SVT_AV1_PREFIX: ${{ runner.temp }}/svt-av1

@@ -1,20 +1,14 @@
 use crate::{
-    Error, Limits, NalHeader, Result, SliceHeader, params::Sps, reconstruction::RetainedPicture,
+    Error, Limits, NalHeader, Result, SliceHeader,
+    params::Sps,
+    reconstruction::{Reference as ResolvedReference, RetainedPicture},
 };
 use std::sync::{Arc, OnceLock};
 
 pub(crate) trait ReferenceProvider: Sync {
     fn reference(&self, identity: ReferenceIdentity) -> Result<&RetainedPicture>;
-    fn reference_info(&self, identity: ReferenceIdentity) -> Result<crate::PictureInfo> {
-        self.reference(identity).map(RetainedPicture::info)
-    }
-    fn read_reference(
-        &self,
-        identity: ReferenceIdentity,
-        support: crate::reconstruction::ReadSupport,
-    ) -> Result<crate::reconstruction::ReferenceRead<'_>> {
-        self.reference(identity)
-            .map(|picture| crate::reconstruction::ReferenceRead::new(picture, support))
+    fn resolve(&self, identity: ReferenceIdentity) -> Result<ResolvedReference<'_>> {
+        self.reference(identity).map(ResolvedReference::Complete)
     }
     fn dpb(&self) -> Option<&Dpb> {
         None
@@ -43,28 +37,13 @@ impl Publication {
         }
     }
 
-    pub(crate) fn reference_info(&self, identity: ReferenceIdentity) -> Result<crate::PictureInfo> {
+    pub(crate) fn resolve(&self, identity: ReferenceIdentity) -> Result<ResolvedReference<'_>> {
         match &self.rows {
-            Some(rows) => rows.info(identity, rows.generation()),
+            Some(rows) => Ok(ResolvedReference::Building(rows, identity)),
             None => self
                 .samples
                 .get()
-                .map(RetainedPicture::info)
-                .ok_or(Error::InvalidData("unavailable reference samples")),
-        }
-    }
-
-    pub(crate) fn read_reference(
-        &self,
-        identity: ReferenceIdentity,
-        support: crate::reconstruction::ReadSupport,
-    ) -> Result<crate::reconstruction::ReferenceRead<'_>> {
-        match &self.rows {
-            Some(rows) => rows.read(identity, rows.generation(), support),
-            None => self
-                .samples
-                .get()
-                .map(|picture| crate::reconstruction::ReferenceRead::new(picture, support))
+                .map(ResolvedReference::Complete)
                 .ok_or(Error::InvalidData("unavailable reference samples")),
         }
     }
@@ -464,7 +443,7 @@ impl Dpb {
         {
             if let Samples::Shared(publication) = &picture.samples {
                 if publication.rows.is_some() {
-                    publication.reference_info(identity)?;
+                    publication.resolve(identity)?.info()?;
                     return Ok(Arc::clone(publication));
                 }
             }

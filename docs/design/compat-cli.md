@@ -1233,7 +1233,9 @@ A command that encodes to MP4 runs when every selected stream, mapped or
 automatic, is of the first input: the pinned `ffmpeg` 9.0.2 then writes the
 file it writes with that input alone, and so does CoreAV, with the same
 options and refusals. Chapters in any input are refused, because `ffmpeg`
-takes them from any input. Encoding a stream of another input is refused.
+takes them from any input. Encoding a stream of another input is refused,
+except AAC beside one copied video stream
+([copied-video-aac-fallback.md](copied-video-aac-fallback.md)).
 
 An automatic copy, and any encode with several inputs, is refused when a
 selected stream lacks the default disposition: `ffmpeg` gives it to a stream

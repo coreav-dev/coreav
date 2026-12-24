@@ -459,6 +459,134 @@ fn threads_write_the_same_bytes() {
     }
 }
 
+/// A job of the pool starts after packets it did not decode, and a coupling
+/// channel can overlap with any of them: with none that had it, with one many
+/// jobs before, or with silence after a damaged packet.
+#[test]
+fn threads_write_the_same_bytes_when_coupling_channels_come_and_go() {
+    let info = esds(0x40, Some(&config(2, 1)), false);
+    let limits = Limits::default();
+    for seed in 1..=4 {
+        let mut frames = coupled_stream(3000, seed);
+        for damaged in [255, 256, 700, 1023] {
+            frames[damaged].truncate(3);
+        }
+        // One frame in 400 with the channels, so whole jobs lack them.
+        let mut rng = Rng(seed);
+        let sparse: Vec<_> = (0..3000)
+            .map(|i| match i % 400 {
+                0 => frames[i].clone(),
+                _ if i == 1500 => vec![0],
+                _ => frame(&mut rng, 1, false, false),
+            })
+            .collect();
+        for frames in [&frames, &sparse] {
+            let file = mp4(&info, frames);
+            let (one, bytes) = decode_with(&file, 1, &limits).unwrap();
+            for threads in [2, 3, 8] {
+                let (summary, other) = decode_with(&file, threads, &limits).unwrap();
+                assert_eq!(summary, one, "seed {seed}, {threads} threads");
+                assert!(other == bytes, "seed {seed}, {threads} threads");
+            }
+        }
+    }
+}
+
+/// Sixteen coupling channels, the last eight independently switched, in the
+/// first frame and in one more, at every place around the end of the second
+/// job: also when only a job's last packet needs an earlier job.
+#[test]
+fn threads_write_the_same_bytes_when_the_last_packet_of_a_job_needs_an_earlier_one() {
+    let info = esds(0x40, Some(&config(2, 1)), false);
+    let limits = Limits::default();
+    let mut rng = Rng(9);
+    let mut coupled = |channels: u32| {
+        let mut bits = Bits::default();
+        bits.put(0, 3); // ID_SCE
+        bits.put(0, 4);
+        ics(&mut bits, &mut rng, 0);
+        for tag in 0..channels {
+            bits.put(2, 3); // ID_CCE
+            bits.put(tag, 4);
+            bits.put(u32::from(tag >= 8), 1); // ind_sw_cce_flag
+            bits.put(0, 3 + 1 + 4); // one target: SCE 0
+            bits.put(1, 1); // cc_domain
+            bits.put(0, 1 + 2); // gain_element_sign, gain_element_scale
+            ics(&mut bits, &mut rng, 12);
+        }
+        bits.put(7, 3); // ID_END
+        bits.bytes
+    };
+    let (none, sixteen) = (coupled(0), coupled(16));
+    for place in 480..512 {
+        let mut frames = vec![none.clone(); 520];
+        frames[0].clone_from(&sixteen);
+        frames[place].clone_from(&sixteen);
+        let file = mp4(&info, &frames);
+        let (one, bytes) = decode_with(&file, 1, &limits).unwrap();
+        let (summary, other) = decode_with(&file, 2, &limits).unwrap();
+        assert_eq!(summary, one, "packet {place}");
+        assert!(other == bytes, "packet {place}");
+    }
+}
+
+/// A decoder takes coupling overlaps only of its own frame length: others
+/// leave it as it was, and the right ones then continue the stream.
+#[test]
+fn coupling_overlaps_of_another_frame_length_are_refused() {
+    use coreav_aac::{Config, Decoder, Error};
+    let limits = coreav_aac::Limits::default();
+    let long = config(2, 1);
+    let mut short = long.clone();
+    short[1] |= 4; // frameLengthFlag
+    let [long, short] = [long, short].map(|c| Config::parse(&c, &limits).unwrap());
+    assert_eq!([long.frame_length(), short.frame_length()], [1024, 960]);
+    let frames = coupled_stream(40, 1);
+    let decode = |config: &Config| {
+        let mut decoder = Decoder::new(config);
+        let mut out = vec![0.0; config.frame_length()];
+        for frame in &frames {
+            decoder.decode(frame, &mut out).unwrap();
+        }
+        (decoder, out)
+    };
+    let plain = frame(&mut Rng(1), 1, false, false);
+    let last = frames
+        .iter()
+        .rfind(|&frame| {
+            let mut decoder = Decoder::new(&long);
+            let mut out = vec![0.0; 1024];
+            decoder.decode(&plain, &mut out).unwrap();
+            decoder.pass_over();
+            decoder.decode(frame, &mut out) == Err(Error::PassedOver)
+        })
+        .unwrap();
+    let refused = Err(Error::Invalid("coupling overlaps of another frame length"));
+    for (own, other) in [(&long, &short), (&short, &long)] {
+        let (mut whole, mut expected) = decode(own);
+        let (before, mut out) = decode(own);
+        let wrong = decode(other).0;
+        let mut part = Decoder::new(own);
+        part.decode(&plain, &mut out).unwrap();
+        part.pass_over();
+        assert_eq!(part.take_over(wrong.coupling()), refused);
+        assert_eq!(part.decode(last, &mut out), Err(Error::PassedOver));
+        let mut merged = before.coupling().clone();
+        assert_eq!(merged.take_over(wrong.coupling()), refused);
+
+        part.reset();
+        part.set_position(40);
+        whole.set_position(40);
+        part.decode(&plain, &mut out).unwrap();
+        whole.decode(&plain, &mut expected).unwrap();
+        part.pass_over();
+        assert_eq!(part.take_over(&merged), Ok(()));
+        part.decode(last, &mut out).unwrap();
+        whole.decode(last, &mut expected).unwrap();
+        assert!(out == expected);
+    }
+}
+
 /// A sink that wants part of the output gets those samples of a whole
 /// decode: from a frame's first sample, its last, and around a damaged
 /// packet, on one thread, on several, and converted.

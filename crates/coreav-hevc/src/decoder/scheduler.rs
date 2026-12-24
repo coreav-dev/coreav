@@ -291,17 +291,8 @@ impl ReferenceProvider for ReadyReferences {
             .ok_or(Error::InvalidData("unavailable reference samples"))
     }
 
-    fn reference_info(&self, identity: ReferenceIdentity) -> Result<PictureInfo> {
-        self.publication(identity)?.reference_info(identity)
-    }
-
-    fn read_reference(
-        &self,
-        identity: ReferenceIdentity,
-        support: crate::reconstruction::ReadSupport,
-    ) -> Result<crate::reconstruction::ReferenceRead<'_>> {
-        self.publication(identity)?
-            .read_reference(identity, support)
+    fn resolve(&self, identity: ReferenceIdentity) -> Result<crate::reconstruction::Reference<'_>> {
+        self.publication(identity)?.resolve(identity)
     }
 }
 
@@ -340,16 +331,8 @@ impl ReferenceProvider for RasterReferences<'_> {
             .picture()
             .ok_or(Error::InvalidData("unavailable reference samples"))
     }
-    fn reference_info(&self, identity: ReferenceIdentity) -> Result<PictureInfo> {
-        self.publication(identity)?.reference_info(identity)
-    }
-    fn read_reference(
-        &self,
-        identity: ReferenceIdentity,
-        support: crate::reconstruction::ReadSupport,
-    ) -> Result<crate::reconstruction::ReferenceRead<'_>> {
-        self.publication(identity)?
-            .read_reference(identity, support)
+    fn resolve(&self, identity: ReferenceIdentity) -> Result<crate::reconstruction::Reference<'_>> {
+        self.publication(identity)?.resolve(identity)
     }
 }
 
@@ -1002,7 +985,11 @@ impl Scheduler {
             #[cfg(feature = "native-hevc-rows-private")]
             if self.rows().is_some_and(|rows| rows.plan.lag != 0)
                 && dpb.publication(identity.index).is_some_and(|publication| {
-                    publication.rows.is_some() && publication.reference_info(*identity).is_ok()
+                    publication.rows.is_some()
+                        && publication
+                            .resolve(*identity)
+                            .and_then(crate::reconstruction::Reference::info)
+                            .is_ok()
                 })
             {
                 continue;
