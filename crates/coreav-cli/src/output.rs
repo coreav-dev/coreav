@@ -448,43 +448,53 @@ pub(crate) enum PlaceError {
 }
 
 /// [`place`] for all of `outputs`, or for none: when one cannot be placed,
-/// those before it are taken back. A file that is to be replaced keeps a
-/// second name until all are placed, so it is never missing.
+/// those before it are taken back. A file that is replaced before the last
+/// one trades names with its replacement, so that it can trade back.
 pub(crate) fn place_all(outputs: &[Held]) -> Result<(), PlaceError> {
-    let mut old: Vec<Option<PathBuf>> = Vec::with_capacity(outputs.len());
-    let mut placed = 0;
+    let mut traded = Vec::with_capacity(outputs.len());
     let result = outputs.iter().enumerate().try_for_each(|(index, held)| {
         check_regular_file(&held.path)?;
-        let exists = std::fs::symlink_metadata(&held.path).is_ok();
-        let last = index + 1 == outputs.len();
-        old.push(if exists && held.force && !last {
-            let name = held_path(&held.path, free_number(&held.path, 0));
-            std::fs::hard_link(&held.path, &name)?;
-            Some(name)
+        let old = std::fs::symlink_metadata(&held.path)
+            .ok()
+            .filter(|_| held.force && index + 1 < outputs.len());
+        if let Some(old) = &old {
+            std::fs::set_permissions(&held.file, kept_permissions(old))?;
+            trade_names(&held.file, &held.path)?;
         } else {
-            None
-        });
-        put(&held.file, &held.path, held.force)?;
-        placed = index + 1;
+            put(&held.file, &held.path, held.force)?;
+        }
+        traded.push(old.is_some());
         Ok(())
     });
+    let Err(error) = result else {
+        return Ok(());
+    };
     let mut undone = Ok(());
-    for (index, (held, old)) in outputs.iter().zip(&old).enumerate() {
-        let taken_back = match (&result, old) {
-            (Err(_), Some(old)) if index < placed => std::fs::rename(old, &held.path),
-            (Err(_), None) if index < placed => std::fs::remove_file(&held.path),
-            (_, Some(old)) => {
-                let _ = std::fs::remove_file(old);
-                Ok(())
-            }
-            (_, None) => Ok(()),
-        };
-        undone = undone.and(taken_back);
+    for (held, traded) in outputs.iter().zip(traded) {
+        undone = undone.and(if traded {
+            trade_names(&held.file, &held.path)
+        } else {
+            std::fs::remove_file(&held.path)
+        });
     }
-    match (result, undone) {
-        (Ok(()), _) => Ok(()),
-        (Err(error), Ok(())) => Err(PlaceError::Undone(error)),
-        (Err(error), Err(_)) => Err(PlaceError::Partial(error)),
+    Err(match undone {
+        Ok(()) => PlaceError::Undone(error),
+        Err(_) => PlaceError::Partial(error),
+    })
+}
+
+/// Gives each of two files the other's name in one step, where the system and
+/// the file system can.
+fn trade_names(a: &Path, b: &Path) -> std::io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        renameat_with(CWD, a, CWD, b, RenameFlags::EXCHANGE).map_err(std::io::Error::from)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (a, b);
+        Err(std::io::ErrorKind::Unsupported.into())
     }
 }
 

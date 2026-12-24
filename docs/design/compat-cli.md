@@ -1515,12 +1515,12 @@ FFmpeg would overwrite the source.
 
 That holds while the outputs are moved into place too (`output::place_all`).
 A move can fail after another succeeded, for example onto a file whose access
-list denies deletion, which FFmpeg can still overwrite. A replaced file
-therefore keeps a second, hidden name until the last move, and a failure puts
-it back and removes the outputs that replaced nothing. A file system without
-hard links refuses such a replacement before the first move. Only when putting
-a file back fails too does the command end with exit status 3 and some outputs
-written. A temporary name that is taken is passed over, never reused. A
+list denies deletion, which FFmpeg can still overwrite. A file replaced before
+the last move therefore trades names with its replacement in one step. After a
+failure they trade back, and the outputs that replaced nothing are removed.
+Where names can't be traded, on Windows and on some file systems, a command
+that would replace such a file is refused. Only when taking an output back
+fails too does the command end with exit status 3 and some outputs written. A temporary name that is taken is passed over, never reused. A
 process that is killed leaves its hidden files, finished outputs among them;
 before the moves it has touched no destination.
 
