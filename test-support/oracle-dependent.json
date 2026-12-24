@@ -165,6 +165,11 @@
   "crates/coreav-cli/tests/ffmpeg_pcm.rs": [
     "aac_raw_output_refuses_with_exact_pinned_fallback"
   ],
+  "crates/coreav-cli/tests/ffmpeg_strict.rs": [
+    "strict_experimental_leaves_encodes_unchanged",
+    "strict_experimental_refuses_stereo_and_spherical_video",
+    "strict_refusals_preserve_destinations"
+  ],
   "crates/coreav-cli/tests/ffmpeg_video_quality.rs": [
     "h264_video_quality_is_ignored",
     "video_quality_refusals_preserve_destinations"

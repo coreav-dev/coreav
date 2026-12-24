@@ -156,13 +156,15 @@ pub struct Settings {
 /// Picture quantization policy. Neither mode promises a bitrate or size cap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RateMode {
-    /// Use this luma QP, from 10 through 51, for I and P pictures, and four
-    /// more, at most 51, for B pictures.
+    /// Use this luma QP, from 10 through 51, for P pictures and for the
+    /// pictures of [`Gop::AllIntra`]; four to six more, at most 51, for B
+    /// pictures; and three less, at least 10, for other I pictures, unless the
+    /// picture would then pass a size limit.
     FixedQp(u8),
     /// Use this quality value, from 10 through 51, as the neutral P-picture QP.
     /// Lower values request finer quantization; 10 is not lossless.
-    /// Source activity and I-picture preference adjust QP from -1 through +2.
-    /// B pictures add four, at most 51.
+    /// Source activity adjusts it from -1 through +2; I and B pictures then
+    /// differ from P pictures as with [`RateMode::FixedQp`].
     Crf(u8),
 }
 
@@ -733,7 +735,14 @@ impl Encoder {
             None
         };
         let middle = self.pyramid() && held.len() == 3;
-        let coded = self.code(anchor, look, index, held, store.as_mut(), middle);
+        let mut code =
+            |compact| self.code((anchor, compact), look, index, held, store.as_mut(), middle);
+        let coded = match code(false) {
+            Err(Error::MacroblockLimit | Error::Limit | Error::Coefficient | Error::Syntax) => {
+                code(true)
+            }
+            coded => coded,
+        };
         match coded {
             Ok((units, (bytes, frame_num), (planes, motion), kept)) => {
                 self.bytes = bytes;
@@ -765,11 +774,13 @@ impl Encoder {
     /// spare reconstruction planes and `anchor`'s motion. With `middle`,
     /// the middle picture of `held` is coded first as a reference picture,
     /// and each outer picture is predicted from it and from the reference
-    /// picture on its other side.
+    /// picture on its other side. With `compact`, intra macroblocks are
+    /// decided for size, and an I picture keeps the QP it has in a sequence
+    /// of I pictures alone.
     #[allow(clippy::type_complexity)]
     fn code(
         &mut self,
-        anchor: Picture<'_>,
+        (anchor, compact): (Picture<'_>, bool),
         look: &Held,
         index: u64,
         held: &[Held],
@@ -818,7 +829,17 @@ impl Encoder {
             id: self.next_idr_id,
             frame_num: if idr { 0 } else { self.next_frame_num },
             order: order(index)?,
-            qp: crate::rate::picture_qp(self.settings.rate_mode, anchor.y, idr, 0)?,
+            qp: crate::rate::picture_qp(
+                self.settings.rate_mode,
+                anchor.y,
+                interval == 1 || (idr && compact),
+                if idr && interval > 1 && !compact {
+                    crate::rate::I_QP_OFFSET
+                } else {
+                    0
+                },
+            )?,
+            compact,
         };
         let hints = if !idr && self.reorders() != 0 {
             Some(self.hints(&look.lowres, &look.forward, &[])?)
@@ -895,6 +916,7 @@ impl Encoder {
                                 crate::rate::OUTER_QP_OFFSET
                             },
                         )?,
+                        compact,
                     })
                 };
             let input = self.view(centre)?;
@@ -1023,6 +1045,7 @@ impl Encoder {
                             false,
                             crate::rate::B_QP_OFFSET,
                         )?,
+                        compact,
                     },
                     refs,
                     distances: [1; REFERENCES],

@@ -6,7 +6,7 @@ The interpolator initializes an eight-by-64 `i32` row ring for each prediction b
 
 An additive checked kernel entry point accepts at least 512 mutable `i32` samples. The existing entry points keep their local initialized scratch and their error behavior. The new entry point uses only the first 512 samples; column indices and boundary source samples remain local. A flat ring row starts at `(logical_row % 8) * 64` and its active extent is the prediction width.
 
-The decoder's existing residual vector has 1,024 samples. Inter prediction runs before transform reconstruction and borrows that vector only during one synchronous kernel call. Before any later residual read, coded transforms write the full active residual through `inverse_residual`, and uncoded transforms fill that active extent with zero. Interpolation therefore cannot replace a live residual value. A mutable borrow prevents simultaneous predictor or worker use of the same storage.
+The decoder's existing residual vector has 1,024 samples. Inter prediction runs before transform reconstruction and borrows that vector only during one synchronous kernel call. Transforms add their residual straight into the picture and never read that vector. Interpolation therefore cannot replace a live residual value. A mutable borrow prevents simultaneous predictor or worker use of the same storage.
 
 For every output row, the existing `next_row < y + row_count` loop writes every required horizontal row before the vertical pass reads it. A reused ring may contain arbitrary values elsewhere: filtering reads only the current prediction width, and each row is replaced before its slot is reused. Integer and horizontal-only paths keep their existing row copy. No numerical operation is deleted.
 

@@ -148,6 +148,17 @@ class Tiers(unittest.TestCase):
         self.assertEqual(sum('--threads 1,2,8' in c for c in commands), 2)
         self.assertIn('cargo clippy -p coreav-h264 --no-default-features --all-targets -- -D warnings', json.dumps(full))
 
+    def test_the_merge_queue_compiles_the_native_hevc_unit_tests(self):
+        self.assertIn('check', self.ci['jobs']['ci-report']['needs'])
+        check = self.ci['jobs']['check']
+        self.assertNotIn('continue-on-error', check)
+        for command in (
+                'cargo clippy -p coreav-hevc -p coreav-kernels-hevc -p coreav-backend-hevc'
+                ' --features native-hevc,test-support --all-targets -- -D warnings',
+                'cargo clippy -p coreav-cli --no-default-features --features cli,native-hevc --all-targets -- -D warnings'):
+            self.assertIn({'run': command}, check['steps'],
+                          'a step of `check` must hold only this command, with no condition or other key')
+
     def test_shared_fixtures_are_produced_once_and_consumed_without_generation(self):
         for name in ('isobmff-fixtures', 'isobmff-command-compat'):
             job = self.ci['jobs'][name]

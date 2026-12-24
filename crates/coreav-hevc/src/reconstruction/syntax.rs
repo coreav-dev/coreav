@@ -1826,30 +1826,25 @@ impl Walker<'_, '_, '_> {
                 )
             };
             let qp = component_qp(self.frame.qp.current, offset, chroma_offset)?;
-            kernels::inverse_residual(
-                Reconstruction {
-                    depth: self.frame.depth,
-                    transform,
-                    qp,
-                },
-                Block::new(&self.frame.scratch.coefficients, side, size)?,
-                self.frame
-                    .scratch
-                    .scaling
-                    .factors(lists, block.area.log2, matrix)?,
-                BlockMut::new(&mut self.frame.scratch.residual, side, size)?,
-            )?;
-        }
-        if block.coded {
+            let factors = self
+                .frame
+                .scratch
+                .scaling
+                .factors(lists, block.area.log2, matrix)?;
             let plane = self
                 .frame
                 .planes
                 .get_mut(block.component)
                 .and_then(|plane| plane.get_mut(dest..))
                 .ok_or(Error::InvalidData("intra_sample_address"))?;
-            kernels::add_residual_in_place(
-                self.frame.depth,
-                Block::new(&self.frame.scratch.residual, side, size)?,
+            kernels::reconstruct_residual(
+                Reconstruction {
+                    depth: self.frame.depth,
+                    transform,
+                    qp,
+                },
+                Block::new(&self.frame.scratch.coefficients, side, size)?,
+                lists.map(|_| factors),
                 BlockMut::new(plane, width, size)?,
             )?;
         }

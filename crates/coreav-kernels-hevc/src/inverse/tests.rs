@@ -165,6 +165,13 @@ fn every_invalid_main10_prediction_position_preserves_the_whole_output() {
     }
 }
 
+fn store<const N: usize>(output: &mut [i32]) -> impl FnMut(usize, &[i32]) -> Result<(), Error> {
+    |y, residuals| {
+        output[y * N..][..N].copy_from_slice(residuals);
+        Ok(())
+    }
+}
+
 fn compare_mirrored<const N: usize>(matrix: &[[i32; N]; N], next: &mut impl FnMut() -> u64) {
     let size = BlockSize::new(N).unwrap();
     for case in 0..300 {
@@ -200,7 +207,7 @@ fn compare_mirrored<const N: usize>(matrix: &[[i32; N]; N], next: &mut impl FnMu
             matrix,
             coefficients,
             &scaling,
-            BlockMut::new(&mut direct, N, size).unwrap(),
+            store::<N>(&mut direct),
         )
         .unwrap();
         multiply::<N, true>(
@@ -208,7 +215,7 @@ fn compare_mirrored<const N: usize>(matrix: &[[i32; N]; N], next: &mut impl FnMu
             matrix,
             coefficients,
             &scaling,
-            BlockMut::new(&mut folded, N, size).unwrap(),
+            store::<N>(&mut folded),
         )
         .unwrap();
         assert_eq!(direct, folded, "size {N} case {case}");
@@ -236,6 +243,62 @@ fn generator(mut seed: u64) -> impl FnMut() -> u64 {
         seed ^= seed << 17;
         seed
     }
+}
+
+/// Compares both reconstruction paths with the separate inverse and addition.
+fn compare_reconstruction(
+    config: Reconstruction,
+    coefficients: Block<'_, i16>,
+    scaling: Option<&[u8]>,
+    samples: &[u16],
+    stride: usize,
+) {
+    let size = coefficients.size;
+    let n = size.side();
+    let mut residual = std::vec![0; n * n];
+    let mut expected = samples.to_vec();
+    let reference = inverse_residual(
+        config,
+        coefficients,
+        scaling.unwrap_or(&[16; 32 * 32]),
+        BlockMut::new(&mut residual, n, size).unwrap(),
+    )
+    .and_then(|()| {
+        add_residual(
+            config.depth,
+            Block::new(samples, stride, size).unwrap(),
+            Block::new(&residual, n, size).unwrap(),
+            BlockMut::new(&mut expected, stride, size).unwrap(),
+        )
+    });
+    for reconstruct in [reconstruct_residual, reconstruct_residual_scalar] {
+        let mut actual = samples.to_vec();
+        let output = BlockMut::new(&mut actual, stride, size).unwrap();
+        assert_eq!(
+            reconstruct(config, coefficients, scaling, output),
+            reference,
+            "size {n} {config:?}"
+        );
+        assert_eq!(actual, expected, "size {n} {config:?}");
+    }
+}
+
+fn prediction(
+    next: &mut impl FnMut() -> u64,
+    n: usize,
+    stride: usize,
+    depth: BitDepth,
+) -> Vec<u16> {
+    let max = depth.max_sample();
+    let mut samples = std::vec![u16::MAX; (n - 1) * stride + n];
+    for row in samples.chunks_mut(stride) {
+        row[..n].fill_with(|| match next() % 4 {
+            0 => 0,
+            1 => max,
+            _ => next() as u16 & max,
+        });
+    }
+    samples
 }
 
 #[test]
@@ -280,98 +343,8 @@ fn automatic_inverse_matches_scalar_for_every_size_depth_qp_and_density() {
             qp: (next() % (52 + 6 * u64::from(depth.bits() - 8))) as u8,
         };
         let block = Block::new(&coefficients, coefficient_stride, size).unwrap();
-        let mut automatic = std::vec![i32::MIN; (n - 1) * output_stride + n];
-        let mut scalar = automatic.clone();
-        inverse_residual(
-            config,
-            block,
-            &scaling,
-            BlockMut::new(&mut automatic, output_stride, size).unwrap(),
-        )
-        .unwrap();
-        inverse_residual_scalar(
-            config,
-            block,
-            &scaling,
-            BlockMut::new(&mut scalar, output_stride, size).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(automatic, scalar, "case {case} size {n} {config:?}");
-    }
-}
-
-#[test]
-fn automatic_add_matches_scalar_and_in_place_add() {
-    let mut next = generator(0x2545_f491_4f6c_dd1d);
-    for case in 0..4000 {
-        let n = [4, 8, 16, 32][case % 4];
-        let size = BlockSize::new(n).unwrap();
-        let depth = BitDepth::new(if case % 2 == 0 { 8 } else { 10 }).unwrap();
-        let max = depth.max_sample();
-        let stride = n + (next() % 3) as usize;
-        let len = (n - 1) * stride + n;
-        let mut prediction = std::vec![u16::MAX; len];
-        let mut residual = std::vec![i32::MIN; len];
-        for y in 0..n {
-            for x in 0..n {
-                prediction[y * stride + x] = (next() % (u64::from(max) + 1)) as u16;
-                residual[y * stride + x] = match next() % 4 {
-                    0 => next() as i32,
-                    1 => [i32::MIN, i32::MAX, -65537, 65537][(next() % 4) as usize],
-                    _ => (next() % 2048) as i32 - 1024,
-                };
-            }
-        }
-        if case % 5 == 0 {
-            let y = (next() % n as u64) as usize;
-            let x = (next() % n as u64) as usize;
-            prediction[y * stride + x] = max + 1 + (next() % 100) as u16;
-        }
-        let prediction_block = Block::new(&prediction, stride, size).unwrap();
-        let residual_block = Block::new(&residual, stride, size).unwrap();
-        let mut automatic = std::vec![7u16; len];
-        let mut scalar = automatic.clone();
-        let first = add_residual(
-            depth,
-            prediction_block,
-            residual_block,
-            BlockMut::new(&mut automatic, stride, size).unwrap(),
-        );
-        let second = add_residual_scalar(
-            depth,
-            prediction_block,
-            residual_block,
-            BlockMut::new(&mut scalar, stride, size).unwrap(),
-        );
-        assert_eq!((first, &automatic), (second, &scalar), "case {case}");
-        let mut in_place = prediction.clone();
-        let mut in_place_scalar = prediction.clone();
-        let third = add_residual_in_place(
-            depth,
-            residual_block,
-            BlockMut::new(&mut in_place, stride, size).unwrap(),
-        );
-        let fourth = add_residual_in_place_scalar(
-            depth,
-            residual_block,
-            BlockMut::new(&mut in_place_scalar, stride, size).unwrap(),
-        );
-        assert_eq!(
-            (third, &in_place),
-            (fourth, &in_place_scalar),
-            "case {case}"
-        );
-        assert_eq!(third, first);
-        if first.is_ok() {
-            for y in 0..n {
-                assert_eq!(
-                    in_place[y * stride..y * stride + n],
-                    automatic[y * stride..y * stride + n]
-                );
-            }
-        } else {
-            assert_eq!(in_place, prediction);
-        }
+        let samples = prediction(&mut next, n, output_stride, depth);
+        compare_reconstruction(config, block, Some(&scaling), &samples, output_stride);
     }
 }
 
@@ -466,36 +439,74 @@ fn automatic_inverse_matches_scalar_on_saturating_patterns_offsets_and_every_qp(
                             .copy_from_slice(&levels[y * n..][..n]);
                     }
                     let output_stride = n + (next() % 4) as usize;
-                    let output_offset = (next() % 4) as usize;
-                    let sentinel = next() as i32;
-                    let mut automatic =
-                        std::vec![sentinel; output_offset + (n - 1) * output_stride + n + 2];
-                    let mut scalar = automatic.clone();
+                    let samples = prediction(&mut next, n, output_stride, depth);
                     let config = Reconstruction {
                         depth,
                         transform,
                         qp,
                     };
                     let block = Block::new(&coefficients[offset..], stride, size).unwrap();
-                    assert_eq!(
-                        inverse_residual(
-                            config,
-                            block,
-                            &scaling,
-                            BlockMut::new(&mut automatic[output_offset..], output_stride, size)
-                                .unwrap(),
-                        ),
-                        inverse_residual_scalar(
-                            config,
-                            block,
-                            &scaling,
-                            BlockMut::new(&mut scalar[output_offset..], output_stride, size)
-                                .unwrap(),
-                        )
-                    );
-                    assert_eq!(automatic, scalar, "size {n} {config:?} kind {kind}");
+                    compare_reconstruction(config, block, Some(&scaling), &samples, output_stride);
                 }
             }
         }
+    }
+}
+
+#[test]
+fn reconstruction_matches_the_scalar_transform_followed_by_the_scalar_add() {
+    let mut next = generator(0x9e37_79b9_7f4a_7c15);
+    for case in 0..24_000 {
+        let n = [4, 8, 16, 32][case % 4];
+        let size = BlockSize::new(n).unwrap();
+        let depth = BitDepth::new(if next() % 2 == 0 { 8 } else { 10 }).unwrap();
+        let transform = match next() % 8 {
+            0 if n == 4 => InverseTransform::Skip,
+            1 | 2 if n == 4 => InverseTransform::IntraLumaDst4,
+            3 => InverseTransform::Bypass,
+            _ => InverseTransform::Dct,
+        };
+        let dst = transform == InverseTransform::IntraLumaDst4;
+        let levels = match next() % 4 {
+            0 => adversarial_levels(&mut next, n, case / 4 % 7, dst),
+            1 => {
+                let mut levels = std::vec![0; n * n];
+                levels[0] = next() as i16 >> (next() % 16);
+                levels
+            }
+            _ => {
+                let reach = 1 + (next() % n as u64) as usize;
+                let mut levels = std::vec![0; n * n];
+                for _ in 0..1 + next() % 12 {
+                    let (x, y) = (next() as usize % reach, next() as usize % reach);
+                    levels[y * n + x] = next() as i16 >> (next() % 16);
+                }
+                levels
+            }
+        };
+        let listed = next() % 3 == 0;
+        let mut scaling = std::vec![16u8; n * n];
+        if listed {
+            scaling.fill_with(|| 1 + (next() % 255) as u8);
+            if next() % 50 == 0 {
+                scaling[next() as usize % (n * n)] = 0;
+            }
+        }
+        let limit = 52 + 6 * u64::from(depth.bits() - 8);
+        let config = Reconstruction {
+            depth,
+            transform,
+            qp: (next() % (limit + u64::from(next() % 50 == 0))) as u8,
+        };
+        let coefficients = Block::new(&levels, n, size).unwrap();
+        let max = depth.max_sample();
+        let stride = n + (next() % 3) as usize;
+        let mut samples = prediction(&mut next, n, stride, depth);
+        if next() % 20 == 0 {
+            let (x, y) = (next() as usize % n, next() as usize % n);
+            samples[y * stride + x] = (max + 1) << (next() % 6);
+        }
+        let scaling = listed.then_some(&scaling[..]);
+        compare_reconstruction(config, coefficients, scaling, &samples, stride);
     }
 }
