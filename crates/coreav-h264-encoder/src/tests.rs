@@ -1963,7 +1963,7 @@ fn a_b_picture_whose_cabac_macroblock_exceeds_the_limit_is_coded_with_cavlc() {
     assert_eq!(decoded_pictures(&nals), expected);
 }
 
-fn decoded_pictures(nals: &[Vec<u8>]) -> Vec<Vec<u8>> {
+pub(crate) fn decoded_pictures(nals: &[Vec<u8>]) -> Vec<Vec<u8>> {
     let mut decoder =
         coreav_h264::Decoder::with_kernels(coreav_h264::Scalar, coreav_h264::Limits::default())
             .with_mode(coreav_h264::Mode::EveryPicture);
@@ -2418,6 +2418,85 @@ fn a_failed_split_of_a_waiting_run_changes_no_sequence_state() {
         }
     }
     assert!(splits > 0);
+}
+
+#[test]
+fn a_longer_b_run_with_a_picture_past_the_access_unit_limit_is_coded_as_shorter_ones() {
+    // Each picture has one more new macroblock in its top row.
+    let mut frames = changing_frames(&[Step::Cut]);
+    let new = frames.pop().unwrap();
+    for t in 1..5 {
+        let mut frame = frames[0].clone();
+        for y in 0..16 {
+            frame[y * 96..y * 96 + t * 16].copy_from_slice(&new[y * 96..y * 96 + t * 16]);
+        }
+        frames.push(frame);
+    }
+    let size = |unit: &AccessUnit| unit.nals.iter().map(Vec::len).sum::<usize>();
+    let order = |units: &[AccessUnit]| units.iter().map(|u| u.presentation).collect::<Vec<_>>();
+    // Inside the sequence, before an IDR picture, at the frame limit and in `finish`.
+    for (interval, most, count, longer, shorter) in [
+        (32, 32, 5, &[4, 2, 1, 3][..], &[2, 1][..]),
+        (5, 32, 5, &[4, 2, 1, 3], &[2, 1, 4, 3]),
+        (32, 5, 5, &[4, 2, 1, 3], &[2, 1, 4, 3]),
+        (32, 32, 4, &[3, 1, 2], &[2, 1, 3]),
+    ] {
+        let mut s = settings(96, 64, 26);
+        s.gop = Gop::Fixed {
+            idr_interval: interval,
+        };
+        let limits = Limits {
+            frames: most,
+            ..Limits::default()
+        };
+        // Every picture but the last call's is coded or held first.
+        let start = || {
+            let mut encoder = Encoder::with_threads(s, limits, 2).unwrap();
+            let mut units = Vec::new();
+            for raw in &frames[..4] {
+                units.extend(encoder.encode(raw_picture(raw, 96, 64)).unwrap());
+            }
+            assert_eq!(units.len(), 1);
+            (encoder, units)
+        };
+        let call = |encoder: &mut Encoder| match frames[..count].get(4) {
+            Some(raw) => encoder.encode(raw_picture(raw, 96, 64)),
+            None => encoder.finish(),
+        };
+        let expected = call(&mut start().0).unwrap();
+        assert_eq!(order(&expected), longer);
+        let largest = size(&expected[0]);
+        let (mut fits, mut refused) = (0, 0);
+        for limit in (largest / 4..largest).rev().step_by(16) {
+            let (mut encoder, mut units) = start();
+            encoder.limits.access_unit_bytes = limit;
+            let coded = call(&mut encoder);
+            encoder.limits.access_unit_bytes = limits.access_unit_bytes;
+            let Ok(coded) = coded else {
+                refused += 1;
+                let retried = call(&mut encoder).unwrap();
+                for (a, b) in retried.iter().zip(&expected) {
+                    assert_eq!(a.nals, b.nals);
+                    assert_eq!(a.reconstruction, b.reconstruction);
+                }
+                continue;
+            };
+            assert_eq!(refused, 0, "a lower limit than a refused one fits");
+            assert_eq!(order(&coded), shorter);
+            fits += 1;
+            assert!(coded.iter().all(|unit| size(unit) <= limit));
+            units.extend(coded);
+            units.extend(encoder.finish().unwrap());
+            let nals: Vec<_> = units.iter().flat_map(|unit| unit.nals.clone()).collect();
+            units.sort_by_key(|unit| unit.presentation);
+            let decoded = decoded_pictures(&nals);
+            assert_eq!(decoded.len(), count);
+            for (decoded, unit) in decoded.iter().zip(&units) {
+                assert_eq!(decoded, &unit.reconstruction);
+            }
+        }
+        assert!(fits > 0 && refused > 0);
+    }
 }
 
 #[test]

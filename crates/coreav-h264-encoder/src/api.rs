@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use crate::{bits::Bits, codec, lookahead::Lowres, syntax};
+use std::sync::Arc;
 
 /// A bounded encoding failure. No access unit is returned on failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -329,6 +330,15 @@ impl Held {
         self.change = Change::new(self.lowres.costs(anchor, &self.forward)?);
         Ok(())
     }
+
+    fn duplicate(&self) -> Result<Self> {
+        Ok(Self {
+            samples: duplicate(&self.samples)?,
+            lowres: self.lowres.duplicate()?,
+            forward: duplicate(&self.forward)?,
+            change: self.change,
+        })
+    }
 }
 
 /// How much a picture changed from the last reference picture, from the
@@ -367,12 +377,12 @@ pub struct Encoder {
     pub(crate) coded_width: usize,
     pub(crate) coded_height: usize,
     /// The last I or P picture and its output position.
-    pub(crate) reference: Option<codec::Reference>,
+    pub(crate) reference: Option<Arc<codec::Reference>>,
     reference_at: u64,
     /// The other reference pictures the decoder holds, in decoding order,
     /// with their output positions. The middle B picture of the last run,
     /// when it is a reference picture, is the last of them.
-    older: Vec<(codec::Reference, u64)>,
+    older: Vec<(Arc<codec::Reference>, u64)>,
     spare_references: Vec<codec::Reference>,
     /// The decoded picture buffer holds the middle B picture of the last
     /// run, a reference picture the next P picture releases.
@@ -510,7 +520,7 @@ impl Encoder {
             }
         }
         if !last && self.splits(current.change) {
-            return self.split(picture, current);
+            return self.hold_and_split(picture, current);
         }
         if last || self.held.len() >= self.longest(current.change) {
             let mut run = std::mem::take(&mut self.held);
@@ -525,15 +535,28 @@ impl Encoder {
                     Ok(units)
                 }
                 Err(error) => {
+                    let divides = self.divides(run.len(), error);
                     self.held = run;
-                    Err(error)
+                    if !divides {
+                        Err(error)
+                    } else if last {
+                        self.divide(next, Some((picture, current)))
+                    } else {
+                        self.hold_and_split(picture, current)
+                    }
                 }
             };
         }
+        self.hold(picture, current)?;
+        Ok(Vec::new())
+    }
+
+    /// Holds `picture` behind the pictures waiting, in `current`.
+    fn hold(&mut self, picture: Picture<'_>, current: &mut Held) -> Result<()> {
         self.copy(picture, &mut current.samples)?;
         self.held.try_reserve(1).map_err(|_| Error::Allocation)?;
         self.held.push(std::mem::take(current));
-        Ok(Vec::new())
+        Ok(())
     }
 
     /// Whether the next picture, which changed by `change` from the last
@@ -566,18 +589,31 @@ impl Encoder {
             && (self.moves(change) || (held >= most && change != Change::Slight))
     }
 
-    /// Codes the first pictures held, as many B pictures as the last coded
-    /// group allows and the reference picture after them, and holds `picture`
-    /// behind the others.
-    fn split(&mut self, picture: Picture<'_>, current: &mut Held) -> Result<Vec<AccessUnit>> {
-        self.copy(picture, &mut current.samples)?;
+    /// Holds `picture` and codes the first group of the pictures held.
+    fn hold_and_split(
+        &mut self,
+        picture: Picture<'_>,
+        current: &mut Held,
+    ) -> Result<Vec<AccessUnit>> {
+        self.hold(picture, current)?;
+        let units = self.split(self.frames + 1);
+        if units.is_err()
+            && let Some(held) = self.held.pop()
+        {
+            *current = held;
+        }
+        units
+    }
+
+    /// Codes the first two of the pictures held, which end before output
+    /// position `end`, as a B picture and the reference picture after it. The
+    /// others stay held.
+    fn split(&mut self, end: u64) -> Result<Vec<AccessUnit>> {
         let mut held = std::mem::take(&mut self.held);
-        let run = self.run;
-        let index = self.frames - held.len() as u64 + run as u64;
+        let index = end - held.len() as u64 + 1;
         let coded = (|| {
-            let (first, rest) = held.split_at_checked(run + 1).ok_or(Error::Internal)?;
+            let (first, rest) = held.split_at_checked(2).ok_or(Error::Internal)?;
             let (anchor, b) = first.split_last().ok_or(Error::Internal)?;
-            current.follow(&anchor.lowres)?;
             let mut followed = Vec::new();
             followed
                 .try_reserve_exact(rest.len())
@@ -594,17 +630,14 @@ impl Encoder {
         match coded {
             Ok((units, followed)) => {
                 self.learn(&units);
-                for (at, mut coded) in held.drain(..=run).enumerate() {
-                    if at == run {
-                        std::mem::swap(&mut self.anchor, &mut coded.lowres);
-                    }
+                for mut coded in held.drain(..2) {
+                    std::mem::swap(&mut self.anchor, &mut coded.lowres);
                     self.recycle(coded);
                 }
                 for (held, (forward, change)) in held.iter_mut().zip(followed) {
                     held.forward = forward;
                     held.change = change;
                 }
-                held.push(std::mem::take(current));
                 self.held = held;
                 Ok(units)
             }
@@ -613,6 +646,73 @@ impl Encoder {
                 Err(error)
             }
         }
+    }
+
+    /// Whether a group of `b` B pictures that failed with `error` is coded as
+    /// shorter groups instead: one of its pictures is too large, and a
+    /// reference picture closer to the one before costs less. Near the end
+    /// of the sequence's byte limit, that limit may be the cause, and
+    /// shorter groups do not help.
+    fn divides(&self, b: usize, error: Error) -> bool {
+        let left = self.limits.total_bytes.saturating_sub(self.bytes);
+        b > 1 && too_large(error) && left / (b as u64 + 1) >= self.limits.access_unit_bytes as u64
+    }
+
+    /// Codes the pictures held and then `newest`, which end before output
+    /// position `end`, as two groups, because as one they pass a size limit
+    /// and no later call can code the rest. The groups are coded by a copy
+    /// of the sequence state, which replaces it only when both succeed.
+    fn divide(
+        &mut self,
+        end: u64,
+        newest: Option<(Picture<'_>, &mut Held)>,
+    ) -> Result<Vec<AccessUnit>> {
+        let mut copy = self.duplicate()?;
+        if let Some((picture, current)) = newest {
+            copy.hold(picture, current)?;
+        }
+        let mut units = copy.split(end)?;
+        let rest = copy.flush(end)?;
+        units
+            .try_reserve(rest.len())
+            .map_err(|_| Error::Allocation)?;
+        units.extend(rest);
+        *self = copy;
+        Ok(units)
+    }
+
+    /// A copy of the sequence state that shares the reference pictures and
+    /// takes the spare buffers.
+    fn duplicate(&mut self) -> Result<Self> {
+        let mut older = Vec::new();
+        older
+            .try_reserve(REFERENCES)
+            .map_err(|_| Error::Allocation)?;
+        older.extend(
+            self.older
+                .iter()
+                .map(|(store, at)| (Arc::clone(store), *at)),
+        );
+        let mut held = Vec::new();
+        held.try_reserve(B_PICTURES + 1)
+            .map_err(|_| Error::Allocation)?;
+        for picture in &self.held {
+            held.push(picture.duplicate()?);
+        }
+        Ok(Self {
+            reference: self.reference.clone(),
+            older,
+            previous_motion: duplicate(&self.previous_motion)?,
+            held,
+            anchor: self.anchor.duplicate()?,
+            spare_references: std::mem::take(&mut self.spare_references),
+            spare_planes: std::mem::take(&mut self.spare_planes),
+            spare_decisions: std::mem::take(&mut self.spare_decisions),
+            spare_motion: std::mem::take(&mut self.spare_motion),
+            spare_coded: std::mem::take(&mut self.spare_coded),
+            spare_held: std::mem::take(&mut self.spare_held),
+            ..*self
+        })
     }
 
     /// Sets the length of the next run from the access units of a coded
@@ -659,6 +759,18 @@ impl Encoder {
     /// units in decoding order. Later pictures continue the sequence. A
     /// failed call changes no sequence state.
     pub fn finish(&mut self) -> Result<Vec<AccessUnit>> {
+        let end = self.frames;
+        match self.flush(end) {
+            Err(error) if self.divides(self.held.len().saturating_sub(1), error) => {
+                self.divide(end, None)
+            }
+            units => units,
+        }
+    }
+
+    /// Codes the pictures held, which end before output position `end`, as
+    /// one group.
+    fn flush(&mut self, end: u64) -> Result<Vec<AccessUnit>> {
         let mut run = std::mem::take(&mut self.held);
         let Some(anchor) = run.pop() else {
             self.held = run;
@@ -666,7 +778,7 @@ impl Encoder {
         };
         let coded = (|| {
             let view = self.view(&anchor)?;
-            self.group(view, &anchor, self.frames - 1, &run)
+            self.group(view, &anchor, end - 1, &run)
         })();
         match coded {
             Ok(units) => {
@@ -772,19 +884,21 @@ impl Encoder {
             }
             self.older.extend(previous);
         }
-        let mut slide = |older: &mut Vec<(codec::Reference, u64)>, keep: usize| {
+        let mut slide = |older: &mut Vec<(Arc<codec::Reference>, u64)>, keep: usize| {
             let excess = older.len().saturating_sub(keep);
             dropped.extend(older.drain(..excess));
         };
         slide(&mut self.older, capacity.saturating_sub(1));
         if let Some(middle) = middle {
             slide(&mut self.older, capacity.saturating_sub(2));
-            self.older.push(middle);
+            self.older.push((Arc::new(middle.0), middle.1));
         }
-        self.reference = anchor;
+        self.reference = anchor.map(Arc::new);
         self.reference_at = index;
         for (store, _) in dropped {
-            if self.spare_references.try_reserve(1).is_ok() {
+            if let Some(store) = Arc::into_inner(store)
+                && self.spare_references.try_reserve(1).is_ok()
+            {
                 self.spare_references.push(store);
             }
         }
@@ -835,7 +949,9 @@ impl Encoder {
     /// Codes `anchor`, the picture at output position `index`, as an IDR or
     /// P picture, then `held`, the pictures before it in output order, as B
     /// pictures predicted from the reference picture before them and from
-    /// `anchor`. Sequence state changes only when every picture is coded.
+    /// `anchor`. Sequence state changes only when every picture is coded. A
+    /// group past a size limit is coded once more for size, unless its caller
+    /// codes shorter groups instead.
     fn group(
         &mut self,
         anchor: Picture<'_>,
@@ -856,11 +972,10 @@ impl Encoder {
             None
         };
         let middle = self.pyramid() && held.len() == 3;
-        let mut code =
-            |compact| self.code((anchor, compact), look, index, held, store.as_mut(), middle);
-        let coded = match code(false) {
-            Err(Error::MacroblockLimit | Error::Limit | Error::Coefficient | Error::Syntax) => {
-                code(true)
+        let first = self.code((anchor, false), look, index, held, store.as_mut(), middle);
+        let coded = match first {
+            Err(error) if too_large(error) && !self.divides(held.len(), error) => {
+                self.code((anchor, true), look, index, held, store.as_mut(), middle)
             }
             coded => coded,
         };
@@ -929,9 +1044,9 @@ impl Encoder {
         if !idr {
             let previous = self
                 .reference
-                .as_ref()
+                .as_deref()
                 .map(|store| (store, self.reference_at));
-            let older = self.older.iter().rev().map(|(store, at)| (store, *at));
+            let older = self.older.iter().rev().map(|(store, at)| (&**store, *at));
             for ((store, at), distance) in previous.into_iter().chain(older).zip(&mut distances) {
                 *distance = u32::try_from(index - at).map_err(|_| Error::Internal)?;
                 list0.try_reserve(1).map_err(|_| Error::Allocation)?;
@@ -1012,7 +1127,7 @@ impl Encoder {
                 (self.coded_width, self.coded_height),
                 (self.coded_width / 2, self.coded_height / 2),
             )?;
-            let previous = self.reference.as_ref().ok_or(Error::Internal)?;
+            let previous = self.reference.as_deref().ok_or(Error::Internal)?;
             let next = &*store.ok_or(Error::Internal)?;
             let first = index - 3;
             let outer = (frame_num + 1) % 16;
@@ -1119,7 +1234,7 @@ impl Encoder {
             ));
         }
         let (before_list, after_list) = (
-            [self.reference.as_ref().ok_or(Error::Internal)?],
+            [self.reference.as_deref().ok_or(Error::Internal)?],
             [&*store.ok_or(Error::Internal)?],
         );
         let refs = [&before_list[..], &after_list[..]];
@@ -1278,9 +1393,29 @@ impl Encoder {
     }
 }
 
+/// Whether a group failed because a picture or macroblock of it is too large.
+fn too_large(error: Error) -> bool {
+    matches!(
+        error,
+        Error::MacroblockLimit | Error::Limit | Error::Coefficient | Error::Syntax
+    )
+}
+
+pub(crate) fn duplicate<T: Copy>(from: &[T]) -> Result<Vec<T>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(from.len())
+        .map_err(|_| Error::Allocation)?;
+    v.extend_from_slice(from);
+    Ok(v)
+}
+
 pub(crate) fn zeros<T: Clone + Default>(n: usize) -> Result<Vec<T>> {
     let mut v = Vec::new();
     v.try_reserve_exact(n).map_err(|_| Error::Allocation)?;
     v.resize(n, T::default());
     Ok(v)
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod state;

@@ -197,6 +197,14 @@ impl Lowres {
         (self.width / 4, self.height / 4)
     }
 
+    pub(crate) fn duplicate(&self) -> Result<Self> {
+        Ok(Self {
+            columns: crate::api::duplicate(&self.columns)?,
+            width: self.width,
+            height: self.height,
+        })
+    }
+
     pub(crate) fn allocated(&self) -> bool {
         self.columns.capacity() > 0
     }
