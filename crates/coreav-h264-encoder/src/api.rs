@@ -305,20 +305,57 @@ pub const B_PICTURES: usize = 3;
 /// The most entries of a P picture's reference picture list.
 pub(crate) const REFERENCES: usize = 4;
 
-/// A run holds more than one B picture only after a reference picture whose
-/// bytes were more than this many times the mean bytes of the B pictures
-/// coded with it.
+/// A run may hold more than one B picture whatever its pictures change by
+/// after a reference picture whose bytes were more than this many times the
+/// mean bytes of the B pictures coded with it.
 const B_RUN_RATIO: usize = 10;
 
 /// A picture held until the reference picture that follows it in output
 /// order is coded: its visible planes, tightly packed, its
-/// quarter-resolution luma, and that luma's vectors from the last reference
-/// picture's.
+/// quarter-resolution luma, that luma's vectors from the last reference
+/// picture's, and how much it changed from it.
 #[derive(Default)]
 struct Held {
     samples: Vec<u8>,
     lowres: Lowres,
     forward: Vec<(i32, i32)>,
+    change: Change,
+}
+
+impl Held {
+    /// Searches this picture's quarter-resolution luma from `anchor`'s.
+    fn follow(&mut self, anchor: &Lowres) -> Result<()> {
+        self.lowres.search(anchor, &mut self.forward)?;
+        self.change = Change::new(self.lowres.costs(anchor, &self.forward)?);
+        Ok(())
+    }
+}
+
+/// How much a picture changed from the last reference picture, from the
+/// quarter-resolution cost of predicting it from that picture against the
+/// cost of predicting each macroblock from its mean.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Change {
+    /// Less than 1/100 of the intra cost, too little for the length of a
+    /// run to matter.
+    #[default]
+    None,
+    /// Up to 1/5 of the intra cost.
+    Slight,
+    /// More than that.
+    Large,
+}
+
+impl Change {
+    fn new((cost, intra): (u64, u64)) -> Self {
+        if cost * 5 > intra {
+            Self::Large
+        } else if cost * 100 >= intra && cost > 0 {
+            Self::Slight
+        } else {
+            Self::None
+        }
+    }
 }
 
 /// Sequence accounting. A failed call changes no sequence state.
@@ -352,7 +389,8 @@ pub struct Encoder {
     spare_held: Vec<Held>,
     /// The quarter-resolution luma of the last reference picture.
     anchor: Lowres,
-    /// The most B pictures the next run holds.
+    /// The most B pictures the next run holds unless its pictures change
+    /// little.
     run: usize,
 }
 
@@ -431,9 +469,10 @@ impl Encoder {
     }
 
     /// Takes one picture and returns the access units it completes, in
-    /// decoding order: none while the picture waits as a B picture for the
-    /// reference picture after it, otherwise that reference picture and the
-    /// B pictures before it in output order, the middle one of three first.
+    /// decoding order: none while up to [`B_PICTURES`] pictures wait for the
+    /// length of their run or the reference picture after it, otherwise a
+    /// reference picture, this one or one that waited, and the B pictures
+    /// before it in output order, the middle one of three first.
     /// [`Encoder::finish`] codes the pictures still waiting. A failed call
     /// changes no sequence state and keeps no part of the picture.
     pub fn encode(&mut self, picture: Picture<'_>) -> Result<Vec<AccessUnit>> {
@@ -467,10 +506,13 @@ impl Encoder {
         if self.reorders() != 0 {
             current.lowres.fill(picture.y)?;
             if !idr {
-                current.lowres.search(&self.anchor, &mut current.forward)?;
+                current.follow(&self.anchor)?;
             }
         }
-        if last || self.held.len() >= self.run.min(self.b_pictures()) {
+        if !last && self.splits(current.change) {
+            return self.split(picture, current);
+        }
+        if last || self.held.len() >= self.longest(current.change) {
             let mut run = std::mem::take(&mut self.held);
             return match self.group(picture, current, index, &run) {
                 Ok(units) => {
@@ -492,6 +534,85 @@ impl Encoder {
         self.held.try_reserve(1).map_err(|_| Error::Allocation)?;
         self.held.push(std::mem::take(current));
         Ok(Vec::new())
+    }
+
+    /// Whether the next picture, which changed by `change` from the last
+    /// reference picture, and the picture before it both changed much. One
+    /// such picture may be a flash.
+    fn moves(&self, change: Change) -> bool {
+        let before = self.held.last().map(|held| held.change);
+        change == Change::Large && before == Some(Change::Large)
+    }
+
+    /// The most B pictures the run being held may reach when the next
+    /// picture changed by `change`.
+    fn longest(&self, change: Change) -> usize {
+        let most = self.b_pictures();
+        if self.moves(change) {
+            self.run.min(most)
+        } else {
+            most
+        }
+    }
+
+    /// Whether the pictures held, more than the last coded group allows,
+    /// turn out not to make a longer run when the next picture changed by
+    /// `change`: they move, or the picture that would end the longest run
+    /// changed much or hardly at all.
+    fn splits(&self, change: Change) -> bool {
+        let (held, most) = (self.held.len(), self.b_pictures());
+        held > self.run
+            && self.run < most
+            && (self.moves(change) || (held >= most && change != Change::Slight))
+    }
+
+    /// Codes the first pictures held, as many B pictures as the last coded
+    /// group allows and the reference picture after them, and holds `picture`
+    /// behind the others.
+    fn split(&mut self, picture: Picture<'_>, current: &mut Held) -> Result<Vec<AccessUnit>> {
+        self.copy(picture, &mut current.samples)?;
+        let mut held = std::mem::take(&mut self.held);
+        let run = self.run;
+        let index = self.frames - held.len() as u64 + run as u64;
+        let coded = (|| {
+            let (first, rest) = held.split_at_checked(run + 1).ok_or(Error::Internal)?;
+            let (anchor, b) = first.split_last().ok_or(Error::Internal)?;
+            current.follow(&anchor.lowres)?;
+            let mut followed = Vec::new();
+            followed
+                .try_reserve_exact(rest.len())
+                .map_err(|_| Error::Allocation)?;
+            for held in rest {
+                let mut forward = Vec::new();
+                held.lowres.search(&anchor.lowres, &mut forward)?;
+                let change = Change::new(held.lowres.costs(&anchor.lowres, &forward)?);
+                followed.push((forward, change));
+            }
+            let units = self.group(self.view(anchor)?, anchor, index, b)?;
+            Ok((units, followed))
+        })();
+        match coded {
+            Ok((units, followed)) => {
+                self.learn(&units);
+                for (at, mut coded) in held.drain(..=run).enumerate() {
+                    if at == run {
+                        std::mem::swap(&mut self.anchor, &mut coded.lowres);
+                    }
+                    self.recycle(coded);
+                }
+                for (held, (forward, change)) in held.iter_mut().zip(followed) {
+                    held.forward = forward;
+                    held.change = change;
+                }
+                held.push(std::mem::take(current));
+                self.held = held;
+                Ok(units)
+            }
+            Err(error) => {
+                self.held = held;
+                Err(error)
+            }
+        }
     }
 
     /// Sets the length of the next run from the access units of a coded
