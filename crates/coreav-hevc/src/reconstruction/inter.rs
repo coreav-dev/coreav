@@ -1,11 +1,12 @@
 #[cfg(test)]
 use super::RetainedPicture;
-use super::{Cell, Motion, MotionReference, ReferenceState, syntax};
+use super::{Cell, Motion, MotionReference, Reference, ReferenceState, syntax};
 use crate::{
     Error, Result,
     dpb::{ReferenceIdentity, References},
     slice::InterSlice,
 };
+use core::cell::OnceCell;
 use coreav_kernels_hevc::{self as kernels, MotionVector};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,11 +140,22 @@ pub(super) struct ResolvedList {
 }
 
 /// The reference lists of a slice.
-pub(super) struct Lists {
+pub(super) struct Lists<'i> {
     entries: [[Option<u8>; 15]; 2],
     active: [u8; 2],
     /// The highest picture order count in either list.
     latest: i32,
+    /// Pictures looked up so far, by catalog entry.
+    pictures: [OnceCell<Found<'i>>; 16],
+}
+
+#[derive(Clone, Copy)]
+struct Found<'i> {
+    picture: Reference<'i>,
+    /// Whether it has the size and bit depth of the current picture.
+    same_format: bool,
+    #[cfg(hevc_thread_diagnostics)]
+    ctb_log2: u32,
 }
 
 fn identity(references: &References, entry: u8) -> Result<ReferenceIdentity> {
@@ -185,7 +197,7 @@ pub(crate) fn diagnostic_active_references(
     Ok(selected)
 }
 
-impl Lists {
+impl<'i> Lists<'i> {
     fn new(references: &References, inter: &InterSlice, kind: u32) -> Result<Self> {
         let before = usize::from(references.before);
         let after = usize::from(references.after);
@@ -210,6 +222,7 @@ impl Lists {
             entries: [[None; 15]; 2],
             active: inter.active,
             latest: i32::MIN,
+            pictures: [const { OnceCell::new() }; 16],
         };
         for (list, entries) in lists.entries.iter_mut().enumerate() {
             let modification = *inter
@@ -265,6 +278,33 @@ impl Lists {
         })
     }
 
+    /// Looks up the picture of a catalog entry, once per entry.
+    fn picture(
+        &self,
+        entry: u8,
+        identity: ReferenceIdentity,
+        walker: &syntax::Walker<'_, 'i, '_>,
+    ) -> Result<Found<'i>> {
+        let slot = self
+            .pictures
+            .get(usize::from(entry))
+            .ok_or(Error::InvalidData("inter_reference_catalog"))?;
+        if let Some(found) = slot.get() {
+            return Ok(*found);
+        }
+        let dpb = walker.dpb.ok_or(Error::InvalidData("inter_dpb"))?;
+        let picture = dpb.resolve(identity)?;
+        let (info, current) = (picture.info()?, walker.frame.info);
+        Ok(*slot.get_or_init(|| Found {
+            picture,
+            same_format: info.width == current.width
+                && info.height == current.height
+                && info.bit_depth == current.bit_depth,
+            #[cfg(hevc_thread_diagnostics)]
+            ctb_log2: info.ctb_log2,
+        }))
+    }
+
     fn validate(&self, motion: Motion) -> Result<()> {
         for (list, value) in motion.lists().into_iter().enumerate() {
             if let Some(value) = value {
@@ -281,7 +321,7 @@ const ZERO: MotionVector = MotionVector { x: 0, y: 0 };
 
 fn state<'w, 'i>(
     walker: &'w syntax::Walker<'_, 'i, '_>,
-) -> Result<(&'w ReferenceState, &'i InterSlice, &'w Lists)> {
+) -> Result<(&'w ReferenceState, &'i InterSlice, &'w Lists<'i>)> {
     let reference = walker
         .frame
         .reference
@@ -435,9 +475,9 @@ fn collocated_vector(
     Ok(Some(scale(selected.vector, from, to)?))
 }
 
-fn temporal(
-    walker: &syntax::Walker<'_, '_, '_>,
-    (current, inter, lists): (&ReferenceState, &InterSlice, &Lists),
+fn temporal<'i>(
+    walker: &syntax::Walker<'_, 'i, '_>,
+    (current, inter, lists): (&ReferenceState, &InterSlice, &Lists<'i>),
     pu: Pu,
     list: usize,
     index: u8,
@@ -445,29 +485,29 @@ fn temporal(
     let Some(collocated) = inter.collocated else {
         return Ok(None);
     };
-    let dpb = walker.dpb.ok_or(Error::InvalidData("inter_dpb"))?;
     let selected = lists.get(
         if collocated.from_l0 { 0 } else { 1 },
         collocated.index,
         ZERO,
     )?;
     let reference_id = identity(&current.references, selected.reference)?;
-    let _picture = dpb.reference_info(reference_id)?;
+    let found = lists.picture(selected.reference, reference_id, walker)?;
     #[cfg(hevc_thread_diagnostics)]
     let _row_read =
         crate::thread_diagnostics::ReadGuard::new(crate::thread_diagnostics::ReadContext {
             picture: walker.frame.index,
             row: pu.y >> walker.frame.info.ctb_log2,
             reference: identity(&current.references, selected.reference)?,
-            reference_ctb_log2: _picture.ctb_log2,
+            reference_ctb_log2: found.ctb_log2,
             scale: 1,
         });
     let target = identity(&current.references, lists.get(list, index, ZERO)?.reference)?;
     let x = pu.x + pu.width;
     let y = pu.y + pu.height;
     let probe = |position: (usize, usize)| {
-        let picture =
-            dpb.read_reference(reference_id, super::ReadSupport::Motion { row: position.1 })?;
+        let picture = found
+            .picture
+            .read(super::ReadSupport::Motion { row: position.1 })?;
         collocated_vector(
             &picture,
             position,
@@ -539,7 +579,7 @@ impl Candidates {
             .ok_or(Error::InvalidData("inter_merge_index"))
     }
 
-    fn spatial(&mut self, neighbours: [Option<Motion>; 5], lists: &Lists) -> Result<()> {
+    fn spatial(&mut self, neighbours: [Option<Motion>; 5], lists: &Lists<'_>) -> Result<()> {
         let [a1, b1, b0, a0, b2] = neighbours;
         let kept = [
             a1,
@@ -560,7 +600,7 @@ impl Candidates {
         Ok(())
     }
 
-    fn complete(&mut self, references: &References, lists: &Lists, kind: u32) -> Result<()> {
+    fn complete(&mut self, references: &References, lists: &Lists<'_>, kind: u32) -> Result<()> {
         let original = self.count;
         if kind == 0 && original > 1 && original < self.limit {
             for (first, second) in [
@@ -896,8 +936,10 @@ fn add_motion(predictor: MotionVector, difference: MotionVector) -> MotionVector
 
 /// A reference that a prediction unit reads through one list.
 #[derive(Clone, Copy)]
-struct Source {
+struct Source<'i> {
     value: MotionReference,
+    picture: Reference<'i>,
+    #[cfg(hevc_thread_diagnostics)]
     identity: ReferenceIdentity,
     #[cfg(hevc_thread_diagnostics)]
     ctb_log2: u32,
@@ -942,8 +984,7 @@ impl ComponentBlock {
     /// Runs `predict` on the reference component, and releases the reference afterwards.
     fn read<T>(
         self,
-        dpb: &dyn crate::dpb::ReferenceProvider,
-        source: Source,
+        source: Source<'_>,
         predict: impl FnOnce(
             kernels::InterPrediction,
             kernels::RefPlane<'_>,
@@ -960,13 +1001,10 @@ impl ComponentBlock {
             y: self.y,
             motion: source.value.vector,
         };
-        let guard = dpb.read_reference(
-            source.identity,
-            super::ReadSupport::Samples {
-                component: self.component,
-                last_row: config.last_row(self.plane_height, self.height),
-            },
-        )?;
+        let guard = source.picture.read(super::ReadSupport::Samples {
+            component: self.component,
+            last_row: config.last_row(self.plane_height, self.height),
+        })?;
         let reference = guard.plane()?;
         #[cfg(hevc_thread_diagnostics)]
         let _row_read =
@@ -986,9 +1024,8 @@ impl ComponentBlock {
 /// Predicts one component straight into the picture.
 fn predict_unweighted(
     walker: &mut syntax::Walker<'_, '_, '_>,
-    dpb: &dyn crate::dpb::ReferenceProvider,
     block: ComponentBlock,
-    sources: [Option<Source>; 2],
+    sources: [Option<Source<'_>>; 2],
 ) -> Result<()> {
     let offset = (block.y * block.plane_width + block.x)
         .checked_sub(walker.rows.offset(block.component, block.plane_width)?)
@@ -1005,19 +1042,17 @@ fn predict_unweighted(
     let rows = &mut frame.scratch.residual;
     match sources {
         [Some(first), Some(second)] => {
-            let first = block.read(dpb, first, |config, reference| {
+            let first = block.read(first, |config, reference| {
                 let size = [width, height];
                 kernels::predict_inter_first(config, reference, size, first_values, rows)
             })?;
-            block.read(dpb, second, |config, reference| {
+            block.read(second, |config, reference| {
                 kernels::predict_inter_second(config, reference, first, output, second_values, rows)
             })
         }
-        [Some(source), None] | [None, Some(source)] => {
-            block.read(dpb, source, |config, reference| {
-                kernels::predict_inter_uni(config, reference, output, first_values, rows)
-            })
-        }
+        [Some(source), None] | [None, Some(source)] => block.read(source, |config, reference| {
+            kernels::predict_inter_uni(config, reference, output, first_values, rows)
+        }),
         _ => Err(Error::InvalidData("inter_empty_motion")),
     }
 }
@@ -1051,7 +1086,6 @@ pub(super) fn predict(
     {
         return Err(Error::InvalidData("inter_prediction_area"));
     }
-    let dpb = walker.dpb.ok_or(Error::InvalidData("inter_dpb"))?;
     let active = motion.lists();
     let mut sources = [None; 2];
     let mut same_format = true;
@@ -1063,17 +1097,17 @@ pub(super) fn predict(
     for (list, value) in active.into_iter().enumerate() {
         if let Some(value) = value {
             let reference = identity(&current.references, value.reference)?;
-            let picture = dpb.reference_info(reference)?;
-            same_format &= picture.width == walker.frame.info.width
-                && picture.height == walker.frame.info.height
-                && picture.bit_depth == walker.frame.info.bit_depth;
+            let found = lists.picture(value.reference, reference, walker)?;
+            same_format &= found.same_format;
             *sources
                 .get_mut(list)
                 .ok_or(Error::InvalidData("inter_reference_list"))? = Some(Source {
                 value,
+                picture: found.picture,
+                #[cfg(hevc_thread_diagnostics)]
                 identity: reference,
                 #[cfg(hevc_thread_diagnostics)]
-                ctb_log2: picture.ctb_log2,
+                ctb_log2: found.ctb_log2,
             });
             long_term |= reference.long_term;
             fractional_luma |= value.vector.x & 3 != 0 || value.vector.y & 3 != 0;
@@ -1107,7 +1141,7 @@ pub(super) fn predict(
     for component in 0..3 {
         let block = ComponentBlock::new(walker.frame, pu, component);
         let Some(parameters) = &inter.weights else {
-            predict_unweighted(walker, dpb, block, sources)?;
+            predict_unweighted(walker, block, sources)?;
             continue;
         };
         let ComponentBlock {
@@ -1129,7 +1163,7 @@ pub(super) fn predict(
                 .get_mut(list)
                 .ok_or(Error::InvalidData("inter_predictor"))?;
             let rows = &mut frame.scratch.residual;
-            block.read(dpb, source, |config, reference| {
+            block.read(source, |config, reference| {
                 let output = kernels::RectMut::new(values, width, width, height)?;
                 kernels::interpolate_inter_with_rows(config, reference, output, rows)
             })?;
