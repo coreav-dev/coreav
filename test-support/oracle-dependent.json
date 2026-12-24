@@ -228,6 +228,7 @@
     "opus_alone_in_webm_and_matroska_matches_the_oracle",
     "tags_over_1_mib_are_kept",
     "tags_past_the_reports_limit_are_refused_before_any_output",
+    "the_last_of_several_mp4_track_names_is_kept",
     "webm_goes_to_standard_output_whole"
   ],
   "crates/coreav-cli/tests/ffmpeg_pcm.rs": [

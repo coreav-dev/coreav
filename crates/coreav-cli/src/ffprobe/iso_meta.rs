@@ -276,10 +276,7 @@ pub fn read<S: Source>(movie: &Movie, source: &mut S, limits: &Limits) -> Result
             &mut names_supported,
         );
         summary_complete &= !tags.incomplete;
-        repeated |= tags.incomplete
-            && items
-                .iter()
-                .any(|(_, item)| stream_key(item) != Some("name"));
+        repeated |= tags.incomplete && items.iter().any(|(_, item)| sets_text(item));
         all_streams.push(StreamMeta {
             tags: tags.entries,
             disposition: disposition(
@@ -727,6 +724,16 @@ fn stream_key(item: &Item) -> Option<&'static str> {
     atom(*kind)
         .filter(|(_, parse)| matches!(parse, Parse::Text | Parse::Raw))
         .map(|(key, _)| key)
+}
+
+/// Whether `item`, a stream's, sets a tag other than the track's name, which
+/// `ffmpeg` joins with one of the same key. Of several names it keeps the last.
+fn sets_text(item: &Item) -> bool {
+    let mut tags = Dict::default();
+    if stream_key(item) != Some("name") {
+        item_tags(&mut tags, item, &mut true);
+    }
+    !tags.entries.is_empty()
 }
 
 /// Whether `item` sets a tag that `ffmpeg` reads otherwise: it joins the

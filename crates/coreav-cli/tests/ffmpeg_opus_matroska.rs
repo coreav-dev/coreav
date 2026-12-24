@@ -559,6 +559,32 @@ fn mp4_text_tags_in_a_track_are_the_streams() {
     }
 }
 
+/// FFmpeg keeps the last of several track names and joins none of them. An
+/// item whose value is not text sets no tag.
+#[test]
+fn the_last_of_several_mp4_track_names_is_kept() {
+    let fixture = fixture("mp4-track-names");
+    let dir = &fixture.0;
+    let file = std::fs::read(dir.join("in.mp4")).unwrap();
+    let names = [
+        mp4_box(b"name", b"Track one"),
+        mp4_box(b"name", b"Track two"),
+    ]
+    .concat();
+    let picture = mp4_list(&mp4_box(b"\xa9nam", &mp4_data(13, b"\x01\x02")));
+    // The list's box is without the `udta` box around it.
+    for (case, list) in [("names", &[][..]), ("names and a picture", &picture[8..])] {
+        let added = mp4_box(b"udta", &[&names, list].concat());
+        std::fs::write(dir.join("x.mp4"), grown(&file, TRACK, &added)).unwrap();
+        for output in ["webm", "mka"] {
+            let encode = ["-i", "x.mp4", "-vn", "-c:a", "libopus"];
+            let read = compare(dir, &encode, output);
+            let tags = &read["streams"][0]["tags"];
+            assert_eq!(tags["NAME"], "Track two", "{case} {output}");
+        }
+    }
+}
+
 /// FFmpeg joins the values of an item with several, and of a tag set twice,
 /// where the MP4 reader does neither.
 #[test]
