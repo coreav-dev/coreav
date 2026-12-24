@@ -961,7 +961,7 @@ pub(super) struct Walker<'f, 'i, 'data> {
     pub(super) slice: u32,
     pub(super) dpb: Option<&'i dyn crate::dpb::ReferenceProvider>,
     pub(super) rows: super::rows::SampleRows<'i>,
-    pub(super) lists: core::cell::OnceCell<inter::Lists>,
+    pub(super) lists: core::cell::OnceCell<inter::Lists<'i>>,
 }
 
 impl Walker<'_, '_, '_> {

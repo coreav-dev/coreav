@@ -19,7 +19,7 @@ pub(crate) use parallel::Cache;
 #[cfg(test)]
 pub(crate) use parallel::WITHOUT_SPARES;
 use plane::ReferencePlane;
-pub(crate) use rows::{ReadSupport, ReferenceRead, RowPublisher, RowStore};
+pub(crate) use rows::{ReadSupport, Reference, RowPublisher, RowStore};
 pub(crate) use tiles::SliceSource;
 
 #[cfg(hevc_thread_diagnostics)]
