@@ -191,7 +191,7 @@ pub fn join_mp4<S: Source, W: Write>(
                     limits,
                     &mut budget,
                     &mut flac_survey,
-                    compatibility.is_some_and(|c| c.refuse_adts),
+                    compatibility.is_some_and(|c| c.aac_adtstoasc),
                 )
                 .map_err(|e| at(input, e))?,
             ),
@@ -1425,9 +1425,14 @@ fn audio_span<'a, S: Source>(
     limits: &Limits,
     budget: &mut Budget,
     flac_survey: &mut Option<flac::Survey>,
-    refuse_adts: bool,
+    aac_adtstoasc: bool,
 ) -> Result<AudioSpan<'a>, Error> {
-    let refuse_adts = refuse_adts && track.description.codec == Codec::Aac;
+    let refuse_adts = aac_adtstoasc && track.description.codec == Codec::Aac;
+    if refuse_adts && track.description.profile.is_none() {
+        return Err(unsupported(
+            "bitstream filters: AAC without a readable AudioSpecificConfig",
+        ));
+    }
     let gapless = gapless(movie, track, &mut Shared(source))?;
     let timeline = Timeline::with_several(track, movie, gapless)?;
     let scaled = Scaled::of(&timeline)?;

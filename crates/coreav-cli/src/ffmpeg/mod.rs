@@ -336,14 +336,10 @@ pub fn run_attempt(
     strict_safe: StrictSafe,
     attempt: native_h264::EncodeAttempt,
 ) -> Result<serde_json::Value, Stop> {
-    run_command(
-        args::parse(args)?,
-        strict_safe,
-        None,
-        None,
-        None,
-        Some(attempt),
-    )
+    let command = args::parse(args)?;
+    let filtered = command.aac_filter;
+    run_command(command, strict_safe, None, None, None, Some(attempt))
+        .map_err(|stop| filtered_join(filtered, stop))
 }
 
 /// Runs a parsed pipe command from its privately spooled encoded input.
@@ -415,6 +411,7 @@ fn run_with_input(
     spooled: Option<&std::fs::File>,
 ) -> Result<serde_json::Value, Stop> {
     let command = args::parse(args)?;
+    let filtered = command.aac_filter;
     run_command(
         command,
         strict_safe,
@@ -424,6 +421,26 @@ fn run_with_input(
         #[cfg(feature = "native-h264-encoder")]
         None,
     )
+    .map_err(|stop| filtered_join(filtered, stop))
+}
+
+/// A failed join with `aac_adtstoasc`, as a refusal: FFmpeg can still write a
+/// file from a list of several containers, or one with files it cannot read.
+fn filtered_join(filtered: bool, stop: Stop) -> Stop {
+    let failure = match stop {
+        Stop::Failed(failure) if filtered => failure,
+        stop => return stop,
+    };
+    let json = failure.to_json();
+    let message = json.get("message").and_then(serde_json::Value::as_str);
+    Refusal::NotNative(NotNative::property(
+        "bitstream filters: aac_adtstoasc on a join that fails",
+        format!(
+            "not supported by coreav ffmpeg: aac_adtstoasc on a join that fails: {}",
+            message.unwrap_or_default()
+        ),
+    ))
+    .into()
 }
 
 #[cfg_attr(not(feature = "transcode"), allow(unused_variables))]
@@ -2691,7 +2708,7 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
                 placement: Placement::At(offsets.clone()),
                 compatibility: Some(coreav_isobmff_write::JoinCompatibility {
                     muxer_encoder: MUXER_ENCODER.to_owned(),
-                    refuse_adts: command.aac_filter,
+                    aac_adtstoasc: command.aac_filter,
                 }),
             };
             let summary =

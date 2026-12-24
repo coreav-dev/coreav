@@ -268,6 +268,41 @@ fn aac_filter_is_an_exact_concat_identity_or_preserved_fallback() {
         "file 'first.mp4'\nfile 'transport-like.mp4'\n",
     )
     .unwrap();
+    let mut unconfigured = std::fs::read(dir.join("first.mp4")).unwrap();
+    let esds = unconfigured.windows(4).position(|w| w == b"esds").unwrap();
+    // DecSpecificInfoTag (ISO/IEC 14496-1 7.2.2.1), and the first size byte.
+    let tag = unconfigured[esds..]
+        .windows(2)
+        .position(|w| w == [0x05, 0x80])
+        .unwrap();
+    unconfigured[esds + tag] = 0x7f;
+    std::fs::write(dir.join("unconfigured.mp4"), unconfigured).unwrap();
+    let unconfigured_list = dir.join("unconfigured.txt");
+    std::fs::write(&unconfigured_list, "file 'unconfigured.mp4'\n").unwrap();
+    let unfiltered = dir.join("unconfigured-native.mp4");
+    let result = Command::new(bin)
+        .args(["--strict-safe", "ffmpeg", "-f", "concat", "-i"])
+        .arg(&unconfigured_list)
+        .args(["-c", "copy"])
+        .arg(&unfiltered)
+        .env_remove("COREAV_FALLBACK_ACTIVE")
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let audio = |file: &Path| {
+        let packets = Command::new(&ffprobe)
+            .args(["-v", "error", "-select_streams", "a", "-show_entries"])
+            .args(["packet=size", "-of", "csv=p=0"])
+            .arg(file)
+            .output()
+            .unwrap();
+        String::from_utf8(packets.stdout).unwrap()
+    };
+    assert!(!audio(&unfiltered).trim().is_empty());
+    assert_eq!(
+        audio(&unfiltered).trim(),
+        audio(&dir.join("unconfigured.mp4")).trim()
+    );
     for (list, name) in [(&alac_list, "alac"), (&transport_list, "transport")] {
         check_plain(
             &[
@@ -289,6 +324,26 @@ fn aac_filter_is_an_exact_concat_identity_or_preserved_fallback() {
             },
         );
     }
+    for (file, filter) in [
+        ("other.ts", &[][..]),
+        ("other.mkv", &[]),
+        ("other.avi", &["-bsf:v", "h264_mp4toannexb"]),
+    ] {
+        let copied = Command::new(&ffmpeg)
+            .args(["-nostdin", "-v", "error", "-i"])
+            .arg(dir.join("second.mp4"))
+            .args(["-c", "copy"])
+            .args(filter)
+            .arg(dir.join(file))
+            .output()
+            .unwrap();
+        assert!(copied.status.success(), "{copied:?}");
+    }
+    let failing_lists = ["other.ts", "other.mkv", "other.avi", "missing.mp4"].map(|file| {
+        let list = dir.join(format!("{file}.txt"));
+        std::fs::write(&list, format!("file 'first.mp4'\nfile '{file}'\n")).unwrap();
+        list
+    });
     let output = dir.join("refused output.mp4");
     let reference = dir.join("refused reference.mp4");
     let ordinary_input = dir.join("first.mp4");
@@ -312,6 +367,66 @@ fn aac_filter_is_an_exact_concat_identity_or_preserved_fallback() {
             "0",
             "-i",
             transport_list.to_str().unwrap(),
+            "-c",
+            "copy",
+            "-bsf:a",
+            "aac_adtstoasc",
+        ],
+        vec![
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            unconfigured_list.to_str().unwrap(),
+            "-c",
+            "copy",
+            "-bsf:a",
+            "aac_adtstoasc",
+        ],
+        vec![
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            failing_lists[0].to_str().unwrap(),
+            "-c",
+            "copy",
+            "-bsf:a",
+            "aac_adtstoasc",
+        ],
+        vec![
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            failing_lists[1].to_str().unwrap(),
+            "-c",
+            "copy",
+            "-bsf:a",
+            "aac_adtstoasc",
+        ],
+        vec![
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            failing_lists[2].to_str().unwrap(),
+            "-c",
+            "copy",
+            "-bsf:a",
+            "aac_adtstoasc",
+        ],
+        vec![
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            failing_lists[3].to_str().unwrap(),
             "-c",
             "copy",
             "-bsf:a",
@@ -427,7 +542,7 @@ fn aac_filter_is_an_exact_concat_identity_or_preserved_fallback() {
                 String::from_utf8_lossy(&strict.stderr)
             );
             assert!(strict.stdout.is_empty());
-            if index < 2 {
+            if index < 3 {
                 assert!(String::from_utf8_lossy(&strict.stderr).contains("bitstream filters"));
             }
             if existing {

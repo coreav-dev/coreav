@@ -769,7 +769,7 @@ fn compatible_join(
             placement: Placement::AfterVideo,
             compatibility: Some(JoinCompatibility {
                 muxer_encoder: "test".into(),
-                refuse_adts: false,
+                aac_adtstoasc: false,
             }),
         },
         &mut out,
@@ -1065,7 +1065,7 @@ fn priming_admission_cannot_assume_a_fragment_starts_at_zero() {
                         placement: Placement::AfterVideo,
                         compatibility: Some(JoinCompatibility {
                             muxer_encoder: "test".into(),
-                            refuse_adts: false,
+                            aac_adtstoasc: false,
                         }),
                     },
                     &mut output,
