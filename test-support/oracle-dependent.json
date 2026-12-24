@@ -173,6 +173,7 @@
   "crates/coreav-cli/tests/ffmpeg_copied_video.rs": [
     "copied_video_beside_encoded_audio_matches_the_oracle",
     "copied_video_beside_encoded_audio_refuses_what_would_differ",
+    "damaged_audio_beside_copied_video_reaches_the_fallback",
     "late_audio_beside_copied_video_starts_at_its_own_time"
   ],
   "crates/coreav-cli/tests/ffmpeg_inputs.rs": [

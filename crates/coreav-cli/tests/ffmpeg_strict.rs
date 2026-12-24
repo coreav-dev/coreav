@@ -322,6 +322,17 @@ fn strict_experimental_beside_copied_video() {
         }
     }
 
+    // Refused by name: a compressed movie box would hide the others, and the
+    // enhancement layer's configuration belongs to Dolby Vision.
+    for kind in [b"cmov", b"avcE"] {
+        let mut file = bytes.clone();
+        insert(&mut file, &entry[..2], &full(kind, &[0; 24]));
+        let boxed = dir.0.join("boxed.mp4");
+        std::fs::write(&boxed, file).unwrap();
+        encodes(&boxed, &copy, &output);
+        refuses(&[&["-i", text(&boxed)], &strict[..]].concat(), &output);
+    }
+
     let hevc = dir.0.join("hevc.mp4");
     let quiet = [
         "-c:v",

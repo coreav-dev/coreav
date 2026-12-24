@@ -97,6 +97,21 @@ impl Files {
         oracle(&args);
     }
 
+    /// Copies `source`, with a sample inside a track past the
+    /// file's end.
+    fn break_track(&self, name: &str, source: &str, track: usize) {
+        let mut bytes = std::fs::read(self.path(source)).unwrap();
+        let sizes: Vec<usize> = (0..bytes.len() - 4)
+            .filter(|at| &bytes[*at..at + 4] == b"stsz")
+            .collect();
+        assert_eq!(sizes.len(), 2);
+        let entries = sizes[track] + 16;
+        let count = u32::from_be_bytes(bytes[entries - 4..entries].try_into().unwrap());
+        let sample = entries + 4 * (count as usize * 2 / 5);
+        bytes[sample..sample + 4].copy_from_slice(&0x0010_0000_u32.to_be_bytes());
+        std::fs::write(self.path(name), bytes).unwrap();
+    }
+
     fn command(&self, inputs: &[&str], options: &[&str], output: &str) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_coreav"));
         command.args(["ffmpeg", "-y"]);
@@ -223,6 +238,7 @@ fn copied_video_beside_encoded_audio_matches_the_oracle() {
         &["-timecode", "01:00:00:00"],
     );
     files.cover("cover.mp4", "first.mp4");
+    files.make("moved.mp4", "96x64", "48000", ["0.5", "0.5"], &[]);
     // Audio that ends between two ticks of the first input's movie clock.
     let uneven = ["-af", "atrim=end_sample=30003"];
     files.make("uneven.mp4", "64x48", "44100", ["0", "0"], &uneven);
@@ -247,6 +263,20 @@ fn copied_video_beside_encoded_audio_matches_the_oracle() {
         (&["second.mp4"], with(&[], &["-ar", "44100", "-ac", "1"])),
         (&["late-video.mp4"], with(&[], &[])),
         (&["timecode.mp4"], with(&[], &[])),
+        (
+            &["timecode.mp4"],
+            with(&["-map", "0:a", "-map", "0:v"], &[]),
+        ),
+        // Each input's own start is taken off its streams.
+        (&["moved.mp4"], with(&[], &[])),
+        (
+            &["first.mp4", "moved.mp4"],
+            with(&["-map", "1:v", "-map", "0:a"], &[]),
+        ),
+        (
+            &["first.mp4", "moved.mp4"],
+            with(&["-map", "1:v", "-map", "1:a"], &[]),
+        ),
         (&["cover.mp4"], with(&[], &[])),
         (&["uneven.mp4"], with(&[], &[])),
         (&["coarse.mp4"], with(&[], &[])),
@@ -288,10 +318,49 @@ fn copied_video_beside_encoded_audio_matches_the_oracle() {
 fn late_audio_beside_copied_video_starts_at_its_own_time() {
     let files = Files::new("late");
     files.make("late.mp4", "64x48", "48000", ["0", "0.4"], &[]);
-    let [native, pinned] = files.both(&["late.mp4"], &SHAPE);
-    let start = |listing: &Listing| listing.streams[1]["start_pts"].as_i64().unwrap();
-    assert_eq!(start(&native), 19_200);
-    assert_eq!(start(&pinned), 19_200 - 1_024);
+    files.make("third.mp4", "64x48", "48000", ["0", "0.333"], &[]);
+    // Movie clocks with no tick at the start of the audio.
+    for clock in ["1", "2", "3", "24"] {
+        let options = ["-an", "-t", "1", "-bf", "0", "-movie_timescale", clock];
+        let picture = format!("clock-{clock}.mp4");
+        oracle(
+            &[
+                &[
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=96x64:rate=25:duration=1",
+                ],
+                &["-c:v", "libx264", "-pix_fmt", "yuv420p"],
+                &options[..],
+                &[files.path(&picture).as_str()],
+            ]
+            .concat(),
+        );
+    }
+    let maps = with(&["-map", "0:v", "-map", "1:a"], &[]);
+    for (inputs, options, at) in [
+        (&["late.mp4"][..], SHAPE.to_vec(), 19_200),
+        (&["third.mp4"], SHAPE.to_vec(), 15_984),
+        (&["clock-1.mp4", "late.mp4"], maps.clone(), 19_200),
+        (&["clock-2.mp4", "late.mp4"], maps.clone(), 19_200),
+        (&["clock-3.mp4", "late.mp4"], maps.clone(), 19_200),
+        (&["clock-24.mp4", "third.mp4"], maps, 15_984),
+    ] {
+        starts_late(&files, inputs, &options, at);
+    }
+}
+
+fn starts_late(files: &Files, inputs: &[&str], options: &[&str], at: i64) {
+    let [native, pinned] = files.both(inputs, options);
+    let audio = |listing: &Listing, name: &str| listing.streams[1][name].as_i64().unwrap();
+    assert_eq!(audio(&native, "start_pts"), at, "{inputs:?}");
+    assert_eq!(audio(&pinned, "start_pts"), at - 1_024, "{inputs:?}");
+    assert_eq!(
+        audio(&native, "duration_ts"),
+        audio(&pinned, "duration_ts"),
+        "{inputs:?}"
+    );
     assert_eq!(native.streams[0], pinned.streams[0]);
     // The coded packets and their times are FFmpeg's.
     let packets = |listing: &Listing| -> Vec<[Value; 5]> {
@@ -306,6 +375,23 @@ fn late_audio_beside_copied_video_starts_at_its_own_time() {
             .collect()
     };
     assert_eq!(packets(&native), packets(&pinned));
+}
+
+#[test]
+fn damaged_audio_beside_copied_video_reaches_the_fallback() {
+    let files = Files::new("fallback");
+    files.make("plain.mp4", "64x48", "48000", ["0", "0"], &[]);
+    files.break_track("bad-audio.mp4", "plain.mp4", 1);
+    let options = with(&["-map", "0:v", "-map", "1:a"], &[]);
+    let result = files
+        .command(&["plain.mp4", "bad-audio.mp4"], &options, "native.mp4")
+        .env("COREAV_FALLBACK", test_oracle::require().ffmpeg())
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("instead"), "{stderr}");
+    assert_eq!(files.listing("native.mp4").streams.len(), 2);
 }
 
 #[test]
@@ -381,6 +467,8 @@ fn copied_video_beside_encoded_audio_refuses_what_would_differ() {
         bytes[at..at + 4].copy_from_slice(&(offset - 1024).to_be_bytes());
     }
     std::fs::write(files.path("early.mp4"), bytes).unwrap();
+    files.break_track("bad-video.mp4", "plain.mp4", 0);
+    files.break_track("bad-audio.mp4", "plain.mp4", 1);
     let chapters = files.path("chapters.txt");
     std::fs::write(
         &chapters,
@@ -406,6 +494,13 @@ fn copied_video_beside_encoded_audio_refuses_what_would_differ() {
     for (inputs, options, why) in [
         (&["named.mp4"][..], with(&[], &[]), "source metadata"),
         (&["forced.mp4"], with(&[], &[]), "source dispositions"),
+        (&["bad-video.mp4"], with(&[], &[]), "cannot be read whole"),
+        (&["bad-audio.mp4"], with(&[], &[]), "could not be read"),
+        (
+            &["plain.mp4", "bad-audio.mp4"],
+            with(&["-map", "0:v", "-map", "1:a"], &[]),
+            "could not be read",
+        ),
         (&["fast.mp4"], with(&[], &[]), "8 to 64 kHz"),
         (
             &["clash.mp4"],

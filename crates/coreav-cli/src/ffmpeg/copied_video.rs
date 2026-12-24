@@ -180,10 +180,40 @@ fn language(stream: &Stream) -> Option<[u8; 3]> {
     Some(language)
 }
 
+/// [`encode_and_copy`], refused where a source is found damaged: `ffmpeg`
+/// may still convert it, and the output is not in place yet.
+#[cfg(feature = "transcode")]
+pub(super) fn write(
+    command: &Command,
+    reports: &[Report],
+    job: &CopiedVideo,
+    strict_safe: crate::strict_safe::StrictSafe,
+) -> Result<serde_json::Value, super::Stop> {
+    use crate::error::Failure;
+    use crate::output::WriteFailure;
+    encode_and_copy(command, reports, job, strict_safe).map_err(|stop| match stop {
+        super::Stop::Failed(
+            failure @ WriteFailure::Rejected(Failure::Library(_) | Failure::Decode(_)),
+        ) if !failure.is_io() => {
+            let failure = failure.to_json();
+            let why = failure
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            Refusal::NotNative(super::NotNative::property(
+                "a source that cannot be read whole",
+                format!("a source that cannot be read whole: {why}"),
+            ))
+            .into()
+        }
+        stop => stop,
+    })
+}
+
 /// Encodes the audio, then copies the video and the encoded audio into the
 /// output as `ffmpeg -c copy` writes two streams of two inputs.
 #[cfg(feature = "transcode")]
-pub(super) fn write(
+fn encode_and_copy(
     command: &Command,
     reports: &[Report],
     job: &CopiedVideo,
