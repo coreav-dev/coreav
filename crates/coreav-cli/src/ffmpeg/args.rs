@@ -360,6 +360,9 @@ pub struct Command {
     pub experimental: bool,
     /// `-y`, `-n`.
     pub overwrite: Overwrite,
+    /// `coreav --native-opus-encoder`, which no argument sets.
+    #[cfg(feature = "native-opus-encoder")]
+    pub native_opus: bool,
 }
 
 impl Command {
@@ -1043,6 +1046,8 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
         experimental: false,
         aac_filter: false,
         overwrite,
+        #[cfg(feature = "native-opus-encoder")]
+        native_opus: false,
     };
     let input_format = input_options
         .iter()

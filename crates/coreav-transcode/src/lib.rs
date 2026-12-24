@@ -37,6 +37,8 @@ mod matroska;
 pub mod mp3;
 #[cfg(feature = "h264-native")]
 pub mod native_h264;
+#[cfg(feature = "opus-native")]
+mod native_opus;
 mod ogg;
 pub mod pcm;
 pub mod pipeline;

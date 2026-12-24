@@ -10,6 +10,7 @@ publish = false
 
 [dependencies]
 coreav-h264-encoder = { path = "../coreav-h264-encoder", optional = true, features = ["full"] }
+coreav-opus = { path = "../coreav-opus", optional = true, features = ["encoder"] }
 coreav-ffv1 = { path = "../coreav-ffv1" }
 coreav-audio = { path = "../coreav-audio" }
 coreav-decode = { path = "../coreav-decode" }
@@ -25,6 +26,9 @@ serde = { workspace = true, optional = true }
 
 [features]
 h264-native = ["dep:coreav-h264-encoder"]
+# CoreAV's own Opus encoder, for the encodes that ask for it
+# (docs/design/opus-encoder.md).
+opus-native = ["dep:coreav-opus"]
 # AAC LC decoding in `coreav-audio`, including sources of audio encodes.
 aac = ["coreav-audio/aac"]
 input-capture = ["dep:sha2", "dep:serde"]

@@ -346,6 +346,34 @@ pub fn run_attempt(
         .map_err(|stop| filtered_join(filtered, stop))
 }
 
+/// Runs `args` with CoreAV's own Opus encoder preferred to libopus
+/// (`docs/design/opus-encoder.md`, "Selection"). `None` for a command that
+/// [`run`] is to take as it is: in strict-safe mode, or without an encode of
+/// a file.
+#[cfg(feature = "native-opus-encoder")]
+pub fn run_native_opus(
+    args: &[String],
+    strict_safe: StrictSafe,
+) -> Option<Result<serde_json::Value, Stop>> {
+    if strict_safe.on() || !matches!(args::summary(args), Ok(None)) {
+        return None;
+    }
+    let mut command = args::parse(args).ok()?;
+    if args::stdin(&command.input) {
+        return None;
+    }
+    command.native_opus = true;
+    Some(run_command(
+        command,
+        strict_safe,
+        None,
+        None,
+        None,
+        #[cfg(feature = "native-h264-encoder")]
+        None,
+    ))
+}
+
 /// Runs a parsed pipe command from its privately spooled encoded input.
 pub fn run_spooled(
     args: &[String],
