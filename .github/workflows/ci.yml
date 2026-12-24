@@ -1433,6 +1433,7 @@ jobs:
           python3 -I scripts/cli_hostile_check.py --coreav target/fallback/release/coreav \
             --suite "$RUNNER_TEMP/coreav-hostile" --thumbnail --mutate "$RUNNER_TEMP/coreav-fixtures"
       - name: Encoded MP4 outputs match the pinned FFmpeg
+        timeout-minutes: 10
         env:
           COREAV_REQUIRE_FFMPEG: '1'
           COREAV_FFMPEG: ${{ runner.temp }}/coreav-oracle-bin/ffmpeg

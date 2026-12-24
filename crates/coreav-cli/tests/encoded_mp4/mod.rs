@@ -1,10 +1,15 @@
 //! Encoded MP4 outputs of `coreav ffmpeg` beside the pinned FFmpeg's: the
 //! two runs, and what their comparison sees.
 
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::Duration;
 
-use super::test_oracle;
+use super::{bounded, test_oracle};
+
+/// Far above what any command here takes: one that reaches it has stopped.
+const LIMIT: Duration = Duration::from_secs(60);
 
 /// A directory of one test's own, removed with it.
 pub struct Fixture(pub PathBuf);
@@ -33,16 +38,35 @@ pub fn policy() -> impl Iterator<Item = &'static str> {
     include_str!("../../../../scripts/oracle-audio-args.txt").split_whitespace()
 }
 
+/// Runs `command`, killing it after `limit` and naming it in the error.
+fn bounded(command: &mut Command, limit: Duration) -> io::Result<Output> {
+    bounded::output(command, None, limit)
+        .map_err(|error| io::Error::new(error.kind(), format!("{command:?}: {error}")))
+}
+
+/// Runs an FFmpeg encode, again if it stops: FFmpeg 9.0.2 sometimes never
+/// ends a short encode with `-t`, every one of its threads waiting for
+/// another. Any other failure, and a third stop, is the caller's.
+fn reference(command: &mut Command, limit: Duration) -> io::Result<Output> {
+    for _ in 0..2 {
+        match bounded(command, limit) {
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                eprintln!("FFmpeg stopped, running it again: {error}");
+            }
+            result => return result,
+        }
+    }
+    bounded(command, limit)
+}
+
 pub fn ffmpeg(args: &[&str], dir: &Path) {
-    success(
-        Command::new(test_oracle::require().ffmpeg())
-            .args(["-nostdin", "-v", "error", "-y"])
-            .args(policy())
-            .args(args)
-            .current_dir(dir)
-            .output()
-            .unwrap(),
-    );
+    let mut command = Command::new(test_oracle::require().ffmpeg());
+    command
+        .args(["-nostdin", "-v", "error", "-y"])
+        .args(policy())
+        .args(args)
+        .current_dir(dir);
+    success(reference(&mut command, LIMIT).unwrap());
 }
 
 /// CoreAV with the pinned FFmpeg's libx264 as its H.264 encoder program,
@@ -50,7 +74,8 @@ pub fn ffmpeg(args: &[&str], dir: &Path) {
 /// can code a short stream's frames differently. `input` are the options
 /// before `-i`.
 pub fn native(dir: &Path, input: &[&str], source: &str, options: &[&str], output: &str) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_coreav"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_coreav"));
+    command
         .args(["ffmpeg", "-y"])
         .args(input)
         .args(["-i", source])
@@ -61,9 +86,8 @@ pub fn native(dir: &Path, input: &[&str], source: &str, options: &[&str], output
         .env("COREAV_X264", dir.join("no-x264-program"))
         .env("COREAV_FALLBACK", dir.join("no-whole-command-fallback"))
         .env_remove("COREAV_FALLBACK_ACTIVE")
-        .env_remove("COREAV_STRICT_SAFE")
-        .output()
-        .unwrap()
+        .env_remove("COREAV_STRICT_SAFE");
+    bounded(&mut command, LIMIT).unwrap()
 }
 
 pub fn probe(dir: &Path, args: &[&str]) -> String {
@@ -199,4 +223,26 @@ fn framemd5(dir: &Path, output: &str) -> String {
         .filter(|line| !line.starts_with('#'))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reference_encode_that_stops_runs_again() {
+        let fixture = Fixture::new("reference-stops");
+        let run = |script: &str| {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", script]).current_dir(&fixture.0);
+            reference(&mut command, Duration::from_secs(2))
+        };
+        let once = run("test -e ran && exit 7; touch ran; sleep 600").unwrap();
+        assert_eq!(once.status.code(), Some(7), "{once:?}");
+        let always = run("echo >> runs; sleep 600").unwrap_err();
+        assert_eq!(always.kind(), io::ErrorKind::TimedOut);
+        assert!(always.to_string().contains("sleep 600"), "{always}");
+        let runs = std::fs::read(fixture.0.join("runs")).unwrap();
+        assert_eq!(runs, b"\n\n\n");
+    }
 }
