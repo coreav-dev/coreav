@@ -240,8 +240,9 @@ pub(crate) fn edited_decode_start(
 ///
 /// The per-track cursors and the queue of their next chunks are allocated
 /// once, before the first call, so the copy pass that runs inside allocates
-/// nothing beyond the copy buffer; each chunk costs
-/// a logarithm of the number of tracks.
+/// nothing beyond the copy buffer. The queue holds the tracks other than the
+/// one being stored: a chunk costs one comparison, and a logarithm of the
+/// number of tracks only where another track follows.
 pub(crate) fn interleave<E: From<Error>>(
     tracks: &[&Tables],
     ties: Ties,
@@ -262,20 +263,29 @@ pub(crate) fn interleave<E: From<Error>>(
         }
         cursors.push(chunks);
     }
-    while let Some(mut next) = queue.peek_mut() {
-        let index = next.0.index;
-        f(index, next.0.chunk)?;
+    let Some(Reverse(mut next)) = queue.pop() else {
+        return Ok(());
+    };
+    loop {
+        let index = next.index;
+        f(index, next.chunk)?;
         let (Some(chunks), Some(tables)) = (cursors.get_mut(index), tracks.get(index)) else {
             return Err(overflow().into());
         };
         if let Some(chunk) = chunks.next().transpose().map_err(E::from)? {
-            let sample = next.0.sample.saturating_add(next.0.chunk.samples);
-            *next = Reverse(Next::new(index, tables, chunk, sample, ties));
+            let sample = next.sample.saturating_add(next.chunk.samples);
+            next = Next::new(index, tables, chunk, sample, ties);
+            if let Some(mut first) = queue.peek_mut()
+                && first.0 < next
+            {
+                core::mem::swap(&mut first.0, &mut next);
+            }
+        } else if let Some(Reverse(first)) = queue.pop() {
+            next = first;
         } else {
-            std::collections::binary_heap::PeekMut::pop(next);
+            return Ok(());
         }
     }
-    Ok(())
 }
 
 /// A track's next chunk, ordered by decode time in seconds, then as
@@ -554,4 +564,93 @@ pub(crate) fn language(code: Option<[u8; 3]>) -> [u8; 3] {
 
 pub(crate) fn overflow() -> Error {
     Error::Overflow { offset: 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The order by definition: of every track's next chunk, the least time in
+    /// seconds, then the tie rule, then the earlier track.
+    fn by_definition(tracks: &[&Tables], ties: Ties) -> Vec<(usize, Chunk)> {
+        let mut left: Vec<Vec<(i128, Chunk)>> = tracks
+            .iter()
+            .map(|tables| {
+                let mut sample = 0;
+                let mut chunks: Vec<_> = tables
+                    .chunks()
+                    .map(|chunk| {
+                        let chunk = chunk.unwrap();
+                        let time = tables.order_time(&chunk, sample);
+                        sample += chunk.samples;
+                        (time, chunk)
+                    })
+                    .collect();
+                chunks.reverse();
+                chunks
+            })
+            .collect();
+        let mut order = Vec::new();
+        while let Some(track) = (0..tracks.len())
+            .filter(|track| !left[*track].is_empty())
+            .min_by(|a, b| {
+                let ((time, chunk), (other_time, other)) =
+                    (left[*a].last().unwrap(), left[*b].last().unwrap());
+                let size = match ties {
+                    Ties::TrackOrder => Ordering::Equal,
+                    Ties::SmallerFirst => chunk.bytes.cmp(&other.bytes),
+                };
+                (time * i128::from(tracks[*b].timescale()))
+                    .cmp(&(other_time * i128::from(tracks[*a].timescale())))
+                    .then(size)
+                    .then(a.cmp(b))
+            })
+        {
+            order.push((track, left[track].pop().unwrap().1));
+        }
+        order
+    }
+
+    #[test]
+    fn chunks_of_many_tracks_are_stored_by_time_then_ties() {
+        // Timescale, sample duration, samples, first size, decode start.
+        let shapes = [
+            (1000, 40, 25, 900, 0),
+            (48_000, 1024, 47, 300, -1024),
+            (90_000, 3600, 10, 200, 0),
+            (1000, 40, 0, 1, 0),
+            (1000, 40, 25, 100, 0),
+            (600, 24, 40, 500, 240),
+        ];
+        for chunk_bytes in [0, 700] {
+            let tables: Vec<Tables> = shapes
+                .iter()
+                .map(|(timescale, duration, samples, size, start)| {
+                    let mut tables = Tables::with_chunk_bytes(*timescale, 1 << 20, chunk_bytes);
+                    tables.decode_start = *start;
+                    for sample in 0..*samples {
+                        tables
+                            .push(size + sample % 3, *duration, sample % 8 == 0)
+                            .unwrap();
+                        if sample == 9 {
+                            tables.order_earlier(2 * duration);
+                        }
+                    }
+                    tables
+                })
+                .collect();
+            for count in 0..=shapes.len() {
+                let tracks: Vec<&Tables> = tables.iter().take(count).collect();
+                for ties in [Ties::TrackOrder, Ties::SmallerFirst] {
+                    let mut order = Vec::new();
+                    interleave(&tracks, ties, |track, chunk| {
+                        order.push((track, chunk));
+                        Ok::<_, Error>(())
+                    })
+                    .unwrap();
+                    assert_eq!(order, by_definition(&tracks, ties), "{count} {ties:?}");
+                }
+            }
+        }
+    }
 }

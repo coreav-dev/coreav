@@ -72,6 +72,30 @@ fn missing_input_keeps_the_existing_error_bytes() {
     assert_eq!(actual.stderr, expected.stderr);
 }
 
+/// The real `ffmpeg` can still write a file from a list whose first file cannot
+/// be read, so the command is refused, not failed.
+#[test]
+fn a_failed_join_with_the_aac_filter_is_refused_with_selection() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("native-h264-filter-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("cut.mp4"), [0, 0, 0, 32, b'f', b't', b'y', b'p']).unwrap();
+    let list = dir.join("list.txt");
+    std::fs::write(&list, "file 'cut.mp4'\n").unwrap();
+    let output = dir.join("out.mp4");
+    let [list, output] = [&list, &output].map(|path| path.to_str().unwrap());
+    let join = ["-y", "-f", "concat", "-i", list];
+    let copied = ["-c:v", "libx264", "-c:a", "copy", output];
+    let selected = |filter: &[&str]| {
+        let command = ["--native-h264-encoder", "ffmpeg"];
+        run(&[&command[..], &join, filter, &copied].concat())
+    };
+    assert_eq!(selected(&[]).status.code(), Some(1));
+    let filtered = selected(&["-bsf:a", "aac_adtstoasc"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(filtered.status.code(), Some(4), "{filtered:?}");
+}
+
 #[test]
 fn the_ffmpeg_help_bytes_do_not_depend_on_selection() {
     let expected = run(&["ffmpeg", "-h"]);

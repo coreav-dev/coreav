@@ -107,6 +107,8 @@ pub fn opus_options(command: &Command, source: &Stream) -> Result<OpusOptions, R
         channels: command.channels,
         sixteen_bit: matches!(entry("sample_fmt"), Some((_, Value::Str(f))) if f == "s16"),
         surround: true,
+        #[cfg(feature = "native-opus-encoder")]
+        native: command.native_opus,
         ..OpusOptions::default()
     };
     // A mono source keeps CoreAV's own limit of 510,000 (RFC 6716 section
@@ -118,7 +120,7 @@ pub fn opus_options(command: &Command, source: &Stream) -> Result<OpusOptions, R
     {
         return Err(refused("-b:a", text, "mono Opus takes at most 256k"));
     }
-    for name in super::args::OPUS_OPTIONS {
+    for &name in super::args::OPUS_OPTIONS {
         // `ffmpeg` reads only the last of a repeated option.
         let given = &command.encoding.opus;
         let Some((_, text)) = given.iter().rev().find(|(option, _)| *option == name) else {
@@ -488,12 +490,19 @@ pub fn request(
                 seconds.map(|s| coreav_transcode::OutputStart::Output(whole_micros(s)))
             }
         },
-        limit: match (command.frames.limit, command.duration) {
-            (Some(frames), _) => Some(coreav_transcode::OutputLimit::Frames(frames)),
-            (None, Some(seconds)) => Some(coreav_transcode::OutputLimit::Duration(whole_micros(
-                seconds,
-            ))),
-            (None, None) => None,
+        limit: match (
+            command.frames.limit,
+            command.duration,
+            command.input_duration,
+        ) {
+            (Some(frames), _, _) => Some(coreav_transcode::OutputLimit::Frames(frames)),
+            (None, Some(seconds), _) => Some(coreav_transcode::OutputLimit::Duration(
+                whole_micros(seconds),
+            )),
+            (None, None, Some(seconds)) => Some(coreav_transcode::OutputLimit::InputDuration(
+                whole_micros(seconds),
+            )),
+            (None, None, None) => None,
         },
         copied_audio_bit_rate: (audio_encoder.is_none() && job.pcm.is_none()).then(|| {
             audio_bitrate
@@ -898,15 +907,19 @@ pub(super) fn write_inner(
     .map_err(|failure| match failed(failure, job.audio_encoder) {
         // FFmpeg starts at any keyframe, conceals what it cannot decode and
         // writes the file.
-        Stop::Failed(failure) if request.start.is_some() && !failure.is_io() => {
+        Stop::Failed(failure)
+            if (request.start.is_some() || request.limit.is_some()) && !failure.is_io() =>
+        {
             let object = failure.to_json();
             let message = object
                 .get("message")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or_default();
             Stop::Refused(Refusal::NotNative(NotNative {
-                reason: Reason::Property("a seek in a source the transcode pipeline fails on"),
-                message: format!("not supported by coreav ffmpeg: a seek: {message}"),
+                reason: Reason::Property(
+                    "a seek or limit in a source the transcode pipeline fails on",
+                ),
+                message: format!("not supported by coreav ffmpeg: a seek or limit: {message}"),
             }))
         }
         stop => stop,

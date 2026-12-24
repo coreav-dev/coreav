@@ -168,9 +168,8 @@ for 1, 2, 3, 8 threads and one per CPU, for FLAC and for MP3).
   thread stops at a frame that needs such an overlap, and the caller's thread,
   which takes the jobs in stream order, decodes that job again with the
   overlaps the jobs before it left. Such jobs gain nothing from the threads,
-  and a stream of them takes about as long as on one thread, or up to about
-  twice as long when a job is a single packet, whose priming packet is then
-  also decoded twice. Jobs whose channels are in every frame, or in none, are never decoded twice.
+  and a stream of them takes about as long as on one thread, or longer when a
+  job is a single packet, whose priming packet is then also decoded twice. Jobs whose channels are in every frame, or in none, are never decoded twice.
   Rejected: finding the last frame with the channel before handing out a job,
   since the elements of a frame have no lengths and reading them is most of
   decoding it.

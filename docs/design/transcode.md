@@ -1285,7 +1285,7 @@ or native command admission. Existing non-frame-aligned EOF differences
 remain outside complete-file equality.
 
 The compatibility surface is `-c:a` or `-acodec libmp3lame`, default MP3
-encoding for `.mp3` or `-f mp3`, `-b:a` and `-q:a`/`-qscale:a`, with `-vn`
+encoding for `.mp3` or `-f mp3`, `-b:a` and `-q:a`/`-qscale:a`/`-q`, with `-vn`
 or one selected audio stream. The source's supported MP3 sampling rate is
 kept; channels are mono or stereo. Quality selects VBR, with a finite
 value from 0 to 9; absent quality selects the encoder's default or the
@@ -1323,8 +1323,8 @@ partly presented. The edit starts at media time 1,105, the encoder's and
 the decoder's delay, and presents the N samples encoded. Without video,
 audio that starts late keeps its distance as in the other MP4 outputs
 ("Audio-only output"). Beside encoded video, an audio stream that does not
-start at time 0 is refused, and so are copied audio, `-frames:v`, a trim
-and Matroska output.
+start at time 0 is refused, and so are copied audio, `-frames:v` and
+Matroska output; `-ss` and `-t` are in "Seeks and output limits".
 
 **Known deviation: every MP3 frame is a sync sample.** The track has no
 `stss`, so each frame is marked as one (ISO/IEC 14496-12 8.6.2), and no
@@ -1345,12 +1345,25 @@ within one second, `avgBitrate` the frames' bit rate, or 0 when they differ,
 and `bufferSizeDB` the bytes a buffer filled at `maxBitrate` must hold.
 FFmpeg writes a buffer size of 0 and the measured average in both rates.
 
-The boundary difference has another form here: for r from 1 to 45 the
-pinned FFmpeg's edit presents N + (46 - r) samples, and for r from 1 to 47
-it times the last, wholly padded, frame less than a frame after the one
-before it. CoreAV's edit presents the N samples encoded. A frame decodes to
-1,152 or 576 samples, so CoreAV keeps that distance between samples
-(ISO/IEC 14496-12 8.6.1.2).
+The boundary difference has another form here. When N is at least a frame
+and r is from 1 to 47, the pinned FFmpeg times the last, wholly padded, frame
+1,152 - r (or 576 - r) samples after the one before it, and its edit presents
+N samples, or up to that frame when that is more: N + 47 - 2r for r up to 23.
+A frame decodes to 1,152 or 576 samples, so CoreAV keeps that distance
+between samples (ISO/IEC 14496-12 8.6.1.2), and its edit presents the N
+samples encoded.
+
+The files therefore read back differently, though both store the same
+frames. For r from 24 to 47 FFmpeg's last frame starts inside its edit of N
+samples: the pinned `ffprobe` lists one more packet than for CoreAV's file,
+and the pinned `ffmpeg` decodes N + r samples from it. For r up to 23 the
+packets are as many, and FFmpeg's file decodes to the length of its edit.
+CoreAV's decodes to N in every case. From r of 48 on, the files are alike.
+
+An output shorter than a frame has no such early packet. Below 47 samples
+FFmpeg's edit presents 47, and its file decodes to 47; CoreAV's edit presents
+N and its file decodes to N, from as many packets. From 47 samples on the
+files are alike. All of this also holds when a seek or a limit sets N.
 
 ### The length of an MP4 source
 
@@ -1471,6 +1484,8 @@ that AAC source decoding is byte-identical to the oracle.
 
 The optional `native-h264-encoder` CLI feature and outer `--native-h264-encoder` flag prefer CoreAV's native H.264 encoder for eligible commands. The [native CLI design](cli-native-h264.md) defines its integer CRF and fixed-QP mapping, exact constant rational clocks, declared sample aspects, input limits, transactional retry, and unchanged default and release feature sets. The external encoder rules below remain the default and the fallback.
 
+The optional `native-opus-encoder` feature and outer `--native-opus-encoder` flag do the same for Opus at a constant bit rate. The [native Opus encoder design](opus-encoder.md) defines its scope and its choices; libopus remains the default and takes everything else.
+
 `coreav ffmpeg` ([`compat-cli.md`](compat-cli.md)) runs the common
 `ffmpeg` command lines of this job through this pipeline: one input, the
 video re-encoded with libx264, the audio copied, dropped, or one audio
@@ -1503,7 +1518,8 @@ behavior; scaling and bitrate parity are not extended here.
 An ignored `-q:v` needs no explicit encoder name when the effective video
 encoder is libx264.
 Explicit copy selection still refuses encoder options,
-and audio-only encoding still refuses video encoder options. See [FFmpeg's stream handling documentation](https://ffmpeg.org/ffmpeg.html#Stream-handling).
+and audio-only encoding still refuses video encoder options, except `-q:v`
+beside libmp3lame, which changes nothing. See [FFmpeg's stream handling documentation](https://ffmpeg.org/ffmpeg.html#Stream-handling).
 
 Audio bitrate `-b:a` also accepts the default AAC encoder for MP4 and M4A
 only when selected audio is actually encoded as AAC. Commands with an explicit
@@ -1546,6 +1562,13 @@ seek it always starts at the first packet. A seek with more than 3,000
 packets to decode before its first kept frame is refused, because FFmpeg
 starts at any keyframe and is far faster there.
 
+Before an I picture that starts an open GOP come its leading pictures, which
+reference the GOP before. When S is among them, FFmpeg can start at that I
+picture and drop them, so its video starts late: with an I picture at 0.6 s
+and a leading picture at 0.5 s, `-ss 0.5` gives a first frame at 0.1 s.
+CoreAV decodes from the GOP before and presents the source's frame at 0.5 s
+at time 0. An output `-ss` drops nothing in either program.
+
 FFmpeg leaves out the frames before the recovery point of a stream coded with
 intra refresh and no later IDR picture. CoreAV decodes them from the pictures
 before and keeps them.
@@ -1556,12 +1579,13 @@ at the last sample the output needs, and MP3 is decoded to its end. The
 samples are the ones a decode of the whole stream has
 ([`audio-decode.md`](audio-decode.md), "Part of a stream").
 
-Once a seek is under way, a decoding or encoding failure is a refusal (exit
-status 4) that reaches fallback, because FFmpeg conceals a frame it cannot
-decode and writes the file. An I/O error still fails.
+Once an encode with a seek or an output limit is under way, a decoding or
+encoding failure is a refusal (exit status 4) that reaches fallback, because
+FFmpeg conceals a frame it cannot decode and writes the file. An I/O error
+still fails.
 
-An output `-frames:v N` (or `-vframes N`) or an output `-t D` ends an MP4
-encode early, where the pinned FFmpeg ends it:
+An output `-frames:v N` (or `-vframes N`) or a `-t D` ends an MP4 encode
+early, where the pinned FFmpeg ends it:
 
 - `-frames:v N` keeps the first N presented video frames. FFmpeg closes
   the output where the video ends, even when N is at or past the source's
@@ -1574,19 +1598,25 @@ encode early, where the pinned FFmpeg ends it:
   nearest sample. After a seek, both count from S, with the frames at their
   rounded times; when the first of them is not at time 0, D is not rounded
   for the video.
+- `-t D` before `-i` limits what is read, so the video counts from the start
+  of its first kept frame instead: it keeps the frames that start before D
+  after that, D rounded to the nearest tick. The audio is the same. At 10
+  frames a second, `-ss 0.24 -t 0.3` keeps three frames before `-i` and two
+  after it.
 
 The video track's edit ends with its last kept frame or, without a seek,
 where the source's edit list ends the video, when that is sooner: a source
 whose edit ends inside its last frame keeps that end, as an encode of the
 whole source does. FFmpeg presents the whole frame. The source must be
 MP4 whose first presented video frame starts where its presentation
-starts, and whose audio, when selected, is encoded as AAC from a
-presentation that starts at zero with no empty edits. Both limits together,
-`-ss` in both places, `-to`, an input `-t`, copied audio or another audio
-encoder, `-fps_mode passthrough`, and a seek or limit that leaves no video
-frame still refuse (exit status 4) and reach fallback. When it leaves no
-audio, by a seek past the audio's end or by one video frame shorter than an
-AAC frame, the output has no audio track, as from FFmpeg.
+starts, and whose audio, when selected, is encoded as AAC or MP3 from a
+presentation that starts at zero with no empty edits. More than one limit,
+`-ss` in both places, an input `-t` with an output `-ss`, `-frames:v` with
+MP3, `-to`, copied audio or another audio encoder, `-fps_mode passthrough`,
+and a seek or limit that leaves no video frame still refuse (exit status 4)
+and reach fallback. When it leaves no audio, by a seek past the audio's end or
+by one video frame shorter than an AAC frame, the output has no audio track,
+as from FFmpeg.
 
 On audio encode routes, output `-ar` and `-ac` may explicitly repeat the
 selected source audio's sample rate and channel count. Validation uses the
@@ -1617,12 +1647,13 @@ explicit AAC, and default libx264 can use only the x264 program.
 | `-c:v:N copy`, or `-c copy`, for a selected MP4/MOV cover picture | the cover picture kept in the output's item list, unchanged; a cover picture the selection leaves out (the default selection does) is left out (`TranscodeOptions::left_out_covers`, [`compat-cli.md`](compat-cli.md), "Cover pictures"), and one the command would encode with libx264 is refused (`ffmpeg` fails on it) |
 | `-c:a`, `-acodec` `libopus` | `--audio opus` for the one selected audio stream ("Opus audio"), beside a video encoded with libx264; refused when other audio is selected beside it, for audio this build does not decode (FLAC, MP3, Opus, or AAC-LC with `aac`), for a channel layout Opus does not define, and without `-c:v libx264`. In a build without the `libopus` feature every `-c:a libopus` line is not native: FFmpeg runs it, or strict-safe mode refuses it and nothing runs |
 | `-c:a`, `-acodec` `aac` | `--audio aac` for the one selected audio stream ("AAC audio"), beside a video encoded with libx264, by FFmpeg's built-in `aac` encoder: the `ffmpeg` program `--audio aac` finds without `--ffmpeg` (`COREAV_FFMPEG`, else `PATH`), run as a process of its own. Every build has it. Refused when other audio is selected beside it, for audio this build does not decode (FLAC, MP3, Opus, or AAC-LC with `aac`), for more than two channels (`ffmpeg` writes a surround AAC stream), for a sample rate outside 8 to 64 kHz (nothing is resampled; `ffmpeg` encodes 88.2 and 96 kHz as they are), without `-c:v libx264`, when no `ffmpeg` program is found or it has no `aac` encoder (`--audio aac`'s refusals), and always in strict-safe mode. Output `-ar` and `-ac` may repeat the selected source values as described above. Its other options (`-profile:a`, `-aac_coder`, `-q:a`, `-af`) and other AAC encoders (`libfdk_aac`) are refused as unlisted |
-| `-c:a`, `-acodec` `libmp3lame` | the one selected audio stream encoded to MP3 ("MP3 audio", "MP3 in MP4"), in MP4 output, by the same `ffmpeg` program as `aac`; at 16, 22.05, 24, 32, 44.1 or 48 kHz, mono or stereo. `-q:a`/`-qscale:a` Q selects VBR quality from 0 to 9 |
+| `-c:a`, `-acodec` `libmp3lame` | the one selected audio stream encoded to MP3 ("MP3 audio", "MP3 in MP4"), in MP4 output, by the same `ffmpeg` program as `aac`; at 16, 22.05, 24, 32, 44.1 or 48 kHz, mono or stereo. `-q:a`/`-qscale:a`/`-q` Q selects VBR quality from 0 to 9, the last one given |
 | `-c:a`, `-acodec` `pcm_s16le` | the one selected audio stream written as 16-bit PCM ("PCM in MP4"), in MP4 output; `-b:a` changes nothing, as in FFmpeg |
 | `-b:a RATE` | `--audio-bitrate`: FFmpeg's number syntax, in bits a second, 6k to 256k for each channel (510k for mono) with `-c:a libopus`, 16k to 512k with explicit or default AAC, 8k to 320k with `-c:a libmp3lame`; without it, the encoder's default; audio encoding only |
 | `-an` | no audio |
 | `-crf Q` | `--crf`, 0 to 51, fractions as given |
-| `-q:v Q` | ignored on the effective libx264 video encode route, including MP4's default codec, as in the pinned FFmpeg; only finite decimal numbers, optionally with an exponent, are admitted, not expressions or nonfinite values. Other encoders, copy and audio-only outputs still refuse it |
+| `-q:v Q` | ignored on the effective libx264 video encode route, including MP4's default codec, as in the pinned FFmpeg; only finite decimal numbers, optionally with an exponent, are admitted, not expressions or nonfinite values. Other encoders, copy and audio-only outputs still refuse it, except audio-only libmp3lame |
+| `-q Q` | `-q:v Q` and `-q:a Q` together, so only with libmp3lame: with aac it changes FFmpeg's output, and with libopus FFmpeg fails |
 | `-b:v RATE` | `--bitrate`: FFmpeg's number syntax (`k`, `M`, a fraction), in bits a second, divided by 1,000 with the remainder dropped as libx264 receives it (`1M` 1,000, `1234567` 1,234 kbit/s, checked on the pinned FFmpeg as a black box); a rate below 1,000 is refused |
 | `-preset P` | `--preset` |
 | `-threads N` after the input | `--threads`; `0` is the encoder's own choice |

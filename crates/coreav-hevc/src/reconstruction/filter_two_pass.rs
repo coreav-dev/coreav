@@ -60,12 +60,12 @@ impl<'a> Filter<'a> {
                 {
                     continue;
                 }
-                let strength = strength(
-                    pcell,
-                    qcell,
-                    self.references,
-                    transform_boundary(qcell, [lx, ly], self.info.ctb_log2, horizontal)?,
-                )?;
+                let strength = strength(pcell, qcell, self.references, {
+                    let size = 1usize << (self.info.ctb_log2 - u32::from(qcell.depth()));
+                    let coordinate = if horizontal { ly } else { lx };
+                    qcell.transform_edges() & (1 << usize::from(horizontal)) != 0
+                        || coordinate % size == 0
+                })?;
                 if component == 0 {
                     *counts
                         .boundary_strengths

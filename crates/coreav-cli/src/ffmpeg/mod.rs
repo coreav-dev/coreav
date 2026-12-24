@@ -262,7 +262,8 @@ writers, with ffmpeg's stream selection (-map, -vn, -an, -sn, -dn):
   .avi (or -f avi): bounded H.264, MP3 and integer PCM packet output
   -ss, -t or -to, before or after -i: a clip
   -f segment with MP4 segments: a split every -segment_time
-  -f concat with an MP4 output: a join of the list's files
+  -f concat with an MP4 output: a join of the list's files, also with
+    -bsf:a aac_adtstoasc
   one FLAC audio stream to .wav (or -f wav): pcm_s16le by default
   -f s16le or -f f32le after -i: headerless PCM to a file or stdout
   raw audio stdout names: -, pipe: or pipe:1
@@ -293,11 +294,13 @@ Ogg, WebM or Matroska to .ogg, .opus, .webm, .mka or .mkv, also to stdout.
 .opus and .webm select it. Its options: -ar, -ac 1 or 2, -vbr, -application,
 -frame_duration, -compression_level, -cutoff, -fec and -packet_loss.
 For MP3, use a .mp3 output (or -f mp3), or an MP4 output with
--c:a libmp3lame, alone or beside encoded video; -b:a, or -q:a/-qscale:a 0 to 9.
+-c:a libmp3lame, alone or beside encoded video; -b:a, or -q:a, -qscale:a or
+-q 0 to 9.
 For 16-bit PCM in MP4, use -c:a pcm_s16le, beside encoded video or, for
 mono 48 kHz audio, alone.
-From MP4 to MP4 without audio or with AAC audio, an encode of the video
-also takes -ss before or after -i, with an output -t or -frames:v.
+From MP4 to MP4 without audio or with AAC or MP3 audio, an encode of the
+video also takes -ss before or after -i, with -t before or after it or,
+without MP3, -frames:v.
 Use -vn or -map a to select audio only. Audio encoding needs no video decoder.
 With -c:v copy they copy one MP4/MOV video stream to MP4 beside audio
 encoded to AAC, which may come from another MP4/MOV input.
@@ -339,14 +342,38 @@ pub fn run_attempt(
     strict_safe: StrictSafe,
     attempt: native_h264::EncodeAttempt,
 ) -> Result<serde_json::Value, Stop> {
-    run_command(
-        args::parse(args)?,
+    let command = args::parse(args)?;
+    let filtered = command.aac_filter;
+    run_command(command, strict_safe, None, None, None, Some(attempt))
+        .map_err(|stop| filtered_join(filtered, stop))
+}
+
+/// Runs `args` with CoreAV's own Opus encoder preferred to libopus
+/// (`docs/design/opus-encoder.md`, "Selection"). `None` for a command that
+/// [`run`] is to take as it is: in strict-safe mode, or without an encode of
+/// a file.
+#[cfg(feature = "native-opus-encoder")]
+pub fn run_native_opus(
+    args: &[String],
+    strict_safe: StrictSafe,
+) -> Option<Result<serde_json::Value, Stop>> {
+    if strict_safe.on() || !matches!(args::summary(args), Ok(None)) {
+        return None;
+    }
+    let mut command = args::parse(args).ok()?;
+    if args::stdin(&command.input) {
+        return None;
+    }
+    command.native_opus = true;
+    Some(run_command(
+        command,
         strict_safe,
         None,
         None,
         None,
-        Some(attempt),
-    )
+        #[cfg(feature = "native-h264-encoder")]
+        None,
+    ))
 }
 
 /// Runs a parsed pipe command from its privately spooled encoded input.
@@ -418,6 +445,7 @@ fn run_with_input(
     spooled: Option<&std::fs::File>,
 ) -> Result<serde_json::Value, Stop> {
     let command = args::parse(args)?;
+    let filtered = command.aac_filter;
     run_command(
         command,
         strict_safe,
@@ -427,6 +455,26 @@ fn run_with_input(
         #[cfg(feature = "native-h264-encoder")]
         None,
     )
+    .map_err(|stop| filtered_join(filtered, stop))
+}
+
+/// A failed join with `aac_adtstoasc`, as a refusal: FFmpeg can still write a
+/// file from a list of several containers, or one with files it cannot read.
+fn filtered_join(filtered: bool, stop: Stop) -> Stop {
+    let failure = match stop {
+        Stop::Failed(failure) if filtered => failure,
+        stop => return stop,
+    };
+    let json = failure.to_json();
+    let message = json.get("message").and_then(serde_json::Value::as_str);
+    Refusal::NotNative(NotNative::property(
+        "bitstream filters: aac_adtstoasc on a join that fails",
+        format!(
+            "not supported by coreav ffmpeg: aac_adtstoasc on a join that fails: {}",
+            message.unwrap_or_default()
+        ),
+    ))
+    .into()
 }
 
 #[cfg_attr(not(feature = "transcode"), allow(unused_variables))]
@@ -981,6 +1029,18 @@ pub fn plan(
                 ));
             }
         };
+        if command.aac_filter
+            && let JoinAudio::Stream(index) = audio
+            && !report.streams.get(index).is_some_and(|stream| {
+                stream.entries.iter().any(|(key, value)| {
+                    *key == "codec_name" && matches!(value, Value::Str(name) if name == "aac")
+                })
+            })
+        {
+            return Err(Refusal::not_native(
+                "bitstream filters: aac_adtstoasc on audio other than AAC",
+            ));
+        }
         return Ok(Job::Join {
             paths,
             video,
@@ -1308,11 +1368,8 @@ fn transcode_job(
             "H.264 video in WebM (WebM permits VP8, VP9 or AV1)",
         ));
     }
-    let ends = [command.input_duration, command.input_until, command.until];
-    if ends.iter().any(Option::is_some) {
-        return Err(Refusal::not_native(
-            "an input -t or -to, or an output -to, while encoding",
-        ));
+    if command.input_until.is_some() || command.until.is_some() {
+        return Err(Refusal::not_native("-to while encoding"));
     }
     if command.input_seek.is_some() && command.seek.is_some() {
         return Err(Refusal::not_native(
@@ -1444,9 +1501,10 @@ fn transcode_job(
 
 /// The refusals of an encode that `-ss` starts late, or `-frames:v` or `-t`
 /// ends early, where it would not start or end as `ffmpeg` does: outside
-/// MP4 output from an ISO source, beside audio other than one aac encode,
-/// with both limits, with `-fps_mode passthrough`, with a seek before the
-/// start, or with a limit that keeps nothing.
+/// MP4 output from an ISO source, beside audio other than one aac encode or,
+/// without a frame limit, one libmp3lame encode, with more than one limit,
+/// with an input `-t` beside an output `-ss`, with `-fps_mode passthrough`,
+/// with a seek before the start, or with a limit that keeps nothing.
 fn limit_admission(
     command: &Command,
     container: Container,
@@ -1454,8 +1512,16 @@ fn limit_admission(
     audio_encoder: Option<args::AudioEncoder>,
 ) -> Result<(), Refusal> {
     let refuse = |why: &'static str| Err(Refusal::not_native(why));
-    if command.frames.limit.is_some() && command.duration.is_some() {
-        return refuse("-frames:v beside -t while encoding");
+    let limits = [
+        command.frames.limit.is_some(),
+        command.duration.is_some(),
+        command.input_duration.is_some(),
+    ];
+    if limits.iter().filter(|given| **given).count() > 1 {
+        return refuse("more than one of -frames:v, -t and an input -t while encoding");
+    }
+    if command.input_duration.is_some() && command.seek.is_some() {
+        return refuse("an input -t beside an output -ss while encoding");
     }
     if command.muxer != Muxer::Mp4 || container != Container::Isobmff {
         return refuse(
@@ -1465,7 +1531,12 @@ fn limit_admission(
     if command.encoding.passthrough {
         return refuse("a seek, frame limit or time limit with -fps_mode passthrough");
     }
-    if command.frames.limit == Some(0) || command.duration.is_some_and(|d| d.num <= 0) {
+    if command.frames.limit == Some(0)
+        || [command.duration, command.input_duration]
+            .iter()
+            .flatten()
+            .any(|d| d.num <= 0)
+    {
         return refuse("a frame or time limit that keeps nothing");
     }
     let seek = command.input_seek.or(command.seek);
@@ -1474,7 +1545,13 @@ fn limit_admission(
     }
     match (audio_encoder, others) {
         (None, []) | (Some(args::AudioEncoder::Aac), [_]) => Ok(()),
-        _ => refuse("a seek, frame limit or time limit beside audio other than one aac encode"),
+        (Some(args::AudioEncoder::Libmp3lame), [_]) if command.frames.limit.is_none() => Ok(()),
+        (Some(args::AudioEncoder::Libmp3lame), [_]) => {
+            refuse("a frame limit beside audio encoded with libmp3lame")
+        }
+        _ => refuse(
+            "a seek, frame limit or time limit beside audio other than one aac or libmp3lame encode",
+        ),
     }
 }
 
@@ -2668,6 +2745,7 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
                 placement: Placement::At(offsets.clone()),
                 compatibility: Some(coreav_isobmff_write::JoinCompatibility {
                     muxer_encoder: MUXER_ENCODER.to_owned(),
+                    aac_adtstoasc: command.aac_filter,
                 }),
             };
             let summary =

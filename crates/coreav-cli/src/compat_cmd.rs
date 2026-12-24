@@ -217,6 +217,19 @@ pub fn run_ffmpeg_native(args: &[OsString], strict_safe: StrictSafe) -> ExitCode
     }
 }
 
+/// `coreav --native-opus-encoder ffmpeg`.
+#[cfg(feature = "native-opus-encoder")]
+pub fn run_ffmpeg_native_opus(args: &[OsString], strict_safe: StrictSafe) -> ExitCode {
+    let text = match strings("ffmpeg", args) {
+        Ok(text) => text,
+        Err(code) => return code,
+    };
+    match ffmpeg::run_native_opus(&text, strict_safe) {
+        Some(result) => finish_ffmpeg(&text, strict_safe, None, result),
+        None => run_ffmpeg(args, strict_safe),
+    }
+}
+
 pub(super) struct EncodedInput {
     path: std::path::PathBuf,
     file: Option<std::fs::File>,

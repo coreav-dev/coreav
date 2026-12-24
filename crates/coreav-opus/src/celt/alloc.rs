@@ -10,7 +10,7 @@
 
 use super::energy::MAX_FINE;
 use super::{BANDS, Bands, at, set, width};
-use crate::range::RangeDecoder;
+use crate::coder::Coder;
 use crate::tables::celt as t;
 
 /// Eighth bits per bit (`BITRES`).
@@ -61,11 +61,30 @@ fn vector(q: usize, band: usize, channels: i32, lm: usize, trim: i32, cap: &[i32
     if bits > 0 { (bits + trim).max(0) } else { bits }
 }
 
+/// What an encoder decides inside the allocation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Choices {
+    /// The bands that had shape bits in the frame before.
+    pub(super) coded_before: usize,
+    /// The first band to code with intensity stereo.
+    pub(super) intensity: usize,
+    pub(super) dual_stereo: bool,
+}
+
+/// Whether an encoder codes the shape of a band that can have `bits` eighth
+/// bits for `samples` coefficients (5.3.4.3): from 7/16 bit each if the
+/// frame before coded it, else from 9/16.
+fn worth_coding(bits: i32, samples: i32, before: bool) -> bool {
+    let sixteenths = if before { 7 } else { 9 };
+    2 * bits >= sixteenths * samples
+}
+
 /// The allocation of a frame with `total` eighth bits for the bands
-/// (4.3.3), reading the skip, intensity and dual stereo symbols it codes.
+/// (4.3.3), coding the skip, intensity and dual stereo symbols within it.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn allocate(
-    rd: &mut RangeDecoder<'_>,
+pub(super) fn allocate<C: Coder>(
+    coder: &mut C,
+    choices: Choices,
     bands: Bands,
     boost: &[i32; BANDS],
     cap: &[i32; BANDS],
@@ -219,7 +238,9 @@ pub(super) fn allocate(
         let rest = (left - (edge(band) - start_edge)).max(0);
         let mut band_bits = at(bits, band) + per_bin * (edge(coded) - edge(band)) + rest;
         if band_bits >= at(&threshold, band).max(floor + EIGHTHS) {
-            if rd.bit_logp(1) {
+            let samples = (c * width(band) as i32) << lm;
+            let keep = C::ENCODES && worth_coding(band_bits, samples, band < choices.coded_before);
+            if coder.code_bit(keep, 1) {
                 break;
             }
             sum += EIGHTHS;
@@ -238,13 +259,15 @@ pub(super) fn allocate(
     a.coded = coded;
 
     if intensity_reserve > 0 {
-        a.intensity = bands.start + rd.uint((coded + 1 - bands.start) as u32) as usize;
+        let want = choices.intensity.min(coded).saturating_sub(bands.start) as u32;
+        a.intensity =
+            bands.start + coder.code_uint(want, (coded + 1 - bands.start) as u32) as usize;
     }
     if a.intensity <= bands.start {
         total += dual_reserve;
         dual_reserve = 0;
     }
-    a.dual_stereo = dual_reserve > 0 && rd.bit_logp(1);
+    a.dual_stereo = dual_reserve > 0 && coder.code_bit(choices.dual_stereo, 1);
 
     // Spread what is left over the coded bands, by width, then the
     // remainder from the bottom.

@@ -730,6 +730,12 @@ pub struct JoinOptions {
 pub struct JoinCompatibility {
     /// Format-level encoder identification written to the output metadata.
     pub muxer_encoder: String,
+    /// Fail on AAC that FFmpeg's `aac_adtstoasc` filter may change instead
+    /// of copying it: a track whose `AudioSpecificConfig` is unreadable or
+    /// names another object type than AAC Main, LC, SSR, LTP, LD or ELD, or a
+    /// packet that is shorter than two bytes or starts with an ADTS sync word
+    /// (ISO/IEC 14496-3 1.A.3.2.1).
+    pub aac_adtstoasc: bool,
 }
 
 /// One input of a join. Times are exact, in seconds.

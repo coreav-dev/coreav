@@ -897,6 +897,17 @@ fn a_short_last_packet_ends_every_output() {
                 assert!(result.status.success(), "{case}: {result:?}");
                 assert_eq!(samples(dir, &mine).len(), declared, "{case}");
             }
+            for encoder in ["aac", "libmp3lame"] {
+                let case = format!("{codec}, edit list {edits}, -ss 0.4 to {encoder}");
+                let seek = ["-ss", "0.4", "-i", "short.mp4", "-c:a", encoder];
+                let result = native(dir, &[&seek[..], &["mine.mp4"]].concat());
+                assert!(result.status.success(), "{case}: {result:?}");
+                assert_eq!(
+                    samples(dir, "mine.mp4").len(),
+                    declared - 2 * 19_200,
+                    "{case}"
+                );
+            }
         }
     }
 }

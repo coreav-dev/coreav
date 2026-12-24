@@ -191,6 +191,7 @@ pub fn join_mp4<S: Source, W: Write>(
                     limits,
                     &mut budget,
                     &mut flac_survey,
+                    compatibility.is_some_and(|c| c.aac_adtstoasc),
                 )
                 .map_err(|e| at(input, e))?,
             ),
@@ -1424,7 +1425,29 @@ fn audio_span<'a, S: Source>(
     limits: &Limits,
     budget: &mut Budget,
     flac_survey: &mut Option<flac::Survey>,
+    aac_adtstoasc: bool,
 ) -> Result<AudioSpan<'a>, Error> {
+    let refuse_adts = aac_adtstoasc && track.description.codec == Codec::Aac;
+    if refuse_adts && track.description.profile.is_none() {
+        return Err(unsupported(
+            "bitstream filters: AAC without a readable AudioSpecificConfig",
+        ));
+    }
+    // AAC Main, LC, SSR, LTP, LD and ELD, alone or as the core of HE-AAC
+    // (ISO/IEC 14496-3 table 1.17). The table also has audio other than AAC.
+    if refuse_adts
+        && !matches!(
+            track.description.profile,
+            Some(coreav_isobmff::Profile::Aac {
+                object_type: 1..=4 | 23 | 39,
+                ..
+            })
+        )
+    {
+        return Err(unsupported(
+            "bitstream filters: an audio object type that is not read as AAC",
+        ));
+    }
     let gapless = gapless(movie, track, &mut Shared(source))?;
     let timeline = Timeline::with_several(track, movie, gapless)?;
     let scaled = Scaled::of(&timeline)?;
@@ -1438,6 +1461,20 @@ fn audio_span<'a, S: Source>(
     let mut next_dts: Option<i64> = None;
     for packet in movie.packets(track.index, Shared(source), limits, budget)? {
         let packet = packet?;
+        if refuse_adts {
+            if packet.size < 2 {
+                return Err(unsupported(
+                    "bitstream filters: an AAC packet shorter than two bytes",
+                ));
+            }
+            let mut start = [0; 2];
+            Shared(source).read_exact_at(packet.offset, &mut start)?;
+            if u16::from_be_bytes(start) >> 4 == 0xFFF {
+                return Err(unsupported(
+                    "bitstream filters: an AAC packet that starts with an ADTS sync word",
+                ));
+            }
+        }
         if let Some(survey) = flac_survey.as_mut() {
             let valid = flac::header(source, &packet)?.is_some_and(|head| {
                 track

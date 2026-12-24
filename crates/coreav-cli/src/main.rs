@@ -112,6 +112,15 @@ struct Cli {
     #[cfg(feature = "native-h264-encoder")]
     #[arg(long)]
     native_h264_encoder: bool,
+    /// Prefer CoreAV's own Opus encoder for ffmpeg commands with `-c:a
+    /// libopus -vbr off` that it takes; other commands keep libopus.
+    #[cfg(feature = "native-opus-encoder")]
+    #[arg(long)]
+    #[cfg_attr(
+        feature = "native-h264-encoder",
+        arg(conflicts_with = "native_h264_encoder")
+    )]
+    native_opus_encoder: bool,
     #[cfg(feature = "input-capture")]
     #[arg(long, hide = true)]
     capture_encoder_input: Option<PathBuf>,
@@ -1030,6 +1039,19 @@ fn run(cli: Cli, this: Option<PathBuf>, host: CommandHost) -> ExitCode {
                 compat_cmd::run_ffmpeg_native(&args.args, StrictSafe::new(cli.strict_safe))
             }
             _ => usage("--native-h264-encoder requires the ffmpeg command"),
+        };
+    }
+    #[cfg(feature = "native-opus-encoder")]
+    if cli.native_opus_encoder {
+        #[cfg(feature = "input-capture")]
+        if cli.capture_encoder_input.is_some() {
+            return usage("native Opus selection cannot capture an external encoder's input");
+        }
+        return match &cli.command {
+            Command::Ffmpeg(args) => {
+                compat_cmd::run_ffmpeg_native_opus(&args.args, StrictSafe::new(cli.strict_safe))
+            }
+            _ => usage("--native-opus-encoder requires the ffmpeg command"),
         };
     }
     #[cfg(feature = "input-capture")]

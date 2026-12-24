@@ -56,6 +56,111 @@ class InstructionTolerance(unittest.TestCase):
                     self.assertEqual(failed, [name] if expected == "SLOWER" else [])
 
 
+class StoredLimit(unittest.TestCase):
+    LIMIT = {"tolerance": 0.05, "startup": 100_000,
+             "cases": {"ffmpeg-C18-clip-input": {"instructions": 1_000_000},
+                       "thumbnail": {"instructions": 1_000_000}},
+             "url_cases": {"url-clip": {"sha256": "a", "requests": 5, "rounds": 3, "bytes": 1_000_000}}}
+
+    def counts(self, c18=1_000_000, startup=100_000, thumbnail=1_000_000, rounds=3, received=1_000_000):
+        return {"startup": startup,
+                "cases": {"ffmpeg-C18-clip-input": {"instructions": c18}, "thumbnail": {"instructions": thumbnail}},
+                "url_cases": {"url-clip": {"sha256": "a", "requests": 5, "rounds": rounds, "bytes": received}}}
+
+    def test_only_the_change_that_crosses_the_limit_is_blamed(self):
+        for base, head, blamed in ((1_040_000, 1_050_001, True), (1_050_000, 1_050_001, True),
+                                   (1_040_000, 1_050_000, False), (1_050_001, 1_060_000, False),
+                                   (1_060_000, 1_050_001, False), (1_060_000, 1_040_000, False)):
+            with self.subTest(base=base, head=head):
+                errors = bench_guard.crossings(self.counts(base), self.counts(base), self.LIMIT)
+                self.assertEqual(errors, [])
+                errors = bench_guard.crossings(self.counts(head), self.counts(base), self.LIMIT)
+                self.assertEqual(len(errors), blamed)
+                for error in errors:
+                    for part in ("ffmpeg-C18-clip-input", f"{head:,}", f"{base:,}", "1,000,000", "5.0%"):
+                        self.assertIn(part, error)
+
+    def test_every_kind_of_case_main_compares_is_held_to_the_limit(self):
+        self.assertIn("thumbnail", bench_guard.DECODER_CASES)
+        for name, head in (("start-up", {"startup": 105_001}), ("thumbnail", {"thumbnail": 1_050_001}),
+                           ("url-clip", {"rounds": 4}), ("url-clip", {"received": 1_020_001})):
+            with self.subTest(head=head):
+                error, = bench_guard.crossings(self.counts(**head), self.counts(), self.LIMIT)
+                self.assertTrue(error.startswith(f"{name} goes over"), error)
+        moved = self.counts(c18=1_055_000, startup=45_000)
+        self.assertEqual(bench_guard.crossings(moved, self.counts(), self.LIMIT), [])
+
+    def test_a_url_case_names_the_limit_it_is_held_to(self):
+        for name, sha256, received, allowed in (
+                ("url-clip", "a", 1_030_000, "requests +0, rounds +0, bytes +2.0%"),
+                ("url-clip", "b", 1_110_000, "requests +1, rounds +1, bytes +10.0%"),
+                ("url-extract-audio", "a", 1_030_000, "requests +0, rounds +4, bytes +2.0%")):
+            with self.subTest(name=name, sha256=sha256):
+                head, base, limit = (dict(counts, url_cases={name: counts["url_cases"]["url-clip"]})
+                                     for counts in (self.counts(received=received), self.counts(received=1_015_000),
+                                                    self.LIMIT))
+                head["url_cases"][name]["sha256"] = base["url_cases"][name]["sha256"] = sha256
+                error, = bench_guard.crossings(head, base, limit)
+                self.assertTrue(error.endswith(f"(allowed above it: {allowed})"), error)
+                self.assertIn(f"{received:,} bytes with this change", error)
+                self.assertIn("1,015,000 bytes at the base commit", error)
+
+    def test_the_limit_is_judged_by_the_rules_of_main(self):
+        higher = dict(self.LIMIT, tolerance=0.10)
+        self.assertEqual(bench_guard.crossings(self.counts(1_099_000), self.counts(), higher), [])
+        self.assertEqual(len(bench_guard.crossings(self.counts(1_101_000), self.counts(), higher)), 1)
+        moved = self.counts(thumbnail=1_055_000, startup=45_000)
+        self.assertEqual(len(bench_guard.crossings(moved, self.counts(), self.LIMIT)), 1)
+        other_bytes = self.counts(received=1_090_000)
+        other_bytes["url_cases"]["url-clip"]["sha256"] = "b"
+        self.assertEqual(bench_guard.crossings(other_bytes, self.counts(), self.LIMIT), [])
+        self.assertEqual(bench_guard.crossings(self.counts(9_000_000, rounds=9), self.counts(),
+                                               dict(self.LIMIT, cases={}, url_cases={})), [])
+
+    def test_a_case_the_base_commit_cannot_run_is_held_to_the_limit(self):
+        base = self.counts()
+        del base["cases"]["ffmpeg-C18-clip-input"]
+        self.assertEqual(bench_guard.crossings(self.counts(), base, self.LIMIT), [])
+        error, = bench_guard.crossings(self.counts(1_050_001), base, self.LIMIT)
+        self.assertIn("no count at the base commit", error)
+
+    def test_a_rise_within_the_tolerance_of_the_base_fails_the_run_that_crosses(self):
+        name, startup = "ffmpeg-C18-clip-input", self.LIMIT["startup"]
+        for before, count, limited, exit_code in ((1_040_000, 1_055_000, True, 1), (1_040_000, 1_055_000, False, 0),
+                                                  (1_055_000, 1_056_000, True, 0), (1_030_000, 1_040_000, True, 0)):
+            with self.subTest(before=before, count=count, limited=limited), \
+                 tempfile.TemporaryDirectory() as directory:
+                work = pathlib.Path(directory)
+                (work / "stored.json").write_text(json.dumps(self.LIMIT))
+                counted = [(startup, None), (startup + count, None)]
+                (work / "basic.mp4").write_bytes(b"fixture")
+                sha256 = bench_guard.hashlib.sha256(b"fixture").hexdigest()
+                base = {"tolerance": 0.05, "startup": startup, "url_cases": {},
+                        "cases": {name: {"instructions": before, "sha256": sha256}}}
+                (work / "base.json").write_text(json.dumps(base))
+                argv = ["bench_guard.py", "--coreav", "coreav", "--fixtures", str(work), "--baseline",
+                        str(work / "base.json"), "--write", str(work / "counts.json"),
+                        *(["--limit", str(work / "stored.json")] if limited else [])]
+                output, errors = io.StringIO(), io.StringIO()
+                with patch.multiple(bench_guard, CASES={name: bench_guard.CASES[name]}, URL_CASES={}), \
+                     patch.object(bench_guard, "derive"), patch.object(bench_guard, "generate", return_value={}), \
+                     patch.object(bench_guard, "craft", return_value={}), \
+                     patch.object(bench_guard, "version", return_value="1"), patch.object(sys, "argv", argv), \
+                     patch.object(bench_guard, "instructions", side_effect=counted * 2), \
+                     contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+                    result = bench_guard.main()
+                    if limited:
+                        (work / "stored.json").unlink()
+                        with self.assertRaises(FileNotFoundError):
+                            bench_guard.main()
+                self.assertEqual(result, exit_code, errors.getvalue())
+                self.assertIn("| ok |", output.getvalue())
+                self.assertEqual(json.loads((work / "counts.json").read_text())["cases"][name]["instructions"], count)
+                for text in (output.getvalue(), errors.getvalue()):
+                    self.assertEqual(f"{name} goes over the limit" in text and f"{count:,}" in text
+                                     and f"{before:,}" in text, bool(exit_code))
+
+
 class FfmpegGuard(unittest.TestCase):
     def test_required_refusals_are_only_the_two_approved_commands(self):
         self.assertEqual(bench_guard.REQUIRED_REFUSALS,

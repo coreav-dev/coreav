@@ -12,7 +12,8 @@ writers, with ffmpeg's stream selection (-map, -vn, -an, -sn, -dn):
   .avi (or -f avi): bounded H.264, MP3 and integer PCM packet output
   -ss, -t or -to, before or after -i: a clip
   -f segment with MP4 segments: a split every -segment_time
-  -f concat with an MP4 output: a join of the list's files
+  -f concat with an MP4 output: a join of the list's files, also with
+    -bsf:a aac_adtstoasc
   one FLAC audio stream to .wav (or -f wav): pcm_s16le by default
   -f s16le or -f f32le after -i: headerless PCM to a file or stdout
   raw audio stdout names: -, pipe: or pipe:1
@@ -43,11 +44,13 @@ Ogg, WebM or Matroska to .ogg, .opus, .webm, .mka or .mkv, also to stdout.
 .opus and .webm select it. Its options: -ar, -ac 1 or 2, -vbr, -application,
 -frame_duration, -compression_level, -cutoff, -fec and -packet_loss.
 For MP3, use a .mp3 output (or -f mp3), or an MP4 output with
--c:a libmp3lame, alone or beside encoded video; -b:a, or -q:a/-qscale:a 0 to 9.
+-c:a libmp3lame, alone or beside encoded video; -b:a, or -q:a, -qscale:a or
+-q 0 to 9.
 For 16-bit PCM in MP4, use -c:a pcm_s16le, beside encoded video or, for
 mono 48 kHz audio, alone.
-From MP4 to MP4 without audio or with AAC audio, an encode of the video
-also takes -ss before or after -i, with an output -t or -frames:v.
+From MP4 to MP4 without audio or with AAC or MP3 audio, an encode of the
+video also takes -ss before or after -i, with -t before or after it or,
+without MP3, -frames:v.
 Use -vn or -map a to select audio only. Audio encoding needs no video decoder.
 With -c:v copy they copy one MP4/MOV video stream to MP4 beside audio
 encoded to AAC, which may come from another MP4/MOV input.
