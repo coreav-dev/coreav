@@ -4,11 +4,12 @@
 //! of each decision.
 
 use super::alloc::Choices;
+use super::analysis::{self, Spectrum};
 use super::bands::Folding;
 use super::energy::FLOOR;
-use super::frame::{self, Decisions, Signal};
+use super::frame::{self, Decisions};
 use super::mdct::{self, OVERLAP};
-use super::{BANDS, Bands, Frame, MAX_FRAME, PREEMPHASIS, at, edge, set};
+use super::{BANDS, Bands, Frame, MAX_FRAME, PREEMPHASIS, SHORT, at, edge, set};
 use crate::math::{exp2, log2};
 use crate::range_encoder::RangeEncoder;
 use crate::tables::celt as t;
@@ -81,13 +82,10 @@ impl Encoder {
         change: impl FnOnce(&mut Decisions),
     ) {
         let stereo = channels == 2;
-        let mut x = [[0f32; FRAME]; 2];
-        let mut signal = Signal {
-            energy: [[FLOOR; BANDS]; 2],
-            amplitude: [[1.0; BANDS]; 2],
-        };
+        let mut long = Spectrum::default();
+        let mut short = Spectrum::default();
         let mut silence = true;
-        for (c, row) in x.iter_mut().enumerate().take(channels) {
+        for c in 0..channels.min(2) {
             let samples = pcm.iter().skip(c).step_by(channels);
             self.push(c, samples.copied());
             let window = self
@@ -96,17 +94,34 @@ impl Encoder {
                 .and_then(|signal| signal.get(..FRAME + OVERLAP))
                 .unwrap_or(&[]);
             silence &= window.iter().all(|&v| v == 0.0);
-            mdct::forward(window, row, &mut self.scratch.mdct);
-            if let (Some(energy), Some(amplitude)) =
-                (signal.energy.get_mut(c), signal.amplitude.get_mut(c))
-            {
-                normalize(row, energy, amplitude);
+            for (spectrum, size) in [(&mut long, FRAME), (&mut short, SHORT)] {
+                let Spectrum { rows, signal } = spectrum;
+                if let (Some(row), Some(energy), Some(amplitude)) = (
+                    rows.get_mut(c),
+                    signal.energy.get_mut(c),
+                    signal.amplitude.get_mut(c),
+                ) {
+                    transform(window, size, row, &mut self.scratch.mdct);
+                    normalize(row, energy, amplitude);
+                }
             }
         }
 
         let mut decisions = self.decide(coder, stereo, silence);
+        let resolution = analysis::resolution(&long, &short, channels);
+        decisions.transient = resolution.transient;
+        decisions.tf_change = resolution.tf_change;
+        decisions.tf_select = resolution.tf_select;
+        decisions.anti_collapse = resolution.transient;
         change(&mut decisions);
-        let [x0, x1] = &mut x;
+        let Spectrum {
+            rows: [x0, x1],
+            signal,
+        } = if decisions.transient {
+            &mut short
+        } else {
+            &mut long
+        };
         let mut rows: [&mut [f32]; 2] = [x0, x1];
         let coded = frame::code(
             coder,
@@ -119,7 +134,7 @@ impl Encoder {
                 },
             },
             &decisions,
-            &signal,
+            signal,
             &mut self.energy,
             rows.get_mut(..channels).unwrap_or(&mut []),
             &mut 0,
@@ -181,6 +196,22 @@ fn intensity_band(bits: u32) -> usize {
         .into_iter()
         .find_map(|(rate, band)| below(rate).then_some(band))
         .unwrap_or(BANDS)
+}
+
+/// The coefficients of a frame's `window` by transforms of `size` samples,
+/// interleaved, as the decoder reads them (4.3.7).
+fn transform(window: &[f32], size: usize, row: &mut [f32; FRAME], scratch: &mut mdct::Scratch) {
+    let blocks = FRAME / size;
+    let mut block = [0f32; FRAME];
+    for b in 0..blocks {
+        let (Some(window), Some(block)) = (window.get(b * size..), block.get_mut(..size)) else {
+            return;
+        };
+        mdct::forward(window, block, scratch);
+        for (out, &v) in row.iter_mut().skip(b).step_by(blocks).zip(block.iter()) {
+            *out = v;
+        }
+    }
 }
 
 /// Measures each band of the coefficients `x` and brings it to unit norm
@@ -387,6 +418,108 @@ mod tests {
                 "{channels} channels, {size} bytes: {snr:.1} dB"
             );
         }
+    }
+
+    /// What a decoder makes of `input` (a sample's index and channel to its
+    /// value) over `frames` frames, and what it should be, the first two
+    /// frames left out.
+    fn decoded(
+        channels: usize,
+        size: usize,
+        frames: usize,
+        input: impl Fn(usize, usize) -> f32,
+        change: impl Fn(&mut Decisions),
+    ) -> Vec<(f32, f32)> {
+        let mut encoder = Encoder::default();
+        let mut decoder = Celt::default();
+        let mut pairs = Vec::new();
+        for f in 0..frames {
+            let pcm: Vec<f32> = (0..FRAME * channels)
+                .map(|j| input(f * FRAME + j / channels, j % channels))
+                .collect();
+            let mut coder = RangeEncoder::new(size);
+            encoder.encode_as(&mut coder, channels, &pcm, &change);
+            let mut bytes = Vec::new();
+            coder.finish(&mut bytes).unwrap();
+            let mut out = [[0f32; MAX_FRAME]; 2];
+            let header = Frame {
+                lm: LM,
+                stereo: channels == 2,
+                bands: Bands {
+                    start: 0,
+                    end: BANDS,
+                },
+            };
+            decoder.decode(&mut RangeDecoder::new(&bytes), header, channels, &mut out);
+            if f > 1 {
+                for j in 0..FRAME {
+                    for (c, row) in out.iter().enumerate().take(channels) {
+                        pairs.push((row[j], input(f * FRAME + j - DELAY, c)));
+                    }
+                }
+            }
+        }
+        pairs
+    }
+
+    fn snr(pairs: &[(f32, f32)]) -> f64 {
+        let square = |v: f32| f64::from(v) * f64::from(v);
+        let signal: f64 = pairs.iter().map(|&(_, want)| square(want)).sum();
+        let noise: f64 = pairs.iter().map(|&(got, want)| square(got - want)).sum();
+        10.0 * (signal / noise).log10()
+    }
+
+    /// The analysis undoes what the decoder does at every resolution: the
+    /// final range would agree without that.
+    #[test]
+    fn every_resolution_gives_the_signal_back() {
+        let input = |i: usize, c: usize| {
+            let gain = [0.5, 0.2][c];
+            gain * (i as f32 * 0.0701).sin() + 0.1 * (i as f32 * 0.313 + c as f32).sin()
+        };
+        for channels in [1, 2] {
+            for i in 0..8 {
+                let (transient, changed, select) = (i & 1 != 0, i & 2 != 0, i & 4 != 0);
+                let pairs = decoded(channels, 1275, 12, input, |d| {
+                    d.transient = transient;
+                    d.anti_collapse = transient;
+                    d.tf_change = [changed; BANDS];
+                    d.tf_select = select;
+                });
+                let snr = snr(&pairs);
+                println!("{channels} channels, {transient} {changed} {select}: {snr:.1} dB");
+                assert!(
+                    snr > 30.0,
+                    "{channels} {transient} {changed} {select}: {snr:.1} dB"
+                );
+            }
+        }
+    }
+
+    /// How many of the frames after the first two take short transforms.
+    fn transients(input: impl Fn(usize) -> f32) -> usize {
+        let mut encoder = Encoder::default();
+        let mut found = 0;
+        for f in 0..22 {
+            let pcm: Vec<f32> = (0..FRAME).map(|i| input(f * FRAME + i)).collect();
+            encoder.encode_as(&mut RangeEncoder::new(160), 1, &pcm, |d| {
+                found += usize::from(d.transient && f > 1);
+            });
+        }
+        found
+    }
+
+    #[test]
+    fn short_transforms_are_for_attacks() {
+        let chord = |i: usize| {
+            let tone = |step: f32| (i as f32 * step).sin();
+            0.2 * (tone(0.0288) + tone(0.0363) + tone(0.0432))
+        };
+        let sixteen_bits = |v: f32| (v * 32768.0).round() / 32768.0;
+        assert_eq!(transients(chord), 0);
+        assert_eq!(transients(|i| sixteen_bits(chord(i))), 0);
+        // A click that only one of two frames holds.
+        assert_eq!(transients(|i| if i % 1920 == 300 { 0.8 } else { 0.0 }), 10);
     }
 
     #[test]

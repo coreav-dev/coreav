@@ -93,6 +93,8 @@ Three decisions compare ways to code the same coefficients, and all use one esti
 
 bits. The estimate needs no weight between distortion and rate. It assumes that every coefficient is coded finely, which is less true the fewer bits a band has, so one factor from 0 to 1 scales it. The factor is measured.
 
+A band more than 60 dB below the frame's loudest does not count. Such a band can hold nothing but the rounding noise of 16-bit input, whose shape says nothing about the sound. On generated audio at 64 kbit/s mono, counting every band gave a steady chord short transforms and a PEAQ grade of -3.19, against -2.49 without those bands.
+
 ### Decisions
 
 | Decision | Value | Source |
