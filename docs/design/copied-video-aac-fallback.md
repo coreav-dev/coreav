@@ -1,8 +1,10 @@
-# Copied video beside encoded AAC
+# Video beside encoded AAC
 
 ## Scope
 
-A command that copies one video stream and encodes one audio stream with FFmpeg's `aac` into MP4, such as `-c:v copy -c:a aac`, runs natively in a build with the `transcode` feature. The streams are selected as in any other command, mapped or automatic, and can come from different MP4 or MOV inputs. Every other command of this kind stays on the fallback.
+A command that copies one video stream and encodes one audio stream with FFmpeg's `aac` into MP4, such as `-c:v copy -c:a aac`, runs natively in a build with the `transcode` feature. The streams are selected as in any other command, mapped or automatic, and can come from different MP4 or MOV inputs.
+
+The video can also be encoded with libx264, as in `-i video.mp4 -i audio.mp4 -map 0:v -map 1:a out.mp4`. When both streams come from the first input, the ordinary encode writes them ([transcode.md](transcode.md)). Any other choice of one video and one audio stream takes the path below.
 
 ## How it is written
 
@@ -14,13 +16,17 @@ The video therefore keeps what a plain `-c copy` keeps: packets, times, edit lis
 
 The video copy is checked before the audio is encoded, so a file the copy refuses costs no encode.
 
+An encoded video is first written to a temporary file next to the output, by the encode of its input alone with the command's video options. That encode decides what is accepted, so a video it refuses is refused here too. The temporary file then takes the place of the copied video's input and is removed when the command ends. It needs space for one more copy of the encoded video. An encode into the output itself would avoid that, but it would need a second writer that joins an encoded video with another input's audio.
+
+The movie clock of the output starts from the least common multiple of the clocks of the first input and the video's file, because every input's clock must divide the output's.
+
 ## What stays on the fallback
 
 - Containers other than MP4 and MOV on either side, and a fragmented first input or video source. Audio from a later fragmented input is encoded.
 - More than one video or audio stream, cover pictures, subtitles and chapters in any input.
-- Seeking, trimming and video encoder options.
+- Seeking and trimming, an output frame limit, and video encoder options while the video is copied.
+- An encoded video that the encode of its input alone refuses, such as one that starts later than its input without `-fps_mode passthrough`, and one whose input has a timecode.
 - Audio with a name, a tag other than its language, or another disposition; audio the AAC encode does not take ([transcode.md](transcode.md)).
-- Video from another input than the first when their movie timescales differ.
 - A command whose output would need a movie timescale above 2^31 - 1, which FFmpeg reads as negative. Audio that starts or ends between two ticks of the first input's timescale raises it to the least common multiple with the audio's sample rate. A copied video that is moved to start at 0, or that starts later than its input, can raise it again to a multiple of its media timescale. The final value is checked before the output is written. A smaller timescale might hold every time, but is not looked for. Plain copies have no such limit.
 - A source found damaged while its audio is decoded or its video is copied, and audio on which the encoder fails, because FFmpeg may still convert them. The destination is unchanged until then. Damage that stops the first read of a file ends the command with exit status 1, as for every other command, and a damaged audio packet inside a readable file is concealed ([audio-decode.md](audio-decode.md)).
 
@@ -30,7 +36,7 @@ The option after the inputs changes the copy of an H.264 stream only when the fi
 
 ## Differences from FFmpeg
 
-There are none beyond those of the two parts. A plain copy keeps the source's media timescale and names handlers by their type. An audio-only encode keeps the source's presentation: late audio starts at its own time, where FFmpeg's starts earlier by the encoder's delay, and Opus sources and audio edited inside a packet are encoded from the samples the source presents.
+There are none beyond those of the two parts. An encoded video differs as when its input is encoded alone ([transcode.md](transcode.md)): x264 gets other options, and `-fps_mode passthrough` keeps the frames' own times. A plain copy keeps the source's media timescale and names handlers by their type. An audio-only encode keeps the source's presentation: late audio starts at its own time, where FFmpeg's starts earlier by the encoder's delay, and Opus sources and audio edited inside a packet are encoded from the samples the source presents.
 
 ## Strict-safe mode
 
@@ -40,7 +46,7 @@ Input options that CoreAV does not take, such as `-threads:a 1`, keep the whole 
 
 ## Verification
 
-- `ffmpeg_copied_video.rs` compares complete listings with the pinned FFmpeg 9.0.2: one and several inputs, automatic selection and explicit maps in both orders, late video, streams that both start late, a timecode, tags, bit rates and faststart.
+- `ffmpeg_copied_video.rs` compares complete listings with the pinned FFmpeg 9.0.2: one and several inputs, automatic selection and explicit maps in both orders, late video, streams that both start late, a timecode, tags, bit rates and faststart. For encoded video it leaves out the parameter sets and the first packet's bytes, where x264 names its options, and with `-b:v` it compares the video with the encode of its input alone.
 - `ffmpeg_strict.rs` runs FFmpeg with and without `-strict -2` on copies: where its output changes, CoreAV must refuse; where CoreAV is native, both outputs must stay the same.
 - The first target also covers the late-audio start with movie timescales from 1 to 1000, each step that raises the output's movie timescale on both sides of its limit, damaged audio that reaches the fallback, every refusal above that a generated file can show, strict-safe mode and an output that names an input.
 - `copied_video_aac_encoding_preserves_destinations_and_exact_fallback` covers strict-safe mode with a program that records any call, and the exact fallback.

@@ -219,8 +219,12 @@ fn automatic_copies_take_the_streams_the_oracle_takes() {
         ],
     );
     inputs.make("both.mp4", &["128x96"], &["2"], &[]);
+    let clock = ["-movie_timescale", "90000"];
+    inputs.make("fine.mp4", &["64x48"], &["1"], &clock);
     for (names, options) in [
         (&["small.mp4", "same.mp4"][..], &COPY[..]),
+        (&["fine.mp4", "stereo.mp4"], &COPY),
+        (&["fine.mp4", "large.mp4"], &COPY),
         (&["small.mp4", "both.mp4"], &COPY),
         (&["small.mp4", "large.mp4"], &COPY),
         (&["large.mp4", "small.mp4"], &COPY),

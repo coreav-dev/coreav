@@ -105,7 +105,8 @@ pub fn remux_mp4<S: Source, W: Write>(
 }
 
 /// Copies mapped streams from up to sixteen MP4/MOV sources, in map order.
-/// The sources must be unfragmented and have the same movie timescale.
+/// The sources must be unfragmented, and their movie timescales must divide
+/// input zero's.
 /// Movie metadata comes from input zero; track metadata follows its stream.
 /// Summary tracks follow `streams`, with stream indexes local to that input.
 /// Dropped-track and dropped-box reports describe input zero only.

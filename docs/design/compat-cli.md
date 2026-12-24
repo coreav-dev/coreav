@@ -1201,7 +1201,8 @@ only streams selected from the named input. Movie metadata comes from
 input zero and stream metadata follows its stream.
 
 This path requires copied audio/video streams. Every
-input must have the same movie timescale and be unfragmented. An input that
+input must be unfragmented, and its movie timescale must divide the first
+input's. An input that
 starts later than presentation time zero is moved to start there, as
 `ffmpeg` does (`copy-video-origin.md`). Input options,
 trimming, chapters, selected cover pictures, other input/output
@@ -1233,7 +1234,7 @@ automatic, is of the first input: the pinned `ffmpeg` 9.0.2 then writes the
 file it writes with that input alone, and so does CoreAV, with the same
 options and refusals. Chapters in any input are refused, because `ffmpeg`
 takes them from any input. Encoding a stream of another input is refused,
-except AAC beside one copied video stream
+except one video stream, copied or encoded with libx264, beside one AAC stream
 ([copied-video-aac-fallback.md](copied-video-aac-fallback.md)).
 
 **Enabled tracks.** The pinned `ffmpeg` enables the first video track of an
