@@ -1,4 +1,4 @@
-use crate::cabac::{BYPASS_WINDOW, Cabac, Context, Initialization};
+use crate::cabac::{BYPASS_WINDOW, Cabac, Context, Initialization, advance_greater_context};
 use crate::{Error, Result};
 
 #[cfg(any(test, feature = "test-support"))]
@@ -159,6 +159,18 @@ trait Bins: Sized {
         Ok(flags)
     }
 
+    /// Decodes `count` greater-than-one flags, first flag lowest, and the context after them.
+    fn greater_run(&mut self, contexts: &mut [Context; 4], count: u32) -> Result<(u32, u8)> {
+        let mut context = 1;
+        let mut flags = 0;
+        for ordinal in 0..count {
+            let flag = decision(self, contexts, usize::from(context))?;
+            context = advance_greater_context(context, flag);
+            flags |= u32::from(flag) << ordinal;
+        }
+        Ok((flags, context))
+    }
+
     fn bypass_window(&mut self) -> Option<u32> {
         None
     }
@@ -209,6 +221,11 @@ impl Bins for Cabac<'_, '_> {
         positions: usize,
     ) -> Result<u16> {
         Cabac::decision_run(self, contexts, base, increments, positions)
+    }
+
+    #[inline(always)]
+    fn greater_run(&mut self, contexts: &mut [Context; 4], count: u32) -> Result<(u32, u8)> {
+        Cabac::greater_run(self, contexts, count)
     }
 
     #[inline(always)]
@@ -540,14 +557,6 @@ fn greater_context_set(component: Component, group: usize, previous: u8) -> usiz
     2 * usize::from(component == Component::Luma && group > 0) + usize::from(previous == 0)
 }
 
-fn advance_greater_context(context: u8, flag: bool) -> u8 {
-    if context == 0 || flag {
-        0
-    } else {
-        (context + 1).min(3)
-    }
-}
-
 fn significant_positions(mut mask: u16) -> impl Iterator<Item = usize> {
     core::iter::from_fn(move || {
         if mask == 0 {
@@ -580,13 +589,7 @@ fn decode_levels(
         .get_mut(component.chroma() * 16 + set * 4..)
         .and_then(|contexts| contexts.first_chunk_mut::<4>())
         .ok_or(Error::InvalidData("residual_context"))?;
-    let mut greater_context = 1;
-    let mut greater = 0u32;
-    for ordinal in 0..count.min(8) {
-        let flag = decision(bins, greater1, usize::from(greater_context))?;
-        greater_context = advance_greater_context(greater_context, flag);
-        greater |= u32::from(flag) << ordinal;
-    }
+    let (greater, greater_context) = bins.greater_run(greater1, count.min(8))?;
     state.greater1 = greater_context;
     let first_greater1 = greater.trailing_zeros();
     let greater2 =

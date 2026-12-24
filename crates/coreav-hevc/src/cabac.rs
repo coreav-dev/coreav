@@ -297,6 +297,72 @@ impl<'a, 'b> Cabac<'a, 'b> {
         Ok(flags as u16)
     }
 
+    /// Decodes `count` greater-than-one flags, first flag lowest, and returns them with the
+    /// greater1Ctx that follows them (9.3.4.2.6).
+    ///
+    /// The interval and the bin budget are handled as in [`Self::decision_run`].
+    #[inline(never)]
+    pub(crate) fn greater_run(
+        &mut self,
+        contexts: &mut [Context; 4],
+        count: u32,
+    ) -> Result<(u32, u8)> {
+        let mut flags = 0u32;
+        let mut next = 1u8;
+        let budget = self.remaining_bin_budget.checked_sub(u64::from(count));
+        let (Phase::Active, Some(budget)) = (self.phase, budget) else {
+            for ordinal in 0..count {
+                let [zero, one, two, three] = &mut *contexts;
+                let context = match next {
+                    0 => zero,
+                    1 => one,
+                    2 => two,
+                    _ => three,
+                };
+                let flag = self.decide(context)?;
+                next = advance_greater_context(next, flag);
+                flags |= u32::from(flag) << ordinal;
+            }
+            return Ok((flags, next));
+        };
+        *self.remaining_bin_budget = budget;
+        let mut value = self.value;
+        let mut lookahead = self.lookahead;
+        let mut range = u32::from(self.range);
+        for ordinal in 0..count {
+            let Some(context) = contexts.get_mut(usize::from(next & 3)) else {
+                break;
+            };
+            let (lps_range, state) = context.interval(range);
+            range -= lps_range;
+            let threshold = u64::from(range) << lookahead;
+            let lps = value >= threshold;
+            if lps {
+                value -= threshold;
+                range = lps_range;
+            }
+            let shift = range.leading_zeros().saturating_sub(23);
+            if shift > lookahead {
+                (self.value, self.lookahead) = (value, lookahead);
+                self.refill();
+                (value, lookahead) = (self.value, self.lookahead);
+                if shift > lookahead {
+                    *self.remaining_bin_budget += u64::from(count - ordinal) - 1;
+                    return self.truncated();
+                }
+            }
+            lookahead -= shift;
+            range <<= shift;
+            let flag = context.advance(state, lps);
+            next = advance_greater_context(next, flag);
+            flags |= u32::from(flag) << ordinal;
+        }
+        self.value = value;
+        self.lookahead = lookahead;
+        self.range = range as u16;
+        Ok((flags, next))
+    }
+
     #[inline(always)]
     pub(crate) fn bypass(&mut self) -> Result<bool> {
         self.start_bin()?;
@@ -404,6 +470,16 @@ impl<'a, 'b> Cabac<'a, 'b> {
         self.lookahead -= shift;
         self.range = (range << shift) as u16;
         Ok(())
+    }
+}
+
+/// The greater1Ctx of 9.3.4.2.6 after a flag decoded with `context`.
+#[inline(always)]
+pub(crate) fn advance_greater_context(context: u8, flag: bool) -> u8 {
+    if context == 0 || flag {
+        0
+    } else {
+        (context + 1).min(3)
     }
 }
 
