@@ -147,7 +147,10 @@ pub struct Options {
     /// caller that places the stream itself. Default `false`.
     pub skip_leading_silence: bool,
     /// Ends an MP4 stream's last packet after the samples its duration
-    /// declares (ISO/IEC 14496-12 8.6.1.2), when it decodes to more.
+    /// declares (ISO/IEC 14496-12 8.6.1.2), when it decodes to more. A last
+    /// packet of several MP3 frames is ended only when it starts where its
+    /// time says. A FLAC frame is never ended: its own header gives its
+    /// length, and FLAC has no padding (FLAC in ISOBMFF section 3.3.4).
     /// Default `false`: the packet's every sample.
     pub trim_last_packet: bool,
 }
@@ -494,10 +497,12 @@ fn decode_mp4<'scope, 'env, S: Source>(
     let end = stream.end;
     // The packet's start in samples from the first packet, compared exactly:
     // (dts - first) × rate ≥ end × timescale.
+    let since = |packet: &mp4::Packet| {
+        u128::try_from(i128::from(packet.dts) - i128::from(first_dts)).unwrap_or(0)
+    };
     let past_end = |packet: &mp4::Packet| {
-        let since = u128::try_from(i128::from(packet.dts) - i128::from(first_dts)).unwrap_or(0);
         end.is_some_and(|end| {
-            since.saturating_mul(u128::from(rate))
+            since(packet).saturating_mul(u128::from(rate))
                 >= u128::from(end).saturating_mul(u128::from(timescale))
         })
     };
@@ -514,6 +519,7 @@ fn decode_mp4<'scope, 'env, S: Source>(
             sink,
         )?;
     }
+    let trims = options.trim_last_packet && codec != Codec::Flac;
     let mut after = Vec::new();
     while let Some(packet) = next {
         if stream.done() {
@@ -525,8 +531,10 @@ fn decode_mp4<'scope, 'env, S: Source>(
         let duration = duration(&packet);
         let following = next_mp4(&mut packets, &mut after, limits);
         let mut trim = Trim::default();
-        if options.trim_last_packet && matches!(following, Ok(None)) && packet.duration != 0 {
+        if trims && matches!(following, Ok(None)) && packet.duration != 0 {
+            let start = u64::try_from(since(&packet)).unwrap_or(u64::MAX);
             trim.declared = Some(Duration {
+                start: scale(start, rate, timescale),
                 ticks: packet.duration,
                 timescale,
             });

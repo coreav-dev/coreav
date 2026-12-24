@@ -242,7 +242,6 @@ pub(super) fn write(
             &encode,
             start.map_or(AudioPlacement::Source, AudioPlacement::At),
             audio::Timing {
-                trim_last_packet: command.muxer.ogg() || command.muxer.matroska().is_some(),
                 two_packets_if_late: command.muxer.ogg(),
                 two_packets_if_padded: command.muxer.matroska().is_some(),
             },

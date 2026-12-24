@@ -1,5 +1,6 @@
 //! Audio-only outputs of files whose audio starts after time 0 start where
 //! the pinned FFmpeg starts them, and `coreav ffprobe` reports that start.
+//! Outputs of MP4 files with a short last packet end where it does.
 #![cfg(all(
     feature = "native-h264",
     feature = "aac",
@@ -775,4 +776,77 @@ fn a_late_edit_list_with_several_edits_starts_after_its_empty_edits() {
         )
     };
     assert_eq!(packets("mine.mp4"), packets("theirs.mp4"));
+}
+
+/// Writes `source` with the last packet of its track `track` `ticks` shorter,
+/// and without its edit lists unless `edits`.
+fn shortened(dir: &Path, source: &str, track: usize, ticks: u32, edits: bool, output: &str) {
+    let mut bytes = std::fs::read(dir.join(source)).unwrap();
+    let word = |bytes: &[u8], at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+    let mut moov = 0;
+    while &bytes[moov + 4..moov + 8] != b"moov" {
+        moov += word(&bytes, moov) as usize;
+    }
+    let mut stts = child(&bytes, moov, b"trak", track);
+    for kind in [b"mdia", b"minf", b"stbl", b"stts"] {
+        stts = child(&bytes, stts, kind, 0);
+    }
+    let last = stts + 8 + 8 * word(&bytes, stts + 12) as usize;
+    assert_eq!(word(&bytes, last), 1, "{source}: the last entry's packets");
+    let duration = word(&bytes, last + 4) - ticks;
+    bytes[last + 4..last + 8].copy_from_slice(&duration.to_be_bytes());
+    for nth in 0..if edits { 0 } else { 2 } {
+        let trak = child(&bytes, moov, b"trak", nth);
+        let list = child(&bytes, trak, b"edts", 0);
+        bytes[list + 4..list + 8].copy_from_slice(b"free");
+    }
+    std::fs::write(dir.join(output), bytes).unwrap();
+}
+
+/// ISO/IEC 14496-12 8.6.1.2: the last packet lasts as long as its duration
+/// says, with and without an edit list that ends later.
+#[test]
+fn a_short_last_packet_ends_every_output() {
+    let fixture = fixture("short");
+    let dir = &fixture.0;
+    let video = [
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=64x48:rate=25:duration=1",
+    ];
+    let tone = ["-f", "lavfi", "-i", "sine=440:r=48000:d=1.071"];
+    let encode = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-bf", "0"];
+    for codec in ["aac", "libmp3lame"] {
+        let options = ["-c:a", codec, "whole.mp4"];
+        ffmpeg(dir, &[&video[..], &tone, &encode, &options].concat());
+        for edits in [false, true] {
+            shortened(dir, "whole.mp4", 1, 0, edits, "long.mp4");
+            shortened(dir, "whole.mp4", 1, 100, edits, "short.mp4");
+            let declared = samples(dir, "short.mp4").len();
+            assert_eq!(samples(dir, "long.mp4").len(), declared + 200);
+            for (options, output) in [
+                (&["-vn", "-c:a", "aac"][..], "m4a"),
+                (&["-vn", "-c:a", "libmp3lame"], "mp4"),
+                (&["-vn", "-c:a", "libmp3lame"], "mp3"),
+                (&["-vn", "-c:a", "pcm_s16le"], "mp4"),
+                (&["-vn", "-c:a", "pcm_s16le"], "avi"),
+                (&["-c:v", "libx264", "-c:a", "aac"], "mp4"),
+                (&["-c:v", "libx264", "-c:a", "aac"], "mkv"),
+                (&["-c:v", "libx264", "-c:a", "pcm_s16le"], "mp4"),
+                #[cfg(feature = "libopus")]
+                (&["-vn", "-c:a", "libopus"], "mp4"),
+                #[cfg(feature = "libopus")]
+                (&["-vn", "-c:a", "libopus"], "ogg"),
+                #[cfg(feature = "libopus")]
+                (&["-c:v", "libx264", "-c:a", "libopus"], "mkv"),
+            ] {
+                let case = format!("{codec}, edit list {edits}, {options:?} {output}");
+                let mine = format!("mine.{output}");
+                let result = native(dir, &[&["-i", "short.mp4"], options, &[&mine]].concat());
+                assert!(result.status.success(), "{case}: {result:?}");
+                assert_eq!(samples(dir, &mine).len(), declared, "{case}");
+            }
+        }
+    }
 }

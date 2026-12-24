@@ -1045,19 +1045,8 @@ Two results differ from FFmpeg's:
   libopus decodes the next packet as the stream's first, but FFmpeg's own
   decoder does not.
 - **The length of an MP4 source.** It is what the sample durations and the
-  edit list declare (ISO/IEC 14496-12 8.6.1.2 and 8.6.6). FFmpeg gives the
-  same for most files, a short last AAC or MP3 packet without an edit list
-  included. It encodes the last packet whole, up to a packet more, when the
-  file is fragmented, when the packet is Opus without an edit list, and when
-  the media edit follows an empty edit. When the media timescale cannot
-  state a whole packet (1,024 samples at 48 kHz in milliseconds), a last
-  duration less than a tick short of one is taken as a whole packet, rounded.
-  A last MP4 sample that is not one whole MP3 frame is refused, because its
-  duration then does not say which frame to cut.
-
-`Options::trim_last_packet` cuts the last packet for this output and for Opus
-alone in WebM and Matroska. Opus in MP4 still takes the whole packet when no
-edit list ends inside it.
+  edit list declare, as in every output ("The length of an MP4 source"
+  below).
 
 `ffmpeg_ogg` compares complete files with the pinned FFmpeg: headers,
 comments, page flags and granule positions, packet counts and every
@@ -1362,6 +1351,35 @@ it times the last, wholly padded, frame less than a frame after the one
 before it. CoreAV's edit presents the N samples encoded. A frame decodes to
 1,152 or 576 samples, so CoreAV keeps that distance between samples
 (ISO/IEC 14496-12 8.6.1.2).
+
+### The length of an MP4 source
+
+Every audio output of an MP4 source has the samples that the sample durations
+and the edit list declare (ISO/IEC 14496-12 8.6.1.2 and 8.6.6). A last packet
+that lasts less than it decodes to ends early (`Options::trim_last_packet`),
+as the encoder that wrote it asked, whether or not an edit list ends there
+too. An encoded output then has no padding in it that was the source's.
+
+- **AAC and MP3.** FFmpeg gives the same length for most files. It encodes the
+  last packet whole, up to a packet more, when the file is fragmented and when
+  the media edit follows an empty edit. AAC in Matroska has no trimmed end in
+  FFmpeg's file; CoreAV writes one.
+- **Opus.** The last sample's duration excludes the padding (Opus in ISOBMFF
+  section 4.3.4). FFmpeg keeps the padding.
+- **FLAC.** A sample's duration is its frame's block size, and FLAC has no
+  padding (FLAC in ISOBMFF section 3.3.4). A shorter one contradicts the
+  frame, which stays whole, as in FFmpeg.
+- **Several MP3 frames in the last sample.** The duration counts from the
+  sample's first frame: it ends the frame it falls in and leaves out the ones
+  after it. All of them stay when the sample's time is more than a tick from
+  where its frames start, because such durations do not describe the frames,
+  and when one of them is damaged.
+- **Coarse timescales.** When the media timescale cannot state a whole packet
+  (1,024 samples at 48 kHz in milliseconds), a last duration less than a tick
+  short of one is taken as a whole packet, rounded.
+
+`coreav decode-audio` writes every sample of the last packet, unless an edit
+list ends inside it.
 
 ### PCM in MP4
 

@@ -209,9 +209,6 @@ pub enum AudioEnd {
 /// What an output container needs of an encode's beginning and end.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Timing {
-    /// Ends an MP4 source's last packet where its duration does
-    /// ([`coreav_audio::Options::trim_last_packet`]).
-    pub trim_last_packet: bool,
     /// Encodes an Opus stream that starts late and fits in one packet with a
     /// packet of silence before it, which the pre-skip covers: Ogg states a
     /// start and an end on two pages (RFC 7845 sections 4.4 and 4.5).
@@ -642,7 +639,6 @@ pub fn encode<S: Source>(
             &mut source,
             encode,
             placement,
-            timing,
             lead,
             limits,
             launcher,
@@ -676,7 +672,6 @@ fn encode_after<S: Source>(
     mut source: S,
     encode: &Encode<'_>,
     placement: AudioPlacement,
-    timing: Timing,
     lead: u16,
     limits: &coreav_audio::Limits,
     launcher: Option<&ExecLauncher>,
@@ -724,7 +719,7 @@ fn encode_after<S: Source>(
                 },
                 unscaled_mix: matches!(encode, Encode::Opus(s) if !s.options.sixteen_bit),
                 skip_leading_silence: matches!(placement, AudioPlacement::At(_)),
-                trim_last_packet: timing.trim_last_packet,
+                trim_last_packet: true,
             };
             // A range is asked of the decoder, which `LateStart` cannot do.
             if range.is_none() {

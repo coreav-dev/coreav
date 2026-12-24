@@ -275,6 +275,8 @@ pub(crate) struct Trim {
 /// A packet's duration in an MP4 track.
 #[derive(Clone, Copy)]
 pub(crate) struct Duration {
+    /// The packet's start by its time, in samples from the first packet.
+    pub(crate) start: u64,
     pub(crate) ticks: u32,
     /// Ticks a second.
     pub(crate) timescale: u64,
@@ -291,6 +293,12 @@ impl Duration {
         } else {
             scale(u64::from(self.ticks), rate, self.timescale)
         }
+    }
+
+    /// Whether the packet's time puts its start at sample `position`, to
+    /// within a tick.
+    fn starts_at(self, position: u64, rate: u64) -> bool {
+        self.start.abs_diff(position) <= rate / self.timescale.max(1) + 1
     }
 }
 
@@ -1046,11 +1054,6 @@ impl<'scope> Stream<'scope> {
         if (trim.start != 0 || trim.end != 0) && !passes {
             return Err(Error::Unsupported("audio padding on reframed packets"));
         }
-        if trim.declared.is_some() && !passes {
-            return Err(Error::Unsupported(
-                "a last MP4 sample that is not one whole MP3 frame",
-            ));
-        }
         let result = if passes {
             // After frames were cut, `decode_mp4` no longer stops by
             // timestamps: a whole packet past `end` is dropped here.
@@ -1067,6 +1070,15 @@ impl<'scope> Stream<'scope> {
             // from their headers, not from the container.
             self.reframed = true;
             reframer.push(data);
+            let rate = u64::from(self.out.format.sample_rate);
+            // A sample whose time is not where its frames are states no end
+            // for them.
+            if let Some(declared) = trim
+                .declared
+                .filter(|declared| declared.starts_at(self.position, rate))
+            {
+                return self.last_frames(reframer, declared, sink);
+            }
             let mut frame = core::mem::take(&mut self.frame);
             let mut result = Ok(());
             while result.is_ok() && reframer.next(&mut frame) {
@@ -1083,6 +1095,39 @@ impl<'scope> Stream<'scope> {
         };
         self.reframer = Some(reframer);
         result
+    }
+
+    /// Decodes the frames of a stream's last packet, which `reframer` holds,
+    /// up to the samples its duration `declared` covers. All of them are
+    /// kept when one is damaged.
+    fn last_frames(
+        &mut self,
+        mut reframer: mp3::frames::Reframer,
+        declared: Duration,
+        sink: &mut dyn Sink,
+    ) -> Result<(), Error> {
+        let mut frames = Vec::new();
+        let mut frame = Vec::new();
+        while reframer.next(&mut frame) || reframer.rest(&mut frame) {
+            frames.push(core::mem::take(&mut frame));
+        }
+        let samples: Option<u64> = frames.iter().map(|f| self.worker.frames_hint(f)).sum();
+        let rate = u64::from(self.out.format.sample_rate);
+        let mut left = samples.map(|samples| declared.covers(samples, rate));
+        for frame in &frames {
+            if self.end.is_some_and(|end| self.position >= end) {
+                break;
+            }
+            let count = self.worker.frames_hint(frame).unwrap_or(0);
+            self.position = self.position.saturating_add(count);
+            let mut trim = Trim::default();
+            if let Some(left) = &mut left {
+                trim.end = count.saturating_sub(*left);
+                *left = left.saturating_sub(count);
+            }
+            self.decode_packet(frame, None, trim, sink)?;
+        }
+        Ok(())
     }
 
     fn decode_packet(

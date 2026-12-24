@@ -387,6 +387,7 @@ fn admit(
             format: decoded_format,
             threads: if wave { 1 } else { command.decoder_threads()? },
             channels: channel_plan.decoder_channels(),
+            trim_last_packet: true,
             ..Options::default()
         },
         decoder,
