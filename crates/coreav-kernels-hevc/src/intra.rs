@@ -185,7 +185,8 @@ impl IntraReferences {
 
 /// Predicts a square block using H.265 8.4.4.2, including reference filtering.
 ///
-/// Extra references are ignored. Available samples must fit `depth`, which only builds with
+/// References after the first `4*N+1` are not read, but an available one already replaced the
+/// missing references before it if they were all missing. Available samples must fit `depth`, which only builds with
 /// debug assertions verify.
 /// Output padding is unchanged. Invalid inputs are rejected before output writes.
 pub fn predict_intra(
