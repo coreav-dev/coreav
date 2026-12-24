@@ -105,6 +105,7 @@
   ],
   "crates/coreav-cli/tests/ffmpeg_encode_seek.rs": [
     "a_seek_in_a_source_that_fails_to_decode_refuses",
+    "input_time_limits_match_the_pinned_ffmpeg",
     "seeks_match_the_pinned_ffmpeg",
     "unmatched_seeks_refuse_without_touching_the_destination"
   ],
