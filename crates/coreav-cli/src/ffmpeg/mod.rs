@@ -2784,12 +2784,16 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
             }
             // The order is no reason to refuse a copy that has its own maps
             // and one input: it needs more tables than the copy without it.
-            let mut ordered = Begun {
+            let ordered = RemuxInputsOptions {
+                round_delays: true,
+                ..options.clone()
+            };
+            let mut begun = Begun {
                 out: Some(&mut *out),
                 begun: false,
             };
-            match run(&options, &mut ordered) {
-                Err(_) if !ordered.begun => {
+            match run(&ordered, &mut begun) {
+                Err(_) if !begun.begun => {
                     let unordered = RemuxInputsOptions {
                         interleave_packets: false,
                         ..options

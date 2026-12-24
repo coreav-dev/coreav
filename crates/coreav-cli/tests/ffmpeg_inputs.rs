@@ -97,6 +97,21 @@ impl Inputs {
         oracle(&args.iter().map(String::as_str).collect::<Vec<_>>());
     }
 
+    /// A video with audio that starts `delay` seconds later.
+    fn make_late(&self, name: &str, rate: &str, delay: &str) {
+        let mut args = vec!["-f", "lavfi"];
+        args.extend(policy());
+        args.extend(["-i", "testsrc2=size=160x96:rate=25:duration=0.8"]);
+        args.extend(["-itsoffset", delay, "-f", "lavfi"]);
+        args.extend(policy());
+        let tone = format!("sine=frequency=700:sample_rate={rate}:duration=0.6");
+        args.extend(["-i", &tone, "-c:v", "libx264", "-threads:v", "1"]);
+        args.extend(["-pix_fmt", "yuv420p", "-bf", "2", "-c:a", "aac"]);
+        let path = self.path(name);
+        args.extend(["-movie_timescale", "1000", &path]);
+        oracle(&args);
+    }
+
     /// Writes the track headers' enabled flags of `name`, in track order.
     fn enable(&self, name: &str, enabled: &[u8]) {
         let mut bytes = std::fs::read(self.path(name)).unwrap();
@@ -476,8 +491,14 @@ fn copies_mapped_from_one_later_input_keep_the_oracle_packet_order() {
     inputs.make("first.mp4", &["64x48"], &["1"], &[]);
     inputs.make("later.mp4", &["160x96"], &["2"], &["-bf", "2"]);
     inputs.make("two.mp4", &["160x96"], &["1", "2"], &["-bf", "2"]);
+    inputs.make_late("late.mp4", "44100", "0.121");
+    inputs.make_late("tick.mp4", "48000", "0.25");
     for (names, maps) in [
         (&["first.mp4", "later.mp4"][..], &["1:v", "1:a"][..]),
+        // The audio starts between two of its ticks, and on one.
+        (&["first.mp4", "late.mp4"], &["1:v", "1:a"]),
+        (&["first.mp4", "first.mp4", "late.mp4"], &["2:a", "2:v"]),
+        (&["first.mp4", "tick.mp4"], &["1:v", "1:a"]),
         (&["first.mp4", "later.mp4"], &["1:a", "1:v"]),
         (&["first.mp4", "later.mp4"], &["1:v", "1:v", "1:a"]),
         (&["first.mp4", "later.mp4", "first.mp4"], &["1"]),
