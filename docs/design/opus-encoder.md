@@ -100,7 +100,7 @@ The transform needs 120 samples of look-ahead. The encoder delays its input by 1
 
 ## Selection
 
-`coreav --native-opus-encoder ffmpeg -i in.flac -c:a libopus -vbr off out.opus` prefers the native encoder. The flag stands before the subcommand for the reasons `docs/design/cli-native-h264.md` gives for its own. The `native-opus-encoder` Cargo feature enables it, and is absent from the default, `release-default` and `release-full` builds. It includes `libopus`, which takes what the native encoder does not.
+`coreav --native-opus-encoder ffmpeg -i in.mka -c:a libopus -vbr off out.opus` prefers the native encoder. The flag stands before the subcommand for the reasons `docs/design/cli-native-h264.md` gives for its own, and cannot be combined with that one: the two would need a common retry. The `native-opus-encoder` Cargo feature enables it, and is absent from the default, `release-default` and `release-full` builds. It includes `libopus`, which takes what the native encoder does not.
 
 The command line is parsed and planned as before. When its settings are known, the native encoder takes the encode if all of these hold, and libopus runs as before otherwise:
 

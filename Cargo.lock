@@ -612,6 +612,7 @@ dependencies = [
  "coreav-isobmff",
  "coreav-isobmff-write",
  "coreav-mkv",
+ "coreav-opus",
  "coreav-thumbnail",
  "coreav-worker",
  "serde",

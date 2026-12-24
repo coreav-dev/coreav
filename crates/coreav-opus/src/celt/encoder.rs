@@ -277,14 +277,17 @@ mod tests {
     }
 
     /// Every frame fits its size, and leaves the decoder in the encoder's
-    /// range state with the encoder's energies.
+    /// range state with the encoder's energies. The packets go to the directory
+    /// `COREAV_OPUS_STREAMS` names, for `scripts/opus_final_range.py`.
     fn agree(any: bool) {
+        let streams = std::env::var_os("COREAV_OPUS_STREAMS").map(std::path::PathBuf::from);
         for channels in [1, 2] {
             for size in [159, 200, 239, 319, 640, 1275] {
                 let mut rng = Rng(size as u64);
                 let mut encoder = Encoder::default();
                 let mut decoder = Celt::default();
                 let mut out = [[0f32; MAX_FRAME]; 2];
+                let mut records = Vec::new();
                 for i in 0..120 {
                     let pcm = frame(&mut rng, i, channels);
                     let mut coder = RangeEncoder::new(size);
@@ -298,6 +301,10 @@ mod tests {
                     let name = format!("{channels} channels, {size} bytes, frame {i}");
                     assert_eq!(coder.finish(&mut bytes), Ok(()), "{name}");
                     assert_eq!(bytes.len(), size);
+                    records.extend((size as u32 + 1).to_be_bytes());
+                    records.extend(range.to_be_bytes());
+                    records.push(31 << 3 | (channels as u8 - 1) << 2);
+                    records.extend(&bytes);
                     let mut rd = RangeDecoder::new(&bytes);
                     let bands = Bands {
                         start: 0,
@@ -313,6 +320,11 @@ mod tests {
                     assert!(!rd.corrupt(), "{name}");
                     assert_eq!(rd.range(), range, "{name}");
                     assert_eq!(decoder.energy, encoder.energy, "{name}");
+                }
+                if let Some(streams) = &streams {
+                    let decisions = if any { "any" } else { "fixed" };
+                    let name = format!("{decisions}-{channels}-{size}.opus-packets");
+                    std::fs::write(streams.join(name), records).unwrap();
                 }
             }
         }

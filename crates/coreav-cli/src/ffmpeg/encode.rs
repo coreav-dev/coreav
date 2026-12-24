@@ -107,6 +107,8 @@ pub fn opus_options(command: &Command, source: &Stream) -> Result<OpusOptions, R
         channels: command.channels,
         sixteen_bit: matches!(entry("sample_fmt"), Some((_, Value::Str(f))) if f == "s16"),
         surround: true,
+        #[cfg(feature = "native-opus-encoder")]
+        native: command.native_opus,
         ..OpusOptions::default()
     };
     // A mono source keeps CoreAV's own limit of 510,000 (RFC 6716 section

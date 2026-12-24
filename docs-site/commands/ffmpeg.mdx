@@ -93,6 +93,18 @@ coreav ffmpeg -i surround.mkv -c:a libopus surround.mka
 
 Sources laid out as 3.0, quad, 5.0, 5.1, 6.1 or 7.1 are encoded as surround. `-ac 1` and `-ac 2` also take 5.0 and 5.1 with side channels; 6.1 to mono is not native. A FLAC source that states another layout, such as 2.1 or 4.0, is not native, with or without `-ac`. The options also apply beside a video encoded with libx264. Numbers can have a fraction, an exponent or a suffix (`8k`), and only the last of a repeated option counts. A mix to mono takes at most `-b:a 256k`. Other layouts, mixing to more channels, `-mapping_family`, `-dtx` and `-apply_phase_inv` are not native, and neither is a value outside the table: FFmpeg runs those commands.
 
+### Opt-in native Opus encoding
+
+A build with the `native-opus-encoder` Cargo feature accepts the outer flag `--native-opus-encoder` before `ffmpeg`. The feature includes `libopus` and is absent from default and release feature sets.
+
+```sh
+coreav --native-opus-encoder ffmpeg -i input.mka -c:a libopus -vbr off -b:a 128k output.opus
+```
+
+The flag prefers CoreAV's own encoder for constant bit rates (`-vbr off`) from 64k, in mono or stereo, at 48 kHz and in packets of 20 ms. Any other rate control, rate, channel count or [Opus option](#opus-options) keeps libopus, and so does strict-safe mode. Packet sizes, times and trimming are those of libopus's output. The file names `coreav-opus` as its encoder where the container has a tag for it.
+
+The native encoder is experimental: it does not adapt to the signal yet, so expect lower quality than libopus at the same bit rate. Without the flag, every command keeps libopus. The flag cannot be combined with `--native-h264-encoder`. See the [native Opus encoder design](https://github.com/coreav-dev/coreav/blob/main/docs/design/opus-encoder.md).
+
 ### Opus in WebM and Matroska
 
 In a build with the `libopus` feature, one audio stream can be encoded alone into `.webm`, `.mka`, `.mkv`, `-f webm` or `-f matroska`, or to standard output with `-`, `pipe:` or `pipe:1`:
