@@ -112,6 +112,19 @@ fn profile_admission_preserves_depth_limits_and_requires_a_main10_claim() {
     }
 }
 
+#[test]
+fn pcm_samples_cannot_be_deeper_than_the_picture() -> Result<()> {
+    let refused = |depth, pcm_depth| -> Result<bool> {
+        let fixture = pcm_fixture(depth, pcm_depth, false)?;
+        let bytes = nal::rbsp(&fixture.sets[1], &Limits::default())?;
+        let result = params::sps(&mut Bits::new(&bytes), &Limits::default());
+        Ok(matches!(result, Err(Error::InvalidData("PCM bit depth"))))
+    };
+    assert_eq!((refused(8, 8)?, refused(10, 10)?), (false, false));
+    assert_eq!((refused(8, 9)?, refused(10, 11)?), (true, true));
+    Ok(())
+}
+
 fn idr() -> Vec<u8> {
     idr_segment(true)
 }

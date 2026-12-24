@@ -36,7 +36,7 @@ In a build with the `libopus` feature, such a command line can also encode one a
 
 In every build with a decoder backend, such a command line can also encode one audio stream this build decodes, mono or stereo, sampled at an AAC rate from 8 to 64 kHz, with `-c:a aac` (or `-acodec aac`), at the bit rate `-b:a` gives (16k to 512k; without it, the encoder's default), through [`coreav transcode --audio aac`](/commands/transcode). Sources can be FLAC, MP3, Opus, or AAC-LC with the `aac` feature. The encoder is FFmpeg's built-in `aac` encoder, run as a separate process: the `ffmpeg` program `COREAV_FFMPEG` names, else the one on `PATH`. A command line is refused with exit status 4 when no `ffmpeg` program is found or it has no `aac` encoder. Strict-safe mode never runs an `ffmpeg` program, so it refuses every `-c:a aac` command line with exit status 4 and nothing runs.
 
-These audio encoders also work without video: use `-vn` or select one audio stream with `-map a` or `-map 0:a:0`. AAC output can be MP4 or M4A; Opus and MP3 output can be MP4. `-b:a` and the encoder defaults are unchanged. No video decoder or video encoder runs. Audio that starts later than the file keeps that distance in MP4 and M4A. Multiple audio streams, chapters, source tags or dispositions the writer does not preserve, video encoder options and trim options are refused. On M4A, `-map_metadata -1` discards source tags. The standalone `coreav transcode` command still requires video.
+These audio encoders also work without video: use `-vn` or select one audio stream with `-map a` or `-map 0:a:0`. AAC output can be MP4 or M4A; Opus output can be MP4 or [Ogg](#ogg-opus-output); MP3 output can also be MP4. `-b:a` and the encoder defaults are unchanged. No video decoder or video encoder runs. Audio that starts later than the file keeps that distance in MP4, M4A and Ogg. Multiple audio streams, chapters, source tags or dispositions the writer does not preserve, video encoder options and trim options are refused. On M4A, `-map_metadata -1` discards source tags. The standalone `coreav transcode` command still requires video.
 
 ### Opt-in native H.264 encoding
 
@@ -54,6 +54,21 @@ Native input must be progressive planar 8-bit 4:2:0 at exactly 30 frames per sec
 The flag is a preference, not a promise to avoid external programs. If the native library cannot encode a picture within its coding limits, CoreAV discards the staged native output and retries the unchanged command through the existing path. Strict-safe mode also keeps its existing encoder policy. Without the flag, every command keeps its existing behavior. See the [native CLI design](https://github.com/coreav-dev/coreav/blob/main/docs/design/cli-native-h264.md).
 
 Both CoreAV encode attempts share the original one-hour command limit. A native timeout is terminal rather than a reason to retry: an input that an external encoder could finish within the limit may time out with the native preference.
+
+### Ogg Opus output
+
+In a build with the `libopus` feature, an audio encode can write an Ogg file with `.ogg`, `.opus`, `-f ogg` or `-f opus`, or write to standard output with `-`, `pipe:` or `pipe:1`:
+
+```sh
+coreav ffmpeg -i input.mp4 voice.opus
+coreav ffmpeg -i input.mp4 -vn -c:a libopus -b:a 64k -f ogg - > voice.ogg
+```
+
+`.opus` and `-f opus` take only the audio, and use libopus without `-c:a`. `.ogg` and `-f ogg` need `-c:a libopus`, because FFmpeg's default there is Vorbis, and need `-vn` or an audio `-map` when the input has video. The bit rate and source rules are those of `-c:a libopus` above.
+
+The headers, tags, pages, timing and stream fields are FFmpeg's, apart from CoreAV's name as the writer, the length and page differences below, and the input sample rate in the `OpusHead` header: CoreAV always gives 48,000, where FFmpeg gives 8,000 to 24,000 for sources of 32 kHz and below. The source's file and stream tags become comments unless `-map_metadata -1` is given. The output has the sample count that the source declares. FFmpeg writes up to one packet more when a fragmented MP4 source, an MP4 source whose audio starts late, or an Opus MP4 source without an edit list declares a shorter last packet. Audio that starts late and lasts a second or less can take one page more than FFmpeg's, because FFmpeg's single page does not keep the start.
+
+Copying a stream into Ogg, encoding from standard input, `-ss`, `-t`, `-to`, another sample rate or channel count, chapters and several audio streams are not native.
 
 ### MP3 output
 

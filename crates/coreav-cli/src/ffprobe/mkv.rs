@@ -27,7 +27,8 @@
 //!   then their tags. A simple tag is named `NAME-lang` for a `TagLanguage`
 //!   other than `und` (and is also set as `NAME`, first, when it stores
 //!   `TagDefault` 1; a `TagDefault` left out is not 1 here), nested ones
-//!   `PARENT/NAME`.
+//!   `PARENT/NAME`. `PART_NUMBER` prints as `track` and `LEAD_PERFORMER` as
+//!   `performer`.
 //! - Chapters: the first edition's top-level atoms with a UID and a start,
 //!   in order of start, titled by their last display. One without
 //!   `ChapterTimeEnd` ends at the next listed one's start or the format's
@@ -775,7 +776,16 @@ impl<'b> Dict<'b> {
         self.entries.push((key.to_owned(), value.to_owned()));
     }
 
-    fn into_entries(self) -> Vec<(String, String)> {
+    /// The entries, with the two Matroska names `ffprobe` renames under its
+    /// own names, whatever their case. A name with a language keeps its own.
+    fn into_entries(mut self) -> Vec<(String, String)> {
+        for (key, _) in &mut self.entries {
+            for (matroska, name) in [("PART_NUMBER", "track"), ("LEAD_PERFORMER", "performer")] {
+                if key.eq_ignore_ascii_case(matroska) {
+                    name.clone_into(key);
+                }
+            }
+        }
         self.entries
     }
 }
@@ -3861,6 +3871,26 @@ mod tests {
         let entries = dict.into_entries();
         let keys: Vec<&str> = entries.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(keys, vec!["X", "creation_time", "ENCODER"]);
+    }
+
+    #[test]
+    fn two_matroska_tag_names_print_under_ffprobes_own() {
+        let budget = Cell::new(METADATA_BYTES);
+        let mut dict = Dict::new(&budget);
+        for key in [
+            "PART_NUMBER",
+            "Lead_Performer",
+            "PART_NUMBER-eng",
+            "TOTAL_PARTS",
+        ] {
+            dict.set(key, "v");
+        }
+        let entries = dict.into_entries();
+        let keys: Vec<&str> = entries.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            ["track", "performer", "PART_NUMBER-eng", "TOTAL_PARTS"]
+        );
     }
 
     #[test]

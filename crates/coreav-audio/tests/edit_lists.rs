@@ -87,6 +87,16 @@ fn bx(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
 /// movie ticks, media time in media ticks, -1 for an empty edit) at movie
 /// timescale `movie_timescale`; no edit list for `None`.
 fn mp4(count: usize, edits: Option<&[(u64, i64)]>, movie_timescale: u32) -> Vec<u8> {
+    mp4_at((RATE, u32::from(BLOCK)), count, edits, movie_timescale)
+}
+
+/// [`mp4`] with a media timescale and a frame's duration in it.
+fn mp4_at(
+    (timescale, block): (u32, u32),
+    count: usize,
+    edits: Option<&[(u64, i64)]>,
+    movie_timescale: u32,
+) -> Vec<u8> {
     let frames: Vec<Vec<u8>> = (0..count)
         .map(|k| frame(k as u8, (k as i16 + 1) * 100))
         .collect();
@@ -102,14 +112,7 @@ fn mp4(count: usize, edits: Option<&[(u64, i64)]>, movie_timescale: u32) -> Vec<
     let mut dfla = vec![0, 0, 0, 0, 0x80, 0, 0, 34];
     dfla.extend_from_slice(&streaminfo);
     let entry = sample_entry(b"fLaC", RATE, &bx(b"dfLa", &dfla));
-    movie(
-        &frames,
-        &entry,
-        RATE,
-        u32::from(BLOCK),
-        edits,
-        movie_timescale,
-    )
+    movie(&frames, &entry, timescale, block, edits, movie_timescale)
 }
 
 /// An MP4 Opus file of `count` mono 20 ms packets with a pre-skip of
@@ -123,6 +126,26 @@ fn opus_mp4(count: usize, edits: Option<&[(u64, i64)]>, pre_skip: u16) -> Vec<u8
     dops.extend_from_slice(&[0, 0, 0]);
     let entry = sample_entry(b"Opus", 48_000, &bx(b"dOps", &dops));
     movie(&frames, &entry, 48_000, 960, edits, 1000)
+}
+
+/// `file`, a [`movie`], with a last sample of `last` ticks. The sample table
+/// follows the media data, so nothing else moves but the boxes around it.
+fn with_last_duration(file: &[u8], last: u32) -> Vec<u8> {
+    let mut file = file.to_vec();
+    let at = |file: &[u8], kind: &[u8; 4]| file.windows(4).position(|w| w == kind).unwrap();
+    let word = |file: &[u8], at: usize| u32::from_be_bytes(file[at..at + 4].try_into().unwrap());
+    let stts = at(&file, b"stts");
+    let count = word(&file, stts + 12);
+    file[stts + 8..stts + 12].copy_from_slice(&2u32.to_be_bytes());
+    file[stts + 12..stts + 16].copy_from_slice(&(count - 1).to_be_bytes());
+    let entry: Vec<u8> = [1, last].iter().flat_map(|v| v.to_be_bytes()).collect();
+    file.splice(stts + 20..stts + 20, entry);
+    for kind in [b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stts"] {
+        let size = at(&file, kind) - 4;
+        let grown = word(&file, size) + 8;
+        file[size..size + 4].copy_from_slice(&grown.to_be_bytes());
+    }
+    file
 }
 
 /// A mono 16-bit audio sample entry `kind` at `rate` holding `config`.
@@ -376,6 +399,100 @@ fn the_leading_silence_can_be_left_out() {
             assert_eq!(summary.timeline.start, 0, "{edits:?}");
         }
     }
+}
+
+/// `trim_last_packet` ends the last packet where its duration does (ISO/IEC
+/// 14496-12 8.6.1.2), on any number of threads and inside an edit that runs
+/// past it. A duration of 0 states no end.
+#[test]
+fn the_last_packet_can_end_where_its_duration_does() {
+    let trimmed = |file: &[u8], threads| {
+        let mut sink = Keep::default();
+        let options = Options {
+            threads,
+            trim_last_packet: true,
+            ..Options::default()
+        };
+        decode(
+            SliceSource::new(file),
+            &options,
+            &Limits::default(),
+            &mut sink,
+        )
+        .unwrap()
+        .samples
+    };
+    for (last, whole, expected) in [
+        (300, 10_000, 9_300),
+        (999, 10_000, 9_999),
+        (1000, 10_000, 10_000),
+        (1001, 10_000, 10_000),
+        (0, 10_000, 10_000),
+    ] {
+        let file = with_last_duration(&mp4(10, None, 1000), last);
+        assert_eq!(run(&file, 1, &Limits::default()).unwrap().0.samples, whole);
+        for threads in [1, 3] {
+            assert_eq!(trimmed(&file, threads), expected, "{last}, {threads}");
+        }
+    }
+    for (edits, expected) in [((221, 0), 9_300), ((200, 100), 8_820)] {
+        let file = with_last_duration(&mp4(10, Some(&[edits]), 1000), 300);
+        assert_eq!(trimmed(&file, 1), expected, "{edits:?}");
+    }
+    // 1,000 samples are 500 ticks at 22,050 a second, so 499 are two samples
+    // less. They are 22.7 ticks at 1,000 a second, so 22 are a whole frame
+    // rounded down, and 21 are 926 samples.
+    for (clock, last, expected) in [
+        ((22_050, 500), 500, 10_000),
+        ((22_050, 500), 499, 9_998),
+        ((1000, 23), 23, 10_000),
+        ((1000, 23), 22, 10_000),
+        ((1000, 23), 21, 9_926),
+        // 1,088.4 ticks.
+        ((48_000, 1088), 1088, 10_000),
+        ((48_000, 1088), 1087, 9_999),
+    ] {
+        let file = with_last_duration(&mp4_at(clock, 10, None, 1000), last);
+        assert_eq!(trimmed(&file, 1), expected, "{last} at {clock:?}");
+    }
+    let opus = with_last_duration(&opus_mp4(5, None, PRE_SKIP), 100);
+    assert_eq!(trimmed(&opus, 1), 4 * 960 + 100 - u64::from(PRE_SKIP));
+}
+
+/// An MP4 MP3 file of silent mono frames, `counts` of them in each sample.
+fn mp3_mp4(counts: &[usize]) -> Vec<u8> {
+    let mut frame = vec![0xFF, 0xFB, 0x90, 0xC0];
+    frame.resize(417, 0);
+    let frames: Vec<Vec<u8>> = counts.iter().map(|n| frame.repeat(*n)).collect();
+    let mut esds = vec![0, 0, 0, 0, 3, 21, 0, 1, 0, 4, 13, 0x6B, 0x15];
+    esds.extend_from_slice(&[0; 11]);
+    esds.extend_from_slice(&[6, 1, 2]);
+    let entry = sample_entry(b"mp4a", RATE, &bx(b"esds", &esds));
+    movie(&frames, &entry, RATE, 1152, None, 1000)
+}
+
+/// The duration of a last sample of several MP3 frames does not say which
+/// frame ends early, so `trim_last_packet` refuses it instead of ignoring it.
+#[test]
+fn a_last_sample_of_several_mp3_frames_is_not_trimmed() {
+    let run = |counts: &[usize], trim_last_packet| {
+        let file = with_last_duration(&mp3_mp4(counts), 500);
+        let options = Options {
+            trim_last_packet,
+            ..Options::default()
+        };
+        decode(
+            SliceSource::new(&file),
+            &options,
+            &Limits::default(),
+            &mut Keep::default(),
+        )
+        .map(|summary| summary.samples)
+    };
+    assert_eq!(run(&[1, 1, 1, 1], true).unwrap(), 3 * 1152 + 500);
+    assert_eq!(run(&[1, 1, 2], false).unwrap(), 4 * 1152);
+    let refused = run(&[1, 1, 2], true);
+    assert!(matches!(refused, Err(Error::Unsupported(_))), "{refused:?}");
 }
 
 /// A delay with no sample count is an error, not an empty output.

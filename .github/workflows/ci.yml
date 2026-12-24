@@ -327,6 +327,7 @@ jobs:
           cargo clippy -p coreav-cli --features native-vp9,native-h264,ffmpeg-fallback --all-targets -- -D warnings
           cargo clippy -p coreav-cli --no-default-features --features cli,native-av1 --all-targets -- -D warnings
           cargo clippy -p coreav-decode-oracle --features native-vp9,native-h264,native-av1 --all-targets -- -D warnings
+          cargo test -p coreav-cli --no-default-features --features cli,native-av1 --lib threads_reach_the_av1_decoder
           cargo test -p coreav-backend-libopus --features libopus
           cargo test -p coreav-worker --features libopus
       - name: Require exact native FFV1 pixels and probe fields
@@ -1446,7 +1447,7 @@ jobs:
         run: |
           cargo test --locked --release -p coreav-cli --features native-h264,aac,libopus \
             --test ffmpeg_audio_options --test ffmpeg_late_audio --test ffmpeg_inputs \
-            --test ffmpeg_strict \
+            --test ffmpeg_ogg --test ffmpeg_strict \
             --target-dir target/fallback
 
   # `coreav transcode` and the audio encoders on the ISO base media fixtures,

@@ -14,6 +14,9 @@ pub(crate) struct ParsedSuperblock {
     /// `ColorMapY` and `ColorMapUV` of the blocks that have palettes, row
     /// after row, each row as long as the block in the plane.
     pub(crate) color_maps: Vec<u8>,
+    /// The coefficients: for each transform block the first `eob` in the
+    /// order of its scan.
+    pub(crate) levels: Vec<i32>,
 }
 
 impl ParsedSuperblock {
@@ -21,7 +24,28 @@ impl ParsedSuperblock {
         self.blocks.clear();
         self.transforms.clear();
         self.color_maps.clear();
+        self.levels.clear();
     }
+
+    /// All of it.
+    pub(crate) fn superblock(&self) -> Superblock<'_> {
+        Superblock {
+            blocks: &self.blocks,
+            transforms: &self.transforms,
+            color_maps: &self.color_maps,
+            levels: &self.levels,
+        }
+    }
+}
+
+/// The records of one superblock. `color_maps` are those of every
+/// superblock recorded with it, which its blocks index.
+#[derive(Clone, Copy)]
+pub(crate) struct Superblock<'a> {
+    pub(crate) blocks: &'a [ParsedBlock],
+    pub(crate) transforms: &'a [ParsedTransform],
+    pub(crate) color_maps: &'a [u8],
+    pub(crate) levels: &'a [i32],
 }
 
 /// A parsed block.

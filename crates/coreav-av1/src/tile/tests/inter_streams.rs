@@ -1334,7 +1334,7 @@ fn the_held_bytes_count_the_picture_no_slot_holds() {
 
 /// Flips a bit, cuts, overwrites, repeats or drops a temporal unit of
 /// `units`.
-fn damage(rng: &mut Rng, units: &mut Vec<Vec<u8>>) {
+pub(super) fn damage(rng: &mut Rng, units: &mut Vec<Vec<u8>>) {
     if units.is_empty() {
         return;
     }

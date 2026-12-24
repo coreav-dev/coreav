@@ -71,7 +71,7 @@ impl Avx2 {
         }
         let factors = scaling.first_chunk::<16>().ok_or(Error::Buffer)?;
         let table = if dst { &PAIRS_DST_4 } else { &PAIRS_DCT_4 };
-        if unsafe { out_of_range(&samples, max) } {
+        if cfg!(debug_assertions) && unsafe { out_of_range(&samples, max) } {
             return Err(Error::Sample);
         }
         unsafe {
@@ -98,7 +98,7 @@ impl Avx2 {
         if coefficients.size.side() != N || samples.size.side() != N || scaling.len() < N * N {
             return Err(Error::BlockSize);
         }
-        if unsafe { out_of_range(&samples, max) } {
+        if cfg!(debug_assertions) && unsafe { out_of_range(&samples, max) } {
             return Err(Error::Sample);
         }
         let mut scaled = [[0; N]; N];

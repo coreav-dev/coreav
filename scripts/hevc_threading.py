@@ -255,11 +255,24 @@ def census(argv):
     return 0
 
 
+CHECKED_COUNTS = {'deblock_changed_samples', 'sao_changed_samples', 'weighted_changed_samples',
+                  'boundary_changed_samples'}
+
+
 def normalized(value):
     if isinstance(value, dict):
         return {key: normalized(item) for key, item in value.items() if key not in {'memory_bytes', 'parallel_pictures', 'frame_parallel_pictures', 'max_workers'}}
     if isinstance(value, list):
         return [normalized(item) for item in value]
+    return value
+
+
+def uncounted(value):
+    """Drops the counts that only decoders built with debug assertions make."""
+    if isinstance(value, dict):
+        return {key: uncounted(item) for key, item in value.items() if key not in CHECKED_COUNTS}
+    if isinstance(value, list):
+        return [uncounted(item) for item in value]
     return value
 
 
@@ -403,8 +416,8 @@ def native_conformance(argv):
                 frames, summary = native_receipt(output.read_bytes(), threads, check=True)
                 hevc_boundary.compare_frames(output, expected['pictures'], expected['summary'], coded_clock=True)
                 conformance.require(summary['input_bytes'] == source.stat().st_size
-                                    and normalized(summary['semantic']) == normalized({key: expected['summary'][key]
-                                                                                     for key in SEMANTIC_FIELDS}),
+                                    and uncounted(normalized(summary['semantic']))
+                                    == uncounted(normalized({key: expected['summary'][key] for key in SEMANTIC_FIELDS})),
                                     'native_rows_semantic_mismatch')
                 row['threads'][str(threads)] = dict(outputs=len(frames), semantic=summary['semantic'],
                     admissions=summary['admissions'], max_workers=summary['max_workers'],
@@ -547,7 +560,7 @@ def signature(binary, source, threads):
     rows = [json.loads(line) for line in stdout.splitlines()]
     if not rows or rows[-1].get('complete') is not True:
         raise ValueError('incomplete_native')
-    return normalized(rows)
+    return uncounted(normalized(rows))
 
 
 def summarize(files):
