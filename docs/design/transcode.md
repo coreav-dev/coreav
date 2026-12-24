@@ -1356,12 +1356,20 @@ within one second, `avgBitrate` the frames' bit rate, or 0 when they differ,
 and `bufferSizeDB` the bytes a buffer filled at `maxBitrate` must hold.
 FFmpeg writes a buffer size of 0 and the measured average in both rates.
 
-The boundary difference has another form here: for r from 1 to 45 the
-pinned FFmpeg's edit presents N + (46 - r) samples, and for r from 1 to 47
-it times the last, wholly padded, frame less than a frame after the one
-before it. CoreAV's edit presents the N samples encoded. A frame decodes to
-1,152 or 576 samples, so CoreAV keeps that distance between samples
-(ISO/IEC 14496-12 8.6.1.2).
+The boundary difference has another form here. For r from 1 to 47 the
+pinned FFmpeg times the last, wholly padded, frame 1,152 - r (or 576 - r)
+samples after the one before it, and its edit presents N samples, or up to
+that frame when that is more: N + 47 - 2r for r up to 23. A frame decodes to
+1,152 or 576 samples, so CoreAV keeps that distance between samples (ISO/IEC
+14496-12 8.6.1.2), and its edit presents the N samples encoded.
+
+The files therefore read back differently, though both store the same
+frames. For r from 24 to 47 FFmpeg's last frame starts inside its edit of N
+samples: the pinned `ffprobe` lists one more packet than for CoreAV's file,
+and the pinned `ffmpeg` decodes N + r samples from it. For r up to 23 the
+packets are as many, and FFmpeg's file decodes to the length of its edit.
+CoreAV's decodes to N in every case. From r of 48 on, the files are alike.
+The same holds when a seek or a limit sets N.
 
 ### PCM in MP4
 
