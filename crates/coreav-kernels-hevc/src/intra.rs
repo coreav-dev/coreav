@@ -82,6 +82,13 @@ pub fn predict_intra(
 ) -> Result<(), Error> {
     let p = reference_samples(config, references, output.size)?;
     match output.size.side() {
+        4 => predict::<4>(config, core::hint::black_box(&p), &mut output),
+        8 => predict::<8>(config, core::hint::black_box(&p), &mut output),
+        16 => predict::<16>(config, core::hint::black_box(&p), &mut output),
+        _ => predict::<32>(config, core::hint::black_box(&p), &mut output),
+    }?;
+    core::hint::black_box(&mut output);
+    match output.size.side() {
         4 => predict::<4>(config, &p, &mut output),
         8 => predict::<8>(config, &p, &mut output),
         16 => predict::<16>(config, &p, &mut output),
