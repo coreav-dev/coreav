@@ -1161,8 +1161,8 @@ Layer III frame may take part of its data from the frames before it, up to
 gets its first samples wrong. Listing only the frames without such data
 would be exact, but an encode can have a single one, its first, and every
 seek would then decode from the start of the file. FFmpeg marks every frame
-too, so players treat both programs' files alike: a seek lands on the
-nearest frame, and the sound can be wrong for the first frames after it.
+too, so a player treats both programs' files alike: after a seek it can
+start at any frame, and the sound can be wrong for the first frames.
 Playing from the start is not affected.
 
 The `esds` states the decoding buffer and the bit rates ISO/IEC 14496-1
