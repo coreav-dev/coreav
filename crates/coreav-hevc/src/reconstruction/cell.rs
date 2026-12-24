@@ -89,7 +89,7 @@ impl Cell {
         address
             .checked_add(1)
             .filter(|number| *number <= Self::MAX_SLICE)
-            .ok_or(Error::InvalidData("intra_slice_address"))
+            .ok_or(Error::Limit("slice_address"))
     }
 
     pub(super) const fn empty() -> Self {
@@ -398,7 +398,7 @@ mod tests {
 
     #[test]
     fn slice_numbers_start_at_one_and_end_with_the_field() {
-        let refused = Err(Error::InvalidData("intra_slice_address"));
+        let refused = Err(Error::Limit("slice_address"));
         assert_eq!(Cell::slice_number(0), Ok(1));
         assert_eq!(Cell::slice_number((1 << 21) - 2), Ok(Cell::MAX_SLICE));
         assert_eq!(Cell::slice_number((1 << 21) - 1), refused);
