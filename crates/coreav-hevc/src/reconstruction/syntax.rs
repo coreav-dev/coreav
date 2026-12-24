@@ -652,7 +652,7 @@ impl Frame {
             0..ranges.len(),
             remaining,
             |frame, slice, cabac| {
-                if !input.pps.tiles && frame.next_ctu.is_multiple_of(input.layout.width) {
+                if !input.pps.tiles && frame.next_ctu % input.layout.width == 0 {
                     let below = (frame.next_ctu / input.layout.width) as usize + 1;
                     frame.clear_cells(below..below + 1)?;
                 }
