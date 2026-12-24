@@ -94,7 +94,7 @@ They are fixed, or follow from the bit rate or the allocation alone. Nothing her
 
 ### Packets and delay
 
-A packet holds the bit rate times 20 ms, rounded to the nearest byte, its first byte included. The pinned FFmpeg's `-c:a libopus -vbr off` gives the same sizes at nine rates from 64,000 to 255,999 bits a second.
+A packet holds the bit rate times 20 ms, rounded to the nearest byte, its first byte included. The pinned FFmpeg's `-c:a libopus -vbr off` gives the same sizes at nine rates from 64,000 to 255,999 bits a second, and rounds a half up. libopus 1.4 rounds down instead, so against such a build only whole bytes a packet agree.
 
 The transform needs 120 samples of look-ahead. The encoder delays its input by 192 more, so that its pre-skip is the 312 samples of libopus's `audio` application (`docs/design/transcode.md`, "Opus audio"). A file then keeps the packet count, timestamps and trimming that libopus gives it.
 

@@ -109,9 +109,11 @@ fn names_the_native_encoder(bytes: &[u8]) -> bool {
 fn native_files_have_the_packets_and_times_of_libopus_files() {
     let fixture = fixture("times");
     let dir = &fixture.0;
+    // Whole bytes a packet: libopus 1.4 rounds other rates down, 1.6 to the
+    // nearest.
     for (source, rate) in [
         ("stereo.mkv", "96k"),
-        ("stereo.mkv", "64200"),
+        ("stereo.mkv", "64400"),
         ("stereo.mkv", "510k"),
         ("mono.mkv", "64k"),
     ] {
