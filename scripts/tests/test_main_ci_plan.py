@@ -443,9 +443,10 @@ class MainPlan(unittest.TestCase):
 
     def test_deny_installs_rust_before_a_test_can_start_it(self):
         steps = self.workflows['deny']['jobs']['deny-checks']['steps']
-        install, = [i for i, s in enumerate(steps) if s.get('uses', '').startswith('dtolnay/rust-toolchain@')]
+        install, = [i for i, s in enumerate(steps) if s.get('run', '').startswith('rustup toolchain install ')]
+        self.assertEqual(steps[install]['run'], 'rustup toolchain install --profile minimal --no-self-update')
         for i, step in enumerate(steps):
-            if any(word in step.get('run', '') for word in ('unittest', 'cargo', 'rustup', 'python3 -I scripts/')):
+            if i != install and any(word in step.get('run', '') for word in ('unittest', 'cargo', 'rustup', 'python3 -I scripts/')):
                 self.assertLess(install, i, step['name'])
         for event, reuse, runs in (('pull_request', '', True), ('merge_group', '', True), ('merge_group', 'true', True),
                                    ('push', '', True), ('push', 'true', False)):

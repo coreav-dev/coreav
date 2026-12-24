@@ -57,11 +57,12 @@ jobs:
       # Before the tests, because several start rustc. Without this step
       # rustup installs rust-toolchain.toml's version inside the first one,
       # which hides the output of an install that fails, and every later
-      # test then fails on the partial toolchain.
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+      # test then fails on the partial toolchain. Not the action the other
+      # jobs use: it exports CARGO_INCREMENTAL, which the profile-guided
+      # build tests refuse.
+      - name: Install the Rust version of rust-toolchain.toml
         if: steps.result.outputs.reuse != 'true' || github.event_name == 'merge_group'
-        with:
-          toolchain: 1.101.0
+        run: rustup toolchain install --profile minimal --no-self-update
       # scripts/pr_shape_check.py reads a body with the parser pinned in
       # scripts/pr-text-requirements.txt, and its self-test sits in the step
       # below. A virtual environment keeps the runner's own Python untouched,
