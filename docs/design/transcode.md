@@ -1011,7 +1011,8 @@ follow the pinned FFmpeg, observed as a black box:
   field is 48,000, the rate the encoder is given, whatever the source's.
 - An audio page ends with the packet that brings it to 48,000 samples, or
   at 255 segments, where a packet can continue on the next page. The last
-  packet's page ends the stream; there is no empty page after it.
+  packet's page ends the stream; there is no empty page after it. Late
+  audio can need one page more (below).
 - Granule positions count from the audio's start in the file, so delayed
   audio keeps its delay and needs no silence. The last one is the start,
   the pre-skip and the submitted samples together, which trims the padding
@@ -1031,9 +1032,28 @@ refusal can still go to the fallback. Its spool file is in the system's
 temporary directory. Encoded standard input is not taken: it would have to
 be read to its end first, which a live source does not have.
 
-An AAC packet that declares fewer samples than its frame, with no edit list
-that ends there, is trimmed to them (ISO/IEC 14496-12 8.6.1.2). FFmpeg
-encodes the whole frame, so its output is longer by the difference.
+Two results differ from FFmpeg's:
+
+- **Late audio that fits on one page.** The start is the first audio page's
+  granule position less the samples of the packets that end on it, and a page
+  that also ends the stream can state fewer samples than it holds (RFC 7845
+  sections 4.4 and 4.5). One page therefore cannot give both a late start and
+  a trimmed end: `ffprobe` reads FFmpeg's as starting at 0, with the padding as
+  audio. CoreAV puts the last packet on a page of its own. A last page cannot
+  trim an earlier page's packet either, so audio that fits in one packet (up
+  to 648 samples) is encoded with 960 samples of silence before it, which the
+  pre-skip covers (section 4.2). An empty packet in their place is not enough:
+  libopus decodes the next packet as the stream's first, but FFmpeg's own
+  decoder does not.
+- **The length of an MP4 source.** It is what the sample durations and the
+  edit list declare (ISO/IEC 14496-12 8.6.1.2 and 8.6.6). FFmpeg gives the
+  same for most files, a short last AAC or MP3 packet without an edit list
+  included. It encodes the last packet whole, up to a packet more, when the
+  file is fragmented, when the packet is Opus without an edit list, and when
+  the media edit follows an empty edit.
+
+`Options::trim_last_packet` cuts the last packet for this output only. Opus in
+MP4 still takes the whole packet when no edit list ends inside it.
 
 `ffmpeg_ogg` compares complete files with the pinned FFmpeg: headers,
 comments, page flags and granule positions, packet counts and every

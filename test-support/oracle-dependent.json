@@ -164,10 +164,12 @@
   ],
   "crates/coreav-cli/tests/ffmpeg_ogg.rs": [
     "a_closed_reader_of_ogg_output_ends_it_quietly",
+    "a_short_last_packet_ends_ogg_output_where_it_declares",
     "late_audio_keeps_its_start_in_ogg",
     "ogg_opus_files_have_the_oracles_structure",
     "ogg_opus_goes_to_standard_output",
-    "ogg_output_refuses_what_it_does_not_write"
+    "ogg_output_refuses_what_it_does_not_write",
+    "short_late_audio_keeps_its_start_and_length_in_ogg"
   ],
   "crates/coreav-cli/tests/ffmpeg_pcm.rs": [
     "aac_raw_output_refuses_with_exact_pinned_fallback"

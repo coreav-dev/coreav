@@ -691,6 +691,7 @@ fn execute<S: Source, W: Write>(
             &encode,
             None,
             audio_end,
+            crate::audio::Timing::default(),
             &coreav_audio::Limits {
                 isobmff: options.isobmff_limits,
                 matroska: options.matroska_limits,

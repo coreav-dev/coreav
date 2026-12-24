@@ -212,6 +212,10 @@ pub(super) fn write(
             &encode,
             start,
             None,
+            audio::Timing {
+                trim_last_packet: command.muxer.ogg(),
+                two_packets_if_late: command.muxer.ogg(),
+            },
             &limits,
             Some(&launcher),
             deadline,
