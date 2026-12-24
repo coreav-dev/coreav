@@ -512,6 +512,10 @@ type Ranked = (u64, u32, Mv);
 struct Probed(NonZeroU64);
 
 impl Probed {
+    fn from_key(key: u64) -> Option<Self> {
+        NonZeroU64::new(key).map(Self)
+    }
+
     const VECTOR: u32 = 26;
     const RATE: u32 = 19;
     const SCORE: u32 = 19;
@@ -714,6 +718,147 @@ struct Probing<'a> {
     stride: usize,
     rates: cabac::MotionRates<'a>,
     weight: u64,
+}
+
+/// The best vectors of one search, as keys of [`Probed`], 0 where missing.
+#[derive(Default)]
+struct Best {
+    ranked: [u64; 2],
+    integer: u64,
+}
+
+impl Best {
+    /// Ranks a vector. One already ranked changes nothing.
+    fn rank(&mut self, key: u64) {
+        let [first, second] = self.ranked;
+        self.ranked = [
+            first.max(key),
+            if key < first {
+                second.max(key)
+            } else if key > first {
+                first
+            } else {
+                second
+            },
+        ];
+    }
+
+    fn integer(&self) -> Result<Mv> {
+        Probed::from_key(self.integer)
+            .map(Probed::mv)
+            .ok_or(Error::Internal)
+    }
+}
+
+/// Points of a search pattern in its step, four to a batch, each as the
+/// indices of its column and row in -2 to 2.
+type Batch = [(u8, u8); 4];
+
+const HEXAGON: [Batch; 2] = [
+    [(4, 2), (0, 2), (3, 4), (1, 4)],
+    [(3, 0), (1, 0), (3, 0), (1, 0)],
+];
+/// The points of [`HEXAGON`] not scored before a move in quarter samples.
+const HEXAGON_NEXT: [((i32, i32), [Batch; 1]); 6] = [
+    ((8, 0), [[(4, 2), (3, 4), (3, 0), (4, 2)]]),
+    ((-8, 0), [[(0, 2), (1, 4), (1, 0), (0, 2)]]),
+    ((4, 8), [[(4, 2), (3, 4), (1, 4), (4, 2)]]),
+    ((-4, 8), [[(0, 2), (3, 4), (1, 4), (0, 2)]]),
+    ((4, -8), [[(4, 2), (3, 0), (1, 0), (4, 2)]]),
+    ((-4, -8), [[(0, 2), (3, 0), (1, 0), (0, 2)]]),
+];
+const CROSS: [Batch; 1] = [[(3, 2), (1, 2), (2, 3), (2, 1)]];
+const SQUARE: [Batch; 2] = [
+    [(3, 2), (1, 2), (2, 3), (2, 1)],
+    [(3, 3), (1, 3), (3, 1), (1, 1)],
+];
+/// The points of [`SQUARE`] not scored before a move, by its row and column.
+const SQUARE_NEXT: [&[Batch]; 9] = [
+    &[[(1, 1), (2, 1), (3, 1), (1, 2)], [(1, 3); 4]],
+    &[[(1, 1), (2, 1), (3, 1), (2, 1)]],
+    &[[(1, 1), (2, 1), (3, 1), (3, 2)], [(3, 3); 4]],
+    &[[(1, 1), (1, 2), (1, 3), (1, 2)]],
+    &[],
+    &[[(3, 1), (3, 2), (3, 3), (3, 2)]],
+    &[[(1, 3), (2, 3), (3, 3), (1, 2)], [(1, 1); 4]],
+    &[[(1, 3), (2, 3), (3, 3), (2, 3)]],
+    &[[(1, 3), (2, 3), (3, 3), (3, 2)], [(3, 1); 4]],
+];
+
+impl Probing<'_> {
+    /// The keys of four vectors, 0 where `bits` is none, with their SADs.
+    fn batch(
+        &self,
+        offsets: [[usize; 2]; 4],
+        mvs: [Mv; 4],
+        bits: [Option<u32>; 4],
+    ) -> Result<[u64; 4]> {
+        let shape = (self.part.width, self.part.height);
+        let plane = |offset: usize| self.planes.get(offset..).ok_or(Error::Internal);
+        let [a, b, c, d] = offsets;
+        let sads = if offsets.iter().any(|[a, b]| a != b) {
+            let pair = |[a, b]: [usize; 2]| Ok([plane(a)?, plane(b)?]);
+            let blocks = [pair(a)?, pair(b)?, pair(c)?, pair(d)?];
+            crate::kernels::sad_x4_avg(self.source, STRIDE, blocks, self.stride, shape)?
+        } else {
+            let blocks = [plane(a[0])?, plane(b[0])?, plane(c[0])?, plane(d[0])?];
+            crate::kernels::sad_x4(self.source, STRIDE, blocks, self.stride, shape)?
+        };
+        let mut keys = [0; 4];
+        for (((key, sad), mv), bits) in keys.iter_mut().zip(sads).zip(mvs).zip(bits) {
+            if let Some(bits) = bits {
+                #[cfg(test)]
+                tests::PROBES.with(|count| count.set(count.get() + 1));
+                let score = sad + satd_rate(self.weight, bits);
+                *key = Probed::key(Some(Probed::new(score, bits, mv)?));
+            }
+        }
+        Ok(keys)
+    }
+
+    /// Scores the vectors a search starts from, the predictor first, and
+    /// gives the predictor's key.
+    fn starts(&self, mvs: &[Mv], best: &mut Best) -> Result<u64> {
+        let mut predicted = None;
+        for held in mvs.chunks(4) {
+            let first = *held.first().ok_or(Error::Internal)?;
+            let mvs: [Mv; 4] = std::array::from_fn(|i| held.get(i).copied().unwrap_or(first));
+            let bits = mvs.map(|mv| {
+                let d = mv.difference(self.predictor).ok()?;
+                Some(self.rates.rate(d.x, d.y))
+            });
+            let keys = self.batch(mvs.map(|mv| self.offsets.of(mv)), mvs, bits)?;
+            predicted.get_or_insert(keys[0]);
+            for (mv, key) in mvs.into_iter().zip(keys) {
+                best.rank(key);
+                if (mv.x | mv.y) & 3 == 0 {
+                    best.integer = best.integer.max(key);
+                }
+            }
+        }
+        predicted.ok_or(Error::Internal)
+    }
+
+    /// Scores the points of `batches` around `origin`, `step` quarter samples
+    /// apart, and gives the best key.
+    fn ring(&self, origin: Mv, step: i32, batches: &[Batch], best: &mut Best) -> Result<u64> {
+        let mut most = 0;
+        for batch in batches {
+            let mvs = batch.map(|(x, y)| Mv {
+                x: origin.x + (i32::from(x) - 2) * step,
+                y: origin.y + (i32::from(y) - 2) * step,
+            });
+            let bits = mvs.map(|mv| {
+                let d = mv.difference(self.predictor).ok()?;
+                Some(self.rates.rate(d.x, d.y))
+            });
+            for key in self.batch(mvs.map(|mv| self.offsets.of(mv)), mvs, bits)? {
+                best.rank(key);
+                most = most.max(key);
+            }
+        }
+        Ok(most)
+    }
 }
 
 /// Scores the vectors of `mvs` that `motions` has not seen by SAD and
@@ -1255,85 +1400,67 @@ impl Search<'_> {
         seeds: &[Option<Mv>],
         pattern: Pattern,
     ) -> Result<Ranked> {
-        motions.clear();
+        let at = self.probing(part, predictor)?;
+        let mut best = Best::default();
         let rounded = |mv: Mv| Mv {
             x: (mv.x + 2).div_euclid(4) * 4,
             y: (mv.y + 2).div_euclid(4) * 4,
         };
         let mut starts = [Mv::default(); 12];
         let mut len = 0;
-        for mv in [Mv::default(), predictor, rounded(predictor)]
+        for mv in [predictor, Mv::default(), rounded(predictor)]
             .into_iter()
             .chain(seeds.iter().flatten().map(|&mv| rounded(mv)))
         {
-            *starts.get_mut(len).ok_or(Error::Internal)? = mv;
-            len += 1;
+            if !starts.iter().take(len).any(|&old| old == mv) {
+                *starts.get_mut(len).ok_or(Error::Internal)? = mv;
+                len += 1;
+            }
         }
-        let at = self.probing(part, predictor)?;
-        probe(
-            &at,
-            starts.get(..len).ok_or(Error::Internal)?,
-            false,
-            motions,
-        )?;
+        let predicted = at.starts(starts.get(..len).ok_or(Error::Internal)?, &mut best)?;
         let quantum = (part.width * part.height) as u64 * (1u64 << (self.decision.qp / 6));
-        let near = |motions: &Motions| {
-            motions
-                .integer
-                .is_some_and(|best| best.score() * NEAR_DIVISOR <= quantum)
-        };
-        if !near(motions) {
+        let centre = Probed::from_key(best.integer).ok_or(Error::Internal)?;
+        if centre.score() * NEAR_DIVISOR > quantum {
+            let mut batches = &HEXAGON[..];
             for _ in 0..if pattern == Pattern::Hexagon {
                 HEXAGON_ROUNDS
             } else {
                 0
             } {
-                let origin = motions.integer.ok_or(Error::Internal)?.mv();
-                let points =
-                    [(8, 0), (-8, 0), (4, 8), (-4, 8), (4, -8), (-4, -8)].map(|(dx, dy)| Mv {
-                        x: origin.x + dx,
-                        y: origin.y + dy,
-                    });
-                probe(&at, &points, true, motions)?;
-                if motions.integer.ok_or(Error::Internal)?.mv() == origin {
+                let origin = best.integer()?;
+                best.integer = best.integer.max(at.ring(origin, 4, batches, &mut best)?);
+                let to = best.integer()?;
+                if to == origin {
                     break;
                 }
+                batches = HEXAGON_NEXT
+                    .iter()
+                    .find(|(step, _)| *step == (to.x - origin.x, to.y - origin.y))
+                    .map(|(_, batches)| &batches[..])
+                    .ok_or(Error::Internal)?;
             }
-            let origin = motions.integer.ok_or(Error::Internal)?.mv();
-            let points = [(4, 0), (-4, 0), (0, 4), (0, -4)].map(|(dx, dy)| Mv {
-                x: origin.x + dx,
-                y: origin.y + dy,
-            });
-            probe(&at, &points, true, motions)?;
+            let origin = best.integer()?;
+            best.integer = best.integer.max(at.ring(origin, 4, &CROSS, &mut best)?);
         }
-        let mut centre = motions.integer;
+        let mut centre = best.integer;
         for step in [2, 1] {
+            let mut batches = &SQUARE[..];
             for _ in 0..SUBPEL_ROUNDS {
-                let origin = centre.ok_or(Error::Internal)?.mv();
-                let points = [
-                    (step, 0),
-                    (-step, 0),
-                    (0, step),
-                    (0, -step),
-                    (step, step),
-                    (-step, step),
-                    (step, -step),
-                    (-step, -step),
-                ]
-                .map(|(dx, dy)| Mv {
-                    x: origin.x + dx,
-                    y: origin.y + dy,
-                });
-                centre = Probed::best(centre, probe(&at, &points, true, motions)?);
-                if centre.is_some_and(|centre| centre.is(origin)) {
+                let origin = Probed::from_key(centre).ok_or(Error::Internal)?.mv();
+                centre = centre.max(at.ring(origin, step, batches, &mut best)?);
+                let to = Probed::from_key(centre).ok_or(Error::Internal)?.mv();
+                if to == origin {
                     break;
                 }
+                batches = SQUARE_NEXT
+                    .get(((to.y - origin.y) / step * 3 + (to.x - origin.x) / step + 4) as usize)
+                    .ok_or(Error::Internal)?;
             }
         }
         let retained = [
-            motions.ranked.first().copied().flatten(),
-            motions.ranked.get(1).copied().flatten(),
-            motions.find(predictor)?,
+            Probed::from_key(best.ranked[0]),
+            Probed::from_key(best.ranked[1]),
+            Probed::from_key(predicted),
         ];
         let mut best = None;
         for (index, value) in retained.iter().enumerate() {
