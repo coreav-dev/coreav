@@ -1094,8 +1094,15 @@ as a black box:
 FFmpeg reads a language at the end of a tag name (`title-eng`) as the tag's
 language, from its own list of languages. Such a name is refused before the
 encode, and so is a stream language that is not three lowercase letters. A
-source with a tag that the readers leave out for its size (1 MiB) is refused
-too, unless `-map_metadata -1` drops the tags anyway.
+source is refused too, unless `-map_metadata -1` drops the tags anyway, when
+the readers leave a tag out or place it unlike FFmpeg:
+
+- a tag over 1 MiB, or tags that need more than 16 MiB once each nested
+  Matroska tag repeats its parents' names;
+- an MP4 tag inside a track, which FFmpeg gives to the stream and the reader
+  to the file;
+- an MP4 item with several values, which FFmpeg joins with `;` and of which
+  the reader keeps the first.
 
 Two results differ from FFmpeg's:
 

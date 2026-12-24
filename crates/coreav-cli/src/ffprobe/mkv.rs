@@ -164,7 +164,7 @@ pub fn probe<'a, S: Source + 'a>(
         .map(|a| attached_picture(a, &mut source))
         .collect();
     let mut report = report(&segment, &infos, &early, &pictures, size, name);
-    report.tags_incomplete = !segment.metadata_complete;
+    report.tags_incomplete |= !segment.metadata_complete;
     if incomplete
         || !segment.warnings.is_empty()
         || !segment.metadata_complete
@@ -729,6 +729,23 @@ fn int(v: impl TryInto<i64>) -> Value {
 /// is not one on what the report holds.
 const METADATA_BYTES: u64 = 16 << 20;
 
+/// What is left of [`METADATA_BYTES`].
+#[derive(Debug)]
+struct Budget {
+    left: Cell<u64>,
+    /// Metadata was left out because it did not fit.
+    exceeded: Cell<bool>,
+}
+
+impl Budget {
+    fn new() -> Self {
+        Self {
+            left: Cell::new(METADATA_BYTES),
+            exceeded: Cell::new(false),
+        }
+    }
+}
+
 /// An ordered dictionary as `ffprobe`'s metadata keeps one: keys match
 /// whatever their ASCII case, and setting a key that exists moves the last
 /// entry into its place and appends the new one. Entries past the
@@ -738,11 +755,11 @@ struct Dict<'b> {
     entries: Vec<(String, String)>,
     /// Each key, lowercase, and its position.
     index: HashMap<String, usize>,
-    budget: &'b Cell<u64>,
+    budget: &'b Budget,
 }
 
 impl<'b> Dict<'b> {
-    fn new(budget: &'b Cell<u64>) -> Self {
+    fn new(budget: &'b Budget) -> Self {
         Self {
             entries: Vec::new(),
             index: HashMap::new(),
@@ -752,13 +769,16 @@ impl<'b> Dict<'b> {
 
     /// Whether `bytes` more fit the budget, charging them when they do.
     fn charge(&self, bytes: usize) -> bool {
-        let left = self.budget.get();
+        let left = self.budget.left.get();
         match u64::try_from(bytes).ok().filter(|b| *b <= left) {
             Some(b) => {
-                self.budget.set(left - b);
+                self.budget.left.set(left - b);
                 true
             }
-            None => false,
+            None => {
+                self.budget.exceeded.set(true);
+                false
+            }
         }
     }
 
@@ -798,7 +818,7 @@ struct Meta<'s> {
     by_track: HashMap<u64, Vec<usize>>,
     by_chapter: HashMap<u64, Vec<usize>>,
     by_attachment: HashMap<u64, Vec<usize>>,
-    budget: Cell<u64>,
+    budget: Budget,
 }
 
 impl<'s> Meta<'s> {
@@ -808,7 +828,7 @@ impl<'s> Meta<'s> {
             by_track: HashMap::new(),
             by_chapter: HashMap::new(),
             by_attachment: HashMap::new(),
-            budget: Cell::new(METADATA_BYTES),
+            budget: Budget::new(),
         };
         for (i, tag) in segment.tags.iter().enumerate() {
             for (uids, map) in [
@@ -1004,6 +1024,7 @@ fn report(
     report.format = format(report.streams.len(), format_start, duration_us, size, name);
     report.format_tags = format_tags(segment, &meta);
     report.chapters = chapters(segment, &meta);
+    report.tags_incomplete = meta.budget.exceeded.get();
     report.summary = super::SummaryEvidence::Complete {
         start: format_start,
         duration: duration_us,
@@ -3859,7 +3880,7 @@ mod tests {
 
     #[test]
     fn metadata_replaces_by_moving_the_last_entry() {
-        let budget = Cell::new(METADATA_BYTES);
+        let budget = Budget::new();
         let mut dict = Dict::new(&budget);
         for (k, v) in [
             ("encoder", "a"),
@@ -3876,7 +3897,7 @@ mod tests {
 
     #[test]
     fn two_matroska_tag_names_print_under_ffprobes_own() {
-        let budget = Cell::new(METADATA_BYTES);
+        let budget = Budget::new();
         let mut dict = Dict::new(&budget);
         for key in [
             "PART_NUMBER",

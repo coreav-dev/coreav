@@ -186,7 +186,9 @@
     "last_packets_of_every_length_match_the_oracle",
     "late_audio_keeps_its_start_in_webm",
     "matroska_audio_output_refuses_what_it_does_not_write",
+    "mp4_tags_read_unlike_the_oracle_are_refused_before_any_output",
     "opus_alone_in_webm_and_matroska_matches_the_oracle",
+    "tags_past_the_reports_limit_are_refused_before_any_output",
     "webm_goes_to_standard_output_whole"
   ],
   "crates/coreav-cli/tests/ffmpeg_pcm.rs": [

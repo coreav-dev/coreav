@@ -297,7 +297,9 @@ pub fn read<S: Source>(movie: &Movie, source: &mut S, limits: &Limits) -> Result
     summary_complete &= !format.incomplete && names_supported;
     let mut out = IsoMeta {
         names_supported: meta.complete && names_supported,
-        tags_complete: meta.complete_but_covers && names_supported,
+        tags_complete: meta.complete_but_covers
+            && names_supported
+            && !meta.items.iter().any(misplaced),
         stream_group_count: stream_group_count(&meta),
         covers: covers(&meta),
         format_tags: format.entries,
@@ -702,6 +704,23 @@ fn atom_text(payload: &[u8]) -> (Option<u16>, &[u8]) {
         }
         _ => (None, payload),
     }
+}
+
+/// Whether `item` sets a tag that `ffmpeg` reads otherwise: it gives a
+/// track's tags to the stream, and joins the values of an item with several.
+fn misplaced(item: &Item) -> bool {
+    match &item.value {
+        ItemValue::UserData { kind, .. } if kind.0 == *b"name" => return false,
+        ItemValue::ListItem { key, data, .. } if data.len() > 1 => {
+            return !matches!(key, ListKey::Atom(kind) if atom(*kind).is_none());
+        }
+        _ => {}
+    }
+    let mut tags = Dict::default();
+    if item.track.is_some() {
+        item_tags(&mut tags, item);
+    }
+    !tags.entries.is_empty()
 }
 
 /// Sets the tags of one metadata item.
