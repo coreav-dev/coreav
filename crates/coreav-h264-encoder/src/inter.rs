@@ -843,7 +843,7 @@ impl Search<'_> {
                 .decision
                 .contexts
                 .motion_rates(self.motion_increments(part)),
-            weight: 1 << (self.decision.qp / 6),
+            weight: t::absolute_rate_weight(self.decision.qp)?,
         })
     }
 
@@ -897,8 +897,8 @@ impl Search<'_> {
         )
     }
 
-    fn motion_cost(&self, rate: u32) -> u64 {
-        satd_rate(1 << (self.decision.qp / 6), rate)
+    fn motion_cost(&self, rate: u32) -> Result<u64> {
+        Ok(satd_rate(t::absolute_rate_weight(self.decision.qp)?, rate))
     }
 
     /// The CABAC rate of the macroblock type, sub-macroblock types and motion
@@ -1349,7 +1349,7 @@ impl Search<'_> {
             let free = usize::from(motions.kept == 0);
             let tile = motions.predicted.get_mut(free).ok_or(Error::Internal)?;
             predict_one(self.reference()?, tile, part, mv, (self.mx, self.my), 0)?;
-            let cost = self.motion_cost(bits) + area_satd(tile, self.decision.source, part)?;
+            let cost = self.motion_cost(bits)? + area_satd(tile, self.decision.source, part)?;
             let value = (cost, bits, mv);
             if best.is_none_or(|old| value < old) {
                 best = Some(value);
@@ -1458,7 +1458,7 @@ impl Search<'_> {
                 if index == 0 {
                     first = mv;
                 }
-                let total = cost + self.motion_cost(self.reference_rate(*part, index));
+                let total = cost + self.motion_cost(self.reference_rate(*part, index))?;
                 if chosen.is_none_or(|old| total < old.0) {
                     chosen = Some((total, cost, bits, mv, index));
                     copy_part(&mut luma, motions.prediction()?, *part)?;
@@ -1466,13 +1466,13 @@ impl Search<'_> {
             }
             let (total, cost, bits, mv, index) = chosen.ok_or(Error::Internal)?;
             rank += total;
-            satd += cost - self.motion_cost(bits);
+            satd += cost - self.motion_cost(bits)?;
             part.mv = mv;
             part.refs[0] = index;
             motion::commit(&mut grid, *part)?;
         }
         let bits = self.coalesce(&mut inter)?;
-        let cost = satd + self.motion_cost(bits);
+        let cost = satd + self.motion_cost(bits)?;
         Ok(Some(Plan {
             inter,
             rank,
@@ -1868,13 +1868,13 @@ impl Search<'_> {
             average(both, backward, *part)?;
             let bits = l0_bits + l1_bits;
             let choices = [
-                (l0, l0 - self.motion_cost(l0_bits), motion::L0),
-                (l1, l1 - self.motion_cost(l1_bits), motion::L1),
+                (l0, l0 - self.motion_cost(l0_bits)?, motion::L0),
+                (l1, l1 - self.motion_cost(l1_bits)?, motion::L1),
             ];
             let bi_satd = area_satd(both, self.decision.source, *part)?;
             let (cost, part_satd, lists) = choices
                 .into_iter()
-                .chain([(bi_satd + self.motion_cost(bits), bi_satd, motion::BI)])
+                .chain([(bi_satd + self.motion_cost(bits)?, bi_satd, motion::BI)])
                 .min_by_key(|&(cost, _, lists)| (cost, lists))
                 .ok_or(Error::Internal)?;
             *part = Part {
@@ -1920,7 +1920,7 @@ impl Search<'_> {
             Err(Error::Syntax) => return Ok(None),
             Err(e) => return Err(e),
         }
-        let cost = satd + self.motion_cost(self.header_rate(&inter)?);
+        let cost = satd + self.motion_cost(self.header_rate(&inter)?)?;
         Ok(Some(Plan {
             inter,
             rank,
@@ -2003,7 +2003,7 @@ impl Search<'_> {
             let (cost, bits, mv) =
                 search.compact(motions, whole, predictor, &seeds, Pattern::Hexagon)?;
             tile.clone_from(motions.prediction()?);
-            *satd = cost - search.motion_cost(bits);
+            *satd = cost - search.motion_cost(bits)?;
             *best = Some(mv);
         }
         let [Some(forward), Some(backward)] = best else {
@@ -2032,7 +2032,7 @@ impl Search<'_> {
                     (both, satd)
                 }
             };
-            let cost = satd + self.motion_cost(self.header_rate(&inter)?);
+            let cost = satd + self.motion_cost(self.header_rate(&inter)?)?;
             *plan = Some(Plan {
                 inter,
                 rank: cost,
@@ -2250,6 +2250,7 @@ mod tests {
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
+            compact: false,
             pending_skip: 0,
         };
         let search = Search {
@@ -2321,6 +2322,7 @@ mod tests {
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
+            compact: false,
             pending_skip: 0,
         };
         let search = Search {
@@ -2383,6 +2385,7 @@ mod tests {
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
+            compact: false,
             pending_skip: 0,
         };
         for phase in 0..4 {
@@ -2496,6 +2499,7 @@ mod tests {
                 },
                 contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
+                compact: false,
                 pending_skip: 0,
             };
             let search = Search {
@@ -2573,6 +2577,7 @@ mod tests {
                     },
                     contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                     qp,
+                    compact: false,
                     pending_skip: 0,
                 };
                 let search = Search {
@@ -2644,6 +2649,7 @@ mod tests {
                 },
                 contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
+                compact: false,
                 pending_skip: 0,
             };
             let search = Search {
@@ -2737,6 +2743,7 @@ mod tests {
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
+            compact: false,
             pending_skip: 0,
         };
         let mut estimate = decision.contexts.estimate();
@@ -2832,6 +2839,7 @@ mod tests {
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
+            compact: false,
             pending_skip: 0,
         };
         let moving = MotionMb {
@@ -2938,6 +2946,7 @@ mod tests {
                 },
                 contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
+                compact: false,
                 pending_skip: 0,
             };
             let search = Search {
@@ -3013,6 +3022,7 @@ mod tests {
                 },
                 contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
+                compact: false,
                 pending_skip: 0,
             };
             let search = Search {
@@ -3078,6 +3088,7 @@ mod tests {
             },
             contexts: &cabac::Contexts::new(22, 1).unwrap(),
             qp: 22,
+            compact: false,
             pending_skip: 0,
         };
         let search = Search {
@@ -3159,6 +3170,7 @@ mod tests {
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
+            compact: false,
             pending_skip: 0,
         };
         for previous in [0, 12, 15, 16] {
@@ -3382,6 +3394,7 @@ mod tests {
                             },
                             contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                             qp,
+                            compact: false,
                             pending_skip: 7,
                         };
                         let search = Search {
@@ -3490,6 +3503,7 @@ mod tests {
                     },
                     contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                     qp,
+                    compact: false,
                     pending_skip: 7,
                 };
                 let search = Search {
@@ -3625,6 +3639,7 @@ mod tests {
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
+            compact: false,
             pending_skip: 0,
         };
         let edges = |extent: i32| {
@@ -3722,7 +3737,7 @@ mod tests {
                                 search
                                     .score(part, mv, Mv::default(), &mut Motions::new())
                                     .unwrap(),
-                                Some((sad + search.motion_cost(rate), rate, mv))
+                                Some((sad + search.motion_cost(rate).unwrap(), rate, mv))
                             );
                         }
                     }
@@ -3802,6 +3817,7 @@ mod tests {
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
+            compact: false,
             pending_skip: 0,
         };
         for (width, height) in [(4, 4), (4, 8), (8, 4), (16, 8), (8, 16), (16, 16)] {
@@ -3845,7 +3861,7 @@ mod tests {
                             search
                                 .score(part, mv, predictor, &mut Motions::new())
                                 .unwrap(),
-                            Some((sad + search.motion_cost(rate), rate, mv))
+                            Some((sad + search.motion_cost(rate).unwrap(), rate, mv))
                         );
                     }
                 }
@@ -3887,6 +3903,7 @@ mod tests {
                     },
                     contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                     qp,
+                    compact: false,
                     pending_skip: 0,
                 };
                 for origin in [0, 1] {
@@ -3981,6 +3998,7 @@ mod tests {
             },
             contexts: &cabac::Contexts::new(10, 1).unwrap(),
             qp: 10,
+            compact: false,
             pending_skip: 0,
         };
         let search = Search {
@@ -4013,7 +4031,7 @@ mod tests {
 
         let mv = Mv { x: -4, y: 0 };
         let rate = search.motion_rate(part, mv);
-        let cost = search.motion_cost(rate);
+        let cost = search.motion_cost(rate).unwrap();
         let mut motions = Motions::new();
         motions
             .insert(probed((cost / 2, 2, Mv::default())))
@@ -4080,6 +4098,7 @@ mod tests {
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
+            compact: false,
             pending_skip: 0,
         };
         let search = Search {
@@ -4165,6 +4184,7 @@ mod tests {
                 context,
                 contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                 qp,
+                compact: false,
                 pending_skip: 7,
             };
             for corner in [0, 1] {
@@ -4458,6 +4478,7 @@ mod tests {
                         context,
                         contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                         qp,
+                        compact: false,
                         pending_skip: 0,
                     };
                     let search = Search {
@@ -4506,6 +4527,7 @@ mod tests {
                         id: 0,
                         frame_num: 1,
                         qp,
+                        compact: false,
                     };
                     syntax::slice(&mut header, &encoder, slice, true).unwrap();
                     let mut engine = cabac::Engine::new(qp, 1, 100_000).unwrap();
@@ -4678,6 +4700,7 @@ mod tests {
             context,
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
+            compact: false,
             pending_skip: 0,
         };
         let search = Search {
@@ -4763,6 +4786,7 @@ mod tests {
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
+            compact: false,
             pending_skip: 0,
         };
         for mv in [Mv { x: -8192, y: -2048 }, Mv { x: 8191, y: 2047 }] {
@@ -4856,6 +4880,7 @@ mod tests {
                 context,
                 contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
+                compact: false,
                 pending_skip,
             };
             for skip in [false, true] {
@@ -4910,6 +4935,7 @@ mod tests {
             context,
             contexts: &cabac::Contexts::new(10, 1).unwrap(),
             qp: 10,
+            compact: false,
             pending_skip: 0,
         };
         let prediction = Inter::new(Layout::Whole).unwrap();
@@ -4987,6 +5013,7 @@ mod tests {
         let payload = layer_bits(&luma, &chroma);
         assert!((3138..=3200).contains(&payload));
         let with_run = Decision {
+            compact: false,
             pending_skip: u32::MAX - 1,
             ..decision
         };
