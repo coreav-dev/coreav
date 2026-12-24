@@ -97,6 +97,7 @@ fn mp3_in_mp4_matches_the_pinned_ffmpeg() {
         ("mono.mp4", &["-b:a", "128k"]),
         ("mono.mp4", &["-ac", "1", "-ar", "48000", "-b:a", "128k"]),
         ("mono.mp4", &["-movflags", "+faststart"]),
+        ("mono.mp4", &["-strict", "-2"]),
         ("mono.mp4", &["-map", "0:a:0"]),
         ("stereo.mp4", &[]),
         ("stereo.mp4", &["-b:a", "320k"]),

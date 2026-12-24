@@ -3,7 +3,8 @@ use crate::output::{self, WriteFailure};
 use coreav_audio::{Error, OutputFormat, Sink};
 use coreav_isobmff::{FourCc, Limits};
 use coreav_isobmff_write::mux::{
-    Edit, FileType, MovieHeader, Muxer, RawBox, Sample, TrackHeader, TrackMedia, audio_sample_entry,
+    Edit, FileType, MovieHeader, Muxer, RawBox, Sample, TrackHeader, TrackMedia,
+    pcm_s16_sample_entry,
 };
 use std::io::Write;
 use std::path::Path;
@@ -51,23 +52,7 @@ pub(super) fn write(
     muxer
         .contiguous_audio_chunks()
         .map_err(WriteFailure::from)?;
-    let entry = audio_sample_entry(
-        FourCc(*b"ipcm"),
-        1,
-        16,
-        48_000,
-        &[
-            RawBox {
-                kind: FourCc(*b"pcmC"),
-                payload: vec![0, 0, 0, 0, 1, 16],
-            },
-            RawBox {
-                kind: FourCc(*b"btrt"),
-                payload: [0u32, 768_000, 768_000].map(u32::to_be_bytes).concat(),
-            },
-        ],
-    )
-    .map_err(WriteFailure::from)?;
+    let entry = pcm_s16_sample_entry(1, 48_000).map_err(WriteFailure::from)?;
     let track = muxer
         .add_track(TrackHeader {
             media: TrackMedia::Audio { volume: 0x0100 },

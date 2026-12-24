@@ -356,6 +356,42 @@ fn wholly_padded_replacement_packets_are_not_written() {
 }
 
 #[test]
+fn a_pcm_replacement_is_refused_before_any_output() {
+    let input = movies::movie(&[movies::aac_audio(4, Vec::new())]);
+    let entry = coreav_isobmff_write::mux::pcm_s16_sample_entry(1, 48_000).unwrap();
+    let mut output = Vec::new();
+    let result = write_output(
+        SliceSource::new(&input),
+        &options(),
+        &Limits::default(),
+        &coreav_mkv::Limits::default(),
+        Replacements {
+            video: None,
+            audio: Some(AudioReplacement {
+                stream_index: 0,
+                sample_entry: &entry,
+                timescale: 48_000,
+                samples: &[AudioSample {
+                    size: 4,
+                    duration: 2,
+                }],
+                start: 0,
+                priming: 0,
+                roll: 0,
+                presented: 2,
+                aac_mp4_tail: true,
+                data: SliceSource::new(&[1, 2, 3, 4]),
+            }),
+        },
+        &mut output,
+    );
+    assert!(
+        matches!(result, Err(coreav_mkv::Error::Unsupported { reason }) if reason.contains("PCM"))
+    );
+    assert!(output.is_empty());
+}
+
+#[test]
 fn quicktime_sound_packet_tables_are_refused_before_codec_mapping() {
     let input = common::sound::qdm2_movie(&[2048], 0);
     assert!(

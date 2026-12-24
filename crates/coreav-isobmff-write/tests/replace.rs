@@ -29,7 +29,9 @@ use coreav_isobmff::{
     Allowlist, Budget, Codec, EditList, Error, LimitKind, Limits, Movie, Packet, Rational,
     SliceSource, Source, TrackKind, probe,
 };
-use coreav_isobmff_write::mux::{Nclx, RawBox, audio_sample_entry, avc1_sample_entry, esds};
+use coreav_isobmff_write::mux::{
+    Nclx, RawBox, audio_sample_entry, avc1_sample_entry, esds, pcm_s16_sample_entry,
+};
 use coreav_isobmff_write::{
     AudioReplacement, AudioSample, BoxDropReason, ExtractError, MatroskaRemuxError,
     MatroskaRemuxOptions, MatroskaRemuxSummary, RemuxOptions, RemuxSummary, Replacement,
@@ -1544,7 +1546,7 @@ fn audio_replacements_are_checked_before_anything_is_written() {
     let entry = avc1_sample_entry(64, 48, &[1, 100, 0, 30, 0xFF, 0xE0, 0], None, None).unwrap();
     let mut video_entry = opus.replacement(1, 0);
     video_entry.sample_entry = &entry;
-    assert!(run(video_entry).contains("not Opus or mp4a"));
+    assert!(run(video_entry).contains("not Opus, mp4a or ipcm"));
     let short = &opus.data[..opus.data.len() - 1];
     let mut cut = opus.replacement(1, 0);
     cut.data = SliceSource::new(short);
@@ -1836,5 +1838,114 @@ fn a_replacement_without_a_roll_distance_writes_no_roll_group() {
                 assert_eq!(head.windows(4).any(|w| w == kind), roll > 0);
             }
         }
+    }
+}
+
+/// Runs of `frames` stereo 16-bit PCM frames, their bytes a counter.
+fn pcm_stream(frames: &[u32]) -> EncodedStream {
+    let total: u32 = frames.iter().sum();
+    EncodedStream {
+        entry: pcm_s16_sample_entry(2, 48_000).unwrap(),
+        samples: frames
+            .iter()
+            .map(|&duration| AudioSample {
+                size: duration * 4,
+                duration,
+            })
+            .collect(),
+        data: (0..total * 4).map(|n| n as u8).collect(),
+    }
+}
+
+fn pcm_replacement(pcm: &EncodedStream) -> AudioReplacement<'_, SliceSource<'_>> {
+    AudioReplacement {
+        priming: 0,
+        presented: pcm.samples.iter().map(|s| u64::from(s.duration)).sum(),
+        roll: 0,
+        ..pcm.replacement(1, 0)
+    }
+}
+
+#[test]
+fn every_pcm_frame_is_a_sample_and_chunks_hold_whole_runs() {
+    let pcm = pcm_stream(&[&[1024; 60][..], &[17]].concat());
+    let total = 60 * 1024 + 17;
+    let mp4 = av_movie();
+    let matroska = mkv_source("V_MPEG4/ISO/AVC");
+    for is_matroska in [false, true] {
+        let mut out = Vec::new();
+        let replacements = Replacements {
+            video: None,
+            audio: Some(pcm_replacement(&pcm)),
+        };
+        if is_matroska {
+            remux_matroska_replacing(
+                SliceSource::new(&matroska),
+                &coreav_mkv::Limits::default(),
+                &Limits::default(),
+                &coreav_mkv::Allowlist::default(),
+                &MatroskaRemuxOptions::default(),
+                replacements,
+                &mut out,
+            )
+            .unwrap();
+        } else {
+            remux_mp4_replacing(
+                SliceSource::new(&mp4),
+                &Limits::default(),
+                &Allowlist::default(),
+                &RemuxOptions::default(),
+                replacements,
+                &mut out,
+            )
+            .unwrap();
+        }
+        let track = &out[out.windows(4).rposition(|w| w == b"trak").unwrap()..];
+        let words = |kind: &[u8; 4]| -> Vec<u32> {
+            find_box(track, kind)
+                .chunks_exact(4)
+                .map(|word| u32::from_be_bytes(word.try_into().unwrap()))
+                .collect()
+        };
+        assert_eq!(words(b"stsz"), [0, 4, total]);
+        assert_eq!(words(b"stts"), [0, 1, total, 1]);
+        // 47 runs are the first to last a second.
+        assert_eq!(words(b"stsc"), [0, 2, 1, 48_128, 1, 2, total - 48_128, 1]);
+        let mut written = Vec::new();
+        for (offset, frames) in words(b"stco")[2..].iter().zip([48_128, total - 48_128]) {
+            written.extend_from_slice(&bytes(&out, u64::from(*offset), frames * 4));
+        }
+        assert!(written == pcm.data);
+        assert!(!out.windows(4).any(|w| w == b"sgpd"));
+    }
+}
+
+#[test]
+fn pcm_runs_of_other_lengths_or_frames_are_refused() {
+    let source = av_movie();
+    let mut torn = pcm_stream(&[1024, 1024]);
+    torn.samples[1].size -= 1;
+    let mut narrow = pcm_stream(&[1024, 1024]);
+    narrow.samples[1].size /= 2;
+    for pcm in [
+        pcm_stream(&[1024, 17, 1024]),
+        pcm_stream(&[17, 1024]),
+        torn,
+        narrow,
+    ] {
+        let mut out = Vec::new();
+        let result = remux_mp4_replacing(
+            SliceSource::new(&source),
+            &Limits::default(),
+            &Allowlist::default(),
+            &RemuxOptions::default(),
+            Replacements {
+                video: None,
+                audio: Some(pcm_replacement(&pcm)),
+            },
+            &mut out,
+        );
+        assert!(out.is_empty());
+        assert!(unsupported(result.map(|s| (s, Vec::new()))).contains("PCM runs"));
     }
 }

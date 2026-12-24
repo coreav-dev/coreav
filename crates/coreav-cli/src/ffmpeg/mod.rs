@@ -180,7 +180,7 @@ pub enum Job {
     /// Segments, written to the names of the output pattern.
     Split(SplitOptions),
     /// The video stream encoded with libx264 and these audio streams copied,
-    /// or the one audio stream encoded with libopus or aac, as MP4
+    /// or the one audio stream encoded, as MP4
     /// (`docs/design/transcode.md`, "Through `coreav ffmpeg`").
     Transcode(TranscodeJob),
     /// One video stream encoded losslessly as FFV1 in Matroska.
@@ -223,6 +223,9 @@ pub struct TranscodeJob {
     /// The encoder of the audio stream, then the only one; `None` when the
     /// audio is copied.
     pub audio_encoder: Option<args::AudioEncoder>,
+    /// The decode of the audio stream, then the only one, when it is written
+    /// as 16-bit PCM.
+    pub pcm: Option<raw_audio::Plan>,
     /// Whether the decoder reorders the video's frames (B-frames).
     pub reordered: bool,
     /// The cover pictures that are not selected, as
@@ -286,6 +289,8 @@ They encode audio without video to AAC in MP4/M4A or MP3 with libmp3lame,
 using an operator-installed ffmpeg; -c:a libopus writes Opus in MP4.
 For MP3, use a .mp3 output (or -f mp3), or an MP4 output with
 -c:a libmp3lame, alone or beside encoded video; -b:a, or -q:a/-qscale:a 0 to 9.
+For 16-bit PCM in MP4, use -c:a pcm_s16le, beside encoded video or, for
+mono 48 kHz audio, alone.
 Use -vn or -map a to select audio only. Audio encoding needs no video decoder.
 
 Builds with a decoder backend also write .png, .bmp, .yuv and .y4m video outputs:
@@ -818,11 +823,19 @@ pub fn plan(
         {
             return raw_audio::plan(command, report, &selected, list.is_some()).map(Job::RawAudio);
         }
-        return Err(Refusal::not_native(
-            "pcm_s16le outside WAV or raw s16le output",
-        ));
+        if command.muxer != Muxer::Mp4 {
+            return Err(Refusal::not_native(
+                "pcm_s16le outside WAV or raw s16le output",
+            ));
+        }
+        if !decided.contains(&Some(Codec::Libx264)) {
+            return Err(Refusal::not_native(
+                "pcm_s16le in MP4 beside a stream other than video encoded with libx264",
+            ));
+        }
+    } else {
+        non_pcm_audio_options(command, &output, &decided)?;
     }
-    non_pcm_audio_options(command, &output, &decided)?;
     if decided.contains(&Some(Codec::Flac)) {
         return Err(Refusal::not_native("FLAC encoding outside FLAC output"));
     }
@@ -846,6 +859,7 @@ pub fn plan(
             _ => None,
         })
         .collect();
+    let pcm = coded(Codec::AviAudio(AviAudio::PcmS16));
     if list.is_some() && (!encoded.is_empty() || !audio_encoded.is_empty()) {
         return Err(Refusal::not_native("encoding the files of a concat list"));
     }
@@ -857,6 +871,7 @@ pub fn plan(
             &output,
             &encoded,
             &audio_encoded,
+            &pcm,
             trims,
         );
     }
@@ -1161,9 +1176,10 @@ fn timecodes(
 }
 
 /// The job of a command that encodes: one video stream with libx264, the
-/// other selected streams audio, copied, or one audio stream encoded with
-/// libopus or aac (`audio`, the selected streams it names and their
-/// encoders), into one MP4 file.
+/// other selected streams audio, copied, or one audio stream encoded
+/// (`audio`, the selected streams it names and their encoders) or decoded to
+/// PCM (`pcm`), into one MP4 file.
+#[allow(clippy::too_many_arguments)]
 fn transcode_job(
     command: &Command,
     report: &Report,
@@ -1171,6 +1187,7 @@ fn transcode_job(
     output: &[(usize, &Stream)],
     encoded: &[usize],
     audio: &[(usize, args::AudioEncoder)],
+    pcm: &[usize],
     trims: bool,
 ) -> Result<Job, Refusal> {
     if output
@@ -1185,6 +1202,7 @@ fn transcode_job(
     if encoded
         .iter()
         .chain(audio.iter().map(|(i, _)| i))
+        .chain(pcm)
         .any(|i| cover(*i))
     {
         return Err(Refusal::not_native("encoding a cover picture"));
@@ -1328,6 +1346,17 @@ fn transcode_job(
             }));
         }
     };
+    let pcm = match (pcm, others.as_slice()) {
+        ([], _) => None,
+        ([index], [(other, stream)]) if index == other => Some(raw_audio::plan_beside_video(
+            command, report, *index, stream,
+        )?),
+        _ => {
+            return Err(Refusal::not_native(
+                "pcm_s16le beside video of other than one audio stream",
+            ));
+        }
+    };
     if command.frames.limit.is_some() || command.duration.is_some() {
         limit_admission(command, container, &others, audio_encoder)?;
     }
@@ -1336,6 +1365,7 @@ fn transcode_job(
         video: *video,
         audio: others.iter().map(|(i, _)| *i).collect(),
         audio_encoder,
+        pcm,
         reordered: output
             .iter()
             .any(|(i, s)| i == video && int(s, "has_b_frames") > 0),
