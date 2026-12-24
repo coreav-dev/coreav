@@ -1447,7 +1447,7 @@ jobs:
         run: |
           cargo test --locked --release -p coreav-cli --features native-h264,aac,libopus \
             --test ffmpeg_audio_options --test ffmpeg_late_audio --test ffmpeg_inputs \
-            --test ffmpeg_strict \
+            --test ffmpeg_ogg --test ffmpeg_strict \
             --target-dir target/fallback
 
   # `coreav transcode` and the audio encoders on the ISO base media fixtures,

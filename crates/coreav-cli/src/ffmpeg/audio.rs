@@ -42,6 +42,7 @@ pub(super) fn plan(
         (Muxer::Mp4, AudioEncoder::Aac | AudioEncoder::Libopus)
             | (Muxer::Ipod, AudioEncoder::Aac)
             | (Muxer::Mp3 | Muxer::Mp4, AudioEncoder::Libmp3lame)
+            | (Muxer::Ogg | Muxer::Opus, AudioEncoder::Libopus)
     ) {
         return Err(Refusal::not_native(
             "the selected audio encoder in this output container",
@@ -65,7 +66,9 @@ pub(super) fn plan(
             "metadata from a selected stream on an audio-only encode",
         ));
     }
+    // Ogg has no place for a disposition, and takes every tag.
     if command.muxer != Muxer::Mp3
+        && !command.muxer.ogg()
         && stream
             .disposition
             .iter()
@@ -76,6 +79,7 @@ pub(super) fn plan(
         ));
     }
     if command.muxer != Muxer::Mp3
+        && !command.muxer.ogg()
         && command.map_metadata == MapMetadata::Default
         && has_unpreserved_metadata(report, stream)
     {
@@ -114,12 +118,15 @@ pub(super) fn write(
     encoder: AudioEncoder,
     strict_safe: crate::strict_safe::StrictSafe,
 ) -> Result<serde_json::Value, super::Stop> {
+    use crate::error::Failure;
     use crate::output::{self, WriteFailure};
     use coreav_isobmff::{BufferedSource, FileSource, FourCc};
+    use coreav_isobmff_write::ExtractError;
     use coreav_isobmff_write::mux::FileType;
     use coreav_transcode::audio::{self, Encode};
     use coreav_transcode::encoder::{EncoderChoice, find_encoder};
     use coreav_worker::{EXEC_ARG, ExecLauncher, WorkerCommand};
+    use std::io::Write as _;
     use std::path::Path;
     use std::time::Instant;
 
@@ -177,8 +184,15 @@ pub(super) fn write(
         }
     };
     let input = Path::new(&command.input);
-    let path = Path::new(&command.output);
-    let force = super::check_output(command, path)?;
+    let pipe = super::args::stdout(&command.output);
+    let spool_beside;
+    let path = if pipe {
+        spool_beside = std::env::temp_dir().join("coreav-stdout");
+        &spool_beside
+    } else {
+        Path::new(&command.output)
+    };
+    let force = !pipe && super::check_output(command, path)?;
     let launcher = ExecLauncher {
         command: WorkerCommand {
             program: this,
@@ -190,7 +204,7 @@ pub(super) fn write(
         .get(stream)
         .and_then(|audio| super::delay(report, audio));
     let deadline = Instant::now() + super::ENCODE_LIMIT;
-    output::to_file(path, force, |out| {
+    let run = |out: &mut dyn std::io::Write| {
         let source = BufferedSource::new(FileSource::open(input).map_err(WriteFailure::from)?);
         let limits = coreav_audio::Limits::default();
         let encoded = audio::encode(
@@ -198,6 +212,10 @@ pub(super) fn write(
             &encode,
             start,
             None,
+            audio::Timing {
+                trim_last_packet: command.muxer.ogg(),
+                two_packets_if_late: command.muxer.ogg(),
+            },
             &limits,
             Some(&launcher),
             deadline,
@@ -214,6 +232,23 @@ pub(super) fn write(
             encoded
                 .write_mp3(tags, deadline, out)
                 .map_err(crate::transcode::failure)?;
+            return Ok(serde_json::Value::Null);
+        }
+        if command.muxer.ogg() {
+            let (stream_tags, file_tags) = match report.streams.get(stream) {
+                Some(audio) if command.map_metadata == MapMetadata::Default => {
+                    (audio.tags.as_slice(), report.format_tags.as_slice())
+                }
+                _ => (&[][..], &[][..]),
+            };
+            encoded
+                .write_ogg(stream_tags, file_tags, deadline, out)
+                .map_err(|error| match error {
+                    coreav_transcode::Error::Remux(ExtractError::Write(kind)) if pipe => {
+                        WriteFailure::Rejected(Failure::Io(kind))
+                    }
+                    error => crate::transcode::failure(error),
+                })?;
             return Ok(serde_json::Value::Null);
         }
         let file_type = if command.muxer == Muxer::Ipod {
@@ -233,7 +268,17 @@ pub(super) fn write(
             .write_mp4(file_type, &limits.isobmff, deadline, out)
             .map_err(crate::transcode::failure)?;
         Ok(serde_json::Value::Null)
-    })
+    };
+    if pipe {
+        let mut out = output::media_stdout();
+        run(&mut out).and_then(|value| {
+            out.flush()
+                .map_err(|e| WriteFailure::Rejected(Failure::io(e)))?;
+            Ok(value)
+        })
+    } else {
+        output::to_file(path, force, run)
+    }
     .map_err(|failure| super::encode::failed(failure, Some(encoder)))
 }
 
