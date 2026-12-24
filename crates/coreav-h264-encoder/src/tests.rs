@@ -2520,16 +2520,18 @@ fn a_group_whose_shorter_ones_hold_a_picture_past_the_access_unit_limit_is_coded
     // A flash fits as a B picture and not as a P picture. In still video the
     // rule makes it a P picture. Before a cut, the P picture four ahead fits
     // only when coded for size: inside the sequence, before an IDR picture, at
-    // the frame limit and in `finish`.
+    // the frame limit and in `finish`. The last case has two B pictures.
     let still = [Same, Same, Same, Flash, Same, Same, Same, Same];
     let cut = [Same, Cut, Same, Flash, Same, Cut, Same, Same, Same];
     let short = [Same, Cut, Same, Flash, Cut];
+    let two = [Same, Flash, Cut, Same, Same];
     for (steps, interval, most, at, free, whole) in [
         (&still[..], 32, 32, 6, &[4, 3][..], &[6, 4, 3, 5][..]),
         (&cut[..], 32, 32, 6, &[6, 4, 3, 5], &[6, 4, 3, 5]),
         (&cut[..6], 7, 32, 6, &[6, 4, 3, 5], &[6, 4, 3, 5]),
         (&cut[..6], 32, 7, 6, &[6, 4, 3, 5], &[6, 4, 3, 5]),
         (&short[..], 32, 32, 6, &[5, 3, 4], &[5, 3, 4]),
+        (&two[..], 32, 32, 3, &[2, 1], &[3, 1, 2]),
     ] {
         let mut frames = changing_frames(steps);
         if let Some(last) = steps.iter().rposition(|step| *step == Cut) {
