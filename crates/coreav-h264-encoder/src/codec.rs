@@ -1709,8 +1709,14 @@ impl Decision<'_> {
         ceiling: Option<Ceiling>,
     ) -> Result<()> {
         #[cfg(test)]
-        if candidate.inter.is_none() {
-            tests::INTRA_PAIRS.with(|count| count.set(count.get() + 1));
+        {
+            if candidate.inter.is_none() {
+                tests::INTRA_PAIRS.with(|count| count.set(count.get() + 1));
+            }
+            assert_eq!(
+                distortion,
+                self.luma_error(&candidate.luma)? + self.chroma_error(&candidate.chroma)?
+            );
         }
         let inter = candidate.inter.as_ref();
         if !enabled(Shortcut::LateAdmission) {
@@ -2041,10 +2047,7 @@ impl Decision<'_> {
             for (chroma, chroma_error) in chromas.iter().flatten().zip(chroma_errors) {
                 let ceiling = ceiling(slots, floor);
                 let distortion = luma_error + chroma_error;
-                if enabled(Shortcut::Pruning)
-                    && enabled(Shortcut::LateAdmission)
-                    && self.exceeds(distortion, ceiling)?
-                {
+                if enabled(Shortcut::Pruning) && self.exceeds(distortion, ceiling)? {
                     continue;
                 }
                 let slot = slots.trial();
