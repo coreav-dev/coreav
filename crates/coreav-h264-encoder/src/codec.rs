@@ -1891,7 +1891,7 @@ impl Decision<'_> {
             .ok_or(Error::Internal)?;
         if let IntraScope::Quick(Some(rank)) = scope
             && (self.context.b_slice || !coded)
-            && luma.0 > rank.saturating_mul(3)
+            && luma.0 > rank.saturating_mul(if self.context.b_slice { 3 } else { 4 })
         {
             slot.inter = None;
             slot.prune();
