@@ -295,6 +295,12 @@
     "format_output_counts_all_cover_picture_streams",
     "output_span_does_not_change_copy_planning_or_trimmed_bytes"
   ],
+  "crates/coreav-cli/tests/ffprobe_iso_tags.rs": [
+    "tags_with_several_values_and_in_tracks_go_where_the_pinned_ffmpeg_puts_them",
+    "a_time_code_counts_frames_in_the_digits_its_rate_needs",
+    "a_pipe_lacks_what_ffprobe_would_have_to_go_back_for",
+    "one_edit_is_listed_between_the_key_frames_shown_around_it"
+  ],
   "crates/coreav-cli/tests/ffprobe_stdin.rs": [
     "structured_stdin_and_complete_pinned_replay"
   ],

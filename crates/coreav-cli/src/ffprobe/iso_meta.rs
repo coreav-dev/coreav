@@ -379,15 +379,34 @@ struct Dict {
 
 impl Dict {
     fn set(&mut self, key: &str, value: String) {
-        if let Some(i) = self.positions.remove(key) {
-            self.incomplete = true;
-            if i < self.entries.len() {
-                self.entries.swap_remove(i);
+        self.take(key);
+        self.push(key, value);
+    }
+
+    /// Adds `value` after a semicolon to the one `key` has, if any.
+    fn join(&mut self, key: &str, value: String) {
+        let joined = match self.take(key) {
+            Some(mut joined) => {
+                joined.push(';');
+                joined.push_str(&value);
+                joined
             }
-            if let Some((moved, _)) = self.entries.get(i) {
-                self.positions.insert(moved.clone(), i);
-            }
+            None => value,
+        };
+        self.push(key, joined);
+    }
+
+    fn take(&mut self, key: &str) -> Option<String> {
+        let at = self.positions.remove(key)?;
+        self.incomplete = true;
+        let taken = (at < self.entries.len()).then(|| self.entries.swap_remove(at).1);
+        if let Some((moved, _)) = self.entries.get(at) {
+            self.positions.insert(moved.clone(), at);
         }
+        taken
+    }
+
+    fn push(&mut self, key: &str, value: String) {
         self.positions.insert(key.to_owned(), self.entries.len());
         self.entries.push((key.to_owned(), value));
     }
@@ -622,15 +641,6 @@ fn civil(days: i64) -> (i64, i64, i64) {
     (year, month, day)
 }
 
-/// The value of an item list entry's `data` box.
-fn list_value(parse: Parse, data: &ItemData) -> Option<String> {
-    let v = &data.value;
-    match parse {
-        Parse::Text | Parse::Raw => typed_value(data),
-        _ => numbers(parse, v),
-    }
-}
-
 /// What the keys that hold numbers read from their bytes.
 fn numbers(parse: Parse, v: &[u8]) -> Option<String> {
     let byte = |i: usize| v.get(i).copied().unwrap_or(0);
@@ -736,8 +746,7 @@ fn sets_text(item: &Item) -> bool {
     !tags.entries.is_empty()
 }
 
-/// Whether `item` sets a tag that `ffmpeg` reads otherwise: it joins the
-/// values of an item with several.
+/// Whether `item` sets a tag of several values, joined as `ffprobe` does.
 fn joined(item: &Item) -> bool {
     matches!(&item.value, ItemValue::ListItem { key, data, .. }
         if data.len() > 1 && !matches!(key, ListKey::Atom(kind) if atom(*kind).is_none()))
@@ -793,32 +802,38 @@ fn item_tags(dict: &mut Dict, item: &Item, names_supported: &mut bool) {
             if *list == (ListPlace::Meta { handler: None }) {
                 return;
             }
-            let Some(data) = data.first() else {
+            let Some(first) = data.first() else {
                 return;
             };
             match key {
-                ListKey::Atom(kind) => {
-                    if let Some((name, parse)) = atom(*kind) {
-                        if let Some(value) = list_value(parse, data) {
+                ListKey::Atom(kind) => match atom(*kind) {
+                    Some((name, Parse::Text | Parse::Raw)) => {
+                        for value in data.iter().map_while(typed_value) {
+                            dict.join(name, value);
+                        }
+                    }
+                    Some((name, parse)) => {
+                        if let Some(value) = numbers(parse, &first.value) {
                             dict.set(name, value);
                         }
                     }
-                }
+                    None => {}
+                },
                 ListKey::Key { name, .. } => {
                     let name = utf8(name);
                     if item.track.is_some() || name == "com.apple.quicktime.artwork" {
                         return;
                     }
-                    if let Some(value) = typed_value(data) {
-                        dict.set(&name, value);
+                    for value in data.iter().map_while(typed_value) {
+                        dict.join(&name, value);
                     }
                 }
                 ListKey::Free { mean, name } => {
                     let (Some(_), Some(name)) = (mean, name) else {
                         return;
                     };
-                    if !data.value.is_empty() {
-                        dict.set(&utf8(name), utf8(&data.value));
+                    if !first.value.is_empty() {
+                        dict.set(&utf8(name), utf8(&first.value));
                     }
                 }
             }
@@ -1229,7 +1244,7 @@ fn timecode(entry: TimecodeEntry, value: i32) -> Option<String> {
         ""
     };
     let sep = if drop { ';' } else { ':' };
-    let width = if fps > 100 { 3 } else { 2 };
+    let width = (fps - 1).max(1).ilog10() as usize + 1;
     Some(format!("{sign}{hh:02}:{mm:02}:{ss:02}{sep}{ff:0width$}"))
 }
 
@@ -1490,6 +1505,7 @@ mod tests {
                 }],
                 ..Metadata::default()
             };
+            assert!(stream_key(&meta.items[0]).is_some());
             let tags = format_tags(&meta, &[], &mut true);
             assert!(tags.incomplete);
             assert!(tags.entries.is_empty());
@@ -1558,7 +1574,7 @@ mod tests {
             pairs(&[
                 ("compatible_brands", "isom"),
                 ("minor_version", "0"),
-                ("major_brand", "stored value"),
+                ("major_brand", "isom;stored value"),
             ])
         );
         meta.file_types.clear();

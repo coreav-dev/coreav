@@ -390,6 +390,8 @@ pub fn probe_reached<'a, S: Source + 'a>(
 pub enum Reach {
     /// All of them, in any order.
     Any,
+    /// Each once, in file order, of a pipe that is read to its end.
+    Whole,
     /// All of them, in a pipe short enough to be held in its read buffer.
     Held,
     /// Each once, in file order.
