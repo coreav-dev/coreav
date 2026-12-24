@@ -7,6 +7,7 @@ baseline.
 
 usage: bench_guard.py --coreav PATH --fixtures DIR
                       [--baseline bench/guard/baseline.json] [--write COUNTS.json]
+                      [--limit bench/guard/baseline.json]
 
 Each case runs one command on one fixture of scripts/gen-fixtures.sh, or on
 a Matroska, WebM or transport stream copy of one that
@@ -33,6 +34,13 @@ baseline's is reported. Exits 1 when a case is slower beyond the
 tolerance, or a case or command could not run; without a baseline file it
 only reports. --write saves the counts in the baseline's format, for a
 pull request that updates it.
+
+With --limit, the counts of a base commit are the baseline and LIMIT is the
+stored one, which `main` is compared with. A case then also fails when it is
+beyond LIMIT's tolerance and the base commit's count is not: rises that are
+each within the tolerance add up, and the change that crosses the limit
+would fail on `main`. A case the base commit already has beyond it does not
+fail a change for that.
 
 URL cases run a command on a fixture served by a local HTTP server
 that answers range requests, and count what the read plan
@@ -692,6 +700,43 @@ def compare_case(name, count, before, total, before_startup, tolerance, failed):
     return change, "ok", total_change
 
 
+def beyond(counts, limit):
+    """The cases of `counts` that are beyond the tolerance of the stored
+    baseline `limit`, by the rules `main` is compared with it."""
+    failed, tolerance = [], limit["tolerance"]
+    compare("start-up", counts["startup"], limit["startup"], tolerance, failed)
+    for name, case in counts["cases"].items():
+        if before := limit["cases"].get(name):
+            count = case["instructions"]
+            compare_case(name, count, before["instructions"], counts["startup"] + count,
+                         None if name in DECODER_CASES else limit["startup"], tolerance, failed)
+    for name, case in counts["url_cases"].items():
+        if before := limit["url_cases"].get(name):
+            compare_url(name, case, before, before["sha256"] == case["sha256"], failed)
+    return failed
+
+
+def described(counts, name):
+    """What `counts` has for the case `name`, in words."""
+    if name == "start-up":
+        return f"{counts['startup']:,} instructions"
+    if case := counts["cases"].get(name):
+        return f"{case['instructions']:,} instructions"
+    if case := counts["url_cases"].get(name):
+        return f"{case['requests']} requests, {case['rounds']} rounds and {case['bytes']:,} bytes"
+    return "no count"
+
+
+def crossings(counts, base, limit):
+    """An error for each case that is beyond the stored baseline `limit` in
+    `counts` and not in the base commit's counts `base`."""
+    already = beyond(base, limit)
+    return [f"{name} goes over the limit main is held to: {described(counts, name)} with this change, "
+            f"{described(base, name)} at the base commit, {described(limit, name)} in the stored baseline "
+            f"(tolerance {limit['tolerance']:.1%})"
+            for name in beyond(counts, limit) if name not in already]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--coreav", required=True)
@@ -699,6 +744,9 @@ def main():
     parser.add_argument("--decoder-coreav",
                         help="a build with a decoder backend, for the cases that need one (DECODER_CASES)")
     parser.add_argument("--baseline", default=ROOT / "bench/guard/baseline.json", type=pathlib.Path)
+    parser.add_argument("--limit", type=pathlib.Path,
+                        help="the stored baseline, when --baseline is a base commit's counts: a case that goes "
+                             "beyond its tolerance, and is not beyond it at the base commit, fails too")
     parser.add_argument("--write", type=pathlib.Path)
     parser.add_argument("--profile-dir", type=pathlib.Path,
                         help="retain each counted invocation's function-level Cachegrind profile")
@@ -898,12 +946,15 @@ def run_cases(args, baseline, tolerance, expected, tools, work):
         if baseline and recorded != found:
             lines.append(f"{tool} differs from the baseline's: {found} (baseline: {recorded}); "
                          "a difference may come from the tool, not the code.")
+    written = {"tolerance": tolerance, "tools": tools, "startup": startup, "cases": counts,
+               "required_refusals": refusals, "url_cases": url_counts_}
+    limit = getattr(args, "limit", None)
+    crossed = crossings(written, baseline, json.loads(limit.read_text())) if limit and baseline else []
+    lines += [f"\n**{error}**" for error in crossed]
     print("\n".join(lines))
 
     if args.write:
-        args.write.write_text(json.dumps({"tolerance": tolerance, "tools": tools, "startup": startup,
-                                          "cases": counts, "required_refusals": refusals,
-                                          "url_cases": url_counts_}, indent=1) + "\n")
+        args.write.write_text(json.dumps(written, indent=1) + "\n")
     if broken:
         print(f"cases that did not run: {', '.join(broken)}", file=sys.stderr)
         return 1
@@ -912,8 +963,9 @@ def run_cases(args, baseline, tolerance, expected, tools, work):
         return 0
     if failed:
         print(f"beyond the baseline's tolerance: {', '.join(failed)}", file=sys.stderr)
-        return 1
-    return 0
+    for error in crossed:
+        print(error, file=sys.stderr)
+    return 1 if failed or crossed else 0
 
 
 if __name__ == "__main__":

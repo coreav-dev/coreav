@@ -441,6 +441,19 @@ class MainPlan(unittest.TestCase):
         self.assertEqual(set(plan['deny']), {'deny', 'deny-checks'})
         self.assertEqual(sum(sum(jobs.values()) for jobs in plan.values()), 18)
 
+    def test_changes_are_counted_against_their_base_and_held_to_the_stored_limit(self):
+        step, = [s for s in self.workflows['ci']['jobs']['bench-guard']['steps'] if s.get('name') == 'Count instructions']
+        stored = 'bench/guard/baseline.json'
+        for event in ('pull_request', 'merge_group', 'push', 'workflow_dispatch'):
+            with self.subTest(event=event):
+                limit = evaluate(step['env']['LIMIT'], {'github': {'event_name': event}})
+                changes = event in ('pull_request', 'merge_group')
+                self.assertEqual(limit, f'--limit {stored}' if changes else '')
+                if not changes:
+                    self.assertIn(f"|| '{stored}' }}}}", step['env']['AGAINST'])
+        self.assertIn('--baseline "$AGAINST" $LIMIT ', step['run'])
+        self.assertNotIn('continue-on-error', step)
+
     def test_proven_groups_keep_only_gate_and_report_jobs(self):
         plan = self.plan('merge_group', True)
         self.assertEqual(set(plan['ci']), {'ci-changes', 'ci-report'})

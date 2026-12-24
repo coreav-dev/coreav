@@ -90,9 +90,15 @@ The guard is the `bench-guard` job of `.github/workflows/ci.yml`, run by
   same job on the same fixtures, so that a regression shows before it
   merges. Comparing against the base commit rather than the stored
   baseline judges only what the pull request changes, whatever state
-  `main` is in. The base is built in its own target directory, seeded with
-  the restored dependencies (a shared one would let cargo take the base's
-  build for the head's: their crates have the same relative paths). The
+  `main` is in. Rises that are each within the tolerance still add up, so a
+  case also fails when its count goes beyond the stored baseline's
+  tolerance and the base commit's count is not beyond it (`--limit`): that
+  change would fail on `main`. When the base commit is already beyond it, a
+  change does not fail for that. Only the counts already taken are compared,
+  so nothing more is built or run. The base is built in its own target
+  directory, seeded with the restored dependencies (a shared one would let
+  cargo take the base's build for the head's: their crates have the same
+  relative paths). The
   base's and the head's builds run side by side, since each ends in one
   long single-threaded link (fat LTO, one codegen unit), and
   the job fails if two builds of different code give the same binary,
