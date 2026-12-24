@@ -103,7 +103,7 @@ class Sources(unittest.TestCase):
 
 
 class Storage(unittest.TestCase):
-    def fetch(self, fail_on=None, names=None, content=b'sound'):
+    def fetch(self, fail_on=None, names=None, content=b'sound', part='tuning'):
         """What a fetch prints, and its error if one storage call fails."""
         name = hashlib.sha256(b'sound').hexdigest() + '.private'
         url = 'https://account.example/private-bucket/' + quality.PREFIX + name
@@ -114,7 +114,7 @@ class Storage(unittest.TestCase):
                     raise TimeoutError(f'Read timeout on endpoint URL: "{url}"')
                 return result(*args, **kwargs)
             return called
-        body = json.dumps({'speech-1': name} if names is None else names).encode()
+        body = json.dumps({'speech-1': name, 'music-1': '0.private'} if names is None else names).encode()
         client = types.SimpleNamespace(
             get_object=call('names', lambda Bucket, Key: dict(Body=io.BytesIO(body))),
             download_file=call('download', lambda bucket, key, path: pathlib.Path(path).write_bytes(content)))
@@ -123,13 +123,23 @@ class Storage(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, \
                 mock.patch.dict(sys.modules, boto3=types.SimpleNamespace(client=call('connect', lambda *a, **k: client))), \
                 mock.patch.dict(quality.os.environ, environment), \
-                mock.patch.object(quality, 'SOURCES', {'speech-1': ('tuning', 'speech')}), \
+                mock.patch.object(quality, 'SOURCES', {'speech-1': ('tuning', 'speech'), 'music-1': ('check', 'music')}), \
                 contextlib.redirect_stdout(io.StringIO()) as shown:
             try:
-                quality.fetch(types.SimpleNamespace(work=pathlib.Path(folder), shard='1/1', set=None))
+                quality.fetch(types.SimpleNamespace(work=pathlib.Path(folder), shard='1/1', set=part))
             except SystemExit as raised:
                 error = raised
         return shown.getvalue(), error
+
+    def test_a_failing_program_is_named_without_what_it_wrote(self):
+        with self.assertRaises(RuntimeError) as ended:
+            quality.run([sys.executable, '-c', 'import sys; print("SOUND"); sys.exit("SOUND OF A RECORDING")'])
+        self.assertEqual(str(ended.exception), f'{pathlib.Path(sys.executable).name} exited 1')
+
+    def test_a_program_gets_no_storage_credential(self):
+        with mock.patch.dict(quality.os.environ, R2_SECRET_ACCESS_KEY='private'):
+            done = quality.run([sys.executable, '-c', 'import os; print(sorted(k for k in os.environ if "R2" in k))'])
+        self.assertEqual(done.stdout, b'[]\n')
 
     def test_a_storage_error_shows_only_the_step_and_its_kind(self):
         for step, message in (('connect', 'reading the source names'), ('names', 'reading the source names'),
@@ -143,6 +153,11 @@ class Storage(unittest.TestCase):
         self.assertEqual(self.fetch(), ('fetched 1 sources\n', None))
         self.assertIn('do not cover the labels', str(self.fetch(names={})[1]))
         self.assertEqual(str(self.fetch(content=b'other')[1]), 'speech-1 does not match its digest')
+        self.assertIn('repeat a source', str(self.fetch(names=dict.fromkeys(('speech-1', 'music-1'), 'one'))[1]))
+
+    def test_a_run_of_one_set_fetches_no_source_of_the_other(self):
+        self.assertEqual(self.fetch(part='tuning'), ('fetched 1 sources\n', None))
+        self.assertEqual(str(self.fetch(part=None)[1]), 'music-1 does not match its digest')
 
     def test_the_bucket_reaches_the_measurement_only_as_a_masked_secret(self):
         workflows = ROOT / '.github/workflows'
@@ -165,6 +180,22 @@ class Signals(unittest.TestCase):
         moved, lag = quality.aligned(self.sound, self.sound[37:])
         self.assertEqual(lag, -37)
         self.assertTrue(numpy.array_equal(moved[37:], self.sound[37:]))
+
+    def test_a_decode_is_not_moved_by_more_than_50_ms(self):
+        late = numpy.concatenate([numpy.zeros((9600, 2)), self.sound])
+        self.assertLessEqual(abs(quality.aligned(self.sound, late)[1]), 2400)
+
+    def test_what_is_graded_is_the_decoded_sound(self):
+        with tempfile.TemporaryDirectory() as folder:
+            work = pathlib.Path(folder)
+
+            def run(args, **kwargs):
+                quality.write_wav(args[-1], 0.5 * numpy.concatenate([numpy.zeros((37, 2)), self.sound]))
+            with mock.patch.object(quality, 'run', run):
+                decoded, lag, moved = quality.returned(types.SimpleNamespace(ffmpeg='F'), 'coded', self.sound, work)
+            self.assertEqual(lag, 37)
+            for found in (decoded, quality.read_wav(moved)):
+                self.assertLess(abs(found - 0.5 * self.sound).max(), 1e-4)
 
     def test_narrowed_stereo_shows_only_in_the_stereo_measure_that_mono_hides(self):
         mid = self.sound.mean(1, keepdims=True)

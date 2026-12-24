@@ -3,8 +3,9 @@
 (docs/design/opus-quality.md, "Judging the native encoder").
 
     plan ARMS --set SET                    print the builds of the native arms as JSON
-    score WORK --oracle-bin DIR --peaq DIR --native ARM COREAV ... --out FILE
+    score WORK --oracle-bin DIR --peaq DIR --native ARM COREAV ... --out FILE [--confine]
     judge FILE... --set SET [--out FILE]   print the Markdown report
+    bar TUNING CHECK                       print the verdict of the two judged sets
 
 An ARM is NAME=VBR@COMMIT, VBR one of off, on and constrained; ARMS are several
 with spaces between. The excerpts come from scripts/opus_quality.py's fetch and
@@ -15,8 +16,10 @@ import json
 import math
 from pathlib import Path
 import re
+import shutil
 import statistics
 import sys
+import tempfile
 
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
@@ -30,6 +33,12 @@ OFFSETS = (0, 270, 540, 810)
 FRAME = 960
 LENGTH = quality.SECONDS * quality.RATE - FRAME
 LEAST_KBPS = 64
+# More rates of the reference, for its curve to hold a variable rate's points
+WIDER = {1: (32, 192), 2: (32, 256)}
+# How a native encoder runs beside recordings: as nobody, without a network,
+# so that it reads the one input it is given
+CONFINED = ('sudo', '-n', 'unshare', '--net', '--', 'setpriv', '--reuid=65534', '--regid=65534', '--clear-groups',
+            '--no-new-privs')
 VBR = {'off': ('-vbr', 'off'), 'on': (), 'constrained': ('-vbr', 'constrained')}
 # The least range of rates, in octaves, that two curves must share
 SHARED = 0.5
@@ -37,13 +46,17 @@ SHARED = 0.5
 # and the least mean gain over it that one is kept for
 CANDIDATES = 5
 STEP = 0.01
-# A variable rate against libopus's at the same request, per source and rate
+# The rate against libopus's in the same mode at the same request, per source
+# and rate. libopus's constrained rate is not scored.
+AGAINST = {'off': 'cbr', 'on': 'c10', 'constrained': 'c10'}
 RATE_LIMITS = (0.85, 1.15)
 RATE_MEDIAN = (0.95, 1.05)
 
 
 def targets(arm, channels):
-    return [t for t in quality.TARGETS[channels] if arm == RIVAL or t >= LEAST_KBPS]
+    if arm == RIVAL:
+        return sorted((*quality.TARGETS[channels], *WIDER[channels]))
+    return [t for t in quality.TARGETS[channels] if t >= LEAST_KBPS]
 
 
 def named(texts):
@@ -94,15 +107,56 @@ def probed(oracle, coded):
     return document, tags.get('encoder', '')
 
 
+class Encoders:
+    """The native encoders, in a folder where they find the input and leave
+    the output. What they print or write as text is never shown."""
+
+    def __init__(self, natives, paths, folder, confine):
+        self.natives, self.confine = natives, confine
+        folder.chmod(0o1777 if confine else 0o700)
+        self.programs = {}
+        for name, path in zip(natives, paths):
+            self.programs[name] = folder / f'encoder-{name}'
+            shutil.copyfile(path, self.programs[name])
+            self.programs[name].chmod(0o755)
+
+    def encode(self, arm, target, lossless, coded):
+        command = ['env', '-i', 'COREAV_FALLBACK=/nonexistent', self.programs[arm], '--native-opus-encoder', 'ffmpeg', '-y',
+                   '-i', lossless, '-c:a', 'libopus', *VBR[self.natives[arm]['vbr']], '-b:a', f'{target}k', coded]
+        quality.run([*(CONFINED if self.confine else ()), *command])
+
+
+def attempt(what, action):
+    """The action's result, or an end that names the step alone: an error over
+    a native encoder's file can quote the file."""
+    try:
+        return action()
+    except Exception as error:
+        kind = type(error).__name__
+    raise SystemExit(f'{what} failed: {kind}')
+
+
 def score(args):
     oracle = test_oracle.require(args.oracle_bin / 'ffmpeg', args.oracle_bin / 'ffprobe')
     natives = named(arm for arm, _ in args.native)
-    programs = {name: Path(path).resolve() for name, (_, path) in zip(natives, args.native)}
     listing = json.loads((args.work / 'excerpts.json').read_text(encoding='utf-8'))
     for part in {item['set'] for item in listing}:
         admit(part, natives)
+        if part != 'generated' and not args.confine:
+            raise SystemExit('recordings are scored with --confine alone')
+    args.work.chmod(0o700)
+    if args.confine:
+        attempt('keeping the excerpts from a native encoder',
+                lambda: quality.run([*CONFINED, 'test', '!', '-r', args.work / 'excerpts.json']))
+    with tempfile.TemporaryDirectory(prefix='opus-native-') as folder:
+        encoders = Encoders(natives, [path for _, path in args.native], Path(folder), args.confine)
+        cells = scored(args, oracle, natives, listing, encoders, Path(folder))
+    args.out.write_text(json.dumps(dict(natives=natives, excerpts=listing, cells=cells)) + '\n', encoding='utf-8')
+
+
+def scored(args, oracle, natives, listing, encoders, folder):
     cells = []
-    heard, lossless, coded = (args.work / name for name in ('reference.wav', 'reference.mka', 'coded.mka'))
+    heard, lossless, coded = args.work / 'reference.wav', folder / 'reference.mka', folder / 'coded.mka'
     ffmpeg = [oracle.ffmpeg, '-nostdin', '-v', 'error', '-y']
     for item in listing:
         for mixed, samples in views(item, quality.read_wav(args.work / 'excerpts' / item['file'])):
@@ -113,20 +167,23 @@ def score(args):
                 if len(reference) != LENGTH:
                     raise SystemExit(f"{item['file']} is too short for its offsets")
                 quality.run([*ffmpeg, '-i', heard, '-c:a', 'flac', lossless])
+                lossless.chmod(0o644)
                 for arm in arms(natives, mixed):
                     for target in targets(arm, channels):
                         coded.unlink(missing_ok=True)
+                        case = f"{arm} at {target}k on {item['file']}"
                         if arm in natives:
-                            quality.run([programs[arm], '--native-opus-encoder', 'ffmpeg', '-y', '-i', lossless,
-                                         '-c:a', 'libopus', *VBR[natives[arm]['vbr']], '-b:a', f'{target}k', coded],
-                                        extra_env=dict(COREAV_FALLBACK='/nonexistent'))
+                            attempt(f'encoding {case}', lambda: encoders.encode(arm, target, lossless, coded))
                         else:
                             quality.run([*ffmpeg, '-i', heard, *quality.ARMS[arm], '-b:a', f'{target}k', coded])
-                        document, encoder = probed(oracle, coded)
-                        if arm in natives and 'coreav-opus' not in encoder:
-                            raise SystemExit(f'{arm} at {target}k was encoded by {encoder!r}, not by coreav-opus')
-                        size, count, _ = quality.packets(document)
-                        decoded, lag, moved = quality.returned(oracle, coded, reference, args.work)
+                        document, encoder = attempt(f'reading {case}', lambda: probed(oracle, coded))
+                        if arm in natives and encoder != 'CoreAV coreav-opus':
+                            raise SystemExit(f'{case} was not encoded by coreav-opus')
+                        size, count, _ = attempt(f'reading {case}', lambda: quality.packets(document))
+                        decoded, lag, moved = attempt(
+                            f'decoding {case}', lambda: quality.returned(oracle, coded, reference, args.work))
+                        if arm in natives and quality.read_wav(args.work / 'decoded.wav').shape != reference.shape:
+                            raise SystemExit(f'{case} has another length or number of channels')
                         grade, stalls = quality.grade(args.peaq, heard, moved)
                         cells.append(dict(
                             source=item['source'], excerpt=item['excerpt'], set=item['set'], kind=item['kind'],
@@ -134,7 +191,7 @@ def score(args):
                             lag=lag, peaq_stalls=stalls, kbps=size * 8 / (LENGTH / quality.RATE) / 1000,
                             scores={METRIC: grade, **quality.diagnostics(reference, decoded)}))
         print('scored', item['file'], flush=True)
-    args.out.write_text(json.dumps(dict(natives=natives, excerpts=listing, cells=cells)) + '\n', encoding='utf-8')
+    return cells
 
 
 # Judgment
@@ -155,25 +212,27 @@ def roster(part, natives, excerpts, cells):
     if sorted(tuple(c[f] for f in fields) for c in cells) != sorted(planned):
         raise SystemExit('the scores are not those of the prepared excerpts')
     for c in cells:
-        if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in (c['kbps'], c['scores'][METRIC])):
+        if not all(type(v) in (int, float) and math.isfinite(v) for v in (c['kbps'], c['scores'][METRIC])):
             raise SystemExit(f"{c['source']} has a score that is not a number")
 
 
 def gains(cells, reference, arm):
     """Per source, the mean over its excerpts and offsets of the arm's gain
     over the reference at equal measured rates. A generated clip whose curves
-    share too few rates is left out: FFmpeg's `opus` writes no packets in the
-    silence between the clicks. A judged source may not be left out."""
+    share too few rates is left out, as FFmpeg's `opus` writes no packets in
+    the silence between the clicks, and so is a mix to mono, which only guides.
+    A judged source may not be left out."""
     curves = {}
     for c in cells:
         if c['arm'] in (reference, arm):
-            curves.setdefault((c['set'], c['source'], c['excerpt'], c['offset']), {}).setdefault(c['arm'], []).append(
-                (c['kbps'], c['scores'][METRIC]))
+            judged = c['set'] != 'generated' and not c['mixed']
+            curve = curves.setdefault((judged, c['source'], c['excerpt'], c['offset']), {}).setdefault(c['arm'], [])
+            curve.append((c['kbps'], c['scores'][METRIC]))
     sources = {}
-    for (part, source, excerpt, offset), found in curves.items():
+    for (judged, source, excerpt, offset), found in curves.items():
         a, b = ([kbps for kbps, _ in found[name]] for name in (reference, arm))
         if min(max(a), max(b)) < max(min(a), min(b)) * 2 ** SHARED:
-            if part == 'generated':
+            if not judged:
                 continue
             raise SystemExit(f'{source}, excerpt {excerpt} at {offset}: {reference} and {arm} share too few rates')
         sources.setdefault(source, []).append(quality.difference(found[reference], found[arm]))
@@ -189,23 +248,32 @@ def compared(cells, reference, arm):
     return dict(sources=sources, mean=statistics.fmean(values), interval=[low, high], above=low > 0)
 
 
-def rates(cells, arm):
-    """The arm's rate over libopus's at the same request, by source and rate."""
-    spent = {}
+def rates(cells, arm, libopus):
+    """The arm's rate over libopus's at the same request, by source and rate,
+    and how many of its files lie outside the reference's curve, where no gain
+    is counted. Without both, an encoder could spend more on the requests it
+    codes badly and have them left out."""
+    spent, curves = {}, {}
     for c in cells:
-        if c['arm'] in ('c10', arm):
+        if c['arm'] in (libopus, arm):
             spent.setdefault((c['source'], c['target']), {}).setdefault(c['arm'], []).append(c['kbps'])
-    ratios = [statistics.fmean(v[arm]) / statistics.fmean(v['c10']) for v in spent.values()]
+        if c['arm'] in (RIVAL, arm):
+            curves.setdefault((c['source'], c['excerpt'], c['offset']), {}).setdefault(c['arm'], []).append(c['kbps'])
+    ratios = [statistics.fmean(v[arm]) / statistics.fmean(v[libopus]) for v in spent.values()]
     low, middle, high = min(ratios), statistics.median(ratios), max(ratios)
-    return dict(least=low, median=middle, most=high,
-                kept=RATE_LIMITS[0] <= low and high <= RATE_LIMITS[1] and RATE_MEDIAN[0] <= middle <= RATE_MEDIAN[1])
+    outside = sum(not min(v[RIVAL]) <= kbps <= max(v[RIVAL]) for v in curves.values() for kbps in v[arm])
+    return dict(libopus=libopus, least=low, median=middle, most=high, outside=outside,
+                kept=RATE_LIMITS[0] <= low and high <= RATE_LIMITS[1]
+                and RATE_MEDIAN[0] <= middle <= RATE_MEDIAN[1] and not outside)
 
 
 def verdicts(part, natives, cells):
     own, mixes = ([c for c in cells if c['mixed'] == mixed] for mixed in (False, True))
     first = next(iter(natives))
     out = dict(set=part, natives=natives, rival={arm: compared(own, RIVAL, arm) for arm in (*natives, *SCALE)})
-    out['rates'] = {arm: rates(own, arm) for arm, v in natives.items() if v['vbr'] == 'on'}
+    out['rates'] = {arm: rates(own, arm, AGAINST[v['vbr']]) for arm, v in natives.items()}
+    if part != 'generated':
+        out['passes'] = {arm: out['rival'][arm]['above'] and out['rates'][arm]['kept'] for arm in natives}
     if mixes:
         out['mixes'] = {arm: compared(mixes, RIVAL, arm) for arm in natives}
     if len(natives) > 1:
@@ -231,20 +299,23 @@ def report(found, cells):
            'intervals are 95%, resampling sources.', '']
     out += quality.table(['Encoder', 'VBR', 'Commit'], [[name, v['vbr'], v['commit']] for name, v in natives.items()])
     out += [f'### Against {RIVAL}', '']
-    judged = found['set'] != 'generated'
-    out += quality.table([*head, 'Meets the bar'], lines(
-        found['rival'], lambda arm, v: yes(v['above']) if judged and arm in natives else ''))
+    passes = found.get('passes', {})
+    out += quality.table([*head, f"Passes on the {found['set']} set"], lines(
+        found['rival'], lambda arm, v: yes(passes[arm]) if arm in passes else ''))
+    if passes:
+        out += ['To pass, an encoder needs its whole interval above zero and its rates within the limits below. The bar '
+                'needs a pass on both sets from one commit and mode, which `bar` checks.', '']
     if 'candidates' in found:
         out += [f'### Against {next(iter(natives))}', '']
         out += quality.table([*head, f'At least {STEP}'], lines(found['candidates'], lambda _, v: yes(v['kept'])))
     if 'mixes' in found:
         out += [f'### Stereo sources mixed to mono, against {RIVAL}: not judged', '']
         out += quality.table(head, lines(found['mixes']))
-    if found['rates']:
-        out += ["### Variable rate over libopus's at the same request, by source and rate", '']
-        out += quality.table(['Arm', 'Least', 'Median', 'Most', 'Within the limits'],
-                             [[arm, *(f'{v[k]:.3f}' for k in ('least', 'median', 'most')), yes(v['kept'])]
-                              for arm, v in found['rates'].items()])
+    out += ["### Rate over libopus's at the same request, by source and rate", '']
+    out += quality.table(['Arm', 'Against', 'Least', 'Median', 'Most', f'Files outside the rates of {RIVAL}',
+                          'Within the limits'],
+                         [[arm, v['libopus'], *(f'{v[k]:.3f}' for k in ('least', 'median', 'most')), v['outside'],
+                           yes(v['kept']) if passes else ''] for arm, v in found['rates'].items()])
     names = list(found['rival'])
     by_source = {a: found['rival'][a]['sources'] for a in names}
     out += [f'### Gain over {RIVAL} by source', '']
@@ -264,14 +335,36 @@ def report(found, cells):
     return '\n'.join(out)
 
 
-def judge(args):
-    documents = [json.loads(path.read_text(encoding='utf-8')) for path in args.results]
+def complete(part, paths):
+    """The native arms, excerpts and cells of a whole set."""
+    documents = [json.loads(path.read_text(encoding='utf-8')) for path in paths]
     natives = documents[0]['natives']
     if any(list(d['natives'].items()) != list(natives.items()) for d in documents):
         raise SystemExit('the results score different native arms')
     excerpts, cells = ([row for d in documents for row in d[name]] for name in ('excerpts', 'cells'))
-    admit(args.set, natives)
-    roster(args.set, natives, excerpts, cells)
+    admit(part, natives)
+    roster(part, natives, excerpts, cells)
+    return natives, excerpts, cells
+
+
+def bar(args):
+    """The check set scores one encoder, so the bar is that one's, and only if
+    the tuning set scored the same commit in the same mode."""
+    found = {}
+    for part in ('tuning', 'check'):
+        natives, _, cells = complete(part, [getattr(args, part)])
+        passes = verdicts(part, natives, cells)['passes']
+        found[part] = {(v['commit'], v['vbr']): passes[arm] for arm, v in natives.items()}
+    (encoder, check), = found['check'].items()
+    if encoder not in found['tuning']:
+        raise SystemExit('the tuning set did not score the commit and mode of the check set')
+    commit, vbr = encoder
+    met = found['tuning'][encoder] and check
+    print(f"{commit} at VBR {vbr} {'meets' if met else 'does not meet'} the bar")
+
+
+def judge(args):
+    natives, excerpts, cells = complete(args.set, args.results)
     found = verdicts(args.set, natives, cells)
     print(report(found, cells))
     if args.out:
@@ -294,11 +387,16 @@ def main():
     command.add_argument('--peaq', type=Path, required=True)
     command.add_argument('--native', nargs=2, action='append', required=True, metavar=('ARM', 'COREAV'))
     command.add_argument('--out', type=Path, required=True)
+    command.add_argument('--confine', action='store_true', help='run the native encoders as nobody, without a network')
     command = commands.add_parser('judge')
     command.set_defaults(action=judge)
     command.add_argument('results', type=Path, nargs='+')
     command.add_argument('--set', choices=sets, required=True)
     command.add_argument('--out', type=Path)
+    command = commands.add_parser('bar')
+    command.set_defaults(action=bar)
+    command.add_argument('tuning', type=Path)
+    command.add_argument('check', type=Path)
     args = parser.parse_args()
     args.action(args)
 

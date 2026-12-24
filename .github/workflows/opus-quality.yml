@@ -153,12 +153,21 @@ jobs:
         with:
           ref: ${{ matrix.arm.commit }}
           persist-credentials: false
+      # What is built here runs in a job that has fetched recordings.
+      - name: Admit only commits on this repository's branches
+        if: inputs.set != 'generated'
+        env:
+          CANDIDATE: ${{ matrix.arm.commit }}
+        run: |
+          set -euo pipefail
+          git fetch --quiet --unshallow --no-tags origin '+refs/heads/*:refs/remotes/origin/*'
+          test -n "$(git branch -r --contains "$CANDIDATE")"
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: false
       - name: Build the release's libopus
         run: |
           set -euo pipefail
@@ -221,18 +230,18 @@ jobs:
           [ "$SET" != generated ] || only=(--generated)
           "$RUNNER_TEMP/venv/bin/python" -I scripts/opus_quality.py prepare "$RUNNER_TEMP/work" \
             --oracle-bin "$RUNNER_TEMP/oracle" "${only[@]}"
+          rm -rf "$RUNNER_TEMP/work/originals"
       - name: Score the encoders
         env:
           BUILDS: ${{ needs.native-plan.outputs.builds }}
         run: |
           set -euo pipefail
-          chmod +x "$RUNNER_TEMP"/arms/*/coreav
           arms=()
           while read -r name arm; do
             arms+=(--native "$arm" "$RUNNER_TEMP/arms/opus-native-arm-$name/coreav")
           done < <(jq -r '.[] | "\(.name) \(.name)=\(.vbr)@\(.commit)"' <<< "$BUILDS")
           "$RUNNER_TEMP/venv/bin/python" -I scripts/opus_native_quality.py score "$RUNNER_TEMP/work" \
-            --oracle-bin "$RUNNER_TEMP/oracle" --peaq "$RUNNER_TEMP/tools/peaq" "${arms[@]}" \
+            --oracle-bin "$RUNNER_TEMP/oracle" --peaq "$RUNNER_TEMP/tools/peaq" "${arms[@]}" --confine \
             --out "$RUNNER_TEMP/results/native-${SHARD%/*}.json"
       - name: Name the artifact
         id: name

@@ -90,13 +90,15 @@ BARK = (0, 100, 200, 300, 400, 510, 630, 770, 920, 1080, 1270, 1480, 1720, 2000,
 
 
 def run(args, **kwargs):
+    """Runs a program without the storage credentials. Its output can hold
+    what it read of a recording, and the logs are public, so a failure shows
+    the program and its exit status alone."""
     env = {k: v for k, v in os.environ.items() if not k.startswith('R2_')}
     env.update(kwargs.pop('extra_env', {}))
     done = subprocess.run([str(a) for a in args], stdin=subprocess.DEVNULL, capture_output=True, env=env,
                           timeout=kwargs.pop('timeout', 900), **kwargs)
     if done.returncode:
-        raise RuntimeError(f'{Path(str(args[0])).name} exited {done.returncode}: '
-                           f'{done.stderr.decode(errors="replace")[-2000:]}')
+        raise RuntimeError(f'{Path(str(args[0])).name} exited {done.returncode}')
     return done
 
 
@@ -207,6 +209,8 @@ def fetch(args):
     client, names = storage('reading the source names', connect)
     if set(names) != set(SOURCES):
         raise SystemExit('the private source names do not cover the labels')
+    if len(set(names.values())) != len(names):
+        raise SystemExit('the private source names repeat a source')
     folder = args.work / 'originals'
     folder.mkdir(parents=True, exist_ok=True)
     mine = [label for label in shard(args.shard, args.set) if label in SOURCES]
