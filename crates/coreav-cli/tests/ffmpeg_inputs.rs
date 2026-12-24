@@ -593,8 +593,14 @@ fn remux_and_transcode_keep_the_flags_of_the_source() {
         let headers = bytes.windows(8).filter(|w| w.starts_with(b"tkhd"));
         headers.map(|w| w[7]).collect()
     };
-    let source = std::fs::read(inputs.path("off.mp4")).unwrap();
-    assert_eq!(flags(&source), [2, 2]);
+    let mut source = std::fs::read(inputs.path("off.mp4")).unwrap();
+    for at in 0..source.len() - 8 {
+        if source[at..].starts_with(b"tkhd") {
+            source[at + 7] |= 4;
+        }
+    }
+    assert_eq!(flags(&source), [6, 6]);
+    std::fs::write(inputs.path("off.mp4"), source).unwrap();
     for command in ["remux", "transcode"] {
         let output = inputs.path(&format!("{command}.mp4"));
         let result = Command::new(env!("CARGO_BIN_EXE_coreav"))
@@ -604,10 +610,10 @@ fn remux_and_transcode_keep_the_flags_of_the_source() {
             .output()
             .unwrap();
         assert!(result.status.success(), "{command}: {result:?}");
-        assert_eq!(flags(&std::fs::read(output).unwrap()), [2, 2], "{command}");
+        assert_eq!(flags(&std::fs::read(output).unwrap()), [6, 6], "{command}");
     }
     let copied = inputs.written(&["off.mp4"], &COPY, "copy.mp4");
-    assert_eq!(flags(&copied), [3, 3]);
+    assert_eq!(flags(&copied), [7, 7]);
 }
 
 #[test]

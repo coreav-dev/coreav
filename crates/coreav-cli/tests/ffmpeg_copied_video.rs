@@ -386,6 +386,9 @@ fn encoded_video_beside_the_audio_of_another_input_matches_the_oracle() {
     let (second, turned) = (files.path("second.mp4"), files.path("turned.mp4"));
     let turn = ["-map", "0:a", "-map", "0:v", "-c", "copy", "-strict", "-2"];
     oracle(&[&["-i", second.as_str()], &turn[..], &[turned.as_str()]].concat());
+    let first = std::fs::read(files.path("first.mp4")).unwrap();
+    let album = track_text(first, b"\xa9alb", "Of the audio");
+    std::fs::write(files.path("album.mp4"), album).unwrap();
     let encode = ["-c:v", "libx264", "-c:a", "aac", "-threads", "1"];
     let maps = |maps: [&'static str; 2], options: &[&'static str]| {
         [&["-map", maps[0], "-map", maps[1]], &encode[..], options].concat()
@@ -403,6 +406,7 @@ fn encoded_video_beside_the_audio_of_another_input_matches_the_oracle() {
         (&["cover.mp4", "first.mp4"], maps(["0:v:0", "1:a"], &[])),
         (&["first.mp4", "moved.mp4"], maps(["0:v", "1:a"], &[])),
         (&["first.mp4", "turned.mp4"], maps(["1:v", "0:a"], &[])),
+        (&["second.mp4", "album.mp4"], maps(["0:v", "1:a"], &[])),
         (&["timecode.mp4", "second.mp4"], maps(["1:v", "0:a"], &[])),
         (
             &["first.mp4", "moved.mp4"],
