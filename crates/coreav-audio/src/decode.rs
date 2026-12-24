@@ -496,7 +496,7 @@ fn decode_mp4<'scope, 'env, S: Source>(
         let mut trim = Trim::default();
         if options.trim_last_packet && matches!(following, Ok(None)) && packet.duration != 0 {
             trim.declared = Some(Duration {
-                samples: duration,
+                ticks: packet.duration,
                 timescale,
             });
         }
@@ -796,7 +796,7 @@ fn plan(
 }
 
 /// `value * num / den`, rounded to the nearest integer, saturating.
-fn scale(value: u64, num: u64, den: u64) -> u64 {
+pub(crate) fn scale(value: u64, num: u64, den: u64) -> u64 {
     if den == 0 {
         return 0;
     }

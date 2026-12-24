@@ -448,12 +448,51 @@ fn the_last_packet_can_end_where_its_duration_does() {
         ((1000, 23), 23, 10_000),
         ((1000, 23), 22, 10_000),
         ((1000, 23), 21, 9_926),
+        // 1,088.4 ticks.
+        ((48_000, 1088), 1088, 10_000),
+        ((48_000, 1088), 1087, 9_999),
     ] {
         let file = with_last_duration(&mp4_at(clock, 10, None, 1000), last);
         assert_eq!(trimmed(&file, 1), expected, "{last} at {clock:?}");
     }
     let opus = with_last_duration(&opus_mp4(5, None, PRE_SKIP), 100);
     assert_eq!(trimmed(&opus, 1), 4 * 960 + 100 - u64::from(PRE_SKIP));
+}
+
+/// An MP4 MP3 file of silent mono frames, `counts` of them in each sample.
+fn mp3_mp4(counts: &[usize]) -> Vec<u8> {
+    let mut frame = vec![0xFF, 0xFB, 0x90, 0xC0];
+    frame.resize(417, 0);
+    let frames: Vec<Vec<u8>> = counts.iter().map(|n| frame.repeat(*n)).collect();
+    let mut esds = vec![0, 0, 0, 0, 3, 21, 0, 1, 0, 4, 13, 0x6B, 0x15];
+    esds.extend_from_slice(&[0; 11]);
+    esds.extend_from_slice(&[6, 1, 2]);
+    let entry = sample_entry(b"mp4a", RATE, &bx(b"esds", &esds));
+    movie(&frames, &entry, RATE, 1152, None, 1000)
+}
+
+/// The duration of a last sample of several MP3 frames does not say which
+/// frame ends early, so `trim_last_packet` refuses it instead of ignoring it.
+#[test]
+fn a_last_sample_of_several_mp3_frames_is_not_trimmed() {
+    let run = |counts: &[usize], trim_last_packet| {
+        let file = with_last_duration(&mp3_mp4(counts), 500);
+        let options = Options {
+            trim_last_packet,
+            ..Options::default()
+        };
+        decode(
+            SliceSource::new(&file),
+            &options,
+            &Limits::default(),
+            &mut Keep::default(),
+        )
+        .map(|summary| summary.samples)
+    };
+    assert_eq!(run(&[1, 1, 1, 1], true).unwrap(), 3 * 1152 + 500);
+    assert_eq!(run(&[1, 1, 2], false).unwrap(), 4 * 1152);
+    let refused = run(&[1, 1, 2], true);
+    assert!(matches!(refused, Err(Error::Unsupported(_))), "{refused:?}");
 }
 
 /// A delay with no sample count is an error, not an empty output.
