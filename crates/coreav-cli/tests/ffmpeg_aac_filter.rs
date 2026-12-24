@@ -20,6 +20,143 @@ impl Drop for FixtureDir {
     }
 }
 
+/// `mp4`, whose `moov` is last, with another AudioSpecificConfig.
+fn configured(mp4: &[u8], config: &[u8]) -> Vec<u8> {
+    let esds = mp4.windows(4).position(|w| w == b"esds").unwrap();
+    // The last size bytes of the ES, DecoderConfig and DecSpecificInfo
+    // descriptors as FFmpeg writes them (ISO/IEC 14496-1 7.2.6).
+    let sizes = [esds + 12, esds + 20, esds + 38];
+    let start = esds + 39;
+    let end = start + usize::from(mp4[sizes[2]]);
+    let mut mp4 = mp4.to_vec();
+    for size in sizes {
+        mp4[size] = u8::try_from(usize::from(mp4[size]) + config.len() + start - end).unwrap();
+    }
+    for name in [
+        b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsd", b"mp4a", b"esds",
+    ] {
+        let at = mp4[..start].windows(4).rposition(|w| w == name).unwrap() - 4;
+        let size = u32::from_be_bytes(mp4[at..at + 4].try_into().unwrap());
+        let size = usize::try_from(size).unwrap() + config.len() + start - end;
+        mp4[at..at + 4].copy_from_slice(&u32::try_from(size).unwrap().to_be_bytes());
+    }
+    mp4.splice(start..end, config.iter().copied());
+    mp4
+}
+
+/// An AudioSpecificConfig (ISO/IEC 14496-3 1.6.2.1) of 48 kHz mono audio, with
+/// `core` inside the signalling of SBR or PS if it is given, and then `rest`.
+fn audio_config(object_type: u8, core: Option<u8>, rest: &[u8]) -> Vec<u8> {
+    let name = |object_type: u8| match object_type.checked_sub(32) {
+        Some(escaped) => format!("11111{escaped:06b}"),
+        None => format!("{object_type:05b}"),
+    };
+    let mut bits = name(object_type) + "00110001";
+    if let Some(core) = core {
+        bits += "0011";
+        bits += &name(core);
+    }
+    while bits.len() % 8 != 0 {
+        bits.push('0');
+    }
+    let bytes = (0..bits.len()).step_by(8);
+    let mut config: Vec<u8> = bytes
+        .map(|at| u8::from_str_radix(&bits[at..at + 8], 2).unwrap())
+        .collect();
+    config.extend(rest);
+    config
+}
+
+#[test]
+fn aac_filter_takes_only_the_object_types_read_as_aac() {
+    let pair = test_oracle::require();
+    let ffmpeg = pair.ffmpeg().to_path_buf();
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("ffmpeg-aac-filter-types-{}", std::process::id()));
+    std::fs::create_dir(&path).unwrap();
+    let owner = FixtureDir(path);
+    let dir = &owner.0;
+    let generated = Command::new(&ffmpeg)
+        .args(["-nostdin", "-v", "error", "-f", "lavfi", "-i"])
+        .arg("testsrc2=size=64x48:rate=25:duration=0.32")
+        .args(["-f", "lavfi", "-i"])
+        .arg("sine=frequency=751:sample_rate=48000:duration=0.298666667")
+        .args(["-c:v", "libx264", "-threads:v", "1", "-bf", "0"])
+        .args(["-pix_fmt", "yuv420p", "-c:a", "aac", "-use_editlist", "0"])
+        .arg(dir.join("source.mp4"))
+        .output()
+        .unwrap();
+    assert!(generated.status.success(), "{generated:?}");
+    let source = std::fs::read(dir.join("source.mp4")).unwrap();
+    std::fs::write(dir.join("list.txt"), "file 'changed.mp4'\n").unwrap();
+    let join = |program: &mut Command, filtered: bool| {
+        let _ = std::fs::remove_file(dir.join("out.mp4"));
+        let filter: &[&str] = if filtered {
+            &["-bsf:a", "aac_adtstoasc"]
+        } else {
+            &[]
+        };
+        let result = program
+            .args(["-y", "-f", "concat", "-i", "list.txt", "-c", "copy"])
+            .args(filter)
+            .arg("out.mp4")
+            .current_dir(dir)
+            .env_remove("COREAV_FALLBACK_ACTIVE")
+            .output()
+            .unwrap();
+        (result, std::fs::read(dir.join("out.mp4")).ok())
+    };
+    let pinned = || {
+        let mut program = Command::new(&ffmpeg);
+        program.args(["-nostdin", "-v", "error"]);
+        program
+    };
+    let native = || {
+        let mut program = Command::new(env!("CARGO_BIN_EXE_coreav"));
+        program.args(["--strict-safe", "ffmpeg"]);
+        program
+    };
+    // FFmpeg takes object type 36 for ALS only with an ALS header (ISO/IEC
+    // 14496-3 11.6.1).
+    let mut als = b"ALS\0\0\0\xbb\x80\0\0\x38\x40".to_vec();
+    als.resize(26, 0);
+    let zero = [0; 3];
+    let alone = (1..96).filter(|t| ![5, 29, 31].contains(t));
+    let cases = alone
+        .map(|object_type| (object_type, None, &zero[..]))
+        .chain([(36, None, &als[..])])
+        .chain([5, 29].into_iter().flat_map(|signalled| {
+            [2, 23, 29, 34, 36, 42].map(|core| (signalled, Some(core), &zero[..]))
+        }));
+    for (object_type, core, rest) in cases {
+        let case = format!("{object_type}, {core:?}, {} bytes", rest.len());
+        let config = audio_config(object_type, core, rest);
+        std::fs::write(dir.join("changed.mp4"), configured(&source, &config)).unwrap();
+        let (result, unfiltered) = join(&mut native(), false);
+        assert!(result.status.success(), "{case}: {result:?}");
+        let (result, output) = join(&mut native(), true);
+        if [1, 2, 3, 4, 23, 39].contains(&core.unwrap_or(object_type)) {
+            assert!(result.status.success(), "{case}: {result:?}");
+            assert!(output == unfiltered, "{case}");
+            let (plain, plain_file) = join(&mut pinned(), false);
+            let (filtered, filtered_file) = join(&mut pinned(), true);
+            assert!(plain.status.success(), "{case}: {plain:?}");
+            assert!(filtered.status.success(), "{case}: {filtered:?}");
+            assert!(plain_file == filtered_file, "{case}");
+        } else {
+            assert_eq!(result.status.code(), Some(4), "{case}: {result:?}");
+            assert!(String::from_utf8_lossy(&result.stderr).contains("bitstream filters"));
+            assert!(output.is_none(), "{case}");
+        }
+        if rest.len() == als.len() {
+            let (plain, _) = join(&mut pinned(), false);
+            let (filtered, _) = join(&mut pinned(), true);
+            assert!(plain.status.success(), "{case}: {plain:?}");
+            assert!(!filtered.status.success(), "{case}: {filtered:?}");
+        }
+    }
+}
+
 #[test]
 fn aac_filter_is_an_exact_concat_identity_or_preserved_fallback() {
     let pair = test_oracle::require();

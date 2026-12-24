@@ -74,7 +74,8 @@
   ],
   "crates/coreav-cli/tests/ffmpeg_aac_filter.rs": [
     "aac_filter_is_an_exact_concat_identity_or_preserved_fallback",
-    "aac_filter_refuses_every_packet_the_pinned_ffmpeg_changes"
+    "aac_filter_refuses_every_packet_the_pinned_ffmpeg_changes",
+    "aac_filter_takes_only_the_object_types_read_as_aac"
   ],
   "crates/coreav-cli/tests/ffmpeg_audio_options.rs": [
     "aac_terminal_timing_matches_the_complete_oracle_boxes",

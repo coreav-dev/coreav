@@ -1433,18 +1433,19 @@ fn audio_span<'a, S: Source>(
             "bitstream filters: AAC without a readable AudioSpecificConfig",
         ));
     }
-    // MPEG-1/2 Audio Layers I to III (ISO/IEC 14496-3 table 1.17).
+    // AAC Main, LC, SSR, LTP, LD and ELD, alone or as the core of HE-AAC
+    // (ISO/IEC 14496-3 table 1.17). The table also has audio other than AAC.
     if refuse_adts
-        && matches!(
+        && !matches!(
             track.description.profile,
             Some(coreav_isobmff::Profile::Aac {
-                object_type: 32..=34,
+                object_type: 1..=4 | 23 | 39,
                 ..
             })
         )
     {
         return Err(unsupported(
-            "bitstream filters: MPEG-1/2 audio in an AAC sample entry",
+            "bitstream filters: an audio object type that is not read as AAC",
         ));
     }
     let gapless = gapless(movie, track, &mut Shared(source))?;
