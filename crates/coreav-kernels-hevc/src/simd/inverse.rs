@@ -101,6 +101,7 @@ impl Avx2 {
         if cfg!(debug_assertions) && unsafe { out_of_range(&samples, max) } {
             return Err(Error::Sample);
         }
+        core::hint::black_box(&mut [[0i16; N]; N]);
         let mut scaled = [[0; N]; N];
         let (rows, columns) = unsafe { dequantize(quantizer, coefficients, scaling, &mut scaled) };
         if rows == 0 {
@@ -113,6 +114,7 @@ impl Avx2 {
             unsafe { add_constant::<N>(value, samples, max) };
             return Ok(());
         }
+        core::hint::black_box(&mut [[0i16; N]; N]);
         let mut intermediate = [[0; N]; N];
         unsafe {
             vertical(&scaled, rows, columns, butterfly, &mut intermediate);
