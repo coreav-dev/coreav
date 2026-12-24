@@ -77,13 +77,13 @@ pub use inter::{combine_reference, interpolate_inter_scalar};
 pub use intra::predict_intra_reference;
 #[cfg(feature = "native-hevc")]
 pub use intra::{IntraPrediction, predict_intra};
-#[cfg(feature = "native-hevc")]
-pub use inverse::{
-    InverseTransform, Reconstruction, add_residual, add_residual_in_place, inverse_residual,
-};
 #[cfg(all(feature = "native-hevc", feature = "test-support"))]
 #[doc(hidden)]
-pub use inverse::{add_residual_in_place_scalar, add_residual_scalar, inverse_residual_scalar};
+pub use inverse::reconstruct_residual_scalar;
+#[cfg(feature = "native-hevc")]
+pub use inverse::{
+    InverseTransform, Reconstruction, add_residual, inverse_residual, reconstruct_residual,
+};
 
 #[cfg(feature = "native-hevc")]
 const REFERENCE_SAMPLES: usize = 129;
