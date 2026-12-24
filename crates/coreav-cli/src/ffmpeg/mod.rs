@@ -3002,6 +3002,7 @@ mod tests {
             covers: vec![],
             iso_clean_aperture: false,
             iso_negative_offsets: false,
+            unreached: None,
         };
         let job = |options: &str| {
             let line = format!("-i in.mp4 {options} out.mp4");
@@ -3067,6 +3068,7 @@ mod tests {
             covers: vec![],
             iso_clean_aperture: false,
             iso_negative_offsets: false,
+            unreached: None,
         };
         let plan_options = |options: &str, report: &Report| {
             let line = format!("-i in.webm {options} out.mp4");

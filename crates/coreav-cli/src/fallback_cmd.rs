@@ -27,7 +27,7 @@ const SECONDS_1904_TO_1970: u64 = 2_082_844_800;
 
 enum Input {
     Complete(std::fs::File, super::compat_cmd::EncodedInput),
-    Prefix(Vec<u8>),
+    Prefix(Box<dyn Read + Send>, super::compat_cmd::EncodedInput),
 }
 
 /// A command that is not native: the program that runs in its place, whose
@@ -63,14 +63,15 @@ pub fn refuse_with_prefix(
     args: &[String],
     refusal: NotNative,
     strict_safe: StrictSafe,
-    prefix: Vec<u8>,
+    prefix: Box<dyn Read + Send>,
+    spool: super::compat_cmd::EncodedInput,
 ) -> ExitCode {
     refuse_inner(
         tool,
         args,
         refusal,
         strict_safe,
-        Some(Input::Prefix(prefix)),
+        Some(Input::Prefix(prefix, spool)),
     )
 }
 
@@ -253,7 +254,7 @@ fn run(path: &Path, args: &[String], input: Option<Input>) -> std::io::Error {
             command.stdin(input);
             (Some(spool), None)
         }
-        Some(Input::Prefix(prefix)) => (None, Some(prefix)),
+        Some(Input::Prefix(prefix, spool)) => (Some(spool), Some(prefix)),
         None => (None, None),
     };
     if let Some(prefix) = prefix {
@@ -268,7 +269,7 @@ fn run(path: &Path, args: &[String], input: Option<Input>) -> std::io::Error {
         };
         let (sent, received) = std::sync::mpsc::channel();
         let pump = std::thread::Builder::new().spawn(move || {
-            let mut input = std::io::Cursor::new(prefix).chain(std::io::stdin().lock());
+            let mut input = prefix.chain(std::io::stdin().lock());
             let result = std::io::copy(&mut input, &mut writer);
             let _ = sent.send(result);
         });
@@ -299,6 +300,7 @@ fn run(path: &Path, args: &[String], input: Option<Input>) -> std::io::Error {
         };
         #[cfg(not(unix))]
         let code = status.code().unwrap_or(1);
+        drop(spool);
         std::process::exit(code);
     }
     #[cfg(unix)]

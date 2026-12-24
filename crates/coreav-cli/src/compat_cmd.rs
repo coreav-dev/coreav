@@ -224,12 +224,11 @@ impl EncodedInput {
         Self::read_from(&mut std::io::stdin().lock(), 1_073_741_824)
     }
 
-    fn read_from(reader: &mut dyn Read, limit: u64) -> std::io::Result<Self> {
+    fn create() -> std::io::Result<Self> {
         let tag = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(std::io::Error::other)?
             .as_nanos();
-        let mut created = None;
         for attempt in 0..32 {
             let path = std::env::temp_dir().join(format!(
                 "coreav-encoded-stdin-{}-{tag}-{attempt}",
@@ -244,19 +243,22 @@ impl EncodedInput {
             }
             match options.open(&path) {
                 Ok(file) => {
-                    created = Some(Self {
+                    return Ok(Self {
                         path,
                         file: Some(file),
                     });
-                    break;
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(error),
             }
         }
-        let mut input = created.ok_or_else(|| {
-            std::io::Error::other("could not exclusively create encoded stdin file")
-        })?;
+        Err(std::io::Error::other(
+            "could not exclusively create encoded stdin file",
+        ))
+    }
+
+    fn read_from(reader: &mut dyn Read, limit: u64) -> std::io::Result<Self> {
+        let mut input = Self::create()?;
         let file = input
             .file
             .as_mut()
@@ -506,6 +508,20 @@ fn summary_source<S: Source>(
         failed: false,
     };
     let probed = ffprobe::probe_summary(&mut checked, size, name, options.force)?;
+    let output = summarize(probed, name, index)?;
+    if checked.failed {
+        return Err(Failure::Unsupported(
+            "input analysis encountered an incomplete read".to_owned(),
+        ));
+    }
+    Ok(output)
+}
+
+fn summarize(
+    probed: ffprobe::Probed<'_>,
+    name: &str,
+    index: usize,
+) -> Result<SummaryOutput, Failure> {
     match probed.report.summary {
         ffprobe::SummaryEvidence::Complete { .. } => {}
         ffprobe::SummaryEvidence::Unsupported(reason) => {
@@ -519,12 +535,6 @@ fn summary_source<S: Source>(
     }
     let rendered = ffprobe::summary::render(&probed.report, index, name)?;
     let warnings = ffprobe::summary::warnings(&probed.report)?;
-    drop(probed);
-    if checked.failed {
-        return Err(Failure::Unsupported(
-            "input analysis encountered an incomplete read".to_owned(),
-        ));
-    }
     Ok(SummaryOutput {
         summary: rendered,
         warnings,

@@ -1,189 +1,441 @@
-use std::io::{Read, Write};
+//! `coreav ffprobe` of media on standard input
+//! (`docs/design/ffprobe-stdin-json.md`): the input is spooled only as far
+//! as the probe needs it, and whatever is not qualified goes to the fallback
+//! with every byte read so far.
+
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::process::ExitCode;
 
 use coreav_cli::error::Failure;
 use coreav_cli::fallback::{NotNative, Tool};
-use coreav_cli::ffprobe::{self, args::Options};
+use coreav_cli::ffprobe::args::{Container, Options};
+use coreav_cli::ffprobe::{self, Reach};
 use coreav_cli::strict_safe::StrictSafe;
-use coreav_isobmff::{
-    BufferedSource, FileSource, Limits, Parsed, SliceSource, Source, parse_box_header,
-};
+use coreav_isobmff::{BoxHeader, Error, Limits, MAX_HEADER_LEN, Parsed, Source, parse_box_header};
 
-use super::{EXIT_IO, EncodedInput, fallback_cmd, message};
+use super::{EXIT_IO, EncodedInput, SummarySource, fallback_cmd, message, summarize};
 
-const PREFIX_LIMIT: usize = 1_048_576;
+/// The most of standard input kept on disk.
+const SPOOL_LIMIT: u64 = 1 << 30;
+
+/// Below this size a file with its movie box first is read to its end.
+const SHORT: u64 = 1 << 20;
+
+/// What of the samples of a longer one must be there: twice what the first
+/// sample of every track may span, which is all `ffprobe` waits for.
+const LEADING: u64 = 2 * ffprobe::FIRST_SAMPLES;
 
 pub(super) fn run(args: &[String], options: &Options, strict_safe: StrictSafe) -> ExitCode {
-    let acquired = prefix(&mut std::io::stdin().lock());
-    let input = match acquired {
-        Ok(Acquired::Complete(bytes)) => {
-            EncodedInput::read_from(&mut std::io::Cursor::new(bytes), 1_073_741_824)
-        }
-        Ok(Acquired::Live(bytes)) => {
-            return fallback_cmd::refuse_with_prefix(
-                Tool::Ffprobe,
-                args,
-                refusal(),
-                strict_safe,
-                bytes,
-            );
-        }
-        Err(error) => Err(error),
-    };
-    let input = match input {
-        Ok(input) => input,
-        Err(error) => {
-            message(
-                "ffprobe",
-                &format!("could not acquire encoded stdin: {error}"),
-            );
-            return ExitCode::from(EXIT_IO);
-        }
-    };
-    match render(&input, options) {
-        Ok(bytes) => {
-            let mut out = std::io::stdout().lock();
-            match out.write_all(&bytes).and_then(|()| out.flush()) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error) => super::super::write_error(&error),
+    let refuse = || fallback_cmd::refuse(Tool::Ffprobe, args, refusal(), strict_safe);
+    if options.input == "-" {
+        #[cfg(unix)]
+        match seekable() {
+            Ok(Some(mut source)) => {
+                let size = source.len().unwrap_or(0);
+                return match render(&mut source, size, options, Reach::Held, None) {
+                    Ok(output) => print(&output),
+                    Err(_) => match descriptor().and_then(|mut file| file.rewind()) {
+                        Ok(()) => refuse(),
+                        Err(error) => unread(&error),
+                    },
+                };
             }
+            Ok(None) => {}
+            Err(_) => return refuse(),
         }
-        Err(_) => match input.into_replay() {
-            Ok((file, input)) => fallback_cmd::refuse_with_input(
-                Tool::Ffprobe,
-                args,
-                refusal(),
-                strict_safe,
-                file,
-                input,
-            ),
-            Err(error) => {
-                message(
-                    "ffprobe",
-                    &format!("could not replay encoded stdin: {error}"),
-                );
-                ExitCode::from(EXIT_IO)
-            }
-        },
+        #[cfg(not(unix))]
+        return refuse();
+    }
+    let Ok(input) = EncodedInput::create() else {
+        return refuse();
+    };
+    let mut stream = Stream::new(std::io::stdin().lock(), input, SPOOL_LIMIT);
+    let rendered = native(&mut stream, options);
+    if let Some(error) = &stream.failed {
+        return unread(error);
+    }
+    match rendered {
+        Ok(output) => print(&output),
+        Err(_) => stream.hand_over(args, options, strict_safe),
     }
 }
 
 fn refusal() -> NotNative {
     NotNative::property(
         "standard input facts",
-        "structured stdin requires a complete qualified ISO movie within the prefix limit",
+        "standard input is not an MP4 file whose layout is qualified for native probing",
     )
 }
 
-enum Acquired {
-    Complete(Vec<u8>),
-    Live(Vec<u8>),
+fn unread(error: &std::io::Error) -> ExitCode {
+    message(
+        "ffprobe",
+        &format!("could not acquire encoded stdin: {error}"),
+    );
+    ExitCode::from(EXIT_IO)
 }
 
-fn prefix(reader: &mut dyn Read) -> std::io::Result<Acquired> {
-    let limits = Limits::default();
-    let mut bytes = Vec::new();
-    let mut buffer = [0u8; 65_536];
-    loop {
-        let room = (PREFIX_LIMIT - bytes.len()).min(buffer.len());
-        let chunk = buffer
-            .get_mut(..room)
-            .ok_or_else(|| std::io::Error::other("stdin prefix limit"))?;
-        let count = match reader.read(chunk) {
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            result => result?,
-        };
-        if count == 0 {
-            return Ok(Acquired::Complete(bytes));
+/// Standard input as a file, when it is one and has not been read from:
+/// `ffprobe` seeks in it under the name `-`, and only under that name.
+#[cfg(unix)]
+fn seekable() -> std::io::Result<Option<coreav_isobmff::FileSource>> {
+    let mut file = descriptor()?;
+    if !file.metadata()?.is_file() {
+        return Ok(None);
+    }
+    if file.stream_position()? != 0 {
+        return Err(std::io::Error::other("standard input is partly read"));
+    }
+    coreav_isobmff::FileSource::from_file(file)
+        .map(Some)
+        .map_err(|_| std::io::Error::other("standard input cannot be read in place"))
+}
+
+#[cfg(unix)]
+fn descriptor() -> std::io::Result<std::fs::File> {
+    use std::os::fd::AsFd;
+    Ok(std::fs::File::from(
+        std::io::stdin().as_fd().try_clone_to_owned()?,
+    ))
+}
+
+enum Output {
+    Sections {
+        bytes: Vec<u8>,
+        /// What `ffprobe` reports as an error beside them.
+        error: String,
+    },
+    Summary(Vec<u8>),
+}
+
+fn print(output: &Output) -> ExitCode {
+    let written = match output {
+        Output::Sections { bytes, error } => {
+            let _ = std::io::stderr().write_all(error.as_bytes());
+            let mut out = std::io::stdout().lock();
+            out.write_all(bytes).and_then(|()| out.flush())
         }
-        bytes.try_reserve(count).map_err(std::io::Error::other)?;
-        bytes.extend_from_slice(
-            buffer
-                .get(..count)
-                .ok_or_else(|| std::io::Error::other("stdin prefix read"))?,
-        );
-        if bytes.len() == PREFIX_LIMIT
-            || front_loaded(
-                &mut SliceSource::new(&bytes),
-                bytes.len() as u64,
-                &limits,
-                false,
-            )
-            .is_err()
-        {
-            return Ok(Acquired::Live(bytes));
+        Output::Summary(bytes) => {
+            let mut out = std::io::stderr().lock();
+            out.write_all(bytes).and_then(|()| out.flush())
         }
+    };
+    match written {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => super::super::write_error(&error),
     }
 }
 
-fn render(input: &EncodedInput, options: &Options) -> Result<Vec<u8>, Failure> {
-    let mut source = FileSource::open(&input.path).map_err(Failure::library)?;
-    let size = source.len().map_err(Failure::library)?;
-    let limits = Limits::default();
-    front_loaded(&mut source, size, &limits, true)?;
-    let mut source = BufferedSource::new(source);
-    let mut probed =
-        ffprobe::probe_limited(&mut source, size, &options.input, options.force, &limits)?;
-    probed
-        .report
-        .format
-        .retain(|(key, _)| !matches!(*key, "size" | "bit_rate"));
-    let mut output = Staged {
-        bytes: Vec::new(),
-        limit: usize::try_from(limits.max_retained_bytes).map_err(|_| unsupported())?,
-    };
-    ffprobe::emit(options, &mut probed, &mut output)?;
-    Ok(output.bytes)
+/// Standard input, copied to a private file as it is read.
+struct Stream<R> {
+    reader: R,
+    input: EncodedInput,
+    /// How much of it the file holds.
+    len: u64,
+    limit: u64,
+    /// What was read after that and could not be stored.
+    unstored: Vec<u8>,
+    ended: bool,
+    failed: Option<std::io::Error>,
+}
+
+impl<R: Read> Stream<R> {
+    fn new(reader: R, input: EncodedInput, limit: u64) -> Self {
+        Self {
+            reader,
+            input,
+            len: 0,
+            limit,
+            unstored: Vec::new(),
+            ended: false,
+            failed: None,
+        }
+    }
+
+    /// Reads until the file holds the input up to `end`; whether it does.
+    fn fill(&mut self, end: u64) -> bool {
+        let mut buffer = [0u8; 65_536];
+        while self.len < end {
+            if end > self.limit || self.ended || self.failed.is_some() || !self.unstored.is_empty()
+            {
+                return false;
+            }
+            let count = match self.reader.read(&mut buffer) {
+                Ok(count) => count,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    self.failed = Some(error);
+                    return false;
+                }
+            };
+            let bytes = buffer.get(..count).unwrap_or_default();
+            if bytes.is_empty() {
+                self.ended = true;
+            } else if self.store(bytes).is_ok() {
+                self.len += bytes.len() as u64;
+            } else {
+                self.unstored = bytes.to_vec();
+            }
+        }
+        true
+    }
+
+    fn store(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        if self.len + bytes.len() as u64 > self.limit {
+            return Err(std::io::Error::other("the standard input limit"));
+        }
+        let at = self.len;
+        let file = self.file()?;
+        file.seek(SeekFrom::Start(at))?;
+        file.write_all(bytes)
+    }
+
+    fn file(&mut self) -> std::io::Result<&mut std::fs::File> {
+        self.input
+            .file
+            .as_mut()
+            .ok_or_else(|| std::io::Error::other("the standard input file is closed"))
+    }
+
+    /// Runs the fallback on the whole input. A file in the pipe's place would
+    /// be seekable under the name `-`, so that name gets a pipe again.
+    fn hand_over(self, args: &[String], options: &Options, strict_safe: StrictSafe) -> ExitCode {
+        let Self {
+            reader,
+            input,
+            len,
+            unstored,
+            ended,
+            ..
+        } = self;
+        // The relay locks standard input again, from its own thread.
+        drop(reader);
+        let whole = ended && unstored.is_empty() && options.input != "-";
+        let (file, input) = match input.into_replay() {
+            Ok(replay) => replay,
+            Err(error) => {
+                message(
+                    "ffprobe",
+                    &format!("could not replay encoded stdin: {error}"),
+                );
+                return ExitCode::from(EXIT_IO);
+            }
+        };
+        if whole {
+            return fallback_cmd::refuse_with_input(
+                Tool::Ffprobe,
+                args,
+                refusal(),
+                strict_safe,
+                file,
+                input,
+            );
+        }
+        let prefix = file.take(len).chain(std::io::Cursor::new(unstored));
+        fallback_cmd::refuse_with_prefix(
+            Tool::Ffprobe,
+            args,
+            refusal(),
+            strict_safe,
+            Box::new(prefix),
+            input,
+        )
+    }
+}
+
+/// The part of standard input a probe reads, as if it were the whole file.
+struct Extent<'a, R> {
+    stream: &'a mut Stream<R>,
+    size: u64,
+}
+
+impl<R: Read> Source for Extent<'_, R> {
+    fn len(&mut self) -> Result<u64, Error> {
+        Ok(self.size)
+    }
+
+    fn read_exact_at(&mut self, offset: u64, bytes: &mut [u8]) -> Result<(), Error> {
+        let end = offset
+            .checked_add(bytes.len() as u64)
+            .filter(|end| *end <= self.size)
+            .ok_or(Error::Truncated { offset })?;
+        if !self.stream.fill(end) {
+            return Err(Error::Io(std::io::ErrorKind::UnexpectedEof));
+        }
+        let file = self.stream.file()?;
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(bytes)?;
+        Ok(())
+    }
 }
 
 fn unsupported() -> Failure {
     Failure::Unsupported("unqualified stdin layout or exhausted staging limit".to_owned())
 }
 
-fn front_loaded<S: Source>(
+fn native<R: Read>(stream: &mut Stream<R>, options: &Options) -> Result<Output, Failure> {
+    let Layout {
+        reach,
+        size,
+        needed,
+    } = layout(stream, &Limits::default()).ok_or_else(unsupported)?;
+    if reach == Reach::Tables && !options.sections {
+        return Err(unsupported());
+    }
+    let stated = (options.input == "-").then_some(0);
+    let reach = match reach {
+        Reach::Any if options.input == "-" || !options.complete_json() => Reach::Held,
+        reach => reach,
+    };
+    let mut extent = Extent { stream, size };
+    let output = render(&mut extent, size, options, reach, Some(stated))?;
+    stream
+        .fill(needed)
+        .then_some(output)
+        .ok_or_else(unsupported)
+}
+
+/// An MP4 file on standard input.
+#[derive(Debug, PartialEq, Eq)]
+struct Layout {
+    reach: Reach,
+    /// Where what `ffprobe` reads of the file ends at most.
+    size: u64,
+    /// How much of the input must be there for its answer to be this one.
+    needed: u64,
+}
+
+/// How the MP4 file on `stream` is laid out, from its top-level boxes;
+/// `None` for anything else.
+fn layout<R: Read>(stream: &mut Stream<R>, limits: &Limits) -> Option<Layout> {
+    let whole = |reach, size| Layout {
+        reach,
+        size,
+        needed: size,
+    };
+    let (mut movie, mut media) = (false, false);
+    let mut at = 0u64;
+    for _ in 0..limits.max_top_level_boxes {
+        let Some(header) = header(stream, at)? else {
+            return (movie && media).then_some(whole(Reach::Any, at));
+        };
+        let end = header.end();
+        match &header.kind.0 {
+            b"moov" if !movie && header.size <= limits.max_table_bytes => {
+                movie = true;
+                if media {
+                    let reach = if end <= ffprobe::ALWAYS_HELD {
+                        Reach::Held
+                    } else {
+                        Reach::Tables
+                    };
+                    return stream.fill(end).then_some(whole(reach, end));
+                }
+            }
+            b"mdat" => {
+                if movie && !media && end >= SHORT {
+                    return (end < u64::MAX).then_some(Layout {
+                        reach: Reach::Forward,
+                        size: end,
+                        needed: end.min(at.saturating_add(LEADING)),
+                    });
+                }
+                media = true;
+            }
+            b"ftyp" | b"free" | b"skip" | b"wide" => {}
+            _ => return None,
+        }
+        if movie && media && end >= SHORT || !stream.fill(end) {
+            return None;
+        }
+        at = end;
+    }
+    None
+}
+
+/// The box header at `at`, read no further than it goes; `Some(None)` where
+/// the input ends instead.
+fn header<R: Read>(stream: &mut Stream<R>, at: u64) -> Option<Option<BoxHeader>> {
+    let mut bytes = [0u8; MAX_HEADER_LEN];
+    let mut count = 8;
+    loop {
+        if !stream.fill(at.checked_add(count as u64)?) {
+            return (stream.ended && stream.len == at).then_some(None);
+        }
+        let read = bytes.get_mut(..count)?;
+        let file = stream.file().ok()?;
+        file.seek(SeekFrom::Start(at)).ok()?;
+        file.read_exact(read).ok()?;
+        match parse_box_header(read, at, u64::MAX - at).ok()? {
+            Parsed::Done(header) => return Some(Some(header)),
+            Parsed::NeedMore(more) if more > count => count = more,
+            Parsed::NeedMore(_) => return None,
+        }
+    }
+}
+
+/// The command's output, `stated` being the size `ffprobe` knows of an input
+/// it cannot seek in.
+fn render<S: Source>(
     source: &mut S,
     size: u64,
-    limits: &Limits,
-    complete: bool,
-) -> Result<(), Failure> {
-    let mut at = 0u64;
-    let mut boxes = 0u32;
-    let (mut movie, mut media) = (false, false);
-    while at < size {
-        boxes += 1;
-        if boxes > limits.max_top_level_boxes {
-            return Err(unsupported());
-        }
-        let room = size.checked_sub(at).ok_or_else(unsupported)?;
-        let mut bytes = [0u8; coreav_isobmff::MAX_HEADER_LEN];
-        let count = usize::try_from(room.min(bytes.len() as u64)).map_err(|_| unsupported())?;
-        let header = bytes.get_mut(..count).ok_or_else(unsupported)?;
-        source.read_exact_at(at, header).map_err(Failure::library)?;
-        let extent = if complete { room } else { u64::MAX - at };
-        let Parsed::Done(header) =
-            parse_box_header(header, at, extent).map_err(Failure::library)?
-        else {
-            return if complete { Err(unsupported()) } else { Ok(()) };
-        };
-        match &header.kind.0 {
-            b"moov" if !movie && !media => movie = true,
-            b"mdat" if movie => media = true,
-            b"ftyp" | b"free" | b"skip" | b"wide" => {}
-            _ => return Err(unsupported()),
-        }
-        if !complete && header.end() >= PREFIX_LIMIT as u64 {
-            return Err(unsupported());
-        }
-        if header.end() > size && !complete {
-            return Ok(());
-        }
-        at = header.end();
-    }
-    if !complete || movie && media {
-        Ok(())
+    options: &Options,
+    reach: Reach,
+    stated: Option<Option<i64>>,
+) -> Result<Output, Failure> {
+    let name = if options.input == "-" {
+        "fd:"
     } else {
-        Err(unsupported())
+        &options.input
+    };
+    let limits = Limits::default();
+    let mut checked = SummarySource {
+        inner: source,
+        failed: false,
+    };
+    let mut probed = ffprobe::probe_reached(
+        &mut checked,
+        size,
+        name,
+        Some(Container::Isobmff),
+        &limits,
+        reach,
+        !options.sections,
+    )?;
+    if let Some(stated) = stated {
+        probed.report.unseekable(stated);
     }
+    let level =
+        ffprobe::args::summary_level(&options.diagnostic_level).map_err(|_| unsupported())?;
+    if options.sections {
+        let error = match probed.report.unreached {
+            Some((stream, offset)) if level >= 16 => format!(
+                "[mov,mp4,m4a,3gp,3g2,mj2] stream {stream}, offset {offset:#x}: partial file\n"
+            ),
+            _ => String::new(),
+        };
+        let mut output = Staged {
+            bytes: Vec::new(),
+            limit: usize::try_from(limits.max_retained_bytes).map_err(|_| unsupported())?,
+        };
+        ffprobe::emit(options, &mut probed, &mut output)?;
+        return Ok(Output::Sections {
+            bytes: output.bytes,
+            error,
+        });
+    }
+    let summary = summarize(probed, name, 0)?;
+    if checked.failed {
+        return Err(unsupported());
+    }
+    let mut bytes = Vec::new();
+    if level >= 32 {
+        bytes.extend(summary.summary);
+    }
+    if level >= 24 {
+        bytes.extend(summary.warnings);
+    }
+    Ok(Output::Summary(bytes))
 }
 
 struct Staged {
@@ -216,81 +468,144 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
     use super::*;
-    use coreav_isobmff::SliceSource;
 
-    fn atom(kind: &[u8; 4]) -> Vec<u8> {
-        [8u32.to_be_bytes().as_slice(), kind].concat()
+    fn atom(kind: &[u8; 4], payload: usize) -> Vec<u8> {
+        let size = u32::try_from(payload + 8).unwrap();
+        [size.to_be_bytes().as_slice(), kind, &vec![0; payload]].concat()
+    }
+
+    fn stream<R: Read>(reader: R, limit: u64) -> Stream<R> {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("coreav-layout-{}-{n}", std::process::id()));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let input = EncodedInput {
+            path,
+            file: Some(file),
+        };
+        Stream::new(reader, input, limit)
+    }
+
+    /// Input that must not be read past its last byte.
+    struct Open<'a>(&'a [u8]);
+
+    impl Read for Open<'_> {
+        fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+            assert!(!self.0.is_empty(), "the probe waited for more input");
+            self.0.read(bytes)
+        }
+    }
+
+    fn found(parts: &[Vec<u8>]) -> Option<(Reach, u64, u64)> {
+        let bytes = parts.concat();
+        let mut stream = stream(bytes.as_slice(), SPOOL_LIMIT);
+        seen(layout(&mut stream, &Limits::default()))
+    }
+
+    fn seen(layout: Option<Layout>) -> Option<(Reach, u64, u64)> {
+        layout.map(|layout| (layout.reach, layout.size, layout.needed))
     }
 
     #[test]
-    fn only_complete_front_loaded_nonfragmented_iso_layouts_are_qualified() {
-        let valid = [atom(b"ftyp"), atom(b"moov"), atom(b"mdat")].concat();
-        let check = |bytes: &[u8], limits: Limits| {
-            front_loaded(
-                &mut SliceSource::new(bytes),
-                bytes.len() as u64,
-                &limits,
-                true,
-            )
-        };
-        assert!(check(&valid, Limits::default()).is_ok());
-        for bytes in [
-            [atom(b"mdat"), atom(b"moov")].concat(),
-            [atom(b"moov"), atom(b"moof"), atom(b"mdat")].concat(),
-            [atom(b"moov"), atom(b"mdat"), atom(b"moov")].concat(),
-            [atom(b"moov"), atom(b"mdat"), atom(b"uuid")].concat(),
-            atom(b"moov"),
-            atom(b"mdat"),
-            Vec::new(),
-            valid[..valid.len() - 1].to_vec(),
+    fn a_layout_names_the_samples_the_probe_reaches() {
+        let (ftyp, moov, mdat) = (atom(b"ftyp", 8), atom(b"moov", 100), atom(b"mdat", 500));
+        let gap = atom(b"free", 65_536);
+        let long = atom(b"mdat", 7_000_000);
+        for (parts, expected) in [
+            (
+                vec![ftyp.clone(), moov.clone(), mdat.clone()],
+                Some((Reach::Any, 632, 632)),
+            ),
+            (
+                vec![ftyp.clone(), mdat.clone(), moov.clone()],
+                Some((Reach::Held, 632, 632)),
+            ),
+            (
+                vec![mdat.clone(), gap, moov.clone()],
+                Some((Reach::Tables, 66_160, 66_160)),
+            ),
+            (
+                vec![moov.clone(), long.clone()],
+                Some((Reach::Forward, 7_000_116, 2_097_260)),
+            ),
+            (
+                vec![moov.clone(), mdat.clone(), mdat.clone()],
+                Some((Reach::Any, 1_124, 1_124)),
+            ),
+            (vec![moov.clone(), mdat[..400].to_vec()], None),
+            (vec![mdat.clone(), moov[..50].to_vec()], None),
+            (vec![moov.clone(), atom(b"moof", 8), mdat.clone()], None),
+            (vec![moov.clone(), mdat.clone(), atom(b"uuid", 40)], None),
+            (vec![moov.clone(), moov.clone(), mdat.clone()], None),
+            (vec![moov.clone()], None),
+            (vec![mdat.clone()], None),
+            (vec![], None),
         ] {
-            assert!(check(&bytes, Limits::default()).is_err());
+            assert_eq!(found(&parts), expected);
         }
-        assert!(
-            check(
-                &valid,
-                Limits {
-                    max_top_level_boxes: 2,
-                    ..Limits::default()
-                }
-            )
-            .is_err()
+        let limits = Limits {
+            max_top_level_boxes: 2,
+            ..Limits::default()
+        };
+        let bytes = [ftyp, moov, mdat].concat();
+        assert_eq!(
+            layout(&mut stream(bytes.as_slice(), SPOOL_LIMIT), &limits),
+            None
         );
     }
 
     #[test]
-    fn prefix_refuses_early_and_bounds_an_unending_large_movie() {
-        struct Live(bool);
-        impl Read for Live {
-            fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
-                assert!(!self.0);
-                self.0 = true;
-                bytes.get_mut(..9).unwrap().copy_from_slice(b"not media");
-                Ok(9)
-            }
+    fn a_live_input_is_read_only_as_far_as_it_decides() {
+        let (moov, mdat) = (atom(b"moov", 100), atom(b"mdat", 500));
+        let late = [mdat, moov.clone()].concat();
+        let limits = Limits::default();
+        assert_eq!(
+            seen(layout(&mut stream(Open(&late), SPOOL_LIMIT), &limits)),
+            Some((Reach::Held, 616, 616))
+        );
+        assert_eq!(
+            layout(&mut stream(Open(b"not media"), SPOOL_LIMIT), &limits),
+            None
+        );
+        let declared = |size: u32| [size.to_be_bytes().as_slice(), b"mdat"].concat();
+        assert_eq!(
+            layout(&mut stream(Open(&declared(u32::MAX)), SPOOL_LIMIT), &limits),
+            None
+        );
+        let endless =
+            std::io::Cursor::new([moov, declared(u32::MAX)].concat()).chain(std::io::repeat(0));
+        let mut endless = stream(endless, SPOOL_LIMIT);
+        assert_eq!(
+            seen(layout(&mut endless, &limits)),
+            Some((Reach::Forward, 4_294_967_403, 2_097_260))
+        );
+        assert!(endless.len <= 65_536);
+    }
+
+    #[test]
+    fn a_full_spool_keeps_every_byte_for_the_fallback() {
+        let bytes: Vec<u8> = (0..200_000u32).flat_map(u32::to_be_bytes).collect();
+        for limit in [0, 1, 65_536, 100_000, 700_000] {
+            let mut full = stream(bytes.as_slice(), limit);
+            full.fill(limit);
+            assert!(!full.fill(800_000));
+            assert!(full.len <= limit && full.failed.is_none());
+            let len = full.len;
+            let mut rest = full.reader;
+            let (file, _input) = full.input.into_replay().unwrap();
+            let mut replayed = Vec::new();
+            file.take(len)
+                .chain(full.unstored.as_slice())
+                .chain(&mut rest)
+                .read_to_end(&mut replayed)
+                .unwrap();
+            assert_eq!(replayed, bytes);
         }
-        let Acquired::Live(bytes) = prefix(&mut Live(false)).unwrap() else {
-            panic!("unadmitted live content must not wait for EOF");
-        };
-        assert_eq!(bytes, b"not media");
-        let header = [
-            atom(b"ftyp"),
-            atom(b"moov"),
-            [2_147_483_648u32.to_be_bytes().as_slice(), b"mdat"].concat(),
-        ]
-        .concat();
-        let mut reader = std::io::Cursor::new(&header).chain(std::io::repeat(0));
-        let Acquired::Live(bytes) = prefix(&mut reader).unwrap() else {
-            panic!("a large live movie must reach fallback before EOF");
-        };
-        assert_eq!(bytes, header);
-        let mut reader = std::io::repeat(0);
-        let prefix = [1_000_000u32.to_be_bytes().as_slice(), b"free"].concat();
-        let mut reader = std::io::Cursor::new(prefix).chain(&mut reader);
-        let Acquired::Live(bytes) = super::prefix(&mut reader).unwrap() else {
-            panic!("an undecidable prefix must reach fallback at its cap");
-        };
-        assert_eq!(bytes.len(), PREFIX_LIMIT);
     }
 
     #[test]
