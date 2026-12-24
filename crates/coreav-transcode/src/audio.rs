@@ -153,6 +153,10 @@ pub struct Timing {
     /// packet of silence before it, which the pre-skip covers: Ogg states a
     /// start and an end on two pages (RFC 7845 sections 4.4 and 4.5).
     pub two_packets_if_late: bool,
+    /// Does the same when that one packet ends in padding: FFmpeg does not
+    /// apply a Matroska block's DiscardPadding when CodecDelay trims the same
+    /// packet.
+    pub two_packets_if_padded: bool,
 }
 
 /// The encoded audio stream.
@@ -494,25 +498,56 @@ impl EncodedAudio {
         deadline: Instant,
         mut take: impl FnMut(&AudioSample, &[u8]) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let mut data =
-            BufferedSource::new(FileSource::from_file(self.spool.handle()?).map_err(spool_read)?);
-        let mut offset = 0u64;
-        let mut bytes = Vec::new();
-        for sample in &self.samples {
-            if Instant::now() >= deadline {
-                return Err(Error::Decode(coreav_decode::Error::new(
-                    ErrorKind::Timeout,
-                    "the audio encode took longer than its timeout",
-                )));
-            }
-            bytes.resize(usize::try_from(sample.size).unwrap_or(usize::MAX), 0);
-            data.read_exact_at(offset, &mut bytes).map_err(spool_read)?;
-            take(sample, &bytes)?;
-            offset = offset
-                .checked_add(u64::from(sample.size))
-                .ok_or_else(|| encoder_error("encoded audio size overflow".into()))?;
+        let mut packets = self.packets(deadline)?;
+        while let Some((sample, packet)) = packets.read()? {
+            take(sample, packet)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn packets(&self, deadline: Instant) -> Result<Spooled<'_>, Error> {
+        Ok(Spooled {
+            samples: self.samples.iter(),
+            data: BufferedSource::new(
+                FileSource::from_file(self.spool.handle()?).map_err(spool_read)?,
+            ),
+            offset: 0,
+            bytes: Vec::new(),
+            deadline,
+        })
+    }
+}
+
+/// The spooled packets in order, one held at a time.
+pub(crate) struct Spooled<'a> {
+    samples: std::slice::Iter<'a, AudioSample>,
+    data: BufferedSource<FileSource>,
+    offset: u64,
+    bytes: Vec<u8>,
+    deadline: Instant,
+}
+
+impl Spooled<'_> {
+    pub(crate) fn read(&mut self) -> Result<Option<(&AudioSample, &[u8])>, Error> {
+        let Some(sample) = self.samples.next() else {
+            return Ok(None);
+        };
+        if Instant::now() >= self.deadline {
+            return Err(Error::Decode(coreav_decode::Error::new(
+                ErrorKind::Timeout,
+                "the audio encode took longer than its timeout",
+            )));
+        }
+        self.bytes
+            .resize(usize::try_from(sample.size).unwrap_or(usize::MAX), 0);
+        self.data
+            .read_exact_at(self.offset, &mut self.bytes)
+            .map_err(spool_read)?;
+        self.offset = self
+            .offset
+            .checked_add(u64::from(sample.size))
+            .ok_or_else(|| encoder_error("encoded audio size overflow".into()))?;
+        Ok(Some((sample, &self.bytes)))
     }
 }
 
@@ -556,7 +591,12 @@ pub fn encode<S: Source>(
     };
     let encoded = attempt(0)?;
     let lead = match (encode, encoded.samples.as_slice()) {
-        (Encode::Opus(_), [only]) if timing.two_packets_if_late && encoded.start > 0 => {
+        (Encode::Opus(_), [only])
+            if (timing.two_packets_if_late && encoded.start > 0)
+                || (timing.two_packets_if_padded
+                    && u64::from(encoded.summary.pre_skip) + encoded.summary.samples
+                        < u64::from(only.duration)) =>
+        {
             u16::try_from(only.duration)
                 .map_err(|_| encoder_error("an Opus packet's duration".into()))?
         }

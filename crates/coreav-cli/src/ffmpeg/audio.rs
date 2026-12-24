@@ -42,7 +42,10 @@ pub(super) fn plan(
         (Muxer::Mp4, AudioEncoder::Aac | AudioEncoder::Libopus)
             | (Muxer::Ipod, AudioEncoder::Aac)
             | (Muxer::Mp3 | Muxer::Mp4, AudioEncoder::Libmp3lame)
-            | (Muxer::Ogg | Muxer::Opus, AudioEncoder::Libopus)
+            | (
+                Muxer::Ogg | Muxer::Opus | Muxer::Matroska | Muxer::MatroskaAudio | Muxer::Webm,
+                AudioEncoder::Libopus
+            )
     ) {
         return Err(Refusal::not_native(
             "the selected audio encoder in this output container",
@@ -78,11 +81,14 @@ pub(super) fn plan(
             "source dispositions on an audio-only encode",
         ));
     }
-    if command.muxer != Muxer::Mp3
-        && !command.muxer.ogg()
-        && command.map_metadata == MapMetadata::Default
-        && has_unpreserved_metadata(report, stream)
-    {
+    let unpreserved = match command.muxer {
+        Muxer::Mp3 | Muxer::Ogg | Muxer::Opus => false,
+        _ if command.muxer.matroska().is_some() => {
+            report.tags_incomplete || has_tag_languages(report, stream)
+        }
+        _ => has_unpreserved_metadata(report, stream),
+    };
+    if command.map_metadata == MapMetadata::Default && unpreserved {
         return Err(Refusal::not_native(
             "source metadata on an audio-only encode",
         ));
@@ -95,6 +101,22 @@ pub(super) fn plan(
         stream: *index,
         encoder: *encoder,
     })
+}
+
+/// Whether a tag may need a language of its own in Matroska, where FFmpeg
+/// turns the end of a name such as `title-eng` into one, or the stream's
+/// language is not the three letters the writer takes.
+fn has_tag_languages(report: &Report, stream: &Stream) -> bool {
+    let suffixed = |(key, _): &(String, String)| {
+        key.rsplit_once('-').is_some_and(|(_, end)| {
+            matches!(end.len(), 2 | 3) && end.bytes().all(|b| b.is_ascii_alphabetic())
+        })
+    };
+    report.format_tags.iter().chain(&stream.tags).any(suffixed)
+        || stream.tags.iter().any(|(key, value)| {
+            key.eq_ignore_ascii_case("language")
+                && (value.len() != 3 || !value.bytes().all(|b| b.is_ascii_lowercase()))
+        })
 }
 
 pub(super) fn has_unpreserved_metadata(report: &Report, stream: &Stream) -> bool {
@@ -213,8 +235,9 @@ pub(super) fn write(
             start,
             None,
             audio::Timing {
-                trim_last_packet: command.muxer.ogg(),
+                trim_last_packet: command.muxer.ogg() || command.muxer.matroska().is_some(),
                 two_packets_if_late: command.muxer.ogg(),
+                two_packets_if_padded: command.muxer.matroska().is_some(),
             },
             &limits,
             Some(&launcher),
@@ -234,21 +257,32 @@ pub(super) fn write(
                 .map_err(crate::transcode::failure)?;
             return Ok(serde_json::Value::Null);
         }
-        if command.muxer.ogg() {
-            let (stream_tags, file_tags) = match report.streams.get(stream) {
+        let matroska = command.muxer.matroska();
+        if matroska.is_some() || command.muxer.ogg() {
+            let source = report.streams.get(stream);
+            let (stream_tags, file_tags) = match source {
                 Some(audio) if command.map_metadata == MapMetadata::Default => {
                     (audio.tags.as_slice(), report.format_tags.as_slice())
                 }
                 _ => (&[][..], &[][..]),
             };
-            encoded
-                .write_ogg(stream_tags, file_tags, deadline, out)
-                .map_err(|error| match error {
-                    coreav_transcode::Error::Remux(ExtractError::Write(kind)) if pipe => {
-                        WriteFailure::Rejected(Failure::Io(kind))
-                    }
-                    error => crate::transcode::failure(error),
-                })?;
+            match matroska {
+                Some(doc_type) => encoded.write_matroska(
+                    doc_type,
+                    source.is_some_and(super::is_default),
+                    stream_tags,
+                    file_tags,
+                    deadline,
+                    out,
+                ),
+                None => encoded.write_ogg(stream_tags, file_tags, deadline, out),
+            }
+            .map_err(|error| match error {
+                coreav_transcode::Error::Remux(ExtractError::Write(kind)) if pipe => {
+                    WriteFailure::Rejected(Failure::Io(kind))
+                }
+                error => crate::transcode::failure(error),
+            })?;
             return Ok(serde_json::Value::Null);
         }
         let file_type = if command.muxer == Muxer::Ipod {

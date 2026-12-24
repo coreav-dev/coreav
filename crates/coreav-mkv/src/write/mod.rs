@@ -11,7 +11,7 @@ mod ebml;
 mod plan;
 
 pub use codec::CodecId;
-pub use plan::{Plan, plan};
+pub use plan::{Plan, plan, plan_with_metadata};
 
 use crate::{DocType, Limits};
 
@@ -104,6 +104,29 @@ impl Default for Options {
             timestamp_scale_ns: 1_000_000,
         }
     }
+}
+
+/// What the file says about itself beside its tracks.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Metadata {
+    /// Segment title.
+    pub title: Option<String>,
+    /// Tags of the whole file and of single tracks.
+    pub tags: Vec<Tag>,
+    /// Segment Duration in nanoseconds, when it is not the greatest
+    /// presentation end of the packets.
+    pub duration_ns: Option<u64>,
+}
+
+/// One UTF-8 tag, written without a language.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tag {
+    /// Zero-based position in the track slice, or the whole file.
+    pub track: Option<usize>,
+    /// TagName, by convention in upper case.
+    pub name: String,
+    /// TagString.
+    pub value: String,
 }
 
 /// Output work and memory bounds. The parser's limits also bound a writer:

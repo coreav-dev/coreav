@@ -185,6 +185,20 @@
     "ogg_output_refuses_what_it_does_not_write",
     "short_late_audio_keeps_its_start_and_length_in_ogg"
   ],
+  "crates/coreav-cli/tests/ffmpeg_opus_matroska.rs": [
+    "a_language_tag_in_capitals_is_the_stream_language",
+    "a_last_packet_of_less_than_half_a_tick_adds_no_time",
+    "a_short_last_packet_ends_webm_output_where_it_declares",
+    "a_tag_too_large_to_read_is_refused_before_any_output",
+    "audio_shorter_than_a_packet_keeps_its_length_and_start",
+    "last_packets_of_every_length_match_the_oracle",
+    "late_audio_keeps_its_start_in_webm",
+    "matroska_audio_output_refuses_what_it_does_not_write",
+    "mp4_tags_read_unlike_the_oracle_are_refused_before_any_output",
+    "opus_alone_in_webm_and_matroska_matches_the_oracle",
+    "tags_past_the_reports_limit_are_refused_before_any_output",
+    "webm_goes_to_standard_output_whole"
+  ],
   "crates/coreav-cli/tests/ffmpeg_pcm.rs": [
     "aac_raw_output_refuses_with_exact_pinned_fallback"
   ],

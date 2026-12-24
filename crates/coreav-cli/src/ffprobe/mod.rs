@@ -256,6 +256,9 @@ pub struct Report {
     pub copy_timing: Option<CopyTiming>,
     /// The format's tags.
     pub format_tags: Vec<(String, String)>,
+    /// The file has metadata these tags leave out, such as a tag over the
+    /// reader's limits.
+    pub tags_incomplete: bool,
     /// Whether complete ISO metadata establishes supported names, absent otherwise.
     pub iso_names_supported: Option<bool>,
     /// The chapters.

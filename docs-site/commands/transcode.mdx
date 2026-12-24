@@ -14,7 +14,7 @@ The command needs an input decoder from the [build's backends](/build-features).
 
 For H.264 output from an H.264 source, the options and the summary ([`coreav.transcode/1`](https://github.com/coreav-dev/coreav/blob/main/docs/schema/transcode-v1.md)) are stable. With other source codecs, what that H.264 path does may change, while its options and summary stay the same ([measurements](https://github.com/coreav-dev/coreav/blob/main/docs/measurements/transcode.md)).
 
-For output without video, use [`coreav ffmpeg`](/commands/ffmpeg) with `-vn -c:a aac` for MP4 or M4A, `-vn -c:a libopus` for MP4 or Ogg in a `libopus` build, or a `.mp3` output for external libmp3lame encoding. `coreav transcode` itself still requires video and does not select MP3.
+For output without video, use [`coreav ffmpeg`](/commands/ffmpeg) with `-vn -c:a aac` for MP4 or M4A, `-vn -c:a libopus` for MP4, Ogg, WebM or Matroska in a `libopus` build, or a `.mp3` output for external libmp3lame encoding. `coreav transcode` itself still requires video and does not select MP3.
 
 ## Examples
 

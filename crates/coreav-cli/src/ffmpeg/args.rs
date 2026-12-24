@@ -1261,6 +1261,7 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
     if (output == "-" || output.starts_with("pipe:"))
         && !(stdout(output)
             && (command.muxer.ogg()
+                || command.muxer.matroska().is_some()
                 || matches!(command.muxer, Muxer::S16le | Muxer::F32le | Muxer::Wav))
             || output == "-" && command.muxer == Muxer::Rawvideo)
     {
@@ -1306,7 +1307,7 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
     if let Some(option) = audio_encoders.first()
         && !matches!(
             command.muxer,
-            Muxer::Mp3 | Muxer::Mp4 | Muxer::Ipod | Muxer::Opus
+            Muxer::Mp3 | Muxer::Mp4 | Muxer::Ipod | Muxer::Opus | Muxer::Webm
         )
         && !command
             .codecs

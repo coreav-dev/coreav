@@ -36,7 +36,7 @@ In a build with the `libopus` feature, such a command line can also encode one a
 
 In every build with a decoder backend, such a command line can also encode one audio stream this build decodes, mono or stereo, sampled at an AAC rate from 8 to 64 kHz, with `-c:a aac` (or `-acodec aac`), at the bit rate `-b:a` gives (16k to 512k; without it, the encoder's default), through [`coreav transcode --audio aac`](/commands/transcode). Sources can be FLAC, MP3, Opus, or AAC-LC with the `aac` feature. The encoder is FFmpeg's built-in `aac` encoder, run as a separate process: the `ffmpeg` program `COREAV_FFMPEG` names, else the one on `PATH`. A command line is refused with exit status 4 when no `ffmpeg` program is found or it has no `aac` encoder. Strict-safe mode never runs an `ffmpeg` program, so it refuses every `-c:a aac` command line with exit status 4 and nothing runs.
 
-These audio encoders also work without video: use `-vn` or select one audio stream with `-map a` or `-map 0:a:0`. AAC output can be MP4 or M4A; Opus output can be MP4 or [Ogg](#ogg-opus-output); MP3 output can also be MP4. `-b:a` and the encoder defaults are unchanged. No video decoder or video encoder runs. Audio that starts later than the file keeps that distance in MP4, M4A and Ogg. Multiple audio streams, chapters, source tags or dispositions the writer does not preserve, video encoder options and trim options are refused. On M4A, `-map_metadata -1` discards source tags. The standalone `coreav transcode` command still requires video.
+These audio encoders also work without video: use `-vn` or select one audio stream with `-map a` or `-map 0:a:0`. AAC output can be MP4 or M4A; Opus output can be MP4, [Ogg](#ogg-opus-output), or [WebM and Matroska](#opus-in-webm-and-matroska); MP3 output can also be MP4. `-b:a` and the encoder defaults are unchanged. No video decoder or video encoder runs. Audio that starts later than the file keeps that distance in every one of these outputs except `.mp3` files. Multiple audio streams, chapters, source tags or dispositions the writer does not preserve, video encoder options and trim options are refused. On M4A, `-map_metadata -1` discards source tags. The standalone `coreav transcode` command still requires video.
 
 ### Opt-in native H.264 encoding
 
@@ -69,6 +69,23 @@ coreav ffmpeg -i input.mp4 -vn -c:a libopus -b:a 64k -f ogg - > voice.ogg
 The headers, tags, pages, timing and stream fields are FFmpeg's, apart from CoreAV's name as the writer, the length and page differences below, and the input sample rate in the `OpusHead` header: CoreAV always gives 48,000, where FFmpeg gives 8,000 to 24,000 for sources of 32 kHz and below. The source's file and stream tags become comments unless `-map_metadata -1` is given. The output has the sample count that the source declares. FFmpeg writes up to one packet more when a fragmented MP4 source, an MP4 source whose audio starts late, or an Opus MP4 source without an edit list declares a shorter last packet. Audio that starts late and lasts a second or less can take one page more than FFmpeg's, because FFmpeg's single page does not keep the start.
 
 Copying a stream into Ogg, encoding from standard input, `-ss`, `-t`, `-to`, another sample rate or channel count, chapters and several audio streams are not native.
+
+### Opus in WebM and Matroska
+
+In a build with the `libopus` feature, one audio stream can be encoded alone into `.webm`, `.mka`, `.mkv`, `-f webm` or `-f matroska`, or to standard output with `-`, `pipe:` or `pipe:1`:
+
+```sh
+coreav ffmpeg -i input.mp4 -vn voice.webm
+coreav ffmpeg -i input.mp4 -c:a libopus voice.mka
+```
+
+WebM uses libopus without `-c:a`; Matroska needs `-c:a libopus`, because FFmpeg's default there is Vorbis. `.mka` takes only the audio. For the others, use `-vn` or an audio `-map` when the input has video.
+
+The packet times, end trimming, stream fields, titles and tags that `ffprobe` reads are the same as from FFmpeg's file, apart from CoreAV's name as the writer and the longer last packet FFmpeg writes for the MP4 sources named under [Ogg Opus output](#ogg-opus-output). `-map_metadata -1` leaves the source's titles, tags and language out. Standard output holds the same bytes as a file, so it states the encoded duration, which FFmpeg cannot write into a pipe.
+
+Audio shorter than 13.5 ms keeps its length, where FFmpeg's file plays 13.5 ms.
+
+Source dispositions other than the default one, tag names that end in a language (`title-eng`), and the options listed under [Ogg Opus output](#ogg-opus-output) are not native. Without `-map_metadata -1`, neither are source tags over 1 MiB, nested Matroska tags that take more than 16 MiB, MP4 tags stored inside a track, or MP4 tags with several values.
 
 ### MP3 output
 
