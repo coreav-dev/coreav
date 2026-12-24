@@ -34,7 +34,7 @@ use coreav_isobmff_write::mux::{
 };
 use coreav_isobmff_write::{
     AudioReplacement, AudioSample, BoxDropReason, ExtractError, MatroskaRemuxError,
-    MatroskaRemuxOptions, MatroskaRemuxSummary, RemuxOptions, RemuxSummary, Replacement,
+    MatroskaRemuxOptions, MatroskaRemuxSummary, OwnEnd, RemuxOptions, RemuxSummary, Replacement,
     ReplacementSample, Replacements, remux_matroska, remux_matroska_replacing, remux_mp4,
     remux_mp4_replacing,
 };
@@ -93,7 +93,7 @@ impl Own {
                 height: self.height,
                 samples: &self.samples,
                 last_duration: self.last_duration,
-                trim_end: false,
+                own_timeline: None,
                 data: SliceSource::new(&self.data),
             }),
             audio: None,
@@ -587,6 +587,67 @@ fn the_source_edits_own_gap_is_kept() {
     let (_, out) = replaced(&source, &own).unwrap();
     assert_eq!(probe_out(&out).timescale, 1000);
     assert_same_presentation(&source, &own);
+}
+
+/// Samples on the output's own timeline: the source's edit list does not
+/// move or lengthen them, only shortens them when asked to, and the time
+/// before the first frame is an empty edit.
+#[test]
+fn a_replacement_on_its_own_timeline_leaves_the_source_edits() {
+    let long = (vec![(500, -1), (2000, 512)], OwnEnd::LastFrame, None);
+    let none = (vec![], OwnEnd::SourceEdit, None);
+    let short = (vec![(500, 512)], OwnEnd::LastFrame, None);
+    let shortened = (vec![(500, 512)], OwnEnd::SourceEdit, Some(6400));
+    for (edits, own_end, shortened_to) in [long, none, short, shortened] {
+        let source = offset_movie(edits);
+        let mut own = own_samples(&source, 0);
+        let first = own.samples.iter().map(|s| s.presentation_time).min();
+        let last = own.samples.iter().map(|s| s.presentation_time).max();
+        let (first, last) = (first.unwrap(), last.unwrap());
+        for (start, expected) in [(0, true), (700, true), (-1, false)] {
+            for s in &mut own.samples {
+                s.decode_time += start - first;
+                s.presentation_time += start - first;
+            }
+            let mut replacements = own.replacement();
+            replacements.video.as_mut().unwrap().own_timeline = Some(own_end);
+            let mut out = Vec::new();
+            let result = remux_mp4_replacing(
+                SliceSource::new(&source),
+                &Limits::default(),
+                &Allowlist::default(),
+                &RemuxOptions::default(),
+                replacements,
+                &mut out,
+            );
+            for s in &mut own.samples {
+                s.decode_time -= start - first;
+                s.presentation_time -= start - first;
+            }
+            assert_eq!(result.is_ok(), expected, "{start}: {result:?}");
+            if !expected {
+                assert!(out.is_empty());
+                continue;
+            }
+            let movie = probe_out(&out);
+            let track = &movie.tracks[0];
+            let scale = i128::from(track.timescale);
+            let times: Vec<_> = presentation(&out, &movie, 0)
+                .into_iter()
+                .map(|(time, _)| time.unwrap())
+                .collect();
+            let earliest = times
+                .into_iter()
+                .reduce(|a, b| if b.checked_lt(a).unwrap() { b } else { a });
+            assert_eq!(earliest, Some(Rational::from_int(i128::from(start))));
+            let EditList::Simple { empty, segment, .. } = track.edit_list else {
+                panic!("{:?}", track.edit_list);
+            };
+            let ticks = i128::from(empty + segment) * scale / i128::from(movie.timescale);
+            let end = start + last - first + i64::from(own.last_duration);
+            assert_eq!(ticks, i128::from(shortened_to.unwrap_or(end)));
+        }
+    }
 }
 
 #[test]

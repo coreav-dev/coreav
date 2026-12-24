@@ -35,6 +35,7 @@ mod jpeg;
 mod mkv;
 mod mp4;
 mod png;
+mod restart;
 mod select;
 mod skip;
 
