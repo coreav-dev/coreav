@@ -1,0 +1,379 @@
+//! One copied video stream beside one audio stream encoded with aac,
+//! against the pinned FFmpeg. The audio sources are lossless, so both
+//! programs hand their encoder the same samples.
+#![cfg(all(feature = "native-h264", any(target_os = "linux", target_os = "macos")))]
+#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
+
+#[path = "../../../test-support/oracle.rs"]
+mod test_oracle;
+
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const SENTINEL: &[u8] = b"preserve the complete destination";
+const SHAPE: [&str; 4] = ["-c:v", "copy", "-c:a", "aac"];
+
+struct Files(PathBuf);
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn policy() -> Vec<&'static str> {
+    include_str!("../../../scripts/oracle-audio-args.txt")
+        .split_whitespace()
+        .collect()
+}
+
+fn oracle(args: &[&str]) {
+    let output = Command::new(test_oracle::require().ffmpeg())
+        .args(["-nostdin", "-v", "error", "-y"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{args:?}: {output:?}");
+}
+
+/// What a file holds, less the names of the programs that wrote it.
+#[derive(Debug, PartialEq)]
+struct Listing {
+    streams: Vec<Value>,
+    format: Value,
+    packets: Vec<Value>,
+}
+
+impl Files {
+    fn new(name: &str) -> Self {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("copied-video-{name}-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self, name: &str) -> String {
+        self.0.join(name).to_str().unwrap().to_owned()
+    }
+
+    /// H.264 video with B-frames and FLAC audio, each starting at its delay.
+    fn make(&self, name: &str, size: &str, rate: &str, delays: [&str; 2], extra: &[&str]) {
+        let video = format!("testsrc2=size={size}:rate=25:duration=0.8");
+        let audio = format!("sine=frequency=523:sample_rate={rate}:duration=0.7");
+        let path = self.path(name);
+        let mut args = Vec::new();
+        for (delay, source) in delays.iter().zip([&video, &audio]) {
+            args.extend(["-itsoffset", delay, "-f", "lavfi"]);
+            args.extend(policy());
+            args.extend(["-i", source]);
+        }
+        args.extend(["-map", "0", "-map", "1", "-c:v", "libx264"]);
+        args.extend(["-threads:v", "1", "-pix_fmt", "yuv420p", "-bf", "2"]);
+        args.extend(["-c:a", "flac", "-strict", "-2"]);
+        args.extend(["-movie_timescale", "1000"]);
+        args.extend(extra);
+        args.push(&path);
+        oracle(&args);
+    }
+
+    fn command(&self, inputs: &[&str], options: &[&str], output: &str) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_coreav"));
+        command.args(["ffmpeg", "-y"]);
+        for name in inputs {
+            command.args(["-i", &self.path(name)]);
+        }
+        command
+            .args(options)
+            .arg(self.path(output))
+            .env("COREAV_FFMPEG", test_oracle::require().ffmpeg())
+            .env("COREAV_FALLBACK", "/nonexistent/no-whole-command-fallback")
+            .env_remove("COREAV_FALLBACK_ACTIVE")
+            .env_remove("COREAV_STRICT_SAFE");
+        command
+    }
+
+    fn native(&self, inputs: &[&str], options: &[&str], output: &str) -> Output {
+        self.command(inputs, options, output).output().unwrap()
+    }
+
+    fn listing(&self, name: &str) -> Listing {
+        let output = Command::new(test_oracle::require().ffprobe())
+            .args(["-v", "error"])
+            .args(policy())
+            .args(["-show_streams", "-show_format", "-show_packets"])
+            .args(["-show_data_hash", "md5", "-of", "json", &self.path(name)])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let mut document: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let clean = |object: &mut Value, names: &[&str]| {
+            for name in names {
+                object.as_object_mut().unwrap().remove(*name);
+            }
+            if let Some(tags) = object.get_mut("tags").and_then(Value::as_object_mut) {
+                for name in [
+                    "encoder",
+                    "major_brand",
+                    "minor_version",
+                    "compatible_brands",
+                ] {
+                    tags.remove(name);
+                }
+            }
+        };
+        let list = |document: &mut Value, name: &str| -> Vec<Value> {
+            document[name].as_array_mut().unwrap().drain(..).collect()
+        };
+        let mut streams = list(&mut document, "streams");
+        for stream in &mut streams {
+            clean(stream, &["bit_rate"]);
+        }
+        let mut packets = list(&mut document, "packets");
+        for packet in &mut packets {
+            clean(packet, &["pos"]);
+        }
+        let mut format = document["format"].take();
+        clean(&mut format, &["filename", "size", "bit_rate"]);
+        Listing {
+            streams,
+            format,
+            packets,
+        }
+    }
+
+    /// Both programs' outputs of one command.
+    fn both(&self, inputs: &[&str], options: &[&str]) -> [Listing; 2] {
+        let result = self.native(inputs, options, "native.mp4");
+        assert!(
+            result.status.success(),
+            "{inputs:?} {options:?}: {result:?}"
+        );
+        let paths: Vec<String> = inputs.iter().map(|name| self.path(name)).collect();
+        let output = self.path("oracle.mp4");
+        let mut args = Vec::new();
+        for path in &paths {
+            args.extend(policy());
+            args.extend(["-i", path]);
+        }
+        args.extend(options);
+        args.push(&output);
+        oracle(&args);
+        [self.listing("native.mp4"), self.listing("oracle.mp4")]
+    }
+
+    fn refused(&self, inputs: &[&str], options: &[&str], why: &str) {
+        let output = self.path("refused.mp4");
+        std::fs::write(&output, SENTINEL).unwrap();
+        let before = self.names();
+        let result = self.native(inputs, options, "refused.mp4");
+        assert_eq!(result.status.code(), Some(4), "{inputs:?} {options:?}");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains(why), "{inputs:?} {options:?}: {stderr}");
+        assert_eq!(std::fs::read(output).unwrap(), SENTINEL);
+        assert_eq!(self.names(), before);
+    }
+
+    fn names(&self) -> Vec<std::ffi::OsString> {
+        let mut names: Vec<_> = std::fs::read_dir(&self.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+fn with<'a>(before: &[&'a str], after: &[&'a str]) -> Vec<&'a str> {
+    [before, &SHAPE[..], after].concat()
+}
+
+#[test]
+fn copied_video_beside_encoded_audio_matches_the_oracle() {
+    let files = Files::new("matches");
+    let tags = ["-metadata", "title=First", "-metadata:s:a", "language=kor"];
+    files.make("first.mp4", "64x48", "48000", ["0", "0"], &tags);
+    files.make("second.mp4", "96x64", "44100", ["0", "0"], &[]);
+    files.make("late-video.mp4", "64x48", "48000", ["0.4", "0"], &[]);
+    files.make(
+        "timecode.mp4",
+        "64x48",
+        "22050",
+        ["0", "0"],
+        &["-timecode", "01:00:00:00"],
+    );
+    let one = ["-map", "0:v:0", "-map", "0:a:0"];
+    for (inputs, options) in [
+        (&["first.mp4"][..], with(&[], &[])),
+        (&["first.mp4"], vec!["-c:v", "copy"]),
+        (&["first.mp4"], vec!["-c", "copy", "-c:a", "aac"]),
+        (
+            &["first.mp4"],
+            with(&one, &["-b:a", "96k", "-movflags", "+faststart"]),
+        ),
+        (&["first.mp4"], with(&["-map", "0:a", "-map", "0:v"], &[])),
+        (&["second.mp4"], with(&[], &["-ar", "44100", "-ac", "1"])),
+        (&["late-video.mp4"], with(&[], &[])),
+        (&["timecode.mp4"], with(&[], &[])),
+        (&["first.mp4", "first.mp4"], with(&[], &[])),
+        // The larger video is the second input's, the audio the first's.
+        (&["first.mp4", "second.mp4"], with(&[], &[])),
+        (&["first.mp4", "second.mp4"], with(&one, &[])),
+        (
+            &["first.mp4", "second.mp4"],
+            with(&["-map", "0:v:0", "-map", "1:a:0"], &[]),
+        ),
+        (
+            &["second.mp4", "late-video.mp4", "first.mp4"],
+            with(&["-map", "1:v:0", "-map", "2:a:0"], &["-b:a", "64k"]),
+        ),
+    ] {
+        let [native, pinned] = files.both(inputs, &options);
+        assert_eq!(native, pinned, "{inputs:?} {options:?}");
+    }
+}
+
+/// FFmpeg presents the encoder's delay as sound before audio that starts
+/// late, and so states an earlier start. CoreAV keeps the source's start
+/// (`docs/design/transcode.md`).
+#[test]
+fn late_audio_beside_copied_video_starts_at_its_own_time() {
+    let files = Files::new("late");
+    files.make("late.mp4", "64x48", "48000", ["0", "0.4"], &[]);
+    let [native, pinned] = files.both(&["late.mp4"], &SHAPE);
+    let start = |listing: &Listing| listing.streams[1]["start_pts"].as_i64().unwrap();
+    assert_eq!(start(&native), 19_200);
+    assert_eq!(start(&pinned), 19_200 - 1_024);
+    assert_eq!(native.streams[0], pinned.streams[0]);
+    // The coded packets and their times are FFmpeg's.
+    let packets = |listing: &Listing| -> Vec<[Value; 5]> {
+        let field = |packet: &Value, name: &str| packet[name].clone();
+        listing
+            .packets
+            .iter()
+            .map(|packet| {
+                ["stream_index", "pts", "dts", "duration", "data_hash"]
+                    .map(|name| field(packet, name))
+            })
+            .collect()
+    };
+    assert_eq!(packets(&native), packets(&pinned));
+}
+
+#[test]
+fn copied_video_beside_encoded_audio_refuses_what_would_differ() {
+    let files = Files::new("refusals");
+    files.make("plain.mp4", "64x48", "48000", ["0", "0"], &[]);
+    files.make(
+        "named.mp4",
+        "64x48",
+        "48000",
+        ["0", "0"],
+        &["-metadata:s:a", "handler_name=Commentary"],
+    );
+    files.make(
+        "forced.mp4",
+        "64x48",
+        "48000",
+        ["0", "0"],
+        &["-disposition:a", "default+visual_impaired"],
+    );
+    files.make("fast.mp4", "64x48", "96000", ["0", "0"], &[]);
+    files.make(
+        "fragments.mp4",
+        "64x48",
+        "48000",
+        ["0", "0"],
+        &["-movflags", "frag_keyframe+empty_moov"],
+    );
+    files.make(
+        "clock.mp4",
+        "96x64",
+        "48000",
+        ["0", "0"],
+        &["-movie_timescale", "600"],
+    );
+    files.make("quiet.mp4", "64x48", "48000", ["0", "0"], &[]);
+    // FFmpeg's muxer marks the first track of each type, so clear the flag
+    // in the track headers.
+    let mut bytes = std::fs::read(files.path("quiet.mp4")).unwrap();
+    let tracks: Vec<usize> = (0..bytes.len() - 4)
+        .filter(|at| &bytes[*at..at + 4] == b"tkhd")
+        .collect();
+    assert_eq!(tracks.len(), 2);
+    for at in tracks {
+        bytes[at + 7] &= !1;
+    }
+    std::fs::write(files.path("quiet.mp4"), bytes).unwrap();
+    let chapters = files.path("chapters.txt");
+    std::fs::write(
+        &chapters,
+        ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=300\ntitle=one\n",
+    )
+    .unwrap();
+    oracle(&[
+        "-i",
+        &files.path("plain.mp4"),
+        "-i",
+        &chapters,
+        "-map",
+        "0",
+        "-map_chapters",
+        "1",
+        "-c",
+        "copy",
+        "-strict",
+        "-2",
+        &files.path("chapters.mp4"),
+    ]);
+
+    for (inputs, options, why) in [
+        (&["named.mp4"][..], with(&[], &[]), "source metadata"),
+        (&["forced.mp4"], with(&[], &[]), "source dispositions"),
+        (&["fast.mp4"], with(&[], &[]), "8 to 64 kHz"),
+        (&["fragments.mp4"], with(&[], &[]), "fragmented"),
+        (&["quiet.mp4"], with(&[], &[]), "default disposition"),
+        (&["chapters.mp4"], with(&[], &[]), "chapters"),
+        (&["plain.mp4", "chapters.mp4"], with(&[], &[]), "chapters"),
+        (
+            &["plain.mp4", "clock.mp4"],
+            with(&[], &[]),
+            "equal movie timescales",
+        ),
+        (&["plain.mp4"], with(&[], &["-t", "0.2"]), "trimming"),
+        (&["plain.mp4"], with(&[], &["-ss", "0.2"]), "trimming"),
+        (
+            &["plain.mp4"],
+            with(&[], &["-crf", "30"]),
+            "video encoder options",
+        ),
+        (&["plain.mp4"], with(&[], &["-ar", "44100"]), "-ar"),
+        (
+            &["plain.mp4"],
+            with(&[], &["-b:a", "fast"]),
+            "audio bit rate",
+        ),
+    ] {
+        files.refused(inputs, &options, why);
+    }
+
+    let output = files.path("refused.mp4");
+    let before = files.names();
+    for options in [&SHAPE[..], &["-c:v", "copy"]] {
+        let mut strict = files.command(&["plain.mp4"], options, "refused.mp4");
+        let result = strict.env("COREAV_STRICT_SAFE", "1").output().unwrap();
+        assert_eq!(result.status.code(), Some(4), "{result:?}");
+        assert!(result.stdout.is_empty());
+        assert_eq!(std::fs::read(&output).unwrap(), SENTINEL);
+        assert_eq!(files.names(), before);
+    }
+
+    let source = std::fs::read(files.path("plain.mp4")).unwrap();
+    let mapped = with(&["-map", "0:v", "-map", "0:a"], &[]);
+    std::fs::write(files.path("twin.mp4"), &source).unwrap();
+    for inputs in [&["plain.mp4"][..], &["twin.mp4", "plain.mp4"]] {
+        let result = files.native(inputs, &mapped, "plain.mp4");
+        assert_eq!(result.status.code(), Some(2), "{result:?}");
+        assert_eq!(std::fs::read(files.path("plain.mp4")).unwrap(), source);
+    }
+}

@@ -170,6 +170,11 @@
     "short_transport_outputs_keep_the_qualified_three_sample_boundary",
     "unqualified_transport_options_and_sources_preserve_destinations_and_fallback"
   ],
+  "crates/coreav-cli/tests/ffmpeg_copied_video.rs": [
+    "copied_video_beside_encoded_audio_matches_the_oracle",
+    "copied_video_beside_encoded_audio_refuses_what_would_differ",
+    "late_audio_beside_copied_video_starts_at_its_own_time"
+  ],
   "crates/coreav-cli/tests/ffmpeg_inputs.rs": [
     "an_automatic_copy_above_a_limit_goes_to_the_fallback",
     "automatic_copies_take_the_streams_the_oracle_takes",

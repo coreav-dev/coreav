@@ -572,11 +572,6 @@ fn several_inputs_refuse_what_would_differ() {
     }
     // The larger video wins although only the other input's is the default.
     inputs.refused(&["small.mp4", "plain.mp4"], &COPY, "default disposition");
-    inputs.refused(
-        &["small.mp4", "large.mp4"],
-        &["-c:v", "copy", "-c:a", "aac"],
-        "not supported",
-    );
 
     let before = std::fs::read(inputs.path("large.mp4")).unwrap();
     for options in [&COPY[..], &["-map", "0", "-c:v", "libx264", "-c:a", "aac"]] {
