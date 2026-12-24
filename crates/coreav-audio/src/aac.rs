@@ -98,8 +98,8 @@ impl AacDecoder {
 
     /// Takes what this decoder lacks of the packets passed over from
     /// `before`, the state they left.
-    pub(crate) fn take_over(&mut self, before: &coreav_aac::CouplingOverlaps) {
-        self.decoder.take_over(before);
+    pub(crate) fn take_over(&mut self, before: &coreav_aac::CouplingOverlaps) -> Result<(), Error> {
+        self.decoder.take_over(before).map_err(convert)
     }
 
     /// The state that packets after the next can need.
@@ -124,7 +124,7 @@ impl AacDecoder {
 }
 
 /// The crate's error for a packet's or a configuration's.
-fn convert(error: coreav_aac::Error) -> Error {
+pub(crate) fn convert(error: coreav_aac::Error) -> Error {
     match error {
         coreav_aac::Error::Invalid(what) => Error::Invalid(what),
         coreav_aac::Error::Unsupported(what) => Error::Unsupported(what),

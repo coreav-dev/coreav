@@ -78,11 +78,14 @@ struct History {
 impl History {
     /// Takes what it lacks of the packets passed over from `before`, which
     /// they left.
-    fn take_over(&mut self, before: &Self) {
+    fn take_over(&mut self, before: &Self) -> Result<(), Error> {
         #[cfg(feature = "aac")]
-        self.coupling.take_over(&before.coupling);
+        self.coupling
+            .take_over(&before.coupling)
+            .map_err(crate::aac::convert)?;
         #[cfg(not(feature = "aac"))]
         let _ = before;
+        Ok(())
     }
 }
 
@@ -274,19 +277,25 @@ impl Worker {
 
     /// Takes what this decoder lacks of the packets passed over from
     /// `before`, which they left.
-    fn take_over(&mut self, before: &History) {
+    fn take_over(&mut self, before: &History) -> Result<(), Error> {
         #[cfg(feature = "aac")]
         if let Decoder::Aac(decoder) = &mut self.decoder {
-            decoder.take_over(&before.coupling);
+            decoder.take_over(&before.coupling)?;
         }
         #[cfg(not(feature = "aac"))]
         let _ = before;
+        Ok(())
     }
 
     /// Decodes `job`'s packets, after its priming ones and with what
     /// `before`, which the job before left, adds to them. Without it,
     /// stops at a packet that needs it ([`Done::after`]).
-    fn run(&mut self, job: Job, before: Option<&History>, scratch: &mut Vec<u8>) -> Done {
+    fn run(
+        &mut self,
+        job: Job,
+        before: Option<&History>,
+        scratch: &mut Vec<u8>,
+    ) -> Result<Done, Error> {
         self.reset(job.position);
         for pending in &job.prime {
             let _ = self.decode(&pending.data, scratch, 0);
@@ -295,7 +304,7 @@ impl Worker {
             self.pass_over();
         }
         if let Some(before) = before {
-            self.take_over(before);
+            self.take_over(before)?;
         }
         let mut bytes = Vec::new();
         let mut results = Vec::with_capacity(job.packets.len());
@@ -307,12 +316,12 @@ impl Worker {
             }
             results.push((result, bytes.len()));
         }
-        Done {
+        Ok(Done {
             after: self.history(),
             job,
             bytes,
             results,
-        }
+        })
     }
 
     /// The samples per channel every packet decodes to, for a codec whose
@@ -483,7 +492,10 @@ impl<'scope> Pool<'scope> {
                         let Ok(job) = job else {
                             break;
                         };
-                        let done = worker.run(job, None, &mut scratch);
+                        // The guard reports the error.
+                        let Ok(done) = worker.run(job, None, &mut scratch) else {
+                            return;
+                        };
                         if finished.send(Message::Done(Box::new(done))).is_err() {
                             break;
                         }
@@ -1337,9 +1349,9 @@ fn commit_ready(pool: &mut Pool<'_>, out: &mut Output, sink: &mut dyn Sink) -> R
         pool.in_flight = pool.in_flight.saturating_sub(done.job.cost);
         if done.results.len() < done.job.packets.len() {
             let before = Some(&pool.history);
-            done = pool.worker.run(done.job, before, &mut done.bytes);
+            done = pool.worker.run(done.job, before, &mut done.bytes)?;
         } else {
-            done.after.take_over(&pool.history);
+            done.after.take_over(&pool.history)?;
         }
         pool.history = done.after;
         let mut start = 0;

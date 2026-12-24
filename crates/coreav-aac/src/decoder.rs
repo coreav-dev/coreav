@@ -78,7 +78,7 @@ struct Cce {
 /// the state after a frame that can come from frames long before it.
 #[derive(Clone)]
 pub struct CouplingOverlaps {
-    /// The overlaps set so far; the others are silent.
+    /// The overlaps set so far, of one frame length; the others are silent.
     overlaps: Vec<Overlap>,
     /// The channels, a bit each, whose overlap is that of a decode from the
     /// start of the stream. The overlap of any other is silent here.
@@ -97,8 +97,12 @@ impl Default for CouplingOverlaps {
 
 impl CouplingOverlaps {
     /// Takes the overlaps it does not know from `before`, the state after
-    /// the frames before the ones it knows.
-    pub fn take_over(&mut self, before: &Self) {
+    /// the frames before the ones it knows. Overlaps of another frame length
+    /// are an error and change nothing.
+    pub fn take_over(&mut self, before: &Self) -> Result<(), Error> {
+        if let Some(own) = self.overlaps.first() {
+            before.check(own.frame_length())?;
+        }
         for (i, overlap) in before.overlaps.iter().enumerate() {
             if self.overlaps.len() <= i {
                 let mut silent = overlap.clone();
@@ -112,6 +116,17 @@ impl CouplingOverlaps {
             }
         }
         self.known |= before.known;
+        Ok(())
+    }
+
+    /// Fails if there are overlaps of another length than `frame`.
+    fn check(&self, frame: usize) -> Result<(), Error> {
+        match self.overlaps.first() {
+            Some(overlap) if overlap.frame_length() != frame => {
+                Err(Error::Invalid("coupling overlaps of another frame length"))
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -213,9 +228,12 @@ impl Decoder {
     }
 
     /// Takes the overlaps this decoder does not know ([`Decoder::pass_over`])
-    /// from `before`, as the frames passed over left them.
-    pub fn take_over(&mut self, before: &CouplingOverlaps) {
-        self.coupling.take_over(before);
+    /// from `before`, as the frames passed over left them. Overlaps of
+    /// another frame length than [`Config::frame_length`] are an error and
+    /// change nothing.
+    pub fn take_over(&mut self, before: &CouplingOverlaps) -> Result<(), Error> {
+        before.check(self.config.frame_length())?;
+        self.coupling.take_over(before)
     }
 
     /// Sets the stream position of the next packet decoded (0 for the

@@ -492,6 +492,63 @@ fn threads_write_the_same_bytes_when_coupling_channels_come_and_go() {
     }
 }
 
+/// A decoder takes coupling overlaps only of its own frame length: others
+/// leave it as it was, and the right ones then continue the stream.
+#[test]
+fn coupling_overlaps_of_another_frame_length_are_refused() {
+    use coreav_aac::{Config, Decoder, Error};
+    let limits = coreav_aac::Limits::default();
+    let long = config(2, 1);
+    let mut short = long.clone();
+    short[1] |= 4; // frameLengthFlag
+    let [long, short] = [long, short].map(|c| Config::parse(&c, &limits).unwrap());
+    assert_eq!([long.frame_length(), short.frame_length()], [1024, 960]);
+    let frames = coupled_stream(40, 1);
+    let decode = |config: &Config| {
+        let mut decoder = Decoder::new(config);
+        let mut out = vec![0.0; config.frame_length()];
+        for frame in &frames {
+            decoder.decode(frame, &mut out).unwrap();
+        }
+        (decoder, out)
+    };
+    let plain = frame(&mut Rng(1), 1, false, false);
+    let last = frames
+        .iter()
+        .rfind(|&frame| {
+            let mut decoder = Decoder::new(&long);
+            let mut out = vec![0.0; 1024];
+            decoder.decode(&plain, &mut out).unwrap();
+            decoder.pass_over();
+            decoder.decode(frame, &mut out) == Err(Error::PassedOver)
+        })
+        .unwrap();
+    let refused = Err(Error::Invalid("coupling overlaps of another frame length"));
+    for (own, other) in [(&long, &short), (&short, &long)] {
+        let (mut whole, mut expected) = decode(own);
+        let (before, mut out) = decode(own);
+        let wrong = decode(other).0;
+        let mut part = Decoder::new(own);
+        part.decode(&plain, &mut out).unwrap();
+        part.pass_over();
+        assert_eq!(part.take_over(wrong.coupling()), refused);
+        assert_eq!(part.decode(last, &mut out), Err(Error::PassedOver));
+        let mut merged = before.coupling().clone();
+        assert_eq!(merged.take_over(wrong.coupling()), refused);
+
+        part.reset();
+        part.set_position(40);
+        whole.set_position(40);
+        part.decode(&plain, &mut out).unwrap();
+        whole.decode(&plain, &mut expected).unwrap();
+        part.pass_over();
+        assert_eq!(part.take_over(&merged), Ok(()));
+        part.decode(last, &mut out).unwrap();
+        whole.decode(last, &mut expected).unwrap();
+        assert!(out == expected);
+    }
+}
+
 /// A sink that wants part of the output gets those samples of a whole
 /// decode: from a frame's first sample, its last, and around a damaged
 /// packet, on one thread, on several, and converted.
