@@ -3764,9 +3764,8 @@ mod tests {
     fn intra_references_match_every_block_of_a_picture_decoded_in_order() -> Result<()> {
         let (width, height) = (48, 40);
         let z_order = |x: usize, y: usize| {
-            (0..2).fold(0, |z, bit| {
-                z | (x / 4 >> bit & 1) << (2 * bit) | (y / 4 >> bit & 1) << (2 * bit + 1)
-            })
+            let [x, y] = [x / 4, y / 4];
+            (x & 1) | ((y & 1) << 1) | ((x & 2) << 1) | ((y & 2) << 2)
         };
         for (columns, rows, constrained) in [
             (1, 1, false),
@@ -3825,7 +3824,8 @@ mod tests {
                         rows: super::super::rows::SampleRows::full(),
                         lists: Default::default(),
                     };
-                    for component in 0..if side == 4 { 1 } else { 3 } {
+                    let components = if side == 4 { 1 } else { 3 };
+                    for (component, plane) in planes.iter().enumerate().take(components) {
                         let scale = if component == 0 { 1 } else { 2 };
                         let (side, x, y) = (side / scale, x / scale, y / scale);
                         let left = x.checked_sub(1);
@@ -3844,7 +3844,7 @@ mod tests {
                                             !constrained || cell.mode().is_some()
                                         }) =>
                                     {
-                                        Some(planes[component][y * (width / scale) + x])
+                                        Some(plane[y * (width / scale) + x])
                                     }
                                     _ => None,
                                 })
