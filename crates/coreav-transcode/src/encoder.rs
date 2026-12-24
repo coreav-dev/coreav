@@ -30,7 +30,6 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, ExitStatus};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -759,8 +758,6 @@ struct Shared {
     stderr: Mutex<Vec<u8>>,
     /// How the encoder ended, once its keeper has reaped it.
     exit: Mutex<Option<Exit>>,
-    /// The encoder's standard output has ended.
-    output_ended: AtomicBool,
     _keep_alive: Option<Arc<dyn Send + Sync>>,
 }
 
@@ -1591,7 +1588,6 @@ fn exit_error(name: &str, status: ExitStatus) -> Error {
 /// and only then reaps it, so the group's id cannot have been reused, and
 /// records how it ended ([`Shared::ended`]), which stops the session.
 fn keep(mut child: Child, deadline: Instant, orders: &Receiver<()>, shared: &Shared) {
-    let mut output_ended_at = None;
     let mut stopped_at = None;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1602,7 +1598,7 @@ fn keep(mut child: Child, deadline: Instant, orders: &Receiver<()>, shared: &Sha
             Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {}
         }
-        if has_exited(&mut child, shared, &mut output_ended_at) {
+        if exec::has_exited(&mut child) {
             // What is left of the group (a process that inherited the
             // pipes) ends with it.
             exec::kill_group(&child);
@@ -1642,31 +1638,6 @@ fn killed(status: ExitStatus) -> bool {
 #[cfg(not(unix))]
 fn killed(_: ExitStatus) -> bool {
     true
-}
-
-/// Whether the encoder has exited, left unreaped (Linux's `waitid` with
-/// `WNOWAIT`).
-#[cfg(target_os = "linux")]
-fn has_exited(child: &mut Child, _: &Shared, _: &mut Option<Instant>) -> bool {
-    exec::has_exited(child)
-}
-
-/// How long an encoder may run on after its output ended, where its exit
-/// cannot be seen without reaping it.
-#[cfg(not(target_os = "linux"))]
-const EXIT_GRACE: Duration = Duration::from_millis(500);
-
-/// Elsewhere an exit cannot be seen without reaping the process, which
-/// would let its group's id be reused before the group is killed. So an
-/// encoder counts as exited [`EXIT_GRACE`] after its output ended: it is
-/// then killed with its group and reaped, and one that had exited keeps its
-/// own status.
-#[cfg(not(target_os = "linux"))]
-fn has_exited(_: &mut Child, shared: &Shared, since: &mut Option<Instant>) -> bool {
-    if !shared.output_ended.load(Ordering::SeqCst) {
-        return false;
-    }
-    since.get_or_insert_with(Instant::now).elapsed() >= EXIT_GRACE
 }
 
 /// One write to the encoder's input: bytes, or a frame's planes packed
@@ -1860,7 +1831,6 @@ fn read_output<S: Sink>(
             }
         }
     };
-    shared.output_ended.store(true, Ordering::SeqCst);
     (sink, result)
 }
 

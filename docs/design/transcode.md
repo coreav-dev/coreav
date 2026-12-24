@@ -257,22 +257,25 @@ same rule (`decode.md`, "The FFmpeg fallback").
   pages"). 8-bit input and `ffmpeg` keep them. It runs in its own process group with a
   cleared environment, and is killed with its group at the deadline, on an
   error, or when the transcode is dropped. Its keeper looks every 20 ms
-  whether it has exited (Linux's `waitid` with `WNOWAIT`, which leaves it
+  whether it has exited (`waitid` with `WNOWAIT`, which leaves it
   unreaped); when it has, the keeper kills what is left of its group,
   reaps it and ends the session at once with its status, so neither an
   encoder that fails early nor a process that inherited its pipes holds
-  the transcode until the deadline. On other Unix systems an exit cannot be
-  seen without reaping, which would let the group's id be reused before
-  the kill: there the encoder counts as exited 0.5 s after its output
-  ended, and is then killed with its group and reaped (one that had
-  exited keeps its own status). Reaching the CPU limit is a `SIGKILL` (the
+  the transcode until the deadline. Killing before reaping keeps the
+  group's id from being reused in between. A `waitid` error does not count
+  as an exit. So when the host program reaps the encoder itself or ignores
+  `SIGCHLD`, the keeper never sees the exit, and the transcode fails at its
+  deadline. Systems other than Unix have no
+  process groups: there only the encoder itself is waited for and killed.
+  Reaching the CPU limit is a `SIGKILL` (the
   limit is both soft and hard), reported as the encoder's failure like any
   other signal. Like the decode worker, this gives crash isolation and
   resource bounds, not confinement (seccomp and namespaces are the stage 5
   server-hardening item): a process the encoder starts in a session or
   group of its own (`setsid`) is outside the group kill, and only the
   `RLIMIT_CPU` it inherited bounds it; the transcode still ends at its
-  deadline.
+  deadline. Known limitation: on macOS a process that forks constantly can,
+  rarely, escape the group kill.
 - **Rate control and timestamps.** Frames are written in presentation
   order, each with its source presentation time, as FFmpeg hands libx264
   the decoded frames' own times when it reads the source itself; the
@@ -972,8 +975,21 @@ own writer adapter.
 encoder defaults are the same as for video transcodes. The standalone
 `coreav transcode` command still requires video.
 
+The output starts at the input's start time, the time its first audio or
+video stream starts, selected or not, or a subtitle or data stream less than
+a second before it, as with `ffmpeg`. Audio that starts later keeps the
+rest of its delay as an empty edit in MP4 and M4A, before the edit that
+removes the encoder's delay, so the first sample is presented at its own
+time. FFmpeg presents the encoder's delay as sound there and states a start
+earlier by it. An MP3 file has no start, so its first sample is the audio's.
+No silence is encoded for a leading empty edit. Where the edits after it
+present nothing, the encode is refused, because the delay can be hours long.
+Several empty edits are the exception when the edits after them present none
+of the first 64 packets, or begin inside one: their silence is the whole
+output.
+
 Commands selecting other streams beside the encoded audio, multiple audio
-streams, delayed source audio, video encoder settings, trim options, chapters or source metadata
+streams, video encoder settings, trim options, chapters or source metadata
 that this writer does not preserve are refused before encoding. M4A accepts
 AAC only. `-map_metadata -1` on M4A discards source tags. Encoder-generated
 container tags, file sizes and compressed bit rates need not be identical
@@ -985,8 +1001,10 @@ Missing encoder programs and unsupported sources leave no published output.
 Fixed before the first audio-only comparison: correctness requires the
 output codec, profile, sample rate, channel count, start time and
 presentation duration to agree with the pinned FFmpeg for the same
-supported command. The output must decode without errors. Source trimming
-is applied once, and output encoder delay and padding are removed once.
+supported command. The start of a delayed stream in MP4 or M4A is the
+exception: it is the source's own, and FFmpeg's is earlier by the encoder's
+delay. The output must decode without errors. Source trimming is applied
+once, and output encoder delay and padding are removed once.
 AAC sources run only with the `aac` feature. No size or speed claim is
 made, and lossy output does not have a bit-identity bar.
 
@@ -1125,18 +1143,40 @@ object type is 0x6B (ISO/IEC 11172-3) at 32, 44.1 and 48 kHz and 0x69
 (ISO/IEC 13818-3) at 16, 22.05 and 24 kHz, and no DecoderSpecificInfo:
 every frame carries its own header (ISO/IEC 14496-1 7.2.6.6, Table 5).
 8, 11.025 and 12 kHz have no object type and are refused, as FFmpeg refuses
-them. Every frame is one sync sample of 1,152 or 576 ticks at the source's
+them. Every frame is one sample of 1,152 or 576 ticks at the source's
 sample rate, and the last one ends with the presentation when it is only
 partly presented. The edit starts at media time 1,105, the encoder's and
-the decoder's delay, and presents the N samples encoded. There is no `roll`
-sample group. An audio stream that does not start at time 0, copied audio
-beside it, `-frames:v`, a trim and Matroska output are refused.
+the decoder's delay, and presents the N samples encoded. Without video,
+audio that starts late keeps its distance as in the other MP4 outputs
+("Audio-only output"). Beside encoded video, an audio stream that does not
+start at time 0 is refused, and so are copied audio, `-frames:v`, a trim
+and Matroska output.
+
+**Known deviation: every MP3 frame is a sync sample.** The track has no
+`stss`, so each frame is marked as one (ISO/IEC 14496-12 8.6.2), and no
+sample group says otherwise. That is not what the specification asks for. A
+Layer III frame may take part of its data from the frames before it, up to
+511 bytes back, or 255 at 24 kHz and below (`main_data_begin`, ISO/IEC
+11172-3 2.4.2.7 and 13818-3), and a decoder that starts at such a frame
+gets its first samples wrong. Listing only the frames without such data
+would be exact, but an encode can have a single one, its first, and every
+seek would then decode from the start of the file. FFmpeg marks every frame
+too, so players treat both programs' files alike: a seek lands on the
+nearest frame, and the sound can be wrong for the first frames after it.
+Playing from the start is not affected.
+
+The `esds` states the decoding buffer and the bit rates ISO/IEC 14496-1
+7.2.6.6.2 defines: `maxBitrate` is the most bits of the frames that start
+within one second, `avgBitrate` the frames' bit rate, or 0 when they differ,
+and `bufferSizeDB` the bytes a buffer filled at `maxBitrate` must hold.
+FFmpeg writes a buffer size of 0 and the measured average in both rates.
 
 The boundary difference has another form here: for r from 1 to 45 the
 pinned FFmpeg's edit presents N + (46 - r) samples, and for r from 1 to 47
 it times the last, wholly padded, frame less than a frame after the one
-before it. CoreAV's edit presents the N samples encoded. A frame decodes to 1,152 or 576 samples, so CoreAV keeps that
-distance between samples (ISO/IEC 14496-12 8.6.1.2).
+before it. CoreAV's edit presents the N samples encoded. A frame decodes to
+1,152 or 576 samples, so CoreAV keeps that distance between samples
+(ISO/IEC 14496-12 8.6.1.2).
 
 ### PCM in MP4
 

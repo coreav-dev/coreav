@@ -3721,6 +3721,24 @@ fn unedited_video_copy_normalizes_its_origin_without_losing_frames() {
     };
     let input = make("unedited.mp4", &["-use_editlist", "0"]);
     let edited = make("edited.mp4", &["-output_ts_offset", "1"]);
+    // Chapters keep a late file on the fallback.
+    let chapters = dir.join("chapters.txt");
+    std::fs::write(
+        &chapters,
+        ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=1000\nEND=2000\ntitle=One\n",
+    )
+    .unwrap();
+    let chaptered = dir.join("chaptered.mp4");
+    let result = Command::new(&ffmpeg_bin)
+        .args(["-nostdin", "-v", "error", "-itsoffset", "1", "-i"])
+        .arg(&input)
+        .args(["-f", "ffmetadata", "-i"])
+        .arg(&chapters)
+        .args(["-map", "0", "-map_chapters", "1", "-c", "copy", "-copyts"])
+        .arg(&chaptered)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
     let listing = |path: &Path| -> Value {
         let result = Command::new(&ffprobe_bin).args(["-v", "error"])
             .args(&audio_inputs).args(["-i"]).arg(path)
@@ -3762,28 +3780,33 @@ fn unedited_video_copy_normalizes_its_origin_without_losing_frames() {
         assert_eq!(result.stdout.len(), 78 * 64 * 48 * 3 / 2);
         result.stdout
     };
-    let source = listing(&input);
-    assert_eq!(source["streams"][0]["start_pts"], 1024);
-    assert_eq!(source["frames"].as_array().unwrap().len(), 78);
-    let source_pixels = pixels(&input);
-    for (case, options) in [
+    let cases = [
         ("plain", vec!["-c", "copy"]),
         ("faststart", vec!["-c", "copy", "-movflags", "+faststart"]),
         ("explicit", vec!["-c:v", "copy", "-c:a", "copy"]),
         ("mapped", vec!["-map", "0:v:0", "-c", "copy"]),
-    ] {
+    ];
+    let cases = [(&input, 1024), (&edited, 12_288)]
+        .into_iter()
+        .flat_map(|source| cases.iter().map(move |case| (source, case)));
+    for ((input, start), (case, options)) in cases {
+        let source = listing(input);
+        assert_eq!(source["streams"][0]["start_pts"], start);
+        assert_eq!(source["frames"].as_array().unwrap().len(), 78);
+        let source_pixels = pixels(input);
+        let case = format!("{case}-{start}");
         let mine = dir.join(format!("{case}-coreav.mp4"));
         let reference = dir.join(format!("{case}-ffmpeg.mp4"));
         let mut args = vec!["-i", input.to_str().unwrap()];
-        args.extend(&options);
+        args.extend(options);
         args.push(mine.to_str().unwrap());
         let result = ffmpeg(&args);
         assert_eq!(result.code, 0, "{case}: {}", result.stderr);
         assert!(result.stdout.is_empty() && result.stderr.is_empty());
         let result = Command::new(&ffmpeg_bin)
             .args(["-nostdin", "-v", "error", "-i"])
-            .arg(&input)
-            .args(&options)
+            .arg(input)
+            .args(options)
             .arg(&reference)
             .output()
             .unwrap();
@@ -3806,14 +3829,14 @@ fn unedited_video_copy_normalizes_its_origin_without_losing_frames() {
         let result = ffmpeg(&[
             "-y",
             "-i",
-            edited.to_str().unwrap(),
+            chaptered.to_str().unwrap(),
             "-c",
             "copy",
             refused.to_str().unwrap(),
         ]);
         assert_eq!(result.code, 4, "{}", result.stderr);
         assert!(result.stdout.is_empty());
-        assert!(result.stderr.contains("video origin"), "{}", result.stderr);
+        assert!(result.stderr.contains("input origin"), "{}", result.stderr);
         if existing {
             assert_eq!(std::fs::read(&refused).unwrap(), b"existing output");
         } else {
@@ -3828,7 +3851,7 @@ fn unedited_video_copy_normalizes_its_origin_without_losing_frames() {
     .unwrap();
     let result = Command::new(bin())
         .args(["ffmpeg", "-y", "-i"])
-        .arg(&edited)
+        .arg(&chaptered)
         .args(["-c", "copy"])
         .arg(&refused)
         .env_remove("COREAV_STRICT_SAFE")
@@ -3841,11 +3864,11 @@ fn unedited_video_copy_normalizes_its_origin_without_losing_frames() {
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
-    let reference = dir.join("edited-reference.mp4");
+    let reference = dir.join("chaptered-reference.mp4");
     assert!(
         Command::new(&ffmpeg_bin)
             .args(["-nostdin", "-v", "error", "-i"])
-            .arg(&edited)
+            .arg(&chaptered)
             .args(["-c", "copy"])
             .arg(&reference)
             .status()
@@ -3854,6 +3877,418 @@ fn unedited_video_copy_normalizes_its_origin_without_losing_frames() {
     );
     assert_eq!(listing(&refused), listing(&reference));
     assert_eq!(pixels(&refused), pixels(&reference));
+}
+
+/// Copies from files whose streams all start late: each file's own start goes
+/// away, and what lies between its streams stays.
+#[test]
+fn copies_of_late_files_match_the_pinned_ffmpeg() {
+    let Some((ffmpeg_bin, ffprobe_bin)) = oracle() else {
+        return;
+    };
+    let dir = scratch("ffmpeg-copy-late");
+    let audio_inputs: Vec<&str> = include_str!("../../../scripts/oracle-audio-args.txt")
+        .split_whitespace()
+        .collect();
+    let run = |args: &[&str], output: &str| {
+        let result = Command::new(&ffmpeg_bin)
+            .args(["-nostdin", "-v", "error"])
+            .args(args)
+            .arg(output)
+            .current_dir(&*dir)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{args:?}: {result:?}");
+    };
+    let mut generate = vec!["-f", "lavfi"];
+    generate.extend(&audio_inputs);
+    generate.extend([
+        "-i",
+        "testsrc2=size=64x48:rate=24:duration=1.5",
+        "-f",
+        "lavfi",
+    ]);
+    generate.extend(&audio_inputs);
+    generate.extend(["-i", "sine=frequency=440:sample_rate=48000:duration=1.5"]);
+    generate.extend(["-c:v", "libx264", "-threads:v", "1", "-pix_fmt", "yuv420p"]);
+    // One clock for all files, as mapped inputs need, too coarse for the
+    // distance between an AAC stream's start and the video's.
+    let clock = ["-movie_timescale", "1000"];
+    generate.extend(["-c:a", "aac"]);
+    generate.extend(clock);
+    run(&generate, "zero.mp4");
+    let late = |video: &str, audio: &str, output: &str| {
+        run(
+            &[
+                "-itsoffset",
+                video,
+                "-i",
+                "zero.mp4",
+                "-itsoffset",
+                audio,
+                "-i",
+                "zero.mp4",
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-c",
+                "copy",
+                "-copyts",
+                clock[0],
+                clock[1],
+            ],
+            output,
+        );
+    };
+    late("1", "1", "late.mp4");
+    late("1.25", "2", "video-first.mp4");
+    late("2", "0.3", "audio-first.mp4");
+    let stdout = |program: &Path, args: &[&str]| {
+        let result = Command::new(program)
+            .args(["-v", "error"])
+            .args(args)
+            .current_dir(&*dir)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success() && result.stderr.is_empty(),
+            "{result:?}"
+        );
+        String::from_utf8(result.stdout).unwrap()
+    };
+    let observed = |file: &str| {
+        let entries = "packet=stream_index,pts,dts,duration,size,flags:\
+                       stream=codec_name,time_base,start_pts,duration_ts,nb_frames:\
+                       format=start_time,duration";
+        [
+            stdout(
+                &ffprobe_bin,
+                &["-show_entries", entries, "-of", "compact", file],
+            ),
+            stdout(
+                &ffmpeg_bin,
+                &[
+                    "-nostdin",
+                    "-i",
+                    file,
+                    "-map",
+                    "0",
+                    "-fps_mode",
+                    "passthrough",
+                    "-f",
+                    "framemd5",
+                    "-",
+                ],
+            ),
+        ]
+    };
+    let mut cases: Vec<Vec<&str>> = Vec::new();
+    for file in ["late.mp4", "video-first.mp4", "audio-first.mp4"] {
+        for maps in [
+            &[][..],
+            &["-map", "0:v"],
+            &["-map", "0:a"],
+            &["-map", "0:a", "-map", "0:v"],
+        ] {
+            cases.push([&["-i", file][..], maps].concat());
+        }
+    }
+    for (video, audio) in [
+        ("zero.mp4", "late.mp4"),
+        ("late.mp4", "zero.mp4"),
+        ("late.mp4", "late.mp4"),
+    ] {
+        cases.push(vec!["-i", video, "-i", audio, "-map", "0:v", "-map", "1:a"]);
+    }
+    for (n, case) in cases.iter().enumerate() {
+        let (mine, theirs) = (format!("{n}-coreav.mp4"), format!("{n}-ffmpeg.mp4"));
+        let copy = [&case[..], &["-c", "copy"]].concat();
+        run(&copy, &theirs);
+        let result = Command::new(bin())
+            .args(["ffmpeg", "-v", "error"])
+            .args(&copy)
+            .arg(&mine)
+            .current_dir(&*dir)
+            .env("COREAV_FALLBACK", "none")
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{case:?}: {result:?}");
+        assert_eq!(observed(&mine), observed(&theirs), "{case:?}");
+        if !case.contains(&"-map") {
+            assert!(observed(&mine)[0].contains("format|start_time=0.000000"));
+        }
+    }
+    std::fs::write(
+        dir.join("subtitle.srt"),
+        "1\n00:00:00,000 --> 00:00:01,000\ntext\n",
+    )
+    .unwrap();
+    for (delay, first) in [("0.5", "0.000000"), ("1.5", "1.47")] {
+        let file = format!("subtitle-{delay}.mp4");
+        let sources = ["-itsoffset", delay, "-i", "zero.mp4", "-i", "subtitle.srt"];
+        let muxed = ["-map", "0", "-map", "1", "-c", "copy", "-c:s", "mov_text"];
+        run(
+            &[&sources[..], &muxed, &["-copyts"], &clock].concat(),
+            &file,
+        );
+        let start = ["-show_entries", "format=start_time", "-of", "csv=p=0"];
+        let start = [&start[..], &[&file]].concat();
+        let printed = stdout(&ffprobe_bin, &start);
+        assert!(printed.starts_with(first), "{file}: {printed}");
+        let mine = Command::new(bin())
+            .args(["ffprobe", "-v", "error"])
+            .args(&start)
+            .current_dir(&*dir)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8(mine.stdout).unwrap(), printed, "{file}");
+        for (n, case) in [
+            &["-i", &file, "-map", "0:v"][..],
+            &["-i", &file, "-map", "0:a"],
+            &["-i", &file, "-map", "0:v", "-map", "0:a"],
+            &["-i", &file, "-i", "zero.mp4", "-map", "0:v", "-map", "1:a"],
+            &["-i", "zero.mp4", "-i", &file, "-map", "0:v", "-map", "1:a"],
+        ]
+        .iter()
+        .enumerate()
+        {
+            let (mine, theirs) = (
+                format!("{delay}-{n}-coreav.mp4"),
+                format!("{delay}-{n}-ffmpeg.mp4"),
+            );
+            let copy = [case, &["-c", "copy"][..]].concat();
+            run(&copy, &theirs);
+            let result = Command::new(bin())
+                .args(["ffmpeg", "-v", "error"])
+                .args(&copy)
+                .arg(&mine)
+                .current_dir(&*dir)
+                .env("COREAV_FALLBACK", "none")
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{case:?}: {result:?}");
+            assert_eq!(observed(&mine), observed(&theirs), "{case:?}");
+        }
+    }
+}
+
+/// A copied video keeps its timecode, in a track of its own as FFmpeg writes
+/// it, from one input or several.
+#[test]
+fn copies_keep_the_timecode_as_the_pinned_ffmpeg_does() {
+    let Some((ffmpeg_bin, ffprobe_bin)) = oracle() else {
+        return;
+    };
+    let dir = scratch("ffmpeg-copy-timecode");
+    let audio_inputs: Vec<&str> = include_str!("../../../scripts/oracle-audio-args.txt")
+        .split_whitespace()
+        .collect();
+    let run = |args: &[&str], output: &str| {
+        let result = Command::new(&ffmpeg_bin)
+            .args(["-nostdin", "-v", "error"])
+            .args(args)
+            .arg(output)
+            .current_dir(&*dir)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{args:?}: {result:?}");
+    };
+    let generate = |rate: &str, options: &[&str], output: &str| {
+        let video = format!("testsrc2=size=64x48:rate={rate}:duration=1");
+        let mut args = vec!["-f", "lavfi"];
+        args.extend(&audio_inputs);
+        args.extend(["-i", &video, "-f", "lavfi"]);
+        args.extend(&audio_inputs);
+        args.extend(["-i", "sine=frequency=440:sample_rate=48000:duration=1"]);
+        args.extend(["-c:v", "libx264", "-threads:v", "1", "-pix_fmt", "yuv420p"]);
+        args.extend(["-c:a", "aac", "-movie_timescale", "1000"]);
+        args.extend(options);
+        run(&args, output);
+    };
+    generate("25", &[], "plain.mp4");
+    generate("25", &["-timecode", "10:00:00:12"], "pal.mp4");
+    generate("50", &["-timecode", "00:59:59:49", "-bf", "0"], "fast.mp4");
+    let drop = ["-timecode", "01:01:00;02"];
+    generate("30000/1001", &drop, "drop.mp4");
+    generate("60000/1001", &["-timecode", "01:01:00:29"], "double.mp4");
+    // The video's end falls between two ticks of the movie clock.
+    let mut few = vec!["-timecode", "00:01:00:02", "-frames:v", "5"];
+    few.extend(["-bf", "0", "-use_editlist", "0"]);
+    generate("30000/1001", &few, "few.mp4");
+    for (delay, output) in [("1", "late.mp4"), ("1.25", "later.mp4")] {
+        let copy = ["-itsoffset", delay, "-i", "pal.mp4", "-c", "copy"];
+        let rest = [
+            "-copyts",
+            "-movie_timescale",
+            "1000",
+            "-timecode",
+            "02:00:00:00",
+        ];
+        run(&[&copy[..], &rest].concat(), output);
+    }
+    let bytes = |file: &str| std::fs::read(dir.join(file)).unwrap();
+    let place =
+        |file: &[u8], kind: &[u8; 4]| file.windows(4).rposition(|word| word == kind).unwrap();
+    // A drop-frame count of 30 frames beside 59.94 frames a second.
+    let mut counted = bytes("double.mp4");
+    let entry = place(&counted, b"tmcd") + 16;
+    counted[entry..entry + 13].copy_from_slice(&[0, 0, 0, 1, 0, 0, 0x75, 0x30, 0, 0, 3, 0xe9, 30]);
+    std::fs::write(dir.join("counted.mp4"), counted).unwrap();
+    // A timecode track no stream refers to is the whole file's.
+    let mut common = bytes("pal.mp4");
+    let reference = place(&common, b"tref");
+    common[reference..reference + 4].copy_from_slice(b"free");
+    std::fs::write(dir.join("common.mp4"), common).unwrap();
+    // Of two such tracks the first counts.
+    let both = ["-i", "pal.mp4", "-i", "drop.mp4", "-map", "0:v"];
+    run(
+        &[&both[..], &["-map", "1:v", "-c", "copy"]].concat(),
+        "two.mp4",
+    );
+    let mut two = bytes("two.mp4");
+    for _ in 0..2 {
+        let reference = place(&two, b"tref");
+        two[reference..reference + 4].copy_from_slice(b"free");
+    }
+    std::fs::write(dir.join("two.mp4"), two).unwrap();
+    // A reference names a track by its ID, here not its position.
+    let mut named = bytes("pal.mp4");
+    for (kind, offset) in [(b"tref", 12), (b"tkhd", 16)] {
+        let id = place(&named, kind) + offset;
+        assert_eq!(named[id..id + 4], [0, 0, 0, 3]);
+        named[id + 3] = 99;
+    }
+    std::fs::write(dir.join("named.mp4"), named).unwrap();
+
+    let shown = |program: &mut Command, entries: &str, file: &str| {
+        let result = program
+            .args(["-v", "error", "-show_entries", entries, "-of", "compact"])
+            .arg(file)
+            .current_dir(&*dir)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{file}: {result:?}");
+        String::from_utf8(result.stdout).unwrap()
+    };
+    let read = "stream=index,codec_type,start_pts,duration_ts,avg_frame_rate:\
+                stream_tags=timecode:format_tags=timecode";
+    let all = "packet=stream_index,pts,dts,duration,size,flags:\
+               stream=index,codec_type,codec_tag_string,time_base,start_pts,duration_ts,\
+               nb_frames,avg_frame_rate:stream_disposition=default:\
+               stream_tags=language,handler_name,timecode:format=start_time,duration:\
+               format_tags=timecode";
+    let mut cases: Vec<(Vec<&str>, bool)> = Vec::new();
+    for file in [
+        "pal.mp4",
+        "fast.mp4",
+        "drop.mp4",
+        "double.mp4",
+        "counted.mp4",
+        "common.mp4",
+        "later.mp4",
+        "few.mp4",
+    ] {
+        cases.push((vec!["-i", file], true));
+        cases.push((vec!["-i", file, "-map", "0:v"], true));
+        cases.push((vec!["-i", file, "-map", "0:a"], false));
+        cases.push((vec!["-i", file, "-map", "0:a", "-map", "0:v"], true));
+    }
+    for file in ["pal.mp4", "drop.mp4", "late.mp4", "later.mp4"] {
+        cases.push((
+            vec!["-i", file, "-i", "plain.mp4", "-map", "0:v", "-map", "1:a"],
+            true,
+        ));
+        cases.push((
+            vec!["-i", "plain.mp4", "-i", file, "-map", "0:a", "-map", "1:v"],
+            true,
+        ));
+        cases.push((
+            vec!["-i", "plain.mp4", "-i", file, "-map", "0:v", "-map", "1:a"],
+            false,
+        ));
+    }
+    cases.push((vec!["-i", "two.mp4"], true));
+    cases.push((vec!["-i", "named.mp4"], true));
+    let plain = ["-i", "named.mp4", "-i", "plain.mp4", "-map", "1:v"];
+    cases.push(([&plain[..], &["-map", "0:a"]].concat(), false));
+    let two = ["-i", "pal.mp4", "-i", "drop.mp4"];
+    cases.push(([&two[..], &["-map", "1:v", "-map", "0:v"]].concat(), true));
+    cases.push(([&two[..], &["-map", "0:v", "-map", "1:v"]].concat(), true));
+    cases.push((vec!["-i", "pal.mp4", "-map", "0:v", "-map", "0:v"], true));
+    for (case, kept) in cases {
+        let copy = [&case[..], &["-c", "copy", "-y"]].concat();
+        run(&copy, "theirs.mp4");
+        let result = Command::new(bin())
+            .args(["ffmpeg", "-v", "error"])
+            .args(&copy)
+            .arg("mine.mp4")
+            .current_dir(&*dir)
+            .env("COREAV_FALLBACK", "none")
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{case:?}: {result:?}");
+        let theirs = shown(&mut Command::new(&ffprobe_bin), all, "theirs.mp4");
+        let mine = shown(&mut Command::new(&ffprobe_bin), all, "mine.mp4");
+        assert_eq!(mine, theirs, "{case:?}");
+        assert_eq!(mine.contains("tag:timecode="), kept, "{case:?}: {mine}");
+        let own = shown(Command::new(bin()).arg("ffprobe"), read, "mine.mp4");
+        // FFmpeg 9 lists the timecode and its video once more as a group.
+        let listed = shown(&mut Command::new(&ffprobe_bin), read, "mine.mp4");
+        let streams = |text: &str| -> Vec<String> {
+            text.lines()
+                .filter(|line| line.starts_with("stream|index=") || line.starts_with("format"))
+                .map(str::to_owned)
+                .collect()
+        };
+        let listed = streams(&listed);
+        let own = streams(&own);
+        assert!(
+            listed.ends_with(&own) && !own.is_empty(),
+            "{own:?} {listed:?}"
+        );
+    }
+
+    // FFmpeg gives a video with a coarse clock a finer one, CoreAV keeps it.
+    let coarse = [&drop[..], &["-video_track_timescale", "1000"]].concat();
+    generate("30000/1001", &coarse, "coarse.mp4");
+    let copy = ["-i", "coarse.mp4", "-c", "copy", "-y"];
+    run(&copy, "theirs.mp4");
+    let result = Command::new(bin())
+        .arg("ffmpeg")
+        .args(copy)
+        .arg("mine.mp4")
+        .current_dir(&*dir)
+        .env("COREAV_FALLBACK", "none")
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let track = |file: &str| {
+        let mut program = Command::new(&ffprobe_bin);
+        shown(program.args(["-select_streams", "d"]), all, file)
+    };
+    assert_eq!(track("mine.mp4"), track("theirs.mp4"));
+
+    // Past the limit of 1,024 tracks the copy has no timecode.
+    generate(
+        "25",
+        &["-timecode", "10:00:00:12", "-frames:v", "1"],
+        "one.mp4",
+    );
+    for (copies, kept) in [(512, 512), (513, 0)] {
+        let result = Command::new(bin())
+            .args(["ffmpeg", "-v", "error", "-i", "one.mp4"])
+            .args(["-map", "0:v"].repeat(copies))
+            .args(["-c", "copy", "-y", "mine.mp4"])
+            .current_dir(&*dir)
+            .env("COREAV_FALLBACK", "none")
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{copies}: {result:?}");
+        let copied = bytes("mine.mp4");
+        let count = |kind: &[u8; 4]| copied.windows(4).filter(|word| word == kind).count();
+        assert_eq!((count(b"vmhd"), count(b"tref")), (copies, kept));
+    }
 }
 
 #[test]

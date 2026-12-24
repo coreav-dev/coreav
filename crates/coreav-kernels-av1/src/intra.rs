@@ -1,6 +1,8 @@
 //! Intra prediction (section 7.11.2) and prediction of chroma from luma
 //! (section 7.11.5).
 
+#[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+use crate::simd::Avx2;
 use crate::tables::{
     DR_INTRA_DERIVATIVE, INTRA_EDGE_KERNEL, INTRA_EDGE_TAPS, INTRA_FILTER_SCALE_BITS,
     INTRA_FILTER_TAPS, SM_WEIGHTS_TX_4X4, SM_WEIGHTS_TX_8X8, SM_WEIGHTS_TX_16X16,
@@ -64,19 +66,23 @@ pub struct Intra {
     pub edge_filter: Option<bool>,
 }
 
-/// Where `AboveRow[ -2 ]` and `LeftCol[ -2 ]` are in [`Edge`].
-const EDGE_START: usize = 16;
-/// `AboveRow[ i ]` and `LeftCol[ i ]` for i from -16 to 143: the 2 entries
-/// before index 0 that upsampling writes, and the `w + h` after it that
-/// the processes read, at most 128.
-type Edge = [i64; 160];
+/// Where `AboveRow[ 0 ]` and `LeftCol[ 0 ]` are in [`Edge`].
+pub(crate) const EDGE_START: usize = 16;
+/// `AboveRow[ i ]` and `LeftCol[ i ]` for i from -16 to 223: the 2 entries
+/// before index 0 that upsampling writes, the `w + h` from it on that the
+/// processes read, at most 128, and room for a vector to load around them.
+pub(crate) type Edge = [u16; 240];
 
 fn edge_at(edge: &Edge, i: i64) -> i64 {
     usize::try_from(i + EDGE_START as i64)
         .ok()
         .and_then(|i| edge.get(i))
-        .copied()
-        .unwrap_or(0)
+        .map_or(0, |&e| i64::from(e))
+}
+
+/// `edge[ i ]` for i from 0 to `n - 1`.
+fn edge_from_0(edge: &Edge, n: usize) -> impl Iterator<Item = i64> {
+    edge.iter().skip(EDGE_START).take(n).map(|&e| i64::from(e))
 }
 
 fn edge_set(edge: &mut Edge, i: i64, v: i64) {
@@ -84,12 +90,38 @@ fn edge_set(edge: &mut Edge, i: i64, v: i64) {
         .ok()
         .and_then(|i| edge.get_mut(i))
     {
-        *e = v;
+        *e = v as u16;
     }
 }
 
-/// The predicted samples of a block, `pred[ i ][ j ]` at `i * 64 + j`.
-type Pred = [i64; 64 * 64];
+/// The block being predicted, in the plane that takes the prediction.
+pub(crate) struct Target<'a, 'p, P> {
+    pub(crate) plane: &'a mut PlaneMut<'p, P>,
+    pub(crate) x: usize,
+    pub(crate) y: usize,
+    pub(crate) w: usize,
+    pub(crate) h: usize,
+    pub(crate) log2w: u32,
+    pub(crate) log2h: u32,
+    pub(crate) bit_depth: BitDepth,
+}
+
+impl<P: Pixel> Target<'_, '_, P> {
+    /// The samples `pred[ i ][ 0 ]` to `pred[ i ][ w - 1 ]` are written to.
+    pub(crate) fn row(&mut self, i: usize) -> &mut [P] {
+        self.plane.row_mut(self.x, self.y + i, self.w)
+    }
+
+    /// Writes `pred[ i ][ j ]` as `v( i, j )` gives it.
+    fn write(&mut self, v: impl Fn(usize, usize) -> i64) {
+        let bit_depth = self.bit_depth;
+        for i in 0..self.h {
+            for (j, p) in self.row(i).iter_mut().enumerate() {
+                *p = P::clip(v(i, j), bit_depth);
+            }
+        }
+    }
+}
 
 /// Predicts the block `intra` describes from the samples of `plane` above
 /// and to the left of it, and writes the prediction to `plane` (the intra
@@ -140,27 +172,32 @@ pub fn predict_intra<P: Pixel>(
     let source = plane.as_plane();
     let at = |col: usize, row: usize| source.at(col, row);
     let mid = 1i64 << (bit_depth.bits() - 1);
-    let mut above: Edge = [0; 160];
-    let mut left: Edge = [0; 160];
-    for i in 0..w + h {
-        let a = match (have_above, have_left) {
-            (false, true) => at(x - 1, y),
-            (false, false) => mid - 1,
-            _ => {
-                let limit = max_x.min(x + (if have_above_right { 2 * w } else { w }) - 1);
-                at(limit.min(x + i), y - 1)
+    let mut above: Edge = [0; 240];
+    let mut left: Edge = [0; 240];
+    let above_row = above.iter_mut().skip(EDGE_START).take(w + h);
+    match (have_above, have_left) {
+        (false, true) => above_row.for_each(|a| *a = at(x - 1, y) as u16),
+        (false, false) => above_row.for_each(|a| *a = (mid - 1) as u16),
+        _ => {
+            let limit = max_x.min(x + (if have_above_right { 2 * w } else { w }) - 1);
+            let last = at(limit, y - 1) as u16;
+            let row = source.data.get((y - 1) * source.stride + x..)?;
+            let row = row.get(..limit - x + 1)?.iter().map(|p| p.get() as u16);
+            for (a, sample) in above_row.zip(row.chain(core::iter::repeat(last))) {
+                *a = sample;
             }
-        };
-        edge_set(&mut above, i as i64, a);
-        let l = match (have_left, have_above) {
-            (false, true) => at(x, y - 1),
-            (false, false) => mid + 1,
-            _ => {
-                let limit = max_y.min(y + (if have_below_left { 2 * h } else { h }) - 1);
-                at(x - 1, limit.min(y + i))
+        }
+    }
+    let left_col = left.iter_mut().skip(EDGE_START).take(w + h);
+    match (have_left, have_above) {
+        (false, true) => left_col.for_each(|l| *l = at(x, y - 1) as u16),
+        (false, false) => left_col.for_each(|l| *l = (mid + 1) as u16),
+        _ => {
+            let limit = max_y.min(y + (if have_below_left { 2 * h } else { h }) - 1);
+            for (i, l) in left_col.enumerate() {
+                *l = at(x - 1, limit.min(y + i)) as u16;
             }
-        };
-        edge_set(&mut left, i as i64, l);
+        }
     }
     let corner = match (have_above, have_left) {
         (true, true) => at(x - 1, y - 1),
@@ -170,95 +207,75 @@ pub fn predict_intra<P: Pixel>(
     };
     edge_set(&mut above, -1, corner);
     edge_set(&mut left, -1, corner);
-    let mut pred: Pred = [0; 64 * 64];
-    let block = Block { w, h, log2w, log2h };
+    let mut to = Target {
+        plane,
+        x,
+        y,
+        w,
+        h,
+        log2w,
+        log2h,
+        bit_depth,
+    };
     match mode {
-        IntraMode::Filter(m) => recursive(&mut pred, &above, &left, block, m, bit_depth),
+        IntraMode::Filter(m) => recursive(&mut to, &above, &left, m),
         IntraMode::Directional(angle) => {
-            let edges = Edges {
-                above: &mut above,
-                left: &mut left,
-            };
             let space = Space {
                 have_above,
                 have_left,
                 above_px: (max_x - x + 1).min(w),
                 left_px: (max_y - y + 1).min(h),
             };
-            directional(
-                &mut pred,
-                edges,
-                block,
+            let upsampled = filter_edges(
+                (&mut above, &mut left),
+                (w, h),
                 angle,
                 space,
                 edge_filter,
                 bit_depth,
             );
+            directional(&mut to, &mut above, &left, angle, upsampled);
         }
         IntraMode::Smooth | IntraMode::SmoothV | IntraMode::SmoothH => {
-            smooth(&mut pred, &above, &left, block, mode);
+            smooth(&mut to, &above, &left, mode);
         }
-        IntraMode::Dc => dc(
-            &mut pred, &above, &left, block, have_left, have_above, mid, bit_depth,
-        ),
-        IntraMode::Paeth => paeth(&mut pred, &above, &left, block),
-    }
-    for i in 0..h {
-        let row = plane.row_mut(x, y + i, w);
-        for (j, p) in row.iter_mut().enumerate() {
-            *p = P::clip(pred.get(i * 64 + j).copied().unwrap_or(0), bit_depth);
-        }
+        IntraMode::Dc => dc(&mut to, &above, &left, have_left, have_above, mid),
+        IntraMode::Paeth => paeth(&mut to, &above, &left),
     }
     Some(())
 }
 
-/// The size of the block being predicted.
-#[derive(Clone, Copy)]
-struct Block {
-    w: usize,
-    h: usize,
-    log2w: u32,
-    log2h: u32,
-}
-
-fn set(pred: &mut Pred, i: usize, j: usize, v: i64) {
-    if let Some(p) = pred.get_mut(i * 64 + j) {
-        *p = v;
-    }
-}
-
-fn get(pred: &Pred, i: usize, j: usize) -> i64 {
-    pred.get(i * 64 + j).copied().unwrap_or(0)
-}
-
 /// The basic intra prediction process (section 7.11.2.2).
-fn paeth(pred: &mut Pred, above: &Edge, left: &Edge, b: Block) {
-    let top_left = edge_at(above, -1);
-    for i in 0..b.h {
-        let l = edge_at(left, i as i64);
-        for j in 0..b.w {
-            let a = edge_at(above, j as i64);
-            let base = a + l - top_left;
-            let p_left = (base - l).abs();
-            let p_top = (base - a).abs();
-            let p_top_left = (base - top_left).abs();
-            let v = if p_left <= p_top && p_left <= p_top_left {
-                l
-            } else if p_top <= p_top_left {
-                a
-            } else {
-                top_left
-            };
-            set(pred, i, j, v);
-        }
+fn paeth<P: Pixel>(to: &mut Target<'_, '_, P>, above: &Edge, left: &Edge) {
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if let Some(avx2) = Avx2::detect() {
+        return avx2.paeth(to, above, left);
     }
+    let top_left = edge_at(above, -1);
+    to.write(|i, j| {
+        let l = edge_at(left, i as i64);
+        let a = edge_at(above, j as i64);
+        let base = a + l - top_left;
+        let p_left = (base - l).abs();
+        let p_top = (base - a).abs();
+        let p_top_left = (base - top_left).abs();
+        if p_left <= p_top && p_left <= p_top_left {
+            l
+        } else if p_top <= p_top_left {
+            a
+        } else {
+            top_left
+        }
+    });
 }
 
 /// The recursive intra prediction process (section 7.11.2.3).
-fn recursive(pred: &mut Pred, above: &Edge, left: &Edge, b: Block, mode: u8, bit_depth: BitDepth) {
+fn recursive<P: Pixel>(to: &mut Target<'_, '_, P>, above: &Edge, left: &Edge, mode: u8) {
+    let mut pred = [0i64; 64 * 64];
+    let get = |pred: &[i64], i: usize, j: usize| pred.get(i * 64 + j).copied().unwrap_or(0);
     let taps = INTRA_FILTER_TAPS.get(usize::from(mode));
-    for i2 in 0..b.h >> 1 {
-        for j4 in 0..b.w >> 2 {
+    for i2 in 0..to.h >> 1 {
+        for j4 in 0..to.w >> 2 {
             let mut p = [0i64; 7];
             for (i, p) in p.iter_mut().enumerate() {
                 *p = if i < 5 {
@@ -267,12 +284,12 @@ fn recursive(pred: &mut Pred, above: &Edge, left: &Edge, b: Block, mode: u8, bit
                     } else if j4 == 0 && i == 0 {
                         edge_at(left, ((i2 << 1) as i64) - 1)
                     } else {
-                        get(pred, (i2 << 1) - 1, (j4 << 2) + i - 1)
+                        get(&pred, (i2 << 1) - 1, (j4 << 2) + i - 1)
                     }
                 } else if j4 == 0 {
                     edge_at(left, ((i2 << 1) + i - 5) as i64)
                 } else {
-                    get(pred, (i2 << 1) + i - 5, (j4 << 2) - 1)
+                    get(&pred, (i2 << 1) + i - 5, (j4 << 2) - 1)
                 };
             }
             for i1 in 0..2 {
@@ -287,47 +304,46 @@ fn recursive(pred: &mut Pred, above: &Edge, left: &Edge, b: Block, mode: u8, bit
                             i64::from(tap) * p.get(i).copied().unwrap_or(0)
                         })
                         .sum();
-                    let v = clip1(round2_signed(pr, INTRA_FILTER_SCALE_BITS as u32), bit_depth);
-                    set(pred, (i2 << 1) + i1, (j4 << 2) + j1, v);
+                    let v = round2_signed(pr, INTRA_FILTER_SCALE_BITS as u32);
+                    if let Some(p) = pred.get_mut(((i2 << 1) + i1) * 64 + (j4 << 2) + j1) {
+                        *p = clip1(v, to.bit_depth);
+                    }
                 }
             }
         }
     }
+    to.write(|i, j| get(&pred, i, j));
 }
 
 /// The DC intra prediction process (section 7.11.2.5).
-#[allow(clippy::too_many_arguments)]
-fn dc(
-    pred: &mut Pred,
+fn dc<P: Pixel>(
+    to: &mut Target<'_, '_, P>,
     above: &Edge,
     left: &Edge,
-    b: Block,
     have_left: bool,
     have_above: bool,
     mid: i64,
-    bit_depth: BitDepth,
 ) {
-    let left_sum: i64 = (0..b.h).map(|k| edge_at(left, k as i64)).sum();
-    let above_sum: i64 = (0..b.w).map(|k| edge_at(above, k as i64)).sum();
+    let left_sum: i64 = edge_from_0(left, to.h).sum();
+    let above_sum: i64 = edge_from_0(above, to.w).sum();
     let v = match (have_left, have_above) {
         (true, true) => {
-            let n = (b.w + b.h) as i64;
+            let n = (to.w + to.h) as i64;
             (left_sum + above_sum + (n >> 1)) / n
         }
-        (true, false) => clip1((left_sum + (b.h as i64 >> 1)) >> b.log2h, bit_depth),
-        (false, true) => clip1((above_sum + (b.w as i64 >> 1)) >> b.log2w, bit_depth),
+        (true, false) => (left_sum + (to.h as i64 >> 1)) >> to.log2h,
+        (false, true) => (above_sum + (to.w as i64 >> 1)) >> to.log2w,
         (false, false) => mid,
     };
-    for i in 0..b.h {
-        for j in 0..b.w {
-            set(pred, i, j, v);
-        }
+    let v = P::clip(v, to.bit_depth);
+    for i in 0..to.h {
+        to.row(i).fill(v);
     }
 }
 
 /// `Sm_Weights_Tx_4x4` to `Sm_Weights_Tx_64x64` by the base 2 logarithm
 /// of the side.
-fn sm_weights(log2: u32) -> &'static [u8] {
+pub(crate) fn sm_weights(log2: u32) -> &'static [u8] {
     match log2 {
         2 => &SM_WEIGHTS_TX_4X4,
         3 => &SM_WEIGHTS_TX_8X8,
@@ -338,38 +354,33 @@ fn sm_weights(log2: u32) -> &'static [u8] {
 }
 
 /// The smooth intra prediction process (section 7.11.2.6).
-fn smooth(pred: &mut Pred, above: &Edge, left: &Edge, b: Block, mode: IntraMode) {
-    let weight = |table: &[u8], i: usize| i64::from(table.get(i).copied().unwrap_or(0));
-    let wx = sm_weights(b.log2w);
-    let wy = sm_weights(b.log2h);
-    let bottom_left = edge_at(left, b.h as i64 - 1);
-    let top_right = edge_at(above, b.w as i64 - 1);
-    for i in 0..b.h {
-        for j in 0..b.w {
-            let a = edge_at(above, j as i64);
-            let l = edge_at(left, i as i64);
-            let v = match mode {
-                IntraMode::Smooth => {
-                    let p = weight(wy, i) * a
-                        + (256 - weight(wy, i)) * bottom_left
-                        + weight(wx, j) * l
-                        + (256 - weight(wx, j)) * top_right;
-                    round2(p, 9)
-                }
-                IntraMode::SmoothV => {
-                    round2(weight(wy, i) * a + (256 - weight(wy, i)) * bottom_left, 8)
-                }
-                _ => round2(weight(wx, j) * l + (256 - weight(wx, j)) * top_right, 8),
-            };
-            set(pred, i, j, v);
-        }
+fn smooth<P: Pixel>(to: &mut Target<'_, '_, P>, above: &Edge, left: &Edge, mode: IntraMode) {
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if let Some(avx2) = Avx2::detect() {
+        return avx2.smooth(to, above, left, mode);
     }
-}
-
-/// The two edges of a directional prediction, which its filters modify.
-struct Edges<'a> {
-    above: &'a mut Edge,
-    left: &'a mut Edge,
+    let weight = |table: &[u8], i: usize| i64::from(table.get(i).copied().unwrap_or(0));
+    let wx = sm_weights(to.log2w);
+    let wy = sm_weights(to.log2h);
+    let bottom_left = edge_at(left, to.h as i64 - 1);
+    let top_right = edge_at(above, to.w as i64 - 1);
+    to.write(|i, j| {
+        let a = edge_at(above, j as i64);
+        let l = edge_at(left, i as i64);
+        match mode {
+            IntraMode::Smooth => {
+                let p = weight(wy, i) * a
+                    + (256 - weight(wy, i)) * bottom_left
+                    + weight(wx, j) * l
+                    + (256 - weight(wx, j)) * top_right;
+                round2(p, 9)
+            }
+            IntraMode::SmoothV => {
+                round2(weight(wy, i) * a + (256 - weight(wy, i)) * bottom_left, 8)
+            }
+            _ => round2(weight(wx, j) * l + (256 - weight(wx, j)) * top_right, 8),
+        }
+    });
 }
 
 /// Which edges exist and how many of their samples lie in the decoded area:
@@ -491,49 +502,59 @@ fn derivative(i: i32) -> i64 {
         .map_or(0, |&d| i64::from(d))
 }
 
-/// The directional intra prediction process (section 7.11.2.4) at angle
-/// `p_angle`.
-fn directional(
-    pred: &mut Pred,
-    edges: Edges<'_>,
-    b: Block,
+/// Steps 1 to 3 of the directional intra prediction process (section
+/// 7.11.2.4): filters and upsamples the edges `above` and `left` of a block
+/// of `w` by `h` samples. Returns `upsampleAbove` and `upsampleLeft`.
+fn filter_edges(
+    (above, left): (&mut Edge, &mut Edge),
+    (w, h): (usize, usize),
     p_angle: i32,
     space: Space,
     edge_filter_type: Option<bool>,
     bit_depth: BitDepth,
-) {
-    let Edges { above, left } = edges;
-    let (w, h) = (b.w, b.h);
-    let mut upsample_above = 0u32;
-    let mut upsample_left = 0u32;
-    if let Some(filter_type) = edge_filter_type {
-        if p_angle != 90 && p_angle != 180 {
-            if p_angle > 90 && p_angle < 180 && w + h >= 24 {
-                let corner = filter_corner(above, left);
-                edge_set(left, -1, corner);
-                edge_set(above, -1, corner);
-            }
-            if space.have_above {
-                let strength = edge_strength(w, h, filter_type, p_angle - 90);
-                let num_px = space.above_px + (if p_angle < 90 { h } else { 0 }) + 1;
-                edge_filter(above, num_px, strength);
-            }
-            if space.have_left {
-                let strength = edge_strength(w, h, filter_type, p_angle - 180);
-                let num_px = space.left_px + (if p_angle > 180 { w } else { 0 }) + 1;
-                edge_filter(left, num_px, strength);
-            }
+) -> [u32; 2] {
+    let Some(filter_type) = edge_filter_type else {
+        return [0; 2];
+    };
+    if p_angle != 90 && p_angle != 180 {
+        if p_angle > 90 && p_angle < 180 && w + h >= 24 {
+            let corner = filter_corner(above, left);
+            edge_set(left, -1, corner);
+            edge_set(above, -1, corner);
         }
-        if use_upsample(w, h, filter_type, p_angle - 90) {
-            upsample_above = 1;
-            upsample(above, w + (if p_angle < 90 { h } else { 0 }), bit_depth);
+        if space.have_above {
+            let strength = edge_strength(w, h, filter_type, p_angle - 90);
+            let num_px = space.above_px + (if p_angle < 90 { h } else { 0 }) + 1;
+            edge_filter(above, num_px, strength);
         }
-        if use_upsample(w, h, filter_type, p_angle - 180) {
-            upsample_left = 1;
-            upsample(left, h + (if p_angle > 180 { w } else { 0 }), bit_depth);
+        if space.have_left {
+            let strength = edge_strength(w, h, filter_type, p_angle - 180);
+            let num_px = space.left_px + (if p_angle > 180 { w } else { 0 }) + 1;
+            edge_filter(left, num_px, strength);
         }
     }
-    let (above, left) = (&*above, &*left);
+    let upsample_above = use_upsample(w, h, filter_type, p_angle - 90);
+    if upsample_above {
+        upsample(above, w + (if p_angle < 90 { h } else { 0 }), bit_depth);
+    }
+    let upsample_left = use_upsample(w, h, filter_type, p_angle - 180);
+    if upsample_left {
+        upsample(left, h + (if p_angle > 180 { w } else { 0 }), bit_depth);
+    }
+    [upsample_above, upsample_left].map(u32::from)
+}
+
+/// Steps 4 to 9 of the directional intra prediction process (section
+/// 7.11.2.4) at angle `p_angle`, from edges that are filtered. The entries
+/// of `above` past the last one read are overwritten.
+fn directional<P: Pixel>(
+    to: &mut Target<'_, '_, P>,
+    above: &mut Edge,
+    left: &Edge,
+    p_angle: i32,
+    [upsample_above, upsample_left]: [u32; 2],
+) {
+    let (w, h) = (to.w, to.h);
     let dx = if p_angle < 90 {
         derivative(p_angle)
     } else {
@@ -544,49 +565,61 @@ fn directional(
     } else {
         derivative(270 - p_angle)
     };
+    if p_angle == 90 {
+        return to.write(|_, j| edge_at(above, j as i64));
+    }
+    if p_angle == 180 {
+        for i in 0..h {
+            let v = P::clip(edge_at(left, i as i64), to.bit_depth);
+            to.row(i).fill(v);
+        }
+        return;
+    }
+    let max_base_x = ((w + h - 1) as i64) << upsample_above;
+    if p_angle < 90 {
+        // Every position from maxBaseX on predicts AboveRow[ maxBaseX ].
+        let last = edge_at(above, max_base_x) as u16;
+        let past = above.iter_mut().skip(EDGE_START + max_base_x as usize);
+        past.for_each(|a| *a = last);
+    }
+    let above = &*above;
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if let Some(avx2) = Avx2::detect() {
+        let edges = [(above, dx, upsample_above), (left, dy, upsample_left)];
+        return avx2.directional(to, edges, p_angle, max_base_x);
+    }
     let interpolate = |edge: &Edge, base: i64, shift: i64| {
         round2(
             edge_at(edge, base) * (32 - shift) + edge_at(edge, base + 1) * shift,
             5,
         )
     };
-    for i in 0..h as i64 {
-        for j in 0..w as i64 {
-            let v = if p_angle < 90 {
-                let idx = (i + 1) * dx;
-                let base = (idx >> (6 - upsample_above)) + (j << upsample_above);
+    to.write(|i, j| {
+        let (i, j) = (i as i64, j as i64);
+        if p_angle < 90 {
+            let idx = (i + 1) * dx;
+            let base = (idx >> (6 - upsample_above)) + (j << upsample_above);
+            let shift = ((idx << upsample_above) >> 1) & 0x1f;
+            interpolate(above, base.min(max_base_x), shift)
+        } else if p_angle < 180 {
+            let idx = (j << 6) - (i + 1) * dx;
+            let base = idx >> (6 - upsample_above);
+            if base >= -(1 << upsample_above) {
                 let shift = ((idx << upsample_above) >> 1) & 0x1f;
-                let max_base_x = ((w + h - 1) as i64) << upsample_above;
-                if base < max_base_x {
-                    interpolate(above, base, shift)
-                } else {
-                    edge_at(above, max_base_x)
-                }
-            } else if p_angle > 90 && p_angle < 180 {
-                let idx = (j << 6) - (i + 1) * dx;
-                let base = idx >> (6 - upsample_above);
-                if base >= -(1 << upsample_above) {
-                    let shift = ((idx << upsample_above) >> 1) & 0x1f;
-                    interpolate(above, base, shift)
-                } else {
-                    let idx = (i << 6) - (j + 1) * dy;
-                    let base = idx >> (6 - upsample_left);
-                    let shift = ((idx << upsample_left) >> 1) & 0x1f;
-                    interpolate(left, base, shift)
-                }
-            } else if p_angle > 180 {
-                let idx = (j + 1) * dy;
-                let base = (idx >> (6 - upsample_left)) + (i << upsample_left);
+                interpolate(above, base, shift)
+            } else {
+                let idx = (i << 6) - (j + 1) * dy;
+                let base = idx >> (6 - upsample_left);
                 let shift = ((idx << upsample_left) >> 1) & 0x1f;
                 interpolate(left, base, shift)
-            } else if p_angle == 90 {
-                edge_at(above, j)
-            } else {
-                edge_at(left, i)
-            };
-            set(pred, i as usize, j as usize, v);
+            }
+        } else {
+            let idx = (j + 1) * dy;
+            let base = (idx >> (6 - upsample_left)) + (i << upsample_left);
+            let shift = ((idx << upsample_left) >> 1) & 0x1f;
+            interpolate(left, base, shift)
         }
-    }
+    });
 }
 
 /// One prediction of chroma from luma: the inputs of the predict chroma

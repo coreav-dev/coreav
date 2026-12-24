@@ -5,18 +5,23 @@
 //! (7.11.4), the prediction of intra block copy (5.11.33, 7.11.3) and
 //! dequantization (7.12.3), around the kernels of `coreav-kernels-av1`.
 
+use std::ops::Range;
+
 use coreav_kernels_av1::{
     BitDepth, Cfl, InterBlock, Intra, IntraMode, Pixel, Plane, PlaneMut, TxSize, TxType,
     block_inter_prediction, inverse_transform_add, predict_cfl, predict_intra, predict_palette,
     write_prediction,
 };
 
+use crate::blocks::TileBlocks;
+use crate::coeffs::get_scan;
 use crate::error::{Error, LimitKind, Result};
 use crate::frame::FrameHeader;
 use crate::mv::Mv;
-use crate::palette::MAP_SIZE;
+use crate::palette::color_map_size;
+use crate::parsed::{ParsedSuperblock, ParsedTransform};
+use crate::refs::FrameReferences;
 use crate::sequence::SequenceHeader;
-use crate::symbol::Symbols;
 use crate::tables::{
     AC_QLOOKUP, ANGLE_STEP, D67_PRED, DC_PRED, DC_QLOOKUP, H_PRED, IDTX, II_DC_PRED, II_H_PRED,
     II_SMOOTH_PRED, II_V_PRED, INTRA_FRAME, MI_SIZE, MODE_TO_ANGLE, PAETH_PRED, QM_OFFSET,
@@ -24,7 +29,7 @@ use crate::tables::{
     SMOOTH_V_PRED, SUBPEL_BITS, TX_16X32, TX_16X64, TX_32X16, TX_32X32, TX_32X64, TX_64X16,
     TX_64X32, TX_64X64, TX_HEIGHT, TX_HEIGHT_LOG2, TX_WIDTH, TX_WIDTH_LOG2, UV_CFL_PRED, V_PRED,
 };
-use crate::tile::{Block, Tile, at, at2};
+use crate::tile::{Block, at, at2};
 
 /// The planes of a frame of samples of type `P`, each `stride` samples
 /// wide and `rows` high: the decoded area (`MiCols * MI_SIZE` by `MiRows *
@@ -89,6 +94,44 @@ impl<P: Pixel> Planes<P> {
             width,
             height,
         )
+    }
+
+    /// The first `width` samples of the rows `rows` of `plane`, the first of
+    /// them row 0.
+    pub(crate) fn band(
+        &self,
+        plane: usize,
+        rows: Range<usize>,
+        width: usize,
+    ) -> Option<Plane<'_, P>> {
+        let stride = *self.stride.get(plane)?;
+        let data = self.data.get(plane)?;
+        Plane::new(
+            data.get(rows.start * stride..rows.end * stride)?,
+            stride,
+            width,
+            rows.len(),
+        )
+    }
+
+    /// The rows `rows` of `plane` to write, the first of them row 0.
+    pub(crate) fn band_mut(&mut self, plane: usize, rows: Range<usize>) -> Option<PlaneMut<'_, P>> {
+        let stride = *self.stride.get(plane)?;
+        let data = self.data.get_mut(plane)?;
+        PlaneMut::new(
+            data.get_mut(rows.start * stride..rows.end * stride)?,
+            stride,
+            stride,
+            rows.len(),
+        )
+    }
+
+    /// The samples of the rows `rows` of `plane`.
+    pub(crate) fn rows(&self, plane: usize, rows: Range<usize>) -> Option<&[P]> {
+        let stride = *self.stride.get(plane)?;
+        self.data
+            .get(plane)?
+            .get(rows.start * stride..rows.end * stride)
     }
 
     /// Each plane's row length and row count.
@@ -211,6 +254,10 @@ impl Samples {
     }
 }
 
+/// The error of a record that does not hold what its blocks need, which no
+/// stream gives.
+const RECORD_ERROR: Error = Error::Invalid("a parsed superblock is short of data");
+
 /// `BlockDecoded[ plane ][ y ][ x ]` for y and x from -1 to 32, at
 /// `[ plane ][ (y + 1) * 34 + x + 1 ]`.
 #[derive(Clone, Debug)]
@@ -255,7 +302,143 @@ pub(crate) struct Placed {
     pub(crate) y: usize,
 }
 
-impl<S: Symbols> Tile<'_, S> {
+/// What reconstruction keeps between blocks, and the buffers it reuses.
+pub(crate) struct Scratch {
+    /// `BlockDecoded` of the current superblock, with its border.
+    block_decoded: BlockDecoded,
+    /// `MaxLumaW` and `MaxLumaH`.
+    max_luma: (usize, usize),
+    /// `Dequant` while a transform block is reconstructed, and zeros between
+    /// transform blocks.
+    dequant: Vec<i32>,
+    /// `preds` of the inter prediction process (7.11.3.1). What an earlier
+    /// prediction left has no meaning.
+    pub(crate) preds: [Vec<i32>; 2],
+    /// `Mask` of the inter prediction process (7.11.3.1), its rows
+    /// `mask_stride` weights apart.
+    pub(crate) mask: Vec<u8>,
+    pub(crate) mask_stride: usize,
+    /// `LocalWarpParams` of the block being predicted when `LocalValid` is
+    /// 1.
+    pub(crate) local_warp: Option<[i64; 6]>,
+}
+
+impl Default for Scratch {
+    fn default() -> Self {
+        Scratch {
+            block_decoded: BlockDecoded::default(),
+            max_luma: (0, 0),
+            dequant: vec![0; 1024],
+            preds: Default::default(),
+            mask: vec![0; 128 * 128],
+            mask_stride: 0,
+            local_warp: None,
+        }
+    }
+}
+
+/// The reconstruction of a tile's superblocks: the frame's samples, and
+/// what it reads of the frame's headers, blocks and references.
+pub(crate) struct Reconstruction<'a> {
+    pub(crate) seq: &'a SequenceHeader,
+    pub(crate) hdr: &'a FrameHeader,
+    pub(crate) blocks: &'a TileBlocks,
+    /// The earlier frames this frame reads.
+    pub(crate) refs: &'a FrameReferences,
+    pub(crate) mi_row_end: usize,
+    pub(crate) mi_col_end: usize,
+    pub(crate) mi_rows: usize,
+    pub(crate) mi_cols: usize,
+    pub(crate) num_planes: usize,
+    pub(crate) sub_x: usize,
+    pub(crate) sub_y: usize,
+    /// `CurrFrame`.
+    pub(crate) samples: &'a mut Samples,
+    pub(crate) scratch: &'a mut Scratch,
+}
+
+impl Reconstruction<'_> {
+    /// Predicts and reconstructs the blocks of the superblock at the 4x4
+    /// position `(r, c)`, whose coefficients are `levels`.
+    pub(crate) fn superblock(
+        &mut self,
+        (r, c): (usize, usize),
+        parsed: &ParsedSuperblock,
+        levels: &[i32],
+    ) -> Result<()> {
+        self.clear_block_decoded_flags(r, c, self.sb_mask() + 1);
+        let mut transforms = parsed.transforms.as_slice();
+        let mut levels = levels;
+        for parsed_block in &parsed.blocks {
+            let b = &parsed_block.block;
+            self.compute_prediction(b)?;
+            let (own, rest) = transforms
+                .split_at_checked(parsed_block.transforms)
+                .ok_or(RECORD_ERROR)?;
+            transforms = rest;
+            for t in own {
+                let (own, rest) = levels
+                    .split_at_checked(usize::from(t.eob))
+                    .ok_or(RECORD_ERROR)?;
+                levels = rest;
+                let maps = parsed_block
+                    .color_maps
+                    .map(|start| parsed.color_maps.get(start..).unwrap_or_default());
+                self.transform_block(b, t, own, maps)?;
+            }
+        }
+        debug_assert!(transforms.is_empty() && levels.is_empty());
+        Ok(())
+    }
+
+    /// `transform_block( )` (5.11.35) after its syntax: the palette or intra
+    /// prediction of an intra block, and the reconstruction of the
+    /// coefficients `levels`.
+    fn transform_block(
+        &mut self,
+        b: &Block,
+        t: &ParsedTransform,
+        levels: &[i32],
+        color_maps: [&[u8]; 2],
+    ) -> Result<()> {
+        let plane = usize::from(t.plane);
+        let p = Placed {
+            plane,
+            start_x: t.start_x as usize,
+            start_y: t.start_y as usize,
+            tx_sz: usize::from(t.tx_sz),
+            x: usize::from(t.x),
+            y: usize::from(t.y),
+        };
+        if !b.is_inter {
+            if at(&b.palette, usize::from(plane > 0)).size > 0 {
+                self.predict_palette(b, p, color_maps)?;
+            } else {
+                self.predict_intra(b, p)?;
+            }
+            if plane == 0 {
+                self.scratch.max_luma = (
+                    p.start_x + usize::from(at(&TX_WIDTH, p.tx_sz)),
+                    p.start_y + usize::from(at(&TX_HEIGHT, p.tx_sz)),
+                );
+            }
+        }
+        if !levels.is_empty() {
+            self.reconstruct(b, p, usize::from(t.plane_tx_type), levels)?;
+        }
+        self.set_block_decoded(p);
+        Ok(())
+    }
+
+    /// `subsampling_x` and `subsampling_y` for a chroma plane, 0 for luma.
+    pub(crate) fn subsampling(&self, plane: usize) -> (usize, usize) {
+        if plane > 0 {
+            (self.sub_x, self.sub_y)
+        } else {
+            (0, 0)
+        }
+    }
+
     /// `clear_block_decoded_flags( r, c, sbSize4 )` (5.11.3).
     pub(crate) fn clear_block_decoded_flags(&mut self, r: usize, c: usize, sb_size4: usize) {
         for plane in 0..self.num_planes {
@@ -265,10 +448,11 @@ impl<S: Symbols> Tile<'_, S> {
             for y in -1..=(sb_size4 >> sub_y) as isize {
                 for x in -1..=(sb_size4 >> sub_x) as isize {
                     let decoded = (y < 0 && x < sb_width4) || (x < 0 && y < sb_height4);
-                    self.block_decoded.set(plane, y, x, decoded);
+                    self.scratch.block_decoded.set(plane, y, x, decoded);
                 }
             }
-            self.block_decoded
+            self.scratch
+                .block_decoded
                 .set(plane, (sb_size4 >> sub_y) as isize, -1, false);
         }
     }
@@ -302,7 +486,9 @@ impl<S: Symbols> Tile<'_, S> {
         let (row, col, step_x, step_y) = self.sub_block(p);
         for i in 0..step_y {
             for j in 0..step_x {
-                self.block_decoded.set(p.plane, row + i, col + j, true);
+                self.scratch
+                    .block_decoded
+                    .set(p.plane, row + i, col + j, true);
             }
         }
     }
@@ -402,8 +588,8 @@ impl<S: Symbols> Tile<'_, S> {
             log2h: u32::from(at(&TX_HEIGHT_LOG2, p.tx_sz)),
             have_left: avail_l || p.x > 0,
             have_above: avail_u || p.y > 0,
-            have_above_right: self.block_decoded.get(plane, row - 1, col + step_x),
-            have_below_left: self.block_decoded.get(plane, row + step_y, col - 1),
+            have_above_right: self.scratch.block_decoded.get(plane, row - 1, col + step_x),
+            have_below_left: self.scratch.block_decoded.get(plane, row + step_y, col - 1),
             max_x: ((self.mi_cols * MI_SIZE) >> sub_x).saturating_sub(1),
             max_y: ((self.mi_rows * MI_SIZE) >> sub_y).saturating_sub(1),
             mode: intra_mode,
@@ -419,8 +605,8 @@ impl<S: Symbols> Tile<'_, S> {
             log2h: intra.log2h,
             sub_x: sub_x == 1,
             sub_y: sub_y == 1,
-            max_luma_w: self.max_luma.0,
-            max_luma_h: self.max_luma.1,
+            max_luma_w: self.scratch.max_luma.0,
+            max_luma_h: self.scratch.max_luma.1,
             alpha: if plane == 1 {
                 b.cfl_alpha_u
             } else {
@@ -471,8 +657,14 @@ impl<S: Symbols> Tile<'_, S> {
             log2h: (h * 4).trailing_zeros(),
             have_left: avail_l,
             have_above: avail_u,
-            have_above_right: self.block_decoded.get(plane, row - 1, col + w as isize),
-            have_below_left: self.block_decoded.get(plane, row + h as isize, col - 1),
+            have_above_right: self
+                .scratch
+                .block_decoded
+                .get(plane, row - 1, col + w as isize),
+            have_below_left: self
+                .scratch
+                .block_decoded
+                .get(plane, row + h as isize, col - 1),
             max_x: ((self.mi_cols * MI_SIZE) >> sub_x).saturating_sub(1),
             max_y: ((self.mi_rows * MI_SIZE) >> sub_y).saturating_sub(1),
             mode,
@@ -492,33 +684,34 @@ impl<S: Symbols> Tile<'_, S> {
     }
 
     /// `predict_palette( plane, startX, startY, x, y, txSz )` (7.11.4).
-    pub(crate) fn predict_palette(&mut self, b: &Block, p: Placed) -> Result<()> {
+    fn predict_palette(&mut self, b: &Block, p: Placed, color_maps: [&[u8]; 2]) -> Result<()> {
         let (w, h) = (
             usize::from(at(&TX_WIDTH, p.tx_sz)),
             usize::from(at(&TX_HEIGHT, p.tx_sz)),
         );
         let bit_depth = self.bit_depth()?;
         let (palette, map) = match p.plane {
-            0 => (b.palette[0].colors(), &self.color_map_y),
-            1 => (b.palette[1].colors(), &self.color_map_uv),
+            0 => (b.palette[0].colors(), color_maps[0]),
+            1 => (b.palette[1].colors(), color_maps[1]),
             _ => (
                 b.palette_colors_v
                     .get(..usize::from(b.palette[1].size))
                     .unwrap_or_default(),
-                &self.color_map_uv,
+                color_maps[1],
             ),
         };
         #[cfg(test)]
         crate::tile::tests::coverage::palette();
-        let start = (p.y * 4) * MAP_SIZE + p.x * 4;
-        let map = map.as_flattened().get(start..).unwrap_or_default();
+        let (stride, _) = color_map_size(b.mi_size, self.subsampling(p.plane));
+        let start = (p.y * 4) * stride + p.x * 4;
+        let map = map.get(start..).unwrap_or_default();
         let (x, y) = (p.start_x, p.start_y);
         let done = match &mut *self.samples {
             Samples::Eight(planes) => planes.plane_mut(p.plane).and_then(|mut plane| {
-                predict_palette(&mut plane, x, y, w, h, palette, map, MAP_SIZE, bit_depth)
+                predict_palette(&mut plane, x, y, w, h, palette, map, stride, bit_depth)
             }),
             Samples::High(planes) => planes.plane_mut(p.plane).and_then(|mut plane| {
-                predict_palette(&mut plane, x, y, w, h, palette, map, MAP_SIZE, bit_depth)
+                predict_palette(&mut plane, x, y, w, h, palette, map, stride, bit_depth)
             }),
         };
         done.ok_or(Error::Invalid(
@@ -532,8 +725,14 @@ impl<S: Symbols> Tile<'_, S> {
     }
 
     /// `reconstruct( plane, x, y, txSz )` (7.12.3) of the coefficients in
-    /// `Quant`, whose transform type is `plane_tx_type`.
-    pub(crate) fn reconstruct(&mut self, b: &Block, p: Placed, plane_tx_type: usize) -> Result<()> {
+    /// `levels`, whose transform type is `plane_tx_type`.
+    fn reconstruct(
+        &mut self,
+        b: &Block,
+        p: Placed,
+        plane_tx_type: usize,
+        levels: &[i32],
+    ) -> Result<()> {
         let plane = p.plane;
         let tx_sz = p.tx_sz;
         let dq_denom = match tx_sz {
@@ -541,14 +740,10 @@ impl<S: Symbols> Tile<'_, S> {
             TX_64X64 | TX_32X64 | TX_64X32 => 4,
             _ => 1,
         };
-        let log2w = usize::from(at(&TX_WIDTH_LOG2, tx_sz));
-        let log2h = usize::from(at(&TX_HEIGHT_LOG2, tx_sz));
-        let tw = (1usize << log2w).min(32);
-        let th = (1usize << log2h).min(32);
         let bit_depth = self.bit_depth()?;
         let depth = usize::from(self.seq.color.bit_depth - 8) >> 1;
         let q = &self.hdr.quantization;
-        let qindex = self.qindex(b);
+        let qindex = b.qindex;
         let (dc_delta, ac_delta) = match plane {
             0 => (q.delta_q_y_dc, 0),
             1 => (q.delta_q_u_dc, q.delta_q_u_ac),
@@ -573,21 +768,21 @@ impl<S: Symbols> Tile<'_, S> {
             .flatten();
         let qm_offset = usize::from(at(&QM_OFFSET, tx_sz));
         let limit = 1i64 << (7 + self.seq.color.bit_depth);
-        let mut dequant = [0i32; 32 * 32];
-        for i in 0..th {
-            for j in 0..tw {
-                let k = i * tw + j;
-                let q = if k == 0 { dc_quant } else { ac_quant };
-                let q2 = match matrix {
-                    Some(m) => (q * i64::from(at(m, qm_offset + k)) + 16) >> 5,
-                    None => q,
-                };
-                let dq = i64::from(at(&self.quant, k)) * q2;
-                let magnitude = (dq.abs() & 0xFF_FFFF) / dq_denom;
-                let dq2 = if dq < 0 { -magnitude } else { magnitude };
-                if let Some(d) = dequant.get_mut(k) {
-                    *d = dq2.clamp(-limit, limit - 1) as i32;
-                }
+        debug_assert!(self.scratch.dequant.iter().all(|&d| d == 0));
+        let scan = get_scan(tx_sz, plane_tx_type);
+        let scan = scan.get(..levels.len()).unwrap_or(scan);
+        for (&level, &k) in levels.iter().zip(scan) {
+            let k = usize::from(k);
+            let q = if k == 0 { dc_quant } else { ac_quant };
+            let q2 = match matrix {
+                Some(m) => (q * i64::from(at(m, qm_offset + k)) + 16) >> 5,
+                None => q,
+            };
+            let dq = i64::from(level) * q2;
+            let magnitude = (dq.abs() & 0xFF_FFFF) / dq_denom;
+            let dq2 = if dq < 0 { -magnitude } else { magnitude };
+            if let Some(d) = self.scratch.dequant.get_mut(k) {
+                *d = dq2.clamp(-limit, limit - 1) as i32;
             }
         }
         #[cfg(test)]
@@ -599,18 +794,24 @@ impl<S: Symbols> Tile<'_, S> {
         };
         let at = (p.start_x, p.start_y);
         let lossless = b.lossless;
+        let dequant = &self.scratch.dequant;
         let done = match &mut *self.samples {
             Samples::Eight(planes) => planes.plane_mut(plane).and_then(|mut plane| {
                 inverse_transform_add(
-                    &mut plane, at.0, at.1, tx_size, tx_type, lossless, &dequant, bit_depth,
+                    &mut plane, at.0, at.1, tx_size, tx_type, lossless, dequant, bit_depth,
                 )
             }),
             Samples::High(planes) => planes.plane_mut(plane).and_then(|mut plane| {
                 inverse_transform_add(
-                    &mut plane, at.0, at.1, tx_size, tx_type, lossless, &dequant, bit_depth,
+                    &mut plane, at.0, at.1, tx_size, tx_type, lossless, dequant, bit_depth,
                 )
             }),
         };
+        for &k in scan {
+            if let Some(d) = self.scratch.dequant.get_mut(usize::from(k)) {
+                *d = 0;
+            }
+        }
         done.ok_or(Error::Invalid(
             "a transform block is outside the frame or of a type its size does not have",
         ))
@@ -654,7 +855,7 @@ fn round2_signed(x: i64, n: u32) -> i64 {
 }
 
 /// Predicts the block `block` describes from `plane` of `planes` into the
-/// same plane at `(x, y)`, up to the plane's edges.
+/// same plane at `(x, y)`, up to the plane's edges, by way of `pred`.
 pub(crate) fn inter<P: Pixel>(
     planes: &mut Planes<P>,
     plane: usize,
@@ -662,13 +863,23 @@ pub(crate) fn inter<P: Pixel>(
     y: usize,
     block: &InterBlock,
     bit_depth: BitDepth,
+    pred: &mut Vec<i32>,
 ) -> Option<()> {
     let w = block.w.min(planes.stride.get(plane)?.checked_sub(x)?);
     let h = block.h.min(planes.rows.get(plane)?.checked_sub(y)?);
     let mut samples = planes.plane_mut(plane)?;
-    let mut pred = vec![0; block.w * block.h];
-    block_inter_prediction(&samples.as_plane(), block, bit_depth, &mut pred)?;
-    write_prediction(&mut samples, x, y, w, h, &pred, block.w, bit_depth)
+    let pred = room(pred, block.w * block.h);
+    block_inter_prediction(&samples.as_plane(), block, bit_depth, pred)?;
+    write_prediction(&mut samples, x, y, w, h, pred, block.w, bit_depth)
+}
+
+/// The first `len` values of `pred`, which grows to hold them. They are what
+/// an earlier prediction left there, for the caller to overwrite.
+pub(crate) fn room(pred: &mut Vec<i32>, len: usize) -> &mut [i32] {
+    if pred.len() < len {
+        pred.resize(len, 0);
+    }
+    pred.get_mut(..len).unwrap_or_default()
 }
 
 /// Predicts one transform block of `plane` in `planes`.

@@ -18,7 +18,7 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use coreav_audio::{OutputFormat, SampleFormat, Warning};
 use coreav_decode::ErrorKind;
@@ -209,10 +209,13 @@ pub struct EncodedAudio {
     description: Description,
     /// The media timescale: the output's sample rate.
     pub(crate) timescale: u32,
-    /// Media ticks of silence before the first presented sample: where a
-    /// Matroska source's stream starts ([`matroska_start`]); 0 for an MP4
-    /// source, whose leading empty edit the decoder writes as silence.
+    /// Media ticks before the first presented sample: where the caller of
+    /// [`encode`] placed it, or where a Matroska source's stream starts
+    /// ([`matroska_start`]); otherwise 0 for an MP4 source, whose leading
+    /// empty edit the decoder writes as silence.
     pub(crate) start: u64,
+    /// Samples of silence the decoder wrote for leading empty edits.
+    leading_silence: u64,
     /// The packets, back to back in `spool`.
     pub(crate) samples: Vec<AudioSample>,
     pub(crate) spool: Arc<Spool>,
@@ -260,6 +263,7 @@ impl EncodedAudio {
             description: Description::Mp4 { entry, roll: 0 },
             timescale: audio.sample_rate,
             start: 0,
+            leading_silence: 0,
             samples,
             spool: Arc::clone(&audio.spool),
         })
@@ -306,8 +310,18 @@ impl EncodedAudio {
     pub(crate) fn mp4_description(&self) -> Result<(Cow<'_, [u8]>, u16), Error> {
         match &self.description {
             Description::Mp4 { entry, roll } => Ok((Cow::Borrowed(entry), *roll)),
-            Description::Mp3(_) => {
-                mp3_sample_entry(self.timescale, self.summary.channels).map(|e| (Cow::Owned(e), 0))
+            Description::Mp3(info) => {
+                if self.leading_silence > 0 {
+                    return Err(Error::Unsupported(
+                        "MP3 in MP4 from an audio stream that does not start at time 0".into(),
+                    ));
+                }
+                let sizes: Vec<u32> = self.samples.iter().map(|sample| sample.size).collect();
+                let duration = self.samples.first().map_or(1, |sample| sample.duration);
+                let rates =
+                    mp3::decoder_rates(&sizes, duration, self.timescale, info.constant_rate());
+                mp3_sample_entry(self.timescale, self.summary.channels, rates)
+                    .map(|entry| (Cow::Owned(entry), 0))
             }
         }
     }
@@ -446,13 +460,18 @@ impl EncodedAudio {
 /// Decodes the stream `encode` names from `source` and encodes it. The
 /// encoder runs through `launcher` (or directly when it is `None`; for
 /// tests) and is killed at `deadline`; its packets go to a spool file next
-/// to `output`, at most `max_spool_bytes` of them. With `range`, only
-/// its samples are encoded, and a stream whose presentation does not start
-/// at zero is refused.
+/// to `output`, at most `max_spool_bytes` of them. With `range`, only its
+/// samples are encoded, and a stream whose presentation does not start at
+/// zero is refused. With `start`, the audio starts there in the output,
+/// wherever it starts in the source, and an MP4 source's leading empty edits
+/// are not encoded as silence. Where they are all there is, they are
+/// refused, or encoded as silence if they are several and the media edits
+/// after them present none of the first packets, or one of them in part.
 #[allow(clippy::too_many_arguments)]
 pub fn encode<S: Source>(
     mut source: S,
     encode: &Encode<'_>,
+    start: Option<Duration>,
     range: Option<AudioRange>,
     limits: &coreav_audio::Limits,
     launcher: Option<&ExecLauncher>,
@@ -469,7 +488,7 @@ pub fn encode<S: Source>(
                 }
                 Encode::Opus(_) => {}
             }
-            let options = coreav_audio::Options {
+            let mut options = coreav_audio::Options {
                 stream: requested,
                 format: SampleFormat::F32,
                 threads: 1,
@@ -478,10 +497,32 @@ pub fn encode<S: Source>(
                     Encode::Aac(..) | Encode::Mp3(..) => None,
                 },
                 channels: None,
+                skip_leading_silence: start.is_some(),
             };
-            let summary =
-                coreav_audio::decode(&mut source, &options, limits, feed).map_err(Error::Audio)?;
-            let start = matroska_start(&mut source, Some(summary.stream_index), limits)?;
+            let mut late = LateStart { feed, format: None };
+            let mut summary = coreav_audio::decode(&mut source, &options, limits, &mut late)
+                .map_err(Error::Audio)?;
+            let feed = late.feed;
+            // Audio that presents nothing after its delay has only the
+            // delay's silence to encode.
+            let start = start.filter(|_| summary.samples > 0);
+            if summary.samples == 0 {
+                if options.skip_leading_silence
+                    && starts_late(&mut source, summary.stream_index, limits)
+                {
+                    return Err(Error::Unsupported(
+                        "audio that presents nothing after its delay".into(),
+                    ));
+                }
+                options.skip_leading_silence = false;
+                summary = coreav_audio::decode(&mut source, &options, limits, feed)
+                    .map_err(Error::Audio)?;
+            }
+            let start = match start {
+                Some(start) => u64::try_from(start.as_nanos())
+                    .map_err(|_| Error::Unsupported("an audio start past 2^64 ns".into()))?,
+                None => matroska_start(&mut source, Some(summary.stream_index), limits)?,
+            };
             Ok((summary, start))
         },
         encode,
@@ -848,6 +889,7 @@ fn encode_with(
             .into_iter()
             .map(|size| AudioSample { size, duration })
             .collect(),
+        leading_silence: summary.timeline.start,
         spool: Arc::new(spool),
     })
 }
@@ -933,6 +975,44 @@ fn probe_encoder(
         )));
     }
     Ok(())
+}
+
+/// How many packets [`starts_late`] reads.
+const START_PACKETS: usize = 64;
+
+/// Whether the stream `index` of an MP4 source has a single media edit after
+/// at most one empty edit, or presents one of its first packets after time 0,
+/// with none of them before it.
+fn starts_late<S: Source>(source: &mut S, index: usize, limits: &coreav_audio::Limits) -> bool {
+    use coreav_isobmff as mp4;
+    let audio = mp4::Allowlist::new(&[
+        mp4::Codec::Aac,
+        mp4::Codec::Mp3,
+        mp4::Codec::Opus,
+        mp4::Codec::Flac,
+        mp4::Codec::Pcm,
+    ]);
+    mp4::probe(&mut *source, &limits.isobmff, &audio).is_ok_and(|movie| {
+        let mut budget = mp4::Budget::new(&limits.isobmff);
+        movie
+            .tracks
+            .iter()
+            .find(|track| track.stream_index == index)
+            .is_some_and(|track| {
+                matches!(track.edit_list, mp4::EditList::Simple { .. })
+                    || movie
+                        .packets(track.index, source, &limits.isobmff, &mut budget)
+                        .is_ok_and(|packets| {
+                            let mut times = packets
+                                .take(START_PACKETS)
+                                .map_while(Result::ok)
+                                .filter_map(|p| Some((p.pts?.round(), p.presented)))
+                                .peekable();
+                            times.peek().is_some_and(|(first, _)| *first >= 0)
+                                && times.any(|(time, presented)| presented && time > 0)
+                        })
+            })
+    })
 }
 
 /// Where the stream `index` of a Matroska source starts on the segment's
@@ -1037,8 +1117,11 @@ pub fn aac_sample_entry(config: &[u8], rate: u32, channels: u8) -> Result<Vec<u8
 /// The `mp4a` sample entry of MP3 at `rate` Hz (ISO/IEC 14496-14 5.6), at
 /// the sampling frequencies ISO/IEC 14496-1 has an object type for: not
 /// the 8, 11.025 and 12 kHz of MPEG-2.5.
-pub fn mp3_sample_entry(rate: u32, channels: u8) -> Result<Vec<u8>, Error> {
-    let payload = mpeg_audio_esds(rate)
+///
+/// `rates` are its decoding buffer in bytes, and its maximum and average bit
+/// rates.
+pub fn mp3_sample_entry(rate: u32, channels: u8, rates: [u32; 3]) -> Result<Vec<u8>, Error> {
+    let payload = mpeg_audio_esds(rate, rates)
         .ok_or_else(|| Error::Unsupported(format!("MP3 audio at {rate} Hz in MP4 output")))?;
     audio_sample_entry(
         FourCc(*b"mp4a"),
@@ -1339,6 +1422,27 @@ impl Feed<'_> {
             #[cfg(feature = "input-capture")]
             capture,
         })
+    }
+}
+
+/// Starts the encoder with the first samples, so that a decode without any
+/// leaves the feed unused.
+struct LateStart<'a, 'b> {
+    feed: &'a mut Feed<'b>,
+    format: Option<OutputFormat>,
+}
+
+impl coreav_audio::Sink for LateStart<'_, '_> {
+    fn start(&mut self, format: &OutputFormat) -> Result<(), coreav_audio::Error> {
+        self.format = Some(*format);
+        Ok(())
+    }
+
+    fn write(&mut self, samples: &[u8]) -> Result<(), coreav_audio::Error> {
+        if let Some(format) = self.format.take() {
+            self.feed.start(&format)?;
+        }
+        self.feed.write(samples)
     }
 }
 
@@ -1982,7 +2086,7 @@ mod tests {
             (22_050, 0x69),
             (16_000, 0x69),
         ] {
-            let entry = mp3_sample_entry(rate, 1).unwrap();
+            let entry = mp3_sample_entry(rate, 1, [0x12_0345, 0x2_0001, 0x1_f400]).unwrap();
             assert_eq!(&entry[4..8], b"mp4a");
             assert_eq!(&entry[24..26], &[0, 1]);
             assert_eq!(&entry[32..36], &(rate << 16).to_be_bytes());
@@ -1990,14 +2094,14 @@ mod tests {
             esds.extend(b"esds");
             esds.extend([0, 0, 0, 0, 3, 0x80, 0x80, 0x80, 27, 0, 0, 0]);
             esds.extend([4, 0x80, 0x80, 0x80, 13, object_type, 0x15]);
-            esds.extend([0; 11]);
+            esds.extend([0x12, 3, 0x45, 0, 2, 0, 1, 0, 1, 0xf4, 0]);
             esds.extend([6, 0x80, 0x80, 0x80, 1, 2]);
             esds[3] = u8::try_from(esds.len()).unwrap();
             assert_eq!(&entry[36..], esds);
         }
         for rate in [8_000, 11_025, 12_000, 88_200] {
             assert!(matches!(
-                mp3_sample_entry(rate, 2),
+                mp3_sample_entry(rate, 2, [0; 3]),
                 Err(Error::Unsupported(_))
             ));
         }

@@ -195,7 +195,8 @@ pub fn request(
             let bitrate = match audio_bitrate {
                 None => None,
                 Some(text) => match bits(text).and_then(|b| u32::try_from(b).ok()) {
-                    Some(b) if range.contains(&b) => Some(b),
+                    // `-q:a` decides, and the bit rate is not used.
+                    Some(b) if audio_quality.is_some() || range.contains(&b) => Some(b),
                     _ => return Err(refused("-b:a", text, why)),
                 },
             };

@@ -1,6 +1,7 @@
-use std::{collections::VecDeque, time::Instant};
+use std::{collections::VecDeque, sync::Arc, time::Instant};
 
 use coreav_decode::native_hevc_private::OutputFrame;
+use coreav_decode::picture_pool::Pool;
 use coreav_decode::{Error, Limits};
 use coreav_frame::{Chroma, ChromaLocation, ColorInfo, Frame, Picture, PixelFormat, Pixels, Plane};
 use coreav_hevc::{
@@ -16,9 +17,12 @@ pub(super) struct Output {
     color: ColorInfo,
     pub(super) ready: VecDeque<OutputFrame>,
     pending: u64,
+    queued: u64,
     pending_memory: usize,
     decoded: u64,
     owner_bytes: usize,
+    pub(super) pool: Arc<Pool>,
+    slots: usize,
 }
 
 impl Output {
@@ -27,6 +31,7 @@ impl Output {
         deadline: Instant,
         color: ColorInfo,
         name_capacity: usize,
+        threads: usize,
     ) -> Result<Self, Error> {
         check_deadline(deadline)?;
         let owner_bytes = core::mem::size_of::<super::NativeDecoder>()
@@ -38,9 +43,12 @@ impl Output {
             color,
             ready: VecDeque::new(),
             pending: 0,
+            queued: 0,
             pending_memory: 0,
             decoded: 0,
             owner_bytes,
+            pool: Arc::default(),
+            slots: threads.clamp(1, 16) + 2,
         })
     }
 
@@ -60,10 +68,18 @@ impl Output {
             .ok_or(limit("HEVC output memory overflow"))
     }
 
+    /// Queued frames and idle pictures share one bound. A queued frame can outlast its
+    /// share of `pending` (see `consume`), so the pool counts the queue itself.
+    fn set_queued(&mut self, bytes: u64) {
+        self.queued = bytes;
+        self.pool.pending(bytes);
+    }
+
     pub(super) fn pop(&mut self) -> Option<Frame> {
         self.ready.pop_front().map(|entry| {
             self.pending -= entry.bytes;
             self.pending_memory -= entry.memory;
+            self.set_queued(self.queued - entry.bytes);
             entry.frame
         })
     }
@@ -83,6 +99,7 @@ impl Output {
     pub(super) fn pop_rows(&mut self) -> Option<Frame> {
         self.ready.pop_front().map(|entry| {
             self.pending_memory -= entry.memory;
+            self.set_queued(self.queued - entry.bytes);
             entry.frame
         })
     }
@@ -209,60 +226,37 @@ impl Output {
                 .map_err(codec_error)?;
             memory.release(old).map_err(codec_error)?;
         }
-        let mut planes = Vec::new();
-        memory
-            .reserve(3 * core::mem::size_of::<Plane>())
-            .map_err(codec_error)?;
-        planes
-            .try_reserve_exact(3)
-            .map_err(|_| limit("HEVC plane descriptors allocation"))?;
-        let mut owned = planes
-            .capacity()
-            .checked_mul(core::mem::size_of::<Plane>())
-            .ok_or(limit("HEVC plane descriptor size overflow"))?;
+        let descriptors = 3 * core::mem::size_of::<Plane>();
+        let length = usize::try_from(bytes).map_err(|_| limit("HEVC output size overflow"))?;
+        memory.reserve(descriptors).map_err(codec_error)?;
+        memory.reserve(length).map_err(codec_error)?;
+        let (width, height) = (info.visible_width, info.visible_height);
+        let format = PixelFormat::Yuv {
+            chroma: Chroma::Cs420,
+            depth: info.bit_depth as u8,
+        };
+        self.pool.configure(
+            width,
+            height,
+            format,
+            bytes
+                .saturating_mul(self.slots as u64)
+                .min(self.limits.max_pending_bytes),
+            self.slots,
+        );
+        self.pool.pending(self.queued);
+        let mut pixels = self.pool.take(width, height, format)?;
+        let capacity = pixels.capacity_bytes();
         memory
             .reserve(
-                owned
-                    .checked_sub(3 * core::mem::size_of::<Plane>())
+                capacity
+                    .checked_sub(length)
                     .ok_or(invalid("HEVC plane capacity"))?,
             )
             .map_err(codec_error)?;
-        for component in 0..3 {
-            let scale = if component == 0 { 2usize } else { 1 };
-            let width = info.visible_width as usize * scale / 2;
-            let height = info.visible_height as usize * scale / 2;
-            let stride = width
-                .checked_mul(sample_bytes)
-                .ok_or(limit("HEVC row size overflow"))?;
-            let length = stride
-                .checked_mul(height)
-                .ok_or(limit("HEVC plane size overflow"))?;
-            memory.reserve(length).map_err(codec_error)?;
-            let mut data = Vec::new();
-            data.try_reserve_exact(length)
-                .map_err(|_| limit("HEVC plane allocation"))?;
-            memory
-                .reserve(
-                    data.capacity()
-                        .checked_sub(length)
-                        .ok_or(invalid("HEVC plane capacity"))?,
-                )
-                .map_err(codec_error)?;
-            owned = owned
-                .checked_add(data.capacity())
-                .ok_or(limit("HEVC output capacity overflow"))?;
-            data.resize(length, 0);
-            planes.push(Plane::new(data, stride));
-        }
-        let mut pixels = Picture::new(
-            info.visible_width,
-            info.visible_height,
-            PixelFormat::Yuv {
-                chroma: Chroma::Cs420,
-                depth: info.bit_depth as u8,
-            },
-            planes,
-        )?;
+        let owned = capacity
+            .checked_add(descriptors)
+            .ok_or(limit("HEVC output capacity overflow"))?;
         if let Some(sources) = sources {
             Self::fill_planes(info, sources, &mut pixels)?;
         }
@@ -293,6 +287,7 @@ impl Output {
             memory: owned,
         });
         self.pending = pending;
+        self.set_queued(self.queued + bytes);
         self.decoded = decoded;
         Ok(true)
     }
@@ -433,19 +428,20 @@ impl Output {
                 let target = destination
                     .row_mut(component, row)
                     .ok_or(invalid("prepared HEVC row is short"))?;
-                if u32::from(samples.iter().fold(0, |high, sample| high.max(*sample)))
-                    >= 1u32 << info.bit_depth
-                {
-                    return Err(invalid("HEVC output sample exceeds its depth"));
-                }
+                let mut high = 0;
                 if sample_bytes == 1 {
                     for (packed, sample) in target.iter_mut().zip(samples) {
+                        high |= *sample;
                         *packed = *sample as u8;
                     }
                 } else {
                     for (packed, sample) in target.chunks_exact_mut(2).zip(samples) {
+                        high |= *sample;
                         packed.copy_from_slice(&sample.to_le_bytes());
                     }
+                }
+                if u32::from(high) >= 1u32 << info.bit_depth {
+                    return Err(invalid("HEVC output sample exceeds its depth"));
                 }
             }
         }
@@ -459,6 +455,7 @@ impl Output {
             }
         }
         self.pending = self.ready.iter().map(|entry| entry.bytes).sum();
+        self.set_queued(self.pending);
     }
 
     pub(super) fn cost(&self, debt: usize, frame_bytes: usize) -> coreav_hevc::Result<SinkCost> {
@@ -616,16 +613,23 @@ mod tests {
                         );
                     }
                 }
-                let mut excessive = planes.clone();
                 let last = (window[2] as usize * 2 + 1) * width + window[0] as usize * 2 + 1;
-                if let Some(sample) = excessive.get_mut(0).and_then(|plane| plane.get_mut(last)) {
-                    *sample = 1 << depth;
-                }
-                assert_eq!(
-                    Output::fill_planes(info, sources(&excessive, width, height), &mut destination)
+                let blank = planes.each_ref().map(|plane| vec![0; plane.len()]);
+                for mut excessive in [planes, blank] {
+                    if let Some(sample) = excessive.get_mut(0).and_then(|plane| plane.get_mut(last))
+                    {
+                        *sample = 1 << depth;
+                    }
+                    assert_eq!(
+                        Output::fill_planes(
+                            info,
+                            sources(&excessive, width, height),
+                            &mut destination
+                        )
                         .map_err(|error| error.to_string()),
-                    Err(invalid("HEVC output sample exceeds its depth").to_string())
-                );
+                        Err(invalid("HEVC output sample exceeds its depth").to_string())
+                    );
+                }
             }
         }
         Ok(())
@@ -639,6 +643,7 @@ mod tests {
                 Instant::now() + std::time::Duration::from_secs(30),
                 Default::default(),
                 0,
+                1,
             )?;
             for (width, height) in sizes {
                 output.ready.push_back(packed(width, height)?);

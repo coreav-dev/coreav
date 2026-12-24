@@ -5,10 +5,11 @@
 use std::sync::Arc;
 
 use crate::bits::BitReader;
+use crate::blocks::FrameBlocks;
 use crate::cdf::Cdfs;
 use crate::error::{Error, Result};
-use crate::filter::{add_film_grain, postfilter};
-use crate::frame::{Context, FrameHeader, FrameType, PRIMARY_REF_NONE, RestorationType};
+use crate::filter::{add_film_grain, buffered_rows, postfilter};
+use crate::frame::{Context, FrameHeader, FrameType, PRIMARY_REF_NONE};
 use crate::limits::Limits;
 use crate::metadata::Metadata;
 use crate::mfmv::{MotionField, motion_field_estimation, stored_mvs};
@@ -18,7 +19,8 @@ use crate::recon::Samples;
 use crate::refs::{FrameReferences, NUM_REF_FRAMES, RefSlot, RefSlots, Reference, Stored};
 use crate::sequence::SequenceHeader;
 use crate::symbol::SymbolDecoder;
-use crate::tile::{FrameBlocks, TileFrame, decode_tile};
+use crate::tables::MI_SIZE;
+use crate::tile::{TileFrame, decode_tile};
 use crate::trace::Element;
 
 /// A frame the stream shows: a frame with `show_frame` equal to 1 once its
@@ -115,6 +117,8 @@ struct Frame {
     refs: FrameReferences,
 }
 
+const NO_TILE: Error = Error::Invalid("a tile outside the frame's tiles");
+
 impl Frame {
     /// The arrays and samples of a frame with `header`, its CDF arrays
     /// (`init_non_coeff_cdfs` and `init_coeff_cdfs`, or `load_cdfs`), and
@@ -180,7 +184,13 @@ impl Frame {
             refs.prev_segment_ids = p.stored.segment_ids.clone();
         }
         Ok(Frame {
-            blocks: FrameBlocks::new(header.size.mi_rows as usize, header.size.mi_cols as usize)?,
+            blocks: FrameBlocks::new(
+                header,
+                (
+                    usize::from(sequence.color.subsampling_x),
+                    usize::from(sequence.color.subsampling_y),
+                ),
+            )?,
             samples: Samples::new(sequence, header)?,
             cdfs,
             saved_cdfs: None,
@@ -197,7 +207,9 @@ const HEADER_COPY_BYTES: usize = 1024;
 pub struct Parser {
     limits: Limits,
     sequence: Option<SequenceHeader>,
+    operating_point: usize,
     operating_point_idc: u16,
+    film_grain: bool,
     refs: RefSlots,
     /// The frame each slot holds beside its header state.
     stored: [Option<Arc<Stored>>; NUM_REF_FRAMES],
@@ -215,7 +227,9 @@ impl Parser {
         Parser {
             limits,
             sequence: None,
+            operating_point: 0,
             operating_point_idc: 0,
+            film_grain: true,
             refs: [RefSlot::EMPTY; 8],
             stored: Default::default(),
             pending: None,
@@ -240,6 +254,19 @@ impl Parser {
     /// Sets [`Limits::max_memory_bytes`] for the frames that follow.
     pub fn set_max_memory_bytes(&mut self, bytes: u64) {
         self.limits.max_memory_bytes = bytes;
+    }
+
+    /// Selects operating point `op` (`choose_operating_point( )`) from the
+    /// next sequence header on, also when it repeats the current one; a
+    /// sequence with fewer operating points selects its operating point 0.
+    pub fn set_operating_point(&mut self, op: usize) {
+        self.operating_point = op;
+    }
+
+    /// Whether shown frames get the film grain their headers apply (7.18.3);
+    /// on by default. Frames kept for reference never have it.
+    pub fn set_film_grain(&mut self, apply: bool) {
+        self.film_grain = apply;
     }
 
     /// Records every syntax element of each following OBU, until turned
@@ -285,6 +312,18 @@ impl Parser {
         let result = self.read_traced(data, trace.as_mut());
         self.trace = trace;
         result
+    }
+
+    /// Reads one OBU that fills all of `obu`, as an `obu_length` of the
+    /// length-delimited format delimits it (Annex B,
+    /// [`crate::LengthDelimited::obus`]). An `obu_size` that disagrees with
+    /// that length is an error.
+    pub fn read_whole_obu(&mut self, obu: &[u8]) -> Result<Obu> {
+        let (event, used) = self.read_obu(obu)?;
+        if used != obu.len() {
+            return Err(Error::Invalid("obu_size disagrees with obu_length"));
+        }
+        Ok(event)
     }
 
     fn read_traced(
@@ -439,6 +478,12 @@ impl Parser {
     }
 
     fn set_sequence(&mut self, sequence: SequenceHeader) -> Result<()> {
+        let op = if self.operating_point <= usize::from(sequence.operating_points_cnt_minus_1) {
+            self.operating_point
+        } else {
+            0
+        };
+        self.operating_point_idc = sequence.operating_points.get(op).map_or(0, |p| p.idc);
         if let Some(old) = &self.sequence {
             if old.same_sequence(&sequence) {
                 self.sequence = Some(sequence);
@@ -449,16 +494,31 @@ impl Parser {
             self.stored = Default::default();
         }
         self.prev_frame_id = None;
-        self.operating_point_idc = sequence.operating_points[0].idc;
         self.sequence = Some(sequence);
         Ok(())
+    }
+
+    /// [`Parser::read_tile_group`], after whose failure the frame has no more
+    /// tile groups: its blocks hold a part of the tile that failed.
+    fn tile_group(
+        &mut self,
+        r: &mut BitReader,
+        obu: &[u8],
+        sequence: &SequenceHeader,
+        frame_obu: bool,
+    ) -> Result<Obu> {
+        let group = self.read_tile_group(r, obu, sequence, frame_obu);
+        if group.is_err() {
+            self.pending = None;
+        }
+        group
     }
 
     /// `tile_group_obu( sz )` (5.11.1) of the OBU `obu`, which `r` reads:
     /// its header, the tile sizes, which must fit the OBU, and each tile,
     /// decoded with exactly its bytes when the frame's tiles are decoded. In
     /// a frame OBU the group holds every tile (6.11.1).
-    fn tile_group(
+    fn read_tile_group(
         &mut self,
         r: &mut BitReader,
         obu: &[u8],
@@ -521,7 +581,7 @@ impl Parser {
             };
             let sd = SymbolDecoder::init_symbol(tile, pending.header.disable_cdf_update);
             let tile_frame = TileFrame {
-                blocks: &mut frame.blocks,
+                blocks: frame.blocks.tile_mut(tile_num).ok_or(NO_TILE)?,
                 samples: &mut frame.samples,
                 cdfs: &frame.cdfs,
                 refs: &frame.refs,
@@ -561,6 +621,7 @@ impl Parser {
                 &header.saved(sequence),
                 sequence,
                 &header,
+                self.film_grain,
             )?);
         }
         Ok(self.wrapup(&header, sequence, Some(stored_frame)))
@@ -589,7 +650,7 @@ impl Parser {
                 .as_mut()
                 .ok_or(Error::Invalid("a frame whose tiles are not decoded"))?;
             let tile_frame = TileFrame {
-                blocks: &mut frame.blocks,
+                blocks: frame.blocks.tile_mut(tile_num).ok_or(NO_TILE)?,
                 samples: &mut frame.samples,
                 cdfs: &frame.cdfs,
                 refs: &frame.refs,
@@ -642,11 +703,20 @@ impl Parser {
         let slot = self.refs.get(i).copied().unwrap_or(RefSlot::EMPTY);
         let stored = self.stored.get(i).cloned().flatten();
         if let Some(s) = &stored {
-            if sequence.film_grain_params_present && header.film_grain.apply_grain {
+            if self.film_grain
+                && sequence.film_grain_params_present
+                && header.film_grain.apply_grain
+            {
                 self.limits
                     .check_memory(self.retained_bytes().saturating_add(s.samples.bytes()))?;
             }
-            self.picture = Some(picture(&s.samples, &slot, sequence, header)?);
+            self.picture = Some(picture(
+                &s.samples,
+                &slot,
+                sequence,
+                header,
+                self.film_grain,
+            )?);
         }
         let shown = self.wrapup(header, sequence, stored);
         Ok(Obu::FrameHeader { shown })
@@ -715,12 +785,13 @@ fn finish(
     let seg = &header.segmentation;
     let segment_ids = if seg.enabled && !seg.update_map {
         if frame.refs.prev_segment_ids.is_empty() {
-            vec![0; frame.blocks.mi_count()]
+            let (rows, cols) = frame.blocks.mi_dims();
+            vec![0; rows * cols]
         } else {
             core::mem::take(&mut frame.refs.prev_segment_ids)
         }
     } else {
-        frame.blocks.segment_ids()
+        frame.blocks.segment_ids()?
     };
     let samples = postfilter(sequence, header, &frame.blocks, frame.samples)?;
     #[cfg(test)]
@@ -738,17 +809,19 @@ fn finish(
 
 /// The most bytes a frame of `header` holds while it is decoded: its block
 /// state, CDFs, motion field (7.9) and loaded segment ids, and its samples
-/// with the copies the in-loop filters make of them (7.15 to 7.17), or with
-/// the copy of a shown frame that film grain is added to (7.18.3).
+/// with the upscaled frame (7.16) and the rows the in-loop filters buffer,
+/// or with the copy of a shown frame that film grain is added to (7.18.3).
 pub(crate) fn frame_bytes(sequence: &SequenceHeader, header: &FrameHeader) -> u64 {
-    let restored = header
-        .loop_restoration
-        .types
-        .iter()
-        .any(|&t| t != RestorationType::None);
-    let filter_copies =
-        1 + u64::from(sequence.enable_cdef) + u64::from(restored || header.size.use_superres);
-    let copies = filter_copies.max(1 + u64::from(sequence.film_grain_params_present));
+    let samples = Samples::bytes_for(sequence, header);
+    let rows = (u64::from(header.size.mi_rows) * MI_SIZE as u64).next_multiple_of(64);
+    let filtering = (samples / rows.max(1))
+        .saturating_mul(buffered_rows(rows))
+        .saturating_add(if header.size.use_superres { samples } else { 0 });
+    let grain = if sequence.film_grain_params_present {
+        samples
+    } else {
+        0
+    };
     let (mi_rows, mi_cols) = (header.size.mi_rows, header.size.mi_cols);
     let blocks = FrameBlocks::bytes_for(mi_rows, mi_cols);
     let motion_field = if !header.frame_type.is_intra() && header.use_ref_frame_mvs {
@@ -761,8 +834,8 @@ pub(crate) fn frame_bytes(sequence: &SequenceHeader, header: &FrameHeader) -> u6
     } else {
         0
     };
-    Samples::bytes_for(sequence, header)
-        .saturating_mul(copies)
+    samples
+        .saturating_add(filtering.max(grain))
         .saturating_add(blocks)
         .saturating_add(motion_field)
         .saturating_add(segment_ids)
@@ -778,18 +851,20 @@ fn picture(
     slot: &RefSlot,
     sequence: &SequenceHeader,
     header: &FrameHeader,
+    film_grain: bool,
 ) -> Result<Picture> {
-    let samples = if sequence.film_grain_params_present && header.film_grain.apply_grain {
-        let mut grained = samples.try_clone()?;
-        add_film_grain(sequence, header, &mut grained)?;
-        #[cfg(test)]
-        if header.show_existing_frame || !header.frame_type.is_intra() {
-            crate::tile::tests::coverage::grain_output();
-        }
-        Arc::new(grained)
-    } else {
-        Arc::clone(samples)
-    };
+    let samples =
+        if film_grain && sequence.film_grain_params_present && header.film_grain.apply_grain {
+            let mut grained = samples.try_clone()?;
+            add_film_grain(sequence, header, &mut grained)?;
+            #[cfg(test)]
+            if header.show_existing_frame || !header.frame_type.is_intra() {
+                crate::tile::tests::coverage::grain_output();
+            }
+            Arc::new(grained)
+        } else {
+            Arc::clone(samples)
+        };
     let c = &sequence.color;
     Ok(Picture::new(
         samples,

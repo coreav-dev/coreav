@@ -1,5 +1,6 @@
 use std::io;
 use std::path::Path;
+use std::time::Duration;
 
 use coreav_avi::{Packet, Track};
 use coreav_isobmff::{Allowlist, Budget, BufferedSource, FileSource, Limits, Rational, Source};
@@ -78,6 +79,7 @@ pub(super) fn job(
         .filter_map(|i| report.streams.get(*i).map(|s| (*i, s)))
         .collect();
     let codecs = super::codecs(command, &output);
+    let late = super::copy_origin(report).num != 0 && super::start_known(report);
     let mut jobs = Vec::new();
     for ((i, stream), codec) in output.iter().zip(codecs) {
         if report.covers.iter().any(|(cover, _)| cover == i) {
@@ -97,12 +99,13 @@ pub(super) fn job(
             (StreamKind::Audio, None) => Codec::AviAudio(AviAudio::Mp3),
             _ => return Err(Refusal::not_native("this AVI stream kind or encoder")),
         };
-        jobs.push((*i, codec));
+        let delay = late.then(|| super::delay(report, stream)).flatten();
+        jobs.push((*i, codec, delay));
     }
     if command.encoding.audio_bitrate.is_some()
         && !jobs
             .iter()
-            .any(|(_, c)| *c == Codec::AviAudio(AviAudio::Mp3))
+            .any(|(_, c, _)| *c == Codec::AviAudio(AviAudio::Mp3))
     {
         return Err(Refusal::not_native(
             "an AVI audio bitrate without MP3 encoding",
@@ -110,14 +113,14 @@ pub(super) fn job(
     }
     if jobs
         .iter()
-        .any(|(_, c)| *c == Codec::AviAudio(AviAudio::Mp3))
+        .any(|(_, c, _)| *c == Codec::AviAudio(AviAudio::Mp3))
         && !cfg!(feature = "transcode")
     {
         return Err(Refusal::not_native(
             "MP3 encoding in a build without the transcode feature",
         ));
     }
-    Ok(Job::Avi(jobs))
+    Ok(Job::Avi { streams: jobs })
 }
 
 enum Location {
@@ -413,6 +416,7 @@ fn encoded_audio(
     stream: usize,
     output: usize,
     encoder: AviAudio,
+    delay: Option<Duration>,
     chunks: &mut Vec<Chunk>,
     buffers: &mut Vec<Vec<u8>>,
 ) -> Result<Track, Stop> {
@@ -439,13 +443,29 @@ fn encoded_audio(
         max_decode_errors: 0,
         ..Default::default()
     };
-    let summary = coreav_audio::decode(source, &options, &limits, &mut samples)
+    let mut summary = coreav_audio::decode(source, &options, &limits, &mut samples)
         .map_err(WriteFailure::from)?;
     if !summary.warnings.is_empty() || summary.samples == 0 {
         return Err(refused("AVI audio decoding warnings or an empty stream"));
     }
     let rate = summary.output.sample_rate;
     let channels = summary.output.channels;
+    // The output starts at the input's start time, so only the rest of the
+    // leading empty edits' silence is written, or all of it when the stream
+    // presents nothing else.
+    let presented = summary.samples > summary.timeline.start;
+    let early = delay.filter(|_| presented).map_or(0, |delay| {
+        let samples = (delay.as_micros() * u128::from(rate) + 500_000) / 1_000_000;
+        let samples = u64::try_from(samples).unwrap_or(u64::MAX);
+        summary.timeline.start.saturating_sub(samples)
+    });
+    let frame = u64::from(channels) * options.format.bytes() as u64;
+    samples.data.drain(
+        ..usize::try_from(early * frame)
+            .unwrap_or(usize::MAX)
+            .min(samples.data.len()),
+    );
+    summary.samples -= early;
     let buffer = buffers.len();
     if encoder == AviAudio::Mp3 {
         #[cfg(feature = "transcode")]
@@ -561,7 +581,10 @@ fn encoded_audio(
     })
 }
 
-pub(super) fn write(command: &Command, jobs: &[(usize, Codec)]) -> Result<serde_json::Value, Stop> {
+pub(super) fn write(
+    command: &Command,
+    jobs: &[(usize, Codec, Option<Duration>)],
+) -> Result<serde_json::Value, Stop> {
     let path = Path::new(&command.output);
     let force = super::check_output(command, path)?;
     let mut source =
@@ -573,7 +596,7 @@ pub(super) fn write(command: &Command, jobs: &[(usize, Codec)]) -> Result<serde_
     let mut chunks = Vec::new();
     let mut buffers = Vec::new();
     let mut budget = Budget::new(&limits);
-    for (output, (stream, codec)) in jobs.iter().enumerate() {
+    for (output, (stream, codec, delay)) in jobs.iter().enumerate() {
         let track = match codec {
             Codec::Copy => source_track(
                 &mut source,
@@ -588,6 +611,7 @@ pub(super) fn write(command: &Command, jobs: &[(usize, Codec)]) -> Result<serde_
                 *stream,
                 output,
                 *encoder,
+                *delay,
                 &mut chunks,
                 &mut buffers,
             )?,

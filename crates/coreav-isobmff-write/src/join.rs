@@ -781,7 +781,7 @@ fn compatibility_decode_start(
     if primed && multiple {
         return Ok(0);
     }
-    edited_decode_start(edits, media_timescale, movie_timescale)
+    edited_decode_start(edits, media_timescale, movie_timescale, false)
 }
 
 fn joined_audio_entry(
