@@ -397,7 +397,8 @@ fn excluded_shapes_preserve_destinations_and_original_command_fallback() {
             .args(policy())
             .arg("-i")
             .arg(&input)
-            .args(["-c:v", "libx264", "-threads:v", "1", "-c:a", "aac"])
+            .args(["-c:v", "libx264", "-threads:v", "1"])
+            .args(["-c:a", "flac", "-strict", "-2"])
             .arg(&video)
             .output()
             .unwrap(),
@@ -411,7 +412,7 @@ fn excluded_shapes_preserve_destinations_and_original_command_fallback() {
         command
             .args(["ffmpeg", "-y", "-i"])
             .arg(&video)
-            .args(["-ac", "1", "-ar", "48000", "-c:a", "pcm_s16le"])
+            .args(["-ac", "1", "-ar", "44100", "-c:a", "pcm_s16le"])
             .arg(output)
             .env("COREAV_FALLBACK", fallback)
             .output()
@@ -422,7 +423,7 @@ fn excluded_shapes_preserve_destinations_and_original_command_fallback() {
     assert_eq!(refused.status.code(), Some(4));
     assert!(
         String::from_utf8_lossy(&refused.stderr)
-            .contains("PCM encoding to an unsupported container")
+            .contains("PCM beside video with a changed sample rate or channel count")
     );
     assert_eq!(std::fs::read(&output).unwrap(), b"video PCM destination");
     let pin = Command::new(oracle.ffmpeg())
@@ -430,7 +431,7 @@ fn excluded_shapes_preserve_destinations_and_original_command_fallback() {
         .args(policy())
         .arg("-i")
         .arg(&video)
-        .args(["-ac", "1", "-ar", "48000", "-c:a", "pcm_s16le"])
+        .args(["-ac", "1", "-ar", "44100", "-c:a", "pcm_s16le"])
         .arg(&reference)
         .output()
         .unwrap();
