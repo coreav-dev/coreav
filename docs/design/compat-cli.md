@@ -1210,7 +1210,11 @@ Without `-map`, each input offers the video and the audio stream that
 automatic selection takes from it alone. The offer with the largest
 picture and the one with the most channels are written, the earlier input
 on a tie; the default disposition counts only within an input. Inputs with
-a cover picture or subtitles are refused there.
+a cover picture or subtitles are refused there. The copy has the packet order
+and durations of `ffmpeg`, also when both streams are of one later input.
+
+Several inputs are refused before any is opened unless all are regular
+files, because a pipe read here could not be read again by the fallback.
 
 A command that encodes to MP4 runs when every selected stream, mapped or
 automatic, is of the first input: the pinned `ffmpeg` 9.0.2 then writes the

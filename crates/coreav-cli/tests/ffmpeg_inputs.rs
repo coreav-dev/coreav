@@ -27,14 +27,13 @@ fn policy() -> Vec<&'static str> {
         .collect()
 }
 
-fn oracle(args: &[&str]) -> Vec<u8> {
+fn oracle(args: &[&str]) {
     let output = Command::new(test_oracle::require().ffmpeg())
         .args(["-nostdin", "-v", "error", "-y"])
         .args(args)
         .output()
         .unwrap();
     assert!(output.status.success(), "{args:?}: {output:?}");
-    output.stdout
 }
 
 impl Inputs {
@@ -147,28 +146,28 @@ impl Inputs {
         assert_eq!(std::fs::read(output).unwrap(), SENTINEL);
     }
 
-    /// Every packet's stream, times, size and hash, and what the file says
-    /// of its streams and title.
-    fn listing(&self, name: &str) -> (Vec<u8>, Vec<u8>) {
+    /// Every packet in file order, with its stream, times, size and hash, and
+    /// what the file says of its streams and title.
+    fn listing(&self, name: &str) -> String {
         let path = self.path(name);
-        let packets = oracle(&[
-            "-i", &path, "-map", "0", "-c", "copy", "-f", "framemd5", "-",
-        ]);
-        let streams = Command::new(test_oracle::require().ffprobe())
+        let listing = Command::new(test_oracle::require().ffprobe())
             .args(["-v", "error"])
             .args(policy())
             .args([
                 "-show_entries",
-                "stream=codec_name,width,height,channels,start_pts,duration_ts,nb_frames,\
+                "packet=stream_index,pts,dts,duration,size,flags,data_hash:\
+                 stream=codec_name,width,height,channels,start_pts,duration_ts,nb_frames,\
                  time_base:stream_disposition=default:stream_tags=language:format_tags=title",
+                "-show_data_hash",
+                "md5",
                 "-of",
                 "json",
                 &path,
             ])
             .output()
             .unwrap();
-        assert!(streams.status.success());
-        (packets, streams.stdout)
+        assert!(listing.status.success());
+        String::from_utf8(listing.stdout).unwrap()
     }
 }
 
@@ -196,8 +195,10 @@ fn automatic_copies_take_the_streams_the_oracle_takes() {
             "default",
         ],
     );
+    inputs.make("both.mp4", &["128x96"], &["2"], &[]);
     for (names, options) in [
         (&["small.mp4", "same.mp4"][..], &COPY[..]),
+        (&["small.mp4", "both.mp4"], &COPY),
         (&["small.mp4", "large.mp4"], &COPY),
         (&["large.mp4", "small.mp4"], &COPY),
         (&["small.mp4", "stereo.mp4"], &COPY),
@@ -313,6 +314,24 @@ fn several_inputs_refuse_what_would_differ() {
         &COPY,
         "chapters with several inputs",
     );
+    // Edits that end before the media does.
+    inputs.make("trimmed.mp4", &["160x96"], &["2"], &[]);
+    let mut bytes = std::fs::read(inputs.path("trimmed.mp4")).unwrap();
+    let edits: Vec<usize> = (0..bytes.len() - 4)
+        .filter(|at| &bytes[*at..at + 4] == b"elst")
+        .collect();
+    assert_eq!(edits.len(), 2);
+    for at in edits {
+        assert_eq!(bytes[at + 4..at + 12], [0, 0, 0, 0, 0, 0, 0, 1]);
+        bytes[at + 12..at + 16].copy_from_slice(&200u32.to_be_bytes());
+    }
+    std::fs::write(inputs.path("trimmed.mp4"), bytes).unwrap();
+    for names in [["small.mp4", "trimmed.mp4"], ["trimmed.mp4", "small.mp4"]] {
+        for options in [&COPY[..], &["-vn", "-c", "copy"], &["-an", "-c", "copy"]] {
+            inputs.refused(&names, options, "presentation end");
+        }
+    }
+
     for options in [&COPY[..], &ENCODE] {
         inputs.refused(&["plain.mp4", "small.mp4"], options, "default disposition");
     }
@@ -329,5 +348,46 @@ fn several_inputs_refuse_what_would_differ() {
         let result = inputs.native(&["small.mp4", "large.mp4"], options, "large.mp4");
         assert_eq!(result.status.code(), Some(2), "{result:?}");
         assert_eq!(std::fs::read(inputs.path("large.mp4")).unwrap(), before);
+    }
+}
+
+/// A pipe can be read once, so it is left to the fallback unread.
+#[test]
+fn several_inputs_leave_a_pipe_to_the_fallback() {
+    let inputs = Inputs::new("pipe");
+    inputs.make("small.mp4", &["64x48"], &["1"], &[]);
+    inputs.make(
+        "large.mp4",
+        &["128x96"],
+        &["1"],
+        &["-movflags", "+faststart"],
+    );
+    let made = Command::new("mkfifo")
+        .arg(inputs.path("pipe.mp4"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let bytes = std::fs::read(inputs.path("large.mp4")).unwrap();
+    for (names, files) in [
+        (["small.mp4", "pipe.mp4"], ["small.mp4", "large.mp4"]),
+        (["pipe.mp4", "small.mp4"], ["large.mp4", "small.mp4"]),
+    ] {
+        inputs.oracle(&files, &COPY, "oracle.mp4");
+        let expected = inputs.listing("oracle.mp4");
+        let (pipe, bytes) = (inputs.path("pipe.mp4"), bytes.clone());
+        let writer = std::thread::spawn(move || std::fs::write(pipe, bytes));
+        let result = Command::new(env!("CARGO_BIN_EXE_coreav"))
+            .args(["ffmpeg", "-nostdin", "-y"])
+            .args(["-i", &inputs.path(names[0]), "-i", &inputs.path(names[1])])
+            .args(COPY)
+            .arg(inputs.path("output.mp4"))
+            .env("COREAV_FALLBACK", test_oracle::require().ffmpeg())
+            .env_remove("COREAV_FALLBACK_ACTIVE")
+            .env_remove("COREAV_STRICT_SAFE")
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{names:?}: {result:?}");
+        writer.join().unwrap().unwrap();
+        assert_eq!(inputs.listing("output.mp4"), expected, "{names:?}");
     }
 }

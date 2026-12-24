@@ -471,6 +471,17 @@ fn run_command(
         None => (None, None),
     };
     std::fs::metadata(&input).map_err(io)?;
+    for path in &command.more_inputs {
+        std::fs::metadata(path).map_err(io)?;
+    }
+    // A pipe can be read once, and the fallback has to read it.
+    if !command.more_inputs.is_empty()
+        && std::iter::once(input.as_path())
+            .chain(command.more_inputs.iter().map(Path::new))
+            .any(|path| !path.is_file())
+    {
+        return Err(Refusal::not_native("several inputs that are not all regular files").into());
+    }
     let probed = list.as_ref().and_then(|l| l.first()).unwrap_or(&input);
     let size = std::fs::metadata(probed).map_err(io)?.len();
     let mut file = FileSource::open(probed).map_err(WriteFailure::from)?;
@@ -2123,12 +2134,13 @@ fn plan_inputs(command: &Command, reports: &[Report]) -> Result<Job, Refusal> {
             origin: Some(copy_origin(first)).filter(|start| start.num != 0),
         });
     }
-    let compatibility = output
-        .iter()
-        .any(|(_, stream)| stream.kind == StreamKind::Video)
-        && mapped
-            .first()
-            .is_some_and(|first| mapped.iter().any(|stream| stream.input != first.input));
+    let compatibility = command.maps.is_empty()
+        || output
+            .iter()
+            .any(|(_, stream)| stream.kind == StreamKind::Video)
+            && mapped
+                .first()
+                .is_some_and(|first| mapped.iter().any(|stream| stream.input != first.input));
     let timecodes = timecodes(reports, mapped.iter().copied());
     Ok(Job::RemuxInputs {
         streams: mapped,
