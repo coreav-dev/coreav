@@ -13,8 +13,10 @@ mod test_oracle;
 mod encoded_mp4;
 
 use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
 
-use encoded_mp4::{Fixture, ffmpeg, native, observed, probe};
+use encoded_mp4::{Fixture, ffmpeg, native, observed, probe, reference};
 
 /// One source of `seconds` of video at `rate` frames a second beside
 /// `audio` seconds of a tone at `hz`, coded with `options`.
@@ -265,4 +267,21 @@ fn unmatched_seeks_refuse_without_touching_the_destination() {
             "{input:?} {file} {options:?}"
         );
     }
+}
+
+#[test]
+fn a_reference_encode_that_stops_runs_again() {
+    let fixture = Fixture::new("encode-seek-stops");
+    let run = |script: &str| {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]).current_dir(&fixture.0);
+        reference(&mut command, Duration::from_secs(2))
+    };
+    let once = run("test -e ran && exit 7; touch ran; sleep 600").unwrap();
+    assert_eq!(once.status.code(), Some(7), "{once:?}");
+    let always = run("echo >> runs; sleep 600").unwrap_err();
+    assert_eq!(always.kind(), std::io::ErrorKind::TimedOut);
+    assert!(always.to_string().contains("sleep 600"), "{always}");
+    let runs = std::fs::read(fixture.0.join("runs")).unwrap();
+    assert_eq!(runs, b"\n\n\n");
 }
