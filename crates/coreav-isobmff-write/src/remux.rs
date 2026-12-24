@@ -519,7 +519,6 @@ fn remux<S: Source, R: Source, W: Write>(
         for kind in [TrackKind::Video, TrackKind::Audio] {
             let mut tracks = plans.iter_mut().filter(|p| p.track.kind == kind);
             if let Some(first) = tracks.next()
-                && first.header.flags & TRACK_ENABLED == 0
                 && tracks.all(|p| p.header.flags & TRACK_ENABLED == 0)
             {
                 first.header.flags |= TRACK_ENABLED;
