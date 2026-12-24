@@ -7,7 +7,6 @@
 //! `PictureDecoder` reconstructs complete streams with scalar inter prediction
 //! and presentation-order output. Production backend wiring is absent.
 
-#![forbid(unsafe_code)]
 #![cfg(feature = "native-hevc")]
 
 macro_rules! thread_diagnostic {
@@ -27,28 +26,50 @@ macro_rules! thread_diagnostic {
 pub(crate) use thread_diagnostic;
 
 #[cfg(hevc_thread_diagnostics)]
+#[forbid(unsafe_code)]
 pub mod thread_diagnostics;
 
+#[forbid(unsafe_code)]
 mod bits;
+#[forbid(unsafe_code)]
 mod cabac;
+#[forbid(unsafe_code)]
 mod ctu;
+#[forbid(unsafe_code)]
 mod decoder;
+#[forbid(unsafe_code)]
 mod dpb;
+#[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+mod fast;
+#[forbid(unsafe_code)]
 mod intra;
+#[forbid(unsafe_code)]
 mod nal;
 #[cfg(feature = "native-hevc-rows-private")]
 #[doc(hidden)]
+#[forbid(unsafe_code)]
 pub mod native_rows;
+#[forbid(unsafe_code)]
 mod params;
+#[forbid(unsafe_code)]
 mod parser;
+#[forbid(unsafe_code)]
 mod picture_hash;
+#[forbid(unsafe_code)]
 mod reconstruction;
+#[forbid(unsafe_code)]
 mod residual;
+#[forbid(unsafe_code)]
 mod rps;
+#[forbid(unsafe_code)]
 mod scaling;
+#[forbid(unsafe_code)]
 mod sei;
+#[forbid(unsafe_code)]
 mod slice;
+#[forbid(unsafe_code)]
 mod substream;
+#[forbid(unsafe_code)]
 mod vui;
 
 pub use decoder::{DecodeLimits, DecodeSummary, DecodedPicture, OutputMemory, PictureDecoder};
@@ -66,6 +87,7 @@ pub use slice::{LongTermRef, SliceHeader};
 pub use vui::{Timing, Vui};
 
 #[cfg(test)]
+#[forbid(unsafe_code)]
 mod tests;
 
 /// Parser failures contain static labels, never untrusted input bytes.

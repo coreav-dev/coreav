@@ -1,4 +1,4 @@
-use crate::cabac::{BYPASS_WINDOW, Cabac, Context, Initialization};
+use crate::cabac::{BYPASS_WINDOW, Cabac, Context, Decide, Initialization, Portable};
 use crate::{Error, Result};
 
 #[cfg(any(test, feature = "test-support"))]
@@ -189,15 +189,21 @@ impl LevelState {
     }
 }
 
-impl Bins for Cabac<'_, '_> {
+/// The arithmetic decoder with one way to compute its decisions.
+struct Engine<'c, 'a, 'b, D> {
+    cabac: &'c mut Cabac<'a, 'b>,
+    decide: D,
+}
+
+impl<D: Decide> Bins for Engine<'_, '_, '_, D> {
     #[inline(always)]
     fn decision(&mut self, context: &mut Context) -> Result<bool> {
-        self.decide(context)
+        self.cabac.decide(self.decide, context)
     }
 
     #[inline(always)]
     fn bypass(&mut self) -> Result<bool> {
-        Cabac::bypass(self)
+        self.cabac.bypass()
     }
 
     #[inline(always)]
@@ -208,17 +214,18 @@ impl Bins for Cabac<'_, '_> {
         increments: &[u8; 16],
         positions: usize,
     ) -> Result<u16> {
-        Cabac::decision_run(self, contexts, base, increments, positions)
+        self.cabac
+            .decision_run(self.decide, contexts, base, increments, positions)
     }
 
     #[inline(always)]
     fn bypass_window(&mut self) -> Option<u32> {
-        Cabac::bypass_window(self)
+        self.cabac.bypass_window()
     }
 
     #[inline(always)]
     fn consume_bypass(&mut self, window: u32, count: u32) -> bool {
-        Cabac::consume_bypass(self, window, count)
+        self.cabac.consume_bypass(window, count)
     }
 }
 
@@ -228,9 +235,27 @@ pub(crate) fn decode(
     block: Block,
     output: &mut [i16],
 ) -> Result<Decoded> {
-    decode_block(cabac, contexts, block, output)
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if let Some(bmi) = cabac.bmi {
+        return bmi.decode(cabac, contexts, block, output);
+    }
+    decode_with(Portable, cabac, contexts, block, output)
 }
 
+/// [`decode`] with one way to compute decisions. It is inlined, with everything it calls for
+/// each coefficient, so that a caller compiled for newer CPUs gets its own build of all of it.
+#[inline(always)]
+pub(crate) fn decode_with(
+    decide: impl Decide,
+    cabac: &mut Cabac<'_, '_>,
+    contexts: &mut Contexts,
+    block: Block,
+    output: &mut [i16],
+) -> Result<Decoded> {
+    decode_block(&mut Engine { cabac, decide }, contexts, block, output)
+}
+
+#[inline(always)]
 fn decode_block(
     bins: &mut impl Bins,
     contexts: &mut Contexts,
@@ -330,6 +355,7 @@ fn decode_block(
     })
 }
 
+#[inline(always)]
 fn decision(bins: &mut impl Bins, contexts: &mut [Context], index: usize) -> Result<bool> {
     bins.decision(
         contexts
@@ -384,6 +410,7 @@ fn last_context(block: Block, bin_index: usize) -> usize {
     offset + (bin_index >> shift)
 }
 
+#[inline(always)]
 fn last_prefix(bins: &mut impl Bins, contexts: &mut [Context; 18], block: Block) -> Result<u8> {
     let maximum = 2 * block.log2_size - 1;
     for bin_index in 0..maximum {
@@ -413,6 +440,7 @@ fn bypass_bits(bins: &mut impl Bins, width: u8) -> Result<u32> {
     Ok(value)
 }
 
+#[inline(always)]
 fn last_coordinate(bins: &mut impl Bins, prefix: u8) -> Result<usize> {
     if prefix <= 3 {
         return Ok(usize::from(prefix));
@@ -655,6 +683,15 @@ fn engines<'a, 'b>(source: &'a [u8], budgets: &'b mut [u64; 2]) -> Result<Option
 #[cfg(any(test, feature = "test-support"))]
 #[doc = "Compares coefficient-level parsing with the serial reference on bounded input."]
 pub fn coefficient_levels_match_reference(data: &[u8]) -> bool {
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if crate::fast::Bmi::detect().is_some_and(|bmi| !levels_match(bmi, data)) {
+        return false;
+    }
+    levels_match(Portable, data)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn levels_match(decide: impl Decide, data: &[u8]) -> bool {
     let Some((&[low, high, choice], source)) = data.split_first_chunk::<3>() else {
         return true;
     };
@@ -677,7 +714,10 @@ pub fn coefficient_levels_match_reference(data: &[u8]) -> bool {
         Err(_) => return false,
     };
     let a = decode_levels(
-        &mut fast,
+        &mut Engine {
+            cabac: &mut fast,
+            decide,
+        },
         &mut contexts,
         significance,
         component,
@@ -700,6 +740,24 @@ pub fn coefficient_levels_match_reference(data: &[u8]) -> bool {
 #[cfg(any(test, feature = "test-support"))]
 #[doc = "Compares consecutive residual blocks with the serial reference on bounded input."]
 pub fn residual_blocks_match_reference(data: &[u8]) -> bool {
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if crate::fast::Bmi::detect().is_some_and(|bmi| {
+        !blocks_match(data, |cabac, contexts, block, output| {
+            bmi.decode(cabac, contexts, block, output)
+        })
+    }) {
+        return false;
+    }
+    blocks_match(data, |cabac, contexts, block, output| {
+        decode_with(Portable, cabac, contexts, block, output)
+    })
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn blocks_match(
+    data: &[u8],
+    decode: impl Fn(&mut Cabac<'_, '_>, &mut Contexts, Block, &mut [i16]) -> Result<Decoded>,
+) -> bool {
     let Some((&[choice, shape, mode, budget], source)) = data.split_first_chunk::<4>() else {
         return true;
     };
