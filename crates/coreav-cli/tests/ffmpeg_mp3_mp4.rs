@@ -322,6 +322,31 @@ fn two_empty_edits(mut file: Vec<u8>) -> Vec<u8> {
     file
 }
 
+/// `-q` changes FFmpeg's AAC, and has no audio to apply to with `-an`.
+#[test]
+fn quality_without_mp3_audio_refuses() {
+    let fixture = Fixture::new("mp3-mp4-quality");
+    let dir = &fixture.0;
+    let sine = "sine=frequency=440:sample_rate=48000:duration=2";
+    lossless(&fixture, "source.mp4", sine, &[]);
+    // The last two name libmp3lame, which then encodes nothing.
+    let cases: [&[&str]; 5] = [
+        &["-c:a", "aac"],
+        &["-an"],
+        &[],
+        &["-c:a", "libmp3lame", "-c:a", "aac"],
+        &["-c:a", "libmp3lame", "-an"],
+    ];
+    for options in cases {
+        let result = native(dir, &[], "source.mp4", options, "taken.mp4");
+        assert!(result.status.success(), "{options:?}: {result:?}");
+        let options = [options, &["-q", "2"]].concat();
+        let result = native(dir, &[], "source.mp4", &options, "refused.mp4");
+        assert_eq!(result.status.code(), Some(4), "{options:?}: {result:?}");
+        assert!(!dir.join("refused.mp4").exists());
+    }
+}
+
 #[test]
 fn unmatched_mp3_encodes_refuse_without_touching_the_destination() {
     let fixture = Fixture::new("mp3-mp4-refuse");

@@ -104,6 +104,7 @@
     "unmatched_limits_refuse_without_touching_the_destination"
   ],
   "crates/coreav-cli/tests/ffmpeg_encode_seek.rs": [
+    "a_limit_in_a_source_that_fails_to_decode_refuses",
     "a_seek_in_a_source_that_fails_to_decode_refuses",
     "input_time_limits_match_the_pinned_ffmpeg",
     "seeks_match_the_pinned_ffmpeg",
@@ -164,6 +165,7 @@
     "boundary_lengths_keep_whole_frames_and_the_presented_samples",
     "limits_at_boundary_lengths_decode_to_the_presented_samples",
     "mp3_in_mp4_matches_the_pinned_ffmpeg",
+    "quality_without_mp3_audio_refuses",
     "the_esds_states_the_buffer_and_the_bit_rates",
     "unmatched_mp3_encodes_refuse_without_touching_the_destination"
   ],

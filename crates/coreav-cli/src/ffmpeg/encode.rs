@@ -892,15 +892,19 @@ pub(super) fn write_inner(
     .map_err(|failure| match failed(failure, job.audio_encoder) {
         // FFmpeg starts at any keyframe, conceals what it cannot decode and
         // writes the file.
-        Stop::Failed(failure) if request.start.is_some() && !failure.is_io() => {
+        Stop::Failed(failure)
+            if (request.start.is_some() || request.limit.is_some()) && !failure.is_io() =>
+        {
             let object = failure.to_json();
             let message = object
                 .get("message")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or_default();
             Stop::Refused(Refusal::NotNative(NotNative {
-                reason: Reason::Property("a seek in a source the transcode pipeline fails on"),
-                message: format!("not supported by coreav ffmpeg: a seek: {message}"),
+                reason: Reason::Property(
+                    "a seek or limit in a source the transcode pipeline fails on",
+                ),
+                message: format!("not supported by coreav ffmpeg: a seek or limit: {message}"),
             }))
         }
         stop => stop,

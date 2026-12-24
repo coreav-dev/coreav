@@ -1520,6 +1520,13 @@ seek it always starts at the first packet. A seek with more than 3,000
 packets to decode before its first kept frame is refused, because FFmpeg
 starts at any keyframe and is far faster there.
 
+Before an I picture that starts an open GOP come its leading pictures, which
+reference the GOP before. When S is among them, FFmpeg can start at that I
+picture and drop them, so its video starts late: with an I picture at 0.6 s
+and a leading picture at 0.5 s, `-ss 0.5` gives a first frame at 0.1 s.
+CoreAV decodes from the GOP before and presents the source's frame at 0.5 s
+at time 0. An output `-ss` drops nothing in either program.
+
 FFmpeg leaves out the frames before the recovery point of a stream coded with
 intra refresh and no later IDR picture. CoreAV decodes them from the pictures
 before and keeps them.
@@ -1530,9 +1537,10 @@ at the last sample the output needs, and MP3 is decoded to its end. The
 samples are the ones a decode of the whole stream has
 ([`audio-decode.md`](audio-decode.md), "Part of a stream").
 
-Once a seek is under way, a decoding or encoding failure is a refusal (exit
-status 4) that reaches fallback, because FFmpeg conceals a frame it cannot
-decode and writes the file. An I/O error still fails.
+Once an encode with a seek or an output limit is under way, a decoding or
+encoding failure is a refusal (exit status 4) that reaches fallback, because
+FFmpeg conceals a frame it cannot decode and writes the file. An I/O error
+still fails.
 
 An output `-frames:v N` (or `-vframes N`) or a `-t D` ends an MP4 encode
 early, where the pinned FFmpeg ends it:
