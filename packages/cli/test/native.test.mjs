@@ -274,3 +274,58 @@ test("stopping the launcher stops the binary", { skip: process.platform === "win
     rmSync(scratch, { recursive: true, force: true });
   }
 });
+
+/**
+ * Runs the launcher on `binary` and sends it SIGTERM just before `spawn`
+ * returns to it, once `ready` exists if given.
+ */
+function stoppedDuringSpawn(scratch, binary, ready) {
+  const probe = join(scratch, "probe.cjs");
+  writeFileSync(probe, `const cp = require("node:child_process");
+const { existsSync } = require("node:fs");
+const { spawn } = cp;
+const ready = ${JSON.stringify(ready ?? null)};
+cp.spawn = (...args) => {
+  const child = spawn(...args);
+  while (ready !== null && !existsSync(ready)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+  process.kill(process.pid, "SIGTERM");
+  return child;
+};
+require(${JSON.stringify(main)}).run();
+`);
+  return spawnSync(process.execPath, [probe, "--version"], {
+    env: { ...process.env, COREAV_BINARY: binary }, timeout: 20000, killSignal: "SIGKILL",
+  });
+}
+
+test("a signal that arrives while the launcher starts the binary stops both", { skip: process.platform === "win32" && "POSIX signals" }, () => {
+  const scratch = mkdtempSync(join(tmpdir(), "coreav-signal-"));
+  const pidFile = join(scratch, "pid");
+  let pid;
+  try {
+    const slow = join(scratch, "slow");
+    writeFileSync(slow, `#!/bin/sh\nprintf "%s\\n" "$$" > "${pidFile}.tmp"\nmv "${pidFile}.tmp" "${pidFile}"\nexec sleep 30\n`);
+    chmodSync(slow, 0o755);
+    const done = stoppedDuringSpawn(scratch, slow, pidFile);
+    pid = Number(readFileSync(pidFile, "utf8"));
+    assert.ok(Number.isSafeInteger(pid) && pid > 1, "signal fixture: invalid_child_pid");
+    assert.ok(done.signal === "SIGTERM" || done.status === 143, `launcher exit ${done.status} ${done.signal}`);
+    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" }, `the binary is still running (pid ${pid})`);
+  } finally {
+    if (Number.isSafeInteger(pid) && pid > 1) {
+      try { process.kill(pid, "SIGKILL"); } catch {}
+    }
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test("a signal that arrives while a binary fails to start stops the launcher", { skip: process.platform === "win32" && "POSIX signals" }, () => {
+  const scratch = mkdtempSync(join(tmpdir(), "coreav-signal-"));
+  try {
+    const done = stoppedDuringSpawn(scratch, join(scratch, "missing"));
+    assert.ok(done.signal === "SIGTERM" || done.status === 143, `launcher exit ${done.status} ${done.signal}`);
+    assert.equal(done.stdout.length, 0);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});

@@ -615,12 +615,14 @@ fn remux_document<S: Source, W: Write>(
         let remux_options = RemuxOptions {
             copied_audio_bit_rate: None,
             interleave_packets: false,
-            video_origin: None,
+            round_delays: false,
+            origin: None,
             rebuild_durations: false,
             streams: options.streams.clone(),
             on_unsupported,
             metadata,
             left_out_covers: Vec::new(),
+            timecodes: Vec::new(),
         };
         let summary = remux_mp4(source, &limits, &allowlist, &remux_options, &mut out)
             .map_err(|error| to_failure(ClipFailure::from(error)))?;

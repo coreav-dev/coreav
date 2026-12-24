@@ -471,6 +471,15 @@ pub(super) fn probe<S: Source>(
     // as `ffprobe` reads them from the boxes (`iso_meta`).
     let meta = super::iso_meta::read(movie, &mut *source, limits)?;
     report.iso_names_supported = Some(meta.names_supported);
+    // `ffprobe` reads an edit's duration as signed and does not open a file
+    // where one is negative. A start past the signed range wraps there.
+    let signed_edits = movie.tracks.iter().all(|t| {
+        let mut durations = t.edits.iter().map(|e| e.segment_duration);
+        durations.all(|d| i64::try_from(d).is_ok())
+            && t.rounded_presentation_offset(movie.timescale)
+                .is_some_and(|start| i64::try_from(start).is_ok())
+    });
+    let mut copy_starts = Vec::new();
     for (i, original) in movie.tracks.iter().enumerate() {
         // A protected entry is described by the format it wraps, as
         // `ffprobe` reports it.
@@ -522,18 +531,26 @@ pub(super) fn probe<S: Source>(
         if skip > 0 {
             head.start = head.first_pts.and_then(|p| p.checked_add(skip));
         }
-        // With one edit, presentation starts at the leading empty edit, in
-        // the track's ticks.
-        if let coreav_isobmff::EditList::Simple { empty, .. } = track.edit_list {
-            if movie.timescale > 0 {
-                let ticks = u128::from(empty) * u128::from(track.timescale);
-                let den = u128::from(movie.timescale);
-                let start = i64::try_from((ticks + den / 2) / den).ok();
+        // Presentation starts after the leading empty edits, in the track's
+        // ticks, whatever media edits follow. For lists beyond the simple
+        // model `ffprobe` states other starts in a movie with fragments, and
+        // none of a track without samples or where it does not open the file.
+        let simple = matches!(track.edit_list, coreav_isobmff::EditList::Simple { .. });
+        let from_packets = head.start;
+        if track.edit_list != coreav_isobmff::EditList::None
+            && (simple || (!movie.has_fragments() && signed_edits && head.first.is_some()))
+            && movie.timescale > 0
+        {
+            let start = track
+                .rounded_presentation_offset(movie.timescale)
+                .and_then(|start| i64::try_from(start).ok());
+            if simple {
                 summary_complete &=
                     track.kind != TrackKind::Video || (head.start.is_some() && head.start == start);
-                head.start = start;
             }
+            head.start = start;
         }
+        copy_starts.push(if simple { head.start } else { from_packets });
         priming.push(skip);
         shifts.push(dts_shift(movie, track, &mut *source, limits));
         steps.push(head.steps.first().copied());
@@ -730,6 +747,17 @@ pub(super) fn probe<S: Source>(
     );
     let output_timing = output_span(&spans);
     report.iso_format_output = Some(format_timing(probed.size, output_timing));
+    let copied: Vec<_> = spans
+        .iter()
+        .zip(copy_starts)
+        .map(|(&(kind, timescale, _, duration), start)| (kind, timescale, start, duration))
+        .collect();
+    if copied != spans {
+        report.copy_timing = Some(super::CopyTiming {
+            format: format(movie, &probed, name, span(&copied), meta.stream_group_count),
+            output: format_timing(probed.size, output_span(&copied)),
+        });
+    }
     summary_complete &= (start, duration) == output_timing
         && duration
             == movie
@@ -2401,32 +2429,41 @@ fn extradata_size(track: &Track) -> Option<usize> {
 }
 
 /// The format's start and duration in microseconds, as `ffprobe` counts
-/// them from the streams: every known start contributes. The latest ancillary
-/// end extends the audio/video end only when it is less than one second later.
+/// them from the streams. The earliest ancillary start comes before the first
+/// audio/video start only when it is less than one second earlier, and the
+/// latest ancillary end extends the audio/video end only when it is less than
+/// one second later.
 /// Each start and duration is rounded to microseconds before taking the bounds.
 fn output_span(
     streams: &[(StreamKind, i64, Option<i64>, Option<i64>)],
 ) -> (Option<i64>, Option<i64>) {
-    let mut first: Option<i64> = None;
+    let mut av_start: Option<i64> = None;
+    let mut other_start: Option<i64> = None;
     let mut av_end: Option<i64> = None;
     let mut other_end: Option<i64> = None;
     for (kind, timescale, start, duration) in streams {
         let Some(start) = start.and_then(|s| us(s, *timescale)) else {
             continue;
         };
-        first = Some(first.map_or(start, |f| f.min(start)));
+        let (first, last) = if matches!(kind, StreamKind::Video | StreamKind::Audio) {
+            (&mut av_start, &mut av_end)
+        } else {
+            (&mut other_start, &mut other_end)
+        };
+        *first = Some(first.map_or(start, |f| f.min(start)));
         if let Some(end) = duration
             .and_then(|d| us(d, *timescale))
             .and_then(|d| start.checked_add(d))
         {
-            let last = if matches!(kind, StreamKind::Video | StreamKind::Audio) {
-                &mut av_end
-            } else {
-                &mut other_end
-            };
             *last = Some(last.map_or(end, |l| l.max(end)));
         }
     }
+    let first = match (av_start, other_start) {
+        (Some(av), Some(other)) if i128::from(other) > i128::from(av) - 1_000_000 => {
+            Some(av.min(other))
+        }
+        (av, other) => av.or(other),
+    };
     let last = match (av_end, other_end) {
         (Some(av), Some(other)) if i128::from(other) < i128::from(av) + 1_000_000 => {
             Some(av.max(other))
@@ -4347,6 +4384,31 @@ mod tests {
                     "{kind:?} {start} {duration}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn format_span_ignores_ancillary_starts_a_second_or_more_ahead() {
+        for (av, others, expected) in [
+            (500, [0, 0], 0),
+            (999, [0, 0], 0),
+            (1000, [0, 0], 1000),
+            (1500, [0, 700], 1500),
+            (1500, [700, 0], 1500),
+            (1500, [700, 800], 700),
+            (500, [700, 800], 500),
+        ] {
+            let [near, far] = others;
+            assert_eq!(
+                output_span(&[
+                    (StreamKind::Subtitle, 1000, Some(near), None),
+                    (StreamKind::Video, 1000, Some(av), None),
+                    (StreamKind::Data, 1000, Some(far), None),
+                ])
+                .0,
+                Some(expected * 1000),
+                "{av} {others:?}"
+            );
         }
     }
 

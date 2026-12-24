@@ -22,6 +22,7 @@ use coreav_decode::{
 use coreav_frame::{ColorInfo, Frame, Pixels, SharedMemory, SharedPicture};
 
 use crate::descriptor::{Checked, SlotMemory, Slots, accept, check};
+use crate::exec::{has_exited, kill_group};
 use crate::protocol::{
     INLINE, Incoming, Open, ParentMessage, SandboxLimits, Transfer, WorkerBackend, WorkerMessage,
     read_message,
@@ -345,42 +346,6 @@ fn keep(mut child: Child, deadline: Instant, orders: &Receiver<Order>) {
         let _ = reply.send(status.filter(|_| exited));
     }
 }
-
-/// Whether the worker has exited, without reaping it (Linux's
-/// `waitid(WNOWAIT)`). Elsewhere it says no, and its status goes
-/// unreported: reaping it before the group is killed could let the
-/// group's id be reused.
-#[cfg(target_os = "linux")]
-fn has_exited(child: &mut Child) -> bool {
-    use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
-    let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
-    matches!(
-        waitid(WaitId::Pid(Pid::from_child(child)), options),
-        Ok(Some(_))
-    )
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
-fn has_exited(_: &mut Child) -> bool {
-    false
-}
-
-#[cfg(not(unix))]
-fn has_exited(child: &mut Child) -> bool {
-    matches!(child.try_wait(), Ok(Some(_)))
-}
-
-/// Kills the worker's process group (the worker leads it).
-#[cfg(unix)]
-fn kill_group(child: &Child) {
-    use rustix::process::{Pid, Signal, kill_process_group};
-    let _ = kill_process_group(Pid::from_child(child), Signal::KILL);
-}
-
-/// Without process groups (not unix), only the worker is killed: a
-/// backend's own children are not (`docs/design/decode.md`, "Time").
-#[cfg(not(unix))]
-fn kill_group(_: &Child) {}
 
 /// Starts a thread, or reports why it could not.
 fn spawn_thread(name: &str, f: impl FnOnce() + Send + 'static) -> Result<(), Error> {

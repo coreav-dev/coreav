@@ -22,7 +22,7 @@ class HevcSimdWorkflow(unittest.TestCase):
         self.assertIn('os: [ubuntu-24.04, macos-15]', job)
         self.assertIn('grep -qw avx2 /proc/cpuinfo', job)
         self.assertIn('timeout-minutes: 90', job)
-        for target in ('horizontal', 'vertical', 'sao', 'intra', 'deblock', 'combine', 'inverse'):
+        for target in ('horizontal', 'vertical', 'sao', 'intra', 'deblock', 'combine', 'inverse', 'block'):
             self.assertIn('crates/coreav-kernels-hevc/fuzz ' + target, job)
         self.assertIn('600 "$RUNNER_TEMP/fuzz"', job)
         self.assertIn('scripts/fuzz_upload.py "$RUNNER_TEMP/fuzz/findings"', job)

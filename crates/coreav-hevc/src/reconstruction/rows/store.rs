@@ -82,10 +82,7 @@ impl RowPublisher {
             let picture = storage
                 .as_ref()
                 .ok_or(Error::Internal("reference_row_storage"))?;
-            producer.hash(
-                hash,
-                picture.planes.each_ref().map(|plane| plane.as_slice()),
-            )
+            producer.hash(hash, picture.planes.each_ref().map(|plane| &**plane))
         })();
         if result.is_err() {
             self.store.fail();
@@ -477,17 +474,16 @@ impl RowStore {
             {
                 let scale = if component == 0 { 1 } else { 2 };
                 let width = self.info.width as usize / scale;
-                destination
-                    .get_mut(dirty.start / scale * width..dirty.end / scale * width)
-                    .ok_or(Error::InvalidData("reference_sample_commit"))?
-                    .copy_from_slice(
-                        source
-                            .get(
-                                (dirty.start - origin) / scale * width
-                                    ..(dirty.end - origin) / scale * width,
-                            )
-                            .ok_or(Error::InvalidData("reference_sample_commit"))?,
-                    );
+                destination.write(
+                    dirty.start / scale * width,
+                    source
+                        .get(
+                            (dirty.start - origin) / scale * width
+                                ..(dirty.end - origin) / scale * width,
+                        )
+                        .ok_or(Error::InvalidData("reference_sample_commit"))?,
+                )?;
+                destination.check(filtered / scale * width)?;
             }
             Ok((progress.motion, filtered))
         })
@@ -507,7 +503,7 @@ impl crate::reconstruction::raster::Sink for RowPublisher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::reconstruction::{Memory, ReferenceState};
+    use crate::reconstruction::{Memory, ReferencePlane, ReferenceState};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
@@ -544,7 +540,7 @@ mod tests {
             references: Default::default(),
         });
         for plane in &mut backing.planes {
-            plane.fill(u16::MAX);
+            plane.samples_mut().fill(u16::MAX);
         }
         for cell in &mut backing.cells {
             cell.reconstructed = 0;
@@ -572,7 +568,12 @@ mod tests {
         let (store, mut publisher, source) = fixture()?;
         publisher.motion(0..16, &source.cells[..32 * 16 / 16])?;
         publisher.motion(16..32, &source.cells[32 * 16 / 16..])?;
-        publisher.samples(0, 0..32, 16, &source.planes)?;
+        publisher.samples(
+            0,
+            0..32,
+            16,
+            &source.planes.each_ref().map(|plane| plane.to_vec()),
+        )?;
         assert!(
             store
                 .read(IDENTITY, GENERATION, ReadSupport::Motion { row: 17 })?
@@ -651,12 +652,50 @@ mod tests {
     }
 
     #[test]
+    fn published_rows_are_checked_up_to_the_filtered_row() -> Result<()> {
+        let (store, mut publisher, source) = fixture()?;
+        let checked = |picture: &RetainedPicture| {
+            picture
+                .planes
+                .each_ref()
+                .map(ReferencePlane::checked_samples)
+        };
+        let planes = source.planes.each_ref().map(|plane| plane.to_vec());
+        publisher.motion(0..16, &source.cells[..32])?;
+        publisher.motion(16..32, &source.cells[32..])?;
+        for (dirty, filtered) in [(0..32, 16), (16..32, 32)] {
+            publisher.samples(0, dirty, filtered, &planes)?;
+            let storage = store.storage.read().unwrap();
+            assert_eq!(
+                checked(storage.as_ref().unwrap()),
+                [32 * filtered, 16 * filtered / 2, 16 * filtered / 2]
+            );
+        }
+        publisher.finish(Ok)?;
+        assert_eq!(
+            checked(store.picture().unwrap()),
+            [32 * 32, 16 * 16, 16 * 16]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn completion_moves_the_owner_outside_the_lock_and_wakes_transition_readers() -> Result<()> {
         let (store, mut publisher, source) = fixture()?;
         publisher.motion(0..16, &source.cells[..32])?;
         publisher.motion(16..32, &source.cells[32..])?;
-        publisher.samples(0, 0..32, 16, &source.planes)?;
-        publisher.samples(0, 16..32, 32, &source.planes)?;
+        publisher.samples(
+            0,
+            0..32,
+            16,
+            &source.planes.each_ref().map(|plane| plane.to_vec()),
+        )?;
+        publisher.samples(
+            0,
+            16..32,
+            32,
+            &source.planes.each_ref().map(|plane| plane.to_vec()),
+        )?;
         let pointer = store.storage.read().unwrap().as_ref().unwrap().planes[0].as_ptr() as usize;
         std::thread::scope(|scope| -> Result<()> {
             let (entered, entering) = mpsc::channel();
@@ -752,9 +791,19 @@ mod tests {
         ));
         publisher.motion(0..16, &source.cells[..32])?;
         publisher.motion(16..32, &source.cells[32..])?;
-        publisher.samples(0, 0..32, 16, &source.planes)?;
+        publisher.samples(
+            0,
+            0..32,
+            16,
+            &source.planes.each_ref().map(|plane| plane.to_vec()),
+        )?;
         assert!(matches!(
-            publisher.samples(0, 0..32, 32, &source.planes),
+            publisher.samples(
+                0,
+                0..32,
+                32,
+                &source.planes.each_ref().map(|plane| plane.to_vec())
+            ),
             Err(Error::InvalidData("reference_sample_commit"))
         ));
         assert!(matches!(
@@ -777,7 +826,12 @@ mod tests {
         ));
         let (store, mut publisher, source) = fixture()?;
         publisher.motion(0..16, &source.cells[..32])?;
-        publisher.samples(0, 0..16, 16, &source.planes)?;
+        publisher.samples(
+            0,
+            0..16,
+            16,
+            &source.planes.each_ref().map(|plane| plane.to_vec()),
+        )?;
         std::thread::scope(|scope| {
             assert!(
                 scope

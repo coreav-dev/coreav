@@ -28,6 +28,8 @@ pub(crate) enum Media {
     Video { matrix: [i32; 9], size: (u32, u32) },
     /// An audio track.
     Audio,
+    /// A QuickTime timecode track.
+    Timecode,
 }
 
 /// One edit list entry: a duration in movie ticks, a media time (-1 for an
@@ -199,10 +201,14 @@ pub(crate) enum Ties {
     SmallerFirst,
 }
 
+/// The time at which a track with these edits starts to decode, in media
+/// ticks. A delay that ends between two ticks is refused, or with
+/// `round_delay` counts as the nearest one, as `ffmpeg` reads it.
 pub(crate) fn edited_decode_start(
     edits: &[EditEntry],
     media_timescale: u32,
     movie_timescale: u32,
+    round_delay: bool,
 ) -> Result<i64, Error> {
     let unsupported = |reason| Error::Unsupported { reason };
     let (delay, media) = match edits {
@@ -216,12 +222,11 @@ pub(crate) fn edited_decode_start(
     if edits.iter().any(|edit| edit.rate != UNIT_RATE) {
         return Err(unsupported("packet ordering needs unit-rate edits"));
     }
-    let delay = u128::from(delay) * u128::from(media_timescale);
-    let clock = u128::from(movie_timescale);
-    if delay % clock != 0 {
+    let ticks = u128::from(delay) * u128::from(media_timescale);
+    if !round_delay && ticks % u128::from(movie_timescale) != 0 {
         return Err(unsupported("packet ordering needs an exact edit delay"));
     }
-    let origin = i128::try_from(delay / clock).map_err(|_| overflow())?
+    let origin = i128::from(rescale(delay, movie_timescale, media_timescale)?)
         - i128::from(media.map_or(0, |edit| edit.media_time));
     i64::try_from(origin).map_err(|_| overflow())
 }
@@ -364,6 +369,7 @@ pub(crate) fn trak<'a>(track: &'a TrackBox<'_>, tables: Vec<Node<'a>>) -> Node<'
         // graphicsmode 0 (copy), opcolor 0; flags 1 (14496-12 12.1.2).
         Media::Video { .. } => Node::full(b"vmhd", 0, 1, &[0; 8]),
         Media::Audio => Node::full(b"smhd", 0, 0, &[0; 4]),
+        Media::Timecode => Node::full(b"nmhd", 0, 0, &[]),
     };
     let minf = Node::parent(
         b"minf",
@@ -453,6 +459,7 @@ fn tkhd(track: &TrackBox<'_>) -> Node<'static> {
     let (volume, values, (width, height)) = match &track.media {
         Media::Video { matrix, size } => (0i16, matrix, *size),
         Media::Audio => (header.volume, &UNITY, (0, 0)),
+        Media::Timecode => (0, &UNITY, (0, 0)),
     };
     payload.extend_from_slice(&volume.to_be_bytes());
     payload.extend_from_slice(&[0; 2]);
@@ -510,6 +517,7 @@ fn hdlr(media: &Media, name: Option<&str>) -> Node<'static> {
     let (kind, generic) = match media {
         Media::Video { .. } => (b"vide", "VideoHandler"),
         Media::Audio => (b"soun", "SoundHandler"),
+        Media::Timecode => (b"tmcd", "VideoHandler"),
     };
     let name = name
         .and_then(|n| n.split('\0').next())

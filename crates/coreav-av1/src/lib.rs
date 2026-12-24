@@ -30,7 +30,9 @@
 
 #![forbid(unsafe_code)]
 
+mod annexb;
 mod bits;
+mod blocks;
 mod cdf;
 mod coeffs;
 mod error;
@@ -43,11 +45,13 @@ mod mfmv;
 mod mv;
 mod obu;
 mod palette;
+mod parsed;
 mod parser;
 mod picture;
 mod prediction;
 mod recon;
 mod refs;
+mod residual;
 mod sequence;
 mod symbol;
 #[cfg(test)]
@@ -56,6 +60,7 @@ mod tables;
 mod tile;
 mod trace;
 
+pub use annexb::LengthDelimited;
 pub use error::{Error, LimitKind, Result};
 pub use frame::{
     Cdef, FilmGrain, FrameHeader, FrameSize, FrameType, LoopFilter, LoopRestoration, MAX_SEGMENTS,

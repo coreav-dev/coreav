@@ -866,6 +866,7 @@ impl Frame {
             location,
             slice,
             dpb,
+            lists: Default::default(),
         }
         .coding_tree(
             cabac,
@@ -963,6 +964,7 @@ pub(super) struct Walker<'f, 'i, 'data> {
     pub(super) slice: u32,
     pub(super) dpb: Option<&'i dyn crate::dpb::ReferenceProvider>,
     pub(super) rows: super::rows::SampleRows<'i>,
+    pub(super) lists: core::cell::OnceCell<inter::Lists>,
 }
 
 impl Walker<'_, '_, '_> {
@@ -974,43 +976,69 @@ impl Walker<'_, '_, '_> {
         self.rows.cell(self.frame, x, y)
     }
 
-    fn protect(&mut self, area: Area) -> Result<()> {
-        for y in (area.y..area.y + area.side()).step_by(4) {
-            for x in (area.x..area.x + area.side()).step_by(4) {
-                let index = self.cell_index(x, y)?;
-                self.frame
-                    .cells
-                    .get_mut(index)
-                    .ok_or(Error::InvalidData("intra_cell_address"))?
-                    .protected = true;
+    /// Rows of the cells that cover a non-empty luma rectangle on the 4x4 grid.
+    pub(super) fn cells_mut(
+        &mut self,
+        [x, y]: [usize; 2],
+        [width, height]: [usize; 2],
+    ) -> Result<impl Iterator<Item = &mut [Cell]>> {
+        let first = self.cell_index(x, y)?;
+        let last = self.cell_index(x + width - 4, y + height - 4)?;
+        let columns = self.frame.info.width as usize / 4;
+        let cells = self
+            .frame
+            .cells
+            .get_mut(first..=last)
+            .ok_or(Error::InvalidData("intra_cell_address"))?;
+        Ok(cells
+            .chunks_mut(columns)
+            .filter_map(move |row| row.get_mut(..width / 4)))
+    }
+
+    #[inline(always)]
+    fn update_cells(&mut self, area: Area, mut update: impl FnMut(&mut Cell)) -> Result<()> {
+        let side = area.side();
+        for row in self.cells_mut([area.x, area.y], [side, side])? {
+            for cell in row {
+                update(cell);
             }
         }
         Ok(())
     }
 
-    pub(super) fn neighbour(&self, x: Option<usize>, y: Option<usize>) -> Result<Option<Cell>> {
+    pub(super) fn neighbour(&self, x: Option<usize>, y: Option<usize>) -> Result<Option<&Cell>> {
         let (Some(x), Some(y)) = (x, y) else {
             return Ok(None);
         };
         if x >= self.frame.info.width as usize || y >= self.frame.info.height as usize {
             return Ok(None);
         }
-        let cell = match self.frame.cells.get(self.cell_index(x, y)?) {
-            Some(cell) => *cell,
-            None if y >> self.input.sps.ctb_log2 > self.location.y as usize => return Ok(None),
-            None => return Err(Error::InvalidData("intra_cell_address")),
+        let ctb_log2 = self.input.sps.ctb_log2;
+        let row = y as u32 >> ctb_log2;
+        let columns = self.frame.info.width as usize / 4;
+        let line = y
+            .checked_sub(self.rows.origin)
+            .ok_or(Error::InvalidData("intra_cell_address"))?
+            / 4;
+        let Some(cell) = self.frame.cells.get(line * columns + x / 4) else {
+            return if row > self.location.y {
+                Ok(None)
+            } else {
+                Err(Error::InvalidData("intra_cell_address"))
+            };
         };
         if cell.slice != self.slice
             || cell.mode.is_none() && cell.motion.is_none() && cell.reconstructed == 0
         {
             return Ok(None);
         }
-        let raster = (y as u32 >> self.input.sps.ctb_log2) * self.input.layout.width
-            + (x as u32 >> self.input.sps.ctb_log2);
-        if (self.input.pps.tile_columns > 1 || self.input.pps.tile_rows > 1)
-            && self.input.layout.at_raster(raster)?.tile != self.location.tile
-        {
-            return Ok(None);
+        if self.input.pps.tile_columns > 1 || self.input.pps.tile_rows > 1 {
+            let [left, top] = self.location.tile_origin;
+            let [columns, rows] = self.location.tile_size;
+            let column = x as u32 >> ctb_log2;
+            if column.wrapping_sub(left) >= columns || row.wrapping_sub(top) >= rows {
+                return Ok(None);
+            }
         }
         Ok(Some(cell))
     }
@@ -1050,6 +1078,12 @@ impl Walker<'_, '_, '_> {
         self.coding_unit(cabac, area, depth)
     }
 
+    fn protect(&mut self, area: Area) -> Result<()> {
+        self.update_cells(area, |cell| {
+            cell.protected = true;
+        })
+    }
+
     fn begin_qp_group(&mut self, area: Area) -> Result<()> {
         let group_log2 = self
             .input
@@ -1087,30 +1121,23 @@ impl Walker<'_, '_, '_> {
         Ok(())
     }
 
-    fn initialize_cells(&mut self, area: Area, depth: u8) -> Result<()> {
-        for y in (area.y..area.y + area.side()).step_by(4) {
-            for x in (area.x..area.x + area.side()).step_by(4) {
-                let index = self.cell_index(x, y)?;
-                let cell = self
-                    .frame
-                    .cells
-                    .get_mut(index)
-                    .ok_or(Error::InvalidData("intra_cell_address"))?;
+    fn initialize_cells(&mut self, area: Area, depth: u8, skipped: bool) -> Result<()> {
+        let template = Cell {
+            depth,
+            skipped,
+            qp: self.frame.qp.current as i8,
+            slice: self.slice,
+            ..Cell::empty()
+        };
+        let side = area.side();
+        for (y, row) in self.cells_mut([area.x, area.y], [side, side])?.enumerate() {
+            for (x, cell) in row.iter_mut().enumerate() {
                 if cell.slice != 0 || cell.reconstructed != 0 {
                     return Err(Error::InvalidData("intra_cu_overlap"));
                 }
                 *cell = Cell {
-                    mode: None,
-                    motion: None,
-                    skipped: false,
-                    luma_residual: false,
-                    depth,
-                    reconstructed: 0,
-                    qp: self.frame.qp.current as i8,
-                    slice: self.slice,
-                    edges: u8::from(x == area.x) | (u8::from(y == area.y) << 1),
-                    transform_edges: 0,
-                    protected: false,
+                    edges: u8::from(x == 0) | (u8::from(y == 0) << 1),
+                    ..template
                 };
             }
         }
@@ -1118,17 +1145,9 @@ impl Walker<'_, '_, '_> {
     }
 
     fn set_mode(&mut self, area: Area, mode: IntraMode) -> Result<()> {
-        for y in (area.y..area.y + area.side()).step_by(4) {
-            for x in (area.x..area.x + area.side()).step_by(4) {
-                let index = self.cell_index(x, y)?;
-                self.frame
-                    .cells
-                    .get_mut(index)
-                    .ok_or(Error::InvalidData("intra_cell_address"))?
-                    .mode = Some(mode);
-            }
-        }
-        Ok(())
+        self.update_cells(area, |cell| {
+            cell.mode = Some(mode);
+        })
     }
 
     fn luma_mode(
@@ -1166,13 +1185,11 @@ impl Walker<'_, '_, '_> {
 
     fn coding_unit(&mut self, cabac: &mut Cabac<'_, '_>, area: Area, depth: u8) -> Result<()> {
         self.begin_qp_group(area)?;
-        self.initialize_cells(area, depth)?;
         self.frame.stats.coding_units += 1;
         let bypass =
             self.input.pps.transquant_bypass && cabac.decision(&mut self.frame.contexts.bypass)?;
         if bypass {
             self.frame.stats.transquant_bypass_units += 1;
-            self.protect(area)?;
         }
         let skipped = if self.input.syntax.kind != 2 {
             let left = self.neighbour(area.x.checked_sub(1), Some(area.y))?;
@@ -1193,6 +1210,10 @@ impl Walker<'_, '_, '_> {
         } else {
             false
         };
+        self.initialize_cells(area, depth, skipped)?;
+        if bypass {
+            self.protect(area)?;
+        }
         let intra = self.input.syntax.kind == 2
             || !skipped
                 && cabac.decision(
@@ -1274,18 +1295,6 @@ impl Walker<'_, '_, '_> {
                 self.input.sps.amp,
             )?
         };
-        if skipped {
-            for y in (area.y..area.y + area.side()).step_by(4) {
-                for x in (area.x..area.x + area.side()).step_by(4) {
-                    let index = self.cell_index(x, y)?;
-                    self.frame
-                        .cells
-                        .get_mut(index)
-                        .ok_or(Error::InvalidData("inter_cell"))?
-                        .skipped = true;
-                }
-            }
-        }
         let (units, count) = partition.units(area)?;
         let mut merged_full = false;
         for (index, pu) in units.into_iter().take(count).enumerate() {
@@ -1346,6 +1355,7 @@ impl Walker<'_, '_, '_> {
             .input
             .syntax
             .inter
+            .as_ref()
             .ok_or(Error::InvalidData("inter_slice"))?;
         let cell = *self.cell(cu.x, cu.y)?;
         let contexts = self
@@ -1498,20 +1508,13 @@ impl Walker<'_, '_, '_> {
         self.frame.qp.coded = true;
         self.frame.stats.qp_deltas += 1;
         self.frame.stats.nonzero_qp_deltas += u64::from(delta != 0);
-        for y in (area.y..area.y + area.side()).step_by(4) {
-            for x in (area.x..area.x + area.side()).step_by(4) {
-                let index = self.cell_index(x, y)?;
-                let cell = self
-                    .frame
-                    .cells
-                    .get_mut(index)
-                    .ok_or(Error::InvalidData("intra_cell_address"))?;
-                if cell.slice == self.slice {
-                    cell.qp = self.frame.qp.current as i8;
-                }
+        let slice = self.slice;
+        let qp = self.frame.qp.current as i8;
+        self.update_cells(area, |cell| {
+            if cell.slice == slice {
+                cell.qp = qp;
             }
-        }
-        Ok(())
+        })
     }
 
     fn transform_tree(&mut self, cabac: &mut Cabac<'_, '_>, cu: Cu, node: Transform) -> Result<()> {
@@ -1615,59 +1618,70 @@ impl Walker<'_, '_, '_> {
     }
 
     fn references(&mut self, block: &ReconstructionBlock) -> Result<()> {
+        let mut references = core::mem::take(&mut self.frame.scratch.references);
+        let gathered = self.gather_references(block, &mut references);
+        self.frame.scratch.references = references;
+        gathered
+    }
+
+    fn gather_references(
+        &self,
+        block: &ReconstructionBlock,
+        references: &mut [Option<u16>],
+    ) -> Result<()> {
         let side = block.area.side();
-        let x = block.area.x;
-        let y = block.area.y;
+        let (x, y) = (block.area.x, block.area.y);
         let scale = if block.component == 0 { 1 } else { 2 };
-        let luma_width = self.frame.info.width as usize;
-        let luma_height = self.frame.info.height as usize;
-        let width = luma_width / scale;
-        let mut cached = None;
-        for index in 0..4 * side + 1 {
-            let (nx, ny) = if index < 2 * side {
-                (x.checked_sub(1), Some(y + 2 * side - 1 - index))
-            } else if index == 2 * side {
-                (x.checked_sub(1), y.checked_sub(1))
-            } else {
-                (Some(x + index - 2 * side - 1), y.checked_sub(1))
-            };
-            let value = match (nx, ny) {
-                (Some(nx), Some(ny)) if nx * scale < luma_width && ny * scale < luma_height => {
-                    let key = [nx * scale / 4, ny * scale / 4];
-                    let available = match cached {
-                        Some((previous, value)) if previous == key => value,
-                        _ => {
-                            let value = self
-                                .neighbour(Some(nx * scale), Some(ny * scale))?
-                                .is_some_and(|cell| {
-                                    cell.reconstructed & (1 << block.component) != 0
-                                        && (!self.input.pps.constrained_intra
-                                            || cell.mode.is_some())
-                                });
-                            cached = Some((key, value));
-                            value
-                        }
-                    };
-                    if available {
-                        Some(self.rows.sample(
-                            &self.frame.planes,
-                            block.component,
-                            width,
-                            nx,
-                            ny,
-                        )?)
-                    } else {
-                        None
-                    }
+        let width = self.frame.info.width as usize / scale;
+        let height = self.frame.info.height as usize / scale;
+        let unit = 4 / scale;
+        let left = 2 * side;
+        let (below, rest) = references
+            .get_mut(..4 * side + 1)
+            .and_then(|values| values.split_at_mut_checked(left))
+            .ok_or(Error::InvalidData("intra_reference_count"))?;
+        let (corner, above) = rest
+            .split_first_mut()
+            .ok_or(Error::InvalidData("intra_reference_count"))?;
+        let (column, line) = (x.checked_sub(1), y.checked_sub(1));
+        let available = |x: Option<usize>, y: Option<usize>| -> Result<bool> {
+            Ok(self
+                .neighbour(x.map(|x| x * scale), y.map(|y| y * scale))?
+                .is_some_and(|cell| {
+                    cell.reconstructed & (1 << block.component) != 0
+                        && (!self.input.pps.constrained_intra || cell.mode.is_some())
+                }))
+        };
+        let samples = |x: usize, y: usize| {
+            self.rows
+                .samples(&self.frame.planes, block.component, width, x, y)
+        };
+        let missing = Error::InvalidData("intra_reference_sample");
+        for (index, values) in below.rchunks_mut(unit).enumerate() {
+            let y = y + index * unit;
+            values.fill(None);
+            if let (true, Some(x)) = (available(column, Some(y))?, column) {
+                let rows = samples(x, y)?;
+                let inside = height.saturating_sub(y).min(unit);
+                for (row, value) in values.iter_mut().rev().take(inside).enumerate() {
+                    *value = Some(*rows.get(row * width).ok_or(missing)?);
                 }
-                _ => None,
-            };
-            *self
-                .frame
-                .scratch
-                .references
-                .get_mut(index)
-                .ok_or(Error::InvalidData("intra_reference_count"))? = value;
+            }
+        }
+        *corner = match (available(column, line)?, column, line) {
+            (true, Some(x), Some(y)) => Some(*samples(x, y)?.first().ok_or(missing)?),
+            _ => None,
+        };
+        for (index, values) in above.chunks_mut(unit).enumerate() {
+            let x = x + index * unit;
+            values.fill(None);
+            if let (true, Some(y)) = (available(Some(x), line)?, line) {
+                let inside = width.saturating_sub(x).min(unit);
+                let row = samples(x, y)?.get(..inside).ok_or(missing)?;
+                for (value, sample) in values.iter_mut().zip(row) {
+                    *value = Some(*sample);
+                }
+            }
         }
         Ok(())
     }
@@ -1753,6 +1767,12 @@ impl Walker<'_, '_, '_> {
                     .ok_or(Error::InvalidData("intra_transform_size"))? += 1;
             }
         }
+        let scale = if block.component == 0 { 1 } else { 2 };
+        let width = self.frame.info.width as usize / scale;
+        let origin = self.rows.offset(block.component, width)?;
+        let dest = (block.area.y * width + block.area.x)
+            .checked_sub(origin)
+            .ok_or(Error::InvalidData("intra_sample_address"))?;
         if let Some(mode) = block.mode {
             self.references(&block)?;
             kernels::predict_intra(
@@ -1763,7 +1783,15 @@ impl Walker<'_, '_, '_> {
                     strong_smoothing: self.input.sps.strong_smoothing,
                 },
                 &self.frame.scratch.references,
-                BlockMut::new(&mut self.frame.scratch.prediction, side, size)?,
+                BlockMut::new(
+                    self.frame
+                        .planes
+                        .get_mut(block.component)
+                        .and_then(|plane| plane.get_mut(dest..))
+                        .ok_or(Error::InvalidData("intra_sample_address"))?,
+                    width,
+                    size,
+                )?,
             )?;
             let mode_counts = if block.component == 0 {
                 &mut self.frame.stats.luma_modes
@@ -1780,15 +1808,9 @@ impl Walker<'_, '_, '_> {
                 .sps
                 .scaling_lists
                 .as_ref());
-            if let Some(lists) = lists {
-                lists.factors(
-                    block.area.log2,
-                    block.component + if block.mode.is_none() { 3 } else { 0 },
-                    &mut self.frame.scratch.scaling,
-                )?;
+            let matrix = block.component + if block.mode.is_none() { 3 } else { 0 };
+            if lists.is_some() {
                 self.frame.stats.scaling_list_blocks += u64::from(!block.bypass);
-            } else {
-                self.frame.scratch.scaling.fill(16);
             }
             let offset = 6 * (self.input.sps.bit_depth as i32 - 8);
             let chroma_offset = if block.component == 0 {
@@ -1804,55 +1826,27 @@ impl Walker<'_, '_, '_> {
                 )
             };
             let qp = component_qp(self.frame.qp.current, offset, chroma_offset)?;
-            kernels::inverse_residual(
+            let factors = self
+                .frame
+                .scratch
+                .scaling
+                .factors(lists, block.area.log2, matrix)?;
+            let plane = self
+                .frame
+                .planes
+                .get_mut(block.component)
+                .and_then(|plane| plane.get_mut(dest..))
+                .ok_or(Error::InvalidData("intra_sample_address"))?;
+            kernels::reconstruct_residual(
                 Reconstruction {
                     depth: self.frame.depth,
                     transform,
                     qp,
                 },
                 Block::new(&self.frame.scratch.coefficients, side, size)?,
-                &self.frame.scratch.scaling,
-                BlockMut::new(&mut self.frame.scratch.residual, side, size)?,
+                lists.map(|_| factors),
+                BlockMut::new(plane, width, size)?,
             )?;
-        }
-        let scale = if block.component == 0 { 1 } else { 2 };
-        let width = self.frame.info.width as usize / scale;
-        let origin = self.rows.offset(block.component, width)?;
-        let dest = (block.area.y * width + block.area.x)
-            .checked_sub(origin)
-            .ok_or(Error::InvalidData("intra_sample_address"))?;
-        let plane = self
-            .frame
-            .planes
-            .get_mut(block.component)
-            .ok_or(Error::InvalidData("intra_plane"))?
-            .get_mut(dest..)
-            .ok_or(Error::InvalidData("intra_sample_address"))?;
-        match (block.mode.is_some(), block.coded) {
-            (true, true) => kernels::add_residual(
-                self.frame.depth,
-                Block::new(&self.frame.scratch.prediction, side, size)?,
-                Block::new(&self.frame.scratch.residual, side, size)?,
-                BlockMut::new(plane, width, size)?,
-            )?,
-            (true, false) => {
-                BlockMut::new(&mut *plane, width, size)?;
-                for (row, prediction) in plane
-                    .chunks_mut(width)
-                    .zip(self.frame.scratch.prediction.chunks(side))
-                    .take(side)
-                {
-                    row.get_mut(..side)
-                        .ok_or(Error::InvalidData("intra_sample_address"))?
-                        .copy_from_slice(prediction);
-                }
-            }
-            (false, true) => kernels::add_residual_in_place(
-                self.frame.depth,
-                Block::new(&self.frame.scratch.residual, side, size)?,
-                BlockMut::new(plane, width, size)?,
-            )?,
-            (false, false) => {}
         }
         self.mark(
             Area {
@@ -1863,16 +1857,9 @@ impl Walker<'_, '_, '_> {
             1 << block.component,
         )?;
         if block.component == 0 && block.coded {
-            for y in (block.area.y..block.area.y + side).step_by(4) {
-                for x in (block.area.x..block.area.x + side).step_by(4) {
-                    let index = self.cell_index(x, y)?;
-                    self.frame
-                        .cells
-                        .get_mut(index)
-                        .ok_or(Error::InvalidData("inter_cell"))?
-                        .luma_residual = true;
-                }
-            }
+            self.update_cells(block.area, |cell| {
+                cell.luma_residual = true;
+            })?;
         }
         self.frame.stats.transform_units += 1;
         Ok(())
@@ -2498,7 +2485,7 @@ mod tests {
         }
         assert!(serial.complete());
         serial.finalize(0, usize::MAX)?;
-        let planes = sink.picture.planes.each_ref().map(|plane| plane.as_slice());
+        let planes = sink.picture.planes.each_ref().map(|plane| &**plane);
         use md5::{Digest, Md5};
         let hashes = planes.map(|plane| {
             let mut hash = Md5::new();
@@ -2540,6 +2527,9 @@ mod tests {
                 .map(|c| (c.mode, c.motion, c.qp, c.slice, c.reconstructed))
                 .collect::<Vec<_>>()
         );
+        for plane in &serial.retain(None, None)?.planes {
+            assert_eq!(plane.checked_samples(), plane.len());
+        }
         Ok(())
     }
 
@@ -2802,10 +2792,7 @@ mod tests {
                     ..Default::default()
                 };
                 assert_eq!(
-                    producer.hash(
-                        hash,
-                        sink.picture.planes.each_ref().map(|plane| plane.as_slice())
-                    ),
+                    producer.hash(hash, sink.picture.planes.each_ref().map(|plane| &**plane)),
                     serial.hash(hash, 0, usize::MAX).map(|_| ())
                 );
                 let actual = sink.retain(producer.finish()?)?;
@@ -2946,6 +2933,7 @@ mod tests {
                 slice: 1,
                 dpb: None,
                 rows: super::super::rows::SampleRows::full(),
+                lists: Default::default(),
             }
             .references(&block())?;
             let mut walker = Walker {
@@ -2959,6 +2947,7 @@ mod tests {
                     above: Some(&above),
                     above_y: 32,
                 },
+                lists: Default::default(),
             };
             walker.references(&block())?;
             assert_eq!(walker.frame.scratch.references, serial.scratch.references);
@@ -3247,13 +3236,14 @@ mod tests {
                 location: fixture.layout.at_raster(0)?,
                 slice: 1,
                 dpb: None,
+                lists: Default::default(),
             };
             let area = Area {
                 x: 0,
                 y: 0,
                 log2: 3,
             };
-            walker.initialize_cells(area, 0)?;
+            walker.initialize_cells(area, 0, false)?;
             let mut budget = 6;
             let mut cabac = Cabac::new(&[0; 8], &mut budget)?;
             walker.transform_tree(
@@ -3306,6 +3296,7 @@ mod tests {
             location: fixture.layout.at_raster(0)?,
             slice: 1,
             dpb: None,
+            lists: Default::default(),
         };
         let area = Area {
             x: 0,
@@ -3313,7 +3304,7 @@ mod tests {
             log2: 3,
         };
         walker.begin_qp_group(area)?;
-        walker.initialize_cells(area, 0)?;
+        walker.initialize_cells(area, 0, false)?;
         let mut budget = 6;
         let mut cabac = Cabac::new(&[0xc2, 0, 0, 0], &mut budget)?;
         walker.transform_tree(
@@ -3439,6 +3430,7 @@ mod tests {
                     slice: 1,
                     dpb: None,
                     rows: super::super::rows::SampleRows::full(),
+                    lists: Default::default(),
                 };
                 walker.references(&ReconstructionBlock {
                     area: Area {
@@ -3497,6 +3489,7 @@ mod tests {
                         slice: 1,
                         dpb: None,
                         rows: super::super::rows::SampleRows::full(),
+                        lists: Default::default(),
                     };
                     for component in 0..3 {
                         let scale = if component == 0 { 1 } else { 2 };
@@ -3580,6 +3573,7 @@ mod tests {
                     location: fixture.layout.at_raster(0)?,
                     slice: 1,
                     dpb: None,
+                    lists: Default::default(),
                 };
                 let cell = cell_mut(walker.frame, 0, 4)?;
                 cell.slice = 1;
@@ -3654,6 +3648,7 @@ mod tests {
                 location: fixture.layout.at_raster(0)?,
                 slice: 1,
                 dpb: None,
+                lists: Default::default(),
             };
             walker.initialize_cells(
                 Area {
@@ -3662,6 +3657,7 @@ mod tests {
                     log2: 3,
                 },
                 0,
+                false,
             )?;
             let bytes = if component == 0 {
                 [0xe0, 0x80, 0, 0]
@@ -3716,6 +3712,64 @@ mod tests {
     }
 
     #[test]
+    fn chroma_blocks_use_their_own_references_and_residual_at_every_size() -> Result<()> {
+        for depth in [8, 10] {
+            for log2 in 2..=4 {
+                let side = 1usize << log2;
+                let fixture = fixture(64, 64, depth, false, 1)?;
+                let input = fixture.input(segment(&[], &[], &[]));
+                let mut frame = Frame::new(&input, 0, usize::MAX)?;
+                frame.contexts = Contexts::new(26, Initialization::I);
+                for (index, cell) in frame.cells.iter_mut().enumerate() {
+                    cell.slice = 1;
+                    cell.reconstructed = if index / 16 * 4 < 2 * side { 7 } else { 1 };
+                }
+                for (component, plane) in frame.planes.iter_mut().enumerate().skip(1) {
+                    for (index, sample) in plane.iter_mut().take(32 * side).enumerate() {
+                        *sample = (50 * component + index % 32) as u16;
+                    }
+                }
+                let mut walker = Walker {
+                    rows: crate::reconstruction::rows::SampleRows::full(),
+                    frame: &mut frame,
+                    input: &input,
+                    location: fixture.layout.at_raster(0)?,
+                    slice: 1,
+                    dpb: None,
+                    lists: Default::default(),
+                };
+                for (component, lead, first) in [(1, 0, 51), (2, 0x50, 99)] {
+                    let mut budget = 64;
+                    let bytes = [lead, 0, 0, 0, 0, 0, 0, 0];
+                    let mut cabac = Cabac::new(&bytes, &mut budget)?;
+                    walker.reconstruct(
+                        &mut cabac,
+                        ReconstructionBlock {
+                            area: Area {
+                                x: 0,
+                                y: side,
+                                log2,
+                            },
+                            component,
+                            mode: Some(IntraMode::new(26)?),
+                            coded: true,
+                            bypass: true,
+                        },
+                    )?;
+                    let mut expected: Vec<_> =
+                        (0..side).map(|x| (50 * component + x) as u16).collect();
+                    expected[0] = first;
+                    for row in walker.frame.planes[component][32 * side..][..32 * side].chunks(32) {
+                        assert_eq!(row[..side], expected, "{depth} {log2} {component}");
+                        expected[0] = 50 * component as u16;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn luma_transform_marking_preserves_but_does_not_promote_internal_pu_edges() -> Result<()> {
         let fixture = fixture(16, 16, 8, false, 1)?;
         let input = fixture.input(segment(&[], &[], &[]));
@@ -3727,13 +3781,14 @@ mod tests {
             location: fixture.layout.at_raster(0)?,
             slice: 1,
             dpb: None,
+            lists: Default::default(),
         };
         let area = Area {
             x: 0,
             y: 0,
             log2: 4,
         };
-        walker.initialize_cells(area, 0)?;
+        walker.initialize_cells(area, 0, false)?;
         for y in (0..16).step_by(4) {
             cell_mut(walker.frame, 8, y)?.edges |= 1;
         }
@@ -4039,6 +4094,7 @@ mod tests {
             location: fixture.layout.at_raster(1)?,
             slice: 1,
             dpb: None,
+            lists: Default::default(),
         };
         assert!(walker.neighbour(Some(0), Some(15))?.is_some());
         let mut budget = 1;
@@ -4090,6 +4146,7 @@ mod tests {
             location,
             slice: 1,
             dpb: None,
+            lists: Default::default(),
         };
         walker.begin_qp_group(Area {
             x: 8,
@@ -4130,6 +4187,7 @@ mod tests {
             location: fixture.layout.at_raster(0)?,
             slice: 1,
             dpb: None,
+            lists: Default::default(),
         };
         let earlier = Area {
             x: 0,
@@ -4141,9 +4199,9 @@ mod tests {
             y: 0,
             log2: 3,
         };
-        walker.initialize_cells(earlier, 1)?;
+        walker.initialize_cells(earlier, 1, false)?;
         walker.mark(earlier, 7)?;
-        walker.initialize_cells(current, 1)?;
+        walker.initialize_cells(current, 1, false)?;
         walker.mark(
             Area {
                 x: 8,
@@ -4169,7 +4227,7 @@ mod tests {
             log2: 3,
         };
         walker.begin_qp_group(following)?;
-        walker.initialize_cells(following, 1)?;
+        walker.initialize_cells(following, 1, false)?;
         assert_eq!(walker.frame.cell(0, 8)?.qp, 29);
         assert_eq!(budget, 0);
         Ok(())
@@ -4447,6 +4505,71 @@ mod tests {
             rbsp.extend(body);
         }
         Ok((fixture, rbsp, lengths))
+    }
+
+    #[test]
+    fn wavefront_warm_workers_follow_scaling_list_changes_between_pictures() -> Result<()> {
+        use super::super::Cache;
+        let rbsp = [
+            0x80, 0x68, 0xca, 0x61, 0x68, 0xc0, 0x6b, 0x66, 0x33, 0x02, 0x87, 0x74, 0x45, 0x7d,
+            0x30, 0xb3, 0x3c, 0xd4, 0xcd, 0x83, 0x80,
+        ];
+        let lengths = [5, 5, 5];
+        let original = escaped(&rbsp);
+        let mut writer = params::tests::Writer::default();
+        for size in 0..4 {
+            for _ in (0..6).step_by(if size == 3 { 3 } else { 1 }) {
+                writer.flag(true);
+                if size > 1 {
+                    writer.se(120);
+                }
+                writer.se(if size > 1 { 0 } else { 120 });
+                for _ in 1..if size == 0 { 16 } else { 64 } {
+                    writer.se(0);
+                }
+            }
+        }
+        let steep = crate::scaling::ScalingLists::parse(&mut Bits::new(&writer.bytes()))?;
+        let normative = crate::scaling::ScalingLists::normative();
+        let mut cache = Cache::default();
+        let mut pictures = Vec::new();
+        for (index, lists) in [Some(normative), Some(steep), None, Some(normative)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut fixture = fixture(16, 64, 8, true, 1)?;
+            fixture.sps.min_cb_log2 = 3;
+            fixture.sps.pcm = None;
+            fixture.sps.scaling_lists = lists.map(|_| crate::scaling::ScalingLists::flat());
+            fixture.pps.scaling_lists = lists;
+            let mut input = fixture.input(segment(&rbsp, &original, &lengths));
+            input.index = index as u64;
+            let mut serial = Frame::new(&input, 0, usize::MAX)?;
+            serial.decode(input, &mut 10_000_000, 0, usize::MAX)?;
+            assert!(serial.complete());
+            assert_eq!(
+                serial.stats.scaling_list_blocks,
+                if lists.is_some() { 8 } else { 0 }
+            );
+            let mut frame = Frame::new(&input, 0, usize::MAX)?;
+            frame.decode_common(
+                input,
+                None,
+                &mut 10_000_000,
+                0,
+                usize::MAX,
+                4,
+                Some(&mut cache),
+            )?;
+            assert_eq!(frame.workers, 4);
+            assert_eq!(frame.planes, serial.planes);
+            assert_eq!(frame.stats, serial.stats);
+            pictures.push(serial.planes);
+        }
+        assert_eq!(cache.hits(), 3);
+        assert_ne!(pictures[0], pictures[1]);
+        assert_eq!(pictures[0], pictures[3]);
+        Ok(())
     }
 
     #[test]

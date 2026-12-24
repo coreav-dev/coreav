@@ -11,9 +11,8 @@ use crate::tables::{
     COMPOUND_REFERENCE, COMPOUND_WEDGE, EIGHTTAP, GLOBAL_GLOBALMV, GLOBALMV, GOLDEN_FRAME,
     INTRA_FRAME, LAST_FRAME, LAST2_FRAME, LAST3_FRAME, LEAST_SQUARES_SAMPLES_MAX, LOCALWARP,
     NEAR_NEARMV, NEAR_NEWMV, NEAREST_NEARESTMV, NEAREST_NEWMV, NEARESTMV, NEARMV, NEW_NEARESTMV,
-    NEW_NEARMV, NEW_NEWMV, NEWMV, NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE, OBMC, REF_SCALE_SHIFT,
-    SEG_LVL_GLOBALMV, SEG_LVL_REF_FRAME, SEG_LVL_SKIP, SIMPLE, SIZE_GROUP, SWITCHABLE, TRANSLATION,
-    WEDGE_BITS,
+    NEW_NEARMV, NEW_NEWMV, NEWMV, NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE, OBMC, SEG_LVL_GLOBALMV,
+    SEG_LVL_REF_FRAME, SEG_LVL_SKIP, SIMPLE, SIZE_GROUP, SWITCHABLE, TRANSLATION, WEDGE_BITS,
 };
 use crate::tile::{Block, Tile, at, at2, block_height, block_width, symbol};
 
@@ -692,19 +691,6 @@ impl<S: Symbols> Tile<'_, S> {
         Ok(())
     }
 
-    /// `is_scaled( refFrame )` (5.11.27).
-    pub(crate) fn is_scaled(&self, ref_frame: i8) -> bool {
-        let Some(r) = self.refs.get(ref_frame) else {
-            return false;
-        };
-        let size = &self.hdr.size;
-        let (fw, fh) = (u64::from(size.frame_width), u64::from(size.frame_height));
-        let x_scale = ((u64::from(r.slot.upscaled_width) << REF_SCALE_SHIFT) + fw / 2) / fw.max(1);
-        let y_scale = ((u64::from(r.slot.frame_height) << REF_SCALE_SHIFT) + fh / 2) / fh.max(1);
-        let no_scale = 1 << REF_SCALE_SHIFT;
-        x_scale != no_scale || y_scale != no_scale
-    }
-
     /// `read_motion_mode( isCompound )` (5.11.27).
     fn read_motion_mode(&mut self, b: &mut Block, is_compound: bool) -> Result<()> {
         b.motion_mode = SIMPLE;
@@ -730,7 +716,7 @@ impl<S: Symbols> Tile<'_, S> {
         if self.hdr.force_integer_mv
             || b.num_samples == 0
             || !self.hdr.allow_warped_motion
-            || self.is_scaled(b.ref_frame[0])
+            || self.refs.is_scaled(self.hdr, b.ref_frame[0])
         {
             let use_obmc = symbol(&mut self.sd, self.cdf.use_obmc.get_mut(b.mi_size))? == 1;
             b.motion_mode = if use_obmc { OBMC } else { SIMPLE };
@@ -797,7 +783,7 @@ impl<S: Symbols> Tile<'_, S> {
         let get = |avail: bool, r: usize, c: usize| {
             avail.then(|| {
                 let mi = self.blocks.mi(r, c);
-                (mi.ref_frame, f(&mi))
+                (mi.ref_frame, f(mi))
             })
         };
         [

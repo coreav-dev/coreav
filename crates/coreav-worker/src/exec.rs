@@ -297,25 +297,25 @@ pub fn kill_group(child: &Child) {
 #[cfg(not(unix))]
 pub fn kill_group(_: &Child) {}
 
-/// Whether `child` has exited, without reaping it: Linux's `waitid` with
-/// `WNOWAIT`, so its process group id cannot be reused yet and
-/// [`kill_group`] stays safe. Elsewhere it says no (an exit cannot be seen
-/// there without reaping).
-#[cfg(target_os = "linux")]
+/// Whether `child` has exited. It is left unreaped (`waitid` with
+/// `WNOWAIT`), so its process group id cannot be reused yet and
+/// [`kill_group`] stays safe. macOS answers `WEXITED` for a stopped child
+/// as well, so the status is checked too.
+#[cfg(unix)]
 pub fn has_exited(child: &mut Child) -> bool {
     use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
     let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
     matches!(
         waitid(WaitId::Pid(Pid::from_child(child)), options),
-        Ok(Some(_))
+        Ok(Some(status)) if status.exited() || status.killed() || status.dumped()
     )
 }
 
-/// Whether `child` has exited, without reaping it: not known outside
-/// Linux, so no.
-#[cfg(not(target_os = "linux"))]
-pub fn has_exited(_: &mut Child) -> bool {
-    false
+/// Whether `child` has exited. Without process groups (not Unix) there is
+/// no id to keep, so this may reap it.
+#[cfg(not(unix))]
+pub fn has_exited(child: &mut Child) -> bool {
+    matches!(child.try_wait(), Ok(Some(_)))
 }
 
 #[cfg(test)]
@@ -324,6 +324,62 @@ mod tests {
 
     fn os(args: &[&str]) -> Vec<OsString> {
         args.iter().map(OsString::from).collect()
+    }
+
+    /// An exit is seen before the child is reaped: what it left in its group
+    /// is still there to kill, and its own status is still there to read.
+    #[cfg(unix)]
+    #[test]
+    fn an_exit_is_seen_without_reaping() {
+        use std::io::Read;
+        use std::os::unix::process::CommandExt;
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "read line; sleep 60 & exit 7"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        assert!(!has_exited(&mut child));
+        drop(child.stdin.take());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !has_exited(&mut child) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(has_exited(&mut child));
+        kill_group(&child);
+        // `sleep` held the output open; it ends with the group.
+        let mut rest = Vec::new();
+        child.stdout.take().unwrap().read_to_end(&mut rest).unwrap();
+        assert!(std::time::Instant::now() < deadline);
+        assert_eq!(child.wait().unwrap().code(), Some(7));
+    }
+
+    /// A stopped child is still there: it can go on, and only a kill ends it.
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_child_has_not_exited() {
+        use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process, waitid};
+        use std::os::unix::process::CommandExt;
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "kill -STOP $$; exit 7"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = Pid::from_child(&child);
+        let stopped = WaitIdOptions::STOPPED | WaitIdOptions::NOWAIT;
+        let status = waitid(WaitId::Pid(pid), stopped).unwrap().unwrap();
+        assert!(status.stopped());
+        let while_stopped = has_exited(&mut child);
+        kill_process(pid, Signal::CONT).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !has_exited(&mut child) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        kill_group(&child);
+        assert_eq!(child.wait().unwrap().code(), Some(7));
+        assert!(!while_stopped);
     }
 
     #[test]

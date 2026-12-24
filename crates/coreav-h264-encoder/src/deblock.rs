@@ -83,8 +83,9 @@ fn moved(q: &MotionMb, i: usize, p: &MotionMb, j: usize) -> u16 {
 
 /// One direction's edges: bit `i` of a block mask is the boundary before
 /// block `i`, from its left (`VERTICAL`) or upper neighbour block, which
-/// lies in `p` for the blocks of edge 0.
-fn direction<const VERTICAL: bool>(q: Side<'_>, p: Option<Side<'_>>) -> [u32; 4] {
+/// lies in `p` for the blocks of edge 0. `flat` says every block of `q`
+/// predicts alike.
+fn direction<const VERTICAL: bool>(q: Side<'_>, p: Option<Side<'_>>, flat: bool) -> [u32; 4] {
     let (step, inside, across) = if VERTICAL {
         (1, 0xeeee_u16, 3)
     } else {
@@ -102,6 +103,9 @@ fn direction<const VERTICAL: bool>(q: Side<'_>, p: Option<Side<'_>>) -> [u32; 4]
     let mut apart = 0;
     for i in 0..16 {
         apart |= if inside >> i & 1 != 0 {
+            if flat {
+                continue;
+            }
             moved(q.motion, i, q.motion, (i + 16 - step) % 16)
         } else {
             moved(q.motion, i, others, (i + across) % 16)
@@ -136,16 +140,29 @@ fn direction<const VERTICAL: bool>(q: Side<'_>, p: Option<Side<'_>>) -> [u32; 4]
 /// else 1 where they predict from different pictures or their vectors are
 /// far apart.
 pub(crate) fn strengths(q: Side<'_>, left: Option<Side<'_>>, top: Option<Side<'_>>) -> Strengths {
-    [direction::<true>(q, left), direction::<false>(q, top)]
+    let flat = uniform(q.motion);
+    [
+        direction::<true>(q, left, flat),
+        direction::<false>(q, top, flat),
+    ]
 }
 
-pub(crate) fn rows(
+/// Whether every block of `m` predicts alike, so no edge inside it moves.
+fn uniform(m: &MotionMb) -> bool {
+    fn alike<T: PartialEq>(values: &[T; 16]) -> bool {
+        values.iter().all(|value| values.first() == Some(value))
+    }
+    let [first, second] = &m.refs;
+    alike(&m.lists) && alike(first) && alike(second) && alike(&m.vectors) && alike(&m.back)
+}
+
+pub(crate) fn rows<S: std::borrow::Borrow<Strengths>>(
     data: &mut [u8],
     width: usize,
     qp: u8,
     chroma: bool,
     rows: std::ops::Range<usize>,
-    strengths: impl Fn(usize, usize) -> Result<Strengths>,
+    strengths: impl Fn(usize, usize) -> Result<S>,
 ) -> Result<()> {
     let index = usize::from(qp);
     let mut tc0 = [0; 8];
@@ -169,8 +186,8 @@ pub(crate) fn rows(
         for mx in 0..width / n {
             let x = mx * n;
             let mb = strengths(mx, my)?;
-            for (vertical, edges) in [true, false].into_iter().zip(mb) {
-                for (e, word) in edges.into_iter().enumerate().step_by(step) {
+            for (vertical, edges) in [true, false].into_iter().zip(mb.borrow()) {
+                for (e, &word) in edges.iter().enumerate().step_by(step) {
                     if word == 0 {
                         continue;
                     }
@@ -492,6 +509,85 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Blocks that agree in all but one field of one block, which the check
+    /// for a macroblock that predicts alike must not skip.
+    #[test]
+    fn a_block_that_differs_in_one_field_sets_the_edges_around_it() {
+        let mut state = 0x1357_9bdf_2468_ace1_u64;
+        let mut below = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 16) % n
+        };
+        let moved = |m: &MotionMb, i: usize, j: usize| {
+            let uses = |list: usize| m.lists[i] >> list & 1 != 0;
+            let far = |v: &[Mv; 16]| (v[i].x - v[j].x).abs() >= 4 || (v[i].y - v[j].y).abs() >= 4;
+            m.lists[i] != m.lists[j]
+                || (0..2).any(|list| uses(list) && m.refs[list][i] != m.refs[list][j])
+                || uses(0) && far(&m.vectors)
+                || uses(1) && far(&m.back)
+        };
+        let mut set = [0u32; 5];
+        for _ in 0..50_000 {
+            let mut vector = || Mv {
+                x: below(9) as i32 - 4,
+                y: below(9) as i32 - 4,
+            };
+            let (first, second) = (vector(), vector());
+            let lists = 1 + below(3) as u8;
+            let mut motion = MotionMb {
+                intra: false,
+                vectors: [first; 16],
+                back: [second; 16],
+                lists: [lists; 16],
+                refs: [[below(4) as u8; 16], [below(2) as u8; 16]],
+            };
+            let (block, field) = (below(16) as usize, below(5) as usize);
+            match field {
+                0 => motion.vectors[block].x += 4,
+                1 => motion.back[block].y -= 4,
+                2 => motion.lists[block] = 1 + (lists + below(2) as u8) % 3,
+                3 => motion.refs[0][block] ^= 1,
+                _ => motion.refs[1][block] ^= 1,
+            }
+            let nonzero = if below(2) == 0 {
+                0
+            } else {
+                (below(1 << 16) & below(1 << 16)) as u16
+            };
+            let side = Side {
+                motion: &motion,
+                nonzero,
+            };
+            let got = strengths(side, None, None);
+            for (direction, words) in got.into_iter().enumerate() {
+                assert_eq!(words[0], 0);
+                for (edge, word) in words.into_iter().enumerate().skip(1) {
+                    for segment in 0..4 {
+                        let (i, j) = if direction == 0 {
+                            (segment * 4 + edge, segment * 4 + edge - 1)
+                        } else {
+                            (edge * 4 + segment, edge * 4 + segment - 4)
+                        };
+                        let expected = if nonzero >> i & 1 != 0 || nonzero >> j & 1 != 0 {
+                            2
+                        } else {
+                            u32::from(moved(&motion, i, j))
+                        };
+                        assert_eq!(
+                            word >> (8 * segment) & 0xff,
+                            expected,
+                            "{motion:?} {nonzero:#x} direction {direction} edge {edge}"
+                        );
+                    }
+                }
+            }
+            set[field] += u32::from(nonzero == 0 && got != [[0; 4]; 2]);
+        }
+        assert!(set.iter().all(|&n| n > 1_000), "{set:?}");
     }
 
     #[test]

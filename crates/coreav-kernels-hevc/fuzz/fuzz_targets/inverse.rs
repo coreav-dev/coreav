@@ -1,8 +1,7 @@
 #![no_main]
 use coreav_kernels_hevc::{
     BitDepth, Block, BlockMut, BlockSize, InverseTransform, Reconstruction, add_residual,
-    add_residual_in_place, add_residual_in_place_scalar, add_residual_scalar, inverse_residual,
-    inverse_residual_scalar,
+    inverse_residual, reconstruct_residual, reconstruct_residual_scalar,
 };
 
 libfuzzer_sys::fuzz_target!(|data: &[u8]| {
@@ -44,23 +43,6 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         qp,
     };
     let block = Block::new(&coefficients, stride, size).unwrap();
-    let mut automatic = vec![i32::MIN; (n - 1) * stride + n];
-    let mut scalar = automatic.clone();
-    assert_eq!(
-        inverse_residual(
-            config,
-            block,
-            &scaling,
-            BlockMut::new(&mut automatic, stride, size).unwrap()
-        ),
-        inverse_residual_scalar(
-            config,
-            block,
-            &scaling,
-            BlockMut::new(&mut scalar, stride, size).unwrap()
-        )
-    );
-    assert_eq!(automatic, scalar);
     let max = depth.max_sample();
     let mut prediction = vec![0u16; (n - 1) * stride + n];
     for (index, sample) in prediction.iter_mut().enumerate() {
@@ -71,38 +53,27 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
             u16::from(value) << (header[5] >> 1 & 3)
         };
     }
-    let residual = Block::new(&automatic, stride, size).unwrap();
-    let source = Block::new(&prediction, stride, size).unwrap();
-    let mut first = vec![7u16; (n - 1) * stride + n];
-    let mut second = first.clone();
-    assert_eq!(
+    let mut residual = vec![0; n * n];
+    let mut expected = prediction.clone();
+    let reference = inverse_residual(
+        config,
+        block,
+        &scaling,
+        BlockMut::new(&mut residual, n, size).unwrap(),
+    )
+    .and_then(|()| {
         add_residual(
             depth,
-            source,
-            residual,
-            BlockMut::new(&mut first, stride, size).unwrap()
-        ),
-        add_residual_scalar(
-            depth,
-            source,
-            residual,
-            BlockMut::new(&mut second, stride, size).unwrap()
+            Block::new(&prediction, stride, size).unwrap(),
+            Block::new(&residual, n, size).unwrap(),
+            BlockMut::new(&mut expected, stride, size).unwrap(),
         )
-    );
-    assert_eq!(first, second);
-    let mut third = prediction.clone();
-    let mut fourth = prediction.clone();
-    assert_eq!(
-        add_residual_in_place(
-            depth,
-            residual,
-            BlockMut::new(&mut third, stride, size).unwrap()
-        ),
-        add_residual_in_place_scalar(
-            depth,
-            residual,
-            BlockMut::new(&mut fourth, stride, size).unwrap()
-        )
-    );
-    assert_eq!(third, fourth);
+    });
+    for reconstruct in [reconstruct_residual, reconstruct_residual_scalar] {
+        let mut samples = prediction.clone();
+        let output = BlockMut::new(&mut samples, stride, size).unwrap();
+        let factors = (!flat).then_some(&scaling[..]);
+        assert_eq!(reconstruct(config, block, factors, output), reference);
+        assert_eq!(samples, expected);
+    }
 });

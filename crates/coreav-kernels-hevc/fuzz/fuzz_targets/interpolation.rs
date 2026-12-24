@@ -1,6 +1,8 @@
-use coreav_kernels_hevc::{BitDepth, Component, InterPrediction, MotionVector, RectMut, RefPlane};
+use coreav_kernels_hevc::{
+    BitDepth, Component, InterPrediction, MotionVector, PredictionWeight, Rect, RectMut, RefPlane,
+};
 
-pub fn compare(data: &[u8], vertical: bool) {
+pub fn compare(data: &[u8], fractional: Option<bool>) {
     if data.len() < 14 {
         return;
     }
@@ -43,17 +45,16 @@ pub fn compare(data: &[u8], vertical: bool) {
             i32::MAX as usize + 1
         },
         y: usize::from(data[12]),
-        motion: MotionVector {
-            x: if vertical {
-                mx
-            } else {
-                (mx & !(phases - 1)) + 1 + i16::from(data[13]) % (phases - 1)
+        motion: match fractional {
+            Some(true) => MotionVector {
+                x: mx,
+                y: (my & !(phases - 1)) + 1 + i16::from(data[13]) % (phases - 1),
             },
-            y: if vertical {
-                (my & !(phases - 1)) + 1 + i16::from(data[13]) % (phases - 1)
-            } else {
-                my & !(phases - 1)
+            Some(false) => MotionVector {
+                x: (mx & !(phases - 1)) + 1 + i16::from(data[13]) % (phases - 1),
+                y: my & !(phases - 1),
             },
+            None => MotionVector { x: mx, y: my },
         },
     };
     let reference = RefPlane::new(&source, source_stride, source_width, source_height).unwrap();
@@ -74,4 +75,92 @@ pub fn compare(data: &[u8], vertical: bool) {
     if actual.is_err() {
         assert!(automatic.iter().all(|&value| value == i32::MAX));
     }
+    if source
+        .chunks(source_stride)
+        .all(|row| coreav_kernels_hevc::samples_fit(depth, &row[..source_width]))
+    {
+        let mut checked = vec![i32::MAX; output_stride * (height - 1) + width];
+        let result = coreav_kernels_hevc::interpolate_inter(
+            config,
+            reference.checked_for(depth),
+            RectMut::new(&mut checked, output_stride, width, height).unwrap(),
+        );
+        assert_eq!(result, expected);
+        assert_eq!(checked, scalar);
+    }
+    let mut fused = vec![u16::MAX; output_stride * (height - 1) + width];
+    let mut rounded = fused.clone();
+    let mut predictor = vec![0; width * height];
+    let fused_result = coreav_kernels_hevc::predict_inter_uni(
+        config,
+        reference,
+        RectMut::new(&mut fused, output_stride, width, height).unwrap(),
+        &mut predictor,
+        &mut [0; 512],
+    );
+    let mut dense = vec![0; width * height];
+    let rounded_result = coreav_kernels_hevc::interpolate_inter_scalar(
+        config,
+        reference,
+        RectMut::new(&mut dense, width, width, height).unwrap(),
+    )
+    .and_then(|()| {
+        coreav_kernels_hevc::predict_uni(
+            depth,
+            Rect::new(&dense, width, width, height).unwrap(),
+            RectMut::new(&mut rounded, output_stride, width, height).unwrap(),
+        )
+    });
+    assert_eq!(fused_result, rounded_result);
+    assert_eq!(fused, rounded);
+
+    let other = InterPrediction {
+        motion: MotionVector {
+            x: my,
+            y: config.motion.x,
+        },
+        ..config
+    };
+    let mut averaged = vec![u16::MAX; output_stride * (height - 1) + width];
+    let mut separate = averaged.clone();
+    let mut second = vec![0; width * height];
+    let mut rows = [0; 512];
+    let averaged_result = coreav_kernels_hevc::predict_inter_first(
+        config,
+        reference,
+        [width, height],
+        &mut predictor,
+        &mut rows,
+    )
+    .and_then(|first| {
+        coreav_kernels_hevc::predict_inter_second(
+            other,
+            reference,
+            first,
+            RectMut::new(&mut averaged, output_stride, width, height).unwrap(),
+            &mut second,
+            &mut rows,
+        )
+    });
+    let interpolated = [(config, &mut dense), (other, &mut second)]
+        .into_iter()
+        .try_for_each(|(config, values)| {
+            coreav_kernels_hevc::interpolate_inter_scalar(
+                config,
+                reference,
+                RectMut::new(values, width, width, height).unwrap(),
+            )
+        });
+    let separate_result = interpolated.and_then(|()| {
+        let one = PredictionWeight::new(0, 1, 0).unwrap();
+        coreav_kernels_hevc::combine_reference(
+            depth,
+            one,
+            Rect::new(&dense, width, width, height).unwrap(),
+            Some((one, Rect::new(&second, width, width, height).unwrap())),
+            RectMut::new(&mut separate, output_stride, width, height).unwrap(),
+        )
+    });
+    assert_eq!(averaged_result, separate_result);
+    assert_eq!(averaged, separate);
 }

@@ -257,22 +257,25 @@ same rule (`decode.md`, "The FFmpeg fallback").
   pages"). 8-bit input and `ffmpeg` keep them. It runs in its own process group with a
   cleared environment, and is killed with its group at the deadline, on an
   error, or when the transcode is dropped. Its keeper looks every 20 ms
-  whether it has exited (Linux's `waitid` with `WNOWAIT`, which leaves it
+  whether it has exited (`waitid` with `WNOWAIT`, which leaves it
   unreaped); when it has, the keeper kills what is left of its group,
   reaps it and ends the session at once with its status, so neither an
   encoder that fails early nor a process that inherited its pipes holds
-  the transcode until the deadline. On other Unix systems an exit cannot be
-  seen without reaping, which would let the group's id be reused before
-  the kill: there the encoder counts as exited 0.5 s after its output
-  ended, and is then killed with its group and reaped (one that had
-  exited keeps its own status). Reaching the CPU limit is a `SIGKILL` (the
+  the transcode until the deadline. Killing before reaping keeps the
+  group's id from being reused in between. A `waitid` error does not count
+  as an exit. So when the host program reaps the encoder itself or ignores
+  `SIGCHLD`, the keeper never sees the exit, and the transcode fails at its
+  deadline. Systems other than Unix have no
+  process groups: there only the encoder itself is waited for and killed.
+  Reaching the CPU limit is a `SIGKILL` (the
   limit is both soft and hard), reported as the encoder's failure like any
   other signal. Like the decode worker, this gives crash isolation and
   resource bounds, not confinement (seccomp and namespaces are the stage 5
   server-hardening item): a process the encoder starts in a session or
   group of its own (`setsid`) is outside the group kill, and only the
   `RLIMIT_CPU` it inherited bounds it; the transcode still ends at its
-  deadline.
+  deadline. Known limitation: on macOS a process that forks constantly can,
+  rarely, escape the group kill.
 - **Rate control and timestamps.** Frames are written in presentation
   order, each with its source presentation time, as FFmpeg hands libx264
   the decoded frames' own times when it reads the source itself; the
@@ -972,8 +975,21 @@ own writer adapter.
 encoder defaults are the same as for video transcodes. The standalone
 `coreav transcode` command still requires video.
 
+The output starts at the input's start time, the time its first audio or
+video stream starts, selected or not, or a subtitle or data stream less than
+a second before it, as with `ffmpeg`. Audio that starts later keeps the
+rest of its delay as an empty edit in MP4 and M4A, before the edit that
+removes the encoder's delay, so the first sample is presented at its own
+time. FFmpeg presents the encoder's delay as sound there and states a start
+earlier by it. An MP3 file has no start, so its first sample is the audio's.
+No silence is encoded for a leading empty edit. Where the edits after it
+present nothing, the encode is refused, because the delay can be hours long.
+Several empty edits are the exception when the edits after them present none
+of the first 64 packets, or begin inside one: their silence is the whole
+output.
+
 Commands selecting other streams beside the encoded audio, multiple audio
-streams, delayed source audio, video encoder settings, trim options, chapters or source metadata
+streams, video encoder settings, trim options, chapters or source metadata
 that this writer does not preserve are refused before encoding. M4A accepts
 AAC only. `-map_metadata -1` on M4A discards source tags. Encoder-generated
 container tags, file sizes and compressed bit rates need not be identical
@@ -985,7 +1001,8 @@ Missing encoder programs and unsupported sources leave no published output.
 Fixed before the first audio-only comparison: correctness requires the
 output codec, profile, sample rate, channel count, start time and
 presentation duration to agree with the pinned FFmpeg for the same
-supported command. The output must decode without errors. Source trimming
+supported command. The start of a delayed AAC or Opus stream is the exception:
+it is the source's own, and FFmpeg's is earlier by the encoder's delay. The output must decode without errors. Source trimming
 is applied once, and output encoder delay and padding are removed once.
 AAC sources run only with the `aac` feature. No size or speed claim is
 made, and lossy output does not have a bit-identity bar.
