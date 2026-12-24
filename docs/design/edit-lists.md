@@ -280,6 +280,10 @@ tables cannot be read to the end or have more than 1,000,000 samples.
 `initial_padding` is what the stream itself states where no sample is found
 that the first media edit lists.
 
+The packets of a video edit can also go on one key frame further than
+FFmpeg's where composition offsets put pictures out of order: one of 440 files
+with random composition offsets shows it.
+
 CoreAV's packets differ from this in three ways, and each one is a known divergence
 (KD-EDIT-MULTI):
 - the anchoring and rounding of rules 1, 4 and 5;

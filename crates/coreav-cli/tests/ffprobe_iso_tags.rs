@@ -123,6 +123,18 @@ fn text(kind: &[u8; 4], values: &[&str]) -> Vec<u8> {
     boxed(kind, &values.concat())
 }
 
+/// QuickTime metadata whose one key, `name`, has `values`.
+fn key(name: &str, values: &[&str]) -> Vec<u8> {
+    let handler = boxed(b"hdlr", &[&[0; 8][..], b"mdta", &[0; 13]].concat());
+    let keys = [
+        &[0, 0, 0, 0, 0, 0, 0, 1][..],
+        &boxed(b"mdta", name.as_bytes()),
+    ]
+    .concat();
+    let items = boxed(b"ilst", &text(&[0, 0, 0, 1], values));
+    boxed(b"meta", &[handler, boxed(b"keys", &keys), items].concat())
+}
+
 fn free(name: &str, value: &str) -> Vec<u8> {
     let named = |kind, text: &str| boxed(kind, &[&[0; 4][..], text.as_bytes()].concat());
     let parts = [
@@ -148,6 +160,12 @@ fn tags_with_several_values_and_in_tracks_go_where_the_pinned_ffmpeg_puts_them()
             list(&[text(artist, &["One", "Two"])]),
             vec![],
             "TAG:artist=One;Two",
+        ),
+        (
+            "a key with two values",
+            key("com.example.place", &["One", "Two"]),
+            vec![],
+            "TAG:com.example.place=One;Two",
         ),
         (
             "the same item twice, one value empty",
@@ -261,6 +279,14 @@ fn a_pipe_lacks_what_ffprobe_would_have_to_go_back_for() {
         assert!(stored.contains(disk) && !piped.contains(disk), "{piped}");
         assert!(piped.contains(pipe), "{piped}");
     }
+    // `ffprobe` can still go back in what it holds of a pipe, 32 KiB.
+    let small = ["-f", "lavfi", "-i", "color=s=64x48:r=25:d=1"];
+    let sound = ["-f", "lavfi", "-i", "sine=r=48000:d=1", "-b:a", "32k"];
+    let short = fixtures.make("short.mp4", &[&small[..], &sound, &coded, &first].concat());
+    assert!(short.len() < 32 << 10);
+    let short = fixtures.write("short.mp4", &reversed(&short));
+    let found = same("short.mp4", &SUMMARY, &short, true);
+    assert!(found.contains("\"pix_fmt\": \"yuv420p\""), "{found}");
 }
 
 #[test]
@@ -289,4 +315,32 @@ fn one_edit_is_listed_between_the_key_frames_shown_around_it() {
     counts.sort_unstable();
     counts.dedup();
     assert!(counts.len() > 2, "{counts:?}");
+}
+
+/// A key frame composed before its own decode time does not begin the listing
+/// of an edit that starts between the two.
+#[test]
+fn one_edit_is_not_listed_from_a_key_frame_decoded_after_its_start() {
+    let fixtures = Fixtures::new("early");
+    let source = ["-f", "lavfi", "-i", "testsrc2=s=64x48:r=25:d=2"];
+    let coded = ["-c:v", "mpeg4", "-threads:v", "1", "-bf", "2", "-g", "10"];
+    let signed = ["-video_track_timescale", "12800"];
+    let signed = [&signed[..], &["-movflags", "negative_cts_offsets"]].concat();
+    let mut file = fixtures.make("signed.mp4", &[&source[..], &coded, &signed].concat());
+    let find = |kind: &[u8; 4]| file.windows(4).position(|w| w == kind).unwrap();
+    let (offsets, list) = (find(b"ctts"), find(b"elst"));
+    let word = |at: usize| u32::from_be_bytes(file[at..at + 4].try_into().unwrap());
+    // The run of the third key frame, the twentieth sample.
+    let (mut run, mut sample) = (offsets + 12, 0);
+    while sample < 19 {
+        sample += word(run);
+        run += 8;
+    }
+    assert_eq!((sample, word(run)), (19, 1));
+    file[run + 4..run + 8].copy_from_slice(&(-4096_i32).to_be_bytes());
+    file[list + 12..list + 16].copy_from_slice(&400_u32.to_be_bytes());
+    file[list + 16..list + 20].copy_from_slice(&5632_u32.to_be_bytes());
+    let path = fixtures.write("early.mp4", &file);
+    let found = same("early.mp4", &["-show_packets"], &path, false);
+    assert_eq!(found.matches("[PACKET]").count(), 38);
 }
