@@ -219,8 +219,42 @@ fn strict_experimental_refuses_stereo_and_spherical_video() {
     insert(&mut file, &[b"moov", b"trak"], &full(b"uuid", &layout));
     std::fs::write(&spherical, file).unwrap();
 
+    let mut layouts = vec![packed, stereo, boxed, spherical];
+    let silent = dir.0.join("silent.mp4");
+    oracle(&["-i", text(&source), "-an", "-c", "copy", text(&silent)]);
+    let silent = std::fs::read(silent).unwrap();
+    let view = full(b"st3d", &[0, 0, 0, 0, 2]);
+    let sphere = [
+        full(b"svhd", b"\0\0\0\0test\0"),
+        full(
+            b"proj",
+            &[full(b"prhd", &[0; 16]), full(b"equi", &[0; 20])].concat(),
+        ),
+    ]
+    .concat();
+    let eyes = full(b"eyes", &full(b"stri", &[0, 0, 0, 0, 3]));
+    for (name, extra) in [
+        ("st3d", view),
+        ("sv3d", full(b"sv3d", &sphere)),
+        ("uuid", full(b"uuid", &layout)),
+        ("vexu", full(b"vexu", &eyes)),
+        ("hfov", full(b"hfov", &63_500u32.to_be_bytes())),
+    ] {
+        for parent in [&[][..], &[b"moov"], &[b"moov", b"udta"]] {
+            let mut file = silent.clone();
+            if parent.is_empty() {
+                file.extend(&extra);
+            } else {
+                insert(&mut file, parent, &extra);
+            }
+            let path = dir.0.join(format!("{name}-{}.mp4", parent.len()));
+            std::fs::write(&path, file).unwrap();
+            layouts.push(path);
+        }
+    }
+
     let output = dir.0.join("output.mp4");
-    for layout in [&packed, &stereo, &boxed, &spherical] {
+    for layout in &layouts {
         assert!(oracle_differs(&dir.0, layout, &ENCODE, "mp4"), "{layout:?}");
         encodes(layout, &ENCODE, &output);
         let strict = [&["-i", text(layout)], &ENCODE[..], &["-strict", "-2"]].concat();

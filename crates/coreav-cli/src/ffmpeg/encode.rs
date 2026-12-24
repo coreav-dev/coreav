@@ -484,36 +484,49 @@ pub(super) fn check_container(
     }
 }
 
-/// Whether an MP4 movie holds a `uuid` box, where Spherical Video V1 keeps
-/// its layout, or cannot be read. Matroska states the layout in the track.
+/// The boxes from which the pinned `ffmpeg` takes a stereo or spherical
+/// layout, wherever in the file they are, and the compressed movie box, which
+/// would hide them.
+const LAYOUT_BOXES: [&[u8; 4]; 6] = [b"st3d", b"sv3d", b"uuid", b"vexu", b"hfov", b"cmov"];
+
+/// Whether an MP4 file names one of [`LAYOUT_BOXES`] anywhere outside its
+/// media data, holds more there than a movie box may, or cannot be read.
+/// Matroska states the layout in the track.
 fn may_be_spherical<S: Source>(source: &mut S, container: coreav_thumbnail::Container) -> bool {
     if container != coreav_thumbnail::Container::Mp4 {
         return false;
     }
-    let mut movie = || -> Option<Vec<u8>> {
+    let mut plain = || -> Option<bool> {
         let len = source.len().ok()?;
+        let mut left = coreav_isobmff::Limits::default().max_movie_bytes;
         let mut at = 0u64;
-        loop {
+        while at < len {
             let room = len.checked_sub(at)?;
-            let mut head = vec![0; usize::try_from(room.min(32)).ok()?];
-            source.read_exact_at(at, &mut head).ok()?;
-            let Ok(Parsed::Done(header)) = parse_box_header(&head, at, room) else {
+            let mut bytes = vec![0; usize::try_from(room.min(32)).ok()?];
+            source.read_exact_at(at, &mut bytes).ok()?;
+            let Ok(Parsed::Done(header)) = parse_box_header(&bytes, at, room) else {
                 return None;
             };
-            if header.kind.0 == *b"moov" {
-                if header.payload_len() > coreav_isobmff::Limits::default().max_movie_bytes {
-                    return None;
-                }
-                let mut bytes = vec![0; usize::try_from(header.payload_len()).ok()?];
-                source
-                    .read_exact_at(header.payload_offset(), &mut bytes)
-                    .ok()?;
-                return Some(bytes);
+            let end = header.end();
+            let size = match &header.kind.0 {
+                b"mdat" => header.payload_offset(),
+                _ => end,
             }
-            at = header.end();
+            .checked_sub(at)?;
+            left = left.checked_sub(size.max(32))?;
+            bytes.resize(usize::try_from(size).ok()?, 0);
+            source.read_exact_at(at, &mut bytes).ok()?;
+            if bytes
+                .windows(4)
+                .any(|word| LAYOUT_BOXES.iter().any(|kind| word == *kind))
+            {
+                return Some(false);
+            }
+            at = end;
         }
+        Some(true)
     };
-    movie().is_none_or(|bytes| bytes.windows(4).any(|word| word == b"uuid"))
+    plain() != Some(true)
 }
 
 /// Whether `pts`, sorted, are evenly spaced: one interval above zero
@@ -735,6 +748,39 @@ mod tests {
 
     use super::*;
     use crate::test_isobmff::{aac_entry, audio_entry, av_movie_with};
+
+    #[test]
+    fn layout_boxes_are_found_outside_the_media_data() {
+        use coreav_thumbnail::Container;
+        let atom = |kind: &[u8; 4], body: &[u8]| {
+            let size = u32::try_from(body.len() + 8).unwrap();
+            [&size.to_be_bytes()[..], kind, body].concat()
+        };
+        let refused = |parts: &[Vec<u8>]| {
+            let bytes = parts.concat();
+            may_be_spherical(
+                &mut coreav_isobmff::SliceSource::new(&bytes),
+                Container::Mp4,
+            )
+        };
+        let (ftyp, mdat) = (atom(b"ftyp", b"isom"), atom(b"mdat", b"uuid st3d"));
+        let moov = |body: &[u8]| atom(b"moov", &atom(b"udta", body));
+        assert!(!refused(&[ftyp.clone(), mdat.clone(), moov(b"")]));
+        for kind in LAYOUT_BOXES {
+            let extra = atom(kind, b"");
+            assert!(refused(&[
+                ftyp.clone(),
+                moov(b""),
+                mdat.clone(),
+                extra.clone()
+            ]));
+            assert!(refused(&[ftyp.clone(), moov(&extra), mdat.clone()]));
+            assert!(refused(&[ftyp.clone(), moov(b""), atom(b"free", &extra)]));
+        }
+        assert!(refused(&[ftyp.clone(), moov(b""), vec![0, 0, 1, 0]]));
+        let most = usize::try_from(coreav_isobmff::Limits::default().max_movie_bytes).unwrap();
+        assert!(refused(&[ftyp, moov(b""), atom(b"free", &vec![0; most])]));
+    }
 
     fn geometry(options: &[&str]) -> Result<Request, Refusal> {
         let mut line = vec!["-i", "in.mp4", "-an", "-c:v", "libx264"];

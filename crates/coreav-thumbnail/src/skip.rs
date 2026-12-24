@@ -109,15 +109,17 @@ impl Rule {
         slices > 0
     }
 
-    /// Whether an H.264 `packet` carries a frame packing arrangement, or
-    /// SEI that cannot be read.
+    /// Whether an H.264 `packet` carries a frame packing arrangement, SEI
+    /// that cannot be read, or a unit type outside 1 to 13, among them those
+    /// of several views (ITU-T H.264 Table 7-1).
     pub(crate) fn may_pack_views(self, packet: &[u8]) -> bool {
         units(self.length(), packet).is_none_or(|nals| {
             nals.iter().any(|nal| match nal.split_first() {
                 Some((head, payload)) if head & 0x1F == 6 => {
                     sei_types(payload).is_none_or(|types| types.contains(&FRAME_PACKING))
                 }
-                _ => false,
+                Some((head, _)) => !(1..=13).contains(&(head & 0x1F)),
+                None => true,
             })
         })
     }
@@ -182,6 +184,29 @@ fn units(length: usize, packet: &[u8]) -> Option<Vec<&[u8]>> {
         rest = tail;
     }
     Some(out)
+}
+
+/// Whether the parameter set lists of an `avcC` record hold sequence and
+/// picture parameter sets (types 7 and 8) alone (ISO/IEC 14496-15 5.3.3.1).
+pub(crate) fn only_parameter_sets(avcc: &[u8]) -> bool {
+    let mut rest = avcc.get(5..).unwrap_or_default();
+    [(0x1F, 7), (0xFF, 8)].into_iter().all(|(mask, kind)| {
+        let Some((&count, tail)) = rest.split_first() else {
+            return false;
+        };
+        rest = tail;
+        (0..count & mask).all(|_| {
+            let Some((size, tail)) = rest.split_first_chunk::<2>() else {
+                return false;
+            };
+            let Some((unit, tail)) = tail.split_at_checked(usize::from(u16::from_be_bytes(*size)))
+            else {
+                return false;
+            };
+            rest = tail;
+            unit.first().is_some_and(|head| head & 0x1F == kind)
+        })
+    })
 }
 
 /// Whether every message of an SEI unit's payload (after the NAL header)
@@ -277,6 +302,10 @@ mod tests {
         assert!(rule.may_pack_views(&pack(4, &[&[0x06, 5, 9, 1], &[0x65, 0x88]])));
         assert!(rule.may_pack_views(&[0, 0, 0, 9, 0x65]));
         assert!(!rule.may_pack_views(&pack(4, &[sei, grain, &[0x65, 45, 45]])));
+        // Units of several views (types 14, 15 and 20) and an empty one.
+        for unit in [&[0x6E, 0x40][..], &[0x6F, 0x80], &[0x74, 0x40], &[]] {
+            assert!(rule.may_pack_views(&pack(4, &[unit, &[0x65, 0x88]])));
+        }
         // A reference slice, an IDR, a parameter set.
         assert!(!rule.disposable(&pack(4, &[&[0x41, 0x9A]]), 0));
         assert!(!rule.disposable(&pack(4, &[&[0x65, 0x88]]), 0));
@@ -338,5 +367,59 @@ mod tests {
     fn other_codecs_have_no_rule() {
         assert_eq!(Rule::of(Codec::Vp9, None), None);
         assert_eq!(Rule::of(Codec::H264, None), None);
+    }
+
+    #[test]
+    fn configurations_and_packet_sizes_that_may_hide_views_are_refused() {
+        let avcc = |sps: &[u8], pps: &[u8]| {
+            let mut out = vec![1, 66, 0, 10, 0xFF, 0xE1, 0, sps.len() as u8];
+            out.extend_from_slice(sps);
+            out.extend_from_slice(&[1, 0, pps.len() as u8]);
+            out.extend_from_slice(pps);
+            out
+        };
+        let (sps, pps) = (&[0x67, 66][..], &[0x68, 0xCE][..]);
+        assert!(only_parameter_sets(&avcc(sps, pps)));
+        assert!(!only_parameter_sets(&avcc(sps, &[0x06, 45, 1, 0x00, 0x80])));
+        assert!(!only_parameter_sets(&avcc(&[0x6F, 66], pps)));
+        assert!(!only_parameter_sets(&avcc(sps, &[])));
+        assert!(!only_parameter_sets(&avcc(sps, pps)[..12]));
+
+        let data = pack(4, &[&[0x65, 0x88]]);
+        let packet = crate::StreamPacket {
+            offset: 0,
+            size: data.len() as u64,
+            pts: 0,
+            time: None,
+            dts: None,
+            duration: None,
+            keyframe: true,
+            presented: true,
+        };
+        let views = |pps: &[u8], packets: usize| {
+            let mut stream = crate::StreamConfig::new(Codec::H264);
+            stream.config = Some(CodecConfig {
+                kind: ConfigKind::Avcc,
+                data: avcc(sps, pps),
+            });
+            crate::VideoStream {
+                container: crate::Container::Mp4,
+                stream_index: 0,
+                stream,
+                pixel_aspect: None,
+                quarter_turns: 0,
+                time_base: crate::Rational::from_int(1),
+                presentation: None,
+                packets: vec![packet; packets],
+                warnings: Vec::new(),
+                prefix: Vec::new(),
+                in_band: crate::InBand::default(),
+            }
+            .may_pack_views(&mut coreav_isobmff::SliceSource::new(&data))
+        };
+        assert!(!views(pps, 1));
+        assert!(views(&[0x06, 45, 1, 0x00, 0x80], 1));
+        // Packets that share their bytes would be read again and again.
+        assert!(views(pps, 2));
     }
 }
