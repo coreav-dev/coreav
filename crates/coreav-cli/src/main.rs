@@ -1214,6 +1214,7 @@ fn run_transcode(
         no_audio: args.audio == "none",
         audio_streams: None,
         left_out_covers: Vec::new(),
+        enable_first_tracks: false,
         opus: (args.audio == "opus").then_some(transcode::OpusRequest {
             stream: None,
             bitrate: args.audio_bitrate.map(|k| k * 1000),
@@ -1657,6 +1658,7 @@ fn run_remux(args: &RemuxArgs, metadata: Metadata) -> ExitCode {
         round_delays: false,
         origin: None,
         rebuild_durations: false,
+        enable_first_tracks: false,
         streams: args.streams.clone(),
         on_unsupported: if args.fail_on_unsupported {
             OnUnsupported::Fail

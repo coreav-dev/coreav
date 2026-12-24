@@ -104,6 +104,8 @@ pub struct Request {
     /// `RemuxOptions::left_out_covers` names them: an `ffmpeg` command
     /// line's selection.
     pub left_out_covers: Vec<u64>,
+    /// `RemuxOptions::enable_first_tracks`: only `coreav ffmpeg` asks.
+    pub enable_first_tracks: bool,
     /// `--audio opus`: one audio stream encoded to Opus instead.
     pub opus: Option<OpusRequest>,
     /// `--audio aac`: one audio stream encoded to AAC-LC instead.
@@ -245,6 +247,7 @@ pub fn make<S: Source>(
             (None, None, false, None, None, None) => AudioMode::Copy,
         },
         left_out_covers: request.left_out_covers.clone(),
+        enable_first_tracks: request.enable_first_tracks,
         aac_mp4_tail: request.aac_mp4_tail,
         start: request.start,
         limit: request.limit,

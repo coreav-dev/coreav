@@ -478,6 +478,7 @@ pub fn request(
         no_audio: audio.is_empty(),
         audio_streams: Some(audio.clone()),
         left_out_covers: left_out_covers.clone(),
+        enable_first_tracks: true,
         opus,
         aac,
         mp3,

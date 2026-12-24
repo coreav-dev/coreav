@@ -204,6 +204,9 @@ pub struct TranscodeOptions {
     /// `RemuxOptions::left_out_covers` names them; the others are copied
     /// with the movie's metadata.
     pub left_out_covers: Vec<u64>,
+    /// As `RemuxOptions::enable_first_tracks`, for MP4 output from an MP4
+    /// source.
+    pub enable_first_tracks: bool,
     /// Which encoder program.
     pub encoder: EncoderChoice,
     /// The `x264` program (`--x264`); else `COREAV_X264`, else `PATH`.
@@ -263,6 +266,7 @@ impl Default for TranscodeOptions {
             aac_mp4_tail: false,
             copied_audio_bit_rate: None,
             left_out_covers: Vec::new(),
+            enable_first_tracks: false,
             encoder: EncoderChoice::Auto,
             x264: None,
             ffmpeg: None,
@@ -1025,6 +1029,7 @@ fn execute<S: Source, W: Write>(
                         round_delays: false,
                         origin: None,
                         rebuild_durations: false,
+                        enable_first_tracks: options.enable_first_tracks,
                         streams,
                         on_unsupported: OnUnsupported::Drop,
                         metadata: Metadata::Copy,

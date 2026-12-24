@@ -136,6 +136,7 @@
   "crates/coreav-cli/tests/ffmpeg_input_seek.rs": [
     "audio_bearing_input_seek_matches_complete_packets_and_presented_samples",
     "closed_gop_input_seek_witnesses_match_complete_outputs",
+    "input_seek_copies_enable_the_tracks_the_oracle_enables",
     "input_seek_copy_keeps_only_exact_packet_timelines"
   ],
   "crates/coreav-cli/tests/ffmpeg_late_audio.rs": [
@@ -179,6 +180,7 @@
     "unqualified_transport_options_and_sources_preserve_destinations_and_fallback"
   ],
   "crates/coreav-cli/tests/ffmpeg_copied_video.rs": [
+    "an_encoder_failure_beside_copied_video_reaches_the_fallback",
     "copied_video_beside_encoded_audio_keeps_a_movie_timescale_ffmpeg_reads",
     "copied_video_beside_encoded_audio_matches_the_oracle",
     "copied_video_beside_encoded_audio_refuses_what_would_differ",
@@ -191,6 +193,8 @@
     "copies_with_negative_composition_offsets_keep_the_oracle_packet_order",
     "encodes_of_the_first_input_match_the_command_with_it_alone",
     "joins_with_negative_composition_offsets_move_each_file_by_its_own",
+    "outputs_enable_the_tracks_the_oracle_enables",
+    "remux_and_transcode_keep_the_flags_of_the_source",
     "several_inputs_leave_a_pipe_to_the_fallback",
     "several_inputs_refuse_what_would_differ"
   ],

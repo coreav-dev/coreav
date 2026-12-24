@@ -49,6 +49,7 @@ fuzz_target!(|data: &[u8]| {
     let options = RemuxOptions {
         origin: None,
         rebuild_durations: false,
+        enable_first_tracks: false,
         streams: (choice & 2 != 0).then(|| vec![usize::from(choice >> 2)]),
         on_unsupported: if choice & 1 == 0 {
             OnUnsupported::Drop

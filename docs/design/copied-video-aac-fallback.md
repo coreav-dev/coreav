@@ -19,11 +19,10 @@ The video copy is checked before the audio is encoded, so a file the copy refuse
 - Containers other than MP4 and MOV on either side, and a fragmented first input or video source. Audio from a later fragmented input is encoded.
 - More than one video or audio stream, cover pictures, subtitles and chapters in any input.
 - Seeking, trimming and video encoder options.
-- A selected stream without the default disposition, which FFmpeg sets when the output has none of its type.
 - Audio with a name, a tag other than its language, or another disposition; audio the AAC encode does not take ([transcode.md](transcode.md)).
 - Video from another input than the first when their movie timescales differ.
 - A command whose output would need a movie timescale above 2^31 - 1, which FFmpeg reads as negative. Audio that starts or ends between two ticks of the first input's timescale raises it to the least common multiple with the audio's sample rate. A copied video that is moved to start at 0, or that starts later than its input, can raise it again to a multiple of its media timescale. The final value is checked before the output is written. A smaller timescale might hold every time, but is not looked for. Plain copies have no such limit.
-- A source found damaged while its audio is decoded or its video is copied, because FFmpeg may still convert it. The destination is unchanged until then. Damage that stops the first read of a file ends the command with exit status 1, as for every other command, and a damaged audio packet inside a readable file is concealed ([audio-decode.md](audio-decode.md)).
+- A source found damaged while its audio is decoded or its video is copied, and audio on which the encoder fails, because FFmpeg may still convert them. The destination is unchanged until then. Damage that stops the first read of a file ends the command with exit status 1, as for every other command, and a damaged audio packet inside a readable file is concealed ([audio-decode.md](audio-decode.md)).
 
 ## `-strict -2`
 

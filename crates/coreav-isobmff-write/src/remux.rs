@@ -11,7 +11,7 @@
 use crate::audio;
 use crate::copy::Shared;
 use crate::moov::UNITY;
-use crate::moov::{TrackFlags, language, overflow, rescale};
+use crate::moov::{TRACK_ENABLED, TrackFlags, language, overflow, rescale};
 use crate::mux::{
     CopyWindow, Edit, FileType, MovieHeader, Muxer, RawBox, Sample, TrackHeader, TrackMedia,
     audio_sample_entry, visual_sample_entry,
@@ -146,6 +146,7 @@ pub fn remux_mp4_inputs_with_options<S: Source, W: Write>(
         interleave_packets: options.interleave_packets,
         round_delays: options.round_delays,
         rebuild_durations: options.rebuild_durations,
+        enable_first_tracks: options.enable_first_tracks,
         on_unsupported: OnUnsupported::Fail,
         left_out_covers: left_out_covers.to_vec(),
         ..RemuxOptions::default()
@@ -514,6 +515,16 @@ fn remux<S: Source, R: Source, W: Write>(
         });
     }
 
+    if options.enable_first_tracks {
+        for kind in [TrackKind::Video, TrackKind::Audio] {
+            let mut tracks = plans.iter_mut().filter(|p| p.track.kind == kind);
+            if let Some(first) = tracks.next()
+                && tracks.all(|p| p.header.flags & TRACK_ENABLED == 0)
+            {
+                first.header.flags |= TRACK_ENABLED;
+            }
+        }
+    }
     if options.rebuild_durations
         && plans
             .iter()

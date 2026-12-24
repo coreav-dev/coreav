@@ -2290,17 +2290,6 @@ fn input_streams(reports: &[Report]) -> (Vec<&Stream>, Vec<std::ops::Range<usize
     (streams, ranges)
 }
 
-/// `ffmpeg` gives a stream the default disposition when the output has none
-/// of its type with it; CoreAV keeps the source's.
-fn all_default(output: &[(usize, &Stream)]) -> Result<(), Refusal> {
-    if output.iter().any(|(_, stream)| !is_default(stream)) {
-        return Err(Refusal::not_native(
-            "several inputs with a selected stream without the default disposition",
-        ));
-    }
-    Ok(())
-}
-
 /// The maps of a command that encodes streams of the first of several MP4
 /// inputs, which writes what the command with that input alone writes, or
 /// `None` for one that [`plan_inputs`] plans or refuses. `ffmpeg` takes the
@@ -2343,7 +2332,6 @@ fn first_input_encode(
             "encoding with a selected stream of another input than the first",
         ));
     }
-    all_default(&output)?;
     Ok(Some(
         selected
             .into_iter()
@@ -2407,24 +2395,6 @@ fn plan_inputs(command: &Command, reports: &[Report]) -> Result<Job, Refusal> {
     {
         return Err(Refusal::not_native("encoding with several inputs"));
     }
-    if command.maps.is_empty() {
-        all_default(&output)?;
-    }
-    for kind in [StreamKind::Video, StreamKind::Audio] {
-        if output
-            .iter()
-            .filter(|(_, stream)| stream.kind == kind)
-            .count()
-            > 1
-            && !output
-                .iter()
-                .any(|(_, stream)| stream.kind == kind && is_default(stream))
-        {
-            return Err(Refusal::not_native(
-                "multiple mapped streams that need a default disposition assigned",
-            ));
-        }
-    }
     let mut mapped = Vec::new();
     for index in selected {
         let (input, range) = ranges
@@ -2478,6 +2448,7 @@ fn plan_inputs(command: &Command, reports: &[Report]) -> Result<Job, Refusal> {
             interleave_packets: compatibility,
             round_delays: false,
             rebuild_durations: compatibility,
+            enable_first_tracks: true,
             origins: reports.iter().map(copy_origin).collect(),
             timecodes,
         },
@@ -2759,6 +2730,7 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
                 interleave_packets: true,
                 round_delays,
                 rebuild_durations: true,
+                enable_first_tracks: true,
                 origin: *origin,
                 streams: Some(streams.clone()),
                 on_unsupported: OnUnsupported::Fail,
