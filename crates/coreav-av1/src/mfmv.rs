@@ -339,6 +339,25 @@ mod tests {
             .collect()
     }
 
+    /// 7.9.3 and 7.9.4 worked by hand: rounding away from zero at a half, both
+    /// clips, and the row or column of 8 a position may not leave.
+    #[test]
+    fn projection_by_hand() {
+        assert_eq!(get_mv_projection([1, -1], 1, 2), [1, -1]);
+        assert_eq!(get_mv_projection([1, -1], 1, 3), [0, 0]);
+        assert_eq!(get_mv_projection([10, -10], 40, 1), [310, -310]);
+        assert_eq!(get_mv_projection([10, -10], -40, 1), [-310, 310]);
+        assert_eq!(get_mv_projection([4095, -4095], 31, 1), [16383, -16383]);
+        assert_eq!(project(7, 64, 1, 32, 0), None);
+        assert_eq!(project(6, 64, 1, 32, 0), Some(7));
+        assert_eq!(project(6, 127, 1, 32, 0), Some(7));
+        assert_eq!(project(8, 64, -1, 32, 0), None);
+        assert_eq!(project(9, -127, 1, 32, 0), Some(8));
+        assert_eq!(project(15, 8 * 64, 1, 32, 8), Some(23));
+        assert_eq!(project(15, 9 * 64, 1, 32, 8), None);
+        assert_eq!(project(15, 64, 1, 16, 8), None);
+    }
+
     #[test]
     fn a_kept_projection_is_that_of_its_vector_and_distance() {
         let vectors = [[0, 0], [0, 64], [64, 0], [-512, 512]];

@@ -22,7 +22,7 @@ fn filter(
     s: Strength,
 ) -> Option<()> {
     let mut plane = PlaneMut::new(samples, 16, 16, 16).unwrap();
-    loop_filter_edge(&mut plane, x, y, pass, size, chroma, s, DEPTH)
+    loop_filter_edge(&mut plane, x, y, pass, 4, size, chroma, s, DEPTH)
 }
 
 #[test]
@@ -140,6 +140,7 @@ fn ten_bit_samples_filter_at_their_own_precision() {
         8,
         0,
         Pass::Vertical,
+        4,
         FilterSize::Four,
         false,
         OPEN,
@@ -179,4 +180,61 @@ fn edges_whose_filter_would_leave_the_plane_are_refused() {
         ),
         None
     );
+}
+
+/// A 48x48 plane of samples close to each other, by a linear congruential
+/// generator, with a step of 6 every 16 samples both ways.
+fn noise() -> Vec<u8> {
+    let mut state = 1u32;
+    (0..48 * 48)
+        .map(|i| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            let steps = (i % 48) / 16 + (i / 48) / 16;
+            100 + 6 * steps as u8 + (state >> 16) as u8 % 3
+        })
+        .collect()
+}
+
+#[test]
+fn a_run_of_lines_is_filtered_as_its_fours_are() {
+    for pass in [Pass::Vertical, Pass::Horizontal] {
+        for (size, chroma) in [
+            (FilterSize::Four, false),
+            (FilterSize::Eight, false),
+            (FilterSize::Eight, true),
+            (FilterSize::Sixteen, false),
+        ] {
+            for lines in (4..=40).step_by(4) {
+                let before = noise();
+                let (mut run, mut fours) = (before.clone(), before.clone());
+                let filter = |samples: &mut [u8], along: usize, lines: usize| {
+                    let (x, y) = match pass {
+                        Pass::Vertical => (16, along),
+                        Pass::Horizontal => (along, 16),
+                    };
+                    let mut plane = PlaneMut::new(samples, 48, 48, 48).unwrap();
+                    loop_filter_edge(&mut plane, x, y, pass, lines, size, chroma, OPEN, DEPTH)
+                };
+                filter(&mut run, 4, lines).unwrap();
+                for four in (0..lines).step_by(4) {
+                    filter(&mut fours, 4 + four, 4).unwrap();
+                }
+                assert_ne!(run, before);
+                assert_eq!(run, fours, "{pass:?} {size:?} chroma {chroma} {lines}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_run_that_leaves_the_plane_is_refused() {
+    for (pass, x, y) in [(Pass::Vertical, 16, 36), (Pass::Horizontal, 36, 16)] {
+        let before = noise();
+        let mut samples = before.clone();
+        let mut plane = PlaneMut::new(&mut samples, 48, 48, 48).unwrap();
+        let size = FilterSize::Sixteen;
+        let done = loop_filter_edge(&mut plane, x, y, pass, 16, size, false, OPEN, DEPTH);
+        assert_eq!(done, None);
+        assert_eq!(samples, before);
+    }
 }
