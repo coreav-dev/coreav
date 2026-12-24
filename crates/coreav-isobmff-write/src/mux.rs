@@ -200,6 +200,7 @@ pub struct Muxer {
     max_tracks: usize,
     table_limit: u64,
     table_used: u64,
+    round_delays: bool,
     /// The head is written: tracks, samples and headers are fixed.
     written: bool,
 }
@@ -218,6 +219,7 @@ impl Muxer {
             max_tracks: usize::try_from(limits.max_tracks).unwrap_or(usize::MAX),
             table_limit: limits.max_table_bytes,
             table_used: 0,
+            round_delays: false,
             written: false,
         })
     }
@@ -239,6 +241,12 @@ impl Muxer {
         }
         self.chunking = Chunking::Packets;
         Ok(())
+    }
+
+    /// Orders packets by the nearest media tick where a delay ends between
+    /// two, instead of refusing it.
+    pub(crate) fn round_delays(&mut self) {
+        self.round_delays = true;
     }
 
     /// Stores one audio track in one contiguous chunk. Select before adding
@@ -510,6 +518,7 @@ impl Muxer {
                     &track.header.edits,
                     track.header.timescale,
                     self.movie.timescale,
+                    self.round_delays,
                 )?;
             }
             track.tables.finish();

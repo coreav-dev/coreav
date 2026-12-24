@@ -471,6 +471,15 @@ pub(super) fn probe<S: Source>(
     // as `ffprobe` reads them from the boxes (`iso_meta`).
     let meta = super::iso_meta::read(movie, &mut *source, limits)?;
     report.iso_names_supported = Some(meta.names_supported);
+    // `ffprobe` reads an edit's duration as signed and does not open a file
+    // where one is negative. A start past the signed range wraps there.
+    let signed_edits = movie.tracks.iter().all(|t| {
+        let mut durations = t.edits.iter().map(|e| e.segment_duration);
+        durations.all(|d| i64::try_from(d).is_ok())
+            && t.rounded_presentation_offset(movie.timescale)
+                .is_some_and(|start| i64::try_from(start).is_ok())
+    });
+    let mut copy_starts = Vec::new();
     for (i, original) in movie.tracks.iter().enumerate() {
         // A protected entry is described by the format it wraps, as
         // `ffprobe` reports it.
@@ -522,18 +531,26 @@ pub(super) fn probe<S: Source>(
         if skip > 0 {
             head.start = head.first_pts.and_then(|p| p.checked_add(skip));
         }
-        // With one edit, presentation starts at the leading empty edit, in
-        // the track's ticks.
-        if let coreav_isobmff::EditList::Simple { empty, .. } = track.edit_list {
-            if movie.timescale > 0 {
-                let ticks = u128::from(empty) * u128::from(track.timescale);
-                let den = u128::from(movie.timescale);
-                let start = i64::try_from((ticks + den / 2) / den).ok();
+        // Presentation starts after the leading empty edits, in the track's
+        // ticks, whatever media edits follow. For lists beyond the simple
+        // model `ffprobe` states other starts in a movie with fragments, and
+        // none of a track without samples or where it does not open the file.
+        let simple = matches!(track.edit_list, coreav_isobmff::EditList::Simple { .. });
+        let from_packets = head.start;
+        if track.edit_list != coreav_isobmff::EditList::None
+            && (simple || (!movie.has_fragments() && signed_edits && head.first.is_some()))
+            && movie.timescale > 0
+        {
+            let start = track
+                .rounded_presentation_offset(movie.timescale)
+                .and_then(|start| i64::try_from(start).ok());
+            if simple {
                 summary_complete &=
                     track.kind != TrackKind::Video || (head.start.is_some() && head.start == start);
-                head.start = start;
             }
+            head.start = start;
         }
+        copy_starts.push(if simple { head.start } else { from_packets });
         priming.push(skip);
         shifts.push(dts_shift(movie, track, &mut *source, limits));
         steps.push(head.steps.first().copied());
@@ -730,6 +747,17 @@ pub(super) fn probe<S: Source>(
     );
     let output_timing = output_span(&spans);
     report.iso_format_output = Some(format_timing(probed.size, output_timing));
+    let copied: Vec<_> = spans
+        .iter()
+        .zip(copy_starts)
+        .map(|(&(kind, timescale, _, duration), start)| (kind, timescale, start, duration))
+        .collect();
+    if copied != spans {
+        report.copy_timing = Some(super::CopyTiming {
+            format: format(movie, &probed, name, span(&copied), meta.stream_group_count),
+            output: format_timing(probed.size, output_span(&copied)),
+        });
+    }
     summary_complete &= (start, duration) == output_timing
         && duration
             == movie

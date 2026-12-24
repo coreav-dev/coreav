@@ -674,6 +674,7 @@ fn execute<S: Source, W: Write>(
         Some(encode) => Some(crate::audio::encode(
             &mut source,
             &encode,
+            None,
             audio_end,
             &coreav_audio::Limits {
                 isobmff: options.isobmff_limits,
@@ -911,6 +912,7 @@ fn execute<S: Source, W: Write>(
                     &RemuxOptions {
                         copied_audio_bit_rate: options.copied_audio_bit_rate,
                         interleave_packets: false,
+                        round_delays: false,
                         origin: None,
                         rebuild_durations: false,
                         streams,

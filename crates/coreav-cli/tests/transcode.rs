@@ -3005,31 +3005,16 @@ fn ffmpeg_audio_only_refuses_unpreserved_source_properties() {
     let dir = dir("audio-only-properties");
     let clean = made(&tools, &dir, "clean.mp4", &["-c:a", "flac"]);
     let mut sources = Vec::new();
-    for name in [
-        "offset.mp4",
-        "offset.mkv",
-        "late.mp4",
-        "handler.mp4",
-        "forced.mp4",
-    ] {
+    for name in ["handler.mp4", "forced.mp4"] {
         let source = dir.join(name);
         let mut command = Command::new(&tools.ffmpeg);
         command.args(["-nostdin", "-v", "error", "-i"]).arg(&clean);
         match name {
-            "late.mp4" => {
-                command
-                    .args(["-itsoffset", "1", "-i"])
-                    .arg(&clean)
-                    .args(["-map", "0:v", "-map", "1:a"]);
-            }
             "handler.mp4" => {
                 command.args(["-metadata:s:a", "handler_name=Dialogue"]);
             }
-            "forced.mp4" => {
-                command.args(["-disposition:a", "forced"]);
-            }
             _ => {
-                command.args(["-output_ts_offset", "1"]);
+                command.args(["-disposition:a", "forced"]);
             }
         }
         let run = command.args(["-c", "copy"]).arg(&source).output().unwrap();

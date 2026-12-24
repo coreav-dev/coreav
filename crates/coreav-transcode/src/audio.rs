@@ -17,7 +17,7 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use coreav_audio::{OutputFormat, SampleFormat, Warning};
 use coreav_decode::ErrorKind;
@@ -195,9 +195,10 @@ pub struct EncodedAudio {
     description: Description,
     /// The media timescale: the output's sample rate.
     pub(crate) timescale: u32,
-    /// Media ticks of silence before the first presented sample: where a
-    /// Matroska source's stream starts ([`matroska_start`]); 0 for an MP4
-    /// source, whose leading empty edit the decoder writes as silence.
+    /// Media ticks before the first presented sample: where the caller of
+    /// [`encode`] placed it, or where a Matroska source's stream starts
+    /// ([`matroska_start`]); otherwise 0 for an MP4 source, whose leading
+    /// empty edit the decoder writes as silence.
     pub(crate) start: u64,
     /// The packets, back to back in `spool`.
     pub(crate) samples: Vec<AudioSample>,
@@ -391,11 +392,16 @@ impl EncodedAudio {
 /// tests) and is killed at `deadline`; its packets go to a spool file next
 /// to `output`, at most `max_spool_bytes` of them. With `end`, only the
 /// samples before it are encoded, and a stream whose presentation does not
-/// start at zero is refused.
+/// start at zero is refused. With `start`, the audio starts there in the
+/// output, wherever it starts in the source, and an MP4 source's leading
+/// empty edits are not encoded as silence. Where they are all there is, they
+/// are refused, or encoded as silence if they are several and the media edits
+/// after them present none of the first packets, or one of them in part.
 #[allow(clippy::too_many_arguments)]
 pub fn encode<S: Source>(
     mut source: S,
     encode: &Encode<'_>,
+    start: Option<Duration>,
     end: Option<AudioEnd>,
     limits: &coreav_audio::Limits,
     launcher: Option<&ExecLauncher>,
@@ -412,7 +418,7 @@ pub fn encode<S: Source>(
                 }
                 Encode::Opus(_) => {}
             }
-            let options = coreav_audio::Options {
+            let mut options = coreav_audio::Options {
                 stream: requested,
                 format: SampleFormat::F32,
                 threads: 1,
@@ -421,10 +427,32 @@ pub fn encode<S: Source>(
                     Encode::Aac(..) | Encode::Mp3(..) => None,
                 },
                 channels: None,
+                skip_leading_silence: start.is_some(),
             };
-            let summary =
-                coreav_audio::decode(&mut source, &options, limits, feed).map_err(Error::Audio)?;
-            let start = matroska_start(&mut source, Some(summary.stream_index), limits)?;
+            let mut late = LateStart { feed, format: None };
+            let mut summary = coreav_audio::decode(&mut source, &options, limits, &mut late)
+                .map_err(Error::Audio)?;
+            let feed = late.feed;
+            // Audio that presents nothing after its delay has only the
+            // delay's silence to encode.
+            let start = start.filter(|_| summary.samples > 0);
+            if summary.samples == 0 {
+                if options.skip_leading_silence
+                    && starts_late(&mut source, summary.stream_index, limits)
+                {
+                    return Err(Error::Unsupported(
+                        "audio that presents nothing after its delay".into(),
+                    ));
+                }
+                options.skip_leading_silence = false;
+                summary = coreav_audio::decode(&mut source, &options, limits, feed)
+                    .map_err(Error::Audio)?;
+            }
+            let start = match start {
+                Some(start) => u64::try_from(start.as_nanos())
+                    .map_err(|_| Error::Unsupported("an audio start past 2^64 ns".into()))?,
+                None => matroska_start(&mut source, Some(summary.stream_index), limits)?,
+            };
             Ok((summary, start))
         },
         encode,
@@ -877,6 +905,44 @@ fn probe_encoder(
     Ok(())
 }
 
+/// How many packets [`starts_late`] reads.
+const START_PACKETS: usize = 64;
+
+/// Whether the stream `index` of an MP4 source has a single media edit after
+/// at most one empty edit, or presents one of its first packets after time 0,
+/// with none of them before it.
+fn starts_late<S: Source>(source: &mut S, index: usize, limits: &coreav_audio::Limits) -> bool {
+    use coreav_isobmff as mp4;
+    let audio = mp4::Allowlist::new(&[
+        mp4::Codec::Aac,
+        mp4::Codec::Mp3,
+        mp4::Codec::Opus,
+        mp4::Codec::Flac,
+        mp4::Codec::Pcm,
+    ]);
+    mp4::probe(&mut *source, &limits.isobmff, &audio).is_ok_and(|movie| {
+        let mut budget = mp4::Budget::new(&limits.isobmff);
+        movie
+            .tracks
+            .iter()
+            .find(|track| track.stream_index == index)
+            .is_some_and(|track| {
+                matches!(track.edit_list, mp4::EditList::Simple { .. })
+                    || movie
+                        .packets(track.index, source, &limits.isobmff, &mut budget)
+                        .is_ok_and(|packets| {
+                            let mut times = packets
+                                .take(START_PACKETS)
+                                .map_while(Result::ok)
+                                .filter_map(|p| Some((p.pts?.round(), p.presented)))
+                                .peekable();
+                            times.peek().is_some_and(|(first, _)| *first >= 0)
+                                && times.any(|(time, presented)| presented && time > 0)
+                        })
+            })
+    })
+}
+
 /// Where the stream `index` of a Matroska source starts on the segment's
 /// timeline, in nanoseconds: its first frame's presentation time
 /// (`coreav_mkv::Packet::pts_ns`) plus `CodecDelay`, the samples the
@@ -1260,6 +1326,27 @@ impl Feed<'_> {
             #[cfg(feature = "input-capture")]
             capture,
         })
+    }
+}
+
+/// Starts the encoder with the first samples, so that a decode without any
+/// leaves the feed unused.
+struct LateStart<'a, 'b> {
+    feed: &'a mut Feed<'b>,
+    format: Option<OutputFormat>,
+}
+
+impl coreav_audio::Sink for LateStart<'_, '_> {
+    fn start(&mut self, format: &OutputFormat) -> Result<(), coreav_audio::Error> {
+        self.format = Some(*format);
+        Ok(())
+    }
+
+    fn write(&mut self, samples: &[u8]) -> Result<(), coreav_audio::Error> {
+        if let Some(format) = self.format.take() {
+            self.feed.start(&format)?;
+        }
+        self.feed.write(samples)
     }
 }
 

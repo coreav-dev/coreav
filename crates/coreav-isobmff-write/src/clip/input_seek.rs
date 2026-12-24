@@ -320,7 +320,7 @@ fn build<S: Source>(
         media_time,
         rate: UNIT_RATE,
     }];
-    tables.decode_start = edited_decode_start(&edits, track.timescale, movie_clock)?;
+    tables.decode_start = edited_decode_start(&edits, track.timescale, movie_clock, false)?;
     Ok(Kept {
         first,
         tables,

@@ -975,8 +975,21 @@ own writer adapter.
 encoder defaults are the same as for video transcodes. The standalone
 `coreav transcode` command still requires video.
 
+The output starts at the input's start time, the time its first audio or
+video stream starts, selected or not, or a subtitle or data stream less than
+a second before it, as with `ffmpeg`. Audio that starts later keeps the
+rest of its delay as an empty edit in MP4 and M4A, before the edit that
+removes the encoder's delay, so the first sample is presented at its own
+time. FFmpeg presents the encoder's delay as sound there and states a start
+earlier by it. An MP3 file has no start, so its first sample is the audio's.
+No silence is encoded for a leading empty edit. Where the edits after it
+present nothing, the encode is refused, because the delay can be hours long.
+Several empty edits are the exception when the edits after them present none
+of the first 64 packets, or begin inside one: their silence is the whole
+output.
+
 Commands selecting other streams beside the encoded audio, multiple audio
-streams, delayed source audio, video encoder settings, trim options, chapters or source metadata
+streams, video encoder settings, trim options, chapters or source metadata
 that this writer does not preserve are refused before encoding. M4A accepts
 AAC only. `-map_metadata -1` on M4A discards source tags. Encoder-generated
 container tags, file sizes and compressed bit rates need not be identical
@@ -988,7 +1001,8 @@ Missing encoder programs and unsupported sources leave no published output.
 Fixed before the first audio-only comparison: correctness requires the
 output codec, profile, sample rate, channel count, start time and
 presentation duration to agree with the pinned FFmpeg for the same
-supported command. The output must decode without errors. Source trimming
+supported command. The start of a delayed AAC or Opus stream is the exception:
+it is the source's own, and FFmpeg's is earlier by the encoder's delay. The output must decode without errors. Source trimming
 is applied once, and output encoder delay and padding are removed once.
 AAC sources run only with the `aac` feature. No size or speed claim is
 made, and lossy output does not have a bit-identity bar.

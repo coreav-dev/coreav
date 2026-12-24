@@ -1527,6 +1527,7 @@ fn run_decode_audio(args: &DecodeAudioArgs) -> ExitCode {
         threads: usize::from(args.threads),
         sample_rate: args.rate,
         channels: args.channels,
+        skip_leading_silence: false,
     };
     let mut remote = match open_remote(&args.input) {
         Ok(remote) => remote,
@@ -1624,6 +1625,7 @@ fn run_remux(args: &RemuxArgs, metadata: Metadata) -> ExitCode {
     let options = RemuxOptions {
         copied_audio_bit_rate: None,
         interleave_packets: false,
+        round_delays: false,
         origin: None,
         rebuild_durations: false,
         streams: args.streams.clone(),

@@ -142,6 +142,7 @@ pub fn remux_mp4_inputs_with_options<S: Source, W: Write>(
     let options = RemuxOptions {
         timecodes: options.timecodes.clone(),
         interleave_packets: options.interleave_packets,
+        round_delays: options.round_delays,
         rebuild_durations: options.rebuild_durations,
         on_unsupported: OnUnsupported::Fail,
         left_out_covers: left_out_covers.to_vec(),
@@ -547,6 +548,9 @@ fn remux<S: Source, R: Source, W: Write>(
         && plans.iter().any(|plan| plan.track.kind == TrackKind::Video)
     {
         muxer.interleave_packets()?;
+        if options.round_delays {
+            muxer.round_delays();
+        }
     }
     let mut kept: Vec<Kept<'_>> = Vec::new();
     for mut plan in plans {

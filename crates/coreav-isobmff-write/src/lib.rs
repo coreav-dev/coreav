@@ -290,6 +290,10 @@ pub struct RemuxOptions {
     /// table budget. Unsupported edit clocks fail before writing; native
     /// remux defaults retain their approximately one-second chunks.
     pub interleave_packets: bool,
+    /// With `interleave_packets`, order the packets of a stream whose delay
+    /// ends between two of its media ticks by the nearest one, as `ffmpeg`
+    /// reads it; its edit is stored unchanged. Otherwise it is refused.
+    pub round_delays: bool,
     /// Derive track and media durations from copied samples and validated
     /// edits instead of preserving declared header overrides. Single-source
     /// copy only, without replacements. The default keeps the native remux
@@ -363,6 +367,8 @@ pub struct RemuxInputsOptions {
     /// Order audiovisual chunks by final edited decode time, one sample each.
     /// Additional chunks consume the existing table allowance.
     pub interleave_packets: bool,
+    /// As [`RemuxOptions::round_delays`].
+    pub round_delays: bool,
     /// Reconstruct header durations from complete validated sample/edit windows.
     /// Unsupported timing refuses before output rather than being approximated.
     pub rebuild_durations: bool,

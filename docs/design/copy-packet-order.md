@@ -34,7 +34,8 @@ empty sample owns one chunk, charged against the existing table allowance.
 Retain one signed decode origin per table, derived from the final output
 edits. No edit means zero; a media edit subtracts its media time; a preceding
 empty edit adds its delay in media ticks. Inexact delays or unsupported edit
-shapes refuse before the header is written. The existing heap merges these
+shapes refuse before the header is written, except as described in
+[the origin plan](copy-video-origin.md#files-with-edit-lists-beyond-the-simple-model). The existing heap merges these
 sample chunks by signed rational DTS, then output track index. Header offsets
 and payload copying both consume that same schedule. Cross-products fit in
 128 signed bits because starts are 64-bit and media clocks are 32-bit.
