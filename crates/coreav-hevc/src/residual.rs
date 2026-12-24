@@ -222,15 +222,72 @@ impl Bins for Cabac<'_, '_> {
     }
 }
 
+struct V3<'c, 'a, 'b>(&'c mut Cabac<'a, 'b>);
+
+impl Bins for V3<'_, '_, '_> {
+    #[inline(always)]
+    fn decision(&mut self, context: &mut Context) -> Result<bool> {
+        self.0.decide::<true>(context)
+    }
+
+    #[inline(always)]
+    fn bypass(&mut self) -> Result<bool> {
+        Cabac::bypass(self.0)
+    }
+
+    #[inline(always)]
+    fn decision_run(
+        &mut self,
+        contexts: &mut [Context],
+        base: usize,
+        increments: &[u8; 16],
+        positions: usize,
+    ) -> Result<u16> {
+        Cabac::decision_run::<true>(self.0, contexts, base, increments, positions)
+    }
+
+    #[inline(always)]
+    fn bypass_window(&mut self) -> Option<u32> {
+        Cabac::bypass_window(self.0)
+    }
+
+    #[inline(always)]
+    fn consume_bypass(&mut self, window: u32, count: u32) -> bool {
+        Cabac::consume_bypass(self.0, window, count)
+    }
+}
+
 pub(crate) fn decode(
     cabac: &mut Cabac<'_, '_>,
     contexts: &mut Contexts,
     block: Block,
     output: &mut [i16],
 ) -> Result<Decoded> {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("bmi1")
+        && std::arch::is_x86_feature_detected!("bmi2")
+        && std::arch::is_x86_feature_detected!("lzcnt")
+        && std::arch::is_x86_feature_detected!("popcnt")
+        && std::arch::is_x86_feature_detected!("movbe")
+    {
+        return unsafe { decode_v3(cabac, contexts, block, output) };
+    }
     decode_block(cabac, contexts, block, output)
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "bmi1,bmi2,lzcnt,popcnt,movbe")]
+#[inline(never)]
+fn decode_v3(
+    cabac: &mut Cabac<'_, '_>,
+    contexts: &mut Contexts,
+    block: Block,
+    output: &mut [i16],
+) -> Result<Decoded> {
+    decode_block(&mut V3(cabac), contexts, block, output)
+}
+
+#[inline(always)]
 fn decode_block(
     bins: &mut impl Bins,
     contexts: &mut Contexts,
@@ -330,6 +387,7 @@ fn decode_block(
     })
 }
 
+#[inline(always)]
 fn decision(bins: &mut impl Bins, contexts: &mut [Context], index: usize) -> Result<bool> {
     bins.decision(
         contexts
@@ -384,6 +442,7 @@ fn last_context(block: Block, bin_index: usize) -> usize {
     offset + (bin_index >> shift)
 }
 
+#[inline(always)]
 fn last_prefix(bins: &mut impl Bins, contexts: &mut [Context; 18], block: Block) -> Result<u8> {
     let maximum = 2 * block.log2_size - 1;
     for bin_index in 0..maximum {
@@ -413,6 +472,7 @@ fn bypass_bits(bins: &mut impl Bins, width: u8) -> Result<u32> {
     Ok(value)
 }
 
+#[inline(always)]
 fn last_coordinate(bins: &mut impl Bins, prefix: u8) -> Result<usize> {
     if prefix <= 3 {
         return Ok(usize::from(prefix));
