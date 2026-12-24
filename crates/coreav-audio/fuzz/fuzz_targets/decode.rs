@@ -1,14 +1,15 @@
 //! The whole pipeline on an arbitrary file: container detection, track
 //! choice, demuxing, decoding and conversion, resampled and downmixed for
-//! some inputs, into a sink that drops the samples. The output limit is
+//! some inputs, all of it or a part, into a sink that drops the samples. The output limit is
 //! lowered so that one input stays fast.
 #![no_main]
 
+use core::ops::Range;
 use coreav_audio::{Error, Limits, Options, OutputFormat, SampleFormat, Sink, decode};
 use coreav_isobmff::SliceSource;
 use libfuzzer_sys::fuzz_target;
 
-struct Drop;
+struct Drop(Range<u64>);
 
 impl Sink for Drop {
     fn start(&mut self, _: &OutputFormat) -> Result<(), Error> {
@@ -16,6 +17,9 @@ impl Sink for Drop {
     }
     fn write(&mut self, _: &[u8]) -> Result<(), Error> {
         Ok(())
+    }
+    fn wanted(&self) -> Range<u64> {
+        self.0.clone()
     }
 }
 
@@ -49,5 +53,13 @@ fuzz_target!(|data: &[u8]| {
         skip_leading_silence: data.get(2).copied().unwrap_or(0) % 2 == 1,
         trim_last_packet: data.get(2).copied().unwrap_or(0) % 4 > 1,
     };
-    let _ = decode(SliceSource::new(data), &options, &limits, &mut Drop);
+    // The third byte picks a part of the output, or all of it.
+    let part = u64::from(data.get(2).copied().unwrap_or(0));
+    let wanted = match part % 4 {
+        0 => 0..u64::MAX,
+        1 => 0..part * 64,
+        2 => part * 64..part * 256,
+        _ => part * 64..u64::MAX,
+    };
+    let _ = decode(SliceSource::new(data), &options, &limits, &mut Drop(wanted));
 });

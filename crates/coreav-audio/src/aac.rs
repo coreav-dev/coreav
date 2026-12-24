@@ -8,6 +8,8 @@ use crate::{Error, LimitKind, Limits, Pcm};
 #[derive(Clone)]
 pub(crate) struct AacDecoder {
     decoder: coreav_aac::Decoder,
+    /// The last packet was not decoded: it overlaps with one passed over.
+    lacks_history: bool,
 }
 
 /// The configuration of a track, as its container gives it.
@@ -56,6 +58,7 @@ impl AacDecoder {
         })?;
         let decoder = Self {
             decoder: coreav_aac::Decoder::new(&config),
+            lacks_history: false,
         };
         // Implicit SBR signalling: the first packet's fill elements. The
         // trial decode is on a copy, so the stream starts from a reset
@@ -88,12 +91,23 @@ impl AacDecoder {
         self.decoder.set_position(position);
     }
 
+    /// Packets before the last one were not decoded.
+    pub(crate) fn pass_over(&mut self) {
+        self.decoder.pass_over();
+    }
+
+    pub(crate) fn lacks_history(&self) -> bool {
+        self.lacks_history
+    }
+
     /// Decodes one packet into `pcm`; its samples per channel.
     pub(crate) fn decode(&mut self, data: &[u8], pcm: &mut Pcm) -> Result<u64, Error> {
         let channels = self.decoder.config().channels();
         let frame = self.frame_length();
         let out = pcm.float_buffer(channels, frame);
-        let decoded = self.decoder.decode(data, out).map_err(convert)?;
+        let decoded = self.decoder.decode(data, out);
+        self.lacks_history = matches!(decoded, Err(coreav_aac::Error::PassedOver));
+        let decoded = decoded.map_err(convert)?;
         Ok(decoded.samples as u64)
     }
 }
@@ -103,6 +117,7 @@ fn convert(error: coreav_aac::Error) -> Error {
     match error {
         coreav_aac::Error::Invalid(what) => Error::Invalid(what),
         coreav_aac::Error::Unsupported(what) => Error::Unsupported(what),
+        coreav_aac::Error::PassedOver => Error::Invalid("a packet that needs one passed over"),
         coreav_aac::Error::TooManyChannels { .. } => Error::LimitExceeded(LimitKind::Channels),
     }
 }

@@ -12,6 +12,7 @@
 //! decode, or one of more than two channels, is refused before the video
 //! encoder starts.
 
+use core::ops::Range;
 use std::borrow::Cow;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -131,6 +132,23 @@ pub struct AudioRange {
     pub start: Rational,
     /// Where it ends; `None` for the stream's end.
     pub end: Option<AudioEnd>,
+}
+
+/// Which samples of a stream are encoded, and where the output has them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioPlacement {
+    /// All of them, where the source has them. An MP4 source's leading empty
+    /// edits are encoded as silence.
+    Source,
+    /// All of them, from this time on, wherever the source has them. An MP4
+    /// source's leading empty edits are not encoded as silence. Where they
+    /// are all there is, they are refused, or encoded as silence if they are
+    /// several and the media edits after them present none of the first
+    /// packets, or one of them in part.
+    At(Duration),
+    /// This part of them, from the output's start. A stream whose
+    /// presentation does not start at zero is refused.
+    Range(AudioRange),
 }
 
 /// Where an encode's audio ends, in seconds from its first sample.
@@ -554,19 +572,12 @@ impl Spooled<'_> {
 /// Decodes the stream `encode` names from `source` and encodes it. The
 /// encoder runs through `launcher` (or directly when it is `None`; for
 /// tests) and is killed at `deadline`; its packets go to a spool file next
-/// to `output`, at most `max_spool_bytes` of them. With `range`, only its
-/// samples are encoded, and a stream whose presentation does not start at
-/// zero is refused. With `start`, the audio starts there in the output,
-/// wherever it starts in the source, and an MP4 source's leading empty edits
-/// are not encoded as silence. Where they are all there is, they are
-/// refused, or encoded as silence if they are several and the media edits
-/// after them present none of the first packets, or one of them in part.
+/// to `output`, at most `max_spool_bytes` of them.
 #[allow(clippy::too_many_arguments)]
 pub fn encode<S: Source>(
     mut source: S,
     encode: &Encode<'_>,
-    start: Option<Duration>,
-    range: Option<AudioRange>,
+    placement: AudioPlacement,
     timing: Timing,
     limits: &coreav_audio::Limits,
     launcher: Option<&ExecLauncher>,
@@ -578,8 +589,7 @@ pub fn encode<S: Source>(
         encode_after(
             &mut source,
             encode,
-            start,
-            range,
+            placement,
             timing,
             lead,
             limits,
@@ -613,8 +623,7 @@ pub fn encode<S: Source>(
 fn encode_after<S: Source>(
     mut source: S,
     encode: &Encode<'_>,
-    start: Option<Duration>,
-    range: Option<AudioRange>,
+    placement: AudioPlacement,
     timing: Timing,
     lead: u16,
     limits: &coreav_audio::Limits,
@@ -623,6 +632,23 @@ fn encode_after<S: Source>(
     output: &Path,
     max_spool_bytes: u64,
 ) -> Result<EncodedAudio, Error> {
+    // The decoder reads and decodes samples `feed` never sees, so the reads
+    // check the deadline as well.
+    let mut source = TimedSource {
+        source: &mut source,
+        deadline,
+    };
+    let audio_error = |error| {
+        if Instant::now() >= deadline {
+            transcode_timeout()
+        } else {
+            Error::Audio(error)
+        }
+    };
+    let range = match placement {
+        AudioPlacement::Range(range) => Some(range),
+        AudioPlacement::Source | AudioPlacement::At(_) => None,
+    };
     let mut encoded = encode_with(
         |requested, feed| {
             match encode {
@@ -641,21 +667,31 @@ fn encode_after<S: Source>(
                     Encode::Aac(..) | Encode::Mp3(..) => None,
                 },
                 channels: None,
-                skip_leading_silence: start.is_some(),
+                skip_leading_silence: matches!(placement, AudioPlacement::At(_)),
                 trim_last_packet: timing.trim_last_packet,
             };
-            let mut late = LateStart {
-                feed,
-                format: None,
-                lead,
-            };
-            let mut summary = coreav_audio::decode(&mut source, &options, limits, &mut late)
-                .map_err(Error::Audio)?;
-            let feed = late.feed;
-            // Audio that presents nothing after its delay has only the
-            // delay's silence to encode.
-            let start = start.filter(|_| summary.samples > 0);
-            if summary.samples == 0 {
+            // A range is asked of the decoder, which `LateStart` cannot do.
+            if range.is_none() {
+                let mut late = LateStart {
+                    feed: &mut *feed,
+                    format: None,
+                    lead,
+                };
+                let summary = coreav_audio::decode(&mut source, &options, limits, &mut late)
+                    .map_err(audio_error)?;
+                if summary.samples > 0 {
+                    let start = match placement {
+                        AudioPlacement::At(start) => {
+                            u64::try_from(start.as_nanos()).map_err(|_| {
+                                Error::Unsupported("an audio start past 2^64 ns".into())
+                            })?
+                        }
+                        _ => matroska_start(&mut source, Some(summary.stream_index), limits)?,
+                    };
+                    return Ok((summary, start));
+                }
+                // Audio that presents nothing after its delay has only the
+                // delay's silence to encode.
                 if options.skip_leading_silence
                     && starts_late(&mut source, summary.stream_index, limits)
                 {
@@ -664,14 +700,10 @@ fn encode_after<S: Source>(
                     ));
                 }
                 options.skip_leading_silence = false;
-                summary = coreav_audio::decode(&mut source, &options, limits, feed)
-                    .map_err(Error::Audio)?;
             }
-            let start = match start {
-                Some(start) => u64::try_from(start.as_nanos())
-                    .map_err(|_| Error::Unsupported("an audio start past 2^64 ns".into()))?,
-                None => matroska_start(&mut source, Some(summary.stream_index), limits)?,
-            };
+            let summary =
+                coreav_audio::decode(&mut source, &options, limits, feed).map_err(audio_error)?;
+            let start = matroska_start(&mut source, Some(summary.stream_index), limits)?;
             Ok((summary, start))
         },
         encode,
@@ -790,7 +822,7 @@ fn encode_with(
         spool: raw.as_ref().unwrap_or(&spool),
         max_spool_bytes,
         range: part,
-        skip: 0,
+        wanted: 0..u64::MAX,
         bounds: None,
         received: 0,
         held: Vec::new(),
@@ -1296,6 +1328,13 @@ fn encoder_error(message: String) -> Error {
     Error::Encode(coreav_decode::Error::new(ErrorKind::Backend, message))
 }
 
+fn transcode_timeout() -> Error {
+    Error::Decode(coreav_decode::Error::new(
+        ErrorKind::Timeout,
+        "the transcode took longer than its timeout",
+    ))
+}
+
 struct TimedSource<S> {
     source: S,
     deadline: Instant,
@@ -1354,8 +1393,9 @@ struct Feed<'a> {
     max_spool_bytes: u64,
     /// The part encoded.
     range: Option<AudioRange>,
-    /// Decoded samples still to drop before the first one encoded.
-    skip: u64,
+    /// The decoded samples to encode, and the one after them, which tells
+    /// that the stream goes on.
+    wanted: Range<u64>,
     /// The range's end in samples at the decoded rate, once the format is known:
     /// the samples sent at once, and those held back until the stream
     /// turns out to end by them.
@@ -1617,7 +1657,13 @@ impl coreav_audio::Sink for Feed<'_> {
                 .map(|end| end_samples(end, rate, self.encode))
                 .transpose();
             match (samples_in(range.start, rate).and_then(rounded), bounds) {
-                (Ok(skip), Ok(bounds)) => (self.skip, self.bounds) = (skip, bounds),
+                (Ok(start), Ok(bounds)) => {
+                    let end = bounds.map_or(u64::MAX, |(_, hold)| {
+                        start.saturating_add(hold).saturating_add(1)
+                    });
+                    self.wanted = start..end;
+                    self.bounds = bounds;
+                }
                 (Err(e), _) | (_, Err(e)) => return Err(self.stop(e)),
             }
         }
@@ -1632,32 +1678,16 @@ impl coreav_audio::Sink for Feed<'_> {
 
     fn write(&mut self, samples: &[u8]) -> Result<(), coreav_audio::Error> {
         if Instant::now() >= self.deadline {
-            return Err(self.stop(Error::Decode(coreav_decode::Error::new(
-                ErrorKind::Timeout,
-                "the transcode took longer than its timeout",
-            ))));
+            return Err(self.stop(transcode_timeout()));
         }
         let Some(started) = self.started.as_mut() else {
             return Err(self.stop(encoder_error("samples before the format".into())));
         };
         let frame = 4 * u64::from(started.channels);
         let mut count = u64::try_from(samples.len()).unwrap_or(u64::MAX) / frame;
-        let skipped = self.skip.min(count);
-        self.skip -= skipped;
-        count -= skipped;
-        if count == 0 {
-            return Ok(());
-        }
-        let samples = usize::try_from(skipped * frame)
-            .ok()
-            .and_then(|bytes| samples.get(bytes..))
-            .unwrap_or_default();
         if let Some((send, hold)) = self.bounds {
             let first = self.received;
             self.received = first.saturating_add(count);
-            if self.past {
-                return Ok(());
-            }
             let sent = send.saturating_sub(first).min(count);
             if self.received > hold {
                 self.past = true;
@@ -1683,6 +1713,10 @@ impl coreav_audio::Sink for Feed<'_> {
             Ok(()) => Ok(()),
             Err(e) => Err(self.stop(Error::Encode(e))),
         }
+    }
+
+    fn wanted(&self) -> Range<u64> {
+        self.wanted.clone()
     }
 }
 
@@ -1852,37 +1886,143 @@ mod tests {
     #[cfg(unix)]
     use std::time::Duration;
 
+    /// Counts the reads from offset `from` on; the first of them lasts until
+    /// `until`.
+    struct Slow<'a> {
+        source: coreav_isobmff::SliceSource<'a>,
+        from: u64,
+        until: Instant,
+        reads: &'a std::cell::Cell<usize>,
+    }
+
+    impl Source for Slow<'_> {
+        fn len(&mut self) -> Result<u64, coreav_isobmff::Error> {
+            self.source.len()
+        }
+        fn read_exact_at(
+            &mut self,
+            offset: u64,
+            bytes: &mut [u8],
+        ) -> Result<(), coreav_isobmff::Error> {
+            if offset >= self.from {
+                self.reads.set(self.reads.get() + 1);
+                std::thread::sleep(self.until.saturating_duration_since(Instant::now()));
+            }
+            self.source.read_exact_at(offset, bytes)
+        }
+    }
+
+    /// An MP4 file of 500 silent mono MP3 frames at 48 kHz, and where its
+    /// samples start.
+    #[cfg(unix)]
+    fn mp3_movie() -> (Vec<u8>, u64) {
+        use coreav_isobmff_write::mux::{
+            FileType, MovieHeader, Muxer, Sample, TrackHeader, TrackMedia,
+        };
+        let limits = coreav_isobmff::Limits::default();
+        let header = MovieHeader {
+            timescale: 48_000,
+            creation_time: 0,
+            boxes: Vec::new(),
+        };
+        let brand = FileType {
+            major: FourCc(*b"isom"),
+            minor: 0,
+            compatible: Vec::new(),
+        };
+        let mut muxer = Muxer::new(brand, header, &limits).unwrap();
+        let track = muxer
+            .add_track(TrackHeader {
+                media: TrackMedia::Audio { volume: 0x100 },
+                timescale: 48_000,
+                language: *b"und",
+                creation_time: 0,
+                media_creation_time: 0,
+                flags: 3,
+                layer: 0,
+                alternate_group: 1,
+                edits: Vec::new(),
+                duration: None,
+                media_duration: None,
+                sample_entry: mp3_sample_entry(48_000, 1, [0; 3]).unwrap(),
+                sample_table_boxes: Vec::new(),
+                boxes: Vec::new(),
+            })
+            .unwrap();
+        let mut frame = vec![0xff, 0xfb, 0x54, 0xc4];
+        frame.resize(192, 0);
+        let sample = Sample {
+            size: 192,
+            duration: 1152,
+            sync: true,
+            composition_offset: 0,
+        };
+        for _ in 0..500 {
+            muxer.push_sample(track, sample).unwrap();
+        }
+        let mut file = Vec::new();
+        muxer.write_head(&mut file).unwrap();
+        let samples = file.len() as u64;
+        file.extend(frame.repeat(500));
+        (file, samples)
+    }
+
+    /// The samples before the part encoded are decoded, and the time limit
+    /// ends that too.
+    #[cfg(unix)]
+    #[test]
+    fn the_deadline_ends_the_decode_before_a_late_start() {
+        let (dir, script) =
+            ffmpeg_stand_in("late", "cat >/dev/null; printf '\\032\\105\\337\\243'");
+        let (file, samples) = mp3_movie();
+        let reads = std::cell::Cell::new(0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let source = Slow {
+            source: coreav_isobmff::SliceSource::new(&file),
+            from: samples + 192,
+            until: deadline,
+            reads: &reads,
+        };
+        let settings = AacAudio {
+            stream: None,
+            bitrate: None,
+        };
+        let range = AudioRange {
+            start: Rational::from_int(11),
+            end: None,
+        };
+        let result = encode(
+            source,
+            &Encode::Aac(&settings, script),
+            AudioPlacement::Range(range),
+            Timing::default(),
+            &coreav_audio::Limits::default(),
+            None,
+            deadline,
+            &dir.join("out.mp4"),
+            1 << 20,
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            matches!(&result, Err(Error::Decode(e)) if e.kind == ErrorKind::Timeout),
+            "{:?}",
+            result.err()
+        );
+        assert_eq!(reads.get(), 1, "reads from the deadline on");
+    }
+
     #[test]
     fn readback_checks_the_deadline_inside_parser_reads() {
-        use std::cell::Cell;
-        struct Slow<'a> {
-            source: coreav_isobmff::SliceSource<'a>,
-            reads: &'a Cell<usize>,
-        }
-        impl Source for Slow<'_> {
-            fn len(&mut self) -> Result<u64, coreav_isobmff::Error> {
-                self.source.len()
-            }
-            fn read_exact_at(
-                &mut self,
-                offset: u64,
-                bytes: &mut [u8],
-            ) -> Result<(), coreav_isobmff::Error> {
-                self.reads.set(self.reads.get() + 1);
-                if self.reads.get() == 1 {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                }
-                self.source.read_exact_at(offset, bytes)
-            }
-        }
         let mut frame = vec![0xff, 0xfb, 0x54, 0xc4];
         frame.resize(192, 0);
         let bytes = crate::mp3::tests::fixture(&[frame.clone(), frame]);
-        let reads = Cell::new(0);
+        let reads = std::cell::Cell::new(0);
         let deadline = Instant::now() + std::time::Duration::from_millis(20);
         let source = TimedSource {
             source: Slow {
                 source: coreav_isobmff::SliceSource::new(&bytes),
+                from: 0,
+                until: deadline + std::time::Duration::from_millis(80),
                 reads: &reads,
             },
             deadline,

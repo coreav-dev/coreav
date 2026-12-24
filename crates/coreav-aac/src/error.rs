@@ -18,6 +18,9 @@ pub enum Error {
         /// The most allowed.
         max: usize,
     },
+    /// The frame overlaps with one that [`crate::Decoder::pass_over`] says
+    /// was not decoded.
+    PassedOver,
 }
 
 impl fmt::Display for Error {
@@ -28,6 +31,7 @@ impl fmt::Display for Error {
             Self::TooManyChannels { channels, max } => {
                 write!(f, "{channels} channels, more than the limit of {max}")
             }
+            Self::PassedOver => f.write_str("the frame overlaps with one not decoded"),
         }
     }
 }

@@ -86,6 +86,11 @@ pub struct Decoder {
     overlaps: Vec<Overlap>,
     cces: Vec<Cce>,
     cce_overlaps: Vec<Overlap>,
+    /// The coupling channels, a bit each by their order in a frame, whose
+    /// overlap is that of a decode from the start of the stream.
+    known: u16,
+    /// The ones the last frame set.
+    set: u16,
     filterbank: Filterbank,
     /// The elements of the frame that a coupling channel can target:
     /// (pair, tag, output channels).
@@ -113,6 +118,8 @@ impl Decoder {
             overlaps: (0..channels).map(|_| Overlap::new(frame)).collect(),
             cces: Vec::new(),
             cce_overlaps: Vec::new(),
+            known: u16::MAX,
+            set: u16::MAX,
             filterbank: Filterbank::new(frame),
             targets: Vec::new(),
             time: vec![0.0; frame],
@@ -147,6 +154,17 @@ impl Decoder {
         for overlap in self.overlaps.iter_mut().chain(self.cce_overlaps.iter_mut()) {
             overlap.reset();
         }
+        self.known = u16::MAX;
+        self.set = u16::MAX;
+    }
+
+    /// Says that frames before the last one were not decoded. That one set
+    /// all the state the next takes from it, except the overlap of coupling
+    /// channels it did not have, which is the one of the last frame that
+    /// had them. A frame that needs such an overlap is then
+    /// [`Error::PassedOver`] and changes nothing.
+    pub fn pass_over(&mut self) {
+        self.known = self.set;
     }
 
     /// Sets the stream position of the next packet decoded (0 for the
@@ -167,6 +185,9 @@ impl Decoder {
     /// (HE-AAC) is [`Error::Unsupported`].
     pub fn decode(&mut self, packet: &[u8], out: &mut [f32]) -> Result<Frame, Error> {
         let result = self.decode_frame(packet, out);
+        if result == Err(Error::PassedOver) {
+            return result;
+        }
         self.position = self.position.wrapping_add(1);
         if result.is_err() {
             self.reset();
@@ -327,6 +348,16 @@ impl Decoder {
         for element in cces.iter().filter(|e| !e.independent && e.after_tns) {
             element.couple_spectra(&mut self.channels, &self.targets, &bands);
         }
+        let independent = cces
+            .iter()
+            .enumerate()
+            .filter(|(_, element)| element.independent)
+            .fold(0u16, |set, (i, _)| set | 1 << i);
+        if independent & !self.known != 0 {
+            return Err(Error::PassedOver);
+        }
+        self.known |= independent;
+        self.set = independent;
         for (c, (channel, overlap)) in self
             .channels
             .iter()

@@ -145,7 +145,7 @@ pub(super) fn write(
     use coreav_isobmff::{BufferedSource, FileSource, FourCc};
     use coreav_isobmff_write::ExtractError;
     use coreav_isobmff_write::mux::FileType;
-    use coreav_transcode::audio::{self, Encode};
+    use coreav_transcode::audio::{self, AudioPlacement, Encode};
     use coreav_transcode::encoder::{EncoderChoice, find_encoder};
     use coreav_worker::{EXEC_ARG, ExecLauncher, WorkerCommand};
     use std::io::Write as _;
@@ -232,8 +232,7 @@ pub(super) fn write(
         let encoded = audio::encode(
             source,
             &encode,
-            start,
-            None,
+            start.map_or(AudioPlacement::Source, AudioPlacement::At),
             audio::Timing {
                 trim_last_packet: command.muxer.ogg() || command.muxer.matroska().is_some(),
                 two_packets_if_late: command.muxer.ogg(),
