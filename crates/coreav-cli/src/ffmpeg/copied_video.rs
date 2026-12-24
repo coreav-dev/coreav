@@ -335,7 +335,7 @@ fn refuse_damage(stop: super::Stop) -> super::Stop {
         super::Stop::Failed(ref failure @ WriteFailure::Rejected(Failure::Encode(ref error)))
             if error.kind == coreav_decode::ErrorKind::Backend =>
         {
-            refused(failure, "audio the encoder fails on")
+            refused(failure, "a stream the encoder fails on")
         }
         stop => stop,
     }

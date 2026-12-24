@@ -656,7 +656,7 @@ fn an_encoder_failure_beside_copied_video_reaches_the_fallback() {
     let result = command.env("COREAV_FFMPEG", &program).output().unwrap();
     assert_eq!(result.status.code(), Some(4), "{result:?}");
     let stderr = String::from_utf8_lossy(&result.stderr);
-    assert!(stderr.contains("audio the encoder fails on"), "{stderr}");
+    assert!(stderr.contains("a stream the encoder fails on"), "{stderr}");
     assert_eq!(std::fs::read(files.path("out.mp4")).unwrap(), SENTINEL);
 }
 
