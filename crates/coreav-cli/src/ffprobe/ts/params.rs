@@ -940,21 +940,71 @@ pub fn h264_picture(unit: &[u8], sps: &Sps) -> Option<Picture> {
 /// message states, else the order of its two fields' picture order counts
 /// (8.2.1), equal counts making it progressive.
 pub fn h264_field_order(unit: &[u8], sps: &Sps) -> Option<&'static str> {
-    let syntax = sps.slices;
-    let units = annex_b(unit);
-    let kind = |nal: &[u8]| nal.first().map(|b| b & 0x1F);
-    let bottom_poc = units
+    let units: Vec<&[u8]> = annex_b(unit).into_iter().map(|(_, nal)| nal).collect();
+    let pps = units.iter().find(|nal| nal_type(nal) == Some(8))?;
+    first_picture_order(&units, pps, sps)
+}
+
+/// [`h264_field_order`] of a stream with an `avcC` record, `sample` being
+/// the start of its first access unit: NAL units after their lengths
+/// (ISO/IEC 14496-15 5.3.3 and 5.3.4.2). The slice names its parameter
+/// sets, and those of the sample replace those of the record.
+pub fn avc_field_order(record: &[u8], sample: &[u8]) -> Option<&'static str> {
+    if record.first() != Some(&1) {
+        return None;
+    }
+    let length = usize::from(*record.get(4)? & 3) + 1;
+    let mut units = crate::ffprobe::mkv::video::avcc_nals(record);
+    let mut rest = sample;
+    while let Some((size, tail)) = rest.split_at_checked(length) {
+        let size = size.iter().fold(0, |n, b| (n << 8) | usize::from(*b));
+        units.push(tail.get(..size).unwrap_or(tail));
+        rest = tail.get(size..).unwrap_or_default();
+    }
+    let slice = units
         .iter()
-        .find(|(_, nal)| kind(nal) == Some(8))
-        .and_then(|(_, nal)| h264_pps_bottom_poc(&rbsp(nal)))?;
+        .find(|nal| matches!(nal_type(nal), Some(1 | 5)))?;
+    let set = |kind: u8, skip: u32, id: u32| {
+        units
+            .iter()
+            .rfind(|nal| nal_type(nal) == Some(kind) && nth_ue(nal, skip, 0) == Some(id))
+    };
+    let pps = set(8, 0, nth_ue(slice, 0, 2)?)?;
+    let sps = h264_sps(&rbsp(set(7, 24, nth_ue(pps, 0, 1)?)?))?;
+    if sps.frame_mbs_only {
+        return Some("progressive");
+    }
+    first_picture_order(&units, pps, &sps)
+}
+
+/// `nal_unit_type` (7.3.1).
+fn nal_type(nal: &[u8]) -> Option<u8> {
+    nal.first().map(|b| b & 0x1F)
+}
+
+/// The Exp-Golomb code number of a NAL unit's payload that follows `skip`
+/// bits and `before` others.
+fn nth_ue(nal: &[u8], skip: u32, before: usize) -> Option<u32> {
+    let payload = rbsp(nal);
+    let mut bits = Bits::new(payload.get(1..)?);
+    bits.skip(skip)?;
+    for _ in 0..before {
+        bits.ue()?;
+    }
+    bits.ue()
+}
+
+fn first_picture_order(units: &[&[u8]], pps: &[u8], sps: &Sps) -> Option<&'static str> {
+    let syntax = sps.slices;
+    let bottom_poc = h264_pps_bottom_poc(&rbsp(pps))?;
     let pic_struct = units
         .iter()
-        .filter(|(_, nal)| kind(nal) == Some(6))
-        .find_map(|(_, nal)| h264_pic_timing(&rbsp(nal), &syntax)?.1);
-    let (_, slice) = units
+        .filter(|nal| nal_type(nal) == Some(6))
+        .find_map(|nal| h264_pic_timing(&rbsp(nal), &syntax)?.1);
+    let slice = units
         .iter()
-        .find(|(_, nal)| matches!(kind(nal), Some(1 | 5)))?;
-    let idr = kind(slice) == Some(5);
+        .find(|nal| matches!(nal_type(nal), Some(1 | 5)))?;
+    let idr = nal_type(slice) == Some(5);
     let slice = rbsp(slice);
     let mut bits = Bits::new(slice.get(1..)?);
     bits.ue()?;

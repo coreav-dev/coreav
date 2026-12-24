@@ -2007,9 +2007,14 @@ fn video_entries(e: &mut Entries, track: &Track, info: &Info, side_data: &mut Ve
     ));
     let order = field_order(&v).or(match track.codec {
         // The VP8 decoder and an H.264 decoder of frame-only pictures say
-        // progressive.
+        // progressive; other H.264 pictures state their order.
         Codec::Vp8 => Some("progressive"),
-        Codec::H264 => params.filter(|p| p.frame_mbs_only).map(|_| "progressive"),
+        Codec::H264 => params.and_then(|p| {
+            if p.frame_mbs_only {
+                return Some("progressive");
+            }
+            super::ts::params::avc_field_order(codec_config(track)?, &info.first)
+        }),
         Codec::Mpeg2Video | Codec::Mpeg1Video => {
             info.mpeg2
                 .and_then(|m| m.picture)
@@ -2851,8 +2856,6 @@ pub(super) fn picture_stream(
         ("height", int(h)),
         ("coded_width", int(w)),
         ("coded_height", int(h)),
-        ("closed_captions", Value::Int(0)),
-        ("film_grain", Value::Int(0)),
         ("has_b_frames", Value::Int(0)),
         (
             "sample_aspect_ratio",
@@ -2900,7 +2903,6 @@ pub(super) fn picture_stream(
             },
         ),
         ("field_order", Value::Unset("unknown")),
-        ("refs", Value::Int(1)),
         ("id", Value::Na),
         ("r_frame_rate", s(format!("{ATTACHMENT_TIME_BASE}/1"))),
         ("avg_frame_rate", s("0/0")),

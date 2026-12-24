@@ -554,7 +554,20 @@ pub(super) fn probe<S: Source>(
         priming.push(skip);
         shifts.push(dts_shift(movie, track, &mut *source, limits));
         steps.push(head.steps.first().copied());
-        let info = video_info(track, &head, &mut *source);
+        let mut info = video_info(track, &head, &mut *source);
+        // A `fiel` box, applied below, overrules the pictures.
+        let boxed = meta.field_orders.get(i).copied().flatten();
+        if let Some(info) = info
+            .as_mut()
+            .filter(|_| unwrapped.is_none() && boxed.is_none())
+        {
+            if track.description.codec == Codec::H264
+                && info.field_order.is_none()
+                && !track.external_data
+            {
+                info.field_order = first_field_order(track, &head, &mut *source);
+            }
+        }
         if track.kind == TrackKind::Video {
             let mut intervals = head.decode_times.windows(2).map(|pair| {
                 pair.first()
@@ -1402,6 +1415,20 @@ fn video_info<S: Source>(track: &Track, head: &Head, source: &mut S) -> Option<V
         }
         _ => None,
     }
+}
+
+/// The field order of an H.264 track whose sequence parameter set allows
+/// field coding, from its first sample.
+fn first_field_order<S: Source>(
+    track: &Track,
+    head: &Head,
+    source: &mut S,
+) -> Option<&'static str> {
+    let record = track.description.codec_config.as_ref()?;
+    let (offset, size) = head.first?;
+    let mut sample = vec![0u8; usize::try_from(size.min(1 << 16)).ok()?];
+    source.read_exact_at(offset, &mut sample).ok()?;
+    super::ts::params::avc_field_order(&record.data, &sample)
 }
 
 /// The bit rate of an E-AC-3 track's first syncframe, which `ffprobe`
