@@ -198,7 +198,7 @@ impl<'a> Frame<'a> {
     }
 
     /// One pass of the loop filter over the 4x4 rows `rows` of `plane`
-    /// (7.14.1).
+    /// (7.14.1), in the part of the frame it filters (`onScreen`).
     fn loop_filter_plane<P: Pixel>(
         &self,
         view: &mut PlaneMut<'_, P>,
@@ -208,79 +208,89 @@ impl<'a> Frame<'a> {
     ) -> Result<()> {
         let (sub_x, sub_y) = self.subsampling(plane);
         let (_, mi_cols) = self.blocks.mi_dims();
-        for row in rows.step_by(1 << sub_y) {
-            for col in (0..mi_cols).step_by(1 << sub_x) {
-                self.edge(view, plane, pass, row, col)?;
+        let size = &self.hdr.size;
+        let rows_on_screen = (size.frame_height as usize).div_ceil(MI_SIZE);
+        let cols = mi_cols.min((size.frame_width as usize).div_ceil(MI_SIZE));
+        for row in (rows.start..rows.end.min(rows_on_screen)).step_by(1 << sub_y) {
+            let mut col = 0;
+            while col < cols {
+                let left = (cols - col).div_ceil(1 << sub_x);
+                col += self.edge(view, plane, pass, (row, col), left)? << sub_x;
             }
         }
         Ok(())
     }
 
-    /// The edge loop filter process (7.14.2).
+    /// The edge loop filter process (7.14.2) at a position and, up to
+    /// `left` 4x4 columns of the plane, at those to its right that need no
+    /// other decision: the columns it was done for. A transform block holds
+    /// one transform size and lies in one block, so its columns share the
+    /// answer to whether its upper edge is filtered, and it has no vertical
+    /// edge but its first column's.
     fn edge<P: Pixel>(
         &self,
         view: &mut PlaneMut<'_, P>,
         plane: usize,
         pass: Pass,
-        row: usize,
-        col: usize,
-    ) -> Result<()> {
+        (row, col): (usize, usize),
+        left: usize,
+    ) -> Result<usize> {
         let (sub_x, sub_y) = self.subsampling(plane);
-        let (x, y) = (col * MI_SIZE, row * MI_SIZE);
+        let (x4, y4) = (col >> sub_x, row >> sub_y);
         let (row, col) = (row | sub_y, col | sub_x);
-        let size = &self.hdr.size;
-        let on_screen = x < size.frame_width as usize
-            && y < size.frame_height as usize
-            && match pass {
-                Pass::Vertical => x != 0,
-                Pass::Horizontal => y != 0,
-            };
-        if !on_screen {
-            return Ok(());
+        // Every transform and block side is a power of two.
+        let past = |v: usize, side: usize| v & (side.max(1) - 1);
+        let tx_side = |sides: &[u8], t: usize| usize::from(at(sides, t)) / MI_SIZE;
+        let to_the_end = |t: usize| {
+            let width = tx_side(&TX_WIDTH, t).max(1);
+            width - past(x4, width)
+        };
+        let blocks = self.blocks.tile_at(row, col).ok_or(FILTER_ERROR)?;
+        let tx_sz = blocks.lf_tx_size(plane, row, col);
+        let same = to_the_end(tx_sz);
+        let (at_edge, tx_sides, block_sides) = match pass {
+            Pass::Vertical => (x4, &TX_WIDTH, &NUM_4X4_BLOCKS_WIDE),
+            Pass::Horizontal => (y4, &TX_HEIGHT, &NUM_4X4_BLOCKS_HIGH),
+        };
+        let is_tx_edge = past(at_edge, tx_side(tx_sides, tx_sz)) == 0;
+        if !is_tx_edge || at_edge == 0 {
+            return Ok(same);
         }
-        let (x_p, y_p) = (x >> sub_x, y >> sub_y);
+        let mi = blocks.mi(row, col);
+        let is_intra = mi.ref_frame[0] <= INTRA_FRAME as i8;
+        if mi.skip && !is_intra {
+            let plane_size = SUBSAMPLED_SIZE
+                .get(usize::from(mi.mi_size))
+                .and_then(|s| s.get(sub_x))
+                .and_then(|s| s.get(sub_y))
+                .map_or(usize::MAX, |&s| usize::from(s));
+            let block_side = usize::from(at(block_sides, plane_size));
+            if block_side == 0 || past(at_edge, block_side) != 0 {
+                return Ok(same);
+            }
+        }
         let (prev_row, prev_col) = match pass {
             Pass::Vertical => (Some(row), col.checked_sub(1 << sub_x)),
             Pass::Horizontal => (row.checked_sub(1 << sub_y), Some(col)),
         };
         let (prev_row, prev_col) = (prev_row.ok_or(FILTER_ERROR)?, prev_col.ok_or(FILTER_ERROR)?);
-        let blocks = self.blocks.tile_at(row, col).ok_or(FILTER_ERROR)?;
-        let tx_sz = blocks.lf_tx_size(plane, row, col);
-        let (at_edge, tx_side) = match pass {
-            Pass::Vertical => (x_p, &TX_WIDTH),
-            Pass::Horizontal => (y_p, &TX_HEIGHT),
-        };
-        let tx_side = |t: usize| usize::from(at(tx_side, t));
-        let multiple = |v: usize, of: usize| of != 0 && v % of == 0;
-        let is_tx_edge = multiple(at_edge, tx_side(tx_sz));
-        if !is_tx_edge {
-            return Ok(());
-        }
-        let mi = blocks.mi(row, col);
-        let plane_size = SUBSAMPLED_SIZE
-            .get(usize::from(mi.mi_size))
-            .and_then(|s| s.get(sub_x))
-            .and_then(|s| s.get(sub_y))
-            .map_or(usize::MAX, |&s| usize::from(s));
-        let is_intra = mi.ref_frame[0] <= INTRA_FRAME as i8;
-        let block_side = match pass {
-            Pass::Vertical => &NUM_4X4_BLOCKS_WIDE,
-            Pass::Horizontal => &NUM_4X4_BLOCKS_HIGH,
-        };
-        let is_block_edge = multiple(at_edge, usize::from(at(block_side, plane_size)) * 4);
-        if !is_block_edge && mi.skip && !is_intra {
-            return Ok(());
-        }
         let prev = self
             .blocks
             .tile_at(prev_row, prev_col)
             .ok_or(FILTER_ERROR)?;
         let prev_tx_sz = prev.lf_tx_size(plane, prev_row, prev_col);
-        let base_size = tx_side(prev_tx_sz).min(tx_side(tx_sz));
-        let filter_size = match base_size.min(if plane == 0 { 16 } else { 8 }) {
-            16 => FilterSize::Sixteen,
-            8 => FilterSize::Eight,
+        let base_size = tx_side(tx_sides, prev_tx_sz).min(tx_side(tx_sides, tx_sz));
+        let filter_size = match base_size.min(if plane == 0 { 4 } else { 2 }) {
+            4 => FilterSize::Sixteen,
+            2 => FilterSize::Eight,
             _ => FilterSize::Four,
+        };
+        let (filtered, done) = match pass {
+            Pass::Vertical => (1, same),
+            Pass::Horizontal => {
+                let both = same.min(to_the_end(prev_tx_sz)).min(left);
+                (both, both)
+            }
         };
         let mut strength = self.strength(blocks, (row, col), plane, pass);
         if strength.0 == 0 {
@@ -288,19 +298,21 @@ impl<'a> Frame<'a> {
         }
         let (lvl, strength) = strength;
         if lvl > 0 {
-            loop_filter_edge(
-                view,
-                x_p,
-                y_p,
-                pass,
-                filter_size,
-                plane > 0,
-                strength,
-                self.bit_depth,
-            )
-            .ok_or(FILTER_ERROR)?;
+            for x4 in x4..x4 + filtered {
+                loop_filter_edge(
+                    view,
+                    x4 * MI_SIZE,
+                    y4 * MI_SIZE,
+                    pass,
+                    filter_size,
+                    plane > 0,
+                    strength,
+                    self.bit_depth,
+                )
+                .ok_or(FILTER_ERROR)?;
+            }
         }
-        Ok(())
+        Ok(done)
     }
 
     /// The adaptive filter strength process (7.14.4): `lvl` with `limit`,
