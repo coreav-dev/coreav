@@ -797,9 +797,6 @@ pub(super) fn probe<S: Source>(
     } else {
         super::SummaryEvidence::Complete { start, duration }
     };
-    let shifts: Result<Vec<i64>, _> = shifts.into_iter().collect();
-    report.iso_negative_offsets =
-        !matches!(&shifts, Ok(all) if all.iter().all(|shift| *shift == 0));
     let ends: Vec<Listed> = report
         .streams
         .iter()
@@ -825,7 +822,7 @@ pub(super) fn probe<S: Source>(
         movie: probed.movie,
         priming,
         ends,
-        shifts,
+        shifts: shifts.into_iter().collect(),
         steps,
         covers,
         pictures,

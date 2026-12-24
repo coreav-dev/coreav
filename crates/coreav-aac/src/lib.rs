@@ -41,7 +41,8 @@
 //!   window shape), so the state after a frame depends on that frame
 //!   alone: a parallel decoder primed with one frame decodes as one pass.
 //!   The exception is a coupling channel that the frame lacks: it keeps the
-//!   overlap of the last frame that had it ([`Decoder::pass_over`]).
+//!   overlap of the last frame that had it ([`Decoder::pass_over`],
+//!   [`Decoder::take_over`]).
 //! - Arithmetic is `f32`; the windows, |q|^(4/3) and the FFT's twiddles
 //!   are generated tables, so no C math library is linked.
 //!
@@ -61,7 +62,7 @@ mod tools;
 mod diagnostic;
 
 pub use config::Config;
-pub use decoder::{Decoder, Frame};
+pub use decoder::{CouplingOverlaps, Decoder, Frame};
 #[cfg(feature = "diagnostics")]
 pub use diagnostic::{ChannelDiagnostic, NoiseBand};
 pub use error::Error;

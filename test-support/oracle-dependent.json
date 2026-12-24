@@ -138,7 +138,9 @@
   ],
   "crates/coreav-cli/tests/ffmpeg_late_audio.rs": [
     "a_late_edit_list_with_several_edits_starts_after_its_empty_edits",
+    "a_short_last_packet_ends_every_output",
     "a_subtitle_less_than_a_second_ahead_sets_the_files_start",
+    "an_edit_past_the_declared_end_keeps_the_last_packet",
     "encoded_outputs_place_late_audio_after_the_files_start",
     "lossless_outputs_have_no_silence_before_late_audio"
   ],
@@ -175,8 +177,11 @@
     "unqualified_transport_options_and_sources_preserve_destinations_and_fallback"
   ],
   "crates/coreav-cli/tests/ffmpeg_inputs.rs": [
+    "an_automatic_copy_above_a_limit_goes_to_the_fallback",
     "automatic_copies_take_the_streams_the_oracle_takes",
+    "copies_with_negative_composition_offsets_keep_the_oracle_packet_order",
     "encodes_of_the_first_input_match_the_command_with_it_alone",
+    "joins_with_negative_composition_offsets_move_each_file_by_its_own",
     "several_inputs_leave_a_pipe_to_the_fallback",
     "several_inputs_refuse_what_would_differ"
   ],

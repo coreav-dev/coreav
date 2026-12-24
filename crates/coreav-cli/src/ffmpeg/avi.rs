@@ -428,6 +428,7 @@ fn encoded_audio(
         } else {
             coreav_audio::SampleFormat::S16
         },
+        trim_last_packet: true,
         ..Default::default()
     };
     let source = BufferedSource::new(FileSource::open(&command.input).map_err(WriteFailure::from)?);

@@ -2485,6 +2485,7 @@ fn list<S: Source>(
     // The latest composition end, a frame's composition time plus its
     // duration (ISO/IEC 14496-12 8.6.1.3).
     let mut end: Option<i64> = None;
+    let mut left = track.table_samples();
     for packet in movie.packets(track.index, &mut *source, limits, budget)? {
         let packet = packet?;
         if rebuild_durations
@@ -2523,6 +2524,12 @@ fn list<S: Source>(
                 composition_offset: packet.cts.checked_sub(packet.dts).ok_or_else(overflow)?,
             },
         )?;
+        if left > 0 {
+            left -= 1;
+            if left == 0 {
+                muxer.order_earlier(index, track.composition_shift());
+            }
+        }
     }
     muxer.finish_track(index);
     let first = first_dts.ok_or(unsupported("the track has no samples"))?;

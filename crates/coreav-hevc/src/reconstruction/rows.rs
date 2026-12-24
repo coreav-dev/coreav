@@ -154,6 +154,7 @@ impl<'a> SampleRows<'a> {
 
     /// Returns the samples of row `y` from column `x` on, and those of the rows below it in
     /// the same storage.
+    #[inline]
     pub(super) fn samples(
         self,
         planes: &'a [Vec<u16>; 3],

@@ -162,6 +162,18 @@ for 1, 2, 3, 8 threads and one per CPU, for FLAC and for MP3).
   Rejected: one thread for MP3 (the first version), which leaves the
   command at the decoder's speed; splitting at frames whose
   `main_data_begin` is 0, which encoders rarely write.
+  An AAC frame needs the overlap and window shape of the frame before it, so
+  its jobs start with one packet. A coupling channel that this packet lacks
+  overlaps with the last frame that had it, any number of packets back. The
+  thread stops at a frame that needs such an overlap, and the caller's thread,
+  which takes the jobs in stream order, decodes that job again with the
+  overlaps the jobs before it left. Such jobs gain nothing from the threads,
+  and a stream of them takes about as long as on one thread, or up to about
+  twice as long when a job is a single packet, whose priming packet is then
+  also decoded twice. Jobs whose channels are in every frame, or in none, are never decoded twice.
+  Rejected: finding the last frame with the channel before handing out a job,
+  since the elements of a frame have no lengths and reading them is most of
+  decoding it.
 - **Memory**: the pool holds at most 64 MiB, plus one job of about 2 MiB,
   in packets read and samples decoded or being decoded and not yet
   written. A packet costs its bytes, plus 8 bytes per sample it decodes to

@@ -40,6 +40,42 @@ sample chunks by signed rational DTS, then output track index. Header offsets
 and payload copying both consume that same schedule. Cross-products fit in
 128 signed bits because starts are 64-bit and media clocks are 32-bit.
 
+The pinned binary also moves decode times back by the size of the most negative
+composition offset (`compositionToDTSShift`, ISO/IEC 14496-12 8.6.1.4), and the
+schedule does the same. The stored times do not change. Generated files show
+these rules:
+
+- Offsets are read signed whatever the version of the table.
+- The last two entries of the source's table do not count. They are counted as
+  stored, before the writer merges equal neighbors, and entries of no samples
+  are among them, although their offsets move nothing. A table whose most
+  negative offset stands only there moves nothing. The pinned binary then
+  guesses some decode times and so can order the packets differently.
+- An offset of -2^31 moves by 2^31 - 1.
+- Offsets of movie fragments do not count, and fragment samples are not moved.
+  In a file with samples in the movie box and in fragments, only the first ones
+  move.
+- `-f concat` moves the samples of each input by that input's shift.
+
+The shift therefore comes from each source's own table, never from the output's.
+Two kinds of joins keep the order of the stored times and can differ from the
+pinned binary:
+
+- H.264 beside AAC with encoder delay. The audio is ordered from 0 whatever its
+  edits, so the video is not moved either.
+- Joins with a file whose video is all in fragments. When that video starts
+  after 0, the pinned binary can place the next file later than the join does,
+  so moving its samples would not give the same order.
+
+In a version 0 table, offsets meant as negative are large positive ones (ISO/IEC
+14496-12 8.6.1.3). The copy keeps them so. The pinned binary reads them as
+negative and leaves out leading video that this puts before the edit list's
+start; the packets it keeps have the same order.
+
+Compare the order in the file, by packet position. `ffprobe` returns packets of
+two streams in another order when their decode times are over about a second
+apart, which a large shift causes.
+
 Pinned generated controls establish output-track-order ties, including an
 audio-first map. For both zero and two B-frames, the initial implementation
 has identical per-stream hashes and clocks but a different complete packet
