@@ -1027,3 +1027,28 @@ fn a_killed_command_leaves_no_encoded_input() {
     child.wait().unwrap();
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
 }
+
+#[cfg(unix)]
+#[test]
+fn an_output_may_have_a_name_that_means_standard_input() {
+    let samples: Vec<u8> = (0..4000i16).flat_map(i16::to_le_bytes).collect();
+    let encoded = wav(1, 16, 1, &samples);
+    let raw = ["-f", "s16le", "-ar", "48000", "-ac", "1"];
+    for name in ["-", "pipe:", "pipe:0"] {
+        for (demuxer, input) in [(&[][..], &encoded), (&raw[..], &samples)] {
+            let dir = scratch("standard-input-name");
+            let output = dir.join(name);
+            std::fs::write(&output, "old").unwrap();
+            let result = fed_without_blocking(
+                strict()
+                    .arg("-y")
+                    .args(demuxer)
+                    .args(["-i", name, "-f", "s16le", &format!("./{name}")])
+                    .current_dir(&dir),
+                &[input],
+            );
+            assert!(result.status.success(), "{name} {demuxer:?} {result:?}");
+            assert_eq!(std::fs::read(&output).unwrap(), samples, "{name}");
+        }
+    }
+}

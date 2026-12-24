@@ -4,7 +4,7 @@ use crate::ffprobe::model::Value;
 use coreav_aac::{Config, Decoder};
 use coreav_audio::raw::RawF32Stream;
 use coreav_audio::{Error, Limits, Sink};
-use coreav_isobmff::{self as mp4, FileSource, Source};
+use coreav_isobmff::{self as mp4, Source};
 
 const MAX_PACKETS: u64 = 16_384;
 const MAX_BYTES: u64 = 64 << 20;
@@ -72,7 +72,7 @@ fn clean(
 
 fn gapless(
     movie: &mp4::Movie,
-    source: &mut FileSource,
+    source: &mut impl Source,
     limits: &mp4::Limits,
 ) -> Result<Option<mp4::ItunesGapless>, Error> {
     use mp4::metadata::{ItemValue, ListKey, ListPlace};

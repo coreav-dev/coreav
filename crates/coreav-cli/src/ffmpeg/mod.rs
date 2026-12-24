@@ -436,7 +436,7 @@ fn run_command(
     let native = attempt.and_then(|attempt| attempt.native);
     let io = |e| WriteFailure::Rejected(Failure::io(e));
     if let Some(input) = spooled {
-        command.stored = Some(args::Stored::new(input).map_err(io)?);
+        command.stored = Some(args::Stored::new(input).map_err(WriteFailure::from)?);
     }
     if args::stdin(&command.input)
         && (!command.more_inputs.is_empty()
@@ -498,7 +498,7 @@ fn run_command(
     }
     let probed = list.as_ref().and_then(|l| l.first()).unwrap_or(&input);
     let mut file = if list.is_some() {
-        FileSource::open(probed)
+        FileSource::open(probed).map(args::Input::File)
     } else {
         command.open_input()
     }
@@ -2401,7 +2401,8 @@ fn may_replace(command: &Command, path: &Path) -> Result<bool, Refusal> {
 }
 
 pub(crate) fn check_output(command: &Command, path: &Path) -> Result<bool, Refusal> {
-    if let Some(message) = output::input_alias(Path::new(&command.input), path) {
+    let input = command.input_file();
+    if let Some(message) = input.and_then(|input| output::input_alias(input, path)) {
         return Err(Refusal::Usage(message));
     }
     if output::check_regular_file(path).is_err() {
@@ -2410,7 +2411,7 @@ pub(crate) fn check_output(command: &Command, path: &Path) -> Result<bool, Refus
         ));
     }
     let force = may_replace(command, path)?;
-    if let Some(message) = output::refuse(Path::new(&command.input), path, force) {
+    if let Some(message) = output::refuse_output(input, path, force) {
         return Err(Refusal::Usage(message));
     }
     if command
