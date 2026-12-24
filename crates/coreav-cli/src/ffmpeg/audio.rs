@@ -86,7 +86,9 @@ pub(super) fn plan(
     }
     let unpreserved = match command.muxer {
         Muxer::Mp3 | Muxer::Ogg | Muxer::Opus => false,
-        _ if command.muxer.matroska().is_some() => has_tag_languages(report, stream),
+        _ if command.muxer.matroska().is_some() => {
+            report.tags_incomplete || has_tag_languages(report, stream)
+        }
         _ => has_unpreserved_metadata(report, stream),
     };
     if command.map_metadata == MapMetadata::Default && unpreserved {
@@ -242,6 +244,7 @@ pub(super) fn write(
             audio::Timing {
                 trim_last_packet: command.muxer.ogg() || command.muxer.matroska().is_some(),
                 two_packets_if_late: command.muxer.ogg(),
+                two_packets_if_padded: command.muxer.matroska().is_some(),
             },
             &limits,
             Some(&launcher),

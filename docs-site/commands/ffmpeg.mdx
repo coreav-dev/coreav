@@ -104,9 +104,11 @@ coreav ffmpeg -i input.mp4 -c:a libopus voice.mka
 
 WebM uses libopus without `-c:a`; Matroska needs `-c:a libopus`, because FFmpeg's default there is Vorbis. `.mka` takes only the audio. For the others, use `-vn` or an audio `-map` when the input has video.
 
-The packet times, end trimming, stream fields, titles and tags that `ffprobe` reads are the same as from FFmpeg's file, apart from CoreAV's name as the writer and the longer last packet FFmpeg writes for the MP4 sources named under [Ogg Opus output](#ogg-opus-output). `-map_metadata -1` leaves the source's titles, tags and language out. Standard output holds the same bytes as a file, so it includes the duration, which FFmpeg cannot write into a pipe.
+The packet times, end trimming, stream fields, titles and tags that `ffprobe` reads are the same as from FFmpeg's file, apart from CoreAV's name as the writer and the longer last packet FFmpeg writes for the MP4 sources named under [Ogg Opus output](#ogg-opus-output). `-map_metadata -1` leaves the source's titles, tags and language out. Standard output holds the same bytes as a file, so it states the encoded duration, which FFmpeg cannot write into a pipe.
 
-Source dispositions other than the default one, tag names that end in a language (`title-eng`), and the options listed under [Ogg Opus output](#ogg-opus-output) are not native.
+Audio shorter than 13.5 ms keeps its length, where FFmpeg's file plays 13.5 ms.
+
+Source dispositions other than the default one, tag names that end in a language (`title-eng`), and the options listed under [Ogg Opus output](#ogg-opus-output) are not native. Without `-map_metadata -1`, neither are source tags over 1 MiB, nested Matroska tags that take more than 16 MiB, MP4 tags stored inside a track, or MP4 tags with several values.
 
 ### MP3 output
 

@@ -395,7 +395,8 @@ fn a_remainder_shorter_than_half_a_tick_keeps_its_exact_trim() {
         .packets(SliceSource::new(&data), &limits)
         .collect::<Result<_, _>>()
         .unwrap();
-    assert_eq!(listed[0].block_duration, None);
+    // RFC 9559 5.1.3.5.3: a track with a DefaultDuration needs the element.
+    assert_eq!(listed[0].block_duration, Some(0));
     assert_eq!(listed[0].discard_padding, Some(19_791_667));
 
     last.duration_ns = Some(400_000);

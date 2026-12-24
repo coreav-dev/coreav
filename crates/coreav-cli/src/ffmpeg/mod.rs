@@ -3025,6 +3025,7 @@ mod tests {
             side_data: Vec::new(),
         };
         let report = Report {
+            tags_incomplete: false,
             iso_names_supported: None,
             summary: Default::default(),
             summary_aspects: Vec::new(),
@@ -3082,6 +3083,7 @@ mod tests {
     fn implicit_aac_takes_verified_opus_without_changing_explicit_choices() {
         use crate::ffprobe::model::Unit;
         let mut report = Report {
+            tags_incomplete: false,
             iso_names_supported: None,
             summary: Default::default(),
             summary_aspects: Vec::new(),

@@ -189,6 +189,10 @@ pub struct Timing {
     /// packet of silence before it, which the pre-skip covers: Ogg states a
     /// start and an end on two pages (RFC 7845 sections 4.4 and 4.5).
     pub two_packets_if_late: bool,
+    /// Does the same when that one packet ends in padding: FFmpeg does not
+    /// apply a Matroska block's DiscardPadding when CodecDelay trims the same
+    /// packet.
+    pub two_packets_if_padded: bool,
 }
 
 /// The encoded audio stream.
@@ -630,7 +634,12 @@ pub fn encode<S: Source>(
     };
     let encoded = attempt(0)?;
     let lead = match (encode, encoded.samples.as_slice()) {
-        (Encode::Opus(_), [only]) if timing.two_packets_if_late && encoded.start > 0 => {
+        (Encode::Opus(_), [only])
+            if (timing.two_packets_if_late && encoded.start > 0)
+                || (timing.two_packets_if_padded
+                    && u64::from(encoded.summary.pre_skip) + encoded.summary.samples
+                        < u64::from(only.duration)) =>
+        {
             u16::try_from(only.duration)
                 .map_err(|_| encoder_error("an Opus packet's duration".into()))?
         }

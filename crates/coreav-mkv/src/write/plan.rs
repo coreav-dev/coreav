@@ -529,10 +529,7 @@ fn block_head(packet: &Packet, track: &Track, relative: i16, scale: u64) -> Resu
             if ticks == 0 && tail == 0 {
                 return Err(invalid("packet duration rounds to zero ticks"));
             }
-            // DiscardPadding still gives a remainder that no tick can.
-            if ticks != 0 || tail == duration {
-                attributes.extend(uint(ids::BLOCK_DURATION, ticks as u64)?);
-            }
+            attributes.extend(uint(ids::BLOCK_DURATION, ticks as u64)?);
         }
         if !packet.keyframe {
             attributes.extend(sint(ids::REFERENCE_BLOCK, 0)?);
