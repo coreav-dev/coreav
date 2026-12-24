@@ -2155,3 +2155,51 @@ fn an_unlaced_audio_block_lasts_its_block_duration() {
         assert_eq!(r.stdout, format!("{whole}\n{whole}\n7\n"), "{codec}");
     }
 }
+
+/// Opus packets whose two frames are named by a first byte that the track
+/// strips: 40 ms and 60 ms, by the count in the byte that is stored.
+fn stripped_opus(name: &str) -> String {
+    use mkv::{TRACKS, audio_track, cat, cluster, el, info, simple_block, uint};
+    let mut head = b"OpusHead\x01\x02\x38\x01".to_vec();
+    head.extend(48_000u32.to_le_bytes());
+    head.extend([0, 0, 0]);
+    let stripping = cat(&[uint(0x4254, 3), el(0x4255, &[0xFF])]);
+    let encodings = el(0x6D80, &el(0x6240, &el(0x5034, &stripping)));
+    let track = audio_track(
+        1,
+        "A_OPUS",
+        48_000.0,
+        2,
+        &cat(&[el(0x63A2, &head), encodings]),
+    );
+    let blocks = [
+        simple_block(1, 0, true, &[2]),
+        simple_block(1, 40, true, &[3]),
+        simple_block(1, 100, true, &[2]),
+    ];
+    let data = mkv::file(
+        "matroska",
+        &[info(Some(140.0)), el(TRACKS, &track), cluster(0, &blocks)],
+    );
+    file(name, &data).to_string_lossy().into_owned()
+}
+
+#[test]
+fn a_stripped_header_counts_in_a_packets_duration() {
+    let path = stripped_opus("stripped-opus.mkv");
+    let entries = |of: &str, extra: &[&str]| {
+        let mut args = vec!["-v", "error", "-of", of, "-show_entries"];
+        args.extend(["packet=pts,duration,size,pos,flags", path.as_str()]);
+        args.extend(extra);
+        let r = ffprobe(&args);
+        assert_eq!(r.code, 0, "{}", r.stderr);
+        r.stdout
+    };
+    let durations: Vec<String> = entries("compact=p=0:nk=1", &[])
+        .lines()
+        .map(|l| l.split('|').take(3).collect::<Vec<_>>().join("|"))
+        .collect();
+    assert_eq!(durations, ["0|40|2", "40|60|2", "100|40|2"]);
+    assert!(entries("json=c=1", &[]).contains(r#""size": "2", "pos": ""#));
+    assert!(entries("compact", &["-pretty"]).contains("|size=2 byte|pos="));
+}
