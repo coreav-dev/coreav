@@ -30,13 +30,13 @@ import numpy  # noqa: E402
 out = Path(sys.argv[5])
 INTERVAL = ref.GOPS[gop][0]
 CUTS = dict(y=(0, w * h), u=(w * h, w * h * 5 // 4), v=(w * h * 5 // 4, SIZE))
-def arm(p=0, b=0, cp=2, cb=2, a=0):
-    return dict(BIN='knob', P=p, B=b, CP=cp, CB=cb, A=a)
+def arm(**k):
+    return dict(BIN='knob', **k)
 
 
-ARMS = {'base': arm(), 'p2c0': arm(200, 0, 0), 'p2c1': arm(200, 0, 1), 'p15c0': arm(150, 0, 0), 'p15c1': arm(150, 0, 1), 'p3c0': arm(300, 0, 0), 'p3c1': arm(300, 0, 1),
-        'b15': arm(0, 150), 'b2': arm(0, 200), 'b3': arm(0, 300), 'b15c0': arm(0, 150, cb=0), 'b2c0': arm(0, 200, cb=0),
-        'b15a': arm(0, 150, a=32), 'b2a': arm(0, 200, a=32), 'p2c0a': arm(200, 0, 0, a=32), 'p2c1b2': arm(200, 200, 1, 2), 'p2c0b2c0a': arm(200, 200, 0, 0, 32)}
+ARMS = {'base': arm(), 'fb1': arm(FB=1), 'fp1': arm(FP=1), 'sh': arm(SH=1), 'rs2': arm(RS=2), 'rs1': arm(RS=1), 'rb1': arm(RB=1), 'rb2': arm(RB=2),
+        'sb2': arm(SB=200), 'sb4': arm(SB=400), 'sp2': arm(SP=200), 'nd4': arm(ND=4), 'nd2': arm(ND=2), 'ns4': arm(NS=4), 'hr4': arm(HR=4), 'sr1': arm(SR=1),
+        'mix': arm(FB=1, SH=1, RS=2, RB=1)}
 CLIPS = os.environ.get('CLIPS', 'short').split()
 
 
@@ -148,6 +148,20 @@ with ThreadPoolExecutor(os.cpu_count()) as pool:
         jobs = [(a, q) for q in range(20, 43, 2) for a in ARMS]
         cells += pool.map(lambda j: cell(*j, clip, frames, encode(f'{clip}-{j[0]}-{j[1]}', source, frames, j[1], ARMS[j[0]], True)), jobs)
         save()
+
+
+import random
+rng, speed = random.Random(1), []
+for r in range(12):
+    for q in (22, 28):
+        order = list(ARMS)
+        rng.shuffle(order)
+        for a in order:
+            env = dict(os.environ, **{f'EXP_{k}': str(v) for k, v in ARMS[a].items()})
+            t = subprocess.run(['taskset', '-c', '1', str(bins / 'native-knob'), str(w), str(h), str(q), '60', str(work / f'{label}.yuv'), '/tmp/t.h264', '/tmp/t.yuv', str(INTERVAL), '1'],
+                               check=True, capture_output=True, text=True, env=env).stdout
+            speed.append((a, q, r, float(t.split()[0])))
+(out / 'speed.json').write_text(json.dumps(speed))
 
 
 def features(source, frames):
