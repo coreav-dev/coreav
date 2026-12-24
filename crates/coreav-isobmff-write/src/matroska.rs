@@ -12,7 +12,7 @@ use crate::mux::{
     audio_sample_entry, esds, visual_sample_entry,
 };
 use crate::replace::{
-    Replacement, Replacements, audio_edits, roll_boxes, validate, validate_audio,
+    Replacement, Replacements, audio_edits, list_audio, roll_boxes, validate, validate_audio,
 };
 use crate::{ExtractError, OnUnsupported, TrackDropReason};
 use core::fmt;
@@ -896,19 +896,7 @@ fn remux<S: Source, R: Source, W: Write>(
             }
         }
         if let Some(a) = audio {
-            let aac_end = (a.aac_mp4_tail && a.sample_entry.get(4..8) == Some(b"mp4a"))
-                .then(|| u64::from(a.priming) + a.presented);
-            for sample in crate::mp4_audio_samples(a.samples, aac_end) {
-                muxer.push_sample(
-                    id,
-                    Sample {
-                        size: sample.size,
-                        duration: sample.duration,
-                        sync: true,
-                        composition_offset: 0,
-                    },
-                )?;
-            }
+            list_audio(&mut muxer, id, a)?;
         }
         for (record, (duration, offset)) in plan.samples.iter().zip(&timing.samples) {
             muxer.push_sample(
@@ -952,14 +940,8 @@ fn remux<S: Source, R: Source, W: Write>(
     let mut window = CopyWindow::new();
     // The replacements' samples, each read through a window of their own
     // from the offset after the ones before.
-    let mut replaced = replacement.map(|r| {
-        let sizes = r.samples.iter().map(|s| s.size).collect::<Vec<_>>();
-        (r.data, sizes, CopyWindow::new(), 0u64)
-    });
-    let mut audio = audio.map(|a| {
-        let sizes = a.samples.iter().map(|s| s.size).collect::<Vec<_>>();
-        (a.data, sizes, CopyWindow::new(), 0u64)
-    });
+    let mut replaced = replacement.map(|r| (r.data, CopyWindow::new(), 0u64));
+    let mut audio = audio.map(|a| (a.data, CopyWindow::new(), 0u64));
     let mut next = vec![0usize; written.len()];
     let mut nals = Vec::new();
     muxer.for_each_chunk(|index, count| -> Result<(), MatroskaRemuxError> {
@@ -973,11 +955,12 @@ fn remux<S: Source, R: Source, W: Write>(
                     Replaced::Video => replaced.as_mut(),
                     Replaced::Audio => audio.as_mut(),
                 };
-                let Some((data, sizes, window, offset)) = feed else {
+                let Some((data, window, offset)) = feed else {
                     return Err(MatroskaRemuxError::SourceChanged);
                 };
-                let size = *sizes
-                    .get(*position)
+                let size = u32::try_from(*position)
+                    .ok()
+                    .and_then(|at| muxer.sample_size(index, at))
                     .ok_or(MatroskaRemuxError::SourceChanged)?;
                 *position += 1;
                 window.copy(data, *offset, size, &mut out)?;

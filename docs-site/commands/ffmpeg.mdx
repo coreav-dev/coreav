@@ -28,13 +28,15 @@ In a build with a decoder backend, it also runs a command line that encodes the 
 
 Copying AAC from Matroska to MP4 requires a qualified source clock. The initial subset is one 32 kHz mono/stereo AAC-LC stream, explicit configuration without SBR, a millisecond transport clock, 32 ms delay and full 1,024-sample frames with matching timestamps and duration declarations. Lacing, padding, source-clock changes and AAC selected beside video remain refused before output staging, with ordinary FFmpeg fallback outside strict-safe mode. A video-only selection from the same source and native `coreav remux` retain their existing behavior. Matroska to the M4A `ipod` muxer remains unsupported; `-f mp4` selects the MP4 rules regardless of the file extension.
 
+With several MP4 or MOV inputs and no `-map`, streams are selected as FFmpeg selects them. Each input offers one video and one audio stream, its default ones first; the largest of these videos and the audio with the most channels are taken, from the earlier input on a tie. Copying them to MP4 is native when the inputs are regular files with the same movie timescale, without chapters, cover pictures or subtitles; a video with negative composition offsets is copied natively only when no audio is. Its stored times are kept, where FFmpeg can replace some of them by guesses. Encoding is native when every selected stream comes from the first input.
+
 `-strict -2` (or `-strict experimental`) after the input is accepted when every selected stream is encoded with `libx264`, `aac`, `libmp3lame` or `libopus`, where it changes nothing. With copied streams, other encoders, or video that is or may be stereo or spherical, the command line is not native.
 
 In a build with the `libopus` feature, such a command line can also encode one audio stream this build decodes, mono, stereo or [surround](#opus-options), with `-c:a libopus`, at the bit rate `-b:a` gives (6k to 256k for each channel, and to 510k for mono), through [`coreav transcode --audio opus`](/commands/transcode). Sources can be FLAC, MP3, Opus, or AAC-LC with the `aac` feature. CoreAV runs libopus itself in a sandboxed process, never an `ffmpeg` program. In a build without the `libopus` feature, a `-c:a libopus` command line is not native: it goes to the real `ffmpeg`, and in strict-safe mode it is refused with exit status 4 and nothing runs.
 
 In every build with a decoder backend, such a command line can also encode one audio stream this build decodes, mono or stereo, sampled at an AAC rate from 8 to 64 kHz, with `-c:a aac` (or `-acodec aac`), at the bit rate `-b:a` gives (16k to 512k; without it, the encoder's default), through [`coreav transcode --audio aac`](/commands/transcode). Sources can be FLAC, MP3, Opus, or AAC-LC with the `aac` feature. The encoder is FFmpeg's built-in `aac` encoder, run as a separate process: the `ffmpeg` program `COREAV_FFMPEG` names, else the one on `PATH`. A command line is refused with exit status 4 when no `ffmpeg` program is found or it has no `aac` encoder. Strict-safe mode never runs an `ffmpeg` program, so it refuses every `-c:a aac` command line with exit status 4 and nothing runs.
 
-These audio encoders also work without video: use `-vn` or select one audio stream with `-map a` or `-map 0:a:0`. AAC output can be MP4 or M4A; Opus output can be MP4, [Ogg](#ogg-opus-output), or [WebM and Matroska](#opus-in-webm-and-matroska). `-b:a` and the encoder defaults are unchanged. No video decoder or video encoder runs. Audio that starts later than the file keeps that distance in every one of these outputs except MP3. Multiple audio streams, chapters, source tags or dispositions the writer does not preserve, video encoder options and trim options are refused. On M4A, `-map_metadata -1` discards source tags. The standalone `coreav transcode` command still requires video.
+These audio encoders also work without video: use `-vn` or select one audio stream with `-map a` or `-map 0:a:0`. AAC output can be MP4 or M4A; Opus output can be MP4, [Ogg](#ogg-opus-output), or [WebM and Matroska](#opus-in-webm-and-matroska); MP3 output can also be MP4. `-b:a` and the encoder defaults are unchanged. No video decoder or video encoder runs. Audio that starts later than the file keeps that distance in every one of these outputs except `.mp3` files. Multiple audio streams, chapters, source tags or dispositions the writer does not preserve, video encoder options and trim options are refused. On M4A, `-map_metadata -1` discards source tags. The standalone `coreav transcode` command still requires video.
 
 ### Opt-in native H.264 encoding
 
@@ -64,7 +66,7 @@ coreav ffmpeg -i input.mp4 -vn -c:a libopus -b:a 64k -f ogg - > voice.ogg
 
 `.opus` and `-f opus` take only the audio, and use libopus without `-c:a`. `.ogg` and `-f ogg` need `-c:a libopus`, because FFmpeg's default there is Vorbis, and need `-vn` or an audio `-map` when the input has video. The bit rate and source rules are those of `-c:a libopus` above.
 
-The headers, tags, pages, timing and stream fields are FFmpeg's, apart from CoreAV's name as the writer. The source's file and stream tags become comments unless `-map_metadata -1` is given. The output has the sample count that the source declares. FFmpeg writes up to one AAC frame more when an AAC source declares a shorter last packet and no edit list that ends there.
+The headers, tags, pages, timing and stream fields are FFmpeg's, apart from CoreAV's name as the writer and the length and page differences below. The source's file and stream tags become comments unless `-map_metadata -1` is given. The output has the sample count that the source declares. FFmpeg writes up to one packet more when a fragmented MP4 source, an MP4 source whose audio starts late, or an Opus MP4 source without an edit list declares a shorter last packet. Audio that starts late and lasts a second or less can take one page more than FFmpeg's, because FFmpeg's single page does not keep the start.
 
 Copying a stream into Ogg, encoding from standard input, `-ss`, `-t`, `-to`, chapters and several audio streams are not native.
 
@@ -102,7 +104,7 @@ coreav ffmpeg -i input.mp4 -c:a libopus voice.mka
 
 WebM uses libopus without `-c:a`; Matroska needs `-c:a libopus`, because FFmpeg's default there is Vorbis. `.mka` takes only the audio. For the others, use `-vn` or an audio `-map` when the input has video.
 
-The packet times, end trimming, stream fields, titles and tags that `ffprobe` reads are the same as from FFmpeg's file, apart from CoreAV's name as the writer. `-map_metadata -1` leaves the source's titles, tags and language out. Standard output holds the same bytes as a file, so it includes the duration, which FFmpeg cannot write into a pipe.
+The packet times, end trimming, stream fields, titles and tags that `ffprobe` reads are the same as from FFmpeg's file, apart from CoreAV's name as the writer and the longer last packet FFmpeg writes for the MP4 sources named under [Ogg Opus output](#ogg-opus-output). `-map_metadata -1` leaves the source's titles, tags and language out. Standard output holds the same bytes as a file, so it includes the duration, which FFmpeg cannot write into a pipe.
 
 Source dispositions other than the default one, tag names that end in a language (`title-eng`), and the options listed under [Ogg Opus output](#ogg-opus-output) are not native.
 
@@ -113,6 +115,25 @@ In a build with the `transcode` feature, a `.mp3` output or `-f mp3` defaults to
 Use `-b:a RATE` for a constant bit rate or `-q:a Q`/`-qscale:a Q` for VBR quality from 0 (highest) to 9. Quality takes precedence when both are given. Without them, the encoder's default applies. The source must be mono or stereo at a supported MP3 rate from 8 to 48 kHz. Sources are the audio codecs this build decodes; AAC-LC input needs `aac`. No video decoder runs. Rate/channel conversion, trim options, multiple streams and cover-art output remain unsupported. Missing FFmpeg or libmp3lame, failed readback and strict-safe mode publish nothing. `coreav transcode` itself does not select MP3.
 
 CoreAV preserves the source's presented sample count. The pinned FFmpeg adds samples for MP3 input lengths where the count modulo a codec frame is from 1 to 46: it presents `N + 47 - (N mod F)` samples, where `F` is 1,152 at 32, 44.1 and 48 kHz and 576 at lower rates. CoreAV's EOF zero guard and gapless tag retain exactly `N`; FFmpeg and ffprobe read the resulting file at its original length. Other duration differences are not covered by this rule.
+
+`-c:a libmp3lame` also writes MP3 into MP4, alone or beside video encoded with libx264, with the same bit rate and quality options. The source audio must be at 16, 22.05, 24, 32, 44.1 or 48 kHz, and beside video it must start at time 0. Trim options, `-frames:v`, a second audio stream and Matroska output with a video encode stay unsupported.
+
+```sh
+coreav ffmpeg -i input.mp4 -c:a libmp3lame -b:a 128k output.mp4
+coreav ffmpeg -i input.mp4 -vn -c:a libmp3lame output.mp4
+```
+
+### PCM in MP4
+
+`-c:a pcm_s16le` writes signed 16-bit PCM into MP4 beside video encoded with libx264. The PCM needs no external encoder.
+
+```sh
+coreav ffmpeg -i input.mp4 -c:a pcm_s16le output.mp4
+```
+
+The audio must be mono or stereo, start at time 0, and have a sample rate of at most 65,535 Hz. `-ar` and `-ac` are accepted only at the source's rate and channel count. Sources are 16-bit and 24-bit FLAC, qualified MP3 and Opus tracks in MP4, and AAC-LC tracks in MP4 with the `aac` feature. CoreAV's lossy decoders are not bit-exact with FFmpeg's, so PCM from MP3, Opus or AAC can differ in its lowest bits. PCM from an Opus source ends where the source's edit list ends; FFmpeg also writes the samples after it. Trim options, `-frames:v`, a second audio stream and Matroska output are refused. Without video, PCM in MP4 needs mono audio at 48 kHz.
+
+### AVI audio
 
 AVI output also accepts `-c:a pcm_s16le` or `pcm_u8` for mono or stereo audio that this build decodes. MP3 encoding (`-c:a libmp3lame`) needs the opt-in `transcode` feature, absent from default builds, and an external `ffmpeg` program with that encoder. Strict-safe mode refuses this external encoder even when the feature is enabled. AVI output is limited to files smaller than 1 GiB, with fixed-rate, non-reordered, zero-based H.264 video. [The AVI design note](https://github.com/coreav-dev/coreav/blob/main/docs/design/avi-write.md) lists the supported clocks and resource limits.
 

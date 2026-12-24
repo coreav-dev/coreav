@@ -18,7 +18,8 @@ use std::borrow::Cow;
 /// Bytes of table memory per sample size, decode-time run, chunk, sync
 /// entry and composition-offset run; all count against `max_table_bytes`,
 /// the decoded sample-table limit. A size and a run are kept in
-/// their `stsz` and `stts` form (4 and 8 bytes); a chunk gives at most one
+/// their `stsz` and `stts` form (4 and 8 bytes), and the size declared for
+/// PCM frames is not listed; a chunk gives at most one
 /// `stsc` entry (12) and one `co64` entry (8) while the boxes are written; a
 /// sync sample is kept in its `stss` form (4), a composition-offset run in
 /// its `ctts` form (8).
@@ -111,6 +112,10 @@ pub(crate) struct Tables {
     chunk_ticks: u64,
     /// Bytes after which a chunk is closed.
     chunk_bytes: u64,
+    /// A chunk is closed only after a multiple of this many samples.
+    chunk_group: u32,
+    /// The size every sample must have, for PCM frames.
+    frame_bytes: Option<u32>,
     /// `stts` entries (sample count, sample delta), big endian.
     stts: Blocks,
     runs: u32,
@@ -169,6 +174,8 @@ impl Tables {
             timescale,
             chunk_ticks: u64::from(timescale.max(1)),
             chunk_bytes,
+            chunk_group: 1,
+            frame_bytes: None,
             stts: Blocks::default(),
             runs: 0,
             last_run: None,
@@ -194,6 +201,20 @@ impl Tables {
 
     pub(crate) fn samples(&self) -> u32 {
         self.samples
+    }
+
+    /// Declares, before any sample is pushed, that every sample is a PCM frame
+    /// of `bytes` bytes and that chunks close only after a multiple of
+    /// `group` frames. The one size costs no table memory per frame.
+    pub(crate) fn pcm_frames(&mut self, bytes: u32, group: u32) -> Result<(), Error> {
+        if bytes == 0 || group == 0 || self.samples != 0 {
+            return Err(Error::Unsupported {
+                reason: "PCM frames must be declared before the samples, with a size and a group",
+            });
+        }
+        self.frame_bytes = Some(bytes);
+        self.chunk_group = group;
+        Ok(())
     }
 
     /// Bytes charged against the table limit so far.
@@ -257,7 +278,15 @@ impl Tables {
         let number = self.samples.checked_add(1).ok_or(Error::Unsupported {
             reason: "more than 2^32 - 1 samples in one track",
         })?;
-        self.charge(SIZE_ENTRY)?;
+        match self.frame_bytes {
+            None => self.charge(SIZE_ENTRY)?,
+            Some(bytes) if bytes == size => {}
+            Some(_) => {
+                return Err(Error::Unsupported {
+                    reason: "a PCM frame of another size",
+                });
+            }
+        }
         match self.constant {
             _ if self.samples == 0 => self.constant = Some(size),
             Some(c) if c == size => {}
@@ -304,7 +333,7 @@ impl Tables {
         let joins = opens_no_chunk(
             (self.open_ticks, self.chunk_ticks),
             (self.open_bytes, self.chunk_bytes),
-            self.open_samples,
+            (self.open_samples, self.chunk_group),
         );
         if self.chunks > 0 && joins {
             self.open_samples += 1;
@@ -633,7 +662,7 @@ impl ChunkIter<'_> {
                     if opens_no_chunk(
                         (*ticks, self.tables.chunk_ticks),
                         (chunk.bytes, self.tables.chunk_bytes),
-                        chunk.samples,
+                        (chunk.samples, self.tables.chunk_group),
                     ) =>
                 {
                     chunk.samples += 1;
@@ -665,10 +694,16 @@ impl Iterator for ChunkIter<'_> {
 }
 
 /// Whether the next sample joins the open chunk: it holds less than one
-/// second, fewer bytes than the chunk size and fewer than 2^32 - 1 samples.
-/// Each pair is (held, most).
-fn opens_no_chunk(ticks: (u64, u64), bytes: (u64, u64), open_samples: u32) -> bool {
-    ticks.0 < ticks.1 && bytes.0 < bytes.1 && open_samples < u32::MAX
+/// second, fewer bytes than the chunk size and fewer than 2^32 - 1 samples,
+/// or part of a group of samples. Each pair is (held, most), the last one
+/// (samples held, samples in a group).
+fn opens_no_chunk(ticks: (u64, u64), bytes: (u64, u64), samples: (u32, u32)) -> bool {
+    samples.0 < u32::MAX
+        && (ticks.0 < ticks.1 && bytes.0 < bytes.1
+            || samples
+                .0
+                .checked_rem(samples.1)
+                .is_some_and(|part| part != 0))
 }
 
 fn table_limit() -> Error {
@@ -922,6 +957,24 @@ mod tests {
             &out[2][12..],
             &[0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0]
         );
+    }
+
+    #[test]
+    fn chunks_hold_whole_groups_of_samples() {
+        let mut t = Tables::new(10, 1 << 20);
+        t.pcm_frames(2, 4).unwrap();
+        for _ in 0..30 {
+            t.push(2, 1, true).unwrap();
+        }
+        let chunks: Vec<_> = t.chunks().map(|c| c.unwrap().samples).collect();
+        assert_eq!(chunks, [12, 12, 6]);
+        assert_eq!(t.chunk_count(), 3);
+        assert_eq!(t.used(), STTS_ENTRY + 3 * CHUNK_ENTRY);
+        assert!(t.push(3, 1, true).is_err());
+        assert!(t.pcm_frames(2, 1).is_err());
+        for (bytes, group) in [(0, 1), (2, 0)] {
+            assert!(Tables::new(10, 1 << 20).pcm_frames(bytes, group).is_err());
+        }
     }
 
     #[test]

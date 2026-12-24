@@ -132,7 +132,7 @@ impl OpusEncoder {
     /// Encodes one frame, interleaved samples of every channel for one of
     /// Opus's frame durations, into `out`; returns the packet's length.
     pub fn encode(&mut self, frame: &[f32], out: &mut [u8]) -> Result<usize, String> {
-        if frame.is_empty() || !frame.len().is_multiple_of(self.channels) {
+        if frame.is_empty() || frame.len() % self.channels != 0 {
             return Err(format!(
                 "a frame of {} samples for {} channels",
                 frame.len(),

@@ -48,6 +48,7 @@ fuzz_target!(|data: &[u8]| {
         channels,
         unscaled_mix: false,
         skip_leading_silence: data.get(2).copied().unwrap_or(0) % 2 == 1,
+        trim_last_packet: data.get(2).copied().unwrap_or(0) % 4 > 1,
     };
     let _ = decode(SliceSource::new(data), &options, &limits, &mut Drop);
 });

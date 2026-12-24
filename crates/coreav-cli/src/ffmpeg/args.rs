@@ -1360,7 +1360,6 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
         ));
     }
     let pcm_mp4 = command.muxer == Muxer::Mp4
-        && command.no_video
         && command
             .codecs
             .iter()
@@ -1379,7 +1378,7 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
     if matches!(
         command.muxer,
         Muxer::Wav | Muxer::S16le | Muxer::F32le | Muxer::Flac
-    ) || pcm_mp4
+    ) || pcm_mp4 && command.no_video
     {
         if movflags {
             return Err(not_native(
@@ -1462,12 +1461,6 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
         if map.file >= inputs.len() {
             return Err(usage(format!("Invalid input file index: {}.", map.file)));
         }
-    }
-    if !command.more_inputs.is_empty() && command.maps.is_empty() {
-        return Err(Refusal::NotNative(NotNative::property(
-            "a command with several inputs",
-            "not supported by coreav ffmpeg: automatic stream selection across several inputs; give explicit -map options",
-        )));
     }
     Ok(command)
 }
@@ -2004,7 +1997,7 @@ mod tests {
         );
         for text in [
             "-i in.mp4 -c copy out.unsupported",
-            "-i in.mp4 -i b.mp4 -c copy out.mp4",
+            "-i in.mp4 -ss 1 -i b.mp4 -c copy out.mp4",
             "-i - -c copy out.mp4",
             "-i in.mp4 -c copy -",
             "-i https://example.com/a.mp4 -c copy out.mp4",
@@ -2179,18 +2172,21 @@ mod tests {
     }
 
     #[test]
-    fn pcm_mp4_exception_requires_explicit_video_disable_and_s16() {
+    fn pcm_in_mp4_requires_s16() {
         for line in [
             "-i in.mp4 -ac 1 -ar 48000 -c:a pcm_s16le -vn out.mp4",
             "-i in.mp4 -c:a pcm_s16le -vn -f mp4 out.bin",
+            "-i in.mp4 -ac 1 -ar 48000 -c:a pcm_s16le out.mp4",
+            "-i in.mp4 -c:a pcm_s16le -f mp4 out.bin",
+            "-i in.mp4 -c:a pcm_s16le -movflags +faststart out.mp4",
         ] {
             let command = parse(&args(line)).unwrap();
             assert_eq!(command.muxer, Muxer::Mp4);
-            assert!(command.no_video);
+            assert_eq!(command.no_video, line.contains("-vn"), "{line}");
         }
         for line in [
-            "-i in.mp4 -ac 1 -ar 48000 -c:a pcm_s16le out.mp4",
-            "-i in.mp4 -c:a pcm_s16le -f mp4 out.bin",
+            "-i in.mp4 -c:a pcm_f32le out.mp4",
+            "-i in.mp4 -c:a pcm_s16le out.mkv",
             "-i in.mp4 -c:a pcm_f32le -vn out.mp4",
             "-i in.mp4 -c:a pcm_s16le -vn out.mkv",
             "-i in.mp4 -c:a pcm_s16le -vn out.m4a",

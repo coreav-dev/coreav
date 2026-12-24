@@ -189,6 +189,19 @@ fn last_packets_of_every_length_match_the_oracle() {
     assert_eq!(samples(dir, "mine.webm"), 658 * 4);
 }
 
+/// ISO/IEC 14496-12 8.6.1.2: without an edit list the sample durations give
+/// the length.
+#[test]
+fn a_short_last_packet_ends_webm_output_where_it_declares() {
+    let fixture = fixture("short-last");
+    let dir = &fixture.0;
+    let tone = "sine=440:r=48000,atrim=end_sample=50368";
+    let encode = ["-c:a", "aac", "-use_editlist", "0", "last.mp4"];
+    oracle(dir, &[&["-f", "lavfi", "-i", tone], &encode[..]].concat());
+    compare(dir, &["-i", "last.mp4", "-c:a", "libopus"], "webm");
+    assert_eq!(samples(dir, "mine.webm"), 51_392 * 2);
+}
+
 #[test]
 fn late_audio_keeps_its_start_in_webm() {
     let fixture = fixture("late");

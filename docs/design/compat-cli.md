@@ -1198,14 +1198,43 @@ specifiers still address the output stream order. Negative maps remove
 only streams selected from the named input. Movie metadata comes from
 input zero and stream metadata follows its stream.
 
-This path requires explicit maps and copied audio/video streams. Every
+This path requires copied audio/video streams. Every
 input must have the same movie timescale and be unfragmented. An input that
 starts later than presentation time zero is moved to start there, as
-`ffmpeg` does (`copy-video-origin.md`). Automatic selection across files, input options,
-trimming, encoding, chapters, selected cover pictures, other input/output
+`ffmpeg` does (`copy-video-origin.md`). Input options,
+trimming, chapters, selected cover pictures, other input/output
 containers, explicit metadata mapping and a stream type whose multiple
 mapped streams have no default disposition are refused by name. The output
 is checked against every input, including hard links, before writing.
+
+Without `-map`, each input offers the video and the audio stream that
+automatic selection takes from it alone. The offer with the largest
+picture and the one with the most channels are written, the earlier input
+on a tie; the default disposition counts only within an input. Inputs with
+a cover picture or subtitles are refused there. The copy has the packet order
+and durations of `ffmpeg`, also when both streams are of one later input.
+
+An automatic copy of several streams is refused when a composition offset
+of an input is negative: the copy orders packets by the stored decode
+times, where `ffmpeg` first moves them back by the largest such offset.
+Such a video copied alone stays native and keeps the stored times. The
+pinned `ffmpeg` replaces some of them by guesses ("Invalid DTS ... replacing
+by guess") when a sample is presented before its stored decode time, which
+ISO/IEC 14496-12 8.6.1.3 allows. The copy of one input differs in the same
+way.
+
+Several inputs are refused before any is opened unless all are regular
+files, because a pipe read here could not be read again by the fallback.
+
+A command that encodes to MP4 runs when every selected stream, mapped or
+automatic, is of the first input: the pinned `ffmpeg` 9.0.2 then writes the
+file it writes with that input alone, and so does CoreAV, with the same
+options and refusals. Chapters in any input are refused, because `ffmpeg`
+takes them from any input. Encoding a stream of another input is refused.
+
+An automatic copy, and any encode with several inputs, is refused when a
+selected stream lacks the default disposition: `ffmpeg` gives it to a stream
+when the output has none of its type, and CoreAV keeps the source's.
 
 | The command | The writer |
 |---|---|

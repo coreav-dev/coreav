@@ -10,37 +10,9 @@
 #[path = "../../../test-support/oracle.rs"]
 mod test_oracle;
 
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+mod encoded_mp4;
 
-struct Fixture(PathBuf);
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.0).unwrap();
-    }
-}
-
-fn success(result: Output) -> Vec<u8> {
-    assert!(result.status.success(), "{result:?}");
-    result.stdout
-}
-
-fn policy() -> impl Iterator<Item = &'static str> {
-    include_str!("../../../scripts/oracle-audio-args.txt").split_whitespace()
-}
-
-fn ffmpeg(args: &[&str], dir: &Path) {
-    success(
-        Command::new(test_oracle::require().ffmpeg())
-            .args(["-nostdin", "-v", "error", "-y"])
-            .args(policy())
-            .args(args)
-            .current_dir(dir)
-            .output()
-            .unwrap(),
-    );
-}
+use encoded_mp4::{Fixture, ffmpeg, native, observed};
 
 /// Sources whose audio frames line up with the video's end at different
 /// points: 10 and 30 frames a second beside 48 and 44.1 kHz AAC, audio
@@ -49,9 +21,8 @@ fn ffmpeg(args: &[&str], dir: &Path) {
 /// presented video frame starts before its presentation, and one frame a
 /// second on a clock whose two-frame reorder delay passes 32 bits.
 fn fixture(name: &str) -> Fixture {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("encode-limits-{name}-{}", std::process::id()));
-    std::fs::create_dir(&dir).unwrap();
+    let fixture = Fixture::new(&format!("encode-limits-{name}"));
+    let dir = &fixture.0;
     let sources = [
         ("ten.mp4", 10, "2", 48_000, "2"),
         ("thirty.mp4", 30, "2", 44_100, "2"),
@@ -82,12 +53,12 @@ fn fixture(name: &str) -> Fixture {
                 "0",
                 file,
             ],
-            &dir,
+            dir,
         );
     }
     ffmpeg(
         &["-ss", "0.55", "-i", "ten.mp4", "-c", "copy", "shifted.mp4"],
-        &dir,
+        dir,
     );
     ffmpeg(
         &[
@@ -97,7 +68,7 @@ fn fixture(name: &str) -> Fixture {
             "sine=frequency=440:duration=1",
             "tone.wav",
         ],
-        &dir,
+        dir,
     );
     ffmpeg(
         &[
@@ -113,154 +84,9 @@ fn fixture(name: &str) -> Fixture {
             "1500000000",
             "slow.mp4",
         ],
-        &dir,
-    );
-    Fixture(dir)
-}
-
-/// CoreAV with the pinned FFmpeg's libx264 as its H.264 encoder program,
-/// the encoder the compared outputs come from: the x264 program's MB-tree
-/// can code a short stream's frames differently.
-fn native(dir: &Path, source: &str, options: &[&str], output: &str) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_coreav"))
-        .args(["ffmpeg", "-y", "-i", source])
-        .args(options)
-        .arg(output)
-        .current_dir(dir)
-        .env("COREAV_FFMPEG", test_oracle::require().ffmpeg())
-        .env("COREAV_X264", dir.join("no-x264-program"))
-        .env("COREAV_FALLBACK", dir.join("no-whole-command-fallback"))
-        .env_remove("COREAV_FALLBACK_ACTIVE")
-        .env_remove("COREAV_STRICT_SAFE")
-        .output()
-        .unwrap()
-}
-
-fn probe(dir: &Path, args: &[&str]) -> String {
-    String::from_utf8(success(
-        Command::new(test_oracle::require().ffprobe())
-            .args(["-v", "error"])
-            .args(policy())
-            .args(args)
-            .current_dir(dir)
-            .output()
-            .unwrap(),
-    ))
-    .unwrap()
-}
-
-/// The movie's timing as stated in its boxes: the movie and track
-/// durations and every edit, in seconds (exact fractions), and each edit's
-/// media time in seconds of its track's media.
-fn movie_timing(path: &Path) -> Vec<String> {
-    fn boxes(mut bytes: &[u8]) -> Vec<([u8; 4], &[u8])> {
-        let mut found = Vec::new();
-        while bytes.len() >= 8 {
-            let size = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
-            assert!(size >= 8 && size <= bytes.len());
-            found.push((bytes[4..8].try_into().unwrap(), &bytes[8..size]));
-            bytes = &bytes[size..];
-        }
-        found
-    }
-    fn child<'a>(bytes: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
-        boxes(bytes)
-            .into_iter()
-            .find(|(k, _)| k == kind)
-            .map(|(_, b)| b)
-    }
-    fn word(bytes: &[u8], at: usize) -> u64 {
-        u64::from(u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()))
-    }
-    fn fraction(num: i64, den: u64) -> String {
-        let (mut a, mut b) = (num.unsigned_abs(), den);
-        while b != 0 {
-            (a, b) = (b, a % b);
-        }
-        let g = a.max(1);
-        format!("{}/{}", num / g as i64, den / g)
-    }
-    let file = std::fs::read(path).unwrap();
-    let moov = child(&file, b"moov").unwrap();
-    let mvhd = child(moov, b"mvhd").unwrap();
-    assert_eq!(mvhd[0], 0);
-    let scale = word(mvhd, 12);
-    let mut timing = vec![format!("movie {}", fraction(word(mvhd, 16) as i64, scale))];
-    for (kind, trak) in boxes(moov) {
-        if &kind != b"trak" {
-            continue;
-        }
-        let tkhd = child(trak, b"tkhd").unwrap();
-        let mdhd = child(child(trak, b"mdia").unwrap(), b"mdhd").unwrap();
-        assert_eq!((tkhd[0], mdhd[0]), (0, 0));
-        let media = word(mdhd, 12);
-        timing.push(format!("track {}", fraction(word(tkhd, 20) as i64, scale)));
-        if let Some(elst) = child(trak, b"edts").and_then(|e| child(e, b"elst")) {
-            assert_eq!(elst[0], 0);
-            for entry in 0..word(elst, 4) as usize {
-                let at = 8 + 12 * entry;
-                let start = i64::from(word(elst, at + 4) as u32 as i32);
-                timing.push(format!(
-                    "edit {} from {}",
-                    fraction(word(elst, at) as i64, scale),
-                    if start < 0 {
-                        "empty".into()
-                    } else {
-                        fraction(start, media)
-                    }
-                ));
-            }
-        }
-    }
-    timing
-}
-
-/// What the comparison sees of an output: every stream's declared counts
-/// and durations, the movie's stated timing, the decoded video frames with
-/// their times, and every stream's packet times in order (not how the
-/// streams interleave in the file). The audio samples themselves are
-/// left out because the encoder's input is CoreAV's AAC decode, which is
-/// not bit-exact with FFmpeg's.
-fn observed(dir: &Path, output: &str) -> (String, Vec<String>, String, String) {
-    let streams = probe(
         dir,
-        &[
-            "-show_entries",
-            "stream=index,codec_type,codec_name,nb_frames,start_pts,duration_ts:format=duration",
-            "-of",
-            "json",
-            output,
-        ],
     );
-    let packets = probe(
-        dir,
-        &[
-            "-show_entries",
-            "packet=stream_index,pts,dts,duration",
-            "-of",
-            "csv=p=0",
-            output,
-        ],
-    );
-    let mut packets: Vec<&str> = packets.lines().collect();
-    packets.sort_by_key(|line| line.split(',').next().unwrap_or_default().to_owned());
-    let packets = packets.join("\n");
-    let decoded = success(
-        Command::new(test_oracle::require().ffmpeg())
-            .args(["-nostdin", "-v", "error"])
-            .args(policy())
-            .args(["-i", output, "-map", "0:v", "-f", "framemd5", "-"])
-            .current_dir(dir)
-            .output()
-            .unwrap(),
-    );
-    let video = String::from_utf8(decoded)
-        .unwrap()
-        .lines()
-        .filter(|line| !line.starts_with('#'))
-        .collect::<Vec<_>>()
-        .join("\n");
-    (streams, movie_timing(&dir.join(output)), video, packets)
+    fixture
 }
 
 #[test]

@@ -44,11 +44,13 @@ use coreav_worker::ExecLauncher;
 
 use crate::aac::AacAudio;
 use crate::annexb::{self, AnnexBReader};
-use crate::audio::{AudioEnd, AudioSummary, Encode, OpusAudio};
+use crate::audio::{AudioEnd, AudioSummary, Encode, EncodedAudio, OpusAudio};
 use crate::encoder::{
     Encoder, EncoderChoice, EncoderLimits, EncoderProgram, EncoderSettings, FrameRate, RateControl,
     Sink, Timing, find_encoder, min_keyint,
 };
+use crate::mp3::Mp3Audio;
+use crate::pcm::PcmAudio;
 use crate::scale::Scale;
 use crate::timing;
 
@@ -84,7 +86,7 @@ const ENCODER_FIXED_BYTES: u64 = 1 << 30;
 const ENCODER_BUDGET_TIMES: u64 = 4;
 
 /// What happens to the source's audio.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum AudioMode {
     /// Every stream MP4 can carry is stream-copied, as `coreav remux`
     /// copies it; the others are dropped and listed.
@@ -103,6 +105,14 @@ pub enum AudioMode {
     /// `aac` encoder (`docs/design/transcode.md`, "AAC audio"); the
     /// others are dropped and listed.
     Aac(AacAudio),
+    /// One audio stream is encoded to MP3 by the `ffmpeg` program's
+    /// `libmp3lame` encoder (`docs/design/transcode.md`, "MP3 audio"), into
+    /// MP4 output only; the others are dropped and listed.
+    Mp3(Mp3Audio),
+    /// One audio stream, decoded by the caller, is stored as 16-bit PCM
+    /// (`docs/design/transcode.md`, "PCM in MP4"), into MP4 output only; the
+    /// others are dropped and listed.
+    Pcm(PcmAudio),
 }
 
 /// The source's container, as the caller detected it.
@@ -287,8 +297,8 @@ pub enum Remuxed {
 pub struct Summary {
     /// The video stream.
     pub video: VideoSummary,
-    /// The audio stream encoded, with [`AudioMode::Opus`] or
-    /// [`AudioMode::Aac`].
+    /// The audio stream encoded, with [`AudioMode::Opus`],
+    /// [`AudioMode::Aac`], [`AudioMode::Mp3`] or [`AudioMode::Pcm`].
     pub audio: Option<AudioSummary>,
     /// The streams written and dropped.
     pub remux: Remuxed,
@@ -541,6 +551,12 @@ fn execute<S: Source, W: Write>(
             ));
         }
     }
+    if options.matroska_output.is_some() && matches!(options.audio, AudioMode::Mp3(_)) {
+        return Err(unsupported("MP3 encoding beside video in Matroska output"));
+    }
+    if options.matroska_output.is_some() && matches!(options.audio, AudioMode::Pcm(_)) {
+        return Err(unsupported("PCM audio beside video in Matroska output"));
+    }
     if let Some(limit) = options.limit {
         if options.matroska_output.is_some()
             || kind != SourceKind::Mp4
@@ -663,6 +679,13 @@ fn execute<S: Source, W: Write>(
                 })?;
             Some(Encode::Aac(aac, program.path().to_path_buf()))
         }
+        AudioMode::Mp3(mp3) => {
+            let program = find_encoder(EncoderChoice::Ffmpeg, None, options.ffmpeg.clone())
+                .ok_or_else(|| {
+                    unsupported("no ffmpeg program for MP3 audio: install FFmpeg with libmp3lame")
+                })?;
+            Some(Encode::Mp3(mp3, program.path().to_path_buf()))
+        }
         _ => None,
     };
     let audio_end = match options.limit {
@@ -670,12 +693,14 @@ fn execute<S: Source, W: Write>(
         Some(OutputLimit::Frames(_)) => video_end.map(AudioEnd::FramesBy),
         None => None,
     };
-    let audio = match encode {
-        Some(encode) => Some(crate::audio::encode(
+    let audio = match (encode, &options.audio) {
+        (_, AudioMode::Pcm(pcm)) => Some(EncodedAudio::pcm(pcm)?),
+        (Some(encode), _) => Some(crate::audio::encode(
             &mut source,
             &encode,
             None,
             audio_end,
+            crate::audio::Timing::default(),
             &coreav_audio::Limits {
                 isobmff: options.isobmff_limits,
                 matroska: options.matroska_limits,
@@ -686,7 +711,7 @@ fn execute<S: Source, W: Write>(
             output,
             options.max_spool_bytes,
         )?),
-        None => None,
+        (None, _) => None,
     };
     let mut limits = options.decode_limits.clone();
     limits.timeout = deadline.saturating_duration_since(Instant::now());
@@ -839,22 +864,26 @@ fn execute<S: Source, W: Write>(
         trim_end: options.limit.is_some(),
         data,
     };
-    let audio_replacement = match &audio {
-        Some(encoded) => Some(AudioReplacement {
+    let audio_description = audio
+        .as_ref()
+        .map(|encoded| encoded.mp4_description())
+        .transpose()?;
+    let audio_replacement = match (&audio, &audio_description) {
+        (Some(encoded), Some((sample_entry, roll))) => Some(AudioReplacement {
             stream_index: encoded.summary.stream_index,
-            sample_entry: encoded.mp4_description()?.0,
+            sample_entry,
             timescale: encoded.timescale,
             samples: &encoded.samples,
             start: encoded.start,
             priming: u32::from(encoded.summary.pre_skip),
             presented: encoded.summary.samples,
             aac_mp4_tail: options.aac_mp4_tail,
-            roll: encoded.mp4_description()?.1,
+            roll: *roll,
             data: BufferedSource::new(
                 FileSource::from_file(encoded.spool.handle()?).map_err(spool_read)?,
             ),
         }),
-        None => None,
+        _ => None,
     };
     let replacements = Replacements {
         video: Some(replacement),
@@ -863,7 +892,7 @@ fn execute<S: Source, W: Write>(
     let streams = match &options.audio {
         AudioMode::Copy => None,
         AudioMode::None => Some(vec![video.stream_index]),
-        AudioMode::Opus(_) | AudioMode::Aac(_) => Some(
+        AudioMode::Opus(_) | AudioMode::Aac(_) | AudioMode::Mp3(_) | AudioMode::Pcm(_) => Some(
             std::iter::once(video.stream_index)
                 .chain(audio.as_ref().map(|a| a.summary.stream_index))
                 .collect(),
@@ -2202,6 +2231,7 @@ fn time_base_terms(time_base: Rational) -> Result<(u64, u64), Error> {
 /// timecode file), removed when dropped. It is created new and kept open:
 /// every write and read goes through this handle, never through the path
 /// again, so a link put in its place cannot redirect them.
+#[derive(Debug)]
 pub(crate) struct Spool {
     path: PathBuf,
     file: File,

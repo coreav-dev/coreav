@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use coreav_isobmff::Source;
 use coreav_transcode::encoder::{FrameRate, RateControl};
+use coreav_transcode::mp3::Mp3Audio;
 use coreav_transcode::{
     AacAudio, AudioMode, OpusAudio, PixelFormat, Remuxed, Scale, SourceKind, Summary,
     TranscodeOptions, parse_scale,
@@ -107,6 +108,11 @@ pub struct Request {
     pub opus: Option<OpusRequest>,
     /// `--audio aac`: one audio stream encoded to AAC-LC instead.
     pub aac: Option<AacRequest>,
+    /// One audio stream encoded to MP3 instead; only `coreav ffmpeg` asks.
+    pub mp3: Option<Mp3Audio>,
+    /// One audio stream already decoded to 16-bit PCM; only `coreav ffmpeg`
+    /// asks.
+    pub pcm: Option<coreav_transcode::PcmAudio>,
     /// Match the FFmpeg adapter's terminal AAC sample timing in MP4.
     pub aac_mp4_tail: bool,
     /// Where the output ends, before the source's end.
@@ -211,26 +217,30 @@ pub fn make<S: Source>(
         pixel_format: request.pixel_format,
         one_size: request.one_size,
         audio: match (
+            &request.pcm,
             &request.audio_streams,
             request.no_audio,
             request.opus,
             request.aac,
+            &request.mp3,
         ) {
-            (_, true, _, _) => AudioMode::None,
-            (_, false, Some(opus), _) => AudioMode::Opus(OpusAudio {
+            (_, _, true, ..) => AudioMode::None,
+            (Some(pcm), ..) => AudioMode::Pcm(pcm.clone()),
+            (None, _, false, Some(opus), ..) => AudioMode::Opus(OpusAudio {
                 stream: opus.stream,
                 bitrate: opus.bitrate,
                 options: opus.options,
                 program: this.to_path_buf(),
             }),
-            (_, false, None, Some(aac)) => AudioMode::Aac(AacAudio {
+            (None, _, false, None, Some(aac), _) => AudioMode::Aac(AacAudio {
                 stream: aac.stream,
                 bitrate: aac.bitrate,
                 #[cfg(feature = "input-capture")]
                 input_capture: request.input_capture.clone(),
             }),
-            (Some(streams), false, None, None) => AudioMode::Streams(streams.clone()),
-            (None, false, None, None) => AudioMode::Copy,
+            (None, _, false, None, None, Some(mp3)) => AudioMode::Mp3(mp3.clone()),
+            (None, Some(streams), false, None, None, None) => AudioMode::Streams(streams.clone()),
+            (None, None, false, None, None, None) => AudioMode::Copy,
         },
         left_out_covers: request.left_out_covers.clone(),
         aac_mp4_tail: request.aac_mp4_tail,

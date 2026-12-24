@@ -180,7 +180,7 @@ pub enum Job {
     /// Segments, written to the names of the output pattern.
     Split(SplitOptions),
     /// The video stream encoded with libx264 and these audio streams copied,
-    /// or the one audio stream encoded with libopus or aac, as MP4
+    /// or the one audio stream encoded, as MP4
     /// (`docs/design/transcode.md`, "Through `coreav ffmpeg`").
     Transcode(TranscodeJob),
     /// One video stream encoded losslessly as FFV1 in Matroska.
@@ -223,6 +223,9 @@ pub struct TranscodeJob {
     /// The encoder of the audio stream, then the only one; `None` when the
     /// audio is copied.
     pub audio_encoder: Option<args::AudioEncoder>,
+    /// The decode of the audio stream, then the only one, when it is written
+    /// as 16-bit PCM.
+    pub pcm: Option<raw_audio::Plan>,
     /// Whether the decoder reorders the video's frames (B-frames).
     pub reordered: bool,
     /// The cover pictures that are not selected, as
@@ -287,7 +290,10 @@ using an operator-installed ffmpeg; -c:a libopus writes Opus in MP4, or in
 Ogg, WebM or Matroska to .ogg, .opus, .webm, .mka or .mkv, also to stdout.
 .opus and .webm select it. Its options: -ar, -ac 1 or 2, -vbr, -application,
 -frame_duration, -compression_level, -cutoff, -fec and -packet_loss.
-For MP3, use a .mp3 output (or -f mp3), -b:a, or -q:a/-qscale:a 0 to 9.
+For MP3, use a .mp3 output (or -f mp3), or an MP4 output with
+-c:a libmp3lame, alone or beside encoded video; -b:a, or -q:a/-qscale:a 0 to 9.
+For 16-bit PCM in MP4, use -c:a pcm_s16le, beside encoded video or, for
+mono 48 kHz audio, alone.
 Use -vn or -map a to select audio only. Audio encoding needs no video decoder.
 
 Builds with a decoder backend also write .png, .bmp, .yuv and .y4m video outputs:
@@ -474,11 +480,22 @@ fn run_command(
         None => (None, None),
     };
     std::fs::metadata(&input).map_err(io)?;
+    for path in &command.more_inputs {
+        std::fs::metadata(path).map_err(io)?;
+    }
+    // A pipe can be read once, and the fallback has to read it.
+    if !command.more_inputs.is_empty()
+        && std::iter::once(input.as_path())
+            .chain(command.more_inputs.iter().map(Path::new))
+            .any(|path| !path.is_file())
+    {
+        return Err(Refusal::not_native("several inputs that are not all regular files").into());
+    }
     let probed = list.as_ref().and_then(|l| l.first()).unwrap_or(&input);
     let size = std::fs::metadata(probed).map_err(io)?.len();
     let mut file = FileSource::open(probed).map_err(WriteFailure::from)?;
     let name = probed.display().to_string();
-    let report = crate::ffprobe::probe(&mut file, size, &name, force)
+    let mut report = crate::ffprobe::probe(&mut file, size, &name, force)
         .map_err(probe_failure)?
         .report;
     if !command.more_inputs.is_empty() {
@@ -492,8 +509,13 @@ fn run_command(
                     .report,
             );
         }
-        let (job, corrected) = plan_admitted(&reports, |reports| plan_inputs(&command, reports))?;
-        return write(&command, &job, corrected.as_ref());
+        let Some(maps) = first_input_encode(&command, &reports)? else {
+            let (job, corrected) =
+                plan_admitted(&reports, |reports| plan_inputs(&command, reports))?;
+            return write(&command, &job, corrected.as_ref());
+        };
+        command.maps = maps;
+        report = reports.swap_remove(0);
     }
     let (job, corrected) = plan_admitted(std::slice::from_ref(&report), |reports| {
         let report = reports.first().unwrap_or(&report);
@@ -828,11 +850,19 @@ pub fn plan(
         {
             return raw_audio::plan(command, report, &selected, list.is_some()).map(Job::RawAudio);
         }
-        return Err(Refusal::not_native(
-            "pcm_s16le outside WAV or raw s16le output",
-        ));
+        if command.muxer != Muxer::Mp4 {
+            return Err(Refusal::not_native(
+                "pcm_s16le outside WAV or raw s16le output",
+            ));
+        }
+        if !decided.contains(&Some(Codec::Libx264)) {
+            return Err(Refusal::not_native(
+                "pcm_s16le in MP4 beside a stream other than video encoded with libx264",
+            ));
+        }
+    } else {
+        non_pcm_audio_options(command, &output, &decided)?;
     }
-    non_pcm_audio_options(command, &output, &decided)?;
     if decided.contains(&Some(Codec::Flac)) {
         return Err(Refusal::not_native("FLAC encoding outside FLAC output"));
     }
@@ -856,6 +886,7 @@ pub fn plan(
             _ => None,
         })
         .collect();
+    let pcm = coded(Codec::AviAudio(AviAudio::PcmS16));
     if list.is_some() && (!encoded.is_empty() || !audio_encoded.is_empty()) {
         return Err(Refusal::not_native("encoding the files of a concat list"));
     }
@@ -867,6 +898,7 @@ pub fn plan(
             &output,
             &encoded,
             &audio_encoded,
+            &pcm,
             trims,
         );
     }
@@ -1174,9 +1206,10 @@ fn timecodes(
 }
 
 /// The job of a command that encodes: one video stream with libx264, the
-/// other selected streams audio, copied, or one audio stream encoded with
-/// libopus or aac (`audio`, the selected streams it names and their
-/// encoders), into one MP4 file.
+/// other selected streams audio, copied, or one audio stream encoded
+/// (`audio`, the selected streams it names and their encoders) or decoded to
+/// PCM (`pcm`), into one MP4 file.
+#[allow(clippy::too_many_arguments)]
 fn transcode_job(
     command: &Command,
     report: &Report,
@@ -1184,6 +1217,7 @@ fn transcode_job(
     output: &[(usize, &Stream)],
     encoded: &[usize],
     audio: &[(usize, args::AudioEncoder)],
+    pcm: &[usize],
     trims: bool,
 ) -> Result<Job, Refusal> {
     if output
@@ -1198,6 +1232,7 @@ fn transcode_job(
     if encoded
         .iter()
         .chain(audio.iter().map(|(i, _)| i))
+        .chain(pcm)
         .any(|i| cover(*i))
     {
         return Err(Refusal::not_native("encoding a cover picture"));
@@ -1297,16 +1332,27 @@ fn transcode_job(
             "copying a stream other than audio beside the encoded video",
         ));
     }
-    if audio
-        .iter()
-        .any(|(_, encoder)| *encoder == args::AudioEncoder::Libmp3lame)
+    if command.muxer != Muxer::Mp4
+        && audio
+            .iter()
+            .any(|(_, encoder)| *encoder == args::AudioEncoder::Libmp3lame)
     {
-        return Err(Refusal::not_native("MP3 encoding beside video"));
+        return Err(Refusal::not_native(
+            "MP3 encoding beside video in Matroska output",
+        ));
     }
     let audio_encoder = match (audio, others.as_slice()) {
         ([], _) => None,
         ([(index, encoder)], [(other, stream)]) if index == other => {
             audio_source(*encoder, stream, command.channels)?;
+            if *encoder == args::AudioEncoder::Libmp3lame {
+                mp3_in_mp4(stream)?;
+                if int(stream, "start_pts") != 0 {
+                    return Err(Refusal::not_native(
+                        "MP3 encoding of an audio stream that does not start at time 0",
+                    ));
+                }
+            }
             Some(*encoder)
         }
         ([(_, encoder)], _) => {
@@ -1315,7 +1361,9 @@ fn transcode_job(
                     "copying audio beside the audio stream libopus encodes"
                 }
                 args::AudioEncoder::Aac => "copying audio beside the audio stream aac encodes",
-                args::AudioEncoder::Libmp3lame => "MP3 encoding beside video",
+                args::AudioEncoder::Libmp3lame => {
+                    "copying audio beside the audio stream libmp3lame encodes"
+                }
             }));
         }
         ([(_, encoder), ..], _) => {
@@ -1328,6 +1376,17 @@ fn transcode_job(
             }));
         }
     };
+    let pcm = match (pcm, others.as_slice()) {
+        ([], _) => None,
+        ([index], [(other, stream)]) if index == other => Some(raw_audio::plan_beside_video(
+            command, report, *index, stream,
+        )?),
+        _ => {
+            return Err(Refusal::not_native(
+                "pcm_s16le beside video of other than one audio stream",
+            ));
+        }
+    };
     if command.frames.limit.is_some() || command.duration.is_some() {
         limit_admission(command, container, &others, audio_encoder)?;
     }
@@ -1336,6 +1395,7 @@ fn transcode_job(
         video: *video,
         audio: others.iter().map(|(i, _)| *i).collect(),
         audio_encoder,
+        pcm,
         reordered: output
             .iter()
             .any(|(i, s)| i == video && int(s, "has_b_frames") > 0),
@@ -1440,6 +1500,26 @@ fn audio_source(
         ));
     }
     Ok(())
+}
+
+/// The refusal of an audio stream whose sample rate MP4 has no MPEG audio
+/// object type for (ISO/IEC 14496-1 Table 5): `ffmpeg` resamples the rates
+/// above 48 kHz and refuses the ones below 16 kHz.
+fn mp3_in_mp4(stream: &Stream) -> Result<(), Refusal> {
+    let carried = stream.entries.iter().any(|(key, value)| {
+        *key == "sample_rate"
+            && matches!(
+                value,
+                Value::Unit(16_000 | 22_050 | 24_000 | 32_000 | 44_100 | 48_000, _)
+            )
+    });
+    if carried {
+        Ok(())
+    } else {
+        Err(Refusal::not_native(
+            "MP3 in MP4 at a sample rate other than 16, 22.05, 24, 32, 44.1 or 48 kHz",
+        ))
+    }
 }
 
 /// The codec option that decides each output stream of `output`, by
@@ -1744,8 +1824,9 @@ const TEXT_SUBTITLES: [&str; 7] = ["mov_text", "subrip", "srt", "ass", "ssa", "w
 /// The streams `ffmpeg` would write, in its order: `-map`, a stream as
 /// often as the maps name it, or the automatic selection (the video, then
 /// the audio stream, each with the default disposition first, then the
-/// largest picture or the most channels, the first of equals), less the
-/// disabled types. Each needs an explicit codec or a supported muxer default.
+/// largest picture or the most channels, the first of equals; of several
+/// inputs' choices, the largest picture or the most channels alone, the
+/// first of equals), less the disabled types. Each needs an explicit codec or a supported muxer default.
 fn select(command: &Command, streams: &[Stream]) -> Result<Vec<usize>, Refusal> {
     let explicit_subtitle_codec = command
         .codecs
@@ -1800,16 +1881,31 @@ fn select_sources(
     };
     let mut selected: Vec<usize> = Vec::new();
     if command.maps.is_empty() {
+        if ranges.len() > 1
+            && streams
+                .iter()
+                .any(|s| s.attached_pic || s.kind == StreamKind::Subtitle)
+        {
+            return Err(Refusal::not_native(
+                "automatic stream selection across several inputs with a cover picture or subtitles",
+            ));
+        }
         let best = |kind: StreamKind, score: &dyn Fn(&Stream) -> i64| {
-            all.iter()
-                .filter(|(_, s)| s.kind == kind && !disabled(s))
-                .fold(None::<(usize, (bool, bool, i64))>, |best, (i, s)| {
-                    let value = (!s.attached_pic, is_default(s), score(s));
-                    match best {
-                        Some((_, top)) if top >= value => best,
-                        _ => Some((*i, value)),
-                    }
+            ranges
+                .iter()
+                .filter_map(|range| {
+                    all.get(range.clone())?
+                        .iter()
+                        .filter(|(_, s)| s.kind == kind && !disabled(s))
+                        .fold(None::<(usize, (bool, bool, i64))>, |best, (i, s)| {
+                            let value = (!s.attached_pic, is_default(s), score(s));
+                            match best {
+                                Some((_, top)) if top >= value => best,
+                                _ => Some((*i, value)),
+                            }
+                        })
                 })
+                .reduce(|best, next| if next.1.2 > best.1.2 { next } else { best })
                 .map(|(i, _)| i)
         };
         if !matches!(
@@ -1988,6 +2084,84 @@ fn non_pcm_audio_options(
     Ok(())
 }
 
+/// The streams of all `reports`, and which of them each input has.
+fn input_streams(reports: &[Report]) -> (Vec<&Stream>, Vec<std::ops::Range<usize>>) {
+    let mut streams = Vec::new();
+    let mut ranges = Vec::new();
+    for report in reports {
+        let start = streams.len();
+        streams.extend(&report.streams);
+        ranges.push(start..streams.len());
+    }
+    (streams, ranges)
+}
+
+/// `ffmpeg` gives a stream the default disposition when the output has none
+/// of its type with it; CoreAV keeps the source's.
+fn all_default(output: &[(usize, &Stream)]) -> Result<(), Refusal> {
+    if output.iter().any(|(_, stream)| !is_default(stream)) {
+        return Err(Refusal::not_native(
+            "several inputs with a selected stream without the default disposition",
+        ));
+    }
+    Ok(())
+}
+
+/// The maps of a command that encodes streams of the first of several MP4
+/// inputs, which writes what the command with that input alone writes, or
+/// `None` for one that [`plan_inputs`] plans or refuses. `ffmpeg` takes the
+/// output's metadata from the first input, and its chapters from any.
+fn first_input_encode(
+    command: &Command,
+    reports: &[Report],
+) -> Result<Option<Vec<args::Map>>, Refusal> {
+    let (streams, ranges) = input_streams(reports);
+    let Ok(selected) = select_sources(command, &streams, &ranges) else {
+        return Ok(None);
+    };
+    let output: Vec<(usize, &Stream)> = selected
+        .iter()
+        .filter_map(|i| streams.get(*i).map(|stream| (*i, *stream)))
+        .collect();
+    if command.muxer != Muxer::Mp4
+        || codecs(command, &output)
+            .iter()
+            .all(|codec| *codec == Some(Codec::Copy))
+    {
+        return Ok(None);
+    }
+    if reports
+        .iter()
+        .any(|report| format_name(report) != Some("mov,mp4,m4a,3gp,3g2,mj2"))
+    {
+        return Err(Refusal::not_native(
+            "multiple inputs of other containers than MP4/MOV",
+        ));
+    }
+    if reports.iter().any(|report| !report.chapters.is_empty()) {
+        return Err(Refusal::not_native("chapters with several inputs"));
+    }
+    if !ranges
+        .first()
+        .is_some_and(|first| selected.iter().all(|i| first.contains(i)))
+    {
+        return Err(Refusal::not_native(
+            "encoding with a selected stream of another input than the first",
+        ));
+    }
+    all_default(&output)?;
+    Ok(Some(
+        selected
+            .into_iter()
+            .map(|index| args::Map {
+                file: 0,
+                remove: false,
+                spec: Spec::Index(index),
+            })
+            .collect(),
+    ))
+}
+
 fn plan_inputs(command: &Command, reports: &[Report]) -> Result<Job, Refusal> {
     if command.muxer != Muxer::Mp4 || command.map_metadata != MapMetadata::Default {
         return Err(Refusal::not_native(
@@ -1995,11 +2169,6 @@ fn plan_inputs(command: &Command, reports: &[Report]) -> Result<Job, Refusal> {
         ));
     }
     non_pcm_audio_options(command, &[], &[])?;
-    if command.maps.is_empty() {
-        return Err(Refusal::not_native(
-            "automatic stream selection across several inputs",
-        ));
-    }
     if command.seek.is_some()
         || command.duration.is_some()
         || command.until.is_some()
@@ -2032,13 +2201,7 @@ fn plan_inputs(command: &Command, reports: &[Report]) -> Result<Job, Refusal> {
             return Err(Refusal::not_native("chapters with several inputs"));
         }
     }
-    let mut streams = Vec::new();
-    let mut ranges = Vec::new();
-    for report in reports {
-        let start = streams.len();
-        streams.extend(&report.streams);
-        ranges.push(start..streams.len());
-    }
+    let (streams, ranges) = input_streams(reports);
     let selected = select_sources(command, &streams, &ranges)?;
     let output: Vec<(usize, &Stream)> = selected
         .iter()
@@ -2049,6 +2212,14 @@ fn plan_inputs(command: &Command, reports: &[Report]) -> Result<Job, Refusal> {
         .any(|codec| *codec != Some(Codec::Copy))
     {
         return Err(Refusal::not_native("encoding with several inputs"));
+    }
+    if command.maps.is_empty() {
+        all_default(&output)?;
+        if output.len() > 1 && reports.iter().any(|report| report.iso_negative_offsets) {
+            return Err(Refusal::not_native(
+                "negative composition offsets with several inputs (ffmpeg would store the packets in another order)",
+            ));
+        }
     }
     for kind in [StreamKind::Video, StreamKind::Audio] {
         if output
@@ -2102,12 +2273,13 @@ fn plan_inputs(command: &Command, reports: &[Report]) -> Result<Job, Refusal> {
             origin: Some(copy_origin(first)).filter(|start| start.num != 0),
         });
     }
-    let compatibility = output
-        .iter()
-        .any(|(_, stream)| stream.kind == StreamKind::Video)
-        && mapped
-            .first()
-            .is_some_and(|first| mapped.iter().any(|stream| stream.input != first.input));
+    let compatibility = command.maps.is_empty()
+        || output
+            .iter()
+            .any(|(_, stream)| stream.kind == StreamKind::Video)
+            && mapped
+                .first()
+                .is_some_and(|first| mapped.iter().any(|stream| stream.input != first.input));
     let timecodes = timecodes(reports, mapped.iter().copied());
     Ok(Job::RemuxInputs {
         streams: mapped,
@@ -2260,10 +2432,19 @@ pub(crate) fn check_output(command: &Command, path: &Path) -> Result<bool, Refus
         ));
     }
     let force = may_replace(command, path)?;
-    match output::refuse(Path::new(&command.input), path, force) {
-        Some(message) => Err(Refusal::Usage(message)),
-        None => Ok(force),
+    if let Some(message) = output::refuse(Path::new(&command.input), path, force) {
+        return Err(Refusal::Usage(message));
     }
+    if command
+        .more_inputs
+        .iter()
+        .any(|input| output::same_file(Path::new(input), path))
+    {
+        return Err(Refusal::Usage(
+            "The output is also an input file; write to another path".to_owned(),
+        ));
+    }
+    Ok(force)
 }
 
 /// Writes the output of `job`: to a temporary file next to each output,
@@ -2304,16 +2485,6 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
     }
     let path = PathBuf::from(&command.output);
     let force = check_output(command, &path)?;
-    if command
-        .more_inputs
-        .iter()
-        .any(|input| output::same_file(Path::new(input), &path))
-    {
-        return Err(Refusal::Usage(
-            "The output is also an input file; write to another path".to_owned(),
-        )
-        .into());
-    }
     if let Job::Join { paths, .. } = job
         && paths.iter().any(|p| output::same_file(p, &path))
     {
@@ -2881,6 +3052,7 @@ mod tests {
             setups: vec![],
             covers: vec![],
             iso_clean_aperture: false,
+            iso_negative_offsets: false,
         };
         let job = |options: &str| {
             let line = format!("-i in.mp4 {options} out.mp4");
@@ -2945,6 +3117,7 @@ mod tests {
             setups: vec![],
             covers: vec![],
             iso_clean_aperture: false,
+            iso_negative_offsets: false,
         };
         let plan_options = |options: &str, report: &Report| {
             let line = format!("-i in.webm {options} out.mp4");

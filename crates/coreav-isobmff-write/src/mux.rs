@@ -400,6 +400,16 @@ impl Muxer {
         Ok(())
     }
 
+    /// Declares, before any sample is pushed, that every sample of the track
+    /// is a PCM frame of `bytes` bytes, whose size then costs no table memory
+    /// per frame. Chunks close only after a multiple of `group` frames, so a
+    /// reader that takes several frames of a chunk at once takes whole groups.
+    pub fn pcm_frames(&mut self, track: usize, bytes: u32, group: u32) -> Result<(), Error> {
+        self.open()?;
+        let t = self.tracks.get_mut(track).ok_or(Error::NoSuchTrack)?;
+        t.tables.pcm_frames(bytes, group)
+    }
+
     /// Appends one sample to a track, in decode order. Fails when the
     /// output tables of all tracks together exceed
     /// [`Limits::max_table_bytes`], or a value does not fit the tables.
@@ -862,10 +872,71 @@ pub fn audio_sample_entry(
     entry_box(fourcc, entry, children)
 }
 
+/// The `ipcm` sample entry of signed 16-bit little-endian PCM (ISO/IEC
+/// 23003-5 5.1), mono or stereo: for stereo a `chnl` box with the defined
+/// layout 2 (ISO/IEC 14496-12 12.2.4, ISO/IEC 23091-3), then `pcmC` and the
+/// constant bit rate in `btrt`. One MP4 sample is one frame: a value of
+/// every channel.
+pub fn pcm_s16_sample_entry(channels: u8, sample_rate: u32) -> Result<Vec<u8>, Error> {
+    let mut children = Vec::new();
+    match channels {
+        1 => {}
+        2 => children.push(RawBox {
+            kind: FourCc(*b"chnl"),
+            payload: vec![0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0],
+        }),
+        _ => {
+            return Err(Error::Unsupported {
+                reason: "PCM of other than one or two channels",
+            });
+        }
+    }
+    let bit_rate = u32::from(channels)
+        .checked_mul(16)
+        .and_then(|bits| bits.checked_mul(sample_rate))
+        .ok_or(Error::Overflow { offset: 0 })?;
+    children.extend([
+        RawBox {
+            kind: FourCc(*b"pcmC"),
+            payload: vec![0, 0, 0, 0, 1, 16],
+        },
+        RawBox {
+            kind: FourCc(*b"btrt"),
+            payload: [0, bit_rate, bit_rate].map(u32::to_be_bytes).concat(),
+        },
+    ]);
+    audio_sample_entry(
+        FourCc(*b"ipcm"),
+        u16::from(channels),
+        16,
+        sample_rate,
+        &children,
+    )
+}
+
 /// An `esds` payload (ISO/IEC 14496-1 7.2.6.5): an ES descriptor with a
 /// decoder configuration for AAC (object type 0x40, audio stream) holding
 /// `config`, and the predefined SL configuration 2.
 pub fn esds(config: &[u8]) -> Vec<u8> {
+    audio_esds(0x40, [0; 3], Some(config))
+}
+
+/// An `esds` payload like [`esds`]'s for MPEG audio, whose frames carry
+/// their own configuration (ISO/IEC 14496-1 7.2.6.6.2, Table 5): object
+/// type 0x6B for ISO/IEC 11172-3 at 32, 44.1 and 48 kHz, 0x69 for ISO/IEC
+/// 13818-3 at 16, 22.05 and 24 kHz, and none at another rate. `rates` are
+/// `bufferSizeDB` in bytes, at most 24 bits, `maxBitrate` and `avgBitrate`,
+/// 0 for a variable bit rate.
+pub fn mpeg_audio_esds(sample_rate: u32, rates: [u32; 3]) -> Option<Vec<u8>> {
+    let object_type = match sample_rate {
+        32_000 | 44_100 | 48_000 => 0x6B,
+        16_000 | 22_050 | 24_000 => 0x69,
+        _ => return None,
+    };
+    Some(audio_esds(object_type, rates, None))
+}
+
+fn audio_esds(object_type: u8, rates: [u32; 3], config: Option<&[u8]>) -> Vec<u8> {
     fn descriptor(tag: u8, body: &[u8]) -> Vec<u8> {
         let mut out = vec![tag];
         let mut len = body.len();
@@ -880,9 +951,14 @@ pub fn esds(config: &[u8]) -> Vec<u8> {
         out.extend_from_slice(body);
         out
     }
-    let mut decoder = vec![0x40, 0x15, 0, 0, 0];
-    decoder.extend_from_slice(&[0; 8]);
-    decoder.extend(descriptor(0x05, config));
+    let [buffer, maximum, average] = rates;
+    // Audio stream (0x15), then the 24-bit buffer size.
+    let buffer = 0x1500_0000 | buffer.min(0x00FF_FFFF);
+    let mut decoder = vec![object_type];
+    decoder.extend([buffer, maximum, average].map(u32::to_be_bytes).concat());
+    if let Some(config) = config {
+        decoder.extend(descriptor(0x05, config));
+    }
     let mut es = vec![0, 0, 0];
     es.extend(descriptor(0x04, &decoder));
     es.extend(descriptor(0x06, &[0x02]));
