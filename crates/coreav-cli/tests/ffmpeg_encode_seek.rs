@@ -47,6 +47,16 @@ fn sources(name: &str) -> Fixture {
         "2",
         &[&AAC[..], &["-x264-params", open]].concat(),
     );
+    // Every fifth frame starts an open GOP: only the first is an IDR picture.
+    let open = "open-gop=1:keyint=5:min-keyint=5:bframes=3:scenecut=0";
+    source(
+        dir,
+        "leading.mp4",
+        "30000/1001",
+        48_000,
+        "2",
+        &[&AAC[..], &["-x264-params", open]].concat(),
+    );
     fixture
 }
 
@@ -118,6 +128,10 @@ fn seeks_match_the_pinned_ffmpeg() {
         ("longer.mp4", "1.5", &[]),
         ("open.mp4", "0.65", &["-frames:v", "5"]),
         ("open.mp4", "1.15", &[]),
+        ("leading.mp4", "0.25", &[]),
+        ("leading.mp4", "0.25", &["-an"]),
+        ("leading.mp4", "0.51", &["-frames:v", "3"]),
+        ("leading.mp4", "1.3", &["-t", "0.4"]),
     ];
     for (file, start, options) in cases {
         let seek = ["-ss", start];
@@ -150,6 +164,33 @@ fn seeks_match_the_pinned_ffmpeg() {
     }
 }
 
+/// FFmpeg conceals a frame it cannot decode and writes the file, so a seek
+/// that fails on one is refused, and reaches fallback, instead of failing.
+#[test]
+fn a_seek_in_a_source_that_fails_to_decode_refuses() {
+    let fixture = sources("broken");
+    let dir = &fixture.0;
+    let mut bytes = std::fs::read(dir.join("ten.mp4")).unwrap();
+    let place = ["-select_streams", "v", "-show_entries", "packet=pos,size"];
+    let packets = probe(dir, &[&place[..], &["-of", "csv=p=0", "ten.mp4"]].concat());
+    let (size, at) = packets.lines().nth(12).unwrap().split_once(',').unwrap();
+    let (size, at): (usize, usize) = (size.parse().unwrap(), at.parse().unwrap());
+    bytes[at + 5..at + size].fill(0xff);
+    std::fs::write(dir.join("broken.mp4"), bytes).unwrap();
+    let seek: &[&str] = &["-ss", "0.24"];
+    for (input, output) in [(seek, &[][..]), (&[], seek)] {
+        std::fs::write(dir.join("kept.mp4"), b"kept").unwrap();
+        let options = [&["-an"], output].concat();
+        let result = native(dir, input, "broken.mp4", &options, "kept.mp4");
+        assert_eq!(result.status.code(), Some(4), "{result:?}");
+        assert_eq!(std::fs::read(dir.join("kept.mp4")).unwrap(), b"kept");
+        ffmpeg(
+            &[input, &["-i", "broken.mp4"], &options, &["oracle.mp4"]].concat(),
+            dir,
+        );
+    }
+}
+
 #[test]
 fn unmatched_seeks_refuse_without_touching_the_destination() {
     let fixture = sources("refuse");
@@ -173,6 +214,10 @@ fn unmatched_seeks_refuse_without_touching_the_destination() {
         &["-r", "10", "-i", "ten.h264", "-c", "copy", "untimed.mp4"],
         dir,
     );
+    let long = "testsrc2=size=32x32:rate=100:duration=31";
+    let open = "open-gop=1:keyint=50:min-keyint=50:bframes=3:b-adapt=0:scenecut=0";
+    let coded = ["-preset", "ultrafast", "-x264-params", open, "long.mp4"];
+    ffmpeg(&[&["-f", "lavfi", "-i", long], &coded[..]].concat(), dir);
     let seek: &[&str] = &["-ss", "0.24"];
     let cases: &[(&[&str], &str, &[&str])] = &[
         // Nothing of the video, or of the audio, is left.
@@ -198,6 +243,8 @@ fn unmatched_seeks_refuse_without_touching_the_destination() {
         (seek, "shifted.mp4", &[]),
         (seek, "uneven.mp4", &[]),
         (seek, "untimed.mp4", &[]),
+        // More frames to decode first than FFmpeg, which starts at any keyframe.
+        (&["-ss", "30.5"], "long.mp4", &["-an"]),
     ];
     for (input, file, options) in cases {
         let output = dir.join("kept.mp4");

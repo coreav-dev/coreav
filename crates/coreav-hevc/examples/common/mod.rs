@@ -4,8 +4,10 @@ use std::io::Read;
 pub const INPUT_LIMIT: u64 = 4 << 30;
 pub const CHUNK: usize = 65536;
 
+/// Leaves out the changed-sample counts without debug assertions, since the decoder then
+/// makes none.
 pub fn reconstruction_stats(stats: coreav_hevc::IntraStats) -> serde_json::Value {
-    serde_json::json!({"ctus":stats.ctus,"coding_units":stats.coding_units,
+    let mut value = serde_json::json!({"ctus":stats.ctus,"coding_units":stats.coding_units,
         "transform_units":stats.transform_units,"nonzero_transform_units":stats.nonzero_transform_units,
         "transform_skips":stats.transform_skips,"transquant_bypass_units":stats.transquant_bypass_units,
         "pcm_units":stats.pcm_units,"dependent_segments":stats.dependent_segments,
@@ -17,7 +19,15 @@ pub fn reconstruction_stats(stats: coreav_hevc::IntraStats) -> serde_json::Value
         "deblock_edges":stats.deblock_edges,"deblock_changed_samples":stats.deblock_changed_samples,
         "sao_blocks":stats.sao_blocks,"sao_changed_samples":stats.sao_changed_samples,"sao_merges":stats.sao_merges,
         "luma_modes":stats.luma_modes.as_slice(),"chroma_modes":stats.chroma_modes.as_slice(),
-        "dct_blocks":stats.dct_blocks.as_slice()})
+        "dct_blocks":stats.dct_blocks.as_slice()});
+    if !cfg!(debug_assertions)
+        && let Some(fields) = value.as_object_mut()
+    {
+        for name in ["deblock_changed_samples", "sao_changed_samples"] {
+            fields.remove(name);
+        }
+    }
+    value
 }
 
 pub struct Receipt {

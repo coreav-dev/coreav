@@ -965,8 +965,8 @@ output as a video transcode. It does not create or decode a video stream.
 The public `audio::encode` returns an opaque `EncodedAudio`; its
 `write_mp4` method writes one audio track with the encoder's sample entry,
 packets, roll groups and presentation edits. Encoding does not select a
-container. This writer supports MP4 and M4A; other containers need their
-own writer adapter.
+container. This writer supports MP4 and M4A; Ogg has its own ("Ogg Opus
+output"), and other containers need one.
 
 `coreav ffmpeg -i INPUT -vn -c:a aac OUTPUT.mp4` and
 `coreav ffmpeg -i INPUT -map a -c:a aac OUTPUT.m4a` use this path.
@@ -995,6 +995,76 @@ AAC only. `-map_metadata -1` on M4A discards source tags. Encoder-generated
 container tags, file sizes and compressed bit rates need not be identical
 to FFmpeg's, since CoreAV writes the container and decodes the source.
 Missing encoder programs and unsupported sources leave no published output.
+
+### Ogg Opus output
+
+`write_ogg` writes the same checked Opus packets as one Ogg stream (RFC
+7845, over the pages of RFC 3533). `coreav ffmpeg` selects it with `.ogg`,
+`.opus`, `-f ogg` or `-f opus`. The `opus` format takes no video and
+defaults to libopus; the `ogg` format's defaults are Theora and Vorbis,
+which CoreAV does not encode, so it needs `-c:a libopus` and no video.
+
+RFC 7845 leaves the page size, the comments and the start open. These
+follow the pinned FFmpeg, observed as a black box:
+
+- `OpusHead` and `OpusTags` each end their own page. The input sample rate
+  field is 48,000, the rate the encoder is given, whatever the source's.
+  This differs from FFmpeg for sources of 32 kHz and below: it encodes them
+  at, and states, the supported rate nearest the source's (8,000 to 24,000).
+- An audio page ends with the packet that brings it to 48,000 samples, or
+  at 255 segments, where a packet can continue on the next page. The last
+  packet's page ends the stream; there is no empty page after it. Late
+  audio can need one page more (below).
+- Granule positions count from the audio's start in the file, so delayed
+  audio keeps its delay and needs no silence. The last one is the start,
+  the pre-skip and the submitted samples together, which trims the padding
+  (RFC 7845 section 4.4).
+- Comments are the encoder's name, the source stream's tags, then the
+  file's tags whose names the stream does not have. The file's creation time
+  and encoder are left out. `track`, `disc`, `album_artist` and `comment`
+  are written as `TRACKNUMBER`, `DISCNUMBER`, `ALBUMARTIST` and
+  `DESCRIPTION`.
+
+The serial number is random, as in FFmpeg, because files joined into one
+chained stream need different ones (RFC 3533 section 4). Two runs therefore
+differ in that field and in the page checksums.
+
+Standard output is written only after the whole encode has succeeded, so a
+refusal can still go to the fallback. Its spool file is in the system's
+temporary directory. Encoded standard input is not taken: it would have to
+be read to its end first, which a live source does not have.
+
+Two results differ from FFmpeg's:
+
+- **Late audio that fits on one page.** The start is the first audio page's
+  granule position less the samples of the packets that end on it, and a page
+  that also ends the stream can state fewer samples than it holds (RFC 7845
+  sections 4.4 and 4.5). One page therefore cannot give both a late start and
+  a trimmed end: `ffprobe` reads FFmpeg's as starting at 0, with the padding as
+  audio. CoreAV puts the last packet on a page of its own. A last page cannot
+  trim an earlier page's packet either, so audio that fits in one packet (up
+  to 648 samples) is encoded with 960 samples of silence before it, which the
+  pre-skip covers (section 4.2). An empty packet in their place is not enough:
+  libopus decodes the next packet as the stream's first, but FFmpeg's own
+  decoder does not.
+- **The length of an MP4 source.** It is what the sample durations and the
+  edit list declare (ISO/IEC 14496-12 8.6.1.2 and 8.6.6). FFmpeg gives the
+  same for most files, a short last AAC or MP3 packet without an edit list
+  included. It encodes the last packet whole, up to a packet more, when the
+  file is fragmented, when the packet is Opus without an edit list, and when
+  the media edit follows an empty edit. When the media timescale cannot
+  state a whole packet (1,024 samples at 48 kHz in milliseconds), a last
+  duration less than a tick short of one is taken as a whole packet, rounded.
+  A last MP4 sample that is not one whole MP3 frame is refused, because its
+  duration then does not say which frame to cut.
+
+`Options::trim_last_packet` cuts the last packet for this output only. Opus in
+MP4 still takes the whole packet when no edit list ends inside it.
+
+`ffmpeg_ogg` compares complete files with the pinned FFmpeg: headers,
+comments, page flags and granule positions, packet counts and every
+`ffprobe` stream and format field except the writer's name and the sizes.
+Packet bytes are not compared, because the two builds of libopus can differ.
 
 ### Audio-only output bars
 
@@ -1310,12 +1380,35 @@ starts it:
 - The audio starts at the sample nearest S, at time 0.
 
 `Replacement::own_timeline` writes the edit list from these times instead of
-the source's. Decoding the video starts at the last keyframe that no kept
-frame precedes. Of AAC audio, only the packets the output's samples depend
-on are decoded; audio of the other codecs is decoded from its start. Either
-way it stops at the last sample the output needs, and the samples are the ones
-a decode of the whole stream has ([`audio-decode.md`](audio-decode.md), "Part
-of a stream").
+the source's, and writes it when the source has none, as FFmpeg does with
+any seek or limit.
+
+After a seek, `VideoStream::decode_start` picks the packet that decoding the
+video starts at: the last one that no kept frame precedes and that needs
+nothing decoded before it. A sync sample alone does not show that. An open
+GOP starts with an I picture that is marked as one, and pictures decoded
+after it and shown before it reference the GOP before. H.264 and HEVC
+decoding therefore starts at an IDR picture whose earlier parameter sets are
+all in the configuration record or repeated in its packet, AV1 at a sequence
+header with a shown key frame, VP9 at a key frame, and ProRes and Motion JPEG
+at any packet; without such a packet it starts at the first one. Without a
+seek it always starts at the first packet. A seek with more than 3,000
+packets to decode before its first kept frame is refused, because FFmpeg
+starts at any keyframe and is far faster there.
+
+FFmpeg leaves out the frames before the recovery point of a stream coded with
+intra refresh and no later IDR picture. CoreAV decodes them from the pictures
+before and keeps them.
+
+Of AAC audio, only the packets the output's samples depend on are decoded;
+audio of the other codecs is decoded from its start. Either way it stops at
+the last sample the output needs, and the samples are the ones a decode of
+the whole stream has ([`audio-decode.md`](audio-decode.md), "Part of a
+stream").
+
+Once a seek is under way, a decoding or encoding failure is a refusal (exit
+status 4) that reaches fallback, because FFmpeg conceals a frame it cannot
+decode and writes the file. An I/O error still fails.
 
 An output `-frames:v N` (or `-vframes N`) or an output `-t D` ends an MP4
 encode early, where the pinned FFmpeg ends it:

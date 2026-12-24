@@ -15,12 +15,13 @@ use crate::blocks::ModeInfo;
 use crate::error::{Error, Result};
 use crate::frame::get_relative_dist;
 use crate::mv::Mv;
-use crate::recon::{Planes, Reconstruction, Samples, inter, motion_vector_scaling, room};
+use crate::recon::{Planes, Reconstruction, Samples, Scratch, inter, motion_vector_scaling, room};
+use crate::stored::Area;
 use crate::tables::{
     BLOCK_8X8, COMPOUND_DIFFWTD, COMPOUND_DISTANCE, COMPOUND_INTRA, COMPOUND_WEDGE,
     GLOBAL_GLOBALMV, GLOBALMV, II_DC_PRED, II_H_PRED, II_V_PRED, INTRA_FRAME, LOCALWARP,
     MI_HEIGHT_LOG2, MI_SIZE, MI_WIDTH_LOG2, NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE, OBMC,
-    TRANSLATION,
+    SCALE_SUBPEL_BITS, TRANSLATION, WARPEDMODEL_PREC_BITS,
 };
 use crate::tile::{Block, at, block_height, block_width, plane_residual_size};
 
@@ -304,7 +305,7 @@ impl Reconstruction<'_> {
     /// `mv` scaled (7.11.3.3) and the interpolation filter `filter`.
     #[allow(clippy::too_many_arguments)]
     fn reference_prediction(
-        &self,
+        &mut self,
         plane: usize,
         ref_frame: i8,
         mv: Mv,
@@ -323,8 +324,14 @@ impl Reconstruction<'_> {
         let last_y = ((slot.frame_height as usize + sub_y) >> sub_y).saturating_sub(1);
         let bit_depth = self.bit_depth()?;
         let pred = room(pred, w * h);
+        let Scratch { views, window, .. } = &mut *self.scratch;
+        let view = usize::try_from(ref_frame)
+            .ok()
+            .and_then(|r| views.get_mut(r.checked_sub(1)?))
+            .ok_or(READ_ERROR)?;
+        let last = (last_x, last_y);
         let done = if let Some(params) = warp {
-            let block = WarpBlock {
+            let mut block = WarpBlock {
                 params,
                 x,
                 y,
@@ -336,7 +343,11 @@ impl Reconstruction<'_> {
                 last_y,
                 compound,
             };
-            match (&*self.samples, &*reference.stored.samples) {
+            let found = view.find(plane, sub_y, last, || warp_area(&block), window)?;
+            block.params[0] -= (found.x as i64) << (WARPEDMODEL_PREC_BITS + sub_x);
+            block.params[1] -= (found.y as i64) << (WARPEDMODEL_PREC_BITS + sub_y);
+            (block.last_x, block.last_y) = (found.last_x, found.last_y);
+            match (&*self.samples, found.samples) {
                 (Samples::Eight(_), Samples::Eight(from)) => {
                     warped(from, plane, &block, bit_depth, pred)
                 }
@@ -354,7 +365,7 @@ impl Reconstruction<'_> {
                 (x, y),
                 mv,
             );
-            let block = InterBlock {
+            let mut block = InterBlock {
                 x: start_x,
                 y: start_y,
                 x_step,
@@ -366,7 +377,11 @@ impl Reconstruction<'_> {
                 filter,
                 compound,
             };
-            match (&*self.samples, &*reference.stored.samples) {
+            let found = view.find(plane, sub_y, last, || Some(inter_area(&block)), window)?;
+            block.x -= (found.x as i64) << SCALE_SUBPEL_BITS;
+            block.y -= (found.y as i64) << SCALE_SUBPEL_BITS;
+            (block.last_x, block.last_y) = (found.last_x, found.last_y);
+            match (&*self.samples, found.samples) {
                 (Samples::Eight(_), Samples::Eight(from)) => {
                     prediction(from, plane, &block, bit_depth, pred)
                 }
@@ -512,6 +527,53 @@ impl Reconstruction<'_> {
         };
         done.ok_or(MASK_ERROR)
     }
+}
+
+/// The samples from `first` to `last` of a prediction, which repeats those at
+/// 0 and `end` past them.
+fn clamped(first: i64, last: i64, end: usize) -> (usize, usize) {
+    let clamp = |v: i64| v.clamp(0, end as i64) as usize;
+    (clamp(first), clamp(last))
+}
+
+/// The samples of the reference the block inter prediction process
+/// (7.11.3.4) of `block` reads.
+fn inter_area(block: &InterBlock) -> Area {
+    let whole = |v: i64| v >> SCALE_SUBPEL_BITS;
+    let last_col = block.x + block.x_step * (block.w as i64 - 1);
+    let last_row = (block.y & ((1 << SCALE_SUBPEL_BITS) - 1)) + block.y_step * (block.h as i64 - 1);
+    let (x0, x1) = clamped(whole(block.x) - 3, whole(last_col) + 4, block.last_x);
+    let (y0, y1) = clamped(
+        whole(block.y) - 3,
+        whole(block.y) + whole(last_row) + 4,
+        block.last_y,
+    );
+    Area { x0, x1, y0, y1 }
+}
+
+/// The samples of the reference the block warp process (7.11.3.5) of
+/// `block` reads. The position of an 8x8 section is linear in its place in
+/// the block, so its extremes are at the corners.
+fn warp_area(block: &WarpBlock) -> Option<Area> {
+    let p = &block.params;
+    let (sub_x, sub_y) = (u32::from(block.sub_x), u32::from(block.sub_y));
+    let ends = |start: usize, len: usize| [start + 4, start + ((len - 1) & !7) + 4];
+    let center = |x: usize, y: usize| {
+        let (x, y) = ((x as i64) << sub_x, (y as i64) << sub_y);
+        let col = (p[2] * x + p[3] * y + p[0]) >> sub_x;
+        let row = (p[4] * x + p[5] * y + p[1]) >> sub_y;
+        (col >> WARPEDMODEL_PREC_BITS, row >> WARPEDMODEL_PREC_BITS)
+    };
+    let corners = ends(block.y, block.h)
+        .into_iter()
+        .flat_map(|y| ends(block.x, block.w).map(|x| center(x, y)));
+    let (min_x, max_x, min_y, max_y) = corners.fold(None, |found, (x, y)| {
+        let (x0, x1, y0, y1) = found.unwrap_or((x, x, y, y));
+        Some((x0.min(x), x1.max(x), y0.min(y), y1.max(y)))
+    })?;
+    let (x0, x1) = clamped(min_x - 7, max_x + 7, block.last_x);
+    let (y0, y1) = clamped(min_y - 7, max_y + 7, block.last_y);
+    Some(Area { x0, x1, y0, y1 })
 }
 
 /// Sets `pred` to the block inter prediction (7.11.3.4) of `block` from

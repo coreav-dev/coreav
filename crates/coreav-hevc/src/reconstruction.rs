@@ -50,6 +50,7 @@ pub struct InterStats {
     /// Prediction units applying at least one nondefault effective weight or offset.
     pub weighted_units: u64,
     /// Component samples differing from the same prediction without explicit weights.
+    /// Counted only with debug assertions; otherwise zero.
     pub weighted_changed_samples: [u64; 3],
     /// Prediction units with fractional luma displacement in an active list.
     pub fractional_luma_units: u64,
@@ -66,6 +67,7 @@ pub struct InterStats {
     /// Eligible luma edge segments indexed by boundary strength zero, one or two.
     pub boundary_strengths: [u64; 3],
     /// Changed deblocking samples indexed by boundary strength, then component.
+    /// Counted only with debug assertions; otherwise zero.
     pub boundary_changed_samples: [[u64; 3]; 3],
 }
 

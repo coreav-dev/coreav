@@ -95,15 +95,7 @@ pub(crate) fn postfilter(
     blocks: &FrameBlocks,
     samples: Samples,
 ) -> Result<Samples> {
-    let c = &seq.color;
-    let f = Frame {
-        hdr,
-        blocks,
-        bit_depth: BitDepth::from_bits(c.bit_depth).ok_or(Error::Invalid("BitDepth"))?,
-        sub_x: usize::from(c.subsampling_x),
-        sub_y: usize::from(c.subsampling_y),
-        num_planes: c.num_planes(),
-    };
+    let f = Frame::new(seq, hdr, blocks)?;
     Ok(match samples {
         Samples::Eight(planes) => Samples::Eight(f.filter(planes)?),
         Samples::High(planes) => Samples::High(f.filter(planes)?),
@@ -111,6 +103,7 @@ pub(crate) fn postfilter(
 }
 
 /// What the filters read of a frame.
+#[derive(Clone, Copy)]
 struct Frame<'a> {
     hdr: &'a FrameHeader,
     blocks: &'a FrameBlocks,
@@ -118,6 +111,7 @@ struct Frame<'a> {
     sub_x: usize,
     sub_y: usize,
     num_planes: usize,
+    buffers: BufferRows,
 }
 
 const GRAIN_ERROR: Error = Error::Invalid("film grain synthesis reads samples outside the frame");
@@ -129,16 +123,30 @@ const FILTER_ERROR: Error = Error::Invalid("an in-loop filter reads samples outs
 const STRIPE_HEIGHT: usize = 64;
 const STRIPE_OFFSET: usize = 8;
 
-impl Frame<'_> {
+impl<'a> Frame<'a> {
+    fn new(seq: &SequenceHeader, hdr: &'a FrameHeader, blocks: &'a FrameBlocks) -> Result<Self> {
+        let c = &seq.color;
+        Ok(Frame {
+            hdr,
+            blocks,
+            bit_depth: BitDepth::from_bits(c.bit_depth).ok_or(Error::Invalid("BitDepth"))?,
+            sub_x: usize::from(c.subsampling_x),
+            sub_y: usize::from(c.subsampling_y),
+            num_planes: c.num_planes(),
+            buffers: BufferRows::new(seq, hdr),
+        })
+    }
+
     fn filter<P: Pixel>(&self, curr: Planes<P>) -> Result<Planes<P>> {
         #[cfg(test)]
-        let at_once = FilterRows::new(self, curr.clone())?.finish()?;
-        let mut rows = FilterRows::new(self, curr)?;
+        let at_once = self.whole(curr.clone())?;
+        let mut curr = curr;
+        let mut rows = FilterRows::new(*self, &curr)?;
         let (mi_rows, _) = self.blocks.mi_dims();
         for end in (0..mi_rows).step_by(16).skip(1) {
-            rows.advance(end)?;
+            rows.advance(&mut curr, end)?;
         }
-        let filtered = rows.finish()?;
+        let filtered = rows.finish(curr)?;
         #[cfg(test)]
         assert!(filtered == at_once, "filtering by rows changes the frame");
         Ok(filtered)
@@ -150,6 +158,12 @@ impl Frame<'_> {
         } else {
             (0, 0)
         }
+    }
+
+    /// Whether the loop filter process (7.14) runs.
+    fn deblocks(&self) -> bool {
+        let level = self.hdr.loop_filter.level;
+        level[0] != 0 || level[1] != 0
     }
 
     /// The upscaling process (7.16) of the rows `rows` of `plane` of `frame`
@@ -593,11 +607,10 @@ struct Units {
 /// one: deblocking the next superblock row changes at most the 6 luma or 2
 /// chroma rows above it, and CDEF reads 2 rows below those it filters. A
 /// stripe of loop restoration ends there, and reads 2 rows below as well.
+/// `curr` of its methods is `CurrFrame`, whose first rows are already
+/// `CdefFrame`, and without superres `LrFrame`.
 struct FilterRows<'a, P> {
-    f: &'a Frame<'a>,
-    /// `CurrFrame`, whose first rows are already `CdefFrame`, and without
-    /// superres `LrFrame`.
-    curr: Planes<P>,
+    f: Frame<'a>,
     /// `UpscaledCdefFrame`, whose first stripes are already `LrFrame`, with
     /// superres.
     upscaled: Option<Planes<P>>,
@@ -627,15 +640,59 @@ const EDGE_ROWS: usize = 4;
 /// the 8 the one before it kept back, and 2 on each side.
 const BAND_ROWS: usize = 76;
 
-/// At least as many luma rows as the buffers of [`FilterRows`] hold in the
-/// filtering of a frame `rows` luma rows high, a multiple of 64.
-pub(crate) fn buffered_rows(rows: u64) -> u64 {
-    // Chroma rows count twice when they are half as many.
-    2 * (2 * BAND_ROWS as u64 + rows / STRIPE_HEIGHT as u64 * EDGE_ROWS as u64)
+/// How many rows of each plane `band`, `edges` and `stripe` have room for.
+#[derive(Clone, Copy)]
+struct BufferRows {
+    band: usize,
+    edges: usize,
+    stripe: usize,
+}
+
+impl BufferRows {
+    /// Room only for what the filters of the frame use. CDEF filters no
+    /// block when `read_cdef` reads none (5.11.56).
+    fn new(seq: &SequenceHeader, hdr: &FrameHeader) -> BufferRows {
+        let cdef = seq.enable_cdef && !hdr.coded_lossless && !hdr.allow_intrabc;
+        let restored = hdr
+            .loop_restoration
+            .types
+            .iter()
+            .any(|&t| t != RestorationType::None);
+        let stripes = (hdr.size.mi_rows as usize * MI_SIZE).div_ceil(STRIPE_HEIGHT);
+        BufferRows {
+            band: if cdef { BAND_ROWS } else { 0 },
+            edges: if restored { stripes * EDGE_ROWS } else { 0 },
+            stripe: if restored { BAND_ROWS } else { 0 },
+        }
+    }
+}
+
+/// The bytes the in-loop filters of a frame allocate: the rows they buffer,
+/// the restoration units and the upscaled frame.
+pub(crate) fn filter_bytes(seq: &SequenceHeader, hdr: &FrameHeader) -> u64 {
+    let rows = BufferRows::new(seq, hdr);
+    let upscaled = if hdr.size.use_superres {
+        Samples::bytes_for(seq, hdr)
+    } else {
+        0
+    };
+    let sub = (
+        usize::from(seq.color.subsampling_x),
+        usize::from(seq.color.subsampling_y),
+    );
+    let units: usize = (0..seq.color.num_planes())
+        .filter(|&plane| at(&hdr.loop_restoration.types, plane) != RestorationType::None)
+        .map(|plane| restoration_units(hdr, plane, if plane == 0 { (0, 0) } else { sub }))
+        .map(|(rows, cols)| rows * cols)
+        .sum();
+    Samples::row_bytes(seq, hdr)
+        .saturating_mul((rows.band + rows.edges + rows.stripe) as u64)
+        .saturating_add((units * size_of::<LrUnit>()) as u64)
+        .saturating_add(upscaled)
 }
 
 impl<'a, P: Pixel> FilterRows<'a, P> {
-    fn new(f: &'a Frame<'a>, curr: Planes<P>) -> Result<Self> {
+    fn new(f: Frame<'a>, curr: &Planes<P>) -> Result<Self> {
         let size = &f.hdr.size;
         let upscaled = if size.use_superres {
             let aligned = (size.upscaled_width as usize).next_multiple_of(64);
@@ -658,15 +715,12 @@ impl<'a, P: Pixel> FilterRows<'a, P> {
                 });
             }
         }
-        let filtered = upscaled.as_ref().unwrap_or(&curr);
-        let restored = units.iter().any(Option::is_some);
-        let edge_rows = at(&filtered.sizes(), 0).1 / STRIPE_HEIGHT * EDGE_ROWS;
+        let filtered = upscaled.as_ref().unwrap_or(curr);
         Ok(FilterRows {
             f,
-            band: Band::new(&curr, BAND_ROWS)?,
-            edges: Band::new(filtered, if restored { edge_rows } else { 0 })?,
-            stripe: Band::new(filtered, BAND_ROWS)?,
-            curr,
+            band: Band::new(curr, f.buffers.band)?,
+            edges: Band::new(filtered, f.buffers.edges)?,
+            stripe: Band::new(filtered, f.buffers.stripe)?,
             upscaled,
             units,
             deblocked: 0,
@@ -678,23 +732,24 @@ impl<'a, P: Pixel> FilterRows<'a, P> {
 
     /// Filters what the first `end` 4x4 rows allow, a multiple of 16 unless
     /// they are all of the frame's.
-    fn advance(&mut self, end: usize) -> Result<()> {
+    fn advance(&mut self, curr: &mut Planes<P>, end: usize) -> Result<()> {
         let (mi_rows, _) = self.f.blocks.mi_dims();
-        self.deblock(end)?;
+        self.deblock(curr, end)?;
         while (self.stripe_edges + 1) * STRIPE_HEIGHT <= end * MI_SIZE {
-            self.save_edges()?;
+            self.save_edges(curr)?;
         }
         let start = self.cdef;
-        self.cdef_rows(if end == mi_rows {
+        let cdef_end = if end == mi_rows {
             end
         } else {
             end - STRIPE_OFFSET / MI_SIZE
-        })?;
-        self.upscale(start)?;
+        };
+        self.cdef_rows(curr, cdef_end)?;
+        self.upscale(curr, start)?;
         let stripes = (self.cdef * MI_SIZE + STRIPE_OFFSET).div_ceil(STRIPE_HEIGHT);
         while self.stripes < stripes {
             for plane in 0..self.f.num_planes {
-                self.restore(plane)?;
+                self.restore(curr, plane)?;
             }
             self.stripes += 1;
         }
@@ -702,25 +757,25 @@ impl<'a, P: Pixel> FilterRows<'a, P> {
     }
 
     /// `LrFrame`, once every row is filtered.
-    fn finish(mut self) -> Result<Planes<P>> {
+    fn finish(mut self, mut curr: Planes<P>) -> Result<Planes<P>> {
         let (mi_rows, _) = self.f.blocks.mi_dims();
-        self.advance(mi_rows)?;
-        Ok(self.upscaled.unwrap_or(self.curr))
+        self.advance(&mut curr, mi_rows)?;
+        Ok(self.upscaled.unwrap_or(curr))
     }
 
     /// The loop filter process (7.14) up to the 4x4 row `end`. An edge
     /// between two rows changes only samples of the two transform blocks it
     /// divides, so the rows below need not be there.
-    fn deblock(&mut self, end: usize) -> Result<()> {
+    fn deblock(&mut self, curr: &mut Planes<P>, end: usize) -> Result<()> {
         let rows = self.deblocked..end;
         self.deblocked = end;
-        let level = self.f.hdr.loop_filter.level;
-        if level[0] == 0 && level[1] == 0 {
+        if !self.f.deblocks() {
             return Ok(());
         }
+        let level = self.f.hdr.loop_filter.level;
         for plane in 0..self.f.num_planes {
             if plane == 0 || at(&level, 1 + plane) != 0 {
-                let mut view = self.curr.plane_mut(plane).ok_or(FILTER_ERROR)?;
+                let mut view = curr.plane_mut(plane).ok_or(FILTER_ERROR)?;
                 for pass in [Pass::Vertical, Pass::Horizontal] {
                     self.f
                         .loop_filter_plane(&mut view, plane, pass, rows.clone())?;
@@ -732,7 +787,7 @@ impl<'a, P: Pixel> FilterRows<'a, P> {
 
     /// Keeps the deblocked rows around the start of the next stripe that has
     /// none kept, before CDEF changes them.
-    fn save_edges(&mut self) -> Result<()> {
+    fn save_edges(&mut self, curr: &Planes<P>) -> Result<()> {
         self.stripe_edges += 1;
         let start = self.stripe_edges * STRIPE_HEIGHT - STRIPE_OFFSET;
         for plane in 0..self.f.num_planes {
@@ -743,16 +798,16 @@ impl<'a, P: Pixel> FilterRows<'a, P> {
             let rows = first..first + EDGE_ROWS;
             if self.f.hdr.size.use_superres {
                 let mut dst = self.edges.push_zeros(plane, EDGE_ROWS)?;
-                self.f.upscale(&self.curr, plane, rows, &mut dst)?;
+                self.f.upscale(curr, plane, rows, &mut dst)?;
             } else {
-                self.edges.push(plane, self.curr.rows(plane, rows))?;
+                self.edges.push(plane, curr.rows(plane, rows))?;
             }
         }
         Ok(())
     }
 
     /// The CDEF process (7.15) up to the 4x4 row `end`.
-    fn cdef_rows(&mut self, end: usize) -> Result<()> {
+    fn cdef_rows(&mut self, curr: &mut Planes<P>, end: usize) -> Result<()> {
         let (mi_rows, mi_cols) = self.f.blocks.mi_dims();
         let rows = self.cdef..end.max(self.cdef);
         self.cdef = rows.end;
@@ -769,7 +824,7 @@ impl<'a, P: Pixel> FilterRows<'a, P> {
             let row = |mi_row: usize| (mi_row * MI_SIZE) >> sub_y;
             self.band.start(plane, row(rows.start).saturating_sub(2));
             let new = self.band.end(plane)..(row(rows.end) + 2).min(row(mi_rows));
-            self.band.push(plane, self.curr.rows(plane, new))?;
+            self.band.push(plane, curr.rows(plane, new))?;
         }
         for r in rows.step_by(2) {
             for c64 in (0..mi_cols).step_by(16) {
@@ -778,8 +833,7 @@ impl<'a, P: Pixel> FilterRows<'a, P> {
                     continue;
                 };
                 for c in (c64..mi_cols.min(c64 + 16)).step_by(2) {
-                    self.f
-                        .cdef_block(&self.band, &mut self.curr, blocks, r, c, idx)?;
+                    self.f.cdef_block(&self.band, curr, blocks, r, c, idx)?;
                 }
             }
         }
@@ -788,7 +842,7 @@ impl<'a, P: Pixel> FilterRows<'a, P> {
 
     /// The upscaling process (7.16) of the rows CDEF is done with, from the
     /// 4x4 row `start`.
-    fn upscale(&mut self, start: usize) -> Result<()> {
+    fn upscale(&mut self, curr: &Planes<P>, start: usize) -> Result<()> {
         let Some(upscaled) = &mut self.upscaled else {
             return Ok(());
         };
@@ -798,7 +852,7 @@ impl<'a, P: Pixel> FilterRows<'a, P> {
             let row = |mi_row: usize| ((mi_row * MI_SIZE) >> sub_y).min(height);
             let rows = row(start)..row(self.cdef);
             let mut dst = upscaled.band_mut(plane, rows.clone()).ok_or(FILTER_ERROR)?;
-            self.f.upscale(&self.curr, plane, rows, &mut dst)?;
+            self.f.upscale(curr, plane, rows, &mut dst)?;
         }
         Ok(())
     }
@@ -806,7 +860,7 @@ impl<'a, P: Pixel> FilterRows<'a, P> {
     /// The loop restoration process (7.17) of the next stripe of `plane`:
     /// the loop restore block process (7.17.1) of every 4x4 block, run at
     /// once on those that share a unit.
-    fn restore(&mut self, plane: usize) -> Result<()> {
+    fn restore(&mut self, curr: &mut Planes<P>, plane: usize) -> Result<()> {
         let Some(Some(units)) = self.units.get(plane) else {
             return Ok(());
         };
@@ -831,7 +885,7 @@ impl<'a, P: Pixel> FilterRows<'a, P> {
         if rows.is_empty() || !units_of_row.iter().any(restores) {
             return Ok(());
         }
-        let frame = self.upscaled.as_mut().unwrap_or(&mut self.curr);
+        let frame = self.upscaled.as_mut().unwrap_or(curr);
         let above = if self.stripes == 0 { 0 } else { EDGE_ROWS / 2 };
         let below = (height - rows.end).min(EDGE_ROWS / 2);
         let edge = |stripe: usize| (stripe - 1) * EDGE_ROWS;
@@ -898,5 +952,202 @@ impl<'a, P: Pixel> FilterRows<'a, P> {
             }
         }
         Ok(())
+    }
+}
+
+/// The in-loop filters of a frame run behind its reconstruction, superblock
+/// row by superblock row.
+pub(crate) enum RowFilter<'a> {
+    Eight(Behind<'a, u8>),
+    High(Behind<'a, u16>),
+}
+
+impl<'a> RowFilter<'a> {
+    pub(crate) fn new(
+        seq: &SequenceHeader,
+        hdr: &'a FrameHeader,
+        blocks: &'a FrameBlocks,
+        samples: &Samples,
+    ) -> Result<Self> {
+        let f = Frame::new(seq, hdr, blocks)?;
+        Ok(match samples {
+            Samples::Eight(planes) => RowFilter::Eight(Behind::new(f, planes)?),
+            Samples::High(planes) => RowFilter::High(Behind::new(f, planes)?),
+        })
+    }
+
+    /// Filters what the first `end` 4x4 rows of `samples`, the ones
+    /// reconstructed, allow, and returns how many luma rows are final. The
+    /// last row keeps the samples the next superblock row predicts from.
+    pub(crate) fn advance(&mut self, samples: &mut Samples, end: usize) -> Result<usize> {
+        match (self, samples) {
+            (RowFilter::Eight(f), Samples::Eight(planes)) => f.advance(planes, end),
+            (RowFilter::High(f), Samples::High(planes)) => f.advance(planes, end),
+            _ => Err(FILTER_ERROR),
+        }
+    }
+
+    /// A copy of the final luma rows `rows` and the chroma rows beside them.
+    pub(crate) fn copy_rows(&self, samples: &Samples, rows: Range<usize>) -> Result<Samples> {
+        match (self, samples) {
+            (RowFilter::Eight(f), Samples::Eight(planes)) => {
+                Ok(Samples::Eight(f.copy_rows(planes, rows)?))
+            }
+            (RowFilter::High(f), Samples::High(planes)) => {
+                Ok(Samples::High(f.copy_rows(planes, rows)?))
+            }
+            _ => Err(FILTER_ERROR),
+        }
+    }
+
+    /// `LrFrame`, once every row is reconstructed.
+    pub(crate) fn finish(self, samples: Samples) -> Result<Samples> {
+        match (self, samples) {
+            (RowFilter::Eight(f), Samples::Eight(planes)) => Ok(Samples::Eight(f.finish(planes)?)),
+            (RowFilter::High(f), Samples::High(planes)) => Ok(Samples::High(f.finish(planes)?)),
+            _ => Err(FILTER_ERROR),
+        }
+    }
+}
+
+/// [`FilterRows`] behind reconstruction. Intra prediction (7.11.2) reads the
+/// last row of the superblock row above from before the loop filter, which
+/// changes that row, so between two calls the frame holds the row as it was
+/// reconstructed and `kept` the deblocked one.
+pub(crate) struct Behind<'a, P> {
+    rows: FilterRows<'a, P>,
+    /// The 4x4 rows filtered.
+    end: usize,
+    /// One row of each plane, or nothing while no row is kept.
+    kept: [Vec<P>; 3],
+}
+
+impl<'a, P: Pixel> Behind<'a, P> {
+    fn new(f: Frame<'a>, curr: &Planes<P>) -> Result<Self> {
+        Ok(Behind {
+            rows: FilterRows::new(f, curr)?,
+            end: 0,
+            kept: Default::default(),
+        })
+    }
+
+    /// Exchanges `kept` with the rows it was taken from, when it holds any.
+    fn swap_kept(&mut self, curr: &mut Planes<P>) -> Result<()> {
+        for (plane, kept) in self.kept.iter_mut().enumerate() {
+            if kept.is_empty() {
+                continue;
+            }
+            let sub_y = self.rows.f.subsampling(plane).1;
+            let y = ((self.end * MI_SIZE) >> sub_y) - 1;
+            let row = curr.row_mut(plane, y).ok_or(FILTER_ERROR)?;
+            if row.len() != kept.len() {
+                return Err(FILTER_ERROR);
+            }
+            row.swap_with_slice(kept);
+        }
+        Ok(())
+    }
+
+    fn advance(&mut self, curr: &mut Planes<P>, end: usize) -> Result<usize> {
+        self.swap_kept(curr)?;
+        let start = core::mem::replace(&mut self.end, end);
+        let (mi_rows, _) = self.rows.f.blocks.mi_dims();
+        let keep = end < mi_rows && self.rows.f.deblocks();
+        for (plane, kept) in self.kept.iter_mut().enumerate() {
+            kept.clear();
+            if keep && plane < self.rows.f.num_planes {
+                let y = ((end * MI_SIZE) >> self.rows.f.subsampling(plane).1) - 1;
+                let row = curr.rows(plane, y..y + 1).ok_or(FILTER_ERROR)?;
+                kept.try_reserve_exact(row.len())
+                    .map_err(|_| Error::Limit(LimitKind::Memory))?;
+                kept.extend_from_slice(row);
+            }
+        }
+        for step in (start..end).step_by(16).skip(1).chain([end]) {
+            self.rows.advance(curr, step)?;
+        }
+        self.swap_kept(curr)?;
+        Ok(self.rows.cdef * MI_SIZE)
+    }
+
+    fn copy_rows(&self, curr: &Planes<P>, rows: Range<usize>) -> Result<Planes<P>> {
+        let frame = self.rows.upscaled.as_ref().unwrap_or(curr);
+        frame.copy_rows(std::array::from_fn(|plane| {
+            let sub_y = self.rows.f.subsampling(plane).1;
+            rows.start >> sub_y..rows.end >> sub_y
+        }))
+    }
+
+    fn finish(mut self, mut curr: Planes<P>) -> Result<Planes<P>> {
+        let (mi_rows, _) = self.rows.f.blocks.mi_dims();
+        if self.end < mi_rows {
+            self.advance(&mut curr, mi_rows)?;
+        }
+        Ok(self.rows.upscaled.unwrap_or(curr))
+    }
+}
+
+#[cfg(test)]
+mod whole;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::frame_bytes;
+    use crate::tile::tests::random_streams::frames;
+
+    fn allocated<P: Pixel>(f: &Frame<'_>, planes: Planes<P>) -> u64 {
+        let rows = FilterRows::new(*f, &planes).unwrap();
+        let buffered: usize = [&rows.band, &rows.edges, &rows.stripe]
+            .iter()
+            .flat_map(|b| &b.data)
+            .map(|d| d.capacity() * size_of::<P>())
+            .sum();
+        let units = rows.units.iter().flatten();
+        let units: usize = units.map(|u| u.units.capacity()).sum();
+        (buffered + units * size_of::<LrUnit>()) as u64 + rows.upscaled.map_or(0, |u| u.bytes())
+    }
+
+    #[test]
+    fn the_budget_covers_the_filters_and_the_grain_copy() {
+        let (mut none, mut buffered, mut upscaled, mut grained) = (0, 0, 0, 0);
+        let mut kept_rows = 0;
+        for frame in frames(21, 200) {
+            let (seq, hdr) = (&frame.seq, &frame.hdr);
+            let sub = (
+                usize::from(seq.color.subsampling_x),
+                usize::from(seq.color.subsampling_y),
+            );
+            let blocks = FrameBlocks::new(hdr, sub).unwrap();
+            let f = Frame::new(seq, hdr, &blocks).unwrap();
+            let samples = Samples::new(seq, hdr).unwrap();
+            let own = samples.bytes();
+            let filters = match samples {
+                Samples::Eight(planes) => allocated(&f, planes),
+                Samples::High(planes) => allocated(&f, planes),
+            };
+            assert!(filter_bytes(seq, hdr) >= filters);
+            let mut samples = Samples::new(seq, hdr).unwrap();
+            let mut behind = RowFilter::new(seq, hdr, &blocks, &samples).unwrap();
+            if hdr.size.mi_rows > 16 {
+                behind.advance(&mut samples, 16).unwrap();
+            }
+            let kept = match &behind {
+                RowFilter::Eight(f) => f.kept.iter().map(Vec::capacity).sum::<usize>(),
+                RowFilter::High(f) => 2 * f.kept.iter().map(Vec::capacity).sum::<usize>(),
+            };
+            assert!(Samples::row_bytes(seq, hdr) >= kept as u64);
+            kept_rows += usize::from(kept > 0);
+            let charged = frame_bytes(seq, hdr);
+            assert!(charged >= own + filters, "{charged} {own} {filters}");
+            none += usize::from(filter_bytes(seq, hdr) == 0);
+            buffered += usize::from(filters > 0);
+            upscaled += usize::from(hdr.size.use_superres);
+            if seq.film_grain_params_present {
+                grained += 1;
+                assert!(charged >= 2 * own);
+            }
+        }
+        assert!(none > 0 && buffered > 0 && upscaled > 0 && grained > 0 && kept_rows > 0);
     }
 }

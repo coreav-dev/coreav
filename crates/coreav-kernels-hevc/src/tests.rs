@@ -1078,3 +1078,27 @@ fn sample_and_residual_extremes_never_wrap() {
         }
     }
 }
+
+#[test]
+fn intra_references_above_the_depth_do_not_panic() -> Result<(), Error> {
+    for bits in [8, 10] {
+        for n in [4, 8, 16, 32] {
+            for mode in 0..35 {
+                for component in [Component::Luma, Component::Chroma] {
+                    for refs in [
+                        vec![Some(u16::MAX); 4 * n + 1],
+                        (0..4 * n + 1)
+                            .map(|i| (i % 5 != 0).then_some((i * 40_503) as u16))
+                            .collect(),
+                    ] {
+                        match predict(bits, n, mode, component, true, &refs) {
+                            Err(Error::Sample) if cfg!(debug_assertions) => {}
+                            result => drop(result?),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}

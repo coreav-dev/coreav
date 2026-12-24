@@ -234,6 +234,86 @@ fn limits_past_the_end_keep_the_end_of_the_source_edit() {
     }
 }
 
+/// The first frame presented starts an open GOP: the frames before it in the
+/// edit are references of the ones after it.
+#[test]
+fn limits_after_a_leading_edit_in_an_open_gop_match_the_pinned_ffmpeg() {
+    let fixture = Fixture::new("encode-limits-open");
+    let dir = &fixture.0;
+    let video = "testsrc2=size=64x48:rate=30000/1001:duration=2";
+    let open = "open-gop=1:keyint=5:min-keyint=5:bframes=3:scenecut=0";
+    let coded = ["-c:v", "libx264", "-x264-params", open, "open.mp4"];
+    ffmpeg(&[&["-f", "lavfi", "-i", video], &coded[..]].concat(), dir);
+    let mut source = std::fs::read(dir.join("open.mp4")).unwrap();
+    let elst = source.windows(4).position(|kind| kind == b"elst").unwrap();
+    let field = |at: usize| u32::from_be_bytes(source[at..at + 4].try_into().unwrap());
+    let (duration, start) = (field(elst + 12), field(elst + 16));
+    assert_eq!((duration, start), (60 * 1001, 2 * 1001));
+    let cut = 15 * 1001;
+    source[elst + 12..elst + 16].copy_from_slice(&(duration - cut).to_be_bytes());
+    source[elst + 16..elst + 20].copy_from_slice(&(start + cut).to_be_bytes());
+    std::fs::write(dir.join("edited.mp4"), source).unwrap();
+    let limits: [&[&str]; 3] = [&["-t", "1.3"], &["-frames:v", "4"], &["-t", "9"]];
+    for options in limits {
+        let options = [&["-an"], options].concat();
+        let result = native(dir, &[], "edited.mp4", &options, "native.mp4");
+        assert!(result.status.success(), "{options:?}: {result:?}");
+        ffmpeg(
+            &[&["-i", "edited.mp4"], &options[..], &["oracle.mp4"]].concat(),
+            dir,
+        );
+        assert_eq!(
+            observed(dir, "native.mp4"),
+            observed(dir, "oracle.mp4"),
+            "{options:?}"
+        );
+    }
+}
+
+/// FFmpeg writes an edit list with every limit, also one that cuts nothing
+/// and from a source without one.
+#[test]
+fn limits_on_a_source_without_an_edit_list_write_the_edit_ffmpeg_writes() {
+    let fixture = Fixture::new("encode-limits-no-edit");
+    let dir = &fixture.0;
+    let video = "testsrc2=size=64x48:rate=10:duration=2";
+    let coded = ["-c:v", "libx264", "-bf", "0", "-use_editlist", "0"];
+    let input = ["-f", "lavfi", "-i", video];
+    ffmpeg(&[&input, &coded[..], &["plain.mp4"]].concat(), dir);
+    assert_eq!(
+        movie_timing(&dir.join("plain.mp4")),
+        ["movie 2/1", "track 2/1"]
+    );
+    let limits: [(&[&str], &str); 3] = [
+        (&["-frames:v", "2"], "1/5"),
+        (&["-preset", "ultrafast", "-t", "4"], "2/1"),
+        (&["-frames:v", "99", "-preset", "ultrafast"], "2/1"),
+    ];
+    for (options, end) in limits {
+        let options = [&["-an"], options].concat();
+        let result = native(dir, &[], "plain.mp4", &options, "native.mp4");
+        assert!(result.status.success(), "{options:?}: {result:?}");
+        ffmpeg(
+            &[&["-i", "plain.mp4"], &options[..], &["oracle.mp4"]].concat(),
+            dir,
+        );
+        assert_eq!(
+            observed(dir, "native.mp4"),
+            observed(dir, "oracle.mp4"),
+            "{options:?}"
+        );
+        assert_eq!(
+            movie_timing(&dir.join("native.mp4")),
+            [
+                format!("movie {end}"),
+                format!("track {end}"),
+                format!("edit {end} from 0/1")
+            ],
+            "{options:?}"
+        );
+    }
+}
+
 #[test]
 fn unlimited_encodes_keep_their_decode_times() {
     let fixture = fixture("unlimited");

@@ -35,6 +35,7 @@ mod jpeg;
 mod mkv;
 mod mp4;
 mod png;
+mod restart;
 mod select;
 mod skip;
 
@@ -625,29 +626,6 @@ impl VideoStream {
     /// (Matroska header stripping); empty otherwise.
     pub fn prefix(&self) -> &[u8] {
         &self.prefix
-    }
-
-    /// The packet, in decode order, a decoder may start at and still return
-    /// every presented frame: the last keyframe at or before the first
-    /// presented packet that no presented frame precedes. The first packet
-    /// when there is none, or when parameter sets change between packets,
-    /// which a later start would miss.
-    pub fn first_needed(&self) -> usize {
-        let presented = || self.packets.iter().filter(|p| p.presented);
-        let (Some(first), Some(earliest)) = (
-            self.packets.iter().position(|p| p.presented),
-            presented().map(|p| p.pts).min(),
-        ) else {
-            return 0;
-        };
-        if !self.in_band.before.is_empty() {
-            return 0;
-        }
-        self.packets
-            .iter()
-            .take(first + 1)
-            .rposition(|p| p.keyframe && p.pts <= earliest)
-            .unwrap_or(0)
     }
 
     /// Reads packet `index`'s bytes as a decoder takes them, the stripped

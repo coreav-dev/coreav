@@ -83,6 +83,10 @@ const PACE_POLL: Duration = Duration::from_millis(1);
 const ENCODER_FRAMES: u64 = 128;
 const ENCODER_FRAMES_PER_THREAD: u64 = 16;
 const ENCODER_FIXED_BYTES: u64 = 1 << 30;
+/// Most packets decoded before the first frame a seek keeps. FFmpeg starts
+/// at any keyframe, so it is far faster on a file without closer pictures
+/// that decoding can start at.
+const MAX_PREROLL: usize = 3_000;
 /// The encoder's address space is at most this many times the decode
 /// budget, and at most half the host's memory.
 const ENCODER_BUDGET_TIMES: u64 = 4;
@@ -621,6 +625,7 @@ fn execute<S: Source, W: Write>(
         return Err(unsupported(format!("the video stream has {warning}")));
     }
     let mut video_end = None;
+    let mut first = 0;
     let prepared = match mode {
         VideoMode::H264 => {
             let mut presented = Presented::of(&video)?;
@@ -663,6 +668,15 @@ fn execute<S: Source, W: Write>(
             if part {
                 seek(&mut video, &presented, start)?;
                 presented = Presented::of(&video)?;
+            }
+            if options.start.is_some() {
+                first = video.decode_start(&mut source)?;
+                let wanted = video.packets.iter().position(|p| p.presented);
+                if wanted.is_some_and(|wanted| wanted - first > MAX_PREROLL) {
+                    return Err(unsupported(
+                        "a seek too far after the last picture that decoding can start at",
+                    ));
+                }
             }
             if let Some(limit) = options.limit {
                 video_end = Some(presented.limit(limit, video.time_base)?);
@@ -740,6 +754,7 @@ fn execute<S: Source, W: Write>(
             &mut source,
             &encode,
             placement,
+            crate::audio::Timing::default(),
             &coreav_audio::Limits {
                 isobmff: options.isobmff_limits,
                 matroska: options.matroska_limits,
@@ -836,7 +851,6 @@ fn execute<S: Source, W: Write>(
         cap: limits.max_pending_bytes / 4,
         stall: PACE_STALL,
     };
-    let first = if part { video.first_needed() } else { 0 };
     for (index, packet) in video.packets.iter().enumerate().skip(first) {
         if Instant::now() >= deadline {
             return Err(timed_out());
