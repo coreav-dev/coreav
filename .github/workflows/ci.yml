@@ -281,6 +281,10 @@ jobs:
       # The H.264 decoder's safe mode, without its default feature `fast`
       # (docs/design/h264.md).
       - run: cargo clippy -p coreav-h264 --no-default-features --all-targets -- -D warnings
+      # The native HEVC decoder with its unit tests, and the CLI with it, which
+      # no default feature compiles (docs/design/hevc-ci-tiers.md).
+      - run: cargo clippy -p coreav-hevc -p coreav-kernels-hevc -p coreav-backend-hevc --features native-hevc,test-support --all-targets -- -D warnings
+      - run: cargo clippy -p coreav-cli --no-default-features --features cli,native-hevc --all-targets -- -D warnings
       # The FFmpeg fallback of `coreav thumbnail`, a non-default feature
       # (docs/design/decode.md).
       - run: cargo clippy -p coreav-cli --features ffmpeg-fallback --all-targets -- -D warnings
