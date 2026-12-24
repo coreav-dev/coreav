@@ -226,7 +226,7 @@ pub(super) fn plan(
             Some("5.1(side)") => 0x60F,
             Some("6.1") => 0x70F,
             Some("7.1") => 0x63F,
-            _ => super::flac_mask(report, *index).ok_or_else(|| {
+            _ => super::speaker_mask(report, *index).ok_or_else(|| {
                 Refusal::not_native("a speaker layout not represented by the native audio writer")
             })?,
         };

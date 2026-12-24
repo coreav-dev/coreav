@@ -323,8 +323,8 @@ pub fn flac_layout(channels: u32, stated: Option<u32>) -> Option<String> {
         })
 }
 
-/// The layout of ALAC audio, which its channel count decides (the Apple
-/// Lossless magic cookie's channel layout tags).
+/// The layout `ffprobe` names for ALAC audio, by its channel count alone
+/// (found black box: a decoder configuration can leave the speakers open).
 pub fn alac_layout(channels: u32) -> Option<&'static str> {
     Some(match channels {
         1 => "mono",

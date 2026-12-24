@@ -149,15 +149,11 @@ fn flac_names_and_writes_the_oracles_layouts() {
     }
 }
 
-/// `ffprobe` and FFmpeg leave out a comment MP4 does keep.
-#[test]
-fn speakers_stated_in_mp4_do_not_count() {
-    let fixture = fixture("mp4");
-    let dir = &fixture.0;
-    encode(dir, "3.0", "flac", "plain.mp4");
-    let field = b"WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0xb";
+/// `file`, a FLAC MP4, with `mask` stated in a comment block of its `dfLa` box.
+fn state(file: &[u8], mask: &str) -> Vec<u8> {
+    let field = format!("WAVEFORMATEXTENSIBLE_CHANNEL_MASK={mask}");
     let mut comments = [0u32, 1, field.len() as u32].map(u32::to_le_bytes).concat();
-    comments.extend(field);
+    comments.extend(field.as_bytes());
     let mut block = (0x8400_0000 | comments.len() as u32).to_be_bytes().to_vec();
     block.extend(comments);
     let path = [
@@ -170,14 +166,49 @@ fn speakers_stated_in_mp4_do_not_count() {
         (b"fLaC", 28),
         (b"dfLa", 0),
     ];
-    let plain = std::fs::read(dir.join("plain.mp4")).unwrap();
-    let mut stated = grow(&plain, &path, &block);
+    let mut stated = grow(file, &path, &block);
     // STREAMINFO is no longer the last metadata block.
     let at = stated.windows(4).position(|w| w == b"dfLa").unwrap() + 8;
     stated[at] &= 0x7F;
-    std::fs::write(dir.join("stated.mp4"), stated).unwrap();
-    assert_eq!(same_layout(dir, "stated.mp4"), "3,3.0");
-    same_output(dir, "stated.mp4");
+    stated
+}
+
+/// The speakers that MP4 states count (RFC 9639 8.6.2), where FFmpeg takes
+/// the default ones of the channel count: a known divergence.
+#[test]
+fn speakers_stated_in_mp4_count() {
+    let fixture = fixture("mp4");
+    let dir = &fixture.0;
+    for (default, mask, bits, expected) in [
+        ("3.0", "0xb", 0xB_u32, "3,2.1"),
+        ("3.0", "0x103", 0x103, "3,3.0(back)"),
+        ("quad", "0x107", 0x107, "4,4.0"),
+        ("5.0(side)", "0x37", 0x37, "5,5.0"),
+        ("7.1", "0xff", 0xFF, "8,7.1(wide)"),
+    ] {
+        encode(dir, default, "flac", "plain.mp4");
+        let plain = std::fs::read(dir.join("plain.mp4")).unwrap();
+        std::fs::write(dir.join("in.mp4"), state(&plain, mask)).unwrap();
+        let count = &expected[..2];
+        assert_eq!(layout(dir, "in.mp4"), format!("{count}{default}"), "{mask}");
+        let found = coreav(dir, &[&["ffprobe"], &ENTRIES[..], &["in.mp4"]].concat());
+        assert_eq!(String::from_utf8(found).unwrap().trim(), expected);
+        for out in ["out.wav", "out.flac"] {
+            coreav(dir, &["ffmpeg", "-v", "error", "-y", "-i", "in.mp4", out]);
+            assert_eq!(layout(dir, out), expected, "{mask} to {out}");
+            assert_eq!(samples(dir, out), samples(dir, "in.mp4"), "{mask} to {out}");
+        }
+        let wav = std::fs::read(dir.join("out.wav")).unwrap();
+        let format = wav.windows(4).position(|w| w == b"fmt ").unwrap() + 8;
+        assert_eq!(wav[format + 20..format + 24], bits.to_le_bytes(), "{mask}");
+    }
+    encode(dir, "3.0", "flac", "plain.mp4");
+    let plain = std::fs::read(dir.join("plain.mp4")).unwrap();
+    for mask in ["0xf", "0x40003", "0x0", "none"] {
+        std::fs::write(dir.join("in.mp4"), state(&plain, mask)).unwrap();
+        assert_eq!(same_layout(dir, "in.mp4"), "3,3.0", "{mask}");
+        same_output(dir, "in.mp4");
+    }
 }
 
 /// A comment that is no mask, that names another number of speakers or ones
@@ -212,12 +243,18 @@ fn raw_samples_of_two_other_speakers_stay_native() {
     let fixture = fixture("pair");
     let dir = &fixture.0;
     encode(dir, "FC+LFE", "flac", "in.mkv");
-    let mine = coreav(
-        dir,
-        &["ffmpeg", "-v", "error", "-i", "in.mkv", "-f", "s16le", "-"],
-    );
-    assert!(!mine.is_empty());
-    assert_eq!(mine, samples(dir, "in.mkv"));
+    encode(dir, "stereo", "flac", "plain.mp4");
+    let plain = std::fs::read(dir.join("plain.mp4")).unwrap();
+    std::fs::write(dir.join("in.mp4"), state(&plain, "0xc")).unwrap();
+    for file in ["in.mkv", "in.mp4"] {
+        let raw = ["-f", "s16le", "-"];
+        let mine = coreav(
+            dir,
+            &[&["ffmpeg", "-v", "error", "-i", file], &raw[..]].concat(),
+        );
+        assert!(!mine.is_empty());
+        assert_eq!(mine, samples(dir, file), "{file}");
+    }
 }
 
 #[test]

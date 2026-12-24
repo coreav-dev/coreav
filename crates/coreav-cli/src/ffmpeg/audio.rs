@@ -97,7 +97,7 @@ pub(super) fn plan(
             "source metadata on an audio-only encode",
         ));
     }
-    let mask = super::flac_mask(report, *index);
+    let mask = super::speaker_mask(report, *index);
     super::audio_source(*encoder, stream, mask, command.channels)?;
     if command.muxer == Muxer::Mp4 && *encoder == AudioEncoder::Libmp3lame {
         super::mp3_in_mp4(stream)?;

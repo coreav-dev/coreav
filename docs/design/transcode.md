@@ -1087,7 +1087,9 @@ a video encoded with libx264.
   channels whose mask is none of the layouts above, such as 2.1 or 4.0, is
   refused before the encode, with or without `-ac`. FLAC's default five and
   six channels in Matroska are taken as 5.0 and 5.1, where FFmpeg names them
-  5.0(side) and 5.1(side) and encodes them only with `-ac`.
+  5.0(side) and 5.1(side) and encodes them only with `-ac`. Opus in MP4 whose
+  mapping family names no speakers (RFC 7845 section 5.1.1.3, RFC 8486) is
+  encoded only as mono, from 5, 6 or 8 channels.
 - **One encoder.** Mono and stereo also use libopus's multistream encoder,
   with one stream, which gives FFmpeg's packets. The single-stream encoder
   wrote an empty packet for every 2.5 ms below 9,600 bits a second, so the

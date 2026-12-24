@@ -749,6 +749,59 @@ fn flac_that_states_no_speakers_is_still_encoded() {
     }
 }
 
+/// Opus in MP4 keeps the channels and speakers that its mapping family names.
+#[test]
+fn surround_opus_in_mp4_keeps_its_speakers() {
+    let fixture = fixture("opus-named");
+    let dir = &fixture.0;
+    for (layout, channels) in [("3.0", 3), ("quad", 4), ("5.0", 5), ("5.1", 6)] {
+        tones(dir, layout, channels, "s16");
+        oracle(dir, &["-i", "tones.mkv", "-c:a", "libopus", "in.mp4"]);
+        let args = ["-y", "-i", "in.mp4", "-c:a", "libopus", "-b:a", "256k"];
+        let args = [&args[..], &["out.opus"]].concat();
+        success(coreav(dir, &args).output().unwrap());
+        let file = std::fs::read(dir.join("out.opus")).unwrap();
+        let head = file.windows(8).position(|w| w == b"OpusHead").unwrap();
+        let stated = (usize::from(file[head + 9]), file[head + 18]);
+        assert_eq!(stated, (channels, 1), "{layout}");
+        let (from, to) = ["in.mp4", "out.opus"]
+            .map(|file| strengths(dir, file, channels, channels).concat())
+            .into();
+        for (i, (from, to)) in from.iter().zip(&to).enumerate() {
+            assert!((from - to).abs() < 0.15, "{layout}: {i}: {from} {to}");
+        }
+    }
+}
+
+/// Opus in MP4 whose mapping family names no speakers (RFC 7845 5.1.1.3, RFC
+/// 8486) is mixed to mono natively.
+#[test]
+fn opus_that_names_no_speakers_is_mixed_to_mono() {
+    let fixture = fixture("opus-unnamed");
+    let dir = &fixture.0;
+    for (layout, channels) in [("5.0", 5), ("5.1", 6), ("7.1", 8)] {
+        tones(dir, layout, channels, "s16");
+        let codec = ["-c:a", "libopus", "-mapping_family", "255", "in.mp4"];
+        oracle(dir, &[&["-i", "tones.mkv"], &codec[..]].concat());
+        let file = std::fs::read(dir.join("in.mp4")).unwrap();
+        let family = file.windows(4).position(|w| w == b"dOps").unwrap() + 14;
+        assert_eq!(file[family], 255);
+        // Family 2 allows six channels, but neither five nor eight.
+        let families: &[u8] = if channels == 6 { &[255, 2] } else { &[255] };
+        for &stated in families {
+            let mut file = file.clone();
+            file[family] = stated;
+            std::fs::write(dir.join("x.mp4"), file).unwrap();
+            let args = ["-y", "-i", "x.mp4", "-ac", "1", "-c:a", "libopus"];
+            let args = [&args[..], &["out.opus"]].concat();
+            success(coreav(dir, &args).output().unwrap());
+            oracle(dir, &["-i", "out.opus", "-f", "s16le", "out.raw"]);
+            let size = std::fs::metadata(dir.join("out.raw")).unwrap().len();
+            assert_eq!(size, 48_000 * 2, "{layout}, family {stated}");
+        }
+    }
+}
+
 #[test]
 fn surround_beside_an_encoded_video_keeps_its_channels() {
     let fixture = fixture("surround-video");

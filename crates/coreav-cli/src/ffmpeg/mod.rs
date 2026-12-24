@@ -1479,7 +1479,7 @@ fn transcode_job(
             audio_source(
                 *encoder,
                 stream,
-                flac_mask(report, *index),
+                speaker_mask(report, *index),
                 command.channels,
             )?;
             if *encoder == args::AudioEncoder::Libmp3lame {
@@ -1603,16 +1603,34 @@ fn limit_admission(
     }
 }
 
-/// The speakers that the FLAC stream at `index` of `report` states. Those of
-/// one in Matroska that states none are the back ones CoreAV decodes five and
+/// The speakers of the stream at `index` of `report` where its layout entry
+/// does not decide them. A FLAC stream's are the ones it states. Those of one
+/// in Matroska that states none are the back ones CoreAV decodes five and
 /// six channels to, which its report names as side ones, as `ffprobe` does.
-fn flac_mask(report: &Report, index: usize) -> Option<u32> {
+/// Opus in MP4 whose mapping family names no speakers (RFC 7845 5.1.1.3) has
+/// the default ones of its channel count.
+fn speaker_mask(report: &Report, index: usize) -> Option<u32> {
     let stream = report.streams.get(index)?;
-    let flac = stream.entries.iter().any(
-        |(key, value)| matches!(value, Value::Str(name) if *key == "codec_name" && name == "flac"),
-    );
+    let entry = |name: &str| {
+        stream.entries.iter().find_map(|(key, value)| match value {
+            Value::Str(value) if *key == name => Some(value.as_str()),
+            _ => None,
+        })
+    };
+    let codec = entry("codec_name");
+    if codec == Some("opus")
+        && entry("channel_layout").is_none()
+        && format_name(report) == Some("mov,mp4,m4a,3gp,3g2,mj2")
+    {
+        return match int(stream, "channels") {
+            5 => Some(0x607),
+            6 => Some(0x60F),
+            8 => Some(0x63F),
+            _ => None,
+        };
+    }
     let config = report.setups.get(index)?.config.as_deref()?;
-    if !flac {
+    if codec != Some("flac") {
         return None;
     }
     coreav_audio::flac::channel_mask(config).or_else(|| {
@@ -1626,8 +1644,8 @@ fn flac_mask(report: &Report, index: usize) -> Option<u32> {
 /// The refusals of an audio stream to encode with `encoder` where the
 /// pipeline would not encode it as `ffmpeg` does: audio CoreAV does not
 /// decode in this build, more than two channels (for libopus, once `mixed`
-/// to `-ac`, a layout Opus does not define; `mask` is a FLAC stream's own,
-/// from [`flac_mask`]), a build without libopus, or for
+/// to `-ac`, a layout Opus does not define; `mask` is from
+/// [`speaker_mask`]), a build without libopus, or for
 /// aac a sample rate outside 8 to 64 kHz (the pipeline encodes AAC at the source's rate
 /// and does not resample; `ffmpeg` encodes 88.2 and 96 kHz as they are).
 fn audio_source(

@@ -1856,9 +1856,15 @@ pub(super) fn stream(
         ));
         e.push(("channels", channels.map_or(Value::Na, int)));
         // AAC is named by its own configuration ([`aac_layout`]).
-        // `ffprobe` leaves out the speakers FLAC states in `dfLa`.
         let layout = match d.codec {
-            Codec::Flac => channels.and_then(|count| names::flac_layout(count, None)),
+            Codec::Flac => {
+                let stated = d
+                    .codec_config
+                    .as_ref()
+                    .filter(|_| channels > Some(2))
+                    .and_then(|config| coreav_audio::flac::channel_mask(&config.data));
+                channels.and_then(|count| names::flac_layout(count, stated))
+            }
             _ => aac_layout(d)
                 .unwrap_or_else(|| {
                     ac3.as_ref()

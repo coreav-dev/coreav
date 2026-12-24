@@ -209,10 +209,12 @@
     "ogg_output_refuses_what_it_does_not_write",
     "opus_options_beside_an_encoded_video_match_the_oracle",
     "opus_options_match_the_oracle",
+    "opus_that_names_no_speakers_is_mixed_to_mono",
     "short_late_audio_keeps_its_start_and_length_in_ogg",
     "short_packets_at_a_low_bit_rate_are_not_silent",
     "surround_beside_an_encoded_video_keeps_its_channels",
     "surround_has_the_oracles_structure_and_its_own_channels",
+    "surround_opus_in_mp4_keeps_its_speakers",
     "the_encoder_rate_is_the_oracles"
   ],
   "crates/coreav-cli/tests/ffmpeg_opus_matroska.rs": [
@@ -408,6 +410,6 @@
     "an_unusable_mask_leaves_the_default",
     "flac_names_and_writes_the_oracles_layouts",
     "raw_samples_of_two_other_speakers_stay_native",
-    "speakers_stated_in_mp4_do_not_count"
+    "speakers_stated_in_mp4_count"
   ]
 }
