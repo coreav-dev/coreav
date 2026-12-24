@@ -73,6 +73,32 @@ impl Failure {
         ) || matches!(self, Self::VideoDecode(e) | Self::Encode(e) if e.kind == coreav_decode::ErrorKind::Io)
     }
 
+    /// The source is damaged or cut short, as opposed to one that is not
+    /// supported, a limit or time limit reached, or an encoder that failed.
+    pub fn is_damage(&self) -> bool {
+        use coreav_decode::ErrorKind;
+        match self {
+            Self::Library(error) => matches!(
+                error,
+                Error::Truncated { .. } | Error::InvalidBox { .. } | Error::Overflow { .. }
+            ),
+            Self::Matroska(error) => matches!(
+                error,
+                coreav_mkv::Error::Truncated { .. }
+                    | coreav_mkv::Error::InvalidElement { .. }
+                    | coreav_mkv::Error::Overflow { .. }
+            ),
+            Self::Decode(object) => matches!(
+                object.get("kind").and_then(Value::as_str),
+                Some("invalid_structure" | "truncated_structure")
+            ),
+            Self::VideoDecode(error) => {
+                matches!(error.kind, ErrorKind::InvalidData | ErrorKind::Backend)
+            }
+            _ => false,
+        }
+    }
+
     /// Strict-safe mode's refusal: exit status 4.
     pub fn is_strict_safe(&self) -> bool {
         matches!(self, Self::StrictSafe(_))

@@ -477,9 +477,9 @@ fn filtered_join(filtered: bool, stop: Stop) -> Stop {
     .into()
 }
 
-/// Runs `command`. An encode with video that fails is a refusal: FFmpeg
-/// conceals what it cannot decode, reads a cut file as far as it goes, and
-/// writes the output.
+/// Runs `command`. An encode with video that a damaged source stops is a
+/// refusal: FFmpeg conceals what it cannot decode, reads a cut file as far as
+/// it goes, and writes the output.
 fn run_command(
     command: Command,
     strict_safe: StrictSafe,
@@ -498,25 +498,23 @@ fn run_command(
         #[cfg(feature = "native-h264-encoder")]
         attempt,
     ) {
-        Err(Stop::Failed(failure)) if encodes && !failure.is_io() && !failure.is_strict_safe() => {
-            failure
-        }
+        Err(Stop::Failed(failure)) if encodes && failure.is_damage() => failure,
         result => return result,
     };
     let json = stop.to_json();
     let message = json.get("message").and_then(serde_json::Value::as_str);
     Err(Refusal::NotNative(NotNative::property(
-        "an encode that fails",
+        "an encode of a damaged source",
         format!(
-            "not supported by coreav ffmpeg: an encode that fails: {}",
+            "not supported by coreav ffmpeg: an encode of a damaged source: {}",
             message.unwrap_or_default()
         ),
     ))
     .into())
 }
 
-/// Whether `command` keeps video of one file and encodes it or the audio
-/// beside it.
+/// Whether `command` keeps video of one file in MP4 or Matroska and encodes it
+/// with loss, or the audio beside it.
 fn encodes_with_video(command: &Command) -> bool {
     use crate::ffprobe::args::Kind2;
     let copies = |kind| {
@@ -527,9 +525,10 @@ fn encodes_with_video(command: &Command) -> bool {
         });
         codec.is_some_and(|(_, codec)| *codec == Codec::Copy)
     };
-    matches!(command.muxer, Muxer::Mp4 | Muxer::Matroska | Muxer::Avi)
+    matches!(command.muxer, Muxer::Mp4 | Muxer::Matroska)
         && !matches!(command.demuxer, Some(Demuxer::Concat { .. }))
         && !command.no_video
+        && !command.codecs.iter().any(|(_, c)| *c == Codec::Ffv1)
         && (command.codecs.iter().any(|(_, c)| *c != Codec::Copy)
             || !copies(Kind2::Video)
             || !(command.no_audio || copies(Kind2::Audio)))

@@ -1587,11 +1587,14 @@ offsets the times do not tell which packet that is, and as many packets more
 are sent as the only sequence parameter set in `avcC` states for
 `max_num_reorder_frames`, or 16, the most H.264 allows, when it states none.
 
-An encode that keeps video and fails, while its source is read, decoded or
-encoded, with a seek or a limit or without, is a refusal (exit status 4) that
-reaches fallback, because FFmpeg conceals a frame it cannot decode, reads a
-cut file as far as it goes, and writes the output. An I/O error still fails,
-and so do audio-only encodes and lists of files.
+An encode that keeps video is a refusal (exit status 4) that reaches fallback
+when a damaged or cut source stops it, while it is read, decoded or encoded:
+FFmpeg conceals a frame it cannot decode, reads a cut file as far as it goes,
+and writes the output. With a seek or an output limit, any other decoding or
+encoding failure is one too. An I/O error always fails, and without a seek or
+a limit so do a time limit reached and an encoder that fails. Audio-only
+encodes, encodes to AVI or with FFV1, and lists of files fail on a damaged
+source.
 
 An output `-frames:v N` (or `-vframes N`) or a `-t D` ends an MP4 encode
 early, where the pinned FFmpeg ends it:
