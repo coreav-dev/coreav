@@ -394,33 +394,126 @@ fn grown(file: &[u8], path: &[&[u8; 4]], added: &[u8]) -> Vec<u8> {
     out
 }
 
-/// FFmpeg gives a track's tags to the stream and joins the values of an item
-/// with several, where the MP4 reader does neither.
+/// An item list's `data` box of the type `kind`.
+fn mp4_data(kind: u8, value: &[u8]) -> Vec<u8> {
+    mp4_box(b"data", &[&[0, 0, 0, kind, 0, 0, 0, 0], value].concat())
+}
+
+/// A `udta` box with an item list of `items`.
+fn mp4_list(items: &[u8]) -> Vec<u8> {
+    let handler = [&[0; 8][..], b"mdirappl", &[0; 9]].concat();
+    let list = mp4_box(b"ilst", items);
+    let meta = [&[0; 4][..], &mp4_box(b"hdlr", &handler), &list].concat();
+    mp4_box(b"udta", &mp4_box(b"meta", &meta))
+}
+
+const MOVIE: &[&[u8; 4]] = &[b"moov"];
+const TRACK: &[&[u8; 4]] = &[b"moov", b"trak"];
+
+/// FFmpeg gives a track's text tags to the stream, at any length, and its
+/// numbers to the file.
+#[test]
+fn mp4_text_tags_in_a_track_are_the_streams() {
+    let fixture = fixture("mp4-track-tags");
+    let dir = &fixture.0;
+    let file = std::fs::read(dir.join("in.mp4")).unwrap();
+    let album = |value: &str| mp4_list(&mp4_box(b"\xa9alb", &mp4_data(1, value.as_bytes())));
+    let number = mp4_box(b"trkn", &mp4_data(0, b"\0\0\0\x03\0\x07\0\0"));
+    let text = mp4_box(b"udta", &mp4_box(b"\xa9alb", b"\0\x03\x55\xc4one"));
+    let long = "x".repeat(2 << 20);
+    let coreav_binary = Path::new(env!("CARGO_BIN_EXE_coreav"));
+    let probed = |program: &Path, args: &[&str]| -> Value {
+        let show = ["-v", "error", "-of", "json", "-show_entries"];
+        let tags = ["format_tags:stream_tags", "x.mp4"];
+        let mut command = Command::new(program);
+        command.args(args).args(show).args(tags).current_dir(dir);
+        command.env("COREAV_FALLBACK", NO_FALLBACK);
+        serde_json::from_slice(&success(command.output().unwrap())).unwrap()
+    };
+    for (case, in_track, in_movie) in [
+        ("list", album("one"), None),
+        ("text", text, None),
+        ("number", mp4_list(&number), None),
+        ("both", album("one"), Some(album("file"))),
+        ("long", album(&long), None),
+        ("long and both", album(&long), Some(album("file"))),
+    ] {
+        let mut tagged = grown(&file, TRACK, &in_track);
+        if let Some(added) = &in_movie {
+            tagged = grown(&tagged, MOVIE, added);
+        }
+        std::fs::write(dir.join("x.mp4"), tagged).unwrap();
+        if !case.starts_with("long") {
+            let read = probed(coreav_binary, &["ffprobe"]);
+            let oracle = probed(test_oracle::require().ffprobe(), &[]);
+            assert_eq!(read, oracle, "{case}");
+        }
+        let encode = ["-i", "x.mp4", "-vn"];
+        let read = compare(dir, &encode, "webm");
+        let of_stream = read["streams"][0]["tags"]["ALBUM"].as_str();
+        let expected = match case {
+            "number" => None,
+            _ if case.starts_with("long") => Some(long.as_str()),
+            _ => Some("one"),
+        };
+        assert!(of_stream == expected, "{case}");
+        for (codec, output) in [("libopus", "ogg"), ("libmp3lame", "mp3")] {
+            let encode = [&encode[..], &["-c:a", codec]].concat();
+            let [mine, theirs] = ["mine", "theirs"].map(|name| format!("{name}.{output}"));
+            let run = Command::new(coreav_binary)
+                .args(["ffmpeg", "-y"])
+                .args(&encode)
+                .arg(&mine)
+                .current_dir(dir)
+                .env("COREAV_FFMPEG", test_oracle::require().ffmpeg())
+                .env("COREAV_FALLBACK", NO_FALLBACK)
+                .output();
+            success(run.unwrap());
+            oracle(dir, &[&encode[..], &[&theirs]].concat());
+            let album = [mine, theirs].map(|file| {
+                let read = ffprobe(dir, &file);
+                ["ALBUM", "album"]
+                    .into_iter()
+                    .flat_map(|key| {
+                        [
+                            &read["format"]["tags"][key],
+                            &read["streams"][0]["tags"][key],
+                        ]
+                    })
+                    .find_map(|tag| tag.as_str().map(str::to_owned))
+            });
+            assert!(album[0] == album[1], "{case} {output}");
+        }
+    }
+}
+
+/// FFmpeg joins the values of an item with several, and of a tag set twice,
+/// where the MP4 reader does neither.
 #[test]
 fn mp4_tags_read_unlike_the_oracle_are_refused_before_any_output() {
     let fixture = fixture("mp4-tags");
     let dir = &fixture.0;
     let file = std::fs::read(dir.join("in.mp4")).unwrap();
     let list = |values: &[&str]| {
-        let data: Vec<u8> = values
-            .iter()
-            .flat_map(|v| mp4_box(b"data", &[&[0, 0, 0, 1, 0, 0, 0, 0], v.as_bytes()].concat()))
-            .collect();
-        let handler = [&[0; 8][..], b"mdirappl", &[0; 9]].concat();
-        let items = mp4_box(b"ilst", &mp4_box(b"\xa9wrt", &data));
-        let meta = [&[0; 4][..], &mp4_box(b"hdlr", &handler), &items].concat();
-        mp4_box(b"udta", &mp4_box(b"meta", &meta))
+        let data = values.iter().flat_map(|v| mp4_data(1, v.as_bytes()));
+        mp4_list(&mp4_box(b"\xa9wrt", &data.collect::<Vec<u8>>()))
     };
-    let text = mp4_box(b"\xa9wrt", b"\x00\x03\x55\xc4one");
-    let movie: &[&[u8; 4]] = &[b"moov"];
-    let track: &[&[u8; 4]] = &[b"moov", b"trak"];
+    let item = |value: &str| mp4_box(b"\xa9wrt", &mp4_data(1, value.as_bytes()));
+    let twice = mp4_list(&[item("one"), item("two")].concat());
+    let (movie, track) = (MOVIE, TRACK);
     std::fs::write(dir.join("one.mp4"), grown(&file, movie, &list(&["one"]))).unwrap();
     let read = compare(dir, &["-i", "one.mp4", "-vn"], "webm");
     assert_eq!(read["format"]["tags"]["COMPOSER"], "one");
     for (case, path, added, in_format, in_stream) in [
         ("two values", movie, list(&["one", "two"]), "one;two", ""),
-        ("track list", track, list(&["one"]), "", "one"),
-        ("track text", track, mp4_box(b"udta", &text), "", "one"),
+        (
+            "two values in a track",
+            track,
+            list(&["one", "two"]),
+            "",
+            "one;two",
+        ),
+        ("twice in a track", track, twice, "", "one;two"),
     ] {
         std::fs::write(dir.join("x.mp4"), grown(&file, path, &added)).unwrap();
         oracle(

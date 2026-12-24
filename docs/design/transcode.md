@@ -1149,10 +1149,14 @@ the readers leave a tag out or place it unlike FFmpeg:
 - tags past the limits in "Source tags over 1 MiB" below, or tags that need
   more than 16 MiB once each nested Matroska tag repeats its parents' names;
 - a tag over 16 MiB in UTF-8, which FFmpeg's Matroska reader leaves out;
-- an MP4 tag inside a track, which FFmpeg gives to the stream and the reader
-  to the file;
 - an MP4 item with several values, which FFmpeg joins with `;` and of which
-  the reader keeps the first.
+  the reader keeps the first;
+- a text tag set twice in one MP4 track, which FFmpeg joins too and of which
+  the reader keeps the last.
+
+A text tag inside an MP4 track (`ilst` or QuickTime user data) is the stream's,
+as in FFmpeg. FFmpeg gives the file every other tag of a track: numbers,
+locations and `----` items.
 
 Two results differ from FFmpeg's:
 

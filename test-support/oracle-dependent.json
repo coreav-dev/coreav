@@ -220,6 +220,7 @@
     "late_audio_keeps_its_start_in_webm",
     "matroska_audio_output_refuses_what_it_does_not_write",
     "mp4_tags_read_unlike_the_oracle_are_refused_before_any_output",
+    "mp4_text_tags_in_a_track_are_the_streams",
     "opus_alone_in_webm_and_matroska_matches_the_oracle",
     "tags_over_1_mib_are_kept",
     "tags_past_the_reports_limit_are_refused_before_any_output",
