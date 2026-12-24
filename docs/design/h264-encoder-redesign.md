@@ -514,7 +514,7 @@ Motion search kept every vector it had scored in a table, looked each new one up
 - The levels of an inter candidate are written in place.
 - A skipped macroblock has no levels, so they are neither cleared nor counted.
 
-Streams and reconstructions equal main in all 40 cells at both IDR intervals. Mean over the ten timing cells of the ratio of median times against main, and of instructions at one thread:
+Streams and reconstructions equal main in all 40 cells at both IDR intervals. Wall time of the reference driver and instructions at one thread, [07a256a7](https://github.com/coreav-dev/coreav/commit/07a256a78fd2208ea7fc05587c660f15779aec6c) against main at `fcca40553`, as the mean over the ten timing cells of the ratio of medians:
 
 | IDR interval | Host | One thread | Default threads | Instructions |
 |---:|---|---:|---:|---:|
