@@ -1946,6 +1946,23 @@ fn reordered(samples: &[u8], order: &[usize]) -> Vec<u8> {
     out
 }
 
+/// The largest sample sent to FFmpeg's encoders, 72 dB above full scale.
+/// From about 1e5 `aac` can loop without end, and from about 16,000
+/// `libmp3lame` can abort.
+const MAX_SAMPLE: f32 = 4096.0;
+
+/// `samples`, 32-bit floats, within [`MAX_SAMPLE`]. A NaN stays: the
+/// encoders fail on it.
+fn bounded(mut samples: Vec<u8>) -> Vec<u8> {
+    for bytes in samples.as_chunks_mut::<4>().0 {
+        let sample = f32::from_le_bytes(*bytes);
+        if sample.abs() > MAX_SAMPLE {
+            *bytes = MAX_SAMPLE.copysign(sample).to_le_bytes();
+        }
+    }
+    samples
+}
+
 /// Starts the encoder with the first samples, so that a decode without any
 /// leaves the feed unused.
 struct LateStart<'a, 'b> {
@@ -2037,6 +2054,10 @@ impl coreav_audio::Sink for Feed<'_> {
         let samples = match started.order {
             Some(order) => reordered(samples, order),
             None => samples.to_vec(),
+        };
+        let samples = match self.encode {
+            Encode::Aac(..) | Encode::Mp3(..) => bounded(samples),
+            Encode::Opus(_) => samples,
         };
         match started.process.enqueue(samples) {
             Ok(()) => Ok(()),
@@ -2829,6 +2850,24 @@ mod tests {
                 Err(Error::Unsupported(_))
             ));
         }
+    }
+
+    #[test]
+    fn samples_for_the_external_encoders_stay_within_their_bound() {
+        let floats = |values: &[f32]| -> Vec<u8> {
+            values
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect()
+        };
+        let kept = [0.0, -0.0, 1.0, -1.5, 4096.0, -4096.0];
+        assert_eq!(bounded(floats(&kept)), floats(&kept));
+        let loud = [4096.5, -1e9, f32::INFINITY, f32::NEG_INFINITY];
+        assert_eq!(
+            bounded(floats(&loud)),
+            floats(&[4096.0, -4096.0, 4096.0, -4096.0])
+        );
+        assert_eq!(bounded(floats(&[f32::NAN])), floats(&[f32::NAN]));
     }
 
     #[test]

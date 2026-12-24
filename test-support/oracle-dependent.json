@@ -182,6 +182,7 @@
   "crates/coreav-cli/tests/ffmpeg_copied_video.rs": [
     "a_copy_of_unequal_clocks_keeps_a_movie_timescale_ffmpeg_reads",
     "an_encoder_failure_beside_copied_video_reaches_the_fallback",
+    "audio_far_above_full_scale_does_not_stop_the_encoders",
     "copied_video_beside_encoded_audio_keeps_a_movie_timescale_ffmpeg_reads",
     "copied_video_beside_encoded_audio_matches_the_oracle",
     "copied_video_beside_encoded_audio_refuses_what_would_differ",

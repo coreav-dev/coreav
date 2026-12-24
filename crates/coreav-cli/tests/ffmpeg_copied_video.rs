@@ -638,6 +638,69 @@ fn damaged_audio_beside_copied_video_reaches_the_fallback() {
     assert_eq!(files.listing("native.mp4").streams.len(), 2);
 }
 
+/// Scale factors 2^25 times too loud are valid AAC. With the samples as they
+/// are, `aac` runs without end and `libmp3lame` aborts.
+#[cfg(feature = "aac")]
+#[test]
+fn audio_far_above_full_scale_does_not_stop_the_encoders() {
+    let files = Files::new("loud");
+    let path = files.path("loud.mp4");
+    let noise = "anoisesrc=sample_rate=48000:amplitude=0.01:duration=0.7:seed=1";
+    let mut args = Vec::new();
+    for source in ["testsrc2=size=64x48:rate=25:duration=0.8", noise] {
+        args.extend(["-f", "lavfi"]);
+        args.extend(policy());
+        args.extend(["-i", source]);
+    }
+    args.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p"]);
+    args.extend(["-c:a", "aac", "-ac", "1", "-b:a", "288k", &path]);
+    oracle(&args);
+    let packets = Command::new(test_oracle::require().ffprobe())
+        .args(["-v", "error", "-select_streams", "a"])
+        .args(["-show_entries", "packet=pos", "-of", "csv=p=0", &path])
+        .output()
+        .unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    let mut raised = 0;
+    for at in String::from_utf8(packets.stdout).unwrap().lines() {
+        let at: usize = at.trim_end_matches(',').parse().unwrap();
+        // A single channel element: 3 bits of 0, a 4-bit tag, global_gain.
+        if bytes[at] >> 5 == 0 {
+            let head = u16::from_be_bytes([bytes[at], bytes[at + 1]]);
+            let gain = (head >> 1 & 255) + 100;
+            assert!(gain < 256);
+            let head = head & !(255 << 1) | gain << 1;
+            bytes[at..at + 2].copy_from_slice(&head.to_be_bytes());
+            raised += 1;
+        }
+    }
+    assert!(raised > 30);
+    std::fs::write(&path, bytes).unwrap();
+    for (options, codec) in [
+        (&SHAPE[..], "aac"),
+        (&["-vn", "-c:a", "aac"], "aac"),
+        (&["-vn", "-c:a", "libmp3lame"], "mp3"),
+    ] {
+        let mut command = files.command(&["loud.mp4"], options, "native.mp4");
+        let mut child = command.spawn().unwrap();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() > end {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("{options:?} still runs");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        assert!(status.success(), "{options:?}: {status:?}");
+        let listing = files.listing("native.mp4");
+        assert_eq!(listing.streams.last().unwrap()["codec_name"], codec);
+    }
+}
+
 /// FFmpeg reads a movie timescale above 2^31 - 1 as negative. The audio's
 /// edit, a video without an edit and a video's delay can each raise it.
 #[test]
