@@ -1,2 +1,0 @@
-[target.x86_64-unknown-linux-gnu]
-rustflags = ["-C", "target-feature=+bmi1,+bmi2,+lzcnt,+popcnt,+movbe"]

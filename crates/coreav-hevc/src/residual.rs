@@ -192,7 +192,7 @@ impl LevelState {
 impl Bins for Cabac<'_, '_> {
     #[inline(always)]
     fn decision(&mut self, context: &mut Context) -> Result<bool> {
-        self.decide(context)
+        self.decide::<false>(context)
     }
 
     #[inline(always)]
@@ -208,7 +208,7 @@ impl Bins for Cabac<'_, '_> {
         increments: &[u8; 16],
         positions: usize,
     ) -> Result<u16> {
-        Cabac::decision_run(self, contexts, base, increments, positions)
+        Cabac::decision_run::<false>(self, contexts, base, increments, positions)
     }
 
     #[inline(always)]

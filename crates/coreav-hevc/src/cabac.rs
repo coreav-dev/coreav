@@ -188,15 +188,15 @@ impl<'a, 'b> Cabac<'a, 'b> {
     }
 
     pub(crate) fn decision(&mut self, context: &mut Context) -> Result<bool> {
-        self.decide(context)
+        self.decide::<false>(context)
     }
 
     #[inline(always)]
-    pub(crate) fn decide(&mut self, context: &mut Context) -> Result<bool> {
+    pub(crate) fn decide<const V3: bool>(&mut self, context: &mut Context) -> Result<bool> {
         self.start_bin()?;
         let before = *context;
         let (value, range, shift, bin) =
-            step(context, self.value, u32::from(self.range), self.lookahead);
+            step::<V3>(context, self.value, u32::from(self.range), self.lookahead);
         self.value = value;
         if shift > self.lookahead {
             self.refill();
@@ -216,7 +216,7 @@ impl<'a, 'b> Cabac<'a, 'b> {
     /// The interval stays in local variables between refills, and the bin budget is charged
     /// once; a failure refunds the bins that were not started.
     #[inline(never)]
-    pub(crate) fn decision_run(
+    pub(crate) fn decision_run<const V3: bool>(
         &mut self,
         contexts: &mut [Context],
         base: usize,
@@ -232,7 +232,7 @@ impl<'a, 'b> Cabac<'a, 'b> {
                 let context = contexts
                     .get_mut(usize::from(increment))
                     .ok_or(Error::InvalidData("residual_context"))?;
-                flags = flags << 1 | u16::from(self.decide(context)?);
+                flags = flags << 1 | u16::from(self.decide::<V3>(context)?);
             }
             return Ok(flags);
         };
@@ -250,7 +250,7 @@ impl<'a, 'b> Cabac<'a, 'b> {
             let before = *context;
             let shift;
             let bin;
-            (value, range, shift, bin) = step(context, value, range, lookahead);
+            (value, range, shift, bin) = step::<V3>(context, value, range, lookahead);
             if shift > lookahead {
                 (self.value, self.lookahead) = (value, lookahead);
                 self.refill();
@@ -490,10 +490,11 @@ static STEPS: Steps = {
 
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-fn step(context: &mut Context, value: u64, range: u32, lookahead: u32) -> (u64, u32, u32, u32) {
+fn step<const V3: bool>(context: &mut Context, value: u64, range: u32, lookahead: u32) -> (u64, u32, u32, u32) {
     let (mut v, mut r) = (value, range);
     let (o, n): (u64, u64);
     let s = u64::from(context.0 & 127);
+    if V3 {
     unsafe {
         core::arch::asm!(
             "rorx {i:e}, {r:e}, 6",
@@ -518,6 +519,36 @@ fn step(context: &mut Context, value: u64, range: u32, lookahead: u32) -> (u64, 
             options(pure, readonly, nostack),
         );
     }
+    } else {
+    unsafe {
+        core::arch::asm!(
+            "mov {i:e}, {r:e}",
+            "shr {i:e}, 6",
+            "and {i:e}, 3",
+            "lea {i}, [{i} + 4*{s}]",
+            "movzx {o:e}, word ptr [{t} + 2*{s} + {mps}]",
+            "movzx {c:e}, word ptr [{t} + 8*{i}]",
+            "sub {r:e}, {c:e}",
+            "mov {c:e}, {r:e}",
+            "shl {c}, cl",
+            "mov {n:e}, {r:e}",
+            "shr {n:e}, 8",
+            "lea ecx, [{r} + {r}]",
+            "xor {n:e}, 1",
+            "cmovnz {r:e}, ecx",
+            "mov {s}, {v}",
+            "sub {s}, {c}",
+            "cmovae {v}, {s}",
+            "cmovae {r:x}, word ptr [{t} + 8*{i} + 2]",
+            "cmovae {n:x}, word ptr [{t} + 8*{i} + 4]",
+            "cmovae {o:x}, word ptr [{t} + 8*{i} + 6]",
+            s = inout(reg) s => _, t = in(reg) &STEPS, mps = const core::mem::offset_of!(Steps, mps),
+            v = inout(reg) v, r = inout(reg) r, inout("ecx") lookahead => _,
+            o = out(reg) o, i = out(reg) _, c = out(reg) _, n = out(reg) n,
+            options(pure, readonly, nostack),
+        );
+    }
+    }
     context.0 = o as u8;
     (v, r, n as u32 & 31, (o >> 8) as u32 & 1)
 }
@@ -525,7 +556,7 @@ fn step(context: &mut Context, value: u64, range: u32, lookahead: u32) -> (u64, 
 #[cfg(not(target_arch = "x86_64"))]
 #[allow(clippy::indexing_slicing)]
 #[inline(always)]
-fn step(context: &mut Context, value: u64, range: u32, lookahead: u32) -> (u64, u32, u32, u32) {
+fn step<const V3: bool>(context: &mut Context, value: u64, range: u32, lookahead: u32) -> (u64, u32, u32, u32) {
     let s = usize::from(context.0 & 127);
     let [lps, norm, shift, next] = STEPS.lps[4 * s + (range as usize >> 6 & 3)];
     let range = range - u32::from(lps);
