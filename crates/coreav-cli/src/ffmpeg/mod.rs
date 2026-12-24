@@ -1267,6 +1267,16 @@ fn transcode_job(
             "an input with chapters or a timecode (ffmpeg writes them as tracks of their own)",
         ));
     }
+    if command.experimental
+        && (report.iso_clean_aperture
+            || output
+                .iter()
+                .any(|(i, s)| i == video && !s.side_data.is_empty()))
+    {
+        return Err(Refusal::not_native(
+            "-strict on a video with side data (ffmpeg would then write a stereo or spherical layout)",
+        ));
+    }
     if !command.encoding.passthrough
         && output
             .iter()
@@ -1914,6 +1924,15 @@ fn select_sources(
     }
     if output.iter().any(|(_, s)| s.kind == StreamKind::Subtitle) {
         return Err(Refusal::not_native("copying a subtitle stream"));
+    }
+    if command.experimental
+        && codecs(command, &output)
+            .iter()
+            .any(|codec| !matches!(codec, Some(Codec::Libx264 | Codec::Audio(_))))
+    {
+        return Err(Refusal::not_native(
+            "-strict with a copied stream or another encoder than libx264, aac, libmp3lame and libopus",
+        ));
     }
     Ok(selected)
 }

@@ -170,6 +170,11 @@
     "pcm_beside_encoded_video_matches_the_pinned_ffmpeg",
     "unmatched_pcm_beside_video_refuses_without_touching_the_destination"
   ],
+  "crates/coreav-cli/tests/ffmpeg_strict.rs": [
+    "strict_experimental_leaves_encodes_unchanged",
+    "strict_experimental_refuses_stereo_and_spherical_video",
+    "strict_refusals_preserve_destinations"
+  ],
   "crates/coreav-cli/tests/ffmpeg_video_quality.rs": [
     "h264_video_quality_is_ignored",
     "video_quality_refusals_preserve_destinations"

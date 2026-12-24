@@ -886,6 +886,26 @@ def verify(args):
         same(cavlc_slices(output.with_name(f'{output.name}.stored.h264').read_bytes()), fallback_slices,
              f'{output.name}: stored CAVLC fallback slices')
 
+    capped = root / 'size-cap.yuv'
+    capped.write_bytes(bytes(116 + value % 25 for value in random.Random(16).randbytes(1920 * 1080 * 3 // 2)))
+    capped_source = source('size-cap', 1920, 1080, frames=1, raw=capped, qp=1)
+    decoded_capped = root / 'size-cap-decoded.yuv'
+    run([tools.ffmpeg, '-v', 'error', '-i', capped_source, '-map', '0:v:0', '-an', '-pix_fmt', 'yuv420p',
+         '-f', 'rawvideo', decoded_capped])
+    size_cap = {}
+    for mode in ('qp', 'crf'):
+        for quality in range(10, 31):
+            prefix = root / f'size-cap-scan-{mode}-{quality}'
+            if run([args.baseline_driver, 1920, 1080, f'crf:{quality}' if mode == 'crf' else quality, 1, decoded_capped,
+                    prefix.with_suffix('.h264'), prefix.with_suffix('.recon.yuv'), prefix.with_suffix('.own.yuv'),
+                    'true', 250], success=False).returncode == 0:
+                size_cap[mode] = quality
+                break
+        if size_cap.get(mode, 10) == 10:
+            raise ValueError(f'no {mode} from 11 to 30 is the finest at which the base codes the 1080p noise')
+        native(['-i', capped_source, '-an', '-c:v', 'libx264', f'-{mode}', size_cap[mode],
+                root / f'size-cap-{mode}.mp4'], 'size-cap', f'{mode}-{size_cap[mode]}')
+
     metadata_rows = []
     for index, (rate, sar, frames) in enumerate([
         ('24/1', '1/1', 4), ('25/1', '4/3', 4), ('24000/1001', '12/11', 4),
@@ -1157,7 +1177,7 @@ def verify(args):
                    baseline_revision=args.baseline_revision,
                    encoder_output_changed=encoder_changed,
                    same_head_picture_references=len(anchors),
-                   cavlc_fallback=dict(crf=fallback_crf, slices=fallback_slices),
+                   cavlc_fallback=dict(crf=fallback_crf, slices=fallback_slices), size_cap=size_cap,
                    **{'actual_base_mp4_container_facts' if encoder_changed else 'actual_base_mp4_whole_bytes':
                       byte_groups(baseline_groups)},
                    actual_base_default_unselected_external_whole_bytes=byte_groups(unchanged_groups),
