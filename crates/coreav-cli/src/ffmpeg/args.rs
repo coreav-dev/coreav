@@ -304,7 +304,7 @@ pub enum Stage {
     Alone,
     /// Stops with `several::planned` once it may be written.
     Planning,
-    /// Writes it as the output of this index of several, beside its place.
+    /// Writes it beside its place, with this number in its name.
     Held(usize),
 }
 

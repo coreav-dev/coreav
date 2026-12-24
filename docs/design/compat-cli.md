@@ -1506,16 +1506,30 @@ opens every output before it writes one. Black box, the pinned `ffmpeg`
 9.0.2: a second output in a missing directory leaves the first with 0 bytes,
 a missing directory for the first leaves nothing, and a codec the second
 output's container does not take leaves both, unfinished. CoreAV does not
-imitate this. Whatever stops an output before the first is moved into place,
-a damaged input and a usage error included, refuses the whole command, so
-the fallback runs it from the start and leaves what FFmpeg leaves; in
-strict-safe mode nothing is left. Only moving a later output into place can
-still fail with the earlier ones written, with exit status 3.
+imitate this. Whatever stops an output, a damaged input and a usage error
+included, refuses the whole command with every destination as it was, so the
+fallback runs it from the start and leaves what FFmpeg leaves; in strict-safe
+mode nothing is left. Only an output that is also an input, a file that a
+concat list names included, is the usage error that its own command gives:
+FFmpeg would overwrite the source.
 
-Refused are standard input, outputs that are not one file each (standard
-output, images, raw video, segments), and two outputs that are or may be one
-file: the same path, names in one directory that differ only in case, or two
-names there that are not ASCII. The outputs are written one after another,
+That holds while the outputs are moved into place too (`output::place_all`).
+A move can fail after another succeeded, for example onto a file whose access
+list denies deletion, which FFmpeg can still overwrite. A replaced file
+therefore keeps a second, hidden name until the last move, and a failure puts
+it back and removes the outputs that replaced nothing. A file system without
+hard links refuses such a replacement before the first move. Only when putting
+a file back fails too does the command end with exit status 3 and some outputs
+written. A temporary name that is taken is passed over, never reused. A
+process that is killed leaves its hidden files, finished outputs among them;
+before the moves it has touched no destination.
+
+Refused are standard input and every other input that is not a regular file,
+because a pipe can be read only once; raw PCM input; outputs that are not one
+file each (standard output, images, raw video, segments); and two outputs that
+are or may be one file: the same file, names in one directory that differ only
+in case, or two names there of which one is not ASCII, since file systems fold
+those differently (`k` and the Kelvin sign are one name on APFS). The outputs are written one after another,
 each with its own decode of the input, so two encodes take as long as two
 commands. FFmpeg decodes once and encodes both at the same time.
 

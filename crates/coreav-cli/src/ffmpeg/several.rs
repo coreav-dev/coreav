@@ -1,36 +1,27 @@
 //! One input written to several outputs: a job for each output, all of them
 //! planned before any is written and none in place before all are written.
 
-use super::args::{self, Command, Muxer, Overwrite, Stage};
-use super::{Refusal, Stop, run_command};
+use super::args::{self, Command, Demuxer, Muxer, Overwrite, Stage};
+use super::{Refusal, Stop, also_an_input, list, run_command};
 use crate::fallback::{NotNative, Reason};
-use crate::output::{self, WriteFailure};
+use crate::output::{self, Held, PlaceError, WriteFailure};
 use crate::strict_safe::StrictSafe;
 use std::path::{Path, PathBuf};
-
-/// A finished output beside its destination, removed unless it is moved
-/// there.
-struct Held {
-    file: PathBuf,
-    path: PathBuf,
-    force: bool,
-}
-
-impl Drop for Held {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.file);
-    }
-}
 
 /// Runs `commands`, one for each output of a command line, in order.
 ///
 /// FFmpeg opens every output before it writes one, so what a failure leaves
-/// of them is FFmpeg's to decide: until the outputs are moved into place,
-/// anything that stops one is a refusal of the whole command.
+/// of them is FFmpeg's to decide: anything that stops one is a refusal of the
+/// whole command, with every destination as it was. Only an output that is
+/// also an input stays the error that its own command gives.
 pub(super) fn run(
     commands: Vec<Command>,
     strict_safe: StrictSafe,
 ) -> Result<serde_json::Value, Stop> {
+    for command in &commands {
+        let listed = inputs(command)?;
+        also_an_input(command, Path::new(&command.output), &listed)?;
+    }
     for (index, command) in commands.iter().enumerate() {
         admit(command, commands.get(..index).unwrap_or_default())?;
         match run_one(command, Stage::Planning, strict_safe) {
@@ -41,21 +32,19 @@ pub(super) fn run(
     }
     let mut summaries = Vec::with_capacity(commands.len());
     let mut held = Vec::with_capacity(commands.len());
-    for (index, command) in commands.iter().enumerate() {
-        summaries.push(run_one(command, Stage::Held(index), strict_safe).map_err(refused)?);
+    let mut number = 0;
+    for command in &commands {
         let path = PathBuf::from(&command.output);
-        held.push(Held {
-            file: output::held_path(&path, index),
-            path,
-            force: command.overwrite == Overwrite::Yes,
-        });
+        number = output::free_number(&path, number);
+        summaries.push(run_one(command, Stage::Held(number), strict_safe).map_err(refused)?);
+        let force = command.overwrite == Overwrite::Yes;
+        held.push(Held::new(path, number, force));
+        number += 1;
     }
-    for (index, held) in held.iter().enumerate() {
-        if let Err(error) = output::place(&held.file, &held.path, held.force) {
-            let stop = Stop::Failed(WriteFailure::output(&error));
-            return Err(if index == 0 { refused(stop) } else { stop });
-        }
-    }
+    output::place_all(&held).map_err(|error| match error {
+        PlaceError::Undone(error) => refused(Stop::Failed(WriteFailure::output(&error))),
+        PlaceError::Partial(error) => Stop::Failed(WriteFailure::output(&error)),
+    })?;
     Ok(serde_json::Value::Array(summaries))
 }
 
@@ -84,11 +73,29 @@ pub(super) fn planned() -> Refusal {
     Refusal::not_native("an output that is only planned")
 }
 
-/// Refuses what is not one regular file of its own.
-fn admit(command: &Command, before: &[Command]) -> Result<(), Refusal> {
-    if args::stdin(&command.input) {
-        return Err(Refusal::not_native("stdin with several outputs"));
+/// The files that a concat list names, once every input is found to be a file
+/// that can be read again for each output, and by the fallback after them.
+fn inputs(command: &Command) -> Result<Vec<PathBuf>, Stop> {
+    let input = Path::new(&command.input);
+    let more = command.more_inputs.iter().map(Path::new);
+    let regular = !args::stdin(&command.input)
+        && !matches!(command.demuxer, Some(Demuxer::S16le(_)))
+        && std::iter::once(input).chain(more).all(Path::is_file);
+    let listed = match command.demuxer {
+        Some(Demuxer::Concat { safe }) if regular => list(input, safe).map_err(refused)?,
+        _ => Vec::new(),
+    };
+    if !regular || !listed.iter().all(|path| path.is_file()) {
+        return Err(Refusal::not_native(
+            "several outputs of raw PCM, or of an input that is not a regular file",
+        )
+        .into());
     }
+    Ok(listed)
+}
+
+/// Refuses an output that is not one regular file of its own.
+fn admit(command: &Command, before: &[Command]) -> Result<(), Refusal> {
     if command.output == "-"
         || args::stdout(&command.output)
         || command.muxer.frames()
@@ -121,7 +128,7 @@ fn may_be_one_file(a: &Path, b: &Path) -> bool {
     let (x, y) = (x.to_string_lossy(), y.to_string_lossy());
     output::same_file(a, b)
         || directory(a) == directory(b)
-            && (x.eq_ignore_ascii_case(&y) || !x.is_ascii() && !y.is_ascii())
+            && (x.eq_ignore_ascii_case(&y) || !x.is_ascii() || !y.is_ascii())
 }
 
 fn refused(stop: Stop) -> Stop {

@@ -18,6 +18,7 @@ mod encoded_mp4;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 use encoded_mp4::{Fixture, ffmpeg, native, observed, probe};
 
@@ -31,8 +32,6 @@ fn source(dir: &Path) {
     let raw = ["-i", "in.mp4", "-ac", "1", "-f", "s16le", "in.raw"];
     ffmpeg(&raw, dir);
 }
-
-const RAW: [&str; 8] = ["-f", "s16le", "-ar", "48000", "-ac", "1", "-i", "in.raw"];
 
 /// Every file of `dir`, hidden ones too, with its bytes.
 fn files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
@@ -90,6 +89,9 @@ fn each_output_is_the_file_its_own_command_writes() {
             .collect();
         let (last, options) = arguments.split_last().unwrap();
         let before = files(dir).len();
+        for (_, file) in *outputs {
+            std::fs::write(dir.join(file), "replaced").unwrap();
+        }
         let result = native(dir, input, "in.mp4", options, last);
         assert!(result.status.success(), "{input:?} {outputs:?}: {result:?}");
         assert_eq!(files(dir).len(), before + outputs.len(), "{outputs:?}");
@@ -176,9 +178,37 @@ fn a_failure_leaves_nothing_and_the_fallback_leaves_what_ffmpeg_leaves() {
         (false, &[], "-y -i in.mp4 a.mp4 -c:v missing b.mp4"),
         (false, &[], "-y -i in.mp4 a.mp4 -t abc b.mp4"),
         (false, &[], "-y -i in.mp4 a.mp4 b.missing"),
-        (false, &[], "-y -i in.mp4 a.mp4 in.mp4"),
         (false, &[], "-y -i in.mp4 -c copy a.mp4 -c copy a.mp4"),
         (false, &[], "-y -i in.mp4 -c copy a.mp4 -c copy ./a.mp4"),
+        (false, &[], "-y -i in.mp4 -c copy a.mp4 -an -c copy A.mp4"),
+        (
+            false,
+            &[],
+            "-y -i in.mp4 -c copy k.mp4 -an -c copy \u{212a}.mp4",
+        ),
+        (
+            false,
+            &[],
+            "-y -i in.mp4 -c copy \u{df}.mp4 -an -c copy ss.mp4",
+        ),
+        (false, &[], "-y -i in.mp4 -c copy a.mp4 -c copy b.mp4/"),
+        (
+            false,
+            &["a.mp4"],
+            "-y -i in.mp4 -c copy a.mp4 -c copy b.mp4/",
+        ),
+        (false, &[], "-y -i in.mp4 -c copy a.mp4/ -c copy b.mp4"),
+        (
+            false,
+            &[],
+            "-y -i in.mp4 -i in.mp4 -map 0:v -map 1:a -c copy a.mp4 -c copy missing/b.mp4",
+        ),
+        (
+            false,
+            &["a.wav"],
+            "-y -f s16le -ar 48000 -ac 1 -i in.raw a.wav b.wav",
+        ),
+        (false, &[], "-y -f s16le -ar 48000 -ac 1 -i - a.wav b.wav"),
         (false, &["b.mp4"], "-i in.mp4 a.mp4 b.mp4"),
         (false, &["b.mp4"], "-n -i in.mp4 a.mp4 b.mp4"),
         (false, &["a.mp4"], "-n -i in.mp4 a.mp4 b.mp4"),
@@ -240,57 +270,133 @@ fn over(dir: &Path, markers: &[&str], line: &[&str]) -> Output {
         .unwrap()
 }
 
+/// A pipe can be read once, and the fallback has to read it.
 #[test]
-fn raw_audio_is_written_to_each_output() {
-    let fixture = Fixture::new("several-outputs-raw");
+fn an_input_that_is_a_pipe_is_left_to_the_fallback() {
+    let fixture = Fixture::new("several-outputs-pipe");
     let dir = &fixture.0;
     source(dir);
-    let single = over(dir, &[], &[&["-n"], &RAW[..], &["single.wav"]].concat());
-    assert!(single.status.success(), "{single:?}");
-    let both = over(dir, &[], &[&["-n"], &RAW[..], &["a.wav", "b.wav"]].concat());
-    assert!(both.status.success(), "{both:?}");
-    let files = files(dir);
-    assert!(files["a.wav"] == files["single.wav"]);
-    assert!(files["b.wav"] == files["single.wav"]);
-    assert_eq!(files.len(), 5, "{:?}", files.keys());
+    let oracle = test_oracle::require().ffmpeg().to_path_buf();
+    std::fs::write(dir.join("list.txt"), "file pipe\n").unwrap();
+    let raw = "-y -f s16le -ar 48000 -ac 1 -i pipe a.wav b.wav";
+    let raw: Vec<&str> = raw.split(' ').collect();
+    let mkv = [
+        "-y", "-i", "pipe", "-c", "copy", "a.mkv", "-c", "copy", "b.mkv",
+    ];
+    let list = [
+        "-y", "-f", "concat", "-i", "list.txt", "-c", "copy", "a.mp4", "b.mp4",
+    ];
+    ffmpeg(&["-i", "in.mp4", "-c", "copy", "in.mkv"], dir);
+    let ended = |mut command| bounded::output(&mut command, None, Duration::from_secs(60)).unwrap();
+    let run = |line: &[&str], fallback: &Path| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_coreav"));
+        command.arg("ffmpeg").args(line).current_dir(dir);
+        command
+            .env("COREAV_FALLBACK", fallback)
+            .env("COREAV_FFMPEG", &oracle);
+        command.env_remove("COREAV_STRICT_SAFE");
+        command
+    };
+    let made = Command::new("mkfifo")
+        .arg(dir.join("pipe"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    for line in [&raw[..], &mkv, &list] {
+        let result = ended(run(line, &dir.join("no-whole-command-fallback")));
+        assert_eq!(result.status.code(), Some(4), "{line:?}: {result:?}");
+    }
+    for (line, bytes, files) in [
+        (&raw[..], "in.raw", ["a.wav", "b.wav"]),
+        (&mkv, "in.mkv", ["a.mkv", "b.mkv"]),
+    ] {
+        let mut feed = Command::new("bash");
+        let mut feed = feed
+            .args(["-c", "cat \"$1\" > pipe", "--", bytes])
+            .current_dir(dir)
+            .spawn()
+            .unwrap();
+        let result = ended(run(line, &oracle));
+        assert!(result.status.success(), "{line:?}: {result:?}");
+        assert!(feed.wait().unwrap().success());
+        for file in files {
+            let times = [
+                "-show_entries",
+                "packet=stream_index,pts,size",
+                "-of",
+                "csv",
+            ];
+            let packets = |file| probe(dir, &[&times[..], &[file]].concat());
+            let source = if bytes == "in.raw" { file } else { bytes };
+            assert!(packets(file).lines().count() > 10, "{file}");
+            assert_eq!(packets(file), packets(source), "{file}");
+        }
+    }
 }
 
-/// A file that already has the name an output is held under is not the
-/// command's to replace or remove.
+/// Files that already have the names the outputs would be held under are not
+/// the command's to replace or remove.
 #[test]
-fn a_file_with_a_held_name_is_kept() {
+fn files_with_the_held_names_are_kept() {
     let fixture = Fixture::new("several-outputs-names");
     let dir = &fixture.0;
     source(dir);
-    let copy = ["-c", "copy"];
-    for index in [0, 1] {
-        for last in ["b.mp4", "missing/b.mp4"] {
-            let name = ["a.mp4", "b.mp4"][index];
-            let marker = format!(".{name}.coreav-$$-{index}.part");
-            let line = [
-                &["-y", "-i", "in.mp4"],
-                &copy[..],
-                &["a.mp4"],
-                &copy,
-                &[last],
-            ]
-            .concat();
-            let before = files(dir).len();
-            let result = over(dir, &[&marker], &line);
-            assert_eq!(result.status.code(), Some(4), "{marker} {last}: {result:?}");
-            let after = files(dir);
-            assert_eq!(
-                after.len(),
-                before + 1,
-                "{marker} {last}: {:?}",
-                after.keys()
-            );
-            let kept = after.iter().find(|(name, _)| name.ends_with(".part"));
-            let (name, bytes) = kept.unwrap();
-            assert_eq!(bytes, b"kept");
+    let markers = [0, 1, 2]
+        .map(|number| ["a.mp4", "b.mp4"].map(|name| format!(".{name}.coreav-$$-{number}.part")));
+    let markers: Vec<&str> = markers.iter().flatten().map(String::as_str).collect();
+    let copy = ["-y", "-i", "in.mp4", "-c", "copy", "a.mp4", "-c", "copy"];
+    for (last, code, outputs) in [("missing/b.mp4", 4, 0), ("b.mp4", 0, 2), ("b.mp4", 0, 2)] {
+        let result = over(dir, &markers, &[&copy[..], &[last]].concat());
+        assert_eq!(result.status.code(), Some(code), "{last}: {result:?}");
+        let after = files(dir);
+        let kept = after.iter().filter(|(name, _)| name.ends_with(".part"));
+        let kept: Vec<_> = kept
+            .map(|(name, bytes)| (name.clone(), bytes == b"kept"))
+            .collect();
+        assert_eq!(kept.len(), markers.len(), "{last}: {kept:?}");
+        assert_eq!(
+            after.len(),
+            2 + kept.len() + outputs,
+            "{last}: {:?}",
+            after.keys()
+        );
+        for (name, untouched) in kept {
+            assert!(untouched, "{name}");
             std::fs::remove_file(dir.join(name)).unwrap();
         }
     }
+}
+
+/// Without `-y`, an output that another program creates after planning is not
+/// replaced. The encoder of the second output creates it here, empty because
+/// an encoder may not write to files.
+#[test]
+fn a_file_created_while_the_outputs_are_written_is_kept() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new("several-outputs-created");
+    let dir = &fixture.0;
+    source(dir);
+    let oracle = test_oracle::require().ffmpeg().to_path_buf();
+    let (work, encoder) = (dir.display(), dir.join("encoder"));
+    let script = format!(
+        "#!/bin/bash\nif ls '{work}'/.a.mkv.coreav-* > /dev/null 2>&1; then\n\
+         : >> '{work}/b.mp3'\nfi\nexec '{}' \"$@\"\n",
+        oracle.display()
+    );
+    std::fs::write(&encoder, script).unwrap();
+    std::fs::set_permissions(&encoder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let line = "-n -i in.mp4 -c copy a.mkv -vn -c:a libmp3lame b.mp3";
+    let line: Vec<&str> = line.split(' ').collect();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_coreav"));
+    command.arg("ffmpeg").args(line).current_dir(dir);
+    command.env("COREAV_FFMPEG", &encoder);
+    command.env("COREAV_FALLBACK", dir.join("no-whole-command-fallback"));
+    command.env_remove("COREAV_STRICT_SAFE");
+    let result = bounded::output(&mut command, None, Duration::from_secs(60)).unwrap();
+    assert_eq!(result.status.code(), Some(4), "{result:?}");
+    let files = files(dir);
+    assert_eq!(files["b.mp3"], b"", "{result:?}");
+    assert_eq!(files.len(), 4, "{:?}", files.keys());
 }
 
 #[test]
@@ -312,21 +418,31 @@ fn long_names_that_begin_alike_are_written() {
 }
 
 #[test]
-fn a_file_that_a_list_names_is_not_an_output() {
+fn an_input_is_not_an_output() {
     let fixture = Fixture::new("several-outputs-list");
     let dir = &fixture.0;
     source(dir);
     std::fs::copy(dir.join("in.mp4"), dir.join("second.mp4")).unwrap();
     std::fs::write(dir.join("list.txt"), "file in.mp4\nfile second.mp4\n").unwrap();
     let before = files(dir);
+    for line in [
+        "-y -i in.mp4 in.mp4",
+        "-y -i in.mp4 a.mp4 -c copy in.mp4",
+        "-y -i in.mp4 -i second.mp4 -c copy a.mp4 -c copy second.mp4",
+    ] {
+        let line: Vec<&str> = line.split(' ').collect();
+        let result = over(dir, &[], &line);
+        assert_eq!(result.status.code(), Some(2), "{line:?}: {result:?}");
+        assert!(files(dir) == before, "{line:?}");
+    }
     let join = ["-y", "-f", "concat", "-i", "list.txt", "-c", "copy"];
-    for (outputs, code) in [
-        (&["in.mp4"][..], 2),
-        (&["in.mp4", "-c", "copy", "b.mp4"], 4),
-        (&["b.mp4", "-c", "copy", "second.mp4"], 4),
+    for outputs in [
+        &["in.mp4"][..],
+        &["in.mp4", "-c", "copy", "b.mp4"],
+        &["b.mp4", "-c", "copy", "second.mp4"],
     ] {
         let result = over(dir, &[], &[&join[..], outputs].concat());
-        assert_eq!(result.status.code(), Some(code), "{outputs:?}: {result:?}");
+        assert_eq!(result.status.code(), Some(2), "{outputs:?}: {result:?}");
         assert!(files(dir) == before, "{outputs:?}");
     }
     let result = over(

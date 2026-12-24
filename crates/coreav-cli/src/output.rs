@@ -289,7 +289,7 @@ pub enum Placement {
         /// Replaces a file there.
         force: bool,
     },
-    /// It stays at [`held_path`] with this index, for a command that puts
+    /// It stays at [`held_path`] with this number, for a command that puts
     /// several outputs in place together.
     Held(usize),
 }
@@ -301,8 +301,16 @@ impl From<bool> for Placement {
 }
 
 /// Where a finished output of `path` is held ([`Placement::Held`]).
-pub fn held_path(path: &Path, index: usize) -> PathBuf {
-    tagged_temporary_path(path, &format!("-{index}"))
+pub fn held_path(path: &Path, number: usize) -> PathBuf {
+    tagged_temporary_path(path, &format!("-{number}"))
+}
+
+/// The first number from `from` on that no file next to `path` has in its
+/// name ([`held_path`]).
+pub(crate) fn free_number(path: &Path, from: usize) -> usize {
+    (from..)
+        .find(|number| std::fs::symlink_metadata(held_path(path, *number)).is_err())
+        .unwrap_or(from)
 }
 
 /// Runs `write` on a new file next to `path` and moves it to `path` once
@@ -330,7 +338,7 @@ pub fn to_file_patched<T>(
     let placement = placement.into();
     let temporary = match placement {
         Placement::Now { .. } => temporary_path(path),
-        Placement::Held(index) => held_path(path, index),
+        Placement::Held(number) => held_path(path, number),
     };
     let file = std::fs::OpenOptions::new()
         .write(true)
@@ -378,6 +386,11 @@ pub fn to_file_patched<T>(
 /// gets a rename after one more check.
 pub fn place(temporary: &Path, path: &Path, force: bool) -> std::io::Result<()> {
     check_regular_file(path)?;
+    put(temporary, path, force)
+}
+
+/// [`place`] for a `path` that is already checked.
+fn put(temporary: &Path, path: &Path, force: bool) -> std::io::Result<()> {
     if force {
         if let Ok(old) = std::fs::symlink_metadata(path) {
             if old.is_file() {
@@ -396,6 +409,82 @@ pub fn place(temporary: &Path, path: &Path, force: bool) -> std::io::Result<()> 
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(error),
         Err(_) if std::fs::symlink_metadata(path).is_err() => std::fs::rename(temporary, path),
         Err(error) => Err(error),
+    }
+}
+
+/// A finished output beside its destination, removed unless it is put there.
+#[derive(Debug)]
+pub(crate) struct Held {
+    file: PathBuf,
+    path: PathBuf,
+    force: bool,
+}
+
+impl Held {
+    /// The output of `path` that [`to_file`] wrote with
+    /// [`Placement::Held`] and this number.
+    pub(crate) fn new(path: PathBuf, number: usize, force: bool) -> Self {
+        Self {
+            file: held_path(&path, number),
+            path,
+            force,
+        }
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.file);
+    }
+}
+
+/// Why [`place_all`] stopped.
+#[derive(Debug)]
+pub(crate) enum PlaceError {
+    /// Every destination is as it was.
+    Undone(std::io::Error),
+    /// Some destinations have their new file.
+    Partial(std::io::Error),
+}
+
+/// [`place`] for all of `outputs`, or for none: when one cannot be placed,
+/// those before it are taken back. A file that is to be replaced keeps a
+/// second name until all are placed, so it is never missing.
+pub(crate) fn place_all(outputs: &[Held]) -> Result<(), PlaceError> {
+    let mut old: Vec<Option<PathBuf>> = Vec::with_capacity(outputs.len());
+    let mut placed = 0;
+    let result = outputs.iter().enumerate().try_for_each(|(index, held)| {
+        check_regular_file(&held.path)?;
+        let exists = std::fs::symlink_metadata(&held.path).is_ok();
+        let last = index + 1 == outputs.len();
+        old.push(if exists && held.force && !last {
+            let name = held_path(&held.path, free_number(&held.path, 0));
+            std::fs::hard_link(&held.path, &name)?;
+            Some(name)
+        } else {
+            None
+        });
+        put(&held.file, &held.path, held.force)?;
+        placed = index + 1;
+        Ok(())
+    });
+    let mut undone = Ok(());
+    for (index, (held, old)) in outputs.iter().zip(&old).enumerate() {
+        let taken_back = match (&result, old) {
+            (Err(_), Some(old)) if index < placed => std::fs::rename(old, &held.path),
+            (Err(_), None) if index < placed => std::fs::remove_file(&held.path),
+            (_, Some(old)) => {
+                let _ = std::fs::remove_file(old);
+                Ok(())
+            }
+            (_, None) => Ok(()),
+        };
+        undone = undone.and(taken_back);
+    }
+    match (result, undone) {
+        (Ok(()), _) => Ok(()),
+        (Err(error), Ok(())) => Err(PlaceError::Undone(error)),
+        (Err(error), Err(_)) => Err(PlaceError::Partial(error)),
     }
 }
 
@@ -441,6 +530,48 @@ mod tests {
             let kept = &temporary[1..temporary.len() - suffix.len()];
             assert!(name.starts_with(kept));
         }
+    }
+
+    #[test]
+    fn outputs_are_placed_together_or_not_at_all() {
+        let dir = scratch("together");
+        let names = ["replaced", "new", "last"].map(|name| dir.join(name));
+        let held = |forced: bool| {
+            let held = |(index, path): (usize, &PathBuf)| Held::new(path.clone(), index, forced);
+            names.iter().enumerate().map(held).collect::<Vec<_>>()
+        };
+        let write = |outputs: &[Held]| {
+            for held in outputs {
+                std::fs::write(&held.file, "written").unwrap();
+            }
+        };
+        let read = || {
+            let read = |path: &PathBuf| std::fs::read_to_string(path).unwrap_or_default();
+            (
+                std::fs::read_dir(&dir).unwrap().count(),
+                names.each_ref().map(read),
+            )
+        };
+        std::fs::write(&names[0], "old").unwrap();
+        std::fs::write(&names[2], "old").unwrap();
+        let outputs = held(true);
+        write(&outputs[..2]);
+        let stopped = place_all(&outputs);
+        assert!(matches!(stopped, Err(PlaceError::Undone(_))), "{stopped:?}");
+        drop(outputs);
+        assert_eq!(read(), (2, ["old", "", "old"].map(str::to_owned)));
+        let outputs = held(false);
+        write(&outputs);
+        let stopped = place_all(&outputs);
+        assert!(matches!(stopped, Err(PlaceError::Undone(_))), "{stopped:?}");
+        drop(outputs);
+        assert_eq!(read(), (2, ["old", "", "old"].map(str::to_owned)));
+        let outputs = held(true);
+        write(&outputs);
+        place_all(&outputs).unwrap();
+        drop(outputs);
+        assert_eq!(read(), (3, ["written"; 3].map(str::to_owned)));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn scratch(name: &str) -> PathBuf {

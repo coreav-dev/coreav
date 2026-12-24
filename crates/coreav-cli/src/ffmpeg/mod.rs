@@ -2592,9 +2592,7 @@ fn check_placed_output(command: &Command, path: &Path) -> Result<bool, Refusal> 
 /// written.
 fn may_write(command: &Command, path: &Path) -> Result<bool, Refusal> {
     let input = command.input_file();
-    if let Some(message) = input.and_then(|input| output::input_alias(input, path)) {
-        return Err(Refusal::Usage(message));
-    }
+    also_an_input(command, path, &[])?;
     if output::check_regular_file(path).is_err() {
         return Err(Refusal::not_native(
             "output to a non-regular destination, linked file or unwritable file",
@@ -2602,6 +2600,18 @@ fn may_write(command: &Command, path: &Path) -> Result<bool, Refusal> {
     }
     let force = may_replace(command, path)?;
     if let Some(message) = output::refuse_output(input, path, force) {
+        return Err(Refusal::Usage(message));
+    }
+    Ok(force)
+}
+
+/// Refuses an output that is an input of `command`, or a file that its
+/// concat list names (`listed`).
+fn also_an_input(command: &Command, path: &Path, listed: &[PathBuf]) -> Result<(), Refusal> {
+    if let Some(message) = command
+        .input_file()
+        .and_then(|input| output::input_alias(input, path))
+    {
         return Err(Refusal::Usage(message));
     }
     if command
@@ -2613,7 +2623,13 @@ fn may_write(command: &Command, path: &Path) -> Result<bool, Refusal> {
             "The output is also an input file; write to another path".to_owned(),
         ));
     }
-    Ok(force)
+    if listed.iter().any(|input| output::same_file(input, path)) {
+        return Err(Refusal::Usage(format!(
+            "{} is an input file; write the output to another path",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Writes the output of `job`: to a temporary file next to each output,
@@ -2654,14 +2670,8 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
     }
     let path = PathBuf::from(&command.output);
     let placement = check_output(command, &path)?;
-    if let Job::Join { paths, .. } = job
-        && paths.iter().any(|p| output::same_file(p, &path))
-    {
-        return Err(Refusal::Usage(format!(
-            "{} is an input file; write the output to another path",
-            path.display()
-        ))
-        .into());
+    if let Job::Join { paths, .. } = job {
+        also_an_input(command, &path, paths)?;
     }
     let offsets = match job {
         Job::Join { paths, .. } => concat_offsets(paths)?,

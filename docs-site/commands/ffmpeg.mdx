@@ -147,7 +147,7 @@ A command line can write one or more inputs to several files, each with its own 
 coreav ffmpeg -i input.mp4 -c:a aac output.mp4 -c copy output.mkv
 ```
 
-Each output is the file its own command would write, so every one must be native by itself; otherwise the whole command goes to `ffmpeg`. All outputs are checked before any is written, and they are moved into place together at the end. If anything fails before that, no output is changed, and the whole command goes to `ffmpeg`, or is refused with exit status 4 in strict-safe mode. Standard input, standard output, images, raw video and segments are not native with several outputs.
+Each output is the file its own command would write, so every one must be native by itself; otherwise the whole command goes to `ffmpeg`. All outputs are checked before any is written, and they are moved into place together at the end. If anything fails, no output is changed, and the whole command goes to `ffmpeg`, or is refused with exit status 4 in strict-safe mode. Standard input, pipes, raw PCM input, standard output, images, raw video and segments are not native with several outputs.
 
 CoreAV writes the outputs one after another. Two encodes take as long as two separate commands, and longer than one `ffmpeg` command, which decodes the input once and encodes both together.
 
