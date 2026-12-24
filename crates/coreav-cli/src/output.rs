@@ -578,6 +578,21 @@ mod tests {
         assert_eq!(read(), (2, ["old", "", "old"].map(str::to_owned)));
         let outputs = held(true);
         write(&outputs);
+        let placed = place_all(&outputs);
+        drop(outputs);
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            placed.unwrap();
+            assert_eq!(read(), (3, ["written"; 3].map(str::to_owned)));
+        } else {
+            assert!(matches!(placed, Err(PlaceError::Undone(_))), "{placed:?}");
+            assert_eq!(read(), (2, ["old", "", "old"].map(str::to_owned)));
+        }
+        for name in &names[..2] {
+            let _ = std::fs::remove_file(name);
+        }
+        std::fs::write(&names[2], "old").unwrap();
+        let outputs = held(true);
+        write(&outputs);
         place_all(&outputs).unwrap();
         drop(outputs);
         assert_eq!(read(), (3, ["written"; 3].map(str::to_owned)));
