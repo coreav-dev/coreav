@@ -219,7 +219,9 @@ unsafe fn band(
             let count = group(block.size[0] - x);
             let output = unsafe { block.output.add(y * block.stride + x) };
             let original = unsafe { load(output, count) };
-            seen = _mm256_or_si256(seen, original);
+            if cfg!(debug_assertions) {
+                seen = _mm256_or_si256(seen, original);
+            }
             let index = _mm256_and_si256(
                 _mm256_sub_epi16(_mm256_srl_epi16(original, shift), position),
                 _mm256_set1_epi16(31),
@@ -229,12 +231,14 @@ unsafe fn band(
                 _mm256_max_epi16(_mm256_add_epi16(original, offset), _mm256_setzero_si256()),
                 maximum,
             );
-            changed = tally(changed, original, value, count);
+            if cfg!(debug_assertions) {
+                changed = tally(changed, original, value, count);
+            }
             unsafe { store(output, count, value) };
             x += count;
         }
     }
-    if _mm256_testc_si256(maximum, seen) == 0 {
+    if cfg!(debug_assertions) && _mm256_testc_si256(maximum, seen) == 0 {
         return Err(Error::Sample);
     }
     Ok(total(changed))
@@ -260,10 +264,14 @@ unsafe fn edge(
             let at = y * block.stride + x;
             let original = unsafe { load(block.source.add(at), count) };
             let mut index = _mm256_set1_epi16(2);
-            seen = _mm256_or_si256(seen, original);
+            if cfg!(debug_assertions) {
+                seen = _mm256_or_si256(seen, original);
+            }
             for row in block.neighbours {
                 let neighbour = unsafe { load(row.add(at), count) };
-                seen = _mm256_or_si256(seen, neighbour);
+                if cfg!(debug_assertions) {
+                    seen = _mm256_or_si256(seen, neighbour);
+                }
                 index = _mm256_add_epi16(
                     index,
                     _mm256_sub_epi16(
@@ -277,12 +285,14 @@ unsafe fn edge(
                 _mm256_max_epi16(_mm256_add_epi16(original, offset), _mm256_setzero_si256()),
                 maximum,
             );
-            changed = tally(changed, original, value, count);
+            if cfg!(debug_assertions) {
+                changed = tally(changed, original, value, count);
+            }
             unsafe { store(block.output.add(at), count, value) };
             x += count;
         }
     }
-    if _mm256_testc_si256(maximum, seen) == 0 {
+    if cfg!(debug_assertions) && _mm256_testc_si256(maximum, seen) == 0 {
         return Err(Error::Sample);
     }
     Ok(total(changed))

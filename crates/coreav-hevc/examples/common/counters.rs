@@ -1,5 +1,7 @@
+/// Leaves out the changed-sample counts without debug assertions, since the decoder then
+/// makes none.
 pub fn inter_stats(stats: coreav_hevc::InterStats) -> serde_json::Value {
-    serde_json::json!({"skip_units":stats.skip_units,"prediction_units":stats.prediction_units,
+    let mut value = serde_json::json!({"skip_units":stats.skip_units,"prediction_units":stats.prediction_units,
         "p_units":stats.p_units,"b_units":stats.b_units,"bi_units":stats.bi_units,
         "merge_units":stats.merge_units,"amvp_lists":stats.amvp_lists,
         "temporal_units":stats.temporal_units,"weighted_units":stats.weighted_units,
@@ -8,7 +10,15 @@ pub fn inter_stats(stats: coreav_hevc::InterStats) -> serde_json::Value {
         "fractional_chroma_units":stats.fractional_chroma_units,
         "negative_motion_units":stats.negative_motion_units,"long_term_units":stats.long_term_units,
         "list_modification_units":stats.list_modification_units,"partitions":stats.partitions,
-        "boundary_strengths":stats.boundary_strengths,"boundary_changed_samples":stats.boundary_changed_samples})
+        "boundary_strengths":stats.boundary_strengths,"boundary_changed_samples":stats.boundary_changed_samples});
+    if !cfg!(debug_assertions)
+        && let Some(fields) = value.as_object_mut()
+    {
+        for name in ["weighted_changed_samples", "boundary_changed_samples"] {
+            fields.remove(name);
+        }
+    }
+    value
 }
 
 pub fn header_stats(headers: coreav_hevc::Summary) -> serde_json::Value {

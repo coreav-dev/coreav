@@ -30,6 +30,7 @@ fuzz_target!(|data: &[u8]| {
     };
     let backend = NativeAv1::with_options(NativeOptions {
         keyframes_only: options & 1 != 0,
+        threads: Some(1 + usize::from(options >> 2 & 3)),
     });
     let stream = StreamConfig {
         config: (options & 2 != 0).then(|| CodecConfig {

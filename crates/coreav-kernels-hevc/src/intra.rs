@@ -72,7 +72,8 @@ fn angular_ref<T: Copy>(p: &[T], corner: i32, mode: u8, index: i32) -> Result<T,
 /// The first `4*N+1` references are ordered from `p[-1][2*N-1]` up the left
 /// edge to `p[-1][-1]`, then right to `p[2*N-1][-1]`. `None` means unavailable
 /// according to the caller's coding-order, slice, tile and constrained-intra rules.
-/// Extra references are ignored. Available samples must fit `depth`.
+/// Extra references are ignored. Available samples must fit `depth`, which only builds with
+/// debug assertions verify.
 /// Output padding is unchanged. Invalid inputs are rejected before output writes.
 pub fn predict_intra(
     config: IntraPrediction,
@@ -112,7 +113,7 @@ fn reference_samples(
         *sample = reference.unwrap_or(0);
         available &= reference.is_some();
     }
-    if crate::domain::exceeds(&p, config.depth.max_sample()) {
+    if crate::domain::refuses(&p, config.depth.max_sample()) {
         return Err(Error::Sample);
     }
     if !available {

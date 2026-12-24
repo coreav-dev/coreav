@@ -10,7 +10,12 @@ unsafe extern "C" {
 const READ_WRITE: i32 = 3;
 const PRIVATE_ANONYMOUS: i32 = 0x22;
 const PAGE: usize = 4096;
-const SAMPLES: usize = PAGE / size_of::<u16>();
+
+/// Integers, for which any bytes are a value.
+pub(crate) trait Word: Copy {}
+impl Word for u8 {}
+impl Word for i16 {}
+impl Word for u16 {}
 
 /// One page of samples between two inaccessible pages.
 pub(crate) struct Fence(*mut u8);
@@ -35,15 +40,16 @@ impl Fence {
     }
 
     /// Copies `values` against the page before them, or against the page after them.
-    pub(crate) fn hold(&mut self, values: &[u16], against_start: bool) -> &mut [u16] {
-        assert!(values.len() <= SAMPLES);
+    pub(crate) fn hold<T: Word>(&mut self, values: &[T], against_start: bool) -> &mut [T] {
+        let capacity = PAGE / size_of::<T>();
+        assert!(values.len() <= capacity);
         let start = if against_start {
             0
         } else {
-            SAMPLES - values.len()
+            capacity - values.len()
         };
         let held = unsafe {
-            let page = self.0.add(PAGE).cast::<u16>();
+            let page = self.0.add(PAGE).cast::<T>();
             core::slice::from_raw_parts_mut(page.add(start), values.len())
         };
         held.copy_from_slice(values);

@@ -1,4 +1,5 @@
 """scripts/av1_corpus_speed.py: what each profile sample counts for, and the ratios."""
+import argparse
 import json
 import pathlib
 import sys
@@ -93,6 +94,20 @@ class Summary(unittest.TestCase):
         self.assertIn('seconds, candidate / baseline: geometric mean 1.0000', text)
         self.assertIn('instructions, candidate / baseline: geometric mean 1.0000', text)
         self.assertIn('| 50.00% | a |', text)
+
+    def test_scaling_compares_equal_thread_counts_and_each_decoder_with_itself(self):
+        records = [{'cpus': 4, 'scaling': {'1': {'candidate': 8.0, 'oracle': 4.0}, '4': {'candidate': c, 'oracle': 1.0}}}
+                   for c in (2.0, 8.0)]
+        text = '\n'.join(speed.scaling_summary(records))
+        self.assertIn('| 1 | 2.0000 | 2.0000 to 2.0000 | 1.0000 | 1.0000 |', text)
+        self.assertIn('| 4 | 4.0000 | 2.0000 to 8.0000 | 0.5000 | 0.2500 |', text)
+        with self.assertRaises(SystemExit):
+            speed.scaling_summary([*records, {'cpus': 4, 'scaling': {'1': {'candidate': 1.0, 'oracle': 1.0}}}])
+
+    def test_thread_counts_start_at_one(self):
+        self.assertEqual(speed.thread_counts('1,8'), [1, 8])
+        with self.assertRaises(argparse.ArgumentTypeError):
+            speed.thread_counts('4,0')
 
     def test_a_run_without_a_baseline_has_no_ratio_to_it(self):
         text = speed.summary([{'seconds': {'candidate': 2.0, 'oracle': 1.0}, 'instructions': {'candidate': 300},
