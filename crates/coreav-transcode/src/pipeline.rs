@@ -44,7 +44,9 @@ use coreav_worker::ExecLauncher;
 
 use crate::aac::AacAudio;
 use crate::annexb::{self, AnnexBReader};
-use crate::audio::{AudioEnd, AudioRange, AudioSummary, Encode, EncodedAudio, OpusAudio};
+use crate::audio::{
+    AudioEnd, AudioPlacement, AudioRange, AudioSummary, Encode, EncodedAudio, OpusAudio,
+};
 use crate::encoder::{
     Encoder, EncoderChoice, EncoderLimits, EncoderProgram, EncoderSettings, FrameRate, RateControl,
     Sink, Timing, find_encoder, min_keyint,
@@ -734,21 +736,24 @@ fn execute<S: Source, W: Write>(
         }
         _ => None,
     };
-    let audio_range = part.then(|| AudioRange {
-        start: start.seconds(),
-        end: match options.limit {
-            Some(OutputLimit::Duration(seconds)) => Some(AudioEnd::At(seconds)),
-            Some(OutputLimit::Frames(_)) => video_end.map(AudioEnd::FramesBy),
-            None => None,
-        },
-    });
+    let placement = if part {
+        AudioPlacement::Range(AudioRange {
+            start: start.seconds(),
+            end: match options.limit {
+                Some(OutputLimit::Duration(seconds)) => Some(AudioEnd::At(seconds)),
+                Some(OutputLimit::Frames(_)) => video_end.map(AudioEnd::FramesBy),
+                None => None,
+            },
+        })
+    } else {
+        AudioPlacement::Source
+    };
     let audio = match (encode, &options.audio) {
         (_, AudioMode::Pcm(pcm)) => Some(EncodedAudio::pcm(pcm)?),
         (Some(encode), _) => Some(crate::audio::encode(
             &mut source,
             &encode,
-            None,
-            audio_range,
+            placement,
             crate::audio::Timing::default(),
             &coreav_audio::Limits {
                 isobmff: options.isobmff_limits,

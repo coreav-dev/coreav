@@ -182,6 +182,49 @@ for 1, 2, 3, 8 threads and one per CPU, for FLAC and for MP3).
   `ffmpeg` 0.40 s); a thread pool crate, which the standard library makes
   unnecessary.
 
+## Part of a stream
+
+A sink can ask for part of the output (`Sink::wanted`, a range of samples per
+channel, asked once the output's rate is known). It gets the samples a decode
+of the whole stream writes there, bit for bit, on any number of threads and
+with any conversion.
+
+What is outside the range is left undecoded only where that cannot change the
+samples inside it, on one thread, without a conversion, and when the output is
+one span of the media (no edit list, or one media edit):
+
+- **After the range**: decoding an MP4 track of AAC, FLAC or Opus stops once
+  the last wanted sample is written. MP3 is decoded to its end, since its
+  frames are cut from the packets anew and do not follow their entries.
+- **Before the range**: packets of an AAC track in MP4 are passed over by
+  their entries in the sample tables. Every packet decodes to as many samples,
+  so the packet that holds the first wanted sample is known without reading
+  the others. It needs the state of one packet before it ("Threads"), which is
+  decoded and dropped. Noise bands keep their values, since they depend on the
+  packet's position in the stream.
+  - A damaged packet lasts as long as its entry states, and only decoding
+    shows the damage. So only packets whose entries state one frame are passed
+    over, and from the first that states another duration on, every packet is
+    decoded. A track whose timescale cannot state a frame, such as 1,000 at
+    44.1 kHz, is therefore decoded from its start.
+  - An independently switched coupling channel can need more than one packet:
+    when the packet before does not have it, its overlap is the one of the
+    last packet that did (below). `Decoder::pass_over` makes the decoder
+    report the first wanted packet that needs such an overlap instead of
+    decoding it. The packets from the track's first on are then decoded and
+    dropped, which sets the exact state, and the packet is decoded again.
+- FLAC, MP3 and Opus packets before the range are decoded: their sample counts
+  are only in the packets, and an MP3 frame's state can reach back further than
+  a bounded number of packets. Matroska tracks are decoded whole.
+
+Damage in a packet that is not decoded is not reported and does not count
+towards `max_decode_errors`, nor does damage in the packet decoded only for its
+overlap. A sink that wants the output's first sample gets every packet before
+it decoded, so damage there is reported as before.
+
+A sink sees nothing while the samples before its range are decoded. A caller
+with a time limit checks it in the source's reads too, as the audio encode does.
+
 ## Edit lists
 
 Status: Accepted. The rules and bars were fixed before the code and the
@@ -1327,7 +1370,16 @@ question every pipeline user's.
   4.6.8.3.3 does, even where the CCE's own TNS filter has spread energy
   into them; `al07` at 48 kHz and up needs this (round 1 missed those
   eight streams without it). A CCE whose target element is not in the
-  frame couples into nothing.
+  frame couples into nothing. A frame may lack a CCE that earlier frames had:
+  a `raw_data_block()` holds "from 0 to at most 16 instances" of an element
+  (4.5.2.1.1). When an independently switched one returns, it overlaps with
+  the last frame that had it. ISO/IEC 14496-3:2009 does not decide this: for
+  each channel it adds the first half of a windowed sequence to "the second
+  half of the previous block windowed sequence" (4.6.11.1), "the second
+  (right) half of the previous window_sequence" (4.6.11.3.3), and does not
+  say which one is previous for a channel the frame before lacks. A job of
+  the threaded decode is primed with one packet, so such a stream can decode
+  to other samples there.
 - **Numerics**: 32-bit floating point throughout, full scale ±1.0 (the
   standard's 16-bit full scale is 32,768). |q|^(4/3) comes from a table of
   the 8,192 values a codeword can carry, and 2^((sf - 100) / 4) from the

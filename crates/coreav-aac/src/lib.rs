@@ -40,6 +40,8 @@
 //! - A frame that fails to decode resets the decoder (silent overlap, sine
 //!   window shape), so the state after a frame depends on that frame
 //!   alone: a parallel decoder primed with one frame decodes as one pass.
+//!   The exception is a coupling channel that the frame lacks: it keeps the
+//!   overlap of the last frame that had it ([`Decoder::pass_over`]).
 //! - Arithmetic is `f32`; the windows, |q|^(4/3) and the FFT's twiddles
 //!   are generated tables, so no C math library is linked.
 //!

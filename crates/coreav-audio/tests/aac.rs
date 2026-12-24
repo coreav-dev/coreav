@@ -12,6 +12,7 @@
     clippy::panic
 )]
 
+use core::ops::Range;
 use coreav_audio::{
     Codec, Error, LimitKind, Limits, Options, OutputFormat, SampleFormat, Sink, Summary, Warning,
     decode,
@@ -21,6 +22,7 @@ use coreav_isobmff::SliceSource;
 #[derive(Default)]
 struct Keep {
     format: Option<OutputFormat>,
+    wanted: Option<Range<u64>>,
     bytes: Vec<u8>,
 }
 
@@ -32,6 +34,9 @@ impl Sink for Keep {
     fn write(&mut self, samples: &[u8]) -> Result<(), Error> {
         self.bytes.extend_from_slice(samples);
         Ok(())
+    }
+    fn wanted(&self) -> Range<u64> {
+        self.wanted.clone().unwrap_or(0..u64::MAX)
     }
 }
 
@@ -152,6 +157,35 @@ fn stream(count: usize, channels: u32, seed: u64) -> Vec<Vec<u8>> {
         .collect()
 }
 
+/// `count` frames of one SCE, each followed by up to two coupling channels
+/// of it, which other frames lack: independently switched or not, their
+/// bands noise.
+fn coupled_stream(count: usize, seed: u64) -> Vec<Vec<u8>> {
+    let mut rng = Rng(seed);
+    (0..count)
+        .map(|_| {
+            let mut bits = Bits::default();
+            bits.put(0, 3); // ID_SCE
+            bits.put(0, 4);
+            ics(&mut bits, &mut rng, 0);
+            for tag in 0..rng.next() % 3 {
+                bits.put(2, 3); // ID_CCE
+                bits.put(tag, 4);
+                bits.put(u32::from(rng.next() % 4 != 0), 1); // ind_sw_cce_flag
+                bits.put(0, 3); // num_coupled_elements
+                bits.put(0, 1); // cc_target_is_cpe
+                bits.put(0, 4); // cc_target_tag_select
+                bits.put(1, 1); // cc_domain
+                bits.put(0, 1); // gain_element_sign
+                bits.put(0, 2); // gain_element_scale
+                ics(&mut bits, &mut rng, 12);
+            }
+            bits.put(7, 3); // ID_END
+            bits.bytes
+        })
+        .collect()
+}
+
 fn element(id: &[u8], payload: &[u8]) -> Vec<u8> {
     let mut out = id.to_vec();
     out.push(0x01);
@@ -237,7 +271,36 @@ fn esds(object_type: u8, specific: Option<&[u8]>, truncated: bool) -> Vec<u8> {
 /// An M4A file of stereo 44.1 kHz `frames` whose `mp4a` sample entry
 /// carries the `esds` payload `esds`.
 fn mp4(esds: &[u8], frames: &[Vec<u8>]) -> Vec<u8> {
+    stated_mp4(esds, frames, &Stated::new(frames))
+}
+
+/// What the tables of an MP4 file state about its frames.
+struct Stated {
+    timescale: u32,
+    durations: Vec<u32>,
+    sizes: Vec<u32>,
+    /// Segment durations at 44.1 kHz and media times.
+    edits: Vec<(u32, i32)>,
+}
+
+impl Stated {
+    fn new(frames: &[Vec<u8>]) -> Self {
+        Self {
+            timescale: 44_100,
+            durations: vec![1024; frames.len()],
+            sizes: frames.iter().map(|f| f.len() as u32).collect(),
+            edits: Vec::new(),
+        }
+    }
+}
+
+/// [`mp4`], with tables that state `stated`.
+fn stated_mp4(esds: &[u8], frames: &[Vec<u8>], stated: &Stated) -> Vec<u8> {
     let count = frames.len() as u32;
+    let total = stated
+        .durations
+        .iter()
+        .fold(0u32, |sum, d| sum.wrapping_add(*d));
     let ftyp = bx(b"ftyp", b"M4A \0\0\0\0isom");
     let mdat = bx(b"mdat", &frames.concat());
     let offset = (ftyp.len() + 8) as u32;
@@ -247,7 +310,7 @@ fn mp4(esds: &[u8], frames: &[Vec<u8>]) -> Vec<u8> {
         .collect();
     let mut mvhd = vec![0u8; 12];
     mvhd.extend_from_slice(&44_100u32.to_be_bytes());
-    mvhd.extend_from_slice(&(count * 1024).to_be_bytes());
+    mvhd.extend_from_slice(&total.to_be_bytes());
     mvhd.extend_from_slice(&[0, 1, 0, 0, 1, 0]);
     mvhd.extend_from_slice(&[0; 10]);
     mvhd.extend_from_slice(&matrix);
@@ -257,14 +320,14 @@ fn mp4(esds: &[u8], frames: &[Vec<u8>]) -> Vec<u8> {
     tkhd.extend_from_slice(&[0; 8]);
     tkhd.extend_from_slice(&1u32.to_be_bytes());
     tkhd.extend_from_slice(&[0; 4]);
-    tkhd.extend_from_slice(&(count * 1024).to_be_bytes());
+    tkhd.extend_from_slice(&total.to_be_bytes());
     tkhd.extend_from_slice(&[0; 8]);
     tkhd.extend_from_slice(&[0, 0, 0, 0, 0x01, 0x00, 0, 0]);
     tkhd.extend_from_slice(&matrix);
     tkhd.extend_from_slice(&[0; 8]);
     let mut mdhd = vec![0u8; 12];
-    mdhd.extend_from_slice(&44_100u32.to_be_bytes());
-    mdhd.extend_from_slice(&(count * 1024).to_be_bytes());
+    mdhd.extend_from_slice(&stated.timescale.to_be_bytes());
+    mdhd.extend_from_slice(&total.to_be_bytes());
     mdhd.extend_from_slice(&[0x55, 0xC4, 0, 0]);
     let mut hdlr = vec![0u8; 8];
     hdlr.extend_from_slice(b"soun");
@@ -279,16 +342,19 @@ fn mp4(esds: &[u8], frames: &[Vec<u8>]) -> Vec<u8> {
     entry.extend(bx(b"esds", esds));
     let mut stsd = vec![0, 0, 0, 0, 0, 0, 0, 1];
     stsd.extend(bx(b"mp4a", &entry));
-    let mut stts = vec![0, 0, 0, 0, 0, 0, 0, 1];
+    let mut stts = vec![0; 4];
     stts.extend_from_slice(&count.to_be_bytes());
-    stts.extend_from_slice(&1024u32.to_be_bytes());
+    for duration in &stated.durations {
+        stts.extend_from_slice(&1u32.to_be_bytes());
+        stts.extend_from_slice(&duration.to_be_bytes());
+    }
     let mut stsc = vec![0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1];
     stsc.extend_from_slice(&count.to_be_bytes());
     stsc.extend_from_slice(&1u32.to_be_bytes());
     let mut stsz = vec![0u8; 8];
     stsz.extend_from_slice(&count.to_be_bytes());
-    for f in frames {
-        stsz.extend_from_slice(&(f.len() as u32).to_be_bytes());
+    for size in &stated.sizes {
+        stsz.extend_from_slice(&size.to_be_bytes());
     }
     let mut stco = vec![0, 0, 0, 0, 0, 0, 0, 1];
     stco.extend_from_slice(&offset.to_be_bytes());
@@ -308,7 +374,18 @@ fn mp4(esds: &[u8], frames: &[Vec<u8>]) -> Vec<u8> {
     ]
     .concat();
     let mdia = [bx(b"mdhd", &mdhd), bx(b"hdlr", &hdlr), bx(b"minf", &minf)].concat();
-    let trak = [bx(b"tkhd", &tkhd), bx(b"mdia", &mdia)].concat();
+    let mut elst = vec![0; 4];
+    elst.extend_from_slice(&(stated.edits.len() as u32).to_be_bytes());
+    for (duration, time) in &stated.edits {
+        elst.extend_from_slice(&duration.to_be_bytes());
+        elst.extend_from_slice(&time.to_be_bytes());
+        elst.extend_from_slice(&[0, 1, 0, 0]);
+    }
+    let edts = match stated.edits.is_empty() {
+        true => Vec::new(),
+        false => bx(b"edts", &bx(b"elst", &elst)),
+    };
+    let trak = [bx(b"tkhd", &tkhd), edts, bx(b"mdia", &mdia)].concat();
     let moov = [bx(b"mvhd", &mvhd), bx(b"trak", &trak)].concat();
     [ftyp, mdat, bx(b"moov", &moov)].concat()
 }
@@ -379,6 +456,331 @@ fn threads_write_the_same_bytes() {
             assert_eq!(summary, one, "{channels} channels, {threads} threads");
             assert!(other == bytes, "{channels} channels, {threads} threads");
         }
+    }
+}
+
+/// A sink that wants part of the output gets those samples of a whole
+/// decode: from a frame's first sample, its last, and around a damaged
+/// packet, on one thread, on several, and converted.
+#[test]
+fn part_of_a_stream_is_that_part_of_the_whole() {
+    let frames = stream(200, 2, 9);
+    let info = esds(0x40, Some(&config(2, 2)), false);
+    let limits = Limits::default();
+    let ranges = [
+        0..1,
+        0..5000,
+        1023..1025,
+        1024..1024,
+        10_240..20_480,
+        10_239..20_481,
+        49 * 1024..52 * 1024,
+        51 * 1024..51 * 1024 + 1,
+        52 * 1024 + 7..u64::MAX,
+        199 * 1024 + 1000..300 * 1024,
+        200 * 1024..u64::MAX,
+        1 << 40..u64::MAX,
+    ];
+    for file in [mp4(&info, &frames), aac_file(2, &frames)] {
+        for (threads, sample_rate) in [(1, None), (3, None), (1, Some(48_000))] {
+            let options = Options {
+                threads,
+                sample_rate,
+                format: SampleFormat::F32,
+                ..Options::default()
+            };
+            let part = |wanted: Option<Range<u64>>| {
+                let mut sink = Keep {
+                    wanted,
+                    ..Keep::default()
+                };
+                let source = SliceSource::new(&file);
+                let summary = decode(source, &options, &limits, &mut sink).unwrap();
+                assert_eq!(summary.samples * 8, sink.bytes.len() as u64);
+                sink.bytes
+            };
+            let whole = part(None);
+            let samples = whole.len() as u64 / 8;
+            for wanted in &ranges {
+                let at = |n: u64| n.min(samples) as usize * 8;
+                assert!(
+                    part(Some(wanted.clone())) == whole[at(wanted.start)..at(wanted.end)],
+                    "{wanted:?}, {threads} threads, {sample_rate:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A coupling channel overlaps with the last frame that had it, which can
+/// be any number of packets before the part, or with silence after a damaged
+/// packet. The first such frame can come after samples were written.
+#[test]
+fn a_part_after_a_gap_in_a_coupling_channel_is_that_part_of_the_whole() {
+    let mut frames = coupled_stream(80, 5);
+    for damaged in [45, 61] {
+        frames[damaged].truncate(3);
+    }
+    let file = mp4(&esds(0x40, Some(&config(2, 1)), false), &frames);
+    let limits = Limits::default();
+    let (summary, whole) = decode_with(&file, 1, &limits).unwrap();
+    assert!(
+        summary
+            .warnings
+            .iter()
+            .any(|w| matches!(w, Warning::Concealed { packets: 2, .. })),
+        "{:?}",
+        summary.warnings
+    );
+    let options = Options {
+        threads: 1,
+        format: SampleFormat::F32,
+        ..Options::default()
+    };
+    for (first, count) in (1..80).flat_map(|first| [(first, 1), (first, 12)]) {
+        let last = (first + count).min(80);
+        let mut sink = Keep {
+            wanted: Some(first * 1024..last * 1024),
+            ..Keep::default()
+        };
+        decode(SliceSource::new(&file), &options, &limits, &mut sink).unwrap();
+        let (from, to) = (first as usize * 4096, last as usize * 4096);
+        assert!(sink.bytes == whole[from..to], "packets {first} to {last}");
+    }
+}
+
+/// Decodes `wanted` of `file` on one thread, or all of it.
+fn decode_part(
+    file: &[u8],
+    wanted: Option<Range<u64>>,
+    limits: &Limits,
+) -> Result<(Summary, Vec<u8>), Error> {
+    let mut sink = Keep {
+        wanted,
+        ..Keep::default()
+    };
+    let options = Options {
+        threads: 1,
+        format: SampleFormat::F32,
+        ..Options::default()
+    };
+    let summary = decode(SliceSource::new(file), &options, limits, &mut sink)?;
+    Ok((summary, sink.bytes))
+}
+
+/// A damaged packet lasts as long as the table states, so one before the part
+/// moves it: by more than a frame, by less, or by nothing.
+#[test]
+fn a_part_after_damage_of_another_length_is_that_part_of_the_whole() {
+    let mut frames = stream(60, 2, 13);
+    let mut durations = vec![1024; 60];
+    for (damaged, duration) in [(0, 3000), (12, 45_056), (25, 1), (26, 0), (40, 1024)] {
+        frames[damaged].truncate(3);
+        durations[damaged] = duration;
+    }
+    durations[33] = 500;
+    let info = esds(0x40, Some(&config(2, 2)), false);
+    let limits = Limits::default();
+    for from in [0, 1, 13] {
+        let stated = Stated {
+            durations: durations[from..].to_vec(),
+            ..Stated::new(&frames[from..])
+        };
+        let file = stated_mp4(&info, &frames[from..], &stated);
+        let (summary, whole) = decode_part(&file, None, &limits).unwrap();
+        for start in (1..summary.samples).step_by(701) {
+            let wanted = start..(start + 1500).min(summary.samples);
+            let (_, part) = decode_part(&file, Some(wanted.clone()), &limits).unwrap();
+            let bytes = wanted.start as usize * 8..wanted.end as usize * 8;
+            assert!(part == whole[bytes], "{wanted:?} from {from}");
+        }
+    }
+}
+
+/// Tables that contradict the packets, damage, and edits, at random: what
+/// decodes as a whole decodes in part, to the same samples.
+#[test]
+fn parts_of_damaged_and_contradictory_files_are_parts_of_the_whole() {
+    let info = esds(0x40, Some(&config(2, 2)), false);
+    let all = stream(400, 2, 17);
+    let limits = Limits {
+        max_decode_errors: u64::MAX,
+        ..Limits::default()
+    };
+    let mut rng = Rng(23);
+    let mut compared = 0;
+    for case in 0..600 {
+        let count = 3 + rng.next() as usize % 30;
+        let from = rng.next() as usize % (all.len() - count);
+        let mut frames = all[from..from + count].to_vec();
+        for _ in 0..rng.next() % 4 {
+            let frame = &mut frames[rng.next() as usize % count];
+            match rng.next() % 3 {
+                0 => frame.truncate(3),
+                1 => frame.fill(0xFF),
+                _ => frame.clear(),
+            }
+        }
+        let mut stated = Stated::new(&frames);
+        if rng.next() % 3 == 0 {
+            stated.timescale = [1, 1000, 22_050, 48_000, 90_000, u32::MAX][rng.next() as usize % 6];
+        }
+        for _ in 0..rng.next() % 4 {
+            stated.durations[rng.next() as usize % count] =
+                [0, 1, 512, 1023, 2048, 70_000, u32::MAX][rng.next() as usize % 7];
+        }
+        if rng.next() % 8 == 0 {
+            stated.sizes[rng.next() as usize % count] =
+                [1, 1 << 25, u32::MAX][rng.next() as usize % 3];
+        }
+        let time = |rng: &mut Rng| (rng.next() % 30_000) as i32;
+        stated.edits = match rng.next() % 4 {
+            0 => vec![(20_000, time(&mut rng))],
+            1 => vec![(3000, -1), (9000, time(&mut rng))],
+            2 => vec![(5000, 1024), (9000, 9000 + time(&mut rng))],
+            _ => Vec::new(),
+        };
+        let file = stated_mp4(&info, &frames, &stated);
+        let Ok((summary, whole)) = decode_part(&file, None, &limits) else {
+            continue;
+        };
+        for _ in 0..4 {
+            let start = u64::from(rng.next()) % (summary.samples + 2000);
+            let wanted = start..start + u64::from(rng.next()) % 5000;
+            let part = decode_part(&file, Some(wanted.clone()), &limits);
+            let (part, bytes) = part.unwrap_or_else(|e| panic!("case {case}, {wanted:?}: {e}"));
+            let at = |n: u64| n.min(summary.samples) as usize * 8;
+            assert!(
+                bytes == whole[at(wanted.start)..at(wanted.end)],
+                "case {case}, {wanted:?}"
+            );
+            assert_eq!(part.samples * 8, bytes.len() as u64);
+            compared += u32::from(!bytes.is_empty());
+        }
+    }
+    assert!(compared > 1000, "{compared} parts with samples");
+}
+
+/// Where the file cannot be read is reported as in a whole decode, also when
+/// that is among the packets passed over.
+#[test]
+fn a_part_past_the_end_of_a_cut_file_reports_where_it_ends() {
+    let frames = stream(40, 2, 19);
+    let mut stated = Stated::new(&frames);
+    stated.sizes[25] = 1 << 24;
+    let file = stated_mp4(&esds(0x40, Some(&config(2, 2)), false), &frames, &stated);
+    let limits = Limits::default();
+    let (whole, _) = decode_part(&file, None, &limits).unwrap();
+    assert!(matches!(
+        whole.warnings[..],
+        [Warning::DemuxStopped {
+            after_packets: 25,
+            ..
+        }]
+    ));
+    for first in [10, 24, 25, 26, 30, 60] {
+        let wanted = Some(first * 1024..u64::MAX);
+        let (part, bytes) = decode_part(&file, wanted, &limits).unwrap();
+        assert_eq!(part.warnings, whole.warnings, "from packet {first}");
+        assert_eq!(part.packets, 25, "from packet {first}");
+        assert_eq!(bytes.len() as u64, 25u64.saturating_sub(first) * 8192);
+    }
+}
+
+/// Packets past the last edit's end are not passed over either: nothing about
+/// them is reported.
+#[test]
+fn a_part_past_an_edits_end_reads_no_further_than_the_whole() {
+    let frames = stream(40, 2, 37);
+    let mut stated = Stated::new(&frames);
+    stated.sizes[25] = 1 << 24;
+    stated.edits = vec![(10_000, 1024)];
+    let file = stated_mp4(&esds(0x40, Some(&config(2, 2)), false), &frames, &stated);
+    let limits = Limits::default();
+    let (whole, _) = decode_part(&file, None, &limits).unwrap();
+    assert!(whole.warnings.is_empty(), "{:?}", whole.warnings);
+    let wanted = Some(30 * 1024..u64::MAX);
+    let (part, bytes) = decode_part(&file, wanted, &limits).unwrap();
+    assert!(bytes.is_empty());
+    assert_eq!(
+        (part.packets, part.warnings),
+        (whole.packets, whole.warnings)
+    );
+}
+
+/// A packet past the size limit ends the request when it is read: the first
+/// of the part, and the one it overlaps with.
+#[test]
+fn a_part_that_needs_a_packet_past_the_size_limit_is_refused() {
+    let mut frames = stream(40, 2, 29);
+    frames[20].resize(20_000, 0);
+    let file = mp4(&esds(0x40, Some(&config(2, 2)), false), &frames);
+    let limits = Limits {
+        max_packet_bytes: 19_999,
+        ..Limits::default()
+    };
+    for (first, read) in [(18, false), (20, true), (21, true), (22, false)] {
+        let wanted = Some(first * 1024..first * 1024 + 1);
+        let refused = matches!(
+            decode_part(&file, wanted, &limits),
+            Err(Error::LimitExceeded(LimitKind::PacketBytes))
+        );
+        assert_eq!(refused, read, "from packet {first}");
+    }
+}
+
+/// A sink that wants the output's first sample gets damage before an edit's
+/// start reported.
+#[test]
+fn damage_before_an_edits_start_is_reported() {
+    let mut frames = stream(40, 2, 31);
+    frames[2].truncate(3);
+    let stated = Stated {
+        edits: vec![(20_000, 8 * 1024)],
+        ..Stated::new(&frames)
+    };
+    let file = stated_mp4(&esds(0x40, Some(&config(2, 2)), false), &frames, &stated);
+    let limits = Limits::default();
+    let concealed = |wanted| {
+        let (part, _) = decode_part(&file, Some(wanted), &limits).unwrap();
+        part.warnings
+            .iter()
+            .any(|w| matches!(w, Warning::Concealed { packets: 1, .. }))
+    };
+    assert!(concealed(0..1024));
+    assert!(!concealed(1..1024));
+}
+
+/// Packets that no wanted sample depends on are not decoded: damage in them
+/// is not met.
+#[test]
+fn packets_outside_the_wanted_part_are_not_decoded() {
+    let mut frames = stream(40, 2, 11);
+    for damaged in [3, 30] {
+        frames[damaged].truncate(3);
+    }
+    let file = mp4(&esds(0x40, Some(&config(2, 2)), false), &frames);
+    let limits = Limits {
+        max_decode_errors: 0,
+        ..Limits::default()
+    };
+    let run = |wanted| {
+        let mut sink = Keep {
+            wanted: Some(wanted),
+            ..Keep::default()
+        };
+        let options = Options::default();
+        decode(SliceSource::new(&file), &options, &limits, &mut sink)
+    };
+    assert!(run(10 * 1024..20 * 1024).unwrap().warnings.is_empty());
+    for wanted in [0..20 * 1024, 3 * 1024..5 * 1024, 10 * 1024..31 * 1024] {
+        assert!(
+            matches!(
+                run(wanted.clone()),
+                Err(Error::LimitExceeded(LimitKind::DecodeErrors))
+            ),
+            "{wanted:?}"
+        );
     }
 }
 

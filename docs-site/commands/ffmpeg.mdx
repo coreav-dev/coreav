@@ -134,7 +134,7 @@ coreav ffmpeg -ss 10 -i input.mp4 -t 5 output.mp4
 coreav ffmpeg -i input.mp4 -ss 10 -frames:v 1 frame.mp4
 ```
 
-The output starts at the first frame that starts at or after the time, and the audio at the nearest sample, as with FFmpeg. The audio must start at time 0 and be encoded as AAC, or be left out with `-an`. Every frame must last equally long. An output that would have no video frame or no audio sample is refused. Also refused are `-ss` in both places, `-t` together with `-frames:v`, an input `-t` or `-to`, an output `-to`, and other audio codecs. CoreAV decodes the audio from its start, so a seek far into a long file takes longer than in FFmpeg.
+The output starts at the first frame that starts at or after the time, and the audio at the nearest sample, as with FFmpeg. The audio must start at time 0 and be encoded as AAC, or be left out with `-an`. Every frame must last equally long. An output that would have no video frame or no audio sample is refused. Also refused are `-ss` in both places, `-t` together with `-frames:v`, an input `-t` or `-to`, an output `-to`, and other audio codecs. AAC audio is decoded only where the output needs it. FLAC, MP3 and Opus audio is decoded from its start, so a seek far into a long file takes longer with them.
 
 ### PCM in MP4
 
