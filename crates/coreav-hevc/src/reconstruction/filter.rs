@@ -1640,6 +1640,21 @@ mod tests {
     }
 
     #[test]
+    fn an_edge_beside_an_intra_block_is_strongest_even_with_residual() -> Result<()> {
+        let references = references();
+        let intra = cell(None);
+        let mut inter = cell(Some(Motion::L0(reference(0, 0, 0, 0))));
+        inter.set_luma_residual(true);
+        for (p, q) in [(intra, inter), (inter, intra), (intra, intra)] {
+            assert_eq!(
+                strength(p, q, Some(&references), true)?,
+                BoundaryStrength::Two
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn actual_inter_strength_one_filters_luma_but_never_chroma_at_both_depths() -> Result<()> {
         for bits in [8, 10] {
             let info = PictureInfo {
