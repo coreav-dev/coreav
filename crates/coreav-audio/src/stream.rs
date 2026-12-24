@@ -235,6 +235,9 @@ impl Worker {
 pub(crate) struct Trim {
     pub(crate) start: u64,
     pub(crate) end: u64,
+    /// The samples to keep from the beginning, unless the packet has at
+    /// most the second number more.
+    pub(crate) keep: Option<(u64, u64)>,
 }
 
 /// A packet handed to the pool.
@@ -466,6 +469,10 @@ impl Output {
                 let frames = duration.unwrap_or(self.last_frames).min(MAX_CONCEALED);
                 (frames, None)
             }
+        };
+        let frames = match trim.keep {
+            Some((keep, slack)) if frames > keep.saturating_add(slack) => keep,
+            _ => frames,
         };
         let start = trim.start.min(frames);
         let kept = frames.saturating_sub(start).saturating_sub(trim.end);

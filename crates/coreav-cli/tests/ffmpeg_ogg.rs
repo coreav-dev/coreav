@@ -303,6 +303,77 @@ fn late_audio_keeps_its_start_in_ogg() {
     assert_eq!(ogg.pages[2], (0, 144_000 + 48_000));
 }
 
+/// The samples per channel and the start, in seconds, that the pinned FFmpeg
+/// reads from a file of one audio channel.
+fn presented(dir: &Path, file: &str) -> (usize, String) {
+    let pcm = oracle(dir, &["-i", file, "-f", "s16le", "-c:a", "pcm_s16le", "-"]);
+    let start = success(
+        Command::new(test_oracle::require().ffprobe())
+            .args(["-v", "error", "-show_entries", "stream=start_time"])
+            .args(["-of", "csv=p=0", file])
+            .current_dir(dir)
+            .output()
+            .unwrap(),
+    );
+    let start = String::from_utf8(start).unwrap().trim().to_owned();
+    (pcm.len() / 2, start)
+}
+
+/// Late audio that FFmpeg puts on one page, whose start RFC 7845 section 4.5
+/// then does not give, keeps its start and its length.
+#[test]
+fn short_late_audio_keeps_its_start_and_length_in_ogg() {
+    let fixture = fixture("short-late");
+    let dir = &fixture.0;
+    let opus = ["-vn", "-c:a", "libopus"];
+    for (samples, pre_skip, pages) in [
+        (48, 1272, [144_960, 145_320]),
+        (648, 1272, [144_960, 145_920]),
+        (649, 312, [144_960, 144_961]),
+        (20_000, 312, [164_160, 164_312]),
+    ] {
+        let tone = format!("sine=440:r=48000,atrim=end_sample={samples}");
+        oracle(
+            dir,
+            &["-f", "lavfi", "-i", &tone, "-c:a", "flac", "short.mkv"],
+        );
+        let late = ["-i", "in.mp4", "-itsoffset", "3", "-i", "short.mkv"];
+        let copy = ["-map", "0:v", "-map", "1:a", "-c", "copy", "late.mkv"];
+        oracle(dir, &[&late[..], &copy].concat());
+        native(
+            dir,
+            &[&["-i", "late.mkv"], &opus[..], &["late.ogg"]].concat(),
+        );
+        assert_eq!(presented(dir, "late.ogg"), (samples, "3.000000".into()));
+        let ogg = read(&std::fs::read(dir.join("late.ogg")).unwrap());
+        assert_eq!(ogg.pages[2..], [(0, pages[0]), (4, pages[1])], "{samples}");
+        assert_eq!(ogg.head[10..12], u16::to_le_bytes(pre_skip), "{samples}");
+        native(dir, &["-i", "short.mkv", "-c:a", "libopus", "soon.ogg"]);
+        assert_eq!(presented(dir, "soon.ogg").0, samples);
+        let soon = read(&std::fs::read(dir.join("soon.ogg")).unwrap());
+        assert_eq!((soon.pages.len(), soon.pages[2].0), (3, 4), "{samples}");
+    }
+}
+
+/// ISO/IEC 14496-12 8.6.1.2: without an edit list the sample durations give
+/// the length.
+#[test]
+fn a_short_last_packet_ends_ogg_output_where_it_declares() {
+    let fixture = fixture("short-last");
+    let dir = &fixture.0;
+    let tone = "sine=440:r=48000,atrim=end_sample=50368";
+    for codec in ["aac", "libmp3lame"] {
+        let encode = ["-c:a", codec, "-use_editlist", "0", "last.mp4"];
+        oracle(dir, &[&["-f", "lavfi", "-i", tone], &encode[..]].concat());
+        compare(dir, &["-i", "last.mp4", "-c:a", "libopus"], "ogg");
+        assert_eq!(
+            presented(dir, "mine.ogg").0,
+            presented(dir, "last.mp4").0,
+            "{codec}"
+        );
+    }
+}
+
 #[test]
 fn ogg_output_refuses_what_it_does_not_write() {
     let fixture = fixture("refused");

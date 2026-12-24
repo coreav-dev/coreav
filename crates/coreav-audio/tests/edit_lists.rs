@@ -125,6 +125,26 @@ fn opus_mp4(count: usize, edits: Option<&[(u64, i64)]>, pre_skip: u16) -> Vec<u8
     movie(&frames, &entry, 48_000, 960, edits, 1000)
 }
 
+/// `file`, a [`movie`], with a last sample of `last` ticks. The sample table
+/// follows the media data, so nothing else moves but the boxes around it.
+fn with_last_duration(file: &[u8], last: u32) -> Vec<u8> {
+    let mut file = file.to_vec();
+    let at = |file: &[u8], kind: &[u8; 4]| file.windows(4).position(|w| w == kind).unwrap();
+    let word = |file: &[u8], at: usize| u32::from_be_bytes(file[at..at + 4].try_into().unwrap());
+    let stts = at(&file, b"stts");
+    let count = word(&file, stts + 12);
+    file[stts + 8..stts + 12].copy_from_slice(&2u32.to_be_bytes());
+    file[stts + 12..stts + 16].copy_from_slice(&(count - 1).to_be_bytes());
+    let entry: Vec<u8> = [1, last].iter().flat_map(|v| v.to_be_bytes()).collect();
+    file.splice(stts + 20..stts + 20, entry);
+    for kind in [b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stts"] {
+        let size = at(&file, kind) - 4;
+        let grown = word(&file, size) + 8;
+        file[size..size + 4].copy_from_slice(&grown.to_be_bytes());
+    }
+    file
+}
+
 /// A mono 16-bit audio sample entry `kind` at `rate` holding `config`.
 fn sample_entry(kind: &[u8; 4], rate: u32, config: &[u8]) -> Vec<u8> {
     let mut entry = vec![0u8; 6];
@@ -376,6 +396,48 @@ fn the_leading_silence_can_be_left_out() {
             assert_eq!(summary.timeline.start, 0, "{edits:?}");
         }
     }
+}
+
+/// `trim_last_packet` ends the last packet where its duration does (ISO/IEC
+/// 14496-12 8.6.1.2), on any number of threads and inside an edit that runs
+/// past it. A duration of 0 states no end.
+#[test]
+fn the_last_packet_can_end_where_its_duration_does() {
+    let trimmed = |file: &[u8], threads| {
+        let mut sink = Keep::default();
+        let options = Options {
+            threads,
+            trim_last_packet: true,
+            ..Options::default()
+        };
+        decode(
+            SliceSource::new(file),
+            &options,
+            &Limits::default(),
+            &mut sink,
+        )
+        .unwrap()
+        .samples
+    };
+    for (last, whole, expected) in [
+        (300, 10_000, 9_300),
+        (999, 10_000, 9_999),
+        (1000, 10_000, 10_000),
+        (1001, 10_000, 10_000),
+        (0, 10_000, 10_000),
+    ] {
+        let file = with_last_duration(&mp4(10, None, 1000), last);
+        assert_eq!(run(&file, 1, &Limits::default()).unwrap().0.samples, whole);
+        for threads in [1, 3] {
+            assert_eq!(trimmed(&file, threads), expected, "{last}, {threads}");
+        }
+    }
+    for (edits, expected) in [((221, 0), 9_300), ((200, 100), 8_820)] {
+        let file = with_last_duration(&mp4(10, Some(&[edits]), 1000), 300);
+        assert_eq!(trimmed(&file, 1), expected, "{edits:?}");
+    }
+    let opus = with_last_duration(&opus_mp4(5, None, PRE_SKIP), 100);
+    assert_eq!(trimmed(&opus, 1), 4 * 960 + 100 - u64::from(PRE_SKIP));
 }
 
 /// A delay with no sample count is an error, not an empty output.

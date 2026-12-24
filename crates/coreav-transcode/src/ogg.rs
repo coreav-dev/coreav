@@ -101,6 +101,8 @@ pub(crate) struct Pages<W> {
     /// The granule position after the last packet completed in the open page.
     granule: Option<u64>,
     continued: bool,
+    /// The open page is the first with audio, and the audio starts late.
+    states_start: bool,
     laces: Vec<u8>,
     body: Vec<u8>,
 }
@@ -119,6 +121,7 @@ impl<W: Write> Pages<W> {
             origin: 0,
             granule: None,
             continued: false,
+            states_start: false,
             laces: Vec::with_capacity(PAGE_SEGMENTS),
             body: Vec::new(),
         };
@@ -128,11 +131,19 @@ impl<W: Write> Pages<W> {
             pages.end(false)?;
         }
         pages.origin = start;
+        pages.states_start = start > 0;
         Ok(pages)
     }
 
     /// Adds an audio packet that ends at `granule`; `last` ends the stream.
+    /// Late audio needs two packets or more: its start is the first audio
+    /// page's granule position less the samples on that page, which a last
+    /// page that trims its samples cannot state (RFC 7845 section 4.5).
     pub(crate) fn packet(&mut self, packet: &[u8], granule: u64, last: bool) -> Result<()> {
+        let fits = self.laces.len() + packet.len() / 255 < PAGE_SEGMENTS;
+        if last && fits && self.states_start && self.granule.is_some() {
+            self.end(false)?;
+        }
         self.lace(packet)?;
         self.granule = Some(granule);
         if last || granule.saturating_sub(self.origin) >= PAGE_SAMPLES {
@@ -184,6 +195,7 @@ impl<W: Write> Pages<W> {
         }
         self.out.write_all(&page)?;
         self.continued = self.laces.last() == Some(&255);
+        self.states_start &= self.granule.is_none();
         self.origin = self.granule.take().unwrap_or(self.origin);
         self.sequence = self.sequence.wrapping_add(1);
         self.laces.clear();
@@ -264,6 +276,35 @@ mod tests {
         let exact = read(&write(0, b"tags", &[300; 50], |i| 960 * (i as u64 + 1)));
         assert_eq!(exact.len(), 3, "no empty page after a full last one");
         assert_eq!((exact[2].0, exact[2].1), (4, 48_000));
+    }
+
+    #[test]
+    fn late_audio_never_ends_on_its_first_page() {
+        let shape = |start: u64, sizes: &[usize]| -> Vec<_> {
+            let ends = start + 960 * sizes.len() as u64 - 100;
+            let granule = |i: usize| (start + 960 * (i as u64 + 1)).min(ends);
+            read(&write(start, b"tags", sizes, granule))
+                .iter()
+                .skip(2)
+                .map(|p| (p.0, p.1, p.2.len()))
+                .collect()
+        };
+        assert_eq!(shape(0, &[300; 3]), [(4, 2_780, 6)]);
+        assert_eq!(
+            shape(5_000, &[300; 3]),
+            [(0, 6_920, 4), (4, 7_780, 2)],
+            "the last packet has a page of its own"
+        );
+        assert_eq!(
+            shape(5_000, &[300; 51]),
+            [(0, 53_000, 100), (4, 53_860, 2)],
+            "a second page needs no other"
+        );
+        assert_eq!(
+            shape(5_000, &[1276; 43]),
+            [(0, 45_320, 255), (5, 46_180, 3)],
+            "nor does a last packet that crosses to it"
+        );
     }
 
     #[test]

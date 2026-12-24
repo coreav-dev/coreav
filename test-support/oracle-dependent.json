@@ -164,12 +164,15 @@
   ],
   "crates/coreav-cli/tests/ffmpeg_ogg.rs": [
     "a_closed_reader_of_ogg_output_ends_it_quietly",
+    "a_short_last_packet_ends_ogg_output_where_it_declares",
     "late_audio_keeps_its_start_in_ogg",
     "ogg_opus_files_have_the_oracles_structure",
     "ogg_opus_goes_to_standard_output",
-    "ogg_output_refuses_what_it_does_not_write"
+    "ogg_output_refuses_what_it_does_not_write",
+    "short_late_audio_keeps_its_start_and_length_in_ogg"
   ],
   "crates/coreav-cli/tests/ffmpeg_opus_matroska.rs": [
+    "a_short_last_packet_ends_webm_output_where_it_declares",
     "last_packets_of_every_length_match_the_oracle",
     "late_audio_keeps_its_start_in_webm",
     "matroska_audio_output_refuses_what_it_does_not_write",
@@ -178,6 +181,11 @@
   ],
   "crates/coreav-cli/tests/ffmpeg_pcm.rs": [
     "aac_raw_output_refuses_with_exact_pinned_fallback"
+  ],
+  "crates/coreav-cli/tests/ffmpeg_pcm_mp4_video.rs": [
+    "an_opus_source_ends_where_its_edit_does",
+    "pcm_beside_encoded_video_matches_the_pinned_ffmpeg",
+    "unmatched_pcm_beside_video_refuses_without_touching_the_destination"
   ],
   "crates/coreav-cli/tests/ffmpeg_strict.rs": [
     "strict_experimental_leaves_encodes_unchanged",

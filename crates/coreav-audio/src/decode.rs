@@ -141,6 +141,10 @@ pub struct Options {
     /// the output begins with the first presented media sample, for a
     /// caller that places the stream itself. Default `false`.
     pub skip_leading_silence: bool,
+    /// Ends an MP4 stream's last packet after the samples its duration
+    /// declares (ISO/IEC 14496-12 8.6.1.2), when it decodes to more.
+    /// Default `false`: the packet's every sample.
+    pub trim_last_packet: bool,
 }
 
 impl Default for Options {
@@ -152,6 +156,7 @@ impl Default for Options {
             sample_rate: None,
             channels: None,
             skip_leading_silence: false,
+            trim_last_packet: false,
         }
     }
 }
@@ -473,6 +478,7 @@ fn decode_mp4<'scope, 'env, S: Source>(
     }
     stream.sink_started(sink)?;
     let mut next = first;
+    let mut after = Vec::new();
     while let Some(packet) = next {
         // The packet's start in samples from the first packet, compared
         // exactly: (dts - first) × rate ≥ end × timescale.
@@ -486,8 +492,21 @@ fn decode_mp4<'scope, 'env, S: Source>(
             break;
         }
         let duration = scale(u64::from(packet.duration), rate, timescale);
-        stream.packet(&data, Some(duration), Trim::default(), sink)?;
-        next = match next_mp4(&mut packets, &mut data, limits) {
+        let following = next_mp4(&mut packets, &mut after, limits);
+        let mut trim = Trim::default();
+        if options.trim_last_packet && matches!(following, Ok(None)) && packet.duration != 0 {
+            // A timescale that cannot count single samples rounds a whole
+            // packet's duration by up to a tick.
+            let rounding = if timescale % rate == 0 {
+                0
+            } else {
+                rate.div_ceil(timescale)
+            };
+            trim.keep = Some((duration, rounding));
+        }
+        stream.packet(&data, Some(duration), trim, sink)?;
+        core::mem::swap(&mut data, &mut after);
+        next = match following {
             Ok(next) => next,
             Err(error) => {
                 stream.demux_error(error)?;
@@ -634,12 +653,12 @@ fn decode_matroska<'scope, 'env, S: Source>(
         let trim = if padding < 0 {
             Trim {
                 start: samples,
-                end: 0,
+                ..Trim::default()
             }
         } else {
             Trim {
-                start: 0,
                 end: samples,
+                ..Trim::default()
             }
         };
         stream.packet(&data, duration, trim, sink)?;

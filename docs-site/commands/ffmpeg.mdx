@@ -64,7 +64,7 @@ coreav ffmpeg -i input.mp4 -vn -c:a libopus -b:a 64k -f ogg - > voice.ogg
 
 `.opus` and `-f opus` take only the audio, and use libopus without `-c:a`. `.ogg` and `-f ogg` need `-c:a libopus`, because FFmpeg's default there is Vorbis, and need `-vn` or an audio `-map` when the input has video. The bit rate and source rules are those of `-c:a libopus` above.
 
-The headers, tags, pages, timing and stream fields are FFmpeg's, apart from CoreAV's name as the writer. The source's file and stream tags become comments unless `-map_metadata -1` is given. The output has the sample count that the source declares. FFmpeg writes up to one AAC frame more when an AAC source declares a shorter last packet and no edit list that ends there.
+The headers, tags, pages, timing and stream fields are FFmpeg's, apart from CoreAV's name as the writer. The source's file and stream tags become comments unless `-map_metadata -1` is given. The output has the sample count that the source declares. FFmpeg writes up to one packet more when a fragmented MP4 source, an MP4 source whose audio starts late, or an Opus MP4 source without an edit list declares a shorter last packet. Audio that starts late and lasts a second or less can take one page more than FFmpeg's, because FFmpeg's single page does not keep the start.
 
 Copying a stream into Ogg, encoding from standard input, `-ss`, `-t`, `-to`, another sample rate or channel count, chapters and several audio streams are not native.
 
@@ -79,7 +79,7 @@ coreav ffmpeg -i input.mp4 -c:a libopus voice.mka
 
 WebM uses libopus without `-c:a`; Matroska needs `-c:a libopus`, because FFmpeg's default there is Vorbis. `.mka` takes only the audio. For the others, use `-vn` or an audio `-map` when the input has video.
 
-The packet times, end trimming, stream fields, titles and tags that `ffprobe` reads are the same as from FFmpeg's file, apart from CoreAV's name as the writer. `-map_metadata -1` leaves the source's titles, tags and language out. Standard output holds the same bytes as a file, so it includes the duration, which FFmpeg cannot write into a pipe.
+The packet times, end trimming, stream fields, titles and tags that `ffprobe` reads are the same as from FFmpeg's file, apart from CoreAV's name as the writer and the longer last packet FFmpeg writes for the MP4 sources named under [Ogg Opus output](#ogg-opus-output). `-map_metadata -1` leaves the source's titles, tags and language out. Standard output holds the same bytes as a file, so it includes the duration, which FFmpeg cannot write into a pipe.
 
 Source dispositions other than the default one, tag names that end in a language (`title-eng`), and the options listed under [Ogg Opus output](#ogg-opus-output) are not native.
 
@@ -97,6 +97,18 @@ CoreAV preserves the source's presented sample count. The pinned FFmpeg adds sam
 coreav ffmpeg -i input.mp4 -c:a libmp3lame -b:a 128k output.mp4
 coreav ffmpeg -i input.mp4 -vn -c:a libmp3lame output.mp4
 ```
+
+### PCM in MP4
+
+`-c:a pcm_s16le` writes signed 16-bit PCM into MP4 beside video encoded with libx264. The PCM needs no external encoder.
+
+```sh
+coreav ffmpeg -i input.mp4 -c:a pcm_s16le output.mp4
+```
+
+The audio must be mono or stereo, start at time 0, and have a sample rate of at most 65,535 Hz. `-ar` and `-ac` are accepted only at the source's rate and channel count. Sources are 16-bit and 24-bit FLAC, qualified MP3 and Opus tracks in MP4, and AAC-LC tracks in MP4 with the `aac` feature. CoreAV's lossy decoders are not bit-exact with FFmpeg's, so PCM from MP3, Opus or AAC can differ in its lowest bits. PCM from an Opus source ends where the source's edit list ends; FFmpeg also writes the samples after it. Trim options, `-frames:v`, a second audio stream and Matroska output are refused. Without video, PCM in MP4 needs mono audio at 48 kHz.
+
+### AVI audio
 
 AVI output also accepts `-c:a pcm_s16le` or `pcm_u8` for mono or stereo audio that this build decodes. MP3 encoding (`-c:a libmp3lame`) needs the opt-in `transcode` feature, absent from default builds, and an external `ffmpeg` program with that encoder. Strict-safe mode refuses this external encoder even when the feature is enabled. AVI output is limited to files smaller than 1 GiB, with fixed-rate, non-reordered, zero-based H.264 video. [The AVI design note](https://github.com/coreav-dev/coreav/blob/main/docs/design/avi-write.md) lists the supported clocks and resource limits.
 
