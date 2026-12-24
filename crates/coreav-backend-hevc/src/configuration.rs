@@ -12,14 +12,16 @@ pub(super) enum Framing {
 pub(super) struct Configuration<'a> {
     pub(super) framing: Framing,
     data: Option<&'a [u8]>,
+    reads_sei: bool,
 }
 
 impl<'a> Configuration<'a> {
-    pub(super) fn parse(stream: &'a StreamConfig) -> Result<Self, Error> {
+    pub(super) fn parse(stream: &'a StreamConfig, reads_sei: bool) -> Result<Self, Error> {
         let Some(config) = &stream.config else {
             return Ok(Self {
                 framing: Framing::AnnexB,
                 data: None,
+                reads_sei,
             });
         };
         if !matches!(config.kind, ConfigKind::Hvcc | ConfigKind::MatroskaPrivate) {
@@ -42,6 +44,7 @@ impl<'a> Configuration<'a> {
         let value = Self {
             framing: Framing::Length(width),
             data: Some(data),
+            reads_sei,
         };
         value.feed(|_| Ok(()))?;
         Ok(value)
@@ -85,17 +88,23 @@ impl<'a> Configuration<'a> {
                 let nal = remaining
                     .get(..length)
                     .ok_or(invalid("truncated hvcC NAL"))?;
-                if NalHeader::parse(nal).map_err(codec_error)?.unit_type != unit_type {
-                    return Err(invalid("hvcC array NAL type mismatch"));
+                let unread =
+                    !self.reads_sei && matches!(unit_type, 39 | 40) && coreav_hevc::is_sei(nal);
+                if unread {
+                    feed(nal)?;
+                } else {
+                    if NalHeader::parse(nal).map_err(codec_error)?.unit_type != unit_type {
+                        return Err(invalid("hvcC array NAL type mismatch"));
+                    }
+                    if !matches!(unit_type, 32..=34 | 39 | 40) {
+                        return Err(invalid("hvcC array is not initialization data"));
+                    }
+                    feed(
+                        coreav_hevc::packet_nal(nal, coreav_hevc::Limits::default().max_nal_bytes)
+                            .map_err(codec_error)?
+                            .0,
+                    )?;
                 }
-                if !matches!(unit_type, 32..=34 | 39 | 40) {
-                    return Err(invalid("hvcC array is not initialization data"));
-                }
-                feed(
-                    coreav_hevc::packet_nal(nal, coreav_hevc::Limits::default().max_nal_bytes)
-                        .map_err(codec_error)?
-                        .0,
-                )?;
                 remaining = remaining
                     .get(length..)
                     .ok_or(invalid("truncated hvcC NAL"))?;

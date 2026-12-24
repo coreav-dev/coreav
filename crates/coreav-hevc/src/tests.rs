@@ -347,6 +347,8 @@ fn a_damaged_hash_message_fails_only_when_hashes_are_checked() -> Result<()> {
     layer[0] |= 1;
     let mut temporal = nal(&hash);
     temporal[1] = 0;
+    let mut forbidden = nal(&hash);
+    forbidden[0] |= 0x80;
     let after = [
         ("two in one NAL unit", nal(&[message, &hash].concat())),
         ("short", resized(&payload[..payload.len() - 1])),
@@ -364,6 +366,7 @@ fn a_damaged_hash_message_fails_only_when_hashes_are_checked() -> Result<()> {
         ("prefix", escaped(39, &hash)),
         ("layer", layer),
         ("temporal id", temporal),
+        ("forbidden bit", forbidden),
     ];
     let end_of_sequence = vec![72, 1];
     let end_of_bitstream = vec![74, 1];
@@ -403,6 +406,80 @@ fn a_damaged_hash_message_fails_only_when_hashes_are_checked() -> Result<()> {
             decoded.err()
         );
     }
+    Ok(())
+}
+
+#[test]
+fn only_sei_nal_units_are_skipped_unread() -> Result<()> {
+    let fixture = pcm_fixture(8, 8, false)?;
+    for unit_type in (0..64).filter(|unit_type| !matches!(unit_type, 39 | 40)) {
+        let mut decoder = PictureDecoder::new(DecodeLimits::default());
+        for nal in fixture.sets.iter().chain([&fixture.nal]) {
+            decoder.read_nal(nal, None, |_| Ok(()))?;
+        }
+        assert_eq!(
+            decoder.read_nal(&[unit_type << 1, 0], None, |_| Ok(())),
+            Err(Error::InvalidData("nal_header")),
+            "type {unit_type}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn unread_messages_between_slices_keep_the_current_picture() -> Result<()> {
+    struct Unread;
+    impl parser::PictureObserver for Unread {
+        fn reserve_scratch(&mut self, _: usize, _: &mut dpb::Dpb) -> Result<()> {
+            Ok(())
+        }
+        fn boundary(&mut self, _: &mut dpb::Dpb, _: usize) -> Result<()> {
+            Ok(())
+        }
+        fn slice(&mut self, _: parser::SliceInput<'_>, _: &mut dpb::Dpb) -> Result<()> {
+            Ok(())
+        }
+        fn reads_sei(&self) -> bool {
+            false
+        }
+        fn sei(&mut self, _: SeiInfo, _: &dpb::Dpb, _: usize) -> Result<()> {
+            Err(Error::Internal("sei"))
+        }
+        fn output(&mut self, _: dpb::Emission<'_>, _: usize) -> Result<()> {
+            Ok(())
+        }
+    }
+    let mut core = parser::StreamCore::new(Limits::default());
+    for set in two_ctu_parameter_nals() {
+        core.read_reconstructed(&set, usize::MAX, &mut Unread)?;
+    }
+    core.read_reconstructed(&idr_segment(true), usize::MAX, &mut Unread)?;
+    for sei in [[78, 1], [80, 1]] {
+        let info = core.read_reconstructed(&sei, usize::MAX, &mut Unread)?;
+        assert!(matches!(info, NalInfo::Ignored));
+    }
+    core.read_reconstructed(&idr_segment(false), usize::MAX, &mut Unread)?;
+    let summary = core.finish(|_| Ok(()))?;
+    assert_eq!((summary.pictures, summary.independent_slices), (1, 2));
+    Ok(())
+}
+
+#[test]
+fn a_nal_unit_after_the_bitstream_is_refused_before_its_size() -> Result<()> {
+    let fixture = pcm_fixture(8, 8, false)?;
+    let mut limits = DecodeLimits::default();
+    limits.headers.max_nal_bytes = 256;
+    let mut decoder = PictureDecoder::new(limits).with_picture_hash_checks(true);
+    let mut parser = HeaderParser::new(limits.headers);
+    let end = vec![74, 1];
+    for nal in fixture.sets.iter().chain([&fixture.nal, &end]) {
+        decoder.read_nal(nal, None, |_| Ok(()))?;
+        parser.read_nal(nal, |_| Ok(()))?;
+    }
+    let late = escaped(40, &[1; 300]);
+    let error = Error::InvalidData("nal_after_eob");
+    assert_eq!(decoder.read_nal(&late, None, |_| Ok(())), Err(error));
+    assert_eq!(parser.read_nal(&late, |_| Ok(())).err(), Some(error));
     Ok(())
 }
 

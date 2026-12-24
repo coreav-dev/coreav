@@ -527,6 +527,13 @@ impl StreamCore {
         mut observe: impl FnMut(SliceInput<'_>) -> Result<()>,
         mut observer: Option<&mut dyn PictureObserver>,
     ) -> Result<NalInfo> {
+        let unread = observer
+            .as_ref()
+            .is_some_and(|observer| !observer.reads_sei())
+            && nal::is_sei(bytes);
+        if self.ended && !unread {
+            return Err(Error::InvalidData("nal_after_eob"));
+        }
         let nals = self
             .summary
             .nals
@@ -535,19 +542,9 @@ impl StreamCore {
         if bytes.len() > self.limits.max_nal_bytes {
             return Err(Error::Limit("max_nal_bytes"));
         }
-        let sei = bytes
-            .first()
-            .is_some_and(|first| matches!(first >> 1, 39 | 40));
-        if sei
-            && observer
-                .as_ref()
-                .is_some_and(|observer| !observer.reads_sei())
-        {
+        if unread {
             self.summary.nals = nals;
             return Ok(NalInfo::Ignored);
-        }
-        if self.ended {
-            return Err(Error::InvalidData("nal_after_eob"));
         }
         let nal = NalHeader::parse(bytes)?;
         #[cfg(hevc_thread_diagnostics)]

@@ -59,7 +59,10 @@ impl Backend for NativeHevc {
     }
 
     fn supports(&self, stream: &StreamConfig, traits: &StreamTraits) -> Support {
-        match scope(stream, traits).and_then(|()| Configuration::parse(stream).map(|_| ())) {
+        let reads_sei = self.options.check_picture_hashes;
+        match scope(stream, traits)
+            .and_then(|()| Configuration::parse(stream, reads_sei).map(|_| ()))
+        {
             Ok(()) => Support::Yes,
             Err(error) => Support::No(error.message),
         }
@@ -67,7 +70,7 @@ impl Backend for NativeHevc {
 
     fn open(&self, stream: &StreamConfig, limits: &Limits) -> Result<Box<dyn Decoder>, Error> {
         scope(stream, &stream.traits())?;
-        let configuration = Configuration::parse(stream)?;
+        let configuration = Configuration::parse(stream, self.options.check_picture_hashes)?;
         if stream.width.is_some_and(|width| width > limits.max_width)
             || stream
                 .height
@@ -140,6 +143,7 @@ impl Backend for NativeHevc {
                 decoder: name,
             },
             framing: configuration.framing,
+            reads_sei: self.options.check_picture_hashes,
             output,
             state: State::Active,
             next_origin: 0,
@@ -179,6 +183,7 @@ struct NativeDecoder {
     decoder: Option<PictureDecoder>,
     info: DecoderInfo,
     framing: Framing,
+    reads_sei: bool,
     output: Output,
     state: State,
     next_origin: u64,
@@ -316,14 +321,13 @@ impl NativeDecoder {
                 .filter(|n| *n <= MAX_NALS)
                 .ok_or(limit("too many HEVC NALs in one packet"))?;
             self.output.check()?;
-            let nal = coreav_hevc::packet_nal(
-                nal.map_err(codec_error)?,
-                usize::try_from(self.output.limits.max_packet_bytes)
+            let mut nal = nal.map_err(codec_error)?;
+            if self.reads_sei || !coreav_hevc::is_sei(nal) {
+                let max = usize::try_from(self.output.limits.max_packet_bytes)
                     .unwrap_or(usize::MAX)
-                    .min(coreav_hevc::Limits::default().max_nal_bytes),
-            )
-            .map_err(codec_error)?
-            .0;
+                    .min(coreav_hevc::Limits::default().max_nal_bytes);
+                nal = coreav_hevc::packet_nal(nal, max).map_err(codec_error)?.0;
+            }
             let mut sink = RowOutput {
                 output: &mut self.output,
                 error: None,
