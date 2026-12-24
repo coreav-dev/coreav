@@ -320,83 +320,109 @@ impl<'a> Filter<'a> {
         if rows.start > rows.end || rows.end > height || rows.start % 8 != 0 || rows.end % 8 != 0 {
             return Err(Error::InvalidData("filter_row_range"));
         }
-        let (lines, step) = if horizontal {
-            (rows.start + 8..(rows.end + 1).min(height), 8)
+        let lines = if horizontal {
+            rows.start + 8..(rows.end + 1).min(height)
         } else {
-            (rows, 4)
+            rows
         };
-        let ctus = (self.info.width as usize).div_ceil(1 << self.info.ctb_log2);
-        for y in lines.step_by(step) {
-            if y % 8 == 0 {
-                self.check_deadline()?;
-            }
-            let near = self.cell_row(y)?;
-            let far = if horizontal {
-                self.cell_row(y - 4)?
-            } else {
-                near
-            };
-            for column in 0..ctus {
-                self.deblock_ctu(
-                    planes,
-                    sample_origin,
-                    horizontal,
-                    [column, y],
-                    [far, near],
-                    counts,
-                )?;
+        let ctb = 1usize << self.info.ctb_log2;
+        for top in (lines.start / ctb * ctb..lines.end).step_by(ctb) {
+            self.check_deadline()?;
+            let lines = lines.start.max(top)..lines.end.min(top + ctb);
+            for left in (0..self.info.width as usize).step_by(ctb) {
+                let (origin, lines) = ([left, top], lines.clone());
+                if horizontal {
+                    self.deblock_ctu::<true>(planes, sample_origin, origin, lines, counts)?;
+                } else {
+                    self.deblock_ctu::<false>(planes, sample_origin, origin, lines, counts)?;
+                }
             }
         }
         Ok(())
     }
 
-    /// Filters the boundaries of one CTU column at luma row `y`: every vertical boundary
-    /// over four lines, or the one horizontal boundary above `y`.
-    fn deblock_ctu(
+    /// Filters the boundaries of the CTU at `left` and `top` that start on `lines`: the
+    /// horizontal ones above every eighth line, or the vertical ones, four lines at a time.
+    fn deblock_ctu<const HORIZONTAL: bool>(
         &self,
         planes: &mut [&mut [u16]; 3],
         sample_origin: usize,
-        horizontal: bool,
-        [column, y]: [usize; 2],
-        [far, near]: [&[Cell]; 2],
+        [left, top]: [usize; 2],
+        lines: Range<usize>,
+        counts: &mut Counts,
+    ) -> Result<()> {
+        let ctu = self.filter_ctu(left, top)?;
+        if ctu.deblock_disabled {
+            return Ok(());
+        }
+        let mut across = None;
+        for y in lines.step_by(if HORIZONTAL { 8 } else { 4 }) {
+            self.deblock_line::<HORIZONTAL>(
+                planes,
+                sample_origin,
+                [left, y],
+                ctu,
+                &mut across,
+                counts,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Filters the boundaries of one CTU at luma row `y`: every vertical boundary over four
+    /// lines, or the one horizontal boundary above `y`. `across` remembers whether filtering
+    /// may cross the edge of the CTU.
+    fn deblock_line<const HORIZONTAL: bool>(
+        &self,
+        planes: &mut [&mut [u16]; 3],
+        sample_origin: usize,
+        [left, y]: [usize; 2],
+        ctu: &Ctu,
+        across: &mut Option<bool>,
         counts: &mut Counts,
     ) -> Result<()> {
         let log2 = self.info.ctb_log2;
         let width = self.info.width as usize;
-        let left = column << log2;
         let right = (left + (1 << log2)).min(width);
-        let ctu = self.filter_ctu(left, y)?;
-        if ctu.deblock_disabled {
-            return Ok(());
-        }
         let missing = Error::InvalidData("intra_cell_address");
-        let (first, axis, chroma_row) = if horizontal {
+        let (first, axis, chroma_row) = if HORIZONTAL {
             (left, EdgeAxis::Horizontal, y % 16 == 0)
         } else {
             (left.max(8), EdgeAxis::Vertical, y % 8 == 0)
         };
-        let near_cells = near.get(first / 4..right / 4).ok_or(missing)?;
-        let far_cells = if horizontal {
-            far.get(first / 4..right / 4)
-        } else {
-            far.get(first / 4 - 1..right / 4 - 1)
+        if first >= right {
+            return Ok(());
         }
-        .ok_or(missing)?;
-        let pitch = if horizontal { 1 } else { 2 };
+        let count = (right - first) / 4;
+        let near = rows(self.cell_origin).cell_at(self.info, first, y)?;
+        let far = near.checked_sub(if HORIZONTAL { width / 4 } else { 1 });
+        let cells = |start: usize| self.cells.get(start..start + count);
+        let (Some(near_cells), Some(far_cells)) = (cells(near), far.and_then(cells)) else {
+            return Err(missing);
+        };
+        let pitch = if HORIZONTAL { 1 } else { 2 };
         let mut coded = 0u32;
-        for (index, cells) in near_cells.chunks_exact(pitch).enumerate() {
-            let edges = cells.first().map_or(0, |cell| cell.edges());
-            coded |= u32::from(edges >> u8::from(horizontal) & 1) << index;
+        for (index, cell) in near_cells.iter().step_by(pitch).enumerate() {
+            coded |= u32::from(cell.edges() >> u8::from(HORIZONTAL) & 1) << index;
         }
         if coded == 0 {
             return Ok(());
         }
-        let boundary = if horizontal { y } else { first };
-        if boundary % (1 << log2) == 0 && (horizontal || coded & 1 != 0) {
-            let [x, y] = [if horizontal { left } else { first }, y];
-            let neighbour = if horizontal { [x, y - 1] } else { [x - 1, y] };
-            if !self.across([x, y], neighbour)? {
-                coded &= if horizontal { 0 } else { !1 };
+        let boundary = if HORIZONTAL { y } else { first };
+        if boundary % (1 << log2) == 0 && (HORIZONTAL || coded & 1 != 0) {
+            let permitted = match *across {
+                Some(permitted) => permitted,
+                None => {
+                    let neighbour = if HORIZONTAL {
+                        [first, y - 1]
+                    } else {
+                        [first - 1, y]
+                    };
+                    *across.insert(self.across([first, y], neighbour)?)
+                }
+            };
+            if !permitted {
+                coded &= if HORIZONTAL { 0 } else { !1 };
             }
         }
         let mut luma = [EdgeSegment::SKIP; 16];
@@ -417,7 +443,7 @@ impl<'a> Filter<'a> {
             let strength = if !p.has_motion() || !q.has_motion() {
                 BoundaryStrength::Two
             } else if (p.luma_residual() || q.luma_residual())
-                && transform_boundary(q, if horizontal { y } else { x }, log2, horizontal)
+                && transform_boundary(q, if HORIZONTAL { y } else { x }, log2, HORIZONTAL)
             {
                 BoundaryStrength::One
             } else if p.same_motion(q) {
@@ -437,7 +463,7 @@ impl<'a> Filter<'a> {
             if !chroma_row || strength != BoundaryStrength::Two {
                 continue;
             }
-            let slot = if horizontal {
+            let slot = if HORIZONTAL {
                 (x % 8 == 0).then_some(index / 2)
             } else {
                 (x % 16 == 0).then_some((x - left) / 16)
@@ -464,7 +490,7 @@ impl<'a> Filter<'a> {
         let [plane, cb, cr] = planes;
         if any_luma {
             let origin = self::rows(sample_origin).offset(0, width)?;
-            let start = if horizontal {
+            let start = if HORIZONTAL {
                 (y - 4) * width + left
             } else {
                 y * width + first - 4
@@ -484,13 +510,13 @@ impl<'a> Filter<'a> {
         if any_chroma {
             let width = width / 2;
             let origin = self::rows(sample_origin).offset(1, width)?;
-            let skipped = usize::from(!horizontal && left == 0);
-            let start = if horizontal {
+            let skipped = usize::from(!HORIZONTAL && left == 0);
+            let start = if HORIZONTAL {
                 (y / 2 - 2) * width + left / 2
             } else {
                 y / 2 * width + left / 2 + skipped * 8 - 2
             };
-            let count = if horizontal {
+            let count = if HORIZONTAL {
                 (right - left) / 8
             } else {
                 (right - left).div_ceil(16)
