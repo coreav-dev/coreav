@@ -24,8 +24,6 @@ pub(crate) struct ModeInfo {
     pub(crate) skip: bool,
     /// `SegmentIds`.
     pub(crate) segment_id: u8,
-    /// `InterTxSizes`.
-    pub(crate) inter_tx_size: u8,
     /// `IsInters`.
     pub(crate) is_inter: bool,
     /// `RefFrames`: [`NONE`] in both lists where this frame has not
@@ -44,7 +42,7 @@ pub(crate) struct ModeInfo {
     pub(crate) interp_filter: [u8; 2],
 }
 
-const _: () = assert!(core::mem::size_of::<ModeInfo>() <= 22);
+const _: () = assert!(core::mem::size_of::<ModeInfo>() <= 20);
 
 /// The mode info of a block that is not decoded.
 static UNDECODED: ModeInfo = ModeInfo {
@@ -52,7 +50,6 @@ static UNDECODED: ModeInfo = ModeInfo {
     y_mode: 0,
     skip: false,
     segment_id: 0,
-    inter_tx_size: 0,
     is_inter: false,
     ref_frame: [NONE; 2],
     mv: [[0; 2]; 2],
@@ -92,6 +89,8 @@ pub(crate) struct TileBlocks {
     pub(crate) mi: Vec<ModeInfo>,
     /// `UVModes`, apart from the mode info, which it would make larger.
     uv_mode: Vec<u8>,
+    /// `InterTxSizes`, which a block may hold several of.
+    inter_tx_size: Vec<u8>,
     cdef_cols: usize,
     cdef_idx: Vec<i8>,
     /// `DeltaLFs`, each within `MAX_LOOP_FILTER` of 0.
@@ -127,6 +126,7 @@ impl TileBlocks {
             sub,
             mi: filled(len, ModeInfo::default())?,
             uv_mode: filled(len, 0)?,
+            inter_tx_size: filled(len, 0)?,
             cdef_cols,
             cdef_idx: filled(rows.div_ceil(16).checked_mul(cdef_cols), -1)?,
             delta_lf: filled(len, [0; FRAME_LF_COUNT])?,
@@ -206,6 +206,28 @@ impl TileBlocks {
     ) {
         let area = self.area(self.first_row, self.first_col, row, col, rows, cols);
         for_area(&mut self.uv_mode, self.cols, area, |m| *m = mode);
+    }
+
+    /// `InterTxSizes[ row ][ col ]`, `TX_4X4` outside the rectangle.
+    pub(crate) fn inter_tx_size(&self, row: usize, col: usize) -> usize {
+        self.index(row, col)
+            .map_or(TX_4X4, |i| usize::from(at(&self.inter_tx_size, i)))
+    }
+
+    /// Sets `InterTxSizes` over the 4x4 blocks of a `rows` by `cols` area
+    /// that lie inside the rectangle.
+    pub(crate) fn fill_inter_tx_size(
+        &mut self,
+        row: usize,
+        col: usize,
+        rows: usize,
+        cols: usize,
+        tx_sz: usize,
+    ) {
+        let area = self.area(self.first_row, self.first_col, row, col, rows, cols);
+        for_area(&mut self.inter_tx_size, self.cols, area, |s| {
+            *s = tx_sz as u8
+        });
     }
 
     fn cdef_index(&self, row: usize, col: usize) -> Option<usize> {
@@ -371,7 +393,7 @@ impl FrameBlocks {
     /// About the bytes [`FrameBlocks::new`] allocates for a frame of
     /// `mi_rows` by `mi_cols` 4x4 blocks.
     pub(crate) fn bytes_for(mi_rows: u32, mi_cols: u32) -> u64 {
-        let per_block = size_of::<ModeInfo>() + 1 + FRAME_LF_COUNT + 3;
+        let per_block = size_of::<ModeInfo>() + 2 + FRAME_LF_COUNT + 3;
         u64::from(mi_rows) * u64::from(mi_cols) * per_block as u64
     }
 
@@ -409,9 +431,32 @@ impl FrameBlocks {
 
     /// The mode info at a position, that of a block not decoded outside the
     /// frame.
+    #[cfg(test)]
     pub(crate) fn mi(&self, row: usize, col: usize) -> &ModeInfo {
         self.tile_at(row, col)
             .map_or(&UNDECODED, |t| t.mi(row, col))
+    }
+
+    /// Calls `f` with half of each odd column of a row of the frame, rounded
+    /// down, and the mode info there.
+    pub(crate) fn for_odd_cols(&self, row: usize, mut f: impl FnMut(usize, &ModeInfo)) {
+        for tile_col in 0..self.tile_cols {
+            let Some(tile) = self
+                .row_tile
+                .get(row / 16)
+                .and_then(|&r| self.tiles.get(usize::from(r) * self.tile_cols + tile_col))
+            else {
+                continue;
+            };
+            let start = row.wrapping_sub(tile.first_row).wrapping_mul(tile.cols);
+            let infos = tile
+                .mi
+                .get(start..start.wrapping_add(tile.cols))
+                .unwrap_or_default();
+            for (i, mi) in infos.iter().skip(1).step_by(2).enumerate() {
+                f(tile.first_col / 2 + i, mi);
+            }
+        }
     }
 
     /// `cdef_idx[ row ][ col ]`, -1 outside the frame.
@@ -455,8 +500,11 @@ mod tests {
     fn the_budget_covers_the_arrays_of_a_frame() {
         let t = TileBlocks::new(0..40, 0..70, (1, 1)).unwrap();
         let lf_tx_size: usize = t.lf_tx_size.iter().map(Vec::len).sum();
-        let bytes =
-            size_of_val(&t.mi[..]) + size_of_val(&t.delta_lf[..]) + t.uv_mode.len() + lf_tx_size;
+        let bytes = size_of_val(&t.mi[..])
+            + size_of_val(&t.delta_lf[..])
+            + t.uv_mode.len()
+            + t.inter_tx_size.len()
+            + lf_tx_size;
         assert_eq!(FrameBlocks::bytes_for(40, 70), bytes as u64);
     }
 
@@ -482,6 +530,7 @@ mod tests {
                     for t in [&mut *tile, &mut one] {
                         t.fill(row, col, 4, 8, |mi| mi.segment_id = v as u8);
                         t.fill_delta_lf(row, col, 4, 8, [(v % 63) as i8; FRAME_LF_COUNT]);
+                        t.fill_inter_tx_size(row, col, 4, 8, v % 13);
                         t.fill_lf_tx_size(0, row, col, 4, 8, v % 19);
                         t.fill_lf_tx_size(1, row / 2, col / 2, 2, 4, v % 17);
                         if row % 16 == 0 && col % 16 == 0 {
@@ -513,6 +562,8 @@ mod tests {
                 let delta_lf = |t: &TileBlocks| t.delta_lf(row, col);
                 assert_eq!(tile.map(delta_lf), whole.map(delta_lf));
                 assert_eq!(frame.cdef_idx(row, col), one.cdef_idx(row, col));
+                let inter_tx_size = |t: &TileBlocks| t.inter_tx_size(row, col);
+                assert_eq!(tile.map(inter_tx_size), whole.map(inter_tx_size));
                 for plane in 0..3 {
                     let size = |t: &TileBlocks| t.lf_tx_size(plane, row, col);
                     assert_eq!(tile.map(size), whole.map(size));

@@ -246,7 +246,6 @@ fn random_mi(rng: &mut Rng) -> ModeInfo {
         y_mode: rng.below(25) as u8,
         is_inter: rng.chance(2),
         skip: rng.chance(2),
-        inter_tx_size: rng.below(19) as u8,
         ref_frame: [r(rng), r(rng)],
         mv: [[v(rng), v(rng)], [v(rng), v(rng)]],
         ..ModeInfo::default()

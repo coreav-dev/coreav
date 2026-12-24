@@ -150,14 +150,30 @@ fn projection(
         return Ok(true);
     }
     let from = r.stored.saved()?;
+    let numerator = ref_to_cur * dst_sign;
+    // The last vector projected with its result: the positions of a block
+    // saved the same one.
+    let mut last = (
+        SavedMv {
+            ref_frame: NONE,
+            mv: [0; 2],
+        },
+        [0; 2],
+    );
     for (y8, row) in from.mvs.chunks_exact(w8).take(h8).enumerate() {
         for (x8, saved) in row.iter().enumerate() {
             let ref_offset = usize::try_from(saved.ref_frame).map_or(0, |i| at(&ref_offsets, i));
             if ref_offset == 0 {
                 continue;
             }
-            let mv = saved.mv.map(i32::from);
-            let proj_mv = get_mv_projection(mv, ref_to_cur * dst_sign, i32::from(ref_offset));
+            if last.0 != *saved {
+                let mv = saved.mv.map(i32::from);
+                last = (
+                    *saved,
+                    get_mv_projection(mv, numerator, i32::from(ref_offset)),
+                );
+            }
+            let proj_mv = last.1;
             let pos_y8 = project(y8, proj_mv[0], dst_sign, h8, MAX_OFFSET_HEIGHT);
             let pos_x8 = project(x8, proj_mv[1], dst_sign, w8, MAX_OFFSET_WIDTH);
             let (Some(pos_y8), Some(pos_x8)) = (pos_y8, pos_x8) else {
@@ -227,17 +243,23 @@ pub(crate) fn stored_mvs(
         mv: [0, 0],
     };
     let mut out = filled(w8.checked_mul(h8), none)?;
-    for (i, saved) in out.iter_mut().enumerate() {
-        let mi = blocks.mi(2 * (i / w8.max(1)) + 1, 2 * (i % w8.max(1)) + 1);
-        for list in 0..2 {
-            let r = at(&mi.ref_frame, list);
-            let Ok(ref_frame) = usize::try_from(r) else {
-                continue;
+    // Whether each reference frame comes before the frame, the only ones
+    // whose motion vectors are saved.
+    let before: [bool; ALTREF_FRAME + 1] = std::array::from_fn(|r| {
+        r != INTRA_FRAME && get_relative_dist(seq, at(&hdr.order_hints, r), hdr.order_hint) < 0
+    });
+    if !before.contains(&true) {
+        return Ok(out);
+    }
+    for (y8, row) in out.chunks_exact_mut(w8.max(1)).enumerate() {
+        blocks.for_odd_cols(2 * y8 + 1, |x8, mi| {
+            let Some(saved) = row.get_mut(x8) else {
+                return;
             };
-            if ref_frame == INTRA_FRAME {
-                continue;
-            }
-            if get_relative_dist(seq, at(&hdr.order_hints, ref_frame), hdr.order_hint) < 0 {
+            for (list, &r) in mi.ref_frame.iter().enumerate() {
+                if !usize::try_from(r).is_ok_and(|r| at(&before, r)) {
+                    continue;
+                }
                 let mv = mi.mv_at(list);
                 if mv[0].abs() <= REFMVS_LIMIT && mv[1].abs() <= REFMVS_LIMIT {
                     *saved = SavedMv {
@@ -246,7 +268,7 @@ pub(crate) fn stored_mvs(
                     };
                 }
             }
-        }
+        });
     }
     Ok(out)
 }
