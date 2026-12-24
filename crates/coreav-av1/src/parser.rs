@@ -428,6 +428,11 @@ impl Parser {
     }
 
     #[cfg(test)]
+    pub(crate) fn in_flight(&self) -> u64 {
+        self.threads.as_ref().map_or(0, Threads::in_flight)
+    }
+
+    #[cfg(test)]
     pub(crate) fn records_kept(&self) -> usize {
         self.threads.as_ref().map_or(0, Threads::records_kept)
     }

@@ -354,6 +354,36 @@ fn threads_give_the_frames_and_the_error_of_one_thread() {
     }
 }
 
+/// A damaged frame that no one receives fails before the packet over the
+/// limit that follows it.
+#[test]
+fn the_error_of_a_frame_without_output_comes_before_a_later_limit() {
+    let damaged = [&TD[..], &SEQUENCE, &[0x32, 14], &FRAME[2..7], &[0x5a; 9]].concat();
+    let limits = Limits {
+        max_packet_bytes: 1000,
+        ..Limits::default()
+    };
+    let errors = [1, 2, 8].map(|threads| {
+        let options = NativeOptions {
+            threads: Some(threads),
+            ..NativeOptions::default()
+        };
+        let mut decoder = NativeAv1::with_options(options)
+            .open(&StreamConfig::new(Codec::Av1), &limits)
+            .unwrap();
+        let mut discarded = packet(&damaged, 0);
+        discarded.discard = true;
+        let error = decoder
+            .send_packet(&discarded)
+            .and_then(|()| decoder.send_packet(&packet(&[0; 1001], 1)))
+            .and_then(|()| decoder.receive_frame())
+            .unwrap_err();
+        (error.kind, error.message.to_string())
+    });
+    assert_eq!(errors[0].0, ErrorKind::InvalidData);
+    assert!(errors.iter().all(|e| *e == errors[0]), "{errors:?}");
+}
+
 #[test]
 fn frames_not_received_take_an_eighth_of_the_memory_budget_at_most() {
     let (mut one, mut several) = (0, 0);

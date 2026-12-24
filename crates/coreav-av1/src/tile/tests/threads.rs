@@ -33,6 +33,7 @@ fn outcome(mut parser: Parser, units: &[Vec<u8>]) -> (Vec<Vec<String>>, Option<E
         while !rest.is_empty() {
             match parser.read_obu(rest) {
                 Ok((obu, used)) => {
+                    assert!(parser.in_flight() <= parser.frames_in_flight() as u64);
                     if let Obu::FrameHeader { shown: Some(_) }
                     | Obu::TileGroup { shown: Some(_), .. } = obu
                     {

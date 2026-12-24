@@ -378,6 +378,11 @@ impl Threads {
     }
 
     #[cfg(test)]
+    pub(crate) fn in_flight(&self) -> u64 {
+        self.order.unfinished(self.next)
+    }
+
+    #[cfg(test)]
     pub(crate) fn records_kept(&self) -> usize {
         lock(&self.records).len()
     }
@@ -522,6 +527,19 @@ mod tests {
         }
         assert_eq!(threads.wait(), Err(PANICKED));
         assert!(threads.order.is_finished(5));
+    }
+
+    #[test]
+    fn the_largest_frame_in_flight_decides_how_many_may_be() {
+        let mut threads = Threads::start(4).unwrap();
+        threads.make_room(50, 100).unwrap();
+        assert_eq!(threads.depth(), 2);
+        for small_after in 1..5 {
+            threads.give(Work::Panic);
+            let _ = threads.make_room(1, 100);
+            let depth = if small_after < 4 { 2 } else { 4 };
+            assert_eq!(threads.depth(), depth, "{small_after}");
+        }
     }
 
     #[test]
