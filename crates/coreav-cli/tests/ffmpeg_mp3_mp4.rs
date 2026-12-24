@@ -41,7 +41,7 @@ fn compared(dir: &Path, index: usize, source: &str, options: &[&str]) -> [String
     [mine, theirs]
 }
 
-/// Every audio packet's times, size and content hash, in order.
+/// Every audio packet's times, size, sync flag and content hash, in order.
 fn audio_packets(dir: &Path, output: &str) -> String {
     probe(
         dir,
@@ -51,7 +51,7 @@ fn audio_packets(dir: &Path, output: &str) -> String {
             "-show_data_hash",
             "sha256",
             "-show_entries",
-            "packet=pts,dts,duration,size,data_hash",
+            "packet=pts,dts,duration,size,flags,data_hash",
             "-of",
             "csv=p=0",
             output,
@@ -213,7 +213,7 @@ fn boundary_lengths_keep_whole_frames_and_the_presented_samples() {
                 .lines()
                 .map(|line| {
                     let fields: Vec<&str> = line.split(',').collect();
-                    let [pts, dts, duration, size, hash, ..] = fields.as_slice() else {
+                    let [pts, dts, duration, size, _, hash, ..] = fields.as_slice() else {
                         panic!("{line}");
                     };
                     assert_eq!((pts, *duration), (dts, "1152"));
@@ -300,7 +300,6 @@ fn unmatched_mp3_encodes_refuse_without_touching_the_destination() {
     std::fs::write(dir.join("late.mp4"), two_empty_edits(delayed)).unwrap();
     let cases: &[(&str, &str, &[&str])] = &[
         ("late.mp4", "kept.mp4", &[]),
-        ("late.mp4", "kept.mp4", &["-vn"]),
         ("high.mp4", "kept.mp4", &[]),
         ("high.mp4", "kept.mp4", &["-vn"]),
         ("telephone.mp4", "kept.mp4", &[]),
@@ -308,7 +307,6 @@ fn unmatched_mp3_encodes_refuse_without_touching_the_destination() {
         ("surround.mp4", "kept.mp4", &[]),
         ("surround.mp4", "kept.mp4", &["-vn"]),
         ("delayed.mp4", "kept.mp4", &[]),
-        ("delayed.mp4", "kept.mp4", &["-vn"]),
         ("source.mp4", "kept.mkv", &[]),
         ("source.mp4", "kept.m4a", &["-vn"]),
         ("source.mp4", "kept.mp4", &["-c:v", "copy"]),

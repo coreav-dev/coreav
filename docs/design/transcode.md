@@ -1001,9 +1001,10 @@ Missing encoder programs and unsupported sources leave no published output.
 Fixed before the first audio-only comparison: correctness requires the
 output codec, profile, sample rate, channel count, start time and
 presentation duration to agree with the pinned FFmpeg for the same
-supported command. The start of a delayed AAC or Opus stream is the exception:
-it is the source's own, and FFmpeg's is earlier by the encoder's delay. The output must decode without errors. Source trimming
-is applied once, and output encoder delay and padding are removed once.
+supported command. The start of a delayed stream in MP4 or M4A is the
+exception: it is the source's own, and FFmpeg's is earlier by the encoder's
+delay. The output must decode without errors. Source trimming is applied
+once, and output encoder delay and padding are removed once.
 AAC sources run only with the `aac` feature. No size or speed claim is
 made, and lossy output does not have a bit-identity bar.
 
@@ -1142,12 +1143,27 @@ object type is 0x6B (ISO/IEC 11172-3) at 32, 44.1 and 48 kHz and 0x69
 (ISO/IEC 13818-3) at 16, 22.05 and 24 kHz, and no DecoderSpecificInfo:
 every frame carries its own header (ISO/IEC 14496-1 7.2.6.6, Table 5).
 8, 11.025 and 12 kHz have no object type and are refused, as FFmpeg refuses
-them. Every frame is one sync sample of 1,152 or 576 ticks at the source's
+them. Every frame is one sample of 1,152 or 576 ticks at the source's
 sample rate, and the last one ends with the presentation when it is only
 partly presented. The edit starts at media time 1,105, the encoder's and
-the decoder's delay, and presents the N samples encoded. There is no `roll`
-sample group. An audio stream that does not start at time 0, copied audio
-beside it, `-frames:v`, a trim and Matroska output are refused.
+the decoder's delay, and presents the N samples encoded. Without video,
+audio that starts late keeps its distance as in the other MP4 outputs
+("Audio-only output"). Beside encoded video, an audio stream that does not
+start at time 0 is refused, and so are copied audio, `-frames:v`, a trim
+and Matroska output.
+
+**Known deviation: every MP3 frame is a sync sample.** The track has no
+`stss`, so each frame is marked as one (ISO/IEC 14496-12 8.6.2), and no
+sample group says otherwise. That is not what the specification asks for. A
+Layer III frame may take part of its data from the frames before it, up to
+511 bytes back, or 255 at 24 kHz and below (`main_data_begin`, ISO/IEC
+11172-3 2.4.2.7 and 13818-3), and a decoder that starts at such a frame
+gets its first samples wrong. Listing only the frames without such data
+would be exact, but an encode can have a single one, its first, and every
+seek would then decode from the start of the file. FFmpeg marks every frame
+too, so players treat both programs' files alike: a seek lands on the
+nearest frame, and the sound can be wrong for the first frames after it.
+Playing from the start is not affected.
 
 The `esds` states the decoding buffer and the bit rates ISO/IEC 14496-1
 7.2.6.6.2 defines: `maxBitrate` is the most bits of the frames that start
@@ -1158,8 +1174,9 @@ FFmpeg writes a buffer size of 0 and the measured average in both rates.
 The boundary difference has another form here: for r from 1 to 45 the
 pinned FFmpeg's edit presents N + (46 - r) samples, and for r from 1 to 47
 it times the last, wholly padded, frame less than a frame after the one
-before it. CoreAV's edit presents the N samples encoded. A frame decodes to 1,152 or 576 samples, so CoreAV keeps that
-distance between samples (ISO/IEC 14496-12 8.6.1.2).
+before it. CoreAV's edit presents the N samples encoded. A frame decodes to
+1,152 or 576 samples, so CoreAV keeps that distance between samples
+(ISO/IEC 14496-12 8.6.1.2).
 
 ### MP3 correctness bars
 
