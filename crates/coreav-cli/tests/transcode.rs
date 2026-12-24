@@ -2944,7 +2944,7 @@ fn ffmpeg_audio_only_refusals_do_not_publish_output() {
             "video.mp4",
             vec!["-c:v", "copy"],
             tools.ffmpeg.as_path(),
-            false,
+            true,
         ),
         (
             "trim.mp4",
@@ -4476,9 +4476,9 @@ fn ffmpeg_aac_lines_encode_the_audio() {
             "'-b:a 8k' is not supported: the AAC bit rate must be from 16k to 512k",
         ),
         (
-            line(&source, &["-c:v", "copy", "-c:a", "aac"]),
+            line(&two, &["-c:v", "copy", "-c:a", "aac"]),
             tools.ffmpeg.as_path(),
-            "encoding audio with aac without encoding the video with libx264",
+            "copied video beside encoded audio from other containers than MP4/MOV",
         ),
         (
             line(&source, &["-c:v", "libx264", "-c:a", "aac", "-ar", "48000"]),
