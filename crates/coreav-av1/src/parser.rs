@@ -427,6 +427,20 @@ impl Parser {
         }
     }
 
+    /// The last frame header, with what [`Parser::room`] leaves for another
+    /// frame of it.
+    #[cfg(test)]
+    pub(crate) fn last_frame(&self) -> Option<(FrameHeader, u64)> {
+        let header = self.last_header?;
+        Some((header, self.room(&self.sequence?, &header)))
+    }
+
+    /// The frames the reference slots hold.
+    #[cfg(test)]
+    pub(crate) fn slots(&self) -> impl Iterator<Item = &Arc<Stored>> {
+        self.stored.iter().flatten()
+    }
+
     #[cfg(test)]
     pub(crate) fn in_flight(&self) -> u64 {
         self.threads.as_ref().map_or(0, Threads::in_flight)
