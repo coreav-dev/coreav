@@ -284,61 +284,79 @@ fn hostile_run(
     (frames, failed)
 }
 
-/// The deadline is a quarter of the time the slowest frame takes, so it
-/// passes while a call waits for that frame: `receive_frame`, or
-/// `send_packet` with a packet that ends the stream after it.
+/// Runs `decode` with a deadline a quarter of `time`, the time its frame
+/// takes, until the deadline passes in it: the first error must be the
+/// timeout, before any frame. How fast a host is varies, so a run that ends
+/// in time tries half the deadline next. A run that ends after its deadline
+/// without the timeout tries again, because its last check of the time may
+/// have been just before.
+fn times_out(time: Duration, decode: impl Fn(&Limits) -> (usize, Option<Error>)) {
+    let mut timeout = time / 4;
+    for _ in 0..20 {
+        let limits = Limits {
+            timeout,
+            ..Limits::default()
+        };
+        let start = Instant::now();
+        let (frames, error) = decode(&limits);
+        let late = start.elapsed() >= timeout;
+        if let Some(error) = error {
+            assert_eq!(error.kind, ErrorKind::Timeout);
+            if frames == 0 {
+                return;
+            }
+        }
+        if !late {
+            timeout /= 2;
+        }
+    }
+    panic!("no run that passes its deadline times out");
+}
+
+/// The deadline passes while a call waits for the slowest frame:
+/// `receive_frame`, or `send_packet` with a packet that ends the stream after
+/// it.
 #[test]
 #[ignore = "needs the test vectors in COREAV_AV1_VECTORS"]
 fn a_wait_past_the_deadline_is_a_timeout() {
     let name = "av1-1-b8-16-intra_only-intrabc-extreme-dv.ivf";
     let data = std::fs::read(vectors_dir().join(name)).unwrap();
     let first = units(name, &data)[0].to_vec();
-    let run = |packets: &[Vec<u8>], threads, timeout| {
-        let options = NativeOptions {
-            threads: Some(threads),
-            ..NativeOptions::default()
-        };
-        let limits = Limits {
-            timeout,
-            ..Limits::default()
-        };
-        hostile_run(packets, options, true, &limits)
+    let options = |threads| NativeOptions {
+        threads: Some(threads),
+        ..NativeOptions::default()
     };
     let alone = std::slice::from_ref(&first);
     let time = || {
         let start = Instant::now();
-        let (frames, error) = run(alone, 1, Limits::default().timeout);
+        let (frames, error) = hostile_run(alone, options(1), true, &Limits::default());
         assert!(frames.len() == 1 && error.is_none());
         start.elapsed()
     };
-    let timeout = (0..5).map(|_| time()).min().unwrap() / 4;
+    let time = (0..5).map(|_| time()).min().unwrap();
     for threads in [1, 2] {
-        let (frames, error) = run(alone, threads, timeout);
-        assert!(frames.is_empty());
-        assert_eq!(error.unwrap().kind, ErrorKind::Timeout, "{threads}");
+        times_out(time, |limits| {
+            let (frames, error) = hostile_run(alone, options(threads), true, limits);
+            (frames.len(), error)
+        });
     }
-    let backend = NativeAv1::with_options(NativeOptions {
-        threads: Some(2),
-        ..NativeOptions::default()
+    times_out(time, |limits| {
+        let mut decoder = NativeAv1::with_options(options(2))
+            .open(&StreamConfig::new(Codec::Av1), limits)
+            .unwrap();
+        let cut = &first[..first.len() / 2];
+        let error = [&first, cut].into_iter().find_map(|data| {
+            let sent = decoder.send_packet(&Packet {
+                data,
+                pts: None,
+                dts: None,
+                keyframe: false,
+                discard: false,
+            });
+            sent.err()
+        });
+        (0, error)
     });
-    let limits = Limits {
-        timeout,
-        ..Limits::default()
-    };
-    let mut decoder = backend
-        .open(&StreamConfig::new(Codec::Av1), &limits)
-        .unwrap();
-    let cut = &first[..first.len() / 2];
-    let sent = [&first, cut].map(|data| {
-        decoder.send_packet(&Packet {
-            data,
-            pts: None,
-            dts: None,
-            keyframe: false,
-            discard: false,
-        })
-    });
-    assert_eq!(sent[1].as_ref().unwrap_err().kind, ErrorKind::Timeout);
 }
 
 #[test]

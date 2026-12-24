@@ -13,7 +13,7 @@ use crate::filter::restoration_units;
 use crate::frame::{FrameHeader, RestorationType, TxMode};
 use crate::mv::{Mv, NONE};
 use crate::palette::{ColorMap, MAP_SIZE, Palette, color_map_size};
-use crate::parsed::{ParsedBlock, ParsedSuperblock, ParsedTransform, Superblock};
+use crate::parsed::{Level, ParsedBlock, ParsedSuperblock, ParsedTransform, Superblock};
 use crate::recon::{Reconstruction, Samples, Scratch};
 use crate::refs::FrameReferences;
 use crate::sequence::SequenceHeader;
@@ -312,7 +312,7 @@ impl ParsedFrame {
         let sizes = [
             size_of::<ParsedBlock>(),
             size_of::<ParsedTransform>(),
-            size_of::<i32>(),
+            size_of::<Level>(),
             1,
             size_of::<Mark>(),
         ];

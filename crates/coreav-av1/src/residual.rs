@@ -154,7 +154,7 @@ impl<S: Symbols> Tile<'_, S> {
             x: x as u8,
             y: y as u8,
             plane_tx_type: 0,
-            eob: 0,
+            levels: 0,
         };
         if !b.skip {
             let t = TxBlock {
@@ -163,8 +163,8 @@ impl<S: Symbols> Tile<'_, S> {
                 x4: start_x >> 2,
                 y4: start_y >> 2,
             };
-            let (eob, plane_tx_type) = self.coeffs(b, t)?;
-            transform.eob = eob as u16;
+            let (levels, plane_tx_type) = self.coeffs(b, t)?;
+            transform.levels = levels as u16;
             transform.plane_tx_type = plane_tx_type as u8;
         }
         self.parsed.transforms.push(transform);

@@ -3,6 +3,7 @@
 //! coefficient contexts of 8.3.2.
 
 use crate::error::{Error, Result};
+use crate::parsed::Level;
 use crate::symbol::Symbols;
 use crate::tables::{
     ADJUSTED_TX_SIZE, BR_CDF_SIZE, COEFF_BASE_CTX_OFFSET, COEFF_BASE_POS_CTX_OFFSET,
@@ -164,9 +165,9 @@ impl<S: Symbols> Tile<'_, S> {
         if in_set == 0 { DCT_DCT } else { tx_type }
     }
 
-    /// `coeffs( plane, startX, startY, txSz )` (5.11.39): `eob` and
-    /// `PlaneTxType`. Appends the first `eob` coefficients to the
-    /// parsed levels, in the order of the scan; the others are 0.
+    /// `coeffs( plane, startX, startY, txSz )` (5.11.39): how many
+    /// coefficients are not 0, which it appends to the parsed levels, and
+    /// `PlaneTxType`.
     pub(crate) fn coeffs(&mut self, b: &Block, t: TxBlock) -> Result<(usize, usize)> {
         let TxBlock {
             plane,
@@ -181,10 +182,10 @@ impl<S: Symbols> Tile<'_, S> {
                 >> 1;
         let ptype = usize::from(plane > 0);
         debug_assert!(self.quant.iter().all(|&q| q == 0));
-        let mut eob = 0;
+        let mut nonzero = 0;
         let mut plane_tx_type = DCT_DCT;
-        let mut cul_level = 0u32;
-        let mut dc_category = 0u8;
+        let mut cul_level = 0;
+        let mut dc_category = 0;
         let all_zero_ctx = self.all_zero_ctx(b, t, w4, h4);
         let all_zero = symbol(
             &mut self.sd,
@@ -204,7 +205,7 @@ impl<S: Symbols> Tile<'_, S> {
             plane_tx_type = self.compute_tx_type(b, t);
             let scan = get_scan(tx_sz, plane_tx_type);
             let tx_class = get_tx_class(plane_tx_type);
-            eob = self.read_eob(tx_sz, tx_sz_ctx, ptype, tx_class)?;
+            let eob = self.read_eob(tx_sz, tx_sz_ctx, ptype, tx_class)?;
             let adj = usize::from(at(&ADJUSTED_TX_SIZE, tx_sz));
             let bwl = usize::from(at(&TX_WIDTH_LOG2, adj));
             let height = usize::from(at(&TX_HEIGHT, adj));
@@ -233,65 +234,33 @@ impl<S: Symbols> Tile<'_, S> {
                 _ => read_levels::<S, TX_CLASS_VERT>,
             };
             let eob_ctx = coeff_base_eob_ctx(eob - 1, bwl, height);
-            read(
+            let start = self.parsed.levels.len();
+            self.parsed
+                .levels
+                .resize(start + scan.len(), Level::default());
+            let levels = self.parsed.levels.get_mut(start..).unwrap_or_default();
+            nonzero = read(
                 &mut self.sd,
                 cdfs,
                 &mut self.quant,
+                levels,
                 scan,
                 tx_sz,
                 bwl,
                 eob_ctx,
             )?;
-            for (c, &pos) in scan.iter().enumerate() {
-                let pos = usize::from(pos);
-                let slot = quant_index(pos, bwl);
-                let mut q = i32::from(at(&self.quant, slot));
-                let sign = if q != 0 {
-                    if c == 0 {
-                        let ctx = self.dc_sign_ctx(t, w4, h4);
-                        symbol(
-                            &mut self.sd,
-                            self.cdf.dc_sign.get_mut(ptype).and_then(|c| c.get_mut(ctx)),
-                        )? == 1
-                    } else {
-                        self.sd.read_literal(1) == 1
-                    }
-                } else {
-                    false
-                };
-                if q > (NUM_BASE_LEVELS + COEFF_BASE_RANGE) as i32 {
-                    let mut length = 0;
-                    loop {
-                        length += 1;
-                        if self.sd.read_literal(1) == 1 {
-                            break;
-                        }
-                        if length == 20 {
-                            return Err(Error::Invalid(
-                                "a coefficient's golomb_length_bit is 0 at length 20",
-                            ));
-                        }
-                    }
-                    let mut x = 1i32;
-                    for _ in 0..length - 1 {
-                        x = (x << 1) | self.sd.read_literal(1) as i32;
-                    }
-                    q = x + (COEFF_BASE_RANGE + NUM_BASE_LEVELS) as i32;
-                }
-                if pos == 0 && q > 0 {
-                    dc_category = if sign { 1 } else { 2 };
-                }
-                q &= 0xFFFFF;
-                cul_level += q as u32;
-                if sign {
-                    q = -q;
-                }
-                self.parsed.levels.push(q);
-                if let Some(slot) = self.quant.get_mut(slot) {
-                    *slot = 0;
-                }
-            }
-            cul_level = cul_level.min(63);
+            self.parsed.levels.truncate(start + nonzero);
+            // Every scan starts at position 0, so only the last level read may
+            // be that of the DC coefficient, whose sign comes first.
+            let dc_sign_ctx = match self.parsed.levels.last() {
+                Some(level) if level.position() == 0 => self.dc_sign_ctx(t, w4, h4),
+                _ => 0,
+            };
+            let levels = self.parsed.levels.get_mut(start..).unwrap_or_default();
+            let dc_sign = self.cdf.dc_sign.get_mut(ptype);
+            let dc_sign = dc_sign.and_then(|c| c.get_mut(dc_sign_ctx));
+            (cul_level, dc_category) =
+                read_signs(&mut self.sd, dc_sign, &mut self.quant, levels, bwl)?;
         }
         let set = |ctx: &mut [Vec<u8>; 3], start: usize, len: usize, value: u8| {
             if let Some(ctx) = ctx
@@ -305,7 +274,7 @@ impl<S: Symbols> Tile<'_, S> {
         set(&mut self.above_dc, x4, w4, dc_category);
         set(&mut self.left_level, y4, h4, cul_level as u8);
         set(&mut self.left_dc, y4, h4, dc_category);
-        Ok((eob, plane_tx_type))
+        Ok((nonzero, plane_tx_type))
     }
 
     /// `eob_pt_*`, `eob_extra` and `eob_extra_bit` (5.11.39): `eob`.
@@ -497,17 +466,21 @@ struct LevelCdfs<'a> {
 
 /// Reads the levels, up to 15, of the coefficients at the positions `scan`
 /// into `quant`, last to first (5.11.39), for a transform type of class
-/// `CLASS`.
+/// `CLASS`. Those that are not 0 also go to the start of `levels`, which is as
+/// long as `scan`: how many.
+#[allow(clippy::too_many_arguments)]
 fn read_levels<S: Symbols, const CLASS: usize>(
     sd: &mut S,
     cdfs: LevelCdfs<'_>,
     quant: &mut [u8],
+    levels: &mut [Level],
     scan: &[u16],
     tx_sz: usize,
     bwl: usize,
     eob_ctx: usize,
-) -> Result<()> {
+) -> Result<usize> {
     let base_offsets = at(&COEFF_BASE_CTX_OFFSET, tx_sz);
+    let mut nonzero = 0;
     let mut last = true;
     for &pos in scan.iter().rev() {
         let pos = usize::from(pos);
@@ -537,8 +510,64 @@ fn read_levels<S: Symbols, const CLASS: usize>(
             }
         }
         near[0] = level as u8;
+        // Without a branch on the level, which is hard to predict.
+        if let Some(to) = levels.get_mut(nonzero) {
+            *to = Level::new(pos, level as u32, false);
+        }
+        nonzero += usize::from(level != 0);
     }
-    Ok(())
+    Ok(nonzero)
+}
+
+/// Reads the signs of `levels`, which `read_levels` left last to first, and
+/// what the large ones have above 14, first to last (5.11.39), and clears
+/// `quant`: `culLevel` and `dcCategory`.
+fn read_signs<S: Symbols>(
+    sd: &mut S,
+    mut dc_sign: Option<&mut [u16; 3]>,
+    quant: &mut [u8],
+    levels: &mut [Level],
+    bwl: usize,
+) -> Result<(u32, u8)> {
+    let mut cul_level = 0;
+    let mut dc_category = 0;
+    for level in levels.iter_mut().rev() {
+        let pos = level.position();
+        let mut q = level.magnitude();
+        let sign = if pos == 0 {
+            let sign = symbol(sd, dc_sign.take())? == 1;
+            dc_category = if sign { 1 } else { 2 };
+            sign
+        } else {
+            sd.read_bool()
+        };
+        if q > (NUM_BASE_LEVELS + COEFF_BASE_RANGE) as u32 {
+            let mut length = 0;
+            loop {
+                length += 1;
+                if sd.read_bool() {
+                    break;
+                }
+                if length == 20 {
+                    return Err(Error::Invalid(
+                        "a coefficient's golomb_length_bit is 0 at length 20",
+                    ));
+                }
+            }
+            let mut x = 1;
+            for _ in 0..length - 1 {
+                x = (x << 1) | u32::from(sd.read_bool());
+            }
+            q = x + (COEFF_BASE_RANGE + NUM_BASE_LEVELS) as u32;
+        }
+        q &= 0xFFFFF;
+        cul_level += q;
+        *level = Level::new(pos, q, sign);
+        if let Some(slot) = quant.get_mut(quant_index(pos, bwl)) {
+            *slot = 0;
+        }
+    }
+    Ok((cul_level.min(63), dc_category))
 }
 
 /// `get_coeff_base_ctx( )` (8.3.2) for a coefficient other than the last
@@ -610,7 +639,7 @@ fn get_tx_class(tx_type: usize) -> usize {
 }
 
 /// `get_scan( txSz )` (5.11.41) for `PlaneTxType`.
-pub(crate) fn get_scan(tx_sz: usize, plane_tx_type: usize) -> &'static [u16] {
+fn get_scan(tx_sz: usize, plane_tx_type: usize) -> &'static [u16] {
     if tx_sz == TX_16X64 {
         return &DEFAULT_SCAN_16X32;
     }
@@ -758,7 +787,7 @@ mod tests {
                     continue;
                 }
                 let scan = get_scan(tx_sz, tx_type);
-                assert_eq!(scan.len(), w * h);
+                assert_eq!((scan.len(), scan[0]), (w * h, 0));
                 for round in 0..60 {
                     let eob = if round == 0 {
                         w * h
@@ -779,7 +808,18 @@ mod tests {
                     };
                     let eob_ctx = coeff_base_eob_ctx(eob - 1, bwl, h);
                     let taken = &scan[..eob];
-                    read(&mut sd, cdfs, &mut grid, taken, tx_sz, bwl, eob_ctx).unwrap();
+                    let mut levels = vec![Level::default(); eob];
+                    let nonzero = read(
+                        &mut sd,
+                        cdfs,
+                        &mut grid,
+                        &mut levels,
+                        taken,
+                        tx_sz,
+                        bwl,
+                        eob_ctx,
+                    )
+                    .unwrap();
                     let mut quant = vec![0i32; w * h];
                     let mut reads = sd.read.iter();
                     for (c, &pos) in taken.iter().enumerate().rev() {
@@ -831,6 +871,11 @@ mod tests {
                         quant[pos] = level;
                     }
                     assert!(reads.next().is_none());
+                    let levels = levels[..nonzero].iter().rev();
+                    let levels: Vec<_> = levels.map(|l| (l.position(), l.magnitude())).collect();
+                    let want = taken.iter().map(|&pos| usize::from(pos));
+                    let want = want.map(|pos| (pos, quant[pos] as u32));
+                    assert_eq!(levels, want.filter(|&(_, q)| q != 0).collect::<Vec<_>>());
                     for (pos, &level) in quant.iter().enumerate() {
                         let slot = &mut grid[quant_index(pos, bwl)];
                         assert_eq!(i32::from(*slot), level);
@@ -840,5 +885,89 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Gives the bits it is made of, and keeps the first value of each array.
+    struct Script {
+        bits: Vec<u8>,
+        read: Vec<u16>,
+    }
+
+    impl Symbols for Script {
+        fn read_symbol(&mut self, cdf: &mut [u16]) -> usize {
+            self.read.push(cdf[0]);
+            usize::from(self.bits.remove(0))
+        }
+        fn exhausted(&self) -> bool {
+            false
+        }
+    }
+
+    /// Positions and levels, `culLevel`, `dcCategory` and the arrays read.
+    type Signed = (Vec<(usize, i64)>, u32, u8, Vec<u16>);
+
+    /// The levels at positions of a block 4 wide after their signs, with what
+    /// `read_signs` returns.
+    fn signed(bits: &[&[u8]], levels: &[(usize, u32)]) -> Result<Signed> {
+        let mut sd = Script {
+            bits: bits.concat(),
+            read: Vec::new(),
+        };
+        let mut quant = vec![0; QUANT_SIZE];
+        for &(pos, level) in levels {
+            quant[quant_index(pos, 2)] = level as u8;
+        }
+        let mut levels: Vec<_> = levels
+            .iter()
+            .map(|&(pos, level)| Level::new(pos, level, false))
+            .collect();
+        let mut dc_sign = [7, 1 << 15, 0];
+        let (cul_level, dc_category) =
+            read_signs(&mut sd, Some(&mut dc_sign), &mut quant, &mut levels, 2)?;
+        assert!(sd.bits.is_empty() && quant.iter().all(|&q| q == 0));
+        let value = |l: &Level| {
+            let magnitude = i64::from(l.magnitude());
+            (
+                l.position(),
+                if l.is_negative() {
+                    -magnitude
+                } else {
+                    magnitude
+                },
+            )
+        };
+        let levels = levels.iter().map(value).collect();
+        Ok((levels, cul_level, dc_category, sd.read))
+    }
+
+    /// The second loop over the coefficients in 5.11.39, by hand.
+    #[test]
+    fn signs_and_large_levels_by_hand() {
+        const BOOL: u16 = 1 << 14;
+        // The DC coefficient: its sign, a length of 3, and 0b10 after the one.
+        let (levels, cul_level, dc_category, read) = signed(
+            &[&[1], &[0, 0, 1, 1, 0], &[0], &[1], &[1]],
+            &[(5, 15), (4, 3), (0, 15)],
+        )
+        .unwrap();
+        assert_eq!(levels, [(5, -15), (4, 3), (0, -20)]);
+        assert_eq!((cul_level, dc_category), (38, 1));
+        assert_eq!(read[0], 7);
+        assert!(read[1..].iter().all(|&mark| mark == BOOL));
+
+        let (levels, cul_level, dc_category, _) = signed(&[&[0]], &[(0, 14)]).unwrap();
+        assert_eq!((levels, cul_level, dc_category), (vec![(0, 14)], 14, 2));
+
+        let (levels, _, dc_category, read) = signed(&[&[1]], &[(4, 1)]).unwrap();
+        assert_eq!((levels, dc_category, read), (vec![(4, -1)], 0, vec![BOOL]));
+
+        // The longest, with 20 bits kept: 2^20 - 1 + 14, and 2^19 + 14.
+        let longest = [&[0][..], &[0; 19], &[1], &[1; 19]];
+        let (levels, cul_level, ..) = signed(&longest, &[(1, 15)]).unwrap();
+        assert_eq!((levels, cul_level), (vec![(1, 13)], 13));
+        let long = [&[0][..], &[0; 19], &[1], &[0; 19]];
+        let (levels, cul_level, ..) = signed(&long, &[(1, 15)]).unwrap();
+        assert_eq!((levels, cul_level), (vec![(1, (1 << 19) + 14)], 63));
+        assert!(signed(&[&[0], &[0; 20]], &[(1, 15)]).is_err());
     }
 }
