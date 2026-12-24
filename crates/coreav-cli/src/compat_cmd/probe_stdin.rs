@@ -34,6 +34,10 @@ pub(super) fn run(args: &[String], options: &Options, strict_safe: StrictSafe) -
                 let size = source.len().unwrap_or(0);
                 return match render(&mut source, size, options, Reach::Held, None) {
                     Ok(output) => print(&output),
+                    Err(failure) if failure.is_io() => {
+                        message("ffprobe", "could not read standard input");
+                        ExitCode::from(EXIT_IO)
+                    }
                     Err(_) => match descriptor().and_then(|mut file| file.rewind()) {
                         Ok(()) => refuse(),
                         Err(error) => unread(&error),

@@ -44,7 +44,7 @@ These go to the fallback:
 
 Standard input is untrusted and may never end.
 
-- **Disk.** One private file, created exclusively with mode 0600 in the temporary directory and removed on every exit path. It holds at most 1 GiB. A movie box that starts later, or a full disk, selects the fallback; the bytes already read, including any that could not be stored, go to it first.
+- **Disk.** One private file, created exclusively with mode 0600 in the temporary directory and removed when the command ends. A process that is killed, or a directory that refuses the removal, leaves it behind. It holds at most 1 GiB. A movie box that starts later, or a full disk, selects the fallback; the bytes already read, including any that could not be stored, go to it first.
 - **Memory.** The input passes through one 64 KiB buffer. Parsing uses the existing container limits, a movie box may not exceed the table limit, and the answer is staged under the retained-byte limit before standard output is touched.
 - **Time.** A box that cannot lead to a native answer stops the walk at its header. The placement check reads at most 65,536 samples of the tables.
 

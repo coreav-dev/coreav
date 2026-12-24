@@ -417,6 +417,14 @@ def check(coreav, oracle, root):
             or not failed.stderr.startswith(b'coreav ffprobe: could not acquire encoded stdin:') \
             or list(root.glob('coreav-encoded-stdin-*')):
         raise CheckFailure('input-read-failure')
+    source = os.open(root / 'faststart.mp4', os.O_WRONLY)
+    try:
+        failed = run([coreav, 'ffprobe', *args, '-i', '-'], env=fallback_env, stdin=source)
+    finally:
+        os.close(source)
+    if (failed.returncode, failed.stdout, failed.stderr) != (
+            3, b'', b'coreav ffprobe: could not read standard input\n'):
+        raise CheckFailure('input-read-failure')
     local = root / 'faststart.mp4'
     reference = run([oracle.ffprobe, '-hide_banner', *args, '-i', local])
     result = run([coreav, 'ffprobe', *args, '-i', local], env=env)
