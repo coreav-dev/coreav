@@ -78,9 +78,13 @@ jobs:
             test -n "$(git -C "$arm" branch -r --contains "$sha")"
           done
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249
+        id: rust
         with:
           toolchain: 1.101.0
       - name: Build and test explicit decoder arms
+        env:
+          # Both arms, whatever version the baseline's rust-toolchain.toml names.
+          RUSTUP_TOOLCHAIN: ${{ steps.rust.outputs.name }}
         run: |
           set -euo pipefail
           for arm in baseline candidate; do

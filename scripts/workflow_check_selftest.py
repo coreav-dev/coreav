@@ -574,6 +574,28 @@ class Repository(unittest.TestCase):
         problem, = self.edit('python.yml', f'toolchain: {channel}\n', 'toolchain: stable\n')
         self.assertIn(f'write `toolchain: {channel}`', problem)
 
+    def test_a_job_that_compares_two_checkouts_builds_both_with_one_compiler(self):
+        compared = 0
+        for path in check.workflow_files(self.root):
+            values = {tuple(s['path']): s['value'] for s in check.yaml_scalars(path.read_text())}
+            second = {p[1] for p, value in values.items() if p[0] == 'jobs' and
+                      (p[-2:] == ('with', 'path') and value == 'baseline' or p[-1] == 'run' and 'git worktree add' in value)}
+            for p, script in values.items():
+                if p[0] != 'jobs' or p[1] not in second or p[-1] != 'run' or 'cargo build' not in script \
+                        or not re.search(r'baseline|\bbase\b', script):
+                    continue
+                with self.subTest(workflow=path.name, job=p[1], step=values.get(p[:-1] + ('name',))):
+                    chosen = values.get(p[:-1] + ('env', 'RUSTUP_TOOLCHAIN')) or values.get(p[:2] + ('env', 'RUSTUP_TOOLCHAIN'))
+                    self.assertIsNotNone(chosen, 'the baseline would build with the version its own rust-toolchain.toml '
+                                                 'names: set RUSTUP_TOOLCHAIN for the step')
+                    if '${{' in chosen:
+                        self.assertEqual(chosen, '${{ steps.rust.outputs.name }}')
+                        install, = [q[:-1] for q, value in values.items()
+                                    if q[:2] == p[:2] and q[-1] == 'id' and value == 'rust']
+                        self.assertTrue(values[install + ('uses',)].startswith(check.RUST_INSTALLER))
+                compared += 1
+        self.assertGreaterEqual(compared, 7)
+
     def test_a_local_ref_to_nothing_is_reported(self):
         self.call_local('./tools/none')
         self.assertTrue(any('names no action or workflow file' in p for p in check.check(self.root)))
