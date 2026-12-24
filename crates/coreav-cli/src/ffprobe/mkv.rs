@@ -813,12 +813,11 @@ impl<'b> Dict<'b> {
         self.entries.push((key.to_owned(), value.to_owned()));
     }
 
-    /// Sets a segment's or track's title, which is a large one where the
-    /// reader took it as such.
-    fn set_title(&mut self, title: &str) {
-        let bytes = title.len() as u64;
-        self.large = bytes > coreav_mkv::Limits::default().max_element_bytes
-            && bytes < self.budget.large_left.get();
+    /// Sets a segment's or track's title. A long one is a large one where the
+    /// reader took the element that holds it as such.
+    fn set_title(&mut self, title: &str, large: bool) {
+        let limit = coreav_mkv::Limits::default().max_element_bytes;
+        self.large = large && title.len() as u64 > limit;
         self.set("title", title);
         self.large = false;
     }
@@ -1178,7 +1177,7 @@ fn start_pts(early: &Early, info: &Info) -> Option<i64> {
 fn format_tags(segment: &Segment, meta: &Meta<'_>) -> Vec<(String, String)> {
     let mut dict = meta.dict();
     if let Some(title) = &segment.title {
-        dict.set_title(title);
+        dict.set_title(title, segment.large_info);
     }
     if let Some(app) = &segment.muxing_app {
         dict.set("encoder", app);
@@ -1860,7 +1859,7 @@ fn stream(
         tags.set("language", &lang);
     }
     if let Some(title) = &track.name {
-        tags.set_title(title);
+        tags.set_title(title, track.large);
     }
     if track.video.is_some_and(|v| v.alpha_mode != 0) {
         tags.set("alpha_mode", "1");

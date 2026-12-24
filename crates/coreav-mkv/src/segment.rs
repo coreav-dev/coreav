@@ -98,6 +98,9 @@ pub struct Segment {
     pub metadata_complete: bool,
     /// Bytes charged to `max_large_tag_bytes`.
     pub large_tag_bytes: u64,
+    /// `Info`, which holds the title, was read only because
+    /// `max_large_tag_bytes` had room for it.
+    pub large_info: bool,
     /// Recoverable problems in the segment.
     pub warnings: Vec<Warning>,
     /// Where the segment's elements end: the declared end, or the end of the
@@ -590,6 +593,7 @@ struct Info {
     title: Option<String>,
     muxing_app: Option<String>,
     writing_app: Option<String>,
+    large: bool,
 }
 
 #[derive(Default)]
@@ -876,6 +880,7 @@ impl<S: Source> Walk<'_, S> {
         let data = self.titled(h)?;
         let mut info = Info {
             timestamp_scale: 1_000_000,
+            large: self.large(h),
             ..Info::default()
         };
         for child in Children::new(&data, h.data_offset(), self.max_size_len, &self.counter) {
@@ -979,7 +984,7 @@ impl<S: Source> Walk<'_, S> {
                 });
             }
             let data = walk.titled(&entry)?;
-            let track = parse_track_entry(
+            let mut track = parse_track_entry(
                 &data,
                 entry.data_offset(),
                 &entry,
@@ -997,6 +1002,7 @@ impl<S: Source> Walk<'_, S> {
                 + track.language_iso639.as_ref().map_or(0, String::len)
                 + track.name.as_ref().map_or(0, String::len);
             walk.charge_titled(&entry, data.len(), kept)?;
+            track.large = walk.large(&entry);
             if tracks.iter().any(|t: &Track| t.number == track.number) {
                 return Err(Error::InvalidElement {
                     offset: entry.offset,
@@ -1027,18 +1033,18 @@ impl<S: Source> Walk<'_, S> {
             Err(error @ Error::Io(_)) => return Err(error),
             Err(_) => return Ok(None),
         };
-        // Its own counter, so that the elements of a tag that is left out do
-        // not count against the rest of the file.
         let elements = u32::try_from(left / ELEMENT_CHARGE).unwrap_or(u32::MAX);
-        let counter = Counter::new(elements.min(self.limits.max_elements));
+        let counter = self.counter.part(elements);
         let mut retained = Retained::default();
-        let Ok(value) = parse(
+        let value = parse(
             &data,
             h.data_offset(),
             self.max_size_len,
             &counter,
             &mut retained,
-        ) else {
+        );
+        self.counter.add(&counter);
+        let Ok(value) = value else {
             return Ok(None);
         };
         let kept = retained.bytes.saturating_add(retained.growth);
@@ -1248,6 +1254,7 @@ impl<S: Source> Walk<'_, S> {
             editions: found.editions,
             metadata_complete: self.metadata && !found.metadata_omitted,
             large_tag_bytes: self.large_tags,
+            large_info: info.large,
             warnings: self.warnings,
             end: self.end,
             max_size_len: self.max_size_len,

@@ -1190,13 +1190,16 @@ long tags: it could not keep them, and would refuse the command for them.
 - A long Matroska tag is copied for each track it names, as the short ones are.
   The copies have a budget of their own, twice what the long tags count for, so
   they never displace a short tag. Tracks past it miss the tag, which is then
-  left out as one past the limit is. Rejected: copies without a budget, as a
-  file can name 1,024 tracks.
+  left out as one past the limit is. A long title counts against it too.
+  Rejected: copies without a budget, as a file can name 1,024 tracks.
 - An MP4 tag counts by its item list value. A cover picture over 1 MiB is
   still skipped, and so is a user data atom: QuickTime states the size of its
   text in 16 bits.
 - A Matroska tag counts by its `Tag` element, which usually holds every tag of
   the file or of a track, and a title by its `Info` or `TrackEntry`.
+- The elements in long Matroska tags count towards `max_elements` too. When
+  that ends the second read, the first one's report is used, without the long
+  tags.
 - Past the limit, Ogg and MP3 output leaves the tag out, and WebM and Matroska
   output is refused. A Matroska title past it is an error.
 

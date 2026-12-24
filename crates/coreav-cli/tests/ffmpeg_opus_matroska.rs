@@ -713,6 +713,64 @@ fn long_tags_displace_no_other_tag() {
     }
 }
 
+/// The Matroska `file` with `title` in its `Info` element.
+fn with_title(file: &[u8], title: &[u8]) -> Vec<u8> {
+    let info = [0x15, 0x49, 0xA9, 0x66];
+    // The first match is the entry of the `SeekHead`.
+    let at = file.windows(4).rposition(|w| w == info).unwrap() + 4;
+    let length = file[at].leading_zeros() as usize + 1;
+    let size = file[at..at + length]
+        .iter()
+        .fold(0, |size, byte| size << 8 | usize::from(*byte));
+    let data = at + length;
+    let end = data + (size & ((1 << (7 * length)) - 1));
+    let grown = [&file[data..end], &element(&[0x7B, 0xA9], title)].concat();
+    [&file[..at - 4], &element(&info, &grown), &file[end..]].concat()
+}
+
+/// A long title that finds no room after the copies of a long tag is left
+/// out, and takes none from the short tags.
+#[test]
+fn a_long_title_displaces_no_other_tag() {
+    let fixture = fixture("long-title");
+    let dir = &fixture.0;
+    let copy = ["-map_metadata", "-1", "-c", "copy", "-fflags", "+bitexact"];
+    let maps = ["-map", "0:a"].repeat(5);
+    let pipe = ["-f", "matroska", "-"];
+    let file = oracle(dir, &[&["-i", "in.mkv"], &maps[..], &copy, &pipe].concat());
+    let text = |bytes: usize| tag_string(&vec![b'x'; bytes]);
+    let titled = with_title(&file, &vec![b't'; 5 << 19]);
+    let mut tags = vec![tag(&[2, 3, 4, 5], &simple_tag("COMMENT", &text(3 << 20)))];
+    tags.extend((0..15).map(|n| tag(&[], &simple_tag(&format!("KEY{n}"), &text(1_047_000)))));
+    std::fs::write(dir.join("x.mkv"), with_tags(&titled, &tags)).unwrap();
+    let encode = ["-i", "x.mkv", "-map", "0:a:0", "-c:a", "libopus", "out.ogg"];
+    success(coreav(dir, &encode));
+    let read = ffprobe(dir, "out.ogg");
+    let read = &read["streams"][0]["tags"];
+    for n in 0..15 {
+        let value = read[format!("KEY{n}")].as_str().unwrap_or_default();
+        assert_eq!(value.len(), 1_047_000, "{n}");
+    }
+}
+
+/// Long tags of more elements than one read may visit are left out, and the
+/// file is encoded with the rest.
+#[test]
+fn long_tags_of_too_many_elements_are_left_out() {
+    let fixture = fixture("many-elements");
+    let dir = &fixture.0;
+    let copy = ["-map", "0:a", "-c", "copy", "-fflags", "+bitexact"];
+    let pipe = ["-f", "matroska", "-"];
+    let file = oracle(dir, &[&["-i", "in.mkv"], &copy[..], &pipe].concat());
+    let empty = tag(&[], &[0xEC, 0x80].repeat(600_000));
+    let mut tags = vec![empty; 8];
+    tags.push(tag(&[], &simple_tag("ARTIST", &tag_string(b"Name"))));
+    std::fs::write(dir.join("x.mkv"), with_tags(&file, &tags)).unwrap();
+    success(coreav(dir, &["-i", "x.mkv", "-c:a", "libopus", "out.ogg"]));
+    let read = ffprobe(dir, "out.ogg");
+    assert_eq!(read["streams"][0]["tags"]["ARTIST"], "Name");
+}
+
 /// Each invalid byte is three as text, which is what counts.
 #[test]
 fn invalid_text_counts_at_the_size_it_is_kept_in() {

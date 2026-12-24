@@ -596,6 +596,10 @@ pub struct Track {
     pub colour: Color,
     /// `Name`.
     pub name: Option<String>,
+    /// The `TrackEntry`, which holds the name, was read only because
+    /// [`Limits::max_large_tag_bytes`](crate::Limits::max_large_tag_bytes)
+    /// had room for it.
+    pub large: bool,
     /// `LanguageBCP47`, else `Language` (default `eng`).
     pub language: String,
     /// `Language` (ISO 639-2) as stored, when the track has one, even when
@@ -709,6 +713,7 @@ pub(crate) fn parse_track_entry(
         color: Color::default(),
         colour: Color::default(),
         name: None,
+        large: false,
         language: planning::string(counter.planning.as_ref(), b"eng", base)?,
         language_iso639: None,
         enabled: true,

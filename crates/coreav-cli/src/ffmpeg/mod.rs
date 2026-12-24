@@ -559,8 +559,10 @@ fn run_command(
     let name = probed.display().to_string();
     let mut probed = crate::ffprobe::probe(&mut file, size, &name, force).map(|p| p.report);
     if command.more_inputs.is_empty() && needs_large_tags(&command, &probed) {
-        probed = crate::ffprobe::probe_limited(&mut file, size, &name, force, &large_tags())
-            .map(|p| p.report);
+        let large = crate::ffprobe::probe_limited(&mut file, size, &name, force, &large_tags());
+        if let Ok(large) = large {
+            probed = Ok(large.report);
+        }
     }
     let report = probed.map_err(probe_failure)?;
     let mut reports = vec![report];
