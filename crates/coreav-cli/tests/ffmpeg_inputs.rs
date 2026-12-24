@@ -379,8 +379,8 @@ fn joins_with_negative_composition_offsets_move_each_file_by_its_own() {
     let list = inputs.path("list.txt");
     let join = ["-f", "concat", "-safe", "0", "-i", &list, "-c", "copy"];
     let native = inputs.path("native.mp4");
-    // The streams of the first packets, or the order of FFmpeg.
-    for (names, first) in [
+    // The streams of five packets from an index, or the order of FFmpeg.
+    for (names, part) in [
         (["flac.mp4", "flac.mp4"], None),
         (["still.mp4", "still.mp4"], None),
         (["still.mp4", "flac.mp4"], None),
@@ -388,8 +388,8 @@ fn joins_with_negative_composition_offsets_move_each_file_by_its_own() {
         (["hybrid.mp4", "hybrid.mp4"], None),
         (["hybrid.mp4", "flac.mp4"], None),
         (["fragments.mp4", "fragments.mp4"], None),
-        (["fragments.mp4", "flac.mp4"], Some([0, 1, 1, 0, 1])),
-        (["aac.mp4", "aac.mp4"], Some([0, 1, 1, 0, 1])),
+        (["fragments.mp4", "flac.mp4"], Some((25, [1, 0, 1, 1, 0]))),
+        (["aac.mp4", "aac.mp4"], Some((0, [0, 1, 1, 0, 1]))),
     ] {
         let lines = names.map(|name| format!("file '{name}'\n")).concat();
         std::fs::write(&list, lines).unwrap();
@@ -403,8 +403,8 @@ fn joins_with_negative_composition_offsets_move_each_file_by_its_own() {
             .unwrap();
         assert!(result.status.success(), "{names:?}: {result:?}");
         let order = inputs.order("native.mp4");
-        if let Some(first) = first {
-            assert_eq!(order[..5], first, "{names:?}");
+        if let Some((at, streams)) = part {
+            assert_eq!(order[at..at + 5], streams, "{names:?}");
         } else {
             oracle(&[&join[..], &[inputs.path("oracle.mp4").as_str()]].concat());
             assert_eq!(order, inputs.order("oracle.mp4"), "{names:?}");
