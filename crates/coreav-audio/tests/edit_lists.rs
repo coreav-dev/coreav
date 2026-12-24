@@ -87,6 +87,16 @@ fn bx(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
 /// movie ticks, media time in media ticks, -1 for an empty edit) at movie
 /// timescale `movie_timescale`; no edit list for `None`.
 fn mp4(count: usize, edits: Option<&[(u64, i64)]>, movie_timescale: u32) -> Vec<u8> {
+    mp4_at((RATE, u32::from(BLOCK)), count, edits, movie_timescale)
+}
+
+/// [`mp4`] with a media timescale and a frame's duration in it.
+fn mp4_at(
+    (timescale, block): (u32, u32),
+    count: usize,
+    edits: Option<&[(u64, i64)]>,
+    movie_timescale: u32,
+) -> Vec<u8> {
     let frames: Vec<Vec<u8>> = (0..count)
         .map(|k| frame(k as u8, (k as i16 + 1) * 100))
         .collect();
@@ -102,14 +112,7 @@ fn mp4(count: usize, edits: Option<&[(u64, i64)]>, movie_timescale: u32) -> Vec<
     let mut dfla = vec![0, 0, 0, 0, 0x80, 0, 0, 34];
     dfla.extend_from_slice(&streaminfo);
     let entry = sample_entry(b"fLaC", RATE, &bx(b"dfLa", &dfla));
-    movie(
-        &frames,
-        &entry,
-        RATE,
-        u32::from(BLOCK),
-        edits,
-        movie_timescale,
-    )
+    movie(&frames, &entry, timescale, block, edits, movie_timescale)
 }
 
 /// An MP4 Opus file of `count` mono 20 ms packets with a pre-skip of
@@ -435,6 +438,19 @@ fn the_last_packet_can_end_where_its_duration_does() {
     for (edits, expected) in [((221, 0), 9_300), ((200, 100), 8_820)] {
         let file = with_last_duration(&mp4(10, Some(&[edits]), 1000), 300);
         assert_eq!(trimmed(&file, 1), expected, "{edits:?}");
+    }
+    // 1,000 samples are 500 ticks at 22,050 a second, so 499 are two samples
+    // less. They are 22.7 ticks at 1,000 a second, so 22 are a whole frame
+    // rounded down, and 21 are 926 samples.
+    for (clock, last, expected) in [
+        ((22_050, 500), 500, 10_000),
+        ((22_050, 500), 499, 9_998),
+        ((1000, 23), 23, 10_000),
+        ((1000, 23), 22, 10_000),
+        ((1000, 23), 21, 9_926),
+    ] {
+        let file = with_last_duration(&mp4_at(clock, 10, None, 1000), last);
+        assert_eq!(trimmed(&file, 1), expected, "{last} at {clock:?}");
     }
     let opus = with_last_duration(&opus_mp4(5, None, PRE_SKIP), 100);
     assert_eq!(trimmed(&opus, 1), 4 * 960 + 100 - u64::from(PRE_SKIP));

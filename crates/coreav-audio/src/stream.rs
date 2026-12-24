@@ -235,9 +235,35 @@ impl Worker {
 pub(crate) struct Trim {
     pub(crate) start: u64,
     pub(crate) end: u64,
-    /// The samples to keep from the beginning, unless the packet has at
-    /// most the second number more.
-    pub(crate) keep: Option<(u64, u64)>,
+    /// The duration the packet ends at when it decodes to more.
+    pub(crate) declared: Option<Duration>,
+}
+
+/// A packet's duration in an MP4 track, in samples of the output's rate.
+#[derive(Clone, Copy)]
+pub(crate) struct Duration {
+    pub(crate) samples: u64,
+    /// The ticks a second it was stated in.
+    pub(crate) timescale: u64,
+}
+
+impl Duration {
+    /// How many of a packet's `frames` samples at `rate` the duration
+    /// covers. When the timescale cannot state the whole packet, a duration
+    /// within a tick of it is the whole packet's, rounded.
+    fn covers(self, frames: u64, rate: u64) -> u64 {
+        let exact = (u128::from(frames) * u128::from(self.timescale)) % u128::from(rate) == 0;
+        let tick = if exact {
+            0
+        } else {
+            rate.div_ceil(self.timescale)
+        };
+        if frames > self.samples.saturating_add(tick) {
+            self.samples
+        } else {
+            frames
+        }
+    }
 }
 
 /// A packet handed to the pool.
@@ -470,10 +496,10 @@ impl Output {
                 (frames, None)
             }
         };
-        let frames = match trim.keep {
-            Some((keep, slack)) if frames > keep.saturating_add(slack) => keep,
-            _ => frames,
-        };
+        let rate = u64::from(self.format.sample_rate.max(1));
+        let frames = trim
+            .declared
+            .map_or(frames, |declared| declared.covers(frames, rate));
         let start = trim.start.min(frames);
         let kept = frames.saturating_sub(start).saturating_sub(trim.end);
         let bytes = bytes.map(|bytes| {
