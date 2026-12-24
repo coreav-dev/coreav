@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use coreav_backend_av1::{NativeAv1, NativeOptions};
 use coreav_decode::{
-    Codec, CodecConfig, ConfigKind, Error, ErrorKind, Limits, Packet, Policy, StreamConfig,
+    Backend, Codec, CodecConfig, ConfigKind, Error, ErrorKind, Limits, Packet, Policy, StreamConfig,
 };
 
 #[allow(dead_code, unused_imports, reason = "each test uses part of it")]
@@ -282,6 +282,63 @@ fn hostile_run(
         assert!(decoder.send_eof().is_err());
     }
     (frames, failed)
+}
+
+/// The deadline is a quarter of the time the slowest frame takes, so it
+/// passes while a call waits for that frame: `receive_frame`, or
+/// `send_packet` with a packet that ends the stream after it.
+#[test]
+#[ignore = "needs the test vectors in COREAV_AV1_VECTORS"]
+fn a_wait_past_the_deadline_is_a_timeout() {
+    let name = "av1-1-b8-16-intra_only-intrabc-extreme-dv.ivf";
+    let data = std::fs::read(vectors_dir().join(name)).unwrap();
+    let first = units(name, &data)[0].to_vec();
+    let run = |packets: &[Vec<u8>], threads, timeout| {
+        let options = NativeOptions {
+            threads: Some(threads),
+            ..NativeOptions::default()
+        };
+        let limits = Limits {
+            timeout,
+            ..Limits::default()
+        };
+        hostile_run(packets, options, true, &limits)
+    };
+    let alone = std::slice::from_ref(&first);
+    let time = || {
+        let start = Instant::now();
+        let (frames, error) = run(alone, 1, Limits::default().timeout);
+        assert!(frames.len() == 1 && error.is_none());
+        start.elapsed()
+    };
+    let timeout = (0..5).map(|_| time()).min().unwrap() / 4;
+    for threads in [1, 2] {
+        let (frames, error) = run(alone, threads, timeout);
+        assert!(frames.is_empty());
+        assert_eq!(error.unwrap().kind, ErrorKind::Timeout, "{threads}");
+    }
+    let backend = NativeAv1::with_options(NativeOptions {
+        threads: Some(2),
+        ..NativeOptions::default()
+    });
+    let limits = Limits {
+        timeout,
+        ..Limits::default()
+    };
+    let mut decoder = backend
+        .open(&StreamConfig::new(Codec::Av1), &limits)
+        .unwrap();
+    let cut = &first[..first.len() / 2];
+    let sent = [&first, cut].map(|data| {
+        decoder.send_packet(&Packet {
+            data,
+            pts: None,
+            dts: None,
+            keyframe: false,
+            discard: false,
+        })
+    });
+    assert_eq!(sent[1].as_ref().unwrap_err().kind, ErrorKind::Timeout);
 }
 
 #[test]
