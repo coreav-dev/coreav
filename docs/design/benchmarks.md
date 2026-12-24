@@ -104,8 +104,8 @@ The guard is the `bench-guard` job of `.github/workflows/ci.yml`, run by
   unless cargo compiled the head's binary from the head's sources (a
   change that does not reach the native binary, such as code for another
   target or feature). A case the base
-  commit cannot run (a new command) is shown without a comparison with the base; if the stored baseline has the case, it is still
-  held to that limit.
+  commit cannot run (a new command) is shown without a comparison with the
+  base; if the stored baseline has the case, it is still held to that limit.
 
 - **Cases that need a decoder** (`thumbnail`, `transcode`): the shipped build has no
   decoder backend, so these run on a second `dist` build with the FFmpeg

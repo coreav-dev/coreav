@@ -453,6 +453,8 @@ class MainPlan(unittest.TestCase):
                     self.assertIn(f"|| '{stored}' }}}}", step['env']['AGAINST'])
         self.assertIn('--baseline "$AGAINST" $LIMIT ', step['run'])
         self.assertNotIn('continue-on-error', step)
+        self.assertNotIn('||', step['run'])
+        self.assertIn('set -o pipefail\n', step['run'])
 
     def test_proven_groups_keep_only_gate_and_report_jobs(self):
         plan = self.plan('merge_group', True)

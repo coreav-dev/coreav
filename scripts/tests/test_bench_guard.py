@@ -105,6 +105,18 @@ class StoredLimit(unittest.TestCase):
                 self.assertIn(f"{received:,} bytes with this change", error)
                 self.assertIn("1,015,000 bytes at the base commit", error)
 
+    def test_the_limit_is_judged_by_the_rules_of_main(self):
+        higher = dict(self.LIMIT, tolerance=0.10)
+        self.assertEqual(bench_guard.crossings(self.counts(1_099_000), self.counts(), higher), [])
+        self.assertEqual(len(bench_guard.crossings(self.counts(1_101_000), self.counts(), higher)), 1)
+        moved = self.counts(thumbnail=1_055_000, startup=45_000)
+        self.assertEqual(len(bench_guard.crossings(moved, self.counts(), self.LIMIT)), 1)
+        other_bytes = self.counts(received=1_090_000)
+        other_bytes["url_cases"]["url-clip"]["sha256"] = "b"
+        self.assertEqual(bench_guard.crossings(other_bytes, self.counts(), self.LIMIT), [])
+        self.assertEqual(bench_guard.crossings(self.counts(9_000_000, rounds=9), self.counts(),
+                                               dict(self.LIMIT, cases={}, url_cases={})), [])
+
     def test_a_case_the_base_commit_cannot_run_is_held_to_the_limit(self):
         base = self.counts()
         del base["cases"]["ffmpeg-C18-clip-input"]
@@ -120,22 +132,30 @@ class StoredLimit(unittest.TestCase):
                  tempfile.TemporaryDirectory() as directory:
                 work = pathlib.Path(directory)
                 (work / "stored.json").write_text(json.dumps(self.LIMIT))
+                counted = [(startup, None), (startup + count, None)]
                 (work / "basic.mp4").write_bytes(b"fixture")
                 sha256 = bench_guard.hashlib.sha256(b"fixture").hexdigest()
                 base = {"tolerance": 0.05, "startup": startup, "url_cases": {},
                         "cases": {name: {"instructions": before, "sha256": sha256}}}
-                args = SimpleNamespace(coreav="coreav", decoder_coreav=None, fixtures=work, report_only=False,
-                                       write=work / "counts.json", limit=work / "stored.json" if limited else None)
+                (work / "base.json").write_text(json.dumps(base))
+                argv = ["bench_guard.py", "--coreav", "coreav", "--fixtures", str(work), "--baseline",
+                        str(work / "base.json"), "--write", str(work / "counts.json"),
+                        *(["--limit", str(work / "stored.json")] if limited else [])]
                 output, errors = io.StringIO(), io.StringIO()
                 with patch.multiple(bench_guard, CASES={name: bench_guard.CASES[name]}, URL_CASES={}), \
                      patch.object(bench_guard, "derive"), patch.object(bench_guard, "generate", return_value={}), \
                      patch.object(bench_guard, "craft", return_value={}), \
-                     patch.object(bench_guard, "instructions", side_effect=[(startup, None), (startup + count, None)]), \
+                     patch.object(bench_guard, "version", return_value="1"), patch.object(sys, "argv", argv), \
+                     patch.object(bench_guard, "instructions", side_effect=counted * 2), \
                      contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
-                    result = bench_guard.run_cases(args, base, 0.05, base["cases"], {}, work)
+                    result = bench_guard.main()
+                    if limited:
+                        (work / "stored.json").unlink()
+                        with self.assertRaises(FileNotFoundError):
+                            bench_guard.main()
                 self.assertEqual(result, exit_code, errors.getvalue())
                 self.assertIn("| ok |", output.getvalue())
-                self.assertEqual(json.loads(args.write.read_text())["cases"][name]["instructions"], count)
+                self.assertEqual(json.loads((work / "counts.json").read_text())["cases"][name]["instructions"], count)
                 for text in (output.getvalue(), errors.getvalue()):
                     self.assertEqual(f"{name} goes over the limit" in text and f"{count:,}" in text
                                      and f"{before:,}" in text, bool(exit_code))
