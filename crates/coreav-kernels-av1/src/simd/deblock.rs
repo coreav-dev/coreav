@@ -41,7 +41,7 @@ impl Avx2 {
             Pass::Vertical => plane.holds(at.0.checked_sub(side)?, at.1, 2 * side, lines),
             Pass::Horizontal => true,
         };
-        if !inside || !lines.is_multiple_of(4) {
+        if !inside || lines % 4 != 0 {
             return None;
         }
         // SAFETY: `self` proves that the CPU has AVX2.

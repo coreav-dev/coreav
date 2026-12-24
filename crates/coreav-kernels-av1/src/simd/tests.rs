@@ -447,7 +447,10 @@ fn deblock<P: Pixel>(random: &mut Random, bit_depth: BitDepth) {
     let size = random.pick(&[FilterSize::Four, FilterSize::Eight, FilterSize::Sixteen]);
     let pass = random.pick(&[Pass::Vertical, Pass::Horizontal]);
     let chroma = random.next() & 1 == 0;
-    let lines = 4 * random.range(1, 11) as usize;
+    let lines = match random.range(0, 7) {
+        0 => random.range(0, 44),
+        _ => 4 * random.range(1, 11),
+    } as usize;
     let across = random.range(7, 9) as usize;
     let along = random.range(0, 3) as usize;
     let (long, wide) = (
