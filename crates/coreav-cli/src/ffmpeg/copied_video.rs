@@ -286,6 +286,7 @@ pub(super) fn write(
             &encode,
             start,
             None,
+            audio::Timing::default(),
             &coreav_audio::Limits::default(),
             Some(&launcher),
             deadline,
