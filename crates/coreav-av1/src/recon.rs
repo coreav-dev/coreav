@@ -426,20 +426,15 @@ impl BlockDecoded {
     }
 
     /// `clear_block_decoded_flags( )` (5.11.3) for `plane`, whose
-    /// superblock has `rows` by `cols` 4x4 blocks and whose tile has
+    /// superblock has `rows` rows of 4x4 blocks and whose tile has
     /// `sb_height4` by `sb_width4` from the superblock's first on.
-    fn clear(
-        &mut self,
-        plane: usize,
-        (rows, cols): (usize, usize),
-        (sb_height4, sb_width4): (usize, usize),
-    ) {
+    fn clear(&mut self, plane: usize, rows: usize, (sb_height4, sb_width4): (usize, usize)) {
         let Some(plane) = self.0.get_mut(plane) else {
             return;
         };
         for (i, row) in plane.iter_mut().take(rows + 2).enumerate() {
             *row = if i == 0 {
-                low_bits(1 + sb_width4.min(cols + 1))
+                low_bits(1 + sb_width4)
             } else {
                 u64::from(i <= sb_height4.min(rows))
             };
@@ -656,8 +651,9 @@ impl<'a> Reconstruction<'a> {
                 self.mi_row_end.saturating_sub(r) >> sub_y,
                 self.mi_col_end.saturating_sub(c) >> sub_x,
             );
-            let size = (sb_size4 >> sub_y, sb_size4 >> sub_x);
-            self.scratch.block_decoded.clear(plane, size, left);
+            self.scratch
+                .block_decoded
+                .clear(plane, sb_size4 >> sub_y, left);
         }
     }
 
@@ -1096,4 +1092,60 @@ fn predict<P: Pixel>(
         predict_cfl(&mut chroma, &luma, cfl, bit_depth)?;
     }
     Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BlockDecoded;
+
+    /// `clear_block_decoded_flags( )` (5.11.3) and the loop at the end of
+    /// `transform_block( )` (5.11.35), flag by flag.
+    #[test]
+    fn the_decoded_flags_are_those_set_one_at_a_time() {
+        let mut flags = BlockDecoded::default();
+        for size in [
+            (32, 32),
+            (16, 32),
+            (32, 16),
+            (16, 16),
+            (8, 16),
+            (16, 8),
+            (8, 8),
+        ] {
+            for left in [(0, 0), (1, 2), (5, 40), (40, 5), size, (100, 100)] {
+                let (rows, cols) = (size.0 as isize, size.1 as isize);
+                let (sb_height4, sb_width4) = (left.0 as isize, left.1 as isize);
+                let at = |y: isize, x: isize| ((y + 1) * 34 + x + 1) as usize;
+                let mut each = [false; 34 * 34];
+                for y in -1..=rows {
+                    for x in -1..=cols {
+                        each[at(y, x)] = (y < 0 && x < sb_width4) || (x < 0 && y < sb_height4);
+                    }
+                }
+                each[at(rows, -1)] = false;
+                flags.clear(1, size.0, left);
+                for (n, (step_y, step_x)) in
+                    [(1, 1), (4, 2), (2, 8), (8, 8)].into_iter().enumerate()
+                {
+                    for y in -1..=rows {
+                        for x in -1..=cols {
+                            assert_eq!(
+                                flags.get(1, y, x),
+                                each[at(y, x)],
+                                "{size:?} {left:?} {y} {x}"
+                            );
+                        }
+                    }
+                    let (row, col) = (size.0 - step_y, (size.1 - step_x) / (n + 1) / 8 * 8);
+                    flags.set(1, row..row + step_y, col..col + step_x);
+                    for y in row..row + step_y {
+                        for x in col..col + step_x {
+                            each[at(y as isize, x as isize)] = true;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(!flags.get(0, -1, -1) && !flags.get(1, -2, 0) && !flags.get(1, 0, 90));
+    }
 }

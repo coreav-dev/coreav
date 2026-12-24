@@ -556,6 +556,11 @@ mod tests {
         };
         let one = FrameBlocks::of_one(one);
         for row in 0..42 {
+            let mut odd = Vec::new();
+            frame.for_odd_cols(row, |half, mi| odd.push((half, *mi)));
+            let cols = if row < 40 { 70 } else { 0 };
+            let each = (1..cols).step_by(2).map(|col| (col / 2, *one.mi(row, col)));
+            assert!(odd.into_iter().eq(each));
             for col in 0..72 {
                 assert_eq!(frame.mi(row, col), one.mi(row, col));
                 let (tile, whole) = (frame.tile_at(row, col), one.tile_at(row, col));

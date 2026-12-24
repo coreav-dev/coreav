@@ -150,30 +150,14 @@ fn projection(
         return Ok(true);
     }
     let from = r.stored.saved()?;
-    let numerator = ref_to_cur * dst_sign;
-    // The last vector projected with its result: the positions of a block
-    // saved the same one.
-    let mut last = (
-        SavedMv {
-            ref_frame: NONE,
-            mv: [0; 2],
-        },
-        [0; 2],
-    );
+    let mut projection = MvProjection::new(ref_to_cur * dst_sign);
     for (y8, row) in from.mvs.chunks_exact(w8).take(h8).enumerate() {
         for (x8, saved) in row.iter().enumerate() {
             let ref_offset = usize::try_from(saved.ref_frame).map_or(0, |i| at(&ref_offsets, i));
             if ref_offset == 0 {
                 continue;
             }
-            if last.0 != *saved {
-                let mv = saved.mv.map(i32::from);
-                last = (
-                    *saved,
-                    get_mv_projection(mv, numerator, i32::from(ref_offset)),
-                );
-            }
-            let proj_mv = last.1;
+            let proj_mv = projection.of(saved.mv, ref_offset);
             let pos_y8 = project(y8, proj_mv[0], dst_sign, h8, MAX_OFFSET_HEIGHT);
             let pos_x8 = project(x8, proj_mv[1], dst_sign, w8, MAX_OFFSET_WIDTH);
             let (Some(pos_y8), Some(pos_x8)) = (pos_y8, pos_x8) else {
@@ -192,6 +176,33 @@ fn projection(
         }
     }
     Ok(true)
+}
+
+/// The get mv projection process (7.9.3) with one numerator, which keeps
+/// its last result: the positions of a block saved the same vector.
+struct MvProjection {
+    numerator: i32,
+    last: ([i16; 2], u8),
+    projected: Mv,
+}
+
+impl MvProjection {
+    fn new(numerator: i32) -> Self {
+        MvProjection {
+            numerator,
+            last: ([0; 2], 1),
+            projected: [0; 2],
+        }
+    }
+
+    fn of(&mut self, mv: [i16; 2], denominator: u8) -> Mv {
+        if self.last != (mv, denominator) {
+            self.last = (mv, denominator);
+            self.projected =
+                get_mv_projection(mv.map(i32::from), self.numerator, i32::from(denominator));
+        }
+        self.projected
+    }
 }
 
 /// The get mv projection process (7.9.3), for a positive `denominator`.
@@ -271,4 +282,27 @@ pub(crate) fn stored_mvs(
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MvProjection, get_mv_projection};
+
+    #[test]
+    fn a_kept_projection_is_that_of_its_vector_and_distance() {
+        let vectors = [[0, 0], [0, 64], [64, 0], [-512, 512]];
+        for numerator in [-31, -1, 3] {
+            let mut projection = MvProjection::new(numerator);
+            for (mv, denominator) in vectors
+                .into_iter()
+                .flat_map(|mv| [1, 1, 2, 31].map(|d| (mv, d)))
+                .chain(vectors.map(|mv| (mv, 31)))
+            {
+                assert_eq!(
+                    projection.of(mv, denominator),
+                    get_mv_projection(mv.map(i32::from), numerator, i32::from(denominator))
+                );
+            }
+        }
+    }
 }
