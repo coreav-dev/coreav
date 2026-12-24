@@ -442,6 +442,13 @@ impl<'a> Filter<'a> {
             }
             let qp = (i32::from(q.qp()) + i32::from(p.qp()) + 1) >> 1;
             let protected = [p.protected(), q.protected()];
+            core::hint::black_box(EdgeSegment::luma(
+                self.depth,
+                core::hint::black_box(qp),
+                ctu.offsets,
+                strength,
+                protected,
+            )?);
             *segment = EdgeSegment::luma(self.depth, qp, ctu.offsets, strength, protected)?;
             any_luma = true;
             counts.deblock_edges[0] += 1;
