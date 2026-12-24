@@ -90,6 +90,7 @@ pub fn opus_options(command: &Command, source: &Stream) -> Result<OpusOptions, R
         sample_rate: command.sample_rate.or(nearest),
         channels: command.channels,
         sixteen_bit: matches!(entry("sample_fmt"), Some((_, Value::Str(f))) if f == "s16"),
+        surround: true,
         ..OpusOptions::default()
     };
     for (option, text) in &command.encoding.opus {
@@ -291,7 +292,10 @@ pub fn request(
                     opus = Some(transcode::OpusRequest {
                         stream,
                         bitrate,
-                        options: OpusOptions::default(),
+                        options: OpusOptions {
+                            surround: true,
+                            ..OpusOptions::default()
+                        },
                     });
                 }
                 AudioEncoder::Aac => aac = Some(transcode::AacRequest { stream, bitrate }),
@@ -1179,7 +1183,10 @@ mod tests {
             Some(transcode::OpusRequest {
                 stream: Some(1),
                 bitrate: Some(6_000),
-                options: OpusOptions::default(),
+                options: OpusOptions {
+                    surround: true,
+                    ..OpusOptions::default()
+                },
             })
         );
     }

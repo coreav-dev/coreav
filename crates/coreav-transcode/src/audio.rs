@@ -74,6 +74,8 @@ pub struct OpusOptions {
     pub sample_rate: Option<u32>,
     /// Mix to 1 or 2 channels; `None` keeps the source's.
     pub channels: Option<u16>,
+    /// Encode more than two channels as surround; they are refused otherwise.
+    pub surround: bool,
     /// How the bit rate varies.
     pub vbr: Vbr,
     /// What the encoder is tuned for.
@@ -99,6 +101,7 @@ impl Default for OpusOptions {
         Self {
             sample_rate: None,
             channels: None,
+            surround: false,
             vbr: Vbr::default(),
             application: Application::default(),
             frame_samples: FRAME_SAMPLES,
@@ -1462,7 +1465,7 @@ impl Feed<'_> {
 
     fn start_encoder(&mut self, format: &OutputFormat) -> Result<Started, Error> {
         let codec = self.encode.codec();
-        let order = matches!(self.encode, Encode::Opus(_))
+        let order = matches!(self.encode, Encode::Opus(s) if s.options.surround)
             .then(|| surround_order(format.channel_mask))
             .flatten()
             .filter(|order| order.len() == usize::from(format.channels));
