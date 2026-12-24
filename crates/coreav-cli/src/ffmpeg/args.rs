@@ -220,11 +220,42 @@ pub enum Overwrite {
     No,
 }
 
+/// The open file that holds a copy of standard input. It may have no name.
+#[derive(Clone, Debug)]
+pub struct Stored(std::sync::Arc<std::fs::File>);
+
+impl Stored {
+    /// Shares `file` with whoever reads the input.
+    pub fn new(file: &std::fs::File) -> std::io::Result<Self> {
+        file.try_clone().map(|file| Self(file.into()))
+    }
+}
+
+impl PartialEq for Stored {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Stored {}
+
+impl Command {
+    /// Opens the input for reading at any position.
+    pub fn open_input(&self) -> Result<coreav_isobmff::FileSource, coreav_isobmff::Error> {
+        match &self.stored {
+            Some(Stored(file)) => coreav_isobmff::FileSource::from_file(file.try_clone()?),
+            None => coreav_isobmff::FileSource::open(&self.input),
+        }
+    }
+}
+
 /// A command line `coreav ffmpeg` runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Command {
     /// The input file.
     pub input: String,
+    /// What [`stdin`] input was stored as, to be read in its place.
+    pub stored: Option<Stored>,
     /// The remaining input files, in command-line order.
     pub more_inputs: Vec<String>,
     /// `-f` before `-i`.
@@ -914,6 +945,7 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
     transport_options(&input_options, &output_options, transport)?;
     let mut command = Command {
         input: file_path(input),
+        stored: None,
         more_inputs,
         demuxer: None,
         input_seek: None,

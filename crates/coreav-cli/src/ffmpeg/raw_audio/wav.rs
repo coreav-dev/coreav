@@ -2,7 +2,7 @@ use super::{Checked, DecodeError, Decoded, DecoderPlan, Pass, Plan, conversion};
 use crate::error::Failure;
 use crate::ffprobe::audio::wav::{self, Pcm, PcmEncoding};
 use coreav_audio::{Error, Limits, SampleFormat, Sink};
-use coreav_isobmff::{FileSource, Source};
+use coreav_isobmff::Source;
 use std::io::Write;
 use std::path::Path;
 
@@ -102,7 +102,8 @@ pub(super) fn decode(
     plan: &Plan,
     sink: &mut dyn Sink,
 ) -> Result<Pass, DecodeError> {
-    let mut source = FileSource::open(Path::new(&command.input))
+    let mut source = command
+        .open_input()
         .map_err(|error| DecodeError::Wave(Failure::library(error)))?;
     let size = source
         .len()

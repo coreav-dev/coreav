@@ -436,7 +436,7 @@ pub(super) fn write(
     let force = super::check_output(command, path)?;
     let mut unsupported = None;
     let result = output::to_file_patched(path, force, |out| {
-        let source = BufferedSource::new(FileSource::open(Path::new(&command.input))?);
+        let source = BufferedSource::new(command.open_input()?);
         let output = if command.muxer == Muxer::Wav {
             Output::Wav(WavSink::new(out))
         } else if command.muxer == Muxer::Flac {

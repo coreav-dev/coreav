@@ -17,6 +17,7 @@ use coreav_cli::fallback::{NotNative, Tool};
 use coreav_cli::ffmpeg::{self, Refusal, Stop};
 use coreav_cli::ffprobe::model::Value;
 use coreav_cli::ffprobe::{self, args::Refusal as ProbeRefusal};
+use coreav_cli::stdin::Stdin;
 use coreav_cli::strict_safe::StrictSafe;
 use coreav_isobmff::{BufferedSource, FileSource, Source};
 
@@ -121,14 +122,16 @@ fn run_ffmpeg_with(
         }
     }
     let result = match &spool {
-        Some(input) => ffmpeg::run_spooled(args, strict_safe, &input.path),
+        Some(EncodedInput {
+            file: Some(file), ..
+        }) => ffmpeg::run_spooled(args, strict_safe, file),
         #[cfg(feature = "native-h264-encoder")]
-        None => match attempt {
+        _ => match attempt {
             Some(attempt) => ffmpeg::run_attempt(args, strict_safe, attempt),
             None => ffmpeg::run(args, strict_safe),
         },
         #[cfg(not(feature = "native-h264-encoder"))]
-        None => ffmpeg::run(args, strict_safe),
+        _ => ffmpeg::run(args, strict_safe),
     };
     finish_ffmpeg(args, strict_safe, spool, result)
 }
@@ -221,7 +224,9 @@ pub(super) struct EncodedInput {
 
 impl EncodedInput {
     fn read() -> std::io::Result<Self> {
-        Self::read_from(&mut std::io::stdin().lock(), 1_073_741_824)
+        Self::create()?
+            .unnamed()?
+            .filled_from(&mut Stdin::lock(), 1_073_741_824)
     }
 
     fn create() -> std::io::Result<Self> {
@@ -273,8 +278,13 @@ impl EncodedInput {
         Ok(self)
     }
 
+    #[cfg(test)]
     fn read_from(reader: &mut dyn Read, limit: u64) -> std::io::Result<Self> {
-        let mut input = Self::create()?;
+        Self::create()?.filled_from(reader, limit)
+    }
+
+    fn filled_from(self, reader: &mut dyn Read, limit: u64) -> std::io::Result<Self> {
+        let mut input = self;
         let file = input
             .file
             .as_mut()
