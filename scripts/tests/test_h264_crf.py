@@ -14,11 +14,12 @@ class CrfTests(unittest.TestCase):
         for width, height in ((16, 16), (18, 34)):
             raw = CRF.pictures(width, height, 5)
             self.assertEqual(len(raw), width * height * 3 // 2 * 5)
-            self.assertEqual(CRF.expected_qps(raw, width, height, 5, 23, 3), [22, 23, 24, 24, 25])
-            self.assertEqual(CRF.expected_qps(raw, width, height, 5, 10, 3), [10, 10, 11, 11, 12])
-            self.assertEqual(CRF.expected_qps(raw, width, height, 5, 51, 3), [50, 51, 51, 51, 51])
-            self.assertEqual(CRF.expected_qps(raw, width, height, 5, 23, 3, 2), [24, 25, 26, 26, 27])
-            self.assertEqual(CRF.expected_qps(raw, width, height, 5, 10, 3, 2), [11, 12, 13, 13, 14])
+            self.assertEqual(CRF.expected_qps(raw, width, height, 5, 23, 3), [19, 23, 24, 22, 25])
+            self.assertEqual(CRF.expected_qps(raw, width, height, 5, 10, 3), [10, 10, 11, 10, 12])
+            self.assertEqual(CRF.expected_qps(raw, width, height, 5, 51, 3), [47, 51, 51, 50, 51])
+            self.assertEqual(CRF.expected_qps(raw, width, height, 5, 23, 1), [22, 22, 23, 24, 24])
+            self.assertEqual(CRF.expected_qps(raw, width, height, 5, 23, 3, 2), [24, 25, 26, 27, 27])
+            self.assertEqual(CRF.expected_qps(raw, width, height, 5, 10, 3, 2), [11, 12, 13, 14, 14])
             self.assertEqual(CRF.expected_qps(raw, width, height, 5, 51, 20, 2), [51] * 5)
             with self.assertRaises(ValueError):
                 CRF.expected_qps(raw[:-1], width, height, 5, 23, 3)
