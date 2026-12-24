@@ -2,7 +2,7 @@
 //! where it differs from the same file on disk
 //! (`docs/design/ffprobe-stdin-json.md`, "Media of any size").
 
-use super::iso::{Head, head, stream, video_info, video_rates};
+use super::iso::{Head, head, only_empty_edits, stream, video_info, video_rates};
 use super::model::Value;
 use super::video::VideoInfo;
 use super::{Reach, Report, StreamKind};
@@ -82,13 +82,15 @@ pub(super) fn apply<S: Source>(
             .iter()
             .any(|(key, value)| *key == "timed_thumbnails" && !matches!(value, Value::Int(0)))
     });
-    // `ffprobe` may decode an H.264 order that is not found here.
+    // `ffprobe` may decode an H.264 order that is not found here; it decodes
+    // none where the edit list presents nothing.
     let undecided_order = movie
         .tracks
         .iter()
         .zip(&report.streams)
         .any(|(track, stream)| {
             track.description.codec == Codec::H264
+                && !only_empty_edits(movie, track)
                 && stream
                     .entries
                     .iter()
