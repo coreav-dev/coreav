@@ -1495,6 +1495,12 @@ all of them before it writes any. Each is then written, in order, to a
 temporary file next to its destination, and all are moved into place at the
 end. Each output is the file its own command writes.
 
+`check_output` keeps those steps apart. A writer needs the `Placement` it
+returns to create a file, and it always checks the real destination. While
+planning it returns a refusal instead, which ends the run before any file
+exists. After that it answers `Held`, and `output::to_file` leaves the
+finished file under its temporary name.
+
 What FFmpeg leaves after a failure differs from case to case, because it
 opens every output before it writes one. Black box, the pinned `ffmpeg`
 9.0.2: a second output in a missing directory leaves the first with 0 bytes,

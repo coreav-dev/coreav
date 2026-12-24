@@ -45,7 +45,7 @@ use crate::ffprobe::{Report, Stream, StreamKind};
 use crate::output::{self, WriteFailure};
 use crate::split::Pattern;
 use crate::strict_safe::StrictSafe;
-use args::{AviAudio, Codec, Command, Demuxer, MapMetadata, Muxer, Overwrite, Spec};
+use args::{AviAudio, Codec, Command, Demuxer, MapMetadata, Muxer, Overwrite, Spec, Stage};
 use coreav_isobmff::{FileSource, Limits, Rational};
 use coreav_isobmff_write::{
     AudioChoice, AudioClipOptions, ClipOptions, HeaderMetadata, InputStream, JoinAudio,
@@ -341,7 +341,6 @@ pub fn run(args: &[String], strict_safe: StrictSafe) -> Result<serde_json::Value
                 None,
                 None,
                 None,
-                false,
                 #[cfg(feature = "native-h264-encoder")]
                 None,
             )
@@ -364,7 +363,7 @@ pub fn run_attempt(
 ) -> Result<serde_json::Value, Stop> {
     let command = args::parse(args)?;
     let filtered = command.aac_filter;
-    run_command(command, strict_safe, None, None, None, false, Some(attempt))
+    run_command(command, strict_safe, None, None, None, Some(attempt))
         .map_err(|stop| filtered_join(filtered, stop))
 }
 
@@ -391,7 +390,6 @@ pub fn run_native_opus(
         None,
         None,
         None,
-        false,
         #[cfg(feature = "native-h264-encoder")]
         None,
     ))
@@ -473,7 +471,6 @@ fn run_with_input(
         capture,
         image_capture,
         spooled,
-        false,
         #[cfg(feature = "native-h264-encoder")]
         None,
     )
@@ -499,7 +496,6 @@ fn filtered_join(filtered: bool, stop: Stop) -> Stop {
     .into()
 }
 
-/// Plans `command` and, unless `plan_only`, runs it.
 #[cfg_attr(not(feature = "transcode"), allow(unused_variables))]
 fn run_command(
     mut command: Command,
@@ -507,7 +503,6 @@ fn run_command(
     capture: Option<&Path>,
     image_capture: Option<&Path>,
     spooled: Option<&std::fs::File>,
-    plan_only: bool,
     #[cfg(feature = "native-h264-encoder")] attempt: Option<native_h264::EncodeAttempt>,
 ) -> Result<serde_json::Value, Stop> {
     #[cfg(feature = "native-h264-encoder")]
@@ -607,18 +602,12 @@ fn run_command(
         && image_capture.is_none()
         && let Some(job) = copied_video::plan(&command, &reports)?
     {
-        if plan_only {
-            return Ok(serde_json::Value::Null);
-        }
         return copied_video::write(&command, &reports, &job, strict_safe);
     }
     if !command.more_inputs.is_empty() {
         let Some(maps) = first_input_encode(&command, &reports)? else {
             let (job, corrected) =
                 plan_admitted(&reports, |reports| plan_inputs(&command, reports))?;
-            if plan_only {
-                return Ok(serde_json::Value::Null);
-            }
             return write(&command, &job, corrected.as_ref());
         };
         command.maps = maps;
@@ -651,9 +640,6 @@ fn run_command(
     {
         encode::authorize_audio(args::AudioEncoder::Libmp3lame, strict_safe)?;
     }
-    if plan_only && !matches!(job, Job::Transcode(_)) {
-        return Ok(serde_json::Value::Null);
-    }
     #[cfg(feature = "thumbnail")]
     if let Job::Frames { video, encoder } = job {
         return frames::write(
@@ -675,10 +661,6 @@ fn run_command(
             return Err(Refusal::not_native("input capture without a native AAC encode").into());
         }
         let encoder = encode::encoder(transcode, strict_safe)?;
-        if plan_only {
-            encode::request(&command, transcode, encoder, strict_safe)?;
-            return Ok(serde_json::Value::Null);
-        }
         return encode::write_inner(
             &command,
             transcode,
@@ -2584,7 +2566,31 @@ fn may_replace(command: &Command, path: &Path) -> Result<bool, Refusal> {
     }
 }
 
-pub(crate) fn check_output(command: &Command, path: &Path) -> Result<bool, Refusal> {
+/// How the output of `command` at `path` is to be put there. No writer can
+/// open its file without this answer, so planning ends here.
+pub(crate) fn check_output(command: &Command, path: &Path) -> Result<output::Placement, Refusal> {
+    let force = may_write(command, path)?;
+    match command.stage {
+        Stage::Alone => Ok(output::Placement::Now { force }),
+        Stage::Planning => Err(several::planned()),
+        Stage::Held(index) => Ok(output::Placement::Held(index)),
+    }
+}
+
+/// [`check_output`] for a writer that puts its files in place itself, and so
+/// can't be one of several outputs.
+fn check_placed_output(command: &Command, path: &Path) -> Result<bool, Refusal> {
+    if command.stage != Stage::Alone {
+        return Err(Refusal::not_native(
+            "several outputs that are not one file each",
+        ));
+    }
+    may_write(command, path)
+}
+
+/// Whether the output of `command` at `path` replaces a file, if it may be
+/// written.
+fn may_write(command: &Command, path: &Path) -> Result<bool, Refusal> {
     let input = command.input_file();
     if let Some(message) = input.and_then(|input| output::input_alias(input, path)) {
         return Err(Refusal::Usage(message));
@@ -2647,7 +2653,7 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
         return Err(Refusal::not_native("encoding, in a build without a decoder backend").into());
     }
     let path = PathBuf::from(&command.output);
-    let force = check_output(command, &path)?;
+    let placement = check_output(command, &path)?;
     if let Job::Join { paths, .. } = job
         && paths.iter().any(|p| output::same_file(p, &path))
     {
@@ -2813,7 +2819,7 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
         | Job::RawAudio(_)
         | Job::Frames { .. } => Ok(serde_json::Value::Null),
     };
-    let written = output::to_file(&path, force, |out| {
+    let written = output::to_file(&path, placement, |out| {
         write_admitted(job, corrected, out, copy)
     });
     match (written, refused) {
@@ -2854,7 +2860,7 @@ fn split(
     let mut refused = None;
     let open = |index: usize| {
         let name = PathBuf::from(pattern.name(index));
-        let force = match check_output(command, &name) {
+        let force = match check_placed_output(command, &name) {
             Ok(force) => force,
             Err(refusal) => {
                 refused = Some(refusal);

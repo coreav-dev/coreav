@@ -587,7 +587,7 @@ pub(super) fn write(
     jobs: &[(usize, Codec, Option<Duration>)],
 ) -> Result<serde_json::Value, Stop> {
     let path = Path::new(&command.output);
-    let force = super::check_output(command, path)?;
+    let placement = super::check_output(command, path)?;
     let mut source =
         BufferedSource::new(FileSource::open(&command.input).map_err(WriteFailure::from)?);
     let limits = Limits::default();
@@ -639,7 +639,7 @@ pub(super) fn write(
     let packets: Vec<_> = chunks.iter().map(|c| c.packet).collect();
     let plan = coreav_avi::plan(&tracks, &packets, &coreav_avi::Limits::default())
         .map_err(format_error)?;
-    let written = output::to_file(path, force, |out| {
+    let written = output::to_file(path, placement, |out| {
         let mut buffer = Vec::new();
         plan.write(out, |i, out| {
             let chunk = chunks

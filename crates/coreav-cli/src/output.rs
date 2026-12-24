@@ -281,16 +281,40 @@ pub fn tagged_temporary_path(path: &Path, tag: &str) -> PathBuf {
     path.with_file_name(format!(".{kept}{suffix}"))
 }
 
+/// What becomes of a finished output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Placement {
+    /// It is moved to its path.
+    Now {
+        /// Replaces a file there.
+        force: bool,
+    },
+    /// It stays at [`held_path`] with this index, for a command that puts
+    /// several outputs in place together.
+    Held(usize),
+}
+
+impl From<bool> for Placement {
+    fn from(force: bool) -> Self {
+        Self::Now { force }
+    }
+}
+
+/// Where a finished output of `path` is held ([`Placement::Held`]).
+pub fn held_path(path: &Path, index: usize) -> PathBuf {
+    tagged_temporary_path(path, &format!("-{index}"))
+}
+
 /// Runs `write` on a new file next to `path` and moves it to `path` once
 /// `write` succeeds ([`place`]), so a failure never touches an existing file
 /// and leaves no partial one. Check `path` with
 /// [`refuse`] first, with the same `force`.
 pub fn to_file<T>(
     path: &Path,
-    force: bool,
+    placement: impl Into<Placement>,
     write: impl FnOnce(&mut dyn Write) -> Result<T, WriteFailure>,
 ) -> Result<T, WriteFailure> {
-    to_file_patched(path, force, |out| write(out).map(|value| (value, None)))
+    to_file_patched(path, placement, |out| write(out).map(|value| (value, None)))
 }
 
 /// [`to_file`] for an output whose first bytes are known only at its end,
@@ -299,11 +323,15 @@ pub fn to_file<T>(
 /// place. Standard output gets the bytes as first written.
 pub fn to_file_patched<T>(
     path: &Path,
-    force: bool,
+    placement: impl Into<Placement>,
     write: impl FnOnce(&mut dyn Write) -> Result<(T, Option<Vec<u8>>), WriteFailure>,
 ) -> Result<T, WriteFailure> {
     check_regular_file(path).map_err(|error| WriteFailure::output(&error))?;
-    let temporary = temporary_path(path);
+    let placement = placement.into();
+    let temporary = match placement {
+        Placement::Now { .. } => temporary_path(path),
+        Placement::Held(index) => held_path(path, index),
+    };
     let file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -327,9 +355,12 @@ pub fn to_file_patched<T>(
             },
             Err(error) => Err(WriteFailure::output(error.error())),
         })
-        .and_then(|value| match place(&temporary, path, force) {
-            Ok(()) => Ok(value),
-            Err(error) => Err(WriteFailure::output(&error)),
+        .and_then(|value| match placement {
+            Placement::Now { force } => match place(&temporary, path, force) {
+                Ok(()) => Ok(value),
+                Err(error) => Err(WriteFailure::output(&error)),
+            },
+            Placement::Held(_) => Ok(value),
         });
     if result.is_err() {
         let _ = std::fs::remove_file(&temporary);

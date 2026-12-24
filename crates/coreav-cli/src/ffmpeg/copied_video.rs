@@ -229,7 +229,7 @@ fn encode_and_copy(
 
     super::encode::authorize_audio(AudioEncoder::Aac, strict_safe)?;
     let path = Path::new(&command.output);
-    let force = super::check_output(command, path)?;
+    let placement = super::check_output(command, path)?;
     let input = |index: usize| match index.checked_sub(1) {
         None => Some(command.input.as_str()),
         Some(rest) => command.more_inputs.get(rest).map(String::as_str),
@@ -311,7 +311,7 @@ fn encode_and_copy(
         delay(report, audio)
     });
     let deadline = Instant::now() + super::ENCODE_LIMIT;
-    output::to_file(path, force, |out| {
+    output::to_file(path, placement, |out| {
         let mut encoded = audio::encode(
             open(job.audio.input)?,
             &encode,

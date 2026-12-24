@@ -112,7 +112,7 @@ pub(super) fn write(
     };
     super::encode::check_container(command, container, stream, &[], input)?;
     let path = Path::new(&command.output);
-    let force = super::check_output(command, path)?;
+    let placement = super::check_output(command, path)?;
     let this = std::env::current_exe().ok();
     let backends = crate::thumbnail::backends(this.as_deref(), 0, false, strict_safe);
     let mut options = job_options(stream);
@@ -145,7 +145,7 @@ pub(super) fn write(
         }),
         _ => None,
     };
-    let result = output::to_file(path, force, |out| {
+    let result = output::to_file(path, placement, |out| {
         let source = BufferedSource::new(FileSource::open(input).map_err(WriteFailure::from)?);
         ffv1::transcode(source, &options, &backends.list(), path, out)
             .map(|s| serde_json::json!({"frames": s.frames, "bytes_written": s.bytes_written}))

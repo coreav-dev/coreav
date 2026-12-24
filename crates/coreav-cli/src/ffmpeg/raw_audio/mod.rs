@@ -12,7 +12,7 @@ use super::args::{self, AviAudio, Codec, Command, Encoding, MapMetadata, Muxer};
 use super::{Refusal, Stop};
 use crate::ffprobe::model::{Unit, Value};
 use crate::ffprobe::{Report, Stream, StreamKind};
-use crate::output::{self, WriteFailure};
+use crate::output::{self, Placement, WriteFailure};
 use coreav_audio::raw::{RawF32Format, RawF32Output, RawF32Stream};
 use coreav_audio::raw::{RawS16Format, RawS16Output, RawS16Stream};
 use coreav_audio::{Error, Limits, Options, OutputFormat, SampleFormat, Sink, Summary};
@@ -806,13 +806,13 @@ pub(super) fn write(command: &Command, plan: &Plan) -> Result<serde_json::Value,
             _ => {}
         }
     }
-    let force = if args::stdout(&command.output) {
-        false
+    let placement = if args::stdout(&command.output) {
+        Placement::Now { force: false }
     } else {
         super::check_output(command, Path::new(&command.output))?
     };
     if matches!(plan.decoder, DecoderPlan::Flac(_)) {
-        return flac::write(command, plan, force);
+        return flac::write(command, plan, placement);
     }
     let mut content = None;
     let before = if command.muxer == Muxer::Mp4 {
@@ -827,10 +827,10 @@ pub(super) fn write(command: &Command, plan: &Plan) -> Result<serde_json::Value,
     packet_presentation(command, plan, &before)?;
     if command.muxer == Muxer::Mp4 {
         let content = content.ok_or_else(|| Refusal::not_native("missing PCM in MP4 preflight"))?;
-        return mp4::write(command, plan, &before, content, force);
+        return mp4::write(command, plan, &before, content, placement);
     }
     if command.muxer == Muxer::Wav && matches!(plan.decoder, DecoderPlan::Pcm(_)) {
-        return wav::write(command, plan, &before, force);
+        return wav::write(command, plan, &before, placement);
     }
     let header = if command.muxer == Muxer::Wav {
         let summary = before
@@ -885,7 +885,7 @@ pub(super) fn write(command: &Command, plan: &Plan) -> Result<serde_json::Value,
             .map_err(|e| Stop::Failed(audio_failure(Error::Output(e))))?;
         Ok(result)
     } else {
-        output::to_file(Path::new(&command.output), force, run).map_err(Stop::Failed)
+        output::to_file(Path::new(&command.output), placement, run).map_err(Stop::Failed)
     }
 }
 
@@ -969,8 +969,8 @@ pub(super) fn write_raw(
                 .map_err(|e| Stop::Failed(Error::Output(e).into()))?,
         )
     };
-    let force = if args::stdout(&command.output) {
-        false
+    let placement = if args::stdout(&command.output) {
+        Placement::Now { force: false }
     } else {
         super::check_output(command, Path::new(&command.output))?
     };
@@ -1014,7 +1014,7 @@ pub(super) fn write_raw(
             .map_err(|e| Stop::Failed(audio_failure(Error::Output(e))))?;
         Ok(result)
     } else {
-        output::to_file(Path::new(&command.output), force, |out| {
+        output::to_file(Path::new(&command.output), placement, |out| {
             run(out).map_err(audio_failure)
         })
         .map_err(Stop::Failed)

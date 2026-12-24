@@ -1,8 +1,8 @@
 //! One input written to several outputs: a job for each output, all of them
 //! planned before any is written and none in place before all are written.
 
-use super::args::{self, Command, Muxer};
-use super::{Refusal, Stop, check_output, run_command};
+use super::args::{self, Command, Muxer, Overwrite, Stage};
+use super::{Refusal, Stop, run_command};
 use crate::fallback::{NotNative, Reason};
 use crate::output::{self, WriteFailure};
 use crate::strict_safe::StrictSafe;
@@ -10,11 +10,15 @@ use std::path::{Path, PathBuf};
 
 /// A finished output beside its destination, removed unless it is moved
 /// there.
-struct Staged(PathBuf);
+struct Held {
+    file: PathBuf,
+    path: PathBuf,
+    force: bool,
+}
 
-impl Drop for Staged {
+impl Drop for Held {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(&self.file);
     }
 }
 
@@ -27,21 +31,27 @@ pub(super) fn run(
     commands: Vec<Command>,
     strict_safe: StrictSafe,
 ) -> Result<serde_json::Value, Stop> {
-    let mut staged = Vec::with_capacity(commands.len());
     for (index, command) in commands.iter().enumerate() {
         admit(command, commands.get(..index).unwrap_or_default())?;
-        let path = PathBuf::from(&command.output);
-        let force = check_output(command, &path).map_err(|refusal| refused(refusal.into()))?;
-        run_one(command.clone(), strict_safe, true)?;
-        staged.push((stage(&path, index), path, force));
+        match run_one(command, Stage::Planning, strict_safe) {
+            Err(Stop::Refused(refusal)) if refusal == planned() => {}
+            Err(stop) => return Err(refused(stop)),
+            Ok(_) => return Err(Refusal::not_native("an output without a plan").into()),
+        }
     }
     let mut summaries = Vec::with_capacity(commands.len());
-    for (mut command, (temporary, ..)) in commands.into_iter().zip(&staged) {
-        command.output = temporary.0.to_string_lossy().into_owned();
-        summaries.push(run_one(command, strict_safe, false)?);
+    let mut held = Vec::with_capacity(commands.len());
+    for (index, command) in commands.iter().enumerate() {
+        summaries.push(run_one(command, Stage::Held(index), strict_safe).map_err(refused)?);
+        let path = PathBuf::from(&command.output);
+        held.push(Held {
+            file: output::held_path(&path, index),
+            path,
+            force: command.overwrite == Overwrite::Yes,
+        });
     }
-    for (index, (temporary, path, force)) in staged.iter().enumerate() {
-        if let Err(error) = output::place(&temporary.0, path, *force) {
+    for (index, held) in held.iter().enumerate() {
+        if let Err(error) = output::place(&held.file, &held.path, held.force) {
             let stop = Stop::Failed(WriteFailure::output(&error));
             return Err(if index == 0 { refused(stop) } else { stop });
         }
@@ -50,21 +60,28 @@ pub(super) fn run(
 }
 
 fn run_one(
-    command: Command,
+    command: &Command,
+    stage: Stage,
     strict_safe: StrictSafe,
-    plan_only: bool,
 ) -> Result<serde_json::Value, Stop> {
     run_command(
-        command,
+        Command {
+            stage,
+            ..command.clone()
+        },
         strict_safe,
         None,
         None,
         None,
-        plan_only,
         #[cfg(feature = "native-h264-encoder")]
         None,
     )
-    .map_err(refused)
+}
+
+/// What ends a run in [`Stage::Planning`] whose output may be written. It is
+/// a refusal, so that a run that ends with it by mistake goes to FFmpeg.
+pub(super) fn planned() -> Refusal {
+    Refusal::not_native("an output that is only planned")
 }
 
 /// Refuses what is not one regular file of its own.
@@ -105,17 +122,6 @@ fn may_be_one_file(a: &Path, b: &Path) -> bool {
     output::same_file(a, b)
         || directory(a) == directory(b)
             && (x.eq_ignore_ascii_case(&y) || !x.is_ascii() && !y.is_ascii())
-}
-
-/// A name beside `path` that keeps its extension, which can select how a
-/// job writes.
-fn stage(path: &Path, index: usize) -> Staged {
-    let mut name = output::tagged_temporary_path(path, &format!("-{index}")).into_os_string();
-    if let Some(extension) = path.extension() {
-        name.push(".");
-        name.push(extension);
-    }
-    Staged(name.into())
 }
 
 fn refused(stop: Stop) -> Stop {

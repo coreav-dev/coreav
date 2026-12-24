@@ -296,6 +296,18 @@ impl Command {
     }
 }
 
+/// What a run of a [`Command`] does about its output.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Stage {
+    /// Writes it and puts it in place.
+    #[default]
+    Alone,
+    /// Stops with `several::planned` once it may be written.
+    Planning,
+    /// Writes it as the output of this index of several, beside its place.
+    Held(usize),
+}
+
 /// A command line `coreav ffmpeg` runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Command {
@@ -360,6 +372,8 @@ pub struct Command {
     pub experimental: bool,
     /// `-y`, `-n`.
     pub overwrite: Overwrite,
+    /// What a run does about the output.
+    pub stage: Stage,
     /// `coreav --native-opus-encoder`, which no argument sets.
     #[cfg(feature = "native-opus-encoder")]
     pub native_opus: bool,
@@ -1078,6 +1092,7 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
         experimental: false,
         aac_filter: false,
         overwrite,
+        stage: Stage::default(),
         #[cfg(feature = "native-opus-encoder")]
         native_opus: false,
     };

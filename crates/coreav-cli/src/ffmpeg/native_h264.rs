@@ -97,7 +97,7 @@ pub fn run(
         deadline,
     };
     let filtered = command.aac_filter;
-    match super::run_command(command, strict_safe, None, None, None, false, Some(attempt))
+    match super::run_command(command, strict_safe, None, None, None, Some(attempt))
         .map_err(|stop| super::filtered_join(filtered, stop))
     {
         Ok(value) => Ok(Some(value)),
