@@ -928,6 +928,25 @@ fn unprotected(track: &Track, wrapped: &super::iso_meta::Protected) -> Track {
     t
 }
 
+/// The channel layout `ffprobe` names for `channels` channels of a track
+/// that states no more: Opus's by the mapping family in its `dOps` box
+/// (Opus in ISOBMFF 4.3.2).
+fn count_layout(d: &coreav_isobmff::SampleDescription, channels: u32) -> Option<&'static str> {
+    match d.codec {
+        Codec::Alac => names::alac_layout(channels),
+        Codec::Opus => {
+            let family = d
+                .codec_config
+                .as_ref()
+                .filter(|c| c.kind.0 == *b"dOps")
+                .and_then(|c| c.data.get(10))
+                .copied();
+            names::opus_layout(channels.into(), family)
+        }
+        _ => names::default_layout(channels),
+    }
+}
+
 /// The channel layout `ffprobe` names for an AAC track, from its
 /// `AudioSpecificConfig` (ISO/IEC 14496-3 1.6.2.1): its
 /// `channelConfiguration`, or for 0 the program config element of its
@@ -1837,11 +1856,17 @@ pub(super) fn stream(
         ));
         e.push(("channels", channels.map_or(Value::Na, int)));
         // AAC is named by its own configuration ([`aac_layout`]).
-        let layout = aac_layout(d).unwrap_or_else(|| {
-            ac3.as_ref()
-                .and_then(|a| a.layout)
-                .or_else(|| channels.and_then(names::default_layout))
-        });
+        // `ffprobe` leaves out the speakers FLAC states in `dfLa`.
+        let layout = match d.codec {
+            Codec::Flac => channels.and_then(|count| names::flac_layout(count, None)),
+            _ => aac_layout(d)
+                .unwrap_or_else(|| {
+                    ac3.as_ref()
+                        .and_then(|a| a.layout)
+                        .or_else(|| channels.and_then(|count| count_layout(d, count)))
+                })
+                .map(str::to_owned),
+        };
         e.push(("channel_layout", layout.map_or(Value::Unset("unknown"), s)));
         e.push(("bits_per_sample", int(coded_bits.map_or(0, i64::from))));
         // Opus states its pre-skip (RFC 7845 5.1, in the `dOps` box of

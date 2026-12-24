@@ -1086,8 +1086,8 @@ a video encoded with libx264.
   (RFC 9639 section 8.6.2) decides its layout. A stream of more than two
   channels whose mask is none of the layouts above, such as 2.1 or 4.0, is
   refused before the encode, with or without `-ac`. FLAC's default five and
-  six channels are taken as 5.0 and 5.1, where FFmpeg names them 5.0(side) and
-  5.1(side) and encodes them only with `-ac`.
+  six channels in Matroska are taken as 5.0 and 5.1, where FFmpeg names them
+  5.0(side) and 5.1(side) and encodes them only with `-ac`.
 - **One encoder.** Mono and stereo also use libopus's multistream encoder,
   with one stream, which gives FFmpeg's packets. The single-stream encoder
   wrote an empty packet for every 2.5 ms below 9,600 bits a second, so the

@@ -731,6 +731,24 @@ fn flac_speakers_other_than_the_channel_counts_are_refused() {
     }
 }
 
+/// Five and six channels that state no speakers are encoded as 5.0 and 5.1,
+/// where FFmpeg takes them as side channels and stops, in Matroska only.
+#[test]
+fn flac_that_states_no_speakers_is_still_encoded() {
+    let fixture = fixture("flac-unstated");
+    let dir = &fixture.0;
+    for (layout, channels) in [("5.0(side)", 5), ("5.1(side)", 6)] {
+        tones(dir, layout, channels, "s16");
+        let args = ["-y", "-i", "tones.mkv", "-c:a", "libopus", "out.opus"];
+        success(coreav(dir, &args).output().unwrap());
+        // From MP4 both stop.
+        oracle(dir, &["-i", "tones.mkv", "-c", "copy", "tones.mp4"]);
+        let args = ["-y", "-i", "tones.mp4", "-c:a", "libopus", "out.opus"];
+        let run = coreav(dir, &args).output().unwrap();
+        assert_eq!(run.status.code(), Some(4), "{layout}: {run:?}");
+    }
+}
+
 #[test]
 fn surround_beside_an_encoded_video_keeps_its_channels() {
     let fixture = fixture("surround-video");

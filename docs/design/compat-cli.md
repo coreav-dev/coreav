@@ -2018,6 +2018,16 @@ stream oracle checks. The other fields include:
   1920×1073 are taken, 1904×1080, 1920×1072 and 1921×1080 are not); the
   H.265 set's uncropped size; the size the first ProRes frame header
   states.
+- FLAC's `channel_layout` is the default of its channel count: 3.0, quad,
+  5.0(side), 5.1(side), 6.1 or 7.1 from three channels on. In Matroska the
+  `WAVEFORMATEXTENSIBLE_CHANNEL_MASK` comment (RFC 9639 8.6.2) replaces it
+  when it names as many speakers as there are channels, all of them among
+  WAV's 18; in MP4 `ffprobe` leaves the comment out. ALAC's is 3.0, 4.0, 5.0,
+  5.1, 6.1(back) or 7.1(wide), and Opus's that of its mapping family (RFC
+  7845 5.1.1.2). Two differences stay: mono and stereo FLAC in Matroska
+  print `mono` and `stereo` whatever speakers they state, and a mask without
+  the `0x` RFC 9639 asks for, or with other characters after it, counts as
+  none, where `ffprobe` reads such numbers in part.
 - Audio: AAC's `channel_layout` from the `AudioSpecificConfig`'s
   `channelConfiguration` (6 is `5.1`, 7 is `7.1`), and for 0 from its
   program config element, which `ffprobe` names only as a front pair with

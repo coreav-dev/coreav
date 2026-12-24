@@ -222,6 +222,123 @@ pub fn default_layout(channels: u32) -> Option<&'static str> {
     })
 }
 
+/// The layout `ffprobe` names for the speakers of a WAV channel mask, `None`
+/// for a mask that names none or one WAV does not define.
+pub fn mask_layout(mask: u32) -> Option<String> {
+    const SPEAKERS: [&str; 18] = [
+        "FL", "FR", "FC", "LFE", "BL", "BR", "FLC", "FRC", "BC", "SL", "SR", "TC", "TFL", "TFC",
+        "TFR", "TBL", "TBC", "TBR",
+    ];
+    let name = match mask {
+        0x4 => "mono",
+        0x3 => "stereo",
+        0xb => "2.1",
+        0x7 => "3.0",
+        0x103 => "3.0(back)",
+        0x107 => "4.0",
+        0x33 => "quad",
+        0x603 => "quad(side)",
+        0xf => "3.1",
+        0x37 => "5.0",
+        0x607 => "5.0(side)",
+        0x10f => "4.1",
+        0x3f => "5.1",
+        0x60f => "5.1(side)",
+        0x707 => "6.0",
+        0x6c3 => "6.0(front)",
+        0x500f => "3.1.2",
+        0x137 => "hexagonal",
+        0x13f => "6.1(back)",
+        0x70f => "6.1",
+        0x6cb => "6.1(front)",
+        0x637 => "7.0",
+        0x6c7 => "7.0(front)",
+        0x63f => "7.1",
+        0xff => "7.1(wide)",
+        0x6cf => "7.1(wide-side)",
+        0x560f => "5.1.2",
+        0x503f => "5.1.2(back)",
+        0x737 => "octagonal",
+        0x2d033 => "cube",
+        0x2d60f => "5.1.4",
+        0x563f => "7.1.2",
+        0x2d63f => "7.1.4",
+        0x2d6ff => "9.1.4",
+        _ if mask == 0 || mask >> SPEAKERS.len() != 0 => return None,
+        _ => {
+            let named: Vec<&str> = SPEAKERS
+                .into_iter()
+                .enumerate()
+                .filter_map(|(bit, name)| (mask & (1 << bit) != 0).then_some(name))
+                .collect();
+            return Some(format!("{} channels ({})", named.len(), named.join("+")));
+        }
+    };
+    Some(name.to_owned())
+}
+
+/// The layout of Opus audio, from the channel mapping family its header
+/// states (RFC 7845 5.1.1). Family 1 has Vorbis's channel orders.
+pub fn opus_layout(channels: u64, family: Option<u8>) -> Option<&'static str> {
+    match family {
+        Some(0) | None if channels <= 2 => vorbis_layout(channels),
+        Some(1) => vorbis_layout(channels),
+        _ => None,
+    }
+}
+
+/// The layout of a Vorbis channel order.
+pub fn vorbis_layout(channels: u64) -> Option<&'static str> {
+    Some(match channels {
+        1 => "mono",
+        2 => "stereo",
+        3 => "3.0",
+        4 => "quad",
+        5 => "5.0",
+        6 => "5.1",
+        7 => "6.1",
+        8 => "7.1",
+        _ => return None,
+    })
+}
+
+/// The layout of FLAC audio, from the speakers it states (RFC 9639 8.6.2)
+/// when they are as many as its channels, else the default of the count.
+pub fn flac_layout(channels: u32, stated: Option<u32>) -> Option<String> {
+    stated
+        .filter(|mask| mask.count_ones() == channels)
+        .and_then(mask_layout)
+        .or_else(|| {
+            mask_layout(match channels {
+                1 => 0x4,
+                2 => 0x3,
+                3 => 0x7,
+                4 => 0x33,
+                5 => 0x607,
+                6 => 0x60f,
+                7 => 0x70f,
+                8 => 0x63f,
+                _ => return None,
+            })
+        })
+}
+
+/// The layout of ALAC audio, which its channel count decides (the Apple
+/// Lossless magic cookie's channel layout tags).
+pub fn alac_layout(channels: u32) -> Option<&'static str> {
+    Some(match channels {
+        1 => "mono",
+        2 => "stereo",
+        3 => "3.0",
+        4 => "4.0",
+        5 => "5.0",
+        6 => "5.1",
+        7 => "6.1(back)",
+        8 => "7.1(wide)",
+        _ => return None,
+    })
+}
+
 /// The layout of an AAC `channelConfiguration` (ISO/IEC 14496-3 1.6.3.4),
 /// as `ffprobe` names it.
 pub fn aac_layout(config: u8) -> Option<&'static str> {

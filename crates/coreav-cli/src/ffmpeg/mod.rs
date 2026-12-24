@@ -1603,20 +1603,31 @@ fn limit_admission(
     }
 }
 
-/// The speakers that the FLAC stream at `index` of `report` states.
+/// The speakers that the FLAC stream at `index` of `report` states. Those of
+/// one in Matroska that states none are the back ones CoreAV decodes five and
+/// six channels to, which its report names as side ones, as `ffprobe` does.
 fn flac_mask(report: &Report, index: usize) -> Option<u32> {
-    let flac = report.streams.get(index)?.entries.iter().any(
+    let stream = report.streams.get(index)?;
+    let flac = stream.entries.iter().any(
         |(key, value)| matches!(value, Value::Str(name) if *key == "codec_name" && name == "flac"),
     );
     let config = report.setups.get(index)?.config.as_deref()?;
-    flac.then(|| coreav_audio::flac::channel_mask(config))?
+    if !flac {
+        return None;
+    }
+    coreav_audio::flac::channel_mask(config).or_else(|| {
+        format_name(report)
+            .filter(|name| *name == "matroska,webm")
+            .and_then(|_| u16::try_from(int(stream, "channels")).ok())
+            .and_then(coreav_audio::flac::encode::channel_mask)
+    })
 }
 
 /// The refusals of an audio stream to encode with `encoder` where the
 /// pipeline would not encode it as `ffmpeg` does: audio CoreAV does not
 /// decode in this build, more than two channels (for libopus, once `mixed`
-/// to `-ac`, a layout Opus does not define; `mask` is the one a FLAC stream
-/// states itself, which its report leaves out), a build without libopus, or for
+/// to `-ac`, a layout Opus does not define; `mask` is a FLAC stream's own,
+/// from [`flac_mask`]), a build without libopus, or for
 /// aac a sample rate outside 8 to 64 kHz (the pipeline encodes AAC at the source's rate
 /// and does not resample; `ffmpeg` encodes 88.2 and 96 kHz as they are).
 fn audio_source(

@@ -202,6 +202,7 @@
     "downmixes_have_the_oracles_level",
     "flac_layouts_opus_does_not_define_are_refused_before_any_output",
     "flac_speakers_other_than_the_channel_counts_are_refused",
+    "flac_that_states_no_speakers_is_still_encoded",
     "late_audio_keeps_its_start_in_ogg",
     "ogg_opus_files_have_the_oracles_structure",
     "ogg_opus_goes_to_standard_output",
@@ -401,5 +402,12 @@
   "tools/decode-oracle/tests/stream.rs": [
     "a_stream_outside_the_decoder_fails_at_open_with_exit_1",
     "frames_equal_framemd5"
+  ],
+  "crates/coreav-cli/tests/speaker_layouts.rs": [
+    "alac_and_opus_name_the_oracles_layouts",
+    "an_unusable_mask_leaves_the_default",
+    "flac_names_and_writes_the_oracles_layouts",
+    "raw_samples_of_two_other_speakers_stay_native",
+    "speakers_stated_in_mp4_do_not_count"
   ]
 }
