@@ -1178,6 +1178,14 @@ fn references_set_at_once_match_references_appended_in_runs() -> Result<(), Erro
                     ..sides
                 },
                 IntraSides {
+                    below: usize::MAX,
+                    ..sides
+                },
+                IntraSides {
+                    beyond: usize::MAX,
+                    ..sides
+                },
+                IntraSides {
                     beyond: n + 1,
                     row: &[0; 256],
                     ..sides

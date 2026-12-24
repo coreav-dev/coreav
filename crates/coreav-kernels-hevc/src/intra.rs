@@ -200,8 +200,11 @@ impl IntraReferences {
             row,
             beyond,
         } = *sides;
+        if stride == 0 || below > N {
+            return Err(Error::Buffer);
+        }
         let last = (N + below - 1).checked_mul(stride);
-        if stride == 0 || below > N || last.is_none_or(|last| last >= column.len()) {
+        if last.is_none_or(|last| last >= column.len()) {
             return Err(Error::Buffer);
         }
         let samples = self.samples.get_mut(..4 * N + 1).ok_or(Error::Buffer)?;
