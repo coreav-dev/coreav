@@ -22,7 +22,8 @@ pub struct NativeOptions {
     /// Frames decoded at once, each on a thread of its own
     /// ([`coreav_av1::Parser::with_threads`]), from 1 to 16; `None` takes
     /// the host's cores. The number is lowered, down to one, while the frames
-    /// in flight would not fit `Limits::max_memory_bytes`, and is one where
+    /// in flight would not fit `Limits::max_memory_bytes`, which the frames
+    /// not received yet may pass by an eighth, and is one where
     /// threads cannot be started. The frames and the error that ends the
     /// stream are the same whatever the number, for a caller that receives
     /// what is ready after each packet. With more than one, a frame
@@ -70,6 +71,12 @@ impl Backend for NativeAv1 {
     }
 
     fn open(&self, stream: &StreamConfig, limits: &Limits) -> Result<Box<dyn Decoder>, Error> {
+        Ok(Box::new(self.session(stream, limits)?))
+    }
+}
+
+impl NativeAv1 {
+    fn session(&self, stream: &StreamConfig, limits: &Limits) -> Result<NativeDecoder, Error> {
         let obus = configuration(stream)?;
         if limits.max_reference_frames < coreav_av1::NUM_REF_FRAMES as u32 {
             return Err(limit("AV1 requires eight reference slots"));
@@ -137,7 +144,7 @@ impl Backend for NativeAv1 {
             Err(_) => decoder.parser = parser(),
             Ok(()) => {}
         }
-        Ok(Box::new(decoder))
+        Ok(decoder)
     }
 }
 
@@ -203,6 +210,8 @@ struct Unit {
 enum Output {
     /// A frame that may still be decoding.
     Decoding(Av1Picture),
+    /// A frame waited for, for the caller to receive now.
+    Decoded(Av1Picture),
     Ready(Frame),
 }
 
@@ -215,7 +224,7 @@ impl Unit {
     fn is_ready(&self) -> bool {
         match &self.output {
             Output::Decoding(picture) => picture.is_ready(),
-            Output::Ready(_) => true,
+            Output::Decoded(_) | Output::Ready(_) => true,
         }
     }
 
@@ -223,7 +232,7 @@ impl Unit {
     /// it.
     fn frame(self) -> Result<Frame, Error> {
         match self.output {
-            Output::Decoding(picture) => {
+            Output::Decoding(picture) | Output::Decoded(picture) => {
                 picture.wait().map_err(codec_error)?;
                 convert(&picture, &self.layout, self.color, self.pts)
             }
@@ -248,6 +257,11 @@ struct NativeDecoder {
     ended: Option<Error>,
     failed: bool,
 }
+
+/// The part of the memory budget the pictures that other threads are still
+/// decoding may take when a packet has been read. They come beside what one
+/// thread needs for the next packet, which is not refused for them.
+const WAITING_SHARE: u64 = 8;
 
 /// The slots the queue starts with.
 const QUEUE_SLOTS: usize = 4;
@@ -286,7 +300,7 @@ impl NativeDecoder {
         Ok(())
     }
 
-    /// The units whose frames are copied out: all but those that
+    /// The units the caller could have received: all but those that
     /// [`NativeDecoder::settle`] leaves to the other threads.
     fn pending(&self) -> impl Iterator<Item = &Layout> {
         let ready = self.units.iter().filter(|unit| !unit.is_decoding());
@@ -307,6 +321,7 @@ impl NativeDecoder {
     /// Reads the temporal unit `packet` and queues the last frame it shows.
     fn send(&mut self, packet: &Packet<'_>) -> Result<(), Error> {
         self.limits.check_packet(packet)?;
+        self.copy_out()?;
         let mut rest = packet.data;
         let mut shown: Option<Unit> = None;
         while !rest.is_empty() {
@@ -385,19 +400,37 @@ impl NativeDecoder {
         self.check()
     }
 
-    /// Waits for the units that decode with more frames after them than may
-    /// be in flight, so that no more pictures are held than the parser's
-    /// memory budget counts.
+    /// Waits for the units the caller can receive: those with more after them
+    /// than frames may be in flight, or than fit [`WAITING_SHARE`].
     fn settle(&mut self) -> Result<(), Error> {
-        let decoding = self.units.iter().filter(|u| u.is_decoding()).count();
-        let first = self.units.len() - decoding;
-        for i in first..self.units.len() - decoding.min(self.parser.frames_in_flight() - 1) {
-            let rest = self.units.split_off(i);
-            let mut rest = rest.into_iter();
-            if let Some(unit) = rest.next() {
-                self.units.push_back(ready(unit)?);
+        let mut room = self.limits.max_memory_bytes / WAITING_SHARE;
+        let waiting = self.units.iter().rev().take_while(|unit| {
+            let Output::Decoding(picture) = &unit.output else {
+                return false;
+            };
+            let rest = room.checked_sub(picture.held_bytes());
+            room = rest.unwrap_or(0);
+            rest.is_some()
+        });
+        let waiting = waiting.take(self.parser.frames_in_flight() - 1).count();
+        let done = self.units.len() - waiting;
+        for unit in self.units.iter_mut().take(done) {
+            if let Output::Decoding(picture) = &unit.output {
+                picture.wait().map_err(codec_error)?;
+                unit.output = Output::Decoded(picture.clone());
             }
-            self.units.extend(rest);
+        }
+        Ok(())
+    }
+
+    /// Copies out the units the caller did not receive, whose pictures hold
+    /// more than their frames.
+    fn copy_out(&mut self) -> Result<(), Error> {
+        for unit in &mut self.units {
+            if let Output::Decoded(picture) = &unit.output {
+                let frame = convert(picture, &unit.layout, unit.color, unit.pts)?;
+                unit.output = Output::Ready(frame);
+            }
         }
         Ok(())
     }

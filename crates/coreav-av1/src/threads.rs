@@ -387,15 +387,13 @@ impl Threads {
     }
 
     /// The bytes a frame with `tiles` bytes of tiles needs while it is in
-    /// flight, beside those of the reference slots: what one thread needs,
-    /// the row the filters keep back, its records, its tiles and the copies
-    /// of its final rows.
+    /// flight, beside what it leaves: what one thread needs, the row the
+    /// filters keep back, its records and its tiles.
     fn bytes(seq: &SequenceHeader, hdr: &FrameHeader, tiles: usize) -> u64 {
         let ranges = u64::from(hdr.tile_info.num_tiles()) * size_of::<Range<usize>>() as u64;
         [
             Samples::row_bytes(seq, hdr),
             ParsedFrame::bytes_for(seq, hdr),
-            Stored::frame(seq, hdr).bytes(),
             tiles as u64,
             ranges,
         ]
@@ -404,7 +402,7 @@ impl Threads {
     }
 
     /// Whether the next frame can be in flight, with `tiles` bytes of tiles
-    /// and `spare` bytes for all the frames in flight. Sets how many may be,
+    /// and `room` bytes for all the frames in flight. Sets how many may be,
     /// and waits until no more than the others are. When it cannot, every
     /// frame is finished and the threads hold nothing.
     pub(crate) fn admit(
@@ -412,48 +410,51 @@ impl Threads {
         seq: &SequenceHeader,
         hdr: &FrameHeader,
         tiles: usize,
-        spare: u64,
+        room: u64,
     ) -> Result<bool> {
-        self.last = Threads::bytes(seq, hdr, tiles);
-        let largest = self.recent.iter().copied().fold(self.last, u64::max).max(1);
-        let fit = usize::try_from(spare / largest).unwrap_or(usize::MAX);
+        self.make_room(Threads::bytes(seq, hdr, tiles), room)?;
+        lock(&self.records).retain(|r| r.is_for(seq, hdr));
+        Ok(self.depth > 1)
+    }
+
+    fn make_room(&mut self, bytes: u64, room: u64) -> Result<()> {
+        self.last = bytes;
+        let largest = self.recent.iter().copied().fold(bytes, u64::max).max(1);
+        let fit = usize::try_from(room / largest).unwrap_or(usize::MAX);
         self.depth = fit.clamp(1, self.threads.len());
         self.order
             .wait((self.next + 1).saturating_sub(self.depth as u64))?;
-        let mut records = lock(&self.records);
-        if self.depth == 1 {
-            records.clear();
-            return Ok(false);
-        }
-        records.retain(|r| r.is_for(seq, hdr));
-        records.truncate(
+        let records = if self.depth == 1 {
+            0
+        } else {
             self.depth
-                .saturating_sub(self.order.unfinished(self.next) as usize),
-        );
-        Ok(true)
+                .saturating_sub(self.order.unfinished(self.next) as usize)
+        };
+        lock(&self.records).truncate(records);
+        Ok(())
     }
 
     /// Decodes `task`, which [`Threads::admit`] admitted. Its result goes to
     /// [`Threads::order`].
     pub(crate) fn frame(&mut self, task: FrameTask, grain: Option<Grain>) {
+        self.give(Work::Frame(Box::new(task), grain.map(Box::new)));
+    }
+
+    /// Makes the copy `grain` describes, with `room` bytes for all the frames
+    /// in flight.
+    pub(crate) fn grain(&mut self, grain: Grain, room: u64) -> Result<()> {
+        self.make_room(grain.output.bytes(), room)?;
+        self.give(Work::Grain(Box::new(grain)));
+        Ok(())
+    }
+
+    fn give(&mut self, work: Work) {
         if self.recent.len() + 1 >= self.threads.len() {
             self.recent.pop_front();
         }
         self.recent.push_back(self.last);
-        self.give(Work::Frame(Box::new(task), grain.map(Box::new)));
-    }
-
-    pub(crate) fn grain(&mut self, grain: Grain) {
-        self.give(Work::Grain(Box::new(grain)));
-    }
-
-    fn give(&mut self, work: Work) {
         let number = self.next;
         self.next += 1;
-        // The result is the order's to report.
-        let _ = self
-            .order
-            .wait((number + 1).saturating_sub(self.depth as u64));
         let sent = match &self.work {
             Some(sender) => sender.send((number, work)).map_err(|e| e.0.1),
             None => Err(work),

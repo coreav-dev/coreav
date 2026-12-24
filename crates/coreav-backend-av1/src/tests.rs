@@ -8,7 +8,7 @@ use coreav_decode::{
 };
 use coreav_frame::{ColorInfo, Frame, PixelFormat};
 
-use super::{NativeAv1, NativeOptions};
+use super::{NativeAv1, NativeOptions, Output};
 
 /// A temporal delimiter.
 const TD: [u8; 2] = [0x12, 0x00];
@@ -352,6 +352,36 @@ fn threads_give_the_frames_and_the_error_of_one_thread() {
             assert_eq!(received(threads, packets, limits), one, "{threads}");
         }
     }
+}
+
+#[test]
+fn frames_not_received_take_an_eighth_of_the_memory_budget_at_most() {
+    let (mut one, mut several) = (0, 0);
+    for size in 4..64 {
+        let limits = Limits {
+            max_memory_bytes: size << 16,
+            ..Limits::default()
+        };
+        let backend = NativeAv1::with_options(NativeOptions {
+            threads: Some(16),
+            ..NativeOptions::default()
+        });
+        let mut decoder = backend
+            .session(&StreamConfig::new(Codec::Av1), &limits)
+            .unwrap();
+        for pts in 0..20 {
+            decoder.send_packet(&packet(&unit(), pts)).unwrap();
+            let waiting = decoder.units.iter().filter_map(|unit| match &unit.output {
+                Output::Decoding(picture) => Some(picture.held_bytes()),
+                _ => None,
+            });
+            let waiting: Vec<u64> = waiting.collect();
+            assert!(waiting.iter().sum::<u64>() <= limits.max_memory_bytes / 8);
+            one += usize::from(waiting.len() == 1);
+            several += usize::from(waiting.len() > 1);
+        }
+    }
+    assert!(one > 0 && several > 0, "{one} {several}");
 }
 
 #[test]

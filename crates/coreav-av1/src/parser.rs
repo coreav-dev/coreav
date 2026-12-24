@@ -2,7 +2,7 @@
 //! frame header copies, tile group headers and the reference state they
 //! update (sections 5.3, 5.9.1, 5.10, 5.11.1, 5.12, 7.4, 7.5, 7.20, 7.21).
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use crate::bits::BitReader;
 use crate::blocks::FrameBlocks;
@@ -349,6 +349,9 @@ pub struct Parser {
     picture: Option<Picture>,
     keyframes_only: bool,
     threads: Option<Threads>,
+    /// With threads, the frames decoded or being decoded that something may
+    /// still hold.
+    handed: Vec<Weak<Stored>>,
     /// With threads, the error that ended the stream.
     failed: Option<Error>,
     /// Whether frames read their references in runs of rows, as from frames
@@ -375,6 +378,7 @@ impl Parser {
             picture: None,
             keyframes_only: false,
             threads: None,
+            handed: Vec::new(),
             failed: None,
             #[cfg(test)]
             in_runs: false,
@@ -406,8 +410,9 @@ impl Parser {
     }
 
     /// How many frames may be in flight at once, the last one given to the
-    /// threads included. The memory budget counts as many pictures, so a
-    /// caller holds no more of them that it has not waited for.
+    /// threads included. It is what the memory budget has room for beside the
+    /// pictures the caller holds, so a caller waits for a picture, and drops
+    /// it, once that many frames follow it.
     pub fn frames_in_flight(&self) -> usize {
         self.threads.as_ref().map_or(1, Threads::depth)
     }
@@ -745,7 +750,10 @@ impl Parser {
         sequence: &SequenceHeader,
         frame_obu: bool,
     ) -> Result<Obu> {
-        let retained = self.retained_bytes();
+        let room = self
+            .pending
+            .as_ref()
+            .map_or(0, |pending| self.room(sequence, &pending.header));
         let pending = self
             .pending
             .as_mut()
@@ -777,8 +785,7 @@ impl Parser {
         if let (Tiles::Queued(sources, tiles), Some(threads)) =
             (&mut pending.tiles, &mut self.threads)
         {
-            let spare = self.limits.max_memory_bytes.saturating_sub(retained);
-            if threads.admit(sequence, &pending.header, tiles.len() + sz, spare)? {
+            if threads.admit(sequence, &pending.header, tiles.len() + sz, room)? {
                 tiles.reserve((tg_end - tg_start + 1) as usize, sz)?;
             } else {
                 let mut frame = Frame::new(&pending.header, sequence, sources)?;
@@ -841,6 +848,10 @@ impl Parser {
         let grain = (header.show_frame && self.grains(sequence, &header))
             .then(|| grain(sequence, &header, &stored));
         let shown = grain.as_ref().map_or(&stored, |g| &g.output).clone();
+        if self.threads.is_some() {
+            self.hand_out(&stored);
+            self.hand_out(&shown);
+        }
         match pending.tiles {
             Tiles::Skipped => return Ok(self.wrapup(&header, sequence, None)),
             Tiles::Decoded(frame) => {
@@ -864,6 +875,41 @@ impl Parser {
             self.show(shown, &header.saved(sequence), sequence)?;
         }
         Ok(self.wrapup(&header, sequence, Some(stored)))
+    }
+
+    /// The bytes the frames in flight may take beside every frame that is
+    /// still held, by a slot, a frame in flight or the caller, with threads:
+    /// the budget less those frames, what the frame of `header` leaves, and
+    /// the copy a caller makes of a picture before it drops it.
+    fn room(&self, sequence: &SequenceHeader, header: &FrameHeader) -> u64 {
+        let grain = if header.show_frame && self.grains(sequence, header) {
+            Samples::bytes_for(sequence, header)
+        } else {
+            0
+        };
+        let own = if header.show_existing_frame {
+            Samples::bytes_for(sequence, header)
+        } else {
+            Stored::frame(sequence, header).bytes() + grain
+        };
+        let mut held: Vec<Arc<Stored>> = Vec::new();
+        let handed = self.handed.iter().filter_map(Weak::upgrade);
+        for stored in self.stored.iter().flatten().cloned().chain(handed) {
+            if !held.iter().any(|h| Arc::ptr_eq(h, &stored)) {
+                held.push(stored);
+            }
+        }
+        let largest = held.iter().map(|s| s.bytes()).fold(own, u64::max);
+        held.iter()
+            .map(|s| s.bytes())
+            .chain([own, largest])
+            .fold(self.limits.max_memory_bytes, u64::saturating_sub)
+    }
+
+    /// Counts `stored` in [`Parser::room`] for as long as it is held.
+    fn hand_out(&mut self, stored: &Arc<Stored>) {
+        self.handed.retain(|s| s.strong_count() > 0);
+        self.handed.push(Arc::downgrade(stored));
     }
 
     /// Gives the threads a frame to decode into `output`.
@@ -1009,9 +1055,12 @@ impl Parser {
                 self.limits
                     .check_memory(self.retained_bytes().saturating_add(grain.output.bytes()))?;
                 let output = Arc::clone(&grain.output);
-                match &mut self.threads {
-                    Some(threads) => threads.grain(grain),
-                    None => grain.run()?,
+                let room = self.room(sequence, header);
+                if let Some(threads) = &mut self.threads {
+                    threads.grain(grain, room)?;
+                    self.hand_out(&output);
+                } else {
+                    grain.run()?;
                 }
                 output
             } else {

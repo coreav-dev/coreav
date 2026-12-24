@@ -232,7 +232,7 @@ These are bounds, not forecasts: they leave out waiting for reference rows. 71 o
 
 **Results do not depend on the thread count.** The frames, their order and the first error are those of one thread. With threads they come later: `Parser::read_obu` returns before the frame it completes is decoded, `Picture::wait` waits for it and returns the first error of the frames up to it, and an error ends the stream, where one thread can go on at the next key frame. A frame whose later tile groups never arrive is still decoded for the errors of the tiles that did.
 
-**Memory.** The budget charges every frame in flight as much as it can need: what one thread needs, the records of its parsed blocks, transform blocks, coefficients and color maps at their largest, its tiles' bytes and the copies of its final rows. The records are allocated at that size, and those of finished frames are reused by later ones of the same size; when fewer frames may be in flight, the ones left over are freed. Those of a 3840x2160 4:2:0 frame are at most 266 MB, or 282 MB with palettes, most of it 392 bytes for each 4x4 block, and only the part a frame uses is ever written. The number of frames in flight is what fits the budget beside the reference slots. It is settled before a tile group is copied: when only one frame fits, the frames before it finish, the records are freed, and the calling thread decodes each tile where it was read. So a frame that one thread can decode is never refused for its threads.
+**Memory.** The budget charges every frame in flight as much as it can need: what one thread needs, the records of its parsed blocks, transform blocks, coefficients and color maps at their largest, its tiles' bytes and the copies of its final rows. The records are allocated at that size, and those of finished frames are reused by later ones of the same size; when fewer frames may be in flight, the ones left over are freed. Those of a 3840x2160 4:2:0 frame are at most 266 MB, or 282 MB with palettes, most of it 392 bytes for each 4x4 block, and only the part a frame uses is ever written. The number of frames in flight is what fits the budget beside every frame that something still holds: a reference slot, a frame in flight or the caller. A film grain copy of a frame shown again counts as a frame in flight. It is settled before a tile group is copied: when only one frame fits, the frames before it finish, the records are freed, and the calling thread decodes each tile where it was read. So a frame that one thread can decode is never refused for its threads.
 
 **Pull requests.**
 
@@ -284,7 +284,7 @@ Limits: the parser's memory budget before each OBU is the boundary's `max_memory
 
 The keyframe-only mode (`NativeOptions::keyframes_only`, `Parser::with_keyframes_only`) reads every frame header, so the reference state is the stream's, and decodes the tiles of key frames only. The slots another frame refreshes hold no samples; a unit gives out a frame only when the last frame it shows, directly or again from a slot, is a decoded key frame.
 
-`NativeOptions::threads` decodes several frames at once, up to 16; by default as many as the host has cores. The CLI's `--threads`, and `-threads` before the output of `coreav ffmpeg`, set it. A frame then comes up to one packet per thread later, and the error of a packet comes from `receive_frame` after the frames before it. A caller that receives what is ready after each packet gets the same frames and the same error at every number. The pending limits count the frames the caller could have received, not those the other threads may still be decoding.
+`NativeOptions::threads` decodes several frames at once, up to 16; by default as many as the host has cores. The CLI's `--threads`, and `-threads` before the output of `coreav ffmpeg`, set it. A frame then comes up to one packet per thread later, and the error of a packet comes from `receive_frame` after the frames before it. A caller that receives what is ready after each packet gets the same frames and the same error at every number. The pending limits count the frames the caller could have received, not those the other threads may still be decoding. Those still being decoded when a packet has been read take at most an eighth of `max_memory_bytes`, and the session waits for the others. The next packet can need the whole budget on one thread and is not refused for them, so with threads the memory held can pass the budget by that eighth.
 
 The gate: bar C1 through the boundary, on the published vectors against their MD5 lists (`tests/vectors.rs`, with the keyframe-only mode giving each unit's listed frame or none) and on the vectors and generated streams against the oracle's `framemd5` (`tests/oracle.rs`), both in `av1-conformance.yml`; bar C2 in `av1-corpus.yml` (`scripts/av1_corpus.py`), on the files without Common Encryption, whose samples are not AV1 until decrypted (7 of the 95 AV1 files of corpus v1); bar C4 with the `headers` and `boundary` fuzz targets. The CLI and `tools/decode-oracle` reach the backend with their `native-av1` feature; in `coreav thumbnail` it comes where the policy puts `Native`.
 
@@ -320,11 +320,11 @@ After milestone 7 the same measurement gives, on hosted runners with 4 virtual C
 
 | Threads | Time over FFmpeg at the same count | Range over the files | Time over one thread | FFmpeg's |
 |---:|---:|---|---:|---:|
-| 1 | 3.07 | 0.65 to 6.57 | 1 | 1 |
-| 4 | 2.13 | 0.41 to 5.00 | 0.57 | 0.83 |
-| 8 | 2.19 | 0.38 to 4.75 | 0.57 | 0.80 |
+| 1 | 2.93 | 0.63 to 5.95 | 1 | 1 |
+| 4 | 2.07 | 0.42 to 4.55 | 0.57 | 0.81 |
+| 8 | 2.14 | 0.38 to 4.49 | 0.56 | 0.77 |
 
-The four CPUs limit these numbers: 8 threads gain nothing over 4, and the files that scale best stop at 0.43 of one thread's time. The files that scale least are among those whose 60 frames decode in under 0.7 seconds on one thread. One-thread decoding takes 1.008 times the instructions it took before frames in flight (0.998 to 1.029 over the files), and the same time.
+The four CPUs limit these numbers: 8 threads gain nothing over 4, and the files that scale best stop at 0.41 to 0.43 of one thread's time. The three files that scale least decode their 60 frames in under 0.1 seconds on one thread. One-thread decoding takes 1.008 times the instructions it took before frames in flight (0.998 to 1.029 over the files), and the same time.
 
 ## SIMD kernels
 

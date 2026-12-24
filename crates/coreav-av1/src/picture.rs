@@ -86,6 +86,12 @@ impl Picture {
         self.samples.get().is_some() || decoded.is_none_or(|(order, end)| order.is_finished(*end))
     }
 
+    /// The bytes the picture keeps allocated, once decoded, for as long as it
+    /// or a reference slot holds the frame.
+    pub fn held_bytes(&self) -> u64 {
+        self.stored.bytes()
+    }
+
     /// `BitDepth`.
     pub fn bit_depth(&self) -> u8 {
         self.bit_depth

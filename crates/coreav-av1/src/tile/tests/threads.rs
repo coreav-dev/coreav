@@ -171,6 +171,37 @@ fn records_of_finished_frames_are_kept_for_the_next_ones_within_the_budget() {
     assert!(kept > 0 && lowered > 0, "{kept} {lowered}");
 }
 
+/// The copy with film grain of a frame shown again is as large as the frame,
+/// however small the last one decoded was.
+#[test]
+fn grain_copies_of_frames_shown_again_count_in_the_budget() {
+    let mut again = 0;
+    for stream in streams(17, 40) {
+        let mut one = within(ROOM);
+        let mut parser = within(ROOM).with_threads(8);
+        for unit in &stream.units {
+            let mut rest = unit.as_slice();
+            while !rest.is_empty() {
+                let (obu, used) = one.read_obu(rest).unwrap();
+                let copied = one.held_bytes() > one.retained_bytes();
+                let shown = matches!(obu, Obu::FrameHeader { shown: Some(_) });
+                if shown && copied {
+                    parser.set_max_memory_bytes(one.held_bytes());
+                }
+                parser.read_obu(rest).unwrap();
+                if shown && copied {
+                    assert_eq!(parser.frames_in_flight(), 1);
+                    parser.set_max_memory_bytes(ROOM);
+                    again += 1;
+                }
+                rest = &rest[used..];
+            }
+        }
+        parser.finish().unwrap();
+    }
+    assert!(again > 0);
+}
+
 /// Every reference read in runs of rows, whatever the threads would find.
 #[test]
 fn references_in_runs_of_rows_give_the_same_frames() {

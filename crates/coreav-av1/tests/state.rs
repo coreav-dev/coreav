@@ -330,6 +330,28 @@ fn threads_set_again_end_the_frame_being_read() {
     assert!(shown(p.read_obu(&still_frame(&[TILE]))));
 }
 
+#[test]
+fn pictures_the_caller_holds_leave_room_for_fewer_frames_in_flight() {
+    let limits = Limits {
+        max_memory_bytes: 4 << 20,
+        ..Limits::default()
+    };
+    let depth = |held: usize| {
+        let mut p = Parser::new(limits).with_threads(4);
+        p.read_obu(&still_sequence()).unwrap();
+        let mut pictures = Vec::new();
+        for _ in 0..200 {
+            p.read_obu(&still_frame(&[TILE])).unwrap();
+            let picture = p.picture().unwrap().clone();
+            picture.wait().unwrap();
+            pictures.push(picture);
+            pictures.truncate(held);
+        }
+        p.frames_in_flight()
+    };
+    assert_eq!((depth(0), depth(200)), (4, 1));
+}
+
 /// The copy of a tile that a thread would read counts in the budget, so a
 /// tile that leaves no room for it is decoded where it is.
 #[test]
