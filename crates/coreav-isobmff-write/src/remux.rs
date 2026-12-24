@@ -345,6 +345,7 @@ fn remux<S: Source, R: Source, W: Write>(
         return Err(unsupported("fragmented sources in a multiple-input remux").into());
     }
     let clock = movie_timescale.unwrap_or(movie.timescale);
+    let capped = movie_timescale.is_some();
     if movie_timescale.is_some() && clock.checked_rem(movie.timescale) != Some(0) {
         return Err(unsupported("a movie timescale that is no multiple of the source's").into());
     }
@@ -768,6 +769,9 @@ fn remux<S: Source, R: Source, W: Write>(
         {
             movie_timescale = lcm(movie_timescale, a.timescale).unwrap_or(movie_timescale);
         }
+    }
+    if capped && i32::try_from(movie_timescale).is_err() {
+        return Err(unsupported("a movie timescale above 31 bits").into());
     }
     muxer.set_movie_timescale(movie_timescale)?;
     if movie_timescale != movie.timescale && !movie.has_fragments() {

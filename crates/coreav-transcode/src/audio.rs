@@ -486,8 +486,7 @@ impl EncodedAudio {
     /// This checked stream alone as an MP4 file to read, for a remux that
     /// copies it beside other streams. Its movie timescale is
     /// `movie_timescale`, or the least common multiple of that and the media
-    /// timescale where an edit would round. One above 31 bits is refused:
-    /// FFmpeg reads it as negative. `language` is its track's.
+    /// timescale where an edit would round. `language` is its track's.
     pub fn into_mp4(
         self,
         movie_timescale: u32,
@@ -508,14 +507,12 @@ impl EncodedAudio {
                 == Some(0)
         });
         let movie_timescale = if exact {
-            Some(movie_timescale)
+            movie_timescale
         } else {
-            least_common_multiple(movie_timescale, self.timescale)
-        }
-        .filter(|timescale| i32::try_from(*timescale).is_ok())
-        .ok_or_else(|| {
-            Error::Unsupported("encoded audio with a movie timescale above 31 bits".into())
-        })?;
+            least_common_multiple(movie_timescale, self.timescale).ok_or_else(|| {
+                Error::Unsupported("encoded audio with a movie timescale above 31 bits".into())
+            })?
+        };
         let mut head = Vec::new();
         self.write_mp4_head(
             file_type,

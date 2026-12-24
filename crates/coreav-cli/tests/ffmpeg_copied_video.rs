@@ -394,6 +394,50 @@ fn damaged_audio_beside_copied_video_reaches_the_fallback() {
     assert_eq!(files.listing("native.mp4").streams.len(), 2);
 }
 
+/// FFmpeg reads a movie timescale above 2^31 - 1 as negative. The audio's
+/// edit, a video without an edit and a video's delay can each raise it.
+#[test]
+fn copied_video_beside_encoded_audio_keeps_a_movie_timescale_ffmpeg_reads() {
+    let files = Files::new("timescale");
+    let uneven = ["-af", "atrim=end_sample=30003"];
+    files.make("uneven.mp4", "64x48", "44100", ["0", "0"], &uneven);
+    files.make("even.mp4", "64x48", "48000", ["0", "0"], &[]);
+    files.make("late.mp4", "64x48", "44100", ["0", "0.4"], &[]);
+    let wide = ["-an", "-bf", "0", "-movie_timescale", "90001"];
+    files.make("wide.mp4", "96x64", "48000", ["0", "0"], &wide);
+    for scale in ["4801", "5003", "2200001"] {
+        let options = ["-an", "-use_editlist", "0"];
+        let options = [&options[..], &["-video_track_timescale", scale]].concat();
+        let name = format!("unedited-{scale}.mp4");
+        files.make(&name, "96x64", "48000", ["0", "0"], &options);
+    }
+    let options = ["-video_track_timescale", "5003"];
+    files.make("delayed.mp4", "96x64", "48000", ["0.7", "0.5"], &options);
+    let maps = with(&["-map", "0:v", "-map", "1:a"], &[]);
+    for inputs in [
+        ["wide.mp4", "late.mp4"],
+        ["unedited-5003.mp4", "uneven.mp4"],
+        ["unedited-2200001.mp4", "even.mp4"],
+        ["delayed.mp4", "uneven.mp4"],
+    ] {
+        files.refused(&inputs, &maps, "a movie timescale above 31 bits");
+    }
+    for inputs in [
+        ["unedited-4801.mp4", "uneven.mp4"],
+        ["unedited-5003.mp4", "even.mp4"],
+        ["delayed.mp4", "even.mp4"],
+    ] {
+        // FFmpeg refines a video timescale below 10,000, so only the audio
+        // is the same.
+        let [native, pinned] = files.both(&inputs, &maps);
+        assert_eq!(native.streams[1], pinned.streams[1], "{inputs:?}");
+    }
+    // A plain copy is not limited.
+    let copy = ["-c", "copy"];
+    let result = files.native(&["unedited-2200001.mp4"], &copy, "copy.mp4");
+    assert!(result.status.success(), "{result:?}");
+}
+
 #[test]
 fn copied_video_beside_encoded_audio_refuses_what_would_differ() {
     let files = Files::new("refusals");
@@ -434,10 +478,6 @@ fn copied_video_beside_encoded_audio_refuses_what_would_differ() {
         "atrim=end_sample=30003",
     ];
     files.make("clash.mp4", "64x48", "44100", ["0", "0"], &clash);
-    // A common multiple of 3,969,044,100, which FFmpeg reads as negative.
-    let wide = ["-movie_timescale", "90001", "-bf", "0"];
-    files.make("wide.mp4", "96x64", "48000", ["0", "0"], &wide);
-    files.make("late.mp4", "64x48", "44100", ["0", "0.4"], &[]);
     files.make("quiet.mp4", "64x48", "48000", ["0", "0"], &[]);
     // FFmpeg's muxer marks the first track of each type, so clear the flag
     // in the track headers.
@@ -509,11 +549,6 @@ fn copied_video_beside_encoded_audio_refuses_what_would_differ() {
         (
             &["clash.mp4"],
             with(&[], &[]),
-            "a movie timescale above 31 bits",
-        ),
-        (
-            &["wide.mp4", "late.mp4"],
-            with(&["-map", "0:v", "-map", "1:a"], &[]),
             "a movie timescale above 31 bits",
         ),
         (&["fragments.mp4"], with(&[], &[]), "fragmented"),
