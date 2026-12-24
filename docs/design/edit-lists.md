@@ -245,7 +245,10 @@ detail than the rules above say:
 - For video, rules 4 and 5 anchor the decode time of the first sample in
   decode order that the edit presents, not of `F`. The two differ when an
   edit ends before `F` is shown.
-
+- For video, the listing of rule 8 goes on to the first sync sample shown no
+  earlier than the last picture that the edit presents in display order, or
+  to the second one. The two rules differ when pictures stored after a sync
+  sample are shown before it.
 - In a track without composition offsets, a packet's duration is that of the
   sample whose place in the tables it has in the listing (the tenth packet
   has the tenth sample's), not its own sample's. AC-3, E-AC-3 and MPEG audio
@@ -267,10 +270,13 @@ the entries named here can differ:
 | First media edit has no length | `has_b_frames` of H.264 that reorders frames; `initial_padding` of PCM |
 | Media time below -1 | the same two, and `duration` with what is computed from it |
 | Any other entry that shows no sample | `has_b_frames` of H.264 that reorders frames |
-| Only empty edits, in codecs other than H.264 and AAC | what only decoding tells: `pix_fmt`, `color_range`, the picture's size, `has_b_frames` |
+| Only empty edits, in codecs other than H.264 and AAC | what only decoding tells: `pix_fmt`, `color_range`, the picture's size, `has_b_frames`, `channel_layout`; `bit_rate` |
+| Any list, with a sample listed as 2^30 bytes or more | `start_time`, `duration` and what is computed from them: `ffprobe` ignores the list |
 
 `has_b_frames` is then 16 for a list of several entries that CoreAV applies,
-and what the stream itself states otherwise.
+and what the stream itself states otherwise. Where the sample tables cannot
+be read as far as `has_b_frames` or `initial_padding` needs, that entry is what
+the stream itself states and the others are not affected.
 
 CoreAV's packets differ from this in three ways, and each one is a known divergence
 (KD-EDIT-MULTI):

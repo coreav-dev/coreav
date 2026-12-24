@@ -238,6 +238,7 @@
     "streams_with_unusual_edit_lists_are_described_as_the_pinned_ffmpeg_describes_them",
     "an_edit_list_lasts_no_longer_than_the_samples_or_the_media_header",
     "edits_are_measured_in_seconds_where_the_movie_timescale_is_past_i32",
+    "a_damaged_sample_size_costs_only_the_entry_that_reads_it",
     "a_zero_length_edit_list_has_no_format_duration",
     "an_edit_list_that_presents_nothing_leaves_the_stream_undecoded",
     "the_reordering_depth_follows_the_packets_an_edit_list_repeats",
@@ -245,6 +246,7 @@
     "a_file_redirected_to_standard_input_is_answered_whatever_its_edit_list",
     "packets_of_later_edits_are_timed_from_the_first_picture_each_one_shows",
     "packets_of_an_edit_list_last_as_long_as_the_pinned_ffmpeg_says",
+    "an_edit_is_listed_to_the_key_frame_shown_after_its_last_picture",
     "drawn_edit_lists_that_show_media_are_described_as_the_pinned_ffmpeg_describes_them"
   ],
   "crates/coreav-cli/tests/ffprobe_field_order.rs": [

@@ -64,6 +64,30 @@ impl Fixtures {
         )
     }
 
+    /// The same pictures in MPEG-4 Part 2, a key frame every 10, each stored
+    /// before two pictures that are shown before it.
+    fn mpeg4(&self) -> Vec<u8> {
+        self.make(
+            "mpeg4.mp4",
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=64x48:r=25:d=2",
+                "-c:v",
+                "mpeg4",
+                "-threads:v",
+                "1",
+                "-bf",
+                "2",
+                "-g",
+                "10",
+                "-video_track_timescale",
+                "12800",
+            ],
+        )
+    }
+
     /// Pictures whose colours only the parameter sets state.
     fn coloured(&self) -> Vec<u8> {
         let params = "colorprim=bt709:transfer=bt709:colormatrix=bt709";
@@ -284,6 +308,80 @@ fn edits_are_measured_in_seconds_where_the_movie_timescale_is_past_i32() {
         let path = fixtures.write("timescale.mp4", &bytes);
         same(&label, both(&SUMMARY, Some(&path), &[]));
         same(&label, both(&SUMMARY, None, &bytes));
+        same(&label, both(&["-show_packets"], Some(&path), &[]));
+    }
+    // More packets than samples: the last one lasts until the edits end.
+    let slow = table(*b"stts", 0, 2, &[50, 1024]);
+    let edits = [(1, 0, UNIT), (1, 0, UNIT), (1, 40_960, UNIT)];
+    let bytes = edited(&file, &edits, &[slow]);
+    let bytes = with_word(bytes, b"mdhd", 20, 50 * 1024);
+    let bytes = with_word(bytes, b"mvhd", 16, 1 << 31);
+    let path = fixtures.write("slow.mp4", &bytes);
+    same("slow", both(&["-show_packets"], Some(&path), &[]));
+}
+
+#[test]
+fn a_damaged_sample_size_costs_only_the_entry_that_reads_it() {
+    let fixtures = Fixtures::new("damaged");
+    // Longer than what every probe reads.
+    let video = fixtures.make(
+        "video.mp4",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=64x48:r=25:d=12",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-x264-params",
+            "keyint=10:scenecut=0:b-adapt=0:b-pyramid=0:bframes=2:open-gop=0",
+            "-video_track_timescale",
+            "12800",
+        ],
+    );
+    let sine = "sine=f=440:r=48000:d=8";
+    let sound = fixtures.make("sound.mp4", &["-f", "lavfi", "-i", sine, "-c:a", "aac"]);
+    // Only `has_b_frames` reads the video's later samples, and only
+    // `initial_padding` the sound's samples before the edit.
+    for (name, file, sample, edits, stated) in [
+        (
+            "video",
+            &video,
+            200,
+            vec![(400, 0, UNIT), (400, 5120, UNIT)],
+            ("has_b_frames", 1),
+        ),
+        (
+            "sound, two edits",
+            &sound,
+            200,
+            vec![(100, 360_000, UNIT), (400, 0, UNIT)],
+            ("initial_padding", 0),
+        ),
+        (
+            "sound at another speed",
+            &sound,
+            200,
+            vec![(100, 360_000, 2 * UNIT)],
+            ("initial_padding", 0),
+        ),
+    ] {
+        let bytes = movie_first(&edited(file, &edits, &[]));
+        // Past the largest packet read, and small enough for FFmpeg to keep
+        // the edit list.
+        let bytes = with_word(bytes, b"stsz", 16 + 4 * sample, 1 << 29);
+        let path = fixtures.write("damaged.mp4", &bytes);
+        let entries = "stream=codec_name,width,start_time,duration:format=duration";
+        same(name, both(&["-show_entries", entries], Some(&path), &[]));
+        let (key, value) = stated;
+        for (path, piped) in [(Some(path.as_path()), &[][..]), (None, &bytes[..])] {
+            let (native, _) = both(&SUMMARY, path, piped);
+            assert!(native.status.success(), "{name}: {native:?}");
+            let text = String::from_utf8(native.stdout).unwrap();
+            assert!(text.contains(&format!("\"{key}\": {value},")), "{text}");
+        }
     }
 }
 
@@ -531,6 +629,39 @@ fn packets_of_an_edit_list_last_as_long_as_the_pinned_ffmpeg_says() {
         let path = fixtures.write("durations.mp4", &edited(file, &edits, &[]));
         same(name, both(&["-show_packets"], Some(&path), &[]));
     }
+}
+
+#[test]
+fn an_edit_is_listed_to_the_key_frame_shown_after_its_last_picture() {
+    let fixtures = Fixtures::new("listing-ends");
+    let video = fixtures.mpeg4();
+    let mut counts = Vec::new();
+    // The first edit ends around the pictures stored after a key frame and
+    // shown before it.
+    for shown in 10..=16 {
+        let edits = [(shown * 40, 0, UNIT), (400, 12_800, UNIT)];
+        let path = fixtures.write("ends.mp4", &edited(&video, &edits, &[]));
+        same(
+            &format!("{shown} pictures"),
+            both(&["-show_packets"], Some(&path), &[]),
+        );
+        counts.push(same(
+            &format!("the count for {shown} pictures"),
+            both(
+                &[
+                    "-count_packets",
+                    "-show_entries",
+                    "stream=nb_read_packets",
+                    "-of",
+                    "csv=p=0",
+                ],
+                Some(&path),
+                &[],
+            ),
+        ));
+    }
+    counts.dedup();
+    assert!(counts.len() > 1, "every list ends at the same key frame");
 }
 
 /// Numbers that look random and are the same in every run.

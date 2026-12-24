@@ -84,9 +84,9 @@
 //! A track with several edits, or one at another rate than 1, which `ffprobe`
 //! ignores, in a movie without fragments is listed by that note's model,
 //! rules 1 to 9: each media edit in turn, from its preroll sample to the
-//! sync sample after its last presented one, its times anchored on the
-//! first edit's snap and on each later edit's first sample's decode time,
-//! so that a sample can be listed several times.
+//! sync sample shown after its last presented one, its times anchored on
+//! the first edit's snap and on each later edit's first sample's decode
+//! time, so that a sample can be listed several times.
 //!
 //! Composition offsets of a version 0 `ctts` are read signed, as `ffprobe`
 //! reads them (`KD-CTTS-UNSIGNED`): a negative one moves its sample's times
@@ -659,14 +659,9 @@ pub(super) fn probe<S: Source>(
             .push((1, i64::from(track.timescale.max(1))));
         if let Some(depth) = info.as_mut().and_then(|info| info.has_b_frames.as_mut()) {
             if *depth > 0 && track.description.codec == Codec::H264 && replayed(movie, track) {
-                let replay =
-                    replay_depth(movie, track, &mut *source, limits).map_err(Failure::library)?;
-                *depth = match (replay, track.edit_list) {
-                    (Some(replay), _) => replay.max(*depth),
-                    // A guess: the most common value.
-                    (None, coreav_isobmff::EditList::Multiple) => MAX_REORDER,
-                    (None, _) => *depth,
-                };
+                if let Some(replay) = replay_depth(movie, track, &mut *source, limits) {
+                    *depth = replay.max(*depth);
+                }
             }
         }
         let frame_bit_rate = eac3_frame_bit_rate(track, &audio_header);
@@ -691,15 +686,22 @@ pub(super) fn probe<S: Source>(
         // The samples the first packet's side data skips; with a media
         // edit, counted from the first sample listed, not the first stored.
         let edited = track.edit_list != coreav_isobmff::EditList::None;
-        let initial = if edited && track.kind == TrackKind::Audio {
-            edit_skip(movie, track, &head, gapless, &mut *source, limits)
-                .map_err(Failure::library)?
-                .unwrap_or(0)
+        let (initial, stated) = if edited && track.kind == TrackKind::Audio {
+            match edit_skip(movie, track, &head, gapless, &mut *source, limits) {
+                Ok(skip) => (skip.unwrap_or(0), !movie.has_fragments()),
+                // The sample tables cannot be read up to the edit, which
+                // nothing but this entry needs.
+                Err(_) if !simple => (skip, false),
+                Err(error) => {
+                    quiet(error).map_err(Failure::library)?;
+                    (0, false)
+                }
+            }
         } else {
-            skip
+            (skip, edited && !movie.has_fragments())
         };
         priming.push(if movie.has_fragments() { skip } else { initial });
-        if initial > 0 || edited && !movie.has_fragments() {
+        if initial > 0 || stated {
             if let Some((_, padding)) = stream
                 .entries
                 .iter_mut()
@@ -1535,21 +1537,23 @@ const MAX_REORDER: u32 = 16;
 /// How deep `ffprobe` reorders a track that it reads through several edits,
 /// at most [`MAX_REORDER`]: the most packets listed before one that is shown
 /// earlier, over the whole listing (found black box on random lists).
-/// `None` where the listing is not known.
+/// `None` where the sample tables cannot be read or the listing cannot be
+/// built, which only this entry needs.
 fn replay_depth<S: Source>(
     movie: &Movie,
     track: &Track,
     source: &mut S,
     limits: &Limits,
-) -> Result<Option<u32>, coreav_isobmff::Error> {
+) -> Option<u32> {
     let mut work = Work {
         held: MAX_SPLICED_SAMPLES,
         steps: limits.max_sample_work,
     };
-    let listing = spliced(movie, track, source, limits, &mut work)?;
-    let Some(listing) = listing.filter(|listing| listing.settled) else {
-        return Ok(None);
-    };
+    let listing = spliced(movie, track, source, limits, &mut work).ok()??;
+    if !listing.settled {
+        // A guess: the most common value.
+        return (track.edit_list == coreav_isobmff::EditList::Multiple).then_some(MAX_REORDER);
+    }
     // The latest times listed so far, in order.
     let mut latest = std::collections::VecDeque::new();
     let mut depth = 0;
@@ -1565,7 +1569,7 @@ fn replay_depth<S: Source>(
             }
         }
     }
-    Ok(u32::try_from(depth).ok())
+    u32::try_from(depth).ok()
 }
 
 /// Whether a track's edit list presents none of its media, so that
@@ -2849,8 +2853,8 @@ fn prepare<S: Source>(
 
 /// A track whose edit list has several entries, listed as `ffprobe` lists
 /// it (`docs/design/edit-lists.md`, "What `ffprobe` lists"): each media
-/// edit in turn, from its preroll sample to the sync sample after its last
-/// presented one, so that a sample can be listed several times.
+/// edit in turn, from its preroll sample to the sync sample shown after its
+/// last presented one, so that a sample can be listed several times.
 struct Spliced {
     /// The track's samples, in decode order.
     samples: Vec<Held>,
@@ -3108,28 +3112,31 @@ impl Reach {
         Ok(None)
     }
 
-    /// The last sample `segment` presents.
-    fn last_presented(
+    /// The latest composition time of the samples `segment` presents.
+    fn last_shown(
         &self,
         samples: &[Held],
         segment: &Segment,
         work: &mut Work,
-    ) -> Result<Option<usize>, Exhausted> {
+    ) -> Result<Option<i64>, Exhausted> {
         let (start, end) = segment.window;
         let hi = samples.partition_point(|p| p.dts.saturating_add(self.min) < end);
         let reach = self
             .max
             .saturating_add(if segment.overlap { self.duration } else { 0 });
-        for (i, p) in samples.iter().enumerate().take(hi).rev() {
-            if p.dts.saturating_add(reach) < start {
+        let mut last: Option<i64> = None;
+        for p in samples.iter().take(hi).rev() {
+            if p.dts.saturating_add(reach) < start
+                || last.is_some_and(|last| p.dts.saturating_add(self.max) <= last)
+            {
                 break;
             }
             work.spend(1)?;
             if segment.presents(p.cts, p.duration) {
-                return Ok(Some(i));
+                last = last.max(Some(p.cts));
             }
         }
-        Ok(None)
+        Ok(last)
     }
 }
 
@@ -3292,18 +3299,19 @@ fn spliced_within<S: Source>(
             window: (m, end),
             overlap: audio && first_edit,
         };
-        // To the first sync sample at or after the last presented one, or
-        // the last one composed by the media time when the edit presents
-        // none, the second with composition offsets.
-        let presented_last = match (reach.last_presented(&samples, &segment, work)?, shown) {
-            (Some(last), _) => last,
-            (None, Some(_)) => f,
-            (None, None) => reach.last_by(&samples, m, work)?.unwrap_or(f),
+        // To the first sync sample shown no earlier than the last presented
+        // one, or decoded no earlier than the last one composed by the media
+        // time when the edit presents none; the second with composition
+        // offsets.
+        let (from, shown_from) = match (reach.last_shown(&samples, &segment, work)?, shown) {
+            (Some(last), _) => (f, last),
+            (None, Some(_)) => (f, i64::MIN),
+            (None, None) => (reach.last_by(&samples, m, work)?.unwrap_or(f), i64::MIN),
         };
         let mut syncs = 0;
-        for (i, p) in samples.iter().enumerate().skip(presented_last) {
+        for (i, p) in samples.iter().enumerate().skip(from) {
             work.spend(1)?;
-            if p.keyframe {
+            if p.keyframe && p.cts >= shown_from {
                 syncs += 1;
                 if syncs >= if ctts { 2 } else { 1 } {
                     segment.last = i;
@@ -3516,22 +3524,10 @@ fn edit_skip<S: Source>(
     let m = media_time.max(0);
     let timescale = i64::from(track.timescale.max(1));
     let mut budget = Budget::new(limits);
-    let mut iter = match movie.packets(track.index, &mut *source, limits, &mut budget) {
-        Ok(iter) => iter,
-        Err(error) => {
-            quiet(error)?;
-            return Ok(None);
-        }
-    };
+    let mut iter = movie.packets(track.index, &mut *source, limits, &mut budget)?;
     let grouped = group_samples(track, head.steps.first().copied()).unwrap_or(1);
     while let Some(run) = iter.next_run(grouped) {
-        let packet = match run {
-            Ok(run) => signed_offsets(track, pcm_packet(&run, 0, 0)),
-            Err(error) => {
-                quiet(error)?;
-                return Ok(None);
-            }
-        };
+        let packet = signed_offsets(track, pcm_packet(&run?, 0, 0));
         if audio_lists_from(&packet, m, timescale) {
             return Ok((m > packet.cts)
                 .then(|| gapless.unwrap_or_else(|| decoded_samples(track, m - packet.cts))));
@@ -5135,9 +5131,10 @@ mod tests {
             window: (20, 45),
             overlap: false,
         };
+        // The P at 40 is shown last and stored before the two B pictures.
         assert_eq!(
-            reach.last_presented(&samples, &segment, &mut work).unwrap(),
-            Some(3)
+            reach.last_shown(&samples, &segment, &mut work).unwrap(),
+            Some(40)
         );
         // Out of steps, a search fails rather than runs on.
         let mut spent = Work {
