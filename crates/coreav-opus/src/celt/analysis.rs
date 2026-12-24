@@ -247,6 +247,20 @@ pub(super) fn trim(spectrum: &Spectrum, channels: usize) -> usize {
     trim.round().clamp(0.0, 10.0) as usize
 }
 
+/// Whether the channels are coded apart (5.3.5): by the L1 norms of the first
+/// 13 bands as left and right, and as mid and side with 13 more degrees of
+/// freedom.
+pub(super) fn dual_stereo(spectrum: &Spectrum) -> bool {
+    let bins = edge(13) << LM;
+    let [left, right] = &spectrum.rows;
+    let (mut apart, mut coupled) = (0.0, 0.0);
+    for (l, r) in left.iter().zip(right).take(bins) {
+        apart += l.abs() + r.abs();
+        coupled += ((l + r).abs() + (l - r).abs()) * core::f32::consts::FRAC_1_SQRT_2;
+    }
+    coupled / (bins + 13) as f32 >= apart / bins as f32
+}
+
 /// How many times each band is boosted (5.3.4.1): where it is louder than
 /// its neighbours, in either channel.
 pub(super) fn boosts(spectrum: &Spectrum, channels: usize) -> [u8; BANDS] {

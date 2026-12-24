@@ -109,7 +109,7 @@ A band more than 60 dB below the frame's loudest does not count, here or in the 
 | Band boosts | One where `2 E_j - E_j-1 - E_j+1` is above 2, two where it is above 4; none in the first and last band, which have one neighbour | 5.3.4.1 |
 | Allocation trim | 5; up to 2 more where the energies fall with frequency, up to 2 less where they rise, and up to 4 less for correlated channels | 5.3.4.2 |
 | Band skipping | 1/2 bit a sample, 7/16 for a band coded in the last frame, 9/16 for one that was not | 5.3.4.3 |
-| Dual stereo | Where the L1 norms of the first 13 bands say so, with 13 extra degrees of freedom | 5.3.5 |
+| Dual stereo | Unless the L1 norm of mid and side over `bins + 13` is below that of left and right over `bins`, both over the `bins` coefficients of the first 13 bands | 5.3.5 |
 | Intensity stereo | From the requested bit rate, not the packet's, less 80 bits a frame | Table 66 |
 
 - **Tonality.** In a band of more than 8 coefficients (5.3.7), each magnitude is scaled so that their mean square is 1 and compared with 0.319, the lowest quartile of a normal distribution's magnitude. Noise leaves a quarter of the coefficients below it, and a tone most of them. The tonality is that share less a quarter, averaged over the bands by width. Two measured thresholds separate spreading 3, 2 and 1. Spreading 0 is used only if it wins on the tuning set.
@@ -119,10 +119,10 @@ A band more than 60 dB below the frame's loudest does not count, here or in the 
 
 The decoder's post-filter adds to each output sample a multiple of its own output one period earlier. The pre-filter subtracts the same multiple of its input: it has the same coefficients and reads the unfiltered signal, so without quantization the two cancel. It runs over the 1,080 samples of the frame's window, and changes parameters where the decoder does, over the 120 samples from the 120th with the window's square. RFC 6716 4.3.7.1 prints both outer taps on the same sample; the decoder has them on either side of the period.
 
-- **Period.** The normalized correlation of the window with the signal one period earlier, over the periods 15 to 1,022. It is searched at a quarter of the sample rate and refined at the full rate.
+- **Period.** The normalized correlation of the window with the signal one period earlier, over the periods 15 to 1,022. It is searched at a quarter of the sample rate and refined at the full rate. Only a peak counts, because a slow signal also resembles itself a few samples later.
 - **No multiples.** A half, third, or further whole fraction of the best period replaces it if its correlation is at least a measured share of the best.
 - **Continuity.** A period near the last frame's wins against one within a measured share of its correlation.
-- **Gain and taps.** The pair of gain, in steps of 3/32, and tap set that leaves the least energy, for that period.
+- **Gain and taps.** The pair of gain, in steps of 3/32, and tap set that leaves the least energy, for that period and with the correlation of the filtered samples reduced by a measured power of itself. Without that, the gain would suit a decoder that has the signal, while the real one feeds back its own noise. On generated speech at 64 kbit/s mono, a power of 2 gives a PEAQ grade of -1.39 against -1.58 without it.
 - **On or off.** On where the correlation is above a measured threshold. The filter's symbols cost 11 to 17 bits.
 
 ### Rate

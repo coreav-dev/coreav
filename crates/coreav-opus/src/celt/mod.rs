@@ -49,6 +49,8 @@ pub(crate) mod encoder;
 mod energy;
 mod frame;
 mod mdct;
+#[cfg(any(test, feature = "encoder"))]
+mod prefilter;
 mod pvq;
 
 use crate::range::RangeDecoder;

@@ -6,10 +6,14 @@
 use super::alloc::Choices;
 use super::analysis::{self, Spectrum};
 use super::bands::Folding;
-use super::energy::FLOOR;
+use super::energy::{FLOOR, code_coarse};
 use super::frame::{self, Decisions};
-use super::mdct::{self, OVERLAP};
-use super::{BANDS, Bands, Frame, MAX_FRAME, PREEMPHASIS, SHORT, at, edge, set};
+use super::mdct;
+use super::prefilter::{self, WINDOW};
+use super::{
+    BANDS, Bands, Frame, HISTORY, MAX_FRAME, PREEMPHASIS, PostFilter, SHORT, at, edge, set,
+};
+use crate::coder::Coder as _;
 use crate::math::{exp2, log2};
 use crate::range_encoder::RangeEncoder;
 use crate::tables::celt as t;
@@ -32,9 +36,13 @@ const LARGEST: f32 = 256.0;
 /// The state of a CELT encoder between frames.
 #[derive(Clone, Debug)]
 pub(crate) struct Encoder {
-    /// Per channel, the pre-emphasized samples that the next frame starts
-    /// with, then room for the frame's own.
-    signal: Box<[[f32; DELAY + FRAME]; 2]>,
+    /// Per channel, the pre-emphasized samples before the next frame's window
+    /// and those that it starts with, then room for the frame's own.
+    signal: Box<[[f32; HISTORY + DELAY + FRAME]; 2]>,
+    /// Per channel, the window's samples after the pre-filter, and the filter
+    /// of the last frame.
+    filtered: Box<[[f32; WINDOW]; 2]>,
+    filter: PostFilter,
     /// The pre-emphasis filter's state: each channel's last sample.
     last: [f32; 2],
     /// The energies as the decoder holds them.
@@ -56,7 +64,9 @@ struct Scratch {
 impl Default for Encoder {
     fn default() -> Self {
         Self {
-            signal: Box::new([[0.0; DELAY + FRAME]; 2]),
+            signal: Box::new([[0.0; HISTORY + DELAY + FRAME]; 2]),
+            filtered: Box::new([[0.0; WINDOW]; 2]),
+            filter: PostFilter::default(),
             last: [0.0; 2],
             energy: [[0.0; BANDS]; 2],
             coded_before: 0,
@@ -88,11 +98,9 @@ impl Encoder {
         for c in 0..channels.min(2) {
             let samples = pcm.iter().skip(c).step_by(channels);
             self.push(c, samples.copied());
-            let window = self
-                .signal
-                .get(c)
-                .and_then(|signal| signal.get(..FRAME + OVERLAP))
-                .unwrap_or(&[]);
+        }
+        let filter = self.filter_window(channels);
+        for (c, window) in self.filtered.iter().enumerate().take(channels) {
             silence &= window.iter().all(|&v| v == 0.0);
             for (spectrum, size) in [(&mut long, FRAME), (&mut short, SHORT)] {
                 let Spectrum { rows, signal } = spectrum;
@@ -108,6 +116,7 @@ impl Encoder {
         }
 
         let mut decisions = self.decide(coder, stereo, silence);
+        decisions.filter = filter;
         let resolution = analysis::resolution(&long, &short, channels);
         decisions.transient = resolution.transient;
         decisions.tf_change = resolution.tf_change;
@@ -117,6 +126,8 @@ impl Encoder {
         decisions.spread = analysis::spreading(chosen, channels);
         decisions.trim = analysis::trim(chosen, channels);
         decisions.boosts = analysis::boosts(chosen, channels);
+        decisions.allocation.dual_stereo = stereo && analysis::dual_stereo(chosen);
+        decisions.intra = self.first || self.intra(coder, channels, chosen);
         change(&mut decisions);
         let Spectrum {
             rows: [x0, x1],
@@ -148,6 +159,23 @@ impl Encoder {
         self.first = false;
     }
 
+    /// Chooses the frame's pre-filter, and filters its window.
+    fn filter_window(&mut self, channels: usize) -> PostFilter {
+        let [left, right] = &*self.signal;
+        let (Some(left), Some(right)) = (left.first_chunk(), right.first_chunk()) else {
+            return self.filter;
+        };
+        let signals = [left, right];
+        let signals = signals.get(..channels).unwrap_or(&signals);
+        let filter = prefilter::choose(signals, self.filter);
+        for (signal, out) in signals.iter().zip(self.filtered.iter_mut()) {
+            out.copy_within(FRAME.., 0);
+            prefilter::apply(signal, self.filter, filter, out);
+        }
+        self.filter = filter;
+        filter
+    }
+
     /// Takes channel `c`'s next samples through the pre-emphasis (the inverse
     /// of 4.3.7.2), after those that the frame starts with.
     fn push(&mut self, c: usize, samples: impl Iterator<Item = f32>) {
@@ -155,7 +183,7 @@ impl Encoder {
             return;
         };
         signal.copy_within(FRAME.., 0);
-        let new = signal.get_mut(DELAY..).unwrap_or(&mut []);
+        let new = signal.get_mut(HISTORY + DELAY..).unwrap_or(&mut []);
         for (out, sample) in new.iter_mut().zip(samples) {
             let sample = if sample.is_finite() {
                 32768.0 * sample.clamp(-LARGEST, LARGEST)
@@ -167,10 +195,26 @@ impl Encoder {
         }
     }
 
+    /// Whether the coarse energies take fewer bits without the prediction from
+    /// the last frame (5.3.3).
+    fn intra(&self, coder: &RangeEncoder, channels: usize, spectrum: &Spectrum) -> bool {
+        let bands = Bands {
+            start: 0,
+            end: BANDS,
+        };
+        let [predicted, alone] = [false, true].map(|intra| {
+            let mut coder = coder.clone();
+            let mut energy = self.energy;
+            let coded = energy.get_mut(..channels).unwrap_or(&mut []);
+            code_coarse(&mut coder, bands, LM, intra, &spectrum.signal.energy, coded);
+            coder.tell_frac()
+        });
+        alone < predicted
+    }
+
     /// The frame's decisions, which look at nothing but the bit rate, the
     /// last frame's allocation and whether there is any signal.
     fn decide(&self, coder: &RangeEncoder, stereo: bool, silence: bool) -> Decisions {
-        use crate::coder::Coder as _;
         Decisions {
             silence,
             intra: self.first,
@@ -289,6 +333,11 @@ mod tests {
     fn any_decisions(rng: &mut Rng, d: &mut Decisions) {
         *d = Decisions {
             silence: rng.below(20) == 0,
+            filter: PostFilter {
+                period: 15 + rng.below(1008) as usize,
+                gain: 0.093_75 * rng.below(9) as f32,
+                tapset: rng.below(3) as usize,
+            },
             transient: rng.below(2) == 0,
             intra: rng.below(2) == 0,
             tf_change: core::array::from_fn(|_| rng.below(3) == 0),
