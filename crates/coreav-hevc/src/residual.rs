@@ -323,6 +323,14 @@ fn decode_block(
                 .ok_or(Error::InvalidData("residual_output"))? =
                 levels.get(position).copied().unwrap_or(0);
         }
+        core::hint::black_box(&mut *output);
+        for position in significant_positions(significance) {
+            let (x, y) = coefficient_scan.coordinate(position)?;
+            *output
+                .get_mut((gy * 4 + y) * side + gx * 4 + x)
+                .ok_or(Error::InvalidData("residual_output"))? =
+                levels.get(position).copied().unwrap_or(0);
+        }
     }
     Ok(Decoded {
         transform_skip,
