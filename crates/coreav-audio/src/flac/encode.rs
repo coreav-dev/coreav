@@ -5,7 +5,8 @@ use std::io::Write;
 
 const BLOCK: usize = 4096;
 
-/// The RFC 9639 speaker mask for one to eight channels, or `None` otherwise.
+/// The RFC 9639 speaker mask for one to eight channels that state none, or
+/// `None` otherwise.
 pub fn channel_mask(channels: u16) -> Option<u32> {
     match channels {
         1..=8 => Some(crate::convert::default_mask(channels)),
@@ -14,6 +15,9 @@ pub fn channel_mask(channels: u16) -> Option<u32> {
 }
 
 /// A bounded native FLAC writer for signed 16-bit or packed 24-bit PCM.
+/// The file states the speakers of five and six channels, which readers
+/// take for back or side ones, and any others [`channel_mask`] does not give
+/// (RFC 9639 8.6.2).
 /// Call `finish` to flush the tail and obtain the completed file header.
 pub struct FlacSink<W: Write> {
     out: W,
@@ -79,7 +83,10 @@ impl<W: Write> Sink for FlacSink<W> {
         {
             return Err(Error::Unsupported("FLAC encoder sample format"));
         }
-        if channel_mask(format.channels) != Some(format.channel_mask) {
+        if channel_mask(format.channels).is_none()
+            || format.channel_mask >> 18 != 0
+            || format.channel_mask.count_ones() != u32::from(format.channels)
+        {
             return Err(Error::Unsupported("FLAC encoder speaker layout"));
         }
         crate::limits::check_channels(usize::from(format.channels), self.limits.max_channels)?;
@@ -255,7 +262,8 @@ impl Stream {
 }
 
 fn header(format: &OutputFormat, samples: u64, min: u32, max: u32, md5: [u8; 16]) -> Vec<u8> {
-    let needs_mask = matches!(format.channels, 5 | 6);
+    let needs_mask = matches!(format.channels, 5 | 6)
+        || channel_mask(format.channels) != Some(format.channel_mask);
     let mut bytes = b"fLaC".to_vec();
     bytes.extend_from_slice(&[if needs_mask { 0 } else { 0x80 }, 0, 0, 34]);
     bytes.extend_from_slice(&(BLOCK as u16).to_be_bytes());

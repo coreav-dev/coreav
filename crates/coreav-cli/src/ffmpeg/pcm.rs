@@ -226,25 +226,13 @@ pub(super) fn plan(
             Some("5.1(side)") => 0x60F,
             Some("6.1") => 0x70F,
             Some("7.1") => 0x63F,
-            _ => {
-                return Err(Refusal::not_native(
-                    "a speaker layout not represented by the native audio writer",
-                ));
-            }
+            _ => super::speaker_mask(report, *index).ok_or_else(|| {
+                Refusal::not_native("a speaker layout not represented by the native audio writer")
+            })?,
         };
         if i64::from(mask.count_ones()) != super::int(stream, "channels") {
             return Err(Refusal::not_native(
                 "an inconsistent speaker layout for native audio output",
-            ));
-        }
-        if flac
-            && u16::try_from(super::int(stream, "channels"))
-                .ok()
-                .and_then(coreav_audio::flac::encode::channel_mask)
-                != Some(mask)
-        {
-            return Err(Refusal::not_native(
-                "a speaker layout outside the FLAC channel order",
             ));
         }
         Some(mask)

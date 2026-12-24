@@ -158,6 +158,43 @@ fn escaped_and_five_bit_files_decode_completely_with_the_independent_oracle() {
     }
 }
 
+/// RFC 9639 section 8.6.2: a file states the speakers its channel count does
+/// not give.
+#[test]
+fn speakers_other_than_the_channel_counts_are_stated() {
+    for (channels, mask, stated) in [
+        (2, 0xC, true),
+        (3, 0x7, false),
+        (3, 0xB, true),
+        (4, 0x33, false),
+        (4, 0x107, true),
+        (5, 0x607, true),
+        (6, 0x60F, true),
+        (7, 0x13F, true),
+        (8, 0x63F, false),
+        (8, 0x2_D033, true),
+    ] {
+        let samples: Vec<u8> = (0..4097 * usize::from(channels) * 2)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let format = OutputFormat {
+            channel_mask: mask,
+            ..format(channels, 16, 48000)
+        };
+        let mut bytes = Vec::new();
+        let mut sink = FlacSink::new(&mut bytes, Limits::default());
+        sink.start(&format).unwrap();
+        sink.write(&samples).unwrap();
+        let header = sink.finish().unwrap();
+        bytes[..header.len()].copy_from_slice(&header);
+        let read = coreav_audio::flac::channel_mask(&bytes);
+        assert_eq!(read, stated.then_some(mask), "{channels} {mask:#x}");
+        let decoded = support::decode_raw(&bytes).unwrap();
+        assert_eq!(decoded.samples, 4097);
+        assert_eq!(decoded.md5, support::md5(&samples));
+    }
+}
+
 #[test]
 fn back_surround_layouts_have_an_explicit_rfc_channel_mask() {
     for (channels, field) in [
@@ -277,22 +314,12 @@ fn unsupported_formats_and_output_failures_are_not_successes() {
     for format in [
         OutputFormat {
             channels: 3,
-            channel_mask: 0xB,
+            channel_mask: 0x3,
             ..ordinary
         },
         OutputFormat {
-            channels: 4,
-            channel_mask: 0x107,
-            ..ordinary
-        },
-        OutputFormat {
-            channels: 5,
-            channel_mask: 0x607,
-            ..ordinary
-        },
-        OutputFormat {
-            channels: 6,
-            channel_mask: 0x60F,
+            channels: 3,
+            channel_mask: 0x4_0003,
             ..ordinary
         },
         OutputFormat {

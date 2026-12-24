@@ -608,7 +608,9 @@ fn report<S: Source>(
             }
         }
     };
-    let layout = layout(info.channels, mask, reader)?;
+    let layout = names::flac_layout(info.channels, mask)
+        .ok_or(Failure::Invalid("FLAC channel count"))
+        .and_then(|layout| reader.text(&layout))?;
     let filename = reader.text(name)?;
     let mut entries: Entries = Vec::new();
     reader.reserve(&mut entries, 30, false)?;
@@ -728,92 +730,6 @@ fn report<S: Source>(
         format_tags: tags,
         ..Report::default()
     })
-}
-
-fn layout<S: Source>(
-    channels: u32,
-    mask: Option<u32>,
-    reader: &mut Reader<'_, S>,
-) -> Result<String, Failure> {
-    let mask = mask.filter(|m| m.count_ones() == channels);
-    let default = match channels {
-        1 => "mono",
-        2 => "stereo",
-        3 => "3.0",
-        4 => "quad",
-        5 => "5.0(side)",
-        6 => "5.1(side)",
-        7 => "6.1",
-        _ => "7.1",
-    };
-    let Some(mask) = mask else {
-        return reader.text(default);
-    };
-    let named = match mask {
-        0x4 => Some("mono"),
-        0x3 => Some("stereo"),
-        0xb => Some("2.1"),
-        0x7 => Some("3.0"),
-        0x103 => Some("3.0(back)"),
-        0x107 => Some("4.0"),
-        0x33 => Some("quad"),
-        0x603 => Some("quad(side)"),
-        0xf => Some("3.1"),
-        0x37 => Some("5.0"),
-        0x607 => Some("5.0(side)"),
-        0x10f => Some("4.1"),
-        0x3f => Some("5.1"),
-        0x60f => Some("5.1(side)"),
-        0x707 => Some("6.0"),
-        0x6c3 => Some("6.0(front)"),
-        0x500f => Some("3.1.2"),
-        0x137 => Some("hexagonal"),
-        0x70f => Some("6.1"),
-        0x13f => Some("6.1(back)"),
-        0x6cb => Some("6.1(front)"),
-        0x637 => Some("7.0"),
-        0x6c7 => Some("7.0(front)"),
-        0x63f => Some("7.1"),
-        0xff => Some("7.1(wide)"),
-        0x6cf => Some("7.1(wide-side)"),
-        0x560f => Some("5.1.2"),
-        0x503f => Some("5.1.2(back)"),
-        0x737 => Some("octagonal"),
-        0x2d033 => Some("cube"),
-        _ => None,
-    };
-    if let Some(named) = named {
-        return reader.text(named);
-    }
-    let mut text = reader.text(&format!("{channels} channels ("))?;
-    reader.charge(128, false)?;
-    let old_capacity = text.capacity();
-    text.try_reserve_exact(128)
-        .map_err(|_| limit(LimitKind::RetainedBytes, reader.offset))?;
-    reader.charge(
-        text.capacity()
-            .saturating_sub(old_capacity)
-            .saturating_sub(128),
-        false,
-    )?;
-    let mut first = true;
-    for (bit, name) in [
-        "FL", "FR", "FC", "LFE", "BL", "BR", "FLC", "FRC", "BC", "SL", "SR", "TC", "TFL", "TFC",
-        "TFR", "TBL", "TBC", "TBR",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        if mask & (1 << bit) != 0 {
-            if !first {
-                text.push('+');
-            }
-            text.push_str(name);
-            first = false;
-        }
-    }
-    text.push(')');
-    Ok(text)
 }
 
 fn limit(kind: LimitKind, offset: u64) -> Failure {

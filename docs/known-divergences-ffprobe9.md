@@ -15,6 +15,14 @@ A generated stereo 48 kHz WAVE file uses PCM subtype bytes `01000000000010008000
 
 RIFX and a truncated WAVE payload ending inside an interleaved sample frame remain on fallback. Their probing semantics are not covered by this exception.
 
+## FLAC speakers stated in MP4
+
+[RFC 9639 section 8.6.2](https://www.rfc-editor.org/rfc/rfc9639.html#section-8.6.2) lets a `WAVEFORMATEXTENSIBLE_CHANNEL_MASK` comment replace the default speakers of the channel count in section 9.1.3. [Encapsulation of FLAC in ISO Base Media File Format](https://github.com/xiph/flac/blob/master/doc/isoflac.txt), section 3.3.2, stores the stream's metadata blocks, comments included, in the `dfLa` box.
+
+Three FLAC channels in MP4 whose `dfLa` box states the mask `0xb` are front left, front right and low frequency. `coreav ffprobe` prints the `channel_layout` `2.1`, and WAV and FLAC output from `coreav ffmpeg` states `0xb`. The pinned FFmpeg 9.0.2 prints `3.0` and writes the default mask `0x7`, which plays the low-frequency channel at the front centre. The samples are equal. FFmpeg does read the same comment in Matroska and in FLAC files, and its own MP4 output leaves it out.
+
+`speakers_stated_in_mp4_count` in [`speaker_layouts.rs`](../crates/coreav-cli/tests/speaker_layouts.rs) binds both answers for five masks, the mask that the WAV header holds and the samples. A mask that names another number of speakers, or ones that WAV does not define, is no exception: both programs take the default.
+
 ## AV1 codec-string colour and chroma
 
 The [AV1 ISOBMFF binding section 5](https://aomediacodec.github.io/av1-isobmff/#codecsparam)

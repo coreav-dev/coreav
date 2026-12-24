@@ -413,66 +413,12 @@ fn info<S: Source>(
 }
 
 fn layout(mask: u32) -> Result<Value, Failure> {
-    let name = match mask {
-        0 => return Ok(Value::Unset("unknown")),
-        0x4 => "mono",
-        0x3 => "stereo",
-        0xb => "2.1",
-        0x7 => "3.0",
-        0x103 => "3.0(back)",
-        0x107 => "4.0",
-        0x33 => "quad",
-        0x603 => "quad(side)",
-        0xf => "3.1",
-        0x37 => "5.0",
-        0x607 => "5.0(side)",
-        0x10f => "4.1",
-        0x3f => "5.1",
-        0x60f => "5.1(side)",
-        0x707 => "6.0",
-        0x6c3 => "6.0(front)",
-        0x500f => "3.1.2",
-        0x137 => "hexagonal",
-        0x13f => "6.1(back)",
-        0x70f => "6.1",
-        0x6cb => "6.1(front)",
-        0x637 => "7.0",
-        0x6c7 => "7.0(front)",
-        0x63f => "7.1",
-        0xff => "7.1(wide)",
-        0x6cf => "7.1(wide-side)",
-        0x560f => "5.1.2",
-        0x503f => "5.1.2(back)",
-        0x737 => "octagonal",
-        0x2d033 => "cube",
-        0x2d60f => "5.1.4",
-        0x563f => "7.1.2",
-        0x2d63f => "7.1.4",
-        0x2d6ff => "9.1.4",
-        _ => {
-            if mask & !0x3ffff != 0 {
-                return Err(unsupported("WAVE speaker mask"));
-            }
-            let mut text = format!("{} channels (", mask.count_ones());
-            for (bit, name) in [
-                "FL", "FR", "FC", "LFE", "BL", "BR", "FLC", "FRC", "BC", "SL", "SR", "TC", "TFL",
-                "TFC", "TFR", "TBL", "TBC", "TBR",
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                if mask & (1 << bit) != 0 {
-                    if !text.ends_with('(') {
-                        text.push('+');
-                    }
-                    text.push_str(name);
-                }
-            }
-            text.push(')');
-            return Ok(s(text));
-        }
-    };
-    Ok(s(name))
+    if mask == 0 {
+        return Ok(Value::Unset("unknown"));
+    }
+    names::mask_layout(mask)
+        .map(s)
+        .ok_or_else(|| unsupported("WAVE speaker mask"))
 }
 
 pub(super) fn probe<S: Source>(

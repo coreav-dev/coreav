@@ -2621,49 +2621,36 @@ fn audio_entries(e: &mut Entries, track: &Track, info: &Info, name: Option<&str>
 
 /// The channel layout a decoder reports, by codec, found black box: what
 /// the AC-3 header or the AAC configuration states, the Vorbis channel
-/// orders for Vorbis, Opus (mapping family 1) and FLAC, and none for PCM,
-/// whose decoders leave the order unspecified.
-fn channel_layout(track: &Track, info: &Info, channels: u64) -> Option<&'static str> {
-    let vorbis_order = |n: u64| -> Option<&'static str> {
-        Some(match n {
-            1 => "mono",
-            2 => "stereo",
-            3 => "3.0",
-            4 => "quad",
-            5 => "5.0",
-            6 => "5.1",
-            7 => "6.1",
-            8 => "7.1",
-            _ => return None,
-        })
-    };
-    match track.codec {
+/// orders for Vorbis and Opus (mapping family 1), the speakers FLAC states
+/// for more than two channels, and none for PCM, whose decoders leave the
+/// order unspecified.
+fn channel_layout(track: &Track, info: &Info, channels: u64) -> Option<String> {
+    let private = track.codec_private.as_deref();
+    let count = u32::try_from(channels).ok();
+    let name = match track.codec {
         Codec::Pcm | Codec::Other => None,
         Codec::Ac3 | Codec::Eac3 => audio::ac3_layout(&info.first),
-        Codec::Aac => match track.codec_private.as_deref() {
+        Codec::Aac => match private {
             // channelConfiguration: 4 bits after the object type (5) and
             // the sampling frequency index (4).
             Some(asc) if asc.len() >= 2 => {
                 let config = (asc.get(1).copied().unwrap_or(0) >> 3) & 0x0F;
                 names::aac_layout(config).filter(|_| config <= 6)
             }
-            _ => u32::try_from(channels).ok().and_then(names::default_layout),
+            _ => count.and_then(names::default_layout),
         },
-        Codec::Opus => {
-            let family = track
-                .codec_private
-                .as_deref()
-                .and_then(|h| h.get(18))
-                .copied();
-            match family {
-                Some(0) | None if channels <= 2 => vorbis_order(channels),
-                Some(1) => vorbis_order(channels),
-                _ => None,
-            }
+        Codec::Opus => names::opus_layout(channels, private.and_then(|head| head.get(18)).copied()),
+        Codec::Vorbis => names::vorbis_layout(channels),
+        Codec::Alac => count.and_then(names::alac_layout),
+        Codec::Flac => {
+            let stated = private
+                .filter(|_| channels > 2)
+                .and_then(coreav_audio::flac::channel_mask);
+            return count.and_then(|count| names::flac_layout(count, stated));
         }
-        Codec::Vorbis | Codec::Flac => vorbis_order(channels),
-        _ => u32::try_from(channels).ok().and_then(names::default_layout),
-    }
+        _ => count.and_then(names::default_layout),
+    };
+    name.map(str::to_owned)
 }
 
 /// `bitDepth` of an `ALACSpecificConfig` (the Apple Lossless format: 4
