@@ -12,6 +12,7 @@ use coreav_thumbnail::ThumbnailOptions;
 use coreav_transcode::PixelFormat;
 use coreav_transcode::aac;
 use coreav_transcode::encoder::{MAX_BITRATE, MAX_THREADS, PRESETS};
+use coreav_transcode::mp3;
 use coreav_worker::opus::{MAX_BITRATE as MAX_OPUS_BITRATE, MIN_BITRATE};
 
 use super::args::{AudioEncoder, Codec, Command, Encoding};
@@ -66,6 +67,24 @@ pub(super) fn bits(text: &str) -> Option<u128> {
     let digits: u128 = format!("{whole}{fraction}").parse().ok()?;
     let ten = 10u128.checked_pow(u32::try_from(fraction.len()).ok()?)?;
     Some(digits.checked_mul(scale)? / ten)
+}
+
+/// The MP3 rate control of `-q:a` (`quality`), or else of `-b:a`.
+pub(super) fn mp3_mode(quality: Option<&str>, bitrate: Option<u32>) -> Result<mp3::Mode, Refusal> {
+    let Some(text) = quality else {
+        return Ok(mp3::Mode::Constant(bitrate));
+    };
+    text.parse::<f32>()
+        .ok()
+        .filter(|q| (0.0..=9.0).contains(q))
+        .map(mp3::Mode::Quality)
+        .ok_or_else(|| {
+            Refusal::NotNative(NotNative::option(
+                "-q:a",
+                Some(text),
+                "an MP3 quality outside the native numeric range 0 to 9",
+            ))
+        })
 }
 
 /// Checks explicitly named encoders before reading the input.
@@ -147,13 +166,16 @@ pub fn request(
         audio_quality,
         video_quality: _,
     } = &command.encoding;
-    if audio_quality.is_some() {
+    if audio_quality.is_some() && *audio_encoder != Some(AudioEncoder::Libmp3lame) {
         return Err(Refusal::not_native(
             "audio quality options beside video encoding",
         ));
     }
-    let (opus, aac) = match (audio_encoder, audio.as_slice()) {
-        (None, _) => (None, None),
+    let mut opus = None;
+    let mut aac = None;
+    let mut mp3 = None;
+    match (audio_encoder, audio.as_slice()) {
+        (None, _) => {}
         (Some(encoder), [stream]) => {
             let stream = Some(*stream);
             let (range, why) = match encoder {
@@ -165,22 +187,27 @@ pub fn request(
                     aac::MIN_BITRATE..=aac::MAX_BITRATE,
                     "the AAC bit rate must be from 16k to 512k bits a second",
                 ),
-                AudioEncoder::Libmp3lame => {
-                    return Err(Refusal::not_native("MP3 encoding beside video"));
-                }
+                AudioEncoder::Libmp3lame => (
+                    mp3::MIN_BITRATE..=mp3::MAX_BITRATE,
+                    "the MP3 bit rate must be from 8k to 320k bits a second",
+                ),
             };
             let bitrate = match audio_bitrate {
                 None => None,
                 Some(text) => match bits(text).and_then(|b| u32::try_from(b).ok()) {
-                    Some(b) if range.contains(&b) => Some(b),
+                    // `-q:a` decides, and the bit rate is not used.
+                    Some(b) if audio_quality.is_some() || range.contains(&b) => Some(b),
                     _ => return Err(refused("-b:a", text, why)),
                 },
             };
             match encoder {
-                AudioEncoder::Libopus => (Some(transcode::OpusRequest { stream, bitrate }), None),
-                AudioEncoder::Aac => (None, Some(transcode::AacRequest { stream, bitrate })),
+                AudioEncoder::Libopus => opus = Some(transcode::OpusRequest { stream, bitrate }),
+                AudioEncoder::Aac => aac = Some(transcode::AacRequest { stream, bitrate }),
                 AudioEncoder::Libmp3lame => {
-                    return Err(Refusal::not_native("MP3 encoding beside video"));
+                    mp3 = Some(mp3::Mp3Audio {
+                        stream,
+                        mode: mp3_mode(audio_quality.as_deref(), bitrate)?,
+                    });
                 }
             }
         }
@@ -188,10 +215,10 @@ pub fn request(
             return Err(Refusal::not_native(match encoder {
                 AudioEncoder::Libopus => "encoding other than one audio stream with libopus",
                 AudioEncoder::Aac => "encoding other than one audio stream with aac",
-                AudioEncoder::Libmp3lame => "MP3 encoding beside video",
+                AudioEncoder::Libmp3lame => "encoding other than one audio stream with libmp3lame",
             }));
         }
-    };
+    }
     if let (Some(_), Some(rate)) = (crf, bitrate) {
         return Err(refused(
             "-b:v",
@@ -316,6 +343,7 @@ pub fn request(
         left_out_covers: left_out_covers.clone(),
         opus,
         aac,
+        mp3,
         aac_mp4_tail: true,
         limit: match (command.frames.limit, command.duration) {
             (Some(frames), _) => Some(coreav_transcode::OutputLimit::Frames(frames)),
