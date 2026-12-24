@@ -1,5 +1,7 @@
 #![no_main]
-use coreav_kernels_hevc::{BitDepth, BlockMut, BlockSize, Component, IntraMode, IntraPrediction};
+use coreav_kernels_hevc::{
+    BitDepth, BlockMut, BlockSize, Component, IntraMode, IntraPrediction, IntraReferences,
+};
 
 libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     if data.len() < 8 {
@@ -38,6 +40,18 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
             }
         })
         .collect();
+    let mut gathered = IntraReferences::new(depth);
+    for run in references.chunk_by(|a, b| a.is_some() == b.is_some()) {
+        let mut samples: Vec<_> = run.iter().copied().flatten().collect();
+        if samples.is_empty() {
+            gathered.missing(run.len()).unwrap();
+        } else if samples[0] & 1 == 0 {
+            gathered.row(&samples).unwrap();
+        } else {
+            samples.reverse();
+            gathered.column(&samples, 1, run.len()).unwrap();
+        }
+    }
     let stride = n + usize::from(data[2] % 4);
     let offset = usize::from(data[3] % 7);
     let extent = stride * (n - 1) + n;
@@ -45,7 +59,7 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     let mut expected = actual.clone();
     let result = coreav_kernels_hevc::predict_intra(
         config,
-        &references,
+        &gathered,
         BlockMut::new(
             &mut actual[offset..offset + extent],
             stride,
