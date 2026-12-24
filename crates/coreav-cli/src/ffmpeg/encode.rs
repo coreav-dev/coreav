@@ -748,7 +748,7 @@ fn evenly_spaced(mut pts: Vec<i64>) -> bool {
 /// `-fps_mode passthrough`, and a video stream the pipeline would not
 /// encode; the copied audio the MP4 writer would fail on after the encode;
 /// and, for Matroska output, copied audio the writer cannot map.
-fn check_source(
+pub(super) fn check_source(
     command: &Command,
     video: usize,
     audio: &[usize],

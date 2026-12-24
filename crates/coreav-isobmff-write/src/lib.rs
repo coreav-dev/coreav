@@ -384,7 +384,7 @@ pub struct RemuxInputsOptions {
     /// As [`RemuxOptions::timecodes`].
     pub timecodes: Vec<StreamTimecode>,
     /// The output's movie timescale, a multiple of input zero's, instead of
-    /// input zero's. The other inputs may have either. The output may still
+    /// input zero's; the other inputs' must divide it. The output may still
     /// need a multiple of it; one above 2^31 - 1, which FFmpeg reads as
     /// negative, is then refused.
     pub movie_timescale: Option<u32>,

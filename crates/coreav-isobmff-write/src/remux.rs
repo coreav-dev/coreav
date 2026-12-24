@@ -354,7 +354,7 @@ fn remux<S: Source, R: Source, W: Write>(
         let other = probe(&mut *source, limits, allowlist)?;
         if other.compressed
             || other.has_fragments()
-            || (other.timescale != movie.timescale && other.timescale != clock)
+            || clock.checked_rem(other.timescale) != Some(0)
         {
             return Err(unsupported(
                 "multiple-input remux needs unfragmented sources with equal movie timescales",
@@ -785,11 +785,11 @@ fn remux<S: Source, R: Source, W: Write>(
         return Err(unsupported("a movie timescale above 31 bits").into());
     }
     muxer.set_movie_timescale(movie_timescale)?;
-    if movie_timescale != movie.timescale && !movie.has_fragments() {
+    if !movie.has_fragments() {
         // The declared track durations, set in the source's movie ticks.
         for (index, k) in kept.iter().enumerate() {
             let factor = movie_timescale / movie_of(k)?.timescale.max(1);
-            if let Some(declared) = k.declared {
+            if let Some(declared) = k.declared.filter(|_| factor != 1) {
                 let scaled = declared
                     .checked_mul(u64::from(factor))
                     .ok_or_else(overflow)?;
