@@ -113,17 +113,21 @@ impl Tile {
         t::forward_blocks::<8, 4>(&source.0, &self.0, ORIGIN, STRIDE)
     }
     /// Codes every luma block of an inter prediction as [`Tile::code`] does,
-    /// by block index `k`.
-    fn code_luma(&mut self, source: &Self, quant: &t::Quant) -> Result<[[i32; 16]; 16]> {
+    /// into `out` by block index `k`.
+    fn code_luma(
+        &mut self,
+        source: &Self,
+        quant: &t::Quant,
+        out: &mut [[i32; 16]; 16],
+    ) -> Result<()> {
         let blocks = self.forward_luma(source)?;
-        let mut out = [[0; 16]; 16];
         for (k, levels) in out.iter_mut().enumerate() {
             let (x, y) = xy(k);
             let block = blocks.get(y / 4 * 4 + x / 4).ok_or(Error::Internal)?;
             *levels = quant.levels(block, false);
             self.reconstruct(x, y, levels, quant, None)?;
         }
-        Ok(out)
+        Ok(())
     }
     fn reconstruct(
         &mut self,
@@ -1665,32 +1669,71 @@ impl Decision<'_> {
         Ok(candidate)
     }
 
-    /// Scores `candidate`, or gives it the largest cost when it costs more
-    /// than the best of `ceiling`, without checking that a losing candidate
-    /// may be coded.
-    fn score(&self, candidate: &mut Candidate, choice: u8, ceiling: Option<Ceiling>) -> Result<()> {
-        #[cfg(test)]
-        if candidate.inter.is_none() {
-            tests::INTRA_PAIRS.with(|count| count.set(count.get() + 1));
+    fn luma_error(&self, luma: &Luma) -> Result<u64> {
+        luma.tile.error(self.source, 0, 0, 16)
+    }
+
+    fn chroma_error(&self, chroma: &Chroma) -> Result<u64> {
+        let mut error = 0;
+        for (tile, source) in chroma.tiles.iter().zip(self.csources) {
+            error += tile.error(source, 0, 0, 8)?;
         }
-        let mut distortion = candidate.luma.tile.error(self.source, 0, 0, 16)?;
-        for (tile, source) in candidate.chroma.tiles.iter().zip(self.csources) {
-            distortion += tile.error(source, 0, 0, 8)?;
+        Ok(error)
+    }
+
+    /// Whether `distortion` alone costs more than `ceiling` leaves.
+    fn exceeds(&self, distortion: u64, ceiling: Option<Ceiling>) -> Result<bool> {
+        Ok(match ceiling {
+            Some(ceiling) => self.cost(distortion, 0)? > ceiling.residual(),
+            None => false,
+        })
+    }
+
+    /// Scores `candidate` as [`Decision::score_with`] does, measuring its
+    /// distortion.
+    fn score(&self, candidate: &mut Candidate, choice: u8, ceiling: Option<Ceiling>) -> Result<()> {
+        let distortion =
+            self.luma_error(&candidate.luma)? + self.chroma_error(&candidate.chroma)?;
+        self.score_with(candidate, distortion, choice, ceiling)
+    }
+
+    /// Scores `candidate`, whose reconstruction differs from the source by
+    /// `distortion`, or gives it the largest cost when it costs more than the
+    /// best of `ceiling`, without checking that a losing candidate may be
+    /// coded.
+    fn score_with(
+        &self,
+        candidate: &mut Candidate,
+        distortion: u64,
+        choice: u8,
+        ceiling: Option<Ceiling>,
+    ) -> Result<()> {
+        #[cfg(test)]
+        {
+            if candidate.inter.is_none() {
+                tests::INTRA_PAIRS.with(|count| count.set(count.get() + 1));
+            }
+            assert_eq!(
+                distortion,
+                self.reference_error(&candidate.luma, &candidate.chroma)
+            );
         }
         let inter = candidate.inter.as_ref();
         if !enabled(Shortcut::LateAdmission) {
             admit(&candidate.luma, &candidate.chroma, inter, self.context)?;
         }
         let ceiling = ceiling.filter(|_| enabled(Shortcut::Pruning));
-        if let Some(ceiling) = ceiling
-            && self.cost(distortion, 0)? > ceiling.residual()
-        {
+        if self.exceeds(distortion, ceiling)? {
             candidate.prune();
             return Ok(());
         }
         let skip = inter.is_some_and(|i| i.skip);
         let intra16 = inter.is_none() && candidate.luma.mode.is_some();
-        let (patterns, nonzero) = summarise(&candidate.luma, &candidate.chroma, intra16);
+        let (patterns, nonzero) = if skip {
+            ((0, 0), 0)
+        } else {
+            summarise(&candidate.luma, &candidate.chroma, intra16)
+        };
         if let Some(ceiling) = ceiling
             && self.cost(distortion, sign_rate(nonzero))? > ceiling.residual()
         {
@@ -1943,17 +1986,23 @@ impl Decision<'_> {
             (usize::MAX, (order(16), order(8)))
         };
         let mut chromas: [Option<Chroma>; 4] = [None, None, None, None];
+        let mut chroma_errors = [0; 4];
         let mut filled = 0;
         for &(_, mode) in chroma_ranks.iter().filter(|r| **r != UNRANKED) {
             if filled == limit {
                 break;
             }
-            let Some(slot) = chromas.get_mut(filled) else {
+            let (Some(slot), Some(error)) =
+                (chromas.get_mut(filled), chroma_errors.get_mut(filled))
+            else {
                 break;
             };
             let chroma = slot.get_or_insert_with(Chroma::empty);
             match chroma.intra(cbases, self.csources, a, mode, t::chroma_qp(self.qp)) {
-                Ok(()) => filled += 1,
+                Ok(()) => {
+                    *error = self.chroma_error(chroma)?;
+                    filled += 1;
+                }
                 Err(Error::Coefficient) => *slot = None,
                 Err(err) => return Err(err),
             }
@@ -1994,13 +2043,20 @@ impl Decision<'_> {
             if choice != 4 {
                 sixteens += 1;
             }
-            for chroma in chromas.iter().flatten() {
+            let luma_error = self.luma_error(&luma)?;
+            for (chroma, chroma_error) in chromas.iter().flatten().zip(chroma_errors) {
                 let ceiling = ceiling(slots, floor);
+                let distortion = luma_error + chroma_error;
+                if enabled(Shortcut::Pruning) && self.exceeds(distortion, ceiling)? {
+                    #[cfg(test)]
+                    self.assert_loses(&luma, chroma, ceiling);
+                    continue;
+                }
                 let slot = slots.trial();
                 slot.luma.clone_from(&luma);
                 slot.chroma.clone_from(chroma);
                 slot.inter = None;
-                match self.score(slot, choice, ceiling) {
+                match self.score_with(slot, distortion, choice, ceiling) {
                     Ok(()) => slots.keep(),
                     Err(Error::Coefficient | Error::Syntax) => continue,
                     Err(Error::MacroblockLimit) => {
@@ -2596,7 +2652,33 @@ fn code(e: &Encoder, jobs: Vec<Job<'_>>, encoded: &mut Vec<EncodedPicture>) -> R
 mod tests {
     use super::*;
 
+    impl Decision<'_> {
+        /// The squared error of the three planes, sample by sample.
+        pub(super) fn reference_error(&self, luma: &Luma, chroma: &Chroma) -> u64 {
+            let plane = |tile: &Tile, source: &Tile, n: usize| -> u64 {
+                (0..n * n)
+                    .map(|i| Tile::at(i % n, i / n))
+                    .map(|at| u64::from(tile.0[at].abs_diff(source.0[at])).pow(2))
+                    .sum()
+            };
+            plane(&luma.tile, self.source, 16)
+                + plane(&chroma.tiles[0], &self.csources[0], 8)
+                + plane(&chroma.tiles[1], &self.csources[1], 8)
+        }
+
+        /// Checks that an intra pair dropped before it was scored costs more
+        /// than the best candidate.
+        pub(super) fn assert_loses(&self, luma: &Luma, chroma: &Chroma, ceiling: Option<Ceiling>) {
+            DROPPED.with(|count| count.set(count.get() + 1));
+            let patterns = summarise(luma, chroma, luma.mode.is_some()).0;
+            let (rate, _) = self.rate(luma, chroma, None, patterns).unwrap();
+            let cost = self.cost(self.reference_error(luma, chroma), rate).unwrap();
+            assert!(cost > ceiling.unwrap().best);
+        }
+    }
+
     std::thread_local! {
+        pub(super) static DROPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static INTRA_PAIRS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static DISABLED: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
         pub(super) static PRUNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -3209,6 +3291,56 @@ mod tests {
             }
         }
         out
+    }
+
+    /// Slopes at a coarse quantiser, where a prediction that misses them keeps
+    /// its error. The check of each pair is [`Decision::assert_loses`].
+    #[test]
+    fn intra_pairs_dropped_for_their_error_alone_would_have_lost() {
+        DROPPED.with(|count| count.set(0));
+        let (width, height) = (64, 64);
+        let mut state = 0x1234_5677;
+        for qp in [28, 34, 40, 46] {
+            let settings = crate::Settings {
+                width,
+                height,
+                frame_rate: Default::default(),
+                sample_aspect_ratio: Default::default(),
+                rate_mode: crate::RateMode::FixedQp(qp),
+                deblocking: Deblocking::Enabled,
+                gop: crate::Gop::AllIntra,
+                colour: crate::Colour {
+                    full_range: false,
+                    primaries: 1,
+                    transfer: 1,
+                    matrix: 1,
+                    chroma_location: 0,
+                },
+            };
+            let mut encoder = Encoder::with_threads(settings, crate::Limits::default(), 1).unwrap();
+            for _ in 0..24 {
+                let [y, cb, cr] = [1, 2, 2].map(|scale| {
+                    let mut next = |n: u32| (xorshift(&mut state) % n) as i32;
+                    let (dx, dy, start) = (next(17) - 8, next(17) - 8, next(256));
+                    let width = width / scale;
+                    (0..width * height / scale)
+                        .map(|p| {
+                            let (x, y) = ((p % width) as i32, (p / width) as i32);
+                            (start + (x * dx + y * dy) / 4).rem_euclid(256) as u8
+                        })
+                        .collect::<Vec<_>>()
+                });
+                encoder
+                    .encode(Picture {
+                        y: Plane::new(&y, width, width, height).unwrap(),
+                        cb: Plane::new(&cb, width / 2, width / 2, height / 2).unwrap(),
+                        cr: Plane::new(&cr, width / 2, width / 2, height / 2).unwrap(),
+                    })
+                    .unwrap();
+            }
+        }
+        let dropped = DROPPED.with(|count| count.get());
+        assert!(dropped > 100, "{dropped}");
     }
 
     #[test]

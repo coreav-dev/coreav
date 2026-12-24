@@ -506,6 +506,28 @@ The mean wall ratio is 0.967 at one thread and 0.972 at default threads. Streams
 
 Each step runs the step 1 harness two or three times (about 35 minutes each on Actions). The open speed pull request that bundles a fused reconstruction kernel, dispatched intra prediction and a settled-split bound touches the same files as steps 2 and 3; it lands first, and step 2 starts from it.
 
+### Search and candidate bookkeeping
+
+Motion search kept every vector it had scored in a table, looked each new one up, and ranked the best four and the best whole-sample vector. It now keeps only what is read afterwards: the best two vectors, the predictor and the best whole-sample vector. Search patterns are fixed lists of points, and after a move a second list holds the points of the pattern that the last ring did not score. A vector scored twice ranks the same, so the table is not needed. Tests keep the table as the reference and compare both searches.
+
+- In an I picture's decision, and in the fallback of the other types, a pair of a luma and a chroma candidate whose squared error alone costs too much is dropped before it is copied. Each candidate's squared error is summed once instead of once per pair.
+- The levels of an inter candidate are written in place.
+- A skipped macroblock has no levels, so they are neither cleared nor counted.
+
+Streams and reconstructions equal main in all 40 cells at both IDR intervals. Wall time of the reference driver and instructions at one thread, [07a256a7](https://github.com/coreav-dev/coreav/commit/07a256a78fd2208ea7fc05587c660f15779aec6c) against main at `fcca40553`, as the mean over the ten timing cells of the ratio of medians:
+
+| IDR interval | Host | One thread | Default threads | Instructions |
+|---:|---|---:|---:|---:|
+| 250 | AMD EPYC 7763 | 0.927 | 0.944 | 0.918 |
+| 250 | AMD EPYC 9V45 | 0.940 | 0.935 | |
+| 32 | Intel Xeon 8573C | 0.924 | 0.948 | |
+
+| Cell | A-22 | A-28 | B-22 | B-28 | C-22 | C-28 | D-22 | D-28 | E-22 | E-28 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Instructions, interval 250 | −6.3% | −6.3% | −4.5% | −4.5% | −9.9% | −9.0% | −10.6% | −10.2% | −10.2% | −10.8% |
+
+Computing the offset and vector rate of each column and row once per ring was also measured. With it the search change alone took 0.944 of main's instructions instead of 0.940, so it is not built.
+
 ### Multiple reference pictures
 
 A P picture predicts each macroblock partition from any of up to four reference pictures, the first part of step 12.
