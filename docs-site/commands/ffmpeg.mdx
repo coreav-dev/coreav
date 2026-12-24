@@ -100,10 +100,10 @@ Sources laid out as 3.0, quad, 5.0, 5.1, 6.1 or 7.1 are encoded as surround. `-a
 A build with the `native-opus-encoder` Cargo feature accepts the outer flag `--native-opus-encoder` before `ffmpeg`. The feature includes `libopus` and is absent from default and release feature sets.
 
 ```sh
-coreav --native-opus-encoder ffmpeg -i input.mka -c:a libopus -vbr off -b:a 128k output.opus
+coreav --native-opus-encoder ffmpeg -i input.mka -c:a libopus -b:a 128k output.opus
 ```
 
-The flag prefers CoreAV's own encoder for constant bit rates (`-vbr off`) from 64k, in mono or stereo, at 48 kHz and in packets of 20 ms. Any other rate control, rate, channel count or [Opus option](#opus-options) keeps libopus, and so does strict-safe mode. Packet times and trimming are those of libopus's output, and so are packet sizes with libopus 1.6; an older libopus can make packets one byte smaller. The file names `coreav-opus` as its encoder where the container has a tag for it.
+The flag prefers CoreAV's own encoder for bit rates from 64k, with any `-vbr` mode, in mono or stereo, at 48 kHz and in packets of 20 ms. Any other rate, channel count or [Opus option](#opus-options) keeps libopus, and so does strict-safe mode. Packet times and trimming are those of libopus's output. With `-vbr off` packet sizes are too, with libopus 1.6; an older libopus can make packets one byte smaller. With a variable rate, packet sizes and the file's size differ from libopus's. The file names `coreav-opus` as its encoder where the container has a tag for it.
 
 The native encoder is experimental: it does not adapt to the signal yet, so expect lower quality than libopus at the same bit rate. Without the flag, every command keeps libopus. The flag cannot be combined with `--native-h264-encoder`. See the [native Opus encoder design](https://github.com/coreav-dev/coreav/blob/main/docs/design/opus-encoder.md).
 

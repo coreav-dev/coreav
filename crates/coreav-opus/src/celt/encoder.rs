@@ -7,7 +7,7 @@ use super::alloc::Choices;
 use super::analysis::{self, Spectrum};
 use super::bands::Folding;
 use super::energy::{FLOOR, code_coarse};
-use super::frame::{self, Decisions};
+use super::frame::{self, Decisions, Signal};
 use super::mdct;
 use super::prefilter::{self, WINDOW};
 use super::{
@@ -33,6 +33,10 @@ pub(crate) const DELAY: usize = 312;
 /// is: every band's amplitude then stays below the decoder's limit of 2^32.
 const LARGEST: f32 = 256.0;
 
+/// Half a step of 16-bit samples. A frame that stays below it is silent: the
+/// least energies of the bitstream would play noise above it.
+const QUIET: f32 = 0.5 / 32768.0;
+
 /// The state of a CELT encoder between frames.
 #[derive(Clone, Debug)]
 pub(crate) struct Encoder {
@@ -49,9 +53,20 @@ pub(crate) struct Encoder {
     energy: [[f32; BANDS]; 2],
     /// The bands that had shape bits in the last frame.
     coded_before: usize,
-    /// Whether no frame is coded yet.
+    /// Whether no frame is coded yet, and whether the last frame's samples
+    /// were all below [`QUIET`].
     first: bool,
+    quiet: bool,
     scratch: Box<Scratch>,
+}
+
+/// What a frame's samples say before its size is known.
+struct Analysis {
+    long: Spectrum,
+    short: Spectrum,
+    decisions: Decisions,
+    /// [`analysis::demand`], or `None` for silence.
+    demand: Option<f32>,
 }
 
 /// Working buffers; each frame writes what it reads.
@@ -71,6 +86,7 @@ impl Default for Encoder {
             energy: [[0.0; BANDS]; 2],
             coded_before: 0,
             first: true,
+            quiet: true,
             scratch: Box::default(),
         }
     }
@@ -78,30 +94,35 @@ impl Default for Encoder {
 
 impl Encoder {
     /// Codes a frame of interleaved samples, [`FRAME`] for each of
-    /// `channels` (1 or 2), into `coder`.
-    pub(crate) fn encode(&mut self, coder: &mut RangeEncoder, channels: usize, pcm: &[f32]) {
-        self.encode_as(coder, channels, pcm, |_| {});
-    }
-
-    /// [`Self::encode`] with `change` applied to the decisions.
-    fn encode_as(
+    /// `channels` (1 or 2), at a rate of `nominal` bytes a frame. `size` gives
+    /// the frame's own from its demand, or from `None` for silence.
+    pub(crate) fn encode(
         &mut self,
-        coder: &mut RangeEncoder,
         channels: usize,
         pcm: &[f32],
-        change: impl FnOnce(&mut Decisions),
-    ) {
+        nominal: usize,
+        size: impl FnOnce(Option<f32>) -> usize,
+    ) -> RangeEncoder {
+        let analysis = self.analyse(channels, pcm, nominal);
+        let mut coder = RangeEncoder::new(size(analysis.demand));
+        self.code(&mut coder, channels, analysis);
+        coder
+    }
+
+    /// Takes the samples in, and decides all but the energies' prediction.
+    fn analyse(&mut self, channels: usize, pcm: &[f32], nominal: usize) -> Analysis {
         let stereo = channels == 2;
-        let mut long = Spectrum::default();
-        let mut short = Spectrum::default();
-        let mut silence = true;
+        let quiet = !pcm.iter().any(|v| v.abs() >= QUIET);
+        let silence = quiet && self.quiet;
+        self.quiet = quiet;
         for c in 0..channels.min(2) {
             let samples = pcm.iter().skip(c).step_by(channels);
             self.push(c, samples.copied());
         }
-        let filter = self.filter_window(channels);
+        let filter = self.filter_window(channels, silence);
+        let mut long = Spectrum::default();
+        let mut short = Spectrum::default();
         for (c, window) in self.filtered.iter().enumerate().take(channels) {
-            silence &= window.iter().all(|&v| v == 0.0);
             for (spectrum, size) in [(&mut long, FRAME), (&mut short, SHORT)] {
                 let Spectrum { rows, signal } = spectrum;
                 if let (Some(row), Some(energy), Some(amplitude)) = (
@@ -115,20 +136,45 @@ impl Encoder {
             }
         }
 
-        let mut decisions = self.decide(coder, stereo, silence);
-        decisions.filter = filter;
         let resolution = analysis::resolution(&long, &short, channels);
-        decisions.transient = resolution.transient;
-        decisions.tf_change = resolution.tf_change;
-        decisions.tf_select = resolution.tf_select;
-        decisions.anti_collapse = resolution.transient;
         let chosen = if resolution.transient { &short } else { &long };
-        decisions.spread = analysis::spreading(chosen, channels);
-        decisions.trim = analysis::trim(chosen, channels);
-        decisions.boosts = analysis::boosts(chosen, channels);
-        decisions.allocation.dual_stereo = stereo && analysis::dual_stereo(chosen);
-        decisions.intra = self.first || self.intra(coder, channels, chosen);
-        change(&mut decisions);
+        let decisions = Decisions {
+            silence,
+            filter,
+            transient: resolution.transient,
+            intra: self.first,
+            tf_change: resolution.tf_change,
+            tf_select: resolution.tf_select,
+            spread: analysis::spreading(chosen, channels),
+            boosts: analysis::boosts(chosen, channels),
+            trim: analysis::trim(chosen, channels),
+            allocation: Choices {
+                coded_before: self.coded_before,
+                intensity: if stereo {
+                    intensity_band(8 * nominal as u32)
+                } else {
+                    0
+                },
+                dual_stereo: stereo && analysis::dual_stereo(chosen),
+            },
+            anti_collapse: resolution.transient,
+        };
+        Analysis {
+            decisions,
+            demand: (!silence).then(|| analysis::demand(chosen, channels) + self.echo(channels)),
+            long,
+            short,
+        }
+    }
+
+    /// Writes a frame as it was decided.
+    fn code(&mut self, coder: &mut RangeEncoder, channels: usize, analysis: Analysis) {
+        let Analysis {
+            mut decisions,
+            mut long,
+            mut short,
+            ..
+        } = analysis;
         let Spectrum {
             rows: [x0, x1],
             signal,
@@ -137,12 +183,13 @@ impl Encoder {
         } else {
             &mut long
         };
+        decisions.intra |= self.intra(coder, channels, signal);
         let mut rows: [&mut [f32]; 2] = [x0, x1];
         let coded = frame::code(
             coder,
             Frame {
                 lm: LM,
-                stereo,
+                stereo: channels == 2,
                 bands: Bands {
                     start: 0,
                     end: BANDS,
@@ -159,21 +206,56 @@ impl Encoder {
         self.first = false;
     }
 
-    /// Chooses the frame's pre-filter, and filters its window.
-    fn filter_window(&mut self, channels: usize) -> PostFilter {
+    /// Codes a frame with `change` applied to the decisions.
+    #[cfg(test)]
+    fn encode_as(
+        &mut self,
+        coder: &mut RangeEncoder,
+        channels: usize,
+        pcm: &[f32],
+        change: impl FnOnce(&mut Decisions),
+    ) {
+        let mut analysis = self.analyse(channels, pcm, coder.storage_bits() as usize / 8);
+        change(&mut analysis.decisions);
+        self.code(coder, channels, analysis);
+    }
+
+    /// Chooses the frame's pre-filter, none for silence, and filters its
+    /// window.
+    fn filter_window(&mut self, channels: usize, silence: bool) -> PostFilter {
         let [left, right] = &*self.signal;
         let (Some(left), Some(right)) = (left.first_chunk(), right.first_chunk()) else {
             return self.filter;
         };
         let signals = [left, right];
         let signals = signals.get(..channels).unwrap_or(&signals);
-        let filter = prefilter::choose(signals, self.filter);
+        let filter = if silence {
+            PostFilter::default()
+        } else {
+            prefilter::choose(signals, self.filter)
+        };
         for (signal, out) in signals.iter().zip(self.filtered.iter_mut()) {
             out.copy_within(FRAME.., 0);
             prefilter::apply(signal, self.filter, filter, out);
         }
         self.filter = filter;
         filter
+    }
+
+    /// The bits a coefficient that the pre-filter saves in the frame: half the
+    /// binary logarithm of the energy's ratio.
+    fn echo(&self, channels: usize) -> f32 {
+        let (mut before, mut after) = (0.0, 0.0);
+        for (signal, filtered) in self.signal.iter().zip(self.filtered.iter()).take(channels) {
+            let window = signal.iter().skip(HISTORY).take(WINDOW);
+            before += window.map(|v| v * v).sum::<f32>();
+            after += filtered.iter().map(|v| v * v).sum::<f32>();
+        }
+        if self.filter.gain > 0.0 && after > 0.0 {
+            0.5 * log2((before / after).max(1.0))
+        } else {
+            0.0
+        }
     }
 
     /// Takes channel `c`'s next samples through the pre-emphasis (the inverse
@@ -197,7 +279,7 @@ impl Encoder {
 
     /// Whether the coarse energies take fewer bits without the prediction from
     /// the last frame (5.3.3).
-    fn intra(&self, coder: &RangeEncoder, channels: usize, spectrum: &Spectrum) -> bool {
+    fn intra(&self, coder: &RangeEncoder, channels: usize, signal: &Signal) -> bool {
         let bands = Bands {
             start: 0,
             end: BANDS,
@@ -206,31 +288,10 @@ impl Encoder {
             let mut coder = coder.clone();
             let mut energy = self.energy;
             let coded = energy.get_mut(..channels).unwrap_or(&mut []);
-            code_coarse(&mut coder, bands, LM, intra, &spectrum.signal.energy, coded);
+            code_coarse(&mut coder, bands, LM, intra, &signal.energy, coded);
             coder.tell_frac()
         });
         alone < predicted
-    }
-
-    /// The frame's decisions, which look at nothing but the bit rate, the
-    /// last frame's allocation and whether there is any signal.
-    fn decide(&self, coder: &RangeEncoder, stereo: bool, silence: bool) -> Decisions {
-        Decisions {
-            silence,
-            intra: self.first,
-            spread: 2,
-            trim: 5,
-            allocation: Choices {
-                coded_before: self.coded_before,
-                intensity: if stereo {
-                    intensity_band(coder.storage_bits())
-                } else {
-                    0
-                },
-                dual_stereo: false,
-            },
-            ..Decisions::default()
-        }
     }
 }
 
@@ -366,7 +427,7 @@ mod tests {
     fn agree(any: bool) {
         let streams = std::env::var_os("COREAV_OPUS_STREAMS").map(std::path::PathBuf::from);
         for channels in [1, 2] {
-            for size in [159, 200, 239, 319, 640, 1275] {
+            for size in [79, 159, 200, 239, 319, 640, 1275] {
                 let mut rng = Rng(size as u64);
                 let mut encoder = Encoder::default();
                 let mut decoder = Celt::default();
@@ -439,8 +500,10 @@ mod tests {
                 let pcm: Vec<f32> = (0..FRAME * channels)
                     .map(|j| input(f * FRAME + j / channels, j % channels))
                     .collect();
-                let mut coder = RangeEncoder::new(size);
-                encoder.encode(&mut coder, channels, &pcm);
+                let coder = encoder.encode(channels, &pcm, size, |demand| {
+                    assert!(demand.is_some_and(|bits| bits > 0.0));
+                    size
+                });
                 let mut bytes = Vec::new();
                 coder.finish(&mut bytes).unwrap();
                 let mut out = [[0f32; MAX_FRAME]; 2];

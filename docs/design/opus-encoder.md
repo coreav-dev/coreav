@@ -67,7 +67,7 @@ The text does not decide these. Each affects quality only; any choice gives a va
 
 **Intensity signal.** The decoder plays one unit vector `m` in both channels, scaled by each channel's own amplitude, `L` and `R`, and with an optional sign `s` for the right. With unit shapes `l` and `r`, the squared error `|L l - L m|² + |R r - s R m|²` is least for `m` along `L² l + s R² r`, with `s` the sign of `l · r`.
 
-**Energy floor.** The decoder's prediction raises an energy below -9 to -9 (4.3.2.1's clamp, in the decoder), so a lower value costs bits again in every frame. At -9 the loudest band's amplitude is below a fifth of a 16-bit step.
+**Energy floor.** The decoder's prediction raises an energy below -9 to -9 (4.3.2.1's clamp, in the decoder), so a lower value costs bits again in every frame. At -9 the loudest band's amplitude is below a fifth of a 16-bit step, but de-emphasis raises it: a frame with every band at the floor plays noise of 1.25 steps RMS, or -88 dBFS. A frame whose samples all stay below half a step, which 16 bits would round to 0, is therefore coded as silence. Louder input that is quieter than that noise keeps it.
 
 **Input range.** 256 times full scale keeps every band's amplitude below 2^32, where the decoder limits it.
 
@@ -99,7 +99,7 @@ A band more than 60 dB below the frame's loudest does not count, here or in the 
 
 | Decision | Value | Source |
 |---|---|---|
-| Silence flag | Set when every sample the frame covers is 0 | 4.3, Table 56 |
+| Silence flag | Set when every sample the frame covers is below half a 16-bit step | 4.3, Table 56; the energy floor above |
 | Pitch pre-filter | Below | 5.3.1, 4.3.7.1 |
 | Time-frequency changes | The least total of the estimate and the symbols' own bits over all bands, for each `tf_select`, by the Viterbi algorithm | 5.3.6; probabilities of 4.3.4.5, levels of Tables 60 to 63 |
 | Transient | Short transforms where their total, time-frequency changes included, is below the long one's by a measured margin | The estimate |
@@ -129,10 +129,10 @@ The decoder's post-filter adds to each output sample a multiple of its own outpu
 
 A constant rate gives every packet the same size. The other two move bits between frames.
 
-- **Demand.** A frame's demand is how sparse its shapes are: the estimate above between its chosen transform's shapes and evenly spread ones.
-- **Variable.** A packet's size is the nominal size plus a slope times the demand's distance from a fixed reference. The reference is the demand at which the tuning set's median rate is libopus's. The slope's sign is measured too: the estimate says that a sparse frame costs fewer bits at equal noise, but noise beside a tone may be easier to hear.
-- **Constrained.** The same, and at every packet the total so far is at most the nominal total plus a reservoir (2.1.8). The reservoir is the largest excess that libopus's constrained packets show on generated audio.
-- **Silence.** A silent frame needs one symbol, and takes the least packet in the variable modes. Its unused bits are not given to later frames.
+- **Demand.** A frame's demand is how predictable it is, in bits a coefficient: the estimate above between its chosen transform's shapes and evenly spread ones, plus half the binary logarithm of the energy that the pre-filter takes away. The filter turns a tone's sparse shapes into flatter ones, so without its share a filtered tone would count as noise.
+- **Variable.** A packet's size is the nominal size plus a slope times the demand's distance from a fixed reference, and times the root of the nominal size. Relative to the nominal size, the change so falls with the root of the rate, as libopus's does: on a generated chord it adds 101% at 64 kbit/s stereo, 83% at 96, 70% at 128 and 50% at 192. A packet has at least half and at most twice the nominal size, and at most 1,276 bytes. The reference is the demand at which the tuning set's median rate is libopus's. The slope's sign is measured too: the estimate says that a sparse frame costs fewer bits at equal noise, but noise beside a tone may be easier to hear.
+- **Constrained.** The same, with a reservoir (2.1.8): packets run at most 640 bytes ahead of the nominal rate, and bytes that a small packet saves only refill it. On generated audio at 64 kbit/s, libopus's constrained packets run at most 4.1 packets of 160 bytes ahead, and more bytes at higher rates.
+- **Silence.** A silent frame needs one symbol of 15 bits, and takes 3 bytes in the variable modes, the least that libopus writes too. Its unused bits are not given to later frames.
 
 The slope is the one that scores best at equal measured rates on the tuning set, among those that keep the rate limits under "Verification".
 

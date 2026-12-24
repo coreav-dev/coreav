@@ -261,6 +261,17 @@ pub(super) fn dual_stereo(spectrum: &Spectrum) -> bool {
     coupled / (bins + 13) as f32 >= apart / bins as f32
 }
 
+/// How sparse the frame is: the bits a coefficient that its shapes save, by
+/// the estimate, against evenly spread ones.
+pub(super) fn demand(spectrum: &Spectrum, channels: usize) -> f32 {
+    let (mut saved, mut all) = (0.0, 0);
+    for (_, _, x) in spectrum.heard(channels) {
+        saved -= shape_bits(x, 0, false);
+        all += x.len();
+    }
+    saved / all.max(1) as f32
+}
+
 /// How many times each band is boosted (5.3.4.1): where it is louder than
 /// its neighbours, in either channel.
 pub(super) fn boosts(spectrum: &Spectrum, channels: usize) -> [u8; BANDS] {
