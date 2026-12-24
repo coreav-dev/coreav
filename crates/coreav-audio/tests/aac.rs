@@ -492,6 +492,44 @@ fn threads_write_the_same_bytes_when_coupling_channels_come_and_go() {
     }
 }
 
+/// Sixteen coupling channels, the last eight independently switched, in the
+/// first frame and in one more, at every place around the end of the second
+/// job: also when only a job's last packet needs an earlier job.
+#[test]
+fn threads_write_the_same_bytes_when_the_last_packet_of_a_job_needs_an_earlier_one() {
+    let info = esds(0x40, Some(&config(2, 1)), false);
+    let limits = Limits::default();
+    let mut rng = Rng(9);
+    let mut coupled = |channels: u32| {
+        let mut bits = Bits::default();
+        bits.put(0, 3); // ID_SCE
+        bits.put(0, 4);
+        ics(&mut bits, &mut rng, 0);
+        for tag in 0..channels {
+            bits.put(2, 3); // ID_CCE
+            bits.put(tag, 4);
+            bits.put(u32::from(tag >= 8), 1); // ind_sw_cce_flag
+            bits.put(0, 3 + 1 + 4); // one target: SCE 0
+            bits.put(1, 1); // cc_domain
+            bits.put(0, 1 + 2); // gain_element_sign, gain_element_scale
+            ics(&mut bits, &mut rng, 12);
+        }
+        bits.put(7, 3); // ID_END
+        bits.bytes
+    };
+    let (none, sixteen) = (coupled(0), coupled(16));
+    for place in 480..512 {
+        let mut frames = vec![none.clone(); 520];
+        frames[0].clone_from(&sixteen);
+        frames[place].clone_from(&sixteen);
+        let file = mp4(&info, &frames);
+        let (one, bytes) = decode_with(&file, 1, &limits).unwrap();
+        let (summary, other) = decode_with(&file, 2, &limits).unwrap();
+        assert_eq!(summary, one, "packet {place}");
+        assert!(other == bytes, "packet {place}");
+    }
+}
+
 /// A decoder takes coupling overlaps only of its own frame length: others
 /// leave it as it was, and the right ones then continue the stream.
 #[test]
