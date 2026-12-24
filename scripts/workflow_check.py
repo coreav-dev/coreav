@@ -54,9 +54,11 @@
   compared as written and anchors, aliases, merge keys, duplicate keys and
   every quoting form hide no step;
 - a workflow reads the corpus bucket's name from the repository variable
-  alone (BUCKET): a step prints its environment, and only a secret's value
-  is masked there. A called workflow's `secrets:` may take the variable,
-  which masks it for the workflow it calls, and BUCKET_UNCHANGED keeps
+  other than as BUCKET, or reads variables without naming one
+  (`toJSON(vars)`): a step prints its environment, and only a secret's value
+  is masked there. Psych decodes the strings and the expressions in them are
+  compared in one spelling. A job may hand the variable to the workflow it
+  calls among its `secrets`, which masks it there, and BUCKET_UNCHANGED keeps
   the registered bytes it has.
 
     workflow_check.py [--root DIR]
@@ -128,8 +130,14 @@ ORACLE_PINS = (ORACLE_PIN, ('scripts/oracle-ffmpeg-macos.env', 'scripts/install-
                CI_ORACLE_PIN)
 # The corpus bucket's name: the secret, which the logs mask, before the
 # variable, which they print.
-BUCKET_VARIABLE = 'vars.COREAV_CORPUS_R2_BUCKET'
-BUCKET = '${{ secrets.COREAV_CORPUS_R2_BUCKET || ' + BUCKET_VARIABLE + ' }}'
+BUCKET = '${{ secrets.COREAV_CORPUS_R2_BUCKET || vars.COREAV_CORPUS_R2_BUCKET }}'
+# An expression in a string, its tokens, and a string that is one name.
+EXPRESSION = re.compile(r"\$\{\{((?:'(?:[^']|'')*'|(?!\}\}).)*)\}\}", re.DOTALL)
+TOKEN = re.compile(r"'(?:[^']|'')*'|[\w-]+|\s+|.", re.DOTALL)
+NAME_STRING = re.compile(r"\A'[\w-]+'\Z")
+# In canonical form: the bucket's variable, or the variables without a name
+# (`vars[...]`, `vars.*`, `toJSON(vars)`).
+READS_BUCKET = re.compile(r'(?<![\w.-])vars(?:\.coreav_corpus_r2_bucket(?![\w-])|(?!\.?[\w-]))')
 # docs/measurements/compat-0.1.0/judging.json registers this workflow's bytes.
 BUCKET_UNCHANGED = {'compat-0.1.0.yml'}
 STOPS_SHELL = ('help', 'version', 'dump-strings', 'dump-po-strings')
@@ -544,6 +552,38 @@ puts JSON.generate({ "on" => events ? decode.(events) : {}, "concurrency" => set
 '''
 
 
+# Every string value with the keys and indexes that lead to it. An alias is
+# read again where it stands, so an anchor cannot carry a value elsewhere.
+PARSE_SCALARS = YAML_PARSE + r'''
+anchors, out, open = {}, [], []
+walk = lambda do |node, path|
+  if node.is_a?(Psych::Nodes::Alias)
+    target = anchors[node.anchor]
+    abort "the alias *#{node.anchor} names no anchor, or one around it" if target.nil? || open.include?(target)
+    next walk.(target, path)
+  end
+  anchors[node.anchor] = node if node.respond_to?(:anchor) && node.anchor
+  open.push(node)
+  case node
+  when Psych::Nodes::Mapping
+    node.children.each_slice(2) do |key, value|
+      walk.(key, path + ["<key>"])
+      name = key.is_a?(Psych::Nodes::Alias) ? anchors[key.anchor] : key
+      walk.(value, path + [name.is_a?(Psych::Nodes::Scalar) ? name.value : "<key>"])
+    end
+  when Psych::Nodes::Sequence
+    node.children.each_with_index { |child, i| walk.(child, path + [i]) }
+  when Psych::Nodes::Scalar
+    out << { line: node.start_line + 1, path: path, value: node.value }
+  end
+  open.pop
+end
+root = stream.children.first&.root
+walk.(root, []) if root
+puts JSON.generate(out)
+'''
+
+
 @functools.cache
 def workflow_yaml(text):
     """{'on': the decoded trigger mapping, 'concurrency': the decoded
@@ -603,19 +643,39 @@ def pin_problems(root, path, seen):
     return out
 
 
-def bucket_problems(workflow, lines):
-    """Where a workflow would print the corpus bucket's name."""
+def canonical(expression):
+    """A GitHub expression in one spelling: no space outside a string, names
+    in lower case, `['name']` as `.name`, and its strings emptied."""
+    tokens = [t for t in TOKEN.findall(expression) if t.strip()]
+    out = []
+    while tokens:
+        token = tokens.pop(0)
+        if token == '[' and len(tokens) > 1 and NAME_STRING.match(tokens[0]) and tokens[1] == ']':
+            out.append('.' + tokens.pop(0)[1:-1].lower())
+            tokens.pop(0)
+        else:
+            out.append("''" if token.startswith("'") else token.lower())
+    return ''.join(out)
+
+
+def bucket_problems(workflow, text):
+    """Where a workflow would print the corpus bucket's name: each expression
+    that reads the variable, or variables it does not name, other than BUCKET
+    and the secrets a job hands to the workflow it calls."""
+    scalars = read_yaml(text, PARSE_SCALARS)
+    if isinstance(scalars, str):
+        return [f'{workflow}: {scalars}']
+    calls = {tuple(s['path'][:2]) for s in scalars if len(s['path']) == 3 and s['path'][0::2] == ['jobs', 'uses']}
     problems = []
-    parents = []     # (indent, key) of the mappings around the line
-    for number, line in enumerate(lines, 1):
-        text = line.lstrip()
-        if not text or text.startswith('#'):
+    for scalar in scalars:
+        path, value = scalar['path'], scalar['value']
+        if len(path) == 4 and path[0::2] == ['jobs', 'secrets'] and tuple(path[:2]) in calls:
             continue
-        indent = len(line) - len(text)
-        parents = [p for p in parents if p[0] < indent]
-        if BUCKET_VARIABLE in line.replace(BUCKET, '') and (not parents or parents[-1][1] != 'secrets:'):
-            problems.append(f'{workflow}:{number}: the log prints the corpus bucket: write {BUCKET}')
-        parents.append((indent, text.rstrip()))
+        found = EXPRESSION.findall(value) if '${{' in value else [value] if path[-1:] == ['if'] else []
+        for expression in map(canonical, found):
+            if expression != canonical(BUCKET[3:-2]) and READS_BUCKET.search(expression):
+                problems.append(f'{workflow}: line {scalar["line"]}: the log could print the corpus bucket: write '
+                                f'{BUCKET}, and read any other variable as `vars.NAME`')
     return problems
 
 
@@ -648,7 +708,7 @@ def check(root):
         problems += pin_problems(root, path, seen)
         problems += concurrency_problems(path.name, lines, found)
         if path.name not in BUCKET_UNCHANGED:
-            problems += bucket_problems(path.name, lines)
+            problems += bucket_problems(path.name, path.read_text(encoding='utf-8'))
         patterns, bad = filter_patterns(lines)
         problems.extend(f'{path.name}: {problem}' for problem in bad)
         for key, pattern in patterns:

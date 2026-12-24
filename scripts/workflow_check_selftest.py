@@ -484,20 +484,49 @@ class Repository(unittest.TestCase):
         self.assertIsInstance(check.trigger_filters(text), str)
         self.assertEqual(check.trigger_filters('on:\n  push:\n    paths: scripts/x\njobs: {}\n'), [('push', 'paths', None)])
 
-    def test_the_corpus_bucket_is_read_from_the_secret_first(self):
-        secret, variable = 'secrets.COREAV_CORPUS_R2_BUCKET', 'vars.COREAV_CORPUS_R2_BUCKET'
-        for expression, found in ((f'{secret} || {variable}', 0), (secret, 0), (variable, 1),
-                                  (f'{variable} || {secret}', 1)):
-            with self.subTest(expression=expression):
-                lines = steps('- env:', '    R2_BUCKET: ${{ ' + expression + ' }}', '  run: x').splitlines()
-                self.assertEqual(len(check.bucket_problems('probe.yml', lines)), found)
-        called = ['jobs:', '  a:', '    uses: ./.github/workflows/b.yml', '    secrets:',
-                  '      R2_BUCKET: ${{ ' + variable + ' }}']
-        self.assertEqual(check.bucket_problems('probe.yml', called), [])
-        self.assertEqual(len(check.bucket_problems('probe.yml', [*called[:3], '    with:', called[4]])), 1)
-        self.write('.github/workflows/probe.yml', '# workflow-check: not required\non: push\n'
-                   + steps('- run: echo ${{ ' + variable + ' }}'))
-        self.assertTrue(any('prints the corpus bucket' in p for p in check.check(self.root)))
+    def bucket_env(self, *value):
+        """The bucket problems of a step whose environment has this value."""
+        return check.bucket_problems('probe.yml', steps('- env:', '    R2_BUCKET: ' + value[0],
+                                                        *('      ' + line for line in value[1:]), '  run: x'))
+
+    def test_the_corpus_bucket_is_read_from_the_secret_first_in_any_spelling(self):
+        name = 'COREAV_CORPUS_R2_BUCKET'
+        for value in ([check.BUCKET], ['${{secrets.%s||vars.%s}}' % (name, name)], ['${{ secrets.%s }}' % name],
+                      ["${{ secrets['%s'] || vars . %s }}" % (name, name.lower())],
+                      ['>-', '${{ secrets.%s' % name, '|| vars.%s }}' % name],
+                      ['${{ vars.%s_SUFFIX }}' % name], ['${{ needs.vars.outputs.x }}'], ["${{ 'vars.%s' }}" % name],
+                      ['vars.%s' % name]):
+            with self.subTest(allowed=value):
+                self.assertEqual(self.bucket_env(*value), [])
+        for value in (['${{ vars.%s }}' % name], ['${{vars.%s}}' % name], ['${{ vars.%s }}' % name.lower()],
+                      ['${{ VARS.%s }}' % name], ["${{ vars['%s'] }}" % name], ["${{ vars [ '%s' ] }}" % name.lower()],
+                      ['${{ vars . %s }}' % name], ['>-', '${{', 'vars.%s }}' % name],
+                      ['|', '${{ vars.', '%s }}' % name], ['"${{ \\u0076ars.%s }}"' % name],
+                      ['${{ vars.%s || secrets.%s }}' % (name, name)],
+                      ['${{ github.ref && secrets.%s || vars.%s }}' % (name, name)],
+                      ["${{ format('}}{0}', vars.%s) }}" % name], ['x-${{ github.ref }}-${{ vars.%s }}' % name],
+                      ["${{ vars[format('{0}', '%s')] }}" % name], ['${{ toJSON(vars) }}'], ["${{ join(vars.*, ',') }}"]):
+            with self.subTest(refused=value):
+                self.assertEqual(len(self.bucket_env(*value)), 1)
+
+    def test_only_a_called_workflows_secrets_may_take_the_corpus_bucket(self):
+        variable = '${{ vars.COREAV_CORPUS_R2_BUCKET }}'
+        call = 'jobs:\n  a:\n    uses: ./.github/workflows/b.yml\n'
+        for text, found in ((f'{call}    secrets:\n      BUCKET: {variable}\n', 0),
+                            (f'{call}    "secrets": {{BUCKET: "{variable}"}}\n', 0),
+                            (f'{call}    with:\n      BUCKET: {variable}\n', 1),
+                            (f'{call}    with:\n      secrets:\n        BUCKET: {variable}\n', 1),
+                            (f'jobs:\n  a:\n    secrets:\n      BUCKET: {variable}\n', 1),
+                            (f'env:\n  secrets: {variable}\n{call}', 1),
+                            (f'{call}    secrets: &s\n      BUCKET: {variable}\n  b:\n    env: *s\n', 1),
+                            (f'{call}    if: vars.COREAV_CORPUS_R2_BUCKET\n', 1)):
+            with self.subTest(text=text):
+                self.assertEqual(len(check.bucket_problems('probe.yml', text)), found)
+
+    def test_the_full_check_reads_every_workflow_for_the_corpus_bucket_but_the_registered_one(self):
+        text = '# workflow-check: not required\non: push\n' + steps("- run: echo ${{ vars['coreav_corpus_r2_bucket'] }}")
+        self.write('.github/workflows/probe.yml', text)
+        self.assertEqual([p.split(':')[0] for p in check.check(self.root) if 'corpus bucket' in p], ['probe.yml'])
 
     def test_a_local_ref_to_nothing_is_reported(self):
         self.call_local('./tools/none')
