@@ -1,15 +1,12 @@
 //! Encoded MP4 outputs of `coreav ffmpeg` beside the pinned FFmpeg's: the
 //! two runs, and what their comparison sees.
 
-#[path = "../support/bounded.rs"]
-mod bounded;
-
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
 
-use super::test_oracle;
+use super::{bounded, test_oracle};
 
 /// Far above what any command here takes: one that reaches it has stopped.
 const LIMIT: Duration = Duration::from_secs(60);
@@ -50,7 +47,7 @@ fn bounded(command: &mut Command, limit: Duration) -> io::Result<Output> {
 /// Runs an FFmpeg encode, again if it stops: FFmpeg 9.0.2 sometimes never
 /// ends a short encode with `-t`, every one of its threads waiting for
 /// another. Any other failure, and a third stop, is the caller's.
-pub fn reference(command: &mut Command, limit: Duration) -> io::Result<Output> {
+fn reference(command: &mut Command, limit: Duration) -> io::Result<Output> {
     for _ in 0..2 {
         match bounded(command, limit) {
             Err(error) if error.kind() == io::ErrorKind::TimedOut => {
@@ -226,4 +223,26 @@ fn framemd5(dir: &Path, output: &str) -> String {
         .filter(|line| !line.starts_with('#'))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reference_encode_that_stops_runs_again() {
+        let fixture = Fixture::new("reference-stops");
+        let run = |script: &str| {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", script]).current_dir(&fixture.0);
+            reference(&mut command, Duration::from_secs(2))
+        };
+        let once = run("test -e ran && exit 7; touch ran; sleep 600").unwrap();
+        assert_eq!(once.status.code(), Some(7), "{once:?}");
+        let always = run("echo >> runs; sleep 600").unwrap_err();
+        assert_eq!(always.kind(), io::ErrorKind::TimedOut);
+        assert!(always.to_string().contains("sleep 600"), "{always}");
+        let runs = std::fs::read(fixture.0.join("runs")).unwrap();
+        assert_eq!(runs, b"\n\n\n");
+    }
 }

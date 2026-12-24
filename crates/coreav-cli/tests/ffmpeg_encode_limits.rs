@@ -10,6 +10,9 @@
 #[path = "../../../test-support/oracle.rs"]
 mod test_oracle;
 
+#[path = "support/bounded.rs"]
+mod bounded;
+
 mod encoded_mp4;
 
 use encoded_mp4::{Fixture, ffmpeg, movie_timing, native, observed};

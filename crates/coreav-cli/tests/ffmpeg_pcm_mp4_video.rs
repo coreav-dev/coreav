@@ -10,6 +10,9 @@
 #[path = "../../../test-support/oracle.rs"]
 mod test_oracle;
 
+#[path = "support/bounded.rs"]
+mod bounded;
+
 mod encoded_mp4;
 
 use std::path::Path;
