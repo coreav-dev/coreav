@@ -7,9 +7,12 @@
 //! steps down a dimension per coefficient; the bits the index costs are the
 //! pulse cache's (4.3.4.1), so the decoder's reads do not depend on how the
 //! row is computed. Normalization and the rotation are `f32`.
+//!
+//! An encoder rotates the band, searches the vector nearest it (5.3.8.1) and
+//! codes its index (5.3.8.2).
 
 use super::at;
-use crate::range::RangeDecoder;
+use crate::coder::Coder;
 use crate::tables::celt as t;
 
 /// The longest band, in bins: 22 at 20 ms.
@@ -43,11 +46,11 @@ static V: [[u32; MAX_PULSES + 1]; MAX_BAND + 1] = {
 
 /// Decodes a vector of `y.len()` integers whose magnitudes sum to `k`
 /// (4.3.4.2), as `f32`, returning the sum of their squares.
-fn decode_pulses(rd: &mut RangeDecoder<'_>, k: usize, y: &mut [f32]) -> u32 {
+fn decode_pulses<C: Coder>(coder: &mut C, k: usize, y: &mut [f32]) -> u32 {
     let n = y.len().min(MAX_BAND);
     let k = k.min(MAX_PULSES);
     // V(n, k), which the encoder sends the index modulo.
-    let index = rd.uint(at(V.get(n).unwrap_or(&[0; MAX_PULSES + 1]), k));
+    let index = coder.code_uint(0, at(V.get(n).unwrap_or(&[0; MAX_PULSES + 1]), k));
     pulses(index, k, y.get_mut(..n).unwrap_or(&mut []))
 }
 
@@ -128,8 +131,8 @@ fn pulses(mut index: u32, mut k: usize, y: &mut [f32]) -> u32 {
 /// Decodes a band's shape with `k` pulses into `x`, scaled to `gain`,
 /// and returns its collapse mask: a bit per block of the `blocks` that has
 /// a pulse (4.3.4.2, 4.3.4.3, 4.3.5).
-pub(super) fn decode(
-    rd: &mut RangeDecoder<'_>,
+pub(super) fn decode<C: Coder>(
+    coder: &mut C,
     x: &mut [f32],
     k: usize,
     spread: usize,
@@ -138,7 +141,7 @@ pub(super) fn decode(
 ) -> u32 {
     let n = x.len().min(MAX_BAND);
     let x = x.get_mut(..n).unwrap_or(&mut []);
-    let energy = decode_pulses(rd, k, x);
+    let energy = decode_pulses(coder, k, x);
     let mask = if blocks <= 1 {
         1
     } else {
@@ -153,8 +156,102 @@ pub(super) fn decode(
     mask
 }
 
+/// Codes a band's shape, given at any scale, with `k` pulses. `x` is left
+/// rotated.
+pub(super) fn encode<C: Coder>(
+    coder: &mut C,
+    x: &mut [f32],
+    k: usize,
+    spread: usize,
+    blocks: usize,
+) {
+    let n = x.len().min(MAX_BAND);
+    let k = k.min(MAX_PULSES);
+    let x = x.get_mut(..n).unwrap_or(&mut []);
+    rotate(x, 1, blocks, k, spread);
+    let mut y = [0i32; MAX_BAND];
+    let y = y.get_mut(..n).unwrap_or(&mut []);
+    search(x, k, y);
+    let count = at(V.get(n).unwrap_or(&[0; MAX_PULSES + 1]), k);
+    coder.code_uint(index(y), count);
+}
+
+/// The vector of integers whose magnitudes sum to `k` nearest the direction
+/// of `x`, by 5.3.8.1's search: `x` projected onto the pyramid of `k - 1`
+/// pulses and cut to integers, then the pulses left one at a time, each
+/// where the correlation with `x` grows most.
+fn search(x: &[f32], k: usize, y: &mut [i32]) {
+    let sum: f32 = x.iter().map(|v| v.abs()).sum();
+    if !(sum > f32::MIN_POSITIVE && sum.is_finite()) {
+        // No direction: any vector is as near.
+        y.fill(0);
+        if let Some(y) = y.first_mut() {
+            *y = k as i32;
+        }
+        return;
+    }
+    let mut magnitudes = [0f32; MAX_BAND];
+    let magnitudes = magnitudes.get_mut(..x.len()).unwrap_or(&mut []);
+    let (mut left, mut correlation, mut energy) = (k as i32, 0f32, 0f32);
+    let scale = k.saturating_sub(1) as f32;
+    for ((magnitude, y), &v) in magnitudes.iter_mut().zip(y.iter_mut()).zip(x) {
+        *magnitude = v.abs() / sum;
+        *y = ((*magnitude * scale) as i32).min(left);
+        left -= *y;
+        correlation += *magnitude * *y as f32;
+        energy += (*y * *y) as f32;
+    }
+    for _ in 0..left {
+        // The largest (correlation + x)^2 / (energy + 2 y + 1), compared as
+        // products.
+        let (mut best, mut best_square, mut best_energy) = (0, -1f32, 1f32);
+        for (j, (&magnitude, &y)) in magnitudes.iter().zip(y.iter()).enumerate() {
+            let with = correlation + magnitude;
+            let square = with * with;
+            let after = energy + (2 * y + 1) as f32;
+            if square * best_energy > best_square * after {
+                (best, best_square, best_energy) = (j, square, after);
+            }
+        }
+        if let Some(y) = y.get_mut(best) {
+            *y += 1;
+        }
+        correlation += at(magnitudes, best);
+        energy = best_energy;
+    }
+    for (y, &v) in y.iter_mut().zip(x) {
+        if v < 0.0 {
+            *y = -*y;
+        }
+    }
+}
+
+/// The index of `y` among the vectors of its length and pulses (5.3.8.2).
+fn index(y: &[i32]) -> u32 {
+    let row = |m: usize| V.get(m).unwrap_or(&[0; MAX_PULSES + 1]);
+    // (V(m - 1, k) + V(m, k)) / 2, without overflowing: the difference is
+    // even.
+    let half = |m: usize, k: usize| {
+        let below = at(row(m - 1), k);
+        below.wrapping_add(at(row(m), k).wrapping_sub(below) >> 1)
+    };
+    let mut index = 0u32;
+    let mut k = 0usize;
+    for (m, &value) in (1..).zip(y.iter().rev()) {
+        if k > 0 {
+            index = index.wrapping_add(half(m, k - 1));
+        }
+        k += value.unsigned_abs() as usize;
+        if value < 0 {
+            index = index.wrapping_add(half(m, k));
+        }
+    }
+    index
+}
+
 /// The spreading rotation (4.3.4.3) of a band of `blocks` interleaved
-/// blocks, undone (`direction` < 0) as the decoder needs it.
+/// blocks, as an encoder applies it, or undone (`direction` < 0) as the
+/// decoder needs it.
 pub(super) fn rotate(x: &mut [f32], direction: i32, blocks: usize, k: usize, spread: usize) {
     let len = x.len();
     if spread == 0 || 2 * k >= len || blocks == 0 {
@@ -375,6 +472,69 @@ mod tests {
                 pulses(index, k, &mut got);
                 let got: Vec<i32> = got.iter().map(|&v| v as i32).collect();
                 assert_eq!(got, want, "n {n} k {k} index {index}");
+            }
+        }
+    }
+
+    /// Vectors of every size class, by their indices.
+    fn vectors(sizes: &[(usize, usize)], mut check: impl FnMut(u32, usize, &[i32])) {
+        for &(n, k) in sizes {
+            let count = V[n][k];
+            for i in (0..count).step_by((count / 3000).max(1) as usize) {
+                let mut y = vec![0f32; n];
+                pulses(i, k, &mut y);
+                check(i, k, &y.iter().map(|&v| v as i32).collect::<Vec<_>>());
+            }
+        }
+    }
+
+    #[test]
+    fn index_is_the_inverse_of_pulses() {
+        let sizes = [
+            (1, 5),
+            (2, 9),
+            (3, 128),
+            (4, 7),
+            (8, 20),
+            (16, 12),
+            (36, 4),
+            (176, 4),
+        ];
+        vectors(&sizes, |i, k, y| {
+            assert_eq!(index(y), i, "n {} k {k}", y.len());
+        });
+    }
+
+    #[test]
+    fn search_finds_a_vector_from_its_direction() {
+        let sizes = [(1, 5), (2, 3), (4, 7), (8, 20), (16, 12), (176, 4)];
+        vectors(&sizes, |i, k, y| {
+            let x: Vec<f32> = y.iter().map(|&v| v as f32 * 1e-3).collect();
+            let mut found = vec![0; y.len()];
+            search(&x, k, &mut found);
+            assert_eq!(found, y, "k {k} index {i}");
+        });
+        for x in [[0f32; 4], [f32::NAN; 4], [1e-42; 4], [f32::INFINITY; 4]] {
+            let mut y = [0i32; 4];
+            search(&x, 5, &mut y);
+            assert_eq!(y.iter().map(|v| v.abs()).sum::<i32>(), 5);
+        }
+    }
+
+    #[test]
+    fn rotation_is_undone() {
+        for (len, blocks, k) in [(8, 1, 1), (16, 2, 3), (96, 8, 5), (176, 1, 9)] {
+            for spread in 0..4 {
+                let input: Vec<f32> = (0..len)
+                    .map(|i| ((i * 37 % 23) as f32 - 11.0) / 7.0)
+                    .collect();
+                let mut x = input.clone();
+                rotate(&mut x, 1, blocks, k, spread);
+                assert_eq!(x != input, spread > 0, "{len} {blocks} {k} {spread}");
+                rotate(&mut x, -1, blocks, k, spread);
+                for (a, b) in x.iter().zip(&input) {
+                    assert!((a - b).abs() < 1e-4, "{len} {blocks} {k} {spread}");
+                }
             }
         }
     }

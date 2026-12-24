@@ -1,0 +1,396 @@
+//! The CELT encoder of 20 ms frames (RFC 6716 5.3): the analysis and the
+//! decisions before the bitstream, which the decoder's own traversal
+//! ([`frame::code`]) writes. `docs/design/opus-encoder.md` names the source
+//! of each decision.
+
+use super::alloc::Choices;
+use super::bands::Folding;
+use super::energy::FLOOR;
+use super::frame::{self, Decisions, Signal};
+use super::mdct::{self, OVERLAP};
+use super::{BANDS, Bands, Frame, MAX_FRAME, PREEMPHASIS, at, edge, set};
+use crate::math::{exp2, log2};
+use crate::range_encoder::RangeEncoder;
+use crate::tables::celt as t;
+
+/// The samples a channel of a frame.
+pub(crate) const FRAME: usize = MAX_FRAME;
+
+/// log2 of the frame's size in 2.5 ms units.
+const LM: usize = 3;
+
+/// The samples by which a decoded stream is behind the input: the
+/// transform's overlap of 120, and 192 more to the delay of libopus's `audio`
+/// application.
+pub(crate) const DELAY: usize = 312;
+
+/// The largest sample magnitude, relative to full scale, that is coded as it
+/// is: every band's amplitude then stays below the decoder's limit of 2^32.
+const LARGEST: f32 = 256.0;
+
+/// The state of a CELT encoder between frames.
+#[derive(Clone, Debug)]
+pub(crate) struct Encoder {
+    /// Per channel, the pre-emphasized samples that the next frame starts
+    /// with, then room for the frame's own.
+    signal: Box<[[f32; DELAY + FRAME]; 2]>,
+    /// The pre-emphasis filter's state: each channel's last sample.
+    last: [f32; 2],
+    /// The energies as the decoder holds them.
+    energy: [[f32; BANDS]; 2],
+    /// The bands that had shape bits in the last frame.
+    coded_before: usize,
+    /// Whether no frame is coded yet.
+    first: bool,
+    scratch: Box<Scratch>,
+}
+
+/// Working buffers; each frame writes what it reads.
+#[derive(Clone, Debug, Default)]
+struct Scratch {
+    mdct: mdct::Scratch,
+    folding: Folding,
+}
+
+impl Default for Encoder {
+    fn default() -> Self {
+        Self {
+            signal: Box::new([[0.0; DELAY + FRAME]; 2]),
+            last: [0.0; 2],
+            energy: [[0.0; BANDS]; 2],
+            coded_before: 0,
+            first: true,
+            scratch: Box::default(),
+        }
+    }
+}
+
+impl Encoder {
+    /// Codes a frame of interleaved samples, [`FRAME`] for each of
+    /// `channels` (1 or 2), into `coder`.
+    pub(crate) fn encode(&mut self, coder: &mut RangeEncoder, channels: usize, pcm: &[f32]) {
+        self.encode_as(coder, channels, pcm, |_| {});
+    }
+
+    /// [`Self::encode`] with `change` applied to the decisions.
+    fn encode_as(
+        &mut self,
+        coder: &mut RangeEncoder,
+        channels: usize,
+        pcm: &[f32],
+        change: impl FnOnce(&mut Decisions),
+    ) {
+        let stereo = channels == 2;
+        let mut x = [[0f32; FRAME]; 2];
+        let mut signal = Signal {
+            energy: [[FLOOR; BANDS]; 2],
+            amplitude: [[1.0; BANDS]; 2],
+        };
+        let mut silence = true;
+        for (c, row) in x.iter_mut().enumerate().take(channels) {
+            let samples = pcm.iter().skip(c).step_by(channels);
+            self.push(c, samples.copied());
+            let window = self
+                .signal
+                .get(c)
+                .and_then(|signal| signal.get(..FRAME + OVERLAP))
+                .unwrap_or(&[]);
+            silence &= window.iter().all(|&v| v == 0.0);
+            mdct::forward(window, row, &mut self.scratch.mdct);
+            if let (Some(energy), Some(amplitude)) =
+                (signal.energy.get_mut(c), signal.amplitude.get_mut(c))
+            {
+                normalize(row, energy, amplitude);
+            }
+        }
+
+        let mut decisions = self.decide(coder, stereo, silence);
+        change(&mut decisions);
+        let [x0, x1] = &mut x;
+        let mut rows: [&mut [f32]; 2] = [x0, x1];
+        let coded = frame::code(
+            coder,
+            Frame {
+                lm: LM,
+                stereo,
+                bands: Bands {
+                    start: 0,
+                    end: BANDS,
+                },
+            },
+            &decisions,
+            &signal,
+            &mut self.energy,
+            rows.get_mut(..channels).unwrap_or(&mut []),
+            &mut 0,
+            &mut self.scratch.folding,
+        );
+        self.coded_before = coded.allocation.coded;
+        self.first = false;
+    }
+
+    /// Takes channel `c`'s next samples through the pre-emphasis (the inverse
+    /// of 4.3.7.2), after those that the frame starts with.
+    fn push(&mut self, c: usize, samples: impl Iterator<Item = f32>) {
+        let (Some(signal), Some(last)) = (self.signal.get_mut(c), self.last.get_mut(c)) else {
+            return;
+        };
+        signal.copy_within(FRAME.., 0);
+        let new = signal.get_mut(DELAY..).unwrap_or(&mut []);
+        for (out, sample) in new.iter_mut().zip(samples) {
+            let sample = if sample.is_finite() {
+                32768.0 * sample.clamp(-LARGEST, LARGEST)
+            } else {
+                0.0
+            };
+            *out = sample - PREEMPHASIS * *last;
+            *last = sample;
+        }
+    }
+
+    /// The frame's decisions, which look at nothing but the bit rate, the
+    /// last frame's allocation and whether there is any signal.
+    fn decide(&self, coder: &RangeEncoder, stereo: bool, silence: bool) -> Decisions {
+        use crate::coder::Coder as _;
+        Decisions {
+            silence,
+            intra: self.first,
+            spread: 2,
+            trim: 5,
+            allocation: Choices {
+                coded_before: self.coded_before,
+                intensity: if stereo {
+                    intensity_band(coder.storage_bits())
+                } else {
+                    0
+                },
+                dual_stereo: false,
+            },
+            ..Decisions::default()
+        }
+    }
+}
+
+/// The first band of intensity stereo for a frame of `bits` (Table 66, by
+/// the bit rate that 80 bits less a frame give; its row "84-84" read as 68 to
+/// 84 kbit/s); [`BANDS`] for none.
+fn intensity_band(bits: u32) -> usize {
+    // Kilobits a second of 20 ms frames, in bits a frame.
+    let below = |rate: u32| bits.saturating_sub(80) < 20 * rate;
+    [(35, 8), (50, 12), (68, 16), (84, 18), (102, 19), (130, 20)]
+        .into_iter()
+        .find_map(|(rate, band)| below(rate).then_some(band))
+        .unwrap_or(BANDS)
+}
+
+/// Measures each band of the coefficients `x` and brings it to unit norm
+/// (5.3.2). A band below the least energy is left as it is.
+fn normalize(x: &mut [f32], energy: &mut [f32; BANDS], amplitude: &mut [f32; BANDS]) {
+    for band in 0..BANDS {
+        let bins = x
+            .get_mut(edge(band) << LM..edge(band + 1) << LM)
+            .unwrap_or(&mut []);
+        let mean = f32::from(at(&t::ENERGY_MEANS, band)) / 16.0;
+        let least = exp2(FLOOR + mean);
+        let norm = bins.iter().map(|v| v * v).sum::<f32>().sqrt();
+        if norm > least {
+            set(energy, band, log2(norm) - mean);
+            for v in bins {
+                *v /= norm;
+            }
+        }
+        set(amplitude, band, norm.max(least));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Celt;
+    use super::*;
+    use crate::range::RangeDecoder;
+
+    /// A small deterministic generator (xorshift64*).
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: u32) -> u32 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 32) as u32 % n
+        }
+
+        fn sample(&mut self) -> f32 {
+            self.below(65536) as f32 / 32768.0 - 1.0
+        }
+    }
+
+    /// Frame `i` of a stream that changes its kind every few frames.
+    fn frame(rng: &mut Rng, i: usize, channels: usize) -> Vec<f32> {
+        let kind = i / 3 % 12;
+        (0..FRAME * channels)
+            .map(|j| {
+                let (n, c) = ((i * FRAME + j / channels) as f32, j % channels);
+                let tone = |step: f32| (n * step + c as f32).sin();
+                match kind {
+                    0 => 0.5 * tone(0.05),
+                    1 => 0.3 * tone(0.02) + 0.2 * tone(0.31) + 0.1 * tone(1.7),
+                    2 => 0.3 * rng.sample(),
+                    3 => 0.0,
+                    4 => f32::from(u8::from(j == 700)),
+                    5 => 1e-5 * rng.sample(),
+                    6 => 40.0 * rng.sample(),
+                    // One channel only, then opposite ones.
+                    7 => [0.0, 0.7 * tone(0.11)][(c + 1) % 2],
+                    8 => [0.4, -0.4][c] * (n * 0.07).sin(),
+                    9 => 0.4 * tone(2.9),
+                    10 => 1e30 * rng.sample(),
+                    _ => [f32::NAN, f32::INFINITY, -1.0, 1e-42][rng.below(4) as usize],
+                }
+            })
+            .collect()
+    }
+
+    fn any_decisions(rng: &mut Rng, d: &mut Decisions) {
+        *d = Decisions {
+            silence: rng.below(20) == 0,
+            transient: rng.below(2) == 0,
+            intra: rng.below(2) == 0,
+            tf_change: core::array::from_fn(|_| rng.below(3) == 0),
+            tf_select: rng.below(2) == 0,
+            spread: rng.below(4) as usize,
+            boosts: core::array::from_fn(|_| {
+                if rng.below(4) == 0 {
+                    rng.below(6) as u8
+                } else {
+                    0
+                }
+            }),
+            trim: rng.below(11) as usize,
+            allocation: Choices {
+                coded_before: rng.below(22) as usize,
+                intensity: rng.below(22) as usize,
+                dual_stereo: rng.below(2) == 0,
+            },
+            anti_collapse: rng.below(2) == 0,
+        };
+    }
+
+    /// Every frame fits its size, and leaves the decoder in the encoder's
+    /// range state with the encoder's energies.
+    fn agree(any: bool) {
+        for channels in [1, 2] {
+            for size in [159, 200, 239, 319, 640, 1275] {
+                let mut rng = Rng(size as u64);
+                let mut encoder = Encoder::default();
+                let mut decoder = Celt::default();
+                let mut out = [[0f32; MAX_FRAME]; 2];
+                for i in 0..120 {
+                    let pcm = frame(&mut rng, i, channels);
+                    let mut coder = RangeEncoder::new(size);
+                    encoder.encode_as(&mut coder, channels, &pcm, |decisions| {
+                        if any {
+                            any_decisions(&mut rng, decisions);
+                        }
+                    });
+                    let range = coder.range();
+                    let mut bytes = Vec::new();
+                    let name = format!("{channels} channels, {size} bytes, frame {i}");
+                    assert_eq!(coder.finish(&mut bytes), Ok(()), "{name}");
+                    assert_eq!(bytes.len(), size);
+                    let mut rd = RangeDecoder::new(&bytes);
+                    let bands = Bands {
+                        start: 0,
+                        end: BANDS,
+                    };
+                    let stereo = channels == 2;
+                    let header = Frame {
+                        lm: LM,
+                        stereo,
+                        bands,
+                    };
+                    decoder.decode(&mut rd, header, channels, &mut out);
+                    assert!(!rd.corrupt(), "{name}");
+                    assert_eq!(rd.range(), range, "{name}");
+                    assert_eq!(decoder.energy, encoder.energy, "{name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_decoder_ends_every_frame_as_the_encoder() {
+        agree(false);
+    }
+
+    #[test]
+    fn the_decoder_follows_any_decision() {
+        agree(true);
+    }
+
+    /// The decoded signal is the input, `DELAY` samples later.
+    #[test]
+    fn a_tone_comes_back_in_place() {
+        for (channels, size, least) in [(1, 159, 20.0), (2, 239, 15.0), (2, 1275, 45.0)] {
+            let mut encoder = Encoder::default();
+            let mut decoder = Celt::default();
+            let input = |i: usize, c: usize| {
+                let gain = [0.5, 0.2][c];
+                gain * (i as f32 * 0.0701).sin() + 0.1 * (i as f32 * 0.313 + c as f32).sin()
+            };
+            let (mut signal, mut noise) = (0f64, 0f64);
+            for f in 0..25 {
+                let pcm: Vec<f32> = (0..FRAME * channels)
+                    .map(|j| input(f * FRAME + j / channels, j % channels))
+                    .collect();
+                let mut coder = RangeEncoder::new(size);
+                encoder.encode(&mut coder, channels, &pcm);
+                let mut bytes = Vec::new();
+                coder.finish(&mut bytes).unwrap();
+                let mut out = [[0f32; MAX_FRAME]; 2];
+                let header = Frame {
+                    lm: LM,
+                    stereo: channels == 2,
+                    bands: Bands {
+                        start: 0,
+                        end: BANDS,
+                    },
+                };
+                decoder.decode(&mut RangeDecoder::new(&bytes), header, channels, &mut out);
+                for (c, row) in out.iter().enumerate().take(channels) {
+                    for (j, &got) in row.iter().enumerate() {
+                        let Some(i) = (f * FRAME + j).checked_sub(DELAY + FRAME) else {
+                            continue;
+                        };
+                        let want = input(i + FRAME, c);
+                        signal += f64::from(want).powi(2);
+                        noise += f64::from(got - want).powi(2);
+                    }
+                }
+            }
+            let snr = 10.0 * (signal / noise).log10();
+            println!("{channels} channels, {size} bytes: {snr:.1} dB");
+            assert!(
+                snr > least,
+                "{channels} channels, {size} bytes: {snr:.1} dB"
+            );
+        }
+    }
+
+    #[test]
+    fn intensity_follows_the_table() {
+        let band = |kbps: u32| intensity_band(20 * kbps + 80);
+        let table = [
+            (34, 8),
+            (35, 12),
+            (50, 16),
+            (68, 18),
+            (84, 19),
+            (102, 20),
+            (130, BANDS),
+        ];
+        for (rate, want) in table {
+            assert_eq!(band(rate), want, "{rate} kbit/s");
+        }
+    }
+}
