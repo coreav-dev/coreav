@@ -1631,7 +1631,9 @@ result does not depend on how far the decoder has come. That packet is the last
 in decode order that holds a kept frame. In an MP4 track without composition
 offsets the times do not tell which packet that is, and as many packets more
 are sent as the only sequence parameter set in `avcC` states for
-`max_num_reorder_frames`, or 16, the most H.264 allows, when it states none.
+`max_num_reorder_frames`. When it states none, H.264 E.2.1 infers the number
+of frames its level can hold (`MaxDpbFrames`), 5 for 1280x720 at level 3.1.
+It is 16, the most H.264 allows, when the level or the set is not usable.
 
 An encode that keeps video is a refusal (exit status 4) that reaches fallback
 when a damaged or cut source stops it, while it is read, decoded or encoded:

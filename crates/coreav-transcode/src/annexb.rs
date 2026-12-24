@@ -830,6 +830,7 @@ struct Sps {
     bit_depth_chroma: u8,
     log2_max_frame_num: u32,
     poc: PocType,
+    max_num_ref_frames: u32,
     frame_mbs_only: bool,
     width: u32,
     height: u32,
@@ -860,9 +861,34 @@ pub fn sps_aspect_ratio_info(nal: &[u8]) -> Result<Option<SpsAspect>, Error> {
     }))
 }
 
-/// `max_num_reorder_frames` of an `avcC` record (ISO/IEC 14496-15 5.3.3.1)
-/// with one sequence parameter set, when that set states it.
-pub(crate) fn declared_reorder(record: &[u8]) -> Option<u32> {
+/// Table A-1: (`level_idc`, `MaxDpbMbs`). Level 1b is 11 or 9.
+const MAX_DPB_MBS: [(u8, u64); 20] = [
+    (10, 396),
+    (9, 396),
+    (11, 900),
+    (12, 2_376),
+    (13, 2_376),
+    (20, 2_376),
+    (21, 4_752),
+    (22, 8_100),
+    (30, 8_100),
+    (31, 18_000),
+    (32, 20_480),
+    (40, 32_768),
+    (41, 32_768),
+    (42, 34_816),
+    (50, 110_400),
+    (51, 184_320),
+    (52, 184_320),
+    (60, 696_320),
+    (61, 696_320),
+    (62, 696_320),
+];
+
+/// The most frames before a frame in decode order and after it in output
+/// order, for an `avcC` record (ISO/IEC 14496-15 5.3.3.1) with one sequence
+/// parameter set: `max_num_reorder_frames`, or what E.2.1 infers without it.
+pub(crate) fn most_reordered(record: &[u8]) -> Option<u64> {
     let (head, sets) = record.split_at_checked(8)?;
     let [1, _, _, _, _, count, high, low] = *head else {
         return None;
@@ -871,7 +897,24 @@ pub(crate) fn declared_reorder(record: &[u8]) -> Option<u32> {
         return None;
     }
     let nal = sets.get(..usize::from(u16::from_be_bytes([high, low])))?;
-    parse_sps(nal).ok()?.max_num_reorder_frames
+    let sps = parse_sps(nal).ok()?;
+    if let Some(frames) = sps.max_num_reorder_frames {
+        return Some(frames.into());
+    }
+    let intra = matches!(sps.profile_idc, 44 | 86 | 100 | 110 | 122 | 244)
+        && sps.constraint_flags & 0x10 != 0;
+    // Output order is decoding order with picture order count type 2
+    // (8.2.1.3).
+    if intra || matches!(sps.poc, PocType::FrameNum) {
+        return Some(0);
+    }
+    let (_, macroblocks) = MAX_DPB_MBS
+        .iter()
+        .find(|(level, _)| *level == sps.level_idc)?;
+    let frame = u64::from(sps.width.div_ceil(16)) * u64::from(sps.height.div_ceil(16));
+    // A stream may keep more reference frames than its level allows.
+    let frames = macroblocks.checked_div(frame)?;
+    Some(frames.max(sps.max_num_ref_frames.into()))
 }
 
 /// The profiles whose sequence parameter sets carry `chroma_format_idc`
@@ -965,7 +1008,7 @@ fn parse_sps(nal: &[u8]) -> Result<Sps, Error> {
         2 => PocType::FrameNum,
         _ => return Err(Invalid("pic_order_cnt_type above 2")),
     };
-    r.ue()?; // max_num_ref_frames
+    let max_num_ref_frames = r.ue()?;
     r.flag()?; // gaps_in_frame_num_value_allowed_flag
     let width_mbs = u64::from(r.ue()?) + 1;
     let height_map_units = u64::from(r.ue()?) + 1;
@@ -1035,6 +1078,7 @@ fn parse_sps(nal: &[u8]) -> Result<Sps, Error> {
         bit_depth_chroma: small(depth_chroma),
         log2_max_frame_num,
         poc,
+        max_num_ref_frames,
         frame_mbs_only,
         width,
         height,

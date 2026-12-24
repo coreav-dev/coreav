@@ -1463,10 +1463,11 @@ fn times_in_decode_order(video: &VideoStream) -> bool {
 /// Most pictures that a stream with this configuration has before a picture in
 /// decode order and after it in display order.
 fn most_reordered(config: Option<&coreav_decode::CodecConfig>) -> usize {
-    let declared = config
+    config
         .filter(|config| config.kind == coreav_decode::ConfigKind::Avcc)
-        .and_then(|config| annexb::declared_reorder(&config.data));
-    declared.map_or(MAX_REORDERED, |frames| frames as usize)
+        .and_then(|config| annexb::most_reordered(&config.data))
+        .and_then(|frames| usize::try_from(frames).ok())
+        .map_or(MAX_REORDERED, |frames| frames.min(MAX_REORDERED))
 }
 
 /// `num / den` frames a second as the encoder's rate: the nearer of the
@@ -2615,6 +2616,24 @@ mod tests {
         assert_eq!(most_reordered(Some(&record(&none))), 0);
         assert_eq!(most_reordered(Some(&record(&two[..18]))), 16);
         assert_eq!(most_reordered(None), 16);
+        // Without a declaration: 1280x720 at level 3.1, 1920x1080 at level 4
+        // and 64x48 at level 1.2.
+        let hd = [0x27, 0x64, 0x00, 0x1f, 0xac, 0x56, 0x80, 0x50, 0x05, 0xb9];
+        let full_hd = [
+            0x27, 0x42, 0x00, 0x28, 0xab, 0x40, 0x3c, 0x01, 0x13, 0xf2, 0xa0,
+        ];
+        let small = [
+            0x27, 0x64, 0x00, 0x0c, 0xac, 0x56, 0x83, 0x0d, 0xe0, 0x41, 0x86, 0x50,
+        ];
+        assert_eq!(most_reordered(Some(&record(&hd))), 5);
+        assert_eq!(most_reordered(Some(&record(&full_hd))), 4);
+        assert_eq!(most_reordered(Some(&record(&small))), 16);
+        let mut intra = hd;
+        intra[2] = 0x10;
+        assert_eq!(most_reordered(Some(&record(&intra))), 0);
+        let mut unknown_level = hd;
+        unknown_level[3] = 7;
+        assert_eq!(most_reordered(Some(&record(&unknown_level))), 16);
     }
 
     #[test]
