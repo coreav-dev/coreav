@@ -1142,6 +1142,9 @@ fn the_minimum_gop_follows_the_rate_ffmpeg_finds() {
         "0:v",
         "-c",
         "copy",
+        // Random IDs can hold the bytes searched for below.
+        "-fflags",
+        "+bitexact",
         skipped.to_str().unwrap(),
     ]);
     let mut bytes = std::fs::read(&skipped).unwrap();
