@@ -1831,30 +1831,47 @@ impl Decision<'_> {
         cbases: &[Tile; 2],
         a: IntraAvail,
     ) -> Result<(Ranked, Ranked)> {
-        let mut lumas = [UNRANKED; 4];
-        let mut chromas = [UNRANKED; 4];
-        scratch.luma.tile.clone_from(base);
-        scratch.chroma.tiles.clone_from(cbases);
-        for (mode, (luma, chroma)) in (0..4).zip(lumas.iter_mut().zip(chromas.iter_mut())) {
+        Ok((
+            self.ranked_luma(&mut scratch.luma.tile, base, a)?,
+            self.ranked_chroma(&mut scratch.chroma.tiles, cbases, a)?,
+        ))
+    }
+
+    fn ranked_luma(&self, tile: &mut Tile, base: &Tile, a: IntraAvail) -> Result<Ranked> {
+        let mut ranked = [UNRANKED; 4];
+        tile.clone_from(base);
+        for (mode, slot) in (0..4).zip(&mut ranked) {
             if legal(mode, 16, a) {
-                let tile = &mut scratch.luma.tile;
                 tile.prediction(0, 0, 16, a, mode)?;
-                *luma = (tile.satd(self.source, 0, 0, 16)?, mode);
+                *slot = (tile.satd(self.source, 0, 0, 16)?, mode);
             }
+        }
+        ranked.sort_unstable();
+        Ok(ranked)
+    }
+
+    fn ranked_chroma(
+        &self,
+        tiles: &mut [Tile; 2],
+        bases: &[Tile; 2],
+        a: IntraAvail,
+    ) -> Result<Ranked> {
+        let mut ranked = [UNRANKED; 4];
+        tiles.clone_from(bases);
+        for (mode, slot) in (0..4).zip(&mut ranked) {
             if legal(mode, 8, a) {
                 let mut rate = self.contexts.estimate();
                 rate.chroma_mode(mode, self.context.cabac());
                 let mut score = self.intra_weight().satd()?.cost(rate.rate);
-                for (tile, source) in scratch.chroma.tiles.iter_mut().zip(self.csources) {
+                for (tile, source) in tiles.iter_mut().zip(self.csources) {
                     tile.prediction(0, 0, 8, a, mode)?;
                     score += tile.satd(source, 0, 0, 8)?;
                 }
-                *chroma = (score, mode);
+                *slot = (score, mode);
             }
         }
-        lumas.sort_unstable();
-        chromas.sort_unstable();
-        Ok((lumas, chromas))
+        ranked.sort_unstable();
+        Ok(ranked)
     }
 
     fn quick_intra(
@@ -1865,14 +1882,24 @@ impl Decision<'_> {
         a: IntraAvail,
         scope: IntraScope,
         ceiling: Option<Ceiling>,
+        coded: bool,
     ) -> Result<()> {
-        let (lumas, chromas) = self.ranked_modes(slot, base, cbases, a)?;
+        let lumas = self.ranked_luma(&mut slot.luma.tile, base, a)?;
         let luma = *lumas
             .first()
             .filter(|r| **r != UNRANKED)
             .ok_or(Error::Internal)?;
+        if let IntraScope::Quick(Some(rank)) = scope
+            && (self.context.b_slice || !coded)
+            && luma.0 > rank.saturating_mul(3)
+        {
+            slot.inter = None;
+            slot.prune();
+            return Ok(());
+        }
         let luma_mode = luma.1;
-        let chroma_mode = chromas
+        let chroma_mode = self
+            .ranked_chroma(&mut slot.chroma.tiles, cbases, a)?
             .first()
             .filter(|r| **r != UNRANKED)
             .ok_or(Error::Internal)?
@@ -1940,7 +1967,10 @@ impl Decision<'_> {
         }
         if !exhaustive {
             let ceiling = ceiling(slots, floor);
-            match self.quick_intra(slots.trial(), base, cbases, a, scope, ceiling) {
+            let coded = slots
+                .best()
+                .is_none_or(|best| best.state.cabac.patterns().1 != 0);
+            match self.quick_intra(slots.trial(), base, cbases, a, scope, ceiling, coded) {
                 Ok(()) => {
                     slots.keep();
                     return Ok(());
@@ -2091,7 +2121,7 @@ impl Decision<'_> {
         scope: IntraScope,
     ) -> Result<Candidate> {
         let mut candidate = Candidate::empty();
-        self.quick_intra(&mut candidate, base, cbases, a, scope, None)?;
+        self.quick_intra(&mut candidate, base, cbases, a, scope, None, true)?;
         Ok(candidate)
     }
 
