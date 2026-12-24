@@ -653,7 +653,7 @@ fn intra_block_copy_frames_round_trip() {
         };
         assert!(hdr.allow_intrabc);
         let (results, blocks) = round_trip_blocks(&seq, &hdr, rng.next(), 90);
-        copied += blocks.mi.iter().filter(|mi| mi.is_inter).count();
+        copied += blocks.each_mi().filter(|mi| mi.is_inter).count();
         decoded += usize::from(results.iter().all(|(_, r)| r.is_ok()));
     }
 }
@@ -729,9 +729,11 @@ fn a_tile_too_short_for_its_frame_stops_early() {
         ))
     );
     let decoded = blocks
-        .mi
-        .iter()
+        .each_mi()
         .filter(|mi| **mi != Default::default())
         .count();
-    assert!(decoded > 0 && decoded * 1000 < blocks.mi.len(), "{decoded}");
+    assert!(
+        decoded > 0 && decoded * 1000 < blocks.each_mi().count(),
+        "{decoded}"
+    );
 }
