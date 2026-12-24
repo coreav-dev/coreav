@@ -50,7 +50,7 @@ fn samples(dir: &Path, file: &str) -> Vec<u8> {
 /// The raw 16-bit PCM CoreAV writes from `file`.
 fn raw(dir: &Path, file: &str) -> Vec<u8> {
     let options = ["-map", "0:a", "-f", "s16le"];
-    let result = native(dir, file, &options, "raw.pcm");
+    let result = native(dir, &[], file, &options, "raw.pcm");
     assert!(result.status.success(), "{file}: {result:?}");
     std::fs::read(dir.join("raw.pcm")).unwrap()
 }
@@ -128,7 +128,7 @@ fn pcm_beside_encoded_video_matches_the_pinned_ffmpeg() {
     {
         let (mine, theirs) = (format!("native-{index}.mp4"), format!("oracle-{index}.mp4"));
         let options = [&PCM, options].concat();
-        let result = native(dir, file, &options, &mine);
+        let result = native(dir, &[], file, &options, &mine);
         assert!(result.status.success(), "{file} {options:?}: {result:?}");
         ffmpeg(
             &[&["-i", file], &options[..], &[theirs.as_str()]].concat(),
@@ -169,7 +169,7 @@ fn an_opus_source_ends_where_its_edit_does() {
     let fixture = Fixture::new("pcm-video-opus");
     let dir = &fixture.0;
     source(&fixture, "source.mp4", SINE, &["-c:a", "libopus"]);
-    let result = native(dir, "source.mp4", &PCM, "native.mp4");
+    let result = native(dir, &[], "source.mp4", &PCM, "native.mp4");
     assert!(result.status.success(), "{result:?}");
     ffmpeg(
         &[&["-i", "source.mp4"], &PCM[..], &["oracle.mp4"]].concat(),
@@ -239,7 +239,7 @@ fn unmatched_pcm_beside_video_refuses_without_touching_the_destination() {
         let output = dir.join(kept);
         std::fs::write(&output, b"kept").unwrap();
         let options = [&PCM, *options].concat();
-        let result = native(dir, file, &options, kept);
+        let result = native(dir, &[], file, &options, kept);
         assert_eq!(
             result.status.code(),
             Some(4),

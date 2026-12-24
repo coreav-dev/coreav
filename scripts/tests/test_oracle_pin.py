@@ -120,7 +120,7 @@ class OraclePin(unittest.TestCase):
         needed = {'R2_ENDPOINT': 'secrets.COREAV_CORPUS_R2_ENDPOINT',
                   'R2_ACCESS_KEY_ID': 'secrets.COREAV_CORPUS_R2_ACCESS_KEY_ID',
                   'R2_SECRET_ACCESS_KEY': 'secrets.COREAV_CORPUS_R2_SECRET_ACCESS_KEY',
-                  'R2_BUCKET': 'vars.COREAV_CORPUS_R2_BUCKET'}
+                  'R2_BUCKET': 'secrets.COREAV_CORPUS_R2_BUCKET || vars.COREAV_CORPUS_R2_BUCKET'}
         problems = []
         for name, job in data.get('jobs', {}).items():
             for step in job.get('steps', []):
@@ -150,7 +150,7 @@ class OraclePin(unittest.TestCase):
         del install['env']['R2_BUCKET']
         self.assertEqual(self.extractor_credential_problems(data),
                          ['training-identity: the extractor install does not receive R2_BUCKET'])
-        install['env']['R2_BUCKET'] = '${{ secrets.COREAV_CORPUS_R2_BUCKET }}'
+        install['env']['R2_BUCKET'] = '${{ vars.COREAV_CORPUS_R2_BUCKET }}'
         install['env']['R2_ACCESS_KEY_ID'] = '${{ vars.COREAV_CORPUS_R2_ACCESS_KEY_ID }}'
         install['env']['R2_ENDPOINT'] = '${{ secrets.R2_ENDPOINT }}'
         self.assertEqual(self.extractor_credential_problems(data),

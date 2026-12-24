@@ -32,7 +32,7 @@ fn lossless(fixture: &Fixture, file: &str, audio: &str, options: &[&str]) {
 
 fn compared(dir: &Path, index: usize, source: &str, options: &[&str]) -> [String; 2] {
     let (mine, theirs) = (format!("native-{index}.mp4"), format!("oracle-{index}.mp4"));
-    let result = native(dir, source, options, &mine);
+    let result = native(dir, &[], source, options, &mine);
     assert!(result.status.success(), "{source} {options:?}: {result:?}");
     ffmpeg(
         &[&["-i", source], options, &[theirs.as_str()]].concat(),
@@ -325,7 +325,7 @@ fn unmatched_mp3_encodes_refuse_without_touching_the_destination() {
         let output = dir.join(file);
         std::fs::write(&output, b"kept").unwrap();
         let options = [&["-c:a", "libmp3lame"], *options].concat();
-        let result = native(dir, source, &options, file);
+        let result = native(dir, &[], source, &options, file);
         assert_eq!(
             result.status.code(),
             Some(4),

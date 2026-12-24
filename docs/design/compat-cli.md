@@ -100,7 +100,7 @@ backend, its `aac` encoder the `ffmpeg` program run as a process of its
 own (`coreav transcode --audio aac`), so strict-safe mode refuses every
 such line before the input is read.
 
-Native H.264 output accepts `-b:v`, `-crf`, `-preset` and `-s` within the transcode pipeline's limits, and in MP4 an output `-frames:v` or `-t` ([transcode.md](transcode.md), "Output limits"). The frame-rate mode option `-vsync` accepts only `0` or `passthrough`; other values still fall back or are refused in strict-safe mode.
+Native H.264 output accepts `-b:v`, `-crf`, `-preset` and `-s` within the transcode pipeline's limits, and in MP4 `-ss` and an output `-frames:v` or `-t` ([transcode.md](transcode.md), "Seeks and output limits"). The frame-rate mode option `-vsync` accepts only `0` or `passthrough`; other values still fall back or are refused in strict-safe mode.
 
 Headerless audio output accepts `-f f32le` and `-f s16le`, their matching PCM codecs, and stdin/stdout descriptors through the [registered raw audio pipeline](raw-audio-pipes.md). Decoder eligibility distinguishes exact and conformance-only paths, while downmix, rate conversion and packing always require exact registration. Unregistered stages keep the fallback and strict-safe exit 4. [Bounded standalone WAVE PCM input](wav-pcm-source.md) reuses the existing parser's validated data spans; probing support alone never grants source eligibility.
 
@@ -1061,6 +1061,8 @@ the writers' layout, quoting and escaping, number formats, which keys
 appear and in what order, and `-show_entries`'s selection rules, as the
 pinned `ffprobe` 7.0.2 prints them for the same command. The black box is
 the only source for those rules.
+
+**Standard input** (`-`, `pipe:`, `pipe:0`) is a native `ffprobe` input for MP4. A pipe hides from `ffprobe` what it cannot seek back to, so some files answer with fewer keys than on disk; [the design note](ffprobe-stdin-json.md) has the layouts, the bounds and what goes to the fallback.
 
 **Input summaries on standard error** are a separate native output contract for `ffprobe INPUT` and `ffprobe -i INPUT` without section options. The [input-summary plan](input-summary.md) requires byte-identical summary text against the pinned FFmpeg 9.0.2, including metadata, chapters, programs and supported stream side data. An unsupported summary falls back before printing any partial summary, or exits 4 under strict-safe. Diagnostic levels below info suppress the summary; detailed or decorated logging uses fallback. Sectioned commands retain their existing standard-error behavior. `-show_error` prints the error section on standard output, as `ffprobe` does.
 

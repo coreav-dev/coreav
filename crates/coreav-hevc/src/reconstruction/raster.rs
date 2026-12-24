@@ -101,7 +101,7 @@ impl Producer {
                 || frame.stats != IntraStats::default()
                 || frame.inter_stats != InterStats::default()
                 || frame.filter_ctus.iter().any(|ctu| ctu.seen)
-                || frame.cells.iter().any(|cell| cell.reconstructed != 0)
+                || frame.cells.iter().any(|cell| cell.reconstructed() != 0)
                 || frame.planes[0].len() != width * height
                 || frame.planes[1].len() != width / 2 * (height / 2)
                 || frame.planes[2].len() != frame.planes[1].len()
@@ -554,12 +554,12 @@ pub(in crate::reconstruction) mod tests {
                 .enumerate()
             {
                 let (x, y) = (index % (width / 4) * 4, index / (width / 4) * 4);
-                cell.mode = Some(super::super::IntraMode::new(26)?);
-                cell.reconstructed = 7;
-                cell.qp = 30;
-                cell.slice = 1;
-                cell.edges = u8::from(x % 8 == 0) | (u8::from(y % 8 == 0) << 1);
-                cell.transform_edges = cell.edges;
+                cell.set_mode(Some(coreav_kernels_hevc::IntraMode::new(26)?));
+                cell.set_reconstructed(7);
+                cell.set_qp(30);
+                cell.set_slice(1);
+                cell.set_edges(u8::from(x % 8 == 0) | (u8::from(y % 8 == 0) << 1));
+                cell.set_transform_edges(cell.edges());
             }
             frame.filter_ctus[0] = super::super::filter::Ctu {
                 seen: true,
@@ -589,7 +589,7 @@ pub(in crate::reconstruction) mod tests {
         serial.finalize(0, usize::MAX)?;
         let actual = sink.retain(producer.finish()?)?;
         assert_eq!(actual.stats.pcm_units, 0);
-        assert!(actual.cells[ctb / 4 * (width / 4)].mode.is_some());
+        assert!(actual.cells[ctb / 4 * (width / 4)].mode().is_some());
         assert_eq!(raster_bins, serial_bins);
         assert_eq!(actual.planes, serial.planes);
         assert_eq!(actual.stats, serial.stats);
@@ -618,10 +618,18 @@ pub(in crate::reconstruction) mod tests {
         assert_eq!(serial_bins, producer_bins);
         let actual = sink.retain(producer.finish()?)?;
         assert_eq!(
-            actual.cells.iter().map(|cell| cell.qp).collect::<Vec<_>>(),
-            serial.cells.iter().map(|cell| cell.qp).collect::<Vec<_>>()
+            actual
+                .cells
+                .iter()
+                .map(|cell| cell.qp())
+                .collect::<Vec<_>>(),
+            serial
+                .cells
+                .iter()
+                .map(|cell| cell.qp())
+                .collect::<Vec<_>>()
         );
-        assert!(actual.cells.iter().any(|cell| cell.qp == 29));
+        assert!(actual.cells.iter().any(|cell| cell.qp() == 29));
         Ok(())
     }
 

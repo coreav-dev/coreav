@@ -36,7 +36,7 @@ use coreav_isobmff::{BufferedSource, FileSource, Rational, Source};
 use coreav_isobmff_write::mux::{Nclx, avc1_sample_entry};
 use coreav_isobmff_write::{
     AudioReplacement, ExtractError, MatroskaRemuxError, MatroskaRemuxOptions, MatroskaRemuxSummary,
-    Metadata, OnUnsupported, RemuxOptions, RemuxSummary, Replacement, ReplacementSample,
+    Metadata, OnUnsupported, OwnEnd, RemuxOptions, RemuxSummary, Replacement, ReplacementSample,
     Replacements, remux_matroska_replacing, remux_mp4_replacing,
 };
 use coreav_thumbnail::{Container, ThumbnailOptions, VideoStream};
@@ -44,7 +44,7 @@ use coreav_worker::ExecLauncher;
 
 use crate::aac::AacAudio;
 use crate::annexb::{self, AnnexBReader};
-use crate::audio::{AudioEnd, AudioSummary, Encode, EncodedAudio, OpusAudio};
+use crate::audio::{AudioEnd, AudioRange, AudioSummary, Encode, EncodedAudio, OpusAudio};
 use crate::encoder::{
     Encoder, EncoderChoice, EncoderLimits, EncoderProgram, EncoderSettings, FrameRate, RateControl,
     Sink, Timing, find_encoder, min_keyint,
@@ -81,6 +81,10 @@ const PACE_POLL: Duration = Duration::from_millis(1);
 const ENCODER_FRAMES: u64 = 128;
 const ENCODER_FRAMES_PER_THREAD: u64 = 16;
 const ENCODER_FIXED_BYTES: u64 = 1 << 30;
+/// Most packets decoded before the first frame a seek keeps. FFmpeg starts
+/// at any keyframe, so it is far faster on a file without closer pictures
+/// that decoding can start at.
+const MAX_PREROLL: usize = 3_000;
 /// The encoder's address space is at most this many times the decode
 /// budget, and at most half the host's memory.
 const ENCODER_BUDGET_TIMES: u64 = 4;
@@ -122,6 +126,24 @@ pub enum SourceKind {
     Mp4,
     /// Matroska and WebM.
     Matroska,
+}
+
+/// Where an MP4 output starts in its source, in seconds from the source's
+/// start, as `ffmpeg -ss` starts an encode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputStart {
+    /// `-ss` before `-i`. FFmpeg moves the source's times by this one,
+    /// rounded to the nearest tick of the video's time base.
+    Input(Rational),
+    /// `-ss` after `-i`. FFmpeg times the frames from exactly this time.
+    Output(Rational),
+}
+
+impl OutputStart {
+    fn seconds(self) -> Rational {
+        let (Self::Input(seconds) | Self::Output(seconds)) = self;
+        seconds
+    }
 }
 
 /// Where an MP4 output ends before its source does, as `ffmpeg`'s output
@@ -209,8 +231,14 @@ pub struct TranscodeOptions {
     pub decode_limits: coreav_decode::Limits,
     /// The largest spool file.
     pub max_spool_bytes: u64,
-    /// Where the output ends; `None` for the source's end. Only MP4 output
-    /// from an MP4 source, with H.264 video and no audio or AAC audio.
+    /// Where the output starts; `None` for the source's start. Only where
+    /// [`Self::limit`] is taken, and not for reordered video without
+    /// presentation times, whose packets do not say which frames start
+    /// before it.
+    pub start: Option<OutputStart>,
+    /// Where the output ends, from its start; `None` for the source's end.
+    /// Only MP4 output from an MP4 source, with H.264 video and no audio or
+    /// AAC audio.
     pub limit: Option<OutputLimit>,
 }
 
@@ -241,6 +269,7 @@ impl Default for TranscodeOptions {
             matroska_limits: coreav_mkv::Limits::default(),
             decode_limits: coreav_decode::Limits::default(),
             max_spool_bytes: MAX_SPOOL_BYTES,
+            start: None,
             limit: None,
         }
     }
@@ -557,19 +586,23 @@ fn execute<S: Source, W: Write>(
     if options.matroska_output.is_some() && matches!(options.audio, AudioMode::Pcm(_)) {
         return Err(unsupported("PCM audio beside video in Matroska output"));
     }
-    if let Some(limit) = options.limit {
+    let part = options.start.is_some() || options.limit.is_some();
+    let start = options
+        .start
+        .unwrap_or(OutputStart::Output(Rational::from_int(0)));
+    if part {
         if options.matroska_output.is_some()
             || kind != SourceKind::Mp4
             || !matches!(mode, VideoMode::H264)
             || !matches!(options.audio, AudioMode::None | AudioMode::Aac(_))
         {
             return Err(unsupported(
-                "an output limit outside MP4 output from an MP4 source with H.264 video and no audio or AAC audio",
+                "a seek or an output limit outside MP4 output from an MP4 source with H.264 video and no audio or AAC audio",
             ));
         }
-        match limit {
-            OutputLimit::Frames(0) => return Err(unsupported("a frame limit of zero")),
-            OutputLimit::Duration(seconds) if seconds.num <= 0 => {
+        match options.limit {
+            Some(OutputLimit::Frames(0)) => return Err(unsupported("a frame limit of zero")),
+            Some(OutputLimit::Duration(seconds)) if seconds.num <= 0 => {
                 return Err(unsupported("an output duration that is not above zero"));
             }
             _ => {}
@@ -579,7 +612,7 @@ fn execute<S: Source, W: Write>(
     demux.isobmff_limits = options.isobmff_limits;
     demux.matroska_limits = options.matroska_limits;
     demux.policy = options.policy.clone();
-    let video = coreav_thumbnail::video_stream(&mut source, &demux)?;
+    let mut video = coreav_thumbnail::video_stream(&mut source, &demux)?;
     match (kind, video.container) {
         (SourceKind::Mp4, Container::Mp4) | (SourceKind::Matroska, Container::Matroska) => {}
         _ => return Err(unsupported("the source is not of the container named")),
@@ -590,6 +623,7 @@ fn execute<S: Source, W: Write>(
         return Err(unsupported(format!("the video stream has {warning}")));
     }
     let mut video_end = None;
+    let mut first = 0;
     let prepared = match mode {
         VideoMode::H264 => {
             let mut presented = Presented::of(&video)?;
@@ -629,9 +663,21 @@ fn execute<S: Source, W: Write>(
             };
             #[cfg(not(feature = "h264-native"))]
             let program = external()?;
+            if part {
+                seek(&mut video, &presented, start)?;
+                presented = Presented::of(&video)?;
+            }
+            if options.start.is_some() {
+                first = video.decode_start(&mut source)?;
+                let wanted = video.packets.iter().position(|p| p.presented);
+                if wanted.is_some_and(|wanted| wanted - first > MAX_PREROLL) {
+                    return Err(unsupported(
+                        "a seek too far after the last picture that decoding can start at",
+                    ));
+                }
+            }
             if let Some(limit) = options.limit {
-                let start = video.presentation.map_or(0, |window| window.start);
-                video_end = Some(presented.limit(limit, video.time_base, start)?);
+                video_end = Some(presented.limit(limit, video.time_base)?);
             }
             PreparedVideo::H264 {
                 presented,
@@ -688,18 +734,21 @@ fn execute<S: Source, W: Write>(
         }
         _ => None,
     };
-    let audio_end = match options.limit {
-        Some(OutputLimit::Duration(seconds)) => Some(AudioEnd::At(seconds)),
-        Some(OutputLimit::Frames(_)) => video_end.map(AudioEnd::FramesBy),
-        None => None,
-    };
+    let audio_range = part.then(|| AudioRange {
+        start: start.seconds(),
+        end: match options.limit {
+            Some(OutputLimit::Duration(seconds)) => Some(AudioEnd::At(seconds)),
+            Some(OutputLimit::Frames(_)) => video_end.map(AudioEnd::FramesBy),
+            None => None,
+        },
+    });
     let audio = match (encode, &options.audio) {
         (_, AudioMode::Pcm(pcm)) => Some(EncodedAudio::pcm(pcm)?),
         (Some(encode), _) => Some(crate::audio::encode(
             &mut source,
             &encode,
             None,
-            audio_end,
+            audio_range,
             crate::audio::Timing::default(),
             &coreav_audio::Limits {
                 isobmff: options.isobmff_limits,
@@ -763,7 +812,7 @@ fn execute<S: Source, W: Write>(
             timecodes: timecodes.as_ref().map(|t| t.path.clone()),
             options,
             video: &video,
-            keep: options.limit.map(|_| presented.times.len()),
+            keep: part.then_some(presented.times.len()),
             presented,
             frame_rate,
             program,
@@ -797,7 +846,7 @@ fn execute<S: Source, W: Write>(
         cap: limits.max_pending_bytes / 4,
         stall: PACE_STALL,
     };
-    for (index, packet) in video.packets.iter().enumerate() {
+    for (index, packet) in video.packets.iter().enumerate().skip(first) {
         if Instant::now() >= deadline {
             return Err(timed_out());
         }
@@ -861,7 +910,10 @@ fn execute<S: Source, W: Write>(
         height: completed.presentation_size.1,
         samples: &completed.samples,
         last_duration: completed.last_duration,
-        trim_end: options.limit.is_some(),
+        own_timeline: part.then_some(match options.start {
+            Some(_) => OwnEnd::LastFrame,
+            None => OwnEnd::SourceEdit,
+        }),
         data,
     };
     let audio_description = audio
@@ -1208,47 +1260,32 @@ impl Presented {
         self.pts.contains(&pts)
     }
 
-    /// Keeps only the frames `limit` keeps, timed from `start`, the
-    /// first time the source presents; the end of the last frame kept, in
-    /// seconds from `start`. The first frame must start at
-    /// `start`: `ffmpeg` drops a first frame that starts before the
-    /// presentation, which this encode keeps.
-    fn limit(
-        &mut self,
-        limit: OutputLimit,
-        time_base: Rational,
-        start: i64,
-    ) -> Result<Rational, Error> {
+    /// Keeps only the frames `limit` keeps, timed from 0 ([`seek`]); the
+    /// end of the last frame kept, in seconds.
+    fn limit(&mut self, limit: OutputLimit, time_base: Rational) -> Result<Rational, Error> {
         let overflow = || unsupported("an output limit whose times overflow");
         let seconds = |ticks: i128| {
             ticks
                 .checked_mul(time_base.num)
                 .and_then(|num| Rational::new(num, time_base.den))
         };
-        if self.times.first().is_some_and(|first| *first != start) {
-            return Err(unsupported(
-                "an output limit on video whose first frame does not start where its presentation starts",
-            ));
-        }
         let keep = match limit {
             OutputLimit::Frames(frames) => usize::try_from(frames).unwrap_or(usize::MAX),
             OutputLimit::Duration(end) => {
-                // Frames that start before `end` rounded to the nearest tick,
-                // where the pinned FFmpeg cuts.
-                let ticks = end
-                    .num
-                    .checked_mul(i128::from(time_base.den))
-                    .zip(
-                        u64::try_from(time_base.num)
-                            .ok()
-                            .and_then(|num| end.den.checked_mul(num)),
-                    )
-                    .and_then(|(num, den)| Rational::new(num, den))
-                    .ok_or_else(overflow)?
-                    .round();
+                // The pinned FFmpeg cuts at `end` rounded to the nearest
+                // tick when the first frame starts at 0, else at `end`.
+                let end = ticks(end, time_base).ok_or_else(overflow)?;
+                let end = match self.times.first() {
+                    Some(0) => Rational::from_int(end.round()),
+                    _ => end,
+                };
                 self.times
                     .iter()
-                    .take_while(|time| i128::from(**time) - i128::from(start) < ticks)
+                    .take_while(|time| {
+                        i128::from(**time)
+                            .checked_mul(i128::from(end.den))
+                            .is_some_and(|time| time < end.num)
+                    })
                     .count()
             }
         };
@@ -1258,8 +1295,86 @@ impl Presented {
             return Err(unsupported("an output limit that keeps no video frame"));
         };
         let duration = self.last_duration(&self.times, Some(*source));
-        seconds(i128::from(*last) - i128::from(start) + i128::from(duration)).ok_or_else(overflow)
+        seconds(i128::from(*last) + i128::from(duration)).ok_or_else(overflow)
     }
+
+    /// The interval between the frames, when it is one and the same.
+    fn interval(&self) -> Option<i64> {
+        let mut steps = self.times.windows(2).map(|w| match w {
+            [a, b] => b.checked_sub(*a),
+            _ => None,
+        });
+        let step = steps.next()?.filter(|step| *step > 0)?;
+        steps.all(|s| s == Some(step)).then_some(step)
+    }
+}
+
+/// `seconds` in ticks of `time_base`.
+fn ticks(seconds: Rational, time_base: Rational) -> Option<Rational> {
+    let den = seconds
+        .den
+        .checked_mul(u64::try_from(time_base.num).ok()?)?;
+    let num = seconds.num.checked_mul(i128::from(time_base.den))?;
+    Rational::new(num, den)
+}
+
+/// Moves `video` onto the timeline of an output that starts at `start` in
+/// its presentation, as the pinned `ffmpeg` moves it: the frames that start
+/// before that time, rounded to the nearest tick, are not presented, and
+/// the first one kept starts at the multiple of the frame interval nearest
+/// its distance from that time, halves rounded up. `presented` are the
+/// frames of `video` as it is. The first of them must start where the
+/// presentation starts: `ffmpeg` drops a first frame that starts earlier,
+/// which this encode keeps.
+fn seek(video: &mut VideoStream, presented: &Presented, start: OutputStart) -> Result<(), Error> {
+    let overflow = || unsupported("a seek whose times overflow");
+    let origin = video.presentation.map_or(0, |window| window.start);
+    if presented.times.first() != Some(&origin) {
+        return Err(unsupported(
+            "a seek or an output limit on video whose first frame does not start where its presentation starts",
+        ));
+    }
+    let exact = ticks(start.seconds(), video.time_base).ok_or_else(overflow)?;
+    let cut = i64::try_from(exact.round())
+        .ok()
+        .and_then(|cut| origin.checked_add(cut))
+        .ok_or_else(overflow)?;
+    let Some(first) = presented.distinct.iter().copied().find(|pts| *pts >= cut) else {
+        return Err(unsupported("a seek that leaves no video frame"));
+    };
+    let from = match start {
+        OutputStart::Input(_) => Rational::from_int(exact.round()),
+        OutputStart::Output(_) => exact,
+    };
+    // The first frame's distance from `from`, in ticks over `from.den`.
+    let gap = first
+        .checked_sub(origin)
+        .and_then(|first| i128::from(first).checked_mul(i128::from(from.den)))
+        .and_then(|first| first.checked_sub(from.num))
+        .ok_or_else(overflow)?;
+    let time = if gap == 0 {
+        0
+    } else {
+        let interval = presented.interval().ok_or_else(|| {
+            unsupported("a seek between frames of video whose frames are not evenly spaced")
+        })?;
+        u64::try_from(interval)
+            .ok()
+            .and_then(|interval| Rational::new(gap, from.den.checked_mul(interval)?))
+            .and_then(|intervals| i64::try_from(intervals.round()).ok())
+            .and_then(|intervals| intervals.checked_mul(interval))
+            .ok_or_else(overflow)?
+    };
+    let moved = first.checked_sub(time).ok_or_else(overflow)?;
+    for packet in &mut video.packets {
+        packet.presented &= packet.pts >= first;
+        packet.pts = packet.pts.checked_sub(moved).ok_or_else(overflow)?;
+        packet.dts = match packet.dts {
+            Some(dts) => Some(dts.checked_sub(moved).ok_or_else(overflow)?),
+            None => None,
+        };
+    }
+    Ok(())
 }
 
 /// Whether the stream's times are its decode times: an MP4 track of a
@@ -1668,7 +1783,7 @@ impl Run<'_> {
         };
         if self.keep.is_some() && self.sent_pts != self.presented.times {
             return Err(unsupported(
-                "the decoder did not return the frames the output limit keeps",
+                "the decoder did not return the frames a seek or an output limit keeps",
             ));
         }
         let frames = encoder.frames_sent();
@@ -1702,7 +1817,7 @@ impl Run<'_> {
                 .any(|t| u32::try_from(t.composition_offset).is_err())
         {
             return Err(unsupported(
-                "an output limit whose decode times need composition offsets above 32 bits",
+                "a seek or an output limit whose decode times need composition offsets above 32 bits",
             ));
         }
         let samples = encoded

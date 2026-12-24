@@ -125,6 +125,17 @@ coreav ffmpeg -i input.mp4 -c:a libmp3lame -b:a 128k output.mp4
 coreav ffmpeg -i input.mp4 -vn -c:a libmp3lame output.mp4
 ```
 
+### Seek and trim an encode
+
+When it encodes the video of an MP4 file with libx264 to MP4, `coreav ffmpeg` takes `-ss` before or after `-i`, and ends the output with an output `-t` or `-frames:v`.
+
+```sh
+coreav ffmpeg -ss 10 -i input.mp4 -t 5 output.mp4
+coreav ffmpeg -i input.mp4 -ss 10 -frames:v 1 frame.mp4
+```
+
+The output starts at the first frame that starts at or after the time, and the audio at the nearest sample, as with FFmpeg. The audio must start at time 0 and be encoded as AAC, or be left out with `-an`. Every frame must last equally long. An output that would have no video frame or no audio sample is refused. Also refused are `-ss` in both places, `-t` together with `-frames:v`, an input `-t` or `-to`, an output `-to`, and other audio codecs. CoreAV decodes the audio from its start, so a seek far into a long file takes longer than in FFmpeg.
+
 ### PCM in MP4
 
 `-c:a pcm_s16le` writes signed 16-bit PCM into MP4 beside video encoded with libx264. The PCM needs no external encoder.

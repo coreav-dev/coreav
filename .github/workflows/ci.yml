@@ -1438,8 +1438,8 @@ jobs:
           COREAV_FFMPEG: ${{ runner.temp }}/coreav-oracle-bin/ffmpeg
         run: |
           cargo test --locked --release -p coreav-cli --features native-h264,aac,libopus \
-            --test ffmpeg_encode_limits --test ffmpeg_mp3_mp4 --test ffmpeg_pcm_mp4_video \
-            --target-dir target/fallback
+            --test ffmpeg_encode_limits --test ffmpeg_encode_seek --test ffmpeg_mp3_mp4 \
+            --test ffmpeg_pcm_mp4_video --target-dir target/fallback
       - name: Identity audio options run without whole-command fallback
         env:
           COREAV_REQUIRE_FFMPEG: '1'
@@ -2217,12 +2217,12 @@ jobs:
           R2_ENDPOINT: ${{ secrets.COREAV_CORPUS_R2_ENDPOINT }}
           R2_ACCESS_KEY_ID: ${{ secrets.COREAV_CORPUS_R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.COREAV_CORPUS_R2_SECRET_ACCESS_KEY }}
-          R2_BUCKET: ${{ vars.COREAV_CORPUS_R2_BUCKET }}
+          R2_BUCKET: ${{ secrets.COREAV_CORPUS_R2_BUCKET || vars.COREAV_CORPUS_R2_BUCKET }}
         run: |
           if [ -n "$R2_ENDPOINT" ] && [ -n "$R2_ACCESS_KEY_ID" ] && [ -n "$R2_SECRET_ACCESS_KEY" ] && [ -z "$R2_BUCKET" ]; then
             # Credentials without a bucket is a setting left undone, not a
             # fork: fail rather than skip the check in silence.
-            echo "::error::the corpus credentials are set but the variable COREAV_CORPUS_R2_BUCKET is not"
+            echo "::error::the corpus credentials are set but COREAV_CORPUS_R2_BUCKET is neither a secret nor a variable"
             exit 1
           fi
           if [ -n "$R2_ENDPOINT" ] && [ -n "$R2_ACCESS_KEY_ID" ] && [ -n "$R2_SECRET_ACCESS_KEY" ]; then
@@ -2249,7 +2249,7 @@ jobs:
           R2_ENDPOINT: ${{ secrets.COREAV_CORPUS_R2_ENDPOINT }}
           R2_ACCESS_KEY_ID: ${{ secrets.COREAV_CORPUS_R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.COREAV_CORPUS_R2_SECRET_ACCESS_KEY }}
-          R2_BUCKET: ${{ vars.COREAV_CORPUS_R2_BUCKET }}
+          R2_BUCKET: ${{ secrets.COREAV_CORPUS_R2_BUCKET || vars.COREAV_CORPUS_R2_BUCKET }}
         run: bash docs/measurements/h264-training/tools/install-extractor.sh
       - name: Install boto3
         if: steps.creds.outputs.present == 'true'
@@ -2268,7 +2268,7 @@ jobs:
           R2_ENDPOINT: ${{ secrets.COREAV_CORPUS_R2_ENDPOINT }}
           R2_ACCESS_KEY_ID: ${{ secrets.COREAV_CORPUS_R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.COREAV_CORPUS_R2_SECRET_ACCESS_KEY }}
-          R2_BUCKET: ${{ vars.COREAV_CORPUS_R2_BUCKET }}
+          R2_BUCKET: ${{ secrets.COREAV_CORPUS_R2_BUCKET || vars.COREAV_CORPUS_R2_BUCKET }}
         run: |
           cd docs/measurements/h264-training
           "$RUNNER_TEMP/venv/bin/python" -I tools/extract.py list.json "$RUNNER_TEMP/training" > "$RUNNER_TEMP/es.json"

@@ -370,31 +370,19 @@ pub fn parse(args: &[String]) -> Result<Options, Refusal> {
     };
     selection.finish();
     let stdin = crate::ffmpeg::args::stdin(&input);
-    if stdin {
-        let mut full = Selection::default();
-        full.select_all(Sid::Format);
-        full.select_all(Sid::Stream);
-        full.select_bare(Sid::ProgramStreamDisposition);
-        full.select_bare(Sid::ProgramStreamTags);
-        full.finish();
-        if input == "-"
-            || !matches!(writer, Kind::Json { .. })
-            || selection != full
-            || select_streams.is_some()
+    if stdin
+        && (selection.shown(Sid::Packets)
+            || selection.shown(Sid::Frames)
             || count_packets
             || count_frames
-            || show_error
             || !read_intervals.is_empty()
-            || style.units
-            || style.sexagesimal
             || force.is_some_and(|kind| kind != Container::Isobmff)
-            || summary_level(&diagnostic_level).is_err()
-        {
-            return Err(Refusal::Unsupported(NotNative::property(
-                "standard input command",
-                "pipe: and pipe:0 require JSON format and stream sections without inspection options",
-            )));
-        }
+            || summary_level(&diagnostic_level).is_err())
+    {
+        return Err(Refusal::Unsupported(NotNative::property(
+            "standard input command",
+            "standard input is read natively without packet or frame inspection, detailed diagnostics or a forced format other than MP4",
+        )));
     }
     if !stdin
         && !input.starts_with("file:")
@@ -427,6 +415,25 @@ pub fn parse(args: &[String]) -> Result<Options, Refusal> {
         sections,
         diagnostic_level,
     })
+}
+
+impl Options {
+    /// Whether this asks for the whole format and stream sections as JSON,
+    /// and nothing else.
+    pub fn complete_json(&self) -> bool {
+        let mut complete = Selection::default();
+        complete.select_all(Sid::Format);
+        complete.select_all(Sid::Stream);
+        complete.select_bare(Sid::ProgramStreamDisposition);
+        complete.select_bare(Sid::ProgramStreamTags);
+        complete.finish();
+        matches!(self.writer, Kind::Json { .. })
+            && self.selection == complete
+            && self.select_streams.is_none()
+            && !self.show_error
+            && !self.style.units
+            && !self.style.sexagesimal
+    }
 }
 
 /// The supported diagnostic level for an input summary.
@@ -928,23 +935,42 @@ mod tests {
         ));
     }
     #[test]
-    fn stdin_admits_only_complete_json_probe_shapes_before_acquisition() {
-        for name in ["pipe:", "pipe:0"] {
-            assert!(
-                parse(&args(&format!(
-                    "-of json -show_format -show_streams -i {name}"
-                )))
-                .is_ok()
+    fn stdin_refuses_what_a_pipe_cannot_answer_before_acquisition() {
+        for (text, complete) in [
+            ("-of json -show_format -show_streams -i pipe:", true),
+            ("-of json=c=1 -show_format -show_streams pipe:0", true),
+            ("-of json -show_format -show_streams -i -", true),
+            ("-i pipe:0", false),
+            ("-", false),
+            ("-of json -show_streams -i pipe:0", false),
+            ("-show_format -show_streams -i pipe:0", false),
+            (
+                "-of json -show_format -show_streams -show_error pipe:0",
+                false,
+            ),
+            ("-of json -show_format -show_streams -pretty pipe:0", false),
+            (
+                "-of json -show_format -show_streams -select_streams v pipe:0",
+                false,
+            ),
+            ("-of csv=p=0 -show_entries format=duration -", false),
+            ("-f mov,mp4,m4a,3gp,3g2,mj2 -show_format pipe:0", false),
+        ] {
+            assert_eq!(
+                parse(&args(text)).map(|options| options.complete_json()),
+                Ok(complete),
+                "{text}"
             );
         }
         for text in [
-            "-i pipe:0",
-            "-of json -show_streams -i pipe:0",
             "-of json -show_format -show_streams -show_packets -i pipe:0",
+            "-show_entries packet=size -i pipe:0",
+            "-show_frames -",
             "-of json -show_format -show_streams -count_frames -i pipe:0",
-            "-of json -show_format -show_streams -select_streams v -i pipe:0",
+            "-count_packets -show_streams -",
+            "-show_format -read_intervals %+#1 pipe:0",
             "-of json -show_format -show_streams -f matroska -i pipe:0",
-            "-of json -show_format -show_streams -i -",
+            "-v debug -show_format pipe:0",
             "-of json -show_format -show_streams -i pipe:1",
         ] {
             assert!(

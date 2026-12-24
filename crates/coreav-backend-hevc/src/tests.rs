@@ -710,9 +710,9 @@ fn later_envelope_refusal_keeps_old_outputs_and_never_emits_the_refused_picture(
     let tiny = pcm::pcm_fixture(8, 8, false)?;
     let first = access_unit(tiny.sets.iter().chain([&tiny.nal]), false);
     let next = access_unit([&tiny.nal], false);
-    let tall = raster::stream_geometry(false, 512, 16)?;
-    let grown = access_unit(&tall[..515], false);
-    let bytes = 16 * 8192 * 3 / 2;
+    let tall = raster::stream_geometry(false, 704, 16)?;
+    let grown = access_unit(&tall[..707], false);
+    let bytes = 16 * 11264 * 3 / 2;
     let mut refused = false;
     for memory in (12u64 << 20..32u64 << 20).step_by(64 << 10) {
         let limits = Limits {

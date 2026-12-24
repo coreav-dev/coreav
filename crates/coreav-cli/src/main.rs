@@ -1204,6 +1204,7 @@ fn run_transcode(
         mp3: None,
         pcm: None,
         aac_mp4_tail: false,
+        start: None,
         limit: None,
         copied_audio_bit_rate: None,
         #[cfg(feature = "input-capture")]

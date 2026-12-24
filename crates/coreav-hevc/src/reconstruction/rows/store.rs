@@ -424,7 +424,7 @@ impl RowStore {
                 || rows.end <= rows.start
                 || rows.end != (rows.start + ctb).min(self.info.height as usize)
                 || cells.len() != (rows.end - rows.start) / 4 * width
-                || cells.iter().any(|cell| cell.reconstructed != 7)
+                || cells.iter().any(|cell| cell.reconstructed() != 7)
             {
                 return Err(Error::InvalidData("reference_motion_commit"));
             }
@@ -543,7 +543,7 @@ mod tests {
             plane.samples_mut().fill(u16::MAX);
         }
         for cell in &mut backing.cells {
-            cell.reconstructed = 0;
+            cell.set_reconstructed(0);
         }
         let mut memory = Memory::new(backing.heap_bytes()?, usize::MAX)?;
         let (store, publisher) =

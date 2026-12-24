@@ -45,6 +45,7 @@ pub mod probe;
 pub mod remote;
 pub mod remux;
 pub mod split;
+pub mod stdin;
 pub mod strict_safe;
 pub mod text;
 pub mod thumbnail;

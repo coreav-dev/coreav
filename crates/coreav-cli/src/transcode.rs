@@ -115,6 +115,8 @@ pub struct Request {
     pub pcm: Option<coreav_transcode::PcmAudio>,
     /// Match the FFmpeg adapter's terminal AAC sample timing in MP4.
     pub aac_mp4_tail: bool,
+    /// Where the output starts, after the source's start.
+    pub start: Option<coreav_transcode::OutputStart>,
     /// Where the output ends, before the source's end.
     pub limit: Option<coreav_transcode::OutputLimit>,
     /// Optional metadata bitrate for MP4-sourced copied AAC, MP3 and Opus.
@@ -244,6 +246,7 @@ pub fn make<S: Source>(
         },
         left_out_covers: request.left_out_covers.clone(),
         aac_mp4_tail: request.aac_mp4_tail,
+        start: request.start,
         limit: request.limit,
         copied_audio_bit_rate: request.copied_audio_bit_rate,
         encoder: request.encoder.choice(),
