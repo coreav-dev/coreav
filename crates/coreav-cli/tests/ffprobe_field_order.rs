@@ -20,11 +20,14 @@ impl Fixtures {
         Self(path)
     }
 
+    /// `bitexact`, because FFmpeg's random Matroska IDs can hold the bytes of
+    /// an element that a test looks for.
     fn make(&self, name: &str, options: &[&str]) -> PathBuf {
         let path = self.0.join(name);
         let made = Command::new(test_oracle::require().ffmpeg())
             .args(["-nostdin", "-v", "error", "-y"])
             .args(options)
+            .args(["-fflags", "+bitexact"])
             .arg(&path)
             .current_dir(&self.0)
             .output()
