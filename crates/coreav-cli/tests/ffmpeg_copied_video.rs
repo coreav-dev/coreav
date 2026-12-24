@@ -381,6 +381,11 @@ fn encoded_video_beside_the_audio_of_another_input_matches_the_oracle() {
     files.make("clock.mp4", "128x96", "48000", ["0", "0"], &clock);
     files.make("moved.mp4", "64x48", "48000", ["0.48", "0.48"], &[]);
     files.cover("cover.mp4", "second.mp4");
+    let timecode = ["-timecode", "01:00:00:00"];
+    files.make("timecode.mp4", "64x48", "48000", ["0", "0"], &timecode);
+    let (second, turned) = (files.path("second.mp4"), files.path("turned.mp4"));
+    let turn = ["-map", "0:a", "-map", "0:v", "-c", "copy", "-strict", "-2"];
+    oracle(&[&["-i", second.as_str()], &turn[..], &[turned.as_str()]].concat());
     let encode = ["-c:v", "libx264", "-c:a", "aac", "-threads", "1"];
     let maps = |maps: [&'static str; 2], options: &[&'static str]| {
         [&["-map", maps[0], "-map", maps[1]], &encode[..], options].concat()
@@ -397,6 +402,8 @@ fn encoded_video_beside_the_audio_of_another_input_matches_the_oracle() {
         (&["first.mp4", "cover.mp4"], maps(["1:v:0", "0:a"], &[])),
         (&["cover.mp4", "first.mp4"], maps(["0:v:0", "1:a"], &[])),
         (&["first.mp4", "moved.mp4"], maps(["0:v", "1:a"], &[])),
+        (&["first.mp4", "turned.mp4"], maps(["1:v", "0:a"], &[])),
+        (&["timecode.mp4", "second.mp4"], maps(["1:v", "0:a"], &[])),
         (
             &["first.mp4", "moved.mp4"],
             maps(["1:v", "1:a"], &["-fps_mode", "passthrough"]),
@@ -445,10 +452,15 @@ fn encoded_video_beside_the_audio_of_another_input_refuses_what_would_differ() {
     files.make("late.mp4", "64x48", "48000", ["0.4", "0"], &[]);
     let timecode = ["-timecode", "01:00:00:00"];
     files.make("timecode.mp4", "64x48", "48000", ["0", "0"], &timecode);
+    let tag = ["-metadata", "timecode=01:00:00:00", "-write_tmcd", "0"];
+    let tag = [&tag[..], &["-movflags", "use_metadata_tags"]].concat();
+    files.make("tagged.mp4", "64x48", "48000", ["0", "0"], &tag);
     let fragments = ["-movflags", "frag_keyframe+empty_moov"];
     files.make("fragments.mp4", "64x48", "48000", ["0", "0"], &fragments);
     let clash = ["-movie_timescale", "2147483647"];
     files.make("clash.mp4", "64x48", "48000", ["0", "0"], &clash);
+    let uneven = ["-vf", "select=not(eq(n\\,5))", "-fps_mode", "passthrough"];
+    files.make("uneven.mp4", "64x48", "48000", ["0", "0"], &uneven);
     files.break_track("bad-video.mp4", "plain.mp4", 0);
     files.break_track("bad-audio.mp4", "plain.mp4", 1);
     let encode = ["-c:v", "libx264", "-c:a", "aac"];
@@ -460,6 +472,9 @@ fn encoded_video_beside_the_audio_of_another_input_refuses_what_would_differ() {
         (["plain.mp4", "late.mp4"], second.clone(), "start at time 0"),
         (["timecode.mp4", "plain.mp4"], first.clone(), "timecode"),
         (["plain.mp4", "timecode.mp4"], second.clone(), "timecode"),
+        // The output would carry the first input's timecode.
+        (["tagged.mp4", "plain.mp4"], second.clone(), "timecode"),
+        (["uneven.mp4", "plain.mp4"], first.clone(), "evenly spaced"),
         (["fragments.mp4", "plain.mp4"], second.clone(), "fragmented"),
         (["plain.mp4", "clash.mp4"], second.clone(), "above 31 bits"),
         (["plain.mp4", "bad-video.mp4"], second, "a source that"),

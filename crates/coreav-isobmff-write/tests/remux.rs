@@ -1851,16 +1851,21 @@ fn the_first_track_of_each_type_is_enabled_only_on_request() {
 #[test]
 fn a_finer_movie_timescale_keeps_every_edit_exact() {
     use coreav_isobmff_write::{InputStream, RemuxInputsOptions, remux_mp4_inputs_with_options};
-    let first = build(&file(vec![video(50, 25)]));
+    let mut first = build(&file(vec![video(50, 25)]));
     let mut audio = aac(95, false);
     audio.edits = vec![(95_001, 2112, 0x10000)];
     let mut second = build(&file(vec![audio]));
     let clock = second.windows(4).position(|kind| kind == b"mvhd").unwrap() + 16;
     assert_eq!(second[clock..clock + 4], 1000u32.to_be_bytes());
     second[clock..clock + 4].copy_from_slice(&48_000u32.to_be_bytes());
+    let duration = |bytes: &[u8]| bytes.windows(4).position(|kind| kind == b"tkhd").unwrap() + 24;
+    for (bytes, ticks) in [(&mut first, 2000u32), (&mut second, 95_001)] {
+        let at = duration(bytes);
+        bytes[at..at + 4].copy_from_slice(&ticks.to_be_bytes());
+    }
     let (limits, allowlist) = (Limits::default(), Allowlist::default());
     let streams = [0, 1].map(|input| InputStream { input, stream: 0 });
-    let copy = |movie_timescale: Option<u32>| {
+    let copy = |movie_timescale: Option<u32>, rebuild_durations: bool| {
         let mut out = Vec::new();
         remux_mp4_inputs_with_options(
             vec![SliceSource::new(&first), SliceSource::new(&second)],
@@ -1869,7 +1874,7 @@ fn a_finer_movie_timescale_keeps_every_edit_exact() {
             &limits,
             &allowlist,
             &RemuxInputsOptions {
-                rebuild_durations: true,
+                rebuild_durations,
                 movie_timescale,
                 ..RemuxInputsOptions::default()
             },
@@ -1877,7 +1882,7 @@ fn a_finer_movie_timescale_keeps_every_edit_exact() {
         )
         .map(|_| out)
     };
-    let out = copy(Some(48_000)).unwrap();
+    let out = copy(Some(48_000), true).unwrap();
     let movie = probe(SliceSource::new(&out), &limits, &allowlist).unwrap();
     assert_eq!(movie.timescale, 48_000);
     let lengths: Vec<u64> = movie
@@ -1889,9 +1894,17 @@ fn a_finer_movie_timescale_keeps_every_edit_exact() {
         })
         .collect();
     assert_eq!(lengths, [2000 * 48, 95_001]);
+    // Copied track durations change with the clock of their own input.
+    let kept = copy(Some(48_000), false).unwrap();
+    let headers = kept.windows(4).enumerate();
+    let durations: Vec<[u8; 4]> = headers
+        .filter(|(_, kind)| kind == b"tkhd")
+        .map(|(at, _)| kept[at + 24..at + 28].try_into().unwrap())
+        .collect();
+    assert_eq!(durations, [2000 * 48, 95_001u32].map(u32::to_be_bytes));
     // Unequal timescales, and one that is no multiple of the first input's.
-    assert!(copy(None).is_err());
-    assert!(copy(Some(1500)).is_err());
+    assert!(copy(None, true).is_err());
+    assert!(copy(Some(1500), true).is_err());
 }
 
 #[test]
