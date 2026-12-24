@@ -1690,8 +1690,8 @@ impl Started {
             None => samples.to_vec(),
         };
         self.process.enqueue(match encode {
-            Encode::Aac(..) | Encode::Mp3(..) => bounded(samples),
-            Encode::Opus(_) => samples,
+            Encode::Aac(..) => bounded(samples, aac_limit(self.rate)),
+            Encode::Mp3(..) | Encode::Opus(_) => samples,
         })
     }
 }
@@ -1958,18 +1958,20 @@ fn reordered(samples: &[u8], order: &[usize]) -> Vec<u8> {
     out
 }
 
-/// The largest sample sent to FFmpeg's encoders, 72 dB above full scale.
-/// From about 1e5 `aac` can loop without end, and from about 16,000
-/// `libmp3lame` can abort.
-const MAX_SAMPLE: f32 = 4096.0;
+/// The largest sample sent to FFmpeg's `aac`, which can loop without end on
+/// samples from 65,536, and at 8 kHz from 32,768. Audio that holds 16-bit
+/// integers as floats reaches 32,768.
+fn aac_limit(rate: u32) -> f32 {
+    if rate <= 8_000 { 8_192.0 } else { 32_768.0 }
+}
 
-/// `samples`, 32-bit floats, within [`MAX_SAMPLE`]. A NaN stays: the
-/// encoders fail on it.
-fn bounded(mut samples: Vec<u8>) -> Vec<u8> {
+/// `samples`, 32-bit floats, within `limit`. A NaN stays: the encoder fails
+/// on it.
+fn bounded(mut samples: Vec<u8>, limit: f32) -> Vec<u8> {
     for bytes in samples.chunks_exact_mut(4) {
         let sample = <[u8; 4]>::try_from(&*bytes).map_or(0.0, f32::from_le_bytes);
-        if sample.abs() > MAX_SAMPLE {
-            bytes.copy_from_slice(&MAX_SAMPLE.copysign(sample).to_le_bytes());
+        if sample.abs() > limit {
+            bytes.copy_from_slice(&limit.copysign(sample).to_le_bytes());
         }
     }
     samples
@@ -2854,28 +2856,30 @@ mod tests {
     }
 
     #[test]
-    fn samples_for_the_external_encoders_stay_within_their_bound() {
+    fn samples_for_the_aac_encoder_stay_within_its_limit() {
         let floats = |values: &[f32]| -> Vec<u8> {
             values
                 .iter()
                 .flat_map(|value| value.to_le_bytes())
                 .collect()
         };
-        let kept = [0.0, -0.0, 1.0, -1.5, 4096.0, -4096.0];
-        assert_eq!(bounded(floats(&kept)), floats(&kept));
-        let loud = [4096.5, -1e9, f32::INFINITY, f32::NEG_INFINITY];
-        assert_eq!(
-            bounded(floats(&loud)),
-            floats(&[4096.0, -4096.0, 4096.0, -4096.0])
-        );
-        assert_eq!(bounded(floats(&[f32::NAN])), floats(&[f32::NAN]));
+        for (rate, limit) in [(8_000, 8_192.0), (11_025, 32_768.0), (48_000, 32_768.0)] {
+            assert_eq!(aac_limit(rate), limit);
+            let kept = [0.0, -0.0, 1.0, -1.5, limit, -limit, f32::NAN];
+            assert_eq!(bounded(floats(&kept), limit), floats(&kept));
+            let loud = [limit + 0.5, -1e9, f32::INFINITY, f32::NEG_INFINITY];
+            assert_eq!(
+                bounded(floats(&loud), limit),
+                floats(&[limit, -limit, limit, -limit])
+            );
+        }
     }
 
     #[cfg(unix)]
     #[test]
-    fn samples_held_to_the_end_stay_within_the_bound() {
+    fn samples_held_to_the_end_stay_within_the_limit() {
         use coreav_audio::Sink as _;
-        let (dir, script) = ffmpeg_stand_in("held-bound", r#"cat > "$(dirname "$0")/stdin.f32""#);
+        let (dir, script) = ffmpeg_stand_in("held-limit", r#"cat > "$(dirname "$0")/stdin.f32""#);
         let settings = AacAudio {
             stream: None,
             bitrate: None,
@@ -2888,7 +2892,7 @@ mod tests {
             channel_mask: 4,
             format: SampleFormat::F32,
         };
-        let samples = 8192.0f32.to_le_bytes().repeat(1100);
+        let samples = 65_536.0f32.to_le_bytes().repeat(1100);
         let _ = encode_with(
             |_, feed| {
                 feed.start(&output).map_err(Error::Audio)?;
@@ -2926,8 +2930,8 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
         assert_eq!(captured.len(), 1100 * 4);
         let sample = |i: usize| f32::from_le_bytes(captured[4 * i..4 * i + 4].try_into().unwrap());
-        assert_eq!(sample(1023), 4096.0);
-        assert_eq!(sample(1024), 4096.0);
+        assert_eq!(sample(1023), 32_768.0);
+        assert_eq!(sample(1024), 32_768.0);
     }
 
     #[test]

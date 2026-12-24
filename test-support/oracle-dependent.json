@@ -189,7 +189,7 @@
     "encoded_video_beside_the_audio_of_another_input_matches_the_oracle",
     "encoded_video_beside_the_audio_of_another_input_refuses_what_would_differ",
     "late_audio_beside_copied_video_starts_at_its_own_time",
-    "loud_audio_does_not_stop_the_encoders"
+    "loud_audio_does_not_stop_the_aac_encoder"
   ],
   "crates/coreav-cli/tests/ffmpeg_inputs.rs": [
     "an_automatic_copy_above_a_limit_goes_to_the_fallback",
