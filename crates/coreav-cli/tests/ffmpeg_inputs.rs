@@ -253,7 +253,7 @@ fn copies_with_negative_composition_offsets_keep_the_oracle_packet_order() {
     let entries = usize::try_from(word(table + 8)).unwrap();
     let rows = table + 12;
     let samples: u32 = (0..entries).map(|row| word(rows + 8 * row)).sum();
-    assert!(entries >= 5);
+    assert!(entries >= 7);
     for row in 0..entries {
         let count = match row {
             0 => samples + 1 - u32::try_from(entries).unwrap(),
@@ -269,7 +269,8 @@ fn copies_with_negative_composition_offsets_keep_the_oracle_packet_order() {
         bytes[at + 4..at + 8].copy_from_slice(&offset.to_be_bytes());
     }
     std::fs::write(inputs.path("equal.mp4"), &bytes).unwrap();
-    // Entries of no samples count too: here the last two.
+    // Entries of no samples count as entries, here the last two, but their
+    // offsets do not, here the third.
     let end = rows + 8 * entries;
     let last = [0u32, 0, 0, 0].map(u32::to_be_bytes).concat();
     let kept = u32::from_be_bytes(bytes[end - 16..end - 12].try_into().unwrap())
@@ -277,6 +278,11 @@ fn copies_with_negative_composition_offsets_keep_the_oracle_packet_order() {
     let first = u32::from_be_bytes(bytes[rows..rows + 4].try_into().unwrap()) + kept;
     bytes[rows..rows + 4].copy_from_slice(&first.to_be_bytes());
     bytes[end - 16..end].copy_from_slice(&last);
+    let third = rows + 16;
+    assert_eq!(bytes[third..third + 4], 1u32.to_be_bytes());
+    bytes[third..third + 4].fill(0);
+    bytes[third + 4..third + 8].copy_from_slice(&(-4096i32).to_be_bytes());
+    bytes[rows..rows + 4].copy_from_slice(&(first + 1).to_be_bytes());
     std::fs::write(inputs.path("empty.mp4"), bytes).unwrap();
     // All samples in fragments, and the first ones in the movie box.
     for (name, flags) in [
@@ -422,6 +428,9 @@ fn an_automatic_copy_above_a_limit_goes_to_the_fallback() {
     let large = many_samples(&std::fs::read(inputs.path("large.mp4")).unwrap());
     std::fs::write(inputs.path("large.mp4"), large).unwrap();
     inputs.refused(&["small.mp4", "large.mp4"], &COPY, "above a limit");
+    // A copy of one input, which had no other way out, fails.
+    let result = inputs.native(&["large.mp4"], &COPY, "failed.mp4");
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
 }
 
 #[test]

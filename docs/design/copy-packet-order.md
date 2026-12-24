@@ -47,7 +47,8 @@ these rules:
 
 - Offsets are read signed whatever the version of the table.
 - The last two entries of the source's table do not count. They are counted as
-  stored, before the writer merges equal neighbors. A table whose most negative
+  stored, before the writer merges equal neighbors, and entries of no samples
+  are among them, although their offsets move nothing. A table whose most negative
   offset stands only there moves nothing. The pinned binary then guesses some
   decode times and so can order the packets differently.
 - Offsets of movie fragments do not count, and fragment samples are not moved.

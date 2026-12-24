@@ -400,8 +400,8 @@ impl Track {
     /// How far `ffmpeg` moves the decode times of the movie box's samples
     /// back, in media ticks: by the most negative offset of the `ctts`, each
     /// read signed whatever the table's version. Its last two entries, as
-    /// stored, do not count. Fragment samples are not moved, nor do their
-    /// offsets count.
+    /// stored, do not count, and neither do offsets of no samples. Fragment
+    /// samples are not moved, nor do their offsets count.
     pub fn composition_shift(&self) -> u32 {
         self.tables.ctts.as_ref().map_or(0, Table::shift)
     }

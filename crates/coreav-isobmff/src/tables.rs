@@ -82,11 +82,12 @@ impl Table {
     /// `ctts` only: see [`crate::Track::composition_shift`].
     pub(crate) fn shift(&self) -> u32 {
         (0..self.count.saturating_sub(2))
+            .filter(|entry| self.u32(*entry, 0, 8) != Some(0))
             .filter_map(|entry| self.u32(entry, 4, 8))
             .map(|offset| i32::from_be_bytes(offset.to_be_bytes()))
             .min()
             .filter(|offset| *offset < 0)
-            .map_or(0, i32::unsigned_abs)
+            .map_or(0, |offset| offset.saturating_abs().unsigned_abs())
     }
 
     /// Field `field` (byte offset) of entry `entry` of `width` bytes.
@@ -1382,17 +1383,20 @@ mod tests {
     fn decode_times_shift_by_all_stored_entries_but_the_last_two() {
         for (offsets, shift) in [
             (&[][..], 0),
-            (&[-512, -512], 0),
-            (&[0, 512, -512, 0], 0),
-            (&[0, 512, -512, -512, 0], 512),
-            (&[0, -1024, 512, -512, 0, -2048], 1024),
-            (&[i32::MIN, 0, 0], 1 << 31),
-            (&[512, 0, 0], 0),
+            (&[(1, -512), (1, -512)], 0),
+            (&[(1, 0), (1, 512), (1, -512), (1, 0)], 0),
+            (&[(1, 0), (1, 512), (1, -512), (1, -512), (1, 0)], 512),
+            (&[(1, -1024), (1, -512), (1, 0), (1, -2048)], 1024),
+            (&[(1, i32::MIN), (1, 0), (1, 0)], i32::MAX.unsigned_abs()),
+            (&[(1, 512), (1, 0), (1, 0)], 0),
+            (&[(0, -1024), (1, -512), (0, 0), (0, 0)], 512),
         ] {
             for signed in [false, true] {
                 let entries = offsets
                     .iter()
-                    .flat_map(|offset: &i32| [1u32.to_be_bytes(), offset.to_be_bytes()].concat())
+                    .flat_map(|(count, offset): &(u32, i32)| {
+                        [count.to_be_bytes(), offset.to_be_bytes()].concat()
+                    })
                     .collect();
                 let table = Table {
                     version: u8::from(signed),
