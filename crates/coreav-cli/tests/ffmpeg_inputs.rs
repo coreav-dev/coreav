@@ -6,6 +6,7 @@
 #[path = "../../../test-support/oracle.rs"]
 mod test_oracle;
 
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -146,6 +147,15 @@ impl Inputs {
         assert_eq!(std::fs::read(output).unwrap(), SENTINEL);
     }
 
+    /// The stream and decode time of every packet, in file order.
+    fn order(&self, name: &str) -> Vec<(Value, Value)> {
+        let document: Value = serde_json::from_str(&self.listing(name)).unwrap();
+        let packets = document["packets"].as_array().unwrap().iter();
+        packets
+            .map(|packet| (packet["stream_index"].clone(), packet["dts"].clone()))
+            .collect()
+    }
+
     /// Every packet in file order, with its stream, times, size and hash, and
     /// what the file says of its streams and title.
     fn listing(&self, name: &str) -> String {
@@ -218,6 +228,63 @@ fn automatic_copies_take_the_streams_the_oracle_takes() {
             "{names:?} {options:?}"
         );
     }
+}
+
+/// Packets are ordered by decode times moved back by the most negative
+/// composition offset, in a table of either version.
+#[test]
+fn copies_with_negative_composition_offsets_keep_the_oracle_packet_order() {
+    let inputs = Inputs::new("negative");
+    inputs.make("small.mp4", &["64x48"], &["1"], &[]);
+    let negative = ["-bf", "2", "-movflags", "negative_cts_offsets"];
+    inputs.make("edited.mp4", &["160x96"], &["2"], &negative);
+    let negative = [&negative[..], &["-use_editlist", "0"]].concat();
+    inputs.make("signed.mp4", &["160x96"], &["2"], &negative);
+    let mut bytes = std::fs::read(inputs.path("signed.mp4")).unwrap();
+    let table = bytes.windows(4).position(|kind| kind == b"ctts").unwrap();
+    assert_eq!(bytes[table + 4], 1);
+    bytes[table + 4] = 0;
+    std::fs::write(inputs.path("unsigned.mp4"), bytes).unwrap();
+
+    let audio_first = ["-map", "0:a", "-map", "0:v", "-c", "copy"];
+    let mapped = ["-map", "0:v", "-map", "1:a", "-c", "copy"];
+    for name in ["edited.mp4", "signed.mp4", "unsigned.mp4"] {
+        for (names, options) in [
+            (&[name][..], &COPY[..]),
+            (&[name], &audio_first),
+            (&[name, "small.mp4"], &mapped),
+            (&[name, "small.mp4"], &COPY),
+            (&["small.mp4", name], &COPY),
+        ] {
+            inputs.written(names, options, "native.mp4");
+            inputs.oracle(names, options, "oracle.mp4");
+            assert_eq!(
+                inputs.listing("native.mp4"),
+                inputs.listing("oracle.mp4"),
+                "{names:?} {options:?}"
+            );
+        }
+    }
+
+    // A join, with audio that needs no priming between the files.
+    let flac = ["-c:a", "flac", "-strict", "-2"];
+    let flac = [&negative[..4], &flac].concat();
+    inputs.make("flac.mp4", &["160x96"], &["2"], &flac);
+    let list = inputs.path("list.txt");
+    std::fs::write(&list, "file 'flac.mp4'\nfile 'flac.mp4'\n").unwrap();
+    let join = ["-f", "concat", "-safe", "0", "-i", &list, "-c", "copy"];
+    let native = inputs.path("native.mp4");
+    let result = Command::new(env!("CARGO_BIN_EXE_coreav"))
+        .args(["ffmpeg", "-y"])
+        .args(join)
+        .arg(&native)
+        .env("COREAV_FALLBACK", "/nonexistent/no-whole-command-fallback")
+        .env_remove("COREAV_FALLBACK_ACTIVE")
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    oracle(&[&join[..], &[inputs.path("oracle.mp4").as_str()]].concat());
+    assert_eq!(inputs.order("native.mp4"), inputs.order("oracle.mp4"));
 }
 
 #[test]
@@ -316,14 +383,6 @@ fn several_inputs_refuse_what_would_differ() {
         &COPY,
         "chapters with several inputs",
     );
-    // FFmpeg moves the decode times back before it orders the packets.
-    let negative = ["-bf", "2", "-movflags", "negative_cts_offsets"];
-    let negative = [&negative[..], &["-use_editlist", "0"]].concat();
-    inputs.make("negative.mp4", &["160x96"], &["2"], &negative);
-    for names in [["small.mp4", "negative.mp4"], ["negative.mp4", "small.mp4"]] {
-        inputs.refused(&names, &COPY, "negative composition offsets");
-        inputs.written(&names, &["-an", "-c", "copy"], "alone.mp4");
-    }
     // Edits that end before the media does.
     inputs.make("trimmed.mp4", &["160x96"], &["2"], &[]);
     let mut bytes = std::fs::read(inputs.path("trimmed.mp4")).unwrap();

@@ -33,7 +33,13 @@ leave it disabled. Set the existing chunk byte threshold to zero so even an
 empty sample owns one chunk, charged against the existing table allowance.
 Retain one signed decode origin per table, derived from the final output
 edits. No edit means zero; a media edit subtracts its media time; a preceding
-empty edit adds its delay in media ticks. Inexact delays or unsupported edit
+empty edit adds its delay in media ticks. The pinned binary then moves the
+origin back by the size of the most negative composition offset, read signed
+whatever the table's version (`compositionToDTSShift`, ISO/IEC 14496-12
+8.6.1.4). Generated tables show that it leaves the last two runs of the table
+out. That matters only for a video with a handful of runs, whose packets keep
+the order of their stored decode times; the pinned binary guesses some of
+those times, and so can order them differently. Inexact delays or unsupported edit
 shapes refuse before the header is written, except as described in
 [the origin plan](copy-video-origin.md#files-with-edit-lists-beyond-the-simple-model). The existing heap merges these
 sample chunks by signed rational DTS, then output track index. Header offsets

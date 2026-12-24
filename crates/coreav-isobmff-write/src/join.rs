@@ -286,8 +286,9 @@ pub fn join_mp4<S: Source, W: Write>(
     let video_media = video_tables.duration;
     let video_duration = track_duration(&video_edits);
     if compatibility.is_some() && ta.is_some() {
-        video_tables.decode_start =
-            compatibility_decode_start(&video_edits, tv, tm, primed).map_err(JoinError::Output)?;
+        compatibility_decode_start(&video_edits, tv, tm, primed)
+            .and_then(|start| video_tables.decode_from(start))
+            .map_err(JoinError::Output)?;
     }
     let first_movie = movies.first().ok_or(JoinError::NoInputs)?;
     let source = sources.first().ok_or(JoinError::NoInputs)?;
@@ -363,7 +364,8 @@ pub fn join_mp4<S: Source, W: Write>(
                     "a concat output that needs several audio edits",
                 )));
             }
-            tables.decode_start = compatibility_decode_start(&audio_edits, ta, tm, primed)
+            compatibility_decode_start(&audio_edits, ta, tm, primed)
+                .and_then(|start| tables.decode_from(start))
                 .map_err(JoinError::Output)?;
         }
         movie_duration = movie_duration.max(duration);

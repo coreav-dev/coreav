@@ -146,6 +146,11 @@ pub(crate) struct Tables {
     /// Some offset is above `i32::MAX`, which only an unsigned version 0
     /// table stores.
     unsigned: bool,
+    /// How far `ffmpeg` moves the decode times back: by the most negative
+    /// composition offset, each read signed, of all runs but the last two.
+    decode_shift: i64,
+    /// What the last two runs would move them by.
+    last_shifts: [i64; 2],
     samples: u32,
     pub(crate) duration: u64,
     pub(crate) data_bytes: u64,
@@ -193,6 +198,8 @@ impl Tables {
             offsets: false,
             negative: false,
             unsigned: false,
+            decode_shift: 0,
+            last_shifts: [0; 2],
             samples: 0,
             duration: 0,
             data_bytes: 0,
@@ -392,8 +399,21 @@ impl Tables {
                     .push(&[1u32.to_be_bytes(), offset.to_be_bytes()].concat())?;
                 self.ctts_runs = self.ctts_runs.saturating_add(1);
                 self.last_offset = Some((offset, 1));
+                let [ended, last] = self.last_shifts;
+                self.decode_shift = self.decode_shift.max(ended);
+                let signed = i64::from(i32::from_be_bytes(offset.to_be_bytes()));
+                self.last_shifts = [last, signed.saturating_neg()];
             }
         }
+        Ok(())
+    }
+
+    /// Orders the chunks with decode time 0 at `start`, moved back as
+    /// `ffmpeg` moves it. Every sample is pushed before.
+    pub(crate) fn decode_from(&mut self, start: i64) -> Result<(), Error> {
+        self.decode_start = start
+            .checked_sub(self.decode_shift)
+            .ok_or(Error::Overflow { offset: 0 })?;
         Ok(())
     }
 
@@ -851,6 +871,24 @@ mod tests {
         for table in [&t.sizes, &t.stts, &t.sync] {
             let capacity: usize = table.blocks.iter().map(Vec::capacity).sum();
             assert_eq!(capacity, table.len());
+        }
+    }
+
+    #[test]
+    fn decode_times_move_back_by_every_run_but_the_last_two() {
+        for (offsets, moved) in [
+            (&[0, 1024, -512, -512, 0][..], 0),
+            (&[0, 1024, 0, -512, 0], 0),
+            (&[0, 1024, -512, 0, 512], 512),
+            (&[0, -1024, 512, -512, 0, -2048], 1024),
+            (&[0, 1024, (1 << 32) - 512, 0, 512], 512),
+        ] {
+            let mut tables = Tables::new(1000, u64::MAX);
+            for offset in offsets {
+                tables.push_sample(1, 512, true, *offset).unwrap();
+            }
+            tables.decode_from(100).unwrap();
+            assert_eq!(tables.decode_start, 100 - moved, "{offsets:?}");
         }
     }
 

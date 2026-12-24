@@ -524,12 +524,12 @@ impl Muxer {
                 // order of their tracks.
                 track.tables.decode_start = -(i64::from(track.header.timescale) << 31);
             } else if self.chunking == Chunking::Packets {
-                track.tables.decode_start = crate::moov::edited_decode_start(
+                track.tables.decode_from(crate::moov::edited_decode_start(
                     &track.header.edits,
                     track.header.timescale,
                     self.movie.timescale,
                     self.round_delays,
-                )?;
+                )?)?;
             }
             track.tables.finish();
         }
