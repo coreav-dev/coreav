@@ -59,7 +59,7 @@ The text does not decide these. Each affects quality only; any choice gives a va
 | Input outside full scale | Nothing | Kept to ±256; a sample that is not finite reads as 0 |
 | When a frame is transient | 4.3: short transforms and time-frequency changes are for transients | The cheaper of the two, by the estimate below |
 | The weight of a time-frequency change | 5.3.6: the L1 norm against the bits of the change | The estimate below, which gives both in bits |
-| How tonal a signal is | 5.3.7: a histogram of four bins, without their edges | Edges at the quartiles of a normal distribution |
+| How tonal a signal is | 5.3.7: a histogram of four bins, without their edges | The lowest bin alone, up to the lowest quartile of a normal distribution |
 | How far the trim moves | 5.3.4.2: up to 2 for the tilt, up to 4 for the correlation | Linear, with one scale each |
 | Unit of the boost's thresholds | 5.3.4.1: "log-energy" | The bitstream's, 6 dB (4.3.2.1) |
 | Pitch search | 5.3.1: continuity, and no multiples of the period | Below |
@@ -93,7 +93,7 @@ Three decisions compare ways to code the same coefficients, and all use one esti
 
 bits. The estimate needs no weight between distortion and rate. It assumes that every coefficient is coded finely, which is less true the fewer bits a band has, so one factor from 0 to 1 scales it. The factor is measured.
 
-A band more than 60 dB below the frame's loudest does not count. Such a band can hold nothing but the rounding noise of 16-bit input, whose shape says nothing about the sound. On generated audio at 64 kbit/s mono, counting every band gave a steady chord short transforms and a PEAQ grade of -3.19, against -2.49 without those bands.
+A band more than 60 dB below the frame's loudest does not count, here or in the spreading, trim and boosts. Such a band can hold nothing but the rounding noise of 16-bit input, whose shape says nothing about the sound. On generated audio at 64 kbit/s mono, counting every band gave a steady chord short transforms and a PEAQ grade of -3.19, against -2.49 without those bands.
 
 ### Decisions
 
@@ -112,7 +112,7 @@ A band more than 60 dB below the frame's loudest does not count. Such a band can
 | Dual stereo | Where the L1 norms of the first 13 bands say so, with 13 extra degrees of freedom | 5.3.5 |
 | Intensity stereo | From the requested bit rate, not the packet's, less 80 bits a frame | Table 66 |
 
-- **Tonality.** In a band of more than 8 coefficients (5.3.7), each magnitude is scaled so that their mean square is 1 and counted in the bins below 0.319, 0.674, 1.150 and above, the quartiles of a normal distribution's magnitude. Noise fills the bins evenly and a tone leaves most coefficients in the lowest. The tonality is the lowest bin's share above a quarter, averaged over the bands by width. Two measured thresholds separate spreading 3, 2 and 1. Spreading 0 is used only if it wins on the tuning set.
+- **Tonality.** In a band of more than 8 coefficients (5.3.7), each magnitude is scaled so that their mean square is 1 and compared with 0.319, the lowest quartile of a normal distribution's magnitude. Noise leaves a quarter of the coefficients below it, and a tone most of them. The tonality is that share less a quarter, averaged over the bands by width. Two measured thresholds separate spreading 3, 2 and 1. Spreading 0 is used only if it wins on the tuning set.
 - **Trim.** The tilt is the least-squares slope of the bands' energies. The correlation is the mean of `l · r` over the first 8 bands, or 0 if that is negative. Each is multiplied by a measured scale and cut to its range.
 
 ### Pitch pre-filter

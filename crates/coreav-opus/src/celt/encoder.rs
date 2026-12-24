@@ -113,6 +113,10 @@ impl Encoder {
         decisions.tf_change = resolution.tf_change;
         decisions.tf_select = resolution.tf_select;
         decisions.anti_collapse = resolution.transient;
+        let chosen = if resolution.transient { &short } else { &long };
+        decisions.spread = analysis::spreading(chosen, channels);
+        decisions.trim = analysis::trim(chosen, channels);
+        decisions.boosts = analysis::boosts(chosen, channels);
         change(&mut decisions);
         let Spectrum {
             rows: [x0, x1],
@@ -507,6 +511,50 @@ mod tests {
             });
         }
         found
+    }
+
+    /// The decisions for the fifth frame of a stereo `input`.
+    fn decided(input: impl Fn(usize, usize) -> f32) -> Decisions {
+        let mut encoder = Encoder::default();
+        let mut last = Decisions::default();
+        for f in 0..5 {
+            let pcm: Vec<f32> = (0..2 * FRAME)
+                .map(|j| input(f * FRAME + j / 2, j % 2))
+                .collect();
+            encoder.encode_as(&mut RangeEncoder::new(320), 2, &pcm, |d| last = *d);
+        }
+        last
+    }
+
+    #[test]
+    fn spreading_trim_and_boosts_follow_the_signal() {
+        let mut rng = Rng(9);
+        let noise: Vec<[f32; 2]> = (0..5 * FRAME)
+            .map(|_| core::array::from_fn(|_| 0.0002 * (rng.below(2001) as f32 - 1000.0)))
+            .collect();
+        let tones = |i: usize| {
+            let tone = |hertz: f32| (i as f32 * hertz * 0.000_130_9).sin();
+            0.1 * [300.0, 1100.0, 2900.0, 5100.0, 9000.0]
+                .map(tone)
+                .iter()
+                .sum::<f32>()
+        };
+        let white = decided(|i, c| noise[i][c]);
+        assert_eq!(white.spread, 3);
+        assert_eq!(decided(|i, _| tones(i)).spread, 1);
+
+        // A sum of 32 samples falls with frequency, and a difference rises.
+        let low = |i: usize, c: usize| {
+            let from = i.saturating_sub(31);
+            noise[from..=i].iter().map(|v| v[c]).sum::<f32>() / 8.0
+        };
+        let high = |i: usize, c: usize| noise[i][c] - noise[i.saturating_sub(1)][c];
+        assert!(decided(low).trim > decided(high).trim);
+        assert!(decided(|i, _| noise[i][0]).trim < white.trim);
+
+        assert_eq!(white.boosts, [0; BANDS]);
+        let hum = decided(|i, c| 0.1 * noise[i][c] + 0.5 * tones(i));
+        assert!(hum.boosts.iter().any(|&b| b > 0));
     }
 
     #[test]

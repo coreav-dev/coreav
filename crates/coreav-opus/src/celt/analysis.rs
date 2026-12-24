@@ -1,6 +1,6 @@
 //! What the encoder decides from the signal (`docs/design/opus-encoder.md`,
-//! "Decisions"): so far the resolution in time and frequency, by an estimate
-//! of the bits that each choice costs.
+//! "Decisions"): the resolution in time and frequency, by an estimate of the
+//! bits that each choice costs, the spreading, the trim and the boosts.
 
 use super::bands::change_resolution;
 use super::energy::FLOOR;
@@ -25,6 +25,14 @@ const MARGIN: f32 = 0.1;
 /// would otherwise decide for the sound far above it.
 const RANGE: f32 = 10.0;
 
+/// The tonality up to which spreading is 3, and from which it is 1.
+const TONAL: [f32; 2] = [0.05, 0.25];
+
+/// How far the trim moves for energies that fall by 6 dB a band, and for
+/// fully correlated channels.
+const TILT: f32 = 4.0;
+const CORRELATION: f32 = 2.0;
+
 /// The coefficients of a frame at one resolution, and what they measure.
 #[derive(Clone, Debug)]
 pub(super) struct Spectrum {
@@ -46,6 +54,27 @@ impl Default for Spectrum {
     }
 }
 
+impl Spectrum {
+    /// The energy above which a band counts.
+    fn floor(&self, channels: usize) -> f32 {
+        let energies = self.signal.energy.iter().take(channels).flatten();
+        FLOOR.max(energies.copied().fold(FLOOR, f32::max) - RANGE)
+    }
+
+    /// The bands that count, by channel: each band's number, energy and
+    /// shape.
+    fn heard(&self, channels: usize) -> impl Iterator<Item = (usize, f32, &[f32])> {
+        let floor = self.floor(channels);
+        let rows = self.rows.iter().zip(&self.signal.energy).take(channels);
+        rows.flat_map(move |(row, energy)| {
+            energy.iter().enumerate().filter_map(move |(band, &e)| {
+                let x = row.get(edge(band) << LM..edge(band + 1) << LM)?;
+                (e > floor).then_some((band, e, x))
+            })
+        })
+    }
+}
+
 /// How a frame is resolved in time and frequency.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Resolution {
@@ -57,11 +86,7 @@ pub(super) struct Resolution {
 /// The cheaper of the long transform and the short ones, each with its best
 /// time-frequency changes.
 pub(super) fn resolution(long: &Spectrum, short: &Spectrum, channels: usize) -> Resolution {
-    let floors = [long, short].map(|s| {
-        let energies = s.signal.energy.iter().take(channels).flatten();
-        let loudest = energies.copied().fold(FLOOR, f32::max);
-        (s, FLOOR.max(loudest - RANGE))
-    });
+    let floors = [long, short].map(|s| (s, s.floor(channels)));
     let heard = |c: usize, band: usize| {
         floors.iter().all(|(s, floor)| {
             s.signal
@@ -167,4 +192,76 @@ fn shape_bits(x: &[f32], level: i32, transient: bool) -> f32 {
     let n = x.len() as f32;
     let sum: f32 = y.iter().map(|v| v.abs()).sum();
     n * log2(sum / n.sqrt())
+}
+
+/// The spreading (5.3.7): the less, the more tonal the frame. Of a band's
+/// coefficients, scaled to a mean square of 1, a quarter is below 0.319 if
+/// they are normally distributed, and more if a few hold most of the energy.
+/// The tonality is the share above that quarter.
+pub(super) fn spreading(spectrum: &Spectrum, channels: usize) -> usize {
+    let (mut small, mut all) = (0, 0);
+    for (_, _, x) in spectrum.heard(channels) {
+        if x.len() > 8 {
+            let edge = 0.319 / (x.len() as f32).sqrt();
+            small += x.iter().filter(|v| v.abs() < edge).count();
+            all += x.len();
+        }
+    }
+    if all == 0 {
+        return 2;
+    }
+    let tonality = small as f32 / all as f32 - 0.25;
+    match TONAL {
+        [low, _] if tonality <= low => 3,
+        [_, high] if tonality >= high => 1,
+        _ => 2,
+    }
+}
+
+/// The allocation trim (5.3.4.2): more bits for low bands where the energies
+/// fall with frequency, fewer where the channels agree at low frequencies.
+pub(super) fn trim(spectrum: &Spectrum, channels: usize) -> usize {
+    let (mut n, mut x, mut y, mut xx, mut xy) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    for (band, energy, _) in spectrum.heard(channels) {
+        let band = band as f32;
+        n += 1.0;
+        x += band;
+        y += energy;
+        xx += band * band;
+        xy += band * energy;
+    }
+    let spread = n * xx - x * x;
+    let slope = if spread > 0.0 {
+        (n * xy - x * y) / spread
+    } else {
+        0.0
+    };
+    let [left, right] = &spectrum.rows;
+    let agreement = if channels == 2 {
+        let low = left.iter().zip(right).take(edge(8) << LM);
+        low.map(|(l, r)| l * r).sum::<f32>().max(0.0) / 8.0
+    } else {
+        0.0
+    };
+    let trim = 5.0 - (TILT * slope).clamp(-2.0, 2.0) - (CORRELATION * agreement).min(4.0);
+    trim.round().clamp(0.0, 10.0) as usize
+}
+
+/// How many times each band is boosted (5.3.4.1): where it is louder than
+/// its neighbours, in either channel.
+pub(super) fn boosts(spectrum: &Spectrum, channels: usize) -> [u8; BANDS] {
+    let mut boosts = [0; BANDS];
+    let floor = spectrum.floor(channels);
+    for energy in spectrum.signal.energy.iter().take(channels) {
+        for (band, three) in energy.windows(3).enumerate() {
+            if let &[below, e, above] = three {
+                let rise = 2.0 * e - below.max(floor) - above.max(floor);
+                let wanted = u8::from(rise > 2.0) + u8::from(rise > 4.0);
+                if let (Some(boost), true) = (boosts.get_mut(band + 1), e > floor) {
+                    *boost = wanted.max(*boost);
+                }
+            }
+        }
+    }
+    boosts
 }
