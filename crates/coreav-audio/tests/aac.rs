@@ -459,6 +459,39 @@ fn threads_write_the_same_bytes() {
     }
 }
 
+/// A job of the pool starts after packets it did not decode, and a coupling
+/// channel can overlap with any of them: with none that had it, with one many
+/// jobs before, or with silence after a damaged packet.
+#[test]
+fn threads_write_the_same_bytes_when_coupling_channels_come_and_go() {
+    let info = esds(0x40, Some(&config(2, 1)), false);
+    let limits = Limits::default();
+    for seed in 1..=4 {
+        let mut frames = coupled_stream(3000, seed);
+        for damaged in [255, 256, 700, 1023] {
+            frames[damaged].truncate(3);
+        }
+        // One frame in 400 with the channels, so whole jobs lack them.
+        let mut rng = Rng(seed);
+        let sparse: Vec<_> = (0..3000)
+            .map(|i| match i % 400 {
+                0 => frames[i].clone(),
+                _ if i == 1500 => vec![0],
+                _ => frame(&mut rng, 1, false, false),
+            })
+            .collect();
+        for frames in [&frames, &sparse] {
+            let file = mp4(&info, frames);
+            let (one, bytes) = decode_with(&file, 1, &limits).unwrap();
+            for threads in [2, 3, 8] {
+                let (summary, other) = decode_with(&file, threads, &limits).unwrap();
+                assert_eq!(summary, one, "seed {seed}, {threads} threads");
+                assert!(other == bytes, "seed {seed}, {threads} threads");
+            }
+        }
+    }
+}
+
 /// A sink that wants part of the output gets those samples of a whole
 /// decode: from a frame's first sample, its last, and around a damaged
 /// packet, on one thread, on several, and converted.

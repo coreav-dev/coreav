@@ -96,6 +96,17 @@ impl AacDecoder {
         self.decoder.pass_over();
     }
 
+    /// Takes what this decoder lacks of the packets passed over from
+    /// `before`, the state they left.
+    pub(crate) fn take_over(&mut self, before: &coreav_aac::CouplingOverlaps) {
+        self.decoder.take_over(before);
+    }
+
+    /// The state that packets after the next can need.
+    pub(crate) fn coupling(&self) -> &coreav_aac::CouplingOverlaps {
+        self.decoder.coupling()
+    }
+
     pub(crate) fn lacks_history(&self) -> bool {
         self.lacks_history
     }

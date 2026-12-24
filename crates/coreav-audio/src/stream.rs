@@ -67,6 +67,25 @@ enum Decoder {
     Aac(Box<AacDecoder>),
 }
 
+/// What decoding left that packets after the next can need, beyond the
+/// priming ones ([`Worker::priming`]): AAC's coupling channels.
+#[derive(Clone, Default)]
+struct History {
+    #[cfg(feature = "aac")]
+    coupling: coreav_aac::CouplingOverlaps,
+}
+
+impl History {
+    /// Takes what it lacks of the packets passed over from `before`, which
+    /// they left.
+    fn take_over(&mut self, before: &Self) {
+        #[cfg(feature = "aac")]
+        self.coupling.take_over(&before.coupling);
+        #[cfg(not(feature = "aac"))]
+        let _ = before;
+    }
+}
+
 /// An Opus track's decoder, the order of its channels in the output and
 /// the planes of the sample being decoded.
 #[derive(Clone)]
@@ -132,8 +151,8 @@ impl Worker {
     /// channel) is primed with that much, and its job boundaries may then
     /// differ from one pass. An AAC frame needs the overlap and window
     /// shape of the frame before, which that frame alone sets: one packet.
-    /// A coupling channel that frame lacks needs an earlier one, and may
-    /// then differ from one pass.
+    /// A coupling channel that frame lacks needs an earlier one: the job is
+    /// then decoded again after the ones before it ([`Done::after`]).
     fn priming(&self, packets: &[&[u8]], stereo: bool) -> usize {
         match &self.decoder {
             Decoder::Flac(_) | Decoder::Opus(_) => 0,
@@ -242,6 +261,60 @@ impl Worker {
         }
     }
 
+    /// What the packets decoded so far leave to later ones.
+    fn history(&self) -> History {
+        match &self.decoder {
+            Decoder::Flac(_) | Decoder::Mp3(_) | Decoder::Opus(_) => History::default(),
+            #[cfg(feature = "aac")]
+            Decoder::Aac(decoder) => History {
+                coupling: decoder.coupling().clone(),
+            },
+        }
+    }
+
+    /// Takes what this decoder lacks of the packets passed over from
+    /// `before`, which they left.
+    fn take_over(&mut self, before: &History) {
+        #[cfg(feature = "aac")]
+        if let Decoder::Aac(decoder) = &mut self.decoder {
+            decoder.take_over(&before.coupling);
+        }
+        #[cfg(not(feature = "aac"))]
+        let _ = before;
+    }
+
+    /// Decodes `job`'s packets, after its priming ones and with what
+    /// `before`, which the job before left, adds to them. Without it,
+    /// stops at a packet that needs it ([`Done::after`]).
+    fn run(&mut self, job: Job, before: Option<&History>, scratch: &mut Vec<u8>) -> Done {
+        self.reset(job.position);
+        for pending in &job.prime {
+            let _ = self.decode(&pending.data, scratch, 0);
+        }
+        if job.position > 0 {
+            self.pass_over();
+        }
+        if let Some(before) = before {
+            self.take_over(before);
+        }
+        let mut bytes = Vec::new();
+        let mut results = Vec::with_capacity(job.packets.len());
+        for pending in &job.packets {
+            let at = bytes.len();
+            let result = self.decode(&pending.data, &mut bytes, at);
+            if self.lacks_history() {
+                break;
+            }
+            results.push((result, bytes.len()));
+        }
+        Done {
+            after: self.history(),
+            job,
+            bytes,
+            results,
+        }
+    }
+
     /// The samples per channel every packet decodes to, for a codec whose
     /// packets all decode to as many.
     fn packet_frames(&self) -> Option<u64> {
@@ -314,14 +387,14 @@ struct Job {
 }
 
 /// A decoded job: the packets' samples back to back in `bytes`, and per
-/// packet its result and where its samples end.
+/// packet its result and where its samples end. Fewer results than packets
+/// say that the next packet needs one before the priming ones.
 struct Done {
-    seq: u64,
-    cost: u64,
-    prime: Vec<Pending>,
-    packets: Vec<Pending>,
+    job: Job,
     bytes: Vec<u8>,
     results: Vec<(Result<Decoded, Error>, usize)>,
+    /// What the job left.
+    after: History,
 }
 
 /// What a thread of the pool sends back.
@@ -371,6 +444,10 @@ struct Pool<'scope> {
     next_commit: u64,
     waiting: BTreeMap<u64, Done>,
     in_flight: u64,
+    /// Decodes a job again that needs `history`.
+    worker: Worker,
+    /// What the last job written left.
+    history: History,
     /// Packet buffers of written jobs, reused.
     spare: Vec<Vec<u8>>,
     /// The capacity of the buffers in `spare`.
@@ -406,25 +483,7 @@ impl<'scope> Pool<'scope> {
                         let Ok(job) = job else {
                             break;
                         };
-                        worker.reset(job.position);
-                        for pending in &job.prime {
-                            let _ = worker.decode(&pending.data, &mut scratch, 0);
-                        }
-                        let mut bytes = Vec::new();
-                        let mut results = Vec::with_capacity(job.packets.len());
-                        for pending in &job.packets {
-                            let at = bytes.len();
-                            let result = worker.decode(&pending.data, &mut bytes, at);
-                            results.push((result, bytes.len()));
-                        }
-                        let done = Done {
-                            seq: job.seq,
-                            cost: job.cost,
-                            prime: job.prime,
-                            packets: job.packets,
-                            bytes,
-                            results,
-                        };
+                        let done = worker.run(job, None, &mut scratch);
                         if finished.send(Message::Done(Box::new(done))).is_err() {
                             break;
                         }
@@ -447,6 +506,8 @@ impl<'scope> Pool<'scope> {
             next_commit: 0,
             waiting: BTreeMap::new(),
             in_flight: 0,
+            worker: worker.clone(),
+            history: History::default(),
             spare: Vec::new(),
             spare_bytes: 0,
         }
@@ -1262,7 +1323,7 @@ fn receive(pool: &mut Pool<'_>, wait: bool) -> Result<bool, Error> {
     };
     match done {
         Message::Done(done) => {
-            pool.waiting.insert(done.seq, *done);
+            pool.waiting.insert(done.job.seq, *done);
             Ok(true)
         }
         Message::Stopped => Err(Error::Invalid("a decoding thread stopped")),
@@ -1271,17 +1332,24 @@ fn receive(pool: &mut Pool<'_>, wait: bool) -> Result<bool, Error> {
 
 /// Writes the decoded jobs that are next in stream order.
 fn commit_ready(pool: &mut Pool<'_>, out: &mut Output, sink: &mut dyn Sink) -> Result<(), Error> {
-    while let Some(done) = pool.waiting.remove(&pool.next_commit) {
+    while let Some(mut done) = pool.waiting.remove(&pool.next_commit) {
         pool.next_commit += 1;
-        pool.in_flight = pool.in_flight.saturating_sub(done.cost);
+        pool.in_flight = pool.in_flight.saturating_sub(done.job.cost);
+        if done.results.len() < done.job.packets.len() {
+            let before = Some(&pool.history);
+            done = pool.worker.run(done.job, before, &mut done.bytes);
+        } else {
+            done.after.take_over(&pool.history);
+        }
+        pool.history = done.after;
         let mut start = 0;
-        for ((result, end), pending) in done.results.into_iter().zip(done.packets) {
+        for ((result, end), pending) in done.results.into_iter().zip(done.job.packets) {
             let bytes = done.bytes.get(start..end).unwrap_or_default();
             start = end;
             out.commit(result, bytes, pending.duration, pending.trim, sink)?;
             spare(pool, pending.data);
         }
-        for pending in done.prime {
+        for pending in done.job.prime {
             spare(pool, pending.data);
         }
     }
