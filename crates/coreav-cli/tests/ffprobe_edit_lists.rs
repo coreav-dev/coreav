@@ -321,7 +321,7 @@ fn edits_are_measured_in_seconds_where_the_movie_timescale_is_past_i32() {
 }
 
 #[test]
-fn a_damaged_sample_size_costs_only_the_entry_that_reads_it() {
+fn a_damaged_sample_size_leaves_the_answer_to_the_other_tables() {
     let fixtures = Fixtures::new("damaged");
     // Longer than what every probe reads.
     let video = fixtures.make(
@@ -342,47 +342,103 @@ fn a_damaged_sample_size_costs_only_the_entry_that_reads_it() {
         ],
     );
     let sine = "sine=f=440:r=48000:d=8";
-    let sound = fixtures.make("sound.mp4", &["-f", "lavfi", "-i", sine, "-c:a", "aac"]);
+    let coded = |name, codec| fixtures.make(name, &["-f", "lavfi", "-i", sine, "-c:a", codec]);
+    let (aac, opus) = (coded("aac.mp4", "aac"), coded("opus.mp4", "libopus"));
+    let damaged = |file: &[u8], sample: usize, edits: &[Edit], size: u32| {
+        let bytes = movie_first(&edited(file, edits, &[]));
+        let bytes = with_word(bytes, b"stsz", 16 + 4 * sample, size);
+        (fixtures.write("damaged.mp4", &bytes), bytes)
+    };
+    let late = (4800, 360_000, UNIT);
     // Only `has_b_frames` reads the video's later samples, and only
-    // `initial_padding` the sound's samples before the edit.
-    for (name, file, sample, edits, stated) in [
+    // `initial_padding` the sound's samples before the edit, which stays what
+    // the stream itself states.
+    for (name, file, sample, edits, entries, stated) in [
         (
             "video",
             &video,
-            200,
-            vec![(400, 0, UNIT), (400, 5120, UNIT)],
-            ("has_b_frames", 1),
+            230,
+            vec![(367, 1600, UNIT), (277, 14_700, UNIT)],
+            "stream=codec_name,has_b_frames,start_time,duration:format=duration",
+            ("has_b_frames", 16),
         ),
         (
-            "sound, two edits",
-            &sound,
+            "two edits",
+            &aac,
             200,
-            vec![(100, 360_000, UNIT), (400, 0, UNIT)],
+            vec![late, (19_200, 0, UNIT)],
+            "stream=codec_name,start_time,duration:format=duration",
             ("initial_padding", 0),
         ),
         (
-            "sound at another speed",
-            &sound,
+            "another speed",
+            &opus,
             200,
-            vec![(100, 360_000, 2 * UNIT)],
-            ("initial_padding", 0),
+            vec![(4800, 360_000, 2 * UNIT)],
+            "stream=codec_name,start_time,duration:format=duration",
+            ("initial_padding", 312),
         ),
     ] {
-        let bytes = movie_first(&edited(file, &edits, &[]));
-        // Past the largest packet read, and small enough for FFmpeg to keep
-        // the edit list.
-        let bytes = with_word(bytes, b"stsz", 16 + 4 * sample, 1 << 29);
-        let path = fixtures.write("damaged.mp4", &bytes);
-        let entries = "stream=codec_name,width,start_time,duration:format=duration";
-        same(name, both(&["-show_entries", entries], Some(&path), &[]));
-        let (key, value) = stated;
-        for (path, piped) in [(Some(path.as_path()), &[][..]), (None, &bytes[..])] {
-            let (native, _) = both(&SUMMARY, path, piped);
-            assert!(native.status.success(), "{name}: {native:?}");
-            let text = String::from_utf8(native.stdout).unwrap();
-            assert!(text.contains(&format!("\"{key}\": {value},")), "{text}");
+        // Past the largest packet read, and past the end of the file. FFmpeg
+        // keeps the edit list for both.
+        for size in [1 << 29, 1 << 24] {
+            let name = format!("{name}, {size} bytes");
+            let (path, bytes) = damaged(file, sample, &edits, size);
+            same(&name, both(&["-show_entries", entries], Some(&path), &[]));
+            let (key, value) = stated;
+            for (path, piped) in [(Some(path.as_path()), &[][..]), (None, &bytes[..])] {
+                let (native, _) = both(&SUMMARY, path, piped);
+                assert!(native.status.success(), "{name}: {native:?}");
+                let text = String::from_utf8(native.stdout).unwrap();
+                assert!(text.contains(&format!("\"{key}\": {value},")), "{text}");
+            }
         }
     }
+    // The packets of one edit at normal speed are read in any case.
+    let (path, _) = damaged(&aac, 200, &[late], 1 << 29);
+    let (native, _) = both(&SUMMARY, Some(&path), &[]);
+    assert_eq!(native.status.code(), Some(1), "{native:?}");
+}
+
+#[test]
+fn edits_of_more_pictures_than_a_listing_holds_reorder_as_the_pinned_ffmpeg_says() {
+    let fixtures = Fixtures::new("many");
+    let file = fixtures.h264(10, 2);
+    let word = |kind: &[u8; 4], at: usize| {
+        let at = file.windows(4).position(|w| w == kind).unwrap() + at;
+        u32::from_be_bytes(file[at..at + 4].try_into().unwrap())
+    };
+    // The fifty pictures, then a million of one byte each.
+    let (pictures, more) = (50, 1_000_000);
+    let sizes: Vec<u32> = [0, pictures + more]
+        .into_iter()
+        .chain((0..pictures as usize).map(|at| word(b"stsz", 16 + 4 * at)))
+        .chain((0..more).map(|_| 1))
+        .collect();
+    let mut offsets: Vec<u32> = (0..word(b"ctts", 8) as usize * 2)
+        .map(|at| word(b"ctts", 12 + 4 * at))
+        .collect();
+    offsets.extend([more, 512]);
+    let mut sized = table(*b"stsz", 0, 1, &sizes);
+    // The count of samples follows their constant size, here none.
+    sized.drain(12..16);
+    let length = u32::try_from(sized.len()).unwrap();
+    sized[..4].copy_from_slice(&length.to_be_bytes());
+    let tables = [
+        sized,
+        table(*b"stts", 0, 2, &[pictures + more, 512]),
+        table(*b"ctts", 0, 2, &offsets),
+        table(*b"stsc", 0, 3, &[1, pictures + more, 1]),
+    ];
+    let edits = [(800, 0, UNIT), (800, 14_848, UNIT)];
+    let mut bytes = edited(&file, &edits, &tables);
+    bytes.extend_from_slice(&(more + 8).to_be_bytes());
+    bytes.extend_from_slice(b"free");
+    bytes.resize(bytes.len() + more as usize, 0);
+    let path = fixtures.write("many.mp4", &bytes);
+    let options = ["-show_entries", "stream=has_b_frames"];
+    let text = same("many", both(&options, Some(&path), &[]));
+    assert!(text.contains("has_b_frames=16"), "{text}");
 }
 
 #[test]
@@ -631,6 +687,14 @@ fn packets_of_an_edit_list_last_as_long_as_the_pinned_ffmpeg_says() {
     }
 }
 
+const COUNT: [&str; 5] = [
+    "-count_packets",
+    "-show_entries",
+    "stream=nb_read_packets",
+    "-of",
+    "csv=p=0",
+];
+
 #[test]
 fn an_edit_is_listed_to_the_key_frame_shown_after_its_last_picture() {
     let fixtures = Fixtures::new("listing-ends");
@@ -647,21 +711,16 @@ fn an_edit_is_listed_to_the_key_frame_shown_after_its_last_picture() {
         );
         counts.push(same(
             &format!("the count for {shown} pictures"),
-            both(
-                &[
-                    "-count_packets",
-                    "-show_entries",
-                    "stream=nb_read_packets",
-                    "-of",
-                    "csv=p=0",
-                ],
-                Some(&path),
-                &[],
-            ),
+            both(&COUNT, Some(&path), &[]),
         ));
     }
     counts.dedup();
     assert!(counts.len() > 1, "every list ends at the same key frame");
+    // The packets that sound shows are the ones that overlap its first edit.
+    let sound = fixtures.sound("aac.mp4", "aac");
+    let edits = [(504, 75_942, UNIT), (18_629, 39_381, UNIT)];
+    let path = fixtures.write("sound.mp4", &edited(&sound, &edits, &[]));
+    same("sound", both(&COUNT, Some(&path), &[]));
 }
 
 /// Numbers that look random and are the same in every run.

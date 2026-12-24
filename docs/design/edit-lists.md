@@ -271,12 +271,18 @@ the entries named here can differ:
 | Media time below -1 | the same two, and `duration` with what is computed from it |
 | Any other entry that shows no sample | `has_b_frames` of H.264 that reorders frames |
 | Only empty edits, in codecs other than H.264 and AAC | what only decoding tells: `pix_fmt`, `color_range`, the picture's size, `has_b_frames`, `channel_layout`; `bit_rate` |
-| Any list, with a sample listed as 2^30 bytes or more | `start_time`, `duration` and what is computed from them: `ffprobe` ignores the list |
+| Any list, with a sample listed as 2^30 bytes or more | `start_time`, `duration` and what is computed from them, `initial_padding`: `ffprobe` ignores the list |
 
 `has_b_frames` is then 16 for a list of several entries that CoreAV applies,
-and what the stream itself states otherwise. Where the sample tables cannot
-be read as far as `has_b_frames` or `initial_padding` needs, that entry is what
-the stream itself states and the others are not affected.
+and what the stream itself states otherwise. The same holds where the sample
+tables cannot be read to the end or have more than 1,000,000 samples.
+`initial_padding` is what the stream itself states where no sample is found
+that the first media edit lists.
+
+The packets of a video edit can also end one key frame early where a
+key frame is the last picture that the edit shows and its composition offset
+differs from its neighbours'. Two of 880 files with random composition offsets
+show it.
 
 CoreAV's packets differ from this in three ways, and each one is a known divergence
 (KD-EDIT-MULTI):
