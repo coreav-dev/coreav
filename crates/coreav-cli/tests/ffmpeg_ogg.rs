@@ -562,6 +562,32 @@ fn surround_has_the_oracles_structure_and_its_own_channels() {
 }
 
 #[test]
+fn surround_beside_an_encoded_video_keeps_its_channels() {
+    let fixture = fixture("surround-video");
+    let dir = &fixture.0;
+    tones(dir, "5.1", 6, "s16");
+    let inputs = ["-i", "in.mp4", "-i", "tones.mkv", "-map", "0:v", "-map"];
+    let codecs = ["1:a", "-c:v", "libx264", "-c:a", "copy", "both.mkv"];
+    oracle(dir, &[&inputs[..], &codecs].concat());
+    for file in ["out.mp4", "out.mkv"] {
+        let codecs = ["-c:v", "libx264", "-c:a", "libopus", "-b:a", "256k"];
+        let run = coreav(dir, &[&["-i", "both.mkv"], &codecs[..], &[file]].concat())
+            .env("COREAV_FFMPEG", test_oracle::require().ffmpeg())
+            .output();
+        success(run.unwrap());
+        for (channel, found) in strengths(dir, file, 6, 6).iter().enumerate() {
+            for (tone, strength) in found.iter().enumerate() {
+                let expected = f64::from(u8::from(tone == channel));
+                assert!(
+                    (strength - expected).abs() < 0.15,
+                    "{file}: tone {tone} in channel {channel}: {strength}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn downmixes_have_the_oracles_level() {
     let fixture = fixture("downmix");
     let dir = &fixture.0;
