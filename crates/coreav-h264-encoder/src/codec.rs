@@ -1865,12 +1865,28 @@ impl Decision<'_> {
         a: IntraAvail,
         scope: IntraScope,
         ceiling: Option<Ceiling>,
+        chroma: u8,
     ) -> Result<()> {
+        static KNOBS: OnceLock<[u64; 5]> = OnceLock::new();
+        let [p, b, cp, cb, least] = *KNOBS.get_or_init(|| {
+            ["EXP_P", "EXP_B", "EXP_CP", "EXP_CB", "EXP_A"]
+                .map(|k| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+        });
         let (lumas, chromas) = self.ranked_modes(slot, base, cbases, a)?;
         let luma = *lumas
             .first()
             .filter(|r| **r != UNRANKED)
             .ok_or(Error::Internal)?;
+        let (times, most) = if self.context.b_slice { (b, cb) } else { (p, cp) };
+        if let IntraScope::Quick(Some(rank)) = scope
+            && times != 0
+            && luma.0 * 100 > rank * times + ((100 * least) << (self.qp / 6))
+            && u64::from(chroma) <= most
+        {
+            slot.inter = None;
+            slot.prune();
+            return Ok(());
+        }
         let luma_mode = luma.1;
         let chroma_mode = chromas
             .first()
@@ -1940,7 +1956,8 @@ impl Decision<'_> {
         }
         if !exhaustive {
             let ceiling = ceiling(slots, floor);
-            match self.quick_intra(slots.trial(), base, cbases, a, scope, ceiling) {
+            let chroma = slots.best().map_or(9, |best| best.state.cabac.patterns().1);
+            match self.quick_intra(slots.trial(), base, cbases, a, scope, ceiling, chroma) {
                 Ok(()) => {
                     slots.keep();
                     return Ok(());
@@ -2091,7 +2108,7 @@ impl Decision<'_> {
         scope: IntraScope,
     ) -> Result<Candidate> {
         let mut candidate = Candidate::empty();
-        self.quick_intra(&mut candidate, base, cbases, a, scope, None)?;
+        self.quick_intra(&mut candidate, base, cbases, a, scope, None, 9)?;
         Ok(candidate)
     }
 
