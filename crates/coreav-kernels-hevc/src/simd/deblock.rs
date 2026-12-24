@@ -250,7 +250,7 @@ unsafe fn luma<const VERTICAL: bool>(
         };
         let tc = pair.lanes(|segment| segment.tc);
         let active = _mm256_cmpgt_epi16(tc, _mm256_setzero_si256());
-        if rejects(before, active, maximum) {
+        if cfg!(debug_assertions) && rejects(before, active, maximum) {
             return Err(Error::Sample);
         }
         let beta = pair.lanes(|segment| segment.beta);
@@ -450,7 +450,7 @@ unsafe fn chroma<const VERTICAL: bool>(
         };
         let tc = pair.lanes(|segment| segment.tc);
         let active = _mm256_cmpgt_epi16(tc, zero);
-        if rejects([far, center], active, maximum) {
+        if cfg!(debug_assertions) && rejects([far, center], active, maximum) {
             return Err(Error::Sample);
         }
         let numerator = _mm256_add_epi16(

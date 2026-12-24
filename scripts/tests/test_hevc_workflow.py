@@ -126,6 +126,26 @@ class HevcWorkflow(unittest.TestCase):
         self.assertIn('--example headers --example intra', job)
         self.assertIn("summary['development_intra']", job)
 
+    def test_conformance_checks_samples_and_also_compares_the_unchecked_build(self):
+        root = pathlib.Path(__file__).resolve().parents[2]
+        workflow = (root / '.github/workflows/hevc-conformance.yml').read_text()
+        checked = "\n        env:\n          CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: 'true'\n"
+        steps = workflow.split('      - run: cargo build --locked --release -p ')[1:]
+        decoders = [step for step in steps if step.startswith('coreav-hevc ')]
+        boundaries = [step for step in steps if step.startswith('coreav-backend-hevc ')]
+        self.assertEqual((len(decoders), len(boundaries)), (3, 2))
+        for step in decoders:
+            self.assertTrue(step[step.index('\n'):].startswith(checked), 'the decoders must check samples')
+        for step in boundaries:
+            self.assertFalse(step[step.index('\n'):].startswith(checked), 'the boundary must run the normal build')
+        step = workflow.split('- name: Keep unchecked samples inside their buffers in a release build\n', 1)[1].split('\n      - ', 1)[0]
+        self.assertIn('set -euo pipefail\n', step)
+        self.assertIn('cargo test --locked --release -p coreav-kernels-hevc --features native-hevc --lib above_the_depth |', step)
+        self.assertNotIn('DEBUG_ASSERTIONS', step)
+        for name in ('filter::tests::samples_above_the_depth_stay_inside_exact_extents',
+                     'inverse::tests::predictions_above_the_depth_stay_inside_exact_extents'):
+            self.assertIn(f"grep -F 'test {name} ... ok'", step)
+
     def test_full_jobs_prove_c1_c2_and_c5_through_the_decode_boundary(self):
         root = pathlib.Path(__file__).resolve().parents[2]
         workflow = (root / '.github/workflows/hevc-conformance.yml').read_text()

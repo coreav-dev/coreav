@@ -419,7 +419,7 @@ fn filter_run<const TAPS: usize>(
                 }
             }
         }
-        if crate::domain::exceeds(edge.as_flattened(), depth.max_sample()) {
+        if crate::domain::refuses(edge.as_flattened(), depth.max_sample()) {
             return Err(Error::Sample);
         }
         let result = filter(edge, segment)?;
@@ -446,9 +446,9 @@ fn filter_run<const TAPS: usize>(
 ///
 /// `samples` starts four samples before the first boundary: segment `i` covers columns
 /// `8 * i..8 * i + 8` of four lines on a vertical axis, and columns `4 * i..4 * i + 4`
-/// of eight lines on a horizontal one. An out-of-range sample in an active segment
-/// refuses the run; segments already filtered stay written. Without debug assertions the
-/// counts are zero.
+/// of eight lines on a horizontal one. Samples must fit the depth: with debug assertions,
+/// one that does not refuses the run if its segment is active, and segments already filtered
+/// stay written. Without debug assertions samples are not checked and the counts are zero.
 pub fn deblock_luma_run(
     depth: BitDepth,
     samples: &mut [u16],
@@ -601,7 +601,8 @@ impl SaoBand {
 
     /// Filters `[width, height]` samples in place and returns the changed-sample count, or zero
     /// without debug assertions.
-    /// An out-of-range sample refuses the block, whose samples are then unspecified.
+    /// Samples must fit the depth: with debug assertions, one that does not refuses the block,
+    /// whose samples are then unspecified. Without them samples are not checked.
     pub fn apply_rows(
         self,
         samples: &mut [u16],
@@ -638,7 +639,7 @@ impl SaoBand {
             let row = samples
                 .get_mut(y * stride..y * stride + size[0])
                 .ok_or(Error::Buffer)?;
-            if crate::domain::exceeds(row, self.depth.max_sample()) {
+            if crate::domain::refuses(row, self.depth.max_sample()) {
                 return Err(Error::Sample);
             }
             for sample in row {
@@ -741,7 +742,8 @@ impl SaoEdge {
     ///
     /// Both buffers use `stride`, and the two neighbours of each sample lie `neighbour`
     /// samples before and after it. Returns the changed-sample count, or zero without debug
-    /// assertions. An out-of-range sample refuses the block, whose output is then unspecified.
+    /// assertions. Samples must fit the depth: with debug assertions, one that does not refuses
+    /// the block, whose output is then unspecified. Without them samples are not checked.
     pub fn apply_rows(
         self,
         source: &[u16],
@@ -785,7 +787,7 @@ impl SaoEdge {
             let line = |from: usize| {
                 source
                     .get(from + y * stride..from + y * stride + size[0])
-                    .filter(|row| !crate::domain::exceeds(row, self.depth.max_sample()))
+                    .filter(|row| !crate::domain::refuses(row, self.depth.max_sample()))
                     .ok_or(Error::Sample)
             };
             let target = output
@@ -1060,7 +1062,7 @@ mod tests {
             let base = self.below(usize::from(maximum) + 1) as u16;
             let spread = [2, 6, 40, usize::from(maximum) + 1][self.below(4)];
             (0..length)
-                .map(|_| (base + self.below(spread) as u16).min(maximum))
+                .map(|_| base.saturating_add(self.below(spread) as u16).min(maximum))
                 .collect()
         }
     }
@@ -1169,6 +1171,70 @@ mod tests {
         assert_eq!(totals[0], 0);
         assert!(totals[1..].iter().all(|&total| total > 1000), "{totals:?}");
         assert!(refused > 100);
+        Ok(())
+    }
+
+    #[test]
+    fn samples_above_the_depth_stay_inside_exact_extents() -> Result<(), Error> {
+        let mut fences = [Fence::new(), Fence::new()];
+        let mut random = Random(0xa076_1d64_78bd_642f);
+        let completes = |result: Result<(), Error>| match result {
+            Err(Error::Sample) if cfg!(debug_assertions) => Ok(()),
+            result => result,
+        };
+        for case in 0..4000 {
+            let depth = BitDepth::new([8, 10][case % 2])?;
+            let against_start = random.below(2) == 0;
+            let luma = random.below(2) == 0;
+            let axis = [EdgeAxis::Vertical, EdgeAxis::Horizontal][random.below(2)];
+            let taps = if luma { 8 } else { 4 };
+            let count = 1 + random.below(17);
+            let segments: std::vec::Vec<_> = (0..count)
+                .map(|_| random_segment(&mut random, depth, luma))
+                .collect();
+            let (lines, width) = match axis {
+                EdgeAxis::Vertical => (4, count * 8 - (8 - taps)),
+                EdgeAxis::Horizontal => (taps, count * 4),
+            };
+            let stride = width + random.below(9);
+            let input = random.plane(stride * (lines - 1) + width, u16::MAX);
+            let run = fences[0].hold(&input, against_start);
+            let result = if luma {
+                deblock_luma_run(depth, run, stride, axis, &segments).map(drop)
+            } else {
+                deblock_chroma_run(depth, run, stride, axis, &segments).map(drop)
+            };
+            completes(result)?;
+            for (index, (after, before)) in run.iter().zip(&input).enumerate() {
+                assert!(index % stride < width || after == before, "case {case}");
+            }
+
+            let limit = (1usize << (depth.bits() - 5)) - 1;
+            let offsets: [i16; 4] =
+                core::array::from_fn(|_| random.below(2 * limit + 1) as i16 - limit as i16);
+            let size @ [width, height] = [1 + random.below(66), 1 + random.below(6)];
+            let stride = width + 1 + random.below(9);
+            let neighbour = [1, stride, stride + 1, stride - 1][random.below(4)];
+            let extent = (height - 1) * stride + width;
+            let source = random.plane(extent + 2 * neighbour, u16::MAX);
+            let output = random.plane(extent, u16::MAX);
+            let [first, second] = &mut fences;
+            let held = first.hold(&source, against_start);
+            for edge in [false, true] {
+                let target = second.hold(&output, against_start);
+                let result = if edge {
+                    let edge = SaoEdge::new(depth, offsets)?;
+                    edge.apply_rows(held, neighbour, neighbour, target, stride, size)
+                } else {
+                    let band = SaoBand::new(depth, offsets, random.below(32) as u8)?;
+                    band.apply_rows(target, stride, size)
+                };
+                completes(result.map(drop))?;
+                for (index, (after, before)) in target.iter().zip(&output).enumerate() {
+                    assert!(index % stride < width || after == before, "case {case}");
+                }
+            }
+        }
         Ok(())
     }
 

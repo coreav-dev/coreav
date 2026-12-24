@@ -8,6 +8,8 @@ Only the private `simd` module of `coreav-kernels-hevc` may contain unsafe SIMD 
 
 Runtime CPU detection must establish AVX2 support before a target-feature call. Detection is cached, and unsupported CPUs use safe scalar kernels. The `scalar` feature forces the scalar implementation and excludes the SIMD module. No process-wide target-CPU flag is required. HEVC remains disabled without `native-hevc`.
 
+Picture samples enter the decoder as PCM values of at most the bit depth or as the output of a kernel, and every kernel clips what it writes, so they always fit the depth. The checks that they do run only with debug assertions: in tests, fuzzing and the conformance decoders. A sample that did not fit could only give wrong pixels, because no address or length depends on a sample. Normal builds check once, in `coreav-backend-hevc`, when a frame is copied out: a sample above the depth fails the decode.
+
 Each vector kernel preserves the scalar twin's full admitted domain, including arithmetic widths, signed shifts, rounding, clipping and error behaviour. Tests cover both depths, all widths and phases, independent strides, picture edges, extreme samples and malformed inputs. Each new kernel has a differential fuzz target through its safe interface. Loads and stores must stay within the borrowed active region, including the final vector and scalar tail. Padding over-reads are forbidden.
 
 A vector path remains only when a reference comparison shows a useful benefit against the safe implementation. A path without that benefit is removed. At the maintainer's direction these are reference numbers, not judged thresholds or registered speed claims. Correctness gates remain unchanged.

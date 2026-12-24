@@ -3,8 +3,11 @@ use coreav_kernels_hevc as kernels;
 
 /// One component of a picture that later pictures predict from.
 ///
-/// The first `checked` samples are known to fit `depth`, so prediction can read them without
-/// checking them again. Writing samples ends the checked part where the write starts.
+/// Prediction reads the first `checked` samples without checking that they fit `depth`. They
+/// do because each step that writes a picture keeps its samples in range: PCM values have at
+/// most the picture's bit depth, and every kernel clips its output. With debug assertions,
+/// `check` verifies that before it extends the checked part. Writing samples ends the checked
+/// part where the write starts.
 #[derive(Debug)]
 pub(crate) struct ReferencePlane {
     samples: Box<[u16]>,
@@ -22,7 +25,7 @@ impl ReferencePlane {
         }
     }
 
-    /// Checks all of `samples`.
+    /// Takes finished samples, all of them checked.
     pub(super) fn checked(samples: Vec<u16>, depth: kernels::BitDepth) -> Result<Self> {
         let mut plane = Self::unchecked(samples, depth);
         plane.check(plane.samples.len())?;
@@ -37,7 +40,7 @@ impl ReferencePlane {
                 .samples
                 .get(checked..length)
                 .ok_or(Error::InvalidData("reference_sample_check"))?;
-            if !kernels::samples_fit(self.depth, added) {
+            if cfg!(debug_assertions) && !kernels::samples_fit(self.depth, added) {
                 return Err(Error::InvalidData("reference_sample_range"));
             }
             self.checked = u32::try_from(length).map_err(|_| Error::Limit("picture_samples"))?;
