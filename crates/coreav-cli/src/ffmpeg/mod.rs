@@ -2617,17 +2617,20 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
     });
     match (written, refused) {
         (Err(_), Some(words)) => Err(Refusal::not_native(words).into()),
-        (Err(failure), None) if command.maps.is_empty() && over_limit(job, &failure) => {
+        (Err(failure), None)
+            if command.maps.is_empty()
+                && !command.more_inputs.is_empty()
+                && over_limit(job, &failure) =>
+        {
             Err(Refusal::not_native("an automatic copy across inputs above a limit").into())
         }
         (written, _) => Ok(written?),
     }
 }
 
-/// Whether a copy across inputs stopped at a limit, which it checks before it
-/// writes a byte.
+/// Whether a copy stopped at a limit, which it checks before it writes a byte.
 fn over_limit(job: &Job, failure: &WriteFailure) -> bool {
-    matches!(job, Job::RemuxInputs { .. })
+    matches!(job, Job::Remux { .. } | Job::RemuxInputs { .. })
         && matches!(
             failure,
             WriteFailure::Rejected(Failure::Library(

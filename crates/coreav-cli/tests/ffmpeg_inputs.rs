@@ -446,6 +446,8 @@ fn an_automatic_copy_above_a_limit_goes_to_the_fallback() {
     let large = many_samples(&std::fs::read(inputs.path("large.mp4")).unwrap());
     std::fs::write(inputs.path("large.mp4"), large).unwrap();
     inputs.refused(&["small.mp4", "large.mp4"], &COPY, "above a limit");
+    // Here both streams are of the first input.
+    inputs.refused(&["large.mp4", "small.mp4"], &COPY, "above a limit");
     // A copy of one input, which had no other way out, fails.
     let result = inputs.native(&["large.mp4"], &COPY, "failed.mp4");
     assert_eq!(result.status.code(), Some(1), "{result:?}");
