@@ -824,7 +824,6 @@ impl<'a, S: Symbols> Tile<'a, S> {
             y_mode: b.y_mode as u8,
             skip: b.skip,
             segment_id: b.segment_id as u8,
-            inter_tx_size: b.tx_size as u8,
             is_inter: b.is_inter,
             ref_frame: b.ref_frame,
             skip_mode: b.skip_mode,
@@ -838,16 +837,10 @@ impl<'a, S: Symbols> Tile<'a, S> {
             info.interp_filter = b.interp_filter;
             info.mv = b.mv.map(|mv| mv.map(|v| v as i16));
         }
-        self.blocks.fill(r, c, bh4, bw4, |mi| {
-            *mi = ModeInfo {
-                inter_tx_size: if one_tx_size {
-                    info.inter_tx_size
-                } else {
-                    mi.inter_tx_size
-                },
-                ..info
-            }
-        });
+        self.blocks.fill(r, c, bh4, bw4, |mi| *mi = info);
+        if one_tx_size {
+            self.blocks.fill_inter_tx_size(r, c, bh4, bw4, b.tx_size);
+        }
         b.qindex = self.qindex(&b);
         let transforms = self.parsed.transforms.len();
         self.residual(&b)?;
@@ -1254,9 +1247,7 @@ impl<'a, S: Symbols> Tile<'a, S> {
                 }
             }
         } else {
-            let tx = tx_sz as u8;
-            self.blocks
-                .fill(row, col, h4, w4, |mi| mi.inter_tx_size = tx);
+            self.blocks.fill_inter_tx_size(row, col, h4, w4, tx_sz);
             b.tx_size = tx_sz;
         }
         Ok(())
@@ -1288,7 +1279,7 @@ impl<'a, S: Symbols> Tile<'a, S> {
                 return block_width(usize::from(above.mi_size));
             }
         }
-        usize::from(at(&TX_WIDTH, usize::from(above.inter_tx_size)))
+        usize::from(at(&TX_WIDTH, self.blocks.inter_tx_size(above_row, col)))
     }
 
     /// `get_left_tx_height( row, col )` (8.3.2).
@@ -1304,7 +1295,7 @@ impl<'a, S: Symbols> Tile<'a, S> {
                 return block_height(usize::from(left.mi_size));
             }
         }
-        usize::from(at(&TX_HEIGHT, usize::from(left.inter_tx_size)))
+        usize::from(at(&TX_HEIGHT, self.blocks.inter_tx_size(row, left_col)))
     }
 
     /// `read_tx_size( allowSelect )` (5.11.15).

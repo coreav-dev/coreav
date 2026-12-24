@@ -2,6 +2,7 @@
 //! one thread, whole streams and damaged ones, within any memory budget.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use super::inter_streams::{Stream, damage, streams};
 use super::random_streams::rows;
@@ -10,6 +11,7 @@ use crate::error::{Error, LimitKind};
 use crate::limits::Limits;
 use crate::parser::{Obu, Parser};
 use crate::picture::Picture;
+use crate::stored::Stored;
 
 const THREADS: [usize; 4] = [2, 3, 8, 16];
 
@@ -201,6 +203,59 @@ fn grain_copies_of_frames_shown_again_count_in_the_budget() {
         parser.finish().unwrap();
     }
     assert!(again > 0);
+}
+
+/// The room for frames in flight is the budget less every frame something
+/// holds, what one more frame like the last leaves, and one copy of the
+/// largest.
+#[test]
+fn the_room_for_frames_in_flight_leaves_out_all_that_is_held() {
+    let (mut decoded, mut copied, mut again) = (0, 0, 0);
+    for stream in streams(18, 30) {
+        let mut parser = within(ROOM).with_threads(4);
+        let mut held: Vec<Arc<Stored>> = Vec::new();
+        for unit in &stream.units {
+            let mut rest = unit.as_slice();
+            while !rest.is_empty() {
+                let (obu, used) = parser.read_obu(rest).unwrap();
+                rest = &rest[used..];
+                let picture = match obu {
+                    Obu::FrameHeader { shown: Some(_) } | Obu::TileGroup { shown: Some(_), .. } => {
+                        parser.picture()
+                    }
+                    Obu::TileGroup {
+                        frame_complete: true,
+                        ..
+                    } => None,
+                    _ => continue,
+                };
+                let before = held.len();
+                let frames = parser.slots().chain(picture.map(Picture::stored));
+                for stored in frames {
+                    if !held.iter().any(|h| Arc::ptr_eq(h, stored)) {
+                        held.push(Arc::clone(stored));
+                    }
+                }
+                let left: u64 = held[before..].iter().map(|s| s.bytes()).sum();
+                let (header, room) = parser.last_frame().unwrap();
+                let grain = picture.is_some_and(|p| !p.stored().is_referenced());
+                if left == 0 || !header.show_existing_frame && header.refresh_frame_flags == 0 {
+                    continue;
+                }
+                let all: u64 = held.iter().map(|s| s.bytes()).sum();
+                let largest = held.iter().map(|s| s.bytes()).fold(left, u64::max);
+                assert_eq!(room, ROOM - all - left - largest);
+                decoded += 1;
+                copied += usize::from(grain && !header.show_existing_frame);
+                again += usize::from(grain && header.show_existing_frame);
+            }
+        }
+        parser.finish().unwrap();
+    }
+    assert!(
+        decoded > 50 && copied > 0 && again > 0,
+        "{decoded} {copied} {again}"
+    );
 }
 
 /// Every reference read in runs of rows, whatever the threads would find.

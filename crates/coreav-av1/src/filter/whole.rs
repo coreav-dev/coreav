@@ -1,7 +1,9 @@
 //! The in-loop filters as the specification orders them, each run on the
 //! whole frame into a frame of its own: what filtering by rows, in place,
-//! must give. It shares the kernels and the choice of what each block uses
-//! with it, and none of the rows it keeps.
+//! must give. It decides at every 4x4 position alone whether the loop
+//! filter filters its edge. It shares the kernels, the filter's strength and
+//! the other filters' choice of what each block uses with filtering by rows,
+//! and none of the rows that keeps.
 
 use super::*;
 
@@ -15,7 +17,12 @@ impl Frame<'_> {
                 if plane == 0 || at(&level, 1 + plane) != 0 {
                     let mut view = curr.plane_mut(plane).ok_or(FILTER_ERROR)?;
                     for pass in [Pass::Vertical, Pass::Horizontal] {
-                        self.loop_filter_plane(&mut view, plane, pass, 0..mi_rows)?;
+                        let (sub_x, sub_y) = self.subsampling(plane);
+                        for row in (0..mi_rows).step_by(1 << sub_y) {
+                            for col in (0..mi_cols).step_by(1 << sub_x) {
+                                self.edge_at(&mut view, plane, pass, row, col)?;
+                            }
+                        }
                     }
                 }
             }
@@ -45,6 +52,77 @@ impl Frame<'_> {
             }
         }
         Ok(lr)
+    }
+
+    /// The edge loop filter process (7.14.2) at one position.
+    fn edge_at<P: Pixel>(
+        &self,
+        view: &mut PlaneMut<'_, P>,
+        plane: usize,
+        pass: Pass,
+        row: usize,
+        col: usize,
+    ) -> Result<()> {
+        let (sub_x, sub_y) = self.subsampling(plane);
+        let vertical = pass == Pass::Vertical;
+        let (x, y) = (col * MI_SIZE, row * MI_SIZE);
+        let (row, col) = (row | sub_y, col | sub_x);
+        let on_screen = x < self.hdr.size.frame_width as usize
+            && y < self.hdr.size.frame_height as usize
+            && if vertical { x != 0 } else { y != 0 };
+        if !on_screen {
+            return Ok(());
+        }
+        let (x_p, y_p) = (x >> sub_x, y >> sub_y);
+        let (prev_row, prev_col) = if vertical {
+            (row, col - (1 << sub_x))
+        } else {
+            (row - (1 << sub_y), col)
+        };
+        let blocks = self.blocks.tile_at(row, col).ok_or(FILTER_ERROR)?;
+        let prev = self
+            .blocks
+            .tile_at(prev_row, prev_col)
+            .ok_or(FILTER_ERROR)?;
+        let mi = blocks.mi(row, col);
+        let plane_size = usize::from(SUBSAMPLED_SIZE[usize::from(mi.mi_size)][sub_x][sub_y]);
+        let (at_edge, tx_sides, block_sides) = if vertical {
+            (x_p, &TX_WIDTH, &NUM_4X4_BLOCKS_WIDE)
+        } else {
+            (y_p, &TX_HEIGHT, &NUM_4X4_BLOCKS_HIGH)
+        };
+        let tx_side = usize::from(tx_sides[blocks.lf_tx_size(plane, row, col)]);
+        let prev_tx_side = usize::from(tx_sides[prev.lf_tx_size(plane, prev_row, prev_col)]);
+        let is_block_edge = at_edge % (usize::from(block_sides[plane_size]) * MI_SIZE) == 0;
+        let is_intra = mi.ref_frame[0] <= INTRA_FRAME as i8;
+        if at_edge % tx_side != 0 || !(is_block_edge || !mi.skip || is_intra) {
+            return Ok(());
+        }
+        let most = if plane == 0 { 16 } else { 8 };
+        let filter_size = match tx_side.min(prev_tx_side).min(most) {
+            16 => FilterSize::Sixteen,
+            8 => FilterSize::Eight,
+            _ => FilterSize::Four,
+        };
+        let mut strength = self.strength(blocks, (row, col), plane, pass);
+        if strength.0 == 0 {
+            strength = self.strength(prev, (prev_row, prev_col), plane, pass);
+        }
+        let (lvl, strength) = strength;
+        if lvl > 0 {
+            loop_filter_edge(
+                view,
+                x_p,
+                y_p,
+                pass,
+                filter_size,
+                plane > 0,
+                strength,
+                self.bit_depth,
+            )
+            .ok_or(FILTER_ERROR)?;
+        }
+        Ok(())
     }
 
     /// The upscaling process (7.16): the frame `UpscaledWidth` wide.

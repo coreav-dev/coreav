@@ -157,6 +157,8 @@ The first pull request deblocks (7.14) and applies CDEF (7.15) to the intra fram
 
 **What the filters read.** The tile decoder keeps, beside the mode info, the two arrays the specification fills for the filters: `LoopfilterTxSizes` per plane, written by `transform_block( )` (5.11.35), and `DeltaLFs`, written by `decode_block( )` (5.11.5). `filter` runs the frame-level processes on them after the last tile, as the decode frame wrapup process (7.4) orders them; the kernels (`coreav-kernels-av1`) filter one edge's four lines (`loop_filter_edge`, 7.14.6) and one 8x8 block's direction and samples (`cdef_direction`, `cdef_filter`, 7.15.2 and 7.15.3). CDEF reads the deblocked frame and writes a copy, so every block reads the same `CurrFrame`; its source is a view of exactly `MiCols * MI_SIZE` by `MiRows * MI_SIZE` luma samples, whose samples outside are the ones `is_inside_filter_region` makes unavailable.
 
+**Deblocking goes from edge to edge.** The specification decides at every 4x4 position whether an edge is filtered. A transform block has one size and lies in one block, so the decoder decides once for its first column in the vertical pass, and once for the columns that share a transform block on both sides of the edge in the horizontal pass. The tests also filter each of their frames position by position and compare.
+
 **Upscaling and restoration.** With superres, the deblocked frame and the CDEF output are each upscaled (`superres_upscale`, 7.16) into frames `UpscaledWidth` wide, and loop restoration reads both: samples of the current 64-row stripe from the upscaled CDEF output, the two rows above and below it from the upscaled deblocked frame (7.17.6). The tile decoder stores each restoration unit's type and parameters as `read_lr` (5.11.57) reads them, in one array per plane sized by `count_units_in_frame` with that plane's subsampling. `filter` runs the loop restore block process (7.17.1) on the 4x4 rows of a unit at once, up to 64 samples wide; the kernels (`wiener_filter`, `self_guided_filter`) check that every sample they read or write is inside their views. The upscaler reads up to `MiCols * MI_SIZE` samples of each row, as 7.16 specifies, so the decoded samples right of the frame matter here.
 
 **Film grain.** When a shown frame's header applies film grain, the output process adds it to the restored frame in place (`film_grain`, 7.18.3); a frame that is not shown keeps its samples without grain, which belongs to output only. Inter frames, which reference frames before their grain, will need that copy kept. The kernel builds the noise one 32-row luma stripe at a time, with the stripe above it for the overlap blend, so it holds two stripes rather than the whole noise image, as the note in 7.18.3.5 allows, and in each stripe adds noise to chroma first, from the luma samples before their noise, then to luma. `FilmGrain`, the parameters as `film_grain_params( )` (5.9.30) reads them, is defined in the kernel crate and re-exported by the decoder.
@@ -316,15 +318,17 @@ On the corpus's 88 AV1 files (69 of 8-bit 4:2:0, 17 of 10-bit 4:2:0 and 2 of 10-
 
 The scalar decoder spends its time in block inter prediction (43%), CDEF (22%), the decoder's own filter control (7%), the inverse transforms (4%), loop restoration (4%), deblocking (3%) and the writes of predictions (1%). With the first AVX2 kernels the largest kernel families are the inverse transforms (14%), loop restoration (11%) and deblocking (8%). With those in AVX2 as well, most of the time is in the decoder rather than the kernels: symbol decoding (12%), tile syntax (10%), filter control (10%) and the C library (11%). Of the kernels then still scalar, intra prediction takes 3% and film grain 2%. With both in AVX2 they take 2% and 1%, and the C library 8%. The last two ratios are products of the runs' ratios, 0.26, 0.64 and 0.92. Every decoder showed the same number of frames of each file. The shards ran on hosts with different CPUs, but each file's decoders ran in turn on one host.
 
-After milestone 7 the same measurement gives, on hosted runners with 4 virtual CPUs:
+After milestone 7 and the first round on the decoder's own one-thread work, the same measurement gives, on hosted runners with 4 virtual CPUs:
 
 | Threads | Time over FFmpeg at the same count | Range over the files | Time over one thread | FFmpeg's |
 |---:|---:|---|---:|---:|
-| 1 | 2.93 | 0.63 to 5.95 | 1 | 1 |
-| 4 | 2.07 | 0.42 to 4.55 | 0.57 | 0.81 |
-| 8 | 2.14 | 0.38 to 4.49 | 0.56 | 0.77 |
+| 1 | 2.49 | 0.55 to 4.40 | 1 | 1 |
+| 4 | 1.78 | 0.36 to 3.66 | 0.59 | 0.83 |
+| 8 | 1.84 | 0.35 to 3.30 | 0.58 | 0.79 |
 
-The four CPUs limit these numbers: 8 threads gain nothing over 4, and the files that scale best stop at 0.41 to 0.43 of one thread's time. The three files that scale least decode their 60 frames in under 0.1 seconds on one thread. One-thread decoding takes 1.008 times the instructions it took before frames in flight (0.998 to 1.029 over the files), and the same time.
+The four CPUs limit these numbers: 8 threads gain nothing over 4. Decoding frames in flight itself costs one thread 1.008 times the instructions (0.998 to 1.029 over the files) and no time.
+
+That round removed work the specification describes for every 4x4 position and that whole blocks can share: deblocking decisions, the search for intra neighbours before an inter prediction, the flags of decoded blocks, the writes of the mode info, and the projection and storage of motion vectors. Together they took 25% of the time. Without most of it the decoder runs 0.79 times the instructions (0.50 to 0.98 over the files) in 0.83 of the time (0.55 to 0.99). Of what remains, the largest parts of the decoder itself are symbol decoding (11%), tile syntax (7%) and coefficient reading (5%), and the largest kernel is block inter prediction (11%). Clearing new frame buffers took about 3% before the round and has not been changed.
 
 ## SIMD kernels
 

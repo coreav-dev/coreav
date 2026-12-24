@@ -80,7 +80,7 @@ impl<S: Symbols> Tile<'_, S> {
         }
         let row = start_y >> 2;
         let col = start_x >> 2;
-        let luma_tx_sz = usize::from(self.blocks.mi(row, col).inter_tx_size);
+        let luma_tx_sz = self.blocks.inter_tx_size(row, col);
         let luma_w = usize::from(at(&TX_WIDTH, luma_tx_sz));
         let luma_h = usize::from(at(&TX_HEIGHT, luma_tx_sz));
         if w <= luma_w && h <= luma_h {

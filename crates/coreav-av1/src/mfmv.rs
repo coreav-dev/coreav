@@ -150,14 +150,14 @@ fn projection(
         return Ok(true);
     }
     let from = r.stored.saved()?;
+    let mut projection = MvProjection::new(ref_to_cur * dst_sign);
     for (y8, row) in from.mvs.chunks_exact(w8).take(h8).enumerate() {
         for (x8, saved) in row.iter().enumerate() {
             let ref_offset = usize::try_from(saved.ref_frame).map_or(0, |i| at(&ref_offsets, i));
             if ref_offset == 0 {
                 continue;
             }
-            let mv = saved.mv.map(i32::from);
-            let proj_mv = get_mv_projection(mv, ref_to_cur * dst_sign, i32::from(ref_offset));
+            let proj_mv = projection.of(saved.mv, ref_offset);
             let pos_y8 = project(y8, proj_mv[0], dst_sign, h8, MAX_OFFSET_HEIGHT);
             let pos_x8 = project(x8, proj_mv[1], dst_sign, w8, MAX_OFFSET_WIDTH);
             let (Some(pos_y8), Some(pos_x8)) = (pos_y8, pos_x8) else {
@@ -176,6 +176,33 @@ fn projection(
         }
     }
     Ok(true)
+}
+
+/// The get mv projection process (7.9.3) with one numerator, which keeps
+/// its last result: the positions of a block saved the same vector.
+struct MvProjection {
+    numerator: i32,
+    last: ([i16; 2], u8),
+    projected: Mv,
+}
+
+impl MvProjection {
+    fn new(numerator: i32) -> Self {
+        MvProjection {
+            numerator,
+            last: ([0; 2], 1),
+            projected: [0; 2],
+        }
+    }
+
+    fn of(&mut self, mv: [i16; 2], denominator: u8) -> Mv {
+        if self.last != (mv, denominator) {
+            self.last = (mv, denominator);
+            self.projected =
+                get_mv_projection(mv.map(i32::from), self.numerator, i32::from(denominator));
+        }
+        self.projected
+    }
 }
 
 /// The get mv projection process (7.9.3), for a positive `denominator`.
@@ -227,17 +254,23 @@ pub(crate) fn stored_mvs(
         mv: [0, 0],
     };
     let mut out = filled(w8.checked_mul(h8), none)?;
-    for (i, saved) in out.iter_mut().enumerate() {
-        let mi = blocks.mi(2 * (i / w8.max(1)) + 1, 2 * (i % w8.max(1)) + 1);
-        for list in 0..2 {
-            let r = at(&mi.ref_frame, list);
-            let Ok(ref_frame) = usize::try_from(r) else {
-                continue;
+    // Whether each reference frame comes before the frame, the only ones
+    // whose motion vectors are saved.
+    let before: [bool; ALTREF_FRAME + 1] = std::array::from_fn(|r| {
+        r != INTRA_FRAME && get_relative_dist(seq, at(&hdr.order_hints, r), hdr.order_hint) < 0
+    });
+    if !before.contains(&true) {
+        return Ok(out);
+    }
+    for (y8, row) in out.chunks_exact_mut(w8.max(1)).enumerate() {
+        blocks.for_odd_cols(2 * y8 + 1, |x8, mi| {
+            let Some(saved) = row.get_mut(x8) else {
+                return;
             };
-            if ref_frame == INTRA_FRAME {
-                continue;
-            }
-            if get_relative_dist(seq, at(&hdr.order_hints, ref_frame), hdr.order_hint) < 0 {
+            for (list, &r) in mi.ref_frame.iter().enumerate() {
+                if !usize::try_from(r).is_ok_and(|r| at(&before, r)) {
+                    continue;
+                }
                 let mv = mi.mv_at(list);
                 if mv[0].abs() <= REFMVS_LIMIT && mv[1].abs() <= REFMVS_LIMIT {
                     *saved = SavedMv {
@@ -246,7 +279,30 @@ pub(crate) fn stored_mvs(
                     };
                 }
             }
-        }
+        });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MvProjection, get_mv_projection};
+
+    #[test]
+    fn a_kept_projection_is_that_of_its_vector_and_distance() {
+        let vectors = [[0, 0], [0, 64], [64, 0], [-512, 512]];
+        for numerator in [-31, -1, 3] {
+            let mut projection = MvProjection::new(numerator);
+            for (mv, denominator) in vectors
+                .into_iter()
+                .flat_map(|mv| [1, 1, 2, 31].map(|d| (mv, d)))
+                .chain(vectors.map(|mv| (mv, 31)))
+            {
+                assert_eq!(
+                    projection.of(mv, denominator),
+                    get_mv_projection(mv.map(i32::from), numerator, i32::from(denominator))
+                );
+            }
+        }
+    }
 }
