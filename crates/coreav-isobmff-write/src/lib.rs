@@ -720,9 +720,9 @@ pub struct JoinCompatibility {
     /// Format-level encoder identification written to the output metadata.
     pub muxer_encoder: String,
     /// Fail on AAC that FFmpeg's `aac_adtstoasc` filter would change instead
-    /// of copying it: a track without a readable `AudioSpecificConfig`, or a
-    /// packet that is shorter than two bytes or starts with an ADTS sync word
-    /// (ISO/IEC 14496-3 1.A.3.2.1).
+    /// of copying it: a track whose `AudioSpecificConfig` is unreadable or
+    /// names MPEG-1/2 audio, or a packet that is shorter than two bytes or
+    /// starts with an ADTS sync word (ISO/IEC 14496-3 1.A.3.2.1).
     pub aac_adtstoasc: bool,
 }
 

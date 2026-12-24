@@ -1433,6 +1433,20 @@ fn audio_span<'a, S: Source>(
             "bitstream filters: AAC without a readable AudioSpecificConfig",
         ));
     }
+    // MPEG-1/2 Audio Layers I to III (ISO/IEC 14496-3 table 1.17).
+    if refuse_adts
+        && matches!(
+            track.description.profile,
+            Some(coreav_isobmff::Profile::Aac {
+                object_type: 32..=34,
+                ..
+            })
+        )
+    {
+        return Err(unsupported(
+            "bitstream filters: MPEG-1/2 audio in an AAC sample entry",
+        ));
+    }
     let gapless = gapless(movie, track, &mut Shared(source))?;
     let timeline = Timeline::with_several(track, movie, gapless)?;
     let scaled = Scaled::of(&timeline)?;

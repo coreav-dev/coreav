@@ -355,6 +355,27 @@ fn aac_filter_is_an_exact_concat_identity_or_preserved_fallback() {
         std::fs::write(&list, format!("file 'first.mp4'\nfile '{file}'\n")).unwrap();
         list
     });
+    for (list, code) in failing_lists.iter().zip([1, 1, 1, 3, 1, 1]) {
+        let unfiltered = Command::new(bin)
+            .args(["ffmpeg", "-y", "-f", "concat", "-i"])
+            .arg(list)
+            .args(["-c", "copy"])
+            .arg(dir.join("unfiltered.mp4"))
+            .env("COREAV_FALLBACK", &ffmpeg)
+            .env_remove("COREAV_STRICT_SAFE")
+            .env_remove("COREAV_FALLBACK_ACTIVE")
+            .output()
+            .unwrap();
+        assert_eq!(unfiltered.status.code(), Some(code), "{unfiltered:?}");
+        assert!(!dir.join("unfiltered.mp4").exists());
+    }
+    let mut layer3 = std::fs::read(dir.join("first.mp4")).unwrap();
+    // The AudioSpecificConfig follows its tag and four size bytes; these bits
+    // name object type 34.
+    layer3[esds + tag + 5..esds + tag + 7].copy_from_slice(&[0xf8, 0x46]);
+    std::fs::write(dir.join("layer3.mp4"), layer3).unwrap();
+    let layer3_list = dir.join("layer3.txt");
+    std::fs::write(&layer3_list, "file 'layer3.mp4'\n").unwrap();
     let output = dir.join("refused output.mp4");
     let reference = dir.join("refused reference.mp4");
     let ordinary_input = dir.join("first.mp4");
@@ -390,6 +411,18 @@ fn aac_filter_is_an_exact_concat_identity_or_preserved_fallback() {
             "0",
             "-i",
             unconfigured_list.to_str().unwrap(),
+            "-c",
+            "copy",
+            "-bsf:a",
+            "aac_adtstoasc",
+        ],
+        vec![
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            layer3_list.to_str().unwrap(),
             "-c",
             "copy",
             "-bsf:a",
@@ -577,7 +610,7 @@ fn aac_filter_is_an_exact_concat_identity_or_preserved_fallback() {
                 String::from_utf8_lossy(&strict.stderr)
             );
             assert!(strict.stdout.is_empty());
-            if index < 3 {
+            if index < 4 {
                 assert!(String::from_utf8_lossy(&strict.stderr).contains("bitstream filters"));
             }
             if existing {
