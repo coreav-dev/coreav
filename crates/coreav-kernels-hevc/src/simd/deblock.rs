@@ -250,7 +250,7 @@ unsafe fn luma<const VERTICAL: bool>(
         };
         let tc = pair.lanes(|segment| segment.tc);
         let active = _mm256_cmpgt_epi16(tc, _mm256_setzero_si256());
-        if rejects(before, active, maximum) {
+        if cfg!(debug_assertions) && rejects(before, active, maximum) {
             return Err(Error::Sample);
         }
         let beta = pair.lanes(|segment| segment.beta);
@@ -292,10 +292,12 @@ unsafe fn luma<const VERTICAL: bool>(
                 }
             }
         }
-        let counts = differences([before[1], before[2], before[3]], after);
-        for (segment, count) in pair.segments.into_iter().zip(counts) {
-            if let Some(total) = changed.get_mut(usize::from(segment.strength.value())) {
-                *total += count;
+        if cfg!(debug_assertions) {
+            let counts = differences([before[1], before[2], before[3]], after);
+            for (segment, count) in pair.segments.into_iter().zip(counts) {
+                if let Some(total) = changed.get_mut(usize::from(segment.strength.value())) {
+                    *total += count;
+                }
             }
         }
     }
@@ -448,7 +450,7 @@ unsafe fn chroma<const VERTICAL: bool>(
         };
         let tc = pair.lanes(|segment| segment.tc);
         let active = _mm256_cmpgt_epi16(tc, zero);
-        if rejects([far, center], active, maximum) {
+        if cfg!(debug_assertions) && rejects([far, center], active, maximum) {
             return Err(Error::Sample);
         }
         let numerator = _mm256_add_epi16(
@@ -482,8 +484,10 @@ unsafe fn chroma<const VERTICAL: bool>(
         } else {
             unsafe { store_sides(at.add(stride), at.add(2 * stride), pair.both, value) };
         }
-        let [first, second] = differences([center], [value]);
-        changed += first + second;
+        if cfg!(debug_assertions) {
+            let [first, second] = differences([center], [value]);
+            changed += first + second;
+        }
     }
     Ok(changed)
 }

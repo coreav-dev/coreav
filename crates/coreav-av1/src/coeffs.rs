@@ -165,8 +165,8 @@ impl<S: Symbols> Tile<'_, S> {
     }
 
     /// `coeffs( plane, startX, startY, txSz )` (5.11.39): `eob` and
-    /// `PlaneTxType`. Appends the first `eob` coefficients to `levels`, in
-    /// the order of the scan; the others are 0.
+    /// `PlaneTxType`. Appends the first `eob` coefficients to the
+    /// parsed levels, in the order of the scan; the others are 0.
     pub(crate) fn coeffs(&mut self, b: &Block, t: TxBlock) -> Result<(usize, usize)> {
         let TxBlock {
             plane,
@@ -286,7 +286,7 @@ impl<S: Symbols> Tile<'_, S> {
                 if sign {
                     q = -q;
                 }
-                self.levels.push(q);
+                self.parsed.levels.push(q);
                 if let Some(slot) = self.quant.get_mut(slot) {
                     *slot = 0;
                 }

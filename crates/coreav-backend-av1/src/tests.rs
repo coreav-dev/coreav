@@ -8,7 +8,7 @@ use coreav_decode::{
 };
 use coreav_frame::{ColorInfo, Frame, PixelFormat};
 
-use super::{NativeAv1, NativeOptions};
+use super::{NativeAv1, NativeOptions, Output};
 
 /// A temporal delimiter.
 const TD: [u8; 2] = [0x12, 0x00];
@@ -31,8 +31,16 @@ fn packet(data: &[u8], pts: i64) -> Packet<'_> {
     }
 }
 
+/// The backend whose `send_packet` returns with the packet's frame ready.
+fn one_thread() -> NativeAv1 {
+    NativeAv1::with_options(NativeOptions {
+        threads: Some(1),
+        ..NativeOptions::default()
+    })
+}
+
 fn open_with(stream: &StreamConfig, limits: &Limits) -> Result<Box<dyn Decoder>, ErrorKind> {
-    coreav_decode::open(stream, &Policy::default(), limits, &[&NativeAv1::new()])
+    coreav_decode::open(stream, &Policy::default(), limits, &[&one_thread()])
         .map(|opened| opened.decoder)
         .map_err(|e| e.kind)
 }
@@ -146,6 +154,7 @@ fn a_failed_packet_ends_the_session_and_drops_pending_frames() {
 fn keyframes_only_still_decodes_key_frames() {
     let backend = NativeAv1::with_options(NativeOptions {
         keyframes_only: true,
+        threads: Some(1),
     });
     let mut decoder = backend
         .open(&StreamConfig::new(Codec::Av1), &Limits::default())
@@ -277,4 +286,204 @@ fn the_colour_comes_from_the_container_then_the_sequence_header() {
     .unwrap();
     decoder.send_packet(&packet(&unit(), 0)).unwrap();
     assert_eq!(decoder.receive_frame().unwrap().unwrap().color, tagged);
+}
+
+/// The timestamps of the frames of `packets`, received after each packet,
+/// and the first error.
+fn received(threads: usize, packets: &[Vec<u8>], limits: &Limits) -> (Vec<i64>, Option<String>) {
+    let backend = NativeAv1::with_options(NativeOptions {
+        threads: Some(threads),
+        ..NativeOptions::default()
+    });
+    let mut decoder = backend
+        .open(&StreamConfig::new(Codec::Av1), limits)
+        .unwrap();
+    let mut frames = Vec::new();
+    let mut receive = |decoder: &mut Box<dyn Decoder>| {
+        while let Some(frame) = decoder.receive_frame()? {
+            frames.push(frame.pts.unwrap());
+        }
+        Ok(())
+    };
+    let mut run = || {
+        for (pts, data) in packets.iter().enumerate() {
+            decoder.send_packet(&packet(data, pts as i64))?;
+            receive(&mut decoder)?;
+        }
+        decoder.send_eof()?;
+        receive(&mut decoder)
+    };
+    let error = run().err().map(|e: coreav_decode::Error| e.to_string());
+    if error.is_some() {
+        assert!(decoder.receive_frame().is_err());
+        assert!(decoder.send_packet(&packet(&unit(), 0)).is_err());
+    }
+    (frames, error)
+}
+
+#[test]
+fn threads_give_the_frames_and_the_error_of_one_thread() {
+    let good = vec![unit(); 20];
+    let mut cut = good.clone();
+    cut[11].truncate(TD.len() + SEQUENCE.len() + 3);
+    let room = Limits::default();
+    let few = Limits {
+        max_decoded_bytes: 12 * STILL_BYTES,
+        ..Limits::default()
+    };
+    let one_pending = Limits {
+        max_pending_bytes: STILL_BYTES,
+        ..Limits::default()
+    };
+    let too_few_pending = Limits {
+        max_pending_bytes: STILL_BYTES - 1,
+        ..Limits::default()
+    };
+    for (packets, limits, frames, fails) in [
+        (&good, &room, 20, false),
+        (&good, &one_pending, 20, false),
+        (&good, &too_few_pending, 0, true),
+        (&good, &few, 12, true),
+        (&cut, &room, 11, true),
+    ] {
+        let one = received(1, packets, limits);
+        assert_eq!((one.0.len(), one.1.is_some()), (frames, fails));
+        for threads in [0, 2, 3, 8, usize::MAX] {
+            assert_eq!(received(threads, packets, limits), one, "{threads}");
+        }
+    }
+}
+
+/// A damaged frame that no one receives fails before the packet over the
+/// limit that follows it.
+#[test]
+fn the_error_of_a_frame_without_output_comes_before_a_later_limit() {
+    let damaged = [&TD[..], &SEQUENCE, &[0x32, 14], &FRAME[2..7], &[0x5a; 9]].concat();
+    let limits = Limits {
+        max_packet_bytes: 1000,
+        ..Limits::default()
+    };
+    let errors = [1, 2, 8].map(|threads| {
+        let options = NativeOptions {
+            threads: Some(threads),
+            ..NativeOptions::default()
+        };
+        let mut decoder = NativeAv1::with_options(options)
+            .open(&StreamConfig::new(Codec::Av1), &limits)
+            .unwrap();
+        let mut discarded = packet(&damaged, 0);
+        discarded.discard = true;
+        let error = decoder
+            .send_packet(&discarded)
+            .and_then(|()| decoder.send_packet(&packet(&[0; 1001], 1)))
+            .and_then(|()| decoder.receive_frame())
+            .unwrap_err();
+        (error.kind, error.message.to_string())
+    });
+    assert_eq!(errors[0].0, ErrorKind::InvalidData);
+    assert!(errors.iter().all(|e| *e == errors[0]), "{errors:?}");
+}
+
+#[test]
+fn frames_not_received_take_an_eighth_of_the_memory_budget_at_most() {
+    let (mut one, mut several) = (0, 0);
+    for size in 4..64 {
+        let limits = Limits {
+            max_memory_bytes: size << 16,
+            ..Limits::default()
+        };
+        let backend = NativeAv1::with_options(NativeOptions {
+            threads: Some(16),
+            ..NativeOptions::default()
+        });
+        let mut decoder = backend
+            .session(&StreamConfig::new(Codec::Av1), &limits)
+            .unwrap();
+        for pts in 0..20 {
+            decoder.send_packet(&packet(&unit(), pts)).unwrap();
+            let waiting = decoder.units.iter().filter_map(|unit| match &unit.output {
+                Output::Decoding(picture) => Some(picture.held_bytes()),
+                _ => None,
+            });
+            let waiting: Vec<u64> = waiting.collect();
+            assert!(waiting.iter().sum::<u64>() <= limits.max_memory_bytes / 8);
+            one += usize::from(waiting.len() == 1);
+            several += usize::from(waiting.len() > 1);
+        }
+    }
+    assert!(one > 0 && several > 0, "{one} {several}");
+}
+
+#[test]
+fn the_least_memory_a_stream_needs_is_the_same_at_every_thread_count() {
+    let decodes = |threads, max_memory_bytes| {
+        let limits = Limits {
+            max_memory_bytes,
+            ..Limits::default()
+        };
+        let (frames, error) = received(threads, &vec![unit(); 20], &limits);
+        frames.len() == 20 && error.is_none()
+    };
+    let (mut too_little, mut enough) = (0, 1 << 30);
+    while enough - too_little > 1 {
+        let middle = (too_little + enough) / 2;
+        if decodes(1, middle) {
+            enough = middle;
+        } else {
+            too_little = middle;
+        }
+    }
+    for threads in [2, 5, 8, 16] {
+        assert!(decodes(threads, enough), "{threads}");
+        assert!(!decodes(threads, too_little), "{threads}");
+    }
+}
+
+#[test]
+fn a_caller_that_receives_nothing_passes_the_pending_limit_at_every_thread_count() {
+    let within = |max_memory_bytes| Limits {
+        max_pending_bytes: 3 * STILL_BYTES,
+        max_memory_bytes,
+        ..Limits::default()
+    };
+    let room = Limits::default().max_memory_bytes;
+    let one_frame = (0..)
+        .map(|n| n << 10)
+        .find(|&bytes| {
+            received(1, &[unit(), unit(), unit()], &within(bytes))
+                .1
+                .is_none()
+        })
+        .unwrap();
+    let pending = 4 * (STILL_BYTES + 1024);
+    for (threads, in_flight, limits) in [
+        (1, 1, within(room)),
+        (4, 4, within(room)),
+        (1, 1, within(one_frame + pending)),
+        (4, 1, within(one_frame + pending)),
+    ] {
+        let backend = NativeAv1::with_options(NativeOptions {
+            threads: Some(threads),
+            ..NativeOptions::default()
+        });
+        let mut decoder = backend
+            .open(&StreamConfig::new(Codec::Av1), &limits)
+            .unwrap();
+        let mut frames = 0;
+        for pts in 0..20 {
+            if decoder.send_packet(&packet(&unit(), pts)).is_err() {
+                assert_eq!(threads, 1);
+                break;
+            }
+            frames = pts + 1;
+        }
+        if threads > 1 {
+            frames = 0;
+            while let Ok(Some(_)) = decoder.receive_frame() {
+                frames += 1;
+            }
+        }
+        assert_eq!(frames, 3 + in_flight - 1, "{threads} threads");
+        assert!(decoder.receive_frame().is_err());
+    }
 }

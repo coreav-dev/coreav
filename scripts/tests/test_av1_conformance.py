@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import pathlib
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -86,6 +87,15 @@ class Frames(unittest.TestCase):
         self.assertEqual(out['kinds'], ['Key T0S0', 'Inter shown again T1S0', 'IntraOnly T0S1'])
         self.assertEqual((out['operating_points'], out['format_changes'], out['output'], out['output-luma'],
                           out['error']), ([2], [3], '12', '34', 'unsupported: x'))
+
+    def test_threads_must_print_what_one_thread_does(self):
+        def done(status, text):
+            return subprocess.CompletedProcess([], status, text.encode())
+        one = done(0, 'frame a\noutput b\n')
+        self.assertEqual(av1_conformance.threads_differ(one, done(0, 'frame a\noutput b\n')), [])
+        for other in (done(1, 'frame a\noutput b\n'), done(0, 'frame a\noutput c\n'), done(0, 'frame a\n')):
+            problem, = av1_conformance.threads_differ(one, other)
+            self.assertFalse(self.recordable([problem]))
 
     def test_streams_cut_at_temporal_units(self):
         td = bytes([0x12, 0x00])

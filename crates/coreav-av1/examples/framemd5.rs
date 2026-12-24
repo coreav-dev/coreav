@@ -4,7 +4,7 @@
 //! ```text
 //! cargo run --release -p coreav-av1 --example framemd5 -- [--annexb]
 //!     [--operating-point N] [--all-layers] [--no-film-grain] [--decode-only]
-//!     STREAM
+//!     [--threads N] STREAM
 //! ```
 //!
 //! The stream is IVF, a length-delimited bitstream (Annex B) with
@@ -15,7 +15,8 @@
 //! of the operating point (7.18.1), or with `--all-layers` every shown
 //! frame. `--no-film-grain` outputs frames without their film grain;
 //! `--decode-only` decodes and prints only the `output` lines, of nothing,
-//! for timing.
+//! for timing. `--threads` decodes up to N frames at once (default 1); the
+//! lines are the same whatever the number.
 //!
 //! Lines: `operating-points N` for each sequence header that starts a coded
 //! video sequence with `operating_points_cnt_minus_1 + 1` other than the
@@ -32,6 +33,7 @@
 //! with monochrome frames written as their one plane; and, if the stream is refused,
 //! `error REASON` before it with exit status 1.
 
+use std::collections::VecDeque;
 use std::io::Write;
 use std::process::ExitCode;
 
@@ -44,13 +46,23 @@ struct Options {
     all_layers: bool,
     film_grain: bool,
     decode_only: bool,
+    threads: usize,
+}
+
+/// What a line is printed for: `operating-points` and `format-change` as
+/// they are, and a frame that may still be decoding.
+enum Event {
+    Line(String),
+    Frame(Shown, u8, Picture),
 }
 
 struct Output<'w, W: Write> {
     out: &'w mut W,
     all: Md5,
     luma: Md5,
-    pending: Option<Frame>,
+    pending: Option<Event>,
+    /// The lines to print, in order.
+    events: VecDeque<Event>,
     operating_points: Option<u8>,
     color: Option<ColorConfig>,
     unit: usize,
@@ -61,34 +73,52 @@ struct Output<'w, W: Write> {
 type Frame = (String, Vec<u8>, usize);
 
 impl<W: Write> Output<'_, W> {
-    fn shown(
-        &mut self,
-        shown: Shown,
-        matrix: u8,
-        picture: &Picture,
-        all_layers: bool,
-    ) -> std::io::Result<()> {
-        let frame = frame(shown, matrix, picture);
+    fn shown(&mut self, shown: Shown, matrix: u8, picture: &Picture, all_layers: bool) {
+        let frame = Event::Frame(shown, matrix, picture.clone());
         if all_layers {
-            self.write(frame)
+            self.events.push_back(frame);
         } else {
             self.pending = Some(frame);
-            Ok(())
         }
     }
 
-    fn obu(&mut self, obu: Obu, parser: &Parser, all_layers: bool) -> std::io::Result<()> {
+    /// Prints the lines of all but the last `kept` events, and of those the
+    /// ones whose frames are decoded before them.
+    fn print(&mut self, kept: usize) -> std::io::Result<Result<()>> {
+        while let Some(event) = self.events.front() {
+            if let Event::Frame(_, _, picture) = event {
+                if self.events.len() <= kept && !picture.is_ready() {
+                    break;
+                }
+                if let Err(e) = picture.wait() {
+                    return Ok(Err(e));
+                }
+            }
+            match self.events.pop_front() {
+                Some(Event::Line(line)) => writeln!(self.out, "{line}")?,
+                Some(Event::Frame(shown, matrix, picture)) => {
+                    self.write(frame(shown, matrix, &picture))?;
+                }
+                None => {}
+            }
+        }
+        Ok(Ok(()))
+    }
+
+    fn obu(&mut self, obu: Obu, parser: &Parser, all_layers: bool) -> std::io::Result<Result<()>> {
         let Some(sequence) = parser.sequence_header() else {
-            return Ok(());
+            return Ok(Ok(()));
         };
         if obu == Obu::SequenceHeader {
             let count = sequence.operating_points_cnt_minus_1 + 1;
             if self.operating_points != Some(count) {
                 self.operating_points = Some(count);
-                writeln!(self.out, "operating-points {count}")?;
+                self.events
+                    .push_back(Event::Line(format!("operating-points {count}")));
             }
             if self.color.is_some_and(|c| c != sequence.color) {
-                writeln!(self.out, "format-change {}", self.unit)?;
+                self.events
+                    .push_back(Event::Line(format!("format-change {}", self.unit)));
             }
             self.color = Some(sequence.color);
         }
@@ -98,16 +128,13 @@ impl<W: Write> Output<'_, W> {
                 sequence.color.matrix_coefficients,
                 picture,
                 all_layers,
-            )?;
+            );
         }
-        Ok(())
+        self.print(parser.frames_in_flight() - 1)
     }
 
-    fn end_unit(&mut self) -> std::io::Result<()> {
-        match self.pending.take() {
-            Some(frame) => self.write(frame),
-            None => Ok(()),
-        }
+    fn end_unit(&mut self) {
+        self.events.extend(self.pending.take());
     }
 
     fn write(&mut self, (line, bytes, samples): Frame) -> std::io::Result<()> {
@@ -197,9 +224,21 @@ fn decode<W: Write>(
         max_frame_bytes: u64::MAX,
         max_memory_bytes: u64::MAX,
     };
-    let mut parser = Parser::new(limits);
+    let mut parser = Parser::new(limits).with_threads(options.threads);
     parser.set_operating_point(options.operating_point);
     parser.set_film_grain(options.film_grain);
+    let read = read(data, options, output, &mut parser)?;
+    Ok(parser.finish().and(read))
+}
+
+/// Reads the stream up to its end or the first error met, which may come
+/// before one of a frame still decoding.
+fn read<W: Write>(
+    data: &[u8],
+    options: &Options,
+    output: &mut Output<'_, W>,
+    parser: &mut Parser,
+) -> std::io::Result<Result<()>> {
     if options.annexb {
         for (n, unit) in LengthDelimited::temporal_units(data).enumerate() {
             output.unit = n;
@@ -212,11 +251,13 @@ fn decode<W: Write>(
                     Ok(obu) => obu,
                     Err(e) => return Ok(Err(e)),
                 };
-                if !options.decode_only {
-                    output.obu(obu, &parser, options.all_layers)?;
+                if !options.decode_only
+                    && let Err(e) = output.obu(obu, parser, options.all_layers)?
+                {
+                    return Ok(Err(e));
                 }
             }
-            output.end_unit()?;
+            output.end_unit();
         }
         return Ok(Ok(()));
     }
@@ -233,16 +274,18 @@ fn decode<W: Write>(
                 Err(e) => return Ok(Err(e)),
             };
             if !ivf && obu == Obu::TemporalDelimiter {
-                output.end_unit()?;
+                output.end_unit();
                 output.unit = delimiters;
                 delimiters += 1;
             }
-            if !options.decode_only {
-                output.obu(obu, &parser, options.all_layers)?;
+            if !options.decode_only
+                && let Err(e) = output.obu(obu, parser, options.all_layers)?
+            {
+                return Ok(Err(e));
             }
             rest = rest.get(used..).unwrap_or_default();
         }
-        output.end_unit()?;
+        output.end_unit();
     }
     Ok(Ok(()))
 }
@@ -254,6 +297,7 @@ fn main() -> ExitCode {
         all_layers: false,
         film_grain: true,
         decode_only: false,
+        threads: 1,
     };
     let mut path = None;
     let mut args = std::env::args_os().skip(1);
@@ -267,13 +311,17 @@ fn main() -> ExitCode {
                 Some(op) => options.operating_point = op,
                 None => path = None,
             },
+            Some("--threads") => match args.next().and_then(|n| n.to_str()?.parse().ok()) {
+                Some(threads) => options.threads = threads,
+                None => path = None,
+            },
             _ => path = Some(arg),
         }
     }
     let Some(path) = path else {
         eprintln!(
             "usage: framemd5 [--annexb] [--operating-point N] [--all-layers] [--no-film-grain] \
-             [--decode-only] STREAM"
+             [--decode-only] [--threads N] STREAM"
         );
         return ExitCode::from(2);
     };
@@ -291,11 +339,15 @@ fn main() -> ExitCode {
         all: Md5::new(),
         luma: Md5::new(),
         pending: None,
+        events: VecDeque::new(),
         operating_points: None,
         color: None,
         unit: 0,
     };
-    let code = match decode(&data, &options, &mut output) {
+    let decoded = decode(&data, &options, &mut output);
+    let printed = output.print(0);
+    let result = decoded.and_then(|decoded| Ok(printed?.and(decoded)));
+    let code = match result {
         Ok(Ok(())) => ExitCode::SUCCESS,
         Ok(Err(e)) => {
             let _ = writeln!(output.out, "error {e}");
