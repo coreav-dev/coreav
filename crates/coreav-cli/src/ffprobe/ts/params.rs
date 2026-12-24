@@ -2095,6 +2095,55 @@ mod tests {
     }
 
     #[test]
+    fn a_slice_names_the_sets_that_give_an_avc_field_order() {
+        // An interlaced x264 stream's sequence set and first slice. The
+        // record's first picture set, 1, codes no order for its fields; its
+        // second, 0, which the slice names, does.
+        let sps = [
+            0x67, 0x64, 0x00, 0x15, 0xAC, 0xE4, 0x08, 0x6D, 0x80, 0x88, 0x00, 0x00, 0x03, 0x00,
+            0x08, 0x00, 0x00, 0x03, 0x01, 0x90, 0xF8, 0xA1, 0x52, 0x40,
+        ];
+        let coded = [0x68, 0xFB, 0x83, 0xCB, 0x22, 0xC0];
+        let other = [0x68, 0x5B, 0x83, 0xCB, 0x22, 0xC0];
+        let replacement = [0x68, 0xEB, 0x83, 0xCB, 0x22, 0xC0];
+        let slice = [0x65, 0x88, 0x82, 0x2C, 0x0A, 0x7F, 0xCF, 0x1A, 0x7B];
+        let top_first = [0x06, 0x01, 0x01, 0x32, 0x80];
+        let mut record = vec![1, 0x64, 0, 0x15, 0xFF, 0xE1, 0, sps.len() as u8];
+        record.extend_from_slice(&sps);
+        record.extend_from_slice(&[2, 0, 6]);
+        record.extend_from_slice(&other);
+        record.extend_from_slice(&[0, 6]);
+        record.extend_from_slice(&coded);
+        let sample = |nals: &[&[u8]]| {
+            let mut out = Vec::new();
+            for nal in nals {
+                out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+                out.extend_from_slice(nal);
+            }
+            out
+        };
+        for (nals, expected) in [
+            (vec![&slice[..]], "bb"),
+            (vec![&top_first, &slice], "tt"),
+            (vec![&replacement, &slice], "progressive"),
+        ] {
+            assert_eq!(avc_field_order(&record, &sample(&nals)), Some(expected));
+        }
+        let whole = sample(&[&top_first, &slice]);
+        assert_eq!(
+            avc_field_order(&record, &whole[..whole.len() - 1]),
+            Some("tt")
+        );
+        for end in 0..14 {
+            assert_eq!(avc_field_order(&record, &whole[..end]), None, "{end}");
+        }
+        for end in 0..record.len() {
+            avc_field_order(&record[..end], &whole);
+        }
+        assert_eq!(avc_field_order(&[], &whole), None);
+    }
+
+    #[test]
     fn explicit_sbr_rates() {
         // Object type 5, 22.05 kHz core, mono, 44.1 kHz out, LC core.
         assert_eq!(

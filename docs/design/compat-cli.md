@@ -1983,6 +1983,13 @@ stream oracle checks. The other fields include:
   stream ends (a data stream's end does not count: GoPro's `gpmd` a
   millisecond past the video), and starts where the first audio or video
   stream starts.
+- `field_order` of an H.264 stream whose sequence parameter set allows
+  field coding is the first picture's, in ISO base media and Matroska as
+  in MPEG-TS: a field's parity, else the picture structure of its timing
+  message, else the order of the two fields' picture order counts
+  (H.264 8.2.1). A `fiel` box or Matroska's `FlagInterlaced` and
+  `FieldOrder` come first, even where the pictures disagree. A protected
+  track keeps `unknown`, since its pictures cannot be read.
 - `field_order` of H.265, VP9 and AV1, which their configuration records
   do not state, is the QuickTime `fiel` box's: one field is progressive,
   two fields are named by the detail (1 `tt`, 6 `bb`, 9 `tb`, 14 `bt`),
