@@ -148,7 +148,9 @@ class HevcWorkflow(unittest.TestCase):
                      'cargo check --locked --release -p coreav-hevc --features native-hevc --example reference'):
             self.assertIn('          ' + line + '\n', driver)
         for name in ('filter::tests::samples_above_the_depth_stay_inside_exact_extents',
-                     'inverse::tests::predictions_above_the_depth_stay_inside_exact_extents'):
+                     'inverse::tests::predictions_above_the_depth_stay_inside_exact_extents',
+                     'inter_tests::references_above_the_depth_stay_inside_exact_extents',
+                     'tests::intra_references_above_the_depth_do_not_panic'):
             self.assertIn(f"grep -F 'test {name} ... ok'", step)
 
     def test_full_jobs_prove_c1_c2_and_c5_through_the_decode_boundary(self):

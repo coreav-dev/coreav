@@ -315,8 +315,8 @@ pub fn samples_fit(depth: BitDepth, samples: &[u16]) -> bool {
 
 /// Whether a kernel refuses `samples` because one is above `max`.
 ///
-/// Only builds with debug assertions look. Every kernel clips what it writes, so samples that
-/// start within the depth stay within it. One that does not can only change output values:
+/// Only builds with debug assertions look. Every kernel keeps samples that fit the depth within
+/// it. One that does not fit can only change output values or make a later step return an error:
 /// no kernel derives an address or a length from a sample.
 pub(crate) fn refuses(samples: &[u16], max: u16) -> bool {
     cfg!(debug_assertions) && exceeds(samples, max)

@@ -5,7 +5,7 @@ use coreav_kernels_hevc as kernels;
 ///
 /// Prediction reads the first `checked` samples without checking that they fit `depth`. They
 /// do because each step that writes a picture keeps its samples in range: PCM values have at
-/// most the picture's bit depth, and every kernel clips its output. With debug assertions,
+/// most the picture's bit depth, and no kernel takes samples out of it. With debug assertions,
 /// `check` verifies that before it extends the checked part. Writing samples ends the checked
 /// part where the write starts.
 #[derive(Debug)]

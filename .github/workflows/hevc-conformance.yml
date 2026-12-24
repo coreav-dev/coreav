@@ -90,6 +90,8 @@ jobs:
           cargo test --locked --release -p coreav-kernels-hevc --features native-hevc --lib above_the_depth | tee "$RUNNER_TEMP/unchecked-samples.log"
           grep -F 'test filter::tests::samples_above_the_depth_stay_inside_exact_extents ... ok' "$RUNNER_TEMP/unchecked-samples.log"
           grep -F 'test inverse::tests::predictions_above_the_depth_stay_inside_exact_extents ... ok' "$RUNNER_TEMP/unchecked-samples.log"
+          grep -F 'test inter_tests::references_above_the_depth_stay_inside_exact_extents ... ok' "$RUNNER_TEMP/unchecked-samples.log"
+          grep -F 'test tests::intra_references_above_the_depth_do_not_panic ... ok' "$RUNNER_TEMP/unchecked-samples.log"
       - name: Check diagnostic-only extraction and row reads
         if: runner.os == 'Linux'
         run: |
