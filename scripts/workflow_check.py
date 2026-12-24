@@ -612,6 +612,13 @@ def yaml_entries(text):
     return read_yaml(text, PARSE)
 
 
+@functools.lru_cache(maxsize=512)
+def yaml_scalars(text):
+    """[{'line': n, 'path': [key or index, ...], 'value': str}] for every
+    string of a file, or a str saying why the file cannot be read."""
+    return read_yaml(text, PARSE_SCALARS)
+
+
 def pin_problems(root, path, seen):
     """What is wrong with the refs of one workflow or action file, and of the
     local actions and workflows it calls (`./...`), each read once."""
@@ -662,7 +669,7 @@ def bucket_problems(workflow, text):
     """Where a workflow would print the corpus bucket's name: each expression
     that reads the variable, or variables it does not name, other than BUCKET
     and the secrets a job hands to the workflow it calls."""
-    scalars = read_yaml(text, PARSE_SCALARS)
+    scalars = yaml_scalars(text)
     if isinstance(scalars, str):
         return [f'{workflow}: {scalars}']
     calls = {tuple(s['path'][:2]) for s in scalars if len(s['path']) == 3 and s['path'][0::2] == ['jobs', 'uses']}
