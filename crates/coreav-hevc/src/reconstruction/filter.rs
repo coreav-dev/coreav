@@ -432,6 +432,12 @@ impl<'a> Filter<'a> {
             }
             let residual = p.luma_residual() || q.luma_residual();
             let transform = residual && transform_boundary(*q, position, log2, horizontal)?;
+            core::hint::black_box(strength(
+                *core::hint::black_box(p),
+                *core::hint::black_box(q),
+                self.references,
+                transform,
+            )?);
             let strength = strength(*p, *q, self.references, transform)?;
             *counts
                 .boundary_strengths
