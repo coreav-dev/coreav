@@ -4,10 +4,10 @@ from pathlib import Path
 
 bins, work, out = map(Path, sys.argv[1:4])
 CELLS = {'A': (640, 480), 'B': (368, 800), 'C': (480, 416), 'D': (640, 368), 'E': (640, 368)}
-ARMS = {'base': ('base', None), 'v3': ('v3', None)}
+ARMS = {n: (n, None) for n in ('base', 'bmi', 'avx', 'v3')}
 MODES = {  # threads, encoders at once, busy loops, qps, arms, rounds
     't1': (1, 1, 0, (22, 28), tuple(ARMS), 15),
-    't0': (0, 1, 0, (22, 28), tuple(ARMS), 10),
+    't0': (0, 1, 0, (22, 28), tuple(ARMS), 0),
 }
 (out / 'host.txt').write_text(subprocess.run('nproc; lscpu | grep -E "Model name|Thread|L3"', shell=True, capture_output=True, text=True).stdout)
 print((out / 'host.txt').read_text(), flush=True)
