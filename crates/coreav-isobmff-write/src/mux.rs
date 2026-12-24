@@ -432,13 +432,12 @@ impl Muxer {
     }
 
     /// With [`Muxer::interleave_packets`], orders the packets of a track
-    /// pushed so far, and with `all` every later one, as if they were
-    /// decoded `ticks` earlier.
-    pub(crate) fn order_earlier(&mut self, track: usize, ticks: u32, all: bool) {
+    /// pushed since the last call as if they were decoded `ticks` earlier.
+    pub(crate) fn order_earlier(&mut self, track: usize, ticks: u32) {
         if self.chunking == Chunking::Packets
             && let Some(t) = self.tracks.get_mut(track)
         {
-            t.tables.order_earlier(ticks, all);
+            t.tables.order_earlier(ticks);
         }
     }
 
@@ -1180,7 +1179,7 @@ mod tests {
                 };
                 muxer.push_sample(track, sample).unwrap();
             }
-            muxer.order_earlier(1, 40, true);
+            muxer.order_earlier(1, 40);
             let mut stored = Vec::new();
             muxer
                 .for_each_chunk(|track, _| {

@@ -1223,6 +1223,9 @@ negative offset, although ISO/IEC 14496-12 8.6.1.3 allows it anywhere. The
 copy of one input differs in the same way
 ([copy-packet-order.md](copy-packet-order.md)).
 
+An automatic copy that exceeds a limit of the writer is refused, not failed:
+the limits are checked before the first byte is written.
+
 Several inputs are refused before any is opened unless all are regular
 files, because a pipe read here could not be read again by the fallback.
 

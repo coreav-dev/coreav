@@ -2617,8 +2617,23 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
     });
     match (written, refused) {
         (Err(_), Some(words)) => Err(Refusal::not_native(words).into()),
+        (Err(failure), None) if command.maps.is_empty() && over_limit(job, &failure) => {
+            Err(Refusal::not_native("an automatic copy across inputs above a limit").into())
+        }
         (written, _) => Ok(written?),
     }
+}
+
+/// Whether a copy across inputs stopped at a limit, which it checks before it
+/// writes a byte.
+fn over_limit(job: &Job, failure: &WriteFailure) -> bool {
+    matches!(job, Job::RemuxInputs { .. })
+        && matches!(
+            failure,
+            WriteFailure::Rejected(Failure::Library(
+                coreav_isobmff::Error::LimitExceeded { .. }
+            ))
+        )
 }
 
 /// Writes the segments of a split, each to a temporary file, and moves them

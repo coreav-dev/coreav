@@ -8,7 +8,7 @@ use crate::fragment::{Fragment, TrackDefaults, Trex, parse_trex};
 use crate::gapless::{self, ItunesGapless};
 use crate::header::{BoxHeader, MAX_HEADER_LEN, Parsed, parse_box_header, read_header};
 use crate::segment::SegmentIndex;
-use crate::tables::{SampleTables, TableKind, Work, table_header};
+use crate::tables::{SampleTables, Table, TableKind, Work, table_header};
 use crate::{
     Allowlist, Codec, Error, FourCc, Limits, Rational, SampleDescription, SliceSource, Source,
 };
@@ -403,15 +403,7 @@ impl Track {
     /// stored, do not count. Fragment samples are not moved, nor do their
     /// offsets count.
     pub fn composition_shift(&self) -> u32 {
-        let Some(table) = &self.tables.ctts else {
-            return 0;
-        };
-        (0..table.count.saturating_sub(2))
-            .filter_map(|entry| table.field(entry, 4, 8))
-            .map(|offset| i32::from_be_bytes(offset.to_be_bytes()))
-            .min()
-            .filter(|offset| *offset < 0)
-            .map_or(0, i32::unsigned_abs)
+        self.tables.ctts.as_ref().map_or(0, Table::shift)
     }
 
     /// Samples the movie box's tables list, without those of fragments.

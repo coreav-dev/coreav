@@ -268,7 +268,16 @@ fn copies_with_negative_composition_offsets_keep_the_oracle_packet_order() {
         bytes[at..at + 4].copy_from_slice(&count.to_be_bytes());
         bytes[at + 4..at + 8].copy_from_slice(&offset.to_be_bytes());
     }
-    std::fs::write(inputs.path("equal.mp4"), bytes).unwrap();
+    std::fs::write(inputs.path("equal.mp4"), &bytes).unwrap();
+    // Entries of no samples count too: here the last two.
+    let end = rows + 8 * entries;
+    let last = [0u32, 0, 0, 0].map(u32::to_be_bytes).concat();
+    let kept = u32::from_be_bytes(bytes[end - 16..end - 12].try_into().unwrap())
+        + u32::from_be_bytes(bytes[end - 8..end - 4].try_into().unwrap());
+    let first = u32::from_be_bytes(bytes[rows..rows + 4].try_into().unwrap()) + kept;
+    bytes[rows..rows + 4].copy_from_slice(&first.to_be_bytes());
+    bytes[end - 16..end].copy_from_slice(&last);
+    std::fs::write(inputs.path("empty.mp4"), bytes).unwrap();
     // All samples in fragments, and the first ones in the movie box.
     for (name, flags) in [
         (
@@ -280,19 +289,23 @@ fn copies_with_negative_composition_offsets_keep_the_oracle_packet_order() {
         let options = ["-bf", "2", "-g", "8", "-movflags", flags];
         inputs.make(name, &["160x96"], &["2"], &options);
     }
-    for name in ["equal.mp4", "fragments.mp4", "hybrid.mp4"] {
-        for options in [&COPY[..], &["-map", "0:a", "-map", "0:v", "-c", "copy"]] {
-            inputs.written(&[name], options, "native.mp4");
-            inputs.oracle(&[name], options, "oracle.mp4");
+    let audio_first = ["-map", "0:a", "-map", "0:v", "-c", "copy"];
+    for name in ["equal.mp4", "empty.mp4", "fragments.mp4", "hybrid.mp4"] {
+        for (names, options) in [
+            (&[name][..], &COPY[..]),
+            (&[name], &audio_first),
+            (&[name, "small.mp4"], &COPY),
+        ] {
+            inputs.written(names, options, "native.mp4");
+            inputs.oracle(names, options, "oracle.mp4");
             assert_eq!(
                 inputs.order("native.mp4"),
                 inputs.order("oracle.mp4"),
-                "{name} {options:?}"
+                "{names:?} {options:?}"
             );
         }
     }
 
-    let audio_first = ["-map", "0:a", "-map", "0:v", "-c", "copy"];
     let mapped = ["-map", "0:v", "-map", "1:a", "-c", "copy"];
     for name in ["edited.mp4", "signed.mp4", "unsigned.mp4"] {
         for (names, options) in [
@@ -313,10 +326,10 @@ fn copies_with_negative_composition_offsets_keep_the_oracle_packet_order() {
     }
 }
 
-/// A join of files whose videos FFmpeg moves equally has its packet order.
-/// Other joins, and those of primed AAC, are ordered by the stored times.
+/// Each file of a join is moved by its own offsets, as FFmpeg moves it.
+/// Joins of primed AAC are ordered by the stored times.
 #[test]
-fn joins_with_negative_composition_offsets_move_the_video_or_nothing() {
+fn joins_with_negative_composition_offsets_move_each_file_by_its_own() {
     let inputs = Inputs::new("joins");
     let negative = ["-bf", "2", "-movflags", "negative_cts_offsets"];
     inputs.make("aac.mp4", &["160x96"], &["2"], &negative);
@@ -325,6 +338,18 @@ fn joins_with_negative_composition_offsets_move_the_video_or_nothing() {
     inputs.make("flac.mp4", &["160x96"], &["2"], &moved);
     let still = [&negative[..2], &flac].concat();
     inputs.make("still.mp4", &["160x96"], &["2"], &still);
+    // Offsets half as negative.
+    let mut bytes = std::fs::read(inputs.path("flac.mp4")).unwrap();
+    let table = bytes.windows(4).position(|kind| kind == b"ctts").unwrap();
+    let entries = u32::from_be_bytes(bytes[table + 8..table + 12].try_into().unwrap());
+    for entry in 0..usize::try_from(entries).unwrap() {
+        let at = table + 16 + 8 * entry;
+        let offset = i32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+        if offset < 0 {
+            bytes[at..at + 4].copy_from_slice(&(offset / 2).to_be_bytes());
+        }
+    }
+    std::fs::write(inputs.path("half.mp4"), bytes).unwrap();
     // The first samples in the movie box, the others in fragments.
     let flags = ["-movflags", "negative_cts_offsets+frag_keyframe"];
     let hybrid = [&still[..], &["-g", "8"], &flags].concat();
@@ -336,8 +361,10 @@ fn joins_with_negative_composition_offsets_move_the_video_or_nothing() {
     for (names, first) in [
         (["flac.mp4", "flac.mp4"], None),
         (["still.mp4", "still.mp4"], None),
-        (["still.mp4", "flac.mp4"], Some([0, 0, 0, 1, 1])),
-        (["hybrid.mp4", "hybrid.mp4"], Some([0, 1, 1, 0, 1])),
+        (["still.mp4", "flac.mp4"], None),
+        (["half.mp4", "flac.mp4"], None),
+        (["hybrid.mp4", "hybrid.mp4"], None),
+        (["hybrid.mp4", "flac.mp4"], None),
         (["aac.mp4", "aac.mp4"], Some([0, 1, 1, 0, 1])),
     ] {
         let lines = names.map(|name| format!("file '{name}'\n")).concat();
@@ -359,6 +386,42 @@ fn joins_with_negative_composition_offsets_move_the_video_or_nothing() {
             assert_eq!(order, inputs.order("oracle.mp4"), "{names:?}");
         }
     }
+}
+
+/// A video of 12,000,000 one-byte samples, whose output tables pass the
+/// writer's limit, in place of the tables of `source`.
+fn many_samples(source: &[u8]) -> Vec<u8> {
+    const SAMPLES: u32 = 12_000_000;
+    let mut file = source.to_vec();
+    let mut table = |kind: &[u8; 4], words: &[u32]| {
+        let at = file.windows(4).position(|name| name == kind).unwrap() + 4;
+        let size = u32::from_be_bytes(file[at - 8..at - 4].try_into().unwrap());
+        assert!(usize::try_from(size).unwrap() >= 12 + 4 * words.len());
+        for (index, word) in words.iter().enumerate() {
+            let at = at + 4 + 4 * index;
+            file[at..at + 4].copy_from_slice(&word.to_be_bytes());
+        }
+    };
+    let start = u32::try_from(source.len()).unwrap() + 8;
+    table(b"stts", &[1, SAMPLES, 1]);
+    table(b"stsz", &[1, SAMPLES]);
+    table(b"stsc", &[1, 1, SAMPLES, 1]);
+    table(b"stco", &[1, start]);
+    file.extend((SAMPLES + 8).to_be_bytes());
+    file.extend(b"mdat");
+    file.resize(file.len() + usize::try_from(SAMPLES).unwrap(), 0);
+    file
+}
+
+#[test]
+fn an_automatic_copy_above_a_limit_goes_to_the_fallback() {
+    let inputs = Inputs::new("limit");
+    inputs.make("small.mp4", &["64x48"], &["1"], &[]);
+    let options = ["-bf", "0", "-use_editlist", "0"];
+    inputs.make("large.mp4", &["160x96"], &["2"], &options);
+    let large = many_samples(&std::fs::read(inputs.path("large.mp4")).unwrap());
+    std::fs::write(inputs.path("large.mp4"), large).unwrap();
+    inputs.refused(&["small.mp4", "large.mp4"], &COPY, "above a limit");
 }
 
 #[test]

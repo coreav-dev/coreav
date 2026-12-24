@@ -79,6 +79,16 @@ impl Table {
         self.u32(0, 4, 8)
     }
 
+    /// `ctts` only: see [`crate::Track::composition_shift`].
+    pub(crate) fn shift(&self) -> u32 {
+        (0..self.count.saturating_sub(2))
+            .filter_map(|entry| self.u32(entry, 4, 8))
+            .map(|offset| i32::from_be_bytes(offset.to_be_bytes()))
+            .min()
+            .filter(|offset| *offset < 0)
+            .map_or(0, i32::unsigned_abs)
+    }
+
     /// Field `field` (byte offset) of entry `entry` of `width` bytes.
     pub(crate) fn field(&self, entry: u32, field: usize, width: usize) -> Option<u32> {
         self.u32(entry, field, width)
@@ -1366,6 +1376,34 @@ mod tests {
     fn sizes(t: &SampleTables) -> (u32, u32) {
         let stsz = t.stsz.as_ref().unwrap();
         (stsz.count, stsz.constant)
+    }
+
+    #[test]
+    fn decode_times_shift_by_all_stored_entries_but_the_last_two() {
+        for (offsets, shift) in [
+            (&[][..], 0),
+            (&[-512, -512], 0),
+            (&[0, 512, -512, 0], 0),
+            (&[0, 512, -512, -512, 0], 512),
+            (&[0, -1024, 512, -512, 0, -2048], 1024),
+            (&[i32::MIN, 0, 0], 1 << 31),
+            (&[512, 0, 0], 0),
+        ] {
+            for signed in [false, true] {
+                let entries = offsets
+                    .iter()
+                    .flat_map(|offset: &i32| [1u32.to_be_bytes(), offset.to_be_bytes()].concat())
+                    .collect();
+                let table = Table {
+                    version: u8::from(signed),
+                    signed,
+                    count: u32::try_from(offsets.len()).unwrap(),
+                    entries,
+                    constant: 0,
+                };
+                assert_eq!(table.shift(), shift, "{offsets:?}");
+            }
+        }
     }
 
     #[test]

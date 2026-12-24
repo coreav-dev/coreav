@@ -105,9 +105,9 @@ pub(crate) struct Chunk {
 /// The sample tables of the output track.
 pub(crate) struct Tables {
     pub(crate) decode_start: i64,
-    /// How far the chunks that start before a decode time are moved back
-    /// when chunks are ordered, and that time, both in media ticks.
-    shift: (u32, u64),
+    /// How far samples are moved back when chunks are ordered: each run's
+    /// end, as a number of samples, and its ticks. Later samples stay.
+    shifts: Vec<(u32, u32)>,
     limit: u64,
     used: u64,
     /// Media timescale.
@@ -172,7 +172,7 @@ impl Tables {
     pub(crate) fn with_chunk_bytes(timescale: u32, limit: u64, chunk_bytes: u64) -> Self {
         Self {
             decode_start: 0,
-            shift: (0, 0),
+            shifts: Vec::new(),
             limit,
             used: 0,
             timescale,
@@ -207,16 +207,17 @@ impl Tables {
         self.samples
     }
 
-    /// Orders every chunk pushed so far, and with `all` every later one, as
-    /// if it were decoded `ticks` earlier.
-    pub(crate) fn order_earlier(&mut self, ticks: u32, all: bool) {
-        self.shift = (ticks, if all { u64::MAX } else { self.duration });
+    /// Orders the samples pushed since the last call as if they were decoded
+    /// `ticks` earlier.
+    pub(crate) fn order_earlier(&mut self, ticks: u32) {
+        self.shifts.push((self.samples, ticks));
     }
 
-    /// The decode time that orders `chunk`, in media ticks.
-    pub(crate) fn order_time(&self, chunk: &Chunk) -> i128 {
-        let (ticks, end) = self.shift;
-        let shift = if chunk.start < end { ticks } else { 0 };
+    /// The decode time that orders `chunk`, whose first sample is `sample`
+    /// (0-based), in media ticks.
+    pub(crate) fn order_time(&self, chunk: &Chunk, sample: u32) -> i128 {
+        let run = self.shifts.partition_point(|(end, _)| *end <= sample);
+        let shift = self.shifts.get(run).map_or(0, |(_, ticks)| *ticks);
         i128::from(chunk.start) + i128::from(self.decode_start) - i128::from(shift)
     }
 
@@ -872,17 +873,21 @@ mod tests {
     }
 
     #[test]
-    fn order_times_move_earlier_up_to_a_sample_or_throughout() {
-        for (all, moved) in [(false, [60, 160, 300]), (true, [60, 160, 260])] {
-            let mut t = Tables::with_chunk_bytes(1000, 1 << 20, 0);
-            t.decode_start = 100;
+    fn each_run_of_samples_is_ordered_by_its_own_shift() {
+        let mut t = Tables::with_chunk_bytes(1000, 1 << 20, 0);
+        t.decode_start = 100;
+        for shift in [Some(40), Some(0), Some(200), None] {
             t.push(1, 100, true).unwrap();
-            t.push(1, 100, true).unwrap();
-            t.order_earlier(40, all);
             t.push(1, 0, true).unwrap();
-            let times: Vec<i128> = chunks(&t).iter().map(|c| t.order_time(c)).collect();
-            assert_eq!(times, moved);
+            if let Some(shift) = shift {
+                t.order_earlier(shift);
+            }
         }
+        let times: Vec<i128> = (0u32..)
+            .zip(chunks(&t))
+            .map(|(sample, chunk)| t.order_time(&chunk, sample))
+            .collect();
+        assert_eq!(times, [60, 160, 200, 300, 100, 200, 400, 500]);
     }
 
     #[test]

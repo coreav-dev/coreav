@@ -256,7 +256,7 @@ pub(crate) fn interleave<E: From<Error>>(
     for (index, tables) in tracks.iter().enumerate() {
         let mut chunks = tables.chunks();
         if let Some(chunk) = chunks.next().transpose()? {
-            queue.push(Reverse(Next::new(index, tables, chunk, ties)));
+            queue.push(Reverse(Next::new(index, tables, chunk, 0, ties)));
         }
         cursors.push(chunks);
     }
@@ -267,7 +267,8 @@ pub(crate) fn interleave<E: From<Error>>(
             return Err(overflow().into());
         };
         if let Some(chunk) = chunks.next().transpose().map_err(E::from)? {
-            *next = Reverse(Next::new(index, tables, chunk, ties));
+            let sample = next.0.sample.saturating_add(next.0.chunk.samples);
+            *next = Reverse(Next::new(index, tables, chunk, sample, ties));
         } else {
             std::collections::binary_heap::PeekMut::pop(next);
         }
@@ -282,16 +283,19 @@ struct Next {
     timescale: u32,
     time: i128,
     chunk: Chunk,
+    /// The chunk's first sample, from 0.
+    sample: u32,
     ties: Ties,
 }
 
 impl Next {
-    fn new(index: usize, tables: &Tables, chunk: Chunk, ties: Ties) -> Self {
+    fn new(index: usize, tables: &Tables, chunk: Chunk, sample: u32, ties: Ties) -> Self {
         Self {
             index,
             timescale: tables.timescale(),
-            time: tables.order_time(&chunk),
+            time: tables.order_time(&chunk, sample),
             chunk,
+            sample,
             ties,
         }
     }

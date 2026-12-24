@@ -2485,12 +2485,7 @@ fn list<S: Source>(
     // The latest composition end, a frame's composition time plus its
     // duration (ISO/IEC 14496-12 8.6.1.3).
     let mut end: Option<i64> = None;
-    let shift = track.composition_shift();
-    let mut moved = track.table_samples();
-    if shift > 0 && !movie.has_fragments() {
-        muxer.order_earlier(index, shift, true);
-        moved = 0;
-    }
+    let mut left = track.table_samples();
     for packet in movie.packets(track.index, &mut *source, limits, budget)? {
         let packet = packet?;
         if rebuild_durations
@@ -2529,10 +2524,10 @@ fn list<S: Source>(
                 composition_offset: packet.cts.checked_sub(packet.dts).ok_or_else(overflow)?,
             },
         )?;
-        if shift > 0 && moved > 0 {
-            moved = moved.saturating_sub(1);
-            if moved == 0 {
-                muxer.order_earlier(index, shift, false);
+        if left > 0 {
+            left -= 1;
+            if left == 0 {
+                muxer.order_earlier(index, track.composition_shift());
             }
         }
     }

@@ -245,6 +245,7 @@ pub fn join_mp4<S: Source, W: Write>(
             &span.video.listed,
             placed.extended,
             true,
+            compatibility.is_some() && ta.is_some() && !primed,
             source,
             limits,
             budget,
@@ -260,6 +261,7 @@ pub fn join_mp4<S: Source, W: Write>(
                 a.track,
                 &audio.listed,
                 0,
+                false,
                 false,
                 source,
                 limits,
@@ -288,11 +290,6 @@ pub fn join_mp4<S: Source, W: Write>(
     if compatibility.is_some() && ta.is_some() {
         video_tables.decode_start =
             compatibility_decode_start(&video_edits, tv, tm, primed).map_err(JoinError::Output)?;
-        // `ffmpeg` moves each input by its own shift. One shift for the whole
-        // output is the same when all are equal. Primed audio is ordered from
-        // 0 whatever its edits, so the video beside it is not moved alone.
-        let shift = common_shift(&movies, &picks).filter(|_| !primed);
-        video_tables.order_earlier(shift.unwrap_or(0), true);
     }
     let first_movie = movies.first().ok_or(JoinError::NoInputs)?;
     let source = sources.first().ok_or(JoinError::NoInputs)?;
@@ -770,17 +767,6 @@ fn primed_aac(movie: &Movie, track: &Track) -> bool {
     let samples = u128::from(media) * u128::from(rate);
     let scale = u128::from(track.timescale);
     samples % scale == 0 && samples / scale >= u128::from(frame)
-}
-
-/// The shift of every input's video, when all are equal and none has
-/// fragments, whose samples `ffmpeg` does not move.
-fn common_shift(movies: &[Movie], picks: &[Pick<'_>]) -> Option<u32> {
-    let shift = picks.first()?.video.composition_shift();
-    (movies.iter().all(|movie| !movie.has_fragments())
-        && picks
-            .iter()
-            .all(|pick| pick.video.composition_shift() == shift))
-    .then_some(shift)
 }
 
 fn compatibility_decode_start(
@@ -1844,6 +1830,9 @@ fn append<S: Source>(
     listed: &Listed,
     extended: u64,
     video: bool,
+    // Primed audio is ordered from 0 whatever its edits, so the video beside
+    // it is not moved alone.
+    earlier: bool,
     source: &RefCell<S>,
     limits: &Limits,
     budget: &mut Budget,
@@ -1878,7 +1867,11 @@ fn append<S: Source>(
             packet.size
         };
         tables.push_sample(size, delta, packet.keyframe, offset)?;
+        if earlier && count == u64::from(track.table_samples()) {
+            tables.order_earlier(track.composition_shift());
+        }
     }
+    tables.order_earlier(0);
     if count != listed.samples || duration != listed.duration {
         return Err(ExtractError::SourceChanged);
     }

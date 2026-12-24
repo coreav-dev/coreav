@@ -53,12 +53,12 @@ these rules:
 - Offsets of movie fragments do not count, and fragment samples are not moved.
   In a file with samples in the movie box and in fragments, only the first ones
   move.
-- `-f concat` moves each input by its own shift. The schedule has one shift for
-  each output track, so it moves the video only when all inputs have the same
-  shift and none has fragments. Other joins keep the order of the stored times
-  and differ from the pinned binary. So do all joins of H.264 beside AAC with
-  encoder delay, whose audio is ordered from 0 whatever its edits; moving the
-  video alone would not give the pinned order.
+- `-f concat` moves the samples of each input by that input's shift.
+
+The shift therefore comes from each source's own table, never from the output's.
+Joins of H.264 beside AAC with encoder delay are the exception: their audio is
+ordered from 0 whatever its edits, so their video is not moved either. They keep
+the order of the stored times and differ from the pinned binary.
 
 Pinned generated controls establish output-track-order ties, including an
 audio-first map. For both zero and two B-frames, the initial implementation
