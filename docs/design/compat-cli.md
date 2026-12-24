@@ -1984,12 +1984,19 @@ stream oracle checks. The other fields include:
   millisecond past the video), and starts where the first audio or video
   stream starts.
 - `field_order` of an H.264 stream whose sequence parameter set allows
-  field coding is the first picture's, in ISO base media and Matroska as
-  in MPEG-TS: a field's parity, else the picture structure of its timing
-  message, else the order of the two fields' picture order counts
-  (H.264 8.2.1). A `fiel` box or Matroska's `FlagInterlaced` and
-  `FieldOrder` come first, even where the pictures disagree. A protected
-  track keeps `unknown`, since its pictures cannot be read.
+  field coding is the first picture's, in ISO base media, Matroska and
+  MPEG-TS. A frame has the picture structure of the last timing message
+  before it (table D-1; the reserved values count as none), else the order
+  of its two fields' picture order counts (H.264 8.2.1). A field has its
+  parity, but `ffprobe` prints `unknown` for it where the samples are in
+  the movie box, and where one fragment sample or one Matroska block holds
+  both fields. The bitstream does state an order there; CoreAV prints
+  `unknown` too, because scripts compare this entry. A `fiel` box or
+  Matroska's `FlagInterlaced` and `FieldOrder` come first, even where the
+  pictures disagree. In ISO base media the first picture is that of the
+  sync sample from which the edit list's first media edit is decoded. At
+  most 64 KiB of its sample is read: a slice that starts later gives no
+  order, and neither does a field in a longer fragment sample.
 - `field_order` of H.265, VP9 and AV1, which their configuration records
   do not state, is the QuickTime `fiel` box's: one field is progressive,
   two fields are named by the detail (1 `tt`, 6 `bb`, 9 `tb`, 14 `bt`),

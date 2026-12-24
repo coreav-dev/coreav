@@ -405,6 +405,10 @@ pub struct SliceSyntax {
     pub log2_max_frame_num: u32,
     pub poc_type: u32,
     pub log2_max_poc_lsb: u32,
+    /// `delta_pic_order_always_zero_flag`, for order count type 1.
+    pub poc_deltas_zero: bool,
+    /// `offset_for_top_to_bottom_field`, for order count type 1.
+    pub bottom_offset: i64,
     /// `pic_struct_present_flag`.
     pub pic_struct_present: bool,
     /// The lengths of `cpb_removal_delay` and `dpb_output_delay`, when an
@@ -544,9 +548,9 @@ pub fn h264_sps(nal: &[u8]) -> Option<Sps> {
             sps.slices.log2_max_poc_lsb = bits.ue()?.checked_add(4)?;
         }
         1 => {
-            bits.skip(1)?;
+            sps.slices.poc_deltas_zero = bits.flag()?;
             bits.se()?;
-            bits.se()?;
+            sps.slices.bottom_offset = bits.se()?;
             let cycle = bits.ue()?;
             if cycle > 255 {
                 return None;
@@ -787,10 +791,29 @@ fn h264_pps_bottom_poc(nal: &[u8]) -> Option<bool> {
     bits.flag()
 }
 
-/// What the picture timing message (D.1.3, D.2.3) of an H.264 SEI NAL
-/// unit states, if it has one: its `dpb_output_delay`, when the sequence
-/// has an HRD, and its `pic_struct`, when the sequence has it state one.
-fn h264_pic_timing(nal: &[u8], syntax: &SliceSyntax) -> Option<(Option<u32>, Option<u32>)> {
+/// What the picture timing message (D.1.3, D.2.3) before a picture states,
+/// if there is one: its `dpb_output_delay`, when the sequence has an HRD,
+/// and its `pic_struct`, when the sequence has it state one. `ffprobe`
+/// takes the last of several (found black box), which H.264 7.4.1.2.3 does
+/// not allow.
+fn h264_pic_timing<'a>(
+    units: impl Iterator<Item = &'a [u8]>,
+    syntax: &SliceSyntax,
+) -> (Option<u32>, Option<u32>) {
+    let mut last = Default::default();
+    for nal in units.filter(|nal| nal_type(nal) == Some(6)) {
+        last_pic_timing(&rbsp(nal), syntax, &mut last);
+    }
+    last
+}
+
+/// Sets `last` to what the last picture timing message of an SEI NAL unit
+/// states. `None` is the end of the messages.
+fn last_pic_timing(
+    nal: &[u8],
+    syntax: &SliceSyntax,
+    last: &mut (Option<u32>, Option<u32>),
+) -> Option<()> {
     let mut rest = nal.get(1..)?;
     loop {
         let mut kind = 0u32;
@@ -825,7 +848,7 @@ fn h264_pic_timing(nal: &[u8], syntax: &SliceSyntax) -> Option<(Option<u32>, Opt
             } else {
                 None
             };
-            return Some((output_delay, pic_struct));
+            *last = (output_delay, pic_struct);
         }
     }
 }
@@ -906,27 +929,11 @@ fn units_to_first_slice(data: &[u8]) -> Vec<&[u8]> {
 pub fn h264_picture(unit: &[u8], sps: &Sps) -> Option<Picture> {
     let syntax = sps.slices;
     let units = units_to_first_slice(unit);
-    let kind = |nal: &[u8]| nal.first().map(|b| b & 0x1F);
-    let (output_delay, pic_struct) = units
+    let (output_delay, pic_struct) = h264_pic_timing(units.iter().copied(), &syntax);
+    let slice = units
         .iter()
-        .filter(|nal| kind(nal) == Some(6))
-        .find_map(|nal| h264_pic_timing(&rbsp(nal), &syntax))
-        .unwrap_or_default();
-    let slice = units.iter().find(|nal| matches!(kind(nal), Some(1 | 5)))?;
-    let slice = rbsp(slice.get(..64).unwrap_or(slice));
-    let mut bits = Bits::new(slice.get(1..)?);
-    bits.ue()?;
-    bits.ue()?;
-    bits.ue()?;
-    if syntax.separate_colour_plane {
-        bits.skip(2)?;
-    }
-    bits.skip(syntax.log2_max_frame_num)?;
-    let field = if !sps.frame_mbs_only && bits.flag()? {
-        Some(bits.flag()?)
-    } else {
-        None
-    };
+        .find(|nal| matches!(nal_type(nal), Some(1 | 5)))?;
+    let field = slice_field(slice, sps)?;
     Some(Picture {
         field,
         pic_struct,
@@ -935,46 +942,126 @@ pub fn h264_picture(unit: &[u8], sps: &Sps) -> Option<Picture> {
 }
 
 /// The field order `ffprobe` reports for an H.264 stream whose sequence
-/// allows field coding, from the first picture of an access unit: a field
-/// names its parity; a frame takes the picture structure its timing
-/// message states, else the order of its two fields' picture order counts
-/// (8.2.1), equal counts making it progressive.
+/// allows field coding, from the first picture of an access unit.
 pub fn h264_field_order(unit: &[u8], sps: &Sps) -> Option<&'static str> {
-    let units: Vec<&[u8]> = annex_b(unit).into_iter().map(|(_, nal)| nal).collect();
-    let pps = units.iter().find(|nal| nal_type(nal) == Some(8))?;
-    first_picture_order(&units, pps, sps)
+    let units = annex_b(unit).into_iter().map(|(_, nal)| nal);
+    let head = PictureHead::new(units);
+    head.order(head.set(8, 0, head.pps_id()?)?, sps)
 }
 
 /// [`h264_field_order`] of a stream with an `avcC` record, `sample` being
 /// the start of its first access unit: NAL units after their lengths
 /// (ISO/IEC 14496-15 5.3.3 and 5.3.4.2). The slice names its parameter
 /// sets, and those of the sample replace those of the record.
-pub fn avc_field_order(record: &[u8], sample: &[u8]) -> Option<&'static str> {
+///
+/// `ffprobe` names the parity of a field picture only where each field has
+/// a sample of its own and the container is not an MP4 with its samples in
+/// the movie box: `lone_fields` tells whether that can be so.
+pub fn avc_field_order(record: &[u8], sample: &[u8], lone_fields: bool) -> Option<&'static str> {
     if record.first() != Some(&1) {
         return None;
     }
     let length = usize::from(*record.get(4)? & 3) + 1;
-    let mut units = crate::ffprobe::mkv::video::avcc_nals(record);
     let mut rest = sample;
-    while let Some((size, tail)) = rest.split_at_checked(length) {
+    let of_sample = std::iter::from_fn(|| {
+        let (size, tail) = rest.split_at_checked(length)?;
         let size = size.iter().fold(0, |n, b| (n << 8) | usize::from(*b));
-        units.push(tail.get(..size).unwrap_or(tail));
         rest = tail.get(size..).unwrap_or_default();
-    }
-    let slice = units
-        .iter()
-        .find(|nal| matches!(nal_type(nal), Some(1 | 5)))?;
-    let set = |kind: u8, skip: u32, id: u32| {
-        units
-            .iter()
-            .rfind(|nal| nal_type(nal) == Some(kind) && nth_ue(nal, skip, 0) == Some(id))
-    };
-    let pps = set(8, 0, nth_ue(slice, 0, 2)?)?;
-    let sps = h264_sps(&rbsp(set(7, 24, nth_ue(pps, 0, 1)?)?))?;
+        Some(tail.get(..size).unwrap_or(tail))
+    });
+    let of_record = crate::ffprobe::mkv::video::avcc_nals(record);
+    let head = PictureHead::new(of_record.into_iter().chain(of_sample));
+    let pps = head.set(8, 0, head.pps_id()?)?;
+    let sps = h264_sps(&rbsp(head.set(7, 24, nth_ue(pps, 0, 1)?)?))?;
     if sps.frame_mbs_only {
         return Some("progressive");
     }
-    first_picture_order(&units, pps, &sps)
+    let mut fields = head.slices.iter().filter_map(|s| slice_field(s, &sps)?);
+    if let Some(bottom) = fields.next() {
+        if !lone_fields || fields.any(|other| other != bottom) {
+            return None;
+        }
+    }
+    head.order(pps, &sps)
+}
+
+/// The NAL units that tell a picture's field order: the parameter sets and
+/// messages before its first slice, and the start of each of its slices.
+struct PictureHead<'a> {
+    before: Vec<&'a [u8]>,
+    slices: Vec<&'a [u8]>,
+}
+
+impl<'a> PictureHead<'a> {
+    fn new(units: impl Iterator<Item = &'a [u8]>) -> Self {
+        let (mut before, mut slices) = (Vec::new(), Vec::new());
+        for nal in units {
+            match nal_type(nal) {
+                Some(1 | 5) => slices.push(nal.get(..64).unwrap_or(nal)),
+                Some(6..=8) if slices.is_empty() => before.push(nal),
+                _ => {}
+            }
+        }
+        Self { before, slices }
+    }
+
+    /// The parameter set of `kind` in force: the last whose id, `skip` bits
+    /// into its payload, is `id`.
+    fn set(&self, kind: u8, skip: u32, id: u32) -> Option<&'a [u8]> {
+        let mut sets = self.before.iter().copied();
+        sets.rfind(|nal| nal_type(nal) == Some(kind) && nth_ue(nal, skip, 0) == Some(id))
+    }
+
+    /// The picture parameter set the first slice names.
+    fn pps_id(&self) -> Option<u32> {
+        nth_ue(self.slices.first()?, 0, 2)
+    }
+
+    /// A field names its parity. A frame takes the picture structure its
+    /// timing message states (table D-1), else the order of its two fields'
+    /// picture order counts (8.2.1), equal counts making it progressive.
+    fn order(&self, pps: &[u8], sps: &Sps) -> Option<&'static str> {
+        let syntax = sps.slices;
+        let slice = self.slices.first()?;
+        if let Some(bottom) = slice_field(slice, sps)? {
+            return Some(if bottom { "bb" } else { "tt" });
+        }
+        match h264_pic_timing(self.before.iter().copied(), &syntax).1 {
+            Some(0..=2 | 7 | 8) => return Some("progressive"),
+            Some(3 | 5) => return Some("tt"),
+            Some(4 | 6) => return Some("bb"),
+            // The other values are reserved.
+            _ => {}
+        }
+        let bottom_poc = h264_pps_bottom_poc(&rbsp(pps))?;
+        let slice_rbsp = rbsp(slice);
+        let (mut bits, _) = field_flags(&slice_rbsp, sps)?;
+        if nal_type(slice) == Some(5) {
+            bits.ue()?;
+        }
+        // The bottom field's order count less the top field's.
+        let delta = match (syntax.poc_type, bottom_poc) {
+            // 8.2.1.1
+            (0, true) => {
+                bits.skip(syntax.log2_max_poc_lsb)?;
+                bits.se()?
+            }
+            // 8.2.1.2
+            (1, true) if !syntax.poc_deltas_zero => {
+                bits.se()?;
+                syntax.bottom_offset + bits.se()?
+            }
+            (1, _) => syntax.bottom_offset,
+            // 8.2.1.1, 8.2.1.3
+            (0, false) | (2, _) => 0,
+            _ => return None,
+        };
+        Some(match delta {
+            0 => "progressive",
+            d if d > 0 => "tt",
+            _ => "bb",
+        })
+    }
 }
 
 /// `nal_unit_type` (7.3.1).
@@ -994,53 +1081,29 @@ fn nth_ue(nal: &[u8], skip: u32, before: usize) -> Option<u32> {
     bits.ue()
 }
 
-fn first_picture_order(units: &[&[u8]], pps: &[u8], sps: &Sps) -> Option<&'static str> {
-    let syntax = sps.slices;
-    let bottom_poc = h264_pps_bottom_poc(&rbsp(pps))?;
-    let pic_struct = units
-        .iter()
-        .filter(|nal| nal_type(nal) == Some(6))
-        .find_map(|nal| h264_pic_timing(&rbsp(nal), &syntax)?.1);
-    let slice = units
-        .iter()
-        .find(|nal| matches!(nal_type(nal), Some(1 | 5)))?;
-    let idr = nal_type(slice) == Some(5);
-    let slice = rbsp(slice);
+/// `bottom_field_flag` of a slice of a field picture, `Some(None)` for a
+/// slice of a frame.
+fn slice_field(slice: &[u8], sps: &Sps) -> Option<Option<bool>> {
+    field_flags(&rbsp(slice), sps).map(|(_, field)| field)
+}
+
+/// [`slice_field`] of a slice without its emulation prevention bytes, and
+/// the rest of its header (7.3.3).
+fn field_flags<'a>(slice: &'a [u8], sps: &Sps) -> Option<(Bits<'a>, Option<bool>)> {
     let mut bits = Bits::new(slice.get(1..)?);
     bits.ue()?;
     bits.ue()?;
     bits.ue()?;
-    if syntax.separate_colour_plane {
+    if sps.slices.separate_colour_plane {
         bits.skip(2)?;
     }
-    bits.skip(syntax.log2_max_frame_num)?;
-    if !sps.frame_mbs_only && bits.flag()? {
-        return Some(if bits.flag()? { "bb" } else { "tt" });
-    }
-    match pic_struct {
-        Some(0) => return Some("progressive"),
-        Some(3 | 5) => return Some("tt"),
-        Some(4 | 6) => return Some("bb"),
-        Some(_) => return None,
-        None => {}
-    }
-    if idr {
-        bits.ue()?;
-    }
-    match (syntax.poc_type, bottom_poc) {
-        // The two fields of a frame share their order count (8.2.1.1,
-        // 8.2.1.3).
-        (0, false) | (2, _) => return Some("progressive"),
-        (0, true) => {}
-        _ => return None,
-    }
-    bits.skip(syntax.log2_max_poc_lsb)?;
-    let delta = bits.se()?;
-    Some(match delta {
-        0 => "progressive",
-        d if d > 0 => "tt",
-        _ => "bb",
-    })
+    bits.skip(sps.slices.log2_max_frame_num)?;
+    let field = if !sps.frame_mbs_only && bits.flag()? {
+        Some(bits.flag()?)
+    } else {
+        None
+    };
+    Some((bits, field))
 }
 
 /// What the MPEG-1 or MPEG-2 video sequence header, its extensions and
@@ -2129,29 +2192,39 @@ mod tests {
             (vec![&slice_of_other], "progressive"),
             (vec![&top_first, &slice], "tt"),
             (vec![&replacement, &slice], "progressive"),
+            (vec![&slice, &replacement, &top_first], "bb"),
         ] {
-            assert_eq!(avc_field_order(&record, &sample(&nals)), Some(expected));
+            assert_eq!(
+                avc_field_order(&record, &sample(&nals), false),
+                Some(expected)
+            );
         }
         for bytes in [1, 2] {
             let mut record = record.clone();
             record[4] = 0xFC | (bytes as u8 - 1);
             assert_eq!(
-                avc_field_order(&record, &with_lengths(bytes, &[&top_first, &slice])),
+                avc_field_order(&record, &with_lengths(bytes, &[&top_first, &slice]), false),
                 Some("tt")
             );
         }
         let whole = sample(&[&top_first, &slice]);
         assert_eq!(
-            avc_field_order(&record, &whole[..whole.len() - 1]),
+            avc_field_order(&record, &whole[..whole.len() - 1], false),
             Some("tt")
         );
         for end in 0..14 {
-            assert_eq!(avc_field_order(&record, &whole[..end]), None, "{end}");
+            assert_eq!(
+                avc_field_order(&record, &whole[..end], false),
+                None,
+                "{end}"
+            );
         }
         for end in 0..record.len() {
-            avc_field_order(&record[..end], &whole);
+            avc_field_order(&record[..end], &whole, false);
         }
-        assert_eq!(avc_field_order(&[], &whole), None);
+        assert_eq!(avc_field_order(&[], &whole, false), None);
+        record[0] = 2;
+        assert_eq!(avc_field_order(&record, &whole, false), None);
     }
 
     #[test]

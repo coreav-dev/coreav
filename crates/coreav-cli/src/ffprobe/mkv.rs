@@ -2013,7 +2013,7 @@ fn video_entries(e: &mut Entries, track: &Track, info: &Info, side_data: &mut Ve
             if p.frame_mbs_only {
                 return Some("progressive");
             }
-            super::ts::params::avc_field_order(codec_config(track)?, &info.first)
+            super::ts::params::avc_field_order(codec_config(track)?, &info.first, true)
         }),
         Codec::Mpeg2Video | Codec::Mpeg1Video => {
             info.mpeg2

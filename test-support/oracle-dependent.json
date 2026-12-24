@@ -193,6 +193,10 @@
   "crates/coreav-cli/tests/ffprobe_field_order.rs": [
     "h264_pictures_state_their_field_order_as_the_pinned_ffmpeg_reads_it",
     "the_first_picture_and_the_container_decide_the_field_order",
+    "picture_order_counts_and_timing_messages_give_the_field_order",
+    "a_field_names_its_parity_only_where_the_pinned_ffmpeg_says_so",
+    "an_edit_list_picks_the_picture_that_gives_the_field_order",
+    "a_first_slice_past_the_read_limit_gives_no_field_order",
     "cover_pictures_list_the_fields_the_pinned_ffmpeg_lists"
   ],
   "crates/coreav-cli/tests/ffprobe_format_span.rs": [
