@@ -106,6 +106,7 @@
     "unmatched_limits_refuse_without_touching_the_destination"
   ],
   "crates/coreav-cli/tests/ffmpeg_encode_seek.rs": [
+    "a_cut_source_refuses_only_encodes_with_video",
     "a_limit_in_a_source_that_fails_to_decode_refuses",
     "a_limit_reads_no_packet_its_frames_do_not_need",
     "an_encode_of_a_source_that_fails_to_decode_refuses",

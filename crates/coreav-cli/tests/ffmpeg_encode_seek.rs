@@ -292,13 +292,8 @@ fn a_limit_reads_no_packet_its_frames_do_not_need() {
     }
 }
 
-/// An encode that fails on the source is refused, with or without a limit,
-/// and leaves the destination alone: FFmpeg can still write the file.
-#[test]
-fn an_encode_of_a_source_that_fails_to_decode_refuses() {
-    let fixture = sources("broken-whole");
-    let dir = &fixture.0;
-    break_packet(dir, "ten.mp4", 8);
+/// Writes `cut.mp4`: the first two thirds of `ten.mp4` with its index first.
+fn cut(dir: &Path) {
     let fast = [
         "-i",
         "ten.mp4",
@@ -311,6 +306,16 @@ fn an_encode_of_a_source_that_fails_to_decode_refuses() {
     ffmpeg(&fast, dir);
     let bytes = std::fs::read(dir.join("cut.mp4")).unwrap();
     std::fs::write(dir.join("cut.mp4"), &bytes[..bytes.len() * 2 / 3]).unwrap();
+}
+
+/// An encode that fails on the source is refused, with or without a limit,
+/// and leaves the destination alone: FFmpeg can still write the file.
+#[test]
+fn an_encode_of_a_source_that_fails_to_decode_refuses() {
+    let fixture = sources("broken-whole");
+    let dir = &fixture.0;
+    break_packet(dir, "ten.mp4", 8);
+    cut(dir);
     let mp3 = ["-c:a", "libmp3lame", "-q:a", "2"];
     let cases: &[&[&str]] = &[&[], &["-an"], &["-q:v", "2"], &["-q", "2"], &mp3];
     for file in ["broken.mp4", "cut.mp4"] {
@@ -325,6 +330,43 @@ fn an_encode_of_a_source_that_fails_to_decode_refuses() {
             assert_eq!(std::fs::read(dir.join("kept.mp4")).unwrap(), b"kept");
             ffmpeg(&[&["-i", file], *options, &["oracle.mp4"]].concat(), dir);
         }
+    }
+}
+
+/// Only a command that encodes video, or audio beside video, is refused; a copy
+/// and an audio-only encode still fail. The streams of the cut file are not
+/// known, so an option that names one by its number does not count there.
+#[test]
+fn a_cut_source_refuses_only_encodes_with_video() {
+    let fixture = sources("cut-shapes");
+    let dir = &fixture.0;
+    break_packet(dir, "ten.mp4", 8);
+    cut(dir);
+    for (file, line, code) in [
+        ("cut.mp4", "-c copy", 1),
+        ("cut.mp4", "-an -c:0 copy", 1),
+        ("cut.mp4", "-an -c:v libx264 -c copy", 1),
+        ("cut.mp4", "-c:v libx264 -c:a aac -c copy", 1),
+        ("cut.mp4", "-vn", 1),
+        ("cut.mp4", "-map 0:a:0 -c:a aac", 1),
+        ("cut.mp4", "-map 0:0", 1),
+        ("cut.mp4", "-map 0 -map -0:v", 1),
+        ("cut.mp4", "-map 0:a -map 0:v", 4),
+        ("cut.mp4", "-map 0:v:0", 4),
+        ("cut.mp4", "-c:v copy -c:a aac", 4),
+        ("cut.mp4", "-c copy -c:v libx264", 4),
+        ("broken.mp4", "-map 0:0", 4),
+        ("broken.mp4", "-c:1 copy", 4),
+    ] {
+        let options: Vec<&str> = line.split(' ').collect();
+        std::fs::write(dir.join("kept.mp4"), b"kept").unwrap();
+        let result = native(dir, &[], file, &options, "kept.mp4");
+        assert_eq!(
+            result.status.code(),
+            Some(code),
+            "{file} {line}: {result:?}"
+        );
+        assert_eq!(std::fs::read(dir.join("kept.mp4")).unwrap(), b"kept");
     }
 }
 
