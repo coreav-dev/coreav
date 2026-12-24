@@ -477,8 +477,66 @@ fn filtered_join(filtered: bool, stop: Stop) -> Stop {
     .into()
 }
 
-#[cfg_attr(not(feature = "transcode"), allow(unused_variables))]
+/// Runs `command`. An encode with video that fails is a refusal: FFmpeg
+/// conceals what it cannot decode, reads a cut file as far as it goes, and
+/// writes the output.
 fn run_command(
+    command: Command,
+    strict_safe: StrictSafe,
+    capture: Option<&Path>,
+    image_capture: Option<&Path>,
+    spooled: Option<&std::fs::File>,
+    #[cfg(feature = "native-h264-encoder")] attempt: Option<native_h264::EncodeAttempt>,
+) -> Result<serde_json::Value, Stop> {
+    let encodes = encodes_with_video(&command);
+    let stop = match plan_and_write(
+        command,
+        strict_safe,
+        capture,
+        image_capture,
+        spooled,
+        #[cfg(feature = "native-h264-encoder")]
+        attempt,
+    ) {
+        Err(Stop::Failed(failure)) if encodes && !failure.is_io() && !failure.is_strict_safe() => {
+            failure
+        }
+        result => return result,
+    };
+    let json = stop.to_json();
+    let message = json.get("message").and_then(serde_json::Value::as_str);
+    Err(Refusal::NotNative(NotNative::property(
+        "an encode that fails",
+        format!(
+            "not supported by coreav ffmpeg: an encode that fails: {}",
+            message.unwrap_or_default()
+        ),
+    ))
+    .into())
+}
+
+/// Whether `command` keeps video of one file and encodes it or the audio
+/// beside it.
+fn encodes_with_video(command: &Command) -> bool {
+    use crate::ffprobe::args::Kind2;
+    let copies = |kind| {
+        let codec = command.codecs.iter().rev().find(|(spec, _)| match spec {
+            Spec::All => true,
+            Spec::Kind(other, _) => *other == kind,
+            Spec::Index(_) | Spec::Language(_) => false,
+        });
+        codec.is_some_and(|(_, codec)| *codec == Codec::Copy)
+    };
+    matches!(command.muxer, Muxer::Mp4 | Muxer::Matroska | Muxer::Avi)
+        && !matches!(command.demuxer, Some(Demuxer::Concat { .. }))
+        && !command.no_video
+        && (command.codecs.iter().any(|(_, c)| *c != Codec::Copy)
+            || !copies(Kind2::Video)
+            || !(command.no_audio || copies(Kind2::Audio)))
+}
+
+#[cfg_attr(not(feature = "transcode"), allow(unused_variables))]
+fn plan_and_write(
     mut command: Command,
     strict_safe: StrictSafe,
     capture: Option<&Path>,

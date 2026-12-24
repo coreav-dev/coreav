@@ -87,6 +87,9 @@ const ENCODER_FIXED_BYTES: u64 = 1 << 30;
 /// at any keyframe, so it is far faster on a file without closer pictures
 /// that decoding can start at.
 const MAX_PREROLL: usize = 3_000;
+/// Most pictures decoded before a picture and shown after it, in every codec
+/// [`times_in_decode_order`] names (H.264 A.3.1, `max_num_reorder_frames`).
+const MAX_REORDERED: usize = 16;
 /// The encoder's address space is at most this many times the decode
 /// budget, and at most half the host's memory.
 const ENCODER_BUDGET_TIMES: u64 = 4;
@@ -644,6 +647,7 @@ fn execute<S: Source, W: Write>(
     }
     let mut video_end = None;
     let mut first = 0;
+    let mut end = video.packets.len();
     let prepared = match mode {
         VideoMode::H264 => {
             let mut presented = Presented::of(&video)?;
@@ -698,6 +702,7 @@ fn execute<S: Source, W: Write>(
             }
             if let Some(limit) = options.limit {
                 video_end = Some(presented.limit(limit, video.time_base)?);
+                end = presented.decode_end(&video);
             }
             PreparedVideo::H264 {
                 presented,
@@ -875,12 +880,9 @@ fn execute<S: Source, W: Write>(
         cap: limits.max_pending_bytes / 4,
         stall: PACE_STALL,
     };
-    for (index, packet) in video.packets.iter().enumerate().skip(first) {
+    for (index, packet) in video.packets.iter().enumerate().take(end).skip(first) {
         if Instant::now() >= deadline {
             return Err(timed_out());
-        }
-        if run.full() {
-            break;
         }
         // Past the cap, wait for the decoder before sending more: a decoder
         // slower than the reads (a long ProRes file through the fallback)
@@ -1335,6 +1337,24 @@ impl Presented {
         seconds(i128::from(*last) + i128::from(duration)).ok_or_else(overflow)
     }
 
+    /// How many of the stream's packets the frames kept depend on. Nothing
+    /// after them is decoded, so damage there cannot fail the output.
+    fn decode_end(&self, video: &VideoStream) -> usize {
+        let last = self.sources.last();
+        let kept = video
+            .packets
+            .iter()
+            .rposition(|p| p.presented && Some(&p.pts) <= last)
+            .map_or(0, |index| index.saturating_add(1));
+        // The times do not tell then which packets hold the frames shown first.
+        let reordered = if times_in_decode_order(video) {
+            most_reordered(video.stream.config.as_ref())
+        } else {
+            0
+        };
+        kept.saturating_add(reordered).min(video.packets.len())
+    }
+
     /// The interval between the frames, when it is one and the same.
     fn interval(&self) -> Option<i64> {
         let mut steps = self.times.windows(2).map(|w| match w {
@@ -1433,6 +1453,15 @@ fn times_in_decode_order(video: &VideoStream) -> bool {
     reorders
         && video.container == Container::Mp4
         && video.packets.iter().all(|p| p.dts == Some(p.pts))
+}
+
+/// Most pictures that a stream with this configuration has before a picture in
+/// decode order and after it in display order.
+fn most_reordered(config: Option<&coreav_decode::CodecConfig>) -> usize {
+    let declared = config
+        .filter(|config| config.kind == coreav_decode::ConfigKind::Avcc)
+        .and_then(|config| annexb::declared_reorder(&config.data));
+    declared.map_or(MAX_REORDERED, |frames| frames as usize)
 }
 
 /// `num / den` frames a second as the encoder's rate: the nearer of the
@@ -1701,15 +1730,6 @@ impl VideoRun<'_> {
             Self::H264(run) => presented_frame(run, frame),
             #[cfg(feature = "svt-av1")]
             Self::Av1(run) => run.presented(frame),
-        }
-    }
-
-    /// Whether the output limit's frames are all sent.
-    fn full(&self) -> bool {
-        match self {
-            Self::H264(run) => run.keep.is_some_and(|keep| run.sent_pts.len() >= keep),
-            #[cfg(feature = "svt-av1")]
-            Self::Av1(_) => false,
         }
     }
 
@@ -2571,6 +2591,26 @@ mod tests {
         ));
     }
     use super::*;
+
+    #[test]
+    fn a_stream_reorders_what_it_declares_or_the_most_h264_allows() {
+        let record = |sps: &[u8]| coreav_decode::CodecConfig {
+            kind: coreav_decode::ConfigKind::Avcc,
+            data: [&[1, 100, 0, 10, 0xff, 0xe1, 0, sps.len() as u8], sps].concat(),
+        };
+        let two = [
+            0x67, 0x64, 0x00, 0x0a, 0xac, 0xd9, 0x44, 0x7b, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00,
+            0x10, 0x00, 0x00, 0x03, 0x01, 0x40, 0xf1, 0x22, 0x59, 0x60,
+        ];
+        let none = [
+            0x67, 0x64, 0x00, 0x0a, 0xac, 0xb2, 0x08, 0xf6, 0x02, 0x20, 0x00, 0x00, 0x03, 0x00,
+            0x20, 0x00, 0x00, 0x03, 0x02, 0x81, 0xe2, 0x44, 0xc9,
+        ];
+        assert_eq!(most_reordered(Some(&record(&two))), 2);
+        assert_eq!(most_reordered(Some(&record(&none))), 0);
+        assert_eq!(most_reordered(Some(&record(&two[..18]))), 16);
+        assert_eq!(most_reordered(None), 16);
+    }
 
     #[test]
     fn native_matroska_retry_keeps_io_and_malformed_errors_terminal() {

@@ -119,6 +119,7 @@ fn seeks_match_the_pinned_ffmpeg() {
         ("flac.mp4", "0.24", &["-c:a", "libmp3lame", "-t", "1"]),
         ("flac.mp4", "1.1", &["-c:a", "libmp3lame", "-q", "2"]),
         ("ten.mp4", "0.26", &["-c:a", "libmp3lame", "-t", "0.32"]),
+        ("short.mp4", "0.6", &["-c:a", "libmp3lame"]),
         ("thirty.mp4", "0.200011", &[]),
         ("thirty.mp4", "0.200012", &[]),
         ("thirty.mp4", "0.21", &["-frames:v", "3"]),
@@ -228,15 +229,103 @@ fn input_time_limits_match_the_pinned_ffmpeg() {
     }
 }
 
-/// `ten.mp4` as `broken.mp4`, with the video packet at `index` damaged.
-fn break_packet(dir: &Path, index: usize) {
-    let mut bytes = std::fs::read(dir.join("ten.mp4")).unwrap();
+/// `file` as `broken.mp4`, with the video packet at `index` damaged.
+fn break_packet(dir: &Path, file: &str, index: usize) {
+    let mut bytes = std::fs::read(dir.join(file)).unwrap();
     let place = ["-select_streams", "v", "-show_entries", "packet=pos,size"];
-    let packets = probe(dir, &[&place[..], &["-of", "csv=p=0", "ten.mp4"]].concat());
+    let packets = probe(dir, &[&place[..], &["-of", "csv=p=0", file]].concat());
     let (size, at) = packets.lines().nth(index).unwrap().split_once(',').unwrap();
     let (size, at): (usize, usize) = (size.parse().unwrap(), at.parse().unwrap());
     bytes[at + 5..at + size].fill(0xff);
     std::fs::write(dir.join("broken.mp4"), bytes).unwrap();
+}
+
+/// Damage after the last packet the kept frames need leaves the output as it
+/// is, on every run, and damage in that packet refuses on every run.
+#[test]
+fn a_limit_reads_no_packet_its_frames_do_not_need() {
+    let fixture = sources("limit-reads");
+    let dir = &fixture.0;
+    source(dir, "plain.mp4", "10", 48_000, "2", &["-an", "-bf", "0"]);
+    let cases: &[(&str, &[&str], &[&str], f64)] = &[
+        ("ten.mp4", &["-t", "0.5"], &[], 0.4),
+        ("ten.mp4", &[], &["-t", "0.5"], 0.4),
+        ("ten.mp4", &[], &["-an", "-frames:v", "3"], 0.2),
+        ("ten.mp4", &["-ss", "0.3"], &["-t", "0.4"], 0.6),
+        ("plain.mp4", &[], &["-t", "0.5"], 0.4),
+        ("plain.mp4", &["-ss", "0.3"], &["-frames:v", "2"], 0.4),
+    ];
+    for (file, input, options, last) in cases {
+        let case = format!("{file} {input:?} {options:?}");
+        let whole = native(dir, input, file, options, "whole.mp4");
+        assert!(whole.status.success(), "{case}: {whole:?}");
+        let times = ["-select_streams", "v", "-show_entries", "packet=pts_time"];
+        let times = probe(dir, &[&times[..], &["-of", "csv=p=0", file]].concat());
+        let times: Vec<f64> = times
+            .lines()
+            .map(|time| time.trim_end_matches(',').parse().unwrap())
+            .collect();
+        let needed = times.iter().rposition(|time| *time < last + 0.05).unwrap();
+        for (index, kept) in [
+            (needed, false),
+            (needed + 1, true),
+            (needed + 2, true),
+            (needed + 4, true),
+            (times.len() - 1, true),
+        ] {
+            break_packet(dir, file, index);
+            for _ in 0..4 {
+                let _ = std::fs::remove_file(dir.join("mine.mp4"));
+                let result = native(dir, input, "broken.mp4", options, "mine.mp4");
+                if kept {
+                    assert!(result.status.success(), "{case}, {index}: {result:?}");
+                    assert!(
+                        std::fs::read(dir.join("mine.mp4")).unwrap()
+                            == std::fs::read(dir.join("whole.mp4")).unwrap(),
+                        "{case}, {index}"
+                    );
+                } else {
+                    assert_eq!(result.status.code(), Some(4), "{case}, {index}: {result:?}");
+                }
+            }
+        }
+    }
+}
+
+/// An encode that fails on the source is refused, with or without a limit,
+/// and leaves the destination alone: FFmpeg can still write the file.
+#[test]
+fn an_encode_of_a_source_that_fails_to_decode_refuses() {
+    let fixture = sources("broken-whole");
+    let dir = &fixture.0;
+    break_packet(dir, "ten.mp4", 8);
+    let fast = [
+        "-i",
+        "ten.mp4",
+        "-c",
+        "copy",
+        "-movflags",
+        "+faststart",
+        "cut.mp4",
+    ];
+    ffmpeg(&fast, dir);
+    let bytes = std::fs::read(dir.join("cut.mp4")).unwrap();
+    std::fs::write(dir.join("cut.mp4"), &bytes[..bytes.len() * 2 / 3]).unwrap();
+    let mp3 = ["-c:a", "libmp3lame", "-q:a", "2"];
+    let cases: &[&[&str]] = &[&[], &["-an"], &["-q:v", "2"], &["-q", "2"], &mp3];
+    for file in ["broken.mp4", "cut.mp4"] {
+        for options in cases {
+            std::fs::write(dir.join("kept.mp4"), b"kept").unwrap();
+            let result = native(dir, &[], file, options, "kept.mp4");
+            assert_eq!(
+                result.status.code(),
+                Some(4),
+                "{file} {options:?}: {result:?}"
+            );
+            assert_eq!(std::fs::read(dir.join("kept.mp4")).unwrap(), b"kept");
+            ffmpeg(&[&["-i", file], *options, &["oracle.mp4"]].concat(), dir);
+        }
+    }
 }
 
 /// The same with a limit and no seek: the damaged frame is one it keeps.
@@ -244,7 +333,7 @@ fn break_packet(dir: &Path, index: usize) {
 fn a_limit_in_a_source_that_fails_to_decode_refuses() {
     let fixture = sources("broken-limit");
     let dir = &fixture.0;
-    break_packet(dir, 8);
+    break_packet(dir, "ten.mp4", 8);
     let mp3 = ["-c:a", "libmp3lame", "-t", "1"];
     let cases: &[(&[&str], &[&str])] = &[
         (&["-t", "1"], &[]),
@@ -275,7 +364,7 @@ fn a_limit_in_a_source_that_fails_to_decode_refuses() {
 fn a_seek_in_a_source_that_fails_to_decode_refuses() {
     let fixture = sources("broken");
     let dir = &fixture.0;
-    break_packet(dir, 12);
+    break_packet(dir, "ten.mp4", 12);
     let seek: &[&str] = &["-ss", "0.24"];
     for (input, output) in [(seek, &[][..]), (&[], seek)] {
         std::fs::write(dir.join("kept.mp4"), b"kept").unwrap();

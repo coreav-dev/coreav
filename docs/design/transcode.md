@@ -1579,10 +1579,19 @@ at the last sample the output needs, and MP3 is decoded to its end. The
 samples are the ones a decode of the whole stream has
 ([`audio-decode.md`](audio-decode.md), "Part of a stream").
 
-Once an encode with a seek or an output limit is under way, a decoding or
-encoding failure is a refusal (exit status 4) that reaches fallback, because
-FFmpeg conceals a frame it cannot decode and writes the file. An I/O error
-still fails.
+With an output limit, no video packet after the last one that the kept frames
+need is sent to the decoder, so damage there never fails the encode and the
+result does not depend on how far the decoder has come. That packet is the last
+in decode order that holds a kept frame. In an MP4 track without composition
+offsets the times do not tell which packet that is, and as many packets more
+are sent as the only sequence parameter set in `avcC` states for
+`max_num_reorder_frames`, or 16, the most H.264 allows, when it states none.
+
+An encode that keeps video and fails, while its source is read, decoded or
+encoded, with a seek or a limit or without, is a refusal (exit status 4) that
+reaches fallback, because FFmpeg conceals a frame it cannot decode, reads a
+cut file as far as it goes, and writes the output. An I/O error still fails,
+and so do audio-only encodes and lists of files.
 
 An output `-frames:v N` (or `-vframes N`) or a `-t D` ends an MP4 encode
 early, where the pinned FFmpeg ends it:

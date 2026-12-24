@@ -860,6 +860,20 @@ pub fn sps_aspect_ratio_info(nal: &[u8]) -> Result<Option<SpsAspect>, Error> {
     }))
 }
 
+/// `max_num_reorder_frames` of an `avcC` record (ISO/IEC 14496-15 5.3.3.1)
+/// with one sequence parameter set, when that set states it.
+pub(crate) fn declared_reorder(record: &[u8]) -> Option<u32> {
+    let (head, sets) = record.split_at_checked(8)?;
+    let [1, _, _, _, _, count, high, low] = *head else {
+        return None;
+    };
+    if count & 0x1f != 1 {
+        return None;
+    }
+    let nal = sets.get(..usize::from(u16::from_be_bytes([high, low])))?;
+    parse_sps(nal).ok()?.max_num_reorder_frames
+}
+
 /// The profiles whose sequence parameter sets carry `chroma_format_idc`
 /// and the bit depths (7.3.2.1.1).
 const HIGH_PROFILES: [u8; 13] = [100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135];
