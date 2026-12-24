@@ -34,9 +34,8 @@ def arm(p=0, b=0, cp=2, cb=2, a=0):
     return dict(BIN='knob', P=p, B=b, CP=cp, CB=cb, A=a)
 
 
-ARMS = {'base': arm(), 'p2c0': arm(200, 0, 0), 'p2c1': arm(200, 0, 1), 'p15c0': arm(150, 0, 0), 'p15c1': arm(150, 0, 1), 'p3c0': arm(300, 0, 0), 'p3c1': arm(300, 0, 1),
-        'b15': arm(0, 150), 'b2': arm(0, 200), 'b3': arm(0, 300), 'b15c0': arm(0, 150, cb=0), 'b2c0': arm(0, 200, cb=0),
-        'b15a': arm(0, 150, a=32), 'b2a': arm(0, 200, a=32), 'p2c0a': arm(200, 0, 0, a=32), 'p2c1b2': arm(200, 200, 1, 2), 'p2c0b2c0a': arm(200, 200, 0, 0, 32)}
+ARMS = {'base': arm(), 'b3p3': arm(300, 300, 0), 'b3p35': arm(350, 300, 0), 'b3p4': arm(400, 300, 0), 'b3p5': arm(500, 300, 0), 'b35p35': arm(350, 350, 0), 'b4p4': arm(400, 400, 0),
+        'b3p3a': arm(300, 300, 0, a=32), 'b3p2a64': arm(200, 300, 0, a=64)}
 CLIPS = os.environ.get('CLIPS', 'short').split()
 
 
