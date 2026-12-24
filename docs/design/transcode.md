@@ -1045,9 +1045,10 @@ Packet bytes are not compared, because the two builds of libopus can differ.
 Fixed before the first audio-only comparison: correctness requires the
 output codec, profile, sample rate, channel count, start time and
 presentation duration to agree with the pinned FFmpeg for the same
-supported command. The start of a delayed AAC or Opus stream is the exception:
-it is the source's own, and FFmpeg's is earlier by the encoder's delay. The output must decode without errors. Source trimming
-is applied once, and output encoder delay and padding are removed once.
+supported command. The start of a delayed stream in MP4 or M4A is the
+exception: it is the source's own, and FFmpeg's is earlier by the encoder's
+delay. The output must decode without errors. Source trimming is applied
+once, and output encoder delay and padding are removed once.
 AAC sources run only with the `aac` feature. No size or speed claim is
 made, and lossy output does not have a bit-identity bar.
 
@@ -1178,6 +1179,48 @@ file at its original length. The boundary regression covers r = 1, 46
 and 47 at 48, 22.05 and 8 kHz, including endpoint quality. The MP3
 timeline comparison uses this exact predicate; it does not admit a
 duration tolerance or change the existing Opus fixture predicate.
+
+**MP3 in MP4.** `-c:a libmp3lame` also writes MP4 output, alone or beside
+the video encoded with libx264, from the same feeder and audited frames,
+without ID3 or a Xing/Info frame. The track is `mp4a` with an `esds` whose
+object type is 0x6B (ISO/IEC 11172-3) at 32, 44.1 and 48 kHz and 0x69
+(ISO/IEC 13818-3) at 16, 22.05 and 24 kHz, and no DecoderSpecificInfo:
+every frame carries its own header (ISO/IEC 14496-1 7.2.6.6, Table 5).
+8, 11.025 and 12 kHz have no object type and are refused, as FFmpeg refuses
+them. Every frame is one sample of 1,152 or 576 ticks at the source's
+sample rate, and the last one ends with the presentation when it is only
+partly presented. The edit starts at media time 1,105, the encoder's and
+the decoder's delay, and presents the N samples encoded. Without video,
+audio that starts late keeps its distance as in the other MP4 outputs
+("Audio-only output"). Beside encoded video, an audio stream that does not
+start at time 0 is refused, and so are copied audio, `-frames:v`, a trim
+and Matroska output.
+
+**Known deviation: every MP3 frame is a sync sample.** The track has no
+`stss`, so each frame is marked as one (ISO/IEC 14496-12 8.6.2), and no
+sample group says otherwise. That is not what the specification asks for. A
+Layer III frame may take part of its data from the frames before it, up to
+511 bytes back, or 255 at 24 kHz and below (`main_data_begin`, ISO/IEC
+11172-3 2.4.2.7 and 13818-3), and a decoder that starts at such a frame
+gets its first samples wrong. Listing only the frames without such data
+would be exact, but an encode can have a single one, its first, and every
+seek would then decode from the start of the file. FFmpeg marks every frame
+too, so players treat both programs' files alike: a seek lands on the
+nearest frame, and the sound can be wrong for the first frames after it.
+Playing from the start is not affected.
+
+The `esds` states the decoding buffer and the bit rates ISO/IEC 14496-1
+7.2.6.6.2 defines: `maxBitrate` is the most bits of the frames that start
+within one second, `avgBitrate` the frames' bit rate, or 0 when they differ,
+and `bufferSizeDB` the bytes a buffer filled at `maxBitrate` must hold.
+FFmpeg writes a buffer size of 0 and the measured average in both rates.
+
+The boundary difference has another form here: for r from 1 to 45 the
+pinned FFmpeg's edit presents N + (46 - r) samples, and for r from 1 to 47
+it times the last, wholly padded, frame less than a frame after the one
+before it. CoreAV's edit presents the N samples encoded. A frame decodes to
+1,152 or 576 samples, so CoreAV keeps that distance between samples
+(ISO/IEC 14496-12 8.6.1.2).
 
 ### MP3 correctness bars
 
@@ -1313,7 +1356,8 @@ explicit AAC, and default libx264 can use only the x264 program.
 | `-c:v:N copy`, or `-c copy`, for a selected MP4/MOV cover picture | the cover picture kept in the output's item list, unchanged; a cover picture the selection leaves out (the default selection does) is left out (`TranscodeOptions::left_out_covers`, [`compat-cli.md`](compat-cli.md), "Cover pictures"), and one the command would encode with libx264 is refused (`ffmpeg` fails on it) |
 | `-c:a`, `-acodec` `libopus` | `--audio opus` for the one selected audio stream ("Opus audio"), beside a video encoded with libx264; refused when other audio is selected beside it, for audio this build does not decode (FLAC, MP3, Opus, or AAC-LC with `aac`), for more than two channels (`ffmpeg` writes a surround Opus stream), and without `-c:v libx264`. In a build without the `libopus` feature every `-c:a libopus` line is not native: FFmpeg runs it, or strict-safe mode refuses it and nothing runs |
 | `-c:a`, `-acodec` `aac` | `--audio aac` for the one selected audio stream ("AAC audio"), beside a video encoded with libx264, by FFmpeg's built-in `aac` encoder: the `ffmpeg` program `--audio aac` finds without `--ffmpeg` (`COREAV_FFMPEG`, else `PATH`), run as a process of its own. Every build has it. Refused when other audio is selected beside it, for audio this build does not decode (FLAC, MP3, Opus, or AAC-LC with `aac`), for more than two channels (`ffmpeg` writes a surround AAC stream), for a sample rate outside 8 to 64 kHz (nothing is resampled; `ffmpeg` encodes 88.2 and 96 kHz as they are), without `-c:v libx264`, when no `ffmpeg` program is found or it has no `aac` encoder (`--audio aac`'s refusals), and always in strict-safe mode. Output `-ar` and `-ac` may repeat the selected source values as described above. Its other options (`-profile:a`, `-aac_coder`, `-q:a`, `-af`) and other AAC encoders (`libfdk_aac`) are refused as unlisted |
-| `-b:a RATE` | `--audio-bitrate`: FFmpeg's number syntax, in bits a second, 6k to 510k with `-c:a libopus` as libopus takes it, 16k to 512k with explicit or default AAC; without it, the encoder's default; audio encoding only |
+| `-c:a`, `-acodec` `libmp3lame` | the one selected audio stream encoded to MP3 ("MP3 audio", "MP3 in MP4"), in MP4 output, by the same `ffmpeg` program as `aac`; at 16, 22.05, 24, 32, 44.1 or 48 kHz, mono or stereo. `-q:a`/`-qscale:a` Q selects VBR quality from 0 to 9 |
+| `-b:a RATE` | `--audio-bitrate`: FFmpeg's number syntax, in bits a second, 6k to 510k with `-c:a libopus` as libopus takes it, 16k to 512k with explicit or default AAC, 8k to 320k with `-c:a libmp3lame`; without it, the encoder's default; audio encoding only |
 | `-an` | no audio |
 | `-crf Q` | `--crf`, 0 to 51, fractions as given |
 | `-q:v Q` | ignored on the effective libx264 video encode route, including MP4's default codec, as in the pinned FFmpeg; only finite decimal numbers, optionally with an exponent, are admitted, not expressions or nonfinite values. Other encoders, copy and audio-only outputs still refuse it |
