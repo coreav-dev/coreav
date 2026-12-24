@@ -718,6 +718,17 @@ fn an_encoder_failure_beside_copied_video_reaches_the_fallback() {
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(stderr.contains("a stream the encoder fails on"), "{stderr}");
     assert_eq!(std::fs::read(files.path("out.mp4")).unwrap(), SENTINEL);
+
+    // Clocks without a common one are found before the first encode.
+    let clash = ["-movie_timescale", "2147483647"];
+    files.make("clash.mp4", "64x48", "44100", ["0", "0"], &clash);
+    let encode = [
+        "-map", "1:v", "-map", "0:a", "-c:v", "libx264", "-c:a", "aac",
+    ];
+    let mut command = files.command(&["plain.mp4", "clash.mp4"], &encode, "out.mp4");
+    let result = command.env("COREAV_FFMPEG", &program).output().unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("above 31 bits"), "{stderr}");
 }
 
 #[test]
