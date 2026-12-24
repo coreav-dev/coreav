@@ -163,6 +163,13 @@
     "ogg_opus_goes_to_standard_output",
     "ogg_output_refuses_what_it_does_not_write"
   ],
+  "crates/coreav-cli/tests/ffmpeg_opus_matroska.rs": [
+    "last_packets_of_every_length_match_the_oracle",
+    "late_audio_keeps_its_start_in_webm",
+    "matroska_audio_output_refuses_what_it_does_not_write",
+    "opus_alone_in_webm_and_matroska_matches_the_oracle",
+    "webm_goes_to_standard_output_whole"
+  ],
   "crates/coreav-cli/tests/ffmpeg_pcm.rs": [
     "aac_raw_output_refuses_with_exact_pinned_fallback"
   ],

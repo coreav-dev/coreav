@@ -33,6 +33,7 @@ pub mod capture;
 pub mod contract;
 pub mod encoder;
 pub mod ffv1;
+mod matroska;
 pub mod mp3;
 #[cfg(feature = "h264-native")]
 pub mod native_h264;

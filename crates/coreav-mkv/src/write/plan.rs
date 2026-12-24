@@ -1,6 +1,6 @@
 use super::codec::{self, invalid};
 use super::ebml::{element, header, id_bytes, sint, uint, write};
-use super::{Media, Options, Packet, Track, WriteLimits};
+use super::{Media, Metadata, Options, Packet, Track, WriteLimits};
 use crate::{DocType, Error, LimitKind, ids};
 use std::io::{self, Write};
 use std::ops::Range;
@@ -39,6 +39,17 @@ pub fn plan<'a>(
     tracks: &'a [Track],
     packets: &'a [Packet],
     options: Options,
+    limits: &WriteLimits,
+) -> Result<Plan<'a>, Error> {
+    plan_with_metadata(tracks, packets, options, &Metadata::default(), limits)
+}
+
+/// [`plan`], with a title, tags and a Duration of the caller's.
+pub fn plan_with_metadata<'a>(
+    tracks: &'a [Track],
+    packets: &'a [Packet],
+    options: Options,
+    metadata: &Metadata,
     limits: &WriteLimits,
 ) -> Result<Plan<'a>, Error> {
     if options.timestamp_scale_ns == 0 || tracks.is_empty() || packets.is_empty() {
@@ -80,6 +91,23 @@ pub fn plan<'a>(
                 "track language must be three lowercase letters and names cannot contain NUL",
             ));
         }
+    }
+    let texts = metadata.tags.iter().flat_map(|t| [&t.name, &t.value]);
+    for text in metadata.title.iter().chain(texts) {
+        retained = add(retained, add(text.len() as u64, 64)?)?;
+        if retained > limits.max_retained_bytes {
+            return Err(limit(LimitKind::RetainedBytes));
+        }
+        if text.contains('\0') {
+            return Err(invalid("a title or tag cannot contain NUL"));
+        }
+    }
+    if metadata
+        .tags
+        .iter()
+        .any(|t| t.track.is_some_and(|track| track >= tracks.len()))
+    {
+        return Err(invalid("tag track is out of range"));
     }
     let mut blocks = Vec::with_capacity(packets.len());
     let mut clusters: Vec<Cluster> = Vec::new();
@@ -159,7 +187,13 @@ pub fn plan<'a>(
         .iter()
         .all(|last| matches!(last, Some((_, Some(_)))))
         .then_some(end_ns);
-    let info = info(options.timestamp_scale_ns, duration)?;
+    let duration = metadata.duration_ns.map(i128::from).or(duration);
+    let info = info(
+        options.timestamp_scale_ns,
+        duration,
+        metadata.title.as_deref(),
+    )?;
+    let tags = tags(tracks.len(), metadata)?;
     let tracks_bytes = track_entries(tracks, limits.max_element_bytes)?;
     if info.len() as u64 > limits.max_element_bytes
         || tracks_bytes.len() as u64 > limits.max_retained_bytes
@@ -177,13 +211,15 @@ pub fn plan<'a>(
     };
     let cues_len = result.cues()?.len() as u64;
     let has_cues = cues_len != 0;
-    let seek_len = seek_head(0, 0, has_cues.then_some(0))?.len() as u64;
+    let has_tags = !tags.is_empty();
+    let seek_len = seek_head(0, 0, has_tags.then_some(0), has_cues.then_some(0))?.len() as u64;
     if seek_len > limits.max_element_bytes {
         return Err(limit(LimitKind::ElementBytes));
     }
     let info_pos = seek_len;
     let tracks_pos = add(info_pos, info.len() as u64)?;
-    let cues_pos = add(tracks_pos, tracks_bytes.len() as u64)?;
+    let tags_pos = add(tracks_pos, tracks_bytes.len() as u64)?;
+    let cues_pos = add(tags_pos, tags.len() as u64)?;
     if cues_len > limits.max_index_bytes {
         return Err(limit(LimitKind::IndexBytes));
     }
@@ -220,10 +256,12 @@ pub fn plan<'a>(
     result.head.extend(seek_head(
         info_pos,
         tracks_pos,
+        has_tags.then_some(tags_pos),
         has_cues.then_some(cues_pos),
     )?);
     result.head.extend(info);
     result.head.extend(tracks_bytes);
+    result.head.extend(tags);
     result.head.extend(result.cues()?);
     Ok(result)
 }
@@ -408,8 +446,37 @@ fn track_entries(tracks: &[Track], max_element_bytes: u64) -> Result<Vec<u8>, Er
     element(ids::TRACKS, &entries)
 }
 
-fn info(scale: u64, end_ns: Option<i128>) -> Result<Vec<u8>, Error> {
+fn tags(tracks: usize, metadata: &Metadata) -> Result<Vec<u8>, Error> {
+    let mut data = Vec::new();
+    for target in std::iter::once(None).chain((0..tracks).map(Some)) {
+        let mut simple = Vec::new();
+        for tag in metadata.tags.iter().filter(|t| t.track == target) {
+            let mut fields = element(ids::TAG_NAME, tag.name.as_bytes())?;
+            fields.extend(element(ids::TAG_STRING, tag.value.as_bytes())?);
+            simple.extend(element(ids::SIMPLE_TAG, &fields)?);
+        }
+        if simple.is_empty() {
+            continue;
+        }
+        let uid = match target {
+            Some(track) => uint(ids::TAG_TRACK_UID, track as u64 + 1)?,
+            None => Vec::new(),
+        };
+        let mut tag = element(ids::TARGETS, &uid)?;
+        tag.extend(simple);
+        data.extend(element(ids::TAG, &tag)?);
+    }
+    if data.is_empty() {
+        return Ok(data);
+    }
+    element(ids::TAGS, &data)
+}
+
+fn info(scale: u64, end_ns: Option<i128>, title: Option<&str>) -> Result<Vec<u8>, Error> {
     let mut data = uint(ids::TIMESTAMP_SCALE, scale)?;
+    if let Some(title) = title {
+        data.extend(element(ids::TITLE, title.as_bytes())?);
+    }
     if let Some(end) = end_ns.filter(|end| *end > 0) {
         #[allow(clippy::cast_precision_loss)]
         let duration = end as f64 / scale as f64;
@@ -420,11 +487,17 @@ fn info(scale: u64, end_ns: Option<i128>) -> Result<Vec<u8>, Error> {
     element(ids::INFO, &data)
 }
 
-fn seek_head(info: u64, tracks: u64, cues: Option<u64>) -> Result<Vec<u8>, Error> {
+fn seek_head(
+    info: u64,
+    tracks: u64,
+    tags: Option<u64>,
+    cues: Option<u64>,
+) -> Result<Vec<u8>, Error> {
     let mut data = Vec::new();
     for (id, position) in [
         (ids::INFO, Some(info)),
         (ids::TRACKS, Some(tracks)),
+        (ids::TAGS, tags),
         (ids::CUES, cues),
     ] {
         let Some(position) = position else {
@@ -450,10 +523,13 @@ fn block_head(packet: &Packet, track: &Track, relative: i16, scale: u64) -> Resu
         if let Some(duration) = packet.duration_ns.or(track.default_duration_ns) {
             let tail = packet.discard_padding_ns.unwrap_or(0).max(0) as u64;
             let ticks = rounded(i128::from(duration.saturating_sub(tail)), scale)?;
-            if ticks == 0 && tail != duration {
+            if ticks == 0 && tail == 0 {
                 return Err(invalid("packet duration rounds to zero ticks"));
             }
-            attributes.extend(uint(ids::BLOCK_DURATION, ticks as u64)?);
+            // DiscardPadding still gives a remainder that no tick can.
+            if ticks != 0 || tail == duration {
+                attributes.extend(uint(ids::BLOCK_DURATION, ticks as u64)?);
+            }
         }
         if !packet.keyframe {
             attributes.extend(sint(ids::REFERENCE_BLOCK, 0)?);

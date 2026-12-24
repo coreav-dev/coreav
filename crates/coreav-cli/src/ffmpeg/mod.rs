@@ -284,7 +284,8 @@ They also encode one progressive 8-bit planar YUV video stream with
 with -an, -sn and -dn or a video-only -map. No pixel conversion is added.
 They encode audio without video to AAC in MP4/M4A or MP3 with libmp3lame,
 using an operator-installed ffmpeg; -c:a libopus writes Opus in MP4, or in
-Ogg to .ogg or .opus (-f ogg, -f opus), also to stdout. .opus selects it.
+Ogg, WebM or Matroska to .ogg, .opus, .webm, .mka or .mkv, also to stdout.
+.opus and .webm select it.
 For MP3, use a .mp3 output (or -f mp3), -b:a, or -q:a/-qscale:a 0 to 9.
 Use -vn or -map a to select audio only. Audio encoding needs no video decoder.
 
@@ -701,7 +702,11 @@ pub fn plan(
     if matches!(command.muxer, Muxer::Wav | Muxer::S16le | Muxer::Flac) {
         return pcm::plan(command, report, &selected, list.is_some());
     }
-    if !matches!(command.muxer, Muxer::Ipod | Muxer::Mp3) && !command.muxer.ogg() {
+    let opus_alone = opus_in_matroska(command, streams, &selected);
+    if command.muxer.matroska().is_some() && args::stdout(&command.output) && !opus_alone {
+        return Err(Refusal::not_native("an output to a pipe"));
+    }
+    if !matches!(command.muxer, Muxer::Ipod | Muxer::Mp3) && !command.muxer.ogg() && !opus_alone {
         match command.map_metadata {
             MapMetadata::Default => {}
             MapMetadata::Strip => {
@@ -1424,7 +1429,9 @@ fn codecs(command: &Command, output: &[(usize, &Stream)]) -> Vec<Option<Codec>> 
                 Some(Codec::Audio(args::AudioEncoder::Aac))
             }
             (Muxer::Mp3, StreamKind::Audio) => Some(Codec::Audio(args::AudioEncoder::Libmp3lame)),
-            (Muxer::Opus, StreamKind::Audio) => Some(Codec::Audio(args::AudioEncoder::Libopus)),
+            (Muxer::Opus | Muxer::Webm, StreamKind::Audio) => {
+                Some(Codec::Audio(args::AudioEncoder::Libopus))
+            }
             (Muxer::Flac, StreamKind::Audio) => Some(Codec::Flac),
             (Muxer::F32le, StreamKind::Audio) => Some(Codec::PcmF32),
             (Muxer::Wav | Muxer::S16le, StreamKind::Audio) => {
@@ -1449,6 +1456,18 @@ fn codecs(command: &Command, output: &[(usize, &Stream)]) -> Vec<Option<Codec>> 
         }
     }
     decided
+}
+
+/// Whether the output is WebM or Matroska with one audio stream, encoded
+/// with libopus.
+fn opus_in_matroska(command: &Command, streams: &[Stream], selected: &[usize]) -> bool {
+    let output: Vec<(usize, &Stream)> = selected
+        .iter()
+        .filter_map(|i| streams.get(*i).map(|s| (*i, s)))
+        .collect();
+    command.muxer.matroska().is_some()
+        && matches!(output.as_slice(), [(_, s)] if s.kind == StreamKind::Audio)
+        && codecs(command, &output) == [Some(Codec::Audio(args::AudioEncoder::Libopus))]
 }
 
 /// Where a clip starts and ends on the input's presentation timeline, in

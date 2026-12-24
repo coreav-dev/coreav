@@ -6,8 +6,12 @@
     clippy::panic
 )]
 
-use coreav_mkv::write::{CodecId, Media, Options, Packet, Track, plan};
-use coreav_mkv::{Allowlist, DocType, Error, IndexSource, Limits, SliceSource, probe};
+use coreav_mkv::write::{
+    CodecId, Media, Metadata, Options, Packet, Tag, Track, plan, plan_with_metadata,
+};
+use coreav_mkv::{
+    Allowlist, DocType, Error, IndexSource, Limits, SliceSource, probe, probe_with_metadata,
+};
 
 fn video(codec: CodecId) -> Track {
     Track {
@@ -377,6 +381,101 @@ fn opus_delay_and_both_padding_signs_roundtrip() {
     assert_eq!(listed[1].discard_padding, Some(5_000_000));
     assert_eq!(listed[1].block_duration, Some(15000));
     assert!(listed.iter().all(|p| p.keyframe));
+}
+
+#[test]
+fn a_remainder_shorter_than_half_a_tick_keeps_its_exact_trim() {
+    let mut last = packet(0, 0, true);
+    last.duration_ns = Some(20_000_000);
+    last.discard_padding_ns = Some(19_791_667);
+    let data = output(&[opus()], &[last], Options::default());
+    let limits = Limits::default();
+    let segment = probe(SliceSource::new(&data), &limits, &Allowlist::any()).unwrap();
+    let listed: Vec<_> = segment
+        .packets(SliceSource::new(&data), &limits)
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(listed[0].block_duration, None);
+    assert_eq!(listed[0].discard_padding, Some(19_791_667));
+
+    last.duration_ns = Some(400_000);
+    last.discard_padding_ns = None;
+    assert!(plan(&[opus()], &[last], Options::default(), &limits).is_err());
+}
+
+#[test]
+fn title_tags_and_duration_describe_the_file_and_its_tracks() {
+    let tag = |track, name: &str, value: &str| Tag {
+        track,
+        name: name.to_owned(),
+        value: value.to_owned(),
+    };
+    let tracks = [video(CodecId::Vp9), opus()];
+    let packets = [packet(0, 0, true), packet(1, 0, true)];
+    let mut metadata = Metadata {
+        title: Some("Títle".to_owned()),
+        tags: vec![
+            tag(Some(1), "ENCODER", "e"),
+            tag(None, "DATE", "2020"),
+            tag(Some(1), "COMMENT", ""),
+        ],
+        duration_ns: Some(47_000_000),
+    };
+    let limits = Limits::default();
+    let layout =
+        plan_with_metadata(&tracks, &packets, Options::default(), &metadata, &limits).unwrap();
+    let mut data = Vec::new();
+    let size = layout
+        .write(&mut data, |_, out| {
+            out.write_all(&[1, 2, 3]).map_err(|e| Error::Io(e.kind()))
+        })
+        .unwrap();
+    assert_eq!((size, layout.bytes()), (data.len() as u64, size));
+    let segment = probe_with_metadata(SliceSource::new(&data), &limits, &Allowlist::any()).unwrap();
+    assert!(segment.warnings.is_empty(), "{:?}", segment.warnings);
+    assert_eq!(segment.title.as_deref(), Some("Títle"));
+    assert_eq!(segment.duration_ns(), Some(47_000_000));
+    let read: Vec<_> = segment
+        .tags
+        .iter()
+        .map(|t| {
+            let simple = t.simple_tags.iter();
+            let pairs: Vec<_> = simple
+                .map(|s| (s.name.as_str(), s.string.as_deref()))
+                .collect();
+            (t.track_uids.clone(), pairs)
+        })
+        .collect();
+    assert_eq!(
+        read,
+        [
+            (vec![], vec![("DATE", Some("2020"))]),
+            (
+                vec![segment.tracks[1].uid.unwrap()],
+                vec![("ENCODER", Some("e")), ("COMMENT", Some(""))]
+            ),
+        ]
+    );
+    assert_eq!(segment.packets(SliceSource::new(&data), &limits).count(), 2);
+
+    let refused = |metadata: &Metadata, limits: &Limits| {
+        plan_with_metadata(&tracks, &packets, Options::default(), metadata, limits).is_err()
+    };
+    let small = Limits {
+        max_retained_bytes: 1_000,
+        ..limits
+    };
+    metadata.tags[0].value = "x".repeat(1_000);
+    assert!(!refused(&metadata, &limits));
+    assert!(
+        refused(&metadata, &small),
+        "tags count as retained metadata"
+    );
+    metadata.tags[0].track = Some(2);
+    assert!(refused(&metadata, &limits), "a tag of no track");
+    metadata.tags[0].track = None;
+    metadata.title = Some("a\0b".to_owned());
+    assert!(refused(&metadata, &limits), "NUL");
 }
 
 #[test]

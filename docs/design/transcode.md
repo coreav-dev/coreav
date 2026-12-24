@@ -965,8 +965,8 @@ output as a video transcode. It does not create or decode a video stream.
 The public `audio::encode` returns an opaque `EncodedAudio`; its
 `write_mp4` method writes one audio track with the encoder's sample entry,
 packets, roll groups and presentation edits. Encoding does not select a
-container. This writer supports MP4 and M4A; Ogg has its own ("Ogg Opus
-output"), and other containers need one.
+container. This writer supports MP4 and M4A; Ogg ("Ogg Opus output") and
+Matroska ("Opus in WebM and Matroska") have their own.
 
 `coreav ffmpeg -i INPUT -vn -c:a aac OUTPUT.mp4` and
 `coreav ffmpeg -i INPUT -map a -c:a aac OUTPUT.m4a` use this path.
@@ -1039,6 +1039,40 @@ encodes the whole frame, so its output is longer by the difference.
 comments, page flags and granule positions, packet counts and every
 `ffprobe` stream and format field except the writer's name and the sizes.
 Packet bytes are not compared, because the two builds of libopus can differ.
+
+### Opus in WebM and Matroska
+
+`write_matroska` hands the same checked packets to the Matroska packet
+writer (`mkv-write.md`) as one track. `coreav ffmpeg` selects it when the
+only output stream is audio encoded with libopus into `.webm`, `.mka`,
+`.mkv`, `-f webm` or `-f matroska`. A video beside the audio keeps the
+transcode path.
+
+RFC 9559 leaves these choices open. They follow the pinned FFmpeg, observed
+as a black box:
+
+- A packet's time and CodecDelay are each rounded to a millisecond, halves
+  away from zero, and then added. The first two blocks of audio that starts
+  at 0 are therefore at 0 and 21 ms.
+- The last packet's DiscardPadding is exact to the nanosecond. Its
+  BlockDuration is what is left, in milliseconds. When that rounds to 0 the
+  element is left out, and DefaultDuration (20 ms) applies.
+- Segment Duration and the track's `DURATION` tag are the end of the last
+  block, with CodecDelay in it: 2.508 s for 2.5 s of audio. The Matroska copy
+  path writes the presentation end instead.
+- Tag names are written in upper case with `_` for a space, `track` as
+  `PART_NUMBER` and `performer` as `LEAD_PERFORMER`. The file's `title` is
+  the Segment title and the stream's is the track name. Creation times are
+  left out.
+
+FFmpeg reads a language at the end of a tag name (`title-eng`) as the tag's
+language, from its own list of languages. Such a name is refused before the
+encode, and so is a stream language that is not three lowercase letters.
+
+Clusters are the packet writer's, so FFmpeg's can start one block earlier.
+`ffmpeg_opus_matroska` compares every `ffprobe` format, stream and packet
+field with the pinned FFmpeg's, except the writer's name, sizes, positions
+and bit rates, and the number of samples the pinned FFmpeg decodes.
 
 ### Audio-only output bars
 
