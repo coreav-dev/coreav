@@ -25,6 +25,44 @@ const GUARD: &str = "COREAV_FALLBACK_ACTIVE";
 /// counts from.
 const SECONDS_1904_TO_1970: u64 = 2_082_844_800;
 
+/// Standard input, read to its end even where another process has made the
+/// descriptor non-blocking.
+pub struct Stdin(std::io::StdinLock<'static>);
+
+impl Stdin {
+    pub fn lock() -> Self {
+        Self(std::io::stdin().lock())
+    }
+}
+
+impl Read for Stdin {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            match self.0.read(bytes) {
+                #[cfg(unix)]
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    use rustix::event::{PollFd, PollFlags, poll};
+                    let stdin = std::io::stdin();
+                    let mut ready = [PollFd::new(&stdin, PollFlags::IN)];
+                    match poll(&mut ready, None) {
+                        Err(rustix::io::Errno::INTR) => {}
+                        Err(errno) => return Err(errno.into()),
+                        Ok(_)
+                            if ready
+                                .iter()
+                                .any(|fd| fd.revents().contains(PollFlags::NVAL)) =>
+                        {
+                            return Err(error);
+                        }
+                        Ok(_) => {}
+                    }
+                }
+                result => return result,
+            }
+        }
+    }
+}
+
 enum Input {
     Complete(std::fs::File, super::compat_cmd::EncodedInput),
     Prefix(Box<dyn Read + Send>, super::compat_cmd::EncodedInput),
@@ -269,7 +307,7 @@ fn run(path: &Path, args: &[String], input: Option<Input>) -> std::io::Error {
         };
         let (sent, received) = std::sync::mpsc::channel();
         let pump = std::thread::Builder::new().spawn(move || {
-            let mut input = prefix.chain(std::io::stdin().lock());
+            let mut input = prefix.chain(Stdin::lock());
             let result = std::io::copy(&mut input, &mut writer);
             let _ = sent.send(result);
         });

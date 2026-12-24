@@ -2,6 +2,7 @@
 """Check ffprobe output and replay for generated media on standard input."""
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from input_summary_check import Oracle, CheckFailure as OracleFailure, extract_summary
@@ -103,6 +105,29 @@ def rearranged(data, order, gap=0):
     return head + bytes(movie) + struct.pack('>I4s', len(payload) + 8, b'mdat') + payload
 
 
+def media_later(data):
+    """Puts a media box without samples in front of the one that has them."""
+    movie, extra = bytearray(dict(boxes(data))[b'moov']), struct.pack('>I4s', 108, b'mdat') + bytes(100)
+    at = 0
+    while (at := movie.find(b'stco', at + 1)) >= 0:
+        for entry in range(at + 12, at + 12 + 4 * struct.unpack_from('>I', movie, at + 8)[0], 4):
+            struct.pack_into('>I', movie, entry,
+                             struct.unpack_from('>I', movie, entry)[0] + len(extra))
+    return b''.join(bytes(movie) if kind == b'moov' else extra + box if kind == b'mdat' else box
+                    for kind, box in boxes(data))
+
+
+def media_at(data):
+    """Where the media of a file with one media box begins."""
+    at = 0
+    for kind, box in boxes(data):
+        at += 8
+        if kind == b'mdat':
+            return at
+        at += len(box) - 8
+    raise CheckFailure('fixture-buffer-contrast')
+
+
 def same_summary(native, reference, name):
     if native.returncode or reference.returncode or native.stdout or reference.stdout:
         raise CheckFailure('native-' + name)
@@ -136,6 +161,9 @@ def media(oracle, root):
         ('faststart', 'mp4', [*video, *sound, *codecs, *front]),
         ('faststart-large', 'mp4', [*size, 'testsrc2=s=320x240:r=30:d=1', '-c:v', 'libx264',
                                     '-threads:v', '1', '-crf', '8', *front]),
+        ('faststart-mixed', 'mp4', [*size, 'testsrc2=s=320x240:r=30:d=1.5', *size,
+                                    'sine=sample_rate=48000:duration=1.5', *codecs, '-crf', '8',
+                                    *front]),
         ('faststart-long', 'mp4', [*large, *front]),
         ('tail-moov', 'mp4', [*video, *sound, *codecs]),
         ('tail-registered', 'mp4', registered),
@@ -201,7 +229,9 @@ def media(oracle, root):
         ('transport', made['transport'], False, False),
         ('empty', b'', False, False),
         ('truncated', made['faststart'][:64], False, False),
-        ('truncated-long', made['faststart-long'][:1_500_000], False, False),
+        ('truncated-long', made['faststart-long'][:1_500_000], True, True),
+        ('truncated-first', made['faststart-long'][:media_at(made['faststart-long']) + 100],
+         False, False),
         ('truncated-tail', made['tail-moov'][:-100], False, False),
         ('malformed-movie', bytes(malformed), False, False),
     ]
@@ -296,9 +326,9 @@ def check_undecided(coreav, oracle, path, env, fallback_env):
             raise CheckFailure('redirect')
 
 
-def check_live(coreav, oracle, data, env, sent):
+def check_live(coreav, oracle, data, env, sent, options=JSON):
     """The answer comes while the producer keeps the pipe open."""
-    child = subprocess.Popen([str(coreav), 'ffprobe', *JSON, '-i', 'pipe:0'],
+    child = subprocess.Popen([str(coreav), 'ffprobe', *options, '-i', 'pipe:0'],
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, env=env)
 
@@ -315,7 +345,7 @@ def check_live(coreav, oracle, data, env, sent):
             child.wait(timeout=20)
         except subprocess.TimeoutExpired:
             raise CheckFailure('live-native') from None
-        reference = refer(oracle, [*JSON, '-i', 'pipe:0'], data)
+        reference = refer(oracle, [*options, '-i', 'pipe:0'], data)
         if child.returncode or child.stdout.read() != reference.stdout:
             raise CheckFailure('live-native')
     finally:
@@ -328,18 +358,110 @@ def check_live(coreav, oracle, data, env, sent):
             pass
 
 
-def check_full_disk(coreav, data, root, env):
-    """The fallback gets every byte when the copy of the input cannot grow."""
-    def limit():
-        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
-        resource.setrlimit(resource.RLIMIT_FSIZE, (1_000_000, 1_000_000))
-    relay = root / 'full-disk'
+def check_later(coreav, oracle, data, env, fallback_env):
+    """Samples that are not in the first media box."""
+    data = media_later(data)
+    for options in SECTIONS:
+        command = [*options, '-i', 'pipe:0']
+        reference = refer(oracle, command, data)
+        result = run([coreav, 'ffprobe', *command], data, env=env)
+        whole = result.returncode == 0 and result.stdout == reference.stdout
+        if not reference.stdout or not whole and (result.returncode != 4 or result.stdout) \
+                or run([coreav, 'ffprobe', *command], data, env=fallback_env).stdout \
+                != reference.stdout:
+            raise CheckFailure('media-later')
+
+
+def check_order(coreav, oracle, data, env, fallback_env):
+    """Chunks stored backwards change what `ffprobe` reads before it answers.
+
+    The tracks stay within the two seconds that they may be apart.
+    """
+    data = rearranged(data, lambda audio, chunk: (-chunk, audio))
+    command = [*SECTIONS[3], '-i', 'pipe:0']
+    refused = run([coreav, 'ffprobe', *command], data, env=env)
+    fallback = run([coreav, 'ffprobe', *command], data, env=fallback_env)
+    reference = run([oracle.ffprobe, '-hide_banner', *command], data)
+    if len(data) <= 32768 or refused.returncode != 4 or refused.stdout or reference.returncode \
+            or (fallback.returncode, fallback.stdout) != (0, reference.stdout):
+        raise CheckFailure('stored-order')
+
+
+def check_no_name(coreav, root, env):
+    """The copy of the input has no name, so nothing can leave it behind."""
+    child = subprocess.Popen([str(coreav), 'ffprobe', *JSON, '-i', 'pipe:0'],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, env=env)
+    try:
+        child.stdin.write(struct.pack('>I4s', 0x3fffff00, b'mdat') + bytes(4 << 20))
+        child.stdin.flush()
+        if child.poll() is not None or list(root.glob('coreav-encoded-stdin-*')):
+            raise CheckFailure('input-cleanup')
+        child.kill()
+        child.communicate()
+        if list(root.glob('coreav-encoded-stdin-*')):
+            raise CheckFailure('input-cleanup')
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.communicate()
+
+
+def nonblocking(argv, pieces, env=None):
+    """Runs a command whose standard input has nothing to read at first."""
+    source, sink = os.pipe()
+    fcntl.fcntl(source, fcntl.F_SETFL, os.O_NONBLOCK)
+    child = subprocess.Popen(list(map(str, argv)), stdin=source, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, env=env)
+    os.close(source)
+    with os.fdopen(sink, 'wb', buffering=0) as pipe:
+        try:
+            for piece in pieces:
+                time.sleep(0.5)
+                pipe.write(piece)
+        except BrokenPipeError:
+            pass
+    try:
+        output, _ = child.communicate(timeout=30)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.communicate()
+        raise CheckFailure('child-timeout') from None
+    return child.returncode, output
+
+
+def check_nonblocking(coreav, oracle, data, root, env):
+    command = [*SECTIONS[3], '-i', 'pipe:0']
+    reference = refer(oracle, command, data)
+    if nonblocking([coreav, 'ffprobe', *command], (data[:1000], data[1000:]), env) \
+            != (0, reference.stdout):
+        raise CheckFailure('non-blocking')
+    relay = hashing_relay(root / 'non-blocking')
+    parts = (b'not media' * 3000,) * 3
+    code, output = nonblocking([coreav, 'ffprobe', *command], parts,
+                               {key: value for key, value in env.items()
+                                if key != 'COREAV_STRICT_SAFE'} | {'COREAV_FALLBACK': str(relay)})
+    if code or output.decode().strip() != hashlib.sha256(b''.join(parts)).hexdigest():
+        raise CheckFailure('non-blocking')
+
+
+def hashing_relay(relay):
+    """A fallback that prints the digest of its input."""
     relay.mkdir()
     program = relay / 'ffprobe'
     program.write_text('#!/usr/bin/env python3\n'
                        'import hashlib, sys\n'
                        'print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())\n')
     program.chmod(0o700)
+    return relay
+
+
+def check_full_disk(coreav, data, root, env):
+    """The fallback gets every byte when the copy of the input cannot grow."""
+    def limit():
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (1_000_000, 1_000_000))
+    relay = hashing_relay(root / 'full-disk')
     for spelling in ('pipe:0', '-'):
         result = subprocess.run([str(coreav), 'ffprobe', *JSON, '-i', spelling], input=data,
                                 capture_output=True, timeout=30, preexec_fn=limit,
@@ -379,7 +501,15 @@ def check(coreav, oracle, root):
     check_undecided(coreav, oracle, root / 'faststart-interlaced.mp4', env, fallback_env)
     check_socket(coreav, oracle, contents['tail-moov'], env)
     check_live(coreav, oracle, contents['tail-long'], env, None)
-    check_live(coreav, oracle, contents['faststart-long'], env, 3_000_000)
+    long = contents['faststart-long']
+    check_live(coreav, oracle, long, env, media_at(long) + 200_000)
+    for options in SECTIONS[3:6]:
+        check_live(coreav, oracle, contents['faststart'], env, None, options)
+        check_live(coreav, oracle, contents['faststart-large'], env, None, options)
+    check_order(coreav, oracle, (root / 'faststart-mixed.mp4').read_bytes(), env, fallback_env)
+    check_later(coreav, oracle, contents['faststart'], env, fallback_env)
+    check_no_name(coreav, root, env)
+    check_nonblocking(coreav, oracle, contents['faststart-large'], root, env)
     for options in (
         [*args, '-show_packets', '-i', 'pipe:0'],
         [*args, '-show_frames', '-i', '-'],
@@ -441,7 +571,7 @@ def check(coreav, oracle, root):
     if reference.returncode or reference.stderr or result.returncode or result.stderr \
             or result.stdout != reference.stdout:
         raise CheckFailure('local-file-regression')
-    check_full_disk(coreav, contents['faststart-long'], root, fallback_env)
+    check_full_disk(coreav, contents['tail-long'], root, fallback_env)
     relay = root / 'live-fallback'
     relay.mkdir()
     executable = relay / 'ffprobe'
@@ -514,14 +644,15 @@ def main():
                  'input-cleanup', 'shape-before-stdin', 'temporary-file-failure', 'local-file-regression',
                  'input-read-failure', 'child-timeout', 'child-spawn',
                  'live-fallback-start', 'live-fallback-replay', 'live-fallback-early-exit',
-                 'live-native', 'redirect', 'socket', 'full-disk', 'reference-unstable'}
+                 'live-native', 'redirect', 'socket', 'full-disk',
+                 'stored-order', 'media-later', 'non-blocking', 'reference-unstable'}
         known.update(category + '-' + name for category in ('native', 'refusal', 'replay')
                      for name in ('faststart', 'faststart-large', 'faststart-long',
                                   'faststart-trailing', 'tail-moov', 'tail-registered', 'tail-long',
                                   'tail-far', 'tail-audio', 'tail-cadence', 'tail-colour', 'tail-band', 'tail-ac3',
                                   'tail-interlaced', 'tail-timecode', 'tail-colr',
                                   'tail-implicit', 'audio-last', 'audio-late', 'audio-far', 'fragmented',
-                                  'matroska', 'transport', 'empty', 'truncated', 'truncated-long',
+                                  'matroska', 'transport', 'empty', 'truncated', 'truncated-long', 'truncated-first',
                                   'truncated-tail', 'malformed-movie'))
         label = str(error)
         print('FAIL ' + (label if label in known else 'structured-stdin-check'), file=sys.stderr)

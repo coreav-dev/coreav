@@ -18,12 +18,9 @@ use super::{EXIT_IO, EncodedInput, SummarySource, fallback_cmd, message, summari
 /// The most of standard input kept on disk.
 const SPOOL_LIMIT: u64 = 1 << 30;
 
-/// Below this size a file with its movie box first is read to its end.
+/// Below this size a file with its movie box first is read to its end for
+/// the complete JSON document.
 const SHORT: u64 = 1 << 20;
-
-/// What of the samples of a longer one must be there: twice what the first
-/// sample of every track may span, which is all `ffprobe` waits for.
-const LEADING: u64 = 2 * ffprobe::FIRST_SAMPLES;
 
 pub(super) fn run(args: &[String], options: &Options, strict_safe: StrictSafe) -> ExitCode {
     let refuse = || fallback_cmd::refuse(Tool::Ffprobe, args, refusal(), strict_safe);
@@ -50,10 +47,10 @@ pub(super) fn run(args: &[String], options: &Options, strict_safe: StrictSafe) -
         #[cfg(not(unix))]
         return refuse();
     }
-    let Ok(input) = EncodedInput::create() else {
+    let Ok(input) = EncodedInput::create().and_then(EncodedInput::unnamed) else {
         return refuse();
     };
-    let mut stream = Stream::new(std::io::stdin().lock(), input, SPOOL_LIMIT);
+    let mut stream = Stream::new(fallback_cmd::Stdin::lock(), input, SPOOL_LIMIT);
     let rendered = native(&mut stream, options);
     if let Some(error) = &stream.failed {
         return unread(error);
@@ -278,25 +275,15 @@ fn unsupported() -> Failure {
 }
 
 fn native<R: Read>(stream: &mut Stream<R>, options: &Options) -> Result<Output, Failure> {
-    let Layout {
-        reach,
-        size,
-        needed,
-    } = layout(stream, &Limits::default()).ok_or_else(unsupported)?;
+    let dash = options.input == "-";
+    let whole = !dash && options.complete_json();
+    let Layout { reach, size } =
+        layout(stream, &Limits::default(), whole).ok_or_else(unsupported)?;
     if reach == Reach::Tables && !options.sections {
         return Err(unsupported());
     }
-    let stated = (options.input == "-").then_some(0);
-    let reach = match reach {
-        Reach::Any if options.input == "-" || !options.complete_json() => Reach::Held,
-        reach => reach,
-    };
     let mut extent = Extent { stream, size };
-    let output = render(&mut extent, size, options, reach, Some(stated))?;
-    stream
-        .fill(needed)
-        .then_some(output)
-        .ok_or_else(unsupported)
+    render(&mut extent, size, options, reach, Some(dash.then_some(0)))
 }
 
 /// An MP4 file on standard input.
@@ -305,23 +292,19 @@ struct Layout {
     reach: Reach,
     /// Where what `ffprobe` reads of the file ends at most.
     size: u64,
-    /// How much of the input must be there for its answer to be this one.
-    needed: u64,
 }
 
 /// How the MP4 file on `stream` is laid out, from its top-level boxes;
-/// `None` for anything else.
-fn layout<R: Read>(stream: &mut Stream<R>, limits: &Limits) -> Option<Layout> {
-    let whole = |reach, size| Layout {
-        reach,
-        size,
-        needed: size,
-    };
+/// `None` for anything else. `whole` reads a short file to its end.
+fn layout<R: Read>(stream: &mut Stream<R>, limits: &Limits, whole: bool) -> Option<Layout> {
     let (mut movie, mut media) = (false, false);
     let mut at = 0u64;
     for _ in 0..limits.max_top_level_boxes {
         let Some(header) = header(stream, at)? else {
-            return (movie && media).then_some(whole(Reach::Any, at));
+            return (movie && media).then_some(Layout {
+                reach: Reach::Any,
+                size: at,
+            });
         };
         let end = header.end();
         match &header.kind.0 {
@@ -333,16 +316,17 @@ fn layout<R: Read>(stream: &mut Stream<R>, limits: &Limits) -> Option<Layout> {
                     } else {
                         Reach::Tables
                     };
-                    return stream.fill(end).then_some(whole(reach, end));
+                    return stream.fill(end).then_some(Layout { reach, size: end });
                 }
             }
             b"mdat" => {
-                if movie && !media && end >= SHORT {
-                    return (end < u64::MAX).then_some(Layout {
-                        reach: Reach::Forward,
-                        size: end,
-                        needed: end.min(at.saturating_add(LEADING)),
-                    });
+                if movie && !media && (!whole || end >= SHORT) {
+                    let reach = if end <= ffprobe::ALWAYS_HELD && stream.fill(end) {
+                        Reach::Held
+                    } else {
+                        Reach::Forward
+                    };
+                    return (end < u64::MAX).then_some(Layout { reach, size: end });
                 }
                 media = true;
             }
@@ -505,90 +489,134 @@ mod tests {
         }
     }
 
-    fn found(parts: &[Vec<u8>]) -> Option<(Reach, u64, u64)> {
+    fn found(parts: &[Vec<u8>], whole: bool) -> Option<(Reach, u64)> {
         let bytes = parts.concat();
         let mut stream = stream(bytes.as_slice(), SPOOL_LIMIT);
-        seen(layout(&mut stream, &Limits::default()))
+        seen(layout(&mut stream, &Limits::default(), whole))
     }
 
-    fn seen(layout: Option<Layout>) -> Option<(Reach, u64, u64)> {
-        layout.map(|layout| (layout.reach, layout.size, layout.needed))
+    fn seen(layout: Option<Layout>) -> Option<(Reach, u64)> {
+        layout.map(|layout| (layout.reach, layout.size))
     }
 
     #[test]
     fn a_layout_names_the_samples_the_probe_reaches() {
         let (ftyp, moov, mdat) = (atom(b"ftyp", 8), atom(b"moov", 100), atom(b"mdat", 500));
         let gap = atom(b"free", 65_536);
+        let longer = atom(b"mdat", 40_000);
         let long = atom(b"mdat", 7_000_000);
-        for (parts, expected) in [
+        let moof = atom(b"moof", 8);
+        let any = |size| Some((Reach::Any, size));
+        let held = |size| Some((Reach::Held, size));
+        let forward = |size| Some((Reach::Forward, size));
+        for (parts, whole, first) in [
             (
                 vec![ftyp.clone(), moov.clone(), mdat.clone()],
-                Some((Reach::Any, 632, 632)),
+                any(632),
+                held(632),
             ),
             (
-                vec![ftyp.clone(), mdat.clone(), moov.clone()],
-                Some((Reach::Held, 632, 632)),
-            ),
-            (
-                vec![mdat.clone(), gap, moov.clone()],
-                Some((Reach::Tables, 66_160, 66_160)),
+                vec![moov.clone(), longer.clone()],
+                any(40_116),
+                forward(40_116),
             ),
             (
                 vec![moov.clone(), long.clone()],
-                Some((Reach::Forward, 7_000_116, 2_097_260)),
+                forward(7_000_116),
+                forward(7_000_116),
             ),
             (
                 vec![moov.clone(), mdat.clone(), mdat.clone()],
-                Some((Reach::Any, 1_124, 1_124)),
+                any(1_124),
+                held(616),
             ),
-            (vec![moov.clone(), mdat[..400].to_vec()], None),
+            (vec![moov.clone(), mdat[..400].to_vec()], None, forward(616)),
+            (vec![moov.clone(), moof, mdat.clone()], None, None),
+            (
+                vec![moov.clone(), mdat.clone(), atom(b"uuid", 40)],
+                None,
+                held(616),
+            ),
+            (vec![moov.clone(), moov.clone(), mdat.clone()], None, None),
+            (vec![moov.clone()], None, None),
+        ] {
+            assert_eq!(found(&parts, true), whole);
+            assert_eq!(found(&parts, false), first);
+        }
+        for (parts, expected) in [
+            (vec![ftyp.clone(), mdat.clone(), moov.clone()], held(632)),
+            (
+                vec![mdat.clone(), gap, moov.clone()],
+                Some((Reach::Tables, 66_160)),
+            ),
             (vec![mdat.clone(), moov[..50].to_vec()], None),
-            (vec![moov.clone(), atom(b"moof", 8), mdat.clone()], None),
-            (vec![moov.clone(), mdat.clone(), atom(b"uuid", 40)], None),
-            (vec![moov.clone(), moov.clone(), mdat.clone()], None),
-            (vec![moov.clone()], None),
             (vec![mdat.clone()], None),
             (vec![], None),
         ] {
-            assert_eq!(found(&parts), expected);
+            for whole in [true, false] {
+                assert_eq!(found(&parts, whole), expected);
+            }
         }
-        let limits = Limits {
-            max_top_level_boxes: 2,
-            ..Limits::default()
-        };
         let bytes = [ftyp, moov, mdat].concat();
-        assert_eq!(
-            layout(&mut stream(bytes.as_slice(), SPOOL_LIMIT), &limits),
-            None
-        );
+        for limits in [
+            Limits {
+                max_top_level_boxes: 2,
+                ..Limits::default()
+            },
+            Limits {
+                max_table_bytes: 107,
+                ..Limits::default()
+            },
+        ] {
+            let mut stream = stream(bytes.as_slice(), SPOOL_LIMIT);
+            assert_eq!(layout(&mut stream, &limits, true), None);
+        }
     }
 
     #[test]
     fn a_live_input_is_read_only_as_far_as_it_decides() {
         let (moov, mdat) = (atom(b"moov", 100), atom(b"mdat", 500));
-        let late = [mdat, moov.clone()].concat();
         let limits = Limits::default();
-        assert_eq!(
-            seen(layout(&mut stream(Open(&late), SPOOL_LIMIT), &limits)),
-            Some((Reach::Held, 616, 616))
-        );
-        assert_eq!(
-            layout(&mut stream(Open(b"not media"), SPOOL_LIMIT), &limits),
-            None
-        );
+        let open = |bytes: &[u8], whole| {
+            seen(layout(
+                &mut stream(Open(bytes), SPOOL_LIMIT),
+                &limits,
+                whole,
+            ))
+        };
+        let late = [mdat.clone(), moov.clone()].concat();
+        assert_eq!(open(&late, true), Some((Reach::Held, 616)));
+        let early = [moov.clone(), mdat].concat();
+        assert_eq!(open(&early, false), Some((Reach::Held, 616)));
+        assert_eq!(open(b"not media", true), None);
         let declared = |size: u32| [size.to_be_bytes().as_slice(), b"mdat"].concat();
+        assert_eq!(open(&declared(u32::MAX), true), None);
+        let endless = [moov, declared(u32::MAX)].concat();
+        for whole in [true, false] {
+            assert_eq!(open(&endless, whole), Some((Reach::Forward, 4_294_967_403)));
+        }
+    }
+
+    #[test]
+    fn input_may_arrive_byte_by_byte() {
+        struct Bytes<'a>(&'a [u8]);
+        impl Read for Bytes<'_> {
+            fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+                let count = bytes.len().min(1);
+                self.0.read(&mut bytes[..count])
+            }
+        }
+        let bytes = [atom(b"moov", 100), atom(b"mdat", 500)].concat();
+        let mut slow = stream(Bytes(&bytes), SPOOL_LIMIT);
         assert_eq!(
-            layout(&mut stream(Open(&declared(u32::MAX)), SPOOL_LIMIT), &limits),
-            None
+            seen(layout(&mut slow, &Limits::default(), true)),
+            Some((Reach::Any, 616))
         );
-        let endless =
-            std::io::Cursor::new([moov, declared(u32::MAX)].concat()).chain(std::io::repeat(0));
-        let mut endless = stream(endless, SPOOL_LIMIT);
-        assert_eq!(
-            seen(layout(&mut endless, &limits)),
-            Some((Reach::Forward, 4_294_967_403, 2_097_260))
-        );
-        assert!(endless.len <= 65_536);
+        let mut stored = vec![0; bytes.len()];
+        let file = slow.file().unwrap();
+        file.rewind().unwrap();
+        file.read_exact(&mut stored).unwrap();
+        assert_eq!(stored, bytes);
     }
 
     #[test]

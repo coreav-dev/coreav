@@ -21,6 +21,10 @@ pub const ALWAYS_HELD: u64 = 32_768;
 /// What the first sample of every track of a file read forward may span.
 pub const FIRST_SAMPLES: u64 = 1 << 20;
 
+/// What must follow the first samples: the longest AC-3 or E-AC-3 frame,
+/// whose cut-off start `ffprobe` would report as an error.
+const FOLLOWING: usize = 4096;
+
 /// The samples `ffprobe` analyses at most, from the first one.
 const ANALYSED: u64 = 5_000_000;
 
@@ -103,15 +107,39 @@ pub(super) fn apply<S: Source>(
                 .all(|s| matches!(s.kind, StreamKind::Video | StreamKind::Audio)),
     )?;
     match reach {
-        Reach::Any | Reach::Held => Ok(()),
-        Reach::Forward => interleaved(movie, source, limits),
+        Reach::Any => Ok(()),
+        Reach::Held => sampled(movie, source, size, limits),
+        Reach::Forward => interleaved(movie, source, size, limits),
         Reach::Tables => without_samples(report, movie, source, size, limits),
     }
 }
 
+/// Requires that every track has a first sample among the first `size` bytes.
+fn sampled<S: Source>(
+    movie: &Movie,
+    source: &mut S,
+    size: u64,
+    limits: &Limits,
+) -> Result<(), Failure> {
+    for track in &movie.tracks {
+        let head = head(movie, track, &mut *source, limits).map_err(Failure::library)?;
+        require(head.first.is_some_and(|(offset, bytes)| {
+            offset
+                .checked_add(u64::from(bytes))
+                .is_some_and(|end| end <= size)
+        }))?;
+    }
+    Ok(())
+}
+
 /// Requires that reading in file order and in decode order meet the same
-/// samples early on.
-fn interleaved<S: Source>(movie: &Movie, source: &mut S, limits: &Limits) -> Result<(), Failure> {
+/// samples early on, and that the first ones have arrived.
+fn interleaved<S: Source>(
+    movie: &Movie,
+    source: &mut S,
+    size: u64,
+    limits: &Limits,
+) -> Result<(), Failure> {
     let mut placed: Vec<(u64, i128)> = Vec::new();
     let mut firsts = Vec::with_capacity(movie.tracks.len());
     let mut end = u64::MAX;
@@ -149,7 +177,17 @@ fn interleaved<S: Source>(movie: &Movie, source: &mut S, limits: &Limits) -> Res
         latest = latest.max(micros);
         require(latest - micros <= SKEW_MICROS)?;
     }
-    Ok(())
+    let settled = firsts
+        .iter()
+        .map(|(offset, bytes)| offset.saturating_add(u64::from(*bytes)))
+        .max()
+        .filter(|settled| *settled <= size)
+        .ok_or_else(unqualified)?;
+    let mut following = [0u8; FOLLOWING];
+    let more = usize::try_from(size - settled).map_or(FOLLOWING, |more| more.min(FOLLOWING));
+    source
+        .read_exact_at(settled, following.get_mut(..more).unwrap_or_default())
+        .map_err(Failure::library)
 }
 
 /// Replaces what only samples show in the entries of H.264 and AAC tracks.

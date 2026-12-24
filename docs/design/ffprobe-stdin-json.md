@@ -20,15 +20,15 @@ Measured with generated media through real pipes, on the pinned Linux and macOS 
 | Movie box after the samples, further away | Exit status 0 and a reduced answer: only what the movie box says. H.264 loses `profile`, `pix_fmt`, `chroma_location`, `field_order` and `bits_per_raw_sample`, its `level` is -99, and the colour entries that its parameter sets carry are absent. AAC loses `profile`. One error names the track stored first and its offset: `partial file` |
 | Text, zeros, no input at all, a cut-off movie box | Exit status 1 and an empty document |
 
-Without the samples, FFmpeg's H.264 decoder thread sometimes loses a race with the printing thread, and the same command then prints `is_avc` as `false` instead of `true`. CoreAV prints `true`, which is what the `avc1` sample entry means.
+Without the samples, FFmpeg's H.264 decoder thread sometimes loses a race with the printing thread, and the same command then prints what the decoder had not yet set: `is_avc` as `false`, and other values for `nal_length_size`, `extradata_size`, `mime_codec_string`, `sample_aspect_ratio` and `display_aspect_ratio`. CoreAV prints what the `avc1` sample entry and its configuration say.
 
 ## Media of any size
 
 `probe_stdin` walks the top-level boxes and reads no further than the next decision needs. It names the reach that the pipe gives `ffprobe`:
 
-- **Any**: the movie box is first and the file is shorter than 1 MiB. The input is read to its end, so a producer that keeps the pipe open delays the answer. Only the complete JSON document of formats and streams under `pipe:0` or `pipe:` uses this reach, with every track kind the file reader knows; other commands on such a file are held to the rules of **Held**.
-- **Forward**: the movie box is first and the media reaches past 1 MiB. Native when the first samples of all tracks lie within 1 MiB and, over the first 5 MB, storage order and decode order agree to within two seconds. The input is read to 2 MiB past the start of the media box, twice what the first samples may span.
-- **Held**: the movie box is last and ends within 32 KiB, which is below every measured cut-off. A redirected file under the name `-` has this reach at any size, because `ffprobe` can seek in it.
+- **Any**: the complete JSON document of formats and streams under `pipe:0` or `pipe:`, for a file shorter than 1 MiB whose movie box is first. The input is read to its end, so a producer that keeps the pipe open delays the answer. Every track kind that the file reader knows is native.
+- **Forward**: the movie box is first, for every other command and for longer files. Native when the first samples of all tracks lie within 1 MiB and, over the first 5 MB, storage order and decode order agree to within two seconds; stored in another order, a track's samples may arrive after `ffprobe` has stopped reading, and its answer then lacks their facts. CoreAV answers once the first samples and 4 KiB after them have arrived, which holds the longest AC-3 or E-AC-3 frame. The readers' look-ahead can ask for more, at most 1 MiB and between 4 KiB and 64 KiB in the files measured.
+- **Held**: the file ends within 32 KiB, which is below every measured cut-off, up to its movie box when that is last and up to its first media box otherwise. The order of the samples does not matter there. A redirected file under the name `-` has this reach at any size, because `ffprobe` can seek in it. The first sample of every track must lie inside that part.
 - **Tables**: the movie box is last and every track's first sample is more than 64 KiB before its end. Native for `avc1` H.264 without a `colr` or `fiel` box, and for AAC-LC whose configuration states that it has no spectral band replication. The entries that need samples are rebuilt from the movie box alone, and the `partial file` error is printed at `-v error` and above, without the memory address that FFmpeg puts in it.
 
 These go to the fallback:
@@ -44,11 +44,11 @@ These go to the fallback:
 
 Standard input is untrusted and may never end.
 
-- **Disk.** One private file, created exclusively with mode 0600 in the temporary directory and removed when the command ends. A process that is killed, or a directory that refuses the removal, leaves it behind. It holds at most 1 GiB. A movie box that starts later, or a full disk, selects the fallback; the bytes already read, including any that could not be stored, go to it first.
+- **Disk.** One private file, created exclusively with mode 0600 in the temporary directory. On Unix it loses its name before the first byte is read, so it goes with the process however that ends; elsewhere it is removed when the command ends, and a process that is killed leaves it behind. It holds at most 1 GiB. A movie box that starts later, or a full disk, selects the fallback; the bytes already read, including any that could not be stored, go to it first.
 - **Memory.** The input passes through one 64 KiB buffer. Parsing uses the existing container limits, a movie box may not exceed the table limit, and the answer is staged under the retained-byte limit before standard output is touched.
 - **Time.** A box that cannot lead to a native answer stops the walk at its header. The placement check reads at most 65,536 samples of the tables.
 
-A read error is terminal with exit status 3: the rest of the input is unknown, so no fallback runs. A redirected file under the name `-` is probed in place and rewound for the fallback. A descriptor that is already part-way through a file always goes to the fallback.
+A read error is terminal with exit status 3: the rest of the input is unknown, so no fallback runs. A non-blocking descriptor that has nothing to read yet is not an error: CoreAV waits for it, both here and while it passes input on to the fallback. A redirected file under the name `-` is probed in place and rewound for the fallback. A descriptor that is already part-way through a file always goes to the fallback.
 
 ## Replay
 
@@ -62,4 +62,4 @@ Input that was read to its end is handed over as a file under `pipe:0` and `pipe
 
 ## Verification
 
-`scripts/ffprobe_stdin_check.py` runs in CI against the pinned FFmpeg. It generates every layout above, compares exact standard output, exit status and errors under each name with several writers and selections, and requires a refusal and a byte-identical replay for the rest. It also covers rearranged chunks, sockets, redirected and part-read files, a producer that stays open, a full disk, a read error, an unusable temporary directory and cleanup. Unit tests cover the box walk, how far it reads and the spool's limit.
+`scripts/ffprobe_stdin_check.py` runs in CI against the pinned FFmpeg. It generates every layout above, compares exact standard output, exit status and errors under each name with several writers and selections, and requires a refusal and a byte-identical replay for the rest. It also covers rearranged chunks, samples outside the first media box, sockets, non-blocking input, redirected and part-read files, a producer that stays open, a full disk, a read error, an unusable temporary directory and a killed command. Unit tests cover the box walk, how far it reads and the spool's limit.
