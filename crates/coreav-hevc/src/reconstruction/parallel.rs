@@ -711,6 +711,7 @@ impl Frame {
             Err(Error::Limit(_)) => return Ok(None),
             Err(error) => return Err(error),
         };
+        self.clear_cells(ranges.len() - 1..ranges.len())?;
         let next = AtomicUsize::new(0);
         self.workers = std::thread::scope(|scope| {
             let mut started = 1;

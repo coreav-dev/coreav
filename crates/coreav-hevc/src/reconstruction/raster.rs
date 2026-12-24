@@ -101,7 +101,6 @@ impl Producer {
                 || frame.stats != IntraStats::default()
                 || frame.inter_stats != InterStats::default()
                 || frame.filter_ctus.iter().any(|ctu| ctu.seen)
-                || frame.cells.iter().any(|cell| cell.reconstructed() != 0)
                 || frame.planes[0].len() != width * height
                 || frame.planes[1].len() != width / 2 * (height / 2)
                 || frame.planes[2].len() != frame.planes[1].len()

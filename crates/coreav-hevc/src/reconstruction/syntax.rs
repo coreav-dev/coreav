@@ -651,7 +651,13 @@ impl Frame {
             &ranges,
             0..ranges.len(),
             remaining,
-            |frame, slice, cabac| frame.decode_ctu_references(&input, dpb, slice, cabac),
+            |frame, slice, cabac| {
+                if !input.pps.tiles && frame.next_ctu.is_multiple_of(input.layout.width) {
+                    let below = (frame.next_ctu / input.layout.width) as usize + 1;
+                    frame.clear_cells(below..below + 1)?;
+                }
+                frame.decode_ctu_references(&input, dpb, slice, cabac)
+            },
         )?;
         Ok(prior_peak)
     }
@@ -1151,9 +1157,10 @@ impl Walker<'_, '_, '_> {
         });
         let side = area.side();
         for row in self.cells_mut([area.x, area.y], [side, side])? {
-            if row
-                .iter()
-                .any(|cell| cell.slice() != 0 || cell.reconstructed() != 0)
+            if cfg!(debug_assertions)
+                && row
+                    .iter()
+                    .any(|cell| cell.slice() != 0 || cell.reconstructed() != 0)
             {
                 return Err(Error::InvalidData("intra_cu_overlap"));
             }
@@ -1765,7 +1772,7 @@ impl Walker<'_, '_, '_> {
         for (row, line) in self.cells_mut([area.x, area.y], [side, side])?.enumerate() {
             let above = marks(u8::from(row == 0) << 1);
             for cell in line.iter_mut() {
-                if !cell.lacks_samples(slice, mask) {
+                if cfg!(debug_assertions) && !cell.lacks_samples(slice, mask) {
                     return Err(Error::InvalidData("intra_reconstruction_overlap"));
                 }
                 cell.mark(above);
@@ -5843,6 +5850,65 @@ mod tests {
         frame.decode(inputs[0], &mut budget, 0, usize::MAX)?;
         assert_eq!(budget, serial_budget);
         assert_same_tiles(&frame, &serial);
+        Ok(())
+    }
+
+    #[test]
+    fn cells_of_a_reused_picture_are_empty_before_anything_reads_them() -> Result<()> {
+        let stale = Cell::from(Fields {
+            mode: Some(IntraMode::new(34)?),
+            motion: None,
+            skipped: true,
+            luma_residual: true,
+            depth: 3,
+            reconstructed: 7,
+            qp: 40,
+            slice: 1,
+            edges: 3,
+            transform_edges: 3,
+            protected: true,
+        });
+        let reused = |input: &SliceInput<'_>| {
+            let mut spare = super::super::RetainedPicture::for_test(9, input.picture, None);
+            spare.cells.fill(stale);
+            Frame::allocate(input, None, 0, usize::MAX, None, Some(spare))
+        };
+        let row = |frame: &Frame, y: usize, columns: Range<usize>| {
+            frame.cells[y / 4 * 12..][columns.start / 4..columns.end / 4]
+                .iter()
+                .map(|cell| (cell.slice(), cell.reconstructed()))
+                .collect::<Vec<_>>()
+        };
+        let starts = [[0x86, 0x80], [0x8b, 0x80], [0x91, 0x80]];
+
+        let tall = fixture(48, 64, 8, true, 1)?;
+        let mut rbsp = vec![0x80];
+        rbsp.extend(pcm_body(&starts, [0xfe, 0x80], &[34; 3])?);
+        let original = escaped(&rbsp);
+        let input = tall.input(segment(&rbsp, &original, &[]));
+        let mut frame = reused(&input)?;
+        frame.decode(input, &mut 10_000_000, 0, usize::MAX)?;
+        assert_eq!(frame.next_ctu, 3);
+        for y in (16..64).step_by(4) {
+            let expected = if y < 32 { (0, 0) } else { (1, 7) };
+            assert_eq!(row(&frame, y, 0..48), [expected; 12], "{y}");
+        }
+
+        let (_, mut rbsp, mut lengths) = cached_wavefront(93, 8, 8)?;
+        lengths.truncate(3);
+        rbsp.truncate(1 + lengths.iter().sum::<u64>() as usize);
+        rbsp.extend(pcm_body(&[[0xa6, 0x80]], [0xfe, 0x80], &[93])?);
+        let original = escaped(&rbsp);
+        let input = tall.input(segment(&rbsp, &original, &lengths));
+        for threads in core::iter::once(1).chain([4; 32]) {
+            let mut frame = reused(&input)?;
+            let mut budget = 10_000_000;
+            frame.decode_common(input, None, &mut budget, 0, usize::MAX, threads, None)?;
+            assert_eq!((frame.workers, frame.next_ctu), (threads, 10));
+            for y in (48..64).step_by(4) {
+                assert_eq!(row(&frame, y, 16..48), [(0, 0); 8], "{threads} {y}");
+            }
+        }
         Ok(())
     }
 
