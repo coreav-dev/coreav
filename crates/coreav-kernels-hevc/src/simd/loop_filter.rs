@@ -229,7 +229,9 @@ unsafe fn band(
                 _mm256_max_epi16(_mm256_add_epi16(original, offset), _mm256_setzero_si256()),
                 maximum,
             );
-            changed = tally(changed, original, value, count);
+            if cfg!(debug_assertions) {
+                changed = tally(changed, original, value, count);
+            }
             unsafe { store(output, count, value) };
             x += count;
         }
@@ -277,7 +279,9 @@ unsafe fn edge(
                 _mm256_max_epi16(_mm256_add_epi16(original, offset), _mm256_setzero_si256()),
                 maximum,
             );
-            changed = tally(changed, original, value, count);
+            if cfg!(debug_assertions) {
+                changed = tally(changed, original, value, count);
+            }
             unsafe { store(block.output.add(at), count, value) };
             x += count;
         }

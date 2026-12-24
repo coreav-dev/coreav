@@ -292,10 +292,12 @@ unsafe fn luma<const VERTICAL: bool>(
                 }
             }
         }
-        let counts = differences([before[1], before[2], before[3]], after);
-        for (segment, count) in pair.segments.into_iter().zip(counts) {
-            if let Some(total) = changed.get_mut(usize::from(segment.strength.value())) {
-                *total += count;
+        if cfg!(debug_assertions) {
+            let counts = differences([before[1], before[2], before[3]], after);
+            for (segment, count) in pair.segments.into_iter().zip(counts) {
+                if let Some(total) = changed.get_mut(usize::from(segment.strength.value())) {
+                    *total += count;
+                }
             }
         }
     }
@@ -482,8 +484,10 @@ unsafe fn chroma<const VERTICAL: bool>(
         } else {
             unsafe { store_sides(at.add(stride), at.add(2 * stride), pair.both, value) };
         }
-        let [first, second] = differences([center], [value]);
-        changed += first + second;
+        if cfg!(debug_assertions) {
+            let [first, second] = differences([center], [value]);
+            changed += first + second;
+        }
     }
     Ok(changed)
 }

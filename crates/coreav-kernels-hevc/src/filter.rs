@@ -433,7 +433,7 @@ fn filter_run<const TAPS: usize>(
             for (offset, target) in row.iter_mut().take(length).enumerate() {
                 let [row, column] = place(line, offset);
                 if let Some(&value) = result.get(row).and_then(|row| row.get(column)) {
-                    *total += u64::from(*target != value);
+                    *total += u64::from(cfg!(debug_assertions) && *target != value);
                     *target = value;
                 }
             }
@@ -447,7 +447,8 @@ fn filter_run<const TAPS: usize>(
 /// `samples` starts four samples before the first boundary: segment `i` covers columns
 /// `8 * i..8 * i + 8` of four lines on a vertical axis, and columns `4 * i..4 * i + 4`
 /// of eight lines on a horizontal one. An out-of-range sample in an active segment
-/// refuses the run; segments already filtered stay written.
+/// refuses the run; segments already filtered stay written. Without debug assertions the
+/// counts are zero.
 pub fn deblock_luma_run(
     depth: BitDepth,
     samples: &mut [u16],
@@ -484,7 +485,7 @@ pub fn deblock_luma_run_scalar(
 ///
 /// `samples` starts two samples before the first boundary: segment `i` covers columns
 /// `8 * i..8 * i + 4` of four lines on a vertical axis, and columns `4 * i..4 * i + 4`
-/// of four lines on a horizontal one. Refusals follow [`deblock_luma_run`].
+/// of four lines on a horizontal one. Refusals and counts follow [`deblock_luma_run`].
 pub fn deblock_chroma_run(
     depth: BitDepth,
     samples: &mut [u16],
@@ -587,7 +588,8 @@ impl SaoBand {
         })
     }
 
-    /// Filters an in-place row and returns its changed-sample count.
+    /// Filters an in-place row and returns its changed-sample count, or zero without debug
+    /// assertions.
     /// Every sample is validated before any output is written.
     pub fn apply(self, samples: &mut [u16]) -> Result<u64, Error> {
         if crate::domain::exceeds(samples, self.depth.max_sample()) {
@@ -597,7 +599,8 @@ impl SaoBand {
         self.apply_rows(samples, samples.len(), size)
     }
 
-    /// Filters `[width, height]` samples in place and returns the changed-sample count.
+    /// Filters `[width, height]` samples in place and returns the changed-sample count, or zero
+    /// without debug assertions.
     /// An out-of-range sample refuses the block, whose samples are then unspecified.
     pub fn apply_rows(
         self,
@@ -645,7 +648,7 @@ impl SaoBand {
                 if let Some(&offset) = self.offsets.get(usize::from(index)) {
                     *sample = self.depth.clip(i64::from(original) + i64::from(offset));
                 }
-                changed += u64::from(original != *sample);
+                changed += u64::from(cfg!(debug_assertions) && original != *sample);
             }
         }
         Ok(changed)
@@ -729,7 +732,7 @@ impl SaoEdge {
                 _ => self.offsets[3],
             };
             *destination = self.depth.clip(i64::from(sample) + i64::from(offset));
-            changed += u64::from(sample != *destination);
+            changed += u64::from(cfg!(debug_assertions) && sample != *destination);
         }
         Ok(changed)
     }
@@ -737,8 +740,8 @@ impl SaoEdge {
     /// Filters `[width, height]` samples from `source`, starting at `start`, into `output`.
     ///
     /// Both buffers use `stride`, and the two neighbours of each sample lie `neighbour`
-    /// samples before and after it. Returns the changed-sample count. An out-of-range
-    /// sample refuses the block, whose output is then unspecified.
+    /// samples before and after it. Returns the changed-sample count, or zero without debug
+    /// assertions. An out-of-range sample refuses the block, whose output is then unspecified.
     pub fn apply_rows(
         self,
         source: &[u16],
