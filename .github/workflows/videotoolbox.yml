@@ -78,7 +78,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
         with:
-          toolchain: stable
+          toolchain: 1.101.0
       - name: Test tooling without judged inputs
         run: python3 -m unittest discover -s scripts/encoders/macos -p 'test_*.py' -v
       - name: Test native ownership and raw evidence helpers
@@ -136,7 +136,7 @@ jobs:
           path: captures/
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
         with:
-          toolchain: stable
+          toolchain: 1.101.0
       - name: Build the independent Rust decoder and error calculator
         run: cargo build --locked --manifest-path crates/coreav-backend-apple/Cargo.toml --profile dist --example videotoolbox
       - uses: ./.github/actions/ci-check-tool

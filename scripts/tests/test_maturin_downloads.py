@@ -9,11 +9,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[2]
+CHANNEL = tomllib.loads((ROOT / 'rust-toolchain.toml').read_text())['toolchain']['channel']
 PLATFORMS = ('linux-x86_64', 'linux-arm64', 'macos-arm64')
 BUILD_ARGS = ['--profile', 'dist', '--locked', '--out', 'dist',
               '--manifest-path', 'crates/coreav-py/Cargo.toml']
@@ -197,8 +199,9 @@ elif name == 'docker':
                 self.assertIn('/opt/python/cp39-cp39/bin', env['PATH'])
                 self.assertIn('/opt/python/cp312-cp312/bin', env['PATH'])
                 rustup = [row['args'] for row in self.events('rustup')]
-                self.assertIn(['update', '--no-self-update', 'stable'], rustup)
-                self.assertIn(['override', 'set', 'stable'], rustup)
+                self.assertIn(['update', '--no-self-update', CHANNEL], rustup)
+                self.assertIn(['override', 'set', CHANNEL], rustup)
+                self.assertEqual([args for args in rustup if 'stable' in args], [])
                 self.assertIn(['component', 'add', 'llvm-tools-preview'], rustup)
                 self.assertIn(['target', 'add', target], rustup)
                 self.assertEqual([r['args'] for r in self.events('python3') if r['args'][:2] == ['-m', 'pip']],
@@ -220,7 +223,7 @@ elif name == 'docker':
                                  '/custom/xcode' if custom else '/Applications/Xcode.app/Contents/Developer')
                 self.assertEqual(built[0]['env']['SDKROOT'], '/custom/sdk' if custom else
                                  '/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk')
-                self.assertIn(['target', 'add', '--toolchain', 'stable', 'aarch64-apple-darwin'],
+                self.assertIn(['target', 'add', '--toolchain', CHANNEL, 'aarch64-apple-darwin'],
                               [row['args'] for row in self.events('rustup')])
 
     def test_unsupported_platform_fails_without_download(self):

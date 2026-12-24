@@ -79,7 +79,7 @@ jobs:
           done
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249
         with:
-          toolchain: stable
+          toolchain: 1.101.0
       - name: Build and test explicit decoder arms
         run: |
           set -euo pipefail

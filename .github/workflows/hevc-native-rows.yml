@@ -77,7 +77,7 @@ jobs:
           PY
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249
         with:
-          toolchain: stable
+          toolchain: 1.101.0
       - name: Check the actual native driver before release building
         run: |
           set -euo pipefail

@@ -51,7 +51,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
         with:
-          toolchain: stable
+          toolchain: 1.101.0
       - name: Test the MediaInfo oracle tool on JSON snapshots
         env:
           PYTHONDONTWRITEBYTECODE: '1'

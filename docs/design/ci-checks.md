@@ -132,6 +132,15 @@ if it is one, so YAML 1.1's boolean keys (`on`, `yes`), merge keys and
 duplicate keys hide no step. A file that is not one readable YAML
 document, an alias that names no anchor and a `uses` value that is not a
 string fail.
+
+It also holds the Rust version in one place. `rust-toolchain.toml` names
+one release, not `stable`, so a new release with a new Clippy lint cannot
+fail a pull request that did not touch the code. Each step that installs
+Rust repeats that version, because cargo follows the file: a step that
+installed another one would give its targets to a compiler the job does not
+use. The check fails when the two differ, and `OTHER_TOOLCHAINS` in the
+script lists the jobs that need another version.
+
 The same `deny.yml` job runs actionlint (a pinned release, shellcheck and
 pyflakes off) over the workflows, so an expression that names a context
 GitHub does not offer where it stands, such as `runner` in a job's `env:`,

@@ -180,7 +180,7 @@ The guard is the `bench-guard` job of `.github/workflows/ci.yml`, run by
   or `main` points at the runner image (a new C library): the baseline needs
   updating, not the code.
 - **Pinned tools:** the job builds with a pinned Rust release (overriding
-  `rust-toolchain.toml`'s `stable`), so counts move with the code and not
+  `rust-toolchain.toml`'s version), so counts move with the code and not
   with each compiler release; the baseline records the `rustc` and
   Valgrind versions, and the guard reports a difference. Moving to a new
   compiler is a pull request that changes the pin and the baseline
