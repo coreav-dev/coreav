@@ -113,6 +113,7 @@ A band more than 60 dB below the frame's loudest does not count, here or in the 
 | Intensity stereo | From the requested bit rate, not the packet's, less 80 bits a frame | Table 66 |
 
 - **Tonality.** In a band of more than 8 coefficients (5.3.7), each magnitude is scaled so that their mean square is 1 and compared with 0.319, the lowest quartile of a normal distribution's magnitude. Noise leaves a quarter of the coefficients below it, and a tone most of them. The tonality is that share less a quarter, averaged over the bands by width. Two measured thresholds separate spreading 3, 2 and 1. Spreading 0 is used only if it wins on the tuning set.
+- **Width at low rates.** Bands that get no bits are folded from one mid channel. At 64 kbit/s stereo, sound of opposite phase in the two channels therefore comes back in phase above 12 kHz, where libopus keeps it up to 15.6 kHz. From 128 kbit/s it keeps its phase up to 20 kHz.
 - **Trim.** The tilt is the least-squares slope of the bands' energies. The correlation is the mean of `l · r` over the first 8 bands, or 0 if that is negative. Each is multiplied by a measured scale and cut to its range.
 
 ### Pitch pre-filter
