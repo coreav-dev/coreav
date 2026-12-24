@@ -680,6 +680,11 @@ impl Overlap {
         }
     }
 
+    /// The frame length it is of.
+    pub(crate) fn frame_length(&self) -> usize {
+        self.samples.len()
+    }
+
     /// The state after a reset: silence, the sine shape.
     pub(crate) fn reset(&mut self) {
         self.samples.iter_mut().for_each(|s| *s = 0.0);

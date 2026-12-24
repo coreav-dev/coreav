@@ -1,12 +1,17 @@
 use super::Avx2;
 use crate::{BitDepth, Error, Rect, RectMut, domain::check_rectangle};
 use core::arch::x86_64::*;
+use core::mem::MaybeUninit;
 
 const WIDTH: usize = 64;
 const TAPS: usize = 8;
+const BAND: usize = 32;
+
+/// Interleaved rows of the first stage, as many as one band of output rows needs.
+type Held = [[__m256i; 2]; BAND + TAPS - 2];
 
 pub(crate) const BLOCK_SCRATCH_BYTES: usize =
-    core::mem::size_of::<[__m256i; TAPS]>() + 2 * core::mem::size_of::<[__m256i; TAPS / 2]>();
+    core::mem::size_of::<Held>() + 2 * core::mem::size_of::<[__m256i; TAPS]>();
 
 pub(crate) enum Block<'a> {
     Predictor(RectMut<'a, i32>),
@@ -57,6 +62,21 @@ impl<'a> Source<'a> {
     }
 
     #[inline]
+    fn at(self, y: usize, x: usize) -> *const u16 {
+        self.data.as_ptr().wrapping_add(y * self.stride + x)
+    }
+
+    /// A row on its own.
+    #[inline]
+    fn row(self, y: usize) -> Self {
+        Self {
+            data: self.data.get(y * self.stride..).unwrap_or(&[]),
+            rows: 1,
+            ..self
+        }
+    }
+
+    #[inline]
     fn iter(self) -> impl Iterator<Item = &'a [u16]> {
         self.data
             .chunks(self.stride)
@@ -74,16 +94,14 @@ impl Avx2 {
     /// Asks for the cache lines of a block before filtering starts to wait for them one by one.
     #[inline(always)]
     pub(crate) fn prefetch(self, source: Source<'_>) {
-        let fetch = |at: usize| {
-            let line = source.data.as_ptr().wrapping_add(at);
-            unsafe { _mm_prefetch::<_MM_HINT_T0>(line.cast()) };
-        };
-        for row in 0..source.rows {
-            let start = row * source.stride;
-            for x in (0..source.width - 1).step_by(32) {
-                fetch(start + x);
+        let last = source.width - 1;
+        for y in 0..source.rows {
+            let mut x = 0;
+            while x < last {
+                unsafe { _mm_prefetch::<_MM_HINT_T0>(source.at(y, x).cast()) };
+                x += 32;
             }
-            fetch(start + source.width - 1);
+            unsafe { _mm_prefetch::<_MM_HINT_T0>(source.at(y, last).cast()) };
         }
     }
 
@@ -96,8 +114,6 @@ impl Avx2 {
         depth: BitDepth,
         output: Block<'_>,
     ) -> Result<(), Error> {
-        let first_shift = depth.bits() - 8;
-        let internal_shift = 14 - depth.bits();
         let (width, height) = match &output {
             Block::Predictor(output) => (output.width, output.height),
             Block::Samples(output) => (output.width, output.height),
@@ -109,52 +125,38 @@ impl Avx2 {
                 (output.width, output.height)
             }
         };
-        if !matches!(x_filter.len(), 0 | 4 | 8)
-            || !matches!(y_filter.len(), 0 | 4 | 8)
-            || !(4..=6).contains(&internal_shift)
-            || first_shift != 6 - internal_shift
+        let taps = x_filter.len().max(y_filter.len());
+        if !matches!(taps, 0 | 4 | 8)
+            || [x_filter, y_filter]
+                .iter()
+                .any(|v| v.len() % taps.max(1) != 0)
             || width > WIDTH
-        {
-            return Err(Error::Buffer);
-        }
-        if source.width != width + x_filter.len().saturating_sub(1)
+            || source.width != width + x_filter.len().saturating_sub(1)
             || source.rows != height + y_filter.len().saturating_sub(1)
         {
             return Err(Error::Buffer);
         }
-        let taps = Taps {
-            x: pairs(x_filter),
-            x_pairs: x_filter.len() / 2,
-            y: pairs(y_filter),
-            y_pairs: y_filter.len() / 2,
-            first_shift,
-            internal_shift,
-        };
-        let maximum = i32::from(depth.max_sample());
+        let filters = [x_filter, y_filter];
         match output {
-            Block::Predictor(output) => {
-                let out = Out::new(output, internal_shift, maximum);
-                unsafe { block(source, taps, out) };
-            }
+            Block::Predictor(output) => unsafe { block(source, filters, Out::new(output, depth)) },
             Block::Samples(output) => {
-                let out = Out::new(output, internal_shift, maximum);
-                unsafe { block(source, taps, out) };
+                let out = Out::new(output, depth);
+                out.prefetch();
+                unsafe { block(source, filters, out) };
             }
-            Block::First(output) => {
-                let out = Out::new(output, internal_shift, maximum);
-                unsafe { block(source, taps, out) };
-            }
+            Block::First(output) => unsafe { block(source, filters, Out::new(output, depth)) },
             Block::Second(output, first) => {
                 let out = Out {
                     data: output.data.as_mut_ptr().cast::<Averaged>(),
                     stride: output.stride,
                     width,
-                    shift: internal_shift,
-                    maximum,
+                    height,
+                    depth,
                     first: first.data.as_ptr(),
                     first_stride: first.stride,
                 };
-                unsafe { block(source, taps, out) };
+                out.prefetch();
+                unsafe { block(source, filters, out) };
             }
         }
         Ok(())
@@ -194,37 +196,6 @@ unsafe fn exceeds(source: Source<'_>, maximum: u16) -> bool {
         || tail > maximum
 }
 
-#[derive(Clone, Copy)]
-struct Taps {
-    x: [i32; 4],
-    x_pairs: usize,
-    y: [i32; 4],
-    y_pairs: usize,
-    first_shift: u8,
-    internal_shift: u8,
-}
-
-impl Taps {
-    /// The shifts after a horizontal filter with `X` pairs of taps and after a vertical one.
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    fn shifts<const X: usize>(self) -> (__m128i, __m128i) {
-        let first = _mm_cvtsi32_si128(i32::from(self.first_shift));
-        let second = if X == 0 { first } else { _mm_cvtsi32_si128(6) };
-        (first, second)
-    }
-}
-
-fn pairs(filter: &[i32]) -> [i32; 4] {
-    let mut packed = [0; 4];
-    for (value, pair) in packed.iter_mut().zip(filter.chunks_exact(2)) {
-        if let [low, high] = *pair {
-            *value = ((low as u32 & 0xffff) | ((high as u32 & 0xffff) << 16)) as i32;
-        }
-    }
-    packed
-}
-
 enum Kind {
     Predictor,
     Samples,
@@ -262,405 +233,402 @@ struct Out<E> {
     data: *mut E,
     stride: usize,
     width: usize,
-    shift: u8,
-    maximum: i32,
+    height: usize,
+    depth: BitDepth,
     first: *const i16,
     first_stride: usize,
 }
 
 impl<E: Element> Out<E> {
-    fn new(output: RectMut<'_, E>, shift: u8, maximum: i32) -> Self {
+    fn new(output: RectMut<'_, E>, depth: BitDepth) -> Self {
         Self {
             data: output.data.as_mut_ptr(),
             stride: output.stride,
             width: output.width,
-            shift,
-            maximum,
+            height: output.height,
+            depth,
             first: core::ptr::null(),
             first_stride: 0,
         }
     }
 
+    /// A row on its own.
     #[inline]
-    fn first(self, y: usize, x: usize) -> *const i16 {
-        self.first.wrapping_add(y * self.first_stride + x)
-    }
-
-    /// Averages two predictors that are both short of `BIAS`. A saturated sum is outside the
-    /// sample range on the same side as the exact one.
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    unsafe fn average16(self, a: __m256i, b: __m256i) -> __m256i {
-        let count = _mm_cvtsi32_si128(i32::from(self.shift) + 1);
-        let sum = _mm256_adds_epi16(_mm256_adds_epi16(a, b), _mm256_set1_epi16(1 << self.shift));
-        let bias = _mm256_set1_epi16(((2 * BIAS) >> (self.shift + 1)) as i16);
-        let value = _mm256_add_epi16(_mm256_sra_epi16(sum, count), bias);
-        let maximum = _mm256_set1_epi16(self.maximum as i16);
-        _mm256_min_epi16(_mm256_max_epi16(value, _mm256_setzero_si256()), maximum)
-    }
-
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    unsafe fn average8(self, a: __m128i, b: __m128i) -> __m128i {
-        let (a, b) = (_mm256_castsi128_si256(a), _mm256_castsi128_si256(b));
-        _mm256_castsi256_si128(unsafe { self.average16(a, b) })
-    }
-
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    unsafe fn finish8(self, values: __m256i) -> __m256i {
-        let rounded = _mm256_add_epi32(values, _mm256_set1_epi32(1 << (self.shift - 1)));
-        let shifted = _mm256_sra_epi32(rounded, _mm_cvtsi32_si128(i32::from(self.shift)));
-        _mm256_min_epi32(
-            _mm256_max_epi32(shifted, _mm256_setzero_si256()),
-            _mm256_set1_epi32(self.maximum),
-        )
-    }
-
-    /// Stores sixteen values whose halves are interleaved by 128-bit lane, as unpacking leaves them.
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    unsafe fn sixteen(self, y: usize, x: usize, low: __m256i, high: __m256i) {
-        let at = self.data.wrapping_add(y * self.stride + x);
-        let bias = _mm256_set1_epi32(BIAS);
-        let packed = _mm256_packs_epi32(_mm256_sub_epi32(low, bias), _mm256_sub_epi32(high, bias));
-        match E::KIND {
-            Kind::Predictor => unsafe {
-                self.eight(y, x, _mm256_permute2x128_si256::<0x20>(low, high));
-                self.eight(y, x + 8, _mm256_permute2x128_si256::<0x31>(low, high));
-            },
-            Kind::Samples => {
-                let (low, high) = unsafe { (self.finish8(low), self.finish8(high)) };
-                unsafe { _mm256_storeu_si256(at.cast(), _mm256_packus_epi32(low, high)) };
-            }
-            Kind::First => unsafe { _mm256_storeu_si256(at.cast(), packed) },
-            Kind::Second => unsafe {
-                let first = _mm256_loadu_si256(self.first(y, x).cast());
-                _mm256_storeu_si256(at.cast(), self.average16(first, packed));
-            },
+    fn row(self, y: usize) -> Self {
+        Self {
+            data: self.at(y, 0),
+            height: 1,
+            first: self.first.wrapping_add(y * self.first_stride),
+            ..self
         }
+    }
+
+    /// Asks for the cache lines of the output, to write them, before the filter needs them.
+    #[inline(always)]
+    fn prefetch(self) {
+        let last = self.width - 1;
+        for y in 0..self.height {
+            let mut x = 0;
+            while x < last {
+                unsafe { _mm_prefetch::<_MM_HINT_ET0>(self.at(y, x).cast()) };
+                x += 32;
+            }
+            unsafe { _mm_prefetch::<_MM_HINT_ET0>(self.at(y, last).cast()) };
+        }
+    }
+
+    /// The bits that a predictor has beyond a sample.
+    #[inline]
+    fn shift(self) -> u8 {
+        14 - self.depth.bits()
+    }
+
+    #[inline]
+    fn at(self, y: usize, x: usize) -> *mut E {
+        self.data.wrapping_add(y * self.stride + x)
+    }
+
+    /// Averages held predictors and others that are both short of `BIAS`. A saturated sum is
+    /// outside the sample range on the same side as the exact one.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn average<const W: usize>(self, y: usize, x: usize, values: __m256i) -> __m256i {
+        let first = self.first.wrapping_add(y * self.first_stride + x);
+        let first = unsafe { load::<W>(first.cast()) };
+        let shift = self.shift() + 1;
+        let rounding = _mm256_set1_epi16(1 << (shift - 1));
+        let sum = _mm256_adds_epi16(_mm256_adds_epi16(first, values), rounding);
+        let value = _mm256_sra_epi16(sum, _mm_cvtsi32_si128(i32::from(shift)));
+        let bias = _mm256_set1_epi16(((2 * BIAS) >> shift) as i16);
+        self.clamp(_mm256_add_epi16(value, bias))
     }
 
     #[inline]
     #[target_feature(enable = "avx2")]
-    unsafe fn eight(self, y: usize, x: usize, values: __m256i) {
-        let at = self.data.wrapping_add(y * self.stride + x);
-        let biased = _mm256_sub_epi32(values, _mm256_set1_epi32(BIAS));
-        let biased = _mm256_permute4x64_epi64::<0x08>(_mm256_packs_epi32(biased, biased));
-        let biased = _mm256_castsi256_si128(biased);
-        match E::KIND {
-            Kind::Predictor => unsafe { _mm256_storeu_si256(at.cast(), values) },
-            Kind::Samples => {
-                let values = unsafe { self.finish8(values) };
-                let packed = _mm256_permute4x64_epi64::<0x08>(_mm256_packus_epi32(values, values));
-                unsafe { _mm_storeu_si128(at.cast(), _mm256_castsi256_si128(packed)) };
-            }
-            Kind::First => unsafe { _mm_storeu_si128(at.cast(), biased) },
-            Kind::Second => unsafe {
-                let first = _mm_loadu_si128(self.first(y, x).cast());
-                _mm_storeu_si128(at.cast(), self.average8(first, biased));
-            },
-        }
+    fn clamp(self, values: __m256i) -> __m256i {
+        let maximum = _mm256_set1_epi16(self.depth.max_sample() as i16);
+        _mm256_min_epi16(_mm256_max_epi16(values, _mm256_setzero_si256()), maximum)
     }
 
+    /// Stores `W` predictors that fit `i16`.
     #[inline]
     #[target_feature(enable = "avx2")]
-    unsafe fn four(self, y: usize, x: usize, values: __m128i) {
-        let at = self.data.wrapping_add(y * self.stride + x);
-        let biased = _mm_sub_epi32(values, _mm_set1_epi32(BIAS));
-        let biased = _mm_packs_epi32(biased, biased);
-        match E::KIND {
-            Kind::Predictor => unsafe { _mm_storeu_si128(at.cast(), values) },
-            Kind::Samples => {
-                let values = unsafe { self.finish8(_mm256_castsi128_si256(values)) };
-                let values = _mm256_castsi256_si128(values);
-                unsafe { _mm_storel_epi64(at.cast(), _mm_packus_epi32(values, values)) };
-            }
-            Kind::First => unsafe { _mm_storel_epi64(at.cast(), biased) },
-            Kind::Second => unsafe {
-                let first = _mm_loadl_epi64(self.first(y, x).cast());
-                _mm_storel_epi64(at.cast(), self.average8(first, biased));
-            },
-        }
-    }
-
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    unsafe fn one(self, y: usize, x: usize, value: i32) {
-        let at = self.data.wrapping_add(y * self.stride + x);
-        match E::KIND {
-            Kind::Predictor => unsafe { at.cast::<i32>().write(value) },
-            Kind::Samples => {
-                let value = (value + (1 << (self.shift - 1))) >> self.shift;
-                unsafe { at.cast::<u16>().write(value.clamp(0, self.maximum) as u16) };
-            }
-            Kind::First => unsafe { at.cast::<i16>().write((value - BIAS) as i16) },
-            Kind::Second => {
-                let first = i32::from(unsafe { self.first(y, x).read() }) + BIAS;
-                let value = (first + value + (1 << self.shift)) >> (self.shift + 1);
-                unsafe { at.cast::<u16>().write(value.clamp(0, self.maximum) as u16) };
-            }
-        }
-    }
-}
-
-#[target_feature(enable = "avx2")]
-unsafe fn block<E: Element>(source: Source<'_>, taps: Taps, out: Out<E>) {
-    match (taps.x_pairs, taps.y_pairs) {
-        (0, 0) => {
-            for (y, row) in source.iter().enumerate() {
-                unsafe { copy_row(row, out, y, taps.internal_shift) };
-            }
-        }
-        (2, 0) => unsafe { filter::<E, 2, 0>(source, taps, out) },
-        (4, 0) => unsafe { filter::<E, 4, 0>(source, taps, out) },
-        (0, 2) => unsafe { filter::<E, 0, 2>(source, taps, out) },
-        (0, 4) => unsafe { filter::<E, 0, 4>(source, taps, out) },
-        (2, 2) => unsafe { filter::<E, 2, 2>(source, taps, out) },
-        (2, 4) => unsafe { filter::<E, 2, 4>(source, taps, out) },
-        (4, 2) => unsafe { filter::<E, 4, 2>(source, taps, out) },
-        _ => unsafe { filter::<E, 4, 4>(source, taps, out) },
-    }
-}
-
-/// Filters a block in columns of 16, 8, 4 and 1 samples, each from the first row to the last,
-/// with `X` pairs of horizontal taps and `Y` pairs of vertical taps.
-#[target_feature(enable = "avx2")]
-unsafe fn filter<E: Element, const X: usize, const Y: usize>(
-    source: Source<'_>,
-    taps: Taps,
-    out: Out<E>,
-) {
-    let mut x = 0;
-    while x + 16 <= out.width {
-        unsafe { column16::<E, X, Y>(source, taps, out, x) };
-        x += 16;
-    }
-    if x + 8 <= out.width {
-        unsafe { column8::<E, X, Y, true>(source, taps, out, x) };
-        x += 8;
-    }
-    if x + 4 <= out.width {
-        unsafe { column8::<E, X, Y, false>(source, taps, out, x) };
-        x += 4;
-    }
-    for x in x..out.width {
-        unsafe { column1::<E, X, Y>(source, taps, out, x) };
-    }
-}
-
-#[target_feature(enable = "avx2")]
-unsafe fn column16<E: Element, const X: usize, const Y: usize>(
-    source: Source<'_>,
-    taps: Taps,
-    out: Out<E>,
-    x: usize,
-) {
-    let weights_x = taps.x.map(|weight| _mm256_set1_epi32(weight));
-    let weights_y = taps.y.map(|weight| _mm256_set1_epi32(weight));
-    let (first, second) = taps.shifts::<X>();
-    let mut held = [_mm256_setzero_si256(); TAPS];
-    for index in 0..source.rows {
-        let at = source.data.as_ptr().cast::<i16>();
-        let at = at.wrapping_add(index * source.stride + x);
-        let line = if X == 0 {
-            unsafe { _mm256_loadu_si256(at.cast()) }
-        } else {
-            let mut low = _mm256_setzero_si256();
-            let mut high = _mm256_setzero_si256();
-            for (pair, &weight) in weights_x.iter().enumerate().take(X) {
-                let a = unsafe { _mm256_loadu_si256(at.wrapping_add(2 * pair).cast()) };
-                let b = unsafe { _mm256_loadu_si256(at.wrapping_add(2 * pair + 1).cast()) };
-                let (l, h) = (_mm256_unpacklo_epi16(a, b), _mm256_unpackhi_epi16(a, b));
-                low = _mm256_add_epi32(low, _mm256_madd_epi16(l, weight));
-                high = _mm256_add_epi32(high, _mm256_madd_epi16(h, weight));
-            }
-            let (low, high) = (_mm256_sra_epi32(low, first), _mm256_sra_epi32(high, first));
-            if Y == 0 {
-                unsafe { out.sixteen(index, x, low, high) };
-                continue;
-            }
-            _mm256_packs_epi32(low, high)
-        };
-        let [_, b, c, d, e, f, g, h] = held;
-        held = [b, c, d, e, f, g, h, line];
-        let Some(y) = (index + 1).checked_sub(2 * Y) else {
-            continue;
-        };
-        let mut low = _mm256_setzero_si256();
-        let mut high = _mm256_setzero_si256();
-        let pairs = held.chunks_exact(2).skip(TAPS / 2 - Y);
-        for (pair, &weight) in pairs.zip(&weights_y) {
-            if let [a, b] = *pair {
-                let (l, h) = (_mm256_unpacklo_epi16(a, b), _mm256_unpackhi_epi16(a, b));
-                low = _mm256_add_epi32(low, _mm256_madd_epi16(l, weight));
-                high = _mm256_add_epi32(high, _mm256_madd_epi16(h, weight));
-            }
-        }
-        let (low, high) = (
-            _mm256_sra_epi32(low, second),
-            _mm256_sra_epi32(high, second),
-        );
-        unsafe { out.sixteen(y, x, low, high) };
-    }
-}
-
-/// Filters eight columns, or four when `EIGHT` is false.
-#[target_feature(enable = "avx2")]
-unsafe fn column8<E: Element, const X: usize, const Y: usize, const EIGHT: bool>(
-    source: Source<'_>,
-    taps: Taps,
-    out: Out<E>,
-    x: usize,
-) {
-    let weights_x = taps.x.map(|weight| _mm_set1_epi32(weight));
-    let weights_y = taps.y.map(|weight| _mm_set1_epi32(weight));
-    let (first, second) = taps.shifts::<X>();
-    let mut held = [_mm_setzero_si128(); TAPS];
-    for index in 0..source.rows {
-        let at = source.data.as_ptr().cast::<i16>();
-        let at = at.wrapping_add(index * source.stride + x);
-        let line = if X == 0 {
-            unsafe { load::<EIGHT>(at) }
-        } else {
-            let mut low = _mm_setzero_si128();
-            let mut high = _mm_setzero_si128();
-            for (pair, &weight) in weights_x.iter().enumerate().take(X) {
-                let a = unsafe { load::<EIGHT>(at.wrapping_add(2 * pair)) };
-                let b = unsafe { load::<EIGHT>(at.wrapping_add(2 * pair + 1)) };
-                let (l, h) = (_mm_unpacklo_epi16(a, b), _mm_unpackhi_epi16(a, b));
-                low = _mm_add_epi32(low, _mm_madd_epi16(l, weight));
-                if EIGHT {
-                    high = _mm_add_epi32(high, _mm_madd_epi16(h, weight));
-                }
-            }
-            let (low, high) = (_mm_sra_epi32(low, first), _mm_sra_epi32(high, first));
-            if Y == 0 {
-                unsafe { put::<E, EIGHT>(out, index, x, low, high) };
-                continue;
-            }
-            _mm_packs_epi32(low, high)
-        };
-        let [_, b, c, d, e, f, g, h] = held;
-        held = [b, c, d, e, f, g, h, line];
-        let Some(y) = (index + 1).checked_sub(2 * Y) else {
-            continue;
-        };
-        let mut low = _mm_setzero_si128();
-        let mut high = _mm_setzero_si128();
-        let pairs = held.chunks_exact(2).skip(TAPS / 2 - Y);
-        for (pair, &weight) in pairs.zip(&weights_y) {
-            if let [a, b] = *pair {
-                let (l, h) = (_mm_unpacklo_epi16(a, b), _mm_unpackhi_epi16(a, b));
-                low = _mm_add_epi32(low, _mm_madd_epi16(l, weight));
-                if EIGHT {
-                    high = _mm_add_epi32(high, _mm_madd_epi16(h, weight));
-                }
-            }
-        }
-        let (low, high) = (_mm_sra_epi32(low, second), _mm_sra_epi32(high, second));
-        unsafe { put::<E, EIGHT>(out, y, x, low, high) };
-    }
-}
-
-#[inline]
-#[target_feature(enable = "avx2")]
-unsafe fn load<const EIGHT: bool>(at: *const i16) -> __m128i {
-    if EIGHT {
-        unsafe { _mm_loadu_si128(at.cast()) }
-    } else {
-        unsafe { _mm_loadl_epi64(at.cast()) }
-    }
-}
-
-#[inline]
-#[target_feature(enable = "avx2")]
-unsafe fn put<E: Element, const EIGHT: bool>(
-    out: Out<E>,
-    y: usize,
-    x: usize,
-    low: __m128i,
-    high: __m128i,
-) {
-    if EIGHT {
-        unsafe { out.eight(y, x, _mm256_set_m128i(high, low)) };
-    } else {
-        unsafe { out.four(y, x, low) };
-    }
-}
-
-#[target_feature(enable = "avx2")]
-unsafe fn column1<E: Element, const X: usize, const Y: usize>(
-    source: Source<'_>,
-    taps: Taps,
-    out: Out<E>,
-    x: usize,
-) {
-    let apply = |values: &[i32], weights: &[i32; 4]| -> i32 {
-        let pairs = values.chunks_exact(2).zip(weights);
-        pairs
-            .map(|(pair, &weight)| match *pair {
-                [a, b] => a * i32::from(weight as i16) + b * (weight >> 16),
-                _ => 0,
-            })
-            .sum()
-    };
-    let mut held = [0; TAPS];
-    for (index, row) in source.iter().enumerate() {
-        let mut values = [0; TAPS];
-        for (value, &sample) in values.iter_mut().zip(row.iter().skip(x)).take(2 * X.max(1)) {
-            *value = i32::from(sample);
-        }
-        let line = if X == 0 {
-            values[0]
-        } else {
-            apply(&values, &taps.x) >> taps.first_shift
-        };
-        if Y == 0 {
-            unsafe { out.one(index, x, line) };
-            continue;
-        }
-        let [_, b, c, d, e, f, g, h] = held;
-        held = [b, c, d, e, f, g, h, line];
-        if let Some(y) = (index + 1).checked_sub(2 * Y) {
-            let shift = if X == 0 { taps.first_shift } else { 6 };
-            let sum = apply(held.get(TAPS - 2 * Y..).unwrap_or(&[]), &taps.y);
-            unsafe { out.one(y, x, sum >> shift) };
-        }
-    }
-}
-
-#[target_feature(enable = "avx2")]
-unsafe fn copy_row<E: Element>(row: &[u16], out: Out<E>, y: usize, shift: u8) {
-    let count = _mm_cvtsi32_si128(i32::from(shift));
-    let width = out.width;
-    let mut x = 0;
-    while x + 8 <= width {
-        let samples = unsafe { _mm_loadu_si128(row.as_ptr().add(x).cast()) };
-        let at = out.data.wrapping_add(y * out.stride + x);
-        let biased = _mm_sub_epi16(_mm_sll_epi16(samples, count), _mm_set1_epi16(BIAS as i16));
+    unsafe fn words<const W: usize>(self, y: usize, x: usize, values: __m256i) {
+        let at = self.at(y, x);
+        let biased = _mm256_sub_epi16(values, _mm256_set1_epi16(BIAS as i16));
         match E::KIND {
             Kind::Predictor => {
-                let wide = _mm256_sll_epi32(_mm256_cvtepu16_epi32(samples), count);
-                unsafe { _mm256_storeu_si256(at.cast(), wide) };
+                let low = _mm256_srai_epi32::<16>(_mm256_unpacklo_epi16(values, values));
+                let high = _mm256_srai_epi32::<16>(_mm256_unpackhi_epi16(values, values));
+                unsafe { store_wide::<W>(at.cast(), low, high) };
             }
-            Kind::Samples => unsafe { _mm_storeu_si128(at.cast(), samples) },
-            Kind::First => unsafe { _mm_storeu_si128(at.cast(), biased) },
-            Kind::Second => unsafe {
-                let first = _mm_loadu_si128(out.first(y, x).cast());
-                _mm_storeu_si128(at.cast(), out.average8(first, biased));
-            },
+            Kind::Samples => {
+                let rounded = _mm256_add_epi16(values, _mm256_set1_epi16(1 << (self.shift() - 1)));
+                let count = _mm_cvtsi32_si128(i32::from(self.shift()));
+                let samples = self.clamp(_mm256_sra_epi16(rounded, count));
+                unsafe { store::<W>(at.cast(), samples) };
+            }
+            Kind::First => unsafe { store::<W>(at.cast(), biased) },
+            Kind::Second => unsafe { store::<W>(at.cast(), self.average::<W>(y, x, biased)) },
         }
+    }
+
+    /// Stores `W` predictors that are sums still to be shifted right by `shift`, with the halves
+    /// interleaved by 128-bit lane as unpacking leaves them. Rounding to samples needs one shift,
+    /// because dropping low bits twice gives the same value as dropping them together.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn sums<const W: usize>(self, y: usize, x: usize, [low, high]: [__m256i; 2], shift: u8) {
+        let at = self.at(y, x);
+        let offset = |low, high, offset: i32, shift: u8| {
+            let offset = _mm256_set1_epi32(offset);
+            let count = _mm_cvtsi32_si128(i32::from(shift));
+            let shifted = |sum| _mm256_sra_epi32(_mm256_add_epi32(sum, offset), count);
+            [shifted(low), shifted(high)]
+        };
+        match E::KIND {
+            Kind::Predictor => {
+                let [low, high] = offset(low, high, 0, shift);
+                unsafe { store_wide::<W>(at.cast(), low, high) };
+            }
+            Kind::Samples => {
+                let shift = shift + self.shift();
+                let [low, high] = offset(low, high, 1 << (shift - 1), shift);
+                let maximum = _mm256_set1_epi16(self.depth.max_sample() as i16);
+                let samples = _mm256_min_epu16(_mm256_packus_epi32(low, high), maximum);
+                unsafe { store::<W>(at.cast(), samples) };
+            }
+            Kind::First | Kind::Second => {
+                let [low, high] = offset(low, high, -(BIAS << shift), shift);
+                let biased = _mm256_packs_epi32(low, high);
+                let values = match E::KIND {
+                    Kind::Second => unsafe { self.average::<W>(y, x, biased) },
+                    _ => biased,
+                };
+                unsafe { store::<W>(at.cast(), values) };
+            }
+        }
+    }
+}
+
+/// Loads `W` words into the low end of a vector.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn load<const W: usize>(at: *const u16) -> __m256i {
+    let narrow = match W {
+        16 => return unsafe { _mm256_loadu_si256(at.cast()) },
+        8 => unsafe { _mm_loadu_si128(at.cast()) },
+        4 => unsafe { _mm_loadl_epi64(at.cast()) },
+        2 => _mm_cvtsi32_si128(unsafe { at.cast::<i32>().read_unaligned() }),
+        _ => _mm_cvtsi32_si128(i32::from(unsafe { at.read() })),
+    };
+    _mm256_castsi128_si256(narrow)
+}
+
+/// Stores the `W` words at the low end of a vector.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn store<const W: usize>(at: *mut u16, values: __m256i) {
+    let narrow = _mm256_castsi256_si128(values);
+    match W {
+        16 => unsafe { _mm256_storeu_si256(at.cast(), values) },
+        8 => unsafe { _mm_storeu_si128(at.cast(), narrow) },
+        4 => unsafe { _mm_storel_epi64(at.cast(), narrow) },
+        2 => unsafe { at.cast::<i32>().write_unaligned(_mm_cvtsi128_si32(narrow)) },
+        _ => unsafe { at.write(_mm_cvtsi128_si32(narrow) as u16) },
+    }
+}
+
+/// Stores `W` values whose halves are interleaved by 128-bit lane.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn store_wide<const W: usize>(at: *mut i32, low: __m256i, high: __m256i) {
+    let first = _mm256_permute2x128_si256::<0x20>(low, high);
+    match W {
+        16 => unsafe {
+            _mm256_storeu_si256(at.cast(), first);
+            let second = _mm256_permute2x128_si256::<0x31>(low, high);
+            _mm256_storeu_si256(at.wrapping_add(8).cast(), second);
+        },
+        8 => unsafe { _mm256_storeu_si256(at.cast(), first) },
+        4 => unsafe { _mm_storeu_si128(at.cast(), _mm256_castsi256_si128(low)) },
+        2 => unsafe { _mm_storel_epi64(at.cast(), _mm256_castsi256_si128(low)) },
+        _ => unsafe { at.write(_mm256_cvtsi256_si32(low)) },
+    }
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn block<E: Element>(source: Source<'_>, [x, y]: [&[i32]; 2], out: Out<E>) {
+    let narrow = out.depth.bits() == 8;
+    match (x.len().max(y.len()), narrow) {
+        (0, _) => {
+            for row in 0..out.height {
+                unsafe { filter::<E, 0, false>(source.row(row), [x, y], out.row(row)) };
+            }
+        }
+        (4, false) => unsafe { filter::<E, 4, false>(source, [x, y], out) },
+        (4, true) => unsafe { filter::<E, 4, true>(source, [x, y], out) },
+        (_, false) => unsafe { filter::<E, 8, false>(source, [x, y], out) },
+        (_, true) => unsafe { filter::<E, 8, true>(source, [x, y], out) },
+    }
+}
+
+/// Filters a block in columns of 16, 8, 4, 2 and 1 samples, each from the first row to the last,
+/// with `N` taps in every direction that has a filter, or copies it when `N` is 0. `NARROW` is for samples of 8 bits.
+#[target_feature(enable = "avx2")]
+unsafe fn filter<E: Element, const N: usize, const NARROW: bool>(
+    source: Source<'_>,
+    filters: [&[i32]; 2],
+    out: Out<E>,
+) {
+    let filters = filters.map(|filter| <&[i32; N]>::try_from(filter).ok());
+    let whole = out.width & !15;
+    for x in (0..whole).step_by(16) {
+        unsafe { column::<E, 16, N, NARROW>(source, filters, out, x) };
+    }
+    let mut x = whole;
+    if out.width & 8 != 0 {
+        unsafe { column::<E, 8, N, NARROW>(source, filters, out, x) };
         x += 8;
     }
-    if x + 4 <= width {
-        let samples = unsafe { _mm_loadl_epi64(row.as_ptr().add(x).cast()) };
-        let values = _mm_sll_epi32(_mm_cvtepu16_epi32(samples), count);
-        unsafe { out.four(y, x, values) };
+    if out.width & 4 != 0 {
+        unsafe { column::<E, 4, N, NARROW>(source, filters, out, x) };
         x += 4;
     }
-    for (x, &sample) in row.iter().enumerate().take(width).skip(x) {
-        unsafe { out.one(y, x, i32::from(sample) << shift) };
+    if out.width & 2 != 0 {
+        unsafe { column::<E, 2, N, NARROW>(source, filters, out, x) };
+        x += 2;
+    }
+    if out.width & 1 != 0 {
+        unsafe { column::<E, 1, N, NARROW>(source, filters, out, x) };
+    }
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn column<E: Element, const W: usize, const N: usize, const NARROW: bool>(
+    source: Source<'_>,
+    filters: [Option<&[i32; N]>; 2],
+    out: Out<E>,
+    x: usize,
+) {
+    if N == 0 {
+        return unsafe { copy::<E, W>(source, out, x) };
+    }
+    match filters {
+        [Some(x_filter), Some(y_filter)] => unsafe {
+            both::<E, W, N, NARROW>(source, [x_filter, y_filter], out, x);
+        },
+        [Some(filter), None] => unsafe { one::<E, W, N, NARROW>(source, filter, 1, out, x) },
+        [None, Some(filter)] => unsafe {
+            one::<E, W, N, NARROW>(source, filter, source.stride, out, x);
+        },
+        [None, None] => {}
+    }
+}
+
+/// Uses samples as they are, or as predictors.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn copy<E: Element, const W: usize>(source: Source<'_>, out: Out<E>, x: usize) {
+    let count = _mm_cvtsi32_si128(i32::from(out.shift()));
+    for y in 0..out.height {
+        let samples = unsafe { load::<W>(source.at(y, x)) };
+        match E::KIND {
+            Kind::Samples => unsafe { store::<W>(out.at(y, x).cast(), samples) },
+            _ => unsafe { out.words::<W>(y, x, _mm256_sll_epi16(samples, count)) },
+        }
+    }
+}
+
+/// Repeats every tap in all the words of a vector.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn repeat<const N: usize>(filter: &[i32; N]) -> [__m256i; N] {
+    let mut taps = [_mm256_setzero_si256(); N];
+    for (tap, &value) in taps.iter_mut().zip(filter) {
+        *tap = _mm256_set1_epi16(value as i16);
+    }
+    taps
+}
+
+/// The sums of `N` samples, `step` apart, times their taps. For samples of 8 bits every sum lies
+/// between -24 * 255 and 88 * 255 and so survives the wrapping of partial sums.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn narrow_sums<const W: usize, const N: usize>(
+    at: *const u16,
+    step: usize,
+    taps: &[__m256i; N],
+) -> __m256i {
+    let mut sum = _mm256_setzero_si256();
+    for (index, &tap) in taps.iter().enumerate() {
+        let samples = unsafe { load::<W>(at.wrapping_add(index * step)) };
+        sum = _mm256_add_epi16(sum, _mm256_mullo_epi16(samples, tap));
+    }
+    sum
+}
+
+/// The sums of `N` samples, `step` apart, times their taps, interleaved by 128-bit lane.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn wide_sums<const W: usize, const N: usize>(
+    at: *const u16,
+    step: usize,
+    taps: &[__m256i; N],
+) -> [__m256i; 2] {
+    let mut sums = [_mm256_setzero_si256(); 2];
+    for (index, pair) in taps.chunks_exact(2).enumerate() {
+        let [a, b] = [0, 1].map(|tap| (2 * index + tap) * step);
+        let (a, b) = unsafe { (load::<W>(at.wrapping_add(a)), load::<W>(at.wrapping_add(b))) };
+        add_pair(&mut sums, interleave(a, b), pair);
+    }
+    sums
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+fn interleave(a: __m256i, b: __m256i) -> [__m256i; 2] {
+    [_mm256_unpacklo_epi16(a, b), _mm256_unpackhi_epi16(a, b)]
+}
+
+/// Adds two interleaved rows times their two taps.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn add_pair(sums: &mut [__m256i; 2], rows: [__m256i; 2], taps: &[__m256i]) {
+    if let [a, b] = *taps {
+        let taps = _mm256_unpacklo_epi16(a, b);
+        for (sum, row) in sums.iter_mut().zip(rows) {
+            *sum = _mm256_add_epi32(*sum, _mm256_madd_epi16(row, taps));
+        }
+    }
+}
+
+/// Filters a column in one direction, over samples that are `step` apart.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn one<E: Element, const W: usize, const N: usize, const NARROW: bool>(
+    source: Source<'_>,
+    filter: &[i32; N],
+    step: usize,
+    out: Out<E>,
+    x: usize,
+) {
+    let taps = repeat(filter);
+    for y in 0..out.height {
+        let at = source.at(y, x);
+        if NARROW {
+            unsafe { out.words::<W>(y, x, narrow_sums::<W, N>(at, step, &taps)) };
+        } else {
+            let sums = unsafe { wide_sums::<W, N>(at, step, &taps) };
+            unsafe { out.sums::<W>(y, x, sums, out.depth.bits() - 8) };
+        }
+    }
+}
+
+/// Filters a column across and then down, up to `BAND` output rows at a time. Every two adjacent
+/// rows of the first stage are interleaved once and serve all the output rows that need them.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn both<E: Element, const W: usize, const N: usize, const NARROW: bool>(
+    source: Source<'_>,
+    [x_filter, y_filter]: [&[i32; N]; 2],
+    out: Out<E>,
+    x: usize,
+) {
+    let (x_taps, y_taps) = (repeat(x_filter), repeat(y_filter));
+    let count = _mm_cvtsi32_si128(i32::from(out.depth.bits() - 8));
+    let line = |row: usize| {
+        let at = source.at(row, x);
+        if NARROW {
+            unsafe { narrow_sums::<W, N>(at, 1, &x_taps) }
+        } else {
+            let [low, high] = unsafe { wide_sums::<W, N>(at, 1, &x_taps) };
+            _mm256_packs_epi32(_mm256_sra_epi32(low, count), _mm256_sra_epi32(high, count))
+        }
+    };
+    let mut held = MaybeUninit::<Held>::uninit();
+    let held = held.as_mut_ptr().cast::<[__m256i; 2]>();
+    let mut last = line(0);
+    let mut ready = 0;
+    for start in (0..out.height).step_by(BAND) {
+        if start > 0 {
+            ready = N - 2;
+            unsafe { held.copy_from(held.wrapping_add(BAND), ready) };
+        }
+        let rows = BAND.min(out.height - start);
+        for index in ready..rows + N - 2 {
+            let next = line(start + index + 1);
+            unsafe { held.wrapping_add(index).write(interleave(last, next)) };
+            last = next;
+        }
+        for y in 0..rows {
+            let mut sums = [_mm256_setzero_si256(); 2];
+            for (index, pair) in y_taps.chunks_exact(2).enumerate() {
+                let rows = unsafe { held.wrapping_add(y + 2 * index).read() };
+                add_pair(&mut sums, rows, pair);
+            }
+            unsafe { out.sums::<W>(start + y, x, sums, 6) };
+        }
     }
 }
 

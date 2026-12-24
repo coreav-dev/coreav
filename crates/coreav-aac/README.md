@@ -50,7 +50,8 @@ name; `.github/workflows/audio-conformance.yml` checks it.
   draws from a generator seeded by the packet's bytes and its position in
   the stream; a caller that decodes a stream in parts sets the position
   (`Decoder::set_position`), and a frame's state depends on the frame
-  before alone, so a part primed with one packet decodes as in one pass.
+  before alone, so a part primed with one packet decodes as in one pass. The
+  exception is a coupling channel that packet lacks (`Decoder::pass_over`).
 - **Bounded.** `Limits` bound the channels; every frame codes a fixed
   number of samples; hostile input gives an error, never a panic or
   unbounded work.

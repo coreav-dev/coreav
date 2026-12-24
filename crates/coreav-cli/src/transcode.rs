@@ -545,6 +545,9 @@ pub(crate) fn failure(error: coreav_transcode::Error) -> WriteFailure {
         E::MatroskaRemux(e) => writer_failure(e.into()),
         E::Spool(kind) => WriteFailure::Rejected(Failure::Io(kind)),
         E::Audio(e) => WriteFailure::from(e),
+        E::NoAudioSamples => WriteFailure::Rejected(Failure::Unsupported(
+            "the audio stream has no samples".into(),
+        )),
     }
 }
 

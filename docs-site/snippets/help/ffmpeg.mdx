@@ -50,6 +50,8 @@ mono 48 kHz audio, alone.
 From MP4 to MP4 without audio or with AAC audio, an encode of the video
 also takes -ss before or after -i, with an output -t or -frames:v.
 Use -vn or -map a to select audio only. Audio encoding needs no video decoder.
+With -c:v copy they copy one MP4/MOV video stream to MP4 beside audio
+encoded to AAC, which may come from another MP4/MOV input.
 
 Builds with a decoder backend also write .png, .bmp, .yuv and .y4m video outputs:
   -f image2: one image, a %d or %0Nd sequence, or -update 1

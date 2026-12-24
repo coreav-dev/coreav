@@ -159,6 +159,7 @@ impl<T: Copy> Block<'_, T> {
     }
 }
 
+#[inline]
 pub(crate) fn check_rectangle(
     len: usize,
     stride: usize,

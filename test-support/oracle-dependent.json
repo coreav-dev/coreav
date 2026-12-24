@@ -138,7 +138,9 @@
   ],
   "crates/coreav-cli/tests/ffmpeg_late_audio.rs": [
     "a_late_edit_list_with_several_edits_starts_after_its_empty_edits",
+    "a_short_last_packet_ends_every_output",
     "a_subtitle_less_than_a_second_ahead_sets_the_files_start",
+    "an_edit_past_the_declared_end_keeps_the_last_packet",
     "encoded_outputs_place_late_audio_after_the_files_start",
     "lossless_outputs_have_no_silence_before_late_audio"
   ],
@@ -171,6 +173,13 @@
     "automatic_and_explicit_avc_copy_keep_every_packet_clock_and_frame",
     "short_transport_outputs_keep_the_qualified_three_sample_boundary",
     "unqualified_transport_options_and_sources_preserve_destinations_and_fallback"
+  ],
+  "crates/coreav-cli/tests/ffmpeg_copied_video.rs": [
+    "copied_video_beside_encoded_audio_keeps_a_movie_timescale_ffmpeg_reads",
+    "copied_video_beside_encoded_audio_matches_the_oracle",
+    "copied_video_beside_encoded_audio_refuses_what_would_differ",
+    "damaged_audio_beside_copied_video_reaches_the_fallback",
+    "late_audio_beside_copied_video_starts_at_its_own_time"
   ],
   "crates/coreav-cli/tests/ffmpeg_inputs.rs": [
     "an_automatic_copy_above_a_limit_goes_to_the_fallback",
@@ -223,6 +232,7 @@
     "unmatched_pcm_beside_video_refuses_without_touching_the_destination"
   ],
   "crates/coreav-cli/tests/ffmpeg_strict.rs": [
+    "strict_experimental_beside_copied_video",
     "strict_experimental_leaves_encodes_unchanged",
     "strict_experimental_refuses_stereo_and_spherical_video",
     "strict_refusals_preserve_destinations"
