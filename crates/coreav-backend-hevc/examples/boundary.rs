@@ -1,6 +1,6 @@
 //! Bounded receipts from the actual native packet decode boundary.
 
-use coreav_backend_hevc::NativeHevc;
+use coreav_backend_hevc::{NativeHevc, NativeOptions};
 use coreav_decode::{Backend, BackendKind, Codec, Decoder, Limits, Packet, Policy, StreamConfig};
 use coreav_frame::{Frame, Pixels};
 use coreav_hevc::NalHeader;
@@ -21,6 +21,14 @@ mod random_access;
 mod thumbnails;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+/// The backend with picture hash checks, which are off by default.
+fn checking() -> NativeHevc {
+    NativeHevc::with_options(NativeOptions {
+        check_picture_hashes: true,
+        ..NativeOptions::default()
+    })
+}
 
 struct Output<'a, W> {
     writer: &'a mut W,
@@ -141,7 +149,7 @@ fn annex_b(path: std::ffi::OsString, maximum: u64, writer: &mut impl Write) -> R
         timeout: std::time::Duration::from_secs(240),
         ..Limits::default()
     };
-    let native = NativeHevc::new();
+    let native = checking();
     let mut opened = coreav_decode::open(
         &StreamConfig::new(Codec::Hevc),
         &Policy::default(),
@@ -222,7 +230,7 @@ fn packet_stream(
         timeout: std::time::Duration::from_secs(3540),
         ..Limits::default()
     };
-    let mut decoder = NativeHevc::new().open(&stream.stream, &limits)?;
+    let mut decoder = checking().open(&stream.stream, &limits)?;
     let wanted: Vec<(usize, i64)> = stream
         .packets
         .iter()
@@ -373,7 +381,7 @@ fn profile_refusal(
         max_memory_bytes: maximum,
         ..Limits::default()
     };
-    let mut attempted = NativeHevc::new().open(&stream.stream, &limits);
+    let mut attempted = checking().open(&stream.stream, &limits);
     if let Ok(decoder) = &mut attempted {
         for (index, packet) in stream.packets.iter().take(120).enumerate() {
             let bytes = stream.read_packet(&mut source, index, 64 << 20)?;

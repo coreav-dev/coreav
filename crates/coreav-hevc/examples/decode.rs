@@ -26,7 +26,7 @@ mod pcm;
 mod writer;
 
 fn decode(source: impl Read, writer: &mut impl Write, limits: DecodeLimits) -> Result<()> {
-    let mut decoder = PictureDecoder::new(limits);
+    let mut decoder = PictureDecoder::new(limits).with_picture_hash_checks(true);
     let mut output = Output::new(writer);
     let receipt = common::read_nals(source, limits.headers.max_nal_bytes, |_, bytes| {
         decoder.read_nal_scheduled(bytes, None, None, |picture, _| output.picture(picture))

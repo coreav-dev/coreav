@@ -276,6 +276,15 @@ def uncounted(value):
     return value
 
 
+def unhashed(value):
+    """Drops the counts of checked picture hashes, which timed runs leave unchecked."""
+    if isinstance(value, dict):
+        return {key: unhashed(item) for key, item in value.items()
+                if key not in {'skipped_picture_hashes', 'skipped_reserved_hashes'}
+                and not (key in {'picture_hashes', 'reserved_hashes'} and 'nals' not in value)}
+    return value
+
+
 def compare_conformance(root):
     reports = [conformance.read_json(root / f'threads-{threads}' / 'result.json')
                for threads in (1, 2, 4, 8)]
@@ -481,7 +490,8 @@ def measure_native(args, oracle, source, identity):
             if name.startswith('candidate_'):
                 _, summary = native_receipt(stdout, int(name.split('_')[1]), check=False)
                 conformance.require({key: summary[key] for key in row['work']} == row['work']
-                                    and summary['semantic'] == expected['semantic'], 'native_rows_timed_work_mismatch')
+                                    and unhashed(summary['semantic']) == unhashed(expected['semantic']),
+                                    'native_rows_timed_work_mismatch')
                 receipt.update({key: summary[key] for key in ('requested_threads', 'thread_limit', 'host_threads',
                     'max_memory_bytes', 'memory_bytes', 'max_workers', 'parallel_pictures', 'frame_parallel_pictures',
                     'row_parallel_pictures', 'admissions')})

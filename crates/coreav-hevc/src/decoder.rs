@@ -271,6 +271,7 @@ pub struct PictureDecoder {
     limits: DecodeLimits,
     session: Vec<Session>,
     state: State,
+    check_picture_hashes: bool,
 }
 
 fn worker_count(requested: usize, available: Option<core::num::NonZeroUsize>) -> usize {
@@ -292,6 +293,13 @@ impl PictureDecoder {
         self
     }
 
+    /// Selects whether to compare each picture with the hash its SEI carries (D.3.20) and fail
+    /// on a mismatch or a misplaced hash. Off by default: hashes are then parsed but not used.
+    pub fn with_picture_hash_checks(mut self, check: bool) -> Self {
+        self.check_picture_hashes = check;
+        self
+    }
+
     /// Creates an opt-in decoder without allocating picture samples.
     pub fn new(mut limits: DecodeLimits) -> Self {
         limits.threads = worker_count(limits.threads, std::thread::available_parallelism().ok());
@@ -299,6 +307,7 @@ impl PictureDecoder {
             limits,
             session: Vec::new(),
             state: State::Active,
+            check_picture_hashes: false,
         }
     }
 
@@ -562,6 +571,7 @@ impl PictureDecoder {
                 available,
                 &mut Observer {
                     pictures: &mut session.pictures,
+                    check_picture_hashes: self.check_picture_hashes,
                     fixed,
                     incoming_timestamp: timestamp,
                     incoming_origin: origin,
@@ -573,6 +583,7 @@ impl PictureDecoder {
             #[cfg(feature = "native-hevc-rows-private")]
             Observer {
                 pictures: &mut session.pictures,
+                check_picture_hashes: self.check_picture_hashes,
                 fixed,
                 incoming_timestamp: timestamp,
                 incoming_origin: origin,
@@ -609,6 +620,7 @@ impl PictureDecoder {
         {
             let mut observer = Observer {
                 pictures: &mut session.pictures,
+                check_picture_hashes: self.check_picture_hashes,
                 fixed,
                 incoming_timestamp: None,
                 incoming_origin: None,
@@ -677,6 +689,7 @@ impl PictureDecoder {
                 .ok_or(Error::InvalidData("no_coded_pictures"))?;
             let headers = session.core.finish_reconstructed(&mut Observer {
                 pictures: &mut session.pictures,
+                check_picture_hashes: self.check_picture_hashes,
                 fixed,
                 incoming_timestamp: None,
                 incoming_origin: None,
@@ -687,6 +700,7 @@ impl PictureDecoder {
             #[cfg(feature = "native-hevc-rows-private")]
             Observer {
                 pictures: &mut session.pictures,
+                check_picture_hashes: self.check_picture_hashes,
                 fixed,
                 incoming_timestamp: None,
                 incoming_origin: None,
@@ -806,6 +820,7 @@ impl PictureDecoder {
 }
 
 struct Observer<'a, F> {
+    check_picture_hashes: bool,
     pictures: &'a mut Pictures,
     fixed: usize,
     incoming_timestamp: Option<i64>,
@@ -1291,7 +1306,7 @@ impl<F: Delivery> PictureObserver for Observer<'_, F> {
     }
 
     fn sei(&mut self, info: SeiInfo, dpb: &Dpb, scratch_bytes: usize) -> Result<()> {
-        if info.picture_hash.is_none() && info.reserved_hashes == 0 {
+        if !self.check_picture_hashes || info.picture_hash.is_none() && info.reserved_hashes == 0 {
             return Ok(());
         }
         if self.pictures.frame.scheduler.queue_hash(info) {
@@ -1742,6 +1757,7 @@ mod tests {
         };
         let mut observer = Observer {
             pictures: &mut session.pictures,
+            check_picture_hashes: true,
             fixed,
             incoming_timestamp: None,
             incoming_origin: None,

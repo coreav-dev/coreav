@@ -22,7 +22,7 @@ fuzz_target!(|data: &[u8]| {
         max_picture_bins: 16384,
         ..DecodeLimits::default()
     };
-    let mut decoder = PictureDecoder::new(limits);
+    let mut decoder = PictureDecoder::new(limits).with_picture_hash_checks(true);
     let mut outputs = 0u64;
     for framed in AnnexB::new(data) {
         let Ok(nal) = framed else { break };

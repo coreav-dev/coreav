@@ -85,6 +85,7 @@ fn decode(
     let mut snapshot = Snapshot::default();
     let backend = NativeHevc::with_options(NativeOptions {
         threads: Some(threads),
+        check_picture_hashes: true,
     });
     let result = (|| {
         let mut decoder = coreav_decode::open(

@@ -77,8 +77,7 @@ pub(super) fn check(path: &std::ffi::OsStr, limits: &Limits, full: &[Value]) -> 
                     results.push(previous.finish(full)?);
                 }
                 let start = pts.ok_or("C5 original coded identity is absent")?;
-                let mut decoder =
-                    NativeHevc::new().open(&StreamConfig::new(Codec::Hevc), limits)?;
+                let mut decoder = checking().open(&StreamConfig::new(Codec::Hevc), limits)?;
                 for nal in parameters {
                     let mut framed = Vec::new();
                     framed.try_reserve_exact(4 + nal.len())?;
@@ -112,7 +111,7 @@ pub(super) fn check(path: &std::ffi::OsStr, limits: &Limits, full: &[Value]) -> 
                         return Err("C5 keyframe-only decode differs from full decode".into());
                     }
                     keyframes += 1;
-                    decoder = NativeHevc::new().open(&StreamConfig::new(Codec::Hevc), limits)?;
+                    decoder = checking().open(&StreamConfig::new(Codec::Hevc), limits)?;
                     for nal in parameters {
                         let mut framed = Vec::new();
                         framed.try_reserve_exact(4 + nal.len())?;

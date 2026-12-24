@@ -149,6 +149,7 @@ fn dropped_output_pictures_are_reused_without_changing_later_or_held_frames() ->
         for threads in [1, 2, 4] {
             let mut decoder = NativeHevc::with_options(NativeOptions {
                 threads: Some(threads),
+                check_picture_hashes: true,
             })
             .open(&StreamConfig::new(Codec::Hevc), &Limits::default())?;
             let unit = access_unit(fixture.sets.iter().chain([&fixture.nal]), false);
@@ -271,6 +272,33 @@ fn stored_terminal_zero_padding_follows_the_annex_b_rule_in_configuration_and_pa
 }
 
 #[test]
+fn a_wrong_picture_hash_fails_only_with_checks_on() -> Result<()> {
+    let fixture = pcm::pcm_fixture(8, 8, false)?;
+    let mut hash = vec![132, 13, 2];
+    hash.extend([0; 12]);
+    hash.push(0x80);
+    let hash = pcm::escaped(40, &hash);
+    let data = access_unit(fixture.sets.iter().chain([&fixture.nal, &hash]), false);
+    let decode = |backend: NativeHevc| -> Result<bool> {
+        let mut decoder = backend.open(&StreamConfig::new(Codec::Hevc), &Limits::default())?;
+        decoder.send_packet(&packet(&data, None, false))?;
+        decoder.send_eof()?;
+        Ok(decoder.receive_frame()?.is_some())
+    };
+    assert!(decode(NativeHevc::new())?);
+    let error = decode(NativeHevc::with_options(NativeOptions {
+        check_picture_hashes: true,
+        ..NativeOptions::default()
+    }))
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("picture_hash_mismatch"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
 fn malformed_or_multi_picture_access_units_close_after_valid_output() -> Result<()> {
     let fixture = pcm::pcm_fixture(8, 8, false)?;
     for (bad, outputs) in [
@@ -309,11 +337,17 @@ fn polling_keeps_deferred_entropy_errors_ahead_of_later_packet_framing_errors() 
         } else {
             access_unit(fixture.sets.iter().chain([&fixture.nal]), false)
         };
-        let mut serial = NativeHevc::with_options(NativeOptions { threads: Some(1) })
-            .open(&stream, &Limits::default())?;
+        let mut serial = NativeHevc::with_options(NativeOptions {
+            threads: Some(1),
+            check_picture_hashes: true,
+        })
+        .open(&stream, &Limits::default())?;
         let expected = serial.send_packet(&packet(&data, None, false)).unwrap_err();
-        let mut scheduled = NativeHevc::with_options(NativeOptions { threads: Some(2) })
-            .open(&stream, &Limits::default())?;
+        let mut scheduled = NativeHevc::with_options(NativeOptions {
+            threads: Some(2),
+            check_picture_hashes: true,
+        })
+        .open(&stream, &Limits::default())?;
         let actual = match scheduled.send_packet(&packet(&data, None, false)) {
             Err(error) => error,
             Ok(()) => {
@@ -370,7 +404,10 @@ fn checked_packet_refusal_settles_earlier_entropy_failure() -> Result<()> {
             max_packet_bytes: data.len() as u64 + 8,
             ..Limits::default()
         };
-        let serial = NativeHevc::with_options(NativeOptions { threads: Some(1) });
+        let serial = NativeHevc::with_options(NativeOptions {
+            threads: Some(1),
+            check_picture_hashes: true,
+        });
         let mut serial = coreav_decode::open(&stream, &Policy::default(), &limits, &[&serial])?;
         let expected = serial
             .decoder
@@ -381,6 +418,7 @@ fn checked_packet_refusal_settles_earlier_entropy_failure() -> Result<()> {
         for threads in [1, 2, 4, 8] {
             let native = NativeHevc::with_options(NativeOptions {
                 threads: Some(threads),
+                check_picture_hashes: true,
             });
             let mut opened = coreav_decode::open(&stream, &Policy::default(), &limits, &[&native])?;
             let actual = match opened.decoder.send_packet(&packet(&data, None, false)) {
@@ -444,6 +482,7 @@ fn terminal_failures_preserve_validated_frames_through_public_open() -> Result<(
                     };
                     let native = NativeHevc::with_options(NativeOptions {
                         threads: Some(threads),
+                        check_picture_hashes: true,
                     });
                     let mut decoder = if checked {
                         coreav_decode::open(&stream, &Policy::default(), &limits, &[&native])?
@@ -1149,6 +1188,7 @@ fn a_depth_change_at_the_same_size_never_reuses_the_other_format() -> Result<()>
     for threads in [1usize, 4] {
         let mut decoder = NativeHevc::with_options(NativeOptions {
             threads: Some(threads),
+            check_picture_hashes: true,
         })
         .open(&StreamConfig::new(Codec::Hevc), &Limits::default())?;
         let fixtures = [
