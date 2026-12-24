@@ -1930,8 +1930,9 @@ stream oracle checks. The other fields include:
   track start of 2^63 ticks or more, which `ffprobe` does not open or wraps;
   without an edit list, the first packets' earliest time; for audio, after
   the samples the first packet skips.
-- Audio priming and padding: the samples the edit list cuts from the
-  first packet (counted from the first sample listed), or without an edit
+- Audio priming and padding: the samples the edit list's first media edit
+  cuts from the first packet (counted from the first sample listed, which
+  for constant-size samples starts a group of 1,024 ticks), or without an edit
   list the iTunes `iTunSMPB` delay, are a "Skip Samples" side data
   element on the first packet and the stream's `initial_padding`. The
   last packet's element names the samples its frame decodes past the end
@@ -1955,9 +1956,10 @@ stream oracle checks. The other fields include:
   when every sample is in fragments the first of which is decoded from a
   later time, `tfdt`, that start plus the samples' durations; `ffprobe`
   follows a later jump of `tfdt` between fragments, which CoreAV does not
-  yet); with one
-  edit, no longer than the edit presents; with several, all of them, empty
-  ones in between included, rounded to the nearest tick. A data or subtitle track without
+  yet); with an edit list and no fragments, at most the durations of all its
+  entries together, whatever their rate and order, empty ones and repeats
+  included, each rounded to the nearest tick. A file whose streams last
+  zero ticks has no format duration. A data or subtitle track without
   an edit list lasts at least as long as the longest track, in its own
   ticks rounded to the nearest; a timecode track keeps its own.
 - The stream `bit_rate`: PCM and IMA ADPCM their constant rate (sample
@@ -1997,7 +1999,8 @@ stream oracle checks. The other fields include:
   `unknown` too, because scripts compare this entry. A `fiel` box or
   Matroska's `FlagInterlaced` and `FieldOrder` come first, even where the
   pictures disagree. In ISO base media the first picture is that of the
-  sync sample from which the edit list's first media edit is decoded. At
+  last sync sample in the movie box that is both decoded and shown no later
+  than the edit list's first media edit starts, else of the first sample. At
   most 64 KiB of its sample is read: a slice that starts later gives no
   order, and neither does a field in a longer fragment sample.
 - `field_order` of H.265, VP9 and AV1, which their configuration records
@@ -2006,9 +2009,18 @@ stream oracle checks. The other fields include:
   anything else unknown (entries crafted with each value; the corpus's
   AV1 and H.265 without the box are unknown).
 - `has_b_frames` of an H.264 stream that reorders frames and has several
-  edits is 16: `ffprobe` feeds the decoder edit after edit, and reports
-  its deepest delay (two and three edits, contiguous, overlapping or
-  around an empty one; not one edit, nor H.265).
+  edits: `ffprobe` feeds the decoder edit after edit, repeated samples
+  included ([edit lists](edit-lists.md)), and states the most packets that
+  come before one shown earlier than they are, at most 16 and at least what
+  the stream itself states. Random lists on four streams agree whenever
+  every entry shows a sample. An entry of no length or past the end of the
+  samples follows a rule that is not known: a file on disk then states 16
+  for a list that CoreAV applies and the stream's own value otherwise, and a
+  pipe goes to the fallback. H.265 states the stream's own value.
+- H.264 and AAC whose edit list holds only empty edits are never decoded:
+  the entries that only decoding tells (`profile`, `pix_fmt`, `field_order`,
+  `bits_per_raw_sample` and the like) are unknown, `level` is -99 and
+  `has_b_frames` 0. Other codecs lose other entries, which are still stated.
 - `coded_width` and `coded_height`: the H.264 sequence parameter set's
   cropped size, or the sample entry's when it is no larger and falls in
   the same macroblocks in both directions and the cropping keeps the top

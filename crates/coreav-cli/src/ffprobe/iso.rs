@@ -140,25 +140,30 @@ const GROUP_TICKS: u32 = 1024;
 /// presentation and decode times lie from the media's, in its ticks.
 /// `None` for every other track, listed sample by sample.
 fn grouping(movie: &Movie, track: &Track, step: Option<i64>) -> Option<Group> {
-    if track.kind != TrackKind::Audio || framed(track) {
-        return None;
-    }
-    track.constant_sample_size()?;
-    let step = u32::try_from(step?).ok().filter(|s| *s > 0)?;
-    let frame = sound_frame(track);
-    // Whole compressed frames, at least one.
-    let samples = match frame {
-        Some((per_frame, _)) => (GROUP_TICKS / step / per_frame)
-            .max(1)
-            .saturating_mul(per_frame),
-        None => (GROUP_TICKS / step).max(1),
-    };
+    let samples = group_samples(track, step)?;
     let (pts, dts) = shifts_of(movie, track)?;
     Some(Group {
         samples,
         pts,
         dts,
-        frame,
+        frame: sound_frame(track),
+    })
+}
+
+/// How many samples of an audio track of constant-size samples make one
+/// packet, whatever its edit list; `step` is what one of them lasts.
+fn group_samples(track: &Track, step: Option<i64>) -> Option<u32> {
+    if track.kind != TrackKind::Audio || framed(track) {
+        return None;
+    }
+    track.constant_sample_size()?;
+    let step = u32::try_from(step?).ok().filter(|s| *s > 0)?;
+    // Whole compressed frames, at least one.
+    Some(match sound_frame(track) {
+        Some((per_frame, _)) => (GROUP_TICKS / step / per_frame)
+            .max(1)
+            .saturating_mul(per_frame),
+        None => (GROUP_TICKS / step).max(1),
     })
 }
 
@@ -266,7 +271,7 @@ fn shifts_of(movie: &Movie, track: &Track) -> Option<(i64, i64)> {
     }
 }
 
-/// A group of PCM samples as one packet.
+/// A group of audio samples as one packet.
 fn pcm_packet(
     run: &coreav_isobmff::SampleRun,
     pts_shift: i64,
@@ -555,10 +560,21 @@ pub(super) fn probe<S: Source>(
         priming.push(skip);
         shifts.push(dts_shift(movie, track, &mut *source, limits));
         steps.push(head.steps.first().copied());
-        let mut info = video_info(track, &head, &mut *source);
+        let undecoded = undecoded(movie, track);
+        let mut info = if undecoded.is_some() && track.description.codec == Codec::H264 {
+            Some(VideoInfo {
+                has_b_frames: Some(0),
+                ..VideoInfo::default()
+            })
+        } else {
+            video_info(track, &head, &mut *source)
+        };
         // A `fiel` box, applied below, overrules the pictures.
         let boxed = meta.field_orders.get(i).copied().flatten();
-        if let Some(info) = info.as_mut().filter(|_| boxed.is_none()) {
+        if let Some(info) = info
+            .as_mut()
+            .filter(|_| boxed.is_none() && undecoded.is_none())
+        {
             if track.description.codec == Codec::H264 && info.field_order.is_none() {
                 info.field_order = first_field_order(movie, track, &head, &mut *source, limits);
             }
@@ -640,8 +656,21 @@ pub(super) fn probe<S: Source>(
         report
             .time_bases
             .push((1, i64::from(track.timescale.max(1))));
+        if let Some(depth) = info.as_mut().and_then(|info| info.has_b_frames.as_mut()) {
+            if *depth > 0 && track.description.codec == Codec::H264 && replayed(movie, track) {
+                let replay =
+                    replay_depth(movie, track, &mut *source, limits).map_err(Failure::library)?;
+                *depth = match (replay, track.edit_list) {
+                    (Some(replay), _) => replay.max(*depth),
+                    // A guess: the most common value.
+                    (None, coreav_isobmff::EditList::Multiple) => MAX_REORDER,
+                    (None, _) => *depth,
+                };
+            }
+        }
         let frame_bit_rate = eac3_frame_bit_rate(track, &audio_header);
-        let mut stream = stream(movie, track, &head, info, frame_bit_rate);
+        let described = undecoded.as_ref().unwrap_or(track);
+        let mut stream = stream(movie, described, &head, info, frame_bit_rate);
         if track.kind == TrackKind::Video {
             let get =
                 |key| {
@@ -658,15 +687,15 @@ pub(super) fn probe<S: Source>(
                 && !matches!(real, Some("0/0" | "1/0"));
         }
         super::metadata::downmix(&mut stream.entries, &audio_header);
-        // The samples the first packet's side data skips; with one media
+        // The samples the first packet's side data skips; with a media
         // edit, counted from the first sample listed, not the first stored.
-        let initial = match track.edit_list {
-            coreav_isobmff::EditList::Simple { .. } if track.kind == TrackKind::Audio => {
-                edit_skip(movie, track, gapless, &mut *source, limits)
-                    .map_err(Failure::library)?
-                    .unwrap_or(0)
-            }
-            _ => skip,
+        let edited = track.edit_list != coreav_isobmff::EditList::None;
+        let initial = if edited && track.kind == TrackKind::Audio {
+            edit_skip(movie, track, &head, gapless, &mut *source, limits)
+                .map_err(Failure::library)?
+                .unwrap_or(0)
+        } else {
+            skip
         };
         if initial > 0 {
             if let Some((_, padding)) = stream
@@ -1182,13 +1211,9 @@ pub(super) fn head<S: Source>(
     }
     let decode_times = read.iter().map(|p| p.dts).collect();
     let packets = read.get(..START_PACKETS).unwrap_or(&read);
-    let pts: Vec<i64> = packets
-        .iter()
-        .filter_map(|p| p.pts.and_then(|r| i64::try_from(r.round()).ok()))
-        .collect();
     let mut reorder = 0;
-    for (i, p) in pts.iter().enumerate() {
-        let later = pts.iter().take(i).filter(|q| *q > p).count();
+    for (i, p) in packets.iter().enumerate() {
+        let later = packets.iter().take(i).filter(|q| q.cts > p.cts).count();
         reorder = reorder.max(u32::try_from(later).unwrap_or(u32::MAX));
     }
     Ok(Head {
@@ -1435,19 +1460,19 @@ fn first_field_order<S: Source>(
 }
 
 /// Where the first sample `ffprobe` decodes is, and its size, when the
-/// edit list starts past the beginning of the media: the sync sample at or
-/// before the first one that lasts past the first media edit's start, or
-/// before the end of the track when none does. Whatever the edit's rate
-/// and the edits after it, and only for samples in the movie box (found
-/// black box).
+/// edit list starts past the beginning of the media: the last sync sample
+/// of the movie box that is both decoded and shown no later than the first
+/// media edit's start, whatever the edit's rate and the edits after it
+/// (found black box: 4,000 random sets of sync samples, composition offsets
+/// and starts).
 fn first_decoded<S: Source>(
     movie: &Movie,
     track: &Track,
     source: &mut S,
     limits: &Limits,
 ) -> Option<(u64, u32)> {
-    let start = track.edits.iter().find(|e| e.media_time >= 0)?.media_time;
-    if start == 0 || track.sample_count == 0 {
+    let (start, _) = media_edits(track).next()?;
+    if start <= 0 {
         return None;
     }
     let mut budget = Budget::new(limits);
@@ -1455,16 +1480,132 @@ fn first_decoded<S: Source>(
         .packets(track.index, &mut *source, limits, &mut budget)
         .ok()?;
     let mut sync = None;
-    for packet in packets {
+    for packet in packets.take(usize::try_from(track.sample_count).ok()?) {
         let packet = signed_offsets(track, packet.ok()?);
-        if packet.keyframe {
-            sync = Some((packet.offset, packet.size));
-        }
-        if packet.cts.saturating_add(i64::from(packet.duration)) > start {
+        if packet.dts > start {
             break;
+        }
+        if packet.keyframe && packet.cts <= start {
+            sync = Some((packet.offset, packet.size));
         }
     }
     sync
+}
+
+/// The media time and the duration of the entries of a track's edit list,
+/// from its first media edit on.
+fn media_edits(track: &Track) -> impl Iterator<Item = (i64, u64)> {
+    track
+        .edits
+        .iter()
+        .map(|edit| (edit.media_time, edit.segment_duration))
+        .skip_while(|(media_time, _)| *media_time == -1)
+}
+
+/// An H.264 or AAC track as `ffprobe` describes it when its edit list
+/// presents nothing: without what only decoding tells. Other codecs lose
+/// other entries, which are not modelled.
+fn undecoded(movie: &Movie, track: &Track) -> Option<Track> {
+    let modelled = matches!(track.description.codec, Codec::H264 | Codec::Aac);
+    (modelled && only_empty_edits(movie, track)).then(|| {
+        let mut bare = track.clone();
+        bare.description.profile = None;
+        bare.description.parameter_set_color = None;
+        bare
+    })
+}
+
+/// Whether `ffprobe` reads a track's samples again for a further entry of
+/// its edit list, an empty one after a media edit included.
+fn replayed(movie: &Movie, track: &Track) -> bool {
+    !movie.has_fragments() && media_edits(track).nth(1).is_some()
+}
+
+/// The deepest an H.264 decoder reorders frames (ITU-T H.264 A.3.1).
+const MAX_REORDER: u32 = 16;
+
+/// How deep `ffprobe` reorders a track that it reads through several edits,
+/// at most [`MAX_REORDER`]: the most packets listed before one that is shown
+/// earlier, over the whole listing (found black box on random lists).
+/// `None` where the listing is not known.
+fn replay_depth<S: Source>(
+    movie: &Movie,
+    track: &Track,
+    source: &mut S,
+    limits: &Limits,
+) -> Result<Option<u32>, coreav_isobmff::Error> {
+    let mut work = Work {
+        held: MAX_SPLICED_SAMPLES,
+        steps: limits.max_sample_work,
+    };
+    let listing = spliced(movie, track, source, limits, &mut work)?;
+    let Some(listing) = listing.filter(|listing| listing.settled) else {
+        return Ok(None);
+    };
+    // The latest times listed so far, in order.
+    let mut latest = std::collections::VecDeque::new();
+    let mut depth = 0;
+    for segment in &listing.segments {
+        let samples = listing.samples.get(segment.first..=segment.last);
+        for sample in samples.unwrap_or_default() {
+            let time = sample.cts.saturating_add(segment.offset);
+            let at = latest.partition_point(|t| *t <= time);
+            depth = depth.max(latest.len() - at);
+            latest.insert(at, time);
+            if latest.len() > MAX_REORDER as usize {
+                latest.pop_front();
+            }
+        }
+    }
+    Ok(u32::try_from(depth).ok())
+}
+
+/// Whether `ffprobe`'s answer for a track without fragments depends on its
+/// edit list in a way that is not known: when the list presents nothing,
+/// starts past the end of the samples or has a media time below -1, when
+/// its first media edit has no length in a track that is audio or
+/// `reorders` frames, or when any entry shows no sample of such H.264.
+pub(super) fn unsettled_edits<S: Source>(
+    movie: &Movie,
+    track: &Track,
+    reorders: bool,
+    source: &mut S,
+    limits: &Limits,
+) -> Result<bool, coreav_isobmff::Error> {
+    if movie.has_fragments() || track.edits.is_empty() {
+        return Ok(false);
+    }
+    let Some((start, length)) = media_edits(track).next() else {
+        return Ok(true);
+    };
+    let late = u64::try_from(start).is_ok_and(|start| start >= track.sample_duration);
+    let bare = length == 0 && (reorders || track.kind == TrackKind::Audio);
+    if late || bare || track.edits.iter().any(|edit| edit.media_time < -1) {
+        return Ok(true);
+    }
+    if !reorders || track.description.codec != Codec::H264 {
+        return Ok(false);
+    }
+    if replayed(movie, track) {
+        return Ok(replay_depth(movie, track, source, limits)?.is_none());
+    }
+    let den = u128::from(movie.timescale.max(1));
+    let ticks = (u128::from(length) * u128::from(track.timescale) + den / 2) / den;
+    let end = start.saturating_add(i64::try_from(ticks).unwrap_or(i64::MAX));
+    let mut budget = Budget::new(limits);
+    for packet in movie.packets(track.index, source, limits, &mut budget)? {
+        let packet = signed_offsets(track, packet?);
+        if packet.cts >= start && packet.cts < end {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether a track's edit list presents none of its media, so that
+/// `ffprobe` decodes nothing of it.
+fn only_empty_edits(movie: &Movie, track: &Track) -> bool {
+    !movie.has_fragments() && !track.edits.is_empty() && media_edits(track).next().is_none()
 }
 
 /// The bit rate of an E-AC-3 track's first syncframe, which `ffprobe`
@@ -1677,18 +1818,7 @@ pub(super) fn stream(
         e.push(("coded_height", ch.map_or(Value::Na, int)));
         e.push(("closed_captions", Value::Int(0)));
         e.push(("film_grain", Value::Int(0)));
-        // An H.264 stream that reorders frames, played through several
-        // edits, is fed to the decoder edit after edit, its presentation
-        // times going back at every edit, and `ffprobe` then reports the
-        // decoder's deepest delay, 16 frames: on streams crafted with two
-        // and three edits, contiguous, overlapping or around an empty one;
-        // not with one edit, nor for H.265.
-        let multiple = track.edit_list == coreav_isobmff::EditList::Multiple;
-        let has_b_frames = match info.has_b_frames {
-            Some(n) if n > 0 && multiple && d.codec == Codec::H264 => Some(16),
-            other => other,
-        };
-        e.push(("has_b_frames", has_b_frames.map_or(Value::Na, int)));
+        e.push(("has_b_frames", info.has_b_frames.map_or(Value::Na, int)));
         // The container's ratio (`pasp`), else the one the stream signals.
         let header = header_aspect(track.presentation_size, &matrix, w, h);
         let aspect = d.pixel_aspect.or(info.sar.ratio()).or(header).or_else(|| {
@@ -2152,10 +2282,12 @@ fn hdr_boxes(entry_boxes: &[coreav_isobmff::CodecConfig]) -> Option<Vec<SideData
 
 /// A track's own duration in its ticks, as `ffprobe` reads it: without
 /// an edit list the decode durations of every sample, no longer than the
-/// media header says unless fragments follow; with one media edit, no
-/// longer than it and a leading empty edit present ([`Track::duration`],
-/// which the stream oracle checks, is the media edit's); otherwise the
-/// probe's.
+/// media header says unless fragments follow; with an edit list and no
+/// fragments, no longer than all its entries together, empty ones, dwells
+/// and repeats included, whatever their rate and order, each rounded to the
+/// nearest tick (crafted lists of 2 to 9 random entries); otherwise the
+/// probe's ([`Track::duration`], which the stream oracle checks, is what
+/// the edit list presents).
 fn media_duration(movie: &Movie, track: &Track) -> Option<i64> {
     let edited = track.duration.and_then(crate::time::rounded);
     let header = i64::try_from(track.mdhd_duration).ok().filter(|d| *d > 0);
@@ -2174,6 +2306,17 @@ fn media_duration(movie: &Movie, track: &Track) -> Option<i64> {
             samples.checked_add(start)
         }
         (coreav_isobmff::EditList::None, Some(samples)) => Some(samples),
+        (_, Some(samples)) if !movie.has_fragments() && movie.timescale > 0 => {
+            let den = u128::from(movie.timescale);
+            let listed = track.edits.iter().try_fold(0u128, |sum, edit| {
+                let ticks = u128::from(edit.segment_duration) * u128::from(track.timescale);
+                sum.checked_add((ticks + den / 2) / den)
+            });
+            let listed = listed
+                .and_then(|ticks| i64::try_from(ticks).ok())
+                .unwrap_or(i64::MAX);
+            Some(header.map_or(listed, |h| h.min(listed)).min(samples))
+        }
         (coreav_isobmff::EditList::Simple { empty, segment, .. }, Some(samples))
             if segment > 0 && empty > 0 && movie.timescale > 0 =>
         {
@@ -2191,21 +2334,6 @@ fn media_duration(movie: &Movie, track: &Track) -> Option<i64> {
             Some(edited.map_or(samples, |e| e.min(samples)))
         }
         (_, None) => edited.filter(|d| *d > 0).or(header),
-        // Several edits last as long as all of them, empty ones in
-        // between included (`edit_multi_empty.mp4`: 4 s of media, 1 s
-        // empty, 5 s of media last 10 s), rounded to the nearest tick, and
-        // no longer than the samples or the media header.
-        (coreav_isobmff::EditList::Multiple, Some(samples)) if movie.timescale > 0 => {
-            let total = track.edits.iter().try_fold(0u128, |sum, e| {
-                sum.checked_add(u128::from(e.segment_duration))
-            });
-            let den = u128::from(movie.timescale);
-            total
-                .and_then(|t| t.checked_mul(u128::from(track.timescale)))
-                .and_then(|t| i64::try_from((t + den / 2) / den).ok())
-                .map(|t| header.map_or(t, |h| h.min(t)).min(samples))
-                .or(edited)
-        }
         _ => edited,
     }
 }
@@ -2217,7 +2345,9 @@ fn media_duration(movie: &Movie, track: &Track) -> Option<i64> {
 /// tracks with an empty media header and tracks whose samples last zero
 /// ticks; timecode tracks and tracks with an edit list keep their own).
 fn stream_duration(movie: &Movie, track: &Track) -> Option<i64> {
-    let own = media_duration(movie, track).filter(|d| *d > 0);
+    // Only an edit list without fragments states a duration of 0.
+    let listed = !track.edits.is_empty() && !movie.has_fragments();
+    let own = media_duration(movie, track).filter(|d| *d > 0 || listed);
     if !matches!(track.kind, TrackKind::Data | TrackKind::Subtitle)
         || track.edit_list != coreav_isobmff::EditList::None
     {
@@ -2544,7 +2674,7 @@ fn output_span(
     let duration = first
         .zip(last)
         .and_then(|(f, l)| l.checked_sub(f))
-        .filter(|d| *d >= 0);
+        .filter(|d| *d > 0);
     (first, duration)
 }
 
@@ -2586,7 +2716,7 @@ fn span(streams: &[(StreamKind, i64, Option<i64>, Option<i64>)]) -> (Option<i64>
     let duration = first
         .zip(last)
         .and_then(|(f, l)| l.checked_sub(f))
-        .filter(|d| *d >= 0);
+        .filter(|d| *d > 0);
     (first, duration)
 }
 
@@ -2760,6 +2890,9 @@ struct Spliced {
     samples: Vec<Held>,
     /// The media edits' listings, in turn.
     segments: Vec<Segment>,
+    /// Whether every one presents a sample: how `ffprobe` times the others
+    /// is not modelled.
+    settled: bool,
 }
 
 /// One media edit's listing.
@@ -2939,6 +3072,43 @@ impl Reach {
         Ok(best)
     }
 
+    /// The last sample composed at or before `m`.
+    fn last_by(
+        &self,
+        samples: &[Held],
+        m: i64,
+        work: &mut Work,
+    ) -> Result<Option<usize>, Exhausted> {
+        let hi = samples.partition_point(|p| p.dts.saturating_add(self.min) <= m);
+        for (i, p) in samples.iter().enumerate().take(hi).rev() {
+            work.spend(1)?;
+            if p.cts <= m {
+                return Ok(Some(i));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The first sample, from `f` on, composed in `[start, end)`.
+    fn first_within(
+        &self,
+        samples: &[Held],
+        f: usize,
+        (start, end): (i64, i64),
+        work: &mut Work,
+    ) -> Result<Option<usize>, Exhausted> {
+        for (i, p) in samples.iter().enumerate().skip(f) {
+            if p.dts.saturating_add(self.min) >= end {
+                break;
+            }
+            work.spend(1)?;
+            if p.cts >= start && p.cts < end {
+                return Ok(Some(i));
+            }
+        }
+        Ok(None)
+    }
+
     /// The first sample lasting past `from`.
     fn first_past(
         &self,
@@ -2984,8 +3154,8 @@ impl Reach {
 }
 
 /// A track's [`Spliced`] listing; `None` for a track without several
-/// edits, in a movie with fragments, or with an entry at a rate other than
-/// 1 (`ffprobe`'s dwells are not modelled).
+/// edits, in a movie with fragments, or, unless it is video, with a media
+/// time below -1 (not measured). `ffprobe` ignores the entries' rates.
 fn spliced<S: Source>(
     movie: &Movie,
     track: &Track,
@@ -3021,10 +3191,7 @@ fn spliced_within<S: Source>(
         coreav_isobmff::EditList::Multiple | coreav_isobmff::EditList::Unsupported
     ) || movie.has_fragments()
         || movie.timescale == 0
-        || track
-            .edits
-            .iter()
-            .any(|e| e.media_time < -1 || (e.media_time >= 0 && e.media_rate != 0x0001_0000))
+        || track.kind != TrackKind::Video && track.edits.iter().any(|e| e.media_time < -1)
     {
         return Ok(None);
     }
@@ -3064,6 +3231,7 @@ fn spliced_within<S: Source>(
     let mut start: i64 = 0;
     let mut media_seen = false;
     let mut segments = Vec::new();
+    let mut settled = true;
     // `C`: how far the first edit's anchor sample decodes before its start.
     let mut anchor: Option<i64> = None;
     for e in &track.edits {
@@ -3090,23 +3258,32 @@ fn spliced_within<S: Source>(
         // `F`: the first sample in decode order composed at or after the
         // media time.
         let Some(f) = reach.first_from(&samples, m, work)? else {
+            settled = false;
             continue;
         };
-        let Some(f_sample) = samples.get(f).copied() else {
+        // The sample whose decode time places the edit: for video, the first
+        // one that the edit presents.
+        let shown = if audio {
+            Some(f)
+        } else {
+            reach.first_within(&samples, f, (m, end), work)?
+        };
+        settled &= shown.is_some();
+        let Some(placed) = samples.get(shown.unwrap_or(f)).copied() else {
             return Ok(None);
         };
         let offset = if first_edit {
             let snap = if audio {
                 m
             } else {
-                reach.snap(&samples, f, m, work)?.unwrap_or(f_sample.cts)
+                reach.snap(&samples, f, m, work)?.unwrap_or(placed.cts)
             };
-            anchor = f_sample.dts.checked_sub(snap);
+            anchor = placed.dts.checked_sub(snap);
             entry_start.checked_sub(snap)
         } else {
             entry_start
                 .checked_add(anchor.unwrap_or(0))
-                .and_then(|t| t.checked_sub(f_sample.dts))
+                .and_then(|t| t.checked_sub(placed.dts))
         };
         let Some(offset) = offset else {
             return Ok(None);
@@ -3121,7 +3298,7 @@ fn spliced_within<S: Source>(
             let mut at = 0;
             for (i, p) in samples.iter().enumerate().take(f.saturating_add(1)).rev() {
                 work.spend(1)?;
-                if p.keyframe {
+                if p.keyframe && p.cts <= m && p.dts <= m {
                     at = i;
                     break;
                 }
@@ -3135,9 +3312,14 @@ fn spliced_within<S: Source>(
             window: (m, end),
             overlap: audio && first_edit,
         };
-        // To the first sync sample at or after the last presented one, the
-        // second with composition offsets.
-        let presented_last = reach.last_presented(&samples, &segment, work)?.unwrap_or(f);
+        // To the first sync sample at or after the last presented one, or
+        // the last one composed by the media time when the edit presents
+        // none, the second with composition offsets.
+        let presented_last = match (reach.last_presented(&samples, &segment, work)?, shown) {
+            (Some(last), _) => last,
+            (None, Some(_)) => f,
+            (None, None) => reach.last_by(&samples, m, work)?.unwrap_or(f),
+        };
         let mut syncs = 0;
         for (i, p) in samples.iter().enumerate().skip(presented_last) {
             work.spend(1)?;
@@ -3154,7 +3336,11 @@ fn spliced_within<S: Source>(
         work.spend(u64::try_from(listed).unwrap_or(u64::MAX))?;
         segments.push(segment);
     }
-    Ok(Some(Spliced { samples, segments }))
+    Ok(Some(Spliced {
+        samples,
+        segments,
+        settled,
+    }))
 }
 
 /// Which samples of a track with a simple edit list `ffprobe` lists, and
@@ -3327,33 +3513,40 @@ fn audio_lists_from(p: &coreav_isobmff::Packet, m: i64, timescale: i64) -> bool 
     p.cts.saturating_add(i64::from(p.duration)) > m.saturating_sub(timescale) || p.cts >= m
 }
 
-/// The samples the decoder skips at the start of an audio track with one
-/// media edit: from the first sample listed ([`audio_lists_from`]) to the
-/// edit's media time, or the iTunes gapless delay when the file has one, as
-/// the first packet's Skip Samples side data counts them.
+/// The samples the decoder skips at the start of an audio track with an
+/// edit list, by its first media edit: from the first sample listed
+/// ([`audio_lists_from`]) to the edit's media time, or the iTunes gapless
+/// delay when the file has one, as the first packet's Skip Samples side data
+/// counts them.
 fn edit_skip<S: Source>(
     movie: &Movie,
     track: &Track,
+    head: &Head,
     gapless: Option<i64>,
     source: &mut S,
     limits: &Limits,
 ) -> Result<Option<i64>, coreav_isobmff::Error> {
-    let coreav_isobmff::EditList::Simple { media_time, .. } = track.edit_list else {
+    let simple = matches!(track.edit_list, coreav_isobmff::EditList::Simple { .. });
+    let Some((media_time, _)) = media_edits(track)
+        .next()
+        .filter(|_| simple || !movie.has_fragments())
+    else {
         return Ok(None);
     };
     let m = media_time.max(0);
     let timescale = i64::from(track.timescale.max(1));
     let mut budget = Budget::new(limits);
-    let iter = match movie.packets(track.index, &mut *source, limits, &mut budget) {
+    let mut iter = match movie.packets(track.index, &mut *source, limits, &mut budget) {
         Ok(iter) => iter,
         Err(error) => {
             quiet(error)?;
             return Ok(None);
         }
     };
-    for packet in iter {
-        let packet = match packet {
-            Ok(packet) => signed_offsets(track, packet),
+    let grouped = group_samples(track, head.steps.first().copied()).unwrap_or(1);
+    while let Some(run) = iter.next_run(grouped) {
+        let packet = match run {
+            Ok(run) => signed_offsets(track, pcm_packet(&run, 0, 0)),
             Err(error) => {
                 quiet(error)?;
                 return Ok(None);

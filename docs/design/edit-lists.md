@@ -236,7 +236,20 @@ time `d`, duration, sync flag), media timescale `T` and movie timescale `M`:
    can be listed several times: once at the end of one edit, and again in
    the next edit's preroll or presented samples.
 
-CoreAV differs from this in three ways, and each one is a known divergence
+`ffprobe` 9.0.2, which `coreav ffprobe` follows, reads some lists in more
+detail than the rules above say:
+- An entry's rate is ignored: a dwell (rate 0) or another rate is listed
+  like rate 1.
+- For video, the preroll sample of rule 7 is the last sync sample that is
+  both decoded and shown no later than `media_time`.
+- For video, rules 4 and 5 anchor the decode time of the first sample in
+  decode order that the edit presents, not of `F`. The two differ when an
+  edit ends before `F` is shown.
+
+How it times an entry that presents no sample, or lists whose first media
+edit presents a single picture, is not modelled.
+
+CoreAV's packets differ from this in three ways, and each one is a known divergence
 (KD-EDIT-MULTI):
 - the anchoring and rounding of rules 1, 4 and 5;
 - rule 2's treatment of a middle empty edit;

@@ -2,7 +2,7 @@
 //! where it differs from the same file on disk
 //! (`docs/design/ffprobe-stdin-json.md`, "Media of any size").
 
-use super::iso::{Head, head, stream, video_info, video_rates};
+use super::iso::{Head, head, stream, unsettled_edits, video_info, video_rates};
 use super::model::Value;
 use super::video::VideoInfo;
 use super::{Reach, Report, StreamKind};
@@ -73,6 +73,18 @@ pub(super) fn apply<S: Source>(
     limits: &Limits,
     reach: Reach,
 ) -> Result<(), Failure> {
+    if reach == Reach::File {
+        return Ok(());
+    }
+    for (track, stream) in movie.tracks.iter().zip(&report.streams) {
+        let reorders = stream
+            .entries
+            .iter()
+            .any(|(key, value)| *key == "has_b_frames" && !matches!(value, Value::Int(0)));
+        let unsettled = unsettled_edits(movie, track, reorders, &mut *source, limits)
+            .map_err(Failure::library)?;
+        require(!unsettled)?;
+    }
     if reach == Reach::Any {
         return Ok(());
     }
@@ -107,7 +119,7 @@ pub(super) fn apply<S: Source>(
                 .all(|s| matches!(s.kind, StreamKind::Video | StreamKind::Audio)),
     )?;
     match reach {
-        Reach::Any => Ok(()),
+        Reach::File | Reach::Any => Ok(()),
         Reach::Held => sampled(movie, source, limits),
         Reach::Forward => interleaved(movie, source, size, limits),
         Reach::Tables => without_samples(report, movie, source, size, limits),
