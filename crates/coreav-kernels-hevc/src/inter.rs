@@ -35,6 +35,7 @@ impl<'a> RefPlane<'a> {
     }
 
     #[doc(hidden)]
+    #[inline]
     pub fn prefix(
         data: &'a [u16],
         stride: usize,
@@ -148,6 +149,7 @@ impl InterPrediction {
     }
 
     #[doc(hidden)]
+    #[inline]
     pub fn support(
         self,
         reference_width: usize,
@@ -171,24 +173,17 @@ impl InterPrediction {
         if width == 0 || height == 0 || width > limit || height > limit {
             return Err(Error::Rectangle);
         }
-        let mask = (1 << bits) - 1;
-        let axes = [
-            (self.x, self.motion.x, width, reference_width),
-            (self.y, self.motion.y, height, reference_height),
-        ]
-        .map(|(origin, motion, output, reference)| {
-            let phase = motion & mask;
+        let axis = |origin: usize, motion: i16, output: usize, reference: usize| {
+            let phase = motion & ((1 << bits) - 1);
             let base = origin as i64 + i64::from(motion >> bits);
             let start = base + if phase == 0 { 0 } else { first_tap };
             let end = base + output as i64 - 1 + if phase == 0 { 0 } else { first_tap + taps - 1 };
-            (
-                start,
-                phase,
-                start.clamp(0, reference as i64 - 1) as usize,
-                end.clamp(0, reference as i64 - 1) as usize,
-            )
-        });
-        let [(xs, xp, xf, xl), (ys, yp, yf, yl)] = axes;
+            let limit = reference as i64 - 1;
+            let [first, last] = [start, end].map(|at| at.clamp(0, limit) as usize);
+            (start, phase, first, last)
+        };
+        let (xs, xp, xf, xl) = axis(self.x, self.motion.x, width, reference_width);
+        let (ys, yp, yf, yl) = axis(self.y, self.motion.y, height, reference_height);
         Ok(InterSupport {
             start: [xs, ys],
             phase: [xp, yp],
@@ -744,7 +739,7 @@ const VECTOR_SCRATCH_BYTES: usize =
 #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
 const _: () = assert!(VECTOR_SCRATCH_BYTES <= crate::SCRATCH_BYTES);
 
-impl Target<'_> {
+impl<'a> Target<'a> {
     fn size(&self) -> (usize, usize) {
         match self {
             Self::Predictor(output) => (output.width, output.height),
@@ -753,6 +748,18 @@ impl Target<'_> {
             Self::First(output) => (output.width, output.height),
             #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
             Self::Second(output, _) => (output.width, output.height),
+        }
+    }
+
+    #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
+    fn whole(self) -> crate::simd::Block<'a> {
+        use crate::simd::Block;
+
+        match self {
+            Self::Predictor(output) => Block::Predictor(output),
+            Self::Samples(output, _) => Block::Samples(output),
+            Self::First(output) => Block::First(output),
+            Self::Second(output, held) => Block::Second(output, held),
         }
     }
 
@@ -888,7 +895,6 @@ fn interpolate_into(
         let Some(vector) = vector else {
             break 'vector target;
         };
-        let mut target = target;
         let source_rows = height + y_filter.len().saturating_sub(1);
         if consecutive && y_start >= 0 && y_start + source_rows as i64 <= reference.height as i64 {
             let source = (y_start as usize)
@@ -909,7 +915,7 @@ fn interpolate_into(
                 x_filter,
                 y_filter,
                 config.depth,
-                target.band(0, height)?,
+                target.whole(),
             );
         }
         if validate_support(config, reference, &support).is_err() {

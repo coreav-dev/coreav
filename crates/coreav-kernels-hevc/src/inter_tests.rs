@@ -1418,7 +1418,11 @@ fn interpolation_accesses_only_the_source_rows_and_the_output() {
     let (mut sources, mut outputs) = (Fence::new(), Fence::new());
     for (component, limit, taps) in [(Component::Luma, 64, 8), (Component::Chroma, 32, 4)] {
         let lead = taps / 2 - 1;
-        for (width, height) in (1..=limit).flat_map(|width| [(width, 1), (width, 6)]) {
+        let tall = (1..=21).map(|width| (width, limit));
+        for (width, height) in (1..=limit)
+            .flat_map(|width| [(width, 1), (width, 6)])
+            .chain(tall)
+        {
             for (px, py) in [(0, 0), (1, 0), (0, 2), (3, 1)] {
                 let bits = if width % 2 == 0 { 8 } else { 10 };
                 let depth = BitDepth::new(bits).unwrap();
