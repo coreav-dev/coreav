@@ -2107,6 +2107,7 @@ mod tests {
         let other = [0x68, 0x5B, 0x83, 0xCB, 0x22, 0xC0];
         let replacement = [0x68, 0xEB, 0x83, 0xCB, 0x22, 0xC0];
         let slice = [0x65, 0x88, 0x82, 0x2C, 0x0A, 0x7F, 0xCF, 0x1A, 0x7B];
+        let slice_of_other = [0x65, 0x88, 0x40, 0x8B, 0x02, 0x9F, 0xF3, 0xC6, 0x9E, 0xC0];
         let top_first = [0x06, 0x01, 0x01, 0x32, 0x80];
         let mut record = vec![1, 0x64, 0, 0x15, 0xFF, 0xE1, 0, sps.len() as u8];
         record.extend_from_slice(&sps);
@@ -2114,20 +2115,30 @@ mod tests {
         record.extend_from_slice(&other);
         record.extend_from_slice(&[0, 6]);
         record.extend_from_slice(&coded);
-        let sample = |nals: &[&[u8]]| {
+        let with_lengths = |bytes: usize, nals: &[&[u8]]| {
             let mut out = Vec::new();
             for nal in nals {
-                out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+                out.extend_from_slice(&(nal.len() as u32).to_be_bytes()[4 - bytes..]);
                 out.extend_from_slice(nal);
             }
             out
         };
+        let sample = |nals: &[&[u8]]| with_lengths(4, nals);
         for (nals, expected) in [
             (vec![&slice[..]], "bb"),
+            (vec![&slice_of_other], "progressive"),
             (vec![&top_first, &slice], "tt"),
             (vec![&replacement, &slice], "progressive"),
         ] {
             assert_eq!(avc_field_order(&record, &sample(&nals)), Some(expected));
+        }
+        for bytes in [1, 2] {
+            let mut record = record.clone();
+            record[4] = 0xFC | (bytes as u8 - 1);
+            assert_eq!(
+                avc_field_order(&record, &with_lengths(bytes, &[&top_first, &slice])),
+                Some("tt")
+            );
         }
         let whole = sample(&[&top_first, &slice]);
         assert_eq!(
