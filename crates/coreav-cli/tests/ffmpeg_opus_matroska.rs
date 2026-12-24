@@ -234,7 +234,7 @@ fn matroska_audio_output_refuses_what_it_does_not_write() {
         &["-i", "in.mp4", "-c:v", "copy", "out.webm"],
         &["-i", "in.mp4", "-vn", "-c:a", "aac", "out.mka"],
         &["-i", "in.mkv", "-t", "1", "out.webm"],
-        &["-i", "in.mkv", "-ar", "24000", "out.webm"],
+        &["-i", "in.mkv", "-ar", "44100", "out.webm"],
         &["-i", "in.mkv", "-c", "copy", "-f", "matroska", "-"],
         &["-i", "in.mp4", "-c:a", "libopus", "-f", "matroska", "-"],
     ] {

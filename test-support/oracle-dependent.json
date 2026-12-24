@@ -158,10 +158,15 @@
   ],
   "crates/coreav-cli/tests/ffmpeg_ogg.rs": [
     "a_closed_reader_of_ogg_output_ends_it_quietly",
+    "a_lower_rate_keeps_the_time_in_mp4",
+    "downmixes_have_the_oracles_level",
     "late_audio_keeps_its_start_in_ogg",
     "ogg_opus_files_have_the_oracles_structure",
     "ogg_opus_goes_to_standard_output",
-    "ogg_output_refuses_what_it_does_not_write"
+    "ogg_output_refuses_what_it_does_not_write",
+    "opus_options_match_the_oracle",
+    "surround_has_the_oracles_structure_and_its_own_channels",
+    "the_encoder_rate_is_the_oracles"
   ],
   "crates/coreav-cli/tests/ffmpeg_opus_matroska.rs": [
     "last_packets_of_every_length_match_the_oracle",

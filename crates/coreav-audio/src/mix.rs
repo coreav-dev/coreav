@@ -51,8 +51,13 @@ impl Matrix {
     /// right); an unknown layout is mixed to mono with equal gains and not
     /// to stereo. The gains are scaled so that no output exceeds full
     /// scale: when a row's absolute gains sum to more than 1, every row is
-    /// divided by the largest sum.
-    pub(crate) fn new(channels: u16, mask: u32, target: u16) -> Result<Self, Error> {
+    /// divided by the largest sum. `unscaled` leaves that out.
+    pub(crate) fn new(
+        channels: u16,
+        mask: u32,
+        target: u16,
+        unscaled: bool,
+    ) -> Result<Self, Error> {
         let inputs = usize::from(channels);
         let outputs = usize::from(target);
         let out_mask = match target {
@@ -106,7 +111,7 @@ impl Matrix {
             .chunks(inputs.max(1))
             .map(|row| row.iter().map(|g| g.abs()).sum::<f32>())
             .fold(0.0f32, f32::max);
-        if largest > 1.0 {
+        if largest > 1.0 && !unscaled {
             gains.iter_mut().for_each(|g| *g /= largest);
         }
         Ok(Self {
@@ -180,7 +185,7 @@ mod tests {
     use super::*;
 
     fn gains(channels: u16, mask: u32, target: u16) -> Vec<f32> {
-        Matrix::new(channels, mask, target)
+        Matrix::new(channels, mask, target, false)
             .map(|m| m.gains)
             .unwrap_or_default()
     }
@@ -218,10 +223,22 @@ mod tests {
     }
 
     #[test]
+    fn unscaled_rows_keep_bs775s_gains() {
+        let h = HALF_POWER;
+        let mono = Matrix::new(2, 0x3, 1, true).unwrap();
+        assert!(close(&mono.gains, &[h, h]));
+        let stereo = Matrix::new(6, 0x3F, 2, true).unwrap();
+        assert!(close(
+            &stereo.gains,
+            &[1.0, 0.0, h, 0.0, h, 0.0, 0.0, 1.0, h, 0.0, 0.0, h]
+        ));
+    }
+
+    #[test]
     fn unknown_layouts() {
         assert!(close(&gains(3, 0, 1), &[1.0 / 3.0; 3]));
-        assert!(Matrix::new(3, 0, 2).is_err());
-        assert!(Matrix::new(6, 0x3F, 3).is_err());
+        assert!(Matrix::new(3, 0, 2, false).is_err());
+        assert!(Matrix::new(6, 0x3F, 3, false).is_err());
         assert!(close(&gains(2, 0, 1), &[0.5, 0.5]));
     }
 }

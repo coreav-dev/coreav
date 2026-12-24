@@ -24,8 +24,9 @@ use coreav_decode::ErrorKind;
 use coreav_isobmff::{BufferedSource, FileSource, FourCc, Rational, Source};
 use coreav_isobmff_write::AudioSample;
 use coreav_isobmff_write::mux::{RawBox, audio_sample_entry, esds};
+pub use coreav_worker::opus::{Application, Bandwidth, Vbr};
 use coreav_worker::opus::{
-    FRAME_SAMPLES, MAX_BITRATE, MAX_PRE_SKIP, MIN_BITRATE, PacketReader, ReadError, encode_args,
+    FRAME_SAMPLES, MAX_PRE_SKIP, MIN_BITRATE, PacketReader, ReadError, Settings, max_bitrate,
     packets_for,
 };
 use coreav_worker::{ExecLauncher, HugePages};
@@ -40,10 +41,10 @@ use crate::pipeline::{Error, Spool, spool_read};
 /// decoded audio is resampled to it, and it is the track's timescale.
 pub const SAMPLE_RATE: u32 = 48_000;
 
-/// The roll distance of the track, in samples: 80 ms of 20 ms packets, the
-/// pre-roll a decoder needs after a random access (opus-codec.org
-/// "Encapsulation of Opus in ISO Base Media File Format", 4.3.6.2).
-pub const ROLL: u16 = 4;
+/// The pre-roll a decoder needs after a random access, in samples: 80 ms
+/// (opus-codec.org "Encapsulation of Opus in ISO Base Media File Format",
+/// 4.3.6.2). The track's roll distance is the packets that cover it.
+pub const PRE_ROLL: u32 = 3_840;
 
 /// The roll distance of an AAC track, in frames: a frame's overlap with the
 /// one before it (ISO/IEC 14496-3 4.6.11, the MDCT's overlap and add).
@@ -60,11 +61,50 @@ const AAC_ENCODER_MEMORY: u64 = 2 << 30;
 /// Bytes retained from an encoder availability encode.
 const PROBE_ANSWER: usize = 64 << 10;
 
-/// The default bit rate in bits a second, for `channels` (1 or 2): 64,000
-/// for mono and 96,000 for stereo, the rates `ffmpeg -c:a libopus` encodes
-/// at without `-b:a`.
-pub fn default_bitrate(channels: u8) -> u32 {
-    if channels == 1 { 64_000 } else { 96_000 }
+/// How libopus encodes; the default is what `ffmpeg -c:a libopus` does
+/// without options.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpusOptions {
+    /// The rate to encode at, one of [`coreav_worker::opus::SAMPLE_RATES`];
+    /// `None` for 48 kHz.
+    pub sample_rate: Option<u32>,
+    /// Mix to 1 or 2 channels; `None` keeps the source's.
+    pub channels: Option<u16>,
+    /// How the bit rate varies.
+    pub vbr: Vbr,
+    /// What the encoder is tuned for.
+    pub application: Application,
+    /// Samples of a packet at 48 kHz, one of
+    /// [`coreav_worker::opus::FRAME_SIZES`].
+    pub frame_samples: u32,
+    /// 0 (fastest) to 10 (best).
+    pub complexity: u8,
+    /// The widest audio bandwidth; `None` for the encoder's choice.
+    pub bandwidth: Option<Bandwidth>,
+    /// In-band forward error correction.
+    pub fec: bool,
+    /// The expected packet loss, 0 to 100 percent.
+    pub packet_loss: u8,
+    /// The source has 16-bit samples: a downmix stays within full scale and
+    /// libopus is told their depth, as `ffmpeg` hands them over as integers.
+    pub sixteen_bit: bool,
+}
+
+impl Default for OpusOptions {
+    fn default() -> Self {
+        Self {
+            sample_rate: None,
+            channels: None,
+            vbr: Vbr::default(),
+            application: Application::default(),
+            frame_samples: FRAME_SAMPLES,
+            complexity: 10,
+            bandwidth: None,
+            fec: false,
+            packet_loss: 0,
+            sixteen_bit: false,
+        }
+    }
 }
 
 /// One audio stream encoded to Opus ([`crate::AudioMode::Opus`]).
@@ -73,9 +113,11 @@ pub struct OpusAudio {
     /// The source stream, by its position among all of the source's
     /// streams; `None` for the first audio stream that CoreAV decodes.
     pub stream: Option<usize>,
-    /// Bits a second, from [`MIN_BITRATE`] to [`MAX_BITRATE`]; `None`
-    /// for [`default_bitrate`].
+    /// Bits a second, from [`MIN_BITRATE`] to [`max_bitrate`]; `None`
+    /// for the default of [`Settings::new`].
     pub bitrate: Option<u32>,
+    /// How to encode.
+    pub options: OpusOptions,
     /// The program that runs as the Opus encoder with
     /// `coreav_worker::opus::ENCODE_ARG` first: the `coreav` program, a
     /// path. It runs through the sandbox launcher when the transcode has
@@ -143,7 +185,7 @@ pub struct AudioSummary {
     pub source_channels: u16,
     /// The encoder: `libopus`, `aac`, or `libmp3lame`.
     pub encoder: &'static str,
-    /// The output's channels: 1 or 2, the source's.
+    /// The output's channels: the source's, or those mixed to.
     pub channels: u8,
     /// The bit rate asked of the encoder, in bits a second; `None` for the
     /// external encoder's own default or MP3 quality mode.
@@ -151,7 +193,7 @@ pub struct AudioSummary {
     /// Samples per channel presented, at the output's rate (48 kHz for
     /// Opus, the source's for AAC and MP3): the decoded stream's.
     pub samples: u64,
-    /// Audio packets written: Opus packets of 20 ms, AAC frames of 1,024
+    /// Audio packets written: Opus packets (20 ms by default), AAC frames of 1,024
     /// samples, or MP3 frames of 1,152 or 576 samples.
     pub packets: u64,
     /// The encoded stream's presentation delay in output samples,
@@ -196,6 +238,8 @@ pub struct EncodedAudio {
     description: Description,
     /// The media timescale: the output's sample rate.
     pub(crate) timescale: u32,
+    /// The rate of the samples the encoder was given.
+    pub(crate) input_rate: u32,
     /// Media ticks before the first presented sample: where the caller of
     /// [`encode`] placed it, or where a Matroska source's stream starts
     /// ([`matroska_start`]); otherwise 0 for an MP4 source, whose leading
@@ -298,7 +342,11 @@ impl EncodedAudio {
             .checked_add(self.summary.samples)
             .and_then(|end| end.checked_add(self.start))
             .ok_or_else(|| encoder_error("Ogg granule position overflow".into()))?;
-        let head = ogg::head(self.summary.channels, self.summary.pre_skip);
+        let head = ogg::head(
+            self.summary.channels,
+            self.summary.pre_skip,
+            self.input_rate,
+        );
         let tags =
             ogg::tags(stream_tags, file_tags).map_err(|e| Error::Unsupported(e.to_string()))?;
         let mut pages = ogg::Pages::new(out, self.start, &head, &tags).map_err(failed)?;
@@ -500,10 +548,14 @@ pub fn encode<S: Source>(
                 format: SampleFormat::F32,
                 threads: 1,
                 sample_rate: match encode {
-                    Encode::Opus(_) => Some(SAMPLE_RATE),
+                    Encode::Opus(s) => Some(s.options.sample_rate.unwrap_or(SAMPLE_RATE)),
                     Encode::Aac(..) | Encode::Mp3(..) => None,
                 },
-                channels: None,
+                channels: match encode {
+                    Encode::Opus(s) => s.options.channels,
+                    Encode::Aac(..) | Encode::Mp3(..) => None,
+                },
+                unscaled_mix: matches!(encode, Encode::Opus(s) if !s.options.sixteen_bit),
                 skip_leading_silence: start.is_some(),
             };
             let mut late = LateStart { feed, format: None };
@@ -592,7 +644,7 @@ fn encode_with(
     max_spool_bytes: u64,
 ) -> Result<EncodedAudio, Error> {
     let (requested, bitrate, range) = match encode {
-        Encode::Opus(s) => (s.stream, s.bitrate, MIN_BITRATE..=MAX_BITRATE),
+        Encode::Opus(s) => (s.stream, s.bitrate, MIN_BITRATE..=max_bitrate(8)),
         Encode::Aac(s, _) => (s.stream, s.bitrate, aac::MIN_BITRATE..=aac::MAX_BITRATE),
         Encode::Mp3(s, _) => {
             let bitrate = match s.mode {
@@ -685,6 +737,10 @@ fn encode_with(
         let frame = 4 * u64::from(started.channels);
         let count = u64::try_from(held.len()).unwrap_or(u64::MAX) / frame;
         started.sent.fetch_add(count, Ordering::SeqCst);
+        let held = match started.order {
+            Some(order) => reordered(&held, order),
+            None => held,
+        };
         started.process.enqueue(held).map_err(Error::Encode)?;
     }
     let Some(started) = started.filter(|s| s.sent.load(Ordering::SeqCst) > 0) else {
@@ -696,10 +752,20 @@ fn encode_with(
         rate,
         bitrate,
         sent,
+        order: _,
         #[cfg(feature = "input-capture")]
         capture,
     } = started;
     let samples = sent.load(Ordering::SeqCst);
+    // Opus counts at 48 kHz whatever rate its encoder was given.
+    let input_rate = rate;
+    let (rate, samples) = match encode {
+        Encode::Opus(_) => (
+            SAMPLE_RATE,
+            samples.saturating_mul(u64::from(SAMPLE_RATE / rate.max(1))),
+        ),
+        Encode::Aac(..) | Encode::Mp3(..) => (rate, samples),
+    };
     let guard = if matches!(encode, Encode::Mp3(..)) {
         let frame = if rate >= 32_000 { 1152u64 } else { 576 };
         let guard = (frame - samples % frame) % frame;
@@ -722,6 +788,7 @@ fn encode_with(
     let (sizes, pre_skip, description, duration) = match output {
         Output::Opus(Packets {
             reader,
+            settings,
             mut file,
             sizes,
             ..
@@ -730,17 +797,24 @@ fn encode_with(
             file.flush().map_err(|e| Error::Spool(e.kind()))?;
             drop(file);
             let count = u64::try_from(sizes.len()).unwrap_or(u64::MAX);
-            if count != packets_for(pre_skip, samples) {
+            if count != packets_for(pre_skip, samples, settings.frame_samples) {
                 return Err(encoder_error(format!(
                     "the Opus encoder wrote {count} packets for {samples} samples"
                 )));
             }
-            let entry = sample_entry(channels, pre_skip, summary.stream.sample_rate)?;
+            let source_rate = match encode {
+                Encode::Opus(s) => s.options.sample_rate,
+                Encode::Aac(..) | Encode::Mp3(..) => None,
+            }
+            .unwrap_or(summary.stream.sample_rate);
+            let entry = sample_entry(channels, pre_skip, source_rate)?;
+            let roll =
+                u16::try_from(PRE_ROLL.div_ceil(settings.frame_samples.max(1))).unwrap_or(u16::MAX);
             (
                 sizes,
                 pre_skip,
-                Description::Mp4 { entry, roll: ROLL },
-                FRAME_SAMPLES,
+                Description::Mp4 { entry, roll },
+                settings.frame_samples,
             )
         }
         Output::External(Stdout {
@@ -890,6 +964,7 @@ fn encode_with(
         },
         description,
         timescale: rate,
+        input_rate,
         start: ticks(start_ns, rate),
         samples: sizes
             .into_iter()
@@ -1081,14 +1156,14 @@ fn ticks(ns: u64, rate: u32) -> u64 {
 
 /// The `Opus` sample entry with its `dOps` box (opus-codec.org
 /// "Encapsulation of Opus in ISO Base Media File Format", 4.3.1 and 4.3.2):
-/// `channels` output channels, channel mapping family 0 (mono or stereo),
-/// the pre-skip, the source's sample rate as the input rate and no gain.
+/// `channels` output channels, channel mapping family 0 (mono or stereo) or
+/// 1 (more), the pre-skip, the source's sample rate as the input rate and no gain.
 pub fn sample_entry(channels: u8, pre_skip: u16, input_rate: u32) -> Result<Vec<u8>, Error> {
     let mut payload = vec![0, channels];
     payload.extend_from_slice(&pre_skip.to_be_bytes());
     payload.extend_from_slice(&input_rate.to_be_bytes());
     payload.extend_from_slice(&0i16.to_be_bytes());
-    payload.push(0);
+    payload.extend_from_slice(&ogg::mapping(channels));
     audio_sample_entry(
         FourCc(*b"Opus"),
         u16::from(channels),
@@ -1205,6 +1280,8 @@ struct Started {
     bitrate: Option<u32>,
     /// Samples per channel sent to the encoder.
     sent: Arc<AtomicU64>,
+    /// The encoder's channel order, when it is not the decoder's.
+    order: Option<&'static [usize]>,
     #[cfg(feature = "input-capture")]
     capture: Option<CaptureStarted>,
 }
@@ -1230,12 +1307,16 @@ impl Feed<'_> {
 
     fn start_encoder(&mut self, format: &OutputFormat) -> Result<Started, Error> {
         let codec = self.encode.codec();
+        let order = matches!(self.encode, Encode::Opus(_))
+            .then(|| surround_order(format.channel_mask))
+            .flatten()
+            .filter(|order| order.len() == usize::from(format.channels));
         let channels = u8::try_from(format.channels)
             .ok()
-            .filter(|c| matches!(c, 1 | 2))
+            .filter(|c| matches!(c, 1 | 2) || order.is_some())
             .ok_or_else(|| {
                 Error::Unsupported(format!(
-                    "{codec} encoding of {} channels: CoreAV encodes mono and stereo",
+                    "{codec} encoding of {} channels in this layout",
                     format.channels
                 ))
             })?;
@@ -1247,14 +1328,26 @@ impl Feed<'_> {
         let file = BufWriter::with_capacity(1 << 16, self.spool.handle()?);
         let (bitrate, args, memory, output) = match self.encode {
             Encode::Opus(settings) => {
-                if rate != SAMPLE_RATE {
-                    return Err(encoder_error("the decoder's output is not 48 kHz".into()));
-                }
-                let bitrate = settings
-                    .bitrate
-                    .unwrap_or_else(|| default_bitrate(channels));
+                let options = &settings.options;
+                let default = Settings::new(channels, rate);
+                let settings = Settings {
+                    bitrate: settings.bitrate.unwrap_or(default.bitrate),
+                    vbr: options.vbr,
+                    application: options.application,
+                    frame_samples: options.frame_samples,
+                    complexity: options.complexity,
+                    bandwidth: options.bandwidth,
+                    fec: options.fec,
+                    packet_loss: options.packet_loss,
+                    sixteen_bit: options.sixteen_bit,
+                    ..default
+                };
+                settings
+                    .check()
+                    .map_err(|why| Error::Unsupported(format!("Opus encoding: {why}")))?;
                 let packets = Packets {
-                    reader: PacketReader::new(),
+                    reader: PacketReader::new(&settings),
+                    settings,
                     sent: Arc::clone(&sent),
                     file,
                     bytes: 0,
@@ -1262,8 +1355,8 @@ impl Feed<'_> {
                     sizes: Vec::new(),
                 };
                 (
-                    Some(bitrate),
-                    encode_args(channels, bitrate),
+                    Some(settings.bitrate),
+                    settings.args(),
                     ENCODER_MEMORY,
                     Output::Opus(packets),
                 )
@@ -1400,10 +1493,38 @@ impl Feed<'_> {
             rate,
             bitrate,
             sent,
+            order,
             #[cfg(feature = "input-capture")]
             capture,
         })
     }
+}
+
+/// For each channel of an Opus surround stream (RFC 7845 section 5.1.1.2),
+/// its place among the channels of the speakers `mask`, which WAV orders by
+/// their bits. These are the layouts mapping family 1 defines.
+fn surround_order(mask: u32) -> Option<&'static [usize]> {
+    Some(match mask {
+        0x7 => &[0, 2, 1],
+        0x33 => &[0, 1, 2, 3],
+        0x37 => &[0, 2, 1, 3, 4],
+        0x3F => &[0, 2, 1, 4, 5, 3],
+        0x70F => &[0, 2, 1, 5, 6, 4, 3],
+        0x63F => &[0, 2, 1, 6, 7, 4, 5, 3],
+        _ => return None,
+    })
+}
+
+/// `samples`, interleaved frames of 4-byte samples, with each frame's
+/// channels taken in `order`.
+fn reordered(samples: &[u8], order: &[usize]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(samples.len());
+    for frame in samples.chunks_exact(4 * order.len()) {
+        for &channel in order {
+            out.extend_from_slice(frame.get(4 * channel..4 * channel + 4).unwrap_or(&[0; 4]));
+        }
+    }
+    out
 }
 
 /// Starts the encoder with the first samples, so that a decode without any
@@ -1480,10 +1601,12 @@ impl coreav_audio::Sink for Feed<'_> {
         // Counted before the encoder can answer: its output is checked
         // against the samples sent.
         started.sent.fetch_add(count, Ordering::SeqCst);
-        match started
-            .process
-            .enqueue(samples.get(..bytes).unwrap_or(samples).to_vec())
-        {
+        let samples = samples.get(..bytes).unwrap_or(samples);
+        let samples = match started.order {
+            Some(order) => reordered(samples, order),
+            None => samples.to_vec(),
+        };
+        match started.process.enqueue(samples) {
             Ok(()) => Ok(()),
             Err(e) => Err(self.stop(Error::Encode(e))),
         }
@@ -1581,6 +1704,7 @@ impl Sink for Stdout {
 /// reader, each packet into the spool file.
 struct Packets {
     reader: PacketReader,
+    settings: Settings,
     sent: Arc<AtomicU64>,
     file: BufWriter<File>,
     bytes: u64,
@@ -1601,6 +1725,7 @@ impl Sink for Packets {
     fn write(&mut self, bytes: &[u8]) -> Result<(), coreav_decode::Error> {
         let Self {
             reader,
+            settings,
             sent,
             file,
             bytes: written,
@@ -1609,7 +1734,9 @@ impl Sink for Packets {
         } = self;
         // At most the packets of the samples sent so far: an encoder that
         // writes more is refused before it fills the disk.
-        let most = packets_for(MAX_PRE_SKIP, sent.load(Ordering::SeqCst));
+        let scale = u64::from(SAMPLE_RATE / settings.sample_rate.max(1));
+        let samples = sent.load(Ordering::SeqCst).saturating_mul(scale);
+        let most = packets_for(MAX_PRE_SKIP, samples, settings.frame_samples);
         reader
             .push::<Refused>(bytes, &mut |packet| {
                 let refuse =
@@ -1737,7 +1864,8 @@ mod tests {
         let deadline = start + Duration::from_secs(5);
         let sent = Arc::new(AtomicU64::new(0));
         let packets = Packets {
-            reader: PacketReader::new(),
+            reader: PacketReader::new(&Settings::new(2, SAMPLE_RATE)),
+            settings: Settings::new(2, SAMPLE_RATE),
             sent: Arc::clone(&sent),
             file: BufWriter::new(spool.handle().unwrap()),
             bytes: 0,
@@ -1746,7 +1874,7 @@ mod tests {
         };
         let command = command(
             &script,
-            &encode_args(2, 96_000),
+            &Settings::new(2, SAMPLE_RATE).args(),
             HugePages::Kept,
             None,
             &EncoderLimits::new(1 << 30),

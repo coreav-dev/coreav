@@ -784,6 +784,7 @@ impl<'scope> Stream<'scope> {
             options.sample_rate,
             options.channels,
             options.format,
+            options.unscaled_mix,
             limits,
         )?;
         let output = OutputFormat {

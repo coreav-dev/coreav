@@ -285,7 +285,8 @@ with -an, -sn and -dn or a video-only -map. No pixel conversion is added.
 They encode audio without video to AAC in MP4/M4A or MP3 with libmp3lame,
 using an operator-installed ffmpeg; -c:a libopus writes Opus in MP4, or in
 Ogg, WebM or Matroska to .ogg, .opus, .webm, .mka or .mkv, also to stdout.
-.opus and .webm select it.
+.opus and .webm select it. Its options: -ar, -ac 1 or 2, -vbr, -application,
+-frame_duration, -compression_level, -cutoff, -fec and -packet_loss.
 For MP3, use a .mp3 output (or -f mp3), -b:a, or -q:a/-qscale:a 0 to 9.
 Use -vn or -map a to select audio only. Audio encoding needs no video decoder.
 
@@ -547,6 +548,10 @@ fn run_command(
             transcode,
             encoder,
             strict_safe,
+            transcode
+                .audio
+                .first()
+                .and_then(|&stream| report.streams.get(stream)),
             capture,
             #[cfg(feature = "native-h264-encoder")]
             attempt,
@@ -1301,7 +1306,7 @@ fn transcode_job(
     let audio_encoder = match (audio, others.as_slice()) {
         ([], _) => None,
         ([(index, encoder)], [(other, stream)]) if index == other => {
-            audio_source(*encoder, stream)?;
+            audio_source(*encoder, stream, command.channels)?;
             Some(*encoder)
         }
         ([(_, encoder)], _) => {
@@ -1369,11 +1374,15 @@ fn limit_admission(
 
 /// The refusals of an audio stream to encode with `encoder` where the
 /// pipeline would not encode it as `ffmpeg` does: audio CoreAV does not
-/// decode in this build, more than two channels (`ffmpeg`
-/// writes a surround stream), a build without libopus, or for aac a sample
-/// rate outside 8 to 64 kHz (the pipeline encodes AAC at the source's rate
+/// decode in this build, more than two channels (for libopus, once `mixed`
+/// to `-ac`, a layout Opus does not define), a build without libopus, or for
+/// aac a sample rate outside 8 to 64 kHz (the pipeline encodes AAC at the source's rate
 /// and does not resample; `ffmpeg` encodes 88.2 and 96 kHz as they are).
-fn audio_source(encoder: args::AudioEncoder, stream: &Stream) -> Result<(), Refusal> {
+fn audio_source(
+    encoder: args::AudioEncoder,
+    stream: &Stream,
+    mixed: Option<u16>,
+) -> Result<(), Refusal> {
     let opus = encoder == args::AudioEncoder::Libopus;
     if opus && !cfg!(feature = "libopus") {
         return Err(Refusal::not_native(
@@ -1393,9 +1402,28 @@ fn audio_source(encoder: args::AudioEncoder, stream: &Stream) -> Result<(), Refu
             "encoding audio with aac from a codec this build does not decode"
         }));
     }
-    if !(1..=2).contains(&int(stream, "channels")) {
+    let channels = int(stream, "channels");
+    let layout = stream.entries.iter().find_map(|(k, v)| match v {
+        Value::Str(name) if *k == "channel_layout" => Some(name.as_str()),
+        _ => None,
+    });
+    if opus && channels > 2 {
+        let mixes = mixed.is_some_and(|n| i64::from(n) != channels);
+        let known = match layout {
+            Some("3.0" | "quad" | "5.0" | "5.1" | "7.1") => true,
+            // ffmpeg mixes the back centre into mono at another level.
+            Some("6.1") => mixed != Some(1),
+            Some("5.0(side)" | "5.1(side)") => mixes,
+            _ => false,
+        };
+        if !known {
+            return Err(Refusal::not_native(
+                "encoding a channel layout with libopus that Opus does not define",
+            ));
+        }
+    } else if !(1..=2).contains(&channels) {
         return Err(Refusal::not_native(if opus {
-            "encoding other than mono or stereo with libopus (ffmpeg writes a surround Opus stream)"
+            "encoding audio without a known channel count with libopus"
         } else if encoder == args::AudioEncoder::Libmp3lame {
             "encoding other than mono or stereo with libmp3lame (CoreAV does not downmix)"
         } else {
@@ -1935,13 +1963,12 @@ fn non_pcm_audio_options(
                 if !matches!(codec, Some(Codec::Audio(_))) {
                     return false;
                 }
+                let opus = matches!(codec, Some(Codec::Audio(args::AudioEncoder::Libopus)));
                 if option == "-ac" {
-                    return int(stream, "channels") == asked;
+                    return int(stream, "channels") == asked || opus && matches!(asked, 1 | 2);
                 }
-                if matches!(codec, Some(Codec::Audio(args::AudioEncoder::Libopus)))
-                    && asked != 48_000
-                {
-                    return false;
+                if opus {
+                    return matches!(asked, 8_000 | 12_000 | 16_000 | 24_000 | 48_000);
                 }
                 stream.entries.iter().any(|(key, value)| {
                     *key == "sample_rate"
@@ -1953,7 +1980,7 @@ fn non_pcm_audio_options(
                 option,
                 None,
                 format!(
-                    "'{option}' is not supported: native audio encoding requires unchanged sample rate and channels"
+                    "'{option}' is not supported: native audio encoding requires unchanged sample rate and channels, or with libopus 8000, 12000, 16000, 24000 or 48000 Hz and 1 or 2 channels"
                 ),
             )));
         }
@@ -3057,6 +3084,7 @@ mod tests {
         let refusal = |codec, channels, rate| match audio_source(
             args::AudioEncoder::Aac,
             &stream(codec, channels, rate),
+            None,
         ) {
             Ok(()) => None,
             Err(Refusal::NotNative(n)) => Some(n.message),

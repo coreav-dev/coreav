@@ -158,7 +158,11 @@ impl EncodedAudio {
         let delay = u64::try_from(ns(i64::from(self.summary.pre_skip))).map_err(|_| overflow())?;
         let tracks = [Track {
             codec: CodecId::Opus,
-            private: ogg::head(self.summary.channels, self.summary.pre_skip),
+            private: ogg::head(
+                self.summary.channels,
+                self.summary.pre_skip,
+                self.input_rate,
+            ),
             media: Media::Audio {
                 sample_rate: 48_000,
                 channels: u32::from(self.summary.channels),

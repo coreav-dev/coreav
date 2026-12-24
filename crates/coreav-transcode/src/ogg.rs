@@ -35,15 +35,27 @@ fn crc(bytes: &[u8]) -> u32 {
     })
 }
 
-/// The identification header (RFC 7845 section 5.1) of a mono or stereo
-/// stream encoded from 48 kHz samples.
-pub(crate) fn head(channels: u8, pre_skip: u16) -> Vec<u8> {
+/// The identification header (RFC 7845 section 5.1) of a stream encoded from
+/// samples at `input_rate`: channel mapping family 0 for mono and stereo, 1
+/// for more channels.
+pub(crate) fn head(channels: u8, pre_skip: u16, input_rate: u32) -> Vec<u8> {
     let mut head = b"OpusHead\x01".to_vec();
     head.push(channels);
     head.extend_from_slice(&pre_skip.to_le_bytes());
-    head.extend_from_slice(&48_000u32.to_le_bytes());
-    head.extend_from_slice(&[0, 0, 0]);
+    head.extend_from_slice(&input_rate.to_le_bytes());
+    head.extend_from_slice(&[0, 0]);
+    head.extend_from_slice(&mapping(channels));
     head
+}
+
+/// The channel mapping family and its table (RFC 7845 section 5.1.1).
+pub(crate) fn mapping(channels: u8) -> Vec<u8> {
+    let Some((streams, coupled, places)) = coreav_worker::opus::surround(channels) else {
+        return vec![0];
+    };
+    let mut table = vec![1, streams, coupled];
+    table.extend_from_slice(places);
+    table
 }
 
 /// The comment header (RFC 7845 section 5.2) with the source's tags as the
@@ -236,7 +248,7 @@ mod tests {
 
     #[test]
     fn the_first_page_is_the_pinned_ffmpegs_with_its_serial_number() {
-        let mut pages = Pages::new(Vec::new(), 0, &head(1, 312), b"tags").unwrap();
+        let mut pages = Pages::new(Vec::new(), 0, &head(1, 312, 48_000), b"tags").unwrap();
         pages.packet(&[0], 1, true).unwrap();
         let mut page = pages.out[..47].to_vec();
         page[14..18].copy_from_slice(&0xBF42_6AF2u32.to_le_bytes());

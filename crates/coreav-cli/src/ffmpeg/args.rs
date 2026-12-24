@@ -202,6 +202,8 @@ pub struct Encoding {
     pub audio_bitrate: Option<String>,
     /// `-q:a` or `-qscale:a` for libmp3lame VBR.
     pub audio_quality: Option<String>,
+    /// The options of `libopus` ([`OPUS_OPTIONS`]), in order.
+    pub opus: Vec<(&'static str, String)>,
     /// A finite `-q:v` was requested, ignored only by effective libx264 encoding.
     pub video_quality: bool,
     /// `-fps_mode` or `-vsync`: `passthrough` (or `0`).
@@ -254,9 +256,11 @@ pub struct Command {
     pub codecs: Vec<(Spec, Codec)>,
     /// Video and audio encoder options, checked by the selected writer.
     pub encoding: Encoding,
-    /// `-ar` after the input, accepted for PCM only at the source rate.
+    /// `-ar` after the input: with libopus a rate it takes, otherwise only
+    /// the source's.
     pub sample_rate: Option<u32>,
-    /// `-ac` after the input, accepted for PCM only at the source count.
+    /// `-ac` after the input: with libopus also 1 or 2, otherwise only the
+    /// source's.
     pub channels: Option<u16>,
     /// Image and raw-video output options.
     pub frames: FrameOptions,
@@ -322,8 +326,26 @@ const GLOBAL: [(&str, Arity); 7] = [
     ("-ignore_unknown", Arity::Flag),
 ];
 
+/// The encoder options native only with `-c:a libopus`.
+pub(super) const OPUS_OPTIONS: [&str; 7] = [
+    "-vbr",
+    "-application",
+    "-frame_duration",
+    "-compression_level",
+    "-cutoff",
+    "-fec",
+    "-packet_loss",
+];
+
 /// Options that apply to the next file named, codec options aside.
-const PER_FILE: [(&str, Arity); 39] = [
+const PER_FILE: [(&str, Arity); 46] = [
+    ("-vbr", Arity::Value),
+    ("-application", Arity::Value),
+    ("-frame_duration", Arity::Value),
+    ("-compression_level", Arity::Value),
+    ("-cutoff", Arity::Value),
+    ("-fec", Arity::Value),
+    ("-packet_loss", Arity::Value),
     ("-strict", Arity::Value),
     ("-bsf:v", Arity::Value),
     ("-ar", Arity::Value),
@@ -1047,6 +1069,10 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
             command.codecs.push((spec?, codec));
             continue;
         }
+        if let Some(name) = OPUS_OPTIONS.iter().find(|name| **name == option) {
+            command.encoding.opus.push((name, text.to_owned()));
+            continue;
+        }
         let value = Some(text.to_owned());
         let encoding = &mut command.encoding;
         match option {
@@ -1284,6 +1310,19 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
             option,
             None,
             "audio quality is supported only with libmp3lame",
+        ));
+    }
+    if let Some((option, _)) = command.encoding.opus.first()
+        && !matches!(command.muxer, Muxer::Opus | Muxer::Webm)
+        && !command
+            .codecs
+            .iter()
+            .any(|(_, codec)| *codec == Codec::Audio(AudioEncoder::Libopus))
+    {
+        return Err(not_native(
+            option,
+            None,
+            "it is supported only with libopus",
         ));
     }
     if let Some(option) = encoders.first()
@@ -2048,6 +2087,7 @@ mod tests {
                 passthrough: true,
                 audio_bitrate: None,
                 audio_quality: None,
+                opus: Vec::new(),
                 video_quality: false,
             }
         );

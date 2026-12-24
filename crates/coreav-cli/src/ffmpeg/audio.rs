@@ -53,6 +53,9 @@ pub(super) fn plan(
     }
     let mut options = command.encoding.clone();
     options.audio_bitrate = None;
+    if *encoder == AudioEncoder::Libopus {
+        options.opus.clear();
+    }
     if *encoder == AudioEncoder::Libmp3lame {
         options.audio_quality = None;
     }
@@ -91,7 +94,7 @@ pub(super) fn plan(
             "source metadata on an audio-only encode",
         ));
     }
-    super::audio_source(*encoder, stream)?;
+    super::audio_source(*encoder, stream, command.channels)?;
     Ok(Job::AudioEncode {
         stream: *index,
         encoder: *encoder,
@@ -165,6 +168,10 @@ pub(super) fn write(
     let opus = coreav_transcode::OpusAudio {
         stream: Some(stream),
         bitrate,
+        options: match (encoder, report.streams.get(stream)) {
+            (AudioEncoder::Libopus, Some(source)) => super::encode::opus_options(command, source)?,
+            _ => coreav_transcode::audio::OpusOptions::default(),
+        },
         program: this.clone(),
     };
     let aac = coreav_transcode::AacAudio {

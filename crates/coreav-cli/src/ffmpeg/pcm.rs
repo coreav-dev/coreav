@@ -456,6 +456,7 @@ pub(super) fn write(
             stream: Some(stream),
             format,
             threads,
+            unscaled_mix: false,
             skip_leading_silence: true,
             ..Options::default()
         };
