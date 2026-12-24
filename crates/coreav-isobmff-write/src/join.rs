@@ -286,9 +286,13 @@ pub fn join_mp4<S: Source, W: Write>(
     let video_media = video_tables.duration;
     let video_duration = track_duration(&video_edits);
     if compatibility.is_some() && ta.is_some() {
-        compatibility_decode_start(&video_edits, tv, tm, primed)
-            .and_then(|start| video_tables.decode_from(start))
-            .map_err(JoinError::Output)?;
+        video_tables.decode_start =
+            compatibility_decode_start(&video_edits, tv, tm, primed).map_err(JoinError::Output)?;
+        // `ffmpeg` moves each input by its own shift. One shift for the whole
+        // output is the same when all are equal. Primed audio is ordered from
+        // 0 whatever its edits, so the video beside it is not moved alone.
+        let shift = common_shift(&movies, &picks).filter(|_| !primed);
+        video_tables.order_earlier(shift.unwrap_or(0), true);
     }
     let first_movie = movies.first().ok_or(JoinError::NoInputs)?;
     let source = sources.first().ok_or(JoinError::NoInputs)?;
@@ -364,8 +368,7 @@ pub fn join_mp4<S: Source, W: Write>(
                     "a concat output that needs several audio edits",
                 )));
             }
-            compatibility_decode_start(&audio_edits, ta, tm, primed)
-                .and_then(|start| tables.decode_from(start))
+            tables.decode_start = compatibility_decode_start(&audio_edits, ta, tm, primed)
                 .map_err(JoinError::Output)?;
         }
         movie_duration = movie_duration.max(duration);
@@ -767,6 +770,17 @@ fn primed_aac(movie: &Movie, track: &Track) -> bool {
     let samples = u128::from(media) * u128::from(rate);
     let scale = u128::from(track.timescale);
     samples % scale == 0 && samples / scale >= u128::from(frame)
+}
+
+/// The shift of every input's video, when all are equal and none has
+/// fragments, whose samples `ffmpeg` does not move.
+fn common_shift(movies: &[Movie], picks: &[Pick<'_>]) -> Option<u32> {
+    let shift = picks.first()?.video.composition_shift();
+    (movies.iter().all(|movie| !movie.has_fragments())
+        && picks
+            .iter()
+            .all(|pick| pick.video.composition_shift() == shift))
+    .then_some(shift)
 }
 
 fn compatibility_decode_start(

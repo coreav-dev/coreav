@@ -397,6 +397,28 @@ impl Track {
         self.tables.ctts.as_ref().map(|t| t.signed)
     }
 
+    /// How far `ffmpeg` moves the decode times of the movie box's samples
+    /// back, in media ticks: by the most negative offset of the `ctts`, each
+    /// read signed whatever the table's version. Its last two entries, as
+    /// stored, do not count. Fragment samples are not moved, nor do their
+    /// offsets count.
+    pub fn composition_shift(&self) -> u32 {
+        let Some(table) = &self.tables.ctts else {
+            return 0;
+        };
+        (0..table.count.saturating_sub(2))
+            .filter_map(|entry| table.field(entry, 4, 8))
+            .map(|offset| i32::from_be_bytes(offset.to_be_bytes()))
+            .min()
+            .filter(|offset| *offset < 0)
+            .map_or(0, i32::unsigned_abs)
+    }
+
+    /// Samples the movie box's tables list, without those of fragments.
+    pub fn table_samples(&self) -> u32 {
+        self.tables.stsz.as_ref().map_or(0, |table| table.count)
+    }
+
     /// Leading empty edits converted to media ticks (exact): where the
     /// first media edit starts on the presentation timeline.
     pub fn presentation_offset(&self, movie_timescale: u32) -> Option<Rational> {

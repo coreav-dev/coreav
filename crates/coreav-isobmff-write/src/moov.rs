@@ -280,7 +280,7 @@ pub(crate) fn interleave<E: From<Error>>(
 struct Next {
     index: usize,
     timescale: u32,
-    decode_start: i64,
+    time: i128,
     chunk: Chunk,
     ties: Ties,
 }
@@ -290,7 +290,7 @@ impl Next {
         Self {
             index,
             timescale: tables.timescale(),
-            decode_start: tables.decode_start,
+            time: tables.order_time(&chunk),
             chunk,
             ties,
         }
@@ -300,10 +300,8 @@ impl Next {
 impl Ord for Next {
     fn cmp(&self, other: &Self) -> Ordering {
         // start / timescale compared exactly: a / b < c / d iff a d < c b.
-        let mine = (i128::from(self.chunk.start) + i128::from(self.decode_start))
-            * i128::from(other.timescale);
-        let theirs = (i128::from(other.chunk.start) + i128::from(other.decode_start))
-            * i128::from(self.timescale);
+        let mine = self.time * i128::from(other.timescale);
+        let theirs = other.time * i128::from(self.timescale);
         let size = match self.ties {
             Ties::TrackOrder => Ordering::Equal,
             Ties::SmallerFirst => self.chunk.bytes.cmp(&other.chunk.bytes),

@@ -33,18 +33,32 @@ leave it disabled. Set the existing chunk byte threshold to zero so even an
 empty sample owns one chunk, charged against the existing table allowance.
 Retain one signed decode origin per table, derived from the final output
 edits. No edit means zero; a media edit subtracts its media time; a preceding
-empty edit adds its delay in media ticks. The pinned binary then moves the
-origin back by the size of the most negative composition offset, read signed
-whatever the table's version (`compositionToDTSShift`, ISO/IEC 14496-12
-8.6.1.4). Generated tables show that it leaves the last two runs of the table
-out. That matters only for a video with a handful of runs, whose packets keep
-the order of their stored decode times; the pinned binary guesses some of
-those times, and so can order them differently. Inexact delays or unsupported edit
+empty edit adds its delay in media ticks. Inexact delays or unsupported edit
 shapes refuse before the header is written, except as described in
 [the origin plan](copy-video-origin.md#files-with-edit-lists-beyond-the-simple-model). The existing heap merges these
 sample chunks by signed rational DTS, then output track index. Header offsets
 and payload copying both consume that same schedule. Cross-products fit in
 128 signed bits because starts are 64-bit and media clocks are 32-bit.
+
+The pinned binary also moves decode times back by the size of the most negative
+composition offset (`compositionToDTSShift`, ISO/IEC 14496-12 8.6.1.4), and the
+schedule does the same. The stored times do not change. Generated files show
+these rules:
+
+- Offsets are read signed whatever the version of the table.
+- The last two entries of the source's table do not count. They are counted as
+  stored, before the writer merges equal neighbors. A table whose most negative
+  offset stands only there moves nothing. The pinned binary then guesses some
+  decode times and so can order the packets differently.
+- Offsets of movie fragments do not count, and fragment samples are not moved.
+  In a file with samples in the movie box and in fragments, only the first ones
+  move.
+- `-f concat` moves each input by its own shift. The schedule has one shift for
+  each output track, so it moves the video only when all inputs have the same
+  shift and none has fragments. Other joins keep the order of the stored times
+  and differ from the pinned binary. So do all joins of H.264 beside AAC with
+  encoder delay, whose audio is ordered from 0 whatever its edits; moving the
+  video alone would not give the pinned order.
 
 Pinned generated controls establish output-track-order ties, including an
 audio-first map. For both zero and two B-frames, the initial implementation

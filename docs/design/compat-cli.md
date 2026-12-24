@@ -1218,9 +1218,10 @@ and durations of `ffmpeg`, also when both streams are of one later input.
 
 A copy of a video with negative composition offsets keeps the stored times.
 The pinned `ffmpeg` replaces some of them by guesses ("Invalid DTS ...
-replacing by guess") when only the last two runs of the table have the most
+replacing by guess") when only the last two entries of the table have the most
 negative offset, although ISO/IEC 14496-12 8.6.1.3 allows it anywhere. The
-copy of one input differs in the same way.
+copy of one input differs in the same way
+([copy-packet-order.md](copy-packet-order.md)).
 
 Several inputs are refused before any is opened unless all are regular
 files, because a pipe read here could not be read again by the fallback.

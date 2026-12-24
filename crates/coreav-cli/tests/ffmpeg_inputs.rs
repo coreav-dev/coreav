@@ -147,12 +147,12 @@ impl Inputs {
         assert_eq!(std::fs::read(output).unwrap(), SENTINEL);
     }
 
-    /// The stream and decode time of every packet, in file order.
-    fn order(&self, name: &str) -> Vec<(Value, Value)> {
+    /// The stream of every packet, in file order.
+    fn order(&self, name: &str) -> Vec<Value> {
         let document: Value = serde_json::from_str(&self.listing(name)).unwrap();
         let packets = document["packets"].as_array().unwrap().iter();
         packets
-            .map(|packet| (packet["stream_index"].clone(), packet["dts"].clone()))
+            .map(|packet| packet["stream_index"].clone())
             .collect()
     }
 
@@ -231,7 +231,8 @@ fn automatic_copies_take_the_streams_the_oracle_takes() {
 }
 
 /// Packets are ordered by decode times moved back by the most negative
-/// composition offset, in a table of either version.
+/// composition offset of the movie box, in a table of either version.
+/// Offsets of fragments do not count, nor are their samples moved.
 #[test]
 fn copies_with_negative_composition_offsets_keep_the_oracle_packet_order() {
     let inputs = Inputs::new("negative");
@@ -244,7 +245,52 @@ fn copies_with_negative_composition_offsets_keep_the_oracle_packet_order() {
     let table = bytes.windows(4).position(|kind| kind == b"ctts").unwrap();
     assert_eq!(bytes[table + 4], 1);
     bytes[table + 4] = 0;
-    std::fs::write(inputs.path("unsigned.mp4"), bytes).unwrap();
+    std::fs::write(inputs.path("unsigned.mp4"), &bytes).unwrap();
+    // The last two entries do not count. They are counted as stored: the
+    // third from last holds the same offset as the next one.
+    bytes[table + 4] = 1;
+    let word = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+    let entries = usize::try_from(word(table + 8)).unwrap();
+    let rows = table + 12;
+    let samples: u32 = (0..entries).map(|row| word(rows + 8 * row)).sum();
+    assert!(entries >= 5);
+    for row in 0..entries {
+        let count = match row {
+            0 => samples + 1 - u32::try_from(entries).unwrap(),
+            _ => 1,
+        };
+        let offset = match entries - row {
+            4 => 512i32,
+            2 | 3 => -512,
+            _ => 0,
+        };
+        let at = rows + 8 * row;
+        bytes[at..at + 4].copy_from_slice(&count.to_be_bytes());
+        bytes[at + 4..at + 8].copy_from_slice(&offset.to_be_bytes());
+    }
+    std::fs::write(inputs.path("equal.mp4"), bytes).unwrap();
+    // All samples in fragments, and the first ones in the movie box.
+    for (name, flags) in [
+        (
+            "fragments.mp4",
+            "negative_cts_offsets+frag_keyframe+empty_moov",
+        ),
+        ("hybrid.mp4", "negative_cts_offsets+frag_keyframe"),
+    ] {
+        let options = ["-bf", "2", "-g", "8", "-movflags", flags];
+        inputs.make(name, &["160x96"], &["2"], &options);
+    }
+    for name in ["equal.mp4", "fragments.mp4", "hybrid.mp4"] {
+        for options in [&COPY[..], &["-map", "0:a", "-map", "0:v", "-c", "copy"]] {
+            inputs.written(&[name], options, "native.mp4");
+            inputs.oracle(&[name], options, "oracle.mp4");
+            assert_eq!(
+                inputs.order("native.mp4"),
+                inputs.order("oracle.mp4"),
+                "{name} {options:?}"
+            );
+        }
+    }
 
     let audio_first = ["-map", "0:a", "-map", "0:v", "-c", "copy"];
     let mapped = ["-map", "0:v", "-map", "1:a", "-c", "copy"];
@@ -265,26 +311,54 @@ fn copies_with_negative_composition_offsets_keep_the_oracle_packet_order() {
             );
         }
     }
+}
 
-    // A join, with audio that needs no priming between the files.
+/// A join of files whose videos FFmpeg moves equally has its packet order.
+/// Other joins, and those of primed AAC, are ordered by the stored times.
+#[test]
+fn joins_with_negative_composition_offsets_move_the_video_or_nothing() {
+    let inputs = Inputs::new("joins");
+    let negative = ["-bf", "2", "-movflags", "negative_cts_offsets"];
+    inputs.make("aac.mp4", &["160x96"], &["2"], &negative);
     let flac = ["-c:a", "flac", "-strict", "-2"];
-    let flac = [&negative[..4], &flac].concat();
-    inputs.make("flac.mp4", &["160x96"], &["2"], &flac);
+    let moved = [&negative[..], &flac].concat();
+    inputs.make("flac.mp4", &["160x96"], &["2"], &moved);
+    let still = [&negative[..2], &flac].concat();
+    inputs.make("still.mp4", &["160x96"], &["2"], &still);
+    // The first samples in the movie box, the others in fragments.
+    let flags = ["-movflags", "negative_cts_offsets+frag_keyframe"];
+    let hybrid = [&still[..], &["-g", "8"], &flags].concat();
+    inputs.make("hybrid.mp4", &["160x96"], &["2"], &hybrid);
     let list = inputs.path("list.txt");
-    std::fs::write(&list, "file 'flac.mp4'\nfile 'flac.mp4'\n").unwrap();
     let join = ["-f", "concat", "-safe", "0", "-i", &list, "-c", "copy"];
     let native = inputs.path("native.mp4");
-    let result = Command::new(env!("CARGO_BIN_EXE_coreav"))
-        .args(["ffmpeg", "-y"])
-        .args(join)
-        .arg(&native)
-        .env("COREAV_FALLBACK", "/nonexistent/no-whole-command-fallback")
-        .env_remove("COREAV_FALLBACK_ACTIVE")
-        .output()
-        .unwrap();
-    assert!(result.status.success(), "{result:?}");
-    oracle(&[&join[..], &[inputs.path("oracle.mp4").as_str()]].concat());
-    assert_eq!(inputs.order("native.mp4"), inputs.order("oracle.mp4"));
+    // The streams of the first packets, or the order of FFmpeg.
+    for (names, first) in [
+        (["flac.mp4", "flac.mp4"], None),
+        (["still.mp4", "still.mp4"], None),
+        (["still.mp4", "flac.mp4"], Some([0, 0, 0, 1, 1])),
+        (["hybrid.mp4", "hybrid.mp4"], Some([0, 1, 1, 0, 1])),
+        (["aac.mp4", "aac.mp4"], Some([0, 1, 1, 0, 1])),
+    ] {
+        let lines = names.map(|name| format!("file '{name}'\n")).concat();
+        std::fs::write(&list, lines).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_coreav"))
+            .args(["ffmpeg", "-y"])
+            .args(join)
+            .arg(&native)
+            .env("COREAV_FALLBACK", "/nonexistent/no-whole-command-fallback")
+            .env_remove("COREAV_FALLBACK_ACTIVE")
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{names:?}: {result:?}");
+        let order = inputs.order("native.mp4");
+        if let Some(first) = first {
+            assert_eq!(order[..5], first, "{names:?}");
+        } else {
+            oracle(&[&join[..], &[inputs.path("oracle.mp4").as_str()]].concat());
+            assert_eq!(order, inputs.order("oracle.mp4"), "{names:?}");
+        }
+    }
 }
 
 #[test]

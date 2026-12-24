@@ -105,6 +105,9 @@ pub(crate) struct Chunk {
 /// The sample tables of the output track.
 pub(crate) struct Tables {
     pub(crate) decode_start: i64,
+    /// How far the chunks that start before a decode time are moved back
+    /// when chunks are ordered, and that time, both in media ticks.
+    shift: (u32, u64),
     limit: u64,
     used: u64,
     /// Media timescale.
@@ -146,11 +149,6 @@ pub(crate) struct Tables {
     /// Some offset is above `i32::MAX`, which only an unsigned version 0
     /// table stores.
     unsigned: bool,
-    /// How far `ffmpeg` moves the decode times back: by the most negative
-    /// composition offset, each read signed, of all runs but the last two.
-    decode_shift: i64,
-    /// What the last two runs would move them by.
-    last_shifts: [i64; 2],
     samples: u32,
     pub(crate) duration: u64,
     pub(crate) data_bytes: u64,
@@ -174,6 +172,7 @@ impl Tables {
     pub(crate) fn with_chunk_bytes(timescale: u32, limit: u64, chunk_bytes: u64) -> Self {
         Self {
             decode_start: 0,
+            shift: (0, 0),
             limit,
             used: 0,
             timescale,
@@ -198,8 +197,6 @@ impl Tables {
             offsets: false,
             negative: false,
             unsigned: false,
-            decode_shift: 0,
-            last_shifts: [0; 2],
             samples: 0,
             duration: 0,
             data_bytes: 0,
@@ -208,6 +205,19 @@ impl Tables {
 
     pub(crate) fn samples(&self) -> u32 {
         self.samples
+    }
+
+    /// Orders every chunk pushed so far, and with `all` every later one, as
+    /// if it were decoded `ticks` earlier.
+    pub(crate) fn order_earlier(&mut self, ticks: u32, all: bool) {
+        self.shift = (ticks, if all { u64::MAX } else { self.duration });
+    }
+
+    /// The decode time that orders `chunk`, in media ticks.
+    pub(crate) fn order_time(&self, chunk: &Chunk) -> i128 {
+        let (ticks, end) = self.shift;
+        let shift = if chunk.start < end { ticks } else { 0 };
+        i128::from(chunk.start) + i128::from(self.decode_start) - i128::from(shift)
     }
 
     /// Declares, before any sample is pushed, that every sample is a PCM frame
@@ -399,21 +409,8 @@ impl Tables {
                     .push(&[1u32.to_be_bytes(), offset.to_be_bytes()].concat())?;
                 self.ctts_runs = self.ctts_runs.saturating_add(1);
                 self.last_offset = Some((offset, 1));
-                let [ended, last] = self.last_shifts;
-                self.decode_shift = self.decode_shift.max(ended);
-                let signed = i64::from(i32::from_be_bytes(offset.to_be_bytes()));
-                self.last_shifts = [last, signed.saturating_neg()];
             }
         }
-        Ok(())
-    }
-
-    /// Orders the chunks with decode time 0 at `start`, moved back as
-    /// `ffmpeg` moves it. Every sample is pushed before.
-    pub(crate) fn decode_from(&mut self, start: i64) -> Result<(), Error> {
-        self.decode_start = start
-            .checked_sub(self.decode_shift)
-            .ok_or(Error::Overflow { offset: 0 })?;
         Ok(())
     }
 
@@ -875,20 +872,16 @@ mod tests {
     }
 
     #[test]
-    fn decode_times_move_back_by_every_run_but_the_last_two() {
-        for (offsets, moved) in [
-            (&[0, 1024, -512, -512, 0][..], 0),
-            (&[0, 1024, 0, -512, 0], 0),
-            (&[0, 1024, -512, 0, 512], 512),
-            (&[0, -1024, 512, -512, 0, -2048], 1024),
-            (&[0, 1024, (1 << 32) - 512, 0, 512], 512),
-        ] {
-            let mut tables = Tables::new(1000, u64::MAX);
-            for offset in offsets {
-                tables.push_sample(1, 512, true, *offset).unwrap();
-            }
-            tables.decode_from(100).unwrap();
-            assert_eq!(tables.decode_start, 100 - moved, "{offsets:?}");
+    fn order_times_move_earlier_up_to_a_sample_or_throughout() {
+        for (all, moved) in [(false, [60, 160, 300]), (true, [60, 160, 260])] {
+            let mut t = Tables::with_chunk_bytes(1000, 1 << 20, 0);
+            t.decode_start = 100;
+            t.push(1, 100, true).unwrap();
+            t.push(1, 100, true).unwrap();
+            t.order_earlier(40, all);
+            t.push(1, 0, true).unwrap();
+            let times: Vec<i128> = chunks(&t).iter().map(|c| t.order_time(c)).collect();
+            assert_eq!(times, moved);
         }
     }
 

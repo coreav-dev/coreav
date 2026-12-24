@@ -431,6 +431,17 @@ impl Muxer {
         Ok(())
     }
 
+    /// With [`Muxer::interleave_packets`], orders the packets of a track
+    /// pushed so far, and with `all` every later one, as if they were
+    /// decoded `ticks` earlier.
+    pub(crate) fn order_earlier(&mut self, track: usize, ticks: u32, all: bool) {
+        if self.chunking == Chunking::Packets
+            && let Some(t) = self.tracks.get_mut(track)
+        {
+            t.tables.order_earlier(ticks, all);
+        }
+    }
+
     /// Releases the unused capacity of a track's tables once its samples
     /// are pushed; [`Muxer::write_head`] does it for every track. Tables
     /// grow in 16 KiB blocks, so a caller that lists one track after the
@@ -524,12 +535,12 @@ impl Muxer {
                 // order of their tracks.
                 track.tables.decode_start = -(i64::from(track.header.timescale) << 31);
             } else if self.chunking == Chunking::Packets {
-                track.tables.decode_from(crate::moov::edited_decode_start(
+                track.tables.decode_start = crate::moov::edited_decode_start(
                     &track.header.edits,
                     track.header.timescale,
                     self.movie.timescale,
                     self.round_delays,
-                )?)?;
+                )?;
             }
             track.tables.finish();
         }
@@ -1134,6 +1145,51 @@ mod tests {
             0
         );
         assert_eq!(muxer.tracks[index].header.sample_entry, before);
+    }
+
+    #[test]
+    fn only_the_packet_order_moves_a_track_earlier() {
+        for (packets, order) in [(false, [0, 1]), (true, [1, 0])] {
+            let mut muxer = Muxer::new(
+                FileType {
+                    major: FourCc(*b"isom"),
+                    minor: 0,
+                    compatible: Vec::new(),
+                },
+                MovieHeader {
+                    timescale: 1000,
+                    creation_time: 0,
+                    boxes: Vec::new(),
+                },
+                &Limits::default(),
+            )
+            .unwrap();
+            if packets {
+                muxer.interleave_packets().unwrap();
+            }
+            for size in [1, 2] {
+                let entry = audio_sample_entry(FourCc(*b"Opus"), 2, 16, 48_000, &[]).unwrap();
+                let track = muxer
+                    .add_track(header(TrackMedia::Audio { volume: 0x100 }, entry))
+                    .unwrap();
+                let sample = Sample {
+                    size,
+                    duration: 100,
+                    sync: true,
+                    composition_offset: 0,
+                };
+                muxer.push_sample(track, sample).unwrap();
+            }
+            muxer.order_earlier(1, 40, true);
+            let mut stored = Vec::new();
+            muxer
+                .for_each_chunk(|track, _| {
+                    stored.push(track);
+                    Ok::<_, Error>(())
+                })
+                .unwrap();
+            assert_eq!(stored, order);
+        }
     }
 
     #[test]
