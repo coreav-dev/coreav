@@ -93,20 +93,20 @@ pub(crate) fn motion_field_estimation(
         .first()
         .map_or(0, |r| at(&r.slot.saved_order_hints, ALTREF_FRAME));
     if last_alt_order_hint != hint(GOLDEN_FRAME) {
-        project(LAST_FRAME, -1);
+        project(LAST_FRAME, -1)?;
     }
     let mut ref_stamp = MFMV_STACK_SIZE as i32 - 2;
-    if dist(hint(BWDREF_FRAME), hdr.order_hint) > 0 && project(BWDREF_FRAME, 1) {
+    if dist(hint(BWDREF_FRAME), hdr.order_hint) > 0 && project(BWDREF_FRAME, 1)? {
         ref_stamp -= 1;
     }
-    if dist(hint(ALTREF2_FRAME), hdr.order_hint) > 0 && project(ALTREF2_FRAME, 1) {
+    if dist(hint(ALTREF2_FRAME), hdr.order_hint) > 0 && project(ALTREF2_FRAME, 1)? {
         ref_stamp -= 1;
     }
-    if dist(hint(ALTREF_FRAME), hdr.order_hint) > 0 && ref_stamp >= 0 && project(ALTREF_FRAME, 1) {
+    if dist(hint(ALTREF_FRAME), hdr.order_hint) > 0 && ref_stamp >= 0 && project(ALTREF_FRAME, 1)? {
         ref_stamp -= 1;
     }
     if ref_stamp >= 0 {
-        project(LAST2_FRAME, -1);
+        project(LAST2_FRAME, -1)?;
     }
     Ok(field)
 }
@@ -120,21 +120,21 @@ fn projection(
     field: &mut MotionField,
     src: usize,
     dst_sign: i32,
-) -> bool {
+) -> Result<bool> {
     let Some(r) = src.checked_sub(LAST_FRAME).and_then(|i| refs.get(i)) else {
-        return false;
+        return Ok(false);
     };
     if r.slot.mi_rows != hdr.size.mi_rows
         || r.slot.mi_cols != hdr.size.mi_cols
         || matches!(r.slot.frame_type, FrameType::IntraOnly | FrameType::Key)
     {
-        return false;
+        return Ok(false);
     }
     let max = MAX_FRAME_DISTANCE as i32;
     let src_hint = at(&hdr.order_hints, src);
     let ref_to_cur = get_relative_dist(seq, src_hint, hdr.order_hint);
     if ref_to_cur.abs() > max {
-        return true;
+        return Ok(true);
     }
     // `refOffset` for each `srcRef`, 0 where the process projects nothing.
     let ref_offsets: [u8; ALTREF_FRAME + 1] = std::array::from_fn(|src_ref| {
@@ -147,9 +147,10 @@ fn projection(
     });
     let (w8, h8) = (field.w8, field.h8);
     if w8 == 0 {
-        return true;
+        return Ok(true);
     }
-    for (y8, row) in r.stored.mvs.chunks_exact(w8).take(h8).enumerate() {
+    let from = r.stored.saved()?;
+    for (y8, row) in from.mvs.chunks_exact(w8).take(h8).enumerate() {
         for (x8, saved) in row.iter().enumerate() {
             let ref_offset = usize::try_from(saved.ref_frame).map_or(0, |i| at(&ref_offsets, i));
             if ref_offset == 0 {
@@ -174,7 +175,7 @@ fn projection(
             }
         }
     }
-    true
+    Ok(true)
 }
 
 /// The get mv projection process (7.9.3), for a positive `denominator`.
@@ -213,7 +214,7 @@ fn project(v8: usize, delta: i32, dst_sign: i32, max8: usize, max_off8: usize) -
 
 /// The motion field motion vector storage process (7.19) at the odd rows
 /// and columns of `blocks`, the vectors the reference frame update process
-/// saves (`Stored::mvs`).
+/// saves (`Saved::mvs`).
 pub(crate) fn stored_mvs(
     seq: &SequenceHeader,
     hdr: &FrameHeader,

@@ -272,6 +272,106 @@ fn a_frame_obu_holds_every_tile() {
     assert!(p.read_obu(&partial).is_err());
 }
 
+/// One thread returns the error of a tile as it reads it; with threads it
+/// comes once the frame ends, also when its other tile groups are lost.
+#[test]
+fn a_bad_tile_of_a_frame_never_completed_is_reported_with_threads() {
+    let first_of_two = |tile: &[u8]| {
+        let mut p = Parser::new(Limits::default()).with_threads(2);
+        p.read_obu(&sequence(128)).unwrap();
+        p.read_obu(&obu(FRAME_HEADER, &payload(&header(0, true, false, 1, 2))))
+            .unwrap();
+        p.read_obu(&obu(TILE_GROUP, &[&[0x80], tile].concat()))
+            .unwrap();
+        p
+    };
+    let mut one = Parser::new(Limits::default());
+    one.read_obu(&still_sequence()).unwrap();
+    let error = one.read_obu(&still_frame(&[0x5a; 9])).unwrap_err();
+
+    let mut p = first_of_two(&[TILE]);
+    p.read_obu(&obu(TD, &[])).unwrap();
+    assert_eq!(p.finish(), Ok(()));
+
+    let mut p = first_of_two(&[0x5a; 9]);
+    p.read_obu(&obu(TD, &[])).unwrap();
+    assert_eq!(p.finish(), Err(error));
+    assert_eq!(p.read_obu(&obu(TD, &[])), Err(error));
+
+    assert_eq!(first_of_two(&[0x5a; 9]).finish(), Err(error));
+
+    let not_the_next = obu(TILE_GROUP, &[0x80, TILE]);
+    assert_eq!(first_of_two(&[0x5a; 9]).read_obu(&not_the_next), Err(error));
+    assert_eq!(
+        first_of_two(&[TILE]).read_obu(&not_the_next),
+        Err(Error::Invalid("tg_start is not the next tile"))
+    );
+}
+
+/// The first error a caller sees ends the stream, whether it comes from the
+/// frame or from the next OBU.
+#[test]
+fn an_error_a_picture_returned_ends_the_stream() {
+    let mut p = Parser::new(Limits::default()).with_threads(2);
+    p.read_obu(&still_sequence()).unwrap();
+    p.read_obu(&still_frame(&[0x5a; 9])).unwrap();
+    let error = p.picture().unwrap().wait().unwrap_err();
+    assert_eq!(p.read_obu(&obu(TD, &[])), Err(error));
+}
+
+#[test]
+fn threads_set_again_end_the_frame_being_read() {
+    let mut p = Parser::new(Limits::default()).with_threads(2);
+    p.read_obu(&still_sequence()).unwrap();
+    let header = obu(FRAME_HEADER, &payload(&still_frame_fields()));
+    p.read_obu(&header).unwrap();
+    let mut p = p.with_threads(1);
+    assert!(p.read_obu(&obu(TILE_GROUP, &[TILE])).is_err());
+    assert!(shown(p.read_obu(&still_frame(&[TILE]))));
+}
+
+#[test]
+fn pictures_the_caller_holds_leave_room_for_fewer_frames_in_flight() {
+    let limits = Limits {
+        max_memory_bytes: 4 << 20,
+        ..Limits::default()
+    };
+    let depth = |held: usize| {
+        let mut p = Parser::new(limits).with_threads(4);
+        p.read_obu(&still_sequence()).unwrap();
+        let mut pictures = Vec::new();
+        for _ in 0..200 {
+            p.read_obu(&still_frame(&[TILE])).unwrap();
+            let picture = p.picture().unwrap().clone();
+            picture.wait().unwrap();
+            pictures.push(picture);
+            pictures.truncate(held);
+        }
+        p.frames_in_flight()
+    };
+    assert_eq!((depth(0), depth(200)), (4, 1));
+}
+
+/// The copy of a tile that a thread would read counts in the budget, so a
+/// tile that leaves no room for it is decoded where it is.
+#[test]
+fn a_tile_too_large_to_copy_within_the_budget_is_decoded_as_it_is_read() {
+    let limits = Limits {
+        max_memory_bytes: 8 << 20,
+        ..Limits::default()
+    };
+    let read = |threads, tile: &[u8]| {
+        let mut p = Parser::new(limits).with_threads(threads);
+        p.read_obu(&still_sequence()).unwrap();
+        let frame = p.read_obu(&still_frame(tile));
+        (frame, p.finish())
+    };
+    let (small, large) = (vec![0x5a; 9], vec![0x5a; 8 << 20]);
+    assert!(read(2, &small).0.is_ok() && read(2, &small).1.is_err());
+    let error = read(1, &large).0.unwrap_err();
+    assert_eq!(read(2, &large), (Err(error), Err(error)));
+}
+
 #[test]
 fn known_metadata_ends_in_its_trailing_bits() {
     let mut p = Parser::new(Limits::default());

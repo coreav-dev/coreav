@@ -53,10 +53,12 @@ mod recon;
 mod refs;
 mod residual;
 mod sequence;
+mod stored;
 mod symbol;
 #[cfg(test)]
 mod symbol_spec;
 mod tables;
+mod threads;
 mod tile;
 mod trace;
 

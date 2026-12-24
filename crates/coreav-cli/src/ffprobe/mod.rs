@@ -14,6 +14,7 @@ pub(crate) mod audio;
 mod frames;
 mod iso;
 mod iso_meta;
+mod iso_pipe;
 mod limits;
 mod metadata;
 mod mkv;
@@ -32,6 +33,7 @@ use std::io::Write;
 use writer::Writer;
 
 pub use frames::Setup;
+pub use iso_pipe::{ALWAYS_HELD, FIRST_SAMPLES};
 
 /// Keys `ffprobe` prints that CoreAV leaves unknown, and why: named in
 /// `-show_entries`, they are refused.
@@ -208,6 +210,21 @@ pub struct CopyTiming {
 }
 
 impl Report {
+    /// States of the format what `ffprobe` knows of an input it cannot seek
+    /// in: no bit rate, and `size` as the protocol reports it.
+    pub fn unseekable(&mut self, size: Option<i64>) {
+        for (key, value) in &mut self.format {
+            match *key {
+                "size" => *value = size.map_or(Value::Na, |n| Value::Unit(n, model::Unit::Byte)),
+                "bit_rate" => *value = Value::Na,
+                _ => {}
+            }
+        }
+        if let Some(timing) = &mut self.iso_format_output {
+            timing.bit_rate = Value::Na;
+        }
+    }
+
     /// The report whose timing decides whether a stream copy is native.
     pub fn for_copy(&self) -> Report {
         let mut report = self.clone();
@@ -256,6 +273,9 @@ pub struct Report {
     pub iso_clean_aperture: bool,
     /// Some ISO composition offset is negative, or not all could be read.
     pub iso_negative_offsets: bool,
+    /// The stream and offset of the first sample of a file on a pipe whose
+    /// samples `ffprobe` cannot return to, which it says on standard error.
+    pub unreached: Option<(usize, u64)>,
 }
 
 /// Whether the native analysis retained the facts an input summary needs.
@@ -345,6 +365,38 @@ pub fn probe_summary<'a, S: Source + 'a>(
     )
 }
 
+/// [`probe_limited`], or [`probe_summary`] with `summary`, of an ISO base
+/// media file read from a pipe, as far as `reach` says `ffprobe` reads it.
+pub fn probe_reached<'a, S: Source + 'a>(
+    source: &'a mut S,
+    size: u64,
+    name: &str,
+    force: Option<args::Container>,
+    limits: &coreav_isobmff::Limits,
+    reach: Reach,
+    summary: bool,
+) -> Result<Probed<'a>, Failure> {
+    let purpose = if summary {
+        Purpose::Summary
+    } else {
+        Purpose::Structured
+    };
+    probe_with_reach(source, size, name, force, limits, purpose, reach)
+}
+
+/// Which samples of an ISO base media file `ffprobe` can read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// All of them, in any order.
+    Any,
+    /// All of them, in a pipe short enough to be held in its read buffer.
+    Held,
+    /// Each once, in file order.
+    Forward,
+    /// None: the movie box came after them.
+    Tables,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Purpose {
     Structured,
@@ -358,6 +410,39 @@ fn probe_with_purpose<'a, S: Source + 'a>(
     force: Option<args::Container>,
     limits: &coreav_isobmff::Limits,
     purpose: Purpose,
+) -> Result<Probed<'a>, Failure> {
+    probe_with_reach(source, size, name, force, limits, purpose, Reach::Any)
+}
+
+fn probe_with_reach<'a, S: Source + 'a>(
+    source: &'a mut S,
+    size: u64,
+    name: &str,
+    force: Option<args::Container>,
+    limits: &coreav_isobmff::Limits,
+    purpose: Purpose,
+    reach: Reach,
+) -> Result<Probed<'a>, Failure> {
+    let mut probed = read(source, size, name, force, limits, purpose, reach)?;
+    // `ffprobe` scores only a format it had to recognise.
+    if force.is_some() {
+        for (key, value) in &mut probed.report.format {
+            if *key == "probe_score" {
+                *value = Value::Int(0);
+            }
+        }
+    }
+    Ok(probed)
+}
+
+fn read<'a, S: Source + 'a>(
+    source: &'a mut S,
+    size: u64,
+    name: &str,
+    force: Option<args::Container>,
+    limits: &coreav_isobmff::Limits,
+    purpose: Purpose,
+    reach: Reach,
 ) -> Result<Probed<'a>, Failure> {
     let mut buffered = coreav_isobmff::BufferedSource::new(source);
     if let Some(probed) = audio::probe(&mut buffered, size, name, force, limits, purpose)? {
@@ -384,6 +469,7 @@ fn probe_with_purpose<'a, S: Source + 'a>(
                 covers,
                 pictures,
             }) => {
+                iso_pipe::apply(&mut report, &movie, &mut buffered, size, limits, reach)?;
                 report.setups = vec![Setup::default(); report.streams.len()];
                 for track in &movie.tracks {
                     let description = &track.description;
@@ -997,9 +1083,10 @@ The common ffprobe invocations, over CoreAV's own probes. Options:
   -pretty -sexagesimal -v LEVEL -loglevel LEVEL -hide_banner -nostdin
   -show_private_data -probesize 5000000 -analyzeduration 0 -threads 1
 Reads MP4, MOV, Matroska, WebM, MPEG-TS, PCM WAVE and native FLAC
-files. Builds with networking also read HTTP(S) URLs. Standalone WAVE
-and FLAC support format and stream sections; packet and frame
-inspection uses the fallback.
+files, and MP4 from standard input (-, pipe: or pipe:0). Builds with
+networking also read HTTP(S) URLs. Standalone WAVE and FLAC support
+format and stream sections; packet and frame inspection uses the
+fallback.
 Frames are decoded for MP3, FLAC and PCM, and for H.264 in a build
 with CoreAV's H.264 decoder; other codecs' frames are refused.
 

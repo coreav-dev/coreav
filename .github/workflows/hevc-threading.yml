@@ -103,7 +103,7 @@ jobs:
           R2_ENDPOINT: ${{ secrets.COREAV_CORPUS_R2_ENDPOINT }}
           R2_ACCESS_KEY_ID: ${{ secrets.COREAV_CORPUS_R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.COREAV_CORPUS_R2_SECRET_ACCESS_KEY }}
-          R2_BUCKET: ${{ vars.COREAV_CORPUS_R2_BUCKET }}
+          R2_BUCKET: ${{ secrets.COREAV_CORPUS_R2_BUCKET || vars.COREAV_CORPUS_R2_BUCKET }}
         run: candidate/scripts/install-oracle-ffmpeg.sh "$RUNNER_TEMP/oracle"
       - name: Inspect each prepared input once
         env:
@@ -112,7 +112,7 @@ jobs:
           R2_ENDPOINT: ${{ secrets.COREAV_CORPUS_R2_ENDPOINT }}
           R2_ACCESS_KEY_ID: ${{ secrets.COREAV_CORPUS_R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.COREAV_CORPUS_R2_SECRET_ACCESS_KEY }}
-          R2_BUCKET: ${{ vars.COREAV_CORPUS_R2_BUCKET }}
+          R2_BUCKET: ${{ secrets.COREAV_CORPUS_R2_BUCKET || vars.COREAV_CORPUS_R2_BUCKET }}
         run: |
           set -euo pipefail
           umask 077
@@ -188,14 +188,14 @@ jobs:
           R2_ENDPOINT: ${{ secrets.COREAV_CORPUS_R2_ENDPOINT }}
           R2_ACCESS_KEY_ID: ${{ secrets.COREAV_CORPUS_R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.COREAV_CORPUS_R2_SECRET_ACCESS_KEY }}
-          R2_BUCKET: ${{ vars.COREAV_CORPUS_R2_BUCKET }}
+          R2_BUCKET: ${{ secrets.COREAV_CORPUS_R2_BUCKET || vars.COREAV_CORPUS_R2_BUCKET }}
         run: candidate/scripts/install-oracle-ffmpeg.sh "$RUNNER_TEMP/oracle"
       - name: Verify every thread count before paired reference calls
         env:
           R2_ENDPOINT: ${{ secrets.COREAV_CORPUS_R2_ENDPOINT }}
           R2_ACCESS_KEY_ID: ${{ secrets.COREAV_CORPUS_R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.COREAV_CORPUS_R2_SECRET_ACCESS_KEY }}
-          R2_BUCKET: ${{ vars.COREAV_CORPUS_R2_BUCKET }}
+          R2_BUCKET: ${{ secrets.COREAV_CORPUS_R2_BUCKET || vars.COREAV_CORPUS_R2_BUCKET }}
         run: |
           umask 077
           mkdir -p "$RUNNER_TEMP/private"
@@ -246,6 +246,8 @@ jobs:
         with:
           toolchain: stable
       - run: cargo build --locked --release -p coreav-hevc --features native-hevc --example headers --example decode
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: 'true'
       - run: cargo build --locked --release -p coreav-backend-hevc --features native-hevc,test-support --example reference
       - run: scripts/install-oracle-ffmpeg.sh "$RUNNER_TEMP/oracle"
       - name: Prepare complete conformance references

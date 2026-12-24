@@ -137,7 +137,7 @@ pub(super) fn pcm_fixture(depth: u32, pcm_depth: u32, filtered: bool) -> Result<
     let planes = raw.map(|plane| {
         plane
             .into_iter()
-            .map(|v| v << (depth - pcm_depth))
+            .map(|v| v << depth.saturating_sub(pcm_depth))
             .collect()
     });
     Ok(PcmFixture {

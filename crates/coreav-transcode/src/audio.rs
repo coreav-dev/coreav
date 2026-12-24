@@ -36,6 +36,7 @@ use coreav_worker::{ExecLauncher, HugePages};
 use crate::aac::{self, AacAudio};
 use crate::encoder::{EncoderLimits, Process, Sink, command, is_path};
 use crate::mp3::{self, Mp3Audio};
+use crate::ogg;
 use crate::pcm::{PcmAudio, RUN_FRAMES};
 use crate::pipeline::{Error, Spool, spool_read};
 
@@ -122,8 +123,17 @@ impl Encode<'_> {
     }
 }
 
-/// Where an encode's audio ends, in seconds from the start of its
-/// presentation.
+/// The part of a stream's presentation that is encoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioRange {
+    /// Seconds from the start of the presentation to the first sample
+    /// encoded, the one nearest this time, halves rounded up.
+    pub start: Rational,
+    /// Where it ends; `None` for the stream's end.
+    pub end: Option<AudioEnd>,
+}
+
+/// Where an encode's audio ends, in seconds from its first sample.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AudioEnd {
     /// At the sample nearest this time, halves rounded up.
@@ -131,6 +141,18 @@ pub enum AudioEnd {
     /// At the stream's own end when it ends by this time; otherwise with
     /// the last whole AAC encoder frame that ends by it.
     FramesBy(Rational),
+}
+
+/// What an output container needs of an encode's beginning and end.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Timing {
+    /// Ends an MP4 source's last packet where its duration does
+    /// ([`coreav_audio::Options::trim_last_packet`]).
+    pub trim_last_packet: bool,
+    /// Encodes an Opus stream that starts late and fits in one packet with a
+    /// packet of silence before it, which the pre-skip covers: Ogg states a
+    /// start and an end on two pages (RFC 7845 sections 4.4 and 4.5).
+    pub two_packets_if_late: bool,
 }
 
 /// The encoded audio stream.
@@ -336,6 +358,42 @@ impl EncodedAudio {
             .map_err(|e| Error::Remux(coreav_isobmff_write::ExtractError::Write(e.kind())))?;
         self.write_packets(deadline, out)
     }
+
+    /// Writes this checked Opus stream alone as Ogg (RFC 7845), with the
+    /// source's stream and file tags as comments. The granule positions
+    /// start at the audio's start, and the last one ends the presentation
+    /// at the last submitted sample. Encode for it with
+    /// [`Timing::two_packets_if_late`]. A partial output must be discarded if
+    /// writing fails.
+    pub fn write_ogg<W: Write + ?Sized>(
+        &self,
+        stream_tags: &[(String, String)],
+        file_tags: &[(String, String)],
+        deadline: Instant,
+        out: &mut W,
+    ) -> Result<(), Error> {
+        if self.summary.encoder != "libopus" {
+            return Err(Error::Unsupported("non-Opus audio in Ogg output".into()));
+        }
+        let failed =
+            |e: std::io::Error| Error::Remux(coreav_isobmff_write::ExtractError::Write(e.kind()));
+        let end = u64::from(self.summary.pre_skip)
+            .checked_add(self.summary.samples)
+            .and_then(|end| end.checked_add(self.start))
+            .ok_or_else(|| encoder_error("Ogg granule position overflow".into()))?;
+        let head = ogg::head(self.summary.channels, self.summary.pre_skip);
+        let tags =
+            ogg::tags(stream_tags, file_tags).map_err(|e| Error::Unsupported(e.to_string()))?;
+        let mut pages = ogg::Pages::new(out, self.start, &head, &tags).map_err(failed)?;
+        let mut granule = self.start;
+        let mut left = self.samples.len();
+        self.each_packet(deadline, |sample, packet| {
+            left = left.saturating_sub(1);
+            granule = granule.saturating_add(u64::from(sample.duration)).min(end);
+            pages.packet(packet, granule, left == 0).map_err(failed)
+        })
+    }
+
     /// Writes this checked stream alone as MP4 or M4A, without opening
     /// the source again. `file_type` selects the brands. The edit list
     /// presents exactly the submitted samples after any leading silence.
@@ -425,6 +483,17 @@ impl EncodedAudio {
         deadline: Instant,
         out: &mut W,
     ) -> Result<(), Error> {
+        self.each_packet(deadline, |_, packet| {
+            out.write_all(packet)
+                .map_err(|e| Error::Remux(coreav_isobmff_write::ExtractError::Write(e.kind())))
+        })
+    }
+
+    fn each_packet(
+        &self,
+        deadline: Instant,
+        mut take: impl FnMut(&AudioSample, &[u8]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let mut data =
             BufferedSource::new(FileSource::from_file(self.spool.handle()?).map_err(spool_read)?);
         let mut offset = 0u64;
@@ -438,8 +507,7 @@ impl EncodedAudio {
             }
             bytes.resize(usize::try_from(sample.size).unwrap_or(usize::MAX), 0);
             data.read_exact_at(offset, &mut bytes).map_err(spool_read)?;
-            out.write_all(&bytes)
-                .map_err(|e| Error::Remux(coreav_isobmff_write::ExtractError::Write(e.kind())))?;
+            take(sample, &bytes)?;
             offset = offset
                 .checked_add(u64::from(sample.size))
                 .ok_or_else(|| encoder_error("encoded audio size overflow".into()))?;
@@ -451,26 +519,71 @@ impl EncodedAudio {
 /// Decodes the stream `encode` names from `source` and encodes it. The
 /// encoder runs through `launcher` (or directly when it is `None`; for
 /// tests) and is killed at `deadline`; its packets go to a spool file next
-/// to `output`, at most `max_spool_bytes` of them. With `end`, only the
-/// samples before it are encoded, and a stream whose presentation does not
-/// start at zero is refused. With `start`, the audio starts there in the
-/// output, wherever it starts in the source, and an MP4 source's leading
-/// empty edits are not encoded as silence. Where they are all there is, they
-/// are refused, or encoded as silence if they are several and the media edits
+/// to `output`, at most `max_spool_bytes` of them. With `range`, only its
+/// samples are encoded, and a stream whose presentation does not start at
+/// zero is refused. With `start`, the audio starts there in the output,
+/// wherever it starts in the source, and an MP4 source's leading empty edits
+/// are not encoded as silence. Where they are all there is, they are
+/// refused, or encoded as silence if they are several and the media edits
 /// after them present none of the first packets, or one of them in part.
 #[allow(clippy::too_many_arguments)]
 pub fn encode<S: Source>(
     mut source: S,
     encode: &Encode<'_>,
     start: Option<Duration>,
-    end: Option<AudioEnd>,
+    range: Option<AudioRange>,
+    timing: Timing,
     limits: &coreav_audio::Limits,
     launcher: Option<&ExecLauncher>,
     deadline: Instant,
     output: &Path,
     max_spool_bytes: u64,
 ) -> Result<EncodedAudio, Error> {
-    encode_with(
+    let mut attempt = |lead: u16| {
+        encode_after(
+            &mut source,
+            encode,
+            start,
+            range,
+            timing,
+            lead,
+            limits,
+            launcher,
+            deadline,
+            output,
+            max_spool_bytes,
+        )
+    };
+    let encoded = attempt(0)?;
+    let lead = match (encode, encoded.samples.as_slice()) {
+        (Encode::Opus(_), [only]) if timing.two_packets_if_late && encoded.start > 0 => {
+            u16::try_from(only.duration)
+                .map_err(|_| encoder_error("an Opus packet's duration".into()))?
+        }
+        _ => return Ok(encoded),
+    };
+    // The second encode takes the first one's spool file.
+    drop(encoded);
+    attempt(lead)
+}
+
+/// [`encode`] with `lead` samples of silence before the audio, counted in the
+/// pre-skip and not in the samples.
+#[allow(clippy::too_many_arguments)]
+fn encode_after<S: Source>(
+    mut source: S,
+    encode: &Encode<'_>,
+    start: Option<Duration>,
+    range: Option<AudioRange>,
+    timing: Timing,
+    lead: u16,
+    limits: &coreav_audio::Limits,
+    launcher: Option<&ExecLauncher>,
+    deadline: Instant,
+    output: &Path,
+    max_spool_bytes: u64,
+) -> Result<EncodedAudio, Error> {
+    let mut encoded = encode_with(
         |requested, feed| {
             match encode {
                 Encode::Aac(_, program) => probe_encoder(program, launcher, deadline, "aac")?,
@@ -489,8 +602,13 @@ pub fn encode<S: Source>(
                 },
                 channels: None,
                 skip_leading_silence: start.is_some(),
+                trim_last_packet: timing.trim_last_packet,
             };
-            let mut late = LateStart { feed, format: None };
+            let mut late = LateStart {
+                feed,
+                format: None,
+                lead,
+            };
             let mut summary = coreav_audio::decode(&mut source, &options, limits, &mut late)
                 .map_err(Error::Audio)?;
             let feed = late.feed;
@@ -517,13 +635,20 @@ pub fn encode<S: Source>(
             Ok((summary, start))
         },
         encode,
-        end,
+        range,
         limits,
         launcher,
         deadline,
         output,
         max_spool_bytes,
-    )
+    )?;
+    encoded.summary.samples = encoded.summary.samples.saturating_sub(u64::from(lead));
+    encoded.summary.pre_skip = encoded
+        .summary
+        .pre_skip
+        .checked_add(lead)
+        .ok_or_else(|| encoder_error("Opus pre-skip overflow".into()))?;
+    Ok(encoded)
 }
 
 /// Encodes already-decoded interleaved F32 PCM through the same feeder and audit.
@@ -568,7 +693,7 @@ pub fn encode_pcm(
 fn encode_with(
     decode: impl FnOnce(Option<usize>, &mut Feed<'_>) -> Result<(coreav_audio::Summary, u64), Error>,
     encode: &Encode<'_>,
-    end: Option<AudioEnd>,
+    part: Option<AudioRange>,
     limits: &coreav_audio::Limits,
     launcher: Option<&ExecLauncher>,
     deadline: Instant,
@@ -624,7 +749,8 @@ fn encode_with(
         deadline,
         spool: raw.as_ref().unwrap_or(&spool),
         max_spool_bytes,
-        end,
+        range: part,
+        skip: 0,
         bounds: None,
         received: 0,
         held: Vec::new(),
@@ -658,11 +784,11 @@ fn encode_with(
         // The decoded samples would not be the stream's presentation.
         return Err(Error::Unsupported(format!("the audio stream: {warning}")));
     }
-    if end.is_some()
+    if part.is_some()
         && (start_ns != 0 || summary.timeline.start != 0 || !summary.timeline.silence.is_empty())
     {
         return Err(Error::Unsupported(
-            "an output limit beside audio with empty edits or a later start".into(),
+            "a seek or an output limit beside audio with empty edits or a later start".into(),
         ));
     }
     if let Some(started) = started.as_mut().filter(|_| !past && !held.is_empty()) {
@@ -1186,13 +1312,15 @@ struct Feed<'a> {
     /// encoder's Matroska.
     spool: &'a Spool,
     max_spool_bytes: u64,
-    /// Where the encoded audio ends.
-    end: Option<AudioEnd>,
-    /// `end` in samples at the decoded rate, once the format is known:
+    /// The part encoded.
+    range: Option<AudioRange>,
+    /// Decoded samples still to drop before the first one encoded.
+    skip: u64,
+    /// The range's end in samples at the decoded rate, once the format is known:
     /// the samples sent at once, and those held back until the stream
     /// turns out to end by them.
     bounds: Option<(u64, u64)>,
-    /// Samples written by the decoder.
+    /// Samples written by the decoder from the first one encoded.
     received: u64,
     /// The held-back samples.
     held: Vec<u8>,
@@ -1418,6 +1546,8 @@ impl Feed<'_> {
 struct LateStart<'a, 'b> {
     feed: &'a mut Feed<'b>,
     format: Option<OutputFormat>,
+    /// Samples of silence to encode before the first.
+    lead: u16,
 }
 
 impl coreav_audio::Sink for LateStart<'_, '_> {
@@ -1429,6 +1559,10 @@ impl coreav_audio::Sink for LateStart<'_, '_> {
     fn write(&mut self, samples: &[u8]) -> Result<(), coreav_audio::Error> {
         if let Some(format) = self.format.take() {
             self.feed.start(&format)?;
+            let silence = usize::from(self.lead) * usize::from(format.channels) * 4;
+            if silence > 0 {
+                self.feed.write(&vec![0; silence])?;
+            }
         }
         self.feed.write(samples)
     }
@@ -1436,10 +1570,15 @@ impl coreav_audio::Sink for LateStart<'_, '_> {
 
 impl coreav_audio::Sink for Feed<'_> {
     fn start(&mut self, format: &OutputFormat) -> Result<(), coreav_audio::Error> {
-        if let Some(end) = self.end {
-            match end_samples(end, format.sample_rate, self.encode) {
-                Ok(bounds) => self.bounds = Some(bounds),
-                Err(e) => return Err(self.stop(e)),
+        if let Some(range) = self.range {
+            let rate = format.sample_rate;
+            let bounds = range
+                .end
+                .map(|end| end_samples(end, rate, self.encode))
+                .transpose();
+            match (samples_in(range.start, rate).and_then(rounded), bounds) {
+                (Ok(skip), Ok(bounds)) => (self.skip, self.bounds) = (skip, bounds),
+                (Err(e), _) | (_, Err(e)) => return Err(self.stop(e)),
             }
         }
         match self.start_encoder(format) {
@@ -1463,6 +1602,16 @@ impl coreav_audio::Sink for Feed<'_> {
         };
         let frame = 4 * u64::from(started.channels);
         let mut count = u64::try_from(samples.len()).unwrap_or(u64::MAX) / frame;
+        let skipped = self.skip.min(count);
+        self.skip -= skipped;
+        count -= skipped;
+        if count == 0 {
+            return Ok(());
+        }
+        let samples = usize::try_from(skipped * frame)
+            .ok()
+            .and_then(|bytes| samples.get(bytes..))
+            .unwrap_or_default();
         if let Some((send, hold)) = self.bounds {
             let first = self.received;
             self.received = first.saturating_add(count);
@@ -1497,20 +1646,33 @@ impl coreav_audio::Sink for Feed<'_> {
     }
 }
 
-/// `end` in samples at `rate`: the samples to send, and the samples to
-/// hold back and send only when the stream ends by them.
-fn end_samples(end: AudioEnd, rate: u32, encode: &Encode<'_>) -> Result<(u64, u64), Error> {
-    let overflow = || Error::Unsupported("an audio end that overflows".into());
-    let (AudioEnd::At(seconds) | AudioEnd::FramesBy(seconds)) = end;
-    let samples = seconds
+fn range_overflow() -> Error {
+    Error::Unsupported("an audio range that overflows".into())
+}
+
+/// `seconds` in samples at `rate`, not below 0.
+fn samples_in(seconds: Rational, rate: u32) -> Result<Rational, Error> {
+    seconds
         .num
         .checked_mul(i128::from(rate))
         .and_then(|num| Rational::new(num.max(0), seconds.den))
-        .ok_or_else(overflow)?;
-    let count = |n: i128| u64::try_from(n).map_err(|_| overflow());
+        .ok_or_else(range_overflow)
+}
+
+/// The nearest whole count of `samples`, halves rounded up.
+fn rounded(samples: Rational) -> Result<u64, Error> {
+    u64::try_from(samples.round()).map_err(|_| range_overflow())
+}
+
+/// `end` in samples at `rate`: the samples to send, and the samples to
+/// hold back and send only when the stream ends by them.
+fn end_samples(end: AudioEnd, rate: u32, encode: &Encode<'_>) -> Result<(u64, u64), Error> {
+    let count = |n: i128| u64::try_from(n).map_err(|_| range_overflow());
+    let (AudioEnd::At(seconds) | AudioEnd::FramesBy(seconds)) = end;
+    let samples = samples_in(seconds, rate)?;
     match end {
         AudioEnd::At(_) => {
-            let at = count(samples.round())?;
+            let at = rounded(samples)?;
             Ok((at, at))
         }
         AudioEnd::FramesBy(_) => {

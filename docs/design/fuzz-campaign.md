@@ -73,7 +73,7 @@ Tool: `tools/fuzz-campaign/`.
   every run of a target: the shards (the plan records the value and both
   launchers set it), the corpus merges, and CI's fuzz job. Below,
   "AddressSanitizer options".
-- **Build:** `cargo +nightly fuzz build -O` of each project on the commit
+- **Build:** `cargo +nightly fuzz build` of each project on the commit
   under test, as CI builds them (AddressSanitizer, debug assertions on,
   `x86_64-unknown-linux-gnu`). The binaries are built once, recorded by
   SHA-256, and shipped to every shard; the AddressSanitizer runtime is

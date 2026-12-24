@@ -100,8 +100,9 @@ pub fn inverse_residual(
 /// the sample depth (H.265 8.6.2-8.6.4 and equation 8-325).
 ///
 /// `scaling` follows [`inverse_residual`]; `None` stands for a disabled scaling list. The
-/// block's current samples are its prediction and must fit the depth. Invalid inputs are
-/// rejected before any sample is written, and padding is untouched.
+/// block's current samples are its prediction and must fit the depth, which only builds with
+/// debug assertions verify. Invalid inputs are rejected before any sample is written, and
+/// padding is untouched.
 pub fn reconstruct_residual(
     config: Reconstruction,
     coefficients: Block<'_, i16>,
@@ -153,7 +154,7 @@ pub fn reconstruct_residual_scalar(
     let BlockMut { data, stride, .. } = samples;
     for y in 0..n {
         let row = data.get(y * stride..y * stride + n).ok_or(Error::Buffer)?;
-        if crate::domain::exceeds(row, max) {
+        if crate::domain::refuses(row, max) {
             return Err(Error::Sample);
         }
     }

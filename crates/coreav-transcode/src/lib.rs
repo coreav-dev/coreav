@@ -36,6 +36,7 @@ pub mod ffv1;
 pub mod mp3;
 #[cfg(feature = "h264-native")]
 pub mod native_h264;
+mod ogg;
 pub mod pcm;
 pub mod pipeline;
 pub mod rawmkv;
@@ -48,8 +49,8 @@ pub use audio::{AudioSummary, OpusAudio};
 pub use coreav_frame::PixelFormat;
 pub use pcm::{PcmAudio, PcmWriter};
 pub use pipeline::{
-    AudioMode, Error, OutputLimit, Remuxed, SourceKind, Summary, TranscodeOptions, VideoSummary,
-    transcode,
+    AudioMode, Error, OutputLimit, OutputStart, Remuxed, SourceKind, Summary, TranscodeOptions,
+    VideoSummary, transcode,
 };
 pub use scale::{Scale, Side, parse_scale};
 

@@ -1203,6 +1203,7 @@ fn run_transcode(
         mp3: None,
         pcm: None,
         aac_mp4_tail: false,
+        start: None,
         limit: None,
         copied_audio_bit_rate: None,
         #[cfg(feature = "input-capture")]
@@ -1530,6 +1531,7 @@ fn run_decode_audio(args: &DecodeAudioArgs) -> ExitCode {
         sample_rate: args.rate,
         channels: args.channels,
         skip_leading_silence: false,
+        trim_last_packet: false,
     };
     let mut remote = match open_remote(&args.input) {
         Ok(remote) => remote,

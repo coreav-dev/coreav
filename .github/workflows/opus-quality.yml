@@ -1,0 +1,111 @@
+name: opus-quality
+
+# The quality and cost of the pinned FFmpeg's Opus encoders, by
+# scripts/opus_quality.py (docs/design/opus-quality.md). Called by
+# opus-encode.yml. The sources and their excerpts stay on the runner; only
+# scores leave it.
+
+on:
+  workflow_call:
+    inputs:
+      generated:
+        description: measure the generated audio only, without credentials
+        type: boolean
+        required: true
+    secrets:
+      R2_ENDPOINT:
+      R2_ACCESS_KEY_ID:
+      R2_SECRET_ACCESS_KEY:
+      R2_BUCKET:
+
+permissions:
+  contents: read
+
+jobs:
+  opus-quality:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(inputs.generated && '["generated"]' || '["1/6", "2/6", "3/6", "4/6", "5/6", "6/6"]') }}
+    env:
+      SHARD: ${{ matrix.shard }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/oracle-cache
+      - name: Install the pinned FFmpeg and the metrics
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends autoconf automake gettext gstreamer1.0-plugins-base \
+            gstreamer1.0-plugins-good gtk-doc-tools libgstreamer-plugins-base1.0-dev libgstreamer1.0-dev libtool valgrind
+          scripts/install-ci-oracle-ffmpeg.sh "$RUNNER_TEMP/oracle"
+          scripts/install-opus-quality-tools.sh "$RUNNER_TEMP/tools"
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet --require-hashes -r bench/opus-quality/requirements.txt
+      - name: Fetch the sources
+        if: matrix.shard != 'generated'
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: '"$RUNNER_TEMP/venv/bin/python" -I scripts/opus_quality.py fetch "$RUNNER_TEMP/work" --shard "$SHARD"'
+      - name: Cut the excerpts
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/work" "$RUNNER_TEMP/results"
+          only=(--shard "$SHARD")
+          [ "$SHARD" != generated ] || only=(--generated)
+          "$RUNNER_TEMP/venv/bin/python" -I scripts/opus_quality.py prepare "$RUNNER_TEMP/work" \
+            --oracle-bin "$RUNNER_TEMP/oracle" "${only[@]}"
+      - name: Score the encoders
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" -I scripts/opus_quality.py score "$RUNNER_TEMP/work" \
+            --oracle-bin "$RUNNER_TEMP/oracle" --visqol "$RUNNER_TEMP/tools/visqol" --peaq "$RUNNER_TEMP/tools/peaq" \
+            --out "$RUNNER_TEMP/results/scores-${SHARD%/*}.json"
+      - name: Count the encoders' cost
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" -I scripts/opus_quality.py cost "$RUNNER_TEMP/work" \
+            --oracle-bin "$RUNNER_TEMP/oracle" --out "$RUNNER_TEMP/results/cost-${SHARD%/*}.json"
+      - name: Report on the generated audio
+        if: matrix.shard == 'generated'
+        run: |
+          set -euo pipefail
+          python3 -I scripts/opus_quality.py summarize "$RUNNER_TEMP"/results/*.json --generated \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Name the artifact
+        id: name
+        run: echo "part=${SHARD%/*}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: opus-quality-part-${{ steps.name.outputs.part }}
+          path: ${{ runner.temp }}/results
+          if-no-files-found: error
+
+  opus-quality-summary:
+    if: ${{ !inputs.generated }}
+    needs: opus-quality
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: opus-quality-part-*
+          path: ${{ runner.temp }}/results
+          merge-multiple: true
+      - name: Report
+        run: |
+          set -euo pipefail
+          python3 -I scripts/opus_quality.py summarize "$RUNNER_TEMP"/results/*.json \
+            --out "$RUNNER_TEMP/opus-quality.json" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: opus-quality-report
+          path: ${{ runner.temp }}/opus-quality.json

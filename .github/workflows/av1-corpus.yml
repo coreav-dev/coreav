@@ -7,9 +7,9 @@ name: av1-corpus
 # anything is built, and decodes them without the credentials. Records name
 # files by SHA-256 only.
 #
-# Dispatched with `speed`, it instead times the same files at one thread
-# against the pinned FFmpeg, and against the commit `baseline` when one is
-# given, and profiles where the decoder spends the time
+# Dispatched with `speed`, it instead times the same files at one thread and
+# at several against the pinned FFmpeg, and at one thread against the commit
+# `baseline` when one is given, and profiles where the decoder spends the time
 # (scripts/av1_corpus_speed.py).
 #
 # workflow-check: not required
@@ -73,7 +73,7 @@ jobs:
           R2_ENDPOINT: ${{ secrets.COREAV_CORPUS_R2_ENDPOINT }}
           R2_ACCESS_KEY_ID: ${{ secrets.COREAV_CORPUS_R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.COREAV_CORPUS_R2_SECRET_ACCESS_KEY }}
-          R2_BUCKET: ${{ vars.COREAV_CORPUS_R2_BUCKET }}
+          R2_BUCKET: ${{ secrets.COREAV_CORPUS_R2_BUCKET || vars.COREAV_CORPUS_R2_BUCKET }}
         run: |
           set -euo pipefail
           umask 077
@@ -149,7 +149,7 @@ jobs:
           R2_ENDPOINT: ${{ secrets.COREAV_CORPUS_R2_ENDPOINT }}
           R2_ACCESS_KEY_ID: ${{ secrets.COREAV_CORPUS_R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.COREAV_CORPUS_R2_SECRET_ACCESS_KEY }}
-          R2_BUCKET: ${{ vars.COREAV_CORPUS_R2_BUCKET }}
+          R2_BUCKET: ${{ secrets.COREAV_CORPUS_R2_BUCKET || vars.COREAV_CORPUS_R2_BUCKET }}
         run: |
           set -euo pipefail
           umask 077
@@ -164,8 +164,6 @@ jobs:
           RUSTFLAGS='-C relocation-model=static' \
             cargo build --locked --profile av1-measurement -p coreav-backend-av1 --example decode --target-dir "$RUNNER_TEMP/profiled"
           if [ -d "$RUNNER_TEMP/baseline" ]; then
-            mkdir -p "$RUNNER_TEMP/baseline/crates/coreav-backend-av1/examples"
-            cp crates/coreav-backend-av1/examples/decode.rs "$RUNNER_TEMP/baseline/crates/coreav-backend-av1/examples/"
             cd "$RUNNER_TEMP/baseline"
             cargo build --locked --profile dist -p coreav-backend-av1 --example decode --target-dir "$RUNNER_TEMP/baseline-target"
             RUSTFLAGS='-C relocation-model=static' \
