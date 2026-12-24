@@ -705,6 +705,32 @@ fn flac_layouts_opus_does_not_define_are_refused_before_any_output() {
     }
 }
 
+/// The speakers a FLAC states count, not its channel count: 5.1 with side
+/// channels is not Opus's 5.1, and 6.1's speakers are not those of six
+/// channels.
+#[test]
+fn flac_speakers_other_than_the_channel_counts_are_refused() {
+    let fixture = fixture("flac-speakers");
+    let dir = &fixture.0;
+    tones(dir, "6.0", 6, "s16");
+    let file = std::fs::read(dir.join("tones.mkv")).unwrap();
+    let stated = b"WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0x707";
+    let at = file.windows(stated.len()).position(|w| w == stated);
+    let at = at.unwrap() + stated.len() - 3;
+    for (mask, code) in [(b"60f", 4), (b"70f", 4), (b"03f", 0)] {
+        let mut file = file.clone();
+        file[at..at + 3].copy_from_slice(mask);
+        std::fs::write(dir.join("x.mkv"), file).unwrap();
+        let args = ["-i", "x.mkv", "-c:a", "libopus", "out.opus"];
+        let run = coreav(dir, &args).output().unwrap();
+        assert_eq!(run.status.code(), Some(code), "{mask:?}: {run:?}");
+        assert_eq!(dir.join("out.opus").exists(), code == 0, "{mask:?}");
+        let reason = String::from_utf8_lossy(&run.stderr);
+        let undefined = reason.contains("a channel layout with libopus that Opus does not define");
+        assert_eq!(undefined, code != 0, "{mask:?}: {reason}");
+    }
+}
+
 #[test]
 fn surround_beside_an_encoded_video_keeps_its_channels() {
     let fixture = fixture("surround-video");

@@ -124,6 +124,7 @@ fn reference(
     test_support::begin();
     let backend = NativeHevc::with_options(NativeOptions {
         threads: Some(threads),
+        check_picture_hashes: check,
     });
     let mut opened = coreav_decode::open(
         &StreamConfig::new(Codec::Hevc),

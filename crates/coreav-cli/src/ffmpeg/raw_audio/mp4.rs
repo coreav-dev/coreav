@@ -1,5 +1,5 @@
 use super::{Command, DecodeError, Decoded, Pass, Plan, Refusal, Stop, audio_failure};
-use crate::output::{self, WriteFailure};
+use crate::output::{self, Placement, WriteFailure};
 use coreav_audio::{Error, OutputFormat, Sink};
 use coreav_isobmff::{FourCc, Limits};
 use coreav_isobmff_write::mux::{
@@ -14,7 +14,7 @@ pub(super) fn write(
     plan: &Plan,
     before: &Pass,
     content: Content,
-    force: bool,
+    placement: Placement,
 ) -> Result<serde_json::Value, Stop> {
     let declared = before.converted.as_ref().map(|s| s.output_frames).or({
         if let Decoded::Encoded(summary) = &before.decoded {
@@ -95,7 +95,7 @@ pub(super) fn write(
             "PCM in MP4 table extent",
         ))));
     }
-    output::to_file(Path::new(&command.output), force, |out| {
+    output::to_file(Path::new(&command.output), placement, |out| {
         out.write_all(&header)
             .map_err(|error| audio_failure(Error::Output(error)))?;
         let mut payload = Tally::new(out, Some(bytes));
@@ -279,7 +279,7 @@ mod tests {
                 }
             }
             assert!(matches!(
-                write(&command, &plan, &before, tally.content(), true),
+                write(&command, &plan, &before, tally.content(), true.into()),
                 Err(Stop::Failed(_))
             ));
             assert_eq!(std::fs::read(&output).unwrap(), b"destination");

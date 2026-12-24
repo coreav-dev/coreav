@@ -1146,12 +1146,16 @@ encode, and so is a stream language that is not three lowercase letters. A
 source is refused too, unless `-map_metadata -1` drops the tags anyway, when
 the readers leave a tag out or place it unlike FFmpeg:
 
-- a tag over 1 MiB, or tags that need more than 16 MiB once each nested
-  Matroska tag repeats its parents' names;
-- an MP4 tag inside a track, which FFmpeg gives to the stream and the reader
-  to the file;
+- tags past the limits in "Source tags over 1 MiB" below, or tags that need
+  more than 16 MiB once each nested Matroska tag repeats its parents' names;
 - an MP4 item with several values, which FFmpeg joins with `;` and of which
-  the reader keeps the first.
+  the reader keeps the first;
+- a text tag set twice in one MP4 track, which FFmpeg joins too and of which
+  the reader keeps the last.
+
+A text tag inside an MP4 track (`ilst` or QuickTime user data) is the stream's,
+as in FFmpeg. FFmpeg gives the file every other tag of a track: numbers,
+locations and `----` items.
 
 Two results differ from FFmpeg's:
 
@@ -1169,6 +1173,48 @@ Clusters are the packet writer's, so FFmpeg's can start one block earlier.
 `ffmpeg_opus_matroska` compares every `ffprobe` format, stream and packet
 field with the pinned FFmpeg's, except the writer's name, sizes, positions
 and bit rates, and the number of samples the pinned FFmpeg decodes.
+
+### Source tags over 1 MiB
+
+The readers hold one box or element of at most 1 MiB, and skip a longer tag.
+An encode of audio alone to Ogg, MP3, WebM or Matroska reads the source again
+with `max_large_tag_bytes` at 16 MiB when a tag was left out, or when a
+Matroska title made the first read fail. Every other output plans without the
+long tags: it could not keep them, and would refuse the command for them.
+
+- The 16 MiB are for all long tags of a file together, besides the 16 MiB for
+  the rest, so a long tag never displaces a short one. FFmpeg's Matroska reader
+  leaves out a single tag over 16 MiB.
+- Text counts at the size it is held in, where each invalid byte becomes a
+  replacement character of three.
+- A long Matroska tag is copied for each track it names, as the short ones are.
+  The copies have a budget of their own, twice what the long tags count for, so
+  they never displace a short tag. Tracks past it miss the tag, which is then
+  left out as one past the limit is. A long title counts against it too.
+  Rejected: copies without a budget, as a file can name 1,024 tracks.
+- An MP4 tag counts by its item list value. A cover picture over 1 MiB is
+  still skipped, and so is a user data atom: QuickTime states the size of its
+  text in 16 bits.
+- A Matroska tag counts by its `Tag` element, which usually holds every tag of
+  the file or of a track, and a title by its `Info` or `TrackEntry`.
+- The elements in long Matroska tags count towards `max_elements` too. When
+  that ends the second read, the first one's report is used, without the long
+  tags.
+- Past the limit, Ogg and MP3 output leaves the tag out, and WebM and Matroska
+  output is refused. A Matroska title past it is an error.
+
+Peak resident memory of the `coreav` process on macOS, over an encode of half a
+second of audio to these outputs:
+
+| Source tags | CoreAV | Pinned FFmpeg |
+|---|---|---|
+| none | 19 to 21 MiB | 16 to 19 MiB |
+| one of 15 MiB | 66 to 96 MiB | 71 to 107 MiB |
+| 15 of 1 MiB and one of 15 MiB | 142 to 243 MiB | 141 to 268 MiB |
+| 15 of 1 MiB in invalid text and one of 15 MiB, in MP4 | 219 to 380 MiB | 123 to 197 MiB |
+
+The last row is the most measured. Its short tags take 45 MiB once their text is
+replaced, as the limit for them counts stored bytes.
 
 ### Audio-only output bars
 

@@ -1,6 +1,7 @@
 use super::{Checked, DecodeError, Decoded, DecoderPlan, Pass, Plan, conversion};
 use crate::error::Failure;
 use crate::ffprobe::audio::wav::{self, Pcm, PcmEncoding};
+use crate::output::Placement;
 use coreav_audio::{Error, Limits, SampleFormat, Sink};
 use coreav_isobmff::Source;
 use std::io::Write;
@@ -14,7 +15,7 @@ pub(super) fn write(
     command: &super::Command,
     plan: &Plan,
     before: &Pass,
-    force: bool,
+    placement: Placement,
 ) -> Result<serde_json::Value, super::Stop> {
     let bytes = before
         .converted
@@ -29,7 +30,7 @@ pub(super) fn write(
         .map_err(super::prestart)?;
     Ok(super::output::to_file(
         Path::new(&command.output),
-        force,
+        placement,
         |out| {
             out.write_all(&header)
                 .map_err(|error| super::audio_failure(Error::Output(error)))?;

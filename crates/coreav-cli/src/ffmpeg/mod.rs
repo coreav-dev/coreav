@@ -28,6 +28,7 @@ mod image_capture;
 pub mod native_h264;
 mod pcm;
 mod raw_audio;
+mod several;
 mod ts;
 
 pub(crate) const MUXER_ENCODER: &str = "Lavf63.1.102";
@@ -44,7 +45,7 @@ use crate::ffprobe::{Report, Stream, StreamKind};
 use crate::output::{self, WriteFailure};
 use crate::split::Pattern;
 use crate::strict_safe::StrictSafe;
-use args::{AviAudio, Codec, Command, Demuxer, MapMetadata, Muxer, Overwrite, Spec};
+use args::{AviAudio, Codec, Command, Demuxer, MapMetadata, Muxer, Overwrite, Spec, Stage};
 use coreav_isobmff::{FileSource, Limits, Rational};
 use coreav_isobmff_write::{
     AudioChoice, AudioClipOptions, ClipOptions, HeaderMetadata, InputStream, JoinAudio,
@@ -332,7 +333,27 @@ Documentation: https://coreav.dev/docs/commands/ffmpeg
 /// is checked before decoding. Explicit encoders are checked before the input is read.
 #[cfg_attr(not(feature = "transcode"), allow(unused_variables))]
 pub fn run(args: &[String], strict_safe: StrictSafe) -> Result<serde_json::Value, Stop> {
-    run_inner(args, strict_safe, None, None)
+    let mut commands = args::parse_outputs(args)?;
+    match commands.pop() {
+        Some(command) if commands.is_empty() => {
+            let filtered = command.aac_filter;
+            run_command(
+                command,
+                strict_safe,
+                None,
+                None,
+                None,
+                #[cfg(feature = "native-h264-encoder")]
+                None,
+            )
+            .map_err(|stop| filtered_join(filtered, stop))
+        }
+        Some(command) => {
+            commands.push(command);
+            several::run(commands, strict_safe)
+        }
+        None => Err(Refusal::Usage("At least one output file must be specified".to_owned()).into()),
+    }
 }
 
 #[cfg(feature = "native-h264-encoder")]
@@ -426,7 +447,7 @@ pub fn run_images_captured(
     Ok(summary)
 }
 
-#[cfg_attr(not(feature = "transcode"), allow(unused_variables))]
+#[cfg(any(test, feature = "input-capture"))]
 fn run_inner(
     args: &[String],
     strict_safe: StrictSafe,
@@ -653,9 +674,14 @@ fn plan_and_write(
     .map_err(WriteFailure::from)?;
     let size = coreav_isobmff::Source::len(&mut file).map_err(WriteFailure::from)?;
     let name = probed.display().to_string();
-    let report = crate::ffprobe::probe(&mut file, size, &name, force)
-        .map_err(probe_failure)?
-        .report;
+    let mut probed = crate::ffprobe::probe(&mut file, size, &name, force).map(|p| p.report);
+    if command.more_inputs.is_empty() && needs_large_tags(&command, &probed) {
+        let large = crate::ffprobe::probe_limited(&mut file, size, &name, force, &large_tags());
+        if let Ok(large) = large {
+            probed = Ok(large.report);
+        }
+    }
+    let report = probed.map_err(probe_failure)?;
     let mut reports = vec![report];
     for path in &command.more_inputs {
         let size = std::fs::metadata(path).map_err(io)?.len();
@@ -769,6 +795,49 @@ fn plan_and_write(
     drop(report);
     drop(file);
     write(&command, &job, corrected.as_ref())
+}
+
+/// Bytes of source tags over 1 MiB read, all together. FFmpeg's Matroska
+/// reader leaves out a single tag over 16 MiB.
+const LARGE_TAG_BYTES: u64 = 16 << 20;
+
+/// The default limits, with room for source tags over 1 MiB.
+fn large_tags() -> coreav_isobmff::Limits {
+    coreav_isobmff::Limits {
+        max_large_tag_bytes: LARGE_TAG_BYTES,
+        ..coreav_isobmff::Limits::default()
+    }
+}
+
+/// Whether `probed` lacks a tag for its size, or failed on a title, and the
+/// output is an audio encode alone in a container whose writer takes tags of
+/// any size. Other outputs plan without them, as tags they cannot keep would
+/// refuse the command.
+fn needs_large_tags(command: &Command, probed: &Result<Report, Failure>) -> bool {
+    let muxer = command.muxer;
+    if !(muxer == Muxer::Mp3 || muxer.ogg() || muxer.matroska().is_some()) {
+        return false;
+    }
+    let report = match probed {
+        Ok(report) => report,
+        Err(Failure::Matroska(coreav_mkv::Error::LimitExceeded { limit, .. })) => {
+            return *limit == coreav_mkv::LimitKind::ElementBytes;
+        }
+        Err(_) => return false,
+    };
+    if !report.tags_incomplete || command.map_metadata != args::MapMetadata::Default {
+        return false;
+    }
+    let Ok(selected) = select(command, &report.streams) else {
+        return false;
+    };
+    let output: Vec<_> = selected
+        .iter()
+        .filter_map(|&index| Some((index, report.streams.get(index)?)))
+        .collect();
+    codecs(command, &output)
+        .iter()
+        .all(|codec| matches!(codec, Some(Codec::Audio(_))))
 }
 
 fn probe_failure(failure: Failure) -> Stop {
@@ -2337,17 +2406,6 @@ fn input_streams(reports: &[Report]) -> (Vec<&Stream>, Vec<std::ops::Range<usize
     (streams, ranges)
 }
 
-/// `ffmpeg` gives a stream the default disposition when the output has none
-/// of its type with it; CoreAV keeps the source's.
-fn all_default(output: &[(usize, &Stream)]) -> Result<(), Refusal> {
-    if output.iter().any(|(_, stream)| !is_default(stream)) {
-        return Err(Refusal::not_native(
-            "several inputs with a selected stream without the default disposition",
-        ));
-    }
-    Ok(())
-}
-
 /// The maps of a command that encodes streams of the first of several MP4
 /// inputs, which writes what the command with that input alone writes, or
 /// `None` for one that [`plan_inputs`] plans or refuses. `ffmpeg` takes the
@@ -2390,7 +2448,6 @@ fn first_input_encode(
             "encoding with a selected stream of another input than the first",
         ));
     }
-    all_default(&output)?;
     Ok(Some(
         selected
             .into_iter()
@@ -2454,24 +2511,6 @@ fn plan_inputs(command: &Command, reports: &[Report]) -> Result<Job, Refusal> {
     {
         return Err(Refusal::not_native("encoding with several inputs"));
     }
-    if command.maps.is_empty() {
-        all_default(&output)?;
-    }
-    for kind in [StreamKind::Video, StreamKind::Audio] {
-        if output
-            .iter()
-            .filter(|(_, stream)| stream.kind == kind)
-            .count()
-            > 1
-            && !output
-                .iter()
-                .any(|(_, stream)| stream.kind == kind && is_default(stream))
-        {
-            return Err(Refusal::not_native(
-                "multiple mapped streams that need a default disposition assigned",
-            ));
-        }
-    }
     let mut mapped = Vec::new();
     for index in selected {
         let (input, range) = ranges
@@ -2525,6 +2564,7 @@ fn plan_inputs(command: &Command, reports: &[Report]) -> Result<Job, Refusal> {
             interleave_packets: compatibility,
             round_delays: false,
             rebuild_durations: compatibility,
+            enable_first_tracks: true,
             origins: reports.iter().map(copy_origin).collect(),
             timecodes,
         },
@@ -2659,11 +2699,33 @@ fn may_replace(command: &Command, path: &Path) -> Result<bool, Refusal> {
     }
 }
 
-pub(crate) fn check_output(command: &Command, path: &Path) -> Result<bool, Refusal> {
-    let input = command.input_file();
-    if let Some(message) = input.and_then(|input| output::input_alias(input, path)) {
-        return Err(Refusal::Usage(message));
+/// How the output of `command` at `path` is to be put there. No writer can
+/// open its file without this answer, so planning ends here.
+pub(crate) fn check_output(command: &Command, path: &Path) -> Result<output::Placement, Refusal> {
+    let force = may_write(command, path)?;
+    match command.stage {
+        Stage::Alone => Ok(output::Placement::Now { force }),
+        Stage::Planning => Err(several::planned()),
+        Stage::Held(index) => Ok(output::Placement::Held(index)),
     }
+}
+
+/// [`check_output`] for a writer that puts its files in place itself, and so
+/// can't be one of several outputs.
+fn check_placed_output(command: &Command, path: &Path) -> Result<bool, Refusal> {
+    if command.stage != Stage::Alone {
+        return Err(Refusal::not_native(
+            "several outputs that are not one file each",
+        ));
+    }
+    may_write(command, path)
+}
+
+/// Whether the output of `command` at `path` replaces a file, if it may be
+/// written.
+fn may_write(command: &Command, path: &Path) -> Result<bool, Refusal> {
+    let input = command.input_file();
+    also_an_input(command, path, &[])?;
     if output::check_regular_file(path).is_err() {
         return Err(Refusal::not_native(
             "output to a non-regular destination, linked file or unwritable file",
@@ -2671,6 +2733,18 @@ pub(crate) fn check_output(command: &Command, path: &Path) -> Result<bool, Refus
     }
     let force = may_replace(command, path)?;
     if let Some(message) = output::refuse_output(input, path, force) {
+        return Err(Refusal::Usage(message));
+    }
+    Ok(force)
+}
+
+/// Refuses an output that is an input of `command`, or a file that its
+/// concat list names (`listed`).
+fn also_an_input(command: &Command, path: &Path, listed: &[PathBuf]) -> Result<(), Refusal> {
+    if let Some(message) = command
+        .input_file()
+        .and_then(|input| output::input_alias(input, path))
+    {
         return Err(Refusal::Usage(message));
     }
     if command
@@ -2682,7 +2756,13 @@ pub(crate) fn check_output(command: &Command, path: &Path) -> Result<bool, Refus
             "The output is also an input file; write to another path".to_owned(),
         ));
     }
-    Ok(force)
+    if listed.iter().any(|input| output::same_file(input, path)) {
+        return Err(Refusal::Usage(format!(
+            "{} is an input file; write the output to another path",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Writes the output of `job`: to a temporary file next to each output,
@@ -2722,15 +2802,9 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
         return Err(Refusal::not_native("encoding, in a build without a decoder backend").into());
     }
     let path = PathBuf::from(&command.output);
-    let force = check_output(command, &path)?;
-    if let Job::Join { paths, .. } = job
-        && paths.iter().any(|p| output::same_file(p, &path))
-    {
-        return Err(Refusal::Usage(format!(
-            "{} is an input file; write the output to another path",
-            path.display()
-        ))
-        .into());
+    let placement = check_output(command, &path)?;
+    if let Job::Join { paths, .. } = job {
+        also_an_input(command, &path, paths)?;
     }
     let offsets = match job {
         Job::Join { paths, .. } => concat_offsets(paths)?,
@@ -2806,6 +2880,7 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
                 interleave_packets: true,
                 round_delays,
                 rebuild_durations: true,
+                enable_first_tracks: true,
                 origin: *origin,
                 streams: Some(streams.clone()),
                 on_unsupported: OnUnsupported::Fail,
@@ -2888,7 +2963,7 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
         | Job::RawAudio(_)
         | Job::Frames { .. } => Ok(serde_json::Value::Null),
     };
-    let written = output::to_file(&path, force, |out| {
+    let written = output::to_file(&path, placement, |out| {
         write_admitted(job, corrected, out, copy)
     });
     match (written, refused) {
@@ -2929,7 +3004,7 @@ fn split(
     let mut refused = None;
     let open = |index: usize| {
         let name = PathBuf::from(pattern.name(index));
-        let force = match check_output(command, &name) {
+        let force = match check_placed_output(command, &name) {
             Ok(force) => force,
             Err(refusal) => {
                 refused = Some(refusal);

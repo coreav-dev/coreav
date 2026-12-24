@@ -63,7 +63,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
         with:
-          toolchain: stable
+          toolchain: 1.101.0
       - name: Verify fixture checker behavior
         run: python3 -I -m unittest discover -s scripts/tests -p 'test_input_summary_*.py'
       - uses: ./.github/actions/oracle-cache
@@ -84,7 +84,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
         with:
-          toolchain: stable
+          toolchain: 1.101.0
       - name: Require encrypted private diagnostics
         env:
           CERTIFICATE: ${{ inputs.evidence_certificate }}

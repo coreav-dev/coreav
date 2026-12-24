@@ -17,6 +17,11 @@ pub struct Limits {
     pub max_box_bytes: u64,
     /// Metadata bytes retained across the whole movie. Default 16 MiB.
     pub max_retained_bytes: u64,
+    /// Bytes of item list values over `max_box_bytes`, cover pictures aside,
+    /// read by [`crate::metadata::read`], all together and besides
+    /// `max_retained_bytes`, counted with invalid text replaced. Default 0:
+    /// they are skipped.
+    pub max_large_tag_bytes: u64,
     /// Bytes of sample tables retained across all tracks. Default 256 MiB.
     pub max_table_bytes: u64,
     /// Bytes of one packet. Default 128 MiB.
@@ -45,6 +50,7 @@ impl Default for Limits {
             max_total_boxes: 1_000_000,
             max_box_bytes: 1 << 20,
             max_retained_bytes: 16 << 20,
+            max_large_tag_bytes: 0,
             max_table_bytes: 256 << 20,
             max_packet_bytes: 128 << 20,
             max_sample_work: 1 << 26,

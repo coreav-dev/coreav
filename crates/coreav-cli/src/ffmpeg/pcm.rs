@@ -363,8 +363,8 @@ pub(super) fn write_raw(
         return Err(Refusal::not_native("PCM output larger than the WAV size fields").into());
     }
     let path = Path::new(&command.output);
-    let force = super::check_output(command, path)?;
-    Ok(output::to_file_patched(path, force, |out| {
+    let placement = super::check_output(command, path)?;
+    Ok(output::to_file_patched(path, placement, |out| {
         let mut sink = if command.muxer == Muxer::Wav {
             Output::Wav(WavSink::new(out))
         } else {
@@ -433,9 +433,9 @@ pub(super) fn write(
 ) -> Result<serde_json::Value, Stop> {
     let threads = command.decoder_threads()?;
     let path = Path::new(&command.output);
-    let force = super::check_output(command, path)?;
+    let placement = super::check_output(command, path)?;
     let mut unsupported = None;
-    let result = output::to_file_patched(path, force, |out| {
+    let result = output::to_file_patched(path, placement, |out| {
         let source = BufferedSource::new(command.open_input()?);
         let output = if command.muxer == Muxer::Wav {
             Output::Wav(WavSink::new(out))

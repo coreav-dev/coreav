@@ -633,7 +633,7 @@ fn decode_configuration(
 }
 
 fn test_decoder(limits: DecodeLimits) -> PictureDecoder {
-    let mut decoder = PictureDecoder::new(limits);
+    let mut decoder = PictureDecoder::new(limits).with_picture_hash_checks(true);
     decoder.limits.threads = limits.threads.clamp(1, 16);
     decoder
 }
@@ -1253,6 +1253,53 @@ fn suffix_hashes_and_sequence_transitions_keep_the_same_output_prefix() -> Resul
         assert_eq!(scheduled.1, serial.1);
         assert_eq!(scheduled.0.map(semantic), serial.0.map(semantic));
     }
+    Ok(())
+}
+
+#[test]
+fn unchecked_hashes_change_no_picture_and_no_overlap() -> Result<()> {
+    let limits = DecodeLimits {
+        threads: 2,
+        ..DecodeLimits::default()
+    };
+    let nals = stream(false)?;
+    let serial = decode(&nals, false, limits, None);
+    let bad = suffix(&serial.1[0].planes, true);
+    let mut hashed = nals[..3].to_vec();
+    for nal in &nals[3..] {
+        hashed.extend([nal.clone(), bad.clone(), bad.clone()]);
+    }
+    assert!(decode(&hashed, true, limits, None).0.is_err());
+    let unchecked = |nals: &[Vec<u8>]| -> Result<(DecodeSummary, Vec<Output>)> {
+        let mut decoder = test_decoder(limits).with_picture_hash_checks(false);
+        let mut output = Vec::new();
+        decoder.initialize()?;
+        decoder.session[0].pictures.frame.scheduler.hook = Some(Arc::new(TestHook {
+            overlap: true,
+            ..TestHook::default()
+        }));
+        for (index, nal) in nals.iter().enumerate() {
+            decoder.read_nal_scheduled(nal, None, Some(index as u64), |picture, _| {
+                capture(picture, &mut output);
+                Ok(())
+            })?;
+        }
+        let summary = decoder.finish(|picture| {
+            capture(picture, &mut output);
+            Ok(())
+        })?;
+        Ok((summary, output))
+    };
+    let (expected, plain) = unchecked(&nals)?;
+    let (actual, output) = unchecked(&hashed)?;
+    assert_eq!(output.len(), plain.len());
+    for (output, plain) in output.iter().zip(&plain) {
+        assert_eq!(output.planes, plain.planes);
+    }
+    assert_eq!(actual.reconstruction.picture_hashes, 0);
+    assert_eq!(actual.headers.picture_hashes, 2 * expected.decoded_pictures);
+    assert_eq!(expected.frame_parallel_pictures, 2);
+    assert_eq!(actual.frame_parallel_pictures, 2);
     Ok(())
 }
 

@@ -57,17 +57,18 @@ fn put(line: &mut Line, k: i64, v: i64) {
     }
 }
 
-/// Filters the `MI_SIZE` (4) lines that cross the edge at `(x, y)` of
-/// `plane`: the sample filtering process (section 7.14.6) for `i` from 0
-/// to 3, along the edge from `(x, y)`. `chroma` is whether the plane is U
-/// or V. Returns `None`, writing nothing, when a sample the filter may read
-/// lies outside the plane.
+/// Filters the first `lines` lines that cross the edge from `(x, y)` of
+/// `plane`: the sample filtering process (section 7.14.6), for each
+/// `MI_SIZE` (4) lines of an edge with one filter size and strength. `chroma`
+/// is whether the plane is U or V. Returns `None`, writing nothing, when a
+/// sample the filter may read lies outside the plane.
 #[allow(clippy::too_many_arguments)]
 pub fn loop_filter_edge<P: Pixel>(
     plane: &mut PlaneMut<'_, P>,
     x: usize,
     y: usize,
     pass: Pass,
+    lines: usize,
     size: FilterSize,
     chroma: bool,
     strength: Strength,
@@ -80,8 +81,8 @@ pub fn loop_filter_edge<P: Pixel>(
         FilterSize::Sixteen => 7,
     };
     let holds = match pass {
-        Pass::Vertical => plane.holds(x.checked_sub(reach)?, y, 2 * reach, 4),
-        Pass::Horizontal => plane.holds(x, y.checked_sub(reach)?, 4, 2 * reach),
+        Pass::Vertical => plane.holds(x.checked_sub(reach)?, y, 2 * reach, lines),
+        Pass::Horizontal => plane.holds(x, y.checked_sub(reach)?, lines, 2 * reach),
     };
     if !holds {
         return None;
@@ -89,13 +90,13 @@ pub fn loop_filter_edge<P: Pixel>(
     #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
     if let Some(avx2) = Avx2::detect() {
         let at = (x, y);
-        let done = avx2.loop_filter_edge(plane, at, pass, reach, size, chroma, strength, bit_depth);
+        let done = avx2.loop_filter_edge(plane, at, pass, lines, size, chroma, strength, bit_depth);
         if done.is_some() {
             return Some(());
         }
     }
     let reach = reach as i64;
-    for i in 0..4 {
+    for i in 0..lines {
         let at = |k: i64| -> (usize, usize) {
             match pass {
                 Pass::Vertical => (x.wrapping_add_signed(k as isize), y + i),

@@ -67,7 +67,7 @@ pub fn clip_mp4<S: Source, W: Write>(
 /// shifted cut points and partial-sample bounds. Bounded AVC/AAC copies use
 /// complete decode-ordered packets and presentation edits. Several edits,
 /// unqualified metadata and video clocks below 10,000 ticks per second refuse
-/// before any output is written.
+/// before any output is written. Both tracks are enabled, as in every clip.
 pub fn clip_mp4_input_seek<S: Source, W: Write>(
     source: S,
     limits: &Limits,

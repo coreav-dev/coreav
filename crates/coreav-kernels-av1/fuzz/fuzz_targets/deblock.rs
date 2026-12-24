@@ -6,8 +6,13 @@ fn run<P: Pixel>(input: &mut Input<'_>, bit_depth: BitDepth) {
     let size = input.pick(&[FilterSize::Four, FilterSize::Eight, FilterSize::Sixteen]);
     let pass = input.pick(&[Pass::Vertical, Pass::Horizontal]);
     let chroma = input.byte() & 1 == 1;
-    let (x, y) = (input.size(0, 9), input.size(0, 9));
-    let (width, height) = (x + input.size(1, 9), y + input.size(1, 9));
+    let lines = input.size(0, 40);
+    let (across, along) = (input.size(0, 9), input.size(0, 3));
+    let (wide, long) = (across + input.size(1, 9), along + input.size(1, 44));
+    let (x, y, width, height) = match pass {
+        Pass::Vertical => (across, along, wide, long),
+        Pass::Horizontal => (along, across, long, wide),
+    };
     let stride = width + input.size(0, 3);
     let strength = Strength {
         limit: input.byte(),
@@ -25,7 +30,9 @@ fn run<P: Pixel>(input: &mut Input<'_>, bit_depth: BitDepth) {
     same(|| {
         let mut data = before.clone();
         let mut plane = PlaneMut::new(&mut data, stride, width, height).unwrap();
-        let done = loop_filter_edge(&mut plane, x, y, pass, size, chroma, strength, bit_depth);
+        let done = loop_filter_edge(
+            &mut plane, x, y, pass, lines, size, chroma, strength, bit_depth,
+        );
         (done, data)
     });
 }

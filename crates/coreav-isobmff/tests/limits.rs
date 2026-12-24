@@ -104,6 +104,7 @@ fn defaults_are_the_documented_values() {
             max_total_boxes: 1_000_000,
             max_box_bytes: 1 << 20,
             max_retained_bytes: 16 << 20,
+            max_large_tag_bytes: 0,
             max_table_bytes: 256 << 20,
             max_packet_bytes: 128 << 20,
             max_sample_work: 1 << 26,

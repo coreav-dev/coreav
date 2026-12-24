@@ -116,6 +116,7 @@ class Repository(unittest.TestCase):
         shutil.copytree(ROOT / '.github', self.root / '.github', ignore=shutil.ignore_patterns('__pycache__'))
         (self.root / 'docs' / 'design').mkdir(parents=True)
         shutil.copy(ROOT / 'docs' / 'design' / 'ci-checks.md', self.root / 'docs' / 'design')
+        shutil.copy(ROOT / 'rust-toolchain.toml', self.root)
         self.labels = self.root / '.github' / 'workflows' / 'labels.yml'
 
     def tearDown(self):
@@ -527,6 +528,101 @@ class Repository(unittest.TestCase):
         text = '# workflow-check: not required\non: push\n' + steps("- run: echo ${{ vars['coreav_corpus_r2_bucket'] }}")
         self.write('.github/workflows/probe.yml', text)
         self.assertEqual([p.split(':')[0] for p in check.check(self.root) if 'corpus bucket' in p], ['probe.yml'])
+
+    def rust(self, *install):
+        """The toolchain problems of a step that installs Rust this way."""
+        return check.toolchain_problems('probe.yml', steps(f'- uses: dtolnay/rust-toolchain@{SHA}', *install), '1.2.3')
+
+    def test_a_step_installs_the_version_of_the_toolchain_file(self):
+        for install in (['  with:', '    toolchain: 1.2.3'], ['  with: {"toolchain": "1.2.3", targets: x}']):
+            with self.subTest(allowed=install):
+                self.assertEqual(self.rust(*install), [])
+        for install in (['  with:', '    toolchain: stable'], ['  with:', '    toolchain: 1.2.4'],
+                        ['  with:', '    toolchain: "1.2"'], ['  with: {toolchain: nightly}'], [],
+                        ['  with:', '    targets: x'], ['  with:', '    toolchain: ${{ inputs.rust }}'],
+                        ['  with:', '    toolchain: ${{ steps.rust.outputs.version }}'],
+                        ['  with:', "    toolchain: ${{ steps.rust.outputs.version || 'stable' }}"]):
+            with self.subTest(refused=install):
+                problem, = self.rust(*install)
+                self.assertIn('write `toolchain: 1.2.3`', problem)
+        moved = steps(f'- uses: DTolnay/rust-toolchain@{SHA}', '  with: &w {toolchain: stable}',
+                      f'- uses: dtolnay/rust-toolchain@{SHA}', '  with: *w')
+        self.assertEqual(len(check.toolchain_problems('probe.yml', moved, '1.2.3')), 2)
+
+    def test_a_job_that_needs_another_version_keeps_it(self):
+        for (workflow, job), version in check.OTHER_TOOLCHAINS.items():
+            with self.subTest(workflow=workflow, job=job):
+                text = f'jobs:\n  {job}:\n    steps:\n      - uses: dtolnay/rust-toolchain@{SHA}\n        with:\n          toolchain: '
+                self.assertEqual(check.toolchain_problems(workflow, text + version, '1.2.3'), [])
+                self.assertEqual(len(check.toolchain_problems(workflow, text + '1.2.3', '1.2.3')), 1)
+                self.assertIn(job, check.jobs_of((self.root / '.github/workflows' / workflow).read_text().splitlines()))
+
+    def test_the_full_check_compares_every_workflow_but_the_registered_one_with_the_toolchain_file(self):
+        path = self.root / 'rust-toolchain.toml'
+        text = path.read_text()
+        channel = check.tomllib.loads(text)['toolchain']['channel']
+        installs = sum(f.read_text().count(f'toolchain: {channel}\n') for f in check.workflow_files(self.root))
+        self.assertGreater(installs, 50)
+        for version, moving in (('9.9.9', 0), ('stable', 1), ('1.101', 1)):
+            with self.subTest(version=version):
+                path.write_text(text.replace(channel, version))
+                found = check.check(self.root)
+                self.assertEqual(len(found), installs + moving, found)
+                self.assertEqual(sum('name one version' in p for p in found), moving)
+                self.assertFalse([p for p in found if p.startswith('compat-0.1.0.yml')])
+        path.write_text(text)
+        problem, = self.edit('python.yml', f'toolchain: {channel}\n', 'toolchain: stable\n')
+        self.assertIn(f'write `toolchain: {channel}`', problem)
+
+    def test_a_job_that_compares_two_checkouts_builds_both_with_one_compiler(self):
+        compared = 0
+        for path in check.workflow_files(self.root):
+            values = {tuple(s['path']): s['value'] for s in check.yaml_scalars(path.read_text())}
+            second = {p[1] for p, value in values.items() if p[0] == 'jobs' and
+                      (p[-2:] == ('with', 'path') and value == 'baseline' or p[-1] == 'run' and 'git worktree add' in value)}
+            for p, script in values.items():
+                if p[0] != 'jobs' or p[1] not in second or p[-1] != 'run' or 'cargo build' not in script \
+                        or not re.search(r'baseline|\bbase\b', script):
+                    continue
+                with self.subTest(workflow=path.name, job=p[1], step=values.get(p[:-1] + ('name',))):
+                    chosen = values.get(p[:-1] + ('env', 'RUSTUP_TOOLCHAIN')) or values.get(p[:2] + ('env', 'RUSTUP_TOOLCHAIN'))
+                    self.assertIsNotNone(chosen, 'the baseline would build with the version its own rust-toolchain.toml '
+                                                 'names: set RUSTUP_TOOLCHAIN for the step')
+                    if '${{' in chosen:
+                        self.assertEqual(chosen, '${{ steps.rust.outputs.name }}')
+                        install, = [q[:-1] for q, value in values.items()
+                                    if q[:2] == p[:2] and q[-1] == 'id' and value == 'rust']
+                        self.assertTrue(values[install + ('uses',)].startswith(check.RUST_INSTALLER))
+                compared += 1
+        self.assertGreaterEqual(compared, 7)
+
+    def test_a_job_that_builds_a_chosen_commit_uses_the_compiler_it_installed(self):
+        chosen = 0
+        for path in check.workflow_files(self.root):
+            if path.name in check.REGISTERED:
+                continue
+            steps = {}
+            for scalar in check.yaml_scalars(path.read_text()):
+                p = scalar['path']
+                if p[0] == 'jobs' and p[2:3] == ['steps']:
+                    steps.setdefault(p[1], {}).setdefault(p[3], {})[tuple(p[4:])] = scalar['value']
+            for job, found in steps.items():
+                found = [found[i] for i in sorted(found)]
+                if not any(s.get(('uses',), '').startswith('actions/checkout@') and s.get(('with', 'ref'))
+                           and s.get(('with', 'path')) != 'baseline' for s in found):
+                    continue
+                exported = False
+                for step in found:
+                    script = step.get(('run',), '')
+                    if re.search(r'\b(cargo|rustc) (?!\+)', script) and not exported:
+                        with self.subTest(workflow=path.name, job=job, step=step.get(('name',), script)):
+                            self.assertEqual(step.get(('env', 'RUSTUP_TOOLCHAIN')), '${{ steps.rust.outputs.name }}',
+                                             "the commit's own rust-toolchain.toml would choose the compiler")
+                            install, = [s for s in found if s.get(('id',)) == 'rust']
+                            self.assertTrue(install[('uses',)].startswith(check.RUST_INSTALLER))
+                        chosen += 1
+                    exported = exported or re.search(r'RUSTUP_TOOLCHAIN=.*GITHUB_ENV', script)
+        self.assertGreaterEqual(chosen, 10)
 
     def test_a_local_ref_to_nothing_is_reported(self):
         self.call_local('./tools/none')

@@ -86,6 +86,38 @@ struct Frame {
     typed_open: bool,
 }
 
+/// A [`Value`] to print, borrowed.
+#[derive(Clone, Copy)]
+pub enum Shown<'a> {
+    /// [`Value::Int`].
+    Int(i64),
+    /// A whole number that prints as a string: `json` and `flat` quote it.
+    Quoted(u64),
+    /// [`Value::Str`].
+    Str(&'a str),
+    /// [`Value::Na`].
+    Na,
+    /// [`Value::Unset`].
+    Unset(&'static str),
+    /// [`Value::Time`].
+    Time(f64),
+    /// [`Value::Unit`].
+    Unit(i64, Unit),
+}
+
+impl<'a> From<&'a Value> for Shown<'a> {
+    fn from(value: &'a Value) -> Self {
+        match value {
+            Value::Int(n) => Shown::Int(*n),
+            Value::Str(s) => Shown::Str(s),
+            Value::Na => Shown::Na,
+            Value::Unset(word) => Shown::Unset(word),
+            Value::Time(seconds) => Shown::Time(*seconds),
+            Value::Unit(n, unit) => Shown::Unit(*n, *unit),
+        }
+    }
+}
+
 /// A writer and its state.
 pub struct Writer {
     kind: Kind,
@@ -144,7 +176,7 @@ impl Writer {
                     frame.element = true;
                     if !noprint_wrappers {
                         out.push(b'[');
-                        out.extend(def.name.to_ascii_uppercase().as_bytes());
+                        out.extend(def.name.bytes().map(|b| b.to_ascii_uppercase()));
                         out.extend(b"]\n");
                     }
                 } else {
@@ -271,7 +303,7 @@ impl Writer {
             } => {
                 if frame.element && !noprint_wrappers {
                     out.extend(b"[/");
-                    out.extend(def.name.to_ascii_uppercase().as_bytes());
+                    out.extend(def.name.bytes().map(|b| b.to_ascii_uppercase()));
                     out.extend(b"]\n");
                 }
             }
@@ -316,6 +348,11 @@ impl Writer {
 
     /// An entry of the current section.
     pub fn entry(&mut self, out: &mut Vec<u8>, key: &str, value: &Value) {
+        self.show(out, key, Shown::from(value));
+    }
+
+    /// An entry of the current section, its value borrowed.
+    pub fn show(&mut self, out: &mut Vec<u8>, key: &str, value: Shown<'_>) {
         let style = self.style;
         let level = self.level();
         let Some(frame) = self.stack.last() else {
@@ -323,11 +360,10 @@ impl Writer {
         };
         let inline = frame.inline;
         let items = frame.items;
-        let prefix = frame.prefix.clone();
         match &self.kind {
             Kind::Default { nokey, .. } => {
                 if !nokey {
-                    out.extend(prefix.as_bytes());
+                    out.extend(frame.prefix.as_bytes());
                     out.extend(key.as_bytes());
                     out.push(b'=');
                 }
@@ -352,7 +388,7 @@ impl Writer {
                     out.push(sep);
                 }
                 if !nokey {
-                    out.extend(prefix.as_bytes());
+                    out.extend(frame.prefix.as_bytes());
                     out.extend(key.as_bytes());
                     out.push(b'=');
                 }
@@ -365,11 +401,11 @@ impl Writer {
                 return;
             }
             Kind::Flat { .. } => {
-                out.extend(prefix.as_bytes());
+                out.extend(frame.prefix.as_bytes());
                 flat_key(out, key);
                 out.push(b'=');
                 match value {
-                    Value::Int(n) => out.extend(n.to_string().as_bytes()),
+                    Shown::Int(n) => integer(out, n),
                     other => {
                         let mut buf = Vec::new();
                         text(&mut buf, other, style);
@@ -390,7 +426,7 @@ impl Writer {
                 out.push(b'\n');
             }
             Kind::Json { .. } => {
-                if matches!(value, Value::Na | Value::Unset(_)) {
+                if matches!(value, Shown::Na | Shown::Unset(_)) {
                     return;
                 }
                 if items > 0 {
@@ -402,11 +438,14 @@ impl Writer {
                 json_string(out, key.as_bytes());
                 out.extend(b": ");
                 match value {
-                    Value::Int(n) => out.extend(n.to_string().as_bytes()),
+                    Shown::Int(n) => integer(out, n),
+                    Shown::Str(s) => json_string(out, s.as_bytes()),
+                    // Digits, signs, points and unit names: nothing to
+                    // escape.
                     other => {
-                        let mut buf = Vec::new();
-                        text(&mut buf, other, style);
-                        json_string(out, &buf);
+                        out.push(b'"');
+                        text(out, other, style);
+                        out.push(b'"');
                     }
                 }
             }
@@ -493,27 +532,53 @@ fn json_string(out: &mut Vec<u8>, value: &[u8]) {
 }
 
 /// A value as the text writers print it.
-fn text(out: &mut Vec<u8>, value: &Value, style: Style) {
+fn text(out: &mut Vec<u8>, value: Shown<'_>, style: Style) {
     match value {
-        Value::Int(n) => out.extend(n.to_string().as_bytes()),
-        Value::Str(s) => out.extend(s.as_bytes()),
-        Value::Na => out.extend(b"N/A"),
-        Value::Unset(word) => out.extend(word.as_bytes()),
-        Value::Time(seconds) => {
+        Shown::Int(n) => integer(out, n),
+        Shown::Quoted(n) => digits(out, n, 1),
+        Shown::Str(s) => out.extend(s.as_bytes()),
+        Shown::Na => out.extend(b"N/A"),
+        Shown::Unset(word) => out.extend(word.as_bytes()),
+        Shown::Time(seconds) => {
             if style.sexagesimal || style.units {
-                out.extend(sexagesimal(*seconds).as_bytes());
+                out.extend(sexagesimal(seconds).as_bytes());
             } else {
-                out.extend(fixed(*seconds, 6).as_bytes());
+                push_fixed(out, seconds, 6);
             }
         }
-        Value::Unit(n, unit) => {
+        Shown::Unit(n, unit) => {
             if style.units {
-                out.extend(with_unit(*n, *unit).as_bytes());
+                out.extend(with_unit(n, unit).as_bytes());
             } else {
-                out.extend(n.to_string().as_bytes());
+                integer(out, n);
             }
         }
     }
+}
+
+fn integer(out: &mut Vec<u8>, n: i64) {
+    if n < 0 {
+        out.push(b'-');
+    }
+    digits(out, n.unsigned_abs(), 1);
+}
+
+/// `n` in decimal, with zeros before it up to `width` digits (at most the
+/// 20 of the largest `n`). A listing prints several numbers a packet, so
+/// none goes through `format!` and a string of its own.
+fn digits(out: &mut Vec<u8>, mut n: u64, width: usize) {
+    let mut text = [b'0'; 20];
+    let mut used = 0;
+    for digit in text.iter_mut().rev() {
+        if n == 0 && used >= width {
+            break;
+        }
+        // Less than ten.
+        *digit += (n % 10) as u8;
+        n /= 10;
+        used += 1;
+    }
+    out.extend_from_slice(text.get(text.len() - used..).unwrap_or_default());
 }
 
 /// `H:MM:SS.uuuuuu`, as `-sexagesimal` prints a time: hours and minutes
@@ -587,14 +652,22 @@ const PREFIXES: [(&str, &str); 6] = [
 /// `value` with `places` decimals, rounded as C's `printf` rounds: from
 /// the exact binary value, half to even.
 pub fn fixed(value: f64, places: u32) -> String {
+    let mut out = Vec::new();
+    push_fixed(&mut out, value, places);
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// Appends [`fixed`] of `value`.
+fn push_fixed(out: &mut Vec<u8>, value: f64, places: u32) {
     if !value.is_finite() {
-        return if value.is_nan() {
-            "nan".to_owned()
+        out.extend_from_slice(if value.is_nan() {
+            b"nan"
         } else if value > 0.0 {
-            "inf".to_owned()
+            b"inf"
         } else {
-            "-inf".to_owned()
-        };
+            b"-inf"
+        });
+        return;
     }
     let negative = value.is_sign_negative();
     let bits = value.abs().to_bits();
@@ -629,16 +702,20 @@ pub fn fixed(value: f64, places: u32) -> String {
             })
         }
     };
-    let Some(scaled) = scaled else {
-        return format!("{value:.*}", places as usize);
+    let places = places as usize;
+    // Past 64 bits (a time of half a million years), `format!`, which rounds
+    // the same way.
+    let (Some(Ok(scaled)), Ok(scale)) = (scaled.map(u64::try_from), u64::try_from(scale)) else {
+        out.extend(format!("{value:.places$}").as_bytes());
+        return;
     };
-    let int = scaled / scale;
-    let frac = scaled % scale;
-    let sign = if negative { "-" } else { "" };
-    if places == 0 {
-        format!("{sign}{int}")
-    } else {
-        format!("{sign}{int}.{frac:0width$}", width = places as usize)
+    if negative {
+        out.push(b'-');
+    }
+    digits(out, scaled / scale, 1);
+    if places > 0 {
+        out.push(b'.');
+        digits(out, scaled % scale, places);
     }
 }
 
@@ -655,6 +732,86 @@ mod tests {
         assert_eq!(fixed(-0.08, 6), "-0.080000");
         assert_eq!(fixed(1e-9, 6), "0.000000");
         assert_eq!(fixed(123_456_789.5, 0), "123456790");
+        assert_eq!(fixed(-0.0, 6), "-0.000000");
+    }
+
+    /// Every size of time, past the 64 bits that hold its microseconds too.
+    #[test]
+    fn fixed_agrees_with_the_standard_library() {
+        let mut bits = 0x9E37_79B9_7F4A_7C15_u64;
+        for exponent in 1023 - 40..1023 + 70 {
+            for _ in 0..50 {
+                bits = bits.wrapping_mul(0xD134_2543_DE82_EF95).wrapping_add(1);
+                let value = f64::from_bits((bits & !(0x7FF << 52)) | (exponent << 52));
+                for places in [0, 1, 6] {
+                    let std = format!("{value:.*}", places as usize);
+                    assert_eq!(fixed(value, places), std, "{value:e}");
+                }
+            }
+        }
+    }
+
+    fn printed(kind: Kind, style: Style, value: Shown<'_>) -> String {
+        let mut writer = Writer::new(kind, style);
+        let mut out = Vec::new();
+        writer.header(&mut out, Sid::Root, None);
+        writer.header(&mut out, Sid::Format, None);
+        out.clear();
+        writer.show(&mut out, "key", value);
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn values_of_each_kind() {
+        let plain = Style::default();
+        let units = Style {
+            sexagesimal: true,
+            units: true,
+        };
+        let json = || Kind::Json { compact: true };
+        let flat = || Kind::Flat {
+            sep: b'.',
+            hierarchical: true,
+        };
+        for (value, style, in_json, in_flat) in [
+            (Shown::Int(0), plain, "0", "0"),
+            (
+                Shown::Int(i64::MIN),
+                plain,
+                "-9223372036854775808",
+                "-9223372036854775808",
+            ),
+            (
+                Shown::Quoted(u64::MAX),
+                plain,
+                "\"18446744073709551615\"",
+                "\"18446744073709551615\"",
+            ),
+            (Shown::Quoted(0), plain, "\"0\"", "\"0\""),
+            (Shown::Time(-0.08), plain, "\"-0.080000\"", "\"-0.080000\""),
+            (
+                Shown::Time(3725.5),
+                units,
+                "\"1:02:05.500000\"",
+                "\"1:02:05.500000\"",
+            ),
+            (Shown::Unit(-5, Unit::Byte), plain, "\"-5\"", "\"-5\""),
+            (
+                Shown::Unit(500, Unit::Byte),
+                units,
+                "\"500 byte\"",
+                "\"500 byte\"",
+            ),
+            (Shown::Str("a\"$"), plain, "\"a\\\"$\"", "\"a\\\"\\$\""),
+        ] {
+            assert_eq!(printed(json(), style, value), format!("\"key\": {in_json}"));
+            assert_eq!(
+                printed(flat(), style, value),
+                format!("format.key={in_flat}\n")
+            );
+        }
+        assert_eq!(printed(json(), plain, Shown::Na), "");
+        assert_eq!(printed(flat(), plain, Shown::Na), "format.key=\"N/A\"\n");
     }
 
     #[test]

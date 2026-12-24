@@ -179,7 +179,7 @@ pub(super) fn write(
     strict_safe: crate::strict_safe::StrictSafe,
 ) -> Result<serde_json::Value, super::Stop> {
     use crate::error::Failure;
-    use crate::output::{self, WriteFailure};
+    use crate::output::{self, Placement, WriteFailure};
     use coreav_isobmff::{BufferedSource, FileSource, FourCc};
     use coreav_isobmff_write::ExtractError;
     use coreav_isobmff_write::mux::FileType;
@@ -235,7 +235,11 @@ pub(super) fn write(
     } else {
         Path::new(&command.output)
     };
-    let force = !pipe && super::check_output(command, path)?;
+    let placement = if pipe {
+        Placement::Now { force: false }
+    } else {
+        super::check_output(command, path)?
+    };
     let launcher = ExecLauncher {
         command: WorkerCommand {
             program: this,
@@ -249,7 +253,8 @@ pub(super) fn write(
     let deadline = Instant::now() + super::ENCODE_LIMIT;
     let run = |out: &mut dyn std::io::Write| {
         let source = BufferedSource::new(FileSource::open(input).map_err(WriteFailure::from)?);
-        let limits = coreav_audio::Limits::default();
+        let mut limits = coreav_audio::Limits::default();
+        limits.matroska.max_large_tag_bytes = super::LARGE_TAG_BYTES;
         let encoded = audio::encode(
             source,
             &encode,
@@ -330,7 +335,7 @@ pub(super) fn write(
             Ok(value)
         })
     } else {
-        output::to_file(path, force, run)
+        output::to_file(path, placement, run)
     }
     .map_err(|failure| super::encode::failed(failure, Some(encoder)))
 }

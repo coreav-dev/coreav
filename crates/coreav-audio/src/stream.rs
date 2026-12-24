@@ -1106,18 +1106,18 @@ impl<'scope> Stream<'scope> {
     /// `DemuxStopped` warning, keeping what was decoded (a truncated or
     /// damaged end of file). An I/O error and a limit always fail.
     pub(crate) fn demux_error(&mut self, error: Error) -> Result<(), Error> {
-        let pending = self.pool.as_ref().map_or(0, |pool| {
-            pool.job.len() as u64 + pool.next_seq.saturating_sub(pool.next_commit)
-        });
+        // `Stream::skip` leaves packets out only without a pool.
+        let packets = self
+            .pool
+            .as_ref()
+            .map_or(self.out.packets, |pool| pool.handed);
         // A limit is the request's error wherever it is reached, as is I/O.
-        if self.out.packets == 0 && pending == 0
-            || crate::decode::is_io(&error)
-            || matches!(error, Error::LimitExceeded(_))
+        if packets == 0 || crate::decode::is_io(&error) || matches!(error, Error::LimitExceeded(_))
         {
             return Err(error);
         }
         self.out.warnings.push(Warning::DemuxStopped {
-            after_packets: self.out.packets + pending,
+            after_packets: packets,
             error: error.to_string(),
         });
         Ok(())

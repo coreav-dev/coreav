@@ -62,7 +62,12 @@ Two kinds of joins keep the order of the stored times and can differ from the
 pinned binary:
 
 - H.264 beside AAC with encoder delay. The audio is ordered from 0 whatever its
-  edits, so the video is not moved either.
+  edits, so the video is not moved either. The pinned binary orders these
+  packets by decode time in their own file, which is negative for the encoder
+  delay, plus the start of that file in the output, less the start of the whole
+  output. Each of the last two is rounded from microseconds to the stream's
+  clock. All 214 native joins of a generated set differ in order for this
+  reason, and only the order in the file is affected, not the times.
 - Joins with a file whose video is all in fragments. When that video starts
   after 0, the pinned binary can place the next file later than the join does,
   so moving its samples would not give the same order.

@@ -1816,6 +1816,39 @@ fn every_input_has_its_own_origin() {
 }
 
 #[test]
+fn the_first_track_of_each_type_is_enabled_only_on_request() {
+    let off = |mut track: T| {
+        track.flags = 2;
+        track
+    };
+    let on = |track: T| track;
+    let (v, a) = (|| video(10, 5), || aac(10, false));
+    for (tracks, expected) in [
+        (vec![off(v()), off(a()), off(v()), off(a())], [3, 3, 2, 2]),
+        (vec![off(v()), off(a()), on(v()), on(a())], [2, 2, 3, 3]),
+        (vec![on(v()), off(a()), off(v()), off(a())], [3, 3, 2, 2]),
+    ] {
+        let source = build(&file(tracks));
+        for enable_first_tracks in [false, true] {
+            let options = RemuxOptions {
+                enable_first_tracks,
+                ..RemuxOptions::default()
+            };
+            let (_, output) = remux(&source, &options).unwrap();
+            let flags = |bytes: &[u8]| -> Vec<u8> {
+                let headers = bytes.windows(8).filter(|w| w.starts_with(b"tkhd"));
+                headers.map(|w| w[7]).collect()
+            };
+            if enable_first_tracks {
+                assert_eq!(flags(&output), expected);
+            } else {
+                assert_eq!(flags(&output), flags(&source));
+            }
+        }
+    }
+}
+
+#[test]
 fn a_finer_movie_timescale_keeps_every_edit_exact() {
     use coreav_isobmff_write::{InputStream, RemuxInputsOptions, remux_mp4_inputs_with_options};
     let first = build(&file(vec![video(50, 25)]));

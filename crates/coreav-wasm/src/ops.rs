@@ -618,6 +618,7 @@ fn remux_document<S: Source, W: Write>(
             round_delays: false,
             origin: None,
             rebuild_durations: false,
+            enable_first_tracks: false,
             streams: options.streams.clone(),
             on_unsupported,
             metadata,

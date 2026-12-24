@@ -58,8 +58,13 @@
   (`toJSON(vars)`): a step prints its environment, and only a secret's value
   is masked there. Psych decodes the strings and the expressions in them are
   compared in one spelling. A job may hand the variable to the workflow it
-  calls among its `secrets`, which masks it there, and BUCKET_UNCHANGED keeps
-  the registered bytes it has.
+  calls among its `secrets`, which masks it there, and REGISTERED keeps
+  the bytes it has;
+- rust-toolchain.toml names a channel that moves instead of one version, or
+  a step installs another Rust version than that file's: cargo would then
+  use a compiler the step did not install, without the step's targets.
+  OTHER_TOOLCHAINS lists the jobs that need another one, a step may take the
+  version an earlier step read from its owner, and REGISTERED is not read.
 
     workflow_check.py [--root DIR]
 
@@ -78,6 +83,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tomllib
 
 JOB = re.compile(r'\A {2}([A-Za-z0-9_-]+):\s*\Z')
 FIELD = re.compile(r'\A {4}([a-z-]+):\s*(.*?)\s*\Z')
@@ -139,7 +145,26 @@ NAME_STRING = re.compile(r"\A'[\w-]+'\Z")
 # (`vars[...]`, `vars.*`, `toJSON(vars)`).
 READS_BUCKET = re.compile(r'(?<![\w.-])vars(?:\.coreav_corpus_r2_bucket(?![\w-])|(?!\.?[\w-]))')
 # docs/measurements/compat-0.1.0/judging.json registers this workflow's bytes.
-BUCKET_UNCHANGED = {'compat-0.1.0.yml'}
+REGISTERED = {'compat-0.1.0.yml'}
+# The action that installs Rust, and the jobs that install another version
+# than rust-toolchain.toml's: a fixed one, or the one an earlier step reads
+# from the file that owns it.
+RUST_INSTALLER = 'dtolnay/rust-toolchain@'
+RUST_VERSION = re.compile(r'\A\d+\.\d+\.\d+\Z')
+OTHER_TOOLCHAINS = {
+    ('ci.yml', 'bench-guard'): '1.99.1',
+    ('ci.yml', 'msrv'): '${{ steps.msrv.outputs.version }}',
+    ('codec-coverage.yml', 'coverage-build'): '${{ steps.rust.outputs.version }}',
+    ('codec-status.yml', 'timing'): '${{ steps.rust.outputs.version }}',
+    ('hevc-threading.yml', 'thread-sanitizer'): 'nightly',
+    ('npm.yml', 'binaries'): '${{ steps.rust.outputs.version }}',
+    ('release.yml', 'release-build'): '${{ steps.rust.outputs.version }}',
+    ('svt-av1-native.yml', 'svt-native'): '${{ steps.rust.outputs.version }}',
+    ('vp9-conformance.yml', 'adapter-contract'): '1.99.0',
+    ('vp9-conformance.yml', 'build-round'): '1.99.0',
+    ('vp9-conformance.yml', 'pixel-ceiling'): '1.99.0',
+    ('wasm.yml', 'wasm-module'): '${{ steps.rust.outputs.version }}',
+}
 STOPS_SHELL = ('help', 'version', 'dump-strings', 'dump-po-strings')
 TAKES_OPERAND = ('rcfile', 'init-file')
 
@@ -686,8 +711,35 @@ def bucket_problems(workflow, text):
     return problems
 
 
+def toolchain_problems(workflow, text, channel):
+    """The steps of a workflow that install another Rust version than the
+    one of rust-toolchain.toml, `channel`, or than their job's in
+    OTHER_TOOLCHAINS."""
+    scalars = yaml_scalars(text)
+    if isinstance(scalars, str):
+        return [f'{workflow}: {scalars}']
+    values = {tuple(s['path']): s['value'] for s in scalars}
+    problems = []
+    for scalar in scalars:
+        path = tuple(scalar['path'])
+        if path[-1:] != ('uses',) or not scalar['value'].lower().startswith(RUST_INSTALLER):
+            continue
+        job = path[1] if path[0] == 'jobs' else None
+        wanted = OTHER_TOOLCHAINS.get((workflow, job), channel)
+        found = values.get(path[:-1] + ('with', 'toolchain'))
+        if found != wanted:
+            problems.append(f'{workflow}: line {scalar["line"]}: the job `{job}` installs Rust `{found}`: write '
+                            f'`toolchain: {wanted}`, or list the job in OTHER_TOOLCHAINS (scripts/workflow_check.py) '
+                            'if it needs another version than rust-toolchain.toml\'s')
+    return problems
+
+
 def check(root):
     problems = []
+    channel = tomllib.loads((root / 'rust-toolchain.toml').read_text(encoding='utf-8'))['toolchain']['channel']
+    if not RUST_VERSION.match(channel):
+        problems.append(f'rust-toolchain.toml: the channel `{channel}` can move to a new compiler without a change '
+                        'here: name one version (`X.Y.Z`)')
     unlisted = unlisted_workflows(root)
     changed_paths = load_changed_paths(root)
     workflows = workflow_files(root)
@@ -714,8 +766,9 @@ def check(root):
             names.setdefault(fields['name'] or job, []).append((path.name, job))
         problems += pin_problems(root, path, seen)
         problems += concurrency_problems(path.name, lines, found)
-        if path.name not in BUCKET_UNCHANGED:
+        if path.name not in REGISTERED:
             problems += bucket_problems(path.name, path.read_text(encoding='utf-8'))
+            problems += toolchain_problems(path.name, path.read_text(encoding='utf-8'), channel)
         patterns, bad = filter_patterns(lines)
         problems.extend(f'{path.name}: {problem}' for problem in bad)
         for key, pattern in patterns:

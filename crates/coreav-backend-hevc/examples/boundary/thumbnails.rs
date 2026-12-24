@@ -34,7 +34,7 @@ impl Backend for Tap {
         BackendKind::Native
     }
     fn supports(&self, stream: &StreamConfig, traits: &StreamTraits) -> Support {
-        NativeHevc::new().supports(stream, traits)
+        checking().supports(stream, traits)
     }
     fn open(
         &self,
@@ -42,7 +42,7 @@ impl Backend for Tap {
         limits: &Limits,
     ) -> std::result::Result<Box<dyn Decoder>, Error> {
         Ok(Box::new(Tapped {
-            decoder: NativeHevc::new().open(stream, limits)?,
+            decoder: checking().open(stream, limits)?,
             frames: Arc::clone(&self.frames),
         }))
     }
@@ -160,7 +160,7 @@ pub(super) fn check(
         if !duplicate_checked && index + 1 < sent {
             let first = stream.read_packet(source, index, 64 << 20)?;
             let second = stream.read_packet(source, index + 1, 64 << 20)?;
-            let mut decoder = NativeHevc::new().open(&stream.stream, limits)?;
+            let mut decoder = checking().open(&stream.stream, limits)?;
             let mut found = Vec::new();
             for (data, discard) in [(&first, false), (&second, true)] {
                 decoder.send_packet(&Packet {
@@ -233,7 +233,7 @@ pub(super) fn check(
             if (16..=21).contains(&header.unit_type) {
                 continue;
             }
-            let mut decoder = NativeHevc::new().open(&stream.stream, limits)?;
+            let mut decoder = checking().open(&stream.stream, limits)?;
             let refused = decoder
                 .send_packet(&Packet {
                     data: &data,

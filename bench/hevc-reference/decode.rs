@@ -135,7 +135,7 @@ fn row_dependencies(writer: &mut impl Write, bytes: &[u8]) -> Result<()> {
         threads: 1,
         ..DecodeLimits::default()
     };
-    let mut decoder = PictureDecoder::new(limits);
+    let mut decoder = PictureDecoder::new(limits).with_picture_hash_checks(true);
     let mut output_pictures = 0u64;
     let mut emit = |_: coreav_hevc::DecodedPicture<'_>| {
         output_pictures = output_pictures
@@ -251,7 +251,9 @@ fn run(writer: &mut impl Write) -> Result<()> {
             .map_err(|_| Error::Limit("reference_memory"))?,
         ..DecodeLimits::default()
     };
-    let mut decoder = PictureDecoder::new(limits).with_threads(threads);
+    let decoder = PictureDecoder::new(limits).with_threads(threads);
+    let check_hashes = cfg!(hevc_thread_diagnostics) || mode == "check";
+    let mut decoder = decoder.with_picture_hash_checks(check_hashes);
     let mut output = decoded::Output::new(writer);
     let mut pictures = 0u64;
     let mut callback = |picture: coreav_hevc::DecodedPicture<'_>| {

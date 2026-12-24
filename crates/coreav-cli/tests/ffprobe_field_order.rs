@@ -1,9 +1,12 @@
 //! H.264 field order and cover picture fields agree with the pinned FFmpeg.
 #![allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::panic)]
 
+#[allow(dead_code)]
+mod edited_mp4;
 #[path = "../../../test-support/oracle.rs"]
 mod test_oracle;
 
+use edited_mp4::{UNIT, edited, table};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -17,11 +20,14 @@ impl Fixtures {
         Self(path)
     }
 
+    /// `bitexact`, because FFmpeg's random Matroska IDs can hold the bytes of
+    /// an element that a test looks for.
     fn make(&self, name: &str, options: &[&str]) -> PathBuf {
         let path = self.0.join(name);
         let made = Command::new(test_oracle::require().ffmpeg())
             .args(["-nostdin", "-v", "error", "-y"])
             .args(options)
+            .args(["-fflags", "+bitexact"])
             .arg(&path)
             .current_dir(&self.0)
             .output()
@@ -667,6 +673,70 @@ fn an_edit_list_picks_the_picture_that_gives_the_field_order() {
             expected,
         );
     }
+}
+
+#[test]
+fn an_edit_list_is_read_from_a_key_frame_decoded_and_shown_by_its_start() {
+    let fixtures = Fixtures::new("late-key");
+    let mut joined = Vec::new();
+    for params in ["fake-interlaced=1", "tff=1", "bff=1"] {
+        let params = format!("{params}:keyint=10:bframes=0");
+        joined.extend(std::fs::read(encode(&fixtures, "part.h264", &params, &[])).unwrap());
+    }
+    fixtures.write("joined.h264", &joined);
+    let options = ["-r", "25", "-i", "joined.h264", "-c", "copy"];
+    let timescale = ["-video_track_timescale", "12800"];
+    let path = fixtures.make("joined.mp4", &[&options[..], &timescale].concat());
+    let file = std::fs::read(path).unwrap();
+    // Ten pictures a part, 512 ticks each. The second key frame is shown
+    // four pictures late, or the third four pictures early.
+    let offsets = |version: u8, key: usize, by: i32| {
+        let mut values = Vec::new();
+        for picture in 0..30 {
+            let moved = if picture == key { by * 512 } else { 0 };
+            values.extend([1, u32::from_ne_bytes(i32::to_ne_bytes(moved))]);
+        }
+        table(*b"ctts", version, 2, &values)
+    };
+    for (name, composition, start, expected) in [
+        ("shown-late", offsets(1, 10, 4), 10, "progressive"),
+        ("shown-late", offsets(1, 10, 4), 13, "progressive"),
+        ("shown-late", offsets(1, 10, 4), 14, "tt"),
+        ("decoded-late", offsets(1, 20, -4), 16, "tt"),
+        ("decoded-late", offsets(1, 20, -4), 19, "tt"),
+        ("decoded-late", offsets(1, 20, -4), 20, "bb"),
+        ("unsigned", offsets(0, 20, -4), 19, "tt"),
+        ("unsigned", offsets(0, 20, -4), 20, "bb"),
+    ] {
+        for lead in [&[][..], &[(200, -1, UNIT)]] {
+            let edits = [lead, &[(200, start * 512, UNIT)]].concat();
+            let bytes = edited(&file, &edits, std::slice::from_ref(&composition));
+            let path = fixtures.write(&format!("{name}-{start}-{}.mp4", lead.len()), &bytes);
+            same_entry(&path, expected);
+        }
+    }
+    let empty = edited(&file, &[(200, -1, UNIT)], &[]);
+    same_entry(&fixtures.write("empty.mp4", &empty), "unknown");
+}
+
+#[test]
+fn an_edit_list_does_not_reach_into_fragments_for_the_field_order() {
+    let fixtures = Fixtures::new("hybrid");
+    let mut joined = Vec::new();
+    for params in ["fake-interlaced=1", "tff=1"] {
+        let params = format!("{params}:keyint=10:bframes=0");
+        joined.extend(std::fs::read(encode(&fixtures, "part.h264", &params, &[])).unwrap());
+    }
+    fixtures.write("joined.h264", &joined);
+    let options = ["-r", "25", "-i", "joined.h264", "-c", "copy"];
+    let fragments = ["-movflags", "frag_keyframe+default_base_moof"];
+    let path = fixtures.make("hybrid.mp4", &[&options[..], &fragments].concat());
+    let file = std::fs::read(path).unwrap();
+    let timescale = file.windows(4).position(|w| w == b"mdhd").unwrap() + 16;
+    let timescale = i32::from_be_bytes(file[timescale..timescale + 4].try_into().unwrap());
+    // The movie box holds the first ten pictures.
+    let bytes = edited(&file, &[(200, timescale / 25 * 14, UNIT)], &[]);
+    same_entry(&fixtures.write("from14.mp4", &bytes), "progressive");
 }
 
 #[test]

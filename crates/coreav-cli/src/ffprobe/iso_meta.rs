@@ -239,13 +239,12 @@ pub fn read<S: Source>(movie: &Movie, source: &mut S, limits: &Limits) -> Result
         }
     }
     let chapter_list = chapter_list(&meta);
-    let mut names = vec![Vec::new(); meta.tracks.len()];
+    let mut items = vec![Vec::new(); meta.tracks.len()];
     for (position, item) in meta.items.iter().enumerate() {
-        if let (Some(index), ItemValue::UserData { kind, payload }) = (item.track, &item.value)
-            && kind.0 == *b"name"
-            && let Some(name) = names.get_mut(index)
+        if stream_key(item).is_some()
+            && let Some(items) = item.track.and_then(|index| items.get_mut(index))
         {
-            name.push((position, payload.as_slice()));
+            items.push((position, item));
         }
     }
     let chapter_pictures: Vec<u32> = movie
@@ -257,6 +256,7 @@ pub fn read<S: Source>(movie: &Movie, source: &mut S, limits: &Limits) -> Result
         .map(|t| t.track_id)
         .collect();
     let mut names_supported = true;
+    let mut repeated = false;
     let mut all_streams = Vec::with_capacity(meta.tracks.len());
     for (index, track) in meta.tracks.iter().enumerate() {
         let kept = movie.tracks.iter().find(|t| t.stream_index == index);
@@ -266,15 +266,17 @@ pub fn read<S: Source>(movie: &Movie, source: &mut S, limits: &Limits) -> Result
         };
         let own = timecodes.get(index).and_then(Option::as_ref);
         let timecode = own_or_referenced_timecode(track, own, &by_id);
+        let items = items.get(index).map(Vec::as_slice).unwrap_or_default();
         let tags = stream_tags(
             track,
             handler_name,
             timecode,
             quicktime,
-            names.get(index).map(Vec::as_slice).unwrap_or_default(),
+            items,
             &mut names_supported,
         );
         summary_complete &= !tags.incomplete;
+        repeated |= tags.incomplete && items.iter().any(|(_, item)| sets_text(item));
         all_streams.push(StreamMeta {
             tags: tags.entries,
             disposition: disposition(
@@ -299,7 +301,8 @@ pub fn read<S: Source>(movie: &Movie, source: &mut S, limits: &Limits) -> Result
         names_supported: meta.complete && names_supported,
         tags_complete: meta.complete_but_covers
             && names_supported
-            && !meta.items.iter().any(misplaced),
+            && !repeated
+            && !meta.items.iter().any(joined),
         stream_group_count: stream_group_count(&meta),
         covers: covers(&meta),
         format_tags: format.entries,
@@ -706,27 +709,52 @@ fn atom_text(payload: &[u8]) -> (Option<u16>, &[u8]) {
     }
 }
 
-/// Whether `item` sets a tag that `ffmpeg` reads otherwise: it gives a
-/// track's tags to the stream, and joins the values of an item with several.
-fn misplaced(item: &Item) -> bool {
-    match &item.value {
-        ItemValue::UserData { kind, .. } if kind.0 == *b"name" => return false,
-        ItemValue::ListItem { key, data, .. } if data.len() > 1 => {
-            return !matches!(key, ListKey::Atom(kind) if atom(*kind).is_none());
-        }
-        _ => {}
-    }
+/// The key of the stream tag `item` sets. `ffprobe` gives a stream the text
+/// atoms of its track, and the file every other tag.
+fn stream_key(item: &Item) -> Option<&'static str> {
+    item.track?;
+    let kind = match &item.value {
+        ItemValue::UserData { kind, .. } if kind.0 == *b"name" => return Some("name"),
+        ItemValue::UserData { kind, .. } => kind,
+        ItemValue::ListItem { key, .. } => match key {
+            ListKey::Atom(kind) => kind,
+            _ => return None,
+        },
+    };
+    atom(*kind)
+        .filter(|(_, parse)| matches!(parse, Parse::Text | Parse::Raw))
+        .map(|(key, _)| key)
+}
+
+/// Whether `item`, a stream's, sets a tag other than the track's name, which
+/// `ffmpeg` joins with one of the same key. Of several names it keeps the last.
+fn sets_text(item: &Item) -> bool {
     let mut tags = Dict::default();
-    if item.track.is_some() {
-        item_tags(&mut tags, item);
+    if stream_key(item) != Some("name") {
+        item_tags(&mut tags, item, &mut true);
     }
     !tags.entries.is_empty()
 }
 
+/// Whether `item` sets a tag that `ffmpeg` reads otherwise: it joins the
+/// values of an item with several.
+fn joined(item: &Item) -> bool {
+    matches!(&item.value, ItemValue::ListItem { key, data, .. }
+        if data.len() > 1 && !matches!(key, ListKey::Atom(kind) if atom(*kind).is_none()))
+}
+
 /// Sets the tags of one metadata item.
-fn item_tags(dict: &mut Dict, item: &Item) {
+fn item_tags(dict: &mut Dict, item: &Item, names_supported: &mut bool) {
     match &item.value {
         ItemValue::UserData { kind, payload } => {
+            if kind.0 == *b"name" {
+                if let Some(name) = user_data_name(payload) {
+                    dict.set("name", name);
+                } else {
+                    *names_supported = false;
+                }
+                return;
+            }
             if kind.0 == *b"loci" {
                 if let Some((lang, value)) = location(payload) {
                     if let Some(suffix) = language(lang).filter(|l| l != "und") {
@@ -737,9 +765,7 @@ fn item_tags(dict: &mut Dict, item: &Item) {
                 return;
             }
             let Some((name, parse)) = atom(*kind) else {
-                if item.track.is_none() || kind.0 != *b"name" {
-                    dict.incomplete = true;
-                }
+                dict.incomplete = true;
                 return;
             };
             if parse == Parse::Raw {
@@ -845,18 +871,8 @@ fn format_tags(meta: &Metadata, timecodes: &[Option<String>], names_supported: &
         {
             dict.set("creation_time", time);
         }
-        if let ItemValue::UserData { kind, payload } = &item.value
-            && kind.0 == *b"name"
-        {
-            if item.track.is_none() {
-                if let Some(name) = user_data_name(payload) {
-                    dict.set("name", name);
-                } else {
-                    *names_supported = false;
-                }
-            }
-        } else {
-            item_tags(&mut dict, item);
+        if stream_key(item).is_none() {
+            item_tags(&mut dict, item, names_supported);
         }
     }
     if let Some(time) = created {
@@ -930,21 +946,16 @@ fn stream_tags(
     handler: Option<String>,
     timecode: Option<String>,
     quicktime: bool,
-    names: &[(usize, &[u8])],
+    items: &[(usize, &Item)],
     names_supported: &mut bool,
 ) -> Dict {
     let mut tags = Dict::default();
-    let mut push = |key: &str, value: String| tags.set(key, value);
-    let mut names = names.iter().peekable();
-    while let Some((_, value)) =
-        names.next_if(|(position, _)| *position < track.media_item_position)
-    {
-        if let Some(name) = user_data_name(value) {
-            push("name", name);
-        } else {
-            *names_supported = false;
-        }
+    let media = items.partition_point(|(position, _)| *position < track.media_item_position);
+    let (before, after) = items.split_at(media);
+    for (_, item) in before {
+        item_tags(&mut tags, item, names_supported);
     }
+    let mut push = |key: &str, value: String| tags.set(key, value);
     if let Some(time) = creation_time(track.media_created) {
         push("creation_time", time);
     }
@@ -973,15 +984,11 @@ fn stream_tags(
             push("reel_name", value);
         }
     }
-    for (_, value) in names {
-        if let Some(name) = user_data_name(value) {
-            push("name", name);
-        } else {
-            *names_supported = false;
-        }
+    for (_, item) in after {
+        item_tags(&mut tags, item, names_supported);
     }
     if let Some(timecode) = timecode {
-        push("timecode", timecode);
+        tags.set("timecode", timecode);
     }
     tags
 }
@@ -1375,7 +1382,7 @@ mod tests {
                 track: None,
                 value: value.clone(),
             };
-            item_tags(&mut dict, &item);
+            item_tags(&mut dict, &item, &mut true);
         }
         dict.entries
     }
@@ -1485,7 +1492,7 @@ mod tests {
             };
             let tags = format_tags(&meta, &[], &mut true);
             assert!(tags.incomplete);
-            assert_eq!(tags.entries, pairs(&[("title", "title")]));
+            assert!(tags.entries.is_empty());
         }
         let meta = Metadata {
             items: vec![Item {

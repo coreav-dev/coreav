@@ -1182,7 +1182,7 @@ when native strict probe still rejects it with `codec_not_allowed`.
 ### `coreav ffmpeg`
 
 `coreav_cli::ffmpeg`, one implementation in three steps. `args::parse` reads the
-command line into its inputs, one output and their options, and refuses
+command line into its inputs, an output and their options, and refuses
 anything outside the vocabulary before the input is opened. `plan` reads the
 input's streams as `coreav ffprobe` lists them, selects the streams as
 `ffmpeg` does and picks the writer. `run` writes the output to a temporary
@@ -1205,8 +1205,7 @@ input must have the same movie timescale and be unfragmented. An input that
 starts later than presentation time zero is moved to start there, as
 `ffmpeg` does (`copy-video-origin.md`). Input options,
 trimming, chapters, selected cover pictures, other input/output
-containers, explicit metadata mapping and a stream type whose multiple
-mapped streams have no default disposition are refused by name. The output
+containers and explicit metadata mapping are refused by name. The output
 is checked against every input, including hard links, before writing.
 
 Without `-map`, each input offers the video and the audio stream that
@@ -1237,9 +1236,20 @@ takes them from any input. Encoding a stream of another input is refused,
 except AAC beside one copied video stream
 ([copied-video-aac-fallback.md](copied-video-aac-fallback.md)).
 
-An automatic copy, and any encode with several inputs, is refused when a
-selected stream lacks the default disposition: `ffmpeg` gives it to a stream
-when the output has none of its type, and CoreAV keeps the source's.
+**Enabled tracks.** The pinned `ffmpeg` enables the first video track of an
+MP4 output that has no enabled one, and the first audio track likewise, for
+copies and encodes, mapped or automatic, from one or several inputs. An
+output whose tracks are all disabled has nothing to play (ISO/IEC 14496-12
+8.3.2). The MP4 writer does the same for `coreav ffmpeg`
+(`RemuxOptions::enable_first_tracks`), and an input-side seek enables its one
+video and one audio track, as every clip does; `coreav remux` and
+`coreav transcode` keep the flags of the source. A Matroska source's flags are not carried, and
+every track copied from it is enabled.
+
+The registered packet-copy oracle requires the flags of the source and stays as
+it is. Where no kept video or audio track is enabled in the source, current
+writer CI requires the pinned FFmpeg's flags and judges the rest of the copy as
+before (`tools/compat-corpus/enabled_copy_ci.py`).
 
 | The command | The writer |
 |---|---|
@@ -1487,6 +1497,52 @@ each multiple of `-segment_time`; `ffmpeg`'s segment muxer cuts at the first
 keyframe at or after it (black box: segments from 0, 6, 10 and 16 s at
 `-segment_time 5` on a 2 s GOP). The split oracle is the bar, at its own
 rules, so the cut points need not be `ffmpeg`'s.
+
+**Several outputs.** `-i in.mp4 a.mp4 -c copy b.mkv` is one command for each
+output: `args::parse_outputs` gives each the inputs and its own options, as
+FFmpeg applies an option to the next file named, and `ffmpeg::several` plans
+all of them before it writes any. Each is then written, in order, to a
+temporary file next to its destination, and all are moved into place at the
+end. Each output is the file its own command writes.
+
+`check_output` keeps those steps apart. A writer needs the `Placement` it
+returns to create a file, and it always checks the real destination. While
+planning it returns a refusal instead, which ends the run before any file
+exists. After that it answers `Held`, and `output::to_file` leaves the
+finished file under its temporary name.
+
+What FFmpeg leaves after a failure differs from case to case, because it
+opens every output before it writes one. Black box, the pinned `ffmpeg`
+9.0.2: a second output in a missing directory leaves the first with 0 bytes,
+a missing directory for the first leaves nothing, and a codec the second
+output's container does not take leaves both, unfinished. CoreAV does not
+imitate this. Whatever stops an output, a damaged input and a usage error
+included, refuses the whole command with every destination as it was, so the
+fallback runs it from the start and leaves what FFmpeg leaves; in strict-safe
+mode nothing is left. Only an output that is also an input, a file that a
+concat list names included, is the usage error that its own command gives:
+FFmpeg would overwrite the source.
+
+That holds while the outputs are moved into place too (`output::place_all`).
+A move can fail after another succeeded, for example onto a file whose access
+list denies deletion, which FFmpeg can still overwrite. A file replaced before
+the last move therefore trades names with its replacement in one step. After a
+failure they trade back, and the outputs that replaced nothing are removed.
+Where names can't be traded, on Windows and on some file systems, a command
+that would replace such a file is refused. Only when taking an output back
+fails too does the command end with exit status 3 and some outputs written. A
+temporary name that is a file already, or the name of another output, is passed
+over. A process that is killed leaves its hidden files, finished outputs among them;
+before the moves it has touched no destination.
+
+Refused are standard input and every other input that is not a regular file,
+because a pipe can be read only once; raw PCM input; outputs that are not one
+file each (standard output, images, raw video, segments); and two outputs that
+are or may be one file: the same file, names in one directory that differ only
+in case, or two names there of which one is not ASCII, since file systems fold
+those differently (`k` and the Kelvin sign are one name on APFS). The outputs are written one after another,
+each with its own decode of the input, so two encodes take as long as two
+commands. FFmpeg decodes once and encodes both at the same time.
 
 **One refusal point.** Every command that is not native, whether the
 parser, the plan or a writer finds it (a writer's `Unsupported` or a codec
@@ -1932,8 +1988,9 @@ stream oracle checks. The other fields include:
   track start of 2^63 ticks or more, which `ffprobe` does not open or wraps;
   without an edit list, the first packets' earliest time; for audio, after
   the samples the first packet skips.
-- Audio priming and padding: the samples the edit list cuts from the
-  first packet (counted from the first sample listed), or without an edit
+- Audio priming and padding: the samples the edit list's first media edit
+  cuts from the first packet (counted from the first sample listed, which
+  for constant-size samples starts a group of 1,024 ticks), or without an edit
   list the iTunes `iTunSMPB` delay, are a "Skip Samples" side data
   element on the first packet and the stream's `initial_padding`. The
   last packet's element names the samples its frame decodes past the end
@@ -1957,9 +2014,10 @@ stream oracle checks. The other fields include:
   when every sample is in fragments the first of which is decoded from a
   later time, `tfdt`, that start plus the samples' durations; `ffprobe`
   follows a later jump of `tfdt` between fragments, which CoreAV does not
-  yet); with one
-  edit, no longer than the edit presents; with several, all of them, empty
-  ones in between included, rounded to the nearest tick. A data or subtitle track without
+  yet); with an edit list and no fragments, at most the durations of all its
+  entries together, whatever their rate and order, empty ones and repeats
+  included, each rounded to the nearest tick. A file whose streams last
+  zero ticks has no format duration. A data or subtitle track without
   an edit list lasts at least as long as the longest track, in its own
   ticks rounded to the nearest; a timecode track keeps its own.
 - The stream `bit_rate`: PCM and IMA ADPCM their constant rate (sample
@@ -1999,7 +2057,8 @@ stream oracle checks. The other fields include:
   `unknown` too, because scripts compare this entry. A `fiel` box or
   Matroska's `FlagInterlaced` and `FieldOrder` come first, even where the
   pictures disagree. In ISO base media the first picture is that of the
-  sync sample from which the edit list's first media edit is decoded. At
+  last sync sample in the movie box that is both decoded and shown no later
+  than the edit list's first media edit starts, else of the first sample. At
   most 64 KiB of its sample is read: a slice that starts later gives no
   order, and neither does a field in a longer fragment sample.
 - `field_order` of H.265, VP9 and AV1, which their configuration records
@@ -2008,9 +2067,17 @@ stream oracle checks. The other fields include:
   anything else unknown (entries crafted with each value; the corpus's
   AV1 and H.265 without the box are unknown).
 - `has_b_frames` of an H.264 stream that reorders frames and has several
-  edits is 16: `ffprobe` feeds the decoder edit after edit, and reports
-  its deepest delay (two and three edits, contiguous, overlapping or
-  around an empty one; not one edit, nor H.265).
+  edits: `ffprobe` feeds the decoder edit after edit, repeated samples
+  included ([edit lists](edit-lists.md)), and states the most packets that
+  come before one shown earlier than they are, at most 16 and at least what
+  the stream itself states. Random lists on four streams agree whenever
+  every entry shows a sample; the others are known differences
+  ([edit lists](edit-lists.md#known-differences-of-coreav-ffprobe)). H.265
+  states the stream's own value.
+- H.264 and AAC whose edit list holds only empty edits are never decoded:
+  the entries that only decoding tells (`profile`, `pix_fmt`, `field_order`,
+  `bits_per_raw_sample` and the like) are unknown, `level` is -99 and
+  `has_b_frames` 0. Other codecs lose other entries, which are still stated.
 - `coded_width` and `coded_height`: the H.264 sequence parameter set's
   cropped size, or the sample entry's when it is no larger and falls in
   the same macroblocks in both directions and the cropping keeps the top

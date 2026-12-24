@@ -41,7 +41,7 @@ pub(super) fn plan(
 
 pub(super) fn write(command: &Command, video: usize) -> Result<serde_json::Value, Stop> {
     let path = Path::new(&command.output);
-    let force = super::check_output(command, path)?;
+    let placement = super::check_output(command, path)?;
     let source = FileSource::open(Path::new(&command.input)).map_err(WriteFailure::from)?;
     let prepared =
         ts_output::prepare(source, video, &ts_output::Limits::default()).map_err(|error| {
@@ -55,7 +55,7 @@ pub(super) fn write(command: &Command, video: usize) -> Result<serde_json::Value
                 ))),
             }
         })?;
-    output::to_file(path, force, |out| {
+    output::to_file(path, placement, |out| {
         prepared
             .write_to(out)
             .map_err(|error| WriteFailure::output(&error))

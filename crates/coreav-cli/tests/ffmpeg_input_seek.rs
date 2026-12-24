@@ -29,6 +29,28 @@ fn snapshot(path: &Path, ffprobe: &Path) -> Value {
     serde_json::from_slice(&result.stdout).unwrap()
 }
 
+/// `file` with the tag `kind` as QuickTime text in its last track, whose media
+/// data comes before `moov`.
+fn track_text(mut file: Vec<u8>, kind: &[u8; 4], text: &str) -> Vec<u8> {
+    let bx = |kind: &[u8], body: &[u8]| {
+        let size = u32::try_from(8 + body.len()).unwrap().to_be_bytes();
+        [&size, kind, body].concat()
+    };
+    let length = u16::try_from(text.len()).unwrap().to_be_bytes();
+    let text = [&length[..], &[0x55, 0xC4], text.as_bytes()].concat();
+    let added = bx(b"udta", &bx(kind, &text));
+    let mut end = 0;
+    for parent in [b"moov", b"trak"] {
+        let at = file.windows(4).rposition(|kind| kind == parent).unwrap() - 4;
+        let size = u32::from_be_bytes(file[at..at + 4].try_into().unwrap());
+        end = at + size as usize;
+        let grown = size + u32::try_from(added.len()).unwrap();
+        file[at..at + 4].copy_from_slice(&grown.to_be_bytes());
+    }
+    file.splice(end..end, added);
+    file
+}
+
 fn pixels(path: &Path, ffmpeg: &Path) -> Vec<u8> {
     let result = Command::new(ffmpeg)
         .args(["-nostdin", "-v", "error"])
@@ -613,6 +635,78 @@ fn audio_bearing_input_seek_matches_complete_packets_and_presented_samples() {
     }
 }
 
+/// The one video and one audio track are enabled whatever the source's flags.
+#[test]
+fn input_seek_copies_enable_the_tracks_the_oracle_enables() {
+    let pair = test_oracle::require();
+    let owner = FixtureDir(
+        Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("ffmpeg-input-seek-enabled-{}", std::process::id())),
+    );
+    std::fs::create_dir(&owner.0).unwrap();
+    let input = owner.0.join("source.mp4");
+    let generated = Command::new(pair.ffmpeg())
+        .args(["-nostdin", "-v", "error"])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=96x64:rate=25:duration=2",
+        ])
+        .args(["-f", "lavfi", "-i", "sine=sample_rate=48000:duration=2"])
+        .args(["-c:v", "libx264", "-threads:v", "1", "-g", "5"])
+        .args(["-pix_fmt", "yuv420p", "-c:a", "aac"])
+        .arg(&input)
+        .output()
+        .unwrap();
+    assert!(generated.status.success(), "{generated:?}");
+    let enabled = |path: &Path| -> Vec<u8> {
+        let bytes = std::fs::read(path).unwrap();
+        (0..bytes.len() - 7)
+            .filter(|at| &bytes[*at..at + 4] == b"tkhd")
+            .map(|at| bytes[at + 7] & 1)
+            .collect()
+    };
+    let mut source = std::fs::read(&input).unwrap();
+    let headers: Vec<usize> = (0..source.len() - 7)
+        .filter(|at| &source[*at..at + 4] == b"tkhd")
+        .collect();
+    assert_eq!(headers.len(), 2);
+    let output = owner.0.join("native.mp4");
+    let reference = owner.0.join("reference.mp4");
+    let mut expected = None;
+    for flags in [[1, 1], [0, 1], [1, 0], [0, 0]] {
+        for (at, flag) in headers.iter().zip(flags) {
+            source[at + 7] = source[at + 7] & !1 | flag;
+        }
+        std::fs::write(&input, &source).unwrap();
+        for (program, output) in [
+            (Path::new(env!("CARGO_BIN_EXE_coreav")), &output),
+            (pair.ffmpeg(), &reference),
+        ] {
+            let mut command = Command::new(program);
+            if program != pair.ffmpeg() {
+                command.arg("ffmpeg");
+            }
+            let result = command
+                .args(["-y", "-ss", "0.4", "-i"])
+                .arg(&input)
+                .args(["-t", "0.4", "-c", "copy"])
+                .arg(output)
+                .env("COREAV_FALLBACK", "/nonexistent/no-whole-command-fallback")
+                .env_remove("COREAV_FALLBACK_ACTIVE")
+                .env_remove("COREAV_STRICT_SAFE")
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{flags:?}: {result:?}");
+        }
+        assert_eq!(enabled(&output), enabled(&reference), "{flags:?}");
+        assert_eq!(enabled(&output), [1, 1], "{flags:?}");
+        let bytes = std::fs::read(&output).unwrap();
+        assert_eq!(&bytes, expected.get_or_insert(bytes.clone()), "{flags:?}");
+    }
+}
+
 #[test]
 fn input_seek_copy_keeps_only_exact_packet_timelines() {
     let pair = test_oracle::require();
@@ -833,6 +927,14 @@ fn input_seek_copy_keeps_only_exact_packet_timelines() {
     assert!(result.status.success());
     check(&tagged, "0.5", &[], &["-an", "-t", "1"], false);
     check(&tagged, "0.5", &[], &["-t", "1"], false);
+    let titled = dir.join("audio-title.mp4");
+    let title = track_text(
+        std::fs::read(inter).unwrap(),
+        b"\xa9nam",
+        "Unpreserved title",
+    );
+    std::fs::write(&titled, title).unwrap();
+    check(&titled, "0.5", &[], &["-t", "1"], false);
     let custom_handler = dir.join("audio-handler.mp4");
     let made = Command::new(&ffmpeg)
         .args(["-nostdin", "-v", "error", "-i"])

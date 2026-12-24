@@ -1,5 +1,7 @@
 //! Counts every native decoder thread on generated pictures, without an external oracle.
-#![cfg(feature = "native-hevc")]
+//!
+//! No test harness: the counts cover the whole process, and libtest's main thread still
+//! allocates after it has started a test.
 
 use coreav_backend_hevc::{NativeHevc, NativeOptions};
 use coreav_counting_alloc::{CountingAllocator, measure_process, report};
@@ -85,6 +87,7 @@ fn decode(
     let mut snapshot = Snapshot::default();
     let backend = NativeHevc::with_options(NativeOptions {
         threads: Some(threads),
+        check_picture_hashes: true,
     });
     let result = (|| {
         let mut decoder = coreav_decode::open(
@@ -121,7 +124,14 @@ fn decode(
     snapshot
 }
 
-#[test]
+fn main() -> Result<()> {
+    generated_raster_native_open_bounds_all_thread_heap_and_preserves_cold_admission()?;
+    println!(
+        "test generated_raster_native_open_bounds_all_thread_heap_and_preserves_cold_admission ... ok"
+    );
+    Ok(())
+}
+
 fn generated_raster_native_open_bounds_all_thread_heap_and_preserves_cold_admission() -> Result<()>
 {
     let tiny = pcm::pcm_fixture(8, 8, false)?;
@@ -151,7 +161,8 @@ fn generated_raster_native_open_bounds_all_thread_heap_and_preserves_cold_admiss
     assert!(counters.peak_bytes <= HEAP_BOUND, "{counters}");
     for predicted in [false, true] {
         let nals = raster::stream(predicted)?;
-        let packets = [annex_b(&nals[..35]), annex_b(&nals[35..])];
+        let (first, second) = nals.split_at(35);
+        let packets = [annex_b(first), annex_b(second)];
         let limits = Limits {
             max_packet_bytes: packets.iter().map(Vec::len).max().unwrap_or(0) as u64,
             max_frame_bytes: FRAME_BYTES,

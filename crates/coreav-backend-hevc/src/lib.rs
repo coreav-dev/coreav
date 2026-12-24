@@ -36,6 +36,9 @@ pub struct NativeOptions {
     /// Reconstruction workers; `None` selects available host parallelism.
     /// Counts are bounded to one through sixteen and reduced to fit memory.
     pub threads: Option<usize>,
+    /// Whether to compare each picture with the hash its SEI carries, and fail on a mismatch.
+    /// Off by default, as in FFmpeg.
+    pub check_picture_hashes: bool,
 }
 
 impl NativeHevc {
@@ -99,7 +102,8 @@ impl Backend for NativeHevc {
             deadline: Some(deadline),
             ..DecodeLimits::default()
         })
-        .with_threads(threads);
+        .with_threads(threads)
+        .with_picture_hash_checks(self.options.check_picture_hashes);
         if (core::mem::size_of::<NativeDecoder>() as u64).saturating_add(DECODER_NAME.len() as u64)
             > limits.max_memory_bytes
         {

@@ -96,10 +96,14 @@ jobs:
           git fetch --quiet --unshallow --no-tags origin '+refs/heads/*:refs/remotes/origin/*'
           test -n "$(git branch -r --contains "$CANDIDATE")"
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249
+        id: rust
         with:
-          toolchain: stable
+          toolchain: 1.101.0
       - name: Build the opt-in scalar driver
         working-directory: candidate
+        env:
+          # The pinned compiler, whatever version the candidate's rust-toolchain.toml names.
+          RUSTUP_TOOLCHAIN: ${{ steps.rust.outputs.name }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$CANDIDATE"

@@ -11,24 +11,35 @@ name: opus-encode
 #
 # A manual run with `measure: quality` calls opus-quality.yml instead
 # (docs/design/opus-quality.md): the quality and cost of the pinned FFmpeg's
-# Opus encoders, without coreav. A pull request runs it on generated audio
-# only, without credentials. The sources and their excerpts stay on the
-# runner; only scores leave it.
+# Opus encoders, without coreav. `measure: native` has it judge CoreAV's own
+# encoder, built from the commits that `arms` names, on the tuning or the
+# check set. A pull request runs both on generated audio only, without
+# credentials. The sources and their excerpts stay on the runner; only scores
+# leave it.
 
 on:
   push:
     branches: [main]
-    paths: ["crates/coreav-backend-libopus/**", "crates/coreav-worker/src/opus.rs", "crates/coreav-transcode/src/audio.rs", "scripts/opus_encode_check.py", "scripts/opus_quality.py", ".github/workflows/opus-quality.yml", "scripts/install-opus-quality-tools.sh", "bench/opus-quality/**", "packages/cli/scripts/codecs.sh", "scripts/oracle-ffmpeg.env", "scripts/install-ci-oracle-ffmpeg.sh", ".github/actions/oracle-cache/action.yml", ".github/workflows/opus-encode.yml"]
+    paths: ["crates/coreav-backend-libopus/**", "crates/coreav-worker/src/opus.rs", "crates/coreav-transcode/src/audio.rs", "crates/coreav-transcode/src/native_opus.rs", "crates/coreav-opus/src/celt/encoder.rs", "scripts/opus_encode_check.py", "scripts/opus_quality.py", "scripts/opus_native_quality.py", ".github/workflows/opus-quality.yml", "scripts/install-opus-quality-tools.sh", "bench/opus-quality/**", "packages/cli/scripts/codecs.sh", "scripts/oracle-ffmpeg.env", "scripts/install-ci-oracle-ffmpeg.sh", ".github/actions/oracle-cache/action.yml", ".github/workflows/opus-encode.yml"]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-    paths: ["crates/coreav-backend-libopus/**", "crates/coreav-worker/src/opus.rs", "crates/coreav-transcode/src/audio.rs", "scripts/opus_encode_check.py", "scripts/opus_quality.py", ".github/workflows/opus-quality.yml", "scripts/install-opus-quality-tools.sh", "bench/opus-quality/**", "packages/cli/scripts/codecs.sh", "scripts/oracle-ffmpeg.env", "scripts/install-ci-oracle-ffmpeg.sh", ".github/actions/oracle-cache/action.yml", ".github/workflows/opus-encode.yml"]
+    paths: ["crates/coreav-backend-libopus/**", "crates/coreav-worker/src/opus.rs", "crates/coreav-transcode/src/audio.rs", "crates/coreav-transcode/src/native_opus.rs", "crates/coreav-opus/src/celt/encoder.rs", "scripts/opus_encode_check.py", "scripts/opus_quality.py", "scripts/opus_native_quality.py", ".github/workflows/opus-quality.yml", "scripts/install-opus-quality-tools.sh", "bench/opus-quality/**", "packages/cli/scripts/codecs.sh", "scripts/oracle-ffmpeg.env", "scripts/install-ci-oracle-ffmpeg.sh", ".github/actions/oracle-cache/action.yml", ".github/workflows/opus-encode.yml"]
   workflow_dispatch:
     inputs:
       measure:
-        description: the Opus bars, or the quality and cost of FFmpeg's Opus encoders
+        description: the Opus bars, the quality and cost of FFmpeg's Opus encoders, or CoreAV's own encoder against FFmpeg's
         type: choice
-        options: [bars, quality]
+        options: [bars, quality, native]
         default: bars
+      set:
+        description: for native, the sources to score
+        type: choice
+        options: [tuning, check]
+        default: tuning
+      arms:
+        description: for native, the encoders as NAME=VBR@COMMIT (VBR off, on or constrained), the one to compare with first
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -39,7 +50,7 @@ concurrency:
 
 jobs:
   opus-bars:
-    if: inputs.measure != 'quality' && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+    if: (inputs.measure || 'bars') == 'bars' && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -48,7 +59,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
         with:
-          toolchain: stable
+          toolchain: 1.101.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -99,10 +110,12 @@ jobs:
   # The bucket's name is a repository variable, which a step would print with its
   # environment. Handed over as a secret it is masked.
   quality:
-    if: inputs.measure == 'quality' || (github.event_name == 'pull_request' && !github.event.pull_request.draft)
+    if: inputs.measure == 'quality' || inputs.measure == 'native' || (github.event_name == 'pull_request' && !github.event.pull_request.draft)
     uses: ./.github/workflows/opus-quality.yml
     with:
-      generated: ${{ github.event_name == 'pull_request' }}
+      measure: ${{ inputs.measure || 'generated' }}
+      set: ${{ inputs.set || 'generated' }}
+      arms: ${{ inputs.arms || format('head=off@{0}', github.sha) }}
     secrets:
       R2_ENDPOINT: ${{ secrets.COREAV_CORPUS_R2_ENDPOINT }}
       R2_ACCESS_KEY_ID: ${{ secrets.COREAV_CORPUS_R2_ACCESS_KEY_ID }}

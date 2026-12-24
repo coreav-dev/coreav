@@ -14,6 +14,7 @@ sys.path[:0] = [str(HERE), str(ROOT / 'scripts')]
 
 import copy_check
 import decoded_output
+import enabled_copy_ci
 import join_check
 import late_copy_ci
 import timecode_copy_ci
@@ -256,7 +257,13 @@ def exact_cases(records):
 
 def current_oracle(record, tools):
     if timecode_copy_ci.applies(record, tools):
-        return timecode_copy_ci.problems(record, tools, untimed_oracle)
+        return timecode_copy_ci.problems(record, tools, enabled_oracle)
+    return enabled_oracle(record, tools)
+
+
+def enabled_oracle(record, tools):
+    if enabled_copy_ci.applies(record, tools):
+        return enabled_copy_ci.problems(record, tools, untimed_oracle)
     return untimed_oracle(record, tools)
 
 

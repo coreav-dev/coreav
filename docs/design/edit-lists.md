@@ -236,7 +236,55 @@ time `d`, duration, sync flag), media timescale `T` and movie timescale `M`:
    can be listed several times: once at the end of one edit, and again in
    the next edit's preroll or presented samples.
 
-CoreAV differs from this in three ways, and each one is a known divergence
+`ffprobe` 9.0.2, which `coreav ffprobe` follows, reads some lists in more
+detail than the rules above say:
+- An entry's rate is ignored: a dwell (rate 0) or another rate is listed
+  like rate 1.
+- For video, the preroll sample of rule 7 is the last sync sample that is
+  both decoded and shown no later than `media_time`.
+- For video, rules 4 and 5 anchor the decode time of the first sample in
+  decode order that the edit presents, not of `F`. The two differ when an
+  edit ends before `F` is shown.
+- For video, the listing of rule 8 goes on to the first sync sample shown no
+  earlier than the last picture that the edit presents in display order, or
+  to the second one. The two rules differ when pictures stored after a sync
+  sample are shown before it.
+- In a track without composition offsets, a packet's duration is that of the
+  sample whose place in the tables it has in the listing (the tenth packet
+  has the tenth sample's), not its own sample's. AC-3, E-AC-3 and MPEG audio
+  packets last one frame. The last packet of a listing with more packets than
+  the track has samples lasts until the end of the stream.
+
+How it times an entry that presents no sample, or lists whose first media
+edit presents a single picture, is not modelled.
+
+### Known differences of `coreav ffprobe`
+
+`ffprobe` follows rules that are not known for these lists in a file without
+fragments. `coreav ffprobe` answers them, on disk and on standard input, but
+the entries named here can differ:
+
+| Edit list | Entries |
+|---|---|
+| First media edit starts past the end of the samples | `has_b_frames` of H.264 that reorders frames; `initial_padding` of audio |
+| First media edit has no length | `has_b_frames` of H.264 that reorders frames; `initial_padding` of PCM |
+| Media time below -1 | the same two, and `duration` with what is computed from it |
+| Any other entry that shows no sample | `has_b_frames` of H.264 that reorders frames |
+| Only empty edits, in codecs other than H.264 and AAC | what only decoding tells: `pix_fmt`, `color_range`, the picture's size, `has_b_frames`, `channel_layout`; `bit_rate` |
+| Any list, with a sample listed as 2^30 bytes or more | `start_time`, `duration` and what is computed from them, `initial_padding`: `ffprobe` ignores the list |
+
+`has_b_frames` is then 16 for a list of several entries that CoreAV applies,
+and what the stream itself states otherwise. The same holds where the sample
+tables cannot be read to the end or have more than 1,000,000 samples.
+`initial_padding` is what the stream itself states where no sample is found
+that the first media edit lists.
+
+The packets of a video edit can also end one key frame early where a
+key frame is the last picture that the edit shows and its composition offset
+differs from its neighbours'. Two of 880 files with random composition offsets
+show it.
+
+CoreAV's packets differ from this in three ways, and each one is a known divergence
 (KD-EDIT-MULTI):
 - the anchoring and rounding of rules 1, 4 and 5;
 - rule 2's treatment of a middle empty edit;

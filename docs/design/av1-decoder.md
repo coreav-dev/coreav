@@ -157,7 +157,7 @@ The first pull request deblocks (7.14) and applies CDEF (7.15) to the intra fram
 
 **What the filters read.** The tile decoder keeps, beside the mode info, the two arrays the specification fills for the filters: `LoopfilterTxSizes` per plane, written by `transform_block( )` (5.11.35), and `DeltaLFs`, written by `decode_block( )` (5.11.5). `filter` runs the frame-level processes on them after the last tile, as the decode frame wrapup process (7.4) orders them; the kernels (`coreav-kernels-av1`) filter one edge's four lines (`loop_filter_edge`, 7.14.6) and one 8x8 block's direction and samples (`cdef_direction`, `cdef_filter`, 7.15.2 and 7.15.3). CDEF reads the deblocked frame and writes a copy, so every block reads the same `CurrFrame`; its source is a view of exactly `MiCols * MI_SIZE` by `MiRows * MI_SIZE` luma samples, whose samples outside are the ones `is_inside_filter_region` makes unavailable.
 
-**Deblocking goes from edge to edge.** The specification decides at every 4x4 position whether an edge is filtered. A transform block has one size and lies in one block, so the decoder decides once for its first column in the vertical pass, and once for the columns that share a transform block on both sides of the edge in the horizontal pass. The tests also filter each of their frames position by position and compare.
+**Deblocking goes from edge to edge.** The specification decides at every 4x4 position whether an edge is filtered. A transform block has one size and lies in one block, so the 4x4 blocks along an edge that share a transform block on both of its sides also share one decision and one filter. The decoder finds these runs, down each column in the vertical pass and along each row in the horizontal one, and the kernel filters a run in one call. Neither order changes the result, because a filter reads only the lines it filters, and each line still meets its edges from left to right or from top to bottom. The tests also filter each of their frames position by position and compare.
 
 **Upscaling and restoration.** With superres, the deblocked frame and the CDEF output are each upscaled (`superres_upscale`, 7.16) into frames `UpscaledWidth` wide, and loop restoration reads both: samples of the current 64-row stripe from the upscaled CDEF output, the two rows above and below it from the upscaled deblocked frame (7.17.6). The tile decoder stores each restoration unit's type and parameters as `read_lr` (5.11.57) reads them, in one array per plane sized by `count_units_in_frame` with that plane's subsampling. `filter` runs the loop restore block process (7.17.1) on the 4x4 rows of a unit at once, up to 64 samples wide; the kernels (`wiener_filter`, `self_guided_filter`) check that every sample they read or write is inside their views. The upscaler reads up to `MiCols * MI_SIZE` samples of each row, as 7.16 specifies, so the decoded samples right of the frame matter here.
 
@@ -318,13 +318,13 @@ On the corpus's 88 AV1 files (69 of 8-bit 4:2:0, 17 of 10-bit 4:2:0 and 2 of 10-
 
 The scalar decoder spends its time in block inter prediction (43%), CDEF (22%), the decoder's own filter control (7%), the inverse transforms (4%), loop restoration (4%), deblocking (3%) and the writes of predictions (1%). With the first AVX2 kernels the largest kernel families are the inverse transforms (14%), loop restoration (11%) and deblocking (8%). With those in AVX2 as well, most of the time is in the decoder rather than the kernels: symbol decoding (12%), tile syntax (10%), filter control (10%) and the C library (11%). Of the kernels then still scalar, intra prediction takes 3% and film grain 2%. With both in AVX2 they take 2% and 1%, and the C library 8%. The last two ratios are products of the runs' ratios, 0.26, 0.64 and 0.92. Every decoder showed the same number of frames of each file. The shards ran on hosts with different CPUs, but each file's decoders ran in turn on one host.
 
-After milestone 7 and two rounds on the decoder's own one-thread work, the same measurement gives, on hosted runners with 4 virtual CPUs:
+After milestone 7 and three more rounds on one-thread speed, the same measurement gives, on hosted runners with 4 virtual CPUs:
 
 | Threads | Time over FFmpeg at the same count | Range over the files | Time over one thread | FFmpeg's |
 |---:|---:|---|---:|---:|
-| 1 | 2.41 | 0.56 to 3.83 | 1 | 1 |
-| 4 | 1.73 | 0.39 to 3.35 | 0.60 | 0.83 |
-| 8 | 1.79 | 0.35 to 3.14 | 0.59 | 0.80 |
+| 1 | 2.36 | 0.57 to 3.52 | 1 | 1 |
+| 4 | 1.72 | 0.38 to 3.00 | 0.60 | 0.82 |
+| 8 | 1.77 | 0.36 to 2.91 | 0.59 | 0.78 |
 
 The four CPUs limit these numbers: 8 threads gain nothing over 4. Decoding frames in flight itself costs one thread 1.008 times the instructions (0.998 to 1.029 over the files) and no time.
 
@@ -332,8 +332,10 @@ The first round removed work the specification describes for every 4x4 position 
 
 The second round compiles the symbol decoder for each length of CDF array and adapts an array without a branch on the symbol: 0.976 times the instructions and 0.985 of the time (0.92 to 1.04). Two other changes were measured and left out:
 
-- Finding the symbol of a short array by counting the bounds above `SymbolValue`, instead of stopping at the first below it, saves the branch but costs 4.5% more instructions and gives up part of the gain in time.
+- Finding the symbol of a short array by counting the bounds above `SymbolValue`, instead of stopping at the first below it, saves the branch but costs 4.4% more instructions and is no faster.
 - Decoding into the samples of frames nothing holds any more saves 2.5% of the instructions, most of them the clearing of new samples, but only 0.5% of the time. The number of page faults, counted for six streams in a Linux container, hardly fell, because the allocator still returned memory to the system between frames.
+
+The third round filters each run of an edge that shares one decision in one call of the deblocking kernel, 16 lines at once, instead of 4 lines a call: 0.960 times the instructions (0.76 to 1.00) and 0.975 of the time (0.80 to 1.05). Over the corpus a run is on average 25 lines long at the edges that allow the 16 sample filter, 14 at chroma edges that allow the 6 tap filter, 9 at luma edges that allow the 8 sample filter and 5 at the rest. The deblocking kernel went from 5.6% of the time to 3.5%.
 
 ## SIMD kernels
 
@@ -351,7 +353,7 @@ Milestone 8 replaces kernels in the order of their share of the profile. A famil
 
 **Intra prediction** (7.11.2) covers the Paeth, smooth and directional predictors at every size, angle and bit depth. The edges are prepared by scalar code and lie in arrays with room for a vector to load around them. A directional prediction above 90 degrees is made column by column from the left edge and transposed, then the samples whose position is on the edge above replace theirs. The DC and recursive predictors and chroma from luma stay scalar.
 
-**Deblocking** (7.14.6) filters the four lines across an edge at once, in 16 bits. Vertical edges are transposed on the way in and out. The masks select, line by line, among the unfiltered, narrow and wide results.
+**Deblocking** (7.14.6) filters 16, 8 or 4 lines across an edge at once, in 16 bits. Around a vertical edge it reads 8 samples of each line, or 16 for the 16 sample filter, and transposes them on the way in and out; the scalar kernel runs where they do not all lie in the plane, which no edge of a frame needs. The masks select, line by line, among the unfiltered, narrow and wide results.
 
 **CDEF** (7.15) copies the block and the samples around it to a small buffer in 16 bits, in which a sample that is not available has a value so far from every other that the constraint function gives 0 for it. The filter then has no case for edges. The direction search adds the block's rows, each displaced by its direction, to make the partial sums.
 

@@ -6,7 +6,7 @@ use crate::bitstream;
 use crate::ebml::{self, ElementHeader};
 use crate::error::{LimitKind, Warning};
 use crate::ids;
-use crate::meta::{Edition, Retained, Tag, parse_edition, parse_tag};
+use crate::meta::{ELEMENT_CHARGE, Edition, Retained, Tag, parse_edition, parse_tag};
 use crate::packets::Packet;
 use crate::planning;
 use crate::reader::{Children, Counter, read_data, read_header};
@@ -86,7 +86,8 @@ pub struct Segment {
     /// Attached files.
     pub attachments: Vec<Attachment>,
     /// The `Tag` elements of every `Tags` element read, in stored order. A
-    /// `Tag` larger than `max_element_bytes` is left out. Read only by
+    /// `Tag` larger than `max_element_bytes` is left out unless
+    /// `max_large_tag_bytes` has room for it. Read only by
     /// [`probe_with_metadata`]; empty otherwise.
     pub tags: Vec<Tag>,
     /// The `EditionEntry` elements of the `Chapters` element read, in
@@ -95,6 +96,11 @@ pub struct Segment {
     pub editions: Vec<Edition>,
     /// Metadata was requested and no tag or chapter was omitted for size.
     pub metadata_complete: bool,
+    /// Bytes charged to `max_large_tag_bytes`.
+    pub large_tag_bytes: u64,
+    /// `Info`, which holds the title, was read only because
+    /// `max_large_tag_bytes` had room for it.
+    pub large_info: bool,
     /// Recoverable problems in the segment.
     pub warnings: Vec<Warning>,
     /// Where the segment's elements end: the declared end, or the end of the
@@ -285,6 +291,7 @@ fn probe_segment<S: Source>(
         end,
         found: Found::default(),
         retained: 0,
+        large_tags: 0,
         warnings,
         metadata,
         planning,
@@ -586,6 +593,7 @@ struct Info {
     title: Option<String>,
     muxing_app: Option<String>,
     writing_app: Option<String>,
+    large: bool,
 }
 
 #[derive(Default)]
@@ -613,6 +621,8 @@ struct Walk<'s, S> {
     end: u64,
     found: Found,
     retained: u64,
+    /// Bytes charged to `max_large_tag_bytes`.
+    large_tags: u64,
     warnings: Vec<Warning>,
     /// Read `Tags`, `Chapters` and the attachments' UIDs and descriptions
     /// ([`probe_with_metadata`]).
@@ -820,16 +830,57 @@ impl<S: Source> Walk<'_, S> {
         Ok(())
     }
 
-    fn info(&mut self, h: &ElementHeader) -> Result<Info, Error> {
-        let data = read_data(
+    /// Whether `h` is over `max_element_bytes`, and is charged to
+    /// `max_large_tag_bytes`.
+    fn large(&self, h: &ElementHeader) -> bool {
+        h.size
+            .is_some_and(|size| size > self.limits.max_element_bytes)
+    }
+
+    /// Reads an element that holds a title.
+    fn titled(&mut self, h: &ElementHeader) -> Result<Vec<u8>, Error> {
+        let max = if self.large(h) {
+            self.large_left()
+        } else {
+            self.limits.max_element_bytes
+        };
+        read_data(
             self.source,
             h,
-            self.limits.max_element_bytes,
+            max,
             LimitKind::ElementBytes,
             self.planning.as_ref(),
-        )?;
+        )
+    }
+
+    /// Charges an element read by [`Self::titled`], of `read` bytes, for the
+    /// `kept` bytes that stay in the result.
+    fn charge_titled(&mut self, h: &ElementHeader, read: usize, kept: usize) -> Result<(), Error> {
+        if !self.large(h) {
+            return self.retain(kept, h.offset);
+        }
+        let charge = read.max(kept) as u64;
+        if charge > self.large_left() {
+            return Err(Error::LimitExceeded {
+                limit: LimitKind::ElementBytes,
+                offset: h.offset,
+            });
+        }
+        self.large_tags = self.large_tags.saturating_add(charge);
+        Ok(())
+    }
+
+    fn large_left(&self) -> u64 {
+        self.limits
+            .max_large_tag_bytes
+            .saturating_sub(self.large_tags)
+    }
+
+    fn info(&mut self, h: &ElementHeader) -> Result<Info, Error> {
+        let data = self.titled(h)?;
         let mut info = Info {
             timestamp_scale: 1_000_000,
+            large: self.large(h),
             ..Info::default()
         };
         for child in Children::new(&data, h.data_offset(), self.max_size_len, &self.counter) {
@@ -868,7 +919,7 @@ impl<S: Source> Walk<'_, S> {
             .iter()
             .map(|s| s.as_ref().map_or(0, String::len))
             .sum();
-        self.retain(strings, h.offset)?;
+        self.charge_titled(h, data.len(), strings)?;
         Ok(info)
     }
 
@@ -932,14 +983,8 @@ impl<S: Source> Walk<'_, S> {
                     offset: entry.offset,
                 });
             }
-            let data = read_data(
-                walk.source,
-                &entry,
-                walk.limits.max_element_bytes,
-                LimitKind::ElementBytes,
-                walk.planning.as_ref(),
-            )?;
-            let track = parse_track_entry(
+            let data = walk.titled(&entry)?;
+            let mut track = parse_track_entry(
                 &data,
                 entry.data_offset(),
                 &entry,
@@ -956,7 +1001,8 @@ impl<S: Source> Walk<'_, S> {
                 + track.language.len()
                 + track.language_iso639.as_ref().map_or(0, String::len)
                 + track.name.as_ref().map_or(0, String::len);
-            walk.retain(kept, entry.offset)?;
+            walk.charge_titled(&entry, data.len(), kept)?;
+            track.large = walk.large(&entry);
             if tracks.iter().any(|t: &Track| t.number == track.number) {
                 return Err(Error::InvalidElement {
                     offset: entry.offset,
@@ -971,22 +1017,70 @@ impl<S: Source> Walk<'_, S> {
         Ok(tracks)
     }
 
+    /// Reads a `Tag` over `max_element_bytes`, charged to
+    /// `max_large_tag_bytes` with the elements it keeps. `None` when it does
+    /// not fit or is malformed: the file is readable without it.
+    fn large_tag<T>(&mut self, h: &ElementHeader, parse: ParseFn<T>) -> Result<Option<T>, Error> {
+        let left = self.large_left();
+        let data = match read_data(
+            self.source,
+            h,
+            left,
+            LimitKind::ElementBytes,
+            self.planning.as_ref(),
+        ) {
+            Ok(data) => data,
+            Err(error @ Error::Io(_)) => return Err(error),
+            Err(_) => return Ok(None),
+        };
+        let elements = u32::try_from(left / ELEMENT_CHARGE).unwrap_or(u32::MAX);
+        let counter = self.counter.part(elements);
+        let mut retained = Retained::default();
+        let value = parse(
+            &data,
+            h.data_offset(),
+            self.max_size_len,
+            &counter,
+            &mut retained,
+        );
+        self.counter.add(&counter);
+        let Ok(value) = value else {
+            return Ok(None);
+        };
+        let kept = retained.bytes.saturating_add(retained.growth);
+        let charge = kept.max(data.len() as u64);
+        if charge > left {
+            return Ok(None);
+        }
+        self.large_tags = self.large_tags.saturating_add(charge);
+        Ok(Some(value))
+    }
+
     /// Reads the children of `parent` whose ID is `id` into memory one at
     /// a time and calls `parse` on each; a child larger than
-    /// `max_element_bytes` is skipped.
+    /// `max_element_bytes` is skipped, unless it is a `Tag` that
+    /// `max_large_tag_bytes` has room for.
     fn small_children<T>(
         &mut self,
         parent: &ElementHeader,
         id: u32,
         parse: ParseFn<T>,
+        large: Option<fn(&mut T)>,
     ) -> Result<Vec<T>, Error> {
         let mut out = Vec::new();
         self.children_headers(parent, |walk, child| {
             if child.id != id {
                 return Ok(());
             }
-            if child.size.is_none_or(|s| s > walk.limits.max_element_bytes) {
-                walk.found.metadata_omitted = true;
+            if walk.large(&child) {
+                if let Some(mark) = large
+                    && let Some(mut value) = walk.large_tag(&child, parse)?
+                {
+                    mark(&mut value);
+                    out.push(value);
+                } else {
+                    walk.found.metadata_omitted = true;
+                }
                 return Ok(());
             }
             let data = read_data(
@@ -996,7 +1090,7 @@ impl<S: Source> Walk<'_, S> {
                 LimitKind::ElementBytes,
                 walk.planning.as_ref(),
             )?;
-            let mut retained = Retained(0);
+            let mut retained = Retained::default();
             let value = parse(
                 &data,
                 child.data_offset(),
@@ -1005,7 +1099,7 @@ impl<S: Source> Walk<'_, S> {
                 &mut retained,
             )?;
             walk.retain(
-                usize::try_from(retained.0).unwrap_or(usize::MAX),
+                usize::try_from(retained.bytes).unwrap_or(usize::MAX),
                 child.offset,
             )?;
             planning::reserve(walk.planning.as_ref(), &mut out, 1, child.offset)?;
@@ -1016,7 +1110,7 @@ impl<S: Source> Walk<'_, S> {
     }
 
     fn tags(&mut self, h: &ElementHeader) -> Result<(), Error> {
-        let tags = self.small_children(h, ids::TAG, parse_tag)?;
+        let tags = self.small_children(h, ids::TAG, parse_tag, Some(|tag| tag.large = true))?;
         planning::reserve(
             self.planning.as_ref(),
             &mut self.found.tag_list,
@@ -1028,7 +1122,7 @@ impl<S: Source> Walk<'_, S> {
     }
 
     fn chapters(&mut self, h: &ElementHeader) -> Result<(), Error> {
-        self.found.editions = self.small_children(h, ids::EDITION_ENTRY, parse_edition)?;
+        self.found.editions = self.small_children(h, ids::EDITION_ENTRY, parse_edition, None)?;
         Ok(())
     }
 
@@ -1159,6 +1253,8 @@ impl<S: Source> Walk<'_, S> {
             tags: found.tag_list,
             editions: found.editions,
             metadata_complete: self.metadata && !found.metadata_omitted,
+            large_tag_bytes: self.large_tags,
+            large_info: info.large,
             warnings: self.warnings,
             end: self.end,
             max_size_len: self.max_size_len,

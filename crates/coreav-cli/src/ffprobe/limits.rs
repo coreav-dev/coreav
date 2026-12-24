@@ -31,6 +31,7 @@ pub fn matroska(limits: &Limits) -> coreav_mkv::Limits {
         max_elements: limits.max_total_boxes,
         max_element_bytes: limits.max_box_bytes,
         max_retained_bytes: limits.max_retained_bytes,
+        max_large_tag_bytes: limits.max_large_tag_bytes,
         max_index_bytes: limits.max_table_bytes,
         max_packet_bytes: limits.max_packet_bytes,
         max_block_work: limits.max_sample_work,

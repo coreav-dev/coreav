@@ -101,7 +101,6 @@ pub(super) fn plan(command: &Command, reports: &[Report]) -> Result<Option<Copie
     if video.attached_pic {
         return refuse("a cover picture beside encoded audio");
     }
-    super::all_default(&output)?;
     if command.experimental
         && !video
             .entries
@@ -117,9 +116,6 @@ pub(super) fn plan(command: &Command, reports: &[Report]) -> Result<Option<Copie
     {
         return refuse("source dispositions on encoded audio");
     }
-    let Some(language) = language(audio) else {
-        return refuse("source metadata on encoded audio");
-    };
     let mapped = |index: usize| {
         ranges
             .iter()
@@ -132,6 +128,12 @@ pub(super) fn plan(command: &Command, reports: &[Report]) -> Result<Option<Copie
             .ok_or_else(|| Refusal::Usage("Invalid selected input stream".to_owned()))
     };
     let (video, audio_source) = (mapped(video_index)?, mapped(audio_index)?);
+    let mp4 = reports
+        .get(audio_source.input)
+        .is_some_and(|report| report.iso_names_supported.is_some());
+    let Some(language) = language(audio, mp4) else {
+        return refuse("source metadata on encoded audio");
+    };
     if let Some(report) = reports.get(audio_source.input)
         && delay(report, audio).is_some()
         && !super::start_known(report)
@@ -161,9 +163,25 @@ pub(super) fn plan(command: &Command, reports: &[Report]) -> Result<Option<Copie
     }))
 }
 
+/// Whether an MP4 stream has the tag `key` from its track's item list or user
+/// data, not from the track's headers.
+fn is_track_text(key: &str) -> bool {
+    !matches!(
+        key,
+        "creation_time"
+            | "language"
+            | "handler_name"
+            | "vendor_id"
+            | "encoder"
+            | "reel_name"
+            | "name"
+            | "timecode"
+    )
+}
+
 /// The language of a stream without other metadata than an MP4 track
-/// carries, or `None`.
-fn language(stream: &Stream) -> Option<[u8; 3]> {
+/// carries, or `None`. The text tags of an MP4 track are left out.
+fn language(stream: &Stream, mp4: bool) -> Option<[u8; 3]> {
     let mut language = *b"und";
     for (key, value) in &stream.tags {
         match key.as_str() {
@@ -174,14 +192,14 @@ fn language(stream: &Stream) -> Option<[u8; 3]> {
             }
             "handler_name" if value == "SoundHandler" => {}
             "vendor_id" | "encoder" => {}
+            key if mp4 && is_track_text(key) => {}
             _ => return None,
         }
     }
     Some(language)
 }
 
-/// [`encode_and_copy`], refused where a source is found damaged: `ffmpeg`
-/// may still convert it, and the output is not in place yet.
+/// [`encode_and_copy`], refused where [`refuse_damage`] says so.
 #[cfg(feature = "transcode")]
 pub(super) fn write(
     command: &Command,
@@ -189,25 +207,35 @@ pub(super) fn write(
     job: &CopiedVideo,
     strict_safe: crate::strict_safe::StrictSafe,
 ) -> Result<serde_json::Value, super::Stop> {
+    encode_and_copy(command, reports, job, strict_safe).map_err(refuse_damage)
+}
+
+/// Refuses where a source is found damaged or its audio makes the encoder
+/// fail: `ffmpeg` may still convert it, and the output is not in place yet.
+/// A timeout stays an error.
+#[cfg(feature = "transcode")]
+fn refuse_damage(stop: super::Stop) -> super::Stop {
     use crate::error::Failure;
     use crate::output::WriteFailure;
-    encode_and_copy(command, reports, job, strict_safe).map_err(|stop| match stop {
+    let refused = |failure: &WriteFailure, name: &'static str| {
+        let failure = failure.to_json();
+        let why = failure
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        Refusal::NotNative(super::NotNative::property(name, format!("{name}: {why}"))).into()
+    };
+    match stop {
         super::Stop::Failed(
             failure @ WriteFailure::Rejected(Failure::Library(_) | Failure::Decode(_)),
-        ) if !failure.is_io() => {
-            let failure = failure.to_json();
-            let why = failure
-                .get("message")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default();
-            Refusal::NotNative(super::NotNative::property(
-                "a source that cannot be read whole",
-                format!("a source that cannot be read whole: {why}"),
-            ))
-            .into()
+        ) if !failure.is_io() => refused(&failure, "a source that cannot be read whole"),
+        super::Stop::Failed(ref failure @ WriteFailure::Rejected(Failure::Encode(ref error)))
+            if error.kind == coreav_decode::ErrorKind::Backend =>
+        {
+            refused(failure, "audio the encoder fails on")
         }
         stop => stop,
-    })
+    }
 }
 
 /// Encodes the audio, then copies the video and the encoded audio into the
@@ -229,7 +257,7 @@ fn encode_and_copy(
 
     super::encode::authorize_audio(AudioEncoder::Aac, strict_safe)?;
     let path = Path::new(&command.output);
-    let force = super::check_output(command, path)?;
+    let placement = super::check_output(command, path)?;
     let input = |index: usize| match index.checked_sub(1) {
         None => Some(command.input.as_str()),
         Some(rest) => command.more_inputs.get(rest).map(String::as_str),
@@ -269,6 +297,7 @@ fn encode_and_copy(
         interleave_packets: true,
         round_delays: false,
         rebuild_durations: true,
+        enable_first_tracks: true,
         origins,
         timecodes: Vec::new(),
         movie_timescale: None,
@@ -311,7 +340,7 @@ fn encode_and_copy(
         delay(report, audio)
     });
     let deadline = Instant::now() + super::ENCODE_LIMIT;
-    output::to_file(path, force, |out| {
+    output::to_file(path, placement, |out| {
         let mut encoded = audio::encode(
             open(job.audio.input)?,
             &encode,
@@ -355,4 +384,27 @@ fn encode_and_copy(
         Ok(serde_json::Value::Null)
     })
     .map_err(|failure| super::encode::failed(failure, Some(AudioEncoder::Aac)))
+}
+
+#[cfg(all(test, feature = "transcode"))]
+mod tests {
+    use super::super::Stop;
+    use super::refuse_damage;
+    use crate::error::Failure;
+    use crate::output::WriteFailure;
+    use coreav_decode::{Error, ErrorKind};
+
+    #[test]
+    fn only_a_failure_of_the_encoder_itself_reaches_the_fallback() {
+        for (kind, refused) in [
+            (ErrorKind::Backend, true),
+            (ErrorKind::Timeout, false),
+            (ErrorKind::Limit, false),
+            (ErrorKind::Io, false),
+        ] {
+            let failure = WriteFailure::Rejected(Failure::Encode(Error::new(kind, "stopped")));
+            let stop = refuse_damage(Stop::Failed(failure));
+            assert_eq!(matches!(stop, Stop::Refused(_)), refused, "{kind:?}");
+        }
+    }
 }

@@ -139,6 +139,7 @@
   "crates/coreav-cli/tests/ffmpeg_input_seek.rs": [
     "audio_bearing_input_seek_matches_complete_packets_and_presented_samples",
     "closed_gop_input_seek_witnesses_match_complete_outputs",
+    "input_seek_copies_enable_the_tracks_the_oracle_enables",
     "input_seek_copy_keeps_only_exact_packet_timelines"
   ],
   "crates/coreav-cli/tests/ffmpeg_late_audio.rs": [
@@ -182,6 +183,7 @@
     "unqualified_transport_options_and_sources_preserve_destinations_and_fallback"
   ],
   "crates/coreav-cli/tests/ffmpeg_copied_video.rs": [
+    "an_encoder_failure_beside_copied_video_reaches_the_fallback",
     "copied_video_beside_encoded_audio_keeps_a_movie_timescale_ffmpeg_reads",
     "copied_video_beside_encoded_audio_matches_the_oracle",
     "copied_video_beside_encoded_audio_refuses_what_would_differ",
@@ -194,6 +196,8 @@
     "copies_with_negative_composition_offsets_keep_the_oracle_packet_order",
     "encodes_of_the_first_input_match_the_command_with_it_alone",
     "joins_with_negative_composition_offsets_move_each_file_by_its_own",
+    "outputs_enable_the_tracks_the_oracle_enables",
+    "remux_and_transcode_keep_the_flags_of_the_source",
     "several_inputs_leave_a_pipe_to_the_fallback",
     "several_inputs_refuse_what_would_differ"
   ],
@@ -204,6 +208,7 @@
     "a_short_last_packet_ends_ogg_output_where_it_declares",
     "downmixes_have_the_oracles_level",
     "flac_layouts_opus_does_not_define_are_refused_before_any_output",
+    "flac_speakers_other_than_the_channel_counts_are_refused",
     "late_audio_keeps_its_start_in_ogg",
     "ogg_opus_files_have_the_oracles_structure",
     "ogg_opus_goes_to_standard_output",
@@ -219,15 +224,24 @@
   "crates/coreav-cli/tests/ffmpeg_opus_matroska.rs": [
     "a_language_tag_in_capitals_is_the_stream_language",
     "a_last_packet_of_less_than_half_a_tick_adds_no_time",
+    "a_long_title_displaces_no_other_tag",
     "a_short_last_packet_ends_webm_output_where_it_declares",
     "a_tag_too_large_to_read_is_refused_before_any_output",
     "audio_shorter_than_a_packet_keeps_its_length_and_start",
+    "full_budgets_of_short_and_long_tags_are_written",
+    "invalid_text_counts_at_the_size_it_is_kept_in",
     "last_packets_of_every_length_match_the_oracle",
     "late_audio_keeps_its_start_in_webm",
+    "long_tags_displace_no_other_tag",
+    "long_tags_of_too_many_elements_are_left_out",
     "matroska_audio_output_refuses_what_it_does_not_write",
     "mp4_tags_read_unlike_the_oracle_are_refused_before_any_output",
+    "mp4_text_tags_in_a_track_are_the_streams",
+    "only_outputs_that_keep_long_tags_read_them",
     "opus_alone_in_webm_and_matroska_matches_the_oracle",
+    "tags_over_1_mib_are_kept",
     "tags_past_the_reports_limit_are_refused_before_any_output",
+    "the_last_of_several_mp4_track_names_is_kept",
     "webm_goes_to_standard_output_whole"
   ],
   "crates/coreav-cli/tests/ffmpeg_pcm.rs": [
@@ -237,6 +251,16 @@
     "an_opus_source_ends_where_its_edit_does",
     "pcm_beside_encoded_video_matches_the_pinned_ffmpeg",
     "unmatched_pcm_beside_video_refuses_without_touching_the_destination"
+  ],
+  "crates/coreav-cli/tests/ffmpeg_several_outputs.rs": [
+    "a_failure_leaves_nothing_and_the_fallback_leaves_what_ffmpeg_leaves",
+    "a_file_created_while_the_outputs_are_written_is_kept",
+    "an_input_is_not_an_output",
+    "an_input_that_is_a_pipe_is_left_to_the_fallback",
+    "an_output_with_a_held_name_is_written",
+    "each_output_is_the_file_its_own_command_writes",
+    "files_with_the_held_names_are_kept",
+    "long_names_that_begin_alike_are_written"
   ],
   "crates/coreav-cli/tests/ffmpeg_strict.rs": [
     "strict_experimental_beside_copied_video",
@@ -253,12 +277,30 @@
     "integer_wav_output_matches_complete_pinned_files",
     "wave_wav_stdout_refuses_without_literal_files_and_matches_fallback"
   ],
+  "crates/coreav-cli/tests/ffprobe_edit_lists.rs": [
+    "streams_with_unusual_edit_lists_are_described_as_the_pinned_ffmpeg_describes_them",
+    "an_edit_list_lasts_no_longer_than_the_samples_or_the_media_header",
+    "edits_are_measured_in_seconds_where_the_movie_timescale_is_past_i32",
+    "a_damaged_sample_size_leaves_the_answer_to_the_other_tables",
+    "edits_of_more_pictures_than_a_listing_holds_reorder_as_the_pinned_ffmpeg_says",
+    "a_zero_length_edit_list_has_no_format_duration",
+    "an_edit_list_that_presents_nothing_leaves_the_stream_undecoded",
+    "the_reordering_depth_follows_the_packets_an_edit_list_repeats",
+    "a_pipe_is_answered_as_the_file_is_where_the_effect_of_an_edit_is_not_known",
+    "a_file_redirected_to_standard_input_is_answered_whatever_its_edit_list",
+    "packets_of_later_edits_are_timed_from_the_first_picture_each_one_shows",
+    "packets_of_an_edit_list_last_as_long_as_the_pinned_ffmpeg_says",
+    "an_edit_is_listed_to_the_key_frame_shown_after_its_last_picture",
+    "drawn_edit_lists_that_show_media_are_described_as_the_pinned_ffmpeg_describes_them"
+  ],
   "crates/coreav-cli/tests/ffprobe_field_order.rs": [
     "h264_pictures_state_their_field_order_as_the_pinned_ffmpeg_reads_it",
     "the_first_picture_and_the_container_decide_the_field_order",
     "picture_order_counts_and_timing_messages_give_the_field_order",
     "a_field_names_its_parity_only_where_the_pinned_ffmpeg_says_so",
     "an_edit_list_picks_the_picture_that_gives_the_field_order",
+    "an_edit_list_is_read_from_a_key_frame_decoded_and_shown_by_its_start",
+    "an_edit_list_does_not_reach_into_fragments_for_the_field_order",
     "a_first_slice_past_the_read_limit_gives_no_field_order",
     "cover_pictures_list_the_fields_the_pinned_ffmpeg_lists"
   ],

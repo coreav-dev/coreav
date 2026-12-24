@@ -2,8 +2,9 @@
 """Measure the quality and cost of Opus encoders through the pinned FFmpeg
 (docs/design/opus-quality.md).
 
-    fetch WORK --shard I/N                       download sources (R2 credentials)
-    prepare WORK --oracle-bin DIR --shard I/N    decode them and cut the excerpts
+    fetch WORK --shard I/N [--set SET]           download sources (R2 credentials)
+    prepare WORK --oracle-bin DIR --shard I/N [--set SET]
+                                                 decode them and cut the excerpts
     prepare WORK --oracle-bin DIR --generated    make only the generated excerpts
     score WORK --oracle-bin DIR --visqol DIR --peaq DIR --out FILE
     cost WORK --oracle-bin DIR --out FILE
@@ -13,6 +14,7 @@ Every encoder is a black box: PCM and options in, packets out, decoded by the
 same FFmpeg. Scores are compared at measured packet rates, never at the
 requested ones. The statistics need only the standard library; numpy, boto3
 and ViSQOL's JAX port load in the commands that use them.
+scripts/opus_native_quality.py judges CoreAV's own encoder with the same parts.
 """
 import argparse
 import hashlib
@@ -88,13 +90,15 @@ BARK = (0, 100, 200, 300, 400, 510, 630, 770, 920, 1080, 1270, 1480, 1720, 2000,
 
 
 def run(args, **kwargs):
+    """Runs a program without the storage credentials. Its output can hold
+    what it read of a recording, and the logs are public, so a failure shows
+    the program and its exit status alone."""
     env = {k: v for k, v in os.environ.items() if not k.startswith('R2_')}
     env.update(kwargs.pop('extra_env', {}))
     done = subprocess.run([str(a) for a in args], stdin=subprocess.DEVNULL, capture_output=True, env=env,
                           timeout=kwargs.pop('timeout', 900), **kwargs)
     if done.returncode:
-        raise RuntimeError(f'{Path(str(args[0])).name} exited {done.returncode}: '
-                           f'{done.stderr.decode(errors="replace")[-2000:]}')
+        raise RuntimeError(f'{Path(str(args[0])).name} exited {done.returncode}')
     return done
 
 
@@ -172,12 +176,14 @@ def admitted(verdicts, metric):
 
 # Sources and excerpts
 
-def shard(text):
-    """The labels of one part, generated excerpts included."""
+def shard(text, part=None):
+    """The labels of one part: of one set, or of both with the generated
+    excerpts."""
     index, count = (int(x) for x in text.split('/'))
     if not 1 <= index <= count:
         raise SystemExit('the shard is I/N with I from 1 to N')
-    return [*GENERATED, *SOURCES][index - 1::count]
+    labels = [label for label, (found, _) in SOURCES.items() if found == part] if part else [*GENERATED, *SOURCES]
+    return labels[index - 1::count]
 
 
 def storage(what, action):
@@ -203,9 +209,11 @@ def fetch(args):
     client, names = storage('reading the source names', connect)
     if set(names) != set(SOURCES):
         raise SystemExit('the private source names do not cover the labels')
+    if len(set(names.values())) != len(names):
+        raise SystemExit('the private source names repeat a source')
     folder = args.work / 'originals'
     folder.mkdir(parents=True, exist_ok=True)
-    mine = [label for label in shard(args.shard) if label in SOURCES]
+    mine = [label for label in shard(args.shard, args.set) if label in SOURCES]
     for label in mine:
         storage(f'downloading {label}',
                 lambda: client.download_file(bucket, PREFIX + names[label], str(folder / label)))
@@ -225,6 +233,16 @@ def read_wav(path):
     return data.astype('f8') / 32768
 
 
+def write_wav(path, samples):
+    import numpy
+    import wave
+    with wave.open(str(path), 'wb') as f:
+        f.setnchannels(samples.shape[1])
+        f.setsampwidth(2)
+        f.setframerate(RATE)
+        f.writeframes(numpy.round(samples * 32768).astype('<i2').tobytes())
+
+
 def positions(levels, count=EXCERPTS):
     """Windows nearest to evenly spaced points among those no more than 6 dB
     below the median level, so that fades and silence are not chosen."""
@@ -238,8 +256,6 @@ def positions(levels, count=EXCERPTS):
 
 
 def prepare(args):
-    import numpy
-    import wave
     ffmpeg = test_oracle.require(args.oracle_bin / 'ffmpeg', args.oracle_bin / 'ffprobe').ffmpeg
     folder = args.work / 'excerpts'
     folder.mkdir(parents=True, exist_ok=True)
@@ -248,7 +264,7 @@ def prepare(args):
               for label, graph in GENERATED.items()]
     inputs += [(label, part, kind, ['-i', args.work / 'originals' / label])
                for label, (part, kind) in SOURCES.items()]
-    mine = GENERATED if args.generated else shard(args.shard)
+    mine = GENERATED if args.generated else shard(args.shard, args.set)
     for label, part, kind, source in inputs:
         if label not in mine:
             continue
@@ -265,11 +281,7 @@ def prepare(args):
         for n, window in enumerate(positions(levels)):
             path = folder / f'{label}-{n}.wav'
             cut = samples[window * size:(window + 1) * size]
-            with wave.open(str(path), 'wb') as f:
-                f.setnchannels(cut.shape[1])
-                f.setsampwidth(2)
-                f.setframerate(RATE)
-                f.writeframes(numpy.round(cut * 32768).astype('<i2').tobytes())
+            write_wav(path, cut)
             listing.append(dict(source=label, excerpt=n, set=part, kind=kind, channels=cut.shape[1],
                                 seconds=len(cut) / RATE, file=path.name))
         print('prepared', label, flush=True)
@@ -299,6 +311,16 @@ def aligned(reference, decoded, limit=RATE // 20):
     start, stop = max(0, -lag), min(len(reference), len(decoded) - lag)
     moved[start:stop] = decoded[start + lag:stop + lag]
     return moved, lag
+
+
+def returned(oracle, coded, reference, work):
+    """The decoded file at the reference's time, the lag found, and the same
+    samples as a file."""
+    plain, moved = work / 'decoded.wav', work / 'aligned.wav'
+    run([oracle.ffmpeg, '-nostdin', '-v', 'error', '-y', '-i', coded, '-ar', RATE, '-c:a', 'pcm_s16le', plain])
+    decoded, lag = aligned(reference, read_wav(plain))
+    write_wav(moved, decoded)
+    return decoded, lag, moved
 
 
 def spectrum(samples, size=1024):
@@ -353,19 +375,20 @@ def grade(peaq, reference, decoded, *options):
                        extra_env=dict(GST_PLUGIN_PATH=str(peaq / 'lib/gstreamer-1.0')))
         except subprocess.TimeoutExpired:
             continue
-        return float(re.search(rb'Objective Difference Grade: (-?[\d.]+)', done.stdout).group(1)), stalls
+        found = re.search(rb'Objective Difference Grade: (-?[\d.]+)', done.stdout)
+        if not found:
+            raise RuntimeError('GstPEAQ gave no number')
+        return float(found.group(1)), stalls
     raise RuntimeError(f'GstPEAQ stalled {PEAQ_TRIES} times on one input')
 
 
 def score(args):
-    import numpy
-    import wave
     sys.path.insert(0, str(args.visqol))
     import visqol_jax
     oracle = test_oracle.require(args.oracle_bin / 'ffmpeg', args.oracle_bin / 'ffprobe')
     listing = json.loads((args.work / 'excerpts.json').read_text(encoding='utf-8'))
     cells = []
-    coded, plain, moved_file = (args.work / name for name in ('coded.mka', 'decoded.wav', 'aligned.wav'))
+    coded = args.work / 'coded.mka'
     for item in listing:
         path = args.work / 'excerpts' / item['file']
         reference = read_wav(path)
@@ -375,13 +398,7 @@ def score(args):
                 size, count, celt = packets(json.loads(run(
                     [oracle.ffprobe, '-v', 'error', '-show_entries', 'packet=size,data', '-show_data', '-of', 'json',
                      coded]).stdout))
-                run([oracle.ffmpeg, '-nostdin', '-v', 'error', '-y', '-i', coded, '-ar', RATE, '-c:a', 'pcm_s16le', plain])
-                decoded, lag = aligned(reference, read_wav(plain))
-                with wave.open(str(moved_file), 'wb') as f:
-                    f.setnchannels(decoded.shape[1])
-                    f.setsampwidth(2)
-                    f.setframerate(RATE)
-                    f.writeframes(numpy.round(decoded * 32768).astype('<i2').tobytes())
+                decoded, lag, moved_file = returned(oracle, coded, reference, args.work)
                 basic, stalls = grade(args.peaq, path, moved_file)
                 advanced, more = grade(args.peaq, path, moved_file, '--advanced')
                 heard = visqol_jax.visqol_audio(reference.mean(1), decoded.mean(1), sample_rate=RATE)
@@ -496,11 +513,9 @@ def summary(cells, rows):
     return verdicts, '\n'.join(out)
 
 
-def roster(excerpts, cells, rows, generated):
-    """Refuse results that are not exactly the prepared excerpts' cells and
-    costs, each once, or that miss a source or move one to another set or
-    kind."""
-    known = {label: ('generated', 'transient') for label in GENERATED} | ({} if generated else SOURCES)
+def complete(excerpts, known):
+    """Refuse prepared excerpts that miss a source of `known` or move one to
+    another set or kind."""
     planned = {(e['source'], e['excerpt']): e for e in excerpts}
     sources = {e['source']: [] for e in excerpts}
     for source, n in planned:
@@ -511,6 +526,12 @@ def roster(excerpts, cells, rows, generated):
     moved = sorted({e['source'] for e in excerpts if (e['set'], e['kind']) != known[e['source']]})
     if moved:
         raise SystemExit(f'the prepared excerpts change the set or kind of {moved}')
+
+
+def roster(excerpts, cells, rows, generated):
+    """Refuse results that are not exactly the prepared excerpts' cells and
+    costs, each once."""
+    complete(excerpts, {label: ('generated', 'transient') for label in GENERATED} | ({} if generated else SOURCES))
 
     def key(row, *more):
         return tuple(row[k] for k in ('source', 'set', 'kind', 'channels', 'arm', *more))
@@ -551,6 +572,7 @@ def main():
             command.add_argument('--generated', action='store_true', help='only the generated excerpts')
         if name in ('fetch', 'prepare'):
             command.add_argument('--shard', default='1/1')
+            command.add_argument('--set', choices=('tuning', 'check'), help='the sources of one set only')
         else:
             command.add_argument('--out', type=Path, required=True)
         if name == 'score':

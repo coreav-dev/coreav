@@ -122,7 +122,11 @@ The packet times, end trimming, stream fields, titles and tags that `ffprobe` re
 
 Audio shorter than 13.5 ms keeps its length, where FFmpeg's file plays 13.5 ms.
 
-Source dispositions other than the default one, tag names that end in a language (`title-eng`), and the options listed under [Ogg Opus output](#ogg-opus-output) are not native. Without `-map_metadata -1`, neither are source tags over 1 MiB, nested Matroska tags that take more than 16 MiB, MP4 tags stored inside a track, or MP4 tags with several values.
+Source dispositions other than the default one, tag names that end in a language (`title-eng`), and the options listed under [Ogg Opus output](#ogg-opus-output) are not native. Without `-map_metadata -1`, neither are source tags past the [size limit](#large-source-tags), nested Matroska tags that take more than 16 MiB, MP4 tags with several values, or a text tag stored twice in one MP4 track.
+
+### Large source tags
+
+An encode of audio alone to Ogg, MP3, WebM or Matroska keeps source tags over 1 MiB, such as long lyrics or a transcript. Together they can take 16 MiB. A Matroska file usually stores all its tags in one element, and then the limit applies to all of them once they pass 1 MiB. Ogg and MP3 output leaves out tags past the limit; WebM and Matroska output is not native for such a source. Matroska titles share the limit, and a file with a title past it fails in all four outputs. Cover pictures do not count.
 
 ### MP3 output
 
@@ -138,6 +142,18 @@ CoreAV preserves the source's presented sample count. The pinned FFmpeg adds sam
 coreav ffmpeg -i input.mp4 -c:a libmp3lame -b:a 128k output.mp4
 coreav ffmpeg -i input.mp4 -vn -c:a libmp3lame output.mp4
 ```
+
+### Several outputs
+
+A command line can write one or more inputs to several files, each with its own options before its name:
+
+```sh
+coreav ffmpeg -i input.mp4 -c:a aac output.mp4 -c copy output.mkv
+```
+
+Each output is the file its own command would write, so every one must be native by itself; otherwise the whole command goes to `ffmpeg`. All outputs are checked before any is written, and they are moved into place together at the end. If anything fails, no output is changed, and the whole command goes to `ffmpeg`, or is refused with exit status 4 in strict-safe mode. Standard input, pipes, raw PCM input, standard output, images, raw video and segments are not native with several outputs.
+
+CoreAV writes the outputs one after another. Two encodes take as long as two separate commands, and longer than one `ffmpeg` command, which decodes the input once and encodes both together.
 
 ### Audio length
 

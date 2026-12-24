@@ -28,6 +28,10 @@ pub struct Tag {
     pub attachment_uids: Vec<u64>,
     /// The `SimpleTag` children, in stored order.
     pub simple_tags: Vec<SimpleTag>,
+    /// The element was read only because
+    /// [`Limits::max_large_tag_bytes`](crate::Limits::max_large_tag_bytes)
+    /// had room for it.
+    pub large: bool,
 }
 
 impl Tag {
@@ -105,19 +109,28 @@ pub struct Chapter {
 
 /// What reading metadata retained, in bytes: its strings, and a fixed
 /// charge for each element kept.
-pub(crate) struct Retained(pub(crate) u64);
+#[derive(Default)]
+pub(crate) struct Retained {
+    pub(crate) bytes: u64,
+    /// What the strings take beyond their stored size, as each invalid byte
+    /// becomes a replacement character of three.
+    pub(crate) growth: u64,
+}
 
 /// What one `SimpleTag` or `ChapterAtom` kept costs besides its strings.
-const ELEMENT_CHARGE: u64 = 128;
+pub(crate) const ELEMENT_CHARGE: u64 = 128;
 
 impl Retained {
     fn string(&mut self, data: &[u8]) -> String {
-        self.0 = self.0.saturating_add(data.len() as u64);
-        ebml::string(data)
+        let text = ebml::string(data);
+        self.bytes = self.bytes.saturating_add(data.len() as u64);
+        let growth = text.len().saturating_sub(data.len());
+        self.growth = self.growth.saturating_add(growth as u64);
+        text
     }
 
     fn element(&mut self) {
-        self.0 = self.0.saturating_add(ELEMENT_CHARGE);
+        self.bytes = self.bytes.saturating_add(ELEMENT_CHARGE);
     }
 }
 
@@ -299,7 +312,7 @@ mod tests {
             0x67, 0xC8, 0x84, 0x45, 0xA3, 0x81, b'C', // nested
         ];
         let counter = Counter::new(100);
-        let mut retained = Retained(0);
+        let mut retained = Retained::default();
         let tag = parse_tag(&data, 0, 8, &counter, &mut retained).unwrap();
         assert_eq!(tag.track_uids, vec![5]);
         assert!(!tag.global());
@@ -309,7 +322,7 @@ mod tests {
         assert!(simple.default);
         assert!(!simple.default_stored);
         assert_eq!(simple.children[0].name, "C");
-        assert_eq!(retained.0, 3 + 2 * ELEMENT_CHARGE);
+        assert_eq!(retained.bytes, 3 + 2 * ELEMENT_CHARGE);
     }
 
     #[test]
@@ -323,7 +336,7 @@ mod tests {
             0x80, 0x83, 0x85, 0x81, b'x', // ChapterDisplay
         ];
         let counter = Counter::new(100);
-        let mut retained = Retained(0);
+        let mut retained = Retained::default();
         let edition = parse_edition(&data, 0, 8, &counter, &mut retained).unwrap();
         let chapter = &edition.chapters[0];
         assert_eq!(chapter.uid, Some(7));
