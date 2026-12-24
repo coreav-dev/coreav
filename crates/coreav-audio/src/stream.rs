@@ -935,7 +935,9 @@ impl<'scope> Stream<'scope> {
     /// many samples, and only on the caller's thread, whose decoder
     /// [`Stream::skip`] sets. A sink that wants the start gets every
     /// packet decoded, so that damage before an edit's start is reported.
-    pub(crate) fn skippable(&self) -> Option<u64> {
+    /// Also the samples per channel of each: one whose stated duration is
+    /// another length must be decoded, since damage gives it that length.
+    pub(crate) fn skippable(&self) -> Option<(u64, u64)> {
         if self.out.wanted.start == 0 {
             return None;
         }
@@ -943,7 +945,8 @@ impl<'scope> Stream<'scope> {
             .worker
             .packet_frames()
             .filter(|_| self.pool.is_none())?;
-        self.media_sample(self.out.wanted.start)?.checked_div(frame)
+        let count = self.media_sample(self.out.wanted.start)?;
+        Some((count.checked_div(frame)?, frame))
     }
 
     /// Accounts for `count` packets of [`Stream::skippable`] left out, the

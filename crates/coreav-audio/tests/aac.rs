@@ -271,7 +271,13 @@ fn esds(object_type: u8, specific: Option<&[u8]>, truncated: bool) -> Vec<u8> {
 /// An M4A file of stereo 44.1 kHz `frames` whose `mp4a` sample entry
 /// carries the `esds` payload `esds`.
 fn mp4(esds: &[u8], frames: &[Vec<u8>]) -> Vec<u8> {
+    timed_mp4(esds, frames, &vec![1024; frames.len()])
+}
+
+/// [`mp4`], with the duration its table states for each frame.
+fn timed_mp4(esds: &[u8], frames: &[Vec<u8>], durations: &[u32]) -> Vec<u8> {
     let count = frames.len() as u32;
+    let total = durations.iter().sum::<u32>();
     let ftyp = bx(b"ftyp", b"M4A \0\0\0\0isom");
     let mdat = bx(b"mdat", &frames.concat());
     let offset = (ftyp.len() + 8) as u32;
@@ -281,7 +287,7 @@ fn mp4(esds: &[u8], frames: &[Vec<u8>]) -> Vec<u8> {
         .collect();
     let mut mvhd = vec![0u8; 12];
     mvhd.extend_from_slice(&44_100u32.to_be_bytes());
-    mvhd.extend_from_slice(&(count * 1024).to_be_bytes());
+    mvhd.extend_from_slice(&total.to_be_bytes());
     mvhd.extend_from_slice(&[0, 1, 0, 0, 1, 0]);
     mvhd.extend_from_slice(&[0; 10]);
     mvhd.extend_from_slice(&matrix);
@@ -291,14 +297,14 @@ fn mp4(esds: &[u8], frames: &[Vec<u8>]) -> Vec<u8> {
     tkhd.extend_from_slice(&[0; 8]);
     tkhd.extend_from_slice(&1u32.to_be_bytes());
     tkhd.extend_from_slice(&[0; 4]);
-    tkhd.extend_from_slice(&(count * 1024).to_be_bytes());
+    tkhd.extend_from_slice(&total.to_be_bytes());
     tkhd.extend_from_slice(&[0; 8]);
     tkhd.extend_from_slice(&[0, 0, 0, 0, 0x01, 0x00, 0, 0]);
     tkhd.extend_from_slice(&matrix);
     tkhd.extend_from_slice(&[0; 8]);
     let mut mdhd = vec![0u8; 12];
     mdhd.extend_from_slice(&44_100u32.to_be_bytes());
-    mdhd.extend_from_slice(&(count * 1024).to_be_bytes());
+    mdhd.extend_from_slice(&total.to_be_bytes());
     mdhd.extend_from_slice(&[0x55, 0xC4, 0, 0]);
     let mut hdlr = vec![0u8; 8];
     hdlr.extend_from_slice(b"soun");
@@ -313,9 +319,12 @@ fn mp4(esds: &[u8], frames: &[Vec<u8>]) -> Vec<u8> {
     entry.extend(bx(b"esds", esds));
     let mut stsd = vec![0, 0, 0, 0, 0, 0, 0, 1];
     stsd.extend(bx(b"mp4a", &entry));
-    let mut stts = vec![0, 0, 0, 0, 0, 0, 0, 1];
+    let mut stts = vec![0; 4];
     stts.extend_from_slice(&count.to_be_bytes());
-    stts.extend_from_slice(&1024u32.to_be_bytes());
+    for duration in durations {
+        stts.extend_from_slice(&1u32.to_be_bytes());
+        stts.extend_from_slice(&duration.to_be_bytes());
+    }
     let mut stsc = vec![0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1];
     stsc.extend_from_slice(&count.to_be_bytes());
     stsc.extend_from_slice(&1u32.to_be_bytes());
@@ -503,6 +512,40 @@ fn a_part_after_a_gap_in_a_coupling_channel_is_that_part_of_the_whole() {
         decode(SliceSource::new(&file), &options, &limits, &mut sink).unwrap();
         let (from, to) = (first as usize * 4096, last as usize * 4096);
         assert!(sink.bytes == whole[from..to], "packets {first} to {last}");
+    }
+}
+
+/// A damaged packet lasts as long as the table states, so one before the part
+/// moves it: by more than a frame, by less, or by nothing.
+#[test]
+fn a_part_after_damage_of_another_length_is_that_part_of_the_whole() {
+    let mut frames = stream(60, 2, 13);
+    let mut durations = vec![1024; 60];
+    for (damaged, duration) in [(0, 3000), (12, 45_056), (25, 1), (26, 0), (40, 1024)] {
+        frames[damaged].truncate(3);
+        durations[damaged] = duration;
+    }
+    durations[33] = 500;
+    let info = esds(0x40, Some(&config(2, 2)), false);
+    let limits = Limits::default();
+    for from in [0, 1, 13] {
+        let file = timed_mp4(&info, &frames[from..], &durations[from..]);
+        let (summary, whole) = decode_with(&file, 1, &limits).unwrap();
+        for start in (1..summary.samples).step_by(701) {
+            let wanted = start..(start + 1500).min(summary.samples);
+            let mut sink = Keep {
+                wanted: Some(wanted.clone()),
+                ..Keep::default()
+            };
+            let options = Options {
+                threads: 1,
+                format: SampleFormat::F32,
+                ..Options::default()
+            };
+            decode(SliceSource::new(&file), &options, &limits, &mut sink).unwrap();
+            let bytes = wanted.start as usize * 8..wanted.end as usize * 8;
+            assert!(sink.bytes == whole[bytes], "{wanted:?} from {from}");
+        }
     }
 }
 

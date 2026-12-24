@@ -187,8 +187,7 @@ for 1, 2, 3, 8 threads and one per CPU, for FLAC and for MP3).
 A sink can ask for part of the output (`Sink::wanted`, a range of samples per
 channel, asked once the output's rate is known). It gets the samples a decode
 of the whole stream writes there, bit for bit, on any number of threads and
-with any conversion. The one exception is damage in packets that are passed
-over, below.
+with any conversion.
 
 What is outside the range is left undecoded only where that cannot change the
 samples inside it, on one thread, without a conversion, and when the output is
@@ -199,27 +198,28 @@ one span of the media (no edit list, or one media edit):
 - **Before the range**: packets of an AAC track in MP4 are passed over by
   their entries in the sample tables. Every packet decodes to as many samples,
   so the packet that holds the first wanted sample is known without reading
-  the others, and it needs the state of one packet before it ("Threads"). That
-  one is decoded and dropped. Noise bands keep their values, since they depend
-  on the packet's position in the stream. An independently switched coupling
-  channel can need more: when the packet before does not have it, its overlap
-  is the one of the last packet that did (below). `Decoder::pass_over` makes
-  the decoder report the first wanted packet that needs such an overlap
-  instead of decoding it. The packets from the track's first on are then
-  decoded and dropped, which sets the exact state, and the packet is decoded
-  again.
+  the others. It needs the state of one packet before it ("Threads"), which is
+  decoded and dropped. Noise bands keep their values, since they depend on the
+  packet's position in the stream.
+  - A damaged packet lasts as long as its entry states, and only decoding
+    shows the damage. So only packets whose entries state one frame are passed
+    over, and from the first that states another duration on, every packet is
+    decoded. A track whose timescale cannot state a frame, such as 1,000 at
+    44.1 kHz, is therefore decoded from its start.
+  - An independently switched coupling channel can need more than one packet:
+    when the packet before does not have it, its overlap is the one of the
+    last packet that did (below). `Decoder::pass_over` makes the decoder
+    report the first wanted packet that needs such an overlap instead of
+    decoding it. The packets from the track's first on are then decoded and
+    dropped, which sets the exact state, and the packet is decoded again.
 - FLAC, MP3 and Opus packets before the range are decoded: their sample counts
   are only in the packets, and an MP3 frame's state can reach back further than
   a bounded number of packets. Matroska tracks are decoded whole.
 
 Damage in a packet that is not decoded is not reported and does not count
 towards `max_decode_errors`, nor does damage in the packet decoded only for its
-overlap. A packet passed over counts as one frame of samples. A whole decode
-gives a damaged packet the duration the container states, which can differ from
-a frame when the track's timescale is not its sample rate: the samples after it
-then lie elsewhere than in a whole decode, where they lie in the undamaged
-stream. A sink that wants the output's first sample gets every packet before it
-decoded, so damage there is reported as before.
+overlap. A sink that wants the output's first sample gets every packet before
+it decoded, so damage there is reported as before.
 
 A sink sees nothing while the samples before its range are decoded. A caller
 with a time limit checks it in the source's reads too, as the audio encode does.

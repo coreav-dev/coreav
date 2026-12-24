@@ -198,8 +198,7 @@ pub trait Sink {
     fn write(&mut self, samples: &[u8]) -> Result<(), Error>;
     /// The samples per channel of the output the sink takes, asked once
     /// after [`Sink::start`]: the others are not written, and are not
-    /// decoded where that cannot change the ones that are. Only damaged
-    /// packets among them can move the ones written
+    /// decoded where that cannot change the ones that are
     /// (`docs/design/audio-decode.md`, "Part of a stream").
     fn wanted(&self) -> Range<u64> {
         0..u64::MAX
@@ -487,9 +486,21 @@ fn decode_mp4<'scope, 'env, S: Source>(
     }
     stream.sink_started(sink)?;
     let mut next = first;
-    if let Some(skipped) = stream.skippable() {
+    let end = stream.end;
+    // The packet's start in samples from the first packet, compared exactly:
+    // (dts - first) × rate ≥ end × timescale.
+    let past_end = |packet: &mp4::Packet| {
+        let since = u128::try_from(i128::from(packet.dts) - i128::from(first_dts)).unwrap_or(0);
+        end.is_some_and(|end| {
+            since.saturating_mul(u128::from(rate))
+                >= u128::from(end).saturating_mul(u128::from(timescale))
+        })
+    };
+    let duration = |packet: &mp4::Packet| scale(u64::from(packet.duration), rate, timescale);
+    if let Some((count, frame)) = stream.skippable() {
         next = skip_mp4(
-            skipped,
+            count,
+            |packet| duration(packet) == frame && !past_end(packet),
             next,
             &mut packets,
             &mut data,
@@ -503,18 +514,10 @@ fn decode_mp4<'scope, 'env, S: Source>(
         if stream.done() {
             break;
         }
-        // The packet's start in samples from the first packet, compared
-        // exactly: (dts - first) × rate ≥ end × timescale.
-        let since = u128::try_from(i128::from(packet.dts) - i128::from(first_dts)).unwrap_or(0);
-        if !stream.reframed()
-            && stream.end.is_some_and(|end| {
-                since.saturating_mul(u128::from(rate))
-                    >= u128::from(end).saturating_mul(u128::from(timescale))
-            })
-        {
+        if !stream.reframed() && past_end(&packet) {
             break;
         }
-        let duration = scale(u64::from(packet.duration), rate, timescale);
+        let duration = duration(&packet);
         let following = next_mp4(&mut packets, &mut after, limits);
         let mut trim = Trim::default();
         if options.trim_last_packet && matches!(following, Ok(None)) && packet.duration != 0 {
@@ -711,58 +714,52 @@ pub(crate) fn part(at: u64, count: u64, wanted: &Range<u64>) -> (u64, u64) {
     (first - at, last.saturating_sub(first))
 }
 
-/// Skips the first `count` packets, which end before the first sample the
-/// sink wants: `first`, whose bytes are in `data`, and the ones after it.
-/// Only the last of them is read, for what the next one takes from it.
-/// Returns the packet after them, its bytes in `data`.
+/// Skips up to `count` packets, which end before the first sample the sink
+/// wants: `next`, whose bytes are in `data`, and the ones after it, up to the
+/// first that is not `whole`. Only the last of them is read, for what the
+/// packet after it takes from it. Returns that packet, its bytes in `data`.
+#[allow(clippy::too_many_arguments)]
 fn skip_mp4<S: Source>(
     count: u64,
-    first: Option<mp4::Packet>,
+    whole: impl Fn(&mp4::Packet) -> bool,
+    mut next: Option<mp4::Packet>,
     packets: &mut mp4::Packets<'_, S>,
     data: &mut Vec<u8>,
     limits: &Limits,
     stream: &mut Stream<'_>,
     sink: &mut dyn Sink,
 ) -> Result<Option<mp4::Packet>, Error> {
-    if first.is_none() || count == 0 {
-        return Ok(first);
-    }
-    let mut passed = 1;
-    while passed + 1 < count {
-        match packets.next() {
-            Some(Ok(_)) => passed += 1,
-            Some(Err(error)) => {
+    let mut last = None;
+    let mut passed = 0;
+    while let Some(packet) = next.filter(|packet| passed < count && whole(packet)) {
+        last = Some(packet);
+        passed += 1;
+        next = match packets.next().transpose() {
+            Ok(next) => next,
+            Err(error) => {
                 stream.skip(passed, None, sink)?;
                 stream.demux_error(error.into())?;
                 return Ok(None);
             }
-            None => {
-                stream.skip(passed, None, sink)?;
-                return Ok(None);
-            }
-        }
+        };
     }
-    let mut next = || next_mp4(packets, data, limits);
-    let last = if passed < count { next() } else { Ok(first) };
-    match last {
-        Ok(Some(_)) => stream.skip(count, Some(data), sink)?,
-        Ok(None) => {
-            stream.skip(passed, None, sink)?;
-            return Ok(None);
-        }
-        Err(error) => {
-            stream.skip(passed, None, sink)?;
-            stream.demux_error(error)?;
-            return Ok(None);
-        }
+    let (Some(last), Some(packet)) = (last, next) else {
+        stream.skip(passed, None, sink)?;
+        return Ok(next);
+    };
+    if passed > 1
+        && let Err(error) = read_mp4(packets, &last, data, limits)
+    {
+        stream.skip(passed - 1, None, sink)?;
+        stream.demux_error(error)?;
+        return Ok(None);
     }
-    match next_mp4(packets, data, limits) {
-        Ok(next) => Ok(next),
-        Err(error) => {
-            stream.demux_error(error)?;
-            Ok(None)
-        }
+    stream.skip(passed, Some(data), sink)?;
+    if let Err(error) = read_mp4(packets, &packet, data, limits) {
+        stream.demux_error(error)?;
+        return Ok(None);
     }
+    Ok(Some(packet))
 }
 
 /// Reads the next packet of the track into `data`.
@@ -775,13 +772,24 @@ fn next_mp4<S: Source>(
         return Ok(None);
     };
     let packet = packet?;
+    read_mp4(packets, &packet, data, limits)?;
+    Ok(Some(packet))
+}
+
+/// Reads `packet`'s bytes into `data`.
+fn read_mp4<S: Source>(
+    packets: &mut mp4::Packets<'_, S>,
+    packet: &mp4::Packet,
+    data: &mut Vec<u8>,
+    limits: &Limits,
+) -> Result<(), Error> {
     if u64::from(packet.size) > limits.max_packet_bytes {
         return Err(Error::LimitExceeded(LimitKind::PacketBytes));
     }
     data.clear();
     data.resize(packet.size as usize, 0);
     packets.source_mut().read_exact_at(packet.offset, data)?;
-    Ok(Some(packet))
+    Ok(())
 }
 
 /// Reads the next packet of track `track` into `data`, the stripped header
