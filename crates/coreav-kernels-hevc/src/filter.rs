@@ -22,52 +22,43 @@ impl BoundaryStrength {
     }
 }
 
+/// Table 8-12 by Q, without the bit depth scale.
+static BETA: [u8; 52] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+    20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62, 64,
+];
+
+/// Table 8-12 by Q, without the bit depth scale.
+static TC: [u8; 54] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3,
+    3, 3, 3, 4, 4, 4, 5, 5, 6, 6, 7, 8, 9, 10, 11, 13, 14, 16, 18, 20, 22, 24,
+];
+
+#[inline]
 pub(super) fn thresholds(
     depth: BitDepth,
     qp: i32,
     offsets: [i32; 2],
     strength: BoundaryStrength,
 ) -> Result<(i32, i32), Error> {
-    if !(-6 * (i32::from(depth.bits()) - 8)..=51).contains(&qp)
-        || offsets.into_iter().any(|v| !(-6..=6).contains(&v))
-    {
+    let [beta_offset, tc_offset] = offsets;
+    let bits = depth.bits() - 8;
+    let valid = |offset: i32| (offset + 6) as u32 <= 12;
+    if !(-6 * i32::from(bits)..=51).contains(&qp) || !valid(beta_offset) || !valid(tc_offset) {
         return Err(Error::Qp);
     }
-    let index = (qp + 2 * offsets[0]).clamp(0, 51);
-    let beta = match index {
-        0..=15 => 0,
-        16..=28 => index - 10,
-        _ => 2 * index - 38,
-    };
-    let scale = 1 << (depth.bits() - 8);
+    let index = (qp + 2 * beta_offset).clamp(0, 51) as usize;
+    let beta = BETA.get(index).map_or(0, |&beta| i32::from(beta));
     Ok((
-        beta * scale,
-        tc(qp + 2 * (i32::from(strength.value()) - 1) + 2 * offsets[1]) * scale,
+        beta << bits,
+        tc(qp + 2 * (i32::from(strength.value()) - 1) + 2 * tc_offset) << bits,
     ))
 }
 
+#[inline]
 pub(super) fn tc(index: i32) -> i32 {
-    match index.clamp(0, 53) {
-        0..=17 => 0,
-        18..=26 => 1,
-        27..=30 => 2,
-        31..=34 => 3,
-        35..=37 => 4,
-        38..=39 => 5,
-        40..=41 => 6,
-        42 => 7,
-        43 => 8,
-        44 => 9,
-        45 => 10,
-        46 => 11,
-        47 => 13,
-        48 => 14,
-        49 => 16,
-        50 => 18,
-        51 => 20,
-        52 => 22,
-        _ => 24,
-    }
+    TC.get(index.clamp(0, 53) as usize)
+        .map_or(0, |&tc| i32::from(tc))
 }
 
 pub(super) fn curvature(line: [u16; 8]) -> [i32; 2] {
@@ -1477,6 +1468,69 @@ mod tests {
                     thresholds(depth, qp, [0; 2], BoundaryStrength::Two)?,
                     (beta * scale, two * scale)
                 );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn thresholds_match_table_8_12_at_every_index_and_refuse_wider_inputs() -> Result<(), Error> {
+        let beta = |q: i32| match q {
+            ..=15 => 0,
+            16..=28 => q - 10,
+            _ => 2 * q - 38,
+        };
+        let first_q = [
+            (18, 1),
+            (27, 2),
+            (31, 3),
+            (35, 4),
+            (38, 5),
+            (40, 6),
+            (42, 7),
+            (43, 8),
+            (44, 9),
+            (45, 10),
+            (46, 11),
+            (47, 13),
+            (48, 14),
+            (49, 16),
+            (50, 18),
+            (51, 20),
+            (52, 22),
+            (53, 24),
+        ];
+        let tc = |q: i32| {
+            first_q
+                .iter()
+                .rev()
+                .find(|(first, _)| *first <= q)
+                .map_or(0, |&(_, value)| value)
+        };
+        for bits in [8, 10] {
+            let depth = BitDepth::new(bits)?;
+            let scale = 1 << (bits - 8);
+            let lowest = -6 * (i32::from(bits) - 8);
+            for strength in [BoundaryStrength::One, BoundaryStrength::Two] {
+                let extra = 2 * (i32::from(strength.value()) - 1);
+                for qp in lowest - 1..=52 {
+                    for beta_offset in -7..=7 {
+                        for tc_offset in -7..=7 {
+                            let valid = (lowest..=51).contains(&qp)
+                                && (-6..=6).contains(&beta_offset)
+                                && (-6..=6).contains(&tc_offset);
+                            let expected = (
+                                beta((qp + 2 * beta_offset).clamp(0, 51)) * scale,
+                                tc((qp + extra + 2 * tc_offset).clamp(0, 53)) * scale,
+                            );
+                            assert_eq!(
+                                thresholds(depth, qp, [beta_offset, tc_offset], strength),
+                                if valid { Ok(expected) } else { Err(Error::Qp) },
+                                "{bits} {qp} {beta_offset} {tc_offset}"
+                            );
+                        }
+                    }
+                }
             }
         }
         Ok(())
