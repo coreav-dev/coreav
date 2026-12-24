@@ -502,8 +502,9 @@ the stream's start, where the timeline says there is silence.
 ### Downmixing (`mix.rs`)
 
 To one or two channels, from the stream's speaker positions (the WAV
-channel mask the stream reports: FLAC's default layouts, MP3's mono or
-stereo):
+channel mask the stream reports: the one a FLAC stream of more than two
+channels states in `WAVEFORMATEXTENSIBLE_CHANNEL_MASK` when it names every
+channel, RFC 9639 8.6.2, else FLAC's default layouts; MP3's mono or stereo):
 
 - **Gains**: ITU-R BS.775-4, Annex 4, Table 2 for 3/2 sources (stereo: L
   + 0.7071 C + 0.7071 Ls; mono: 0.7071 L + 0.7071 R + C + 0.5 Ls + 0.5 Rs)

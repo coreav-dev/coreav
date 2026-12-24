@@ -11,14 +11,17 @@ use coreav_isobmff::{BufferedSource, FileSource, Parsed, Rational, Source, parse
 use coreav_thumbnail::ThumbnailOptions;
 use coreav_transcode::PixelFormat;
 use coreav_transcode::aac;
+use coreav_transcode::audio::{Application, Bandwidth, OpusOptions, Vbr};
 use coreav_transcode::encoder::{MAX_BITRATE, MAX_THREADS, PRESETS};
 use coreav_transcode::mp3;
-use coreav_worker::opus::{MAX_BITRATE as MAX_OPUS_BITRATE, MIN_BITRATE};
+use coreav_worker::opus::{MIN_BITRATE, SAMPLE_RATES, max_bitrate};
 
 use super::args::{AudioEncoder, Codec, Command, Encoding};
 use super::{NotNative, Refusal, Stop, TranscodeJob};
 use crate::error::Failure;
 use crate::fallback::Reason;
+use crate::ffprobe::Stream;
+use crate::ffprobe::model::{Unit, Value};
 use crate::output::{self, WriteFailure};
 use crate::strict_safe::{Encoder, StrictSafe};
 use crate::transcode::{self, Request};
@@ -67,6 +70,128 @@ pub(super) fn bits(text: &str) -> Option<u128> {
     let digits: u128 = format!("{whole}{fraction}").parse().ok()?;
     let ten = 10u128.checked_pow(u32::try_from(fraction.len()).ok()?)?;
     Some(digits.checked_mul(scale)? / ten)
+}
+
+const WHOLE: &str = "it must be a number that a 32-bit integer holds";
+
+/// An option's number in `ffmpeg`'s syntax: a decimal, with an exponent or an
+/// SI suffix `k`, `M` or `G`. Its expressions are left out.
+fn number(text: &str) -> Option<f64> {
+    let (digits, scale) = match text.char_indices().last()? {
+        (i, 'k' | 'K') => (text.get(..i)?, 1e3),
+        (i, 'M') => (text.get(..i)?, 1e6),
+        (i, 'G') => (text.get(..i)?, 1e9),
+        _ => (text, 1.0),
+    };
+    let plain = |b: u8| b.is_ascii_digit() || matches!(b, b'.' | b'+' | b'-' | b'e' | b'E');
+    let number = digits.bytes().all(plain).then(|| digits.parse::<f64>())?;
+    number.ok().map(|n| n * scale).filter(|n| n.is_finite())
+}
+
+/// The libopus settings of `command` for the stream `source`, read as
+/// `ffmpeg` reads them: without `-ar` the encoder's rate nearest the
+/// source's, the higher of two as near.
+pub fn opus_options(command: &Command, source: &Stream) -> Result<OpusOptions, Refusal> {
+    let entry = |name: &str| source.entries.iter().find(|(key, _)| *key == name);
+    let rate = match entry("sample_rate") {
+        Some((_, Value::Unit(rate, Unit::Hertz))) => u32::try_from(*rate).ok(),
+        _ => None,
+    };
+    let nearest = rate.and_then(|rate| {
+        let mut rates = SAMPLE_RATES;
+        rates.reverse();
+        rates.into_iter().min_by_key(|r| r.abs_diff(rate))
+    });
+    let mut options = OpusOptions {
+        sample_rate: command.sample_rate.or(nearest),
+        channels: command.channels,
+        sixteen_bit: matches!(entry("sample_fmt"), Some((_, Value::Str(f))) if f == "s16"),
+        surround: true,
+        ..OpusOptions::default()
+    };
+    // A mono source keeps CoreAV's own limit of 510,000 (RFC 6716 section
+    // 2.1.1); `ffmpeg` takes 256,000 a channel.
+    let mixed = command.channels == Some(1)
+        && matches!(entry("channels"), Some((_, Value::Int(channels))) if *channels > 1);
+    if let Some(text) = command.encoding.audio_bitrate.as_ref().filter(|_| mixed)
+        && bits(text).is_some_and(|bits| bits > 256_000)
+    {
+        return Err(refused("-b:a", text, "mono Opus takes at most 256k"));
+    }
+    for name in super::args::OPUS_OPTIONS {
+        // `ffmpeg` reads only the last of a repeated option.
+        let given = &command.encoding.opus;
+        let Some((_, text)) = given.iter().rev().find(|(option, _)| *option == name) else {
+            continue;
+        };
+        let bad = |why: &str| refused(name, text, why);
+        // The bounds apply before the rounding.
+        let whole = |low: i32, high: i32| {
+            number(text)
+                .filter(|n| (f64::from(low)..=f64::from(high)).contains(n))
+                .map(|n| n.round_ties_even() as i32)
+        };
+        match name {
+            "-vbr" => {
+                options.vbr = match (text.as_str(), whole(0, 2)) {
+                    ("off", _) | (_, Some(0)) => Vbr::Off,
+                    ("on", _) | (_, Some(1)) => Vbr::On,
+                    ("constrained", _) | (_, Some(2)) => Vbr::Constrained,
+                    _ => return Err(bad("it must be off, on or constrained")),
+                }
+            }
+            "-application" => {
+                options.application = match (text.as_str(), whole(2_048, 2_051)) {
+                    ("voip", _) | (_, Some(2_048)) => Application::Voip,
+                    ("audio", _) | (_, Some(2_049)) => Application::Audio,
+                    ("lowdelay", _) | (_, Some(2_051)) => Application::LowDelay,
+                    _ => return Err(bad("it must be voip, audio or lowdelay")),
+                }
+            }
+            "-frame_duration" => {
+                // `ffmpeg` keeps the duration in single precision and drops
+                // the fraction of a sample.
+                options.frame_samples = number(text)
+                    .filter(|n| (2.5..=120.0).contains(n))
+                    .map(|n| (n as f32 * 48.0) as u32)
+                    .filter(|samples| coreav_worker::opus::FRAME_SIZES.contains(samples))
+                    .ok_or_else(|| {
+                        bad("it must be one of 2.5, 5, 10, 20, 40, 60, 80, 100 or 120")
+                    })?;
+            }
+            "-compression_level" => {
+                let level = whole(i32::MIN, i32::MAX).ok_or_else(|| bad(WHOLE))?;
+                options.complexity = u8::try_from(level).ok().filter(|l| *l <= 10).unwrap_or(10);
+            }
+            "-cutoff" => {
+                options.bandwidth = match whole(i32::MIN, i32::MAX).ok_or_else(|| bad(WHOLE))? {
+                    4_000 => Some(Bandwidth::Narrow),
+                    6_000 => Some(Bandwidth::Medium),
+                    8_000 => Some(Bandwidth::Wide),
+                    12_000 => Some(Bandwidth::SuperWide),
+                    20_000 => Some(Bandwidth::Full),
+                    _ => None,
+                };
+            }
+            "-fec" => {
+                options.fec = match text.to_ascii_lowercase().as_str() {
+                    "1" | "true" | "y" | "yes" | "on" | "enable" | "enabled" => true,
+                    "0" | "false" | "n" | "no" | "off" | "disable" | "disabled" => false,
+                    _ => return Err(bad("it must be on or off")),
+                }
+            }
+            _ => {
+                options.packet_loss = whole(0, 100)
+                    .and_then(|loss| u8::try_from(loss).ok())
+                    .ok_or_else(|| bad("it must be a number from 0 to 100"))?;
+            }
+        }
+    }
+    // The speech modes need 10 ms (RFC 6716 section 2.1.4).
+    if options.frame_samples < 480 {
+        options.application = Application::LowDelay;
+    }
+    Ok(options)
 }
 
 /// The MP3 rate control of `-q:a` (`quality`), or else of `-b:a`.
@@ -164,6 +289,7 @@ pub fn request(
         passthrough: _,
         audio_bitrate,
         audio_quality,
+        opus: _,
         video_quality: _,
     } = &command.encoding;
     if audio_quality.is_some() && *audio_encoder != Some(AudioEncoder::Libmp3lame) {
@@ -180,8 +306,8 @@ pub fn request(
             let stream = Some(*stream);
             let (range, why) = match encoder {
                 AudioEncoder::Libopus => (
-                    MIN_BITRATE..=MAX_OPUS_BITRATE,
-                    "the Opus bit rate must be from 6k to 510k bits a second",
+                    MIN_BITRATE..=max_bitrate(8),
+                    "the Opus bit rate must be from 6k to 256k bits a second for each channel",
                 ),
                 AudioEncoder::Aac => (
                     aac::MIN_BITRATE..=aac::MAX_BITRATE,
@@ -201,7 +327,16 @@ pub fn request(
                 },
             };
             match encoder {
-                AudioEncoder::Libopus => opus = Some(transcode::OpusRequest { stream, bitrate }),
+                AudioEncoder::Libopus => {
+                    opus = Some(transcode::OpusRequest {
+                        stream,
+                        bitrate,
+                        options: OpusOptions {
+                            surround: true,
+                            ..OpusOptions::default()
+                        },
+                    });
+                }
                 AudioEncoder::Aac => aac = Some(transcode::AacRequest { stream, bitrate }),
                 AudioEncoder::Libmp3lame => {
                     mp3 = Some(mp3::Mp3Audio {
@@ -690,6 +825,7 @@ pub fn write(
         encoder,
         strict_safe,
         None,
+        None,
         #[cfg(feature = "native-h264-encoder")]
         None,
     )
@@ -700,10 +836,14 @@ pub(super) fn write_inner(
     job: &TranscodeJob,
     encoder: Encoder,
     strict_safe: StrictSafe,
+    audio: Option<&Stream>,
     capture: Option<&Path>,
     #[cfg(feature = "native-h264-encoder")] attempt: Option<super::native_h264::EncodeAttempt>,
 ) -> Result<serde_json::Value, Stop> {
-    let request = request(command, job, encoder, strict_safe)?;
+    let mut request = request(command, job, encoder, strict_safe)?;
+    if let (Some(opus), Some(source)) = (request.opus.as_mut(), audio) {
+        opus.options = opus_options(command, source)?;
+    }
     #[cfg(feature = "native-h264-encoder")]
     let request = Request {
         native_h264: attempt.and_then(|attempt| attempt.native),
@@ -1106,7 +1246,11 @@ mod tests {
             request(Some("6k"), AudioEncoder::Libopus).unwrap().opus,
             Some(transcode::OpusRequest {
                 stream: Some(1),
-                bitrate: Some(6_000)
+                bitrate: Some(6_000),
+                options: OpusOptions {
+                    surround: true,
+                    ..OpusOptions::default()
+                },
             })
         );
     }

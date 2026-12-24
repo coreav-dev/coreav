@@ -348,6 +348,18 @@ fn short_late_audio_keeps_its_start_and_length_in_ogg() {
         let ogg = read(&std::fs::read(dir.join("late.ogg")).unwrap());
         assert_eq!(ogg.pages[2..], [(0, pages[0]), (4, pages[1])], "{samples}");
         assert_eq!(ogg.head[10..12], u16::to_le_bytes(pre_skip), "{samples}");
+        for options in [
+            &["-ar", "8000"][..],
+            &["-ar", "16000", "-frame_duration", "60"],
+            &["-frame_duration", "2.5"],
+        ] {
+            let args = [&["-i", "late.mkv"], &opus[..], options, &["option.ogg"]];
+            native(dir, &args.concat());
+            // A lower rate counts in its own samples, six at 8 kHz.
+            let (length, start) = presented(dir, "option.ogg");
+            assert_eq!(start, "3.000000", "{options:?}");
+            assert!(length.abs_diff(samples) < 6, "{options:?}: {length}");
+        }
         native(dir, &["-i", "short.mkv", "-c:a", "libopus", "soon.ogg"]);
         assert_eq!(presented(dir, "soon.ogg").0, samples);
         let soon = read(&std::fs::read(dir.join("soon.ogg")).unwrap());
@@ -388,8 +400,30 @@ fn ogg_output_refuses_what_it_does_not_write() {
         &["-i", "in.mp4", "-map", "0:a", "-map", "0:a", "out.opus"],
         &["-i", "in.mp4", "-an", "-c:v", "libx264", "out.ogg"],
         &["-i", "in.mp4", "-an", "-c:v", "ffv1", "out.ogg"],
-        &["-i", "in.mkv", "-ar", "24000", "out.opus"],
-        &["-i", "in.mkv", "-ac", "1", "out.opus"],
+        &["-i", "in.mkv", "-ar", "44100", "out.opus"],
+        &["-i", "in.mkv", "-ac", "3", "out.opus"],
+        &["-i", "in.mkv", "-vbr", "cbr", "out.opus"],
+        &["-i", "in.mkv", "-application", "2050", "out.opus"],
+        &["-i", "in.mkv", "-frame_duration", "30", "out.opus"],
+        &["-i", "in.mkv", "-compression_level", "high", "out.opus"],
+        &["-i", "in.mkv", "-cutoff", "wide", "out.opus"],
+        &["-i", "in.mkv", "-fec", "2", "out.opus"],
+        &["-i", "in.mkv", "-packet_loss", "101", "out.opus"],
+        &["-i", "in.mkv", "-b:a", "513k", "out.opus"],
+        &["-i", "in.mkv", "-ac", "1", "-b:a", "257k", "out.opus"],
+        &["-i", "in.mkv", "-vbr", "on", "-vbr", "cbr", "out.opus"],
+        &["-i", "in.mkv", "-vbr", "2.4", "out.opus"],
+        &["-i", "in.mkv", "-frame_duration", "19.99", "out.opus"],
+        &["-i", "in.mkv", "-packet_loss", "nan", "out.opus"],
+        &["-i", "in.mkv", "-cutoff", "2147483648", "out.opus"],
+        &[
+            "-i",
+            "in.mkv",
+            "-compression_level",
+            "2147483648",
+            "out.opus",
+        ],
+        &["-i", "in.mkv", "-c:a", "aac", "-vbr", "off", "out.m4a"],
         &["-i", "in.mkv", "-t", "1", "out.opus"],
         &["-i", "in.mkv", "-c:a", "libopus", "-f", "ogg", "pipe:2"],
         &["-i", "-", "-c:a", "libopus", "-f", "ogg", "out.ogg"],
@@ -397,8 +431,346 @@ fn ogg_output_refuses_what_it_does_not_write() {
         let run = coreav(dir, args).stdin(Stdio::null()).output().unwrap();
         assert_eq!(run.status.code(), Some(4), "{args:?}: {run:?}");
         assert!(run.stdout.is_empty(), "{args:?}");
-        for name in ["out.ogg", "out.opus"] {
+        for name in ["out.ogg", "out.opus", "out.m4a"] {
             assert!(!dir.join(name).exists(), "{args:?}");
         }
+    }
+}
+
+#[test]
+fn opus_options_match_the_oracle() {
+    let fixture = fixture("options");
+    let dir = &fixture.0;
+    for options in [
+        "-vbr off",
+        "-vbr 2",
+        "-vbr on -vbr constrained",
+        "-application voip",
+        "-application lowdelay",
+        "-frame_duration 2.5",
+        "-frame_duration 5 -application voip",
+        "-frame_duration 10",
+        "-frame_duration 40 -application 2051",
+        "-frame_duration 60",
+        "-frame_duration 80",
+        "-frame_duration 100.0",
+        "-frame_duration 120",
+        "-compression_level 0",
+        "-compression_level 11",
+        "-cutoff 8000",
+        "-cutoff 9000",
+        "-fec 1 -packet_loss 10 -b:a 24k",
+        "-ar 8000",
+        "-ar 12000 -ac 1",
+        "-ar 16000 -frame_duration 2.5",
+        "-ar 24000 -frame_duration 60 -vbr off -b:a 32k",
+        "-ar 48000 -ac 2",
+        "-fec on -packet_loss 1.5",
+        "-fec Disabled -packet_loss 1000 -packet_loss 5",
+        "-vbr garbage -vbr 1.0",
+        "-application 2047 -application 2048.4",
+        "-frame_duration 2.50000001",
+        "-frame_duration 20.02",
+        "-compression_level 1e1",
+        "-compression_level -2147483648",
+        "-cutoff 8k",
+        "-cutoff 1e30 -cutoff 7999.6",
+    ] {
+        let options: Vec<&str> = options.split(' ').collect();
+        compare(dir, &[&["-i", "in.mkv"], &options[..]].concat(), "opus");
+    }
+}
+
+/// At 2.5 ms and a low bit rate the sound is kept, alone and beside video.
+#[test]
+fn short_packets_at_a_low_bit_rate_are_not_silent() {
+    let fixture = fixture("low-rate");
+    let dir = &fixture.0;
+    let inputs = ["-i", "in.mp4", "-i", "in.mkv", "-map", "0:v", "-map", "1:a"];
+    let codecs = ["-c:v", "libx264", "-c:a", "copy", "both.mkv"];
+    oracle(dir, &[&inputs[..], &codecs].concat());
+    let level = |file: &str| {
+        let pcm = ["-i", file, "-f", "f32le", "-c:a", "pcm_f32le", "pipe:1"];
+        let bytes = oracle(dir, &pcm);
+        let squares = bytes
+            .chunks_exact(4)
+            .map(|b| f64::from(f32::from_le_bytes(b.try_into().unwrap())).powi(2));
+        (squares.sum::<f64>() / (bytes.len() / 4) as f64).sqrt()
+    };
+    for vbr in ["on", "constrained"] {
+        for (source, video, mine, theirs) in [
+            ("in.mkv", &["-vn"][..], "mine.opus", "theirs.opus"),
+            ("both.mkv", &["-c:v", "libx264"], "mine.mp4", "theirs.mp4"),
+            ("both.mkv", &["-c:v", "libx264"], "mine.mkv", "theirs.mkv"),
+        ] {
+            let options = ["-c:a", "libopus", "-frame_duration", "2.5", "-b:a", "6k"];
+            let args = [&["-i", source], video, &options, &["-vbr", vbr]].concat();
+            let run = coreav(dir, &[&args[..], &[mine]].concat())
+                .env("COREAV_FFMPEG", test_oracle::require().ffmpeg())
+                .output();
+            success(run.unwrap());
+            oracle(dir, &[&args[..], &[theirs]].concat());
+            let (mine, theirs) = (level(mine), level(theirs));
+            assert!(theirs > 0.01, "{vbr} {source}: {theirs}");
+            assert!(
+                (mine / theirs - 1.0).abs() < 0.5,
+                "{vbr} {source}: {mine} {theirs}"
+            );
+        }
+    }
+}
+
+/// Without `-vbr off` the size of a packet depends on the build of libopus,
+/// and so does the rounding of a rate that is not whole bytes a packet.
+#[test]
+fn opus_options_beside_an_encoded_video_match_the_oracle() {
+    let fixture = fixture("options-video");
+    let dir = &fixture.0;
+    let inputs = ["-i", "in.mp4", "-i", "in.mkv", "-map", "0:v", "-map", "1:a"];
+    let codecs = ["-c:v", "libx264", "-c:a", "copy", "both.mkv"];
+    oracle(dir, &[&inputs[..], &codecs].concat());
+    let packets = |file: &str| {
+        let probe = Command::new(test_oracle::require().ffprobe())
+            .args(["-v", "error", "-select_streams", "a", "-of", "default=nw=1"])
+            .args(["-show_entries", "packet=pts_time,size:stream=channels"])
+            .arg(file)
+            .current_dir(dir)
+            .output();
+        success(probe.unwrap())
+    };
+    for options in [
+        "-ar 12000 -vbr off -frame_duration 2.5 -b:a 32k",
+        "-ac 1 -vbr off -frame_duration 60",
+        "-vbr off -application lowdelay -b:a 64k",
+    ] {
+        let mut args = vec!["-i", "both.mkv", "-c:v", "libx264", "-c:a", "libopus"];
+        args.extend(options.split(' '));
+        for extension in ["mp4", "mkv"] {
+            let files = ["mine", "theirs"].map(|name| format!("{name}.{extension}"));
+            let run = coreav(dir, &[&args[..], &[&files[0]]].concat())
+                .env("COREAV_FFMPEG", test_oracle::require().ffmpeg())
+                .output();
+            success(run.unwrap());
+            oracle(dir, &[&args[..], &[&files[1]]].concat());
+            let [mine, theirs] = files.map(|file| String::from_utf8(packets(&file)).unwrap());
+            assert_eq!(mine, theirs, "{options} {extension}");
+        }
+    }
+}
+
+#[test]
+fn the_encoder_rate_is_the_oracles() {
+    let fixture = fixture("rates");
+    let dir = &fixture.0;
+    for (source, encoder) in [
+        (8_000u32, 8_000u32),
+        (11_025, 12_000),
+        (16_000, 16_000),
+        (20_000, 24_000),
+        (22_050, 24_000),
+        (32_000, 24_000),
+        (36_000, 48_000),
+        (44_100, 48_000),
+        (96_000, 48_000),
+    ] {
+        let tone = format!("sine=440:r={source}:d=1.3");
+        let make = ["-f", "lavfi", "-i", &tone, "-c:a", "flac", "rate.mkv"];
+        oracle(dir, &make);
+        let ogg = compare(dir, &["-i", "rate.mkv"], "opus");
+        assert_eq!(ogg.head[12..16], encoder.to_le_bytes(), "{source}");
+    }
+}
+
+#[test]
+fn a_32_khz_source_beside_an_encoded_video_is_encoded_at_24_khz() {
+    let fixture = fixture("rate-video");
+    let dir = &fixture.0;
+    let inputs = ["-i", "in.mp4", "-f", "lavfi", "-i", "sine=440:r=32000:d=1"];
+    let codecs = ["-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-c:a"];
+    oracle(dir, &[&inputs[..], &codecs, &["flac", "both.mkv"]].concat());
+    let codecs = ["-c:v", "libx264", "-c:a", "libopus", "out.mkv"];
+    let run = coreav(dir, &[&["-i", "both.mkv"], &codecs[..]].concat())
+        .env("COREAV_FFMPEG", test_oracle::require().ffmpeg())
+        .output();
+    success(run.unwrap());
+    let theirs = [&["-i", "both.mkv"], &codecs[..4], &["theirs.mkv"]].concat();
+    oracle(dir, &theirs);
+    let rate = |file: &str| {
+        let bytes = std::fs::read(dir.join(file)).unwrap();
+        let at = bytes.windows(8).position(|w| w == b"OpusHead").unwrap();
+        u32::from_le_bytes(bytes[at + 12..at + 16].try_into().unwrap())
+    };
+    assert_eq!((rate("out.mkv"), rate("theirs.mkv")), (24_000, 24_000));
+}
+
+/// `channels` of `file` decoded, and how strong the tone of each source
+/// channel ([`tones`]) is in each of them.
+fn strengths(dir: &Path, file: &str, channels: usize, tones: usize) -> Vec<Vec<f64>> {
+    let bytes = oracle(
+        dir,
+        &["-i", file, "-f", "f32le", "-c:a", "pcm_f32le", "pipe:1"],
+    );
+    let samples: Vec<f64> = bytes
+        .chunks_exact(4)
+        .map(|b| f64::from(f32::from_le_bytes(b.try_into().unwrap())))
+        .collect();
+    (0..channels)
+        .map(|channel| {
+            // Half a second holds whole periods of every tone.
+            let part: Vec<f64> = samples[channel..]
+                .iter()
+                .step_by(channels)
+                .skip(9_600)
+                .take(24_000)
+                .copied()
+                .collect();
+            (1..=tones)
+                .map(|tone| {
+                    let (mut sin, mut cos) = (0.0, 0.0);
+                    for (n, value) in part.iter().enumerate() {
+                        let at = std::f64::consts::TAU * 40.0 * (tone * n) as f64 / 48_000.0;
+                        sin += value * at.sin();
+                        cos += value * at.cos();
+                    }
+                    2.0 * sin.hypot(cos) / part.len() as f64 / 0.1
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// A second of `layout` with another low tone in each channel, which even
+/// the narrow-band low-frequency channel carries.
+fn tones(dir: &Path, layout: &str, channels: usize, format: &str) {
+    let each: Vec<String> = (1..=channels)
+        .map(|k| format!("0.1*sin(2*PI*{}*t)", 40 * k))
+        .collect();
+    let source = format!("aevalsrc={}:s=48000:d=1:c={layout}", each.join("|"));
+    let codec = ["-c:a", "flac", "-sample_fmt", format, "tones.mkv"];
+    oracle(dir, &[&["-f", "lavfi", "-i", &source], &codec[..]].concat());
+}
+
+#[test]
+fn surround_has_the_oracles_structure_and_its_own_channels() {
+    let fixture = fixture("surround");
+    let dir = &fixture.0;
+    for (layout, channels) in [
+        ("3.0", 3),
+        ("quad", 4),
+        ("5.0", 5),
+        ("5.1", 6),
+        ("6.1", 7),
+        ("7.1", 8),
+    ] {
+        tones(dir, layout, channels, "s16");
+        // Low enough that a page holds a second in every build of libopus.
+        let ogg = compare(dir, &["-i", "tones.mkv", "-b:a", "160k"], "opus");
+        assert_eq!(ogg.head[18], 1, "{layout}: channel mapping family");
+        // RFC 7845 section 5.1.1.2: each channel plays where it was. The
+        // pinned FFmpeg moves the centre and others of 5.0 and 6.1.
+        for (channel, found) in strengths(dir, "mine.opus", channels, channels)
+            .iter()
+            .enumerate()
+        {
+            for (tone, strength) in found.iter().enumerate() {
+                let expected = f64::from(u8::from(tone == channel));
+                assert!(
+                    (strength - expected).abs() < 0.15,
+                    "{layout}: tone {tone} in channel {channel}: {strength}"
+                );
+            }
+        }
+    }
+}
+
+/// FFmpeg names the speakers of a layout FLAC does not define in a comment.
+/// The channel count alone would play the low-frequency channel of 2.1 from
+/// the centre and the back centre of 4.0 from one side.
+#[test]
+fn flac_layouts_opus_does_not_define_are_refused_before_any_output() {
+    let fixture = fixture("flac-layouts");
+    let dir = &fixture.0;
+    for (layout, channels) in [("2.1", 3), ("4.0", 4), ("7.1(wide)", 8)] {
+        tones(dir, layout, channels, "s16");
+        for options in [&[][..], &["-ac", "2"], &["-ac", "1"]] {
+            for output in ["out.opus", "-"] {
+                let args = ["-i", "tones.mkv", "-c:a", "libopus"];
+                let args = [&args[..], options, &["-f", "opus", output]].concat();
+                let run = coreav(dir, &args).output().unwrap();
+                assert_eq!(run.status.code(), Some(4), "{layout} {args:?}: {run:?}");
+                assert!(run.stdout.is_empty(), "{layout} {args:?}");
+                assert!(!dir.join("out.opus").exists(), "{layout} {args:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn surround_beside_an_encoded_video_keeps_its_channels() {
+    let fixture = fixture("surround-video");
+    let dir = &fixture.0;
+    tones(dir, "5.1", 6, "s16");
+    let inputs = ["-i", "in.mp4", "-i", "tones.mkv", "-map", "0:v", "-map"];
+    let codecs = ["1:a", "-c:v", "libx264", "-c:a", "copy", "both.mkv"];
+    oracle(dir, &[&inputs[..], &codecs].concat());
+    for file in ["out.mp4", "out.mkv"] {
+        let codecs = ["-c:v", "libx264", "-c:a", "libopus", "-b:a", "256k"];
+        let run = coreav(dir, &[&["-i", "both.mkv"], &codecs[..], &[file]].concat())
+            .env("COREAV_FFMPEG", test_oracle::require().ffmpeg())
+            .output();
+        success(run.unwrap());
+        for (channel, found) in strengths(dir, file, 6, 6).iter().enumerate() {
+            for (tone, strength) in found.iter().enumerate() {
+                let expected = f64::from(u8::from(tone == channel));
+                assert!(
+                    (strength - expected).abs() < 0.15,
+                    "{file}: tone {tone} in channel {channel}: {strength}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn downmixes_have_the_oracles_level() {
+    let fixture = fixture("downmix");
+    let dir = &fixture.0;
+    // 16-bit audio is mixed within full scale and other audio is not.
+    for format in ["s16", "s32"] {
+        for (layout, channels) in [("mono", 1), ("stereo", 2), ("5.1", 6), ("7.1", 8)] {
+            tones(dir, layout, channels, format);
+            for asked in 1..=2 {
+                let count = asked.to_string();
+                let args = ["-i", "tones.mkv", "-b:a", "128k", "-ac", &count];
+                compare(dir, &args, "opus");
+                let mine = strengths(dir, "mine.opus", asked, channels);
+                let theirs = strengths(dir, "theirs.opus", asked, channels);
+                for (a, b) in mine.iter().flatten().zip(theirs.iter().flatten()) {
+                    assert!(
+                        (a - b).abs() < 0.05,
+                        "{format} {layout} to {asked}: {mine:?} {theirs:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_lower_rate_keeps_the_time_in_mp4() {
+    let fixture = fixture("time");
+    let dir = &fixture.0;
+    let plain = ["-i", "mono.mkv", "-c:a", "libopus"];
+    native(dir, &[&plain[..], &["full.mp4"]].concat());
+    for rate in ["8000", "16000", "24000"] {
+        native(dir, &[&plain[..], &["-ar", rate, "low.mp4"]].concat());
+        // The pre-skip counts at 48 kHz (RFC 7845 section 4.2), so the edit
+        // that leaves it out is the same.
+        let list = |file: &str| {
+            let bytes = std::fs::read(dir.join(file)).unwrap();
+            let at = bytes.windows(4).position(|w| w == b"elst").unwrap();
+            bytes[at..at + 24].to_vec()
+        };
+        assert_eq!(list("low.mp4"), list("full.mp4"), "{rate}");
     }
 }

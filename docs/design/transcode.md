@@ -77,9 +77,8 @@ In:
   commands write (a temporary file renamed over `OUT` on success).
 
 Out, each needing its own roadmap item:
-- Other audio encoders and AAC profiles (HE-AAC), Opus or AAC of more
-  than two channels (Opus's channel mapping family 1), resampling to an
-  AAC rate, and audio CoreAV does not decode yet.
+- Other audio encoders and AAC profiles (HE-AAC), AAC of more than two
+  channels, resampling to an AAC rate, and audio CoreAV does not decode yet.
 - Other video encoders (NVENC, `rav1e`): policy record 0042
   allows them as backends; each is an item of its own.
 - Smart rendering, the copy-when-possible router, ladders, other
@@ -1008,9 +1007,7 @@ RFC 7845 leaves the page size, the comments and the start open. These
 follow the pinned FFmpeg, observed as a black box:
 
 - `OpusHead` and `OpusTags` each end their own page. The input sample rate
-  field is 48,000, the rate the encoder is given, whatever the source's.
-  This differs from FFmpeg for sources of 32 kHz and below: it encodes them
-  at, and states, the supported rate nearest the source's (8,000 to 24,000).
+  field is the rate the encoder is given ("Opus encoder options").
 - An audio page ends with the packet that brings it to 48,000 samples, or
   at 255 segments, where a packet can continue on the next page. The last
   packet's page ends the stream; there is no empty page after it. Late
@@ -1043,8 +1040,8 @@ Two results differ from FFmpeg's:
   a trimmed end: `ffprobe` reads FFmpeg's as starting at 0, with the padding as
   audio. CoreAV puts the last packet on a page of its own. A last page cannot
   trim an earlier page's packet either, so audio that fits in one packet (up
-  to 648 samples) is encoded with 960 samples of silence before it, which the
-  pre-skip covers (section 4.2). An empty packet in their place is not enough:
+  to 648 samples at 20 ms) is encoded with a packet of silence before it, which
+  the pre-skip covers (section 4.2). An empty packet in their place is not enough:
   libopus decodes the next packet as the stream's first, but FFmpeg's own
   decoder does not.
 - **The length of an MP4 source.** It is what the sample durations and the
@@ -1066,6 +1063,69 @@ edit list ends inside it.
 comments, page flags and granule positions, packet counts and every
 `ffprobe` stream and format field except the writer's name and the sizes.
 Packet bytes are not compared, because the two builds of libopus can differ.
+
+### Opus encoder options
+
+`coreav ffmpeg` gives libopus the settings FFmpeg's `libopus` encoder
+documents and shows as a black box: `-ar`, `-ac`, `-vbr`, `-application`,
+`-frame_duration`, `-compression_level`, `-cutoff`, `-fec` and
+`-packet_loss`. `coreav_worker::opus::Settings` carries them to the encoder
+process as numbers, which checks them again before it opens the encoder.
+Values that FFmpeg refuses are refused before the encode and reach the
+fallback, whose message is FFmpeg's own. They apply to audio alone and beside
+a video encoded with libx264.
+
+- **Numbers.** A value can have a fraction, an exponent or a suffix `k`, `M`
+  or `G`. It is compared with the option's range first and then rounded, halves
+  to even. A frame duration is instead cut to whole samples at 48 kHz. Only
+  the last of a repeated option is read. FFmpeg's expressions (`5*4`, `max`)
+  and hexadecimal numbers are left to it.
+
+- **Rate.** The encoder takes 8, 12, 16, 24 or 48 kHz. Without `-ar` it is
+  given the rate nearest the source's, the higher of two as near: 11,025 Hz
+  becomes 12,000, 32,000 becomes 24,000 and 36,000 becomes 48,000.
+  `coreav transcode --audio opus` keeps 48 kHz. Timestamps, the pre-skip and
+  sample counts are at 48 kHz whatever the rate (RFC 7845 section 4).
+- **Channels.** More than two are coded with channel mapping family 1 in the
+  order of RFC 7845 section 5.1.1.2, for the layouts it defines: 3.0, quad,
+  5.0, 5.1, 6.1 and 7.1. `-ac` mixes to 1 or 2 with the gains of
+  `audio-decode.md`. FFmpeg gives the encoder 16-bit samples for a 16-bit
+  source and floats otherwise, and only the first mix is scaled to stay
+  within full scale, so `Options::unscaled_mix` leaves that out for the
+  others. The encoder is told the 16-bit depth.
+- **FLAC's speakers.** A FLAC stream's `WAVEFORMATEXTENSIBLE_CHANNEL_MASK`
+  (RFC 9639 section 8.6.2) decides its layout. A stream of more than two
+  channels whose mask is none of the layouts above, such as 2.1 or 4.0, is
+  refused before the encode, with or without `-ac`. FLAC's default five and
+  six channels are taken as 5.0 and 5.1, where FFmpeg names them 5.0(side) and
+  5.1(side) and encodes them only with `-ac`.
+- **One encoder.** Mono and stereo also use libopus's multistream encoder,
+  with one stream, which gives FFmpeg's packets. The single-stream encoder
+  wrote an empty packet for every 2.5 ms below 9,600 bits a second, so the
+  file was silent.
+- **Depth.** That depth is the encoder's noise floor, so it spends fewer bits
+  on a 16-bit source's quiet parts than when it was told 24 bits, and its
+  packets differ. Times, trimming and sample counts do not depend on it. With
+  the same libopus the packet sizes are then FFmpeg's to within a byte or two
+  a file.
+- **Packet duration.** 2.5 to 120 ms. Below 10 ms the encoder runs in its
+  low-delay mode, because the speech modes need 10 ms (RFC 6716 section
+  2.1.4). MP4's roll distance is the packets that cover 80 ms.
+- **Checks.** The packet reader takes the settings: every packet must code
+  the duration asked, and a surround packet's streams, all but the last
+  self-delimited (RFC 6716 Appendix B), must code the same one. The tests and
+  the fuzz target judge packets with a second parser, `tests/opus_reference`.
+
+CoreAV follows the specification where the pinned FFmpeg does not:
+
+- In 5.0 and 6.1 FFmpeg gives the encoder some channels in another order
+  than the header declares, so the centre plays from a surround speaker.
+  CoreAV's channels play where they were.
+- Below 48 kHz FFmpeg writes MP4's edit list in samples of the encoder's
+  rate, so 156 to 260 samples of the encoder's delay stay in the
+  presentation, and its roll distance grows by the same ratio. Its Matroska
+  output then starts at 6 to 13 ms. CoreAV's pre-skip is 312 samples and
+  the audio starts at 0 in both.
 
 ### Opus in WebM and Matroska
 
@@ -1494,10 +1554,10 @@ frame or no audio sample (FFmpeg leaves the track out or empty) still refuse
 
 On audio encode routes, output `-ar` and `-ac` may explicitly repeat the
 selected source audio's sample rate and channel count. Validation uses the
-effective codec after mapping and ordered codec overrides. Copy-only audio,
-absent audio, rate conversion and channel mixing remain unsupported here.
-Opus `-ar` is limited to a 48 kHz source because the existing Opus path
-always feeds its encoder at 48 kHz.
+effective codec after mapping and ordered codec overrides. With libopus they
+may also change them ("Opus encoder options"). Copy-only audio, absent
+audio, and rate conversion and channel mixing for the other encoders remain
+unsupported here.
 The separate PCM output admission and multiple-input copy paths are unchanged.
 
 An Opus source can use default AAC encoding. Its current verification uses
@@ -1519,11 +1579,11 @@ explicit AAC, and default libx264 can use only the x264 program.
 | `-c:v`, `-vcodec` (and `-c`/`-codec` with a specifier naming the video) `libx264` | the encoder; the selected video stream must be the one this pipeline encodes (FFmpeg's default choice, "Scope"), and only one |
 | `-c:a`, `-acodec` `copy`, or `-c copy` for the other streams | the selected audio streams copied (`AudioMode::Streams`) |
 | `-c:v:N copy`, or `-c copy`, for a selected MP4/MOV cover picture | the cover picture kept in the output's item list, unchanged; a cover picture the selection leaves out (the default selection does) is left out (`TranscodeOptions::left_out_covers`, [`compat-cli.md`](compat-cli.md), "Cover pictures"), and one the command would encode with libx264 is refused (`ffmpeg` fails on it) |
-| `-c:a`, `-acodec` `libopus` | `--audio opus` for the one selected audio stream ("Opus audio"), beside a video encoded with libx264; refused when other audio is selected beside it, for audio this build does not decode (FLAC, MP3, Opus, or AAC-LC with `aac`), for more than two channels (`ffmpeg` writes a surround Opus stream), and without `-c:v libx264`. In a build without the `libopus` feature every `-c:a libopus` line is not native: FFmpeg runs it, or strict-safe mode refuses it and nothing runs |
+| `-c:a`, `-acodec` `libopus` | `--audio opus` for the one selected audio stream ("Opus audio"), beside a video encoded with libx264; refused when other audio is selected beside it, for audio this build does not decode (FLAC, MP3, Opus, or AAC-LC with `aac`), for a channel layout Opus does not define, and without `-c:v libx264`. In a build without the `libopus` feature every `-c:a libopus` line is not native: FFmpeg runs it, or strict-safe mode refuses it and nothing runs |
 | `-c:a`, `-acodec` `aac` | `--audio aac` for the one selected audio stream ("AAC audio"), beside a video encoded with libx264, by FFmpeg's built-in `aac` encoder: the `ffmpeg` program `--audio aac` finds without `--ffmpeg` (`COREAV_FFMPEG`, else `PATH`), run as a process of its own. Every build has it. Refused when other audio is selected beside it, for audio this build does not decode (FLAC, MP3, Opus, or AAC-LC with `aac`), for more than two channels (`ffmpeg` writes a surround AAC stream), for a sample rate outside 8 to 64 kHz (nothing is resampled; `ffmpeg` encodes 88.2 and 96 kHz as they are), without `-c:v libx264`, when no `ffmpeg` program is found or it has no `aac` encoder (`--audio aac`'s refusals), and always in strict-safe mode. Output `-ar` and `-ac` may repeat the selected source values as described above. Its other options (`-profile:a`, `-aac_coder`, `-q:a`, `-af`) and other AAC encoders (`libfdk_aac`) are refused as unlisted |
 | `-c:a`, `-acodec` `libmp3lame` | the one selected audio stream encoded to MP3 ("MP3 audio", "MP3 in MP4"), in MP4 output, by the same `ffmpeg` program as `aac`; at 16, 22.05, 24, 32, 44.1 or 48 kHz, mono or stereo. `-q:a`/`-qscale:a` Q selects VBR quality from 0 to 9 |
 | `-c:a`, `-acodec` `pcm_s16le` | the one selected audio stream written as 16-bit PCM ("PCM in MP4"), in MP4 output; `-b:a` changes nothing, as in FFmpeg |
-| `-b:a RATE` | `--audio-bitrate`: FFmpeg's number syntax, in bits a second, 6k to 510k with `-c:a libopus` as libopus takes it, 16k to 512k with explicit or default AAC, 8k to 320k with `-c:a libmp3lame`; without it, the encoder's default; audio encoding only |
+| `-b:a RATE` | `--audio-bitrate`: FFmpeg's number syntax, in bits a second, 6k to 256k for each channel (510k for mono) with `-c:a libopus`, 16k to 512k with explicit or default AAC, 8k to 320k with `-c:a libmp3lame`; without it, the encoder's default; audio encoding only |
 | `-an` | no audio |
 | `-crf Q` | `--crf`, 0 to 51, fractions as given |
 | `-q:v Q` | ignored on the effective libx264 video encode route, including MP4's default codec, as in the pinned FFmpeg; only finite decimal numbers, optionally with an exponent, are admitted, not expressions or nonfinite values. Other encoders, copy and audio-only outputs still refuse it |

@@ -150,6 +150,8 @@ pub struct OpusRequest {
     pub stream: Option<usize>,
     /// Bits a second; `None` for 64,000 for mono and 96,000 for stereo.
     pub bitrate: Option<u32>,
+    /// How to encode.
+    pub options: coreav_transcode::audio::OpusOptions,
 }
 
 /// The audio stream encoded to AAC-LC, and how.
@@ -229,6 +231,7 @@ pub fn make<S: Source>(
             (None, _, false, Some(opus), ..) => AudioMode::Opus(OpusAudio {
                 stream: opus.stream,
                 bitrate: opus.bitrate,
+                options: opus.options,
                 program: this.to_path_buf(),
             }),
             (None, _, false, None, Some(aac), _) => AudioMode::Aac(AacAudio {

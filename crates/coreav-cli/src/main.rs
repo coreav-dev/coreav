@@ -1195,6 +1195,7 @@ fn run_transcode(
         opus: (args.audio == "opus").then_some(transcode::OpusRequest {
             stream: None,
             bitrate: args.audio_bitrate.map(|k| k * 1000),
+            options: Default::default(),
         }),
         aac: (args.audio == "aac").then_some(transcode::AacRequest {
             stream: None,
@@ -1321,6 +1322,7 @@ fn run_av1_transcode(
         audio: match args.audio.as_str() {
             "none" => AudioMode::None,
             "opus" => AudioMode::Opus(OpusAudio {
+                options: Default::default(),
                 stream: None,
                 bitrate: args.audio_bitrate.map(|kbps| kbps * 1000),
                 program: this.to_path_buf(),
@@ -1530,6 +1532,7 @@ fn run_decode_audio(args: &DecodeAudioArgs) -> ExitCode {
         threads: usize::from(args.threads),
         sample_rate: args.rate,
         channels: args.channels,
+        unscaled_mix: false,
         skip_leading_silence: false,
         trim_last_packet: false,
     };

@@ -138,6 +138,10 @@ pub struct Options {
     /// stream's, 1 or 2: downmixed (or mono spread to stereo) by ITU-R
     /// BS.775.
     pub channels: Option<u16>,
+    /// Keeps the downmix's gains as ITU-R BS.775 gives them. Samples can
+    /// then pass full scale, which only a 32-bit float output holds.
+    /// Default `false`: the gains are scaled so that none does.
+    pub unscaled_mix: bool,
     /// Leaves out the silence of an MP4 edit list's leading empty edits:
     /// the output begins with the first presented media sample, for a
     /// caller that places the stream itself. Default `false`.
@@ -156,6 +160,7 @@ impl Default for Options {
             threads: 1,
             sample_rate: None,
             channels: None,
+            unscaled_mix: false,
             skip_leading_silence: false,
             trim_last_packet: false,
         }

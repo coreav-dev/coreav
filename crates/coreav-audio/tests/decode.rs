@@ -514,6 +514,41 @@ fn decodes_a_matroska_flac_track() {
 
 /// RFC 9639 section 11: a 50-byte frame codes 2 MiB of PCM. The output
 /// limit stops a flood of them before the sink gets more than the limit.
+/// RFC 9639 section 8.6.2. Mono and stereo keep their default speakers, and
+/// so does a mask that names another number of channels.
+#[test]
+fn a_flac_stream_states_its_speakers() {
+    for (channels, mask, speakers) in [
+        (3u8, "0xB", 0xB),
+        (4, "0x107", 0x107),
+        (6, "0x60F", 0x60F),
+        (4, "0x3", 0x33),
+        (4, "0x0", 0x33),
+        (1, "0x8", 0x4),
+        (2, "0x30", 0x3),
+    ] {
+        let field = format!("WAVEFORMATEXTENSIBLE_CHANNEL_MASK={mask}");
+        let mut comments = [0u32, 1, u32::try_from(field.len()).unwrap()]
+            .map(u32::to_le_bytes)
+            .concat();
+        comments.extend_from_slice(field.as_bytes());
+        let mut private = flac_private(44_100, channels.into(), 16);
+        private[4] &= 0x7F;
+        private.extend_from_slice(&[0x84, 0, 0, u8::try_from(comments.len()).unwrap()]);
+        private.extend_from_slice(&comments);
+        let frames = [constant_frame(0, 4096, channels, 16, 100)];
+        let file = matroska("A_FLAC", &private, 44_100.0, channels.into(), &frames);
+        let summary = decode(
+            SliceSource::new(&file),
+            &options(SampleFormat::S16),
+            &Limits::default(),
+            &mut Keep::default(),
+        )
+        .unwrap();
+        assert_eq!(summary.output.channel_mask, speakers, "{channels} {mask}");
+    }
+}
+
 #[test]
 fn a_flood_of_constant_subframes_stops_at_the_output_limit() {
     let frames: Vec<_> = (0..100)

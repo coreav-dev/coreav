@@ -38,6 +38,7 @@ impl Plan {
         sample_rate: Option<u32>,
         channels: Option<u16>,
         format: SampleFormat,
+        unscaled_mix: bool,
         limits: &Limits,
     ) -> Result<Option<Self>, Error> {
         let rate = sample_rate.unwrap_or(stream.sample_rate);
@@ -52,7 +53,7 @@ impl Plan {
             ));
         }
         let matrix = (target != stream.channels)
-            .then(|| Matrix::new(stream.channels, stream.channel_mask, target))
+            .then(|| Matrix::new(stream.channels, stream.channel_mask, target, unscaled_mix))
             .transpose()?;
         let output = OutputFormat {
             sample_rate: rate,
@@ -262,13 +263,21 @@ mod tests {
     fn a_downmix_keeps_any_stream_rate() {
         let limits = Limits::default();
         for rate in [800, 1_000_000] {
-            let plan = Plan::new(&stream(rate), None, Some(1), SampleFormat::S16, &limits);
+            let plan = Plan::new(
+                &stream(rate),
+                None,
+                Some(1),
+                SampleFormat::S16,
+                false,
+                &limits,
+            );
             assert!(matches!(plan, Ok(Some(_))), "{rate}");
             let plan = Plan::new(
                 &stream(rate),
                 Some(rate),
                 Some(1),
                 SampleFormat::S16,
+                false,
                 &limits,
             );
             assert!(matches!(plan, Ok(Some(_))), "{rate}");
@@ -279,6 +288,7 @@ mod tests {
                 Some(rate),
                 None,
                 SampleFormat::S16,
+                false,
                 &limits,
             );
             assert!(matches!(plan, Err(Error::Unsupported(_))), "{rate}");
@@ -288,6 +298,7 @@ mod tests {
             Some(16_000),
             Some(1),
             SampleFormat::S16,
+            false,
             &limits,
         );
         assert!(matches!(plan, Ok(Some(_))));

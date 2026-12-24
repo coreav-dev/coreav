@@ -12,4 +12,6 @@
 mod encoder;
 
 #[cfg(feature = "libopus")]
-pub use encoder::{FRAME_SAMPLES, OpusEncoder, SAMPLE_RATE};
+pub use encoder::{Config, OpusEncoder};
+#[cfg(feature = "libopus")]
+pub use opusic_c::{Application, Bandwidth};

@@ -429,6 +429,7 @@ fn the_leading_silence_can_be_left_out() {
                 SliceSource::new(&file),
                 &Options {
                     threads,
+                    unscaled_mix: false,
                     skip_leading_silence: true,
                     ..Options::default()
                 },
@@ -546,6 +547,7 @@ fn an_uncountable_leading_silence_is_refused() {
     let result = decode(
         SliceSource::new(&file),
         &Options {
+            unscaled_mix: false,
             skip_leading_silence: true,
             ..Options::default()
         },
