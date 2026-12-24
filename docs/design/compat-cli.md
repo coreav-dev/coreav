@@ -1245,6 +1245,11 @@ output whose tracks are all disabled has nothing to play (ISO/IEC 14496-12
 keep the flags of the source. A Matroska source's flags are not carried, and
 every track copied from it is enabled.
 
+The registered packet-copy oracle requires the flags of the source and stays as
+it is. Where no kept video or audio track is enabled in the source, current
+writer CI requires the pinned FFmpeg's flags and judges the rest of the copy as
+before (`tools/compat-corpus/enabled_copy_ci.py`).
+
 | The command | The writer |
 |---|---|
 | a copy to `.mp4` (or `-f mp4`) | `coreav remux`, MP4/MOV or Matroska/WebM input, the selected streams, failing rather than dropping a stream MP4 cannot carry; of an MP4/MOV input's cover pictures, the selected ones (below) |
