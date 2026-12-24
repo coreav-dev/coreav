@@ -31,6 +31,14 @@ class ThreadingReference(unittest.TestCase):
         self.assertIn('--cfg hevc_synchronous_baseline', workflow)
         self.assertNotIn('hevc_serial_baseline', workflow)
 
+    def test_diagnostic_decodes_check_picture_hashes_and_timed_decodes_do_not(self):
+        root = pathlib.Path(__file__).resolve().parents[2]
+        source = (root / 'bench/hevc-reference/decode.rs').read_text()
+        rows, run = source.split('fn row_dependencies(', 1)[1].split('\nfn run(', 1)
+        self.assertIn('PictureDecoder::new(limits).with_picture_hash_checks(true)', rows)
+        self.assertIn('let check_hashes = cfg!(hevc_thread_diagnostics) || mode == "check";', run)
+        self.assertIn('decoder.with_picture_hash_checks(check_hashes)', run)
+
     def test_explicit_sanitizer_mode_overrides_reference_selection(self):
         workflow = pathlib.Path(__file__).resolve().parents[2] / '.github/workflows/hevc-threading.yml'
         job = workflow.read_text().split('  thread-sanitizer:', 1)[1]
