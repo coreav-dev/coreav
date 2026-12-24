@@ -2628,6 +2628,14 @@ mod tests {
         assert_eq!(most_reordered(Some(&record(&hd))), 5);
         assert_eq!(most_reordered(Some(&record(&full_hd))), 4);
         assert_eq!(most_reordered(Some(&record(&small))), 16);
+        // The 1280x720 set with 8 reference frames, and with picture order
+        // count type 2.
+        let references = [
+            0x27, 0x64, 0x00, 0x1f, 0xac, 0x56, 0x24, 0x05, 0x00, 0x5b, 0x90,
+        ];
+        let in_order = [0x27, 0x64, 0x00, 0x1f, 0xac, 0x4d, 0x00, 0xa0, 0x0b, 0x72];
+        assert_eq!(most_reordered(Some(&record(&references))), 8);
+        assert_eq!(most_reordered(Some(&record(&in_order))), 0);
         let mut intra = hd;
         intra[2] = 0x10;
         assert_eq!(most_reordered(Some(&record(&intra))), 0);
