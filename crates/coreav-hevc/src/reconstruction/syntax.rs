@@ -239,20 +239,19 @@ fn bypass_bits(cabac: &mut impl Bins, width: u32) -> Result<u32> {
     Ok(value)
 }
 
-/// Passes each longest run of cells in `0..count` that are all available or all missing.
+/// Passes each longest run of cells in `0..count` whose bits in `available` are equal.
 #[inline]
 fn for_runs(
     count: usize,
-    available: impl Fn(usize) -> bool,
+    available: u64,
     mut each: impl FnMut(Range<usize>, bool) -> Result<()>,
 ) -> Result<()> {
     let mut start = 0;
     while start < count {
-        let state = available(start);
-        let mut end = start + 1;
-        while end < count && available(end) == state {
-            end += 1;
-        }
+        let rest = available >> start;
+        let state = rest & 1 != 0;
+        let length = if state { !rest } else { rest }.trailing_zeros() as usize;
+        let end = count.min(start + length);
         each(start..end, state)?;
         start = end;
     }
@@ -1642,7 +1641,11 @@ impl Walker<'_, '_, '_> {
     }
 
     /// Gathers the references of an intra block (8.4.4.2.2), one run of cells at a time.
-    fn references(&self, block: &ReconstructionBlock) -> Result<IntraReferences> {
+    fn references(
+        &self,
+        block: &ReconstructionBlock,
+        references: &mut IntraReferences,
+    ) -> Result<()> {
         let side = block.area.side();
         let (x, y) = (block.area.x, block.area.y);
         let chroma = u32::from(block.component != 0);
@@ -1682,14 +1685,15 @@ impl Walker<'_, '_, '_> {
                 cell.has_samples(self.slice, mask) && (!constrained || cell.mode().is_some())
             })
         };
-        let mut references = IntraReferences::new(self.frame.depth);
         if let Some(column) = column {
             let cells = cells(column, luma_y)?;
             let rows = samples(x - 1, y)?;
             let inside = inside(luma_y, bottom);
             let count = units(inside);
             references.missing(2 * side - inside)?;
-            let below = |cell: usize| available(cells.get((count - 1 - cell) * columns));
+            let below = (0..count).fold(0, |bits, cell| {
+                bits << 1 | u64::from(available(cells.get(cell * columns)))
+            });
             for_runs(count, below, |run, available| {
                 let top = (count - run.end) << unit;
                 let length = inside.min((count - run.start) << unit) - top;
@@ -1715,8 +1719,11 @@ impl Walker<'_, '_, '_> {
             let cells = cells(luma_x, line)?;
             let row = samples(x, y - 1)?;
             let inside = inside(luma_x, right);
-            let above = |cell: usize| available(cells.get(cell));
-            for_runs(units(inside), above, |run, available| {
+            let count = units(inside);
+            let above = (0..count).fold(0, |bits, cell| {
+                bits | u64::from(available(cells.get(cell))) << cell
+            });
+            for_runs(count, above, |run, available| {
                 let samples = run.start << unit..inside.min(run.end << unit);
                 if available {
                     references.row(row.get(samples).unwrap_or_default())?;
@@ -1729,7 +1736,7 @@ impl Walker<'_, '_, '_> {
         } else {
             references.missing(2 * side)?;
         }
-        Ok(references)
+        Ok(())
     }
 
     fn mark(&mut self, luma_area: Area, mask: u8) -> Result<()> {
@@ -1820,7 +1827,8 @@ impl Walker<'_, '_, '_> {
             .checked_sub(origin)
             .ok_or(Error::InvalidData("intra_sample_address"))?;
         if let Some(mode) = block.mode {
-            let references = self.references(&block)?;
+            let mut references = IntraReferences::new(self.frame.depth);
+            self.references(&block, &mut references)?;
             kernels::predict_intra(
                 IntraPrediction {
                     depth: self.frame.depth,
@@ -2963,7 +2971,9 @@ mod tests {
                 coded: false,
                 bypass: false,
             };
-            let expected = Walker {
+            let mut expected = IntraReferences::new(kernels::BitDepth::new(8)?);
+            let mut references = expected;
+            Walker {
                 frame: &mut serial,
                 input: &input,
                 location: fixture.layout.at_raster(5)?,
@@ -2972,7 +2982,7 @@ mod tests {
                 rows: super::super::rows::SampleRows::full(),
                 lists: Default::default(),
             }
-            .references(&block())?;
+            .references(&block(), &mut expected)?;
             let mut walker = Walker {
                 frame: &mut private,
                 input: &input,
@@ -2986,7 +2996,8 @@ mod tests {
                 },
                 lists: Default::default(),
             };
-            assert_eq!(walker.references(&block())?, expected);
+            walker.references(&block(), &mut references)?;
+            assert_eq!(references, expected);
             assert_eq!(walker.cell(16, 32)?.slice(), 1);
             walker.protect(Area {
                 x: 16,
@@ -3567,17 +3578,21 @@ mod tests {
                     rows: super::super::rows::SampleRows::full(),
                     lists: Default::default(),
                 };
-                let references = walker.references(&ReconstructionBlock {
-                    area: Area {
-                        x: origin,
-                        y: origin,
-                        log2: 2,
+                let mut references = IntraReferences::new(walker.frame.depth);
+                walker.references(
+                    &ReconstructionBlock {
+                        area: Area {
+                            x: origin,
+                            y: origin,
+                            log2: 2,
+                        },
+                        component,
+                        mode: Some(IntraMode::new(1)?),
+                        coded: false,
+                        bypass: false,
                     },
-                    component,
-                    mode: Some(IntraMode::new(1)?),
-                    coded: false,
-                    bypass: false,
-                })?;
+                    &mut references,
+                )?;
                 assert_eq!(references.samples(), substituted(&expected, depth));
                 assert_eq!(walker.frame.planes, planes);
             }
@@ -3670,17 +3685,21 @@ mod tests {
                                         None
                                     };
                                 }
-                                let references = walker.references(&ReconstructionBlock {
-                                    area: Area {
-                                        x: origin,
-                                        y: origin,
-                                        log2,
+                                let mut references = IntraReferences::new(walker.frame.depth);
+                                walker.references(
+                                    &ReconstructionBlock {
+                                        area: Area {
+                                            x: origin,
+                                            y: origin,
+                                            log2,
+                                        },
+                                        component,
+                                        mode: Some(IntraMode::new(1)?),
+                                        coded: false,
+                                        bypass: false,
                                     },
-                                    component,
-                                    mode: Some(IntraMode::new(1)?),
-                                    coded: false,
-                                    bypass: false,
-                                })?;
+                                    &mut references,
+                                )?;
                                 assert_eq!(references.samples(), substituted(&expected, depth));
                                 assert_eq!(walker.frame.planes, planes);
                             }
@@ -3723,17 +3742,21 @@ mod tests {
                     vector: kernels::MotionVector { x: 0, y: 0 },
                 })));
                 assert!(walker.neighbour(Some(3), Some(4))?.is_some());
-                let references = walker.references(&ReconstructionBlock {
-                    area: Area {
-                        x: 4,
-                        y: 4,
-                        log2: 2,
+                let mut references = IntraReferences::new(walker.frame.depth);
+                walker.references(
+                    &ReconstructionBlock {
+                        area: Area {
+                            x: 4,
+                            y: 4,
+                            log2: 2,
+                        },
+                        component: 0,
+                        mode: Some(IntraMode::new(1)?),
+                        coded: false,
+                        bypass: false,
                     },
-                    component: 0,
-                    mode: Some(IntraMode::new(1)?),
-                    coded: false,
-                    bypass: false,
-                })?;
+                    &mut references,
+                )?;
                 assert_eq!(
                     references.samples().get(4),
                     Some(&if !constrained && reconstructed != 0 {
