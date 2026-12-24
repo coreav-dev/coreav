@@ -1207,7 +1207,9 @@ starts later than presentation time zero is moved to start there, as
 `ffmpeg` does (`copy-video-origin.md`). Input options,
 trimming, chapters, selected cover pictures, other input/output
 containers and explicit metadata mapping are refused by name. The output
-is checked against every input, including hard links, before writing.
+is checked against every input, including hard links, before writing. The copy
+has the packet order of `ffmpeg`. When all streams are of one later input and
+ordering them would exceed a limit of the writer, they are copied without it.
 
 Without `-map`, each input offers the video and the audio stream that
 automatic selection takes from it alone. The offer with the largest

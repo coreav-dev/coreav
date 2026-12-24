@@ -2495,7 +2495,7 @@ fn plan_inputs(command: &Command, reports: &[Report]) -> Result<Job, Refusal> {
         left_out_covers: left_out_covers(first, &first_streams),
         options: RemuxInputsOptions {
             movie_timescale: None,
-            interleave_packets: compatibility,
+            interleave_packets: true,
             round_delays: false,
             rebuild_durations: compatibility,
             enable_first_tracks: true,
@@ -2775,8 +2775,29 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
                 round_delays,
                 ..options.clone()
             };
-            crate::remux::run_inputs(&paths, streams, left_out_covers, &options, &allowlist, out)
-                .map(|summary| crate::remux::document(&summary, &RemuxOptions::default()))
+            let run = |options: &RemuxInputsOptions, out: &mut dyn Write| {
+                crate::remux::run_inputs(&paths, streams, left_out_covers, options, &allowlist, out)
+                    .map(|summary| crate::remux::document(&summary, &RemuxOptions::default()))
+            };
+            if options.rebuild_durations {
+                return run(&options, out);
+            }
+            // The order is no reason to refuse a copy that has its own maps
+            // and one input: it needs more tables than the copy without it.
+            let mut ordered = Begun {
+                out: Some(&mut *out),
+                begun: false,
+            };
+            match run(&options, &mut ordered) {
+                Err(_) if !ordered.begun => {
+                    let unordered = RemuxInputsOptions {
+                        interleave_packets: false,
+                        ..options
+                    };
+                    run(&unordered, out)
+                }
+                written => written,
+            }
         }
         Job::MatroskaOutput { streams, matroska } => {
             let source = coreav_isobmff::BufferedSource::new(

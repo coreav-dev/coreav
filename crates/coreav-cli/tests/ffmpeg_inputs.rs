@@ -471,6 +471,48 @@ fn an_automatic_copy_above_a_limit_goes_to_the_fallback() {
 }
 
 #[test]
+fn copies_mapped_from_one_later_input_keep_the_oracle_packet_order() {
+    let inputs = Inputs::new("later");
+    inputs.make("first.mp4", &["64x48"], &["1"], &[]);
+    inputs.make("later.mp4", &["160x96"], &["2"], &["-bf", "2"]);
+    inputs.make("two.mp4", &["160x96"], &["1", "2"], &["-bf", "2"]);
+    for (names, maps) in [
+        (&["first.mp4", "later.mp4"][..], &["1:v", "1:a"][..]),
+        (&["first.mp4", "later.mp4"], &["1:a", "1:v"]),
+        (&["first.mp4", "later.mp4"], &["1:v", "1:v", "1:a"]),
+        (&["first.mp4", "later.mp4", "first.mp4"], &["1"]),
+        (&["later.mp4", "first.mp4", "two.mp4"], &["2"]),
+    ] {
+        for flags in [&[][..], &["-movflags", "+faststart"]] {
+            let mut options: Vec<&str> = maps.iter().flat_map(|map| ["-map", map]).collect();
+            options.extend(["-c", "copy"]);
+            options.extend(flags);
+            inputs.written(names, &options, "native.mp4");
+            inputs.oracle(names, &options, "oracle.mp4");
+            assert_eq!(
+                inputs.listing("native.mp4"),
+                inputs.listing("oracle.mp4"),
+                "{names:?} {options:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_copy_too_large_to_order_is_still_written() {
+    let inputs = Inputs::new("unordered");
+    inputs.make("small.mp4", &["64x48"], &["1"], &[]);
+    let options = ["-bf", "0", "-use_editlist", "0"];
+    inputs.make("large.mp4", &["160x96"], &["2"], &options);
+    let large = many_samples(&std::fs::read(inputs.path("large.mp4")).unwrap());
+    std::fs::write(inputs.path("large.mp4"), large).unwrap();
+    let mapped = ["-map", "1:v", "-map", "1:a", "-c", "copy"];
+    let written = inputs.written(&["small.mp4", "large.mp4"], &mapped, "native.mp4");
+    let at = written.windows(4).position(|name| name == b"stsz").unwrap();
+    assert_eq!(written[at + 12..at + 16], 12_000_000u32.to_be_bytes());
+}
+
+#[test]
 fn encodes_of_the_first_input_match_the_command_with_it_alone() {
     let inputs = Inputs::new("encodes");
     inputs.make("first.mp4", &["64x48"], &["2"], &[]);
