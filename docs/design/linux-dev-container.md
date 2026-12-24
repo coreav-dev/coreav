@@ -6,7 +6,7 @@ Run trusted Linux development commands on an Apple Silicon workstation without a
 
 ## Design
 
-Use one Dockerfile and one command wrapper. Build linux/amd64 with the existing oracle installer and pin owner. Build linux/arm64 without the oracle. Read the Rust channel and components from `rust-toolchain.toml`, including its current `stable` channel rather than introducing another version.
+Use one Dockerfile and one command wrapper. Build linux/amd64 with the existing oracle installer and pin owner. Build linux/arm64 without the oracle. Read the Rust channel and components from `rust-toolchain.toml` rather than introducing another version.
 
 The wrapper supplies a small, explicit build context, not the checkout. At runtime it mounts only the current worktree, with separate named volumes for Cargo registry data and build output. It passes no host environment variables or credentials. Commands run as a non-root image user with networking disabled unless explicitly requested, dropped capabilities, and memory and process limits.
 

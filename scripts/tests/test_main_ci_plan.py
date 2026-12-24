@@ -465,6 +465,19 @@ class MainPlan(unittest.TestCase):
         self.assertEqual(plan['ci-full'], {})
         self.assertEqual(sum(sum(jobs.values()) for jobs in plan.values()), 8)
 
+    def test_deny_installs_rust_before_a_test_can_start_it(self):
+        steps = self.workflows['deny']['jobs']['deny-checks']['steps']
+        install, = [i for i, s in enumerate(steps) if s.get('run', '').startswith('rustup toolchain install ')]
+        self.assertEqual(steps[install]['run'], 'rustup toolchain install --profile minimal --no-self-update')
+        for i, step in enumerate(steps):
+            if i != install and any(word in step.get('run', '') for word in ('unittest', 'cargo', 'rustup', 'python3 -I scripts/')):
+                self.assertLess(install, i, step['name'])
+        for event, reuse, runs in (('pull_request', '', True), ('merge_group', '', True), ('merge_group', 'true', True),
+                                   ('push', '', True), ('push', 'true', False)):
+            with self.subTest(event=event, reuse=reuse):
+                context = {'github': {'event_name': event}, 'steps': {'result': {'outputs': {'reuse': reuse}}}}
+                self.assertEqual(bool(evaluate(steps[install]['if'], context)), runs)
+
     def test_installer_only_proof_is_reused_without_starting_the_h264_group(self):
         for event, reused in (('pull_request', False), ('merge_group', False),
                               ('push', False), ('push', True)):

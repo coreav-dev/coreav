@@ -116,9 +116,9 @@ manylinux=$3
 shift 3
 if command -v rustup >/dev/null; then
   rm -rf "$HOME/.rustup/toolchains/"
-  rustup toolchain install stable
+  rustup toolchain install "$toolchain"
 else
-  curl --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+  curl --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$toolchain"
 fi
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
 rustup update --no-self-update "$toolchain"
