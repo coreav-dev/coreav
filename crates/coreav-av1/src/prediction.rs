@@ -95,11 +95,15 @@ impl Reconstruction<'_> {
             }
             let mut pred_w = block_width(b.mi_size) >> sub_x;
             let mut pred_h = block_height(b.mi_size) >> sub_y;
-            let some_use_intra = (0..num4x4_h << sub_y).any(|r| {
-                (0..num4x4_w << sub_x).any(|c| {
-                    self.blocks.mi(cand_row + r, cand_col + c).ref_frame[0] == INTRA_FRAME as i8
-                })
-            });
+            // Where the chroma block covers no luma block but its own,
+            // `someUseIntra` changes nothing below.
+            let covers_several = pred_w < num4x4_w * 4 || pred_h < num4x4_h * 4;
+            let some_use_intra = covers_several
+                && (0..num4x4_h << sub_y).any(|r| {
+                    (0..num4x4_w << sub_x).any(|c| {
+                        self.blocks.mi(cand_row + r, cand_col + c).ref_frame[0] == INTRA_FRAME as i8
+                    })
+                });
             if some_use_intra {
                 pred_w = num4x4_w * 4;
                 pred_h = num4x4_h * 4;

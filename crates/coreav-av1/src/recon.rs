@@ -391,35 +391,65 @@ impl Samples {
 /// stream gives.
 const RECORD_ERROR: Error = Error::Invalid("a parsed superblock is short of data");
 
-/// `BlockDecoded[ plane ][ y ][ x ]` for y and x from -1 to 32, at
-/// `[ plane ][ (y + 1) * 34 + x + 1 ]`.
+/// `BlockDecoded[ plane ][ y ][ x ]` for y and x from -1 to 32, in bit
+/// `x + 1` of `[ plane ][ y + 1 ]`.
 #[derive(Clone, Debug)]
-pub(crate) struct BlockDecoded([[bool; 34 * 34]; 3]);
+pub(crate) struct BlockDecoded([[u64; 34]; 3]);
 
 impl Default for BlockDecoded {
     fn default() -> Self {
-        BlockDecoded([[false; 34 * 34]; 3])
+        BlockDecoded([[0; 34]; 3])
     }
 }
 
 impl BlockDecoded {
-    fn slot(y: isize, x: isize) -> Option<usize> {
-        let (y, x) = (usize::try_from(y + 1).ok()?, usize::try_from(x + 1).ok()?);
-        (y < 34 && x < 34).then_some(y * 34 + x)
-    }
-
     fn get(&self, plane: usize, y: isize, x: isize) -> bool {
-        Self::slot(y, x)
-            .and_then(|i| self.0.get(plane)?.get(i))
-            .copied()
-            .unwrap_or(false)
+        let row = usize::try_from(y + 1)
+            .ok()
+            .and_then(|y| self.0.get(plane)?.get(y));
+        let bit = u32::try_from(x + 1).ok();
+        row.zip(bit)
+            .and_then(|(row, bit)| row.checked_shr(bit))
+            .is_some_and(|bits| bits & 1 == 1)
     }
 
-    fn set(&mut self, plane: usize, y: isize, x: isize, value: bool) {
-        if let Some(d) = Self::slot(y, x).and_then(|i| self.0.get_mut(plane)?.get_mut(i)) {
-            *d = value;
+    /// Sets the entries of `rows` and `cols`, which start at 0 or later.
+    fn set(&mut self, plane: usize, rows: Range<usize>, cols: Range<usize>) {
+        let bits = low_bits(cols.end + 1) & !low_bits(cols.start + 1);
+        if let Some(rows) = self
+            .0
+            .get_mut(plane)
+            .and_then(|p| p.get_mut(rows.start + 1..rows.end + 1))
+        {
+            rows.iter_mut().for_each(|row| *row |= bits);
         }
     }
+
+    /// `clear_block_decoded_flags( )` (5.11.3) for `plane`, whose
+    /// superblock has `rows` by `cols` 4x4 blocks and whose tile has
+    /// `sb_height4` by `sb_width4` from the superblock's first on.
+    fn clear(
+        &mut self,
+        plane: usize,
+        (rows, cols): (usize, usize),
+        (sb_height4, sb_width4): (usize, usize),
+    ) {
+        let Some(plane) = self.0.get_mut(plane) else {
+            return;
+        };
+        for (i, row) in plane.iter_mut().take(rows + 2).enumerate() {
+            *row = if i == 0 {
+                low_bits(1 + sb_width4.min(cols + 1))
+            } else {
+                u64::from(i <= sb_height4.min(rows))
+            };
+        }
+    }
+}
+
+/// The lowest `n` bits set.
+fn low_bits(n: usize) -> u64 {
+    1u64.checked_shl(n as u32).map_or(u64::MAX, |bit| bit - 1)
 }
 
 /// A transform block's place: the arguments of `transform_block( )`
@@ -622,17 +652,12 @@ impl<'a> Reconstruction<'a> {
     pub(crate) fn clear_block_decoded_flags(&mut self, r: usize, c: usize, sb_size4: usize) {
         for plane in 0..self.num_planes {
             let (sub_x, sub_y) = self.subsampling(plane);
-            let sb_width4 = (self.mi_col_end.saturating_sub(c) >> sub_x) as isize;
-            let sb_height4 = (self.mi_row_end.saturating_sub(r) >> sub_y) as isize;
-            for y in -1..=(sb_size4 >> sub_y) as isize {
-                for x in -1..=(sb_size4 >> sub_x) as isize {
-                    let decoded = (y < 0 && x < sb_width4) || (x < 0 && y < sb_height4);
-                    self.scratch.block_decoded.set(plane, y, x, decoded);
-                }
-            }
-            self.scratch
-                .block_decoded
-                .set(plane, (sb_size4 >> sub_y) as isize, -1, false);
+            let left = (
+                self.mi_row_end.saturating_sub(r) >> sub_y,
+                self.mi_col_end.saturating_sub(c) >> sub_x,
+            );
+            let size = (sb_size4 >> sub_y, sb_size4 >> sub_x);
+            self.scratch.block_decoded.clear(plane, size, left);
         }
     }
 
@@ -663,13 +688,9 @@ impl<'a> Reconstruction<'a> {
     /// The `BlockDecoded` loop at the end of `transform_block( )`.
     pub(crate) fn set_block_decoded(&mut self, p: Placed) {
         let (row, col, step_x, step_y) = self.sub_block(p);
-        for i in 0..step_y {
-            for j in 0..step_x {
-                self.scratch
-                    .block_decoded
-                    .set(p.plane, row + i, col + j, true);
-            }
-        }
+        let (row, col) = (row as usize, col as usize);
+        let (rows, cols) = (row..row + step_y as usize, col..col + step_x as usize);
+        self.scratch.block_decoded.set(p.plane, rows, cols);
     }
 
     /// `is_smooth( row, col, plane )` (7.11.2.8).
