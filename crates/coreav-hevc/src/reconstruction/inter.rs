@@ -1250,6 +1250,8 @@ pub(super) fn predict(
 mod tests {
     use super::*;
 
+    mod merge_spec;
+
     fn temporal(
         walker: &syntax::Walker<'_, '_, '_>,
         pu: Pu,

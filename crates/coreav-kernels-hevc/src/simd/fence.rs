@@ -15,6 +15,7 @@ const PAGE: usize = 4096;
 pub(crate) trait Word: Copy {}
 impl Word for u8 {}
 impl Word for i16 {}
+impl Word for i32 {}
 impl Word for u16 {}
 
 /// One page of samples between two inaccessible pages.
