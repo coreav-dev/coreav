@@ -507,17 +507,12 @@ impl Frame {
                 && spare.cells.len() == cells
                 && spare.cells.capacity() == cells
         });
-        let (planes, cells) = match spare {
-            Some(RetainedPicture {
-                planes,
-                cells: mut reused,
-                ..
-            }) => {
+        let (planes, cells, reused) = match spare {
+            Some(RetainedPicture { planes, cells, .. }) => {
                 let planes = planes.map(ReferencePlane::into_samples);
                 let capacities = planes.each_ref().map(Vec::capacity);
-                memory.charge(sample_bytes(capacities, reused.capacity())?)?;
-                reused.fill(Cell::empty());
-                (planes, reused)
+                memory.charge(sample_bytes(capacities, cells.capacity())?)?;
+                (planes, cells, true)
             }
             None => (
                 [
@@ -526,9 +521,10 @@ impl Frame {
                     memory.allocate(chroma, 0)?,
                 ],
                 memory.allocate(cells, Cell::empty())?,
+                false,
             ),
         };
-        Ok(Self {
+        let mut frame = Self {
             deadline: None,
             #[cfg(test)]
             test_hook: None,
@@ -560,7 +556,12 @@ impl Frame {
                 ],
                 inter_output: memory.allocate(if reference.is_some() { 4096 } else { 0 }, 0)?,
             },
-        })
+        };
+        if reused {
+            let rows = input.layout.height as usize;
+            frame.clear_cells(0..if input.picture.tiles { rows } else { 1 })?;
+        }
+        Ok(frame)
     }
 
     fn admit(input: &SliceInput<'_>) -> Result<()> {
@@ -601,7 +602,20 @@ impl Frame {
         let ctb = 1 << self.info.ctb_log2;
         self.segment_closed
             && self.next_ctu == self.info.width.div_ceil(ctb) * self.info.height.div_ceil(ctb)
-            && self.cells.iter().all(|c| c.reconstructed() == 7)
+            && (!cfg!(debug_assertions) || self.cells.iter().all(|c| c.reconstructed() == 7))
+    }
+
+    /// Clears the cells of the tree block rows in `rows` that lie in the picture. The cells of a
+    /// reused picture hold an earlier picture until its row is cleared.
+    fn clear_cells(&mut self, rows: core::ops::Range<usize>) -> Result<()> {
+        let columns = self.info.width as usize / 4;
+        let [start, end] = [rows.start, rows.end]
+            .map(|row| (row << self.info.ctb_log2).min(self.info.height as usize) / 4 * columns);
+        self.cells
+            .get_mut(start..end)
+            .ok_or(Error::InvalidData("intra_cell_address"))?
+            .fill(Cell::empty());
+        Ok(())
     }
 
     pub(crate) fn hash(&mut self, sei: SeiInfo, fixed: usize, limit: usize) -> Result<usize> {

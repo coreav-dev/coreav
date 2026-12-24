@@ -1416,6 +1416,7 @@ fn interpolation_accesses_only_the_source_rows_and_the_output() {
     use crate::simd::fence::Fence;
 
     let (mut sources, mut outputs) = (Fence::new(), Fence::new());
+    let mut predictors = Fence::new();
     for (component, limit, taps) in [(Component::Luma, 64, 8), (Component::Chroma, 32, 4)] {
         let lead = taps / 2 - 1;
         let tall = (1..=21).map(|width| (width, limit));
@@ -1485,8 +1486,13 @@ fn interpolation_accesses_only_the_source_rows_and_the_output() {
                     samples.fill(0xabcd);
                     let mut rows = [0; 512];
                     let size = [width, height];
-                    let first = predict_inter_first(request, held, size, &mut predictor, &mut rows)
-                        .unwrap();
+                    let predictor = if predictor.len() <= 1024 {
+                        predictors.hold(&predictor, against_start)
+                    } else {
+                        &mut predictor[..]
+                    };
+                    let first =
+                        predict_inter_first(request, held, size, predictor, &mut rows).unwrap();
                     predict_inter_second(
                         request,
                         held,

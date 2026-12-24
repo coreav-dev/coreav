@@ -7,8 +7,9 @@ const WIDTH: usize = 64;
 const TAPS: usize = 8;
 const BAND: usize = 32;
 
-/// Interleaved rows of the first stage, as many as one band of output rows needs.
-type Held = [[__m256i; 2]; BAND + TAPS - 2];
+/// The interleaved rows of the first stage that one band of output rows needs.
+const HELD: usize = BAND + TAPS - 2;
+type Held = [MaybeUninit<[__m256i; 2]>; HELD];
 
 pub(crate) const BLOCK_SCRATCH_BYTES: usize =
     core::mem::size_of::<Held>() + 2 * core::mem::size_of::<[__m256i; TAPS]>();
@@ -263,17 +264,17 @@ impl<E: Element> Out<E> {
         }
     }
 
-    /// Asks for the cache lines of the output, to write them, before the filter needs them.
+    /// Asks for the cache lines of the output before the filter writes them.
     #[inline(always)]
     fn prefetch(self) {
         let last = self.width - 1;
         for y in 0..self.height {
             let mut x = 0;
             while x < last {
-                unsafe { _mm_prefetch::<_MM_HINT_ET0>(self.at(y, x).cast()) };
+                unsafe { _mm_prefetch::<_MM_HINT_T0>(self.at(y, x).cast()) };
                 x += 32;
             }
-            unsafe { _mm_prefetch::<_MM_HINT_ET0>(self.at(y, last).cast()) };
+            unsafe { _mm_prefetch::<_MM_HINT_T0>(self.at(y, last).cast()) };
         }
     }
 
@@ -606,26 +607,27 @@ unsafe fn both<E: Element, const W: usize, const N: usize, const NARROW: bool>(
             _mm256_packs_epi32(_mm256_sra_epi32(low, count), _mm256_sra_epi32(high, count))
         }
     };
-    let mut held = MaybeUninit::<Held>::uninit();
-    let held = held.as_mut_ptr().cast::<[__m256i; 2]>();
+    let mut held: Held = [const { MaybeUninit::uninit() }; HELD];
     let mut last = line(0);
     let mut ready = 0;
     for start in (0..out.height).step_by(BAND) {
         if start > 0 {
             ready = N - 2;
-            unsafe { held.copy_from(held.wrapping_add(BAND), ready) };
+            held.copy_within(BAND..BAND + ready, 0);
         }
         let rows = BAND.min(out.height - start);
-        for index in ready..rows + N - 2 {
+        let Some(pairs) = held.get_mut(..rows + N - 2) else {
+            return;
+        };
+        for (index, pair) in pairs.iter_mut().enumerate().skip(ready) {
             let next = line(start + index + 1);
-            unsafe { held.wrapping_add(index).write(interleave(last, next)) };
+            pair.write(interleave(last, next));
             last = next;
         }
-        for y in 0..rows {
+        for (y, pairs) in pairs.windows(N - 1).enumerate() {
             let mut sums = [_mm256_setzero_si256(); 2];
-            for (index, pair) in y_taps.chunks_exact(2).enumerate() {
-                let rows = unsafe { held.wrapping_add(y + 2 * index).read() };
-                add_pair(&mut sums, rows, pair);
+            for (rows, taps) in pairs.iter().step_by(2).zip(y_taps.chunks_exact(2)) {
+                add_pair(&mut sums, unsafe { rows.assume_init() }, taps);
             }
             unsafe { out.sums::<W>(start + y, x, sums, 6) };
         }

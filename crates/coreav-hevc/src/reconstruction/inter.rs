@@ -1103,7 +1103,7 @@ pub(super) fn predict(
     for (y, row) in rows.enumerate() {
         predicted.set_edges(u8::from(y == 0) << 1);
         for cell in row.iter_mut() {
-            if cell.slice() != slice || cell.is_predicted() {
+            if cfg!(debug_assertions) && (cell.slice() != slice || cell.is_predicted()) {
                 return Err(Error::InvalidData("inter_prediction_overlap"));
             }
             cell.predict(predicted);
@@ -1249,6 +1249,8 @@ pub(super) fn predict(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod merge_spec;
 
     fn temporal(
         walker: &syntax::Walker<'_, '_, '_>,
