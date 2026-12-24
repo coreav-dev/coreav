@@ -1438,10 +1438,10 @@ impl Search<'_> {
         let predicted = at.starts(starts.get(..len).ok_or(Error::Internal)?, &mut best)?;
         let quantum = (part.width * part.height) as u64 * (1u64 << (self.decision.qp / 6));
         let centre = Probed::from_key(best.integer).ok_or(Error::Internal)?;
-        if centre.score() * NEAR_DIVISOR > quantum {
+        if centre.score() * super::lab("NS", 8) > quantum {
             let mut batches = &HEXAGON[..];
             for _ in 0..if pattern == Pattern::Hexagon {
-                HEXAGON_ROUNDS
+                super::lab("HR", 16) as usize
             } else {
                 0
             } {
@@ -1463,7 +1463,7 @@ impl Search<'_> {
         let mut centre = best.integer;
         for step in [2, 1] {
             let mut batches = &SQUARE[..];
-            for _ in 0..SUBPEL_ROUNDS {
+            for _ in 0..super::lab("SR", 2) as usize {
                 let origin = Probed::from_key(centre).ok_or(Error::Internal)?.mv();
                 centre = centre.max(at.ring(origin, step, batches, &mut best)?);
                 let to = Probed::from_key(centre).ok_or(Error::Internal)?.mv();
@@ -1584,6 +1584,9 @@ impl Search<'_> {
             let Some(value) = *value else {
                 continue;
             };
+            if index >= super::lab("RS", 3) as usize {
+                continue;
+            }
             let (bits, mv) = (value.rate(), value.mv());
             if retained.iter().take(index).flatten().any(|old| old.is(mv)) {
                 continue;
@@ -1688,7 +1691,7 @@ impl Search<'_> {
             let mut first = Mv::default();
             for index in (0..).take(pictures.len()) {
                 if let Some((_, cost, ..)) = chosen {
-                    if cost * NEAR_DIVISOR <= quantum || enclosed.is_some_and(|r| r != index) {
+                    if cost * super::lab("ND", 8) <= quantum || enclosed.is_some_and(|r| r != index) {
                         continue;
                     }
                     *seeds.last_mut().ok_or(Error::Internal)? = Some(self.scaled(first, index));
@@ -1827,7 +1830,7 @@ impl Search<'_> {
         let [whole, horizontal, vertical, split] = &mut plans;
         if whole
             .as_ref()
-            .is_none_or(|plan| plan.rank > bound << (self.decision.qp / 6))
+            .is_none_or(|plan| plan.rank * 100 > (bound * super::lab("SP", 100)) << (self.decision.qp / 6))
         {
             let enclosing = [whole.as_ref().map(|plan| &plan.inter)];
             *horizontal = self.propose(
@@ -1851,7 +1854,7 @@ impl Search<'_> {
                 Layout::Sub([0; 4]),
                 ceiling,
                 &enclosing,
-                Pattern::Hexagon,
+                if super::lab("SH", 0) == 1 { Pattern::Refine } else { Pattern::Hexagon },
             )?;
         }
         let rank = plans.iter().flatten().map(|plan| plan.rank).min();
@@ -1868,7 +1871,7 @@ impl Search<'_> {
             .iter()
             .filter_map(|&index| plans.get(index).and_then(Option::as_ref))
         {
-            if chosen == FINALISTS {
+            if chosen == super::lab("FP", 2) as usize {
                 break;
             }
             let duplicate = finalists
@@ -2285,7 +2288,7 @@ impl Search<'_> {
             });
         }
         let whole_rank = plans.iter().flatten().map(|plan| plan.rank).min();
-        if whole_rank.is_none_or(|rank| rank > SPLIT_SATD << (self.decision.qp / 6)) {
+        if whole_rank.is_none_or(|rank| rank * 100 > (SPLIT_SATD * super::lab("SB", 100)) << (self.decision.qp / 6)) {
             for (plan, layout) in plans
                 .iter_mut()
                 .skip(3)
@@ -2305,7 +2308,7 @@ impl Search<'_> {
         for plan in order
             .iter()
             .filter_map(|&index| plans.get(index).and_then(Option::as_ref))
-            .take(FINALISTS)
+            .take(super::lab("FB", 2) as usize)
         {
             let floor = self.syntax_floor(&plan.inter)?;
             if super::enabled(super::Shortcut::Floors)

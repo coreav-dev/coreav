@@ -259,7 +259,7 @@ pub(super) fn decide(
             let available = intra_availability(border);
             decision.intra(slots, &base, &cbases, available, scope, &mut refusal)?;
             let candidate = slots.best_mut().ok_or(refusal)?;
-            let refined = candidate.refinable();
+            let refined = candidate.refinable() && !(slice.b && match lab("RB", 0) { 0 => false, 1 => !slice.reference, _ => true });
             if refined {
                 prediction.reset(candidate, &base, &cbases, available, sources.refs, (mx, my))?;
                 decision.refine_levels(candidate, prediction, scratch)?;

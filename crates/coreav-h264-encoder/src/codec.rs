@@ -38,6 +38,15 @@ const UNRANKED: (u64, u8) = (u64::MAX, u8::MAX);
 // 8.7.2.4), so the rows of a macroblock row closer than that to the next one
 // are final only once the next row is filtered.
 const DEBLOCKED_SIDE: usize = 3;
+pub(crate) fn lab(k: &str, default: u64) -> u64 {
+    static KNOBS: OnceLock<Vec<(String, u64)>> = OnceLock::new();
+    KNOBS
+        .get_or_init(|| std::env::vars().filter_map(|(k, v)| Some((k.strip_prefix("EXP_")?.to_string(), v.parse().ok()?))).collect())
+        .iter()
+        .find(|(name, _)| name == k)
+        .map_or(default, |(_, v)| *v)
+}
+
 type Ranked = [(u64, u8); 4];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1890,7 +1899,7 @@ impl Decision<'_> {
             .ok_or(Error::Internal)?;
         if let IntraScope::Quick(Some(rank)) = scope
             && self.context.b_slice
-            && luma.0 > rank.saturating_mul(3)
+            && luma.0 * 100 > rank.saturating_mul(super::codec::lab("GB", 300))
         {
             slot.inter = None;
             slot.prune();
