@@ -128,6 +128,12 @@ impl Cell {
         self.bits & LISTS.mask() != 0
     }
 
+    /// Whether both cells use the same lists, references and vectors.
+    pub(super) fn same_motion(self, other: Self) -> bool {
+        (self.bits ^ other.bits) & (LISTS.mask() | REFERENCES.mask()) == 0
+            && self.vectors == other.vectors
+    }
+
     pub(super) const fn skipped(self) -> bool {
         self.bits & SKIPPED.mask() != 0
     }
