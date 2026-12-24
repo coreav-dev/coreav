@@ -27,10 +27,13 @@
 //!     fragments (measured on crafted files; the cause is not established);
 //!   - data and other text streams: none.
 //! - A sample of duration 0 gets the fallback duration of its codec.
+//! - In a listing of several edits, or of one at another rate, a packet of
+//!   a track without composition offsets keeps the duration of the sample
+//!   whose place in the tables it has in the listing, not its own sample's.
 //! - The last sample of the tables keeps its stored duration too (an AC-3,
 //!   E-AC-3 or MPEG audio one gets a frame). One of duration 0, or the last
-//!   one a listing of several edits presents, lasts until the stream's
-//!   duration as `ffprobe` reports it (the smallest of the media header's,
+//!   packet of a listing longer than the tables, when it is presented, lasts
+//!   until the stream's duration as `ffprobe` reports it (the smallest of the media header's,
 //!   the `stts` sum and the edits' durations added up; for a data or text
 //!   stream other than a timecode without an edit list, at least the
 //!   longest audio or video stream's, else the movie's), counted from its
@@ -78,13 +81,12 @@
 //! A track whose samples are all in movie fragments keeps its decode times
 //! (no snap), and its samples are never marked discarded.
 //!
-//! A track with several edits at rate 1 (overlapping and backward windows
-//! included) in a movie without fragments is listed by that note's model,
+//! A track with several edits, or one at another rate than 1, which `ffprobe`
+//! ignores, in a movie without fragments is listed by that note's model,
 //! rules 1 to 9: each media edit in turn, from its preroll sample to the
 //! sync sample after its last presented one, its times anchored on the
 //! first edit's snap and on each later edit's first sample's decode time,
-//! so that a sample can be listed several times. Lists with dwells or other rates keep the library's listing (no
-//! presentation times).
+//! so that a sample can be listed several times.
 //!
 //! Composition offsets of a version 0 `ctts` are read signed, as `ffprobe`
 //! reads them (`KD-CTTS-UNSIGNED`): a negative one moves its sample's times
@@ -557,7 +559,6 @@ pub(super) fn probe<S: Source>(
             head.start = start;
         }
         copy_starts.push(if simple { head.start } else { from_packets });
-        priming.push(skip);
         shifts.push(dts_shift(movie, track, &mut *source, limits));
         steps.push(head.steps.first().copied());
         let undecoded = undecoded(movie, track);
@@ -697,7 +698,8 @@ pub(super) fn probe<S: Source>(
         } else {
             skip
         };
-        if initial > 0 {
+        priming.push(if movie.has_fragments() { skip } else { initial });
+        if initial > 0 || edited && !movie.has_fragments() {
             if let Some((_, padding)) = stream
                 .entries
                 .iter_mut()
@@ -1492,6 +1494,12 @@ fn first_decoded<S: Source>(
     sync
 }
 
+/// The ticks a second that `ffprobe` measures the entries of an edit list in:
+/// it takes a movie timescale past `i32::MAX` as 1.
+fn edit_timescale(movie: &Movie) -> u128 {
+    i32::try_from(movie.timescale).map_or(1, |_| u128::from(movie.timescale))
+}
+
 /// The media time and the duration of the entries of a track's edit list,
 /// from its first media edit on.
 fn media_edits(track: &Track) -> impl Iterator<Item = (i64, u64)> {
@@ -1560,51 +1568,9 @@ fn replay_depth<S: Source>(
     Ok(u32::try_from(depth).ok())
 }
 
-/// Whether `ffprobe`'s answer for a track without fragments depends on its
-/// edit list in a way that is not known: when the list presents nothing,
-/// starts past the end of the samples or has a media time below -1, when
-/// its first media edit has no length in a track that is audio or
-/// `reorders` frames, or when any entry shows no sample of such H.264.
-pub(super) fn unsettled_edits<S: Source>(
-    movie: &Movie,
-    track: &Track,
-    reorders: bool,
-    source: &mut S,
-    limits: &Limits,
-) -> Result<bool, coreav_isobmff::Error> {
-    if movie.has_fragments() || track.edits.is_empty() {
-        return Ok(false);
-    }
-    let Some((start, length)) = media_edits(track).next() else {
-        return Ok(true);
-    };
-    let late = u64::try_from(start).is_ok_and(|start| start >= track.sample_duration);
-    let bare = length == 0 && (reorders || track.kind == TrackKind::Audio);
-    if late || bare || track.edits.iter().any(|edit| edit.media_time < -1) {
-        return Ok(true);
-    }
-    if !reorders || track.description.codec != Codec::H264 {
-        return Ok(false);
-    }
-    if replayed(movie, track) {
-        return Ok(replay_depth(movie, track, source, limits)?.is_none());
-    }
-    let den = u128::from(movie.timescale.max(1));
-    let ticks = (u128::from(length) * u128::from(track.timescale) + den / 2) / den;
-    let end = start.saturating_add(i64::try_from(ticks).unwrap_or(i64::MAX));
-    let mut budget = Budget::new(limits);
-    for packet in movie.packets(track.index, source, limits, &mut budget)? {
-        let packet = signed_offsets(track, packet?);
-        if packet.cts >= start && packet.cts < end {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
 /// Whether a track's edit list presents none of its media, so that
 /// `ffprobe` decodes nothing of it.
-fn only_empty_edits(movie: &Movie, track: &Track) -> bool {
+pub(super) fn only_empty_edits(movie: &Movie, track: &Track) -> bool {
     !movie.has_fragments() && !track.edits.is_empty() && media_edits(track).next().is_none()
 }
 
@@ -2307,7 +2273,7 @@ fn media_duration(movie: &Movie, track: &Track) -> Option<i64> {
         }
         (coreav_isobmff::EditList::None, Some(samples)) => Some(samples),
         (_, Some(samples)) if !movie.has_fragments() && movie.timescale > 0 => {
-            let den = u128::from(movie.timescale);
+            let den = edit_timescale(movie);
             let listed = track.edits.iter().try_fold(0u128, |sum, edit| {
                 let ticks = u128::from(edit.segment_duration) * u128::from(track.timescale);
                 sum.checked_add((ticks + den / 2) / den)
@@ -2323,7 +2289,7 @@ fn media_duration(movie: &Movie, track: &Track) -> Option<i64> {
             // A leading empty edit counts too, rounded to the nearest tick
             // (the development set: 7 files whose duration differed agree),
             // no longer than the samples or the media header.
-            let den = u128::from(movie.timescale);
+            let den = edit_timescale(movie);
             u128::from(empty)
                 .checked_add(u128::from(segment))
                 .and_then(|t| t.checked_mul(u128::from(track.timescale)))
@@ -2911,6 +2877,20 @@ struct Segment {
     overlap: bool,
 }
 
+impl Spliced {
+    /// The duration of the packet listed after `listed` others in a track
+    /// without composition offsets: `ffprobe` gives it that of the sample at
+    /// that place in the tables, or one frame of a [`Plan::framed`] codec.
+    /// `None` past them, or where that is 0.
+    fn lasting(&self, listed: usize, plan: Plan) -> Option<Option<i64>> {
+        let sample = self.samples.get(listed)?;
+        if let (true, Fill::Frame(Some(frame))) = (plan.framed, plan.fill) {
+            return Some(Some(frame));
+        }
+        (sample.duration > 0).then(|| Some(i64::from(sample.duration)))
+    }
+}
+
 impl Segment {
     fn presents(&self, cts: i64, duration: u32) -> bool {
         let (start, end) = self.window;
@@ -3225,7 +3205,7 @@ fn spliced_within<S: Source>(
     let audio = track.kind == TrackKind::Audio;
     let ctts = track.ctts_version().is_some();
     let timescale = i64::from(track.timescale.max(1));
-    let den = u128::from(movie.timescale);
+    let den = edit_timescale(movie);
     // Each entry's duration in media ticks, rounded to the nearest, halves
     // up; its start, the sum of those before it.
     let mut start: i64 = 0;
@@ -3390,7 +3370,7 @@ fn edit_plan<S: Source>(
     // is before the media ends.
     let edit_end = (segment > 0 && movie.timescale > 0)
         .then(|| {
-            let den = u128::from(movie.timescale);
+            let den = edit_timescale(movie);
             let ticks = (u128::from(segment) * u128::from(track.timescale) + den / 2) / den;
             i64::try_from(ticks).ok().and_then(|t| m.checked_add(t))
         })
@@ -3724,7 +3704,7 @@ fn tail(
             segment,
             ..
         } if segment > 0 && movie.timescale > 0 => {
-            let den = u128::from(movie.timescale);
+            let den = edit_timescale(movie);
             let ticks = (u128::from(segment) * u128::from(track.timescale) + den / 2) / den;
             Some(
                 media_time
@@ -3733,7 +3713,7 @@ fn tail(
                     .min(media),
             )
         }
-        coreav_isobmff::EditList::Multiple => None,
+        coreav_isobmff::EditList::Multiple | coreav_isobmff::EditList::Unsupported => None,
         _ => return None,
     };
     Some(Tail {
@@ -3832,7 +3812,7 @@ fn listed_duration(movie: &Movie, track: &Track) -> Option<i64> {
     take(track.mdhd_duration);
     take(track.sample_duration);
     if !track.edits.is_empty() && movie.timescale > 0 {
-        let den = u128::from(movie.timescale);
+        let den = edit_timescale(movie);
         let sum: u128 = track
             .edits
             .iter()
@@ -3980,8 +3960,9 @@ fn audio_frame(track: &Track, step: i64) -> i64 {
 /// (ISO/IEC 14496-12 8.6.1.2), as every other does; an audio track's also
 /// carries the padding it decodes past the end of the presentation
 /// ([`Tail`]). A sample of no duration, or the last one a listing of several
-/// edits presents, lasts until the stream's end; one that starts at or
-/// after it gets no sample duration (raw audio grouped into packets keeps
+/// edits presents past as many packets as the tables have samples
+/// ([`Spliced::lasting`]), lasts until the stream's end; one that starts at
+/// or after it gets no sample duration (raw audio grouped into packets keeps
 /// its group's).
 fn trim_last(queue: &mut Queue, plan: Plan, tables: u64, raw: bool, spliced: bool) {
     let Some((p, d, _, discard)) = queue.back_mut() else {
@@ -3993,10 +3974,23 @@ fn trim_last(queue: &mut Queue, plan: Plan, tables: u64, raw: bool, spliced: boo
     if let Some(tail) = plan.tail {
         *discard = tail.padding(p);
     }
-    if plan.ctts || d.is_some() {
+    if plan.ctts {
         return;
     }
-    if !(spliced && p.presented) {
+    let pts = p.pts.and_then(|r| i64::try_from(r.round()).ok());
+    let left = plan
+        .end
+        .zip(pts)
+        .map(|(end, t)| end.saturating_sub(t))
+        .filter(|left| *left > 0);
+    let cut = spliced && p.presented;
+    if let (true, Some(left), Some(tail)) = (cut, left, plan.tail) {
+        *discard = tail.trimmed(left);
+    }
+    if d.is_some() {
+        return;
+    }
+    if !cut {
         if let (true, Fill::Frame(Some(frame))) = (plan.framed, plan.fill) {
             *d = Some(Some(frame));
             return;
@@ -4006,12 +4000,6 @@ fn trim_last(queue: &mut Queue, plan: Plan, tables: u64, raw: bool, spliced: boo
             return;
         }
     }
-    let pts = p.pts.and_then(|r| i64::try_from(r.round()).ok());
-    let left = plan
-        .end
-        .zip(pts)
-        .map(|(end, t)| end.saturating_sub(t))
-        .filter(|left| *left > 0);
     if let (Some(left), Some(tail)) = (left, plan.tail) {
         *discard = tail.trimmed(left);
     }
@@ -4193,14 +4181,15 @@ impl<S: Source> PacketSource for IsoPackets<S> {
         let pts_of = |p: &coreav_isobmff::Packet| p.pts.and_then(|r| i64::try_from(r.round()).ok());
         // Per track, where the chunk of the last compressed frames starts.
         let mut chunks: Vec<(u64, u64)> = vec![(0, u64::MAX); tracks];
-        // Per track with several edits, the segment and sample listed next.
-        let mut cursors: Vec<(usize, usize)> = vec![(0, 0); tracks];
+        // Per track with several edits, the segment and sample listed next,
+        // and how many packets came before.
+        let mut cursors: Vec<(usize, usize, usize)> = vec![(0, 0, 0); tracks];
         let refill = |i: usize,
                       queues: &mut Vec<Queue>,
                       done: &mut Vec<bool>,
                       iters: &mut Vec<coreav_isobmff::Packets<'_, Shared<'_, S>>>,
                       chunks: &mut Vec<(u64, u64)>,
-                      cursors: &mut Vec<(usize, usize)>|
+                      cursors: &mut Vec<(usize, usize, usize)>|
          -> Result<(), Failure> {
             let (Some(queue), Some(finished), Some(iter), Some(chunk)) = (
                 queues.get_mut(i),
@@ -4216,26 +4205,28 @@ impl<S: Source> PacketSource for IsoPackets<S> {
                     let Some(cursor) = cursors.get_mut(i) else {
                         return Ok(());
                     };
+                    let plan = prepared.plans.get(i).copied().unwrap_or_default();
                     let next = loop {
                         let Some(segment) = spliced.segments.get(cursor.0) else {
                             break None;
                         };
                         let at = cursor.1.max(segment.first);
                         if at > segment.last {
-                            *cursor = (cursor.0.saturating_add(1), 0);
+                            *cursor = (cursor.0.saturating_add(1), 0, cursor.2);
                             continue;
                         }
                         cursor.1 = at.saturating_add(1);
                         let Some(p) = spliced.samples.get(at).map(|h| h.packet(segment)) else {
                             break None;
                         };
-                        break Some((p, None, None, None));
+                        let listed = cursor.2;
+                        cursor.2 = listed.saturating_add(1);
+                        break Some((p, spliced.lasting(listed, plan), None, None));
                     };
                     match next {
                         Some(p) => queue.push_back(p),
                         None => {
                             *finished = true;
-                            let plan = prepared.plans.get(i).copied().unwrap_or_default();
                             let tables =
                                 movie.tracks.get(i).map_or(0, |t| u64::from(t.sample_count));
                             trim_last(queue, plan, tables, false, true);

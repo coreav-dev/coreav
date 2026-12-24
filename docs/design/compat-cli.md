@@ -2013,10 +2013,9 @@ stream oracle checks. The other fields include:
   included ([edit lists](edit-lists.md)), and states the most packets that
   come before one shown earlier than they are, at most 16 and at least what
   the stream itself states. Random lists on four streams agree whenever
-  every entry shows a sample. An entry of no length or past the end of the
-  samples follows a rule that is not known: a file on disk then states 16
-  for a list that CoreAV applies and the stream's own value otherwise, and a
-  pipe goes to the fallback. H.265 states the stream's own value.
+  every entry shows a sample; the others are known differences
+  ([edit lists](edit-lists.md#known-differences-of-coreav-ffprobe)). H.265
+  states the stream's own value.
 - H.264 and AAC whose edit list holds only empty edits are never decoded:
   the entries that only decoding tells (`profile`, `pix_fmt`, `field_order`,
   `bits_per_raw_sample` and the like) are unknown, `level` is -99 and

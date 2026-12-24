@@ -37,8 +37,7 @@ These go to the fallback:
 - a summary without sections of a **Tables** file, because FFmpeg's summary text there contains a memory address;
 - packets, frames, counts, read intervals, detailed diagnostics, a forced format other than MP4 and descriptors other than 0, all before any input is read;
 - containers other than MP4, fragmented files, and any top-level box that the walk does not know;
-- in every reach but **Any**: cover pictures, chapter, subtitle and timecode tracks, and H.264 whose `field_order` is `unknown`, which FFmpeg may still decode;
-- edit lists whose effect is not known: only empty edits, a first media edit past the end of the samples, a media time below -1, a first media edit of no length for audio and reordered video, and, for H.264 that reorders frames, an entry that shows no sample;
+- in every reach but **Any**: cover pictures, chapter, subtitle and timecode tracks, and H.264 whose `field_order` is `unknown`, which FFmpeg may still decode, unless its edit list holds only empty edits;
 - input that no container reader recognises, so the fallback reports the error.
 
 ## Bounds

@@ -246,8 +246,31 @@ detail than the rules above say:
   decode order that the edit presents, not of `F`. The two differ when an
   edit ends before `F` is shown.
 
+- In a track without composition offsets, a packet's duration is that of the
+  sample whose place in the tables it has in the listing (the tenth packet
+  has the tenth sample's), not its own sample's. AC-3, E-AC-3 and MPEG audio
+  packets last one frame. The last packet of a listing with more packets than
+  the track has samples lasts until the end of the stream.
+
 How it times an entry that presents no sample, or lists whose first media
 edit presents a single picture, is not modelled.
+
+### Known differences of `coreav ffprobe`
+
+`ffprobe` follows rules that are not known for these lists in a file without
+fragments. `coreav ffprobe` answers them, on disk and on standard input, but
+the entries named here can differ:
+
+| Edit list | Entries |
+|---|---|
+| First media edit starts past the end of the samples | `has_b_frames` of H.264 that reorders frames; `initial_padding` of audio |
+| First media edit has no length | `has_b_frames` of H.264 that reorders frames; `initial_padding` of PCM |
+| Media time below -1 | the same two, and `duration` with what is computed from it |
+| Any other entry that shows no sample | `has_b_frames` of H.264 that reorders frames |
+| Only empty edits, in codecs other than H.264 and AAC | what only decoding tells: `pix_fmt`, `color_range`, the picture's size, `has_b_frames` |
+
+`has_b_frames` is then 16 for a list of several entries that CoreAV applies,
+and what the stream itself states otherwise.
 
 CoreAV's packets differ from this in three ways, and each one is a known divergence
 (KD-EDIT-MULTI):

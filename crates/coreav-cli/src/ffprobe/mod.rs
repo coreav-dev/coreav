@@ -388,9 +388,7 @@ pub fn probe_reached<'a, S: Source + 'a>(
 /// Which samples of an ISO base media file `ffprobe` can read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reach {
-    /// All of them, in a file on disk.
-    File,
-    /// All of them, in any order, in a pipe read to its end.
+    /// All of them, in any order.
     Any,
     /// All of them, in a pipe short enough to be held in its read buffer.
     Held,
@@ -414,7 +412,7 @@ fn probe_with_purpose<'a, S: Source + 'a>(
     limits: &coreav_isobmff::Limits,
     purpose: Purpose,
 ) -> Result<Probed<'a>, Failure> {
-    probe_with_reach(source, size, name, force, limits, purpose, Reach::File)
+    probe_with_reach(source, size, name, force, limits, purpose, Reach::Any)
 }
 
 fn probe_with_reach<'a, S: Source + 'a>(

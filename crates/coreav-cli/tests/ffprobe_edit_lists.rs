@@ -12,9 +12,6 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-/// The refusal of a command that would go to the fallback.
-const REFUSED: i32 = 4;
-
 struct Fixtures(PathBuf);
 
 impl Fixtures {
@@ -61,6 +58,51 @@ impl Fixtures {
                 "1",
                 "-x264-params",
                 &params,
+                "-video_track_timescale",
+                "12800",
+            ],
+        )
+    }
+
+    /// Pictures whose colours only the parameter sets state.
+    fn coloured(&self) -> Vec<u8> {
+        let params = "colorprim=bt709:transfer=bt709:colormatrix=bt709";
+        self.make(
+            "coloured.mp4",
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=64x48:r=25:d=2",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-x264-params",
+                params,
+                "-movflags",
+                "-write_colr",
+            ],
+        )
+    }
+
+    /// The same pictures in H.265, reordered.
+    fn h265(&self) -> Vec<u8> {
+        self.make(
+            "h265.mp4",
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=64x64:r=25:d=2",
+                "-c:v",
+                "libx265",
+                "-pix_fmt",
+                "yuv420p",
+                "-tag:v",
+                "hvc1",
+                "-x265-params",
+                "log-level=none:pools=none:frame-threads=1:keyint=10:bframes=2",
                 "-video_track_timescale",
                 "12800",
             ],
@@ -131,6 +173,11 @@ fn layouts(ticks: u32, second: i32) -> Vec<(&'static str, Vec<Edit>)> {
         ("double speed", vec![(ms(500), at(80), 2 * UNIT)]),
         ("half speed", vec![(ms(500), at(80), UNIT / 2)]),
         ("dwell", vec![(ms(500), at(80), 0)]),
+        ("from the start", vec![(ms(500), 0, UNIT)]),
+        (
+            "empty, then from the start",
+            vec![empty(300), (ms(500), 0, 2 * UNIT)],
+        ),
         (
             "dwell, then media",
             vec![(ms(500), at(80), 0), (ms(600), at(80), UNIT)],
@@ -186,6 +233,8 @@ fn streams_with_unusual_edit_lists_are_described_as_the_pinned_ffmpeg_describes_
         ("reordered", fixtures.h264(10, 2), 1, 12_800),
         ("aac", fixtures.sound("aac.mp4", "aac"), 48, 48_000),
         ("pcm", fixtures.sound("pcm.mov", "pcm_s16le"), 48, 48_000),
+        ("opus", fixtures.sound("opus.mp4", "libopus"), 48, 48_000),
+        ("h265", fixtures.h265(), 1, 12_800),
     ] {
         for (layout, edits) in layouts(ticks, second) {
             let bytes = edited(&file, &edits, &[]);
@@ -197,17 +246,45 @@ fn streams_with_unusual_edit_lists_are_described_as_the_pinned_ffmpeg_describes_
     }
 }
 
+/// `bytes` with the word `at` bytes after the kind of its first `kind` box
+/// replaced.
+fn with_word(mut bytes: Vec<u8>, kind: &[u8; 4], at: usize, value: u32) -> Vec<u8> {
+    let at = bytes.windows(4).position(|w| w == kind).unwrap() + at;
+    bytes[at..at + 4].copy_from_slice(&value.to_be_bytes());
+    bytes
+}
+
 #[test]
-fn an_edit_list_lasts_no_longer_than_the_samples_whatever_the_media_header_says() {
+fn an_edit_list_lasts_no_longer_than_the_samples_or_the_media_header() {
     let fixtures = Fixtures::new("header");
     let edits = [(9000, 0, UNIT), (400, 0, UNIT)];
-    let mut bytes = edited(&fixtures.h264(10, 0), &edits, &[]);
-    let duration = bytes.windows(4).position(|w| w == b"mdhd").unwrap() + 20;
-    bytes[duration..duration + 4].copy_from_slice(&100_000u32.to_be_bytes());
-    let path = fixtures.write("header.mp4", &bytes);
-    let text = same("header", both(&SUMMARY, Some(&path), &[]));
-    let report: serde_json::Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(report["streams"][0]["duration_ts"], 25_600);
+    let file = edited(&fixtures.h264(10, 0), &edits, &[]);
+    for (stated, duration) in [(100_000, 25_600), (10_000, 10_000)] {
+        let bytes = with_word(file.clone(), b"mdhd", 20, stated);
+        let path = fixtures.write("header.mp4", &bytes);
+        let text = same("header", both(&SUMMARY, Some(&path), &[]));
+        let report: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(report["streams"][0]["duration_ts"], duration);
+    }
+}
+
+#[test]
+fn edits_are_measured_in_seconds_where_the_movie_timescale_is_past_i32() {
+    let fixtures = Fixtures::new("timescale");
+    let file = fixtures.h264(10, 0);
+    for (timescale, edits) in [
+        (1 << 31, vec![(1 << 30, 0, UNIT), (1 << 30, 5120, UNIT)]),
+        (1 << 31, vec![(1, 5120, UNIT)]),
+        (u32::MAX, vec![(1 << 30, 5120, 0)]),
+        ((1 << 31) - 1, vec![(1 << 30, 5120, 0)]),
+    ] {
+        let label = format!("{timescale}, {edits:?}");
+        let bytes = movie_first(&edited(&file, &edits, &[]));
+        let bytes = with_word(bytes, b"mvhd", 16, timescale);
+        let path = fixtures.write("timescale.mp4", &bytes);
+        same(&label, both(&SUMMARY, Some(&path), &[]));
+        same(&label, both(&SUMMARY, None, &bytes));
+    }
 }
 
 #[test]
@@ -226,6 +303,7 @@ fn an_edit_list_that_presents_nothing_leaves_the_stream_undecoded() {
     let fixtures = Fixtures::new("empty");
     for (name, file, ticks) in [
         ("h264", fixtures.h264(10, 2), 1),
+        ("h264 with stated colours", fixtures.coloured(), 1),
         ("aac", fixtures.sound("aac.mp4", "aac"), 48),
     ] {
         for edits in [
@@ -237,8 +315,7 @@ fn an_edit_list_that_presents_nothing_leaves_the_stream_undecoded() {
             let text = same(name, both(&SUMMARY, Some(&path), &[]));
             let report: serde_json::Value = serde_json::from_str(&text).unwrap();
             assert!(report["streams"][0].get("profile").is_none(), "{name}");
-            let (native, _) = both(&SUMMARY, None, &movie_first(&bytes));
-            assert_eq!(native.status.code(), Some(REFUSED), "{name}");
+            same(name, both(&SUMMARY, None, &movie_first(&bytes)));
         }
     }
 }
@@ -257,6 +334,7 @@ fn the_reordering_depth_follows_the_packets_an_edit_list_repeats() {
         vec![(9000, 5120, UNIT), (400, 0, UNIT)],
         vec![(300, -1, UNIT), (400, 5120, UNIT), (400, 15_360, 0)],
         vec![(400, -1300, UNIT), (400, 5120, UNIT)],
+        vec![(400, 5120, UNIT), (400, 64_000, UNIT)],
     ] {
         let bytes = edited(&file, &edits, &[]);
         let path = fixtures.write("depth.mp4", &bytes);
@@ -283,18 +361,13 @@ fn the_reordering_depth_follows_the_packets_an_edit_list_repeats() {
 }
 
 #[test]
-fn a_pipe_refuses_edits_whose_effect_is_not_known() {
-    let fixtures = Fixtures::new("refused");
+fn a_pipe_is_answered_as_the_file_is_where_the_effect_of_an_edit_is_not_known() {
+    let fixtures = Fixtures::new("unknown");
     let (video, sound) = (fixtures.h264(10, 2), fixtures.sound("aac.mp4", "aac"));
     for (name, file, edits) in [
         ("past the end", &video, vec![(400, 64_000, UNIT)]),
         ("sound past the end", &sound, vec![(19_200, 240_000, UNIT)]),
         ("no length", &video, vec![(0, 10_240, UNIT)]),
-        (
-            "sound of no length",
-            &sound,
-            vec![(0, 0, UNIT), (26_880, 5760, UNIT)],
-        ),
         ("nothing shown", &video, vec![(40, 0, UNIT)]),
         (
             "one of no length",
@@ -312,12 +385,43 @@ fn a_pipe_refuses_edits_whose_effect_is_not_known() {
             vec![(7056, -24_164, UNIT), (26_880, 36_480, UNIT)],
         ),
     ] {
-        let bytes = edited(file, &edits, &[]);
-        let (native, _) = both(&SUMMARY, None, &movie_first(&bytes));
-        assert_eq!(native.status.code(), Some(REFUSED), "{name}");
+        let bytes = movie_first(&edited(file, &edits, &[]));
         let path = fixtures.write("file.mp4", &bytes);
-        let (native, _) = both(&SUMMARY, Some(&path), &[]);
-        assert!(native.status.success(), "{name}");
+        let entries = ["-of", "json", "-show_streams"];
+        let (piped, _) = both(&entries, None, &bytes);
+        let (stored, _) = both(&entries, Some(&path), &[]);
+        assert!(piped.status.success(), "{name}: {piped:?}");
+        assert!(stored.status.success(), "{name}: {stored:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&piped.stdout),
+            String::from_utf8_lossy(&stored.stdout),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_file_redirected_to_standard_input_is_answered_whatever_its_edit_list() {
+    let fixtures = Fixtures::new("redirected");
+    for (name, file, edits) in [
+        ("h264", fixtures.h264(10, 2), (300, -1, UNIT)),
+        ("aac", fixtures.sound("aac.mp4", "aac"), (14_400, -1, UNIT)),
+    ] {
+        let path = fixtures.write("redirected.mp4", &edited(&file, &[edits], &[]));
+        let run = |command: &mut Command| {
+            command
+                .args(["-v", "error"])
+                .args(SUMMARY)
+                .args(["-i", "-"])
+                .stdin(std::fs::File::open(&path).unwrap())
+                .output()
+                .unwrap()
+        };
+        let native = run(Command::new(env!("CARGO_BIN_EXE_coreav"))
+            .arg("ffprobe")
+            .env("COREAV_STRICT_SAFE", "1"));
+        let reference = run(&mut Command::new(test_oracle::require().ffprobe()));
+        same(name, (native, reference));
     }
 }
 
@@ -368,7 +472,7 @@ fn packets_of_later_edits_are_timed_from_the_first_picture_each_one_shows() {
         ),
     ] {
         let path = fixtures.write("packets.mp4", &edited(file, &edits, &[]));
-        let entries = ["-show_entries", "packet=pts,dts,pos,flags"];
+        let entries = ["-show_entries", "packet=pts,dts,duration,pos,flags"];
         same(name, both(&entries, Some(&path), &[]));
     }
     // An edit that shows no picture is listed too; its times are not known.
@@ -376,4 +480,105 @@ fn packets_of_later_edits_are_timed_from_the_first_picture_each_one_shows() {
     let path = fixtures.write("none.mp4", &edited(&fixtures.h264(1, 0), &edits, &[]));
     let entries = ["-show_entries", "packet=pos,flags"];
     same("shows none", both(&entries, Some(&path), &[]));
+}
+
+#[test]
+fn packets_of_an_edit_list_last_as_long_as_the_pinned_ffmpeg_says() {
+    let fixtures = Fixtures::new("durations");
+    let video = fixtures.h264(10, 0);
+    let sound = fixtures.sound("aac.mp4", "aac");
+    // Fifty pictures of 256, 512, 768 and 1,024 ticks in turn.
+    let steps: Vec<u32> = (0..50).flat_map(|at| [1, 256 * (1 + at % 4)]).collect();
+    let varied = edited(&video, &[], &[table(*b"stts", 0, 2, &steps)]);
+    for (name, file, edits) in [
+        ("cut in a packet", &sound, vec![(25_920, 31_680, 2 * UNIT)]),
+        (
+            "two empty, then cut in a packet",
+            &sound,
+            vec![(39_840, -1, UNIT), (7680, -1, UNIT), (15_120, 71_040, UNIT)],
+        ),
+        (
+            "to the short last sample",
+            &sound,
+            vec![(72_960, 84_480, 0)],
+        ),
+        (
+            "more packets than samples",
+            &sound,
+            vec![(27_168, 0, UNIT), (21_696, 51_840, UNIT)],
+        ),
+        (
+            "more pictures than samples",
+            &video,
+            vec![(1695, 436, UNIT), (1352, 22_528, UNIT)],
+        ),
+        (
+            "samples of several durations",
+            &varied,
+            vec![(600, 16_384, 2 * UNIT)],
+        ),
+        (
+            "back over samples of several durations",
+            &varied,
+            vec![(400, 20_480, UNIT), (900, 4096, UNIT)],
+        ),
+        (
+            "frames of one length",
+            &fixtures.sound("mp3.mp4", "libmp3lame"),
+            vec![(49_920, 57_600, UNIT), (65_808, 9400, UNIT)],
+        ),
+    ] {
+        let path = fixtures.write("durations.mp4", &edited(file, &edits, &[]));
+        same(name, both(&["-show_packets"], Some(&path), &[]));
+    }
+}
+
+/// Numbers that look random and are the same in every run.
+struct Draw(u64);
+
+impl Draw {
+    fn below(&mut self, end: u32) -> u32 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        u32::try_from(self.0 >> 33).unwrap() % end
+    }
+}
+
+#[test]
+fn drawn_edit_lists_that_show_media_are_described_as_the_pinned_ffmpeg_describes_them() {
+    let fixtures = Fixtures::new("drawn");
+    let mut draw = Draw(656);
+    for (name, file, ticks, frame) in [
+        ("reordered", fixtures.h264(10, 2), 1, 512),
+        ("plain", fixtures.h264(12, 0), 1, 512),
+        ("h265", fixtures.h265(), 1, 512),
+        ("aac", fixtures.sound("aac.mp4", "aac"), 48, 1920),
+        ("opus", fixtures.sound("opus.mp4", "libopus"), 48, 1920),
+        ("pcm", fixtures.sound("pcm.mov", "pcm_s16le"), 48, 1920),
+    ] {
+        for _ in 0..10 {
+            let mut edits: Vec<Edit> = (0..1 + draw.below(4))
+                .map(|_| {
+                    let length = (120 + draw.below(1200)) * ticks;
+                    let start = match draw.below(6) {
+                        0 => -1,
+                        _ => i32::try_from(draw.below(46)).unwrap() * frame,
+                    };
+                    (
+                        length,
+                        start,
+                        [UNIT, UNIT, 0, 2 * UNIT][draw.below(4) as usize],
+                    )
+                })
+                .collect();
+            edits.push((400 * ticks, 10 * frame, UNIT));
+            let bytes = movie_first(&edited(&file, &edits, &[]));
+            let path = fixtures.write("drawn.mp4", &bytes);
+            let label = format!("{name}, {edits:?}");
+            same(&label, both(&SUMMARY, Some(&path), &[]));
+            same(&label, both(&SUMMARY, None, &bytes));
+        }
+    }
 }
