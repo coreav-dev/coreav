@@ -520,7 +520,8 @@ fn short_packets_at_a_low_bit_rate_are_not_silent() {
     }
 }
 
-/// Without `-vbr` the size of a packet depends on the build of libopus.
+/// Without `-vbr off` the size of a packet depends on the build of libopus,
+/// and so does the rounding of a rate that is not whole bytes a packet.
 #[test]
 fn opus_options_beside_an_encoded_video_match_the_oracle() {
     let fixture = fixture("options-video");
@@ -538,7 +539,7 @@ fn opus_options_beside_an_encoded_video_match_the_oracle() {
         success(probe.unwrap())
     };
     for options in [
-        "-ar 12000 -vbr off -frame_duration 2.5 -b:a 24k",
+        "-ar 12000 -vbr off -frame_duration 2.5 -b:a 32k",
         "-ac 1 -vbr off -frame_duration 60",
         "-vbr off -application lowdelay -b:a 64k",
     ] {
