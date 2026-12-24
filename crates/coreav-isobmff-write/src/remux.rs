@@ -98,6 +98,7 @@ pub fn remux_mp4<S: Source, W: Write>(
         allowlist,
         options,
         &origins,
+        None,
         none,
         out,
     )
@@ -139,6 +140,7 @@ pub fn remux_mp4_inputs_with_options<S: Source, W: Write>(
     out: W,
 ) -> Result<RemuxSummary, ExtractError> {
     let origins = options.origins.clone();
+    let movie_timescale = options.movie_timescale;
     let options = RemuxOptions {
         timecodes: options.timecodes.clone(),
         interleave_packets: options.interleave_packets,
@@ -159,6 +161,7 @@ pub fn remux_mp4_inputs_with_options<S: Source, W: Write>(
         allowlist,
         &options,
         &origins,
+        movie_timescale,
         none,
         out,
     )
@@ -237,6 +240,7 @@ pub fn remux_mp4_replacing<S: Source, R: Source, W: Write>(
         allowlist,
         options,
         &origins,
+        None,
         replacements,
         out,
     )
@@ -250,7 +254,8 @@ enum Replaced {
 }
 
 /// The full-file remux, with or without replaced streams. `origins` are
-/// the sources' origins ([`RemuxOptions::origin`]), in input order.
+/// the sources' origins ([`RemuxOptions::origin`]), in input order, and
+/// `movie_timescale` is [`RemuxInputsOptions::movie_timescale`].
 #[allow(clippy::too_many_arguments)]
 fn remux<S: Source, R: Source, W: Write>(
     inputs: Vec<S>,
@@ -259,6 +264,7 @@ fn remux<S: Source, R: Source, W: Write>(
     allowlist: &Allowlist,
     options: &RemuxOptions,
     origins: &[Rational],
+    movie_timescale: Option<u32>,
     replacements: Replacements<'_, R>,
     mut out: W,
 ) -> Result<RemuxSummary, ExtractError> {
@@ -338,9 +344,16 @@ fn remux<S: Source, R: Source, W: Write>(
     if multiple && movie.has_fragments() {
         return Err(unsupported("fragmented sources in a multiple-input remux").into());
     }
+    let clock = movie_timescale.unwrap_or(movie.timescale);
+    if movie_timescale.is_some() && clock.checked_rem(movie.timescale) != Some(0) {
+        return Err(unsupported("a movie timescale that is no multiple of the source's").into());
+    }
     for source in &mut other_sources {
         let other = probe(&mut *source, limits, allowlist)?;
-        if other.compressed || other.has_fragments() || other.timescale != movie.timescale {
+        if other.compressed
+            || other.has_fragments()
+            || (other.timescale != movie.timescale && other.timescale != clock)
+        {
             return Err(unsupported(
                 "multiple-input remux needs unfragmented sources with equal movie timescales",
             )
@@ -648,7 +661,11 @@ fn remux<S: Source, R: Source, W: Write>(
     // one would round in the source's movie timescale, the movie timescale
     // becomes a common multiple of it and that stream's media timescale,
     // when one fits 32 bits. Most files keep theirs (and 32-bit headers).
-    let mut movie_timescale = movie.timescale;
+    let mut movie_timescale = clock;
+    let movie_of = |k: &Kept<'_>| match k.input.checked_sub(1) {
+        None => Ok(&movie),
+        Some(rest) => other_movies.get(rest).ok_or_else(overflow),
+    };
     let origin_of = |k: &Kept<'_>| origins.get(k.input).copied().filter(|o| o.num != 0);
     for k in &kept {
         let Some(origin) = origin_of(k) else {
@@ -659,7 +676,7 @@ fn remux<S: Source, R: Source, W: Write>(
             movie_timescale = common.ok_or(unsupported(
                 "an origin needs an exact 32-bit movie timescale",
             ))?;
-        } else if u128::from(delay(&movie, k, origin)?)
+        } else if u128::from(delay(movie_of(k)?, k, origin)?)
             .saturating_mul(u128::from(movie_timescale))
             .checked_rem(u128::from(k.track.timescale))
             .is_some_and(|r| r != 0)
@@ -752,13 +769,11 @@ fn remux<S: Source, R: Source, W: Write>(
             movie_timescale = lcm(movie_timescale, a.timescale).unwrap_or(movie_timescale);
         }
     }
-    let factor = movie_timescale / movie.timescale.max(1);
     muxer.set_movie_timescale(movie_timescale)?;
-    if factor != 1 && !movie.has_fragments() {
-        // The declared track durations, set in the source's movie ticks
-        // (only a replaced stream changes an unfragmented source's movie
-        // timescale).
+    if movie_timescale != movie.timescale && !movie.has_fragments() {
+        // The declared track durations, set in the source's movie ticks.
         for (index, k) in kept.iter().enumerate() {
+            let factor = movie_timescale / movie_of(k)?.timescale.max(1);
             if let Some(declared) = k.declared {
                 let scaled = declared
                     .checked_mul(u64::from(factor))
@@ -768,10 +783,11 @@ fn remux<S: Source, R: Source, W: Write>(
         }
     }
     for (index, k) in kept.iter().enumerate() {
+        let factor = movie_timescale / movie_of(k)?.timescale.max(1);
         if let Some(origin) = origin_of(k) {
             muxer.set_edits(
                 index,
-                shifted_edits(&movie, k, origin, factor, movie_timescale)?,
+                shifted_edits(movie_of(k)?, k, origin, factor, movie_timescale)?,
             )?;
             continue;
         }

@@ -484,8 +484,10 @@ impl EncodedAudio {
     }
 
     /// This checked stream alone as an MP4 file to read, for a remux that
-    /// copies it beside other streams. Its edits are rounded to
-    /// `movie_timescale`, and `language` is its track's.
+    /// copies it beside other streams. Its movie timescale is
+    /// `movie_timescale`, or the least common multiple of that and the media
+    /// timescale where an edit would round; audio for which that does not fit
+    /// 32 bits is refused. `language` is its track's.
     pub fn into_mp4(
         self,
         movie_timescale: u32,
@@ -498,6 +500,20 @@ impl EncodedAudio {
             minor: 512,
             compatible: vec![FourCc(*b"isom")],
         };
+        let end = self.start.saturating_add(self.summary.samples);
+        let exact = [self.start, end].iter().all(|time| {
+            u128::from(*time)
+                .saturating_mul(u128::from(movie_timescale))
+                .checked_rem(u128::from(self.timescale))
+                == Some(0)
+        });
+        let movie_timescale = if exact {
+            movie_timescale
+        } else {
+            least_common_multiple(movie_timescale, self.timescale).ok_or_else(|| {
+                Error::Unsupported("audio whose times need a movie timescale above 32 bits".into())
+            })?
+        };
         let mut head = Vec::new();
         self.write_mp4_head(
             file_type,
@@ -509,6 +525,7 @@ impl EncodedAudio {
         )?;
         let packets = self.samples.iter().map(|s| u64::from(s.size)).sum();
         Ok(EncodedMp4 {
+            movie_timescale,
             head,
             packets,
             data: BufferedSource::new(
@@ -680,10 +697,22 @@ impl Spooled<'_> {
 /// An encoded stream alone as an MP4 file ([`EncodedAudio::into_mp4`]): its
 /// boxes in memory, then its packets in their spool file.
 pub struct EncodedMp4 {
+    movie_timescale: u32,
     head: Vec<u8>,
     packets: u64,
     data: BufferedSource<FileSource>,
     _spool: Arc<Spool>,
+}
+
+impl EncodedMp4 {
+    /// The movie timescale, which holds the edits exactly.
+    pub fn movie_timescale(&self) -> u32 {
+        self.movie_timescale
+    }
+}
+
+fn least_common_multiple(a: u32, b: u32) -> Option<u32> {
+    a.checked_div(crate::encoder::gcd(a, b))?.checked_mul(b)
 }
 
 impl Source for EncodedMp4 {

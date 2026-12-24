@@ -6,7 +6,9 @@ A command that copies one video stream and encodes one audio stream with FFmpeg'
 
 ## How it is written
 
-The audio is decoded and encoded as in an audio-only encode ([transcode.md](transcode.md), "Audio-only output"), with its delay from the start of its own input. The encoded track is then read as one more MP4 input: its boxes are made in memory with the first input's movie timescale, and its packets stay in the encoder's spool file, so nothing is copied twice. The several-input copy writes both streams.
+The audio is decoded and encoded as in an audio-only encode ([transcode.md](transcode.md), "Audio-only output"), with its delay from the start of its own input. The encoded track is then read as one more MP4 input: its boxes are made in memory, and its packets stay in the encoder's spool file, so nothing is copied twice. The several-input copy writes both streams.
+
+The output keeps the first input's movie timescale when that holds the start and end of the audio exactly. Otherwise it takes the least common multiple of that and the audio's sample rate, so that the edit list ends the audio at its last sample.
 
 The video therefore keeps what a plain `-c copy` keeps: packets, times, edit list, rotation, language and timecode, with the movie's tags from the first input and the packet order of the pinned FFmpeg. Replacing the source's audio track instead would need an audio track in the video's file, and that writer has neither FFmpeg's packet order nor a moved origin.
 
@@ -14,12 +16,13 @@ The video copy is checked before the audio is encoded, so a file the copy refuse
 
 ## What stays on the fallback
 
-- Containers other than MP4 and MOV on either side, and fragmented inputs.
+- Containers other than MP4 and MOV on either side, and a fragmented first input or video source. Audio from a later fragmented input is encoded.
 - More than one video or audio stream, cover pictures, subtitles and chapters in any input.
 - Seeking, trimming and video encoder options.
 - A selected stream without the default disposition, which FFmpeg sets when the output has none of its type.
 - Audio with a name, a tag other than its language, or another disposition; audio the AAC encode does not take ([transcode.md](transcode.md)).
 - Video from another input than the first when their movie timescales differ.
+- Audio whose times need a movie timescale above 32 bits.
 
 ## `-strict -2`
 

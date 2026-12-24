@@ -241,6 +241,7 @@ pub(super) fn write(
         rebuild_durations: true,
         origins,
         timecodes: Vec::new(),
+        movie_timescale: None,
     };
     let mut check = super::Begun {
         out: None,
@@ -302,6 +303,7 @@ pub(super) fn write(
         let mut options = options.clone();
         options.origins.push(Rational::from_int(0));
         options.timecodes.clone_from(&job.timecodes);
+        options.movie_timescale = Some(encoded.movie_timescale());
         let streams = if job.audio_first {
             [audio, video]
         } else {

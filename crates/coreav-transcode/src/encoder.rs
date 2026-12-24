@@ -416,7 +416,7 @@ fn sample_aspect((num, den): (u32, u32)) -> Result<(u32, u32), Error> {
     Ok((n, d))
 }
 
-fn gcd(mut a: u32, mut b: u32) -> u32 {
+pub(crate) fn gcd(mut a: u32, mut b: u32) -> u32 {
     while b != 0 {
         (a, b) = (b, a % b);
     }

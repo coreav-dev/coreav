@@ -223,6 +223,17 @@ fn copied_video_beside_encoded_audio_matches_the_oracle() {
         &["-timecode", "01:00:00:00"],
     );
     files.cover("cover.mp4", "first.mp4");
+    // Audio that ends between two ticks of the first input's movie clock.
+    let uneven = ["-af", "atrim=end_sample=30003"];
+    files.make("uneven.mp4", "64x48", "44100", ["0", "0"], &uneven);
+    let coarse = ["-movie_timescale", "25", "-af", "atrim=end_sample=528"];
+    files.make("coarse.mp4", "96x64", "48000", ["0", "0"], &coarse);
+    let whole = files.path("uneven.mp4");
+    let mut audio = vec!["-i", &whole, "-vn", "-c", "copy", "-strict", "-2"];
+    let fragments = files.path("fragments.m4a");
+    audio.extend(["-movflags", "empty_moov+default_base_moof"]);
+    audio.extend(["-frag_duration", "170000", "-f", "mp4", &fragments]);
+    oracle(&audio);
     let one = ["-map", "0:v:0", "-map", "0:a:0"];
     for (inputs, options) in [
         (&["first.mp4"][..], with(&[], &[])),
@@ -237,6 +248,21 @@ fn copied_video_beside_encoded_audio_matches_the_oracle() {
         (&["late-video.mp4"], with(&[], &[])),
         (&["timecode.mp4"], with(&[], &[])),
         (&["cover.mp4"], with(&[], &[])),
+        (&["uneven.mp4"], with(&[], &[])),
+        (&["coarse.mp4"], with(&[], &[])),
+        (
+            &["coarse.mp4", "uneven.mp4"],
+            with(&["-map", "0:v", "-map", "1:a"], &[]),
+        ),
+        (
+            &["uneven.mp4", "first.mp4"],
+            with(&["-map", "1:v", "-map", "0:a"], &[]),
+        ),
+        // The audio of a later input can be in fragments.
+        (
+            &["first.mp4", "fragments.m4a"],
+            with(&["-map", "0:v", "-map", "1:a"], &[]),
+        ),
         (&["first.mp4", "first.mp4"], with(&[], &[])),
         // The larger video is the second input's, the audio the first's.
         (&["first.mp4", "second.mp4"], with(&[], &[])),
@@ -315,6 +341,13 @@ fn copied_video_beside_encoded_audio_refuses_what_would_differ() {
         ["0", "0"],
         &["-movie_timescale", "600"],
     );
+    let clash = [
+        "-movie_timescale",
+        "3000005",
+        "-af",
+        "atrim=end_sample=30003",
+    ];
+    files.make("clash.mp4", "64x48", "44100", ["0", "0"], &clash);
     files.make("quiet.mp4", "64x48", "48000", ["0", "0"], &[]);
     // FFmpeg's muxer marks the first track of each type, so clear the flag
     // in the track headers.
@@ -374,6 +407,11 @@ fn copied_video_beside_encoded_audio_refuses_what_would_differ() {
         (&["named.mp4"][..], with(&[], &[]), "source metadata"),
         (&["forced.mp4"], with(&[], &[]), "source dispositions"),
         (&["fast.mp4"], with(&[], &[]), "8 to 64 kHz"),
+        (
+            &["clash.mp4"],
+            with(&[], &[]),
+            "a movie timescale above 32 bits",
+        ),
         (&["fragments.mp4"], with(&[], &[]), "fragmented"),
         (&["quiet.mp4"], with(&[], &[]), "default disposition"),
         (

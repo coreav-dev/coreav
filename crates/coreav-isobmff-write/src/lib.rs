@@ -377,6 +377,9 @@ pub struct RemuxInputsOptions {
     pub origins: Vec<Rational>,
     /// As [`RemuxOptions::timecodes`].
     pub timecodes: Vec<StreamTimecode>,
+    /// The output's movie timescale, a multiple of input zero's, instead of
+    /// input zero's. The other inputs may have either.
+    pub movie_timescale: Option<u32>,
 }
 
 /// The most source files accepted by [`remux_mp4_inputs`].

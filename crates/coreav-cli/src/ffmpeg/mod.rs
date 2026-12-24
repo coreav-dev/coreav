@@ -2349,6 +2349,7 @@ fn plan_inputs(command: &Command, reports: &[Report]) -> Result<Job, Refusal> {
         streams: mapped,
         left_out_covers: left_out_covers(first, &first_streams),
         options: RemuxInputsOptions {
+            movie_timescale: None,
             interleave_packets: compatibility,
             round_delays: false,
             rebuild_durations: compatibility,
