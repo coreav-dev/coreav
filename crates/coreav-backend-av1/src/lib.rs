@@ -20,8 +20,8 @@ pub struct NativeOptions {
     /// the last frame it shows is a decoded key frame.
     pub keyframes_only: bool,
     /// Frames decoded at once, each on a thread of its own
-    /// ([`coreav_av1::Parser::with_threads`]); `None` takes the host's
-    /// cores, up to 16. The number is lowered, down to one, while the frames
+    /// ([`coreav_av1::Parser::with_threads`]), from 1 to 16; `None` takes
+    /// the host's cores. The number is lowered, down to one, while the frames
     /// in flight would not fit `Limits::max_memory_bytes`, and is one where
     /// threads cannot be started. The frames and the error that ends the
     /// stream are the same whatever the number, for a caller that receives
@@ -31,14 +31,12 @@ pub struct NativeOptions {
     pub threads: Option<usize>,
 }
 
-/// The most threads taken when the caller does not say how many.
-const MAX_HOST_THREADS: usize = 16;
+/// The most frames decoded at once, whatever the caller asks for.
+const MAX_THREADS: usize = 16;
 
 /// The threads to decode with where the caller does not say.
 fn host_threads() -> usize {
-    std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .min(MAX_HOST_THREADS)
+    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
 }
 
 /// CoreAV's native AV1 backend, in the calling process.
@@ -101,7 +99,8 @@ impl Backend for NativeAv1 {
             max_memory_bytes: limits.max_memory_bytes,
         };
         let keyframes_only = self.options.keyframes_only;
-        let threads = self.options.threads.unwrap_or_else(host_threads).max(1);
+        let threads = self.options.threads.unwrap_or_else(host_threads);
+        let threads = threads.clamp(1, MAX_THREADS);
         let parser = || {
             let parser = Parser::new(own).with_threads(threads);
             if keyframes_only {

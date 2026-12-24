@@ -249,7 +249,12 @@ pub(crate) fn backends(
     #[cfg(feature = "native-vp9")]
     out.push(Box::new(coreav_backend_vp9::NativeVp9::new()));
     #[cfg(feature = "native-av1")]
-    out.push(Box::new(coreav_backend_av1::NativeAv1::new()));
+    out.push(Box::new(coreav_backend_av1::NativeAv1::with_options(
+        coreav_backend_av1::NativeOptions {
+            threads: (threads != 0).then_some(threads as usize),
+            ..Default::default()
+        },
+    )));
     #[cfg(feature = "native-hevc")]
     out.push(Box::new(coreav_backend_hevc::NativeHevc::with_options(
         coreav_backend_hevc::NativeOptions {
@@ -377,6 +382,38 @@ mod tests {
         assert_eq!(parse_at("-1"), None);
         assert_eq!(parse_at("a"), None);
         assert_eq!(parse_at("1::2"), None);
+    }
+
+    /// `--threads` reaches the native AV1 decoder: with one thread the packet
+    /// that fails returns the error, with more the frame does.
+    #[cfg(feature = "native-av1")]
+    #[test]
+    fn threads_reach_the_av1_decoder() {
+        use coreav_decode::{BackendKind, Codec, Limits, Packet, StreamConfig};
+        for threads in [1, 2] {
+            let decoders = backends(
+                None,
+                threads,
+                false,
+                crate::strict_safe::StrictSafe::new(false),
+            );
+            let native = decoders.list();
+            let native = native.iter().find(|b| b.kind() == BackendKind::Native);
+            let mut decoder = native
+                .unwrap()
+                .open(&StreamConfig::new(Codec::Av1), &Limits::default())
+                .unwrap();
+            // A sequence header cut short.
+            let sent = decoder.send_packet(&Packet {
+                data: &[0x0a, 0x06, 0x18],
+                pts: None,
+                dts: None,
+                keyframe: false,
+                discard: false,
+            });
+            assert_eq!(sent.is_err(), threads == 1);
+            assert!(decoder.receive_frame().is_err());
+        }
     }
 
     /// What `--exact` changes about which decoder runs

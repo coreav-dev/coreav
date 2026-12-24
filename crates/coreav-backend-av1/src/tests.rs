@@ -348,7 +348,7 @@ fn threads_give_the_frames_and_the_error_of_one_thread() {
     ] {
         let one = received(1, packets, limits);
         assert_eq!((one.0.len(), one.1.is_some()), (frames, fails));
-        for threads in [2, 3, 8] {
+        for threads in [0, 2, 3, 8, usize::MAX] {
             assert_eq!(received(threads, packets, limits), one, "{threads}");
         }
     }
