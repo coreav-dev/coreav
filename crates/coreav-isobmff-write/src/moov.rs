@@ -256,7 +256,7 @@ pub(crate) fn interleave<E: From<Error>>(
     for (index, tables) in tracks.iter().enumerate() {
         let mut chunks = tables.chunks();
         if let Some(chunk) = chunks.next().transpose()? {
-            queue.push(Reverse(Next::new(index, tables, chunk, ties)));
+            queue.push(Reverse(Next::new(index, tables, chunk, 0, ties)));
         }
         cursors.push(chunks);
     }
@@ -267,7 +267,8 @@ pub(crate) fn interleave<E: From<Error>>(
             return Err(overflow().into());
         };
         if let Some(chunk) = chunks.next().transpose().map_err(E::from)? {
-            *next = Reverse(Next::new(index, tables, chunk, ties));
+            let sample = next.0.sample.saturating_add(next.0.chunk.samples);
+            *next = Reverse(Next::new(index, tables, chunk, sample, ties));
         } else {
             std::collections::binary_heap::PeekMut::pop(next);
         }
@@ -280,18 +281,21 @@ pub(crate) fn interleave<E: From<Error>>(
 struct Next {
     index: usize,
     timescale: u32,
-    decode_start: i64,
+    time: i128,
     chunk: Chunk,
+    /// The chunk's first sample, from 0.
+    sample: u32,
     ties: Ties,
 }
 
 impl Next {
-    fn new(index: usize, tables: &Tables, chunk: Chunk, ties: Ties) -> Self {
+    fn new(index: usize, tables: &Tables, chunk: Chunk, sample: u32, ties: Ties) -> Self {
         Self {
             index,
             timescale: tables.timescale(),
-            decode_start: tables.decode_start,
+            time: tables.order_time(&chunk, sample),
             chunk,
+            sample,
             ties,
         }
     }
@@ -300,10 +304,8 @@ impl Next {
 impl Ord for Next {
     fn cmp(&self, other: &Self) -> Ordering {
         // start / timescale compared exactly: a / b < c / d iff a d < c b.
-        let mine = (i128::from(self.chunk.start) + i128::from(self.decode_start))
-            * i128::from(other.timescale);
-        let theirs = (i128::from(other.chunk.start) + i128::from(other.decode_start))
-            * i128::from(self.timescale);
+        let mine = self.time * i128::from(other.timescale);
+        let theirs = other.time * i128::from(self.timescale);
         let size = match self.ties {
             Ties::TrackOrder => Ordering::Equal,
             Ties::SmallerFirst => self.chunk.bytes.cmp(&other.chunk.bytes),

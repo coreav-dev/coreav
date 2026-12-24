@@ -8,7 +8,7 @@ use crate::fragment::{Fragment, TrackDefaults, Trex, parse_trex};
 use crate::gapless::{self, ItunesGapless};
 use crate::header::{BoxHeader, MAX_HEADER_LEN, Parsed, parse_box_header, read_header};
 use crate::segment::SegmentIndex;
-use crate::tables::{SampleTables, TableKind, Work, table_header};
+use crate::tables::{SampleTables, Table, TableKind, Work, table_header};
 use crate::{
     Allowlist, Codec, Error, FourCc, Limits, Rational, SampleDescription, SliceSource, Source,
 };
@@ -395,6 +395,20 @@ impl Track {
     /// defines them signed. `None` without a `ctts`.
     pub fn ctts_signed(&self) -> Option<bool> {
         self.tables.ctts.as_ref().map(|t| t.signed)
+    }
+
+    /// How far `ffmpeg` moves the decode times of the movie box's samples
+    /// back, in media ticks: by the most negative offset of the `ctts`, each
+    /// read signed whatever the table's version. Its last two entries, as
+    /// stored, do not count, and neither do offsets of no samples. Fragment
+    /// samples are not moved, nor do their offsets count.
+    pub fn composition_shift(&self) -> u32 {
+        self.tables.ctts.as_ref().map_or(0, Table::shift)
+    }
+
+    /// Samples the movie box's tables list, without those of fragments.
+    pub fn table_samples(&self) -> u32 {
+        self.tables.stsz.as_ref().map_or(0, |table| table.count)
     }
 
     /// Leading empty edits converted to media ticks (exact): where the

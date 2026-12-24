@@ -2267,11 +2267,6 @@ fn plan_inputs(command: &Command, reports: &[Report]) -> Result<Job, Refusal> {
     }
     if command.maps.is_empty() {
         all_default(&output)?;
-        if output.len() > 1 && reports.iter().any(|report| report.iso_negative_offsets) {
-            return Err(Refusal::not_native(
-                "negative composition offsets with several inputs (ffmpeg would store the packets in another order)",
-            ));
-        }
     }
     for kind in [StreamKind::Video, StreamKind::Audio] {
         if output
@@ -2707,8 +2702,26 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
     });
     match (written, refused) {
         (Err(_), Some(words)) => Err(Refusal::not_native(words).into()),
+        (Err(failure), None)
+            if command.maps.is_empty()
+                && !command.more_inputs.is_empty()
+                && over_limit(job, &failure) =>
+        {
+            Err(Refusal::not_native("an automatic copy across inputs above a limit").into())
+        }
         (written, _) => Ok(written?),
     }
+}
+
+/// Whether a copy stopped at a limit, which it checks before it writes a byte.
+fn over_limit(job: &Job, failure: &WriteFailure) -> bool {
+    matches!(job, Job::Remux { .. } | Job::RemuxInputs { .. })
+        && matches!(
+            failure,
+            WriteFailure::Rejected(Failure::Library(
+                coreav_isobmff::Error::LimitExceeded { .. }
+            ))
+        )
 }
 
 /// Writes the segments of a split, each to a temporary file, and moves them
@@ -3106,7 +3119,6 @@ mod tests {
             setups: vec![],
             covers: vec![],
             iso_clean_aperture: false,
-            iso_negative_offsets: false,
             unreached: None,
         };
         let job = |options: &str| {
@@ -3173,7 +3185,6 @@ mod tests {
             setups: vec![],
             covers: vec![],
             iso_clean_aperture: false,
-            iso_negative_offsets: false,
             unreached: None,
         };
         let plan_options = |options: &str, report: &Report| {

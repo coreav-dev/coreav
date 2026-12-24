@@ -226,6 +226,10 @@ pub fn join_mp4<S: Source, W: Write>(
     } else {
         u64::MAX
     };
+    let earlier = compatibility.is_some()
+        && ta.is_some()
+        && !primed
+        && picks.iter().all(|pick| pick.video.table_samples() > 0);
     let mut video_tables = Tables::with_chunk_bytes(tv, limits.max_table_bytes, chunk_bytes);
     let mut audio_tables =
         ta.map(|ta| Tables::with_chunk_bytes(ta, limits.max_table_bytes, chunk_bytes));
@@ -245,6 +249,7 @@ pub fn join_mp4<S: Source, W: Write>(
             &span.video.listed,
             placed.extended,
             true,
+            earlier,
             source,
             limits,
             budget,
@@ -260,6 +265,7 @@ pub fn join_mp4<S: Source, W: Write>(
                 a.track,
                 &audio.listed,
                 0,
+                false,
                 false,
                 source,
                 limits,
@@ -1828,6 +1834,11 @@ fn append<S: Source>(
     listed: &Listed,
     extended: u64,
     video: bool,
+    // Whether the video is ordered by its shifted decode times. Not beside
+    // primed audio, which is ordered from 0 whatever its edits, nor with a
+    // file whose video is all in fragments: `ffmpeg` can place the next file
+    // later than this join does.
+    earlier: bool,
     source: &RefCell<S>,
     limits: &Limits,
     budget: &mut Budget,
@@ -1862,7 +1873,11 @@ fn append<S: Source>(
             packet.size
         };
         tables.push_sample(size, delta, packet.keyframe, offset)?;
+        if earlier && count == u64::from(track.table_samples()) {
+            tables.order_earlier(track.composition_shift());
+        }
     }
+    tables.order_earlier(0);
     if count != listed.samples || duration != listed.duration {
         return Err(ExtractError::SourceChanged);
     }
