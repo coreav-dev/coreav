@@ -2466,6 +2466,19 @@ fn a_longer_b_run_with_a_picture_past_the_access_unit_limit_is_coded_as_shorter_
         let expected = call(&mut start().0).unwrap();
         assert_eq!(order(&expected), longer);
         let largest = size(&expected[0]);
+        // Shorter groups need one access unit limit for each picture of the
+        // group left in the sequence's.
+        for (spare, order_of) in [(0, shorter), (1, longer)] {
+            let (mut encoder, units) = start();
+            let bytes: usize = units.iter().map(size).sum();
+            encoder.limits.access_unit_bytes = largest - 1;
+            encoder.limits.total_bytes = (bytes + (largest - 1) * longer.len() - spare) as u64;
+            if let Ok(coded) = call(&mut encoder) {
+                assert_eq!(order(&coded), order_of);
+            } else {
+                assert_eq!(spare, 1);
+            }
+        }
         let (mut fits, mut refused) = (0, 0);
         for limit in (largest / 4..largest).rev().step_by(16) {
             let (mut encoder, mut units) = start();
@@ -2496,6 +2509,75 @@ fn a_longer_b_run_with_a_picture_past_the_access_unit_limit_is_coded_as_shorter_
             }
         }
         assert!(fits > 0 && refused > 0);
+    }
+}
+
+#[test]
+fn a_group_whose_shorter_ones_hold_a_picture_past_the_access_unit_limit_is_coded_whole() {
+    use Step::{Cut, Flash, Same};
+    let size = |unit: &AccessUnit| unit.nals.iter().map(Vec::len).sum::<usize>();
+    let order = |units: &[AccessUnit]| units.iter().map(|u| u.presentation).collect::<Vec<_>>();
+    // A flash fits as a B picture and not as a P picture. In still video the
+    // rule makes it a P picture. Before a cut, the P picture four ahead fits
+    // only when coded for size: inside the sequence, before an IDR picture, at
+    // the frame limit and in `finish`.
+    let still = [Same, Same, Same, Flash, Same, Same, Same, Same];
+    let cut = [Same, Cut, Same, Flash, Same, Cut, Same, Same, Same];
+    let short = [Same, Cut, Same, Flash, Cut];
+    for (steps, interval, most, at, free, whole) in [
+        (&still[..], 32, 32, 6, &[4, 3][..], &[6, 4, 3, 5][..]),
+        (&cut[..], 32, 32, 6, &[6, 4, 3, 5], &[6, 4, 3, 5]),
+        (&cut[..6], 7, 32, 6, &[6, 4, 3, 5], &[6, 4, 3, 5]),
+        (&cut[..6], 32, 7, 6, &[6, 4, 3, 5], &[6, 4, 3, 5]),
+        (&short[..], 32, 32, 6, &[5, 3, 4], &[5, 3, 4]),
+    ] {
+        let mut frames = changing_frames(steps);
+        if let Some(last) = steps.iter().rposition(|step| *step == Cut) {
+            // The last cut costs less than the flash.
+            for sample in frames[last + 1..]
+                .iter_mut()
+                .flat_map(|f| &mut f[..96 * 64])
+            {
+                *sample = 64 + *sample / 2;
+            }
+        }
+        let mut s = settings(96, 64, 26);
+        s.gop = Gop::Fixed {
+            idr_interval: interval,
+        };
+        let limits = Limits {
+            frames: most,
+            ..Limits::default()
+        };
+        let encode = |cap: usize| {
+            let mut encoder = Encoder::with_threads(s, limits, 2).unwrap();
+            let mut calls = Vec::new();
+            for picture in 0..=frames.len() {
+                if picture == at {
+                    encoder.limits.access_unit_bytes = cap;
+                }
+                calls.push(match frames.get(picture) {
+                    Some(raw) => encoder.encode(raw_picture(raw, 96, 64)).unwrap(),
+                    None => encoder.finish().unwrap(),
+                });
+            }
+            calls
+        };
+        let calls = encode(limits.access_unit_bytes);
+        assert_eq!(order(&calls[at]), free);
+        // Coding the flash for size does not make it fit.
+        let cap = size(&calls[at][0]) * 19 / 20;
+        let calls = encode(cap);
+        assert_eq!(order(&calls[at]), whole);
+        assert!(calls[at..].iter().flatten().all(|unit| size(unit) <= cap));
+        let mut units: Vec<_> = calls.into_iter().flatten().collect();
+        let nals: Vec<_> = units.iter().flat_map(|unit| unit.nals.clone()).collect();
+        units.sort_by_key(|unit| unit.presentation);
+        let decoded = decoded_pictures(&nals);
+        assert_eq!(decoded.len(), frames.len());
+        for (decoded, unit) in decoded.iter().zip(&units) {
+            assert_eq!(decoded, &unit.reconstruction);
+        }
     }
 }
 

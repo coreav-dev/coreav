@@ -520,11 +520,11 @@ impl Encoder {
             }
         }
         if !last && self.splits(current.change) {
-            return self.hold_and_split(picture, current);
+            return self.hold_and(picture, current, Self::shorten);
         }
         if last || self.held.len() >= self.longest(current.change) {
             let mut run = std::mem::take(&mut self.held);
-            return match self.group(picture, current, index, &run) {
+            return match self.group(picture, current, index, &run, false) {
                 Ok(units) => {
                     self.learn(&units);
                     std::mem::swap(&mut self.anchor, &mut current.lowres);
@@ -540,9 +540,9 @@ impl Encoder {
                     if !divides {
                         Err(error)
                     } else if last {
-                        self.divide(next, Some((picture, current)))
+                        self.hold_and(picture, current, Self::divide)
                     } else {
-                        self.hold_and_split(picture, current)
+                        self.hold_and(picture, current, Self::shorten)
                     }
                 }
             };
@@ -589,20 +589,32 @@ impl Encoder {
             && (self.moves(change) || (held >= most && change != Change::Slight))
     }
 
-    /// Holds `picture` and codes the first group of the pictures held.
-    fn hold_and_split(
+    /// Holds `picture` and codes pictures held with `code`, which takes the
+    /// output position after them.
+    fn hold_and(
         &mut self,
         picture: Picture<'_>,
         current: &mut Held,
+        code: fn(&mut Self, u64) -> Result<Vec<AccessUnit>>,
     ) -> Result<Vec<AccessUnit>> {
         self.hold(picture, current)?;
-        let units = self.split(self.frames + 1);
+        let units = code(self, self.frames + 1);
         if units.is_err()
             && let Some(held) = self.held.pop()
         {
             *current = held;
         }
         units
+    }
+
+    /// Codes the first group of the pictures held, which end before output
+    /// position `end`, or all of them as one group when a picture of the
+    /// first is too large: as a B picture it may cost less.
+    fn shorten(&mut self, end: u64) -> Result<Vec<AccessUnit>> {
+        match self.split(end) {
+            Err(error) if too_large(error) && self.held.len() > 2 => self.flush(end, true),
+            units => units,
+        }
     }
 
     /// Codes the first two of the pictures held, which end before output
@@ -624,7 +636,7 @@ impl Encoder {
                 let change = Change::new(held.lowres.costs(&anchor.lowres, &forward)?);
                 followed.push((forward, change));
             }
-            let units = self.group(self.view(anchor)?, anchor, index, b)?;
+            let units = self.group(self.view(anchor)?, anchor, index, b, false)?;
             Ok((units, followed))
         })();
         match coded {
@@ -658,27 +670,30 @@ impl Encoder {
         b > 1 && too_large(error) && left / (b as u64 + 1) >= self.limits.access_unit_bytes as u64
     }
 
-    /// Codes the pictures held and then `newest`, which end before output
-    /// position `end`, as two groups, because as one they pass a size limit
-    /// and no later call can code the rest. The groups are coded by a copy
-    /// of the sequence state, which replaces it only when both succeed.
-    fn divide(
-        &mut self,
-        end: u64,
-        newest: Option<(Picture<'_>, &mut Held)>,
-    ) -> Result<Vec<AccessUnit>> {
+    /// Codes the pictures held, which end before output position `end`, as
+    /// two groups, because as one they pass a size limit and no later call
+    /// can code the rest, or as one group for size when a picture of the two
+    /// is too large. The two groups are coded by a copy of the sequence
+    /// state, which replaces it only when both succeed.
+    fn divide(&mut self, end: u64) -> Result<Vec<AccessUnit>> {
         let mut copy = self.duplicate()?;
-        if let Some((picture, current)) = newest {
-            copy.hold(picture, current)?;
+        let coded = (|| {
+            let mut units = copy.split(end)?;
+            let rest = copy.flush(end, true)?;
+            units
+                .try_reserve(rest.len())
+                .map_err(|_| Error::Allocation)?;
+            units.extend(rest);
+            Ok(units)
+        })();
+        match coded {
+            Ok(units) => {
+                *self = copy;
+                Ok(units)
+            }
+            Err(error) if too_large(error) => self.flush(end, true),
+            Err(error) => Err(error),
         }
-        let mut units = copy.split(end)?;
-        let rest = copy.flush(end)?;
-        units
-            .try_reserve(rest.len())
-            .map_err(|_| Error::Allocation)?;
-        units.extend(rest);
-        *self = copy;
-        Ok(units)
     }
 
     /// A copy of the sequence state that shares the reference pictures and
@@ -760,17 +775,17 @@ impl Encoder {
     /// failed call changes no sequence state.
     pub fn finish(&mut self) -> Result<Vec<AccessUnit>> {
         let end = self.frames;
-        match self.flush(end) {
+        match self.flush(end, false) {
             Err(error) if self.divides(self.held.len().saturating_sub(1), error) => {
-                self.divide(end, None)
+                self.divide(end)
             }
             units => units,
         }
     }
 
     /// Codes the pictures held, which end before output position `end`, as
-    /// one group.
-    fn flush(&mut self, end: u64) -> Result<Vec<AccessUnit>> {
+    /// one group. `whole` is that of [`Encoder::group`].
+    fn flush(&mut self, end: u64, whole: bool) -> Result<Vec<AccessUnit>> {
         let mut run = std::mem::take(&mut self.held);
         let Some(anchor) = run.pop() else {
             self.held = run;
@@ -778,7 +793,7 @@ impl Encoder {
         };
         let coded = (|| {
             let view = self.view(&anchor)?;
-            self.group(view, &anchor, end - 1, &run)
+            self.group(view, &anchor, end - 1, &run, whole)
         })();
         match coded {
             Ok(units) => {
@@ -950,14 +965,15 @@ impl Encoder {
     /// P picture, then `held`, the pictures before it in output order, as B
     /// pictures predicted from the reference picture before them and from
     /// `anchor`. Sequence state changes only when every picture is coded. A
-    /// group past a size limit is coded once more for size, unless its caller
-    /// codes shorter groups instead.
+    /// group past a size limit is coded once more for size, but without `whole`
+    /// only when its caller cannot code shorter groups instead.
     fn group(
         &mut self,
         anchor: Picture<'_>,
         look: &Held,
         index: u64,
         held: &[Held],
+        whole: bool,
     ) -> Result<Vec<AccessUnit>> {
         let interval = self.interval();
         let idr = index % interval == 0;
@@ -974,7 +990,7 @@ impl Encoder {
         let middle = self.pyramid() && held.len() == 3;
         let first = self.code((anchor, false), look, index, held, store.as_mut(), middle);
         let coded = match first {
-            Err(error) if too_large(error) && !self.divides(held.len(), error) => {
+            Err(error) if too_large(error) && (whole || !self.divides(held.len(), error)) => {
                 self.code((anchor, true), look, index, held, store.as_mut(), middle)
             }
             coded => coded,
