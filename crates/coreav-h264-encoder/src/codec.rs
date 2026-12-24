@@ -1871,6 +1871,14 @@ impl Decision<'_> {
             .first()
             .filter(|r| **r != UNRANKED)
             .ok_or(Error::Internal)?;
+        if let IntraScope::Quick(Some(rank)) = scope
+            && self.context.b_slice
+            && luma.0 > rank + rank / 2
+        {
+            slot.inter = None;
+            slot.prune();
+            return Ok(());
+        }
         let luma_mode = luma.1;
         let chroma_mode = chromas
             .first()
