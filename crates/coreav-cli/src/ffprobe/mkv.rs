@@ -729,18 +729,24 @@ fn int(v: impl TryInto<i64>) -> Value {
 /// is not one on what the report holds.
 const METADATA_BYTES: u64 = 16 << 20;
 
-/// What is left of [`METADATA_BYTES`].
+/// What a report may still hold.
 #[derive(Debug)]
 struct Budget {
+    /// Of [`METADATA_BYTES`].
     left: Cell<u64>,
+    /// For the large tags and titles the reader took, so that their copies
+    /// never displace other metadata: twice [`Segment::large_tag_bytes`], as a
+    /// tag in its default language is set under two names.
+    large_left: Cell<u64>,
     /// Metadata was left out because it did not fit.
     exceeded: Cell<bool>,
 }
 
 impl Budget {
-    fn new() -> Self {
+    fn new(large_tag_bytes: u64) -> Self {
         Self {
             left: Cell::new(METADATA_BYTES),
+            large_left: Cell::new(large_tag_bytes.saturating_mul(2)),
             exceeded: Cell::new(false),
         }
     }
@@ -756,6 +762,8 @@ struct Dict<'b> {
     /// Each key, lowercase, and its position.
     index: HashMap<String, usize>,
     budget: &'b Budget,
+    /// Entries are charged as large ones.
+    large: bool,
 }
 
 impl<'b> Dict<'b> {
@@ -764,15 +772,23 @@ impl<'b> Dict<'b> {
             entries: Vec::new(),
             index: HashMap::new(),
             budget,
+            large: false,
         }
     }
 
     /// Whether `bytes` more fit the budget, charging them when they do.
     fn charge(&self, bytes: usize) -> bool {
-        let left = self.budget.left.get();
-        match u64::try_from(bytes).ok().filter(|b| *b <= left) {
-            Some(b) => {
-                self.budget.left.set(left - b);
+        let left = if self.large {
+            &self.budget.large_left
+        } else {
+            &self.budget.left
+        };
+        match u64::try_from(bytes)
+            .ok()
+            .and_then(|b| left.get().checked_sub(b))
+        {
+            Some(rest) => {
+                left.set(rest);
                 true
             }
             None => {
@@ -795,6 +811,22 @@ impl<'b> Dict<'b> {
         }
         self.index.insert(lower, self.entries.len());
         self.entries.push((key.to_owned(), value.to_owned()));
+    }
+
+    /// Sets a segment's or track's title. A long one is a large one where the
+    /// reader took the element that holds it as such.
+    fn set_title(&mut self, title: &str, large: bool) {
+        let limit = coreav_mkv::Limits::default().max_element_bytes;
+        self.large = large && title.len() as u64 > limit;
+        self.set("title", title);
+        self.large = false;
+    }
+
+    /// Adds the simple tags of `tag`, their names after `prefix`.
+    fn add(&mut self, tag: &coreav_mkv::Tag, prefix: &str) {
+        self.large = tag.large;
+        add_simple_tags(self, &tag.simple_tags, prefix);
+        self.large = false;
     }
 
     /// The entries, with the two Matroska names `ffprobe` renames under its
@@ -828,7 +860,7 @@ impl<'s> Meta<'s> {
             by_track: HashMap::new(),
             by_chapter: HashMap::new(),
             by_attachment: HashMap::new(),
-            budget: Budget::new(),
+            budget: Budget::new(segment.large_tag_bytes),
         };
         for (i, tag) in segment.tags.iter().enumerate() {
             for (uids, map) in [
@@ -855,7 +887,7 @@ impl<'s> Meta<'s> {
     fn add(&self, dict: &mut Dict<'_>, map: &HashMap<u64, Vec<usize>>, uid: u64) {
         for i in map.get(&uid).into_iter().flatten() {
             if let Some(tag) = self.tags.get(*i) {
-                add_simple_tags(dict, &tag.simple_tags, "");
+                dict.add(tag, "");
             }
         }
     }
@@ -1145,7 +1177,7 @@ fn start_pts(early: &Early, info: &Info) -> Option<i64> {
 fn format_tags(segment: &Segment, meta: &Meta<'_>) -> Vec<(String, String)> {
     let mut dict = meta.dict();
     if let Some(title) = &segment.title {
-        dict.set("title", title);
+        dict.set_title(title, segment.large_info);
     }
     if let Some(app) = &segment.muxing_app {
         dict.set("encoder", app);
@@ -1165,7 +1197,7 @@ fn format_tags(segment: &Segment, meta: &Meta<'_>) -> Vec<(String, String)> {
             .target_type
             .as_deref()
             .map_or(String::new(), |t| format!("{t}/"));
-        add_simple_tags(&mut dict, &tag.simple_tags, &prefix);
+        dict.add(tag, &prefix);
     }
     dict.into_entries()
 }
@@ -1827,7 +1859,7 @@ fn stream(
         tags.set("language", &lang);
     }
     if let Some(title) = &track.name {
-        tags.set("title", title);
+        tags.set_title(title, track.large);
     }
     if track.video.is_some_and(|v| v.alpha_mode != 0) {
         tags.set("alpha_mode", "1");
@@ -3882,7 +3914,7 @@ mod tests {
 
     #[test]
     fn metadata_replaces_by_moving_the_last_entry() {
-        let budget = Budget::new();
+        let budget = Budget::new(0);
         let mut dict = Dict::new(&budget);
         for (k, v) in [
             ("encoder", "a"),
@@ -3899,7 +3931,7 @@ mod tests {
 
     #[test]
     fn two_matroska_tag_names_print_under_ffprobes_own() {
-        let budget = Budget::new();
+        let budget = Budget::new(0);
         let mut dict = Dict::new(&budget);
         for key in [
             "PART_NUMBER",

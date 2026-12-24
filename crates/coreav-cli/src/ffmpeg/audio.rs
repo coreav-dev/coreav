@@ -249,7 +249,8 @@ pub(super) fn write(
     let deadline = Instant::now() + super::ENCODE_LIMIT;
     let run = |out: &mut dyn std::io::Write| {
         let source = BufferedSource::new(FileSource::open(input).map_err(WriteFailure::from)?);
-        let limits = coreav_audio::Limits::default();
+        let mut limits = coreav_audio::Limits::default();
+        limits.matroska.max_large_tag_bytes = super::LARGE_TAG_BYTES;
         let encoded = audio::encode(
             source,
             &encode,

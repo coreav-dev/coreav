@@ -10,7 +10,7 @@ use coreav_mkv::write::{
     CodecId, Media, Metadata, Options, Packet, Tag, Track, plan_with_metadata,
 };
 
-use crate::audio::EncodedAudio;
+use crate::audio::{EncodedAudio, MAX_TAG_BYTES};
 use crate::ogg;
 use crate::pipeline::Error;
 
@@ -191,6 +191,8 @@ impl EncodedAudio {
             },
             // The encode has bounded the packets it keeps.
             &coreav_mkv::Limits {
+                max_element_bytes: MAX_TAG_BYTES as u64,
+                max_retained_bytes: MAX_TAG_BYTES as u64,
                 max_index_bytes: u64::MAX,
                 ..coreav_mkv::Limits::default()
             },

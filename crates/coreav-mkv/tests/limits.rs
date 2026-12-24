@@ -11,7 +11,7 @@ mod common;
 use common::*;
 use coreav_mkv::{
     Allowlist, Error, IndexSource, LimitKind, Limits, Packet, SeekPoint, Segment, SliceSource,
-    Warning, probe,
+    Warning, probe, probe_with_metadata,
 };
 
 fn probe_with(data: &[u8], limits: &Limits) -> Result<Segment, Error> {
@@ -134,6 +134,7 @@ fn defaults_match_the_documented_values() {
             max_elements: 1_000_000,
             max_element_bytes: 1 << 20,
             max_retained_bytes: 16 << 20,
+            max_large_tag_bytes: 0,
             max_index_bytes: 256 << 20,
             max_packet_bytes: 128 << 20,
             max_block_work: 1 << 26,
@@ -141,6 +142,44 @@ fn defaults_match_the_documented_values() {
             max_inflated_bytes: 256 << 20,
         }
     );
+}
+
+/// The headers in tags over `max_element_bytes` count too, also in a tag that
+/// is left out for the size of its text. A tag with more headers than are left
+/// is left out, and nothing after it is read.
+#[test]
+fn every_element_header_of_a_large_tag_counts_against_max_elements() {
+    let tag = |text: &[u8]| {
+        let simple = [string(0x45A3, "A"), el(0x4487, text)].concat();
+        el(
+            0x7373,
+            &[el(0x67C8, &simple), [0xEC, 0x80].repeat(40)].concat(),
+        )
+    };
+    let tags = [tag(&[b'x'; 300]), tag(&[0xFF; 3_000]), tag(&[b'x'; 300])].concat();
+    let masters = [EBML, SEGMENT, TRACKS, TRACK_ENTRY, 0xE1];
+    let masters = [&masters[..], &[0x1254_C367, 0x7373, 0x67C8]].concat();
+    for clusters in [0, 1] {
+        let mut elements = vec![el(INFO, &[]), tracks(), el(0x1254_C367, &tags)];
+        elements.extend(vec![cluster(0, &blocks(1)); clusters]);
+        let data = file("webm", &elements);
+        let count = headers(&data, &masters);
+        let probe = |max_elements: u64| {
+            let limits = Limits {
+                max_elements: max_elements as u32,
+                max_element_bytes: 128,
+                max_large_tag_bytes: 8 << 10,
+                ..Limits::default()
+            };
+            probe_with_metadata(SliceSource::new(&data), &limits, &Allowlist::all())
+        };
+        assert_eq!(probe(count).unwrap().tags.len(), 2);
+        if clusters == 0 {
+            assert_eq!(probe(count - 1).unwrap().tags.len(), 1);
+        } else {
+            assert_eq!(limit_of(probe(count - 1)), LimitKind::Elements);
+        }
+    }
 }
 
 #[test]

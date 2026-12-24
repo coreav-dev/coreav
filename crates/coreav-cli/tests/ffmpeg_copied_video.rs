@@ -219,6 +219,28 @@ impl Files {
     }
 }
 
+/// `file` with the tag `kind` as QuickTime text in its last track, whose media
+/// data comes before `moov`.
+fn track_text(mut file: Vec<u8>, kind: &[u8; 4], text: &str) -> Vec<u8> {
+    let bx = |kind: &[u8], body: &[u8]| {
+        let size = u32::try_from(8 + body.len()).unwrap().to_be_bytes();
+        [&size, kind, body].concat()
+    };
+    let length = u16::try_from(text.len()).unwrap().to_be_bytes();
+    let text = [&length[..], &[0x55, 0xC4], text.as_bytes()].concat();
+    let added = bx(b"udta", &bx(kind, &text));
+    let mut end = 0;
+    for parent in [b"moov", b"trak"] {
+        let at = file.windows(4).rposition(|kind| kind == parent).unwrap() - 4;
+        let size = u32::from_be_bytes(file[at..at + 4].try_into().unwrap());
+        end = at + size as usize;
+        let grown = size + u32::try_from(added.len()).unwrap();
+        file[at..at + 4].copy_from_slice(&grown.to_be_bytes());
+    }
+    file.splice(end..end, added);
+    file
+}
+
 fn with<'a>(before: &[&'a str], after: &[&'a str]) -> Vec<&'a str> {
     [before, &SHAPE[..], after].concat()
 }
@@ -244,6 +266,9 @@ fn copied_video_beside_encoded_audio_matches_the_oracle() {
     files.make("uneven.mp4", "64x48", "44100", ["0", "0"], &uneven);
     let coarse = ["-movie_timescale", "25", "-af", "atrim=end_sample=528"];
     files.make("coarse.mp4", "96x64", "48000", ["0", "0"], &coarse);
+    let first = std::fs::read(files.path("first.mp4")).unwrap();
+    let album = track_text(first, b"\xa9alb", "Of the audio");
+    std::fs::write(files.path("album.mp4"), album).unwrap();
     let whole = files.path("uneven.mp4");
     let mut audio = vec!["-i", &whole, "-vn", "-c", "copy", "-strict", "-2"];
     let fragments = files.path("fragments.m4a");
@@ -260,6 +285,8 @@ fn copied_video_beside_encoded_audio_matches_the_oracle() {
             with(&one, &["-b:a", "96k", "-movflags", "+faststart"]),
         ),
         (&["first.mp4"], with(&["-map", "0:a", "-map", "0:v"], &[])),
+        // MP4 has no place for the album of one track.
+        (&["album.mp4"], with(&[], &[])),
         (&["second.mp4"], with(&[], &["-ar", "44100", "-ac", "1"])),
         (&["late-video.mp4"], with(&[], &[])),
         (&["timecode.mp4"], with(&[], &[])),

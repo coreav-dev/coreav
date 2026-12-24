@@ -43,12 +43,21 @@ fn oracle(dir: &Path, args: &[&str]) -> Vec<u8> {
 }
 
 fn coreav(dir: &Path, args: &[&str]) -> Output {
+    coreav_with(NO_FALLBACK.as_ref(), dir, args)
+}
+
+/// [`coreav`] with the pinned FFmpeg as its AAC and MP3 encoder.
+fn coreav_encoding(dir: &Path, args: &[&str]) -> Output {
+    coreav_with(test_oracle::require().ffmpeg(), dir, args)
+}
+
+fn coreav_with(encoder: &Path, dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_coreav"))
         .args(["ffmpeg", "-y"])
         .args(args)
         .current_dir(dir)
         .stdin(Stdio::null())
-        .env("COREAV_FFMPEG", NO_FALLBACK)
+        .env("COREAV_FFMPEG", encoder)
         .env("COREAV_FALLBACK", NO_FALLBACK)
         .env_remove("COREAV_FALLBACK_ACTIVE")
         .env_remove("COREAV_STRICT_SAFE")
@@ -98,9 +107,7 @@ fn fixture(name: &str) -> Fixture {
     fixture
 }
 
-/// The pinned ffprobe's format, streams and packets, without the writer's
-/// name, the sizes and the positions.
-fn probe(dir: &Path, file: &str) -> Value {
+fn ffprobe(dir: &Path, file: &str) -> Value {
     let show = ["-show_format", "-show_streams", "-show_packets"];
     let text = success(
         Command::new(test_oracle::require().ffprobe())
@@ -111,7 +118,13 @@ fn probe(dir: &Path, file: &str) -> Value {
             .output()
             .unwrap(),
     );
-    let mut value: Value = serde_json::from_slice(&text).unwrap();
+    serde_json::from_slice(&text).unwrap()
+}
+
+/// The pinned ffprobe's format, streams and packets, without the writer's
+/// name, the sizes and the positions.
+fn probe(dir: &Path, file: &str) -> Value {
+    let mut value = ffprobe(dir, file);
     let format = value["format"].as_object_mut().unwrap();
     for own in ["filename", "size", "bit_rate"] {
         format.remove(own);
@@ -275,13 +288,129 @@ fn a_last_packet_of_less_than_half_a_tick_adds_no_time() {
     assert_eq!(read["packets"].as_array().unwrap().len(), 2);
 }
 
-/// The readers skip a tag of over 1 MiB, so the output would lose it. They
-/// skip a cover picture of that size too, which this output has no place for.
+/// Tags over 1 MiB have 16 MiB between them. The other outputs, which cannot
+/// keep tags, plan without the large ones.
+#[test]
+fn tags_over_1_mib_are_kept() {
+    let fixture = fixture("tags-over-1-mib");
+    let dir = &fixture.0;
+    let long = |fill: &str, mib: usize| fill.repeat(mib << 20);
+    let file = format!("title={}\ncomment={}\n", long("t", 2), long("x", 9));
+    let stream = format!("[STREAM]\nartist={}\n", long("a", 3));
+    std::fs::write(dir.join("list"), format!(";FFMETADATA1\n{file}{stream}")).unwrap();
+    let comment = format!(";FFMETADATA1\ncomment={}\n", long("x", 9));
+    std::fs::write(dir.join("comment"), comment).unwrap();
+    // Ogg comments are the stream's tags and ID3 is the file's.
+    let tags = |file: &str| {
+        let read = ffprobe(dir, file);
+        let of = [&read["streams"][0]["tags"], &read["format"]["tags"]];
+        ["title", "comment", "ARTIST"].map(|key| {
+            let mut tag = of.iter().filter_map(|tags| tags[key].as_str());
+            tag.next().unwrap_or_default().to_owned()
+        })
+    };
+    for (source, large) in [("in.mkv", "large.mkv"), ("in.mp4", "large.mp4")] {
+        let list = ["-f", "ffmetadata", "-i", "list", "-map", "0:a"];
+        let maps = ["-map_metadata", "1", "-map_metadata:s:a", "1:s:0"];
+        let copy = ["-c", "copy", large];
+        oracle(dir, &[&["-i", source], &list[..], &maps, &copy].concat());
+        for output in ["webm", "mka"] {
+            let read = compare(dir, &["-i", large, "-vn", "-c:a", "libopus"], output);
+            assert_eq!(read["format"]["tags"]["COMMENT"], long("x", 9), "{large}");
+        }
+        let encode = ["-i", large, "-vn", "-c:a", "libopus"];
+        success(coreav(dir, &[&encode[..], &["mine.ogg"]].concat()));
+        oracle(dir, &[&encode[..], &["theirs.ogg"]].concat());
+        let read = tags("mine.ogg");
+        assert!(read == tags("theirs.ogg"), "{large}");
+        assert_eq!(read[1].len(), 9 << 20, "{large}");
+
+        let list = ["-f", "ffmetadata", "-i", "comment", "-map", "0:a"];
+        let copy = ["-map_metadata", "1", "-c", "copy", "-fflags", "+bitexact"];
+        let only = ["-map_metadata:s:a", "-1", "one.mka"];
+        oracle(dir, &[&["-i", source], &list[..], &copy, &only].concat());
+        success(coreav(dir, &["-i", "one.mka", "-c", "copy", "copy.mkv"]));
+    }
+}
+
+/// The other outputs would refuse a tag they have no place for, so they do
+/// not read long ones.
+#[test]
+fn only_outputs_that_keep_long_tags_read_them() {
+    let fixture = fixture("unread-tags");
+    let dir = &fixture.0;
+    let comment = format!(";FFMETADATA1\ncomment={}\n", "x".repeat(2 << 20));
+    std::fs::write(dir.join("list"), comment).unwrap();
+    let list = ["-f", "ffmetadata", "-i", "list", "-map", "0"];
+    let copy = [
+        "-map_metadata",
+        "1",
+        "-map_metadata:s:a",
+        "-1",
+        "-c",
+        "copy",
+    ];
+    for (source, long) in [("in.mkv", "long.mkv"), ("in.mp4", "long.mp4")] {
+        oracle(dir, &[&["-i", source], &list[..], &copy, &[long]].concat());
+        let alone = ["-i", long, "-vn", "-c:a"];
+        success(coreav_encoding(
+            dir,
+            &[&alone[..], &["aac", "out.m4a"]].concat(),
+        ));
+        let mp3 = [&alone[..], &["libmp3lame", "out.mp3"]].concat();
+        success(coreav_encoding(dir, &mp3));
+        let read = ffprobe(dir, "out.mp3");
+        let tags = &read["format"]["tags"];
+        let comment = tags["comment"].as_str().or(tags["COMMENT"].as_str());
+        assert_eq!(comment.map(str::len), Some(2 << 20), "{long}");
+    }
+}
+
+/// Short and long tags have 16 MiB each.
+#[test]
+fn full_budgets_of_short_and_long_tags_are_written() {
+    let fixture = fixture("full-budgets");
+    let dir = &fixture.0;
+    let file = std::fs::read(dir.join("in.mp4")).unwrap();
+    let free = |name: String, size: usize| {
+        let mean = mp4_box(b"mean", b"\0\0\0\0com.apple.iTunes");
+        let name = mp4_box(b"name", &[&[0; 4], name.as_bytes()].concat());
+        mp4_box(
+            b"----",
+            &[mean, name, mp4_data(1, &vec![b'x'; size])].concat(),
+        )
+    };
+    let short = (0..15).map(|n| free(format!("S{n}"), (1 << 20) - 100));
+    let items: Vec<u8> = short
+        .chain([free("LONG".to_owned(), 15 << 20)])
+        .flatten()
+        .collect();
+    std::fs::write(dir.join("x.mp4"), grown(&file, MOVIE, &mp4_list(&items))).unwrap();
+    for (codec, output) in [("libopus", "out.ogg"), ("libmp3lame", "out.mp3")] {
+        success(coreav_encoding(
+            dir,
+            &["-i", "x.mp4", "-vn", "-c:a", codec, output],
+        ));
+        let read = ffprobe(dir, output);
+        let of = [&read["streams"][0]["tags"], &read["format"]["tags"]];
+        for (name, size) in [
+            ("S0", (1 << 20) - 100),
+            ("S14", (1 << 20) - 100),
+            ("LONG", 15 << 20),
+        ] {
+            let found = of.iter().find_map(|tags| tags[name].as_str());
+            assert_eq!(found.map(str::len), Some(size), "{output} {name}");
+        }
+    }
+}
+
+/// A tag past the readers' limits would be lost. A cover picture past them has
+/// no place in this output.
 #[test]
 fn a_tag_too_large_to_read_is_refused_before_any_output() {
     let fixture = fixture("large-tag");
     let dir = &fixture.0;
-    let comment = "x".repeat((1 << 20) + 1);
+    let comment = "x".repeat((16 << 20) + 1);
     let list = format!(";FFMETADATA1\ncomment={comment}\n");
     std::fs::write(dir.join("list"), list).unwrap();
     for (source, large) in [("in.mkv", "large.mkv"), ("in.mp4", "large.mp4")] {
@@ -345,33 +474,144 @@ fn grown(file: &[u8], path: &[&[u8; 4]], added: &[u8]) -> Vec<u8> {
     out
 }
 
-/// FFmpeg gives a track's tags to the stream and joins the values of an item
-/// with several, where the MP4 reader does neither.
+/// An item list's `data` box of the type `kind`.
+fn mp4_data(kind: u8, value: &[u8]) -> Vec<u8> {
+    mp4_box(b"data", &[&[0, 0, 0, kind, 0, 0, 0, 0], value].concat())
+}
+
+/// A `udta` box with an item list of `items`.
+fn mp4_list(items: &[u8]) -> Vec<u8> {
+    let handler = [&[0; 8][..], b"mdirappl", &[0; 9]].concat();
+    let list = mp4_box(b"ilst", items);
+    let meta = [&[0; 4][..], &mp4_box(b"hdlr", &handler), &list].concat();
+    mp4_box(b"udta", &mp4_box(b"meta", &meta))
+}
+
+const MOVIE: &[&[u8; 4]] = &[b"moov"];
+const TRACK: &[&[u8; 4]] = &[b"moov", b"trak"];
+
+/// FFmpeg gives a track's text tags to the stream, at any length, and its
+/// numbers to the file.
+#[test]
+fn mp4_text_tags_in_a_track_are_the_streams() {
+    let fixture = fixture("mp4-track-tags");
+    let dir = &fixture.0;
+    let file = std::fs::read(dir.join("in.mp4")).unwrap();
+    let album = |value: &str| mp4_list(&mp4_box(b"\xa9alb", &mp4_data(1, value.as_bytes())));
+    let number = mp4_box(b"trkn", &mp4_data(0, b"\0\0\0\x03\0\x07\0\0"));
+    let text = mp4_box(b"udta", &mp4_box(b"\xa9alb", b"\0\x03\x55\xc4one"));
+    let long = "x".repeat(2 << 20);
+    let coreav_binary = Path::new(env!("CARGO_BIN_EXE_coreav"));
+    let probed = |program: &Path, args: &[&str]| -> Value {
+        let show = ["-v", "error", "-of", "json", "-show_entries"];
+        let tags = ["format_tags:stream_tags", "x.mp4"];
+        let mut command = Command::new(program);
+        command.args(args).args(show).args(tags).current_dir(dir);
+        command.env("COREAV_FALLBACK", NO_FALLBACK);
+        serde_json::from_slice(&success(command.output().unwrap())).unwrap()
+    };
+    for (case, in_track, in_movie) in [
+        ("list", album("one"), None),
+        ("text", text, None),
+        ("number", mp4_list(&number), None),
+        ("both", album("one"), Some(album("file"))),
+        ("long", album(&long), None),
+        ("long and both", album(&long), Some(album("file"))),
+    ] {
+        let mut tagged = grown(&file, TRACK, &in_track);
+        if let Some(added) = &in_movie {
+            tagged = grown(&tagged, MOVIE, added);
+        }
+        std::fs::write(dir.join("x.mp4"), tagged).unwrap();
+        if !case.starts_with("long") {
+            let read = probed(coreav_binary, &["ffprobe"]);
+            let oracle = probed(test_oracle::require().ffprobe(), &[]);
+            assert_eq!(read, oracle, "{case}");
+        }
+        let encode = ["-i", "x.mp4", "-vn"];
+        let read = compare(dir, &encode, "webm");
+        let of_stream = read["streams"][0]["tags"]["ALBUM"].as_str();
+        let expected = match case {
+            "number" => None,
+            _ if case.starts_with("long") => Some(long.as_str()),
+            _ => Some("one"),
+        };
+        assert!(of_stream == expected, "{case}");
+        for (codec, output) in [("libopus", "ogg"), ("libmp3lame", "mp3")] {
+            let encode = [&encode[..], &["-c:a", codec]].concat();
+            let [mine, theirs] = ["mine", "theirs"].map(|name| format!("{name}.{output}"));
+            success(coreav_encoding(dir, &[&encode[..], &[&mine]].concat()));
+            oracle(dir, &[&encode[..], &[&theirs]].concat());
+            let album = [mine, theirs].map(|file| {
+                let read = ffprobe(dir, &file);
+                ["ALBUM", "album"]
+                    .into_iter()
+                    .flat_map(|key| {
+                        [
+                            &read["format"]["tags"][key],
+                            &read["streams"][0]["tags"][key],
+                        ]
+                    })
+                    .find_map(|tag| tag.as_str().map(str::to_owned))
+            });
+            assert!(album[0] == album[1], "{case} {output}");
+        }
+    }
+}
+
+/// FFmpeg keeps the last of several track names and joins none of them. An
+/// item whose value is not text sets no tag.
+#[test]
+fn the_last_of_several_mp4_track_names_is_kept() {
+    let fixture = fixture("mp4-track-names");
+    let dir = &fixture.0;
+    let file = std::fs::read(dir.join("in.mp4")).unwrap();
+    let names = [
+        mp4_box(b"name", b"Track one"),
+        mp4_box(b"name", b"Track two"),
+    ]
+    .concat();
+    let picture = mp4_list(&mp4_box(b"\xa9nam", &mp4_data(13, b"\x01\x02")));
+    // The list's box is without the `udta` box around it.
+    for (case, list) in [("names", &[][..]), ("names and a picture", &picture[8..])] {
+        let added = mp4_box(b"udta", &[&names, list].concat());
+        std::fs::write(dir.join("x.mp4"), grown(&file, TRACK, &added)).unwrap();
+        for output in ["webm", "mka"] {
+            let encode = ["-i", "x.mp4", "-vn", "-c:a", "libopus"];
+            let read = compare(dir, &encode, output);
+            let tags = &read["streams"][0]["tags"];
+            assert_eq!(tags["NAME"], "Track two", "{case} {output}");
+        }
+    }
+}
+
+/// FFmpeg joins the values of an item with several, and of a tag set twice,
+/// where the MP4 reader does neither.
 #[test]
 fn mp4_tags_read_unlike_the_oracle_are_refused_before_any_output() {
     let fixture = fixture("mp4-tags");
     let dir = &fixture.0;
     let file = std::fs::read(dir.join("in.mp4")).unwrap();
     let list = |values: &[&str]| {
-        let data: Vec<u8> = values
-            .iter()
-            .flat_map(|v| mp4_box(b"data", &[&[0, 0, 0, 1, 0, 0, 0, 0], v.as_bytes()].concat()))
-            .collect();
-        let handler = [&[0; 8][..], b"mdirappl", &[0; 9]].concat();
-        let items = mp4_box(b"ilst", &mp4_box(b"\xa9wrt", &data));
-        let meta = [&[0; 4][..], &mp4_box(b"hdlr", &handler), &items].concat();
-        mp4_box(b"udta", &mp4_box(b"meta", &meta))
+        let data = values.iter().flat_map(|v| mp4_data(1, v.as_bytes()));
+        mp4_list(&mp4_box(b"\xa9wrt", &data.collect::<Vec<u8>>()))
     };
-    let text = mp4_box(b"\xa9wrt", b"\x00\x03\x55\xc4one");
-    let movie: &[&[u8; 4]] = &[b"moov"];
-    let track: &[&[u8; 4]] = &[b"moov", b"trak"];
+    let item = |value: &str| mp4_box(b"\xa9wrt", &mp4_data(1, value.as_bytes()));
+    let twice = mp4_list(&[item("one"), item("two")].concat());
+    let (movie, track) = (MOVIE, TRACK);
     std::fs::write(dir.join("one.mp4"), grown(&file, movie, &list(&["one"]))).unwrap();
     let read = compare(dir, &["-i", "one.mp4", "-vn"], "webm");
     assert_eq!(read["format"]["tags"]["COMPOSER"], "one");
     for (case, path, added, in_format, in_stream) in [
         ("two values", movie, list(&["one", "two"]), "one;two", ""),
-        ("track list", track, list(&["one"]), "", "one"),
-        ("track text", track, mp4_box(b"udta", &text), "", "one"),
+        (
+            "two values in a track",
+            track,
+            list(&["one", "two"]),
+            "",
+            "one;two",
+        ),
+        ("twice in a track", track, twice, "", "one;two"),
     ] {
         std::fs::write(dir.join("x.mp4"), grown(&file, path, &added)).unwrap();
         oracle(
@@ -400,6 +640,160 @@ fn element(id: &[u8], payload: &[u8]) -> Vec<u8> {
     [id, &size, payload].concat()
 }
 
+/// A `SimpleTag` with `rest` after its name.
+fn simple_tag(name: &str, rest: &[u8]) -> Vec<u8> {
+    let name = element(&[0x45, 0xA3], name.as_bytes());
+    element(&[0x67, 0xC8], &[&name, rest].concat())
+}
+
+fn tag_string(text: &[u8]) -> Vec<u8> {
+    element(&[0x44, 0x87], text)
+}
+
+/// A `Tag` of the tracks `uids`, or of the file.
+fn tag(uids: &[u8], simple: &[u8]) -> Vec<u8> {
+    let uids: Vec<u8> = uids
+        .iter()
+        .flat_map(|uid| element(&[0x63, 0xC5], &[*uid]))
+        .collect();
+    let target = element(&[0x63, 0xC0], &uids);
+    element(&[0x73, 0x73], &[&target, simple].concat())
+}
+
+/// The Matroska `file`, whose segment states no size, with `tags`.
+fn with_tags(file: &[u8], tags: &[Vec<u8>]) -> Vec<u8> {
+    let cluster = [0x1F, 0x43, 0xB6, 0x75];
+    let clusters = file.windows(4).position(|w| w == cluster).unwrap();
+    let tags = element(&[0x12, 0x54, 0xC3, 0x67], &tags.concat());
+    [&file[..clusters], &tags, &file[clusters..]].concat()
+}
+
+/// A long tag is repeated for each track it names, and in its default
+/// language under two names. It takes no room from the short tags.
+#[test]
+fn long_tags_displace_no_other_tag() {
+    let fixture = fixture("displaced");
+    let dir = &fixture.0;
+    let copy = ["-map_metadata", "-1", "-c", "copy", "-fflags", "+bitexact"];
+    let maps = ["-map", "0:a"].repeat(5);
+    let pipe = ["-f", "matroska", "-"];
+    let file = oracle(dir, &[&["-i", "in.mkv"], &maps[..], &copy, &pipe].concat());
+    let mib = |count: usize| tag_string(&vec![b'x'; count << 20]);
+    let artist = tag(&[], &simple_tag("ARTIST", &tag_string(b"Name")));
+    let encode = ["-i", "x.mkv", "-map", "0:a:0", "-c:a", "libopus"];
+
+    let others = tag(&[2, 3, 4, 5], &simple_tag("COMMENT", &mib(10)));
+    std::fs::write(
+        dir.join("x.mkv"),
+        with_tags(&file, &[others, artist.clone()]),
+    )
+    .unwrap();
+    success(coreav(dir, &[&encode[..], &["out.ogg"]].concat()));
+    let read = ffprobe(dir, "out.ogg");
+    assert_eq!(read["streams"][0]["tags"]["ARTIST"], "Name");
+
+    let english = [
+        element(&[0x44, 0x7A], b"eng"),
+        element(&[0x44, 0x84], &[1]),
+        mib(15),
+    ];
+    let comment = tag(&[], &simple_tag("COMMENT", &english.concat()));
+    std::fs::write(dir.join("x.mkv"), with_tags(&file, &[comment, artist])).unwrap();
+    success(coreav(dir, &[&encode[..], &["out.ogg"]].concat()));
+    let read = ffprobe(dir, "out.ogg");
+    let tags = &read["streams"][0]["tags"];
+    assert_eq!(tags["ARTIST"], "Name");
+    for name in ["comment", "comment-eng"] {
+        let found = tags.as_object().unwrap().iter();
+        let length = found
+            .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str().unwrap().len())
+            .sum::<usize>();
+        assert_eq!(length, 15 << 20, "{name}");
+    }
+}
+
+/// The Matroska `file` with `title` in its `Info` element.
+fn with_title(file: &[u8], title: &[u8]) -> Vec<u8> {
+    let info = [0x15, 0x49, 0xA9, 0x66];
+    // The first match is the entry of the `SeekHead`.
+    let at = file.windows(4).rposition(|w| w == info).unwrap() + 4;
+    let length = file[at].leading_zeros() as usize + 1;
+    let size = file[at..at + length]
+        .iter()
+        .fold(0, |size, byte| size << 8 | usize::from(*byte));
+    let data = at + length;
+    let end = data + (size & ((1 << (7 * length)) - 1));
+    let grown = [&file[data..end], &element(&[0x7B, 0xA9], title)].concat();
+    [&file[..at - 4], &element(&info, &grown), &file[end..]].concat()
+}
+
+/// A long title that finds no room after the copies of a long tag is left
+/// out, and takes none from the short tags.
+#[test]
+fn a_long_title_displaces_no_other_tag() {
+    let fixture = fixture("long-title");
+    let dir = &fixture.0;
+    let copy = ["-map_metadata", "-1", "-c", "copy", "-fflags", "+bitexact"];
+    let maps = ["-map", "0:a"].repeat(5);
+    let pipe = ["-f", "matroska", "-"];
+    let file = oracle(dir, &[&["-i", "in.mkv"], &maps[..], &copy, &pipe].concat());
+    let text = |bytes: usize| tag_string(&vec![b'x'; bytes]);
+    let titled = with_title(&file, &vec![b't'; 5 << 19]);
+    let mut tags = vec![tag(&[2, 3, 4, 5], &simple_tag("COMMENT", &text(3 << 20)))];
+    tags.extend((0..15).map(|n| tag(&[], &simple_tag(&format!("KEY{n}"), &text(1_047_000)))));
+    std::fs::write(dir.join("x.mkv"), with_tags(&titled, &tags)).unwrap();
+    let encode = ["-i", "x.mkv", "-map", "0:a:0", "-c:a", "libopus", "out.ogg"];
+    success(coreav(dir, &encode));
+    let read = ffprobe(dir, "out.ogg");
+    let read = &read["streams"][0]["tags"];
+    for n in 0..15 {
+        let value = read[format!("KEY{n}")].as_str().unwrap_or_default();
+        assert_eq!(value.len(), 1_047_000, "{n}");
+    }
+}
+
+/// Long tags of more elements than one read may visit are left out, and the
+/// file is encoded with the rest.
+#[test]
+fn long_tags_of_too_many_elements_are_left_out() {
+    let fixture = fixture("many-elements");
+    let dir = &fixture.0;
+    let copy = ["-map", "0:a", "-c", "copy", "-fflags", "+bitexact"];
+    let pipe = ["-f", "matroska", "-"];
+    let file = oracle(dir, &[&["-i", "in.mkv"], &copy[..], &pipe].concat());
+    let empty = tag(&[], &[0xEC, 0x80].repeat(600_000));
+    let mut tags = vec![empty; 8];
+    tags.push(tag(&[], &simple_tag("ARTIST", &tag_string(b"Name"))));
+    std::fs::write(dir.join("x.mkv"), with_tags(&file, &tags)).unwrap();
+    success(coreav(dir, &["-i", "x.mkv", "-c:a", "libopus", "out.ogg"]));
+    let read = ffprobe(dir, "out.ogg");
+    assert_eq!(read["streams"][0]["tags"]["ARTIST"], "Name");
+}
+
+/// Each invalid byte is three as text, which is what counts.
+#[test]
+fn invalid_text_counts_at_the_size_it_is_kept_in() {
+    let fixture = fixture("invalid-text");
+    let dir = &fixture.0;
+    let copy = ["-map", "0:a", "-c", "copy", "-fflags", "+bitexact"];
+    let pipe = ["-f", "matroska", "-"];
+    let mkv = oracle(dir, &[&["-i", "in.mkv"], &copy[..], &pipe].concat());
+    let mp4 = std::fs::read(dir.join("in.mp4")).unwrap();
+    for (mib, kept) in [(5, true), (6, false)] {
+        let text = vec![0xFF; mib << 20];
+        let comment = tag(&[], &simple_tag("COMMENT", &tag_string(&text)));
+        std::fs::write(dir.join("x.mkv"), with_tags(&mkv, &[comment])).unwrap();
+        let comment = mp4_list(&mp4_box(b"\xa9cmt", &mp4_data(1, &text)));
+        std::fs::write(dir.join("x.mp4"), grown(&mp4, MOVIE, &comment)).unwrap();
+        for source in ["x.mkv", "x.mp4"] {
+            let run = coreav(dir, &["-i", source, "-vn", "-c:a", "libopus", "out.webm"]);
+            let code = if kept { 0 } else { 4 };
+            assert_eq!(run.status.code(), Some(code), "{source} {mib}: {run:?}");
+        }
+    }
+}
+
 /// Nested tags repeat their parents' names, so another track's can use up
 /// what the report holds before the audio's own tags.
 #[test]
@@ -410,29 +804,14 @@ fn tags_past_the_reports_limit_are_refused_before_any_output() {
     let copy = ["-map", "0", "-c", "copy", "-fflags", "+bitexact"];
     let pipe = ["-f", "matroska", "-"];
     let file = oracle(dir, &[&["-i", "in.mp4"], &copy[..], &pipe].concat());
-    let cluster = [0x1F, 0x43, 0xB6, 0x75];
-    let clusters = file.windows(4).position(|w| w == cluster).unwrap();
-    let simple = |name: &str, rest: &[u8]| {
-        element(
-            &[0x67, 0xC8],
-            &[&element(&[0x45, 0xA3], name.as_bytes()), rest].concat(),
-        )
-    };
-    let value = |text: &str| element(&[0x44, 0x87], text.as_bytes());
-    let tag = |uid: u8, tags: &[u8]| {
-        let target = element(&[0x63, 0xC0], &element(&[0x63, 0xC5], &[uid]));
-        element(&[0x73, 0x73], &[&target, tags].concat())
-    };
-    let comment = simple("COMMENT", &value(&"x".repeat(128 << 10)));
+    let comment = simple_tag("COMMENT", &tag_string("x".repeat(128 << 10).as_bytes()));
     for (children, code) in [(1, 0), (300, 4)] {
-        let nested = simple(
+        let nested = simple_tag(
             &"P".repeat(64 << 10),
-            &simple("C", &value("v")).repeat(children),
+            &simple_tag("C", &tag_string(b"v")).repeat(children),
         );
-        let tags = [tag(1, &nested), tag(2, &comment)].concat();
-        let tags = element(&[0x12, 0x54, 0xC3, 0x67], &tags);
-        let file = [&file[..clusters], &tags, &file[clusters..]].concat();
-        std::fs::write(dir.join("x.mkv"), file).unwrap();
+        let tags = [tag(&[1], &nested), tag(&[2], &comment)];
+        std::fs::write(dir.join("x.mkv"), with_tags(&file, &tags)).unwrap();
         std::fs::write(dir.join("out.webm"), "before").unwrap();
         let run = coreav(dir, &["-i", "x.mkv", "-vn", "out.webm"]);
         assert_eq!(

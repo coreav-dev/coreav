@@ -559,9 +559,14 @@ fn run_command(
     .map_err(WriteFailure::from)?;
     let size = coreav_isobmff::Source::len(&mut file).map_err(WriteFailure::from)?;
     let name = probed.display().to_string();
-    let report = crate::ffprobe::probe(&mut file, size, &name, force)
-        .map_err(probe_failure)?
-        .report;
+    let mut probed = crate::ffprobe::probe(&mut file, size, &name, force).map(|p| p.report);
+    if command.more_inputs.is_empty() && needs_large_tags(&command, &probed) {
+        let large = crate::ffprobe::probe_limited(&mut file, size, &name, force, &large_tags());
+        if let Ok(large) = large {
+            probed = Ok(large.report);
+        }
+    }
+    let report = probed.map_err(probe_failure)?;
     let mut reports = vec![report];
     for path in &command.more_inputs {
         let size = std::fs::metadata(path).map_err(io)?.len();
@@ -674,6 +679,49 @@ fn run_command(
     drop(report);
     drop(file);
     write(&command, &job, corrected.as_ref())
+}
+
+/// Bytes of source tags over 1 MiB read, all together. FFmpeg's Matroska
+/// reader leaves out a single tag over 16 MiB.
+const LARGE_TAG_BYTES: u64 = 16 << 20;
+
+/// The default limits, with room for source tags over 1 MiB.
+fn large_tags() -> coreav_isobmff::Limits {
+    coreav_isobmff::Limits {
+        max_large_tag_bytes: LARGE_TAG_BYTES,
+        ..coreav_isobmff::Limits::default()
+    }
+}
+
+/// Whether `probed` lacks a tag for its size, or failed on a title, and the
+/// output is an audio encode alone in a container whose writer takes tags of
+/// any size. Other outputs plan without them, as tags they cannot keep would
+/// refuse the command.
+fn needs_large_tags(command: &Command, probed: &Result<Report, Failure>) -> bool {
+    let muxer = command.muxer;
+    if !(muxer == Muxer::Mp3 || muxer.ogg() || muxer.matroska().is_some()) {
+        return false;
+    }
+    let report = match probed {
+        Ok(report) => report,
+        Err(Failure::Matroska(coreav_mkv::Error::LimitExceeded { limit, .. })) => {
+            return *limit == coreav_mkv::LimitKind::ElementBytes;
+        }
+        Err(_) => return false,
+    };
+    if !report.tags_incomplete || command.map_metadata != args::MapMetadata::Default {
+        return false;
+    }
+    let Ok(selected) = select(command, &report.streams) else {
+        return false;
+    };
+    let output: Vec<_> = selected
+        .iter()
+        .filter_map(|&index| Some((index, report.streams.get(index)?)))
+        .collect();
+    codecs(command, &output)
+        .iter()
+        .all(|codec| matches!(codec, Some(Codec::Audio(_))))
 }
 
 fn probe_failure(failure: Failure) -> Stop {

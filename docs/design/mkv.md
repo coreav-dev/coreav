@@ -220,6 +220,7 @@ public function for that (`describe_config_record`,
 | `max_elements` | 1,000,000 | element headers read while probing or indexing Cues |
 | `max_element_bytes` | 1 MiB | one element read into memory, and one block's header and lacing |
 | `max_retained_bytes` | 16 MiB | codec private data and strings kept in the result |
+| `max_large_tag_bytes` | 0 | `Tag`, `Info` and `TrackEntry` elements over `max_element_bytes`, all together; past it a `Tag` is left out and the others are errors |
 | `max_index_bytes` | 256 MiB | seek points kept by `index` |
 | `max_packet_bytes` | 128 MiB | one frame |
 | `max_block_work` | 2^26 | element headers visited per packet iteration or cluster scan |

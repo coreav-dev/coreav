@@ -100,6 +100,18 @@ impl Counter {
         self.used.set(used + 1);
         Ok(())
     }
+
+    /// A counter for at most `max` of the headers this one has left. What it
+    /// counts goes back with [`Self::add`].
+    pub(crate) fn part(&self, max: u32) -> Self {
+        Self::new(max.min(self.max.saturating_sub(self.used.get())))
+    }
+
+    /// Counts what `part` counted.
+    pub(crate) fn add(&self, part: &Self) {
+        let used = self.used.get().saturating_add(part.used.get());
+        self.used.set(used);
+    }
 }
 
 /// The child elements of a master element held in memory. Children must
