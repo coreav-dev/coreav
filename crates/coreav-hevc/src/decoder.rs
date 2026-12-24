@@ -294,7 +294,8 @@ impl PictureDecoder {
     }
 
     /// Selects whether to compare each picture with the hash its SEI carries (D.3.20) and fail
-    /// on a mismatch or a misplaced hash. Off by default: hashes are then parsed but not used.
+    /// on a mismatch or a malformed SEI message. Off by default: SEI NAL units are then skipped
+    /// unread, and the summary counts no hashes.
     pub fn with_picture_hash_checks(mut self, check: bool) -> Self {
         self.check_picture_hashes = check;
         self
@@ -1305,8 +1306,12 @@ impl<F: Delivery> PictureObserver for Observer<'_, F> {
         }
     }
 
+    fn reads_sei(&self) -> bool {
+        self.check_picture_hashes
+    }
+
     fn sei(&mut self, info: SeiInfo, dpb: &Dpb, scratch_bytes: usize) -> Result<()> {
-        if !self.check_picture_hashes || info.picture_hash.is_none() && info.reserved_hashes == 0 {
+        if info.picture_hash.is_none() && info.reserved_hashes == 0 {
             return Ok(());
         }
         if self.pictures.frame.scheduler.queue_hash(info) {

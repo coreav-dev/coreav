@@ -324,11 +324,101 @@ fn picture_hashes_are_checked_only_on_request() -> Result<()> {
         assert_eq!(summary.decoded_pictures, 1);
         assert_eq!(summary.reconstruction.picture_hashes, 0);
         assert_eq!(summary.reconstruction.reserved_hashes, 0);
-        assert_eq!(
-            summary.headers.picture_hashes + summary.headers.reserved_hashes,
-            hashes.len() as u64
+        assert_eq!(summary.headers.picture_hashes, 0);
+        assert_eq!(summary.headers.reserved_hashes, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_damaged_hash_message_fails_only_when_hashes_are_checked() -> Result<()> {
+    let fixture = pcm_fixture(8, 8, false)?;
+    let hash = coded_hash_payload(1, "59ca77b4cc8d")?;
+    let nal = |rbsp: &[u8]| escaped(40, rbsp);
+    let message = hash.strip_suffix(&[0x80]).ok_or(Error::Internal("hash"))?;
+    let payload = message.get(2..).ok_or(Error::Internal("hash"))?;
+    let resized = |payload: &[u8]| {
+        let mut rbsp = vec![132, payload.len() as u8];
+        rbsp.extend(payload);
+        rbsp.push(0x80);
+        escaped(40, &rbsp)
+    };
+    let mut layer = nal(&hash);
+    layer[0] |= 1;
+    let mut temporal = nal(&hash);
+    temporal[1] = 0;
+    let after = [
+        ("two in one NAL unit", nal(&[message, &hash].concat())),
+        ("short", resized(&payload[..payload.len() - 1])),
+        ("one component", resized(&payload[..3])),
+        ("no digest", resized(&payload[..1])),
+        ("empty", resized(&[])),
+        ("long", resized(&[payload, &[0x55]].concat())),
+        ("other type", resized(&[&[2], &payload[1..]].concat())),
+        ("cut", nal(&hash[..5])),
+        ("no size", nal(&[132])),
+        ("no trailing bits", nal(message)),
+        ("wrong trailing bits", nal(&[message, &[0x40]].concat())),
+        ("header only", vec![80, 1]),
+        ("one byte", vec![80]),
+        ("prefix", escaped(39, &hash)),
+        ("layer", layer),
+        ("temporal id", temporal),
+    ];
+    let end_of_sequence = vec![72, 1];
+    let end_of_bitstream = vec![74, 1];
+    let slice = &fixture.nal;
+    let good = nal(&hash);
+    let mut streams: Vec<(&str, Vec<&Vec<u8>>)> = after
+        .iter()
+        .map(|(name, hash)| (*name, vec![slice, hash]))
+        .collect();
+    streams.extend([
+        ("before the picture", vec![&good, slice]),
+        ("after the sequence", vec![slice, &end_of_sequence, &good]),
+        ("after the bitstream", vec![slice, &end_of_bitstream, &good]),
+    ]);
+    for (name, nals) in streams {
+        let decode = |check| -> Result<Vec<Vec<u16>>> {
+            let mut decoder =
+                PictureDecoder::new(DecodeLimits::default()).with_picture_hash_checks(check);
+            let mut planes = Vec::new();
+            let mut keep = |picture: DecodedPicture<'_>| {
+                planes.extend(picture.planes.map(|plane| plane.samples.to_vec()));
+                Ok(())
+            };
+            for nal in fixture.sets.iter().chain(nals.iter().copied()) {
+                decoder.read_nal(nal, None, &mut keep)?;
+            }
+            decoder.finish(&mut keep)?;
+            Ok(planes)
+        };
+        assert!(decode(true).is_err(), "{name}");
+        let decoded = decode(false);
+        assert!(
+            decoded
+                .as_ref()
+                .is_ok_and(|planes| *planes == fixture.planes),
+            "{name}: {:?}",
+            decoded.err()
         );
     }
+    Ok(())
+}
+
+#[test]
+fn unread_messages_still_obey_the_nal_limits() -> Result<()> {
+    let fixture = pcm_fixture(8, 8, false)?;
+    let mut limits = DecodeLimits::default();
+    limits.headers.max_nal_bytes = 256;
+    let mut decoder = PictureDecoder::new(limits);
+    for nal in fixture.sets.iter().chain([&fixture.nal]) {
+        decoder.read_nal(nal, None, |_| Ok(()))?;
+    }
+    assert_eq!(
+        decoder.read_nal(&escaped(40, &[1; 300]), None, |_| Ok(())),
+        Err(Error::Limit("max_nal_bytes"))
+    );
     Ok(())
 }
 

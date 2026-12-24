@@ -1297,7 +1297,8 @@ fn unchecked_hashes_change_no_picture_and_no_overlap() -> Result<()> {
         assert_eq!(output.planes, plain.planes);
     }
     assert_eq!(actual.reconstruction.picture_hashes, 0);
-    assert_eq!(actual.headers.picture_hashes, 2 * expected.decoded_pictures);
+    assert_eq!(actual.headers.picture_hashes, 0);
+    assert_eq!(actual.headers.nals, 3 * expected.headers.nals - 6);
     assert_eq!(expected.frame_parallel_pictures, 2);
     assert_eq!(actual.frame_parallel_pictures, 2);
     Ok(())
