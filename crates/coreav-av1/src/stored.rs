@@ -164,7 +164,7 @@ impl Stored {
     }
 
     /// Waits until `get` finds what it looks for, or the frame failed.
-    fn wait<T>(&self, mut get: impl FnMut(&Progress) -> Option<T>) -> Result<T> {
+    fn wait<T>(&self, cause: usize, mut get: impl FnMut(&Progress) -> Option<T>) -> Result<T> {
         let mut p = self.lock();
         loop {
             if let Some(found) = get(&p) {
@@ -173,18 +173,22 @@ impl Stored {
             if p.failed {
                 return Err(FAILED);
             }
-            p = self.changed.wait(p).unwrap_or_else(PoisonError::into_inner);
+            p = crate::counts::timed(cause, || {
+                crate::counts::WAITS[crate::counts::BLOCKED]
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.changed.wait(p).unwrap_or_else(PoisonError::into_inner)
+            });
         }
     }
 
     /// What parsing the frame left, once it is parsed.
     pub(crate) fn saved(&self) -> Result<Arc<Saved>> {
-        self.wait(|p| p.saved.clone())
+        self.wait(crate::counts::SAVED, |p| p.saved.clone())
     }
 
     /// The samples, once the frame is decoded.
     pub(crate) fn samples(&self) -> Result<Arc<Samples>> {
-        self.wait(|p| p.samples.clone())
+        self.wait(crate::counts::FRAME, |p| p.samples.clone())
     }
 }
 
@@ -296,7 +300,7 @@ impl View {
             return Ok(());
         }
         let (stored, runs) = (&self.stored, &mut self.runs);
-        self.samples = stored.wait(|p| {
+        self.samples = stored.wait(crate::counts::ROWS, |p| {
             if p.runs.last().is_some_and(|run| end <= run.rows.end) {
                 runs.extend(p.runs.iter().skip(runs.len()).cloned());
                 return Some(None);

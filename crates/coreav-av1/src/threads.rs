@@ -77,7 +77,9 @@ impl Order {
     pub(crate) fn wait(&self, end: u64) -> Result<()> {
         let mut f = self.lock();
         while f.first < end {
-            f = self.changed.wait(f).unwrap_or_else(PoisonError::into_inner);
+            f = crate::counts::timed(crate::counts::CALLER, || {
+                self.changed.wait(f).unwrap_or_else(PoisonError::into_inner)
+            });
         }
         match f.failed {
             Some((number, error)) if number < end => Err(error),
@@ -230,7 +232,9 @@ impl FrameTask {
             if order.stopped() {
                 return Err(STOPPED);
             }
-            frame.parse_tile(hdr, seq, tile_num, data, &mut parsed)?;
+            crate::counts::timed(crate::counts::PARSE, || {
+                frame.parse_tile(hdr, seq, tile_num, data, &mut parsed)
+            })?;
         }
         self.output.save(frame.saved(hdr, seq)?);
         parsed.order_by_rows();
@@ -257,9 +261,11 @@ impl FrameTask {
                 let last = filter.advance(samples, end)?;
                 if self.output.is_referenced() && end < mi_rows {
                     let rows = core::mem::replace(&mut published, last)..last;
-                    self.output.publish(Run {
-                        samples: filter.copy_rows(samples, rows.clone())?,
-                        rows,
+                    crate::counts::timed(crate::counts::PUBLISH, || {
+                        self.output.publish(Run {
+                            samples: filter.copy_rows(samples, rows.clone())?,
+                            rows,
+                        })
                     })?;
                 }
                 Ok(())
@@ -489,17 +495,22 @@ impl Drop for Threads {
 /// Decodes the frames `receiver` gives until the decoder is gone.
 fn work(receiver: &Mutex<Receiver<(u64, Work)>>, order: &Order, worker: &mut Worker) {
     loop {
-        let next = receiver
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .recv();
+        let next = crate::counts::timed(crate::counts::IDLE, || {
+            receiver
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .recv()
+        });
         let Ok((number, work)) = next else {
             return;
         };
         let done = if order.stopped() {
             Err(STOPPED)
         } else {
-            catch_unwind(AssertUnwindSafe(|| work.run(worker, order))).unwrap_or_else(|_| {
+            catch_unwind(AssertUnwindSafe(|| {
+                crate::counts::timed(crate::counts::RUN, || work.run(worker, order))
+            }))
+            .unwrap_or_else(|_| {
                 worker.scratch = Scratch::default();
                 Err(PANICKED)
             })

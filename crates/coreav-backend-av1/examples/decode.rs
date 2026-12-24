@@ -65,6 +65,9 @@ fn main() -> ExitCode {
     match result {
         Ok(shown) => {
             println!("{shown}");
+            if std::env::var_os("AV1_COUNTS").is_some() {
+                eprintln!("{:?}", coreav_av1::counts::WAITS);
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {

@@ -36,6 +36,7 @@ import math
 import os
 import pathlib
 import re
+import resource
 import statistics
 import subprocess
 import sys
@@ -217,7 +218,40 @@ def measure(path, work, args):
                              str(stream)], check=True, capture_output=True, timeout=600)
     video = json.loads(probed.stdout)['streams'][0]
     return {'width': video['width'], 'height': video['height'], 'format': video['pix_fmt'],
+            'threads': threads(args, stream), 'topology': topology(),
             'profile': profile(args.profiled, stream, work)}
+
+
+def topology():
+    return subprocess.run(['lscpu', '-e=CPU,CORE,SOCKET'], check=True, capture_output=True, text=True).stdout
+
+
+def together(command, copies):
+    """Seconds from the start of `copies` runs at once to the end of the last,
+    their CPU seconds, and what the last printed on stderr."""
+    env = {**os.environ, 'AV1_COUNTS': '1'}
+    before = resource.getrusage(resource.RUSAGE_CHILDREN)
+    started = time.perf_counter()
+    running = [subprocess.Popen(list(map(str, command)), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env)
+               for _ in range(copies)]
+    errors = [p.communicate(timeout=3600)[1].decode() for p in running]
+    wall = time.perf_counter() - started
+    after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    if any(p.returncode for p in running):
+        raise SystemExit(f'{command}: {errors}')
+    return {'wall': wall, 'user': after.ru_utime - before.ru_utime, 'system': after.ru_stime - before.ru_stime,
+            'switches': after.ru_nvcsw - before.ru_nvcsw, 'errors': errors[-1].strip()}
+
+
+def threads(args, stream):
+    found = {}
+    for name, command in (('candidate', lambda n: [args.candidate, '--threads', str(n), stream]),
+                          ('oracle', lambda n: oracle_command(args.ffmpeg, stream, n))):
+        arms = {**{f'threads {n}': (n, 1) for n in (1, 2, 4, 8)}, **{f'copies {n}': (1, n) for n in (2, 4)}}
+        for label, (n, copies) in arms.items():
+            runs = [together(command(n), copies) for _ in range(3)]
+            found[f'{name} {label}'] = min(runs, key=lambda r: r['wall'])
+    return found
 
 
 def geomean(values):

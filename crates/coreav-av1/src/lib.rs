@@ -35,6 +35,7 @@ mod bits;
 mod blocks;
 mod cdf;
 mod coeffs;
+pub mod counts;
 mod error;
 mod filter;
 mod frame;
