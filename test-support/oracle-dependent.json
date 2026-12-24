@@ -162,6 +162,12 @@
     "short_transport_outputs_keep_the_qualified_three_sample_boundary",
     "unqualified_transport_options_and_sources_preserve_destinations_and_fallback"
   ],
+  "crates/coreav-cli/tests/ffmpeg_inputs.rs": [
+    "automatic_copies_take_the_streams_the_oracle_takes",
+    "encodes_of_the_first_input_match_the_command_with_it_alone",
+    "several_inputs_leave_a_pipe_to_the_fallback",
+    "several_inputs_refuse_what_would_differ"
+  ],
   "crates/coreav-cli/tests/ffmpeg_ogg.rs": [
     "a_closed_reader_of_ogg_output_ends_it_quietly",
     "a_short_last_packet_ends_ogg_output_where_it_declares",
