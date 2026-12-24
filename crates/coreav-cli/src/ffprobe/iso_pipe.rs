@@ -82,7 +82,7 @@ pub(super) fn apply<S: Source>(
             .iter()
             .any(|(key, value)| *key == "timed_thumbnails" && !matches!(value, Value::Int(0)))
     });
-    // The decoder states an interlaced H.264 stream's order from its samples.
+    // `ffprobe` may decode an H.264 order that is not found here.
     let undecided_order = movie
         .tracks
         .iter()
