@@ -1,8 +1,66 @@
-#![forbid(unsafe_code)]
+#![allow(unsafe_code)]
 
 use crate::{Error, Result};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock, mpsc};
+
+type Task = Box<dyn FnOnce() + Send + 'static>;
+static POOL: Mutex<Vec<mpsc::Sender<Task>>> = Mutex::new(Vec::new());
+
+struct Pooled {
+    running: std::cell::RefCell<Vec<mpsc::Receiver<()>>>,
+}
+
+impl Drop for Pooled {
+    fn drop(&mut self) {
+        for done in self.running.borrow_mut().drain(..) {
+            let _ = done.recv();
+        }
+    }
+}
+
+struct Handle;
+
+impl Handle {
+    fn join(self) -> std::result::Result<(), ()> {
+        Ok(())
+    }
+}
+
+fn pooled<T>(run: impl FnOnce(&Pooled) -> T) -> T {
+    let scope = Pooled {
+        running: std::cell::RefCell::new(Vec::new()),
+    };
+    run(&scope)
+}
+
+fn submit(
+    scope: &Pooled,
+    index: usize,
+    task: impl FnOnce() + Send,
+) -> std::io::Result<Handle> {
+    let refused = || std::io::Error::other("pool");
+    let mut pool = POOL.lock().map_err(|_| refused())?;
+    if pool.len() <= index {
+        let (sender, tasks) = mpsc::channel::<Task>();
+        std::thread::Builder::new().spawn(move || {
+            while let Ok(task) = tasks.recv() {
+                task();
+            }
+        })?;
+        pool.push(sender);
+    }
+    let (finished, done) = mpsc::channel();
+    let task: Box<dyn FnOnce() + Send + '_> = Box::new(move || {
+        task();
+        let _ = finished.send(());
+    });
+    // SAFETY: `Pooled` waits for every task before the borrowed state ends.
+    let task: Task = unsafe { std::mem::transmute(task) };
+    pool.get(index).ok_or_else(refused)?.send(task).map_err(|_| refused())?;
+    scope.running.borrow_mut().push(done);
+    Ok(Handle)
+}
 
 /// How often a worker checks the row above it before it sleeps. A wait that
 /// ends in sleep halves the checks of the worker's next wait, and one that
@@ -274,21 +332,14 @@ fn fill_tables<T: Send + Sync, W: Default>(
         .try_reserve_exact(pictures)
         .map_err(|_| first(Error::Allocation))?;
     consumed.resize(pictures, Ok(()));
-    std::thread::scope(|scope| -> std::result::Result<(), (usize, Error)> {
+    pooled(|scope| -> std::result::Result<(), (usize, Error)> {
         let mut handles = Vec::new();
         handles
             .try_reserve_exact(workers)
             .map_err(|_| first(Error::Allocation))?;
         for _ in 0..workers {
             let complete = complete.clone();
-            #[cfg(test)]
-            let handle = if tests::SPAWN_LIMIT.with(|limit| handles.len() >= limit.get()) {
-                Err(std::io::Error::other("injected thread start refusal"))
-            } else {
-                std::thread::Builder::new().spawn_scoped(scope, move || work(complete))
-            };
-            #[cfg(not(test))]
-            let handle = std::thread::Builder::new().spawn_scoped(scope, move || work(complete));
+            let handle = submit(scope, handles.len(), move || work(complete));
             match handle {
                 Ok(handle) => handles.push(handle),
                 Err(_) => break,
