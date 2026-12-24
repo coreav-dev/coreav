@@ -266,6 +266,28 @@ fn strict_experimental_refuses_stereo_and_spherical_video() {
 fn strict_refusals_preserve_destinations() {
     let (dir, source) = fixture("refusals");
     let input = text(&source);
+    let mut file = std::fs::read(&source).unwrap();
+    let aperture: Vec<u8> = [48u32, 1, 32, 1, 0, 1, 0, 1]
+        .iter()
+        .flat_map(|word| word.to_be_bytes())
+        .collect();
+    let entry: [&[u8; 4]; 7] = [
+        b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsd", b"avc1",
+    ];
+    insert(&mut file, &entry, &full(b"clap", &aperture));
+    let clean = dir.0.join("aperture.mp4");
+    std::fs::write(&clean, file).unwrap();
+    refuses(
+        &[&["-i", text(&clean)], &ENCODE[..], &["-strict", "-2"]].concat(),
+        &dir.0.join("output.mp4"),
+    );
+    let raw = dir.0.join("source.raw");
+    std::fs::write(&raw, [0; 960]).unwrap();
+    let raw = ["-f", "s16le", "-ar", "48000", "-ac", "1", "-i", text(&raw)];
+    let wave = dir.0.join("output.wav");
+    let plain = native(&[&raw[..], &[text(&wave)]].concat());
+    assert!(plain.status.success(), "{plain:?}");
+    refuses(&[&raw[..], &["-strict", "-2"]].concat(), &wave);
     for (options, extension) in [
         (&["-c", "copy"][..], "mp4"),
         (&["-c:v", "libx264", "-c:a", "copy"][..], "mp4"),
