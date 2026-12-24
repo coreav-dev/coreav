@@ -471,6 +471,15 @@ fn title_tags_and_duration_describe_the_file_and_its_tracks() {
         refused(&metadata, &small),
         "tags count as retained metadata"
     );
+    let element = Limits {
+        max_element_bytes: 1_020,
+        ..limits
+    };
+    assert!(refused(&metadata, &element), "a reader skips a larger Tag");
+    metadata.tags[0].value.truncate(500);
+    assert!(!refused(&metadata, &element));
+    metadata.tags[2].value = "x".repeat(500);
+    assert!(refused(&metadata, &element), "tags of a track share a Tag");
     metadata.tags[0].track = Some(2);
     assert!(refused(&metadata, &limits), "a tag of no track");
     metadata.tags[0].track = None;

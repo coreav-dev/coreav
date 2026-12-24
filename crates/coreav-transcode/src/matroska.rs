@@ -96,8 +96,8 @@ fn failed(error: coreav_mkv::Error) -> Error {
 
 impl EncodedAudio {
     /// Writes this checked Opus stream alone as Matroska or WebM, with the
-    /// source's stream and file tags. The stream's `language` tag must be
-    /// three lowercase letters. The audio keeps its start, and its last
+    /// source's stream and file tags. The stream's `language` tag, in
+    /// any case, must be three lowercase letters. The audio keeps its start, and its last
     /// packet is trimmed to the last submitted sample. A partial output must
     /// be discarded if writing fails.
     pub fn write_matroska<W: Write + ?Sized>(
@@ -114,7 +114,9 @@ impl EncodedAudio {
         }
         let overflow = || Error::Matroska(coreav_mkv::Error::Overflow { offset: 0 });
         let (packets, end) = times(self).ok_or_else(overflow)?;
-        let language = stream_tags.iter().find(|(key, _)| key == "language");
+        let language = stream_tags
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("language"));
         let (title, mut tags) = named(
             None,
             file_tags,

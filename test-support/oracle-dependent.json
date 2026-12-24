@@ -178,6 +178,7 @@
     "short_late_audio_keeps_its_start_and_length_in_ogg"
   ],
   "crates/coreav-cli/tests/ffmpeg_opus_matroska.rs": [
+    "a_language_tag_in_capitals_is_the_stream_language",
     "a_short_last_packet_ends_webm_output_where_it_declares",
     "last_packets_of_every_length_match_the_oracle",
     "late_audio_keeps_its_start_in_webm",
