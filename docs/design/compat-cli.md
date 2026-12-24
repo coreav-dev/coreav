@@ -1217,6 +1217,11 @@ and durations of `ffmpeg`, also when both streams are of one later input.
 An automatic copy of several streams is refused when a composition offset
 of an input is negative: the copy orders packets by the stored decode
 times, where `ffmpeg` first moves them back by the largest such offset.
+Such a video copied alone stays native and keeps the stored times. The
+pinned `ffmpeg` replaces some of them by guesses ("Invalid DTS ... replacing
+by guess") when a sample is presented before its stored decode time, which
+ISO/IEC 14496-12 8.6.1.3 allows. The copy of one input differs in the same
+way.
 
 Several inputs are refused before any is opened unless all are regular
 files, because a pipe read here could not be read again by the fallback.
