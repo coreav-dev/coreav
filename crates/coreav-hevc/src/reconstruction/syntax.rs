@@ -14,7 +14,7 @@ use crate::{
 use core::ops::Range;
 use coreav_kernels_hevc::{
     self as kernels, Block, BlockMut, BlockSize, Component, IntraMode, IntraPrediction,
-    IntraReferences, InverseTransform, Reconstruction,
+    IntraReferences, IntraSides, InverseTransform, Reconstruction,
 };
 
 #[derive(Clone, Copy)]
@@ -1683,6 +1683,48 @@ impl Walker<'_, '_, '_> {
         let available = |cell: &Cell| {
             cell.has_samples(self.slice, mask) && (!constrained || cell.mode().is_some())
         };
+        if let (Some(column), Some(line), false) = (column, line, constrained) {
+            // By 6.4.1, availability follows decoding order, slice and tile. An aligned block of
+            // this size is inside one CTB, so its cells have one state and the first tells it.
+            let side_cells = side >> unit;
+            let first = |cells: &[Cell]| cells.first().is_some_and(available);
+            let uniform = |cells: &[Cell], step: usize, count: usize| {
+                let mut cells = cells.iter().step_by(step).take(count).map(available);
+                cells
+                    .next()
+                    .is_none_or(|first| cells.all(|other| other == first))
+            };
+            let left = cells(column, luma_y)?;
+            let above = cells(luma_x, line)?;
+            if first(left) && first(above) && first(cells(column, line)?) {
+                debug_assert!(uniform(left, columns, side_cells) && uniform(above, 1, side_cells));
+                let mut below = inside(luma_y, bottom).saturating_sub(side);
+                let mut beyond = inside(luma_x, right).saturating_sub(side);
+                let left = left.get(side_cells * columns..).unwrap_or_default();
+                let above = above.get(side_cells..).unwrap_or_default();
+                debug_assert!(uniform(left, columns, units(below)));
+                debug_assert!(uniform(above, 1, units(beyond)));
+                if !first(left) {
+                    below = 0;
+                }
+                if !first(above) {
+                    beyond = 0;
+                }
+                let corner = samples(x - 1, y - 1)?.first();
+                references.surround(
+                    BlockSize::new(side)?,
+                    &IntraSides {
+                        column: samples(x - 1, y)?,
+                        stride: width,
+                        below,
+                        corner: *corner.ok_or(Error::InvalidData("intra_sample_address"))?,
+                        row: samples(x, y - 1)?,
+                        beyond,
+                    },
+                )?;
+                return Ok(());
+            }
+        }
         if let Some(column) = column {
             let cells = cells(column, luma_y)?;
             let rows = samples(x - 1, y)?;
@@ -3712,6 +3754,109 @@ mod tests {
                                 assert_eq!(walker.frame.planes, planes);
                             }
                         }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn intra_references_match_every_block_of_a_picture_decoded_in_order() -> Result<()> {
+        let (width, height) = (48, 40);
+        let z_order = |x: usize, y: usize| {
+            (0..2).fold(0, |z, bit| {
+                z | (x / 4 >> bit & 1) << (2 * bit) | (y / 4 >> bit & 1) << (2 * bit + 1)
+            })
+        };
+        for (columns, rows) in [(1, 1), (2, 1), (1, 2), (2, 2)] {
+            let mut fixture = fixture(width as u32, height as u32, 8, false, columns)?;
+            fixture.pps.tiles = columns * rows > 1;
+            fixture.pps.tile_rows = rows;
+            fixture.layout = Layout::new(&fixture.sps, &fixture.pps)?;
+            let input = fixture.input(segment(&[], &[], &[]));
+            let location =
+                |x: usize, y: usize| fixture.layout.at_raster((y / 16 * 3 + x / 16) as u32);
+            let mut frame = Frame::new(&input, 0, usize::MAX)?;
+            for (component, plane) in frame.planes.iter_mut().enumerate() {
+                for (index, sample) in plane.iter_mut().enumerate() {
+                    *sample = ((index * 11 + component * 23) & 255) as u16;
+                }
+            }
+            let planes = frame.planes.clone();
+            for (log2, slice_start) in (2..=4).flat_map(|log2| (0..9).map(move |at| (log2, at))) {
+                let side: usize = 1 << log2;
+                for (x, y) in (0..height / side)
+                    .flat_map(|y| (0..width / side).map(move |x| (x * side, y * side)))
+                {
+                    let block = location(x, y)?;
+                    let slice = |at: u32| 1 + u32::from(at >= slice_start);
+                    for (index, cell) in frame.cells.iter_mut().enumerate() {
+                        let (x_cell, y_cell) = (index % (width / 4) * 4, index / (width / 4) * 4);
+                        let ctb = location(x_cell, y_cell)?;
+                        let decoded = (ctb.tile_scan, z_order(x_cell, y_cell))
+                            < (block.tile_scan, z_order(x, y));
+                        cell.set_slice(if decoded { slice(ctb.tile_scan) } else { 0 });
+                        cell.set_reconstructed(if decoded { 7 } else { 0 });
+                        cell.set_mode(None);
+                        if decoded {
+                            cell.set_motion(Some(Motion::L0(super::super::MotionReference {
+                                reference: 0,
+                                index: 0,
+                                vector: kernels::MotionVector { x: 0, y: 0 },
+                            })));
+                        }
+                    }
+                    let walker = Walker {
+                        frame: &mut frame,
+                        input: &input,
+                        location: block,
+                        slice: slice(block.tile_scan),
+                        dpb: None,
+                        rows: super::super::rows::SampleRows::full(),
+                        lists: Default::default(),
+                    };
+                    for component in 0..if side == 4 { 1 } else { 3 } {
+                        let scale = if component == 0 { 1 } else { 2 };
+                        let (side, x, y) = (side / scale, x / scale, y / scale);
+                        let left = x.checked_sub(1);
+                        let above = y.checked_sub(1);
+                        let expected = (y..y + 2 * side)
+                            .rev()
+                            .map(|y| (left, Some(y)))
+                            .chain([(left, above)])
+                            .chain((x..x + 2 * side).map(|x| (Some(x), above)))
+                            .map(|(x, y)| {
+                                let cell =
+                                    walker.neighbour(x.map(|x| x * scale), y.map(|y| y * scale))?;
+                                Ok(match (x, y) {
+                                    (Some(x), Some(y)) if cell.is_some() => {
+                                        Some(planes[component][y * (width / scale) + x])
+                                    }
+                                    _ => None,
+                                })
+                            })
+                            .collect::<Result<Vec<_>>>()?;
+                        let mut references = IntraReferences::new(walker.frame.depth);
+                        walker.references(
+                            &ReconstructionBlock {
+                                area: Area {
+                                    x,
+                                    y,
+                                    log2: side.ilog2(),
+                                },
+                                component,
+                                mode: Some(IntraMode::new(1)?),
+                                coded: false,
+                                bypass: false,
+                            },
+                            &mut references,
+                        )?;
+                        assert_eq!(
+                            references.samples(),
+                            substituted(&expected, 8),
+                            "component {component}, side {side}, at {x},{y}, slice {slice_start}"
+                        );
                     }
                 }
             }
