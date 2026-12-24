@@ -189,6 +189,7 @@ impl Quant {
             .all(|(c, &zero)| c.unsigned_abs() <= zero)
     }
 
+    #[inline(always)]
     pub(crate) fn levels(&self, coefficients: &Forward, separate_dc: bool) -> [i32; 16] {
         #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
         if let Some(simd) = crate::kernels::arithmetic() {
@@ -269,6 +270,7 @@ impl Quant {
         Ok(Residual { ac, dc, magnitude })
     }
 
+    #[inline(always)]
     pub(crate) fn reconstruct(
         &self,
         levels: &[i32; 16],
@@ -350,6 +352,7 @@ fn residual(source: &[u8], predicted: &[u8], at: usize, stride: usize) -> Result
     Ok(out)
 }
 
+#[inline(always)]
 pub(crate) fn forward(
     source: &[u8],
     predicted: &[u8],
@@ -369,6 +372,7 @@ pub(crate) fn forward(
 /// The forward core transforms of the 4x4 blocks of the `W` by `W` area
 /// at `at` (`W` 8 or 16, with `N` its number of blocks), in raster order of
 /// the blocks.
+#[inline(always)]
 pub(crate) fn forward_blocks<const W: usize, const N: usize>(
     source: &[u8],
     predicted: &[u8],

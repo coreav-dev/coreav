@@ -306,53 +306,59 @@ impl Contexts {
     /// since the last refresh, and rebuilds the stale significance and level
     /// rate tables.
     fn refresh(&mut self) {
-        let stale = std::mem::take(&mut self.stale);
-        let mut ranges = [(CODED_BLOCK, SIGNIFICANT); 7];
-        if stale & 0x20 != 0 {
-            ranges[1] = (SIGNIFICANT, LEVEL);
-        }
-        for (cat, range) in ranges.iter_mut().skip(2).enumerate() {
-            if stale >> cat & 1 != 0 {
-                let base = LEVEL + level_offset(cat);
-                *range = (base, base + if cat == 3 { 9 } else { 10 });
-            }
-        }
-        for (start, end) in ranges {
-            if let (Some(states), Some(rates)) =
-                (self.states.get(start..end), self.rates.get_mut(start..end))
-            {
-                for (rates, &state) in rates.iter_mut().zip(states) {
-                    *rates = bin_rates(state);
+        crate::kernels::run(
+            #[inline(always)]
+            move || -> () {
+                let stale = std::mem::take(&mut self.stale);
+                let mut ranges = [(CODED_BLOCK, SIGNIFICANT); 7];
+                if stale & 0x20 != 0 {
+                    ranges[1] = (SIGNIFICANT, LEVEL);
                 }
-            }
-        }
-        if stale & 0x20 != 0 {
-            self.map();
-        }
-        for (cat, states) in self.levels.iter_mut().enumerate() {
-            if stale >> cat & 1 == 0 {
-                continue;
-            }
-            let base = LEVEL + level_offset(cat);
-            let limit = level_limit(cat);
-            for (state, values) in states.iter_mut().enumerate() {
-                let (first, rest) = LevelState(state).increments(limit);
-                let pair = |context: usize| self.rates.get(context).copied().unwrap_or([0, 0]);
-                let [zero, one] = pair(base + first).map(u32::from);
-                let [stop, more] = pair(base + 5 + rest).map(u32::from);
-                let mut prefix = one + BIT;
-                for (value, rate) in values.iter_mut().enumerate() {
-                    *rate = match value {
-                        0 => zero + BIT,
-                        14 => prefix,
-                        _ => prefix + stop,
-                    };
-                    if value != 0 {
-                        prefix += more;
+                for (cat, range) in ranges.iter_mut().skip(2).enumerate() {
+                    if stale >> cat & 1 != 0 {
+                        let base = LEVEL + level_offset(cat);
+                        *range = (base, base + if cat == 3 { 9 } else { 10 });
                     }
                 }
-            }
-        }
+                for (start, end) in ranges {
+                    if let (Some(states), Some(rates)) =
+                        (self.states.get(start..end), self.rates.get_mut(start..end))
+                    {
+                        for (rates, &state) in rates.iter_mut().zip(states) {
+                            *rates = bin_rates(state);
+                        }
+                    }
+                }
+                if stale & 0x20 != 0 {
+                    self.map();
+                }
+                for (cat, states) in self.levels.iter_mut().enumerate() {
+                    if stale >> cat & 1 == 0 {
+                        continue;
+                    }
+                    let base = LEVEL + level_offset(cat);
+                    let limit = level_limit(cat);
+                    for (state, values) in states.iter_mut().enumerate() {
+                        let (first, rest) = LevelState(state).increments(limit);
+                        let pair =
+                            |context: usize| self.rates.get(context).copied().unwrap_or([0, 0]);
+                        let [zero, one] = pair(base + first).map(u32::from);
+                        let [stop, more] = pair(base + 5 + rest).map(u32::from);
+                        let mut prefix = one + BIT;
+                        for (value, rate) in values.iter_mut().enumerate() {
+                            *rate = match value {
+                                0 => zero + BIT,
+                                14 => prefix,
+                                _ => prefix + stop,
+                            };
+                            if value != 0 {
+                                prefix += more;
+                            }
+                        }
+                    }
+                }
+            },
+        )
     }
 
     fn map(&mut self) {
@@ -580,69 +586,75 @@ impl Bins for Estimate<'_> {
     }
 
     fn coefficients(&mut self, category: Category, levels: &[i32]) {
-        let mask = levels
-            .iter()
-            .enumerate()
-            .fold(0u32, |mask, (i, &level)| mask | u32::from(level != 0) << i);
-        if mask == 0 {
-            return;
-        }
-        let last = (31 - mask.leading_zeros()) as usize;
-        let cat = category.index();
-        let contexts = self.contexts;
-        let first = usize::from(
-            *tables::BLOCK_CAT_OFFSET_SIGNIFICANT_COEFF_FLAG
-                .get(cat)
-                .unwrap_or(&0),
-        );
-        if category == Category::ChromaDc {
-            for i in 0..levels.len() - 1 {
-                let inc = first + i.min(2);
-                let significant = mask >> i & 1 == 1;
-                self.decision(SIGNIFICANT + inc, significant);
-                if significant {
-                    self.decision(LAST + inc, i == last);
-                    if i == last {
-                        break;
-                    }
+        crate::kernels::run(
+            #[inline(always)]
+            move || -> () {
+                let mask = levels
+                    .iter()
+                    .enumerate()
+                    .fold(0u32, |mask, (i, &level)| mask | u32::from(level != 0) << i);
+                if mask == 0 {
+                    return;
                 }
-            }
-        } else {
-            let (Some(&from), Some(&to)) =
-                (contexts.zeros.get(first), contexts.zeros.get(first + last))
-            else {
-                return;
-            };
-            let mut rate = to.wrapping_sub(from);
-            let mut below = mask & !(1 << last);
-            while below != 0 {
-                let i = below.trailing_zeros() as usize;
-                below &= below - 1;
-                rate = rate.wrapping_add(contexts.flags.get(first + i).map_or(0, |f| f[0]));
-            }
-            if last + 1 < levels.len() {
-                rate = rate.wrapping_add(contexts.flags.get(first + last).map_or(0, |f| f[1]));
-            }
-            self.rate += rate;
-        }
-        let Some(table) = contexts.levels.get(cat) else {
-            return;
-        };
-        let limit = level_limit(cat);
-        let mut state = LevelState::FIRST;
-        let mut rest = mask;
-        while rest != 0 {
-            let i = (31 - rest.leading_zeros()) as usize;
-            rest &= !(1 << i);
-            let value = levels.get(i).map_or(1, |level| level.unsigned_abs()) - 1;
-            let rates = table.get(state.0).unwrap_or(&[0; 15]);
-            self.rate += if value < 14 {
-                rates.get(value as usize).copied().unwrap_or(0)
-            } else {
-                rates.last().copied().unwrap_or(0) + golomb_bins(value - 14, 0) * BIT
-            };
-            state = state.next(value, limit);
-        }
+                let last = (31 - mask.leading_zeros()) as usize;
+                let cat = category.index();
+                let contexts = self.contexts;
+                let first = usize::from(
+                    *tables::BLOCK_CAT_OFFSET_SIGNIFICANT_COEFF_FLAG
+                        .get(cat)
+                        .unwrap_or(&0),
+                );
+                if category == Category::ChromaDc {
+                    for i in 0..levels.len() - 1 {
+                        let inc = first + i.min(2);
+                        let significant = mask >> i & 1 == 1;
+                        self.decision(SIGNIFICANT + inc, significant);
+                        if significant {
+                            self.decision(LAST + inc, i == last);
+                            if i == last {
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    let (Some(&from), Some(&to)) =
+                        (contexts.zeros.get(first), contexts.zeros.get(first + last))
+                    else {
+                        return;
+                    };
+                    let mut rate = to.wrapping_sub(from);
+                    let mut below = mask & !(1 << last);
+                    while below != 0 {
+                        let i = below.trailing_zeros() as usize;
+                        below &= below - 1;
+                        rate = rate.wrapping_add(contexts.flags.get(first + i).map_or(0, |f| f[0]));
+                    }
+                    if last + 1 < levels.len() {
+                        rate =
+                            rate.wrapping_add(contexts.flags.get(first + last).map_or(0, |f| f[1]));
+                    }
+                    self.rate += rate;
+                }
+                let Some(table) = contexts.levels.get(cat) else {
+                    return;
+                };
+                let limit = level_limit(cat);
+                let mut state = LevelState::FIRST;
+                let mut rest = mask;
+                while rest != 0 {
+                    let i = (31 - rest.leading_zeros()) as usize;
+                    rest &= !(1 << i);
+                    let value = levels.get(i).map_or(1, |level| level.unsigned_abs()) - 1;
+                    let rates = table.get(state.0).unwrap_or(&[0; 15]);
+                    self.rate += if value < 14 {
+                        rates.get(value as usize).copied().unwrap_or(0)
+                    } else {
+                        rates.last().copied().unwrap_or(0) + golomb_bins(value - 14, 0) * BIT
+                    };
+                    state = state.next(value, limit);
+                }
+            },
+        )
     }
 }
 
@@ -1181,31 +1193,36 @@ pub(super) trait Syntax: Bins {
         n: Neighbours<'_>,
         mb: &mut Mb,
     ) -> Result<()> {
-        for (part, difference) in inter
-            .parts
-            .iter()
-            .zip(inter.differences(list))
-            .take(inter.len)
-        {
-            if part.lists >> list & 1 == 0 {
-                continue;
-            }
-            let p = part.y / 4 * 4 + part.x / 4;
-            for (component, value) in [difference.x, difference.y].into_iter().enumerate() {
-                let inc = mvd_increment(mvd_neighbours(n, mb, p, component, list));
-                let base = *MVD.get(component).ok_or(Error::Internal)?;
-                self.mvd(base, value, inc);
-                let abs = u16::try_from(value.unsigned_abs()).map_err(|_| Error::Syntax)?;
-                let cells = mb.mvd.get_mut(list).ok_or(Error::Internal)?;
-                for y in (part.y / 4)..(part.y + part.height) / 4 {
-                    for x in (part.x / 4)..(part.x + part.width) / 4 {
-                        let cell = cells.get_mut(y * 4 + x).ok_or(Error::Internal)?;
-                        *cell.get_mut(component).ok_or(Error::Internal)? = abs;
+        crate::kernels::run(
+            #[inline(always)]
+            move || -> Result<()> {
+                for (part, difference) in inter
+                    .parts
+                    .iter()
+                    .zip(inter.differences(list))
+                    .take(inter.len)
+                {
+                    if part.lists >> list & 1 == 0 {
+                        continue;
+                    }
+                    let p = part.y / 4 * 4 + part.x / 4;
+                    for (component, value) in [difference.x, difference.y].into_iter().enumerate() {
+                        let inc = mvd_increment(mvd_neighbours(n, mb, p, component, list));
+                        let base = *MVD.get(component).ok_or(Error::Internal)?;
+                        self.mvd(base, value, inc);
+                        let abs = u16::try_from(value.unsigned_abs()).map_err(|_| Error::Syntax)?;
+                        let cells = mb.mvd.get_mut(list).ok_or(Error::Internal)?;
+                        for y in (part.y / 4)..(part.y + part.height) / 4 {
+                            for x in (part.x / 4)..(part.x + part.width) / 4 {
+                                let cell = cells.get_mut(y * 4 + x).ok_or(Error::Internal)?;
+                                *cell.get_mut(component).ok_or(Error::Internal)? = abs;
+                            }
+                        }
                     }
                 }
-            }
-        }
-        Ok(())
+                Ok(())
+            },
+        )
     }
 
     fn pattern(&mut self, cbpy: u8, cbpc: u8, n: Neighbours<'_>) {
@@ -1272,12 +1289,17 @@ pub(super) trait Syntax: Bins {
     /// residual_block_cabac of clause 7.3.5.3.3 for the coefficients
     /// `levels` in scanning order; returns coded_block_flag.
     fn residual(&mut self, category: Category, levels: &[i32], inc: usize) -> bool {
-        let coded = levels.iter().any(|&l| l != 0);
-        self.decision(coded_block(category, inc), coded);
-        if coded {
-            self.coefficients(category, levels);
-        }
-        coded
+        crate::kernels::run(
+            #[inline(always)]
+            move || -> bool {
+                let coded = levels.iter().any(|&l| l != 0);
+                self.decision(coded_block(category, inc), coded);
+                if coded {
+                    self.coefficients(category, levels);
+                }
+                coded
+            },
+        )
     }
 }
 

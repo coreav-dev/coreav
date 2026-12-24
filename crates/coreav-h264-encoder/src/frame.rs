@@ -303,69 +303,77 @@ impl<'a> Rows<'a> {
     /// Copies the rows of `plane` before `end`, which are final, and
     /// filters the bands they complete.
     pub(crate) fn take(&mut self, plane: &FramePlane, end: usize) -> Result<()> {
-        let g = self.g;
-        if (plane.width, plane.height) != (g.width, g.height) || end > g.height {
-            return Err(Error::Internal);
-        }
-        let stride = g.stride();
-        let count = self.band_count();
-        let (store, half) = self.data.split_at_mut(g.len());
-        let columns = g.border..g.border + g.width;
-        for y in self.copied..end {
-            let row = store
-                .get_mut(g.at(0, g.border + y)..g.at(0, g.border + y + 1))
-                .ok_or(Error::Internal)?;
-            row.get_mut(columns.clone())
-                .ok_or(Error::Internal)?
-                .copy_from_slice(
-                    plane
-                        .data
-                        .get(y * g.width..(y + 1) * g.width)
-                        .ok_or(Error::Internal)?,
-                );
-            sides(row, columns.clone())?;
-        }
-        if self.copied == 0 && end > 0 {
-            ends(store, g, g.border, 0..g.border)?;
-        }
-        if self.copied < g.height && end == g.height {
-            ends(
-                store,
-                g,
-                g.border + g.height - 1,
-                g.border + g.height..g.rows(),
-            )?;
-        }
-        self.copied = self.copied.max(end);
-        let start = g.border - HALF_MARGIN;
-        let columns = start..g.border + g.width + HALF_MARGIN;
-        let pixels = crate::kernels::pixels();
-        while self.bands < count && (16 * self.bands + 11 <= self.copied || self.copied == g.height)
-        {
-            let ty = start + 16 * self.bands;
-            for (plane, (xf, yf)) in half.chunks_exact_mut(g.len()).zip([(2, 0), (0, 2), (2, 2)]) {
-                for tx in columns.clone().step_by(16) {
-                    let src = Block::new(store, g.at(tx - 2, ty - 2), stride, 21, 21)
-                        .map_err(|_| Error::Internal)?;
-                    let dst = BlockMut::new(plane, g.at(tx, ty), stride, 16, 16)
-                        .map_err(|_| Error::Internal)?;
-                    pixels.luma_mc(dst, src, xf, yf);
+        crate::kernels::run(
+            #[inline(always)]
+            move || -> Result<()> {
+                let g = self.g;
+                if (plane.width, plane.height) != (g.width, g.height) || end > g.height {
+                    return Err(Error::Internal);
                 }
-                for row in plane
-                    .get_mut(g.at(0, ty)..g.at(0, ty + 16))
-                    .ok_or(Error::Internal)?
-                    .chunks_exact_mut(stride)
-                {
+                let stride = g.stride();
+                let count = self.band_count();
+                let (store, half) = self.data.split_at_mut(g.len());
+                let columns = g.border..g.border + g.width;
+                for y in self.copied..end {
+                    let row = store
+                        .get_mut(g.at(0, g.border + y)..g.at(0, g.border + y + 1))
+                        .ok_or(Error::Internal)?;
+                    row.get_mut(columns.clone())
+                        .ok_or(Error::Internal)?
+                        .copy_from_slice(
+                            plane
+                                .data
+                                .get(y * g.width..(y + 1) * g.width)
+                                .ok_or(Error::Internal)?,
+                        );
                     sides(row, columns.clone())?;
                 }
-                if self.bands + 1 == count {
-                    ends(plane, g, start, 0..start)?;
-                    ends(plane, g, ty + 15, ty + 16..g.rows())?;
+                if self.copied == 0 && end > 0 {
+                    ends(store, g, g.border, 0..g.border)?;
                 }
-            }
-            self.bands += 1;
-        }
-        Ok(())
+                if self.copied < g.height && end == g.height {
+                    ends(
+                        store,
+                        g,
+                        g.border + g.height - 1,
+                        g.border + g.height..g.rows(),
+                    )?;
+                }
+                self.copied = self.copied.max(end);
+                let start = g.border - HALF_MARGIN;
+                let columns = start..g.border + g.width + HALF_MARGIN;
+                let pixels = crate::kernels::pixels();
+                while self.bands < count
+                    && (16 * self.bands + 11 <= self.copied || self.copied == g.height)
+                {
+                    let ty = start + 16 * self.bands;
+                    for (plane, (xf, yf)) in
+                        half.chunks_exact_mut(g.len()).zip([(2, 0), (0, 2), (2, 2)])
+                    {
+                        for tx in columns.clone().step_by(16) {
+                            let src = Block::new(store, g.at(tx - 2, ty - 2), stride, 21, 21)
+                                .map_err(|_| Error::Internal)?;
+                            let dst = BlockMut::new(plane, g.at(tx, ty), stride, 16, 16)
+                                .map_err(|_| Error::Internal)?;
+                            pixels.luma_mc(dst, src, xf, yf);
+                        }
+                        for row in plane
+                            .get_mut(g.at(0, ty)..g.at(0, ty + 16))
+                            .ok_or(Error::Internal)?
+                            .chunks_exact_mut(stride)
+                        {
+                            sides(row, columns.clone())?;
+                        }
+                        if self.bands + 1 == count {
+                            ends(plane, g, start, 0..start)?;
+                            ends(plane, g, ty + 15, ty + 16..g.rows())?;
+                        }
+                    }
+                    self.bands += 1;
+                }
+                Ok(())
+            },
+        )
     }
 }
 

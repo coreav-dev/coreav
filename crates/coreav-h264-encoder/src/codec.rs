@@ -101,14 +101,17 @@ impl Tile {
         }
         Ok(block)
     }
+    #[inline(always)]
     fn forward(&self, source: &Self, x: usize, y: usize) -> Result<t::Forward> {
         t::forward(&source.0, &self.0, Self::at(x, y), STRIDE)
     }
     /// The transforms of the 16 luma blocks, by `y / 4 * 4 + x / 4`.
+    #[inline(always)]
     fn forward_luma(&self, source: &Self) -> Result<[t::Forward; 16]> {
         t::forward_blocks::<16, 16>(&source.0, &self.0, ORIGIN, STRIDE)
     }
     /// The transforms of the four chroma blocks, by `y / 4 * 2 + x / 4`.
+    #[inline(always)]
     fn forward_chroma(&self, source: &Self) -> Result<[t::Forward; 4]> {
         t::forward_blocks::<8, 4>(&source.0, &self.0, ORIGIN, STRIDE)
     }
@@ -129,6 +132,7 @@ impl Tile {
         }
         Ok(())
     }
+    #[inline(always)]
     fn reconstruct(
         &mut self,
         x: usize,
@@ -160,10 +164,12 @@ impl Tile {
         self.reconstruct(x, y, &levels, quant, None)?;
         Ok(levels)
     }
+    #[inline(always)]
     fn error(&self, source: &Self, x: usize, y: usize, n: usize) -> Result<u64> {
         crate::kernels::ssd(&source.0, &self.0, Self::at(x, y), STRIDE, n)
     }
 
+    #[inline(always)]
     fn satd(&self, source: &Self, x: usize, y: usize, n: usize) -> Result<u64> {
         crate::kernels::satd(&source.0, &self.0, Self::at(x, y), STRIDE, n)
     }
@@ -370,6 +376,7 @@ fn patterns(luma: &Luma, chroma: &Chroma, intra16: bool) -> (u8, u8) {
 }
 
 /// The number of coefficients of `blocks` under `mask` that are not 0.
+#[inline(always)]
 fn nonzero<const N: usize>(blocks: &[[i32; N]], mask: &[i32; 16]) -> usize {
     let mut counts = [0u32; N];
     for levels in blocks {
@@ -382,6 +389,7 @@ fn nonzero<const N: usize>(blocks: &[[i32; N]], mask: &[i32; 16]) -> usize {
 
 /// The number of coefficients of `blocks` under `mask` that are not 0, and
 /// the bitwise or of their absolute values, which is at least the largest.
+#[inline(always)]
 fn masked<const N: usize>(blocks: &[[i32; N]], mask: &[i32; 16]) -> (usize, u32) {
     let mut counts = [0u32; N];
     let mut wides = [0u32; N];
@@ -402,6 +410,7 @@ fn masked<const N: usize>(blocks: &[[i32; N]], mask: &[i32; 16]) -> (usize, u32)
 
 /// The coded block pattern of a layer, and the number of its coded
 /// coefficients that are not 0.
+#[inline(always)]
 fn summarise(luma: &Luma, chroma: &Chroma, intra16: bool) -> ((u8, u8), usize) {
     let mut y = 0;
     let mut total = 0;
@@ -513,6 +522,7 @@ impl IntraWeight {
     }
 
     /// The weight of a bit against a sum of absolute transformed differences.
+    #[inline(always)]
     fn satd(self) -> Result<SatdWeight> {
         Ok(SatdWeight {
             weight: if self.compact {
@@ -754,24 +764,29 @@ struct Residuals {
 
 impl Residuals {
     fn new(luma: &Luma, chroma: &Chroma, intra16: bool) -> Result<Self> {
-        let mut residuals = Self {
-            totals: [0; 27],
-            active: 0,
-            bound: 0,
-        };
-        if intra16 {
-            residuals.add(0, &luma.dc, &ALL)?;
-        }
-        for (index, levels) in (1..).zip(&luma.levels) {
-            residuals.add(index, levels, coded_mask(intra16))?;
-        }
-        for (index, levels) in (17..).zip(&chroma.dc) {
-            residuals.add(index, levels, &ALL)?;
-        }
-        for (index, levels) in (19..).zip(chroma.levels.as_flattened()) {
-            residuals.add(index, levels, &AC)?;
-        }
-        Ok(residuals)
+        crate::kernels::run(
+            #[inline(always)]
+            move || -> Result<Self> {
+                let mut residuals = Self {
+                    totals: [0; 27],
+                    active: 0,
+                    bound: 0,
+                };
+                if intra16 {
+                    residuals.add(0, &luma.dc, &ALL)?;
+                }
+                for (index, levels) in (1..).zip(&luma.levels) {
+                    residuals.add(index, levels, coded_mask(intra16))?;
+                }
+                for (index, levels) in (17..).zip(&chroma.dc) {
+                    residuals.add(index, levels, &ALL)?;
+                }
+                for (index, levels) in (19..).zip(chroma.levels.as_flattened()) {
+                    residuals.add(index, levels, &AC)?;
+                }
+                Ok(residuals)
+            },
+        )
     }
 
     /// Adds the block `index` of the coefficients `levels` under `mask`.
@@ -938,28 +953,33 @@ impl Luma {
         mode: u8,
         qp: u8,
     ) -> Result<()> {
-        self.mode = Some(mode);
-        self.modes = [2; 16];
-        self.tile.clone_from(base);
-        self.tile.prediction(0, 0, 16, a, mode)?;
-        let quant = t::Quant::intra(qp)?;
-        let mut sums = [0; 16];
-        let blocks = self.tile.forward_luma(source)?;
-        for (k, levels) in self.levels.iter_mut().enumerate() {
-            let (x, y) = xy(k);
-            let p = y / 4 * 4 + x / 4;
-            let coefficients = blocks.get(p).ok_or(Error::Internal)?;
-            *sums.get_mut(p).ok_or(Error::Internal)? = coefficients.dc();
-            *levels = quant.levels(coefficients, true);
-        }
-        let (levels, dc) = t::luma_dc(sums, qp)?;
-        self.dc = levels;
-        for (k, levels) in self.levels.iter().enumerate() {
-            let (x, y) = xy(k);
-            let dc = *dc.get(y / 4 * 4 + x / 4).ok_or(Error::Internal)?;
-            self.tile.reconstruct(x, y, levels, quant, Some(dc))?;
-        }
-        Ok(())
+        crate::kernels::run(
+            #[inline(always)]
+            move || -> Result<()> {
+                self.mode = Some(mode);
+                self.modes = [2; 16];
+                self.tile.clone_from(base);
+                self.tile.prediction(0, 0, 16, a, mode)?;
+                let quant = t::Quant::intra(qp)?;
+                let mut sums = [0; 16];
+                let blocks = self.tile.forward_luma(source)?;
+                for (k, levels) in self.levels.iter_mut().enumerate() {
+                    let (x, y) = xy(k);
+                    let p = y / 4 * 4 + x / 4;
+                    let coefficients = blocks.get(p).ok_or(Error::Internal)?;
+                    *sums.get_mut(p).ok_or(Error::Internal)? = coefficients.dc();
+                    *levels = quant.levels(coefficients, true);
+                }
+                let (levels, dc) = t::luma_dc(sums, qp)?;
+                self.dc = levels;
+                for (k, levels) in self.levels.iter().enumerate() {
+                    let (x, y) = xy(k);
+                    let dc = *dc.get(y / 4 * 4 + x / 4).ok_or(Error::Internal)?;
+                    self.tile.reconstruct(x, y, levels, quant, Some(dc))?;
+                }
+                Ok(())
+            },
+        )
     }
 
     fn intra4(
@@ -971,137 +991,148 @@ impl Luma {
         (top, left, contexts): (Option<&Neighbour>, Option<&Neighbour>, &cabac::Contexts),
         trials: Trials,
     ) -> Result<u64> {
-        self.mode = None;
-        self.modes = [2; 16];
-        self.dc = [0; 16];
-        self.tile.clone_from(base);
-        let mut counts = [0; 16];
-        let IntraWeight { qp, compact } = weight;
-        let quant = t::Quant::intra(qp)?;
-        let lambda = IntraWeight {
-            qp,
-            compact: compact || trials == Trials::Every,
-        }
-        .squared()?;
-        let satd = weight.satd()?;
-        let mut cheap_score = 0;
-        let neighbours = cabac::Neighbours {
-            left: left.map(|n| &n.cabac),
-            top: top.map(|n| &n.cabac),
-            b: false,
-            active: [0; 2],
-        };
-        let mut coded = cabac::Mb::new_intra();
-        for k in 0..16 {
-            let (x, y) = xy(k);
-            let p = y / 4 * 4 + x / 4;
-            let a = availability(k, a);
-            let predicted = predicted_mode(&self.modes, top, left, p);
-            let mut ranked = [UNRANKED; 9];
-            let samples = self.tile.neighbours4(x, y, a)?;
-            let original = source.block4(x, y)?;
-            for (slot, mode) in ranked.iter_mut().zip(0..9) {
-                if !legal(mode, 4, a) {
-                    continue;
+        crate::kernels::run(
+            #[inline(always)]
+            move || -> Result<u64> {
+                self.mode = None;
+                self.modes = [2; 16];
+                self.dc = [0; 16];
+                self.tile.clone_from(base);
+                let mut counts = [0; 16];
+                let IntraWeight { qp, compact } = weight;
+                let quant = t::Quant::intra(qp)?;
+                let lambda = IntraWeight {
+                    qp,
+                    compact: compact || trials == Trials::Every,
                 }
-                let mut rate = contexts.estimate();
-                rate.intra4_mode(mode, predicted);
-                *slot = (
-                    crate::kernels::satd4(&original, &samples.predict(mode))?
-                        + satd.cost(rate.rate),
-                    mode,
-                );
-            }
-            ranked.sort_unstable();
-            if trials == Trials::Cheap {
-                let (score, mode) = *ranked
-                    .first()
-                    .filter(|r| **r != UNRANKED)
-                    .ok_or(Error::Internal)?;
-                cheap_score += score;
-                self.tile.put4(x, y, &samples.predict(mode))?;
-                let levels = self.tile.code(source, x, y, quant)?;
-                let block = Block::Raster {
-                    levels: &levels,
-                    skip: 0,
+                .squared()?;
+                let satd = weight.satd()?;
+                let mut cheap_score = 0;
+                let neighbours = cabac::Neighbours {
+                    left: left.map(|n| &n.cabac),
+                    top: top.map(|n| &n.cabac),
+                    b: false,
+                    active: [0; 2],
                 };
-                let count = total(block);
-                #[cfg(test)]
-                if let Ok((_, written)) = written_block(None, block, nc(&counts, top, left, 0, p)) {
-                    assert_eq!(count, written);
-                }
-                *self.modes.get_mut(p).ok_or(Error::Internal)? = mode;
-                *self.levels.get_mut(k).ok_or(Error::Internal)? = levels;
-                *counts.get_mut(p).ok_or(Error::Internal)? = count;
-                coded.set_coded(p, count != 0);
-                continue;
-            }
-            let mut best = None;
-            let mut completed = 0;
-            for &(_, mode) in ranked.iter().filter(|r| **r != UNRANKED) {
-                if trials == Trials::Shortlist && completed == FINALISTS {
-                    break;
-                }
-                let result = (|| {
-                    self.tile.put4(x, y, &samples.predict(mode))?;
-                    let levels = self.tile.code(source, x, y, quant)?;
-                    let block = Block::Raster {
-                        levels: &levels,
-                        skip: 0,
-                    };
-                    let count = total(block);
-                    let rate = if trials == Trials::Every {
-                        let context = nc(&counts, top, left, 0, p);
-                        let mut header = Rate::default();
-                        mode_bits(&mut header, mode, predicted)?;
-                        let rated = Cost::new(block)
-                            .and_then(|cost| Ok((header.0 + cost.bits(context)?, cost.total)));
-                        #[cfg(test)]
-                        assert_eq!(
-                            rated,
-                            written_block(Some((mode, predicted)), block, context)
-                        );
-                        rated?.0 as u64 * u64::from(cabac::BIT)
-                    } else {
+                let mut coded = cabac::Mb::new_intra();
+                for k in 0..16 {
+                    let (x, y) = xy(k);
+                    let p = y / 4 * 4 + x / 4;
+                    let a = availability(k, a);
+                    let predicted = predicted_mode(&self.modes, top, left, p);
+                    let mut ranked = [UNRANKED; 9];
+                    let samples = self.tile.neighbours4(x, y, a)?;
+                    let original = source.block4(x, y)?;
+                    for (slot, mode) in ranked.iter_mut().zip(0..9) {
+                        if !legal(mode, 4, a) {
+                            continue;
+                        }
                         let mut rate = contexts.estimate();
                         rate.intra4_mode(mode, predicted);
-                        let inc = rate.block_increment(neighbours, &coded, p, 4, 0);
-                        rate.residual(cabac::Category::Luma, &t::scan(&levels)?, inc);
-                        u64::from(rate.rate)
-                    };
-                    let score = 512 * u64::from(cabac::BIT) * self.tile.error(source, x, y, 4)?
-                        + lambda * rate;
-                    let block = self.tile.block4(x, y)?;
-                    Ok::<_, Error>(((score, rate, mode), block, levels, count))
-                })();
-                match result {
-                    Ok(candidate) => {
-                        completed += 1;
-                        if best.as_ref().is_none_or(
-                            |b: &((u64, u64, u8), [u8; 16], [i32; 16], u8)| candidate.0 < b.0,
-                        ) {
-                            best = Some(candidate);
+                        *slot = (
+                            crate::kernels::satd4(&original, &samples.predict(mode))?
+                                + satd.cost(rate.rate),
+                            mode,
+                        );
+                    }
+                    ranked.sort_unstable();
+                    if trials == Trials::Cheap {
+                        let (score, mode) = *ranked
+                            .first()
+                            .filter(|r| **r != UNRANKED)
+                            .ok_or(Error::Internal)?;
+                        cheap_score += score;
+                        self.tile.put4(x, y, &samples.predict(mode))?;
+                        let levels = self.tile.code(source, x, y, quant)?;
+                        let block = Block::Raster {
+                            levels: &levels,
+                            skip: 0,
+                        };
+                        let count = total(block);
+                        #[cfg(test)]
+                        if let Ok((_, written)) =
+                            written_block(None, block, nc(&counts, top, left, 0, p))
+                        {
+                            assert_eq!(count, written);
+                        }
+                        *self.modes.get_mut(p).ok_or(Error::Internal)? = mode;
+                        *self.levels.get_mut(k).ok_or(Error::Internal)? = levels;
+                        *counts.get_mut(p).ok_or(Error::Internal)? = count;
+                        coded.set_coded(p, count != 0);
+                        continue;
+                    }
+                    let mut best = None;
+                    let mut completed = 0;
+                    for &(_, mode) in ranked.iter().filter(|r| **r != UNRANKED) {
+                        if trials == Trials::Shortlist && completed == FINALISTS {
+                            break;
+                        }
+                        let result = (|| {
+                            self.tile.put4(x, y, &samples.predict(mode))?;
+                            let levels = self.tile.code(source, x, y, quant)?;
+                            let block = Block::Raster {
+                                levels: &levels,
+                                skip: 0,
+                            };
+                            let count = total(block);
+                            let rate = if trials == Trials::Every {
+                                let context = nc(&counts, top, left, 0, p);
+                                let mut header = Rate::default();
+                                mode_bits(&mut header, mode, predicted)?;
+                                let rated = Cost::new(block).and_then(|cost| {
+                                    Ok((header.0 + cost.bits(context)?, cost.total))
+                                });
+                                #[cfg(test)]
+                                assert_eq!(
+                                    rated,
+                                    written_block(Some((mode, predicted)), block, context)
+                                );
+                                rated?.0 as u64 * u64::from(cabac::BIT)
+                            } else {
+                                let mut rate = contexts.estimate();
+                                rate.intra4_mode(mode, predicted);
+                                let inc = rate.block_increment(neighbours, &coded, p, 4, 0);
+                                rate.residual(cabac::Category::Luma, &t::scan(&levels)?, inc);
+                                u64::from(rate.rate)
+                            };
+                            let score =
+                                512 * u64::from(cabac::BIT) * self.tile.error(source, x, y, 4)?
+                                    + lambda * rate;
+                            let block = self.tile.block4(x, y)?;
+                            Ok::<_, Error>(((score, rate, mode), block, levels, count))
+                        })();
+                        match result {
+                            Ok(candidate) => {
+                                completed += 1;
+                                if best.as_ref().is_none_or(
+                                    |b: &((u64, u64, u8), [u8; 16], [i32; 16], u8)| {
+                                        candidate.0 < b.0
+                                    },
+                                ) {
+                                    best = Some(candidate);
+                                }
+                            }
+                            Err(Error::Coefficient) => {}
+                            Err(e) => return Err(e),
                         }
                     }
-                    Err(Error::Coefficient) => {}
-                    Err(e) => return Err(e),
+                    let ((_, _, mode), block, levels, count) = best.ok_or(Error::Coefficient)?;
+                    for (j, row) in block.chunks_exact(4).enumerate() {
+                        let at = Tile::at(x, y + j);
+                        self.tile
+                            .0
+                            .get_mut(at..at + 4)
+                            .ok_or(Error::Internal)?
+                            .copy_from_slice(row);
+                    }
+                    *self.modes.get_mut(p).ok_or(Error::Internal)? = mode;
+                    *self.levels.get_mut(k).ok_or(Error::Internal)? = levels;
+                    *counts.get_mut(p).ok_or(Error::Internal)? = count;
+                    coded.set_coded(p, count != 0);
                 }
-            }
-            let ((_, _, mode), block, levels, count) = best.ok_or(Error::Coefficient)?;
-            for (j, row) in block.chunks_exact(4).enumerate() {
-                let at = Tile::at(x, y + j);
-                self.tile
-                    .0
-                    .get_mut(at..at + 4)
-                    .ok_or(Error::Internal)?
-                    .copy_from_slice(row);
-            }
-            *self.modes.get_mut(p).ok_or(Error::Internal)? = mode;
-            *self.levels.get_mut(k).ok_or(Error::Internal)? = levels;
-            *counts.get_mut(p).ok_or(Error::Internal)? = count;
-            coded.set_coded(p, count != 0);
-        }
-        Ok(cheap_score)
+                Ok(cheap_score)
+            },
+        )
     }
 }
 
@@ -1123,13 +1154,18 @@ impl Chroma {
         mode: u8,
         qp: u8,
     ) -> Result<()> {
-        self.tiles.clone_from(base);
-        for tile in &mut self.tiles {
-            tile.prediction(0, 0, 8, a, mode)?;
-        }
-        self.code(source, qp, t::Quant::chroma_intra(qp)?)?;
-        self.mode = mode;
-        Ok(())
+        crate::kernels::run(
+            #[inline(always)]
+            move || -> Result<()> {
+                self.tiles.clone_from(base);
+                for tile in &mut self.tiles {
+                    tile.prediction(0, 0, 8, a, mode)?;
+                }
+                self.code(source, qp, t::Quant::chroma_intra(qp)?)?;
+                self.mode = mode;
+                Ok(())
+            },
+        )
     }
 
     fn residual(&mut self, source: &[Tile; 2], qp: u8) -> Result<()> {
@@ -1330,18 +1366,23 @@ impl FramePlane {
         mb_width: usize,
         candidates: &[OnceLock<Slot>],
     ) -> Result<()> {
-        deblock::rows(
-            &mut self.data,
-            self.width,
-            if component == 0 { qp } else { t::chroma_qp(qp) },
-            component != 0,
-            rows,
-            |mx, my| {
-                candidates
-                    .get(my * mb_width + mx)
-                    .and_then(OnceLock::get)
-                    .map(|candidate| &candidate.edges)
-                    .ok_or(Error::Internal)
+        crate::kernels::run(
+            #[inline(always)]
+            move || -> Result<()> {
+                deblock::rows(
+                    &mut self.data,
+                    self.width,
+                    if component == 0 { qp } else { t::chroma_qp(qp) },
+                    component != 0,
+                    rows,
+                    |mx, my| {
+                        candidates
+                            .get(my * mb_width + mx)
+                            .and_then(OnceLock::get)
+                            .map(|candidate| &candidate.edges)
+                            .ok_or(Error::Internal)
+                    },
+                )
             },
         )
     }
@@ -1406,21 +1447,26 @@ struct Slot(Box<[Candidate; 1]>);
 
 impl Slot {
     fn new() -> Result<Self> {
-        let count = 1;
-        #[cfg(test)]
-        let count = if crate::tests::SLOT_RESERVE_REFUSED.get() {
-            usize::MAX
-        } else {
-            count
-        };
-        let mut slot = Vec::new();
-        slot.try_reserve_exact(count)
-            .map_err(|_| Error::Allocation)?;
-        slot.push(Candidate::empty());
-        slot.into_boxed_slice()
-            .try_into()
-            .map(Self)
-            .map_err(|_| Error::Internal)
+        crate::kernels::run(
+            #[inline(always)]
+            move || -> Result<Self> {
+                let count = 1;
+                #[cfg(test)]
+                let count = if crate::tests::SLOT_RESERVE_REFUSED.get() {
+                    usize::MAX
+                } else {
+                    count
+                };
+                let mut slot = Vec::new();
+                slot.try_reserve_exact(count)
+                    .map_err(|_| Error::Allocation)?;
+                slot.push(Candidate::empty());
+                slot.into_boxed_slice()
+                    .try_into()
+                    .map(Self)
+                    .map_err(|_| Error::Internal)
+            },
+        )
     }
 }
 
@@ -1708,120 +1754,126 @@ impl Decision<'_> {
         choice: u8,
         ceiling: Option<Ceiling>,
     ) -> Result<()> {
-        #[cfg(test)]
-        {
-            if candidate.inter.is_none() {
-                tests::INTRA_PAIRS.with(|count| count.set(count.get() + 1));
-            }
-            assert_eq!(
-                distortion,
-                self.luma_error(&candidate.luma)? + self.chroma_error(&candidate.chroma)?
-            );
-        }
-        let inter = candidate.inter.as_ref();
-        if !enabled(Shortcut::LateAdmission) {
-            admit(&candidate.luma, &candidate.chroma, inter, self.context)?;
-        }
-        let ceiling = ceiling.filter(|_| enabled(Shortcut::Pruning));
-        if self.exceeds(distortion, ceiling)? {
-            candidate.prune();
-            return Ok(());
-        }
-        let skip = inter.is_some_and(|i| i.skip);
-        let intra16 = inter.is_none() && candidate.luma.mode.is_some();
-        let (patterns, nonzero) = if skip {
-            ((0, 0), 0)
-        } else {
-            summarise(&candidate.luma, &candidate.chroma, intra16)
-        };
-        if let Some(ceiling) = ceiling
-            && self.cost(distortion, sign_rate(nonzero))? > ceiling.residual()
-        {
-            candidate.prune();
-            return Ok(());
-        }
-        let (rate, mb) = self.rate(&candidate.luma, &candidate.chroma, inter, patterns)?;
-        let cost = self.cost(distortion, rate)?;
-        if ceiling.is_some_and(|ceiling| cost > ceiling.best) {
-            candidate.prune();
-            return Ok(());
-        }
-        let state = admit(&candidate.luma, &candidate.chroma, inter, self.context).and_then(|()| {
-            Ok(Neighbour {
-                motion: inter
-                    .map(inter::Inter::motion)
-                    .transpose()?
-                    .unwrap_or_default(),
-                modes: (inter.is_none() && !intra16).then_some(candidate.luma.modes),
-                ..Neighbour::default()
-            })
-        });
-        #[cfg(test)]
-        let bits = {
-            let mut writer = Bits::new(usize::MAX);
-            let written = (|| {
-                if self.context.p_slice {
-                    writer.ue(self.pending_skip + u32::from(skip))?;
+        crate::kernels::run(
+            #[inline(always)]
+            move || -> Result<()> {
+                #[cfg(test)]
+                {
+                    if candidate.inter.is_none() {
+                        tests::INTRA_PAIRS.with(|count| count.set(count.get() + 1));
+                    }
+                    assert_eq!(
+                        distortion,
+                        self.luma_error(&candidate.luma)? + self.chroma_error(&candidate.chroma)?
+                    );
                 }
-                macroblock(
-                    &mut writer,
-                    &candidate.luma,
-                    &candidate.chroma,
-                    inter,
-                    self.context,
-                )
-            })();
-            let fields = |state: &Result<Neighbour>| {
-                state
-                    .as_ref()
-                    .map(|state| (state.modes, state.motion))
-                    .map_err(|error| *error)
-            };
-            assert_eq!(fields(&state), fields(&written));
-            if let Ok(written) = &written
-                && !skip
-            {
-                assert_eq!(
-                    Residuals::new(&candidate.luma, &candidate.chroma, intra16)
-                        .map(|residuals| residuals.counts()),
-                    Ok(written.counts)
-                );
-            }
-            writer.len
-        };
-        let mut state = state?;
-        state.cabac = mb;
-        let (count, code, shapes) = if let Some(i) = inter {
-            (
-                i.len,
-                i.layout.code(),
-                match i.layout {
-                    motion::Layout::Sub(s) => s,
-                    _ => [0; 4],
-                },
-            )
-        } else {
-            (if choice == 4 { 16 } else { 1 }, 5, [0; 4])
-        };
-        candidate.key = CandidateKey {
-            cost,
-            rate,
-            not_skip: !skip,
-            partitions: count,
-            motion: if inter.is_some() {
-                state.motion.vectors
-            } else {
-                [Mv::default(); 16]
+                let inter = candidate.inter.as_ref();
+                if !enabled(Shortcut::LateAdmission) {
+                    admit(&candidate.luma, &candidate.chroma, inter, self.context)?;
+                }
+                let ceiling = ceiling.filter(|_| enabled(Shortcut::Pruning));
+                if self.exceeds(distortion, ceiling)? {
+                    candidate.prune();
+                    return Ok(());
+                }
+                let skip = inter.is_some_and(|i| i.skip);
+                let intra16 = inter.is_none() && candidate.luma.mode.is_some();
+                let (patterns, nonzero) = if skip {
+                    ((0, 0), 0)
+                } else {
+                    summarise(&candidate.luma, &candidate.chroma, intra16)
+                };
+                if let Some(ceiling) = ceiling
+                    && self.cost(distortion, sign_rate(nonzero))? > ceiling.residual()
+                {
+                    candidate.prune();
+                    return Ok(());
+                }
+                let (rate, mb) = self.rate(&candidate.luma, &candidate.chroma, inter, patterns)?;
+                let cost = self.cost(distortion, rate)?;
+                if ceiling.is_some_and(|ceiling| cost > ceiling.best) {
+                    candidate.prune();
+                    return Ok(());
+                }
+                let state = admit(&candidate.luma, &candidate.chroma, inter, self.context)
+                    .and_then(|()| {
+                        Ok(Neighbour {
+                            motion: inter
+                                .map(inter::Inter::motion)
+                                .transpose()?
+                                .unwrap_or_default(),
+                            modes: (inter.is_none() && !intra16).then_some(candidate.luma.modes),
+                            ..Neighbour::default()
+                        })
+                    });
+                #[cfg(test)]
+                let bits = {
+                    let mut writer = Bits::new(usize::MAX);
+                    let written = (|| {
+                        if self.context.p_slice {
+                            writer.ue(self.pending_skip + u32::from(skip))?;
+                        }
+                        macroblock(
+                            &mut writer,
+                            &candidate.luma,
+                            &candidate.chroma,
+                            inter,
+                            self.context,
+                        )
+                    })();
+                    let fields = |state: &Result<Neighbour>| {
+                        state
+                            .as_ref()
+                            .map(|state| (state.modes, state.motion))
+                            .map_err(|error| *error)
+                    };
+                    assert_eq!(fields(&state), fields(&written));
+                    if let Ok(written) = &written
+                        && !skip
+                    {
+                        assert_eq!(
+                            Residuals::new(&candidate.luma, &candidate.chroma, intra16)
+                                .map(|residuals| residuals.counts()),
+                            Ok(written.counts)
+                        );
+                    }
+                    writer.len
+                };
+                let mut state = state?;
+                state.cabac = mb;
+                let (count, code, shapes) = if let Some(i) = inter {
+                    (
+                        i.len,
+                        i.layout.code(),
+                        match i.layout {
+                            motion::Layout::Sub(s) => s,
+                            _ => [0; 4],
+                        },
+                    )
+                } else {
+                    (if choice == 4 { 16 } else { 1 }, 5, [0; 4])
+                };
+                candidate.key = CandidateKey {
+                    cost,
+                    rate,
+                    not_skip: !skip,
+                    partitions: count,
+                    motion: if inter.is_some() {
+                        state.motion.vectors
+                    } else {
+                        [Mv::default(); 16]
+                    },
+                    mode: code,
+                    subshapes: shapes,
+                    intra_mode: choice,
+                    chroma_mode: candidate.chroma.mode,
+                    #[cfg(test)]
+                    bits,
+                };
+                candidate.state = state;
+                Ok(())
             },
-            mode: code,
-            subshapes: shapes,
-            intra_mode: choice,
-            chroma_mode: candidate.chroma.mode,
-            #[cfg(test)]
-            bits,
-        };
-        candidate.state = state;
-        Ok(())
+        )
     }
 
     fn ranked_modes(
@@ -1831,30 +1883,35 @@ impl Decision<'_> {
         cbases: &[Tile; 2],
         a: IntraAvail,
     ) -> Result<(Ranked, Ranked)> {
-        let mut lumas = [UNRANKED; 4];
-        let mut chromas = [UNRANKED; 4];
-        scratch.luma.tile.clone_from(base);
-        scratch.chroma.tiles.clone_from(cbases);
-        for (mode, (luma, chroma)) in (0..4).zip(lumas.iter_mut().zip(chromas.iter_mut())) {
-            if legal(mode, 16, a) {
-                let tile = &mut scratch.luma.tile;
-                tile.prediction(0, 0, 16, a, mode)?;
-                *luma = (tile.satd(self.source, 0, 0, 16)?, mode);
-            }
-            if legal(mode, 8, a) {
-                let mut rate = self.contexts.estimate();
-                rate.chroma_mode(mode, self.context.cabac());
-                let mut score = self.intra_weight().satd()?.cost(rate.rate);
-                for (tile, source) in scratch.chroma.tiles.iter_mut().zip(self.csources) {
-                    tile.prediction(0, 0, 8, a, mode)?;
-                    score += tile.satd(source, 0, 0, 8)?;
+        crate::kernels::run(
+            #[inline(always)]
+            move || -> Result<(Ranked, Ranked)> {
+                let mut lumas = [UNRANKED; 4];
+                let mut chromas = [UNRANKED; 4];
+                scratch.luma.tile.clone_from(base);
+                scratch.chroma.tiles.clone_from(cbases);
+                for (mode, (luma, chroma)) in (0..4).zip(lumas.iter_mut().zip(chromas.iter_mut())) {
+                    if legal(mode, 16, a) {
+                        let tile = &mut scratch.luma.tile;
+                        tile.prediction(0, 0, 16, a, mode)?;
+                        *luma = (tile.satd(self.source, 0, 0, 16)?, mode);
+                    }
+                    if legal(mode, 8, a) {
+                        let mut rate = self.contexts.estimate();
+                        rate.chroma_mode(mode, self.context.cabac());
+                        let mut score = self.intra_weight().satd()?.cost(rate.rate);
+                        for (tile, source) in scratch.chroma.tiles.iter_mut().zip(self.csources) {
+                            tile.prediction(0, 0, 8, a, mode)?;
+                            score += tile.satd(source, 0, 0, 8)?;
+                        }
+                        *chroma = (score, mode);
+                    }
                 }
-                *chroma = (score, mode);
-            }
-        }
-        lumas.sort_unstable();
-        chromas.sort_unstable();
-        Ok((lumas, chromas))
+                lumas.sort_unstable();
+                chromas.sort_unstable();
+                Ok((lumas, chromas))
+            },
+        )
     }
 
     fn quick_intra(
@@ -1866,47 +1923,52 @@ impl Decision<'_> {
         scope: IntraScope,
         ceiling: Option<Ceiling>,
     ) -> Result<()> {
-        let (lumas, chromas) = self.ranked_modes(slot, base, cbases, a)?;
-        let luma = *lumas
-            .first()
-            .filter(|r| **r != UNRANKED)
-            .ok_or(Error::Internal)?;
-        let luma_mode = luma.1;
-        let chroma_mode = chromas
-            .first()
-            .filter(|r| **r != UNRANKED)
-            .ok_or(Error::Internal)?
-            .1;
-        let trial = match scope {
-            IntraScope::Quick(rank) => {
-                rank.is_none_or(|rank| rank.saturating_mul(INTRA4_INTER_MARGIN) > luma.0)
-            }
-            _ => false,
-        };
-        let four = if trial {
-            Some(slot.luma.intra4(
-                base,
-                self.source,
-                a,
-                self.intra_weight(),
-                (self.context.top, self.context.left, self.contexts),
-                Trials::Cheap,
-            )?)
-        } else {
-            None
-        };
-        let choice = match four {
-            Some(score) if score < luma.0 => 4,
-            _ => {
-                slot.luma
-                    .intra16(base, self.source, a, luma_mode, self.qp)?;
-                luma_mode
-            }
-        };
-        slot.chroma
-            .intra(cbases, self.csources, a, chroma_mode, t::chroma_qp(self.qp))?;
-        slot.inter = None;
-        self.score(slot, choice, ceiling)
+        crate::kernels::run(
+            #[inline(always)]
+            move || -> Result<()> {
+                let (lumas, chromas) = self.ranked_modes(slot, base, cbases, a)?;
+                let luma = *lumas
+                    .first()
+                    .filter(|r| **r != UNRANKED)
+                    .ok_or(Error::Internal)?;
+                let luma_mode = luma.1;
+                let chroma_mode = chromas
+                    .first()
+                    .filter(|r| **r != UNRANKED)
+                    .ok_or(Error::Internal)?
+                    .1;
+                let trial = match scope {
+                    IntraScope::Quick(rank) => {
+                        rank.is_none_or(|rank| rank.saturating_mul(INTRA4_INTER_MARGIN) > luma.0)
+                    }
+                    _ => false,
+                };
+                let four = if trial {
+                    Some(slot.luma.intra4(
+                        base,
+                        self.source,
+                        a,
+                        self.intra_weight(),
+                        (self.context.top, self.context.left, self.contexts),
+                        Trials::Cheap,
+                    )?)
+                } else {
+                    None
+                };
+                let choice = match four {
+                    Some(score) if score < luma.0 => 4,
+                    _ => {
+                        slot.luma
+                            .intra16(base, self.source, a, luma_mode, self.qp)?;
+                        luma_mode
+                    }
+                };
+                slot.chroma
+                    .intra(cbases, self.csources, a, chroma_mode, t::chroma_qp(self.qp))?;
+                slot.inter = None;
+                self.score(slot, choice, ceiling)
+            },
+        )
     }
 
     fn intra(
@@ -1918,45 +1980,50 @@ impl Decision<'_> {
         scope: IntraScope,
         refusal: &mut Error,
     ) -> Result<()> {
-        if scope == IntraScope::None {
-            return Ok(());
-        }
-        let exhaustive = scope == IntraScope::Exhaustive;
-        let floor = if self.context.p_slice {
-            let mut floor = self.contexts.estimate();
-            floor.skip(self.context.cabac(), false);
-            floor.intra_floor(self.context.b_slice);
-            self.cost(0, floor.rate)?
-        } else {
-            0
-        };
-        if !exhaustive
-            && enabled(Shortcut::Floors)
-            && slots
-                .best()
-                .is_some_and(|candidate| candidate.key.cost < floor)
-        {
-            return Ok(());
-        }
-        if !exhaustive {
-            let ceiling = ceiling(slots, floor);
-            match self.quick_intra(slots.trial(), base, cbases, a, scope, ceiling) {
-                Ok(()) => {
-                    slots.keep();
+        crate::kernels::run(
+            #[inline(always)]
+            move || -> Result<()> {
+                if scope == IntraScope::None {
                     return Ok(());
                 }
-                Err(Error::Coefficient | Error::Syntax) => {}
-                Err(Error::MacroblockLimit) => *refusal = Error::MacroblockLimit,
-                Err(err) => return Err(err),
-            }
-        }
-        if exhaustive {
-            self.complete(slots, base, cbases, a, (true, floor), refusal)?;
-            if slots.best().is_some() {
-                return Ok(());
-            }
-        }
-        self.complete(slots, base, cbases, a, (false, floor), refusal)
+                let exhaustive = scope == IntraScope::Exhaustive;
+                let floor = if self.context.p_slice {
+                    let mut floor = self.contexts.estimate();
+                    floor.skip(self.context.cabac(), false);
+                    floor.intra_floor(self.context.b_slice);
+                    self.cost(0, floor.rate)?
+                } else {
+                    0
+                };
+                if !exhaustive
+                    && enabled(Shortcut::Floors)
+                    && slots
+                        .best()
+                        .is_some_and(|candidate| candidate.key.cost < floor)
+                {
+                    return Ok(());
+                }
+                if !exhaustive {
+                    let ceiling = ceiling(slots, floor);
+                    match self.quick_intra(slots.trial(), base, cbases, a, scope, ceiling) {
+                        Ok(()) => {
+                            slots.keep();
+                            return Ok(());
+                        }
+                        Err(Error::Coefficient | Error::Syntax) => {}
+                        Err(Error::MacroblockLimit) => *refusal = Error::MacroblockLimit,
+                        Err(err) => return Err(err),
+                    }
+                }
+                if exhaustive {
+                    self.complete(slots, base, cbases, a, (true, floor), refusal)?;
+                    if slots.best().is_some() {
+                        return Ok(());
+                    }
+                }
+                self.complete(slots, base, cbases, a, (false, floor), refusal)
+            },
+        )
     }
 
     fn complete(
@@ -1968,104 +2035,109 @@ impl Decision<'_> {
         (shortlist, floor): (bool, u64),
         refusal: &mut Error,
     ) -> Result<()> {
-        let (limit, (lumas, chroma_ranks)) = if shortlist {
-            (
-                FINALISTS,
-                self.ranked_modes(slots.trial(), base, cbases, a)?,
-            )
-        } else {
-            let order = |n| {
-                [0, 1, 2, 3].map(|mode| {
-                    if legal(mode, n, a) {
-                        (0, mode)
-                    } else {
-                        UNRANKED
+        crate::kernels::run(
+            #[inline(always)]
+            move || -> Result<()> {
+                let (limit, (lumas, chroma_ranks)) = if shortlist {
+                    (
+                        FINALISTS,
+                        self.ranked_modes(slots.trial(), base, cbases, a)?,
+                    )
+                } else {
+                    let order = |n| {
+                        [0, 1, 2, 3].map(|mode| {
+                            if legal(mode, n, a) {
+                                (0, mode)
+                            } else {
+                                UNRANKED
+                            }
+                        })
+                    };
+                    (usize::MAX, (order(16), order(8)))
+                };
+                let mut chromas: [Option<Chroma>; 4] = [None, None, None, None];
+                let mut chroma_errors = [0; 4];
+                let mut filled = 0;
+                for &(_, mode) in chroma_ranks.iter().filter(|r| **r != UNRANKED) {
+                    if filled == limit {
+                        break;
                     }
-                })
-            };
-            (usize::MAX, (order(16), order(8)))
-        };
-        let mut chromas: [Option<Chroma>; 4] = [None, None, None, None];
-        let mut chroma_errors = [0; 4];
-        let mut filled = 0;
-        for &(_, mode) in chroma_ranks.iter().filter(|r| **r != UNRANKED) {
-            if filled == limit {
-                break;
-            }
-            let (Some(slot), Some(error)) =
-                (chromas.get_mut(filled), chroma_errors.get_mut(filled))
-            else {
-                break;
-            };
-            let chroma = slot.get_or_insert_with(Chroma::empty);
-            match chroma.intra(cbases, self.csources, a, mode, t::chroma_qp(self.qp)) {
-                Ok(()) => {
-                    *error = self.chroma_error(chroma)?;
-                    filled += 1;
-                }
-                Err(Error::Coefficient) => *slot = None,
-                Err(err) => return Err(err),
-            }
-        }
-        let mut sixteens = 0;
-        let mut luma = Luma::empty();
-        let choices = lumas
-            .iter()
-            .filter(|r| **r != UNRANKED)
-            .map(|r| r.1)
-            .chain([4]);
-        for choice in choices {
-            let coded = if choice == 4 {
-                luma.intra4(
-                    base,
-                    self.source,
-                    a,
-                    self.intra_weight(),
-                    (self.context.top, self.context.left, self.contexts),
-                    if shortlist {
-                        Trials::Shortlist
-                    } else {
-                        Trials::Every
-                    },
-                )
-                .map(|_| ())
-            } else {
-                if sixteens == limit {
-                    continue;
-                }
-                luma.intra16(base, self.source, a, choice, self.qp)
-            };
-            match coded {
-                Ok(()) => {}
-                Err(Error::Coefficient) => continue,
-                Err(err) => return Err(err),
-            }
-            if choice != 4 {
-                sixteens += 1;
-            }
-            let luma_error = self.luma_error(&luma)?;
-            for (chroma, chroma_error) in chromas.iter().flatten().zip(chroma_errors) {
-                let ceiling = ceiling(slots, floor);
-                let distortion = luma_error + chroma_error;
-                if enabled(Shortcut::Pruning) && self.exceeds(distortion, ceiling)? {
-                    continue;
-                }
-                let slot = slots.trial();
-                slot.luma.clone_from(&luma);
-                slot.chroma.clone_from(chroma);
-                slot.inter = None;
-                match self.score_with(slot, distortion, choice, ceiling) {
-                    Ok(()) => slots.keep(),
-                    Err(Error::Coefficient | Error::Syntax) => continue,
-                    Err(Error::MacroblockLimit) => {
-                        *refusal = Error::MacroblockLimit;
-                        continue;
+                    let (Some(slot), Some(error)) =
+                        (chromas.get_mut(filled), chroma_errors.get_mut(filled))
+                    else {
+                        break;
+                    };
+                    let chroma = slot.get_or_insert_with(Chroma::empty);
+                    match chroma.intra(cbases, self.csources, a, mode, t::chroma_qp(self.qp)) {
+                        Ok(()) => {
+                            *error = self.chroma_error(chroma)?;
+                            filled += 1;
+                        }
+                        Err(Error::Coefficient) => *slot = None,
+                        Err(err) => return Err(err),
                     }
-                    Err(err) => return Err(err),
                 }
-            }
-        }
-        Ok(())
+                let mut sixteens = 0;
+                let mut luma = Luma::empty();
+                let choices = lumas
+                    .iter()
+                    .filter(|r| **r != UNRANKED)
+                    .map(|r| r.1)
+                    .chain([4]);
+                for choice in choices {
+                    let coded = if choice == 4 {
+                        luma.intra4(
+                            base,
+                            self.source,
+                            a,
+                            self.intra_weight(),
+                            (self.context.top, self.context.left, self.contexts),
+                            if shortlist {
+                                Trials::Shortlist
+                            } else {
+                                Trials::Every
+                            },
+                        )
+                        .map(|_| ())
+                    } else {
+                        if sixteens == limit {
+                            continue;
+                        }
+                        luma.intra16(base, self.source, a, choice, self.qp)
+                    };
+                    match coded {
+                        Ok(()) => {}
+                        Err(Error::Coefficient) => continue,
+                        Err(err) => return Err(err),
+                    }
+                    if choice != 4 {
+                        sixteens += 1;
+                    }
+                    let luma_error = self.luma_error(&luma)?;
+                    for (chroma, chroma_error) in chromas.iter().flatten().zip(chroma_errors) {
+                        let ceiling = ceiling(slots, floor);
+                        let distortion = luma_error + chroma_error;
+                        if enabled(Shortcut::Pruning) && self.exceeds(distortion, ceiling)? {
+                            continue;
+                        }
+                        let slot = slots.trial();
+                        slot.luma.clone_from(&luma);
+                        slot.chroma.clone_from(chroma);
+                        slot.inter = None;
+                        match self.score_with(slot, distortion, choice, ceiling) {
+                            Ok(()) => slots.keep(),
+                            Err(Error::Coefficient | Error::Syntax) => continue,
+                            Err(Error::MacroblockLimit) => {
+                                *refusal = Error::MacroblockLimit;
+                                continue;
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )
     }
 }
 
@@ -2180,25 +2252,30 @@ impl PictureSyntax {
         slice: syntax::Slice,
         mut planes: Option<&mut [FramePlane; 3]>,
     ) -> Result<()> {
-        for address in row * mb_width..(row + 1) * mb_width {
-            let candidate: &Candidate = candidates
-                .get(address)
-                .and_then(OnceLock::get)
-                .ok_or(Error::Internal)?;
-            let (mx, my) = (address % mb_width, address / mb_width);
-            if !self.overflow {
-                let context = rows::context(candidates, address, mb_width, slice)?;
-                self.cabac(address, mb_width, candidate, context, slice.idr)?;
-                self.engine.end_of_slice(address + 1 == candidates.len());
-            }
-            self.motion.push(candidate.state.motion);
-            if let Some(planes) = planes.as_deref_mut() {
-                for (component, plane) in planes.iter_mut().enumerate() {
-                    plane.commit_candidate(candidate, component, mx, my)?;
+        crate::kernels::run(
+            #[inline(always)]
+            move || -> Result<()> {
+                for address in row * mb_width..(row + 1) * mb_width {
+                    let candidate: &Candidate = candidates
+                        .get(address)
+                        .and_then(OnceLock::get)
+                        .ok_or(Error::Internal)?;
+                    let (mx, my) = (address % mb_width, address / mb_width);
+                    if !self.overflow {
+                        let context = rows::context(candidates, address, mb_width, slice)?;
+                        self.cabac(address, mb_width, candidate, context, slice.idr)?;
+                        self.engine.end_of_slice(address + 1 == candidates.len());
+                    }
+                    self.motion.push(candidate.state.motion);
+                    if let Some(planes) = planes.as_deref_mut() {
+                        for (component, plane) in planes.iter_mut().enumerate() {
+                            plane.commit_candidate(candidate, component, mx, my)?;
+                        }
+                    }
                 }
-            }
-        }
-        Ok(())
+                Ok(())
+            },
+        )
     }
 
     fn cabac(

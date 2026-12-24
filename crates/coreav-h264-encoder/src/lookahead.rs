@@ -27,42 +27,47 @@ pub(crate) struct Lowres {
 
 impl Lowres {
     pub(crate) fn fill(&mut self, luma: Plane<'_>) -> Result<()> {
-        let (width, height) = (luma.width / 4, luma.height / 4);
-        let tops = height.saturating_sub(3);
-        self.columns.clear();
-        self.columns
-            .try_reserve_exact(tops * width * 4)
-            .map_err(|_| Error::Allocation)?;
-        self.columns.resize(tops * width * 4, 0);
-        for y in 0..height {
-            let mut sums = [0u32; 480];
-            let sums = sums.get_mut(..width).ok_or(Error::Internal)?;
-            for row in 0..4 {
-                let start = (y * 4 + row) * luma.stride;
-                let samples = luma
-                    .bytes
-                    .get(start..start + width * 4)
-                    .ok_or(Error::Internal)?;
-                for (sum, block) in sums.iter_mut().zip(samples.chunks_exact(4)) {
-                    *sum += block.iter().map(|&s| u32::from(s)).sum::<u32>();
+        crate::kernels::run(
+            #[inline(always)]
+            move || -> Result<()> {
+                let (width, height) = (luma.width / 4, luma.height / 4);
+                let tops = height.saturating_sub(3);
+                self.columns.clear();
+                self.columns
+                    .try_reserve_exact(tops * width * 4)
+                    .map_err(|_| Error::Allocation)?;
+                self.columns.resize(tops * width * 4, 0);
+                for y in 0..height {
+                    let mut sums = [0u32; 480];
+                    let sums = sums.get_mut(..width).ok_or(Error::Internal)?;
+                    for row in 0..4 {
+                        let start = (y * 4 + row) * luma.stride;
+                        let samples = luma
+                            .bytes
+                            .get(start..start + width * 4)
+                            .ok_or(Error::Internal)?;
+                        for (sum, block) in sums.iter_mut().zip(samples.chunks_exact(4)) {
+                            *sum += block.iter().map(|&s| u32::from(s)).sum::<u32>();
+                        }
+                    }
+                    for below in 0..4 {
+                        let Some(top) = y.checked_sub(below).filter(|&top| top < tops) else {
+                            continue;
+                        };
+                        let row = self
+                            .columns
+                            .get_mut(top * width * 4..(top + 1) * width * 4)
+                            .ok_or(Error::Internal)?;
+                        for (column, &sum) in row.chunks_exact_mut(4).zip(sums.iter()) {
+                            *column.get_mut(below).ok_or(Error::Internal)? = ((sum + 8) / 16) as u8;
+                        }
+                    }
                 }
-            }
-            for below in 0..4 {
-                let Some(top) = y.checked_sub(below).filter(|&top| top < tops) else {
-                    continue;
-                };
-                let row = self
-                    .columns
-                    .get_mut(top * width * 4..(top + 1) * width * 4)
-                    .ok_or(Error::Internal)?;
-                for (column, &sum) in row.chunks_exact_mut(4).zip(sums.iter()) {
-                    *column.get_mut(below).ok_or(Error::Internal)? = ((sum + 8) / 16) as u8;
-                }
-            }
-        }
-        self.width = width;
-        self.height = height;
-        Ok(())
+                self.width = width;
+                self.height = height;
+                Ok(())
+            },
+        )
     }
 
     /// The 4x4 samples whose top-left sample is at (`x`, `y`), column by
@@ -84,39 +89,44 @@ impl Lowres {
     /// around it, then steps to a better neighbouring position until none is.
     /// The first of equally good positions in that order wins.
     pub(crate) fn search(&self, reference: &Self, vectors: &mut Vec<(i32, i32)>) -> Result<u64> {
-        if (self.width, self.height) != (reference.width, reference.height) {
-            return Err(Error::Internal);
-        }
-        let (columns, rows) = (self.width / 4, self.height / 4);
-        vectors.clear();
-        vectors
-            .try_reserve_exact(columns * rows)
-            .map_err(|_| Error::Allocation)?;
-        let mut total = 0u64;
-        for by in 0..rows {
-            for bx in 0..columns {
-                let at = by * columns + bx;
-                let left = if bx > 0 {
-                    vectors.get(at - 1).copied()
-                } else {
-                    None
-                };
-                let above = if by > 0 {
-                    vectors.get(at - columns).copied()
-                } else {
-                    None
-                };
-                let right = if by > 0 && bx + 1 < columns {
-                    vectors.get(at - columns + 1).copied()
-                } else {
-                    None
-                };
-                let best = self.best(reference, (bx, by), [left, above, right])?;
-                vectors.push(best.1);
-                total += u64::from(best.0);
-            }
-        }
-        Ok(total)
+        crate::kernels::run(
+            #[inline(always)]
+            move || -> Result<u64> {
+                if (self.width, self.height) != (reference.width, reference.height) {
+                    return Err(Error::Internal);
+                }
+                let (columns, rows) = (self.width / 4, self.height / 4);
+                vectors.clear();
+                vectors
+                    .try_reserve_exact(columns * rows)
+                    .map_err(|_| Error::Allocation)?;
+                let mut total = 0u64;
+                for by in 0..rows {
+                    for bx in 0..columns {
+                        let at = by * columns + bx;
+                        let left = if bx > 0 {
+                            vectors.get(at - 1).copied()
+                        } else {
+                            None
+                        };
+                        let above = if by > 0 {
+                            vectors.get(at - columns).copied()
+                        } else {
+                            None
+                        };
+                        let right = if by > 0 && bx + 1 < columns {
+                            vectors.get(at - columns + 1).copied()
+                        } else {
+                            None
+                        };
+                        let best = self.best(reference, (bx, by), [left, above, right])?;
+                        vectors.push(best.1);
+                        total += u64::from(best.0);
+                    }
+                }
+                Ok(total)
+            },
+        )
     }
 
     /// The least SAD of the macroblock at (`bx`, `by`) and its vector,
@@ -177,19 +187,24 @@ impl Lowres {
     /// from `reference` by its vector in `vectors`, or from its mean where
     /// that costs less, and of predicting each from its mean.
     pub(crate) fn costs(&self, reference: &Self, vectors: &[(i32, i32)]) -> Result<(u64, u64)> {
-        let (mut inter, mut intra) = (0u64, 0u64);
-        for (at, (mx, my)) in vectors.iter().enumerate() {
-            let columns = (self.width / 4).max(1);
-            let x = i32::try_from(at % columns * 4).map_err(|_| Error::Internal)?;
-            let y = i32::try_from(at / columns * 4).map_err(|_| Error::Internal)?;
-            let block = self.block(x, y).ok_or(Error::Internal)?;
-            let other = reference.block(x + mx, y + my).ok_or(Error::Internal)?;
-            let sum: u32 = block.iter().map(|&s| u32::from(s)).sum();
-            let flat = sad(block, &[((sum + 8) / 16) as u8; 16]);
-            inter += u64::from(sad(block, other).min(flat));
-            intra += u64::from(flat);
-        }
-        Ok((inter, intra))
+        crate::kernels::run(
+            #[inline(always)]
+            move || -> Result<(u64, u64)> {
+                let (mut inter, mut intra) = (0u64, 0u64);
+                for (at, (mx, my)) in vectors.iter().enumerate() {
+                    let columns = (self.width / 4).max(1);
+                    let x = i32::try_from(at % columns * 4).map_err(|_| Error::Internal)?;
+                    let y = i32::try_from(at / columns * 4).map_err(|_| Error::Internal)?;
+                    let block = self.block(x, y).ok_or(Error::Internal)?;
+                    let other = reference.block(x + mx, y + my).ok_or(Error::Internal)?;
+                    let sum: u32 = block.iter().map(|&s| u32::from(s)).sum();
+                    let flat = sad(block, &[((sum + 8) / 16) as u8; 16]);
+                    inter += u64::from(sad(block, other).min(flat));
+                    intra += u64::from(flat);
+                }
+                Ok((inter, intra))
+            },
+        )
     }
 
     /// The quarter-resolution macroblock columns and rows.

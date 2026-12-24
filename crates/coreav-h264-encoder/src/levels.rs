@@ -830,175 +830,189 @@ impl Decision<'_> {
         refinement: &mut Refinement,
         scratch: &mut Tile,
     ) -> Result<()> {
-        if nearest == 0 && *position.at(candidate)? == 0 {
-            return Ok(());
-        }
-        let plane = position.plane();
-        let qp = if plane == 0 {
-            self.qp
-        } else {
-            t::chroma_qp(self.qp)
-        };
-        let weight = t::rate_weight(qp)?;
-        let distortion_scale = if plane == 0 { 512 } else { 2048 } * u64::from(cabac::BIT);
-        let mut best = distortion_scale * refinement.errors.get(plane).ok_or(Error::Internal)?
-            + weight * u64::from(candidate.key.rate);
-        let source = if plane == 0 {
-            self.source
-        } else {
-            self.csources.get(plane - 1).ok_or(Error::Internal)?
-        };
-        let alternatives = [nearest, nearest - nearest.signum(), 0];
-        for (index, &level) in alternatives.iter().enumerate() {
-            if level == *position.at(candidate)?
-                || alternatives.iter().take(index).any(|&seen| seen == level)
-            {
-                continue;
-            }
-            let index = position.index();
-            let old_level = *position.at(candidate)?;
-            let old_rate = match *refinement.rates.get(index).ok_or(Error::Internal)? {
-                Some(rate) => rate,
-                None => self.block_rate(candidate, position)?,
-            };
-            let intra16 = candidate.inter.is_none() && candidate.luma.mode.is_some();
-            let patterns = active_patterns(refinement.active, intra16);
-            *position.at(candidate)? = level;
-            let attempt = (|| {
-                let total_count = *refinement.totals.get(index).ok_or(Error::Internal)?
-                    - u8::from(old_level != 0)
-                    + u8::from(level != 0);
-                #[cfg(test)]
-                assert_eq!(
-                    total_count,
-                    super::total(block(&candidate.luma, &candidate.chroma, intra16, index)?)
-                );
-                let bit = 1u32 << index;
-                let active = (refinement.active & !bit) | if total_count == 0 { 0 } else { bit };
-                let levels = refinement.levels - level_bound(old_level.unsigned_abs())
-                    + level_bound(level.unsigned_abs());
-                let bounded =
-                    refinement.bound + levels + active.count_ones() as usize * BLOCK_BOUND
-                        <= cabac::MAX_MACROBLOCK_BITS;
-                #[cfg(test)]
-                let written = {
-                    let mut writer = Bits::new(usize::MAX);
-                    let written = (|| {
-                        if self.context.p_slice {
-                            writer.ue(self.pending_skip)?;
-                        }
-                        macroblock(
-                            &mut writer,
-                            &candidate.luma,
-                            &candidate.chroma,
-                            candidate.inter.as_ref(),
-                            self.context,
-                        )
-                    })();
-                    assert!(!bounded || written.is_ok());
-                    writer.len
-                };
-                if !bounded {
-                    macroblock(
-                        &mut LayerRate::new(0, None),
-                        &candidate.luma,
-                        &candidate.chroma,
-                        candidate.inter.as_ref(),
-                        self.context,
-                    )?;
+        crate::kernels::run(
+            #[inline(always)]
+            move || -> Result<()> {
+                if nearest == 0 && *position.at(candidate)? == 0 {
+                    return Ok(());
                 }
-                let new_rate = self.block_rate(candidate, position)?;
-                let after = active_patterns(active, intra16);
-                let unchanged = patterns == after;
-                let walked = if unchanged {
-                    self.changed_rate(candidate, position, old_rate, new_rate)
+                let plane = position.plane();
+                let qp = if plane == 0 {
+                    self.qp
                 } else {
-                    self.rate(
-                        &candidate.luma,
-                        &candidate.chroma,
-                        candidate.inter.as_ref(),
-                        after,
-                    )
+                    t::chroma_qp(self.qp)
                 };
-                #[cfg(test)]
-                assert_eq!(
-                    walked,
-                    self.rate(
-                        &candidate.luma,
-                        &candidate.chroma,
-                        candidate.inter.as_ref(),
-                        super::patterns(&candidate.luma, &candidate.chroma, intra16),
-                    )
-                );
-                let (rate, mb) = walked?;
-                let errors = *refinement.errors.get(plane).ok_or(Error::Internal)?;
-                let tile = if plane == 0 {
-                    &candidate.luma.tile
+                let weight = t::rate_weight(qp)?;
+                let distortion_scale = if plane == 0 { 512 } else { 2048 } * u64::from(cabac::BIT);
+                let mut best = distortion_scale
+                    * refinement.errors.get(plane).ok_or(Error::Internal)?
+                    + weight * u64::from(candidate.key.rate);
+                let source = if plane == 0 {
+                    self.source
                 } else {
-                    candidate
-                        .chroma
-                        .tiles
-                        .get(plane - 1)
-                        .ok_or(Error::Internal)?
+                    self.csources.get(plane - 1).ok_or(Error::Internal)?
                 };
-                let rewritten = prediction.changed(
-                    candidate,
-                    self.qp,
-                    position,
-                    &mut refinement.inverses,
-                    scratch,
-                )?;
-                let old_error = rewritten.error(tile, source)?;
-                let error = rewritten.error(scratch, source)?;
-                let total = errors - old_error + error;
-                let score = distortion_scale * total + weight * u64::from(rate);
-                let counts_of = (total_count, active, levels);
-                #[cfg(test)]
-                let rate = (rate, written);
-                Ok::<_, Error>((score, rate, rewritten, total, (counts_of, mb, new_rate)))
-            })();
-            match attempt {
-                Ok((
-                    score,
-                    rate,
-                    rewritten,
-                    error_total,
-                    ((total, active, levels), mb, new_rate),
-                )) if score < best => {
-                    best = score;
-                    #[cfg(test)]
-                    let (rate, written) = rate;
-                    #[cfg(test)]
+                let alternatives = [nearest, nearest - nearest.signum(), 0];
+                for (index, &level) in alternatives.iter().enumerate() {
+                    if level == *position.at(candidate)?
+                        || alternatives.iter().take(index).any(|&seen| seen == level)
                     {
-                        candidate.key.bits = written;
+                        continue;
                     }
-                    *refinement.totals.get_mut(index).ok_or(Error::Internal)? = total;
-                    *refinement.rates.get_mut(index).ok_or(Error::Internal)? = Some(new_rate);
-                    refinement.inverses.forget(position);
-                    refinement.active = active;
-                    refinement.levels = levels;
-                    candidate.key.rate = rate;
-                    candidate.state.cabac = mb;
-                    *refinement.errors.get_mut(plane).ok_or(Error::Internal)? = error_total;
-                    let tile = if plane == 0 {
-                        &mut candidate.luma.tile
-                    } else {
-                        candidate
-                            .chroma
-                            .tiles
-                            .get_mut(plane - 1)
-                            .ok_or(Error::Internal)?
+                    let index = position.index();
+                    let old_level = *position.at(candidate)?;
+                    let old_rate = match *refinement.rates.get(index).ok_or(Error::Internal)? {
+                        Some(rate) => rate,
+                        None => self.block_rate(candidate, position)?,
                     };
-                    rewritten.copy(tile, scratch)?;
-                    continue;
+                    let intra16 = candidate.inter.is_none() && candidate.luma.mode.is_some();
+                    let patterns = active_patterns(refinement.active, intra16);
+                    *position.at(candidate)? = level;
+                    let attempt = (|| {
+                        let total_count = *refinement.totals.get(index).ok_or(Error::Internal)?
+                            - u8::from(old_level != 0)
+                            + u8::from(level != 0);
+                        #[cfg(test)]
+                        assert_eq!(
+                            total_count,
+                            super::total(block(
+                                &candidate.luma,
+                                &candidate.chroma,
+                                intra16,
+                                index
+                            )?)
+                        );
+                        let bit = 1u32 << index;
+                        let active =
+                            (refinement.active & !bit) | if total_count == 0 { 0 } else { bit };
+                        let levels = refinement.levels - level_bound(old_level.unsigned_abs())
+                            + level_bound(level.unsigned_abs());
+                        let bounded =
+                            refinement.bound + levels + active.count_ones() as usize * BLOCK_BOUND
+                                <= cabac::MAX_MACROBLOCK_BITS;
+                        #[cfg(test)]
+                        let written = {
+                            let mut writer = Bits::new(usize::MAX);
+                            let written = (|| {
+                                if self.context.p_slice {
+                                    writer.ue(self.pending_skip)?;
+                                }
+                                macroblock(
+                                    &mut writer,
+                                    &candidate.luma,
+                                    &candidate.chroma,
+                                    candidate.inter.as_ref(),
+                                    self.context,
+                                )
+                            })();
+                            assert!(!bounded || written.is_ok());
+                            writer.len
+                        };
+                        if !bounded {
+                            macroblock(
+                                &mut LayerRate::new(0, None),
+                                &candidate.luma,
+                                &candidate.chroma,
+                                candidate.inter.as_ref(),
+                                self.context,
+                            )?;
+                        }
+                        let new_rate = self.block_rate(candidate, position)?;
+                        let after = active_patterns(active, intra16);
+                        let unchanged = patterns == after;
+                        let walked = if unchanged {
+                            self.changed_rate(candidate, position, old_rate, new_rate)
+                        } else {
+                            self.rate(
+                                &candidate.luma,
+                                &candidate.chroma,
+                                candidate.inter.as_ref(),
+                                after,
+                            )
+                        };
+                        #[cfg(test)]
+                        assert_eq!(
+                            walked,
+                            self.rate(
+                                &candidate.luma,
+                                &candidate.chroma,
+                                candidate.inter.as_ref(),
+                                super::patterns(&candidate.luma, &candidate.chroma, intra16),
+                            )
+                        );
+                        let (rate, mb) = walked?;
+                        let errors = *refinement.errors.get(plane).ok_or(Error::Internal)?;
+                        let tile = if plane == 0 {
+                            &candidate.luma.tile
+                        } else {
+                            candidate
+                                .chroma
+                                .tiles
+                                .get(plane - 1)
+                                .ok_or(Error::Internal)?
+                        };
+                        let rewritten = prediction.changed(
+                            candidate,
+                            self.qp,
+                            position,
+                            &mut refinement.inverses,
+                            scratch,
+                        )?;
+                        let old_error = rewritten.error(tile, source)?;
+                        let error = rewritten.error(scratch, source)?;
+                        let total = errors - old_error + error;
+                        let score = distortion_scale * total + weight * u64::from(rate);
+                        let counts_of = (total_count, active, levels);
+                        #[cfg(test)]
+                        let rate = (rate, written);
+                        Ok::<_, Error>((score, rate, rewritten, total, (counts_of, mb, new_rate)))
+                    })();
+                    match attempt {
+                        Ok((
+                            score,
+                            rate,
+                            rewritten,
+                            error_total,
+                            ((total, active, levels), mb, new_rate),
+                        )) if score < best => {
+                            best = score;
+                            #[cfg(test)]
+                            let (rate, written) = rate;
+                            #[cfg(test)]
+                            {
+                                candidate.key.bits = written;
+                            }
+                            *refinement.totals.get_mut(index).ok_or(Error::Internal)? = total;
+                            *refinement.rates.get_mut(index).ok_or(Error::Internal)? =
+                                Some(new_rate);
+                            refinement.inverses.forget(position);
+                            refinement.active = active;
+                            refinement.levels = levels;
+                            candidate.key.rate = rate;
+                            candidate.state.cabac = mb;
+                            *refinement.errors.get_mut(plane).ok_or(Error::Internal)? = error_total;
+                            let tile = if plane == 0 {
+                                &mut candidate.luma.tile
+                            } else {
+                                candidate
+                                    .chroma
+                                    .tiles
+                                    .get_mut(plane - 1)
+                                    .ok_or(Error::Internal)?
+                            };
+                            rewritten.copy(tile, scratch)?;
+                            continue;
+                        }
+                        Ok(_)
+                        | Err(Error::Coefficient | Error::Syntax | Error::MacroblockLimit) => {}
+                        Err(error) => return Err(error),
+                    }
+                    *position.at(candidate)? = old_level;
+                    *refinement.rates.get_mut(index).ok_or(Error::Internal)? = Some(old_rate);
                 }
-                Ok(_) | Err(Error::Coefficient | Error::Syntax | Error::MacroblockLimit) => {}
-                Err(error) => return Err(error),
-            }
-            *position.at(candidate)? = old_level;
-            *refinement.rates.get_mut(index).ok_or(Error::Internal)? = Some(old_rate);
-        }
-        Ok(())
+                Ok(())
+            },
+        )
     }
 
     #[cfg(test)]
@@ -1027,172 +1041,178 @@ impl Decision<'_> {
         prediction: &Prediction,
         scratch: &mut Tile,
     ) -> Result<()> {
-        #[cfg(test)]
-        assert_eq!(
-            Ok(candidate.key.rate),
-            self.rate(
-                &candidate.luma,
-                &candidate.chroma,
-                candidate.inter.as_ref(),
-                candidate.state.cabac.patterns(),
-            )
-            .map(|(rate, _)| rate)
-        );
-        let intra16 = candidate.inter.is_none() && candidate.luma.mode.is_some();
-        let residuals = Residuals::new(&candidate.luma, &candidate.chroma, intra16)?;
-        let header = layer_bound(candidate.inter.as_ref(), self.context.active)?;
-        let blocks = residuals.active.count_ones() as usize * BLOCK_BOUND;
-        let mut levels = residuals.bound - blocks;
-        if header + residuals.bound > cabac::MAX_MACROBLOCK_BITS {
-            levels = 0;
-            for index in usize::from(!intra16)..27 {
-                levels += coded(block(&candidate.luma, &candidate.chroma, intra16, index)?)
-                    .iter()
-                    .map(|level| level_bound(level.unsigned_abs()))
-                    .sum::<usize>();
-            }
-        }
-        let mut refinement = Refinement {
-            rates: [None; 27],
-            inverses: Inverses::new(),
-            totals: residuals.totals,
-            active: residuals.active,
-            bound: header,
-            levels,
-            errors: [
-                self.plane_error(candidate, 0)?,
-                self.plane_error(candidate, 1)?,
-                self.plane_error(candidate, 2)?,
-            ],
-        };
-        let mut forwards = [None; 16];
-        if REFINE_DC && prediction.mode == LumaPrediction::Sixteen {
-            let mut sums = [0; 16];
-            for (k, slot) in forwards.iter_mut().enumerate() {
-                let (x, y) = xy(k);
-                let forward = prediction.luma.forward(self.source, x, y)?;
-                *sums.get_mut(y / 4 * 4 + x / 4).ok_or(Error::Internal)? = forward.dc();
-                *slot = Some(forward);
-            }
-            let nearest = t::luma_dc_nearest(sums, self.qp)?;
-            for &p in t::SCAN.iter().rev() {
-                self.coordinate(
-                    candidate,
-                    prediction,
-                    Coefficient::LumaDc(p),
-                    *nearest.get(p).ok_or(Error::Internal)?,
-                    &mut refinement,
-                    scratch,
-                )?;
-            }
-        }
-        if AC_COORDINATES != 0 {
-            let quant = prediction.quant(self.qp, false)?;
-            for (k, forward) in forwards.iter().enumerate() {
-                let separate_dc = prediction.mode == LumaPrediction::Sixteen;
-                let coordinates = Coordinates::of(
-                    candidate.luma.levels.get(k).ok_or(Error::Internal)?,
-                    separate_dc,
+        crate::kernels::run(
+            #[inline(always)]
+            move || -> Result<()> {
+                #[cfg(test)]
+                assert_eq!(
+                    Ok(candidate.key.rate),
+                    self.rate(
+                        &candidate.luma,
+                        &candidate.chroma,
+                        candidate.inter.as_ref(),
+                        candidate.state.cabac.patterns(),
+                    )
+                    .map(|(rate, _)| rate)
                 );
-                if coordinates.is_empty() {
-                    continue;
-                }
-                let (x, y) = xy(k);
-                let coefficients = if let Some(forward) = forward {
-                    *forward
-                } else if prediction.mode == LumaPrediction::Four {
-                    scratch.clone_from(&candidate.luma.tile);
-                    scratch.prediction(
-                        x,
-                        y,
-                        4,
-                        availability(k, prediction.available),
-                        *candidate
-                            .luma
-                            .modes
-                            .get(y / 4 * 4 + x / 4)
-                            .ok_or(Error::Internal)?,
-                    )?;
-                    scratch.forward(self.source, x, y)?
-                } else {
-                    prediction.luma.forward(self.source, x, y)?
-                };
-                for p in coordinates {
-                    self.coordinate(
-                        candidate,
-                        prediction,
-                        Coefficient::Luma(k, p),
-                        quant.nearest_level(&coefficients, p)?,
-                        &mut refinement,
-                        scratch,
-                    )?;
-                }
-            }
-        }
-        let qp = t::chroma_qp(self.qp);
-        let quant = prediction.quant(qp, true)?;
-        for c in 0..2 {
-            let tile = prediction.chroma.get(c).ok_or(Error::Internal)?;
-            let source = self.csources.get(c).ok_or(Error::Internal)?;
-            let mut forwards = [None; 4];
-            if REFINE_DC {
-                let mut sums = [0; 4];
-                for (k, (sum, slot)) in sums.iter_mut().zip(&mut forwards).enumerate() {
-                    let forward = tile.forward(source, k % 2 * 4, k / 2 * 4)?;
-                    *sum = forward.dc();
-                    *slot = Some(forward);
-                }
-                let nearest = t::chroma_dc_nearest(sums, qp)?;
-                for (p, &level) in nearest.iter().enumerate().rev() {
-                    self.coordinate(
-                        candidate,
-                        prediction,
-                        Coefficient::ChromaDc(c, p),
-                        level,
-                        &mut refinement,
-                        scratch,
-                    )?;
-                }
-            }
-            if AC_COORDINATES != 0 {
-                for (k, forward) in forwards.iter().enumerate() {
-                    let coordinates = Coordinates::of(
-                        candidate
-                            .chroma
-                            .levels
-                            .get(c)
-                            .and_then(|blocks| blocks.get(k))
-                            .ok_or(Error::Internal)?,
-                        true,
-                    );
-                    if coordinates.is_empty() {
-                        continue;
+                let intra16 = candidate.inter.is_none() && candidate.luma.mode.is_some();
+                let residuals = Residuals::new(&candidate.luma, &candidate.chroma, intra16)?;
+                let header = layer_bound(candidate.inter.as_ref(), self.context.active)?;
+                let blocks = residuals.active.count_ones() as usize * BLOCK_BOUND;
+                let mut levels = residuals.bound - blocks;
+                if header + residuals.bound > cabac::MAX_MACROBLOCK_BITS {
+                    levels = 0;
+                    for index in usize::from(!intra16)..27 {
+                        levels += coded(block(&candidate.luma, &candidate.chroma, intra16, index)?)
+                            .iter()
+                            .map(|level| level_bound(level.unsigned_abs()))
+                            .sum::<usize>();
                     }
-                    let coefficients = match forward {
-                        Some(forward) => *forward,
-                        None => tile.forward(source, k % 2 * 4, k / 2 * 4)?,
-                    };
-                    for p in coordinates {
+                }
+                let mut refinement = Refinement {
+                    rates: [None; 27],
+                    inverses: Inverses::new(),
+                    totals: residuals.totals,
+                    active: residuals.active,
+                    bound: header,
+                    levels,
+                    errors: [
+                        self.plane_error(candidate, 0)?,
+                        self.plane_error(candidate, 1)?,
+                        self.plane_error(candidate, 2)?,
+                    ],
+                };
+                let mut forwards = [None; 16];
+                if REFINE_DC && prediction.mode == LumaPrediction::Sixteen {
+                    let mut sums = [0; 16];
+                    for (k, slot) in forwards.iter_mut().enumerate() {
+                        let (x, y) = xy(k);
+                        let forward = prediction.luma.forward(self.source, x, y)?;
+                        *sums.get_mut(y / 4 * 4 + x / 4).ok_or(Error::Internal)? = forward.dc();
+                        *slot = Some(forward);
+                    }
+                    let nearest = t::luma_dc_nearest(sums, self.qp)?;
+                    for &p in t::SCAN.iter().rev() {
                         self.coordinate(
                             candidate,
                             prediction,
-                            Coefficient::Chroma(c, k, p),
-                            quant.nearest_level(&coefficients, p)?,
+                            Coefficient::LumaDc(p),
+                            *nearest.get(p).ok_or(Error::Internal)?,
                             &mut refinement,
                             scratch,
                         )?;
                     }
                 }
-            }
-        }
-        candidate.key.cost = self.cost(refinement.errors.iter().sum(), candidate.key.rate)?;
-        candidate.state.counts = [[0; 16]; 3];
-        for (index, &total) in refinement.totals.iter().enumerate() {
-            if let Some(count) = count_slot(&mut candidate.state.counts, index) {
-                *count = total;
-            }
-        }
-        Ok(())
+                if AC_COORDINATES != 0 {
+                    let quant = prediction.quant(self.qp, false)?;
+                    for (k, forward) in forwards.iter().enumerate() {
+                        let separate_dc = prediction.mode == LumaPrediction::Sixteen;
+                        let coordinates = Coordinates::of(
+                            candidate.luma.levels.get(k).ok_or(Error::Internal)?,
+                            separate_dc,
+                        );
+                        if coordinates.is_empty() {
+                            continue;
+                        }
+                        let (x, y) = xy(k);
+                        let coefficients = if let Some(forward) = forward {
+                            *forward
+                        } else if prediction.mode == LumaPrediction::Four {
+                            scratch.clone_from(&candidate.luma.tile);
+                            scratch.prediction(
+                                x,
+                                y,
+                                4,
+                                availability(k, prediction.available),
+                                *candidate
+                                    .luma
+                                    .modes
+                                    .get(y / 4 * 4 + x / 4)
+                                    .ok_or(Error::Internal)?,
+                            )?;
+                            scratch.forward(self.source, x, y)?
+                        } else {
+                            prediction.luma.forward(self.source, x, y)?
+                        };
+                        for p in coordinates {
+                            self.coordinate(
+                                candidate,
+                                prediction,
+                                Coefficient::Luma(k, p),
+                                quant.nearest_level(&coefficients, p)?,
+                                &mut refinement,
+                                scratch,
+                            )?;
+                        }
+                    }
+                }
+                let qp = t::chroma_qp(self.qp);
+                let quant = prediction.quant(qp, true)?;
+                for c in 0..2 {
+                    let tile = prediction.chroma.get(c).ok_or(Error::Internal)?;
+                    let source = self.csources.get(c).ok_or(Error::Internal)?;
+                    let mut forwards = [None; 4];
+                    if REFINE_DC {
+                        let mut sums = [0; 4];
+                        for (k, (sum, slot)) in sums.iter_mut().zip(&mut forwards).enumerate() {
+                            let forward = tile.forward(source, k % 2 * 4, k / 2 * 4)?;
+                            *sum = forward.dc();
+                            *slot = Some(forward);
+                        }
+                        let nearest = t::chroma_dc_nearest(sums, qp)?;
+                        for (p, &level) in nearest.iter().enumerate().rev() {
+                            self.coordinate(
+                                candidate,
+                                prediction,
+                                Coefficient::ChromaDc(c, p),
+                                level,
+                                &mut refinement,
+                                scratch,
+                            )?;
+                        }
+                    }
+                    if AC_COORDINATES != 0 {
+                        for (k, forward) in forwards.iter().enumerate() {
+                            let coordinates = Coordinates::of(
+                                candidate
+                                    .chroma
+                                    .levels
+                                    .get(c)
+                                    .and_then(|blocks| blocks.get(k))
+                                    .ok_or(Error::Internal)?,
+                                true,
+                            );
+                            if coordinates.is_empty() {
+                                continue;
+                            }
+                            let coefficients = match forward {
+                                Some(forward) => *forward,
+                                None => tile.forward(source, k % 2 * 4, k / 2 * 4)?,
+                            };
+                            for p in coordinates {
+                                self.coordinate(
+                                    candidate,
+                                    prediction,
+                                    Coefficient::Chroma(c, k, p),
+                                    quant.nearest_level(&coefficients, p)?,
+                                    &mut refinement,
+                                    scratch,
+                                )?;
+                            }
+                        }
+                    }
+                }
+                candidate.key.cost =
+                    self.cost(refinement.errors.iter().sum(), candidate.key.rate)?;
+                candidate.state.counts = [[0; 16]; 3];
+                for (index, &total) in refinement.totals.iter().enumerate() {
+                    if let Some(count) = count_slot(&mut candidate.state.counts, index) {
+                        *count = total;
+                    }
+                }
+                Ok(())
+            },
+        )
     }
 }
 

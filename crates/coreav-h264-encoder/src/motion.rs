@@ -230,50 +230,60 @@ impl Border<'_> {
 
     #[inline]
     fn neighbours(self, grid: &Grid, part: Part) -> [Option<Sample>; 3] {
-        let (x, y) = (part.x as i32, part.y as i32);
-        [
-            self.sample(grid, x - 1, y),
-            self.sample(grid, x, y - 1),
-            self.sample(grid, x + part.width as i32, y - 1)
-                .or_else(|| self.sample(grid, x - 1, y - 1)),
-        ]
+        crate::kernels::run(
+            #[inline(always)]
+            move || -> [Option<Sample>; 3] {
+                let (x, y) = (part.x as i32, part.y as i32);
+                [
+                    self.sample(grid, x - 1, y),
+                    self.sample(grid, x, y - 1),
+                    self.sample(grid, x + part.width as i32, y - 1)
+                        .or_else(|| self.sample(grid, x - 1, y - 1)),
+                ]
+            },
+        )
     }
 
     /// The motion vector predictor of `part` in the list of this border
     /// for the part's reference index in it (clause 8.4.1.3).
     pub(crate) fn predictor(self, grid: &Grid, part: Part, layout: Layout) -> Result<Mv> {
-        let target = i32::from(*part.refs.get(self.list).ok_or(Error::Internal)?);
-        let [a, mut b, mut c] = self.neighbours(grid, part);
-        let preferred = match layout {
-            Layout::Horizontal if part.y == 0 => b,
-            Layout::Horizontal => a,
-            Layout::Vertical if part.x == 0 => a,
-            Layout::Vertical => c,
-            _ => None,
-        };
-        if let Some(p) = preferred.filter(|p| p.reference == target) {
-            return Ok(p.mv);
-        }
-        if b.is_none() && c.is_none() {
-            b = a;
-            c = a;
-        }
-        let matching = [a, b, c].map(|sample| sample.unwrap_or(Sample::NONE));
-        if matching.iter().filter(|p| p.reference == target).count() == 1 {
-            return matching
-                .iter()
-                .find(|p| p.reference == target)
-                .map(|p| p.mv)
-                .ok_or(Error::Internal);
-        }
-        let [a, b, c] = matching;
-        fn median(a: i32, b: i32, c: i32) -> i32 {
-            a.max(b.min(c)).min(b.max(c))
-        }
-        Ok(Mv {
-            x: median(a.mv.x, b.mv.x, c.mv.x),
-            y: median(a.mv.y, b.mv.y, c.mv.y),
-        })
+        crate::kernels::run(
+            #[inline(always)]
+            move || -> Result<Mv> {
+                let target = i32::from(*part.refs.get(self.list).ok_or(Error::Internal)?);
+                let [a, mut b, mut c] = self.neighbours(grid, part);
+                let preferred = match layout {
+                    Layout::Horizontal if part.y == 0 => b,
+                    Layout::Horizontal => a,
+                    Layout::Vertical if part.x == 0 => a,
+                    Layout::Vertical => c,
+                    _ => None,
+                };
+                if let Some(p) = preferred.filter(|p| p.reference == target) {
+                    return Ok(p.mv);
+                }
+                if b.is_none() && c.is_none() {
+                    b = a;
+                    c = a;
+                }
+                let matching = [a, b, c].map(|sample| sample.unwrap_or(Sample::NONE));
+                if matching.iter().filter(|p| p.reference == target).count() == 1 {
+                    return matching
+                        .iter()
+                        .find(|p| p.reference == target)
+                        .map(|p| p.mv)
+                        .ok_or(Error::Internal);
+                }
+                let [a, b, c] = matching;
+                fn median(a: i32, b: i32, c: i32) -> i32 {
+                    a.max(b.min(c)).min(b.max(c))
+                }
+                Ok(Mv {
+                    x: median(a.mv.x, b.mv.x, c.mv.x),
+                    y: median(a.mv.y, b.mv.y, c.mv.y),
+                })
+            },
+        )
     }
 
     pub(crate) fn neighbour_vectors(self, grid: &Grid, part: Part) -> Result<[Option<Mv>; 3]> {

@@ -23,6 +23,15 @@ pub(crate) fn sad(a: &[u8], b: &[u8]) -> Result<u64> {
     Sad::new(a.len())?.row(a, b)
 }
 
+#[inline(always)]
+pub(crate) fn run<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if let Some(simd) = arithmetic() {
+        return simd.run(f);
+    }
+    f()
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Sad {
     width: usize,
@@ -60,6 +69,7 @@ impl Sad {
 
 /// The sums of absolute differences between one `width` by `height` source
 /// block and four candidate blocks, for widths 4, 8 and 16 and heights 1 to 16.
+#[inline(always)]
 pub(crate) fn sad_x4(
     source: &[u8],
     source_stride: usize,
@@ -95,6 +105,7 @@ pub(crate) fn sad_x4(
 /// The sums of absolute differences between one `width` by `height` source
 /// block and four candidate blocks, each the rounded average of two blocks
 /// read with the same stride, for widths 4, 8 and 16 and heights 1 to 16.
+#[inline(always)]
 pub(crate) fn sad_x4_avg(
     source: &[u8],
     source_stride: usize,
@@ -146,6 +157,7 @@ pub(crate) fn average(a: u8, b: u8) -> u8 {
 }
 
 #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+#[inline(always)]
 pub(crate) fn arithmetic() -> Option<crate::simd::Avx2> {
     static SIMD: std::sync::OnceLock<Option<crate::simd::Avx2>> = std::sync::OnceLock::new();
     *SIMD.get_or_init(crate::simd::Avx2::detect)
@@ -154,6 +166,7 @@ pub(crate) fn arithmetic() -> Option<crate::simd::Avx2> {
 /// Writes the rounded averages of the `width` by `height` samples of `a` and
 /// `b`, whose rows are `stride` apart, to `out`, for widths 4, 8 and 16 and
 /// up to 16 rows.
+#[inline(always)]
 pub(crate) fn average_rows(
     out: &mut [u8],
     out_stride: usize,
@@ -229,6 +242,7 @@ fn square<'a>(
 }
 
 /// The sum of squared differences of a `width` by `width` area.
+#[inline(always)]
 pub(crate) fn ssd(
     source: &[u8],
     predicted: &[u8],
@@ -266,6 +280,7 @@ pub(crate) fn ssd_scalar(
 }
 
 /// The SATD of one 4x4 block of raster samples.
+#[inline(always)]
 pub(crate) fn satd4(source: &[u8; 16], predicted: &[u8; 16]) -> Result<u64> {
     #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
     if let Some(simd) = arithmetic() {
@@ -274,6 +289,7 @@ pub(crate) fn satd4(source: &[u8; 16], predicted: &[u8; 16]) -> Result<u64> {
     crate::transform::satd(source, predicted, 0, 4)
 }
 
+#[inline(always)]
 pub(crate) fn satd(
     source: &[u8],
     predicted: &[u8],
