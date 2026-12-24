@@ -193,8 +193,9 @@ What is outside the range is left undecoded only where that cannot change the
 samples inside it, on one thread, without a conversion, and when the output is
 one span of the media (no edit list, or one media edit):
 
-- **After the range**: decoding an MP4 track stops once the last wanted sample
-  is written, for every codec.
+- **After the range**: decoding an MP4 track of AAC, FLAC or Opus stops once
+  the last wanted sample is written. MP3 is decoded to its end, since its
+  frames are cut from the packets anew and do not follow their entries.
 - **Before the range**: packets of an AAC track in MP4 are passed over by
   their entries in the sample tables. Every packet decodes to as many samples,
   so the packet that holds the first wanted sample is known without reading

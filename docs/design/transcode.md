@@ -1401,10 +1401,10 @@ intra refresh and no later IDR picture. CoreAV decodes them from the pictures
 before and keeps them.
 
 Of AAC audio, only the packets the output's samples depend on are decoded;
-audio of the other codecs is decoded from its start. Either way it stops at
-the last sample the output needs, and the samples are the ones a decode of
-the whole stream has ([`audio-decode.md`](audio-decode.md), "Part of a
-stream").
+audio of the other codecs is decoded from its start. AAC, FLAC and Opus stop
+at the last sample the output needs, and MP3 is decoded to its end. The
+samples are the ones a decode of the whole stream has
+([`audio-decode.md`](audio-decode.md), "Part of a stream").
 
 Once a seek is under way, a decoding or encoding failure is a refusal (exit
 status 4) that reaches fallback, because FFmpeg conceals a frame it cannot
