@@ -633,7 +633,7 @@ fn several_inputs_refuse_what_would_differ() {
 
     inputs.refused(
         &["small.mp4", "large.mp4"],
-        &ENCODE,
+        &["-c:v", "libx264", "-c:a", "copy"],
         "another input than the first",
     );
     inputs.refused(

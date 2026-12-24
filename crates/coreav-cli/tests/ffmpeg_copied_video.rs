@@ -1,4 +1,4 @@
-//! One copied video stream beside one audio stream encoded with aac,
+//! One video stream, copied or encoded, beside one audio stream encoded with aac,
 //! against the pinned FFmpeg. The audio sources are lossless, so both
 //! programs hand their encoder the same samples.
 #![cfg(all(feature = "native-h264", any(target_os = "linux", target_os = "macos")))]
@@ -269,6 +269,8 @@ fn copied_video_beside_encoded_audio_matches_the_oracle() {
     let first = std::fs::read(files.path("first.mp4")).unwrap();
     let album = track_text(first, b"\xa9alb", "Of the audio");
     std::fs::write(files.path("album.mp4"), album).unwrap();
+    let clock = ["-movie_timescale", "600"];
+    files.make("clock.mp4", "96x64", "48000", ["0", "0"], &clock);
     let whole = files.path("uneven.mp4");
     let mut audio = vec!["-i", &whole, "-vn", "-c", "copy", "-strict", "-2"];
     let fragments = files.path("fragments.m4a");
@@ -321,6 +323,12 @@ fn copied_video_beside_encoded_audio_matches_the_oracle() {
             with(&["-map", "0:v", "-map", "1:a"], &[]),
         ),
         (&["first.mp4", "first.mp4"], with(&[], &[])),
+        // Neither movie clock is a multiple of the other.
+        (&["first.mp4", "clock.mp4"], with(&[], &[])),
+        (
+            &["clock.mp4", "first.mp4"],
+            with(&["-map", "1:v", "-map", "0:a"], &[]),
+        ),
         // The larger video is the second input's, the audio the first's.
         (&["first.mp4", "second.mp4"], with(&[], &[])),
         (&["first.mp4", "second.mp4"], with(&one, &[])),
@@ -336,6 +344,154 @@ fn copied_video_beside_encoded_audio_matches_the_oracle() {
         let [native, pinned] = files.both(inputs, &options);
         assert_eq!(native, pinned, "{inputs:?} {options:?}");
     }
+}
+
+/// Without the first video packet's bytes, where the encoder names its options,
+/// and the parameter sets: the two programs do not give it the same options.
+fn without_encoder_options(mut listing: Listing) -> Listing {
+    let video = |stream: &Value| stream["codec_type"] == "video";
+    let index = listing.streams.iter().position(video).unwrap();
+    let stream = listing.streams[index].as_object_mut().unwrap();
+    for name in [
+        "extradata_size",
+        "extradata_hash",
+        "level",
+        "mime_codec_string",
+    ] {
+        stream.remove(name);
+    }
+    let first = listing
+        .packets
+        .iter_mut()
+        .find(|packet| packet["stream_index"] == index)
+        .unwrap();
+    first["size"].take();
+    first["data_hash"].take();
+    listing
+}
+
+#[test]
+fn encoded_video_beside_the_audio_of_another_input_matches_the_oracle() {
+    let files = Files::new("encodes");
+    let tags = ["-metadata", "title=First", "-metadata:s:a", "language=kor"];
+    files.make("first.mp4", "64x48", "48000", ["0", "0"], &tags);
+    let tags = ["-metadata", "title=Second", "-metadata:s:v", "language=fra"];
+    files.make("second.mp4", "128x96", "44100", ["0", "0"], &tags);
+    let clock = ["-movie_timescale", "600"];
+    files.make("clock.mp4", "128x96", "48000", ["0", "0"], &clock);
+    files.make("moved.mp4", "64x48", "48000", ["0.48", "0.48"], &[]);
+    files.cover("cover.mp4", "second.mp4");
+    let encode = ["-c:v", "libx264", "-c:a", "aac", "-threads", "1"];
+    let maps = |maps: [&'static str; 2], options: &[&'static str]| {
+        [&["-map", maps[0], "-map", maps[1]], &encode[..], options].concat()
+    };
+    for (inputs, options) in [
+        // The larger video is the second input's, the audio the first's.
+        (&["first.mp4", "second.mp4"][..], vec!["-threads", "1"]),
+        (&["first.mp4", "second.mp4"], encode.to_vec()),
+        (&["first.mp4", "second.mp4"], maps(["0:v", "1:a"], &[])),
+        (&["first.mp4", "second.mp4"], maps(["1:a", "0:v"], &[])),
+        (&["first.mp4", "second.mp4"], maps(["1:v", "1:a"], &[])),
+        (&["first.mp4", "clock.mp4"], maps(["1:v", "0:a"], &[])),
+        (&["clock.mp4", "second.mp4"], maps(["0:v", "1:a"], &[])),
+        (&["first.mp4", "cover.mp4"], maps(["1:v:0", "0:a"], &[])),
+        (&["cover.mp4", "first.mp4"], maps(["0:v:0", "1:a"], &[])),
+        (&["first.mp4", "moved.mp4"], maps(["0:v", "1:a"], &[])),
+        (
+            &["first.mp4", "moved.mp4"],
+            maps(["1:v", "1:a"], &["-fps_mode", "passthrough"]),
+        ),
+        (
+            &["moved.mp4", "first.mp4", "second.mp4"],
+            maps(["2:v", "1:a"], &["-crf", "30", "-b:a", "64k"]),
+        ),
+        (
+            &["first.mp4", "second.mp4"],
+            maps(["0:v", "1:a"], &["-preset", "veryfast"]),
+        ),
+        (
+            &["first.mp4", "second.mp4"],
+            maps(["0:v", "1:a"], &["-pix_fmt", "yuv420p", "-strict", "-2"]),
+        ),
+        (
+            &["first.mp4", "second.mp4"],
+            maps(["0:v", "1:a"], &["-vf", "crop=32:32:0:0", "-ar", "44100"]),
+        ),
+    ] {
+        let [native, pinned] = files.both(inputs, &options).map(without_encoder_options);
+        assert_eq!(native, pinned, "{inputs:?} {options:?}");
+    }
+    // The two programs' averages differ; the video is the one written alone.
+    let video = |inputs: &[&str], audio: &str| {
+        let options = [&["-map", "0:v", "-map", audio, "-b:v", "200k"], &encode[..]].concat();
+        let result = files.native(inputs, &options, "native.mp4");
+        assert!(result.status.success(), "{inputs:?}: {result:?}");
+        let mut listing = files.listing("native.mp4");
+        listing.packets.retain(|packet| packet["stream_index"] == 0);
+        (listing.streams.swap_remove(0), listing.packets)
+    };
+    assert_eq!(
+        video(&["first.mp4", "second.mp4"], "1:a"),
+        video(&["first.mp4"], "0:a")
+    );
+    let left = |name: &std::ffi::OsString| name.to_string_lossy().contains("-video");
+    assert!(!files.names().iter().any(left));
+}
+
+#[test]
+fn encoded_video_beside_the_audio_of_another_input_refuses_what_would_differ() {
+    let files = Files::new("encode-refusals");
+    files.make("plain.mp4", "64x48", "48000", ["0", "0"], &[]);
+    files.make("late.mp4", "64x48", "48000", ["0.4", "0"], &[]);
+    let timecode = ["-timecode", "01:00:00:00"];
+    files.make("timecode.mp4", "64x48", "48000", ["0", "0"], &timecode);
+    let fragments = ["-movflags", "frag_keyframe+empty_moov"];
+    files.make("fragments.mp4", "64x48", "48000", ["0", "0"], &fragments);
+    let clash = ["-movie_timescale", "2147483647"];
+    files.make("clash.mp4", "64x48", "48000", ["0", "0"], &clash);
+    files.break_track("bad-video.mp4", "plain.mp4", 0);
+    files.break_track("bad-audio.mp4", "plain.mp4", 1);
+    let encode = ["-c:v", "libx264", "-c:a", "aac"];
+    let first = [&["-map", "0:v", "-map", "1:a"], &encode[..]].concat();
+    let second = [&["-map", "1:v", "-map", "0:a"], &encode[..]].concat();
+    let and = |options: &[&'static str]| [&first[..], options].concat();
+    for (inputs, options, why) in [
+        (["late.mp4", "plain.mp4"], first.clone(), "start at time 0"),
+        (["plain.mp4", "late.mp4"], second.clone(), "start at time 0"),
+        (["timecode.mp4", "plain.mp4"], first.clone(), "timecode"),
+        (["plain.mp4", "timecode.mp4"], second.clone(), "timecode"),
+        (["fragments.mp4", "plain.mp4"], second.clone(), "fragmented"),
+        (["plain.mp4", "clash.mp4"], second.clone(), "above 31 bits"),
+        (["plain.mp4", "bad-video.mp4"], second, "a source that"),
+        (
+            ["plain.mp4", "bad-audio.mp4"],
+            first.clone(),
+            "could not be read",
+        ),
+        (["plain.mp4", "late.mp4"], and(&["-t", "0.2"]), "trimming"),
+        (
+            ["plain.mp4", "late.mp4"],
+            and(&["-frames:v", "3"]),
+            "trimming",
+        ),
+        (["plain.mp4", "late.mp4"], and(&["-ss", "0.2"]), "trimming"),
+        (["plain.mp4", "late.mp4"], and(&["-ar", "44100"]), "-ar"),
+        (["plain.mp4", "late.mp4"], and(&["-crf", "99"]), "-crf"),
+        (
+            ["plain.mp4", "late.mp4"],
+            and(&["-map_metadata", "-1"]),
+            "-map_metadata",
+        ),
+    ] {
+        files.refused(&inputs, &options, why);
+    }
+    let before = files.names();
+    let mut strict = files.command(&["plain.mp4", "late.mp4"], &first, "refused.mp4");
+    let result = strict.env("COREAV_STRICT_SAFE", "1").output().unwrap();
+    assert_eq!(result.status.code(), Some(4), "{result:?}");
+    assert!(result.stdout.is_empty());
+    assert_eq!(std::fs::read(files.path("refused.mp4")).unwrap(), SENTINEL);
+    assert_eq!(files.names(), before);
 }
 
 /// FFmpeg presents the encoder's delay as sound before audio that starts
@@ -515,13 +671,6 @@ fn copied_video_beside_encoded_audio_refuses_what_would_differ() {
         ["0", "0"],
         &["-movflags", "frag_keyframe+empty_moov"],
     );
-    files.make(
-        "clock.mp4",
-        "96x64",
-        "48000",
-        ["0", "0"],
-        &["-movie_timescale", "600"],
-    );
     let clash = [
         "-movie_timescale",
         "3000005",
@@ -614,11 +763,6 @@ fn copied_video_beside_encoded_audio_refuses_what_would_differ() {
         ),
         (&["chapters.mp4"], with(&[], &[]), "chapters"),
         (&["plain.mp4", "chapters.mp4"], with(&[], &[]), "chapters"),
-        (
-            &["plain.mp4", "clock.mp4"],
-            with(&[], &[]),
-            "equal movie timescales",
-        ),
         (&["plain.mp4"], with(&[], &["-t", "0.2"]), "trimming"),
         (&["plain.mp4"], with(&[], &["-ss", "0.2"]), "trimming"),
         (

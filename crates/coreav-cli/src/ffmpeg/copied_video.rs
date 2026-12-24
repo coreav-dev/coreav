@@ -84,7 +84,11 @@ pub(super) fn plan(command: &Command, reports: &[Report]) -> Result<Option<Copie
         .iter()
         .any(|report| super::format_name(report) != Some("mov,mp4,m4a,3gp,3g2,mj2"))
     {
-        return refuse("video beside encoded audio from other containers than MP4/MOV");
+        return refuse(if encodes {
+            "encoded video beside encoded audio from other containers than MP4/MOV"
+        } else {
+            "copied video beside encoded audio from other containers than MP4/MOV"
+        });
     }
     if command.map_metadata != MapMetadata::Default {
         return refuse("-map_metadata with video beside encoded audio");

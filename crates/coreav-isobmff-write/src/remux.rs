@@ -357,7 +357,7 @@ fn remux<S: Source, R: Source, W: Write>(
             || clock.checked_rem(other.timescale) != Some(0)
         {
             return Err(unsupported(
-                "multiple-input remux needs unfragmented sources with equal movie timescales",
+                "multiple-input remux needs unfragmented sources whose movie timescales divide the output's",
             )
             .into());
         }
