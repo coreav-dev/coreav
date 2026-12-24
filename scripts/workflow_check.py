@@ -52,7 +52,12 @@
   name; or such a file is not one YAML document Ruby's standard library
   (Psych) can read. The pin check walks Psych's node tree, so keys are
   compared as written and anchors, aliases, merge keys, duplicate keys and
-  every quoting form hide no step.
+  every quoting form hide no step;
+- a workflow reads the corpus bucket's name from the repository variable
+  alone (BUCKET): a step prints its environment, and only a secret's value
+  is masked there. A called workflow's `secrets:` may take the variable,
+  which masks it for the workflow it calls, and BUCKET_UNCHANGED keeps
+  the registered bytes it has.
 
     workflow_check.py [--root DIR]
 
@@ -121,6 +126,12 @@ CI_ORACLE_PIN = (ORACLE_PIN[0], 'scripts/install-ci-oracle-ffmpeg.sh', ORACLE_CA
 ORACLE_PINS = (ORACLE_PIN, ('scripts/oracle-ffmpeg-macos.env', 'scripts/install-oracle-ffmpeg-macos.sh',
                             'scripts/oracle_pin_macos.py', 'scripts/oracle-ffmpeg.env', 'scripts/oracle_pin.py'),
                CI_ORACLE_PIN)
+# The corpus bucket's name: the secret, which the logs mask, before the
+# variable, which they print.
+BUCKET_VARIABLE = 'vars.COREAV_CORPUS_R2_BUCKET'
+BUCKET = '${{ secrets.COREAV_CORPUS_R2_BUCKET || ' + BUCKET_VARIABLE + ' }}'
+# docs/measurements/compat-0.1.0/judging.json registers this workflow's bytes.
+BUCKET_UNCHANGED = {'compat-0.1.0.yml'}
 STOPS_SHELL = ('help', 'version', 'dump-strings', 'dump-po-strings')
 TAKES_OPERAND = ('rcfile', 'init-file')
 
@@ -592,6 +603,22 @@ def pin_problems(root, path, seen):
     return out
 
 
+def bucket_problems(workflow, lines):
+    """Where a workflow would print the corpus bucket's name."""
+    problems = []
+    parents = []     # (indent, key) of the mappings around the line
+    for number, line in enumerate(lines, 1):
+        text = line.lstrip()
+        if not text or text.startswith('#'):
+            continue
+        indent = len(line) - len(text)
+        parents = [p for p in parents if p[0] < indent]
+        if BUCKET_VARIABLE in line.replace(BUCKET, '') and (not parents or parents[-1][1] != 'secrets:'):
+            problems.append(f'{workflow}:{number}: the log prints the corpus bucket: write {BUCKET}')
+        parents.append((indent, text.rstrip()))
+    return problems
+
+
 def check(root):
     problems = []
     unlisted = unlisted_workflows(root)
@@ -620,6 +647,8 @@ def check(root):
             names.setdefault(fields['name'] or job, []).append((path.name, job))
         problems += pin_problems(root, path, seen)
         problems += concurrency_problems(path.name, lines, found)
+        if path.name not in BUCKET_UNCHANGED:
+            problems += bucket_problems(path.name, lines)
         patterns, bad = filter_patterns(lines)
         problems.extend(f'{path.name}: {problem}' for problem in bad)
         for key, pattern in patterns:

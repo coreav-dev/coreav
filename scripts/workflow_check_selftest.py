@@ -484,6 +484,21 @@ class Repository(unittest.TestCase):
         self.assertIsInstance(check.trigger_filters(text), str)
         self.assertEqual(check.trigger_filters('on:\n  push:\n    paths: scripts/x\njobs: {}\n'), [('push', 'paths', None)])
 
+    def test_the_corpus_bucket_is_read_from_the_secret_first(self):
+        secret, variable = 'secrets.COREAV_CORPUS_R2_BUCKET', 'vars.COREAV_CORPUS_R2_BUCKET'
+        for expression, found in ((f'{secret} || {variable}', 0), (secret, 0), (variable, 1),
+                                  (f'{variable} || {secret}', 1)):
+            with self.subTest(expression=expression):
+                lines = steps('- env:', '    R2_BUCKET: ${{ ' + expression + ' }}', '  run: x').splitlines()
+                self.assertEqual(len(check.bucket_problems('probe.yml', lines)), found)
+        called = ['jobs:', '  a:', '    uses: ./.github/workflows/b.yml', '    secrets:',
+                  '      R2_BUCKET: ${{ ' + variable + ' }}']
+        self.assertEqual(check.bucket_problems('probe.yml', called), [])
+        self.assertEqual(len(check.bucket_problems('probe.yml', [*called[:3], '    with:', called[4]])), 1)
+        self.write('.github/workflows/probe.yml', '# workflow-check: not required\non: push\n'
+                   + steps('- run: echo ${{ ' + variable + ' }}'))
+        self.assertTrue(any('prints the corpus bucket' in p for p in check.check(self.root)))
+
     def test_a_local_ref_to_nothing_is_reported(self):
         self.call_local('./tools/none')
         self.assertTrue(any('names no action or workflow file' in p for p in check.check(self.root)))

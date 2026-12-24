@@ -66,8 +66,9 @@ class InverseReference(unittest.TestCase):
         self.assertLess(admission, text.index('secrets.'))
         self.assertIn('for arm in baseline candidate', text)
         self.assertIn('branch -r --contains "$sha"', text)
-        self.assertIn('vars.COREAV_CORPUS_R2_BUCKET', text)
-        self.assertNotIn('secrets.COREAV_CORPUS_R2_BUCKET', text)
+        buckets = [line.strip() for line in text.splitlines() if 'COREAV_CORPUS_R2_BUCKET' in line]
+        self.assertEqual(set(buckets), {
+            'R2_BUCKET: ${{ secrets.COREAV_CORPUS_R2_BUCKET || vars.COREAV_CORPUS_R2_BUCKET }}'})
 
     def test_existing_dispatch_preserves_reference_and_threading_unless_inverse_is_selected(self):
         text = (SCRIPTS.parent / '.github/workflows/hevc-reference.yml').read_text()
