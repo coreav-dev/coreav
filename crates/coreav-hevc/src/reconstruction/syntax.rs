@@ -4103,6 +4103,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "checked with debug assertions only")]
     fn a_coding_unit_cannot_start_on_decoded_cells() -> Result<()> {
         let fixture = fixture(16, 16, 8, false, 1)?;
         let input = fixture.input(segment(&[], &[], &[]));
@@ -5959,6 +5960,91 @@ mod tests {
             Ok(None)
         );
         assert_eq!(small, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn tile_tasks_that_do_not_follow_on_are_decoded_again_serially() -> Result<()> {
+        let fixture = fixture(64, 32, 8, false, 4)?;
+        let layouts: [Slices<'_>; 2] = [
+            &[(0, 2, false), (4, 2, false), (6, 2, false)],
+            &[(0, 3, false), (2, 2, false), (4, 2, false), (6, 2, false)],
+        ];
+        for layout in layouts {
+            let slices = tile_slices(&fixture, layout)?;
+            let inputs = tile_inputs(&fixture, &slices);
+            let (serial_result, serial, serial_budget) = serial_tiles(&inputs, usize::MAX);
+            assert_eq!(serial_result, Err(Error::InvalidData("intra_ctu_order")));
+            for threads in [2, 4, 8] {
+                let mut frame = Frame::new(&inputs[0], 0, usize::MAX)?;
+                let mut budget = BUDGET;
+                assert_eq!(
+                    frame.decode_tiles(&inputs, None, &mut budget, 0, usize::MAX, threads, None),
+                    Ok(None),
+                    "{layout:?} {threads}"
+                );
+                assert_eq!((budget, frame.next_ctu), (BUDGET, 0));
+                assert!(frame.cells.iter().all(|cell| cell.reconstructed() == 0));
+                let result = inputs.iter().try_for_each(|input| {
+                    frame.decode(*input, &mut budget, 0, usize::MAX).map(|_| ())
+                });
+                assert_eq!(result, serial_result);
+                assert_eq!(budget, serial_budget);
+                assert_eq!(
+                    (frame.next_ctu, frame.segment_closed, frame.stats),
+                    (serial.next_ctu, serial.segment_closed, serial.stats)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_tile_keeps_the_cells_of_the_tiles_before_it() -> Result<()> {
+        let fixture = fixture(48, 48, 8, false, 3)?;
+        let layout: [(u32, u32, bool); 9] = core::array::from_fn(|at| (at as u32, 1, false));
+        let slices = tile_slices(&fixture, &layout)?;
+        let inputs = tile_inputs(&fixture, &slices);
+        let mut frame = Frame::new(&inputs[0], 0, usize::MAX)?;
+        let mut budget = BUDGET;
+        for (at, input) in inputs.iter().enumerate() {
+            frame.decode(*input, &mut budget, 0, usize::MAX)?;
+            for (index, cell) in frame.cells.iter().enumerate() {
+                let (x, y) = (index % 12 / 4, index / 12 / 4);
+                let expected = if x * 3 + y <= at { 7 } else { 0 };
+                assert_eq!(cell.reconstructed(), expected, "{at} {x} {y}");
+            }
+        }
+        assert!(frame.complete());
+        Ok(())
+    }
+
+    #[test]
+    fn a_picture_is_complete_only_after_its_last_tree_block() -> Result<()> {
+        let fixture = fixture(64, 32, 8, false, 4)?;
+        let slices = tile_slices(&fixture, &[(0, 6, false), (6, 1, false), (7, 1, false)])?;
+        let inputs = tile_inputs(&fixture, &slices);
+        let mut frame = Frame::new(&inputs[0], 0, usize::MAX)?;
+        let mut budget = BUDGET;
+        for (input, next) in inputs.iter().zip([6, 7, 8]) {
+            frame.decode(*input, &mut budget, 0, usize::MAX)?;
+            assert_eq!((frame.next_ctu, frame.segment_closed), (next, true));
+            let cells = frame.cells.clone();
+            for cell in frame
+                .cells
+                .iter_mut()
+                .filter(|cell| cell.reconstructed() == 0)
+            {
+                cell.mark(Marks {
+                    reconstructed: 7,
+                    luma_residual: false,
+                    edges: 0,
+                    transform_edges: 0,
+                });
+            }
+            assert_eq!(frame.complete(), next == 8, "{next}");
+            frame.cells = cells;
+        }
         Ok(())
     }
 
