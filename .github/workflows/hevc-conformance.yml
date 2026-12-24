@@ -76,6 +76,13 @@ jobs:
           cargo test --locked -p coreav-backend-hevc --features native-hevc,test-support --example reference | tee "$RUNNER_TEMP/native-reference-tests.log"
           grep -F 'test tests::native_reference_checks_generated_depths_at_every_worker_boundary ... ok' "$RUNNER_TEMP/native-reference-tests.log"
       - run: cargo test --locked -p coreav-hevc -p coreav-kernels-hevc --features native-hevc,scalar --all-targets
+      - name: Check the decoder-only benchmark driver in a release build
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          cp bench/hevc-reference/decode.rs crates/coreav-hevc/examples/reference.rs
+          cargo check --locked --release -p coreav-hevc --features native-hevc --example reference
+          rm crates/coreav-hevc/examples/reference.rs
       - name: Keep unchecked samples inside their buffers in a release build
         if: runner.os == 'Linux'
         run: |

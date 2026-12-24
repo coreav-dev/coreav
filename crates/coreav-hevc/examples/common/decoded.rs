@@ -4,9 +4,6 @@ use md5::{Digest, Md5};
 use serde_json::{Value, json};
 use std::io::Write;
 
-#[cfg(not(debug_assertions))]
-compile_error!("this example reports counts that need CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true");
-
 #[path = "counters.rs"]
 mod counters;
 pub(super) use counters::inter_stats;

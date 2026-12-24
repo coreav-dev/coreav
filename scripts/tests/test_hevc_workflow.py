@@ -142,6 +142,11 @@ class HevcWorkflow(unittest.TestCase):
         self.assertIn('set -euo pipefail\n', step)
         self.assertIn('cargo test --locked --release -p coreav-kernels-hevc --features native-hevc --lib above_the_depth |', step)
         self.assertNotIn('DEBUG_ASSERTIONS', step)
+        driver = workflow.split('- name: Check the decoder-only benchmark driver in a release build\n', 1)[1].split('\n      - ', 1)[0]
+        self.assertNotIn('DEBUG_ASSERTIONS', driver)
+        for line in ('set -euo pipefail', 'cp bench/hevc-reference/decode.rs crates/coreav-hevc/examples/reference.rs',
+                     'cargo check --locked --release -p coreav-hevc --features native-hevc --example reference'):
+            self.assertIn('          ' + line + '\n', driver)
         for name in ('filter::tests::samples_above_the_depth_stay_inside_exact_extents',
                      'inverse::tests::predictions_above_the_depth_stay_inside_exact_extents'):
             self.assertIn(f"grep -F 'test {name} ... ok'", step)

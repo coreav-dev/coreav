@@ -7,9 +7,6 @@ use std::path::PathBuf;
 
 mod common;
 
-#[cfg(not(debug_assertions))]
-compile_error!("this example reports counts that need CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true");
-
 struct Output {
     path: PathBuf,
     writer: Option<std::io::BufWriter<std::fs::File>>,

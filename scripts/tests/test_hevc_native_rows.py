@@ -136,6 +136,9 @@ class NativeRows(unittest.TestCase):
                      lambda records, count: records[0].update(timestamp=1) if count == 4 else None,
                      lambda records, count: records[-1].update(admissions=[]),
                      lambda records, count: records[-1].update(row_parallel_pictures=0)]
+        with tempfile.TemporaryDirectory() as temp:
+            self.conformance(pathlib.Path(temp),
+                             lambda records, count: records[-1]['semantic']['stats'].update(deblock_changed_samples=[9, 9, 9]))
         for mutate in mutations:
             with self.subTest(mutate=mutate), tempfile.TemporaryDirectory() as temp, self.assertRaises(ValueError):
                 self.conformance(pathlib.Path(temp), mutate)
