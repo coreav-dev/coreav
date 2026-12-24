@@ -55,6 +55,12 @@ pub const MAX_BITRATE: u32 = 510_000;
 
 const MAGIC: [u8; 4] = *b"Opus";
 
+/// The header of the encoder's output.
+pub fn header(pre_skip: u16) -> [u8; 6] {
+    let ([a, b, c, d], [low, high]) = (MAGIC, pre_skip.to_le_bytes());
+    [a, b, c, d, low, high]
+}
+
 /// How the bit rate varies.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Vbr {
@@ -661,8 +667,7 @@ pub fn encode(
         .filter(|p| *p <= MAX_PRE_SKIP)
         .ok_or("libopus reports a delay above 80 ms")?;
     let io = |e: std::io::Error| e.to_string();
-    output.write_all(&MAGIC).map_err(io)?;
-    output.write_all(&pre_skip.to_le_bytes()).map_err(io)?;
+    output.write_all(&header(pre_skip)).map_err(io)?;
     let floats = settings.input_samples() * usize::from(channels);
     let frame_bytes = floats * 4;
     let mut bytes = vec![0u8; frame_bytes];

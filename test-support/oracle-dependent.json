@@ -73,7 +73,9 @@
     "unedited_video_copy_normalizes_its_origin_without_losing_frames"
   ],
   "crates/coreav-cli/tests/ffmpeg_aac_filter.rs": [
-    "aac_filter_is_an_exact_concat_identity_or_preserved_fallback"
+    "aac_filter_is_an_exact_concat_identity_or_preserved_fallback",
+    "aac_filter_refuses_every_packet_the_pinned_ffmpeg_changes",
+    "aac_filter_takes_only_the_object_types_read_as_aac"
   ],
   "crates/coreav-cli/tests/ffmpeg_audio_options.rs": [
     "aac_terminal_timing_matches_the_complete_oracle_boxes",
@@ -269,6 +271,11 @@
   ],
   "crates/coreav-cli/tests/legacy_encoders.rs": [
     "legacy_encoder_choices_keep_media_summaries_errors_and_exit_codes"
+  ],
+  "crates/coreav-cli/tests/native_opus_cli.rs": [
+    "audio_beside_an_encoded_video_is_native_too",
+    "every_other_command_keeps_its_bytes",
+    "native_files_have_the_packets_and_times_of_libopus_files"
   ],
   "crates/coreav-cli/tests/probe_tuning.rs": [
     "probe_defaults_leave_pinned_output_byte_identical"

@@ -1,5 +1,5 @@
 //! The inverse MDCT of CELT's synthesis (RFC 6716 4.3.7), with its
-//! low-overlap window, in `f32`.
+//! low-overlap window, and the encoder's forward one, in `f32`.
 //!
 //! The transform is the textbook one, computed through a DCT-IV of half
 //! its size, itself a complex FFT of a quarter of the size between a pre-
@@ -13,7 +13,9 @@
 //! `n` coefficients, `y[j] = sum X[k] cos(2 pi / 2n * (j + 1/2 + n/2) *
 //! (k + 1/2))` for `j` in `0..2n`, the decoder keeps the `n + 120` samples
 //! from `(n - 120) / 2` on, weighted by the window, whose first 120 add to
-//! the previous block's last 120.
+//! the previous block's last 120. The forward transform is the transpose of
+//! that, scaled by `2 / n`, so that a decoded block plus its neighbours'
+//! overlaps gives the signal back.
 
 use std::sync::OnceLock;
 
@@ -234,6 +236,74 @@ impl Default for Scratch {
     }
 }
 
+/// The DCT-IV u of n values x, given as `vr[k] = x[2k]` and `vi[k] = x[n - 1
+/// - 2k]`, which it overwrites: `u[2j] = re[j]` and `u[n - 1 - 2j] = -im[j]`.
+fn dct4(
+    t: &Imdct,
+    kernels: &coreav_kernels_audio::Fft,
+    vr: &mut [f32],
+    vi: &mut [f32],
+    re: &mut [f32],
+    im: &mut [f32],
+) {
+    kernels.rotate(vr, vi, t.pre.view());
+    // The first pass, whose radix-4 butterfly k reads input k + q n/8 as
+    // its value q.
+    kernels.first_pass(vr, vi, &t.first, re, im);
+    t.fft.passes_from(kernels, 1, re, im);
+    kernels.rotate(re, im, t.post.view());
+}
+
+/// The forward MDCT, windowed, of `signal`'s `n + OVERLAP` samples into the
+/// `n` coefficients of `out` (`n` one of 120, 240, 480, 960).
+#[cfg(any(test, feature = "encoder"))]
+pub(super) fn forward(signal: &[f32], out: &mut [f32], scratch: &mut Scratch) {
+    let tables = tables();
+    let n = out.len();
+    let Some(t) = tables.sizes.iter().find(|t| t.n == n) else {
+        return;
+    };
+    let half = n / 2;
+    let h = OVERLAP / 2;
+    let x = |j: usize| signal.get(j).copied().unwrap_or(0.0);
+    let w = |j: usize| tables.window.get(j).copied().unwrap_or(0.0);
+    // The transpose of the inverse's last step, value j of the DCT-IV's
+    // input at a time: the middle samples reversed and negated, the two ends
+    // folded over their middles with the window.
+    let folded = |j: usize| {
+        if j < h {
+            -w(h + j) * x(n + h - 1 - j) - w(h - 1 - j) * x(n + h + j)
+        } else if j < n - h {
+            -x(n + h - 1 - j)
+        } else {
+            let i = n - 1 - j;
+            w(h - 1 - i) * x(h - 1 - i) - w(h + i) * x(h + i)
+        }
+    };
+    let Scratch { re, im, u } = scratch;
+    let (re, im) = (
+        re.get_mut(..half).unwrap_or(&mut []),
+        im.get_mut(..half).unwrap_or(&mut []),
+    );
+    let (vr, rest) = u.split_at_mut(half);
+    let vi = rest.get_mut(..half).unwrap_or(&mut []);
+    for (k, (r, i)) in vr.iter_mut().zip(vi.iter_mut()).enumerate() {
+        (*r, *i) = (folded(2 * k), folded(n - 1 - 2 * k));
+    }
+    dct4(t, &tables.kernels, vr, vi, re, im);
+    let scale = 2.0 / n as f32;
+    for (pair, &r) in out.chunks_exact_mut(2).zip(re.iter()) {
+        if let Some(even) = pair.first_mut() {
+            *even = scale * r;
+        }
+    }
+    for (pair, &i) in out.rchunks_exact_mut(2).zip(im.iter()) {
+        if let Some(odd) = pair.last_mut() {
+            *odd = -scale * i;
+        }
+    }
+}
+
 /// The inverse MDCT of the `n` coefficients `coeffs[0]`, `coeffs[stride]`,
 /// ... (`n` one of 120, 240, 480, 960), windowed: adds its first
 /// [`OVERLAP`] samples to `out` and writes the next `n`.
@@ -281,15 +351,7 @@ pub(super) fn inverse(
             (*r, *i) = (x, y);
         }
     }
-    let kernels = &tables.kernels;
-    kernels.rotate(vr, vi, t.pre.view());
-    // The first pass, whose radix-4 butterfly k reads input k + q n/8 as
-    // its value q.
-    kernels.first_pass(vr, vi, &t.first, re, im);
-    t.fft.passes_from(kernels, 1, re, im);
-    // y[j] = v[j] post[j], the DCT-IV u: u[2j] = re y[j] and u[n - 1 - 2j]
-    // = -im y[j].
-    kernels.rotate(re, im, t.post.view());
+    dct4(t, &tables.kernels, vr, vi, re, im);
 
     // The output, from u extended by the DCT-IV's symmetries:
     // `y[j + (n - 120) / 2]` is u at `j + n - 60` for j < 60, -u at
@@ -466,6 +528,55 @@ mod tests {
             let mut got = vec![0f32; n + OVERLAP];
             inverse(&coeffs, stride, n, &mut got, &mut Scratch::default());
             assert_eq!(got, want, "n {n} stride {stride}");
+        }
+    }
+
+    #[test]
+    fn forward_is_the_transpose_of_the_inverse() {
+        let mut scratch = Scratch::default();
+        for n in [120, 240, 480, 960] {
+            let signal: Vec<f32> = (0..n + OVERLAP)
+                .map(|j| ((j * 29 % 97) as f32 - 48.0) / 48.0)
+                .collect();
+            let mut got = vec![0f32; n];
+            forward(&signal, &mut got, &mut scratch);
+            for k in (0..n).step_by(7) {
+                let mut unit = vec![0f32; n];
+                unit[k] = 1.0;
+                let mut basis = vec![0f32; n + OVERLAP];
+                inverse(&unit, 1, n, &mut basis, &mut scratch);
+                let want: f32 = basis.iter().zip(&signal).map(|(b, s)| b * s).sum();
+                let want = want * 2.0 / n as f32;
+                assert!(
+                    (got[k] - want).abs() < 1e-4,
+                    "n {n} k {k}: {} {want}",
+                    got[k]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn overlapping_blocks_give_the_signal_back() {
+        const N: usize = 960;
+        let signal: Vec<f32> = (0..4 * N + OVERLAP)
+            .map(|j| ((j * 31 % 211) as f32 - 105.0) / 105.0)
+            .collect();
+        let mut out = vec![0f32; signal.len()];
+        let mut scratch = Scratch::default();
+        for start in (0..4 * N).step_by(N) {
+            let mut coeffs = vec![0f32; N];
+            forward(&signal[start..], &mut coeffs[..], &mut scratch);
+            inverse(&coeffs, 1, N, &mut out[start..], &mut scratch);
+        }
+        for (j, (a, b)) in out
+            .iter()
+            .zip(&signal)
+            .enumerate()
+            .take(4 * N)
+            .skip(OVERLAP)
+        {
+            assert!((a - b).abs() < 1e-4, "{j}: {a} {b}");
         }
     }
 

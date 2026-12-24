@@ -263,7 +263,8 @@ writers, with ffmpeg's stream selection (-map, -vn, -an, -sn, -dn):
   .avi (or -f avi): bounded H.264, MP3 and integer PCM packet output
   -ss, -t or -to, before or after -i: a clip
   -f segment with MP4 segments: a split every -segment_time
-  -f concat with an MP4 output: a join of the list's files
+  -f concat with an MP4 output: a join of the list's files, also with
+    -bsf:a aac_adtstoasc
   one FLAC audio stream to .wav (or -f wav): pcm_s16le by default
   -f s16le or -f f32le after -i: headerless PCM to a file or stdout
   raw audio stdout names: -, pipe: or pipe:1
@@ -332,16 +333,20 @@ Documentation: https://coreav.dev/docs/commands/ffmpeg
 pub fn run(args: &[String], strict_safe: StrictSafe) -> Result<serde_json::Value, Stop> {
     let mut commands = args::parse_outputs(args)?;
     match commands.pop() {
-        Some(command) if commands.is_empty() => run_command(
-            command,
-            strict_safe,
-            None,
-            None,
-            None,
-            false,
-            #[cfg(feature = "native-h264-encoder")]
-            None,
-        ),
+        Some(command) if commands.is_empty() => {
+            let filtered = command.aac_filter;
+            run_command(
+                command,
+                strict_safe,
+                None,
+                None,
+                None,
+                false,
+                #[cfg(feature = "native-h264-encoder")]
+                None,
+            )
+            .map_err(|stop| filtered_join(filtered, stop))
+        }
         Some(command) => {
             commands.push(command);
             several::run(commands, strict_safe)
@@ -357,15 +362,39 @@ pub fn run_attempt(
     strict_safe: StrictSafe,
     attempt: native_h264::EncodeAttempt,
 ) -> Result<serde_json::Value, Stop> {
-    run_command(
-        args::parse(args)?,
+    let command = args::parse(args)?;
+    let filtered = command.aac_filter;
+    run_command(command, strict_safe, None, None, None, false, Some(attempt))
+        .map_err(|stop| filtered_join(filtered, stop))
+}
+
+/// Runs `args` with CoreAV's own Opus encoder preferred to libopus
+/// (`docs/design/opus-encoder.md`, "Selection"). `None` for a command that
+/// [`run`] is to take as it is: in strict-safe mode, or without an encode of
+/// a file.
+#[cfg(feature = "native-opus-encoder")]
+pub fn run_native_opus(
+    args: &[String],
+    strict_safe: StrictSafe,
+) -> Option<Result<serde_json::Value, Stop>> {
+    if strict_safe.on() || !matches!(args::summary(args), Ok(None)) {
+        return None;
+    }
+    let mut command = args::parse(args).ok()?;
+    if args::stdin(&command.input) {
+        return None;
+    }
+    command.native_opus = true;
+    Some(run_command(
+        command,
         strict_safe,
         None,
         None,
         None,
         false,
-        Some(attempt),
-    )
+        #[cfg(feature = "native-h264-encoder")]
+        None,
+    ))
 }
 
 /// Runs a parsed pipe command from its privately spooled encoded input.
@@ -437,6 +466,7 @@ fn run_with_input(
     spooled: Option<&std::fs::File>,
 ) -> Result<serde_json::Value, Stop> {
     let command = args::parse(args)?;
+    let filtered = command.aac_filter;
     run_command(
         command,
         strict_safe,
@@ -447,6 +477,26 @@ fn run_with_input(
         #[cfg(feature = "native-h264-encoder")]
         None,
     )
+    .map_err(|stop| filtered_join(filtered, stop))
+}
+
+/// A failed join with `aac_adtstoasc`, as a refusal: FFmpeg can still write a
+/// file from a list of several containers, or one with files it cannot read.
+fn filtered_join(filtered: bool, stop: Stop) -> Stop {
+    let failure = match stop {
+        Stop::Failed(failure) if filtered => failure,
+        stop => return stop,
+    };
+    let json = failure.to_json();
+    let message = json.get("message").and_then(serde_json::Value::as_str);
+    Refusal::NotNative(NotNative::property(
+        "bitstream filters: aac_adtstoasc on a join that fails",
+        format!(
+            "not supported by coreav ffmpeg: aac_adtstoasc on a join that fails: {}",
+            message.unwrap_or_default()
+        ),
+    ))
+    .into()
 }
 
 /// Plans `command` and, unless `plan_only`, runs it.
@@ -1016,6 +1066,18 @@ pub fn plan(
                 ));
             }
         };
+        if command.aac_filter
+            && let JoinAudio::Stream(index) = audio
+            && !report.streams.get(index).is_some_and(|stream| {
+                stream.entries.iter().any(|(key, value)| {
+                    *key == "codec_name" && matches!(value, Value::Str(name) if name == "aac")
+                })
+            })
+        {
+            return Err(Refusal::not_native(
+                "bitstream filters: aac_adtstoasc on audio other than AAC",
+            ));
+        }
         return Ok(Job::Join {
             paths,
             video,
@@ -2731,6 +2793,7 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
                 placement: Placement::At(offsets.clone()),
                 compatibility: Some(coreav_isobmff_write::JoinCompatibility {
                     muxer_encoder: MUXER_ENCODER.to_owned(),
+                    aac_adtstoasc: command.aac_filter,
                 }),
             };
             let summary =
