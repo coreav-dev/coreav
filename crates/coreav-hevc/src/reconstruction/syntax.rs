@@ -1683,6 +1683,53 @@ impl Walker<'_, '_, '_> {
         let available = |cell: &Cell| {
             cell.has_samples(self.slice, mask) && (!constrained || cell.mode().is_some())
         };
+        if let (Some(column), Some(line), false) = (column, line, constrained) {
+            let whole = |cells: &[Cell], step: usize, count: usize| {
+                cells.len() > (count - 1) * step
+                    && cells.iter().step_by(step).take(count).all(available)
+            };
+            let size = BlockSize::new(side)?;
+            let count = side >> unit;
+            let far = |from: usize, end: usize| {
+                ((end.saturating_sub(from) + chroma as usize) >> chroma).min(side)
+            };
+            let left = cells(column, luma_y)?;
+            let above = cells(luma_x, line)?;
+            let corner = cells(column, line)?;
+            if whole(left, columns, count) && whole(above, 1, count) && whole(corner, 1, 1) {
+                let below = far(luma_y + (side << chroma), bottom);
+                let below = if below != 0
+                    && whole(
+                        left.get(count * columns..).unwrap_or_default(),
+                        columns,
+                        units(below),
+                    ) {
+                    below
+                } else {
+                    0
+                };
+                let beyond = far(luma_x + (side << chroma), right);
+                let beyond = if beyond != 0
+                    && whole(above.get(count..).unwrap_or_default(), 1, units(beyond))
+                {
+                    beyond
+                } else {
+                    0
+                };
+                let corner = *samples(x - 1, y - 1)?
+                    .first()
+                    .ok_or(Error::InvalidData("intra_cell_address"))?;
+                references.surround(
+                    size,
+                    (samples(x - 1, y)?, width),
+                    below,
+                    corner,
+                    samples(x, y - 1)?,
+                    beyond,
+                )?;
+                return Ok(());
+            }
+        }
         if let Some(column) = column {
             let cells = cells(column, luma_y)?;
             let rows = samples(x - 1, y)?;

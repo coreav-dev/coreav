@@ -152,6 +152,93 @@ impl IntraReferences {
         self.found(start)
     }
 
+    /// Sets every reference of a block whose left column, corner and row above are available,
+    /// with `below` more rows of the column and `beyond` more samples of the row.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Buffer`] if the column or the row is shorter.
+    #[inline]
+    pub fn surround(
+        &mut self,
+        size: crate::BlockSize,
+        (column, stride): (&[u16], usize),
+        below: usize,
+        corner: u16,
+        row: &[u16],
+        beyond: usize,
+    ) -> Result<(), Error> {
+        match size.side() {
+            4 => self.fill_around::<4>(column, stride, below, corner, row, beyond),
+            8 => self.fill_around::<8>(column, stride, below, corner, row, beyond),
+            16 => self.fill_around::<16>(column, stride, below, corner, row, beyond),
+            _ => self.fill_around::<32>(column, stride, below, corner, row, beyond),
+        }
+    }
+
+    #[inline]
+    fn fill_around<const N: usize>(
+        &mut self,
+        column: &[u16],
+        stride: usize,
+        below: usize,
+        corner: u16,
+        row: &[u16],
+        beyond: usize,
+    ) -> Result<(), Error> {
+        let (left, above) = self
+            .samples
+            .split_at_mut_checked(2 * N)
+            .ok_or(Error::Buffer)?;
+        let (after, left) = left.split_first_chunk_mut::<N>().ok_or(Error::Buffer)?;
+        let left: &mut [u16; N] = left.first_chunk_mut().ok_or(Error::Buffer)?;
+        let (first, above) = above.split_first_mut().ok_or(Error::Buffer)?;
+        let (above, right) = above.split_first_chunk_mut::<N>().ok_or(Error::Buffer)?;
+        let right: &mut [u16; N] = right.first_chunk_mut().ok_or(Error::Buffer)?;
+        if stride == 0 || (N + below - 1) * stride >= column.len() || below > N || beyond > N {
+            return Err(Error::Buffer);
+        }
+        let mut samples = column.iter().step_by(stride);
+        for (sample, &value) in left.iter_mut().rev().zip(&mut samples) {
+            *sample = value;
+        }
+        if below == N {
+            for (sample, &value) in after.iter_mut().rev().zip(samples) {
+                *sample = value;
+            }
+        } else {
+            let last = *left.first().ok_or(Error::Buffer)?;
+            after.fill(last);
+            let mut last = last;
+            for (sample, &value) in after.iter_mut().rev().zip(samples.take(below)) {
+                *sample = value;
+                last = value;
+            }
+            after.get_mut(..N - below).ok_or(Error::Buffer)?.fill(last);
+        }
+        *first = corner;
+        let (near, far) = row.split_first_chunk::<N>().ok_or(Error::Buffer)?;
+        *above = *near;
+        if beyond == N {
+            *right = *far.first_chunk().ok_or(Error::Buffer)?;
+        } else {
+            let mut last = *near.last().ok_or(Error::Buffer)?;
+            if beyond != 0 {
+                let far = far.get(..beyond).ok_or(Error::Buffer)?;
+                right
+                    .get_mut(..beyond)
+                    .ok_or(Error::Buffer)?
+                    .copy_from_slice(far);
+                last = *far.last().ok_or(Error::Buffer)?;
+            }
+            right.get_mut(beyond..).ok_or(Error::Buffer)?.fill(last);
+        }
+        self.previous = *right.last().ok_or(Error::Buffer)?;
+        self.found = true;
+        self.len = 4 * N + 1;
+        Ok(())
+    }
+
     #[inline]
     fn append(&mut self, count: usize) -> Result<&mut [u16], Error> {
         let samples = self
