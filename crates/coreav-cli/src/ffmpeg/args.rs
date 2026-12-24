@@ -38,6 +38,10 @@ pub enum Muxer {
     Ipod,
     /// `mp3` (`.mp3`): one Layer III stream.
     Mp3,
+    /// `ogg` (`.ogg`), with Opus audio.
+    Ogg,
+    /// `opus` (`.opus`): Ogg that takes only audio, Opus by default.
+    Opus,
     /// Native FLAC (`.flac`).
     Flac,
     /// `segment`, writing MP4 segments.
@@ -68,6 +72,10 @@ impl Muxer {
     /// Whether this muxer writes decoded video rather than a remux.
     pub fn frames(self) -> bool {
         matches!(self, Self::Image2 | Self::Rawvideo | Self::Yuv4mpeg)
+    }
+    /// Whether this muxer writes Ogg.
+    pub fn ogg(self) -> bool {
+        matches!(self, Self::Ogg | Self::Opus)
     }
     /// Matroska output profile, when selected.
     pub fn matroska(self) -> Option<coreav_mkv::DocType> {
@@ -1236,7 +1244,9 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
         return Err(Refusal::not_native("an input from a pipe"));
     }
     if (output == "-" || output.starts_with("pipe:"))
-        && !(stdout(output) && matches!(command.muxer, Muxer::S16le | Muxer::F32le | Muxer::Wav)
+        && !(stdout(output)
+            && (command.muxer.ogg()
+                || matches!(command.muxer, Muxer::S16le | Muxer::F32le | Muxer::Wav))
             || output == "-" && command.muxer == Muxer::Rawvideo)
     {
         return Err(Refusal::not_native("an output to a pipe"));
@@ -1279,7 +1289,10 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
         ));
     }
     if let Some(option) = audio_encoders.first()
-        && !matches!(command.muxer, Muxer::Mp3 | Muxer::Mp4 | Muxer::Ipod)
+        && !matches!(
+            command.muxer,
+            Muxer::Mp3 | Muxer::Mp4 | Muxer::Ipod | Muxer::Opus
+        )
         && !command
             .codecs
             .iter()
@@ -1322,6 +1335,7 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
         }
     } else if command.sample_rate.is_some()
         && !matches!(command.muxer, Muxer::Mp4 | Muxer::Ipod | Muxer::Mp3)
+        && !command.muxer.ogg()
         && command.muxer.matroska().is_none()
     {
         return Err(not_native(
@@ -1331,6 +1345,7 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
         ));
     } else if command.channels.is_some()
         && !matches!(command.muxer, Muxer::Mp4 | Muxer::Ipod | Muxer::Mp3)
+        && !command.muxer.ogg()
         && command.muxer.matroska().is_none()
     {
         return Err(not_native(
@@ -1498,6 +1513,8 @@ fn extension_muxer(output: &str) -> Option<Muxer> {
         "mp4" => Some(Muxer::Mp4),
         "m4a" => Some(Muxer::Ipod),
         "mp3" => Some(Muxer::Mp3),
+        "ogg" => Some(Muxer::Ogg),
+        "opus" => Some(Muxer::Opus),
         "flac" => Some(Muxer::Flac),
         "avi" => Some(Muxer::Avi),
         "wav" => Some(Muxer::Wav),
@@ -1517,6 +1534,8 @@ fn muxer(format: Option<&str>, output: &str) -> Result<Muxer, Refusal> {
         Some("mp4") => Ok(Muxer::Mp4),
         Some("ipod") => Ok(Muxer::Ipod),
         Some("mp3") => Ok(Muxer::Mp3),
+        Some("ogg") => Ok(Muxer::Ogg),
+        Some("opus") => Ok(Muxer::Opus),
         Some("flac") => Ok(Muxer::Flac),
         Some("avi") => Ok(Muxer::Avi),
         Some("wav") => Ok(Muxer::Wav),
@@ -1532,7 +1551,7 @@ fn muxer(format: Option<&str>, output: &str) -> Result<Muxer, Refusal> {
         Some(other) => Err(not_native(
             "-f",
             Some(other),
-            "coreav ffmpeg writes avi, mp4, ipod (M4A), mp3, flac, wav, s16le, f32le, image2, rawvideo, yuv4mpegpipe, matroska, webm, mpegts and segment",
+            "coreav ffmpeg writes avi, mp4, ipod (M4A), mp3, ogg, opus, flac, wav, s16le, f32le, image2, rawvideo, yuv4mpegpipe, matroska, webm, mpegts and segment",
         )),
         None => extension_muxer(output)
             .ok_or_else(|| Refusal::not_native("an unsupported output container")),

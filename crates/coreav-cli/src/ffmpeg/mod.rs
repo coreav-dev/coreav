@@ -283,7 +283,8 @@ They also encode one progressive 8-bit planar YUV video stream with
 -c:v ffv1 into .mkv, without an external encoder. Exclude other streams
 with -an, -sn and -dn or a video-only -map. No pixel conversion is added.
 They encode audio without video to AAC in MP4/M4A or MP3 with libmp3lame,
-using an operator-installed ffmpeg; -c:a libopus writes Opus in MP4.
+using an operator-installed ffmpeg; -c:a libopus writes Opus in MP4, or in
+Ogg to .ogg or .opus (-f ogg, -f opus), also to stdout. .opus selects it.
 For MP3, use a .mp3 output (or -f mp3), -b:a, or -q:a/-qscale:a 0 to 9.
 Use -vn or -map a to select audio only. Audio encoding needs no video decoder.
 
@@ -700,7 +701,7 @@ pub fn plan(
     if matches!(command.muxer, Muxer::Wav | Muxer::S16le | Muxer::Flac) {
         return pcm::plan(command, report, &selected, list.is_some());
     }
-    if !matches!(command.muxer, Muxer::Ipod | Muxer::Mp3) {
+    if !matches!(command.muxer, Muxer::Ipod | Muxer::Mp3) && !command.muxer.ogg() {
         match command.map_metadata {
             MapMetadata::Default => {}
             MapMetadata::Strip => {
@@ -866,6 +867,9 @@ pub fn plan(
         return Err(Refusal::not_native(
             "MP3 output without libmp3lame encoding",
         ));
+    }
+    if command.muxer.ogg() {
+        return Err(Refusal::not_native("Ogg output without libopus encoding"));
     }
     if (args::Encoding {
         threads: None,
@@ -1420,6 +1424,7 @@ fn codecs(command: &Command, output: &[(usize, &Stream)]) -> Vec<Option<Codec>> 
                 Some(Codec::Audio(args::AudioEncoder::Aac))
             }
             (Muxer::Mp3, StreamKind::Audio) => Some(Codec::Audio(args::AudioEncoder::Libmp3lame)),
+            (Muxer::Opus, StreamKind::Audio) => Some(Codec::Audio(args::AudioEncoder::Libopus)),
             (Muxer::Flac, StreamKind::Audio) => Some(Codec::Flac),
             (Muxer::F32le, StreamKind::Audio) => Some(Codec::PcmF32),
             (Muxer::Wav | Muxer::S16le, StreamKind::Audio) => {
@@ -1752,7 +1757,7 @@ fn select_sources(
         };
         if !matches!(
             command.muxer,
-            Muxer::Mp3 | Muxer::Wav | Muxer::S16le | Muxer::F32le
+            Muxer::Mp3 | Muxer::Opus | Muxer::Wav | Muxer::S16le | Muxer::F32le
         ) {
             selected.extend(best(StreamKind::Video, &|s| {
                 int(s, "width").saturating_mul(int(s, "height"))

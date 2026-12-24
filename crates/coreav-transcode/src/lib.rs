@@ -36,6 +36,7 @@ pub mod ffv1;
 pub mod mp3;
 #[cfg(feature = "h264-native")]
 pub mod native_h264;
+mod ogg;
 pub mod pipeline;
 pub mod rawmkv;
 pub mod scale;

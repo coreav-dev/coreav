@@ -965,8 +965,8 @@ output as a video transcode. It does not create or decode a video stream.
 The public `audio::encode` returns an opaque `EncodedAudio`; its
 `write_mp4` method writes one audio track with the encoder's sample entry,
 packets, roll groups and presentation edits. Encoding does not select a
-container. This writer supports MP4 and M4A; other containers need their
-own writer adapter.
+container. This writer supports MP4 and M4A; Ogg has its own ("Ogg Opus
+output"), and other containers need one.
 
 `coreav ffmpeg -i INPUT -vn -c:a aac OUTPUT.mp4` and
 `coreav ffmpeg -i INPUT -map a -c:a aac OUTPUT.m4a` use this path.
@@ -995,6 +995,50 @@ AAC only. `-map_metadata -1` on M4A discards source tags. Encoder-generated
 container tags, file sizes and compressed bit rates need not be identical
 to FFmpeg's, since CoreAV writes the container and decodes the source.
 Missing encoder programs and unsupported sources leave no published output.
+
+### Ogg Opus output
+
+`write_ogg` writes the same checked Opus packets as one Ogg stream (RFC
+7845, over the pages of RFC 3533). `coreav ffmpeg` selects it with `.ogg`,
+`.opus`, `-f ogg` or `-f opus`. The `opus` format takes no video and
+defaults to libopus; the `ogg` format's defaults are Theora and Vorbis,
+which CoreAV does not encode, so it needs `-c:a libopus` and no video.
+
+RFC 7845 leaves the page size, the comments and the start open. These
+follow the pinned FFmpeg, observed as a black box:
+
+- `OpusHead` and `OpusTags` each end their own page. The input sample rate
+  field is 48,000, the rate the encoder is given, whatever the source's.
+- An audio page ends with the packet that brings it to 48,000 samples, or
+  at 255 segments, where a packet can continue on the next page. The last
+  packet's page ends the stream; there is no empty page after it.
+- Granule positions count from the audio's start in the file, so delayed
+  audio keeps its delay and needs no silence. The last one is the start,
+  the pre-skip and the submitted samples together, which trims the padding
+  (RFC 7845 section 4.4).
+- Comments are the encoder's name, the source stream's tags, then the
+  file's tags whose names the stream does not have. The file's creation time
+  and encoder are left out. `track`, `disc`, `album_artist` and `comment`
+  are written as `TRACKNUMBER`, `DISCNUMBER`, `ALBUMARTIST` and
+  `DESCRIPTION`.
+
+The serial number is random, as in FFmpeg, because files joined into one
+chained stream need different ones (RFC 3533 section 4). Two runs therefore
+differ in that field and in the page checksums.
+
+Standard output is written only after the whole encode has succeeded, so a
+refusal can still go to the fallback. Its spool file is in the system's
+temporary directory. Encoded standard input is not taken: it would have to
+be read to its end first, which a live source does not have.
+
+An AAC packet that declares fewer samples than its frame, with no edit list
+that ends there, is trimmed to them (ISO/IEC 14496-12 8.6.1.2). FFmpeg
+encodes the whole frame, so its output is longer by the difference.
+
+`ffmpeg_ogg` compares complete files with the pinned FFmpeg: headers,
+comments, page flags and granule positions, packet counts and every
+`ffprobe` stream and format field except the writer's name and the sizes.
+Packet bytes are not compared, because the two builds of libopus can differ.
 
 ### Audio-only output bars
 
