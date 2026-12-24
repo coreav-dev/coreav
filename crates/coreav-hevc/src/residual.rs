@@ -245,6 +245,8 @@ fn decode_block(
         .get_mut(..side * side)
         .ok_or(Error::InvalidData("residual_output"))?;
     output.fill(0);
+    core::hint::black_box(&mut *output);
+    output.fill(0);
     let transform_skip =
         if block.transform_skip_enabled && !block.transquant_bypass && block.log2_size == 2 {
             decision(bins, &mut contexts.transform_skip, block.component.chroma())?
