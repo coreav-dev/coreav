@@ -292,6 +292,7 @@ impl<'a, T> BlockMut<'a, T> {
         self.size
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn put(&mut self, x: usize, y: usize, value: T) -> Result<(), Error> {
         *self
             .data
@@ -310,6 +311,15 @@ pub fn samples_fit(depth: BitDepth, samples: &[u16]) -> bool {
         return source.map_or(samples.is_empty(), |source| !vector.exceeds(source, depth));
     }
     !exceeds(samples, depth.max_sample())
+}
+
+/// Whether a kernel refuses `samples` because one is above `max`.
+///
+/// Only builds with debug assertions look. Every kernel keeps samples that fit the depth within
+/// it. One that does not fit can only change output values or make a later step return an error:
+/// no kernel derives an address or a length from a sample.
+pub(crate) fn refuses(samples: &[u16], max: u16) -> bool {
+    cfg!(debug_assertions) && exceeds(samples, max)
 }
 
 pub(crate) fn exceeds(samples: &[u16], max: u16) -> bool {

@@ -1,5 +1,7 @@
 # Native S16 PCM in MP4
 
+This note covers MP4 output with audio alone. PCM beside a video encoded with libx264 is in [transcode.md](transcode.md), "PCM in MP4".
+
 ## Scope
 
 Add native audio-only S16 PCM output in MP4 using the existing registered decoder and conversion plans. Initially admit regular-file output, explicit `-vn`, one selected audio stream, mono 48 kHz input and output, unchanged channel count and rate, effective `pcm_s16le` and a nonempty 32-bit `mdat` extent. Keep decoder feature gates and numerical contracts unchanged. AAC remains opt-in and decode-tolerance output, never exact-output evidence. Default builds and licenses do not change.

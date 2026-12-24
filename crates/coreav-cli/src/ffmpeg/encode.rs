@@ -7,11 +7,12 @@
 use std::path::{Path, PathBuf};
 
 use coreav_frame::Rect;
-use coreav_isobmff::{BufferedSource, FileSource, Rational};
+use coreav_isobmff::{BufferedSource, FileSource, Parsed, Rational, Source, parse_box_header};
 use coreav_thumbnail::ThumbnailOptions;
 use coreav_transcode::PixelFormat;
 use coreav_transcode::aac;
 use coreav_transcode::encoder::{MAX_BITRATE, MAX_THREADS, PRESETS};
+use coreav_transcode::mp3;
 use coreav_worker::opus::{MAX_BITRATE as MAX_OPUS_BITRATE, MIN_BITRATE};
 
 use super::args::{AudioEncoder, Codec, Command, Encoding};
@@ -66,6 +67,24 @@ pub(super) fn bits(text: &str) -> Option<u128> {
     let digits: u128 = format!("{whole}{fraction}").parse().ok()?;
     let ten = 10u128.checked_pow(u32::try_from(fraction.len()).ok()?)?;
     Some(digits.checked_mul(scale)? / ten)
+}
+
+/// The MP3 rate control of `-q:a` (`quality`), or else of `-b:a`.
+pub(super) fn mp3_mode(quality: Option<&str>, bitrate: Option<u32>) -> Result<mp3::Mode, Refusal> {
+    let Some(text) = quality else {
+        return Ok(mp3::Mode::Constant(bitrate));
+    };
+    text.parse::<f32>()
+        .ok()
+        .filter(|q| (0.0..=9.0).contains(q))
+        .map(mp3::Mode::Quality)
+        .ok_or_else(|| {
+            Refusal::NotNative(NotNative::option(
+                "-q:a",
+                Some(text),
+                "an MP3 quality outside the native numeric range 0 to 9",
+            ))
+        })
 }
 
 /// Checks explicitly named encoders before reading the input.
@@ -147,13 +166,16 @@ pub fn request(
         audio_quality,
         video_quality: _,
     } = &command.encoding;
-    if audio_quality.is_some() {
+    if audio_quality.is_some() && *audio_encoder != Some(AudioEncoder::Libmp3lame) {
         return Err(Refusal::not_native(
             "audio quality options beside video encoding",
         ));
     }
-    let (opus, aac) = match (audio_encoder, audio.as_slice()) {
-        (None, _) => (None, None),
+    let mut opus = None;
+    let mut aac = None;
+    let mut mp3 = None;
+    match (audio_encoder, audio.as_slice()) {
+        (None, _) => {}
         (Some(encoder), [stream]) => {
             let stream = Some(*stream);
             let (range, why) = match encoder {
@@ -165,22 +187,27 @@ pub fn request(
                     aac::MIN_BITRATE..=aac::MAX_BITRATE,
                     "the AAC bit rate must be from 16k to 512k bits a second",
                 ),
-                AudioEncoder::Libmp3lame => {
-                    return Err(Refusal::not_native("MP3 encoding beside video"));
-                }
+                AudioEncoder::Libmp3lame => (
+                    mp3::MIN_BITRATE..=mp3::MAX_BITRATE,
+                    "the MP3 bit rate must be from 8k to 320k bits a second",
+                ),
             };
             let bitrate = match audio_bitrate {
                 None => None,
                 Some(text) => match bits(text).and_then(|b| u32::try_from(b).ok()) {
-                    Some(b) if range.contains(&b) => Some(b),
+                    // `-q:a` decides, and the bit rate is not used.
+                    Some(b) if audio_quality.is_some() || range.contains(&b) => Some(b),
                     _ => return Err(refused("-b:a", text, why)),
                 },
             };
             match encoder {
-                AudioEncoder::Libopus => (Some(transcode::OpusRequest { stream, bitrate }), None),
-                AudioEncoder::Aac => (None, Some(transcode::AacRequest { stream, bitrate })),
+                AudioEncoder::Libopus => opus = Some(transcode::OpusRequest { stream, bitrate }),
+                AudioEncoder::Aac => aac = Some(transcode::AacRequest { stream, bitrate }),
                 AudioEncoder::Libmp3lame => {
-                    return Err(Refusal::not_native("MP3 encoding beside video"));
+                    mp3 = Some(mp3::Mp3Audio {
+                        stream,
+                        mode: mp3_mode(audio_quality.as_deref(), bitrate)?,
+                    });
                 }
             }
         }
@@ -188,10 +215,10 @@ pub fn request(
             return Err(Refusal::not_native(match encoder {
                 AudioEncoder::Libopus => "encoding other than one audio stream with libopus",
                 AudioEncoder::Aac => "encoding other than one audio stream with aac",
-                AudioEncoder::Libmp3lame => "MP3 encoding beside video",
+                AudioEncoder::Libmp3lame => "encoding other than one audio stream with libmp3lame",
             }));
         }
-    };
+    }
     if let (Some(_), Some(rate)) = (crf, bitrate) {
         return Err(refused(
             "-b:v",
@@ -316,6 +343,8 @@ pub fn request(
         left_out_covers: left_out_covers.clone(),
         opus,
         aac,
+        mp3,
+        pcm: None,
         aac_mp4_tail: true,
         limit: match (command.frames.limit, command.duration) {
             (Some(frames), _) => Some(coreav_transcode::OutputLimit::Frames(frames)),
@@ -329,7 +358,7 @@ pub fn request(
             )),
             (None, None) => None,
         },
-        copied_audio_bit_rate: audio_encoder.is_none().then(|| {
+        copied_audio_bit_rate: (audio_encoder.is_none() && job.pcm.is_none()).then(|| {
             audio_bitrate
                 .as_deref()
                 .and_then(bits)
@@ -484,6 +513,51 @@ pub(super) fn check_container(
     }
 }
 
+/// The boxes from which the pinned `ffmpeg` takes a stereo or spherical
+/// layout, wherever in the file they are, and the compressed movie box, which
+/// would hide them.
+const LAYOUT_BOXES: [&[u8; 4]; 6] = [b"st3d", b"sv3d", b"uuid", b"vexu", b"hfov", b"cmov"];
+
+/// Whether an MP4 file names one of [`LAYOUT_BOXES`] anywhere outside its
+/// media data, holds more there than a movie box may, or cannot be read.
+/// Matroska states the layout in the track.
+fn may_be_spherical<S: Source>(source: &mut S, container: coreav_thumbnail::Container) -> bool {
+    if container != coreav_thumbnail::Container::Mp4 {
+        return false;
+    }
+    let mut plain = || -> Option<bool> {
+        let len = source.len().ok()?;
+        let mut left = coreav_isobmff::Limits::default().max_movie_bytes;
+        let mut at = 0u64;
+        while at < len {
+            let room = len.checked_sub(at)?;
+            let mut bytes = vec![0; usize::try_from(room.min(32)).ok()?];
+            source.read_exact_at(at, &mut bytes).ok()?;
+            let Ok(Parsed::Done(header)) = parse_box_header(&bytes, at, room) else {
+                return None;
+            };
+            let end = header.end();
+            let size = match &header.kind.0 {
+                b"mdat" => header.payload_offset(),
+                _ => end,
+            }
+            .checked_sub(at)?;
+            left = left.checked_sub(size.max(32))?;
+            bytes.resize(usize::try_from(size).ok()?, 0);
+            source.read_exact_at(at, &mut bytes).ok()?;
+            if bytes
+                .windows(4)
+                .any(|word| LAYOUT_BOXES.iter().any(|kind| word == *kind))
+            {
+                return Some(false);
+            }
+            at = end;
+        }
+        Some(true)
+    };
+    plain() != Some(true)
+}
+
 /// Whether `pts`, sorted, are evenly spaced: one interval above zero
 /// between every two. A repeated time is not: `ffmpeg` cannot keep both
 /// frames at a constant rate, where the pipeline moves the second one on.
@@ -555,6 +629,16 @@ fn check_source(
         )
         .into());
     }
+    if command.experimental {
+        let mut source = BufferedSource::new(FileSource::open(input).map_err(WriteFailure::from)?);
+        if stream.may_pack_views(&mut source) || may_be_spherical(&mut source, stream.container) {
+            return Err(Refusal::not_native(
+                "-strict on a video that may be stereo or spherical \
+                 (ffmpeg would then write the layout)",
+            )
+            .into());
+        }
+    }
     if reordered
         && !command.encoding.passthrough
         && stream.packets.iter().all(|p| p.dts == Some(p.pts))
@@ -582,7 +666,8 @@ fn check_source(
 }
 
 /// Encodes `video` and copies `audio` into the command's MP4 output, or
-/// encodes the one audio stream with libopus or aac (`audio_encoder`).
+/// encodes the one audio stream with libopus, aac or libmp3lame
+/// (`audio_encoder`), or decodes it to PCM (`pcm`).
 pub fn write(
     command: &Command,
     job: &TranscodeJob,
@@ -625,7 +710,7 @@ pub(super) fn write_inner(
     #[cfg(not(feature = "input-capture"))]
     let _ = capture;
     let input = Path::new(&command.input);
-    let copied = if job.audio_encoder.is_some() {
+    let copied = if job.audio_encoder.is_some() || job.pcm.is_some() {
         &[][..]
     } else {
         &job.audio[..]
@@ -635,6 +720,14 @@ pub(super) fn write_inner(
         .map_err(|_| Refusal::not_native("encoding without the path of the running program"))?;
     let path = PathBuf::from(&command.output);
     let force = super::check_output(command, &path)?;
+    let request = Request {
+        pcm: job
+            .pcm
+            .as_ref()
+            .map(|plan| super::raw_audio::spool(command, plan, &path))
+            .transpose()?,
+        ..request
+    };
     output::to_file(&path, force, |out| {
         let file = FileSource::open(input).map_err(WriteFailure::from)?;
         transcode::make(&request, Some(&this), BufferedSource::new(file), &path, out)
@@ -693,6 +786,39 @@ mod tests {
 
     use super::*;
     use crate::test_isobmff::{aac_entry, audio_entry, av_movie_with};
+
+    #[test]
+    fn layout_boxes_are_found_outside_the_media_data() {
+        use coreav_thumbnail::Container;
+        let atom = |kind: &[u8; 4], body: &[u8]| {
+            let size = u32::try_from(body.len() + 8).unwrap();
+            [&size.to_be_bytes()[..], kind, body].concat()
+        };
+        let refused = |parts: &[Vec<u8>]| {
+            let bytes = parts.concat();
+            may_be_spherical(
+                &mut coreav_isobmff::SliceSource::new(&bytes),
+                Container::Mp4,
+            )
+        };
+        let (ftyp, mdat) = (atom(b"ftyp", b"isom"), atom(b"mdat", b"uuid st3d"));
+        let moov = |body: &[u8]| atom(b"moov", &atom(b"udta", body));
+        assert!(!refused(&[ftyp.clone(), mdat.clone(), moov(b"")]));
+        for kind in LAYOUT_BOXES {
+            let extra = atom(kind, b"");
+            assert!(refused(&[
+                ftyp.clone(),
+                moov(b""),
+                mdat.clone(),
+                extra.clone()
+            ]));
+            assert!(refused(&[ftyp.clone(), moov(&extra), mdat.clone()]));
+            assert!(refused(&[ftyp.clone(), moov(b""), atom(b"free", &extra)]));
+        }
+        assert!(refused(&[ftyp.clone(), moov(b""), vec![0, 0, 1, 0]]));
+        let most = usize::try_from(coreav_isobmff::Limits::default().max_movie_bytes).unwrap();
+        assert!(refused(&[ftyp, moov(b""), atom(b"free", &vec![0; most])]));
+    }
 
     fn geometry(options: &[&str]) -> Result<Request, Refusal> {
         let mut line = vec!["-i", "in.mp4", "-an", "-c:v", "libx264"];
@@ -895,6 +1021,7 @@ mod tests {
             video: 0,
             audio: vec![1],
             audio_encoder: Some(audio_encoder),
+            pcm: None,
             reordered: false,
             left_out_covers: Vec::new(),
         }

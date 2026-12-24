@@ -1200,6 +1200,8 @@ fn run_transcode(
             stream: None,
             bitrate: args.audio_bitrate.map(|k| k * 1000),
         }),
+        mp3: None,
+        pcm: None,
         aac_mp4_tail: false,
         limit: None,
         copied_audio_bit_rate: None,

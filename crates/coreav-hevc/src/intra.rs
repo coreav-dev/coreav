@@ -68,10 +68,12 @@ pub struct IntraStats {
     /// Eligible intra deblocking edge segments per component.
     pub deblock_edges: [u64; 3],
     /// Samples changed by the deblocking passes per component.
+    /// Counted only with debug assertions; otherwise zero.
     pub deblock_changed_samples: [u64; 3],
     /// CTBs with a decoded nonzero SAO type per component.
     pub sao_blocks: [u64; 3],
     /// Samples changed by SAO per component.
+    /// Counted only with debug assertions; otherwise zero.
     pub sao_changed_samples: [u64; 3],
     /// CTUs whose SAO parameters were merged from an available neighbour.
     pub sao_merges: u64,

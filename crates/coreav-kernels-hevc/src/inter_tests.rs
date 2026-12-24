@@ -1731,3 +1731,68 @@ fn fused_bi_prediction_clips_sums_that_leave_sixteen_bits() {
         }
     }
 }
+
+#[cfg(all(not(feature = "scalar"), target_arch = "x86_64", target_os = "linux"))]
+#[test]
+fn references_above_the_depth_stay_inside_exact_extents() {
+    use crate::simd::fence::Fence;
+
+    let mut fences = [Fence::new(), Fence::new(), Fence::new()];
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut below = |limit: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % limit as u64) as usize
+    };
+    for case in 0..3000 {
+        let bits = [8, 10][case % 2];
+        let depth = BitDepth::new(bits).unwrap();
+        let (component, sides) = [
+            (Component::Luma, [4, 8, 16, 24]),
+            (Component::Chroma, [2, 4, 8, 12]),
+        ][below(2)];
+        let [width, height] = [(); 2].map(|()| sides[below(4)]);
+        let [source_width, source_height] = [width, height].map(|side| side + 1 + below(9));
+        let source: Vec<u16> = (0..source_width * source_height)
+            .map(|_| below(1 << 16) as u16)
+            .collect();
+        let against_start = below(2) == 0;
+        let [first, second, third] = &mut fences;
+        let held = first.hold(&source, against_start);
+        let held = RefPlane::new(held, source_width, source_width, source_height)
+            .unwrap()
+            .checked_for(depth);
+        let mut request = || InterPrediction {
+            depth,
+            component,
+            x: below(source_width),
+            y: below(source_height),
+            motion: MotionVector {
+                x: below(200) as i16 - 100,
+                y: below(200) as i16 - 100,
+            },
+        };
+        let requests = [request(), request()];
+        let stride = width + below(4);
+        let output = vec![0xabcd; (height - 1) * stride + width];
+        let samples = second.hold(&output, against_start);
+        let (mut one, mut two) = (vec![0; width * height], vec![0; width * height]);
+        let mut rows = [0; 512];
+        let target = RectMut::new(samples, stride, width, height).unwrap();
+        predict_inter_uni(requests[0], held, target, &mut one, &mut rows).unwrap();
+        let both = third.hold(&output, against_start);
+        let target = RectMut::new(both, stride, width, height).unwrap();
+        let size = [width, height];
+        let predicted =
+            predict_inter_first(requests[0], held, size, &mut one, &mut rows).and_then(|first| {
+                predict_inter_second(requests[1], held, first, target, &mut two, &mut rows)
+            });
+        assert!(matches!(predicted, Ok(()) | Err(Error::Sample)), "{case}");
+        for written in [&*samples, &*both] {
+            for row in written.chunks(stride) {
+                assert!(row.iter().skip(width).all(|&v| v == 0xabcd), "{case}");
+            }
+        }
+    }
+}

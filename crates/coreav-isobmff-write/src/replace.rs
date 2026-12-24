@@ -6,7 +6,7 @@
 
 use coreav_isobmff::{Error, FourCc, LimitKind, Limits, Source};
 
-use crate::mux::{Edit, RawBox};
+use crate::mux::{Edit, Muxer, RawBox, Sample};
 
 /// One sample of a [`Replacement`], in decode order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,6 +93,7 @@ pub(crate) enum EntryCodec {
     Vp9,
     Opus,
     Aac,
+    Pcm,
 }
 
 impl EntryCodec {
@@ -104,6 +105,7 @@ impl EntryCodec {
             Self::Vp9 => coreav_isobmff::Codec::Vp9,
             Self::Opus => coreav_isobmff::Codec::Opus,
             Self::Aac => coreav_isobmff::Codec::Aac,
+            Self::Pcm => coreav_isobmff::Codec::Pcm,
         }
     }
 
@@ -115,6 +117,7 @@ impl EntryCodec {
             Self::Vp9 => coreav_mkv::Codec::Vp9,
             Self::Opus => coreav_mkv::Codec::Opus,
             Self::Aac => coreav_mkv::Codec::Aac,
+            Self::Pcm => coreav_mkv::Codec::Pcm,
         }
     }
 }
@@ -267,23 +270,23 @@ pub struct AudioSample {
     pub duration: u32,
 }
 
-/// Samples for an MP4 audio track. For AAC, `aac_end` is the media end
+/// Samples for an MP4 audio track. For AAC and MP3, `mp4a_end` is the media end
 /// (`priming + presented`); a partially presented final sample ends there.
 /// Wholly padded final samples and other codecs (`None`) keep their durations.
 pub fn mp4_audio_samples(
     samples: &[AudioSample],
-    mut aac_end: Option<u64>,
+    mut mp4a_end: Option<u64>,
 ) -> impl Iterator<Item = AudioSample> + '_ {
     samples.iter().enumerate().map(move |(index, sample)| {
         let duration = if index + 1 == samples.len() {
-            aac_end
+            mp4a_end
                 .and_then(|end| u32::try_from(end).ok())
                 .filter(|&end| end > 0 && end <= sample.duration)
                 .unwrap_or(sample.duration)
         } else {
             sample.duration
         };
-        aac_end = aac_end.and_then(|end| end.checked_sub(u64::from(sample.duration)));
+        mp4a_end = mp4a_end.and_then(|end| end.checked_sub(u64::from(sample.duration)));
         AudioSample {
             duration,
             ..*sample
@@ -294,7 +297,13 @@ pub fn mp4_audio_samples(
 /// Samples that replace one audio stream of a remuxed source: an encoded
 /// stream on a timeline of its own (Opus in ISOBMFF, opus-codec.org
 /// "Encapsulation of Opus in ISO Base Media File Format", 4.3 and 4.4; AAC
-/// in `mp4a`, ISO/IEC 14496-14 and 14496-3 1.6).
+/// or MP3 in `mp4a`, ISO/IEC 14496-14 and 14496-3 1.6; PCM in `ipcm`,
+/// ISO/IEC 23003-5).
+///
+/// With an `ipcm` entry each of `samples` is a run of PCM frames, as many as
+/// its `duration`, and every frame is an MP4 sample of its own. The runs
+/// last the same except the last, which may be shorter, and a chunk holds
+/// whole runs.
 ///
 /// The output track keeps the source track's place in the track order and
 /// its language and flags (MP4 sources also keep its volume and
@@ -307,14 +316,14 @@ pub fn mp4_audio_samples(
 /// `roll` sample group (ISO/IEC 14496-12 10.1, `AudioRollRecoveryEntry`)
 /// of `roll` samples: every sample needs the `roll` before it decoded
 /// first, and the first `roll` samples, which have fewer before them, are
-/// left out of the group.
+/// left out of the group. A `roll` of 0 writes no group.
 #[derive(Clone, Copy, Debug)]
 pub struct AudioReplacement<'a, R> {
     /// The source stream replaced: its position among all tracks of the
     /// source, which must be an audio stream.
     pub stream_index: usize,
     /// One complete sample entry box, header included, for example from
-    /// [`crate::mux::audio_sample_entry`]. Its type must be `Opus` or `mp4a`, and it
+    /// [`crate::mux::audio_sample_entry`]. Its type must be `Opus`, `mp4a` or `ipcm`, and it
     /// must be an audio sample entry (ISO/IEC 14496-12 12.2.3) with data
     /// reference index 1; its contents are written as given.
     pub sample_entry: &'a [u8],
@@ -330,11 +339,12 @@ pub struct AudioReplacement<'a, R> {
     /// Media ticks presented from `priming` on; at least 1, and at most
     /// what the samples hold after `priming`.
     pub presented: u64,
-    /// Shorten a partially presented final AAC sample in MP4 to the media
+    /// Shorten a partially presented final AAC or MP3 sample in MP4 to the media
     /// end. Other codecs and Matroska output keep the supplied durations.
     pub aac_mp4_tail: bool,
     /// The samples a decoder must decode before any one it starts at, at
-    /// most 32,767: the `roll` group's distance (written negative).
+    /// most 32,767: the `roll` group's distance (written negative), or 0
+    /// for no group.
     pub roll: u16,
     /// The samples' bytes back to back from offset 0. Bytes after the last
     /// sample are ignored.
@@ -342,8 +352,8 @@ pub struct AudioReplacement<'a, R> {
 }
 
 /// Checks an audio replacement against itself, its data and `limits`,
-/// before anything is written: a sample entry of type `Opus` or `mp4a` that is one
-/// audio sample entry box with data reference 1, a timescale, at least one
+/// before anything is written: a sample entry of type `Opus`, `mp4a` or `ipcm`
+/// that is one audio sample entry box with data reference 1, a timescale, at least one
 /// sample, durations of at least 1, a presentation of at least one tick
 /// within the samples, a roll distance that fits, and every sample's bytes
 /// within the data. Returns the codec of the sample entry.
@@ -368,9 +378,10 @@ pub(crate) fn validate_audio<R: Source>(
     let codec = match entry.get(4..8) {
         Some(b"Opus") => EntryCodec::Opus,
         Some(b"mp4a") => EntryCodec::Aac,
+        Some(b"ipcm") => EntryCodec::Pcm,
         _ => {
             return Err(unsupported(
-                "the audio replacement's sample entry is not Opus or mp4a",
+                "the audio replacement's sample entry is not Opus, mp4a or ipcm",
             ));
         }
     };
@@ -399,10 +410,22 @@ pub(crate) fn validate_audio<R: Source>(
             "the audio replacement's roll distance is above 32767",
         ));
     }
+    let run = samples.first().copied().unwrap_or(AudioSample {
+        size: 0,
+        duration: 0,
+    });
     let (mut bytes, mut ticks) = (0u64, 0u64);
-    for sample in samples {
+    for (index, sample) in samples.iter().enumerate() {
         if sample.duration == 0 {
             return Err(unsupported("a replacement sample lasts 0"));
+        }
+        if codec == EntryCodec::Pcm
+            && (sample.duration > run.duration
+                || sample.duration < run.duration && index + 1 != samples.len()
+                || pcm_frame(sample).is_none()
+                || pcm_frame(sample) != pcm_frame(&run))
+        {
+            return Err(unsupported("PCM runs of unequal frames or lengths"));
         }
         if u64::from(sample.size) > limits.max_packet_bytes {
             return Err(Error::LimitExceeded {
@@ -435,6 +458,50 @@ pub(crate) fn validate_audio<R: Source>(
         ));
     }
     Ok(codec)
+}
+
+/// The bytes of one frame of a run of PCM frames, when they are whole.
+fn pcm_frame(run: &AudioSample) -> Option<u32> {
+    (run.size.checked_rem(run.duration) == Some(0))
+        .then(|| run.size / run.duration)
+        .filter(|bytes| *bytes > 0)
+}
+
+/// Pass 1 for an audio replacement: pushes its MP4 samples, every one a sync
+/// sample, to `track`.
+pub(crate) fn list_audio<R>(
+    muxer: &mut Muxer,
+    track: usize,
+    audio: &AudioReplacement<'_, R>,
+) -> Result<(), Error> {
+    let kind = audio.sample_entry.get(4..8);
+    let pcm = kind == Some(b"ipcm");
+    if let Some(run) = audio.samples.first().filter(|_| pcm) {
+        let bytes = pcm_frame(run).ok_or(Error::Unsupported {
+            reason: "PCM runs that do not hold whole frames",
+        })?;
+        muxer.pcm_frames(track, bytes, run.duration)?;
+    }
+    let mp4a_end = (audio.aac_mp4_tail && kind == Some(b"mp4a"))
+        .then(|| u64::from(audio.priming) + audio.presented);
+    for sample in mp4_audio_samples(audio.samples, mp4a_end) {
+        let (count, size, duration) = match pcm_frame(&sample).filter(|_| pcm) {
+            Some(frame) => (sample.duration, frame, 1),
+            None => (1, sample.size, sample.duration),
+        };
+        for _ in 0..count {
+            muxer.push_sample(
+                track,
+                Sample {
+                    size,
+                    duration,
+                    sync: true,
+                    composition_offset: 0,
+                },
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// The audio replacement's edit list in `movie_timescale` ticks, each
@@ -495,8 +562,12 @@ pub(crate) fn roll_boxes_all(samples: u32, roll: u16) -> Vec<RawBox> {
 /// The audio replacement's `roll` sample group (ISO/IEC 14496-12 8.9.3
 /// and 8.9.2): a version 1 description of one `AudioRollRecoveryEntry`,
 /// and the first `roll` of `samples` samples outside the group, every
-/// later one in it.
+/// later one in it. No boxes for a `roll` of 0, which the entry reserves
+/// (10.1.1.3).
 pub fn roll_boxes(samples: u32, roll: u16) -> Vec<RawBox> {
+    if roll == 0 {
+        return Vec::new();
+    }
     let distance = i16::try_from(roll).unwrap_or(i16::MAX);
     let mut sgpd = vec![1, 0, 0, 0];
     sgpd.extend_from_slice(b"roll");

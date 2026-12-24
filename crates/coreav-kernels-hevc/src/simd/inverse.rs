@@ -57,29 +57,37 @@ static BUTTERFLY_DCT_16: Butterfly = butterfly(&DCT_16);
 static BUTTERFLY_DCT_32: Butterfly = butterfly(&DCT_32);
 
 impl Avx2 {
-    pub(crate) fn inverse_4(
+    pub(crate) fn reconstruct_4(
         self,
         dst: bool,
         quantizer: Quantizer,
         coefficients: Block<'_, i16>,
         scaling: &[u8],
-        output: BlockMut<'_, i32>,
+        samples: BlockMut<'_, u16>,
+        max: u16,
     ) -> Result<(), Error> {
-        if coefficients.size.side() != 4 || output.size.side() != 4 {
+        if coefficients.size.side() != 4 || samples.size.side() != 4 {
             return Err(Error::BlockSize);
         }
         let factors = scaling.first_chunk::<16>().ok_or(Error::Buffer)?;
         let table = if dst { &PAIRS_DST_4 } else { &PAIRS_DCT_4 };
-        unsafe { transform_4(quantizer, coefficients, factors, table, output) };
+        if cfg!(debug_assertions) && unsafe { out_of_range(&samples, max) } {
+            return Err(Error::Sample);
+        }
+        unsafe {
+            let rows = transform_rows_4(quantizer, coefficients, factors, table);
+            add_rows_4(rows, samples, max);
+        }
         Ok(())
     }
 
-    pub(crate) fn inverse<const N: usize>(
+    pub(crate) fn reconstruct<const N: usize>(
         self,
         quantizer: Quantizer,
         coefficients: Block<'_, i16>,
         scaling: &[u8],
-        output: BlockMut<'_, i32>,
+        samples: BlockMut<'_, u16>,
+        max: u16,
     ) -> Result<(), Error> {
         let (pairs, butterfly) = match N {
             8 => (&PAIRS_DCT_8, &BUTTERFLY_DCT_8),
@@ -87,71 +95,31 @@ impl Avx2 {
             32 => (&PAIRS_DCT_32, &BUTTERFLY_DCT_32),
             _ => return Err(Error::BlockSize),
         };
-        if coefficients.size.side() != N || output.size.side() != N || scaling.len() < N * N {
+        if coefficients.size.side() != N || samples.size.side() != N || scaling.len() < N * N {
             return Err(Error::BlockSize);
+        }
+        if cfg!(debug_assertions) && unsafe { out_of_range(&samples, max) } {
+            return Err(Error::Sample);
         }
         let mut scaled = [[0; N]; N];
-        let mut intermediate = [[0; N]; N];
         let (rows, columns) = unsafe { dequantize(quantizer, coefficients, scaling, &mut scaled) };
+        if rows == 0 {
+            return Ok(());
+        }
+        if (rows, columns) == (1, 1) {
+            let dc = scaled.first().and_then(|row| row.first()).copied();
+            let first = (64 * i32::from(dc.unwrap_or(0)) + 64) >> 7;
+            let value = (64 * first + (1 << (quantizer.shift - 1))) >> quantizer.shift;
+            unsafe { add_constant::<N>(value, samples, max) };
+            return Ok(());
+        }
+        let mut intermediate = [[0; N]; N];
         unsafe {
             vertical(&scaled, rows, columns, butterfly, &mut intermediate);
-            horizontal(&intermediate, columns, pairs, quantizer.shift, output);
+            horizontal_add(&intermediate, columns, pairs, quantizer.shift, samples, max);
         }
         Ok(())
     }
-
-    pub(crate) fn add_residual(
-        self,
-        prediction: Block<'_, u16>,
-        residual: Block<'_, i32>,
-        output: BlockMut<'_, u16>,
-        max: u16,
-    ) -> Result<(), Error> {
-        let n = prediction.size.side();
-        if residual.size.side() != n || output.size.side() != n {
-            return Err(Error::BlockSize);
-        }
-        if exceeds(prediction, max)? {
-            return Err(Error::Sample);
-        }
-        unsafe { add(Some(prediction), residual, output, max) };
-        Ok(())
-    }
-
-    pub(crate) fn add_residual_in_place(
-        self,
-        residual: Block<'_, i32>,
-        samples: BlockMut<'_, u16>,
-        max: u16,
-    ) -> Result<(), Error> {
-        if residual.size.side() != samples.size.side() {
-            return Err(Error::BlockSize);
-        }
-        let current = Block {
-            data: &*samples.data,
-            stride: samples.stride,
-            size: samples.size,
-        };
-        if exceeds(current, max)? {
-            return Err(Error::Sample);
-        }
-        unsafe { add(None, residual, samples, max) };
-        Ok(())
-    }
-}
-
-fn exceeds(block: Block<'_, u16>, max: u16) -> Result<bool, Error> {
-    let n = block.size.side();
-    for y in 0..n {
-        let row = block
-            .data
-            .get(y * block.stride..y * block.stride + n)
-            .ok_or(Error::Buffer)?;
-        if crate::domain::exceeds(row, max) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 #[inline]
@@ -304,19 +272,83 @@ unsafe fn vertical<const N: usize>(
     }
 }
 
+/// Whether an active sample exceeds `max`.
 #[target_feature(enable = "avx2")]
-unsafe fn horizontal<const N: usize>(
+unsafe fn out_of_range(samples: &BlockMut<'_, u16>, max: u16) -> bool {
+    let n = samples.size.side();
+    let mut any = _mm256_setzero_si256();
+    for y in 0..n {
+        let row = unsafe { samples.data.as_ptr().add(y * samples.stride) };
+        match n {
+            4 => {
+                let values = unsafe { _mm_loadl_epi64(row.cast()) };
+                any = _mm256_or_si256(any, _mm256_zextsi128_si256(values));
+            }
+            8 => {
+                let values = unsafe { _mm_loadu_si128(row.cast()) };
+                any = _mm256_or_si256(any, _mm256_zextsi128_si256(values));
+            }
+            _ => {
+                for x in (0..n).step_by(16) {
+                    let values = unsafe { _mm256_loadu_si256(row.add(x).cast()) };
+                    any = _mm256_or_si256(any, values);
+                }
+            }
+        }
+    }
+    _mm256_testz_si256(any, _mm256_set1_epi16(!max as i16)) == 0
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+fn clip_add(samples: __m256i, residual: __m256i, top: __m256i) -> __m256i {
+    let sum = _mm256_adds_epi16(samples, residual);
+    _mm256_min_epi16(_mm256_max_epi16(sum, _mm256_setzero_si256()), top)
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn add_row<const N: usize>(destination: *mut u16, residuals: [__m256i; 2], top: __m256i) {
+    if N == 8 {
+        let samples = _mm256_castsi128_si256(unsafe { _mm_loadu_si128(destination.cast()) });
+        let sum = _mm256_castsi256_si128(clip_add(samples, residuals[0], top));
+        unsafe { _mm_storeu_si128(destination.cast(), sum) };
+        return;
+    }
+    for (part, &residual) in residuals.iter().enumerate().take(N / 16) {
+        let at = unsafe { destination.add(16 * part) };
+        let samples = unsafe { _mm256_loadu_si256(at.cast()) };
+        unsafe { _mm256_storeu_si256(at.cast(), clip_add(samples, residual, top)) };
+    }
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn add_constant<const N: usize>(value: i32, samples: BlockMut<'_, u16>, max: u16) {
+    let residual = _mm256_set1_epi16(value.clamp(-32768, 32767) as i16);
+    let top = _mm256_set1_epi16(max as i16);
+    for y in 0..N {
+        unsafe {
+            let row = samples.data.as_mut_ptr().add(y * samples.stride);
+            add_row::<N>(row, [residual; 2], top);
+        }
+    }
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn horizontal_add<const N: usize>(
     intermediate: &[[i16; N]; N],
     columns: usize,
     pairs: &Pairs,
     shift: u32,
-    output: BlockMut<'_, i32>,
+    samples: BlockMut<'_, u16>,
+    max: u16,
 ) {
     let count = _mm_cvtsi32_si128(shift as i32);
     let round = _mm256_set1_epi32(1 << (shift - 1));
+    let top = _mm256_set1_epi16(max as i16);
     let used = columns.div_ceil(2).min(N / 2);
     for (y, row) in intermediate.iter().enumerate() {
-        let mut sums = [_mm256_setzero_si256(); 4];
+        let mut sums = [round; 4];
         for (pair, weights) in pairs.iter().enumerate().take(used) {
             let (low, high) = row
                 .get(2 * pair)
@@ -328,22 +360,58 @@ unsafe fn horizontal<const N: usize>(
                 *sum = _mm256_add_epi32(*sum, _mm256_madd_epi16(values, weight));
             }
         }
-        let destination = unsafe { output.data.as_mut_ptr().add(y * output.stride) };
-        for (part, sum) in sums.iter().enumerate().take(N / 8) {
-            let value = _mm256_sra_epi32(_mm256_add_epi32(*sum, round), count);
-            unsafe { _mm256_storeu_si256(destination.add(8 * part).cast(), value) };
+        let [a, b, c, d] = sums;
+        let narrow = |low: __m256i, high: __m256i| {
+            _mm256_permute4x64_epi64::<0b1101_1000>(_mm256_packs_epi32(
+                _mm256_sra_epi32(low, count),
+                _mm256_sra_epi32(high, count),
+            ))
+        };
+        let residuals = [
+            narrow(a, b),
+            if N == 32 {
+                narrow(c, d)
+            } else {
+                _mm256_setzero_si256()
+            },
+        ];
+        unsafe {
+            let destination = samples.data.as_mut_ptr().add(y * samples.stride);
+            add_row::<N>(destination, residuals, top);
         }
     }
 }
 
 #[target_feature(enable = "avx2")]
-unsafe fn transform_4(
+unsafe fn add_rows_4(rows: [__m128i; 4], samples: BlockMut<'_, u16>, max: u16) {
+    let top = _mm_set1_epi16(max as i16);
+    let [a, b, c, d] = rows;
+    for (half, residual) in [_mm_packs_epi32(a, b), _mm_packs_epi32(c, d)]
+        .into_iter()
+        .enumerate()
+    {
+        unsafe {
+            let first = samples.data.as_mut_ptr().add(2 * half * samples.stride);
+            let second = first.add(samples.stride);
+            let current = _mm_unpacklo_epi64(
+                _mm_loadl_epi64(first.cast()),
+                _mm_loadl_epi64(second.cast()),
+            );
+            let sum = _mm_adds_epi16(current, residual);
+            let sum = _mm_min_epi16(_mm_max_epi16(sum, _mm_setzero_si128()), top);
+            _mm_storel_epi64(first.cast(), sum);
+            _mm_storel_epi64(second.cast(), _mm_unpackhi_epi64(sum, sum));
+        }
+    }
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn transform_rows_4(
     quantizer: Quantizer,
     coefficients: Block<'_, i16>,
     factors: &[u8; 16],
     table: &Pairs,
-    output: BlockMut<'_, i32>,
-) {
+) -> [__m128i; 4] {
     let mut levels = [_mm_setzero_si128(); 2];
     for (half, level) in levels.iter_mut().enumerate() {
         let first = unsafe {
@@ -398,64 +466,9 @@ unsafe fn transform_4(
     let [low, high, ..] = table;
     let low = unsafe { _mm_loadu_si128(low.as_ptr().cast()) };
     let high = unsafe { _mm_loadu_si128(high.as_ptr().cast()) };
-    for (y, &[a, b, c, d]) in intermediate.iter().enumerate() {
+    intermediate.map(|[a, b, c, d]| {
         let first = _mm_madd_epi16(_mm_set1_epi32(pack(i32::from(a), i32::from(b))), low);
         let second = _mm_madd_epi16(_mm_set1_epi32(pack(i32::from(c), i32::from(d))), high);
-        let value = _mm_sra_epi32(_mm_add_epi32(_mm_add_epi32(first, second), round), count);
-        unsafe {
-            _mm_storeu_si128(
-                output.data.as_mut_ptr().add(y * output.stride).cast(),
-                value,
-            )
-        };
-    }
-}
-
-#[target_feature(enable = "avx2")]
-unsafe fn add(
-    prediction: Option<Block<'_, u16>>,
-    residual: Block<'_, i32>,
-    output: BlockMut<'_, u16>,
-    max: u16,
-) {
-    let n = output.size.side();
-    let destination = output.data.as_mut_ptr();
-    let (source, source_stride) = match prediction {
-        Some(block) => (block.data.as_ptr(), block.stride),
-        None => (destination.cast_const(), output.stride),
-    };
-    let low = _mm256_set1_epi32(-65536);
-    let high = _mm256_set1_epi32(65536);
-    let top = _mm256_set1_epi32(i32::from(max));
-    let zero = _mm256_setzero_si256();
-    for y in 0..n {
-        let source = unsafe { source.add(y * source_stride) };
-        let residuals = unsafe { residual.data.as_ptr().add(y * residual.stride) };
-        let destination = unsafe { destination.add(y * output.stride) };
-        if n == 4 {
-            let samples = _mm_cvtepu16_epi32(unsafe { _mm_loadl_epi64(source.cast()) });
-            let values = unsafe { _mm_loadu_si128(residuals.cast()) };
-            let values = _mm_min_epi32(
-                _mm_max_epi32(values, _mm256_castsi256_si128(low)),
-                _mm256_castsi256_si128(high),
-            );
-            let sum = _mm_min_epi32(
-                _mm_max_epi32(_mm_add_epi32(samples, values), _mm_setzero_si128()),
-                _mm256_castsi256_si128(top),
-            );
-            unsafe { _mm_storel_epi64(destination.cast(), _mm_packus_epi32(sum, sum)) };
-            continue;
-        }
-        for x in (0..n).step_by(8) {
-            let samples = _mm256_cvtepu16_epi32(unsafe { _mm_loadu_si128(source.add(x).cast()) });
-            let values = unsafe { _mm256_loadu_si256(residuals.add(x).cast()) };
-            let values = _mm256_min_epi32(_mm256_max_epi32(values, low), high);
-            let sum = _mm256_min_epi32(
-                _mm256_max_epi32(_mm256_add_epi32(samples, values), zero),
-                top,
-            );
-            let packed = _mm256_permute4x64_epi64::<0b1000>(_mm256_packus_epi32(sum, sum));
-            unsafe { _mm_storeu_si128(destination.add(x).cast(), _mm256_castsi256_si128(packed)) };
-        }
-    }
+        _mm_sra_epi32(_mm_add_epi32(_mm_add_epi32(first, second), round), count)
+    })
 }

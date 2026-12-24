@@ -151,13 +151,35 @@
     "one_tick_source_changes_refuse_without_changing_fallback",
     "unselected_aac_and_iso_copy_keep_their_native_paths"
   ],
+  "crates/coreav-cli/tests/ffmpeg_mp3_mp4.rs": [
+    "boundary_lengths_keep_whole_frames_and_the_presented_samples",
+    "mp3_in_mp4_matches_the_pinned_ffmpeg",
+    "the_esds_states_the_buffer_and_the_bit_rates",
+    "unmatched_mp3_encodes_refuse_without_touching_the_destination"
+  ],
   "crates/coreav-cli/tests/ffmpeg_mpegts.rs": [
     "automatic_and_explicit_avc_copy_keep_every_packet_clock_and_frame",
     "short_transport_outputs_keep_the_qualified_three_sample_boundary",
     "unqualified_transport_options_and_sources_preserve_destinations_and_fallback"
   ],
+  "crates/coreav-cli/tests/ffmpeg_inputs.rs": [
+    "automatic_copies_take_the_streams_the_oracle_takes",
+    "encodes_of_the_first_input_match_the_command_with_it_alone",
+    "several_inputs_leave_a_pipe_to_the_fallback",
+    "several_inputs_refuse_what_would_differ"
+  ],
   "crates/coreav-cli/tests/ffmpeg_pcm.rs": [
     "aac_raw_output_refuses_with_exact_pinned_fallback"
+  ],
+  "crates/coreav-cli/tests/ffmpeg_pcm_mp4_video.rs": [
+    "an_opus_source_ends_where_its_edit_does",
+    "pcm_beside_encoded_video_matches_the_pinned_ffmpeg",
+    "unmatched_pcm_beside_video_refuses_without_touching_the_destination"
+  ],
+  "crates/coreav-cli/tests/ffmpeg_strict.rs": [
+    "strict_experimental_leaves_encodes_unchanged",
+    "strict_experimental_refuses_stereo_and_spherical_video",
+    "strict_refusals_preserve_destinations"
   ],
   "crates/coreav-cli/tests/ffmpeg_video_quality.rs": [
     "h264_video_quality_is_ignored",
