@@ -97,11 +97,14 @@
   ],
   "crates/coreav-cli/tests/ffmpeg_encode_limits.rs": [
     "frame_and_time_limits_match_the_pinned_ffmpeg",
+    "limits_after_a_leading_edit_in_an_open_gop_match_the_pinned_ffmpeg",
+    "limits_on_a_source_without_an_edit_list_write_the_edit_ffmpeg_writes",
     "limits_past_the_end_keep_the_end_of_the_source_edit",
     "unlimited_encodes_keep_their_decode_times",
     "unmatched_limits_refuse_without_touching_the_destination"
   ],
   "crates/coreav-cli/tests/ffmpeg_encode_seek.rs": [
+    "a_seek_in_a_source_that_fails_to_decode_refuses",
     "seeks_match_the_pinned_ffmpeg",
     "unmatched_seeks_refuse_without_touching_the_destination"
   ],

@@ -1310,9 +1310,32 @@ starts it:
 - The audio starts at the sample nearest S, at time 0.
 
 `Replacement::own_timeline` writes the edit list from these times instead of
-the source's. Decoding the video starts at the last keyframe that no kept
-frame precedes; the audio is decoded from its start, so its samples are the
-ones an encode of the whole stream has. FFmpeg seeks in the audio as well.
+the source's, and writes it when the source has none, as FFmpeg does with
+any seek or limit.
+
+After a seek, `VideoStream::decode_start` picks the packet that decoding the
+video starts at: the last one that no kept frame precedes and that needs
+nothing decoded before it. A sync sample alone does not show that. An open
+GOP starts with an I picture that is marked as one, and pictures decoded
+after it and shown before it reference the GOP before. H.264 and HEVC
+decoding therefore starts at an IDR picture whose earlier parameter sets are
+all in the configuration record or repeated in its packet, AV1 at a sequence
+header with a shown key frame, VP9 at a key frame, and ProRes and Motion JPEG
+at any packet; without such a packet it starts at the first one. Without a
+seek it always starts at the first packet. A seek with more than 3,000
+packets to decode before its first kept frame is refused, because FFmpeg
+starts at any keyframe and is far faster there.
+
+FFmpeg leaves out the frames before the recovery point of a stream coded with
+intra refresh and no later IDR picture. CoreAV decodes them from the pictures
+before and keeps them.
+
+The audio is decoded from its start, so its samples are the ones an encode of
+the whole stream has. FFmpeg seeks in the audio as well.
+
+Once a seek is under way, a decoding or encoding failure is a refusal (exit
+status 4) that reaches fallback, because FFmpeg conceals a frame it cannot
+decode and writes the file. An I/O error still fails.
 
 An output `-frames:v N` (or `-vframes N`) or an output `-t D` ends an MP4
 encode early, where the pinned FFmpeg ends it:
