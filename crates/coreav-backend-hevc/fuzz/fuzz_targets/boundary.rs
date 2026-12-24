@@ -1,6 +1,6 @@
 #![no_main]
 
-use coreav_backend_hevc::NativeHevc;
+use coreav_backend_hevc::{NativeHevc, NativeOptions};
 use coreav_decode::{Backend, Codec, CodecConfig, ConfigKind, Limits, Packet, StreamConfig};
 use libfuzzer_sys::fuzz_target;
 
@@ -36,7 +36,11 @@ fuzz_target!(|data: &[u8]| {
         max_reference_frames: 4,
         timeout: std::time::Duration::from_millis(100),
     };
-    let Ok(mut decoder) = NativeHevc::new().open(&stream, &limits) else {
+    let backend = NativeHevc::with_options(NativeOptions {
+        check_picture_hashes: true,
+        ..NativeOptions::default()
+    });
+    let Ok(mut decoder) = backend.open(&stream, &limits) else {
         return;
     };
     let mut failed = false;

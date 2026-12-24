@@ -251,7 +251,8 @@ fn run(writer: &mut impl Write) -> Result<()> {
             .map_err(|_| Error::Limit("reference_memory"))?,
         ..DecodeLimits::default()
     };
-    let mut decoder = PictureDecoder::new(limits).with_threads(threads);
+    let decoder = PictureDecoder::new(limits).with_threads(threads);
+    let mut decoder = decoder.with_picture_hash_checks(mode == "check");
     let mut output = decoded::Output::new(writer);
     let mut pictures = 0u64;
     let mut callback = |picture: coreav_hevc::DecodedPicture<'_>| {

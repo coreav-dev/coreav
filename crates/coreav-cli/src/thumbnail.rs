@@ -259,6 +259,7 @@ pub(crate) fn backends(
     out.push(Box::new(coreav_backend_hevc::NativeHevc::with_options(
         coreav_backend_hevc::NativeOptions {
             threads: (threads != 0).then_some(threads as usize),
+            ..Default::default()
         },
     )));
     #[cfg(any(feature = "ffmpeg-fallback", feature = "dav1d", feature = "libvpx"))]

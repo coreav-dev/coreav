@@ -229,7 +229,8 @@ fn coded_hash_payload(kind: u8, hex: &str) -> Result<Vec<u8>> {
 fn complete_decoder_defers_output_through_suffix_hashes_and_preserves_timestamps() -> Result<()> {
     for (depth, crc) in [(8, "59ca77b4cc8d"), (10, "7d4d82ff38f7")] {
         let fixture = pcm_fixture(depth, depth, false)?;
-        let mut decoder = PictureDecoder::new(DecodeLimits::default());
+        let mut decoder =
+            PictureDecoder::new(DecodeLimits::default()).with_picture_hash_checks(true);
         let mut emitted = 0;
         for nal in &fixture.sets {
             decoder.read_nal(nal, None, |_| Err(Error::InvalidData("early_output")))?;
@@ -288,13 +289,58 @@ fn complete_decoder_defers_output_through_suffix_hashes_and_preserves_timestamps
 }
 
 #[test]
+fn picture_hashes_are_checked_only_on_request() -> Result<()> {
+    let fixture = pcm_fixture(8, 8, false)?;
+    let good = escaped(40, &coded_hash_payload(1, "59ca77b4cc8d")?);
+    let bad = escaped(40, &coded_hash_payload(1, "58ca77b4cc8d")?);
+    let reserved = escaped(40, &[132, 1, 3, 0x80]);
+    let decode = |check, hashes: &[&Vec<u8>]| {
+        let mut decoder = PictureDecoder::new(DecodeLimits::default());
+        if check {
+            decoder = decoder.with_picture_hash_checks(true);
+        }
+        let mut planes = Vec::new();
+        let nals = fixture.sets.iter().chain([&fixture.nal]);
+        for nal in nals.chain(hashes.iter().copied()) {
+            decoder.read_nal(nal, None, |_| Err(Error::InvalidData("early_output")))?;
+        }
+        let summary = decoder.finish(|picture| {
+            planes.extend(picture.planes.map(|plane| plane.samples.to_vec()));
+            Ok(())
+        })?;
+        Ok((planes, summary))
+    };
+    let mismatch = Err(Error::InvalidData("picture_hash_mismatch"));
+    let repeated = Err(Error::InvalidData("selected_picture_hash_placement"));
+    for (hashes, checked) in [
+        (vec![&good], Ok(())),
+        (vec![&bad], mismatch),
+        (vec![&good, &good], repeated),
+        (vec![&reserved], Ok(())),
+    ] {
+        assert_eq!(decode(true, &hashes).map(|_| ()), checked);
+        let (planes, summary) = decode(false, &hashes)?;
+        assert_eq!(planes, fixture.planes);
+        assert_eq!(summary.decoded_pictures, 1);
+        assert_eq!(summary.reconstruction.picture_hashes, 0);
+        assert_eq!(summary.reconstruction.reserved_hashes, 0);
+        assert_eq!(
+            summary.headers.picture_hashes + summary.headers.reserved_hashes,
+            hashes.len() as u64
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn complete_decoder_never_publishes_a_bad_suffix_or_incomplete_picture() -> Result<()> {
     for truncate in [false, true] {
         let mut fixture = pcm_fixture(8, 8, false)?;
         if truncate {
             fixture.nal.pop();
         }
-        let mut decoder = PictureDecoder::new(DecodeLimits::default());
+        let mut decoder =
+            PictureDecoder::new(DecodeLimits::default()).with_picture_hash_checks(true);
         for nal in &fixture.sets {
             decoder.read_nal(nal, None, |_| Err(Error::InvalidData("early_output")))?;
         }
