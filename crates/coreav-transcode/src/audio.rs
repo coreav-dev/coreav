@@ -2236,6 +2236,8 @@ mod tests {
         let settings = AacAudio {
             stream: None,
             bitrate: None,
+            #[cfg(feature = "input-capture")]
+            input_capture: None,
         };
         let range = AudioRange {
             start: Rational::from_int(11),
