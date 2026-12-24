@@ -9,7 +9,9 @@ use super::Refusal;
 use crate::clip::parse_time;
 use crate::fallback::NotNative;
 use crate::ffprobe::args::Kind2;
-use coreav_isobmff::Rational;
+use coreav_isobmff::{Error, FileSource, Rational, Source};
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// The container family `-f` names before the input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -222,11 +224,85 @@ pub enum Overwrite {
     No,
 }
 
+/// The open file that holds a copy of standard input. It may have no name,
+/// so it cannot be opened again, and every handle to it shares one cursor:
+/// its readers take turns.
+#[derive(Clone, Debug)]
+pub struct Stored(Arc<Mutex<FileSource>>);
+
+impl Stored {
+    /// Shares `file` with whoever reads the input.
+    pub fn new(file: &std::fs::File) -> Result<Self, Error> {
+        FileSource::from_file(file.try_clone()?).map(|source| Self(Arc::new(source.into())))
+    }
+
+    fn source(&self) -> MutexGuard<'_, FileSource> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl PartialEq for Stored {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Stored {}
+
+/// A command's input, for reading at any position.
+#[derive(Debug)]
+pub enum Input {
+    /// A file opened by its path.
+    File(FileSource),
+    /// The copy of standard input.
+    Stored(Stored),
+}
+
+impl Source for Input {
+    fn len(&mut self) -> Result<u64, Error> {
+        match self {
+            Self::File(source) => source.len(),
+            Self::Stored(stored) => stored.source().len(),
+        }
+    }
+
+    fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
+        match self {
+            Self::File(source) => source.read_exact_at(offset, buf),
+            Self::Stored(stored) => stored.source().read_exact_at(offset, buf),
+        }
+    }
+
+    fn read_append(&mut self, offset: u64, len: usize, buf: &mut Vec<u8>) -> Result<(), Error> {
+        match self {
+            Self::File(source) => source.read_append(offset, len, buf),
+            Self::Stored(stored) => stored.source().read_append(offset, len, buf),
+        }
+    }
+}
+
+impl Command {
+    /// Opens the input for reading at any position.
+    pub fn open_input(&self) -> Result<Input, Error> {
+        match &self.stored {
+            Some(stored) => Ok(Input::Stored(stored.clone())),
+            None => FileSource::open(&self.input).map(Input::File),
+        }
+    }
+
+    /// The input's path, unless it is standard input.
+    pub fn input_file(&self) -> Option<&Path> {
+        (!stdin(&self.input)).then(|| Path::new(&self.input))
+    }
+}
+
 /// A command line `coreav ffmpeg` runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Command {
     /// The input file.
     pub input: String,
+    /// What [`stdin`] input was stored as, to be read in its place.
+    pub stored: Option<Stored>,
     /// The remaining input files, in command-line order.
     pub more_inputs: Vec<String>,
     /// `-f` before `-i`.
@@ -936,6 +1012,7 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
     transport_options(&input_options, &output_options, transport)?;
     let mut command = Command {
         input: file_path(input),
+        stored: None,
         more_inputs,
         demuxer: None,
         input_seek: None,
@@ -1617,6 +1694,38 @@ mod tests {
 
     fn args(text: &str) -> Vec<String> {
         text.split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn readers_of_a_stored_input_do_not_disturb_each_other() {
+        use std::io::Write;
+        const LEN: usize = 256 * 1024;
+        let path = std::env::temp_dir().join(format!("coreav-stored-{}", std::process::id()));
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(&vec![1; LEN]).unwrap();
+        file.write_all(&vec![2; LEN]).unwrap();
+        let mut command = parse(&args("-i pipe:0 -f s16le pipe:1")).unwrap();
+        command.stored = Some(Stored::new(&file).unwrap());
+        std::thread::scope(|scope| {
+            for byte in [1u8, 2] {
+                let mut input = command.open_input().unwrap();
+                scope.spawn(move || {
+                    let from = u64::from(byte - 1) * LEN as u64;
+                    for _ in 0..200 {
+                        let mut read = Vec::new();
+                        input.read_append(from, LEN, &mut read).unwrap();
+                        assert!(read.len() == LEN && read.iter().all(|b| *b == byte));
+                    }
+                });
+            }
+        });
+        drop(command);
+        std::fs::remove_file(&path).unwrap();
     }
 
     fn refused(text: &str) -> Reason {

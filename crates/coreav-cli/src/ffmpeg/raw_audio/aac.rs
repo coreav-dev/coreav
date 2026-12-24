@@ -4,8 +4,7 @@ use crate::ffprobe::model::Value;
 use coreav_aac::{Config, Decoder};
 use coreav_audio::raw::RawF32Stream;
 use coreav_audio::{Error, Limits, Sink};
-use coreav_isobmff::{self as mp4, FileSource, Source};
-use std::path::Path;
+use coreav_isobmff::{self as mp4, Source};
 
 const MAX_PACKETS: u64 = 16_384;
 const MAX_BYTES: u64 = 64 << 20;
@@ -73,7 +72,7 @@ fn clean(
 
 fn gapless(
     movie: &mp4::Movie,
-    source: &mut FileSource,
+    source: &mut impl Source,
     limits: &mp4::Limits,
 ) -> Result<Option<mp4::ItunesGapless>, Error> {
     use mp4::metadata::{ItemValue, ListKey, ListPlace};
@@ -141,7 +140,7 @@ struct Prepared {
 }
 
 fn setup(command: &super::Command, plan: &Plan, limits: &mp4::Limits) -> Result<Prepared, Error> {
-    let mut source = FileSource::open(Path::new(&command.input))?;
+    let mut source = command.open_input()?;
     let movie = mp4::probe(
         &mut source,
         limits,
@@ -354,7 +353,8 @@ pub(super) fn decode(
         end,
         complete,
     } = setup(command, plan, &limits).map_err(DecodeError::Audio)?;
-    let mut source = FileSource::open(Path::new(&command.input))
+    let mut source = command
+        .open_input()
         .map_err(Error::from)
         .map_err(DecodeError::Audio)?;
     let size = source

@@ -942,3 +942,113 @@ fn wave_stdout_checks_the_final_flush_and_keeps_epipe_quiet() {
     assert_eq!(output.status.code(), Some(141), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
 }
+
+/// `coreav` reading `pieces` from a non-blocking descriptor that has nothing
+/// to give when it starts nor between them.
+#[cfg(unix)]
+fn fed_without_blocking(command: &mut Command, pieces: &[&[u8]]) -> std::process::Output {
+    let (mut ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    theirs.set_nonblocking(true).unwrap();
+    let child = command
+        .stdin(Stdio::from(std::os::fd::OwnedFd::from(theirs)))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    command.stdin(Stdio::null());
+    for piece in pieces {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        // The child has gone when this fails, and its output says why.
+        let _ = ours.write_all(piece);
+    }
+    drop(ours);
+    child.wait_with_output().unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn standard_input_may_be_non_blocking() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch("non-blocking");
+    let samples: Vec<u8> = (0..4000i16).flat_map(i16::to_le_bytes).collect();
+    let encoded = wav(1, 16, 1, &samples);
+    let output = fed_without_blocking(
+        strict().args(["-i", "pipe:0", "-f", "s16le", "pipe:1"]),
+        &[&encoded[..1000], &encoded[1000..]],
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, samples);
+    let output = fed_without_blocking(
+        strict().args([
+            "-f", "s16le", "-ar", "48000", "-ac", "1", "-i", "pipe:0", "-f", "s16le", "pipe:1",
+        ]),
+        &[&samples[..1001], &samples[1001..]],
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, samples);
+
+    let stereo = wav(1, 16, 2, &samples);
+    let fallback = dir.join("ffmpeg");
+    std::fs::write(&fallback, "#!/bin/sh\nexec cat\n").unwrap();
+    std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let output = fed_without_blocking(
+        Command::new(env!("CARGO_BIN_EXE_coreav"))
+            .args(["ffmpeg", "-i", "pipe:0", "-ac", "1", "-ar", "16000"])
+            .args(["-f", "f32le", "pipe:1"])
+            .env("COREAV_FALLBACK", &fallback)
+            .env_remove("COREAV_STRICT_SAFE"),
+        &[&stereo[..1000], &stereo[1000..]],
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, stereo);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_killed_command_leaves_no_encoded_input() {
+    let dir = scratch("killed");
+    let mut child = strict()
+        .args(["-i", "pipe:0", "-f", "s16le", "pipe:1"])
+        .env("TMPDIR", &dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // More than a pipe holds, so the write ends only once most is stored.
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(&vec![0; 4 << 20])
+        .unwrap();
+    assert!(child.try_wait().unwrap().is_none());
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_output_may_have_a_name_that_means_standard_input() {
+    let samples: Vec<u8> = (0..4000i16).flat_map(i16::to_le_bytes).collect();
+    let encoded = wav(1, 16, 1, &samples);
+    let raw = ["-f", "s16le", "-ar", "48000", "-ac", "1"];
+    for name in ["-", "pipe:", "pipe:0"] {
+        for (demuxer, input) in [(&[][..], &encoded), (&raw[..], &samples)] {
+            let dir = scratch("standard-input-name");
+            let output = dir.join(name);
+            std::fs::write(&output, "old").unwrap();
+            let result = fed_without_blocking(
+                strict()
+                    .arg("-y")
+                    .args(demuxer)
+                    .args(["-i", name, "-f", "s16le", &format!("./{name}")])
+                    .current_dir(&dir),
+                &[input],
+            );
+            assert!(result.status.success(), "{name} {demuxer:?} {result:?}");
+            assert_eq!(std::fs::read(&output).unwrap(), samples, "{name}");
+        }
+    }
+}

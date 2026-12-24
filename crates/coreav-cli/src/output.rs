@@ -143,12 +143,17 @@ fn io_object(message: &str) -> Value {
 /// Why `output` may not be written: it names the input file, or it exists
 /// and `force` is not set. The message is for a usage error (exit 2).
 pub fn refuse(input: &Path, output: &Path, force: bool) -> Option<String> {
+    refuse_output(Some(input), output, force)
+}
+
+/// [`refuse`], for an input that may not be a file.
+pub(crate) fn refuse_output(input: Option<&Path>, output: &Path, force: bool) -> Option<String> {
     // A directory cannot be renamed onto: refused before any work, with
     // or without `--force`.
     if std::fs::symlink_metadata(output).is_ok_and(|m| m.is_dir()) {
         return Some(format!("{} is a directory", output.display()));
     }
-    if let Some(message) = input_alias(input, output) {
+    if let Some(message) = input.and_then(|input| input_alias(input, output)) {
         return Some(message);
     }
     if check_regular_file(output).is_err() {

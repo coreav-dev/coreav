@@ -16,7 +16,7 @@ use crate::output::{self, WriteFailure};
 use coreav_audio::raw::{RawF32Format, RawF32Output, RawF32Stream};
 use coreav_audio::raw::{RawS16Format, RawS16Output, RawS16Stream};
 use coreav_audio::{Error, Limits, Options, OutputFormat, SampleFormat, Sink, Summary};
-use coreav_isobmff::{BufferedSource, FileSource, Source};
+use coreav_isobmff::{BufferedSource, Source};
 use std::io::{Read, Write};
 use std::path::Path;
 
@@ -591,7 +591,7 @@ fn decode(command: &Command, plan: &Plan, sink: &mut dyn Sink) -> Result<Pass, D
 }
 
 fn decode_encoded(command: &Command, plan: &Plan, sink: &mut dyn Sink) -> Result<Pass, Error> {
-    let source = BufferedSource::new(FileSource::open(Path::new(&command.input))?);
+    let source = BufferedSource::new(command.open_input()?);
     let limits = Limits::default();
     let mut checked = Checked { sink, plan };
     let (decoded, converted) = match plan.rate {
@@ -649,9 +649,7 @@ fn packet_presentation(command: &Command, plan: &Plan, pass: &Pass) -> Result<()
     let Decoded::Encoded(decoded) = &pass.decoded else {
         return Ok(());
     };
-    let mut source = BufferedSource::new(
-        FileSource::open(Path::new(&command.input)).map_err(WriteFailure::from)?,
-    );
+    let mut source = BufferedSource::new(command.open_input().map_err(WriteFailure::from)?);
     let size = source.len().map_err(WriteFailure::from)?;
     let mut probed = crate::ffprobe::probe(&mut source, size, &command.input, None)
         .map_err(WriteFailure::Rejected)?;
@@ -961,7 +959,7 @@ pub(super) fn write_raw(
             .map_err(prestart)?;
     }
     let mut input: Box<dyn Read> = if pipe {
-        Box::new(std::io::stdin().lock())
+        Box::new(crate::stdin::Stdin::lock())
     } else {
         Box::new(
             std::fs::File::open(&command.input)

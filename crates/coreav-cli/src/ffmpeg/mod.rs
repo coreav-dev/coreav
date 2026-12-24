@@ -349,7 +349,7 @@ pub fn run_attempt(
 pub fn run_spooled(
     args: &[String],
     strict_safe: StrictSafe,
-    input: &Path,
+    input: &std::fs::File,
 ) -> Result<serde_json::Value, Stop> {
     run_with_input(args, strict_safe, None, None, Some(input))
 }
@@ -411,7 +411,7 @@ fn run_with_input(
     strict_safe: StrictSafe,
     capture: Option<&Path>,
     image_capture: Option<&Path>,
-    spooled: Option<&Path>,
+    spooled: Option<&std::fs::File>,
 ) -> Result<serde_json::Value, Stop> {
     let command = args::parse(args)?;
     run_command(
@@ -431,13 +431,14 @@ fn run_command(
     strict_safe: StrictSafe,
     capture: Option<&Path>,
     image_capture: Option<&Path>,
-    spooled: Option<&Path>,
+    spooled: Option<&std::fs::File>,
     #[cfg(feature = "native-h264-encoder")] attempt: Option<native_h264::EncodeAttempt>,
 ) -> Result<serde_json::Value, Stop> {
     #[cfg(feature = "native-h264-encoder")]
     let native = attempt.and_then(|attempt| attempt.native);
+    let io = |e| WriteFailure::Rejected(Failure::io(e));
     if let Some(input) = spooled {
-        command.input = input.to_string_lossy().into_owned();
+        command.stored = Some(args::Stored::new(input).map_err(WriteFailure::from)?);
     }
     if args::stdin(&command.input)
         && (!command.more_inputs.is_empty()
@@ -445,7 +446,10 @@ fn run_command(
     {
         return Err(Refusal::not_native("stdin without a single raw audio output").into());
     }
-    if args::stdin(&command.input) && !matches!(command.demuxer, Some(Demuxer::S16le(_))) {
+    if args::stdin(&command.input)
+        && command.stored.is_none()
+        && !matches!(command.demuxer, Some(Demuxer::S16le(_)))
+    {
         return Err(Refusal::not_native("encoded stdin without an owned replay file").into());
     }
     if capture.is_some()
@@ -466,7 +470,6 @@ fn run_command(
     {
         encode::preflight(&command, strict_safe)?;
     }
-    let io = |e| WriteFailure::Rejected(Failure::io(e));
     let input = PathBuf::from(&command.input);
     let (list, force) = match command.demuxer {
         Some(Demuxer::S16le(format)) => {
@@ -481,7 +484,9 @@ fn run_command(
         Some(Demuxer::Matroska) => (None, Some(crate::ffprobe::args::Container::Matroska)),
         None => (None, None),
     };
-    std::fs::metadata(&input).map_err(io)?;
+    if command.stored.is_none() {
+        std::fs::metadata(&input).map_err(io)?;
+    }
     for path in &command.more_inputs {
         std::fs::metadata(path).map_err(io)?;
     }
@@ -494,8 +499,13 @@ fn run_command(
         return Err(Refusal::not_native("several inputs that are not all regular files").into());
     }
     let probed = list.as_ref().and_then(|l| l.first()).unwrap_or(&input);
-    let size = std::fs::metadata(probed).map_err(io)?.len();
-    let mut file = FileSource::open(probed).map_err(WriteFailure::from)?;
+    let mut file = if list.is_some() {
+        FileSource::open(probed).map(args::Input::File)
+    } else {
+        command.open_input()
+    }
+    .map_err(WriteFailure::from)?;
+    let size = coreav_isobmff::Source::len(&mut file).map_err(WriteFailure::from)?;
     let name = probed.display().to_string();
     let mut report = crate::ffprobe::probe(&mut file, size, &name, force)
         .map_err(probe_failure)?
@@ -2465,7 +2475,8 @@ fn may_replace(command: &Command, path: &Path) -> Result<bool, Refusal> {
 }
 
 pub(crate) fn check_output(command: &Command, path: &Path) -> Result<bool, Refusal> {
-    if let Some(message) = output::input_alias(Path::new(&command.input), path) {
+    let input = command.input_file();
+    if let Some(message) = input.and_then(|input| output::input_alias(input, path)) {
         return Err(Refusal::Usage(message));
     }
     if output::check_regular_file(path).is_err() {
@@ -2474,7 +2485,7 @@ pub(crate) fn check_output(command: &Command, path: &Path) -> Result<bool, Refus
         ));
     }
     let force = may_replace(command, path)?;
-    if let Some(message) = output::refuse(Path::new(&command.input), path, force) {
+    if let Some(message) = output::refuse_output(input, path, force) {
         return Err(Refusal::Usage(message));
     }
     if command

@@ -342,6 +342,38 @@ fn encoded_stdin_is_replayed_for_native_raw_output() {
 }
 
 #[test]
+fn a_timed_file_from_encoded_stdin_matches_the_one_from_a_file() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let dir = scratch("encoded-stdin-timed");
+    let (input, samples) = fixture(&dir, false);
+    let written = |name: &str, output: &str| {
+        let output = dir.join(output);
+        let mut child = Command::new(env!("CARGO_BIN_EXE_coreav"))
+            .args(["--strict-safe", "ffmpeg", "-i", name, "-t", "0.01"])
+            .args(["-f", "s16le"])
+            .arg(&output)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // The command that reads the file leaves its standard input unread.
+        let _ = child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&std::fs::read(&input).unwrap());
+        let result = child.wait_with_output().unwrap();
+        assert!(result.status.success(), "{result:?}");
+        std::fs::read(output).unwrap()
+    };
+    let piped = written("pipe:0", "piped.raw");
+    assert_eq!(piped, written(input.to_str().unwrap(), "file.raw"));
+    assert!(!piped.is_empty() && samples.starts_with(&piped));
+}
+
+#[test]
 fn raw_stdin_writes_before_eof_without_a_whole_input_spool() {
     use std::io::{Read, Write};
     use std::process::Stdio;
