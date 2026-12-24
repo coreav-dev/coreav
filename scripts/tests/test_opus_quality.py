@@ -219,6 +219,14 @@ class Results(unittest.TestCase):
         self.assertIn('visqol: not usable', shown)
         self.assertEqual(self.summarize(merged)[0], shown)
 
+    def test_a_source_cannot_move_to_another_set_or_kind_even_in_every_row(self):
+        for field, value in (('set', 'tuning'), ('kind', 'music')):
+            whole = self.results()
+            for row in (r for name in ('excerpts', 'cells', 'cost') for r in whole[name] if r['source'] == 'clicks'):
+                row[field] = value
+            with self.subTest(field=field), self.assertRaisesRegex(SystemExit, "set or kind of .'clicks'."):
+                self.summarize(whole)
+
     def test_scores_and_costs_must_be_exactly_those_of_the_prepared_excerpts(self):
         def without(name, **fields):
             whole = self.results()

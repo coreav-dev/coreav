@@ -498,14 +498,19 @@ def summary(cells, rows):
 
 def roster(excerpts, cells, rows, generated):
     """Refuse results that are not exactly the prepared excerpts' cells and
-    costs, each once, or that miss a source."""
+    costs, each once, or that miss a source or move one to another set or
+    kind."""
+    known = {label: ('generated', 'transient') for label in GENERATED} | ({} if generated else SOURCES)
     planned = {(e['source'], e['excerpt']): e for e in excerpts}
     sources = {e['source']: [] for e in excerpts}
     for source, n in planned:
         sources[source].append(n)
-    if (len(planned) != len(excerpts) or set(sources) != ({*GENERATED} if generated else {*SOURCES, *GENERATED})
+    if (len(planned) != len(excerpts) or set(sources) != set(known)
             or any(sorted(found) != list(range(len(found))) for found in sources.values())):
         raise SystemExit('the prepared excerpts are incomplete or repeat one')
+    moved = sorted({e['source'] for e in excerpts if (e['set'], e['kind']) != known[e['source']]})
+    if moved:
+        raise SystemExit(f'the prepared excerpts change the set or kind of {moved}')
 
     def key(row, *more):
         return tuple(row[k] for k in ('source', 'set', 'kind', 'channels', 'arm', *more))
