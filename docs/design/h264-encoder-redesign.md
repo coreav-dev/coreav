@@ -331,7 +331,7 @@ B_8x8 adds 0.04% for 4% more wall time and is not built. Two B pictures still lo
 
 A run holds up to three B pictures, and how many follows from what the last coded B pictures cost.
 
-- After a group of a reference picture and the B pictures before it, the next run holds up to three B pictures when the group's B pictures averaged less than a tenth of the reference picture's bytes, and one otherwise. A group without B pictures leaves the choice as it was. The encoder's first run holds one.
+- After a group of a reference picture and the B pictures before it, the next run holds up to three B pictures when the group's B pictures averaged less than a tenth of the reference picture's bytes, and one otherwise. A group without B pictures leaves the choice as it was. The encoder's first run holds one. [Little change](#b-runs-while-little-changes) can make a run longer than this.
 - Bytes do not depend on the thread count, so neither does the choice. A failed call changes no choice.
 - The run no longer ends early from quarter-resolution costs: the comparison of a picture's cost from the last reference picture with its cost from the picture before it is removed, with the search that fed it.
 - `pic_order_cnt_lsb` has 5 bits, which keeps consecutive reference pictures, at most 8 apart in picture order count, below half of `MaxPicOrderCntLsb`. `max_num_reorder_frames` stays 1: B pictures are not reference pictures, so only the reference picture after them is decoded early.
@@ -561,6 +561,46 @@ This design in the other conditions, where the longer clips hold 300 pictures (6
 | 32 | longer | −5.26 | −6.95 | −9.31 | −4.34 | −1.38 | −5.45 |
 
 The V plane of A does not follow the others. It is nearly flat and codes at 53 to 64 dB, where its PSNR does not fall steadily with QP: main gives 53.3 dB at QP 28 and 56.9 dB at QP 34. At QP 22, 28, 34 and 40 its BD-rate is +12.2% at an interval of 250 with 60 pictures and +26.2% at 32 with 300, and it is a gain in the other two conditions. Over nine sets of QPs, shifted by up to 8, the first figure runs from −35% to +74% and the one at 250 with the longer clip from −27% to +81%; unrelated changes run from −26% to +43% and from −48% to +37% there. The medians are −2.7%, +0.7%, −1.0% and +10.8%, for 250 and then 32, each with 60 pictures and then the longer clip. Its PSNR averaged over equal bitrates rises slightly in all four conditions. The V plane of B, over the same nine sets of QPs, has a median of +0.6% on 60 pictures and gains on 300.
+
+### B runs while little changes
+
+A run also holds three B pictures when the picture four after the last reference picture changed little from it, whatever the last group's bytes say.
+
+- The byte rule of [adaptive B pictures](#adaptive-b-pictures) judges a run by the one before it, and on slow content it stays at one B picture: a P picture two pictures away costs so little that the B picture between cannot cost a tenth of it.
+- The change is the quarter-resolution cost of predicting the picture from the last reference picture, over the cost of predicting each macroblock from its mean. A macroblock counts the smaller of the two. The run holds three B pictures when the change is between 1/100 and 1/5.
+- Below 1/100 the byte rule decides. Such pictures cost almost nothing either way, but the run they leave behind sets where the next reference picture falls when motion starts.
+- The encoder decides only when the fourth picture arrives, so up to three pictures wait, as before. When two pictures in a row changed by more than 1/5, it stops waiting, and the byte rule decides at once. One such picture may be a flash and does not end the run.
+- When the fourth picture says no, one group is coded from the pictures held, and the vectors and changes of the others are found again from its reference picture. A call codes at most one group, so a failed call still changes no sequence state.
+- The last pictures before an IDR picture or the end form one run of up to three B pictures.
+- The choice reads only source pictures and coded bytes, so it does not depend on the thread count.
+
+Ceiling counted first: a search that codes every arrangement of the next four pictures and keeps the best gains 2.37% at an IDR interval of 250 and 2.17% at 32 on the 60-picture inputs. It looks eight pictures ahead, so it is an estimate and not a bound.
+
+Variants measured with the lab harness, weighted BD-rate against main, mean of A to E over three sets of QPs, percent:
+
+| Variant | 250, 60 pictures | 250, longer | 32, 60 pictures | 32, longer | Largest loss of an input |
+|---|---:|---:|---:|---:|---|
+| Always three B pictures | −0.78 | −0.16 | −0.06 | +0.01 | E +5.61 |
+| Bytes below a fifth | +0.14 | −0.63 | +0.43 | −0.12 | E +4.00 |
+| First run of three | −0.04 | −0.27 | +0.01 | −0.10 | E +0.99 |
+| Little change up to 0.24, else one B picture | −1.41 | −0.41 | −1.14 | −0.93 | D +3.88 |
+| Little change up to 1/5, no lower limit | −1.54 | −1.30 | −1.12 | −1.09 | B +2.15 |
+| Decided at each picture, without waiting | −0.49 | +0.59 | −0.48 | +0.34 | B +2.96 |
+| Between 1/100 and 3/20 | −1.63 | −1.61 | −1.21 | −1.07 | B +0.25 |
+| Between 1/100 and 1/5, this design | −1.65 | −1.74 | −1.19 | −1.12 | D +0.06 |
+
+This design at QP 22, 28, 34 and 40, where the longer clips hold 300 pictures (61 for C):
+
+| IDR interval | Pictures | A | B | C | D | E | Mean | Worst plane |
+|---:|---|---:|---:|---:|---:|---:|---:|---|
+| 250 | 60 | −5.98 | −0.01 | −1.47 | −0.05 | 0.00 | −1.50 | D Y +0.13 |
+| 250 | longer | −5.74 | −1.69 | −2.00 | −0.25 | 0.00 | −1.93 | none |
+| 32 | 60 | −3.82 | −0.01 | −1.80 | +0.07 | 0.00 | −1.11 | D Y +0.25 |
+| 32 | longer | −2.98 | −0.83 | −1.89 | −0.13 | 0.00 | −1.17 | none |
+
+The thresholds were chosen on these inputs. E's streams do not change. At 250 on the longer clips the other two sets of QPs have planes that lose more than 0.5%: at QP 24, 30, 36 and 42 B loses 1.4% (Y), 2.7% (U) and 2.4% (V), and D's V 0.6%; at QP 20, 26, 32 and 38 A's V loses 2.7% and D's U 0.7%. Averaged over the three sets, no plane loses more than 0.2%.
+
+Against x264 medium with PSNR tuning at one thread, the weighted mean is +2.10% at 250 and +4.00% at 32, from +3.79% and +5.19% in the runs for the [rate weight](#rate-weight-for-every-picture-type). Wall time against main, median across the ten timing cells of a run: 0.996 and 1.017 at one thread and 0.987 and 0.991 at default threads in two runs at 250, and 1.004 and 0.991 at 32. B takes 1 to 8% longer at one thread and 2 to 4% at default threads, most likely because its pictures cost little to code and more of them are copied and searched.
 
 ## Comparison basis
 
