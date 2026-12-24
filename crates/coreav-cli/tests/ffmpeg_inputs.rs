@@ -291,15 +291,27 @@ fn copies_with_negative_composition_offsets_keep_the_oracle_packet_order() {
             "negative_cts_offsets+frag_keyframe+empty_moov",
         ),
         ("hybrid.mp4", "negative_cts_offsets+frag_keyframe"),
+        ("cmaf.mp4", "cmaf"),
+        ("dash.mp4", "dash+negative_cts_offsets"),
     ] {
         let options = ["-bf", "2", "-g", "8", "-movflags", flags];
         inputs.make(name, &["160x96"], &["2"], &options);
     }
     let audio_first = ["-map", "0:a", "-map", "0:v", "-c", "copy"];
-    for name in ["equal.mp4", "empty.mp4", "fragments.mp4", "hybrid.mp4"] {
+    let front = ["-c", "copy", "-movflags", "+faststart"];
+    for name in [
+        "signed.mp4",
+        "equal.mp4",
+        "empty.mp4",
+        "fragments.mp4",
+        "hybrid.mp4",
+        "cmaf.mp4",
+        "dash.mp4",
+    ] {
         for (names, options) in [
             (&[name][..], &COPY[..]),
             (&[name], &audio_first),
+            (&[name], &front),
             (&[name, "small.mp4"], &COPY),
         ] {
             inputs.written(names, options, "native.mp4");
@@ -333,7 +345,8 @@ fn copies_with_negative_composition_offsets_keep_the_oracle_packet_order() {
 }
 
 /// Each file of a join is moved by its own offsets, as FFmpeg moves it.
-/// Joins of primed AAC are ordered by the stored times.
+/// Joins of primed AAC, and joins of a file without samples in the movie box
+/// and one with them, are ordered by the stored times.
 #[test]
 fn joins_with_negative_composition_offsets_move_each_file_by_its_own() {
     let inputs = Inputs::new("joins");
@@ -360,6 +373,9 @@ fn joins_with_negative_composition_offsets_move_each_file_by_its_own() {
     let flags = ["-movflags", "negative_cts_offsets+frag_keyframe"];
     let hybrid = [&still[..], &["-g", "8"], &flags].concat();
     inputs.make("hybrid.mp4", &["160x96"], &["2"], &hybrid);
+    let flags = ["-movflags", "negative_cts_offsets+frag_keyframe+empty_moov"];
+    let fragments = [&still[..], &["-g", "8"], &flags].concat();
+    inputs.make("fragments.mp4", &["160x96"], &["2"], &fragments);
     let list = inputs.path("list.txt");
     let join = ["-f", "concat", "-safe", "0", "-i", &list, "-c", "copy"];
     let native = inputs.path("native.mp4");
@@ -371,6 +387,8 @@ fn joins_with_negative_composition_offsets_move_each_file_by_its_own() {
         (["half.mp4", "flac.mp4"], None),
         (["hybrid.mp4", "hybrid.mp4"], None),
         (["hybrid.mp4", "flac.mp4"], None),
+        (["fragments.mp4", "fragments.mp4"], None),
+        (["fragments.mp4", "flac.mp4"], Some([0, 1, 1, 0, 1])),
         (["aac.mp4", "aac.mp4"], Some([0, 1, 1, 0, 1])),
     ] {
         let lines = names.map(|name| format!("file '{name}'\n")).concat();
