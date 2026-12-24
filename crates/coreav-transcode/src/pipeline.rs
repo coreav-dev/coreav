@@ -227,9 +227,10 @@ pub struct TranscodeOptions {
     pub decode_limits: coreav_decode::Limits,
     /// The largest spool file.
     pub max_spool_bytes: u64,
-    /// Where the output starts; `None` for the source's start. Only where [`Self::limit`] is taken, and not
-    /// for reordered video without presentation times, whose packets do not
-    /// say which frames start before it.
+    /// Where the output starts; `None` for the source's start. Only where
+    /// [`Self::limit`] is taken, and not for reordered video without
+    /// presentation times, whose packets do not say which frames start
+    /// before it.
     pub start: Option<OutputStart>,
     /// Where the output ends, from its start; `None` for the source's end.
     /// Only MP4 output from an MP4 source, with H.264 video and no audio or
