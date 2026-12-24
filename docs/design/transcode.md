@@ -1009,6 +1009,8 @@ follow the pinned FFmpeg, observed as a black box:
 
 - `OpusHead` and `OpusTags` each end their own page. The input sample rate
   field is 48,000, the rate the encoder is given, whatever the source's.
+  This differs from FFmpeg for sources of 32 kHz and below: it encodes them
+  at, and states, the supported rate nearest the source's (8,000 to 24,000).
 - An audio page ends with the packet that brings it to 48,000 samples, or
   at 255 segments, where a packet can continue on the next page. The last
   packet's page ends the stream; there is no empty page after it. Late
@@ -1052,7 +1054,9 @@ Two results differ from FFmpeg's:
   file is fragmented, when the packet is Opus without an edit list, and when
   the media edit follows an empty edit. When the media timescale cannot
   state a whole packet (1,024 samples at 48 kHz in milliseconds), a last
-  duration within a tick of one is taken as a whole packet, rounded.
+  duration less than a tick short of one is taken as a whole packet, rounded.
+  A last MP4 sample that is not one whole MP3 frame is refused, because its
+  duration then does not say which frame to cut.
 
 `Options::trim_last_packet` cuts the last packet for this output and for Opus
 alone in WebM and Matroska. Opus in MP4 still takes the whole packet when no

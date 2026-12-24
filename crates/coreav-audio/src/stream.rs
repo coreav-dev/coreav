@@ -9,6 +9,7 @@ use crate::conversion::Plan;
 use crate::convert::{default_mask, interleave};
 use crate::decode::{
     Codec, Options, OutputFormat, SampleFormat, SilenceSpan, Sink, StreamFormat, Summary, Timeline,
+    scale,
 };
 use crate::flac::{FlacDecoder, StreamInfo};
 use crate::mp3::{self, Mp3Decoder};
@@ -239,29 +240,24 @@ pub(crate) struct Trim {
     pub(crate) declared: Option<Duration>,
 }
 
-/// A packet's duration in an MP4 track, in samples of the output's rate.
+/// A packet's duration in an MP4 track.
 #[derive(Clone, Copy)]
 pub(crate) struct Duration {
-    pub(crate) samples: u64,
-    /// The ticks a second it was stated in.
+    pub(crate) ticks: u32,
+    /// Ticks a second.
     pub(crate) timescale: u64,
 }
 
 impl Duration {
     /// How many of a packet's `frames` samples at `rate` the duration
-    /// covers. When the timescale cannot state the whole packet, a duration
-    /// within a tick of it is the whole packet's, rounded.
+    /// covers. One less than a tick short of the packet is the packet's own
+    /// duration, rounded: its timescale cannot state the whole packet.
     fn covers(self, frames: u64, rate: u64) -> u64 {
-        let exact = (u128::from(frames) * u128::from(self.timescale)) % u128::from(rate) == 0;
-        let tick = if exact {
-            0
-        } else {
-            rate.div_ceil(self.timescale)
-        };
-        if frames > self.samples.saturating_add(tick) {
-            self.samples
-        } else {
+        let next = (u128::from(self.ticks) + 1) * u128::from(rate);
+        if next > u128::from(frames) * u128::from(self.timescale) {
             frames
+        } else {
+            scale(u64::from(self.ticks), rate, self.timescale)
         }
     }
 }
@@ -922,6 +918,11 @@ impl<'scope> Stream<'scope> {
         let passes = reframer.passes(data);
         if (trim.start != 0 || trim.end != 0) && !passes {
             return Err(Error::Unsupported("audio padding on reframed packets"));
+        }
+        if trim.declared.is_some() && !passes {
+            return Err(Error::Unsupported(
+                "a last MP4 sample that is not one whole MP3 frame",
+            ));
         }
         let result = if passes {
             // After frames were cut, `decode_mp4` no longer stops by
