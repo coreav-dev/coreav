@@ -1446,7 +1446,12 @@ fn audio_span<'a, S: Source>(
     let mut next_dts: Option<i64> = None;
     for packet in movie.packets(track.index, Shared(source), limits, budget)? {
         let packet = packet?;
-        if refuse_adts && packet.size >= 2 {
+        if refuse_adts {
+            if packet.size < 2 {
+                return Err(unsupported(
+                    "bitstream filters: an AAC packet shorter than two bytes",
+                ));
+            }
             let mut start = [0; 2];
             Shared(source).read_exact_at(packet.offset, &mut start)?;
             if u16::from_be_bytes(start) >> 4 == 0xFFF {

@@ -339,7 +339,18 @@ fn aac_filter_is_an_exact_concat_identity_or_preserved_fallback() {
             .unwrap();
         assert!(copied.status.success(), "{copied:?}");
     }
-    let failing_lists = ["other.ts", "other.mkv", "other.avi", "missing.mp4"].map(|file| {
+    std::fs::write(dir.join("empty.mp4"), b"").unwrap();
+    let whole = std::fs::read(dir.join("second.mp4")).unwrap();
+    std::fs::write(dir.join("cut.mp4"), &whole[..whole.len() / 2]).unwrap();
+    let failing_lists = [
+        "other.ts",
+        "other.mkv",
+        "other.avi",
+        "missing.mp4",
+        "empty.mp4",
+        "cut.mp4",
+    ]
+    .map(|file| {
         let list = dir.join(format!("{file}.txt"));
         std::fs::write(&list, format!("file 'first.mp4'\nfile '{file}'\n")).unwrap();
         list
@@ -427,6 +438,30 @@ fn aac_filter_is_an_exact_concat_identity_or_preserved_fallback() {
             "0",
             "-i",
             failing_lists[3].to_str().unwrap(),
+            "-c",
+            "copy",
+            "-bsf:a",
+            "aac_adtstoasc",
+        ],
+        vec![
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            failing_lists[4].to_str().unwrap(),
+            "-c",
+            "copy",
+            "-bsf:a",
+            "aac_adtstoasc",
+        ],
+        vec![
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            failing_lists[5].to_str().unwrap(),
             "-c",
             "copy",
             "-bsf:a",
@@ -607,4 +642,145 @@ fn aac_filter_is_an_exact_concat_identity_or_preserved_fallback() {
             assert!(!output.exists());
         }
     }
+}
+
+/// Where each audio packet of `file` is, and its size.
+fn audio_packets(ffprobe: &Path, file: &Path) -> Vec<(usize, usize)> {
+    let listed = Command::new(ffprobe)
+        .args(["-v", "error", "-select_streams", "a:0"])
+        .args(["-show_entries", "packet=pos,size", "-of", "json"])
+        .arg(file)
+        .output()
+        .unwrap();
+    assert!(listed.status.success());
+    let listed: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    let number = |packet: &Value, key: &str| packet[key].as_str().unwrap().parse().unwrap();
+    let packets = listed["packets"].as_array().unwrap().iter();
+    packets
+        .map(|p| (number(p, "pos"), number(p, "size")))
+        .collect()
+}
+
+/// The filter changes a packet, wherever it is, that starts with twelve one
+/// bits or has a single byte, and no other. The first packet of the list is
+/// left out: FFmpeg changes it without the filter too.
+#[test]
+fn aac_filter_refuses_every_packet_the_pinned_ffmpeg_changes() {
+    let pair = test_oracle::require();
+    let ffmpeg = pair.ffmpeg().to_path_buf();
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("ffmpeg-aac-filter-packets-{}", std::process::id()));
+    std::fs::create_dir(&path).unwrap();
+    let owner = FixtureDir(path);
+    let dir = &owner.0;
+    for (name, codec) in [("first", "aac"), ("second", "aac"), ("alac", "alac")] {
+        let generated = Command::new(&ffmpeg)
+            .args(["-nostdin", "-v", "error", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=64x48:rate=25:duration=0.32")
+            .args(["-f", "lavfi", "-i"])
+            .arg("sine=frequency=751:sample_rate=48000:duration=0.298666667")
+            .args(["-c:v", "libx264", "-threads:v", "1", "-bf", "0", "-g", "8"])
+            .args(["-pix_fmt", "yuv420p", "-shortest", "-use_editlist", "0"])
+            .args(["-c:a", codec])
+            .arg(dir.join(format!("{name}.mp4")))
+            .output()
+            .unwrap();
+        assert!(generated.status.success(), "{generated:?}");
+    }
+    let originals = ["first", "second"].map(|name| {
+        let file = dir.join(format!("{name}.mp4"));
+        let packets = audio_packets(pair.ffprobe(), &file);
+        (std::fs::read(file).unwrap(), packets)
+    });
+    let last = originals[0].1.len() - 1;
+    let (_, shortest) = originals[1].1[last];
+    assert!((2..200).contains(&shortest), "{shortest}");
+    let join = |program: &mut Command, files: [&str; 2], options: &[&str], output: &str| {
+        let list = files.map(|file| format!("file '{file}'\n")).concat();
+        std::fs::write(dir.join("list.txt"), list).unwrap();
+        let _ = std::fs::remove_file(dir.join(output));
+        let result = program
+            .args(["-y", "-f", "concat", "-i", "list.txt", "-c", "copy"])
+            .args(options)
+            .arg(output)
+            .current_dir(dir)
+            .env("COREAV_FALLBACK", &ffmpeg)
+            .env_remove("COREAV_STRICT_SAFE")
+            .env_remove("COREAV_FALLBACK_ACTIVE")
+            .output()
+            .unwrap();
+        (result, std::fs::read(dir.join(output)).ok())
+    };
+    let pinned = || {
+        let mut program = Command::new(&ffmpeg);
+        program.args(["-nostdin", "-v", "error"]);
+        program
+    };
+    let native = |strict: bool| {
+        let mut program = Command::new(env!("CARGO_BIN_EXE_coreav"));
+        program
+            .args(strict.then_some("--strict-safe"))
+            .arg("ffmpeg");
+        program
+    };
+    let filter = ["-bsf:a", "aac_adtstoasc"];
+    let cases: &[(usize, usize, &[u8], bool)] = &[
+        (0, 1, &[0xff, 0xf1], true),
+        (0, 5, &[0xff, 0xf0], true),
+        (1, last - 1, &[0xff, 0xf9], true),
+        (1, last, &[0xff, 0xff], true),
+        (0, last, &[0xe0], true),
+        (1, last, &[0x21], true),
+        (0, 5, &[0xff, 0xe0], false),
+        (1, 0, &[0xff, 0xef], false),
+    ];
+    for &(file, packet, start, refused) in cases {
+        let case = format!("file {file}, packet {packet}, {start:02x?}");
+        for (index, (original, packets)) in originals.iter().enumerate() {
+            let mut bytes = original.clone();
+            if index == file {
+                let (at, size) = packets[packet];
+                bytes[at..at + start.len()].copy_from_slice(start);
+                if start.len() == 1 {
+                    let sizes: Vec<u8> = packets
+                        .iter()
+                        .flat_map(|p| u32::try_from(p.1).unwrap().to_be_bytes())
+                        .collect();
+                    let table = bytes.windows(sizes.len()).position(|w| w == sizes).unwrap();
+                    let entry = table + 4 * packet;
+                    assert_eq!(bytes[entry + 3], u8::try_from(size).unwrap());
+                    bytes[entry + 3] = 1;
+                }
+            }
+            std::fs::write(dir.join(format!("changed-{index}.mp4")), bytes).unwrap();
+        }
+        let files = ["changed-0.mp4", "changed-1.mp4"];
+        let (plain, plain_file) = join(&mut pinned(), files, &[], "pinned.mp4");
+        let (filtered, filtered_file) = join(&mut pinned(), files, &filter, "pinned.mp4");
+        assert!(
+            plain.status.success() && filtered.status.success(),
+            "{case}"
+        );
+        assert_eq!(plain_file != filtered_file, refused, "{case}");
+        let (result, unfiltered) = join(&mut native(true), files, &[], "native.mp4");
+        assert!(result.status.success(), "{case}: {result:?}");
+        let (result, output) = join(&mut native(true), files, &filter, "native.mp4");
+        if refused {
+            assert_eq!(result.status.code(), Some(4), "{case}: {result:?}");
+            assert!(String::from_utf8_lossy(&result.stderr).contains("bitstream filters"));
+            assert!(output.is_none(), "{case}");
+            let (result, output) = join(&mut native(false), files, &filter, "native.mp4");
+            assert!(result.status.success(), "{case}: {result:?}");
+            assert!(output == filtered_file, "{case}");
+        } else {
+            assert!(result.status.success(), "{case}: {result:?}");
+            assert!(output == unfiltered, "{case}");
+        }
+    }
+    let files = ["alac.mp4", "alac.mp4"];
+    let (_, unfiltered) = join(&mut native(true), files, &["-an"], "native.mp4");
+    let options = [&filter[..], &["-an"]].concat();
+    let (result, output) = join(&mut native(true), files, &options, "native.mp4");
+    assert!(result.status.success(), "{result:?}");
+    assert!(output.is_some() && output == unfiltered);
 }

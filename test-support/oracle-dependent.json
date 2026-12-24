@@ -73,7 +73,8 @@
     "unedited_video_copy_normalizes_its_origin_without_losing_frames"
   ],
   "crates/coreav-cli/tests/ffmpeg_aac_filter.rs": [
-    "aac_filter_is_an_exact_concat_identity_or_preserved_fallback"
+    "aac_filter_is_an_exact_concat_identity_or_preserved_fallback",
+    "aac_filter_refuses_every_packet_the_pinned_ffmpeg_changes"
   ],
   "crates/coreav-cli/tests/ffmpeg_audio_options.rs": [
     "aac_terminal_timing_matches_the_complete_oracle_boxes",
