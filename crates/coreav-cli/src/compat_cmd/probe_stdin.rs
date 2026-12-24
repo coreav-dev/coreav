@@ -10,6 +10,7 @@ use coreav_cli::error::Failure;
 use coreav_cli::fallback::{NotNative, Tool};
 use coreav_cli::ffprobe::args::Options;
 use coreav_cli::ffprobe::{self, Reach};
+use coreav_cli::stdin::Stdin;
 use coreav_cli::strict_safe::StrictSafe;
 use coreav_isobmff::{BoxHeader, Error, Limits, MAX_HEADER_LEN, Parsed, Source, parse_box_header};
 
@@ -50,7 +51,7 @@ pub(super) fn run(args: &[String], options: &Options, strict_safe: StrictSafe) -
     let Ok(input) = EncodedInput::create().and_then(EncodedInput::unnamed) else {
         return refuse();
     };
-    let mut stream = Stream::new(fallback_cmd::Stdin::lock(), input, SPOOL_LIMIT);
+    let mut stream = Stream::new(Stdin::lock(), input, SPOOL_LIMIT);
     let rendered = native(&mut stream, options);
     if let Some(error) = &stream.failed {
         return unread(error);

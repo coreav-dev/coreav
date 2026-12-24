@@ -13,6 +13,7 @@ use std::process::{Command, ExitCode};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use coreav_cli::fallback::{self, NotNative, NotRun, Tool, executable};
+use coreav_cli::stdin::Stdin;
 use coreav_cli::strict_safe::StrictSafe;
 
 use super::compat_cmd::{EXIT_UNSUPPORTED, multicall};
@@ -24,44 +25,6 @@ const GUARD: &str = "COREAV_FALLBACK_ACTIVE";
 /// Seconds from 1904-01-01 to 1970-01-01, the epoch [`coreav_cli::time::rfc3339`]
 /// counts from.
 const SECONDS_1904_TO_1970: u64 = 2_082_844_800;
-
-/// Standard input, read to its end even where another process has made the
-/// descriptor non-blocking.
-pub struct Stdin(std::io::StdinLock<'static>);
-
-impl Stdin {
-    pub fn lock() -> Self {
-        Self(std::io::stdin().lock())
-    }
-}
-
-impl Read for Stdin {
-    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
-        loop {
-            match self.0.read(bytes) {
-                #[cfg(unix)]
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    use rustix::event::{PollFd, PollFlags, poll};
-                    let stdin = std::io::stdin();
-                    let mut ready = [PollFd::new(&stdin, PollFlags::IN)];
-                    match poll(&mut ready, None) {
-                        Err(rustix::io::Errno::INTR) => {}
-                        Err(errno) => return Err(errno.into()),
-                        Ok(_)
-                            if ready
-                                .iter()
-                                .any(|fd| fd.revents().contains(PollFlags::NVAL)) =>
-                        {
-                            return Err(error);
-                        }
-                        Ok(_) => {}
-                    }
-                }
-                result => return result,
-            }
-        }
-    }
-}
 
 enum Input {
     Complete(std::fs::File, super::compat_cmd::EncodedInput),
