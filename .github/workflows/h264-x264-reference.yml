@@ -88,7 +88,7 @@ jobs:
           if [ "$SHARD" = 0 ]; then
             sudo apt-get install -y --no-install-recommends valgrind
             for cell in "A 640 480" "B 368 800" "D 640 368" "E 640 368"; do set -- $cell
-              for name in base bmi avx v3; do
+              for name in base run v3; do
                 valgrind --tool=callgrind --callgrind-out-file=/tmp/$name-$1.cg "$RUNNER_TEMP/bin/native-$name" $2 $3 28 30 "$RUNNER_TEMP/work/$1.yuv" /tmp/o /tmp/r 250 1 2>&1 | grep Collected | sed "s/^/$name $1 /" >> "$RUNNER_TEMP/lab/ir.txt"
                 callgrind_annotate --inclusive=no --auto=no --threshold=98 /tmp/$name-$1.cg > "$RUNNER_TEMP/lab/$name-$1.functions.txt"
               done
