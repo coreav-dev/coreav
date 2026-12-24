@@ -10,7 +10,8 @@ import h264_p_conformance as p
 
 
 def expected_qps(raw, width, height, frames, crf, interval, offset=0):
-    """The QP of each picture in output order, `offset` more for a B picture."""
+    """The QP of each picture in output order as an I or P picture, or as a B
+    picture `offset` coarser than a P picture."""
     size = width * height * 3 // 2
     p.g1.require(len(raw), size * frames, 'complete CRF input')
     qps = []
@@ -25,8 +26,11 @@ def expected_qps(raw, width, height, frames, crf, interval, offset=0):
                 sad += sum(abs(value - mean) for value in block)
         activity = sad // (width * height)
         correction = sum(activity >= threshold for threshold in (8, 12, 24)) - 1
-        adjustment = max(-1, correction - int(frame % interval == 0))
-        qps.append(min(51, max(10, crf + adjustment + offset)))
+        if interval == 1:
+            correction = max(-1, correction - 1)
+        elif offset == 0 and frame % interval == 0:
+            correction += p.I_QP_OFFSET
+        qps.append(min(51, max(10, crf + correction + offset)))
     return qps
 
 

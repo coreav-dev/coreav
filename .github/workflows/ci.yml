@@ -1444,7 +1444,8 @@ jobs:
           COREAV_FFMPEG: ${{ runner.temp }}/coreav-oracle-bin/ffmpeg
         run: |
           cargo test --locked --release -p coreav-cli --features native-h264,aac,libopus \
-            --test ffmpeg_audio_options --test ffmpeg_late_audio --test ffmpeg_ogg --target-dir target/fallback
+            --test ffmpeg_audio_options --test ffmpeg_late_audio --test ffmpeg_ogg \
+            --test ffmpeg_strict --target-dir target/fallback
 
   # `coreav transcode` and the audio encoders on the ISO base media fixtures,
   # with the same setup and build as isobmff-decode.

@@ -274,6 +274,8 @@ pub struct Command {
     pub map_metadata: MapMetadata,
     /// `-segment_time`, for the segment muxer (2 seconds by default).
     pub segment_time: Rational,
+    /// `-strict -2` or `-strict experimental` after the input.
+    pub experimental: bool,
     /// `-y`, `-n`.
     pub overwrite: Overwrite,
 }
@@ -321,7 +323,8 @@ const GLOBAL: [(&str, Arity); 7] = [
 ];
 
 /// Options that apply to the next file named, codec options aside.
-const PER_FILE: [(&str, Arity); 38] = [
+const PER_FILE: [(&str, Arity); 39] = [
+    ("-strict", Arity::Value),
     ("-bsf:v", Arity::Value),
     ("-ar", Arity::Value),
     ("-ac", Arity::Value),
@@ -935,6 +938,7 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
         no_data: false,
         map_metadata: MapMetadata::Default,
         segment_time: Rational::from_int(2),
+        experimental: false,
         overwrite,
     };
     let input_format = input_options
@@ -1226,6 +1230,14 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
                     )
                 })?;
             }
+            "-strict" if matches!(text, "-2" | "experimental") => command.experimental = true,
+            "-strict" => {
+                return Err(not_native(
+                    option,
+                    Some(text),
+                    "of the strictness levels only -2 (experimental) is native",
+                ));
+            }
             "-an" => command.no_audio = true,
             "-vn" => command.no_video = true,
             "-sn" => command.no_subtitle = true,
@@ -1240,6 +1252,9 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
         }
     }
     command.muxer = muxer(format, output)?;
+    if command.experimental && raw {
+        return Err(Refusal::not_native("-strict with raw PCM input"));
+    }
     if stdin(input) && !matches!(command.muxer, Muxer::S16le | Muxer::F32le) {
         return Err(Refusal::not_native("an input from a pipe"));
     }
@@ -2113,7 +2128,7 @@ mod tests {
             ("-q:a 2", "-q:a", None),
             ("-vbr 3", "-vbr", None),
             ("-af volume=2", "-af", None),
-            ("-strict experimental", "-strict", None),
+            ("-strict 1", "-strict", Some("1")),
             ("-c:a libfdk_aac", "-c:a", Some("libfdk_aac")),
             ("-c:a aac_at", "-c:a", Some("aac_at")),
         ] {

@@ -17,10 +17,12 @@ import h264_g1_conformance as g1
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 QPS = (10, 16, 28, 40, 51)
 # The most B pictures the encoder codes between two reference
-# pictures, and how much coarser their QP is: B_QP_OFFSET outside a run of
-# three, MIDDLE_QP_OFFSET for the middle B picture of a run of three (a
+# pictures, and how much coarser than a P picture each picture is quantized:
+# I_QP_OFFSET for an I picture that others are predicted from, B_QP_OFFSET for
+# a B picture outside a run of three, MIDDLE_QP_OFFSET for the middle B picture of a run of three (a
 # reference picture) and OUTER_QP_OFFSET for the two around it.
 B_PICTURES = 3
+I_QP_OFFSET = -3
 B_QP_OFFSET = 4
 MIDDLE_QP_OFFSET = 5
 OUTER_QP_OFFSET = 6
@@ -371,8 +373,8 @@ def inspect(data, width, height, qp, frames, deblocking=False, interval=20, *, p
     QP of each picture in output order as an I or P picture, and
     `b_picture_qps` maps each B picture QP offset (B_QP_OFFSET,
     MIDDLE_QP_OFFSET, OUTER_QP_OFFSET) to the QP of each picture as such a B
-    picture; without them, I and P pictures have `qp` and B pictures their
-    offset more."""
+    picture; without them, P pictures have `qp`, I pictures I_QP_OFFSET more
+    unless every picture is one, and B pictures their offset more."""
     if width % 2 or height % 2:
         raise ValueError('4:2:0 geometry must be even')
     bounded(width, 16, 1920, 'width')
@@ -462,7 +464,8 @@ def inspect(data, width, height, qp, frames, deblocking=False, interval=20, *, p
         if kind != 'B':
             frame_num = (frame_num + 1) % 16
         if picture_qps is None:
-            selected_qp = min(51, qp + offset) if b else qp
+            finer = I_QP_OFFSET if idr and interval > 1 else 0
+            selected_qp = min(51, qp + offset) if b else max(10, qp + finer)
         elif b:
             if b_picture_qps is None or offset not in b_picture_qps:
                 raise ValueError('B picture without a B picture QP')
@@ -542,7 +545,8 @@ def chroma_sample(sample, xq, yq):
 
 
 def synthetic(width, height, frames, kind, phase=(0, 0)):
-    if kind not in ('still', 'reset', 'integer', 'cropped', 'chroma', 'opposing', 'abrupt', 'phase', 'cycle', 'blocks'):
+    if kind not in ('still', 'reset', 'integer', 'cropped', 'chroma', 'opposing', 'abrupt', 'phase', 'cycle', 'blocks',
+                    'fade'):
         raise ValueError('unknown P fixture')
     out = bytearray()
     for frame in range(frames):
@@ -564,7 +568,7 @@ def synthetic(width, height, frames, kind, phase=(0, 0)):
                         state = (frame + key) % (2, 3, 5, 6, 7)[key % 5]
                         dx = (((key % 3) - 1) * 2 * frame + 13 * state) * 4
                         dy = (((key // 3 % 3) - 1) * frame + 11 * state) * 4
-                    elif kind in ('integer', 'cropped'):
+                    elif kind in ('integer', 'cropped', 'fade'):
                         dx, dy = -4 * frame, 4 * frame
                     elif kind == 'phase' and frame:
                         dx, dy = phase[0] - 4, phase[1] - 4
@@ -581,6 +585,8 @@ def synthetic(width, height, frames, kind, phase=(0, 0)):
                     else:
                         value = (luma_sample(sample, x * 4 + dx, y * 4 + dy) if component == 0
                                  else chroma_sample(sample, x * 8 + dx, y * 8 + dy))
+                    if kind == 'fade':
+                        value = (value * (frames - frame) + (255 - value) * frame) // frames
                     out.append(value)
     return bytes(out)
 
@@ -590,7 +596,7 @@ def cells():
             ('chroma', 16, 16, 3, 20, 28), ('opposing', 32, 16, 3, 20, 40),
             ('abrupt', 16, 16, 3, 20, 51), ('still', 16, 16, 19, 20, 28),
             ('reset', 16, 16, 7, 3, 28), ('chroma', 32, 32, 19, 20, 28), ('cycle', 32, 32, 19, 20, 28),
-            ('blocks', 66, 38, 24, 32, 28))
+            ('blocks', 66, 38, 24, 32, 28), ('fade', 32, 32, 19, 20, 28))
     result = []
     for kind, width, height, frames, interval, qp in base:
         for enabled in (False, True):

@@ -219,6 +219,7 @@ pub(super) fn decide(
                 context,
                 contexts: row_contexts,
                 qp: slice.qp,
+                compact: slice.compact,
                 #[cfg(test)]
                 pending_skip: 0,
             };
@@ -360,6 +361,7 @@ mod tests {
                     id: 0,
                     frame_num: 0,
                     qp: 28,
+                    compact: false,
                 },
                 Sources {
                     refs: [&[], &[]],
