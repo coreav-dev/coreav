@@ -441,6 +441,18 @@ class MainPlan(unittest.TestCase):
         self.assertEqual(set(plan['deny']), {'deny', 'deny-checks'})
         self.assertEqual(sum(sum(jobs.values()) for jobs in plan.values()), 18)
 
+    def test_deny_installs_rust_before_a_test_can_start_it(self):
+        steps = self.workflows['deny']['jobs']['deny-checks']['steps']
+        install, = [i for i, s in enumerate(steps) if s.get('uses', '').startswith('dtolnay/rust-toolchain@')]
+        for i, step in enumerate(steps):
+            if any(word in step.get('run', '') for word in ('unittest', 'cargo', 'rustup', 'python3 -I scripts/')):
+                self.assertLess(install, i, step['name'])
+        for event, reuse, runs in (('pull_request', '', True), ('merge_group', '', True), ('merge_group', 'true', True),
+                                   ('push', '', True), ('push', 'true', False)):
+            with self.subTest(event=event, reuse=reuse):
+                context = {'github': {'event_name': event}, 'steps': {'result': {'outputs': {'reuse': reuse}}}}
+                self.assertEqual(bool(evaluate(steps[install]['if'], context)), runs)
+
     def test_proven_groups_keep_only_gate_and_report_jobs(self):
         plan = self.plan('merge_group', True)
         self.assertEqual(set(plan['ci']), {'ci-changes', 'ci-report'})
