@@ -173,6 +173,8 @@ fn probe(dir: &Path, file: &str) -> String {
 }
 
 /// Runs one command both ways and compares the complete files' structure.
+/// The bit rates keep a second of audio within one page: at higher ones the
+/// packet sizes, which differ between builds of libopus, decide its end.
 fn compare(dir: &Path, args: &[&str], output: &str) -> Ogg {
     let (mine, theirs) = (format!("mine.{output}"), format!("theirs.{output}"));
     native(dir, &[args, &[&mine]].concat());
@@ -215,7 +217,7 @@ fn ogg_opus_files_have_the_oracles_structure() {
     compare(dir, &["-i", "mono.mkv", "-c:a", "libopus"], "ogg");
     for options in [
         &["-vn"][..],
-        &["-map", "0:a:0", "-b:a", "510k"],
+        &["-map", "0:a:0", "-b:a", "160k"],
         &["-vn", "-map_metadata", "-1", "-ar", "48000", "-ac", "2"],
     ] {
         compare(
