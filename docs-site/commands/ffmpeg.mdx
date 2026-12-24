@@ -19,7 +19,7 @@ import Help from '/snippets/help/ffmpeg.mdx';
 | A copy to `.avi` (or `-f avi`) from MP4 or MOV | Bounded H.264, MP3 and integer PCM packet output |
 | `-ss`, `-t` or `-to`, before or after `-i` | [`coreav clip`](/commands/clip), or for a copy of one audio stream and no video, a clip of that audio alone |
 | `-f segment` with MP4 segments | [`coreav split --every`](/commands/split) at `-segment_time` |
-| `-f concat` with an MP4 output | [`coreav join`](/commands/join) of the list's files |
+| `-f concat` with an MP4 output, also with `-bsf:a aac_adtstoasc` | [`coreav join`](/commands/join) of the list's files |
 | One audio stream to `.wav` or `-f wav` | Signed 16-bit little-endian PCM, the default codec for WAV |
 | One audio stream with `-f s16le` or `-f f32le` after `-i` | Registered raw PCM paths to a file or standard output |
 | `-f s16le -ar RATE -ac CHANNELS` before `-i`, to WAV or raw S16 | Explicit mono/stereo raw input, with optional output rate conversion |

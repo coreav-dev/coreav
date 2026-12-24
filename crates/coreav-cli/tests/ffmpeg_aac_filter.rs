@@ -1,4 +1,5 @@
-//! AAC concat filtering stays refused until complete output is byte-exact.
+//! `-bsf:a aac_adtstoasc` on a join changes nothing for AAC without ADTS
+//! headers, and any other bitstream filter reaches the exact fallback.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
 #[path = "../../../test-support/oracle.rs"]
@@ -176,52 +177,30 @@ fn aac_filter_is_an_exact_concat_identity_or_preserved_fallback() {
                 "filter-av"
             },
         );
-        for existing in [false, true] {
-            if existing {
-                std::fs::write(&output, b"existing output").unwrap();
-            }
-            let entries = std::fs::read_dir(dir).unwrap().count();
-            let refused = Command::new(bin)
-                .args(["--strict-safe", "ffmpeg"])
-                .args(&args)
-                .arg(&output)
-                .env_remove("COREAV_FALLBACK_ACTIVE")
-                .output()
-                .unwrap();
-            assert_eq!(
-                refused.status.code(),
-                Some(4),
-                "{}",
-                String::from_utf8_lossy(&refused.stderr)
-            );
-            assert!(refused.stdout.is_empty());
-            assert_eq!(std::fs::read_dir(dir).unwrap().count(), entries);
-            if existing {
-                assert_eq!(std::fs::read(&output).unwrap(), b"existing output");
+        check_plain(
+            &args[1..],
+            &output,
+            &reference,
+            if video_only {
+                "filter-video"
             } else {
-                assert!(!output.exists());
-            }
-            let fallback = Command::new(bin)
-                .arg("ffmpeg")
-                .args(&args)
-                .arg(&output)
-                .env("COREAV_FALLBACK", &ffmpeg)
-                .env_remove("COREAV_STRICT_SAFE")
+                "filter-av"
+            },
+        );
+        let native = |args: &[&str], output: &Path| {
+            let result = Command::new(bin)
+                .args(["--strict-safe", "ffmpeg", "-y"])
+                .args(args)
+                .arg(output)
                 .env_remove("COREAV_FALLBACK_ACTIVE")
                 .output()
                 .unwrap();
-            assert_eq!(fallback.status.code(), pin.status.code());
-            assert_eq!(fallback.stdout, pin.stdout);
-            assert_eq!(
-                std::fs::read(&output).unwrap(),
-                std::fs::read(&reference).unwrap()
-            );
-            assert_eq!(
-                std::fs::read_dir(dir).unwrap().count(),
-                entries + usize::from(!existing)
-            );
-            std::fs::remove_file(&output).unwrap();
-        }
+            assert!(result.status.success(), "{result:?}");
+            let bytes = std::fs::read(output).unwrap();
+            std::fs::remove_file(output).unwrap();
+            bytes
+        };
+        assert_eq!(native(&args[1..], &output), native(&plain, &ordinary));
     }
     let alac = dir.join("alac.mp4");
     let generated = Command::new(&ffmpeg)

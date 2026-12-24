@@ -719,6 +719,9 @@ pub struct JoinOptions {
 pub struct JoinCompatibility {
     /// Format-level encoder identification written to the output metadata.
     pub muxer_encoder: String,
+    /// Fail on an AAC packet that starts with an ADTS sync word (ISO/IEC
+    /// 14496-3 1.A.3.2.1) instead of copying it.
+    pub refuse_adts: bool,
 }
 
 /// One input of a join. Times are exact, in seconds.

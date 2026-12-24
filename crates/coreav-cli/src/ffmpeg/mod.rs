@@ -260,7 +260,8 @@ writers, with ffmpeg's stream selection (-map, -vn, -an, -sn, -dn):
   .avi (or -f avi): bounded H.264, MP3 and integer PCM packet output
   -ss, -t or -to, before or after -i: a clip
   -f segment with MP4 segments: a split every -segment_time
-  -f concat with an MP4 output: a join of the list's files
+  -f concat with an MP4 output: a join of the list's files, also with
+    -bsf:a aac_adtstoasc
   one FLAC audio stream to .wav (or -f wav): pcm_s16le by default
   -f s16le or -f f32le after -i: headerless PCM to a file or stdout
   raw audio stdout names: -, pipe: or pipe:1
@@ -964,6 +965,18 @@ pub fn plan(
                 ));
             }
         };
+        if command.aac_filter
+            && let JoinAudio::Stream(index) = audio
+            && !report.streams.get(index).is_some_and(|stream| {
+                stream.entries.iter().any(|(key, value)| {
+                    *key == "codec_name" && matches!(value, Value::Str(name) if name == "aac")
+                })
+            })
+        {
+            return Err(Refusal::not_native(
+                "bitstream filters: aac_adtstoasc on audio other than AAC",
+            ));
+        }
         return Ok(Job::Join {
             paths,
             video,
@@ -2678,6 +2691,7 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
                 placement: Placement::At(offsets.clone()),
                 compatibility: Some(coreav_isobmff_write::JoinCompatibility {
                     muxer_encoder: MUXER_ENCODER.to_owned(),
+                    refuse_adts: command.aac_filter,
                 }),
             };
             let summary =

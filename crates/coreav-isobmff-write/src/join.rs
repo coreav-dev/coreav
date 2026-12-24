@@ -191,6 +191,7 @@ pub fn join_mp4<S: Source, W: Write>(
                     limits,
                     &mut budget,
                     &mut flac_survey,
+                    compatibility.is_some_and(|c| c.refuse_adts),
                 )
                 .map_err(|e| at(input, e))?,
             ),
@@ -1424,7 +1425,9 @@ fn audio_span<'a, S: Source>(
     limits: &Limits,
     budget: &mut Budget,
     flac_survey: &mut Option<flac::Survey>,
+    refuse_adts: bool,
 ) -> Result<AudioSpan<'a>, Error> {
+    let refuse_adts = refuse_adts && track.description.codec == Codec::Aac;
     let gapless = gapless(movie, track, &mut Shared(source))?;
     let timeline = Timeline::with_several(track, movie, gapless)?;
     let scaled = Scaled::of(&timeline)?;
@@ -1438,6 +1441,15 @@ fn audio_span<'a, S: Source>(
     let mut next_dts: Option<i64> = None;
     for packet in movie.packets(track.index, Shared(source), limits, budget)? {
         let packet = packet?;
+        if refuse_adts && packet.size >= 2 {
+            let mut start = [0; 2];
+            Shared(source).read_exact_at(packet.offset, &mut start)?;
+            if u16::from_be_bytes(start) >> 4 == 0xFFF {
+                return Err(unsupported(
+                    "bitstream filters: an AAC packet that starts with an ADTS sync word",
+                ));
+            }
+        }
         if let Some(survey) = flac_survey.as_mut() {
             let valid = flac::header(source, &packet)?.is_some_and(|head| {
                 track

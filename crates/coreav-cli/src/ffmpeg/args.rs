@@ -342,6 +342,8 @@ pub struct Command {
     pub frames: FrameOptions,
     /// `-noautorotate` before the input.
     pub noautorotate: bool,
+    /// `-bsf:a aac_adtstoasc` on the output of a join.
+    pub aac_filter: bool,
     /// `-vn`.
     pub no_video: bool,
     /// `-an`.
@@ -414,7 +416,7 @@ pub(super) const OPUS_OPTIONS: [&str; 7] = [
 ];
 
 /// Options that apply to the next file named, codec options aside.
-const PER_FILE: [(&str, Arity); 46] = [
+const PER_FILE: [(&str, Arity); 47] = [
     ("-vbr", Arity::Value),
     ("-application", Arity::Value),
     ("-frame_duration", Arity::Value),
@@ -424,6 +426,7 @@ const PER_FILE: [(&str, Arity); 46] = [
     ("-packet_loss", Arity::Value),
     ("-strict", Arity::Value),
     ("-bsf:v", Arity::Value),
+    ("-bsf:a", Arity::Value),
     ("-ar", Arity::Value),
     ("-ac", Arity::Value),
     ("-frames:v", Arity::Value),
@@ -1038,6 +1041,7 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
         map_metadata: MapMetadata::Default,
         segment_time: Rational::from_int(2),
         experimental: false,
+        aac_filter: false,
         overwrite,
     };
     let input_format = input_options
@@ -1205,6 +1209,19 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
         }
         match option {
             "-bsf:v" => {}
+            "-bsf:a"
+                if text == "aac_adtstoasc"
+                    && matches!(command.demuxer, Some(Demuxer::Concat { .. })) =>
+            {
+                command.aac_filter = true;
+            }
+            "-bsf:a" => {
+                return Err(not_native(
+                    option,
+                    Some(text),
+                    "bitstream filters are not applied, except aac_adtstoasc in a join, which leaves its AAC as it is",
+                ));
+            }
             "-frames:v" | "-vframes" => {
                 command.frames.limit = Some(text.parse().map_err(|_| {
                     not_native(
