@@ -142,31 +142,44 @@ def library(line):
     return f'library {pathlib.PurePath(match[2]).name}: {match[1]}' if match else 'library'
 
 
+def short(name):
+    return re.sub(r'<[^<>]*>|<[^<>]*>', '', re.sub(r'<[^<>]*>', '', name)).replace('coreav_av1::', '').replace('coreav_kernels_av1::', 'k::')
+
+
 def profile(binary, stream, work):
     data = work / 'perf.data'
-    pinned(['perf', 'record', '-q', '-e', 'cpu-clock', '-F', '1999', '-o', data, binary, stream])
-    script = subprocess.run(['perf', 'script', '-i', str(data), '-F', 'ip,sym,dso'], check=True, capture_output=True,
+    pinned(['perf', 'record', '-q', '-e', 'cpu-clock', '-F', '1999', '--call-graph', 'fp', '-o', data, binary, stream])
+    script = subprocess.run(['perf', 'script', '-i', str(data), '-F', 'ip,sym,dso', '--no-inline'], check=True, capture_output=True,
                             text=True, timeout=3600).stdout
-    samples = collections.Counter()
-    names = {}
-    for line in script.splitlines():
-        fields = line.split()
-        if fields:
-            address = int(fields[0], 16)
-            samples[address] += 1
-            names[address] = line
-    own = [a for a in samples if pathlib.Path(binary).name in names[a]]
+    samples = [[line.strip() for line in block.splitlines() if line.strip()] for block in script.split('\n\n')]
+    samples = [s for s in samples if s]
+    program = pathlib.Path(binary).name
+    own = {int(l.split()[0], 16) for s in samples for l in s if l.endswith(f'/{program})')}
     resolved = chains(subprocess.run(['addr2line', '-a', '-f', '-i', '-C', '-e', str(binary)], check=True,
                                      input='\n'.join(hex(a) for a in own), capture_output=True, text=True,
                                      timeout=3600).stdout)
-    counts = collections.Counter()
-    for address, count in samples.items():
-        if address in resolved:
-            counts[family(resolved[address])] += count
+    found = {k: collections.Counter() for k in ('family', 'function', 'line', 'library', 'inclusive')}
+
+    def ours(chain):
+        return [(short(n), pathlib.PurePath(q).name) for n, q in chain if FRAME.search(q)]
+    for s in samples:
+        first = int(s[0].split()[0], 16)
+        frames = [ours(resolved[a]) for a in (int(l.split()[0], 16) for l in s) if a in resolved]
+        frames = [f for f in frames if f]
+        if first in resolved:
+            found['family'][family(resolved[first])] += 1
+            chain = ours(resolved[first]) or [('?', '?')]
+            found['function'][' < '.join(n for n, _ in chain[:3]) + ' @ ' + chain[-1][0]] += 1
+            found['line'][chain[0][0] + ' ' + chain[0][1]] += 1
         else:
-            counts[library(names[address])] += count
-    total = sum(counts.values())
-    return {name: count / total for name, count in counts.most_common()}
+            name = library(s[0])
+            found['family'][name] += 1
+            callers = [' '.join(f[0]) for f in frames[:3]]
+            found['library'][re.sub(r'_(avx\w*|evex|sse2)_unaligned\w*', '', name) + ' <- ' + ' <- '.join(callers)] += 1
+        for n in {n for f in frames for n, _ in f}:
+            found['inclusive'][n] += 1
+    total = len(samples)
+    return {k: {n: c / total for n, c in v.most_common(400)} for k, v in found.items()}
 
 
 def run(args):
@@ -203,29 +216,8 @@ def measure(path, work, args):
     probed = subprocess.run([args.ffprobe, '-v', 'error', '-show_entries', 'stream=width,height,pix_fmt', '-of', 'json',
                              str(stream)], check=True, capture_output=True, timeout=600)
     video = json.loads(probed.stdout)['streams'][0]
-    arms = {'candidate': [args.candidate, stream], 'oracle': oracle_command(args.ffmpeg, stream)}
-    if args.baseline:
-        arms['baseline'] = [args.baseline, stream]
-    times = {name: [] for name in arms}
-    shown = {name: set() for name in arms}
-    shown['oracle'].add(oracle_frames(args.ffmpeg, stream))
-    for _ in range(args.repeats):
-        for name, command in arms.items():
-            elapsed, output = seconds(command)
-            times[name].append(elapsed)
-            if name != 'oracle':
-                shown[name].add(int(output))
-    frames = matched_frames(shown)
-    profiles = {'candidate': args.profiled}
-    if args.baseline_profiled:
-        profiles['baseline'] = args.baseline_profiled
-    return {'width': video['width'], 'height': video['height'], 'format': video['pix_fmt'], 'frames': frames,
-            'seconds': {name: min(t) for name, t in times.items()},
-            'spread': {name: max(t) / min(t) for name, t in times.items()},
-            'instructions': {name: av1_speed.instructions(list(map(str, command)))
-                             for name, command in arms.items() if name != 'oracle'},
-            'profile': {name: profile(binary, stream, work) for name, binary in profiles.items()},
-            'scaling': scaling(args, stream, frames), 'cpus': os.cpu_count()}
+    return {'width': video['width'], 'height': video['height'], 'format': video['pix_fmt'],
+            'profile': profile(args.profiled, stream, work)}
 
 
 def geomean(values):

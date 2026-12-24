@@ -165,7 +165,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --locked --profile dist -p coreav-backend-av1 --example decode --target-dir "$RUNNER_TEMP/candidate"
-          RUSTFLAGS='-C relocation-model=static' \
+          RUSTFLAGS='-C relocation-model=static -C force-frame-pointers=yes' \
             cargo build --locked --profile av1-measurement -p coreav-backend-av1 --example decode --target-dir "$RUNNER_TEMP/profiled"
           if [ -d "$RUNNER_TEMP/baseline" ]; then
             cd "$RUNNER_TEMP/baseline"
@@ -178,7 +178,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends "linux-tools-$(uname -r)" binutils valgrind
-          sudo sysctl -w kernel.perf_event_paranoid=1
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
       - uses: ./.github/actions/oracle-cache
       - name: Install the pinned binary oracle
         run: scripts/install-ci-oracle-ffmpeg.sh "$RUNNER_TEMP/oracle"
