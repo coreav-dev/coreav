@@ -110,6 +110,16 @@ impl IntraReferences {
         Ok(())
     }
 
+    /// Appends one available reference.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Buffer`] if the largest block has fewer references.
+    #[inline]
+    pub fn sample(&mut self, sample: u16) -> Result<(), Error> {
+        self.row(&[sample])
+    }
+
     /// Appends available references in order.
     ///
     /// # Errors

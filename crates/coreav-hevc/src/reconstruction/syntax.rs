@@ -1680,10 +1680,8 @@ impl Walker<'_, '_, '_> {
         };
         let mask = 1 << block.component;
         let constrained = self.input.pps.constrained_intra;
-        let available = |cell: Option<&Cell>| {
-            cell.is_some_and(|cell| {
-                cell.has_samples(self.slice, mask) && (!constrained || cell.mode().is_some())
-            })
+        let available = |cell: &Cell| {
+            cell.has_samples(self.slice, mask) && (!constrained || cell.mode().is_some())
         };
         if let Some(column) = column {
             let cells = cells(column, luma_y)?;
@@ -1691,9 +1689,13 @@ impl Walker<'_, '_, '_> {
             let inside = inside(luma_y, bottom);
             let count = units(inside);
             references.missing(2 * side - inside)?;
-            let below = (0..count).fold(0, |bits, cell| {
-                bits << 1 | u64::from(available(cells.get(cell * columns)))
-            });
+            let below = cells
+                .iter()
+                .step_by(columns)
+                .zip((0..count).rev())
+                .fold(0, |bits, (cell, at)| {
+                    bits | u64::from(available(cell)) << at
+                });
             for_runs(count, below, |run, available| {
                 let top = (count - run.end) << unit;
                 let length = inside.min((count - run.start) << unit) - top;
@@ -1708,21 +1710,27 @@ impl Walker<'_, '_, '_> {
         } else {
             references.missing(2 * side)?;
         }
-        match (column, line) {
-            (Some(column), Some(line)) if available(cells(column, line)?.first()) => {
-                let corner = samples(x - 1, y - 1)?.get(..1).unwrap_or_default();
-                references.row(corner)?;
+        let corner = match (column, line) {
+            (Some(column), Some(line)) if cells(column, line)?.first().is_some_and(available) => {
+                samples(x - 1, y - 1)?.first()
             }
-            _ => references.missing(1)?,
+            _ => None,
+        };
+        match corner {
+            Some(&corner) => references.sample(corner)?,
+            None => references.missing(1)?,
         }
         if let Some(line) = line {
             let cells = cells(luma_x, line)?;
             let row = samples(x, y - 1)?;
             let inside = inside(luma_x, right);
             let count = units(inside);
-            let above = (0..count).fold(0, |bits, cell| {
-                bits | u64::from(available(cells.get(cell))) << cell
-            });
+            let above = cells
+                .get(..count)
+                .ok_or(Error::InvalidData("intra_cell_address"))?
+                .iter()
+                .rev()
+                .fold(0, |bits, cell| bits << 1 | u64::from(available(cell)));
             for_runs(count, above, |run, available| {
                 let samples = run.start << unit..inside.min(run.end << unit);
                 if available {
