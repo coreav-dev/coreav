@@ -125,6 +125,8 @@ fn seeks_match_the_pinned_ffmpeg() {
         ("ntsc.mp4", "0.06675", &["-frames:v", "2"]),
         ("thirty.mp4", "0.205", &[]),
         ("short.mp4", "0.3", &["-frames:v", "3"]),
+        // After the audio's end.
+        ("short.mp4", "0.6", &[]),
         ("longer.mp4", "1.5", &[]),
         ("open.mp4", "0.65", &["-frames:v", "5"]),
         ("open.mp4", "1.15", &[]),
@@ -220,11 +222,10 @@ fn unmatched_seeks_refuse_without_touching_the_destination() {
     ffmpeg(&[&["-f", "lavfi", "-i", long], &coded[..]].concat(), dir);
     let seek: &[&str] = &["-ss", "0.24"];
     let cases: &[(&[&str], &str, &[&str])] = &[
-        // Nothing of the video, or of the audio, is left.
+        // Nothing of the video is left.
         (&["-ss", "3"], "ten.mp4", &[]),
         (&["-ss", "1.95"], "ten.mp4", &["-frames:v", "1"]),
         (&["-ss", "2.5"], "longer.mp4", &[]),
-        (&["-ss", "0.6"], "short.mp4", &[]),
         (seek, "ten.mp4", &["-t", "0.05"]),
         // Times the encode does not combine.
         (seek, "ten.mp4", &["-ss", "0.2"]),

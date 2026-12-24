@@ -532,9 +532,8 @@ fn decode_mp4<'scope, 'env, S: Source>(
         let following = next_mp4(&mut packets, &mut after, limits);
         let mut trim = Trim::default();
         if trims && matches!(following, Ok(None)) && packet.duration != 0 {
-            let start = u64::try_from(since(&packet)).unwrap_or(u64::MAX);
             trim.declared = Some(Duration {
-                start: scale(start, rate, timescale),
+                start: u64::try_from(since(&packet)).unwrap_or(u64::MAX),
                 ticks: packet.duration,
                 timescale,
             });

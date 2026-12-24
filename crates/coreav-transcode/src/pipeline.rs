@@ -370,6 +370,9 @@ pub enum Error {
     /// The audio stream to encode could not be decoded, or the source
     /// could not be read for it (`coreav-audio`'s error).
     Audio(coreav_audio::Error),
+    /// The audio stream to encode, or the part of it asked for, has no
+    /// samples.
+    NoAudioSamples,
 }
 
 impl fmt::Display for Error {
@@ -386,6 +389,7 @@ impl fmt::Display for Error {
             Self::MatroskaRemux(e) => write!(f, "{e}"),
             Self::Spool(kind) => write!(f, "spool file: {kind}"),
             Self::Audio(e) => write!(f, "the audio stream: {e}"),
+            Self::NoAudioSamples => write!(f, "unsupported: the audio stream has no samples"),
         }
     }
 }
@@ -750,7 +754,7 @@ fn execute<S: Source, W: Write>(
     };
     let audio = match (encode, &options.audio) {
         (_, AudioMode::Pcm(pcm)) => Some(EncodedAudio::pcm(pcm)?),
-        (Some(encode), _) => Some(crate::audio::encode(
+        (Some(encode), _) => match crate::audio::encode(
             &mut source,
             &encode,
             placement,
@@ -764,7 +768,11 @@ fn execute<S: Source, W: Write>(
             deadline,
             output,
             options.max_spool_bytes,
-        )?),
+        ) {
+            // FFmpeg leaves the audio track out of such a part.
+            Err(Error::NoAudioSamples) if part => None,
+            encoded => Some(encoded?),
+        },
         (None, _) => None,
     };
     let mut limits = options.decode_limits.clone();

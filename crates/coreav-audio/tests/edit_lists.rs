@@ -547,6 +547,13 @@ fn a_last_sample_of_several_mp3_frames_ends_where_its_duration_does() {
     // The samples last one frame and hold two, so the times and the frames
     // of this file disagree from the second sample on.
     assert_eq!(short(&[2, 2, 2], 500), 6 * 1152);
+    // A tick short in every sample puts the second one a tick before its
+    // frames and the third one two.
+    for (counts, expected) in [(&[1, 2][..], 1152 + 500), (&[1, 1, 2], 4 * 1152)] {
+        let file = with_last_duration(&mp3_mp4((RATE, 1151), counts, None), 500);
+        assert_eq!(trimmed(&file, 1), expected, "{counts:?}");
+    }
+    assert_eq!(short(&[1, 1, 2], 0), 4 * 1152);
 }
 
 /// A damaged frame has no length to count, so its sample is not ended.

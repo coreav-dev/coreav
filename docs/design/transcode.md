@@ -1379,7 +1379,11 @@ too. An encoded output then has no padding in it that was the source's.
   and when one of them is damaged.
 - **Coarse timescales.** When the media timescale cannot state a whole packet
   (1,024 samples at 48 kHz in milliseconds), a last duration less than a tick
-  short of one is taken as a whole packet, rounded.
+  short of one is taken as a whole packet, rounded. A shorter one counts from
+  the samples decoded before it, not from its rounded time, so the output can
+  end a fraction of a tick from the declared end. FFmpeg does the same.
+- **A last duration of 0.** The packet stays whole, as in FFmpeg. Writers that
+  do not know the last duration write 0, and to follow it would drop audio.
 
 `coreav decode-audio` writes every sample of the last packet, unless an edit
 list ends inside it.
@@ -1570,8 +1574,9 @@ starts, and whose audio, when selected, is encoded as AAC from a
 presentation that starts at zero with no empty edits. Both limits together,
 `-ss` in both places, `-to`, an input `-t`, copied audio or another audio
 encoder, `-fps_mode passthrough`, and a seek or limit that leaves no video
-frame or no audio sample (FFmpeg leaves the track out or empty) still refuse
-(exit status 4) and reach fallback.
+frame still refuse (exit status 4) and reach fallback. When it leaves no
+audio, by a seek past the audio's end or by one video frame shorter than an
+AAC frame, the output has no audio track, as from FFmpeg.
 
 On audio encode routes, output `-ar` and `-ac` may explicitly repeat the
 selected source audio's sample rate and channel count. Validation uses the

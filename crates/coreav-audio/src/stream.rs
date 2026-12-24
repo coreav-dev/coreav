@@ -275,7 +275,7 @@ pub(crate) struct Trim {
 /// A packet's duration in an MP4 track.
 #[derive(Clone, Copy)]
 pub(crate) struct Duration {
-    /// The packet's start by its time, in samples from the first packet.
+    /// Ticks from the first packet to this one.
     pub(crate) start: u64,
     pub(crate) ticks: u32,
     /// Ticks a second.
@@ -298,7 +298,9 @@ impl Duration {
     /// Whether the packet's time puts its start at sample `position`, to
     /// within a tick.
     fn starts_at(self, position: u64, rate: u64) -> bool {
-        self.start.abs_diff(position) <= rate / self.timescale.max(1) + 1
+        let time = u128::from(self.start) * u128::from(rate);
+        let frames = u128::from(position) * u128::from(self.timescale);
+        time.abs_diff(frames) <= u128::from(rate)
     }
 }
 

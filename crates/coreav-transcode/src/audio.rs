@@ -925,7 +925,7 @@ fn encode_with(
         started.process.enqueue(held).map_err(Error::Encode)?;
     }
     let Some(started) = started.filter(|s| s.sent.load(Ordering::SeqCst) > 0) else {
-        return Err(Error::Unsupported("the audio stream has no samples".into()));
+        return Err(Error::NoAudioSamples);
     };
     let Started {
         mut process,

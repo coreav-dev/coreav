@@ -109,6 +109,8 @@ fn frame_and_time_limits_match_the_pinned_ffmpeg() {
         ("thirty.mp4", &["-frames:v", "13"]),
         ("thirty.mp4", &["-t", "0.05"]),
         ("thirty.mp4", &["-t", "0.33"]),
+        // The frame ends before the first whole AAC frame does.
+        ("sixty.mp4", &["-frames:v", "1"]),
         ("longer.mp4", &["-frames:v", "5"]),
         ("longer.mp4", &["-frames:v", "10"]),
         ("longer.mp4", &["-frames:v", "11"]),
@@ -160,7 +162,6 @@ fn unmatched_limits_refuse_without_touching_the_destination() {
         ("ten.mp4", &["-fps_mode", "passthrough", "-t", "1"]),
         ("shifted.mp4", &["-frames:v", "1"]),
         ("shifted.mp4", &["-t", "0.7"]),
-        ("sixty.mp4", &["-frames:v", "1"]),
         ("slow.mp4", &["-an", "-frames:v", "3"]),
         (
             "ten.mp4",
