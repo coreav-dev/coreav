@@ -716,6 +716,13 @@ fn an_edit_is_listed_to_the_key_frame_shown_after_its_last_picture() {
     }
     counts.dedup();
     assert!(counts.len() > 1, "every list ends at the same key frame");
+    // The last picture the first edit shows is a key frame that does not last
+    // to its end: the pictures after it are shown once the edit is over.
+    let offsets = table(*b"ctts", 0, 2, &[21, 1024, 29, 6656]);
+    let edits = [(520, 9728, UNIT), (400, 0, UNIT)];
+    let video = edited(&fixtures.h264(10, 2), &edits, &[offsets]);
+    let path = fixtures.write("gap.mp4", &video);
+    same("a gap", both(&["-show_packets"], Some(&path), &[]));
     // The packets that sound shows are the ones that overlap its first edit.
     let sound = fixtures.sound("aac.mp4", "aac");
     let edits = [(504, 75_942, UNIT), (18_629, 39_381, UNIT)];

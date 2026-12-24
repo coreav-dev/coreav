@@ -3298,11 +3298,11 @@ fn spliced_within<S: Source>(
             overlap: audio && first_edit,
         };
         // To the first sync sample at or after the last presented one, for
-        // video in display order; or decoded no earlier than the last one
-        // composed by the media time when the edit presents none; the second
-        // with composition offsets.
-        let (from, shown_from) = match (reach.last_shown(&samples, &segment, work)?, shown) {
-            (Some((_, cts)), _) if track.kind == TrackKind::Video => (f, cts),
+        // video lasting to the end of the edit or past it, as in `edit_plan`;
+        // or decoded no earlier than the last one composed by the media time
+        // when the edit presents none; the second with composition offsets.
+        let (from, lasts_to) = match (reach.last_shown(&samples, &segment, work)?, shown) {
+            (Some(_), _) if track.kind == TrackKind::Video => (f, end),
             (Some((last, _)), _) => (last, i64::MIN),
             (None, Some(_)) => (f, i64::MIN),
             (None, None) => (reach.last_by(&samples, m, work)?.unwrap_or(f), i64::MIN),
@@ -3310,7 +3310,7 @@ fn spliced_within<S: Source>(
         let mut syncs = 0;
         for (i, p) in samples.iter().enumerate().skip(from) {
             work.spend(1)?;
-            if p.keyframe && p.cts >= shown_from {
+            if p.keyframe && p.cts.saturating_add(i64::from(p.duration)) >= lasts_to {
                 syncs += 1;
                 if syncs >= if ctts { 2 } else { 1 } {
                     segment.last = i;

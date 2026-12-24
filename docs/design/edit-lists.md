@@ -245,10 +245,11 @@ detail than the rules above say:
 - For video, rules 4 and 5 anchor the decode time of the first sample in
   decode order that the edit presents, not of `F`. The two differ when an
   edit ends before `F` is shown.
-- For video, the listing of rule 8 goes on to the first sync sample shown no
-  earlier than the last picture that the edit presents in display order, or
-  to the second one. The two rules differ when pictures stored after a sync
-  sample are shown before it.
+- For video, the listing of rule 8 goes on to the first sync sample from `F`
+  on that lasts to the end of the edit or past it, or to the second one. The
+  two rules differ when pictures stored after a sync sample are shown before
+  it. A list of one entry follows the same rules in a file without fragments,
+  with the sync samples counted from the start of the track.
 - In a track without composition offsets, a packet's duration is that of the
   sample whose place in the tables it has in the listing (the tenth packet
   has the tenth sample's), not its own sample's. AC-3, E-AC-3 and MPEG audio
@@ -278,11 +279,6 @@ and what the stream itself states otherwise. The same holds where the sample
 tables cannot be read to the end or have more than 1,000,000 samples.
 `initial_padding` is what the stream itself states where no sample is found
 that the first media edit lists.
-
-The packets of a video edit can also end one key frame early where a
-key frame is the last picture that the edit shows and its composition offset
-differs from its neighbours'. Two of 880 files with random composition offsets
-show it.
 
 CoreAV's packets differ from this in three ways, and each one is a known divergence
 (KD-EDIT-MULTI):
