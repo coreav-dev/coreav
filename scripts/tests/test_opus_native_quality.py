@@ -22,11 +22,11 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 import opus_native_quality as native  # noqa: E402
 import opus_quality as quality  # noqa: E402
 
-COMMIT = '0123456789' * 4
+REVISION = '0123456789' * 4
 
 
 def encoders(**modes):
-    return {name: dict(vbr=vbr, commit=COMMIT) for name, vbr in modes.items()}
+    return {name: dict(vbr=vbr, commit=REVISION) for name, vbr in modes.items()}
 
 
 def results(part='check', natives=None, gain=None, spent=None):
@@ -126,24 +126,24 @@ class Admission(unittest.TestCase):
         return json.loads(shown.getvalue())
 
     def test_arms_name_a_rate_mode_and_a_whole_commit(self):
-        self.assertEqual(self.plan(f'base=off@{COMMIT}  more=constrained@{COMMIT}'),
-                         [dict(name='base', vbr='off', commit=COMMIT), dict(name='more', vbr='constrained', commit=COMMIT)])
-        for bad in (f'base=off@{COMMIT[:7]}', 'base=off@main', f'base=vbr@{COMMIT}', f'c10=off@{COMMIT}',
-                    f'base=off@{COMMIT} base=on@{COMMIT}', f'$(id)=off@{COMMIT}', ''):
+        self.assertEqual(self.plan(f'base=off@{REVISION}  more=constrained@{REVISION}'),
+                         [dict(name='base', vbr='off', commit=REVISION), dict(name='more', vbr='constrained', commit=REVISION)])
+        for bad in (f'base=off@{REVISION[:7]}', 'base=off@main', f'base=vbr@{REVISION}', f'c10=off@{REVISION}',
+                    f'base=off@{REVISION} base=on@{REVISION}', f'$(id)=off@{REVISION}', ''):
             with self.subTest(bad), self.assertRaises(SystemExit):
                 self.plan(bad)
 
     def test_candidates_are_few(self):
-        few = ' '.join(f'a{i}=off@{COMMIT}' for i in range(1 + native.CANDIDATES))
+        few = ' '.join(f'a{i}=off@{REVISION}' for i in range(1 + native.CANDIDATES))
         self.assertEqual(len(self.plan(few)), 6)
         with self.assertRaisesRegex(SystemExit, 'at most 5'):
-            self.plan(f'{few} last=off@{COMMIT}')
+            self.plan(f'{few} last=off@{REVISION}')
 
     def test_the_check_set_takes_one_encoder_at_its_default_rate(self):
-        self.assertEqual(len(self.plan(f'head=on@{COMMIT}', 'check')), 1)
+        self.assertEqual(len(self.plan(f'head=on@{REVISION}', 'check')), 1)
         for bad in ({'head': 'off'}, {'head': 'on', 'other': 'on'}):
             with self.assertRaisesRegex(SystemExit, 'the finished encoder alone'):
-                self.plan(' '.join(f'{k}={v}@{COMMIT}' for k, v in bad.items()), 'check')
+                self.plan(' '.join(f'{k}={v}@{REVISION}' for k, v in bad.items()), 'check')
             with self.assertRaisesRegex(SystemExit, 'the finished encoder alone'):
                 judged(results(natives=encoders(**bad)))
 
@@ -167,7 +167,7 @@ class Completeness(unittest.TestCase):
     def test_parts_that_score_other_commits_are_not_joined(self):
         with tempfile.TemporaryDirectory() as folder:
             paths = []
-            for i, commit in enumerate((COMMIT, COMMIT[::-1])):
+            for i, commit in enumerate((REVISION, REVISION[::-1])):
                 paths.append(pathlib.Path(folder) / f'{i}.json')
                 paths[-1].write_text(json.dumps(results(natives={'head': dict(vbr='on', commit=commit)})))
             with self.assertRaisesRegex(SystemExit, 'different native arms'):
@@ -202,7 +202,7 @@ class Scoring(unittest.TestCase):
                                     file=f'{label}-0.wav'))
             (work / 'excerpts.json').write_text(json.dumps(listing))
             native.score(types.SimpleNamespace(work=work, oracle_bin=work, peaq=work, out=work / 'out.json',
-                                               native=[(f'head=off@{COMMIT}', '/coreav')]))
+                                               native=[(f'head=off@{REVISION}', '/coreav')]))
             return ran, json.loads((work / 'out.json').read_text())
 
     def test_the_scores_are_the_cells_that_are_judged(self):
