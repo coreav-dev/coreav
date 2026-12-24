@@ -320,67 +320,39 @@ impl<'a> Filter<'a> {
         if rows.start > rows.end || rows.end > height || rows.start % 8 != 0 || rows.end % 8 != 0 {
             return Err(Error::InvalidData("filter_row_range"));
         }
-        let lines = if horizontal {
-            rows.start + 8..(rows.end + 1).min(height)
+        let (lines, step) = if horizontal {
+            (rows.start + 8..(rows.end + 1).min(height), 8)
         } else {
-            rows
+            (rows, 4)
         };
-        let ctb = 1usize << self.info.ctb_log2;
-        for top in (lines.start / ctb * ctb..lines.end).step_by(ctb) {
-            self.check_deadline()?;
-            let lines = lines.start.max(top)..lines.end.min(top + ctb);
-            for left in (0..self.info.width as usize).step_by(ctb) {
-                let (origin, lines) = ([left, top], lines.clone());
+        for y in lines.step_by(step) {
+            if y % 8 == 0 {
+                self.check_deadline()?;
+            }
+            for left in (0..self.info.width as usize).step_by(1 << self.info.ctb_log2) {
                 if horizontal {
-                    self.deblock_ctu::<true>(planes, sample_origin, origin, lines, counts)?;
+                    self.deblock_ctu::<true>(planes, sample_origin, [left, y], counts)?;
                 } else {
-                    self.deblock_ctu::<false>(planes, sample_origin, origin, lines, counts)?;
+                    self.deblock_ctu::<false>(planes, sample_origin, [left, y], counts)?;
                 }
             }
         }
         Ok(())
     }
 
-    /// Filters the boundaries of the CTU at `left` and `top` that start on `lines`: the
-    /// horizontal ones above every eighth line, or the vertical ones, four lines at a time.
+    /// Filters the boundaries of one CTU at luma row `y`: every vertical boundary over four
+    /// lines, or the one horizontal boundary above `y`.
     fn deblock_ctu<const HORIZONTAL: bool>(
         &self,
         planes: &mut [&mut [u16]; 3],
         sample_origin: usize,
-        [left, top]: [usize; 2],
-        lines: Range<usize>,
+        [left, y]: [usize; 2],
         counts: &mut Counts,
     ) -> Result<()> {
-        let ctu = self.filter_ctu(left, top)?;
+        let ctu = self.filter_ctu(left, y)?;
         if ctu.deblock_disabled {
             return Ok(());
         }
-        let mut across = None;
-        for y in lines.step_by(if HORIZONTAL { 8 } else { 4 }) {
-            self.deblock_line::<HORIZONTAL>(
-                planes,
-                sample_origin,
-                [left, y],
-                ctu,
-                &mut across,
-                counts,
-            )?;
-        }
-        Ok(())
-    }
-
-    /// Filters the boundaries of one CTU at luma row `y`: every vertical boundary over four
-    /// lines, or the one horizontal boundary above `y`. `across` remembers whether filtering
-    /// may cross the edge of the CTU.
-    fn deblock_line<const HORIZONTAL: bool>(
-        &self,
-        planes: &mut [&mut [u16]; 3],
-        sample_origin: usize,
-        [left, y]: [usize; 2],
-        ctu: &Ctu,
-        across: &mut Option<bool>,
-        counts: &mut Counts,
-    ) -> Result<()> {
         let log2 = self.info.ctb_log2;
         let width = self.info.width as usize;
         let right = (left + (1 << log2)).min(width);
@@ -410,18 +382,12 @@ impl<'a> Filter<'a> {
         }
         let boundary = if HORIZONTAL { y } else { first };
         if boundary % (1 << log2) == 0 && (HORIZONTAL || coded & 1 != 0) {
-            let permitted = match *across {
-                Some(permitted) => permitted,
-                None => {
-                    let neighbour = if HORIZONTAL {
-                        [first, y - 1]
-                    } else {
-                        [first - 1, y]
-                    };
-                    *across.insert(self.across([first, y], neighbour)?)
-                }
+            let neighbour = if HORIZONTAL {
+                [first, y - 1]
+            } else {
+                [first - 1, y]
             };
-            if !permitted {
+            if !self.across([first, y], neighbour)? {
                 coded &= if HORIZONTAL { 0 } else { !1 };
             }
         }
