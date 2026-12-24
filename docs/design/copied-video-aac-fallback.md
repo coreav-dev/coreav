@@ -8,7 +8,7 @@ A command that copies one video stream and encodes one audio stream with FFmpeg'
 
 The audio is decoded and encoded as in an audio-only encode ([transcode.md](transcode.md), "Audio-only output"), with its delay from the start of its own input. The encoded track is then read as one more MP4 input: its boxes are made in memory, and its packets stay in the encoder's spool file, so nothing is copied twice. The several-input copy writes both streams.
 
-The output keeps the first input's movie timescale when that holds the start and end of the audio exactly. Otherwise it takes the least common multiple of that and the audio's sample rate, so that the edit list ends the audio at its last sample.
+The output keeps the first input's movie timescale when that holds the start and end of the audio exactly. Otherwise it takes the least common multiple of that and the audio's sample rate, so that the edit list starts and ends the audio at its own samples, however coarse the first input's clock is.
 
 The video therefore keeps what a plain `-c copy` keeps: packets, times, edit list, rotation, language and timecode, with the movie's tags from the first input and the packet order of the pinned FFmpeg. Replacing the source's audio track instead would need an audio track in the video's file, and that writer has neither FFmpeg's packet order nor a moved origin.
 
@@ -23,6 +23,7 @@ The video copy is checked before the audio is encoded, so a file the copy refuse
 - Audio with a name, a tag other than its language, or another disposition; audio the AAC encode does not take ([transcode.md](transcode.md)).
 - Video from another input than the first when their movie timescales differ.
 - Audio whose times need a movie timescale above 32 bits.
+- A source found damaged while its audio is decoded or its video is copied, because FFmpeg may still convert it. The destination is unchanged until then. Damage that stops the first read of a file ends the command with exit status 1, as for every other command, and a damaged audio packet inside a readable file is concealed ([audio-decode.md](audio-decode.md)).
 
 ## `-strict -2`
 
@@ -40,7 +41,7 @@ Input options that CoreAV does not take, such as `-threads:a 1`, keep the whole 
 
 ## Verification
 
-- `ffmpeg_copied_video.rs` compares complete listings with the pinned FFmpeg 9.0.2: one and several inputs, automatic selection and explicit maps in both orders, late video, a timecode, tags, bit rates and faststart.
+- `ffmpeg_copied_video.rs` compares complete listings with the pinned FFmpeg 9.0.2: one and several inputs, automatic selection and explicit maps in both orders, late video, streams that both start late, a timecode, tags, bit rates and faststart.
 - `ffmpeg_strict.rs` runs FFmpeg with and without `-strict -2` on copies: where its output changes, CoreAV must refuse; where CoreAV is native, both outputs must stay the same.
-- The first target also covers the late-audio start, every refusal above that a generated file can show, strict-safe mode and an output that names an input.
+- The first target also covers the late-audio start with movie timescales from 1 to 1000, damaged audio that reaches the fallback, every refusal above that a generated file can show, strict-safe mode and an output that names an input.
 - `copied_video_aac_encoding_preserves_destinations_and_exact_fallback` covers strict-safe mode with a program that records any call, and the exact fallback.
