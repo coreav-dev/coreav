@@ -229,6 +229,10 @@
     "pcm_beside_encoded_video_matches_the_pinned_ffmpeg",
     "unmatched_pcm_beside_video_refuses_without_touching_the_destination"
   ],
+  "crates/coreav-cli/tests/ffmpeg_several_outputs.rs": [
+    "a_failure_leaves_nothing_and_the_fallback_leaves_what_ffmpeg_leaves",
+    "each_output_is_the_file_its_own_command_writes"
+  ],
   "crates/coreav-cli/tests/ffmpeg_strict.rs": [
     "strict_experimental_beside_copied_video",
     "strict_experimental_leaves_encodes_unchanged",

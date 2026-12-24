@@ -127,6 +127,18 @@ coreav ffmpeg -i input.mp4 -c:a libmp3lame -b:a 128k output.mp4
 coreav ffmpeg -i input.mp4 -vn -c:a libmp3lame output.mp4
 ```
 
+### Several outputs
+
+A command line can write one or more inputs to several files, each with its own options before its name:
+
+```sh
+coreav ffmpeg -i input.mp4 -c:a aac output.mp4 -c copy output.mkv
+```
+
+Each output is the file its own command would write, so every one must be native by itself; otherwise the whole command goes to `ffmpeg`. All outputs are checked before any is written, and they are moved into place together at the end. If anything fails before that, no output is changed, and the whole command goes to `ffmpeg`, or is refused with exit status 4 in strict-safe mode. Standard input, standard output, images, raw video and segments are not native with several outputs.
+
+CoreAV writes the outputs one after another. Two encodes take as long as two separate commands, and longer than one `ffmpeg` command, which decodes the input once and encodes both together.
+
 ### Audio length
 
 Audio from an MP4 file has the length that the file declares, also when its last packet is declared shorter than it decodes to. FFmpeg writes up to one packet more when such a file is fragmented, when its audio starts late, and when its audio is Opus. CoreAV does too when it writes Opus audio as raw PCM or as PCM in MP4. FLAC frames always stay whole, as in FFmpeg.

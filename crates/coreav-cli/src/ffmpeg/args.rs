@@ -930,6 +930,38 @@ pub fn parse(args: &[String]) -> Result<Command, Refusal> {
     parse_grouped(grouped(args)?)
 }
 
+/// Parses an invocation into a command for each of its outputs, which share
+/// its inputs.
+pub fn parse_outputs(args: &[String]) -> Result<Vec<Command>, Refusal> {
+    let grouped = grouped(args)?;
+    if grouped.outputs.len() < 2 {
+        return Ok(vec![parse_grouped(grouped)?]);
+    }
+    let Grouped {
+        inputs,
+        outputs,
+        yes,
+        no,
+        level,
+    } = grouped;
+    outputs
+        .into_iter()
+        .map(|output| {
+            parse_grouped(Grouped {
+                inputs: inputs.clone(),
+                outputs: vec![output],
+                yes,
+                no,
+                level,
+            })
+            .map_err(|refusal| match refusal {
+                Refusal::Usage(message) => super::several::stopped(&message),
+                refusal => refusal,
+            })
+        })
+        .collect()
+}
+
 /// The output's values of the options in [`NATIVE_H264`], the last of each.
 #[cfg(feature = "native-h264-encoder")]
 #[derive(Debug, Default)]

@@ -28,6 +28,7 @@ mod image_capture;
 pub mod native_h264;
 mod pcm;
 mod raw_audio;
+mod several;
 mod ts;
 
 pub(crate) const MUXER_ENCODER: &str = "Lavf63.1.102";
@@ -329,7 +330,24 @@ Documentation: https://coreav.dev/docs/commands/ffmpeg
 /// is checked before decoding. Explicit encoders are checked before the input is read.
 #[cfg_attr(not(feature = "transcode"), allow(unused_variables))]
 pub fn run(args: &[String], strict_safe: StrictSafe) -> Result<serde_json::Value, Stop> {
-    run_inner(args, strict_safe, None, None)
+    let mut commands = args::parse_outputs(args)?;
+    match commands.pop() {
+        Some(command) if commands.is_empty() => run_command(
+            command,
+            strict_safe,
+            None,
+            None,
+            None,
+            false,
+            #[cfg(feature = "native-h264-encoder")]
+            None,
+        ),
+        Some(command) => {
+            commands.push(command);
+            several::run(commands, strict_safe)
+        }
+        None => Err(Refusal::Usage("At least one output file must be specified".to_owned()).into()),
+    }
 }
 
 #[cfg(feature = "native-h264-encoder")]
@@ -345,6 +363,7 @@ pub fn run_attempt(
         None,
         None,
         None,
+        false,
         Some(attempt),
     )
 }
@@ -399,7 +418,7 @@ pub fn run_images_captured(
     Ok(summary)
 }
 
-#[cfg_attr(not(feature = "transcode"), allow(unused_variables))]
+#[cfg(any(test, feature = "input-capture"))]
 fn run_inner(
     args: &[String],
     strict_safe: StrictSafe,
@@ -424,11 +443,13 @@ fn run_with_input(
         capture,
         image_capture,
         spooled,
+        false,
         #[cfg(feature = "native-h264-encoder")]
         None,
     )
 }
 
+/// Plans `command` and, unless `plan_only`, runs it.
 #[cfg_attr(not(feature = "transcode"), allow(unused_variables))]
 fn run_command(
     mut command: Command,
@@ -436,6 +457,7 @@ fn run_command(
     capture: Option<&Path>,
     image_capture: Option<&Path>,
     spooled: Option<&std::fs::File>,
+    plan_only: bool,
     #[cfg(feature = "native-h264-encoder")] attempt: Option<native_h264::EncodeAttempt>,
 ) -> Result<serde_json::Value, Stop> {
     #[cfg(feature = "native-h264-encoder")]
@@ -535,12 +557,18 @@ fn run_command(
         && image_capture.is_none()
         && let Some(job) = copied_video::plan(&command, &reports)?
     {
+        if plan_only {
+            return Ok(serde_json::Value::Null);
+        }
         return copied_video::write(&command, &reports, &job, strict_safe);
     }
     if !command.more_inputs.is_empty() {
         let Some(maps) = first_input_encode(&command, &reports)? else {
             let (job, corrected) =
                 plan_admitted(&reports, |reports| plan_inputs(&command, reports))?;
+            if plan_only {
+                return Ok(serde_json::Value::Null);
+            }
             return write(&command, &job, corrected.as_ref());
         };
         command.maps = maps;
@@ -573,6 +601,9 @@ fn run_command(
     {
         encode::authorize_audio(args::AudioEncoder::Libmp3lame, strict_safe)?;
     }
+    if plan_only && !matches!(job, Job::Transcode(_)) {
+        return Ok(serde_json::Value::Null);
+    }
     #[cfg(feature = "thumbnail")]
     if let Job::Frames { video, encoder } = job {
         return frames::write(
@@ -594,6 +625,10 @@ fn run_command(
             return Err(Refusal::not_native("input capture without a native AAC encode").into());
         }
         let encoder = encode::encoder(transcode, strict_safe)?;
+        if plan_only {
+            encode::request(&command, transcode, encoder, strict_safe)?;
+            return Ok(serde_json::Value::Null);
+        }
         return encode::write_inner(
             &command,
             transcode,

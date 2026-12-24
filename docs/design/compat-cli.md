@@ -1182,7 +1182,7 @@ when native strict probe still rejects it with `codec_not_allowed`.
 ### `coreav ffmpeg`
 
 `coreav_cli::ffmpeg`, one implementation in three steps. `args::parse` reads the
-command line into its inputs, one output and their options, and refuses
+command line into its inputs, an output and their options, and refuses
 anything outside the vocabulary before the input is opened. `plan` reads the
 input's streams as `coreav ffprobe` lists them, selects the streams as
 `ffmpeg` does and picks the writer. `run` writes the output to a temporary
@@ -1487,6 +1487,31 @@ each multiple of `-segment_time`; `ffmpeg`'s segment muxer cuts at the first
 keyframe at or after it (black box: segments from 0, 6, 10 and 16 s at
 `-segment_time 5` on a 2 s GOP). The split oracle is the bar, at its own
 rules, so the cut points need not be `ffmpeg`'s.
+
+**Several outputs.** `-i in.mp4 a.mp4 -c copy b.mkv` is one command for each
+output: `args::parse_outputs` gives each the inputs and its own options, as
+FFmpeg applies an option to the next file named, and `ffmpeg::several` plans
+all of them before it writes any. Each is then written, in order, to a
+temporary file next to its destination, and all are moved into place at the
+end. Each output is the file its own command writes.
+
+What FFmpeg leaves after a failure differs from case to case, because it
+opens every output before it writes one. Black box, the pinned `ffmpeg`
+9.0.2: a second output in a missing directory leaves the first with 0 bytes,
+a missing directory for the first leaves nothing, and a codec the second
+output's container does not take leaves both, unfinished. CoreAV does not
+imitate this. Whatever stops an output before the first is moved into place,
+a damaged input and a usage error included, refuses the whole command, so
+the fallback runs it from the start and leaves what FFmpeg leaves; in
+strict-safe mode nothing is left. Only moving a later output into place can
+still fail with the earlier ones written, with exit status 3.
+
+Refused are standard input, outputs that are not one file each (standard
+output, images, raw video, segments), and two outputs that are or may be one
+file: the same path, names in one directory that differ only in case, or two
+names there that are not ASCII. The outputs are written one after another,
+each with its own decode of the input, so two encodes take as long as two
+commands. FFmpeg decodes once and encodes both at the same time.
 
 **One refusal point.** Every command that is not native, whether the
 parser, the plan or a writer finds it (a writer's `Unsupported` or a codec
