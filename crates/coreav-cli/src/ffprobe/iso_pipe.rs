@@ -108,26 +108,17 @@ pub(super) fn apply<S: Source>(
     )?;
     match reach {
         Reach::Any => Ok(()),
-        Reach::Held => sampled(movie, source, size, limits),
+        Reach::Held => sampled(movie, source, limits),
         Reach::Forward => interleaved(movie, source, size, limits),
         Reach::Tables => without_samples(report, movie, source, size, limits),
     }
 }
 
-/// Requires that every track has a first sample among the first `size` bytes.
-fn sampled<S: Source>(
-    movie: &Movie,
-    source: &mut S,
-    size: u64,
-    limits: &Limits,
-) -> Result<(), Failure> {
+/// Requires that every track has a first sample in the part that is read.
+fn sampled<S: Source>(movie: &Movie, source: &mut S, limits: &Limits) -> Result<(), Failure> {
     for track in &movie.tracks {
         let head = head(movie, track, &mut *source, limits).map_err(Failure::library)?;
-        require(head.first.is_some_and(|(offset, bytes)| {
-            offset
-                .checked_add(u64::from(bytes))
-                .is_some_and(|end| end <= size)
-        }))?;
+        require(head.first.is_some())?;
     }
     Ok(())
 }

@@ -156,6 +156,8 @@ def media(oracle, root):
     registered = [*size, 'testsrc2=size=64x48:rate=10:duration=2',
                   *size, 'sine=frequency=440:sample_rate=48000:duration=2',
                   '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac']
+    subtitle = root / 'subtitle.srt'
+    subtitle.write_text('1\n00:00:00,000 --> 00:00:00,300\ntext\n')
     made = {}
     for name, suffix, options in (
         ('faststart', 'mp4', [*video, *sound, *codecs, *front]),
@@ -179,6 +181,9 @@ def media(oracle, root):
         ('faststart-interlaced', 'mp4', [*video, *x264, '-flags', '+ildct+ilme', *front]),
         ('tail-audio', 'm4a', [*sound, '-c:a', 'aac']),
         ('tail-ac3', 'mp4', [*video, *sound, *x264, '-c:a', 'ac3']),
+        ('faststart-prores', 'mov', [*size, 'testsrc2=s=1280x720:r=10:d=0.4', *sound,
+                                     '-c:v', 'prores', '-c:a', 'pcm_s16le', *front]),
+        ('faststart-subtitle', 'mp4', [*video, '-i', subtitle, *x264, '-c:s', 'mov_text', *front]),
         ('tail-timecode', 'mov', [*video, *x264, '-timecode', '01:02:03:04']),
         ('fragmented', 'mp4', [*video, *sound, *codecs, '-movflags', 'frag_keyframe+empty_moov']),
         ('matroska', 'mkv', [*video, *sound, *codecs]),
@@ -224,6 +229,8 @@ def media(oracle, root):
         ('audio-late', rearranged(made['faststart-long'], lambda audio, chunk: audio and chunk > 0),
          False, False),
         ('audio-far', rearranged(made['faststart-long'], lambda *_: 0, 1_200_000), False, False),
+        ('truncated-prores',
+         made['faststart-prores'][:media_at(made['faststart-prores']) + 20_000], False, False),
         ('fragmented', made['fragmented'], False, False),
         ('matroska', made['matroska'], False, False),
         ('transport', made['transport'], False, False),
@@ -500,6 +507,12 @@ def check(coreav, oracle, root):
     check_redirect(coreav, oracle, root / 'faststart.mp4', env)
     check_undecided(coreav, oracle, root / 'faststart-interlaced.mp4', env, fallback_env)
     check_socket(coreav, oracle, contents['tail-moov'], env)
+    command = [*JSON, '-i', 'pipe:0']
+    for name in ('faststart-subtitle.mp4', 'faststart-prores.mov'):
+        data = (root / name).read_bytes()
+        result = run([coreav, 'ffprobe', *command], data, env=env)
+        if result.returncode or result.stdout != refer(oracle, command, data).stdout:
+            raise CheckFailure('native-document')
     check_live(coreav, oracle, contents['tail-long'], env, None)
     long = contents['faststart-long']
     check_live(coreav, oracle, long, env, media_at(long) + 200_000)
@@ -645,7 +658,7 @@ def main():
                  'input-read-failure', 'child-timeout', 'child-spawn',
                  'live-fallback-start', 'live-fallback-replay', 'live-fallback-early-exit',
                  'live-native', 'redirect', 'socket', 'full-disk',
-                 'stored-order', 'media-later', 'non-blocking', 'reference-unstable'}
+                 'stored-order', 'media-later', 'native-document', 'non-blocking', 'reference-unstable'}
         known.update(category + '-' + name for category in ('native', 'refusal', 'replay')
                      for name in ('faststart', 'faststart-large', 'faststart-long',
                                   'faststart-trailing', 'tail-moov', 'tail-registered', 'tail-long',
@@ -653,6 +666,7 @@ def main():
                                   'tail-interlaced', 'tail-timecode', 'tail-colr',
                                   'tail-implicit', 'audio-last', 'audio-late', 'audio-far', 'fragmented',
                                   'matroska', 'transport', 'empty', 'truncated', 'truncated-long', 'truncated-first',
+                                  'truncated-prores',
                                   'truncated-tail', 'malformed-movie'))
         label = str(error)
         print('FAIL ' + (label if label in known else 'structured-stdin-check'), file=sys.stderr)
