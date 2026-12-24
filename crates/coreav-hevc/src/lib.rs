@@ -122,6 +122,9 @@ pub struct Limits {
     /// Maximum admitted DPB capacity, including the current reference picture.
     pub max_reference_frames: u32,
     /// Maximum CTUs in one coded picture and entry points in a header.
+    ///
+    /// Whatever this allows, a slice that starts after the first 2,097,151 CTUs
+    /// of a picture is refused with [`Error::Limit`].
     pub max_ctus: u32,
     /// Maximum coded pictures over the entire parser session, including CVS changes.
     pub max_pictures: u64,

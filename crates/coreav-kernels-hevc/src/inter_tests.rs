@@ -1575,6 +1575,80 @@ fn fused_bi_prediction_matches_two_interpolations_then_averaging() {
 }
 
 #[test]
+fn fused_bi_prediction_reads_the_right_rows_at_the_bottom_edge() {
+    let stride = 88;
+    for bits in [8, 10] {
+        let depth = BitDepth::new(bits).unwrap();
+        let sources = [0x9e37_79b9u32, 0x85eb_ca6b].map(|factor| {
+            (0..stride * 80)
+                .map(|n| ((n as u32).wrapping_mul(factor) >> (32 - bits)) as u16)
+                .collect::<Vec<_>>()
+        });
+        let references = sources
+            .each_ref()
+            .map(|source| RefPlane::new(source, stride, stride, 80).unwrap());
+        for (component, limit) in [(Component::Luma, 64), (Component::Chroma, 32)] {
+            for (width, height) in [(8, 8), (16, limit), (limit, limit)] {
+                for y in 80 - height - 6..=80 - height + 40 {
+                    for phases in [[(0, 0), (0, 2)], [(1, 0), (3, 1)], [(2, 2), (0, 0)]] {
+                        let requests = phases
+                            .map(|(px, py)| config(bits, component, 8, y.min(79), px, py).unwrap());
+                        let mut actual = vec![0; width * height];
+                        let mut expected = actual.clone();
+                        let mut predictors = [(); 2].map(|()| vec![i32::MIN; width * height]);
+                        let mut rows = [i32::MAX; 512];
+                        let [a, b] = &mut predictors;
+                        let first = predict_inter_first(
+                            requests[0],
+                            references[0],
+                            [width, height],
+                            a,
+                            &mut rows,
+                        )
+                        .unwrap();
+                        predict_inter_second(
+                            requests[1],
+                            references[1],
+                            first,
+                            RectMut::new(&mut actual, width, width, height).unwrap(),
+                            b,
+                            &mut rows,
+                        )
+                        .unwrap();
+                        for ((predictor, request), reference) in
+                            predictors.iter_mut().zip(requests).zip(references)
+                        {
+                            inter::interpolate_inter_scalar(
+                                request,
+                                reference,
+                                RectMut::new(predictor, width, width, height).unwrap(),
+                            )
+                            .unwrap();
+                        }
+                        let [a, b] = predictors
+                            .each_ref()
+                            .map(|values| Rect::new(values, width, width, height).unwrap());
+                        let one = PredictionWeight::new(0, 1, 0).unwrap();
+                        inter::combine_reference(
+                            depth,
+                            one,
+                            a,
+                            Some((one, b)),
+                            RectMut::new(&mut expected, width, width, height).unwrap(),
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            actual, expected,
+                            "{bits}/{component:?}/{width}x{height}/{y}/{phases:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn fused_bi_prediction_rejects_before_writes() {
     let good = vec![200u16; 40 * 40];
     let mut bad = good.clone();

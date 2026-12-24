@@ -14,12 +14,12 @@ fn transform_boundary(
     let size = 1usize
         .checked_shl(
             ctb_log2
-                .checked_sub(u32::from(cell.depth))
+                .checked_sub(u32::from(cell.depth()))
                 .ok_or(Error::InvalidData("filter_cu_depth"))?,
         )
         .ok_or(Error::InvalidData("filter_cu_depth"))?;
     let coordinate = if horizontal { position[1] } else { position[0] };
-    Ok(cell.transform_edges & (1 << usize::from(horizontal)) != 0 || coordinate % size == 0)
+    Ok(cell.transform_edges() & (1 << usize::from(horizontal)) != 0 || coordinate % size == 0)
 }
 
 fn nearby(first: MotionReference, second: MotionReference) -> bool {
@@ -33,12 +33,15 @@ fn strength(
     references: Option<&References>,
     transform: bool,
 ) -> Result<BoundaryStrength> {
-    let (Some(pmotion), Some(qmotion)) = (p.motion, q.motion) else {
+    if !p.has_motion() || !q.has_motion() {
         return Ok(BoundaryStrength::Two);
-    };
-    if transform && (p.luma_residual || q.luma_residual) {
+    }
+    if transform && (p.luma_residual() || q.luma_residual()) {
         return Ok(BoundaryStrength::One);
     }
+    let (Some(pmotion), Some(qmotion)) = (p.motion(), q.motion()) else {
+        return Ok(BoundaryStrength::Two);
+    };
     let references = references.ok_or(Error::InvalidData("filter_reference_catalog"))?;
     let same = |first: MotionReference, second: MotionReference| -> Result<bool> {
         let first = references
@@ -393,7 +396,7 @@ impl<'a> Filter<'a> {
         let pitch = if horizontal { 1 } else { 2 };
         let mut coded = 0u32;
         for (index, cells) in near_cells.chunks_exact(pitch).enumerate() {
-            let edges = cells.first().map_or(0, |cell| cell.edges);
+            let edges = cells.first().map_or(0, |cell| cell.edges());
             coded |= u32::from(edges >> u8::from(horizontal) & 1) << index;
         }
         if coded == 0 {
@@ -427,7 +430,7 @@ impl<'a> Filter<'a> {
                     continue;
                 }
             }
-            let residual = p.luma_residual || q.luma_residual;
+            let residual = p.luma_residual() || q.luma_residual();
             let transform = residual && transform_boundary(*q, position, log2, horizontal)?;
             let strength = strength(*p, *q, self.references, transform)?;
             *counts
@@ -437,8 +440,8 @@ impl<'a> Filter<'a> {
             if strength == BoundaryStrength::Zero {
                 continue;
             }
-            let qp = (i32::from(q.qp) + i32::from(p.qp) + 1) >> 1;
-            let protected = [p.protected, q.protected];
+            let qp = (i32::from(q.qp()) + i32::from(p.qp()) + 1) >> 1;
+            let protected = [p.protected(), q.protected()];
             *segment = EdgeSegment::luma(self.depth, qp, ctu.offsets, strength, protected)?;
             any_luma = true;
             counts.deblock_edges[0] += 1;
@@ -762,7 +765,7 @@ impl<'a> Filter<'a> {
         for y in (y0 / side * side..y1).step_by(side) {
             protected |= cells(y)?
                 .iter()
-                .fold(false, |any, cell| any | cell.protected);
+                .fold(false, |any, cell| any | cell.protected());
         }
         if !protected {
             return visit([x0, y0, x1, y1]);
@@ -771,7 +774,7 @@ impl<'a> Filter<'a> {
             let mut start = None;
             for (index, cell) in cells(y)?.iter().enumerate() {
                 let x = ((x0 / side + index) * side).max(x0);
-                match (start, cell.protected) {
+                match (start, cell.protected()) {
                     (None, false) => start = Some(x),
                     (Some(first), true) => {
                         visit([first, y.max(y0), x, (y + side).min(y1)])?;
@@ -1175,7 +1178,7 @@ mod tests {
     }
 
     fn cell(motion: Option<Motion>) -> Cell {
-        Cell {
+        Cell::from(super::super::cell::Fields {
             mode: None,
             motion,
             skipped: false,
@@ -1187,7 +1190,7 @@ mod tests {
             edges: 0,
             transform_edges: 0,
             protected: false,
-        }
+        })
     }
 
     fn references() -> References {
@@ -1293,9 +1296,9 @@ mod tests {
             }
         }
         for (index, cell) in frame.cells.iter_mut().enumerate() {
-            cell.edges = 3;
-            cell.qp = 30;
-            cell.protected = index % 19 == 0;
+            cell.set_edges(3);
+            cell.set_qp(30);
+            cell.set_protected(index % 19 == 0);
         }
         for (index, ctu) in frame.filter_ctus.iter_mut().enumerate() {
             ctu.seen = true;
@@ -1404,7 +1407,7 @@ mod tests {
                 for direction in 0..4 {
                     let mut frame = sao_frame(bits)?;
                     for (i, cell) in frame.cells.iter_mut().enumerate() {
-                        cell.protected = (i + pattern) % 7 == 0;
+                        cell.set_protected((i + pattern) % 7 == 0);
                     }
                     for (i, ctu) in frame.filter_ctus.iter_mut().enumerate() {
                         ctu.order = (8 - i) as u32;
@@ -1445,7 +1448,7 @@ mod tests {
                                     .get(component)
                                     .copied()
                                     .ok_or(Error::InvalidData("fixture_sao"))?;
-                                if sao.kind == 0 || frame.cell(x * scale, y * scale)?.protected {
+                                if sao.kind == 0 || frame.cell(x * scale, y * scale)?.protected() {
                                     continue;
                                 }
                                 let class = if sao.kind == 1 {
@@ -1521,7 +1524,7 @@ mod tests {
             plane.fill(0);
         }
         for cell in &mut frame.cells {
-            cell.reconstructed = 7;
+            cell.set_reconstructed(7);
         }
         for ctu in &mut frame.filter_ctus {
             ctu.sao = [Sao {
@@ -1618,7 +1621,7 @@ mod tests {
         let references = references();
         let p = cell(Some(Motion::L0(reference(0, 0, 0, 0))));
         let mut q = p;
-        q.luma_residual = true;
+        q.set_luma_residual(true);
         assert_eq!(
             strength(p, q, Some(&references), false)?,
             BoundaryStrength::Zero
@@ -1630,9 +1633,24 @@ mod tests {
         assert!(!transform_boundary(q, [8, 4], 5, false)?);
         assert!(transform_boundary(q, [16, 4], 5, false)?);
         assert!(transform_boundary(q, [4, 16], 5, true)?);
-        q.transform_edges = 1;
+        q.set_transform_edges(1);
         assert!(transform_boundary(q, [8, 4], 5, false)?);
         assert!(!transform_boundary(q, [8, 4], 5, true)?);
+        Ok(())
+    }
+
+    #[test]
+    fn an_edge_beside_an_intra_block_is_strongest_even_with_residual() -> Result<()> {
+        let references = references();
+        let intra = cell(None);
+        let mut inter = cell(Some(Motion::L0(reference(0, 0, 0, 0))));
+        inter.set_luma_residual(true);
+        for (p, q) in [(intra, inter), (inter, intra), (intra, intra)] {
+            assert_eq!(
+                strength(p, q, Some(&references), true)?,
+                BoundaryStrength::Two
+            );
+        }
         Ok(())
     }
 
@@ -1704,7 +1722,7 @@ mod tests {
                     if x < 16 { 0 } else { 4 },
                     0,
                 ))));
-                value.edges = u8::from(x % 16 == 0) | (u8::from(y == 0) << 1);
+                value.set_edges(u8::from(x % 16 == 0) | (u8::from(y == 0) << 1));
             }
             for (component, plane) in frame.planes.iter_mut().enumerate() {
                 let width = if component == 0 { 32 } else { 16 };
@@ -1847,13 +1865,13 @@ mod tests {
                                 for (index, cell) in frame.cells.iter_mut().enumerate() {
                                     let position = [index % (w / 4) * 4, index / (w / 4) * 4];
                                     let coordinate = position[usize::from(horizontal)];
-                                    cell.edges = if coordinate == edge {
+                                    cell.set_edges(if coordinate == edge {
                                         1 << u8::from(horizontal)
                                     } else {
                                         0
-                                    };
-                                    cell.qp = 44;
-                                    cell.protected = protected[usize::from(coordinate >= edge)];
+                                    });
+                                    cell.set_qp(44);
+                                    cell.set_protected(protected[usize::from(coordinate >= edge)]);
                                 }
                                 for (component, plane) in frame.planes.iter_mut().enumerate() {
                                     let scale = if component == 0 { 1 } else { 2 };
@@ -2050,20 +2068,20 @@ mod tests {
                 _ => Some(Motion::Bi([reference_of(rng), reference_of(rng)])),
             };
             *value = cell(motion);
-            value.slice = ctu.slice;
-            value.luma_residual = rng.chance(40);
+            value.set_slice(ctu.slice);
+            value.set_luma_residual(rng.chance(40));
             let grid = rng.below(3);
             let vertical = x % 8 == 0 && (grid == 0 || x % ctb == 0 || rng.chance(40));
             let horizontal = y % 8 == 0 && (grid == 0 || y % ctb == 0 || rng.chance(40));
             let edges = u8::from(vertical) | (u8::from(horizontal) << 1);
-            value.edges = edges;
-            value.transform_edges = edges & rng.below(4) as u8;
-            value.qp = if rng.chance(50) {
+            value.set_edges(edges);
+            value.set_transform_edges(edges & rng.below(4) as u8);
+            value.set_qp(if rng.chance(50) {
                 qp_base
             } else {
                 rng.below(52 + 12 * u64::from(bits == 10)) as i8 - 12 * i8::from(bits == 10)
-            };
-            value.protected = rng.chance(8);
+            });
+            value.set_protected(rng.chance(8));
         }
         let max = (1u64 << bits) - 1;
         for (component, plane) in frame.planes.iter_mut().enumerate() {
@@ -2191,7 +2209,7 @@ mod tests {
                     let here = [x * scale, y * scale];
                     let sao = frame.filter_ctu(here[0], here[1])?.sao[component];
                     let cell = here[1] / 4 * (frame.info.width as usize / 4) + here[0] / 4;
-                    if sao.kind == 0 || frame.cells[cell].protected {
+                    if sao.kind == 0 || frame.cells[cell].protected() {
                         continue;
                     }
                     let class = if sao.kind == 1 {

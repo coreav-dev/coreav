@@ -1,6 +1,6 @@
 #[cfg(test)]
 use super::RetainedPicture;
-use super::{Motion, MotionReference, ReferenceState, syntax};
+use super::{Cell, Motion, MotionReference, ReferenceState, syntax};
 use crate::{
     Error, Result,
     dpb::{ReferenceIdentity, References},
@@ -370,7 +370,7 @@ fn spatial(
             return Ok(None);
         }
     }
-    Ok(cell.motion)
+    Ok(cell.motion())
 }
 
 fn scale(vector: MotionVector, from: i64, to: i64) -> Result<MotionVector> {
@@ -1086,18 +1086,21 @@ pub(super) fn predict(
         return Err(Error::InvalidData("inter_reference_format"));
     }
     let slice = walker.slice;
+    let skipped = walker.cell(pu.x, pu.y)?.skipped();
+    let mut predicted = Cell::empty();
+    predicted.set_motion(Some(motion));
+    predicted.set_reconstructed(if skipped { 7 } else { 0 });
     let rows = walker.cells_mut([pu.x, pu.y], [pu.width, pu.height])?;
     for (y, row) in rows.enumerate() {
-        for (x, cell) in row.iter_mut().enumerate() {
-            if cell.slice != slice
-                || cell.motion.is_some()
-                || cell.mode.is_some()
-                || cell.reconstructed != 0
-            {
+        predicted.set_edges(u8::from(y == 0) << 1);
+        for cell in row.iter_mut() {
+            if cell.slice() != slice || cell.is_predicted() {
                 return Err(Error::InvalidData("inter_prediction_overlap"));
             }
-            cell.motion = Some(motion);
-            cell.edges |= u8::from(x == 0) | (u8::from(y == 0) << 1);
+            cell.predict(predicted);
+        }
+        if let Some(cell) = row.first_mut() {
+            cell.set_edges(cell.edges() | 1);
         }
     }
     let mut weighted = false;
@@ -1393,12 +1396,12 @@ mod tests {
             }
             picture.reference = Some(ReferenceState { poc: 0, references });
             for cell in &mut picture.cells {
-                cell.mode = None;
-                cell.motion = Some(Motion::L0(MotionReference {
+                cell.set_mode(None);
+                cell.set_motion(Some(Motion::L0(MotionReference {
                     reference: 0,
                     index: 0,
                     vector: vector(12, 20),
-                }));
+                })));
             }
             prepare(&mut picture);
             dpb.attach(picture)?;
@@ -1895,8 +1898,8 @@ mod tests {
         let lists = Lists::new(&catalog(), &controls([4, 4]), 0)?;
         let a = lists.get(0, 0, vector(80, 40))?;
         let b = lists.get(1, 2, vector(20, 12))?;
-        picture.cells[36].mode = None;
-        picture.cells[36].motion = Some(Motion::Bi([a, b]));
+        picture.cells[36].set_mode(None);
+        picture.cells[36].set_motion(Some(Motion::Bi([a, b])));
         let target = ReferenceIdentity {
             index: 99,
             poc: 16,
@@ -1995,7 +1998,7 @@ mod tests {
             )?,
             None
         );
-        picture.cells[36].motion = Some(Motion::L0(lists.get(0, 3, vector(-17, 23))?));
+        picture.cells[36].set_motion(Some(Motion::L0(lists.get(0, 3, vector(-17, 23))?)));
         assert_eq!(
             collocated_vector(
                 &super::super::rows::ReferenceRead::new(
@@ -2138,7 +2141,7 @@ mod tests {
         let mut frame =
             super::super::Frame::new_full(&input, 2, dpb.current_references(), 0, 1_000_000, None)?;
         for cell in &mut frame.cells {
-            cell.slice = 1;
+            cell.set_slice(1);
         }
         crate::thread_diagnostics::begin_rows()?;
         crate::thread_diagnostics::row_picture(1, 2, fixture.info)?;
@@ -2256,7 +2259,7 @@ mod tests {
                         None,
                     )?;
                     for cell in &mut frame.cells {
-                        cell.slice = 1;
+                        cell.set_slice(1);
                     }
                     frame.scratch.inter_output.fill(u16::MAX);
                     let pu = Pu {
@@ -2356,7 +2359,7 @@ mod tests {
                 )?;
                 for frame in [&mut serial, &mut private] {
                     for cell in &mut frame.cells {
-                        cell.slice = 1;
+                        cell.set_slice(1);
                     }
                 }
                 for (component, plane) in private.planes.iter_mut().enumerate() {
@@ -2422,11 +2425,11 @@ mod tests {
                     private
                         .cells
                         .iter()
-                        .map(|c| (c.motion, c.edges))
+                        .map(|c| (c.motion(), c.edges()))
                         .collect::<Vec<_>>(),
                     serial.cells[4 * 16..12 * 16]
                         .iter()
-                        .map(|c| (c.motion, c.edges))
+                        .map(|c| (c.motion(), c.edges()))
                         .collect::<Vec<_>>()
                 );
             }
@@ -2467,7 +2470,7 @@ mod tests {
                 None,
             )?;
             for cell in &mut frame.cells {
-                cell.slice = 1;
+                cell.set_slice(1);
             }
             let mut walker = syntax::Walker {
                 rows: crate::reconstruction::rows::SampleRows::full(),
@@ -2518,9 +2521,9 @@ mod tests {
             for y in (0..8).step_by(4) {
                 for x in (0..8).step_by(4) {
                     let cell = walker.frame.cell(x, y)?;
-                    assert_eq!(cell.motion, Some(Motion::L0(resolved.value)));
-                    assert_eq!(cell.reconstructed, 0);
-                    assert_eq!(cell.edges, u8::from(x == 0) | (u8::from(y == 0) << 1));
+                    assert_eq!(cell.motion(), Some(Motion::L0(resolved.value)));
+                    assert_eq!(cell.reconstructed(), 0);
+                    assert_eq!(cell.edges(), u8::from(x == 0) | (u8::from(y == 0) << 1));
                 }
             }
             let stats = walker.frame.inter_stats;
@@ -2581,7 +2584,7 @@ mod tests {
                 None,
             )?;
             for cell in &mut frame.cells {
-                cell.slice = 1;
+                cell.set_slice(1);
             }
             let mut walker = syntax::Walker {
                 rows: crate::reconstruction::rows::SampleRows::full(),
@@ -2639,7 +2642,7 @@ mod tests {
                 None,
             )?;
             for cell in &mut frame.cells {
-                cell.slice = 1;
+                cell.set_slice(1);
             }
             let neighbour = if partition == Partition::Horizontal {
                 (15, 7)
@@ -2647,7 +2650,7 @@ mod tests {
                 (7, 15)
             };
             let index = frame.cell_index(neighbour.0, neighbour.1)?;
-            frame.cells[index].motion = Some(Motion::L0(reference));
+            frame.cells[index].set_motion(Some(Motion::L0(reference)));
             let walker = syntax::Walker {
                 rows: crate::reconstruction::rows::SampleRows::full(),
                 frame: &mut frame,
@@ -2678,10 +2681,10 @@ mod tests {
         let mut frame =
             super::super::Frame::new_full(&input, 2, dpb.current_references(), 0, 1_000_000, None)?;
         for cell in &mut frame.cells {
-            cell.slice = 1;
+            cell.set_slice(1);
         }
-        frame.cells[16].motion = Some(Motion::L0(reference));
-        frame.cells[32].motion = Some(Motion::L0(reference));
+        frame.cells[16].set_motion(Some(Motion::L0(reference)));
+        frame.cells[32].set_motion(Some(Motion::L0(reference)));
         let walker = syntax::Walker {
             rows: crate::reconstruction::rows::SampleRows::full(),
             frame: &mut frame,
@@ -2713,9 +2716,9 @@ mod tests {
         let mut frame =
             super::super::Frame::new_full(&input, 2, dpb.current_references(), 0, 1_000_000, None)?;
         for cell in &mut frame.cells {
-            cell.slice = 1;
+            cell.set_slice(1);
         }
-        frame.cells[49].motion = Some(Motion::L0(reference));
+        frame.cells[49].set_motion(Some(Motion::L0(reference)));
         let walker = syntax::Walker {
             rows: crate::reconstruction::rows::SampleRows::full(),
             frame: &mut frame,
@@ -2747,9 +2750,9 @@ mod tests {
         let mut frame =
             super::super::Frame::new_full(&input, 2, dpb.current_references(), 0, 1_000_000, None)?;
         for cell in &mut frame.cells {
-            cell.slice = 1;
+            cell.set_slice(1);
         }
-        frame.cells[55].motion = Some(Motion::L0(reference));
+        frame.cells[55].set_motion(Some(Motion::L0(reference)));
         let walker = syntax::Walker {
             rows: crate::reconstruction::rows::SampleRows::full(),
             frame: &mut frame,
@@ -2766,8 +2769,8 @@ mod tests {
         };
         let pu = Partition::Full.units(cu)?.0[0];
         assert!(spatial(&walker, pu, cu, 0, (Some(31), Some(15)), false)?.is_none());
-        walker.frame.cells[56].motion = Some(Motion::L0(reference));
-        walker.frame.cells[56].slice = 2;
+        walker.frame.cells[56].set_motion(Some(Motion::L0(reference)));
+        walker.frame.cells[56].set_slice(2);
         assert!(spatial(&walker, pu, cu, 0, (Some(32), Some(12)), false)?.is_none());
         Ok(())
     }
@@ -2778,11 +2781,11 @@ mod tests {
         let fixture = Fixture::new(8, 1)?;
         let dpb = fixture.dpb_with(|picture| {
             if let Some(cell) = picture.cells.get_mut(4) {
-                cell.motion = Some(Motion::L0(MotionReference {
+                cell.set_motion(Some(Motion::L0(MotionReference {
                     reference: 0,
                     index: 0,
                     vector: vector(100, 200),
-                }));
+                })));
             }
         })?;
         let mut inter = controls([1, 0]);
@@ -2804,7 +2807,7 @@ mod tests {
                 None,
             )?;
             for cell in &mut frame.cells {
-                cell.slice = 1;
+                cell.set_slice(1);
             }
             let walker = syntax::Walker {
                 rows: crate::reconstruction::rows::SampleRows::full(),
@@ -2848,8 +2851,8 @@ mod tests {
         }
         let dpb = fixture.dpb_with(|picture| {
             if let Some(cell) = picture.cells.get_mut(4) {
-                cell.mode = coreav_kernels_hevc::IntraMode::new(1).ok();
-                cell.motion = None;
+                cell.set_mode(coreav_kernels_hevc::IntraMode::new(1).ok());
+                cell.set_motion(None);
             }
         })?;
         let input = fixture.input(1, inter);
@@ -2891,7 +2894,7 @@ mod tests {
         });
         let dpb = fixture.dpb_with(|picture| {
             for cell in &mut picture.cells {
-                cell.motion = Some(Motion::Bi([first, second]));
+                cell.set_motion(Some(Motion::Bi([first, second])));
             }
         })?;
         let mut later = dpb.current_references();
@@ -2942,7 +2945,7 @@ mod tests {
         let mut frame =
             super::super::Frame::new_full(&input, 2, dpb.current_references(), 0, 1_000_000, None)?;
         for cell in &mut frame.cells {
-            cell.slice = 1;
+            cell.set_slice(1);
         }
         let mut walker = syntax::Walker {
             rows: crate::reconstruction::rows::SampleRows::full(),
@@ -2974,7 +2977,7 @@ mod tests {
                 .frame
                 .cells
                 .iter()
-                .all(|cell| cell.motion.is_none() && cell.reconstructed == 0)
+                .all(|cell| cell.motion().is_none() && cell.reconstructed() == 0)
         );
         let mut inter = controls([1, 1]);
         inter.collocated = Some(crate::slice::Collocated {

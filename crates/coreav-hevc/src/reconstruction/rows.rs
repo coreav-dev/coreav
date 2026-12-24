@@ -88,10 +88,11 @@ impl<'a> ReferenceRead<'a> {
         if x >= picture.info.width as usize || y >= picture.info.height as usize || y > row {
             return Err(Error::InvalidData("inter_collocated_position"));
         }
-        let Cell { motion, .. } = *picture
+        let motion = picture
             .cells
             .get((y / 4) * (picture.info.width as usize / 4) + x / 4)
-            .ok_or(Error::InvalidData("inter_collocated_cell"))?;
+            .ok_or(Error::InvalidData("inter_collocated_cell"))?
+            .motion();
         Ok(MotionProbe {
             motion,
             reference: picture.reference.as_ref(),
