@@ -19,7 +19,8 @@ pub struct Limits {
     pub max_retained_bytes: u64,
     /// Bytes of item list values over `max_box_bytes`, cover pictures aside,
     /// read by [`crate::metadata::read`], all together and besides
-    /// `max_retained_bytes`. Default 0: they are skipped.
+    /// `max_retained_bytes`, counted with invalid text replaced. Default 0:
+    /// they are skipped.
     pub max_large_tag_bytes: u64,
     /// Bytes of sample tables retained across all tracks. Default 256 MiB.
     pub max_table_bytes: u64,

@@ -29,6 +29,28 @@ fn snapshot(path: &Path, ffprobe: &Path) -> Value {
     serde_json::from_slice(&result.stdout).unwrap()
 }
 
+/// `file` with the tag `kind` as QuickTime text in its last track, whose media
+/// data comes before `moov`.
+fn track_text(mut file: Vec<u8>, kind: &[u8; 4], text: &str) -> Vec<u8> {
+    let bx = |kind: &[u8], body: &[u8]| {
+        let size = u32::try_from(8 + body.len()).unwrap().to_be_bytes();
+        [&size, kind, body].concat()
+    };
+    let length = u16::try_from(text.len()).unwrap().to_be_bytes();
+    let text = [&length[..], &[0x55, 0xC4], text.as_bytes()].concat();
+    let added = bx(b"udta", &bx(kind, &text));
+    let mut end = 0;
+    for parent in [b"moov", b"trak"] {
+        let at = file.windows(4).rposition(|kind| kind == parent).unwrap() - 4;
+        let size = u32::from_be_bytes(file[at..at + 4].try_into().unwrap());
+        end = at + size as usize;
+        let grown = size + u32::try_from(added.len()).unwrap();
+        file[at..at + 4].copy_from_slice(&grown.to_be_bytes());
+    }
+    file.splice(end..end, added);
+    file
+}
+
 fn pixels(path: &Path, ffmpeg: &Path) -> Vec<u8> {
     let result = Command::new(ffmpeg)
         .args(["-nostdin", "-v", "error"])
@@ -833,6 +855,14 @@ fn input_seek_copy_keeps_only_exact_packet_timelines() {
     assert!(result.status.success());
     check(&tagged, "0.5", &[], &["-an", "-t", "1"], false);
     check(&tagged, "0.5", &[], &["-t", "1"], false);
+    let titled = dir.join("audio-title.mp4");
+    let title = track_text(
+        std::fs::read(inter).unwrap(),
+        b"\xa9nam",
+        "Unpreserved title",
+    );
+    std::fs::write(&titled, title).unwrap();
+    check(&titled, "0.5", &[], &["-t", "1"], false);
     let custom_handler = dir.join("audio-handler.mp4");
     let made = Command::new(&ffmpeg)
         .args(["-nostdin", "-v", "error", "-i"])

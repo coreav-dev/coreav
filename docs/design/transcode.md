@@ -1148,7 +1148,6 @@ the readers leave a tag out or place it unlike FFmpeg:
 
 - tags past the limits in "Source tags over 1 MiB" below, or tags that need
   more than 16 MiB once each nested Matroska tag repeats its parents' names;
-- a tag over 16 MiB in UTF-8, which FFmpeg's Matroska reader leaves out;
 - an MP4 item with several values, which FFmpeg joins with `;` and of which
   the reader keeps the first;
 - a text tag set twice in one MP4 track, which FFmpeg joins too and of which
@@ -1186,6 +1185,13 @@ long tags: it could not keep them, and would refuse the command for them.
 - The 16 MiB are for all long tags of a file together, besides the 16 MiB for
   the rest, so a long tag never displaces a short one. FFmpeg's Matroska reader
   leaves out a single tag over 16 MiB.
+- Text counts at the size it is held in, where each invalid byte becomes a
+  replacement character of three.
+- A long Matroska tag is copied for each track it names, as the short ones are.
+  The copies have a budget of their own, twice what the long tags count for, so
+  they never displace a short tag. Tracks past it miss the tag, which is then
+  left out as one past the limit is. Rejected: copies without a budget, as a
+  file can name 1,024 tracks.
 - An MP4 tag counts by its item list value. A cover picture over 1 MiB is
   still skipped, and so is a user data atom: QuickTime states the size of its
   text in 16 bits.
@@ -1194,9 +1200,18 @@ long tags: it could not keep them, and would refuse the command for them.
 - Past the limit, Ogg and MP3 output leaves the tag out, and WebM and Matroska
   output is refused. A Matroska title past it is an error.
 
-With one tag of 15 MiB, the encode of half a second of audio peaks at 65 to
-95 MiB of resident memory in the `coreav` process on macOS, by output, and the
-pinned FFmpeg at 84 to 123 MiB.
+Peak resident memory of the `coreav` process on macOS, over an encode of half a
+second of audio to these outputs:
+
+| Source tags | CoreAV | Pinned FFmpeg |
+|---|---|---|
+| none | 19 to 21 MiB | 16 to 19 MiB |
+| one of 15 MiB | 66 to 96 MiB | 71 to 107 MiB |
+| 15 of 1 MiB and one of 15 MiB | 142 to 243 MiB | 141 to 268 MiB |
+| 15 of 1 MiB in invalid text and one of 15 MiB, in MP4 | 219 to 380 MiB | 123 to 197 MiB |
+
+The last row is the most measured. Its short tags take 45 MiB once their text is
+replaced, as the limit for them counts stored bytes.
 
 ### Audio-only output bars
 

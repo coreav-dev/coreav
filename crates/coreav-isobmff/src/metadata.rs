@@ -508,11 +508,16 @@ impl<S: Source> Reader<'_, S> {
             self.complete = false;
             return Ok(None);
         }
-        let data = self.read(header.payload_offset(), len)?;
-        if data.is_some() {
-            self.large_tags = large;
+        let Some(data) = self.read(header.payload_offset(), len)? else {
+            return Ok(None);
+        };
+        let large = self.large_tags.saturating_add(text_len(&data));
+        if large > self.limits.max_large_tag_bytes {
+            self.complete = false;
+            return Ok(None);
         }
-        Ok(data)
+        self.large_tags = large;
+        Ok(Some(data))
     }
 
     /// At most `max` bytes of the payload of `header`.
@@ -857,6 +862,23 @@ impl<S: Source> Reader<'_, S> {
         }
         Ok(())
     }
+}
+
+/// The size of `data` as text, where each invalid sequence becomes a
+/// replacement character of three bytes.
+fn text_len(data: &[u8]) -> u64 {
+    let replacement = char::REPLACEMENT_CHARACTER.len_utf8();
+    data.utf8_chunks()
+        .map(|chunk| {
+            let invalid = chunk.invalid().len();
+            chunk.valid().len()
+                + if invalid == 0 {
+                    0
+                } else {
+                    invalid.max(replacement)
+                }
+        })
+        .fold(0, |sum, len| sum.saturating_add(len as u64))
 }
 
 /// The creation time of a `mvhd` or `mdhd` head: version, flags, then the

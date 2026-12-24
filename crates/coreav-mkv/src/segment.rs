@@ -835,23 +835,35 @@ impl<S: Source> Walk<'_, S> {
 
     /// Reads an element that holds a title.
     fn titled(&mut self, h: &ElementHeader) -> Result<Vec<u8>, Error> {
-        let large = self.large(h);
-        let max = if large {
+        let max = if self.large(h) {
             self.large_left()
         } else {
             self.limits.max_element_bytes
         };
-        let data = read_data(
+        read_data(
             self.source,
             h,
             max,
             LimitKind::ElementBytes,
             self.planning.as_ref(),
-        )?;
-        if large {
-            self.large_tags = self.large_tags.saturating_add(data.len() as u64);
+        )
+    }
+
+    /// Charges an element read by [`Self::titled`], of `read` bytes, for the
+    /// `kept` bytes that stay in the result.
+    fn charge_titled(&mut self, h: &ElementHeader, read: usize, kept: usize) -> Result<(), Error> {
+        if !self.large(h) {
+            return self.retain(kept, h.offset);
         }
-        Ok(data)
+        let charge = read.max(kept) as u64;
+        if charge > self.large_left() {
+            return Err(Error::LimitExceeded {
+                limit: LimitKind::ElementBytes,
+                offset: h.offset,
+            });
+        }
+        self.large_tags = self.large_tags.saturating_add(charge);
+        Ok(())
     }
 
     fn large_left(&self) -> u64 {
@@ -902,9 +914,7 @@ impl<S: Source> Walk<'_, S> {
             .iter()
             .map(|s| s.as_ref().map_or(0, String::len))
             .sum();
-        if !self.large(h) {
-            self.retain(strings, h.offset)?;
-        }
+        self.charge_titled(h, data.len(), strings)?;
         Ok(info)
     }
 
@@ -986,9 +996,7 @@ impl<S: Source> Walk<'_, S> {
                 + track.language.len()
                 + track.language_iso639.as_ref().map_or(0, String::len)
                 + track.name.as_ref().map_or(0, String::len);
-            if !walk.large(&entry) {
-                walk.retain(kept, entry.offset)?;
-            }
+            walk.charge_titled(&entry, data.len(), kept)?;
             if tracks.iter().any(|t: &Track| t.number == track.number) {
                 return Err(Error::InvalidElement {
                     offset: entry.offset,
@@ -1023,7 +1031,7 @@ impl<S: Source> Walk<'_, S> {
         // not count against the rest of the file.
         let elements = u32::try_from(left / ELEMENT_CHARGE).unwrap_or(u32::MAX);
         let counter = Counter::new(elements.min(self.limits.max_elements));
-        let mut retained = Retained(0);
+        let mut retained = Retained::default();
         let Ok(value) = parse(
             &data,
             h.data_offset(),
@@ -1033,7 +1041,8 @@ impl<S: Source> Walk<'_, S> {
         ) else {
             return Ok(None);
         };
-        let charge = retained.0.max(data.len() as u64);
+        let kept = retained.bytes.saturating_add(retained.growth);
+        let charge = kept.max(data.len() as u64);
         if charge > left {
             return Ok(None);
         }
@@ -1050,6 +1059,7 @@ impl<S: Source> Walk<'_, S> {
         parent: &ElementHeader,
         id: u32,
         parse: ParseFn<T>,
+        large: Option<fn(&mut T)>,
     ) -> Result<Vec<T>, Error> {
         let mut out = Vec::new();
         self.children_headers(parent, |walk, child| {
@@ -1057,9 +1067,10 @@ impl<S: Source> Walk<'_, S> {
                 return Ok(());
             }
             if walk.large(&child) {
-                if id == ids::TAG
-                    && let Some(value) = walk.large_tag(&child, parse)?
+                if let Some(mark) = large
+                    && let Some(mut value) = walk.large_tag(&child, parse)?
                 {
+                    mark(&mut value);
                     out.push(value);
                 } else {
                     walk.found.metadata_omitted = true;
@@ -1073,7 +1084,7 @@ impl<S: Source> Walk<'_, S> {
                 LimitKind::ElementBytes,
                 walk.planning.as_ref(),
             )?;
-            let mut retained = Retained(0);
+            let mut retained = Retained::default();
             let value = parse(
                 &data,
                 child.data_offset(),
@@ -1082,7 +1093,7 @@ impl<S: Source> Walk<'_, S> {
                 &mut retained,
             )?;
             walk.retain(
-                usize::try_from(retained.0).unwrap_or(usize::MAX),
+                usize::try_from(retained.bytes).unwrap_or(usize::MAX),
                 child.offset,
             )?;
             planning::reserve(walk.planning.as_ref(), &mut out, 1, child.offset)?;
@@ -1093,7 +1104,7 @@ impl<S: Source> Walk<'_, S> {
     }
 
     fn tags(&mut self, h: &ElementHeader) -> Result<(), Error> {
-        let tags = self.small_children(h, ids::TAG, parse_tag)?;
+        let tags = self.small_children(h, ids::TAG, parse_tag, Some(|tag| tag.large = true))?;
         planning::reserve(
             self.planning.as_ref(),
             &mut self.found.tag_list,
@@ -1105,7 +1116,7 @@ impl<S: Source> Walk<'_, S> {
     }
 
     fn chapters(&mut self, h: &ElementHeader) -> Result<(), Error> {
-        self.found.editions = self.small_children(h, ids::EDITION_ENTRY, parse_edition)?;
+        self.found.editions = self.small_children(h, ids::EDITION_ENTRY, parse_edition, None)?;
         Ok(())
     }
 

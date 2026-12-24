@@ -87,12 +87,7 @@ pub(super) fn plan(
     let unpreserved = match command.muxer {
         Muxer::Mp3 | Muxer::Ogg | Muxer::Opus => false,
         _ if command.muxer.matroska().is_some() => {
-            // FFmpeg leaves out a Matroska string over 16 MiB, which text in
-            // another encoding can become in UTF-8.
-            let mut tags = report.format_tags.iter().chain(&stream.tags);
-            report.tags_incomplete
-                || has_tag_languages(report, stream)
-                || tags.any(|(_, value)| value.len() as u64 > super::LARGE_TAG_BYTES)
+            report.tags_incomplete || has_tag_languages(report, stream)
         }
         _ => has_unpreserved_metadata(report, stream),
     };

@@ -117,9 +117,6 @@ pub(super) fn plan(command: &Command, reports: &[Report]) -> Result<Option<Copie
     {
         return refuse("source dispositions on encoded audio");
     }
-    let Some(language) = language(audio) else {
-        return refuse("source metadata on encoded audio");
-    };
     let mapped = |index: usize| {
         ranges
             .iter()
@@ -132,6 +129,12 @@ pub(super) fn plan(command: &Command, reports: &[Report]) -> Result<Option<Copie
             .ok_or_else(|| Refusal::Usage("Invalid selected input stream".to_owned()))
     };
     let (video, audio_source) = (mapped(video_index)?, mapped(audio_index)?);
+    let mp4 = reports
+        .get(audio_source.input)
+        .is_some_and(|report| report.iso_names_supported.is_some());
+    let Some(language) = language(audio, mp4) else {
+        return refuse("source metadata on encoded audio");
+    };
     if let Some(report) = reports.get(audio_source.input)
         && delay(report, audio).is_some()
         && !super::start_known(report)
@@ -161,9 +164,25 @@ pub(super) fn plan(command: &Command, reports: &[Report]) -> Result<Option<Copie
     }))
 }
 
+/// Whether an MP4 stream has the tag `key` from its track's item list or user
+/// data, not from the track's headers.
+fn is_track_text(key: &str) -> bool {
+    !matches!(
+        key,
+        "creation_time"
+            | "language"
+            | "handler_name"
+            | "vendor_id"
+            | "encoder"
+            | "reel_name"
+            | "name"
+            | "timecode"
+    )
+}
+
 /// The language of a stream without other metadata than an MP4 track
-/// carries, or `None`.
-fn language(stream: &Stream) -> Option<[u8; 3]> {
+/// carries, or `None`. The text tags of an MP4 track are left out.
+fn language(stream: &Stream, mp4: bool) -> Option<[u8; 3]> {
     let mut language = *b"und";
     for (key, value) in &stream.tags {
         match key.as_str() {
@@ -174,6 +193,7 @@ fn language(stream: &Stream) -> Option<[u8; 3]> {
             }
             "handler_name" if value == "SoundHandler" => {}
             "vendor_id" | "encoder" => {}
+            key if mp4 && is_track_text(key) => {}
             _ => return None,
         }
     }

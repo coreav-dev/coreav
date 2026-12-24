@@ -17,7 +17,8 @@ pub struct Limits {
     /// strings).
     pub max_retained_bytes: u64,
     /// Bytes of the elements over `max_element_bytes` that can hold a long
-    /// text, all together and besides `max_retained_bytes`: `Info` and
+    /// text, all together and besides `max_retained_bytes`, counted with
+    /// invalid text replaced: `Info` and
     /// `TrackEntry`, whose titles these are, and, for
     /// [`crate::probe_with_metadata`], each `Tag`. Default 0: the first two
     /// are errors and a `Tag` is left out.
