@@ -22,7 +22,7 @@ The video copy is checked before the audio is encoded, so a file the copy refuse
 - A selected stream without the default disposition, which FFmpeg sets when the output has none of its type.
 - Audio with a name, a tag other than its language, or another disposition; audio the AAC encode does not take ([transcode.md](transcode.md)).
 - Video from another input than the first when their movie timescales differ.
-- Audio whose times need a movie timescale above 32 bits.
+- Audio that starts or ends between two ticks of the first input's movie timescale, when the least common multiple of that timescale and the audio's sample rate exceeds 2^31 - 1. FFmpeg reads a larger movie timescale as negative. A smaller timescale might hold the two times, but is not looked for.
 - A source found damaged while its audio is decoded or its video is copied, because FFmpeg may still convert it. The destination is unchanged until then. Damage that stops the first read of a file ends the command with exit status 1, as for every other command, and a damaged audio packet inside a readable file is concealed ([audio-decode.md](audio-decode.md)).
 
 ## `-strict -2`

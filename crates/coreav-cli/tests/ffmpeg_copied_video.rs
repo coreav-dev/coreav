@@ -434,6 +434,10 @@ fn copied_video_beside_encoded_audio_refuses_what_would_differ() {
         "atrim=end_sample=30003",
     ];
     files.make("clash.mp4", "64x48", "44100", ["0", "0"], &clash);
+    // A common multiple of 3,969,044,100, which FFmpeg reads as negative.
+    let wide = ["-movie_timescale", "90001", "-bf", "0"];
+    files.make("wide.mp4", "96x64", "48000", ["0", "0"], &wide);
+    files.make("late.mp4", "64x48", "44100", ["0", "0.4"], &[]);
     files.make("quiet.mp4", "64x48", "48000", ["0", "0"], &[]);
     // FFmpeg's muxer marks the first track of each type, so clear the flag
     // in the track headers.
@@ -505,7 +509,12 @@ fn copied_video_beside_encoded_audio_refuses_what_would_differ() {
         (
             &["clash.mp4"],
             with(&[], &[]),
-            "a movie timescale above 32 bits",
+            "a movie timescale above 31 bits",
+        ),
+        (
+            &["wide.mp4", "late.mp4"],
+            with(&["-map", "0:v", "-map", "1:a"], &[]),
+            "a movie timescale above 31 bits",
         ),
         (&["fragments.mp4"], with(&[], &[]), "fragmented"),
         (&["quiet.mp4"], with(&[], &[]), "default disposition"),
