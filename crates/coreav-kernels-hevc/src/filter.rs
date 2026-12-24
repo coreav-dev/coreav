@@ -43,7 +43,7 @@ pub(super) fn thresholds(
 ) -> Result<(i32, i32), Error> {
     let [beta_offset, tc_offset] = offsets;
     let bits = depth.bits() - 8;
-    let valid = |offset: i32| (offset + 6) as u32 <= 12;
+    let valid = |offset: i32| (-6..=6).contains(&offset);
     if !(-6 * i32::from(bits)..=51).contains(&qp) || !valid(beta_offset) || !valid(tc_offset) {
         return Err(Error::Qp);
     }
@@ -1531,6 +1531,14 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+        for extreme in [i32::MIN, i32::MAX] {
+            for offsets in [[extreme, 0], [0, extreme]] {
+                assert_eq!(
+                    thresholds(BitDepth::new(8)?, 30, offsets, BoundaryStrength::Two),
+                    Err(Error::Qp)
+                );
             }
         }
         Ok(())
