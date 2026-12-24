@@ -314,6 +314,15 @@ fn several_inputs_refuse_what_would_differ() {
         &COPY,
         "chapters with several inputs",
     );
+    // B-frames stored without an edit list, which only the order of the
+    // packets depends on.
+    let negative = ["-bf", "2", "-movflags", "negative_cts_offsets"];
+    let negative = [&negative[..], &["-use_editlist", "0"]].concat();
+    inputs.make("negative.mp4", &["160x96"], &["2"], &negative);
+    for names in [["small.mp4", "negative.mp4"], ["negative.mp4", "small.mp4"]] {
+        inputs.refused(&names, &COPY, "negative composition offsets");
+        inputs.written(&names, &["-an", "-c", "copy"], "alone.mp4");
+    }
     // Edits that end before the media does.
     inputs.make("trimmed.mp4", &["160x96"], &["2"], &[]);
     let mut bytes = std::fs::read(inputs.path("trimmed.mp4")).unwrap();

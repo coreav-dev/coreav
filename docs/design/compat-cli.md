@@ -1213,6 +1213,10 @@ on a tie; the default disposition counts only within an input. Inputs with
 a cover picture or subtitles are refused there. The copy has the packet order
 and durations of `ffmpeg`, also when both streams are of one later input.
 
+An automatic copy of several streams is refused when a composition offset
+of an input is negative: the copy orders packets by the stored decode
+times, where `ffmpeg` first moves them back by the largest such offset.
+
 Several inputs are refused before any is opened unless all are regular
 files, because a pipe read here could not be read again by the fallback.
 

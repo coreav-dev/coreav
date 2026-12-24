@@ -2081,6 +2081,11 @@ fn plan_inputs(command: &Command, reports: &[Report]) -> Result<Job, Refusal> {
     }
     if command.maps.is_empty() {
         all_default(&output)?;
+        if output.len() > 1 && reports.iter().any(|report| report.iso_negative_offsets) {
+            return Err(Refusal::not_native(
+                "negative composition offsets with several inputs (ffmpeg would store the packets in another order)",
+            ));
+        }
     }
     for kind in [StreamKind::Video, StreamKind::Audio] {
         if output
@@ -2913,6 +2918,7 @@ mod tests {
             setups: vec![],
             covers: vec![],
             iso_clean_aperture: false,
+            iso_negative_offsets: false,
         };
         let job = |options: &str| {
             let line = format!("-i in.mp4 {options} out.mp4");
@@ -2977,6 +2983,7 @@ mod tests {
             setups: vec![],
             covers: vec![],
             iso_clean_aperture: false,
+            iso_negative_offsets: false,
         };
         let plan_options = |options: &str, report: &Report| {
             let line = format!("-i in.webm {options} out.mp4");

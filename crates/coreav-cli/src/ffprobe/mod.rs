@@ -254,6 +254,8 @@ pub struct Report {
     pub covers: Vec<(usize, u64)>,
     /// ISO clean aperture is present or a visual child layout is incomplete.
     pub iso_clean_aperture: bool,
+    /// Some ISO composition offset is negative, or not all could be read.
+    pub iso_negative_offsets: bool,
 }
 
 /// Whether the native analysis retained the facts an input summary needs.
