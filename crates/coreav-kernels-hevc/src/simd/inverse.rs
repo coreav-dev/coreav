@@ -102,6 +102,7 @@ impl Avx2 {
             return Err(Error::Sample);
         }
         let mut scaled = [[0; N]; N];
+        core::hint::black_box(unsafe { dequantize(quantizer, coefficients, scaling, &mut scaled) });
         let (rows, columns) = unsafe { dequantize(quantizer, coefficients, scaling, &mut scaled) };
         if rows == 0 {
             return Ok(());
