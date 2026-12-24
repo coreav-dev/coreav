@@ -5,7 +5,7 @@
 use std::time::Instant;
 
 use coreav_decode::{Error, ErrorKind};
-use coreav_opus::Encoder;
+use coreav_opus::{Encoder, Rate};
 use coreav_worker::opus::{Application, FRAME_SAMPLES, MIN_BITRATE, Settings, Vbr, packets_for};
 
 use crate::audio::SAMPLE_RATE;
@@ -15,9 +15,9 @@ use crate::encoder::{Sink, timeout};
 const LEAST_BITRATE: u32 = 64_000;
 const _: () = assert!(LEAST_BITRATE >= MIN_BITRATE);
 
-/// The size of every packet of `settings`, or `None` where they are left to
-/// libopus.
-fn packet_bytes(settings: &Settings) -> Option<usize> {
+/// The nominal size of the packets of `settings` and how it varies, or
+/// `None` where they are left to libopus.
+fn packets(settings: &Settings) -> Option<(usize, Rate)> {
     let Settings {
         channels,
         sample_rate,
@@ -34,10 +34,14 @@ fn packet_bytes(settings: &Settings) -> Option<usize> {
     } = *settings;
     // 20 ms at the bit rate, to the nearest byte.
     let bytes = ((bitrate.saturating_add(200)) / 400) as usize;
+    let rate = match vbr {
+        Vbr::Off => Rate::Constant,
+        Vbr::On => Rate::Variable,
+        Vbr::Constrained => Rate::Constrained,
+    };
     (matches!(channels, 1 | 2)
         && sample_rate == SAMPLE_RATE
         && bitrate >= LEAST_BITRATE
-        && vbr == Vbr::Off
         && application == Application::Audio
         && frame_samples == FRAME_SAMPLES
         && complexity == 10
@@ -45,7 +49,7 @@ fn packet_bytes(settings: &Settings) -> Option<usize> {
         && !fec
         && packet_loss == 0
         && bytes <= Encoder::MAX_PACKET_BYTES)
-        .then_some(bytes)
+        .then_some((bytes, rate))
 }
 
 /// An encode in this process, whose records go to `sink`.
@@ -66,8 +70,8 @@ impl<S: Sink> NativeOpus<S> {
     /// An encoder of `settings`, or `sink` back where they are left to
     /// libopus.
     pub(crate) fn new(settings: &Settings, deadline: Instant, sink: S) -> Result<Self, S> {
-        let Some(encoder) =
-            packet_bytes(settings).and_then(|bytes| Encoder::new(settings.channels, bytes).ok())
+        let Some(encoder) = packets(settings)
+            .and_then(|(bytes, rate)| Encoder::new(settings.channels, bytes, rate).ok())
         else {
             return Err(sink);
         };
@@ -172,22 +176,37 @@ mod tests {
             (2, 512_000, None),
         ] {
             assert_eq!(
-                packet_bytes(&settings(channels, bitrate)),
-                want,
+                packets(&settings(channels, bitrate)),
+                want.map(|bytes| (bytes, Rate::Constant)),
                 "{channels} channels at {bitrate}"
             );
         }
     }
 
     #[test]
+    fn every_rate_mode_is_taken() {
+        for (vbr, rate) in [
+            (Vbr::Off, Rate::Constant),
+            (Vbr::On, Rate::Variable),
+            (Vbr::Constrained, Rate::Constrained),
+        ] {
+            let settings = Settings {
+                vbr,
+                ..settings(2, 96_000)
+            };
+            assert_eq!(packets(&settings), Some((240, rate)));
+        }
+    }
+
+    #[test]
     fn other_settings_are_left_to_libopus() {
         let taken = settings(2, 96_000);
-        assert!(packet_bytes(&taken).is_some());
+        assert!(packets(&taken).is_some());
         let sixteen_bit = Settings {
             sixteen_bit: true,
             ..taken
         };
-        assert!(packet_bytes(&sixteen_bit).is_some());
+        assert!(packets(&sixteen_bit).is_some());
         let left = [
             Settings {
                 channels: 3,
@@ -195,14 +214,6 @@ mod tests {
             },
             Settings {
                 sample_rate: 24_000,
-                ..taken
-            },
-            Settings {
-                vbr: Vbr::On,
-                ..taken
-            },
-            Settings {
-                vbr: Vbr::Constrained,
                 ..taken
             },
             Settings {
@@ -232,7 +243,7 @@ mod tests {
             },
         ];
         for settings in left {
-            assert_eq!(packet_bytes(&settings), None, "{settings:?}");
+            assert_eq!(packets(&settings), None, "{settings:?}");
         }
     }
 

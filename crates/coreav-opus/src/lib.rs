@@ -22,7 +22,7 @@
 //!   stream, mapped to the output channels with the header's output gain.
 //!
 //! - `Encoder`, with the `encoder` feature: 20 ms CELT-only packets at a
-//!   constant bit rate, mono or stereo (`docs/design/opus-encoder.md`).
+//!   constant or variable bit rate, mono or stereo (`docs/design/opus-encoder.md`).
 //! - [`Head`]: the identification header as Matroska and Ogg carry it
 //!   (`OpusHead`, RFC 7845 5.1) and as MP4 does (the body of the `dOps`
 //!   box of the Opus-in-ISOBMFF mapping, the same fields big-endian), with
@@ -208,7 +208,7 @@ mod tables {
 
 pub use decoder::Decoder;
 #[cfg(feature = "encoder")]
-pub use encoder::Encoder;
+pub use encoder::{Encoder, Rate};
 pub use head::{Head, Layout, Source};
 pub use multistream::MultistreamDecoder;
 pub use packet::{Bandwidth, MAX_FRAMES, MAX_PACKET_SAMPLES, Mode, Packet, Toc, for_each_stream};

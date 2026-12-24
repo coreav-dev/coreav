@@ -3,10 +3,10 @@
 #![cfg(feature = "encoder")]
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
-use coreav_opus::{Decoder, Encoder};
+use coreav_opus::{Decoder, Encoder, Rate};
 
 fn encode(frames: &[Vec<f32>]) -> Vec<u8> {
-    let mut encoder = Encoder::new(1, 240).unwrap();
+    let mut encoder = Encoder::new(1, 240, Rate::Constant).unwrap();
     let mut out = Vec::new();
     for frame in frames {
         encoder.encode(frame, &mut out).unwrap();
@@ -68,7 +68,7 @@ fn digital_silence_stays_silent() {
 }
 
 fn stereo(right: f32) -> Vec<f32> {
-    let mut encoder = Encoder::new(2, 160).unwrap();
+    let mut encoder = Encoder::new(2, 160, Rate::Constant).unwrap();
     let mut decoder = Decoder::new(2).unwrap();
     let mut pcm = Vec::new();
     for f in 0..40 {

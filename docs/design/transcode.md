@@ -1484,7 +1484,7 @@ that AAC source decoding is byte-identical to the oracle.
 
 The optional `native-h264-encoder` CLI feature and outer `--native-h264-encoder` flag prefer CoreAV's native H.264 encoder for eligible commands. The [native CLI design](cli-native-h264.md) defines its integer CRF and fixed-QP mapping, exact constant rational clocks, declared sample aspects, input limits, transactional retry, and unchanged default and release feature sets. The external encoder rules below remain the default and the fallback.
 
-The optional `native-opus-encoder` feature and outer `--native-opus-encoder` flag do the same for Opus at a constant bit rate. The [native Opus encoder design](opus-encoder.md) defines its scope and its choices; libopus remains the default and takes everything else.
+The optional `native-opus-encoder` feature and outer `--native-opus-encoder` flag do the same for Opus. The [native Opus encoder design](opus-encoder.md) defines its scope and its choices; libopus remains the default and takes everything else.
 
 `coreav ffmpeg` ([`compat-cli.md`](compat-cli.md)) runs the common
 `ffmpeg` command lines of this job through this pipeline: one input, the
