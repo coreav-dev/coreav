@@ -32,7 +32,7 @@ pub(crate) fn verify(
         if plane.len() != length {
             return Err(Error::InvalidData("picture_hash_plane_length"));
         }
-        if plane.iter().any(|sample| *sample > max_sample) {
+        if plane.iter().fold(0, |peak, &sample| peak.max(sample)) > max_sample {
             return Err(Error::InvalidData("picture_hash_sample"));
         }
     }
@@ -71,13 +71,14 @@ fn md5(plane: &[u16], bytes_per_sample: usize) -> Result<[u8; 16]> {
     let mut state = Md5::new();
     let mut packed = [0u8; 1024];
     for samples in plane.chunks(packed.len() / bytes_per_sample) {
-        for (dest, sample) in packed.chunks_exact_mut(bytes_per_sample).zip(samples) {
-            dest.copy_from_slice(
-                sample
-                    .to_le_bytes()
-                    .get(..bytes_per_sample)
-                    .ok_or(Error::InvalidData("picture_hash_packing"))?,
-            );
+        if bytes_per_sample == 1 {
+            for (byte, sample) in packed.iter_mut().zip(samples) {
+                *byte = *sample as u8;
+            }
+        } else {
+            for (bytes, sample) in packed.chunks_exact_mut(2).zip(samples) {
+                bytes.copy_from_slice(&sample.to_le_bytes());
+            }
         }
         state.update(
             packed

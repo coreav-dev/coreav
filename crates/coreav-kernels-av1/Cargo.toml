@@ -13,8 +13,25 @@ publish = false
 # Records the 7.13.2 range requirements a stream breaks, for test tools
 # that keep only conforming streams (`conformance_broken`).
 conformance = []
+# Builds only the scalar kernels, without unsafe code.
+scalar = []
+# `without_simd`, for tests and fuzz targets that compare the kernels.
+test-support = []
 
 [dependencies]
 
-[lints]
-workspace = true
+# The workspace's lints with `unsafe_code` denied, not forbidden, so that the
+# private `simd` module can allow it (docs/unsafe-sites.md).
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(hevc_thread_diagnostics)"] }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+todo = "deny"
+unimplemented = "deny"

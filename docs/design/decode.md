@@ -318,7 +318,7 @@ caller gives `sandbox_exec_main`: strict-safe mode's in `coreav`) or 127
 (not found), after one line on standard error. The parent side builds the command (its own
 process group, empty environment, piped streams), and `exec` also holds
 the two process-control calls the keepers need (`kill_group`, and
-`has_exited`, Linux's `waitid` with `WNOWAIT`), so `coreav-transcode`
+`has_exited`, `waitid` with `WNOWAIT`), so `coreav-transcode`
 needs neither `rustix` nor anything beyond `std`. The module is
 `#![forbid(unsafe_code)]`; it adds no `unsafe` and no C call beyond the
 worker's.
@@ -450,9 +450,9 @@ writer never outnumber the slots: a frame in a slot the parent still
 holds ends the session. The worker runs in a process group of its own
 and the keeper kills the group, so the backend's own children (FFmpeg)
 end with it; it reaps the worker only after the kill, so the group's id
-cannot have been reused. (How the worker ended is reported on Linux only,
-where `waitid` can look without reaping. Without process groups, on
-systems other than unix, only the worker is killed.) Dropping a decoder
+cannot have been reused. How the worker ended is looked up before the kill
+(`waitid` with `WNOWAIT`, which does not reap it) and reported. (Without
+process groups, on systems other than unix, only the worker is killed.) Dropping a decoder
 returns at once. The worker's CPU limit bounds a
 decoder that spins without doing I/O, even if the parent has gone.
 

@@ -5,9 +5,10 @@
 use std::sync::Arc;
 
 use crate::cdf::Cdfs;
-use crate::frame::{FilmGrain, FrameType};
+use crate::frame::{FilmGrain, FrameHeader, FrameType};
 use crate::mfmv::MotionField;
 use crate::recon::Samples;
+use crate::tables::REF_SCALE_SHIFT;
 
 /// `NUM_REF_FRAMES`.
 pub const NUM_REF_FRAMES: usize = 8;
@@ -131,6 +132,19 @@ impl FrameReferences {
     pub(crate) fn get(&self, ref_frame: i8) -> Option<&Reference> {
         let i = usize::try_from(ref_frame).ok()?.checked_sub(1)?;
         self.refs.get(i)
+    }
+
+    /// `is_scaled( refFrame )` (5.11.27).
+    pub(crate) fn is_scaled(&self, hdr: &FrameHeader, ref_frame: i8) -> bool {
+        let Some(r) = self.get(ref_frame) else {
+            return false;
+        };
+        let size = &hdr.size;
+        let (fw, fh) = (u64::from(size.frame_width), u64::from(size.frame_height));
+        let x_scale = ((u64::from(r.slot.upscaled_width) << REF_SCALE_SHIFT) + fw / 2) / fw.max(1);
+        let y_scale = ((u64::from(r.slot.frame_height) << REF_SCALE_SHIFT) + fh / 2) / fh.max(1);
+        let no_scale = 1 << REF_SCALE_SHIFT;
+        x_scale != no_scale || y_scale != no_scale
     }
 }
 

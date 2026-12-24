@@ -18,7 +18,8 @@ use coreav_isobmff::{
 };
 use coreav_isobmff_write::{
     BoxDropReason, Cleared, ClearedField, ExtractError, Keep, Metadata, MetadataKind,
-    OnUnsupported, RemuxOptions, RemuxSummary, TrackDropReason, remux_mp4, sanitize_mp4,
+    OnUnsupported, RemuxOptions, RemuxSummary, StreamTimecode, Timecode, TrackDropReason,
+    remux_mp4, sanitize_mp4,
 };
 use std::io::{self, Write};
 use std::path::Path;
@@ -720,6 +721,7 @@ fn mapped_input_policies_preserve_defaults_and_apply_source_timing_admission() {
     let compatibility = RemuxInputsOptions {
         interleave_packets: true,
         rebuild_durations: true,
+        ..coreav_isobmff_write::RemuxInputsOptions::default()
     };
     for maps in [
         vec![
@@ -1510,6 +1512,54 @@ fn edit_lists_are_copied_as_stored() {
 }
 
 #[test]
+fn timecodes_that_do_not_fit_are_left_out() {
+    let mut short = video(3, 1);
+    short.edits.clear();
+    let source = build(&file(vec![short.clone()]));
+    let rate = coreav_isobmff::Rational::from_int(25);
+    let copy = |source: &[u8], streams: usize, max_tracks: u32, timecodes: bool| {
+        let timecode = Timecode::parse("10:00:00:12", rate).unwrap();
+        let options = RemuxOptions {
+            streams: Some(vec![0; streams]),
+            timecodes: (0..if timecodes { streams } else { 0 })
+                .map(|stream| StreamTimecode { stream, timecode })
+                .collect(),
+            rebuild_durations: true,
+            ..RemuxOptions::default()
+        };
+        let limits = Limits {
+            max_tracks,
+            ..Limits::default()
+        };
+        let mut output = Vec::new();
+        let sources = SliceSource::new(source);
+        remux_mp4(
+            sources,
+            &limits,
+            &Allowlist::default(),
+            &options,
+            &mut output,
+        )
+        .unwrap();
+        output
+    };
+    let tracks = |output: &[u8]| output.windows(4).filter(|word| word == b"trak").count();
+    assert_eq!(tracks(&copy(&source, 2, 4, true)), 4);
+    assert!(copy(&source, 2, 3, true) == copy(&source, 2, 3, false));
+    assert!(copy(&source, 3, 3, true) == copy(&source, 3, 3, false));
+
+    // In the timecode's clock, twice as fine, one sample cannot last as long
+    // as this video.
+    let mut long = short;
+    long.timescale = 5_000;
+    for sample in &mut long.samples {
+        sample.duration = 1 << 30;
+    }
+    let source = build(&file(vec![long]));
+    assert!(copy(&source, 1, 4, true) == copy(&source, 1, 4, false));
+}
+
+#[test]
 fn video_origin_changes_only_the_presentation_mapping() {
     let mut v = video(50, 25);
     v.edits.clear();
@@ -1529,7 +1579,7 @@ fn video_origin_changes_only_the_presentation_mapping() {
         .max()
         .unwrap();
     let options = RemuxOptions {
-        video_origin: coreav_isobmff::Rational::new(83_333, 1_000_000),
+        origin: coreav_isobmff::Rational::new(83_333, 1_000_000),
         ..RemuxOptions::default()
     };
     let (summary, output) = remux(&source, &options).unwrap();
@@ -1582,7 +1632,7 @@ fn video_origin_refuses_ineligible_sources_before_writing() {
     wide.timescale = u32::MAX;
     for (source, origin) in [
         (build(&file(vec![video(50, 25)])), origin),
-        (build(&file(vec![plain.clone(), plain.clone()])), origin),
+        (build(&file(vec![plain.clone(), aac(50, false)])), origin),
         (build(&file(vec![aac(50, false)])), origin),
         (common::fragmented_movie(Some(2048), None), origin),
         (build(&file(vec![plain.clone()])), Rational::from_int(0)),
@@ -1595,11 +1645,7 @@ fn video_origin_refuses_ineligible_sources_before_writing() {
             build(&file(vec![plain.clone()])),
             Rational::from_int(i128::MAX),
         ),
-        (
-            build(&file(vec![plain.clone()])),
-            Rational::new(1, u64::MAX).unwrap(),
-        ),
-        (build(&file(vec![plain])), Rational::new(1, 25).unwrap()),
+        (build(&file(vec![plain])), Rational::new(3, 25).unwrap()),
         (build(&file(vec![wide])), origin),
     ] {
         let mut output = Vec::new();
@@ -1608,7 +1654,7 @@ fn video_origin_refuses_ineligible_sources_before_writing() {
             &Limits::default(),
             &Allowlist::default(),
             &RemuxOptions {
-                video_origin: Some(origin),
+                origin: Some(origin),
                 ..RemuxOptions::default()
             },
             &mut output,
@@ -1619,6 +1665,154 @@ fn video_origin_refuses_ineligible_sources_before_writing() {
         );
         assert!(output.is_empty());
     }
+}
+
+#[test]
+fn an_origin_shortens_the_delay_of_every_stream() {
+    use coreav_isobmff::Rational;
+    let mut edited = video(50, 25);
+    edited.edits.insert(0, (1500, -1, 0x10000));
+    let mut unedited = video(50, 25);
+    unedited.edits.clear();
+    let mut sound = aac(95, false);
+    sound.edits.insert(0, (1250, -1, 0x10000));
+    let limits = Limits::default();
+    let allowlist = Allowlist::default();
+    let read = |data: &[u8]| probe(SliceSource::new(data), &limits, &allowlist).unwrap();
+    for (tracks, origin, delays) in [
+        // The first stream to start loses its empty edit, and the other
+        // keeps the difference.
+        (
+            vec![edited.clone(), sound.clone()],
+            Rational::new(5, 4).unwrap(),
+            [Rational::new(1, 4).unwrap(), Rational::from_int(0)],
+        ),
+        // Without an edit list a stream starts at its first composition
+        // time, here 0.08 s.
+        (
+            vec![unedited.clone(), edited.clone()],
+            Rational::new(1, 25).unwrap(),
+            [
+                Rational::new(1, 25).unwrap(),
+                Rational::new(73, 50).unwrap(),
+            ],
+        ),
+    ] {
+        let source = build(&file(tracks));
+        let (summary, output) = remux(
+            &source,
+            &RemuxOptions {
+                origin: Some(origin),
+                ..RemuxOptions::default()
+            },
+        )
+        .unwrap();
+        let (input, out) = (read(&source), read(&output));
+        assert_eq!(summary.tracks.len(), 2);
+        for (i, delay) in delays.into_iter().enumerate() {
+            let track = &out.tracks[i];
+            assert_eq!(
+                track.presentation_offset(out.timescale).unwrap(),
+                Rational::new(delay.num * i128::from(track.timescale), delay.den).unwrap(),
+                "track {i}"
+            );
+            assert_eq!(
+                track.edits.iter().filter(|e| e.media_time == -1).count(),
+                usize::from(delay.num != 0),
+                "track {i}"
+            );
+            let (from, to) = (packets(&source, &input, i), packets(&output, &out, i));
+            assert_eq!(from.len(), to.len());
+            let shift = Rational::new(-origin.num * i128::from(track.timescale), origin.den);
+            for (a, b) in from.iter().zip(&to) {
+                assert_eq!(
+                    (a.dts, a.cts, a.duration, a.keyframe, a.presented),
+                    (b.dts, b.cts, b.duration, b.keyframe, b.presented)
+                );
+                assert_eq!(b.pts, a.pts.and_then(|pts| pts.checked_add(shift?)));
+                assert_eq!(bytes(&source, a), bytes(&output, b));
+            }
+        }
+    }
+}
+
+/// A file can start less than half a tick of another stream's clock after 0.
+#[test]
+fn an_origin_below_half_a_tick_moves_nothing() {
+    let mut late = video(50, 25);
+    late.edits.insert(0, (1500, -1, 0x10000));
+    let source = build(&file(vec![late]));
+    let copy = |origin| {
+        let options = RemuxOptions {
+            origin,
+            rebuild_durations: true,
+            ..RemuxOptions::default()
+        };
+        remux(&source, &options).unwrap().1
+    };
+    let tiny = coreav_isobmff::Rational::new(1, 1_000_000).unwrap();
+    assert_eq!(copy(Some(tiny)), copy(None));
+}
+
+#[test]
+fn every_input_has_its_own_origin() {
+    use coreav_isobmff::Rational;
+    use coreav_isobmff_write::{
+        InputStream, RemuxInputsOptions, remux_mp4_inputs, remux_mp4_inputs_with_options,
+    };
+    let late = |by: u32| {
+        let mut v = video(50, 25);
+        v.edits.insert(0, (by, -1, 0x10000));
+        build(&file(vec![v]))
+    };
+    let (first, second, zero) = (late(500), late(750), build(&file(vec![video(50, 25)])));
+    let streams = [0, 1].map(|input| InputStream { input, stream: 0 });
+    let (limits, allowlist) = (Limits::default(), Allowlist::default());
+    let copy = |sources: [&[u8]; 2], origins: Vec<Rational>| {
+        let mut out = Vec::new();
+        remux_mp4_inputs_with_options(
+            sources.map(SliceSource::new).to_vec(),
+            &streams,
+            &[],
+            &limits,
+            &allowlist,
+            &RemuxInputsOptions {
+                rebuild_durations: true,
+                origins,
+                ..RemuxInputsOptions::default()
+            },
+            &mut out,
+        )
+        .map(|_| out)
+    };
+    let starts = |data: &[u8]| -> Vec<u64> {
+        let out = probe(SliceSource::new(data), &limits, &allowlist).unwrap();
+        let empty = |t: &coreav_isobmff::Track| match t.edit_list {
+            EditList::Simple { empty, .. } => empty * 1000 / u64::from(out.timescale),
+            _ => panic!("{:?}", t.edit_list),
+        };
+        out.tracks.iter().map(empty).collect()
+    };
+    let half = Rational::new(1, 2).unwrap();
+    let both = copy([&first, &second], vec![half, half]).unwrap();
+    assert_eq!(starts(&both), [0, 250]);
+    let one = copy([&zero, &second], vec![Rational::from_int(0), half]).unwrap();
+    assert_eq!(starts(&one), [0, 250]);
+    // Origins of 0 change nothing.
+    let zeros = copy([&zero, &zero], vec![Rational::from_int(0); 2]).unwrap();
+    assert_eq!(zeros, copy([&zero, &zero], Vec::new()).unwrap());
+    let mut native = Vec::new();
+    remux_mp4_inputs(
+        vec![SliceSource::new(&first), SliceSource::new(&second)],
+        &streams,
+        &[],
+        &limits,
+        &allowlist,
+        &mut native,
+    )
+    .unwrap();
+    assert_eq!(starts(&native), [500, 750]);
+    assert!(copy([&first, &zero], vec![half, half]).is_err());
 }
 
 #[test]
@@ -1635,7 +1829,7 @@ fn video_origin_requires_the_first_decoded_sample_to_present_first() {
         &Limits::default(),
         &Allowlist::default(),
         &RemuxOptions {
-            video_origin: coreav_isobmff::Rational::new(3, 25),
+            origin: coreav_isobmff::Rational::new(3, 25),
             ..RemuxOptions::default()
         },
         &mut output,
@@ -1664,7 +1858,7 @@ fn video_origin_rebuilds_only_its_own_declared_media_duration() {
         let (_, normalized) = remux(
             &source,
             &RemuxOptions {
-                video_origin: coreav_isobmff::Rational::new(2, 25),
+                origin: coreav_isobmff::Rational::new(2, 25),
                 ..RemuxOptions::default()
             },
         )
@@ -1700,7 +1894,7 @@ fn video_origin_keeps_table_work_and_source_error_classification() {
     v.edits.clear();
     let source = build(&file(vec![v]));
     let options = RemuxOptions {
-        video_origin: coreav_isobmff::Rational::new(2, 25),
+        origin: coreav_isobmff::Rational::new(2, 25),
         ..RemuxOptions::default()
     };
     for limits in [

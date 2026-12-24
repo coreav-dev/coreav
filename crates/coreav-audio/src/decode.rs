@@ -137,6 +137,10 @@ pub struct Options {
     /// stream's, 1 or 2: downmixed (or mono spread to stereo) by ITU-R
     /// BS.775.
     pub channels: Option<u16>,
+    /// Leaves out the silence of an MP4 edit list's leading empty edits:
+    /// the output begins with the first presented media sample, for a
+    /// caller that places the stream itself. Default `false`.
+    pub skip_leading_silence: bool,
 }
 
 impl Default for Options {
@@ -147,6 +151,7 @@ impl Default for Options {
             threads: 1,
             sample_rate: None,
             channels: None,
+            skip_leading_silence: false,
         }
     }
 }
@@ -182,7 +187,8 @@ pub trait Sink {
     /// Called once, before the first samples.
     fn start(&mut self, format: &OutputFormat) -> Result<(), Error>;
     /// Interleaved little-endian samples of the output format: whole sample
-    /// frames (one sample of every channel).
+    /// frames (one sample of every channel). At the stream's own rate and
+    /// channels, the samples of one call all come from one packet.
     fn write(&mut self, samples: &[u8]) -> Result<(), Error>;
 }
 
@@ -426,6 +432,19 @@ fn decode_mp4<'scope, 'env, S: Source>(
                 timescale,
                 u64::from(movie.timescale),
             );
+            if options.skip_leading_silence {
+                let mut skipped = 0u64;
+                while let Some(Piece::Silence(samples)) = stream.out.plan.front() {
+                    skipped = skipped.saturating_add(*samples);
+                    stream.out.plan.pop_front();
+                }
+                // The edits after it saturate too, and would present nothing.
+                if skipped == u64::MAX {
+                    return Err(Error::Unsupported(
+                        "leading empty edits longer than 2^64 samples",
+                    ));
+                }
+            }
             // Past the last media edit nothing is presented: packets that
             // start at or after its end are not decoded, by their
             // timestamps, nor frames cut from packets, by their own

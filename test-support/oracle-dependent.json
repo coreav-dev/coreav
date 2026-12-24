@@ -53,6 +53,8 @@
     "copied_video_aac_encoding_preserves_destinations_and_exact_fallback",
     "copied_video_reconstructs_conflicting_declared_media_durations",
     "copied_video_refuses_a_later_sample_before_its_first_composition",
+    "copies_keep_the_timecode_as_the_pinned_ffmpeg_does",
+    "copies_of_late_files_match_the_pinned_ffmpeg",
     "cover_selections_agree_with_the_pinned_ffmpeg",
     "first_input_only_maps_reuse_ordinary_copy_timing",
     "leading_negative_maps_preserve_destinations_and_match_pinned_fallback",
@@ -124,6 +126,12 @@
     "closed_gop_input_seek_witnesses_match_complete_outputs",
     "input_seek_copy_keeps_only_exact_packet_timelines"
   ],
+  "crates/coreav-cli/tests/ffmpeg_late_audio.rs": [
+    "a_late_edit_list_with_several_edits_starts_after_its_empty_edits",
+    "a_subtitle_less_than_a_second_ahead_sets_the_files_start",
+    "encoded_outputs_place_late_audio_after_the_files_start",
+    "lossless_outputs_have_no_silence_before_late_audio"
+  ],
   "crates/coreav-cli/tests/ffmpeg_matroska.rs": [
     "aac_copy_keeps_interior_samples_when_the_container_clock_shortens_a_packet",
     "audio_replacements_keep_sample_exact_priming_and_padding_in_matroska",
@@ -146,6 +154,7 @@
   "crates/coreav-cli/tests/ffmpeg_mp3_mp4.rs": [
     "boundary_lengths_keep_whole_frames_and_the_presented_samples",
     "mp3_in_mp4_matches_the_pinned_ffmpeg",
+    "the_esds_states_the_buffer_and_the_bit_rates",
     "unmatched_mp3_encodes_refuse_without_touching_the_destination"
   ],
   "crates/coreav-cli/tests/ffmpeg_mpegts.rs": [

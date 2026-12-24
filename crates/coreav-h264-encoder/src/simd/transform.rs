@@ -65,6 +65,9 @@ impl Avx2 {
         quant: &Quant,
         separate_dc: bool,
     ) -> [i32; 16] {
+        if self.zero(coefficients, quant, separate_dc) {
+            return [0; 16];
+        }
         let (_, bias, reciprocal, _) = quant.parameters();
         let mut out = unsafe { levels4(coefficients.coefficients(), bias, reciprocal) };
         if separate_dc && let Some(dc) = out.first_mut() {
@@ -88,11 +91,22 @@ impl Avx2 {
         unsafe { inverse4(coefficients) }
     }
 
+    #[cfg(test)]
     pub(crate) fn inverse_add(self, coefficients: &[i32; 16], rows: [u32; 4]) -> Option<[u32; 4]> {
-        if !inverse_input_valid(coefficients) {
-            return None;
-        }
-        unsafe { inverse_add4(coefficients, rows) }
+        self.reconstruct(coefficients, &[1; 16], None, rows)
+    }
+
+    /// The sample rows `rows` with the residual of `levels` added, or `None`
+    /// where a scaled coefficient, `dc` in the first one's place or a value
+    /// of the inverse transform is out of range.
+    pub(crate) fn reconstruct(
+        self,
+        levels: &[i32; 16],
+        scale: &[i32; 16],
+        dc: Option<i32>,
+        rows: [u32; 4],
+    ) -> Option<[u32; 4]> {
+        unsafe { reconstruct4(levels, scale, dc, rows) }
     }
 }
 
@@ -386,9 +400,37 @@ unsafe fn inverse4(coefficients: &[i32; 16]) -> Option<[i32; 16]> {
 }
 
 #[target_feature(enable = "avx2")]
-unsafe fn inverse_add4(coefficients: &[i32; 16], rows: [u32; 4]) -> Option<[u32; 4]> {
-    let a = unsafe { _mm256_loadu_si256(coefficients.as_ptr().cast()) };
-    let b = unsafe { _mm256_loadu_si256(coefficients.as_ptr().add(8).cast()) };
+unsafe fn reconstruct4(
+    levels: &[i32; 16],
+    scale: &[i32; 16],
+    dc: Option<i32>,
+    rows: [u32; 4],
+) -> Option<[u32; 4]> {
+    let scaled = |at: usize| {
+        let (levels, scale) = unsafe {
+            (
+                _mm256_loadu_si256(levels.as_ptr().add(at).cast()),
+                _mm256_loadu_si256(scale.as_ptr().add(at).cast()),
+            )
+        };
+        _mm256_mullo_epi32(levels, scale)
+    };
+    let (mut a, b) = (scaled(0), scaled(8));
+    let bias = _mm256_set1_epi32(32768);
+    let wide = _mm256_or_si256(_mm256_add_epi32(a, bias), _mm256_add_epi32(b, bias));
+    if _mm256_testz_si256(wide, _mm256_set1_epi32(-65536)) == 0 {
+        return None;
+    }
+    if let Some(dc) = dc {
+        if i16::try_from(dc).is_err() {
+            return None;
+        }
+        a = _mm256_blend_epi32::<1>(a, _mm256_castsi128_si256(_mm_cvtsi32_si128(dc)));
+    }
+    let any = _mm256_or_si256(a, b);
+    if _mm256_testz_si256(any, any) != 0 {
+        return Some(rows);
+    }
     let (a, b) = inverse_lanes(a, b)?;
     let round = _mm256_set1_epi32(32);
     let residual = _mm256_packs_epi32(
