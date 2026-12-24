@@ -510,3 +510,93 @@ fn reconstruction_matches_the_scalar_transform_followed_by_the_scalar_add() {
         compare_reconstruction(config, coefficients, scaling, &samples, stride);
     }
 }
+
+#[cfg(all(not(feature = "scalar"), target_arch = "x86_64", target_os = "linux"))]
+#[test]
+fn reconstruction_stays_inside_exact_extents() {
+    use crate::simd::fence::Fence;
+    let mut fences = [Fence::new(), Fence::new(), Fence::new()];
+    let mut next = generator(0xd1b5_4a32_d192_ed03);
+    for case in 0..2000 {
+        let n = [4, 8, 16, 32][case % 4];
+        let size = BlockSize::new(n).unwrap();
+        let depth = BitDepth::new(if next() % 2 == 0 { 8 } else { 10 }).unwrap();
+        let transform = match next() % 4 {
+            0 if n == 4 => InverseTransform::IntraLumaDst4,
+            _ => InverseTransform::Dct,
+        };
+        let config = Reconstruction {
+            depth,
+            transform,
+            qp: (next() % 52) as u8,
+        };
+        let [levels_stride, stride] = [(); 2].map(|()| n + (next() % 3) as usize);
+        let mut levels = std::vec![0i16; (n - 1) * levels_stride + n];
+        for _ in 0..1 + next() % 40 {
+            let (x, y) = (next() as usize % n, next() as usize % n);
+            levels[y * levels_stride + x] = next() as i16 >> (next() % 16);
+        }
+        let scaling: Vec<u8> = (0..n * n).map(|_| 1 + (next() % 255) as u8).collect();
+        let samples = prediction(&mut next, n, stride, depth);
+        let mut expected = samples.clone();
+        reconstruct_residual_scalar(
+            config,
+            Block::new(&levels, levels_stride, size).unwrap(),
+            Some(&scaling),
+            BlockMut::new(&mut expected, stride, size).unwrap(),
+        )
+        .unwrap();
+        let [a, b, c] = &mut fences;
+        let levels = a.hold(&levels, next() % 2 == 0);
+        let scaling = b.hold(&scaling, next() % 2 == 0);
+        let actual = c.hold(&samples, next() % 2 == 0);
+        reconstruct_residual(
+            config,
+            Block::new(levels, levels_stride, size).unwrap(),
+            Some(scaling),
+            BlockMut::new(actual, stride, size).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(actual, &expected[..], "case {case} size {n} {config:?}");
+    }
+}
+
+#[cfg(all(not(feature = "scalar"), target_arch = "x86_64", target_os = "linux"))]
+#[test]
+fn predictions_above_the_depth_stay_inside_exact_extents() {
+    use crate::simd::fence::Fence;
+    let mut fence = Fence::new();
+    let mut next = generator(0xe703_7ed1_a0b4_28db);
+    for case in 0..2000 {
+        let n = [4, 8, 16, 32][case % 4];
+        let size = BlockSize::new(n).unwrap();
+        let config = Reconstruction {
+            depth: BitDepth::new(if next() % 2 == 0 { 8 } else { 10 }).unwrap(),
+            transform: match next() % 2 {
+                0 if n == 4 => InverseTransform::IntraLumaDst4,
+                _ => InverseTransform::Dct,
+            },
+            qp: (next() % 52) as u8,
+        };
+        let stride = n + (next() % 3) as usize;
+        let mut levels = std::vec![0i16; n * n];
+        for _ in 0..1 + next() % 40 {
+            levels[next() as usize % (n * n)] = next() as i16;
+        }
+        let samples: Vec<u16> = (0..(n - 1) * stride + n).map(|_| next() as u16).collect();
+        let actual = fence.hold(&samples, next() % 2 == 0);
+        let result = reconstruct_residual(
+            config,
+            Block::new(&levels, n, size).unwrap(),
+            None,
+            BlockMut::new(actual, stride, size).unwrap(),
+        );
+        assert!(
+            result == Ok(()) || cfg!(debug_assertions) && result == Err(Error::Sample),
+            "case {case}: {result:?}"
+        );
+        for (index, (after, before)) in actual.iter().zip(&samples).enumerate() {
+            assert!(index % stride < n || after == before, "case {case}");
+        }
+    }
+}
