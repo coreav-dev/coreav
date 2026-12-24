@@ -20,6 +20,14 @@ A command line outside what it implements, such as `-show_data`, or frames of a 
 
 Local input names may use FFmpeg's `file:PATH` syntax. Standalone MP3, FLAC and WAV inputs go to the fallback because CoreAV does not read those containers yet. A command without any `-show_*` section also uses the fallback to reproduce FFmpeg's default summary on standard error. Ask for `-show_format -show_streams` to get a native report.
 
+Input `-`, `pipe:` and `pipe:0` read an MP4 file from standard input:
+
+```sh
+curl -s https://example.com/input.mp4 | coreav ffprobe -v error -show_format -show_streams -of json -i pipe:0
+```
+
+The answer is the one `ffprobe` gives for a pipe, which can hold less than the answer for the same file on disk. When the `moov` box comes after more than about 64 KiB of media, `ffprobe` can no longer read the samples, so `pix_fmt`, `profile` and a few other fields are missing and `level` is `-99`. Pass the file's path, or write the file with `-movflags +faststart`, to get every field. CoreAV reads only as much input as the answer needs and keeps it in a private temporary file of at most 1 GiB. Other containers, fragmented files, packets and frames on standard input go to the fallback with the whole input.
+
 `-show_private_data` enables the existing default. Explicit FFmpeg defaults `-probesize 5000000`, `-analyzeduration 0` and `-threads 1` are also accepted without changing the native output. Other values use the fallback rather than silently changing probing or decoding behavior.
 
 ## Examples

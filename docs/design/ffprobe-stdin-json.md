@@ -1,42 +1,65 @@
-# Structured ffprobe input from standard input
+# ffprobe input from standard input
 
-## Goal and ordering
+## Goal
 
-Commit this plan before implementation. Qualify `coreav ffprobe -of json -show_format -show_streams -i pipe:0` without changing local-file probing. The reference is the pinned FFmpeg/ffprobe 9.0.2, used only as black-box executables. Native admission requires complete JSON byte equality and the existing structured command's exit and diagnostic contract; unsupported transport or container facts refuse before native output. Do not remove fields, change comparison predicates or add a tolerance to make a comparison pass.
+`coreav ffprobe` answers natively for media on standard input, named `pipe:0`, `pipe:` or `-`, wherever its answer is the pinned FFmpeg 9.0.2's answer for the same bytes on the same kind of descriptor. Everything else goes to the fallback, which receives the original arguments and every byte of the input. The reference is used only as black-box executables.
 
-This work handles structured stdin only. No-section input summaries, ffmpeg stdin jobs, packet/frame listings, counts, read intervals, arbitrary pipe descriptors, remote protocols and new codecs remain outside this qualification. In particular, this does not widen H.264 summary authority or change oracle selection and qualification.
+A pipe is not a file that happens to have no name. `ffprobe` cannot return to bytes it has let go, so the same MP4 file gives a different answer from a pipe than from disk, depending on where its movie box is. Matching that answer is the contract; printing the fuller one that a spooled copy would allow is not.
 
-## Ownership and alternatives
+## What FFmpeg does
 
-Keep option and command-shape admission in `compat_cmd::run_ffprobe` before consuming stdin. Reuse the existing `EncodedInput` owner for exclusive mode-0600 temporary creation, bounded 64 KiB acquisition, the existing 1 GiB input limit, rewind, cleanup and replay lifetime. Continue using the existing native container readers; do not add another spool, stdin reader, parser or fallback-program selector.
+Measured with generated media through real pipes, on the pinned Linux and macOS builds. The container fields come from ISO/IEC 14496-12; the rest is observable behaviour of the executable.
 
-The alternatives are a forward-only source implemented separately for each container, or acquisition into the existing replay owner followed by the existing bounded random-access readers. Choose the replay owner: it keeps one acquisition and cleanup contract and can preserve all consumed bytes for the existing fallback. A seekable temporary backing file does not make the logical input seekable, and its physical size must not become a reported pipe size or an invented bitrate.
+| Input | `ffprobe`'s answer |
+|---|---|
+| `pipe:0`, `pipe:` | `filename` as spelled, no `size`, no format `bit_rate` |
+| `-` on a pipe or socket | `filename` is `fd:`, `size` is 0, no format `bit_rate` |
+| `-` on a redirected file at its start | `filename` is `fd:`, otherwise the file's own answer |
+| Movie box before the samples | The file's stream facts, once the first sample of every track has arrived; it does not wait for the end of the input |
+| Movie box after the samples, first sample at most 64 KiB before the end of the movie box | The same facts, given as soon as the movie box ends. Below 64 KiB the cut-off moves with how the writer divides its writes; the smallest file that failed was about 33 KB |
+| Movie box after the samples, further away | Exit status 0 and a reduced answer: only what the movie box says. H.264 loses `profile`, `pix_fmt`, `chroma_location`, `field_order` and `bits_per_raw_sample`, its `level` is -99, and the colour entries that its parameter sets carry are absent. AAC loses `profile`. One error names the track stored first and its offset: `partial file` |
+| Text, zeros, no input at all, a cut-off movie box | Exit status 1 and an empty document |
 
-Represent the logical input separately from the backing file. The report's input name remains the original stdin spelling. Derive transport-visible fields from proved pipe behavior and container declarations, not from the temporary path or physical spool length. Qualify each container and layout only after the generated pipe/file contrasts establish which values remain authoritative. Do not fix an unknown field by deleting a whole category of metadata or by borrowing a local-file value.
+Without the samples, FFmpeg's H.264 decoder thread sometimes loses a race with the printing thread, and the same command then prints what the decoder had not yet set: `is_avc` as `false`, and other values for `nal_length_size`, `extradata_size`, `mime_codec_string`, `sample_aspect_ratio` and `display_aspect_ratio`. CoreAV prints what the `avc1` sample entry and its configuration say.
 
-## Execution and refusal boundary
+## Media of any size
 
-1. Parse and validate the complete supported command shape before stdin acquisition. Unsupported options keep the existing refusal/fallback with stdin untouched.
-2. Acquire encoded input once through the existing owner. Exhausted acquisition limits, input read errors and temporary-file failures are terminal without native output, with cleanup; do not attempt fallback with an incomplete replay.
-3. Probe the owned backing source under the existing container limits while retaining the logical pipe identity. Before emission, establish complete transport-correct format and stream facts and render the entire supported JSON result into bounded staging. An unanswered fact, unsupported layout or late probe failure cannot leak a JSON prefix.
-4. Emit only a completely qualified result. After successful acquisition, a native disqualification uses the existing `refuse_with_input` replay route with the original argv and unchanged fallback selection. Strict-safe mode refuses atomically. Keep the replay owner alive until the child has consumed stdin and remove owned temporary files on every exit path.
+`probe_stdin` walks the top-level boxes and reads no further than the next decision needs. It names the reach that the pipe gives `ffprobe`:
 
-The FFmpeg [pipe protocol documentation](https://ffmpeg.org/ffmpeg-protocols.html#pipe) defines descriptor spellings and distinguishes pipe input from seekable protocols. Container declarations retain their existing specification owners. Binary observations qualify diagnostic representation; they do not override contradictory container bytes or specifications.
+- **Any**: the complete JSON document of formats and streams under `pipe:0` or `pipe:`, for a file shorter than 1 MiB whose movie box is first. The input is read to its end, so a producer that keeps the pipe open delays the answer. Every track kind that the file reader knows is native.
+- **Forward**: the movie box is first, for every other command and for longer files. Native when the first samples of all tracks lie within 1 MiB and, over the first 5 MB, storage order and decode order agree to within two seconds; stored in another order, a track's samples may arrive after `ffprobe` has stopped reading, and its answer then lacks their facts. CoreAV answers once the first samples and 4 KiB after them have arrived, which holds the longest AC-3 or E-AC-3 frame. The readers' look-ahead can ask for more, at most 1 MiB and between 4 KiB and 64 KiB in the files measured.
+- **Held**: the file ends within 32 KiB, which is below every measured cut-off, up to its movie box when that is last and up to its first media box otherwise. The order of the samples does not matter there. A redirected file under the name `-` has this reach at any size, because `ffprobe` can seek in it. The first sample of every track must lie inside that part.
+- **Tables**: the movie box is last and every track's first sample is more than 64 KiB before its end. Native for `avc1` H.264 without a `colr` or `fiel` box, and for AAC-LC whose configuration states that it has no spectral band replication. The entries that need samples are rebuilt from the movie box alone, and the `partial file` error is printed at `-v error` and above, without the memory address that FFmpeg puts in it.
 
-## Verification and boundaries
+These go to the fallback:
 
-First build the independent main baseline and reproduce native refusal with generated media. Compare the same generated bytes passed by stdin and by a local file, using the verified pinned pair. Include ordinary and faststart ISO layouts, a payload larger than the oracle's initial buffering window, fragmented ISO, Matroska with declared and undeclared timing, transport streams, empty/truncated input and unsupported content. This matrix determines the admitted subset; it is not permission to guess support for every container.
+- a movie box that ends between 32 KiB and 64 KiB, or samples in that distance, where the answer depends on the writer's timing;
+- a summary without sections of a **Tables** file, because FFmpeg's summary text there contains a memory address;
+- packets, frames, counts, read intervals, detailed diagnostics, a forced format other than MP4 and descriptors other than 0, all before any input is read;
+- containers other than MP4, fragmented files, and any top-level box that the walk does not know;
+- in every reach but **Any**: cover pictures, chapter, subtitle and timecode tracks, and H.264 whose `field_order` needs decoding;
+- input that no container reader recognises, so the fallback reports the error.
 
-Accepted cases require exact complete JSON, the intended exit status and native strict-safe execution. Refused cases require empty stdout and no partial native output; after successful acquisition, real pinned fallback must receive the original complete bytes and original argv. Check all admitted stdin spellings, malformed commands without stdin reads, cleanup, the byte-cap boundary, read/temp-file failure and ordinary local-file regressions. Keep the tests in a new non-frozen target and reuse the existing platform pin verifier without editing it.
+## Bounds
 
-Run the smallest affected Rust and fixture tests, Clippy, formatting, public-text and PR-shape checks, and the canonical similarity guard. No real-file scan is required to qualify this transport boundary. Heavy checks belong on Actions. Do not execute or amend frozen inputs, registered harnesses, source closures, judging registrations, known-divergence rules, bars or tolerances. Historical command labels and published coverage counts remain unchanged. Any later input-summary diagnostic must use the established custody certificate/key and encrypted-evidence procedure, but no input-summary run is part of this plan.
+Standard input is untrusted and may never end.
 
-## Implemented qualification
+- **Disk.** One private file, created exclusively with mode 0600 in the temporary directory. On Unix it loses its name before the first byte is read, so it goes with the process however that ends; elsewhere it is removed when the command ends, and a process that is killed leaves it behind. It holds at most 1 GiB. A movie box that starts later, or a full disk, selects the fallback; the bytes already read, including any that could not be stored, go to it first.
+- **Memory.** The input passes through one 64 KiB buffer. Parsing uses the existing container limits, a movie box may not exceed the table limit, and the answer is staged under the retained-byte limit before standard output is touched.
+- **Time.** A box that cannot lead to a native answer stops the walk at its header. The placement check reads at most 65,536 samples of the tables.
 
-Native admission is limited to `pipe:` and `pipe:0`, complete JSON format/stream selections, and complete nonfragmented ISO files smaller than the 1 MiB prefix cap whose sole movie box precedes every media box. The existing box-header parser establishes complete top-level extents under its visit cap. Tail movie metadata, fragments, other containers, detailed diagnostics and inspection options remain unsupported. This deliberately avoids assuming an oracle seek-back buffer size or borrowing file-derived transport timing. Generated transport qualification covers interleaved ISO; other sample-placement layouts are not newly qualified here.
+A read error is terminal with exit status 3: the rest of the input is unknown, so no fallback runs. A non-blocking descriptor that has nothing to read yet is not an error: CoreAV waits for it, both here and while it passes input on to the fallback. A redirected file under the name `-` is probed in place and rewound for the fallback. A descriptor that is already part-way through a file always goes to the fallback.
 
-Prefix inspection is incremental. An unsupported box, a declared extent that cannot fit, or the prefix cap immediately selects fallback without awaiting EOF. Only a complete candidate within that prefix reaches the existing file owner. The logical name is passed to probing independently of the backing path. ISO format size and the total-file-derived format bitrate are unknown on the logical pipe and are omitted; declared stream rates and timings remain unchanged. The complete JSON is staged with fallible allocation under the existing 16 MiB retained-byte default before stdout is touched. Probe, layout or staging failure discards that result and replays the complete owned input; acquisition failure is terminal and cleans its partial spool.
+## Replay
 
-An incomplete or unsupported prefix needs its unread stdin remainder, so this fallback is the explicit exception to Unix process replacement: a spawned child receives the prefix followed by live stdin through one bounded-copy thread. The parent waits for the child, not for producer EOF or the relay thread, preserving prompt early child exit. Normal child exit codes are preserved, including full Windows codes; Unix signal termination maps to `128 + signal`. Inherited stdin and complete-file replay retain the existing Unix `exec` path, arguments, fallback selection, notice and guard.
+Input that was read to its end is handed over as a file under `pipe:0` and `pipe:`, since `ffprobe` never seeks under those names. Under `-` the same file would be seekable and change the answer, so the fallback gets a pipe. A pipe also joins the stored bytes to whatever the producer has yet to send. One thread copies; the parent waits for the child, not for the producer, and keeps the child's exit status.
 
-The `-` alias stays unsupported before acquisition. The pinned executable canonicalizes it to `fd:`, whose seekability can depend on the underlying descriptor; treating it as `pipe:0` would misreport both its identity and potentially its transport facts. No-section summaries remain on their original path. Existing encoded-audio stdin uses the same factored rewind/unlink/replay owner, including Unix process replacement and Windows lifetime cleanup.
+## Alternatives
+
+- Probing the spooled copy as a file gives a fuller answer than `ffprobe` does for a large file whose movie box is last, so a script would see different values.
+- Sending every such file to the fallback is correct but leaves the most common layout that encoders write without a native answer.
+- A forward-only source in each container reader would avoid the temporary file but duplicate the readers.
+
+## Verification
+
+`scripts/ffprobe_stdin_check.py` runs in CI against the pinned FFmpeg. It generates every layout above, compares exact standard output, exit status and errors under each name with several writers and selections, and requires a refusal and a byte-identical replay for the rest. It also covers rearranged chunks, samples outside the first media box, sockets, non-blocking input, redirected and part-read files, a producer that stays open, a full disk, a read error, an unusable temporary directory and a killed command. Unit tests cover the box walk, how far it reads and the spool's limit.

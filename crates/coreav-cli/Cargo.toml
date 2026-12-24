@@ -123,7 +123,7 @@ serde_json = { workspace = true }
 sha2 = { version = "0.10", optional = true }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", default-features = false, features = ["std", "fs"] }
+rustix = { version = "1", default-features = false, features = ["std", "fs", "event"] }
 
 # The allocator of the static Linux binaries (docs/design/release.md,
 # "Allocator"); every other target keeps the system allocator.

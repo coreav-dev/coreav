@@ -1129,14 +1129,14 @@ fn codec_name_of(track: &Track) -> Option<String> {
 
 /// What the first packets of a track show.
 #[derive(Default)]
-struct Head {
+pub(super) struct Head {
     /// The smallest presentation time of the presented ones, in ticks.
     start: Option<i64>,
     /// How many packets at most come before one they are shown after: the
     /// reordering depth.
-    reorder: u32,
+    pub(super) reorder: u32,
     /// Where the first packet is, and its size.
-    first: Option<(u64, u32)>,
+    pub(super) first: Option<(u64, u32)>,
     /// The decode time steps between the first packets, in ticks.
     steps: Vec<i64>,
     /// The presentation time of the first packet.
@@ -1146,7 +1146,7 @@ struct Head {
     first_duration: Option<u32>,
 }
 
-fn head<S: Source>(
+pub(super) fn head<S: Source>(
     movie: &Movie,
     track: &Track,
     source: &mut S,
@@ -1327,7 +1327,11 @@ fn avc_summary_authority<S: Source>(
 }
 
 /// The picture properties of a video track's configuration.
-fn video_info<S: Source>(track: &Track, head: &Head, source: &mut S) -> Option<VideoInfo> {
+pub(super) fn video_info<S: Source>(
+    track: &Track,
+    head: &Head,
+    source: &mut S,
+) -> Option<VideoInfo> {
     let d = &track.description;
     if track.kind != TrackKind::Video {
         return None;
@@ -1536,7 +1540,7 @@ fn int(v: impl TryInto<i64>) -> Value {
     v.try_into().map_or(Value::Na, Value::Int)
 }
 
-fn stream(
+pub(super) fn stream(
     movie: &Movie,
     track: &Track,
     head: &Head,
@@ -2199,7 +2203,12 @@ const RATE_SKIP_FROM: usize = 17;
 const STEP_RATES: u64 = 500;
 
 /// The real and average rates shared by full reports and rate-only probing.
-fn video_rates(movie: &Movie, track: &Track, head: &Head, info: &VideoInfo) -> (String, String) {
+pub(super) fn video_rates(
+    movie: &Movie,
+    track: &Track,
+    head: &Head,
+    info: &VideoInfo,
+) -> (String, String) {
     let frames = u64::from(track.sample_count).saturating_add(track.fragment_samples);
     let avg = Some(track.sample_duration)
         .filter(|d| *d > 0)
