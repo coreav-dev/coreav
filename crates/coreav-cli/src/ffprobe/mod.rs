@@ -30,7 +30,7 @@ use args::{Interval, IntervalEnd, Kind2, Options, StreamSpec};
 use coreav_isobmff::Source;
 use model::{Selection, Sid, Value};
 use std::io::Write;
-use writer::Writer;
+use writer::{Shown, Writer};
 
 pub use frames::Setup;
 pub use iso_pipe::{ALWAYS_HELD, FIRST_SAMPLES};
@@ -1020,17 +1020,21 @@ fn print_packet(
             })
         })
         .unwrap_or("unknown");
-    let ts = |v: Option<i64>| v.map_or(Value::Na, Value::Int);
-    let t = |v: Option<i64>| v.map_or(Value::Na, |v| model::time(v, num, den));
-    let mut flags = String::with_capacity(3);
-    flags.push(if packet.keyframe { 'K' } else { '_' });
-    flags.push(if packet.discard { 'D' } else { '_' });
-    flags.push(if packet.corrupt { 'C' } else { '_' });
-    let list: [(&str, Value); 11] = [
-        ("codec_type", Value::Str(kind.to_owned())),
+    let ts = |v: Option<i64>| v.map_or(Shown::Na, Shown::Int);
+    let t = |v: Option<i64>| match v.map(|v| model::time(v, num, den)) {
+        Some(Value::Time(seconds)) => Shown::Time(seconds),
+        _ => Shown::Na,
+    };
+    let flags = [
+        if packet.keyframe { b'K' } else { b'_' },
+        if packet.discard { b'D' } else { b'_' },
+        if packet.corrupt { b'C' } else { b'_' },
+    ];
+    let list: [(&str, Shown<'_>); 11] = [
+        ("codec_type", Shown::Str(kind)),
         (
             "stream_index",
-            Value::Int(i64::try_from(packet.stream).unwrap_or(0)),
+            Shown::Int(i64::try_from(packet.stream).unwrap_or(0)),
         ),
         ("pts", ts(packet.pts)),
         ("pts_time", t(packet.pts)),
@@ -1040,20 +1044,20 @@ fn print_packet(
         ("duration_time", t(packet.duration)),
         (
             "size",
-            Value::Unit(
+            Shown::Unit(
                 i64::try_from(packet.size).unwrap_or(i64::MAX),
                 model::Unit::Byte,
             ),
         ),
+        ("pos", packet.pos.map_or(Shown::Na, Shown::Quoted)),
         (
-            "pos",
-            packet.pos.map_or(Value::Na, |p| Value::Str(p.to_string())),
+            "flags",
+            Shown::Str(std::str::from_utf8(&flags).unwrap_or_default()),
         ),
-        ("flags", Value::Str(flags)),
     ];
-    for (key, value) in &list {
+    for (key, value) in list {
         if sel.entry(sid, key) {
-            w.entry(buf, key, value);
+            w.show(buf, key, value);
         }
     }
     if !packet.side_data.is_empty() {
