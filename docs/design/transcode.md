@@ -1640,7 +1640,9 @@ and writes the output. With a seek or an output limit, any other decoding or
 encoding failure is one too. An I/O error always fails, and without a seek or
 a limit so do a time limit reached and an encoder that fails. Stream copies,
 audio-only encodes, encodes to AVI or with FFV1, and lists of files fail on a
-damaged source.
+damaged source. An output that is also an input is the usual usage error (exit
+status 2): FFmpeg would write over a source that it does not recognize through
+another name or a link.
 
 The streams the command would write decide which of these it is, as `-map` and
 the last codec option for each stream choose them. A cut file whose streams

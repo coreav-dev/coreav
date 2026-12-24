@@ -500,7 +500,8 @@ fn filtered_join(filtered: bool, stop: Stop) -> Stop {
 
 /// Runs `command`. An encode with video that a damaged source stops is a
 /// refusal: FFmpeg conceals what it cannot decode, reads a cut file as far as
-/// it goes, and writes the output.
+/// it goes, and writes the output, even over the source, which is refused
+/// here.
 fn run_command(
     command: Command,
     strict_safe: StrictSafe,
@@ -510,6 +511,7 @@ fn run_command(
     #[cfg(feature = "native-h264-encoder")] attempt: Option<native_h264::EncodeAttempt>,
 ) -> Result<serde_json::Value, Stop> {
     let mut encodes = would_encode_with_video(&command);
+    let own_source = also_an_input(&command, Path::new(&command.output), &[]);
     let stop = match plan_and_write(
         command,
         &mut encodes,
@@ -523,6 +525,7 @@ fn run_command(
         Err(Stop::Failed(failure)) if encodes && failure.is_damage() => failure,
         result => return result,
     };
+    own_source?;
     let json = stop.to_json();
     let message = json.get("message").and_then(serde_json::Value::as_str);
     Err(Refusal::NotNative(NotNative::property(

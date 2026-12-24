@@ -370,6 +370,28 @@ fn a_cut_source_refuses_only_encodes_with_video() {
     }
 }
 
+/// FFmpeg would write over the source, which it recognizes only by the name.
+#[cfg(unix)]
+#[test]
+fn a_damaged_source_is_never_the_output() {
+    let fixture = sources("damaged-self");
+    let dir = &fixture.0;
+    break_packet(dir, "ten.mp4", 8);
+    cut(dir);
+    for file in ["cut.mp4", "broken.mp4"] {
+        let before = std::fs::read(dir.join(file)).unwrap();
+        std::os::unix::fs::symlink(file, dir.join("link.mp4")).unwrap();
+        std::fs::hard_link(dir.join(file), dir.join("hard.mp4")).unwrap();
+        for output in [file, &format!("./{file}"), "link.mp4", "hard.mp4"] {
+            let result = native(dir, &["-y"], file, &[], output);
+            assert_eq!(result.status.code(), Some(2), "{output}: {result:?}");
+            assert!(std::fs::read(dir.join(file)).unwrap() == before);
+        }
+        std::fs::remove_file(dir.join("link.mp4")).unwrap();
+        std::fs::remove_file(dir.join("hard.mp4")).unwrap();
+    }
+}
+
 /// The same with a limit and no seek: the damaged frame is one it keeps.
 #[test]
 fn a_limit_in_a_source_that_fails_to_decode_refuses() {
