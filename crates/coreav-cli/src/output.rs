@@ -609,6 +609,81 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn outputs_placed_together_keep_the_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("modes");
+        let modes = [("first", 0o4640), ("second", 0o600), ("last", 0o4750)];
+        let outputs = modes.map(|(name, mode)| {
+            let path = dir.join(name);
+            std::fs::write(&path, "old").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let held = Held::new(path, 0, true);
+            std::fs::write(&held.file, "written").unwrap();
+            held
+        });
+        place_all(&outputs).unwrap();
+        drop(outputs);
+        for (name, mode) in modes {
+            let path = dir.join(name);
+            assert_eq!(std::fs::read(&path).unwrap(), b"written", "{name}");
+            let placed = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(placed & 0o7777, mode & 0o777, "{name}");
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), modes.len());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The first two outputs have one path here, which a command refuses:
+    /// taking back the first removes what the second would trade back.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_failure_to_take_an_output_back_is_told_apart() {
+        let dir = scratch("partial");
+        let paths = [dir.join("a"), dir.join("a"), dir.join("missing/b")];
+        let mut number = 0;
+        let outputs = paths.map(|path| {
+            number += 1;
+            Held::new(path, number, true)
+        });
+        for held in &outputs[..2] {
+            std::fs::write(&held.file, "written").unwrap();
+        }
+        let stopped = place_all(&outputs);
+        assert!(
+            matches!(stopped, Err(PlaceError::Partial(_))),
+            "{stopped:?}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A destination that became a link after the command checked it is not
+    /// replaced, whichever output it is.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_created_before_the_moves_is_kept() {
+        let dir = scratch("late-link");
+        let target = dir.join("target");
+        for linked in 0..2 {
+            std::fs::write(&target, "theirs").unwrap();
+            let outputs = ["a", "b"].map(|name| Held::new(dir.join(name), 0, true));
+            for held in &outputs {
+                std::fs::write(&held.file, "written").unwrap();
+            }
+            let link = &outputs[linked].path;
+            std::os::unix::fs::symlink(&target, link).unwrap();
+            let stopped = place_all(&outputs);
+            assert!(matches!(stopped, Err(PlaceError::Undone(_))), "{stopped:?}");
+            assert_eq!(std::fs::read_link(link).unwrap(), target);
+            assert_eq!(std::fs::read(&target).unwrap(), b"theirs");
+            std::fs::remove_file(link).unwrap();
+            drop(outputs);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("coreav-output-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
