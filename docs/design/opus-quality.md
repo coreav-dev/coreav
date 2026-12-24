@@ -101,7 +101,7 @@ PEAQ judges the native encoder against FFmpeg's own, `ffmpeg` in the table above
 It uses the comparison above with `ffmpeg` as the reference and three changes:
 
 - **Frame offsets.** Every excerpt is scored four times, starting 0, 270, 540 and 810 samples into it, each time over the same length, 499 frames. A source's difference is the mean over its excerpts and offsets. The interval still resamples sources alone, since offsets of one recording are not independent evidence.
-- **Rates.** The native encoder starts at 64 kbit/s, so it is requested at 64, 80, 96 and 128 kbit/s mono and at 64, 96, 128, 160 and 192 stereo. `ffmpeg` keeps its 48 kbit/s point, so that its curve reaches below an easy excerpt's variable rate. An excerpt whose two curves share less than half an octave ends the run.
+- **Rates.** The native encoder starts at 64 kbit/s, so it is requested at 64, 80, 96 and 128 kbit/s mono and at 64, 96, 128, 160 and 192 stereo. `ffmpeg` keeps its 48 kbit/s point, so that its curve reaches below an easy excerpt's variable rate. A recording whose two curves share less than half an octave ends the run. A generated clip is left out instead: `ffmpeg` writes no packets in the silence between the clicks, so its curve there lies far below the others.
 - **Metrics.** Only basic PEAQ is computed, with the four diagnostics. `c10` and `cbr` are scored beside it for scale and judge nothing.
 
 **Why offsets.** Where the 20 ms frames fall on an attack changes the score. On ten other music clips at six offsets, the gap between `ffmpeg` and `c10` varied within a clip with a standard deviation of 0.095 (root mean square), and 0.27 on the worst. Four offsets halve that error for a clip. They hardly narrow the interval, because the clips differ from each other far more, by 0.58. The offsets are evenly spread over a frame and over a short transform's 120 samples.
@@ -117,14 +117,20 @@ It uses the comparison above with `ffmpeg` as the reference and three changes:
 
 Complexity 0 misses on the check set, so the bar asks for more than libopus's least effort. A constant rate is enough to meet it.
 
-**Tuning and check.** Choices are made on the tuning set alone, which may be scored as often as needed. The check set is scored once, when the encoder is finished. If it misses there, the result stands as measured, and a later change is not judged on that set as if it were new.
+**Tuning and check.** Choices are made on the tuning set alone, which may be scored as often as needed. The check set is scored once, when the encoder is finished, for that encoder alone at its default variable rate, the one FFmpeg's default command asks for. If it misses there, the result stands as measured, and a later change is not judged on that set as if it were new.
 
-**Mono.** The tuning set has one mono source and the check set four. While tuning, the stereo tuning sources are also mixed to mono and scored. Those scores are reported apart and are not part of the bar.
+**Mono.** The tuning set has one mono source and the check set four. While tuning, the stereo tuning sources are also mixed to mono and scored against `ffmpeg`. Those scores are reported apart and are not part of the bar.
 
-**What a run refuses.** A native file whose encoder tag does not name `coreav-opus`, since a command the native encoder does not take goes to libopus without a message; a score that is not a number; and a missing cell, as before.
+**Candidates.** A tuning run scores one encoder and at most five that change it. A candidate is kept if its mean gain over the first is at least 0.01, about the error that the choice of offsets leaves.
 
-The comparison reports each source, each requested rate and the packets' measured rate against `c10`'s beside the bar. A pass says that PEAQ prefers the encoder to FFmpeg's. It does not say that listeners do.
+**Rates against libopus.** At a variable rate, and for each tuning source and requested rate, the native encoder's rate is 0.85 to 1.15 of `c10`'s, and the median of those ratios is 0.95 to 1.05. These are the limits of bar O3 (`docs/design/transcode.md`).
+
+**What a run refuses.** A native file whose encoder tag does not name `coreav-opus`, since a command the native encoder does not take goes to libopus without a message; a score that is not a number; results that are not exactly the set's; and on the check set, any other choice of encoders.
+
+The report also gives each source's gain, and the mean score and measured rate at each request. A pass says that PEAQ prefers the encoder to FFmpeg's. It does not say that listeners do.
 
 ## Running it
 
 A manual run of the `opus-encode` workflow with `measure: quality` runs all of it. A pull request that changes the tool runs it on the generated sources alone.
+
+With `measure: native` the run judges the native encoder with `scripts/opus_native_quality.py`, which holds the bar and its thresholds as constants. `set` is `tuning` or `check`, and `arms` names the encoders as `NAME=VBR@COMMIT`, for example `base=off@<commit> short=off@<commit>`. Each is built from its commit in a job without credentials.

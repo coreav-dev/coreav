@@ -92,6 +92,11 @@ class Sources(unittest.TestCase):
         labels = [label for i in range(1, 7) for label in quality.shard(f'{i}/6')]
         self.assertEqual(sorted(labels), sorted([*quality.SOURCES, *quality.GENERATED]))
 
+    def test_the_shards_of_a_set_hold_no_source_of_the_other(self):
+        for part in ('tuning', 'check'):
+            labels = [label for i in range(1, 7) for label in quality.shard(f'{i}/6', part)]
+            self.assertEqual(sorted(labels), sorted(k for k, (found, _) in quality.SOURCES.items() if found == part))
+
     def test_excerpts_skip_fades_and_do_not_repeat(self):
         self.assertEqual(quality.positions([-60, -20, -20, -20, -20, -20, -60]), [2, 3, 5])
         self.assertEqual(quality.positions([-20]), [0])
@@ -121,7 +126,7 @@ class Storage(unittest.TestCase):
                 mock.patch.object(quality, 'SOURCES', {'speech-1': ('tuning', 'speech')}), \
                 contextlib.redirect_stdout(io.StringIO()) as shown:
             try:
-                quality.fetch(types.SimpleNamespace(work=pathlib.Path(folder), shard='1/1'))
+                quality.fetch(types.SimpleNamespace(work=pathlib.Path(folder), shard='1/1', set=None))
             except SystemExit as raised:
                 error = raised
         return shown.getvalue(), error
@@ -195,6 +200,11 @@ class Results(unittest.TestCase):
             tool.write_text('#!/bin/sh\nexec sleep 9\n')
             with mock.patch.object(quality, 'PEAQ_TRIES', 2), self.assertRaisesRegex(RuntimeError, 'stalled 2 times'):
                 quality.grade(pathlib.Path(folder), 'a', 'b')
+
+    def test_a_grade_that_is_not_a_number_is_an_error(self):
+        done = types.SimpleNamespace(stdout=b'Objective Difference Grade: nan\n')
+        with mock.patch.object(quality, 'run', return_value=done), self.assertRaisesRegex(RuntimeError, 'no number'):
+            quality.grade(pathlib.Path('peaq'), 'a', 'b')
 
     def results(self):
         """Complete results of the generated excerpts, as the parts hold them."""
