@@ -296,6 +296,18 @@ impl Command {
     }
 }
 
+/// What a run of a [`Command`] does about its output.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Stage {
+    /// Writes it and puts it in place.
+    #[default]
+    Alone,
+    /// Stops with `several::planned` once it may be written.
+    Planning,
+    /// Writes it beside its place, with this number in its name.
+    Held(usize),
+}
+
 /// A command line `coreav ffmpeg` runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Command {
@@ -360,6 +372,8 @@ pub struct Command {
     pub experimental: bool,
     /// `-y`, `-n`.
     pub overwrite: Overwrite,
+    /// What a run does about the output.
+    pub stage: Stage,
     /// `coreav --native-opus-encoder`, which no argument sets.
     #[cfg(feature = "native-opus-encoder")]
     pub native_opus: bool,
@@ -937,6 +951,38 @@ pub fn parse(args: &[String]) -> Result<Command, Refusal> {
     parse_grouped(grouped(args)?)
 }
 
+/// Parses an invocation into a command for each of its outputs, which share
+/// its inputs.
+pub fn parse_outputs(args: &[String]) -> Result<Vec<Command>, Refusal> {
+    let grouped = grouped(args)?;
+    if grouped.outputs.len() < 2 {
+        return Ok(vec![parse_grouped(grouped)?]);
+    }
+    let Grouped {
+        inputs,
+        outputs,
+        yes,
+        no,
+        level,
+    } = grouped;
+    outputs
+        .into_iter()
+        .map(|output| {
+            parse_grouped(Grouped {
+                inputs: inputs.clone(),
+                outputs: vec![output],
+                yes,
+                no,
+                level,
+            })
+            .map_err(|refusal| match refusal {
+                Refusal::Usage(message) => super::several::stopped(&message),
+                refusal => refusal,
+            })
+        })
+        .collect()
+}
+
 /// The output's values of the options in [`NATIVE_H264`], the last of each.
 #[cfg(feature = "native-h264-encoder")]
 #[derive(Debug, Default)]
@@ -1047,6 +1093,7 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
         experimental: false,
         aac_filter: false,
         overwrite,
+        stage: Stage::default(),
         #[cfg(feature = "native-opus-encoder")]
         native_opus: false,
     };

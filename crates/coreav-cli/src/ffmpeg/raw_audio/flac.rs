@@ -1,6 +1,6 @@
 use super::{Bytes, Command, DecoderEligibilityKind, DecoderPlan, Plan, Refusal, Stop, exact};
 use crate::ffprobe::audio::flac::load_source;
-use crate::output::{self, WriteFailure};
+use crate::output::{self, Placement, WriteFailure};
 use coreav_audio::flac::prepare_stream;
 use coreav_isobmff::Source;
 use std::io::Write;
@@ -9,7 +9,7 @@ use std::path::Path;
 pub(super) fn write(
     command: &Command,
     plan: &Plan,
-    force: bool,
+    placement: Placement,
 ) -> Result<serde_json::Value, Stop> {
     let mut source = command.open_input().map_err(WriteFailure::from)?;
     let size = source.len().map_err(WriteFailure::from)?;
@@ -51,6 +51,6 @@ pub(super) fn write(
         })?;
         Ok(result)
     } else {
-        output::to_file(Path::new(&command.output), force, run).map_err(Stop::Failed)
+        output::to_file(Path::new(&command.output), placement, run).map_err(Stop::Failed)
     }
 }

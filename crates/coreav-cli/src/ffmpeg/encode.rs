@@ -891,7 +891,7 @@ pub(super) fn write_inner(
     let this = std::env::current_exe()
         .map_err(|_| Refusal::not_native("encoding without the path of the running program"))?;
     let path = PathBuf::from(&command.output);
-    let force = super::check_output(command, &path)?;
+    let placement = super::check_output(command, &path)?;
     let request = Request {
         pcm: job
             .pcm
@@ -900,7 +900,7 @@ pub(super) fn write_inner(
             .transpose()?,
         ..request
     };
-    output::to_file(&path, force, |out| {
+    output::to_file(&path, placement, |out| {
         let file = FileSource::open(input).map_err(WriteFailure::from)?;
         transcode::make(&request, Some(&this), BufferedSource::new(file), &path, out)
     })

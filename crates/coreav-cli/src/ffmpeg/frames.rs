@@ -14,7 +14,7 @@ use coreav_isobmff::{BufferedSource, FileSource, Rational};
 use coreav_thumbnail::{ThumbnailOptions, VideoStream};
 
 use super::args::{Command, Muxer, VideoEncoder};
-use super::{Refusal, Stop, check_output, clip_range};
+use super::{Refusal, Stop, check_placed_output, clip_range};
 use crate::error::Failure;
 use crate::ffprobe::{Report, model::Value};
 use crate::output::{self, WriteFailure};
@@ -530,7 +530,7 @@ impl Run<'_> {
                 }
                 true
             } else {
-                check_output(self.command, &path)?
+                check_placed_output(self.command, &path)?
             };
             output::to_file(&path, force, |out| {
                 bytes.write(|chunk| out.write_all(chunk).map_err(|e| WriteFailure::output(&e)))
@@ -726,7 +726,7 @@ impl Continuous {
                 force: false,
             });
         }
-        let force = check_output(command, &path)?;
+        let force = check_placed_output(command, &path)?;
         let temporary = output::temporary_path(&path);
         let file = File::options()
             .write(true)

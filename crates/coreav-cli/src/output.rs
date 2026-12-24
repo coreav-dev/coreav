@@ -281,16 +281,58 @@ pub fn tagged_temporary_path(path: &Path, tag: &str) -> PathBuf {
     path.with_file_name(format!(".{kept}{suffix}"))
 }
 
+/// What becomes of a finished output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Placement {
+    /// It is moved to its path.
+    Now {
+        /// Replaces a file there.
+        force: bool,
+    },
+    /// It stays at [`held_path`] with this number, for a command that puts
+    /// several outputs in place together.
+    Held(usize),
+}
+
+impl From<bool> for Placement {
+    fn from(force: bool) -> Self {
+        Self::Now { force }
+    }
+}
+
+/// Where a finished output of `path` is held ([`Placement::Held`]).
+pub fn held_path(path: &Path, number: usize) -> PathBuf {
+    tagged_temporary_path(path, &format!("-{number}"))
+}
+
+/// The first number from `from` on that gives `path` a [`held_path`] which is
+/// no file yet and has the name of none of `outputs`, whatever its case.
+pub(crate) fn free_number(path: &Path, from: usize, outputs: &[PathBuf]) -> usize {
+    let is_output = |held: &Path| {
+        let mut names = outputs.iter().filter_map(|output| output.file_name());
+        names.any(|name| {
+            held.file_name()
+                .is_some_and(|held| held.eq_ignore_ascii_case(name))
+        })
+    };
+    (from..)
+        .find(|number| {
+            let held = held_path(path, *number);
+            !is_output(&held) && std::fs::symlink_metadata(held).is_err()
+        })
+        .unwrap_or(from)
+}
+
 /// Runs `write` on a new file next to `path` and moves it to `path` once
 /// `write` succeeds ([`place`]), so a failure never touches an existing file
 /// and leaves no partial one. Check `path` with
 /// [`refuse`] first, with the same `force`.
 pub fn to_file<T>(
     path: &Path,
-    force: bool,
+    placement: impl Into<Placement>,
     write: impl FnOnce(&mut dyn Write) -> Result<T, WriteFailure>,
 ) -> Result<T, WriteFailure> {
-    to_file_patched(path, force, |out| write(out).map(|value| (value, None)))
+    to_file_patched(path, placement, |out| write(out).map(|value| (value, None)))
 }
 
 /// [`to_file`] for an output whose first bytes are known only at its end,
@@ -299,11 +341,15 @@ pub fn to_file<T>(
 /// place. Standard output gets the bytes as first written.
 pub fn to_file_patched<T>(
     path: &Path,
-    force: bool,
+    placement: impl Into<Placement>,
     write: impl FnOnce(&mut dyn Write) -> Result<(T, Option<Vec<u8>>), WriteFailure>,
 ) -> Result<T, WriteFailure> {
     check_regular_file(path).map_err(|error| WriteFailure::output(&error))?;
-    let temporary = temporary_path(path);
+    let placement = placement.into();
+    let temporary = match placement {
+        Placement::Now { .. } => temporary_path(path),
+        Placement::Held(number) => held_path(path, number),
+    };
     let file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -327,9 +373,12 @@ pub fn to_file_patched<T>(
             },
             Err(error) => Err(WriteFailure::output(error.error())),
         })
-        .and_then(|value| match place(&temporary, path, force) {
-            Ok(()) => Ok(value),
-            Err(error) => Err(WriteFailure::output(&error)),
+        .and_then(|value| match placement {
+            Placement::Now { force } => match place(&temporary, path, force) {
+                Ok(()) => Ok(value),
+                Err(error) => Err(WriteFailure::output(&error)),
+            },
+            Placement::Held(_) => Ok(value),
         });
     if result.is_err() {
         let _ = std::fs::remove_file(&temporary);
@@ -347,6 +396,11 @@ pub fn to_file_patched<T>(
 /// gets a rename after one more check.
 pub fn place(temporary: &Path, path: &Path, force: bool) -> std::io::Result<()> {
     check_regular_file(path)?;
+    put(temporary, path, force)
+}
+
+/// [`place`] for a `path` that is already checked.
+fn put(temporary: &Path, path: &Path, force: bool) -> std::io::Result<()> {
     if force {
         if let Ok(old) = std::fs::symlink_metadata(path) {
             if old.is_file() {
@@ -365,6 +419,92 @@ pub fn place(temporary: &Path, path: &Path, force: bool) -> std::io::Result<()> 
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(error),
         Err(_) if std::fs::symlink_metadata(path).is_err() => std::fs::rename(temporary, path),
         Err(error) => Err(error),
+    }
+}
+
+/// A finished output beside its destination, removed unless it is put there.
+#[derive(Debug)]
+pub(crate) struct Held {
+    file: PathBuf,
+    path: PathBuf,
+    force: bool,
+}
+
+impl Held {
+    /// The output of `path` that [`to_file`] wrote with
+    /// [`Placement::Held`] and this number.
+    pub(crate) fn new(path: PathBuf, number: usize, force: bool) -> Self {
+        Self {
+            file: held_path(&path, number),
+            path,
+            force,
+        }
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.file);
+    }
+}
+
+/// Why [`place_all`] stopped.
+#[derive(Debug)]
+pub(crate) enum PlaceError {
+    /// Every destination is as it was.
+    Undone(std::io::Error),
+    /// Some destinations have their new file.
+    Partial(std::io::Error),
+}
+
+/// [`place`] for all of `outputs`, or for none: when one cannot be placed,
+/// those before it are taken back. A file that is replaced before the last
+/// one trades names with its replacement, so that it can trade back.
+pub(crate) fn place_all(outputs: &[Held]) -> Result<(), PlaceError> {
+    let mut traded = Vec::with_capacity(outputs.len());
+    let result = outputs.iter().enumerate().try_for_each(|(index, held)| {
+        check_regular_file(&held.path)?;
+        let old = std::fs::symlink_metadata(&held.path)
+            .ok()
+            .filter(|_| held.force && index + 1 < outputs.len());
+        if let Some(old) = &old {
+            std::fs::set_permissions(&held.file, kept_permissions(old))?;
+            trade_names(&held.file, &held.path)?;
+        } else {
+            put(&held.file, &held.path, held.force)?;
+        }
+        traded.push(old.is_some());
+        Ok(())
+    });
+    let Err(error) = result else {
+        return Ok(());
+    };
+    let mut undone = Ok(());
+    for (held, traded) in outputs.iter().zip(traded) {
+        undone = undone.and(if traded {
+            trade_names(&held.file, &held.path)
+        } else {
+            std::fs::remove_file(&held.path)
+        });
+    }
+    Err(match undone {
+        Ok(()) => PlaceError::Undone(error),
+        Err(_) => PlaceError::Partial(error),
+    })
+}
+
+/// Gives each of two files the other's name in one step, where the system and
+/// the file system can.
+fn trade_names(a: &Path, b: &Path) -> std::io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        renameat_with(CWD, a, CWD, b, RenameFlags::EXCHANGE).map_err(std::io::Error::from)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (a, b);
+        Err(std::io::ErrorKind::Unsupported.into())
     }
 }
 
@@ -410,6 +550,63 @@ mod tests {
             let kept = &temporary[1..temporary.len() - suffix.len()];
             assert!(name.starts_with(kept));
         }
+    }
+
+    #[test]
+    fn outputs_are_placed_together_or_not_at_all() {
+        let dir = scratch("together");
+        let names = ["replaced", "new", "last"].map(|name| dir.join(name));
+        let held = |forced: bool| {
+            let held = |(index, path): (usize, &PathBuf)| Held::new(path.clone(), index, forced);
+            names.iter().enumerate().map(held).collect::<Vec<_>>()
+        };
+        let write = |outputs: &[Held]| {
+            for held in outputs {
+                std::fs::write(&held.file, "written").unwrap();
+            }
+        };
+        let read = || {
+            let read = |path: &PathBuf| std::fs::read_to_string(path).unwrap_or_default();
+            (
+                std::fs::read_dir(&dir).unwrap().count(),
+                names.each_ref().map(read),
+            )
+        };
+        std::fs::write(&names[0], "old").unwrap();
+        std::fs::write(&names[2], "old").unwrap();
+        let outputs = held(true);
+        write(&outputs[..2]);
+        let stopped = place_all(&outputs);
+        assert!(matches!(stopped, Err(PlaceError::Undone(_))), "{stopped:?}");
+        drop(outputs);
+        assert_eq!(read(), (2, ["old", "", "old"].map(str::to_owned)));
+        let outputs = held(false);
+        write(&outputs);
+        let stopped = place_all(&outputs);
+        assert!(matches!(stopped, Err(PlaceError::Undone(_))), "{stopped:?}");
+        drop(outputs);
+        assert_eq!(read(), (2, ["old", "", "old"].map(str::to_owned)));
+        let outputs = held(true);
+        write(&outputs);
+        let placed = place_all(&outputs);
+        drop(outputs);
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            placed.unwrap();
+            assert_eq!(read(), (3, ["written"; 3].map(str::to_owned)));
+        } else {
+            assert!(matches!(placed, Err(PlaceError::Undone(_))), "{placed:?}");
+            assert_eq!(read(), (2, ["old", "", "old"].map(str::to_owned)));
+        }
+        for name in &names[..2] {
+            let _ = std::fs::remove_file(name);
+        }
+        std::fs::write(&names[2], "old").unwrap();
+        let outputs = held(true);
+        write(&outputs);
+        place_all(&outputs).unwrap();
+        drop(outputs);
+        assert_eq!(read(), (3, ["written"; 3].map(str::to_owned)));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn scratch(name: &str) -> PathBuf {
