@@ -3501,6 +3501,165 @@ mod tests {
         );
     }
 
+    /// Starts from any vector, macroblock and partition, over textures with
+    /// long descents, equal costs and saturated costs.
+    #[test]
+    fn walks_from_any_vector_find_the_best_of_a_search_that_scores_every_vector_once() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |n: u64| {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            (z ^ (z >> 31)) % n
+        };
+        let (mut edge, mut far, mut distinct, mut fractional) = (0, 0, 0, 0);
+        for round in 0..120 {
+            let (w, h) = [(16, 16), (64, 64), (256, 32), (32, 256)][next(4) as usize];
+            let mut reference = [
+                FramePlane::new(w, h).unwrap(),
+                FramePlane::new(w / 2, h / 2).unwrap(),
+                FramePlane::new(w / 2, h / 2).unwrap(),
+            ];
+            let (sx, sy) = (next(200) as i32 - 100, next(200) as i32 - 100);
+            let kind = next(7);
+            let seed = next(1 << 30) as i32;
+            let sample = |x: i32, y: i32| -> u8 {
+                match kind {
+                    0 => 128,
+                    1 => (128 + (x * sx + y * sy) / 40).clamp(0, 255) as u8,
+                    2 => ((x / 8 + y / 8).rem_euclid(3) * 60) as u8,
+                    3 => {
+                        ((x.wrapping_mul(73_856_093) ^ y.wrapping_mul(19_349_663) ^ seed) >> 7)
+                            as u8
+                    }
+                    4 => {
+                        if (x * x + y * y + seed % 97) % 5 < 2 {
+                            0
+                        } else {
+                            255
+                        }
+                    }
+                    5 => {
+                        (((x - w as i32 / 3).pow(2) + (y - h as i32 / 2).pow(2)) / 9).min(255) as u8
+                    }
+                    _ => ((x % 4) * 40) as u8,
+                }
+            };
+            for (p, value) in reference[0].data.iter_mut().enumerate() {
+                *value = sample((p % w) as i32, (p / w) as i32);
+            }
+            let (mx, my) = (next(w as u64 / 16) as usize, next(h as u64 / 16) as usize);
+            let (dx, dy) = (next(65) as i32 - 32, next(65) as i32 - 32);
+            let noise = [0, 0, 2, 9][next(4) as usize];
+            let mut source = Tile::empty();
+            for y in 0..16 {
+                for x in 0..16 {
+                    let at = ((mx * 16 + x) as i32 + dx, (my * 16 + y) as i32 + dy);
+                    source.0[Tile::at(x, y)] =
+                        sample(at.0, at.1).wrapping_add(next(noise + 1) as u8);
+                }
+            }
+            if round % 11 == 0 {
+                source.0.fill(if round % 2 == 0 { 0 } else { 255 });
+            }
+            let csources = [Tile::empty(), Tile::empty()];
+            let qp = 10 + next(42) as u8;
+            let contexts = cabac::Contexts::new(qp, 1).unwrap();
+            let decision = Decision {
+                source: &source,
+                csources: &csources,
+                context: MbContext {
+                    top: None,
+                    left: None,
+                    p_slice: true,
+                    b_slice: false,
+                    active: [1, 0],
+                },
+                contexts: &contexts,
+                qp,
+                compact: false,
+                pending_skip: 0,
+            };
+            let store = Reference::of(&reference);
+            let list = [&store];
+            let search = Search {
+                lists: [&list, &[]],
+                index: 0,
+                distances: [1; REFERENCES],
+                list: 0,
+                decision: &decision,
+                border: Border::default(),
+                mx,
+                my,
+                previous: 0,
+                colocated: None,
+                hint: None,
+            };
+            for (width, height) in [(16, 16), (16, 8), (8, 16), (8, 8), (8, 4), (4, 8), (4, 4)] {
+                for _ in 0..60 {
+                    let part = Part {
+                        x: next((16 / width) as u64) as usize * width,
+                        y: next((16 / height) as u64) as usize * height,
+                        width,
+                        height,
+                        ..Part::default()
+                    };
+                    let mut vector = || match next(8) {
+                        0 => Mv {
+                            x: next(16384) as i32 - 8192,
+                            y: next(4096) as i32 - 2048,
+                        },
+                        1 => Mv {
+                            x: [-8192 + next(12) as i32, 8191 - next(12) as i32][next(2) as usize],
+                            y: [-2048 + next(12) as i32, 2047 - next(12) as i32][next(2) as usize],
+                        },
+                        2 => Mv {
+                            x: [-8192 + next(9) as i32, 8191 - next(9) as i32][next(2) as usize],
+                            y: next(9) as i32 - 4,
+                        },
+                        3 => Mv {
+                            x: next(9) as i32 - 4,
+                            y: [-2048 + next(9) as i32, 2047 - next(9) as i32][next(2) as usize],
+                        },
+                        4 => Mv::default(),
+                        5 => Mv {
+                            x: 4 * dx + next(9) as i32 - 4,
+                            y: 4 * dy + next(9) as i32 - 4,
+                        },
+                        _ => Mv {
+                            x: next(161) as i32 - 80,
+                            y: next(161) as i32 - 80,
+                        },
+                    };
+                    let predictor = vector();
+                    let seeds: [Option<Mv>; 8] = std::array::from_fn(|_| {
+                        let mv = vector();
+                        (mv.x & 1 == 0).then_some(mv)
+                    });
+                    for pattern in [Pattern::Hexagon, Pattern::Refine] {
+                        let walked = search.walk(part, predictor, &seeds, pattern);
+                        let expected = search.reference_walk(part, predictor, &seeds, pattern);
+                        assert_eq!(
+                            walked, expected,
+                            "{round} {width}x{height} {predictor:?} {seeds:?}"
+                        );
+                        let Ok(found) = walked else { continue };
+                        let best = found[0].unwrap().mv();
+                        edge += u32::from(best.x.abs() > 8180 || best.y.abs() > 2036);
+                        far += u32::from(best.x.abs() > 100 || best.y.abs() > 100);
+                        distinct += u32::from(found[1] != found[2] && found[0] != found[2]);
+                        fractional += u32::from((best.x | best.y) & 3 != 0);
+                    }
+                }
+            }
+        }
+        assert!(
+            edge > 150 && far > 1500 && distinct > 1500 && fractional > 1500,
+            "{edge} {far} {distinct} {fractional}"
+        );
+    }
+
     #[test]
     fn compact_search_bounds_probes_and_complete_inter_evaluations() {
         let reference = [

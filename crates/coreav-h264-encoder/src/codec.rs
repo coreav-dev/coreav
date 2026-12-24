@@ -1715,7 +1715,7 @@ impl Decision<'_> {
             }
             assert_eq!(
                 distortion,
-                self.luma_error(&candidate.luma)? + self.chroma_error(&candidate.chroma)?
+                self.reference_error(&candidate.luma, &candidate.chroma)
             );
         }
         let inter = candidate.inter.as_ref();
@@ -2048,6 +2048,8 @@ impl Decision<'_> {
                 let ceiling = ceiling(slots, floor);
                 let distortion = luma_error + chroma_error;
                 if enabled(Shortcut::Pruning) && self.exceeds(distortion, ceiling)? {
+                    #[cfg(test)]
+                    self.assert_loses(&luma, chroma, ceiling);
                     continue;
                 }
                 let slot = slots.trial();
@@ -2650,7 +2652,33 @@ fn code(e: &Encoder, jobs: Vec<Job<'_>>, encoded: &mut Vec<EncodedPicture>) -> R
 mod tests {
     use super::*;
 
+    impl Decision<'_> {
+        /// The squared error of the three planes, sample by sample.
+        pub(super) fn reference_error(&self, luma: &Luma, chroma: &Chroma) -> u64 {
+            let plane = |tile: &Tile, source: &Tile, n: usize| -> u64 {
+                (0..n * n)
+                    .map(|i| Tile::at(i % n, i / n))
+                    .map(|at| u64::from(tile.0[at].abs_diff(source.0[at])).pow(2))
+                    .sum()
+            };
+            plane(&luma.tile, self.source, 16)
+                + plane(&chroma.tiles[0], &self.csources[0], 8)
+                + plane(&chroma.tiles[1], &self.csources[1], 8)
+        }
+
+        /// Checks that an intra pair dropped before it was scored costs more
+        /// than the best candidate.
+        pub(super) fn assert_loses(&self, luma: &Luma, chroma: &Chroma, ceiling: Option<Ceiling>) {
+            DROPPED.with(|count| count.set(count.get() + 1));
+            let patterns = summarise(luma, chroma, luma.mode.is_some()).0;
+            let (rate, _) = self.rate(luma, chroma, None, patterns).unwrap();
+            let cost = self.cost(self.reference_error(luma, chroma), rate).unwrap();
+            assert!(cost > ceiling.unwrap().best);
+        }
+    }
+
     std::thread_local! {
+        pub(super) static DROPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static INTRA_PAIRS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static DISABLED: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
         pub(super) static PRUNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -3263,6 +3291,56 @@ mod tests {
             }
         }
         out
+    }
+
+    /// Slopes at a coarse quantiser, where a prediction that misses them keeps
+    /// its error. The check of each pair is [`Decision::assert_loses`].
+    #[test]
+    fn intra_pairs_dropped_for_their_error_alone_would_have_lost() {
+        DROPPED.with(|count| count.set(0));
+        let (width, height) = (64, 64);
+        let mut state = 0x1234_5677;
+        for qp in [28, 34, 40, 46] {
+            let settings = crate::Settings {
+                width,
+                height,
+                frame_rate: Default::default(),
+                sample_aspect_ratio: Default::default(),
+                rate_mode: crate::RateMode::FixedQp(qp),
+                deblocking: Deblocking::Enabled,
+                gop: crate::Gop::AllIntra,
+                colour: crate::Colour {
+                    full_range: false,
+                    primaries: 1,
+                    transfer: 1,
+                    matrix: 1,
+                    chroma_location: 0,
+                },
+            };
+            let mut encoder = Encoder::with_threads(settings, crate::Limits::default(), 1).unwrap();
+            for _ in 0..24 {
+                let [y, cb, cr] = [1, 2, 2].map(|scale| {
+                    let mut next = |n: u32| (xorshift(&mut state) % n) as i32;
+                    let (dx, dy, start) = (next(17) - 8, next(17) - 8, next(256));
+                    let width = width / scale;
+                    (0..width * height / scale)
+                        .map(|p| {
+                            let (x, y) = ((p % width) as i32, (p / width) as i32);
+                            (start + (x * dx + y * dy) / 4).rem_euclid(256) as u8
+                        })
+                        .collect::<Vec<_>>()
+                });
+                encoder
+                    .encode(Picture {
+                        y: Plane::new(&y, width, width, height).unwrap(),
+                        cb: Plane::new(&cb, width / 2, width / 2, height / 2).unwrap(),
+                        cr: Plane::new(&cr, width / 2, width / 2, height / 2).unwrap(),
+                    })
+                    .unwrap();
+            }
+        }
+        let dropped = DROPPED.with(|count| count.get());
+        assert!(dropped > 100, "{dropped}");
     }
 
     #[test]
