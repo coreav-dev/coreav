@@ -16,7 +16,7 @@ No unsafe code or CPU requirement beyond the baseline is introduced. After this 
 
 ## Decoder side
 
-The walker gathers references one 4x4 luma cell at a time (two samples per chroma cell): one availability check, then a short column or row of samples from the picture or the saved row above. Samples outside the picture stay unavailable.
+The walker gathers references one side of the block at a time. It looks up the cells and the samples of a side once, cuts the side at the picture and tile edges, and then checks each cell. A row of neighbouring cells with equal availability is copied in one step, from the picture or from the saved row above. Samples outside the picture stay unavailable.
 
 Intra blocks are predicted into the picture, and a coded residual is then added in place, as for inter blocks. The references are copied before the prediction is written, so the block never reads its own output. A failed block fails the picture, so partly written samples are never published.
 

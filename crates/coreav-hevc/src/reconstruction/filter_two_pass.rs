@@ -54,7 +54,7 @@ impl<'a> Filter<'a> {
                 let qcell = self.cell(lx, ly)?;
                 let pcell = self.cell(px, py)?;
                 let ctu = self.filter_ctu(lx, ly)?;
-                if qcell.edges & (1 << usize::from(horizontal)) == 0
+                if qcell.edges() & (1 << usize::from(horizontal)) == 0
                     || ctu.deblock_disabled
                     || !self.across([lx, ly], [px, py])?
                 {
@@ -77,8 +77,8 @@ impl<'a> Filter<'a> {
                 {
                     continue;
                 }
-                let qp = (i32::from(qcell.qp) + i32::from(pcell.qp) + 1) >> 1;
-                let protected = [pcell.protected, qcell.protected];
+                let qp = (i32::from(qcell.qp()) + i32::from(pcell.qp()) + 1) >> 1;
+                let protected = [pcell.protected(), qcell.protected()];
                 for component in component..if component == 0 { 1 } else { 3 } {
                     let plane = planes
                         .get_mut(component)
