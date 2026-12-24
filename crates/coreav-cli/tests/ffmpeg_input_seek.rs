@@ -613,6 +613,78 @@ fn audio_bearing_input_seek_matches_complete_packets_and_presented_samples() {
     }
 }
 
+/// The one video and one audio track are enabled whatever the source's flags.
+#[test]
+fn input_seek_copies_enable_the_tracks_the_oracle_enables() {
+    let pair = test_oracle::require();
+    let owner = FixtureDir(
+        Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("ffmpeg-input-seek-enabled-{}", std::process::id())),
+    );
+    std::fs::create_dir(&owner.0).unwrap();
+    let input = owner.0.join("source.mp4");
+    let generated = Command::new(pair.ffmpeg())
+        .args(["-nostdin", "-v", "error"])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=96x64:rate=25:duration=2",
+        ])
+        .args(["-f", "lavfi", "-i", "sine=sample_rate=48000:duration=2"])
+        .args(["-c:v", "libx264", "-threads:v", "1", "-g", "5"])
+        .args(["-pix_fmt", "yuv420p", "-c:a", "aac"])
+        .arg(&input)
+        .output()
+        .unwrap();
+    assert!(generated.status.success(), "{generated:?}");
+    let enabled = |path: &Path| -> Vec<u8> {
+        let bytes = std::fs::read(path).unwrap();
+        (0..bytes.len() - 7)
+            .filter(|at| &bytes[*at..at + 4] == b"tkhd")
+            .map(|at| bytes[at + 7] & 1)
+            .collect()
+    };
+    let mut source = std::fs::read(&input).unwrap();
+    let headers: Vec<usize> = (0..source.len() - 7)
+        .filter(|at| &source[*at..at + 4] == b"tkhd")
+        .collect();
+    assert_eq!(headers.len(), 2);
+    let output = owner.0.join("native.mp4");
+    let reference = owner.0.join("reference.mp4");
+    let mut expected = None;
+    for flags in [[1, 1], [0, 1], [1, 0], [0, 0]] {
+        for (at, flag) in headers.iter().zip(flags) {
+            source[at + 7] = source[at + 7] & !1 | flag;
+        }
+        std::fs::write(&input, &source).unwrap();
+        for (program, output) in [
+            (Path::new(env!("CARGO_BIN_EXE_coreav")), &output),
+            (pair.ffmpeg(), &reference),
+        ] {
+            let mut command = Command::new(program);
+            if program != pair.ffmpeg() {
+                command.arg("ffmpeg");
+            }
+            let result = command
+                .args(["-y", "-ss", "0.4", "-i"])
+                .arg(&input)
+                .args(["-t", "0.4", "-c", "copy"])
+                .arg(output)
+                .env("COREAV_FALLBACK", "/nonexistent/no-whole-command-fallback")
+                .env_remove("COREAV_FALLBACK_ACTIVE")
+                .env_remove("COREAV_STRICT_SAFE")
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{flags:?}: {result:?}");
+        }
+        assert_eq!(enabled(&output), enabled(&reference), "{flags:?}");
+        assert_eq!(enabled(&output), [1, 1], "{flags:?}");
+        let bytes = std::fs::read(&output).unwrap();
+        assert_eq!(&bytes, expected.get_or_insert(bytes.clone()), "{flags:?}");
+    }
+}
+
 #[test]
 fn input_seek_copy_keeps_only_exact_packet_timelines() {
     let pair = test_oracle::require();

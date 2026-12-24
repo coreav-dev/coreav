@@ -1241,8 +1241,9 @@ MP4 output that has no enabled one, and the first audio track likewise, for
 copies and encodes, mapped or automatic, from one or several inputs. An
 output whose tracks are all disabled has nothing to play (ISO/IEC 14496-12
 8.3.2). The MP4 writer does the same for `coreav ffmpeg`
-(`RemuxOptions::enable_first_tracks`); `coreav remux` and `coreav transcode`
-keep the flags of the source. A Matroska source's flags are not carried, and
+(`RemuxOptions::enable_first_tracks`), and an input-side seek enables its one
+video and one audio track, as every clip does; `coreav remux` and
+`coreav transcode` keep the flags of the source. A Matroska source's flags are not carried, and
 every track copied from it is enabled.
 
 The registered packet-copy oracle requires the flags of the source and stays as

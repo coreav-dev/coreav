@@ -4,7 +4,7 @@ use super::{
     Ties, Track, TrackBox, TrackFlags, UNIT_RATE, VIDEO_ID, Window, add, copy_cut, ftyp, int,
     language, movie_timescale, overflow, scale, to_i64, to_u64, unsupported, write_head,
 };
-use crate::moov::{CopiedBox, edited_decode_start};
+use crate::moov::{CopiedBox, TRACK_ENABLED, edited_decode_start};
 use crate::replace::roll_boxes_all;
 use crate::scan;
 use coreav_isobmff::{Error, Packets, Profile};
@@ -386,11 +386,13 @@ fn groups<S: Source>(
     if description != membership {
         return Err(unqualified());
     }
-    let video_flags = v.flags.ok_or_else(unqualified)?;
-    let audio_flags = a.flags.ok_or_else(unqualified)?;
+    let mut video_flags = v.flags.ok_or_else(unqualified)?;
+    let mut audio_flags = a.flags.ok_or_else(unqualified)?;
     if audio_flags.volume != TrackFlags::DEFAULT.volume {
         return Err(unqualified());
     }
+    video_flags.flags |= TRACK_ENABLED;
+    audio_flags.flags |= TRACK_ENABLED;
     Ok((video_flags, audio_flags))
 }
 
