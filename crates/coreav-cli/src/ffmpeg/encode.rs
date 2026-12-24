@@ -487,12 +487,19 @@ pub fn request(
                 seconds.map(|s| coreav_transcode::OutputStart::Output(whole_micros(s)))
             }
         },
-        limit: match (command.frames.limit, command.duration) {
-            (Some(frames), _) => Some(coreav_transcode::OutputLimit::Frames(frames)),
-            (None, Some(seconds)) => Some(coreav_transcode::OutputLimit::Duration(whole_micros(
-                seconds,
-            ))),
-            (None, None) => None,
+        limit: match (
+            command.frames.limit,
+            command.duration,
+            command.input_duration,
+        ) {
+            (Some(frames), _, _) => Some(coreav_transcode::OutputLimit::Frames(frames)),
+            (None, Some(seconds), _) => Some(coreav_transcode::OutputLimit::Duration(
+                whole_micros(seconds),
+            )),
+            (None, None, Some(seconds)) => Some(coreav_transcode::OutputLimit::InputDuration(
+                whole_micros(seconds),
+            )),
+            (None, None, None) => None,
         },
         copied_audio_bit_rate: (audio_encoder.is_none() && job.pcm.is_none()).then(|| {
             audio_bitrate

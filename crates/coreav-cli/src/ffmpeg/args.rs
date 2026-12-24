@@ -414,7 +414,7 @@ pub(super) const OPUS_OPTIONS: [&str; 7] = [
 ];
 
 /// Options that apply to the next file named, codec options aside.
-const PER_FILE: [(&str, Arity); 46] = [
+const PER_FILE: [(&str, Arity); 47] = [
     ("-vbr", Arity::Value),
     ("-application", Arity::Value),
     ("-frame_duration", Arity::Value),
@@ -454,6 +454,7 @@ const PER_FILE: [(&str, Arity); 46] = [
     ("-q:a", Arity::Value),
     ("-qscale:a", Arity::Value),
     ("-q:v", Arity::Value),
+    ("-q", Arity::Value),
     ("-preset", Arity::Value),
     ("-vf", Arity::Value),
     ("-filter:v", Arity::Value),
@@ -1161,7 +1162,7 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
             "-pix_fmt" => encoding.pixel_format = value,
             "-b:a" => encoding.audio_bitrate = value,
             "-q:a" | "-qscale:a" => encoding.audio_quality = value,
-            "-q:v" => {
+            "-q:v" | "-q" => {
                 if !text.parse::<f64>().is_ok_and(f64::is_finite) {
                     return Err(not_native(
                         option,
@@ -1170,7 +1171,11 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
                     ));
                 }
                 encoding.video_quality = true;
-                continue;
+                // Without a stream type it is the audio's quality too.
+                if option == "-q:v" {
+                    continue;
+                }
+                encoding.audio_quality = value;
             }
             "-fps_mode" | "-vsync" => {
                 if !matches!(text, "passthrough") && !(option == "-vsync" && text == "0") {
@@ -1199,7 +1204,7 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
             encoders.push(option);
             continue;
         }
-        if matches!(option, "-b:a" | "-q:a" | "-qscale:a") {
+        if matches!(option, "-b:a" | "-q:a" | "-qscale:a" | "-q") {
             audio_encoders.push(option);
             continue;
         }
@@ -2269,6 +2274,7 @@ mod tests {
             ("-profile:a aac_low", "-profile:a", None),
             ("-aac_coder twoloop", "-aac_coder", None),
             ("-q:a 2", "-q:a", None),
+            ("-q 2", "-q", None),
             ("-vbr 3", "-vbr", None),
             ("-af volume=2", "-af", None),
             ("-strict 1", "-strict", Some("1")),

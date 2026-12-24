@@ -113,6 +113,9 @@ fn seeks_match_the_pinned_ffmpeg() {
         ("flac.mp4", "0.200011", &[]),
         ("flac.mp4", "0.2000109", &[]),
         ("flac.mp4", "1.1", &["-frames:v", "4"]),
+        ("flac.mp4", "0.24", &["-c:a", "libmp3lame", "-t", "1"]),
+        ("flac.mp4", "1.1", &["-c:a", "libmp3lame", "-q", "2"]),
+        ("ten.mp4", "0.26", &["-c:a", "libmp3lame", "-t", "0.32"]),
         ("thirty.mp4", "0.200011", &[]),
         ("thirty.mp4", "0.200012", &[]),
         ("thirty.mp4", "0.21", &["-frames:v", "3"]),
@@ -160,6 +163,60 @@ fn seeks_match_the_pinned_ffmpeg() {
                     "{input:?} {file} {options:?}"
                 );
             }
+        }
+    }
+}
+
+/// `-t` before `-i` counts the video from its first kept frame, also when
+/// that frame starts late: at 0.24 the first frame, at 0.1 s, and `-t 0.3`
+/// keep three frames, where an output `-t 0.3` keeps two.
+#[test]
+fn input_time_limits_match_the_pinned_ffmpeg() {
+    let fixture = sources("input-limit");
+    let dir = &fixture.0;
+    let mp3: &[&str] = &["-c:a", "libmp3lame", "-q", "2"];
+    let cases: &[(&str, &[&str], &[&str])] = &[
+        ("flac.mp4", &["-t", "1"], &[]),
+        ("flac.mp4", &["-t", "1"], mp3),
+        ("flac.mp4", &["-t", "9"], mp3),
+        ("flac.mp4", &["-t", "2", "-t", "0.33"], &[]),
+        ("flac.mp4", &["-ss", "0.2", "-t", "1"], &[]),
+        ("flac.mp4", &["-ss", "0.2", "-t", "1"], mp3),
+        ("flac.mp4", &["-ss", "0.24", "-t", "0.3"], &[]),
+        ("flac.mp4", &["-ss", "0.24", "-t", "0.3"], mp3),
+        ("flac.mp4", &["-ss", "0.24", "-t", "0.05"], mp3),
+        ("flac.mp4", &["-ss", "0.26", "-t", "0.200048"], mp3),
+        ("flac.mp4", &["-ss", "0.26", "-t", "0.200049"], mp3),
+        ("ten.mp4", &["-ss", "0.24", "-t", "0.3"], &["-an"]),
+        ("ten.mp4", &["-ss", "0.24", "-t", "0.100001"], &["-an"]),
+        ("ten.mp4", &["-ss", "1.8", "-t", "5"], mp3),
+        ("thirty.mp4", &["-ss", "0.205", "-t", "0.5"], mp3),
+        ("ntsc.mp4", &["-ss", "0.24", "-t", "0.066733"], &[]),
+        ("ntsc.mp4", &["-ss", "0.24", "-t", "0.066734"], &[]),
+        ("open.mp4", &["-ss", "0.65", "-t", "0.5"], &[]),
+        ("leading.mp4", &["-ss", "1.3", "-t", "0.4"], mp3),
+    ];
+    for (file, input, options) in cases {
+        let result = native(dir, input, file, options, "native.mp4");
+        assert!(
+            result.status.success(),
+            "{input:?} {file} {options:?}: {result:?}"
+        );
+        ffmpeg(
+            &[*input, &["-i", file], options, &["oracle.mp4"]].concat(),
+            dir,
+        );
+        assert_eq!(
+            observed(dir, "native.mp4"),
+            observed(dir, "oracle.mp4"),
+            "{input:?} {file} {options:?}"
+        );
+        if *file == "flac.mp4" {
+            assert_eq!(
+                audio(dir, "native.mp4"),
+                audio(dir, "oracle.mp4"),
+                "{input:?} {file} {options:?}"
+            );
         }
     }
 }
@@ -230,12 +287,15 @@ fn unmatched_seeks_refuse_without_touching_the_destination() {
         (seek, "ten.mp4", &["-ss", "0.2"]),
         (seek, "ten.mp4", &["-to", "1"]),
         (seek, "ten.mp4", &["-frames:v", "3", "-t", "1"]),
-        (&["-ss", "0.24", "-t", "1"], "ten.mp4", &[]),
+        (&["-ss", "0.24", "-t", "1"], "ten.mp4", &["-t", "0.5"]),
+        (&["-ss", "0.24", "-t", "1"], "ten.mp4", &["-frames:v", "3"]),
+        (&["-t", "1"], "ten.mp4", &["-ss", "0.24"]),
+        (&["-t", "0"], "ten.mp4", &[]),
         (&["-ss", "0.24", "-to", "1"], "ten.mp4", &[]),
         (seek, "ten.mp4", &["-fps_mode", "passthrough"]),
         // Other audio beside the video, and other containers.
         (seek, "ten.mp4", &["-c:v", "libx264", "-c:a", "copy"]),
-        (seek, "ten.mp4", &["-c:a", "libmp3lame"]),
+        (seek, "ten.mp4", &["-c:a", "libmp3lame", "-frames:v", "3"]),
         (seek, "ten.mp4", &["-c:a", "pcm_s16le"]),
         (seek, "ten.mkv", &[]),
         // Sources whose frames' or samples' times FFmpeg changes.

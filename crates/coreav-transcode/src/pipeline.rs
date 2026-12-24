@@ -161,6 +161,9 @@ pub enum OutputLimit {
     /// rounded to the nearest tick of the video's time base, and the first
     /// D seconds of audio, rounded to the nearest sample.
     Duration(Rational),
+    /// `-t D` before `-i`: as [`OutputLimit::Duration`], but the video
+    /// frames that start before D from the start of the first one kept.
+    InputDuration(Rational),
 }
 
 /// What [`transcode`] does.
@@ -596,16 +599,27 @@ fn execute<S: Source, W: Write>(
         if options.matroska_output.is_some()
             || kind != SourceKind::Mp4
             || !matches!(mode, VideoMode::H264)
-            || !matches!(options.audio, AudioMode::None | AudioMode::Aac(_))
+            || !matches!(
+                options.audio,
+                AudioMode::None | AudioMode::Aac(_) | AudioMode::Mp3(_)
+            )
         {
             return Err(unsupported(
-                "a seek or an output limit outside MP4 output from an MP4 source with H.264 video and no audio or AAC audio",
+                "a seek or an output limit outside MP4 output from an MP4 source with H.264 video and no audio or AAC or MP3 audio",
             ));
         }
         match options.limit {
             Some(OutputLimit::Frames(0)) => return Err(unsupported("a frame limit of zero")),
-            Some(OutputLimit::Duration(seconds)) if seconds.num <= 0 => {
+            Some(OutputLimit::Duration(seconds) | OutputLimit::InputDuration(seconds))
+                if seconds.num <= 0 =>
+            {
                 return Err(unsupported("an output duration that is not above zero"));
+            }
+            // It would count from the source's start, not from the seek.
+            Some(OutputLimit::InputDuration(_))
+                if matches!(options.start, Some(OutputStart::Output(_))) =>
+            {
+                return Err(unsupported("an input duration with an output seek"));
             }
             _ => {}
         }
@@ -740,7 +754,9 @@ fn execute<S: Source, W: Write>(
         AudioPlacement::Range(AudioRange {
             start: start.seconds(),
             end: match options.limit {
-                Some(OutputLimit::Duration(seconds)) => Some(AudioEnd::At(seconds)),
+                Some(OutputLimit::Duration(seconds) | OutputLimit::InputDuration(seconds)) => {
+                    Some(AudioEnd::At(seconds))
+                }
                 Some(OutputLimit::Frames(_)) => video_end.map(AudioEnd::FramesBy),
                 None => None,
             },
@@ -1276,6 +1292,14 @@ impl Presented {
         };
         let keep = match limit {
             OutputLimit::Frames(frames) => usize::try_from(frames).unwrap_or(usize::MAX),
+            OutputLimit::InputDuration(length) => {
+                let first = self.times.first().copied().unwrap_or(0);
+                let length = ticks(length, time_base).ok_or_else(overflow)?.round();
+                self.times
+                    .iter()
+                    .take_while(|time| i128::from(**time) - i128::from(first) < length)
+                    .count()
+            }
             OutputLimit::Duration(end) => {
                 // The pinned FFmpeg cuts at `end` rounded to the nearest
                 // tick when the first frame starts at 0, else at `end`.
