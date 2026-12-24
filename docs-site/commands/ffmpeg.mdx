@@ -127,7 +127,7 @@ coreav ffmpeg -i input.mp4 -vn -c:a libmp3lame output.mp4
 
 ### Audio length
 
-Audio from an MP4 file has the length that the file declares, also when its last packet is declared shorter than it decodes to. FFmpeg writes up to one packet more when such a file is fragmented, when its audio starts late, and when its audio is Opus. FLAC frames always stay whole, as in FFmpeg.
+Audio from an MP4 file has the length that the file declares, also when its last packet is declared shorter than it decodes to. FFmpeg writes up to one packet more when such a file is fragmented, when its audio starts late, and when its audio is Opus. CoreAV does too when it writes Opus audio as raw PCM or as PCM in MP4. FLAC frames always stay whole, as in FFmpeg.
 
 ### Seek and trim an encode
 

@@ -387,7 +387,9 @@ fn admit(
             format: decoded_format,
             threads: if wave { 1 } else { command.decoder_threads()? },
             channels: channel_plan.decoder_channels(),
-            trim_last_packet: true,
+            // Opus is qualified with the whole last packet
+            // (docs/design/opus-pcm-eligibility.md).
+            trim_last_packet: codec != Some(coreav_audio::Codec::Opus),
             ..Options::default()
         },
         decoder,

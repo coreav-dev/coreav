@@ -1354,7 +1354,7 @@ before it. CoreAV's edit presents the N samples encoded. A frame decodes to
 
 ### The length of an MP4 source
 
-Every audio output of an MP4 source has the samples that the sample durations
+An audio output of an MP4 source has the samples that the sample durations
 and the edit list declare (ISO/IEC 14496-12 8.6.1.2 and 8.6.6). A last packet
 that lasts less than it decodes to ends early (`Options::trim_last_packet`),
 as the encoder that wrote it asked, whether or not an edit list ends there
@@ -1365,7 +1365,10 @@ too. An encoded output then has no padding in it that was the source's.
   the media edit follows an empty edit. AAC in Matroska has no trimmed end in
   FFmpeg's file; CoreAV writes one.
 - **Opus.** The last sample's duration excludes the padding (Opus in ISOBMFF
-  section 4.3.4). FFmpeg keeps the padding.
+  section 4.3.4). FFmpeg keeps the padding. So does CoreAV's PCM output of an
+  Opus source, raw or in MP4, when no edit list ends earlier: that decode is
+  qualified for complete packets
+  ([opus-pcm-eligibility.md](opus-pcm-eligibility.md)).
 - **FLAC.** A sample's duration is its frame's block size, and FLAC has no
   padding (FLAC in ISOBMFF section 3.3.4). A shorter one contradicts the
   frame, which stays whole, as in FFmpeg.
