@@ -76,7 +76,10 @@ elif name == 'docker':
     assert pathlib.Path(source, 'maturin').stat().st_mode & 0o111
     assert len(mounts) == 2
     assert args[args.index('--workdir') + 1] + ':' + args[args.index('--workdir') + 1] in mounts
-    assert not any('credentials' in m or 'ssh' in m or '.gitconfig' in m for m in mounts)
+    mounted = [pathlib.PurePath(m.split(':')[0]) for m in mounts]
+    assert not any({'.ssh', '.gitconfig', '.git-credentials', 'credentials', 'credentials.toml'} & set(p.parts)
+                   for p in mounted), 'a mount holds credentials'
+    assert pathlib.PurePath(os.environ['SSH_AUTH_SOCK']) not in mounted, 'the SSH agent is mounted'
     assert '/releases/' not in script and 'maturin-action' not in script
     env = {k: v for k, v in os.environ.items() if k.startswith('FAKE_') or k in
            ('HOME', 'PATH', 'REAL_PYTHON')}
@@ -206,6 +209,16 @@ elif name == 'docker':
                 self.assertIn(['target', 'add', target], rustup)
                 self.assertEqual([r['args'] for r in self.events('python3') if r['args'][:2] == ['-m', 'pip']],
                                  [['-m', 'pip', 'install', '--user', 'cffi']])
+
+    def test_only_a_whole_name_in_a_mounted_path_counts_as_credentials(self):
+        for name, refused in (('tmp7y0pussh', False), ('build.sshX1a', False), ('.ssh', True), ('credentials', True)):
+            with self.subTest(name=name):
+                workspace = self.root / name
+                workspace.mkdir()
+                self.env['GITHUB_WORKSPACE'] = str(workspace)
+                result = self.run_installer('build', 'linux-x86_64', *BUILD_ARGS)
+                self.assertEqual(result.returncode != 0, refused, result.stderr)
+                self.assertEqual('a mount holds credentials' in result.stderr, refused, result.stderr)
 
     def test_macos_build_is_native_and_preserves_sdk_defaults_and_overrides(self):
         for custom in (False, True):
