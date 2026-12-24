@@ -5,21 +5,10 @@ use coreav_kernels_hevc::{
     self as kernels, BitDepth, BoundaryStrength, EdgeAxis, EdgeSegment, SaoBand, SaoEdge,
 };
 
-fn transform_boundary(
-    cell: Cell,
-    position: [usize; 2],
-    ctb_log2: u32,
-    horizontal: bool,
-) -> Result<bool> {
-    let size = 1usize
-        .checked_shl(
-            ctb_log2
-                .checked_sub(u32::from(cell.depth()))
-                .ok_or(Error::InvalidData("filter_cu_depth"))?,
-        )
-        .ok_or(Error::InvalidData("filter_cu_depth"))?;
-    let coordinate = if horizontal { position[1] } else { position[0] };
-    Ok(cell.transform_edges() & (1 << usize::from(horizontal)) != 0 || coordinate % size == 0)
+/// Whether the edge of `cell` at `coordinate` bounds a transform block or a coding block.
+fn transform_boundary(cell: Cell, coordinate: usize, ctb_log2: u32, horizontal: bool) -> bool {
+    cell.transform_edges() >> u8::from(horizontal) & 1 != 0
+        || coordinate.trailing_zeros() + u32::from(cell.depth()) >= ctb_log2
 }
 
 fn nearby(first: MotionReference, second: MotionReference) -> bool {
@@ -402,14 +391,22 @@ impl<'a> Filter<'a> {
         if coded == 0 {
             return Ok(());
         }
+        let boundary = if horizontal { y } else { first };
+        if boundary % (1 << log2) == 0 && (horizontal || coded & 1 != 0) {
+            let [x, y] = [if horizontal { left } else { first }, y];
+            let neighbour = if horizontal { [x, y - 1] } else { [x - 1, y] };
+            if !self.across([x, y], neighbour)? {
+                coded &= if horizontal { 0 } else { !1 };
+            }
+        }
         let mut luma = [EdgeSegment::SKIP; 16];
         let mut chroma = [[EdgeSegment::SKIP; 8]; 2];
-        let (mut any_luma, mut any_chroma) = (false, false);
-        let mut across = None;
+        let mut strengths = [0u64; 3];
+        let mut chroma_edges = 0;
         while coded != 0 {
             let index = coded.trailing_zeros() as usize;
             coded &= coded - 1;
-            let (Some(p), Some(q), Some(segment)) = (
+            let (Some(&p), Some(&q), Some(segment)) = (
                 far_cells.get(index * pitch),
                 near_cells.get(index * pitch),
                 luma.get_mut(index),
@@ -417,34 +414,26 @@ impl<'a> Filter<'a> {
                 return Err(missing);
             };
             let x = first + index * 4 * pitch;
-            let position = [x, y];
-            if (if horizontal { y } else { x }) % (1 << log2) == 0 {
-                let permitted = match across {
-                    Some(permitted) => permitted,
-                    None => {
-                        let neighbour = if horizontal { [x, y - 1] } else { [x - 1, y] };
-                        *across.insert(self.across(position, neighbour)?)
-                    }
-                };
-                if !permitted {
-                    continue;
-                }
+            let strength = if !p.has_motion() || !q.has_motion() {
+                BoundaryStrength::Two
+            } else if (p.luma_residual() || q.luma_residual())
+                && transform_boundary(q, if horizontal { y } else { x }, log2, horizontal)
+            {
+                BoundaryStrength::One
+            } else if p.same_motion(q) {
+                BoundaryStrength::Zero
+            } else {
+                strength(p, q, self.references, false)?
+            };
+            if let Some(count) = strengths.get_mut(usize::from(strength.value())) {
+                *count += 1;
             }
-            let residual = p.luma_residual() || q.luma_residual();
-            let transform = residual && transform_boundary(*q, position, log2, horizontal)?;
-            let strength = strength(*p, *q, self.references, transform)?;
-            *counts
-                .boundary_strengths
-                .get_mut(usize::from(strength.value()))
-                .ok_or(Error::InvalidData("filter_boundary_strength"))? += 1;
             if strength == BoundaryStrength::Zero {
                 continue;
             }
             let qp = (i32::from(q.qp()) + i32::from(p.qp()) + 1) >> 1;
             let protected = [p.protected(), q.protected()];
             *segment = EdgeSegment::luma(self.depth, qp, ctu.offsets, strength, protected)?;
-            any_luma = true;
-            counts.deblock_edges[0] += 1;
             if !chroma_row || strength != BoundaryStrength::Two {
                 continue;
             }
@@ -462,10 +451,15 @@ impl<'a> Filter<'a> {
                     .ok_or(Error::InvalidData("filter_component"))? =
                     EdgeSegment::chroma(self.depth, qp + offset, ctu.offsets[1], protected)?;
             }
-            any_chroma = true;
-            counts.deblock_edges[1] += 1;
-            counts.deblock_edges[2] += 1;
+            chroma_edges += 1;
         }
+        let [_, one, two] = strengths;
+        add(&mut counts.boundary_strengths, strengths);
+        add(
+            &mut counts.deblock_edges,
+            [one + two, chroma_edges, chroma_edges],
+        );
+        let (any_luma, any_chroma) = (one + two != 0, chroma_edges != 0);
         let missing = Error::InvalidData("deblock_sample");
         let [plane, cb, cr] = planes;
         if any_luma {
@@ -1629,12 +1623,12 @@ mod tests {
             strength(p, q, Some(&references), true)?,
             BoundaryStrength::One
         );
-        assert!(!transform_boundary(q, [8, 4], 5, false)?);
-        assert!(transform_boundary(q, [16, 4], 5, false)?);
-        assert!(transform_boundary(q, [4, 16], 5, true)?);
+        assert!(!transform_boundary(q, 8, 5, false));
+        assert!(transform_boundary(q, 16, 5, false));
+        assert!(transform_boundary(q, 16, 5, true));
         q.set_transform_edges(1);
-        assert!(transform_boundary(q, [8, 4], 5, false)?);
-        assert!(!transform_boundary(q, [8, 4], 5, true)?);
+        assert!(transform_boundary(q, 8, 5, false));
+        assert!(!transform_boundary(q, 4, 5, true));
         Ok(())
     }
 
