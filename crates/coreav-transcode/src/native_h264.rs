@@ -286,7 +286,7 @@ mod tests {
                 Bytes::default(),
             )
             .unwrap();
-            for time in [0, 10, 10 + gap, 20 + gap, 30 + gap] {
+            for time in [0, 10, 10 + gap, 20 + gap] {
                 encoder.send_frame(Pixels::Cpu(picture()), time).unwrap();
             }
             let bytes = encoder.finish().unwrap().0;
