@@ -555,7 +555,14 @@ pub(super) fn probe<S: Source>(
         priming.push(skip);
         shifts.push(dts_shift(movie, track, &mut *source, limits));
         steps.push(head.steps.first().copied());
-        let info = video_info(track, &head, &mut *source);
+        let mut info = video_info(track, &head, &mut *source);
+        // A `fiel` box, applied below, overrules the pictures.
+        let boxed = meta.field_orders.get(i).copied().flatten();
+        if let Some(info) = info.as_mut().filter(|_| boxed.is_none()) {
+            if track.description.codec == Codec::H264 && info.field_order.is_none() {
+                info.field_order = first_field_order(movie, track, &head, &mut *source, limits);
+            }
+        }
         if track.kind == TrackKind::Video {
             let mut intervals = head.decode_times.windows(2).map(|pair| {
                 pair.first()
@@ -1407,6 +1414,60 @@ pub(super) fn video_info<S: Source>(
         }
         _ => None,
     }
+}
+
+/// Most bytes of a sample read for its field order.
+const FIELD_ORDER_BYTES: u32 = 1 << 16;
+
+/// The field order of an H.264 track whose sequence parameter set allows
+/// field coding, from the first sample `ffprobe` decodes.
+fn first_field_order<S: Source>(
+    movie: &Movie,
+    track: &Track,
+    head: &Head,
+    source: &mut S,
+    limits: &Limits,
+) -> Option<&'static str> {
+    let record = track.description.codec_config.as_ref()?;
+    let (offset, size) = first_decoded(movie, track, source, limits).or(head.first)?;
+    let mut sample = vec![0u8; usize::try_from(size.min(FIELD_ORDER_BYTES)).ok()?];
+    source.read_exact_at(offset, &mut sample).ok()?;
+    // A sample cut short may hold the other field too.
+    let lone_fields = track.sample_count == 0 && size <= FIELD_ORDER_BYTES;
+    super::ts::params::avc_field_order(&record.data, &sample, lone_fields)
+}
+
+/// Where the first sample `ffprobe` decodes is, and its size, when the
+/// edit list starts past the beginning of the media: the sync sample at or
+/// before the first one that lasts past the first media edit's start, or
+/// before the end of the track when none does. Whatever the edit's rate
+/// and the edits after it, and only for samples in the movie box (found
+/// black box).
+fn first_decoded<S: Source>(
+    movie: &Movie,
+    track: &Track,
+    source: &mut S,
+    limits: &Limits,
+) -> Option<(u64, u32)> {
+    let start = track.edits.iter().find(|e| e.media_time >= 0)?.media_time;
+    if start == 0 || track.sample_count == 0 {
+        return None;
+    }
+    let mut budget = Budget::new(limits);
+    let packets = movie
+        .packets(track.index, &mut *source, limits, &mut budget)
+        .ok()?;
+    let mut sync = None;
+    for packet in packets {
+        let packet = signed_offsets(track, packet.ok()?);
+        if packet.keyframe {
+            sync = Some((packet.offset, packet.size));
+        }
+        if packet.cts.saturating_add(i64::from(packet.duration)) > start {
+            break;
+        }
+    }
+    sync
 }
 
 /// The bit rate of an E-AC-3 track's first syncframe, which `ffprobe`
