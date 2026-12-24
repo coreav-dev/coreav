@@ -8,7 +8,7 @@ use std::process::ExitCode;
 
 use coreav_cli::error::Failure;
 use coreav_cli::fallback::{NotNative, Tool};
-use coreav_cli::ffprobe::args::{Container, Options};
+use coreav_cli::ffprobe::args::Options;
 use coreav_cli::ffprobe::{self, Reach};
 use coreav_cli::strict_safe::StrictSafe;
 use coreav_isobmff::{BoxHeader, Error, Limits, MAX_HEADER_LEN, Parsed, Source, parse_box_header};
@@ -401,7 +401,7 @@ fn render<S: Source>(
         &mut checked,
         size,
         name,
-        Some(Container::Isobmff),
+        options.force,
         &limits,
         reach,
         !options.sections,

@@ -423,6 +423,27 @@ fn probe_with_reach<'a, S: Source + 'a>(
     purpose: Purpose,
     reach: Reach,
 ) -> Result<Probed<'a>, Failure> {
+    let mut probed = read(source, size, name, force, limits, purpose, reach)?;
+    // `ffprobe` scores only a format it had to recognise.
+    if force.is_some() {
+        for (key, value) in &mut probed.report.format {
+            if *key == "probe_score" {
+                *value = Value::Int(0);
+            }
+        }
+    }
+    Ok(probed)
+}
+
+fn read<'a, S: Source + 'a>(
+    source: &'a mut S,
+    size: u64,
+    name: &str,
+    force: Option<args::Container>,
+    limits: &coreav_isobmff::Limits,
+    purpose: Purpose,
+    reach: Reach,
+) -> Result<Probed<'a>, Failure> {
     let mut buffered = coreav_isobmff::BufferedSource::new(source);
     if let Some(probed) = audio::probe(&mut buffered, size, name, force, limits, purpose)? {
         return Ok(probed);

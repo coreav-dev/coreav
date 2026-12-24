@@ -45,6 +45,7 @@ SECTIONS = (
     ('-v', 'quiet', '-of', 'csv=p=0', '-show_entries', 'format=duration'),
     ('-v', 'error', '-select_streams', 'v:0', '-of', 'default=nw=1',
      '-show_entries', 'stream=width,height,pix_fmt,r_frame_rate:format=size,bit_rate'),
+    ('-v', 'error', '-f', 'mov,mp4,m4a,3gp,3g2,mj2', '-of', 'json', '-show_format'),
     ('-v', 'error', '-pretty', '-of', 'flat', '-show_format', '-show_streams', '-show_error'),
 )
 SUMMARIES = ((), ('-v', 'warning'))
@@ -425,6 +426,15 @@ def check(coreav, oracle, root):
     if (failed.returncode, failed.stdout, failed.stderr) != (
             3, b'', b'coreav ffprobe: could not read standard input\n'):
         raise CheckFailure('input-read-failure')
+    for name, forced in (('faststart.mp4', 'mov,mp4,m4a,3gp,3g2,mj2'),
+                         ('matroska.mkv', 'matroska,webm'), ('transport.ts', 'mpegts')):
+        for options in ((), ('-f', forced)):
+            command = ['-v', 'error', '-of', 'json', '-show_format', *options, '-i', root / name]
+            reference = run([oracle.ffprobe, '-hide_banner', *command])
+            result = run([coreav, 'ffprobe', *command], env=env)
+            if reference.returncode or reference.stderr or result.returncode or result.stderr \
+                    or result.stdout != reference.stdout:
+                raise CheckFailure('local-file-regression')
     local = root / 'faststart.mp4'
     reference = run([oracle.ffprobe, '-hide_banner', *args, '-i', local])
     result = run([coreav, 'ffprobe', *args, '-i', local], env=env)
