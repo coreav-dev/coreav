@@ -115,6 +115,7 @@ impl Frame<'_> {
                 x_p,
                 y_p,
                 pass,
+                MI_SIZE,
                 filter_size,
                 plane > 0,
                 strength,

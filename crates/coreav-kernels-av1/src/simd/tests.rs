@@ -447,11 +447,17 @@ fn deblock<P: Pixel>(random: &mut Random, bit_depth: BitDepth) {
     let size = random.pick(&[FilterSize::Four, FilterSize::Eight, FilterSize::Sixteen]);
     let pass = random.pick(&[Pass::Vertical, Pass::Horizontal]);
     let chroma = random.next() & 1 == 0;
-    let (x, y) = (random.range(7, 9) as usize, random.range(7, 9) as usize);
-    let (width, height) = (
-        x + random.range(7, 9) as usize,
-        y + random.range(7, 9) as usize,
+    let lines = 4 * random.range(1, 11) as usize;
+    let across = random.range(7, 9) as usize;
+    let along = random.range(0, 3) as usize;
+    let (long, wide) = (
+        along + lines + random.range(0, 3) as usize,
+        across + random.range(7, 9) as usize,
     );
+    let (x, y, width, height) = match pass {
+        Pass::Vertical => (across, along, wide, long),
+        Pass::Horizontal => (along, across, long, wide),
+    };
     let stride = width + random.range(0, 3) as usize;
     let mut data = random.samples::<P>(stride * height, bit_depth);
     // Samples close to each other, on which the wide filters run, a step at
@@ -478,11 +484,15 @@ fn deblock<P: Pixel>(random: &mut Random, bit_depth: BitDepth) {
         blimit: any(random),
         thresh: random.pick(&[0, 1, 3, 255]),
     };
-    let context = format!("{size:?} {pass:?} chroma {chroma} {strength:?} {bit_depth:?}");
+    let context =
+        format!("{lines} lines {size:?} {pass:?} chroma {chroma} {strength:?} {bit_depth:?}");
     same(&context, || {
         let mut data = data.clone();
         let mut plane = PlaneMut::new(&mut data, stride, width, height).unwrap();
-        loop_filter_edge(&mut plane, x, y, pass, size, chroma, strength, bit_depth).unwrap();
+        loop_filter_edge(
+            &mut plane, x, y, pass, lines, size, chroma, strength, bit_depth,
+        )
+        .unwrap();
         data
     });
 }
