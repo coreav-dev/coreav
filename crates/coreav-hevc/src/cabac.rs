@@ -268,6 +268,10 @@ impl<'a, 'b> Cabac<'a, 'b> {
     }
 
     pub(crate) fn decision(&mut self, context: &mut Context) -> Result<bool> {
+        #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+        if let Some(bmi) = self.bmi {
+            return self.decide(bmi, context);
+        }
         self.decide(Portable, context)
     }
 
