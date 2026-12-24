@@ -1067,14 +1067,7 @@ fn encode_with(
         ));
     }
     if let Some(started) = started.as_mut().filter(|_| !past && !held.is_empty()) {
-        let frame = 4 * u64::from(started.channels);
-        let count = u64::try_from(held.len()).unwrap_or(u64::MAX) / frame;
-        started.sent.fetch_add(count, Ordering::SeqCst);
-        let held = match started.order {
-            Some(order) => reordered(&held, order),
-            None => held,
-        };
-        started.process.enqueue(held).map_err(Error::Encode)?;
+        started.send(&held, encode).map_err(Error::Encode)?;
     }
     let Some(started) = started.filter(|s| s.sent.load(Ordering::SeqCst) > 0) else {
         return Err(Error::NoAudioSamples);
@@ -1684,6 +1677,25 @@ struct Started {
     capture: Option<CaptureStarted>,
 }
 
+impl Started {
+    /// Sends decoded samples, whole for every channel, to the encoder.
+    fn send(&mut self, samples: &[u8], encode: &Encode<'_>) -> Result<(), coreav_decode::Error> {
+        let frame = 4 * u64::from(self.channels);
+        let count = u64::try_from(samples.len()).unwrap_or(u64::MAX) / frame;
+        // Counted before the encoder can answer: its output is checked
+        // against the samples sent.
+        self.sent.fetch_add(count, Ordering::SeqCst);
+        let samples = match self.order {
+            Some(order) => reordered(samples, order),
+            None => samples.to_vec(),
+        };
+        self.process.enqueue(match encode {
+            Encode::Aac(..) | Encode::Mp3(..) => bounded(samples),
+            Encode::Opus(_) => samples,
+        })
+    }
+}
+
 #[cfg(feature = "input-capture")]
 struct CaptureStarted {
     pending: crate::capture::Pending,
@@ -2047,19 +2059,8 @@ impl coreav_audio::Sink for Feed<'_> {
             }
         }
         let bytes = usize::try_from(count * frame).unwrap_or(usize::MAX);
-        // Counted before the encoder can answer: its output is checked
-        // against the samples sent.
-        started.sent.fetch_add(count, Ordering::SeqCst);
         let samples = samples.get(..bytes).unwrap_or(samples);
-        let samples = match started.order {
-            Some(order) => reordered(samples, order),
-            None => samples.to_vec(),
-        };
-        let samples = match self.encode {
-            Encode::Aac(..) | Encode::Mp3(..) => bounded(samples),
-            Encode::Opus(_) => samples,
-        };
-        match started.process.enqueue(samples) {
+        match started.send(samples, self.encode) {
             Ok(()) => Ok(()),
             Err(e) => Err(self.stop(Error::Encode(e))),
         }
@@ -2868,6 +2869,65 @@ mod tests {
             floats(&[4096.0, -4096.0, 4096.0, -4096.0])
         );
         assert_eq!(bounded(floats(&[f32::NAN])), floats(&[f32::NAN]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn samples_held_to_the_end_stay_within_the_bound() {
+        use coreav_audio::Sink as _;
+        let (dir, script) = ffmpeg_stand_in("held-bound", r#"cat > "$(dirname "$0")/stdin.f32""#);
+        let settings = AacAudio {
+            stream: None,
+            bitrate: None,
+            #[cfg(feature = "input-capture")]
+            input_capture: None,
+        };
+        let output = OutputFormat {
+            sample_rate: 48_000,
+            channels: 1,
+            channel_mask: 4,
+            format: SampleFormat::F32,
+        };
+        let samples = 8192.0f32.to_le_bytes().repeat(1100);
+        let _ = encode_with(
+            |_, feed| {
+                feed.start(&output).map_err(Error::Audio)?;
+                feed.write(&samples).map_err(Error::Audio)?;
+                Ok((
+                    coreav_audio::Summary {
+                        stream_index: 0,
+                        stream: coreav_audio::StreamFormat {
+                            codec: coreav_audio::Codec::Flac,
+                            sample_rate: 48_000,
+                            channels: 1,
+                            bits_per_sample: None,
+                        },
+                        output,
+                        packets: 1,
+                        samples: 1100,
+                        timeline: coreav_audio::Timeline::default(),
+                        warnings: Vec::new(),
+                    },
+                    0,
+                ))
+            },
+            &Encode::Aac(&settings, script),
+            Some(AudioRange {
+                start: Rational::from_int(0),
+                end: Some(AudioEnd::FramesBy(Rational::new(1, 40).unwrap())),
+            }),
+            &coreav_audio::Limits::default(),
+            None,
+            Instant::now() + Duration::from_secs(5),
+            &dir.join("out.mp4"),
+            1 << 20,
+        );
+        let captured = std::fs::read(dir.join("stdin.f32")).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(captured.len(), 1100 * 4);
+        let sample = |i: usize| f32::from_le_bytes(captured[4 * i..4 * i + 4].try_into().unwrap());
+        assert_eq!(sample(1023), 4096.0);
+        assert_eq!(sample(1024), 4096.0);
     }
 
     #[test]
