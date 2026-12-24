@@ -41,7 +41,10 @@ pub(crate) fn decode(
     keyframes_only: bool,
     stream: &StreamConfig,
 ) -> Result<Vec<(i64, Frame)>, String> {
-    let backend = NativeAv1::with_options(NativeOptions { keyframes_only });
+    let backend = NativeAv1::with_options(NativeOptions {
+        keyframes_only,
+        ..NativeOptions::default()
+    });
     let limits = Limits {
         max_decoded_bytes: u64::MAX,
         ..Limits::default()

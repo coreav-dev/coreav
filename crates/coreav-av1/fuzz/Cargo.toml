@@ -23,5 +23,12 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "threads"
+path = "fuzz_targets/threads.rs"
+test = false
+doc = false
+bench = false
+
 [lints.rust]
 unsafe_code = "forbid"

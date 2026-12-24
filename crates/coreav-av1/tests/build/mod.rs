@@ -23,7 +23,13 @@ pub(crate) fn payload(fields: &[(u32, u32)]) -> Vec<u8> {
 
 /// An OBU of `obu_type` with a size field.
 pub(crate) fn obu(obu_type: u8, payload: &[u8]) -> Vec<u8> {
-    let mut out = vec![obu_type << 3 | 0b010, u8::try_from(payload.len()).unwrap()];
+    let mut out = vec![obu_type << 3 | 0b010];
+    let mut size = payload.len();
+    while size > 0x7f {
+        out.push(0x80 | (size & 0x7f) as u8);
+        size >>= 7;
+    }
+    out.push(size as u8);
     out.extend_from_slice(payload);
     out
 }

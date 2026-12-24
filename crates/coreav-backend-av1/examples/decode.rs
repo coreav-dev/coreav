@@ -2,14 +2,16 @@
 //! for `scripts/av1_corpus_speed.py`.
 //!
 //! ```text
-//! cargo run --release -p coreav-backend-av1 --example decode -- STREAM.ivf
+//! cargo run --release -p coreav-backend-av1 --example decode -- [--threads N] STREAM.ivf
 //! ```
+//!
+//! `--threads` decodes up to N frames at once (default 1).
 
 use std::process::ExitCode;
 
 use coreav_av1::{Limits, Obu, Parser};
 
-fn decode(data: &[u8]) -> Result<usize, String> {
+fn decode(data: &[u8], threads: usize) -> Result<usize, String> {
     let short = "the IVF file is cut short";
     if data.get(..4) != Some(b"DKIF") {
         return Err("not an IVF file".into());
@@ -24,7 +26,8 @@ fn decode(data: &[u8]) -> Result<usize, String> {
         max_pixels: 1 << 32,
         max_frame_bytes: u64::MAX,
         max_memory_bytes: u64::MAX,
-    });
+    })
+    .with_threads(threads);
     let mut shown = 0;
     while !rest.is_empty() {
         let size = rest.first_chunk::<4>().ok_or(short)?;
@@ -41,17 +44,24 @@ fn decode(data: &[u8]) -> Result<usize, String> {
         }
         rest = rest.get(end..).unwrap_or_default();
     }
+    parser.finish().map_err(|e| e.to_string())?;
     Ok(shown)
 }
 
 fn main() -> ExitCode {
-    let Some(path) = std::env::args_os().nth(1) else {
-        eprintln!("usage: decode STREAM.ivf");
+    let mut args: Vec<_> = std::env::args_os().skip(1).collect();
+    let mut threads = Some(1);
+    if args.first().is_some_and(|a| a == "--threads") && args.len() == 3 {
+        threads = args.get(1).and_then(|n| n.to_str()?.parse().ok());
+        args.drain(..2);
+    }
+    let (Some(threads), [path]) = (threads, args.as_slice()) else {
+        eprintln!("usage: decode [--threads N] STREAM.ivf");
         return ExitCode::from(2);
     };
     let result = std::fs::read(path)
         .map_err(|e| e.to_string())
-        .and_then(|data| decode(&data));
+        .and_then(|data| decode(&data, threads));
     match result {
         Ok(shown) => {
             println!("{shown}");
