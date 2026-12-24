@@ -1810,6 +1810,7 @@ impl Walker<'_, '_, '_> {
             .ok_or(Error::InvalidData("intra_sample_address"))?;
         if let Some(mode) = block.mode {
             self.references(&block)?;
+            self.references(&block)?;
             kernels::predict_intra(
                 IntraPrediction {
                     depth: self.frame.depth,
