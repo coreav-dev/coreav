@@ -1533,7 +1533,7 @@ fn cold_layout_receipt_uses_the_original_typed_allowance() -> Result<()> {
         core::mem::size_of::<Slots>()
     );
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    assert_eq!(decoder.fixed_memory()?, 634272);
+    assert_eq!(decoder.fixed_memory()?, 634224);
     Ok(())
 }
 

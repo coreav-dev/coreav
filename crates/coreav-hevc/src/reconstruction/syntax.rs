@@ -14,7 +14,7 @@ use crate::{
 use core::ops::Range;
 use coreav_kernels_hevc::{
     self as kernels, Block, BlockMut, BlockSize, Component, IntraMode, IntraPrediction,
-    InverseTransform, Reconstruction,
+    IntraReferences, InverseTransform, Reconstruction,
 };
 
 #[derive(Clone, Copy)]
@@ -237,6 +237,26 @@ fn bypass_bits(cabac: &mut impl Bins, width: u32) -> Result<u32> {
         value = (value << 1) | u32::from(cabac.bypass()?);
     }
     Ok(value)
+}
+
+/// Passes each longest run of cells in `0..count` that are all available or all missing.
+#[inline]
+fn for_runs(
+    count: usize,
+    available: impl Fn(usize) -> bool,
+    mut each: impl FnMut(Range<usize>, bool) -> Result<()>,
+) -> Result<()> {
+    let mut start = 0;
+    while start < count {
+        let state = available(start);
+        let mut end = start + 1;
+        while end < count && available(end) == state {
+            end += 1;
+        }
+        each(start..end, state)?;
+        start = end;
+    }
+    Ok(())
 }
 
 fn partition(
@@ -1621,35 +1641,15 @@ impl Walker<'_, '_, '_> {
         Ok(())
     }
 
-    fn references(&mut self, block: &ReconstructionBlock) -> Result<()> {
-        let mut references = core::mem::take(&mut self.frame.scratch.references);
-        let gathered = self.gather_references(block, &mut references);
-        self.frame.scratch.references = references;
-        gathered
-    }
-
-    fn gather_references(
-        &self,
-        block: &ReconstructionBlock,
-        references: &mut [Option<u16>],
-    ) -> Result<()> {
+    /// Gathers the references of an intra block (8.4.4.2.2), one run of cells at a time.
+    fn references(&self, block: &ReconstructionBlock) -> Result<IntraReferences> {
         let side = block.area.side();
         let (x, y) = (block.area.x, block.area.y);
-        let scale = if block.component == 0 { 1 } else { 2 };
+        let chroma = u32::from(block.component != 0);
         let info = self.frame.info;
-        let width = info.width as usize / scale;
+        let width = info.width as usize >> chroma;
         let columns = info.width as usize / 4;
-        let unit = 4 / scale;
-        let references = references
-            .get_mut(..4 * side + 1)
-            .ok_or(Error::InvalidData("intra_reference_count"))?;
-        references.fill(None);
-        let (below, rest) = references
-            .split_at_mut_checked(2 * side)
-            .ok_or(Error::InvalidData("intra_reference_count"))?;
-        let (corner, above) = rest
-            .split_first_mut()
-            .ok_or(Error::InvalidData("intra_reference_count"))?;
+        let unit = 2 - chroma;
         let ctb_log2 = self.input.sps.ctb_log2;
         let start = self
             .location
@@ -1659,11 +1659,13 @@ impl Walker<'_, '_, '_> {
         let [tile_width, tile_height] = self.location.tile_size;
         let right = right.min(start[0] + ((tile_width as usize) << ctb_log2));
         let bottom = bottom.min(start[1] + ((tile_height as usize) << ctb_log2));
-        let (luma_x, luma_y) = (x * scale, y * scale);
+        let (luma_x, luma_y) = (x << chroma, y << chroma);
         let column = (luma_x > start[0]).then(|| luma_x - 1);
         let line = (luma_y > start[1]).then(|| luma_y - 1);
-        let units =
-            |from: usize, end: usize| end.saturating_sub(from).min(2 * side * scale).div_ceil(4);
+        let inside = |from: usize, end: usize| {
+            ((end.saturating_sub(from) + chroma as usize) >> chroma).min(2 * side)
+        };
+        let units = |samples: usize| (samples + (1 << unit) - 1) >> unit;
         let cells = |x: usize, y: usize| {
             y.checked_sub(self.rows.origin)
                 .and_then(|y| self.frame.cells.get(y / 4 * columns + x / 4..))
@@ -1675,50 +1677,59 @@ impl Walker<'_, '_, '_> {
         };
         let mask = 1 << block.component;
         let constrained = self.input.pps.constrained_intra;
-        let available = |cell: &Cell| {
-            cell.has_samples(self.slice, mask) && (!constrained || cell.mode().is_some())
+        let available = |cell: Option<&Cell>| {
+            cell.is_some_and(|cell| {
+                cell.has_samples(self.slice, mask) && (!constrained || cell.mode().is_some())
+            })
         };
+        let mut references = IntraReferences::new(self.frame.depth);
         if let Some(column) = column {
-            let cells = cells(column, luma_y)?.iter().step_by(columns);
-            let mut rows = samples(x - 1, y)?.iter().step_by(width);
-            for (values, cell) in below
-                .rchunks_mut(unit)
-                .zip(cells)
-                .take(units(luma_y, bottom))
-            {
-                let rows = rows.by_ref().take(unit);
-                if available(cell) {
-                    for (value, sample) in values.iter_mut().rev().zip(rows) {
-                        *value = Some(*sample);
-                    }
+            let cells = cells(column, luma_y)?;
+            let rows = samples(x - 1, y)?;
+            let inside = inside(luma_y, bottom);
+            let count = units(inside);
+            references.missing(2 * side - inside)?;
+            let below = |cell: usize| available(cells.get((count - 1 - cell) * columns));
+            for_runs(count, below, |run, available| {
+                let top = (count - run.end) << unit;
+                let length = inside.min((count - run.start) << unit) - top;
+                if available {
+                    let rows = rows.get(top * width..).unwrap_or_default();
+                    references.column(rows, width, length)?;
                 } else {
-                    rows.for_each(drop);
+                    references.missing(length)?;
                 }
-            }
+                Ok(())
+            })?;
+        } else {
+            references.missing(2 * side)?;
         }
-        if let (Some(column), Some(line)) = (column, line) {
-            if cells(column, line)?.first().is_some_and(available) {
-                *corner = samples(x - 1, y - 1)?.first().copied();
+        match (column, line) {
+            (Some(column), Some(line)) if available(cells(column, line)?.first()) => {
+                let corner = samples(x - 1, y - 1)?.get(..1).unwrap_or_default();
+                references.row(corner)?;
             }
+            _ => references.missing(1)?,
         }
         if let Some(line) = line {
             let cells = cells(luma_x, line)?;
-            let cells = cells.get(..units(luma_x, right)).unwrap_or(cells);
             let row = samples(x, y - 1)?;
-            let row = row.get(..width - x).unwrap_or(row);
-            let mut from = 0;
-            for run in cells.chunk_by(|a, b| available(a) == available(b)) {
-                let end = from + run.len() * unit;
-                if run.first().is_some_and(available) {
-                    let values = above.iter_mut().zip(row).take(end).skip(from);
-                    for (value, sample) in values {
-                        *value = Some(*sample);
-                    }
+            let inside = inside(luma_x, right);
+            let above = |cell: usize| available(cells.get(cell));
+            for_runs(units(inside), above, |run, available| {
+                let samples = run.start << unit..inside.min(run.end << unit);
+                if available {
+                    references.row(row.get(samples).unwrap_or_default())?;
+                } else {
+                    references.missing(samples.len())?;
                 }
-                from = end;
-            }
+                Ok(())
+            })?;
+            references.missing(2 * side - inside)?;
+        } else {
+            references.missing(2 * side)?;
         }
-        Ok(())
+        Ok(references)
     }
 
     fn mark(&mut self, luma_area: Area, mask: u8) -> Result<()> {
@@ -1809,7 +1820,7 @@ impl Walker<'_, '_, '_> {
             .checked_sub(origin)
             .ok_or(Error::InvalidData("intra_sample_address"))?;
         if let Some(mode) = block.mode {
-            self.references(&block)?;
+            let references = self.references(&block)?;
             kernels::predict_intra(
                 IntraPrediction {
                     depth: self.frame.depth,
@@ -1817,7 +1828,7 @@ impl Walker<'_, '_, '_> {
                     mode,
                     strong_smoothing: self.input.sps.strong_smoothing,
                 },
-                &self.frame.scratch.references,
+                &references,
                 BlockMut::new(
                     self.frame
                         .planes
@@ -2952,7 +2963,7 @@ mod tests {
                 coded: false,
                 bypass: false,
             };
-            Walker {
+            let expected = Walker {
                 frame: &mut serial,
                 input: &input,
                 location: fixture.layout.at_raster(5)?,
@@ -2975,8 +2986,7 @@ mod tests {
                 },
                 lists: Default::default(),
             };
-            walker.references(&block())?;
-            assert_eq!(walker.frame.scratch.references, serial.scratch.references);
+            assert_eq!(walker.references(&block())?, expected);
             assert_eq!(walker.cell(16, 32)?.slice(), 1);
             walker.protect(Area {
                 x: 16,
@@ -3496,6 +3506,19 @@ mod tests {
         Ok(())
     }
 
+    /// Fills in missing references as 8.4.4.2.2 describes.
+    fn substituted(references: &[Option<u16>], depth: u32) -> Vec<u16> {
+        let first = references.iter().flatten().next();
+        let mut previous = first.copied().unwrap_or(1 << (depth - 1));
+        references
+            .iter()
+            .map(|reference| {
+                previous = reference.unwrap_or(previous);
+                previous
+            })
+            .collect()
+    }
+
     #[test]
     fn intra_reference_cells_preserve_each_sample_at_partial_picture_edges() -> Result<()> {
         for depth in [8, 10] {
@@ -3520,7 +3543,6 @@ mod tests {
                     cell.set_reconstructed(7);
                     cell.set_mode(Some(IntraMode::new(1)?));
                 }
-                frame.scratch.references.fill(Some(u16::MAX));
                 let planes = frame.planes.clone();
                 let origin = if component == 0 { 12 } else { 4 };
                 let coordinates = (origin..origin + 8)
@@ -3528,7 +3550,7 @@ mod tests {
                     .map(|y| (origin - 1, y))
                     .chain(core::iter::once((origin - 1, origin - 1)))
                     .chain((origin..origin + 8).map(|x| (x, origin - 1)));
-                let mut expected = frame.scratch.references.clone();
+                let mut expected = [None; 17];
                 for (index, (x, y)) in coordinates.enumerate() {
                     expected[index] = if x * scale < 18 && y * scale < 18 {
                         Some(planes[component][y * (18 / scale) + x])
@@ -3536,7 +3558,7 @@ mod tests {
                         None
                     };
                 }
-                let mut walker = Walker {
+                let walker = Walker {
                     frame: &mut frame,
                     input: &input,
                     location: fixture.layout.at_raster(0)?,
@@ -3545,7 +3567,7 @@ mod tests {
                     rows: super::super::rows::SampleRows::full(),
                     lists: Default::default(),
                 };
-                walker.references(&ReconstructionBlock {
+                let references = walker.references(&ReconstructionBlock {
                     area: Area {
                         x: origin,
                         y: origin,
@@ -3556,7 +3578,7 @@ mod tests {
                     coded: false,
                     bypass: false,
                 })?;
-                assert_eq!(walker.frame.scratch.references, expected);
+                assert_eq!(references.samples(), substituted(&expected, depth));
                 assert_eq!(walker.frame.planes, planes);
             }
         }
@@ -3619,8 +3641,7 @@ mod tests {
                                 walker.location = fixture.layout.at_raster(
                                     ((origin * scale / 16) * 2 + origin * scale / 16) as u32,
                                 )?;
-                                walker.frame.scratch.references.fill(Some(u16::MAX));
-                                let mut expected = walker.frame.scratch.references.clone();
+                                let mut expected = vec![None; 4 * side + 1];
                                 let coordinates = (origin..origin + 2 * side)
                                     .rev()
                                     .map(|y| (origin.checked_sub(1), Some(y)))
@@ -3649,7 +3670,7 @@ mod tests {
                                         None
                                     };
                                 }
-                                walker.references(&ReconstructionBlock {
+                                let references = walker.references(&ReconstructionBlock {
                                     area: Area {
                                         x: origin,
                                         y: origin,
@@ -3660,7 +3681,7 @@ mod tests {
                                     coded: false,
                                     bypass: false,
                                 })?;
-                                assert_eq!(walker.frame.scratch.references, expected);
+                                assert_eq!(references.samples(), substituted(&expected, depth));
                                 assert_eq!(walker.frame.planes, planes);
                             }
                         }
@@ -3682,7 +3703,7 @@ mod tests {
                 for plane in &mut frame.planes {
                     plane.fill(42);
                 }
-                let mut walker = Walker {
+                let walker = Walker {
                     rows: crate::reconstruction::rows::SampleRows::full(),
                     frame: &mut frame,
                     input: &input,
@@ -3702,7 +3723,7 @@ mod tests {
                     vector: kernels::MotionVector { x: 0, y: 0 },
                 })));
                 assert!(walker.neighbour(Some(3), Some(4))?.is_some());
-                walker.references(&ReconstructionBlock {
+                let references = walker.references(&ReconstructionBlock {
                     area: Area {
                         x: 4,
                         y: 4,
@@ -3714,11 +3735,11 @@ mod tests {
                     bypass: false,
                 })?;
                 assert_eq!(
-                    walker.frame.scratch.references.get(4),
+                    references.samples().get(4),
                     Some(&if !constrained && reconstructed != 0 {
-                        Some(42)
+                        42
                     } else {
-                        None
+                        128
                     })
                 );
             }

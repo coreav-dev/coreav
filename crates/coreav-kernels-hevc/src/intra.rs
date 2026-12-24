@@ -1,4 +1,4 @@
-use crate::{BitDepth, BlockMut, BlockSize, Component, Error, IntraMode};
+use crate::{BitDepth, BlockMut, Component, Error, IntraMode};
 
 /// Main/Main10 intra prediction controls, after syntax and chroma derivation.
 #[derive(Clone, Copy, Debug)]
@@ -67,65 +67,155 @@ fn angular_ref<T: Copy>(p: &[T], corner: i32, mode: u8, index: i32) -> Result<T,
     get(p, usize::try_from(offset).map_err(|_| Error::Buffer)?)
 }
 
-/// Predicts a square block using H.265 8.4.4.2, including substitution and filtering.
+/// The references of one block, complete after every run is appended (H.265 8.4.4.2.2).
 ///
-/// The first `4*N+1` references are ordered from `p[-1][2*N-1]` up the left
-/// edge to `p[-1][-1]`, then right to `p[2*N-1][-1]`. `None` means unavailable
-/// according to the caller's coding-order, slice, tile and constrained-intra rules.
+/// A block of side `N` has `4*N+1` references, ordered from `p[-1][2*N-1]` up the left edge to
+/// `p[-1][-1]`, then right to `p[2*N-1][-1]`. The caller appends them in that order as available
+/// and missing runs, according to its coding-order, slice, tile and constrained-intra rules.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IntraReferences {
+    samples: References,
+    len: usize,
+    previous: u16,
+    found: bool,
+}
+
+impl IntraReferences {
+    /// No references yet, for a component of this depth.
+    #[inline]
+    pub fn new(depth: BitDepth) -> Self {
+        Self {
+            samples: [0; crate::REFERENCE_SAMPLES],
+            len: 0,
+            previous: 1 << (depth.bits() - 1),
+            found: false,
+        }
+    }
+
+    /// The references so far, with missing ones substituted.
+    #[inline]
+    pub fn samples(&self) -> &[u16] {
+        self.samples.get(..self.len).unwrap_or(&self.samples)
+    }
+
+    /// Appends `count` missing references.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Buffer`] if the largest block has fewer references.
+    #[inline]
+    pub fn missing(&mut self, count: usize) -> Result<(), Error> {
+        let previous = self.previous;
+        self.append(count)?.fill(previous);
+        Ok(())
+    }
+
+    /// Appends available references in order.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Buffer`] if the largest block has fewer references.
+    #[inline]
+    pub fn row(&mut self, row: &[u16]) -> Result<(), Error> {
+        let start = self.len;
+        self.append(row.len())?.copy_from_slice(row);
+        self.found(start)
+    }
+
+    /// Appends `count` available references from a picture column of this `stride`. The column
+    /// starts at its top sample, which is appended last.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Buffer`] if the largest block has fewer references or the column is shorter.
+    #[inline]
+    pub fn column(&mut self, column: &[u16], stride: usize, count: usize) -> Result<(), Error> {
+        let last = count.saturating_sub(1).checked_mul(stride);
+        if stride == 0 || last.is_none_or(|last| last >= column.len()) {
+            return Err(Error::Buffer);
+        }
+        let start = self.len;
+        let samples = self.append(count)?.iter_mut().rev();
+        for (sample, &value) in samples.zip(column.iter().step_by(stride)) {
+            *sample = value;
+        }
+        self.found(start)
+    }
+
+    #[inline]
+    fn append(&mut self, count: usize) -> Result<&mut [u16], Error> {
+        let samples = self
+            .samples
+            .get_mut(self.len..)
+            .and_then(|samples| samples.get_mut(..count))
+            .ok_or(Error::Buffer)?;
+        self.len += count;
+        Ok(samples)
+    }
+
+    /// Takes the substitute for later missing references from the run at `start`, and at the
+    /// first available run also substitutes the missing references before it.
+    #[inline]
+    fn found(&mut self, start: usize) -> Result<(), Error> {
+        let (missing, run) = self
+            .samples
+            .get_mut(..self.len)
+            .and_then(|samples| samples.split_at_mut_checked(start))
+            .ok_or(Error::Buffer)?;
+        if let (Some(&first), Some(&last)) = (run.first(), run.last()) {
+            if !self.found {
+                missing.fill(first);
+                self.found = true;
+            }
+            self.previous = last;
+        }
+        Ok(())
+    }
+}
+
+/// Predicts a square block using H.265 8.4.4.2, including reference filtering.
+///
 /// Extra references are ignored. Available samples must fit `depth`, which only builds with
 /// debug assertions verify.
 /// Output padding is unchanged. Invalid inputs are rejected before output writes.
 pub fn predict_intra(
     config: IntraPrediction,
-    references: &[Option<u16>],
+    references: &IntraReferences,
     mut output: BlockMut<'_, u16>,
 ) -> Result<(), Error> {
-    let p = reference_samples(config, references, output.size)?;
-    match output.size.side() {
-        4 => predict::<4>(config, &p, &mut output),
-        8 => predict::<8>(config, &p, &mut output),
-        16 => predict::<16>(config, &p, &mut output),
-        _ => predict::<32>(config, &p, &mut output),
+    let n = output.size.side();
+    let used = references.samples().get(..4 * n + 1).ok_or(Error::Buffer)?;
+    if crate::domain::refuses(used, config.depth.max_sample()) {
+        return Err(Error::Sample);
+    }
+    let filtered;
+    let p = if smooths(config, n) {
+        filtered = smooth(config, &references.samples, n)?;
+        &filtered
+    } else {
+        &references.samples
+    };
+    match n {
+        4 => predict::<4>(config, p, &mut output),
+        8 => predict::<8>(config, p, &mut output),
+        16 => predict::<16>(config, p, &mut output),
+        _ => predict::<32>(config, p, &mut output),
     }
 }
 
 type References = [u16; crate::REFERENCE_SAMPLES];
 type MainReference = [u16; 98];
 
-/// The references and their unfiltered copy, the left column, the projected reference and
+/// The references and their filtered copy, the left column, the projected reference and
 /// the transposed block of a horizontal mode.
-const SCRATCH_BYTES: usize = 2 * core::mem::size_of::<References>()
+const SCRATCH_BYTES: usize = core::mem::size_of::<IntraReferences>()
+    + core::mem::size_of::<References>()
     + core::mem::size_of::<[u16; 32]>()
     + core::mem::size_of::<MainReference>()
     + core::mem::size_of::<[[u16; 32]; 32]>();
 const _: () = assert!(SCRATCH_BYTES <= crate::SCRATCH_BYTES);
 
-fn reference_samples(
-    config: IntraPrediction,
-    references: &[Option<u16>],
-    size: BlockSize,
-) -> Result<References, Error> {
-    let n = size.side();
-    let references = references.get(..4 * n + 1).ok_or(Error::Buffer)?;
-    let mut p = [0; crate::REFERENCE_SAMPLES];
-    let mut available = true;
-    for (sample, reference) in p.iter_mut().zip(references) {
-        *sample = reference.unwrap_or(0);
-        available &= reference.is_some();
-    }
-    if crate::domain::refuses(&p, config.depth.max_sample()) {
-        return Err(Error::Sample);
-    }
-    if !available {
-        let mut previous = references
-            .iter()
-            .find_map(|&reference| reference)
-            .unwrap_or(1 << (config.depth.bits() - 1));
-        for (sample, reference) in p.iter_mut().zip(references) {
-            previous = reference.unwrap_or(previous);
-            *sample = previous;
-        }
-    }
+fn smooths(config: IntraPrediction, n: usize) -> bool {
     let mode = i32::from(config.mode.number());
     let distance = mode.abs_diff(26).min(mode.abs_diff(10));
     let threshold = match n {
@@ -133,21 +223,18 @@ fn reference_samples(
         16 => 1,
         _ => 0,
     };
-    if config.component == Component::Luma && mode != 1 && n != 4 && distance > threshold {
-        smooth(config, &mut p, n)?;
-    }
-    Ok(p)
+    config.component == Component::Luma && mode != 1 && n != 4 && distance > threshold
 }
 
 /// Filters every reference but the first and last, by 8.4.4.2.3.
-fn smooth(config: IntraPrediction, p: &mut References, n: usize) -> Result<(), Error> {
-    let original = *p;
+fn smooth(config: IntraPrediction, original: &References, n: usize) -> Result<References, Error> {
+    let mut p = *original;
     let [first, quarter, corner, middle, last] = [
-        get(&original, 0)?,
-        get(&original, n)?,
-        get(&original, 2 * n)?,
-        get(&original, 3 * n)?,
-        get(&original, 4 * n)?,
+        get(original, 0)?,
+        get(original, n)?,
+        get(original, 2 * n)?,
+        get(original, 3 * n)?,
+        get(original, 4 * n)?,
     ];
     let flat = |end: u16, middle: u16| {
         (i32::from(corner) + i32::from(end) - 2 * i32::from(middle)).abs()
@@ -161,15 +248,15 @@ fn smooth(config: IntraPrediction, p: &mut References, n: usize) -> Result<(), E
         for (distance, sample) in (1..64u16).zip(above) {
             *sample = ((64 - distance) * corner + distance * last + 32) >> 6;
         }
-        return Ok(());
+        return Ok(p);
     }
     let after = original.get(2..=4 * n).ok_or(Error::Buffer)?;
     let centre = original.get(1..).ok_or(Error::Buffer)?;
     let filtered = p.get_mut(1..).ok_or(Error::Buffer)?;
-    for (((sample, &a), &b), &c) in filtered.iter_mut().zip(&original).zip(centre).zip(after) {
+    for (((sample, &a), &b), &c) in filtered.iter_mut().zip(original).zip(centre).zip(after) {
         *sample = (a + 2 * b + c + 2) >> 2;
     }
-    Ok(())
+    Ok(p)
 }
 
 fn row<const N: usize>(samples: &[u16], start: usize) -> Result<&[u16; N], Error> {
@@ -325,7 +412,7 @@ pub fn predict_intra_reference(
 fn reference_samples_reference(
     config: IntraPrediction,
     references: &[Option<u16>],
-    size: BlockSize,
+    size: crate::BlockSize,
 ) -> Result<[i32; crate::REFERENCE_SAMPLES], Error> {
     let n = size.side();
     let count = 4 * n + 1;
