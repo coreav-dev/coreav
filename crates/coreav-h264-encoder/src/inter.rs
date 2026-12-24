@@ -13,6 +13,7 @@ const HEXAGON_ROUNDS: usize = 16;
 const SUBPEL_ROUNDS: usize = 2;
 /// The positions one subpel search can score: its starts, the hexagon
 /// rounds and their final cross, and the subpel rounds.
+#[cfg(test)]
 const SEARCH_POSITIONS: usize = 12 + 6 * HEXAGON_ROUNDS + 4 + 2 * SUBPEL_ROUNDS * 8;
 const NEAR_DIVISOR: u64 = 8;
 const FINALISTS: usize = 2;
@@ -529,6 +530,7 @@ impl Probed {
     }
 
     /// This vector with `sad` added to its score.
+    #[cfg(test)]
     fn plus(self, sad: u64) -> Result<Self> {
         if sad >= self.score() ^ ((1 << Self::SCORE) - 1) {
             return Err(Error::Internal);
@@ -542,16 +544,19 @@ impl Probed {
         u64::from((mv.x + 8192) as u32) << 12 | u64::from((mv.y + 2048) as u32)
     }
 
+    #[cfg(test)]
     fn key(held: Option<Self>) -> u64 {
         held.map_or(0, |held| held.0.get())
     }
 
     /// The better of two vectors.
+    #[cfg(test)]
     fn best(a: Option<Self>, b: Option<Self>) -> Option<Self> {
         NonZeroU64::new(Self::key(a).max(Self::key(b))).map(Self)
     }
 
     /// The worse of two vectors, or none when either is missing.
+    #[cfg(test)]
     fn worst(a: Option<Self>, b: Option<Self>) -> Option<Self> {
         NonZeroU64::new(Self::key(a).min(Self::key(b))).map(Self)
     }
@@ -578,14 +583,6 @@ impl Probed {
 }
 
 pub(super) struct Motions {
-    seen: [Option<Probed>; SEARCH_POSITIONS],
-    len: usize,
-    index: [(u32, u8); 256],
-    stamp: u32,
-    ranked: [Option<Probed>; 4],
-    integer: Option<Probed>,
-    /// The highest score that can still enter `ranked` or `integer`.
-    limit: u64,
     /// The luma predictions of the last two rescored vectors; `kept` holds
     /// the best of the last [`Search::compact`].
     predicted: [Tile; 2],
@@ -598,6 +595,36 @@ pub(super) struct Motions {
 impl Motions {
     pub(super) fn new() -> Self {
         Self {
+            predicted: [Tile::empty(), Tile::empty()],
+            kept: 0,
+            skip: (Tile::empty(), [Tile::empty(), Tile::empty()]),
+        }
+    }
+
+    /// The luma prediction of the vector the last [`Search::compact`] gave.
+    fn prediction(&self) -> Result<&Tile> {
+        self.predicted.get(self.kept).ok_or(Error::Internal)
+    }
+}
+
+/// Every vector a search has scored, and the best four of them: the reference
+/// [`Best`] is tested against.
+#[cfg(test)]
+struct Table {
+    seen: [Option<Probed>; SEARCH_POSITIONS],
+    len: usize,
+    index: [(u32, u8); 256],
+    stamp: u32,
+    ranked: [Option<Probed>; 4],
+    integer: Option<Probed>,
+    /// The highest score that can still enter `ranked` or `integer`.
+    limit: u64,
+}
+
+#[cfg(test)]
+impl Table {
+    fn new() -> Self {
+        Self {
             seen: [None; SEARCH_POSITIONS],
             len: 0,
             index: [(0, 0); 256],
@@ -605,9 +632,6 @@ impl Motions {
             ranked: [None; 4],
             integer: None,
             limit: u64::MAX,
-            predicted: [Tile::empty(), Tile::empty()],
-            kept: 0,
-            skip: (Tile::empty(), [Tile::empty(), Tile::empty()]),
         }
     }
 
@@ -621,11 +645,6 @@ impl Motions {
         self.ranked = [None; 4];
         self.integer = None;
         self.limit = u64::MAX;
-    }
-
-    /// The luma prediction of the vector the last [`Search::compact`] gave.
-    fn prediction(&self) -> Result<&Tile> {
-        self.predicted.get(self.kept).ok_or(Error::Internal)
     }
 
     fn slot(mv: Mv) -> usize {
@@ -679,7 +698,6 @@ impl Motions {
         Ok(())
     }
 
-    #[cfg(test)]
     fn finalists(&self, predictor: Mv) -> Result<[Option<Mv>; 6]> {
         let mut finalists = [None; 6];
         let mut len = 0;
@@ -810,7 +828,7 @@ impl Probing<'_> {
                 #[cfg(test)]
                 tests::PROBES.with(|count| count.set(count.get() + 1));
                 let score = sad + satd_rate(self.weight, bits);
-                *key = Probed::key(Some(Probed::new(score, bits, mv)?));
+                *key = Probed::new(score, bits, mv)?.0.get();
             }
         }
         Ok(keys)
@@ -865,11 +883,12 @@ impl Probing<'_> {
 /// vector rate, and keeps those within its limit. Gives the least of the
 /// scores `motions` holds for `mvs` afterwards. `distinct` says no vector
 /// is twice in `mvs`.
+#[cfg(test)]
 fn probe(
     at: &Probing<'_>,
     mvs: &[Mv],
     distinct: bool,
-    motions: &mut Motions,
+    motions: &mut Table,
 ) -> Result<Option<Probed>> {
     let limit = motions.limit;
     let mut entries: [Option<Probed>; 12] = [None; 12];
@@ -966,7 +985,7 @@ fn overlaps(part: Part, x: usize, y: usize, size: usize) -> bool {
 
 impl Search<'_> {
     #[cfg(test)]
-    fn probe(&self, part: Part, mvs: &[Mv], predictor: Mv, motions: &mut Motions) -> Result<()> {
+    fn probe(&self, part: Part, mvs: &[Mv], predictor: Mv, motions: &mut Table) -> Result<()> {
         probe(&self.probing(part, predictor)?, mvs, false, motions).map(|_| ())
     }
 
@@ -1064,7 +1083,7 @@ impl Search<'_> {
         part: Part,
         mv: Mv,
         predictor: Mv,
-        motions: &mut Motions,
+        motions: &mut Table,
     ) -> Result<Option<Ranked>> {
         self.probe(part, &[mv], predictor, motions)?;
         Ok(motions
@@ -1073,8 +1092,8 @@ impl Search<'_> {
     }
 
     #[cfg(test)]
-    fn motions(&self, part: Part, predictor: Mv) -> Result<Motions> {
-        let mut motions = Motions::new();
+    fn motions(&self, part: Part, predictor: Mv) -> Result<Table> {
+        let mut motions = Table::new();
         self.score(part, Mv::default(), predictor, &mut motions)?;
         self.score(part, predictor, predictor, &mut motions)?;
         self.score(
@@ -1392,14 +1411,15 @@ impl Search<'_> {
         Ok(result)
     }
 
-    fn compact(
+    /// The best two vectors of a search of `part` and its predictor, as far as
+    /// they are valid.
+    fn walk(
         &self,
-        motions: &mut Motions,
         part: Part,
         predictor: Mv,
         seeds: &[Option<Mv>],
         pattern: Pattern,
-    ) -> Result<Ranked> {
+    ) -> Result<[Option<Probed>; 3]> {
         let at = self.probing(part, predictor)?;
         let mut best = Best::default();
         let rounded = |mv: Mv| Mv {
@@ -1457,11 +1477,110 @@ impl Search<'_> {
                     .ok_or(Error::Internal)?;
             }
         }
-        let retained = [
-            Probed::from_key(best.ranked[0]),
-            Probed::from_key(best.ranked[1]),
-            Probed::from_key(predicted),
-        ];
+        let [first, second] = best.ranked;
+        Ok([first, second, predicted].map(Probed::from_key))
+    }
+
+    /// [`Search::walk`] with every vector scored once and kept in a [`Table`].
+    #[cfg(test)]
+    fn reference_walk(
+        &self,
+        part: Part,
+        predictor: Mv,
+        seeds: &[Option<Mv>],
+        pattern: Pattern,
+    ) -> Result<[Option<Probed>; 3]> {
+        let motions = &mut Table::new();
+        let rounded = |mv: Mv| Mv {
+            x: (mv.x + 2).div_euclid(4) * 4,
+            y: (mv.y + 2).div_euclid(4) * 4,
+        };
+        let mut starts = [Mv::default(); 12];
+        let mut len = 0;
+        for mv in [Mv::default(), predictor, rounded(predictor)]
+            .into_iter()
+            .chain(seeds.iter().flatten().map(|&mv| rounded(mv)))
+        {
+            *starts.get_mut(len).ok_or(Error::Internal)? = mv;
+            len += 1;
+        }
+        let at = self.probing(part, predictor)?;
+        probe(
+            &at,
+            starts.get(..len).ok_or(Error::Internal)?,
+            false,
+            motions,
+        )?;
+        let quantum = (part.width * part.height) as u64 * (1u64 << (self.decision.qp / 6));
+        let near = |motions: &Table| {
+            motions
+                .integer
+                .is_some_and(|best| best.score() * NEAR_DIVISOR <= quantum)
+        };
+        if !near(motions) {
+            for _ in 0..if pattern == Pattern::Hexagon {
+                HEXAGON_ROUNDS
+            } else {
+                0
+            } {
+                let origin = motions.integer.ok_or(Error::Internal)?.mv();
+                let points =
+                    [(8, 0), (-8, 0), (4, 8), (-4, 8), (4, -8), (-4, -8)].map(|(dx, dy)| Mv {
+                        x: origin.x + dx,
+                        y: origin.y + dy,
+                    });
+                probe(&at, &points, true, motions)?;
+                if motions.integer.ok_or(Error::Internal)?.mv() == origin {
+                    break;
+                }
+            }
+            let origin = motions.integer.ok_or(Error::Internal)?.mv();
+            let points = [(4, 0), (-4, 0), (0, 4), (0, -4)].map(|(dx, dy)| Mv {
+                x: origin.x + dx,
+                y: origin.y + dy,
+            });
+            probe(&at, &points, true, motions)?;
+        }
+        let mut centre = motions.integer;
+        for step in [2, 1] {
+            for _ in 0..SUBPEL_ROUNDS {
+                let origin = centre.ok_or(Error::Internal)?.mv();
+                let points = [
+                    (step, 0),
+                    (-step, 0),
+                    (0, step),
+                    (0, -step),
+                    (step, step),
+                    (-step, step),
+                    (step, -step),
+                    (-step, -step),
+                ]
+                .map(|(dx, dy)| Mv {
+                    x: origin.x + dx,
+                    y: origin.y + dy,
+                });
+                centre = Probed::best(centre, probe(&at, &points, true, motions)?);
+                if centre.is_some_and(|centre| centre.is(origin)) {
+                    break;
+                }
+            }
+        }
+        Ok([
+            motions.ranked[0],
+            motions.ranked[1],
+            motions.find(predictor)?,
+        ])
+    }
+
+    fn compact(
+        &self,
+        motions: &mut Motions,
+        part: Part,
+        predictor: Mv,
+        seeds: &[Option<Mv>],
+        pattern: Pattern,
+    ) -> Result<Ranked> {
+        let retained = self.walk(part, predictor, seeds, pattern)?;
         let mut best = None;
         for (index, value) in retained.iter().enumerate() {
             let Some(value) = *value else {
@@ -2268,7 +2387,7 @@ mod tests {
             (state >> 16) % n
         };
         let tuple = |p: Option<Probed>| p.map(|p| (p.score(), p.rate(), p.mv()));
-        let mut motions = Motions::new();
+        let mut motions = Table::new();
         let (mut inserted, mut at_limit) = (0u32, 0u32);
         for _ in 0..10_000 {
             motions.clear();
@@ -3243,8 +3362,8 @@ mod tests {
                     x: (next() % 33) as i32 - 16,
                     y: (next() % 33) as i32 - 16,
                 };
-                let mut batched = Motions::new();
-                let mut single = Motions::new();
+                let mut batched = Table::new();
+                let mut single = Table::new();
                 for _ in 0..4 {
                     let len = 1 + next() as usize % 12;
                     let mvs: Vec<Mv> = (0..len)
@@ -3274,6 +3393,114 @@ mod tests {
             }
         }
         assert_eq!(compared, 7 * 64 * 4);
+    }
+
+    #[test]
+    fn walks_find_the_best_of_a_search_that_scores_every_vector_once() {
+        let mut seed = 0x1357_9bdfu32;
+        let mut next = move |count: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed >> 8) % count
+        };
+        let (mut moved, mut fractional, mut edges) = (0, 0, 0);
+        for round in 0..60 {
+            let mut reference = [
+                FramePlane::new(64, 64).unwrap(),
+                FramePlane::new(32, 32).unwrap(),
+                FramePlane::new(32, 32).unwrap(),
+            ];
+            // Smooth texture, flat areas with many equal costs, or noise.
+            let (fx, fy) = (3 + next(9) as i32, 3 + next(9) as i32);
+            let sample = |x: i32, y: i32| match round % 3 {
+                0 => (128 + (x * fx % 97 - 48) + (y * fy % 61 - 30)) as u8,
+                1 => ((x / 8 + y / 8) % 3 * 60) as u8,
+                _ => ((x * 7919 + y * 104_729) % 251) as u8,
+            };
+            for (p, value) in reference[0].data.iter_mut().enumerate() {
+                *value = sample(p as i32 % 64, p as i32 / 64);
+            }
+            let (dx, dy) = (next(25) as i32 - 12, next(25) as i32 - 12);
+            let mut source = Tile::empty();
+            for y in 0..16 {
+                for x in 0..16 {
+                    let at = (x as i32 + 16 + dx, y as i32 + 16 + dy);
+                    source.0[Tile::at(x, y)] = sample(at.0, at.1).wrapping_add(next(3) as u8);
+                }
+            }
+            let csources = [Tile::empty(), Tile::empty()];
+            let qp = [10, 22, 28, 40, 51][next(5) as usize];
+            let decision = Decision {
+                source: &source,
+                csources: &csources,
+                context: MbContext {
+                    top: None,
+                    left: None,
+                    p_slice: true,
+                    b_slice: false,
+                    active: [1, 0],
+                },
+                contexts: &cabac::Contexts::new(qp, 1).unwrap(),
+                qp,
+                compact: false,
+                pending_skip: 0,
+            };
+            let search = Search {
+                lists: [&[&Reference::of(&reference)], &[]],
+                index: 0,
+                distances: [1; REFERENCES],
+                list: 0,
+                decision: &decision,
+                border: Border::default(),
+                mx: 1,
+                my: 1,
+                previous: 0,
+                colocated: None,
+                hint: None,
+            };
+            for (width, height) in [(16, 16), (16, 8), (8, 16), (8, 8), (8, 4), (4, 8), (4, 4)] {
+                let part = Part {
+                    width,
+                    height,
+                    ..Part::default()
+                };
+                for case in 0..24 {
+                    let mut vector = |far: bool| match (far, next(4)) {
+                        (true, 0) => Mv {
+                            x: [-8192, -8190, 8189, 8191][next(4) as usize],
+                            y: [-2048, -2045, 2044, 2047][next(4) as usize],
+                        },
+                        (_, 1) => Mv::default(),
+                        _ => Mv {
+                            x: next(97) as i32 - 48,
+                            y: next(97) as i32 - 48,
+                        },
+                    };
+                    let predictor = vector(case % 6 == 0);
+                    let seeds: [Option<Mv>; 8] =
+                        std::array::from_fn(|i| (i < case % 9).then(|| vector(case % 5 == 0)));
+                    for pattern in [Pattern::Hexagon, Pattern::Refine] {
+                        let walked = search.walk(part, predictor, &seeds, pattern).unwrap();
+                        assert_eq!(
+                            walked,
+                            search
+                                .reference_walk(part, predictor, &seeds, pattern)
+                                .unwrap(),
+                            "{round} {width}x{height} {predictor:?} {seeds:?}"
+                        );
+                        let best = walked[0].unwrap().mv();
+                        moved += usize::from(best != predictor && best != Mv::default());
+                        fractional += usize::from((best.x | best.y) & 3 != 0);
+                        edges += usize::from(best.x.abs() > 8000);
+                    }
+                }
+            }
+        }
+        assert!(
+            moved > 5000 && fractional > 3000 && edges > 20,
+            "{moved} {fractional} {edges}"
+        );
     }
 
     #[test]
@@ -3862,7 +4089,7 @@ mod tests {
                             }
                             assert_eq!(
                                 search
-                                    .score(part, mv, Mv::default(), &mut Motions::new())
+                                    .score(part, mv, Mv::default(), &mut Table::new())
                                     .unwrap(),
                                 Some((sad + search.motion_cost(rate).unwrap(), rate, mv))
                             );
@@ -3986,7 +4213,7 @@ mod tests {
                         }
                         assert_eq!(
                             search
-                                .score(part, mv, predictor, &mut Motions::new())
+                                .score(part, mv, predictor, &mut Table::new())
                                 .unwrap(),
                             Some((sad + search.motion_cost(rate).unwrap(), rate, mv))
                         );
@@ -4070,11 +4297,11 @@ mod tests {
                                 }
                             }
                             probes.extend([Mv { x: -8192, y: -2048 }, Mv { x: 8191, y: 2047 }]);
-                            let mut actual = Motions::new();
-                            let mut expected = Motions::new();
+                            let mut actual = Table::new();
+                            let mut expected = Table::new();
                             for &mv in probes.iter().chain(probes.iter().rev()) {
                                 let complete = search
-                                    .score(part, mv, predictor, &mut Motions::new())
+                                    .score(part, mv, predictor, &mut Table::new())
                                     .unwrap()
                                     .unwrap();
                                 let bounded =
@@ -4142,7 +4369,7 @@ mod tests {
             hint: None,
         };
         let part = Inter::new(Layout::Whole).unwrap().parts[0];
-        let mut motions = Motions::new();
+        let mut motions = Table::new();
         motions.insert(probed((200, 2, Mv::default()))).unwrap();
         for x in 1..=4 {
             motions
@@ -4159,7 +4386,7 @@ mod tests {
         let mv = Mv { x: -4, y: 0 };
         let rate = search.motion_rate(part, mv);
         let cost = search.motion_cost(rate).unwrap();
-        let mut motions = Motions::new();
+        let mut motions = Table::new();
         motions
             .insert(probed((cost / 2, 2, Mv::default())))
             .unwrap();
@@ -4177,7 +4404,7 @@ mod tests {
 
     #[test]
     fn cheap_finalists_keep_protected_seeds_and_deterministic_ties() {
-        let mut motions = Motions::new();
+        let mut motions = Table::new();
         let predictor = Mv { x: 80, y: 0 };
         for (cost, mv) in [
             (100, Mv::default()),
