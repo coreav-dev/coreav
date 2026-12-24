@@ -1072,7 +1072,14 @@ documents and shows as a black box: `-ar`, `-ac`, `-vbr`, `-application`,
 `-packet_loss`. `coreav_worker::opus::Settings` carries them to the encoder
 process as numbers, which checks them again before it opens the encoder.
 Values that FFmpeg refuses are refused before the encode and reach the
-fallback, whose message is FFmpeg's own.
+fallback, whose message is FFmpeg's own. They apply to audio alone and beside
+a video encoded with libx264.
+
+- **Numbers.** A value can have a fraction, an exponent or a suffix `k`, `M`
+  or `G`. It is compared with the option's range first and then rounded, halves
+  to even. A frame duration is instead cut to whole samples at 48 kHz. Only
+  the last of a repeated option is read. FFmpeg's expressions (`5*4`, `max`)
+  and hexadecimal numbers are left to it.
 
 - **Rate.** The encoder takes 8, 12, 16, 24 or 48 kHz. Without `-ar` it is
   given the rate nearest the source's, the higher of two as near: 11,025 Hz
@@ -1086,6 +1093,11 @@ fallback, whose message is FFmpeg's own.
   source and floats otherwise, and only the first mix is scaled to stay
   within full scale, so `Options::unscaled_mix` leaves that out for the
   others. The encoder is told the 16-bit depth.
+- **Depth.** That depth is the encoder's noise floor, so it spends fewer bits
+  on a 16-bit source's quiet parts than when it was told 24 bits, and its
+  packets differ. Times, trimming and sample counts do not depend on it. With
+  the same libopus the packet sizes are then FFmpeg's to within a byte or two
+  a file.
 - **Packet duration.** 2.5 to 120 ms. Below 10 ms the encoder runs in its
   low-delay mode, because the speech modes need 10 ms (RFC 6716 section
   2.1.4). MP4's roll distance is the packets that cover 80 ms.

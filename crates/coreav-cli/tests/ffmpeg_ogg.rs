@@ -410,6 +410,19 @@ fn ogg_output_refuses_what_it_does_not_write() {
         &["-i", "in.mkv", "-fec", "2", "out.opus"],
         &["-i", "in.mkv", "-packet_loss", "101", "out.opus"],
         &["-i", "in.mkv", "-b:a", "513k", "out.opus"],
+        &["-i", "in.mkv", "-ac", "1", "-b:a", "257k", "out.opus"],
+        &["-i", "in.mkv", "-vbr", "on", "-vbr", "cbr", "out.opus"],
+        &["-i", "in.mkv", "-vbr", "2.4", "out.opus"],
+        &["-i", "in.mkv", "-frame_duration", "19.99", "out.opus"],
+        &["-i", "in.mkv", "-packet_loss", "nan", "out.opus"],
+        &["-i", "in.mkv", "-cutoff", "2147483648", "out.opus"],
+        &[
+            "-i",
+            "in.mkv",
+            "-compression_level",
+            "2147483648",
+            "out.opus",
+        ],
         &["-i", "in.mkv", "-c:a", "aac", "-vbr", "off", "out.m4a"],
         &["-i", "in.mkv", "-t", "1", "out.opus"],
         &["-i", "in.mkv", "-c:a", "libopus", "-f", "ogg", "pipe:2"],
@@ -452,9 +465,56 @@ fn opus_options_match_the_oracle() {
         "-ar 16000 -frame_duration 2.5",
         "-ar 24000 -frame_duration 60 -vbr off -b:a 32k",
         "-ar 48000 -ac 2",
+        "-fec on -packet_loss 1.5",
+        "-fec Disabled -packet_loss 1000 -packet_loss 5",
+        "-vbr garbage -vbr 1.0",
+        "-application 2047 -application 2048.4",
+        "-frame_duration 2.50000001",
+        "-frame_duration 20.02",
+        "-compression_level 1e1",
+        "-compression_level -2147483648",
+        "-cutoff 8k",
+        "-cutoff 1e30 -cutoff 7999.6",
     ] {
         let options: Vec<&str> = options.split(' ').collect();
         compare(dir, &[&["-i", "in.mkv"], &options[..]].concat(), "opus");
+    }
+}
+
+/// Without `-vbr` the size of a packet depends on the build of libopus.
+#[test]
+fn opus_options_beside_an_encoded_video_match_the_oracle() {
+    let fixture = fixture("options-video");
+    let dir = &fixture.0;
+    let inputs = ["-i", "in.mp4", "-i", "in.mkv", "-map", "0:v", "-map", "1:a"];
+    let codecs = ["-c:v", "libx264", "-c:a", "copy", "both.mkv"];
+    oracle(dir, &[&inputs[..], &codecs].concat());
+    let packets = |file: &str| {
+        let probe = Command::new(test_oracle::require().ffprobe())
+            .args(["-v", "error", "-select_streams", "a", "-of", "default=nw=1"])
+            .args(["-show_entries", "packet=pts_time,size:stream=channels"])
+            .arg(file)
+            .current_dir(dir)
+            .output();
+        success(probe.unwrap())
+    };
+    for options in [
+        "-ar 12000 -vbr off -frame_duration 2.5 -b:a 24k",
+        "-ac 1 -vbr off -frame_duration 60",
+        "-vbr off -application lowdelay -b:a 64k",
+    ] {
+        let mut args = vec!["-i", "both.mkv", "-c:v", "libx264", "-c:a", "libopus"];
+        args.extend(options.split(' '));
+        for extension in ["mp4", "mkv"] {
+            let files = ["mine", "theirs"].map(|name| format!("{name}.{extension}"));
+            let run = coreav(dir, &[&args[..], &[&files[0]]].concat())
+                .env("COREAV_FFMPEG", test_oracle::require().ffmpeg())
+                .output();
+            success(run.unwrap());
+            oracle(dir, &[&args[..], &[&files[1]]].concat());
+            let [mine, theirs] = files.map(|file| String::from_utf8(packets(&file)).unwrap());
+            assert_eq!(mine, theirs, "{options} {extension}");
+        }
     }
 }
 

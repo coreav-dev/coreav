@@ -83,7 +83,7 @@ With `-c:a libopus`, in every output that takes it:
 | `-frame_duration` | 2.5, 5, 10, 20 (the default), 40, 60, 80, 100 or 120 milliseconds. 2.5 and 5 use `lowdelay` |
 | `-compression_level` | 0 (fastest) to 10 (the default). Other whole numbers mean 10 |
 | `-cutoff` | 4000, 6000, 8000, 12000 or 20000 Hz. Other whole numbers leave the choice to the encoder |
-| `-fec` | 0 or 1. It takes effect when `-packet_loss` is above 0 |
+| `-fec` | `on` or `off`, 1 or 0. It takes effect when `-packet_loss` is above 0 |
 | `-packet_loss` | 0 to 100 percent |
 
 ```sh
@@ -91,7 +91,7 @@ coreav ffmpeg -i input.mp4 -ar 16000 -ac 1 -application voip -b:a 24k voice.opus
 coreav ffmpeg -i surround.mkv -c:a libopus surround.mka
 ```
 
-Sources laid out as 3.0, quad, 5.0, 5.1, 6.1 or 7.1 are encoded as surround. `-ac 1` and `-ac 2` also take 5.0 and 5.1 with side channels; 6.1 to mono is not native. Other layouts, mixing to more channels, `-mapping_family`, `-dtx` and `-apply_phase_inv` are not native, and neither is a value outside the table: FFmpeg runs those commands.
+Sources laid out as 3.0, quad, 5.0, 5.1, 6.1 or 7.1 are encoded as surround. `-ac 1` and `-ac 2` also take 5.0 and 5.1 with side channels; 6.1 to mono is not native. The options also apply beside a video encoded with libx264. Numbers can have a fraction, an exponent or a suffix (`8k`), and only the last of a repeated option counts. A mix to mono takes at most `-b:a 256k`. Other layouts, mixing to more channels, `-mapping_family`, `-dtx` and `-apply_phase_inv` are not native, and neither is a value outside the table: FFmpeg runs those commands.
 
 ### Opus in WebM and Matroska
 
