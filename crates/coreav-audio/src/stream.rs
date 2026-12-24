@@ -357,9 +357,13 @@ pub(crate) struct Trim {
 /// A packet's duration in an MP4 track.
 #[derive(Clone, Copy)]
 pub(crate) struct Duration {
+    /// Ticks from the first packet to this one.
+    pub(crate) start: u64,
     pub(crate) ticks: u32,
     /// Ticks a second.
     pub(crate) timescale: u64,
+    /// The first sample presented, counted from the first packet.
+    pub(crate) presented: u64,
 }
 
 impl Duration {
@@ -373,6 +377,25 @@ impl Duration {
         } else {
             scale(u64::from(self.ticks), rate, self.timescale)
         }
+    }
+
+    /// How many of the `frames` samples from sample `position` on stay: all
+    /// of them when the duration ends before anything is presented.
+    fn keeps(self, position: u64, frames: u64, rate: u64) -> u64 {
+        let covered = self.covers(frames, rate);
+        if position.saturating_add(covered) <= self.presented {
+            frames
+        } else {
+            covered
+        }
+    }
+
+    /// Whether the packet's time puts its start at sample `position`, to
+    /// within a tick.
+    fn starts_at(self, position: u64, rate: u64) -> bool {
+        let time = u128::from(self.start) * u128::from(rate);
+        let frames = u128::from(position) * u128::from(self.timescale);
+        time.abs_diff(frames) <= u128::from(rate)
     }
 }
 
@@ -600,9 +623,9 @@ impl Output {
             }
         };
         let rate = u64::from(self.format.sample_rate.max(1));
-        let frames = trim
-            .declared
-            .map_or(frames, |declared| declared.covers(frames, rate));
+        let frames = trim.declared.map_or(frames, |declared| {
+            declared.keeps(self.decoded, frames, rate)
+        });
         let start = trim.start.min(frames);
         let kept = frames.saturating_sub(start).saturating_sub(trim.end);
         let bytes = bytes.map(|bytes| {
@@ -1119,11 +1142,6 @@ impl<'scope> Stream<'scope> {
         if (trim.start != 0 || trim.end != 0) && !passes {
             return Err(Error::Unsupported("audio padding on reframed packets"));
         }
-        if trim.declared.is_some() && !passes {
-            return Err(Error::Unsupported(
-                "a last MP4 sample that is not one whole MP3 frame",
-            ));
-        }
         let result = if passes {
             // After frames were cut, `decode_mp4` no longer stops by
             // timestamps: a whole packet past `end` is dropped here.
@@ -1140,6 +1158,15 @@ impl<'scope> Stream<'scope> {
             // from their headers, not from the container.
             self.reframed = true;
             reframer.push(data);
+            let rate = u64::from(self.out.format.sample_rate);
+            // A sample whose time is not where its frames are states no end
+            // for them.
+            if let Some(declared) = trim
+                .declared
+                .filter(|declared| declared.starts_at(self.position, rate))
+            {
+                return self.last_frames(reframer, declared, sink);
+            }
             let mut frame = core::mem::take(&mut self.frame);
             let mut result = Ok(());
             while result.is_ok() && reframer.next(&mut frame) {
@@ -1156,6 +1183,42 @@ impl<'scope> Stream<'scope> {
         };
         self.reframer = Some(reframer);
         result
+    }
+
+    /// Decodes the frames of a stream's last packet, which `reframer` holds,
+    /// and ends the last one where the packet's duration `declared` does. All
+    /// of them stay whole when it leaves out a whole frame, which it then does
+    /// not describe, or when one is damaged.
+    fn last_frames(
+        &mut self,
+        mut reframer: mp3::frames::Reframer,
+        declared: Duration,
+        sink: &mut dyn Sink,
+    ) -> Result<(), Error> {
+        let mut frames = Vec::new();
+        let mut frame = Vec::new();
+        while reframer.next(&mut frame) || reframer.rest(&mut frame) {
+            frames.push(core::mem::take(&mut frame));
+        }
+        let samples: Option<u64> = frames.iter().map(|f| self.worker.frames_hint(f)).sum();
+        let rate = u64::from(self.out.format.sample_rate);
+        let cut = samples.map_or(0, |samples| {
+            samples.saturating_sub(declared.keeps(self.position, samples, rate))
+        });
+        let mut frames = frames.iter().peekable();
+        while let Some(frame) = frames.next() {
+            if self.end.is_some_and(|end| self.position >= end) {
+                break;
+            }
+            let count = self.worker.frames_hint(frame).unwrap_or(0);
+            self.position = self.position.saturating_add(count);
+            let mut trim = Trim::default();
+            if frames.peek().is_none() && cut < count {
+                trim.end = cut;
+            }
+            self.decode_packet(frame, None, trim, sink)?;
+        }
+        Ok(())
     }
 
     fn decode_packet(

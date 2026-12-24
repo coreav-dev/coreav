@@ -136,7 +136,9 @@
   ],
   "crates/coreav-cli/tests/ffmpeg_late_audio.rs": [
     "a_late_edit_list_with_several_edits_starts_after_its_empty_edits",
+    "a_short_last_packet_ends_every_output",
     "a_subtitle_less_than_a_second_ahead_sets_the_files_start",
+    "an_edit_past_the_declared_end_keeps_the_last_packet",
     "encoded_outputs_place_late_audio_after_the_files_start",
     "lossless_outputs_have_no_silence_before_late_audio"
   ],
