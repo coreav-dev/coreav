@@ -841,6 +841,7 @@ fn run_remux(
         round_delays: false,
         origin: None,
         rebuild_durations: false,
+        enable_first_tracks: false,
         streams: streams.clone(),
         on_unsupported,
         metadata,

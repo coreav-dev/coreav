@@ -304,6 +304,10 @@ pub struct RemuxOptions {
     /// overlong AAC edit is shortened only to an end exactly representable
     /// in the source movie clock; other out-of-range endpoints refuse.
     pub rebuild_durations: bool,
+    /// Enable the first video track when the output would have none enabled,
+    /// and the same for audio, as `ffmpeg` does. The default keeps every
+    /// source track's flags.
+    pub enable_first_tracks: bool,
     /// Subtract this positive time from the presentation of every kept
     /// stream of one unfragmented source: a file's start, for a copy that
     /// starts at 0. Each stream must start at or after it, both in the
@@ -372,6 +376,8 @@ pub struct RemuxInputsOptions {
     /// Reconstruct header durations from complete validated sample/edit windows.
     /// Unsupported timing refuses before output rather than being approximated.
     pub rebuild_durations: bool,
+    /// As [`RemuxOptions::enable_first_tracks`].
+    pub enable_first_tracks: bool,
     /// The origin of each source, as [`RemuxOptions::origin`] describes it;
     /// 0, or none for the last sources, preserves that source's timeline.
     pub origins: Vec<Rational>,

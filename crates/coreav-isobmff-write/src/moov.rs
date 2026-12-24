@@ -18,6 +18,8 @@ pub(crate) const UNITY: [i32; 9] = [0x0001_0000, 0, 0, 0, 0x0001_0000, 0, 0, 0, 
 /// Edit rate 1.0 in 16.16 fixed point (14496-12 8.6.6).
 pub(crate) const UNIT_RATE: i32 = 0x0001_0000;
 
+/// Track header flag `track_enabled` (14496-12 8.3.2).
+pub(crate) const TRACK_ENABLED: u32 = 1;
 /// Track header flags: `track_enabled | track_in_movie` (14496-12 8.3.2).
 pub(crate) const ENABLED_IN_MOVIE: u32 = 3;
 

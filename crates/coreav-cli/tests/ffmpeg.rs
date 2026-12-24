@@ -773,7 +773,7 @@ fn mapped_inputs_copy_streams_in_map_order() {
 }
 
 #[test]
-fn mapped_inputs_refuse_missing_default_dispositions() {
+fn mapped_inputs_enable_the_first_video_when_none_is() {
     let dir = scratch("ffmpeg-mapped-inputs-no-default");
     let mut data = av_movie_with(aac_entry(), false);
     let headers: Vec<usize> = data
@@ -802,9 +802,14 @@ fn mapped_inputs_refuse_missing_default_dispositions() {
         "copy",
         output.to_str().unwrap(),
     ]);
-    assert_eq!(run.code, 4, "{}", run.stderr);
-    assert!(run.stderr.contains("default disposition"), "{}", run.stderr);
-    assert!(!output.exists());
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let data = std::fs::read(output).unwrap();
+    let enabled: Vec<u8> = data
+        .windows(8)
+        .filter(|bytes| bytes.starts_with(b"tkhd"))
+        .map(|bytes| bytes[7] & 1)
+        .collect();
+    assert_eq!(enabled, [1, 0]);
 }
 
 #[test]

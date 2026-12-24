@@ -97,6 +97,19 @@ impl Inputs {
         oracle(&args.iter().map(String::as_str).collect::<Vec<_>>());
     }
 
+    /// Writes the track headers' enabled flags of `name`, in track order.
+    fn enable(&self, name: &str, enabled: &[u8]) {
+        let mut bytes = std::fs::read(self.path(name)).unwrap();
+        let tracks: Vec<usize> = (0..bytes.len() - 4)
+            .filter(|at| &bytes[*at..at + 4] == b"tkhd")
+            .collect();
+        assert_eq!(tracks.len(), enabled.len());
+        for (at, enabled) in tracks.into_iter().zip(enabled) {
+            bytes[at + 7] = bytes[at + 7] & !1 | enabled;
+        }
+        std::fs::write(self.path(name), bytes).unwrap();
+    }
+
     fn oracle(&self, inputs: &[&str], options: &[&str], output: &str) -> Vec<u8> {
         let output = self.path(output);
         let paths: Vec<String> = inputs.iter().map(|name| self.path(name)).collect();
@@ -497,23 +510,80 @@ fn encodes_of_the_first_input_match_the_command_with_it_alone() {
     }
 }
 
+/// An output without an enabled track of a type gets its first one enabled.
+#[test]
+fn outputs_enable_the_tracks_the_oracle_enables() {
+    let inputs = Inputs::new("enabled");
+    let sizes = ["96x64", "64x48"];
+    for (name, enabled) in [
+        ("none.mp4", [0, 0, 0, 0]),
+        ("first.mp4", [1, 0, 1, 0]),
+        ("last.mp4", [0, 1, 0, 1]),
+        ("mixed.mp4", [0, 1, 1, 0]),
+    ] {
+        inputs.make(name, &sizes, &["1", "2"], &[]);
+        inputs.enable(name, &enabled);
+    }
+    inputs.make("small.mp4", &["48x32"], &["1"], &[]);
+    let enabled = |name: &str| -> Vec<Value> {
+        let document: Value = serde_json::from_str(&inputs.listing(name)).unwrap();
+        let streams = document["streams"].as_array().unwrap().iter();
+        streams
+            .map(|stream| stream["disposition"]["default"].clone())
+            .collect()
+    };
+    let maps = |maps: &[&'static str], codecs: &[&'static str]| -> Vec<&'static str> {
+        let maps = maps.iter().flat_map(|map| ["-map", *map]);
+        maps.chain(codecs.iter().copied()).collect()
+    };
+    for name in ["none.mp4", "first.mp4", "last.mp4", "mixed.mp4"] {
+        for (names, options) in [
+            (&[name][..], COPY.to_vec()),
+            (&[name], maps(&["0"], &COPY)),
+            (&[name], maps(&["0:v:0", "0:a:0"], &COPY)),
+            (&[name], maps(&["0:a:1", "0:a:0", "0:v:1"], &COPY)),
+            (&[name], maps(&["0:v:0", "0:v:0"], &COPY)),
+            (&[name, "small.mp4"], COPY.to_vec()),
+            (&["small.mp4", name], COPY.to_vec()),
+            (&[name, "small.mp4"], maps(&["0:v", "0:a", "1:a"], &COPY)),
+            (
+                &["small.mp4", name],
+                maps(&["1:v:0", "1:v:1", "1:a:0"], &COPY),
+            ),
+            (
+                &["small.mp4", name],
+                maps(&["1:v", "0:v", "1:a", "0:a"], &COPY),
+            ),
+            (&[name], maps(&["0:v:0", "0:a:0"], &ENCODE)),
+            (&[name, "small.mp4"], maps(&["0:v:0", "0:a:0"], &ENCODE)),
+            (
+                &[name],
+                maps(&["0:v:0", "0:a:0"], &["-c:v", "copy", "-c:a", "aac"]),
+            ),
+        ] {
+            inputs.written(names, &options, "native.mp4");
+            inputs.oracle(names, &options, "oracle.mp4");
+            assert_eq!(
+                enabled("native.mp4"),
+                enabled("oracle.mp4"),
+                "{names:?} {options:?}"
+            );
+            if options == COPY {
+                assert_eq!(
+                    inputs.listing("native.mp4"),
+                    inputs.listing("oracle.mp4"),
+                    "{names:?} {options:?}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn several_inputs_refuse_what_would_differ() {
     let inputs = Inputs::new("refusals");
     inputs.make("small.mp4", &["64x48"], &["1"], &[]);
     inputs.make("large.mp4", &["128x96"], &["1"], &[]);
-    inputs.make("plain.mp4", &["96x64"], &["2"], &[]);
-    // FFmpeg's muxer marks the first track of each type, so clear the flag
-    // in the track headers.
-    let mut bytes = std::fs::read(inputs.path("plain.mp4")).unwrap();
-    let tracks: Vec<usize> = (0..bytes.len() - 4)
-        .filter(|at| &bytes[*at..at + 4] == b"tkhd")
-        .collect();
-    assert_eq!(tracks.len(), 2);
-    for at in tracks {
-        bytes[at + 7] &= !1;
-    }
-    std::fs::write(inputs.path("plain.mp4"), bytes).unwrap();
     let chapters = inputs.path("chapters.txt");
     std::fs::write(
         &chapters,
@@ -566,12 +636,6 @@ fn several_inputs_refuse_what_would_differ() {
             inputs.refused(&names, options, "presentation end");
         }
     }
-
-    for options in [&COPY[..], &ENCODE] {
-        inputs.refused(&["plain.mp4", "small.mp4"], options, "default disposition");
-    }
-    // The larger video wins although only the other input's is the default.
-    inputs.refused(&["small.mp4", "plain.mp4"], &COPY, "default disposition");
 
     let before = std::fs::read(inputs.path("large.mp4")).unwrap();
     for options in [&COPY[..], &["-map", "0", "-c:v", "libx264", "-c:a", "aac"]] {

@@ -438,6 +438,30 @@ fn copied_video_beside_encoded_audio_keeps_a_movie_timescale_ffmpeg_reads() {
     assert!(result.status.success(), "{result:?}");
 }
 
+#[cfg(unix)]
+#[test]
+fn an_encoder_failure_beside_copied_video_reaches_the_fallback() {
+    use std::os::unix::fs::PermissionsExt;
+    let files = Files::new("encoder");
+    files.make("plain.mp4", "64x48", "44100", ["0", "0"], &[]);
+    // Encodes the 48 kHz trial, then fails on the source's audio.
+    let program = files.path("encoder");
+    let real = test_oracle::require().ffmpeg();
+    let script = format!(
+        "#!/bin/sh\ncase \"$*\" in *44100*) exit 1;; esac\nexec '{}' \"$@\"\n",
+        Path::new(real).display()
+    );
+    std::fs::write(&program, script).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(files.path("out.mp4"), SENTINEL).unwrap();
+    let mut command = files.command(&["plain.mp4"], &SHAPE, "out.mp4");
+    let result = command.env("COREAV_FFMPEG", &program).output().unwrap();
+    assert_eq!(result.status.code(), Some(4), "{result:?}");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("audio the encoder fails on"), "{stderr}");
+    assert_eq!(std::fs::read(files.path("out.mp4")).unwrap(), SENTINEL);
+}
+
 #[test]
 fn copied_video_beside_encoded_audio_refuses_what_would_differ() {
     let files = Files::new("refusals");
@@ -478,18 +502,6 @@ fn copied_video_beside_encoded_audio_refuses_what_would_differ() {
         "atrim=end_sample=30003",
     ];
     files.make("clash.mp4", "64x48", "44100", ["0", "0"], &clash);
-    files.make("quiet.mp4", "64x48", "48000", ["0", "0"], &[]);
-    // FFmpeg's muxer marks the first track of each type, so clear the flag
-    // in the track headers.
-    let mut bytes = std::fs::read(files.path("quiet.mp4")).unwrap();
-    let tracks: Vec<usize> = (0..bytes.len() - 4)
-        .filter(|at| &bytes[*at..at + 4] == b"tkhd")
-        .collect();
-    assert_eq!(tracks.len(), 2);
-    for at in tracks {
-        bytes[at + 7] &= !1;
-    }
-    std::fs::write(files.path("quiet.mp4"), bytes).unwrap();
     files.cover("cover.mp4", "plain.mp4");
     // An edit that ends the video at half its length.
     let mut bytes = std::fs::read(files.path("plain.mp4")).unwrap();
@@ -552,7 +564,6 @@ fn copied_video_beside_encoded_audio_refuses_what_would_differ() {
             "a movie timescale above 31 bits",
         ),
         (&["fragments.mp4"], with(&[], &[]), "fragmented"),
-        (&["quiet.mp4"], with(&[], &[]), "default disposition"),
         (
             &["cover.mp4"],
             with(&["-map", "0:v:1", "-map", "0:a"], &[]),

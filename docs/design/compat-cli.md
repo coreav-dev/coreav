@@ -1205,8 +1205,7 @@ input must have the same movie timescale and be unfragmented. An input that
 starts later than presentation time zero is moved to start there, as
 `ffmpeg` does (`copy-video-origin.md`). Input options,
 trimming, chapters, selected cover pictures, other input/output
-containers, explicit metadata mapping and a stream type whose multiple
-mapped streams have no default disposition are refused by name. The output
+containers and explicit metadata mapping are refused by name. The output
 is checked against every input, including hard links, before writing.
 
 Without `-map`, each input offers the video and the audio stream that
@@ -1237,9 +1236,14 @@ takes them from any input. Encoding a stream of another input is refused,
 except AAC beside one copied video stream
 ([copied-video-aac-fallback.md](copied-video-aac-fallback.md)).
 
-An automatic copy, and any encode with several inputs, is refused when a
-selected stream lacks the default disposition: `ffmpeg` gives it to a stream
-when the output has none of its type, and CoreAV keeps the source's.
+**Enabled tracks.** The pinned `ffmpeg` enables the first video track of an
+MP4 output that has no enabled one, and the first audio track likewise, for
+copies and encodes, mapped or automatic, from one or several inputs. An
+output whose tracks are all disabled has nothing to play (ISO/IEC 14496-12
+8.3.2). The MP4 writer does the same for `coreav ffmpeg`
+(`RemuxOptions::enable_first_tracks`); `coreav remux` and `coreav transcode`
+keep the flags of the source. A Matroska source's flags are not carried, and
+every track copied from it is enabled.
 
 | The command | The writer |
 |---|---|

@@ -101,7 +101,6 @@ pub(super) fn plan(command: &Command, reports: &[Report]) -> Result<Option<Copie
     if video.attached_pic {
         return refuse("a cover picture beside encoded audio");
     }
-    super::all_default(&output)?;
     if command.experimental
         && !video
             .entries
@@ -180,8 +179,9 @@ fn language(stream: &Stream) -> Option<[u8; 3]> {
     Some(language)
 }
 
-/// [`encode_and_copy`], refused where a source is found damaged: `ffmpeg`
-/// may still convert it, and the output is not in place yet.
+/// [`encode_and_copy`], refused where a source is found damaged or its audio
+/// makes the encoder fail: `ffmpeg` may still convert it, and the output is
+/// not in place yet.
 #[cfg(feature = "transcode")]
 pub(super) fn write(
     command: &Command,
@@ -191,20 +191,22 @@ pub(super) fn write(
 ) -> Result<serde_json::Value, super::Stop> {
     use crate::error::Failure;
     use crate::output::WriteFailure;
+    let refused = |failure: &WriteFailure, name: &'static str| {
+        let failure = failure.to_json();
+        let why = failure
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        Refusal::NotNative(super::NotNative::property(name, format!("{name}: {why}"))).into()
+    };
     encode_and_copy(command, reports, job, strict_safe).map_err(|stop| match stop {
         super::Stop::Failed(
             failure @ WriteFailure::Rejected(Failure::Library(_) | Failure::Decode(_)),
-        ) if !failure.is_io() => {
-            let failure = failure.to_json();
-            let why = failure
-                .get("message")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default();
-            Refusal::NotNative(super::NotNative::property(
-                "a source that cannot be read whole",
-                format!("a source that cannot be read whole: {why}"),
-            ))
-            .into()
+        ) if !failure.is_io() => refused(&failure, "a source that cannot be read whole"),
+        super::Stop::Failed(ref failure @ WriteFailure::Rejected(Failure::Encode(ref error)))
+            if error.kind == coreav_decode::ErrorKind::Backend =>
+        {
+            refused(failure, "audio the encoder fails on")
         }
         stop => stop,
     })
@@ -269,6 +271,7 @@ fn encode_and_copy(
         interleave_packets: true,
         round_delays: false,
         rebuild_durations: true,
+        enable_first_tracks: true,
         origins,
         timecodes: Vec::new(),
         movie_timescale: None,
