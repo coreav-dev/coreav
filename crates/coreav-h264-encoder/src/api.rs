@@ -156,13 +156,15 @@ pub struct Settings {
 /// Picture quantization policy. Neither mode promises a bitrate or size cap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RateMode {
-    /// Use this luma QP, from 10 through 51, for I and P pictures, and four
-    /// more, at most 51, for B pictures.
+    /// Use this luma QP, from 10 through 51, for P pictures and for the
+    /// pictures of [`Gop::AllIntra`]; four to six more, at most 51, for B
+    /// pictures; and three less, at least 10, for other I pictures, unless the
+    /// picture would then pass a size limit.
     FixedQp(u8),
     /// Use this quality value, from 10 through 51, as the neutral P-picture QP.
     /// Lower values request finer quantization; 10 is not lossless.
-    /// Source activity and I-picture preference adjust QP from -1 through +2.
-    /// B pictures add four, at most 51.
+    /// Source activity adjusts it from -1 through +2; I and B pictures then
+    /// differ from P pictures as with [`RateMode::FixedQp`].
     Crf(u8),
 }
 
@@ -340,6 +342,8 @@ pub struct Encoder {
     middle: bool,
     spare_planes: Vec<[codec::FramePlane; 3]>,
     pub(crate) spare_decisions: codec::Spares,
+    pub(crate) spare_motion: codec::Tables<crate::motion::MotionMb>,
+    pub(crate) spare_coded: codec::Tables<codec::CodedMb>,
     pub(crate) previous_motion: Vec<crate::motion::MotionMb>,
     pub(crate) threads: usize,
     next_idr_id: u32,
@@ -413,6 +417,8 @@ impl Encoder {
             middle: false,
             spare_planes: Vec::new(),
             spare_decisions: codec::Spares::default(),
+            spare_motion: codec::Tables::default(),
+            spare_coded: codec::Tables::default(),
             previous_motion: Vec::new(),
             threads,
             next_idr_id: 0,
@@ -666,10 +672,9 @@ impl Encoder {
     /// Copies the visible planes of `picture` into `samples`, tightly packed.
     fn copy(&self, picture: Picture<'_>, samples: &mut Vec<u8>) -> Result<()> {
         let (width, height) = (self.settings.width, self.settings.height);
-        samples.clear();
         let size = width * height * 3 / 2;
         samples
-            .try_reserve_exact(size)
+            .try_reserve_exact(size.saturating_sub(samples.len()))
             .map_err(|_| Error::Allocation)?;
         samples.resize(size, 0);
         let mut rows = samples.chunks_exact_mut(width);
@@ -730,7 +735,14 @@ impl Encoder {
             None
         };
         let middle = self.pyramid() && held.len() == 3;
-        let coded = self.code(anchor, look, index, held, store.as_mut(), middle);
+        let mut code =
+            |compact| self.code((anchor, compact), look, index, held, store.as_mut(), middle);
+        let coded = match code(false) {
+            Err(Error::MacroblockLimit | Error::Limit | Error::Coefficient | Error::Syntax) => {
+                code(true)
+            }
+            coded => coded,
+        };
         match coded {
             Ok((units, (bytes, frame_num), (planes, motion), kept)) => {
                 self.bytes = bytes;
@@ -742,7 +754,8 @@ impl Encoder {
                 }
                 self.mark(idr, released, store, index, kept);
                 self.spare_planes = planes;
-                self.previous_motion = motion;
+                let previous = std::mem::replace(&mut self.previous_motion, motion);
+                self.spare_motion.recycle(previous);
                 Ok(units)
             }
             Err(error) => {
@@ -761,11 +774,13 @@ impl Encoder {
     /// spare reconstruction planes and `anchor`'s motion. With `middle`,
     /// the middle picture of `held` is coded first as a reference picture,
     /// and each outer picture is predicted from it and from the reference
-    /// picture on its other side.
+    /// picture on its other side. With `compact`, intra macroblocks are
+    /// decided for size, and an I picture keeps the QP it has in a sequence
+    /// of I pictures alone.
     #[allow(clippy::type_complexity)]
     fn code(
         &mut self,
-        anchor: Picture<'_>,
+        (anchor, compact): (Picture<'_>, bool),
         look: &Held,
         index: u64,
         held: &[Held],
@@ -814,7 +829,17 @@ impl Encoder {
             id: self.next_idr_id,
             frame_num: if idr { 0 } else { self.next_frame_num },
             order: order(index)?,
-            qp: crate::rate::picture_qp(self.settings.rate_mode, anchor.y, idr, 0)?,
+            qp: crate::rate::picture_qp(
+                self.settings.rate_mode,
+                anchor.y,
+                interval == 1 || (idr && compact),
+                if idr && interval > 1 && !compact {
+                    crate::rate::I_QP_OFFSET
+                } else {
+                    0
+                },
+            )?,
+            compact,
         };
         let hints = if !idr && self.reorders() != 0 {
             Some(self.hints(&look.lowres, &look.forward, &[])?)
@@ -838,6 +863,9 @@ impl Encoder {
                 reference: store.as_deref_mut(),
             },
         )?;
+        if let Some(hints) = hints {
+            self.spare_motion.recycle(hints);
+        }
         let frame_num = (slice.frame_num + 1) % 16;
         units.push(self.unit(encoded.nal, idr, encoded.reconstruction, index, &mut bytes)?);
         spares.push(encoded.planes);
@@ -888,6 +916,7 @@ impl Encoder {
                                 crate::rate::OUTER_QP_OFFSET
                             },
                         )?,
+                        compact,
                     })
                 };
             let input = self.view(centre)?;
@@ -946,7 +975,11 @@ impl Encoder {
                 });
             }
             let (encoded, coded) = codec::pictures(self, jobs);
+            for table in [centre_motion, centre_hints, before_hints, after_hints] {
+                self.spare_motion.recycle(table);
+            }
             for (presentation, encoded) in [first, first + 2].into_iter().zip(encoded) {
+                self.spare_motion.recycle(encoded.motion);
                 units.push(self.unit(
                     encoded.nal,
                     false,
@@ -1012,6 +1045,7 @@ impl Encoder {
                             false,
                             crate::rate::B_QP_OFFSET,
                         )?,
+                        compact,
                     },
                     refs,
                     distances: [1; REFERENCES],
@@ -1033,7 +1067,11 @@ impl Encoder {
             }
         }
         let (encoded, coded) = codec::pictures(self, jobs);
+        for table in hints {
+            self.spare_motion.recycle(table);
+        }
         for (presentation, encoded) in (first..).zip(encoded) {
+            self.spare_motion.recycle(encoded.motion);
             units.push(self.unit(
                 encoded.nal,
                 false,
@@ -1059,10 +1097,7 @@ impl Encoder {
     ) -> Result<Vec<crate::motion::MotionMb>> {
         let (columns, rows) = lowres.macroblocks();
         let (width, height) = (self.coded_width / 16, self.coded_height / 16);
-        let mut field = Vec::new();
-        field
-            .try_reserve_exact(width * height)
-            .map_err(|_| Error::Allocation)?;
+        let mut field = self.spare_motion.take(width * height)?;
         let vector = |vectors: &[(i32, i32)], at: usize| {
             vectors.get(at).map(|&(x, y)| crate::motion::Mv {
                 x: x * 16,

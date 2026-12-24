@@ -72,6 +72,8 @@ pub enum TrackMedia {
         /// Volume, 8.8 fixed point (`0x0100` is full volume).
         volume: i16,
     },
+    /// A QuickTime timecode track (handler `tmcd`, `nmhd`).
+    Timecode,
 }
 
 /// A box written into the output as given: its type and payload. The
@@ -198,6 +200,7 @@ pub struct Muxer {
     max_tracks: usize,
     table_limit: u64,
     table_used: u64,
+    round_delays: bool,
     /// The head is written: tracks, samples and headers are fixed.
     written: bool,
 }
@@ -216,6 +219,7 @@ impl Muxer {
             max_tracks: usize::try_from(limits.max_tracks).unwrap_or(usize::MAX),
             table_limit: limits.max_table_bytes,
             table_used: 0,
+            round_delays: false,
             written: false,
         })
     }
@@ -237,6 +241,12 @@ impl Muxer {
         }
         self.chunking = Chunking::Packets;
         Ok(())
+    }
+
+    /// Orders packets by the nearest media tick where a delay ends between
+    /// two, instead of refusing it.
+    pub(crate) fn round_delays(&mut self) {
+        self.round_delays = true;
     }
 
     /// Stores one audio track in one contiguous chunk. Select before adding
@@ -377,6 +387,10 @@ impl Muxer {
         Ok(())
     }
 
+    pub(crate) fn movie_timescale(&self) -> u32 {
+        self.movie.timescale
+    }
+
     /// Sets a track's header duration in movie ticks; `None` for the sum of
     /// its edits, or its media duration without an edit list.
     pub fn set_duration(&mut self, track: usize, duration: Option<u64>) -> Result<(), Error> {
@@ -504,11 +518,17 @@ impl Muxer {
         }
         self.written = true;
         for track in &mut self.tracks {
-            if self.chunking == Chunking::Packets {
+            if track.header.media == TrackMedia::Timecode {
+                // Its one sample comes first, before any priming: as many
+                // seconds ahead in every clock, so that several keep the
+                // order of their tracks.
+                track.tables.decode_start = -(i64::from(track.header.timescale) << 31);
+            } else if self.chunking == Chunking::Packets {
                 track.tables.decode_start = crate::moov::edited_decode_start(
                     &track.header.edits,
                     track.header.timescale,
                     self.movie.timescale,
+                    self.round_delays,
                 )?;
             }
             track.tables.finish();
@@ -559,6 +579,15 @@ impl Muxer {
                         layer: h.layer,
                         alternate_group: h.alternate_group,
                         volume,
+                    },
+                ),
+                TrackMedia::Timecode => (
+                    Media::Timecode,
+                    TrackFlags {
+                        flags: h.flags,
+                        layer: h.layer,
+                        alternate_group: h.alternate_group,
+                        volume: 0,
                     },
                 ),
             };
@@ -889,23 +918,25 @@ pub fn pcm_s16_sample_entry(channels: u8, sample_rate: u32) -> Result<Vec<u8>, E
 /// decoder configuration for AAC (object type 0x40, audio stream) holding
 /// `config`, and the predefined SL configuration 2.
 pub fn esds(config: &[u8]) -> Vec<u8> {
-    audio_esds(0x40, Some(config))
+    audio_esds(0x40, [0; 3], Some(config))
 }
 
 /// An `esds` payload like [`esds`]'s for MPEG audio, whose frames carry
 /// their own configuration (ISO/IEC 14496-1 7.2.6.6.2, Table 5): object
 /// type 0x6B for ISO/IEC 11172-3 at 32, 44.1 and 48 kHz, 0x69 for ISO/IEC
-/// 13818-3 at 16, 22.05 and 24 kHz, and none at another rate.
-pub fn mpeg_audio_esds(sample_rate: u32) -> Option<Vec<u8>> {
+/// 13818-3 at 16, 22.05 and 24 kHz, and none at another rate. `rates` are
+/// `bufferSizeDB` in bytes, at most 24 bits, `maxBitrate` and `avgBitrate`,
+/// 0 for a variable bit rate.
+pub fn mpeg_audio_esds(sample_rate: u32, rates: [u32; 3]) -> Option<Vec<u8>> {
     let object_type = match sample_rate {
         32_000 | 44_100 | 48_000 => 0x6B,
         16_000 | 22_050 | 24_000 => 0x69,
         _ => return None,
     };
-    Some(audio_esds(object_type, None))
+    Some(audio_esds(object_type, rates, None))
 }
 
-fn audio_esds(object_type: u8, config: Option<&[u8]>) -> Vec<u8> {
+fn audio_esds(object_type: u8, rates: [u32; 3], config: Option<&[u8]>) -> Vec<u8> {
     fn descriptor(tag: u8, body: &[u8]) -> Vec<u8> {
         let mut out = vec![tag];
         let mut len = body.len();
@@ -920,8 +951,11 @@ fn audio_esds(object_type: u8, config: Option<&[u8]>) -> Vec<u8> {
         out.extend_from_slice(body);
         out
     }
-    let mut decoder = vec![object_type, 0x15, 0, 0, 0];
-    decoder.extend_from_slice(&[0; 8]);
+    let [buffer, maximum, average] = rates;
+    // Audio stream (0x15), then the 24-bit buffer size.
+    let buffer = 0x1500_0000 | buffer.min(0x00FF_FFFF);
+    let mut decoder = vec![object_type];
+    decoder.extend([buffer, maximum, average].map(u32::to_be_bytes).concat());
     if let Some(config) = config {
         decoder.extend(descriptor(0x05, config));
     }

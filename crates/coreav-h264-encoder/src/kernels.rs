@@ -151,6 +151,58 @@ pub(crate) fn arithmetic() -> Option<crate::simd::Avx2> {
     *SIMD.get_or_init(crate::simd::Avx2::detect)
 }
 
+/// Writes the rounded averages of the `width` by `height` samples of `a` and
+/// `b`, whose rows are `stride` apart, to `out`, for widths 4, 8 and 16 and
+/// up to 16 rows.
+pub(crate) fn average_rows(
+    out: &mut [u8],
+    out_stride: usize,
+    [a, b]: [&[u8]; 2],
+    stride: usize,
+    (width, height): (usize, usize),
+) -> Result<()> {
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if let Some(simd) = arithmetic() {
+        return simd
+            .average_rows(out, out_stride, [a, b], stride, (width, height))
+            .ok_or(Error::Internal);
+    }
+    average_rows_scalar(out, out_stride, [a, b], stride, (width, height))
+}
+
+pub(crate) fn average_rows_scalar(
+    out: &mut [u8],
+    out_stride: usize,
+    [a, b]: [&[u8]; 2],
+    stride: usize,
+    (width, height): (usize, usize),
+) -> Result<()> {
+    if !matches!(width, 4 | 8 | 16)
+        || !(1..=16).contains(&height)
+        || out_stride < width
+        || stride < width
+    {
+        return Err(Error::Internal);
+    }
+    let extent = |stride: usize| (height - 1).checked_mul(stride)?.checked_add(width);
+    let out = extent(out_stride)
+        .and_then(|extent| out.get_mut(..extent))
+        .ok_or(Error::Internal)?;
+    let within = |plane: &[u8]| extent(stride).is_some_and(|extent| extent <= plane.len());
+    if !within(a) || !within(b) {
+        return Err(Error::Internal);
+    }
+    for (out, (a, b)) in out
+        .chunks_mut(out_stride)
+        .zip(a.chunks(stride).zip(b.chunks(stride)))
+    {
+        for (out, (&a, &b)) in out.iter_mut().zip(a.iter().zip(b)).take(width) {
+            *out = average(a, b);
+        }
+    }
+    Ok(())
+}
+
 /// The `width` by `width` areas at `at` of both planes, for widths 4, 8
 /// and 16 and a stride of at least the width.
 fn square<'a>(
@@ -259,10 +311,17 @@ mod tests {
             seed ^= seed << 17;
             seed as u8
         };
-        let mut cases = vec![([255; 16], [0; 16]), ([0; 16], [255; 16])];
-        for k in 0..16 {
-            let mut a = [0; 16];
-            a[k] = 255;
+        #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+        if std::is_x86_feature_detected!("avx2") {
+            assert!(
+                arithmetic().is_some(),
+                "AVX2 hosts must test the vector SATD"
+            );
+        }
+        let mut cases = Vec::new();
+        for pattern in 0..1u32 << 16 {
+            let a: [u8; 16] = std::array::from_fn(|k| if pattern >> k & 1 != 0 { 255 } else { 0 });
+            cases.push((a, a.map(|v| 255 - v)));
             cases.push((a, [0; 16]));
             cases.push(([0; 16], a));
         }
@@ -276,6 +335,40 @@ mod tests {
             let want = crate::transform::satd(&a, &b, 0, 4).unwrap();
             assert_eq!(satd4(&a, &b), Ok(want));
             assert_eq!(satd(&a, &b, 0, 4, 4), Ok(want));
+        }
+    }
+
+    #[test]
+    fn averaged_rows_round_up_and_leave_other_samples() {
+        for width in [4, 8, 16] {
+            for height in 1..=16 {
+                let extent = (height - 1) * 40 + width;
+                let a: Vec<u8> = (0..extent).map(|i| (i * 167 + i / 7) as u8).collect();
+                let b: Vec<u8> = (0..extent).map(|i| (i * 59 + 13) as u8).collect();
+                let mut out = vec![7; (height - 1) * 21 + width];
+                let len = out.len();
+                let want: Vec<u8> = (0..len)
+                    .map(|i| {
+                        let (y, x) = (i / 21, i % 21);
+                        if x < width {
+                            let at = y * 40 + x;
+                            (u16::from(a[at]) + u16::from(b[at])).div_ceil(2) as u8
+                        } else {
+                            7
+                        }
+                    })
+                    .collect();
+                let shape = (width, height);
+                assert_eq!(average_rows(&mut out, 21, [&a, &b], 40, shape), Ok(()));
+                assert_eq!(out, want);
+                let refused = Err(Error::Internal);
+                let short = &a[..extent - 1];
+                assert_eq!(average_rows(&mut out, 21, [short, &b], 40, shape), refused);
+                assert_eq!(average_rows(&mut out, 21, [&b, short], 40, shape), refused);
+                let short = &mut out[..len - 1];
+                assert_eq!(average_rows(short, 21, [&a, &b], 40, shape), refused);
+                assert_eq!(out, want);
+            }
         }
     }
 

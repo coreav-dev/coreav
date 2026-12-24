@@ -50,6 +50,7 @@ fuzz_target!(|data: &[u8]| {
         threads,
         sample_rate,
         channels,
+        skip_leading_silence: data.get(2).copied().unwrap_or(0) % 2 == 1,
     };
     // The third byte picks a part of the output, or all of it.
     let part = u64::from(data.get(2).copied().unwrap_or(0));

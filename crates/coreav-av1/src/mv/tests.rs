@@ -4,10 +4,11 @@
 //! on block layouts worked through by hand from the specification.
 
 use super::{Mv, NONE, Search};
+use crate::blocks::TileBlocks;
 use crate::frame::FrameHeader;
 use crate::tables::{BLOCK_4X4, BLOCK_8X8, INTRA_FRAME};
+use crate::tile::ModeInfo;
 use crate::tile::tests::{Config, headers};
-use crate::tile::{FrameBlocks, ModeInfo};
 
 const INTRA: i8 = INTRA_FRAME as i8;
 
@@ -30,7 +31,7 @@ fn header() -> FrameHeader {
 /// Writes a block of `size` at `(row, col)` predicted from `refs` with
 /// `mvs`.
 fn block(
-    blocks: &mut FrameBlocks,
+    blocks: &mut TileBlocks,
     row: usize,
     col: usize,
     size: usize,
@@ -53,7 +54,7 @@ fn block(
 }
 
 /// The search for an 8x8 block at `(4, 4)` of a 64x64 frame in one tile.
-fn search<'a>(blocks: &'a FrameBlocks, hdr: &'a FrameHeader, ref_frame: [i8; 2]) -> Search<'a> {
+fn search<'a>(blocks: &'a TileBlocks, hdr: &'a FrameHeader, ref_frame: [i8; 2]) -> Search<'a> {
     Search {
         blocks,
         hdr,
@@ -74,7 +75,7 @@ fn search<'a>(blocks: &'a FrameBlocks, hdr: &'a FrameHeader, ref_frame: [i8; 2])
 #[test]
 fn a_block_without_candidates_gets_the_global_motion_vector_twice() {
     let hdr = header();
-    let blocks = FrameBlocks::new(16, 16).unwrap();
+    let blocks = TileBlocks::whole(16, 16).unwrap();
     let s = search(&blocks, &hdr, [INTRA, NONE]).find_mv_stack(false);
     assert_eq!(s.num_mv_found, 0);
     assert_eq!(
@@ -87,7 +88,7 @@ fn a_block_without_candidates_gets_the_global_motion_vector_twice() {
 #[test]
 fn a_left_neighbour_is_weighted_rounded_and_clamped() {
     let hdr = header();
-    let mut blocks = FrameBlocks::new(16, 16).unwrap();
+    let mut blocks = TileBlocks::whole(16, 16).unwrap();
     block(
         &mut blocks,
         4,
@@ -111,7 +112,7 @@ fn a_left_neighbour_is_weighted_rounded_and_clamped() {
 #[test]
 fn a_heavier_candidate_is_sorted_first() {
     let hdr = header();
-    let mut blocks = FrameBlocks::new(16, 16).unwrap();
+    let mut blocks = TileBlocks::whole(16, 16).unwrap();
     let a = [-128, 0];
     let b = [0, -256];
     block(&mut blocks, 2, 4, BLOCK_8X8, [INTRA, NONE], [a, [0, 0]]);
@@ -132,7 +133,7 @@ fn a_heavier_candidate_is_sorted_first() {
 #[test]
 fn intra_blocks_and_unwritten_positions_are_not_candidates() {
     let hdr = header();
-    let mut blocks = FrameBlocks::new(16, 16).unwrap();
+    let mut blocks = TileBlocks::whole(16, 16).unwrap();
     block(
         &mut blocks,
         4,
@@ -161,7 +162,7 @@ fn compound_extra_search_takes_partial_matches_with_sign_bias() {
     hdr.force_integer_mv = false;
     hdr.allow_high_precision_mv = true;
     hdr.ref_frame_sign_bias[5] = true;
-    let mut blocks = FrameBlocks::new(16, 16).unwrap();
+    let mut blocks = TileBlocks::whole(16, 16).unwrap();
     let x = [8, -24];
     let y = [-40, 16];
     block(&mut blocks, 4, 2, BLOCK_8X8, [1, NONE], [x, [0, 0]]);
@@ -179,7 +180,7 @@ fn compound_extra_search_takes_partial_matches_with_sign_bias() {
 fn single_prediction_lowers_odd_motion_vectors_without_high_precision() {
     let mut hdr = header();
     hdr.force_integer_mv = false;
-    let mut blocks = FrameBlocks::new(16, 16).unwrap();
+    let mut blocks = TileBlocks::whole(16, 16).unwrap();
     block(&mut blocks, 2, 4, BLOCK_8X8, [2, NONE], [[-41, 17], [0, 0]]);
     let s = search(&blocks, &hdr, [2, NONE]).find_mv_stack(false);
     assert_eq!(s.ref_stack_mv(0, 0), [-40, 16]);
@@ -187,7 +188,7 @@ fn single_prediction_lowers_odd_motion_vectors_without_high_precision() {
 
 /// An 8x8 or 4x4 block at luma sample `(y, x)` of a 1024x256 frame in one
 /// tile.
-fn at(blocks: &FrameBlocks, hdr: &FrameHeader, y: usize, x: usize, size: usize) -> bool {
+fn at(blocks: &TileBlocks, hdr: &FrameHeader, y: usize, x: usize, size: usize) -> bool {
     let s = Search {
         mi_row: y / 4,
         mi_col: x / 4,
@@ -218,7 +219,7 @@ fn at(blocks: &FrameBlocks, hdr: &FrameHeader, y: usize, x: usize, size: usize) 
 #[test]
 fn intra_block_copy_motion_vectors_keep_their_distance() {
     let hdr = header();
-    let blocks = FrameBlocks::new(1, 1).unwrap();
+    let blocks = TileBlocks::whole(1, 1).unwrap();
     assert!(at(&blocks, &hdr, 64, 512, BLOCK_8X8));
     // A 4x4 block with chroma reads 4 more rows and columns above and to
     // its left.

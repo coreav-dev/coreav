@@ -572,7 +572,8 @@ impl Writer {
     }
 
     /// Random `global_motion_params( )`, translation a quarter of the time,
-    /// a quarter of the parameters at an end of their range.
+    /// a quarter of the parameters coded at an end of the last bucket of
+    /// their subexponential code.
     fn gm_params(&mut self, f: &mut Vec<(u32, u32)>) {
         let hp = self.hp_now;
         for _ in 0..7 {
@@ -962,7 +963,9 @@ impl Writer {
         assert!(matches!(obu_read, Obu::FrameHeader { .. }));
         let tiles = self.encode_tiles()?;
         if show_frame {
-            self.outputs.push(rows(self.parser.picture()?));
+            self.outputs.push(rows(
+                self.parser.picture().expect("a shown frame has samples"),
+            ));
         }
         let hdr = self.parser.frame_header()?;
         let tile_size_bytes = hdr.tile_info.tile_size_bytes as usize;
@@ -1006,7 +1009,9 @@ impl Writer {
         let Obu::FrameHeader { shown: Some(_) } = obu_read else {
             panic!("{obu_read:?}");
         };
-        self.outputs.push(rows(self.parser.picture()?));
+        self.outputs.push(rows(
+            self.parser.picture().expect("a shown frame has samples"),
+        ));
         self.unit.extend(header);
         let slot = self.slots[idx];
         if slot.key {
@@ -1353,6 +1358,64 @@ fn damage(rng: &mut Rng, units: &mut Vec<Vec<u8>>) {
             units.remove(i);
         }
     }
+}
+
+/// The bytes of the OBU `rest` starts with, and those of its header.
+fn obu_bytes(rest: &[u8]) -> (usize, usize) {
+    let mut size = 0;
+    let mut header = 1 + usize::from(rest[0] >> 2 & 1);
+    for i in 0.. {
+        let byte = rest[header];
+        header += 1;
+        size |= usize::from(byte & 0x7f) << (7 * i);
+        if byte & 0x80 == 0 {
+            break;
+        }
+    }
+    (header + size, header)
+}
+
+/// A frame whose tile fails leaves nothing behind: the parser holds no more
+/// than before it, and the undamaged frame after it is the stream's.
+#[test]
+fn a_frame_sent_again_after_a_failed_tile_decodes_as_if_sent_once() {
+    let mut rng = Rng(0x5e4d_a6a1_0000_0001);
+    let mut frames = 0;
+    'streams: for stream in streams(9, 40) {
+        let mut parser = Parser::new(Limits::default());
+        let mut outputs = Vec::new();
+        for unit in &stream.units {
+            let mut at = 0;
+            let mut failed = false;
+            while at < unit.len() {
+                let kind = unit[at] >> 3 & 15;
+                let (len, header) = obu_bytes(&unit[at..]);
+                let good = &unit[at..at + len];
+                if kind == 6 && !failed {
+                    let held = parser.held_bytes();
+                    let mut bad = good.to_vec();
+                    let from = header + (len - header) / 2;
+                    bad[from..].iter_mut().for_each(|b| *b = rng.next() as u8);
+                    if parser.read_obu(&bad).is_ok() {
+                        continue 'streams;
+                    }
+                    failed = true;
+                    frames += 1;
+                    assert!(parser.held_bytes() <= held);
+                }
+                let (obu, used) = parser.read_obu(good).unwrap();
+                assert_eq!(used, len);
+                if let Obu::FrameHeader { shown: Some(_) } | Obu::TileGroup { shown: Some(_), .. } =
+                    obu
+                {
+                    outputs.push(rows(parser.picture().unwrap()));
+                }
+                at += len;
+            }
+        }
+        assert!(outputs == stream.outputs);
+    }
+    assert!(frames > 100, "{frames}");
 }
 
 #[test]

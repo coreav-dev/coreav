@@ -35,18 +35,21 @@ pub(crate) trait Symbols {
 }
 
 /// The symbol decoder of one tile.
+///
+/// The process of 8.2.6 appends the bits it reads to `SymbolValue` inverted,
+/// so `SymbolValue` and the bits after it are one number, read by the word.
 pub(crate) struct SymbolDecoder<'a> {
     /// The tile's `sz` bytes.
     data: &'a [u8],
-    /// The position of the next bit, counted from the first bit of `data`.
-    position: usize,
-    /// `SymbolValue`.
-    symbol_value: u32,
+    /// The number of bytes in `value` so far, with the zero bytes that
+    /// follow `data` there.
+    next: usize,
+    /// `SymbolValue`, then the `lookahead` bits after it, inverted.
+    value: u64,
+    /// The number of bits in `value` that the process has not read yet.
+    lookahead: u32,
     /// `SymbolRange`.
     symbol_range: u32,
-    /// `SymbolMaxBits`: negative once the decoder has used zero bits past
-    /// the end of `data`.
-    symbol_max_bits: i64,
     /// `disable_cdf_update`.
     disable_cdf_update: bool,
 }
@@ -55,44 +58,71 @@ impl<'a> SymbolDecoder<'a> {
     /// `init_symbol( sz )` (8.2.2) for a tile whose `sz` bytes are `data`.
     /// The copies of the CDF arrays the process makes are the caller's.
     pub(crate) fn init_symbol(data: &'a [u8], disable_cdf_update: bool) -> Self {
-        let sz_bits = i64::try_from(data.len()).map_or(i64::MAX, |sz| sz.saturating_mul(8));
-        let num_bits = if sz_bits < 15 { sz_bits as u32 } else { 15 };
         let mut decoder = SymbolDecoder {
             data,
-            position: 0,
-            symbol_value: 0,
+            next: 0,
+            value: 0,
+            lookahead: 0,
             symbol_range: 1 << 15,
-            symbol_max_bits: sz_bits - 15,
             disable_cdf_update,
         };
-        let buf = decoder.f(num_bits);
-        let padded_buf = buf << (15 - num_bits);
-        decoder.symbol_value = ((1 << 15) - 1) ^ padded_buf;
+        decoder.refill();
+        decoder.lookahead -= 15;
         decoder
     }
 
-    /// `f(n)`, for `n` up to 15, within `data`.
-    fn f(&mut self, n: u32) -> u32 {
-        let mut x = 0;
-        for _ in 0..n {
-            let byte = self.data.get(self.position / 8).copied().unwrap_or(0);
-            x = (x << 1) | u32::from((byte >> (7 - self.position % 8)) & 1);
-            self.position += 1;
+    /// Appends bytes while `SymbolValue`, of 16 bits, and the bits after it
+    /// fit in `value`: at least 4 when there are fewer than 16 such bits.
+    #[inline(never)]
+    fn refill(&mut self) {
+        let count = (48 - self.lookahead) / 8;
+        let rest = self.data.get(self.next..).unwrap_or_default();
+        if let Some(word) = rest.first_chunk::<8>() {
+            let bytes = !u64::from_be_bytes(*word) >> (64 - 8 * count);
+            self.value = (self.value << (8 * count)) | bytes;
+        } else {
+            for i in 0..count as usize {
+                let byte = rest.get(i).copied().unwrap_or(0);
+                self.value = (self.value << 8) | u64::from(!byte);
+            }
         }
-        x
+        self.next += count as usize;
+        self.lookahead += 8 * count;
+    }
+
+    /// `SymbolMaxBits`: negative once the decoder has used zero bits past
+    /// the end of `data`.
+    fn symbol_max_bits(&self) -> i64 {
+        self.data.len() as i64 * 8 - (self.next as i64 * 8 - i64::from(self.lookahead))
+    }
+
+    /// The end of the symbol decoding process: the symbol is the one whose
+    /// interval is from `cur` to `prev`.
+    #[inline(always)]
+    fn take(&mut self, prev: u32, cur: u32) {
+        self.value -= u64::from(cur) << self.lookahead;
+        let range = prev - cur;
+        let bits = 15 - range.ilog2();
+        self.symbol_range = range << bits;
+        if self.lookahead < bits {
+            self.refill();
+        }
+        self.lookahead -= bits;
     }
 
     /// `exit_symbol( )` (8.2.4): the trailing bits that end the tile must
     /// be a one then zeros to its end, and the decoder may have used at
     /// most 14 of the zero bits past that end.
     pub(crate) fn exit_symbol(self) -> Result<()> {
-        if self.symbol_max_bits < -14 {
+        let symbol_max_bits = self.symbol_max_bits();
+        if symbol_max_bits < -14 {
             return Err(Error::Invalid(
                 "a tile's symbols need more bits than the tile holds",
             ));
         }
-        let trailing_bit_position = self.position - (self.symbol_max_bits + 15).min(15) as usize;
-        let padding_end_position = self.position + self.symbol_max_bits.max(0) as usize;
+        let padding_end_position = self.data.len() * 8;
+        let position = padding_end_position - symbol_max_bits.max(0) as usize;
+        let trailing_bit_position = position - (symbol_max_bits + 15).min(15) as usize;
         let bit = |position: usize| {
             self.data
                 .get(position / 8)
@@ -119,43 +149,46 @@ impl<'a> SymbolDecoder<'a> {
 
 impl Symbols for SymbolDecoder<'_> {
     fn read_symbol(&mut self, cdf: &mut [u16]) -> usize {
-        let n = cdf.len().saturating_sub(1);
-        let mut cur = self.symbol_range;
-        let mut prev;
-        let mut symbol = 0;
-        loop {
-            prev = cur;
-            // cdf[ N - 1 ] is 1 << 15, so the last symbol's `cur` is 0 and
-            // the search ends there.
-            if symbol + 1 >= n {
-                cur = 0;
+        let last = cdf.len().saturating_sub(2);
+        let symbol_value = (self.value >> self.lookahead) as u32;
+        let mut prev = self.symbol_range;
+        // cdf[ N - 1 ] is 1 << 15, so the last symbol's `cur` is 0.
+        let mut cur = 0;
+        let mut symbol = last;
+        let mut least = EC_MIN_PROB * last as u32;
+        for (i, &value) in cdf.iter().take(last).enumerate() {
+            let f = (1u32 << 15).saturating_sub(value.into());
+            let bound =
+                (((self.symbol_range >> 8) * (f >> EC_PROB_SHIFT)) >> (7 - EC_PROB_SHIFT)) + least;
+            if symbol_value >= bound {
+                cur = bound;
+                symbol = i;
                 break;
             }
-            let f = (1 << 15) - u32::from(cdf.get(symbol).copied().unwrap_or(0)).min(1 << 15);
-            cur = (((self.symbol_range >> 8) * (f >> EC_PROB_SHIFT)) >> (7 - EC_PROB_SHIFT))
-                + EC_MIN_PROB * (n - symbol - 1) as u32;
-            if self.symbol_value >= cur {
-                break;
-            }
-            symbol += 1;
+            prev = bound;
+            least -= EC_MIN_PROB;
         }
-        self.symbol_range = prev - cur;
-        self.symbol_value -= cur;
-        let bits = 15 - self.symbol_range.ilog2();
-        self.symbol_range <<= bits;
-        let num_bits = bits.min(self.symbol_max_bits.clamp(0, 15) as u32);
-        let new_data = self.f(num_bits);
-        let padded_data = new_data << (bits - num_bits);
-        self.symbol_value = padded_data ^ (((self.symbol_value + 1) << bits) - 1);
-        self.symbol_max_bits -= i64::from(bits);
+        self.take(prev, cur);
         if !self.disable_cdf_update {
             adapt(cdf, symbol);
         }
         symbol
     }
 
+    #[inline]
+    fn read_bool(&mut self) -> bool {
+        let cur = ((self.symbol_range >> 8) << 7) + EC_MIN_PROB;
+        let bit = self.value < u64::from(cur) << self.lookahead;
+        if bit {
+            self.take(cur, 0);
+        } else {
+            self.take(self.symbol_range, cur);
+        }
+        bit
+    }
+
     fn exhausted(&self) -> bool {
-        self.symbol_max_bits < -14
+        self.symbol_max_bits() < -14
     }
 }
 
@@ -170,16 +203,13 @@ fn adapt(cdf: &mut [u16], symbol: usize) {
         return;
     }
     let rate = 3 + u32::from(*count > 15) + u32::from(*count > 31) + n.ilog2().min(2);
-    let mut tmp = 0;
-    for (i, value) in values.iter_mut().take(n - 1).enumerate() {
-        if i == symbol {
-            tmp = 1 << 15;
-        }
-        if tmp < *value {
-            *value -= (*value - tmp) >> rate;
-        } else {
-            *value += (tmp - *value) >> rate;
-        }
+    let (below, above) = values.split_at_mut(symbol.min(n - 1));
+    for value in below {
+        *value -= *value >> rate;
+    }
+    let above_len = above.len() - 1;
+    for value in above.iter_mut().take(above_len) {
+        *value += ((1 << 15) - *value) >> rate;
     }
     *count += u16::from(*count < 32);
 }

@@ -15,6 +15,7 @@ use super::decode_tile;
 use super::{Rng, bits, coverage, inter_streams, parse_frame};
 use crate::Limits;
 use crate::bits::BitReader;
+use crate::blocks::{FrameBlocks, TileBlocks};
 use crate::cdf::DEFAULT_INTRABC_CDF;
 use crate::error::Error;
 use crate::filter::{add_film_grain, postfilter};
@@ -25,7 +26,6 @@ use crate::recon::Samples;
 use crate::sequence::SequenceHeader;
 use crate::symbol::tests::Encoder;
 use crate::symbol::{SymbolDecoder, Symbols};
-use crate::tile::FrameBlocks;
 use coreav_kernels_av1::conformance_broken;
 
 /// The `loop_filter_ref_deltas` and `loop_filter_mode_deltas` a frame
@@ -780,8 +780,10 @@ fn build_from(rng: &mut Rng, c: Cfg) -> Option<Frame> {
     {
         return None;
     }
-    let mut written =
-        FrameBlocks::new(hdr.size.mi_rows as usize, hdr.size.mi_cols as usize).ok()?;
+    let (rows, cols) = (hdr.size.mi_rows as usize, hdr.size.mi_cols as usize);
+    let c = &seq.color;
+    let sub = (usize::from(c.subsampling_x), usize::from(c.subsampling_y));
+    let mut written = TileBlocks::new(0..rows, 0..cols, sub).ok()?;
     let mut samples = Samples::new(&seq, &hdr).ok()?;
     let mut tiles = Vec::new();
     let zero_bias = rng.below(8);
@@ -802,7 +804,7 @@ fn build_from(rng: &mut Rng, c: Cfg) -> Option<Frame> {
     if broken {
         return None;
     }
-    let mut samples = postfilter(&seq, &hdr, &written, samples)
+    let mut samples = postfilter(&seq, &hdr, &FrameBlocks::of_one(written), samples)
         .expect("the in-loop filters refuse a frame its tiles reconstructed");
     add_film_grain(&seq, &hdr, &mut samples)
         .expect("film grain synthesis refuses a frame the in-loop filters gave");
@@ -841,7 +843,7 @@ fn encode_tile(
     zero_bias: u64,
     seq: &SequenceHeader,
     hdr: &FrameHeader,
-    written: &mut FrameBlocks,
+    written: &mut TileBlocks,
     samples: &mut Samples,
     tile_num: u32,
 ) -> Option<Vec<u8>> {
@@ -1092,7 +1094,8 @@ fn damaged_tiles_fail_with_symbol_errors_never_reconstruction_ones() {
                     _ => t[at..].iter_mut().for_each(|b| *b = 0xff),
                 }
                 let mut blocks =
-                    FrameBlocks::new(hdr.size.mi_rows as usize, hdr.size.mi_cols as usize).unwrap();
+                    TileBlocks::whole(hdr.size.mi_rows as usize, hdr.size.mi_cols as usize)
+                        .unwrap();
                 let mut samples = Samples::new(seq, hdr).unwrap();
                 let decoder = SymbolDecoder::init_symbol(&t, hdr.disable_cdf_update);
                 let result = decode_tile(

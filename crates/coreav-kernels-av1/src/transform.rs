@@ -3,6 +3,8 @@
 //! its output to the prediction (step 3 of the reconstruct process,
 //! section 7.12.3).
 
+#[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+use crate::simd::Avx2;
 use crate::tables::{
     COS128_LOOKUP, SINPI_1_9, SINPI_2_9, SINPI_3_9, SINPI_4_9, TRANSFORM_ROW_SHIFT,
 };
@@ -91,7 +93,7 @@ impl TxSize {
 
 /// A 1D inverse transform.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     Dct,
     Adst,
     Identity,
@@ -229,12 +231,12 @@ fn require(value: i64, bits: u32) {
 fn require(_: i64, _: u32) {}
 
 /// `brev( numBits, x )`.
-fn brev(num_bits: u32, x: usize) -> usize {
+pub(crate) fn brev(num_bits: u32, x: usize) -> usize {
     (0..num_bits).fold(0, |t, i| t | (((x >> i) & 1) << (num_bits - 1 - i)))
 }
 
 /// `cos128( angle )`.
-fn cos128(angle: i32) -> i64 {
+pub(crate) fn cos128(angle: i32) -> i64 {
     let angle2 = (angle & 255) as usize;
     let at = |i: usize| i64::from(COS128_LOOKUP.get(i).copied().unwrap_or(0));
     match angle2 {
@@ -246,9 +248,292 @@ fn cos128(angle: i32) -> i64 {
 }
 
 /// `sin128( angle )`.
-fn sin128(angle: i32) -> i64 {
+pub(crate) fn sin128(angle: i32) -> i64 {
     cos128(angle - 64)
 }
+
+/// The inverse DCT array permutation process (section 7.13.2.2).
+#[inline(always)]
+pub(crate) fn dct_permutation<T: Copy, const N: usize>(t: &mut [T; N], n: u32) {
+    let copy = *t;
+    for (i, to) in t.iter_mut().enumerate().take(1 << n) {
+        *to = copy.get(brev(n, i)).copied().unwrap_or(*to);
+    }
+}
+
+/// The inverse ADST input array permutation process (section 7.13.2.4).
+#[inline(always)]
+pub(crate) fn adst_input_permutation<T: Copy, const N: usize>(t: &mut [T; N], n: u32) {
+    let n0 = 1usize << n;
+    let copy = *t;
+    for (i, to) in t.iter_mut().enumerate().take(n0) {
+        let idx = if i & 1 == 1 { i - 1 } else { n0 - i - 1 };
+        *to = copy.get(idx).copied().unwrap_or(*to);
+    }
+}
+
+/// The inverse ADST output array permutation process (section 7.13.2.5),
+/// but for the negation of the odd elements.
+#[inline(always)]
+pub(crate) fn adst_output_permutation<T: Copy, const N: usize>(t: &mut [T; N], n: u32) {
+    let copy = *t;
+    for (i, to) in t.iter_mut().enumerate().take(1 << n) {
+        let a = (i >> 3) & 1;
+        let b = ((i >> 2) & 1) ^ ((i >> 3) & 1);
+        let c = ((i >> 1) & 1) ^ ((i >> 2) & 1);
+        let d = (i & 1) ^ ((i >> 1) & 1);
+        let idx = ((d << 3) | (c << 2) | (b << 1) | a) >> (4 - n);
+        *to = copy.get(idx).copied().unwrap_or(*to);
+    }
+}
+
+/// The body of a DCT, or an ADST of 8 or 16 points, for a type whose `t` is
+/// the array `T`, over its `get`, `set`, `b`, `h` and `minus`: one sequence
+/// of butterflies for the scalar kernels and for the vector ones, whose
+/// elements are the `T` of several rows or columns.
+macro_rules! butterflies {
+    // The inverse DCT process (section 7.13.2.3).
+    (dct $t:ident, $n:expr, $r:expr) => {{
+        dct_permutation(&mut $t.t, $n);
+        let (n, r) = ($n as usize, $r);
+        let b = |i: usize| brev(2, i) as i32;
+        if n == 6 {
+            for i in 0..16 {
+                $t.b(32 + i, 63 - i, 63 - 4 * brev(4, i) as i32, false);
+            }
+        }
+        if n >= 5 {
+            for i in 0..8 {
+                $t.b(16 + i, 31 - i, 6 + ((brev(3, 7 - i) as i32) << 3), false);
+            }
+        }
+        if n == 6 {
+            for i in 0..16 {
+                $t.h(32 + i * 2, 33 + i * 2, i & 1 == 1, r);
+            }
+        }
+        if n >= 4 {
+            for i in 0..4 {
+                $t.b(8 + i, 15 - i, 12 + (b(3 - i) << 4), false);
+            }
+        }
+        if n >= 5 {
+            for i in 0..8 {
+                $t.h(16 + 2 * i, 17 + 2 * i, i & 1 == 1, r);
+            }
+        }
+        if n == 6 {
+            for i in 0..4 {
+                for j in 0..2 {
+                    $t.b(
+                        62 - i * 4 - j,
+                        33 + i * 4 + j,
+                        60 - 16 * b(i) + 64 * j as i32,
+                        true,
+                    );
+                }
+            }
+        }
+        if n >= 3 {
+            for i in 0..2 {
+                $t.b(4 + i, 7 - i, 56 - 32 * i as i32, false);
+            }
+        }
+        if n >= 4 {
+            for i in 0..4 {
+                $t.h(8 + 2 * i, 9 + 2 * i, i & 1 == 1, r);
+            }
+        }
+        if n >= 5 {
+            for i in 0..2 {
+                for j in 0..2 {
+                    let angle = 24 + ((j as i32) << 6) + ((1 - i as i32) << 5);
+                    $t.b(30 - 4 * i - j, 17 + 4 * i + j, angle, true);
+                }
+            }
+        }
+        if n == 6 {
+            for i in 0..8 {
+                for j in 0..2 {
+                    $t.h(32 + i * 4 + j, 35 + i * 4 - j, i & 1 == 1, r);
+                }
+            }
+        }
+        for i in 0..2 {
+            $t.b(2 * i, 2 * i + 1, 32 + 16 * i as i32, i == 0);
+        }
+        if n >= 3 {
+            for i in 0..2 {
+                $t.h(4 + 2 * i, 5 + 2 * i, i == 1, r);
+            }
+        }
+        if n >= 4 {
+            for i in 0..2 {
+                $t.b(14 - i, 9 + i, 48 + 64 * i as i32, true);
+            }
+        }
+        if n >= 5 {
+            for i in 0..4 {
+                for j in 0..2 {
+                    $t.h(16 + 4 * i + j, 19 + 4 * i - j, i & 1 == 1, r);
+                }
+            }
+        }
+        if n == 6 {
+            for i in 0..2 {
+                for j in 0..4 {
+                    let angle = 56 - i as i32 * 32 + (j as i32 >> 1) * 64;
+                    $t.b(61 - i * 8 - j, 34 + i * 8 + j, angle, true);
+                }
+            }
+        }
+        for i in 0..2 {
+            $t.h(i, 3 - i, false, r);
+        }
+        if n >= 3 {
+            $t.b(6, 5, 32, true);
+        }
+        if n >= 4 {
+            for i in 0..2 {
+                for j in 0..2 {
+                    $t.h(8 + 4 * i + j, 11 + 4 * i - j, i == 1, r);
+                }
+            }
+        }
+        if n >= 5 {
+            for i in 0..4 {
+                $t.b(29 - i, 18 + i, 48 + (i as i32 >> 1) * 64, true);
+            }
+        }
+        if n == 6 {
+            for i in 0..4 {
+                for j in 0..4 {
+                    $t.h(32 + 8 * i + j, 39 + 8 * i - j, i & 1 == 1, r);
+                }
+            }
+        }
+        if n >= 3 {
+            for i in 0..4 {
+                $t.h(i, 7 - i, false, r);
+            }
+        }
+        if n >= 4 {
+            for i in 0..2 {
+                $t.b(13 - i, 10 + i, 32, true);
+            }
+        }
+        if n >= 5 {
+            for i in 0..2 {
+                for j in 0..4 {
+                    $t.h(16 + i * 8 + j, 23 + i * 8 - j, i == 1, r);
+                }
+            }
+        }
+        if n == 6 {
+            for i in 0..8 {
+                $t.b(59 - i, 36 + i, if i < 4 { 48 } else { 112 }, true);
+            }
+        }
+        if n >= 4 {
+            for i in 0..8 {
+                $t.h(i, 15 - i, false, r);
+            }
+        }
+        if n >= 5 {
+            for i in 0..4 {
+                $t.b(27 - i, 20 + i, 32, true);
+            }
+        }
+        if n == 6 {
+            for i in 0..8 {
+                $t.h(32 + i, 47 - i, false, r);
+                $t.h(48 + i, 63 - i, true, r);
+            }
+        }
+        if n >= 5 {
+            for i in 0..16 {
+                $t.h(i, 31 - i, false, r);
+            }
+        }
+        if n == 6 {
+            for i in 0..8 {
+                $t.b(55 - i, 40 + i, 32, true);
+            }
+        }
+        if n == 6 {
+            for i in 0..32 {
+                $t.h(i, 63 - i, false, r);
+            }
+        }
+    }};
+    // The inverse ADST8 process (section 7.13.2.7).
+    (adst8 $t:ident, $r:expr) => {{
+        let r = $r;
+        adst_input_permutation(&mut $t.t, 3);
+        for i in 0..4 {
+            $t.b(2 * i, 2 * i + 1, 60 - 16 * i as i32, true);
+        }
+        for i in 0..4 {
+            $t.h(i, 4 + i, false, r);
+        }
+        for i in 0..2 {
+            $t.b(4 + 3 * i, 5 + i, 48 - 32 * i as i32, true);
+        }
+        for i in 0..2 {
+            for j in 0..2 {
+                $t.h(4 * j + i, 2 + 4 * j + i, false, r);
+            }
+        }
+        for i in 0..2 {
+            $t.b(2 + 4 * i, 3 + 4 * i, 32, true);
+        }
+        adst_output_permutation(&mut $t.t, 3);
+        for i in (1..8).step_by(2) {
+            let v = $t.minus($t.get(i));
+            $t.set(i, v);
+        }
+    }};
+    // The inverse ADST16 process (section 7.13.2.8).
+    (adst16 $t:ident, $r:expr) => {{
+        let r = $r;
+        adst_input_permutation(&mut $t.t, 4);
+        for i in 0..8 {
+            $t.b(2 * i, 2 * i + 1, 62 - 8 * i as i32, true);
+        }
+        for i in 0..8 {
+            $t.h(i, 8 + i, false, r);
+        }
+        for i in 0..2 {
+            $t.b(8 + 2 * i, 9 + 2 * i, 56 - 32 * i as i32, true);
+            $t.b(13 + 2 * i, 12 + 2 * i, 8 + 32 * i as i32, true);
+        }
+        for i in 0..4 {
+            for j in 0..2 {
+                $t.h(8 * j + i, 4 + 8 * j + i, false, r);
+            }
+        }
+        for i in 0..2 {
+            for j in 0..2 {
+                $t.b(4 + 8 * j + 3 * i, 5 + 8 * j + i, 48 - 32 * i as i32, true);
+            }
+        }
+        for i in 0..2 {
+            for j in 0..4 {
+                $t.h(4 * j + i, 2 + 4 * j + i, false, r);
+            }
+        }
+        for i in 0..4 {
+            $t.b(2 + 4 * i, 3 + 4 * i, 32, true);
+        }
+        adst_output_permutation(&mut $t.t, 4);
+        for i in (1..16).step_by(2) {
+            let v = $t.minus($t.get(i));
+            $t.set(i, v);
+        }
+    }};
+}
+#[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+pub(crate) use butterflies;
 
 impl Butterfly {
     fn get(&self, i: usize) -> i64 {
@@ -261,6 +546,22 @@ impl Butterfly {
         }
     }
 
+    fn minus(&self, v: i64) -> i64 {
+        self.stored(-v)
+    }
+
+    /// `v` as `T` holds it. In a transform with a 16-bit range a value
+    /// outside it saturates. Section 7.13.2 has no such value in a
+    /// conforming stream and defines no output for another one; this gives
+    /// every kernel the same.
+    fn stored(&self, v: i64) -> i64 {
+        if self.r == 16 {
+            v.clamp(i64::from(i16::MIN), i64::from(i16::MAX))
+        } else {
+            v
+        }
+    }
+
     /// `B( a, b, angle, flip, r )`.
     fn b(&mut self, a: usize, b: usize, angle: i32, flip: bool) {
         let (ta, tb) = (self.get(a), self.get(b));
@@ -270,8 +571,8 @@ impl Butterfly {
         require(x, self.r);
         require(y, self.r);
         let (x, y) = if flip { (y, x) } else { (x, y) };
-        self.set(a, x);
-        self.set(b, y);
+        self.set(a, self.stored(x));
+        self.set(b, self.stored(y));
     }
 
     /// `H( a, b, flip, r )`.
@@ -284,212 +585,19 @@ impl Butterfly {
         self.set(b, (x - y).clamp(min, max));
     }
 
-    /// The inverse DCT array permutation process (section 7.13.2.2).
-    fn dct_permutation(&mut self, n: u32) {
-        let copy = self.t;
-        for i in 0..1usize << n {
-            self.set(i, copy.get(brev(n, i)).copied().unwrap_or(0));
-        }
-    }
-
     /// The inverse DCT process (section 7.13.2.3).
     fn dct(&mut self, n: u32, r: u32) {
-        self.dct_permutation(n);
-        let n = n as usize;
-        let b = |i: usize| brev(2, i) as i32;
-        if n == 6 {
-            for i in 0..16 {
-                self.b(32 + i, 63 - i, 63 - 4 * brev(4, i) as i32, false);
-            }
-        }
-        if n >= 5 {
-            for i in 0..8 {
-                self.b(16 + i, 31 - i, 6 + ((brev(3, 7 - i) as i32) << 3), false);
-            }
-        }
-        if n == 6 {
-            for i in 0..16 {
-                self.h(32 + i * 2, 33 + i * 2, i & 1 == 1, r);
-            }
-        }
-        if n >= 4 {
-            for i in 0..4 {
-                self.b(8 + i, 15 - i, 12 + (b(3 - i) << 4), false);
-            }
-        }
-        if n >= 5 {
-            for i in 0..8 {
-                self.h(16 + 2 * i, 17 + 2 * i, i & 1 == 1, r);
-            }
-        }
-        if n == 6 {
-            for i in 0..4 {
-                for j in 0..2 {
-                    self.b(
-                        62 - i * 4 - j,
-                        33 + i * 4 + j,
-                        60 - 16 * b(i) + 64 * j as i32,
-                        true,
-                    );
-                }
-            }
-        }
-        if n >= 3 {
-            for i in 0..2 {
-                self.b(4 + i, 7 - i, 56 - 32 * i as i32, false);
-            }
-        }
-        if n >= 4 {
-            for i in 0..4 {
-                self.h(8 + 2 * i, 9 + 2 * i, i & 1 == 1, r);
-            }
-        }
-        if n >= 5 {
-            for i in 0..2 {
-                for j in 0..2 {
-                    let angle = 24 + ((j as i32) << 6) + ((1 - i as i32) << 5);
-                    self.b(30 - 4 * i - j, 17 + 4 * i + j, angle, true);
-                }
-            }
-        }
-        if n == 6 {
-            for i in 0..8 {
-                for j in 0..2 {
-                    self.h(32 + i * 4 + j, 35 + i * 4 - j, i & 1 == 1, r);
-                }
-            }
-        }
-        for i in 0..2 {
-            self.b(2 * i, 2 * i + 1, 32 + 16 * i as i32, i == 0);
-        }
-        if n >= 3 {
-            for i in 0..2 {
-                self.h(4 + 2 * i, 5 + 2 * i, i == 1, r);
-            }
-        }
-        if n >= 4 {
-            for i in 0..2 {
-                self.b(14 - i, 9 + i, 48 + 64 * i as i32, true);
-            }
-        }
-        if n >= 5 {
-            for i in 0..4 {
-                for j in 0..2 {
-                    self.h(16 + 4 * i + j, 19 + 4 * i - j, i & 1 == 1, r);
-                }
-            }
-        }
-        if n == 6 {
-            for i in 0..2 {
-                for j in 0..4 {
-                    let angle = 56 - i as i32 * 32 + (j as i32 >> 1) * 64;
-                    self.b(61 - i * 8 - j, 34 + i * 8 + j, angle, true);
-                }
-            }
-        }
-        for i in 0..2 {
-            self.h(i, 3 - i, false, r);
-        }
-        if n >= 3 {
-            self.b(6, 5, 32, true);
-        }
-        if n >= 4 {
-            for i in 0..2 {
-                for j in 0..2 {
-                    self.h(8 + 4 * i + j, 11 + 4 * i - j, i == 1, r);
-                }
-            }
-        }
-        if n >= 5 {
-            for i in 0..4 {
-                self.b(29 - i, 18 + i, 48 + (i as i32 >> 1) * 64, true);
-            }
-        }
-        if n == 6 {
-            for i in 0..4 {
-                for j in 0..4 {
-                    self.h(32 + 8 * i + j, 39 + 8 * i - j, i & 1 == 1, r);
-                }
-            }
-        }
-        if n >= 3 {
-            for i in 0..4 {
-                self.h(i, 7 - i, false, r);
-            }
-        }
-        if n >= 4 {
-            for i in 0..2 {
-                self.b(13 - i, 10 + i, 32, true);
-            }
-        }
-        if n >= 5 {
-            for i in 0..2 {
-                for j in 0..4 {
-                    self.h(16 + i * 8 + j, 23 + i * 8 - j, i == 1, r);
-                }
-            }
-        }
-        if n == 6 {
-            for i in 0..8 {
-                self.b(59 - i, 36 + i, if i < 4 { 48 } else { 112 }, true);
-            }
-        }
-        if n >= 4 {
-            for i in 0..8 {
-                self.h(i, 15 - i, false, r);
-            }
-        }
-        if n >= 5 {
-            for i in 0..4 {
-                self.b(27 - i, 20 + i, 32, true);
-            }
-        }
-        if n == 6 {
-            for i in 0..8 {
-                self.h(32 + i, 47 - i, false, r);
-                self.h(48 + i, 63 - i, true, r);
-            }
-        }
-        if n >= 5 {
-            for i in 0..16 {
-                self.h(i, 31 - i, false, r);
-            }
-        }
-        if n == 6 {
-            for i in 0..8 {
-                self.b(55 - i, 40 + i, 32, true);
-            }
-        }
-        if n == 6 {
-            for i in 0..32 {
-                self.h(i, 63 - i, false, r);
-            }
-        }
+        butterflies!(dct self, n, r)
     }
 
-    /// The inverse ADST input array permutation process (section 7.13.2.4).
-    fn adst_input_permutation(&mut self, n: u32) {
-        let n0 = 1usize << n;
-        let copy = self.t;
-        for i in 0..n0 {
-            let idx = if i & 1 == 1 { i - 1 } else { n0 - i - 1 };
-            self.set(i, copy.get(idx).copied().unwrap_or(0));
-        }
+    /// The inverse ADST8 process (section 7.13.2.7).
+    fn adst8(&mut self, r: u32) {
+        butterflies!(adst8 self, r)
     }
 
-    /// The inverse ADST output array permutation process (section 7.13.2.5).
-    fn adst_output_permutation(&mut self, n: u32) {
-        let n0 = 1usize << n;
-        let copy = self.t;
-        for i in 0..n0 {
-            let a = (i >> 3) & 1;
-            let b = ((i >> 2) & 1) ^ ((i >> 3) & 1);
-            let c = ((i >> 1) & 1) ^ ((i >> 2) & 1);
-            let d = (i & 1) ^ ((i >> 1) & 1);
-            let idx = ((d << 3) | (c << 2) | (b << 1) | a) >> (4 - n);
-            let v = copy.get(idx).copied().unwrap_or(0);
-            self.set(i, if i & 1 == 1 { -v } else { v });
-        }
+    /// The inverse ADST16 process (section 7.13.2.8).
+    fn adst16(&mut self, r: u32) {
+        butterflies!(adst16 self, r)
     }
 
     /// The inverse ADST4 process (section 7.13.2.6).
@@ -533,65 +641,8 @@ impl Butterfly {
             require(*v, self.r + 12);
         }
         for (i, x) in x.into_iter().enumerate() {
-            self.set(i, round2(x, 12));
+            self.set(i, self.stored(round2(x, 12)));
         }
-    }
-
-    /// The inverse ADST8 process (section 7.13.2.7).
-    fn adst8(&mut self, r: u32) {
-        self.adst_input_permutation(3);
-        for i in 0..4 {
-            self.b(2 * i, 2 * i + 1, 60 - 16 * i as i32, true);
-        }
-        for i in 0..4 {
-            self.h(i, 4 + i, false, r);
-        }
-        for i in 0..2 {
-            self.b(4 + 3 * i, 5 + i, 48 - 32 * i as i32, true);
-        }
-        for i in 0..2 {
-            for j in 0..2 {
-                self.h(4 * j + i, 2 + 4 * j + i, false, r);
-            }
-        }
-        for i in 0..2 {
-            self.b(2 + 4 * i, 3 + 4 * i, 32, true);
-        }
-        self.adst_output_permutation(3);
-    }
-
-    /// The inverse ADST16 process (section 7.13.2.8).
-    fn adst16(&mut self, r: u32) {
-        self.adst_input_permutation(4);
-        for i in 0..8 {
-            self.b(2 * i, 2 * i + 1, 62 - 8 * i as i32, true);
-        }
-        for i in 0..8 {
-            self.h(i, 8 + i, false, r);
-        }
-        for i in 0..2 {
-            self.b(8 + 2 * i, 9 + 2 * i, 56 - 32 * i as i32, true);
-            self.b(13 + 2 * i, 12 + 2 * i, 8 + 32 * i as i32, true);
-        }
-        for i in 0..4 {
-            for j in 0..2 {
-                self.h(8 * j + i, 4 + 8 * j + i, false, r);
-            }
-        }
-        for i in 0..2 {
-            for j in 0..2 {
-                self.b(4 + 8 * j + 3 * i, 5 + 8 * j + i, 48 - 32 * i as i32, true);
-            }
-        }
-        for i in 0..2 {
-            for j in 0..4 {
-                self.h(4 * j + i, 2 + 4 * j + i, false, r);
-            }
-        }
-        for i in 0..4 {
-            self.b(2 + 4 * i, 3 + 4 * i, 32, true);
-        }
-        self.adst_output_permutation(4);
     }
 
     /// The inverse identity transform process (section 7.13.2.15).
@@ -703,6 +754,21 @@ pub fn inverse_transform_add<P: Pixel>(
     let col_clamp_range = (bd + 6).max(16);
     let col_min = -(1i64 << (col_clamp_range - 1));
     let col_max = (1i64 << (col_clamp_range - 1)) - 1;
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    let added = !lossless
+        && Avx2::detect().is_some_and(|avx2| {
+            let (at, log2, parts) = ((x, y), (log2w, log2h), tx_type.parts());
+            let done =
+                avx2.inverse_transform_add(plane, at, log2, parts, row_shift, dequant, bit_depth);
+            done.is_some()
+        });
+    #[cfg(not(all(target_arch = "x86_64", not(feature = "scalar"))))]
+    let added = false;
+    // With `conformance` the scalar transforms run as well, to report the
+    // values outside the ranges.
+    if added && !cfg!(feature = "conformance") {
+        return Some(());
+    }
     let mut residual = [0i64; 64 * 64];
     let mut t = Butterfly { t: [0; 64], r: 0 };
     for i in 0..h {
@@ -738,6 +804,9 @@ pub fn inverse_transform_add<P: Pixel>(
                 *r = round2(t.get(i), col_shift);
             }
         }
+    }
+    if added {
+        return Some(());
     }
     for i in 0..h {
         let yy = if flip_ud { h - i - 1 } else { i };

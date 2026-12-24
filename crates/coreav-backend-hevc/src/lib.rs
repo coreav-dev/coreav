@@ -109,7 +109,13 @@ impl Backend for NativeHevc {
         name.try_reserve_exact(DECODER_NAME.len())
             .map_err(|_| limit("HEVC decoder name allocation"))?;
         name.push_str(DECODER_NAME);
-        let output = Output::new(limits.clone(), deadline, stream.color, name.capacity())?;
+        let output = Output::new(
+            limits.clone(),
+            deadline,
+            stream.color,
+            name.capacity(),
+            threads,
+        )?;
         decoder
             .set_external_memory(output.retained_bytes()?)
             .map_err(codec_error)?;

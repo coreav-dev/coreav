@@ -189,12 +189,34 @@ pub trait PacketSource {
 #[cfg(test)]
 mod frames_tests;
 
-/// Format timing values that may differ only at the output boundary.
+/// Format timing values as `ffprobe` prints them, where they may differ from
+/// the planning report's.
 #[derive(Clone, Debug)]
 pub struct FormatTiming {
-    start: Value,
+    /// The file's start time.
+    pub start: Value,
     duration: Value,
     bit_rate: Value,
+}
+
+/// [`Report::format`] and [`Report::iso_format_output`] with the start of a
+/// track whose edit list is beyond the simple model taken from its packets.
+#[derive(Clone, Debug)]
+pub struct CopyTiming {
+    pub(super) format: Entries,
+    pub(super) output: FormatTiming,
+}
+
+impl Report {
+    /// The report whose timing decides whether a stream copy is native.
+    pub fn for_copy(&self) -> Report {
+        let mut report = self.clone();
+        if let Some(timing) = report.copy_timing.take() {
+            report.format = timing.format;
+            report.iso_format_output = Some(timing.output);
+        }
+        report
+    }
 }
 
 /// Everything but the packets.
@@ -212,6 +234,9 @@ pub struct Report {
     pub format: Entries,
     /// ISO format timing for output only, separate from stream-copy planning.
     pub iso_format_output: Option<FormatTiming>,
+    /// The timing that decides whether a stream copy of an ISO file is
+    /// native, absent where it is the timing above.
+    pub copy_timing: Option<CopyTiming>,
     /// The format's tags.
     pub format_tags: Vec<(String, String)>,
     /// Whether complete ISO metadata establishes supported names, absent otherwise.

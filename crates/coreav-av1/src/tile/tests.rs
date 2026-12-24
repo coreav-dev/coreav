@@ -5,8 +5,9 @@
 //! must read back the same symbols and the same block arrays and pass the
 //! exit process, and a tile whose trailing bits are broken must fail.
 
-use super::{FrameBlocks, TileFrame};
+use super::TileFrame;
 use crate::bits::BitReader;
+use crate::blocks::TileBlocks;
 use crate::cdf::Cdfs;
 use crate::error::{Error, Result};
 use crate::frame::{Context, FrameHeader};
@@ -28,7 +29,7 @@ pub(crate) fn decode_tile<S: Symbols>(
     sd: S,
     seq: &SequenceHeader,
     hdr: &FrameHeader,
-    blocks: &mut FrameBlocks,
+    blocks: &mut TileBlocks,
     samples: &mut Samples,
     tile_num: u32,
 ) -> Result<S> {
@@ -527,10 +528,10 @@ fn round_trip_blocks(
     hdr: &FrameHeader,
     seed: u64,
     first_percent: u64,
-) -> (Tiles, FrameBlocks) {
+) -> (Tiles, TileBlocks) {
     let (mi_rows, mi_cols) = (hdr.size.mi_rows as usize, hdr.size.mi_cols as usize);
-    let mut written = FrameBlocks::new(mi_rows, mi_cols).unwrap();
-    let mut read = FrameBlocks::new(mi_rows, mi_cols).unwrap();
+    let mut written = TileBlocks::whole(mi_rows, mi_cols).unwrap();
+    let mut read = TileBlocks::whole(mi_rows, mi_cols).unwrap();
     let mut written_samples = Samples::new(seq, hdr).unwrap();
     let mut read_samples = Samples::new(seq, hdr).unwrap();
     let mut out = Vec::new();
@@ -664,7 +665,7 @@ fn small_frame() -> (SequenceHeader, FrameHeader) {
 
 fn decode(seq: &SequenceHeader, hdr: &FrameHeader, tile: &[u8]) -> Result<()> {
     let mut blocks =
-        FrameBlocks::new(hdr.size.mi_rows as usize, hdr.size.mi_cols as usize).unwrap();
+        TileBlocks::whole(hdr.size.mi_rows as usize, hdr.size.mi_cols as usize).unwrap();
     let sd = SymbolDecoder::init_symbol(tile, hdr.disable_cdf_update);
     let mut samples = Samples::new(seq, hdr)?;
     decode_tile(sd, seq, hdr, &mut blocks, &mut samples, 0)?.exit_symbol()
@@ -704,7 +705,7 @@ fn a_tile_too_short_for_its_frame_stops_early() {
     })
     .unwrap();
     let mut blocks =
-        FrameBlocks::new(hdr.size.mi_rows as usize, hdr.size.mi_cols as usize).unwrap();
+        TileBlocks::whole(hdr.size.mi_rows as usize, hdr.size.mi_cols as usize).unwrap();
     let mut log = Vec::new();
     let counter = Recorder {
         inner: SymbolDecoder::init_symbol(&[0x80], false),

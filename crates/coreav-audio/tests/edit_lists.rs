@@ -389,6 +389,55 @@ fn a_leading_empty_edit_is_silence() {
     );
 }
 
+/// `skip_leading_silence` leaves out the empty edits before the media and
+/// nothing else.
+#[test]
+fn the_leading_silence_can_be_left_out() {
+    for edits in [
+        &[(100, -1), (227, 0)][..],
+        &[(60, -1), (40, -1), (50, 0), (30, -1), (50, 4410)],
+        &[(50, 0), (30, -1), (50, 4410)],
+    ] {
+        let file = mp4(10, Some(edits), 1000);
+        let (whole, all) = run(&file, 1, &Limits::default()).unwrap();
+        for threads in [1, 3] {
+            let mut sink = Keep::default();
+            let summary = decode(
+                SliceSource::new(&file),
+                &Options {
+                    threads,
+                    skip_leading_silence: true,
+                    ..Options::default()
+                },
+                &Limits::default(),
+                &mut sink,
+            )
+            .unwrap();
+            let start = usize::try_from(whole.timeline.start).unwrap();
+            let kept: Vec<u8> = all[start..].iter().flat_map(|s| s.to_le_bytes()).collect();
+            assert!(sink.0 == kept, "{edits:?} on {threads} threads");
+            assert_eq!(summary.samples, whole.samples - whole.timeline.start);
+            assert_eq!(summary.timeline.start, 0, "{edits:?}");
+        }
+    }
+}
+
+/// A delay with no sample count is an error, not an empty output.
+#[test]
+fn an_uncountable_leading_silence_is_refused() {
+    let file = mp4(10, Some(&[(1 << 62, -1), (227, 0)]), 1000);
+    let result = decode(
+        SliceSource::new(&file),
+        &Options {
+            skip_leading_silence: true,
+            ..Options::default()
+        },
+        &Limits::default(),
+        &mut Keep::default(),
+    );
+    assert!(matches!(result, Err(Error::Unsupported(_))), "{result:?}");
+}
+
 /// Every write is whole sample frames, as `Sink` promises, silence
 /// included: 4 KiB is not a multiple of a 3-byte frame.
 #[test]

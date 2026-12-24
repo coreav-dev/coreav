@@ -49,10 +49,24 @@ pub(crate) fn norm(qp: u8, position: usize) -> Result<i64> {
         .ok_or(Error::Internal)
 }
 
+fn step(qp: u8) -> Result<u64> {
+    Ok(norm(qp, 0)?.unsigned_abs() << (qp / 6))
+}
+
+/// The weight of a bit against squared error, in 1/512.
 pub(crate) fn rate_weight(qp: u8) -> Result<u64> {
-    let step = norm(qp, 0)?.unsigned_abs() << (qp / 6);
+    let step = step(qp)?;
     Ok(step * step / 4)
 }
+
+/// The weight of a bit against absolute error, the square root of
+/// [`rate_weight`], in 1/[`ABSOLUTE_UNIT`].
+pub(crate) fn absolute_rate_weight(qp: u8) -> Result<u64> {
+    step(qp)
+}
+
+/// 2 * sqrt(512) * 256, for rates in 1/256 bit.
+pub(crate) const ABSOLUTE_UNIT: u64 = 11585;
 
 fn rounded(numerator: i64, denominator: i64, offset: u64) -> Result<i32> {
     let magnitude = (numerator.unsigned_abs()
@@ -263,6 +277,34 @@ impl Quant {
         at: usize,
         stride: usize,
     ) -> Result<()> {
+        if dc.unwrap_or(0) == 0 && is_zero(levels) {
+            return Ok(());
+        }
+        #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+        if let Some(simd) = crate::kernels::arithmetic()
+            && stride >= 4
+            && let Some(block) = samples.get_mut(at..at + 3 * stride + 4)
+        {
+            let mut rows = [0; 4];
+            for (j, row) in rows.iter_mut().enumerate() {
+                *row = u32::from_ne_bytes(
+                    *block
+                        .get(j * stride..)
+                        .and_then(<[u8]>::first_chunk::<4>)
+                        .ok_or(Error::Internal)?,
+                );
+            }
+            let rows = simd
+                .reconstruct(levels, &self.scale, dc, rows)
+                .ok_or(Error::Coefficient)?;
+            for (j, row) in rows.iter().enumerate() {
+                *block
+                    .get_mut(j * stride..)
+                    .and_then(<[u8]>::first_chunk_mut::<4>)
+                    .ok_or(Error::Internal)? = row.to_ne_bytes();
+            }
+            return Ok(());
+        }
         let mut coefficients = [0; 16];
         if !is_zero(levels) {
             coefficients = self.scaled(levels);
@@ -274,36 +316,6 @@ impl Quant {
             *first = dc;
         }
         if is_zero(&coefficients) {
-            return Ok(());
-        }
-        #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
-        if let Some(simd) = crate::kernels::arithmetic()
-            && stride >= 4
-        {
-            let Some(block) = samples.get_mut(at..at + 3 * stride + 4) else {
-                simd.inverse(&coefficients).ok_or(Error::Coefficient)?;
-                return Err(Error::Internal);
-            };
-            let mut rows = [0; 4];
-            for (j, row) in rows.iter_mut().enumerate() {
-                let start = j * stride;
-                *row = u32::from_ne_bytes(
-                    *block
-                        .get(start..)
-                        .and_then(<[u8]>::first_chunk::<4>)
-                        .ok_or(Error::Internal)?,
-                );
-            }
-            let rows = simd
-                .inverse_add(&coefficients, rows)
-                .ok_or(Error::Coefficient)?;
-            for (j, row) in rows.iter().enumerate() {
-                let start = j * stride;
-                block
-                    .get_mut(start..start + 4)
-                    .ok_or(Error::Internal)?
-                    .copy_from_slice(&row.to_ne_bytes());
-            }
             return Ok(());
         }
         let residual = inverse(coefficients).ok_or(Error::Coefficient)?;

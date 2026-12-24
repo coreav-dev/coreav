@@ -3,6 +3,7 @@
 use super::*;
 use crate::api::REFERENCES;
 use crate::motion::{Layout, Part};
+use std::num::NonZeroU64;
 
 const SPLIT_SATD: u64 = 64;
 const SETTLED_SPLIT_SATD: u64 = 4 * SPLIT_SATD;
@@ -399,6 +400,17 @@ pub(super) fn predict_inter(
 /// Replaces the samples of `out` in the area of `part` by their rounded
 /// average with those of `other` (Equation 8-273).
 fn average(out: &mut Tile, other: &Tile, part: Part) -> Result<()> {
+    if part.width >= 4 {
+        let own = out.clone();
+        let at = Tile::at(part.x, part.y);
+        return crate::kernels::average_rows(
+            out.0.get_mut(at..).ok_or(Error::Internal)?,
+            STRIDE,
+            [&own.0, &other.0].map(|tile| tile.get(at..).unwrap_or_default()),
+            STRIDE,
+            (part.width, part.height),
+        );
+    }
     for row in part.y..part.y + part.height {
         let at = Tile::at(part.x, row);
         let out = out.0.get_mut(at..at + part.width).ok_or(Error::Internal)?;
@@ -445,14 +457,12 @@ pub(super) fn predict_one(
 ) -> Result<()> {
     if component == 0 {
         let samples = reference.luma((mx * 16 + part.x, my * 16 + part.y), mv)?;
-        let stride = reference.luma_stride();
-        let at = Tile::at(part.x, part.y);
-        return match part.width {
-            4 => luma_rows::<4>(tile, at, samples, stride, part.height),
-            8 => luma_rows::<8>(tile, at, samples, stride, part.height),
-            16 => luma_rows::<16>(tile, at, samples, stride, part.height),
-            _ => Err(Error::Internal),
-        };
+        let out = tile
+            .0
+            .get_mut(Tile::at(part.x, part.y)..)
+            .ok_or(Error::Internal)?;
+        let shape = (part.width, part.height);
+        return crate::kernels::average_rows(out, STRIDE, samples, reference.luma_stride(), shape);
     }
     let (x, y) = (part.x / 2, part.y / 2);
     let (width, height) = (part.width / 2, part.height / 2);
@@ -461,33 +471,6 @@ pub(super) fn predict_one(
     let dst = BlockMut::new(&mut tile.0, Tile::at(x, y), STRIDE, width, height)
         .map_err(|_| Error::Internal)?;
     crate::kernels::pixels().chroma_mc(dst, src, xf, yf);
-    Ok(())
-}
-
-fn luma_rows<const W: usize>(
-    tile: &mut Tile,
-    at: usize,
-    [a, b]: [&[u8]; 2],
-    stride: usize,
-    height: usize,
-) -> Result<()> {
-    if stride < W {
-        return Err(Error::Internal);
-    }
-    for row in 0..height {
-        let (Some(out), Some(a), Some(b)) = (
-            tile.0
-                .get_mut(at + row * STRIDE..)
-                .and_then(<[u8]>::first_chunk_mut::<W>),
-            a.get(row * stride..).and_then(<[u8]>::first_chunk::<W>),
-            b.get(row * stride..).and_then(<[u8]>::first_chunk::<W>),
-        ) else {
-            return Err(Error::Internal);
-        };
-        for (out, (&a, &b)) in out.iter_mut().zip(a.iter().zip(b)) {
-            *out = crate::kernels::average(a, b);
-        }
-    }
     Ok(())
 }
 
@@ -522,13 +505,83 @@ impl<'a> Search<'a> {
 
 type Ranked = (u64, u32, Mv);
 
+/// A probed vector as one integer: the complement of its score, its vector
+/// rate and the vector, from the most significant bits down. Integers compare
+/// in the reverse order of the tuples of the three, and no vector is 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Probed(NonZeroU64);
+
+impl Probed {
+    const VECTOR: u32 = 26;
+    const RATE: u32 = 19;
+    const SCORE: u32 = 19;
+
+    fn new(score: u64, rate: u32, mv: Mv) -> Result<Self> {
+        if score >= (1 << Self::SCORE) - 1 || rate >> Self::RATE != 0 || !mv.valid() {
+            return Err(Error::Internal);
+        }
+        let key = (score << Self::RATE | u64::from(rate)) << Self::VECTOR | Self::vector(mv);
+        NonZeroU64::new(!key).map(Self).ok_or(Error::Internal)
+    }
+
+    /// This vector with `sad` added to its score.
+    fn plus(self, sad: u64) -> Result<Self> {
+        if sad >= self.score() ^ ((1 << Self::SCORE) - 1) {
+            return Err(Error::Internal);
+        }
+        NonZeroU64::new(self.0.get() - (sad << (Self::RATE + Self::VECTOR)))
+            .map(Self)
+            .ok_or(Error::Internal)
+    }
+
+    fn vector(mv: Mv) -> u64 {
+        u64::from((mv.x + 8192) as u32) << 12 | u64::from((mv.y + 2048) as u32)
+    }
+
+    fn key(held: Option<Self>) -> u64 {
+        held.map_or(0, |held| held.0.get())
+    }
+
+    /// The better of two vectors.
+    fn best(a: Option<Self>, b: Option<Self>) -> Option<Self> {
+        NonZeroU64::new(Self::key(a).max(Self::key(b))).map(Self)
+    }
+
+    /// The worse of two vectors, or none when either is missing.
+    fn worst(a: Option<Self>, b: Option<Self>) -> Option<Self> {
+        NonZeroU64::new(Self::key(a).min(Self::key(b))).map(Self)
+    }
+
+    fn score(self) -> u64 {
+        !self.0.get() >> (Self::RATE + Self::VECTOR)
+    }
+
+    fn rate(self) -> u32 {
+        (!self.0.get() >> Self::VECTOR) as u32 & ((1 << Self::RATE) - 1)
+    }
+
+    fn mv(self) -> Mv {
+        let key = !self.0.get();
+        Mv {
+            x: (key >> 12 & 0x3fff) as i32 - 8192,
+            y: (key & 0xfff) as i32 - 2048,
+        }
+    }
+
+    fn is(self, mv: Mv) -> bool {
+        !self.0.get() & ((1 << Self::VECTOR) - 1) == Self::vector(mv)
+    }
+}
+
 pub(super) struct Motions {
-    seen: [Option<Ranked>; SEARCH_POSITIONS],
+    seen: [Option<Probed>; SEARCH_POSITIONS],
     len: usize,
     index: [(u32, u8); 256],
     stamp: u32,
-    ranked: [Option<Ranked>; 4],
-    integer: Option<Ranked>,
+    ranked: [Option<Probed>; 4],
+    integer: Option<Probed>,
+    /// The highest score that can still enter `ranked` or `integer`.
+    limit: u64,
     /// The luma predictions of the last two rescored vectors; `kept` holds
     /// the best of the last [`Search::compact`].
     predicted: [Tile; 2],
@@ -547,6 +600,7 @@ impl Motions {
             stamp: 1,
             ranked: [None; 4],
             integer: None,
+            limit: u64::MAX,
             predicted: [Tile::empty(), Tile::empty()],
             kept: 0,
             skip: (Tile::empty(), [Tile::empty(), Tile::empty()]),
@@ -562,6 +616,7 @@ impl Motions {
         }
         self.ranked = [None; 4];
         self.integer = None;
+        self.limit = u64::MAX;
     }
 
     /// The luma prediction of the vector the last [`Search::compact`] gave.
@@ -574,7 +629,7 @@ impl Motions {
         (key >> 24) as usize
     }
 
-    fn find(&self, mv: Mv) -> Result<Option<Ranked>> {
+    fn find(&self, mv: Mv) -> Result<Option<Probed>> {
         let mut slot = Self::slot(mv);
         loop {
             let &(stamp, at) = self.index.get(slot).ok_or(Error::Internal)?;
@@ -587,25 +642,17 @@ impl Motions {
                 .copied()
                 .flatten()
                 .ok_or(Error::Internal)?;
-            if value.2 == mv {
+            if value.is(mv) {
                 return Ok(Some(value));
             }
             slot = (slot + 1) % self.index.len();
         }
     }
 
-    fn cutoff(&self) -> Option<u64> {
-        self.ranked
-            .last()
-            .copied()
-            .flatten()
-            .zip(self.integer)
-            .map(|(ranked, integer)| ranked.0.max(integer.0))
-    }
-
-    fn insert(&mut self, value: Ranked) -> Result<()> {
+    fn insert(&mut self, value: Probed) -> Result<()> {
         *self.seen.get_mut(self.len).ok_or(Error::Internal)? = Some(value);
-        let mut slot = Self::slot(value.2);
+        let mv = value.mv();
+        let mut slot = Self::slot(mv);
         while self.index.get(slot).ok_or(Error::Internal)?.0 == self.stamp {
             slot = (slot + 1) % self.index.len();
         }
@@ -614,25 +661,17 @@ impl Motions {
             u8::try_from(self.len).map_err(|_| Error::Internal)?,
         );
         self.len += 1;
-        if value.2.x % 4 == 0 && value.2.y % 4 == 0 && self.integer.is_none_or(|best| value < best)
-        {
-            self.integer = Some(value);
-        }
-        if self
-            .ranked
-            .last()
-            .copied()
-            .flatten()
-            .is_some_and(|worst| value >= worst)
-        {
-            return Ok(());
+        if (mv.x | mv.y) & 3 == 0 {
+            self.integer = Probed::best(self.integer, Some(value));
         }
         let mut next = Some(value);
-        for slot in &mut self.ranked {
-            if next.is_some_and(|value| slot.is_none_or(|best| value < best)) {
-                std::mem::swap(slot, &mut next);
-            }
+        for held in &mut self.ranked {
+            let worse = Probed::worst(*held, next);
+            *held = Probed::best(*held, next);
+            next = worse;
         }
+        let [.., fourth] = self.ranked;
+        self.limit = Probed::worst(fourth, self.integer).map_or(u64::MAX, Probed::score);
         Ok(())
     }
 
@@ -644,7 +683,7 @@ impl Motions {
             .ranked
             .iter()
             .flatten()
-            .map(|value| value.2)
+            .map(|value| value.mv())
             .chain([Mv::default(), predictor])
         {
             if finalists.contains(&Some(mv))
@@ -654,7 +693,7 @@ impl Motions {
                     .ok_or(Error::Internal)?
                     .iter()
                     .flatten()
-                    .any(|value| value.2 == mv)
+                    .any(|value| value.is(mv))
             {
                 continue;
             }
@@ -670,23 +709,31 @@ struct Probing<'a> {
     part: Part,
     predictor: Mv,
     source: &'a [u8],
-    origin: (usize, usize),
-    reference: &'a Reference,
+    offsets: super::frame::LumaOffsets<'a>,
+    planes: &'a [u8],
+    stride: usize,
     rates: cabac::MotionRates<'a>,
     weight: u64,
 }
 
 /// Scores the vectors of `mvs` that `motions` has not seen by SAD and
-/// vector rate, and keeps those within its cutoff. Gives the least of the
-/// scores `motions` holds for `mvs` afterwards.
-fn probe(at: &Probing<'_>, mvs: &[Mv], motions: &mut Motions) -> Result<Option<Ranked>> {
-    let cutoff = motions.cutoff();
-    let mut entries = [(Mv::default(), 0, 0); 12];
+/// vector rate, and keeps those within its limit. Gives the least of the
+/// scores `motions` holds for `mvs` afterwards. `distinct` says no vector
+/// is twice in `mvs`.
+fn probe(
+    at: &Probing<'_>,
+    mvs: &[Mv],
+    distinct: bool,
+    motions: &mut Motions,
+) -> Result<Option<Probed>> {
+    let limit = motions.limit;
+    let mut entries: [Option<Probed>; 12] = [None; 12];
     let mut offsets = [[0; 2]; 12];
-    let mut kinds = [[0; 12]; 2];
+    let mut sads = [0; 12];
+    let mut kinds = [[0u8; 12]; 2];
     let mut lens = [0; 2];
     let mut len = 0;
-    let mut least: Option<Ranked> = None;
+    let mut least = None;
     for &mv in mvs {
         #[cfg(test)]
         tests::PROBES.with(|count| count.set(count.get() + 1));
@@ -695,68 +742,65 @@ fn probe(at: &Probing<'_>, mvs: &[Mv], motions: &mut Motions) -> Result<Option<R
             Err(Error::Syntax) => continue,
             Err(e) => return Err(e),
         };
-        let accepted = entries.get(..len).ok_or(Error::Internal)?;
-        if accepted.iter().any(|entry| entry.0 == mv) {
+        if !distinct && entries.iter().flatten().any(|entry| entry.is(mv)) {
             continue;
         }
         if let Some(seen) = motions.find(mv)? {
-            least = Some(least.map_or(seen, |old| old.min(seen)));
+            least = Probed::best(least, Some(seen));
             continue;
         }
         let bits = at.rates.rate(difference.x, difference.y);
-        if cutoff.is_some_and(|limit| satd_rate(at.weight, bits) > limit) {
+        let rate = satd_rate(at.weight, bits);
+        if rate > limit {
             continue;
         }
-        *entries.get_mut(len).ok_or(Error::Internal)? = (mv, bits, 0);
-        *offsets.get_mut(len).ok_or(Error::Internal)? = at.reference.luma_offsets(at.origin, mv);
-        let kind = usize::from(mv.x % 2 != 0 || mv.y % 2 != 0);
+        *entries.get_mut(len).ok_or(Error::Internal)? = Some(Probed::new(rate, bits, mv)?);
+        *offsets.get_mut(len).ok_or(Error::Internal)? = at.offsets.of(mv);
+        let kind = usize::from((mv.x | mv.y) & 1 != 0);
         let count = lens.get_mut(kind).ok_or(Error::Internal)?;
         *kinds
             .get_mut(kind)
             .and_then(|kind| kind.get_mut(*count))
-            .ok_or(Error::Internal)? = len;
+            .ok_or(Error::Internal)? = len as u8;
         *count += 1;
         len += 1;
     }
-    let [single, averaged] = kinds;
+    let [single, averaged] = &kinds;
     let [singles, averages] = lens;
-    let planes = at.reference.luma_planes();
-    let stride = at.reference.luma_stride();
     let shape = (at.part.width, at.part.height);
-    let block = |index: usize| -> Result<[&[u8]; 2]> {
-        let [a, b] = offsets.get(index).copied().ok_or(Error::Internal)?;
-        Ok([
-            planes.get(a..).ok_or(Error::Internal)?,
-            planes.get(b..).ok_or(Error::Internal)?,
-        ])
+    let plane = |offset: usize| at.planes.get(offset..).ok_or(Error::Internal);
+    let mut score = |batch: &[u8], averaged: bool| -> Result<()> {
+        let mut held = [[0; 2]; 4];
+        let first = usize::from(*batch.first().ok_or(Error::Internal)?);
+        for (i, held) in held.iter_mut().enumerate() {
+            let index = batch.get(i).map_or(first, |&index| usize::from(index));
+            *held = *offsets.get(index).ok_or(Error::Internal)?;
+        }
+        let [a, b, c, d] = held;
+        let totals = if averaged {
+            let pair = |[a, b]: [usize; 2]| Ok([plane(a)?, plane(b)?]);
+            let blocks = [pair(a)?, pair(b)?, pair(c)?, pair(d)?];
+            crate::kernels::sad_x4_avg(at.source, STRIDE, blocks, at.stride, shape)?
+        } else {
+            let blocks = [plane(a[0])?, plane(b[0])?, plane(c[0])?, plane(d[0])?];
+            crate::kernels::sad_x4(at.source, STRIDE, blocks, at.stride, shape)?
+        };
+        for (&index, &total) in batch.iter().zip(&totals) {
+            *sads.get_mut(usize::from(index)).ok_or(Error::Internal)? = total;
+        }
+        Ok(())
     };
     for batch in single.get(..singles).ok_or(Error::Internal)?.chunks(4) {
-        let [first, _] = block(*batch.first().ok_or(Error::Internal)?)?;
-        let mut blocks = [first; 4];
-        for (block_samples, &index) in blocks.iter_mut().zip(batch) {
-            [*block_samples, _] = block(index)?;
-        }
-        let totals = crate::kernels::sad_x4(at.source, STRIDE, blocks, stride, shape)?;
-        for (&index, total) in batch.iter().zip(totals) {
-            entries.get_mut(index).ok_or(Error::Internal)?.2 = total;
-        }
+        score(batch, false)?;
     }
     for batch in averaged.get(..averages).ok_or(Error::Internal)?.chunks(4) {
-        let first = block(*batch.first().ok_or(Error::Internal)?)?;
-        let mut blocks = [first; 4];
-        for (block_samples, &index) in blocks.iter_mut().zip(batch) {
-            *block_samples = block(index)?;
-        }
-        let totals = crate::kernels::sad_x4_avg(at.source, STRIDE, blocks, stride, shape)?;
-        for (&index, total) in batch.iter().zip(totals) {
-            entries.get_mut(index).ok_or(Error::Internal)?.2 = total;
-        }
+        score(batch, true)?;
     }
-    for &(mv, bits, sad) in entries.get(..len).ok_or(Error::Internal)? {
-        let value = (satd_rate(at.weight, bits) + sad, bits, mv);
-        if motions.cutoff().is_none_or(|limit| value.0 <= limit) {
+    for (entry, &sad) in entries.iter().flatten().zip(&sads) {
+        let value = entry.plus(sad)?;
+        if value.score() <= motions.limit {
             motions.insert(value)?;
-            least = Some(least.map_or(value, |old| old.min(value)));
+            least = Probed::best(least, Some(value));
         }
     }
     Ok(least)
@@ -778,10 +822,11 @@ fn overlaps(part: Part, x: usize, y: usize, size: usize) -> bool {
 impl Search<'_> {
     #[cfg(test)]
     fn probe(&self, part: Part, mvs: &[Mv], predictor: Mv, motions: &mut Motions) -> Result<()> {
-        probe(&self.probing(part, predictor)?, mvs, motions).map(|_| ())
+        probe(&self.probing(part, predictor)?, mvs, false, motions).map(|_| ())
     }
 
     fn probing(&self, part: Part, predictor: Mv) -> Result<Probing<'_>> {
+        let reference = self.reference()?;
         Ok(Probing {
             part,
             predictor,
@@ -791,13 +836,14 @@ impl Search<'_> {
                 .0
                 .get(Tile::at(part.x, part.y)..)
                 .ok_or(Error::Internal)?,
-            origin: (self.mx * 16 + part.x, self.my * 16 + part.y),
-            reference: self.reference()?,
+            offsets: reference.luma_offsets((self.mx * 16 + part.x, self.my * 16 + part.y)),
+            planes: reference.luma_planes(),
+            stride: reference.luma_stride(),
             rates: self
                 .decision
                 .contexts
                 .motion_rates(self.motion_increments(part)),
-            weight: 1 << (self.decision.qp / 6),
+            weight: t::absolute_rate_weight(self.decision.qp)?,
         })
     }
 
@@ -851,8 +897,8 @@ impl Search<'_> {
         )
     }
 
-    fn motion_cost(&self, rate: u32) -> u64 {
-        satd_rate(1 << (self.decision.qp / 6), rate)
+    fn motion_cost(&self, rate: u32) -> Result<u64> {
+        Ok(satd_rate(t::absolute_rate_weight(self.decision.qp)?, rate))
     }
 
     /// The CABAC rate of the macroblock type, sub-macroblock types and motion
@@ -876,7 +922,9 @@ impl Search<'_> {
         motions: &mut Motions,
     ) -> Result<Option<Ranked>> {
         self.probe(part, &[mv], predictor, motions)?;
-        motions.find(mv)
+        Ok(motions
+            .find(mv)?
+            .map(|value| (value.score(), value.rate(), value.mv())))
     }
 
     #[cfg(test)]
@@ -895,7 +943,7 @@ impl Search<'_> {
         )?;
         for step in [64, 32, 16, 8, 4] {
             for _ in 0..2 {
-                let centre = motions.integer.ok_or(Error::Internal)?.2;
+                let centre = motions.integer.ok_or(Error::Internal)?.mv();
                 for dx in [-step, 0, step] {
                     for dy in [-step, 0, step] {
                         let mv = Mv {
@@ -910,12 +958,13 @@ impl Search<'_> {
                         }
                     }
                 }
-                if motions.integer.ok_or(Error::Internal)?.2 == centre {
+                if motions.integer.ok_or(Error::Internal)?.mv() == centre {
                     break;
                 }
             }
         }
-        let mut centre = motions.integer.ok_or(Error::Internal)?;
+        let centre = motions.integer.ok_or(Error::Internal)?;
+        let mut centre = (centre.score(), centre.rate(), centre.mv());
         for step in [2, 1] {
             let origin = centre.2;
             for dx in [-step, 0, step] {
@@ -1221,12 +1270,17 @@ impl Search<'_> {
             len += 1;
         }
         let at = self.probing(part, predictor)?;
-        probe(&at, starts.get(..len).ok_or(Error::Internal)?, motions)?;
+        probe(
+            &at,
+            starts.get(..len).ok_or(Error::Internal)?,
+            false,
+            motions,
+        )?;
         let quantum = (part.width * part.height) as u64 * (1u64 << (self.decision.qp / 6));
         let near = |motions: &Motions| {
             motions
                 .integer
-                .is_some_and(|best| best.0 * NEAR_DIVISOR <= quantum)
+                .is_some_and(|best| best.score() * NEAR_DIVISOR <= quantum)
         };
         if !near(motions) {
             for _ in 0..if pattern == Pattern::Hexagon {
@@ -1234,28 +1288,28 @@ impl Search<'_> {
             } else {
                 0
             } {
-                let origin = motions.integer.ok_or(Error::Internal)?.2;
+                let origin = motions.integer.ok_or(Error::Internal)?.mv();
                 let points =
                     [(8, 0), (-8, 0), (4, 8), (-4, 8), (4, -8), (-4, -8)].map(|(dx, dy)| Mv {
                         x: origin.x + dx,
                         y: origin.y + dy,
                     });
-                probe(&at, &points, motions)?;
-                if motions.integer.ok_or(Error::Internal)?.2 == origin {
+                probe(&at, &points, true, motions)?;
+                if motions.integer.ok_or(Error::Internal)?.mv() == origin {
                     break;
                 }
             }
-            let origin = motions.integer.ok_or(Error::Internal)?.2;
+            let origin = motions.integer.ok_or(Error::Internal)?.mv();
             let points = [(4, 0), (-4, 0), (0, 4), (0, -4)].map(|(dx, dy)| Mv {
                 x: origin.x + dx,
                 y: origin.y + dy,
             });
-            probe(&at, &points, motions)?;
+            probe(&at, &points, true, motions)?;
         }
-        let mut centre = motions.integer.ok_or(Error::Internal)?;
+        let mut centre = motions.integer;
         for step in [2, 1] {
             for _ in 0..SUBPEL_ROUNDS {
-                let origin = centre.2;
+                let origin = centre.ok_or(Error::Internal)?.mv();
                 let points = [
                     (step, 0),
                     (-step, 0),
@@ -1270,10 +1324,8 @@ impl Search<'_> {
                     x: origin.x + dx,
                     y: origin.y + dy,
                 });
-                if let Some(value) = probe(&at, &points, motions)? {
-                    centre = centre.min(value);
-                }
-                if centre.2 == origin {
+                centre = Probed::best(centre, probe(&at, &points, true, motions)?);
+                if centre.is_some_and(|centre| centre.is(origin)) {
                     break;
                 }
             }
@@ -1285,10 +1337,11 @@ impl Search<'_> {
         ];
         let mut best = None;
         for (index, value) in retained.iter().enumerate() {
-            let Some((_, bits, mv)) = *value else {
+            let Some(value) = *value else {
                 continue;
             };
-            if retained.iter().take(index).flatten().any(|old| old.2 == mv) {
+            let (bits, mv) = (value.rate(), value.mv());
+            if retained.iter().take(index).flatten().any(|old| old.is(mv)) {
                 continue;
             }
             #[cfg(test)]
@@ -1296,7 +1349,7 @@ impl Search<'_> {
             let free = usize::from(motions.kept == 0);
             let tile = motions.predicted.get_mut(free).ok_or(Error::Internal)?;
             predict_one(self.reference()?, tile, part, mv, (self.mx, self.my), 0)?;
-            let cost = self.motion_cost(bits) + area_satd(tile, self.decision.source, part)?;
+            let cost = self.motion_cost(bits)? + area_satd(tile, self.decision.source, part)?;
             let value = (cost, bits, mv);
             if best.is_none_or(|old| value < old) {
                 best = Some(value);
@@ -1405,7 +1458,7 @@ impl Search<'_> {
                 if index == 0 {
                     first = mv;
                 }
-                let total = cost + self.motion_cost(self.reference_rate(*part, index));
+                let total = cost + self.motion_cost(self.reference_rate(*part, index))?;
                 if chosen.is_none_or(|old| total < old.0) {
                     chosen = Some((total, cost, bits, mv, index));
                     copy_part(&mut luma, motions.prediction()?, *part)?;
@@ -1413,13 +1466,13 @@ impl Search<'_> {
             }
             let (total, cost, bits, mv, index) = chosen.ok_or(Error::Internal)?;
             rank += total;
-            satd += cost - self.motion_cost(bits);
+            satd += cost - self.motion_cost(bits)?;
             part.mv = mv;
             part.refs[0] = index;
             motion::commit(&mut grid, *part)?;
         }
         let bits = self.coalesce(&mut inter)?;
-        let cost = satd + self.motion_cost(bits);
+        let cost = satd + self.motion_cost(bits)?;
         Ok(Some(Plan {
             inter,
             rank,
@@ -1815,13 +1868,13 @@ impl Search<'_> {
             average(both, backward, *part)?;
             let bits = l0_bits + l1_bits;
             let choices = [
-                (l0, l0 - self.motion_cost(l0_bits), motion::L0),
-                (l1, l1 - self.motion_cost(l1_bits), motion::L1),
+                (l0, l0 - self.motion_cost(l0_bits)?, motion::L0),
+                (l1, l1 - self.motion_cost(l1_bits)?, motion::L1),
             ];
             let bi_satd = area_satd(both, self.decision.source, *part)?;
             let (cost, part_satd, lists) = choices
                 .into_iter()
-                .chain([(bi_satd + self.motion_cost(bits), bi_satd, motion::BI)])
+                .chain([(bi_satd + self.motion_cost(bits)?, bi_satd, motion::BI)])
                 .min_by_key(|&(cost, _, lists)| (cost, lists))
                 .ok_or(Error::Internal)?;
             *part = Part {
@@ -1867,7 +1920,7 @@ impl Search<'_> {
             Err(Error::Syntax) => return Ok(None),
             Err(e) => return Err(e),
         }
-        let cost = satd + self.motion_cost(self.header_rate(&inter)?);
+        let cost = satd + self.motion_cost(self.header_rate(&inter)?)?;
         Ok(Some(Plan {
             inter,
             rank,
@@ -1950,7 +2003,7 @@ impl Search<'_> {
             let (cost, bits, mv) =
                 search.compact(motions, whole, predictor, &seeds, Pattern::Hexagon)?;
             tile.clone_from(motions.prediction()?);
-            *satd = cost - search.motion_cost(bits);
+            *satd = cost - search.motion_cost(bits)?;
             *best = Some(mv);
         }
         let [Some(forward), Some(backward)] = best else {
@@ -1979,7 +2032,7 @@ impl Search<'_> {
                     (both, satd)
                 }
             };
-            let cost = satd + self.motion_cost(self.header_rate(&inter)?);
+            let cost = satd + self.motion_cost(self.header_rate(&inter)?)?;
             *plan = Some(Plan {
                 inter,
                 rank: cost,
@@ -2036,6 +2089,101 @@ mod tests {
     use super::*;
     use crate::{Colour, Gop, Limits, Settings};
     use coreav_kernels_h264::Block;
+
+    fn probed((score, rate, mv): Ranked) -> Probed {
+        Probed::new(score, rate, mv).unwrap()
+    }
+
+    #[test]
+    fn probed_vectors_keep_their_fields_and_reverse_the_order_of_their_tuples() {
+        let mut values = Vec::new();
+        for score in [0, 1, 65280, (1 << 19) - 2] {
+            for rate in [0, 1, (1 << 19) - 1] {
+                for x in [-8192, -1, 0, 8191] {
+                    for y in [-2048, -1, 0, 2047] {
+                        values.push((score, rate, Mv { x, y }));
+                    }
+                }
+            }
+        }
+        for &a in &values {
+            let packed = probed(a);
+            assert_eq!((packed.score(), packed.rate(), packed.mv()), a);
+            assert_eq!(probed((0, a.1, a.2)).plus(a.0).unwrap(), packed);
+            assert!(packed.plus((1 << 19) - 1 - a.0).is_err());
+            for &b in &values {
+                let other = probed(b);
+                assert_eq!(packed.is(b.2), a.2 == b.2);
+                assert_eq!(
+                    Probed::best(Some(packed), Some(other)),
+                    Some(probed(a.min(b)))
+                );
+                assert_eq!(
+                    Probed::worst(Some(packed), Some(other)),
+                    Some(probed(a.max(b)))
+                );
+            }
+            assert_eq!(Probed::best(None, Some(packed)), Some(packed));
+            assert_eq!(Probed::worst(None, Some(packed)), None);
+        }
+        assert!(Probed::new((1 << 19) - 1, 0, Mv::default()).is_err());
+        assert!(Probed::new(0, 1 << 19, Mv::default()).is_err());
+        assert!(Probed::new(0, 0, Mv { x: 8192, y: 0 }).is_err());
+    }
+
+    #[test]
+    fn probes_rank_as_sorted_tuples_of_score_rate_and_vector() {
+        let mut state = 0xc0ff_ee00_dead_10cc_u64;
+        let mut below = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 16) % n
+        };
+        let tuple = |p: Option<Probed>| p.map(|p| (p.score(), p.rate(), p.mv()));
+        let mut motions = Motions::new();
+        let (mut inserted, mut at_limit) = (0u32, 0u32);
+        for _ in 0..10_000 {
+            motions.clear();
+            let mut seen: Vec<Ranked> = Vec::new();
+            let span = [3, 9, 8000][below(3) as usize];
+            let scores = [2, 6, 100_000][below(3) as usize];
+            for _ in 0..below(100) {
+                let mut axis =
+                    |most: i32| (below(2 * span + 1) as i32 - span as i32).clamp(-most, most - 1);
+                let mv = Mv {
+                    x: axis(8192),
+                    y: axis(2048),
+                };
+                let found = seen.iter().copied().find(|value| value.2 == mv);
+                assert_eq!(tuple(motions.find(mv).unwrap()), found);
+                if found.is_some() {
+                    continue;
+                }
+                let value = (below(scores), below(3) as u32, mv);
+                at_limit += u32::from(value.0 == motions.limit);
+                if value.0 > motions.limit {
+                    continue;
+                }
+                motions.insert(probed(value)).unwrap();
+                seen.push(value);
+                inserted += 1;
+                let mut sorted = seen.clone();
+                sorted.sort_unstable();
+                let ranked: [_; 4] = std::array::from_fn(|i| sorted.get(i).copied());
+                let whole = |value: &&Ranked| value.2.x % 4 == 0 && value.2.y % 4 == 0;
+                let integer = sorted.iter().find(whole).copied();
+                assert_eq!(motions.ranked.map(tuple), ranked);
+                assert_eq!(tuple(motions.integer), integer);
+                let limit = ranked[3].zip(integer).map(|(r, i)| r.0.max(i.0));
+                assert_eq!(motions.limit, limit.unwrap_or(u64::MAX));
+            }
+        }
+        assert!(
+            inserted > 100_000 && at_limit > 10_000,
+            "{inserted} {at_limit}"
+        );
+    }
 
     #[test]
     fn reference_indices_are_coded_as_te_before_the_vector_differences() {
@@ -2102,6 +2250,7 @@ mod tests {
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
+            compact: false,
             pending_skip: 0,
         };
         let search = Search {
@@ -2173,6 +2322,7 @@ mod tests {
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
+            compact: false,
             pending_skip: 0,
         };
         let search = Search {
@@ -2235,6 +2385,7 @@ mod tests {
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
+            compact: false,
             pending_skip: 0,
         };
         for phase in 0..4 {
@@ -2348,6 +2499,7 @@ mod tests {
                 },
                 contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
+                compact: false,
                 pending_skip: 0,
             };
             let search = Search {
@@ -2425,6 +2577,7 @@ mod tests {
                     },
                     contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                     qp,
+                    compact: false,
                     pending_skip: 0,
                 };
                 let search = Search {
@@ -2496,6 +2649,7 @@ mod tests {
                 },
                 contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
+                compact: false,
                 pending_skip: 0,
             };
             let search = Search {
@@ -2589,6 +2743,7 @@ mod tests {
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
+            compact: false,
             pending_skip: 0,
         };
         let mut estimate = decision.contexts.estimate();
@@ -2684,6 +2839,7 @@ mod tests {
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
+            compact: false,
             pending_skip: 0,
         };
         let moving = MotionMb {
@@ -2790,6 +2946,7 @@ mod tests {
                 },
                 contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
+                compact: false,
                 pending_skip: 0,
             };
             let search = Search {
@@ -2865,6 +3022,7 @@ mod tests {
                 },
                 contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
+                compact: false,
                 pending_skip: 0,
             };
             let search = Search {
@@ -2930,6 +3088,7 @@ mod tests {
             },
             contexts: &cabac::Contexts::new(22, 1).unwrap(),
             qp: 22,
+            compact: false,
             pending_skip: 0,
         };
         let search = Search {
@@ -3011,6 +3170,7 @@ mod tests {
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
+            compact: false,
             pending_skip: 0,
         };
         for previous in [0, 12, 15, 16] {
@@ -3234,6 +3394,7 @@ mod tests {
                             },
                             contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                             qp,
+                            compact: false,
                             pending_skip: 7,
                         };
                         let search = Search {
@@ -3342,6 +3503,7 @@ mod tests {
                     },
                     contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                     qp,
+                    compact: false,
                     pending_skip: 7,
                 };
                 let search = Search {
@@ -3477,6 +3639,7 @@ mod tests {
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
+            compact: false,
             pending_skip: 0,
         };
         let edges = |extent: i32| {
@@ -3574,7 +3737,7 @@ mod tests {
                                 search
                                     .score(part, mv, Mv::default(), &mut Motions::new())
                                     .unwrap(),
-                                Some((sad + search.motion_cost(rate), rate, mv))
+                                Some((sad + search.motion_cost(rate).unwrap(), rate, mv))
                             );
                         }
                     }
@@ -3654,6 +3817,7 @@ mod tests {
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
+            compact: false,
             pending_skip: 0,
         };
         for (width, height) in [(4, 4), (4, 8), (8, 4), (16, 8), (8, 16), (16, 16)] {
@@ -3697,7 +3861,7 @@ mod tests {
                             search
                                 .score(part, mv, predictor, &mut Motions::new())
                                 .unwrap(),
-                            Some((sad + search.motion_cost(rate), rate, mv))
+                            Some((sad + search.motion_cost(rate).unwrap(), rate, mv))
                         );
                     }
                 }
@@ -3739,6 +3903,7 @@ mod tests {
                     },
                     contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                     qp,
+                    compact: false,
                     pending_skip: 0,
                 };
                 for origin in [0, 1] {
@@ -3787,15 +3952,15 @@ mod tests {
                                     .unwrap();
                                 let bounded =
                                     search.score(part, mv, predictor, &mut actual).unwrap();
-                                if !expected.seen.iter().flatten().any(|value| value.2 == mv) {
-                                    expected.insert(complete).unwrap();
+                                if !expected.seen.iter().flatten().any(|value| value.is(mv)) {
+                                    expected.insert(probed(complete)).unwrap();
                                 }
                                 if let Some(value) = bounded {
                                     assert_eq!(value, complete);
                                 } else {
                                     rejected += 1;
-                                    assert!(complete.0 > expected.ranked[3].unwrap().0);
-                                    assert!(complete.0 > expected.integer.unwrap().0);
+                                    assert!(complete.0 > expected.ranked[3].unwrap().score());
+                                    assert!(complete.0 > expected.integer.unwrap().score());
                                 }
                                 assert_eq!(actual.ranked, expected.ranked);
                                 assert_eq!(actual.integer, expected.integer);
@@ -3833,6 +3998,7 @@ mod tests {
             },
             contexts: &cabac::Contexts::new(10, 1).unwrap(),
             qp: 10,
+            compact: false,
             pending_skip: 0,
         };
         let search = Search {
@@ -3850,30 +4016,36 @@ mod tests {
         };
         let part = Inter::new(Layout::Whole).unwrap().parts[0];
         let mut motions = Motions::new();
-        motions.insert((200, 2, Mv::default())).unwrap();
+        motions.insert(probed((200, 2, Mv::default()))).unwrap();
         for x in 1..=4 {
-            motions.insert((x as u64, 2, Mv { x, y: 1 })).unwrap();
+            motions
+                .insert(probed((x as u64, 2, Mv { x, y: 1 })))
+                .unwrap();
         }
         let candidate = search
             .score(part, Mv { x: 4, y: 0 }, Mv::default(), &mut motions)
             .unwrap()
             .unwrap();
-        assert_eq!(motions.integer, Some(candidate));
-        assert!(candidate.0 > motions.ranked[3].unwrap().0);
+        assert_eq!(motions.integer, Some(probed(candidate)));
+        assert!(candidate.0 > motions.ranked[3].unwrap().score());
 
         let mv = Mv { x: -4, y: 0 };
         let rate = search.motion_rate(part, mv);
-        let cost = search.motion_cost(rate);
+        let cost = search.motion_cost(rate).unwrap();
         let mut motions = Motions::new();
-        motions.insert((cost / 2, 2, Mv::default())).unwrap();
+        motions
+            .insert(probed((cost / 2, 2, Mv::default())))
+            .unwrap();
         for y in 1..=3 {
-            motions.insert((cost, rate, Mv { x: 3, y })).unwrap();
+            motions
+                .insert(probed((cost, rate, Mv { x: 3, y })))
+                .unwrap();
         }
         assert_eq!(
             search.score(part, mv, Mv::default(), &mut motions).unwrap(),
             Some((cost, rate, mv))
         );
-        assert!(motions.ranked.contains(&Some((cost, rate, mv))));
+        assert!(motions.ranked.contains(&Some(probed((cost, rate, mv)))));
     }
 
     #[test]
@@ -3888,10 +4060,10 @@ mod tests {
             (10, Mv { x: -4, y: 0 }),
             (10, Mv { x: 0, y: -4 }),
         ] {
-            motions.insert((cost, 2, mv)).unwrap();
+            motions.insert(probed((cost, 2, mv))).unwrap();
         }
         assert_eq!(
-            motions.ranked.map(|value| value.unwrap().2),
+            motions.ranked.map(|value| value.unwrap().mv()),
             [
                 Mv { x: -4, y: 0 },
                 Mv { x: 0, y: -4 },
@@ -3926,6 +4098,7 @@ mod tests {
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
+            compact: false,
             pending_skip: 0,
         };
         let search = Search {
@@ -3951,7 +4124,12 @@ mod tests {
         ] {
             let motions = search.motions(part, predictor).unwrap();
             assert!(motions.len <= 99);
-            let vectors: Vec<_> = motions.seen.iter().flatten().map(|value| value.2).collect();
+            let vectors: Vec<_> = motions
+                .seen
+                .iter()
+                .flatten()
+                .map(|value| value.mv())
+                .collect();
             let distinct: std::collections::BTreeSet<_> = vectors.iter().copied().collect();
             assert_eq!(vectors.len(), distinct.len());
             assert!(vectors.iter().all(|mv| mv.valid()));
@@ -4006,6 +4184,7 @@ mod tests {
                 context,
                 contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                 qp,
+                compact: false,
                 pending_skip: 7,
             };
             for corner in [0, 1] {
@@ -4299,6 +4478,7 @@ mod tests {
                         context,
                         contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                         qp,
+                        compact: false,
                         pending_skip: 0,
                     };
                     let search = Search {
@@ -4347,6 +4527,7 @@ mod tests {
                         id: 0,
                         frame_num: 1,
                         qp,
+                        compact: false,
                     };
                     syntax::slice(&mut header, &encoder, slice, true).unwrap();
                     let mut engine = cabac::Engine::new(qp, 1, 100_000).unwrap();
@@ -4519,6 +4700,7 @@ mod tests {
             context,
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
+            compact: false,
             pending_skip: 0,
         };
         let search = Search {
@@ -4604,6 +4786,7 @@ mod tests {
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
+            compact: false,
             pending_skip: 0,
         };
         for mv in [Mv { x: -8192, y: -2048 }, Mv { x: 8191, y: 2047 }] {
@@ -4697,6 +4880,7 @@ mod tests {
                 context,
                 contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
+                compact: false,
                 pending_skip,
             };
             for skip in [false, true] {
@@ -4751,6 +4935,7 @@ mod tests {
             context,
             contexts: &cabac::Contexts::new(10, 1).unwrap(),
             qp: 10,
+            compact: false,
             pending_skip: 0,
         };
         let prediction = Inter::new(Layout::Whole).unwrap();
@@ -4828,6 +5013,7 @@ mod tests {
         let payload = layer_bits(&luma, &chroma);
         assert!((3138..=3200).contains(&payload));
         let with_run = Decision {
+            compact: false,
             pending_skip: u32::MAX - 1,
             ..decision
         };

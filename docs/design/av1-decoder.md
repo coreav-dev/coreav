@@ -1,6 +1,6 @@
 # AV1 decoding
 
-Status: In progress (milestone B). This note is the plan of CoreAV's own AV1 decoder. Code: `crates/coreav-av1` (parsing, entropy decoding, control code), which holds milestone 1's OBU, sequence header and frame header reader, milestone 2's symbol decoder, default CDFs and the tile decoding of intra frames, milestone 3's reconstruction of those frames and milestone 4's in-loop filters; `crates/coreav-kernels-av1` (pixel kernels), which holds the inverse transforms, intra predictors and in-loop filters; `crates/coreav-backend-av1`, milestone B's backend of the decode boundary, behind the `native-av1` feature. Like the native H.264, HEVC and VP9 decoders, it reaches users only through an opt-in backend of the decode boundary (`docs/design/decode.md`), never in a default build.
+Status: In progress (milestone 6). This note is the plan of CoreAV's own AV1 decoder. Code: `crates/coreav-av1` (parsing, entropy decoding, control code), which holds milestone 1's OBU, sequence header and frame header reader, milestone 2's symbol decoder, default CDFs and the tile decoding of intra frames, milestone 3's reconstruction of those frames, milestone 4's in-loop filters, milestone 5's inter frames and milestone 6's Annex B reader and operating point selection; `crates/coreav-kernels-av1` (pixel kernels), which holds the inverse transforms, intra predictors and in-loop filters; `crates/coreav-backend-av1`, milestone B's backend of the decode boundary, behind the `native-av1` feature. Like the native H.264, HEVC and VP9 decoders, it reaches users only through an opt-in backend of the decode boundary (`docs/design/decode.md`), never in a default build.
 
 ## What this is
 
@@ -53,9 +53,13 @@ coreav-av1                      safe Rust, forbid(unsafe_code)
               modes, scans, coefficient contexts, restoration (generated)
   tile        decode_tile: partition, mode info, palette, intrabc, segment
               ids, cdef and delta syntax, transform size and type (5.11)
-  coeffs      coefficients, scans and their contexts; dequantization (5.11.39, 7.12)
+  blocks      the block information a tile gives, in arrays the tile owns
+  residual    residual syntax: transform blocks and trees (5.11.34 to 5.11.37)
+  coeffs      coefficients, scans and their contexts (5.11.39)
+  parsed      what parsing a superblock leaves for its reconstruction
   mvpred      reference MV stacks and motion field estimation (7.9, 7.10)
-  recon       prediction and reconstruction control (7.11 to 7.13)
+  recon       prediction, dequantization and reconstruction control (7.11 to
+              7.13)
   filter      deblocking, CDEF, superres upscaling and loop restoration
               control (7.14 to 7.17)
   grain       film grain synthesis (7.18.3)
@@ -71,8 +75,8 @@ coreav-kernels-av1              deny(unsafe_code), allowed in its private
               OBMC and warp; deblocking, CDEF, Wiener and self-guided
               filters; superres upscaling; grain synthesis; for 8-bit and
               16-bit samples
-  simd        later, behind the same interface, compared bit for bit with
-              scalar
+  simd        AVX2 kernels behind the same interface, compared bit for bit
+              with scalar ("SIMD kernels" below)
 
 coreav-backend-av1              safe Rust, forbid(unsafe_code)
   lib         the native AV1 backend of the decode boundary
@@ -100,7 +104,7 @@ Each row is one or more pull requests, each reviewed independently. A milestone'
 | 5 | Inter frames: CDF saving, loading and the frame end update, motion field estimation and reference MV stacks, inter mode info, every interpolation filter with reference scaling, compound modes (average, distance, geometric mask, difference), inter-intra, OBMC, local and global warp, skip mode, frame-end CDF update, reference update | 3 | G5: bar C1 on the streams milestones 2 to 5 cover (8-bit 4:2:0, no film grain, no layers, low-overhead format, no `show_existing_frame` of a key frame) |
 | 6 | Everything else: 10 and 12 bits, 4:4:4, 4:2:2 and monochrome, Annex B, operating points and layers, `show_existing_frame` of key frames | 2 | Bar C1 on every stream, film grain applied as the oracle applies it |
 | B | The backend: `coreav-backend-av1`, the `native-av1` feature of the CLI and `tools/decode-oracle`, a keyframe-only mode, the boundary's limits, a backend fuzz target | 1 | Bars C1, C2 and C4 |
-| 7 | Threading: tiles, then deblocking, CDEF and restoration by superblock rows, then frames in flight with per-row progress | 2 to 3 | Output identical to one thread at every thread count; speed checkpoint |
+| 7 | Threading: parsing split from reconstruction, then tiles and the in-loop filters by superblock rows, then frames in flight with per-row progress | 3 | Output identical to one thread at every thread count; speed checkpoint |
 | 8 | SIMD kernels: inverse transforms, convolution and compound, deblocking, CDEF, restoration, intra prediction, grain; AVX2 first, then NEON; each family a round with its ceiling counted first | 4 to 6 | Bar C3 for each kernel; C1 with SIMD on; each round's measured gain |
 
 About 20 to 25 pull requests in total: 12 to 15 to a complete, correct, scalar decoder with its backend (milestones 1 to 6 and B), then 6 to 10 for threading and SIMD.
@@ -114,7 +118,7 @@ About 20 to 25 pull requests in total: 12 to 15 to a complete, correct, scalar d
 ### Streams
 
 1. **Published AV1 test vectors.** The 244 public streams of AOM's test data bucket named `av1-1-b8-*` and `av1-1-b10-*` (6.5 MB): every quantizer, frame sizes from 16x16 to 226x226, size changes, CDF update modes, motion vectors and motion field projection, intra-only frames with intra block copy, layered streams, film grain and monochrome, in 8 and 10 bits. Milestone 1 commits their manifest with each file's SHA-256 and published MD5 list's SHA-256.
-2. **AOM's open-source AV1 conformance streams.** The coverage streams AOM publishes for decoder verification, for every profile, with per-stream reference MD5s, including Annex B and layered streams. Their manifest is committed with milestone 2; they are large, so they run on main pushes, daily and on manual dispatch rather than on each pull request that touches the crates.
+2. **AOM's open-source AV1 conformance streams.** The coverage streams AOM publishes for decoder verification, for every profile, with per-stream reference MD5s, including Annex B and layered streams: 3,350 streams in one 7 GB archive, each with a reference command per operating point. `scripts/av1_conformance.py` pins the archive's central directory by its SHA-256 and reads each file by range, checked against the CRC-32 and size that directory gives, so a run fetches only the streams of its shard. A full run takes 24 runners for up to 90 minutes, so they run daily and on manual dispatch rather than on each pull request or main push that touches the crates (milestone 6).
 3. **Generated streams.** A committed recipe list encodes short synthetic sources with the encoders built into the pinned oracle, chosen to reach syntax the published sets use rarely: tiles, superres, resolution changes, 4:4:4 and 4:2:2, 12 bits, film grain, error-resilient and switch-like frames, screen content tools, and in-loop filters off (for milestone 3). The recipes are committed before any comparison runs, and each run records its outputs' hashes with its result.
 
 ### The oracle and how frames are compared
@@ -177,6 +181,69 @@ Three pull requests. The first decodes the tiles of every inter frame and predic
 
 **Warped and overlapped prediction.** A prediction of a block at least 8x8 samples in its plane warps the reference (7.11.3.5) instead of translating it when `force_integer_mv` is 0 and either the block is `LOCALWARP` with a valid local warp, or its `YMode` is `GLOBALMV` or `GLOBAL_GLOBALMV`, the reference's global motion is more than a translation, the reference has the frame's size and its global parameters give a valid shear (7.11.3.6): `useWarp` of 7.11.3.1. The local parameters are a least squares fit (7.11.3.8) of the warp samples found when the block's motion mode was read (7.10.4), made once at luma and valid when the fit's determinant is not 0 and its shear is valid; chroma blocks smaller than 8x8 of a warped block are predicted by translation. Each 8x8 section is filtered horizontally then vertically with `Warped_Filters`, the reference's samples clamped at its edges, with the rounding of a compound or single prediction. An OBMC block's prediction of each plane is then blended with the predictions by the first motion vectors of up to four inter neighbours above it and then of up to four to its left (7.11.3.9), with the mask of their overlap's length (7.11.3.10). The warp, shear, fit and overlap blend are kernels of `coreav-kernels-av1`, each tested against a transcription of its process; `Warped_Filters`, `Div_Lut` and the OBMC masks are generated from the specification. With them every block is predicted, so every frame's samples are final: the parser gives out every shown frame, and `FrameSamples`, which told a caller whether a frame was predicted, goes away.
 
+### Milestone 6: formats, Annex B and operating points
+
+The formats of the three profiles (8, 10 and 12 bits, 4:2:0, 4:2:2, 4:4:4 and monochrome) and `show_existing_frame` of key frames are decoded by milestones 2 to 5 and judged by the generated streams; what milestone 6 adds is the bitstream format and the operating point, and the conformance streams that judge everything together.
+
+**Annex B.** `LengthDelimited` reads the length-delimited format one level at a time, the temporal units of a bitstream, the frame units of a temporal unit and the OBUs of a frame unit, each a `leb128()` length and that many bytes; a length past the end of its data is an error. `Parser::read_whole_obu` reads an OBU that must fill the bytes its `obu_length` gives, with or without `obu_size`, and fails when the two disagree.
+
+**Operating points.** `Parser::set_operating_point` is the decoder's `choose_operating_point( )`, applied when a sequence header starts a coded video sequence. An operating point the sequence does not have selects operating point 0, which the specification allows and the conformance streams' reference commands show: the reference MD5 of every operating point past the last is that of operating point 0. OBUs outside the selected operating point's layers are dropped. Which shown frames are output is the caller's (7.18.1): the last shown frame of each temporal unit, which is the highest spatial layer of the operating point, or every shown frame, as the conformance streams' reference commands ask.
+
+**Film grain** is applied to each shown frame whose header applies it, as the oracle applies it by default; `Parser::set_film_grain(false)` outputs frames without it, so a caller that applies grain itself, or a comparison with an MD5 of frames without grain, can have them.
+
+### Gate C1 on the conformance streams (milestone 6)
+
+The `av1-conformance` workflow decodes every stream of set 2 in 24 shards with `crates/coreav-av1/examples/framemd5.rs`, once for each distinct format, layer output and operating point its reference commands ask for, and with the oracle the same way (`-oppoint`, `-alllayers`). For each reference command the MD5 of all output frames must equal the reference MD5, and each output frame must equal the oracle's in order, size, pixel format and MD5. The report rebuilds from the plan which reference commands each shard owes and fails when one is missing, repeated or in another shard; a filtered run passes only as a filtered run. Where FFmpeg's command line fails to negotiate a format, the recorded cause is the filter links and the color spaces each side takes. The lines its threads log as they stop are left out, because their order changes from run to run; any other line stays in the cause and fails. The reference MD5s hash a monochrome frame as its one plane. Large-scale tile streams are outside the decoding scope (see "Scope"). The error streams have no reference output: each must be refused or decoded without a crash, by a decoder built with overflow checks. A known divergence is recorded in `crates/coreav-av1/tests/data/conformance-divergences.json` with its reason, for each variant it shows in (the format, the layer output and the operating point). Only two kinds can be recorded: a named frame the oracle omits while every other frame is equal in order, and frames whose MD5 the oracle does not give while their count, sizes and formats are equal. The report fails on any other problem, on a recorded divergence that changes or disappears, and always on a failed decode or an output MD5 that is not the reference.
+
+The oracle omits one frame of three streams, whether the stream is decoded whole or in pieces, with one thread or more:
+
+- In two, an operating point is in use (`OperatingPointIdc` is not 0), and which frames are output is then the application's choice (7.18.1), so neither output is wrong. The reference output has every shown frame of the operating point's layers. The oracle, asked for every layer, leaves out one frame that its own header trace shows with `show_frame` 1 in a layer of the operating point, soon after a new coded video sequence starts. The omitted frame is of spatial layer 0 or 1 or 2, depending on the operating point.
+- In the third no operating point is in use, so every shown frame is output. Its first temporal unit has a sequence header and a key frame with `show_frame` 0 that refreshes slot 1; its second shows slot 1 with `show_existing_frame`. That is a delayed random access point and, immediately after it, its key frame dependent recovery point (7.6.2), a stream a conformant decoder is required to decode (7.6.3), although its first frame is not the shown key frame that 7.5 asks a coded video sequence to start with. The oracle's output starts at the third temporal unit.
+
+The oracle is FFmpeg's command line, which cannot follow some valid streams with one output: the encoder that `framemd5` hashes through keeps the pixel format and color space of the first frame. The stream is therefore cut into pieces where a sequence header changes `color_config( )`, each starting with that sequence header, and each piece is decoded on its own. A piece that still fails is hashed with `setsar=1` (the sample aspect ratio a render size gives may be one FFmpeg's encoder refuses), and then also with `av1_metadata` setting the color primaries and transfer characteristics to unspecified, the matrix coefficients to unspecified unless they are the identity, and the color range to full: of those values the decoding process reads only `MC_IDENTITY` (film grain, 7.18.3.5), which is kept, so the samples do not change.
+
+### Milestone 7: threading
+
+**What limits it.** One-thread profiles of the 88 corpus files with the AVX2 inter prediction, CDEF, transform, deblocking and restoration kernels, 60 frames each, at 4.0 times FFmpeg's time, split the time into tile decoding and reconstruction (57%), the in-loop filters (21%), motion field estimation (5%), film grain (2%) and library copies, clears and the rest (15%). From each file's own shares, as the geometric mean of the time left at 4 and 8 threads:
+
+| What runs in parallel | 4 threads | 8 threads |
+|---|---:|---:|
+| The in-loop filters only | 0.84 | 0.81 |
+| Frames, with entropy decoding serial from frame to frame | 0.36 | 0.35 |
+| The same, with all library time counted as serial | 0.49 | 0.48 |
+| Tiles and filters, if every frame had a tile per thread | 0.41 | 0.31 |
+
+These are bounds, not forecasts: they leave out waiting for reference rows. 71 of the 88 files have one tile per frame, among them 19 of the 27 above 1080p, so the tile row does not apply to most files. Frames in flight are therefore what the milestone is built around.
+
+**Entropy decoding is what makes frames wait.** A frame whose `primary_ref_frame` is not `PRIMARY_REF_NONE` starts from the CDF arrays that reference saved (7.20), and with `disable_frame_end_update_cdf` 0 those are known only when the reference's tile `context_update_tile_id` has been read to its end. Its motion field and `PrevSegmentIds` also come from what its references' syntax gave. None of these needs a sample. So decoding splits in two: *parsing*, which reads the tiles' symbols and gives block information and coefficients, and *reconstruction*, which predicts, adds residuals and filters. A frame parses once the frames it reads parsed state from have parsed, and reconstructs as its references' rows become final.
+
+**Ownership, without `unsafe`.** The decoder crate stays `forbid(unsafe_code)`, so no two threads may hold parts of one buffer unless it is split first.
+
+- *Block information belongs to its tile.* Each tile owns the arrays of its own rectangle, and a frame holds its tiles' arrays. Parsing a tile reads no block of another tile (every neighbour passes `is_inside`), so tiles could parse in parallel with no copy to merge them. The filters, which do read across tiles, look a position up through its tile.
+- *Samples belong to a superblock row.* One job reconstructs one superblock row across the whole frame, so it owns whole rows and tile columns never split a buffer. Superblock rows of one frame reconstruct in order; frames overlap instead.
+- *Rows are published once final.* A finished run of rows moves into a `OnceLock` of the shared frame and wakes the frames waiting for it. Final rows trail reconstruction by 8 luma rows, whichever filters are on: deblocking the next superblock row changes at most the 6 luma or 2 chroma rows above it, CDEF reads 2 rows below those it filters (7.15), and a restoration stripe ends 8 luma rows above a multiple of 64 (7.17). In the corpus, with runs of 64, 128 or 256 luma rows, a mean of 92%, 73% or 37% of the predicted samples come from a reference block that touches two runs, so copying each such block into a window of its own would be the usual case. A run therefore also holds copies of the first rows of the next one, as many as the tallest unscaled block reads past its first row, and is published once those are final: such a block then lies in the run its first row is in. Only blocks from scaled references and blocks across the frame's edge are copied into a contiguous window, so the kernels keep the views they take today. The window also holds what the AVX2 filter loads past the block (the width rounded up to 16 columns, plus 8, over 7 more rows than the block); without that margin the kernel would copy the block a second time. In the median file, half of the frames read no further below the 64-row superblock row being predicted than 2.7% of the frame's height, and nine in ten no further than 4.7%, so a frame can follow its references closely.
+- *A frame waits only for frames before it in decoding order,* each of which has its own running job, so every wait ends. A job that fails or panics wakes its waiters with the failure.
+
+**One thread runs the same code.** It parses one superblock and reconstructs it before the next, with a whole-frame buffer and no waiting. No thread starts unless the caller asks.
+
+**Motion field.** `MotionFieldMvs` keeps seven projections per 8x8 block, all made from one saved vector and its distance, and written together. Keeping that vector and distance and projecting when a block reads one gives the same values, with one write in place of seven. The estimation is up to 36% of a file's time today, and it is in the part frames wait for.
+
+**Results do not depend on the thread count.** The frames, their order and the first error are those of one thread. The memory budget charges every frame in flight, with its motion field, segment ids and coefficients; a frame that does not fit waits for an earlier one instead of failing. Frames that use intra block copy, whose in-loop filters are off, take the same path and read rows of their own frame.
+
+**Pull requests.**
+
+1. Parsing split from reconstruction, block information owned by tiles, the smaller motion field. No threads.
+2. The in-loop filters run by superblock rows, in place, with the rows a filter still needs kept in small buffers instead of copies of the frame. Loop restoration calls its kernel on blocks a whole stripe high instead of 4 luma rows high: the kernel copies three samples around whatever it is given, so each strip filtered again rows that its neighbours filter. No threads.
+3. Frames in flight over published rows, and the speed checkpoint at default threads.
+
+Tiles of one frame are not parsed in parallel: 17 of the 88 corpus files have more than one. It can be added later, since each tile already owns what parsing it writes.
+
+**Gate.**
+
+- **T1, exact.** The published vectors and the generated streams at 1, 2, 3, 8 and 16 threads give the same frames, order and errors as one thread; the conformance streams give their reference MD5s at one thread and at the default count; a `threads` fuzz target compares 1 and 3 threads.
+- **T2, one thread.** The geometric mean of one-thread instructions over the corpus files is at most 1.01 times the parent's for each pull request.
+- **T3, scaling.** Reported at the checkpoint, at 1, 4 and 8 threads beside FFmpeg's at the same counts.
+
 ### Gate G5a (milestone 5, first pull request)
 
 The generated streams include recipes whose in-loop filters are off and whose encoder predicts each block from one earlier frame by translation (`filters-off-inter-aom*`: libaom with no lookahead and compound, inter-intra, OBMC, warped and global motion off, at 8 and 10 bits, in 4:4:4, and with random resizing for references of another size). With them come 200 random streams whose tiles are encoded from random symbols against the parser's own reference frames (`write_random_streams`, `crates/coreav-av1/src/tile/tests/inter_streams.rs`), about half of them named `filtered-inter-random-*` with random deblocking levels, sharpness and reference and mode deltas, CDEF strengths, restoration types and unit sizes, and superres in every frame, and half of those with film grain, which inter frames may load from a reference (`update_grain` 0), the others with the in-loop filters off: a key frame, then inter, intra-only and hidden frames, hidden key frames and frames shown again, with order hints that step back as well as forward so that references follow the frame, references of the frame's size and of other sizes from the smallest to the largest scale the limits allow, `frame_refs_short_signaling`, every interpolation filter and dual filter, `use_ref_frame_mvs`, error-resilient frames, primary reference frames, segmentation with the reference and segmentation features loaded from it, global motion parameters of every type coded against the primary reference's, forced screen content tools with `force_integer_mv`, skip and global motion features, delta q and delta lf, lossless frames, and tiles with any `context_update_tile_id`. A stream is kept only when every frame it decodes and shows has final samples; a frame whose tiles were encoded but whose completion fails fails the generator instead of being dropped. The generator fails unless reading them back predicts from references of another size and with each of the ten filter pairs a frame can use (the nine switchable pairs and bilinear), motion field estimation sets positions by projecting a reference that follows the frame (7.9.2), some inter frame is predicted, filtered and upscaled, and some inter frame or frame shown again is given out with film grain. In those streams, as in the `filtered` streams of gate G4, every frame decoded must have final samples and every output frame, those of `show_existing_frame` included, must equal the oracle's MD5. The oracle's `framemd5` is recorded with `-noautoscale`, so a frame whose size differs from the first keeps its own size. A frame given out at its frame header must be one the oracle outputs there, and one the oracle outputs there must be given out. Every frame whose tiles are decoded must report its samples, and a frame shown again must be one the oracle shows again, in the state of the frame the oracle shows.
@@ -229,6 +296,45 @@ The gate: bar C1 through the boundary, on the published vectors against their MD
 The reference is FFmpeg at the pinned revision with its default AV1 decoder and default threads, decoding to raw output on the same host. The target is a wall-clock ratio (CoreAV over FFmpeg) of at most 1.00 on 8-bit and 10-bit 4:2:0 streams at default threads, and at most 1.00 single-threaded.
 
 The default decoder is hand-written assembly, heavily threaded, so the scalar decoder will be several times slower; the target is reached, if at all, with milestones 7 and 8. Two checkpoints are reported before those milestones start, so their size is known: after milestone 6, the scalar decoder's one-thread instruction count and wall clock against FFmpeg on the conformance streams and the corpus's AV1 files, with FFmpeg profiled at function level only; after milestone 7, the same at default threads. Codec measurements are reference numbers taken on GitHub Actions (instruction counts) and a fixed cloud host class (wall clock), never on a development machine.
+
+Before those checkpoints, `scripts/av1_corpus_speed.py` gives the first size of the gap: the first 60 packets of each AV1 file of the registered corpus, decoded by CoreAV and by the pinned FFmpeg with `-threads 1`, both on one CPU of a hosted runner, each file's fastest of three runs. The same script profiles CoreAV and gives each kernel family's share, which orders milestone 8. `av1-corpus.yml` runs it on a manual dispatch with `speed`, and with `baseline` also times and profiles an earlier commit in turn with the branch.
+
+On the corpus's 88 AV1 files (69 of 8-bit 4:2:0, 17 of 10-bit 4:2:0 and 2 of 10-bit 4:2:2), each file weighing the same, the geometric means of the one-thread ratios are:
+
+| Decoder | Time over FFmpeg | Range over the files | Time over the scalar decoder |
+|---|---|---|---|
+| Scalar kernels | 24.5 | 2.2 to 62.8 | 1 |
+| AVX2 inter prediction, blends and CDEF | 6.3 | 1.1 to 16.1 | 0.26 (0.06 to 0.55) |
+| The same and AVX2 transforms, deblocking and restoration | 4.0 | 0.8 to 8.0 | 0.16 |
+| The same and AVX2 intra prediction and film grain | 3.8 | 0.6 to 7.6 | 0.15 |
+
+The scalar decoder spends its time in block inter prediction (43%), CDEF (22%), the decoder's own filter control (7%), the inverse transforms (4%), loop restoration (4%), deblocking (3%) and the writes of predictions (1%). With the first AVX2 kernels the largest kernel families are the inverse transforms (14%), loop restoration (11%) and deblocking (8%). With those in AVX2 as well, most of the time is in the decoder rather than the kernels: symbol decoding (12%), tile syntax (10%), filter control (10%) and the C library (11%). Of the kernels then still scalar, intra prediction takes 3% and film grain 2%. With both in AVX2 they take 2% and 1%, and the C library 8%. The last two ratios are products of the runs' ratios, 0.26, 0.64 and 0.92. Every decoder showed the same number of frames of each file. The shards ran on hosts with different CPUs, but each file's decoders ran in turn on one host.
+
+## SIMD kernels
+
+Milestone 8 replaces kernels in the order of their share of the profile. A family is built when removing all of its time would save at least 2%, and kept when the measured gain is at least 1%.
+
+**Boundary.** The public kernel functions check their arguments as before, then run the AVX2 kernel when the crate is built for x86-64, the `scalar` feature is off and the CPU has AVX2. Otherwise the scalar kernel runs. The decoder crate does not know which one ran. An input outside what a frame header can ask for, such as a CDEF strength above the syntax's range, also goes to the scalar kernel, so the vector code need only be right where the specification's ranges hold.
+
+**Memory.** Every vector load and store goes through six functions of `src/simd.rs`, which take a slice and an index and check the range. A wrong index gives zeros or stores nothing; it cannot reach memory outside the slice. The kernels themselves are safe functions with `target_feature(enable = "avx2")`.
+
+**Block inter prediction** (7.11.3.4) covers references of the frame's own size, at every bit depth; a scaled reference stays scalar. It filters 16 columns at once. Every tap of the specification's subpel filters is even, so for 8-bit samples the taps are halved, fit signed bytes and use the byte multiply-add without saturating; the first rounding shift is one smaller to match. Outer pairs of taps that are 0 are left out, and a whole-sample position only scales. A block whose filter reaches past the picture, or whose vectors would load past the plane, is predicted from a copy with the edges repeated.
+
+**The writes of predictions** (7.11.3.1, 7.11.3.10, 7.11.3.12, 7.11.3.14) cover single, averaged, distance-weighted, masked and inter-intra predictions, overlap blending and the difference weight mask.
+
+**The inverse transforms** (7.13.3) cover every size and type at 8 and 10 bits; 12 bits and the lossless transform stay scalar. The butterfly networks are written once, as a macro both the scalar and the vector code expand. Columns, and rows at 8 bits, run 16 at a time in 16-bit elements, in which the clamp of the butterfly additions is a saturating addition; rows at 10 bits run 8 at a time in 32-bit elements. Rows that hold no coefficient are skipped, and a DCT block with only its first coefficient adds one value. Section 7.13.2 requires that a stream keep the intermediate values in range and defines no output for one that does not. For such a stream every kernel, scalar or not, saturates the values of a transform with a 16-bit range to it, so the same file decodes to the same frames on every CPU. With the `conformance` feature the scalar transforms run after the AVX2 ones, only to report the values that leave the ranges.
+
+**Intra prediction** (7.11.2) covers the Paeth, smooth and directional predictors at every size, angle and bit depth. The edges are prepared by scalar code and lie in arrays with room for a vector to load around them. A directional prediction above 90 degrees is made column by column from the left edge and transposed, then the samples whose position is on the edge above replace theirs. The DC and recursive predictors and chroma from luma stay scalar.
+
+**Deblocking** (7.14.6) filters the four lines across an edge at once, in 16 bits. Vertical edges are transposed on the way in and out. The masks select, line by line, among the unfiltered, narrow and wide results.
+
+**CDEF** (7.15) copies the block and the samples around it to a small buffer in 16 bits, in which a sample that is not available has a value so far from every other that the constraint function gives 0 for it. The filter then has no case for edges. The direction search adds the block's rows, each displaced by its direction, to make the partial sums.
+
+**Loop restoration** (7.17) first copies the block and three samples around it through the get source sample process, so the filters have no case for stripes or picture edges. The Wiener filter runs 16 columns at once with 16-bit intermediates. The box filters run 8 columns at once in 32 bits; their division by `z + 1` is a division of floats, which rounds down to the same quotient for all 256 values of `z`.
+
+**Film grain** (7.18.3) adds the noise 16 samples at once and computes the indexes of the chroma samples into the scaling table the same way. The table is expanded to one entry per sample value first, so the interpolation at 10 and 12 bits is done once per frame. Making the grain and the noise stripes stays scalar.
+
+**How equality is checked (bar C3).** `src/simd/tests.rs` compares each kernel with its scalar one over every block size, filter, fraction and depth. The fuzz targets `inter`, `intra`, `cdef`, `transform`, `deblock`, `restoration` and `grain` do so on inputs the fuzzer chooses. `av1-conformance.yml` runs the tests with `COREAV_REQUIRE_AVX2` set, which makes them fail rather than pass unrun on a CPU without AVX2, and again with the `scalar` feature.
 
 ## Risks
 

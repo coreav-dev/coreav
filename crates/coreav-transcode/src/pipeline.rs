@@ -44,7 +44,9 @@ use coreav_worker::ExecLauncher;
 
 use crate::aac::AacAudio;
 use crate::annexb::{self, AnnexBReader};
-use crate::audio::{AudioEnd, AudioRange, AudioSummary, Encode, EncodedAudio, OpusAudio};
+use crate::audio::{
+    AudioEnd, AudioPlacement, AudioRange, AudioSummary, Encode, EncodedAudio, OpusAudio,
+};
 use crate::encoder::{
     Encoder, EncoderChoice, EncoderLimits, EncoderProgram, EncoderSettings, FrameRate, RateControl,
     Sink, Timing, find_encoder, min_keyint,
@@ -227,9 +229,10 @@ pub struct TranscodeOptions {
     pub decode_limits: coreav_decode::Limits,
     /// The largest spool file.
     pub max_spool_bytes: u64,
-    /// Where the output starts; `None` for the source's start. Only where [`Self::limit`] is taken, and not
-    /// for reordered video without presentation times, whose packets do not
-    /// say which frames start before it.
+    /// Where the output starts; `None` for the source's start. Only where
+    /// [`Self::limit`] is taken, and not for reordered video without
+    /// presentation times, whose packets do not say which frames start
+    /// before it.
     pub start: Option<OutputStart>,
     /// Where the output ends, from its start; `None` for the source's end.
     /// Only MP4 output from an MP4 source, with H.264 video and no audio or
@@ -719,20 +722,24 @@ fn execute<S: Source, W: Write>(
         }
         _ => None,
     };
-    let audio_range = part.then(|| AudioRange {
-        start: start.seconds(),
-        end: match options.limit {
-            Some(OutputLimit::Duration(seconds)) => Some(AudioEnd::At(seconds)),
-            Some(OutputLimit::Frames(_)) => video_end.map(AudioEnd::FramesBy),
-            None => None,
-        },
-    });
+    let placement = if part {
+        AudioPlacement::Range(AudioRange {
+            start: start.seconds(),
+            end: match options.limit {
+                Some(OutputLimit::Duration(seconds)) => Some(AudioEnd::At(seconds)),
+                Some(OutputLimit::Frames(_)) => video_end.map(AudioEnd::FramesBy),
+                None => None,
+            },
+        })
+    } else {
+        AudioPlacement::Source
+    };
     let audio = match (encode, &options.audio) {
         (_, AudioMode::Pcm(pcm)) => Some(EncodedAudio::pcm(pcm)?),
         (Some(encode), _) => Some(crate::audio::encode(
             &mut source,
             &encode,
-            audio_range,
+            placement,
             &coreav_audio::Limits {
                 isobmff: options.isobmff_limits,
                 matroska: options.matroska_limits,
@@ -977,12 +984,14 @@ fn execute<S: Source, W: Write>(
                     &RemuxOptions {
                         copied_audio_bit_rate: options.copied_audio_bit_rate,
                         interleave_packets: false,
-                        video_origin: None,
+                        round_delays: false,
+                        origin: None,
                         rebuild_durations: false,
                         streams,
                         on_unsupported: OnUnsupported::Drop,
                         metadata: Metadata::Copy,
                         left_out_covers: options.left_out_covers.clone(),
+                        timecodes: Vec::new(),
                     },
                     replacements,
                     out,

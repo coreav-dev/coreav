@@ -257,22 +257,25 @@ same rule (`decode.md`, "The FFmpeg fallback").
   pages"). 8-bit input and `ffmpeg` keep them. It runs in its own process group with a
   cleared environment, and is killed with its group at the deadline, on an
   error, or when the transcode is dropped. Its keeper looks every 20 ms
-  whether it has exited (Linux's `waitid` with `WNOWAIT`, which leaves it
+  whether it has exited (`waitid` with `WNOWAIT`, which leaves it
   unreaped); when it has, the keeper kills what is left of its group,
   reaps it and ends the session at once with its status, so neither an
   encoder that fails early nor a process that inherited its pipes holds
-  the transcode until the deadline. On other Unix systems an exit cannot be
-  seen without reaping, which would let the group's id be reused before
-  the kill: there the encoder counts as exited 0.5 s after its output
-  ended, and is then killed with its group and reaped (one that had
-  exited keeps its own status). Reaching the CPU limit is a `SIGKILL` (the
+  the transcode until the deadline. Killing before reaping keeps the
+  group's id from being reused in between. A `waitid` error does not count
+  as an exit. So when the host program reaps the encoder itself or ignores
+  `SIGCHLD`, the keeper never sees the exit, and the transcode fails at its
+  deadline. Systems other than Unix have no
+  process groups: there only the encoder itself is waited for and killed.
+  Reaching the CPU limit is a `SIGKILL` (the
   limit is both soft and hard), reported as the encoder's failure like any
   other signal. Like the decode worker, this gives crash isolation and
   resource bounds, not confinement (seccomp and namespaces are the stage 5
   server-hardening item): a process the encoder starts in a session or
   group of its own (`setsid`) is outside the group kill, and only the
   `RLIMIT_CPU` it inherited bounds it; the transcode still ends at its
-  deadline.
+  deadline. Known limitation: on macOS a process that forks constantly can,
+  rarely, escape the group kill.
 - **Rate control and timestamps.** Frames are written in presentation
   order, each with its source presentation time, as FFmpeg hands libx264
   the decoded frames' own times when it reads the source itself; the
@@ -972,8 +975,21 @@ own writer adapter.
 encoder defaults are the same as for video transcodes. The standalone
 `coreav transcode` command still requires video.
 
+The output starts at the input's start time, the time its first audio or
+video stream starts, selected or not, or a subtitle or data stream less than
+a second before it, as with `ffmpeg`. Audio that starts later keeps the
+rest of its delay as an empty edit in MP4 and M4A, before the edit that
+removes the encoder's delay, so the first sample is presented at its own
+time. FFmpeg presents the encoder's delay as sound there and states a start
+earlier by it. An MP3 file has no start, so its first sample is the audio's.
+No silence is encoded for a leading empty edit. Where the edits after it
+present nothing, the encode is refused, because the delay can be hours long.
+Several empty edits are the exception when the edits after them present none
+of the first 64 packets, or begin inside one: their silence is the whole
+output.
+
 Commands selecting other streams beside the encoded audio, multiple audio
-streams, delayed source audio, video encoder settings, trim options, chapters or source metadata
+streams, video encoder settings, trim options, chapters or source metadata
 that this writer does not preserve are refused before encoding. M4A accepts
 AAC only. `-map_metadata -1` on M4A discards source tags. Encoder-generated
 container tags, file sizes and compressed bit rates need not be identical
@@ -985,8 +1001,10 @@ Missing encoder programs and unsupported sources leave no published output.
 Fixed before the first audio-only comparison: correctness requires the
 output codec, profile, sample rate, channel count, start time and
 presentation duration to agree with the pinned FFmpeg for the same
-supported command. The output must decode without errors. Source trimming
-is applied once, and output encoder delay and padding are removed once.
+supported command. The start of a delayed stream in MP4 or M4A is the
+exception: it is the source's own, and FFmpeg's is earlier by the encoder's
+delay. The output must decode without errors. Source trimming is applied
+once, and output encoder delay and padding are removed once.
 AAC sources run only with the `aac` feature. No size or speed claim is
 made, and lossy output does not have a bit-identity bar.
 
@@ -1125,18 +1143,40 @@ object type is 0x6B (ISO/IEC 11172-3) at 32, 44.1 and 48 kHz and 0x69
 (ISO/IEC 13818-3) at 16, 22.05 and 24 kHz, and no DecoderSpecificInfo:
 every frame carries its own header (ISO/IEC 14496-1 7.2.6.6, Table 5).
 8, 11.025 and 12 kHz have no object type and are refused, as FFmpeg refuses
-them. Every frame is one sync sample of 1,152 or 576 ticks at the source's
+them. Every frame is one sample of 1,152 or 576 ticks at the source's
 sample rate, and the last one ends with the presentation when it is only
 partly presented. The edit starts at media time 1,105, the encoder's and
-the decoder's delay, and presents the N samples encoded. There is no `roll`
-sample group. An audio stream that does not start at time 0, copied audio
-beside it, `-frames:v`, a trim and Matroska output are refused.
+the decoder's delay, and presents the N samples encoded. Without video,
+audio that starts late keeps its distance as in the other MP4 outputs
+("Audio-only output"). Beside encoded video, an audio stream that does not
+start at time 0 is refused, and so are copied audio, `-frames:v`, a trim
+and Matroska output.
+
+**Known deviation: every MP3 frame is a sync sample.** The track has no
+`stss`, so each frame is marked as one (ISO/IEC 14496-12 8.6.2), and no
+sample group says otherwise. That is not what the specification asks for. A
+Layer III frame may take part of its data from the frames before it, up to
+511 bytes back, or 255 at 24 kHz and below (`main_data_begin`, ISO/IEC
+11172-3 2.4.2.7 and 13818-3), and a decoder that starts at such a frame
+gets its first samples wrong. Listing only the frames without such data
+would be exact, but an encode can have a single one, its first, and every
+seek would then decode from the start of the file. FFmpeg marks every frame
+too, so a player treats both programs' files alike: after a seek it can
+start at any frame, and the sound can be wrong for the first frames.
+Playing from the start is not affected.
+
+The `esds` states the decoding buffer and the bit rates ISO/IEC 14496-1
+7.2.6.6.2 defines: `maxBitrate` is the most bits of the frames that start
+within one second, `avgBitrate` the frames' bit rate, or 0 when they differ,
+and `bufferSizeDB` the bytes a buffer filled at `maxBitrate` must hold.
+FFmpeg writes a buffer size of 0 and the measured average in both rates.
 
 The boundary difference has another form here: for r from 1 to 45 the
 pinned FFmpeg's edit presents N + (46 - r) samples, and for r from 1 to 47
 it times the last, wholly padded, frame less than a frame after the one
-before it. CoreAV's edit presents the N samples encoded. A frame decodes to 1,152 or 576 samples, so CoreAV keeps that
-distance between samples (ISO/IEC 14496-12 8.6.1.2).
+before it. CoreAV's edit presents the N samples encoded. A frame decodes to
+1,152 or 576 samples, so CoreAV keeps that distance between samples
+(ISO/IEC 14496-12 8.6.1.2).
 
 ### PCM in MP4
 
@@ -1332,7 +1372,7 @@ explicit AAC, and default libx264 can use only the x264 program.
 | `-c:a`, `-acodec` `copy`, or `-c copy` for the other streams | the selected audio streams copied (`AudioMode::Streams`) |
 | `-c:v:N copy`, or `-c copy`, for a selected MP4/MOV cover picture | the cover picture kept in the output's item list, unchanged; a cover picture the selection leaves out (the default selection does) is left out (`TranscodeOptions::left_out_covers`, [`compat-cli.md`](compat-cli.md), "Cover pictures"), and one the command would encode with libx264 is refused (`ffmpeg` fails on it) |
 | `-c:a`, `-acodec` `libopus` | `--audio opus` for the one selected audio stream ("Opus audio"), beside a video encoded with libx264; refused when other audio is selected beside it, for audio this build does not decode (FLAC, MP3, Opus, or AAC-LC with `aac`), for more than two channels (`ffmpeg` writes a surround Opus stream), and without `-c:v libx264`. In a build without the `libopus` feature every `-c:a libopus` line is not native: FFmpeg runs it, or strict-safe mode refuses it and nothing runs |
-| `-c:a`, `-acodec` `aac` | `--audio aac` for the one selected audio stream ("AAC audio"), beside a video encoded with libx264, by FFmpeg's built-in `aac` encoder: the `ffmpeg` program `--audio aac` finds without `--ffmpeg` (`COREAV_FFMPEG`, else `PATH`), run as a process of its own. Every build has it. Refused when other audio is selected beside it, for audio this build does not decode (FLAC, MP3, Opus, or AAC-LC with `aac`), for more than two channels (`ffmpeg` writes a surround AAC stream), for a sample rate outside 8 to 64 kHz (nothing is resampled; `ffmpeg` encodes 88.2 and 96 kHz as they are), without `-c:v libx264`, when no `ffmpeg` program is found or it has no `aac` encoder (`--audio aac`'s refusals), and always in strict-safe mode. Output `-ar` and `-ac` may repeat the selected source values as described above. Its other options (`-profile:a`, `-aac_coder`, `-q:a`, `-af`, `-strict`) and other AAC encoders (`libfdk_aac`) are refused as unlisted |
+| `-c:a`, `-acodec` `aac` | `--audio aac` for the one selected audio stream ("AAC audio"), beside a video encoded with libx264, by FFmpeg's built-in `aac` encoder: the `ffmpeg` program `--audio aac` finds without `--ffmpeg` (`COREAV_FFMPEG`, else `PATH`), run as a process of its own. Every build has it. Refused when other audio is selected beside it, for audio this build does not decode (FLAC, MP3, Opus, or AAC-LC with `aac`), for more than two channels (`ffmpeg` writes a surround AAC stream), for a sample rate outside 8 to 64 kHz (nothing is resampled; `ffmpeg` encodes 88.2 and 96 kHz as they are), without `-c:v libx264`, when no `ffmpeg` program is found or it has no `aac` encoder (`--audio aac`'s refusals), and always in strict-safe mode. Output `-ar` and `-ac` may repeat the selected source values as described above. Its other options (`-profile:a`, `-aac_coder`, `-q:a`, `-af`) and other AAC encoders (`libfdk_aac`) are refused as unlisted |
 | `-c:a`, `-acodec` `libmp3lame` | the one selected audio stream encoded to MP3 ("MP3 audio", "MP3 in MP4"), in MP4 output, by the same `ffmpeg` program as `aac`; at 16, 22.05, 24, 32, 44.1 or 48 kHz, mono or stereo. `-q:a`/`-qscale:a` Q selects VBR quality from 0 to 9 |
 | `-c:a`, `-acodec` `pcm_s16le` | the one selected audio stream written as 16-bit PCM ("PCM in MP4"), in MP4 output; `-b:a` changes nothing, as in FFmpeg |
 | `-b:a RATE` | `--audio-bitrate`: FFmpeg's number syntax, in bits a second, 6k to 510k with `-c:a libopus` as libopus takes it, 16k to 512k with explicit or default AAC, 8k to 320k with `-c:a libmp3lame`; without it, the encoder's default; audio encoding only |
@@ -1346,6 +1386,7 @@ explicit AAC, and default libx264 can use only the x264 program.
 | `-vf`, `-filter:v` `crop=W:H:X:Y` | one literal even-aligned rectangle on planar 8-bit 4:2:0 frames, preserving source SAR; no scale beside it ([plan](transcode-literal-crop.md)) |
 | `-s WxH` after the input | `--scale W:H` |
 | `-pix_fmt yuv420p` | the encoder's input must be 8-bit 4:2:0 (`TranscodeOptions::pixel_format`); frames are not converted, so a source decoded to another format is refused before the encoder starts (FFmpeg converts it) |
+| `-strict -2`, `-strict experimental` after the input | nothing, when every selected stream is encoded with libx264, aac, libmp3lame or libopus: the pinned FFmpeg writes the same file without it. Refused where FFmpeg's output changes or is not known to stay the same: a copied stream, another encoder, and a video that is or may be stereo or spherical, whose layout FFmpeg then writes to MP4. That is a source with stream side data or a clean aperture; an MP4 file with the name of an `st3d`, `sv3d`, `uuid`, `vexu`, `hfov` or `cmov` box anywhere outside its media data, or with more than 16 MiB there (FFmpeg reads the first five at any level of the file); an H.264 stream with a frame packing SEI message, a unit type outside 1 to 13, a start code inside a unit (FFmpeg reads another unit after it), another unit than parameter sets in its configuration, or packets that add up to more than the file; and a codec other than H.264, VP8, VP9 and AV1. Other levels are refused |
 | `-movflags +faststart`, `faststart` | nothing: the movie box is always first |
 | `-f mp4`, an output named `.mp4` | the output container |
 | `-noautorotate` before the input | rotation kept as metadata, which this pipeline always does |

@@ -15,12 +15,15 @@ sys.path[:0] = [str(HERE), str(ROOT / 'scripts')]
 import copy_check
 import decoded_output
 import join_check
+import late_copy_ci
+import timecode_copy_ci
 from oracle_audio import INPUT_ARGS as AUDIO_DECODE_INPUT
 
 LEGACY_ORACLE = copy_check.oracle
 MAX_PACKET = 16 << 20
 MAX_PACKETS = 1 << 16
-FROZEN = ('scripts/clip_check.py', 'scripts/join_check.py', 'tools/compat-corpus/copy_check.py')
+FROZEN = ('scripts/clip_check.py', 'scripts/join_check.py', 'scripts/remux_check.py',
+          'tools/compat-corpus/copy_check.py')
 FIXTURE = 'av_flac.mp4'
 FIXTURE_SHA256 = 'c52b70aa98caee8e674fd722390dbce2e0640a6e436d9ae2e3c29688049f9de0'
 VARIANTS = (
@@ -252,6 +255,14 @@ def exact_cases(records):
 
 
 def current_oracle(record, tools):
+    if timecode_copy_ci.applies(record, tools):
+        return timecode_copy_ci.problems(record, tools, untimed_oracle)
+    return untimed_oracle(record, tools)
+
+
+def untimed_oracle(record, tools):
+    if late_copy_ci.applies(record, tools):
+        return late_copy_ci.problems(record, tools)
     expected_format = qualified_format(record, tools)
     if expected_format is None:
         return LEGACY_ORACLE(record, tools)

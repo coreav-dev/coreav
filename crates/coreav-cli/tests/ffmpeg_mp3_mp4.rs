@@ -41,7 +41,7 @@ fn compared(dir: &Path, index: usize, source: &str, options: &[&str]) -> [String
     [mine, theirs]
 }
 
-/// Every audio packet's times, size and content hash, in order.
+/// Every audio packet's times, size, sync flag and content hash, in order.
 fn audio_packets(dir: &Path, output: &str) -> String {
     probe(
         dir,
@@ -51,7 +51,7 @@ fn audio_packets(dir: &Path, output: &str) -> String {
             "-show_data_hash",
             "sha256",
             "-show_entries",
-            "packet=pts,dts,duration,size,data_hash",
+            "packet=pts,dts,duration,size,flags,data_hash",
             "-of",
             "csv=p=0",
             output,
@@ -97,11 +97,13 @@ fn mp3_in_mp4_matches_the_pinned_ffmpeg() {
         ("mono.mp4", &["-b:a", "128k"]),
         ("mono.mp4", &["-ac", "1", "-ar", "48000", "-b:a", "128k"]),
         ("mono.mp4", &["-movflags", "+faststart"]),
+        ("mono.mp4", &["-strict", "-2"]),
         ("mono.mp4", &["-map", "0:a:0"]),
         ("stereo.mp4", &[]),
         ("stereo.mp4", &["-b:a", "320k"]),
         ("stereo.mp4", &["-q:a", "2"]),
         ("stereo.mp4", &["-q:a", "9"]),
+        ("stereo.mp4", &["-q:a", "2", "-b:a", "400k"]),
         ("longer.mp4", &[]),
         ("low.mp4", &[]),
         ("lower.mp4", &[]),
@@ -135,6 +137,46 @@ fn mp3_in_mp4_matches_the_pinned_ffmpeg() {
             }
         }
     }
+}
+
+/// The object type and rates of an `esds` with the 13-byte decoder
+/// configuration of MPEG audio, whose descriptor lengths take four bytes.
+fn decoder_configuration(path: &Path) -> [u32; 4] {
+    let bytes = std::fs::read(path).unwrap();
+    let at = bytes.windows(4).position(|w| w == b"esds").unwrap() + 21;
+    let word = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+    let kind = u32::from(bytes[at]);
+    [kind, word(at + 1) & 0xFF_FFFF, word(at + 5), word(at + 9)]
+}
+
+/// The rates of the `esds` (ISO/IEC 14496-1 7.2.6.6.2): the buffer, the
+/// busiest second and the constant rate, 0 for a variable one. FFmpeg
+/// writes no buffer and the measured average twice.
+#[test]
+fn the_esds_states_the_buffer_and_the_bit_rates() {
+    let fixture = Fixture::new("mp3-mp4-rates");
+    let noise = "anoisesrc=duration=3:sample_rate=48000:amplitude=0.3:seed=1";
+    lossless(&fixture, "source.mp4", noise, &["-ac", "2"]);
+    let dir = &fixture.0;
+    let mp3 = ["-vn", "-c:a", "libmp3lame"];
+    let constant = [&mp3[..], &["-b:a", "128k"]].concat();
+    let [mine, theirs] = compared(dir, 0, "source.mp4", &constant);
+    assert_eq!(
+        decoder_configuration(&dir.join(mine)),
+        [0x6B, 384, 42 * 384 * 8, 128_000]
+    );
+    let [_, buffer, maximum, average] = decoder_configuration(&dir.join(theirs));
+    assert_eq!((buffer, maximum), (0, average));
+    let variable = [&mp3[..], &["-q:a", "2"]].concat();
+    let [mine, _] = compared(dir, 1, "source.mp4", &variable);
+    let sizes: Vec<u32> = audio_packets(dir, &mine)
+        .lines()
+        .map(|line| line.split(',').nth(3).unwrap().parse().unwrap())
+        .collect();
+    let busiest = sizes.windows(42).map(|w| w.iter().sum::<u32>() * 8).max();
+    let [_, buffer, maximum, average] = decoder_configuration(&dir.join(&mine));
+    assert_eq!((Some(maximum), average), (busiest, 0));
+    assert!(buffer >= *sizes.iter().max().unwrap());
 }
 
 /// N samples of N mod 1,152 from 1 to 47: FFmpeg times the last packet less
@@ -172,7 +214,7 @@ fn boundary_lengths_keep_whole_frames_and_the_presented_samples() {
                 .lines()
                 .map(|line| {
                     let fields: Vec<&str> = line.split(',').collect();
-                    let [pts, dts, duration, size, hash, ..] = fields.as_slice() else {
+                    let [pts, dts, duration, size, _, hash, ..] = fields.as_slice() else {
                         panic!("{line}");
                     };
                     assert_eq!((pts, *duration), (dts, "1152"));
@@ -197,6 +239,33 @@ fn boundary_lengths_keep_whole_frames_and_the_presented_samples() {
         };
         assert_eq!(contents(&mine), contents(&theirs));
     }
+}
+
+/// `file`, whose last box is `moov`, with one more empty edit before those of
+/// its second track, and its media edit moved to 1 second (48,000 ticks), past
+/// the packets a probe of the start reads.
+fn two_empty_edits(mut file: Vec<u8>) -> Vec<u8> {
+    let find = |kind: &[u8; 4], from: usize| {
+        let at = file[from..].windows(4).position(|w| w == kind).unwrap();
+        from + at - 4
+    };
+    let moov = find(b"moov", 0);
+    let track = find(b"trak", find(b"trak", moov) + 8);
+    let edts = find(b"edts", track);
+    let elst = edts + 8;
+    let word = |file: &[u8], at: usize| u32::from_be_bytes(file[at..at + 4].try_into().unwrap());
+    assert_eq!(word(&file, elst + 8), 0, "a version 0 edit list");
+    assert_eq!(word(&file, elst + 12), 2, "an empty edit and a media edit");
+    for (at, value) in [moov, track, edts, elst]
+        .map(|at| (at, word(&file, at) + 12))
+        .into_iter()
+        .chain([(elst + 12, 3), (elst + 16 + 12 + 4, 48_000)])
+    {
+        file[at..at + 4].copy_from_slice(&value.to_be_bytes());
+    }
+    let empty = [1, u32::MAX, 0x0001_0000].map(u32::to_be_bytes).concat();
+    file.splice(elst + 16..elst + 16, empty);
+    file
 }
 
 #[test]
@@ -228,7 +297,10 @@ fn unmatched_mp3_encodes_refuse_without_touching_the_destination() {
         ],
         dir,
     );
+    let delayed = std::fs::read(dir.join("delayed.mp4")).unwrap();
+    std::fs::write(dir.join("late.mp4"), two_empty_edits(delayed)).unwrap();
     let cases: &[(&str, &str, &[&str])] = &[
+        ("late.mp4", "kept.mp4", &[]),
         ("high.mp4", "kept.mp4", &[]),
         ("high.mp4", "kept.mp4", &["-vn"]),
         ("telephone.mp4", "kept.mp4", &[]),
@@ -236,7 +308,6 @@ fn unmatched_mp3_encodes_refuse_without_touching_the_destination() {
         ("surround.mp4", "kept.mp4", &[]),
         ("surround.mp4", "kept.mp4", &["-vn"]),
         ("delayed.mp4", "kept.mp4", &[]),
-        ("delayed.mp4", "kept.mp4", &["-vn"]),
         ("source.mp4", "kept.mkv", &[]),
         ("source.mp4", "kept.m4a", &["-vn"]),
         ("source.mp4", "kept.mp4", &["-c:v", "copy"]),

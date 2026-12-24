@@ -53,6 +53,7 @@ mod sanitize;
 mod scan;
 mod split;
 mod tables;
+mod timecode;
 pub mod ts_output;
 
 pub use clip::{clip_audio_mp4, clip_mp4, clip_mp4_input_seek};
@@ -71,6 +72,7 @@ pub use replace::{
     mp4_audio_samples, roll_boxes,
 };
 pub use split::split_mp4;
+pub use timecode::Timecode;
 
 use core::fmt;
 use coreav_isobmff::{Codec, Error, FourCc, Rational, TrackKind};
@@ -288,25 +290,32 @@ pub struct RemuxOptions {
     /// table budget. Unsupported edit clocks fail before writing; native
     /// remux defaults retain their approximately one-second chunks.
     pub interleave_packets: bool,
+    /// With `interleave_packets`, order the packets of a stream whose delay
+    /// ends between two of its media ticks by the nearest one, as `ffmpeg`
+    /// reads it; its edit is stored unchanged. Otherwise it is refused.
+    pub round_delays: bool,
     /// Derive track and media durations from copied samples and validated
     /// edits instead of preserving declared header overrides. Single-source
     /// copy only, without replacements. The default keeps the native remux
-    /// preservation policy. A video origin also implies this policy.
+    /// preservation policy. An origin also recomputes the durations.
     /// Multiple or unmodeled edits and videos with a later sample composed
     /// before the first are refused before writing. A simple edit must cover
     /// the copied presentation, except for a partial final AAC sample. An
     /// overlong AAC edit is shortened only to an end exactly representable
     /// in the source movie clock; other out-of-range endpoints refuse.
     pub rebuild_durations: bool,
-    /// Subtract this positive presentation origin from one unedited,
-    /// unfragmented video track. Its first composition time must equal
-    /// the origin rounded to media ticks, be the earliest composition
-    /// time, and decoding must start at 0. Media duration is recomputed
-    /// from the complete copied sample durations.
-    /// Every sample is retained; an exact edit duration must fit a 32-bit
-    /// common movie timescale. Replacements are not accepted. `None`
+    /// Subtract this positive time from the presentation of every kept
+    /// stream of one unfragmented source: a file's start, for a copy that
+    /// starts at 0. Each stream must start at or after it, both in the
+    /// stream's media ticks: with an edit list at the end of its leading
+    /// empty edits, which become shorter; without one at its first composition
+    /// time, which must be the earliest, with decoding from 0. An unedited
+    /// stream gets an exact edit, whose clock must fit a 32-bit common movie
+    /// timescale. Every sample is retained, and durations are recomputed as
+    /// with `rebuild_durations`; several media edits are kept as they are
+    /// unless `rebuild_durations` refuses them. Replacements are not accepted. `None`
     /// preserves the source timeline, as the native remux command does.
-    pub video_origin: Option<Rational>,
+    pub origin: Option<Rational>,
     /// Stream indexes to keep (`Track::stream_index`), in the output's
     /// order, a stream named twice written as two tracks; `None` for every
     /// stream that can be copied, in source order. A named stream that
@@ -326,6 +335,20 @@ pub struct RemuxOptions {
     /// with `NoSuchTrack` before anything is written. Sanitization writes
     /// no item list, so it ignores this.
     pub left_out_covers: Vec<u64>,
+    /// Timecode tracks to write after the copied streams, which the summary
+    /// does not list. All of them are left out when one cannot be counted or
+    /// does not fit the limits beside the copied streams. Replacements are
+    /// not accepted beside them.
+    pub timecodes: Vec<StreamTimecode>,
+}
+
+/// A timecode track to write for one video stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamTimecode {
+    /// Position of the video among the output's streams, each named once.
+    pub stream: usize,
+    /// The timecode of its first frame.
+    pub timecode: Timecode,
 }
 
 /// A stream of one source in [`remux_mp4_inputs`].
@@ -339,14 +362,21 @@ pub struct InputStream {
 
 /// Optional compatibility policies for [`remux_mp4_inputs_with_options`].
 /// Defaults retain the native layout and declared header durations.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RemuxInputsOptions {
     /// Order audiovisual chunks by final edited decode time, one sample each.
     /// Additional chunks consume the existing table allowance.
     pub interleave_packets: bool,
+    /// As [`RemuxOptions::round_delays`].
+    pub round_delays: bool,
     /// Reconstruct header durations from complete validated sample/edit windows.
     /// Unsupported timing refuses before output rather than being approximated.
     pub rebuild_durations: bool,
+    /// The origin of each source, as [`RemuxOptions::origin`] describes it;
+    /// 0, or none for the last sources, preserves that source's timeline.
+    pub origins: Vec<Rational>,
+    /// As [`RemuxOptions::timecodes`].
+    pub timecodes: Vec<StreamTimecode>,
 }
 
 /// The most source files accepted by [`remux_mp4_inputs`].

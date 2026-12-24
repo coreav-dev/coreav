@@ -72,7 +72,8 @@ encoder values outside the native encoders described below, `-f lavfi`,
 (bitstream filters), `-ar`, `-ac`,
 `-ab`, `-profile:*`,
 plain `-b` (use `-b:v` or `-b:a`),
-`-async`, `-metadata`, `-strict`, `-flags`, `-probesize`,
+`-async`, `-metadata`, `-strict` other than the
+`-2` that changes nothing ([transcode.md](transcode.md)), `-flags`, `-probesize`,
 `-analyzeduration`, `-protocol_whitelist`, `-bufsize`, `-maxrate`, `-g`,
 `-pass`, `-vpre`, `-q:*`, `-qscale`, `-framerate`, `-video_size`,
 `-pattern_type`, `-metadata:*`, `-level`, `-id3v2_version`,
@@ -1198,8 +1199,9 @@ only streams selected from the named input. Movie metadata comes from
 input zero and stream metadata follows its stream.
 
 This path requires explicit maps and copied audio/video streams. Every
-input must start at presentation time zero, have the same movie timescale
-and be unfragmented. Automatic selection across files, input options,
+input must have the same movie timescale and be unfragmented. An input that
+starts later than presentation time zero is moved to start there, as
+`ffmpeg` does (`copy-video-origin.md`). Automatic selection across files, input options,
 trimming, encoding, chapters, selected cover pictures, other input/output
 containers, explicit metadata mapping and a stream type whose multiple
 mapped streams have no default disposition are refused by name. The output
@@ -1888,7 +1890,12 @@ stream oracle checks. The other fields include:
   one agreed less often on the development set).
 - `avg_frame_rate`: frames over the decode durations of every sample, in
   lowest terms.
-- `start_pts`: with one edit, the leading empty edit in the track's ticks;
+- `start_pts`: with an edit list, the end of its leading empty edits in the
+  track's ticks, whatever media edits follow (ISO/IEC 14496-12 8.6.6),
+  each empty edit rounded to the nearest tick, half up, before they are added;
+  for a list of more than leading empty edits and one media edit, `N/A`
+  with fragments, without samples, and in a file with an edit duration or a
+  track start of 2^63 ticks or more, which `ffprobe` does not open or wraps;
   without an edit list, the first packets' earliest time; for audio, after
   the samples the first packet skips.
 - Audio priming and padding: the samples the edit list cuts from the

@@ -1277,6 +1277,7 @@ mod tests {
                 },
                 contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
+                compact: false,
                 pending_skip: 7,
             };
             let mut candidate = empty_decision
@@ -1383,6 +1384,7 @@ mod tests {
                 },
                 contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                 qp,
+                compact: false,
                 pending_skip: 0,
             };
             for four in [false, true] {

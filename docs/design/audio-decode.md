@@ -277,7 +277,9 @@ video presentation times those commands give.
   first presented media sample (`start`: the leading silence) and every
   span of silence an empty edit wrote (`silence`: output sample and
   length), so a caller can drop the leading silence, or any span, without
-  reading the file again. The WAV writer writes the timeline as it is,
+  reading the file again. With `skip_leading_silence` the leading empty
+  edits are not written at all, for a caller that places the stream itself.
+  `coreav decode-audio`'s WAV writer writes the timeline as it is,
   silence included: a WAV file has no timestamps to carry a start.
 - **Matroska** uses `CodecDelay` and signed `DiscardPadding` (RFC
   9559) as its timeline; it has no edit list.

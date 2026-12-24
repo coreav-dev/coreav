@@ -468,7 +468,7 @@ class NativeCli(unittest.TestCase):
         calls = [node for node in ast.walk(verify) if isinstance(node, ast.Call)
                  and isinstance(node.func, ast.Name) and node.func.id == 'native']
         self.assertEqual({node.args[1].value for node in calls},
-                         {'quality-and-threads', 'metadata-and-threads', 'legacy', 'gop', 'cavlc-fallback'})
+                         {'quality-and-threads', 'metadata-and-threads', 'legacy', 'gop', 'cavlc-fallback', 'size-cap'})
         bound, = [node for node in verify.body if isinstance(node, ast.FunctionDef) and node.name == 'native']
         pair, = [node for node in ast.walk(bound) if isinstance(node, ast.Call)
                  and isinstance(node.func, ast.Name) and node.func.id == 'native_pair']
