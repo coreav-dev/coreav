@@ -118,7 +118,7 @@ pub fn opus_options(command: &Command, source: &Stream) -> Result<OpusOptions, R
     {
         return Err(refused("-b:a", text, "mono Opus takes at most 256k"));
     }
-    for name in super::args::OPUS_OPTIONS {
+    for &name in super::args::OPUS_OPTIONS {
         // `ffmpeg` reads only the last of a repeated option.
         let given = &command.encoding.opus;
         let Some((_, text)) = given.iter().rev().find(|(option, _)| *option == name) else {

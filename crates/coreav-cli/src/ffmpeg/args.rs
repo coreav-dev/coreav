@@ -392,7 +392,7 @@ enum Arity {
 }
 
 /// Options that may come anywhere and apply to the whole command.
-const GLOBAL: [(&str, Arity); 7] = [
+const GLOBAL: &[(&str, Arity)] = &[
     ("-y", Arity::Flag),
     ("-n", Arity::Flag),
     ("-hide_banner", Arity::Flag),
@@ -403,7 +403,7 @@ const GLOBAL: [(&str, Arity); 7] = [
 ];
 
 /// The encoder options native only with `-c:a libopus`.
-pub(super) const OPUS_OPTIONS: [&str; 7] = [
+pub(super) const OPUS_OPTIONS: &[&str] = &[
     "-vbr",
     "-application",
     "-frame_duration",
@@ -414,7 +414,7 @@ pub(super) const OPUS_OPTIONS: [&str; 7] = [
 ];
 
 /// Options that apply to the next file named, codec options aside.
-const PER_FILE: [(&str, Arity); 47] = [
+const PER_FILE: &[(&str, Arity)] = &[
     ("-vbr", Arity::Value),
     ("-application", Arity::Value),
     ("-frame_duration", Arity::Value),
@@ -465,7 +465,7 @@ const PER_FILE: [(&str, Arity); 47] = [
 ];
 
 /// Options of `ffmpeg` that are refused, with the reason.
-const REFUSED: [(&str, &str); 21] = [
+const REFUSED: &[(&str, &str)] = &[
     ("-vf", "filtering needs a decoder and an encoder"),
     ("-af", "filtering needs a decoder and an encoder"),
     ("-filter", "filtering needs a decoder and an encoder"),
