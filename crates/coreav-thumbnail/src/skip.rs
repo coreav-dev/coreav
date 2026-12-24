@@ -36,6 +36,8 @@ pub(crate) enum Rule {
 /// SEI payload types local to their picture: buffering period (0), picture
 /// timing (1), filler (3), user data registered (4) and unregistered (5).
 const LOCAL_SEI: [u32; 5] = [0, 1, 3, 4, 5];
+/// H.264's frame packing arrangement (ITU-T H.264 Annex D).
+const FRAME_PACKING: u32 = 45;
 /// HEVC's decoded picture hash (132), in a suffix SEI.
 const HEVC_PICTURE_HASH: u32 = 132;
 
@@ -107,6 +109,39 @@ impl Rule {
         slices > 0
     }
 
+    /// Whether an H.264 `packet` carries a frame packing arrangement, SEI
+    /// that cannot be read, a unit type outside 1 to 13, among them those of
+    /// several views (ITU-T H.264 Table 7-1), or a unit that holds a start
+    /// code, which 7.4.1 forbids and after which the pinned `ffmpeg` reads
+    /// another unit.
+    pub(crate) fn may_pack_views(self, packet: &[u8]) -> bool {
+        let mut rest = packet;
+        while !rest.is_empty() {
+            let Some((size, tail)) = rest.split_at_checked(self.length()) else {
+                return true;
+            };
+            let size = size.iter().fold(0usize, |v, b| {
+                v.saturating_mul(256).saturating_add(usize::from(*b))
+            });
+            let Some((nal, tail)) = tail.split_at_checked(size) else {
+                return true;
+            };
+            let Some((head, payload)) = nal.split_first() else {
+                return true;
+            };
+            let kind = head & 0x1F;
+            if !(1..=13).contains(&kind)
+                || holds_start_code(nal)
+                || (kind == 6
+                    && sei_types(payload).is_none_or(|types| types.contains(&FRAME_PACKING)))
+            {
+                return true;
+            }
+            rest = tail;
+        }
+        false
+    }
+
     fn unit(self, nal: &[u8], top: u8) -> Unit {
         match self {
             Self::Avc { .. } => {
@@ -169,10 +204,49 @@ fn units(length: usize, packet: &[u8]) -> Option<Vec<&[u8]>> {
     Some(out)
 }
 
+fn holds_start_code(unit: &[u8]) -> bool {
+    unit.windows(3).any(|bytes| bytes == [0, 0, 1])
+}
+
+/// Whether the parameter set lists of an `avcC` record hold sequence and
+/// picture parameter sets (types 7 and 8) alone (ISO/IEC 14496-15 5.3.3.1),
+/// none with a start code.
+pub(crate) fn only_parameter_sets(avcc: &[u8]) -> bool {
+    let mut rest = avcc.get(5..).unwrap_or_default();
+    [(0x1F, 7), (0xFF, 8)].into_iter().all(|(mask, kind)| {
+        let Some((&count, tail)) = rest.split_first() else {
+            return false;
+        };
+        rest = tail;
+        (0..count & mask).all(|_| {
+            let Some((size, tail)) = rest.split_first_chunk::<2>() else {
+                return false;
+            };
+            let Some((unit, tail)) = tail.split_at_checked(usize::from(u16::from_be_bytes(*size)))
+            else {
+                return false;
+            };
+            rest = tail;
+            unit.first().is_some_and(|head| head & 0x1F == kind) && !holds_start_code(unit)
+        })
+    })
+}
+
 /// Whether every message of an SEI unit's payload (after the NAL header)
 /// is local to its picture: [`LOCAL_SEI`] or one of `also`. Anything it
 /// cannot read is not.
 fn sei_is_local(payload: &[u8], also: &[u32]) -> bool {
+    sei_types(payload).is_some_and(|types| {
+        !types.is_empty()
+            && types
+                .iter()
+                .all(|kind| LOCAL_SEI.contains(kind) || also.contains(kind))
+    })
+}
+
+/// The payload types of an SEI unit's messages, or `None` when a message
+/// cannot be read.
+fn sei_types(payload: &[u8]) -> Option<Vec<u32>> {
     // The RBSP: emulation prevention bytes (0x03 after two zero bytes)
     // removed (ITU-T H.264 7.4.1, H.265 7.4.2).
     let mut rbsp = Vec::with_capacity(payload.len());
@@ -186,28 +260,18 @@ fn sei_is_local(payload: &[u8], also: &[u32]) -> bool {
         rbsp.push(b);
     }
     let mut rest = rbsp.as_slice();
-    let mut messages = 0usize;
+    let mut types = Vec::new();
     // sei_message() until rbsp_trailing_bits (0x80 and zero bytes).
     while let Some(&first) = rest.first() {
         if first == 0x80 && rest.iter().skip(1).all(|b| *b == 0) {
             break;
         }
-        let Some((kind, tail)) = read_value(rest) else {
-            return false;
-        };
-        let Some((size, tail)) = read_value(tail) else {
-            return false;
-        };
-        if !LOCAL_SEI.contains(&kind) && !also.contains(&kind) {
-            return false;
-        }
-        let Some(tail) = usize::try_from(size).ok().and_then(|s| tail.get(s..)) else {
-            return false;
-        };
-        rest = tail;
-        messages += 1;
+        let (kind, tail) = read_value(rest)?;
+        let (size, tail) = read_value(tail)?;
+        rest = tail.get(usize::try_from(size).ok()?..)?;
+        types.push(kind);
     }
-    messages > 0
+    Some(types)
 }
 
 /// An SEI payload type or size: 0xFF bytes summed, then the last byte.
@@ -255,6 +319,27 @@ mod tests {
         assert!(!rule.disposable(&pack(4, &[grain, &[0x01, 0x9A]]), 0));
         // A malformed SEI: kept.
         assert!(!rule.disposable(&pack(4, &[&[0x06, 5, 9, 1], &[0x01, 0x9A]]), 0));
+        // Two views in a frame (type 45), alone or after another message.
+        let views: &[u8] = &[0x06, 5, 1, 0xAA, 45, 1, 0x00, 0x80];
+        assert!(rule.may_pack_views(&pack(4, &[&[0x09, 0xF0], views, &[0x65, 0x88]])));
+        assert!(rule.may_pack_views(&pack(4, &[&[0x06, 5, 9, 1], &[0x65, 0x88]])));
+        assert!(rule.may_pack_views(&[0, 0, 0, 9, 0x65]));
+        assert!(!rule.may_pack_views(&pack(4, &[sei, grain, &[0x65, 45, 45]])));
+        // With a reference count in its header, or shorter length prefixes.
+        let referenced = [&[0x66][..], &views[1..]].concat();
+        assert!(rule.may_pack_views(&pack(4, &[&referenced, &[0x65, 0x88]])));
+        let short = Rule::Avc { length: 2 };
+        assert!(short.may_pack_views(&pack(2, &[views, &[0x65, 0x88]])));
+        assert!(!short.may_pack_views(&pack(2, &[sei, &[0x65, 0x88]])));
+        // After a start code inside a delimiter, filler or user data unit.
+        for unit in [&[0x09, 0xF0][..], &[0x0C, 0xFF], &[0x06, 5, 12, 0xAA]] {
+            let hidden = [unit, &[0, 0, 1], views].concat();
+            assert!(rule.may_pack_views(&pack(4, &[&hidden, &[0x65, 0x88]])));
+        }
+        // Units of several views (types 14, 15 and 20) and an empty one.
+        for unit in [&[0x6E, 0x40][..], &[0x6F, 0x80], &[0x74, 0x40], &[]] {
+            assert!(rule.may_pack_views(&pack(4, &[unit, &[0x65, 0x88]])));
+        }
         // A reference slice, an IDR, a parameter set.
         assert!(!rule.disposable(&pack(4, &[&[0x41, 0x9A]]), 0));
         assert!(!rule.disposable(&pack(4, &[&[0x65, 0x88]]), 0));
@@ -316,5 +401,78 @@ mod tests {
     fn other_codecs_have_no_rule() {
         assert_eq!(Rule::of(Codec::Vp9, None), None);
         assert_eq!(Rule::of(Codec::H264, None), None);
+    }
+
+    #[test]
+    fn configurations_and_packet_sizes_that_may_hide_views_are_refused() {
+        let avcc = |sps: &[u8], pps: &[u8]| {
+            let mut out = vec![1, 66, 0, 10, 0xFF, 0xE1, 0, sps.len() as u8];
+            out.extend_from_slice(sps);
+            out.extend_from_slice(&[1, 0, pps.len() as u8]);
+            out.extend_from_slice(pps);
+            out
+        };
+        let (sps, pps) = (&[0x67, 66][..], &[0x68, 0xCE][..]);
+        assert!(only_parameter_sets(&avcc(sps, pps)));
+        assert!(!only_parameter_sets(&avcc(sps, &[0x06, 45, 1, 0x00, 0x80])));
+        assert!(!only_parameter_sets(&avcc(&[0x6F, 66], pps)));
+        assert!(!only_parameter_sets(&avcc(sps, &[])));
+        assert!(!only_parameter_sets(&avcc(sps, pps)[..12]));
+
+        assert!(!only_parameter_sets(&avcc(
+            &[0x67, 66, 0, 0, 1, 0x06, 45],
+            pps
+        )));
+
+        let clean = pack(4, &[&[0x65, 0x88]]);
+        let packed = pack(4, &[&[0x06, 45, 1, 0x00, 0x80], &[0x65, 0x88]]);
+        let data = [clean.clone(), packed.clone()].concat();
+        let packet = |offset: usize, size: usize| crate::StreamPacket {
+            offset: offset as u64,
+            size: size as u64,
+            pts: 0,
+            time: None,
+            dts: None,
+            duration: None,
+            keyframe: true,
+            presented: true,
+        };
+        let stream = |config: Option<Vec<u8>>, packets: Vec<crate::StreamPacket>| {
+            let mut stream = crate::StreamConfig::new(Codec::H264);
+            stream.config = config.map(|data| CodecConfig {
+                kind: ConfigKind::Avcc,
+                data,
+            });
+            crate::VideoStream {
+                container: crate::Container::Mp4,
+                stream_index: 0,
+                stream,
+                pixel_aspect: None,
+                quarter_turns: 0,
+                time_base: crate::Rational::from_int(1),
+                presentation: None,
+                packets,
+                warnings: Vec::new(),
+                prefix: Vec::new(),
+                in_band: crate::InBand::default(),
+            }
+        };
+        let source = || coreav_isobmff::SliceSource::new(&data);
+        let views = |pps: &[u8], packets: Vec<crate::StreamPacket>| {
+            stream(Some(avcc(sps, pps)), packets).may_pack_views(&mut source())
+        };
+        let first = packet(0, clean.len());
+        assert!(!views(pps, vec![first]));
+        assert!(views(&[0x06, 45, 1, 0x00, 0x80], vec![first]));
+        // A later packet, and one that cannot be read.
+        assert!(views(pps, vec![first, packet(clean.len(), packed.len())]));
+        assert!(views(pps, vec![first, packet(data.len(), 1)]));
+        // Nothing to read the packets by, and a codec that is not looked into.
+        assert!(stream(None, vec![first]).may_pack_views(&mut source()));
+        let mut other = stream(Some(avcc(sps, pps)), vec![first]);
+        other.stream.codec = Codec::Hevc;
+        assert!(other.may_pack_views(&mut source()));
+        // Packets that share their bytes would be read again and again.
+        assert!(views(pps, vec![first; 4]));
     }
 }
