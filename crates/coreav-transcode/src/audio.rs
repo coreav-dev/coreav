@@ -1954,10 +1954,10 @@ const MAX_SAMPLE: f32 = 4096.0;
 /// `samples`, 32-bit floats, within [`MAX_SAMPLE`]. A NaN stays: the
 /// encoders fail on it.
 fn bounded(mut samples: Vec<u8>) -> Vec<u8> {
-    for bytes in samples.as_chunks_mut::<4>().0 {
-        let sample = f32::from_le_bytes(*bytes);
+    for bytes in samples.chunks_exact_mut(4) {
+        let sample = <[u8; 4]>::try_from(&*bytes).map_or(0.0, f32::from_le_bytes);
         if sample.abs() > MAX_SAMPLE {
-            *bytes = MAX_SAMPLE.copysign(sample).to_le_bytes();
+            bytes.copy_from_slice(&MAX_SAMPLE.copysign(sample).to_le_bytes());
         }
     }
     samples
