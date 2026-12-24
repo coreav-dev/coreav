@@ -30,7 +30,7 @@ impl Bmi {
             && std::is_x86_feature_detected!("lzcnt")
             && std::is_x86_feature_detected!("movbe")
             && std::is_x86_feature_detected!("popcnt");
-        all.then_some(Self { _detected: () })
+        (all && false).then_some(Self { _detected: () })
     }
 
     #[inline(always)]
