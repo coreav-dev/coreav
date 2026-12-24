@@ -1093,6 +1093,16 @@ a video encoded with libx264.
   source and floats otherwise, and only the first mix is scaled to stay
   within full scale, so `Options::unscaled_mix` leaves that out for the
   others. The encoder is told the 16-bit depth.
+- **FLAC's speakers.** A FLAC stream's `WAVEFORMATEXTENSIBLE_CHANNEL_MASK`
+  (RFC 9639 section 8.6.2) decides its layout. A stream of more than two
+  channels whose mask is none of the layouts above, such as 2.1 or 4.0, is
+  refused before the encode, with or without `-ac`. FLAC's default five and
+  six channels are taken as 5.0 and 5.1, where FFmpeg names them 5.0(side) and
+  5.1(side) and encodes them only with `-ac`.
+- **One encoder.** Mono and stereo also use libopus's multistream encoder,
+  with one stream, which gives FFmpeg's packets. The single-stream encoder
+  wrote an empty packet for every 2.5 ms below 9,600 bits a second, so the
+  file was silent.
 - **Depth.** That depth is the encoder's noise floor, so it spends fewer bits
   on a 16-bit source's quiet parts than when it was told 24 bits, and its
   packets differ. Times, trimming and sample counts do not depend on it. With
@@ -1103,7 +1113,8 @@ a video encoded with libx264.
   2.1.4). MP4's roll distance is the packets that cover 80 ms.
 - **Checks.** The packet reader takes the settings: every packet must code
   the duration asked, and a surround packet's streams, all but the last
-  self-delimited (RFC 6716 Appendix B), must code the same one.
+  self-delimited (RFC 6716 Appendix B), must code the same one. The tests and
+  the fuzz target judge packets with a second parser, `tests/opus_reference`.
 
 CoreAV follows the specification where the pinned FFmpeg does not:
 
