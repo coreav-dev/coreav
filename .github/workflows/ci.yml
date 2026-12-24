@@ -330,6 +330,18 @@ jobs:
           cargo test -p coreav-cli --no-default-features --features cli,native-av1 --lib threads_reach_the_av1_decoder
           cargo test -p coreav-backend-libopus --features libopus
           cargo test -p coreav-worker --features libopus
+      # CoreAV's own Opus encoder, an opt-in feature
+      # (docs/design/opus-encoder.md): libopus ends each of its packets in
+      # the same final range.
+      - run: |
+          cargo clippy -p coreav-opus -p coreav-transcode -p coreav-cli \
+            --features coreav-opus/encoder,coreav-transcode/opus-native,coreav-cli/native-opus-encoder,coreav-cli/native-h264 \
+            --all-targets -- -D warnings
+          cargo clippy -p coreav-cli --features native-opus-encoder,native-h264-encoder,native-h264 --all-targets -- -D warnings
+          mkdir "$RUNNER_TEMP/opus-streams"
+          COREAV_OPUS_STREAMS="$RUNNER_TEMP/opus-streams" cargo test -p coreav-opus --features encoder
+          python3 -I scripts/opus_final_range.py "$RUNNER_TEMP/opus-streams"
+          cargo test -p coreav-transcode --features opus-native --lib opus
       - name: Require exact native FFV1 pixels and probe fields
         timeout-minutes: 15
         run: |
@@ -1451,6 +1463,13 @@ jobs:
             --test ffmpeg_ogg --test ffmpeg_opus_matroska --test ffmpeg_strict \
             --test ffmpeg_copied_video \
             --target-dir target/fallback
+      - name: The native Opus encoder takes its commands and no others
+        env:
+          COREAV_REQUIRE_FFMPEG: '1'
+          COREAV_FFMPEG: ${{ runner.temp }}/coreav-oracle-bin/ffmpeg
+        run: |
+          cargo test --locked --release -p coreav-cli --features native-opus-encoder,native-h264,aac \
+            --test native_opus_cli --target-dir target/fallback
 
   # `coreav transcode` and the audio encoders on the ISO base media fixtures,
   # with the same setup and build as isobmff-decode.
@@ -2508,6 +2527,7 @@ jobs:
         env:
           PYTHONDONTWRITEBYTECODE: '1'
           AGAINST: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && format('{0}/base.json', runner.temp) || 'bench/guard/baseline.json' }}
+          LIMIT: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && '--limit bench/guard/baseline.json' || '' }}
         run: |
           set -o pipefail
           {
@@ -2515,7 +2535,7 @@ jobs:
               echo "### This change against its base commit"
             fi
             python3 -I scripts/bench_guard.py --coreav target/dist/coreav $DECODER \
-              --fixtures "$RUNNER_TEMP/fixtures" --baseline "$AGAINST" \
+              --fixtures "$RUNNER_TEMP/fixtures" --baseline "$AGAINST" $LIMIT \
               --write "$RUNNER_TEMP/counts.json" --profile-dir "$RUNNER_TEMP/guard-profiles/head"
           } | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Retain instruction attribution on failure

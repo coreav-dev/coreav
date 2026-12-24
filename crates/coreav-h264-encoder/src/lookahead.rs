@@ -173,9 +173,36 @@ impl Lowres {
         Ok(best)
     }
 
+    /// Sums over macroblocks of quarter-resolution SADs: of predicting each
+    /// from `reference` by its vector in `vectors`, or from its mean where
+    /// that costs less, and of predicting each from its mean.
+    pub(crate) fn costs(&self, reference: &Self, vectors: &[(i32, i32)]) -> Result<(u64, u64)> {
+        let (mut inter, mut intra) = (0u64, 0u64);
+        for (at, (mx, my)) in vectors.iter().enumerate() {
+            let columns = (self.width / 4).max(1);
+            let x = i32::try_from(at % columns * 4).map_err(|_| Error::Internal)?;
+            let y = i32::try_from(at / columns * 4).map_err(|_| Error::Internal)?;
+            let block = self.block(x, y).ok_or(Error::Internal)?;
+            let other = reference.block(x + mx, y + my).ok_or(Error::Internal)?;
+            let sum: u32 = block.iter().map(|&s| u32::from(s)).sum();
+            let flat = sad(block, &[((sum + 8) / 16) as u8; 16]);
+            inter += u64::from(sad(block, other).min(flat));
+            intra += u64::from(flat);
+        }
+        Ok((inter, intra))
+    }
+
     /// The quarter-resolution macroblock columns and rows.
     pub(crate) fn macroblocks(&self) -> (usize, usize) {
         (self.width / 4, self.height / 4)
+    }
+
+    pub(crate) fn duplicate(&self) -> Result<Self> {
+        Ok(Self {
+            columns: crate::api::duplicate(&self.columns)?,
+            width: self.width,
+            height: self.height,
+        })
     }
 
     pub(crate) fn allocated(&self) -> bool {

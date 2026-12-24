@@ -508,6 +508,27 @@ mod tests {
         assert_eq!(FrameBlocks::bytes_for(40, 70), bytes as u64);
     }
 
+    /// Every block size sets `InterTxSizes` over all of its area and no more.
+    #[test]
+    fn transform_sizes_cover_the_block_they_are_set_for() {
+        for rows in [1, 2, 4, 8, 16, 32] {
+            for cols in [1, 2, 4, 8, 16, 32] {
+                let mut t = TileBlocks::new(0..40, 0..70, (1, 1)).unwrap();
+                t.fill_inter_tx_size(0, 64, rows, cols, 3);
+                for row in 0..40 {
+                    for col in 0..70 {
+                        let inside = row < rows && (64..64 + cols).contains(&col);
+                        assert_eq!(t.inter_tx_size(row, col), if inside { 3 } else { 0 });
+                    }
+                }
+                let mut t = TileBlocks::new(0..40, 0..70, (1, 1)).unwrap();
+                t.fill_inter_tx_size(0, 32, rows, cols, 3);
+                let set = (0..40 * 70).filter(|i| t.inter_tx_size(i / 70, i % 70) == 3);
+                assert_eq!(set.count(), rows * cols);
+            }
+        }
+    }
+
     /// A frame of 40 by 70 4x4 blocks in 4:2:0, in 3 by 3 tiles, holds what
     /// the same writes leave in one rectangle.
     #[test]

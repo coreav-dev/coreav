@@ -1946,7 +1946,7 @@ fn a_b_picture_whose_cabac_macroblock_exceeds_the_limit_is_coded_with_cavlc() {
     for raw in [&flat, &xorshift(1), &flat] {
         units.extend(encoder.encode(raw_picture(raw, 16, 16)).unwrap());
     }
-    assert!(encoder.finish().unwrap().is_empty());
+    units.extend(encoder.finish().unwrap());
     let headers: Vec<_> = units
         .iter()
         .map(|unit| (unit.presentation, slice_header(unit.nals.last().unwrap())))
@@ -1963,7 +1963,7 @@ fn a_b_picture_whose_cabac_macroblock_exceeds_the_limit_is_coded_with_cavlc() {
     assert_eq!(decoded_pictures(&nals), expected);
 }
 
-fn decoded_pictures(nals: &[Vec<u8>]) -> Vec<Vec<u8>> {
+pub(crate) fn decoded_pictures(nals: &[Vec<u8>]) -> Vec<Vec<u8>> {
     let mut decoder =
         coreav_h264::Decoder::with_kernels(coreav_h264::Scalar, coreav_h264::Limits::default())
             .with_mode(coreav_h264::Mode::EveryPicture);
@@ -2186,13 +2186,13 @@ fn the_frame_limit_and_the_next_idr_picture_end_a_group_with_a_reference_picture
         let mut encoder = Encoder::with_threads(s, limits, 2).unwrap();
         let mut presented = Vec::new();
         for (t, length) in lengths.iter().take(frames as usize).enumerate() {
-            let raw = moving_frame(3, width, height, t);
+            let raw = moving_frame(1, width, height, t);
             let units = encoder.encode(raw_picture(&raw, width, height)).unwrap();
             assert_eq!(units.len(), *length, "interval {interval}, picture {t}");
             presented.extend(units.iter().map(|unit| unit.presentation));
         }
         assert!(encoder.finish().unwrap().is_empty());
-        let raw = moving_frame(3, width, height, 0);
+        let raw = moving_frame(1, width, height, 0);
         assert_eq!(
             encoder
                 .encode(raw_picture(&raw, width, height))
@@ -2205,9 +2205,9 @@ fn the_frame_limit_and_the_next_idr_picture_end_a_group_with_a_reference_picture
 }
 
 #[test]
-fn b_pictures_run_longer_only_after_b_pictures_that_cost_a_tenth_of_their_reference_picture() {
+fn moving_b_pictures_run_longer_only_after_ones_that_cost_a_tenth_of_their_reference_picture() {
     let (width, height) = (96, 64);
-    for (kind, longest) in [(0, 4), (1, 2), (3, 2), (5, 4)] {
+    for (kind, longest) in [(0, 4), (1, 2)] {
         let mut s = settings(width, height, 26);
         s.gop = Gop::Fixed { idr_interval: 32 };
         let mut encoder = Encoder::with_threads(s, Limits::default(), 1).unwrap();
@@ -2242,6 +2242,342 @@ fn b_pictures_run_longer_only_after_b_pictures_that_cost_a_tenth_of_their_refere
             Some(longest),
             "kind {kind}"
         );
+    }
+}
+
+/// How a picture of [`changing_frames`] differs from the one before it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Step {
+    /// It does not.
+    Same,
+    /// One macroblock of 24 is new.
+    Patch,
+    /// Every macroblock is new.
+    Cut,
+    /// Every macroblock is new, and the next picture steps from the one
+    /// before this one.
+    Flash,
+}
+
+/// 96x64 pictures of 4x4 blocks of random luma, the first new and each next
+/// one `steps` away.
+fn changing_frames(steps: &[Step]) -> Vec<Vec<u8>> {
+    let mut seed = 0x2545_f491u32;
+    let mut fill = |frame: &mut [u8], x0: usize, y0: usize, width: usize, height: usize| {
+        for by in (y0..y0 + height).step_by(4) {
+            for bx in (x0..x0 + width).step_by(4) {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                for y in by..by + 4 {
+                    frame[y * 96 + bx..y * 96 + bx + 4].fill(16 + (seed >> 8) as u8 % 224);
+                }
+            }
+        }
+    };
+    let mut base = vec![128; 96 * 64 * 3 / 2];
+    fill(&mut base, 0, 0, 96, 64);
+    let mut frames = vec![base.clone()];
+    for step in steps {
+        let mut frame = base.clone();
+        match step {
+            Step::Same => {}
+            Step::Patch => fill(&mut frame, 32, 16, 16, 16),
+            Step::Cut | Step::Flash => fill(&mut frame, 0, 0, 96, 64),
+        }
+        if *step != Step::Flash {
+            base.clone_from(&frame);
+        }
+        frames.push(frame);
+    }
+    frames
+}
+
+#[test]
+fn b_runs_grow_to_three_while_little_changes() {
+    use Step::{Cut, Flash, Patch, Same};
+    let mut s = settings(96, 64, 26);
+    s.gop = Gop::Fixed { idr_interval: 32 };
+    let cases: [(&[Step], &[&[u64]]); 6] = [
+        // Little changes: three B pictures though each costs as much as the
+        // reference picture.
+        (
+            &[Patch; 8],
+            &[
+                &[0],
+                &[],
+                &[],
+                &[],
+                &[4, 2, 1, 3],
+                &[],
+                &[],
+                &[],
+                &[8, 6, 5, 7],
+                &[],
+            ],
+        ),
+        // Nothing changes: the bytes of the last group decide.
+        (
+            &[Same; 8],
+            &[
+                &[0],
+                &[],
+                &[],
+                &[],
+                &[2, 1],
+                &[],
+                &[4, 3],
+                &[],
+                &[6, 5],
+                &[8, 7],
+            ],
+        ),
+        // Everything changes: the bytes decide without a wait.
+        (
+            &[Cut; 6],
+            &[&[0], &[], &[2, 1], &[], &[4, 3], &[], &[6, 5], &[]],
+        ),
+        // One changed picture inside the run does not end it.
+        (
+            &[Patch, Flash, Patch, Patch],
+            &[&[0], &[], &[], &[], &[4, 2, 1, 3], &[]],
+        ),
+        // A cut where the run would end splits it.
+        (
+            &[Patch, Patch, Patch, Cut, Patch, Patch],
+            &[&[0], &[], &[], &[], &[2, 1], &[4, 3], &[], &[6, 5]],
+        ),
+        // A cut inside the run splits it one picture later.
+        (
+            &[Patch, Cut, Patch, Patch],
+            &[&[0], &[], &[], &[2, 1], &[], &[4, 3]],
+        ),
+    ];
+    for (steps, expected) in cases {
+        let frames = changing_frames(steps);
+        let mut streams = Vec::new();
+        for threads in [1, 3] {
+            let mut encoder = Encoder::with_threads(s, Limits::default(), threads).unwrap();
+            let mut calls = Vec::new();
+            for raw in &frames {
+                calls.push(encoder.encode(raw_picture(raw, 96, 64)).unwrap());
+            }
+            calls.push(encoder.finish().unwrap());
+            let order: Vec<Vec<_>> = calls
+                .iter()
+                .map(|units| units.iter().map(|unit| unit.presentation).collect())
+                .collect();
+            assert_eq!(order, expected, "{steps:?}, {threads} threads");
+            streams.push(calls);
+        }
+        let units: Vec<_> = streams[0].iter().flatten().collect();
+        for (a, b) in units.iter().zip(streams[1].iter().flatten()) {
+            assert_eq!(a.nals, b.nals);
+            assert_eq!(a.reconstruction, b.reconstruction);
+        }
+        let nals: Vec<_> = units.iter().flat_map(|unit| unit.nals.clone()).collect();
+        let mut shown = units.clone();
+        shown.sort_by_key(|unit| unit.presentation);
+        for (decoded, unit) in decoded_pictures(&nals).iter().zip(shown) {
+            assert_eq!(decoded, &unit.reconstruction, "{steps:?}");
+        }
+    }
+}
+
+#[test]
+fn a_failed_split_of_a_waiting_run_changes_no_sequence_state() {
+    use Step::{Cut, Patch};
+    let mut s = settings(96, 64, 26);
+    s.gop = Gop::Fixed { idr_interval: 32 };
+    let frames = changing_frames(&[Patch, Patch, Patch, Cut, Patch, Patch, Patch, Patch]);
+    let call = |encoder: &mut Encoder, t: usize| match frames.get(t) {
+        Some(raw) => encoder.encode(raw_picture(raw, 96, 64)),
+        None => encoder.finish(),
+    };
+    let mut control = Encoder::with_threads(s, Limits::default(), 1).unwrap();
+    let mut encoder = Encoder::with_threads(s, Limits::default(), 3).unwrap();
+    let size = |unit: &AccessUnit| unit.nals.iter().map(Vec::len).sum::<usize>() as u64;
+    let (mut total, mut splits) = (0, 0);
+    for t in 0..=frames.len() {
+        let expected = call(&mut control, t).unwrap();
+        if expected.first().is_some_and(|u| u.presentation < t as u64) && t < frames.len() {
+            splits += 1;
+        }
+        for coded in 0..expected.len() {
+            encoder.limits.total_bytes = total + expected[..coded].iter().map(size).sum::<u64>();
+            assert_eq!(call(&mut encoder, t).unwrap_err(), Error::Limit);
+            encoder.limits.total_bytes = Limits::default().total_bytes;
+        }
+        let units = call(&mut encoder, t).unwrap();
+        assert_eq!(units.len(), expected.len());
+        for (a, b) in units.iter().zip(&expected) {
+            assert_eq!(a.nals, b.nals);
+            assert_eq!(a.reconstruction, b.reconstruction);
+            assert_eq!(a.presentation, b.presentation);
+            total += size(a);
+        }
+    }
+    assert!(splits > 0);
+}
+
+#[test]
+fn a_longer_b_run_with_a_picture_past_the_access_unit_limit_is_coded_as_shorter_ones() {
+    // Each picture has one more new macroblock in its top row.
+    let mut frames = changing_frames(&[Step::Cut]);
+    let new = frames.pop().unwrap();
+    for t in 1..5 {
+        let mut frame = frames[0].clone();
+        for y in 0..16 {
+            frame[y * 96..y * 96 + t * 16].copy_from_slice(&new[y * 96..y * 96 + t * 16]);
+        }
+        frames.push(frame);
+    }
+    let size = |unit: &AccessUnit| unit.nals.iter().map(Vec::len).sum::<usize>();
+    let order = |units: &[AccessUnit]| units.iter().map(|u| u.presentation).collect::<Vec<_>>();
+    // Inside the sequence, before an IDR picture, at the frame limit and in `finish`.
+    for (interval, most, count, longer, shorter) in [
+        (32, 32, 5, &[4, 2, 1, 3][..], &[2, 1][..]),
+        (5, 32, 5, &[4, 2, 1, 3], &[2, 1, 4, 3]),
+        (32, 5, 5, &[4, 2, 1, 3], &[2, 1, 4, 3]),
+        (32, 32, 4, &[3, 1, 2], &[2, 1, 3]),
+    ] {
+        let mut s = settings(96, 64, 26);
+        s.gop = Gop::Fixed {
+            idr_interval: interval,
+        };
+        let limits = Limits {
+            frames: most,
+            ..Limits::default()
+        };
+        // Every picture but the last call's is coded or held first.
+        let start = || {
+            let mut encoder = Encoder::with_threads(s, limits, 2).unwrap();
+            let mut units = Vec::new();
+            for raw in &frames[..4] {
+                units.extend(encoder.encode(raw_picture(raw, 96, 64)).unwrap());
+            }
+            assert_eq!(units.len(), 1);
+            (encoder, units)
+        };
+        let call = |encoder: &mut Encoder| match frames[..count].get(4) {
+            Some(raw) => encoder.encode(raw_picture(raw, 96, 64)),
+            None => encoder.finish(),
+        };
+        let expected = call(&mut start().0).unwrap();
+        assert_eq!(order(&expected), longer);
+        let largest = size(&expected[0]);
+        // Shorter groups need one access unit limit for each picture of the
+        // group left in the sequence's.
+        for (spare, order_of) in [(0, shorter), (1, longer)] {
+            let (mut encoder, units) = start();
+            let bytes: usize = units.iter().map(size).sum();
+            encoder.limits.access_unit_bytes = largest - 1;
+            encoder.limits.total_bytes = (bytes + (largest - 1) * longer.len() - spare) as u64;
+            if let Ok(coded) = call(&mut encoder) {
+                assert_eq!(order(&coded), order_of);
+            } else {
+                assert_eq!(spare, 1);
+            }
+        }
+        let (mut fits, mut refused) = (0, 0);
+        for limit in (largest / 4..largest).rev().step_by(16) {
+            let (mut encoder, mut units) = start();
+            encoder.limits.access_unit_bytes = limit;
+            let coded = call(&mut encoder);
+            encoder.limits.access_unit_bytes = limits.access_unit_bytes;
+            let Ok(coded) = coded else {
+                refused += 1;
+                let retried = call(&mut encoder).unwrap();
+                for (a, b) in retried.iter().zip(&expected) {
+                    assert_eq!(a.nals, b.nals);
+                    assert_eq!(a.reconstruction, b.reconstruction);
+                }
+                continue;
+            };
+            assert_eq!(refused, 0, "a lower limit than a refused one fits");
+            assert_eq!(order(&coded), shorter);
+            fits += 1;
+            assert!(coded.iter().all(|unit| size(unit) <= limit));
+            units.extend(coded);
+            units.extend(encoder.finish().unwrap());
+            let nals: Vec<_> = units.iter().flat_map(|unit| unit.nals.clone()).collect();
+            units.sort_by_key(|unit| unit.presentation);
+            let decoded = decoded_pictures(&nals);
+            assert_eq!(decoded.len(), count);
+            for (decoded, unit) in decoded.iter().zip(&units) {
+                assert_eq!(decoded, &unit.reconstruction);
+            }
+        }
+        assert!(fits > 0 && refused > 0);
+    }
+}
+
+#[test]
+fn a_group_whose_shorter_ones_hold_a_picture_past_the_access_unit_limit_is_coded_whole() {
+    use Step::{Cut, Flash, Same};
+    let size = |unit: &AccessUnit| unit.nals.iter().map(Vec::len).sum::<usize>();
+    let order = |units: &[AccessUnit]| units.iter().map(|u| u.presentation).collect::<Vec<_>>();
+    // A flash fits as a B picture and not as a P picture. In still video the
+    // rule makes it a P picture. Before a cut, the P picture four ahead fits
+    // only when coded for size: inside the sequence, before an IDR picture, at
+    // the frame limit and in `finish`.
+    let still = [Same, Same, Same, Flash, Same, Same, Same, Same];
+    let cut = [Same, Cut, Same, Flash, Same, Cut, Same, Same, Same];
+    let short = [Same, Cut, Same, Flash, Cut];
+    for (steps, interval, most, at, free, whole) in [
+        (&still[..], 32, 32, 6, &[4, 3][..], &[6, 4, 3, 5][..]),
+        (&cut[..], 32, 32, 6, &[6, 4, 3, 5], &[6, 4, 3, 5]),
+        (&cut[..6], 7, 32, 6, &[6, 4, 3, 5], &[6, 4, 3, 5]),
+        (&cut[..6], 32, 7, 6, &[6, 4, 3, 5], &[6, 4, 3, 5]),
+        (&short[..], 32, 32, 6, &[5, 3, 4], &[5, 3, 4]),
+    ] {
+        let mut frames = changing_frames(steps);
+        if let Some(last) = steps.iter().rposition(|step| *step == Cut) {
+            // The last cut costs less than the flash.
+            for sample in frames[last + 1..]
+                .iter_mut()
+                .flat_map(|f| &mut f[..96 * 64])
+            {
+                *sample = 64 + *sample / 2;
+            }
+        }
+        let mut s = settings(96, 64, 26);
+        s.gop = Gop::Fixed {
+            idr_interval: interval,
+        };
+        let limits = Limits {
+            frames: most,
+            ..Limits::default()
+        };
+        let encode = |cap: usize| {
+            let mut encoder = Encoder::with_threads(s, limits, 2).unwrap();
+            let mut calls = Vec::new();
+            for picture in 0..=frames.len() {
+                if picture == at {
+                    encoder.limits.access_unit_bytes = cap;
+                }
+                calls.push(match frames.get(picture) {
+                    Some(raw) => encoder.encode(raw_picture(raw, 96, 64)).unwrap(),
+                    None => encoder.finish().unwrap(),
+                });
+            }
+            calls
+        };
+        let calls = encode(limits.access_unit_bytes);
+        assert_eq!(order(&calls[at]), free);
+        // Coding the flash for size does not make it fit.
+        let cap = size(&calls[at][0]) * 19 / 20;
+        let calls = encode(cap);
+        assert_eq!(order(&calls[at]), whole);
+        assert!(calls[at..].iter().flatten().all(|unit| size(unit) <= cap));
+        let mut units: Vec<_> = calls.into_iter().flatten().collect();
+        let nals: Vec<_> = units.iter().flat_map(|unit| unit.nals.clone()).collect();
+        units.sort_by_key(|unit| unit.presentation);
+        let decoded = decoded_pictures(&nals);
+        assert_eq!(decoded.len(), frames.len());
+        for (decoded, unit) in decoded.iter().zip(&units) {
+            assert_eq!(decoded, &unit.reconstruction);
+        }
     }
 }
 

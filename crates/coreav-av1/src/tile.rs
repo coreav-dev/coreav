@@ -79,7 +79,7 @@ pub(crate) fn symbol<S: Symbols, const N: usize>(
     sd: &mut S,
     cdf: Option<&mut [u16; N]>,
 ) -> Result<usize> {
-    cdf.map(|cdf| sd.read_symbol(cdf))
+    cdf.map(|cdf| sd.read_symbol_of(cdf))
         .ok_or(Error::Invalid("a symbol's context is out of range"))
 }
 

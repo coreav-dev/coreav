@@ -1574,7 +1574,7 @@ fn stopped_reading(name: &str) -> Error {
     )
 }
 
-fn timeout() -> Error {
+pub(crate) fn timeout() -> Error {
     Error::new(ErrorKind::Timeout, "encoding took too long")
 }
 

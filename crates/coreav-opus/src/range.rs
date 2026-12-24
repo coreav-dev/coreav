@@ -8,7 +8,7 @@
 //!   `val >= r * icdf[k]`, which is the prose's search on `fs` multiplied
 //!   through by `r`, and the update then needs only `r * icdf[k]` and
 //!   `r * icdf[k - 1]`.
-//!   Rejected: `decode_bin` and a search of the table, a division per
+//!   Rejected: `decode` and a search of the table, a division per
 //!   symbol on SILK's hottest path.
 //! - Raw bits are taken from the back through a 64-bit window, so one call
 //!   can return up to 32 bits. Rejected: a 32-bit window, which limits a
@@ -25,7 +25,7 @@
 //!   a branch on the hot path for states valid streams never reach.
 
 /// The range above which the state is normalized (4.1.2.1): `rng > 2**23`.
-const NORM: u32 = 1 << 23;
+pub(crate) const NORM: u32 = 1 << 23;
 
 /// A range decoder over one frame (4.1).
 #[derive(Clone, Debug)]
@@ -42,7 +42,7 @@ pub(crate) struct RangeDecoder<'a> {
     rng: u32,
     /// The last byte read; its low bit is the next symbol byte's high bit.
     last: u32,
-    /// `rng / ft` of the last `decode` or `decode_bin`, for `update`.
+    /// `rng / ft` of the last `decode`, for `update`.
     scale: u32,
     /// Raw bits read from the back and not yet returned, low bit first.
     window: u64,
@@ -126,16 +126,9 @@ impl<'a> RangeDecoder<'a> {
         ft.saturating_sub((self.val / self.scale + 1).min(ft))
     }
 
-    /// [`Self::decode`] for `ft = 1 << ftb` (4.1.3.1).
-    pub(crate) fn decode_bin(&mut self, ftb: u32) -> u32 {
-        let ft = 1u32 << ftb.min(16);
-        self.scale = (self.rng >> ftb.min(16)).max(1);
-        ft - (self.val / self.scale + 1).min(ft)
-    }
-
     /// The second step: updates the state with the decoded symbol's
-    /// `(fl, fh, ft)` (4.1.2), `ft` as given to the `decode` or
-    /// `decode_bin` just before it, which no other read may come between.
+    /// `(fl, fh, ft)` (4.1.2), `ft` as given to the `decode` just before it,
+    /// which no other read may come between.
     pub(crate) fn update(&mut self, fl: u32, fh: u32, ft: u32) {
         let s = self.scale.wrapping_mul(ft.wrapping_sub(fh));
         self.val = self.val.wrapping_sub(s);
@@ -283,14 +276,14 @@ impl<'a> RangeDecoder<'a> {
 
 /// `tell` of a coder that has counted `total` bits and holds the range
 /// `rng` (4.1.6.1); the encoder's is the same (5.1.6).
-fn tell(total: u32, rng: u32) -> u32 {
+pub(crate) fn tell(total: u32, rng: u32) -> u32 {
     total.wrapping_sub(ilog(rng))
 }
 
 /// `tell_frac` of the same (4.1.6.2): the three fraction bits that
 /// squaring the top 16 bits of `rng` three times gives grow with those bits,
 /// so they are the count of [`FRACTION_STEPS`] at or below them.
-fn tell_frac(total: u32, rng: u32) -> u32 {
+pub(crate) fn tell_frac(total: u32, rng: u32) -> u32 {
     let lg = ilog(rng);
     // rng > 2**23 after normalization, so lg >= 24 and r >= 2**15.
     let r = rng >> lg.saturating_sub(16);
@@ -346,6 +339,8 @@ pub(crate) fn ilog(x: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::coder::Coder;
+    use crate::range_encoder::RangeEncoder;
 
     #[test]
     fn tell_frac_counts_the_squarings() {
@@ -359,129 +354,6 @@ mod tests {
                     "rng {rng}"
                 );
             }
-        }
-    }
-
-    /// A range encoder written from RFC 6716 section 5.1, for round trips:
-    /// the encoder's `rng` after each symbol must equal the decoder's
-    /// (5.1), and so must its count of bits, which it keeps on its own: 33
-    /// at the start (`tell` 1 with `rng = 2**31`), 8 for each byte its
-    /// renormalization sends out, and each raw bit (5.1.6, 4.1.6). One correction to the prose: for a first symbol (`fl == 0`)
-    /// 5.1.1 prints `rng - rng/ft * (fh - fl)`, while the decoder's update
-    /// of 4.1.2, which the encoder must mirror, is `rng - rng/ft * (ft -
-    /// fh)`; the encoder here uses the latter.
-    #[derive(Clone)]
-    struct Encoder {
-        val: u64,
-        rng: u32,
-        rem: Option<u32>,
-        ext: u32,
-        front: Vec<u8>,
-        back: Vec<u8>,
-        window: u64,
-        window_bits: u32,
-        total: u32,
-    }
-
-    impl Encoder {
-        fn new() -> Self {
-            Self {
-                val: 0,
-                rng: 1 << 31,
-                rem: None,
-                ext: 0,
-                front: Vec::new(),
-                back: Vec::new(),
-                window: 0,
-                window_bits: 0,
-                total: 33,
-            }
-        }
-
-        fn carry_out(&mut self, c: u32) {
-            if c == 255 {
-                self.ext += 1;
-                return;
-            }
-            let b = c >> 8;
-            if let Some(rem) = self.rem {
-                self.front.push((rem + b) as u8);
-            }
-            for _ in 0..self.ext {
-                self.front.push(if b == 1 { 0 } else { 255 });
-            }
-            self.ext = 0;
-            self.rem = Some(c & 255);
-        }
-
-        fn normalize(&mut self) {
-            while self.rng <= NORM {
-                self.total += 8;
-                self.carry_out((self.val >> 23) as u32);
-                self.val = (self.val << 8) & 0x7FFF_FFFF;
-                self.rng <<= 8;
-            }
-        }
-
-        fn encode(&mut self, fl: u32, fh: u32, ft: u32) {
-            let r = self.rng / ft;
-            if fl > 0 {
-                self.val += u64::from(self.rng - r * (ft - fl));
-                self.rng = r * (fh - fl);
-            } else {
-                self.rng -= r * (ft - fh);
-            }
-            self.normalize();
-        }
-
-        fn bits(&mut self, value: u32, n: u32) {
-            self.total += n;
-            self.window |= u64::from(value) << self.window_bits;
-            self.window_bits += n;
-            while self.window_bits >= 8 {
-                self.back.push(self.window as u8);
-                self.window >>= 8;
-                self.window_bits -= 8;
-            }
-        }
-
-        /// Finalizes (5.1.5) into a frame of `size` bytes, the raw bits
-        /// ORed in from the back, over the range coder's last bytes where
-        /// the frame is tight. Range coder bytes past `size` must be zeros.
-        fn finish(mut self, size: usize) -> Vec<u8> {
-            if self.window_bits > 0 {
-                self.back.push(self.window as u8);
-            }
-            let (lo, hi) = (self.val, self.val + u64::from(self.rng));
-            let mut end = lo;
-            for b in (0..32).rev() {
-                let mask = (1u64 << b) - 1;
-                let e = (lo + mask) & !mask;
-                if e + mask < hi {
-                    end = e;
-                    break;
-                }
-            }
-            while end != 0 {
-                self.carry_out((end >> 23) as u32);
-                end = (end << 8) & 0x7FFF_FFFF;
-            }
-            if self.rem.is_some_and(|r| r != 0) || self.ext > 0 {
-                self.carry_out(0);
-            }
-            assert!(self.back.len() <= size, "raw bits past the frame");
-            let mut out = vec![0u8; size];
-            for (i, &b) in self.front.iter().enumerate() {
-                if i < size {
-                    out[i] |= b;
-                } else {
-                    assert_eq!(b, 0, "range coder data past the frame");
-                }
-            }
-            for (i, &b) in self.back.iter().enumerate() {
-                out[size - 1 - i] |= b;
-            }
-            out
         }
     }
 
@@ -562,65 +434,48 @@ mod tests {
             .collect()
     }
 
-    fn icdf_range(icdf: &[u8], ftb: u32, k: usize) -> (u32, u32) {
-        let ft = 1u32 << ftb;
-        let fl = if k == 0 {
-            0
-        } else {
-            ft - u32::from(icdf[k - 1])
-        };
-        (fl, ft - u32::from(icdf[k]))
-    }
-
     /// Encodes `ops`, then decodes them from a frame with room to spare and
     /// from the tightest frame `tell` allows, where the range coder's last
     /// bytes and the raw bits share bytes, and checks every value, and the
     /// range and the bit count after every operation against the encoder's.
     fn round_trip(ops: &[Op]) {
-        let mut enc = Encoder::new();
-        // (rng, total) after each operation.
-        let mut states = Vec::new();
-        for op in ops {
-            match op {
-                Op::Symbol(f, k) => {
-                    let fl: u32 = f[..*k as usize].iter().sum();
-                    enc.encode(fl, fl + f[*k as usize], f.iter().sum());
-                }
-                Op::Bin(ftb, fl, fh) => enc.encode(*fl, *fh, 1 << ftb),
-                Op::Logp(logp, one) => {
-                    let ft = 1 << logp;
-                    if *one {
-                        enc.encode(ft - 1, ft, ft)
-                    } else {
-                        enc.encode(0, ft - 1, ft)
+        let encode = |size: usize| {
+            let mut enc = RangeEncoder::new(size);
+            // The range and the bit counts after each operation.
+            let mut states = Vec::new();
+            for op in ops {
+                match op {
+                    Op::Symbol(f, k) => {
+                        let fl: u32 = f[..*k as usize].iter().sum();
+                        enc.encode(fl, fl + f[*k as usize], f.iter().sum());
                     }
+                    Op::Bin(ftb, fl, fh) => enc.encode(*fl, *fh, 1 << ftb),
+                    Op::Logp(logp, one) => assert_eq!(enc.code_bit(*one, *logp), *one),
+                    Op::Icdf(icdf, ftb, k) => assert_eq!(enc.code_icdf(*k, icdf, *ftb), *k),
+                    Op::Uint(ft, t) => assert_eq!(enc.code_uint(*t, *ft), *t),
+                    Op::Bits(n, v) => assert_eq!(enc.code_bits(*v, *n), *v),
                 }
-                Op::Icdf(icdf, ftb, k) => {
-                    let (fl, fh) = icdf_range(icdf, *ftb, *k);
-                    enc.encode(fl, fh, 1 << ftb);
-                }
-                Op::Uint(ft, t) => {
-                    let ftb = ilog(ft - 1);
-                    if ftb <= 8 {
-                        enc.encode(*t, t + 1, *ft);
-                    } else {
-                        let s = ftb - 8;
-                        enc.encode(t >> s, (t >> s) + 1, ((ft - 1) >> s) + 1);
-                        enc.bits(t & ((1 << s) - 1), s);
-                    }
-                }
-                Op::Bits(n, v) => enc.bits(*v, *n),
+                states.push((enc.range(), enc.tell(), enc.tell_frac()));
             }
-            states.push((enc.rng, enc.total));
+            let mut frame = Vec::new();
+            let finished = enc.finish(&mut frame);
+            (frame, states, finished)
+        };
+        let (_, states, _) = encode(1 << 16);
+        let tight = states.last().map_or(1, |s| s.1 as usize).div_ceil(8);
+        for size in [tight, tight + 6] {
+            let (frame, states, finished) = encode(size);
+            assert_eq!(finished, Ok(()));
+            assert_eq!(frame.len(), size);
+            decode_all(ops, &frame, &states);
         }
-        let tight = (tell(enc.total, enc.rng) as usize).div_ceil(8);
-        let loose = enc.front.len() + enc.back.len() + 6;
-        for size in [tight, loose] {
-            decode_all(ops, &enc.clone().finish(size), &states);
+        if tight > 1 {
+            let (frame, _, finished) = encode(tight - 1);
+            assert!(finished.is_err() && frame.is_empty(), "a frame too small");
         }
     }
 
-    fn decode_all(ops: &[Op], frame: &[u8], states: &[(u32, u32)]) {
+    fn decode_all(ops: &[Op], frame: &[u8], states: &[(u32, u32, u32)]) {
         let size = frame.len();
         let mut dec = RangeDecoder::new(frame);
         assert_eq!(dec.tell(), 1, "a new decoder has used one bit (4.1.6.1)");
@@ -642,7 +497,7 @@ mod tests {
                     dec.update(fl, fl + f[got], ft);
                 }
                 Op::Bin(ftb, fl, fh) => {
-                    let fs = dec.decode_bin(*ftb);
+                    let fs = dec.decode(1 << ftb);
                     assert!(*fl <= fs && fs < *fh, "op {i}");
                     dec.update(*fl, *fh, 1 << ftb);
                 }
@@ -651,13 +506,10 @@ mod tests {
                 Op::Uint(ft, t) => assert_eq!(dec.uint(*ft), *t, "op {i}"),
                 Op::Bits(n, v) => assert_eq!(dec.bits(*n), *v, "op {i}"),
             }
-            let (rng, total) = states[i];
-            assert_eq!(dec.range(), rng, "range after op {i}");
-            assert_eq!(dec.tell(), tell(total, rng), "tell after op {i}");
             assert_eq!(
-                dec.tell_frac(),
-                tell_frac(total, rng),
-                "tell_frac after op {i}"
+                (dec.range(), dec.tell(), dec.tell_frac()),
+                states[i],
+                "range and bits used after op {i}"
             );
             assert!(dec.tell() as usize <= size * 8, "tell after op {i}");
             assert_eq!(
@@ -736,7 +588,7 @@ mod tests {
                     }
                     1 => {
                         let ftb = rng.below(20);
-                        let fs = dec.decode_bin(ftb);
+                        let fs = dec.decode(1 << ftb.min(16));
                         dec.update(fs, fs + 1, 1 << ftb.min(16));
                     }
                     2 => {

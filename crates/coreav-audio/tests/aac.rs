@@ -815,6 +815,30 @@ fn a_part_past_the_end_of_a_cut_file_reports_where_it_ends() {
     }
 }
 
+/// The packets before the damage are counted alike when threads still hold
+/// some of them.
+#[test]
+fn threads_report_the_same_packet_where_a_cut_file_ends() {
+    let frames = stream(700, 2, 23);
+    for cut in [1, 255, 256, 257, 600] {
+        let mut stated = Stated::new(&frames);
+        stated.sizes[cut] = 1 << 24;
+        let file = stated_mp4(&esds(0x40, Some(&config(2, 2)), false), &frames, &stated);
+        for threads in [1, 2, 3, 8] {
+            let (summary, _) = decode_with(&file, threads, &Limits::default()).unwrap();
+            assert_eq!(summary.packets, cut as u64, "{threads} threads");
+            assert!(
+                matches!(
+                    summary.warnings[..],
+                    [Warning::DemuxStopped { after_packets, .. }, ..] if after_packets == cut as u64
+                ),
+                "{cut}, {threads} threads: {:?}",
+                summary.warnings
+            );
+        }
+    }
+}
+
 /// Packets past the last edit's end are not passed over either: nothing about
 /// them is reported.
 #[test]

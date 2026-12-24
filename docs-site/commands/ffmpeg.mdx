@@ -19,7 +19,7 @@ import Help from '/snippets/help/ffmpeg.mdx';
 | A copy to `.avi` (or `-f avi`) from MP4 or MOV | Bounded H.264, MP3 and integer PCM packet output |
 | `-ss`, `-t` or `-to`, before or after `-i` | [`coreav clip`](/commands/clip), or for a copy of one audio stream and no video, a clip of that audio alone |
 | `-f segment` with MP4 segments | [`coreav split --every`](/commands/split) at `-segment_time` |
-| `-f concat` with an MP4 output | [`coreav join`](/commands/join) of the list's files |
+| `-f concat` with an MP4 output, also with `-bsf:a aac_adtstoasc` | [`coreav join`](/commands/join) of the list's files |
 | One audio stream to `.wav` or `-f wav` | Signed 16-bit little-endian PCM, the default codec for WAV |
 | One audio stream with `-f s16le` or `-f f32le` after `-i` | Registered raw PCM paths to a file or standard output |
 | `-f s16le -ar RATE -ac CHANNELS` before `-i`, to WAV or raw S16 | Explicit mono/stereo raw input, with optional output rate conversion |
@@ -95,6 +95,18 @@ coreav ffmpeg -i surround.mkv -c:a libopus surround.mka
 
 Sources laid out as 3.0, quad, 5.0, 5.1, 6.1 or 7.1 are encoded as surround. `-ac 1` and `-ac 2` also take 5.0 and 5.1 with side channels; 6.1 to mono is not native. A FLAC source that states another layout, such as 2.1 or 4.0, is not native, with or without `-ac`. The options also apply beside a video encoded with libx264. Numbers can have a fraction, an exponent or a suffix (`8k`), and only the last of a repeated option counts. A mix to mono takes at most `-b:a 256k`. Other layouts, mixing to more channels, `-mapping_family`, `-dtx` and `-apply_phase_inv` are not native, and neither is a value outside the table: FFmpeg runs those commands.
 
+### Opt-in native Opus encoding
+
+A build with the `native-opus-encoder` Cargo feature accepts the outer flag `--native-opus-encoder` before `ffmpeg`. The feature includes `libopus` and is absent from default and release feature sets.
+
+```sh
+coreav --native-opus-encoder ffmpeg -i input.mka -c:a libopus -vbr off -b:a 128k output.opus
+```
+
+The flag prefers CoreAV's own encoder for constant bit rates (`-vbr off`) from 64k, in mono or stereo, at 48 kHz and in packets of 20 ms. Any other rate control, rate, channel count or [Opus option](#opus-options) keeps libopus, and so does strict-safe mode. Packet times and trimming are those of libopus's output, and so are packet sizes with libopus 1.6; an older libopus can make packets one byte smaller. The file names `coreav-opus` as its encoder where the container has a tag for it.
+
+The native encoder is experimental: it does not adapt to the signal yet, so expect lower quality than libopus at the same bit rate. Without the flag, every command keeps libopus. The flag cannot be combined with `--native-h264-encoder`. See the [native Opus encoder design](https://github.com/coreav-dev/coreav/blob/main/docs/design/opus-encoder.md).
+
 ### Opus in WebM and Matroska
 
 In a build with the `libopus` feature, one audio stream can be encoded alone into `.webm`, `.mka`, `.mkv`, `-f webm` or `-f matroska`, or to standard output with `-`, `pipe:` or `pipe:1`:
@@ -116,11 +128,11 @@ Source dispositions other than the default one, tag names that end in a language
 
 In a build with the `transcode` feature, a `.mp3` output or `-f mp3` defaults to MP3 encoding. `-c:a libmp3lame`, `-codec:a libmp3lame` and `-acodec libmp3lame` select it explicitly. CoreAV runs the `ffmpeg` program named by `COREAV_FFMPEG`, else the one on `PATH`, with libmp3lame as a separate resource-limited encoder. CoreAV supplies decoded PCM, checks its output, and writes the MP3 file itself, including ID3v2.4 and Xing/Info gapless metadata. It never links or bundles libmp3lame.
 
-Use `-b:a RATE` for a constant bit rate or `-q:a Q`/`-qscale:a Q` for VBR quality from 0 (highest) to 9. Quality takes precedence when both are given. Without them, the encoder's default applies. The source must be mono or stereo at a supported MP3 rate from 8 to 48 kHz. Sources are the audio codecs this build decodes; AAC-LC input needs `aac`. No video decoder runs. Rate/channel conversion, trim options, multiple streams and cover-art output remain unsupported. Missing FFmpeg or libmp3lame, failed readback and strict-safe mode publish nothing. `coreav transcode` itself does not select MP3.
+Use `-b:a RATE` for a constant bit rate or `-q:a Q`, `-qscale:a Q` or `-q Q` for VBR quality from 0 (highest) to 9. The last of them counts. Quality takes precedence when both are given. Without them, the encoder's default applies. The source must be mono or stereo at a supported MP3 rate from 8 to 48 kHz. Sources are the audio codecs this build decodes; AAC-LC input needs `aac`. No video decoder runs. Rate/channel conversion, trim options, multiple streams and cover-art output remain unsupported. Missing FFmpeg or libmp3lame, failed readback and strict-safe mode publish nothing. `coreav transcode` itself does not select MP3.
 
 CoreAV preserves the source's presented sample count. The pinned FFmpeg adds samples for MP3 input lengths where the count modulo a codec frame is from 1 to 46: it presents `N + 47 - (N mod F)` samples, where `F` is 1,152 at 32, 44.1 and 48 kHz and 576 at lower rates. CoreAV's EOF zero guard and gapless tag retain exactly `N`; FFmpeg and ffprobe read the resulting file at its original length. Other duration differences are not covered by this rule.
 
-`-c:a libmp3lame` also writes MP3 into MP4, alone or beside video encoded with libx264, with the same bit rate and quality options. The source audio must be at 16, 22.05, 24, 32, 44.1 or 48 kHz, and beside video it must start at time 0. Trim options, `-frames:v`, a second audio stream and Matroska output with a video encode stay unsupported.
+`-c:a libmp3lame` also writes MP3 into MP4, alone or beside video encoded with libx264, with the same bit rate and quality options. The source audio must be at 16, 22.05, 24, 32, 44.1 or 48 kHz, and beside video it must start at time 0. Beside encoded video, `-ss` and `-t` work as under [Seek and trim an encode](#seek-and-trim-an-encode). Trim options without video, `-frames:v`, a second audio stream and Matroska output with a video encode stay unsupported.
 
 ```sh
 coreav ffmpeg -i input.mp4 -c:a libmp3lame -b:a 128k output.mp4
@@ -133,14 +145,14 @@ Audio from an MP4 file has the length that the file declares, also when its last
 
 ### Seek and trim an encode
 
-When it encodes the video of an MP4 file with libx264 to MP4, `coreav ffmpeg` takes `-ss` before or after `-i`, and ends the output with an output `-t` or `-frames:v`.
+When it encodes the video of an MP4 file with libx264 to MP4, `coreav ffmpeg` takes `-ss` before or after `-i`, and ends the output with `-t`, before or after `-i`, or an output `-frames:v`.
 
 ```sh
 coreav ffmpeg -ss 10 -i input.mp4 -t 5 output.mp4
 coreav ffmpeg -i input.mp4 -ss 10 -frames:v 1 frame.mp4
 ```
 
-The output starts at the first frame that starts at or after the time, and the audio at the nearest sample, as with FFmpeg. The audio must start at time 0 and be encoded as AAC, or be left out with `-an`. Every frame must last equally long. An output that starts after the audio ends, or whose one video frame is shorter than an AAC frame, has no audio track, as with FFmpeg. One that would have no video frame is refused. Also refused are `-ss` in both places, `-t` together with `-frames:v`, an input `-t` or `-to`, an output `-to`, and other audio codecs. AAC audio is decoded only where the output needs it. FLAC, MP3 and Opus audio is decoded from its start, so a seek far into a long file takes longer with them.
+The output starts at the first frame that starts at or after the time, and the audio at the nearest sample, as with FFmpeg. The audio must start at time 0 and be encoded as AAC or, without `-frames:v`, as MP3, or be left out with `-an`. Every frame must last equally long. An output that starts after the audio ends, or whose one video frame is shorter than an AAC frame, has no audio track, as with FFmpeg. One that would have no video frame is refused. Also refused are `-ss` or `-t` in both places, `-t` together with `-frames:v`, `-t` before `-i` with `-ss` after it, `-to`, and other audio codecs. AAC audio is decoded only where the output needs it. FLAC, MP3 and Opus audio is decoded from its start, so a seek far into a long file takes longer with them.
 
 ### PCM in MP4
 

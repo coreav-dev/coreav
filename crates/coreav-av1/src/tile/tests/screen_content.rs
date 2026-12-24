@@ -7,10 +7,11 @@
 
 use super::decode_tile;
 use super::{Config, Rng, headers};
-use crate::blocks::TileBlocks;
+use crate::blocks::{FrameBlocks, TileBlocks};
 use crate::cdf::DEFAULT_INTRABC_CDF;
 use crate::error::{Error, Result};
-use crate::frame::FrameHeader;
+use crate::frame::{FrameHeader, get_relative_dist};
+use crate::mfmv::stored_mvs;
 use crate::mv::{NONE, Search};
 use crate::recon::Samples;
 use crate::sequence::SequenceHeader;
@@ -250,6 +251,62 @@ fn random_mi(rng: &mut Rng) -> ModeInfo {
         mv: [[v(rng), v(rng)], [v(rng), v(rng)]],
         ..ModeInfo::default()
     }
+}
+
+/// The motion field motion vector storage process (7.19), read again at each
+/// position alone.
+#[test]
+fn the_saved_vectors_are_those_of_each_odd_row_and_column() {
+    let (mut seq, mut h) = hdr();
+    seq.enable_order_hint = true;
+    seq.order_hint_bits = 7;
+    let mut rng = Rng(0x5c_0000_0005);
+    let (mut first, mut second, mut none) = (0, 0, 0);
+    for _ in 0..200 {
+        let (rows, cols) = (
+            2 + 2 * rng.below(20) as usize,
+            2 + 2 * rng.below(20) as usize,
+        );
+        (h.size.mi_rows, h.size.mi_cols) = (rows as u32, cols as u32);
+        h.order_hint = rng.below(128) as u32;
+        h.order_hints = std::array::from_fn(|_| rng.below(128) as u32);
+        let mut blocks = TileBlocks::whole(rows, cols).unwrap();
+        for r in 0..rows {
+            for c in 0..cols {
+                let mut mi = random_mi(&mut rng);
+                for v in mi.mv.iter_mut().flatten() {
+                    if rng.chance(2) {
+                        *v = [-4096, -4095, 4095, 4096, 0, 9][rng.below(6) as usize];
+                    }
+                }
+                blocks.fill(r, c, 1, 1, |x| *x = mi);
+            }
+        }
+        let blocks = FrameBlocks::of_one(blocks);
+        let saved = stored_mvs(&seq, &h, &blocks).unwrap();
+        assert_eq!(saved.len(), rows / 2 * (cols / 2));
+        for (i, saved) in saved.into_iter().enumerate() {
+            let mi = blocks.mi(i / (cols / 2) * 2 + 1, i % (cols / 2) * 2 + 1);
+            let usable = |list: usize| {
+                let r = mi.ref_frame[list];
+                r > 0
+                    && get_relative_dist(&seq, h.order_hints[r as usize], h.order_hint) < 0
+                    && mi.mv[list].iter().all(|v| (-4095..=4095).contains(v))
+            };
+            let list = [1, 0].into_iter().find(|&list| usable(list));
+            let expected = list.map_or((NONE, [0; 2]), |l| (mi.ref_frame[l], mi.mv[l]));
+            assert_eq!((saved.ref_frame, saved.mv), expected);
+            *match list {
+                Some(0) => &mut first,
+                Some(_) => &mut second,
+                None => &mut none,
+            } += 1;
+        }
+    }
+    assert!(
+        first > 100 && second > 100 && none > 100,
+        "{first} {second} {none}"
+    );
 }
 
 #[test]

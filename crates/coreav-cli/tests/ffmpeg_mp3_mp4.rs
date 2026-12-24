@@ -107,6 +107,9 @@ fn mp3_in_mp4_matches_the_pinned_ffmpeg() {
         ("stereo.mp4", &["-q:a", "2"]),
         ("stereo.mp4", &["-q:a", "9"]),
         ("stereo.mp4", &["-q:a", "2", "-b:a", "400k"]),
+        ("stereo.mp4", &["-q", "2"]),
+        ("stereo.mp4", &["-q", "2", "-q:a", "5"]),
+        ("stereo.mp4", &["-q:a", "5", "-q", "2", "-q:v", "7"]),
         ("longer.mp4", &[]),
         ("low.mp4", &[]),
         ("lower.mp4", &[]),
@@ -183,15 +186,20 @@ fn the_esds_states_the_buffer_and_the_bit_rates() {
 }
 
 /// N samples of N mod 1,152 from 1 to 47: FFmpeg times the last packet less
-/// than a frame after the one before it, and up to 45 its edit presents
-/// some of the encoder's padding. An MP3 frame decodes to 1,152 samples, so the
-/// time between two samples is 1,152 (ISO/IEC 14496-12 8.6.1.2), and the
-/// edit presents the N samples encoded.
+/// than a frame after the one before it. Up to 23 its edit presents some of
+/// the encoder's padding. From 24 on that packet starts inside the edit, so
+/// its file lists one more packet and decodes to N mod 1,152 more samples. An
+/// MP3 frame decodes to 1,152 samples, so the time between two samples is
+/// 1,152 (ISO/IEC 14496-12 8.6.1.2), and the edit presents the N samples
+/// encoded.
 #[test]
 fn boundary_lengths_keep_whole_frames_and_the_presented_samples() {
     let fixture = Fixture::new("mp3-mp4-boundary");
     let dir = &fixture.0;
-    for (index, (past, presented)) in [(1, 46), (46, 46), (47, 47)].into_iter().enumerate() {
+    for (index, (past, presented)) in [(1, 46), (23, 24), (24, 24), (47, 47)]
+        .into_iter()
+        .enumerate()
+    {
         let samples = 11_520 + past;
         let audio = format!("sine=sample_rate=48000,atrim=end_sample={samples}");
         lossless(&fixture, "source.mp4", &audio, &[]);
@@ -229,9 +237,14 @@ fn boundary_lengths_keep_whole_frames_and_the_presented_samples() {
         // 12th out of CoreAV's file, where it starts a whole frame later.
         assert!(observed(dir, &mine).0.contains(r#""nb_frames": "12""#));
         ffmpeg(&["-i", &mine, "-f", "s16le", "mine.pcm"], dir);
-        let decoded = std::fs::metadata(dir.join("mine.pcm")).unwrap().len();
-        assert_eq!(decoded, 2 * u64::from(samples));
+        ffmpeg(&["-i", &theirs, "-f", "s16le", "theirs.pcm"], dir);
+        let decoded = |file: &str| std::fs::metadata(dir.join(file)).unwrap().len() / 2;
+        let inside = past > 23;
+        let padding = if inside { past } else { presented - past };
+        assert_eq!(decoded("mine.pcm"), u64::from(samples));
+        assert_eq!(decoded("theirs.pcm"), u64::from(samples + padding));
         let (mine, theirs) = (packets(&mine), packets(&theirs));
+        assert_eq!(theirs.len(), if inside { 12 } else { 11 });
         let times: Vec<i64> = mine.iter().map(|packet| packet.0).collect();
         assert_eq!(
             times,
@@ -241,6 +254,47 @@ fn boundary_lengths_keep_whole_frames_and_the_presented_samples() {
             packets.iter().take(11).map(|p| p.1.clone()).collect()
         };
         assert_eq!(contents(&mine), contents(&theirs));
+    }
+}
+
+/// A seek and a limit can end the audio at such a length too: 47 samples past
+/// whole frames, where FFmpeg's file lists one more packet and decodes to 47
+/// more samples, and 48, where the files are alike.
+#[test]
+fn limits_at_boundary_lengths_decode_to_the_presented_samples() {
+    let fixture = Fixture::new("mp3-mp4-limit-boundary");
+    let dir = &fixture.0;
+    let tone = "sine=frequency=440:sample_rate=44100:duration=2";
+    lossless(&fixture, "source.mp4", tone, &[]);
+    let options = ["-c:a", "libmp3lame", "-q", "2"];
+    for (limit, samples, past) in [("0.680249", 29_999, 47), ("0.680272", 30_000, 0)] {
+        let input = ["-ss", "0.24", "-t", limit];
+        let result = native(dir, &input, "source.mp4", &options, "mine.mp4");
+        assert!(result.status.success(), "{limit}: {result:?}");
+        let source = ["-i", "source.mp4"];
+        ffmpeg(
+            &[&input[..], &source, &options, &["theirs.mp4"]].concat(),
+            dir,
+        );
+        // The stored frames, the edit's samples, the listed packets and the
+        // decoded samples.
+        let audio = |file: &str| {
+            let entries = "stream=nb_frames,duration_ts";
+            let stated = ["-select_streams", "a", "-show_entries", entries];
+            let stated = probe(dir, &[&stated[..], &["-of", "csv=p=0", file]].concat());
+            let decode = ["-i", file, "-map", "0:a", "-f", "s16le", "audio.pcm"];
+            ffmpeg(&decode, dir);
+            let decoded = std::fs::metadata(dir.join("audio.pcm")).unwrap().len() / 2;
+            let packets = audio_packets(dir, file).lines().count();
+            (stated.trim().to_owned(), packets, decoded)
+        };
+        let stated = format!("{samples},28");
+        let extra = usize::from(past > 0);
+        assert_eq!(audio("mine.mp4"), (stated.clone(), 28 - extra, samples));
+        assert_eq!(audio("theirs.mp4"), (stated, 28, samples + past));
+        if past == 0 {
+            assert_eq!(observed(dir, "mine.mp4"), observed(dir, "theirs.mp4"));
+        }
     }
 }
 
@@ -269,6 +323,31 @@ fn two_empty_edits(mut file: Vec<u8>) -> Vec<u8> {
     let empty = [1, u32::MAX, 0x0001_0000].map(u32::to_be_bytes).concat();
     file.splice(elst + 16..elst + 16, empty);
     file
+}
+
+/// `-q` changes FFmpeg's AAC, and has no audio to apply to with `-an`.
+#[test]
+fn quality_without_mp3_audio_refuses() {
+    let fixture = Fixture::new("mp3-mp4-quality");
+    let dir = &fixture.0;
+    let sine = "sine=frequency=440:sample_rate=48000:duration=2";
+    lossless(&fixture, "source.mp4", sine, &[]);
+    // The last two name libmp3lame, which then encodes nothing.
+    let cases: [&[&str]; 5] = [
+        &["-c:a", "aac"],
+        &["-an"],
+        &[],
+        &["-c:a", "libmp3lame", "-c:a", "aac"],
+        &["-c:a", "libmp3lame", "-an"],
+    ];
+    for options in cases {
+        let result = native(dir, &[], "source.mp4", options, "taken.mp4");
+        assert!(result.status.success(), "{options:?}: {result:?}");
+        let options = [options, &["-q", "2"]].concat();
+        let result = native(dir, &[], "source.mp4", &options, "refused.mp4");
+        assert_eq!(result.status.code(), Some(4), "{options:?}: {result:?}");
+        assert!(!dir.join("refused.mp4").exists());
+    }
 }
 
 #[test]
@@ -314,15 +393,17 @@ fn unmatched_mp3_encodes_refuse_without_touching_the_destination() {
         ("source.mp4", "kept.mkv", &[]),
         ("source.mp4", "kept.m4a", &["-vn"]),
         ("source.mp4", "kept.mp4", &["-c:v", "copy"]),
-        ("source.mp4", "kept.mp4", &["-t", "1"]),
+        ("source.mp4", "kept.mp4", &["-t", "1", "-vn"]),
         ("source.mp4", "kept.mp4", &["-frames:v", "3"]),
-        ("source.mp4", "kept.mp4", &["-ss", "0.5"]),
+        ("source.mp4", "kept.mp4", &["-ss", "0.5", "-vn"]),
         ("source.mp4", "kept.mp4", &["-ar", "44100"]),
         ("source.mp4", "kept.mp4", &["-ac", "2"]),
         ("source.mp4", "kept.mp4", &["-b:a", "400k"]),
         ("source.mp4", "kept.mp4", &["-b:a", "400k", "-vn"]),
         ("source.mp4", "kept.mp4", &["-q:a", "10"]),
         ("source.mp4", "kept.mp4", &["-q:a", "10", "-vn"]),
+        ("source.mp4", "kept.mp4", &["-q", "10"]),
+        ("source.mp4", "kept.mp4", &["-q", "10", "-vn"]),
     ];
     for (source, file, options) in cases {
         let output = dir.join(file);

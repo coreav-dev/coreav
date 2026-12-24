@@ -63,6 +63,10 @@ const ENCODER_MEMORY: u64 = 1 << 30;
 /// libraries it maps.
 const AAC_ENCODER_MEMORY: u64 = 2 << 30;
 
+/// The Opus encoders' names: libopus, and CoreAV's own.
+const LIBOPUS: &str = "libopus";
+const NATIVE_OPUS: &str = "coreav-opus";
+
 /// Bytes retained from an encoder availability encode.
 const PROBE_ANSWER: usize = 64 << 10;
 
@@ -95,6 +99,10 @@ pub struct OpusOptions {
     /// The source has 16-bit samples: a downmix stays within full scale and
     /// libopus is told their depth, as `ffmpeg` hands them over as integers.
     pub sixteen_bit: bool,
+    /// Prefer CoreAV's own encoder, in this process, for the settings it
+    /// takes (`docs/design/opus-encoder.md`, "Selection").
+    #[cfg(feature = "opus-native")]
+    pub native: bool,
 }
 
 impl Default for OpusOptions {
@@ -111,6 +119,8 @@ impl Default for OpusOptions {
             fec: false,
             packet_loss: 0,
             sixteen_bit: false,
+            #[cfg(feature = "opus-native")]
+            native: false,
         }
     }
 }
@@ -230,7 +240,8 @@ pub struct AudioSummary {
     pub sample_rate: u32,
     /// The source stream's channels.
     pub source_channels: u16,
-    /// The encoder: `libopus`, `aac`, `libmp3lame`, or `pcm_s16le`.
+    /// The encoder: `libopus`, `coreav-opus`, `aac`, `libmp3lame`, or
+    /// `pcm_s16le`.
     pub encoder: &'static str,
     /// The output's channels: the source's, or those mixed to.
     pub channels: u8,
@@ -387,6 +398,15 @@ impl EncodedAudio {
         })
     }
 
+    pub(crate) fn is_opus(&self) -> bool {
+        matches!(self.summary.encoder, LIBOPUS | NATIVE_OPUS)
+    }
+
+    /// The `encoder` tag of an Opus stream.
+    pub(crate) fn encoder_tag(&self) -> String {
+        format!("CoreAV {}", self.summary.encoder)
+    }
+
     pub(crate) fn mp4_description(&self) -> Result<(Cow<'_, [u8]>, u16), Error> {
         match &self.description {
             Description::Mp4 { entry, roll } => Ok((Cow::Borrowed(entry), *roll)),
@@ -439,7 +459,7 @@ impl EncodedAudio {
         deadline: Instant,
         out: &mut W,
     ) -> Result<(), Error> {
-        if self.summary.encoder != "libopus" {
+        if !self.is_opus() {
             return Err(Error::Unsupported("non-Opus audio in Ogg output".into()));
         }
         let failed =
@@ -453,8 +473,8 @@ impl EncodedAudio {
             self.summary.pre_skip,
             self.input_rate,
         );
-        let tags =
-            ogg::tags(stream_tags, file_tags).map_err(|e| Error::Unsupported(e.to_string()))?;
+        let tags = ogg::tags(&self.encoder_tag(), stream_tags, file_tags)
+            .map_err(|e| Error::Unsupported(e.to_string()))?;
         let mut pages = ogg::Pages::new(out, self.start, &head, &tags).map_err(failed)?;
         let mut granule = self.start;
         let mut left = self.samples.len();
@@ -1049,6 +1069,7 @@ fn encode_with(
     let Some(started) = started.filter(|s| s.sent.load(Ordering::SeqCst) > 0) else {
         return Err(Error::NoAudioSamples);
     };
+    let encoder = started.process.encoder(encode);
     let Started {
         mut process,
         channels,
@@ -1082,12 +1103,9 @@ fn encode_with(
     } else {
         0
     };
-    let (output, stderr) = if matches!(encode, Encode::Mp3(..)) {
-        process.finish_with_stderr()
-    } else {
-        process.finish().map(|sink| (sink, String::new()))
-    }
-    .map_err(Error::Encode)?;
+    let (output, stderr) = process
+        .finish(matches!(encode, Encode::Mp3(..)))
+        .map_err(Error::Encode)?;
     let (sizes, pre_skip, description, duration) = match output {
         Output::Opus(Packets {
             reader,
@@ -1252,11 +1270,7 @@ fn encode_with(
             codec: summary.stream.codec,
             sample_rate: summary.stream.sample_rate,
             source_channels: summary.stream.channels,
-            encoder: match encode {
-                Encode::Opus(_) => "libopus",
-                Encode::Aac(..) => "aac",
-                Encode::Mp3(..) => "libmp3lame",
-            },
+            encoder,
             channels,
             bitrate,
             samples,
@@ -1608,8 +1622,46 @@ struct Feed<'a> {
     error: Option<Error>,
 }
 
+/// The encoder at work.
+enum Running {
+    Process(Process<Output>),
+    #[cfg(feature = "opus-native")]
+    Native(Box<crate::native_opus::NativeOpus<Output>>),
+}
+
+impl Running {
+    fn encoder(&self, encode: &Encode<'_>) -> &'static str {
+        match (self, encode) {
+            #[cfg(feature = "opus-native")]
+            (Self::Native(_), _) => NATIVE_OPUS,
+            (Self::Process(_), Encode::Opus(_)) => LIBOPUS,
+            (Self::Process(_), Encode::Aac(..)) => "aac",
+            (Self::Process(_), Encode::Mp3(..)) => "libmp3lame",
+        }
+    }
+
+    fn enqueue(&mut self, samples: Vec<u8>) -> Result<(), coreav_decode::Error> {
+        match self {
+            Self::Process(process) => process.enqueue(samples),
+            #[cfg(feature = "opus-native")]
+            Self::Native(encoder) => encoder.enqueue(&samples),
+        }
+    }
+
+    /// Ends the encode; returns its output and, with `diagnostics`, what a
+    /// process wrote to its standard error.
+    fn finish(self, diagnostics: bool) -> Result<(Output, String), coreav_decode::Error> {
+        match self {
+            Self::Process(process) if diagnostics => process.finish_with_stderr(),
+            Self::Process(process) => process.finish().map(|output| (output, String::new())),
+            #[cfg(feature = "opus-native")]
+            Self::Native(encoder) => encoder.finish().map(|output| (output, String::new())),
+        }
+    }
+}
+
 struct Started {
-    process: Process<Output>,
+    process: Running,
     channels: u8,
     /// The samples' rate in Hz.
     rate: u32,
@@ -1690,11 +1742,32 @@ impl Feed<'_> {
                     max_bytes: self.max_spool_bytes,
                     sizes: Vec::new(),
                 };
+                let output = Output::Opus(packets);
+                #[cfg(feature = "opus-native")]
+                let output = if options.native {
+                    match crate::native_opus::NativeOpus::new(&settings, self.deadline, output) {
+                        Ok(encoder) => {
+                            return Ok(Started {
+                                process: Running::Native(Box::new(encoder)),
+                                channels,
+                                rate,
+                                bitrate: Some(settings.bitrate),
+                                sent,
+                                order,
+                                #[cfg(feature = "input-capture")]
+                                capture: None,
+                            });
+                        }
+                        Err(output) => output,
+                    }
+                } else {
+                    output
+                };
                 (
                     Some(settings.bitrate),
                     settings.args(),
                     ENCODER_MEMORY,
-                    Output::Opus(packets),
+                    output,
                 )
             }
             Encode::Aac(settings, _) => {
@@ -1824,7 +1897,7 @@ impl Feed<'_> {
         }
         .map_err(Error::Encode)?;
         Ok(Started {
-            process,
+            process: Running::Process(process),
             channels,
             rate,
             bitrate,

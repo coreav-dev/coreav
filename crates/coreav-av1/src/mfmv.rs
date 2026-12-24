@@ -158,6 +158,15 @@ fn projection(
                 continue;
             }
             let proj_mv = projection.of(saved.mv, ref_offset);
+            #[cfg(test)]
+            assert_eq!(
+                proj_mv,
+                get_mv_projection(
+                    saved.mv.map(i32::from),
+                    ref_to_cur * dst_sign,
+                    i32::from(ref_offset)
+                )
+            );
             let pos_y8 = project(y8, proj_mv[0], dst_sign, h8, MAX_OFFSET_HEIGHT);
             let pos_x8 = project(x8, proj_mv[1], dst_sign, w8, MAX_OFFSET_WIDTH);
             let (Some(pos_y8), Some(pos_x8)) = (pos_y8, pos_x8) else {
@@ -260,6 +269,8 @@ pub(crate) fn stored_mvs(
         r != INTRA_FRAME && get_relative_dist(seq, at(&hdr.order_hints, r), hdr.order_hint) < 0
     });
     if !before.contains(&true) {
+        #[cfg(test)]
+        assert_eq!(out, tests::stored_one_by_one(seq, hdr, blocks));
         return Ok(out);
     }
     for (y8, row) in out.chunks_exact_mut(w8.max(1)).enumerate() {
@@ -281,12 +292,52 @@ pub(crate) fn stored_mvs(
             }
         });
     }
+    #[cfg(test)]
+    assert_eq!(out, tests::stored_one_by_one(seq, hdr, blocks));
     Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{MvProjection, get_mv_projection};
+    use super::*;
+
+    /// The process of 7.19, which decides at every position alone.
+    pub(super) fn stored_one_by_one(
+        seq: &SequenceHeader,
+        hdr: &FrameHeader,
+        blocks: &FrameBlocks,
+    ) -> Vec<SavedMv> {
+        let (rows, cols) = (hdr.size.mi_rows as usize, hdr.size.mi_cols as usize);
+        let positions = (1..rows)
+            .step_by(2)
+            .flat_map(|r| (1..cols).step_by(2).map(move |c| (r, c)));
+        positions
+            .map(|(row, col)| {
+                let mi = blocks.mi(row, col);
+                let mut saved = SavedMv {
+                    ref_frame: NONE,
+                    mv: [0, 0],
+                };
+                for list in 0..2 {
+                    let r = mi.ref_frame[list];
+                    if r <= INTRA_FRAME as i8 {
+                        continue;
+                    }
+                    let hint = hdr.order_hints[r as usize];
+                    let mv = mi.mv_at(list);
+                    if get_relative_dist(seq, hint, hdr.order_hint) < 0
+                        && mv.iter().all(|v| v.abs() <= REFMVS_LIMIT)
+                    {
+                        saved = SavedMv {
+                            ref_frame: r,
+                            mv: mv.map(|v| v as i16),
+                        };
+                    }
+                }
+                saved
+            })
+            .collect()
+    }
 
     #[test]
     fn a_kept_projection_is_that_of_its_vector_and_distance() {

@@ -58,10 +58,14 @@ pub(crate) fn mapping(channels: u8) -> Vec<u8> {
     table
 }
 
-/// The comment header (RFC 7845 section 5.2) with the source's tags as the
-/// pinned FFmpeg carries them: the stream's before the file's, a name given
+/// The comment header (RFC 7845 section 5.2) with `encoder` as its tag of
+/// that name and the source's tags as the pinned FFmpeg carries them: the stream's before the file's, a name given
 /// twice taken once, and four names in their Vorbis comment spelling.
-pub(crate) fn tags(stream: &[(String, String)], file: &[(String, String)]) -> Result<Vec<u8>> {
+pub(crate) fn tags(
+    encoder: &str,
+    stream: &[(String, String)],
+    file: &[(String, String)],
+) -> Result<Vec<u8>> {
     const VENDOR: &[u8] = b"CoreAV";
     let mut file: Vec<_> = file.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     for own in ["creation_time", "encoder"] {
@@ -70,7 +74,7 @@ pub(crate) fn tags(stream: &[(String, String)], file: &[(String, String)]) -> Re
         }
     }
     let mut seen = HashSet::new();
-    let comments: Vec<String> = std::iter::once(("encoder", "CoreAV libopus"))
+    let comments: Vec<String> = std::iter::once(("encoder", encoder))
         .chain(stream.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .chain(file)
         .filter(|(key, _)| seen.insert(key.to_ascii_lowercase()))
@@ -364,6 +368,7 @@ mod tests {
                 .collect()
         };
         let header = tags(
+            "CoreAV libopus",
             &pairs(&[("title", "a"), ("ENCODER", "x"), ("creation_time", "t")]),
             &pairs(&[
                 ("creation_time", "u"),
