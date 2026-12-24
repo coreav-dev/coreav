@@ -73,6 +73,7 @@ jobs:
             git fetch -q origin "$sha"
             git -C "$RUNNER_TEMP/src" checkout -qf "$sha"
             cp bench/h264-x264-reference/encode.rs "$RUNNER_TEMP/src/crates/coreav-h264-encoder/examples/x264_reference.rs"
+            export RUSTFLAGS=; case "$name" in *v3) export RUSTFLAGS="-C target-cpu=x86-64-v3";; esac
             (cd "$RUNNER_TEMP/src" && CARGO_PROFILE_DIST_DEBUG=1 cargo build -q --locked --profile dist -p coreav-h264-encoder --features full --example x264_reference)
             cp "$RUNNER_TEMP/src/target/dist/examples/x264_reference" "$RUNNER_TEMP/bin/native-$name"
           done
@@ -83,6 +84,16 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/lab"
           python3 -I bench/lab/spin.py "$RUNNER_TEMP/bin" "$RUNNER_TEMP/work" "$RUNNER_TEMP/lab"
+          if [ "\${{ matrix.shard }}" = 0 ]; then
+            sudo apt-get install -y --no-install-recommends valgrind
+            for cell in "A 640 480" "B 368 800" "D 640 368" "E 640 368"; do set -- $cell
+              for name in base v3; do
+                valgrind --tool=callgrind --callgrind-out-file=/tmp/$name-$1.cg "$RUNNER_TEMP/bin/native-$name" $2 $3 28 30 "$RUNNER_TEMP/work/$1.yuv" /tmp/o /tmp/r 250 1 2>&1 | grep Collected | sed "s/^/$name $1 /" >> "$RUNNER_TEMP/lab/ir.txt"
+                callgrind_annotate --inclusive=no --threshold=97 /tmp/$name-$1.cg > "$RUNNER_TEMP/lab/$name-$1.functions.txt"
+              done
+              (cd "$RUNNER_TEMP/src" && git checkout -qf "\${ARMS%% *}" 2>/dev/null || true; callgrind_annotate --auto=yes --threshold=97 --context=0 /tmp/base-$1.cg > "$RUNNER_TEMP/lab/base-$1.lines.txt") || true
+            done
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
