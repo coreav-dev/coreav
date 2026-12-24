@@ -234,6 +234,8 @@ fn encodes_of_the_first_input_match_the_command_with_it_alone() {
         [&ENCODE[..], &["-crf", "30", "-t", "0.2"]].concat(),
         [&ENCODE[..], &["-frames:v", "3"]].concat(),
         vec!["-c:v", "libx264", "-threads", "1", "-c:a", "copy"],
+        vec!["-c:v", "libx264", "-threads", "1", "-c:a", "libmp3lame"],
+        vec!["-vn", "-c:a", "libmp3lame", "-b:a", "96k"],
         vec!["-an", "-threads", "1"],
         vec!["-vn", "-c:a", "aac", "-b:a", "96k"],
     ] {
