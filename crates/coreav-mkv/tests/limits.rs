@@ -134,6 +134,7 @@ fn defaults_match_the_documented_values() {
             max_elements: 1_000_000,
             max_element_bytes: 1 << 20,
             max_retained_bytes: 16 << 20,
+            max_large_tag_bytes: 0,
             max_index_bytes: 256 << 20,
             max_packet_bytes: 128 << 20,
             max_block_work: 1 << 26,

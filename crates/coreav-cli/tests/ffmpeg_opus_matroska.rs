@@ -98,9 +98,7 @@ fn fixture(name: &str) -> Fixture {
     fixture
 }
 
-/// The pinned ffprobe's format, streams and packets, without the writer's
-/// name, the sizes and the positions.
-fn probe(dir: &Path, file: &str) -> Value {
+fn ffprobe(dir: &Path, file: &str) -> Value {
     let show = ["-show_format", "-show_streams", "-show_packets"];
     let text = success(
         Command::new(test_oracle::require().ffprobe())
@@ -111,7 +109,13 @@ fn probe(dir: &Path, file: &str) -> Value {
             .output()
             .unwrap(),
     );
-    let mut value: Value = serde_json::from_slice(&text).unwrap();
+    serde_json::from_slice(&text).unwrap()
+}
+
+/// The pinned ffprobe's format, streams and packets, without the writer's
+/// name, the sizes and the positions.
+fn probe(dir: &Path, file: &str) -> Value {
+    let mut value = ffprobe(dir, file);
     let format = value["format"].as_object_mut().unwrap();
     for own in ["filename", "size", "bit_rate"] {
         format.remove(own);
@@ -275,13 +279,58 @@ fn a_last_packet_of_less_than_half_a_tick_adds_no_time() {
     assert_eq!(read["packets"].as_array().unwrap().len(), 2);
 }
 
-/// The readers skip a tag of over 1 MiB, so the output would lose it. They
-/// skip a cover picture of that size too, which this output has no place for.
+/// Tags over 1 MiB have 16 MiB between them. The other outputs, which cannot
+/// keep tags, plan without the large ones.
+#[test]
+fn tags_over_1_mib_are_kept() {
+    let fixture = fixture("tags-over-1-mib");
+    let dir = &fixture.0;
+    let long = |fill: &str, mib: usize| fill.repeat(mib << 20);
+    let file = format!("title={}\ncomment={}\n", long("t", 2), long("x", 9));
+    let stream = format!("[STREAM]\nartist={}\n", long("a", 3));
+    std::fs::write(dir.join("list"), format!(";FFMETADATA1\n{file}{stream}")).unwrap();
+    let comment = format!(";FFMETADATA1\ncomment={}\n", long("x", 9));
+    std::fs::write(dir.join("comment"), comment).unwrap();
+    // Ogg comments are the stream's tags and ID3 is the file's.
+    let tags = |file: &str| {
+        let read = ffprobe(dir, file);
+        let of = [&read["streams"][0]["tags"], &read["format"]["tags"]];
+        ["title", "comment", "ARTIST"].map(|key| {
+            let mut tag = of.iter().filter_map(|tags| tags[key].as_str());
+            tag.next().unwrap_or_default().to_owned()
+        })
+    };
+    for (source, large) in [("in.mkv", "large.mkv"), ("in.mp4", "large.mp4")] {
+        let list = ["-f", "ffmetadata", "-i", "list", "-map", "0:a"];
+        let maps = ["-map_metadata", "1", "-map_metadata:s:a", "1:s:0"];
+        let copy = ["-c", "copy", large];
+        oracle(dir, &[&["-i", source], &list[..], &maps, &copy].concat());
+        for output in ["webm", "mka"] {
+            let read = compare(dir, &["-i", large, "-vn", "-c:a", "libopus"], output);
+            assert_eq!(read["format"]["tags"]["COMMENT"], long("x", 9), "{large}");
+        }
+        let encode = ["-i", large, "-vn", "-c:a", "libopus"];
+        success(coreav(dir, &[&encode[..], &["mine.ogg"]].concat()));
+        oracle(dir, &[&encode[..], &["theirs.ogg"]].concat());
+        let read = tags("mine.ogg");
+        assert!(read == tags("theirs.ogg"), "{large}");
+        assert_eq!(read[1].len(), 9 << 20, "{large}");
+
+        let list = ["-f", "ffmetadata", "-i", "comment", "-map", "0:a"];
+        let copy = ["-map_metadata", "1", "-c", "copy", "-fflags", "+bitexact"];
+        let only = ["-map_metadata:s:a", "-1", "one.mka"];
+        oracle(dir, &[&["-i", source], &list[..], &copy, &only].concat());
+        success(coreav(dir, &["-i", "one.mka", "-c", "copy", "copy.mkv"]));
+    }
+}
+
+/// A tag past the readers' limits would be lost. A cover picture past them has
+/// no place in this output.
 #[test]
 fn a_tag_too_large_to_read_is_refused_before_any_output() {
     let fixture = fixture("large-tag");
     let dir = &fixture.0;
-    let comment = "x".repeat((1 << 20) + 1);
+    let comment = "x".repeat((16 << 20) + 1);
     let list = format!(";FFMETADATA1\ncomment={comment}\n");
     std::fs::write(dir.join("list"), list).unwrap();
     for (source, large) in [("in.mkv", "large.mkv"), ("in.mp4", "large.mp4")] {

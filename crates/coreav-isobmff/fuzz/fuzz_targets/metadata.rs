@@ -8,11 +8,27 @@ use coreav_isobmff::{Limits, SliceSource};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
-    let limits = Limits {
-        max_retained_bytes: 1 << 16,
-        ..Limits::default()
-    };
-    let meta = read(SliceSource::new(data), &limits).expect("a slice never fails to read");
+    check(
+        data,
+        &Limits {
+            max_retained_bytes: 1 << 16,
+            ..Limits::default()
+        },
+    );
+    // Values over 64 bytes are the long ones here.
+    check(
+        data,
+        &Limits {
+            max_box_bytes: 64,
+            max_retained_bytes: 1 << 10,
+            max_large_tag_bytes: 1 << 12,
+            ..Limits::default()
+        },
+    );
+});
+
+fn check(data: &[u8], limits: &Limits) {
+    let meta = read(SliceSource::new(data), limits).expect("a slice never fails to read");
     let mut kept = 0usize;
     for item in &meta.items {
         kept += match &item.value {
@@ -40,5 +56,5 @@ fuzz_target!(|data: &[u8]| {
                 .sum::<usize>();
         }
     }
-    assert!(kept as u64 <= limits.max_retained_bytes);
-});
+    assert!(kept as u64 <= limits.max_retained_bytes + limits.max_large_tag_bytes);
+}

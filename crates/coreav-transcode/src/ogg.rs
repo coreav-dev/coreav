@@ -17,8 +17,6 @@ const CONTINUED: u8 = 1;
 const FIRST: u8 = 2;
 const LAST: u8 = 4;
 
-const MAX_TAG_BYTES: usize = 16 << 20;
-
 /// RFC 3533 section 6, "CRC_checksum", a byte at a time.
 static CRC: LazyLock<[u32; 256]> = LazyLock::new(|| {
     std::array::from_fn(|byte| {
@@ -90,10 +88,10 @@ pub(crate) fn tags(
         })
         .collect();
     let size: usize = comments.iter().map(|c| c.len() + 4).sum();
-    if size > MAX_TAG_BYTES {
+    if size > crate::audio::MAX_TAG_BYTES {
         return Err(Error::new(
             ErrorKind::InvalidInput,
-            "Opus comments exceed 16 MiB",
+            "Opus comments exceed 128 MiB",
         ));
     }
     let mut out = b"OpusTags".to_vec();

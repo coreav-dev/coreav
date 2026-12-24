@@ -726,7 +726,9 @@ fn int(v: impl TryInto<i64>) -> Value {
 /// Bytes of metadata keys and values a report may hold across all its
 /// sections: tags are copied per stream and per chapter, and nested tags
 /// repeat their parents' names, so the file's own bound on what it keeps
-/// is not one on what the report holds.
+/// is not one on what the report holds. The large tags the reader took
+/// ([`Segment::large_tag_bytes`]) come on top, twice, as a tag in its default
+/// language is set under two names.
 const METADATA_BYTES: u64 = 16 << 20;
 
 /// What is left of [`METADATA_BYTES`].
@@ -830,6 +832,8 @@ impl<'s> Meta<'s> {
             by_attachment: HashMap::new(),
             budget: Budget::new(),
         };
+        let large = segment.large_tag_bytes.saturating_mul(2);
+        meta.budget.left.set(METADATA_BYTES.saturating_add(large));
         for (i, tag) in segment.tags.iter().enumerate() {
             for (uids, map) in [
                 (&tag.track_uids, &mut meta.by_track),

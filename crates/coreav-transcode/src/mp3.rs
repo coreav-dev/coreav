@@ -437,8 +437,8 @@ pub(crate) fn metadata(info: &Info, tags: &[(String, String)]) -> Result<Vec<u8>
             sum.checked_add(key.len())
                 .and_then(|n| n.checked_add(value.len()))
                 .and_then(|n| n.checked_add(24))
-                .filter(|&n| n <= 16 << 20)
-                .ok_or_else(|| refused("ID3 metadata exceeds 16 MiB"))
+                .filter(|&n| n <= crate::audio::MAX_TAG_BYTES)
+                .ok_or_else(|| refused("ID3 metadata exceeds 128 MiB"))
         })?;
     let mut frames = Vec::with_capacity(size);
     for (key, value) in tags

@@ -6,7 +6,7 @@ use crate::bitstream;
 use crate::ebml::{self, ElementHeader};
 use crate::error::{LimitKind, Warning};
 use crate::ids;
-use crate::meta::{Edition, Retained, Tag, parse_edition, parse_tag};
+use crate::meta::{ELEMENT_CHARGE, Edition, Retained, Tag, parse_edition, parse_tag};
 use crate::packets::Packet;
 use crate::planning;
 use crate::reader::{Children, Counter, read_data, read_header};
@@ -86,7 +86,8 @@ pub struct Segment {
     /// Attached files.
     pub attachments: Vec<Attachment>,
     /// The `Tag` elements of every `Tags` element read, in stored order. A
-    /// `Tag` larger than `max_element_bytes` is left out. Read only by
+    /// `Tag` larger than `max_element_bytes` is left out unless
+    /// `max_large_tag_bytes` has room for it. Read only by
     /// [`probe_with_metadata`]; empty otherwise.
     pub tags: Vec<Tag>,
     /// The `EditionEntry` elements of the `Chapters` element read, in
@@ -95,6 +96,8 @@ pub struct Segment {
     pub editions: Vec<Edition>,
     /// Metadata was requested and no tag or chapter was omitted for size.
     pub metadata_complete: bool,
+    /// Bytes charged to `max_large_tag_bytes`.
+    pub large_tag_bytes: u64,
     /// Recoverable problems in the segment.
     pub warnings: Vec<Warning>,
     /// Where the segment's elements end: the declared end, or the end of the
@@ -285,6 +288,7 @@ fn probe_segment<S: Source>(
         end,
         found: Found::default(),
         retained: 0,
+        large_tags: 0,
         warnings,
         metadata,
         planning,
@@ -613,6 +617,8 @@ struct Walk<'s, S> {
     end: u64,
     found: Found,
     retained: u64,
+    /// Bytes charged to `max_large_tag_bytes`.
+    large_tags: u64,
     warnings: Vec<Warning>,
     /// Read `Tags`, `Chapters` and the attachments' UIDs and descriptions
     /// ([`probe_with_metadata`]).
@@ -820,14 +826,42 @@ impl<S: Source> Walk<'_, S> {
         Ok(())
     }
 
-    fn info(&mut self, h: &ElementHeader) -> Result<Info, Error> {
+    /// Whether `h` is over `max_element_bytes`, and is charged to
+    /// `max_large_tag_bytes`.
+    fn large(&self, h: &ElementHeader) -> bool {
+        h.size
+            .is_some_and(|size| size > self.limits.max_element_bytes)
+    }
+
+    /// Reads an element that holds a title.
+    fn titled(&mut self, h: &ElementHeader) -> Result<Vec<u8>, Error> {
+        let large = self.large(h);
+        let max = if large {
+            self.large_left()
+        } else {
+            self.limits.max_element_bytes
+        };
         let data = read_data(
             self.source,
             h,
-            self.limits.max_element_bytes,
+            max,
             LimitKind::ElementBytes,
             self.planning.as_ref(),
         )?;
+        if large {
+            self.large_tags = self.large_tags.saturating_add(data.len() as u64);
+        }
+        Ok(data)
+    }
+
+    fn large_left(&self) -> u64 {
+        self.limits
+            .max_large_tag_bytes
+            .saturating_sub(self.large_tags)
+    }
+
+    fn info(&mut self, h: &ElementHeader) -> Result<Info, Error> {
+        let data = self.titled(h)?;
         let mut info = Info {
             timestamp_scale: 1_000_000,
             ..Info::default()
@@ -868,7 +902,9 @@ impl<S: Source> Walk<'_, S> {
             .iter()
             .map(|s| s.as_ref().map_or(0, String::len))
             .sum();
-        self.retain(strings, h.offset)?;
+        if !self.large(h) {
+            self.retain(strings, h.offset)?;
+        }
         Ok(info)
     }
 
@@ -932,13 +968,7 @@ impl<S: Source> Walk<'_, S> {
                     offset: entry.offset,
                 });
             }
-            let data = read_data(
-                walk.source,
-                &entry,
-                walk.limits.max_element_bytes,
-                LimitKind::ElementBytes,
-                walk.planning.as_ref(),
-            )?;
+            let data = walk.titled(&entry)?;
             let track = parse_track_entry(
                 &data,
                 entry.data_offset(),
@@ -956,7 +986,9 @@ impl<S: Source> Walk<'_, S> {
                 + track.language.len()
                 + track.language_iso639.as_ref().map_or(0, String::len)
                 + track.name.as_ref().map_or(0, String::len);
-            walk.retain(kept, entry.offset)?;
+            if !walk.large(&entry) {
+                walk.retain(kept, entry.offset)?;
+            }
             if tracks.iter().any(|t: &Track| t.number == track.number) {
                 return Err(Error::InvalidElement {
                     offset: entry.offset,
@@ -971,9 +1003,48 @@ impl<S: Source> Walk<'_, S> {
         Ok(tracks)
     }
 
+    /// Reads a `Tag` over `max_element_bytes`, charged to
+    /// `max_large_tag_bytes` with the elements it keeps. `None` when it does
+    /// not fit or is malformed: the file is readable without it.
+    fn large_tag<T>(&mut self, h: &ElementHeader, parse: ParseFn<T>) -> Result<Option<T>, Error> {
+        let left = self.large_left();
+        let data = match read_data(
+            self.source,
+            h,
+            left,
+            LimitKind::ElementBytes,
+            self.planning.as_ref(),
+        ) {
+            Ok(data) => data,
+            Err(error @ Error::Io(_)) => return Err(error),
+            Err(_) => return Ok(None),
+        };
+        // Its own counter, so that the elements of a tag that is left out do
+        // not count against the rest of the file.
+        let elements = u32::try_from(left / ELEMENT_CHARGE).unwrap_or(u32::MAX);
+        let counter = Counter::new(elements.min(self.limits.max_elements));
+        let mut retained = Retained(0);
+        let Ok(value) = parse(
+            &data,
+            h.data_offset(),
+            self.max_size_len,
+            &counter,
+            &mut retained,
+        ) else {
+            return Ok(None);
+        };
+        let charge = retained.0.max(data.len() as u64);
+        if charge > left {
+            return Ok(None);
+        }
+        self.large_tags = self.large_tags.saturating_add(charge);
+        Ok(Some(value))
+    }
+
     /// Reads the children of `parent` whose ID is `id` into memory one at
     /// a time and calls `parse` on each; a child larger than
-    /// `max_element_bytes` is skipped.
+    /// `max_element_bytes` is skipped, unless it is a `Tag` that
+    /// `max_large_tag_bytes` has room for.
     fn small_children<T>(
         &mut self,
         parent: &ElementHeader,
@@ -985,8 +1056,14 @@ impl<S: Source> Walk<'_, S> {
             if child.id != id {
                 return Ok(());
             }
-            if child.size.is_none_or(|s| s > walk.limits.max_element_bytes) {
-                walk.found.metadata_omitted = true;
+            if walk.large(&child) {
+                if id == ids::TAG
+                    && let Some(value) = walk.large_tag(&child, parse)?
+                {
+                    out.push(value);
+                } else {
+                    walk.found.metadata_omitted = true;
+                }
                 return Ok(());
             }
             let data = read_data(
@@ -1159,6 +1236,7 @@ impl<S: Source> Walk<'_, S> {
             tags: found.tag_list,
             editions: found.editions,
             metadata_complete: self.metadata && !found.metadata_omitted,
+            large_tag_bytes: self.large_tags,
             warnings: self.warnings,
             end: self.end,
             max_size_len: self.max_size_len,

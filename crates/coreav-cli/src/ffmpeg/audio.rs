@@ -87,7 +87,12 @@ pub(super) fn plan(
     let unpreserved = match command.muxer {
         Muxer::Mp3 | Muxer::Ogg | Muxer::Opus => false,
         _ if command.muxer.matroska().is_some() => {
-            report.tags_incomplete || has_tag_languages(report, stream)
+            // FFmpeg leaves out a Matroska string over 16 MiB, which text in
+            // another encoding can become in UTF-8.
+            let mut tags = report.format_tags.iter().chain(&stream.tags);
+            report.tags_incomplete
+                || has_tag_languages(report, stream)
+                || tags.any(|(_, value)| value.len() as u64 > super::LARGE_TAG_BYTES)
         }
         _ => has_unpreserved_metadata(report, stream),
     };
@@ -248,7 +253,8 @@ pub(super) fn write(
     let deadline = Instant::now() + super::ENCODE_LIMIT;
     let run = |out: &mut dyn std::io::Write| {
         let source = BufferedSource::new(FileSource::open(input).map_err(WriteFailure::from)?);
-        let limits = coreav_audio::Limits::default();
+        let mut limits = coreav_audio::Limits::default();
+        limits.matroska.max_large_tag_bytes = super::LARGE_TAG_BYTES;
         let encoded = audio::encode(
             source,
             &encode,

@@ -16,6 +16,12 @@ pub struct Limits {
     /// Metadata bytes retained across the whole segment (codec private data,
     /// strings).
     pub max_retained_bytes: u64,
+    /// Bytes of the elements over `max_element_bytes` that can hold a long
+    /// text, all together and besides `max_retained_bytes`: `Info` and
+    /// `TrackEntry`, whose titles these are, and, for
+    /// [`crate::probe_with_metadata`], each `Tag`. Default 0: the first two
+    /// are errors and a `Tag` is left out.
+    pub max_large_tag_bytes: u64,
     /// Bytes of cue points retained when the index is read.
     pub max_index_bytes: u64,
     /// Bytes of one frame.
@@ -38,6 +44,7 @@ impl Default for Limits {
             max_elements: 1_000_000,
             max_element_bytes: 1 << 20,
             max_retained_bytes: 16 << 20,
+            max_large_tag_bytes: 0,
             max_index_bytes: 256 << 20,
             max_packet_bytes: 128 << 20,
             max_block_work: 1 << 26,

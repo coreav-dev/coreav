@@ -197,6 +197,7 @@
     "a_short_last_packet_ends_ogg_output_where_it_declares",
     "downmixes_have_the_oracles_level",
     "flac_layouts_opus_does_not_define_are_refused_before_any_output",
+    "flac_speakers_other_than_the_channel_counts_are_refused",
     "late_audio_keeps_its_start_in_ogg",
     "ogg_opus_files_have_the_oracles_structure",
     "ogg_opus_goes_to_standard_output",
@@ -220,6 +221,7 @@
     "matroska_audio_output_refuses_what_it_does_not_write",
     "mp4_tags_read_unlike_the_oracle_are_refused_before_any_output",
     "opus_alone_in_webm_and_matroska_matches_the_oracle",
+    "tags_over_1_mib_are_kept",
     "tags_past_the_reports_limit_are_refused_before_any_output",
     "webm_goes_to_standard_output_whole"
   ],

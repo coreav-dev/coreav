@@ -108,7 +108,7 @@ pub struct Chapter {
 pub(crate) struct Retained(pub(crate) u64);
 
 /// What one `SimpleTag` or `ChapterAtom` kept costs besides its strings.
-const ELEMENT_CHARGE: u64 = 128;
+pub(crate) const ELEMENT_CHARGE: u64 = 128;
 
 impl Retained {
     fn string(&mut self, data: &[u8]) -> String {

@@ -22,7 +22,9 @@
 //! limits is skipped; what was read is kept, and [`Metadata::complete`]
 //! is cleared. Payloads are read only for the boxes listed above, each at
 //! most [`Limits::max_box_bytes`], all together at most
-//! [`Limits::max_retained_bytes`]. A source that fails to read
+//! [`Limits::max_retained_bytes`]; larger values of
+//! an item list, cover pictures aside, are read up to
+//! [`Limits::max_large_tag_bytes`] in all. A source that fails to read
 //! ([`Error::Io`]) is an error, so that a transient read error cannot change
 //! what a caller prints. A compressed movie box (`cmov`) is inflated under
 //! probe's bounds and read from memory.
@@ -327,8 +329,8 @@ pub struct NeroChapter {
 
 /// Reads the metadata of the movie in `source`, bounded by `limits`
 /// ([`Limits::max_top_level_boxes`], [`Limits::max_box_bytes`],
-/// [`Limits::max_retained_bytes`], and probe's bounds for a compressed
-/// movie box).
+/// [`Limits::max_retained_bytes`], [`Limits::max_large_tag_bytes`], and
+/// probe's bounds for a compressed movie box).
 ///
 /// # Errors
 ///
@@ -342,6 +344,7 @@ pub fn read<S: Source>(source: S, limits: &Limits) -> Result<Metadata, Error> {
         limits,
         boxes: 0,
         retained: 0,
+        large_tags: 0,
         complete: true,
         cover_left_out: false,
         inflated: false,
@@ -394,6 +397,8 @@ struct Reader<'a, S> {
     limits: &'a Limits,
     boxes: u32,
     retained: u64,
+    /// Bytes charged to `max_large_tag_bytes`.
+    large_tags: u64,
     complete: bool,
     cover_left_out: bool,
     /// The walk is in the movie box a compressed movie box held, which may
@@ -456,6 +461,16 @@ impl<S: Source> Reader<'_, S> {
             self.complete = false;
             return Ok(None);
         }
+        let data = self.read(at, len)?;
+        if data.is_some() {
+            self.retained = retained;
+        }
+        Ok(data)
+    }
+
+    /// `len` bytes at `at`; `None` (and the walk marked incomplete) when they
+    /// do not fit in memory or run past the source's end.
+    fn read(&mut self, at: u64, len: u64) -> Result<Option<Vec<u8>>, Error> {
         let Ok(size) = usize::try_from(len) else {
             self.complete = false;
             return Ok(None);
@@ -466,10 +481,7 @@ impl<S: Source> Reader<'_, S> {
             return Ok(None);
         }
         match self.source.read_append(at, size, &mut data) {
-            Ok(()) => {
-                self.retained = retained;
-                Ok(Some(data))
-            }
+            Ok(()) => Ok(Some(data)),
             Err(error @ Error::Io(_)) => Err(error),
             Err(_) => {
                 self.complete = false;
@@ -480,6 +492,27 @@ impl<S: Source> Reader<'_, S> {
 
     fn payload(&mut self, header: &BoxHeader) -> Result<Option<Vec<u8>>, Error> {
         self.bytes(header.payload_offset(), header.payload_len())
+    }
+
+    /// The payload of an item list's `data` box: one over `max_box_bytes`
+    /// is charged to `max_large_tag_bytes` instead of the retained bytes, so
+    /// that it takes no room from the others. User data atoms have no such
+    /// room: QuickTime states the size of their text in 16 bits.
+    fn tag(&mut self, header: &BoxHeader) -> Result<Option<Vec<u8>>, Error> {
+        let len = header.payload_len();
+        if len <= self.limits.max_box_bytes {
+            return self.payload(header);
+        }
+        let large = self.large_tags.saturating_add(len);
+        if large > self.limits.max_large_tag_bytes {
+            self.complete = false;
+            return Ok(None);
+        }
+        let data = self.read(header.payload_offset(), len)?;
+        if data.is_some() {
+            self.large_tags = large;
+        }
+        Ok(data)
     }
 
     /// At most `max` bytes of the payload of `header`.
@@ -533,6 +566,7 @@ impl<S: Source> Reader<'_, S> {
             limits: self.limits,
             boxes: self.boxes,
             retained: self.retained,
+            large_tags: self.large_tags,
             complete: self.complete,
             cover_left_out: self.cover_left_out,
             inflated: true,
@@ -548,6 +582,7 @@ impl<S: Source> Reader<'_, S> {
         }
         self.boxes = inner.boxes;
         self.retained = inner.retained;
+        self.large_tags = inner.large_tags;
         self.complete = inner.complete;
         self.cover_left_out = inner.cover_left_out;
         Ok(())
@@ -767,13 +802,19 @@ impl<S: Source> Reader<'_, S> {
             for part in self.children(entry.payload_offset(), entry.end())? {
                 match &part.kind.0 {
                     b"data" => {
+                        let cover = is_cover_entry(entry.kind, keys);
                         let complete = self.complete;
-                        if let Some(payload) = self.payload(&part)? {
+                        let payload = if cover {
+                            self.payload(&part)?
+                        } else {
+                            self.tag(&part)?
+                        };
+                        if let Some(payload) = payload {
                             data.extend(item_data(
-                                &payload,
+                                payload,
                                 part.payload_offset().saturating_add(8),
                             ));
-                        } else if is_cover_entry(entry.kind, keys) {
+                        } else if cover {
                             self.complete = complete;
                             self.cover_left_out = true;
                         }
@@ -887,11 +928,14 @@ fn key_list(payload: &[u8]) -> Vec<(FourCc, &[u8])> {
     out
 }
 
-fn item_data(payload: &[u8], offset: u64) -> Option<ItemData> {
+fn item_data(mut payload: Vec<u8>, offset: u64) -> Option<ItemData> {
+    let type_indicator = be_u32(&payload, 0)?;
+    let locale = be_u32(&payload, 4)?;
+    payload.drain(..8);
     Some(ItemData {
-        type_indicator: be_u32(payload, 0)?,
-        locale: be_u32(payload, 4)?,
-        value: payload.get(8..).unwrap_or_default().to_vec(),
+        type_indicator,
+        locale,
+        value: payload,
         offset,
     })
 }
@@ -1382,6 +1426,46 @@ mod tests {
             ..Limits::default()
         };
         assert!(!read(SliceSource::new(&file), &limits).unwrap().complete);
+    }
+
+    #[test]
+    fn large_values_have_a_budget_of_their_own() {
+        let long = [b'x'; 300];
+        let entry = |kind: &[u8; 4], value: &[u8]| boxed(kind, &data(1, value));
+        let entries = [
+            entry(b"covr", &long),
+            entry(b"\xa9cmt", &long),
+            entry(b"\xa9nam", b"name"),
+            entry(b"\xa9lyr", &long),
+            entry(b"\xa9ART", b"artist"),
+        ];
+        let hdlr = boxed(b"hdlr", &[&[0u8; 8][..], b"mdir", &[0; 13]].concat());
+        let list = boxed(b"ilst", &entries.concat());
+        let meta = boxed(b"meta", &[&[0u8; 4][..], &hdlr, &list].concat());
+        let file = boxed(b"moov", &boxed(b"udta", &meta));
+        for (large, lengths) in [
+            (0, [0, 0, 4, 0, 6]),
+            (308, [0, 300, 4, 0, 6]),
+            (616, [0, 300, 4, 300, 6]),
+        ] {
+            let limits = Limits {
+                max_box_bytes: 128,
+                max_large_tag_bytes: large,
+                ..Limits::default()
+            };
+            let read = read(SliceSource::new(&file), &limits).unwrap();
+            let found: Vec<usize> = read
+                .items
+                .iter()
+                .map(|item| match &item.value {
+                    ItemValue::ListItem { data, .. } => data.iter().map(|d| d.value.len()).sum(),
+                    ItemValue::UserData { .. } => panic!("{item:?}"),
+                })
+                .collect();
+            assert_eq!(found, lengths, "{large}");
+            assert!(!read.complete, "{large}");
+            assert_eq!(read.complete_but_covers, large == 616, "{large}");
+        }
     }
 
     #[test]

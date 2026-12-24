@@ -67,6 +67,9 @@ const AAC_ENCODER_MEMORY: u64 = 2 << 30;
 const LIBOPUS: &str = "libopus";
 const NATIVE_OPUS: &str = "coreav-opus";
 
+/// Bytes of source tags a writer holds at once.
+pub(crate) const MAX_TAG_BYTES: usize = 128 << 20;
+
 /// Bytes retained from an encoder availability encode.
 const PROBE_ANSWER: usize = 64 << 10;
 

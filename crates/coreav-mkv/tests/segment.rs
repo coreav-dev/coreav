@@ -11,8 +11,8 @@ mod common;
 
 use common::*;
 use coreav_mkv::{
-    Allowlist, Codec, DocType, Encoding, Error, IndexSource, Limits, Packet, Segment, SliceSource,
-    TrackKind, Warning, probe, probe_with_metadata,
+    Allowlist, Codec, DocType, Encoding, Error, IndexSource, LimitKind, Limits, Packet, Segment,
+    SliceSource, TrackKind, Warning, probe, probe_with_metadata,
 };
 
 fn probe_bytes(data: &[u8]) -> Result<Segment, Error> {
@@ -88,6 +88,62 @@ fn metadata_completeness_distinguishes_unread_and_omitted_elements() {
         assert!(segment.tags.is_empty());
         assert!(segment.editions.is_empty());
     }
+}
+
+#[test]
+fn large_tags_have_a_budget_of_their_own() {
+    let tag = |name: &str, value: &str| {
+        let simple = el(0x67C8, &cat(&[string(0x45A3, name), string(0x4487, value)]));
+        el(0x7373, &simple)
+    };
+    let malformed = el(0x7373, &[&[0x67, 0xC8, 0xFE][..], &[0; 300]].concat());
+    let tracks = || el(TRACKS, &video_track(1, "V_VP9", 64, 48, &[]));
+    let frames = || cluster(0, &[simple_block(1, 0, true, &VP9_KEY_FRAME)]);
+    let long = "x".repeat(300);
+    let tags = [
+        tag("A", &long),
+        tag("B", "b"),
+        malformed,
+        tag("C", &long),
+        tag("D", &long),
+        tag("E", "e"),
+    ];
+    let data = file(
+        "matroska",
+        &[info(None), tracks(), el(0x1254_C367, &cat(&tags)), frames()],
+    );
+    let read = |data: &[u8], large| {
+        let limits = Limits {
+            max_element_bytes: 128,
+            max_large_tag_bytes: large,
+            ..Limits::default()
+        };
+        probe_with_metadata(SliceSource::new(data), &limits, &Allowlist::all())
+    };
+    for (large, names) in [(0, "BE"), (500, "ABE"), (900, "ABCE")] {
+        let segment = read(&data, large).unwrap();
+        let found: String = segment
+            .tags
+            .iter()
+            .map(|tag| tag.simple_tags[0].name.as_str())
+            .collect();
+        assert_eq!(found, names, "{large}");
+        assert!(!segment.metadata_complete, "{large}");
+        assert!(segment.large_tag_bytes <= large);
+    }
+
+    let titled = file(
+        "matroska",
+        &[el(INFO, &string(0x7BA9, &long)), tracks(), frames()],
+    );
+    assert!(matches!(
+        read(&titled, 0),
+        Err(Error::LimitExceeded {
+            limit: LimitKind::ElementBytes,
+            ..
+        })
+    ));
+    assert_eq!(read(&titled, 400).unwrap().title.unwrap(), long);
 }
 
 /// A source whose `fail_at`-th read fails with an I/O error.

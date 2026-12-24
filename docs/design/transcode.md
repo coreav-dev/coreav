@@ -1146,8 +1146,9 @@ encode, and so is a stream language that is not three lowercase letters. A
 source is refused too, unless `-map_metadata -1` drops the tags anyway, when
 the readers leave a tag out or place it unlike FFmpeg:
 
-- a tag over 1 MiB, or tags that need more than 16 MiB once each nested
-  Matroska tag repeats its parents' names;
+- tags past the limits in "Source tags over 1 MiB" below, or tags that need
+  more than 16 MiB once each nested Matroska tag repeats its parents' names;
+- a tag over 16 MiB in UTF-8, which FFmpeg's Matroska reader leaves out;
 - an MP4 tag inside a track, which FFmpeg gives to the stream and the reader
   to the file;
 - an MP4 item with several values, which FFmpeg joins with `;` and of which
@@ -1169,6 +1170,29 @@ Clusters are the packet writer's, so FFmpeg's can start one block earlier.
 `ffmpeg_opus_matroska` compares every `ffprobe` format, stream and packet
 field with the pinned FFmpeg's, except the writer's name, sizes, positions
 and bit rates, and the number of samples the pinned FFmpeg decodes.
+
+### Source tags over 1 MiB
+
+The readers hold one box or element of at most 1 MiB, and skip a longer tag.
+An encode of audio alone to Ogg, MP3, WebM or Matroska reads the source again
+with `max_large_tag_bytes` at 16 MiB when a tag was left out, or when a
+Matroska title made the first read fail. Every other output plans without the
+long tags: it could not keep them, and would refuse the command for them.
+
+- The 16 MiB are for all long tags of a file together, besides the 16 MiB for
+  the rest, so a long tag never displaces a short one. FFmpeg's Matroska reader
+  leaves out a single tag over 16 MiB.
+- An MP4 tag counts by its item list value. A cover picture over 1 MiB is
+  still skipped, and so is a user data atom: QuickTime states the size of its
+  text in 16 bits.
+- A Matroska tag counts by its `Tag` element, which usually holds every tag of
+  the file or of a track, and a title by its `Info` or `TrackEntry`.
+- Past the limit, Ogg and MP3 output leaves the tag out, and WebM and Matroska
+  output is refused. A Matroska title past it is an error.
+
+With one tag of 15 MiB, the encode of half a second of audio peaks at 65 to
+95 MiB of resident memory in the `coreav` process on macOS, by output, and the
+pinned FFmpeg at 84 to 123 MiB.
 
 ### Audio-only output bars
 
