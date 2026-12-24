@@ -8,15 +8,27 @@ name: opus-encode
 # a manual run judges the bars, so the judged run is one started on
 # purpose; a run for a change to the encoder or this workflow builds coreav,
 # checks its libopus and the oracle, and judges nothing.
+#
+# A manual run with `measure: quality` calls opus-quality.yml instead
+# (docs/design/opus-quality.md): the quality and cost of the pinned FFmpeg's
+# Opus encoders, without coreav. A pull request runs it on generated audio
+# only, without credentials. The sources and their excerpts stay on the
+# runner; only scores leave it.
 
 on:
   push:
     branches: [main]
-    paths: ["crates/coreav-backend-libopus/**", "crates/coreav-worker/src/opus.rs", "crates/coreav-transcode/src/audio.rs", "scripts/opus_encode_check.py", "packages/cli/scripts/codecs.sh", "scripts/oracle-ffmpeg.env", "scripts/install-ci-oracle-ffmpeg.sh", ".github/actions/oracle-cache/action.yml", ".github/workflows/opus-encode.yml"]
+    paths: ["crates/coreav-backend-libopus/**", "crates/coreav-worker/src/opus.rs", "crates/coreav-transcode/src/audio.rs", "scripts/opus_encode_check.py", "scripts/opus_quality.py", ".github/workflows/opus-quality.yml", "scripts/install-opus-quality-tools.sh", "bench/opus-quality/**", "packages/cli/scripts/codecs.sh", "scripts/oracle-ffmpeg.env", "scripts/install-ci-oracle-ffmpeg.sh", ".github/actions/oracle-cache/action.yml", ".github/workflows/opus-encode.yml"]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-    paths: ["crates/coreav-backend-libopus/**", "crates/coreav-worker/src/opus.rs", "crates/coreav-transcode/src/audio.rs", "scripts/opus_encode_check.py", "packages/cli/scripts/codecs.sh", "scripts/oracle-ffmpeg.env", "scripts/install-ci-oracle-ffmpeg.sh", ".github/actions/oracle-cache/action.yml", ".github/workflows/opus-encode.yml"]
+    paths: ["crates/coreav-backend-libopus/**", "crates/coreav-worker/src/opus.rs", "crates/coreav-transcode/src/audio.rs", "scripts/opus_encode_check.py", "scripts/opus_quality.py", ".github/workflows/opus-quality.yml", "scripts/install-opus-quality-tools.sh", "bench/opus-quality/**", "packages/cli/scripts/codecs.sh", "scripts/oracle-ffmpeg.env", "scripts/install-ci-oracle-ffmpeg.sh", ".github/actions/oracle-cache/action.yml", ".github/workflows/opus-encode.yml"]
   workflow_dispatch:
+    inputs:
+      measure:
+        description: the Opus bars, or the quality and cost of FFmpeg's Opus encoders
+        type: choice
+        options: [bars, quality]
+        default: bars
 
 permissions:
   contents: read
@@ -27,7 +39,7 @@ concurrency:
 
 jobs:
   opus-bars:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    if: inputs.measure != 'quality' && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -83,3 +95,16 @@ jobs:
         with:
           name: opus-encode-report
           path: ${{ runner.temp }}/opus-encode-report.json
+
+  # The bucket's name is a repository variable, which a step would print with its
+  # environment. Handed over as a secret it is masked.
+  quality:
+    if: inputs.measure == 'quality' || (github.event_name == 'pull_request' && !github.event.pull_request.draft)
+    uses: ./.github/workflows/opus-quality.yml
+    with:
+      generated: ${{ github.event_name == 'pull_request' }}
+    secrets:
+      R2_ENDPOINT: ${{ secrets.COREAV_CORPUS_R2_ENDPOINT }}
+      R2_ACCESS_KEY_ID: ${{ secrets.COREAV_CORPUS_R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.COREAV_CORPUS_R2_SECRET_ACCESS_KEY }}
+      R2_BUCKET: ${{ vars.COREAV_CORPUS_R2_BUCKET }}
