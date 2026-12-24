@@ -139,6 +139,62 @@ impl StreamInfo {
     }
 }
 
+/// The speakers a FLAC configuration (as [`StreamInfo::from_config`] takes
+/// it) states in `WAVEFORMATEXTENSIBLE_CHANNEL_MASK` (RFC 9639 8.6.2), by
+/// their bits in WAV's channel mask. `None` without the field, which leaves
+/// the default speakers of the channel count; 0 when its value names none or
+/// is not a mask. The first of several fields counts, as in `ffmpeg`.
+pub fn channel_mask(config: &[u8]) -> Option<u32> {
+    const COMMENTS: u8 = 4;
+    let mut blocks = config
+        .strip_prefix(b"fLaC")
+        .or_else(|| config.strip_prefix(&[0; 4]))?;
+    loop {
+        let (header, rest) = blocks.split_first_chunk::<4>()?;
+        let [kind, a, b, c] = *header;
+        let (body, rest) = rest.split_at_checked(u32::from_be_bytes([0, a, b, c]) as usize)?;
+        if kind & 0x7F == COMMENTS {
+            return comments_mask(body);
+        }
+        if kind & 0x80 != 0 {
+            return None;
+        }
+        blocks = rest;
+    }
+}
+
+/// [`channel_mask`] of a Vorbis comment block's body (RFC 9639 8.6).
+fn comments_mask(body: &[u8]) -> Option<u32> {
+    fn number(bytes: &mut &[u8]) -> Option<u32> {
+        let (number, rest) = bytes.split_first_chunk::<4>()?;
+        *bytes = rest;
+        Some(u32::from_le_bytes(*number))
+    }
+    fn field<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
+        let len = usize::try_from(number(bytes)?).ok()?;
+        let (field, rest) = bytes.split_at_checked(len)?;
+        *bytes = rest;
+        Some(field)
+    }
+    let mut rest = body;
+    field(&mut rest)?;
+    for _ in 0..number(&mut rest)? {
+        let field = field(&mut rest)?;
+        let Some(at) = field.iter().position(|b| *b == b'=') else {
+            continue;
+        };
+        let (name, value) = field.split_at(at);
+        if name.eq_ignore_ascii_case(b"WAVEFORMATEXTENSIBLE_CHANNEL_MASK") {
+            let mask = std::str::from_utf8(value)
+                .ok()
+                .map(str::to_ascii_lowercase)
+                .and_then(|v| u32::from_str_radix(v.strip_prefix("=0x")?, 16).ok());
+            return Some(mask.unwrap_or(0));
+        }
+    }
+    None
+}
+
 /// How the channels of a frame are coded (RFC 9639 Table 16).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Assignment {
@@ -1026,5 +1082,58 @@ mod tests {
                 assert_eq!(samples, [(half - 1) as i32, -half as i32]);
             }
         }
+    }
+
+    /// Blocks after an empty streaminfo, a Vorbis comment of `fields` last.
+    fn commented(fields: &[&str]) -> Vec<u8> {
+        let mut body = 1u32.to_le_bytes().to_vec();
+        body.push(b'v');
+        body.extend((fields.len() as u32).to_le_bytes());
+        for field in fields {
+            body.extend((field.len() as u32).to_le_bytes());
+            body.extend(field.as_bytes());
+        }
+        let mut out = vec![0, 0, 0, 34];
+        out.extend([0; 34]);
+        out.extend([1, 0, 0, 2, 0, 0]);
+        out.extend((0x8400_0000 | body.len() as u32).to_be_bytes());
+        out.extend(body);
+        out
+    }
+
+    #[test]
+    fn a_configuration_states_its_speakers() {
+        const NAME: &str = "WAVEFORMATEXTENSIBLE_CHANNEL_MASK";
+        let lower = NAME.to_lowercase();
+        for (fields, mask) in [
+            (vec![], None),
+            (vec!["TITLE=x".to_owned(), "none".to_owned()], None),
+            (vec![format!("{NAME}=0xB")], Some(0xB)),
+            (
+                vec!["A=b".to_owned(), format!("{lower}=0X010b")],
+                Some(0x10B),
+            ),
+            (vec![format!("{NAME}=0x0"), format!("{NAME}=0x7")], Some(0)),
+            (vec![format!("{NAME}=11")], Some(0)),
+            (vec![format!("{NAME}=")], Some(0)),
+            (vec![format!("{NAME}=0x1FFFFFFFF")], Some(0)),
+        ] {
+            let fields: Vec<&str> = fields.iter().map(String::as_str).collect();
+            let blocks = commented(&fields);
+            for prefix in [&b"fLaC"[..], &[0; 4]] {
+                let config = [prefix, &blocks].concat();
+                assert_eq!(channel_mask(&config), mask, "{fields:?}");
+                for end in 0..config.len() {
+                    let _ = channel_mask(&config[..end]);
+                }
+            }
+        }
+        // Lengths past the block and the configuration.
+        let mut config = [&b"fLaC"[..], &commented(&["A=b"])].concat();
+        let at = config.len() - 7;
+        config[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(channel_mask(&config), None);
+        assert_eq!(channel_mask(b"fLaC\x84\xff\xff\xff"), None);
+        assert_eq!(channel_mask(&[]), None);
     }
 }

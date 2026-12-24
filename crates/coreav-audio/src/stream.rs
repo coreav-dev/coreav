@@ -673,6 +673,11 @@ impl<'scope> Stream<'scope> {
                     channels: u16::from(info.channels),
                     bits_per_sample: Some(u32::from(info.bits_per_sample)),
                 };
+                // Mono and stereo keep their default speakers, as `ffmpeg`
+                // mixes one channel to two whatever its speaker.
+                mask = crate::flac::channel_mask(config).filter(|mask| {
+                    info.channels > 2 && mask.count_ones() == u32::from(info.channels)
+                });
                 (Decoder::Flac(FlacDecoder::new(info, limits)?), format)
             }
             Codec::Mp3 => {

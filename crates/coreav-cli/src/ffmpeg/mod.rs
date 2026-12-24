@@ -1344,7 +1344,12 @@ fn transcode_job(
     let audio_encoder = match (audio, others.as_slice()) {
         ([], _) => None,
         ([(index, encoder)], [(other, stream)]) if index == other => {
-            audio_source(*encoder, stream, command.channels)?;
+            audio_source(
+                *encoder,
+                stream,
+                flac_mask(report, *index),
+                command.channels,
+            )?;
             if *encoder == args::AudioEncoder::Libmp3lame {
                 mp3_in_mp4(stream)?;
                 if int(stream, "start_pts") != 0 {
@@ -1432,15 +1437,26 @@ fn limit_admission(
     }
 }
 
+/// The speakers that the FLAC stream at `index` of `report` states.
+fn flac_mask(report: &Report, index: usize) -> Option<u32> {
+    let flac = report.streams.get(index)?.entries.iter().any(
+        |(key, value)| matches!(value, Value::Str(name) if *key == "codec_name" && name == "flac"),
+    );
+    let config = report.setups.get(index)?.config.as_deref()?;
+    flac.then(|| coreav_audio::flac::channel_mask(config))?
+}
+
 /// The refusals of an audio stream to encode with `encoder` where the
 /// pipeline would not encode it as `ffmpeg` does: audio CoreAV does not
 /// decode in this build, more than two channels (for libopus, once `mixed`
-/// to `-ac`, a layout Opus does not define), a build without libopus, or for
+/// to `-ac`, a layout Opus does not define; `mask` is the one a FLAC stream
+/// states itself, which its report leaves out), a build without libopus, or for
 /// aac a sample rate outside 8 to 64 kHz (the pipeline encodes AAC at the source's rate
 /// and does not resample; `ffmpeg` encodes 88.2 and 96 kHz as they are).
 fn audio_source(
     encoder: args::AudioEncoder,
     stream: &Stream,
+    mask: Option<u32>,
     mixed: Option<u16>,
 ) -> Result<(), Refusal> {
     let opus = encoder == args::AudioEncoder::Libopus;
@@ -1463,10 +1479,22 @@ fn audio_source(
         }));
     }
     let channels = int(stream, "channels");
-    let layout = stream.entries.iter().find_map(|(k, v)| match v {
-        Value::Str(name) if *k == "channel_layout" => Some(name.as_str()),
-        _ => None,
-    });
+    let layout = match mask {
+        None => stream.entries.iter().find_map(|(k, v)| match v {
+            Value::Str(name) if *k == "channel_layout" => Some(name.as_str()),
+            _ => None,
+        }),
+        Some(0x7) => Some("3.0"),
+        Some(0x33) => Some("quad"),
+        Some(0x37) => Some("5.0"),
+        Some(0x607) => Some("5.0(side)"),
+        Some(0x3F) => Some("5.1"),
+        Some(0x60F) => Some("5.1(side)"),
+        Some(0x70F) => Some("6.1"),
+        Some(0x63F) => Some("7.1"),
+        Some(_) => None,
+    }
+    .filter(|_| mask.is_none_or(|mask| i64::from(mask.count_ones()) == channels));
     if opus && channels > 2 {
         let mixes = mixed.is_some_and(|n| i64::from(n) != channels);
         let known = match layout {
@@ -3259,6 +3287,7 @@ mod tests {
         let refusal = |codec, channels, rate| match audio_source(
             args::AudioEncoder::Aac,
             &stream(codec, channels, rate),
+            None,
             None,
         ) {
             Ok(()) => None,

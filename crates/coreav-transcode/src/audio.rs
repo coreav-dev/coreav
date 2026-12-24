@@ -2141,6 +2141,92 @@ mod tests {
         }
     }
 
+    /// One second of silence through a stand-in that writes as many packets
+    /// as asked and exits 0.
+    #[cfg(unix)]
+    #[test]
+    fn another_packet_count_than_the_samples_make_is_refused() {
+        let dir = std::env::temp_dir().join(format!("coreav-opus-{}-count", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("encoder.sh");
+        // The configuration that codes each duration in one frame or, for
+        // 120 ms, two; the packets of 312 + 48,000 samples; and the packets
+        // that cover the pre-roll.
+        for (sample_rate, frame_samples, packet, whole, roll) in [
+            (48_000, 960, r"\002\000\010\000", 51, 4),
+            (8_000, 2_880, r"\002\000\030\000", 17, 2),
+            (16_000, 120, r"\002\000\340\000", 403, 32),
+            (48_000, 5_760, r"\003\000\031\000\000", 9, 1),
+        ] {
+            let opus = OpusAudio {
+                stream: None,
+                bitrate: None,
+                options: OpusOptions {
+                    frame_samples,
+                    ..OpusOptions::default()
+                },
+                program: script.clone(),
+            };
+            let output = OutputFormat {
+                sample_rate,
+                channels: 1,
+                channel_mask: 0x4,
+                format: SampleFormat::F32,
+            };
+            let summary = coreav_audio::Summary {
+                stream_index: 0,
+                stream: coreav_audio::StreamFormat {
+                    codec: coreav_audio::Codec::Flac,
+                    sample_rate,
+                    channels: 1,
+                    bits_per_sample: Some(16),
+                },
+                output,
+                packets: 1,
+                samples: u64::from(sample_rate),
+                timeline: coreav_audio::Timeline::default(),
+                warnings: Vec::new(),
+            };
+            let run = |packets: u32| {
+                let body = format!(
+                    "cat > /dev/null; {HEADER}; i=0; \
+                     while [ $i -lt {packets} ]; do printf '{packet}'; i=$((i+1)); done"
+                );
+                write_script(&script, &body);
+                encode_pcm(
+                    &vec![0; sample_rate as usize * 4],
+                    &summary,
+                    &Encode::Opus(&opus),
+                    None,
+                    Instant::now() + Duration::from_secs(20),
+                    &dir.join("out.mp4"),
+                    1 << 20,
+                )
+            };
+            let encoded = run(whole).unwrap();
+            assert!(
+                matches!(encoded.description, Description::Mp4 { roll: r, .. } if r == roll),
+                "{frame_samples}"
+            );
+            drop(encoded);
+            for packets in [0, whole - 1, whole + 1] {
+                let error = run(packets).err().unwrap().to_string();
+                let wrote = format!("wrote {packets} packets for");
+                assert!(
+                    error.contains(&wrote) || error.contains("more packets than"),
+                    "{frame_samples} {packets}: {error}"
+                );
+            }
+            // More than any pre-skip explains: refused as it is written.
+            let error = run(whole + 40).err().unwrap().to_string();
+            assert!(
+                error.contains("more packets than"),
+                "{frame_samples}: {error}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn the_sample_entry_is_opus_with_its_dops() {
         let entry = sample_entry(2, 312, 44_100).unwrap();

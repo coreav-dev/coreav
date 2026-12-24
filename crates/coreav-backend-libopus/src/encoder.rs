@@ -1,8 +1,6 @@
 //! The [`OpusEncoder`] over libopus.
 
-use opusic_c::{
-    Application, Bandwidth, Bitrate, Channels, Encoder, InbandFec, SampleRate, multistream,
-};
+use opusic_c::{Application, Bandwidth, Bitrate, InbandFec, SampleRate, multistream};
 
 /// What libopus is asked for; its own limits apply to each value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,27 +29,19 @@ pub struct Config {
     pub depth: u8,
 }
 
-enum Inner {
-    One(Encoder),
-    Many(multistream::Encoder),
-}
-
-/// One libopus encoder: a single stream for mono and stereo (RFC 7845
-/// channel mapping family 0), several for 3 to 8 channels (family 1).
+/// One libopus encoder: one stream for mono and stereo (RFC 7845 channel
+/// mapping family 0), several for 3 to 8 channels (family 1).
+///
+/// Mono and stereo also use libopus's multistream encoder. Its single-stream
+/// encoder writes empty 2.5 ms packets, which decode to silence, below 9,600
+/// bits a second (libopus 1.6.1).
 pub struct OpusEncoder {
-    inner: Inner,
+    inner: multistream::Encoder,
     channels: usize,
 }
 
-/// Applies one libopus call to whichever encoder there is.
-macro_rules! each {
-    ($inner:expr, $encoder:ident => $call:expr) => {
-        match $inner {
-            Inner::One($encoder) => $call,
-            Inner::Many($encoder) => $call,
-        }
-        .map_err(|e| e.message().to_owned())
-    };
+fn message(error: opusic_c::ErrorCode) -> String {
+    error.message().to_owned()
 }
 
 fn many<const CH: usize>(
@@ -60,15 +50,13 @@ fn many<const CH: usize>(
     mapping: &[u8],
     rate: SampleRate,
     application: Application,
-) -> Result<Inner, String> {
+) -> Result<multistream::Encoder, String> {
     let mapping: [u8; CH] = mapping
         .try_into()
         .map_err(|_| "a mapping of another channel count")?;
     let config = multistream::Config::try_new(streams, coupled, mapping)
         .ok_or("libopus does not take the channel mapping")?;
-    multistream::Encoder::new(config, rate, application)
-        .map(Inner::Many)
-        .map_err(|e| e.message().to_owned())
+    multistream::Encoder::new(config, rate, application).map_err(message)
 }
 
 impl OpusEncoder {
@@ -85,14 +73,9 @@ impl OpusEncoder {
             other => return Err(format!("a sample rate of {other} Hz")),
         };
         let application = config.application;
-        let one = |channels| {
-            Encoder::new(channels, rate, application)
-                .map(Inner::One)
-                .map_err(|e| e.message().to_owned())
-        };
         let mut inner = match (config.channels, mapping) {
-            (1, None) => one(Channels::Mono)?,
-            (2, None) => one(Channels::Stereo)?,
+            (1, None) => many::<1>(1, 0, &[0], rate, application)?,
+            (2, None) => many::<2>(1, 1, &[0, 1], rate, application)?,
             (3, Some((s, c, m))) => many::<3>(s, c, m, rate, application)?,
             (4, Some((s, c, m))) => many::<4>(s, c, m, rate, application)?,
             (5, Some((s, c, m))) => many::<5>(s, c, m, rate, application)?,
@@ -102,20 +85,22 @@ impl OpusEncoder {
             (n, _) => return Err(format!("{n} channels with this mapping")),
         };
         let bitrate = Bitrate::Value(config.bitrate);
-        each!(&mut inner, e => e.set_bitrate(bitrate))?;
-        each!(&mut inner, e => e.set_complexity(config.complexity))?;
-        each!(&mut inner, e => e.set_vbr(config.vbr))?;
-        each!(&mut inner, e => e.set_vbr_constraint(config.constrained))?;
-        each!(&mut inner, e => e.set_packet_loss(config.packet_loss))?;
-        each!(&mut inner, e => e.set_lsb_depth(config.depth))?;
+        inner.set_bitrate(bitrate).map_err(message)?;
+        inner.set_complexity(config.complexity).map_err(message)?;
+        inner.set_vbr(config.vbr).map_err(message)?;
+        inner
+            .set_vbr_constraint(config.constrained)
+            .map_err(message)?;
+        inner.set_packet_loss(config.packet_loss).map_err(message)?;
+        inner.set_lsb_depth(config.depth).map_err(message)?;
         let fec = if config.fec {
             InbandFec::Mode1
         } else {
             InbandFec::Off
         };
-        each!(&mut inner, e => e.set_inband_fec(fec))?;
+        inner.set_inband_fec(fec).map_err(message)?;
         if let Some(bandwidth) = config.bandwidth {
-            each!(&mut inner, e => e.set_max_bandwidth(bandwidth))?;
+            inner.set_max_bandwidth(bandwidth).map_err(message)?;
         }
         Ok(Self {
             inner,
@@ -126,7 +111,7 @@ impl OpusEncoder {
     /// The samples of delay at the input's rate at the start of the decoded
     /// stream, which a player skips (the Opus pre-skip).
     pub fn lookahead(&mut self) -> Result<u32, String> {
-        each!(&mut self.inner, e => e.get_look_ahead())
+        self.inner.get_look_ahead().map_err(message)
     }
 
     /// Encodes one frame, interleaved samples of every channel for one of
@@ -139,7 +124,9 @@ impl OpusEncoder {
                 self.channels
             ));
         }
-        each!(&mut self.inner, e => e.encode_float_to_slice(frame, out))
+        self.inner
+            .encode_float_to_slice(frame, out)
+            .map_err(message)
     }
 }
 
@@ -187,6 +174,29 @@ mod tests {
                     let len = encoder.encode(&sine(&config, samples), &mut out).unwrap();
                     assert!(len > 1, "{rate} {channels} {duration}");
                     assert_eq!(out[0] & 0x04 != 0, channels == 2);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_low_bit_rate_keeps_the_sound_in_short_frames() {
+        for channels in [1, 2] {
+            for bitrate in [6_000, 9_500] {
+                for constrained in [false, true] {
+                    let config = Config {
+                        bitrate,
+                        constrained,
+                        ..config(channels, 48_000)
+                    };
+                    let mut encoder = OpusEncoder::new(&config, None).unwrap();
+                    let mut out = [0; 8_000];
+                    let frame = 120 * usize::from(channels);
+                    let coded = sine(&config, 48_000)
+                        .chunks_exact(frame)
+                        .filter(|frame| encoder.encode(frame, &mut out).unwrap() > 1)
+                        .count();
+                    assert!(coded > 200, "{channels} {bitrate} {constrained}: {coded}");
                 }
             }
         }

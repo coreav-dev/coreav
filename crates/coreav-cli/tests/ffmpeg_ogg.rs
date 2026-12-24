@@ -481,6 +481,45 @@ fn opus_options_match_the_oracle() {
     }
 }
 
+/// At 2.5 ms and a low bit rate the sound is kept, alone and beside video.
+#[test]
+fn short_packets_at_a_low_bit_rate_are_not_silent() {
+    let fixture = fixture("low-rate");
+    let dir = &fixture.0;
+    let inputs = ["-i", "in.mp4", "-i", "in.mkv", "-map", "0:v", "-map", "1:a"];
+    let codecs = ["-c:v", "libx264", "-c:a", "copy", "both.mkv"];
+    oracle(dir, &[&inputs[..], &codecs].concat());
+    let level = |file: &str| {
+        let pcm = ["-i", file, "-f", "f32le", "-c:a", "pcm_f32le", "pipe:1"];
+        let bytes = oracle(dir, &pcm);
+        let squares = bytes
+            .chunks_exact(4)
+            .map(|b| f64::from(f32::from_le_bytes(b.try_into().unwrap())).powi(2));
+        (squares.sum::<f64>() / (bytes.len() / 4) as f64).sqrt()
+    };
+    for vbr in ["on", "constrained"] {
+        for (source, video, mine, theirs) in [
+            ("in.mkv", &["-vn"][..], "mine.opus", "theirs.opus"),
+            ("both.mkv", &["-c:v", "libx264"], "mine.mp4", "theirs.mp4"),
+            ("both.mkv", &["-c:v", "libx264"], "mine.mkv", "theirs.mkv"),
+        ] {
+            let options = ["-c:a", "libopus", "-frame_duration", "2.5", "-b:a", "6k"];
+            let args = [&["-i", source], video, &options, &["-vbr", vbr]].concat();
+            let run = coreav(dir, &[&args[..], &[mine]].concat())
+                .env("COREAV_FFMPEG", test_oracle::require().ffmpeg())
+                .output();
+            success(run.unwrap());
+            oracle(dir, &[&args[..], &[theirs]].concat());
+            let (mine, theirs) = (level(mine), level(theirs));
+            assert!(theirs > 0.01, "{vbr} {source}: {theirs}");
+            assert!(
+                (mine / theirs - 1.0).abs() < 0.5,
+                "{vbr} {source}: {mine} {theirs}"
+            );
+        }
+    }
+}
+
 /// Without `-vbr` the size of a packet depends on the build of libopus.
 #[test]
 fn opus_options_beside_an_encoded_video_match_the_oracle() {
@@ -539,6 +578,28 @@ fn the_encoder_rate_is_the_oracles() {
         let ogg = compare(dir, &["-i", "rate.mkv"], "opus");
         assert_eq!(ogg.head[12..16], encoder.to_le_bytes(), "{source}");
     }
+}
+
+#[test]
+fn a_32_khz_source_beside_an_encoded_video_is_encoded_at_24_khz() {
+    let fixture = fixture("rate-video");
+    let dir = &fixture.0;
+    let inputs = ["-i", "in.mp4", "-f", "lavfi", "-i", "sine=440:r=32000:d=1"];
+    let codecs = ["-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-c:a"];
+    oracle(dir, &[&inputs[..], &codecs, &["flac", "both.mkv"]].concat());
+    let codecs = ["-c:v", "libx264", "-c:a", "libopus", "out.mkv"];
+    let run = coreav(dir, &[&["-i", "both.mkv"], &codecs[..]].concat())
+        .env("COREAV_FFMPEG", test_oracle::require().ffmpeg())
+        .output();
+    success(run.unwrap());
+    let theirs = [&["-i", "both.mkv"], &codecs[..4], &["theirs.mkv"]].concat();
+    oracle(dir, &theirs);
+    let rate = |file: &str| {
+        let bytes = std::fs::read(dir.join(file)).unwrap();
+        let at = bytes.windows(8).position(|w| w == b"OpusHead").unwrap();
+        u32::from_le_bytes(bytes[at + 12..at + 16].try_into().unwrap())
+    };
+    assert_eq!((rate("out.mkv"), rate("theirs.mkv")), (24_000, 24_000));
 }
 
 /// `channels` of `file` decoded, and how strong the tone of each source
@@ -616,6 +677,28 @@ fn surround_has_the_oracles_structure_and_its_own_channels() {
                     (strength - expected).abs() < 0.15,
                     "{layout}: tone {tone} in channel {channel}: {strength}"
                 );
+            }
+        }
+    }
+}
+
+/// FFmpeg names the speakers of a layout FLAC does not define in a comment.
+/// The channel count alone would play the low-frequency channel of 2.1 from
+/// the centre and the back centre of 4.0 from one side.
+#[test]
+fn flac_layouts_opus_does_not_define_are_refused_before_any_output() {
+    let fixture = fixture("flac-layouts");
+    let dir = &fixture.0;
+    for (layout, channels) in [("2.1", 3), ("4.0", 4), ("7.1(wide)", 8)] {
+        tones(dir, layout, channels, "s16");
+        for options in [&[][..], &["-ac", "2"], &["-ac", "1"]] {
+            for output in ["out.opus", "-"] {
+                let args = ["-i", "tones.mkv", "-c:a", "libopus"];
+                let args = [&args[..], options, &["-f", "opus", output]].concat();
+                let run = coreav(dir, &args).output().unwrap();
+                assert_eq!(run.status.code(), Some(4), "{layout} {args:?}: {run:?}");
+                assert!(run.stdout.is_empty(), "{layout} {args:?}");
+                assert!(!dir.join("out.opus").exists(), "{layout} {args:?}");
             }
         }
     }

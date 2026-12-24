@@ -169,10 +169,12 @@
     "several_inputs_refuse_what_would_differ"
   ],
   "crates/coreav-cli/tests/ffmpeg_ogg.rs": [
+    "a_32_khz_source_beside_an_encoded_video_is_encoded_at_24_khz",
     "a_closed_reader_of_ogg_output_ends_it_quietly",
     "a_lower_rate_keeps_the_time_in_mp4",
     "a_short_last_packet_ends_ogg_output_where_it_declares",
     "downmixes_have_the_oracles_level",
+    "flac_layouts_opus_does_not_define_are_refused_before_any_output",
     "late_audio_keeps_its_start_in_ogg",
     "ogg_opus_files_have_the_oracles_structure",
     "ogg_opus_goes_to_standard_output",
@@ -180,6 +182,7 @@
     "opus_options_beside_an_encoded_video_match_the_oracle",
     "opus_options_match_the_oracle",
     "short_late_audio_keeps_its_start_and_length_in_ogg",
+    "short_packets_at_a_low_bit_rate_are_not_silent",
     "surround_beside_an_encoded_video_keeps_its_channels",
     "surround_has_the_oracles_structure_and_its_own_channels",
     "the_encoder_rate_is_the_oracles"
