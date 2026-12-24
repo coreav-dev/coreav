@@ -318,13 +318,13 @@ On the corpus's 88 AV1 files (69 of 8-bit 4:2:0, 17 of 10-bit 4:2:0 and 2 of 10-
 
 The scalar decoder spends its time in block inter prediction (43%), CDEF (22%), the decoder's own filter control (7%), the inverse transforms (4%), loop restoration (4%), deblocking (3%) and the writes of predictions (1%). With the first AVX2 kernels the largest kernel families are the inverse transforms (14%), loop restoration (11%) and deblocking (8%). With those in AVX2 as well, most of the time is in the decoder rather than the kernels: symbol decoding (12%), tile syntax (10%), filter control (10%) and the C library (11%). Of the kernels then still scalar, intra prediction takes 3% and film grain 2%. With both in AVX2 they take 2% and 1%, and the C library 8%. The last two ratios are products of the runs' ratios, 0.26, 0.64 and 0.92. Every decoder showed the same number of frames of each file. The shards ran on hosts with different CPUs, but each file's decoders ran in turn on one host.
 
-After milestone 7 and three more rounds on one-thread speed, the same measurement gives, on hosted runners with 4 virtual CPUs:
+After milestone 7 and four more rounds on one-thread speed, the same measurement gives, on hosted runners with 4 virtual CPUs, here with every decoder free to use all of them also at one thread:
 
 | Threads | Time over FFmpeg at the same count | Range over the files | Time over one thread | FFmpeg's |
 |---:|---:|---|---:|---:|
-| 1 | 2.36 | 0.57 to 3.52 | 1 | 1 |
-| 4 | 1.72 | 0.38 to 3.00 | 0.60 | 0.82 |
-| 8 | 1.77 | 0.36 to 2.91 | 0.59 | 0.78 |
+| 1 | 2.28 | 0.55 to 4.12 | 1 | 1 |
+| 4 | 1.61 | 0.38 to 3.20 | 0.59 | 0.83 |
+| 8 | 1.68 | 0.36 to 2.98 | 0.58 | 0.79 |
 
 The four CPUs limit these numbers: 8 threads gain nothing over 4. Decoding frames in flight itself costs one thread 1.008 times the instructions (0.998 to 1.029 over the files) and no time.
 
@@ -336,6 +336,8 @@ The second round compiles the symbol decoder for each length of CDF array and ad
 - Decoding into the samples of frames nothing holds any more saves 2.5% of the instructions, most of them the clearing of new samples, but only 0.5% of the time. The number of page faults, counted for six streams in a Linux container, hardly fell, because the allocator still returned memory to the system between frames.
 
 The third round filters each run of an edge that shares one decision in one call of the deblocking kernel, 16 lines at once, instead of 4 lines a call: 0.960 times the instructions (0.76 to 1.00) and 0.975 of the time (0.80 to 1.05). Over the corpus a run is on average 25 lines long at the edges that allow the 16 sample filter, 14 at chroma edges that allow the 6 tap filter, 9 at luma edges that allow the 8 sample filter and 5 at the rest. The deblocking kernel went from 5.6% of the time to 3.5%.
+
+The fourth round keeps only the coefficients that are not 0, each with its position, from the loop that reads their levels to the inverse quantization: 0.984 times the instructions (0.95 to 1.00) and 0.963 of the time (0.86 to 1.05). Over the corpus 62% of the coefficients up to the last nonzero one are 0, and the loops over signs and dequantization went through them all, with a branch on each that is hard to predict. Dequantization also shifts by `dqDenom` instead of dividing. Pinned to one CPU, the decoder then takes 2.23 times FFmpeg's time at one thread.
 
 ## SIMD kernels
 
