@@ -16,6 +16,8 @@ mod avi;
 #[cfg(feature = "input-capture")]
 mod capture;
 #[cfg(feature = "transcode")]
+mod copied_video;
+#[cfg(feature = "transcode")]
 pub mod encode;
 mod ffv1;
 #[cfg(feature = "thumbnail")]
@@ -297,6 +299,8 @@ mono 48 kHz audio, alone.
 From MP4 to MP4 without audio or with AAC audio, an encode of the video
 also takes -ss before or after -i, with an output -t or -frames:v.
 Use -vn or -map a to select audio only. Audio encoding needs no video decoder.
+With -c:v copy they copy one MP4/MOV video stream to MP4 beside audio
+encoded to AAC, which may come from another MP4/MOV input.
 
 Builds with a decoder backend also write .png, .bmp, .yuv and .y4m video outputs:
   -f image2: one image, a %d or %0Nd sequence, or -update 1
@@ -507,28 +511,41 @@ fn run_command(
     .map_err(WriteFailure::from)?;
     let size = coreav_isobmff::Source::len(&mut file).map_err(WriteFailure::from)?;
     let name = probed.display().to_string();
-    let mut report = crate::ffprobe::probe(&mut file, size, &name, force)
+    let report = crate::ffprobe::probe(&mut file, size, &name, force)
         .map_err(probe_failure)?
         .report;
+    let mut reports = vec![report];
+    for path in &command.more_inputs {
+        let size = std::fs::metadata(path).map_err(io)?.len();
+        let mut source = FileSource::open(path).map_err(WriteFailure::from)?;
+        reports.push(
+            crate::ffprobe::probe(&mut source, size, path, None)
+                .map_err(probe_failure)?
+                .report,
+        );
+    }
+    #[cfg(feature = "native-h264-encoder")]
+    let copies_video = native.is_none();
+    #[cfg(all(feature = "transcode", not(feature = "native-h264-encoder")))]
+    let copies_video = true;
+    #[cfg(feature = "transcode")]
+    if copies_video
+        && list.is_none()
+        && capture.is_none()
+        && image_capture.is_none()
+        && let Some(job) = copied_video::plan(&command, &reports)?
+    {
+        return copied_video::write(&command, &reports, &job, strict_safe);
+    }
     if !command.more_inputs.is_empty() {
-        let mut reports = vec![report];
-        for path in &command.more_inputs {
-            let size = std::fs::metadata(path).map_err(io)?.len();
-            let mut source = FileSource::open(path).map_err(WriteFailure::from)?;
-            reports.push(
-                crate::ffprobe::probe(&mut source, size, path, None)
-                    .map_err(probe_failure)?
-                    .report,
-            );
-        }
         let Some(maps) = first_input_encode(&command, &reports)? else {
             let (job, corrected) =
                 plan_admitted(&reports, |reports| plan_inputs(&command, reports))?;
             return write(&command, &job, corrected.as_ref());
         };
         command.maps = maps;
-        report = reports.swap_remove(0);
     }
+    let report = reports.swap_remove(0);
     let (job, corrected) = plan_admitted(std::slice::from_ref(&report), |reports| {
         let report = reports.first().unwrap_or(&report);
         plan(&command, report, list.clone())
@@ -2332,6 +2349,7 @@ fn plan_inputs(command: &Command, reports: &[Report]) -> Result<Job, Refusal> {
         streams: mapped,
         left_out_covers: left_out_covers(first, &first_streams),
         options: RemuxInputsOptions {
+            movie_timescale: None,
             interleave_packets: compatibility,
             round_delays: false,
             rebuild_durations: compatibility,

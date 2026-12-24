@@ -663,13 +663,25 @@ pub(super) fn check_container(
 /// would hide them.
 const LAYOUT_BOXES: [&[u8; 4]; 6] = [b"st3d", b"sv3d", b"uuid", b"vexu", b"hfov", b"cmov"];
 
-/// Whether an MP4 file names one of [`LAYOUT_BOXES`] anywhere outside its
-/// media data, holds more there than a movie box may, or cannot be read.
-/// Matroska states the layout in the track.
+/// The Dolby Vision boxes, which the pinned `ffmpeg` writes for a copied
+/// stream with `-strict -2` alone.
+const DOLBY_VISION_BOXES: [&[u8; 4]; 5] = [b"dvcC", b"dvvC", b"dvwC", b"hvcE", b"avcE"];
+
+/// Whether `-strict -2` may change the copy of an H.264 stream of this MP4
+/// file, as [`may_name`] says.
+pub(super) fn strict_may_change_a_copy<S: Source>(source: &mut S) -> bool {
+    may_name(source, &[&LAYOUT_BOXES[..], &DOLBY_VISION_BOXES].concat())
+}
+
+/// Whether an MP4 file may name one of [`LAYOUT_BOXES`], as [`may_name`]
+/// says. Matroska states the layout in the track.
 fn may_be_spherical<S: Source>(source: &mut S, container: coreav_thumbnail::Container) -> bool {
-    if container != coreav_thumbnail::Container::Mp4 {
-        return false;
-    }
+    container == coreav_thumbnail::Container::Mp4 && may_name(source, &LAYOUT_BOXES)
+}
+
+/// Whether an MP4 file names one of `kinds` anywhere outside its media data,
+/// holds more there than a movie box may, or cannot be read.
+fn may_name<S: Source>(source: &mut S, kinds: &[&[u8; 4]]) -> bool {
     let mut plain = || -> Option<bool> {
         let len = source.len().ok()?;
         let mut left = coreav_isobmff::Limits::default().max_movie_bytes;
@@ -692,7 +704,7 @@ fn may_be_spherical<S: Source>(source: &mut S, container: coreav_thumbnail::Cont
             source.read_exact_at(at, &mut bytes).ok()?;
             if bytes
                 .windows(4)
-                .any(|word| LAYOUT_BOXES.iter().any(|kind| word == *kind))
+                .any(|word| kinds.iter().any(|kind| word == *kind))
             {
                 return Some(false);
             }
