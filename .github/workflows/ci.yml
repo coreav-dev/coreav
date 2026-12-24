@@ -2527,6 +2527,7 @@ jobs:
         env:
           PYTHONDONTWRITEBYTECODE: '1'
           AGAINST: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && format('{0}/base.json', runner.temp) || 'bench/guard/baseline.json' }}
+          LIMIT: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && '--limit bench/guard/baseline.json' || '' }}
         run: |
           set -o pipefail
           {
@@ -2534,7 +2535,7 @@ jobs:
               echo "### This change against its base commit"
             fi
             python3 -I scripts/bench_guard.py --coreav target/dist/coreav $DECODER \
-              --fixtures "$RUNNER_TEMP/fixtures" --baseline "$AGAINST" \
+              --fixtures "$RUNNER_TEMP/fixtures" --baseline "$AGAINST" $LIMIT \
               --write "$RUNNER_TEMP/counts.json" --profile-dir "$RUNNER_TEMP/guard-profiles/head"
           } | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Retain instruction attribution on failure

@@ -58,6 +58,7 @@ pub(super) fn plan(
     }
     if *encoder == AudioEncoder::Libmp3lame {
         options.audio_quality = None;
+        options.video_quality = false;
     }
     if options != Encoding::default() {
         return Err(Refusal::not_native(

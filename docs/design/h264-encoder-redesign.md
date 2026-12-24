@@ -331,7 +331,7 @@ B_8x8 adds 0.04% for 4% more wall time and is not built. Two B pictures still lo
 
 A run holds up to three B pictures, and how many follows from what the last coded B pictures cost.
 
-- After a group of a reference picture and the B pictures before it, the next run holds up to three B pictures when the group's B pictures averaged less than a tenth of the reference picture's bytes, and one otherwise. A group without B pictures leaves the choice as it was. The encoder's first run holds one.
+- After a group of a reference picture and the B pictures before it, the next run holds up to three B pictures when the group's B pictures averaged less than a tenth of the reference picture's bytes, and one otherwise. A group without B pictures leaves the choice as it was. The encoder's first run holds one. [Little change](#b-runs-while-little-changes) can make a run longer than this.
 - Bytes do not depend on the thread count, so neither does the choice. A failed call changes no choice.
 - The run no longer ends early from quarter-resolution costs: the comparison of a picture's cost from the last reference picture with its cost from the picture before it is removed, with the search that fed it.
 - `pic_order_cnt_lsb` has 5 bits, which keeps consecutive reference pictures, at most 8 apart in picture order count, below half of `MaxPicOrderCntLsb`. `max_num_reorder_frames` stays 1: B pictures are not reference pictures, so only the reference picture after them is decoded early.
@@ -561,6 +561,119 @@ This design in the other conditions, where the longer clips hold 300 pictures (6
 | 32 | longer | −5.26 | −6.95 | −9.31 | −4.34 | −1.38 | −5.45 |
 
 The V plane of A does not follow the others. It is nearly flat and codes at 53 to 64 dB, where its PSNR does not fall steadily with QP: main gives 53.3 dB at QP 28 and 56.9 dB at QP 34. At QP 22, 28, 34 and 40 its BD-rate is +12.2% at an interval of 250 with 60 pictures and +26.2% at 32 with 300, and it is a gain in the other two conditions. Over nine sets of QPs, shifted by up to 8, the first figure runs from −35% to +74% and the one at 250 with the longer clip from −27% to +81%; unrelated changes run from −26% to +43% and from −48% to +37% there. The medians are −2.7%, +0.7%, −1.0% and +10.8%, for 250 and then 32, each with 60 pictures and then the longer clip. Its PSNR averaged over equal bitrates rises slightly in all four conditions. The V plane of B, over the same nine sets of QPs, has a median of +0.6% on 60 pictures and gains on 300.
+
+### B runs while little changes
+
+A run also holds three B pictures when the picture four after the last reference picture changed little from it, whatever the last group's bytes say.
+
+- The byte rule of [adaptive B pictures](#adaptive-b-pictures) judges a run by the one before it, and on slow content it stays at one B picture: a P picture two pictures away costs so little that the B picture between cannot cost a tenth of it.
+- The change is the quarter-resolution cost of predicting the picture from the last reference picture, over the cost of predicting each macroblock from its mean. A macroblock counts the smaller of the two. The run holds three B pictures when the change is between 1/100 and 1/5.
+- Below 1/100 the byte rule decides. Such pictures cost almost nothing either way, but the run they leave behind sets where the next reference picture falls when motion starts.
+- The encoder decides only when the fourth picture arrives, so up to three pictures wait, as before. When two pictures in a row changed by more than 1/5, it stops waiting, and the byte rule decides at once. One such picture may be a flash and does not end the run.
+- When the fourth picture says no, one B picture and the reference picture after it are coded from the pictures held, and the vectors and changes of the others are found again from that reference picture.
+- The last pictures before an IDR picture or the end form one run of up to three B pictures.
+- A picture four ahead can cost more than one two ahead, up to a size limit on noise that changes gradually. A group with more than one B picture that passes a picture or macroblock limit is therefore coded again as shorter groups, whichever rule chose its length. In the middle of a sequence the call codes one B picture and the reference picture after it, and the others wait. Before an IDR picture, at the picture limit and in `finish` no later call can code the others, so the call codes two groups.
+- The reference picture of a shorter group can be the one that is too large: a noisy flash may fit as a B picture and not as a P picture. All the pictures held are then coded as one group after all, once more for size if needed, also when the change four pictures ahead had ruled that group out.
+- Noise close to the picture limit can still be refused with this rule and coded without it, or the other way round, because the two place their reference pictures differently. Of 120 random 1920x1080 sequences with single noisy pictures close to the limit, main codes 45 and refuses 75; this design refuses 1 of those 45 and codes 26 of those 75.
+- A failed call still changes no sequence state. The two groups are coded by a copy of the state that shares the reference pictures, and the copy replaces the state only when both groups succeed.
+- A group is not coded again as shorter ones when the bytes left for the whole stream are fewer than one picture limit for each of its pictures. The stream limit may then be what it passed, and shorter groups cost more in total.
+- Later pictures are predicted from other reference pictures than without this rule, so a stream can still hold a picture some bytes larger than before. A caller that sets a byte cap close to the size of its stream can therefore reach it sooner. `coreav` commands set no cap of their own: they use the encoder's 1,000,000 bytes per picture and the transcode path's 64 GiB for the whole stream.
+- The choice reads only source pictures and coded bytes, so it does not depend on the thread count.
+
+Ceiling counted first: a search that codes every arrangement of the next four pictures and keeps the best gains 2.37% at an IDR interval of 250 and 2.17% at 32 on the 60-picture inputs. It looks eight pictures ahead, so it is an estimate and not a bound.
+
+All 62 variants measured, weighted BD-rate against main, mean of A to E over three sets of QPs, percent. A change is a quarter-resolution cost over the intra cost, and the byte rule's threshold is 1/10 where none is given. The last four groups are versions of the encoder; the others were measured with fixed arrangements or test settings.
+
+| Variant | 250, 60 pictures | 250, longer | 32, 60 pictures | 32, longer | Largest loss of an input |
+|---|---:|---:|---:|---:|---|
+| *Fixed length* | | | | | |
+| No B pictures | +18.09 | +20.11 | +11.62 | +11.99 | C +67.96 |
+| One B picture | +5.01 | +7.50 | +2.78 | +3.65 | C +16.85 |
+| Two B pictures | +3.08 | +5.85 | +2.11 | +3.74 | B +10.09 |
+| Three B pictures | −0.78 | −0.16 | −0.06 | +0.01 | E +5.61 |
+| *Byte rule with another threshold (this encoder: 1/10)* | | | | | |
+| 1/3 | +0.44 | −0.96 | +0.82 | −0.03 | E +5.24 |
+| 1/5 | +0.14 | −0.63 | +0.43 | −0.12 | E +4.00 |
+| 1/7 | +0.13 | −0.09 | +0.29 | −0.19 | E +2.80 |
+| 1/14 | +0.70 | +1.09 | +0.38 | +0.54 | B +1.96 |
+| 1/20 | +1.83 | +2.70 | +0.96 | +1.58 | C +5.38 |
+| 1/30 | +2.79 | +4.27 | +1.70 | +2.51 | A +8.88 |
+| *Byte rule with a longer first run* | | | | | |
+| Three B pictures first in the stream | −0.04 | −0.27 | +0.01 | −0.10 | E +0.99 |
+| Three first after every IDR picture | −0.04 | −0.11 | −0.01 | +0.03 | E +1.74 |
+| Two first after every IDR picture | +0.31 | +0.47 | +0.38 | +0.89 | B +1.98 |
+| Three first after every IDR picture, 1/4 | −0.02 | −1.37 | +0.44 | −0.51 | E +5.61 |
+| The same, 1/7 | +0.02 | −0.39 | +0.29 | −0.16 | E +4.34 |
+| The same, 1/14 | +0.62 | +0.83 | +0.25 | +0.51 | C +2.16 |
+| *Quarter-resolution costs instead of the byte rule* | | | | | |
+| Decision tree of depth 2, fitted to the searched arrangement | −1.64 | −0.20 | −1.35 | −0.41 | D +6.62 |
+| The same, depth 3 | −1.63 | −0.67 | −1.27 | −0.76 | D +5.14 |
+| Three up to a change of 0.238, else none | −0.30 | +1.05 | −0.30 | +0.38 | D +10.35 |
+| Three up to 0.238, else one | −1.41 | −0.41 | −1.14 | −0.93 | D +3.88 |
+| Three up to 0.15, else none or one by the cost of a B picture | +2.28 | +2.51 | +0.79 | +0.92 | C +9.49 |
+| Three up to 0.2, else none or one by the cost of a B picture | −0.17 | +0.06 | −0.40 | −0.25 | D +7.86 |
+| Three up to 0.238, else none or one by the cost of a B picture | −1.23 | −0.20 | −1.06 | −0.45 | D +6.95 |
+| Three up to 0.3, else none or one by the cost of a B picture | −0.94 | −0.24 | −0.69 | −0.12 | D +5.86 |
+| Three up to 0.38, else none or one by the cost of a B picture | −0.65 | −1.24 | −0.05 | −0.29 | E +5.26 |
+| *Three B pictures up to a change four pictures ahead, else the byte rule* | | | | | |
+| Up to 0.05 | −0.05 | +0.06 | −0.18 | −0.31 | B +2.48 |
+| Up to 0.1 | −0.70 | −0.76 | −0.63 | −0.85 | B +2.60 |
+| Up to 0.15 | −1.47 | −1.16 | −1.10 | −1.01 | B +2.44 |
+| Up to 0.2 | −1.54 | −1.30 | −1.12 | −1.09 | B +2.15 |
+| Up to 0.238 | −1.62 | −1.30 | −1.14 | −1.01 | B +2.15 |
+| *The same with the change two pictures ahead* | | | | | |
+| Up to 0.03 | +0.10 | +1.80 | −0.05 | +0.86 | A +5.15 |
+| Up to 0.06 | −0.24 | +0.91 | −0.20 | +0.43 | B +4.14 |
+| Up to 0.1 | −0.34 | +0.77 | −0.25 | +0.39 | B +3.88 |
+| Up to 0.15 | −0.81 | +0.56 | −0.62 | +0.31 | B +3.84 |
+| *With one B picture above a second limit* | | | | | |
+| Three up to 0.15, one above 0.238 | −1.23 | −0.40 | −1.09 | −0.85 | D +3.78 |
+| Three up to 0.2, one above 0.4 | −1.40 | −1.19 | −1.12 | −1.01 | B +2.14 |
+| One above 0.238, byte rule at 1/5 | −0.24 | +0.73 | −0.33 | −0.28 | D +3.68 |
+| One above 0.3, byte rule at 1/5 | −0.08 | +0.84 | −0.15 | +0.09 | D +3.62 |
+| One above 0.238, byte rule at 1/3 | −0.67 | +0.10 | −0.49 | −0.51 | D +3.70 |
+| Three up to 0.1, one above 0.238, byte rule at 1/5 | −0.67 | −0.15 | −0.75 | −0.84 | D +3.68 |
+| Three up to 0.1, one above 0.3, byte rule at 1/3 | −0.41 | +0.05 | −0.47 | −0.36 | D +3.74 |
+| *Three B pictures between two limits four pictures ahead, else the byte rule* | | | | | |
+| 0.005 to 0.2 | −1.57 | −1.75 | −1.14 | −1.15 | D +0.22 |
+| 0.01 to 0.2 | −1.57 | −1.75 | −1.14 | −1.15 | D +0.22 |
+| 0.02 to 0.2 | −1.57 | −1.65 | −1.14 | −1.10 | B +0.40 |
+| 0.01 to 0.15 | −1.50 | −1.63 | −1.12 | −1.07 | D +0.19 |
+| 0.01 to 0.238 | −1.65 | −1.75 | −1.15 | −1.07 | E +0.19 |
+| *Decided at each picture, without waiting for the fourth* | | | | | |
+| 0 to 0.1 | −0.32 | +0.86 | −0.27 | +0.43 | B +3.88 |
+| 0 to 0.15 | −0.61 | +0.73 | −0.63 | +0.30 | B +3.83 |
+| 0 to 0.2 | −0.49 | +0.59 | −0.48 | +0.34 | B +2.96 |
+| 0 to 0.24 | −0.84 | +0.43 | −0.62 | +0.30 | B +2.88 |
+| 0.01 to 0.15 | −0.64 | +0.89 | −0.65 | +0.29 | B +4.60 |
+| 0.005 to 0.2 | −0.52 | +1.11 | −0.50 | +0.33 | B +5.57 |
+| 0.01 to 0.2 | −0.52 | +1.17 | −0.50 | +0.33 | B +5.90 |
+| 0.02 to 0.2 | −0.52 | +0.89 | −0.50 | +0.15 | B +4.46 |
+| *In the encoder, one large change ends the wait* | | | | | |
+| 0.01 to 0.15 | −0.72 | −1.02 | −0.67 | −0.73 | B +0.25 |
+| 0.01 to 0.2 | −0.68 | −0.87 | −0.66 | −0.56 | B +0.21 |
+| *In the encoder, one large change ends the wait only before the last picture of a group* | | | | | |
+| 0.01 to 0.15 | −0.77 | −1.18 | −0.67 | −0.83 | B +0.25 |
+| 0.01 to 0.2 | −0.74 | −1.23 | −0.61 | −0.84 | B +0.21 |
+| *The same, each macroblock counting the smaller of its inter and intra cost* | | | | | |
+| 0.01 to 0.15 | −1.55 | −1.60 | −0.67 | −0.94 | B +0.25 |
+| 0.01 to 0.2 | −1.55 | −1.74 | −0.64 | −0.99 | D +0.19 |
+| *The same, only two large changes in a row end the wait* | | | | | |
+| 0.01 to 0.15 | −1.63 | −1.61 | −1.21 | −1.07 | B +0.25 |
+| 0.01 to 0.2 (**this design**) | −1.65 | −1.74 | −1.19 | −1.12 | D +0.06 |
+
+This design at QP 22, 28, 34 and 40, where the longer clips hold 300 pictures (61 for C):
+
+| IDR interval | Pictures | A | B | C | D | E | Mean | Worst plane |
+|---:|---|---:|---:|---:|---:|---:|---:|---|
+| 250 | 60 | −5.98 | −0.01 | −1.47 | −0.05 | 0.00 | −1.50 | D Y +0.13 |
+| 250 | longer | −5.74 | −1.69 | −2.00 | −0.25 | 0.00 | −1.93 | none |
+| 32 | 60 | −3.82 | −0.01 | −1.80 | +0.07 | 0.00 | −1.11 | D Y +0.25 |
+| 32 | longer | −2.98 | −0.83 | −1.89 | −0.13 | 0.00 | −1.17 | none |
+
+The thresholds and the rule that two large changes in a row end the wait were chosen on these five inputs, from the variants above. Other video may gain less, and it can lose: nearly still synthetic bars with light noise cost 44 bytes more over 90 pictures for the same reconstruction, which is 2.7% at an interval of 250. E's streams do not change. At 250 on the longer clips the other two sets of QPs have planes that lose more than 0.5%: at QP 24, 30, 36 and 42 B loses 1.4% (Y), 2.7% (U) and 2.4% (V), and D's V 0.6%; at QP 20, 26, 32 and 38 A's V loses 2.7% and D's U 0.7%. Averaged over the three sets, no plane loses more than 0.2%.
+
+Against x264 medium with PSNR tuning at one thread, the weighted mean is +2.10% and +2.23% at 250 on two hosts, whose x264 streams differ, and +4.00% at 32, from +3.79% and +5.19% in the runs for the [rate weight](#rate-weight-for-every-picture-type). Wall time against main, the mean over the ten timing cells of the ratio of median times: 0.996 and 1.017 at one thread and 0.988 and 0.991 at default threads in two runs at 250, and 1.004 and 0.991 at 32. B takes 1 to 8% longer at one thread and 2 to 4% at default threads, most likely because its pictures cost little to code and more of them are copied and searched.
 
 ## Comparison basis
 

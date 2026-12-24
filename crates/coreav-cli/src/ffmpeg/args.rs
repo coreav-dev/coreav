@@ -411,7 +411,7 @@ enum Arity {
 }
 
 /// Options that may come anywhere and apply to the whole command.
-const GLOBAL: [(&str, Arity); 7] = [
+const GLOBAL: &[(&str, Arity)] = &[
     ("-y", Arity::Flag),
     ("-n", Arity::Flag),
     ("-hide_banner", Arity::Flag),
@@ -422,7 +422,7 @@ const GLOBAL: [(&str, Arity); 7] = [
 ];
 
 /// The encoder options native only with `-c:a libopus`.
-pub(super) const OPUS_OPTIONS: [&str; 7] = [
+pub(super) const OPUS_OPTIONS: &[&str] = &[
     "-vbr",
     "-application",
     "-frame_duration",
@@ -433,7 +433,7 @@ pub(super) const OPUS_OPTIONS: [&str; 7] = [
 ];
 
 /// Options that apply to the next file named, codec options aside.
-const PER_FILE: [(&str, Arity); 47] = [
+const PER_FILE: &[(&str, Arity)] = &[
     ("-vbr", Arity::Value),
     ("-application", Arity::Value),
     ("-frame_duration", Arity::Value),
@@ -474,6 +474,7 @@ const PER_FILE: [(&str, Arity); 47] = [
     ("-q:a", Arity::Value),
     ("-qscale:a", Arity::Value),
     ("-q:v", Arity::Value),
+    ("-q", Arity::Value),
     ("-preset", Arity::Value),
     ("-vf", Arity::Value),
     ("-filter:v", Arity::Value),
@@ -484,7 +485,7 @@ const PER_FILE: [(&str, Arity); 47] = [
 ];
 
 /// Options of `ffmpeg` that are refused, with the reason.
-const REFUSED: [(&str, &str); 21] = [
+const REFUSED: &[(&str, &str)] = &[
     ("-vf", "filtering needs a decoder and an encoder"),
     ("-af", "filtering needs a decoder and an encoder"),
     ("-filter", "filtering needs a decoder and an encoder"),
@@ -1217,7 +1218,7 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
             "-pix_fmt" => encoding.pixel_format = value,
             "-b:a" => encoding.audio_bitrate = value,
             "-q:a" | "-qscale:a" => encoding.audio_quality = value,
-            "-q:v" => {
+            "-q:v" | "-q" => {
                 if !text.parse::<f64>().is_ok_and(f64::is_finite) {
                     return Err(not_native(
                         option,
@@ -1226,7 +1227,11 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
                     ));
                 }
                 encoding.video_quality = true;
-                continue;
+                // Without a stream type it is the audio's quality too.
+                if option == "-q:v" {
+                    continue;
+                }
+                encoding.audio_quality = value;
             }
             "-fps_mode" | "-vsync" => {
                 if !matches!(text, "passthrough") && !(option == "-vsync" && text == "0") {
@@ -1255,7 +1260,7 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
             encoders.push(option);
             continue;
         }
-        if matches!(option, "-b:a" | "-q:a" | "-qscale:a") {
+        if matches!(option, "-b:a" | "-q:a" | "-qscale:a" | "-q") {
             audio_encoders.push(option);
             continue;
         }
@@ -2338,6 +2343,7 @@ mod tests {
             ("-profile:a aac_low", "-profile:a", None),
             ("-aac_coder twoloop", "-aac_coder", None),
             ("-q:a 2", "-q:a", None),
+            ("-q 2", "-q", None),
             ("-vbr 3", "-vbr", None),
             ("-af volume=2", "-af", None),
             ("-strict 1", "-strict", Some("1")),
