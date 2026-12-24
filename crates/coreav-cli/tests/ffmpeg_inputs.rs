@@ -314,8 +314,7 @@ fn several_inputs_refuse_what_would_differ() {
         &COPY,
         "chapters with several inputs",
     );
-    // B-frames stored without an edit list, which only the order of the
-    // packets depends on.
+    // FFmpeg moves the decode times back before it orders the packets.
     let negative = ["-bf", "2", "-movflags", "negative_cts_offsets"];
     let negative = [&negative[..], &["-use_editlist", "0"]].concat();
     inputs.make("negative.mp4", &["160x96"], &["2"], &negative);
