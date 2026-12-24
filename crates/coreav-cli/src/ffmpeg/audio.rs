@@ -41,7 +41,7 @@ pub(super) fn plan(
         (command.muxer, encoder),
         (Muxer::Mp4, AudioEncoder::Aac | AudioEncoder::Libopus)
             | (Muxer::Ipod, AudioEncoder::Aac)
-            | (Muxer::Mp3, AudioEncoder::Libmp3lame)
+            | (Muxer::Mp3 | Muxer::Mp4, AudioEncoder::Libmp3lame)
             | (
                 Muxer::Ogg | Muxer::Opus | Muxer::Matroska | Muxer::MatroskaAudio | Muxer::Webm,
                 AudioEncoder::Libopus
@@ -92,6 +92,9 @@ pub(super) fn plan(
         ));
     }
     super::audio_source(*encoder, stream)?;
+    if command.muxer == Muxer::Mp4 && *encoder == AudioEncoder::Libmp3lame {
+        super::mp3_in_mp4(stream)?;
+    }
     Ok(Job::AudioEncode {
         stream: *index,
         encoder: *encoder,
@@ -175,21 +178,7 @@ pub(super) fn write(
     };
     let mp3 = coreav_transcode::mp3::Mp3Audio {
         stream: Some(stream),
-        mode: match command.encoding.audio_quality.as_deref() {
-            Some(text) => coreav_transcode::mp3::Mode::Quality(
-                text.parse::<f32>()
-                    .ok()
-                    .filter(|q| q.is_finite() && (0.0..=9.0).contains(q))
-                    .ok_or_else(|| {
-                        Refusal::NotNative(crate::fallback::NotNative::option(
-                            "-q:a",
-                            Some(text),
-                            "an MP3 quality outside the native numeric range 0 to 9",
-                        ))
-                    })?,
-            ),
-            None => coreav_transcode::mp3::Mode::Constant(bitrate),
-        },
+        mode: super::encode::mp3_mode(command.encoding.audio_quality.as_deref(), bitrate)?,
     };
     let encode = match encoder {
         AudioEncoder::Libopus => Encode::Opus(&opus),
