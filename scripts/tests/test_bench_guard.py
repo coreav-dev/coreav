@@ -90,6 +90,21 @@ class StoredLimit(unittest.TestCase):
         moved = self.counts(c18=1_055_000, startup=45_000)
         self.assertEqual(bench_guard.crossings(moved, self.counts(), self.LIMIT), [])
 
+    def test_a_url_case_names_the_limit_it_is_held_to(self):
+        for name, sha256, received, allowed in (
+                ("url-clip", "a", 1_030_000, "requests +0, rounds +0, bytes +2.0%"),
+                ("url-clip", "b", 1_110_000, "requests +1, rounds +1, bytes +10.0%"),
+                ("url-extract-audio", "a", 1_030_000, "requests +0, rounds +4, bytes +2.0%")):
+            with self.subTest(name=name, sha256=sha256):
+                head, base, limit = (dict(counts, url_cases={name: counts["url_cases"]["url-clip"]})
+                                     for counts in (self.counts(received=received), self.counts(received=1_015_000),
+                                                    self.LIMIT))
+                head["url_cases"][name]["sha256"] = base["url_cases"][name]["sha256"] = sha256
+                error, = bench_guard.crossings(head, base, limit)
+                self.assertTrue(error.endswith(f"(allowed above it: {allowed})"), error)
+                self.assertIn(f"{received:,} bytes with this change", error)
+                self.assertIn("1,015,000 bytes at the base commit", error)
+
     def test_a_case_the_base_commit_cannot_run_is_held_to_the_limit(self):
         base = self.counts()
         del base["cases"]["ffmpeg-C18-clip-input"]

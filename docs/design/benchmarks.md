@@ -98,15 +98,14 @@ The guard is the `bench-guard` job of `.github/workflows/ci.yml`, run by
   so nothing more is built or run. The base is built in its own target
   directory, seeded with the restored dependencies (a shared one would let
   cargo take the base's build for the head's: their crates have the same
-  relative paths). The
-  base's and the head's builds run side by side, since each ends in one
-  long single-threaded link (fat LTO, one codegen unit), and
+  relative paths). The base's and the head's builds run side by side, since
+  each ends in one long single-threaded link (fat LTO, one codegen unit), and
   the job fails if two builds of different code give the same binary,
   unless cargo compiled the head's binary from the head's sources (a
   change that does not reach the native binary, such as code for another
-  target or feature). A
-  case the base commit cannot run (a new command) is shown without a
-  comparison.
+  target or feature). A case the base
+  commit cannot run (a new command) is shown without a comparison with the base; if the stored baseline has the case, it is still
+  held to that limit.
 
 - **Cases that need a decoder** (`thumbnail`, `transcode`): the shipped build has no
   decoder backend, so these run on a second `dist` build with the FFmpeg

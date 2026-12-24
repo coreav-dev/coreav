@@ -604,15 +604,22 @@ def url_counts(coreav, args, server):
     return {**counts, "bytes": sum(s["bytes_received"] for s in stats)}, None
 
 
+def url_allowance(name, same_bytes):
+    """The requests, the rounds and the share of bytes a URL case may have
+    above its baseline."""
+    slack = 0 if same_bytes else URL_SLACK
+    share = URL_BYTES_TOLERANCE if same_bytes else URL_BYTES_TOLERANCE_OTHER
+    return slack, max(slack, URL_ROUNDS_SLACK.get(name, 0)), share
+
+
 def compare_url(name, got, before, same_bytes, failed):
     """The URL case's change against the baseline's and its status."""
-    slack = 0 if same_bytes else URL_SLACK
-    tolerance = URL_BYTES_TOLERANCE if same_bytes else URL_BYTES_TOLERANCE_OTHER
+    requests, rounds, tolerance = url_allowance(name, same_bytes)
     more_requests = got["requests"] - before["requests"]
     more_rounds = got["rounds"] - before.get("rounds", got["rounds"])
     more_bytes = got["bytes"] / max(1, before["bytes"]) - 1
     change = f"{more_requests:+d} requests, {more_rounds:+d} rounds, {more_bytes:+.1%} bytes"
-    if more_requests > slack or more_rounds > max(slack, URL_ROUNDS_SLACK.get(name, 0)) or more_bytes > tolerance:
+    if more_requests > requests or more_rounds > rounds or more_bytes > tolerance:
         failed.append(name)
         return change, "MORE requests, rounds or bytes"
     if more_requests < 0 or more_rounds < 0 or more_bytes < -tolerance:
@@ -727,13 +734,22 @@ def described(counts, name):
     return "no count"
 
 
+def allowance(counts, limit, name):
+    """What the case `name` may have above the stored baseline, in words."""
+    if name in counts["url_cases"]:
+        same_bytes = limit["url_cases"][name]["sha256"] == counts["url_cases"][name]["sha256"]
+        requests, rounds, share = url_allowance(name, same_bytes)
+        return f"requests +{requests}, rounds +{rounds}, bytes +{share:.1%}"
+    return f"instructions +{limit['tolerance']:.1%}"
+
+
 def crossings(counts, base, limit):
     """An error for each case that is beyond the stored baseline `limit` in
     `counts` and not in the base commit's counts `base`."""
     already = beyond(base, limit)
     return [f"{name} goes over the limit main is held to: {described(counts, name)} with this change, "
             f"{described(base, name)} at the base commit, {described(limit, name)} in the stored baseline "
-            f"(tolerance {limit['tolerance']:.1%})"
+            f"(allowed above it: {allowance(counts, limit, name)})"
             for name in beyond(counts, limit) if name not in already]
 
 
