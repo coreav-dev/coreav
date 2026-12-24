@@ -174,6 +174,35 @@ fn opus_alone_in_webm_and_matroska_matches_the_oracle() {
     }
 }
 
+/// Matroska tag names are upper case, so a track's language can arrive as a
+/// `LANGUAGE` tag, which takes the place of its Language element.
+#[test]
+fn a_language_tag_in_capitals_is_the_stream_language() {
+    let fixture = fixture("capitals");
+    let dir = &fixture.0;
+    for (value, native) in [("deu", true), ("und", true), ("DEU", false), ("de", false)] {
+        let tag = format!("LXNGUAGE={value}");
+        let copy = ["-i", "in.mkv", "-c", "copy", "-metadata:s:a:0", &tag];
+        oracle(
+            dir,
+            &[&copy[..], &["-write_crc32", "0", "tag.mkv"]].concat(),
+        );
+        let mut data = std::fs::read(dir.join("tag.mkv")).unwrap();
+        let at = data.windows(8).position(|w| w == b"LXNGUAGE").unwrap();
+        data[at + 1] = b'A';
+        std::fs::write(dir.join("tag.mkv"), data).unwrap();
+        let args = ["-i", "tag.mkv"];
+        if native {
+            let read = compare(dir, &args, "webm");
+            let language = &read["streams"][0]["tags"]["language"];
+            assert_eq!(language.as_str(), (value != "und").then_some(value));
+        } else {
+            let run = coreav(dir, &[&args[..], &["out.webm"]].concat());
+            assert_eq!(run.status.code(), Some(4), "{value}: {run:?}");
+        }
+    }
+}
+
 /// 658 samples after the 312 of pre-skip leave 10 in the last packet, less
 /// than half a millisecond; 648 fill it.
 #[test]

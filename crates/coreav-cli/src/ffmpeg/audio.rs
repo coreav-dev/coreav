@@ -115,7 +115,7 @@ fn has_tag_languages(report: &Report, stream: &Stream) -> bool {
     };
     report.format_tags.iter().chain(&stream.tags).any(suffixed)
         || stream.tags.iter().any(|(key, value)| {
-            key == "language"
+            key.eq_ignore_ascii_case("language")
                 && (value.len() != 3 || !value.bytes().all(|b| b.is_ascii_lowercase()))
         })
 }

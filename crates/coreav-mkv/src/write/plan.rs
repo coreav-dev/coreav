@@ -193,7 +193,7 @@ pub fn plan_with_metadata<'a>(
         duration,
         metadata.title.as_deref(),
     )?;
-    let tags = tags(tracks.len(), metadata)?;
+    let tags = tags(tracks.len(), metadata, limits.max_element_bytes)?;
     let tracks_bytes = track_entries(tracks, limits.max_element_bytes)?;
     if info.len() as u64 > limits.max_element_bytes
         || tracks_bytes.len() as u64 > limits.max_retained_bytes
@@ -446,7 +446,7 @@ fn track_entries(tracks: &[Track], max_element_bytes: u64) -> Result<Vec<u8>, Er
     element(ids::TRACKS, &entries)
 }
 
-fn tags(tracks: usize, metadata: &Metadata) -> Result<Vec<u8>, Error> {
+fn tags(tracks: usize, metadata: &Metadata, max_element_bytes: u64) -> Result<Vec<u8>, Error> {
     let mut data = Vec::new();
     for target in std::iter::once(None).chain((0..tracks).map(Some)) {
         let mut simple = Vec::new();
@@ -464,6 +464,9 @@ fn tags(tracks: usize, metadata: &Metadata) -> Result<Vec<u8>, Error> {
         };
         let mut tag = element(ids::TARGETS, &uid)?;
         tag.extend(simple);
+        if tag.len() as u64 > max_element_bytes {
+            return Err(limit(LimitKind::ElementBytes));
+        }
         data.extend(element(ids::TAG, &tag)?);
     }
     if data.is_empty() {
