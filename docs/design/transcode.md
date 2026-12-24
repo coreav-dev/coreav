@@ -1368,7 +1368,9 @@ too. An encoded output then has no padding in it that was the source's.
   section 4.3.4). FFmpeg keeps the padding. So does CoreAV's PCM output of an
   Opus source, raw or in MP4, when no edit list ends earlier: that decode is
   qualified for complete packets
-  ([opus-pcm-eligibility.md](opus-pcm-eligibility.md)).
+  ([opus-pcm-eligibility.md](opus-pcm-eligibility.md)). PCM in AVI does not
+  take that decode, so it ends where the last sample's duration does, up to a
+  packet before FFmpeg's.
 - **FLAC.** A sample's duration is its frame's block size, and FLAC has no
   padding (FLAC in ISOBMFF section 3.3.4). A shorter one contradicts the
   frame, which stays whole, as in FFmpeg.
@@ -1377,7 +1379,10 @@ too. An encoded output then has no padding in it that was the source's.
   sample the duration of one frame, whatever it holds. Such a duration does
   not describe the frames, so all of them stay whole when it would leave out a
   whole frame, and when the sample's time is more than a tick from where its
-  frames start. They also stay when one of them is damaged.
+  frames start. They also stay when one of them is damaged. A sample with more
+  than `max_decode_errors` damaged frames, such as thousands of bare frame
+  headers, fails every encode with exit status 1. FFmpeg can still write a
+  file from most of them.
 - **Nothing left.** An edit list can start after the last packet's declared
   end but inside its samples, and an Opus file can be declared shorter than
   its pre-skip. To end the packet would leave no audio, so it stays whole, as
