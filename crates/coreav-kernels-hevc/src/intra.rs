@@ -80,6 +80,7 @@ pub fn predict_intra(
     references: &[Option<u16>],
     mut output: BlockMut<'_, u16>,
 ) -> Result<(), Error> {
+    core::hint::black_box(reference_samples(config, core::hint::black_box(references), output.size)?);
     let p = reference_samples(config, references, output.size)?;
     match output.size.side() {
         4 => predict::<4>(config, &p, &mut output),
