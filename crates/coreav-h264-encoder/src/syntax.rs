@@ -142,6 +142,9 @@ pub(crate) struct Slice {
     /// The picture's position in output order since its IDR picture.
     pub(crate) order: u32,
     pub(crate) qp: u8,
+    /// Not part of the header: the slice's intra macroblocks are decided for
+    /// size.
+    pub(crate) compact: bool,
 }
 
 impl Slice {
