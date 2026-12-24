@@ -1045,19 +1045,8 @@ Two results differ from FFmpeg's:
   libopus decodes the next packet as the stream's first, but FFmpeg's own
   decoder does not.
 - **The length of an MP4 source.** It is what the sample durations and the
-  edit list declare (ISO/IEC 14496-12 8.6.1.2 and 8.6.6). FFmpeg gives the
-  same for most files, a short last AAC or MP3 packet without an edit list
-  included. It encodes the last packet whole, up to a packet more, when the
-  file is fragmented, when the packet is Opus without an edit list, and when
-  the media edit follows an empty edit. When the media timescale cannot
-  state a whole packet (1,024 samples at 48 kHz in milliseconds), a last
-  duration less than a tick short of one is taken as a whole packet, rounded.
-  A last MP4 sample that is not one whole MP3 frame is refused, because its
-  duration then does not say which frame to cut.
-
-`Options::trim_last_packet` cuts the last packet for this output and for Opus
-alone in WebM and Matroska. Opus in MP4 still takes the whole packet when no
-edit list ends inside it.
+  edit list declare, as in every output ("The length of an MP4 source"
+  below).
 
 `ffmpeg_ogg` compares complete files with the pinned FFmpeg: headers,
 comments, page flags and granule positions, packet counts and every
@@ -1363,6 +1352,52 @@ before it. CoreAV's edit presents the N samples encoded. A frame decodes to
 1,152 or 576 samples, so CoreAV keeps that distance between samples
 (ISO/IEC 14496-12 8.6.1.2).
 
+### The length of an MP4 source
+
+An audio output of an MP4 source has the samples that the sample durations
+and the edit list declare (ISO/IEC 14496-12 8.6.1.2 and 8.6.6). A last packet
+that lasts less than it decodes to ends early (`Options::trim_last_packet`),
+as the encoder that wrote it asked, whether or not an edit list ends there
+too. An encoded output then has no padding in it that was the source's.
+
+- **AAC and MP3.** FFmpeg gives the same length for most files. It encodes the
+  last packet whole, up to a packet more, when the file is fragmented and when
+  the media edit follows an empty edit. AAC in Matroska has no trimmed end in
+  FFmpeg's file; CoreAV writes one.
+- **Opus.** The last sample's duration excludes the padding (Opus in ISOBMFF
+  section 4.3.4). FFmpeg keeps the padding. So does CoreAV's PCM output of an
+  Opus source, raw or in MP4, when no edit list ends earlier: that decode is
+  qualified for complete packets
+  ([opus-pcm-eligibility.md](opus-pcm-eligibility.md)). PCM in AVI does not
+  take that decode, so it ends where the last sample's duration does, up to a
+  packet before FFmpeg's.
+- **FLAC.** A sample's duration is its frame's block size, and FLAC has no
+  padding (FLAC in ISOBMFF section 3.3.4). A shorter one contradicts the
+  frame, which stays whole, as in FFmpeg.
+- **Several MP3 frames in the last sample.** The duration counts from the
+  sample's first frame and can only end the last one. Some files give every
+  sample the duration of one frame, whatever it holds. Such a duration does
+  not describe the frames, so all of them stay whole when it would leave out a
+  whole frame, and when the sample's time is more than a tick from where its
+  frames start. They also stay when one of them is damaged. A sample with more
+  than `max_decode_errors` damaged frames, such as thousands of bare frame
+  headers, fails every encode with exit status 1. FFmpeg can still write a
+  file from most of them.
+- **Nothing left.** An edit list can start after the last packet's declared
+  end but inside its samples, and an Opus file can be declared shorter than
+  its pre-skip. To end the packet would leave no audio, so it stays whole, as
+  in FFmpeg.
+- **Coarse timescales.** When the media timescale cannot state a whole packet
+  (1,024 samples at 48 kHz in milliseconds), a last duration less than a tick
+  short of one is taken as a whole packet, rounded. A shorter one counts from
+  the samples decoded before it, not from its rounded time, so the output can
+  end a fraction of a tick from the declared end. FFmpeg does the same.
+- **A last duration of 0.** The packet stays whole, as in FFmpeg. Writers that
+  do not know the last duration write 0, and to follow it would drop audio.
+
+`coreav decode-audio` writes every sample of the last packet, unless an edit
+list ends inside it.
+
 ### PCM in MP4
 
 `-c:a pcm_s16le` writes the one selected audio stream as signed 16-bit
@@ -1551,8 +1586,9 @@ starts, and whose audio, when selected, is encoded as AAC from a
 presentation that starts at zero with no empty edits. Both limits together,
 `-ss` in both places, `-to`, an input `-t`, copied audio or another audio
 encoder, `-fps_mode passthrough`, and a seek or limit that leaves no video
-frame or no audio sample (FFmpeg leaves the track out or empty) still refuse
-(exit status 4) and reach fallback.
+frame still refuse (exit status 4) and reach fallback. When it leaves no
+audio, by a seek past the audio's end or by one video frame shorter than an
+AAC frame, the output has no audio track, as from FFmpeg.
 
 On audio encode routes, output `-ar` and `-ac` may explicitly repeat the
 selected source audio's sample rate and channel count. Validation uses the
@@ -1596,7 +1632,7 @@ explicit AAC, and default libx264 can use only the x264 program.
 | `-vf`, `-filter:v` `crop=W:H:X:Y` | one literal even-aligned rectangle on planar 8-bit 4:2:0 frames, preserving source SAR; no scale beside it ([plan](transcode-literal-crop.md)) |
 | `-s WxH` after the input | `--scale W:H` |
 | `-pix_fmt yuv420p` | the encoder's input must be 8-bit 4:2:0 (`TranscodeOptions::pixel_format`); frames are not converted, so a source decoded to another format is refused before the encoder starts (FFmpeg converts it) |
-| `-strict -2`, `-strict experimental` after the input | nothing, when every selected stream is encoded with libx264, aac, libmp3lame or libopus: the pinned FFmpeg writes the same file without it. Refused where FFmpeg's output changes or is not known to stay the same: a copied stream, another encoder, and a video that is or may be stereo or spherical, whose layout FFmpeg then writes to MP4. That is a source with stream side data or a clean aperture; an MP4 file with the name of an `st3d`, `sv3d`, `uuid`, `vexu`, `hfov` or `cmov` box anywhere outside its media data, or with more than 16 MiB there (FFmpeg reads the first five at any level of the file); an H.264 stream with a frame packing SEI message, a unit type outside 1 to 13, a start code inside a unit (FFmpeg reads another unit after it), another unit than parameter sets in its configuration, or packets that add up to more than the file; and a codec other than H.264, VP8, VP9 and AV1. Other levels are refused |
+| `-strict -2`, `-strict experimental` after the input | nothing, when every selected stream is encoded with libx264, aac, libmp3lame or libopus: the pinned FFmpeg writes the same file without it. Refused where FFmpeg's output changes or is not known to stay the same: a copied stream, another encoder, and a video that is or may be stereo or spherical, whose layout FFmpeg then writes to MP4. That is a source with stream side data or a clean aperture; an MP4 file with the name of an `st3d`, `sv3d`, `uuid`, `vexu`, `hfov` or `cmov` box anywhere outside its media data, or with more than 16 MiB there (FFmpeg reads the first five at any level of the file); an H.264 stream with a frame packing SEI message, a unit type outside 1 to 13, a start code inside a unit (FFmpeg reads another unit after it), another unit than parameter sets in its configuration, or packets that add up to more than the file; and a codec other than H.264, VP8, VP9 and AV1. Copied H.264 video beside encoded AAC has its own rule ([copied-video-aac-fallback.md](copied-video-aac-fallback.md)). Other levels are refused |
 | `-movflags +faststart`, `faststart` | nothing: the movie box is always first |
 | `-f mp4`, an output named `.mp4` | the output container |
 | `-noautorotate` before the input | rotation kept as metadata, which this pipeline always does |

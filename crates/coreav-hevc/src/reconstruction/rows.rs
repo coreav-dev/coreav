@@ -1,5 +1,5 @@
 use super::{Cell, Frame, Motion, ReferenceState, RetainedPicture};
-use crate::{Error, Result};
+use crate::{Error, PictureInfo, Result, dpb::ReferenceIdentity};
 use std::sync::RwLockReadGuard;
 
 mod store;
@@ -19,6 +19,32 @@ pub(crate) struct ReferenceRead<'a> {
 enum ReadPicture<'a> {
     Complete(&'a RetainedPicture),
     Building(RwLockReadGuard<'a, Option<RetainedPicture>>),
+}
+
+/// A reference picture that has been looked up. It holds no lock, so it can be kept while
+/// other references are read.
+#[derive(Clone, Copy)]
+pub(crate) enum Reference<'a> {
+    Complete(&'a RetainedPicture),
+    Building(&'a RowStore, ReferenceIdentity),
+}
+
+impl<'a> Reference<'a> {
+    pub(crate) fn info(self) -> Result<PictureInfo> {
+        match self {
+            Self::Complete(picture) => Ok(picture.info),
+            Self::Building(rows, identity) => rows.info(identity, rows.generation()),
+        }
+    }
+
+    /// Waits until the rows in `support` are ready, and keeps them readable while the result
+    /// lives.
+    pub(crate) fn read(self, support: ReadSupport) -> Result<ReferenceRead<'a>> {
+        match self {
+            Self::Complete(picture) => Ok(ReferenceRead::new(picture, support)),
+            Self::Building(rows, identity) => rows.read(identity, rows.generation(), support),
+        }
+    }
 }
 
 pub(super) struct MotionProbe<'a> {

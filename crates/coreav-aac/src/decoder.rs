@@ -74,6 +74,62 @@ struct Cce {
     gains: Vec<[[f32; MAX_BANDS]; 8]>,
 }
 
+/// The overlaps of a stream's coupling channels, by their order in a frame:
+/// the state after a frame that can come from frames long before it.
+#[derive(Clone)]
+pub struct CouplingOverlaps {
+    /// The overlaps set so far, of one frame length; the others are silent.
+    overlaps: Vec<Overlap>,
+    /// The channels, a bit each, whose overlap is that of a decode from the
+    /// start of the stream. The overlap of any other is silent here.
+    known: u16,
+}
+
+impl Default for CouplingOverlaps {
+    /// The state at the start of a stream.
+    fn default() -> Self {
+        Self {
+            overlaps: Vec::new(),
+            known: u16::MAX,
+        }
+    }
+}
+
+impl CouplingOverlaps {
+    /// Takes the overlaps it does not know from `before`, the state after
+    /// the frames before the ones it knows. Overlaps of another frame length
+    /// are an error and change nothing.
+    pub fn take_over(&mut self, before: &Self) -> Result<(), Error> {
+        if let Some(own) = self.overlaps.first() {
+            before.check(own.frame_length())?;
+        }
+        for (i, overlap) in before.overlaps.iter().enumerate() {
+            if self.overlaps.len() <= i {
+                let mut silent = overlap.clone();
+                silent.reset();
+                self.overlaps.push(silent);
+            }
+            if before.known & !self.known & 1 << i != 0
+                && let Some(own) = self.overlaps.get_mut(i)
+            {
+                own.clone_from(overlap);
+            }
+        }
+        self.known |= before.known;
+        Ok(())
+    }
+
+    /// Fails if there are overlaps of another length than `frame`.
+    fn check(&self, frame: usize) -> Result<(), Error> {
+        match self.overlaps.first() {
+            Some(overlap) if overlap.frame_length() != frame => {
+                Err(Error::Invalid("coupling overlaps of another frame length"))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 /// An AAC LC decoder for one stream.
 #[derive(Clone)]
 pub struct Decoder {
@@ -85,10 +141,7 @@ pub struct Decoder {
     channels: Vec<Box<Channel>>,
     overlaps: Vec<Overlap>,
     cces: Vec<Cce>,
-    cce_overlaps: Vec<Overlap>,
-    /// The coupling channels, a bit each by their order in a frame, whose
-    /// overlap is that of a decode from the start of the stream.
-    known: u16,
+    coupling: CouplingOverlaps,
     /// The ones the last frame set.
     set: u16,
     filterbank: Filterbank,
@@ -117,8 +170,7 @@ impl Decoder {
             channels: (0..channels).map(|_| Box::default()).collect(),
             overlaps: (0..channels).map(|_| Overlap::new(frame)).collect(),
             cces: Vec::new(),
-            cce_overlaps: Vec::new(),
-            known: u16::MAX,
+            coupling: CouplingOverlaps::default(),
             set: u16::MAX,
             filterbank: Filterbank::new(frame),
             targets: Vec::new(),
@@ -151,20 +203,37 @@ impl Decoder {
     /// Forgets the frames before: the overlap is silence and the window
     /// shape the sine, as at the start of a stream.
     pub fn reset(&mut self) {
-        for overlap in self.overlaps.iter_mut().chain(self.cce_overlaps.iter_mut()) {
+        let coupling = self.coupling.overlaps.iter_mut();
+        for overlap in self.overlaps.iter_mut().chain(coupling) {
             overlap.reset();
         }
-        self.known = u16::MAX;
+        self.coupling.known = u16::MAX;
         self.set = u16::MAX;
     }
 
-    /// Says that frames before the last one were not decoded. That one set
-    /// all the state the next takes from it, except the overlap of coupling
-    /// channels it did not have, which is the one of the last frame that
-    /// had them. A frame that needs such an overlap is then
-    /// [`Error::PassedOver`] and changes nothing.
+    /// Says that frames before the last one, the only one decoded since
+    /// [`Decoder::reset`], were not decoded. That one set all the state the
+    /// next takes from it, except the overlap of coupling channels it did not
+    /// have, which is the one of the last frame that had them. A frame that
+    /// needs such an overlap is then [`Error::PassedOver`] and changes
+    /// nothing.
     pub fn pass_over(&mut self) {
-        self.known = self.set;
+        self.coupling.known = self.set;
+    }
+
+    /// The overlaps of the coupling channels, for a decoder of the frames
+    /// after ([`Decoder::take_over`]).
+    pub fn coupling(&self) -> &CouplingOverlaps {
+        &self.coupling
+    }
+
+    /// Takes the overlaps this decoder does not know ([`Decoder::pass_over`])
+    /// from `before`, as the frames passed over left them. Overlaps of
+    /// another frame length than [`Config::frame_length`] are an error and
+    /// change nothing.
+    pub fn take_over(&mut self, before: &CouplingOverlaps) -> Result<(), Error> {
+        before.check(self.config.frame_length())?;
+        self.coupling.take_over(before)
     }
 
     /// Sets the stream position of the next packet decoded (0 for the
@@ -284,7 +353,9 @@ impl Decoder {
                     }
                     if self.cces.len() <= cce {
                         self.cces.push(Cce::default());
-                        self.cce_overlaps.push(Overlap::new(frame));
+                    }
+                    if self.coupling.overlaps.len() <= cce {
+                        self.coupling.overlaps.push(Overlap::new(frame));
                     }
                     let Some(element) = self.cces.get_mut(cce) else {
                         return Err(Error::Invalid("coupling channel"));
@@ -353,10 +424,10 @@ impl Decoder {
             .enumerate()
             .filter(|(_, element)| element.independent)
             .fold(0u16, |set, (i, _)| set | 1 << i);
-        if independent & !self.known != 0 {
+        if independent & !self.coupling.known != 0 {
             return Err(Error::PassedOver);
         }
-        self.known |= independent;
+        self.coupling.known |= independent;
         self.set = independent;
         for (c, (channel, overlap)) in self
             .channels
@@ -370,7 +441,7 @@ impl Decoder {
             self.filterbank
                 .synthesize(&channel.info, &channel.spec, overlap, dst);
         }
-        for (element, overlap) in cces.iter().zip(self.cce_overlaps.iter_mut()) {
+        for (element, overlap) in cces.iter().zip(self.coupling.overlaps.iter_mut()) {
             if !element.independent {
                 continue;
             }

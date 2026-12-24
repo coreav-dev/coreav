@@ -1,11 +1,12 @@
 #[cfg(test)]
 use super::RetainedPicture;
-use super::{Cell, Motion, MotionReference, ReferenceState, syntax};
+use super::{Cell, Motion, MotionReference, Reference, ReferenceState, syntax};
 use crate::{
     Error, Result,
     dpb::{ReferenceIdentity, References},
     slice::InterSlice,
 };
+use core::cell::OnceCell;
 use coreav_kernels_hevc::{self as kernels, MotionVector};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,11 +140,22 @@ pub(super) struct ResolvedList {
 }
 
 /// The reference lists of a slice.
-pub(super) struct Lists {
+pub(super) struct Lists<'i> {
     entries: [[Option<u8>; 15]; 2],
     active: [u8; 2],
     /// The highest picture order count in either list.
     latest: i32,
+    /// Pictures looked up so far, by catalog entry.
+    pictures: [OnceCell<Found<'i>>; 16],
+}
+
+#[derive(Clone, Copy)]
+struct Found<'i> {
+    picture: Reference<'i>,
+    /// Whether it has the size and bit depth of the current picture.
+    same_format: bool,
+    #[cfg(hevc_thread_diagnostics)]
+    ctb_log2: u32,
 }
 
 fn identity(references: &References, entry: u8) -> Result<ReferenceIdentity> {
@@ -185,7 +197,7 @@ pub(crate) fn diagnostic_active_references(
     Ok(selected)
 }
 
-impl Lists {
+impl<'i> Lists<'i> {
     fn new(references: &References, inter: &InterSlice, kind: u32) -> Result<Self> {
         let before = usize::from(references.before);
         let after = usize::from(references.after);
@@ -210,6 +222,7 @@ impl Lists {
             entries: [[None; 15]; 2],
             active: inter.active,
             latest: i32::MIN,
+            pictures: [const { OnceCell::new() }; 16],
         };
         for (list, entries) in lists.entries.iter_mut().enumerate() {
             let modification = *inter
@@ -265,6 +278,33 @@ impl Lists {
         })
     }
 
+    /// Looks up the picture of a catalog entry, once per entry.
+    fn picture(
+        &self,
+        entry: u8,
+        identity: ReferenceIdentity,
+        walker: &syntax::Walker<'_, 'i, '_>,
+    ) -> Result<Found<'i>> {
+        let slot = self
+            .pictures
+            .get(usize::from(entry))
+            .ok_or(Error::InvalidData("inter_reference_catalog"))?;
+        if let Some(found) = slot.get() {
+            return Ok(*found);
+        }
+        let dpb = walker.dpb.ok_or(Error::InvalidData("inter_dpb"))?;
+        let picture = dpb.resolve(identity)?;
+        let (info, current) = (picture.info()?, walker.frame.info);
+        Ok(*slot.get_or_init(|| Found {
+            picture,
+            same_format: info.width == current.width
+                && info.height == current.height
+                && info.bit_depth == current.bit_depth,
+            #[cfg(hevc_thread_diagnostics)]
+            ctb_log2: info.ctb_log2,
+        }))
+    }
+
     fn validate(&self, motion: Motion) -> Result<()> {
         for (list, value) in motion.lists().into_iter().enumerate() {
             if let Some(value) = value {
@@ -281,7 +321,7 @@ const ZERO: MotionVector = MotionVector { x: 0, y: 0 };
 
 fn state<'w, 'i>(
     walker: &'w syntax::Walker<'_, 'i, '_>,
-) -> Result<(&'w ReferenceState, &'i InterSlice, &'w Lists)> {
+) -> Result<(&'w ReferenceState, &'i InterSlice, &'w Lists<'i>)> {
     let reference = walker
         .frame
         .reference
@@ -435,9 +475,9 @@ fn collocated_vector(
     Ok(Some(scale(selected.vector, from, to)?))
 }
 
-fn temporal(
-    walker: &syntax::Walker<'_, '_, '_>,
-    (current, inter, lists): (&ReferenceState, &InterSlice, &Lists),
+fn temporal<'i>(
+    walker: &syntax::Walker<'_, 'i, '_>,
+    (current, inter, lists): (&ReferenceState, &InterSlice, &Lists<'i>),
     pu: Pu,
     list: usize,
     index: u8,
@@ -445,29 +485,29 @@ fn temporal(
     let Some(collocated) = inter.collocated else {
         return Ok(None);
     };
-    let dpb = walker.dpb.ok_or(Error::InvalidData("inter_dpb"))?;
     let selected = lists.get(
         if collocated.from_l0 { 0 } else { 1 },
         collocated.index,
         ZERO,
     )?;
     let reference_id = identity(&current.references, selected.reference)?;
-    let _picture = dpb.reference_info(reference_id)?;
+    let found = lists.picture(selected.reference, reference_id, walker)?;
     #[cfg(hevc_thread_diagnostics)]
     let _row_read =
         crate::thread_diagnostics::ReadGuard::new(crate::thread_diagnostics::ReadContext {
             picture: walker.frame.index,
             row: pu.y >> walker.frame.info.ctb_log2,
             reference: identity(&current.references, selected.reference)?,
-            reference_ctb_log2: _picture.ctb_log2,
+            reference_ctb_log2: found.ctb_log2,
             scale: 1,
         });
     let target = identity(&current.references, lists.get(list, index, ZERO)?.reference)?;
     let x = pu.x + pu.width;
     let y = pu.y + pu.height;
     let probe = |position: (usize, usize)| {
-        let picture =
-            dpb.read_reference(reference_id, super::ReadSupport::Motion { row: position.1 })?;
+        let picture = found
+            .picture
+            .read(super::ReadSupport::Motion { row: position.1 })?;
         collocated_vector(
             &picture,
             position,
@@ -539,28 +579,33 @@ impl Candidates {
             .ok_or(Error::InvalidData("inter_merge_index"))
     }
 
-    fn spatial(&mut self, neighbours: [Option<Motion>; 5], lists: &Lists) -> Result<()> {
-        let [a1, b1, b0, a0, b2] = neighbours;
-        let kept = [
-            a1,
-            b1.filter(|v| Some(*v) != a1),
-            b0.filter(|v| Some(*v) != b1),
-            a0.filter(|v| Some(*v) != a1),
-        ];
-        for candidate in kept.into_iter().flatten() {
-            lists.validate(candidate)?;
-            self.push(candidate, false)?;
-        }
-        if kept.into_iter().flatten().count() < 4 {
-            if let Some(candidate) = b2.filter(|v| Some(*v) != a1 && Some(*v) != b1) {
-                lists.validate(candidate)?;
-                self.push(candidate, false)?;
+    /// Adds the neighbours in the order A1, B1, B0, A0, B2 and asks for no more of them once
+    /// the list is full.
+    fn spatial(
+        &mut self,
+        mut neighbour: impl FnMut(usize) -> Result<Option<Motion>>,
+        lists: &Lists<'_>,
+    ) -> Result<()> {
+        let mut add = |index, equal: [Option<Motion>; 2]| -> Result<Option<Motion>> {
+            if self.count == self.limit || index == 4 && self.count == 4 {
+                return Ok(None);
             }
-        }
+            let candidate = neighbour(index)?;
+            if let Some(motion) = candidate.filter(|_| !equal.contains(&candidate)) {
+                lists.validate(motion)?;
+                self.push(motion, false)?;
+            }
+            Ok(candidate)
+        };
+        let a1 = add(0, [None; 2])?;
+        let b1 = add(1, [a1, None])?;
+        add(2, [b1, None])?;
+        add(3, [a1, None])?;
+        add(4, [a1, b1])?;
         Ok(())
     }
 
-    fn complete(&mut self, references: &References, lists: &Lists, kind: u32) -> Result<()> {
+    fn complete(&mut self, references: &References, lists: &Lists<'_>, kind: u32) -> Result<()> {
         let original = self.count;
         if kind == 0 && original > 1 && original < self.limit {
             for (first, second) in [
@@ -640,6 +685,7 @@ pub(super) fn merge(
     if usize::from(merge_index) >= candidates.limit {
         return Err(Error::InvalidData("inter_merge_index"));
     }
+    candidates.limit = usize::from(merge_index) + 1;
     let (area, part_index) = if walker.input.pps.parallel_merge_log2 > 2 && cu.log2 == 3 {
         (
             Pu {
@@ -655,56 +701,25 @@ pub(super) fn merge(
     };
     let left = area.x.checked_sub(1);
     let above = area.y.checked_sub(1);
-    let a1 = if part_index == 1
-        && matches!(
-            partition,
-            Partition::Vertical | Partition::Left | Partition::Right
-        ) {
-        None
-    } else {
-        spatial(
-            walker,
-            area,
-            cu,
-            part_index,
-            (left, Some(area.y + area.height - 1)),
-            true,
-        )?
+    let neighbour = |index| {
+        let second = part_index == 1;
+        let (right, below) = (area.x + area.width, area.y + area.height);
+        let position = match (index, partition) {
+            (0, Partition::Vertical | Partition::Left | Partition::Right) if second => {
+                return Ok(None);
+            }
+            (1, Partition::Horizontal | Partition::Up | Partition::Down) if second => {
+                return Ok(None);
+            }
+            (0, _) => (left, Some(below - 1)),
+            (1, _) => (Some(right - 1), above),
+            (2, _) => (Some(right), above),
+            (3, _) => (left, Some(below)),
+            _ => (left, above),
+        };
+        spatial(walker, area, cu, part_index, position, true)
     };
-    let b1 = if part_index == 1
-        && matches!(
-            partition,
-            Partition::Horizontal | Partition::Up | Partition::Down
-        ) {
-        None
-    } else {
-        spatial(
-            walker,
-            area,
-            cu,
-            part_index,
-            (Some(area.x + area.width - 1), above),
-            true,
-        )?
-    };
-    let b0 = spatial(
-        walker,
-        area,
-        cu,
-        part_index,
-        (Some(area.x + area.width), above),
-        true,
-    )?;
-    let a0 = spatial(
-        walker,
-        area,
-        cu,
-        part_index,
-        (left, Some(area.y + area.height)),
-        true,
-    )?;
-    let b2 = spatial(walker, area, cu, part_index, (left, above), true)?;
-    candidates.spatial([a1, b1, b0, a0, b2], lists)?;
+    candidates.spatial(neighbour, lists)?;
     if candidates.count < candidates.limit {
         let first = temporal(walker, (current, inter, lists), area, 0, 0)?
             .map(|v| lists.get(0, 0, v))
@@ -896,8 +911,10 @@ fn add_motion(predictor: MotionVector, difference: MotionVector) -> MotionVector
 
 /// A reference that a prediction unit reads through one list.
 #[derive(Clone, Copy)]
-struct Source {
+struct Source<'i> {
     value: MotionReference,
+    picture: Reference<'i>,
+    #[cfg(hevc_thread_diagnostics)]
     identity: ReferenceIdentity,
     #[cfg(hevc_thread_diagnostics)]
     ctb_log2: u32,
@@ -942,8 +959,7 @@ impl ComponentBlock {
     /// Runs `predict` on the reference component, and releases the reference afterwards.
     fn read<T>(
         self,
-        dpb: &dyn crate::dpb::ReferenceProvider,
-        source: Source,
+        source: Source<'_>,
         predict: impl FnOnce(
             kernels::InterPrediction,
             kernels::RefPlane<'_>,
@@ -960,13 +976,10 @@ impl ComponentBlock {
             y: self.y,
             motion: source.value.vector,
         };
-        let guard = dpb.read_reference(
-            source.identity,
-            super::ReadSupport::Samples {
-                component: self.component,
-                last_row: config.last_row(self.plane_height, self.height),
-            },
-        )?;
+        let guard = source.picture.read(super::ReadSupport::Samples {
+            component: self.component,
+            last_row: config.last_row(self.plane_height, self.height),
+        })?;
         let reference = guard.plane()?;
         #[cfg(hevc_thread_diagnostics)]
         let _row_read =
@@ -986,9 +999,8 @@ impl ComponentBlock {
 /// Predicts one component straight into the picture.
 fn predict_unweighted(
     walker: &mut syntax::Walker<'_, '_, '_>,
-    dpb: &dyn crate::dpb::ReferenceProvider,
     block: ComponentBlock,
-    sources: [Option<Source>; 2],
+    sources: [Option<Source<'_>>; 2],
 ) -> Result<()> {
     let offset = (block.y * block.plane_width + block.x)
         .checked_sub(walker.rows.offset(block.component, block.plane_width)?)
@@ -1005,19 +1017,17 @@ fn predict_unweighted(
     let rows = &mut frame.scratch.residual;
     match sources {
         [Some(first), Some(second)] => {
-            let first = block.read(dpb, first, |config, reference| {
+            let first = block.read(first, |config, reference| {
                 let size = [width, height];
                 kernels::predict_inter_first(config, reference, size, first_values, rows)
             })?;
-            block.read(dpb, second, |config, reference| {
+            block.read(second, |config, reference| {
                 kernels::predict_inter_second(config, reference, first, output, second_values, rows)
             })
         }
-        [Some(source), None] | [None, Some(source)] => {
-            block.read(dpb, source, |config, reference| {
-                kernels::predict_inter_uni(config, reference, output, first_values, rows)
-            })
-        }
+        [Some(source), None] | [None, Some(source)] => block.read(source, |config, reference| {
+            kernels::predict_inter_uni(config, reference, output, first_values, rows)
+        }),
         _ => Err(Error::InvalidData("inter_empty_motion")),
     }
 }
@@ -1051,7 +1061,6 @@ pub(super) fn predict(
     {
         return Err(Error::InvalidData("inter_prediction_area"));
     }
-    let dpb = walker.dpb.ok_or(Error::InvalidData("inter_dpb"))?;
     let active = motion.lists();
     let mut sources = [None; 2];
     let mut same_format = true;
@@ -1063,17 +1072,17 @@ pub(super) fn predict(
     for (list, value) in active.into_iter().enumerate() {
         if let Some(value) = value {
             let reference = identity(&current.references, value.reference)?;
-            let picture = dpb.reference_info(reference)?;
-            same_format &= picture.width == walker.frame.info.width
-                && picture.height == walker.frame.info.height
-                && picture.bit_depth == walker.frame.info.bit_depth;
+            let found = lists.picture(value.reference, reference, walker)?;
+            same_format &= found.same_format;
             *sources
                 .get_mut(list)
                 .ok_or(Error::InvalidData("inter_reference_list"))? = Some(Source {
                 value,
+                picture: found.picture,
+                #[cfg(hevc_thread_diagnostics)]
                 identity: reference,
                 #[cfg(hevc_thread_diagnostics)]
-                ctb_log2: picture.ctb_log2,
+                ctb_log2: found.ctb_log2,
             });
             long_term |= reference.long_term;
             fractional_luma |= value.vector.x & 3 != 0 || value.vector.y & 3 != 0;
@@ -1107,7 +1116,7 @@ pub(super) fn predict(
     for component in 0..3 {
         let block = ComponentBlock::new(walker.frame, pu, component);
         let Some(parameters) = &inter.weights else {
-            predict_unweighted(walker, dpb, block, sources)?;
+            predict_unweighted(walker, block, sources)?;
             continue;
         };
         let ComponentBlock {
@@ -1129,7 +1138,7 @@ pub(super) fn predict(
                 .get_mut(list)
                 .ok_or(Error::InvalidData("inter_predictor"))?;
             let rows = &mut frame.scratch.residual;
-            block.read(dpb, source, |config, reference| {
+            block.read(source, |config, reference| {
                 let output = kernels::RectMut::new(values, width, width, height)?;
                 kernels::interpolate_inter_with_rows(config, reference, output, rows)
             })?;
@@ -1708,24 +1717,83 @@ mod tests {
             lists.get(1, 0, vector(24, 0))?,
         ]);
         let mut candidates = Candidates::new(5)?;
-        candidates.spatial([Some(a), Some(a), Some(a), Some(a), Some(e)], &lists)?;
+        candidates.spatial(
+            |index| Ok([Some(a), Some(a), Some(a), Some(a), Some(e)][index]),
+            &lists,
+        )?;
         assert_eq!(candidates.count, 2);
         assert_eq!(candidates.get(0)?.motion, a);
         assert_eq!(candidates.get(1)?.motion, e);
         let mut candidates = Candidates::new(5)?;
-        candidates.spatial([Some(a), Some(b), Some(a), Some(b), Some(e)], &lists)?;
+        candidates.spatial(
+            |index| Ok([Some(a), Some(b), Some(a), Some(b), Some(e)][index]),
+            &lists,
+        )?;
         assert_eq!(candidates.count, 4);
         assert_eq!(candidates.get(2)?.motion, a);
         assert_eq!(candidates.get(3)?.motion, b);
         let mut candidates = Candidates::new(5)?;
-        candidates.spatial([Some(a), Some(b), Some(c), Some(d), Some(e)], &lists)?;
+        candidates.spatial(
+            |index| Ok([Some(a), Some(b), Some(c), Some(d), Some(e)][index]),
+            &lists,
+        )?;
         assert_eq!(candidates.count, 4);
         let mut candidates = Candidates::new(1)?;
-        candidates.spatial([Some(a), Some(b), Some(c), Some(d), Some(e)], &lists)?;
+        candidates.spatial(
+            |index| Ok([Some(a), Some(b), Some(c), Some(d), Some(e)][index]),
+            &lists,
+        )?;
         assert_eq!(candidates.count, 1);
         assert!(candidates.get(1).is_err());
         assert!(Candidates::new(0).is_err());
         assert!(Candidates::new(6).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_merge_list_that_ends_at_the_chosen_candidate_gives_the_same_one() -> Result<()> {
+        let references = catalog();
+        for (kind, active) in [(1, [4, 0]), (0, [4, 4])] {
+            let lists = Lists::new(&references, &controls(active), kind)?;
+            let l0 = |index, x| Ok::<_, Error>(Motion::L0(lists.get(0, index, vector(x, 0))?));
+            let mut choices = vec![None, Some(l0(0, 4)?), Some(l0(1, 8)?), Some(l0(0, 12)?)];
+            if kind == 0 {
+                let second = lists.get(1, 0, vector(16, 0))?;
+                choices.push(Some(Motion::L1(second)));
+                choices.push(Some(Motion::Bi([lists.get(0, 2, vector(20, 0))?, second])));
+            }
+            for case in 0..choices.len().pow(6) {
+                let digits: Vec<usize> = (0..6)
+                    .map(|place| case / choices.len().pow(place) % choices.len())
+                    .collect();
+                let build = |limit: u8| {
+                    let mut asked = Vec::new();
+                    let mut candidates = Candidates::new(limit)?;
+                    let neighbour = |index: usize| {
+                        asked.push(index);
+                        Ok(choices[digits[index]])
+                    };
+                    candidates.spatial(neighbour, &lists)?;
+                    let spatial = candidates.count;
+                    if let Some(motion) = choices[digits[5]] {
+                        candidates.push(motion, true)?;
+                    }
+                    candidates.complete(&references, &lists, kind)?;
+                    Ok::<_, Error>((candidates, asked, spatial))
+                };
+                let (full, _, _) = build(5)?;
+                for limit in 1..=5 {
+                    let (short, asked, spatial) = build(limit)?;
+                    let last = usize::from(limit) - 1;
+                    let (a, b) = (short.get(last)?, full.get(last)?);
+                    assert_eq!((a.motion, a.temporal), (b.motion, b.temporal), "{digits:?}");
+                    if spatial == usize::from(limit) {
+                        let last = asked.last().ok_or(Error::InvalidData("test"))?;
+                        assert!(choices[digits[*last]].is_some(), "{digits:?}");
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -2617,6 +2685,112 @@ mod tests {
                 walker.frame.inter_stats.weighted_changed_samples,
                 [128, 32, 32]
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn merge_takes_the_neighbours_of_every_partition_in_order() -> Result<()> {
+        let fixture = Fixture::new(8, 1)?;
+        let dpb = fixture.dpb()?;
+        let input = fixture.input(1, controls([1, 0]));
+        let cu = syntax::Area {
+            x: 16,
+            y: 16,
+            log2: 4,
+        };
+        let motion = |x: usize, y: usize| {
+            Motion::L0(MotionReference {
+                reference: 0,
+                index: 0,
+                vector: vector((y / 4 * 16 + x / 4) as i16, 1),
+            })
+        };
+        for (partition, parts) in [
+            (Partition::Full, 1),
+            (Partition::Horizontal, 2),
+            (Partition::Up, 2),
+            (Partition::Down, 2),
+            (Partition::Vertical, 2),
+            (Partition::Left, 2),
+            (Partition::Right, 2),
+        ] {
+            for (part, same_corner) in [(0, false), (0, true), (1, false), (1, true)] {
+                if part == parts {
+                    continue;
+                }
+                let units = partition.units(cu)?.0;
+                let (first, pu) = (units[0], units[part]);
+                let decoded = |x: usize, y: usize| {
+                    y / 16 * 4 + x / 16 < 5
+                        || part == 1
+                            && (first.x..first.x + first.width).contains(&x)
+                            && (first.y..first.y + first.height).contains(&y)
+                };
+                let (left, above) = (pu.x - 1, pu.y - 1);
+                let (right, below) = (pu.x + pu.width, pu.y + pu.height);
+                let (b1, corner) = ((right - 1, above), (left, above));
+                let mut frame = super::super::Frame::new_full(
+                    &input,
+                    2,
+                    dpb.current_references(),
+                    0,
+                    1_000_000,
+                    None,
+                )?;
+                for (index, cell) in frame.cells.iter_mut().enumerate() {
+                    let (x, y) = (index % 16 * 4, index / 16 * 4);
+                    cell.set_slice(1);
+                    if decoded(x, y) {
+                        cell.set_motion(Some(motion(x, y)));
+                    }
+                }
+                if same_corner {
+                    let index = frame.cell_index(corner.0, corner.1)?;
+                    frame.cells[index].set_motion(Some(motion(b1.0, b1.1)));
+                }
+                let mut expected = Vec::new();
+                let tall = matches!(
+                    partition,
+                    Partition::Vertical | Partition::Left | Partition::Right
+                );
+                let has_b1 = part == 0 || tall;
+                if part == 0 || !tall {
+                    expected.push((left, below - 1));
+                }
+                if has_b1 {
+                    expected.push(b1);
+                }
+                expected.extend([(right, above), (left, below)]);
+                expected.retain(|&(x, y)| decoded(x, y));
+                if expected.len() < 4 && !(same_corner && has_b1) {
+                    expected.push(if same_corner { b1 } else { corner });
+                }
+                let walker = syntax::Walker {
+                    rows: crate::reconstruction::rows::SampleRows::full(),
+                    frame: &mut frame,
+                    input: &input,
+                    location: fixture.layout.at_raster(5)?,
+                    slice: 1,
+                    dpb: Some(&dpb),
+                    lists: Default::default(),
+                };
+                for index in 0..5 {
+                    let want = expected.get(index).map_or(
+                        Motion::L0(MotionReference {
+                            reference: 0,
+                            index: 0,
+                            vector: ZERO,
+                        }),
+                        |&(x, y)| motion(x, y),
+                    );
+                    assert_eq!(
+                        merge(&walker, pu, cu, partition, part, index as u8)?.motion,
+                        want,
+                        "{partition:?} part {part} index {index} same {same_corner}"
+                    );
+                }
+            }
         }
         Ok(())
     }

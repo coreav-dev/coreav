@@ -308,8 +308,10 @@ impl State<'_> {
         let padding = if last {
             let pts = packet.pts.ok_or_else(refused)?;
             if pts < self.end {
-                let covered = packet.duration.ok_or_else(refused)?.max(self.frame as i64);
-                covered.saturating_sub(self.end.saturating_sub(pts)).max(0) as u64
+                let duration = packet.duration.ok_or_else(refused)?;
+                let covered = duration.max(self.frame as i64);
+                let kept = self.end.saturating_sub(pts).min(duration);
+                covered.saturating_sub(kept).max(0) as u64
             } else {
                 0
             }

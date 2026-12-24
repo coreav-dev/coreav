@@ -364,21 +364,20 @@ fn raster_reference_snapshots_reject_self_dependencies_before_any_wait() -> Resu
         consumer: 0,
     };
     assert_eq!(
-        cycle.reference_info(identity),
+        cycle.resolve(identity).and_then(|picture| picture.info()),
         Err(Error::Internal("reference_row_order"))
     );
     assert!(matches!(
-        cycle.read_reference(
-            identity,
-            crate::reconstruction::ReadSupport::Motion { row: 0 }
-        ),
+        cycle.resolve(identity).and_then(|picture| {
+            picture.read(crate::reconstruction::ReadSupport::Motion { row: 0 })
+        }),
         Err(Error::Internal("reference_row_order"))
     ));
     let ordered = RasterReferences {
         ready: &ready,
         consumer: 1,
     };
-    assert_eq!(ordered.reference_info(identity)?, info);
+    assert_eq!(ordered.resolve(identity)?.info()?, info);
     Ok(())
 }
 

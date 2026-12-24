@@ -35,6 +35,7 @@ impl<'a> RefPlane<'a> {
     }
 
     #[doc(hidden)]
+    #[inline]
     pub fn prefix(
         data: &'a [u16],
         stride: usize,
@@ -148,6 +149,7 @@ impl InterPrediction {
     }
 
     #[doc(hidden)]
+    #[inline]
     pub fn support(
         self,
         reference_width: usize,
@@ -171,24 +173,17 @@ impl InterPrediction {
         if width == 0 || height == 0 || width > limit || height > limit {
             return Err(Error::Rectangle);
         }
-        let mask = (1 << bits) - 1;
-        let axes = [
-            (self.x, self.motion.x, width, reference_width),
-            (self.y, self.motion.y, height, reference_height),
-        ]
-        .map(|(origin, motion, output, reference)| {
-            let phase = motion & mask;
+        let axis = |origin: usize, motion: i16, output: usize, reference: usize| {
+            let phase = motion & ((1 << bits) - 1);
             let base = origin as i64 + i64::from(motion >> bits);
             let start = base + if phase == 0 { 0 } else { first_tap };
             let end = base + output as i64 - 1 + if phase == 0 { 0 } else { first_tap + taps - 1 };
-            (
-                start,
-                phase,
-                start.clamp(0, reference as i64 - 1) as usize,
-                end.clamp(0, reference as i64 - 1) as usize,
-            )
-        });
-        let [(xs, xp, xf, xl), (ys, yp, yf, yl)] = axes;
+            let limit = reference as i64 - 1;
+            let [first, last] = [start, end].map(|at| at.clamp(0, limit) as usize);
+            (start, phase, first, last)
+        };
+        let (xs, xp, xf, xl) = axis(self.x, self.motion.x, width, reference_width);
+        let (ys, yp, yf, yl) = axis(self.y, self.motion.y, height, reference_height);
         Ok(InterSupport {
             start: [xs, ys],
             phase: [xp, yp],
@@ -285,281 +280,6 @@ pub fn interpolate_inter_scalar(
     output: RectMut<'_, i32>,
 ) -> Result<(), Error> {
     interpolate(config, reference, output, false, None)
-}
-
-#[cfg(test)]
-mod support_tests {
-    use super::*;
-
-    #[test]
-    fn clipped_support_rows_are_exact_at_both_depths_and_picture_edges() -> Result<(), Error> {
-        for bits in [8, 10] {
-            for (component, automatic) in [
-                (Component::Luma, false),
-                (Component::Luma, true),
-                (Component::Chroma, false),
-                (Component::Chroma, true),
-            ] {
-                for y in [0, 8, 31] {
-                    for motion in [
-                        i16::MIN,
-                        -9,
-                        -8,
-                        -7,
-                        -4,
-                        -3,
-                        -1,
-                        0,
-                        1,
-                        3,
-                        4,
-                        7,
-                        8,
-                        9,
-                        i16::MAX,
-                    ] {
-                        let config = InterPrediction {
-                            depth: BitDepth::new(bits)?,
-                            component,
-                            x: 8,
-                            y,
-                            motion: MotionVector {
-                                x: motion,
-                                y: motion,
-                            },
-                        };
-                        let rows = config.support(32, 32, 8, 4)?.rows();
-                        let source = [42u16; 32 * 32];
-                        let mut expected = [0; 8 * 4];
-                        interpolate(
-                            config,
-                            RefPlane::new(&source, 32, 32, 32)?,
-                            RectMut::new(&mut expected, 8, 8, 4)?,
-                            automatic,
-                            None,
-                        )?;
-                        for row in 0..32 {
-                            let mut source = [42u16; 32 * 32];
-                            source[row * 32..(row + 1) * 32].fill(config.depth.max_sample() + 1);
-                            let mut output = [7; 8 * 4];
-                            let result = interpolate(
-                                config,
-                                RefPlane::new(&source, 32, 32, 32)?,
-                                RectMut::new(&mut output, 8, 8, 4)?,
-                                automatic,
-                                None,
-                            );
-                            if rows.contains(&row) {
-                                assert_eq!(result, Err(Error::Sample));
-                                assert_eq!(output, [7; 8 * 4]);
-                            } else {
-                                result?;
-                                assert_eq!(output, expected);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn support_retains_fractional_taps_even_when_an_endpoint_coefficient_is_zero()
-    -> Result<(), Error> {
-        for (component, motion, first, last) in [
-            (Component::Luma, 0, 8, 11),
-            (Component::Luma, 1, 5, 15),
-            (Component::Luma, 2, 5, 15),
-            (Component::Luma, 3, 5, 15),
-            (Component::Luma, -1, 4, 14),
-            (Component::Luma, -4, 7, 10),
-            (Component::Chroma, 1, 7, 13),
-            (Component::Chroma, 7, 7, 13),
-            (Component::Chroma, -1, 6, 12),
-            (Component::Luma, i16::MIN, 0, 0),
-            (Component::Luma, i16::MAX, 31, 31),
-        ] {
-            let config = InterPrediction {
-                depth: BitDepth::new(8)?,
-                component,
-                x: 8,
-                y: 8,
-                motion: MotionVector { x: 0, y: motion },
-            };
-            assert_eq!(config.support(32, 32, 8, 4)?.rows(), first..=last);
-            assert_eq!(config.last_row(32, 4), last);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn prefix_references_keep_full_picture_clipping_and_refuse_unpublished_rows()
-    -> Result<(), Error> {
-        let source = [42u16; 32 * 32];
-        for component in [Component::Luma, Component::Chroma] {
-            for motion in [i16::MIN, -1, 0, 1, i16::MAX] {
-                for y in [0, 8, 31] {
-                    let config = InterPrediction {
-                        depth: BitDepth::new(8)?,
-                        component,
-                        x: 8,
-                        y,
-                        motion: MotionVector { x: 0, y: motion },
-                    };
-                    let rows = config.support(32, 32, 8, 4)?.rows();
-                    let available = *rows.end() + 1;
-                    let mut expected = [0; 32];
-                    interpolate(
-                        config,
-                        RefPlane::new(&source, 32, 32, 32)?,
-                        RectMut::new(&mut expected, 8, 8, 4)?,
-                        false,
-                        None,
-                    )?;
-                    for borrowed in [false, true] {
-                        let mut row_storage = [i32::MIN; 512];
-                        let mut actual = [0; 32];
-                        interpolate(
-                            config,
-                            RefPlane::prefix(&source[..available * 32], 32, 32, 32, available)?,
-                            RectMut::new(&mut actual, 8, 8, 4)?,
-                            false,
-                            borrowed.then_some(row_storage.as_mut_slice()),
-                        )?;
-                        assert_eq!(actual, expected);
-                        if available > 1 {
-                            let mut actual = [99; 32];
-                            let before = row_storage;
-                            assert_eq!(
-                                interpolate(
-                                    config,
-                                    RefPlane::prefix(
-                                        &source[..(available - 1) * 32],
-                                        32,
-                                        32,
-                                        32,
-                                        available - 1
-                                    )?,
-                                    RectMut::new(&mut actual, 8, 8, 4)?,
-                                    false,
-                                    borrowed.then_some(row_storage.as_mut_slice()),
-                                ),
-                                Err(Error::Buffer)
-                            );
-                            assert_eq!(actual, [99; 32]);
-                            assert_eq!(row_storage, before);
-                        }
-                    }
-                }
-            }
-        }
-        assert!(RefPlane::prefix(&source, 32, 32, 32, 0).is_err());
-        assert!(RefPlane::prefix(&source, 32, 32, 32, 33).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn support_refuses_invalid_geometry_without_a_reference_buffer() -> Result<(), Error> {
-        let config = InterPrediction {
-            depth: BitDepth::new(8)?,
-            component: Component::Luma,
-            x: 0,
-            y: 0,
-            motion: MotionVector { x: 0, y: 0 },
-        };
-        for (rw, rh, width, height, error) in [
-            (0, 32, 8, 4, Error::Buffer),
-            (32, 0, 8, 4, Error::Buffer),
-            (usize::MAX, 32, 8, 4, Error::Buffer),
-            (32, usize::MAX, 8, 4, Error::Buffer),
-            (32, 32, 0, 4, Error::Rectangle),
-            (32, 32, 8, 0, Error::Rectangle),
-            (32, 32, 65, 4, Error::Rectangle),
-            (32, 32, 8, 65, Error::Rectangle),
-        ] {
-            assert_eq!(config.support(rw, rh, width, height), Err(error));
-        }
-        assert_eq!(
-            InterPrediction {
-                x: usize::MAX,
-                ..config
-            }
-            .support(32, 32, 8, 4),
-            Err(Error::Buffer)
-        );
-        assert_eq!(
-            InterPrediction {
-                component: Component::Chroma,
-                ..config
-            }
-            .support(32, 32, 33, 4),
-            Err(Error::Rectangle)
-        );
-        Ok(())
-    }
-}
-
-#[cfg(all(test, hevc_thread_diagnostics))]
-mod tests {
-    use super::*;
-    use core::sync::atomic::{AtomicUsize, Ordering};
-
-    static READS: AtomicUsize = AtomicUsize::new(usize::MAX);
-
-    fn observed(first: usize, last: usize) {
-        READS.store(first * 64 + last, Ordering::Relaxed);
-    }
-
-    #[test]
-    fn diagnostic_read_bounds_match_interpolation_support() -> Result<(), Error> {
-        for (component, mv_x, mv_y, expected) in [
-            (Component::Luma, 0, 0, (8, 11)),
-            (Component::Luma, 1, 0, (8, 11)),
-            (Component::Luma, 0, 1, (5, 15)),
-            (Component::Luma, 0, -1, (4, 14)),
-            (Component::Luma, 0, -4, (7, 10)),
-            (Component::Chroma, 0, 1, (7, 13)),
-            (Component::Chroma, 0, -1, (6, 12)),
-            (Component::Luma, 0, i16::MIN, (0, 0)),
-            (Component::Luma, 0, i16::MAX, (31, 31)),
-        ] {
-            for automatic in [false, true] {
-                let mut source = [42u16; 32 * 32];
-                let mut output = [0i32; 8 * 4];
-                let config = InterPrediction {
-                    depth: BitDepth::new(8)?,
-                    component,
-                    x: 8,
-                    y: 8,
-                    motion: MotionVector { x: mv_x, y: mv_y },
-                };
-                READS.store(usize::MAX, Ordering::Relaxed);
-                interpolate(
-                    config,
-                    RefPlane::new(&source, 32, 32, 32)?.diagnostic_reads(observed),
-                    RectMut::new(&mut output, 8, 8, 4)?,
-                    automatic,
-                    None,
-                )?;
-                assert_eq!(READS.load(Ordering::Relaxed), expected.0 * 64 + expected.1);
-                *source.get_mut(expected.1 * 32 + 8).ok_or(Error::Buffer)? = 256;
-                let before = output;
-                assert_eq!(
-                    interpolate(
-                        config,
-                        RefPlane::new(&source, 32, 32, 32)?.diagnostic_reads(observed),
-                        RectMut::new(&mut output, 8, 8, 4)?,
-                        automatic,
-                        None,
-                    ),
-                    Err(Error::Sample)
-                );
-                assert_eq!(output, before);
-            }
-        }
-        Ok(())
-    }
 }
 
 /// Interpolates one predictor and rounds and clips it to samples with the
@@ -744,7 +464,7 @@ const VECTOR_SCRATCH_BYTES: usize =
 #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
 const _: () = assert!(VECTOR_SCRATCH_BYTES <= crate::SCRATCH_BYTES);
 
-impl Target<'_> {
+impl<'a> Target<'a> {
     fn size(&self) -> (usize, usize) {
         match self {
             Self::Predictor(output) => (output.width, output.height),
@@ -753,6 +473,18 @@ impl Target<'_> {
             Self::First(output) => (output.width, output.height),
             #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
             Self::Second(output, _) => (output.width, output.height),
+        }
+    }
+
+    #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
+    fn whole(self) -> crate::simd::Block<'a> {
+        use crate::simd::Block;
+
+        match self {
+            Self::Predictor(output) => Block::Predictor(output),
+            Self::Samples(output, _) => Block::Samples(output),
+            Self::First(output) => Block::First(output),
+            Self::Second(output, held) => Block::Second(output, held),
         }
     }
 
@@ -888,7 +620,6 @@ fn interpolate_into(
         let Some(vector) = vector else {
             break 'vector target;
         };
-        let mut target = target;
         let source_rows = height + y_filter.len().saturating_sub(1);
         if consecutive && y_start >= 0 && y_start + source_rows as i64 <= reference.height as i64 {
             let source = (y_start as usize)
@@ -909,7 +640,7 @@ fn interpolate_into(
                 x_filter,
                 y_filter,
                 config.depth,
-                target.band(0, height)?,
+                target.whole(),
             );
         }
         if validate_support(config, reference, &support).is_err() {
@@ -1298,4 +1029,279 @@ pub fn combine_reference(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod support_tests {
+    use super::*;
+
+    #[test]
+    fn clipped_support_rows_are_exact_at_both_depths_and_picture_edges() -> Result<(), Error> {
+        for bits in [8, 10] {
+            for (component, automatic) in [
+                (Component::Luma, false),
+                (Component::Luma, true),
+                (Component::Chroma, false),
+                (Component::Chroma, true),
+            ] {
+                for y in [0, 8, 31] {
+                    for motion in [
+                        i16::MIN,
+                        -9,
+                        -8,
+                        -7,
+                        -4,
+                        -3,
+                        -1,
+                        0,
+                        1,
+                        3,
+                        4,
+                        7,
+                        8,
+                        9,
+                        i16::MAX,
+                    ] {
+                        let config = InterPrediction {
+                            depth: BitDepth::new(bits)?,
+                            component,
+                            x: 8,
+                            y,
+                            motion: MotionVector {
+                                x: motion,
+                                y: motion,
+                            },
+                        };
+                        let rows = config.support(32, 32, 8, 4)?.rows();
+                        let source = [42u16; 32 * 32];
+                        let mut expected = [0; 8 * 4];
+                        interpolate(
+                            config,
+                            RefPlane::new(&source, 32, 32, 32)?,
+                            RectMut::new(&mut expected, 8, 8, 4)?,
+                            automatic,
+                            None,
+                        )?;
+                        for row in 0..32 {
+                            let mut source = [42u16; 32 * 32];
+                            source[row * 32..(row + 1) * 32].fill(config.depth.max_sample() + 1);
+                            let mut output = [7; 8 * 4];
+                            let result = interpolate(
+                                config,
+                                RefPlane::new(&source, 32, 32, 32)?,
+                                RectMut::new(&mut output, 8, 8, 4)?,
+                                automatic,
+                                None,
+                            );
+                            if rows.contains(&row) {
+                                assert_eq!(result, Err(Error::Sample));
+                                assert_eq!(output, [7; 8 * 4]);
+                            } else {
+                                result?;
+                                assert_eq!(output, expected);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn support_retains_fractional_taps_even_when_an_endpoint_coefficient_is_zero()
+    -> Result<(), Error> {
+        for (component, motion, first, last) in [
+            (Component::Luma, 0, 8, 11),
+            (Component::Luma, 1, 5, 15),
+            (Component::Luma, 2, 5, 15),
+            (Component::Luma, 3, 5, 15),
+            (Component::Luma, -1, 4, 14),
+            (Component::Luma, -4, 7, 10),
+            (Component::Chroma, 1, 7, 13),
+            (Component::Chroma, 7, 7, 13),
+            (Component::Chroma, -1, 6, 12),
+            (Component::Luma, i16::MIN, 0, 0),
+            (Component::Luma, i16::MAX, 31, 31),
+        ] {
+            let config = InterPrediction {
+                depth: BitDepth::new(8)?,
+                component,
+                x: 8,
+                y: 8,
+                motion: MotionVector { x: 0, y: motion },
+            };
+            assert_eq!(config.support(32, 32, 8, 4)?.rows(), first..=last);
+            assert_eq!(config.last_row(32, 4), last);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prefix_references_keep_full_picture_clipping_and_refuse_unpublished_rows()
+    -> Result<(), Error> {
+        let source = [42u16; 32 * 32];
+        for component in [Component::Luma, Component::Chroma] {
+            for motion in [i16::MIN, -1, 0, 1, i16::MAX] {
+                for y in [0, 8, 31] {
+                    let config = InterPrediction {
+                        depth: BitDepth::new(8)?,
+                        component,
+                        x: 8,
+                        y,
+                        motion: MotionVector { x: 0, y: motion },
+                    };
+                    let rows = config.support(32, 32, 8, 4)?.rows();
+                    let available = *rows.end() + 1;
+                    let mut expected = [0; 32];
+                    interpolate(
+                        config,
+                        RefPlane::new(&source, 32, 32, 32)?,
+                        RectMut::new(&mut expected, 8, 8, 4)?,
+                        false,
+                        None,
+                    )?;
+                    for borrowed in [false, true] {
+                        let mut row_storage = [i32::MIN; 512];
+                        let mut actual = [0; 32];
+                        interpolate(
+                            config,
+                            RefPlane::prefix(&source[..available * 32], 32, 32, 32, available)?,
+                            RectMut::new(&mut actual, 8, 8, 4)?,
+                            false,
+                            borrowed.then_some(row_storage.as_mut_slice()),
+                        )?;
+                        assert_eq!(actual, expected);
+                        if available > 1 {
+                            let mut actual = [99; 32];
+                            let before = row_storage;
+                            assert_eq!(
+                                interpolate(
+                                    config,
+                                    RefPlane::prefix(
+                                        &source[..(available - 1) * 32],
+                                        32,
+                                        32,
+                                        32,
+                                        available - 1
+                                    )?,
+                                    RectMut::new(&mut actual, 8, 8, 4)?,
+                                    false,
+                                    borrowed.then_some(row_storage.as_mut_slice()),
+                                ),
+                                Err(Error::Buffer)
+                            );
+                            assert_eq!(actual, [99; 32]);
+                            assert_eq!(row_storage, before);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(RefPlane::prefix(&source, 32, 32, 32, 0).is_err());
+        assert!(RefPlane::prefix(&source, 32, 32, 32, 33).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn support_refuses_invalid_geometry_without_a_reference_buffer() -> Result<(), Error> {
+        let config = InterPrediction {
+            depth: BitDepth::new(8)?,
+            component: Component::Luma,
+            x: 0,
+            y: 0,
+            motion: MotionVector { x: 0, y: 0 },
+        };
+        for (rw, rh, width, height, error) in [
+            (0, 32, 8, 4, Error::Buffer),
+            (32, 0, 8, 4, Error::Buffer),
+            (usize::MAX, 32, 8, 4, Error::Buffer),
+            (32, usize::MAX, 8, 4, Error::Buffer),
+            (32, 32, 0, 4, Error::Rectangle),
+            (32, 32, 8, 0, Error::Rectangle),
+            (32, 32, 65, 4, Error::Rectangle),
+            (32, 32, 8, 65, Error::Rectangle),
+        ] {
+            assert_eq!(config.support(rw, rh, width, height), Err(error));
+        }
+        assert_eq!(
+            InterPrediction {
+                x: usize::MAX,
+                ..config
+            }
+            .support(32, 32, 8, 4),
+            Err(Error::Buffer)
+        );
+        assert_eq!(
+            InterPrediction {
+                component: Component::Chroma,
+                ..config
+            }
+            .support(32, 32, 33, 4),
+            Err(Error::Rectangle)
+        );
+        Ok(())
+    }
+}
+
+#[cfg(all(test, hevc_thread_diagnostics))]
+mod tests {
+    use super::*;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    static READS: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+    fn observed(first: usize, last: usize) {
+        READS.store(first * 64 + last, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn diagnostic_read_bounds_match_interpolation_support() -> Result<(), Error> {
+        for (component, mv_x, mv_y, expected) in [
+            (Component::Luma, 0, 0, (8, 11)),
+            (Component::Luma, 1, 0, (8, 11)),
+            (Component::Luma, 0, 1, (5, 15)),
+            (Component::Luma, 0, -1, (4, 14)),
+            (Component::Luma, 0, -4, (7, 10)),
+            (Component::Chroma, 0, 1, (7, 13)),
+            (Component::Chroma, 0, -1, (6, 12)),
+            (Component::Luma, 0, i16::MIN, (0, 0)),
+            (Component::Luma, 0, i16::MAX, (31, 31)),
+        ] {
+            for automatic in [false, true] {
+                let mut source = [42u16; 32 * 32];
+                let mut output = [0i32; 8 * 4];
+                let config = InterPrediction {
+                    depth: BitDepth::new(8)?,
+                    component,
+                    x: 8,
+                    y: 8,
+                    motion: MotionVector { x: mv_x, y: mv_y },
+                };
+                READS.store(usize::MAX, Ordering::Relaxed);
+                interpolate(
+                    config,
+                    RefPlane::new(&source, 32, 32, 32)?.diagnostic_reads(observed),
+                    RectMut::new(&mut output, 8, 8, 4)?,
+                    automatic,
+                    None,
+                )?;
+                assert_eq!(READS.load(Ordering::Relaxed), expected.0 * 64 + expected.1);
+                *source.get_mut(expected.1 * 32 + 8).ok_or(Error::Buffer)? = 256;
+                let before = output;
+                assert_eq!(
+                    interpolate(
+                        config,
+                        RefPlane::new(&source, 32, 32, 32)?.diagnostic_reads(observed),
+                        RectMut::new(&mut output, 8, 8, 4)?,
+                        automatic,
+                        None,
+                    ),
+                    Err(Error::Sample)
+                );
+                assert_eq!(output, before);
+            }
+        }
+        Ok(())
+    }
 }
