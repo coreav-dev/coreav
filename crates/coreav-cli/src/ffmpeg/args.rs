@@ -1423,12 +1423,6 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
             return Err(usage(format!("Invalid input file index: {}.", map.file)));
         }
     }
-    if !command.more_inputs.is_empty() && command.maps.is_empty() {
-        return Err(Refusal::NotNative(NotNative::property(
-            "a command with several inputs",
-            "not supported by coreav ffmpeg: automatic stream selection across several inputs; give explicit -map options",
-        )));
-    }
     Ok(command)
 }
 
@@ -1964,7 +1958,7 @@ mod tests {
         );
         for text in [
             "-i in.mp4 -c copy out.unsupported",
-            "-i in.mp4 -i b.mp4 -c copy out.mp4",
+            "-i in.mp4 -ss 1 -i b.mp4 -c copy out.mp4",
             "-i - -c copy out.mp4",
             "-i in.mp4 -c copy -",
             "-i https://example.com/a.mp4 -c copy out.mp4",

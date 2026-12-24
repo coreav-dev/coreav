@@ -8,7 +8,7 @@
 //! asked [`SampleFormat`] to a [`Sink`], such as [`crate::WavSink`].
 
 use crate::conversion::Converter;
-use crate::stream::{Declared, Piece, Stream, Trim};
+use crate::stream::{Declared, Duration, Piece, Stream, Trim};
 use crate::{Error, LimitKind, Limits, Warning};
 use coreav_isobmff::{self as mp4, Source};
 use coreav_mkv as mkv;
@@ -495,14 +495,10 @@ fn decode_mp4<'scope, 'env, S: Source>(
         let following = next_mp4(&mut packets, &mut after, limits);
         let mut trim = Trim::default();
         if options.trim_last_packet && matches!(following, Ok(None)) && packet.duration != 0 {
-            // A timescale that cannot count single samples rounds a whole
-            // packet's duration by up to a tick.
-            let rounding = if timescale % rate == 0 {
-                0
-            } else {
-                rate.div_ceil(timescale)
-            };
-            trim.keep = Some((duration, rounding));
+            trim.declared = Some(Duration {
+                samples: duration,
+                timescale,
+            });
         }
         stream.packet(&data, Some(duration), trim, sink)?;
         core::mem::swap(&mut data, &mut after);

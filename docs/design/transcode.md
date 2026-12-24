@@ -1050,7 +1050,9 @@ Two results differ from FFmpeg's:
   same for most files, a short last AAC or MP3 packet without an edit list
   included. It encodes the last packet whole, up to a packet more, when the
   file is fragmented, when the packet is Opus without an edit list, and when
-  the media edit follows an empty edit.
+  the media edit follows an empty edit. When the media timescale cannot
+  state a whole packet (1,024 samples at 48 kHz in milliseconds), a last
+  duration within a tick of one is taken as a whole packet, rounded.
 
 `Options::trim_last_packet` cuts the last packet for this output and for Opus
 alone in WebM and Matroska. Opus in MP4 still takes the whole packet when no

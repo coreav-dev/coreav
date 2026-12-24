@@ -989,8 +989,10 @@ fn a_refusal_carries_its_reason() {
         Reason::Option("-f".to_owned(), Some("mpegts".to_owned()))
     );
     assert_eq!(
-        refusal(&["-i", "a.mp4", "-i", "b.mp4", "-c", "copy", "out.mp4"]),
-        Reason::Property("a command with several inputs")
+        refusal(&[
+            "-i", "a.mp4", "-ss", "1", "-i", "b.mp4", "-c", "copy", "out.mp4"
+        ]),
+        Reason::Property("input options with several inputs")
     );
 }
 
