@@ -112,6 +112,37 @@ impl Files {
         std::fs::write(self.path(name), bytes).unwrap();
     }
 
+    /// Copies `source`, with zeros in place of the first video sample's
+    /// coded slice.
+    fn blank_picture(&self, name: &str, source: &str) {
+        let mut bytes = std::fs::read(self.path(source)).unwrap();
+        let table = |kind: &[u8; 4], at: usize| {
+            let at = bytes.windows(4).position(|name| name == kind).unwrap() + at;
+            u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize
+        };
+        let (mut unit, end) = (table(b"stco", 12), table(b"stco", 12) + table(b"stsz", 16));
+        loop {
+            let size = u32::from_be_bytes(bytes[unit..unit + 4].try_into().unwrap()) as usize;
+            let next = unit + 4 + size;
+            if bytes[unit + 4] & 31 == 5 {
+                bytes[unit + 5..next].fill(0);
+                break;
+            }
+            assert!(next < end);
+            unit = next;
+        }
+        std::fs::write(self.path(name), bytes).unwrap();
+    }
+
+    /// Copies `source`, with its first edit `ticks` shorter.
+    fn shorten_edit(&self, name: &str, source: &str, ticks: u32) {
+        let mut bytes = std::fs::read(self.path(source)).unwrap();
+        let edit = bytes.windows(4).position(|kind| kind == b"elst").unwrap() + 12;
+        let length = u32::from_be_bytes(bytes[edit..edit + 4].try_into().unwrap());
+        bytes[edit..edit + 4].copy_from_slice(&(length - ticks).to_be_bytes());
+        std::fs::write(self.path(name), bytes).unwrap();
+    }
+
     fn command(&self, inputs: &[&str], options: &[&str], output: &str) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_coreav"));
         command.args(["ffmpeg", "-y"]);
@@ -441,10 +472,15 @@ fn encoded_video_beside_the_audio_of_another_input_matches_the_oracle() {
         listing.packets.retain(|packet| packet["stream_index"] == 0);
         (listing.streams.swap_remove(0), listing.packets)
     };
-    assert_eq!(
-        video(&["first.mp4", "second.mp4"], "1:a"),
-        video(&["first.mp4"], "0:a")
-    );
+    // An edit can end the last frame early.
+    files.shorten_edit("short.mp4", "first.mp4", 30);
+    for name in ["first.mp4", "short.mp4"] {
+        assert_eq!(
+            video(&[name, "second.mp4"], "1:a"),
+            video(&[name], "0:a"),
+            "{name}"
+        );
+    }
     let left = |name: &std::ffi::OsString| name.to_string_lossy().contains("-video");
     assert!(!files.names().iter().any(left));
 }
@@ -467,6 +503,7 @@ fn encoded_video_beside_the_audio_of_another_input_refuses_what_would_differ() {
     files.make("uneven.mp4", "64x48", "48000", ["0", "0"], &uneven);
     files.break_track("bad-video.mp4", "plain.mp4", 0);
     files.break_track("bad-audio.mp4", "plain.mp4", 1);
+    files.blank_picture("blank.mp4", "plain.mp4");
     let encode = ["-c:v", "libx264", "-c:a", "aac"];
     let first = [&["-map", "0:v", "-map", "1:a"], &encode[..]].concat();
     let second = [&["-map", "1:v", "-map", "0:a"], &encode[..]].concat();
@@ -481,7 +518,12 @@ fn encoded_video_beside_the_audio_of_another_input_refuses_what_would_differ() {
         (["uneven.mp4", "plain.mp4"], first.clone(), "evenly spaced"),
         (["fragments.mp4", "plain.mp4"], second.clone(), "fragmented"),
         (["plain.mp4", "clash.mp4"], second.clone(), "above 31 bits"),
-        (["plain.mp4", "bad-video.mp4"], second, "a source that"),
+        (
+            ["plain.mp4", "bad-video.mp4"],
+            second.clone(),
+            "a source that",
+        ),
+        (["plain.mp4", "blank.mp4"], second, "decoding"),
         (
             ["plain.mp4", "bad-audio.mp4"],
             first.clone(),
@@ -638,6 +680,20 @@ fn copied_video_beside_encoded_audio_keeps_a_movie_timescale_ffmpeg_reads() {
     let copy = ["-c", "copy"];
     let result = files.native(&["unedited-2200001.mp4"], &copy, "copy.mp4");
     assert!(result.status.success(), "{result:?}");
+}
+
+#[test]
+fn a_copy_of_unequal_clocks_keeps_a_movie_timescale_ffmpeg_reads() {
+    let files = Files::new("clocks");
+    let fine = ["-movie_timescale", "24000000"];
+    files.make("fine.mp4", "64x48", "48000", ["0", "0"], &fine);
+    files.make("late.mp4", "64x48", "44100", ["0.5", "0.613"], &[]);
+    files.make("even.mp4", "64x48", "48000", ["0", "0"], &[]);
+    let copy = ["-map", "0:v", "-map", "1:a", "-c", "copy"];
+    let why = "a movie timescale above 31 bits";
+    files.refused(&["fine.mp4", "late.mp4"], &copy, why);
+    let [native, pinned] = files.both(&["fine.mp4", "even.mp4"], &copy);
+    assert_eq!(native, pinned);
 }
 
 #[cfg(unix)]

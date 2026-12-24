@@ -420,7 +420,7 @@ fn encode_and_copy(
     let mut options = RemuxInputsOptions {
         interleave_packets: true,
         round_delays: false,
-        rebuild_durations: true,
+        rebuild_durations: job.encode.is_none(),
         enable_first_tracks: true,
         origins,
         timecodes: Vec::new(),
@@ -434,6 +434,8 @@ fn encode_and_copy(
         let request = super::encode::request(command, job, encoder, strict_safe)?;
         let input = Path::new(&command.input);
         super::encode::check_source(command, job.video, &[], job.reordered, input)?;
+        // The encode keeps the clock of its source, or a multiple of it.
+        common_timescale(movie.timescale, probe(open(video.input)?)?.timescale)?;
         Some(request)
     } else {
         if command.experimental
@@ -570,10 +572,21 @@ fn encode_and_copy(
 #[cfg(all(test, feature = "transcode"))]
 mod tests {
     use super::super::Stop;
-    use super::refuse_damage;
+    use super::{Temporary, refuse_damage};
     use crate::error::Failure;
     use crate::output::WriteFailure;
     use coreav_decode::{Error, ErrorKind};
+
+    #[test]
+    fn a_file_with_the_temporary_name_is_kept() {
+        let name = format!("coreav-temporary-{}.mp4", std::process::id());
+        let output = std::env::temp_dir().join(name);
+        let first = Temporary::create(&output).unwrap();
+        std::fs::write(&first.path, "kept").unwrap();
+        let error = Temporary::create(&output).err().unwrap();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&first.path).unwrap(), b"kept");
+    }
 
     #[test]
     fn only_a_failure_of_the_encoder_itself_reaches_the_fallback() {

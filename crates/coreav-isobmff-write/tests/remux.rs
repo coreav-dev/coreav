@@ -1908,6 +1908,55 @@ fn a_finer_movie_timescale_keeps_every_edit_exact() {
 }
 
 #[test]
+fn a_later_input_may_have_a_coarser_movie_timescale() {
+    use coreav_isobmff::Rational;
+    use coreav_isobmff_write::{InputStream, RemuxInputsOptions, remux_mp4_inputs_with_options};
+    let field = |bytes: &[u8], kind: &[u8; 4], at: usize| {
+        bytes.windows(4).position(|name| name == kind).unwrap() + at
+    };
+    let mut first = build(&file(vec![video(50, 25)]));
+    let mut late = aac(93, false);
+    late.edits = vec![(613, -1, 0x10000), (1984, 0, 0x10000)];
+    let mut second = build(&file(vec![late]));
+    let ticks = field(&second, b"tkhd", 24);
+    second[ticks..ticks + 4].copy_from_slice(&2597u32.to_be_bytes());
+    let mut copy = |clock: u32, origins: Vec<Rational>| {
+        for (kind, at, value) in [(b"mvhd", 16, clock), (b"elst", 12, 2 * clock)] {
+            let at = field(&first, kind, at);
+            first[at..at + 4].copy_from_slice(&value.to_be_bytes());
+        }
+        let mut out = Vec::new();
+        let written = remux_mp4_inputs_with_options(
+            vec![SliceSource::new(&first), SliceSource::new(&second)],
+            &[0, 1].map(|input| InputStream { input, stream: 0 }),
+            &[],
+            &Limits::default(),
+            &Allowlist::default(),
+            &RemuxInputsOptions {
+                origins,
+                ..RemuxInputsOptions::default()
+            },
+            &mut out,
+        );
+        written.map(|_| out.clone()).map_err(|_| out.len())
+    };
+    // The copied duration is in the ticks of the second input's own clock.
+    let out = copy(48_000, Vec::new()).unwrap();
+    let headers = out.windows(4).enumerate();
+    let audio = headers
+        .filter(|(_, kind)| kind == b"tkhd")
+        .nth(1)
+        .unwrap()
+        .0;
+    assert_eq!(out[audio + 24..audio + 28], (2597 * 48u32).to_be_bytes());
+    // An origin between two ticks raises the clock, here to 6,000,000 and
+    // then above 2^31 - 1.
+    let origin = vec![Rational::from_int(0), Rational::new(1, 48_000).unwrap()];
+    assert!(copy(1_000_000, origin.clone()).is_ok());
+    assert_eq!(copy(1_000_000_000, origin), Err(0));
+}
+
+#[test]
 fn video_origin_requires_the_first_decoded_sample_to_present_first() {
     let mut video = video(77, 25);
     video.edits.clear();

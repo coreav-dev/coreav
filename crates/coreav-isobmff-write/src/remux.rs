@@ -130,7 +130,7 @@ pub fn remux_mp4_inputs<S: Source, W: Write>(
 }
 
 /// [`remux_mp4_inputs`] with explicit packet-layout and duration policies.
-/// Input limits, movie-clock equality and metadata ownership are unchanged.
+/// Input limits, the rule for movie clocks and metadata ownership are unchanged.
 pub fn remux_mp4_inputs_with_options<S: Source, W: Write>(
     inputs: Vec<S>,
     streams: &[InputStream],
@@ -347,7 +347,7 @@ fn remux<S: Source, R: Source, W: Write>(
         return Err(unsupported("fragmented sources in a multiple-input remux").into());
     }
     let clock = movie_timescale.unwrap_or(movie.timescale);
-    let capped = movie_timescale.is_some();
+    let mut capped = movie_timescale.is_some();
     if movie_timescale.is_some() && clock.checked_rem(movie.timescale) != Some(0) {
         return Err(unsupported("a movie timescale that is no multiple of the source's").into());
     }
@@ -362,6 +362,7 @@ fn remux<S: Source, R: Source, W: Write>(
             )
             .into());
         }
+        capped |= other.timescale != movie.timescale;
         let scanned = scan(source, limits)?;
         if scanned.traks.len() != other.tracks.len().saturating_add(other.dropped.len()) {
             return Err(unsupported("track boxes that probe did not count").into());
