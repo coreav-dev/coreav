@@ -22,52 +22,43 @@ impl BoundaryStrength {
     }
 }
 
+/// Table 8-12 by Q, without the bit depth scale.
+static BETA: [u8; 52] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+    20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62, 64,
+];
+
+/// Table 8-12 by Q, without the bit depth scale.
+static TC: [u8; 54] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3,
+    3, 3, 3, 4, 4, 4, 5, 5, 6, 6, 7, 8, 9, 10, 11, 13, 14, 16, 18, 20, 22, 24,
+];
+
+#[inline]
 pub(super) fn thresholds(
     depth: BitDepth,
     qp: i32,
     offsets: [i32; 2],
     strength: BoundaryStrength,
 ) -> Result<(i32, i32), Error> {
-    if !(-6 * (i32::from(depth.bits()) - 8)..=51).contains(&qp)
-        || offsets.into_iter().any(|v| !(-6..=6).contains(&v))
-    {
+    let [beta_offset, tc_offset] = offsets;
+    let bits = depth.bits() - 8;
+    let valid = |offset: i32| (offset + 6) as u32 <= 12;
+    if !(-6 * i32::from(bits)..=51).contains(&qp) || !valid(beta_offset) || !valid(tc_offset) {
         return Err(Error::Qp);
     }
-    let index = (qp + 2 * offsets[0]).clamp(0, 51);
-    let beta = match index {
-        0..=15 => 0,
-        16..=28 => index - 10,
-        _ => 2 * index - 38,
-    };
-    let scale = 1 << (depth.bits() - 8);
+    let index = (qp + 2 * beta_offset).clamp(0, 51) as usize;
+    let beta = BETA.get(index).map_or(0, |&beta| i32::from(beta));
     Ok((
-        beta * scale,
-        tc(qp + 2 * (i32::from(strength.value()) - 1) + 2 * offsets[1]) * scale,
+        beta << bits,
+        tc(qp + 2 * (i32::from(strength.value()) - 1) + 2 * tc_offset) << bits,
     ))
 }
 
+#[inline]
 pub(super) fn tc(index: i32) -> i32 {
-    match index.clamp(0, 53) {
-        0..=17 => 0,
-        18..=26 => 1,
-        27..=30 => 2,
-        31..=34 => 3,
-        35..=37 => 4,
-        38..=39 => 5,
-        40..=41 => 6,
-        42 => 7,
-        43 => 8,
-        44 => 9,
-        45 => 10,
-        46 => 11,
-        47 => 13,
-        48 => 14,
-        49 => 16,
-        50 => 18,
-        51 => 20,
-        52 => 22,
-        _ => 24,
-    }
+    TC.get(index.clamp(0, 53) as usize)
+        .map_or(0, |&tc| i32::from(tc))
 }
 
 pub(super) fn curvature(line: [u16; 8]) -> [i32; 2] {
