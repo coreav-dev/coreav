@@ -27,7 +27,11 @@ pub(super) fn plan(command: &Command, reports: &[Report]) -> Result<Option<Copie
     if command.muxer != Muxer::Mp4 {
         return Ok(None);
     }
-    let Ok(selected) = select_sources(command, &streams, &ranges) else {
+    let selection = Command {
+        experimental: false,
+        ..command.clone()
+    };
+    let Ok(selected) = select_sources(&selection, &streams, &ranges) else {
         return Ok(None);
     };
     let output: Vec<(usize, &Stream)> = selected
@@ -73,7 +77,6 @@ pub(super) fn plan(command: &Command, reports: &[Report]) -> Result<Option<Copie
     ]
     .iter()
     .any(Option::is_some)
-        || command.frames.limit.is_some()
     {
         return refuse("seeking or trimming copied video beside encoded audio");
     }
@@ -95,9 +98,17 @@ pub(super) fn plan(command: &Command, reports: &[Report]) -> Result<Option<Copie
     {
         return refuse("an input that starts before time zero beside encoded audio");
     }
-    super::all_default(&output)?;
     if video.attached_pic {
         return refuse("a cover picture beside encoded audio");
+    }
+    super::all_default(&output)?;
+    if command.experimental
+        && !video
+            .entries
+            .iter()
+            .any(|(key, value)| *key == "codec_name" && *value == Value::Str("h264".to_owned()))
+    {
+        return refuse("-strict with a copied video other than H.264");
     }
     if audio
         .disposition
@@ -197,18 +208,17 @@ pub(super) fn write(
         let name = input(index).unwrap_or_default();
         Ok(BufferedSource::new(FileSource::open(Path::new(name))?))
     };
-    if (1..reports.len())
-        .filter_map(input)
-        .any(|name| output::same_file(Path::new(name), path))
-    {
-        return Err(Refusal::Usage(
-            "The output is also an input file; write to another path".to_owned(),
-        )
-        .into());
-    }
     let (allowlist, _) = crate::matroska::allowlists(None, false).map_err(|_| {
         Refusal::Usage("the default codec allowlists could not be built".to_owned())
     })?;
+    if command.experimental && super::encode::strict_may_change_a_copy(&mut open(job.video.input)?)
+    {
+        return Err(Refusal::not_native(
+            "-strict with a copied video that may have a stereo, spherical or Dolby Vision \
+             configuration (ffmpeg would then write it)",
+        )
+        .into());
+    }
     let limits = Limits::default();
     let mut files = vec![open(0)?];
     let mut video = job.video;

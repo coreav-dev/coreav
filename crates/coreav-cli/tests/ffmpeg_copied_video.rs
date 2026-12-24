@@ -77,6 +77,26 @@ impl Files {
         oracle(&args);
     }
 
+    /// `source` with a cover picture beside its streams.
+    fn cover(&self, name: &str, source: &str) {
+        let picture = self.path("cover.png");
+        let source = self.path(source);
+        let path = self.path(name);
+        oracle(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=s=16x16",
+            "-frames:v",
+            "1",
+            &picture,
+        ]);
+        let mut args = vec!["-i", &source, "-i", &picture, "-map", "0", "-map", "1"];
+        args.extend(["-c", "copy", "-strict", "-2"]);
+        args.extend(["-disposition:v:1", "attached_pic", &path]);
+        oracle(&args);
+    }
+
     fn command(&self, inputs: &[&str], options: &[&str], output: &str) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_coreav"));
         command.args(["ffmpeg", "-y"]);
@@ -123,7 +143,7 @@ impl Files {
             }
         };
         let list = |document: &mut Value, name: &str| -> Vec<Value> {
-            document[name].as_array_mut().unwrap().drain(..).collect()
+            std::mem::take(document[name].as_array_mut().unwrap())
         };
         let mut streams = list(&mut document, "streams");
         for stream in &mut streams {
@@ -202,6 +222,7 @@ fn copied_video_beside_encoded_audio_matches_the_oracle() {
         ["0", "0"],
         &["-timecode", "01:00:00:00"],
     );
+    files.cover("cover.mp4", "first.mp4");
     let one = ["-map", "0:v:0", "-map", "0:a:0"];
     for (inputs, options) in [
         (&["first.mp4"][..], with(&[], &[])),
@@ -215,6 +236,7 @@ fn copied_video_beside_encoded_audio_matches_the_oracle() {
         (&["second.mp4"], with(&[], &["-ar", "44100", "-ac", "1"])),
         (&["late-video.mp4"], with(&[], &[])),
         (&["timecode.mp4"], with(&[], &[])),
+        (&["cover.mp4"], with(&[], &[])),
         (&["first.mp4", "first.mp4"], with(&[], &[])),
         // The larger video is the second input's, the audio the first's.
         (&["first.mp4", "second.mp4"], with(&[], &[])),
@@ -305,6 +327,27 @@ fn copied_video_beside_encoded_audio_refuses_what_would_differ() {
         bytes[at + 7] &= !1;
     }
     std::fs::write(files.path("quiet.mp4"), bytes).unwrap();
+    files.cover("cover.mp4", "plain.mp4");
+    // An edit that ends the video at half its length.
+    let mut bytes = std::fs::read(files.path("plain.mp4")).unwrap();
+    let edit = bytes.windows(4).position(|kind| kind == b"elst").unwrap() + 12;
+    let length = u32::from_be_bytes(bytes[edit..edit + 4].try_into().unwrap());
+    bytes[edit..edit + 4].copy_from_slice(&(length / 2).to_be_bytes());
+    std::fs::write(files.path("cut.mp4"), bytes).unwrap();
+    // Without an edit list, composition offsets lowered by two frames start
+    // the video before time zero.
+    let signed = ["-use_editlist", "0", "-movflags", "negative_cts_offsets"];
+    files.make("early.mp4", "64x48", "48000", ["0", "0"], &signed);
+    let mut bytes = std::fs::read(files.path("early.mp4")).unwrap();
+    let table = bytes.windows(4).position(|kind| kind == b"ctts").unwrap() + 4;
+    assert_eq!(bytes[table], 1);
+    let runs = u32::from_be_bytes(bytes[table + 4..table + 8].try_into().unwrap());
+    for run in 0..usize::try_from(runs).unwrap() {
+        let at = table + 12 + 8 * run;
+        let offset = i32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+        bytes[at..at + 4].copy_from_slice(&(offset - 1024).to_be_bytes());
+    }
+    std::fs::write(files.path("early.mp4"), bytes).unwrap();
     let chapters = files.path("chapters.txt");
     std::fs::write(
         &chapters,
@@ -333,6 +376,27 @@ fn copied_video_beside_encoded_audio_refuses_what_would_differ() {
         (&["fast.mp4"], with(&[], &[]), "8 to 64 kHz"),
         (&["fragments.mp4"], with(&[], &[]), "fragmented"),
         (&["quiet.mp4"], with(&[], &[]), "default disposition"),
+        (
+            &["cover.mp4"],
+            with(&["-map", "0:v:1", "-map", "0:a"], &[]),
+            "a cover picture",
+        ),
+        (&["cut.mp4"], with(&[], &[]), "presentation end"),
+        (
+            &["plain.mp4", "early.mp4"],
+            with(&["-map", "0:v", "-map", "1:a"], &[]),
+            "before time zero",
+        ),
+        (
+            &["plain.mp4"],
+            with(&[], &["-map_metadata", "-1"]),
+            "-map_metadata",
+        ),
+        (
+            &["plain.mp4"],
+            with(&[], &["-frames:v", "3"]),
+            "image and raw-video options",
+        ),
         (&["chapters.mp4"], with(&[], &[]), "chapters"),
         (&["plain.mp4", "chapters.mp4"], with(&[], &[]), "chapters"),
         (

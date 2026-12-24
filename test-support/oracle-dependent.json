@@ -226,6 +226,7 @@
     "unmatched_pcm_beside_video_refuses_without_touching_the_destination"
   ],
   "crates/coreav-cli/tests/ffmpeg_strict.rs": [
+    "strict_experimental_beside_copied_video",
     "strict_experimental_leaves_encodes_unchanged",
     "strict_experimental_refuses_stereo_and_spherical_video",
     "strict_refusals_preserve_destinations"

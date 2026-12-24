@@ -21,6 +21,10 @@ The video copy is checked before the audio is encoded, so a file the copy refuse
 - Audio with a name, a tag other than its language, or another disposition; audio the AAC encode does not take ([transcode.md](transcode.md)).
 - Video from another input than the first when their movie timescales differ.
 
+## `-strict -2`
+
+The option after the inputs changes the copy of an H.264 stream only when the file has a stereo, spherical or Dolby Vision configuration, which the pinned FFmpeg then writes to the output. The command is native when no `st3d`, `sv3d`, `uuid`, `vexu`, `hfov`, `cmov`, `dvcC`, `dvvC`, `dvwC`, `hvcE` or `avcE` stands anywhere outside the video file's media data, and at most 16 MiB does. This refuses some files FFmpeg copies unchanged. Frame packing messages inside the stream do not matter, because the packets are copied. Copied video of other codecs stays on the fallback with this option.
+
 ## Differences from FFmpeg
 
 There are none beyond those of the two parts. A plain copy keeps the source's media timescale and names handlers by their type. An audio-only encode keeps the source's presentation: late audio starts at its own time, where FFmpeg's starts earlier by the encoder's delay, and Opus sources and audio edited inside a packet are encoded from the samples the source presents.
@@ -34,5 +38,6 @@ Input options that CoreAV does not take, such as `-threads:a 1`, keep the whole 
 ## Verification
 
 - `ffmpeg_copied_video.rs` compares complete listings with the pinned FFmpeg 9.0.2: one and several inputs, automatic selection and explicit maps in both orders, late video, a timecode, tags, bit rates and faststart.
-- The same target covers the late-audio start, every refusal above that a generated file can show, strict-safe mode and an output that names an input.
+- `ffmpeg_strict.rs` runs FFmpeg with and without `-strict -2` on copies: where its output changes, CoreAV must refuse; where CoreAV is native, both outputs must stay the same.
+- The first target also covers the late-audio start, every refusal above that a generated file can show, strict-safe mode and an output that names an input.
 - `copied_video_aac_encoding_preserves_destinations_and_exact_fallback` covers strict-safe mode with a program that records any call, and the exact fallback.

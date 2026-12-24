@@ -263,6 +263,80 @@ fn strict_experimental_refuses_stereo_and_spherical_video() {
 }
 
 #[test]
+fn strict_experimental_beside_copied_video() {
+    let (dir, source) = fixture("copied");
+    let copy = ["-c:v", "copy", "-c:a", "aac"];
+    let strict = ["-c:v", "copy", "-c:a", "aac", "-strict", "-2"];
+    let packed = dir.0.join("packed.mp4");
+    let packing = ["-x264-params", "frame-packing=3", "-c:a", "copy"];
+    oracle(
+        &[
+            &["-i", text(&source), "-c:v", "libx264"],
+            &packing[..],
+            &[text(&packed)],
+        ]
+        .concat(),
+    );
+    let output = dir.0.join("output.mp4");
+    for input in [&source, &packed] {
+        assert!(!oracle_differs(&dir.0, input, &copy, "mp4"));
+        let plain = encodes(input, &copy, &output);
+        assert_eq!(plain, encodes(input, &strict, &output));
+        let second = [&["-i", text(&source)], &copy[..]].concat();
+        let plain = encodes(input, &second, &output);
+        let second = [&["-i", text(&source)], &strict[..]].concat();
+        assert_eq!(plain, encodes(input, &second, &output));
+    }
+
+    let bytes = std::fs::read(&source).unwrap();
+    let entry: [&[u8; 4]; 7] = [
+        b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsd", b"avc1",
+    ];
+    let mut dolby = vec![1, 0, 0x12, 0x15, 0x20];
+    dolby.resize(24, 0);
+    let eyes = full(b"eyes", &full(b"stri", &[0, 0, 0, 0, 3]));
+    for (kind, body) in [
+        (b"st3d", vec![0, 0, 0, 0, 2]),
+        (b"vexu", eyes),
+        (b"hfov", 63_500u32.to_be_bytes().to_vec()),
+        (b"dvcC", dolby.clone()),
+        (b"dvvC", dolby.clone()),
+        (b"dvwC", dolby.clone()),
+        (b"hvcE", dolby),
+    ] {
+        for parent in [&entry[..], &entry[..2]] {
+            let mut file = bytes.clone();
+            insert(&mut file, parent, &full(kind, &body));
+            let boxed = dir.0.join("boxed.mp4");
+            std::fs::write(&boxed, file).unwrap();
+            assert!(
+                oracle_differs(&dir.0, &boxed, &copy, "mp4"),
+                "{kind:?} {parent:?}"
+            );
+            encodes(&boxed, &copy, &output);
+            refuses(&[&["-i", text(&boxed)], &strict[..]].concat(), &output);
+            // The second input's video is the one copied.
+            let maps = ["-map", "1:v", "-map", "0:a"];
+            let inputs = ["-i", text(&source), "-i", text(&boxed)];
+            refuses(&[&inputs[..], &maps, &strict].concat(), &output);
+        }
+    }
+
+    let hevc = dir.0.join("hevc.mp4");
+    let quiet = [
+        "-c:v",
+        "libx265",
+        "-x265-params",
+        "log-level=0",
+        "-c:a",
+        "copy",
+    ];
+    oracle(&[&["-i", text(&source)], &quiet[..], &[text(&hevc)]].concat());
+    encodes(&hevc, &copy, &output);
+    refuses(&[&["-i", text(&hevc)], &strict[..]].concat(), &output);
+}
+
+#[test]
 fn strict_refusals_preserve_destinations() {
     let (dir, source) = fixture("refusals");
     let input = text(&source);
