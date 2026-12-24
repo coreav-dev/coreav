@@ -1325,13 +1325,11 @@ impl Search<'_> {
             }
         }
         if inter.skip {
-            luma.levels = [[0; 16]; 16];
             chroma.mode = 0;
-            chroma.levels = [[[0; 16]; 4]; 2];
-            chroma.dc = [[0; 4]; 2];
         } else {
             let quant = t::Quant::of(self.decision.qp)?;
-            luma.levels = luma.tile.code_luma(self.decision.source, quant)?;
+            luma.tile
+                .code_luma(self.decision.source, quant, &mut luma.levels)?;
             chroma.residual(self.decision.csources, t::chroma_qp(self.decision.qp))?;
         }
         self.decision.score(slot, 0, ceiling)
