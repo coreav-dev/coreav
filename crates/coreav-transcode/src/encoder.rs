@@ -1543,13 +1543,16 @@ impl<S: Sink> Process<S> {
 }
 
 impl<S: Sink> Drop for Process<S> {
-    /// Stops the writer and tells the keeper to kill the encoder; never
-    /// blocks.
+    /// Stops the writer, tells the keeper to kill the encoder, and waits up
+    /// to [`REPORT_PATIENCE`] for the writer to end: `exec` restores
+    /// `SIGPIPE`'s default action, so a write to the killed encoder during
+    /// it would end the process.
     fn drop(&mut self) {
         self.shared.stop();
         if let Some(keeper) = self.keeper.take() {
             let _ = keeper.send(());
         }
+        let _ = self.writer_done.recv_timeout(REPORT_PATIENCE);
     }
 }
 
@@ -1968,6 +1971,33 @@ mod tests {
             "all process actors must release the spool owner"
         );
         std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_an_encoder_waits_for_its_writer() {
+        let program = Path::new("/bin/sleep");
+        let (ended, writer) = mpsc::channel();
+        let mut process = Process::spawn_using(
+            "synthetic-reader",
+            "blocks",
+            Start {
+                command: exec::direct_command(program, &["30".into()]),
+                program,
+                deadline: Instant::now() + Duration::from_secs(20),
+                sink: |_: &[u8]| Ok(()),
+                keep_alive: None,
+            },
+            move |stdin, shared| {
+                write_frames(stdin, shared, None);
+                std::thread::sleep(Duration::from_millis(50));
+                ended.send(()).unwrap();
+            },
+        )
+        .unwrap();
+        process.enqueue(vec![0; 4 << 20]).unwrap();
+        drop(process);
+        assert_eq!(writer.try_recv(), Ok(()));
     }
 
     #[test]
