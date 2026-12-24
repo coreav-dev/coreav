@@ -320,13 +320,14 @@ fn frame_head<S: Source>(track: &Track, packet: &coreav_mkv::Packet, source: &mu
         _ => return Vec::new(),
     };
     // The frame's bytes fill the head up to its length.
-    let room = FRAME_HEAD.saturating_sub(head.len() as u64);
+    let start = head.len();
+    let room = FRAME_HEAD.saturating_sub(start as u64);
     let n = packet.stored_size.min(room);
-    let mut bytes = vec![0u8; usize::try_from(n).unwrap_or(0)];
-    if source.read_exact_at(packet.offset, &mut bytes).is_err() {
+    head.resize(start + usize::try_from(n).unwrap_or(0), 0);
+    let bytes = head.get_mut(start..).unwrap_or_default();
+    if source.read_exact_at(packet.offset, bytes).is_err() {
         return Vec::new();
     }
-    head.extend_from_slice(&bytes);
     head
 }
 
