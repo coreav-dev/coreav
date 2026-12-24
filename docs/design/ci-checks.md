@@ -139,7 +139,10 @@ fail a pull request that did not touch the code. Each step that installs
 Rust repeats that version, because cargo follows the file: a step that
 installed another one would give its targets to a compiler the job does not
 use. The check fails when the two differ, and `OTHER_TOOLCHAINS` in the
-script lists the jobs that need another version.
+script lists the jobs that need another version, or that read theirs from
+another file in an earlier step. A job that builds a commit chosen when it
+is started sets `RUSTUP_TOOLCHAIN`, because cargo would follow that
+commit's file.
 
 The same `deny.yml` job runs actionlint (a pinned release, shellcheck and
 pyflakes off) over the workflows, so an expression that names a context

@@ -147,17 +147,24 @@ READS_BUCKET = re.compile(r'(?<![\w.-])vars(?:\.coreav_corpus_r2_bucket(?![\w-])
 # docs/measurements/compat-0.1.0/judging.json registers this workflow's bytes.
 REGISTERED = {'compat-0.1.0.yml'}
 # The action that installs Rust, and the jobs that install another version
-# than rust-toolchain.toml's.
+# than rust-toolchain.toml's: a fixed one, or the one an earlier step reads
+# from the file that owns it.
 RUST_INSTALLER = 'dtolnay/rust-toolchain@'
 RUST_VERSION = re.compile(r'\A\d+\.\d+\.\d+\Z')
 OTHER_TOOLCHAINS = {
     ('ci.yml', 'bench-guard'): '1.99.1',
+    ('ci.yml', 'msrv'): '${{ steps.msrv.outputs.version }}',
+    ('codec-coverage.yml', 'coverage-build'): '${{ steps.rust.outputs.version }}',
+    ('codec-status.yml', 'timing'): '${{ steps.rust.outputs.version }}',
     ('hevc-threading.yml', 'thread-sanitizer'): 'nightly',
+    ('npm.yml', 'binaries'): '${{ steps.rust.outputs.version }}',
+    ('release.yml', 'release-build'): '${{ steps.rust.outputs.version }}',
+    ('svt-av1-native.yml', 'svt-native'): '${{ steps.rust.outputs.version }}',
     ('vp9-conformance.yml', 'adapter-contract'): '1.99.0',
     ('vp9-conformance.yml', 'build-round'): '1.99.0',
     ('vp9-conformance.yml', 'pixel-ceiling'): '1.99.0',
+    ('wasm.yml', 'wasm-module'): '${{ steps.rust.outputs.version }}',
 }
-READ_VERSION = re.compile(r'\A\$\{\{ steps\.[\w-]+\.outputs\.version \}\}\Z')
 STOPS_SHELL = ('help', 'version', 'dump-strings', 'dump-po-strings')
 TAKES_OPERAND = ('rcfile', 'init-file')
 
@@ -720,7 +727,7 @@ def toolchain_problems(workflow, text, channel):
         job = path[1] if path[0] == 'jobs' else None
         wanted = OTHER_TOOLCHAINS.get((workflow, job), channel)
         found = values.get(path[:-1] + ('with', 'toolchain'))
-        if found != wanted and not READ_VERSION.match(found or ''):
+        if found != wanted:
             problems.append(f'{workflow}: line {scalar["line"]}: the job `{job}` installs Rust `{found}`: write '
                             f'`toolchain: {wanted}`, or list the job in OTHER_TOOLCHAINS (scripts/workflow_check.py) '
                             'if it needs another version than rust-toolchain.toml\'s')
