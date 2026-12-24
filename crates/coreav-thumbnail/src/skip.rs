@@ -36,6 +36,8 @@ pub(crate) enum Rule {
 /// SEI payload types local to their picture: buffering period (0), picture
 /// timing (1), filler (3), user data registered (4) and unregistered (5).
 const LOCAL_SEI: [u32; 5] = [0, 1, 3, 4, 5];
+/// H.264's frame packing arrangement (ITU-T H.264 Annex D).
+const FRAME_PACKING: u32 = 45;
 /// HEVC's decoded picture hash (132), in a suffix SEI.
 const HEVC_PICTURE_HASH: u32 = 132;
 
@@ -107,6 +109,19 @@ impl Rule {
         slices > 0
     }
 
+    /// Whether an H.264 `packet` carries a frame packing arrangement, or
+    /// SEI that cannot be read.
+    pub(crate) fn may_pack_views(self, packet: &[u8]) -> bool {
+        units(self.length(), packet).is_none_or(|nals| {
+            nals.iter().any(|nal| match nal.split_first() {
+                Some((head, payload)) if head & 0x1F == 6 => {
+                    sei_types(payload).is_none_or(|types| types.contains(&FRAME_PACKING))
+                }
+                _ => false,
+            })
+        })
+    }
+
     fn unit(self, nal: &[u8], top: u8) -> Unit {
         match self {
             Self::Avc { .. } => {
@@ -173,6 +188,17 @@ fn units(length: usize, packet: &[u8]) -> Option<Vec<&[u8]>> {
 /// is local to its picture: [`LOCAL_SEI`] or one of `also`. Anything it
 /// cannot read is not.
 fn sei_is_local(payload: &[u8], also: &[u32]) -> bool {
+    sei_types(payload).is_some_and(|types| {
+        !types.is_empty()
+            && types
+                .iter()
+                .all(|kind| LOCAL_SEI.contains(kind) || also.contains(kind))
+    })
+}
+
+/// The payload types of an SEI unit's messages, or `None` when a message
+/// cannot be read.
+fn sei_types(payload: &[u8]) -> Option<Vec<u32>> {
     // The RBSP: emulation prevention bytes (0x03 after two zero bytes)
     // removed (ITU-T H.264 7.4.1, H.265 7.4.2).
     let mut rbsp = Vec::with_capacity(payload.len());
@@ -186,28 +212,18 @@ fn sei_is_local(payload: &[u8], also: &[u32]) -> bool {
         rbsp.push(b);
     }
     let mut rest = rbsp.as_slice();
-    let mut messages = 0usize;
+    let mut types = Vec::new();
     // sei_message() until rbsp_trailing_bits (0x80 and zero bytes).
     while let Some(&first) = rest.first() {
         if first == 0x80 && rest.iter().skip(1).all(|b| *b == 0) {
             break;
         }
-        let Some((kind, tail)) = read_value(rest) else {
-            return false;
-        };
-        let Some((size, tail)) = read_value(tail) else {
-            return false;
-        };
-        if !LOCAL_SEI.contains(&kind) && !also.contains(&kind) {
-            return false;
-        }
-        let Some(tail) = usize::try_from(size).ok().and_then(|s| tail.get(s..)) else {
-            return false;
-        };
-        rest = tail;
-        messages += 1;
+        let (kind, tail) = read_value(rest)?;
+        let (size, tail) = read_value(tail)?;
+        rest = tail.get(usize::try_from(size).ok()?..)?;
+        types.push(kind);
     }
-    messages > 0
+    Some(types)
 }
 
 /// An SEI payload type or size: 0xFF bytes summed, then the last byte.
@@ -255,6 +271,12 @@ mod tests {
         assert!(!rule.disposable(&pack(4, &[grain, &[0x01, 0x9A]]), 0));
         // A malformed SEI: kept.
         assert!(!rule.disposable(&pack(4, &[&[0x06, 5, 9, 1], &[0x01, 0x9A]]), 0));
+        // Two views in a frame (type 45), alone or after another message.
+        let views: &[u8] = &[0x06, 5, 1, 0xAA, 45, 1, 0x00, 0x80];
+        assert!(rule.may_pack_views(&pack(4, &[&[0x09, 0xF0], views, &[0x65, 0x88]])));
+        assert!(rule.may_pack_views(&pack(4, &[&[0x06, 5, 9, 1], &[0x65, 0x88]])));
+        assert!(rule.may_pack_views(&[0, 0, 0, 9, 0x65]));
+        assert!(!rule.may_pack_views(&pack(4, &[sei, grain, &[0x65, 45, 45]])));
         // A reference slice, an IDR, a parameter set.
         assert!(!rule.disposable(&pack(4, &[&[0x41, 0x9A]]), 0));
         assert!(!rule.disposable(&pack(4, &[&[0x65, 0x88]]), 0));

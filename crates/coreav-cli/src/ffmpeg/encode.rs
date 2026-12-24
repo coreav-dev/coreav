@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use coreav_frame::Rect;
-use coreav_isobmff::{BufferedSource, FileSource, Rational};
+use coreav_isobmff::{BufferedSource, FileSource, Parsed, Rational, Source, parse_box_header};
 use coreav_thumbnail::ThumbnailOptions;
 use coreav_transcode::PixelFormat;
 use coreav_transcode::aac;
@@ -484,6 +484,38 @@ pub(super) fn check_container(
     }
 }
 
+/// Whether an MP4 movie holds a `uuid` box, where Spherical Video V1 keeps
+/// its layout, or cannot be read. Matroska states the layout in the track.
+fn may_be_spherical<S: Source>(source: &mut S, container: coreav_thumbnail::Container) -> bool {
+    if container != coreav_thumbnail::Container::Mp4 {
+        return false;
+    }
+    let mut movie = || -> Option<Vec<u8>> {
+        let len = source.len().ok()?;
+        let mut at = 0u64;
+        loop {
+            let room = len.checked_sub(at)?;
+            let mut head = vec![0; usize::try_from(room.min(32)).ok()?];
+            source.read_exact_at(at, &mut head).ok()?;
+            let Ok(Parsed::Done(header)) = parse_box_header(&head, at, room) else {
+                return None;
+            };
+            if header.kind.0 == *b"moov" {
+                if header.payload_len() > coreav_isobmff::Limits::default().max_movie_bytes {
+                    return None;
+                }
+                let mut bytes = vec![0; usize::try_from(header.payload_len()).ok()?];
+                source
+                    .read_exact_at(header.payload_offset(), &mut bytes)
+                    .ok()?;
+                return Some(bytes);
+            }
+            at = header.end();
+        }
+    };
+    movie().is_none_or(|bytes| bytes.windows(4).any(|word| word == b"uuid"))
+}
+
 /// Whether `pts`, sorted, are evenly spaced: one interval above zero
 /// between every two. A repeated time is not: `ffmpeg` cannot keep both
 /// frames at a constant rate, where the pipeline moves the second one on.
@@ -554,6 +586,16 @@ fn check_source(
              (ffmpeg's default decode does not apply every such crop)",
         )
         .into());
+    }
+    if command.experimental {
+        let mut source = BufferedSource::new(FileSource::open(input).map_err(WriteFailure::from)?);
+        if stream.may_pack_views(&mut source) || may_be_spherical(&mut source, stream.container) {
+            return Err(Refusal::not_native(
+                "-strict on a video that may be stereo or spherical \
+                 (ffmpeg would then write the layout)",
+            )
+            .into());
+        }
     }
     if reordered
         && !command.encoding.passthrough

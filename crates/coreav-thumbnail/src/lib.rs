@@ -649,6 +649,25 @@ impl VideoStream {
         };
         read_bytes(source, packet.offset, packet.size, prefix, max)
     }
+
+    /// Whether a frame may hold two views: an H.264 packet carries a frame
+    /// packing arrangement SEI message (ITU-T H.264 Annex D), a packet cannot
+    /// be read, or the codec is not H.264, VP8, VP9 or AV1.
+    pub fn may_pack_views<S: Source>(&self, source: &mut S) -> bool {
+        match self.stream.codec {
+            Codec::Vp8 | Codec::Vp9 | Codec::Av1 => return false,
+            Codec::H264 => {}
+            _ => return true,
+        }
+        let Some(rule) = skip::Rule::of(self.stream.codec, self.stream.config.as_ref()) else {
+            return true;
+        };
+        let max = coreav_decode::Limits::default().max_packet_bytes;
+        (0..self.packets.len()).any(|index| {
+            self.read_packet(source, index, max)
+                .map_or(true, |packet| rule.may_pack_views(&packet))
+        })
+    }
 }
 
 /// The whole video stream [`thumbnail`] would decode, chosen as it chooses
