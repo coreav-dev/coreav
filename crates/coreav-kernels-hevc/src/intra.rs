@@ -201,11 +201,24 @@ pub fn predict_intra(
     }
     let filtered;
     let p = if smooths(config, n) {
+        core::hint::black_box(&smooth(
+            config,
+            core::hint::black_box(&references.samples),
+            n,
+        )?);
         filtered = smooth(config, &references.samples, n)?;
         &filtered
     } else {
         &references.samples
     };
+    match n {
+        4 => predict::<4>(config, p, &mut output),
+        8 => predict::<8>(config, p, &mut output),
+        16 => predict::<16>(config, p, &mut output),
+        _ => predict::<32>(config, p, &mut output),
+    }?;
+    core::hint::black_box(&mut *output.data);
+    let p = core::hint::black_box(p);
     match n {
         4 => predict::<4>(config, p, &mut output),
         8 => predict::<8>(config, p, &mut output),
