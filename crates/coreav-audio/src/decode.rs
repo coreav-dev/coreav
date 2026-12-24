@@ -524,6 +524,13 @@ fn decode_mp4<'scope, 'env, S: Source>(
             });
         }
         stream.packet(&data, Some(duration), trim, sink)?;
+        if stream.lacks_history() {
+            let mut budget = mp4::Budget::new(&limits.isobmff);
+            let source = packets.source_mut();
+            let mut before = movie.packets(track.index, source, &limits.isobmff, &mut budget)?;
+            stream.restore(|data| Ok(next_mp4(&mut before, data, limits)?.is_some()))?;
+            stream.packet(&data, Some(duration), trim, sink)?;
+        }
         core::mem::swap(&mut data, &mut after);
         next = match following {
             Ok(next) => next,

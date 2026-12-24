@@ -132,6 +132,8 @@ impl Worker {
     /// channel) is primed with that much, and its job boundaries may then
     /// differ from one pass. An AAC frame needs the overlap and window
     /// shape of the frame before, which that frame alone sets: one packet.
+    /// A coupling channel that frame lacks needs an earlier one, and may
+    /// then differ from one pass.
     fn priming(&self, packets: &[&[u8]], stereo: bool) -> usize {
         match &self.decoder {
             Decoder::Flac(_) | Decoder::Opus(_) => 0,
@@ -219,6 +221,25 @@ impl Worker {
         };
         interleave(&self.pcm, 0, self.pcm.frames(), self.format, out, at);
         Ok(decoded)
+    }
+
+    /// Packets before the last one decoded were passed over
+    /// ([`Stream::skip`]).
+    fn pass_over(&mut self) {
+        #[cfg(feature = "aac")]
+        if let Decoder::Aac(decoder) = &mut self.decoder {
+            decoder.pass_over();
+        }
+    }
+
+    /// Whether the last packet was not decoded because it needs one passed
+    /// over.
+    fn lacks_history(&self) -> bool {
+        match &self.decoder {
+            #[cfg(feature = "aac")]
+            Decoder::Aac(decoder) => decoder.lacks_history(),
+            _ => false,
+        }
     }
 
     /// The samples per channel every packet decodes to, for a codec whose
@@ -936,10 +957,34 @@ impl<'scope> Stream<'scope> {
         if let Some(last) = last {
             self.worker.reset(count.saturating_sub(1));
             let _ = self.worker.decode(last, &mut Vec::new(), 0);
+            self.worker.pass_over();
         }
         let frame = self.worker.packet_frames().unwrap_or(0);
         self.out.packets += count;
         self.out.emit(count.saturating_mul(frame), None, sink)
+    }
+
+    /// Whether the last packet was left out because it needs a packet passed
+    /// over: [`Stream::restore`] first, then the packet again.
+    pub(crate) fn lacks_history(&self) -> bool {
+        self.pool.is_none() && self.worker.lacks_history()
+    }
+
+    /// Sets the decoder as the packets before the next one leave it, which
+    /// `read` gives from the first on, until it gives none.
+    pub(crate) fn restore(
+        &mut self,
+        mut read: impl FnMut(&mut Vec<u8>) -> Result<bool, Error>,
+    ) -> Result<(), Error> {
+        let (mut data, mut out) = (Vec::new(), Vec::new());
+        self.worker.reset(0);
+        for _ in 0..self.out.packets {
+            if !read(&mut data)? {
+                break;
+            }
+            let _ = self.worker.decode(&data, &mut out, 0);
+        }
+        Ok(())
     }
 
     /// Whether everything the sink wants has been written, when what is
@@ -1043,7 +1088,11 @@ impl<'scope> Stream<'scope> {
             // takes the packet's samples from its start by their count.
             let mut bytes = core::mem::take(&mut self.bytes);
             let result = self.worker.decode(data, &mut bytes, 0);
-            let written = self.out.commit(result, &bytes, duration, trim, sink);
+            let written = if self.worker.lacks_history() {
+                Ok(())
+            } else {
+                self.out.commit(result, &bytes, duration, trim, sink)
+            };
             self.bytes = bytes;
             return written;
         };

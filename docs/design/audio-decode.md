@@ -201,7 +201,13 @@ one span of the media (no edit list, or one media edit):
   so the packet that holds the first wanted sample is known without reading
   the others, and it needs the state of one packet before it ("Threads"). That
   one is decoded and dropped. Noise bands keep their values, since they depend
-  on the packet's position in the stream.
+  on the packet's position in the stream. An independently switched coupling
+  channel can need more: when the packet before does not have it, its overlap
+  is the one of the last packet that did (below). `Decoder::pass_over` makes
+  the decoder report the first wanted packet that needs such an overlap
+  instead of decoding it. The packets from the track's first on are then
+  decoded and dropped, which sets the exact state, and the packet is decoded
+  again.
 - FLAC, MP3 and Opus packets before the range are decoded: their sample counts
   are only in the packets, and an MP3 frame's state can reach back further than
   a bounded number of packets. Matroska tracks are decoded whole.
@@ -1362,7 +1368,16 @@ question every pipeline user's.
   4.6.8.3.3 does, even where the CCE's own TNS filter has spread energy
   into them; `al07` at 48 kHz and up needs this (round 1 missed those
   eight streams without it). A CCE whose target element is not in the
-  frame couples into nothing.
+  frame couples into nothing. A frame may lack a CCE that earlier frames had:
+  a `raw_data_block()` holds "from 0 to at most 16 instances" of an element
+  (4.5.2.1.1). When an independently switched one returns, it overlaps with
+  the last frame that had it. ISO/IEC 14496-3:2009 does not decide this: for
+  each channel it adds the first half of a windowed sequence to "the second
+  half of the previous block windowed sequence" (4.6.11.1), "the second
+  (right) half of the previous window_sequence" (4.6.11.3.3), and does not
+  say which one is previous for a channel the frame before lacks. A job of
+  the threaded decode is primed with one packet, so such a stream can decode
+  to other samples there.
 - **Numerics**: 32-bit floating point throughout, full scale ±1.0 (the
   standard's 16-bit full scale is 32,768). |q|^(4/3) comes from a table of
   the 8,192 values a codeword can carry, and 2^((sf - 100) / 4) from the

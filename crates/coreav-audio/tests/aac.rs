@@ -157,6 +157,35 @@ fn stream(count: usize, channels: u32, seed: u64) -> Vec<Vec<u8>> {
         .collect()
 }
 
+/// `count` frames of one SCE, each followed by up to two coupling channels
+/// of it, which other frames lack: independently switched or not, their
+/// bands noise.
+fn coupled_stream(count: usize, seed: u64) -> Vec<Vec<u8>> {
+    let mut rng = Rng(seed);
+    (0..count)
+        .map(|_| {
+            let mut bits = Bits::default();
+            bits.put(0, 3); // ID_SCE
+            bits.put(0, 4);
+            ics(&mut bits, &mut rng, 0);
+            for tag in 0..rng.next() % 3 {
+                bits.put(2, 3); // ID_CCE
+                bits.put(tag, 4);
+                bits.put(u32::from(rng.next() % 4 != 0), 1); // ind_sw_cce_flag
+                bits.put(0, 3); // num_coupled_elements
+                bits.put(0, 1); // cc_target_is_cpe
+                bits.put(0, 4); // cc_target_tag_select
+                bits.put(1, 1); // cc_domain
+                bits.put(0, 1); // gain_element_sign
+                bits.put(0, 2); // gain_element_scale
+                ics(&mut bits, &mut rng, 12);
+            }
+            bits.put(7, 3); // ID_END
+            bits.bytes
+        })
+        .collect()
+}
+
 fn element(id: &[u8], payload: &[u8]) -> Vec<u8> {
     let mut out = id.to_vec();
     out.push(0x01);
@@ -437,6 +466,43 @@ fn part_of_a_stream_is_that_part_of_the_whole() {
                 );
             }
         }
+    }
+}
+
+/// A coupling channel overlaps with the last frame that had it, which can
+/// be any number of packets before the part, or with silence after a damaged
+/// packet. The first such frame can come after samples were written.
+#[test]
+fn a_part_after_a_gap_in_a_coupling_channel_is_that_part_of_the_whole() {
+    let mut frames = coupled_stream(80, 5);
+    for damaged in [45, 61] {
+        frames[damaged].truncate(3);
+    }
+    let file = mp4(&esds(0x40, Some(&config(2, 1)), false), &frames);
+    let limits = Limits::default();
+    let (summary, whole) = decode_with(&file, 1, &limits).unwrap();
+    assert!(
+        summary
+            .warnings
+            .iter()
+            .any(|w| matches!(w, Warning::Concealed { packets: 2, .. })),
+        "{:?}",
+        summary.warnings
+    );
+    let options = Options {
+        threads: 1,
+        format: SampleFormat::F32,
+        ..Options::default()
+    };
+    for (first, count) in (1..80).flat_map(|first| [(first, 1), (first, 12)]) {
+        let last = (first + count).min(80);
+        let mut sink = Keep {
+            wanted: Some(first * 1024..last * 1024),
+            ..Keep::default()
+        };
+        decode(SliceSource::new(&file), &options, &limits, &mut sink).unwrap();
+        let (from, to) = (first as usize * 4096, last as usize * 4096);
+        assert!(sink.bytes == whole[from..to], "packets {first} to {last}");
     }
 }
 
