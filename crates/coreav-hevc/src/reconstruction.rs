@@ -180,7 +180,6 @@ struct Scratch {
     residual: Vec<i32>,
     output: Vec<u16>,
     scaling: Factors,
-    references: Vec<Option<u16>>,
     predictors: [Vec<i32>; 2],
     inter_output: Vec<u16>,
 }
@@ -233,7 +232,6 @@ pub(crate) fn qualify_capacities(
             .into_iter()
             .all(|count| probe.check::<i32>(count))
         && probe.check::<u8>(Factors::LEN)
-        && probe.check::<Option<u16>>(129)
         && parallel::qualify_capacities(info, probe)
 }
 
@@ -253,7 +251,6 @@ pub(crate) fn continuation_capacity(
     let scratch = 1024
         * (core::mem::size_of::<i16>() + core::mem::size_of::<i32>() + core::mem::size_of::<u16>())
         + Factors::LEN
-        + 129 * core::mem::size_of::<Option<u16>>()
         + 2 * 4096 * core::mem::size_of::<i32>()
         + 4096 * core::mem::size_of::<u16>();
     let base = ctus
@@ -286,7 +283,6 @@ impl Scratch {
             allocation_bytes(&self.residual)?,
             allocation_bytes(&self.output)?,
             allocation_bytes(self.scaling.values())?,
-            allocation_bytes(&self.references)?,
             allocation_bytes(&self.inter_output)?,
         ]
         .into_iter()
@@ -558,7 +554,6 @@ impl Frame {
                 residual: memory.allocate(1024, 0)?,
                 output: memory.allocate(1024, 0)?,
                 scaling: Factors::new(memory.allocate(Factors::LEN, 0)?),
-                references: memory.allocate(129, None)?,
                 predictors: [
                     memory.allocate(if reference.is_some() { 4096 } else { 0 }, 0)?,
                     memory.allocate(if reference.is_some() { 4096 } else { 0 }, 0)?,

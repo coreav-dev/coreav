@@ -1,6 +1,31 @@
 use crate::*;
 use std::{vec, vec::Vec};
 
+/// Appends each run of available or missing references, odd runs through a reversed column.
+fn gathered(depth: BitDepth, references: &[Option<u16>]) -> Result<IntraReferences, Error> {
+    let mut gathered = IntraReferences::new(depth);
+    let references = references.get(..REFERENCE_SAMPLES).unwrap_or(references);
+    for (index, run) in references
+        .chunk_by(|a, b| a.is_some() == b.is_some())
+        .enumerate()
+    {
+        let samples: Vec<_> = run.iter().copied().flatten().collect();
+        if samples.is_empty() {
+            gathered.missing(run.len())?;
+        } else if index % 4 < 2 {
+            gathered.row(&samples)?;
+        } else {
+            let stride = 1 + index % 3;
+            let mut column = vec![u16::MAX; (samples.len() - 1) * stride + 1];
+            for (value, &sample) in column.iter_mut().step_by(stride).zip(samples.iter().rev()) {
+                *value = sample;
+            }
+            gathered.column(&column, stride, samples.len())?;
+        }
+    }
+    Ok(gathered)
+}
+
 fn predict(
     bits: u8,
     n: usize,
@@ -17,7 +42,7 @@ fn predict(
             mode: IntraMode::new(mode)?,
             strong_smoothing,
         },
-        refs,
+        &gathered(BitDepth::new(bits)?, refs)?,
         BlockMut::new(&mut samples, n, BlockSize::new(n)?)?,
     )?;
     Ok(samples)
@@ -697,7 +722,7 @@ fn independent_strides_leave_padding_and_extra_references_untouched() {
                     mode: IntraMode::new(0).unwrap(),
                     strong_smoothing: true,
                 },
-                &refs,
+                &gathered(BitDepth::new(bits).unwrap(), &refs).unwrap(),
                 BlockMut::new(&mut out, n + 2, BlockSize::new(n).unwrap()).unwrap(),
             )
             .unwrap();
@@ -782,7 +807,7 @@ fn invalid_kernel_inputs_do_not_partially_write_outputs() {
         assert_eq!(
             predict_intra(
                 config,
-                &[None; 16],
+                &gathered(config.depth, &[None; 16]).unwrap(),
                 BlockMut::new(&mut output, n, BlockSize::new(n).unwrap()).unwrap()
             ),
             Err(Error::Buffer)
@@ -792,7 +817,7 @@ fn invalid_kernel_inputs_do_not_partially_write_outputs() {
         assert_eq!(
             predict_intra(
                 config,
-                &refs,
+                &gathered(config.depth, &refs).unwrap(),
                 BlockMut::new(&mut output, n, BlockSize::new(n).unwrap()).unwrap()
             ),
             Err(Error::Sample)
@@ -922,7 +947,7 @@ fn specialized_intra_matches_literal_samples_with_exact_output_extents() {
                             };
                             predict_intra(
                                 config,
-                                &references,
+                                &gathered(depth, &references).unwrap(),
                                 BlockMut::new(
                                     &mut actual[offset..offset + extent],
                                     stride,

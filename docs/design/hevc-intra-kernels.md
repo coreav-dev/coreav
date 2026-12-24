@@ -1,6 +1,6 @@
 # HEVC intra prediction kernels
 
-This family implements ITU-T H.265 V11 (01/2026), clause 8.4.4.2, for the opt-in Main and Main10 decoder. Its public input, rejection behaviour, reference substitution, smoothing and decoded samples stay unchanged. Interpolation, inter prediction combining, inverse transforms, filters and decoder scheduling are outside this change.
+This family implements ITU-T H.265 V11 (01/2026), clause 8.4.4.2, for the opt-in Main and Main10 decoder. Its reference substitution, smoothing and decoded samples stay unchanged. Interpolation, inter prediction combining, inverse transforms, filters and decoder scheduling are outside this change.
 
 ## Safe specialization first
 
@@ -16,7 +16,9 @@ No unsafe code or CPU requirement beyond the baseline is introduced. After this 
 
 ## Decoder side
 
-The walker gathers references one side of the block at a time. It looks up the cells and the samples of a side once, cuts the side at the picture and tile edges, and then checks each cell. A row of neighbouring cells with equal availability is copied in one step, from the picture or from the saved row above. Samples outside the picture stay unavailable.
+The walker gathers references one side of the block at a time. It looks up the cells and the samples of a side once, cuts the side at the picture and tile edges, checks each cell once and keeps the results as bits. It then appends each longest run of available or missing cells to `IntraReferences`, from the bottom left up to the corner and on to the right. An available run is copied from the picture or from the saved row above. Samples outside the picture or the tile are missing.
+
+`IntraReferences` substitutes missing references as runs arrive, by 8.4.4.2.2: a missing run repeats the reference before it, and the first available run also fills the missing references before it. The kernel gets complete 16-bit samples, without an availability flag for each one, and copies them only to filter them.
 
 Intra blocks are predicted into the picture, and a coded residual is then added in place, as for inter blocks. The references are copied before the prediction is written, so the block never reads its own output. A failed block fails the picture, so partly written samples are never published.
 

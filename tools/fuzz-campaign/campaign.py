@@ -6,7 +6,7 @@
                       [--targets NAME,NAME]
       Builds every fuzz target of crates/*/fuzz (scripts/fuzz_plan.py --all),
       or the ones --targets names (a campaign for one bar),
-      with `cargo +nightly fuzz build -O`, copies the binaries to DIR/bin,
+      with `cargo +nightly fuzz build`, copies the binaries to DIR/bin,
       builds each target's seed set in DIR/seeds, and writes DIR/plan.json:
       the commit, the binaries' and seed sets' SHA-256, and the shards.
       --corpus (repeatable) names an earlier campaign's corpus directory:
@@ -296,7 +296,7 @@ def cmd_prepare(args):
     built = set()
     for project, target in chosen:
         if project not in built:
-            subprocess.run(['cargo', '+nightly', 'fuzz', 'build', '-O', '--target', TRIPLE],
+            subprocess.run(['cargo', '+nightly', 'fuzz', 'build', '--target', TRIPLE],
                            cwd=ROOT / project, check=True)
             built.add(project)
         name = f'{pathlib.Path(project).parent.name}__{target}'
