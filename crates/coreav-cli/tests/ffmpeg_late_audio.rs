@@ -318,6 +318,7 @@ fn encoded_outputs_place_late_audio_after_the_files_start() {
         (&["-c:a", "aac", "-map_metadata", "-1"], "m4a"),
         #[cfg(feature = "libopus")]
         (&["-c:a", "libopus"], "mp4"),
+        (&["-c:a", "libmp3lame"], "mp4"),
         (&["-map_metadata", "-1"], "mp3"),
         (&[], "avi"),
         (&["-c:a", "pcm_s16le"], "avi"),
@@ -342,27 +343,23 @@ fn encoded_outputs_place_late_audio_after_the_files_start() {
         let (bytes, name) = encode("apart.mp4");
         match output {
             "mp3" => assert!(bytes == clean, "an MP3 file has no start"),
-            "m4a" => {
-                assert_eq!(start(dir, &name), 1.0);
+            "m4a" | "mp4" => {
+                assert_eq!(start(dir, &name), 1.0, "{options:?}");
+                let theirs = format!("theirs.{output}");
                 ffmpeg(
                     dir,
-                    &["-i", "apart.mp4", "-vn", "-c:a", "aac", "theirs.m4a"],
+                    &["-i", "apart.mp4", "-vn", "-c:a", options[1], &theirs],
                 );
-                let theirs = start(dir, "theirs.m4a");
+                let theirs = start(dir, &theirs);
+                let priming = match options[1] {
+                    "libopus" => 312.0 / 48_000.0,
+                    "libmp3lame" => 1105.0 / RATE as f64,
+                    _ => 1024.0 / RATE as f64,
+                };
                 assert!(
-                    (theirs - 1.0).abs() <= 1024.0 / RATE as f64 + 1e-6,
-                    "{theirs}"
+                    (theirs - 1.0).abs() <= priming + 1e-6,
+                    "{options:?}: {theirs}"
                 );
-            }
-            #[cfg(feature = "libopus")]
-            "mp4" => {
-                assert_eq!(start(dir, &name), 1.0);
-                ffmpeg(
-                    dir,
-                    &["-i", "apart.mp4", "-vn", "-c:a", "libopus", "theirs.mp4"],
-                );
-                let theirs = start(dir, "theirs.mp4");
-                assert!((theirs - 1.0).abs() <= 312.0 / 48_000.0 + 1e-6, "{theirs}");
             }
             _ if !options.is_empty() => {
                 let mut late = vec![0; 2 * RATE];

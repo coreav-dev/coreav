@@ -1796,3 +1796,45 @@ fn aac_mp4_tail_does_not_change_padded_packets_or_other_codecs() {
             .all(|p| p.duration == 960)
     );
 }
+
+#[test]
+fn a_replacement_without_a_roll_distance_writes_no_roll_group() {
+    for matroska in [false, true] {
+        for roll in [0, 1] {
+            let aac = aac_stream(5);
+            let mut replacement = aac_replacement(&aac, 1);
+            replacement.roll = roll;
+            let replacements = Replacements {
+                video: None,
+                audio: Some(replacement),
+            };
+            let mut out = Vec::new();
+            if matroska {
+                remux_matroska_replacing(
+                    SliceSource::new(&mkv_source("V_MPEG4/ISO/AVC")),
+                    &coreav_mkv::Limits::default(),
+                    &Limits::default(),
+                    &coreav_mkv::Allowlist::default(),
+                    &MatroskaRemuxOptions::default(),
+                    replacements,
+                    &mut out,
+                )
+                .unwrap();
+            } else {
+                remux_mp4_replacing(
+                    SliceSource::new(&av_movie()),
+                    &Limits::default(),
+                    &Allowlist::default(),
+                    &RemuxOptions::default(),
+                    replacements,
+                    &mut out,
+                )
+                .unwrap();
+            }
+            let head = &out[..out.windows(4).position(|w| w == b"mdat").unwrap()];
+            for kind in [b"sgpd", b"sbgp"] {
+                assert_eq!(head.windows(4).any(|w| w == kind), roll > 0);
+            }
+        }
+    }
+}

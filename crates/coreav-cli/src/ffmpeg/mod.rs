@@ -284,7 +284,8 @@ They also encode one progressive 8-bit planar YUV video stream with
 with -an, -sn and -dn or a video-only -map. No pixel conversion is added.
 They encode audio without video to AAC in MP4/M4A or MP3 with libmp3lame,
 using an operator-installed ffmpeg; -c:a libopus writes Opus in MP4.
-For MP3, use a .mp3 output (or -f mp3), -b:a, or -q:a/-qscale:a 0 to 9.
+For MP3, use a .mp3 output (or -f mp3), or an MP4 output with
+-c:a libmp3lame, alone or beside encoded video; -b:a, or -q:a/-qscale:a 0 to 9.
 Use -vn or -map a to select audio only. Audio encoding needs no video decoder.
 
 Builds with a decoder backend also write .png, .bmp, .yuv and .y4m video outputs:
@@ -1283,16 +1284,27 @@ fn transcode_job(
             "copying a stream other than audio beside the encoded video",
         ));
     }
-    if audio
-        .iter()
-        .any(|(_, encoder)| *encoder == args::AudioEncoder::Libmp3lame)
+    if command.muxer != Muxer::Mp4
+        && audio
+            .iter()
+            .any(|(_, encoder)| *encoder == args::AudioEncoder::Libmp3lame)
     {
-        return Err(Refusal::not_native("MP3 encoding beside video"));
+        return Err(Refusal::not_native(
+            "MP3 encoding beside video in Matroska output",
+        ));
     }
     let audio_encoder = match (audio, others.as_slice()) {
         ([], _) => None,
         ([(index, encoder)], [(other, stream)]) if index == other => {
             audio_source(*encoder, stream)?;
+            if *encoder == args::AudioEncoder::Libmp3lame {
+                mp3_in_mp4(stream)?;
+                if int(stream, "start_pts") != 0 {
+                    return Err(Refusal::not_native(
+                        "MP3 encoding of an audio stream that does not start at time 0",
+                    ));
+                }
+            }
             Some(*encoder)
         }
         ([(_, encoder)], _) => {
@@ -1301,7 +1313,9 @@ fn transcode_job(
                     "copying audio beside the audio stream libopus encodes"
                 }
                 args::AudioEncoder::Aac => "copying audio beside the audio stream aac encodes",
-                args::AudioEncoder::Libmp3lame => "MP3 encoding beside video",
+                args::AudioEncoder::Libmp3lame => {
+                    "copying audio beside the audio stream libmp3lame encodes"
+                }
             }));
         }
         ([(_, encoder), ..], _) => {
@@ -1403,6 +1417,26 @@ fn audio_source(encoder: args::AudioEncoder, stream: &Stream) -> Result<(), Refu
         ));
     }
     Ok(())
+}
+
+/// The refusal of an audio stream whose sample rate MP4 has no MPEG audio
+/// object type for (ISO/IEC 14496-1 Table 5): `ffmpeg` resamples the rates
+/// above 48 kHz and refuses the ones below 16 kHz.
+fn mp3_in_mp4(stream: &Stream) -> Result<(), Refusal> {
+    let carried = stream.entries.iter().any(|(key, value)| {
+        *key == "sample_rate"
+            && matches!(
+                value,
+                Value::Unit(16_000 | 22_050 | 24_000 | 32_000 | 44_100 | 48_000, _)
+            )
+    });
+    if carried {
+        Ok(())
+    } else {
+        Err(Refusal::not_native(
+            "MP3 in MP4 at a sample rate other than 16, 22.05, 24, 32, 44.1 or 48 kHz",
+        ))
+    }
 }
 
 /// The codec option that decides each output stream of `output`, by
