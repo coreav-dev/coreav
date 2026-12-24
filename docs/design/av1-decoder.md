@@ -318,17 +318,22 @@ On the corpus's 88 AV1 files (69 of 8-bit 4:2:0, 17 of 10-bit 4:2:0 and 2 of 10-
 
 The scalar decoder spends its time in block inter prediction (43%), CDEF (22%), the decoder's own filter control (7%), the inverse transforms (4%), loop restoration (4%), deblocking (3%) and the writes of predictions (1%). With the first AVX2 kernels the largest kernel families are the inverse transforms (14%), loop restoration (11%) and deblocking (8%). With those in AVX2 as well, most of the time is in the decoder rather than the kernels: symbol decoding (12%), tile syntax (10%), filter control (10%) and the C library (11%). Of the kernels then still scalar, intra prediction takes 3% and film grain 2%. With both in AVX2 they take 2% and 1%, and the C library 8%. The last two ratios are products of the runs' ratios, 0.26, 0.64 and 0.92. Every decoder showed the same number of frames of each file. The shards ran on hosts with different CPUs, but each file's decoders ran in turn on one host.
 
-After milestone 7 and the first round on the decoder's own one-thread work, the same measurement gives, on hosted runners with 4 virtual CPUs:
+After milestone 7 and two rounds on the decoder's own one-thread work, the same measurement gives, on hosted runners with 4 virtual CPUs:
 
 | Threads | Time over FFmpeg at the same count | Range over the files | Time over one thread | FFmpeg's |
 |---:|---:|---|---:|---:|
-| 1 | 2.49 | 0.55 to 4.40 | 1 | 1 |
-| 4 | 1.78 | 0.36 to 3.66 | 0.59 | 0.83 |
-| 8 | 1.84 | 0.35 to 3.30 | 0.58 | 0.79 |
+| 1 | 2.41 | 0.56 to 3.83 | 1 | 1 |
+| 4 | 1.73 | 0.39 to 3.35 | 0.60 | 0.83 |
+| 8 | 1.79 | 0.35 to 3.14 | 0.59 | 0.80 |
 
 The four CPUs limit these numbers: 8 threads gain nothing over 4. Decoding frames in flight itself costs one thread 1.008 times the instructions (0.998 to 1.029 over the files) and no time.
 
-That round removed work the specification describes for every 4x4 position and that whole blocks can share: deblocking decisions, the search for intra neighbours before an inter prediction, the flags of decoded blocks, the writes of the mode info, and the projection and storage of motion vectors. Together they took 25% of the time. Without most of it the decoder runs 0.79 times the instructions (0.50 to 0.98 over the files) in 0.83 of the time (0.55 to 0.99). Of what remains, the largest parts of the decoder itself are symbol decoding (11%), tile syntax (7%) and coefficient reading (5%), and the largest kernel is block inter prediction (11%). Clearing new frame buffers took about 3% before the round and has not been changed.
+The first round removed work the specification describes for every 4x4 position and that whole blocks can share: deblocking decisions, the search for intra neighbours before an inter prediction, the flags of decoded blocks, the writes of the mode info, and the projection and storage of motion vectors. Together they took 25% of the time. Without most of it the decoder runs 0.79 times the instructions (0.50 to 0.98 over the files) in 0.83 of the time (0.55 to 0.99). Of what remains, the largest parts of the decoder itself are symbol decoding (11%), tile syntax (7%) and coefficient reading (5%), and the largest kernel is block inter prediction (11%).
+
+The second round compiles the symbol decoder for each length of CDF array and adapts an array without a branch on the symbol: 0.976 times the instructions and 0.985 of the time (0.92 to 1.04). Two other changes were measured and left out:
+
+- Finding the symbol of a short array by counting the bounds above `SymbolValue`, instead of stopping at the first below it, saves the branch but costs 4.5% more instructions and gives up part of the gain in time.
+- Decoding into the samples of frames nothing holds any more saves 2.5% of the instructions, most of them the clearing of new samples, but only 0.5% of the time. The number of page faults, counted for six streams in a Linux container, hardly fell, because the allocator still returned memory to the system between frames.
 
 ## SIMD kernels
 
