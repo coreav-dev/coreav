@@ -1835,6 +1835,11 @@ impl Walker<'_, '_, '_> {
             .checked_sub(origin)
             .ok_or(Error::InvalidData("intra_sample_address"))?;
         if let Some(mode) = block.mode {
+            {
+                let mut references = IntraReferences::new(self.frame.depth);
+                self.references(core::hint::black_box(&block), &mut references)?;
+                core::hint::black_box(&references);
+            }
             let mut references = IntraReferences::new(self.frame.depth);
             self.references(&block, &mut references)?;
             kernels::predict_intra(
