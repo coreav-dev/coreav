@@ -1126,6 +1126,72 @@ fn short_reference_columns_and_first_samples_above_the_depth_are_refused() {
 }
 
 #[test]
+fn references_set_at_once_match_references_appended_in_runs() -> Result<(), Error> {
+    let depth = BitDepth::new(10)?;
+    for n in [4, 8, 16, 32] {
+        let size = BlockSize::new(n)?;
+        for (below, beyond) in (0..=n).flat_map(|below| (0..=n).map(move |beyond| (below, beyond)))
+        {
+            let stride = 1 + (below + beyond) % 3;
+            let column: Vec<_> = (0..(n + below - 1) * stride + 1)
+                .map(|i| (i * 40_503 % 1_021) as u16)
+                .collect();
+            let row: Vec<_> = (0..n + beyond)
+                .map(|i| (i * 30_011 % 1_019) as u16)
+                .collect();
+            let sides = IntraSides {
+                column: &column,
+                stride,
+                below,
+                corner: 777,
+                row: &row,
+                beyond,
+            };
+            let mut expected = IntraReferences::new(depth);
+            expected.missing(n - below)?;
+            expected.column(&column, stride, n + below)?;
+            expected.sample(777)?;
+            expected.row(&row)?;
+            expected.missing(n - beyond)?;
+            let mut actual = IntraReferences::new(depth);
+            actual.surround(size, &sides)?;
+            assert_eq!(actual, expected, "{n}, {below}, {beyond}");
+
+            for short in [
+                IntraSides {
+                    column: &column[..column.len() - 1],
+                    ..sides
+                },
+                IntraSides {
+                    row: &row[..row.len() - 1],
+                    ..sides
+                },
+                IntraSides { stride: 0, ..sides },
+                IntraSides {
+                    stride: usize::MAX,
+                    ..sides
+                },
+                IntraSides {
+                    below: n + 1,
+                    column: &[0; 256],
+                    stride: 1,
+                    ..sides
+                },
+                IntraSides {
+                    beyond: n + 1,
+                    row: &[0; 256],
+                    ..sides
+                },
+            ] {
+                let mut references = IntraReferences::new(depth);
+                assert_eq!(references.surround(size, &short), Err(Error::Buffer));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn intra_references_above_the_depth_do_not_panic() -> Result<(), Error> {
     for bits in [8, 10] {
         for n in [4, 8, 16, 32] {
