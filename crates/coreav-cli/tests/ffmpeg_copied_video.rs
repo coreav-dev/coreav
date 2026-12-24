@@ -642,7 +642,7 @@ fn damaged_audio_beside_copied_video_reaches_the_fallback() {
 /// are, `aac` runs without end and `libmp3lame` aborts.
 #[cfg(feature = "aac")]
 #[test]
-fn audio_far_above_full_scale_does_not_stop_the_encoders() {
+fn loud_audio_does_not_stop_the_encoders() {
     let files = Files::new("loud");
     let path = files.path("loud.mp4");
     let noise = "anoisesrc=sample_rate=48000:amplitude=0.01:duration=0.7:seed=1";
