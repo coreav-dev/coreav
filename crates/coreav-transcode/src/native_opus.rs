@@ -2,12 +2,14 @@
 //! place of the libopus process: it takes the same samples and writes the same
 //! records, so that the same checks read both.
 
+use std::time::Instant;
+
 use coreav_decode::{Error, ErrorKind};
 use coreav_opus::Encoder;
 use coreav_worker::opus::{Application, FRAME_SAMPLES, MIN_BITRATE, Settings, Vbr, packets_for};
 
 use crate::audio::SAMPLE_RATE;
-use crate::encoder::Sink;
+use crate::encoder::{Sink, timeout};
 
 /// The least bit rate the encoder takes.
 const LEAST_BITRATE: u32 = 64_000;
@@ -55,13 +57,15 @@ pub(crate) struct NativeOpus<S> {
     samples: u64,
     packets: u64,
     packet: Vec<u8>,
+    /// No packet is encoded after it, and the encode does not succeed.
+    deadline: Instant,
     sink: S,
 }
 
 impl<S: Sink> NativeOpus<S> {
     /// An encoder of `settings`, or `sink` back where they are left to
     /// libopus.
-    pub(crate) fn new(settings: &Settings, sink: S) -> Result<Self, S> {
+    pub(crate) fn new(settings: &Settings, deadline: Instant, sink: S) -> Result<Self, S> {
         let Some(encoder) =
             packet_bytes(settings).and_then(|bytes| Encoder::new(settings.channels, bytes).ok())
         else {
@@ -75,6 +79,7 @@ impl<S: Sink> NativeOpus<S> {
             samples: 0,
             packets: 0,
             packet: Vec::with_capacity(Encoder::MAX_PACKET_BYTES),
+            deadline,
             sink,
         })
     }
@@ -104,12 +109,21 @@ impl<S: Sink> NativeOpus<S> {
                 .resize(Encoder::FRAME_SAMPLES * self.channels, 0.0);
             self.emit()?;
         }
+        self.in_time()?;
         Ok(self.sink)
+    }
+
+    fn in_time(&self) -> Result<(), Error> {
+        if Instant::now() >= self.deadline {
+            return Err(timeout());
+        }
+        Ok(())
     }
 
     /// Writes the frame's packet as a record, after the header if it is the
     /// first.
     fn emit(&mut self) -> Result<(), Error> {
+        self.in_time()?;
         if self.packets == 0 {
             self.sink
                 .write(&coreav_worker::opus::header(Encoder::PRE_SKIP))?;
@@ -220,17 +234,40 @@ mod tests {
         }
     }
 
+    fn later() -> Instant {
+        Instant::now() + std::time::Duration::from_secs(60)
+    }
+
+    struct Bytes(Vec<u8>);
+
+    impl Sink for Bytes {
+        fn write(&mut self, bytes: &[u8]) -> Result<(), Error> {
+            self.0.extend_from_slice(bytes);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn an_encode_past_its_deadline_fails() {
+        let encode = |deadline| {
+            NativeOpus::new(&settings(1, 64_000), deadline, Bytes(Vec::new()))
+                .ok()
+                .unwrap()
+        };
+        let frame = [0; 4 * Encoder::FRAME_SAMPLES];
+        let error = encode(Instant::now()).enqueue(&frame).err().unwrap();
+        assert_eq!(error.kind, ErrorKind::Timeout);
+        let mut late = encode(later());
+        late.enqueue(&frame).unwrap();
+        late.deadline = Instant::now();
+        let error = late.finish().err().unwrap();
+        assert_eq!(error.kind, ErrorKind::Timeout);
+    }
+
     /// The records pass the reader of the libopus process, and are as many as
     /// it expects for the samples, in pieces of any size.
     #[test]
     fn records_cover_the_pre_skip_and_every_sample() {
-        struct Bytes(Vec<u8>);
-        impl Sink for Bytes {
-            fn write(&mut self, bytes: &[u8]) -> Result<(), Error> {
-                self.0.extend_from_slice(bytes);
-                Ok(())
-            }
-        }
         for channels in [1u8, 2] {
             let settings = settings(channels, 96_000);
             for samples in [1usize, 647, 648, 649, 960, 1608, 1609, 4000] {
@@ -239,7 +276,9 @@ mod tests {
                     .flat_map(|i| ((i as f32 * 0.03).sin() * 0.4).to_le_bytes())
                     .collect();
                 let run = |step: usize| {
-                    let mut encode = NativeOpus::new(&settings, Bytes(Vec::new())).ok().unwrap();
+                    let mut encode = NativeOpus::new(&settings, later(), Bytes(Vec::new()))
+                        .ok()
+                        .unwrap();
                     for piece in pcm.chunks(step * frame) {
                         encode.enqueue(piece).unwrap();
                     }

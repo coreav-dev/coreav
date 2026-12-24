@@ -1628,7 +1628,7 @@ impl Feed<'_> {
                 let output = Output::Opus(packets);
                 #[cfg(feature = "opus-native")]
                 let output = if options.native {
-                    match crate::native_opus::NativeOpus::new(&settings, output) {
+                    match crate::native_opus::NativeOpus::new(&settings, self.deadline, output) {
                         Ok(encoder) => {
                             return Ok(Started {
                                 process: Running::Native(Box::new(encoder)),

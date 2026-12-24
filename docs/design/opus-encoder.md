@@ -110,7 +110,7 @@ The command line is parsed and planned as before. When its settings are known, t
 - no `-cutoff` bandwidth, `-fec` or `-packet_loss`;
 - not in strict-safe mode, which keeps its existing encoder and policy.
 
-The native encoder runs in the calling process. It is safe Rust, and what it reads is decoded samples, never a file or a packet. Its packets pass the reader that checks the libopus process's output, and the same count, spool and container code. The summary and the Ogg `encoder` tag name `coreav-opus` instead of libopus.
+The native encoder runs in the calling process. It is safe Rust, and what it reads is decoded samples, never a file or a packet. It checks the encode's deadline before each packet and before it succeeds. Its packets pass the reader that checks the libopus process's output, and the same count, spool and container code. The summary and the Ogg `encoder` tag name `coreav-opus` instead of libopus.
 
 ## Verification
 
