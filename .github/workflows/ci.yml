@@ -330,6 +330,18 @@ jobs:
           cargo test -p coreav-cli --no-default-features --features cli,native-av1 --lib threads_reach_the_av1_decoder
           cargo test -p coreav-backend-libopus --features libopus
           cargo test -p coreav-worker --features libopus
+      # CoreAV's own Opus encoder, an opt-in feature
+      # (docs/design/opus-encoder.md): libopus ends each of its packets in
+      # the same final range.
+      - run: |
+          cargo clippy -p coreav-opus -p coreav-transcode -p coreav-cli \
+            --features coreav-opus/encoder,coreav-transcode/opus-native,coreav-cli/native-opus-encoder,coreav-cli/native-h264 \
+            --all-targets -- -D warnings
+          cargo clippy -p coreav-cli --features native-opus-encoder,native-h264-encoder,native-h264 --all-targets -- -D warnings
+          mkdir "$RUNNER_TEMP/opus-streams"
+          COREAV_OPUS_STREAMS="$RUNNER_TEMP/opus-streams" cargo test -p coreav-opus --features encoder
+          python3 -I scripts/opus_final_range.py "$RUNNER_TEMP/opus-streams"
+          cargo test -p coreav-transcode --features opus-native --lib opus
       - name: Require exact native FFV1 pixels and probe fields
         timeout-minutes: 15
         run: |
@@ -1449,7 +1461,15 @@ jobs:
           cargo test --locked --release -p coreav-cli --features native-h264,aac,libopus \
             --test ffmpeg_audio_options --test ffmpeg_late_audio --test ffmpeg_inputs \
             --test ffmpeg_ogg --test ffmpeg_opus_matroska --test ffmpeg_strict \
+            --test ffmpeg_copied_video \
             --target-dir target/fallback
+      - name: The native Opus encoder takes its commands and no others
+        env:
+          COREAV_REQUIRE_FFMPEG: '1'
+          COREAV_FFMPEG: ${{ runner.temp }}/coreav-oracle-bin/ffmpeg
+        run: |
+          cargo test --locked --release -p coreav-cli --features native-opus-encoder,native-h264,aac \
+            --test native_opus_cli --target-dir target/fallback
 
   # `coreav transcode` and the audio encoders on the ISO base media fixtures,
   # with the same setup and build as isobmff-decode.
@@ -2618,7 +2638,7 @@ jobs:
       - uses: ./.github/actions/oracle-cache
       - run: scripts/install-ci-oracle-ffmpeg.sh "$RUNNER_TEMP/coreav-oracle-bin"
       - name: Test AV1 frame ownership and worker protocol
-        run: cargo test -p coreav-transcode --features svt-av1 --lib --test av1 --test av1_timeline --test av1_process --test contracts --locked
+        run: cargo test -p coreav-transcode --features svt-av1,input-capture --lib --test av1 --test av1_timeline --test av1_process --test contracts --locked
       - name: Build the opt-in sandboxed AV1 CLI
         env:
           SVT_AV1_PREFIX: ${{ runner.temp }}/svt-av1

@@ -159,6 +159,16 @@ class Tiers(unittest.TestCase):
             self.assertIn({'run': command}, check['steps'],
                           'a step of `check` must hold only this command, with no condition or other key')
 
+    def test_the_merge_queue_compiles_the_input_capture_unit_tests(self):
+        self.assertIn('svt-av1', self.ci['jobs']['ci-report']['needs'])
+        job = self.ci['jobs']['svt-av1']
+        self.assertEqual(job['if'], self.ci['jobs']['check']['if'])
+        self.assertNotIn('continue-on-error', job)
+        self.assertIn({'name': 'Test AV1 frame ownership and worker protocol',
+                       'run': 'cargo test -p coreav-transcode --features svt-av1,input-capture --lib --test av1'
+                              ' --test av1_timeline --test av1_process --test contracts --locked'}, job['steps'],
+                      'this step must hold only this command, with no condition or other key')
+
     def test_shared_fixtures_are_produced_once_and_consumed_without_generation(self):
         for name in ('isobmff-fixtures', 'isobmff-command-compat'):
             job = self.ci['jobs'][name]

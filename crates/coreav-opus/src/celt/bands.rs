@@ -4,7 +4,7 @@
 //! the angle between them, bands without pulses filled from a lower band
 //! or with noise, and anti-collapse for transients.
 //!
-//! What decides the reads is integer and the reference's: each band's
+//! What decides the symbols is integer and the reference's: each band's
 //! budget from the running balance, the angle's resolution and
 //! probability model, the bits given to each half (with the reference's
 //! fixed-point cosine and log-tangent), and the pulse counts from the
@@ -16,17 +16,25 @@
 //! ([`Shape::partition`]) and from stereo ([`Shape::stereo`]); and the
 //! folding source is copied out before a band is decoded, so the band can
 //! write the folding buffer it was read from.
+//!
+//! An encoder runs the same recursion. It takes a band apart where the
+//! decoder puts one together: the time-frequency change goes to the band
+//! instead of the folding source, two channels become mid and side, and the
+//! angle is measured. It reconstructs nothing, as no symbol depends on the
+//! coefficients decoded.
 
 use super::alloc::{Allocation, EIGHTHS};
 use super::pvq::{self, MAX_BAND};
 use super::{BANDS, Bands, at, edge, set, width};
-use crate::range::{RangeDecoder, ilog};
+use crate::coder::{Coder, Symbol};
+use crate::math::{nearest, quarter_turns};
+use crate::range::ilog;
 use crate::tables::celt as t;
 
 /// The coefficients of a 20 ms frame up to the top of the last band.
 const NORM: usize = 800;
 
-/// The folding buffers of [`decode`], kept between frames so that they are
+/// The folding buffers of [`code`], kept between frames so that they are
 /// not cleared for each: a frame reads only the values it wrote.
 #[derive(Clone, Debug)]
 pub(super) struct Folding {
@@ -306,23 +314,52 @@ impl Split {
     }
 }
 
-/// The state of one frame's shape decoding.
-struct Shape<'a, 'b> {
-    rd: &'a mut RangeDecoder<'b>,
+/// A split's angle as coded.
+struct Angle {
+    /// In 1/16384 of a quarter turn.
+    value: i32,
+    /// Whether the angle has a single step, 0: a stereo band then plays its
+    /// mid in both channels.
+    single: bool,
+    /// Whether the side of such a stereo band is inverted.
+    inverted: bool,
+    /// The eighth bits used.
+    used: i32,
+}
+
+/// The coefficients that an analysis works on: an encoder's band, or a
+/// decoder's folding source.
+fn analysed<'x, C: Coder>(
+    x: &'x mut [f32],
+    lowband: &'x mut Option<&mut [f32]>,
+) -> Option<&'x mut [f32]> {
+    if C::ENCODES {
+        Some(x)
+    } else {
+        lowband.as_deref_mut()
+    }
+}
+
+/// The state of one frame's shape coding.
+struct Shape<'a, C> {
+    coder: &'a mut C,
     /// The bits left to the frame, in eighth bits.
     remaining: i32,
     seed: u32,
     spread: usize,
     intensity: usize,
-    /// The band being decoded and its time-frequency change.
+    /// The band being coded and its time-frequency change.
     band: usize,
     tf_change: i32,
+    /// An encoder's amplitudes of the band, per channel.
+    amplitude: [f32; 2],
 }
 
-impl Shape<'_, '_> {
-    /// Decodes a split's angle (4.3.4.4) and, for a stereo band coded with
-    /// intensity stereo, whether the side is inverted. Returns the angle in
-    /// 1/16384 of a quarter turn, the flag and the eighth bits used.
+impl<C: Coder> Shape<'_, C> {
+    /// Codes a split's angle (4.3.4.4), for an encoder the one nearest
+    /// `measured` quarter turns, and, for a stereo band whose angle has a
+    /// single step, whether the side is inverted.
+    #[allow(clippy::too_many_arguments)]
     fn angle(
         &mut self,
         n: usize,
@@ -330,62 +367,105 @@ impl Shape<'_, '_> {
         blocks: usize,
         lm: i32,
         stereo: bool,
-    ) -> (i32, bool, i32) {
+        measured: f32,
+        invert: bool,
+    ) -> Angle {
         let pulse_cap = i32::from(at(&t::LOG_N, self.band)) + lm * 8;
         let offset = (pulse_cap >> 1) - if stereo && n == 2 { 16 } else { 4 };
         let mut steps = angle_steps(n, b, offset, pulse_cap, stereo);
         if stereo && self.band >= self.intensity {
             steps = 1;
         }
-        let before = self.rd.tell_frac() as i32;
-        let mut angle = 0;
+        let before = self.coder.tell_frac() as i32;
+        let mut value = 0;
         let mut inverted = false;
         if steps != 1 {
+            let want = if C::ENCODES {
+                nearest(measured * steps as f32).clamp(0, steps)
+            } else {
+                0
+            };
             let qn = steps as u32;
             let x = if stereo && n > 2 {
-                // A step: three times as likely up to a half turn.
-                let half = qn / 2;
-                let ft = 3 * (half + 1) + half;
-                let fs = self.rd.decode(ft);
-                let x = if fs < 3 * (half + 1) {
-                    fs / 3
-                } else {
-                    half + 1 + (fs - 3 * (half + 1))
-                };
-                let (fl, fh) = if x <= half {
-                    (3 * x, 3 * (x + 1))
-                } else {
-                    (x - 1 - half + 3 * (half + 1), x - half + 3 * (half + 1))
-                };
-                self.rd.update(fl, fh, ft);
-                x
+                self.stepped(want, qn)
             } else if blocks > 1 || stereo {
-                self.rd.uint(qn + 1)
+                self.coder.code_uint(want as u32, qn + 1) as i32
             } else {
-                // Triangular, peaking at a half turn.
-                let half = qn >> 1;
-                let ft = (half + 1) * (half + 1);
-                let fm = self.rd.decode(ft);
-                let (x, fl, fs) = if fm < (half * (half + 1)) >> 1 {
-                    let x = (isqrt(8 * fm + 1) - 1) >> 1;
-                    (x, (x * (x + 1)) >> 1, x + 1)
-                } else {
-                    let x = (2 * (qn + 1)).saturating_sub(isqrt(8 * (ft - fm - 1) + 1)) >> 1;
-                    let rest = (qn + 1).saturating_sub(x);
-                    (
-                        x,
-                        ft.saturating_sub((rest * (qn + 2).saturating_sub(x)) >> 1),
-                        rest,
-                    )
-                };
-                self.rd.update(fl, fl + fs, ft);
-                x
+                self.triangular(want, qn)
             };
-            angle = x as i32 * 16384 / steps;
+            value = x * 16384 / steps;
         } else if stereo {
-            inverted = b > 2 << 3 && self.remaining > 2 << 3 && self.rd.bit_logp(2);
+            inverted = b > 2 << 3 && self.remaining > 2 << 3 && self.coder.code_bit(invert, 2);
         }
-        (angle, inverted, self.rd.tell_frac() as i32 - before)
+        Angle {
+            value,
+            single: steps == 1,
+            inverted,
+            used: self.coder.tell_frac() as i32 - before,
+        }
+    }
+
+    /// An angle from 0 to `qn` steps, three times as likely up to a half
+    /// turn.
+    fn stepped(&mut self, want: i32, qn: u32) -> i32 {
+        let half = qn / 2;
+        let ft = 3 * (half + 1) + half;
+        let place = |x: i32| {
+            let step = x as u32;
+            let (low, high) = if step <= half {
+                (3 * step, 3 * (step + 1))
+            } else {
+                (
+                    step - 1 - half + 3 * (half + 1),
+                    step - half + 3 * (half + 1),
+                )
+            };
+            Symbol {
+                value: x,
+                low,
+                high,
+            }
+        };
+        let find = |fs: u32| {
+            place(if fs < 3 * (half + 1) {
+                fs / 3
+            } else {
+                half + 1 + (fs - 3 * (half + 1))
+            } as i32)
+        };
+        self.coder.code_symbol(want, ft, find, place)
+    }
+
+    /// An angle from 0 to `qn` steps, with a triangular probability that
+    /// peaks at a half turn.
+    fn triangular(&mut self, want: i32, qn: u32) -> i32 {
+        let half = qn >> 1;
+        let ft = (half + 1) * (half + 1);
+        let place = |x: i32| {
+            let step = x as u32;
+            let (low, width) = if step < half {
+                ((step * (step + 1)) >> 1, step + 1)
+            } else {
+                let rest = (qn + 1).saturating_sub(step);
+                (
+                    ft.saturating_sub((rest * (qn + 2).saturating_sub(step)) >> 1),
+                    rest,
+                )
+            };
+            Symbol {
+                value: x,
+                low,
+                high: low + width,
+            }
+        };
+        let find = |fm: u32| {
+            place(if fm < (half * (half + 1)) >> 1 {
+                (isqrt(8 * fm + 1) - 1) >> 1
+            } else {
+                (2 * (qn + 1)).saturating_sub(isqrt(8 * (ft - fm - 1) + 1)) >> 1
+            } as i32)
+        };
+        self.coder.code_symbol(want, ft, find, place)
     }
 
     /// A band of one coefficient per channel: a sign each.
@@ -393,7 +473,7 @@ impl Shape<'_, '_> {
         for channel in core::iter::once(&mut *x).chain(y) {
             let mut negative = false;
             if self.remaining >= EIGHTHS {
-                negative = self.rd.bits(1) == 1;
+                negative = self.coder.code_bits(u32::from(at(channel, 0) < 0.0), 1) == 1;
                 self.remaining -= EIGHTHS;
             }
             set(channel, 0, if negative { -1.0 } else { 1.0 });
@@ -405,7 +485,7 @@ impl Shape<'_, '_> {
     }
 
     /// A band of one channel at the top of its recursion: the time-frequency
-    /// change around the split decoding, and the band's copy into the
+    /// change around the split coding, and the band's copy into the
     /// folding buffer (`out`). Returns the collapse mask.
     #[allow(clippy::too_many_arguments)]
     fn mono(
@@ -431,7 +511,7 @@ impl Shape<'_, '_> {
         // resolution (4.3.4.5).
         let joins = tf.max(0) as usize;
         for k in 0..joins {
-            if let Some(l) = lowband.as_deref_mut() {
+            if let Some(l) = analysed::<C>(x, &mut lowband) {
                 haar(l, n >> k, 1 << k);
             }
             fill = u32::from(at(&t::FILL_INTERLEAVE, (fill & 0xF) as usize))
@@ -441,7 +521,7 @@ impl Shape<'_, '_> {
         per_block <<= joins;
         let mut splits = 0;
         while per_block & 1 == 0 && tf < 0 {
-            if let Some(l) = lowband.as_deref_mut() {
+            if let Some(l) = analysed::<C>(x, &mut lowband) {
                 haar(l, per_block, blocks);
             }
             fill |= fill << blocks;
@@ -452,12 +532,15 @@ impl Shape<'_, '_> {
         }
         let (blocks0, per_block0) = (blocks, per_block);
         if blocks0 > 1 {
-            if let Some(l) = lowband.as_deref_mut() {
+            if let Some(l) = analysed::<C>(x, &mut lowband) {
                 deinterleave(l, per_block >> joins, blocks0 << joins, long);
             }
         }
 
         let mut mask = self.partition(x, b, blocks, lowband, lm, gain, fill);
+        if C::ENCODES {
+            return mask;
+        }
 
         if blocks0 > 1 {
             interleave(x, per_block0 >> joins, blocks0 << joins, long);
@@ -510,7 +593,14 @@ impl Shape<'_, '_> {
                 fill
             };
             let blocks = (blocks + 1) >> 1;
-            let (angle, _, used) = self.angle(half, b, blocks0, lm, false);
+            let mut measured = 0.0;
+            if C::ENCODES {
+                let (first, second) = x.split_at(half);
+                measured = quarter_turns(dot(second, second).sqrt(), dot(first, first).sqrt());
+            }
+            let Angle {
+                value: angle, used, ..
+            } = self.angle(half, b, blocks0, lm, false, measured, false);
             let b = b - used;
             let split = Split::new(angle, half, blocks, fill);
             let mut delta = split.delta;
@@ -575,8 +665,14 @@ impl Shape<'_, '_> {
             cost = pulses_to_bits(row, q);
             self.remaining -= cost;
         }
+        if C::ENCODES {
+            if q != 0 {
+                pvq::encode(self.coder, x, pulses(q), self.spread, blocks);
+            }
+            return 0;
+        }
         if q != 0 {
-            return pvq::decode(self.rd, x, pulses(q), self.spread, blocks, gain);
+            return pvq::decode(self.coder, x, pulses(q), self.spread, blocks, gain);
         }
         let all = ((1u64 << blocks.min(32)) - 1) as u32;
         let fill = fill & all;
@@ -627,7 +723,37 @@ impl Shape<'_, '_> {
         if n == 1 {
             return self.single(x, Some(y), out);
         }
-        let (angle, inverted, used) = self.angle(n, b, blocks, lm, true);
+        let (mut measured, mut invert) = (0.0, false);
+        if C::ENCODES {
+            // Of two unit vectors, the mid's norm goes with 1 + x . y and
+            // the side's with 1 - x . y.
+            let (xx, xy, yy) = (dot(x, x), dot(x, y), dot(y, y));
+            invert = xy < 0.0;
+            let norm = |square: f32| square.max(0.0).sqrt();
+            measured = quarter_turns(norm(xx + yy - 2.0 * xy), norm(xx + yy + 2.0 * xy));
+        }
+        let Angle {
+            value: angle,
+            single,
+            inverted,
+            used,
+        } = self.angle(n, b, blocks, lm, true, measured, invert);
+        if C::ENCODES {
+            if single {
+                // The unit vector that gives both channels the least squared
+                // error (`docs/design/opus-encoder.md`, "Intensity signal").
+                let [left, right] = self.amplitude.map(|a| a * a);
+                let share = right / (left + right);
+                let right = if inverted { -share } else { share };
+                for (a, &b) in x.iter_mut().zip(y.iter()) {
+                    *a = (1.0 - share) * *a + right * b;
+                }
+            } else {
+                for (a, b) in x.iter_mut().zip(y.iter_mut()) {
+                    (*a, *b) = (*a + *b, *b - *a);
+                }
+            }
+        }
         let b = b - used;
         let split = Split::new(angle, n, blocks, fill);
         let (mid, side) = (split.mid as f32 / 32768.0, split.side as f32 / 32768.0);
@@ -637,7 +763,14 @@ impl Shape<'_, '_> {
             let side_bits = if angle != 0 && angle != 16384 { 8 } else { 0 };
             let mid_bits = b - side_bits;
             self.remaining -= used + side_bits;
-            let negative = side_bits > 0 && self.rd.bits(1) == 1;
+            let mut turn = 0.0;
+            if C::ENCODES {
+                turn = at(x, 0) * at(y, 1) - at(x, 1) * at(y, 0);
+                if angle > 8192 {
+                    turn = -turn;
+                }
+            }
+            let negative = side_bits > 0 && self.coder.code_bits(u32::from(turn < 0.0), 1) == 1;
             let sign = if negative { -1.0 } else { 1.0 };
             let (first, second) = if angle > 8192 {
                 (&mut *y, &mut *x)
@@ -645,6 +778,9 @@ impl Shape<'_, '_> {
                 (&mut *x, &mut *y)
             };
             mask = self.mono(first, mid_bits, blocks, lowband, lm, out, 1.0, fill);
+            if C::ENCODES {
+                return mask;
+            }
             set(second, 0, -sign * at(first, 1));
             set(second, 1, sign * at(first, 0));
             for (a, b) in x.iter_mut().zip(y.iter_mut()) {
@@ -673,6 +809,9 @@ impl Shape<'_, '_> {
                 }
                 mask = s | self.mono(x, mid_bits, blocks, lowband, lm, out, 1.0, split.fill);
             }
+            if C::ENCODES {
+                return mask;
+            }
             mid_side_to_left_right(x, y, mid);
         }
         if inverted {
@@ -684,7 +823,7 @@ impl Shape<'_, '_> {
     }
 }
 
-/// The shape decoding's inputs besides the bitstream.
+/// The shape coding's inputs besides the coefficients.
 pub(super) struct Frame<'a> {
     pub(super) bands: Bands,
     pub(super) lm: usize,
@@ -694,13 +833,16 @@ pub(super) struct Frame<'a> {
     pub(super) tf: &'a [i32; BANDS],
     /// The frame's bits for the bands, in eighth bits.
     pub(super) total: i32,
+    /// An encoder's amplitudes of the bands, per channel.
+    pub(super) amplitude: &'a [[f32; BANDS]; 2],
 }
 
-/// Decodes the shapes of all bands into `x`, one row per coded channel,
-/// with `seed` the folding noise's state, and returns the collapse masks
-/// by band and channel (4.3.4).
-pub(super) fn decode(
-    rd: &mut RangeDecoder<'_>,
+/// Codes the shapes of all bands, one row of `x` per coded channel (4.3.4).
+/// A decoder writes them there, with `seed` the folding noise's state, and
+/// returns the collapse masks by band and channel. An encoder takes them from
+/// there, each band at unit norm, and leaves the rows overwritten.
+pub(super) fn code<C: Coder>(
+    coder: &mut C,
     frame: &Frame<'_>,
     seed: &mut u32,
     x: &mut [&mut [f32]],
@@ -715,13 +857,14 @@ pub(super) fn decode(
     let Folding { norm, lowband } = buffers;
     let mut masks = [[0u8; 2]; BANDS];
     let mut shape = Shape {
-        rd,
+        coder,
         remaining: 0,
         seed: *seed,
         spread: frame.spread,
         intensity: alloc.intensity,
         band: 0,
         tf_change: 0,
+        amplitude: [0.0; 2],
     };
     let mut balance = alloc.balance;
     let mut fold_from = 0;
@@ -731,7 +874,7 @@ pub(super) fn decode(
     for band in bands.range() {
         let lo = m * edge(band);
         let n = m * width(band);
-        let tell = shape.rd.tell_frac() as i32;
+        let tell = shape.coder.tell_frac() as i32;
         if band != bands.start {
             balance -= tell;
         }
@@ -747,7 +890,7 @@ pub(super) fn decode(
         if (lo >= first + n || band == bands.start + 1) && (update_fold || fold_from == 0) {
             fold_from = band;
         }
-        if band == bands.start + 1 {
+        if band == bands.start + 1 && !C::ENCODES {
             // The second band folds from the first, which may be narrower:
             // repeat the end of the first.
             let n1 = m * width(bands.start);
@@ -759,12 +902,14 @@ pub(super) fn decode(
         }
         shape.band = band;
         shape.tf_change = at(frame.tf, band);
+        shape.amplitude = frame.amplitude.each_ref().map(|row| at(row, band));
 
         // Where to fold from, and which of its blocks were not empty.
         let mut fold = None;
         let (mut x_mask, mut y_mask) =
             (((1u64 << blocks) - 1) as u32, ((1u64 << blocks) - 1) as u32);
-        if fold_from != 0
+        if !C::ENCODES
+            && fold_from != 0
             && (frame.spread != SPREAD_AGGRESSIVE || blocks > 1 || shape.tf_change < 0)
         {
             let start = first.max((m * edge(fold_from)).saturating_sub(n));

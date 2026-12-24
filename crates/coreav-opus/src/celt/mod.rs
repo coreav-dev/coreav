@@ -1,7 +1,9 @@
-//! The CELT layer (RFC 6716 4.3): a frame's header symbols, its band
-//! energies ([`energy`]), the bit allocation ([`alloc`]), the bands' shapes
-//! ([`bands`], [`pvq`]), then the synthesis: denormalization, the inverse
-//! MDCT ([`mdct`]), the pitch post-filter and de-emphasis.
+//! The CELT layer (RFC 6716 4.3): a frame's bitstream ([`frame`]), which is
+//! its header symbols, its band energies ([`energy`]), the bit allocation
+//! ([`alloc`]) and the bands' shapes ([`bands`], [`pvq`]), then the
+//! synthesis: denormalization, the inverse MDCT ([`mdct`]), the pitch
+//! post-filter and de-emphasis. The encoder (`encoder`) shares the bitstream
+//! (`docs/design/opus-encoder.md`).
 //!
 //! Everything that decides which symbols are read is in the reference's
 //! integer arithmetic, so a frame ends in the reference decoder's range
@@ -40,12 +42,16 @@
 
 mod alloc;
 mod bands;
+#[cfg(any(test, feature = "encoder"))]
+pub(crate) mod encoder;
 mod energy;
+mod frame;
 mod mdct;
 mod pvq;
 
 use crate::range::RangeDecoder;
 use crate::tables::celt as t;
+use frame::{Coded, Decisions, Signal};
 use mdct::OVERLAP;
 pub(crate) use mdct::window;
 
@@ -225,129 +231,35 @@ impl Celt {
             end: frame.bands.end.clamp(start + 1, BANDS),
         };
 
-        if coded == 1 {
-            // A mono frame predicts from the louder channel.
-            let [e0, e1] = &mut self.energy;
-            for (a, &b) in e0.iter_mut().zip(e1.iter()) {
-                *a = a.max(b);
-            }
-        }
-
-        // The header (4.3.1, 4.3.7.1).
-        let total = rd.storage_bits() as i32;
-        let mut tell = rd.tell() as i32;
-        let silence = if tell >= total {
-            true
-        } else {
-            tell == 1 && rd.bit_logp(15)
-        };
-        if silence {
-            // As if every bit had been read.
-            rd.skip_to_end();
-            tell = total;
-        }
-        let mut filter = PostFilter::default();
-        if bands.start == 0 && tell + 16 <= total {
-            if rd.bit_logp(1) {
-                let octave = rd.uint(6);
-                filter.period = ((16u32 << octave) + rd.bits(4 + octave) - 1) as usize;
-                let gain = rd.bits(3);
-                if rd.tell() as i32 + 2 <= total {
-                    filter.tapset = rd.icdf(&t::TAPSET_ICDF, 2);
-                }
-                filter.gain = 0.093_75 * (gain + 1) as f32;
-            }
-            tell = rd.tell() as i32;
-        }
-        // `tell` is not refreshed where the reference does not refresh it.
-        let mut transient = false;
-        if lm > 0 && tell + 3 <= total {
-            transient = rd.bit_logp(3);
-            tell = rd.tell() as i32;
-        }
-        let intra = tell + 3 <= total && rd.bit_logp(3);
-
-        let energy = self.energy.get_mut(..coded).unwrap_or(&mut []);
-        energy::decode_coarse(rd, bands, lm, intra, energy);
-        let tf = time_frequency(rd, bands, transient, lm);
-        let spread = if rd.tell() as i32 + 4 <= total {
-            rd.icdf(&t::SPREAD_ICDF, 5)
-        } else {
-            2
-        };
-
-        // Boosts of single bands (4.3.3), then the trim.
-        let caps = alloc::caps(lm, coded);
-        let mut boost = [0; BANDS];
-        let mut budget = total << 3;
-        let mut tell = rd.tell_frac() as i32;
-        let mut first_logp = 6;
-        for band in bands.range() {
-            let w = ((coded * width(band)) << lm) as i32;
-            let quanta = (w << 3).min((6 << 3).max(w));
-            let mut logp = first_logp;
-            let mut b = 0;
-            while tell + (logp << 3) < budget && b < at(&caps, band) {
-                let more = rd.bit_logp(logp as u32);
-                tell = rd.tell_frac() as i32;
-                if !more {
-                    break;
-                }
-                b += quanta;
-                budget -= quanta;
-                logp = 1;
-            }
-            set(&mut boost, band, b);
-            if b > 0 {
-                first_logp = (first_logp - 1).max(2);
-            }
-        }
-        let trim = if tell + (6 << 3) <= budget {
-            rd.icdf(&t::TRIM_ICDF, 7) as i32
-        } else {
-            5
-        };
-
-        let mut bits = (total << 3) - rd.tell_frac() as i32 - 1;
-        let anti_collapse_reserve = if transient && lm >= 2 && bits >= ((lm as i32) + 2) << 3 {
-            8
-        } else {
-            0
-        };
-        bits -= anti_collapse_reserve;
-        let allocation = alloc::allocate(rd, bands, &boost, &caps, trim, bits, coded, lm);
-        let energy = self.energy.get_mut(..coded).unwrap_or(&mut []);
-        energy::decode_fine(rd, bands, &allocation.fine, energy);
-
-        // The bands' shapes, then what is left for the energy.
+        // The bitstream: the header, the energies and the bands' shapes.
         let Scratch {
             x,
-            folding: buffers,
+            folding,
             mdct: scratch,
         } = &mut *self.scratch;
         let [x0, x1] = x;
         let mut rows: [&mut [f32]; 2] = [&mut x0[..], &mut x1[..]];
         let rows = rows.get_mut(..coded).unwrap_or(&mut []);
-        let shape = bands::Frame {
-            bands,
-            lm,
+        let Coded {
+            silence,
+            filter,
             transient,
-            spread,
-            allocation: &allocation,
-            tf: &tf,
-            total: (total << 3) - anti_collapse_reserve,
-        };
-        let masks = bands::decode(rd, &shape, &mut self.seed, rows, buffers);
-        let anti_collapse = anti_collapse_reserve > 0 && rd.bits(1) == 1;
-        let left = total - rd.tell() as i32;
-        let energy = self.energy.get_mut(..coded).unwrap_or(&mut []);
-        energy::decode_final(
+            anti_collapse,
+            masks,
+            allocation,
+        } = frame::code(
             rd,
-            bands,
-            &allocation.fine,
-            &allocation.priority,
-            left,
-            energy,
+            Frame {
+                lm,
+                stereo: frame.stereo,
+                bands,
+            },
+            &Decisions::default(),
+            &Signal::default(),
+            &mut self.energy,
+            rows,
+            &mut self.seed,
+            folding,
         );
         if anti_collapse {
             bands::anti_collapse(
@@ -364,11 +276,6 @@ impl Celt {
         }
 
         // Denormalization (4.3.6): each band times its amplitude.
-        if silence {
-            for e in self.energy.iter_mut().take(coded) {
-                e.fill(-28.0);
-            }
-        }
         let m = 1 << lm;
         for (row, energy) in rows.iter_mut().zip(&self.energy) {
             // The buffer holds the last frame's values outside the coded
@@ -446,10 +353,6 @@ impl Celt {
         }
 
         // The energies the next frames predict from.
-        if coded == 1 {
-            let [e0, e1] = &mut self.energy;
-            e1.copy_from_slice(e0);
-        }
         if transient {
             for (p, &e) in self
                 .previous
@@ -519,47 +422,6 @@ fn deemphasis(x: &[f32], mut memory: f32, out: &mut [f32]) -> f32 {
         memory = C * y;
     }
     memory
-}
-
-/// The time-frequency resolution change of each band (4.3.4.5).
-fn time_frequency(
-    rd: &mut RangeDecoder<'_>,
-    bands: Bands,
-    transient: bool,
-    lm: usize,
-) -> [i32; BANDS] {
-    let mut budget = rd.storage_bits();
-    let mut tell = rd.tell();
-    let mut logp = if transient { 2 } else { 4 };
-    let reserve = lm > 0 && tell + logp < budget;
-    budget -= u32::from(reserve);
-    let mut flags = [0usize; BANDS];
-    let mut changed = 0;
-    let mut current = 0;
-    for band in bands.range() {
-        if tell + logp <= budget {
-            current ^= usize::from(rd.bit_logp(logp));
-            tell = rd.tell();
-            changed |= current;
-        }
-        set(&mut flags, band, current);
-        logp = if transient { 4 } else { 5 };
-    }
-    let row = t::TF_SELECT.get(lm).map_or(&[][..], |r| &r[..]);
-    let base = 4 * usize::from(transient);
-    let mut select = 0;
-    if reserve && at(row, base + changed) != at(row, base + 2 + changed) {
-        select = usize::from(rd.bit_logp(1));
-    }
-    let mut tf = [0; BANDS];
-    for band in bands.range() {
-        set(
-            &mut tf,
-            band,
-            i32::from(at(row, base + 2 * select + at(&flags, band))),
-        );
-    }
-    tf
 }
 
 /// The pitch post-filter (4.3.7.1) on `len` samples of `x` from `start`,

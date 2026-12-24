@@ -21,6 +21,8 @@
 //! - [`MultistreamDecoder`]: a whole track, one [`Decoder`] per elementary
 //!   stream, mapped to the output channels with the header's output gain.
 //!
+//! - `Encoder`, with the `encoder` feature: 20 ms CELT-only packets at a
+//!   constant bit rate, mono or stereo (`docs/design/opus-encoder.md`).
 //! - [`Head`]: the identification header as Matroska and Ogg carry it
 //!   (`OpusHead`, RFC 7845 5.1) and as MP4 does (the body of the `dOps`
 //!   box of the Opus-in-ISOBMFF mapping, the same fields big-endian), with
@@ -42,7 +44,7 @@
 //!   (the masks `ffmpeg` writes for 3 to 8 channels, a black-box check);
 //!   families 2 and 255 keep the coded order with no mask.
 //!
-//! Nothing here allocates; every input is bounded by the formats
+//! Decoding allocates nothing; every input is bounded by the formats
 //! themselves (255 channels, 48 frames of at most 1,275 bytes, 120 ms per
 //! packet).
 //!
@@ -117,12 +119,17 @@
 use core::fmt;
 
 mod celt;
+mod coder;
 mod decoder;
+#[cfg(feature = "encoder")]
+mod encoder;
 mod head;
 mod math;
 mod multistream;
 mod packet;
 mod range;
+#[cfg(any(test, feature = "encoder"))]
+mod range_encoder;
 mod resample;
 mod silk;
 mod tables {
@@ -200,6 +207,8 @@ mod tables {
 }
 
 pub use decoder::Decoder;
+#[cfg(feature = "encoder")]
+pub use encoder::Encoder;
 pub use head::{Head, Layout, Source};
 pub use multistream::MultistreamDecoder;
 pub use packet::{Bandwidth, MAX_FRAMES, MAX_PACKET_SAMPLES, Mode, Packet, Toc, for_each_stream};

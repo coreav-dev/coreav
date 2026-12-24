@@ -377,6 +377,11 @@ pub struct RemuxInputsOptions {
     pub origins: Vec<Rational>,
     /// As [`RemuxOptions::timecodes`].
     pub timecodes: Vec<StreamTimecode>,
+    /// The output's movie timescale, a multiple of input zero's, instead of
+    /// input zero's. The other inputs may have either. The output may still
+    /// need a multiple of it; one above 2^31 - 1, which FFmpeg reads as
+    /// negative, is then refused.
+    pub movie_timescale: Option<u32>,
 }
 
 /// The most source files accepted by [`remux_mp4_inputs`].
@@ -719,6 +724,12 @@ pub struct JoinOptions {
 pub struct JoinCompatibility {
     /// Format-level encoder identification written to the output metadata.
     pub muxer_encoder: String,
+    /// Fail on AAC that FFmpeg's `aac_adtstoasc` filter may change instead
+    /// of copying it: a track whose `AudioSpecificConfig` is unreadable or
+    /// names another object type than AAC Main, LC, SSR, LTP, LD or ELD, or a
+    /// packet that is shorter than two bytes or starts with an ADTS sync word
+    /// (ISO/IEC 14496-3 1.A.3.2.1).
+    pub aac_adtstoasc: bool,
 }
 
 /// One input of a join. Times are exact, in seconds.

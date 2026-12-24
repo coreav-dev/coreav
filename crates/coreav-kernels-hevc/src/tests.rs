@@ -1105,6 +1105,27 @@ fn sample_and_residual_extremes_never_wrap() {
 }
 
 #[test]
+fn short_reference_columns_and_first_samples_above_the_depth_are_refused() {
+    let depth = BitDepth::new(8).unwrap();
+    for (length, stride, count) in [(2, 2, 2), (0, 1, 1), (4, 0, 1), (5, 2, 4)] {
+        let mut references = IntraReferences::new(depth);
+        assert_eq!(
+            references.column(&vec![1; length], stride, count),
+            Err(Error::Buffer)
+        );
+        assert!(references.samples().is_empty());
+    }
+    if cfg!(debug_assertions) {
+        let mut references = vec![Some(1); 17];
+        references[0] = Some(256);
+        assert_eq!(
+            predict(8, 4, 0, Component::Luma, false, &references),
+            Err(Error::Sample)
+        );
+    }
+}
+
+#[test]
 fn intra_references_above_the_depth_do_not_panic() -> Result<(), Error> {
     for bits in [8, 10] {
         for n in [4, 8, 16, 32] {

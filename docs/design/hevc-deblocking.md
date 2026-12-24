@@ -11,6 +11,18 @@ Decoding time in this stage was spent around the kernel, not in it: every four-l
 
 CTU lookups, the disabled flag, filter offsets and permission to cross a CTU boundary are resolved once per CTU and run. Vertical boundaries are visited in raster order of lines instead of one picture-high column at a time, which touches each line of samples once.
 
+## Decisions per segment
+
+Most of the work before the kernel call is deciding which segments to filter and how strongly. A run does it in this order:
+
+1. Collect the coded edges of the run into a bit mask. A run without any ends here.
+2. If the run touches the edge of its CTU, check once whether filtering may cross it. Pictures, tiles and slices only change at CTU edges, so one answer holds for every segment on that edge.
+3. Give each remaining segment its boundary strength. An intra side gives two. A residual on a transform or coding block edge gives one. Two sides with equal lists, references and vectors give zero without looking up any reference picture. Only the other segments need the full motion comparison of clause 8.7.2.4.
+
+Thresholds come from Table 8-12 stored as two byte arrays, indexed by the clamped Q.
+
+Each direction is compiled separately, because its cell pitch and neighbour offset are constants. The runs still follow whole picture lines. Finishing one CTU before the next was measured too, and was slower on most inputs.
+
 `EdgeSegment::luma` and `EdgeSegment::chroma` validate QP and offsets when they are built. A zero threshold, strength zero or two protected sides yield `SKIP`, because those segments cannot change a sample. A run checks its complete extent before any access. It checks the sample range of each active segment before filtering it; an out-of-range sample refuses the run, and segments already filtered stay written. The run returns the number of changed samples per boundary strength.
 
 The four-line array functions remain as thin wrappers over one-segment runs, with their previous error order: luma validates samples before QP parameters, chroma the reverse.
@@ -27,4 +39,4 @@ Unaligned intrinsics impose no alignment requirement, no padding is read, no all
 
 ## Verification
 
-Compare automatic and scalar runs across axes, depths, run lengths, strides, QPs, threshold offsets, strengths, protection, skipped segments and invalid samples, on buffers that end at the exact extent. A differential fuzz target does the same through the checked interface. The decoder's previous two-pass traversal remains as a test-only reference for random pictures. Native x86 Actions must prove runtime dispatch, and forced-scalar checks must exclude the unsafe module. Complete conformance runs in both modes.
+Compare automatic and scalar runs across axes, depths, run lengths, strides, QPs, threshold offsets, strengths, protection, skipped segments and invalid samples, on buffers that end at the exact extent. A differential fuzz target does the same through the checked interface. The decoder's previous two-pass traversal remains as a test-only reference for random pictures. It derives every strength with the full comparison, so it also checks the shortcuts above. A separate test compares both threshold tables with the ranges of Table 8-12 for every QP and offset. Native x86 Actions must prove runtime dispatch, and forced-scalar checks must exclude the unsafe module. Complete conformance runs in both modes.

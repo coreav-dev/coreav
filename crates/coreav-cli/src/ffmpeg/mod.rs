@@ -16,6 +16,8 @@ mod avi;
 #[cfg(feature = "input-capture")]
 mod capture;
 #[cfg(feature = "transcode")]
+mod copied_video;
+#[cfg(feature = "transcode")]
 pub mod encode;
 mod ffv1;
 #[cfg(feature = "thumbnail")]
@@ -260,7 +262,8 @@ writers, with ffmpeg's stream selection (-map, -vn, -an, -sn, -dn):
   .avi (or -f avi): bounded H.264, MP3 and integer PCM packet output
   -ss, -t or -to, before or after -i: a clip
   -f segment with MP4 segments: a split every -segment_time
-  -f concat with an MP4 output: a join of the list's files
+  -f concat with an MP4 output: a join of the list's files, also with
+    -bsf:a aac_adtstoasc
   one FLAC audio stream to .wav (or -f wav): pcm_s16le by default
   -f s16le or -f f32le after -i: headerless PCM to a file or stdout
   raw audio stdout names: -, pipe: or pipe:1
@@ -299,6 +302,8 @@ From MP4 to MP4 without audio or with AAC or MP3 audio, an encode of the
 video also takes -ss before or after -i, with -t before or after it or,
 without MP3, -frames:v.
 Use -vn or -map a to select audio only. Audio encoding needs no video decoder.
+With -c:v copy they copy one MP4/MOV video stream to MP4 beside audio
+encoded to AAC, which may come from another MP4/MOV input.
 
 Builds with a decoder backend also write .png, .bmp, .yuv and .y4m video outputs:
   -f image2: one image, a %d or %0Nd sequence, or -update 1
@@ -337,14 +342,38 @@ pub fn run_attempt(
     strict_safe: StrictSafe,
     attempt: native_h264::EncodeAttempt,
 ) -> Result<serde_json::Value, Stop> {
-    run_command(
-        args::parse(args)?,
+    let command = args::parse(args)?;
+    let filtered = command.aac_filter;
+    run_command(command, strict_safe, None, None, None, Some(attempt))
+        .map_err(|stop| filtered_join(filtered, stop))
+}
+
+/// Runs `args` with CoreAV's own Opus encoder preferred to libopus
+/// (`docs/design/opus-encoder.md`, "Selection"). `None` for a command that
+/// [`run`] is to take as it is: in strict-safe mode, or without an encode of
+/// a file.
+#[cfg(feature = "native-opus-encoder")]
+pub fn run_native_opus(
+    args: &[String],
+    strict_safe: StrictSafe,
+) -> Option<Result<serde_json::Value, Stop>> {
+    if strict_safe.on() || !matches!(args::summary(args), Ok(None)) {
+        return None;
+    }
+    let mut command = args::parse(args).ok()?;
+    if args::stdin(&command.input) {
+        return None;
+    }
+    command.native_opus = true;
+    Some(run_command(
+        command,
         strict_safe,
         None,
         None,
         None,
-        Some(attempt),
-    )
+        #[cfg(feature = "native-h264-encoder")]
+        None,
+    ))
 }
 
 /// Runs a parsed pipe command from its privately spooled encoded input.
@@ -416,6 +445,7 @@ fn run_with_input(
     spooled: Option<&std::fs::File>,
 ) -> Result<serde_json::Value, Stop> {
     let command = args::parse(args)?;
+    let filtered = command.aac_filter;
     run_command(
         command,
         strict_safe,
@@ -425,6 +455,26 @@ fn run_with_input(
         #[cfg(feature = "native-h264-encoder")]
         None,
     )
+    .map_err(|stop| filtered_join(filtered, stop))
+}
+
+/// A failed join with `aac_adtstoasc`, as a refusal: FFmpeg can still write a
+/// file from a list of several containers, or one with files it cannot read.
+fn filtered_join(filtered: bool, stop: Stop) -> Stop {
+    let failure = match stop {
+        Stop::Failed(failure) if filtered => failure,
+        stop => return stop,
+    };
+    let json = failure.to_json();
+    let message = json.get("message").and_then(serde_json::Value::as_str);
+    Refusal::NotNative(NotNative::property(
+        "bitstream filters: aac_adtstoasc on a join that fails",
+        format!(
+            "not supported by coreav ffmpeg: aac_adtstoasc on a join that fails: {}",
+            message.unwrap_or_default()
+        ),
+    ))
+    .into()
 }
 
 #[cfg_attr(not(feature = "transcode"), allow(unused_variables))]
@@ -509,28 +559,41 @@ fn run_command(
     .map_err(WriteFailure::from)?;
     let size = coreav_isobmff::Source::len(&mut file).map_err(WriteFailure::from)?;
     let name = probed.display().to_string();
-    let mut report = crate::ffprobe::probe(&mut file, size, &name, force)
+    let report = crate::ffprobe::probe(&mut file, size, &name, force)
         .map_err(probe_failure)?
         .report;
+    let mut reports = vec![report];
+    for path in &command.more_inputs {
+        let size = std::fs::metadata(path).map_err(io)?.len();
+        let mut source = FileSource::open(path).map_err(WriteFailure::from)?;
+        reports.push(
+            crate::ffprobe::probe(&mut source, size, path, None)
+                .map_err(probe_failure)?
+                .report,
+        );
+    }
+    #[cfg(feature = "native-h264-encoder")]
+    let copies_video = native.is_none();
+    #[cfg(all(feature = "transcode", not(feature = "native-h264-encoder")))]
+    let copies_video = true;
+    #[cfg(feature = "transcode")]
+    if copies_video
+        && list.is_none()
+        && capture.is_none()
+        && image_capture.is_none()
+        && let Some(job) = copied_video::plan(&command, &reports)?
+    {
+        return copied_video::write(&command, &reports, &job, strict_safe);
+    }
     if !command.more_inputs.is_empty() {
-        let mut reports = vec![report];
-        for path in &command.more_inputs {
-            let size = std::fs::metadata(path).map_err(io)?.len();
-            let mut source = FileSource::open(path).map_err(WriteFailure::from)?;
-            reports.push(
-                crate::ffprobe::probe(&mut source, size, path, None)
-                    .map_err(probe_failure)?
-                    .report,
-            );
-        }
         let Some(maps) = first_input_encode(&command, &reports)? else {
             let (job, corrected) =
                 plan_admitted(&reports, |reports| plan_inputs(&command, reports))?;
             return write(&command, &job, corrected.as_ref());
         };
         command.maps = maps;
-        report = reports.swap_remove(0);
     }
+    let report = reports.swap_remove(0);
     let (job, corrected) = plan_admitted(std::slice::from_ref(&report), |reports| {
         let report = reports.first().unwrap_or(&report);
         plan(&command, report, list.clone())
@@ -966,6 +1029,18 @@ pub fn plan(
                 ));
             }
         };
+        if command.aac_filter
+            && let JoinAudio::Stream(index) = audio
+            && !report.streams.get(index).is_some_and(|stream| {
+                stream.entries.iter().any(|(key, value)| {
+                    *key == "codec_name" && matches!(value, Value::Str(name) if name == "aac")
+                })
+            })
+        {
+            return Err(Refusal::not_native(
+                "bitstream filters: aac_adtstoasc on audio other than AAC",
+            ));
+        }
         return Ok(Job::Join {
             paths,
             video,
@@ -2351,6 +2426,7 @@ fn plan_inputs(command: &Command, reports: &[Report]) -> Result<Job, Refusal> {
         streams: mapped,
         left_out_covers: left_out_covers(first, &first_streams),
         options: RemuxInputsOptions {
+            movie_timescale: None,
             interleave_packets: compatibility,
             round_delays: false,
             rebuild_durations: compatibility,
@@ -2697,6 +2773,7 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
                 placement: Placement::At(offsets.clone()),
                 compatibility: Some(coreav_isobmff_write::JoinCompatibility {
                     muxer_encoder: MUXER_ENCODER.to_owned(),
+                    aac_adtstoasc: command.aac_filter,
                 }),
             };
             let summary =

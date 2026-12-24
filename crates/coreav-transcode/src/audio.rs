@@ -63,6 +63,10 @@ const ENCODER_MEMORY: u64 = 1 << 30;
 /// libraries it maps.
 const AAC_ENCODER_MEMORY: u64 = 2 << 30;
 
+/// The Opus encoders' names: libopus, and CoreAV's own.
+const LIBOPUS: &str = "libopus";
+const NATIVE_OPUS: &str = "coreav-opus";
+
 /// Bytes retained from an encoder availability encode.
 const PROBE_ANSWER: usize = 64 << 10;
 
@@ -95,6 +99,10 @@ pub struct OpusOptions {
     /// The source has 16-bit samples: a downmix stays within full scale and
     /// libopus is told their depth, as `ffmpeg` hands them over as integers.
     pub sixteen_bit: bool,
+    /// Prefer CoreAV's own encoder, in this process, for the settings it
+    /// takes (`docs/design/opus-encoder.md`, "Selection").
+    #[cfg(feature = "opus-native")]
+    pub native: bool,
 }
 
 impl Default for OpusOptions {
@@ -111,6 +119,8 @@ impl Default for OpusOptions {
             fec: false,
             packet_loss: 0,
             sixteen_bit: false,
+            #[cfg(feature = "opus-native")]
+            native: false,
         }
     }
 }
@@ -230,7 +240,8 @@ pub struct AudioSummary {
     pub sample_rate: u32,
     /// The source stream's channels.
     pub source_channels: u16,
-    /// The encoder: `libopus`, `aac`, `libmp3lame`, or `pcm_s16le`.
+    /// The encoder: `libopus`, `coreav-opus`, `aac`, `libmp3lame`, or
+    /// `pcm_s16le`.
     pub encoder: &'static str,
     /// The output's channels: the source's, or those mixed to.
     pub channels: u8,
@@ -387,6 +398,15 @@ impl EncodedAudio {
         })
     }
 
+    pub(crate) fn is_opus(&self) -> bool {
+        matches!(self.summary.encoder, LIBOPUS | NATIVE_OPUS)
+    }
+
+    /// The `encoder` tag of an Opus stream.
+    pub(crate) fn encoder_tag(&self) -> String {
+        format!("CoreAV {}", self.summary.encoder)
+    }
+
     pub(crate) fn mp4_description(&self) -> Result<(Cow<'_, [u8]>, u16), Error> {
         match &self.description {
             Description::Mp4 { entry, roll } => Ok((Cow::Borrowed(entry), *roll)),
@@ -439,7 +459,7 @@ impl EncodedAudio {
         deadline: Instant,
         out: &mut W,
     ) -> Result<(), Error> {
-        if self.summary.encoder != "libopus" {
+        if !self.is_opus() {
             return Err(Error::Unsupported("non-Opus audio in Ogg output".into()));
         }
         let failed =
@@ -453,8 +473,8 @@ impl EncodedAudio {
             self.summary.pre_skip,
             self.input_rate,
         );
-        let tags =
-            ogg::tags(stream_tags, file_tags).map_err(|e| Error::Unsupported(e.to_string()))?;
+        let tags = ogg::tags(&self.encoder_tag(), stream_tags, file_tags)
+            .map_err(|e| Error::Unsupported(e.to_string()))?;
         let mut pages = ogg::Pages::new(out, self.start, &head, &tags).map_err(failed)?;
         let mut granule = self.start;
         let mut left = self.samples.len();
@@ -474,6 +494,70 @@ impl EncodedAudio {
         file_type: coreav_isobmff_write::mux::FileType,
         limits: &coreav_isobmff::Limits,
         deadline: Instant,
+        out: &mut W,
+    ) -> Result<(), Error> {
+        self.write_mp4_head(file_type, self.timescale, *b"und", limits, deadline, out)?;
+        self.write_packets(deadline, out)
+    }
+
+    /// This checked stream alone as an MP4 file to read, for a remux that
+    /// copies it beside other streams. Its movie timescale is
+    /// `movie_timescale`, or the least common multiple of that and the media
+    /// timescale where an edit would round. `language` is its track's.
+    pub fn into_mp4(
+        self,
+        movie_timescale: u32,
+        language: [u8; 3],
+        limits: &coreav_isobmff::Limits,
+        deadline: Instant,
+    ) -> Result<EncodedMp4, Error> {
+        let file_type = coreav_isobmff_write::mux::FileType {
+            major: FourCc(*b"isom"),
+            minor: 512,
+            compatible: vec![FourCc(*b"isom")],
+        };
+        let end = self.start.saturating_add(self.summary.samples);
+        let exact = [self.start, end].iter().all(|time| {
+            u128::from(*time)
+                .saturating_mul(u128::from(movie_timescale))
+                .checked_rem(u128::from(self.timescale))
+                == Some(0)
+        });
+        let movie_timescale = if exact {
+            movie_timescale
+        } else {
+            least_common_multiple(movie_timescale, self.timescale).ok_or_else(|| {
+                Error::Unsupported("encoded audio with a movie timescale above 31 bits".into())
+            })?
+        };
+        let mut head = Vec::new();
+        self.write_mp4_head(
+            file_type,
+            movie_timescale,
+            language,
+            limits,
+            deadline,
+            &mut head,
+        )?;
+        let packets = self.samples.iter().map(|s| u64::from(s.size)).sum();
+        Ok(EncodedMp4 {
+            movie_timescale,
+            head,
+            packets,
+            data: BufferedSource::new(
+                FileSource::from_file(self.spool.handle()?).map_err(spool_read)?,
+            ),
+            _spool: self.spool,
+        })
+    }
+
+    fn write_mp4_head<W: Write + ?Sized>(
+        &self,
+        file_type: coreav_isobmff_write::mux::FileType,
+        movie_timescale: u32,
+        language: [u8; 3],
+        limits: &coreav_isobmff::Limits,
+        deadline: Instant,
         mut out: &mut W,
     ) -> Result<(), Error> {
         use coreav_isobmff_write::mux::{
@@ -484,23 +568,31 @@ impl EncodedAudio {
         let mut muxer = Muxer::new(
             file_type,
             MovieHeader {
-                timescale: self.timescale,
+                timescale: movie_timescale,
                 creation_time: 0,
                 boxes: Vec::new(),
             },
             limits,
         )
         .map_err(writer)?;
+        let ticks = |samples: u64| {
+            let scaled = i128::from(samples).saturating_mul(i128::from(movie_timescale));
+            Rational::new(scaled, u64::from(self.timescale))
+                .and_then(|time| u64::try_from(time.round()).ok())
+                .ok_or_else(|| encoder_error("an audio time past 2^64 ticks".into()))
+        };
+        let start = ticks(self.start)?;
+        let end = ticks(self.start.saturating_add(self.summary.samples))?;
         let mut edits = Vec::new();
-        if self.start > 0 {
+        if start > 0 {
             edits.push(Edit {
-                duration: self.start,
+                duration: start,
                 media_time: -1,
                 rate: Edit::UNIT_RATE,
             });
         }
         edits.push(Edit {
-            duration: self.summary.samples,
+            duration: end.saturating_sub(start).max(1),
             media_time: i64::from(self.summary.pre_skip),
             rate: Edit::UNIT_RATE,
         });
@@ -510,7 +602,7 @@ impl EncodedAudio {
             .add_track(TrackHeader {
                 media: TrackMedia::Audio { volume: 0x100 },
                 timescale: self.timescale,
-                language: *b"und",
+                language,
                 creation_time: 0,
                 media_creation_time: 0,
                 flags: 3,
@@ -546,7 +638,7 @@ impl EncodedAudio {
                 .map_err(writer)?;
         }
         muxer.write_head(&mut out).map_err(Error::Remux)?;
-        self.write_packets(deadline, out)
+        Ok(())
     }
 
     fn write_packets<W: Write + ?Sized>(
@@ -615,6 +707,56 @@ impl Spooled<'_> {
             .checked_add(u64::from(sample.size))
             .ok_or_else(|| encoder_error("encoded audio size overflow".into()))?;
         Ok(Some((sample, &self.bytes)))
+    }
+}
+
+/// An encoded stream alone as an MP4 file ([`EncodedAudio::into_mp4`]): its
+/// boxes in memory, then its packets in their spool file.
+pub struct EncodedMp4 {
+    movie_timescale: u32,
+    head: Vec<u8>,
+    packets: u64,
+    data: BufferedSource<FileSource>,
+    _spool: Arc<Spool>,
+}
+
+impl EncodedMp4 {
+    /// The movie timescale, which holds the edits exactly.
+    pub fn movie_timescale(&self) -> u32 {
+        self.movie_timescale
+    }
+}
+
+fn least_common_multiple(a: u32, b: u32) -> Option<u32> {
+    a.checked_div(crate::encoder::gcd(a, b))?.checked_mul(b)
+}
+
+impl Source for EncodedMp4 {
+    fn len(&mut self) -> Result<u64, coreav_isobmff::Error> {
+        Ok((self.head.len() as u64).saturating_add(self.packets))
+    }
+
+    fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), coreav_isobmff::Error> {
+        let truncated = coreav_isobmff::Error::Truncated { offset };
+        if offset
+            .checked_add(buf.len() as u64)
+            .is_none_or(|end| end > (self.head.len() as u64).saturating_add(self.packets))
+        {
+            return Err(truncated);
+        }
+        let head = usize::try_from(offset)
+            .ok()
+            .and_then(|at| self.head.get(at..))
+            .unwrap_or_default();
+        let (first, rest) = buf.split_at_mut(head.len().min(buf.len()));
+        first.copy_from_slice(head.get(..first.len()).ok_or(truncated)?);
+        if rest.is_empty() {
+            return Ok(());
+        }
+        let at = offset
+            .saturating_add(first.len() as u64)
+            .saturating_sub(self.head.len() as u64);
+        self.data.read_exact_at(at, rest)
     }
 }
 
@@ -927,6 +1069,7 @@ fn encode_with(
     let Some(started) = started.filter(|s| s.sent.load(Ordering::SeqCst) > 0) else {
         return Err(Error::NoAudioSamples);
     };
+    let encoder = started.process.encoder(encode);
     let Started {
         mut process,
         channels,
@@ -960,12 +1103,9 @@ fn encode_with(
     } else {
         0
     };
-    let (output, stderr) = if matches!(encode, Encode::Mp3(..)) {
-        process.finish_with_stderr()
-    } else {
-        process.finish().map(|sink| (sink, String::new()))
-    }
-    .map_err(Error::Encode)?;
+    let (output, stderr) = process
+        .finish(matches!(encode, Encode::Mp3(..)))
+        .map_err(Error::Encode)?;
     let (sizes, pre_skip, description, duration) = match output {
         Output::Opus(Packets {
             reader,
@@ -1130,11 +1270,7 @@ fn encode_with(
             codec: summary.stream.codec,
             sample_rate: summary.stream.sample_rate,
             source_channels: summary.stream.channels,
-            encoder: match encode {
-                Encode::Opus(_) => "libopus",
-                Encode::Aac(..) => "aac",
-                Encode::Mp3(..) => "libmp3lame",
-            },
+            encoder,
             channels,
             bitrate,
             samples,
@@ -1486,8 +1622,46 @@ struct Feed<'a> {
     error: Option<Error>,
 }
 
+/// The encoder at work.
+enum Running {
+    Process(Process<Output>),
+    #[cfg(feature = "opus-native")]
+    Native(Box<crate::native_opus::NativeOpus<Output>>),
+}
+
+impl Running {
+    fn encoder(&self, encode: &Encode<'_>) -> &'static str {
+        match (self, encode) {
+            #[cfg(feature = "opus-native")]
+            (Self::Native(_), _) => NATIVE_OPUS,
+            (Self::Process(_), Encode::Opus(_)) => LIBOPUS,
+            (Self::Process(_), Encode::Aac(..)) => "aac",
+            (Self::Process(_), Encode::Mp3(..)) => "libmp3lame",
+        }
+    }
+
+    fn enqueue(&mut self, samples: Vec<u8>) -> Result<(), coreav_decode::Error> {
+        match self {
+            Self::Process(process) => process.enqueue(samples),
+            #[cfg(feature = "opus-native")]
+            Self::Native(encoder) => encoder.enqueue(&samples),
+        }
+    }
+
+    /// Ends the encode; returns its output and, with `diagnostics`, what a
+    /// process wrote to its standard error.
+    fn finish(self, diagnostics: bool) -> Result<(Output, String), coreav_decode::Error> {
+        match self {
+            Self::Process(process) if diagnostics => process.finish_with_stderr(),
+            Self::Process(process) => process.finish().map(|output| (output, String::new())),
+            #[cfg(feature = "opus-native")]
+            Self::Native(encoder) => encoder.finish().map(|output| (output, String::new())),
+        }
+    }
+}
+
 struct Started {
-    process: Process<Output>,
+    process: Running,
     channels: u8,
     /// The samples' rate in Hz.
     rate: u32,
@@ -1568,11 +1742,32 @@ impl Feed<'_> {
                     max_bytes: self.max_spool_bytes,
                     sizes: Vec::new(),
                 };
+                let output = Output::Opus(packets);
+                #[cfg(feature = "opus-native")]
+                let output = if options.native {
+                    match crate::native_opus::NativeOpus::new(&settings, self.deadline, output) {
+                        Ok(encoder) => {
+                            return Ok(Started {
+                                process: Running::Native(Box::new(encoder)),
+                                channels,
+                                rate,
+                                bitrate: Some(settings.bitrate),
+                                sent,
+                                order,
+                                #[cfg(feature = "input-capture")]
+                                capture: None,
+                            });
+                        }
+                        Err(output) => output,
+                    }
+                } else {
+                    output
+                };
                 (
                     Some(settings.bitrate),
                     settings.args(),
                     ENCODER_MEMORY,
-                    Output::Opus(packets),
+                    output,
                 )
             }
             Encode::Aac(settings, _) => {
@@ -1702,7 +1897,7 @@ impl Feed<'_> {
         }
         .map_err(Error::Encode)?;
         Ok(Started {
-            process,
+            process: Running::Process(process),
             channels,
             rate,
             bitrate,
@@ -2114,6 +2309,8 @@ mod tests {
         let settings = AacAudio {
             stream: None,
             bitrate: None,
+            #[cfg(feature = "input-capture")]
+            input_capture: None,
         };
         let range = AudioRange {
             start: Rational::from_int(11),

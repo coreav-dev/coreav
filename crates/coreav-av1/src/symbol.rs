@@ -18,6 +18,11 @@ pub(crate) trait Symbols {
     /// `cdf` unless `disable_cdf_update`.
     fn read_symbol(&mut self, cdf: &mut [u16]) -> usize;
 
+    /// [`Symbols::read_symbol`] with an array whose length the compiler knows.
+    fn read_symbol_of<const LEN: usize>(&mut self, cdf: &mut [u16; LEN]) -> usize {
+        self.read_symbol(cdf)
+    }
+
     /// Whether the symbols read so far already need more than the 14 bits
     /// past the tile's end that the exit process allows, so that the tile
     /// can only fail.
@@ -147,8 +152,11 @@ impl<'a> SymbolDecoder<'a> {
     }
 }
 
-impl Symbols for SymbolDecoder<'_> {
-    fn read_symbol(&mut self, cdf: &mut [u16]) -> usize {
+impl SymbolDecoder<'_> {
+    /// The symbol decoding process (8.2.6), compiled for each array length
+    /// that a caller knows.
+    #[inline(always)]
+    fn decode(&mut self, cdf: &mut [u16]) -> usize {
         let last = cdf.len().saturating_sub(2);
         let symbol_value = (self.value >> self.lookahead) as u32;
         let mut prev = self.symbol_range;
@@ -174,6 +182,16 @@ impl Symbols for SymbolDecoder<'_> {
         }
         symbol
     }
+}
+
+impl Symbols for SymbolDecoder<'_> {
+    fn read_symbol(&mut self, cdf: &mut [u16]) -> usize {
+        self.decode(cdf)
+    }
+
+    fn read_symbol_of<const LEN: usize>(&mut self, cdf: &mut [u16; LEN]) -> usize {
+        self.decode(cdf)
+    }
 
     #[inline]
     fn read_bool(&mut self) -> bool {
@@ -194,6 +212,7 @@ impl Symbols for SymbolDecoder<'_> {
 
 /// The adaptation of `cdf`, `N + 1` entries long, after decoding `symbol`
 /// (8.2.6).
+#[inline(always)]
 fn adapt(cdf: &mut [u16], symbol: usize) {
     let Some((count, values)) = cdf.split_last_mut() else {
         return;
@@ -203,13 +222,11 @@ fn adapt(cdf: &mut [u16], symbol: usize) {
         return;
     }
     let rate = 3 + u32::from(*count > 15) + u32::from(*count > 31) + n.ilog2().min(2);
-    let (below, above) = values.split_at_mut(symbol.min(n - 1));
-    for value in below {
-        *value -= *value >> rate;
-    }
-    let above_len = above.len() - 1;
-    for value in above.iter_mut().take(above_len) {
-        *value += ((1 << 15) - *value) >> rate;
+    // Without a branch on the symbol, which the compiler can vectorize.
+    for (i, value) in (0u16..).zip(values.iter_mut().take(n - 1)) {
+        let below = value.wrapping_sub(*value >> rate);
+        let above = value.wrapping_add((1u16 << 15).wrapping_sub(*value) >> rate);
+        *value = if i < symbol as u16 { below } else { above };
     }
     *count += u16::from(*count < 32);
 }

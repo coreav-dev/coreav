@@ -1,0 +1,358 @@
+//! One copied video stream beside one audio stream encoded with aac, from MP4
+//! inputs to MP4 (`docs/design/copied-video-aac-fallback.md`).
+
+use super::args::{AudioEncoder, Codec, Command, Encoding, MapMetadata, Muxer};
+use super::{Refusal, codecs, copy_origin, delay, input_start, input_streams, select_sources};
+use crate::ffprobe::model::Value;
+use crate::ffprobe::{Report, Stream, StreamKind};
+use coreav_isobmff_write::{InputStream, StreamTimecode};
+
+/// The streams of the output and what the copy writes beside them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CopiedVideo {
+    video: InputStream,
+    audio: InputStream,
+    /// The audio is mapped before the video.
+    audio_first: bool,
+    /// The audio's language, `und` for none.
+    language: [u8; 3],
+    left_out_covers: Vec<u64>,
+    timecodes: Vec<StreamTimecode>,
+}
+
+/// The job of a command that copies one video stream and encodes one audio
+/// stream with aac into MP4, or `None` for any other command.
+pub(super) fn plan(command: &Command, reports: &[Report]) -> Result<Option<CopiedVideo>, Refusal> {
+    let (streams, ranges) = input_streams(reports);
+    if command.muxer != Muxer::Mp4 {
+        return Ok(None);
+    }
+    let selection = Command {
+        experimental: false,
+        ..command.clone()
+    };
+    let Ok(selected) = select_sources(&selection, &streams, &ranges) else {
+        return Ok(None);
+    };
+    let output: Vec<(usize, &Stream)> = selected
+        .iter()
+        .filter_map(|i| streams.get(*i).map(|stream| (*i, *stream)))
+        .collect();
+    let decided = codecs(command, &output);
+    let is_video = |stream: &Stream, codec: &Option<Codec>| {
+        stream.kind == StreamKind::Video && *codec == Some(Codec::Copy)
+    };
+    let is_audio = |stream: &Stream, codec: &Option<Codec>| {
+        stream.kind == StreamKind::Audio && *codec == Some(Codec::Audio(AudioEncoder::Aac))
+    };
+    let ([(a, first), (b, second)], [x, y]) = (output.as_slice(), decided.as_slice()) else {
+        return Ok(None);
+    };
+    let audio_first = is_audio(first, x) && is_video(second, y);
+    if !audio_first && !(is_video(first, x) && is_audio(second, y)) {
+        return Ok(None);
+    }
+    let refuse = |why: &'static str| Err(Refusal::not_native(why));
+    let ((video_index, video), (audio_index, audio)) = if audio_first {
+        ((*b, *second), (*a, *first))
+    } else {
+        ((*a, *first), (*b, *second))
+    };
+    if reports
+        .iter()
+        .any(|report| super::format_name(report) != Some("mov,mp4,m4a,3gp,3g2,mj2"))
+    {
+        return refuse("copied video beside encoded audio from other containers than MP4/MOV");
+    }
+    if command.map_metadata != MapMetadata::Default {
+        return refuse("-map_metadata with copied video beside encoded audio");
+    }
+    if [
+        command.input_seek,
+        command.input_duration,
+        command.input_until,
+        command.seek,
+        command.duration,
+        command.until,
+    ]
+    .iter()
+    .any(Option::is_some)
+    {
+        return refuse("seeking or trimming copied video beside encoded audio");
+    }
+    if (Encoding {
+        threads: None,
+        audio_bitrate: None,
+        ..command.encoding.clone()
+    }) != Encoding::default()
+    {
+        return refuse("video encoder options while the video is copied");
+    }
+    super::non_pcm_audio_options(command, &output, &decided)?;
+    if reports.iter().any(|report| !report.chapters.is_empty()) {
+        return refuse("chapters with copied video beside encoded audio");
+    }
+    if reports
+        .iter()
+        .any(|report| input_start(report).num < 0 || copy_origin(report).num < 0)
+    {
+        return refuse("an input that starts before time zero beside encoded audio");
+    }
+    if video.attached_pic {
+        return refuse("a cover picture beside encoded audio");
+    }
+    super::all_default(&output)?;
+    if command.experimental
+        && !video
+            .entries
+            .iter()
+            .any(|(key, value)| *key == "codec_name" && *value == Value::Str("h264".to_owned()))
+    {
+        return refuse("-strict with a copied video other than H.264");
+    }
+    if audio
+        .disposition
+        .iter()
+        .any(|(key, value)| *key != "default" && !matches!(value, Value::Int(0)))
+    {
+        return refuse("source dispositions on encoded audio");
+    }
+    let Some(language) = language(audio) else {
+        return refuse("source metadata on encoded audio");
+    };
+    let mapped = |index: usize| {
+        ranges
+            .iter()
+            .enumerate()
+            .find(|(_, range)| range.contains(&index))
+            .map(|(input, range)| InputStream {
+                input,
+                stream: index.saturating_sub(range.start),
+            })
+            .ok_or_else(|| Refusal::Usage("Invalid selected input stream".to_owned()))
+    };
+    let (video, audio_source) = (mapped(video_index)?, mapped(audio_index)?);
+    if let Some(report) = reports.get(audio_source.input)
+        && delay(report, audio).is_some()
+        && !super::start_known(report)
+    {
+        return refuse("an encode of delayed audio beside a stream whose start is unknown");
+    }
+    super::audio_source(AudioEncoder::Aac, audio, None, None)?;
+    let first_input: Vec<usize> = (video.input == 0)
+        .then_some(video.stream)
+        .into_iter()
+        .collect();
+    let order = if audio_first {
+        [audio_source, video]
+    } else {
+        [video, audio_source]
+    };
+    Ok(Some(CopiedVideo {
+        video,
+        audio: audio_source,
+        audio_first,
+        language,
+        left_out_covers: reports
+            .first()
+            .map(|report| super::left_out_covers(report, &first_input))
+            .unwrap_or_default(),
+        timecodes: super::timecodes(reports, order.into_iter()),
+    }))
+}
+
+/// The language of a stream without other metadata than an MP4 track
+/// carries, or `None`.
+fn language(stream: &Stream) -> Option<[u8; 3]> {
+    let mut language = *b"und";
+    for (key, value) in &stream.tags {
+        match key.as_str() {
+            "language" => {
+                language = <[u8; 3]>::try_from(value.as_bytes())
+                    .ok()
+                    .filter(|code| code.iter().all(u8::is_ascii_lowercase))?;
+            }
+            "handler_name" if value == "SoundHandler" => {}
+            "vendor_id" | "encoder" => {}
+            _ => return None,
+        }
+    }
+    Some(language)
+}
+
+/// [`encode_and_copy`], refused where a source is found damaged: `ffmpeg`
+/// may still convert it, and the output is not in place yet.
+#[cfg(feature = "transcode")]
+pub(super) fn write(
+    command: &Command,
+    reports: &[Report],
+    job: &CopiedVideo,
+    strict_safe: crate::strict_safe::StrictSafe,
+) -> Result<serde_json::Value, super::Stop> {
+    use crate::error::Failure;
+    use crate::output::WriteFailure;
+    encode_and_copy(command, reports, job, strict_safe).map_err(|stop| match stop {
+        super::Stop::Failed(
+            failure @ WriteFailure::Rejected(Failure::Library(_) | Failure::Decode(_)),
+        ) if !failure.is_io() => {
+            let failure = failure.to_json();
+            let why = failure
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            Refusal::NotNative(super::NotNative::property(
+                "a source that cannot be read whole",
+                format!("a source that cannot be read whole: {why}"),
+            ))
+            .into()
+        }
+        stop => stop,
+    })
+}
+
+/// Encodes the audio, then copies the video and the encoded audio into the
+/// output as `ffmpeg -c copy` writes two streams of two inputs.
+#[cfg(feature = "transcode")]
+fn encode_and_copy(
+    command: &Command,
+    reports: &[Report],
+    job: &CopiedVideo,
+    strict_safe: crate::strict_safe::StrictSafe,
+) -> Result<serde_json::Value, super::Stop> {
+    use crate::output::{self, WriteFailure};
+    use coreav_isobmff::{BufferedSource, FileSource, Limits, Rational, Source};
+    use coreav_isobmff_write::RemuxInputsOptions;
+    use coreav_transcode::audio::{self, AudioPlacement, Encode};
+    use coreav_worker::{EXEC_ARG, ExecLauncher, WorkerCommand};
+    use std::path::Path;
+    use std::time::Instant;
+
+    super::encode::authorize_audio(AudioEncoder::Aac, strict_safe)?;
+    let path = Path::new(&command.output);
+    let force = super::check_output(command, path)?;
+    let input = |index: usize| match index.checked_sub(1) {
+        None => Some(command.input.as_str()),
+        Some(rest) => command.more_inputs.get(rest).map(String::as_str),
+    };
+    let open = |index: usize| -> Result<BufferedSource<FileSource>, WriteFailure> {
+        let name = input(index).unwrap_or_default();
+        Ok(BufferedSource::new(FileSource::open(Path::new(name))?))
+    };
+    let (allowlist, _) = crate::matroska::allowlists(None, false).map_err(|_| {
+        Refusal::Usage("the default codec allowlists could not be built".to_owned())
+    })?;
+    if command.experimental && super::encode::strict_may_change_a_copy(&mut open(job.video.input)?)
+    {
+        return Err(Refusal::not_native(
+            "-strict with a copied video that may have a stereo, spherical or Dolby Vision \
+             configuration (ffmpeg would then write it)",
+        )
+        .into());
+    }
+    let limits = Limits::default();
+    let mut files = vec![open(0)?];
+    let mut video = job.video;
+    let mut origins = vec![reports.first().map_or(Rational::from_int(0), copy_origin)];
+    if video.input != 0 {
+        files.push(open(video.input)?);
+        origins.push(
+            reports
+                .get(video.input)
+                .map_or(Rational::from_int(0), copy_origin),
+        );
+        video.input = 1;
+    }
+    let mut first = open(0)?;
+    let movie = coreav_isobmff::probe(&mut first, &limits, &allowlist)
+        .map_err(|e| WriteFailure::Rejected(crate::error::Failure::Library(e)))?;
+    let options = RemuxInputsOptions {
+        interleave_packets: true,
+        round_delays: false,
+        rebuild_durations: true,
+        origins,
+        timecodes: Vec::new(),
+        movie_timescale: None,
+    };
+    let mut check = super::Begun {
+        out: None,
+        begun: false,
+    };
+    let checked = coreav_isobmff_write::remux_mp4_inputs_with_options(
+        files.iter_mut().collect(),
+        &[video],
+        &job.left_out_covers,
+        &limits,
+        &allowlist,
+        &options,
+        &mut check,
+    );
+    if let Err(error) = checked
+        && !check.begun
+    {
+        return Err(WriteFailure::from(error).into());
+    }
+    let settings = coreav_transcode::AacAudio {
+        stream: Some(job.audio.stream),
+        bitrate: super::audio::bitrate(command)?,
+        #[cfg(feature = "input-capture")]
+        input_capture: None,
+    };
+    let encode = Encode::Aac(&settings, super::audio::aac_program()?);
+    let launcher = ExecLauncher {
+        command: WorkerCommand {
+            program: std::env::current_exe().map_err(|_| {
+                Refusal::not_native("encoding without the path of the running program")
+            })?,
+            args: strict_safe.entry(EXEC_ARG),
+        },
+    };
+    let start = reports.get(job.audio.input).and_then(|report| {
+        let audio = report.streams.get(job.audio.stream)?;
+        delay(report, audio)
+    });
+    let deadline = Instant::now() + super::ENCODE_LIMIT;
+    output::to_file(path, force, |out| {
+        let mut encoded = audio::encode(
+            open(job.audio.input)?,
+            &encode,
+            start.map_or(AudioPlacement::Source, AudioPlacement::At),
+            audio::Timing::default(),
+            &coreav_audio::Limits::default(),
+            Some(&launcher),
+            deadline,
+            path,
+            coreav_transcode::pipeline::MAX_SPOOL_BYTES,
+        )
+        .and_then(|audio| audio.into_mp4(movie.timescale, job.language, &limits, deadline))
+        .map_err(crate::transcode::failure)?;
+        let audio = InputStream {
+            input: files.len(),
+            stream: 0,
+        };
+        let mut options = options.clone();
+        options.origins.push(Rational::from_int(0));
+        options.timecodes.clone_from(&job.timecodes);
+        options.movie_timescale = Some(encoded.movie_timescale());
+        let streams = if job.audio_first {
+            [audio, video]
+        } else {
+            [video, audio]
+        };
+        let mut sources: Vec<&mut dyn Source> = files
+            .iter_mut()
+            .map(|file| -> &mut dyn Source { file })
+            .collect();
+        sources.push(&mut encoded);
+        coreav_isobmff_write::remux_mp4_inputs_with_options(
+            sources,
+            &streams,
+            &job.left_out_covers,
+            &limits,
+            &allowlist,
+            &options,
+            out,
+        )?;
+        Ok(serde_json::Value::Null)
+    })
+    .map_err(|failure| super::encode::failed(failure, Some(AudioEncoder::Aac)))
+}

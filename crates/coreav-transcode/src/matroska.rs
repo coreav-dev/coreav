@@ -109,7 +109,7 @@ impl EncodedAudio {
         deadline: Instant,
         out: &mut W,
     ) -> Result<(), Error> {
-        if self.summary.encoder != "libopus" {
+        if !self.is_opus() {
             return Err(Error::Unsupported("non-Opus audio in this output".into()));
         }
         let overflow = || Error::Matroska(coreav_mkv::Error::Overflow { offset: 0 });
@@ -144,7 +144,7 @@ impl EncodedAudio {
             name: name.to_owned(),
             value,
         };
-        tags.push(own("ENCODER", "CoreAV libopus".to_owned()));
+        tags.push(own("ENCODER", self.encoder_tag()));
         tags.extend(stream);
         let (minutes, seconds) = (end / 60_000, end % 60_000);
         tags.push(own(

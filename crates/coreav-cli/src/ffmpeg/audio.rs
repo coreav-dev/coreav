@@ -137,6 +137,39 @@ pub(super) fn has_unpreserved_metadata(report: &Report, stream: &Stream) -> bool
         _ => true,
     })
 }
+
+/// The `-b:a` of the command, in bits a second.
+#[cfg(feature = "transcode")]
+pub(super) fn bitrate(command: &Command) -> Result<Option<u32>, Refusal> {
+    let Some(text) = command.encoding.audio_bitrate.as_deref() else {
+        return Ok(None);
+    };
+    super::encode::bits(text)
+        .and_then(|n| u32::try_from(n).ok())
+        .map(Some)
+        .ok_or_else(|| {
+            Refusal::NotNative(crate::fallback::NotNative::option(
+                "-b:a",
+                Some(text),
+                "an audio bit rate outside the native unsigned integer and SI-suffix syntax",
+            ))
+        })
+}
+
+/// The program that encodes AAC.
+#[cfg(feature = "transcode")]
+pub(super) fn aac_program() -> Result<std::path::PathBuf, Refusal> {
+    use coreav_transcode::encoder::{EncoderChoice, find_encoder};
+    find_encoder(EncoderChoice::Ffmpeg, None, None)
+        .map(|program| program.path().to_path_buf())
+        .ok_or_else(|| {
+            Refusal::NotNative(super::NotNative::property(
+                "no ffmpeg program for AAC audio",
+                "no ffmpeg program for AAC audio: install FFmpeg with its built-in aac encoder",
+            ))
+        })
+}
+
 #[cfg(feature = "transcode")]
 pub(super) fn write(
     command: &Command,
@@ -160,18 +193,7 @@ pub(super) fn write(
     super::encode::authorize_audio(encoder, strict_safe)?;
     let this = std::env::current_exe()
         .map_err(|_| Refusal::not_native("encoding without the path of the running program"))?;
-    let bitrate = command
-        .encoding
-        .audio_bitrate
-        .as_deref()
-        .map(|text| {
-            super::encode::bits(text)
-                .and_then(|n| u32::try_from(n).ok())
-                .ok_or_else(|| Refusal::NotNative(crate::fallback::NotNative::option(
-                    "-b:a", Some(text), "an audio bit rate outside the native unsigned integer and SI-suffix syntax",
-                )))
-        })
-        .transpose()?;
+    let bitrate = bitrate(command)?;
     let opus = coreav_transcode::OpusAudio {
         stream: Some(stream),
         bitrate,
@@ -193,25 +215,15 @@ pub(super) fn write(
     };
     let encode = match encoder {
         AudioEncoder::Libopus => Encode::Opus(&opus),
-        external => {
-            let (words, message) = if external == AudioEncoder::Aac {
-                (
-                    "no ffmpeg program for AAC audio",
-                    "no ffmpeg program for AAC audio: install FFmpeg with its built-in aac encoder",
-                )
-            } else {
-                (
+        AudioEncoder::Aac => Encode::Aac(&aac, aac_program()?),
+        AudioEncoder::Libmp3lame => {
+            let program = find_encoder(EncoderChoice::Ffmpeg, None, None).ok_or_else(|| {
+                Refusal::NotNative(super::NotNative::property(
                     "no ffmpeg program for MP3 audio",
                     "no ffmpeg program for MP3 audio: install FFmpeg with libmp3lame",
-                )
-            };
-            let program = find_encoder(EncoderChoice::Ffmpeg, None, None)
-                .ok_or_else(|| Refusal::NotNative(super::NotNative::property(words, message)))?;
-            if external == AudioEncoder::Aac {
-                Encode::Aac(&aac, program.path().to_path_buf())
-            } else {
-                Encode::Mp3(&mp3, program.path().to_path_buf())
-            }
+                ))
+            })?;
+            Encode::Mp3(&mp3, program.path().to_path_buf())
         }
     };
     let input = Path::new(&command.input);

@@ -96,7 +96,10 @@ pub fn run(
         native: Some(native),
         deadline,
     };
-    match super::run_command(command, strict_safe, None, None, None, Some(attempt)) {
+    let filtered = command.aac_filter;
+    match super::run_command(command, strict_safe, None, None, None, Some(attempt))
+        .map_err(|stop| super::filtered_join(filtered, stop))
+    {
         Ok(value) => Ok(Some(value)),
         Err(Stop::Refused(Refusal::NotNative(_))) => Ok(None),
         Err(error) => Err(error),
