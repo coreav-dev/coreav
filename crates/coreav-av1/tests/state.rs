@@ -308,6 +308,48 @@ fn a_bad_tile_of_a_frame_never_completed_is_reported_with_threads() {
     );
 }
 
+/// The first error a caller sees ends the stream, whether it comes from the
+/// frame or from the next OBU.
+#[test]
+fn an_error_a_picture_returned_ends_the_stream() {
+    let mut p = Parser::new(Limits::default()).with_threads(2);
+    p.read_obu(&still_sequence()).unwrap();
+    p.read_obu(&still_frame(&[0x5a; 9])).unwrap();
+    let error = p.picture().unwrap().wait().unwrap_err();
+    assert_eq!(p.read_obu(&obu(TD, &[])), Err(error));
+}
+
+#[test]
+fn threads_set_again_end_the_frame_being_read() {
+    let mut p = Parser::new(Limits::default()).with_threads(2);
+    p.read_obu(&still_sequence()).unwrap();
+    let header = obu(FRAME_HEADER, &payload(&still_frame_fields()));
+    p.read_obu(&header).unwrap();
+    let mut p = p.with_threads(1);
+    assert!(p.read_obu(&obu(TILE_GROUP, &[TILE])).is_err());
+    assert!(shown(p.read_obu(&still_frame(&[TILE]))));
+}
+
+/// The copy of a tile that a thread would read counts in the budget, so a
+/// tile that leaves no room for it is decoded where it is.
+#[test]
+fn a_tile_too_large_to_copy_within_the_budget_is_decoded_as_it_is_read() {
+    let limits = Limits {
+        max_memory_bytes: 8 << 20,
+        ..Limits::default()
+    };
+    let read = |threads, tile: &[u8]| {
+        let mut p = Parser::new(limits).with_threads(threads);
+        p.read_obu(&still_sequence()).unwrap();
+        let frame = p.read_obu(&still_frame(tile));
+        (frame, p.finish())
+    };
+    let (small, large) = (vec![0x5a; 9], vec![0x5a; 8 << 20]);
+    assert!(read(2, &small).0.is_ok() && read(2, &small).1.is_err());
+    let error = read(1, &large).0.unwrap_err();
+    assert_eq!(read(2, &large), (Err(error), Err(error)));
+}
+
 #[test]
 fn known_metadata_ends_in_its_trailing_bits() {
     let mut p = Parser::new(Limits::default());

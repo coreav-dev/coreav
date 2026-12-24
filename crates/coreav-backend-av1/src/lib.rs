@@ -111,6 +111,7 @@ impl Backend for NativeAv1 {
             }
         };
         let first = parser();
+        let slots = first.frames_in_flight().max(QUEUE_SLOTS);
         let mut decoder = NativeDecoder {
             threads: first.frames_in_flight(),
             parser: first,
@@ -122,7 +123,7 @@ impl Backend for NativeAv1 {
             limits: limits.clone(),
             deadline: limits.deadline(),
             color: stream.color,
-            units: VecDeque::new(),
+            units: VecDeque::with_capacity(slots),
             decoded: 0,
             keyframes_only,
             eof: false,
@@ -286,16 +287,19 @@ impl NativeDecoder {
         Ok(())
     }
 
-    /// The units a caller could have received: all but as many as the other
-    /// threads may still be decoding.
+    /// The units whose frames are copied out: all but those that
+    /// [`NativeDecoder::settle`] leaves to the other threads.
     fn pending(&self) -> impl Iterator<Item = &Layout> {
-        let last = self.units.len().saturating_sub(self.threads - 1);
-        self.units.iter().take(last).map(|unit| &unit.layout)
+        let ready = self.units.iter().filter(|unit| !unit.is_decoding());
+        ready.map(|unit| &unit.layout)
     }
 
-    /// The bytes of memory the pending units hold, with the queue's slots.
+    /// The bytes of memory the pending units hold, with the queue's slots
+    /// but one for each other thread, so that a caller that receives what
+    /// is ready has the same budget at every number of threads.
     fn queue_memory(&self) -> Result<u64, Error> {
-        let slots = (self.pending().count() + 1).max(QUEUE_SLOTS) * size_of::<Unit>();
+        let slots = self.units.capacity().max(self.units.len() + 1);
+        let slots = (slots + 1 - self.threads.min(slots)).max(QUEUE_SLOTS) * size_of::<Unit>();
         self.pending()
             .try_fold(slots as u64, |sum, layout| sum.checked_add(layout.memory))
             .ok_or(limit("AV1 queue memory overflow"))
@@ -370,6 +374,7 @@ impl NativeDecoder {
                 .map_err(|_| limit("out of memory for pending AV1 frames"))?;
             let bytes = unit.layout.bytes;
             self.units.push_back(unit);
+            self.settle()?;
             let pending = self
                 .pending()
                 .try_fold(0u64, |sum, layout| sum.checked_add(layout.bytes));
@@ -378,7 +383,6 @@ impl NativeDecoder {
                 return Err(limit("pending AV1 frames exceed the output budget"));
             }
         }
-        self.settle()?;
         self.check()
     }
 
@@ -447,7 +451,7 @@ impl Decoder for NativeDecoder {
                 }
                 let first = self.parser.finish().map_err(codec_error);
                 self.ended = Some(first.err().unwrap_or(error));
-                result = Ok(());
+                result = self.check();
             }
         }
         if result.is_err() {
@@ -465,7 +469,10 @@ impl Decoder for NativeDecoder {
         Ok(())
     }
     fn receive_frame(&mut self) -> Result<Option<Frame>, Error> {
-        let result = self.check().and_then(|()| self.receive());
+        let result = self
+            .check()
+            .and_then(|()| self.receive())
+            .and_then(|frame| self.check().map(|()| frame));
         if result.is_err() {
             self.fail();
         }

@@ -232,6 +232,13 @@ def geomean(values):
     return math.exp(statistics.fmean(map(math.log, values)))
 
 
+def thread_counts(text):
+    counts = [int(n) for n in text.split(',')]
+    if min(counts) < 1:
+        raise argparse.ArgumentTypeError('a number of threads below 1')
+    return counts
+
+
 def scaling_summary(records):
     """A row for each number of threads: the candidate's time over FFmpeg's at
     the same number, and each one's over its own at the first."""
@@ -302,7 +309,7 @@ def main():
     p.add_argument('--baseline-profiled')
     p.add_argument('--packets', type=int, default=60)
     p.add_argument('--repeats', type=int, default=3)
-    p.add_argument('--threads', type=lambda text: [int(n) for n in text.split(',')], default=[1, 4, 8])
+    p.add_argument('--threads', type=thread_counts, default=[1, 4, 8])
     p = commands.add_parser('summarize')
     p.add_argument('--records', required=True)
     p.add_argument('--shards', type=int, required=True)

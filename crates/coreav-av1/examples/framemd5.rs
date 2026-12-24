@@ -227,6 +227,18 @@ fn decode<W: Write>(
     let mut parser = Parser::new(limits).with_threads(options.threads);
     parser.set_operating_point(options.operating_point);
     parser.set_film_grain(options.film_grain);
+    let read = read(data, options, output, &mut parser)?;
+    Ok(parser.finish().and(read))
+}
+
+/// Reads the stream up to its end or the first error met, which may come
+/// before one of a frame still decoding.
+fn read<W: Write>(
+    data: &[u8],
+    options: &Options,
+    output: &mut Output<'_, W>,
+    parser: &mut Parser,
+) -> std::io::Result<Result<()>> {
     if options.annexb {
         for (n, unit) in LengthDelimited::temporal_units(data).enumerate() {
             output.unit = n;
@@ -240,14 +252,14 @@ fn decode<W: Write>(
                     Err(e) => return Ok(Err(e)),
                 };
                 if !options.decode_only
-                    && let Err(e) = output.obu(obu, &parser, options.all_layers)?
+                    && let Err(e) = output.obu(obu, parser, options.all_layers)?
                 {
                     return Ok(Err(e));
                 }
             }
             output.end_unit();
         }
-        return Ok(parser.finish());
+        return Ok(Ok(()));
     }
     let units = ivf_frames(data).unwrap_or_else(|| vec![data]);
     let ivf = data.starts_with(b"DKIF");
@@ -267,7 +279,7 @@ fn decode<W: Write>(
                 delimiters += 1;
             }
             if !options.decode_only
-                && let Err(e) = output.obu(obu, &parser, options.all_layers)?
+                && let Err(e) = output.obu(obu, parser, options.all_layers)?
             {
                 return Ok(Err(e));
             }
@@ -275,7 +287,7 @@ fn decode<W: Write>(
         }
         output.end_unit();
     }
-    Ok(parser.finish())
+    Ok(Ok(()))
 }
 
 fn main() -> ExitCode {

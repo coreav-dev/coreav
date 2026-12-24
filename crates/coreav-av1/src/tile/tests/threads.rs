@@ -126,6 +126,51 @@ fn a_smaller_budget_lowers_the_frames_in_flight_and_changes_nothing_else() {
     assert!(depths[2..8].iter().any(|&n| n > 0), "{depths:?}");
 }
 
+fn read(parser: &mut Parser, unit: &[u8]) -> Result<(), Error> {
+    let mut rest = unit;
+    while !rest.is_empty() {
+        let (_, used) = parser.read_obu(rest)?;
+        rest = &rest[used..];
+    }
+    Ok(())
+}
+
+#[test]
+fn records_of_finished_frames_are_kept_for_the_next_ones_within_the_budget() {
+    let (mut kept, mut lowered) = (0, 0);
+    for stream in streams(16, 10) {
+        let mut parser = within(ROOM).with_threads(4);
+        for unit in &stream.units {
+            read(&mut parser, unit).unwrap();
+            assert!(parser.records_kept() <= 4);
+        }
+        parser.finish().unwrap();
+        kept += parser.records_kept();
+        let fits_one = |budget: &u64| {
+            let mut one = within(ROOM);
+            for unit in &stream.units {
+                read(&mut one, unit).unwrap();
+            }
+            one.set_max_memory_bytes(*budget);
+            read(&mut one, &stream.units[0]).is_ok()
+        };
+        let budget = (0..).map(|n| n << 16).find(fits_one).unwrap();
+        parser.set_max_memory_bytes(budget);
+        read(&mut parser, &stream.units[0]).unwrap();
+        assert_eq!((parser.frames_in_flight(), parser.records_kept()), (1, 0));
+        for n in (0..64).rev() {
+            parser.keep_records(4);
+            parser.set_max_memory_bytes(budget + (n << 18));
+            read(&mut parser, &stream.units[0]).unwrap();
+            parser.finish().unwrap();
+            let depth = parser.frames_in_flight();
+            assert!(depth == 1 || parser.records_kept() <= depth, "{n}");
+            lowered += usize::from((2..4).contains(&depth));
+        }
+    }
+    assert!(kept > 0 && lowered > 0, "{kept} {lowered}");
+}
+
 /// Every reference read in runs of rows, whatever the threads would find.
 #[test]
 fn references_in_runs_of_rows_give_the_same_frames() {

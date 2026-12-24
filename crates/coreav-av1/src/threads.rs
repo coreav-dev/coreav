@@ -14,11 +14,11 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
-use crate::error::{Error, Result};
+use crate::error::{Error, LimitKind, Result};
 use crate::filter::{RowFilter, add_film_grain};
 use crate::frame::FrameHeader;
 use crate::parser::{Frame, Sources, frame_bytes};
-use crate::recon::Scratch;
+use crate::recon::{Samples, Scratch};
 use crate::sequence::SequenceHeader;
 use crate::stored::{Run, Stored};
 use crate::tile::ParsedFrame;
@@ -90,6 +90,16 @@ impl Order {
         self.lock().first >= end
     }
 
+    /// How many of the frames before `end` may not be finished.
+    fn unfinished(&self, end: u64) -> u64 {
+        end.saturating_sub(self.lock().first)
+    }
+
+    /// Whether a finished frame failed.
+    pub(crate) fn has_failed(&self) -> bool {
+        self.lock().failed.is_some()
+    }
+
     fn stopped(&self) -> bool {
         self.stopped.load(Ordering::Relaxed)
     }
@@ -134,20 +144,28 @@ pub(crate) struct QueuedTiles {
 }
 
 impl QueuedTiles {
-    pub(crate) fn push(&mut self, tile: &[u8]) -> Result<()> {
-        let too_large = Error::Limit(crate::error::LimitKind::Memory);
-        self.data.try_reserve(tile.len()).map_err(|_| too_large)?;
+    pub(crate) fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    /// Makes room for `tiles` tiles of `bytes` in all.
+    pub(crate) fn reserve(&mut self, tiles: usize, bytes: usize) -> Result<()> {
+        let too_large = |_| Error::Limit(LimitKind::Memory);
+        self.tiles.try_reserve_exact(tiles).map_err(too_large)?;
+        self.data.try_reserve_exact(bytes).map_err(too_large)
+    }
+
+    pub(crate) fn push(&mut self, tile: &[u8]) {
         let start = self.data.len();
         self.data.extend_from_slice(tile);
         self.tiles.push(start..self.data.len());
-        Ok(())
     }
 
     pub(crate) fn is_empty(&self) -> bool {
         self.tiles.is_empty()
     }
 
-    fn iter(&self) -> impl Iterator<Item = (u32, &[u8])> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (u32, &[u8])> {
         (0u32..).zip(&self.tiles).map(|(i, range)| {
             let data = self.data.get(range.clone()).unwrap_or_default();
             (i, data)
@@ -155,10 +173,16 @@ impl QueuedTiles {
     }
 }
 
+/// The records of frames that are finished, for the next ones to fill.
+type Records = Mutex<Vec<ParsedFrame>>;
+
+fn lock(records: &Records) -> MutexGuard<'_, Vec<ParsedFrame>> {
+    records.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// What a thread keeps from one frame to the next.
-#[derive(Default)]
 struct Worker {
-    parsed: ParsedFrame,
+    records: Arc<Records>,
     scratch: Scratch,
 }
 
@@ -198,14 +222,15 @@ impl FrameTask {
     /// does.
     fn by_rows(&self, worker: &mut Worker, order: &Order) -> Result<()> {
         let (seq, hdr) = (&self.sequence, &self.header);
-        let Worker { parsed, scratch } = worker;
         let mut frame = Frame::new(hdr, seq, &self.sources)?;
+        let mut parsed = lock(&worker.records).pop().unwrap_or_default();
+        let scratch = &mut worker.scratch;
         parsed.start(seq, hdr)?;
         for (tile_num, data) in self.tiles.iter() {
             if order.stopped() {
                 return Err(STOPPED);
             }
-            frame.parse_tile(hdr, seq, tile_num, data, parsed)?;
+            frame.parse_tile(hdr, seq, tile_num, data, &mut parsed)?;
         }
         self.output.save(frame.saved(hdr, seq)?);
         parsed.order_by_rows();
@@ -241,6 +266,7 @@ impl FrameTask {
             },
         )?;
         self.output.finish(Arc::new(filter.finish(samples)?));
+        lock(&worker.records).push(parsed);
         Ok(())
     }
 }
@@ -288,9 +314,11 @@ pub(crate) struct Threads {
     order: Arc<Order>,
     work: Option<Sender<(u64, Work)>>,
     threads: Vec<JoinHandle<()>>,
-    /// The number of the next frame, and the bytes of the last ones, one for
-    /// each thread.
+    records: Arc<Records>,
+    /// The number of the next frame, the bytes of the last one admitted and
+    /// those of the ones before it that may still be in flight.
     next: u64,
+    last: u64,
     recent: VecDeque<u64>,
     /// How many frames the last one may be in flight with, itself included.
     depth: usize,
@@ -303,12 +331,17 @@ impl Threads {
         let (sender, receiver) = channel();
         let receiver = Arc::new(Mutex::new(receiver));
         let order = Arc::new(Order::default());
+        let records = Arc::new(Records::default());
         let threads: Vec<_> = (0..count)
             .map_while(|_| {
                 let (receiver, order) = (Arc::clone(&receiver), Arc::clone(&order));
+                let mut worker = Worker {
+                    records: Arc::clone(&records),
+                    scratch: Scratch::default(),
+                };
                 std::thread::Builder::new()
                     .name("coreav-av1".into())
-                    .spawn(move || work(&receiver, &order))
+                    .spawn(move || work(&receiver, &order, &mut worker))
                     .ok()
             })
             .collect();
@@ -317,7 +350,9 @@ impl Threads {
             work: Some(sender),
             depth: threads.len(),
             threads,
+            records,
             next: 0,
+            last: 0,
             recent: VecDeque::new(),
         };
         (started.threads.len() > 1).then_some(started)
@@ -332,32 +367,79 @@ impl Threads {
         self.next
     }
 
+    /// Keeps `count` more records of frames of `hdr`.
+    #[cfg(test)]
+    pub(crate) fn keep_records(&self, seq: &SequenceHeader, hdr: &FrameHeader, count: usize) {
+        for _ in 0..count {
+            let mut records = ParsedFrame::default();
+            records.start(seq, hdr).unwrap_or_else(|e| panic!("{e}"));
+            lock(&self.records).push(records);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn records_kept(&self) -> usize {
+        lock(&self.records).len()
+    }
+
     pub(crate) fn depth(&self) -> usize {
         self.depth
     }
 
-    /// The bytes a frame needs while it is in flight, beside those of the
-    /// reference slots: what one thread needs, its parsed blocks, its tiles
-    /// and the copies of its final rows.
-    fn bytes(task: &FrameTask) -> u64 {
-        let (seq, hdr) = (&task.sequence, &task.header);
-        frame_bytes(seq, hdr)
-            .saturating_add(ParsedFrame::bytes_for(seq, hdr))
-            .saturating_add(task.output.bytes())
-            .saturating_add(task.tiles.data.capacity() as u64)
+    /// The bytes a frame with `tiles` bytes of tiles needs while it is in
+    /// flight, beside those of the reference slots: what one thread needs,
+    /// the row the filters keep back, its records, its tiles and the copies
+    /// of its final rows.
+    fn bytes(seq: &SequenceHeader, hdr: &FrameHeader, tiles: usize) -> u64 {
+        let ranges = u64::from(hdr.tile_info.num_tiles()) * size_of::<Range<usize>>() as u64;
+        [
+            Samples::row_bytes(seq, hdr),
+            ParsedFrame::bytes_for(seq, hdr),
+            Stored::frame(seq, hdr).bytes(),
+            tiles as u64,
+            ranges,
+        ]
+        .iter()
+        .fold(frame_bytes(seq, hdr), |sum, &n| sum.saturating_add(n))
     }
 
-    /// Decodes `task` with as many frames before it as fit `spare` bytes, or
-    /// on the calling thread once they are all finished when none does.
-    /// Its result goes to [`Threads::order`].
-    pub(crate) fn frame(&mut self, task: FrameTask, grain: Option<Grain>, spare: u64) {
-        if self.recent.len() >= self.threads.len() {
-            self.recent.pop_front();
-        }
-        self.recent.push_back(Threads::bytes(&task));
-        let largest = self.recent.iter().copied().max().unwrap_or(0).max(1);
+    /// Whether the next frame can be in flight, with `tiles` bytes of tiles
+    /// and `spare` bytes for all the frames in flight. Sets how many may be,
+    /// and waits until no more than the others are. When it cannot, every
+    /// frame is finished and the threads hold nothing.
+    pub(crate) fn admit(
+        &mut self,
+        seq: &SequenceHeader,
+        hdr: &FrameHeader,
+        tiles: usize,
+        spare: u64,
+    ) -> Result<bool> {
+        self.last = Threads::bytes(seq, hdr, tiles);
+        let largest = self.recent.iter().copied().fold(self.last, u64::max).max(1);
         let fit = usize::try_from(spare / largest).unwrap_or(usize::MAX);
         self.depth = fit.clamp(1, self.threads.len());
+        self.order
+            .wait((self.next + 1).saturating_sub(self.depth as u64))?;
+        let mut records = lock(&self.records);
+        if self.depth == 1 {
+            records.clear();
+            return Ok(false);
+        }
+        records.retain(|r| r.is_for(seq, hdr));
+        records.truncate(
+            self.depth
+                .saturating_sub(self.order.unfinished(self.next) as usize),
+        );
+        Ok(true)
+    }
+
+    /// Decodes `task`, which [`Threads::admit`] admitted. Its result goes to
+    /// [`Threads::order`].
+    pub(crate) fn frame(&mut self, task: FrameTask, grain: Option<Grain>) {
+        if self.recent.len() + 1 >= self.threads.len() {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(self.last);
         self.give(Work::Frame(Box::new(task), grain.map(Box::new)));
     }
 
@@ -372,21 +454,6 @@ impl Threads {
         let _ = self
             .order
             .wait((number + 1).saturating_sub(self.depth as u64));
-        if self.depth == 1 {
-            let done = match &work {
-                Work::Frame(task, grain) => task
-                    .run_in_order()
-                    .and_then(|()| grain.as_ref().map_or(Ok(()), |g| g.run())),
-                Work::Grain(grain) => grain.run(),
-                #[cfg(test)]
-                Work::Panic => Err(PANICKED),
-            };
-            if done.is_err() {
-                work.fail();
-            }
-            self.order.finish(number, done);
-            return;
-        }
         let sent = match &self.work {
             Some(sender) => sender.send((number, work)).map_err(|e| e.0.1),
             None => Err(work),
@@ -414,8 +481,7 @@ impl Drop for Threads {
 }
 
 /// Decodes the frames `receiver` gives until the decoder is gone.
-fn work(receiver: &Mutex<Receiver<(u64, Work)>>, order: &Order) {
-    let mut worker = Worker::default();
+fn work(receiver: &Mutex<Receiver<(u64, Work)>>, order: &Order, worker: &mut Worker) {
     loop {
         let next = receiver
             .lock()
@@ -427,8 +493,8 @@ fn work(receiver: &Mutex<Receiver<(u64, Work)>>, order: &Order) {
         let done = if order.stopped() {
             Err(STOPPED)
         } else {
-            catch_unwind(AssertUnwindSafe(|| work.run(&mut worker, order))).unwrap_or_else(|_| {
-                worker = Worker::default();
+            catch_unwind(AssertUnwindSafe(|| work.run(worker, order))).unwrap_or_else(|_| {
+                worker.scratch = Scratch::default();
                 Err(PANICKED)
             })
         };

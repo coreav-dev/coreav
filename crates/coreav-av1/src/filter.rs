@@ -667,8 +667,8 @@ impl BufferRows {
     }
 }
 
-/// The bytes the in-loop filters of a frame allocate: the rows they buffer
-/// and the upscaled frame.
+/// The bytes the in-loop filters of a frame allocate: the rows they buffer,
+/// the restoration units and the upscaled frame.
 pub(crate) fn filter_bytes(seq: &SequenceHeader, hdr: &FrameHeader) -> u64 {
     let rows = BufferRows::new(seq, hdr);
     let upscaled = if hdr.size.use_superres {
@@ -676,8 +676,18 @@ pub(crate) fn filter_bytes(seq: &SequenceHeader, hdr: &FrameHeader) -> u64 {
     } else {
         0
     };
+    let sub = (
+        usize::from(seq.color.subsampling_x),
+        usize::from(seq.color.subsampling_y),
+    );
+    let units: usize = (0..seq.color.num_planes())
+        .filter(|&plane| at(&hdr.loop_restoration.types, plane) != RestorationType::None)
+        .map(|plane| restoration_units(hdr, plane, if plane == 0 { (0, 0) } else { sub }))
+        .map(|(rows, cols)| rows * cols)
+        .sum();
     Samples::row_bytes(seq, hdr)
         .saturating_mul((rows.band + rows.edges + rows.stripe) as u64)
+        .saturating_add((units * size_of::<LrUnit>()) as u64)
         .saturating_add(upscaled)
 }
 
@@ -1093,12 +1103,15 @@ mod tests {
             .flat_map(|b| &b.data)
             .map(|d| d.capacity() * size_of::<P>())
             .sum();
-        buffered as u64 + rows.upscaled.map_or(0, |u| u.bytes())
+        let units = rows.units.iter().flatten();
+        let units: usize = units.map(|u| u.units.capacity()).sum();
+        (buffered + units * size_of::<LrUnit>()) as u64 + rows.upscaled.map_or(0, |u| u.bytes())
     }
 
     #[test]
     fn the_budget_covers_the_filters_and_the_grain_copy() {
         let (mut none, mut buffered, mut upscaled, mut grained) = (0, 0, 0, 0);
+        let mut kept_rows = 0;
         for frame in frames(21, 200) {
             let (seq, hdr) = (&frame.seq, &frame.hdr);
             let sub = (
@@ -1114,6 +1127,17 @@ mod tests {
                 Samples::High(planes) => allocated(&f, planes),
             };
             assert!(filter_bytes(seq, hdr) >= filters);
+            let mut samples = Samples::new(seq, hdr).unwrap();
+            let mut behind = RowFilter::new(seq, hdr, &blocks, &samples).unwrap();
+            if hdr.size.mi_rows > 16 {
+                behind.advance(&mut samples, 16).unwrap();
+            }
+            let kept = match &behind {
+                RowFilter::Eight(f) => f.kept.iter().map(Vec::capacity).sum::<usize>(),
+                RowFilter::High(f) => 2 * f.kept.iter().map(Vec::capacity).sum::<usize>(),
+            };
+            assert!(Samples::row_bytes(seq, hdr) >= kept as u64);
+            kept_rows += usize::from(kept > 0);
             let charged = frame_bytes(seq, hdr);
             assert!(charged >= own + filters, "{charged} {own} {filters}");
             none += usize::from(filter_bytes(seq, hdr) == 0);
@@ -1124,6 +1148,6 @@ mod tests {
                 assert!(charged >= 2 * own);
             }
         }
-        assert!(none > 0 && buffered > 0 && upscaled > 0 && grained > 0);
+        assert!(none > 0 && buffered > 0 && upscaled > 0 && grained > 0 && kept_rows > 0);
     }
 }

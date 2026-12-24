@@ -108,7 +108,8 @@ struct Pending {
 enum Tiles {
     /// Each is decoded as it is read.
     Decoded(Box<Frame>),
-    /// A thread decodes them once all are read.
+    /// A thread decodes them once all are read, unless the memory budget
+    /// has no room for that.
     Queued(Box<Sources>, QueuedTiles),
     /// They are not decoded: those of a frame other than a key frame, with
     /// [`Parser::with_keyframes_only`].
@@ -393,8 +394,13 @@ impl Parser {
     ///   the errors of the frames before it.
     ///
     /// The number is lowered while the frames in flight would not fit
-    /// [`Limits::max_memory_bytes`] ([`Parser::frames_in_flight`]).
+    /// [`Limits::max_memory_bytes`] ([`Parser::frames_in_flight`]). Calling
+    /// it again first does what [`Parser::finish`] does.
     pub fn with_threads(mut self, threads: usize) -> Parser {
+        if self.threads.is_some() {
+            // The error stays in `failed`.
+            let _ = self.finish();
+        }
         self.threads = (threads > 1).then(|| Threads::start(threads)).flatten();
         self
     }
@@ -404,6 +410,21 @@ impl Parser {
     /// caller holds no more of them that it has not waited for.
     pub fn frames_in_flight(&self) -> usize {
         self.threads.as_ref().map_or(1, Threads::depth)
+    }
+
+    /// Keeps `count` more records of frames like the last one.
+    #[cfg(test)]
+    pub(crate) fn keep_records(&self, count: usize) {
+        if let (Some(threads), Some(seq), Some(hdr)) =
+            (&self.threads, &self.sequence, &self.last_header)
+        {
+            threads.keep_records(seq, hdr, count);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn records_kept(&self) -> usize {
+        self.threads.as_ref().map_or(0, Threads::records_kept)
     }
 
     /// Waits until every frame read is decoded, and returns the first error
@@ -482,6 +503,13 @@ impl Parser {
     /// is unspecified; reading resumes at the next key frame, but not with
     /// [`Parser::with_threads`].
     pub fn read_obu(&mut self, data: &[u8]) -> Result<(Obu, usize)> {
+        if self
+            .threads
+            .as_ref()
+            .is_some_and(|t| t.order().has_failed())
+        {
+            self.finish()?;
+        }
         if let Some(error) = self.failed {
             return Err(error);
         }
@@ -717,6 +745,7 @@ impl Parser {
         sequence: &SequenceHeader,
         frame_obu: bool,
     ) -> Result<Obu> {
+        let retained = self.retained_bytes();
         let pending = self
             .pending
             .as_mut()
@@ -745,6 +774,20 @@ impl Parser {
         r.byte_alignment()?;
         let mut sz = r.remaining() / 8;
         let _ = start_bits;
+        if let (Tiles::Queued(sources, tiles), Some(threads)) =
+            (&mut pending.tiles, &mut self.threads)
+        {
+            let spare = self.limits.max_memory_bytes.saturating_sub(retained);
+            if threads.admit(sequence, &pending.header, tiles.len() + sz, spare)? {
+                tiles.reserve((tg_end - tg_start + 1) as usize, sz)?;
+            } else {
+                let mut frame = Frame::new(&pending.header, sequence, sources)?;
+                for (tile_num, tile) in tiles.iter() {
+                    frame.decode_tile(&pending.header, sequence, tile_num, tile)?;
+                }
+                pending.tiles = Tiles::Decoded(Box::new(frame));
+            }
+        }
         for tile_num in tg_start..=tg_end {
             let tile_size = if tile_num == tg_end {
                 if sz == 0 {
@@ -772,7 +815,7 @@ impl Parser {
                 Tiles::Decoded(frame) => {
                     frame.decode_tile(&pending.header, sequence, tile_num, tile)?;
                 }
-                Tiles::Queued(_, tiles) => tiles.push(tile)?,
+                Tiles::Queued(_, tiles) => tiles.push(tile),
                 Tiles::Skipped => {}
             }
         }
@@ -833,10 +876,6 @@ impl Parser {
         output: Arc<Stored>,
         grain: Option<Grain>,
     ) {
-        let spare = self
-            .limits
-            .max_memory_bytes
-            .saturating_sub(self.retained_bytes());
         let task = FrameTask {
             sequence: *sequence,
             header: *header,
@@ -845,7 +884,7 @@ impl Parser {
             output,
         };
         if let Some(threads) = &mut self.threads {
-            threads.frame(task, grain, spare);
+            threads.frame(task, grain);
         }
     }
 

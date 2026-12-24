@@ -355,12 +355,53 @@ fn threads_give_the_frames_and_the_error_of_one_thread() {
 }
 
 #[test]
+fn the_least_memory_a_stream_needs_is_the_same_at_every_thread_count() {
+    let decodes = |threads, max_memory_bytes| {
+        let limits = Limits {
+            max_memory_bytes,
+            ..Limits::default()
+        };
+        let (frames, error) = received(threads, &vec![unit(); 20], &limits);
+        frames.len() == 20 && error.is_none()
+    };
+    let (mut too_little, mut enough) = (0, 1 << 30);
+    while enough - too_little > 1 {
+        let middle = (too_little + enough) / 2;
+        if decodes(1, middle) {
+            enough = middle;
+        } else {
+            too_little = middle;
+        }
+    }
+    for threads in [2, 5, 8, 16] {
+        assert!(decodes(threads, enough), "{threads}");
+        assert!(!decodes(threads, too_little), "{threads}");
+    }
+}
+
+#[test]
 fn a_caller_that_receives_nothing_passes_the_pending_limit_at_every_thread_count() {
-    let limits = Limits {
+    let within = |max_memory_bytes| Limits {
         max_pending_bytes: 3 * STILL_BYTES,
+        max_memory_bytes,
         ..Limits::default()
     };
-    for threads in [1, 4] {
+    let room = Limits::default().max_memory_bytes;
+    let one_frame = (0..)
+        .map(|n| n << 10)
+        .find(|&bytes| {
+            received(1, &[unit(), unit(), unit()], &within(bytes))
+                .1
+                .is_none()
+        })
+        .unwrap();
+    let pending = 4 * (STILL_BYTES + 1024);
+    for (threads, in_flight, limits) in [
+        (1, 1, within(room)),
+        (4, 4, within(room)),
+        (1, 1, within(one_frame + pending)),
+        (4, 1, within(one_frame + pending)),
+    ] {
         let backend = NativeAv1::with_options(NativeOptions {
             threads: Some(threads),
             ..NativeOptions::default()
@@ -382,7 +423,7 @@ fn a_caller_that_receives_nothing_passes_the_pending_limit_at_every_thread_count
                 frames += 1;
             }
         }
-        assert_eq!(frames, 3 + threads as i64 - 1);
+        assert_eq!(frames, 3 + in_flight - 1, "{threads} threads");
         assert!(decoder.receive_frame().is_err());
     }
 }

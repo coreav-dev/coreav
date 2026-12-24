@@ -347,6 +347,12 @@ impl ParsedFrame {
         Ok(())
     }
 
+    /// Whether [`ParsedFrame::start`] keeps every allocation for a frame of
+    /// `hdr`.
+    pub(crate) fn is_for(&self, seq: &SequenceHeader, hdr: &FrameHeader) -> bool {
+        self.allocated().map(|n| n as u64) == ParsedFrame::capacities(seq, hdr)
+    }
+
     fn allocated(&self) -> [usize; 5] {
         let r = &self.records;
         [

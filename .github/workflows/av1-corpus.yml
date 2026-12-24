@@ -164,9 +164,6 @@ jobs:
           RUSTFLAGS='-C relocation-model=static' \
             cargo build --locked --profile av1-measurement -p coreav-backend-av1 --example decode --target-dir "$RUNNER_TEMP/profiled"
           if [ -d "$RUNNER_TEMP/baseline" ]; then
-            mkdir -p "$RUNNER_TEMP/baseline/crates/coreav-backend-av1/examples"
-            [ -f "$RUNNER_TEMP/baseline/crates/coreav-backend-av1/examples/decode.rs" ] ||
-              cp crates/coreav-backend-av1/examples/decode.rs "$RUNNER_TEMP/baseline/crates/coreav-backend-av1/examples/"
             cd "$RUNNER_TEMP/baseline"
             cargo build --locked --profile dist -p coreav-backend-av1 --example decode --target-dir "$RUNNER_TEMP/baseline-target"
             RUSTFLAGS='-C relocation-model=static' \
