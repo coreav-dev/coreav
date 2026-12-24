@@ -35,5 +35,10 @@ required-features = ["native-hevc"]
 name = "reference"
 required-features = ["native-hevc", "test-support"]
 
+[[test]]
+name = "memory"
+required-features = ["native-hevc"]
+harness = false
+
 [lints]
 workspace = true

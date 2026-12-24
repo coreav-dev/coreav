@@ -257,7 +257,7 @@ fn run(writer: &mut impl Write) -> Result<()> {
             "keyframe":packet.keyframe,"sent":index<sent}),
         )?;
     }
-    let mut decoder = PictureDecoder::new(limits);
+    let mut decoder = PictureDecoder::new(limits).with_picture_hash_checks(true);
     let mut output = decoded::Output::new(writer);
     let mut parameters = 0u64;
     let mut configuration_done = false;

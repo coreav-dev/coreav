@@ -2086,7 +2086,8 @@ mod tests {
             value.set_luma_residual(rng.chance(40));
             let grid = rng.below(3);
             let vertical = x % 8 == 0 && (grid == 0 || x % ctb == 0 || rng.chance(40));
-            let horizontal = y % 8 == 0 && (grid == 0 || y % ctb == 0 || rng.chance(40));
+            let horizontal =
+                y % 8 == 0 && (grid == 0 || y % ctb == 0 || rng.chance(40)) && !rng.chance(5);
             let edges = u8::from(vertical) | (u8::from(horizontal) << 1);
             value.set_edges(edges);
             value.set_transform_edges(edges & rng.below(4) as u8);

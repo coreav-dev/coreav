@@ -1402,6 +1402,25 @@ fn a_log_that_cannot_be_written_costs_one_line_and_never_stops_the_command() {
 }
 
 #[test]
+fn error_detection_options_reach_ffmpeg_with_their_checks() {
+    let dir = tmp("error-detection");
+    let input = movie(&dir);
+    let output = dir.join("out.mp4").to_string_lossy().into_owned();
+    for (option, value) in [
+        ("-err_detect", "crccheck"),
+        ("-err_detect", "explode"),
+        ("-err_detect", "crccheck+explode"),
+        ("-err_detect:v", "crccheck"),
+    ] {
+        let args = ["-y", option, value, "-i", &input, "-c", "copy", &output];
+        let r = coreav(&[&["ffmpeg"], &args[..]].concat(), &[stand_in()], &[]);
+        assert_eq!(r.code, 7, "{}", r.stderr);
+        assert!(r.stdout.contains(&args.join(" ")), "{}", r.stdout);
+        assert!(!Path::new(&output).exists());
+    }
+}
+
+#[test]
 fn native_commands_and_rejected_files_are_never_handed_on() {
     let dir = stand_in().to_str().unwrap();
     let work = tmp("native");
