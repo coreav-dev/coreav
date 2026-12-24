@@ -530,8 +530,9 @@ fn mp3_mp4(
     movie(&frames, &entry, timescale, block, edits, 1000)
 }
 
-/// The duration of a last sample of several MP3 frames ends the frame it
-/// falls in, and leaves out the ones after it.
+/// The duration of a last sample of several MP3 frames ends the last of them.
+/// One that leaves out a whole frame does not describe the frames, and
+/// neither does one at another time than they are: all of them stay.
 #[test]
 fn a_last_sample_of_several_mp3_frames_ends_where_its_duration_does() {
     let short = |counts: &[usize], last| {
@@ -540,34 +541,68 @@ fn a_last_sample_of_several_mp3_frames_ends_where_its_duration_does() {
         trimmed(&file, 1)
     };
     assert_eq!(short(&[1, 1, 1, 1], 500), 3 * 1152 + 500);
-    for (last, expected) in [(500, 500), (1152, 1152), (1300, 1300), (2304, 2304)] {
+    for (last, expected) in [(500, 2304), (1152, 2304), (1153, 1153), (2304, 2304)] {
         assert_eq!(short(&[1, 1, 2], last), 2 * 1152 + expected, "{last}");
     }
     assert_eq!(short(&[1, 1, 3], 2400), 2 * 1152 + 2400);
+    assert_eq!(short(&[1, 1, 3], 1152), 5 * 1152);
+    assert_eq!(short(&[42], 1152), 42 * 1152);
     // The samples last one frame and hold two, so the times and the frames
     // of this file disagree from the second sample on.
-    assert_eq!(short(&[2, 2, 2], 500), 6 * 1152);
+    assert_eq!(short(&[2, 2, 2], 1300), 6 * 1152);
     // A tick short in every sample puts the second one a tick before its
     // frames and the third one two.
-    for (counts, expected) in [(&[1, 2][..], 1152 + 500), (&[1, 1, 2], 4 * 1152)] {
-        let file = with_last_duration(&mp3_mp4((RATE, 1151), counts, None), 500);
+    for (counts, expected) in [(&[1, 2][..], 1152 + 1300), (&[1, 1, 2], 4 * 1152)] {
+        let file = with_last_duration(&mp3_mp4((RATE, 1151), counts, None), 1300);
         assert_eq!(trimmed(&file, 1), expected, "{counts:?}");
     }
+    // Two frames are 52.2 ticks at 1,000 a second, so 52 are both of them
+    // rounded down, and 40 are 1,764 samples.
+    for (last, expected) in [(52, 2304), (40, 1764)] {
+        let file = with_last_duration(&mp3_mp4((1000, 26), &[1, 1, 2], None), last);
+        assert_eq!(trimmed(&file, 1), 2 * 1152 + expected, "{last}");
+    }
+    // One frame after samples of two.
+    let file = with_last_duration(&mp3_mp4((RATE, 2304), &[2, 2, 1], None), 500);
+    assert_eq!(trimmed(&file, 1), 4 * 1152 + 500);
     assert_eq!(short(&[1, 1, 2], 0), 4 * 1152);
+}
+
+/// A last packet whose duration ends before the first presented sample would
+/// leave no audio at all, so it stays whole.
+#[test]
+fn a_last_packet_that_would_leave_no_audio_is_whole() {
+    let last = 9 * 1152;
+    for (start, expected) in [(299, 1), (300, 852), (400, 752)] {
+        let edits = [(1000, last + start)];
+        let file = with_last_duration(&mp3_mp4((RATE, 1152), &[1; 10], Some(&edits)), 300);
+        for threads in [1, 3] {
+            assert_eq!(trimmed(&file, threads), expected, "{start}, {threads}");
+        }
+    }
+    let edits = [(1000, 2 * 1152 + 1400)];
+    let grouped = with_last_duration(&mp3_mp4((RATE, 1152), &[1, 1, 2], Some(&edits)), 1300);
+    assert_eq!(trimmed(&grouped, 1), 904);
+    let opus = with_last_duration(&opus_mp4(1, None, PRE_SKIP), 100);
+    assert_eq!(trimmed(&opus, 1), 960 - u64::from(PRE_SKIP));
 }
 
 /// A damaged frame has no length to count, so its sample is not ended.
 #[test]
 fn a_damaged_last_sample_of_several_mp3_frames_keeps_all_of_them() {
-    let mut file = mp3_mp4((RATE, 1152), &[1, 1, 2], None);
+    let sound = mp3_mp4((RATE, 1152), &[1, 1, 2], None);
     let frame = |file: &[u8], n: usize| {
         let starts = (0..file.len() - 3).filter(|&at| file[at..at + 4] == [0xFF, 0xFB, 0x90, 0xC0]);
         starts.collect::<Vec<_>>()[n]
     };
-    let last = frame(&file, 3);
-    file[last..last + 4].fill(0);
-    let whole = run(&file, 1, &Limits::default()).unwrap().0.samples;
-    assert_eq!(trimmed(&with_last_duration(&file, 500), 1), whole);
+    for (damaged, last) in [(2, 500), (2, 1300), (3, 500), (3, 1300)] {
+        let mut file = sound.clone();
+        let at = frame(&file, damaged);
+        file[at..at + 4].fill(0);
+        let whole = run(&file, 1, &Limits::default()).unwrap().0.samples;
+        let short = trimmed(&with_last_duration(&file, last), 1);
+        assert_eq!(short, whole, "{damaged}, {last}");
+    }
 }
 
 /// A delay with no sample count is an error, not an empty output.

@@ -280,6 +280,8 @@ pub(crate) struct Duration {
     pub(crate) ticks: u32,
     /// Ticks a second.
     pub(crate) timescale: u64,
+    /// The first sample presented, counted from the first packet.
+    pub(crate) presented: u64,
 }
 
 impl Duration {
@@ -292,6 +294,17 @@ impl Duration {
             frames
         } else {
             scale(u64::from(self.ticks), rate, self.timescale)
+        }
+    }
+
+    /// How many of the `frames` samples from sample `position` on stay: all
+    /// of them when the duration ends before anything is presented.
+    fn keeps(self, position: u64, frames: u64, rate: u64) -> u64 {
+        let covered = self.covers(frames, rate);
+        if position.saturating_add(covered) <= self.presented {
+            frames
+        } else {
+            covered
         }
     }
 
@@ -537,9 +550,9 @@ impl Output {
             }
         };
         let rate = u64::from(self.format.sample_rate.max(1));
-        let frames = trim
-            .declared
-            .map_or(frames, |declared| declared.covers(frames, rate));
+        let frames = trim.declared.map_or(frames, |declared| {
+            declared.keeps(self.decoded, frames, rate)
+        });
         let start = trim.start.min(frames);
         let kept = frames.saturating_sub(start).saturating_sub(trim.end);
         let bytes = bytes.map(|bytes| {
@@ -1100,8 +1113,9 @@ impl<'scope> Stream<'scope> {
     }
 
     /// Decodes the frames of a stream's last packet, which `reframer` holds,
-    /// up to the samples its duration `declared` covers. All of them are
-    /// kept when one is damaged.
+    /// and ends the last one where the packet's duration `declared` does. All
+    /// of them stay whole when it leaves out a whole frame, which it then does
+    /// not describe, or when one is damaged.
     fn last_frames(
         &mut self,
         mut reframer: mp3::frames::Reframer,
@@ -1115,17 +1129,19 @@ impl<'scope> Stream<'scope> {
         }
         let samples: Option<u64> = frames.iter().map(|f| self.worker.frames_hint(f)).sum();
         let rate = u64::from(self.out.format.sample_rate);
-        let mut left = samples.map(|samples| declared.covers(samples, rate));
-        for frame in &frames {
+        let cut = samples.map_or(0, |samples| {
+            samples.saturating_sub(declared.keeps(self.position, samples, rate))
+        });
+        let mut frames = frames.iter().peekable();
+        while let Some(frame) = frames.next() {
             if self.end.is_some_and(|end| self.position >= end) {
                 break;
             }
             let count = self.worker.frames_hint(frame).unwrap_or(0);
             self.position = self.position.saturating_add(count);
             let mut trim = Trim::default();
-            if let Some(left) = &mut left {
-                trim.end = count.saturating_sub(*left);
-                *left = left.saturating_sub(count);
+            if frames.peek().is_none() && cut < count {
+                trim.end = cut;
             }
             self.decode_packet(frame, None, trim, sink)?;
         }

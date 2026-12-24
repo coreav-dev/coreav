@@ -1373,10 +1373,15 @@ too. An encoded output then has no padding in it that was the source's.
   padding (FLAC in ISOBMFF section 3.3.4). A shorter one contradicts the
   frame, which stays whole, as in FFmpeg.
 - **Several MP3 frames in the last sample.** The duration counts from the
-  sample's first frame: it ends the frame it falls in and leaves out the ones
-  after it. All of them stay when the sample's time is more than a tick from
-  where its frames start, because such durations do not describe the frames,
-  and when one of them is damaged.
+  sample's first frame and can only end the last one. Some files give every
+  sample the duration of one frame, whatever it holds. Such a duration does
+  not describe the frames, so all of them stay whole when it would leave out a
+  whole frame, and when the sample's time is more than a tick from where its
+  frames start. They also stay when one of them is damaged.
+- **Nothing left.** An edit list can start after the last packet's declared
+  end but inside its samples, and an Opus file can be declared shorter than
+  its pre-skip. To end the packet would leave no audio, so it stays whole, as
+  in FFmpeg.
 - **Coarse timescales.** When the media timescale cannot state a whole packet
   (1,024 samples at 48 kHz in milliseconds), a last duration less than a tick
   short of one is taken as a whole packet, rounded. A shorter one counts from

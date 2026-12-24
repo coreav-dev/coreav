@@ -492,6 +492,16 @@ fn decode_mp4<'scope, 'env, S: Source>(
             }]);
         }
     }
+    let presented = stream
+        .out
+        .plan
+        .iter()
+        .filter_map(|piece| match piece {
+            Piece::Media { from, to } if from < to => Some(*from),
+            _ => None,
+        })
+        .min()
+        .unwrap_or(0);
     stream.sink_started(sink)?;
     let mut next = first;
     let end = stream.end;
@@ -536,6 +546,7 @@ fn decode_mp4<'scope, 'env, S: Source>(
                 start: u64::try_from(since(&packet)).unwrap_or(u64::MAX),
                 ticks: packet.duration,
                 timescale,
+                presented,
             });
         }
         stream.packet(&data, Some(duration), trim, sink)?;

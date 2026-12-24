@@ -803,6 +803,56 @@ fn shortened(dir: &Path, source: &str, track: usize, ticks: u32, edits: bool, ou
     std::fs::write(dir.join(output), bytes).unwrap();
 }
 
+/// An edit list that starts after the last packet's declared end, but inside
+/// its samples, presents the samples from there on, as in FFmpeg.
+#[test]
+fn an_edit_past_the_declared_end_keeps_the_last_packet() {
+    let fixture = fixture("past");
+    let dir = &fixture.0;
+    let tone = ["-f", "lavfi", "-i", "sine=440:r=48000:d=0.03"];
+    for codec in ["aac", "libmp3lame"] {
+        ffmpeg(dir, &[&tone[..], &["-c:a", codec, "whole.mp4"]].concat());
+        shortened(dir, "whole.mp4", 0, 200, true, "past.mp4");
+        let mut bytes = std::fs::read(dir.join("past.mp4")).unwrap();
+        let list = bytes.windows(4).position(|kind| kind == b"elst").unwrap();
+        let start = &mut bytes[list + 16..list + 20];
+        let priming = u32::from_be_bytes((&*start).try_into().unwrap());
+        // 100 samples before the end of the whole file and 100 after the end
+        // of the shortened one.
+        let edit = priming + 1440 - 100;
+        start.copy_from_slice(&edit.to_be_bytes());
+        std::fs::write(dir.join("past.mp4"), bytes).unwrap();
+        let frame = if codec == "aac" { 1024 } else { 1152 };
+        let expected = ((priming + 1440).next_multiple_of(frame) - edit) as usize;
+        for (options, output) in [
+            (&["-c:a", "aac"][..], "m4a"),
+            (&["-c:a", "libmp3lame"], "mp3"),
+            (&["-c:a", "pcm_s16le"], "avi"),
+            (&["-c:a", "pcm_s16le", "-f", "s16le"], "raw"),
+        ] {
+            // Raw PCM from AAC refuses a source that starts with whole
+            // packets before the edit.
+            if (codec, output) == ("aac", "raw") {
+                continue;
+            }
+            let case = format!("{codec}, {output}");
+            let (mine, theirs) = (format!("mine.{output}"), format!("theirs.{output}"));
+            let args = [&["-i", "past.mp4"], options].concat();
+            let result = native(dir, &[&args[..], &[&mine]].concat());
+            assert!(result.status.success(), "{case}: {result:?}");
+            ffmpeg(dir, &[&args[..], &[&theirs]].concat());
+            for file in [mine, theirs] {
+                let count = if output == "raw" {
+                    std::fs::read(dir.join(&file)).unwrap().len() / 2
+                } else {
+                    samples(dir, &file).len() / 2
+                };
+                assert_eq!(count, expected, "{case}: {file}");
+            }
+        }
+    }
+}
+
 /// ISO/IEC 14496-12 8.6.1.2: the last packet lasts as long as its duration
 /// says, with and without an edit list that ends later.
 #[test]
