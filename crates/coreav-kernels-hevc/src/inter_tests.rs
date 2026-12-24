@@ -1737,6 +1737,9 @@ fn fused_bi_prediction_clips_sums_that_leave_sixteen_bits() {
 fn references_above_the_depth_stay_inside_exact_extents() {
     use crate::simd::fence::Fence;
 
+    if !std::is_x86_feature_detected!("avx2") {
+        return;
+    }
     let mut fences = [Fence::new(), Fence::new(), Fence::new()];
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
     let mut below = |limit: usize| {
