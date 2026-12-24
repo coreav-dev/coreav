@@ -14,12 +14,11 @@ use coreav_kernels_av1::{
 };
 
 use crate::blocks::TileBlocks;
-use crate::coeffs::get_scan;
 use crate::error::{Error, LimitKind, Result};
 use crate::frame::FrameHeader;
 use crate::mv::Mv;
 use crate::palette::color_map_size;
-use crate::parsed::{ParsedTransform, Superblock};
+use crate::parsed::{Level, ParsedTransform, Superblock};
 use crate::refs::FrameReferences;
 use crate::sequence::SequenceHeader;
 use crate::stored::View;
@@ -582,7 +581,7 @@ impl<'a> Reconstruction<'a> {
             transforms = rest;
             for t in own {
                 let (own, rest) = levels
-                    .split_at_checked(usize::from(t.eob))
+                    .split_at_checked(usize::from(t.levels))
                     .ok_or(RECORD_ERROR)?;
                 levels = rest;
                 let maps = parsed_block
@@ -602,7 +601,7 @@ impl<'a> Reconstruction<'a> {
         &mut self,
         b: &Block,
         t: &ParsedTransform,
-        levels: &[i32],
+        levels: &[Level],
         color_maps: [&[u8]; 2],
     ) -> Result<()> {
         let plane = usize::from(t.plane);
@@ -927,14 +926,15 @@ impl<'a> Reconstruction<'a> {
         b: &Block,
         p: Placed,
         plane_tx_type: usize,
-        levels: &[i32],
+        levels: &[Level],
     ) -> Result<()> {
         let plane = p.plane;
         let tx_sz = p.tx_sz;
-        let dq_denom = match tx_sz {
-            TX_32X32 | TX_16X32 | TX_32X16 | TX_16X64 | TX_64X16 => 2,
-            TX_64X64 | TX_32X64 | TX_64X32 => 4,
-            _ => 1,
+        // `dqDenom` as a shift.
+        let dq_shift = match tx_sz {
+            TX_32X32 | TX_16X32 | TX_32X16 | TX_16X64 | TX_64X16 => 1,
+            TX_64X64 | TX_32X64 | TX_64X32 => 2,
+            _ => 0,
         };
         let bit_depth = self.bit_depth()?;
         let depth = usize::from(self.seq.color.bit_depth - 8) >> 1;
@@ -965,18 +965,19 @@ impl<'a> Reconstruction<'a> {
         let qm_offset = usize::from(at(&QM_OFFSET, tx_sz));
         let limit = 1i64 << (7 + self.seq.color.bit_depth);
         debug_assert!(self.scratch.dequant.iter().all(|&d| d == 0));
-        let scan = get_scan(tx_sz, plane_tx_type);
-        let scan = scan.get(..levels.len()).unwrap_or(scan);
-        for (&level, &k) in levels.iter().zip(scan) {
-            let k = usize::from(k);
+        for level in levels {
+            let k = level.position();
             let q = if k == 0 { dc_quant } else { ac_quant };
             let q2 = match matrix {
                 Some(m) => (q * i64::from(at(m, qm_offset + k)) + 16) >> 5,
                 None => q,
             };
-            let dq = i64::from(level) * q2;
-            let magnitude = (dq.abs() & 0xFF_FFFF) / dq_denom;
-            let dq2 = if dq < 0 { -magnitude } else { magnitude };
+            let magnitude = ((i64::from(level.magnitude()) * q2) & 0xFF_FFFF) >> dq_shift;
+            let dq2 = if level.is_negative() {
+                -magnitude
+            } else {
+                magnitude
+            };
             if let Some(d) = self.scratch.dequant.get_mut(k) {
                 *d = dq2.clamp(-limit, limit - 1) as i32;
             }
@@ -1003,8 +1004,8 @@ impl<'a> Reconstruction<'a> {
                 )
             }),
         };
-        for &k in scan {
-            if let Some(d) = self.scratch.dequant.get_mut(usize::from(k)) {
+        for level in levels {
+            if let Some(d) = self.scratch.dequant.get_mut(level.position()) {
                 *d = 0;
             }
         }
