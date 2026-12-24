@@ -144,6 +144,8 @@ impl<S: Sink> NativeOpus<S> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
+    use std::time::Duration;
+
     use super::*;
     use coreav_worker::opus::{Bandwidth, PacketReader, ReadError};
 
@@ -235,7 +237,7 @@ mod tests {
     }
 
     fn later() -> Instant {
-        Instant::now() + std::time::Duration::from_secs(60)
+        Instant::now() + Duration::from_secs(60)
     }
 
     struct Bytes(Vec<u8>);
@@ -261,6 +263,26 @@ mod tests {
         late.enqueue(&frame).unwrap();
         late.deadline = Instant::now();
         let error = late.finish().err().unwrap();
+        assert_eq!(error.kind, ErrorKind::Timeout);
+    }
+
+    /// A packet that starts in time and ends late is no success either.
+    #[test]
+    fn a_last_packet_that_ends_late_fails() {
+        struct Slow(Duration);
+        impl Sink for Slow {
+            fn write(&mut self, _: &[u8]) -> Result<(), Error> {
+                std::thread::sleep(self.0);
+                Ok(())
+            }
+        }
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let sink = Slow(Duration::from_millis(150));
+        let mut encode = NativeOpus::new(&settings(1, 64_000), deadline, sink)
+            .ok()
+            .unwrap();
+        encode.enqueue(&[0; 4]).unwrap();
+        let error = encode.finish().err().unwrap();
         assert_eq!(error.kind, ErrorKind::Timeout);
     }
 
