@@ -68,6 +68,8 @@ pub struct Metadata {
     /// Every box of the walk was read; `false` when malformed data or a
     /// bound stopped it.
     pub complete: bool,
+    /// The same, except that cover pictures over a bound may be left out.
+    pub complete_but_covers: bool,
 }
 
 impl Metadata {
@@ -341,6 +343,7 @@ pub fn read<S: Source>(source: S, limits: &Limits) -> Result<Metadata, Error> {
         boxes: 0,
         retained: 0,
         complete: true,
+        cover_left_out: false,
         inflated: false,
     };
     let mut out = Metadata::default();
@@ -371,7 +374,8 @@ pub fn read<S: Source>(source: S, limits: &Limits) -> Result<Metadata, Error> {
         }
         at = header.end();
     }
-    out.complete = reader.complete;
+    out.complete = reader.complete && !reader.cover_left_out;
+    out.complete_but_covers = reader.complete;
     Ok(out)
 }
 
@@ -391,6 +395,7 @@ struct Reader<'a, S> {
     boxes: u32,
     retained: u64,
     complete: bool,
+    cover_left_out: bool,
     /// The walk is in the movie box a compressed movie box held, which may
     /// not hold another.
     inflated: bool,
@@ -529,6 +534,7 @@ impl<S: Source> Reader<'_, S> {
             boxes: self.boxes,
             retained: self.retained,
             complete: self.complete,
+            cover_left_out: self.cover_left_out,
             inflated: true,
         };
         out.compressed = true;
@@ -543,6 +549,7 @@ impl<S: Source> Reader<'_, S> {
         self.boxes = inner.boxes;
         self.retained = inner.retained;
         self.complete = inner.complete;
+        self.cover_left_out = inner.cover_left_out;
         Ok(())
     }
 
@@ -760,11 +767,15 @@ impl<S: Source> Reader<'_, S> {
             for part in self.children(entry.payload_offset(), entry.end())? {
                 match &part.kind.0 {
                     b"data" => {
+                        let complete = self.complete;
                         if let Some(payload) = self.payload(&part)? {
                             data.extend(item_data(
                                 &payload,
                                 part.payload_offset().saturating_add(8),
                             ));
+                        } else if is_cover_entry(entry.kind, keys) {
+                            self.complete = complete;
+                            self.cover_left_out = true;
                         }
                     }
                     b"mean" if mean.is_none() => {

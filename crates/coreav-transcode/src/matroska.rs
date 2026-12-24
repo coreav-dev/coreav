@@ -44,7 +44,7 @@ fn times(audio: &EncodedAudio) -> Option<(Vec<Packet>, u64)> {
         let padding = (at + duration - end).clamp(0, duration);
         let tick = ms(at) + ms(skip);
         let shown = (ns(duration) - ns(padding) + MS / 2) / MS;
-        last = tick + if shown == 0 { ms(duration) } else { shown };
+        last = tick + shown;
         packets.push(Packet {
             track: 0,
             pts_ns: tick * MS - ns(skip),

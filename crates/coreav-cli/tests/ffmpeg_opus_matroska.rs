@@ -203,19 +203,118 @@ fn a_language_tag_in_capitals_is_the_stream_language() {
     }
 }
 
-/// 658 samples after the 312 of pre-skip leave 10 in the last packet, less
-/// than half a millisecond; 648 fill it.
+/// `length` samples of both tones as `short.mkv`.
+fn short(dir: &Path, length: usize) {
+    let trim = format!("atrim=end_sample={length}");
+    let args = ["-i", "in.mkv", "-af", &trim, "-c:a", "flac", "short.mkv"];
+    oracle(dir, &args);
+}
+
+/// 648 samples after the 312 of pre-skip fill the first packet.
 #[test]
 fn last_packets_of_every_length_match_the_oracle() {
     let fixture = fixture("lengths");
     let dir = &fixture.0;
-    for length in ["20", "648", "680", "658"] {
-        let trim = format!("atrim=end_sample={length}");
-        let args = ["-i", "in.mkv", "-af", &trim, "-c:a", "flac", "short.mkv"];
-        oracle(dir, &args);
+    for length in [648, 680, 1_608] {
+        short(dir, length);
         compare(dir, &["-i", "short.mkv"], "webm");
+        assert_eq!(samples(dir, "mine.webm"), length * 4);
     }
-    assert_eq!(samples(dir, "mine.webm"), 658 * 4);
+}
+
+/// The pinned FFmpeg plays 648 samples of its own file of less, because its
+/// reader leaves out the DiscardPadding of a packet that CodecDelay trims.
+#[test]
+fn audio_shorter_than_a_packet_keeps_its_length_and_start() {
+    let fixture = fixture("one-packet");
+    let dir = &fixture.0;
+    for length in [20, 647] {
+        short(dir, length);
+        let late = [
+            "-i",
+            "in.mp4",
+            "-itsoffset",
+            "3",
+            "-i",
+            "short.mkv",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-c",
+            "copy",
+            "late.mkv",
+        ];
+        oracle(dir, &late);
+        for (source, start) in [("short.mkv", "0.000000"), ("late.mkv", "3.001000")] {
+            for output in ["out.webm", "out.mka"] {
+                success(coreav(
+                    dir,
+                    &["-i", source, "-vn", "-c:a", "libopus", output],
+                ));
+                let case = format!("{length} {source} {output}");
+                assert_eq!(samples(dir, output), length * 4, "{case}");
+                assert_eq!(probe(dir, output)["format"]["start_time"], start, "{case}");
+            }
+        }
+    }
+}
+
+/// 10 samples in the last packet are less than half a millisecond. The
+/// pinned FFmpeg leaves out the BlockDuration that RFC 9559 5.1.3.5.3 asks
+/// for, and counts the whole packet in the duration.
+#[test]
+fn a_last_packet_of_less_than_half_a_tick_adds_no_time() {
+    let fixture = fixture("sub-tick");
+    let dir = &fixture.0;
+    short(dir, 658);
+    success(coreav(dir, &["-i", "short.mkv", "out.webm"]));
+    assert_eq!(samples(dir, "out.webm"), 658 * 4);
+    let read = probe(dir, "out.webm");
+    assert_eq!(read["format"]["duration"], "0.021000");
+    assert_eq!(read["packets"].as_array().unwrap().len(), 2);
+}
+
+/// The readers skip a tag of over 1 MiB, so the output would lose it. They
+/// skip a cover picture of that size too, which this output has no place for.
+#[test]
+fn a_tag_too_large_to_read_is_refused_before_any_output() {
+    let fixture = fixture("large-tag");
+    let dir = &fixture.0;
+    let comment = "x".repeat((1 << 20) + 1);
+    let list = format!(";FFMETADATA1\ncomment={comment}\n");
+    std::fs::write(dir.join("list"), list).unwrap();
+    for (source, large) in [("in.mkv", "large.mkv"), ("in.mp4", "large.mp4")] {
+        let list = ["-f", "ffmetadata", "-i", "list", "-map", "0:a"];
+        let copy = ["-map_metadata", "1", "-c", "copy", large];
+        oracle(dir, &[&["-i", source], &list[..], &copy].concat());
+        std::fs::write(dir.join("out.webm"), "before").unwrap();
+        for output in ["out.webm", "-"] {
+            let run = coreav(dir, &["-i", large, "-f", "webm", output]);
+            assert_eq!(run.status.code(), Some(4), "{large} {output}: {run:?}");
+            assert!(run.stdout.is_empty(), "{large} {output}");
+        }
+        assert_eq!(std::fs::read(dir.join("out.webm")).unwrap(), b"before");
+        let strip = ["-i", large, "-map_metadata", "-1", "out.webm"];
+        success(coreav(dir, &strip));
+    }
+    let noise = "nullsrc=s=1200x1200,geq=random(1)*255:128:128";
+    let picture = ["-f", "lavfi", "-i", noise, "-frames:v", "1", "cover.png"];
+    oracle(dir, &picture);
+    assert!(std::fs::metadata(dir.join("cover.png")).unwrap().len() > 1 << 20);
+    let inputs = [
+        "-i",
+        "in.mp4",
+        "-i",
+        "cover.png",
+        "-map",
+        "0:a",
+        "-map",
+        "1",
+    ];
+    let cover = ["-c", "copy", "-disposition:v", "attached_pic", "cover.m4a"];
+    oracle(dir, &[&inputs[..], &cover].concat());
+    compare(dir, &["-i", "cover.m4a", "-vn"], "webm");
 }
 
 /// ISO/IEC 14496-12 8.6.1.2: without an edit list the sample durations give
@@ -242,7 +341,7 @@ fn late_audio_keeps_its_start_in_webm() {
     assert_eq!(read["packets"][0]["pts"], 673);
 }
 
-/// The oracle cannot go back to write the duration into a pipe.
+/// The oracle cannot go back to write the encoded duration into a pipe.
 #[test]
 fn webm_goes_to_standard_output_whole() {
     let fixture = fixture("pipe");

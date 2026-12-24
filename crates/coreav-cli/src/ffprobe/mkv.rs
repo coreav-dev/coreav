@@ -164,6 +164,7 @@ pub fn probe<'a, S: Source + 'a>(
         .map(|a| attached_picture(a, &mut source))
         .collect();
     let mut report = report(&segment, &infos, &early, &pictures, size, name);
+    report.tags_incomplete = !segment.metadata_complete;
     if incomplete
         || !segment.warnings.is_empty()
         || !segment.metadata_complete

@@ -471,6 +471,7 @@ pub(super) fn probe<S: Source>(
     // as `ffprobe` reads them from the boxes (`iso_meta`).
     let meta = super::iso_meta::read(movie, &mut *source, limits)?;
     report.iso_names_supported = Some(meta.names_supported);
+    report.tags_incomplete = !meta.tags_complete;
     // `ffprobe` reads an edit's duration as signed and does not open a file
     // where one is negative. A start past the signed range wraps there.
     let signed_edits = movie.tracks.iter().all(|t| {

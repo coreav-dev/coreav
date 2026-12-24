@@ -110,6 +110,8 @@ pub struct IsoMeta {
     pub all_streams: Vec<StreamMeta>,
     /// Complete metadata establishes names in supported encodings.
     pub names_supported: bool,
+    /// Every tag was read, whether or not every cover picture was.
+    pub tags_complete: bool,
 }
 
 /// One stream's metadata.
@@ -254,7 +256,7 @@ pub fn read<S: Source>(movie: &Movie, source: &mut S, limits: &Limits) -> Result
         })
         .map(|t| t.track_id)
         .collect();
-    let mut names_supported = meta.complete;
+    let mut names_supported = true;
     let mut all_streams = Vec::with_capacity(meta.tracks.len());
     for (index, track) in meta.tracks.iter().enumerate() {
         let kept = movie.tracks.iter().find(|t| t.stream_index == index);
@@ -294,7 +296,8 @@ pub fn read<S: Source>(movie: &Movie, source: &mut S, limits: &Limits) -> Result
     let format = format_tags(&meta, &timecodes, &mut names_supported);
     summary_complete &= !format.incomplete && names_supported;
     let mut out = IsoMeta {
-        names_supported,
+        names_supported: meta.complete && names_supported,
+        tags_complete: meta.complete_but_covers && names_supported,
         stream_group_count: stream_group_count(&meta),
         covers: covers(&meta),
         format_tags: format.entries,

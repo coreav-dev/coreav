@@ -1082,8 +1082,7 @@ as a black box:
   away from zero, and then added. The first two blocks of audio that starts
   at 0 are therefore at 0 and 21 ms.
 - The last packet's DiscardPadding is exact to the nanosecond. Its
-  BlockDuration is what is left, in milliseconds. When that rounds to 0 the
-  element is left out, and DefaultDuration (20 ms) applies.
+  BlockDuration is what is left, in milliseconds.
 - Segment Duration and the track's `DURATION` tag are the end of the last
   block, with CodecDelay in it: 2.508 s for 2.5 s of audio. The Matroska copy
   path writes the presentation end instead.
@@ -1094,7 +1093,21 @@ as a black box:
 
 FFmpeg reads a language at the end of a tag name (`title-eng`) as the tag's
 language, from its own list of languages. Such a name is refused before the
-encode, and so is a stream language that is not three lowercase letters.
+encode, and so is a stream language that is not three lowercase letters. A
+source with a tag that the readers leave out for its size (1 MiB) is refused
+too, unless `-map_metadata -1` drops the tags anyway.
+
+Two results differ from FFmpeg's:
+
+- **Audio that fits in one packet** (fewer than 648 samples) is encoded with
+  960 samples of silence before it, which CodecDelay covers, as late audio of
+  that length is in Ogg. FFmpeg's Matroska reader leaves out the DiscardPadding
+  of a packet that CodecDelay trims, so it plays 648 samples of its own file
+  whatever the source's length.
+- **A last packet with less than half a millisecond left** has a BlockDuration
+  of 0. RFC 9559 section 5.1.3.5.3 requires the element in a track with a
+  DefaultDuration. FFmpeg leaves it out, and counts the whole packet in the
+  Segment Duration.
 
 Clusters are the packet writer's, so FFmpeg's can start one block earlier.
 `ffmpeg_opus_matroska` compares every `ffprobe` format, stream and packet
