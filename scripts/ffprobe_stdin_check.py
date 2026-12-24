@@ -220,7 +220,7 @@ def media(oracle, root):
         ('tail-colour', apart(made['tail-colour'], far), True, False),
         ('tail-band', apart(made['tail-moov'], 40_000), False, False),
         ('tail-ac3', apart(made['tail-ac3'], far), False, False),
-        ('tail-interlaced', made['tail-interlaced'], False, False),
+        ('tail-interlaced', made['tail-interlaced'], True, True),
         ('tail-timecode', made['tail-timecode'], False, False),
         ('tail-colr', apart(made['tail-colr'], far), False, False),
         ('tail-implicit', apart(made['tail-registered'].replace(explicit, implicit), far),
@@ -505,7 +505,7 @@ def check(coreav, oracle, root):
     contents = {name: data for name, data, _, _ in cases}
     check_redirect(coreav, oracle, root / 'tail-long.mp4', env)
     check_redirect(coreav, oracle, root / 'faststart.mp4', env)
-    check_undecided(coreav, oracle, root / 'faststart-interlaced.mp4', env, fallback_env)
+    check_undecided(coreav, oracle, root / 'tail-timecode.mov', env, fallback_env)
     check_socket(coreav, oracle, contents['tail-moov'], env)
     command = [*JSON, '-i', 'pipe:0']
     for name in ('faststart-subtitle.mp4', 'faststart-prores.mov'):
