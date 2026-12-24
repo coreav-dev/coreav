@@ -138,7 +138,7 @@ pub(super) fn plan(command: &Command, reports: &[Report]) -> Result<Option<Copie
     {
         return refuse("an encode of delayed audio beside a stream whose start is unknown");
     }
-    super::audio_source(AudioEncoder::Aac, audio)?;
+    super::audio_source(AudioEncoder::Aac, audio, None, None)?;
     let first_input: Vec<usize> = (video.input == 0)
         .then_some(video.stream)
         .into_iter()
@@ -192,7 +192,7 @@ pub(super) fn write(
     use crate::output::{self, WriteFailure};
     use coreav_isobmff::{BufferedSource, FileSource, Limits, Rational, Source};
     use coreav_isobmff_write::RemuxInputsOptions;
-    use coreav_transcode::audio::{self, Encode};
+    use coreav_transcode::audio::{self, AudioPlacement, Encode};
     use coreav_worker::{EXEC_ARG, ExecLauncher, WorkerCommand};
     use std::path::Path;
     use std::time::Instant;
@@ -285,8 +285,7 @@ pub(super) fn write(
         let mut encoded = audio::encode(
             open(job.audio.input)?,
             &encode,
-            start,
-            None,
+            start.map_or(AudioPlacement::Source, AudioPlacement::At),
             audio::Timing::default(),
             &coreav_audio::Limits::default(),
             Some(&launcher),
