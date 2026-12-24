@@ -1197,14 +1197,30 @@ specifiers still address the output stream order. Negative maps remove
 only streams selected from the named input. Movie metadata comes from
 input zero and stream metadata follows its stream.
 
-This path requires explicit maps and copied audio/video streams. Every
+This path requires copied audio/video streams. Every
 input must have the same movie timescale and be unfragmented. An input that
 starts later than presentation time zero is moved to start there, as
-`ffmpeg` does (`copy-video-origin.md`). Automatic selection across files, input options,
-trimming, encoding, chapters, selected cover pictures, other input/output
+`ffmpeg` does (`copy-video-origin.md`). Input options,
+trimming, chapters, selected cover pictures, other input/output
 containers, explicit metadata mapping and a stream type whose multiple
 mapped streams have no default disposition are refused by name. The output
 is checked against every input, including hard links, before writing.
+
+Without `-map`, each input offers the video and the audio stream that
+automatic selection takes from it alone. The offer with the largest
+picture and the one with the most channels are written, the earlier input
+on a tie; the default disposition counts only within an input. Inputs with
+a cover picture or subtitles are refused there.
+
+A command that encodes to MP4 runs when every selected stream, mapped or
+automatic, is of the first input: the pinned `ffmpeg` 9.0.2 then writes the
+file it writes with that input alone, and so does CoreAV, with the same
+options and refusals. Chapters in any input are refused, because `ffmpeg`
+takes them from any input. Encoding a stream of another input is refused.
+
+An automatic copy, and any encode with several inputs, is refused when a
+selected stream lacks the default disposition: `ffmpeg` gives it to a stream
+when the output has none of its type, and CoreAV keeps the source's.
 
 | The command | The writer |
 |---|---|

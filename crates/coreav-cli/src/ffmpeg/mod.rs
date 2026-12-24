@@ -475,7 +475,7 @@ fn run_command(
     let size = std::fs::metadata(probed).map_err(io)?.len();
     let mut file = FileSource::open(probed).map_err(WriteFailure::from)?;
     let name = probed.display().to_string();
-    let report = crate::ffprobe::probe(&mut file, size, &name, force)
+    let mut report = crate::ffprobe::probe(&mut file, size, &name, force)
         .map_err(probe_failure)?
         .report;
     if !command.more_inputs.is_empty() {
@@ -489,8 +489,13 @@ fn run_command(
                     .report,
             );
         }
-        let (job, corrected) = plan_admitted(&reports, |reports| plan_inputs(&command, reports))?;
-        return write(&command, &job, corrected.as_ref());
+        let Some(maps) = first_input_encode(&command, &reports)? else {
+            let (job, corrected) =
+                plan_admitted(&reports, |reports| plan_inputs(&command, reports))?;
+            return write(&command, &job, corrected.as_ref());
+        };
+        command.maps = maps;
+        report = reports.swap_remove(0);
     }
     let (job, corrected) = plan_admitted(std::slice::from_ref(&report), |reports| {
         let report = reports.first().unwrap_or(&report);
@@ -1682,8 +1687,9 @@ const TEXT_SUBTITLES: [&str; 7] = ["mov_text", "subrip", "srt", "ass", "ssa", "w
 /// The streams `ffmpeg` would write, in its order: `-map`, a stream as
 /// often as the maps name it, or the automatic selection (the video, then
 /// the audio stream, each with the default disposition first, then the
-/// largest picture or the most channels, the first of equals), less the
-/// disabled types. Each needs an explicit codec or a supported muxer default.
+/// largest picture or the most channels, the first of equals; of several
+/// inputs' choices, the largest picture or the most channels alone, the
+/// first of equals), less the disabled types. Each needs an explicit codec or a supported muxer default.
 fn select(command: &Command, streams: &[Stream]) -> Result<Vec<usize>, Refusal> {
     let explicit_subtitle_codec = command
         .codecs
@@ -1738,16 +1744,31 @@ fn select_sources(
     };
     let mut selected: Vec<usize> = Vec::new();
     if command.maps.is_empty() {
+        if ranges.len() > 1
+            && streams
+                .iter()
+                .any(|s| s.attached_pic || s.kind == StreamKind::Subtitle)
+        {
+            return Err(Refusal::not_native(
+                "automatic stream selection across several inputs with a cover picture or subtitles",
+            ));
+        }
         let best = |kind: StreamKind, score: &dyn Fn(&Stream) -> i64| {
-            all.iter()
-                .filter(|(_, s)| s.kind == kind && !disabled(s))
-                .fold(None::<(usize, (bool, bool, i64))>, |best, (i, s)| {
-                    let value = (!s.attached_pic, is_default(s), score(s));
-                    match best {
-                        Some((_, top)) if top >= value => best,
-                        _ => Some((*i, value)),
-                    }
+            ranges
+                .iter()
+                .filter_map(|range| {
+                    all.get(range.clone())?
+                        .iter()
+                        .filter(|(_, s)| s.kind == kind && !disabled(s))
+                        .fold(None::<(usize, (bool, bool, i64))>, |best, (i, s)| {
+                            let value = (!s.attached_pic, is_default(s), score(s));
+                            match best {
+                                Some((_, top)) if top >= value => best,
+                                _ => Some((*i, value)),
+                            }
+                        })
                 })
+                .reduce(|best, next| if next.1.2 > best.1.2 { next } else { best })
                 .map(|(i, _)| i)
         };
         if !matches!(
@@ -1918,6 +1939,84 @@ fn non_pcm_audio_options(
     Ok(())
 }
 
+/// The streams of all `reports`, and which of them each input has.
+fn input_streams(reports: &[Report]) -> (Vec<&Stream>, Vec<std::ops::Range<usize>>) {
+    let mut streams = Vec::new();
+    let mut ranges = Vec::new();
+    for report in reports {
+        let start = streams.len();
+        streams.extend(&report.streams);
+        ranges.push(start..streams.len());
+    }
+    (streams, ranges)
+}
+
+/// `ffmpeg` gives a stream the default disposition when the output has none
+/// of its type with it; CoreAV keeps the source's.
+fn all_default(output: &[(usize, &Stream)]) -> Result<(), Refusal> {
+    if output.iter().any(|(_, stream)| !is_default(stream)) {
+        return Err(Refusal::not_native(
+            "several inputs with a selected stream without the default disposition",
+        ));
+    }
+    Ok(())
+}
+
+/// The maps of a command that encodes streams of the first of several MP4
+/// inputs, which writes what the command with that input alone writes, or
+/// `None` for one that [`plan_inputs`] plans or refuses. `ffmpeg` takes the
+/// output's metadata from the first input, and its chapters from any.
+fn first_input_encode(
+    command: &Command,
+    reports: &[Report],
+) -> Result<Option<Vec<args::Map>>, Refusal> {
+    let (streams, ranges) = input_streams(reports);
+    let Ok(selected) = select_sources(command, &streams, &ranges) else {
+        return Ok(None);
+    };
+    let output: Vec<(usize, &Stream)> = selected
+        .iter()
+        .filter_map(|i| streams.get(*i).map(|stream| (*i, *stream)))
+        .collect();
+    if command.muxer != Muxer::Mp4
+        || codecs(command, &output)
+            .iter()
+            .all(|codec| *codec == Some(Codec::Copy))
+    {
+        return Ok(None);
+    }
+    if reports
+        .iter()
+        .any(|report| format_name(report) != Some("mov,mp4,m4a,3gp,3g2,mj2"))
+    {
+        return Err(Refusal::not_native(
+            "multiple inputs of other containers than MP4/MOV",
+        ));
+    }
+    if reports.iter().any(|report| !report.chapters.is_empty()) {
+        return Err(Refusal::not_native("chapters with several inputs"));
+    }
+    if !ranges
+        .first()
+        .is_some_and(|first| selected.iter().all(|i| first.contains(i)))
+    {
+        return Err(Refusal::not_native(
+            "encoding with a selected stream of another input than the first",
+        ));
+    }
+    all_default(&output)?;
+    Ok(Some(
+        selected
+            .into_iter()
+            .map(|index| args::Map {
+                file: 0,
+                remove: false,
+                spec: Spec::Index(index),
+            })
+            .collect(),
+    ))
+}
+
 fn plan_inputs(command: &Command, reports: &[Report]) -> Result<Job, Refusal> {
     if command.muxer != Muxer::Mp4 || command.map_metadata != MapMetadata::Default {
         return Err(Refusal::not_native(
@@ -1925,11 +2024,6 @@ fn plan_inputs(command: &Command, reports: &[Report]) -> Result<Job, Refusal> {
         ));
     }
     non_pcm_audio_options(command, &[], &[])?;
-    if command.maps.is_empty() {
-        return Err(Refusal::not_native(
-            "automatic stream selection across several inputs",
-        ));
-    }
     if command.seek.is_some()
         || command.duration.is_some()
         || command.until.is_some()
@@ -1962,13 +2056,7 @@ fn plan_inputs(command: &Command, reports: &[Report]) -> Result<Job, Refusal> {
             return Err(Refusal::not_native("chapters with several inputs"));
         }
     }
-    let mut streams = Vec::new();
-    let mut ranges = Vec::new();
-    for report in reports {
-        let start = streams.len();
-        streams.extend(&report.streams);
-        ranges.push(start..streams.len());
-    }
+    let (streams, ranges) = input_streams(reports);
     let selected = select_sources(command, &streams, &ranges)?;
     let output: Vec<(usize, &Stream)> = selected
         .iter()
@@ -1979,6 +2067,9 @@ fn plan_inputs(command: &Command, reports: &[Report]) -> Result<Job, Refusal> {
         .any(|codec| *codec != Some(Codec::Copy))
     {
         return Err(Refusal::not_native("encoding with several inputs"));
+    }
+    if command.maps.is_empty() {
+        all_default(&output)?;
     }
     for kind in [StreamKind::Video, StreamKind::Audio] {
         if output
@@ -2190,10 +2281,19 @@ pub(crate) fn check_output(command: &Command, path: &Path) -> Result<bool, Refus
         ));
     }
     let force = may_replace(command, path)?;
-    match output::refuse(Path::new(&command.input), path, force) {
-        Some(message) => Err(Refusal::Usage(message)),
-        None => Ok(force),
+    if let Some(message) = output::refuse(Path::new(&command.input), path, force) {
+        return Err(Refusal::Usage(message));
     }
+    if command
+        .more_inputs
+        .iter()
+        .any(|input| output::same_file(Path::new(input), path))
+    {
+        return Err(Refusal::Usage(
+            "The output is also an input file; write to another path".to_owned(),
+        ));
+    }
+    Ok(force)
 }
 
 /// Writes the output of `job`: to a temporary file next to each output,
@@ -2234,16 +2334,6 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
     }
     let path = PathBuf::from(&command.output);
     let force = check_output(command, &path)?;
-    if command
-        .more_inputs
-        .iter()
-        .any(|input| output::same_file(Path::new(input), &path))
-    {
-        return Err(Refusal::Usage(
-            "The output is also an input file; write to another path".to_owned(),
-        )
-        .into());
-    }
     if let Job::Join { paths, .. } = job
         && paths.iter().any(|p| output::same_file(p, &path))
     {
