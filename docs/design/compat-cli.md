@@ -1520,8 +1520,9 @@ the last move therefore trades names with its replacement in one step. After a
 failure they trade back, and the outputs that replaced nothing are removed.
 Where names can't be traded, on Windows and on some file systems, a command
 that would replace such a file is refused. Only when taking an output back
-fails too does the command end with exit status 3 and some outputs written. A temporary name that is taken is passed over, never reused. A
-process that is killed leaves its hidden files, finished outputs among them;
+fails too does the command end with exit status 3 and some outputs written. A
+temporary name that is a file already, or the name of another output, is passed
+over. A process that is killed leaves its hidden files, finished outputs among them;
 before the moves it has touched no destination.
 
 Refused are standard input and every other input that is not a regular file,

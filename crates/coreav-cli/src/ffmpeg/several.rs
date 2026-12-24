@@ -32,13 +32,13 @@ pub(super) fn run(
     }
     let mut summaries = Vec::with_capacity(commands.len());
     let mut held = Vec::with_capacity(commands.len());
+    let paths: Vec<_> = commands.iter().map(|c| PathBuf::from(&c.output)).collect();
     let mut number = 0;
-    for command in &commands {
-        let path = PathBuf::from(&command.output);
-        number = output::free_number(&path, number);
+    for (command, path) in commands.iter().zip(&paths) {
+        number = output::free_number(path, number, &paths);
         summaries.push(run_one(command, Stage::Held(number), strict_safe).map_err(refused)?);
         let force = command.overwrite == Overwrite::Yes;
-        held.push(Held::new(path, number, force));
+        held.push(Held::new(path.clone(), number, force));
         number += 1;
     }
     output::place_all(&held).map_err(|error| match error {

@@ -258,7 +258,7 @@ fn over(dir: &Path, markers: &[&str], line: &[&str]) -> Output {
     let print = |marker| format!("printf kept > \"{marker}\"; ");
     let script: String = markers.iter().copied().map(print).collect();
     Command::new("bash")
-        .args(["-c", &(script + "exec \"$@\""), "--"])
+        .args(["-c", &(script + r#"exec "${@//\$\$/$$}""#), "--"])
         .arg(env!("CARGO_BIN_EXE_coreav"))
         .arg("ffmpeg")
         .args(line)
@@ -363,6 +363,42 @@ fn files_with_the_held_names_are_kept() {
         for (name, untouched) in kept {
             assert!(untouched, "{name}");
             std::fs::remove_file(dir.join(name)).unwrap();
+        }
+    }
+}
+
+/// An output may have the name that another one would be held under.
+#[test]
+fn an_output_with_a_held_name_is_written() {
+    let fixture = Fixture::new("several-outputs-held");
+    let dir = &fixture.0;
+    source(dir);
+    for (overwrite, name) in [
+        ("-y", ".a.mp4.coreav-$$-0.part"),
+        ("-n", ".a.mp4.coreav-$$-0.part"),
+        ("-n", ".A.mp4.CoreAV-$$-0.part"),
+    ] {
+        let line = [overwrite, "-i", "in.mp4", "-c", "copy", "a.mp4"];
+        let named = ["-c", "copy", "-an", "-f", "mp4", name];
+        for (first, last) in [(&line[3..], &named[..]), (&named[..], &line[3..])] {
+            let line = [&line[..3], first, last].concat();
+            let result = over(dir, &[], &line);
+            assert_eq!(result.status.code(), Some(0), "{line:?}: {result:?}");
+            let mut after = files(dir);
+            after.retain(|name, _| !name.starts_with("in."));
+            assert_eq!(after.len(), 2, "{line:?}: {:?}", after.keys());
+            for (name, bytes) in after {
+                let options = if name == "a.mp4" {
+                    &named[..2]
+                } else {
+                    &named[..3]
+                };
+                let single = native(dir, &["-y"], "in.mp4", options, "single.mp4");
+                assert!(single.status.success(), "{single:?}");
+                assert!(bytes == files(dir)["single.mp4"], "{line:?}: {name}");
+                std::fs::remove_file(dir.join(name)).unwrap();
+            }
+            std::fs::remove_file(dir.join("single.mp4")).unwrap();
         }
     }
 }

@@ -305,11 +305,21 @@ pub fn held_path(path: &Path, number: usize) -> PathBuf {
     tagged_temporary_path(path, &format!("-{number}"))
 }
 
-/// The first number from `from` on that no file next to `path` has in its
-/// name ([`held_path`]).
-pub(crate) fn free_number(path: &Path, from: usize) -> usize {
+/// The first number from `from` on that gives `path` a [`held_path`] which is
+/// no file yet and has the name of none of `outputs`, whatever its case.
+pub(crate) fn free_number(path: &Path, from: usize, outputs: &[PathBuf]) -> usize {
+    let is_output = |held: &Path| {
+        let mut names = outputs.iter().filter_map(|output| output.file_name());
+        names.any(|name| {
+            held.file_name()
+                .is_some_and(|held| held.eq_ignore_ascii_case(name))
+        })
+    };
     (from..)
-        .find(|number| std::fs::symlink_metadata(held_path(path, *number)).is_err())
+        .find(|number| {
+            let held = held_path(path, *number);
+            !is_output(&held) && std::fs::symlink_metadata(held).is_err()
+        })
         .unwrap_or(from)
 }
 
