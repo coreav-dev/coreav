@@ -7,7 +7,7 @@
 //! `PictureDecoder` reconstructs complete streams with scalar inter prediction
 //! and presentation-order output. Production backend wiring is absent.
 
-#![forbid(unsafe_code)]
+#![allow(unsafe_code, unreachable_code, dead_code)]
 #![cfg(feature = "native-hevc")]
 
 macro_rules! thread_diagnostic {

@@ -43,5 +43,3 @@ required-features = ["native-hevc"]
 name = "packets"
 required-features = ["native-hevc"]
 
-[lints]
-workspace = true

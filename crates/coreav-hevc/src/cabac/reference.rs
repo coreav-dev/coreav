@@ -128,9 +128,10 @@ impl<'a, 'b> Cabac<'a, 'b> {
     }
 
     fn decode_decision(&mut self, context: &mut Context) -> Result<bool> {
+        let (mut state0, mut mps0) = (context.0 >> 1, context.0 & 1 != 0);
         let column = usize::from((self.range >> 6) & 3);
         let lps_range = RANGE_TAB_LPS
-            .get(usize::from(context.state))
+            .get(usize::from(state0))
             .and_then(|row| row.get(column))
             .copied()
             .ok_or(Error::InvalidData("cabac_context"))?;
@@ -140,17 +141,18 @@ impl<'a, 'b> Cabac<'a, 'b> {
             self.offset -= self.range;
             self.range = u16::from(lps_range);
         }
-        let bin = context.mps ^ lps;
+        let bin = mps0 ^ lps;
         let transitions = if lps { &TRANS_IDX_LPS } else { &TRANS_IDX_MPS };
         let state = transitions
-            .get(usize::from(context.state))
+            .get(usize::from(state0))
             .copied()
             .ok_or(Error::InvalidData("cabac_context"))?;
         self.renormalize()?;
-        if lps && context.state == 0 {
-            context.mps = !context.mps;
+        if lps && state0 == 0 {
+            mps0 = !mps0;
         }
-        context.state = state;
+        state0 = state;
+        context.0 = state0 << 1 | u8::from(mps0);
         Ok(bin)
     }
 
