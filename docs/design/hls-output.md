@@ -18,7 +18,7 @@
 
 `-profile:v` (`baseline`, `main` or `high`) and `-level` hold for every encode with libx264, not only for HLS. They are passed to the encoder program as they are. With a copy they are refused.
 
-A source that cannot be read here is no error of these commands. FFmpeg reads more formats, so a command with HLS output, a profile or a level goes to it as a whole.
+A command with HLS output, a profile or a level that fails here goes to FFmpeg as a whole, unless strict-safe mode is the reason: FFmpeg reads more formats and conceals damage. Nothing has been put in place then.
 
 ## An encode is two steps
 
