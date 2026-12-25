@@ -55,6 +55,8 @@ with open(os.environ["STUB_COUNTS"], "a") as log:
                           "decoder": pathlib.Path("target/decoder/dist/coreav").exists()}) + "\n")
 if os.environ.get("STUB_DAMAGE"):
     pathlib.Path(os.environ["STUB_DAMAGE"]).write_text("damaged\n")
+if os.environ.get("STUB_REMOVE"):
+    pathlib.Path(os.environ["STUB_REMOVE"]).unlink()
 sys.exit(int(os.environ.get("STUB_EXIT", "0")))
 """
 
@@ -258,6 +260,18 @@ class CountSteps(unittest.TestCase):
                 result = self.count(COUNT_BASE, STUB_DAMAGE=path)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(f"{path.removesuffix('.head')}: FAILED", result.stdout)
+                self.assertFalse(self.shipped.exists() or self.decoder.exists())
+
+    def test_a_head_binary_that_cannot_be_put_back_fails_the_step(self):
+        result = self.count(COUNT_BASE, STUB_REMOVE="target/dist/coreav.head")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("target/decoder/dist/coreav: OK", result.stdout)
+        self.assertFalse(self.shipped.exists() or self.decoder.exists())
+
+    def test_a_missing_head_binary_fails_the_step_before_anything_is_counted(self):
+        self.shipped.unlink()
+        self.assertNotEqual(self.count(COUNT_BASE).returncode, 0)
+        self.assertEqual(self.counted(), [])
 
     def test_a_base_without_a_decoder_build_never_sees_the_head_s(self):
         result = self.count(COUNT_BASE, base_decoder=False)

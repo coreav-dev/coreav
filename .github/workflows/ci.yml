@@ -2514,24 +2514,26 @@ jobs:
           set -o pipefail
           # A program's counts depend on the path it starts from, so the base
           # is counted at the head's paths (docs/design/benchmarks.md, "One
-          # path for both sides"). The head's binaries are renamed, not
+          # path for both sides"). The head's binaries are unlinked, not
           # overwritten: cargo hard-links them into its deps directories.
           shipped=target/dist/coreav
           decoder=target/decoder/dist/coreav
-          for path in "$shipped" "$decoder"; do
-            if [ -e "$path" ]; then
-              sha256sum "$path" >> "$RUNNER_TEMP/head.sha256"
-              mv "$path" "$path.head"
-            fi
-          done
+          heads=("$shipped")
+          if [ -e "$decoder" ]; then heads+=("$decoder"); fi
+          sha256sum "${heads[@]}" > "$RUNNER_TEMP/head.sha256"
+          for path in "${heads[@]}"; do ln "$path" "$path.head"; done
+          # A head binary that is not back as it was is removed: the steps
+          # that run after a failure skip a missing one.
           restore() {
-            for path in "$shipped" "$decoder"; do
-              rm -f "$path"
-              if [ -e "$path.head" ]; then mv "$path.head" "$path"; fi
-            done
-            sha256sum --check "$RUNNER_TEMP/head.sha256"
+            rm -f "$shipped" "$decoder"
+            for path in "${heads[@]}"; do mv "$path.head" "$path" || true; done
+            if ! sha256sum --check "$RUNNER_TEMP/head.sha256"; then
+              rm -f "$shipped" "$decoder"
+              exit 1
+            fi
           }
           trap restore EXIT
+          rm -f "$shipped" "$decoder"
           cp "$RUNNER_TEMP/coreav-base" "$shipped"
           base_decoder=()
           if [ -n "${BASE_DECODER:-}" ]; then
