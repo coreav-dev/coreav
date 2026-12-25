@@ -837,7 +837,7 @@ impl<'a, S: Symbols> Tile<'a, S> {
             info.interp_filter = b.interp_filter;
             info.mv = b.mv.map(|mv| mv.map(|v| v as i16));
         }
-        self.blocks.fill(r, c, bh4, bw4, |mi| *mi = info);
+        self.blocks.set(r, c, bh4, bw4, info)?;
         if one_tx_size {
             self.blocks.fill_inter_tx_size(r, c, bh4, bw4, b.tx_size);
         }
