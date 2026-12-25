@@ -1855,6 +1855,9 @@ impl Search<'_> {
             )?;
         }
         let rank = plans.iter().flatten().map(|plan| plan.rank).min();
+        if let Some(plan) = plans.iter().flatten().min_by_key(|plan| plan.rank) {
+            super::OFFSET.with(|o| o.set(self.decision.offset(&plan.luma)));
+        }
         let mut order = [0, 1, 2, 3];
         order.sort_by_key(|&index| {
             plans
@@ -2295,6 +2298,9 @@ impl Search<'_> {
             }
         }
         let rank = plans.iter().flatten().map(|plan| plan.rank).min();
+        if let Some(plan) = plans.iter().flatten().min_by_key(|plan| plan.rank) {
+            super::OFFSET.with(|o| o.set(self.decision.offset(&plan.luma)));
+        }
         let mut order = [0, 1, 2, 3, 4];
         order.sort_by_key(|&index| {
             plans

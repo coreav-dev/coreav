@@ -33,6 +33,15 @@ const P_INTRA_TYPE_BASE: u32 = 5;
 const B_INTRA_TYPE_BASE: u32 = 23;
 const FINALISTS: usize = 2;
 const INTRA4_INTER_MARGIN: u64 = 4;
+fn knob() -> u64 {
+    static K: OnceLock<u64> = OnceLock::new();
+    *K.get_or_init(|| {
+        std::env::var("EXP_FIX")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    })
+}
 const P_INTRA_INTER_MARGIN: u64 = 4;
 const B_INTRA_INTER_MARGIN: u64 = 3;
 const UNRANKED: (u64, u8) = (u64::MAX, u8::MAX);
@@ -1879,10 +1888,34 @@ impl Decision<'_> {
     /// The largest SATD of the best intra 16x16 mode at which an intra
     /// candidate is coded beside the inter candidate `best`. In P, one whose
     /// chroma is coded sets no limit, because intra may predict chroma better.
+    #[allow(clippy::indexing_slicing)]
+    fn offset(&self, tile: &Tile) -> u64 {
+        let mut sum = 0i64;
+        for y in 0..16 {
+            for x in 0..16 {
+                sum += i64::from(self.source.0[Tile::at(x, y)]) - i64::from(tile.0[Tile::at(x, y)]);
+            }
+        }
+        sum.unsigned_abs() / 2
+    }
+
     fn intra_limit(&self, scope: IntraScope, best: Option<&Candidate>) -> u64 {
         let (IntraScope::Quick(Some(rank)), Some(best)) = (scope, best) else {
             return u64::MAX;
         };
+        if knob() & 1 != 0 && self.context.top.is_none() && self.context.left.is_none() {
+            return u64::MAX;
+        }
+        if knob() & 2 != 0 && best.state.cabac.patterns().1 != 0 {
+            return u64::MAX;
+        }
+        if knob() & 8 != 0 {
+            return u64::MAX;
+        }
+        let part = knob() >> 4;
+        if part != 0 && OFFSET.with(|o| o.get()) * part > rank {
+            return u64::MAX;
+        }
         if self.context.b_slice {
             rank.saturating_mul(B_INTRA_INTER_MARGIN)
         } else if best.state.cabac.patterns().1 == 0 {
@@ -1906,7 +1939,12 @@ impl Decision<'_> {
             .first()
             .filter(|r| **r != UNRANKED)
             .ok_or(Error::Internal)?;
-        if luma.0 > limit {
+        if luma.0 > limit && {
+            knob() & 4 == 0 || {
+                slot.luma.tile.prediction(0, 0, 16, a, luma.1)?;
+                luma.0.saturating_sub(self.offset(&slot.luma.tile)) > limit
+            }
+        } {
             slot.inter = None;
             slot.prune();
             return Ok(());
@@ -3536,4 +3574,8 @@ mod tests {
             assert!(counter.with(|count| count.get()) > 0);
         }
     }
+}
+
+std::thread_local! {
+    pub(crate) static OFFSET: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
