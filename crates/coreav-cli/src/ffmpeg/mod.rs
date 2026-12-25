@@ -504,7 +504,8 @@ fn filtered_join(filtered: bool, stop: Stop) -> Stop {
 /// refusal: FFmpeg conceals what it cannot decode, reads a cut file as far as
 /// it goes, and writes the output, even over the source, which is refused
 /// here. So is a `-re` or FLV encode of an input that can't be read: FFmpeg
-/// reads more formats, and the frames of an image sequence.
+/// reads more formats, and the frames of an image sequence. So is one that
+/// reaches the time limit of an encode, which FFmpeg does not have.
 fn run_command(
     command: Command,
     strict_safe: StrictSafe,
@@ -527,18 +528,7 @@ fn run_command(
         Err(Stop::Failed(failure)) => failure,
         result => return result,
     };
-    let unread = read.is_none() && (command.realtime || command.muxer == Muxer::Flv);
-    let encodes = || {
-        read.map_or_else(
-            || would_encode_with_video(&command),
-            |reports| encodes_with_video(&command, &reports),
-        )
-    };
-    let reason = if failure.is_damage() && encodes() {
-        "an encode of a damaged source"
-    } else if unread {
-        "-re or FLV output with an input that cannot be read"
-    } else {
+    let Some(reason) = left_to_ffmpeg(&command, read.as_deref(), &failure) else {
         return Err(Stop::Failed(failure));
     };
     also_an_input(&command, Path::new(&command.output), &[])?;
@@ -552,6 +542,32 @@ fn run_command(
         ),
     ))
     .into())
+}
+
+/// Why `failure` is a refusal of `command` ([`run_command`]), if it is one.
+fn left_to_ffmpeg(
+    command: &Command,
+    read: Option<&[Report]>,
+    failure: &WriteFailure,
+) -> Option<&'static str> {
+    let encodes = || {
+        read.map_or_else(
+            || would_encode_with_video(command),
+            |reports| encodes_with_video(command, reports),
+        )
+    };
+    if failure.is_damage() && encodes() {
+        return Some("an encode of a damaged source");
+    }
+    if !command.realtime && command.muxer != Muxer::Flv {
+        return None;
+    }
+    if read.is_none() {
+        return Some("-re or FLV output with an input that cannot be read");
+    }
+    failure
+        .is_timeout()
+        .then_some("-re or FLV output of an encode that takes over an hour")
 }
 
 /// Whether `command` writes video to MP4 or Matroska and encodes it with loss,
@@ -3324,6 +3340,27 @@ mod tests {
                 expected,
                 "{line}"
             );
+        }
+    }
+
+    #[test]
+    fn only_flv_and_realtime_encodes_go_to_ffmpeg_at_the_time_limit() {
+        use coreav_decode::{Error, ErrorKind};
+        for (line, expected) in [
+            ("-i in.mp4 -c:v libx264 out.flv", true),
+            ("-re -i in.mp4 -c:v libx264 out.mp4", true),
+            ("-re -i in.mp4 -c:v libx264 out.mkv", true),
+            ("-i in.mp4 -c:v libx264 out.mp4", false),
+        ] {
+            let words: Vec<_> = line.split(' ').map(str::to_owned).collect();
+            let command = args::parse(&words).ok().unwrap();
+            for wrap in [Failure::VideoDecode, Failure::Encode] {
+                for (kind, late) in [(ErrorKind::Timeout, true), (ErrorKind::Io, false)] {
+                    let failure = WriteFailure::Rejected(wrap(Error::new(kind, "")));
+                    let reason = left_to_ffmpeg(&command, Some(&[]), &failure);
+                    assert_eq!(reason.is_some(), expected && late, "{line} {kind:?}");
+                }
+            }
         }
     }
 

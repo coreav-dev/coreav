@@ -99,6 +99,11 @@ impl WriteFailure {
         matches!(self, Self::Rejected(failure) if failure.is_damage())
     }
 
+    /// A time limit was reached ([`Failure::is_timeout`]).
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::Rejected(failure) if failure.is_timeout())
+    }
+
     /// Strict-safe mode's refusal: exit status 4.
     pub fn is_strict_safe(&self) -> bool {
         matches!(self, Self::Rejected(failure) if failure.is_strict_safe())
