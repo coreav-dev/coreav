@@ -8,7 +8,7 @@ static SHADOW_CELLS: [[Mutex<Vec<Cell>>; 3]; 4] =
 static SHADOW_SAMPLES: [[Mutex<Vec<u8>>; 3]; 4] =
     [const { [const { Mutex::new(Vec::new()) }; 3] }; 4];
 
-const COPY: bool = false;
+const COPY: bool = true;
 
 fn copy_again<T: Copy>(
     shadows: &[[Mutex<Vec<T>>; 3]; 4],
