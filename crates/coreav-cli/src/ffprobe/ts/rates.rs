@@ -67,8 +67,8 @@ pub(super) fn clock(tick: Option<(u32, u32)>) -> (u64, u64) {
 }
 
 /// `r_frame_rate`: the common step of the times, or else the standard rate
-/// that they stray least from. `None` where they show neither, or fewer than three pictures
-/// have a time.
+/// that they stray least from. `None` where they show neither, or fewer than
+/// three pictures have a time.
 pub(super) fn shown(times: &[Option<i64>]) -> Option<(u64, u64)> {
     let mut known: Vec<i64> = times.iter().flatten().copied().collect();
     known.sort_unstable();

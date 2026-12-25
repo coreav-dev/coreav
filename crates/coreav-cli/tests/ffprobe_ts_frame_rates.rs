@@ -14,9 +14,11 @@ use std::ffi::OsStr;
 use std::path::Path;
 use std::process::Command;
 
-/// A sequence of 16x16 pictures, and its clock's `num_units_in_tick` and
-/// `time_scale`.
-fn sequence(id: u32, clock: Option<(u32, u32)>) -> Vec<u8> {
+/// `num_units_in_tick` and `time_scale`.
+type Clock = Option<(u32, u32)>;
+
+/// A sequence of 16x16 pictures.
+fn sequence(id: u32, clock: Clock) -> Vec<u8> {
     let nal = Nal::new(0x67).u(77, 8).u(0, 8).u(30, 8).ue(&[id, 0, 2]);
     let nal = nal.ue(&[1]).u(0, 1).ue(&[0, 0]).u(0b110, 3);
     let Some((units, scale)) = clock else {
@@ -86,7 +88,7 @@ fn every(step: u64, pictures: u64) -> Vec<u64> {
     (0..pictures).map(|n| n * step).collect()
 }
 
-fn with_clock(clock: Option<(u32, u32)>, times: &[u64]) -> Vec<u8> {
+fn with_clock(clock: Clock, times: &[u64]) -> Vec<u8> {
     transport(&[sequence(0, clock), picture_set(0, 0)], 0, times)
 }
 
@@ -101,7 +103,7 @@ fn h264_rates_follow_the_clock_and_the_times_as_the_pinned_ffmpeg_has_them() {
     };
     let unsteady = |by: u64| -> Vec<u64> { (0..30).map(|n| 3600 * n + by * (n * n % 3)).collect() };
     let film: Vec<u64> = (0..30).map(|n| n * 15_015 / 4).collect();
-    let cases: &[(&str, Option<(u32, u32)>, &[u64], &str)] = &[
+    let cases: &[(&str, Clock, &[u64], &str)] = &[
         ("agree", Some((1, 50)), &every(3600, 30), "25/1,25/1,108000"),
         (
             "ntsc",

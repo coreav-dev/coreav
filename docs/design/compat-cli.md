@@ -2393,9 +2393,9 @@ by half a frame is not used, since no measured file needs it.
 decoding shows;
 TrueHD's sample format and DTS-HD profiles in Matroska; `r_frame_rate` where
 `ffprobe` guesses from irregular timing, except for H.264 in MPEG-TS; and
-the packet times of MP4 edit lists `ffprobe` rewrites (`KD-EDIT-*` of `docs/known-divergences.md`
-describe the same differences for the packet oracle). Each key's agreement
-is measured below.
+the packet times of MP4 edit lists `ffprobe` rewrites (`KD-EDIT-*` of
+`docs/known-divergences.md` describe the same differences for the packet
+oracle). Each key's agreement is measured below.
 
 ### Frames
 
