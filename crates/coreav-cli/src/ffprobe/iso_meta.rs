@@ -667,6 +667,31 @@ fn numbers(parse: Parse, v: &[u8]) -> Option<String> {
     }
 }
 
+/// The values of an item, joined with semicolons. `ffprobe` reads no further
+/// than a number that its box is not filled by, or anything but a whole
+/// `data` box.
+fn joined_values(data: &[ItemData]) -> Option<String> {
+    let mut joined = typed_value(data.first()?)?;
+    for pair in data.windows(2) {
+        let [last, item] = pair else { break };
+        let length = last.value.len();
+        let filled = match last.type_indicator {
+            21 | 22 => length <= 4,
+            23 => length == 4,
+            _ => true,
+        };
+        if !(item.adjacent && filled) {
+            break;
+        }
+        let Some(value) = typed_value(item) else {
+            break;
+        };
+        joined.push(';');
+        joined.push_str(&value);
+    }
+    Some(joined)
+}
+
 /// A `data` box's value by its type indicator.
 fn typed_value(data: &ItemData) -> Option<String> {
     let v = &data.value;
@@ -805,10 +830,16 @@ fn item_tags(dict: &mut Dict, item: &Item, names_supported: &mut bool) {
             let Some(first) = data.first() else {
                 return;
             };
+            // `ffprobe` ignores an item that begins with anything else.
+            if !first.adjacent && !matches!(key, ListKey::Free { .. }) {
+                return;
+            }
             match key {
                 ListKey::Atom(kind) => match atom(*kind) {
-                    Some((name, Parse::Text | Parse::Raw)) => {
-                        for value in data.iter().map_while(typed_value) {
+                    Some((name, parse @ (Parse::Text | Parse::Raw))) => {
+                        // `ffprobe` reads no Mac text as a raw value.
+                        let mut read = data.split(|d| parse == Parse::Raw && d.type_indicator == 3);
+                        if let Some(value) = read.next().and_then(joined_values) {
                             dict.join(name, value);
                         }
                     }
@@ -824,7 +855,7 @@ fn item_tags(dict: &mut Dict, item: &Item, names_supported: &mut bool) {
                     if item.track.is_some() || name == "com.apple.quicktime.artwork" {
                         return;
                     }
-                    for value in data.iter().map_while(typed_value) {
+                    if let Some(value) = joined_values(data) {
                         dict.join(&name, value);
                     }
                 }
@@ -1420,6 +1451,7 @@ mod tests {
                 locale: 0,
                 value: value.to_vec(),
                 offset: 0,
+                adjacent: true,
             }],
         }
     }
@@ -1562,6 +1594,7 @@ mod tests {
                         locale: 0,
                         value: b"stored value".to_vec(),
                         offset: 0,
+                        adjacent: true,
                     }],
                 },
             }],

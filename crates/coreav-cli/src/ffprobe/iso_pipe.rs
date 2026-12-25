@@ -226,10 +226,11 @@ fn in_file_order<S: Source>(
 }
 
 /// Which tracks have a sample read before `ffprobe` meets one stored more
-/// than [`ALWAYS_HELD`] behind what it has read, where it stops; `None` where
-/// it reads them all, or where the sample tables cannot be read or place more
-/// than [`PLACED`]. Of the tracks' next samples it reads the first in the
-/// file (found black box: 1,800 files of shuffled chunks).
+/// than [`HELD`] behind what it has read, where it stops; one less far behind
+/// may be found, depending on the pipe's writer. `None` where it reads them
+/// all, or where the sample tables cannot be read or place more than
+/// [`PLACED`]. Of the tracks' next samples it reads the first in the file
+/// (found black box: 1,800 files of shuffled chunks).
 fn met_before_the_end<S: Source>(
     movie: &Movie,
     source: &mut S,
@@ -258,7 +259,7 @@ fn met_before_the_end<S: Source>(
             Some((*offset, index, *size))
         });
         let (offset, index, size) = next.min()?;
-        if offset.saturating_add(ALWAYS_HELD) < read {
+        if offset.saturating_add(HELD) < read {
             return Some(met);
         }
         read = read.max(offset.saturating_add(size));

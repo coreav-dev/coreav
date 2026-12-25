@@ -51,34 +51,59 @@ impl Drop for Fixtures {
 
 const SUMMARY: [&str; 4] = ["-of", "json", "-show_streams", "-show_format"];
 
-/// The command's output by both tools, on the file, or on a pipe that carries
-/// it.
-fn same(label: &str, options: &[&str], path: &Path, piped: bool) -> String {
-    let mut native = Command::new(env!("CARGO_BIN_EXE_coreav"));
-    native.arg("ffprobe").env("COREAV_STRICT_SAFE", "1");
+/// How a command gets its file.
+#[derive(Clone, Copy, PartialEq)]
+enum From {
+    Disk,
+    /// A pipe that gets the whole file in one write.
+    Write,
+    /// A pipe that `cat` writes.
+    Cat,
+}
+
+fn run(mut command: Command, options: &[&str], path: &Path, from: From) -> Output {
+    command.args(["-v", "error"]).args(options);
+    if from == From::Disk {
+        return command.arg(path).output().unwrap();
+    }
+    command.arg("pipe:0");
+    if from == From::Cat {
+        let mut cat = Command::new("cat");
+        let mut cat = cat.arg(path).stdout(Stdio::piped()).spawn().unwrap();
+        let output = command.stdin(cat.stdout.take().unwrap()).output().unwrap();
+        // The pipe closes with the command's own end of it.
+        drop(command);
+        cat.wait().unwrap();
+        return output;
+    }
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // A probe may stop reading early.
+    let _ = child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&std::fs::read(path).unwrap());
+    child.wait_with_output().unwrap()
+}
+
+/// `coreav ffprobe`, which may not hand the command to FFmpeg.
+fn native() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_coreav"));
+    command.arg("ffprobe").env("COREAV_STRICT_SAFE", "1");
+    command
+}
+
+/// The command's output by both tools.
+fn same(label: &str, options: &[&str], path: &Path, from: From) -> String {
     let mut reference = Command::new(test_oracle::require().ffprobe());
     reference.arg("-hide_banner");
-    let run = |mut command: Command| -> Output {
-        command.args(["-v", "error"]).args(options);
-        if !piped {
-            return command.arg(path).output().unwrap();
-        }
-        let mut child = command
-            .arg("pipe:0")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        // A probe may stop reading early.
-        let _ = child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(&std::fs::read(path).unwrap());
-        child.wait_with_output().unwrap()
-    };
-    let (native, reference) = (run(native), run(reference));
+    let [native, reference] =
+        [native(), reference].map(|command| run(command, options, path, from));
     assert!(reference.status.success(), "{label}: {reference:?}");
     assert!(native.status.success(), "{label}: {native:?}");
     let text = String::from_utf8(native.stdout).unwrap();
@@ -123,15 +148,11 @@ fn text(kind: &[u8; 4], values: &[&str]) -> Vec<u8> {
     boxed(kind, &values.concat())
 }
 
-/// QuickTime metadata whose one key, `name`, has `values`.
-fn key(name: &str, values: &[&str]) -> Vec<u8> {
+/// QuickTime metadata with the one key `name`, whose value is `data`.
+fn key(name: &[u8], data: &[u8]) -> Vec<u8> {
     let handler = boxed(b"hdlr", &[&[0; 8][..], b"mdta", &[0; 13]].concat());
-    let keys = [
-        &[0, 0, 0, 0, 0, 0, 0, 1][..],
-        &boxed(b"mdta", name.as_bytes()),
-    ]
-    .concat();
-    let items = boxed(b"ilst", &text(&[0, 0, 0, 1], values));
+    let keys = [&[0, 0, 0, 0, 0, 0, 0, 1][..], &boxed(b"mdta", name)].concat();
+    let items = boxed(b"ilst", &boxed(&[0, 0, 0, 1], data));
     boxed(b"meta", &[handler, boxed(b"keys", &keys), items].concat())
 }
 
@@ -154,6 +175,9 @@ fn tags_with_several_values_and_in_tracks_go_where_the_pinned_ffmpeg_puts_them()
     let position = |at: u8| boxed(number, &data(0, &[0, 0, 0, at, 0, 9, 0, 0]));
     let names = [&[0, 5, 0x55, 0xc4][..], b"Quick"].concat();
     let user = |kind| boxed(b"udta", &boxed(kind, &names));
+    let (one, two) = (|| data(1, b"One"), || data(1, b"Two"));
+    let cover = || data(13, b"\x89PNG\r\n\x1a\n");
+    let artists = |values: &[Vec<u8>]| list(&[boxed(artist, &values.concat())]);
     for (name, movie, track, stated) in [
         (
             "two values",
@@ -163,7 +187,7 @@ fn tags_with_several_values_and_in_tracks_go_where_the_pinned_ffmpeg_puts_them()
         ),
         (
             "a key with two values",
-            key("com.example.place", &["One", "Two"]),
+            key(b"com.example.place", &[one(), two()].concat()),
             vec![],
             "TAG:com.example.place=One;Two",
         ),
@@ -178,6 +202,99 @@ fn tags_with_several_values_and_in_tracks_go_where_the_pinned_ffmpeg_puts_them()
             list(&[position(1), position(2)]),
             vec![],
             "TAG:track=2/9",
+        ),
+        (
+            "a number with two values",
+            list(&[boxed(
+                number,
+                &[data(0, &[0, 0, 0, 1, 0, 9]), data(0, &[0, 0, 0, 2, 0, 9])].concat(),
+            )]),
+            vec![],
+            "TAG:track=1/9",
+        ),
+        (
+            "a cover between two values",
+            artists(&[one(), cover(), two()]),
+            vec![],
+            "TAG:artist=One\n",
+        ),
+        (
+            "a cover between two values of a key",
+            key(b"com.example.place", &[one(), cover(), two()].concat()),
+            vec![],
+            "TAG:com.example.place=One\n",
+        ),
+        (
+            "another box between two values",
+            artists(&[one(), boxed(b"free", &[0; 4]), two()]),
+            vec![],
+            "TAG:artist=One\n",
+        ),
+        (
+            "another box before the value of the first of two items",
+            list(&[
+                boxed(artist, &[boxed(b"free", &[0; 4]), one()].concat()),
+                boxed(artist, &two()),
+            ]),
+            vec![],
+            "TAG:artist=Two\n",
+        ),
+        (
+            "a last value without a size",
+            artists(&[one(), [&[0; 4][..], &two()[4..]].concat()]),
+            vec![],
+            "TAG:artist=One\n",
+        ),
+        (
+            "an integer and text",
+            artists(&[data(21, &[0, 0, 0, 7]), two()]),
+            vec![],
+            "TAG:artist=7;Two",
+        ),
+        (
+            "an integer of no bytes and text",
+            artists(&[data(21, b""), two()]),
+            vec![],
+            "TAG:artist=0;Two",
+        ),
+        (
+            "a second value whose size takes 64 bits",
+            artists(&[
+                one(),
+                [
+                    &[0, 0, 0, 1][..],
+                    b"data",
+                    &27_u64.to_be_bytes(),
+                    &two()[8..],
+                ]
+                .concat(),
+            ]),
+            vec![],
+            "TAG:artist=One\n",
+        ),
+        (
+            "an integer of eight bytes and text",
+            artists(&[data(21, &[1; 8]), two()]),
+            vec![],
+            "TAG:artist=0\n",
+        ),
+        (
+            "a number with a fraction of eight bytes and text",
+            artists(&[data(23, &[0; 8]), two()]),
+            vec![],
+            "TAG:artist=0.000000\n",
+        ),
+        (
+            "a firmware in Mac text",
+            list(&[boxed(b"FIRM", &data(3, b"Mac")), boxed(b"FIRM", &one())]),
+            vec![],
+            "TAG:firmware=One\n",
+        ),
+        (
+            "a key in the track",
+            artists(&[one()]),
+            key(b"com.example.place", &two()),
+            "TAG:artist=One\n",
         ),
         (
             "text in the movie and in the track",
@@ -200,9 +317,23 @@ fn tags_with_several_values_and_in_tracks_go_where_the_pinned_ffmpeg_puts_them()
     ] {
         let path = fixtures.write("tags.mp4", &with_boxes(&file, &movie, &track));
         let options = ["-show_entries", "stream_tags:format_tags"];
-        let found = same(name, &options, &path, false);
+        let found = same(name, &options, &path, From::Disk);
         assert!(found.contains(stated), "{name}: {found}");
     }
+}
+
+/// Copying the key for each value would take minutes here.
+#[test]
+fn many_values_of_a_long_key_are_joined_once() {
+    let fixtures = Fixtures::new("long-key");
+    let sound = ["-f", "lavfi", "-i", "sine=r=48000:d=1", "-c:a", "aac"];
+    let file = fixtures.make("sound.mp4", &sound);
+    let movie = key(&[b'k'; 900_000], &data(1, b"").repeat(60_000));
+    let path = fixtures.write("long.mp4", &with_boxes(&file, &movie, &[]));
+    let options = ["-show_entries", "format_tags"];
+    let found = run(native(), &options, &path, From::Disk);
+    let found = String::from_utf8(found.stdout).unwrap();
+    assert!(found.contains(&format!("k={}\n", ";".repeat(59_999))));
 }
 
 #[test]
@@ -214,7 +345,7 @@ fn a_time_code_counts_frames_in_the_digits_its_rate_needs() {
         let options = [&options[..], &["-timecode", "01:02:03:04"]].concat();
         let name = format!("{rate}.mov");
         fixtures.make(&name, &options);
-        let found = same(&name, &SUMMARY, &fixtures.0.join(&name), false);
+        let found = same(&name, &SUMMARY, &fixtures.0.join(&name), From::Disk);
         let stated = format!("\"timecode\": \"01:02:03:{frames}\"");
         assert!(found.contains(&stated), "{rate}: {found}");
     }
@@ -243,6 +374,69 @@ fn reversed(file: &[u8]) -> Vec<u8> {
         out.extend_from_slice(&file[*from..to]);
     }
     out
+}
+
+/// `file`, whose movie box is before its media and describes video and then
+/// sound, with the second chunk of the sound stored before the first one. A
+/// reader of the file has read `read` bytes at the end of the first one, and
+/// finds the second `back` bytes behind.
+fn stepped_back(file: &[u8], read: usize, back: usize) -> Vec<u8> {
+    let word = |at: usize| u32::from_be_bytes(file[at..at + 4].try_into().unwrap()) as usize;
+    let mut tables = file.windows(4).enumerate().filter(|(_, w)| w == b"stco");
+    let mut entries = || {
+        let at = tables.next().unwrap().0;
+        (0..word(at + 8)).map(move |i| at + 12 + 4 * i)
+    };
+    let (video, sound): (Vec<_>, Vec<_>) = (entries().collect(), entries().collect());
+    let mut starts: Vec<_> = video.iter().chain(&sound).map(|at| word(*at)).collect();
+    starts.sort_unstable();
+    let chunk = |entry: usize| {
+        let next = starts.iter().find(|start| **start > word(entry));
+        &file[word(entry)..next.copied().unwrap_or(file.len())]
+    };
+    let mut out = file[..starts[0]].to_vec();
+    let first = read - chunk(sound[0]).len();
+    let order = [sound[1], sound[0]].into_iter().chain(video);
+    for entry in order.chain(sound[2..].iter().copied()) {
+        if entry == sound[1] {
+            out.resize(read - back, 0);
+        } else if entry == sound[0] {
+            assert!(out.len() <= first);
+            out.resize(first, 0);
+        }
+        let moved = u32::try_from(out.len()).unwrap();
+        out[entry..entry + 4].copy_from_slice(&moved.to_be_bytes());
+        out.extend_from_slice(chunk(entry));
+    }
+    let media = file.windows(4).position(|w| w == b"mdat").unwrap() - 4;
+    let length = u32::try_from(out.len() - media).unwrap();
+    out[media..media + 4].copy_from_slice(&length.to_be_bytes());
+    out
+}
+
+#[test]
+fn a_pipe_that_cat_writes_can_be_read_again_in_part() {
+    let fixtures = Fixtures::new("cat");
+    let video = ["-f", "lavfi", "-i", "testsrc2=s=64x48:r=25:d=4"];
+    let sound = ["-f", "lavfi", "-i", "sine=r=48000:d=4", "-b:a", "32k"];
+    let coded = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"];
+    let first = ["-movflags", "+faststart"];
+    let file = fixtures.make("both.mp4", &[&video[..], &sound, &coded, &first].concat());
+    let stated = |found: &str| found.contains("\"pix_fmt\": \"yuv420p\"");
+    for (read, back, goes_on) in [(65_536, 40_000, true), (200_000, 65_537, false)] {
+        let path = fixtures.write("back.mp4", &stepped_back(&file, read, back));
+        let name = format!("{back} bytes back from {read}");
+        let found = same(&name, &SUMMARY, &path, From::Cat);
+        assert_eq!(stated(&found), goes_on, "{name}");
+    }
+    // Here the pinned FFmpeg's answer varies from run to run, and the one for
+    // the file on disk is kept.
+    for back in [40_000, 65_536] {
+        let path = fixtures.write("back.mp4", &stepped_back(&file, 200_000, back));
+        let found = run(native(), &SUMMARY, &path, From::Cat);
+        let found = String::from_utf8(found.stdout).unwrap();
+        assert!(stated(&found), "{back} bytes back: {found}");
+    }
 }
 
 #[test]
@@ -274,18 +468,18 @@ fn a_pipe_lacks_what_ffprobe_would_have_to_go_back_for() {
         ("reversed.mp4", "\"pix_fmt\": \"yuv420p\"", "\"level\": -99"),
     ] {
         let path = fixtures.0.join(name);
-        let stored = same(name, &SUMMARY, &path, false);
-        let piped = same(name, &SUMMARY, &path, true);
+        let stored = same(name, &SUMMARY, &path, From::Disk);
+        let piped = same(name, &SUMMARY, &path, From::Write);
         assert!(stored.contains(disk) && !piped.contains(disk), "{piped}");
         assert!(piped.contains(pipe), "{piped}");
     }
-    // `ffprobe` can still go back in what it holds of a pipe, 32 KiB.
+    // `ffprobe` can still go back in what it holds of a pipe.
     let small = ["-f", "lavfi", "-i", "color=s=64x48:r=25:d=1"];
     let sound = ["-f", "lavfi", "-i", "sine=r=48000:d=1", "-b:a", "32k"];
     let short = fixtures.make("short.mp4", &[&small[..], &sound, &coded, &first].concat());
     assert!(short.len() < 32 << 10);
     let short = fixtures.write("short.mp4", &reversed(&short));
-    let found = same("short.mp4", &SUMMARY, &short, true);
+    let found = same("short.mp4", &SUMMARY, &short, From::Write);
     assert!(found.contains("\"pix_fmt\": \"yuv420p\""), "{found}");
 }
 
@@ -300,15 +494,16 @@ fn one_edit_is_listed_between_the_key_frames_shown_around_it() {
     let list = file.windows(4).position(|w| w == b"elst").unwrap();
     assert_eq!(file[list + 4..list + 12], [0, 0, 0, 0, 0, 0, 0, 1]);
     let mut counts = Vec::new();
-    for start in [0, 10, 11, 12, 13] {
-        for shown in 10..=16 {
-            let (length, start): (u32, u32) = (shown * 40, start * 512);
+    // Also from a tick after a picture, so that the edit ends a tick after one.
+    for start in [0, 5120, 5121, 5632, 6144, 6145, 6656] {
+        for shown in 10..=16_u32 {
+            let (length, start): (u32, u32) = (shown * 40, start);
             let mut bytes = file.clone();
             bytes[list + 12..list + 16].copy_from_slice(&length.to_be_bytes());
             bytes[list + 16..list + 20].copy_from_slice(&start.to_be_bytes());
             let path = fixtures.write("edit.mp4", &bytes);
-            let name = format!("{shown} pictures from {start}");
-            let found = same(&name, &["-show_packets"], &path, false);
+            let name = format!("{shown} pictures from tick {start}");
+            let found = same(&name, &["-show_packets"], &path, From::Disk);
             counts.push(found.matches("[PACKET]").count());
         }
     }
@@ -341,6 +536,6 @@ fn one_edit_is_not_listed_from_a_key_frame_decoded_after_its_start() {
     file[list + 12..list + 16].copy_from_slice(&400_u32.to_be_bytes());
     file[list + 16..list + 20].copy_from_slice(&5632_u32.to_be_bytes());
     let path = fixtures.write("early.mp4", &file);
-    let found = same("early.mp4", &["-show_packets"], &path, false);
+    let found = same("early.mp4", &["-show_packets"], &path, From::Disk);
     assert_eq!(found.matches("[PACKET]").count(), 38);
 }
