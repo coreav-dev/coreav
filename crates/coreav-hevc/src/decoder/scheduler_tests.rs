@@ -295,12 +295,11 @@ fn decode_raster(
     let result = (|| {
         decoder.initialize()?;
         decoder.session[0].pictures.frame.scheduler.hook = hook;
-        for (index, nal) in nals.iter().enumerate() {
-            let origin = if index < 3 {
-                0
-            } else {
-                77 + ((index - 3) / 32).min(1) as u64
-            };
+        let mut origin = 0;
+        for nal in nals {
+            if nal[0] >> 1 < 32 && nal[2] & 0x80 != 0 {
+                origin = (origin + 1).max(77);
+            }
             let mut emit = |picture: DecodedPicture<'_>, _: &mut OutputMemory<'_>| {
                 capture(picture, &mut output);
                 Ok(())
@@ -2215,6 +2214,32 @@ fn eight_bit_streams_decode_identically_in_both_sample_types() -> Result<()> {
             assert_eq!(bytes, decode(true));
         }
     }
+    Ok(())
+}
+
+#[test]
+fn both_sample_types_decode_the_same_pictures_in_rows() -> Result<()> {
+    use crate::reconstruction::storage::WIDE;
+    let mut heights = [0; 2];
+    for rows in 1..=16 {
+        let nals = raster::stream_geometry(true, rows, 4)?;
+        let conversions = [false, true].map(|wide| {
+            WIDE.set(wide);
+            let hook = Arc::new(TestHook::default());
+            let limits = DecodeLimits {
+                threads: 2,
+                ..DecodeLimits::default()
+            };
+            let (summary, _) = decode_raster(&nals, true, limits, Some(Arc::clone(&hook)));
+            WIDE.set(false);
+            summary.map(|_| hook.raster_conversions.load(Ordering::Relaxed))
+        });
+        let [bytes, words] = conversions;
+        let (bytes, words) = (bytes?, words?);
+        assert_eq!(bytes, words, "rows={rows}");
+        heights[usize::from(bytes != 0)] += 1;
+    }
+    assert!(heights.iter().all(|&count| count > 0), "{heights:?}");
     Ok(())
 }
 

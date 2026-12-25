@@ -2,7 +2,7 @@ use super::{
     Cell, Frame, InterStats, Memory, PlaneViews, Planes, ReferencePlanes, ReferenceState,
     RetainedPicture, Storage, Stored, allocation_bytes,
     rows::SampleRows,
-    storage::{Buffers, with_buffers, with_samples},
+    storage::{Buffers, sample_size, with_buffers, with_samples},
 };
 use crate::{Error, PictureInfo, Result, intra::IntraStats, parser::SliceInput};
 use core::ops::Range;
@@ -90,6 +90,25 @@ impl Completion {
             reference: self.reference,
         })
     }
+}
+
+/// The memory a picture may take beyond its own to be decoded row by row. It suffices when the
+/// extra rows, counted in 16-bit samples, fit in a 16-bit luma plane: the choice then does not
+/// depend on the bit depth, although block state and `records` stay the same size in 8-bit video.
+pub(crate) fn row_allowance(info: PictureInfo, records: usize) -> Result<usize> {
+    let [width, height] = [info.width as usize, info.height as usize];
+    let rows = ((2usize << info.ctb_log2) + 4).min(height);
+    let plane = width.checked_mul(height).and_then(|n| n.checked_mul(2));
+    let cells = (rows / 4)
+        .checked_mul(width / 4)
+        .and_then(|n| n.checked_mul(core::mem::size_of::<Cell>()));
+    plane
+        .zip(cells.and_then(|n| n.checked_add(records)))
+        .and_then(|(plane, fixed)| {
+            let samples = plane.saturating_sub(fixed) / 2 * sample_size(info.bit_depth);
+            samples.checked_add(fixed)
+        })
+        .ok_or(Error::Limit("reconstruction_memory"))
 }
 
 impl Producer {

@@ -4,7 +4,7 @@ use crate::{
     dpb::Publication,
     native_rows::{OutputHeader, RowReceive, SinkCost},
     params::Sps,
-    reconstruction::{continuation_capacity, storage::sample_size},
+    reconstruction::continuation_capacity,
 };
 use std::sync::Arc;
 
@@ -186,8 +186,7 @@ impl Admission<'_> {
                 common,
                 dpb.checked_mul(capacity.retained).ok_or_else(overflow)?,
                 capacity.base,
-                area.checked_mul(sample_size(self.info.bit_depth))
-                    .ok_or_else(overflow)?,
+                area.checked_mul(2).ok_or_else(overflow)?,
                 self.sink.debt_peak_bytes,
             ])?;
             if reserved <= self.limits.max_memory_bytes {

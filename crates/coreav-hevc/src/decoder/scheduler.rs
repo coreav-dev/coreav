@@ -7,7 +7,7 @@ use crate::{
     parser::SliceSyntax,
     reconstruction::{
         RetainedPicture, RowPublisher, RowStore,
-        raster::{Completion, Producer},
+        raster::{Completion, Producer, row_allowance},
         storage::sample_size,
     },
 };
@@ -1321,10 +1321,7 @@ impl Scheduler {
                     .try_fold(fixed, |bytes, slice| bytes.checked_add(slice.bytes()))
             })
             .ok_or(Error::Limit("reconstruction_memory"))?;
-        let allowance = (info.width as usize)
-            .checked_mul(info.height as usize)
-            .and_then(|samples| samples.checked_mul(sample_size(info.bit_depth)))
-            .ok_or(Error::Limit("reconstruction_memory"))?;
+        let allowance = row_allowance(info, RowStore::record_bytes())?;
         let row_limit = sources
             .checked_add(frame.heap_bytes()?)
             .and_then(|bytes| bytes.checked_add(allowance))

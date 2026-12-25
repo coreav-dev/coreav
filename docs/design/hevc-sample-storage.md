@@ -69,7 +69,9 @@ A new sequence parameter set takes effect only at a picture that starts a coded 
 
 ## Memory
 
-All accounting goes through the owner's sample size instead of `size_of::<u16>()`: `sample_bytes`, `continuation_capacity`, `qualify_capacities` in both modules, the band estimate of the loop filter, and the row allowance and job estimate of the scheduler. The picture samples of 8-bit video then take half the memory. The state of each block, 16 bytes for every 4x4 block, does not change.
+All accounting goes through the owner's sample size instead of `size_of::<u16>()`: `sample_bytes`, `continuation_capacity`, `qualify_capacities` in both modules, the band estimate of the loop filter, and the job estimate of the scheduler. The picture samples of 8-bit video then take half the memory. The state of each block, 16 bytes for every 4x4 block, does not change.
+
+The scheduler decodes a picture row by row, and so lets others overlap with it, only when the extra rows fit an allowance. The rows hold block state as well as samples, and that part does not shrink. Halving the allowance for 8-bit video would therefore refuse pictures that are decoded in rows today, for example some below 480 lines with 64x64 tree blocks. `row_allowance` counts the samples of the rows in 16 bits for both types, so the choice does not depend on the bit depth.
 
 The tag of `Planes` adds 8 bytes to `Frame` and to `RetainedPicture`. A finished picture never grows its block state, so `RetainedPicture` holds it as a boxed slice, which takes 8 bytes back. Removing `Scratch::output` takes 24 bytes from `Frame` and 2048 bytes from its heap. The fixed allowance of a decoder session falls from 634,224 to 634,208 bytes. The reported peak may not grow at either depth. Both are compared with the base commit.
 
@@ -98,6 +100,7 @@ The proof for each site stays the same, because it counts samples: an access cov
 - **Kernels.** Each scalar and AVX2 kernel runs on the same 8-bit block stored both ways and must give the same samples, padding and errors. The existing comparisons with the literal reference then cover both types. The existing fuzz targets make the same comparison, so no target is added. Small helpers without a type parameter are marked `#[inline]`: the generic kernels are compiled in the decoder crate, and without link-time optimization such helpers would otherwise stay calls into the kernel crate.
 - **Bounds.** The exact-extent and inaccessible-page tests run for `u8` and `u16`.
 - **Decoder.** A test-only switch stores 8-bit video in 16 bits. Generated streams with tiles, wavefronts, weighted prediction, PCM and lossless blocks are decoded both ways, and pictures, errors, counters and block state must match, at one and several threads.
+- **Row decoding.** Pictures of many heights are decoded with both sample types, and the same ones must be decoded in rows.
 - **Depth changes.** A generated stream changes from 8 to 10 bits and back, with pictures waiting for output at each change, a spare picture of the other storage, and row publication on and off. Its output must equal that of its parts decoded alone.
 - **Damaged streams.** Pictures and errors must equal those of the base commit at any thread count.
 - **Faults.** Planted faults in the new code must be caught: a wrong load or store width, a wrong prefetch step, a spare of the wrong storage, and a wrong sample size in the accounting.
