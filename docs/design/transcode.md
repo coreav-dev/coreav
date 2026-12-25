@@ -1656,17 +1656,21 @@ when a damaged or cut source stops it, while it is read, decoded or encoded:
 FFmpeg conceals a frame it cannot decode, reads a cut file as far as it goes,
 and writes the output. With a seek or an output limit, any other decoding or
 encoding failure is one too. An I/O error always fails, and without a seek or
-a limit so do a time limit reached and an encoder that fails. Stream copies,
-audio-only encodes, encodes to AVI or with FFV1, and lists of files fail on a
-damaged source. An output that is also an input is the usual usage error (exit
-status 2): FFmpeg would write over a source that it does not recognize through
-another name or a link.
+a limit so do a time limit reached and an encoder that fails. Encodes to AVI or
+with FFV1 and lists of files fail on a damaged source, and so do stream copies
+and audio-only encodes, except of some cut files (below). An output that is also
+an input is the usual usage error (exit status 2): FFmpeg would write over a
+source that it does not recognize through another name or a link.
 
 The streams the command would write decide which of these it is, as `-map` and
 the last codec option for each stream choose them. A cut file whose streams
 cannot be listed is taken to have one video and one audio stream. Their order
 is unknown, so the command is refused only if it would be with either one
-first: `-an -c:0 copy` fails, because stream 0 may be the audio.
+first: `-an -c:0 copy` fails, because stream 0 may be the audio. A cut file with
+only one of the two is taken to have both, so a copy or an audio-only encode of
+it can be refused too: `-c:v copy` of a file without audio, or
+`-c:a libmp3lame` of one without video. None of these commands can finish
+natively, and nothing is written before the refusal.
 
 An output `-frames:v N` (or `-vframes N`) or a `-t D` ends an MP4 encode
 early, where the pinned FFmpeg ends it:
