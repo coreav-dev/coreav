@@ -630,18 +630,22 @@ class PinnedOracle(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             work = pathlib.Path(tmp)
             args = ['-i', 'INPUT', '-c', 'copy', '-f', 'mpegts', 'OUTPUT']
-            # With a PES packet for each frame, FFmpeg states every time. The last
-            # frame has its own time either way, as the stream's duration needs.
+            # With this payload size, a frame that fills a transport packet has a PES
+            # packet and so a time of its own, and all of these are large enough. By
+            # default 11 of them share one, so with these counts the last has its own
+            # time either way, which the duration of the stream needs. The audio starts
+            # later, because FFmpeg states no clock before the first video packet.
             timed = args[:-1] + ['-pes_payload_size', '0', 'OUTPUT']
-            for gap, count, status in (('0', 34, ('verified', 'exact decoded output')),
-                                       ('between(t,0.08,0.15)', 30, ('failed', 'audio frame timing or count'))):
-                source = work / 'source.mp4'
-                code, _, err = decoded_output.invoke(
-                    [self.ffmpeg, '-nostdin', '-v', 'error', '-y', '-f', 'lavfi', '-i',
-                     'color=c=red:s=16x16:r=25:d=1', '-f', 'lavfi', '-i', 'sine=sample_rate=48000:duration=1',
-                     '-af', f"aselect='not({gap})'", '-frames:a', str(count), '-c:v', 'libx264', '-bf', '0', '-c:a', 'aac', '-b:a', '32k',
-                     str(source)], self.env)
-                self.assertEqual(code, 0, err)
+            for gap, count, status in (('0', 23, ('verified', 'exact decoded output')),
+                                       ('between(t,0.1,0.17)', 21, ('failed', 'audio frame timing or count'))):
+                encoded, source = work / 'encoded.mp4', work / 'source.mp4'
+                for argv in (['-f', 'lavfi', '-i', 'color=c=red:s=16x16:r=25:d=1', '-f', 'lavfi', '-i',
+                              'anoisesrc=r=32000:d=2:s=1', '-af', f"aselect='not({gap})'", '-c:v', 'libx264',
+                              '-bf', '0', '-c:a', 'aac', '-b:a', '55k', str(encoded)],
+                             ['-i', str(encoded), '-itsoffset', '0.1', '-i', str(encoded), '-map', '0:v', '-map',
+                              '1:a', '-c', 'copy', '-frames:a', str(count), str(source)]):
+                    code, _, err = decoded_output.invoke([self.ffmpeg, '-nostdin', '-v', 'error', '-y', *argv], self.env)
+                    self.assertEqual(code, 0, err)
                 with self.subTest(gap=gap):
                     self.assertEqual(self.copy_case(work, args, {'INPUT': source}, timed), status)
 
