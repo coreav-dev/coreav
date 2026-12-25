@@ -122,6 +122,12 @@ impl TileBlocks {
         let (rows, cols) = (rows.len(), cols.len());
         let len = rows.checked_mul(cols);
         let cdef_cols = cols.div_ceil(16);
+        // Room for a block at every position: only what is pushed is touched.
+        let mut infos = Vec::new();
+        infos
+            .try_reserve_exact(len.map_or(usize::MAX, |len| len.saturating_add(1)))
+            .map_err(|_| Error::Limit(LimitKind::Memory))?;
+        infos.push(UNDECODED);
         Ok(TileBlocks {
             first_row,
             first_col,
@@ -129,7 +135,7 @@ impl TileBlocks {
             cols,
             sub,
             mi: filled(len, 0)?,
-            infos: filled(Some(1), UNDECODED)?,
+            infos,
             uv_mode: filled(len, 0)?,
             inter_tx_size: filled(len, 0)?,
             cdef_cols,
@@ -173,8 +179,9 @@ impl TileBlocks {
     }
 
     /// Gives the 4x4 blocks of a `rows` by `cols` area that lie inside the
-    /// rectangle the mode info `info`, or `Error::Limit(LimitKind::Memory)`
-    /// when there is no memory for it.
+    /// rectangle the mode info `info`. `Error::Limit(LimitKind::Memory)` when
+    /// more blocks are set than the rectangle has positions, which no tile
+    /// does.
     pub(crate) fn set(
         &mut self,
         row: usize,
@@ -185,11 +192,7 @@ impl TileBlocks {
     ) -> Result<()> {
         let count = self.infos.len();
         if count == self.infos.capacity() {
-            // At most one for each 4x4 block, which the budget counts.
-            let left = (self.mi.len() + 1).saturating_sub(count).max(1);
-            self.infos
-                .try_reserve_exact(count.max(64).min(left))
-                .map_err(|_| Error::Limit(LimitKind::Memory))?;
+            return Err(Error::Limit(LimitKind::Memory));
         }
         self.infos.push(info);
         let area = self.area(self.first_row, self.first_col, row, col, rows, cols);
@@ -211,6 +214,7 @@ impl TileBlocks {
             for c in col..col + cols {
                 let mut info = *self.mi(r, c);
                 f(&mut info);
+                self.infos.reserve(1);
                 self.set(r, c, 1, 1, info).unwrap();
             }
         }
@@ -542,9 +546,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_block_gives_its_mode_info_to_the_positions_it_covers_in_the_tile() {
+        let mut t = TileBlocks::new(16..20, 32..38, (1, 1)).unwrap();
+        let info = |y_mode| ModeInfo {
+            y_mode,
+            ..Default::default()
+        };
+        t.set(16, 32, 2, 4, info(1)).unwrap();
+        t.set(18, 36, 8, 8, info(2)).unwrap();
+        let found: Vec<u8> = t.each_mi().map(|mi| mi.y_mode).collect();
+        let rows = [
+            [1, 1, 1, 1, 0, 0],
+            [1, 1, 1, 1, 0, 0],
+            [0, 0, 0, 0, 2, 2],
+            [0, 0, 0, 0, 2, 2],
+        ];
+        assert_eq!(found, rows.concat());
+        assert_eq!((t.mi(17, 35).y_mode, t.mi(19, 37).y_mode), (1, 2));
+        assert_eq!((t.mi(20, 37), t.mi(16, 31)), (&UNDECODED, &UNDECODED));
+        // One mode info for each position, then no more.
+        for _ in 2..4 * 6 {
+            t.set(16, 32, 1, 1, info(3)).unwrap();
+        }
+        let more = t.set(16, 32, 1, 1, info(4));
+        assert_eq!(more, Err(Error::Limit(LimitKind::Memory)));
+        assert_eq!((t.mi(16, 32).y_mode, t.mi(16, 33).y_mode), (3, 1));
+    }
+
+    #[test]
     fn the_budget_covers_the_arrays_of_a_frame() {
-        let mut t = TileBlocks::new(0..40, 0..70, (1, 1)).unwrap();
-        t.fill(0, 0, 40, 70, |_| {});
+        let t = TileBlocks::new(0..40, 0..70, (1, 1)).unwrap();
         let lf_tx_size: usize = t.lf_tx_size.iter().map(Vec::len).sum();
         let bytes = size_of_val(&t.mi[..])
             + (t.infos.capacity() - 1) * size_of::<ModeInfo>()
