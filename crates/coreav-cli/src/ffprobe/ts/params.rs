@@ -941,6 +941,14 @@ pub fn h264_picture(unit: &[u8], sps: &Sps) -> Option<Picture> {
     })
 }
 
+/// The sequence parameter set of the picture parameter set that the first
+/// slice of an access unit names (7.4.3, 7.4.2.2).
+pub fn h264_slice_sps(unit: &[u8]) -> Option<Sps> {
+    let units = annex_b(unit).into_iter().map(|(_, nal)| nal);
+    let head = PictureHead::new(units);
+    h264_sps(&rbsp(head.sequence(head.set(8, 0, head.pps_id()?)?)?))
+}
+
 /// The field order `ffprobe` reports for an H.264 stream whose sequence
 /// allows field coding, from the first picture of an access unit.
 pub fn h264_field_order(unit: &[u8], sps: &Sps) -> Option<&'static str> {
@@ -972,7 +980,7 @@ pub fn avc_field_order(record: &[u8], sample: &[u8], lone_fields: bool) -> Optio
     let of_record = crate::ffprobe::mkv::video::avcc_nals(record);
     let head = PictureHead::new(of_record.into_iter().chain(of_sample));
     let pps = head.set(8, 0, head.pps_id()?)?;
-    let sps = h264_sps(&rbsp(head.set(7, 24, nth_ue(pps, 0, 1)?)?))?;
+    let sps = h264_sps(&rbsp(head.sequence(pps)?))?;
     if sps.frame_mbs_only {
         return Some("progressive");
     }
@@ -1010,6 +1018,11 @@ impl<'a> PictureHead<'a> {
     fn set(&self, kind: u8, skip: u32, id: u32) -> Option<&'a [u8]> {
         let mut sets = self.before.iter().copied();
         sets.rfind(|nal| nal_type(nal) == Some(kind) && nth_ue(nal, skip, 0) == Some(id))
+    }
+
+    /// The sequence parameter set that a picture parameter set names.
+    fn sequence(&self, pps: &[u8]) -> Option<&'a [u8]> {
+        self.set(7, 24, nth_ue(pps, 0, 1)?)
     }
 
     /// The picture parameter set the first slice names.

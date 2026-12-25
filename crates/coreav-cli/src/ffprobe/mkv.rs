@@ -1386,7 +1386,7 @@ fn frame_rate(default_duration: u64) -> Option<String> {
 
 /// The fraction closest to `num / den` whose terms are at most `max`:
 /// continued fraction convergents, then the best semiconvergent.
-fn best_rational(num: u128, den: u128, max: u128) -> Option<(u128, u128)> {
+pub(super) fn best_rational(num: u128, den: u128, max: u128) -> Option<(u128, u128)> {
     if den == 0 {
         return None;
     }

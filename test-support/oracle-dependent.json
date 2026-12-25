@@ -347,6 +347,10 @@
   "crates/coreav-cli/tests/ffprobe_stdin.rs": [
     "structured_stdin_and_complete_pinned_replay"
   ],
+  "crates/coreav-cli/tests/ffprobe_ts_frame_rates.rs": [
+    "a_repeated_picture_and_an_unused_clock_leave_the_h264_rates_alone",
+    "h264_rates_follow_the_clock_and_the_times_as_the_pinned_ffmpeg_has_them"
+  ],
   "crates/coreav-cli/tests/frame_handoff.rs": [
     "shared_and_copied_handoffs_produce_identical_files"
   ],

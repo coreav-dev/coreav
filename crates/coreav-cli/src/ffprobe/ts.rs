@@ -58,6 +58,7 @@
 //!   ([`programs`]); DVB strings print as [`dvb_text`] has it.
 mod iso_8859;
 pub(super) mod params;
+mod rates;
 
 use super::model::{Unit, Value, s, time};
 use super::names;
@@ -530,9 +531,6 @@ struct Head {
     /// packet times, and the picture duration its sequence header gives.
     mpeg: MpegTimes,
     mpeg_ticks: Option<i64>,
-    /// How many ticks of its clock each of those units is shown for
-    /// ([`params::Picture::ticks`]), for an H.264 stream.
-    ticks: Vec<u32>,
     /// The clock of an H.264 stream, once its parameter sets were read.
     clock: Option<Clock>,
     /// The first field of a frame whose second is awaited.
@@ -876,10 +874,13 @@ fn configures(codec: Codec, data: &[u8]) -> bool {
     }
 }
 
-/// The first sequence parameter set of an H.264 access unit.
+/// The sequence parameter set that the first slice of an H.264 access unit
+/// names, or else the first.
 fn h264_sps(unit: &[u8]) -> Option<Sps> {
-    params::find_nal(unit, |nal| nal.first().is_some_and(|b| b & 0x1F == 7))
-        .and_then(|nal| params::h264_sps(&nal))
+    params::h264_slice_sps(unit).or_else(|| {
+        params::find_nal(unit, |nal| nal.first().is_some_and(|b| b & 0x1F == 7))
+            .and_then(|nal| params::h264_sps(&nal))
+    })
 }
 
 /// Reads the first access units of every stream, from the start of the
@@ -994,7 +995,6 @@ fn head<S: Source>(
                 }
             }
             if h.times.len() < HEAD_UNITS {
-                h.ticks.extend(ticks);
                 // MPEG video by its presentation times: a stream that
                 // states a decoding time for its first picture only (a
                 // capture of the corpus) shows its rate there, where
@@ -1099,10 +1099,6 @@ struct Facts {
     even: bool,
     /// How many access units the head saw.
     units: usize,
-    /// For an H.264 stream that states its clock: how many frames the
-    /// pictures the head saw are shown for, and how many pictures they
-    /// are ([`params::Picture::ticks`], two ticks a frame).
-    frames: Option<(u64, u64)>,
     /// For Blu-ray LPCM: what its first frame's header states.
     lpcm: Option<params::Lpcm>,
     /// For DTS: what its first access unit states.
@@ -1124,15 +1120,17 @@ impl Facts {
         let unit = head.unit.as_deref().unwrap_or_default();
         let mut facts = Facts {
             units: head.times.len(),
-            rate: picture_rate(&head.times),
             ..Facts::default()
         };
-        facts.even = facts.rate.is_some_and(|r| steps_evenly(&head.times, r));
-        if head.clock.is_some_and(|c| c.tick.is_some()) && !head.ticks.is_empty() {
-            let ticks: u64 = head.ticks.iter().map(|t| u64::from(*t)).sum();
-            let pictures = u64::try_from(head.ticks.len()).unwrap_or(u64::MAX);
-            facts.frames = Some((ticks, pictures.saturating_mul(2)));
-        }
+        let shown = match head.clock {
+            Some(_) => rates::shown(&head.times),
+            None => picture_rate(&head.times),
+        };
+        facts.even = shown.is_some_and(|r| steps_evenly(&head.times, r));
+        facts.rate = match head.clock {
+            Some(clock) => Some(shown.unwrap_or_else(|| rates::clock(clock.tick))),
+            None => shown,
+        };
         facts.reordered = head.order.reorder();
         // Reading from the end of a block, a plain AAC frame shows what
         // looks like SBR data now and then (one frame in twenty of a
@@ -2113,8 +2111,8 @@ fn lossless_bits(facts: &Facts) -> Option<u32> {
 }
 
 /// `r_frame_rate` and `avg_frame_rate` of a video stream: the picture rate
-/// its first pictures' times show ([`picture_rate`]); with a single
-/// picture, the clock its parameter sets state and no average.
+/// its first pictures' times show ([`picture_rate`]), or for H.264 those of
+/// [`rates`].
 ///
 /// A stream the head found nothing to configure has the base rate of the
 /// time base and no average, as `ffprobe` reports for a stream it could
@@ -2123,56 +2121,34 @@ fn frame_rates(st: &coreav_mpegts::Stream, facts: &Facts) -> (Value, Value) {
     if facts.unconfigured && matches!(st.codec, Codec::H264 | Codec::Hevc | Codec::Mpeg2Video) {
         return (s(format!("{TIMESCALE}/1")), s("0/0"));
     }
-    let Some((num, den)) = facts.rate else {
-        if facts.units <= 1 {
-            let tick = facts
-                .sps
-                .and_then(|sps| sps.vui.timing)
-                .filter(|_| st.codec == Codec::H264)
-                .and_then(|(units, scale)| rate(u64::from(scale), u64::from(units)));
-            return (tick.map_or(Value::Na, s), s("0/0"));
-        }
-        return (Value::Na, Value::Na);
-    };
-    let base = rate(num, den);
+    let base = facts.rate.and_then(|(num, den)| rate(num, den));
+    if let (Codec::H264, Some(sps)) = (st.codec, facts.sps) {
+        // Where the stream states no clock, or one too fast to give an average,
+        // it is the rate that the times show, when they step evenly, and none
+        // (`0/0`) otherwise (streams crafted with timestamps that step evenly,
+        // jitter by one tick, drift, or miss pictures; a capture of the corpus
+        // that misses some). A stream of two pictures has none.
+        let clock = sps.vui.timing.filter(|_| facts.units > 2);
+        let average = clock
+            .and_then(|(units, scale)| rates::average(units, scale))
+            .and_then(|(num, den)| rate(num, den))
+            .or_else(|| base.clone().filter(|_| facts.even && facts.units > 3));
+        return (
+            base.map_or(Value::Na, s),
+            s(average.unwrap_or_else(|| "0/0".to_owned())),
+        );
+    }
     // `ffprobe` reports twice the picture rate of MPEG-1 video as its
     // real base rate.
-    let real = if st.codec == Codec::Mpeg1Video {
-        rate(num.saturating_mul(2), den)
-    } else {
-        base.clone()
+    let real = match facts.rate {
+        Some((num, den)) if st.codec == Codec::Mpeg1Video => rate(num.saturating_mul(2), den),
+        _ => base.clone(),
     };
-    // A clock so fast that a picture lasts less than a 90 kHz tick times
-    // no picture (`ffprobe` lists no durations): the average is the rate
-    // the times show, when they step evenly, and none otherwise (streams
-    // crafted at 2 MHz with timestamps that step evenly, jitter by one
-    // tick, drift, or miss pictures; a capture of the corpus that misses
-    // some).
-    let fast_clock = facts
-        .sps
-        .filter(|sps| sps.vui.timing.is_some())
-        .is_some_and(|sps| Clock::of(sps).duration(2).is_none());
-    let avg = if st.codec == Codec::H264 && facts.sps.is_some() {
-        // The average counts frames, not pictures: two fields make one,
-        // and a picture whose timing message repeats it counts for as
-        // many frames as it is shown for. A stream that states no clock
-        // has none (`0/0`), whatever its timestamps show.
-        match facts.frames {
-            Some(_) if fast_clock => Some(if facts.even {
-                base.clone().unwrap_or_else(|| "0/0".to_owned())
-            } else {
-                "0/0".to_owned()
-            }),
-            Some((ticks, halves)) => num
-                .checked_mul(ticks)
-                .zip(den.checked_mul(halves))
-                .and_then(|(n, d)| rate(n, d)),
-            None => Some("0/0".to_owned()),
-        }
-    } else {
-        base
+    let average = match base {
+        None if facts.units <= 1 => Some("0/0".to_owned()),
+        average => average,
     };
-    (real.map_or(Value::Na, s), avg.map_or(Value::Na, s))
+    (real.map_or(Value::Na, s), average.map_or(Value::Na, s))
 }
 
 fn packet_size(size: PacketSize) -> u16 {

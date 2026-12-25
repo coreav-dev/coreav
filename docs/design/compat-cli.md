@@ -2276,9 +2276,31 @@ on crafted files and the development set:
 - H.264 `extradata` is every SPS and PPS from the first SPS to the first
   slice after it, across access units. Rejected: the first access unit's
   only, which halved it on streams that repeat their sets.
-- An H.264 stream whose VUI clock cannot time one picture (a picture lasts
-  under one tick) has `avg_frame_rate` 0/0 unless the first 64 units step
-  evenly, within one tick; then it is `r_frame_rate`.
+- The `avg_frame_rate` of H.264 comes from the VUI clock, not from the
+  timestamps or from how often timing messages repeat a picture. A frame
+  lasts two ticks of the clock, taken both exactly and in whole 90 kHz ticks,
+  rounded down. The rate is the standard one nearest to either, when within
+  1/100 of it, and otherwise that of the whole ticks, with terms of at most
+  60,000 (streams crafted with 700 clocks). The standard rates are the
+  twelfths up to 30, the whole numbers up to 60, 80, 120, 240, and 12, 15,
+  24, 30, 48 and 60 times 1000/1001. The clock is that of the sequence
+  parameter set that the first slice names.
+- An H.264 stream without a clock, or with one of 1,000 frames a second or
+  more, has the `avg_frame_rate` 0/0 unless four pictures or more step evenly,
+  within one tick, at the rate that their times show; then it is that rate. A
+  stream of one or two pictures has 0/0 whatever its clock.
+- The `r_frame_rate` of H.264 is the common step of the first 64 pictures'
+  times, when there are at least 17 and fewer than 500 of the steps fit in a
+  second. Otherwise it is the standard rate that three times or more stray
+  least from, by a variance under 0.01 pictures, if the shortest gap is at
+  least half a picture. Otherwise it is one over the clock's tick, or 90000/1
+  where there is no clock or its ticks are shorter than 1/90000 second
+  (streams crafted with 1,000 patterns of times).
+- Rejected for both rates: the closest common rate to the mean step, which
+  gave no rate for uneven times, and an average that counts a picture as often
+  as its timing message shows it. Below about 20 pictures `ffprobe` lets such
+  messages lower the average, by a rule that was not found; CoreAV prints the
+  clock's rate.
 - Opus channel layouts follow the Vorbis order (RFC 7845 5.1.1.2), and an
   ISO 639 `audio_type` 3 sets the `visual_impaired` and `descriptions`
   dispositions.
@@ -2370,8 +2392,8 @@ by half a frame is not used, since no measured file needs it.
 `amve` ambient viewing environment of MP4 video, and other values only
 decoding shows;
 TrueHD's sample format and DTS-HD profiles in Matroska; `r_frame_rate` where
-`ffprobe` guesses from irregular timing; and the packet times of MP4 edit
-lists `ffprobe` rewrites (`KD-EDIT-*` of `docs/known-divergences.md`
+`ffprobe` guesses from irregular timing, except for H.264 in MPEG-TS; and
+the packet times of MP4 edit lists `ffprobe` rewrites (`KD-EDIT-*` of `docs/known-divergences.md`
 describe the same differences for the packet oracle). Each key's agreement
 is measured below.
 
