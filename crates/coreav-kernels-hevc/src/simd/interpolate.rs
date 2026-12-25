@@ -70,16 +70,6 @@ impl<'a, S: Sample> Source<'a, S> {
         self.data.as_ptr().wrapping_add(y * self.stride + x)
     }
 
-    /// A row on its own.
-    #[inline]
-    fn row(self, y: usize) -> Self {
-        Self {
-            data: self.data.get(y * self.stride..).unwrap_or(&[]),
-            rows: 1,
-            ..self
-        }
-    }
-
     #[inline]
     fn iter(self) -> impl Iterator<Item = &'a [S]> {
         self.data
@@ -278,17 +268,6 @@ impl<E> Out<E> {
 }
 
 impl<E: Element> Out<E> {
-    /// A row on its own.
-    #[inline]
-    fn row(self, y: usize) -> Self {
-        Self {
-            data: self.at(y, 0),
-            height: 1,
-            first: self.first.wrapping_add(y * self.first_stride),
-            ..self
-        }
-    }
-
     /// Asks for the cache lines of the output before the filter writes them.
     #[inline(always)]
     fn prefetch(self) {
@@ -476,11 +455,7 @@ unsafe fn store_wide<const W: usize>(at: *mut i32, low: __m256i, high: __m256i) 
 unsafe fn block<S: Sample, E: Element>(source: Source<'_, S>, [x, y]: [&[i32]; 2], out: Out<E>) {
     let narrow = S::BITS == 8 || out.depth.bits() == 8;
     match (x.len().max(y.len()), narrow) {
-        (0, _) => {
-            for row in 0..out.height {
-                unsafe { filter::<S, E, 0, false>(source.row(row), [x, y], out.row(row)) };
-            }
-        }
+        (0, _) => unsafe { copy(source, out) },
         (4, false) => unsafe { filter::<S, E, 4, false>(source, [x, y], out) },
         (4, true) => unsafe { filter::<S, E, 4, true>(source, [x, y], out) },
         (_, false) => unsafe { filter::<S, E, 8, false>(source, [x, y], out) },
@@ -526,9 +501,6 @@ unsafe fn column<S: Sample, E: Element, const W: usize, const N: usize, const NA
     out: Out<E>,
     x: usize,
 ) {
-    if N == 0 {
-        return unsafe { copy::<S, E, W>(source, out, x) };
-    }
     match filters {
         [Some(x_filter), Some(y_filter)] => unsafe {
             both::<S, E, W, N, NARROW>(source, [x_filter, y_filter], out, x);
@@ -541,21 +513,103 @@ unsafe fn column<S: Sample, E: Element, const W: usize, const N: usize, const NA
     }
 }
 
-/// Uses samples as they are, or as predictors.
+/// Uses samples as they are, or as predictors, one row after the other.
+#[target_feature(enable = "avx2")]
+unsafe fn copy<S: Sample, E: Element>(source: Source<'_, S>, out: Out<E>) {
+    if matches!(E::KIND, Kind::Samples) {
+        return unsafe { copy_samples(source, out) };
+    }
+    for y in 0..out.height {
+        let mut x = 0;
+        while x + 16 <= out.width {
+            unsafe { copy_part::<S, E, 16>(source, out, y, x) };
+            x += 16;
+        }
+        if out.width & 8 != 0 {
+            unsafe { copy_part::<S, E, 8>(source, out, y, x) };
+            x += 8;
+        }
+        if out.width & 4 != 0 {
+            unsafe { copy_part::<S, E, 4>(source, out, y, x) };
+            x += 4;
+        }
+        if out.width & 2 != 0 {
+            unsafe { copy_part::<S, E, 2>(source, out, y, x) };
+            x += 2;
+        }
+        if out.width & 1 != 0 {
+            unsafe { copy_part::<S, E, 1>(source, out, y, x) };
+        }
+    }
+}
+
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn copy<S: Sample, E: Element, const W: usize>(
+unsafe fn copy_part<S: Sample, E: Element, const W: usize>(
     source: Source<'_, S>,
     out: Out<E>,
+    y: usize,
     x: usize,
 ) {
     let count = _mm_cvtsi32_si128(i32::from(out.shift()));
-    for y in 0..out.height {
-        let samples = unsafe { load::<S, W>(source.at(y, x)) };
-        match E::KIND {
-            Kind::Samples => unsafe { store::<E::Stored, W>(out.at(y, x).cast(), samples) },
-            _ => unsafe { out.words::<W>(y, x, _mm256_sll_epi16(samples, count)) },
+    let samples = unsafe { load::<S, W>(source.at(y, x)) };
+    unsafe { out.words::<W>(y, x, _mm256_sll_epi16(samples, count)) };
+}
+
+/// Copies rows of samples. The last part of a row overlaps the part before it.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn copy_samples<S: Sample, E: Element>(source: Source<'_, S>, out: Out<E>) {
+    let bytes = out.width * size_of::<S>();
+    let rows = (0..out.height).map(|y| {
+        let from: *const u8 = source.at(y, 0).cast();
+        let to: *mut u8 = out.at(y, 0).cast();
+        (from, to)
+    });
+    if bytes >= 32 {
+        for (from, to) in rows {
+            let mut x = 0;
+            while x < bytes {
+                let at = x.min(bytes - 32);
+                unsafe {
+                    let part = _mm256_loadu_si256(from.wrapping_add(at).cast());
+                    _mm256_storeu_si256(to.wrapping_add(at).cast(), part);
+                }
+                x += 32;
+            }
         }
+    } else if bytes >= 16 {
+        for (from, to) in rows {
+            unsafe { copy_ends::<__m128i>(from, to, bytes) };
+        }
+    } else if bytes >= 8 {
+        for (from, to) in rows {
+            unsafe { copy_ends::<u64>(from, to, bytes) };
+        }
+    } else if bytes >= 4 {
+        for (from, to) in rows {
+            unsafe { copy_ends::<u32>(from, to, bytes) };
+        }
+    } else if bytes >= 2 {
+        for (from, to) in rows {
+            unsafe { copy_ends::<u16>(from, to, bytes) };
+        }
+    } else {
+        for (from, to) in rows {
+            unsafe { copy_ends::<u8>(from, to, bytes) };
+        }
+    }
+}
+
+/// Copies `bytes` bytes, at least one `T` and at most two, as the first and the last `T`.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn copy_ends<T: Copy>(from: *const u8, to: *mut u8, bytes: usize) {
+    let last = bytes - size_of::<T>();
+    unsafe {
+        let ends: [T; 2] = [0, last].map(|at| from.wrapping_add(at).cast::<T>().read_unaligned());
+        to.cast::<T>().write_unaligned(ends[0]);
+        to.wrapping_add(last).cast::<T>().write_unaligned(ends[1]);
     }
 }
 
