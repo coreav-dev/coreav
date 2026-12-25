@@ -102,7 +102,10 @@ pub fn write_output<R: Source, W: Write>(
         .min()
         .unwrap_or(0);
     let (num, den) = (options.time_base.num, i128::from(options.time_base.den));
-    let ticks = |ticks: i64| milliseconds(i128::from(ticks) * num, den);
+    let ticks = |ticks: i64| {
+        let ticks = i128::from(ticks).checked_mul(num).ok_or_else(overflow)?;
+        milliseconds(ticks, den)
+    };
     let since = |time: i64| ticks(time.checked_sub(origin).ok_or_else(overflow)?);
     let mut offset = 0u64;
     let mut pictures = Vec::with_capacity(video.samples.len());
@@ -313,8 +316,9 @@ fn composition(packet: &Packet) -> Result<i32, ExtractError> {
 fn milliseconds(ticks: i128, rate: i128) -> Result<i64, ExtractError> {
     let rate = Some(rate).filter(|rate| *rate > 0).ok_or_else(overflow)?;
     let thousand = ticks.checked_mul(1000).ok_or_else(overflow)?;
-    let nearest = (thousand.abs() + rate / 2) / rate;
-    i64::try_from(nearest * thousand.signum()).map_err(|_| overflow())
+    let (size, rate) = (thousand.unsigned_abs(), rate.unsigned_abs());
+    let nearest = i64::try_from((size + rate / 2) / rate).map_err(|_| overflow())?;
+    Ok(if thousand < 0 { -nearest } else { nearest })
 }
 
 fn seconds(end: i64, first: i64) -> Result<f64, ExtractError> {
@@ -426,6 +430,15 @@ mod tests {
         samples: &[(i64, i64, u32)],
         tags: &[(&str, &str)],
     ) -> (Result<Summary, ExtractError>, Vec<u8>) {
+        write_at(Rational::new(1, rate).unwrap(), samples, 1, tags)
+    }
+
+    fn write_at(
+        time_base: Rational,
+        samples: &[(i64, i64, u32)],
+        last_duration: u32,
+        tags: &[(&str, &str)],
+    ) -> (Result<Summary, ExtractError>, Vec<u8>) {
         let entry = crate::mux::avc1_sample_entry(16, 32, &AVC, None, None).unwrap();
         let bytes = samples.iter().map(|s| u64::from(s.2)).sum();
         let samples: Vec<_> = samples
@@ -441,7 +454,7 @@ mod tests {
             )
             .collect();
         let options = Options {
-            time_base: Rational::new(1, rate).unwrap(),
+            time_base,
             frame_rate: (25, 1),
             video_bit_rate: 200_000,
             audio_bit_rate: 0,
@@ -457,7 +470,7 @@ mod tests {
                 width: 16 << 16,
                 height: 32 << 16,
                 samples: &samples,
-                last_duration: 1,
+                last_duration,
                 own_timeline: None,
                 data: Sevens(bytes),
             }),
@@ -518,6 +531,17 @@ mod tests {
         // is shown at 30,000,002.4 ms.
         let second = [0xc9, 0xc3, 0x81, 1, 0, 0, 0, 0x27, 1, 0, 0, 1, 7];
         assert!(bytes.windows(second.len()).any(|bytes| bytes == second));
+    }
+
+    #[test]
+    fn a_time_base_too_large_for_the_arithmetic_is_refused() {
+        // Four ticks of the first are 2^128, and one of the second passes
+        // 2^127 only when half the rate is added.
+        for (num, den, ticks) in [(1 << 126, 1, 4), (i128::MAX / 1000, 65_537, 1)] {
+            let samples = [(0, 0, 1), (i64::from(ticks), i64::from(ticks), 1)];
+            let (result, bytes) = write_at(Rational { num, den }, &samples, ticks, &[]);
+            assert!(result.is_err() && bytes.is_empty(), "{num}/{den}");
+        }
     }
 
     #[test]

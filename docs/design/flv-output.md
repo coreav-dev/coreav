@@ -74,7 +74,9 @@ outside can see that the reading was not paced. One difference can be seen:
 that was there before is still there unchanged. FFmpeg leaves the part it has
 written. For this the output has no name in the file system while the command
 waits (`output::to_file_at`), so that no signal can leave a temporary file
-behind.
+behind until then. Afterwards it is copied to a temporary file beside the output
+and moved into place, as for every command, and a kill in that short time can
+leave the temporary file.
 
 `-re` is taken for an encode of one MP4 or MOV file with libx264 to an MP4,
 Matroska or FLV file, without `-ss`, `-t` or `-frames:v`. Matroska states no

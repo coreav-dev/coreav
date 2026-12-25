@@ -269,6 +269,10 @@ fn other_flv_and_realtime_commands_are_refused() {
         (&["-c", "copy"][..], "out.mp4"),
         (&["-vn", "-c:a", "aac"], "out.m4a"),
         (&["-c:v", "libx264", "-an", "-t", "0.5"], "out.mp4"),
+        (
+            &["-c:v", "libx264", "-c:v", "copy", "-c:a", "aac"],
+            "out.mp4",
+        ),
     ] {
         refused(&["-re", "-i", &plain], options, output);
     }

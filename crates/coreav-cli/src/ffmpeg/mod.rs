@@ -722,6 +722,7 @@ fn plan_and_write(
     let copies_video = true;
     #[cfg(feature = "transcode")]
     if copies_video
+        && !command.realtime
         && list.is_none()
         && capture.is_none()
         && image_capture.is_none()
