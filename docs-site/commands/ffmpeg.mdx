@@ -128,7 +128,7 @@ Source dispositions other than the default one, tag names that end in a language
 
 ### Large source tags
 
-An encode of audio alone to Ogg, MP3, WebM or Matroska keeps source tags over 1 MiB, such as long lyrics or a transcript. Together they can take 16 MiB. A Matroska file usually stores all its tags in one element, and then the limit applies to all of them once they pass 1 MiB. Ogg and MP3 output leaves out tags past the limit; WebM and Matroska output is not native for such a source. Matroska titles share the limit, and a file with a title past it fails in all four outputs. Cover pictures do not count.
+An encode of audio alone to Ogg, MP3, WebM or Matroska keeps source tags over 1 MiB, such as long lyrics or a transcript. Together they can take 16 MiB. A Matroska file usually stores all its tags in one element, and then the limit applies to all of them once they pass 1 MiB. Ogg and MP3 output leaves out tags past the limit; WebM and Matroska output is not native for such a source. Matroska titles share the limit, and no output is native for a file with a title past it. Cover pictures do not count.
 
 ### MP3 output
 

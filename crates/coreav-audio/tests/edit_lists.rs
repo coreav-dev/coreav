@@ -478,8 +478,16 @@ fn the_last_packet_can_end_where_its_duration_does() {
             assert_eq!(trimmed(&file, threads), expected, "{last}, {threads}");
         }
     }
-    for (edits, expected) in [((250, 0), 10_668), ((200, 100), 8_820)] {
-        let file = with_last_duration(&mp3_mp4(clock, &[1; 10], Some(&[edits])), 300);
+    for (edits, expected) in [
+        (&[(250, 0)][..], 10_668),
+        (&[(200, 100)], 8_820),
+        // They start 1 and 1,300 samples before the declared end.
+        (&[(1000, 10_667)], 1),
+        (&[(1000, 9_368)], 1_300),
+        // The second edit starts after the declared end.
+        (&[(50, 0), (1000, 10_768)], 2_205),
+    ] {
+        let file = with_last_duration(&mp3_mp4(clock, &[1; 10], Some(edits)), 300);
         assert_eq!(trimmed(&file, 1), expected, "{edits:?}");
     }
     // 1,152 samples are 576 ticks at 22,050 a second, so 575 are two samples

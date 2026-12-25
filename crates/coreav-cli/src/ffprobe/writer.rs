@@ -417,6 +417,7 @@ impl Writer {
                                     out.push(b);
                                 }
                                 b'\n' => out.extend(b"\\n"),
+                                b'\r' => out.extend(b"\\r"),
                                 _ => out.push(b),
                             }
                         }
@@ -803,6 +804,7 @@ mod tests {
                 "\"500 byte\"",
             ),
             (Shown::Str("a\"$"), plain, "\"a\\\"$\"", "\"a\\\"\\$\""),
+            (Shown::Str("a\r\nb"), plain, "\"a\\r\\nb\"", "\"a\\r\\nb\""),
         ] {
             assert_eq!(printed(json(), style, value), format!("\"key\": {in_json}"));
             assert_eq!(

@@ -20,6 +20,8 @@ A command line outside what it implements, such as `-show_data`, or frames of a 
 
 Local input names may use FFmpeg's `file:PATH` syntax. Standalone MP3, FLAC and WAV inputs go to the fallback because CoreAV does not read those containers yet. A command without any `-show_*` section also uses the fallback to reproduce FFmpeg's default summary on standard error. Ask for `-show_format -show_streams` to get a native report.
 
+Tags over 1 MiB, such as long lyrics or a transcript, are printed whole. CoreAV stores up to 16 MiB of them for a file, counting the container's own bytes around the text. When they take more, a Matroska file is printed without any of its tags over 1 MiB, and there is no message. An MP4 file goes to the fallback when you ask for all its tags. If you ask only for some of them, the ones over 1 MiB are left out. The same applies to an MP4 file with a long tag where a tag has several values, is not valid UTF-8, or has a name or format that CoreAV does not read as FFmpeg does. A Matroska file goes to the fallback if a title does not fit, or is over 1 MiB in a file with text that is not valid UTF-8.
+
 Input `-`, `pipe:` and `pipe:0` read an MP4 file from standard input:
 
 ```sh

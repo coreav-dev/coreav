@@ -112,6 +112,9 @@ pub struct IsoMeta {
     pub names_supported: bool,
     /// Every tag was read, whether or not every cover picture was.
     pub tags_complete: bool,
+    /// Where a tag was over [`Limits::max_box_bytes`] and read, whether each
+    /// tag was set once, by an item that `ffprobe` reads alike.
+    pub long_tags_plain: Option<bool>,
 }
 
 /// One stream's metadata.
@@ -257,6 +260,7 @@ pub fn read<S: Source>(movie: &Movie, source: &mut S, limits: &Limits) -> Result
         .collect();
     let mut names_supported = true;
     let mut repeated = false;
+    let mut set_once = true;
     let mut all_streams = Vec::with_capacity(meta.tracks.len());
     for (index, track) in meta.tracks.iter().enumerate() {
         let kept = movie.tracks.iter().find(|t| t.stream_index == index);
@@ -276,6 +280,7 @@ pub fn read<S: Source>(movie: &Movie, source: &mut S, limits: &Limits) -> Result
             &mut names_supported,
         );
         summary_complete &= !tags.incomplete;
+        set_once &= !tags.incomplete;
         repeated |= tags.incomplete && items.iter().any(|(_, item)| sets_text(item));
         all_streams.push(StreamMeta {
             tags: tags.entries,
@@ -297,12 +302,20 @@ pub fn read<S: Source>(movie: &Movie, source: &mut S, limits: &Limits) -> Result
     }
     let format = format_tags(&meta, &timecodes, &mut names_supported);
     summary_complete &= !format.incomplete && names_supported;
+    set_once &= !format.incomplete;
+    let has_long = limits.max_large_tag_bytes > 0
+        && meta.items.iter().any(|item| {
+            matches!(&item.value, ItemValue::ListItem { data, .. }
+                if data.iter().any(|data| data.value.len() as u64 + 8 > limits.max_box_bytes))
+        });
     let mut out = IsoMeta {
         names_supported: meta.complete && names_supported,
         tags_complete: meta.complete_but_covers
             && names_supported
             && !repeated
             && !meta.items.iter().any(joined),
+        long_tags_plain: has_long
+            .then(|| set_once && meta.complete_but_covers && meta.items.iter().all(is_plain)),
         stream_group_count: stream_group_count(&meta),
         covers: covers(&meta),
         format_tags: format.entries,
@@ -769,6 +782,39 @@ fn sets_text(item: &Item) -> bool {
         item_tags(&mut tags, item, &mut true);
     }
     !tags.entries.is_empty()
+}
+
+/// Whether `ffprobe` is known to read `item` as [`item_tags`] does: one value
+/// of the kind its key has.
+fn is_plain(item: &Item) -> bool {
+    let ItemValue::ListItem { key, data, .. } = &item.value else {
+        return true;
+    };
+    let (parse, adjacent) = match key {
+        ListKey::Atom(kind) => match atom(*kind) {
+            Some((_, parse)) => (parse, true),
+            // `ffprobe` reads these two.
+            None => return !matches!(&kind.0, b"loci" | b"name"),
+        },
+        ListKey::Key { .. } => (Parse::Text, true),
+        ListKey::Free { mean, name } => {
+            if mean.is_none() || name.is_none() {
+                return false;
+            }
+            (Parse::Text, false)
+        }
+    };
+    let [data] = &data[..] else {
+        return false;
+    };
+    let whole = match parse {
+        Parse::Text | Parse::Raw => data.type_indicator == 1,
+        Parse::Byte => !data.value.is_empty(),
+        Parse::Genre => data.value.len() >= 2,
+        Parse::FourthByte => data.value.len() >= 4,
+        Parse::Index => data.value.len() >= 6,
+    };
+    whole && (data.adjacent || !adjacent)
 }
 
 /// Whether `item` sets a tag of several values, joined as `ffprobe` does.

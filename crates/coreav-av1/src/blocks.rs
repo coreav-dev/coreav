@@ -575,6 +575,27 @@ mod tests {
         assert_eq!((t.mi(16, 32).y_mode, t.mi(16, 33).y_mode), (3, 1));
     }
 
+    /// A tile of more blocks than 16 bits count.
+    #[test]
+    fn every_block_of_a_large_tile_keeps_its_own_mode_info() {
+        let (rows, cols) = (272, 256);
+        let mut t = TileBlocks::new(0..rows, 0..cols, (1, 1)).unwrap();
+        let info = |row: usize, col: usize| ModeInfo {
+            mv: [[row as i16, col as i16], [0; 2]],
+            ..Default::default()
+        };
+        for row in 0..rows {
+            for col in 0..cols {
+                t.set(row, col, 1, 1, info(row, col)).unwrap();
+            }
+        }
+        for row in 0..rows {
+            for col in 0..cols {
+                assert_eq!(*t.mi(row, col), info(row, col));
+            }
+        }
+    }
+
     #[test]
     fn the_budget_covers_the_arrays_of_a_frame() {
         let t = TileBlocks::new(0..40, 0..70, (1, 1)).unwrap();
