@@ -679,12 +679,12 @@ fn plan_and_write(
         std::fs::metadata(path).map_err(io)?;
     }
     // A pipe can be read once, and the fallback has to read it.
-    if !command.more_inputs.is_empty()
+    if command.stored.is_none()
         && std::iter::once(input.as_path())
             .chain(command.more_inputs.iter().map(Path::new))
             .any(|path| !path.is_file())
     {
-        return Err(Refusal::not_native("several inputs that are not all regular files").into());
+        return Err(Refusal::not_native("an input that is not a regular file").into());
     }
     let probed = list.as_ref().and_then(|l| l.first()).unwrap_or(&input);
     let mut file = if list.is_some() {
@@ -741,12 +741,22 @@ fn plan_and_write(
     let Some(report) = reports.first() else {
         return Err(Refusal::not_native("a command without an input").into());
     };
-    let (job, corrected) = plan_admitted(std::slice::from_ref(report), |reports| {
+    let (mut job, corrected) = plan_admitted(std::slice::from_ref(report), |reports| {
         let report = reports.first().unwrap_or(report);
         plan(&command, report, list.clone())
     })?;
     if (command.realtime || command.muxer == Muxer::Flv) && !matches!(job, Job::Transcode(_)) {
         return Err(Refusal::not_native("-re or FLV output without a video encode").into());
+    }
+    if let Job::Transcode(job) = &mut job
+        && command.realtime
+    {
+        let mut packets =
+            crate::ffprobe::probe(&mut file, size, &name, force).map_err(probe_failure)?;
+        let time = read_time(&mut packets, job).map_err(probe_failure)?;
+        job.pace = Some(time.ok_or_else(|| {
+            Refusal::not_native("-re with a stream whose packets state no decode time")
+        })?);
     }
     #[cfg(feature = "native-h264-encoder")]
     if native.is_some() && !matches!(job, Job::Transcode(_)) {
@@ -1571,28 +1581,35 @@ fn flv_tags(
     Ok(tags)
 }
 
-/// How long `ffmpeg -re` takes to read `output`: until the last packet of the
-/// stream that ends first is due, less the half second it reads at once.
-fn read_time(report: &Report, output: &[(usize, &Stream)]) -> Option<std::time::Duration> {
-    let start = micros(report, "start_time")?;
-    let mut last = Vec::with_capacity(output.len());
-    for (_, stream) in output {
-        let end = entry_micros(&stream.entries, "start_time")?
-            .checked_add(entry_micros(&stream.entries, "duration")?)?;
-        let after = match stream.kind {
-            // The frame itself, and those decoded ahead of it.
-            StreamKind::Video => {
-                let (num, den) = stream.r_frame_rate()?;
-                let frames = 1 + i128::from(int(stream, "has_b_frames"));
-                frames.checked_mul(i128::from(den).checked_mul(1_000_000)?)? / i128::from(num)
-            }
-            _ => 0,
-        };
-        last.push(end.checked_sub(after)?);
-    }
-    let read = last.into_iter().min()?.checked_sub(start)?;
-    let micros = u64::try_from(read.saturating_sub(500_000).max(0)).ok()?;
-    Some(std::time::Duration::from_micros(micros))
+/// How long `ffmpeg -re` takes to read the streams of `job`: until the last
+/// packet of the one that ends first is due, less the half second it reads at
+/// once. `None` when a time is not known.
+fn read_time(
+    probed: &mut crate::ffprobe::Probed<'_>,
+    job: &TranscodeJob,
+) -> Result<Option<std::time::Duration>, Failure> {
+    let streams: Vec<usize> = job.audio.iter().copied().chain([job.video]).collect();
+    let mut last = vec![None; streams.len()];
+    probed.packets.visit(&[], &mut |packet| {
+        if let Some(at) = streams.iter().position(|stream| *stream == packet.stream)
+            && let Some(slot) = last.get_mut(at)
+        {
+            *slot = packet.dts.max(*slot);
+        }
+        Ok(true)
+    })?;
+    let read = || {
+        let mut ends = Vec::with_capacity(streams.len());
+        for (stream, dts) in streams.iter().zip(last) {
+            let (num, den) = *probed.report.time_bases.get(*stream)?;
+            let ticks = i128::from(dts?).checked_mul(i128::from(num))?;
+            ends.push(ticks.checked_mul(1_000_000)?.checked_div(i128::from(den))?);
+        }
+        let start = micros(&probed.report, "start_time")?;
+        let read = ends.into_iter().min()?.checked_sub(start)?;
+        u64::try_from(read.saturating_sub(500_000).max(0)).ok()
+    };
+    Ok(read().map(std::time::Duration::from_micros))
 }
 
 /// The job of a command that encodes: one video stream with libx264, the
@@ -1795,17 +1812,11 @@ fn transcode_job(
             flv_tags(command, report, container, &others, audio_encoder)
         })
         .transpose()?;
-    let pace = match command.realtime {
-        false => None,
-        true if trims || command.frames.limit.is_some() => {
-            return Err(Refusal::not_native(
-                "-re with a seek, frame limit or time limit",
-            ));
-        }
-        true => Some(read_time(report, output).ok_or_else(|| {
-            Refusal::not_native("-re with a stream whose length ffprobe does not state")
-        })?),
-    };
+    if command.realtime && (trims || command.frames.limit.is_some()) {
+        return Err(Refusal::not_native(
+            "-re with a seek, frame limit or time limit",
+        ));
+    }
     let selected: Vec<usize> = output.iter().map(|(i, _)| *i).collect();
     Ok(Job::Transcode(TranscodeJob {
         video: *video,
@@ -1817,7 +1828,7 @@ fn transcode_job(
             .any(|(i, s)| i == video && int(s, "has_b_frames") > 0),
         left_out_covers: left_out_covers(report, &selected),
         flv_tags,
-        pace,
+        pace: None,
     }))
 }
 

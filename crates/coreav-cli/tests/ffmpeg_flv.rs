@@ -326,6 +326,71 @@ fn other_flv_and_realtime_commands_are_refused() {
     );
 }
 
+/// A pipe is refused before it is opened, which waits for a writer, so that
+/// the fallback can read it.
+#[test]
+fn a_named_pipe_is_left_to_the_fallback() {
+    let files = Files::new("fifo");
+    let pipe = files.path("in.fifo");
+    let made = Command::new("mkfifo").arg(&pipe).status().unwrap();
+    assert!(made.success());
+    let encode = ["-c:v", "libx264", "-an"];
+    for (input, options, output) in [
+        (&[][..], &encode[..], "out.flv"),
+        (&["-re"], &encode, "out.mp4"),
+        (&[], &encode, "out.mp4"),
+        (&[], &["-c", "copy"], "out.mp4"),
+    ] {
+        let output = files.path(output);
+        let args = [input, &["-i", &pipe], options, &[&output]].concat();
+        let mut child = coreav(&args).spawn().unwrap();
+        let start = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status.code();
+            }
+            if start.elapsed() > Duration::from_secs(20) {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(status, Some(4), "{args:?}");
+        assert!(!Path::new(&output).exists(), "{args:?}");
+    }
+}
+
+/// The wait ends when the last packet of the stream that ends first is due,
+/// less the half second that is read at once: not at the end of its frame,
+/// and not with the longer stream.
+#[test]
+fn realtime_input_waits_for_the_last_packet_of_the_shorter_stream() {
+    let files = Files::new("held");
+    let plain = files.make("plain.mp4", "25", ["1.2", "3"], &["-bf", "0"]);
+    let held = files.path("held.mp4");
+    let last = "setts=duration=if(eq(N\\,29)\\,38400\\,DURATION)";
+    let copy = ["-map", "0:v", "-c", "copy", "-bsf:v", last];
+    let clock = ["-video_track_timescale", "12800", &held];
+    oracle(&[&["-i", &plain][..], &copy, &clock].concat());
+    let output = files.path("out.mp4");
+    // The last frame is due at 1.16 s in both.
+    let due = Duration::from_millis(660);
+    for (source, audio) in [(&held, &["-an"][..]), (&plain, &["-c:a", "aac"])] {
+        let args = ["-re", "-i", source, "-c:v", "libx264"];
+        let args = [&args[..], audio, &[&output]].concat();
+        // A busy machine may need longer once, but not every time.
+        let quick = (0..5).any(|_| {
+            let start = Instant::now();
+            native(&args);
+            let took = start.elapsed();
+            assert!(took >= due, "{args:?}: {took:?}");
+            took < due + Duration::from_millis(400)
+        });
+        assert!(quick, "{args:?}");
+    }
+}
+
 #[test]
 fn realtime_input_takes_its_time_and_leaves_nothing_when_stopped() {
     let files = Files::new("realtime");

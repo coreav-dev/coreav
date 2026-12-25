@@ -64,8 +64,8 @@ These commands go to the fallback, and nothing is written:
 `-re` does not change what FFmpeg writes, only when. FFmpeg reads the first half
 second at once and each later packet when it is due, and the encode ends with
 the stream that ends first. CoreAV encodes at full speed and then waits until
-FFmpeg would have read the last packet of that stream
-(`ffmpeg::read_time`), before the output gets its name. The time limits of the
+FFmpeg would have read the last packet of that stream, at its decode time and
+not at the end of its frame (`ffmpeg::read_time`), before the output gets its name. The time limits of the
 encoders end before the wait.
 
 The output appears only when it is complete, as with every command, so nothing
