@@ -130,6 +130,8 @@ pub fn copy<S: Source, W: Write>(
             let dts = ticks(next.dts, shift)?;
             let following = video.next.as_ref().map(|after| ticks(after.dts, shift));
             let following = following.transpose()?;
+            // The clock of the last frame of both streams is the last one.
+            let following = following.or(audio_dts.is_none().then_some(dts));
             if !group.data.is_empty() && wire::next_clock(dts, following)? >= group.start {
                 writer.audio(group.start, group.last, &group.data)?;
                 group.data.clear();

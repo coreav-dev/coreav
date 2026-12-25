@@ -294,6 +294,16 @@ fn audio_packets_last_as_long_as_those_of_ffmpeg() {
     }
 }
 
+/// Audio that ends in the last second of a video with one frame a second is
+/// due before the clock of the last frame.
+#[test]
+fn the_last_audio_beside_slow_video_is_copied() {
+    let mut tracks = sounding(&[100; 60]);
+    tracks[0] = video(12_800, &[12_800; 3]);
+    let (times, _) = audio_times(&copied(&source(&tracks, &sps("0")), Some(1)));
+    assert_eq!(times.len(), 60);
+}
+
 /// The scan of the frame durations for the descriptor counts as work.
 #[test]
 fn the_work_limit_covers_the_scan_and_the_copy() {
