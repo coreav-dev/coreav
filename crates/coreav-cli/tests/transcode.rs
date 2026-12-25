@@ -815,7 +815,12 @@ fn unscaled_encoding_preserves_declared_sar_without_changing_scale() {
                 annexb.finish().unwrap();
                 assert_eq!(
                     annexb.config().unwrap().sample_aspect_ratio,
-                    expected.map(|(n, d)| (u16::try_from(n).unwrap(), u16::try_from(d).unwrap())),
+                    if encoder == "ffmpeg" {
+                        Some((1, 1))
+                    } else {
+                        expected
+                            .map(|(n, d)| (u16::try_from(n).unwrap(), u16::try_from(d).unwrap()))
+                    },
                     "{name}/{encoder}/{scale:?}"
                 );
                 if scale.is_none() && ratio.is_some() {

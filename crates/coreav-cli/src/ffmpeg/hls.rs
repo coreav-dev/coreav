@@ -3,7 +3,9 @@
 //! wrote first.
 
 use super::args::Stage;
-use super::args::{AudioEncoder, Codec, Command, FrameOptions, Hls, MapMetadata, Muxer, Overwrite};
+use super::args::{
+    AudioEncoder, Codec, Command, Encoding, FrameOptions, Hls, MapMetadata, Muxer, Overwrite,
+};
 use super::{
     Job, Refusal, Stop, also_an_input, codecs, format_name, plan, probe_failure, select, ts,
 };
@@ -39,6 +41,10 @@ pub(super) fn run(
             encode(Command {
                 output: file.to_str().ok_or_else(unnameable)?.to_owned(),
                 overwrite: Overwrite::No,
+                encoding: Encoding {
+                    alone: video,
+                    ..command.encoding.clone()
+                },
                 ..command.clone()
             })?;
             let streams = Streams {

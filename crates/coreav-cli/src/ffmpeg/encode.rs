@@ -318,6 +318,7 @@ pub fn request(
         size,
         pixel_format,
         passthrough: _,
+        alone,
         audio_bitrate,
         audio_quality,
         opus: _,
@@ -451,6 +452,7 @@ pub fn request(
             .as_deref()
             .map(|text| h264_level(text).ok_or_else(|| refused("-level", text, "an unknown level")))
             .transpose()?,
+        alone: *alone,
     };
     let threads = match threads.as_deref() {
         None | Some("auto" | "0") => None,

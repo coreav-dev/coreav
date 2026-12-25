@@ -233,6 +233,9 @@ pub struct Constraints {
     pub profile: Option<Profile>,
     /// One of [`LEVELS`].
     pub level: Option<u8>,
+    /// Whether the stream is used without the file, so that it states the
+    /// pixel shape itself. Otherwise FFmpeg's libx264 states square pixels.
+    pub alone: bool,
 }
 
 /// The largest width and height (`docs/design/transcode.md`, "Limits").
@@ -1128,6 +1131,7 @@ impl<S: Sink> Encoder<S> {
                         fourcc,
                         &timescale,
                         frame_ns,
+                        !settings.constraints.alone,
                     )
                 };
                 let frame_ns = crate::rawmkv::frame_duration_ns(
@@ -2261,7 +2265,11 @@ mod tests {
     fn profiles_and_levels_are_passed_as_they_are() {
         let held = |format, profile, level| EncoderSettings {
             format,
-            constraints: Constraints { profile, level },
+            constraints: Constraints {
+                profile,
+                level,
+                alone: false,
+            },
             ..settings()
         };
         let s = held(PixelFormat::YUV420P, Some(Profile::Baseline), Some(30));

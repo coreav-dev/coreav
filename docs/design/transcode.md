@@ -204,9 +204,12 @@ reading of the programs' help:
   `-aspect` takes a display aspect ratio as a number, and 4095:4096 at
   720x480 came back as 8:9. With `-x264-params` the stream's VUI has the
   ratio asked for (10:11, 64:45 and 4095:4096 checked), in every sequence
-  parameter set of the stream. The frames come in a Matroska stream whose
-  display unit is "unknown": without it, FFmpeg takes the frames' own pixels
-  as square, and that overrides the option. x264's `--sar` is exact too. A ratio whose
+  parameter set of the stream. That holds only where the frames come
+  without a shape. The Matroska stream they come in otherwise makes FFmpeg take
+  square pixels, which overrides the option, so the H.264 stream says 1:1 and
+  only the output file states the ratio. For HLS, where nothing but the stream
+  can state it, the Matroska display unit is "unknown", and the ratio reaches
+  the stream. x264's `--sar` is exact too. A ratio whose
   reduced terms exceed H.264's 16 bits is refused.
 
 FFmpeg's colour options work as input options (on the raw video: the
