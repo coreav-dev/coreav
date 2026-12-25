@@ -592,18 +592,78 @@ fn a_copy_holds_the_tags_that_a_reader_takes() {
         .iter()
         .map(|name| (name.as_str(), text.as_str()))
         .collect();
-    let small: Vec<String> = (0..7_500).map(|n| format!("S{n}-eng")).collect();
+    let small: Vec<String> = (0..1_900).map(|n| format!("S{n}-eng")).collect();
     let small: Vec<_> = small.iter().map(|name| (name.as_str(), "")).collect();
     let segment = copied_tags(&input, false, &full, &small);
-    assert_eq!(tag_texts(&segment).len(), 7_516);
+    assert_eq!(tag_texts(&segment).len(), 1_916);
 
-    let keys: Vec<String> = (0..20_000).map(|n| format!("K{n}")).collect();
-    let mut track: Vec<_> = keys.iter().map(|key| (key.as_str(), "v")).collect();
+    let title = &long[..3 << 20];
+    let segment = copied_tags(&input, false, &[], &[("title", title)]);
+    assert_eq!(segment.tracks[0].name.as_deref(), Some(title));
+
+    let keys: Vec<String> = (0..40_000).map(|n| format!("KEY_{n:020}-eng")).collect();
+    let keys: Vec<_> = keys.iter().map(|key| (key.as_str(), "v")).collect();
+    let segment = copied_tags(&input, false, &keys, &[]);
+    let kept = tag_texts(&segment).len();
+    assert!((30_000..32_000).contains(&kept), "{kept}");
+    assert!(segment.metadata_complete);
+
+    let mut track: Vec<_> = keys[..20_000].to_vec();
     track.push(("lyrics", &long[..2 << 20]));
     let segment = copied_times(40, &input, false, &[], &track);
     let kept = tag_texts(&segment).len() - 40;
-    assert!((100_000..130_000).contains(&kept), "{kept}");
+    assert!((30_000..32_000).contains(&kept), "{kept}");
     assert_eq!(named(&segment, "LYRICS"), 0);
+    assert!(segment.metadata_complete);
+}
+
+#[test]
+fn a_copy_that_fits_without_tags_fits_with_them() {
+    let input = opus_movie(48_000, 9, vec![(4000, 312)]);
+    let fits = |max_retained_bytes, tags| {
+        write_output(
+            SliceSource::new(&input),
+            &OutputOptions {
+                streams: Some(vec![0; 8]),
+                tags,
+                ..options()
+            },
+            &Limits::default(),
+            &coreav_mkv::Limits {
+                max_retained_bytes,
+                ..coreav_mkv::Limits::default()
+            },
+            Replacements::<SliceSource<'_>> {
+                video: None,
+                audio: None,
+            },
+            &mut Vec::new(),
+        )
+        .is_ok()
+    };
+    let least = (0..8_192).find(|&bytes| fits(bytes, None)).unwrap();
+    let tags = SourceTags {
+        file: vec![("title".to_owned(), "T".to_owned())],
+        streams: Vec::new(),
+    };
+    assert!(fits(least, Some(tags)));
+}
+
+#[test]
+fn codec_data_leaves_less_room_for_the_tags_of_a_copy() {
+    let private = mkv::el(0x63A2, &vec![1; 500_000]);
+    let input = mkv::file(
+        "matroska",
+        &[
+            mkv::info(None),
+            mkv::el(mkv::TRACKS, &mkv::video_track(1, "V_VP9", 16, 16, &private)),
+            mkv::cluster(0, &[mkv::simple_block(1, 0, true, &[1, 2, 3])]),
+        ],
+    );
+    let text = "t".repeat(900_000);
+    let segment = copied_times(16, &input, true, &[], &[("comment", &text)]);
+    assert_eq!(segment.tracks.len(), 16);
+    assert_eq!(tag_texts(&segment).len(), 9);
     assert!(segment.metadata_complete);
 }
 

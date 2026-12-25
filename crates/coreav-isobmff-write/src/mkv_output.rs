@@ -561,9 +561,10 @@ fn describe(
     })
 }
 
-/// What a reader is taken to charge for one tag besides its text, and for a
-/// track besides its codec private data and name.
-const TAG_CHARGE: u64 = 128;
+/// What one tag counts besides its text, and a track besides its codec private
+/// data and name. A reader takes an element of a long `Tag` for each 128 bytes
+/// of its limit, and a tag has up to four.
+const TAG_CHARGE: u64 = 4 * 128;
 const TRACK_CHARGE: u64 = 1_024;
 
 /// The tags of each section that fit in `left` bytes together: those of up to
@@ -574,8 +575,8 @@ fn fitting<'a>(
     sections: &[&'a [(String, String)]],
     mut left: u64,
 ) -> Vec<Vec<&'a (String, String)>> {
-    let size = |(key, value): &(String, String)| (key.len() + value.len()) as u64 + TAG_CHARGE;
-    let is_long = |tag: &(String, String)| size(tag) > 1 << 20;
+    let text = |(key, value): &(String, String)| (key.len() + value.len()) as u64;
+    let is_long = |tag: &(String, String)| text(tag) > 1 << 20;
     let (mut short, mut long) = (0usize, 0usize);
     for (class, count) in [(false, &mut short), (true, &mut long)] {
         let mut tags = sections.iter().copied().flatten();
@@ -583,7 +584,7 @@ fn fitting<'a>(
             if is_long(tag) != class {
                 return true;
             }
-            let Some(rest) = left.checked_sub(size(tag)) else {
+            let Some(rest) = left.checked_sub(text(tag) + TAG_CHARGE) else {
                 return false;
             };
             left = rest;
