@@ -282,6 +282,42 @@ fn audio_packets_hold_as_many_bytes_as_those_of_ffmpeg() {
     }
 }
 
+/// FFmpeg starts another audio PES packet at 0.35 s, not only after it.
+#[test]
+fn audio_packets_last_as_long_as_those_of_ffmpeg() {
+    for (first, packets) in [(416, 2), (415, 1)] {
+        let mut tracks = sounding(&[100; 18]);
+        // The last frame but one starts at 16,800 of 48,000 ticks, or before.
+        tracks[1].samples[0].duration = first;
+        let file = source(&tracks, &sps("0"));
+        assert_eq!(audio_times(&copied(&file, Some(1))).1, packets, "{first}");
+    }
+}
+
+/// The scan of the frame durations for the descriptor counts as work.
+#[test]
+fn the_work_limit_covers_the_scan_and_the_copy() {
+    let least = |vui: &str| {
+        let file = source(&[video(12_800, &[512; 60])], &sps(vui));
+        let fails = |work: &u64| {
+            let limits = Limits {
+                max_sample_work: *work,
+                ..Limits::default()
+            };
+            let streams = Streams {
+                video: 0,
+                audio: None,
+                repeats_sets: false,
+            };
+            copy(SliceSource::new(&file), streams, &limits, Vec::new()).is_err()
+        };
+        (1..10_000).find(|work| !fails(work)).unwrap()
+    };
+    // The second has a clock of its own, 25 frames a second.
+    let timed = format!("1 0 0 0 0 1 {:032b} {:032b} 0 0 0 0 0", 1, 50);
+    assert!(least("0") > least(&timed));
+}
+
 #[test]
 fn tables_come_with_every_keyframe_and_every_100_ms() {
     let mut frames = video(12_800, &[512; 60]);

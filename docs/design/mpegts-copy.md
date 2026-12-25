@@ -1,6 +1,6 @@
 # H.264 and AAC copy into MPEG-TS
 
-`coreav ffmpeg -i in.mp4 -c copy -f mpegts out.ts` copies one H.264 stream and at most one AAC-LC stream of an MP4 file into a transport stream. The packets read back from it, their bytes, times, durations, flags and order, are those of the pinned FFmpeg 9.0.2, with two exceptions: the time of audio after a gap ("Times and order") and the place of the last audio ("Transport packets"). The output is written as the source is read, so memory does not grow with the length of the file.
+`coreav ffmpeg -i in.mp4 -c copy -f mpegts out.ts` copies one H.264 stream and at most one AAC-LC stream of an MP4 file into a transport stream. The packets read back from it, their bytes, times, durations, flags and order, are those of the pinned FFmpeg 9.0.2, with two exceptions: the time of audio after a gap ("Times and order") and the place of the last audio ("Transport packets"). The output is written as the source is read, so memory grows only with the sample tables of the file.
 
 ## What is copied
 

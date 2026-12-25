@@ -183,6 +183,7 @@
   "crates/coreav-cli/tests/ffmpeg_mpegts.rs": [
     "a_failed_write_keeps_the_destination_and_starts_no_fallback",
     "audio_after_a_gap_keeps_its_time_where_ffmpeg_loses_it",
+    "audio_before_a_gap_is_sent_in_time",
     "audio_beside_video_keeps_every_packet_and_the_transport_rules",
     "automatic_and_explicit_avc_copy_keep_every_packet_clock_and_frame",
     "short_transport_outputs_match_the_pinned_ffmpeg",

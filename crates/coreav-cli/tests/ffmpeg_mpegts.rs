@@ -694,6 +694,43 @@ fn audio_after_a_gap_keeps_its_time_where_ffmpeg_loses_it() {
     }
 }
 
+/// The frames before a gap are sent before the first of them is decoded, also
+/// where the next clock comes with a video frame after the gap.
+#[test]
+fn audio_before_a_gap_is_sent_in_time() {
+    let Some((ffmpeg, _)) = tools() else {
+        return;
+    };
+    let owner = scratch("held");
+    let dir = &owner.0;
+    let (source, output) = (dir.join("source.mp4"), dir.join("out.ts"));
+    let slow = ["-bf", "0", "-b:a", "64k"];
+    let fast = ["-bf", "2", "-g", "15", "-b:a", "16k", "-use_editlist", "0"];
+    let gaps = "between(t,2.773,2.776)+between(t,0.579,0.919)+between(t,0.505,0.845)+between(t,2.836,2.936)";
+    for (rate, length, hertz, duration, gap, options) in [
+        (10, 4, 48_000, 4, "between(t,1,1.3)", &slow[..]),
+        (60, 1, 8_000, 3, gaps, &fast),
+    ] {
+        run(Command::new(&ffmpeg)
+            .args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg(format!("testsrc2=size=96x64:rate={rate}:duration={length}"))
+            .args(["-f", "lavfi", "-i"])
+            .arg(format!("anoisesrc=a=.5:r={hertz}:d={duration}:s=1"))
+            .arg("-af")
+            .arg(format!("aselect='not({gap})'"))
+            .args(["-c:v", "libx264", "-threads:v", "1", "-c:a", "aac"])
+            .args(options)
+            .args(["-movie_timescale", "1000"])
+            .arg(&source));
+        let args = ["-y", "-i", source.to_str().unwrap(), "-c", "copy"];
+        success(core(
+            &[&args[..], &[output.to_str().unwrap()]].concat(),
+            None,
+        ));
+        check_transport(&output);
+    }
+}
+
 /// Files that do not start at 0 or with a whole tick, an audio that ends long
 /// before a cut, and parameter sets of pictures with buffering periods.
 #[test]

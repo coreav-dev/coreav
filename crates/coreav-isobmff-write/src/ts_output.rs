@@ -127,18 +127,14 @@ pub fn copy<S: Source, W: Write>(
             converter.convert(&sample, &mut converted)?;
             // The last frames wait for the end of the video, and those before
             // a gap for the end of the gap, unless they would be late then.
-            let following = video.next.as_ref().map_or(next.dts, |after| after.dts);
-            let following = audio_dts.map_or(following, |audio| audio.min(following));
-            if !group.data.is_empty() && wire::clock(ticks(following, shift)?)? >= group.start {
+            let dts = ticks(next.dts, shift)?;
+            let following = video.next.as_ref().map(|after| after.dts).or(audio_dts);
+            let following = following.map_or(Ok(dts), |following| ticks(following, shift))?;
+            if !group.data.is_empty() && wire::next_clock(dts, following)? >= group.start {
                 writer.audio(group.start, group.last, &group.data)?;
                 group.data.clear();
             }
-            writer.video(
-                ticks(next.pts, shift)?,
-                ticks(next.dts, shift)?,
-                next.keyframe,
-                &converted,
-            )?;
+            writer.video(ticks(next.pts, shift)?, dts, next.keyframe, &converted)?;
         } else if let Some((listing, header)) = audio.as_mut() {
             let next = listing.take()?;
             if next.pts != next.dts {

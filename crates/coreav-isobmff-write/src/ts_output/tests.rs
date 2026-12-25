@@ -82,16 +82,17 @@ fn samples_get_a_delimiter_and_parameter_sets_where_ffmpeg_puts_them() {
 #[test]
 fn parameter_sets_repeat_as_ffmpeg_repeats_them() {
     let (buffering, idr, slice) = (&[6, 0, 1, 0x80, 0x80][..], &[0x65, 2][..], &[0x41, 1][..]);
-    let samples: [&[&[u8]]; 5] = [
+    let samples: [&[&[u8]]; 6] = [
         &[buffering, idr],
         &[buffering, idr],
         &[idr],
         &[slice],
         &[buffering, idr],
+        &[buffering, slice],
     ];
     for (repeats, expected) in [
-        (false, [true, false, true, false, true]),
-        (true, [true, true, true, false, true]),
+        (false, [true, false, true, false, true, false]),
+        (true, [true, true, true, false, true, false]),
     ] {
         let record = record();
         let mut converter = avc::Converter::read(&record, repeats).unwrap();
@@ -101,6 +102,7 @@ fn parameter_sets_repeat_as_ffmpeg_repeats_them() {
             out.windows(SPS.len()).any(|bytes| bytes == SPS)
         });
         assert_eq!(written, expected, "{repeats}");
+        converter.convert(&sample(&[idr]), &mut Vec::new()).unwrap();
         let mut out = Vec::new();
         let units = [&[9, 0xf0][..], buffering, idr];
         converter.convert(&sample(&units), &mut out).unwrap();

@@ -261,6 +261,12 @@ pub(super) fn clock(dts: u64) -> Result<u64, ExtractError> {
     dts.checked_sub(LEAD).ok_or_else(super::range)
 }
 
+/// The clock stated after what is sent at the decode time `dts`, if more is
+/// sent at `following`: all of the former has arrived by then.
+pub(super) fn next_clock(dts: u64, following: u64) -> Result<u64, ExtractError> {
+    Ok(clock(following)?.min(clock(dts)?.saturating_add(CLOCK_TICKS)))
+}
+
 fn head(packet: &mut [u8; PACKET], pid: u16, start: bool, control: u8, counter: u8) {
     let [high, low] = pid.to_be_bytes();
     if let Some(head) = packet.first_chunk_mut() {
