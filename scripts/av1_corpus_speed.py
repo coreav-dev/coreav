@@ -147,9 +147,9 @@ def short(name):
     return re.sub(r'<[^<>]*>|<[^<>]*>', '', re.sub(r'<[^<>]*>', '', name)).replace('coreav_av1::', '').replace('coreav_kernels_av1::', 'k::')
 
 
-def profile(binary, stream, work):
+def profile(binary, stream, work, threads=1):
     data = work / 'perf.data'
-    pinned(['perf', 'record', '-q', '-e', 'cpu-clock', '-F', '1999', '--call-graph', 'fp', '-o', data, binary, stream])
+    (pinned if threads == 1 else lambda c: subprocess.run(list(map(str, c)), check=True, capture_output=True, timeout=3600))(['perf', 'record', '-q', '-e', 'cpu-clock', '-F', '1999', '--call-graph', 'fp', '-o', data, binary, '--threads', threads, stream])
     script = subprocess.run(['perf', 'script', '-i', str(data), '-F', 'ip,sym,dso', '--no-inline'], check=True, capture_output=True,
                             text=True, timeout=3600).stdout
     samples = [[line.strip() for line in block.splitlines() if line.strip()] for block in script.split('\n\n')]
@@ -159,7 +159,7 @@ def profile(binary, stream, work):
     resolved = chains(subprocess.run(['addr2line', '-a', '-f', '-i', '-C', '-e', str(binary)], check=True,
                                      input='\n'.join(hex(a) for a in own), capture_output=True, text=True,
                                      timeout=3600).stdout)
-    found = {k: collections.Counter() for k in ('family', 'function', 'line', 'library', 'inclusive')}
+    found = {k: collections.Counter() for k in ('family', 'function', 'line', 'library', 'inclusive', 'kernel')}
 
     def ours(chain):
         return [(short(n), pathlib.PurePath(q).name) for n, q in chain if FRAME.search(q)]
@@ -174,6 +174,9 @@ def profile(binary, stream, work):
             found['line'][chain[0][0] + ' ' + chain[0][1]] += 1
         else:
             name = library(s[0])
+            if 'kernel' in s[0]:
+                chain = [l.split()[1].split('+')[0] for l in s if '[kernel' in l]
+                found['kernel'][' < '.join(chain[-5:]) + ' <- ' + ' <- '.join(' '.join(f[0]) for f in frames[:2])] += 1
             found['family'][name] += 1
             callers = [' '.join(f[0]) for f in frames[:3]]
             found['library'][re.sub(r'_(avx\w*|evex|sse2)_unaligned\w*', '', name) + ' <- ' + ' <- '.join(callers)] += 1
@@ -219,7 +222,7 @@ def measure(path, work, args):
     video = json.loads(probed.stdout)['streams'][0]
     return {'width': video['width'], 'height': video['height'], 'format': video['pix_fmt'],
             'threads': threads(args, stream), 'topology': topology(),
-            'profile': profile(args.profiled, stream, work)}
+            'profile': profile(args.profiled, stream, work), 'profile4': profile(args.profiled, stream, work, 4)}
 
 
 def topology():
