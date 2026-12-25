@@ -498,9 +498,113 @@ fn filtered_join(filtered: bool, stop: Stop) -> Stop {
     .into()
 }
 
-#[cfg_attr(not(feature = "transcode"), allow(unused_variables))]
+/// Runs `command`. An encode with video that a damaged source stops is a
+/// refusal: FFmpeg conceals what it cannot decode, reads a cut file as far as
+/// it goes, and writes the output, even over the source, which is refused
+/// here.
 fn run_command(
+    command: Command,
+    strict_safe: StrictSafe,
+    capture: Option<&Path>,
+    image_capture: Option<&Path>,
+    spooled: Option<&std::fs::File>,
+    #[cfg(feature = "native-h264-encoder")] attempt: Option<native_h264::EncodeAttempt>,
+) -> Result<serde_json::Value, Stop> {
+    let mut encodes = would_encode_with_video(&command);
+    let own_source = also_an_input(&command, Path::new(&command.output), &[]);
+    let stop = match plan_and_write(
+        command,
+        &mut encodes,
+        strict_safe,
+        capture,
+        image_capture,
+        spooled,
+        #[cfg(feature = "native-h264-encoder")]
+        attempt,
+    ) {
+        Err(Stop::Failed(failure)) if encodes && failure.is_damage() => failure,
+        result => return result,
+    };
+    own_source?;
+    let json = stop.to_json();
+    let message = json.get("message").and_then(serde_json::Value::as_str);
+    Err(Refusal::NotNative(NotNative::property(
+        "an encode of a damaged source",
+        format!(
+            "not supported by coreav ffmpeg: an encode of a damaged source: {}",
+            message.unwrap_or_default()
+        ),
+    ))
+    .into())
+}
+
+/// Whether `command` writes video to MP4 or Matroska and encodes it with loss,
+/// or the audio beside it, from inputs with these streams.
+fn encodes_with_video(command: &Command, reports: &[Report]) -> bool {
+    if !matches!(
+        command.muxer,
+        Muxer::Mp4 | Muxer::Matroska | Muxer::MatroskaAudio
+    ) || matches!(command.demuxer, Some(Demuxer::Concat { .. }))
+    {
+        return false;
+    }
+    let mut command = Command {
+        experimental: false,
+        ..command.clone()
+    };
+    // Matroska's own default, Vorbis, is an encode too, but not one CoreAV has.
+    let default = Codec::Audio(args::AudioEncoder::Aac);
+    command
+        .codecs
+        .insert(0, (Spec::Kind(Kind2::Audio, None), default));
+    let (streams, ranges) = input_streams(reports);
+    let Ok(selected) = select_sources(&command, &streams, &ranges) else {
+        return false;
+    };
+    let output: Vec<(usize, &Stream)> = selected
+        .iter()
+        .filter_map(|i| streams.get(*i).map(|stream| (*i, *stream)))
+        .collect();
+    let decided = codecs(&command, &output);
+    let video = |stream: &Stream| stream.kind == StreamKind::Video && !stream.attached_pic;
+    output.iter().any(|(_, stream)| video(stream))
+        && !decided.contains(&Some(Codec::Ffv1))
+        && decided.iter().any(|codec| *codec != Some(Codec::Copy))
+}
+
+/// [`encodes_with_video`] for inputs that can't be read: whether it holds for
+/// files of one video and one audio stream, whichever comes first.
+fn would_encode_with_video(command: &Command) -> bool {
+    let orders = [
+        [StreamKind::Video, StreamKind::Audio],
+        [StreamKind::Audio, StreamKind::Video],
+    ];
+    orders.into_iter().all(|kinds| {
+        let input = || Report {
+            streams: kinds.map(assumed).into(),
+            ..Report::default()
+        };
+        let reports: Vec<_> = (0..=command.more_inputs.len()).map(|_| input()).collect();
+        encodes_with_video(command, &reports)
+    })
+}
+
+fn assumed(kind: StreamKind) -> Stream {
+    Stream {
+        kind,
+        attached_pic: false,
+        entries: Vec::new(),
+        disposition: Vec::new(),
+        tags: Vec::new(),
+        side_data: Vec::new(),
+    }
+}
+
+/// `encodes` becomes [`encodes_with_video`] once the inputs are read.
+#[cfg_attr(not(feature = "transcode"), allow(unused_variables))]
+fn plan_and_write(
     mut command: Command,
+    encodes: &mut bool,
     strict_safe: StrictSafe,
     capture: Option<&Path>,
     image_capture: Option<&Path>,
@@ -598,6 +702,7 @@ fn run_command(
                 .report,
         );
     }
+    *encodes = encodes_with_video(&command, &reports);
     #[cfg(feature = "native-h264-encoder")]
     let copies_video = native.is_none();
     #[cfg(all(feature = "transcode", not(feature = "native-h264-encoder")))]
@@ -3010,6 +3115,36 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn only_a_lossy_encode_beside_video_goes_to_ffmpeg_when_the_source_is_damaged() {
+        for (line, expected) in [
+            ("-i in.mp4 out.mp4", true),
+            ("-i in.mp4 out.mkv", true),
+            ("-i in.mkv -c:v copy -c:a aac out.mkv", true),
+            ("-i in.mp4 -an out.mkv", true),
+            ("-i in.mp4 -vn out.mp4", false),
+            ("-i in.mp4 -vn out.mkv", false),
+            ("-i in.mp4 -map 0:v -c:v libx264 out.mka", true),
+            ("-i in.mp4 out.mka", false),
+            ("-i in.mp4 -c copy out.mkv", false),
+            ("-i in.mp4 -an -c:v copy out.mp4", false),
+            ("-i in.mp4 -c:v ffv1 out.mkv", false),
+            ("-i in.mp4 out.avi", false),
+            ("-i in.mp4 out.wav", false),
+            ("-f concat -i list.txt out.mp4", false),
+            ("-f concat -i list.txt -c:v libx264 out.mkv", false),
+        ] {
+            let words: Vec<_> = line.split(' ').map(str::to_owned).collect();
+            let command = args::parse(&words);
+            assert!(command.is_ok(), "{line}");
+            assert_eq!(
+                would_encode_with_video(&command.unwrap()),
+                expected,
+                "{line}"
+            );
+        }
+    }
 
     #[test]
     fn input_seek_preflight_refuses_unpreserved_context() {

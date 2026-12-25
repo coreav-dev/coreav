@@ -73,6 +73,32 @@ impl Failure {
         ) || matches!(self, Self::VideoDecode(e) | Self::Encode(e) if e.kind == coreav_decode::ErrorKind::Io)
     }
 
+    /// The source is damaged or cut short, as opposed to one that is not
+    /// supported, a limit or time limit reached, or an encoder that failed.
+    pub fn is_damage(&self) -> bool {
+        use coreav_decode::ErrorKind;
+        match self {
+            Self::Library(error) => matches!(
+                error,
+                Error::Truncated { .. } | Error::InvalidBox { .. } | Error::Overflow { .. }
+            ),
+            Self::Matroska(error) => matches!(
+                error,
+                coreav_mkv::Error::Truncated { .. }
+                    | coreav_mkv::Error::InvalidElement { .. }
+                    | coreav_mkv::Error::Overflow { .. }
+            ),
+            Self::Decode(object) => matches!(
+                object.get("kind").and_then(Value::as_str),
+                Some("invalid_structure" | "truncated_structure")
+            ),
+            Self::VideoDecode(error) => {
+                matches!(error.kind, ErrorKind::InvalidData | ErrorKind::Backend)
+            }
+            _ => false,
+        }
+    }
+
     /// Strict-safe mode's refusal: exit status 4.
     pub fn is_strict_safe(&self) -> bool {
         matches!(self, Self::StrictSafe(_))
@@ -266,5 +292,58 @@ pub fn limit_name(limit: LimitKind) -> &'static str {
         LimitKind::MovieRatio => "max_movie_ratio",
         LimitKind::ReadBytes => "read_bytes",
         LimitKind::ReadRequests => "read_requests",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn damage_is_a_broken_or_cut_source_and_nothing_else() {
+        use coreav_decode::ErrorKind;
+        let video = |kind| Failure::VideoDecode(coreav_decode::Error::new(kind, ""));
+        let audio = |kind: &str| Failure::Decode(json!({ "kind": kind }));
+        let element = coreav_mkv::Error::InvalidElement {
+            offset: 0,
+            id: 0,
+            reason: "",
+        };
+        for failure in [
+            Failure::Library(Error::Truncated { offset: 0 }),
+            Failure::Library(Error::Overflow { offset: 0 }),
+            Failure::Matroska(coreav_mkv::Error::Truncated { offset: 0 }),
+            Failure::Matroska(coreav_mkv::Error::Overflow { offset: 0 }),
+            Failure::Matroska(element),
+            audio("invalid_structure"),
+            audio("truncated_structure"),
+            video(ErrorKind::InvalidData),
+            video(ErrorKind::Backend),
+        ] {
+            assert!(failure.is_damage(), "{}", failure.to_json());
+        }
+        let encoder = coreav_decode::Error::new(ErrorKind::Backend, "");
+        let reason = "";
+        for failure in [
+            Failure::Library(Error::NotIsobmff),
+            Failure::Library(Error::Unsupported { reason }),
+            Failure::Library(Error::Io(std::io::ErrorKind::UnexpectedEof)),
+            Failure::Matroska(coreav_mkv::Error::NotMatroska),
+            Failure::Matroska(coreav_mkv::Error::Unsupported { reason }),
+            Failure::Matroska(coreav_mkv::Error::Io(std::io::ErrorKind::UnexpectedEof)),
+            audio("unsupported"),
+            audio("limit_exceeded"),
+            audio("timeout"),
+            video(ErrorKind::Unsupported),
+            video(ErrorKind::CodecNotAllowed),
+            video(ErrorKind::Limit),
+            video(ErrorKind::Timeout),
+            video(ErrorKind::Io),
+            Failure::Encode(encoder),
+            Failure::Io(std::io::ErrorKind::NotFound),
+            Failure::OutOfRange,
+        ] {
+            assert!(!failure.is_damage(), "{}", failure.to_json());
+        }
     }
 }

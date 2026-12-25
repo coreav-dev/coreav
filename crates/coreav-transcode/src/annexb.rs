@@ -442,6 +442,33 @@ impl AnnexBReader {
         Ok(())
     }
 
+    /// The header of the first slice in a sample of NAL units after lengths of
+    /// `length` bytes. Parameter sets before it must be the ones known.
+    fn first_slice(&mut self, mut sample: &[u8], length: usize) -> Result<Option<Slice>, Error> {
+        while let Some((size, rest)) = sample.split_at_checked(length) {
+            let size = size.iter().fold(0, |v, b| (v << 8) | usize::from(*b));
+            let (nal, rest) = rest.split_at(size.min(rest.len()));
+            sample = rest;
+            let Some(header) = nal.first() else {
+                continue;
+            };
+            match header & 0x1f {
+                kind @ (1 | 5) => {
+                    return self.slice_header(nal, kind, (header >> 5) & 3).map(Some);
+                }
+                7 if !self.sps.iter().flatten().any(|sps| sps.raw == nal) => {
+                    return Err(Error::ParameterSetsChanged);
+                }
+                8 if !self.pps.iter().flatten().any(|pps| pps.raw == nal) => {
+                    return Err(Error::ParameterSetsChanged);
+                }
+                2..=4 => return Err(Error::Unsupported("slice data partitioning")),
+                _ => {}
+            }
+        }
+        Ok(None)
+    }
+
     /// A NAL unit that starts an access unit when the current one holds a
     /// coded slice.
     fn boundary(&mut self) -> Result<(), Error> {
@@ -830,6 +857,7 @@ struct Sps {
     bit_depth_chroma: u8,
     log2_max_frame_num: u32,
     poc: PocType,
+    max_num_ref_frames: u32,
     frame_mbs_only: bool,
     width: u32,
     height: u32,
@@ -858,6 +886,181 @@ pub fn sps_aspect_ratio_info(nal: &[u8]) -> Result<Option<SpsAspect>, Error> {
         flag_bit,
         ratio: sps.sample_aspect_ratio,
     }))
+}
+
+/// Table A-1: (`level_idc`, `MaxDpbMbs`). Level 1b is 11 or 9.
+const MAX_DPB_MBS: [(u8, u64); 20] = [
+    (10, 396),
+    (9, 396),
+    (11, 900),
+    (12, 2_376),
+    (13, 2_376),
+    (20, 2_376),
+    (21, 4_752),
+    (22, 8_100),
+    (30, 8_100),
+    (31, 18_000),
+    (32, 20_480),
+    (40, 32_768),
+    (41, 32_768),
+    (42, 34_816),
+    (50, 110_400),
+    (51, 184_320),
+    (52, 184_320),
+    (60, 696_320),
+    (61, 696_320),
+    (62, 696_320),
+];
+
+/// The most frames before a frame in decode order and after it in output
+/// order, for an `avcC` record (ISO/IEC 14496-15 5.3.3.1) with one sequence
+/// parameter set: `max_num_reorder_frames`, or what E.2.1 infers without it.
+pub(crate) fn most_reordered(record: &[u8]) -> Option<u64> {
+    let (head, sets) = record.split_at_checked(8)?;
+    let [1, _, _, _, _, count, high, low] = *head else {
+        return None;
+    };
+    if count & 0x1f != 1 {
+        return None;
+    }
+    let nal = sets.get(..usize::from(u16::from_be_bytes([high, low])))?;
+    let sps = parse_sps(nal).ok()?;
+    if let Some(frames) = sps.max_num_reorder_frames {
+        return Some(frames.into());
+    }
+    let intra = matches!(sps.profile_idc, 44 | 86 | 100 | 110 | 122 | 244)
+        && sps.constraint_flags & 0x10 != 0;
+    // Output order is decoding order with picture order count type 2
+    // (8.2.1.3).
+    if intra || matches!(sps.poc, PocType::FrameNum) {
+        return Some(0);
+    }
+    let (_, macroblocks) = MAX_DPB_MBS
+        .iter()
+        .find(|(level, _)| *level == sps.level_idc)?;
+    let frame = u64::from(sps.width.div_ceil(16)) * u64::from(sps.height.div_ceil(16));
+    // A stream may keep more reference frames than its level allows.
+    let frames = macroblocks.checked_div(frame)?;
+    Some(frames.max(sps.max_num_ref_frames.into()))
+}
+
+/// Whether the picture order counts show that no sample after the first `kept`
+/// of `samples` is shown before one of them.
+///
+/// The samples are length-prefixed NAL units in decoding order, for the `avcC`
+/// record, and at most `reordered` pictures are decoded before a picture and
+/// shown after it. A picture shown among the kept ones then falls between two
+/// of the `reordered + 1` shown last, or after the IDR picture when there are
+/// fewer, so it is enough that none can fall there.
+///
+/// Frames are 2 apart, or 1 in some streams. There, every distance of 2 is the
+/// place of a picture, so one that cannot be read may belong between two kept
+/// ones unless there are far more such places than unreadable pictures.
+pub(crate) fn shown_in_order(
+    record: &[u8],
+    samples: impl IntoIterator<Item = Vec<u8>>,
+    kept: usize,
+    reordered: usize,
+) -> bool {
+    let Some(orders) = picture_orders(record, samples) else {
+        return false;
+    };
+    let Some((kept, later)) = orders.split_at_checked(kept) else {
+        return false;
+    };
+    let Some(mut kept) = kept.iter().copied().collect::<Option<Vec<_>>>() else {
+        return false;
+    };
+    let mut known: Vec<_> = orders.iter().flatten().copied().collect();
+    known.sort_unstable();
+    let gaps = |orders: &[(u32, i64)], gap: i64| {
+        let is_gap = |w: &&[(u32, i64)]| matches!(w, [a, b] if a.0 == b.0 && b.1 - a.1 == gap);
+        orders.windows(2).filter(is_gap).count()
+    };
+    let unreadable = orders.len() - known.len();
+    let apart = if unreadable > 0
+        && (gaps(&known, 1) > 0 || gaps(&known, 2) <= unreadable.saturating_mul(2))
+    {
+        1
+    } else {
+        2
+    };
+    let Some((period, _)) = kept.last().copied() else {
+        return false;
+    };
+    kept.retain(|order| order.0 == period);
+    kept.sort_unstable();
+    let shown_last = match kept.len().checked_sub(reordered.saturating_add(1)) {
+        Some(before) => kept.get(before..).unwrap_or_default(),
+        None if period > 0 && kept.first() == Some(&(period, 0)) => kept.as_slice(),
+        None => return false,
+    };
+    let (Some(first), Some(last)) = (shown_last.first(), shown_last.last()) else {
+        return false;
+    };
+    let adjacent = |w: &[(u32, i64)]| match w {
+        [a, b] => b.1.checked_sub(a.1).is_some_and(|gap| gap <= apart),
+        _ => false,
+    };
+    let between = |order: &(u32, i64)| first < order && order < last;
+    shown_last.windows(2).all(adjacent) && !later.iter().flatten().any(between)
+}
+
+/// The period of each sample and its picture order count: a period starts at
+/// an IDR picture or a memory management control operation 5, and those before
+/// the first are in period 0. A sample has none when its slice header cannot
+/// be read or its frame number does not follow (7.4.3), as in a damaged one.
+/// `None` for a stream this module does not read.
+fn picture_orders(
+    record: &[u8],
+    samples: impl IntoIterator<Item = Vec<u8>>,
+) -> Option<Vec<Option<(u32, i64)>>> {
+    let (head, mut sets) = record.split_at_checked(5)?;
+    let length = usize::from(head.get(4)? & 3) + 1;
+    let mut reader = AnnexBReader::new(Limits::default());
+    for mask in [0x1f, 0xff] {
+        let (count, rest) = sets.split_first()?;
+        sets = rest;
+        for _ in 0..count & mask {
+            let (size, rest) = sets.split_at_checked(2)?;
+            let size = usize::from(u16::from_be_bytes([*size.first()?, *size.get(1)?]));
+            let (set, rest) = rest.split_at_checked(size)?;
+            reader.nal_unit(set).ok()?;
+            sets = rest;
+        }
+    }
+    let mut period = 0;
+    let mut reference = None;
+    let mut damaged = 0;
+    let mut orders = Vec::new();
+    for sample in samples {
+        let slice = match reader.first_slice(&sample, length) {
+            Ok(slice) => slice,
+            Err(Invalid(_)) => None,
+            Err(_) => return None,
+        };
+        let Some(slice) = slice else {
+            damaged += 1;
+            orders.push(None);
+            continue;
+        };
+        let sps = reader.sps.get(slice.sps_id as usize)?.as_ref()?;
+        let frames = 1u32.checked_shl(sps.log2_max_frame_num)?;
+        let ahead = |from: u32| slice.key.frame_num.wrapping_sub(from) % frames;
+        if !slice.key.idr && reference.is_some_and(|from| ahead(from) > damaged + 1) {
+            damaged += 1;
+            orders.push(None);
+            continue;
+        }
+        let order = reader.poc.next(sps, &slice).ok()?;
+        period += u32::from(slice.key.idr || slice.mmco5);
+        orders.push(Some((period, order)));
+        if slice.key.reference {
+            reference = Some(if slice.mmco5 { 0 } else { slice.key.frame_num });
+            damaged = 0;
+        }
+    }
+    Some(orders)
 }
 
 /// The profiles whose sequence parameter sets carry `chroma_format_idc`
@@ -951,7 +1154,7 @@ fn parse_sps(nal: &[u8]) -> Result<Sps, Error> {
         2 => PocType::FrameNum,
         _ => return Err(Invalid("pic_order_cnt_type above 2")),
     };
-    r.ue()?; // max_num_ref_frames
+    let max_num_ref_frames = r.ue()?;
     r.flag()?; // gaps_in_frame_num_value_allowed_flag
     let width_mbs = u64::from(r.ue()?) + 1;
     let height_map_units = u64::from(r.ue()?) + 1;
@@ -1021,6 +1224,7 @@ fn parse_sps(nal: &[u8]) -> Result<Sps, Error> {
         bit_depth_chroma: small(depth_chroma),
         log2_max_frame_num,
         poc,
+        max_num_ref_frames,
         frame_mbs_only,
         width,
         height,

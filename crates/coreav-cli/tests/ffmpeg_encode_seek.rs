@@ -119,6 +119,7 @@ fn seeks_match_the_pinned_ffmpeg() {
         ("flac.mp4", "0.24", &["-c:a", "libmp3lame", "-t", "1"]),
         ("flac.mp4", "1.1", &["-c:a", "libmp3lame", "-q", "2"]),
         ("ten.mp4", "0.26", &["-c:a", "libmp3lame", "-t", "0.32"]),
+        ("short.mp4", "0.6", &["-c:a", "libmp3lame"]),
         ("thirty.mp4", "0.200011", &[]),
         ("thirty.mp4", "0.200012", &[]),
         ("thirty.mp4", "0.21", &["-frames:v", "3"]),
@@ -228,15 +229,341 @@ fn input_time_limits_match_the_pinned_ffmpeg() {
     }
 }
 
-/// `ten.mp4` as `broken.mp4`, with the video packet at `index` damaged.
-fn break_packet(dir: &Path, index: usize) {
-    let mut bytes = std::fs::read(dir.join("ten.mp4")).unwrap();
+/// `file` as `broken.mp4`, with the video packet at `index` damaged.
+fn break_packet(dir: &Path, file: &str, index: usize) {
+    let mut bytes = std::fs::read(dir.join(file)).unwrap();
     let place = ["-select_streams", "v", "-show_entries", "packet=pos,size"];
-    let packets = probe(dir, &[&place[..], &["-of", "csv=p=0", "ten.mp4"]].concat());
+    let packets = probe(dir, &[&place[..], &["-of", "csv=p=0", file]].concat());
     let (size, at) = packets.lines().nth(index).unwrap().split_once(',').unwrap();
     let (size, at): (usize, usize) = (size.parse().unwrap(), at.parse().unwrap());
     bytes[at + 5..at + size].fill(0xff);
     std::fs::write(dir.join("broken.mp4"), bytes).unwrap();
+}
+
+/// Damage after the last packet the kept frames need leaves the output as it
+/// is, on every run, and damage in that packet refuses on every run.
+#[test]
+fn a_limit_reads_no_packet_its_frames_do_not_need() {
+    let fixture = sources("limit-reads");
+    let dir = &fixture.0;
+    source(dir, "plain.mp4", "10", 48_000, "2", &["-an", "-bf", "0"]);
+    let cases: &[(&str, &[&str], &[&str], f64)] = &[
+        ("ten.mp4", &["-t", "0.5"], &[], 0.4),
+        ("ten.mp4", &[], &["-t", "0.5"], 0.4),
+        ("ten.mp4", &[], &["-an", "-frames:v", "3"], 0.2),
+        ("ten.mp4", &["-ss", "0.3"], &["-t", "0.4"], 0.6),
+        ("plain.mp4", &[], &["-t", "0.5"], 0.4),
+        ("plain.mp4", &["-ss", "0.3"], &["-frames:v", "2"], 0.4),
+    ];
+    for (file, input, options, last) in cases {
+        let case = format!("{file} {input:?} {options:?}");
+        let whole = native(dir, input, file, options, "whole.mp4");
+        assert!(whole.status.success(), "{case}: {whole:?}");
+        let times = ["-select_streams", "v", "-show_entries", "packet=pts_time"];
+        let times = probe(dir, &[&times[..], &["-of", "csv=p=0", file]].concat());
+        let times: Vec<f64> = times
+            .lines()
+            .map(|time| time.trim_end_matches(',').parse().unwrap())
+            .collect();
+        let needed = times.iter().rposition(|time| *time < last + 0.05).unwrap();
+        for (index, kept) in [
+            (needed, false),
+            (needed + 1, true),
+            (needed + 2, true),
+            (needed + 4, true),
+            (times.len() - 1, true),
+        ] {
+            break_packet(dir, file, index);
+            for _ in 0..4 {
+                let _ = std::fs::remove_file(dir.join("mine.mp4"));
+                let result = native(dir, input, "broken.mp4", options, "mine.mp4");
+                if kept {
+                    assert!(result.status.success(), "{case}, {index}: {result:?}");
+                    assert!(
+                        std::fs::read(dir.join("mine.mp4")).unwrap()
+                            == std::fs::read(dir.join("whole.mp4")).unwrap(),
+                        "{case}, {index}"
+                    );
+                } else {
+                    assert_eq!(result.status.code(), Some(4), "{case}, {index}: {result:?}");
+                }
+            }
+        }
+    }
+}
+
+/// `bframes` B-pictures in a row, each frame 2 counts after the one before.
+fn runs(keyint: usize, bframes: usize, more: &str) -> String {
+    format!("keyint={keyint}:scenecut=0:bframes={bframes}:b-adapt=0:b-pyramid=none:{more}")
+}
+
+/// A High profile sequence parameter set without its `vui_parameters`, which
+/// state the number of reordered frames (H.264 7.3.2.1.1).
+fn without_vui(set: &[u8]) -> Vec<u8> {
+    let bit = |at: usize| set[at / 8] >> (7 - at % 8) & 1;
+    let skip_ue = |at: usize| {
+        let zeros = (at..).take_while(|at| bit(*at) == 0).count();
+        at + 2 * zeros + 1
+    };
+    assert_eq!(set[..2], [0x67, 100]);
+    // The identifier, the chroma format, both bit depths; two flags; the frame
+    // number, the type and size of the order count, and the reference frames; a
+    // flag; both sizes.
+    let ues = |at, count| (0..count).fold(at, |at, _| skip_ue(at));
+    let at = ues(ues(ues(32, 4) + 2, 4) + 1, 2);
+    // Frames only, direct inference, no cropping, then the parameters.
+    assert_eq!([0, 1, 2, 3].map(|n| bit(at + n)), [1, 1, 0, 1]);
+    let end = at + 3;
+    let mut set = set[..=(end + 1) / 8].to_vec();
+    for at in end..8 * set.len() {
+        set[at / 8] &= !(0x80 >> (at % 8));
+    }
+    set[(end + 1) / 8] |= 0x80 >> ((end + 1) % 8);
+    set
+}
+
+/// Writes `ordered.mp4`, 20 frames that each are lighter than the one before,
+/// and `untimed.mp4`, the same without anything that tells their order but the
+/// slice headers: no composition offsets, and no number of reordered frames in
+/// the sequence parameter set.
+fn untimed(dir: &Path, size: &str, runs: &str) {
+    let lighter =
+        format!("color=black:size={size}:rate=10:duration=2,geq=lum=40+8*N:cb=128:cr=128");
+    let coded = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-x264-params"];
+    ffmpeg(
+        &[
+            &["-f", "lavfi", "-i", &lighter],
+            &coded[..],
+            &[runs, "ordered.mp4"],
+        ]
+        .concat(),
+        dir,
+    );
+    let mut bytes = std::fs::read(dir.join("ordered.mp4")).unwrap();
+    let find = |bytes: &[u8], kind: &[u8]| bytes.windows(4).position(|w| w == kind).unwrap();
+    for kind in [b"ctts", b"edts"] {
+        let at = find(&bytes, kind);
+        bytes[at..at + 4].copy_from_slice(b"free");
+    }
+    let at = find(&bytes, b"avcC") - 4;
+    let size = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+    let record = bytes[at + 8..at + size].to_vec();
+    let end = 8 + usize::from(u16::from_be_bytes([record[6], record[7]]));
+    let set = without_vui(&record[8..end]);
+    let len = u16::try_from(set.len()).unwrap().to_be_bytes();
+    let shorter = [&record[..6], &len, &set, &record[end..]].concat();
+    let space = record.len() - shorter.len();
+    let sized = |len: usize| u32::try_from(len).unwrap().to_be_bytes();
+    let boxes = [
+        &sized(8 + shorter.len())[..],
+        b"avcC",
+        &shorter,
+        &sized(space),
+        b"free",
+        &vec![0; space - 8],
+    ]
+    .concat();
+    bytes[at..at + size].copy_from_slice(&boxes);
+    std::fs::write(dir.join("untimed.mp4"), bytes).unwrap();
+}
+
+/// The mean luma of each frame of `size` samples, which names it in
+/// `untimed.mp4`.
+fn lightness(dir: &Path, file: &str, size: usize) -> Vec<usize> {
+    let raw = ["-pix_fmt", "gray", "-f", "rawvideo", "gray"];
+    ffmpeg(&[&["-i", file], &raw[..]].concat(), dir);
+    let samples = std::fs::read(dir.join("gray")).unwrap();
+    let mean = |frame: &[u8]| frame.iter().map(|s| usize::from(*s)).sum::<usize>() / frame.len();
+    samples.chunks(size).map(mean).collect()
+}
+
+/// Where the times do not tell which packets hold the first frames, a limit
+/// keeps the frames shown first. Damage in the next packet changes nothing when
+/// the ones before it hold exactly those frames, and refuses when it may hold
+/// one of them, on every run.
+#[test]
+fn a_limit_keeps_the_first_frames_of_a_source_without_display_times() {
+    let fixture = Fixture::new("encode-seek-untimed");
+    let dir = &fixture.0;
+    untimed(dir, "64x48", &runs(10, 3, "ref=3"));
+    let size = 64 * 48;
+    let times = ["-show_entries", "packet=pts_time", "-of", "csv=p=0"];
+    let shown: Vec<f64> = probe(dir, &[&times[..], &["ordered.mp4"]].concat())
+        .lines()
+        .map(|time| time.trim_end_matches(',').parse().unwrap())
+        .collect();
+    let all = lightness(dir, "ordered.mp4", size);
+    assert_eq!(all.len(), 20);
+    let mut whole_groups = 0;
+    for frames in 1..=12 {
+        let count = frames.to_string();
+        let limit = ["-frames:v", count.as_str()];
+        let whole = native(dir, &[], "untimed.mp4", &limit, "whole.mp4");
+        assert!(whole.status.success(), "{frames}: {whole:?}");
+        let kept = lightness(dir, "whole.mp4", size);
+        assert_eq!(kept.len(), frames);
+        for (kept, frame) in kept.iter().zip(&all) {
+            assert!(kept.abs_diff(*frame) < 4, "{frames}: {kept} for {frame}");
+        }
+        let last = (frames - 1) as f64 / 10.0;
+        let in_order = shown[..frames].iter().all(|time| *time < last + 0.05);
+        whole_groups += usize::from(in_order);
+        // The next packet, and the one that starts the second group.
+        for index in [frames, 10] {
+            if index < frames || (index > frames && !in_order) {
+                continue;
+            }
+            break_packet(dir, "untimed.mp4", index);
+            for _ in 0..3 {
+                let _ = std::fs::remove_file(dir.join("mine.mp4"));
+                let result = native(dir, &[], "broken.mp4", &limit, "mine.mp4");
+                if in_order {
+                    assert!(result.status.success(), "{frames}, {index}: {result:?}");
+                    assert!(
+                        std::fs::read(dir.join("mine.mp4")).unwrap()
+                            == std::fs::read(dir.join("whole.mp4")).unwrap(),
+                        "{frames}, {index}"
+                    );
+                } else {
+                    let code = result.status.code();
+                    assert_eq!(code, Some(4), "{frames}, {index}: {result:?}");
+                }
+            }
+        }
+    }
+    assert!((2..12).contains(&whole_groups), "{shown:?}");
+}
+
+/// The P-picture decoded before a long run of B-pictures is shown after them
+/// all, however many of them come before the limit.
+#[test]
+fn a_limit_in_a_long_run_of_b_pictures_keeps_the_first_frames() {
+    let fixture = Fixture::new("encode-seek-long-run");
+    let dir = &fixture.0;
+    let size = 176 * 144;
+    for run in 7..=16 {
+        // A size and level that hold 4 frames.
+        untimed(dir, "176x144", &runs(40, run, "ref=1:level=10"));
+        let all = lightness(dir, "ordered.mp4", size);
+        assert_eq!(all.len(), 20);
+        for frames in run - 3..=run + 3 {
+            let count = frames.to_string();
+            let limit = ["-frames:v", count.as_str()];
+            let result = native(dir, &[], "untimed.mp4", &limit, "mine.mp4");
+            assert!(result.status.success(), "{run}, {frames}: {result:?}");
+            let kept = lightness(dir, "mine.mp4", size);
+            assert_eq!(kept.len(), frames);
+            for (kept, frame) in kept.iter().zip(&all) {
+                assert!(
+                    kept.abs_diff(*frame) < 4,
+                    "{run}, {frames}: {kept} for {frame}"
+                );
+            }
+        }
+    }
+}
+
+/// Writes `cut.mp4`: the first two thirds of `ten.mp4` with its index first.
+fn cut(dir: &Path) {
+    let fast = [
+        "-i",
+        "ten.mp4",
+        "-c",
+        "copy",
+        "-movflags",
+        "+faststart",
+        "cut.mp4",
+    ];
+    ffmpeg(&fast, dir);
+    let bytes = std::fs::read(dir.join("cut.mp4")).unwrap();
+    std::fs::write(dir.join("cut.mp4"), &bytes[..bytes.len() * 2 / 3]).unwrap();
+}
+
+/// An encode that fails on the source is refused, with or without a limit,
+/// and leaves the destination alone: FFmpeg can still write the file.
+#[test]
+fn an_encode_of_a_source_that_fails_to_decode_refuses() {
+    let fixture = sources("broken-whole");
+    let dir = &fixture.0;
+    break_packet(dir, "ten.mp4", 8);
+    cut(dir);
+    let mp3 = ["-c:a", "libmp3lame", "-q:a", "2"];
+    let cases: &[&[&str]] = &[&[], &["-an"], &["-q:v", "2"], &["-q", "2"], &mp3];
+    for file in ["broken.mp4", "cut.mp4"] {
+        for options in cases {
+            std::fs::write(dir.join("kept.mp4"), b"kept").unwrap();
+            let result = native(dir, &[], file, options, "kept.mp4");
+            assert_eq!(
+                result.status.code(),
+                Some(4),
+                "{file} {options:?}: {result:?}"
+            );
+            assert_eq!(std::fs::read(dir.join("kept.mp4")).unwrap(), b"kept");
+            ffmpeg(&[&["-i", file], *options, &["oracle.mp4"]].concat(), dir);
+        }
+    }
+}
+
+/// Only a command that encodes video, or audio beside video, is refused; a copy
+/// and an audio-only encode still fail. The streams of the cut file are not
+/// known, so an option that names one by its number does not count there.
+#[test]
+fn a_cut_source_refuses_only_encodes_with_video() {
+    let fixture = sources("cut-shapes");
+    let dir = &fixture.0;
+    break_packet(dir, "ten.mp4", 8);
+    cut(dir);
+    for (file, line, code) in [
+        ("cut.mp4", "-c copy", 1),
+        ("cut.mp4", "-an -c:0 copy", 1),
+        ("cut.mp4", "-an -c:v libx264 -c copy", 1),
+        ("cut.mp4", "-c:v libx264 -c:a aac -c copy", 1),
+        ("cut.mp4", "-vn", 1),
+        ("cut.mp4", "-map 0:a:0 -c:a aac", 1),
+        ("cut.mp4", "-map 0:0", 1),
+        ("cut.mp4", "-map 0 -map -0:v", 1),
+        ("cut.mp4", "-map 0:a -map 0:v", 4),
+        ("cut.mp4", "-map 0:v:0", 4),
+        ("cut.mp4", "-c:v libx264 -f matroska", 4),
+        ("cut.mp4", "-c:v copy -f matroska", 4),
+        ("cut.mp4", "-c copy -f matroska", 1),
+        ("cut.mp4", "-c:v copy -c:a aac", 4),
+        ("cut.mp4", "-c copy -c:v libx264", 4),
+        ("broken.mp4", "-map 0:0", 4),
+        ("broken.mp4", "-c:1 copy", 4),
+    ] {
+        let options: Vec<&str> = line.split(' ').collect();
+        std::fs::write(dir.join("kept.mp4"), b"kept").unwrap();
+        let result = native(dir, &[], file, &options, "kept.mp4");
+        assert_eq!(
+            result.status.code(),
+            Some(code),
+            "{file} {line}: {result:?}"
+        );
+        assert_eq!(std::fs::read(dir.join("kept.mp4")).unwrap(), b"kept");
+    }
+}
+
+/// FFmpeg would write over the source, which it recognizes only by the name.
+#[cfg(unix)]
+#[test]
+fn a_damaged_source_is_never_the_output() {
+    let fixture = sources("damaged-self");
+    let dir = &fixture.0;
+    break_packet(dir, "ten.mp4", 8);
+    cut(dir);
+    for file in ["cut.mp4", "broken.mp4"] {
+        let before = std::fs::read(dir.join(file)).unwrap();
+        std::os::unix::fs::symlink(file, dir.join("link.mp4")).unwrap();
+        std::fs::hard_link(dir.join(file), dir.join("hard.mp4")).unwrap();
+        for output in [file, &format!("./{file}"), "link.mp4", "hard.mp4"] {
+            let result = native(dir, &["-y"], file, &[], output);
+            assert_eq!(result.status.code(), Some(2), "{output}: {result:?}");
+            assert!(std::fs::read(dir.join(file)).unwrap() == before);
+        }
+        std::fs::remove_file(dir.join("link.mp4")).unwrap();
+        std::fs::remove_file(dir.join("hard.mp4")).unwrap();
+    }
 }
 
 /// The same with a limit and no seek: the damaged frame is one it keeps.
@@ -244,7 +571,7 @@ fn break_packet(dir: &Path, index: usize) {
 fn a_limit_in_a_source_that_fails_to_decode_refuses() {
     let fixture = sources("broken-limit");
     let dir = &fixture.0;
-    break_packet(dir, 8);
+    break_packet(dir, "ten.mp4", 8);
     let mp3 = ["-c:a", "libmp3lame", "-t", "1"];
     let cases: &[(&[&str], &[&str])] = &[
         (&["-t", "1"], &[]),
@@ -275,7 +602,7 @@ fn a_limit_in_a_source_that_fails_to_decode_refuses() {
 fn a_seek_in_a_source_that_fails_to_decode_refuses() {
     let fixture = sources("broken");
     let dir = &fixture.0;
-    break_packet(dir, 12);
+    break_packet(dir, "ten.mp4", 12);
     let seek: &[&str] = &["-ss", "0.24"];
     for (input, output) in [(seek, &[][..]), (&[], seek)] {
         std::fs::write(dir.join("kept.mp4"), b"kept").unwrap();
