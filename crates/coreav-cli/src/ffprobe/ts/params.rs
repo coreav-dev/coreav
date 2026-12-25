@@ -1957,16 +1957,19 @@ pub fn aac_explicit_sbr_rate(config: &[u8]) -> Option<u32> {
 /// captures of the corpus), and an HE-AAC frame shows it whenever it
 /// carries SBR data.
 pub fn aac_ends_with_sbr(block: &[u8]) -> bool {
-    let bit = |at: usize| -> Option<u8> {
-        let byte = *block.get(at / 8)?;
-        Some((byte >> (7 - (at % 8))) & 1)
-    };
+    let total = block.len().saturating_mul(8);
+    // Up to 15 bits, which lie in three bytes.
     let read = |at: usize, n: usize| -> Option<u32> {
-        let mut v = 0u32;
-        for k in 0..n {
-            v = (v << 1) | u32::from(bit(at.checked_add(k)?)?);
+        if at.checked_add(n)? > total {
+            return None;
         }
-        Some(v)
+        let word = match *block.get(at / 8..)? {
+            [a, b, c, ..] => [a, b, c, 0],
+            [a, b] => [a, b, 0, 0],
+            [a] => [a, 0, 0, 0],
+            [] => return None,
+        };
+        Some((u32::from_be_bytes(word) << (at % 8)) >> (32 - n))
     };
     let empty_fills_before = |end: usize| -> usize {
         let mut at = end;
@@ -2032,7 +2035,6 @@ pub fn aac_ends_with_sbr(block: &[u8]) -> bool {
             })
         })
     };
-    let total = block.len().saturating_mul(8);
     (3..11).any(|tail| {
         let Some(body_end) = total.checked_sub(tail) else {
             return false;
