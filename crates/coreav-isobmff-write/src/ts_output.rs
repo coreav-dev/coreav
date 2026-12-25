@@ -29,18 +29,23 @@ const AUDIO_TICKS: u64 = 31_500;
 const AUDIO_SAMPLES: u64 = 1_024;
 /// The system clock of H.222.0 2.4.2.1, in Hz.
 const SYSTEM_CLOCK: u32 = 27_000_000;
-/// Audio is copied from the frame this long before the edit list's start.
+/// Audio is copied from the frame this long before the edit list's start, or
+/// else from its last frame.
 const PREROLL: i64 = 90_000;
 /// Bytes read at once.
 const READ: usize = 1 << 20;
 
-/// The streams to copy, by their index in the file.
+/// The streams to copy, by their index in the file, and how.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Streams {
     /// The H.264 video.
     pub video: usize,
     /// The AAC-LC audio.
     pub audio: Option<usize>,
+    /// Whether an IDR picture with a buffering period right after another IDR
+    /// picture gets the parameter sets again, as FFmpeg writes them with
+    /// `-bsf:v h264_mp4toannexb` and not without.
+    pub repeats_sets: bool,
 }
 
 /// Copies `streams` of the ISO base media file `source` into an MPEG
@@ -63,7 +68,7 @@ pub fn copy<S: Source, W: Write>(
     let shared = RefCell::new(source);
     let video = track(&movie, streams.video, TrackKind::Video, Codec::H264)?;
     let config = config(video, b"avcC")?;
-    let converter = avc::Converter::read(config)?;
+    let mut converter = avc::Converter::read(config, streams.repeats_sets)?;
     let mut scanned = Budget::new(limits);
     starts_at_a_frame(&movie, video, &shared, limits, &mut scanned)?;
     let described = timing(&movie, video, config, &shared, limits, &mut scanned)?;
@@ -87,16 +92,15 @@ pub fn copy<S: Source, W: Write>(
         }
         None => None,
     };
-    let earliest = [Some(&video), audio.as_ref().map(|(listing, ..)| listing)]
+    // A video that starts after an audio left out stays late, as with FFmpeg.
+    let mut earliest = 0;
+    for listing in [Some(&video), audio.as_ref().map(|(listing, ..)| listing)]
         .into_iter()
         .flatten()
-        .filter_map(|listing| listing.next.as_ref().map(|sample| sample.dts))
-        .min()
-        .ok_or_else(|| unsupported("an empty file into MPEG-TS"))?;
-    if earliest > 0 {
-        return Err(unsupported(
-            "a file whose streams all start late into MPEG-TS",
-        ));
+    {
+        let first = listing.next.as_ref();
+        let first = first.ok_or_else(|| unsupported("a stream without frames into MPEG-TS"))?;
+        earliest = earliest.min(first.dts);
     }
     let sound = audio.as_ref().map(|(_, _, language)| *language);
     let mut writer = wire::Writer::new(out, described, sound);
@@ -144,7 +148,7 @@ pub fn copy<S: Source, W: Write>(
             }
             window.copy(&mut Shared(&shared), next.offset, next.size, &mut sample)?;
             let time = ticks(next.dts, shift)?;
-            let gap = group.precedes_a_gap(time, header.hertz(), listing.timescale);
+            let gap = group.precedes_a_gap(time, header.hertz(), listing.clock.timescale);
             let header = header.of(sample.len())?;
             if gap || group.is_full(time, header.len().saturating_add(sample.len())) {
                 writer.audio(group.start, time, &group.data)?;
@@ -208,10 +212,77 @@ struct Sample {
     presented: bool,
 }
 
+/// Turns the media times of a track into ticks of 90 kHz after the start of
+/// the file. As FFmpeg does, it first rounds an empty edit and the start, which
+/// it takes in microseconds, to ticks of the track.
+#[derive(Clone, Copy)]
+struct Clock {
+    timescale: u32,
+    offset: i64,
+    /// The media time that the edit list starts at.
+    first: i64,
+}
+
+impl Clock {
+    fn new(movie: &Movie, track: &Track) -> Result<Self, ExtractError> {
+        let first = match track.edit_list {
+            EditList::Simple { media_time, .. } => media_time,
+            _ => 0,
+        };
+        let start = movie.ffprobe_format_start_micros().ok_or_else(range)?;
+        let start = start.checked_mul(track.timescale.into());
+        let start = start.and_then(|start| Rational::new(start, 1_000_000));
+        let offset = track.rounded_presentation_offset(movie.timescale);
+        let offset = offset.zip(start).and_then(|(offset, start)| {
+            offset
+                .checked_sub(start.round())?
+                .checked_sub(i128::from(first))
+        });
+        Ok(Self {
+            timescale: track.timescale,
+            offset: offset
+                .and_then(|offset| i64::try_from(offset).ok())
+                .ok_or_else(range)?,
+            first,
+        })
+    }
+
+    fn ticks(self, media: i64) -> Result<i64, ExtractError> {
+        rounded(
+            media.checked_add(self.offset).ok_or_else(range)?,
+            self.timescale,
+        )
+    }
+
+    /// When the presentation of the track starts.
+    fn start(self) -> Result<i64, ExtractError> {
+        self.ticks(self.first)
+    }
+
+    fn sample(self, packet: Packet) -> Result<Sample, ExtractError> {
+        let end = packet.cts.checked_add(packet.duration.into());
+        let (dts, pts) = (self.ticks(packet.dts)?, self.ticks(packet.cts)?);
+        if pts < dts {
+            return Err(unsupported(
+                "a frame shown before its decode time into MPEG-TS",
+            ));
+        }
+        Ok(Sample {
+            offset: packet.offset,
+            size: packet.size,
+            dts,
+            pts,
+            end: self.ticks(end.ok_or_else(range)?)?,
+            keyframe: packet.keyframe,
+            presented: packet.presented,
+        })
+    }
+}
+
 /// The samples of a track in decode order, one ahead.
 struct Listing<'a, S> {
     packets: Packets<'a, Shared<'a, S>>,
-    timescale: u32,
+    clock: Clock,
     /// When the presentation of the track starts.
     start: i64,
     next: Option<Sample>,
@@ -226,19 +297,22 @@ impl<'a, S: Source> Listing<'a, S> {
         budget: &'a mut Budget,
     ) -> Result<Self, ExtractError> {
         let mut packets = movie.packets(track.index, Shared(shared), limits, budget)?;
-        let timescale = track.timescale;
-        let start = start(movie, track)?;
+        let clock = Clock::new(movie, track)?;
+        let start = clock.start()?;
         let mut next = None;
         for packet in packets.by_ref() {
-            let sample = clock(packet?, timescale)?;
-            if track.kind != TrackKind::Audio || sample.end > start.saturating_sub(PREROLL) {
-                next = Some(sample);
+            let sample = clock.sample(packet?)?;
+            let begins =
+                track.kind != TrackKind::Audio || sample.end > start.saturating_sub(PREROLL);
+            // The last frame stands for an audio that ends before.
+            next = Some(sample);
+            if begins {
                 break;
             }
         }
         Ok(Self {
             packets,
-            timescale,
+            clock,
             start,
             next,
         })
@@ -246,7 +320,7 @@ impl<'a, S: Source> Listing<'a, S> {
 
     fn take(&mut self) -> Result<Sample, ExtractError> {
         let next = self.packets.next().transpose()?;
-        let next = next.map(|next| clock(next, self.timescale)).transpose()?;
+        let next = next.map(|next| self.clock.sample(next)).transpose()?;
         let taken = core::mem::replace(&mut self.next, next);
         let taken = taken.ok_or(ExtractError::SourceChanged)?;
         if !taken.presented && taken.pts >= self.start {
@@ -258,38 +332,6 @@ impl<'a, S: Source> Listing<'a, S> {
             ));
         }
         Ok(taken)
-    }
-}
-
-fn clock(packet: Packet, timescale: u32) -> Result<Sample, ExtractError> {
-    let (Some(dts), Some(pts)) = (packet.presentation_dts, packet.pts) else {
-        return Err(unsupported("an edit list into MPEG-TS"));
-    };
-    let end = Rational::from_int(packet.duration.into());
-    let end = pts.checked_add(end).ok_or_else(range)?;
-    let (dts, pts) = (rounded(dts, timescale)?, rounded(pts, timescale)?);
-    if pts < dts {
-        return Err(unsupported(
-            "a frame shown before its decode time into MPEG-TS",
-        ));
-    }
-    Ok(Sample {
-        offset: packet.offset,
-        size: packet.size,
-        dts,
-        pts,
-        end: rounded(end, timescale)?,
-        keyframe: packet.keyframe,
-        presented: packet.presented,
-    })
-}
-
-fn start(movie: &Movie, track: &Track) -> Result<i64, ExtractError> {
-    match track.edit_list {
-        EditList::Simple { empty, .. } => {
-            rounded(Rational::from_int(empty.into()), movie.timescale)
-        }
-        _ => Ok(0),
     }
 }
 
@@ -306,13 +348,14 @@ fn starts_at_a_frame<S: Source>(
     if track.edit_list == EditList::None {
         return Ok(());
     }
-    let start = start(movie, track)?;
+    let clock = Clock::new(movie, track)?;
+    let start = clock.start()?;
     let mut first = None;
     for (index, packet) in movie
         .packets(track.index, Shared(shared), limits, budget)?
         .enumerate()
     {
-        let sample = clock(packet?, track.timescale)?;
+        let sample = clock.sample(packet?)?;
         if sample.keyframe && index > 0 && sample.pts <= start {
             return Err(unsupported("an edit list past a keyframe into MPEG-TS"));
         }
@@ -386,13 +429,10 @@ fn frame_duration<S: Source>(
 
 /// `time`, in ticks of `timescale`, as ticks of the 90 kHz clock, halves away
 /// from zero.
-fn rounded(time: Rational, timescale: u32) -> Result<i64, ExtractError> {
-    let den = i128::from(time.den).checked_mul(i128::from(timescale));
-    let den = den.filter(|den| *den > 0).ok_or_else(range)?;
-    let twice = time.num.checked_mul(180_000).ok_or_else(range)?;
-    let half = if twice < 0 { -den } else { den };
-    let ticks = twice.checked_add(half).ok_or_else(range)? / (2 * den);
-    i64::try_from(ticks).map_err(|_| range())
+fn rounded(time: i64, timescale: u32) -> Result<i64, ExtractError> {
+    let time = i128::from(time).checked_mul(90_000).ok_or_else(range)?;
+    let time = Rational::new(time, timescale.into()).ok_or_else(range)?;
+    i64::try_from(time.round()).map_err(|_| range())
 }
 
 fn ticks(time: i64, shift: i64) -> Result<u64, ExtractError> {

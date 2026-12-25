@@ -11,16 +11,17 @@
 | Edit lists | One media edit that starts at a frame of the video, after an empty edit or not | Edits that start between two frames, skip a keyframe or hide whole frames at the end; several edits |
 | H.264 | One SPS and one PPS in `avcC`, the same everywhere | Parameter sets that change |
 | AAC | LC, one or two channels, a rate ADTS has an index for | HE-AAC, more channels, a program config element |
-| Times | The first frame shown at 0, within one tick | Files where every stream starts late, a frame shown before its decode time, times past 2^33 ticks |
+| Times | Any start | A frame shown before its decode time, times past 2^33 ticks |
 
-`-bsf:v h264_mp4toannexb` is accepted and changes nothing, because the copy always converts. A refusal leaves the destination alone, also when it comes from a late sample: the output is written beside the destination and moved into place at the end.
+`-bsf:v h264_mp4toannexb` is accepted. The copy always converts, so it changes only where parameter sets repeat ("H.264 bytes"). A refusal leaves the destination alone, also when it comes from a late sample: the output is written beside the destination and moved into place at the end.
 
 ## Times and order
 
 FFmpeg's observed behavior, reproduced because every packet read back depends on it:
 
-- A time is the source's time rounded to the 90 kHz clock, minus the earliest decode time of all streams rounded the same way, plus 126,000 ticks (1.4 s).
-- An edit list hides frames; it does not remove them. Hidden video is written, and hidden audio from one second before the edit's start.
+- The start of the file is the earliest start of its streams, copied or not, in whole microseconds. It is rounded to ticks of each track and subtracted there, and an empty edit is rounded to ticks of its track too. Only then is a time rounded to the 90 kHz clock.
+- The output starts at 126,000 ticks (1.4 s), where the earliest decode time stands if it is before the start of the file, and else the start of the file.
+- An edit list hides frames; it does not remove them. Hidden video is written, and hidden audio from one second before the edit's start. Of an audio that ends before that, the last frame is written.
 - An edit that starts between two frames is left to FFmpeg, which moves the video to its start but not the audio.
 - Packets are written by decode time, the video first when two are equal. Every video packet is one PES packet.
 - Audio frames share PES packets, and only the first has a time. The others follow it without a gap. A PES packet ends when the next frame, with its 7-byte ADTS header, would take it past 2,930 bytes, or starts 0.35 s or more after its first one. It is written then, so it follows the video packets before that frame.
@@ -33,7 +34,8 @@ At 44.1 kHz a frame is 2,089.8 ticks long, so a reader computes other times for 
 
 - A sample without an access unit delimiter gets one in front (`00 00 00 01 09 f0`). H.222.0 2.14.1 requires it.
 - In a sample without parameter sets of its own, SPS and PPS go before the first IDR slice or buffering period SEI, whichever comes first.
-- The first NAL unit and every SPS and PPS have a 4-byte start code, the others one of 3 bytes.
+- With a buffering period right after an IDR picture they are not written, or with `-bsf:v h264_mp4toannexb` in front of the sample.
+- The first NAL unit, every SPS and PPS and the unit after sets in front of a sample have a 4-byte start code, the others one of 3 bytes.
 
 ## Transport packets
 
@@ -48,13 +50,15 @@ The writer keeps these rules of H.222.0 and stops with an error where a file wou
 - Every PES packet ends before the decode time of its first frame. FFmpeg writes the last audio frames after all the video, which is too late when the audio ends 0.35 s or more before it. Here they are written in time. That is the exception for the order: the frames and their times are the same.
 - Where the audio starts long before the video, the clock starts with the audio. FFmpeg states none until the first video packet.
 
+FFmpeg sets the random access indicator also on some I pictures that are not IDR pictures, in streams with one reference frame. Here only sync samples of the source have it. The packets read back are the same.
+
 **One rule stays broken, as in FFmpeg's output.** Video with frames more than 0.7 s apart must state a clock in the stream or in the descriptor (2.7.4). Where the SPS states none and the descriptor cannot give one, as above, the copy has none.
 
 **Not proven: the decoder buffer model.** An earlier writer simulated the buffers of H.222.0 2.4.2 for each file and refused those that it could not prove. It took only video of a constant rate up to 32 MiB, and refused most ordinary files. This writer sends each frame at the same place as FFmpeg does and makes no statement about buffer sizes. The earlier check refuses its output for the sources tried, as it does FFmpeg's: packets come in bursts, faster than the level's transport buffer drains, and no packet with only a clock stands at both ends. So a hardware decoder with only the buffers of the standard may drop data of a file with large frames. Players were not tested for this. Callers of `coreav_isobmff_write::ts_output` get the same writer.
 
 ## Verification
 
-- Packets of both streams (bytes, times, durations, flags, order) and decoded frames against the pinned FFmpeg, over frame rates from 2 to 60, audio from 8 to 96 kHz, B-frames, open GOP, slices, repeated headers, HRD, cuts with edit lists, and audio that starts late or ends early.
+- Packets of both streams (bytes, times, durations, flags, order) and decoded frames against the pinned FFmpeg, over frame rates from 2 to 60, audio from 8 to 96 kHz, B-frames, open GOP, slices, repeated headers, HRD, cuts with edit lists, streams that start late, and audio that ends early or long before a cut.
 - Audio with a gap against the times of the source, and the video beside it against FFmpeg.
 - The descriptor for each kind of SPS timing and sample table, from the bytes.
 - The clock interval, continuity, table interval and arrival of each frame, counted from the bytes of every output.

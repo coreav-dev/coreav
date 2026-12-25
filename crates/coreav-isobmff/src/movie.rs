@@ -885,6 +885,17 @@ impl Movie {
     /// duration in microseconds on their own, rounded to the nearest (halves
     /// away from zero); then the same rule on those values.
     pub fn ffprobe_format_duration_micros(&self) -> Option<i128> {
+        let (first, last) = self.ffprobe_format_bounds_micros()?;
+        Some(last.saturating_sub(first))
+    }
+
+    /// The format start as `ffprobe` reports it, in whole microseconds: the
+    /// start of the span of [`Movie::ffprobe_format_duration_micros`].
+    pub fn ffprobe_format_start_micros(&self) -> Option<i128> {
+        self.ffprobe_format_bounds_micros().map(|(first, _)| first)
+    }
+
+    fn ffprobe_format_bounds_micros(&self) -> Option<(i128, i128)> {
         let us =
             |r: Rational| Rational::new(r.num.checked_mul(1_000_000)?, r.den).map(Rational::round);
         let mut bounds = Vec::new();
@@ -903,9 +914,7 @@ impl Movie {
             };
             bounds.push((start, start.saturating_add(duration), is_av(span.kind)));
         }
-        let (first, last) =
-            format_bounds(&bounds, 1_000_000, |a, b| a.checked_add(b), |a, b| a < b)?;
-        Some(last.saturating_sub(first))
+        format_bounds(&bounds, 1_000_000, |a, b| a.checked_add(b), |a, b| a < b)
     }
 
     /// Presentation duration in seconds: the movie header duration when the

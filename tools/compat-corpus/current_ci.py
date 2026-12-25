@@ -15,6 +15,7 @@ sys.path[:0] = [str(HERE), str(HERE.parents[1] / 'scripts')]
 import decoded_output
 import oracle_pin
 import test_oracle
+import transport
 
 
 MUXER_DIAGNOSTIC = re.compile(
@@ -117,6 +118,9 @@ def verify(args, bindings, candidate, reference, env, ffmpeg, ffprobe, scratch):
             len(theirs) == 1 and form in (None, 'mp4', 'matroska', 'mpegts')) else ()
         result = decoded_output.compare(mine[name], theirs[name], ffmpeg, ffprobe, env, scratch, inputs,
                                          copied_streams=tuple(index for index, _, _ in mapping))
+        if result[0] == 'verified' and form == 'mpegts':
+            stated = transport.compare(mine[name], theirs[name], ffprobe, env)
+            result = result if stated[0] == 'verified' else stated
         if result[0] != 'verified':
             return result
     return 'verified', 'exact decoded output'

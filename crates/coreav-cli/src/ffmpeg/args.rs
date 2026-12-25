@@ -356,6 +356,8 @@ pub struct Command {
     pub noautorotate: bool,
     /// `-bsf:a aac_adtstoasc` on the output of a join.
     pub aac_filter: bool,
+    /// `-bsf:v h264_mp4toannexb` on an MPEG-TS output.
+    pub annexb_filter: bool,
     /// `-vn`.
     pub no_video: bool,
     /// `-an`.
@@ -1092,6 +1094,7 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
         segment_time: Rational::from_int(2),
         experimental: false,
         aac_filter: false,
+        annexb_filter: false,
         overwrite,
         stage: Stage::default(),
         #[cfg(feature = "native-opus-encoder")]
@@ -1265,7 +1268,7 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
             continue;
         }
         match option {
-            "-bsf:v" => {}
+            "-bsf:v" => command.annexb_filter = true,
             "-bsf:a"
                 if text == "aac_adtstoasc"
                     && matches!(command.demuxer, Some(Demuxer::Concat { .. })) =>
@@ -1836,6 +1839,7 @@ mod tests {
             )))
             .unwrap();
             assert_eq!(command.muxer, Muxer::Mpegts);
+            assert!(command.annexb_filter);
         }
         assert!(matches!(
             parse(&args("-i in.mp4 -c copy -bsf:v h264_mp4toannexb out.mp4")),

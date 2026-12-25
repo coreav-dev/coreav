@@ -23,7 +23,7 @@ fn sample(units: &[&[u8]]) -> Vec<u8> {
 fn converted(units: &[&[u8]]) -> Result<Vec<u8>, ExtractError> {
     let record = record();
     let mut out = Vec::new();
-    avc::Converter::read(&record)?.convert(&sample(units), &mut out)?;
+    avc::Converter::read(&record, false)?.convert(&sample(units), &mut out)?;
     Ok(out)
 }
 
@@ -77,10 +77,47 @@ fn samples_get_a_delimiter_and_parameter_sets_where_ffmpeg_puts_them() {
     }
 }
 
+/// A buffering period right after an IDR picture gets parameter sets only where
+/// the filter is asked for.
+#[test]
+fn parameter_sets_repeat_as_ffmpeg_repeats_them() {
+    let (buffering, idr, slice) = (&[6, 0, 1, 0x80, 0x80][..], &[0x65, 2][..], &[0x41, 1][..]);
+    let samples: [&[&[u8]]; 5] = [
+        &[buffering, idr],
+        &[buffering, idr],
+        &[idr],
+        &[slice],
+        &[buffering, idr],
+    ];
+    for (repeats, expected) in [
+        (false, [true, false, true, false, true]),
+        (true, [true, true, true, false, true]),
+    ] {
+        let record = record();
+        let mut converter = avc::Converter::read(&record, repeats).unwrap();
+        let written = samples.map(|units| {
+            let mut out = Vec::new();
+            converter.convert(&sample(units), &mut out).unwrap();
+            out.windows(SPS.len()).any(|bytes| bytes == SPS)
+        });
+        assert_eq!(written, expected, "{repeats}");
+        let mut out = Vec::new();
+        let units = [&[9, 0xf0][..], buffering, idr];
+        converter.convert(&sample(&units), &mut out).unwrap();
+        let sets = [(true, SPS), (true, PPS)];
+        let expected = [
+            &[(true, units[0])][..],
+            if repeats { &sets } else { &[] },
+            &[(repeats, buffering), (false, idr)],
+        ];
+        assert_eq!(out, stream(&expected.concat()), "{repeats}");
+    }
+}
+
 #[test]
 fn samples_that_ffmpeg_may_write_in_another_way_are_refused() {
     let slice = &[0x41, 1][..];
-    let refused: [&[&[u8]]; 8] = [
+    let refused: [&[&[u8]]; 9] = [
         &[],
         &[&[9, 0xf0]],
         // Other parameter sets, and one of the two.
@@ -88,7 +125,8 @@ fn samples_that_ffmpeg_may_write_in_another_way_are_refused() {
         &[SPS, slice],
         &[SPS, SPS, slice],
         &[PPS, PPS, slice],
-        // Data partitions.
+        // Filler, and data partitions.
+        &[&[0x0c, 0xff, 0x80], slice],
         &[&[0x42, 1]],
         // A buffering period after another message.
         &[&[6, 5, 1, 7, 0, 1, 0x80, 0x80], slice],
@@ -97,11 +135,11 @@ fn samples_that_ffmpeg_may_write_in_another_way_are_refused() {
         assert!(converted(units).is_err(), "{units:?}");
     }
     let record = record();
-    let converter = avc::Converter::read(&record).unwrap();
+    let mut converter = avc::Converter::read(&record, false).unwrap();
     for damaged in [&[0, 0, 0, 3, 0x41, 1][..], &[0, 0, 0, 0], &[0, 0, 0]] {
         assert!(converter.convert(damaged, &mut Vec::new()).is_err());
     }
-    assert!(avc::Converter::read(&record[..8]).is_err());
+    assert!(avc::Converter::read(&record[..8], false).is_err());
 }
 
 #[test]
@@ -132,10 +170,10 @@ fn only_plain_aac_lc_gets_an_adts_header() {
 
 #[test]
 fn times_round_to_the_nearest_tick_and_stay_in_33_bits() {
-    let of = |ticks, scale| rounded(Rational::from_int(ticks), scale).unwrap();
+    let of = |ticks, scale| rounded(ticks, scale).unwrap();
     assert_eq!([of(1_024, 44_100), of(-1_024, 44_100)], [2_090, -2_090]);
     assert_eq!([of(1, 180_000), of(-1, 180_000)], [1, -1]);
-    assert!(rounded(Rational::from_int(1), 0).is_err());
+    assert!(rounded(1, 0).is_err());
     assert_eq!(ticks(-126_000, START).unwrap(), 0);
     assert!(ticks(-126_001, START).is_err());
     assert_eq!(ticks((1 << 33) - 1, 0).unwrap(), (1 << 33) - 1);

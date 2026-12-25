@@ -258,7 +258,16 @@ fn unqualified_transport_options_and_sources_preserve_destinations_and_fallback(
     };
     let between = derived("between.mp4", &["-ss", "0.71"], &[]);
     let titled = derived("titled.mp4", &[], &["-metadata", "title=Title"]);
-    let late = derived("late.mp4", &["-itsoffset", "0.7"], &[]);
+    let named = derived(
+        "named.mp4",
+        &[],
+        &[
+            "-movflags",
+            "use_metadata_tags",
+            "-metadata",
+            "service_name=Name",
+        ],
+    );
     // An edit list that ends early, and one that starts after a keyframe.
     let edited = dir.join("edited.mp4");
     fixture(&ffmpeg, &edited, "30", "2", true, 60);
@@ -295,7 +304,7 @@ fn unqualified_transport_options_and_sources_preserve_destinations_and_fallback(
         (&input, vec![], vec!["-bsf:v", "null"], "out.ts"),
         (&between, vec![], vec![], "out.ts"),
         (&titled, vec![], vec![], "out.ts"),
-        (&late, vec![], vec![], "out.ts"),
+        (&named, vec![], vec![], "out.ts"),
         (&ends, vec![], vec![], "out.ts"),
         (&skips, vec![], vec![], "out.ts"),
         (&fragmented, vec![], vec![], "out.ts"),
@@ -343,6 +352,19 @@ fn unqualified_transport_options_and_sources_preserve_destinations_and_fallback(
         std::fs::remove_file(&output).unwrap();
         std::fs::remove_file(&reference).unwrap();
     }
+    // A role of the audio, which FFmpeg states in the transport stream.
+    let impaired = dir.join("impaired.mp4");
+    run(Command::new(&ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(&input)
+        .args(["-f", "lavfi", "-i", "sine=duration=1", "-c:v", "copy"])
+        .args(["-c:a", "aac", "-disposition:a:0", "hearing_impaired"])
+        .arg(&impaired));
+    let args = ["-y", "-i", impaired.to_str().unwrap(), "-c", "copy"];
+    let result = core(&[&args[..], &[output.to_str().unwrap()]].concat(), None);
+    assert_eq!(result.status.code(), Some(4));
+    assert!(!output.exists());
+
     let mut bytes = std::fs::read(&input).unwrap();
     let limits = coreav_isobmff::Limits::default();
     let movie = coreav_isobmff::probe(
@@ -670,4 +692,150 @@ fn audio_after_a_gap_keeps_its_time_where_ffmpeg_loses_it() {
         assert!(worst(&ours) < 0.000_05, "{rate}: {}", worst(&ours));
         assert!(worst(&theirs) > 0.05, "{rate}: {}", worst(&theirs));
     }
+}
+
+/// Files that do not start at 0 or with a whole tick, an audio that ends long
+/// before a cut, and parameter sets of pictures with buffering periods.
+#[test]
+fn starts_cuts_and_parameter_sets_match_the_pinned_ffmpeg() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        return;
+    };
+    let owner = scratch("starts");
+    let dir = &owner.0;
+    let made = |name: &str, inputs: &[&str], options: &[&str]| {
+        let path = dir.join(name);
+        run(Command::new(&ffmpeg)
+            .current_dir(dir)
+            .args(["-nostdin", "-v", "error"])
+            .args(inputs)
+            .args(options)
+            .arg(&path));
+        name.to_owned()
+    };
+    let encoded = |name: &str, rate: &str, duration: u32, sound: &str, options: &[&str]| {
+        let picture = format!("testsrc2=size=96x64:rate={rate}:duration={duration}");
+        let mut inputs = vec!["-f", "lavfi", "-i", &picture];
+        if !sound.is_empty() {
+            inputs.extend(["-f", "lavfi", "-i", sound]);
+        }
+        let common = ["-c:v", "libx264", "-threads:v", "1", "-c:a", "aac"];
+        made(name, &inputs, &[&common, options].concat())
+    };
+    let plain = encoded(
+        "plain.mp4",
+        "30000/1001",
+        2,
+        "sine=sample_rate=44100:duration=2",
+        &[],
+    );
+    let short = encoded(
+        "short.mp4",
+        "25",
+        5,
+        "sine=sample_rate=48000:duration=1",
+        &[],
+    );
+    let offset = |name: &str, first: &[&str], second: &[&str]| {
+        let inputs = [first, &["-i", &plain], second, &["-i", &plain]].concat();
+        let options = ["-map", "0:v", "-map", "1:a", "-c", "copy"];
+        made(
+            name,
+            &inputs,
+            &[&options[..], &["-movie_timescale", "1000"]].concat(),
+        )
+    };
+    let hrd = "nal-hrd=vbr:vbv-maxrate=1000:vbv-bufsize=1000";
+    let sources = [
+        // The first frame is shown after 0.
+        encoded("film.mp4", "24000/1001", 2, "", &["-use_editlist", "0"]),
+        encoded("fast.mp4", "60000/1001", 2, "", &["-use_editlist", "0"]),
+        encoded(
+            "coarse.mp4",
+            "25",
+            2,
+            "sine=sample_rate=24000:duration=2",
+            &[
+                "-video_track_timescale",
+                "1000",
+                "-avoid_negative_ts",
+                "make_non_negative",
+            ],
+        ),
+        // An empty edit that is no whole number of ticks, and all streams late.
+        offset("sound-late.mp4", &[], &["-itsoffset", "0.1"]),
+        offset("picture-late.mp4", &["-itsoffset", "0.021"], &[]),
+        made(
+            "all-late.mp4",
+            &["-itsoffset", "0.7", "-i", &plain],
+            &["-c", "copy"],
+        ),
+        // The audio ends 1.5 s and 2 s before the cut.
+        made(
+            "encoded-cut.mp4",
+            &["-ss", "2.5", "-i", &short],
+            &["-c:v", "libx264", "-threads:v", "1", "-c:a", "copy"],
+        ),
+        made(
+            "copied-cut.mp4",
+            &["-ss", "3", "-i", &short],
+            &["-c", "copy"],
+        ),
+        encoded("intra.mp4", "25", 1, "", &["-g", "1", "-x264-params", hrd]),
+    ];
+    let (output, reference) = (dir.join("out.ts"), dir.join("reference.ts"));
+    for source in &sources {
+        for options in [&[][..], &["-bsf:v", "h264_mp4toannexb"], &["-an"]] {
+            let source = dir.join(source);
+            let args = [
+                &["-y", "-i", source.to_str().unwrap(), "-c", "copy"],
+                options,
+            ]
+            .concat();
+            success(core(
+                &[&args[..], &[output.to_str().unwrap()]].concat(),
+                None,
+            ));
+            run(Command::new(&ffmpeg)
+                .args(["-nostdin", "-v", "error"])
+                .args(&args)
+                .arg(&reference));
+            // The place of the last audio differs.
+            let (ours, theirs) = (fields(&ffprobe, &output), fields(&ffprobe, &reference));
+            let case = format!("{} {options:?}", source.display());
+            assert_eq!(by_stream(ours), by_stream(theirs), "{case}");
+            check_transport(&output);
+        }
+    }
+}
+
+/// An output that cannot be written is an error, not a reason to start FFmpeg.
+#[cfg(unix)]
+#[test]
+fn a_failed_write_keeps_the_destination_and_starts_no_fallback() {
+    let Some((ffmpeg, _)) = tools() else {
+        return;
+    };
+    let owner = scratch("write");
+    let dir = &owner.0;
+    let input = dir.join("input.mp4");
+    fixture(&ffmpeg, &input, "30", "0", false, 60);
+    std::fs::write(dir.join("out.ts"), b"existing destination").unwrap();
+    let before = snapshot(dir);
+    // Files of at most one block, and an error past that instead of a signal.
+    let result = Command::new("sh")
+        .current_dir(dir)
+        .args(["-c", "trap '' XFSZ; ulimit -f 1; exec \"$0\" \"$@\""])
+        .arg(env!("CARGO_BIN_EXE_coreav"))
+        .args(["ffmpeg", "-y", "-i", "input.mp4", "-c", "copy", "out.ts"])
+        .env("COREAV_FALLBACK", &ffmpeg)
+        .output()
+        .unwrap();
+    assert_eq!(
+        result.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(snapshot(dir) == before, "a failed write left something");
 }

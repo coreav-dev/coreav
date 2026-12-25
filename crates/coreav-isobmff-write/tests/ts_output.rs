@@ -11,8 +11,9 @@ mod common;
 mod movies;
 
 use coreav_isobmff::{Limits, SliceSource};
+use coreav_isobmff_write::ExtractError;
 use coreav_isobmff_write::ts_output::{Streams, copy};
-use movies::{S, TrackSpec, aac_audio, h264_frames, movie};
+use movies::{S, TrackSpec, aac_audio, h264_slices, movie};
 
 /// A Baseline SPS of 320x240 whose video usability information is `vui`.
 fn sps(vui: &str) -> Vec<u8> {
@@ -41,48 +42,69 @@ fn video(timescale: u32, durations: &[u32]) -> TrackSpec {
     }
 }
 
-/// `tracks`, a video first, whose `avcC` holds `sps`.
-fn source(tracks: &[TrackSpec], sps: &[u8]) -> Vec<u8> {
-    let mut file = movie(tracks);
-    let kinds = "I".repeat(tracks[0].samples.len());
-    h264_frames(&mut file, &kinds);
-    let find = |file: &[u8], kind: &[u8]| file.windows(4).position(|w| w == kind).unwrap();
-    let size = (sps.len() as u16).to_be_bytes();
-    let sets = [&size[..], sps, &[1, 0, 2, 0x68, 0xee]].concat();
-    let grown = sets.len() as u32 - 1;
+fn find(file: &[u8], kind: &[u8; 4]) -> usize {
+    file.windows(4).position(|bytes| bytes == kind).unwrap()
+}
+
+/// Puts `bytes` at `at` in the first of each of the boxes `kinds`, and moves
+/// the samples behind them.
+fn insert(file: &mut Vec<u8>, at: usize, bytes: &[u8], kinds: &[&[u8; 4]]) {
     let add = |file: &mut [u8], at: usize| {
         let value = u32::from_be_bytes(file[at..at + 4].try_into().unwrap());
-        file[at..at + 4].copy_from_slice(&(value + grown).to_be_bytes());
+        file[at..at + 4].copy_from_slice(&(value + bytes.len() as u32).to_be_bytes());
     };
-    for kind in [
-        b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsd", b"avc1", b"avcC",
-    ] {
-        let at = find(&file[24..], kind) + 24;
-        add(&mut file, at - 4);
+    for kind in kinds {
+        let at = find(file, kind);
+        add(file, at - 4);
     }
     let offsets: Vec<_> = (0..file.len() - 4)
         .filter(|at| &file[*at..at + 4] == b"stco")
         .collect();
     for at in offsets {
-        add(&mut file, at + 12);
+        add(file, at + 12);
     }
+    file.splice(at..at, bytes.iter().copied());
+}
+
+const ENTRIES: [&[u8; 4]; 6] = [b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsd"];
+
+/// `tracks`, a video first, whose `avcC` holds `sps`.
+fn source(tracks: &[TrackSpec], sps: &[u8]) -> Vec<u8> {
+    let mut file = movie(tracks);
+    let sync = |sample: &S| sample.sync;
+    let idr: Vec<_> = tracks[0].samples.iter().map(sync).collect();
+    h264_slices(&mut file, &idr);
     let config = find(&file, b"avcC") + 4;
     file[config + 5] = 0xe1;
-    file.splice(config + 6..config + 7, sets);
+    let size = (sps.len() as u16).to_be_bytes();
+    let mut kinds = ENTRIES.to_vec();
+    kinds.extend([b"avc1", b"avcC"]);
+    // The record ends with a count of no picture parameter sets.
+    file[config + 6] = 1;
+    insert(&mut file, config + 6, &[&size[..], sps].concat(), &kinds);
+    let end = config + 6 + 2 + sps.len() + 1;
+    insert(&mut file, end, &[0, 2, 0x68, 0xee], &kinds);
     file
 }
 
-fn copied(source: &[u8], audio: Option<usize>) -> Vec<u8> {
+fn try_copied(source: &[u8], audio: Option<usize>) -> Result<Vec<u8>, ExtractError> {
     let mut out = Vec::new();
-    let streams = Streams { video: 0, audio };
+    let streams = Streams {
+        video: 0,
+        audio,
+        repeats_sets: false,
+    };
     copy(
         SliceSource::new(source),
         streams,
         &Limits::default(),
         &mut out,
-    )
-    .unwrap();
-    out
+    )?;
+    Ok(out)
+}
+
+fn copied(source: &[u8], audio: Option<usize>) -> Vec<u8> {
+    try_copied(source, audio).unwrap()
 }
 
 /// The payloads of the packets of `pid`, each with whether it starts a unit.
@@ -200,7 +222,7 @@ fn audio_times(stream: &[u8]) -> (Vec<u64>, usize) {
 /// the file's times is no gap.
 #[test]
 fn audio_after_a_gap_has_its_own_time() {
-    let copied = |timescale: u32, durations: &[u32]| {
+    let read = |timescale: u32, durations: &[u32]| {
         let mut sound = aac_audio(durations.len(), Vec::new());
         sound.timescale = timescale;
         for (sample, duration) in sound.samples.iter_mut().zip(durations) {
@@ -219,13 +241,13 @@ fn audio_after_a_gap_has_its_own_time() {
         durations.iter().map(start).collect()
     };
     let even = [1_024; 60];
-    let (times, packets) = copied(48_000, &even);
+    let (times, packets) = read(48_000, &even);
     assert_eq!(times, expected(48_000, &even));
 
     for gap in [4, 1_024, 4_096, 12_000] {
         let mut durations = even;
         (durations[3], durations[40]) = (1_024 + gap, 1_024 + gap);
-        let (times, more) = copied(48_000, &durations);
+        let (times, more) = read(48_000, &durations);
         assert_eq!(times, expected(48_000, &durations), "{gap}");
         assert!(more > packets, "{gap}");
     }
@@ -235,6 +257,119 @@ fn audio_after_a_gap_has_its_own_time() {
     let mut late = even;
     late[3] = 1_025;
     for (timescale, durations) in [(1_000, &rounded[..]), (48_000, &late)] {
-        assert_eq!(copied(timescale, durations).1, packets, "{timescale}");
+        assert_eq!(read(timescale, durations).1, packets, "{timescale}");
     }
+}
+
+/// Audio frames of `sizes` bytes beside 60 frames of video at 25 a second.
+fn sounding(sizes: &[u32]) -> [TrackSpec; 2] {
+    let mut sound = aac_audio(sizes.len(), Vec::new());
+    for (sample, size) in sound.samples.iter_mut().zip(sizes) {
+        sample.size = *size;
+    }
+    [video(12_800, &[512; 60]), sound]
+}
+
+/// Each frame of an audio PES packet has 7 bytes of ADTS header, and all of
+/// them have at most 2,930 bytes.
+#[test]
+fn audio_packets_hold_as_many_bytes_as_those_of_ffmpeg() {
+    for (size, packets) in [(1_458, 2), (1_459, 4)] {
+        let file = source(&sounding(&[size; 4]), &sps("0"));
+        assert_eq!(audio_times(&copied(&file, Some(1))).1, packets, "{size}");
+    }
+}
+
+#[test]
+fn tables_come_with_every_keyframe_and_every_100_ms() {
+    let mut frames = video(12_800, &[512; 60]);
+    let tables = |frames: &TrackSpec| {
+        let stream = copied(&source(std::slice::from_ref(frames), &sps("0")), None);
+        [0, 0x1000].map(|pid| payloads(&stream, pid).len())
+    };
+    assert_eq!(tables(&frames), [60; 2]);
+    // The first frame, and each third one: 120 ms.
+    for sample in &mut frames.samples[1..] {
+        sample.sync = false;
+    }
+    assert_eq!(tables(&frames), [20; 2]);
+}
+
+#[test]
+fn audio_is_random_access_and_keeps_an_open_language_open() {
+    let mut file = source(&sounding(&[200; 90]), &sps("0"));
+    // The mdhd of the audio, the second one.
+    let video = find(&file, b"mdhd") + 4;
+    let sound = video + find(&file[video..], b"mdhd");
+    for (code, expected) in [
+        ([0x55, 0xc4], &[0x0a, 4, b'u', b'n', b'd', 0][..]),
+        ([0x7f, 0xff], &[]),
+    ] {
+        file[sound + 24..sound + 26].copy_from_slice(&code);
+        let stream = copied(&file, Some(1));
+        let maps = payloads(&stream, 0x1000);
+        let entry = maps[0].1.windows(3).position(|b| b == [0x0f, 0xe1, 1]);
+        let entry = &maps[0].1[entry.unwrap() + 3..];
+        assert_eq!(entry[..2], [0xf0, expected.len() as u8]);
+        assert_eq!(&entry[2..2 + expected.len()], expected);
+        let starts = |packet: &&[u8]| packet[1] & 0x5f == 0x41 && packet[2] == 1;
+        let mut starts = stream.chunks_exact(188).filter(starts).peekable();
+        assert!(starts.peek().is_some());
+        assert!(starts.all(|packet| packet[3] & 0x20 != 0 && packet[5] & 0x40 != 0));
+    }
+}
+
+/// Sources whose copies would break a rule or differ from FFmpeg's.
+#[test]
+fn sources_outside_the_scope_are_refused() {
+    let set = sps("0");
+    let plain = || sounding(&[200; 90]);
+    let file = source(&plain(), &set);
+    assert!(try_copied(&file, Some(1)).is_ok());
+    let refused = |file: &[u8], reason: &str| {
+        let error = try_copied(file, Some(1)).unwrap_err().to_string();
+        assert!(error.contains(reason), "{error}, not {reason}");
+    };
+
+    let mut tracks = plain();
+    tracks[0].samples[30].offset = -1;
+    let early = source(&tracks, &set);
+    refused(&early, "a frame shown before its decode time");
+
+    let mut tracks = plain();
+    tracks[0].samples[30].duration = 0;
+    let still = source(&tracks, &set);
+    refused(&still, "decode times that do not increase");
+
+    let mut tracks = plain();
+    tracks[1].samples[30].offset = 9;
+    refused(&source(&tracks, &set), "reordered audio");
+
+    // MPEG-2 AAC-LC in place of MPEG-4 audio.
+    let mut other = file.clone();
+    let esds = find(&other, b"esds");
+    let object = other[esds..].windows(3).position(|b| b == [4, 17, 0x40]);
+    other[esds + object.unwrap() + 2] = 0x67;
+    refused(&other, "AAC without a configuration");
+
+    // Data in another file.
+    let mut external = file.clone();
+    let url = find(&external, b"url ");
+    external[url + 7] = 0;
+    refused(&external, "these sample tables");
+
+    // A second sample description, equal to the first.
+    let mut described = file.clone();
+    let entry = find(&described, b"avc1") - 4;
+    let size = u32::from_be_bytes(described[entry..entry + 4].try_into().unwrap());
+    let copy = described[entry..entry + size as usize].to_vec();
+    described[entry - 1] = 2;
+    insert(&mut described, entry, &copy, &ENTRIES);
+    refused(&described, "these sample tables");
+
+    // More times than samples.
+    let mut uneven = file;
+    let times = find(&uneven, b"stts") + 12;
+    uneven[times + 3] = 2;
+    refused(&uneven, "these sample tables");
 }

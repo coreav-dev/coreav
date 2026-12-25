@@ -59,7 +59,11 @@ pub(super) fn plan(
     {
         return Err(Refusal::not_native("MPEG-TS with a title"));
     }
-    Ok(Job::Mpegts(Streams { video, audio }))
+    Ok(Job::Mpegts(Streams {
+        video,
+        audio,
+        repeats_sets: command.annexb_filter,
+    }))
 }
 
 pub(super) fn write(command: &Command, streams: Streams) -> Result<serde_json::Value, Stop> {

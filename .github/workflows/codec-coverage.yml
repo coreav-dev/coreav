@@ -104,6 +104,7 @@ on:
       - tools/compat-corpus/encode_breadth.py
       - tools/compat-corpus/decoded_output.py
       - tools/compat-corpus/current_ci.py
+      - tools/compat-corpus/transport.py
       - tools/compat-corpus/r3.py
       - tools/compat-corpus/release_round.py
       - tools/compat-corpus/round_files.py

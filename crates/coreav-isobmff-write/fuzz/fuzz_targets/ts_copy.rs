@@ -13,7 +13,7 @@ fuzz_target!(|data: &[u8]| {
     for audio in [None, Some(1), Some(0)] {
         let video = usize::from(audio == Some(0));
         let mut out = Vec::new();
-        let copied = copy(SliceSource::new(data), Streams { video, audio }, &limits, &mut out);
+        let copied = copy(SliceSource::new(data), Streams { video, audio, repeats_sets: video == 1 }, &limits, &mut out);
         assert_eq!(out.len() % 188, 0);
         assert!(out.chunks_exact(188).all(|packet| packet[0] == 0x47));
         if copied.is_ok() {

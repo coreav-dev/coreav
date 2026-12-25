@@ -11,10 +11,13 @@ pub(super) struct Converter<'a> {
     length: usize,
     sps: &'a [u8],
     pps: &'a [u8],
+    /// Whether the last picture was an IDR picture.
+    after_idr: bool,
+    repeats_sets: bool,
 }
 
 impl<'a> Converter<'a> {
-    pub(super) fn read(record: &'a [u8]) -> Result<Self, ExtractError> {
+    pub(super) fn read(record: &'a [u8], repeats_sets: bool) -> Result<Self, ExtractError> {
         let sets = coreav_isobmff::avc_parameter_sets(record).unwrap_or_default();
         let ([sps, pps], Some(length)) = (sets.as_slice(), record.get(4)) else {
             return Err(unsupported(
@@ -30,20 +33,23 @@ impl<'a> Converter<'a> {
             length: usize::from(length & 3) + 1,
             sps,
             pps,
+            after_idr: false,
+            repeats_sets,
         })
     }
 
-    pub(super) fn convert(&self, sample: &[u8], out: &mut Vec<u8>) -> Result<(), ExtractError> {
+    pub(super) fn convert(&mut self, sample: &[u8], out: &mut Vec<u8>) -> Result<(), ExtractError> {
         out.clear();
+        let (mut buffering, mut idr) = (false, false);
         let (mut delimited, mut own_sets, mut coded) = (false, (0, 0), false);
         for nal in self.nals(sample) {
             let nal = nal?;
             match kind(nal) {
-                1 | 5 => coded = true,
+                1 | 5 => (coded, idr) = (true, kind(nal) == 5),
                 6 if buffering_period_follows(nal) => {
                     return Err(unsupported("this order of H.264 SEI into MPEG-TS"));
                 }
-                6 => {}
+                6 => buffering |= nal.get(1) == Some(&0),
                 7 if nal == self.sps => own_sets.0 += 1,
                 8 if nal == self.pps => own_sets.1 += 1,
                 9 => delimited = true,
@@ -56,12 +62,21 @@ impl<'a> Converter<'a> {
         if !delimited {
             out.extend_from_slice(&DELIMITER);
         }
-        let mut sets_due = own_sets == (0, 0);
+        // With a buffering period right after an IDR picture, FFmpeg writes them
+        // in front, and only where its filter is asked for.
+        let again = buffering && self.after_idr;
+        let mut sets_due = own_sets == (0, 0) && !again;
+        let mut sets_in_front = own_sets == (0, 0) && again && idr && self.repeats_sets;
         let mut first = true;
         for nal in self.nals(sample) {
             let nal = nal?;
             let kind = kind(nal);
             let starts = kind == 5 || kind == 6 && nal.get(1) == Some(&0);
+            if sets_in_front && kind != 9 {
+                put(out, true, self.sps);
+                put(out, true, self.pps);
+                (sets_in_front, first) = (false, true);
+            }
             if sets_due && starts {
                 put(out, true, self.sps);
                 put(out, true, self.pps);
@@ -70,6 +85,7 @@ impl<'a> Converter<'a> {
             put(out, first || matches!(kind, 7 | 8), nal);
             first = false;
         }
+        self.after_idr = idr;
         Ok(())
     }
 

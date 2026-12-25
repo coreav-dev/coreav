@@ -1728,6 +1728,8 @@ mapping, every mapping says `copy`, and every source file and stream
 index exists. Missing, mixed encode/copy, duplicate or malformed mappings
 do not qualify. Other output formats and codecs retain their existing
 eligibility rules. This does not change the V2 copy predicate.
+A copy to MPEG-TS must also state the packets, tags and marks of the
+reference, and a clock that is regular and ahead of the data.
 
 Every qualified stream still needs the same decoded samples or pixels,
 stream fields and available rational timing as the same-command reference.
