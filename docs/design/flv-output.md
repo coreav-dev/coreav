@@ -50,7 +50,9 @@ These commands go to the fallback, and nothing is written:
   than one input. A copy to FLV is one of them.
 - Audio other than one AAC encode of mono or stereo that starts at time 0.
 - A source that is not MP4 or MOV, or has covers or streams other than video and
-  audio.
+  audio. With `-re` or FLV output, an input that cannot be opened or recognized
+  is one too, such as an AVI file or the pattern of an image sequence. Other
+  commands reject it with exit status 1 or 3.
 - A video whose edit list does not start with a whole frame at time 0. FLV has
   no edit list to hide a part of a frame with.
 - A tag with one of the metadata's own names, or over 65,535 bytes.
@@ -65,8 +67,8 @@ These commands go to the fallback, and nothing is written:
 second at once and each later packet when it is due, and the encode ends with
 the stream that ends first. CoreAV encodes at full speed and then waits until
 FFmpeg would have read the last packet of that stream, at its decode time and
-not at the end of its frame (`ffmpeg::read_time`), before the output gets its name. The time limits of the
-encoders end before the wait.
+not at the end of its frame (`ffmpeg::read_time`), before the output gets its
+name. The time limits of the encoders end before the wait.
 
 The output appears only when it is complete, as with every command, so nothing
 outside can see that the reading was not paced. One difference can be seen:

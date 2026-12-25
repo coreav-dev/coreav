@@ -503,7 +503,8 @@ fn filtered_join(filtered: bool, stop: Stop) -> Stop {
 /// Runs `command`. An encode with video that a damaged source stops is a
 /// refusal: FFmpeg conceals what it cannot decode, reads a cut file as far as
 /// it goes, and writes the output, even over the source, which is refused
-/// here.
+/// here. So is a `-re` or FLV encode of an input that can't be read: FFmpeg
+/// reads more formats, and the frames of an image sequence.
 fn run_command(
     command: Command,
     strict_safe: StrictSafe,
@@ -523,23 +524,30 @@ fn run_command(
         #[cfg(feature = "native-h264-encoder")]
         attempt,
     ) {
-        Err(Stop::Failed(failure)) if failure.is_damage() => failure,
+        Err(Stop::Failed(failure)) => failure,
         result => return result,
     };
-    let encodes = read.map_or_else(
-        || would_encode_with_video(&command),
-        |reports| encodes_with_video(&command, &reports),
-    );
-    if !encodes {
+    let unread = read.is_none() && (command.realtime || command.muxer == Muxer::Flv);
+    let encodes = || {
+        read.map_or_else(
+            || would_encode_with_video(&command),
+            |reports| encodes_with_video(&command, &reports),
+        )
+    };
+    let reason = if failure.is_damage() && encodes() {
+        "an encode of a damaged source"
+    } else if unread {
+        "-re or FLV output with an input that cannot be read"
+    } else {
         return Err(Stop::Failed(failure));
-    }
+    };
     also_an_input(&command, Path::new(&command.output), &[])?;
     let json = failure.to_json();
     let message = json.get("message").and_then(serde_json::Value::as_str);
     Err(Refusal::NotNative(NotNative::property(
-        "an encode of a damaged source",
+        reason,
         format!(
-            "not supported by coreav ffmpeg: an encode of a damaged source: {}",
+            "not supported by coreav ffmpeg: {reason}: {}",
             message.unwrap_or_default()
         ),
     ))

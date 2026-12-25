@@ -361,6 +361,33 @@ fn a_named_pipe_is_left_to_the_fallback() {
     }
 }
 
+/// FFmpeg reads more formats, and `%d` as the frames of a sequence, so an input
+/// that CoreAV cannot read is a refusal and not an error.
+#[test]
+fn an_input_that_cannot_be_read_is_left_to_the_fallback() {
+    let files = Files::new("unread");
+    let y4m = files.path("in.y4m");
+    std::fs::write(&y4m, "YUV4MPEG2 W2 H2 F25:1 C420jpeg\nFRAME\n......").unwrap();
+    let kept = files.path("kept.flv");
+    std::fs::write(&kept, "kept").unwrap();
+    for input in [y4m, files.path("in%03d.png")] {
+        for (options, output) in [
+            (&[][..], "out.flv"),
+            (&["-re"], "out.flv"),
+            (&["-re"], "out.mp4"),
+            (&["-re"], "out.mkv"),
+            (&[], "kept.flv"),
+        ] {
+            let output = files.path(output);
+            let args = [options, &["-i", &input, "-c:v", "libx264", &output]].concat();
+            let run = coreav(&args).output().unwrap();
+            assert_eq!(run.status.code(), Some(4), "{args:?}");
+            assert_eq!(Path::new(&output).exists(), output == kept, "{args:?}");
+        }
+    }
+    assert_eq!(std::fs::read(&kept).unwrap(), b"kept");
+}
+
 /// The wait ends when the last packet of the stream that ends first is due,
 /// less the half second that is read at once: not at the end of its frame,
 /// and not with the longer stream.
