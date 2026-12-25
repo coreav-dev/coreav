@@ -352,7 +352,7 @@ mod tests {
         let mut child = std::process::Command::new("/bin/sh")
             .args([
                 "-c",
-                "dd bs=100 count=1 2>/dev/null >/dev/null; echo; read line",
+                "dd bs=100 count=1 2>/dev/null >/dev/null; echo; exec sleep 60",
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
