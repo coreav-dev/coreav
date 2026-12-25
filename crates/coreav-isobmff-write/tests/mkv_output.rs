@@ -585,6 +585,18 @@ fn a_copy_holds_the_tags_that_a_reader_takes() {
         assert!(segment.metadata_complete, "{count}");
     }
 
+    // Nearly all of the limit, in tags that each have a language.
+    let text = "t".repeat((1 << 20) - 200);
+    let names: Vec<String> = (0..15).map(|n| format!("N{n}-eng")).collect();
+    let full: Vec<_> = names
+        .iter()
+        .map(|name| (name.as_str(), text.as_str()))
+        .collect();
+    let small: Vec<String> = (0..7_500).map(|n| format!("S{n}-eng")).collect();
+    let small: Vec<_> = small.iter().map(|name| (name.as_str(), "")).collect();
+    let segment = copied_tags(&input, false, &full, &small);
+    assert_eq!(tag_texts(&segment).len(), 7_516);
+
     let keys: Vec<String> = (0..20_000).map(|n| format!("K{n}")).collect();
     let mut track: Vec<_> = keys.iter().map(|key| (key.as_str(), "v")).collect();
     track.push(("lyrics", &long[..2 << 20]));
@@ -611,6 +623,7 @@ fn a_tag_named_language_does_not_replace_the_language_of_its_track() {
     for (key, value, language, tags) in [
         ("LANGUAGE", "fra", "kor", &[("LANGUAGE", "fra")][..]),
         ("language", "kor", "kor", &[]),
+        ("language", "en", "kor", &[]),
     ] {
         let segment = copied_tags(&input, true, &[], &[(key, value)]);
         assert_eq!(segment.tracks[0].language, language, "{key}");
@@ -626,11 +639,17 @@ fn a_copy_keeps_the_source_tags_and_states_its_own_duration() {
     let file = [
         ("title", "T"),
         ("encoder", "old"),
+        ("creation_time", "2026-01-02T03:04:05Z"),
+        ("DURATION", "00:00:09.000000000"),
+        ("ENCODING_TOOL", "old"),
+        ("stereo_mode", "mono"),
         ("lyrics", long.as_str()),
     ];
     let track = [
         ("language", "kor"),
         ("title", "Track"),
+        ("creation_time", "2026-01-02T03:04:05Z"),
+        ("stereo_mode", "mono"),
         ("DURATION", "00:00:09.000000000"),
         ("handler_name", "H"),
     ];
@@ -647,13 +666,40 @@ fn a_copy_keeps_the_source_tags_and_states_its_own_duration() {
 }
 
 #[test]
+fn the_duration_tag_ends_with_the_latest_frame_not_the_last_stored() {
+    let rate = mkv::uint(0x23_E383, 40_000_000);
+    let blocks = [(0, true), (80, false), (40, false)]
+        .map(|(time, key)| mkv::simple_block(1, time, key, &[1, 2, 3]));
+    let track = mkv::video_track(1, "V_VP9", 16, 16, &rate);
+    let children = [
+        mkv::info(None),
+        mkv::el(mkv::TRACKS, &track),
+        mkv::cluster(0, &blocks),
+    ];
+    let segment = copied_tags(&mkv::file("matroska", &children), true, &[], &[]);
+    assert_eq!(tag_texts(&segment), [("DURATION", "00:00:00.120000000")]);
+}
+
+#[test]
 fn a_track_whose_end_is_not_known_keeps_the_source_duration_tag() {
     let input = mkv::file(
         "matroska",
         &[
             mkv::info(None),
             mkv::el(mkv::TRACKS, &mkv::video_track(1, "V_VP9", 16, 16, &[])),
-            mkv::cluster(0, &[mkv::simple_block(1, 0, true, &[1, 2, 3])]),
+            mkv::cluster(
+                0,
+                &[
+                    mkv::el(
+                        0xA0,
+                        &mkv::cat(&[
+                            mkv::el(0xA1, &[0x81, 0, 0, 0, 1, 2, 3]),
+                            mkv::uint(0x9B, 40),
+                        ]),
+                    ),
+                    mkv::simple_block(1, 40, false, &[1, 2, 3]),
+                ],
+            ),
         ],
     );
     let duration = [("DURATION", "00:00:09.000000000")];

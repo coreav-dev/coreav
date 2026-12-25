@@ -299,7 +299,10 @@ fn a_copy_to_matroska_keeps_the_source_tags_as_the_oracle_does() {
             .args(["-metadata:s:v", "title=Picture"])
             .args(["-metadata:s:a:0", "title=First"])
             .args(["-metadata:s:a:0", "language=kor"])
-            .args(["-metadata:s:a:1", "language=fre", "-y"])
+            .args(["-metadata:s:a:1", "language=fre"])
+            .args(["-metadata", "creation_time=2026-01-02T03:04:05Z"])
+            .args(["-metadata:s:a:0", "creation_time=2026-01-02T03:04:05Z"])
+            .arg("-y")
             .arg(&input));
         for (name, args) in [
             ("default", &["-c", "copy"][..]),
