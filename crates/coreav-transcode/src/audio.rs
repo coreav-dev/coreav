@@ -12,6 +12,8 @@
 //! decode, or one of more than two channels, is refused before the video
 //! encoder starts.
 
+mod live;
+
 use core::ops::Range;
 use std::borrow::Cow;
 use std::fs::File;
@@ -34,6 +36,7 @@ use coreav_worker::opus::{
     packets_for,
 };
 use coreav_worker::{ExecLauncher, HugePages};
+pub use live::LiveMp3;
 
 use crate::aac::{self, AacAudio};
 use crate::encoder::{EncoderLimits, Process, Sink, command, is_path};
@@ -964,6 +967,29 @@ pub fn encode_pcm(
     )
 }
 
+/// Refuses a `bitrate` outside `range`, and a `program` that is only a name.
+fn check_encoder(
+    codec: &str,
+    bitrate: Option<u32>,
+    range: std::ops::RangeInclusive<u32>,
+    program: &Path,
+) -> Result<(), Error> {
+    if bitrate.is_some_and(|b| !range.contains(&b)) {
+        return Err(Error::Unsupported(format!(
+            "an {codec} bit rate outside {} to {} bits a second",
+            range.start(),
+            range.end()
+        )));
+    }
+    if !is_path(program) {
+        return Err(encoder_error(format!(
+            "the {codec} encoder program must be a path, not a name: {}",
+            program.display()
+        )));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_with(
     decode: impl FnOnce(Option<usize>, &mut Feed<'_>) -> Result<(coreav_audio::Summary, u64), Error>,
@@ -979,32 +1005,11 @@ fn encode_with(
         Encode::Opus(s) => (s.stream, s.bitrate, MIN_BITRATE..=max_bitrate(8)),
         Encode::Aac(s, _) => (s.stream, s.bitrate, aac::MIN_BITRATE..=aac::MAX_BITRATE),
         Encode::Mp3(s, _) => {
-            let bitrate = match s.mode {
-                mp3::Mode::Constant(rate) => rate,
-                mp3::Mode::Quality(q) if q.is_finite() && (0.0..=9.0).contains(&q) => None,
-                mp3::Mode::Quality(_) => {
-                    return Err(Error::Unsupported("MP3 quality outside 0 to 9".into()));
-                }
-            };
+            let bitrate = s.mode.bitrate()?;
             (s.stream, bitrate, mp3::MIN_BITRATE..=mp3::MAX_BITRATE)
         }
     };
-    if bitrate.is_some_and(|b| !range.contains(&b)) {
-        return Err(Error::Unsupported(format!(
-            "an {} bit rate outside {} to {} bits a second",
-            encode.codec(),
-            range.start(),
-            range.end()
-        )));
-    }
-    let program = encode.program();
-    if !is_path(program) {
-        return Err(encoder_error(format!(
-            "the {} encoder program must be a path, not a name: {}",
-            encode.codec(),
-            program.display()
-        )));
-    }
+    check_encoder(encode.codec(), bitrate, range, encode.program())?;
     let spool = Spool::create(
         output,
         match encode {
@@ -2649,7 +2654,7 @@ mod tests {
     /// A directory of its own for `name`, with `body` in it as a `/bin/sh`
     /// script that stands in for the `ffmpeg` program.
     #[cfg(unix)]
-    fn ffmpeg_stand_in(name: &str, body: &str) -> (PathBuf, PathBuf) {
+    pub(super) fn ffmpeg_stand_in(name: &str, body: &str) -> (PathBuf, PathBuf) {
         let dir = std::env::temp_dir().join(format!("coreav-aac-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let script = dir.join("ffmpeg");

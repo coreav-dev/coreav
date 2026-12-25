@@ -23,6 +23,7 @@ import Help from '/snippets/help/ffmpeg.mdx';
 | One audio stream to `.wav` or `-f wav` | Signed 16-bit little-endian PCM, the default codec for WAV |
 | One audio stream with `-f s16le` or `-f f32le` after `-i` | Registered raw PCM paths to a file or standard output |
 | `-f s16le -ar RATE -ac CHANNELS` before `-i`, to WAV or raw S16 | Explicit mono/stereo raw input, with optional output rate conversion |
+| The same raw input to `-f mp3 -` | [MP3 on standard output](#mp3-from-raw-pcm-in-a-pipe) while the input arrives |
 
 In a build with a decoder backend, it also runs a command line that encodes the video with `libx264`, through [`coreav transcode`](/commands/transcode). The build's backends decode the video, and an `x264` program encodes it, or an `ffmpeg` program built with libx264 when no `x264` program is found. In strict-safe mode no `ffmpeg` program runs: the command line needs an `x264` program and a backend other than `ffmpeg-fallback` that decodes the video, and is refused with exit status 4 otherwise ([what strict-safe mode covers](/strict-safe#what-strict-safe-mode-covers)).
 
@@ -144,6 +145,16 @@ CoreAV preserves the source's presented sample count. The pinned FFmpeg adds sam
 coreav ffmpeg -i input.mp4 -c:a libmp3lame -b:a 128k output.mp4
 coreav ffmpeg -i input.mp4 -vn -c:a libmp3lame output.mp4
 ```
+
+### MP3 from raw PCM in a pipe
+
+Raw 16-bit PCM on standard input can go to MP3 on standard output. Each frame is written as soon as it is encoded, so a program can read the MP3 while it still writes the PCM. The input can also be a regular file.
+
+```sh
+produce-speech | coreav ffmpeg -f s16le -ar 24000 -ac 1 -i pipe:0 -c:a libmp3lame -b:a 64k -f mp3 -
+```
+
+The output has the bytes that FFmpeg writes: ID3v2.4 metadata and MP3 frames, without the Xing/Info frame of an MP3 file. The rates, `-b:a` and `-q:a` are those of [MP3 output](#mp3-output), and there is no limit on how long the input lasts. An output `-ar` or `-ac` may only repeat the input's. `-map`, `-t`, `-ss`, and MP3 from this input to a file go to `ffmpeg`, which then gets the whole input: CoreAV decides before it reads any of it.
 
 ### Several outputs
 
@@ -278,7 +289,7 @@ coreav --strict-safe ffmpeg -f s16le -ar 8000 -ac 2 -i input.pcm -ar 44100 outpu
 
 At an unchanged rate, S16 output copies integer bytes without a floating-point conversion. F32 output scales the input samples to floats. A changed output `-ar` uses a separate, independently derived compatibility kernel. Ratios requiring more than 1,024 phases, 4,096 taps or 65,536 coefficients are refused. Complete sample frames are required. Changed-rate headerless output requires the platform-specific exact registration described above. Unchanged-rate identity output is platform-independent. WAV retains its existing sized-input adapter.
 
-Raw input does not support seeking or duration options, explicit maps, channel mixing, stream copy, other input sample formats, FLAC or lossy output, filters, dither or soxr. Headerless F32 output is supported at the input rate. The [investigation plan and finite synthetic evidence](https://github.com/coreav-dev/coreav/blob/main/docs/design/audio-swr-parity-plan.md) describe the arithmetic and its limitations; matching those cases is not proof of general parity or measured command coverage.
+Raw input does not support seeking or duration options, explicit maps, channel mixing, stream copy, other input sample formats, FLAC output, lossy output other than [MP3 on standard output](#mp3-from-raw-pcm-in-a-pipe), filters, dither or soxr. Headerless F32 output is supported at the input rate. The [investigation plan and finite synthetic evidence](https://github.com/coreav-dev/coreav/blob/main/docs/design/audio-swr-parity-plan.md) describe the arithmetic and its limitations; matching those cases is not proof of general parity or measured command coverage.
 
 ## FLAC audio output
 

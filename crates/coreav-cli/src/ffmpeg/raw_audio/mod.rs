@@ -2,11 +2,16 @@
 mod aac;
 mod exact;
 mod flac;
+#[cfg(feature = "transcode")]
+mod mp3;
 mod mp4;
 mod record;
 #[cfg(test)]
 mod tests;
 mod wav;
+
+#[cfg(feature = "transcode")]
+pub(super) use mp3::write as write_mp3;
 
 use super::args::{self, AviAudio, Codec, Command, Encoding, MapMetadata, Muxer};
 use super::{Refusal, Stop};
@@ -903,6 +908,75 @@ fn audio_failure(error: Error) -> WriteFailure {
     }
 }
 
+/// The codec that `command` gives the one audio stream of a raw PCM input:
+/// `default` without an option for it.
+fn effective_codec(command: &Command, default: Codec) -> Codec {
+    command
+        .codecs
+        .iter()
+        .rev()
+        .find(|(spec, _)| {
+            matches!(
+                spec,
+                args::Spec::All
+                    | args::Spec::Index(0)
+                    | args::Spec::Kind(crate::ffprobe::args::Kind2::Audio, None | Some(0))
+            )
+        })
+        .map_or(default, |(_, codec)| *codec)
+}
+
+/// The whole sample frames of an input, as they arrive.
+struct SampleFrames<R> {
+    input: R,
+    /// The bytes of one sample frame.
+    frame: usize,
+    bytes: Vec<u8>,
+    /// The whole frames in `bytes`, and the end of what was read after them.
+    whole: usize,
+    end: usize,
+}
+
+impl<R: Read> SampleFrames<R> {
+    fn new(input: R, format: RawS16Format) -> Self {
+        Self {
+            input,
+            frame: usize::from(format.channels()) * 2,
+            bytes: vec![0; 65_536],
+            whole: 0,
+            end: 0,
+        }
+    }
+
+    /// The next frames, or `None` at the end of the input.
+    fn next(&mut self) -> Result<Option<&[u8]>, Error> {
+        let lost = || Error::Invalid("raw PCM read buffer");
+        loop {
+            self.bytes.copy_within(self.whole..self.end, 0);
+            self.end -= self.whole;
+            self.whole = 0;
+            let room = self.bytes.get_mut(self.end..).ok_or_else(lost)?;
+            let count = match self.input.read(room) {
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                result => result.map_err(Error::Output)?,
+            };
+            if count == 0 {
+                return Ok(None);
+            }
+            self.end += count;
+            self.whole = self.end / self.frame * self.frame;
+            if self.whole > 0 {
+                return self.bytes.get(..self.whole).ok_or_else(lost).map(Some);
+            }
+        }
+    }
+
+    /// Whether the input ended inside a sample frame.
+    fn cut(&self) -> bool {
+        self.end > self.whole
+    }
+}
+
 pub(super) fn write_raw(
     command: &Command,
     format: RawS16Format,
@@ -912,18 +986,7 @@ pub(super) fn write_raw(
         return Err(Refusal::not_native("raw PCM with stream mapping or disabled audio").into());
     }
     let (codec, packing) = packing(command);
-    let mut effective = codec;
-    for (spec, value) in &command.codecs {
-        if matches!(
-            spec,
-            args::Spec::All
-                | args::Spec::Index(0)
-                | args::Spec::Kind(crate::ffprobe::args::Kind2::Audio, None | Some(0))
-        ) {
-            effective = *value;
-        }
-    }
-    if effective != codec
+    if effective_codec(command, codec) != codec
         || command
             .channels
             .is_some_and(|channels| channels != format.channels())
@@ -961,7 +1024,7 @@ pub(super) fn write_raw(
         coreav_audio::raw::RawS16Plan::new(format, command.sample_rate, bytes, &limits)
             .map_err(prestart)?;
     }
-    let mut input: Box<dyn Read> = if pipe {
+    let input: Box<dyn Read> = if pipe {
         Box::new(crate::stdin::Stdin::lock())
     } else {
         Box::new(
@@ -969,6 +1032,7 @@ pub(super) fn write_raw(
                 .map_err(|e| Stop::Failed(Error::Output(e).into()))?,
         )
     };
+    let mut input = SampleFrames::new(input, format);
     let placement = if args::stdout(&command.output) {
         Placement::Now { force: false }
     } else {
@@ -977,31 +1041,10 @@ pub(super) fn write_raw(
     let mut run = |out: &mut dyn Write| -> Result<serde_json::Value, Error> {
         let mut sink = Bytes(out);
         let mut stream = RawS16Stream::new(format, output, &limits, &mut sink)?;
-        let frame = usize::from(format.channels()) * 2;
-        let mut bytes = [0u8; 65_536];
-        let mut held = 0;
-        loop {
-            let tail = bytes
-                .get_mut(held..)
-                .ok_or(Error::Invalid("raw PCM read buffer"))?;
-            let count = match input.read(tail) {
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                result => result.map_err(Error::Output)?,
-            };
-            if count == 0 {
-                break;
-            }
-            let end = held + count;
-            let complete = end / frame * frame;
-            stream.write(
-                bytes
-                    .get(..complete)
-                    .ok_or(Error::Invalid("raw PCM read buffer"))?,
-            )?;
-            bytes.copy_within(complete..end, 0);
-            held = end - complete;
+        while let Some(samples) = input.next()? {
+            stream.write(samples)?;
         }
-        if held != 0 {
+        if input.cut() {
             return Err(Error::Invalid("raw PCM input ends inside a sample frame"));
         }
         stream.finish()?;

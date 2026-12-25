@@ -104,6 +104,8 @@ Native H.264 output accepts `-b:v`, `-crf`, `-preset` and `-s` within the transc
 
 Headerless audio output accepts `-f f32le` and `-f s16le`, their matching PCM codecs, and stdin/stdout descriptors through the [registered raw audio pipeline](raw-audio-pipes.md). Decoder eligibility distinguishes exact and conformance-only paths, while downmix, rate conversion and packing always require exact registration. Unregistered stages keep the fallback and strict-safe exit 4. [Bounded standalone WAVE PCM input](wav-pcm-source.md) reuses the existing parser's validated data spans; probing support alone never grants source eligibility.
 
+Raw `s16le` input from a pipe or a regular file also encodes to MP3 on standard output, frame by frame while the input arrives ([transcode.md](transcode.md), "MP3 while the input arrives"). Every refusal comes before the first read, so the fallback still gets the whole pipe.
+
 [Bounded standalone FLAC input](standalone-flac-pcm.md) supports known-length 16/24-bit mono/stereo to unchanged-rate/channel raw S16/F32. Its source loader reuses the metadata walk and retains the complete encoded payload under existing caps. A two-phase audio API validates integrity before publication and emits the same immutable bytes; it does not buffer a decoded file or relax decoder eligibility.
 
 [Integer WAVE-to-WAV output](wave-pcm-wav-output.md) supports file input and output with unchanged mono/stereo channels and sample rate, using S16 output by default or explicit `pcm_s16le`. It preserves complete pinned WAV bytes, including the encoder tag. Other input metadata requires `-map_metadata -1`; changed channels/rates, float sources, timing and WAV pipes retain fallback.
