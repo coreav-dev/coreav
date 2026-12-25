@@ -694,6 +694,8 @@ The same for clips of photographs that move, and of text, eight for each kind:
 | Text scrolling fast | +0.6 (+3.3) | +0.5 (+3.0) |
 | Text scrolling slowly | 0.0 (0.0) | 0.0 (0.0) |
 
+On eight more clips of each kind, measured after the rules were fixed, pans with a flash every 3 to 12 pictures lose 0.6% on average and up to 7.3% at an interval of 250 (0.1% and 3.9% at 32), and pans with every second pair of pictures lit 1.3% and up to 9.3% (0.9% and 6.3%). The other eight kinds lose at most 1.9% (1.7%).
+
 The losses on flashes, cuts and scrolling text come from the mode bits of intra 4x4: with that rule alone the worst clips lose the same. The rate for motion adds the loss on captions, which are 0.1% worse on average and 0.8% at worst without it at an interval of 250.
 
 Variants measured on the reference inputs at an interval of 250, weighted mean against main. Their motion bits in fades count 2.5 to 4.5 times, the rate before the section above:
@@ -729,6 +731,7 @@ A run also holds three B pictures when the picture four after the last reference
 - A group is not coded again as shorter ones when the bytes left for the whole stream are fewer than one picture limit for each of its pictures. The stream limit may then be what it passed, and shorter groups cost more in total.
 - Later pictures are predicted from other reference pictures than without this rule, so a stream can still hold a picture some bytes larger than before. A caller that sets a byte cap close to the size of its stream can therefore reach it sooner. `coreav` commands set no cap of their own: they use the encoder's 1,000,000 bytes per picture and the transcode path's 64 GiB for the whole stream.
 - The choice reads only source pictures and coded bytes, so it does not depend on the thread count.
+- A flash that repeats is kept as a [long-term reference picture](#repeated-flashes) for the next one.
 
 Ceiling counted first: a search that codes every arrangement of the next four pictures and keeps the best gains 2.37% at an IDR interval of 250 and 2.17% at 32 on the 60-picture inputs. It looks eight pictures ahead, so it is an estimate and not a bound.
 
@@ -824,6 +827,38 @@ This design at QP 22, 28, 34 and 40, where the longer clips hold 300 pictures (6
 The thresholds and the rule that two large changes in a row end the wait were chosen on these five inputs, from the variants above. Other video may gain less, and it can lose: nearly still synthetic bars with light noise cost 44 bytes more over 90 pictures for the same reconstruction, which is 2.7% at an interval of 250. E's streams do not change. At 250 on the longer clips the other two sets of QPs have planes that lose more than 0.5%: at QP 24, 30, 36 and 42 B loses 1.4% (Y), 2.7% (U) and 2.4% (V), and D's V 0.6%; at QP 20, 26, 32 and 38 A's V loses 2.7% and D's U 0.7%. Averaged over the three sets, no plane loses more than 0.2%.
 
 Against x264 medium with PSNR tuning at one thread, the weighted mean is +2.10% and +2.23% at 250 on two hosts, whose x264 streams differ, and +4.00% at 32, from +3.79% and +5.19% in the runs for the [rate weight](#rate-weight-for-every-picture-type). Wall time against main, the mean over the ten timing cells of the ratio of median times: 0.996 and 1.017 at one thread and 0.988 and 0.991 at default threads in two runs at 250, and 1.004 and 0.991 at 32. B takes 1 to 8% longer at one thread and 2 to 4% at default threads, most likely because its pictures cost little to code and more of them are copied and searched.
+
+### Repeated flashes
+
+With three B pictures for every flash, each flash was coded anew: about 480 bytes instead of 135 on one clip. A flash that repeats is now a P picture kept as the long-term reference picture.
+
+- The encoder keeps the quarter-resolution luma of the last flash: a B picture for which the reference picture before it saves at most a fifth of the intra cost, and which differs from it by at least 0.75 levels a sample, when the reference picture after it changed little.
+- A later picture that breaks from its reference picture in the same way, and costs less than half as much to predict from that flash, repeats it. The pictures held before it are coded as a group, and it waits. Up to three pictures in a row may wait, no more than a run holds anyway.
+- When the next picture changed little from the reference picture before the flash, the light has returned. Each waiting picture is then coded as a P picture with a QP offset of 5, that of the middle B picture. Its list 0 starts with the long-term reference picture (clause 8.2.4.3.2), and it takes the place of that picture with `LongTermFrameIdx` 0 (memory management operations 4 and 6). When there is none yet and four short-term reference pictures are held, operation 1 removes the oldest. `max_num_ref_frames` stays 4.
+- The next pictures are predicted from the reference picture before the flash, as if the flash were not there. Long-term reference pictures come last in the initial list 0 of P pictures, so other slices need no change. As an ordinary P picture that ends its run, the flash was the only earlier reference picture of the B pictures after it, the next P picture had to reach further back, and the lookahead compared the next pictures with it. Few flashes far apart then lost up to 15%.
+- When the fourth picture shows that the light stays on, or another picture comes, the waiting pictures are coded as a run by the rules above. P pictures then leave the long-term reference picture out until the next kept flash, because its coarser quantizer would hold back the quality of all pictures after it.
+- The first flash is still a B picture, because a single one costs less that way. When a repeated flash is too large as a P picture, the rules above decide as if it were new.
+
+Weighted BD-rate at QP 22, 28, 34 and 40 against the encoder without this rule, clips of 320x192 and 40 pictures, 16 of each kind, made and measured after the rule was fixed, in percent, as mean and worst clip:
+
+| Clips | Interval 250 | Interval 32 |
+|---|---:|---:|
+| Pan, a flash every 3 to 12 pictures | −9.6 (+4.7) | −7.3 (+2.1) |
+| Pan, every second picture lit | −36.4 (0.0) | −29.7 (0.0) |
+| Pan, every second pair of pictures lit | −10.1 (+0.3) | −7.6 (+4.1) |
+| Pan, three of every six pictures lit | −6.9 (0.0) | −3.8 (0.0) |
+| Pan, two flashes 15 to 18 pictures apart | −0.5 (+0.7) | −0.7 (0.0) |
+| Pan, two flashes four pictures apart | −1.3 (+6.2) | −0.9 (+5.4) |
+| Pan, two flashes eight pictures apart | −1.1 (0.0) | −0.8 (0.0) |
+| Pan, three flashes six pictures apart | −4.4 (+6.3) | −3.8 (+4.8) |
+| Still picture, two flashes | −2.0 (0.0) | −1.5 (0.0) |
+| Pan, light added evenly in two pictures | −1.5 (+0.4) | −1.5 (0.0) |
+| Pan, flashes that grow brighter | −0.6 (+3.2) | −0.6 (+2.2) |
+| Pan, a dark picture every 3 to 12 pictures | −3.4 (0.0) | −2.0 (0.0) |
+| Pan, another picture shown every 3 to 12 pictures | −27.4 (0.0) | −18.9 (0.0) |
+| Pan, two flashes, then the light stays on | +0.1 (+10.0) | +0.1 (+8.8) |
+
+Ten more kinds of changing light, among them one flash, flicker, exposure changes and longer lit periods, 25 kinds without flashes and the fades above give the same streams. So do 85 of the 90 clips that the section on higher rates starts from. The other five, flashes over a picture that hardly moves, gain 13.9% on average at an interval of 250 and 9.2% at 32, and none loses. Ending every run at a flash instead, repeated or not, loses 4.0% on A.
 
 ## Comparison basis
 

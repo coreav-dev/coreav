@@ -83,6 +83,8 @@ pub(crate) struct Reference {
     planes: Vec<u8>,
     quarter: [[Range<usize>; 2]; 16],
     chroma_planes: [Vec<u8>; 2],
+    /// The frame_num of an I or P picture.
+    pub(crate) number: u8,
 }
 
 /// Where [`Reference::luma`] finds one block's samples for each vector.
@@ -142,6 +144,7 @@ impl Reference {
                     })
                 }),
                 chroma_planes: [zeros(chroma.len())?, zeros(chroma.len())?],
+                number: 0,
             },
         })
     }

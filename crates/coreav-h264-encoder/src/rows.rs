@@ -363,6 +363,7 @@ mod tests {
                     b: false,
                     reference: true,
                     release: false,
+                    keep: None,
                     active: [0; 2],
                     order: 0,
                     id: 0,

@@ -2293,6 +2293,277 @@ fn changing_frames(steps: &[Step]) -> Vec<Vec<u8>> {
     frames
 }
 
+/// The access units each call returns for `count` pictures that stay the same
+/// except where `lit` shows one other picture, and then for `finish`, after
+/// they decoded to the reconstruction. Units of the calls from `at` on are
+/// capped at `cap` bytes.
+fn flashing(
+    lit: &[usize],
+    count: usize,
+    idr_interval: u32,
+    cap: (usize, usize),
+) -> Vec<Vec<AccessUnit>> {
+    let mut frames = changing_frames(&vec![Step::Same; count - 1]);
+    let flash = changing_frames(&[Step::Flash]).remove(1);
+    for &at in lit {
+        frames[at].clone_from(&flash);
+    }
+    coded_calls(&frames, idr_interval, cap)
+}
+
+/// The access units each call returns for `frames` of 96x64, and then for
+/// `finish`, as in [`flashing`].
+fn coded_calls(
+    frames: &[Vec<u8>],
+    idr_interval: u32,
+    (at, cap): (usize, usize),
+) -> Vec<Vec<AccessUnit>> {
+    let mut s = settings(96, 64, 26);
+    s.gop = Gop::Fixed { idr_interval };
+    let mut encoder = Encoder::with_threads(s, Limits::default(), 2).unwrap();
+    let mut calls = Vec::new();
+    for (index, raw) in frames.iter().enumerate() {
+        if index == at {
+            encoder.limits.access_unit_bytes = cap;
+        }
+        calls.push(encoder.encode(raw_picture(raw, 96, 64)).unwrap());
+    }
+    calls.push(encoder.finish().unwrap());
+    let mut units: Vec<_> = calls.iter().flatten().collect();
+    let nals: Vec<_> = units.iter().flat_map(|unit| unit.nals.clone()).collect();
+    units.sort_by_key(|unit| unit.presentation);
+    let decoded = decoded_pictures(&nals);
+    assert_eq!(decoded.len(), frames.len());
+    for (decoded, unit) in decoded.iter().zip(&units) {
+        assert_eq!(decoded, &unit.reconstruction);
+    }
+    calls
+}
+
+fn unit_size(unit: &AccessUnit) -> usize {
+    unit.nals.iter().map(Vec::len).sum()
+}
+
+fn presentations(units: &[AccessUnit]) -> Vec<u64> {
+    units.iter().map(|unit| unit.presentation).collect()
+}
+
+const UNCAPPED: (usize, usize) = (0, 1_000_000);
+
+/// The reference pictures a decoder holds (clause 8.2.5): the frame_num of
+/// the short-term ones in decoding order, whether there is a long-term one,
+/// and whether MaxLongTermFrameIdx allows one.
+#[derive(Default)]
+struct Marked {
+    short: Vec<u32>,
+    long: bool,
+    allowed: bool,
+}
+
+impl Marked {
+    /// Marks a coded slice's picture and those before it, and returns whether
+    /// it becomes the long-term reference picture.
+    fn mark(&mut self, nal: &[u8]) -> bool {
+        if nal[0] == 0x65 {
+            *self = Self {
+                short: vec![0],
+                ..Self::default()
+            };
+            return false;
+        }
+        if nal[0] == 0x01 {
+            return false;
+        }
+        let mut r = nal_reader(nal);
+        assert_eq!(r.ue(), 0);
+        let b = r.ue() == 6;
+        r.ue();
+        let number = r.u(4);
+        r.u(crate::syntax::POC_LSB_BITS);
+        if b {
+            r.bit();
+        }
+        let active = if r.bit() == 1 { r.ue() + 1 } else { 1 };
+        assert!(active as usize <= self.short.len() + usize::from(self.long));
+        if r.bit() == 1 {
+            loop {
+                match r.ue() {
+                    0 => {
+                        let back = r.ue() + 1;
+                        assert!(self.short.contains(&((number + 16 - back) % 16)));
+                    }
+                    2 => assert!(self.long && r.ue() == 0),
+                    end => {
+                        assert_eq!(end, 3);
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(!b || r.bit() == 0);
+        let mut keeps = false;
+        if r.bit() == 1 {
+            loop {
+                match r.ue() {
+                    1 => {
+                        let gone = (number + 16 - r.ue() - 1) % 16;
+                        let at = self.short.iter().position(|&short| short == gone);
+                        self.short.remove(at.unwrap());
+                    }
+                    4 => {
+                        assert_eq!(r.ue(), 1);
+                        self.allowed = true;
+                    }
+                    6 => {
+                        assert!(self.allowed && r.ue() == 0);
+                        keeps = true;
+                    }
+                    end => {
+                        assert_eq!(end, 0);
+                        break;
+                    }
+                }
+            }
+        } else if self.short.len() + usize::from(self.long) == crate::api::REFERENCES {
+            self.short.remove(0);
+        }
+        if keeps {
+            self.long = true;
+        } else {
+            self.short.push(number);
+        }
+        assert!(self.short.len() + usize::from(self.long) <= crate::api::REFERENCES);
+        keeps
+    }
+}
+
+#[test]
+fn a_repeated_flash_is_kept_beside_the_other_reference_pictures_once_the_light_returns() {
+    let calls = flashing(&[3, 8, 13, 14, 19], 23, 32, UNCAPPED);
+    // The first flash is a B picture. The second ends the run before it and
+    // waits for the picture after it.
+    assert_eq!(presentations(&calls[6]), [4, 3]);
+    assert_eq!(presentations(&calls[8]), [7, 5, 6]);
+    assert_eq!(presentations(&calls[9]), [8]);
+    let first = unit_size(&calls[9][0]);
+    assert!(first > 300);
+    // Later flashes are predicted from it, also two in a row.
+    assert_eq!(presentations(&calls[14]), []);
+    assert_eq!(presentations(&calls[15]), [13, 14]);
+    assert_eq!(presentations(&calls[20])[..1], [19]);
+    let sizes: Vec<_> = calls[9..].iter().flatten().map(unit_size).collect();
+    assert_eq!(
+        sizes.iter().filter(|&&size| size > 20).count(),
+        1,
+        "{sizes:?}"
+    );
+}
+
+#[test]
+fn a_light_that_stays_on_is_no_flash() {
+    let lit: Vec<_> = [3, 8].into_iter().chain(13..24).collect();
+    let calls = flashing(&lit, 24, 32, UNCAPPED);
+    // Three pictures wait, and the fourth shows that the light stays on. The
+    // P picture then coded is not predicted from the flash kept.
+    for call in &calls[13..16] {
+        assert!(call.iter().all(|unit| unit.presentation < 13));
+    }
+    assert_eq!(presentations(&calls[16]), [14, 13]);
+    assert!(unit_size(&calls[16][0]) > 300);
+    // P pictures leave the flash out until the next one is kept: of the four
+    // reference pictures, three are active.
+    let lit: Vec<_> = [3, 8].into_iter().chain(13..24).chain([36, 41]).collect();
+    let active: Vec<_> = flashing(&lit, 50, 60, UNCAPPED)
+        .into_iter()
+        .flatten()
+        .filter(|unit| unit.nals[0][0] == 0x61)
+        .map(|unit| (unit.presentation, slice_active(&unit.nals[0])))
+        .collect();
+    let most = |from, to| {
+        let active = active.iter().filter(|(at, _)| (from..to).contains(at));
+        active.map(|&(_, active)| active).max()
+    };
+    assert_eq!(most(14, 36), Some(3), "{active:?}");
+    assert_eq!(most(42, 50), Some(4), "{active:?}");
+}
+
+#[test]
+fn a_picture_unlike_the_flash_before_it_ends_the_wait() {
+    let mut frames = changing_frames(&[Step::Same; 17]);
+    let flash = changing_frames(&[Step::Flash]).remove(1);
+    for at in [3, 8, 13] {
+        frames[at].clone_from(&flash);
+    }
+    frames[14] = changing_frames(&[Step::Cut, Step::Flash]).remove(2);
+    let calls = coded_calls(&frames, 32, UNCAPPED);
+    let first = calls[13..]
+        .iter()
+        .flatten()
+        .find(|unit| unit.presentation > 12);
+    assert!(first.unwrap().presentation > 13);
+}
+
+#[test]
+fn a_flash_over_a_pan_is_predicted_from_where_the_last_one_was() {
+    let frames: Vec<_> = (0..24)
+        .map(|at| {
+            let mut frame = vec![128; 96 * 64 * 3 / 2];
+            for (p, sample) in frame[..96 * 64].iter_mut().enumerate() {
+                let (x, y) = ((p % 96 + at * 2) as f32, (p / 96) as f32);
+                let wave = (x * 0.31 + y * 0.17).sin() + (x * 0.11 - y * 0.23).sin();
+                let level = if [3, 9, 15].contains(&at) {
+                    190.0
+                } else {
+                    80.0
+                };
+                *sample = (level + wave * 30.0) as u8;
+            }
+            frame
+        })
+        .collect();
+    let units: Vec<_> = coded_calls(&frames, 32, UNCAPPED)
+        .into_iter()
+        .flatten()
+        .collect();
+    let size = |at| unit_size(units.iter().find(|unit| unit.presentation == at).unwrap());
+    assert!(size(15) * 2 < size(9));
+}
+
+#[test]
+fn a_flash_too_large_as_a_reference_picture_is_a_b_picture() {
+    let kept = unit_size(&flashing(&[3, 8], 18, 32, UNCAPPED)[9][0]);
+    let calls = flashing(&[3, 8], 18, 32, (8, kept * 19 / 20));
+    assert_eq!(presentations(&calls[8]), [7, 5, 6]);
+    assert_eq!(presentations(&calls[9]), []);
+    assert_eq!(presentations(&calls[11]), [11, 9, 8, 10]);
+}
+
+#[test]
+fn flashes_kept_at_any_point_of_a_sequence_decode_to_the_reconstruction() {
+    let mut kept = 0;
+    for idr_interval in [7, 12, 32] {
+        for dark in 1..=6 {
+            for light in 1..=4 {
+                for start in 0..3 {
+                    let lit: Vec<_> = (0..34)
+                        .filter(|at| (at + start) % (dark + light) >= dark)
+                        .collect();
+                    // The stream ends dark or lit.
+                    for count in [31, 34] {
+                        let lit: Vec<_> = lit.iter().copied().filter(|&at| at < count).collect();
+                        let calls = flashing(&lit, count, idr_interval, UNCAPPED);
+                        let mut held = Marked::default();
+                        for unit in calls.iter().flatten() {
+                            kept += usize::from(held.mark(unit.nals.last().unwrap()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(kept > 300, "{kept}");
+}
+
 #[test]
 fn b_runs_grow_to_three_while_little_changes() {
     use Step::{Cut, Flash, Patch, Same};

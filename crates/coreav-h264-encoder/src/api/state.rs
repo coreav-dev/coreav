@@ -49,6 +49,147 @@ fn a_change_counts_moved_blocks_as_unchanged_and_new_ones_as_intra() {
     assert!(new <= intra && new * 2 > intra, "{new} of {intra}");
 }
 
+fn cost((inter, intra): (u64, u64)) -> Costs {
+    let mut costs = Costs::default();
+    (costs.inter, costs.intra) = (inter, intra);
+    costs
+}
+
+#[test]
+fn a_picture_breaks_from_four_fifths_of_the_intra_cost_and_three_quarters_of_a_level() {
+    for (costs, breaks) in [
+        ((80, 100), true),
+        ((79, 100), false),
+        ((24, 24), true),
+        ((23, 23), false),
+    ] {
+        let held = Held {
+            costs: cost(costs),
+            forward: vec![(0, 0); 2],
+            ..Held::default()
+        };
+        assert_eq!(held.breaks(), breaks, "{costs:?}");
+    }
+}
+
+#[test]
+fn a_flash_repeats_at_less_than_half_the_cost_after_a_picture_that_changed_little() {
+    let luma = |change: u8| {
+        let raw: Vec<u8> = (0..64 * 64u32)
+            .map(|p| (p.wrapping_mul(2_654_435_761) >> 25) as u8 + change * u8::from(p % 64 < 32))
+            .collect();
+        let mut lowres = Lowres::default();
+        lowres.fill(Plane::new(&raw, 64, 64, 64).unwrap()).unwrap();
+        lowres
+    };
+    let mut encoder = Encoder::with_threads(
+        Settings {
+            width: 64,
+            height: 64,
+            frame_rate: Default::default(),
+            sample_aspect_ratio: Default::default(),
+            rate_mode: RateMode::FixedQp(26),
+            deblocking: Deblocking::Enabled,
+            gop: Gop::Fixed { idr_interval: 32 },
+            colour: Colour {
+                full_range: false,
+                primaries: 1,
+                transfer: 1,
+                matrix: 1,
+                chroma_location: 0,
+            },
+        },
+        Limits::default(),
+        1,
+    )
+    .unwrap();
+    let (flash, again) = (luma(0), luma(9));
+    let mut forward = Vec::new();
+    again.search(&flash, &mut forward).unwrap();
+    let half = again.costs(&flash, &forward).unwrap().inter;
+    assert!(half * 2 > 12 * forward.len() as u64);
+    let mut picture = Held {
+        lowres: again,
+        forward,
+        ..Held::default()
+    };
+    let mut repeats = |encoder: &Encoder, inter| {
+        picture.costs = cost((inter, inter));
+        encoder.repeats(&picture).unwrap()
+    };
+    assert!(!repeats(&encoder, half * 2 + 1));
+    encoder.flash = flash;
+    assert!(repeats(&encoder, half * 2 + 1));
+    assert!(!repeats(&encoder, half * 2));
+    let copy = encoder.duplicate().unwrap();
+    assert!(repeats(&copy, half * 2 + 1));
+    for (before, expected) in [((20, 100), true), ((21, 100), false)] {
+        encoder.held = vec![Held {
+            costs: cost(before),
+            ..Held::default()
+        }];
+        assert_eq!(repeats(&encoder, half * 2 + 1), expected, "{before:?}");
+    }
+}
+
+#[test]
+fn the_flash_remembered_is_the_last_one_after_which_the_light_returned() {
+    let random = |seed: u64| {
+        let mut frame = vec![128; 64 * 48 * 3 / 2];
+        blocks(&mut Random(seed), &mut frame, (64, 48), (0, 0, 64));
+        frame
+    };
+    let (still, flash) = (random(1), random(2));
+    let mut later = flash.clone();
+    blocks(&mut Random(3), &mut later, (64, 48), (0, 0, 16));
+    let show = |frames: &[&Vec<u8>]| {
+        let mut encoder = Encoder::with_threads(
+            Settings {
+                width: 64,
+                height: 48,
+                frame_rate: Default::default(),
+                sample_aspect_ratio: Default::default(),
+                rate_mode: RateMode::FixedQp(26),
+                deblocking: Deblocking::Enabled,
+                gop: Gop::Fixed { idr_interval: 60 },
+                colour: Colour {
+                    full_range: false,
+                    primaries: 1,
+                    transfer: 1,
+                    matrix: 1,
+                    chroma_location: 0,
+                },
+            },
+            Limits::default(),
+            1,
+        )
+        .unwrap();
+        for raw in frames {
+            encoder.encode(picture(raw, 64, 48)).unwrap();
+        }
+        encoder.finish().unwrap();
+        (format!("{:?}", encoder.flash), encoder.long.is_some())
+    };
+    let lowres = |raw: &[u8]| {
+        let mut lowres = Lowres::default();
+        lowres.fill(picture(raw, 64, 48).y).unwrap();
+        format!("{lowres:?}")
+    };
+    // The light stays on, returns, and returns again after a later flash.
+    let none = format!("{:?}", Lowres::default());
+    let returned = [
+        &still, &still, &still, &flash, &still, &still, &still, &still, &later,
+    ];
+    assert_eq!(
+        show(&[&still, &still, &still, &flash, &flash, &flash]),
+        (none, false)
+    );
+    assert_eq!(show(&returned[..8]), (lowres(&flash), false));
+    assert_eq!(show(&returned), (lowres(&flash), false));
+    let again: Vec<_> = returned.into_iter().chain([&still; 2]).collect();
+    assert_eq!(show(&again), (lowres(&later), true));
+}
+
 struct Random(u64);
 
 impl Random {
@@ -128,6 +269,28 @@ fn frames(random: &mut Random, size: (usize, usize), count: usize) -> Vec<Vec<u8
     frames
 }
 
+/// Pictures that stay the same or change in one macroblock while the same
+/// light goes on for one to four of every few pictures.
+fn flashes(random: &mut Random, size: (usize, usize), count: usize) -> Vec<Vec<u8>> {
+    let mut base = vec![128; size.0 * size.1 * 3 / 2];
+    blocks(random, &mut base, size, (0, 0, 128));
+    let mut light = base.clone();
+    blocks(random, &mut light, size, (0, 0, 128));
+    let (dark, lit) = (1 + random.below(6), 1 + random.below(4));
+    (0..count)
+        .map(|at| {
+            if at % (dark + lit) >= dark {
+                return light.clone();
+            }
+            if random.below(6) == 0 {
+                let (x, y) = (random.below(size.0) / 16, random.below(size.1) / 16);
+                blocks(random, &mut base, size, (x * 16, y * 16, 16));
+            }
+            base.clone()
+        })
+        .collect()
+}
+
 /// Everything a later call can read.
 fn state(encoder: &Encoder) -> impl PartialEq + use<> {
     let held: Vec<_> = encoder
@@ -145,9 +308,15 @@ fn state(encoder: &Encoder) -> impl PartialEq + use<> {
     (
         (encoder.frames, encoder.bytes, encoder.reference_at),
         (encoder.next_idr_id, encoder.next_frame_num),
-        (encoder.middle, encoder.run),
+        (encoder.middle, encoder.run, encoder.trend),
+        (
+            encoder.lit,
+            encoder.stays,
+            encoder.long.as_ref().map(|(_, at)| *at),
+        ),
         held,
         format!("{:?}", encoder.anchor),
+        format!("{:?}", encoder.flash),
         encoder.older.iter().map(|(_, at)| *at).collect::<Vec<_>>(),
         encoder.previous_motion.clone(),
     )
@@ -181,7 +350,9 @@ fn check_held(encoder: &Encoder, taken: &[&Vec<u8>], (width, height): (usize, us
 #[test]
 fn failed_calls_in_random_sequences_change_no_state_and_no_stream() {
     let (mut failures, mut splits, mut divided) = (0, 0, 0);
-    for seed in 1..=120u64 {
+    let (mut kept, mut waited) = (0, 0);
+    for seed in 1..=180u64 {
+        let flashing = seed > 120;
         let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let size = [(16, 16), (18, 34), (64, 48), (96, 64)][random.below(4)];
         let interval = [1, 3, 5, 9, 32][random.below(5)];
@@ -203,8 +374,12 @@ fn failed_calls_in_random_sequences_change_no_state_and_no_stream() {
                 chroma_location: 0,
             },
         };
-        let count = 8 + random.below(8);
-        let frames = frames(&mut random, size, count);
+        let count = 8 + random.below(8) + usize::from(flashing) * 12;
+        let frames = if flashing {
+            flashes(&mut random, size, count)
+        } else {
+            frames(&mut random, size, count)
+        };
         let limits = Limits::default();
         let threads = [2, 3, 8][random.below(3)];
         let mut control = Encoder::with_threads(settings, limits, 1).unwrap();
@@ -255,7 +430,9 @@ fn failed_calls_in_random_sequences_change_no_state_and_no_stream() {
                 }
                 let before = state(&encoder);
                 let codes = expected.as_ref().map_or(true, |units| !units.is_empty());
-                let result = codes.then(|| call(&mut encoder));
+                // Too large before a flash, the pictures held may wait instead.
+                let waits = codes && kind < 3 && call(&mut encoder.duplicate().unwrap()).is_ok();
+                let result = (codes && !waits).then(|| call(&mut encoder));
                 encoder.limits.access_unit_bytes = cap;
                 encoder.limits.total_bytes = limits.total_bytes;
                 SLOT_RESERVE_REFUSED.set(false);
@@ -267,7 +444,8 @@ fn failed_calls_in_random_sequences_change_no_state_and_no_stream() {
                     coded = Some(units);
                     break;
                 }
-                failures += usize::from(codes);
+                failures += usize::from(codes && !waits);
+                waited += usize::from(waits);
                 assert!(state(&encoder) == before, "seed {seed}, kind {kind}");
             }
             let actual = coded.map_or_else(|| call(&mut encoder), Ok);
@@ -284,7 +462,10 @@ fn failed_calls_in_random_sequences_change_no_state_and_no_stream() {
                     let newest = expected.iter().map(|unit| unit.presentation).max();
                     splits += usize::from(newest.is_some_and(|at| at + 1 < control.frames));
                     divided += usize::from(newest.is_some_and(|at| at > first));
-                    if let [anchor, b] = &expected[..] {
+                    // A kept flash comes before pictures that follow it.
+                    if let [anchor, b] = &expected[..]
+                        && b.presentation < anchor.presentation
+                    {
                         let cheap = bytes(b) * B_RUN_RATIO < bytes(anchor);
                         assert_eq!(control.run, if cheap { B_PICTURES } else { 1 });
                     }
@@ -299,6 +480,7 @@ fn failed_calls_in_random_sequences_change_no_state_and_no_stream() {
             assert!(state(&control) == state(&encoder), "seed {seed}");
             assert!(encoder.held.len() <= B_PICTURES);
             check_held(&encoder, &taken, size);
+            kept += usize::from(encoder.long.is_some());
         }
         let nals: Vec<_> = coded_units.iter().flat_map(|u| u.nals.clone()).collect();
         coded_units.sort_by_key(|unit| unit.presentation);
@@ -309,7 +491,7 @@ fn failed_calls_in_random_sequences_change_no_state_and_no_stream() {
         }
     }
     assert!(
-        failures > 1000 && splits > 30 && divided > 5,
-        "{failures} {splits} {divided}"
+        failures > 1000 && splits > 30 && divided > 5 && kept > 40 && waited < 60,
+        "{failures} {splits} {divided} {kept} {waited}"
     );
 }

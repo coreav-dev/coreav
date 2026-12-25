@@ -121,6 +121,18 @@ pub(crate) fn pps(w: &mut Bits, cabac: bool) -> Result<()> {
     w.flag(false)
 }
 
+/// How a P picture becomes the only long-term reference picture, with
+/// LongTermFrameIdx 0, in place of the one before it (clause 8.2.5.4).
+#[derive(Clone, Copy)]
+pub(crate) struct Keep {
+    /// There is a long-term reference picture before it, and list 0 is
+    /// modified to start with that picture (clause 8.2.4.3.2).
+    pub(crate) first: bool,
+    /// How many frame_num values back the short-term reference picture is
+    /// that is marked unused for reference to make room.
+    pub(crate) dropped: Option<u8>,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Slice {
     pub(crate) idr: bool,
@@ -136,6 +148,8 @@ pub(crate) struct Slice {
     /// marked unused for reference after decoding (clauses 8.2.4.3.1 and
     /// 8.2.5.4.1).
     pub(crate) release: bool,
+    /// A P slice whose picture becomes the long-term reference picture.
+    pub(crate) keep: Option<Keep>,
     /// The number of active entries in each reference picture list.
     pub(crate) active: [u8; 2],
     pub(crate) id: u32,
@@ -206,10 +220,17 @@ pub(crate) fn slice(w: &mut Bits, e: &Encoder, slice: Slice, cabac: bool) -> Res
                 w.ue(u32::from(second.max(1) - 1))?;
             }
         }
-        w.flag(slice.release)?;
+        let first = slice.keep.is_some_and(|keep| keep.first);
+        w.flag(slice.release || first)?;
+        if first {
+            w.ue(2)?;
+            w.ue(0)?;
+        }
         if slice.release {
             w.ue(0)?;
             w.ue(1)?;
+        }
+        if slice.release || first {
             w.ue(3)?;
         }
         if slice.b {
@@ -220,10 +241,22 @@ pub(crate) fn slice(w: &mut Bits, e: &Encoder, slice: Slice, cabac: bool) -> Res
         w.flag(false)?;
         w.flag(false)?;
     } else if slice.reference {
-        w.flag(slice.release)?;
+        w.flag(slice.release || slice.keep.is_some())?;
         if slice.release {
             w.ue(1)?;
             w.ue(0)?;
+        }
+        if let Some(keep) = slice.keep {
+            if let Some(back) = keep.dropped {
+                w.ue(1)?;
+                w.ue(u32::from(back.saturating_sub(1)))?;
+            }
+            w.ue(4)?;
+            w.ue(1)?;
+            w.ue(6)?;
+            w.ue(0)?;
+        }
+        if slice.release || slice.keep.is_some() {
             w.ue(0)?;
         }
     }
