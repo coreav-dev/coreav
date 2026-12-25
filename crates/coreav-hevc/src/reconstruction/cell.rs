@@ -28,6 +28,7 @@ pub(super) struct Fields {
 
 /// All zero before the cell is decoded.
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(super) struct Cell {
     vectors: [MotionVector; 2],
     bits: u64,

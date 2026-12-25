@@ -3184,6 +3184,14 @@ mod tests {
     }
 
     fn reference_dpb(input: &SliceInput<'_>) -> Result<crate::dpb::Dpb> {
+        let picture = super::super::RetainedPicture::for_test(0, input.picture, None);
+        dpb_with(input, picture)
+    }
+
+    fn dpb_with(
+        input: &SliceInput<'_>,
+        picture: super::super::RetainedPicture,
+    ) -> Result<crate::dpb::Dpb> {
         let mut dpb = crate::dpb::Dpb::new_reconstruction();
         let mut first = input.header;
         first.poc_lsb = Some(0);
@@ -3196,11 +3204,7 @@ mod tests {
             temporal_id: 0,
         };
         dpb.picture(nal, &first, input.sps, &Limits::default(), |_| Ok(()))?;
-        dpb.attach(super::super::RetainedPicture::for_test(
-            0,
-            input.picture,
-            None,
-        ))?;
+        dpb.attach(picture)?;
         dpb.resume(|_| Ok(()))?;
         nal.unit_type = 1;
         dpb.picture(
@@ -3211,6 +3215,104 @@ mod tests {
             |_| Ok(()),
         )?;
         Ok(dpb)
+    }
+
+    /// Random bits reach every kind of block before they break a rule, and both sample types must
+    /// then hold the same part of the picture.
+    #[test]
+    fn random_eight_bit_slices_decode_identically_in_both_sample_types() -> Result<()> {
+        use super::super::storage::WIDE;
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 16) % bound
+        };
+        let mut reached = [0; 9];
+        for case in 0..600 {
+            let mut fixture = fixture(64, 64, 8, false, 1)?;
+            fixture.sps.conformance_window = [0; 4];
+            fixture.sps.min_cb_log2 = 3;
+            fixture.sps.max_tb_log2 = 4;
+            fixture.sps.max_intra_transform_depth = 1;
+            fixture.sps.max_inter_transform_depth = 1;
+            fixture.sps.amp = true;
+            if let Some(pcm) = &mut fixture.sps.pcm {
+                (pcm.min_log2, pcm.luma_depth, pcm.chroma_depth) = (3, 7, 5);
+            }
+            fixture.sps.scaling_lists =
+                (next(2) == 0).then(crate::scaling::ScalingLists::normative);
+            fixture.pps.transquant_bypass = next(2) == 0;
+            fixture.pps.transform_skip = next(2) == 0;
+            fixture.pps.sign_data_hiding = next(2) == 0;
+            let mut rbsp = vec![0x80];
+            rbsp.extend((0..2000).map(|_| next(256) as u8));
+            let original = escaped(&rbsp);
+            let kind = [Initialization::I, Initialization::P, Initialization::B][case % 3];
+            let mut input = inter_input(&fixture, &rbsp, &original, kind);
+            if kind == Initialization::I {
+                (input.syntax.kind, input.header.slice_type) = (2, Some(2));
+                (input.syntax.inter, input.header.inter) = (None, None);
+            } else if let Some(slice) = &mut input.syntax.inter {
+                slice.max_merge_candidates = 5;
+                slice.weights = (next(2) == 0).then(|| crate::slice::Weights {
+                    denominators: [6; 2],
+                    lists: core::array::from_fn(|_| {
+                        [[(); 3]; 15].map(|components| {
+                            components.map(|()| crate::slice::Weight {
+                                weight: 32 + next(64) as i16,
+                                offset: next(41) as i16 - 20,
+                            })
+                        })
+                    }),
+                });
+                input.header.inter = input.syntax.inter;
+            }
+            let samples: [Vec<u16>; 3] =
+                [4096, 1024, 1024].map(|length| (0..length).map(|_| next(256) as u16).collect());
+            let decode = |wide| {
+                WIDE.set(wide);
+                let mut picture = super::super::RetainedPicture::for_test(0, input.picture, None);
+                assert_eq!(picture.planes.sample_size(), 1 + usize::from(wide));
+                picture.planes.edit().clone_from(&samples);
+                let dpb = dpb_with(&input, picture)?;
+                let references = dpb.current_references();
+                let mut frame = Frame::new_full(&input, 1, references, 0, usize::MAX, None)?;
+                assert_eq!(frame.planes.sample_size(), 1 + usize::from(wide));
+                let mut budget = 1 << 20;
+                let result = frame.decode_full(input, &dpb, &mut budget, 0, usize::MAX, 1, None);
+                Ok::<_, Error>((frame, budget, result.map(|_| ())))
+            };
+            let (bytes, words) = (decode(false), decode(true));
+            WIDE.set(false);
+            let (bytes, words) = (bytes?, words?);
+            assert_eq!(bytes.2, words.2, "case {case}");
+            assert_eq!(bytes.1, words.1, "case {case}");
+            assert!(
+                bytes.0.planes.words() == words.0.planes.words(),
+                "case {case}"
+            );
+            assert!(bytes.0.cells == words.0.cells, "case {case}");
+            assert_eq!(bytes.0.stats, words.0.stats, "case {case}");
+            assert_eq!(bytes.0.inter_stats, words.0.inter_stats, "case {case}");
+            let (stats, predicted) = (bytes.0.stats, bytes.0.inter_stats);
+            for (total, value) in reached.iter_mut().zip([
+                stats.dst_blocks,
+                stats.dct_blocks[2],
+                stats.transform_skips,
+                stats.transquant_bypass_units,
+                stats.scaling_list_blocks,
+                stats.pcm_units,
+                predicted.p_units,
+                predicted.bi_units,
+                predicted.weighted_units,
+            ]) {
+                *total += value;
+            }
+        }
+        assert!(reached.iter().all(|&count| count > 0), "{reached:?}");
+        Ok(())
     }
 
     #[test]
