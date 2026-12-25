@@ -739,23 +739,30 @@ def presented_keyframes(ffprobe, path):
 
 
 def libx264_keyframes(candidate, tools, source_path, root, native_only):
-    """Native `-g` commands, run without any external program, key the same
-    presented pictures as the pinned FFmpeg's libx264 given the same command;
-    the flat source leaves libx264 no scene cut."""
+    """`-g` commands key the same presented pictures as the pinned FFmpeg's
+    libx264 given the same command: with the native encoder, run without any
+    external program, and with the external encoder, run without a whole-command
+    fallback. The native encoder leaves `-g 0` to the external one. The flat
+    source leaves libx264 no scene cut."""
+    external_only = {**native_only, 'COREAV_FFMPEG': str(tools.ffmpeg)}
     rows = []
-    for gop in (None, '1', '2', '3', '12', '250', '300'):
+    for gop in (None, '0', '1', '2', '3', '12', '250', '300'):
         extra = [] if gop is None else ['-g', gop]
-        native = root / f'gop-{gop}-native.mp4'
         oracle = root / f'gop-{gop}-libx264.mp4'
-        run([candidate, '--native-h264-encoder', 'ffmpeg', '-y', '-i', source_path, '-an', '-c:v', 'libx264',
-             *extra, native], env=native_only)
         run([tools.ffmpeg, '-v', 'error', '-y', '-i', source_path, '-an', '-c:v', 'libx264', *extra, oracle])
-        keys = presented_keyframes(tools.ffprobe, native)
-        same(keys, presented_keyframes(tools.ffprobe, oracle), f'-g {gop} keyframes against libx264')
-        decoded = root / f'gop-{gop}-decoded.yuv'
-        run([tools.ffmpeg, '-v', 'error', '-xerror', '-i', native, '-an', '-f', 'rawvideo', decoded])
-        same(decoded.stat().st_size, 251 * 384, f'-g {gop} complete decode')
-        rows.append(dict(gop=gop, keyframes=keys))
+        expected = presented_keyframes(tools.ffprobe, oracle)
+        for encoder, selection, env in (
+            ('native', ['--native-h264-encoder'], external_only if gop == '0' else native_only),
+            ('external', [], external_only),
+        ):
+            output = root / f'gop-{gop}-{encoder}.mp4'
+            run([candidate, *selection, 'ffmpeg', '-y', '-i', source_path, '-an', '-c:v', 'libx264',
+                 *extra, output], env=env)
+            same(presented_keyframes(tools.ffprobe, output), expected, f'-g {gop} {encoder} keyframes against libx264')
+            decoded = root / f'gop-{gop}-{encoder}-decoded.yuv'
+            run([tools.ffmpeg, '-v', 'error', '-xerror', '-i', output, '-an', '-f', 'rawvideo', decoded])
+            same(decoded.stat().st_size, 251 * 384, f'-g {gop} {encoder} complete decode')
+        rows.append(dict(gop=gop, keyframes=expected))
     return rows
 
 
@@ -1061,7 +1068,7 @@ def verify(args):
                ('-b:v', '100k'), ('-maxrate', '100k', '-bufsize', '200k'),
                ('-preset', 'fast'), ('-pix_fmt', 'yuv420p10le'), ('-pix_fmt', 'yuv444p'),
                ('-crf', '9'), ('-crf', '23.5'), ('-qp', '9'), ('-qp', '23.5'),
-               ('-crf', '23', '-qp', '24'), ('-tune', 'film'), ('-g', '0'), ('-g', '12.5'),
+               ('-crf', '23', '-qp', '24'), ('-tune', 'film'), ('-g', '-1'), ('-g', '12.5'),
                ('-g:v', '12'), ('-g', '12', '-keyint_min', '12'),
                ('-x264-params', 'cabac=1'), ('-vf', 'scale=32:32'), ('-s', '32x32')]
     for index, extra in enumerate(options):
