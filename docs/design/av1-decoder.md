@@ -318,15 +318,15 @@ On the corpus's 88 AV1 files (69 of 8-bit 4:2:0, 17 of 10-bit 4:2:0 and 2 of 10-
 
 The scalar decoder spends its time in block inter prediction (43%), CDEF (22%), the decoder's own filter control (7%), the inverse transforms (4%), loop restoration (4%), deblocking (3%) and the writes of predictions (1%). With the first AVX2 kernels the largest kernel families are the inverse transforms (14%), loop restoration (11%) and deblocking (8%). With those in AVX2 as well, most of the time is in the decoder rather than the kernels: symbol decoding (12%), tile syntax (10%), filter control (10%) and the C library (11%). Of the kernels then still scalar, intra prediction takes 3% and film grain 2%. With both in AVX2 they take 2% and 1%, and the C library 8%. The last two ratios are products of the runs' ratios, 0.26, 0.64 and 0.92. Every decoder showed the same number of frames of each file. The shards ran on hosts with different CPUs, but each file's decoders ran in turn on one host.
 
-After milestone 7 and four more rounds on one-thread speed, the same measurement gives, on hosted runners with 4 virtual CPUs, here with every decoder free to use all of them also at one thread:
+After milestone 7 and five more rounds on one-thread speed, the same measurement gives, on hosted runners with 4 virtual CPUs, here with every decoder free to use all of them also at one thread:
 
 | Threads | Time over FFmpeg at the same count | Range over the files | Time over one thread | FFmpeg's |
 |---:|---:|---|---:|---:|
-| 1 | 2.28 | 0.55 to 4.12 | 1 | 1 |
-| 4 | 1.61 | 0.38 to 3.20 | 0.59 | 0.83 |
-| 8 | 1.68 | 0.36 to 2.98 | 0.58 | 0.79 |
+| 1 | 2.21 | 0.55 to 4.16 | 1 | 1 |
+| 4 | 1.62 | 0.38 to 3.32 | 0.61 | 0.83 |
+| 8 | 1.67 | 0.35 to 3.02 | 0.60 | 0.79 |
 
-The four CPUs limit these numbers: 8 threads gain nothing over 4. Decoding frames in flight itself costs one thread 1.008 times the instructions (0.998 to 1.029 over the files) and no time.
+The host limits these numbers: its four CPUs are the hardware threads of two cores, and four one-thread decodes that run at once do 2.4 times the work of one in the same time. 8 threads gain almost nothing over 4. On the 12 files furthest behind FFmpeg at 4 threads, the threads spend 11% of their time waiting for an earlier frame to be parsed, 8% waiting for rows of a reference and 3% without a frame. Decoding frames in flight itself costs one thread 1.008 times the instructions (0.998 to 1.029 over the files) and no time.
 
 The first round removed work the specification describes for every 4x4 position and that whole blocks can share: deblocking decisions, the search for intra neighbours before an inter prediction, the flags of decoded blocks, the writes of the mode info, and the projection and storage of motion vectors. Together they took 25% of the time. Without most of it the decoder runs 0.79 times the instructions (0.50 to 0.98 over the files) in 0.83 of the time (0.55 to 0.99). Of what remains, the largest parts of the decoder itself are symbol decoding (11%), tile syntax (7%) and coefficient reading (5%), and the largest kernel is block inter prediction (11%).
 
@@ -337,7 +337,9 @@ The second round compiles the symbol decoder for each length of CDF array and ad
 
 The third round filters each run of an edge that shares one decision in one call of the deblocking kernel, 16 lines at once, instead of 4 lines a call: 0.960 times the instructions (0.76 to 1.00) and 0.975 of the time (0.80 to 1.05). Over the corpus a run is on average 25 lines long at the edges that allow the 16 sample filter, 14 at chroma edges that allow the 6 tap filter, 9 at luma edges that allow the 8 sample filter and 5 at the rest. The deblocking kernel went from 5.6% of the time to 3.5%.
 
-The fourth round keeps only the coefficients that are not 0, each with its position, from the loop that reads their levels to the inverse quantization: 0.984 times the instructions (0.95 to 1.00) and 0.963 of the time (0.86 to 1.05). Over the corpus 62% of the coefficients up to the last nonzero one are 0, and the loops over signs and dequantization went through them all, with a branch on each that is hard to predict. Dequantization also shifts by `dqDenom` instead of dividing. Pinned to one CPU, the decoder then takes 2.23 times FFmpeg's time at one thread.
+The fourth round keeps only the coefficients that are not 0, each with its position, from the loop that reads their levels to the inverse quantization: 0.984 times the instructions (0.94 to 1.00) and 0.964 of the time (0.84 to 1.03). Over the corpus 62% of the coefficients up to the last nonzero one are 0, and the loops over signs and dequantization went through them all, with a branch on each that is hard to predict. Dequantization also shifts by `dqDenom` instead of dividing.
+
+The fifth round holds inter predictions in 16 bits instead of 32 between the filters and the write into the frame: 0.944 times the instructions (0.80 to 1.00) and 0.958 of the time (0.85 to 1.01). The filters already ended in 16 bits, so every row was widened to be stored and narrowed again to be blended or written. Pinned to one CPU, the decoder then takes 2.14 times FFmpeg's time at one thread.
 
 ## SIMD kernels
 
@@ -349,7 +351,7 @@ Milestone 8 replaces kernels in the order of their share of the profile. A famil
 
 **Block inter prediction** (7.11.3.4) covers references of the frame's own size, at every bit depth; a scaled reference stays scalar. It filters 16 columns at once. Every tap of the specification's subpel filters is even, so for 8-bit samples the taps are halved, fit signed bytes and use the byte multiply-add without saturating; the first rounding shift is one smaller to match. Outer pairs of taps that are 0 are left out, and a whole-sample position only scales. A block whose filter reaches past the picture, or whose vectors would load past the plane, is predicted from a copy with the edges repeated.
 
-**The writes of predictions** (7.11.3.1, 7.11.3.10, 7.11.3.12, 7.11.3.14) cover single, averaged, distance-weighted, masked and inter-intra predictions, overlap blending and the difference weight mask.
+**The writes of predictions** (7.11.3.1, 7.11.3.10, 7.11.3.12, 7.11.3.14) cover single, averaged, distance-weighted, masked and inter-intra predictions, overlap blending and the difference weight mask. A prediction is held in 16 bits. At 10 and 12 bits a compound prediction can reach from -20602 to 36983, which samples of 0 and of the largest value placed by the signs of the sharpest filter's taps give, so every compound prediction is held less 8192. The two weights of a blend add up to a constant, so the rounding constant puts it back.
 
 **The inverse transforms** (7.13.3) cover every size and type at 8 and 10 bits; 12 bits and the lossless transform stay scalar. The butterfly networks are written once, as a macro both the scalar and the vector code expand. Columns, and rows at 8 bits, run 16 at a time in 16-bit elements, in which the clamp of the butterfly additions is a saturating addition; rows at 10 bits run 8 at a time in 32-bit elements. Rows that hold no coefficient are skipped, and a DCT block with only its first coefficient adds one value. Section 7.13.2 requires that a stream keep the intermediate values in range and defines no output for one that does not. For such a stream every kernel, scalar or not, saturates the values of a transform with a 16-bit range to it, so the same file decodes to the same frames on every CPU. With the `conformance` feature the scalar transforms run after the AVX2 ones, only to report the values that leave the ranges.
 
