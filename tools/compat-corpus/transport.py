@@ -36,7 +36,7 @@ def misread(packet, payload, kind):
     if packet[1] & 128 or packet[3] & 192:
         return 'a table marked as damaged or scrambled'
     end = 4 + (int.from_bytes(payload[2:4], 'big') & 0xfff)
-    if not packet[1] & 64 or len(payload) < max(end, 7) or payload[0]:
+    if not packet[1] & 64 or len(payload) < max(end, 9) or payload[0]:
         return 'a table split over packets'
     if payload[end:].strip(b'\xff'):
         return 'a second table in a packet'
@@ -51,6 +51,8 @@ def misread(packet, payload, kind):
         return 'a wrong table ID'
     if not payload[6] & 1:
         return 'a table not yet in force'
+    if payload[7] or payload[8]:
+        return 'a table of several sections'
     return None
 
 

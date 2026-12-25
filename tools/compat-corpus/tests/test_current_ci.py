@@ -597,6 +597,9 @@ class PinnedOracle(unittest.TestCase):
         def next_version(table):
             table[5] ^= 2
 
+        def several(table):
+            table[7] = 1
+
         def split(table):
             def edited(packets):
                 result, count = [], 0
@@ -670,6 +673,7 @@ class PinnedOracle(unittest.TestCase):
             'transport program tables: a second table in a packet': [second],
             'transport program tables: a wrong table ID': [later(0, other_id), later(0x1000, other_id)],
             'transport program tables: a table not yet in force': [later(0, announced), later(0x1000, announced)],
+            'transport program tables: a table of several sections': [later(0, several), later(0x1000, several)],
             'transport program tables: a table that changes': [later(0, without(8)), later(0x1000, without(12)),
                                                                later(0x1000, without(-11)),
                                                                later(0x1000, next_version)],
