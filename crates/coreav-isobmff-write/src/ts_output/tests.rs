@@ -80,12 +80,14 @@ fn samples_get_a_delimiter_and_parameter_sets_where_ffmpeg_puts_them() {
 #[test]
 fn samples_that_ffmpeg_may_write_in_another_way_are_refused() {
     let slice = &[0x41, 1][..];
-    let refused: [&[&[u8]]; 6] = [
+    let refused: [&[&[u8]]; 8] = [
         &[],
         &[&[9, 0xf0]],
         // Other parameter sets, and one of the two.
         &[&[0x67, 0x64, 0, 0x0b], PPS, slice],
         &[SPS, slice],
+        &[SPS, SPS, slice],
+        &[PPS, PPS, slice],
         // Data partitions.
         &[&[0x42, 1]],
         // A buffering period after another message.
@@ -151,7 +153,7 @@ fn transport_packets_are_whole_and_state_the_clock() {
     };
     for size in 1..400 {
         let mut out = Vec::new();
-        let mut writer = wire::Writer::new(&mut out, Some(Some(*b"und")));
+        let mut writer = wire::Writer::new(&mut out, Vec::new(), Some(Some(*b"und")));
         writer.audio(126_000, 157_000, &vec![7; size]).unwrap();
         writer
             .video(400_000, 390_000, true, &vec![7; size])
@@ -179,6 +181,6 @@ fn transport_packets_are_whole_and_state_the_clock() {
         );
     }
     // Audio that would come after its own time.
-    let mut writer = wire::Writer::new(Vec::new(), Some(None));
+    let mut writer = wire::Writer::new(Vec::new(), Vec::new(), Some(None));
     assert!(writer.audio(126_000, 189_000, &[7]).is_err());
 }

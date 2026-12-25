@@ -9,10 +9,11 @@ mod tests;
 
 use crate::ExtractError;
 use crate::copy::{Shared, Window};
+use crate::matroska::AAC_RATES;
 use core::cell::RefCell;
 use coreav_isobmff::{
-    Allowlist, Budget, Codec, EditList, FourCc, Limits, Movie, Packet, Packets, Rational, Source,
-    Track, TrackKind,
+    Allowlist, AvcClock, Budget, Codec, EditList, FourCc, Limits, Movie, Packet, Packets, Rational,
+    Source, Track, TrackKind,
 };
 use std::io::Write;
 
@@ -24,6 +25,10 @@ const AUDIO_BYTES: usize = 2_930;
 /// An audio frame this long after the first one of a PES packet starts
 /// another.
 const AUDIO_TICKS: u64 = 31_500;
+/// Samples in an AAC frame.
+const AUDIO_SAMPLES: u64 = 1_024;
+/// The system clock of H.222.0 2.4.2.1, in Hz.
+const SYSTEM_CLOCK: u32 = 27_000_000;
 /// Audio is copied from the frame this long before the edit list's start.
 const PREROLL: i64 = 90_000;
 /// Bytes read at once.
@@ -59,8 +64,14 @@ pub fn copy<S: Source, W: Write>(
     let video = track(&movie, streams.video, TrackKind::Video, Codec::H264)?;
     let config = config(video, b"avcC")?;
     let converter = avc::Converter::read(config)?;
+    let mut scanned = Budget::new(limits);
+    starts_at_a_frame(&movie, video, &shared, limits, &mut scanned)?;
+    let described = timing(&movie, video, config, &shared, limits, &mut scanned)?;
+    let limits = &Limits {
+        max_sample_work: limits.max_sample_work.saturating_sub(scanned.used()),
+        ..*limits
+    };
     let (mut video_budget, mut audio_budget) = (Budget::new(limits), Budget::new(limits));
-    starts_at_a_frame(&movie, video, &shared, limits)?;
     let mut video = Listing::new(&movie, video, &shared, limits, &mut video_budget)?;
     let audio = match streams.audio {
         Some(index) => {
@@ -88,7 +99,7 @@ pub fn copy<S: Source, W: Write>(
         ));
     }
     let sound = audio.as_ref().map(|(_, _, language)| *language);
-    let mut writer = wire::Writer::new(out, sound);
+    let mut writer = wire::Writer::new(out, described, sound);
     let mut audio = audio.map(|(listing, header, _)| (listing, header));
     let shift = START.checked_sub(earliest).ok_or_else(range)?;
     let mut window = Window::new(READ);
@@ -133,8 +144,9 @@ pub fn copy<S: Source, W: Write>(
             }
             window.copy(&mut Shared(&shared), next.offset, next.size, &mut sample)?;
             let time = ticks(next.dts, shift)?;
+            let gap = group.precedes_a_gap(time, header.hertz(), listing.timescale);
             let header = header.of(sample.len())?;
-            if group.is_full(time, header.len().saturating_add(sample.len())) {
+            if gap || group.is_full(time, header.len().saturating_add(sample.len())) {
                 writer.audio(group.start, time, &group.data)?;
                 group.data.clear();
             }
@@ -152,6 +164,7 @@ pub fn copy<S: Source, W: Write>(
 struct Group {
     start: u64,
     last: u64,
+    frames: u64,
     data: Vec<u8>,
 }
 
@@ -162,10 +175,22 @@ impl Group {
                 || time.saturating_sub(self.start) >= AUDIO_TICKS)
     }
 
+    /// Whether a frame at `time` is later than a reader would place it, by
+    /// more than rounding to ticks of the file's clock and of 90 kHz explains.
+    /// It then needs a time of its own (H.222.0 2.7.5).
+    fn precedes_a_gap(&self, time: u64, hertz: u32, timescale: u32) -> bool {
+        let second = 90_000u64;
+        let length = self.frames.saturating_mul(AUDIO_SAMPLES * second);
+        let length = length.checked_div(hertz.into()).unwrap_or(0);
+        let rounding = second.checked_div(timescale.into()).unwrap_or(0) + 2;
+        !self.data.is_empty() && time.saturating_sub(self.start) > length.saturating_add(rounding)
+    }
+
     fn push(&mut self, time: u64, header: &[u8], frame: &[u8]) {
         if self.data.is_empty() {
-            self.start = time;
+            (self.start, self.frames) = (time, 0);
         }
+        self.frames += 1;
         self.last = time;
         self.data.extend_from_slice(header);
         self.data.extend_from_slice(frame);
@@ -276,15 +301,15 @@ fn starts_at_a_frame<S: Source>(
     track: &Track,
     shared: &RefCell<S>,
     limits: &Limits,
+    budget: &mut Budget,
 ) -> Result<(), ExtractError> {
     if track.edit_list == EditList::None {
         return Ok(());
     }
     let start = start(movie, track)?;
-    let mut budget = Budget::new(limits);
     let mut first = None;
     for (index, packet) in movie
-        .packets(track.index, Shared(shared), limits, &mut budget)?
+        .packets(track.index, Shared(shared), limits, budget)?
         .enumerate()
     {
         let sample = clock(packet?, track.timescale)?;
@@ -304,6 +329,59 @@ fn starts_at_a_frame<S: Source>(
         ));
     }
     Ok(())
+}
+
+/// The AVC timing and HRD descriptor (H.222.0 2.6.66), which a video needs
+/// whose SPS states no timing, or else nothing. It states a clock only where
+/// every frame lasts equally long, two ticks as H.264 E.2.1 counts them, and
+/// where no message of the stream counts in ticks of another one.
+fn timing<S: Source>(
+    movie: &Movie,
+    track: &Track,
+    config: &[u8],
+    shared: &RefCell<S>,
+    limits: &Limits,
+    budget: &mut Budget,
+) -> Result<Vec<u8>, ExtractError> {
+    let Some(AvcClock::Unstated { picture_timing }) = coreav_isobmff::avc_clock(config) else {
+        return Ok(Vec::new());
+    };
+    let units = if picture_timing {
+        None
+    } else {
+        frame_duration(movie.packets(track.index, Shared(shared), limits, budget)?)?
+    };
+    let scale = track.timescale.checked_mul(2);
+    let scale = scale.filter(|scale| *scale <= SYSTEM_CLOCK);
+    let display = if picture_timing { 0x3f } else { 0x1f };
+    let Some((units, scale)) = units.zip(scale) else {
+        return Ok(vec![0x2a, 2, 0x7e, display]);
+    };
+    let [clock, scale, units] = [SYSTEM_CLOCK, scale, units].map(u32::to_be_bytes);
+    Ok([
+        &[0x2a, 15, 0x7f, 0x7f][..],
+        &scale,
+        &clock,
+        &units,
+        &[display],
+    ]
+    .concat())
+}
+
+/// How long each frame lasts, in ticks of the track, if all but the last are
+/// alike.
+fn frame_duration<S: Source>(
+    packets: Packets<'_, Shared<'_, S>>,
+) -> Result<Option<u32>, ExtractError> {
+    let (mut all, mut last) = (None, None);
+    for packet in packets {
+        if let Some(duration) = last.replace(packet?.duration)
+            && *all.get_or_insert(duration) != duration
+        {
+            return Ok(None);
+        }
+    }
+    Ok(all.or(last).filter(|duration| *duration > 0))
 }
 
 /// `time`, in ticks of `timescale`, as ticks of the 90 kHz clock, halves away
@@ -380,6 +458,10 @@ struct Adts {
 }
 
 impl Adts {
+    fn hertz(self) -> u32 {
+        AAC_RATES.get(usize::from(self.rate)).copied().unwrap_or(0)
+    }
+
     fn of(self, frame: usize) -> Result<[u8; 7], ExtractError> {
         let len = u16::try_from(frame)
             .ok()

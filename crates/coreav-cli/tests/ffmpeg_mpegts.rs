@@ -447,14 +447,22 @@ fn short_transport_outputs_match_the_pinned_ffmpeg() {
 
 /// Checks the transport rules of H.222.0 that every output keeps: continuity
 /// (2.4.3.3), a clock at least every 100 ms (2.7.2), tables at least every
-/// 0.5 s, and each PES packet complete before its first frame is decoded.
+/// 0.5 s, and each packet of a PES packet sent before its first frame is
+/// decoded.
 fn check_transport(path: &Path) {
+    assert_eq!(late_packet(path), None);
+}
+
+/// The rules of [`check_transport`], but for the first packet sent after the
+/// decode time of its frame, with that time.
+fn late_packet(path: &Path) -> Option<(usize, u64)> {
     let bytes = std::fs::read(path).unwrap();
     assert_eq!(bytes.len() % 188, 0);
     let mut counters = std::collections::HashMap::new();
     let mut decodes = std::collections::HashMap::new();
     let (mut clock, mut tables, mut sent) = (None, None, Vec::new());
-    for packet in bytes.chunks_exact(188) {
+    let mut late = None;
+    for (index, packet) in bytes.chunks_exact(188).enumerate() {
         assert_eq!(packet[0], 0x47);
         let pid = u16::from(packet[1] & 31) << 8 | u16::from(packet[2]);
         let (adapted, filled) = (packet[3] & 0x20 != 0, packet[3] & 0x10 != 0);
@@ -468,7 +476,12 @@ fn check_transport(path: &Path) {
             if let Some(last) = clock {
                 assert!(now > last && now - last <= 9_000, "{last} to {now}");
             }
-            assert!(sent.drain(..).all(|decode| now <= decode), "late at {now}");
+            // The packets since the last clock came before this one.
+            for (index, decode) in sent.drain(..) {
+                if now > decode {
+                    late.get_or_insert((index, decode));
+                }
+            }
             clock = Some(now);
         }
         if pid == 0 {
@@ -494,9 +507,14 @@ fn check_transport(path: &Path) {
                 | u64::from(time[4] >> 1);
             decodes.insert(pid, decode);
         }
-        sent.push(decodes[&pid]);
+        let decode = decodes[&pid];
+        if clock.is_some_and(|clock| clock >= decode) {
+            late.get_or_insert((index, decode));
+        }
+        sent.push((index, decode));
     }
     assert!(clock.is_some());
+    late
 }
 
 /// The packets of each stream by themselves.
@@ -579,10 +597,77 @@ fn audio_beside_video_keeps_every_packet_and_the_transport_rules() {
             if name == "short-audio" {
                 assert_ne!(ours["packets"], theirs["packets"]);
                 assert_eq!(by_stream(ours), by_stream(theirs), "{name}");
+                assert!(late_packet(&reference).is_some(), "{name}");
             } else {
                 assert_eq!(ours, theirs, "{name}");
             }
             check_transport(&output);
         }
+    }
+}
+
+/// Where the audio pauses, the frame after the pause has its own time (H.222.0
+/// 2.7.5). FFmpeg states none, so that the frames up to the next time it states
+/// are read too early.
+#[test]
+fn audio_after_a_gap_keeps_its_time_where_ffmpeg_loses_it() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        return;
+    };
+    let owner = scratch("gap");
+    let dir = &owner.0;
+    let (output, reference) = (dir.join("out.ts"), dir.join("reference.ts"));
+    for rate in [48_000, 44_100] {
+        let source = dir.join(format!("{rate}.mp4"));
+        run(Command::new(&ffmpeg)
+            .args(["-nostdin", "-v", "error", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=96x64:rate=25:duration=1")
+            .args(["-f", "lavfi", "-i"])
+            .arg(format!("sine=sample_rate={rate}:duration=1"))
+            .args(["-af", "aselect=not(between(t\\,0.08\\,0.15))"])
+            .args(["-c:v", "libx264", "-threads:v", "1", "-bf", "0"])
+            .args(["-c:a", "aac", "-aac_pns", "0", "-b:a", "32k"])
+            .arg(&source));
+        let args = ["-y", "-i", source.to_str().unwrap(), "-c", "copy"];
+        success(core(
+            &[&args[..], &[output.to_str().unwrap()]].concat(),
+            None,
+        ));
+        run(Command::new(&ffmpeg)
+            .args(["-nostdin", "-v", "error"])
+            .args(args)
+            .arg(&reference));
+        check_transport(&output);
+
+        let stream = |path: &Path, index: u64| -> Vec<(f64, String)> {
+            let fields = fields(&ffprobe, path);
+            let packets = fields["packets"].as_array().unwrap().iter();
+            packets
+                .filter(|packet| packet["stream_index"] == index)
+                .map(|packet| {
+                    let time = packet["pts_time"].as_str().unwrap();
+                    let hash = packet["data_hash"].as_str().unwrap();
+                    (time.parse().unwrap(), hash.to_owned())
+                })
+                .collect()
+        };
+        assert_eq!(stream(&output, 0), stream(&reference, 0), "{rate}");
+        let (ours, theirs) = (stream(&output, 1), stream(&reference, 1));
+        let hashes = |packets: &[(f64, String)]| -> Vec<String> {
+            packets.iter().map(|packet| packet.1.clone()).collect()
+        };
+        assert_eq!(hashes(&ours), hashes(&theirs), "{rate}");
+        // The first video frame is at the source's time 0.
+        let shift = stream(&output, 0)[0].0 - stream(&source, 0)[0].0;
+        let worst = |packets: &[(f64, String)]| {
+            let source = stream(&source, 1);
+            assert_eq!(packets.len(), source.len());
+            let errors = packets.iter().zip(&source);
+            errors
+                .map(|(packet, source)| (packet.0 - source.0 - shift).abs())
+                .fold(0.0, f64::max)
+        };
+        assert!(worst(&ours) < 0.000_05, "{rate}: {}", worst(&ours));
+        assert!(worst(&theirs) > 0.05, "{rate}: {}", worst(&theirs));
     }
 }

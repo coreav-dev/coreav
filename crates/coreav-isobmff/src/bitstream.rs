@@ -282,12 +282,27 @@ pub(crate) fn avc_signal(avcc: &[u8]) -> Option<Signal> {
     })
 }
 
-/// `num_units_in_tick` and `time_scale` of the first sequence parameter
-/// set in an `avcC` record (ITU-T H.264 E.2.1): the clock the stream
-/// states for itself, from which a field lasts `num_units_in_tick /
-/// time_scale` seconds and a frame twice that. `None` when the set has no
-/// timing information or cannot be read.
-pub(crate) fn avc_timing(avcc: &[u8]) -> Option<(u32, u32)> {
+/// The clock of a sequence parameter set (ITU-T H.264 E.2.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AvcClock {
+    /// `timing_info_present_flag` is 1.
+    Stated {
+        /// `num_units_in_tick`.
+        units: u32,
+        /// `time_scale`.
+        scale: u32,
+    },
+    /// The set has no timing information.
+    Unstated {
+        /// Whether the pictures may come with picture timing messages, which
+        /// count in ticks of the clock that is not stated.
+        picture_timing: bool,
+    },
+}
+
+/// The clock that the first sequence parameter set of an `avcC` payload
+/// states. `None` when the set cannot be read.
+pub fn avc_clock(avcc: &[u8]) -> Option<AvcClock> {
     with_avc_sps(avcc, |bits| {
         to_max_num_ref_frames(bits)?;
         bits.ue()?;
@@ -305,7 +320,9 @@ pub(crate) fn avc_timing(avcc: &[u8]) -> Option<(u32, u32)> {
         }
         if !bits.flag()? {
             // No VUI: the stream states no clock.
-            return None;
+            return Some(AvcClock::Unstated {
+                picture_timing: false,
+            });
         }
         // vui_parameters (E.1.1), to timing_info: aspect ratio, overscan,
         // the signal type, then the chroma sample location.
@@ -326,11 +343,14 @@ pub(crate) fn avc_timing(avcc: &[u8]) -> Option<(u32, u32)> {
             bits.ue()?;
         }
         if !bits.flag()? {
-            return None;
+            // HRD parameters of either kind, or else pic_struct_present_flag.
+            let picture_timing = bits.flag()? || bits.flag()? || bits.flag()?;
+            return Some(AvcClock::Unstated { picture_timing });
         }
-        let units = bits.bits(32)?;
-        let scale = bits.bits(32)?;
-        (units > 0 && scale > 0).then_some((units, scale))
+        Some(AvcClock::Stated {
+            units: bits.bits(32)?,
+            scale: bits.bits(32)?,
+        })
     })
 }
 
@@ -834,6 +854,7 @@ fn av1_sequence_signal(payload: &[u8]) -> Option<Signal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::avc_timing;
 
     fn ue(bits: &mut Vec<u8>, value: u32) {
         let code = value + 1;
@@ -962,12 +983,14 @@ mod tests {
         for profile in [66, 100] {
             // A stream that states no clock, with and without a colour
             // description before the place the clock would be.
-            assert_eq!(avc_timing(&avcc(profile, 1, false)), None);
-            assert_eq!(avc_timing(&avcc(profile, 1, true)), None);
+            let unstated = |picture_timing| Some(AvcClock::Unstated { picture_timing });
+            assert_eq!(avc_clock(&avcc(profile, 1, false)), unstated(false));
+            assert_eq!(avc_clock(&avcc(profile, 1, true)), unstated(false));
             for colour in [false, true] {
                 for timing in [(1001, 60_000), (1, 50), (1001, 48_000)] {
                     let record = avcc_timed(profile, 1, colour, Some(timing));
-                    assert_eq!(avc_timing(&record), Some(timing));
+                    let (units, scale) = timing;
+                    assert_eq!(avc_clock(&record), Some(AvcClock::Stated { units, scale }));
                     // The fields before it still read.
                     assert_eq!(avc_max_num_ref_frames(&record), Some(1));
                     assert!(avc_signal(&record).is_some());
@@ -985,6 +1008,33 @@ mod tests {
                 avc_timing(&avcc_timed(profile, 1, false, Some((1, 0)))),
                 None
             );
+        }
+    }
+
+    #[test]
+    fn a_set_without_a_clock_tells_whether_pictures_count_in_it() {
+        for profile in [66, 100] {
+            // The flags of NAL and VCL HRD parameters, picture structures and
+            // bitstream restrictions stand before the stop bit.
+            let record = avcc(profile, 1, true);
+            let stop = record
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, byte)| **byte != 0)
+                .map(|(at, byte)| 8 * at + 7 - byte.trailing_zeros() as usize)
+                .unwrap();
+            for (back, expected) in [(4, true), (3, true), (2, true), (1, false)] {
+                let mut record = record.clone();
+                let bit = stop - back;
+                record[bit / 8] |= 0x80 >> (bit % 8);
+                assert_eq!(
+                    avc_clock(&record),
+                    Some(AvcClock::Unstated {
+                        picture_timing: expected
+                    })
+                );
+            }
         }
     }
 

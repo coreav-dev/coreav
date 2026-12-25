@@ -35,7 +35,7 @@ impl<'a> Converter<'a> {
 
     pub(super) fn convert(&self, sample: &[u8], out: &mut Vec<u8>) -> Result<(), ExtractError> {
         out.clear();
-        let (mut delimited, mut own_sets, mut coded) = (false, 0, false);
+        let (mut delimited, mut own_sets, mut coded) = (false, (0, 0), false);
         for nal in self.nals(sample) {
             let nal = nal?;
             match kind(nal) {
@@ -44,18 +44,19 @@ impl<'a> Converter<'a> {
                     return Err(unsupported("this order of H.264 SEI into MPEG-TS"));
                 }
                 6 => {}
-                7 | 8 if nal == self.sps || nal == self.pps => own_sets += 1,
+                7 if nal == self.sps => own_sets.0 += 1,
+                8 if nal == self.pps => own_sets.1 += 1,
                 9 => delimited = true,
                 _ => return Err(unsupported("these H.264 NAL units into MPEG-TS")),
             }
         }
-        if !coded || !matches!(own_sets, 0 | 2) {
+        if !coded || !matches!(own_sets, (0, 0) | (1, 1)) {
             return Err(unsupported("these H.264 samples into MPEG-TS"));
         }
         if !delimited {
             out.extend_from_slice(&DELIMITER);
         }
-        let mut sets_due = own_sets == 0;
+        let mut sets_due = own_sets == (0, 0);
         let mut first = true;
         for nal in self.nals(sample) {
             let nal = nal?;

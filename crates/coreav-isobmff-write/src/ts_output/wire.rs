@@ -25,6 +25,8 @@ pub(super) struct Writer<W> {
     packets: Vec<u8>,
     /// The language of the audio, where there is an audio and it has one.
     audio: Option<Option<[u8; 3]>>,
+    /// The descriptors of the video.
+    video: Vec<u8>,
     clock: Option<u64>,
     programs: Option<u64>,
     service: Option<u64>,
@@ -41,12 +43,14 @@ struct Start {
 }
 
 impl<W: Write> Writer<W> {
-    /// A writer of one program: a video, and an audio with its language.
-    pub(super) fn new(out: W, audio: Option<Option<[u8; 3]>>) -> Self {
+    /// A writer of one program: a video with its descriptors, and an audio with
+    /// its language.
+    pub(super) fn new(out: W, video: Vec<u8>, audio: Option<Option<[u8; 3]>>) -> Self {
         Self {
             out,
             packets: Vec::with_capacity(WRITE),
             audio,
+            video,
             clock: None,
             programs: None,
             service: None,
@@ -157,10 +161,13 @@ impl<W: Write> Writer<W> {
                 Some(None) => &[0x0f, 0xe1, 1, 0xf0, 0],
                 None => &[],
             };
+            let described = u8::try_from(self.video.len()).unwrap_or(0);
             let size = u8::try_from(audio.len()).unwrap_or(0).saturating_add(18);
+            let size = size.saturating_add(described);
             let table = [
                 &[2, 0xb0, size, 0, 1, 0xc1, 0, 0, 0xe1, 0, 0xf0, 0][..],
-                &[0x1b, 0xe1, 0, 0xf0, 0],
+                &[0x1b, 0xe1, 0, 0xf0, described],
+                &self.video,
                 audio,
             ];
             self.table(PMT, 1, &table.concat())?;

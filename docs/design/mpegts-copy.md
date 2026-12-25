@@ -1,6 +1,6 @@
 # H.264 and AAC copy into MPEG-TS
 
-`coreav ffmpeg -i in.mp4 -c copy -f mpegts out.ts` copies one H.264 stream and at most one AAC-LC stream of an MP4 file into a transport stream. The packets read back from it, their bytes, times, durations, flags and order, are those of the pinned FFmpeg 9.0.2, with one exception for the order ("Transport packets"). The output is written as the source is read, so memory does not grow with the length of the file.
+`coreav ffmpeg -i in.mp4 -c copy -f mpegts out.ts` copies one H.264 stream and at most one AAC-LC stream of an MP4 file into a transport stream. The packets read back from it, their bytes, times, durations, flags and order, are those of the pinned FFmpeg 9.0.2, with two exceptions: the time of audio after a gap ("Times and order") and the place of the last audio ("Transport packets"). The output is written as the source is read, so memory does not grow with the length of the file.
 
 ## What is copied
 
@@ -8,7 +8,7 @@
 |---|---|---|
 | Streams | One H.264 video, with at most one AAC audio | Other codecs, two streams of a kind, no video |
 | Container | A whole local MP4 or MOV file | Fragments, lists, seeks, limits, other inputs, a title, dispositions but the default, `.m2ts` |
-| Edit lists | One media edit that starts at a frame of the video, after an empty edit or not | Edits that start between two frames, skip a keyframe or cut the end; several edits |
+| Edit lists | One media edit that starts at a frame of the video, after an empty edit or not | Edits that start between two frames, skip a keyframe or hide whole frames at the end; several edits |
 | H.264 | One SPS and one PPS in `avcC`, the same everywhere | Parameter sets that change |
 | AAC | LC, one or two channels, a rate ADTS has an index for | HE-AAC, more channels, a program config element |
 | Times | The first frame shown at 0, within one tick | Files where every stream starts late, a frame shown before its decode time, times past 2^33 ticks |
@@ -23,7 +23,9 @@ FFmpeg's observed behavior, reproduced because every packet read back depends on
 - An edit list hides frames; it does not remove them. Hidden video is written, and hidden audio from one second before the edit's start.
 - An edit that starts between two frames is left to FFmpeg, which moves the video to its start but not the audio.
 - Packets are written by decode time, the video first when two are equal. Every video packet is one PES packet.
-- Audio frames share PES packets, and only the first has a time. A PES packet ends when the next frame, with its 7-byte ADTS header, would take it past 2,930 bytes, or starts 0.35 s or more after its first one. It is written then, so it follows the video packets before that frame.
+- Audio frames share PES packets, and only the first has a time. The others follow it without a gap. A PES packet ends when the next frame, with its 7-byte ADTS header, would take it past 2,930 bytes, or starts 0.35 s or more after its first one. It is written then, so it follows the video packets before that frame.
+
+**Audio after a gap differs from FFmpeg.** Where a frame starts later than the frames before it last, it starts a PES packet and so has its own time, as H.222.0 2.7.5 requires after a decoding discontinuity. FFmpeg keeps such a frame in the same PES packet, and a reader then places it and the frames up to the next stated time too early, by up to the 0.35 s that a PES packet spans. Gaps of this kind come from cut or dropped audio, and from files that FFmpeg writes with `-use_editlist 0`, whose first audio frame lasts longer than its samples. Rounding is not a gap: a frame may be late by one tick of the file's clock and two of 90 kHz.
 
 At 44.1 kHz a frame is 2,089.8 ticks long, so a reader computes other times for the frames of a PES packet when they are grouped in another way.
 
@@ -42,14 +44,19 @@ The writer keeps these rules of H.222.0 and stops with an error where a file wou
 - The clock is stated at least every 100 ms (2.7.2). Where frames are further apart, or the audio is longer than the video, packets with only a clock fill in. FFmpeg leaves gaps there, 0.5 s at 2 frames a second.
 - Continuity counters advance with each payload (2.4.3.3).
 - PAT and PMT come at least every 0.5 s.
+- A video whose SPS states no timing has an AVC timing and HRD descriptor in the PMT (2.6.66). FFmpeg writes none. Where every frame lasts equally long, the descriptor gives the clock: two ticks a frame, from the sample table. Otherwise it only says that no timing is known, because the file does not tell which clock the stream was coded for. The same holds where the SPS has HRD parameters or announces picture timing messages, which count in ticks of that clock, and where the clock would be faster than 27 MHz. It never claims a fixed frame rate or a buffer schedule.
 - Every PES packet ends before the decode time of its first frame. FFmpeg writes the last audio frames after all the video, which is too late when the audio ends 0.35 s or more before it. Here they are written in time. That is the exception for the order: the frames and their times are the same.
 - Where the audio starts long before the video, the clock starts with the audio. FFmpeg states none until the first video packet.
 
-**Not proven: the decoder buffer model.** An earlier writer simulated the buffers of H.222.0 2.4.2 for each file and refused those that it could not prove. It took only video of a constant rate up to 32 MiB, and refused most ordinary files. This writer sends each frame at the same place as FFmpeg does and makes no statement about buffer sizes. The earlier check refuses its output for the sources tried, as it does FFmpeg's: packets come in bursts, faster than the level's transport buffer drains, and no packet with only a clock stands at both ends. So a hardware decoder with only the buffers of the standard may drop data of a file with large frames. Software players and the packaging of files for HTTP are not affected. Callers of `coreav_isobmff_write::ts_output` get the same writer.
+**One rule stays broken, as in FFmpeg's output.** Video with frames more than 0.7 s apart must state a clock in the stream or in the descriptor (2.7.4). Where the SPS states none and the descriptor cannot give one, as above, the copy has none.
+
+**Not proven: the decoder buffer model.** An earlier writer simulated the buffers of H.222.0 2.4.2 for each file and refused those that it could not prove. It took only video of a constant rate up to 32 MiB, and refused most ordinary files. This writer sends each frame at the same place as FFmpeg does and makes no statement about buffer sizes. The earlier check refuses its output for the sources tried, as it does FFmpeg's: packets come in bursts, faster than the level's transport buffer drains, and no packet with only a clock stands at both ends. So a hardware decoder with only the buffers of the standard may drop data of a file with large frames. Players were not tested for this. Callers of `coreav_isobmff_write::ts_output` get the same writer.
 
 ## Verification
 
 - Packets of both streams (bytes, times, durations, flags, order) and decoded frames against the pinned FFmpeg, over frame rates from 2 to 60, audio from 8 to 96 kHz, B-frames, open GOP, slices, repeated headers, HRD, cuts with edit lists, and audio that starts late or ends early.
+- Audio with a gap against the times of the source, and the video beside it against FFmpeg.
+- The descriptor for each kind of SPS timing and sample table, from the bytes.
 - The clock interval, continuity, table interval and arrival of each frame, counted from the bytes of every output.
 - The earlier writer's sources give the same packets as before.
 - Refusals leave an existing destination and its folder unchanged, and a source that is damaged late does too.
@@ -57,7 +64,7 @@ The writer keeps these rules of H.222.0 and stops with an error where a file wou
 
 ## Sources and clean-room record
 
-- [H.222.0, June 2021](https://www.itu.int/rec/dologin_pub.asp?lang=e&id=T-REC-H.222.0-202106-S!!PDF-E&type=items), joint with ISO/IEC 13818-1: sections 2.4.2, 2.4.3, 2.4.4, 2.7, 2.14, and Annex A.1 define transport timing, packetization, tables, AVC carriage, and CRCs.
+- [H.222.0, June 2021](https://www.itu.int/rec/dologin_pub.asp?lang=e&id=T-REC-H.222.0-202106-S!!PDF-E&type=items), joint with ISO/IEC 13818-1: sections 2.4.2, 2.4.3, 2.4.4, 2.6.66, 2.6.67, 2.7, 2.14, and Annex A.1 define transport timing, packetization, tables, AVC carriage, and CRCs.
 - [H.264, August 2024](https://www.itu.int/rec/dologin_pub.asp?lang=e&id=T-REC-H.264-202408-S!!PDF-E&type=items): sections 7.3 and 7.4 and Annexes A, B, C, and E define AVC syntax, framing, level bounds, timing, and buffering.
 - [ETSI EN 300 468 V1.17.1](https://www.etsi.org/deliver/etsi_en/300400_300499/300468/01.17.01_60/en_300468v011701p.pdf), sections 5.2.3 and 6.2.33 and Annex A define SDT and service descriptors.
 - [ETSI TR 101 290 V1.4.1](https://www.etsi.org/deliver/etsi_tr/101200_101299/101290/01.04.01_60/tr_101290v010401p.pdf), sections 5.2 and 5.3 provide transport validation guidance.

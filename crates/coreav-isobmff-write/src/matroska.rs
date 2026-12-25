@@ -2527,6 +2527,12 @@ fn opus_head(track: &Track) -> Option<Vec<u8>> {
 
 /// The `AudioSpecificConfig` of an AAC track: `CodecPrivate`, or one built
 /// from a legacy codec ID's profile, the sample rate and the channels.
+/// The sample rates by their index (ISO/IEC 14496-3, table 1.18).
+pub(crate) const AAC_RATES: [u32; 13] = [
+    96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000,
+    7_350,
+];
+
 fn aac_config(track: &Track) -> Option<Vec<u8>> {
     if let Some(private) = &track.codec_private {
         return (!private.is_empty()).then(|| private.clone());
@@ -2543,13 +2549,10 @@ fn aac_config(track: &Track) -> Option<Vec<u8>> {
         .ok()
         .filter(|c| (1..=7).contains(c))?;
     let index = |rate: u32| {
-        [
-            96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025,
-            8_000, 7_350,
-        ]
-        .iter()
-        .position(|r| *r == rate)
-        .and_then(|i| u8::try_from(i).ok())
+        AAC_RATES
+            .iter()
+            .position(|r| *r == rate)
+            .and_then(|i| u8::try_from(i).ok())
     };
     let core = index(rate)?;
     let mut bits: Vec<(u32, u32)> = Vec::new();

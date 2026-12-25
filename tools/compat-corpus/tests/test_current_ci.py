@@ -505,6 +505,25 @@ class PinnedOracle(unittest.TestCase):
                     with self.subTest(wrong=wrong):
                         self.assertEqual(self.copy_case(work, args, bindings, wrong)[0], 'failed')
 
+    def test_a_time_after_an_audio_gap_in_a_transport_stream_is_a_difference(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = pathlib.Path(tmp)
+            args = ['-i', 'INPUT', '-c', 'copy', '-f', 'mpegts', 'OUTPUT']
+            # With a PES packet for each frame, FFmpeg states every time. The last
+            # frame has its own time either way, as the stream's duration needs.
+            timed = args[:-1] + ['-pes_payload_size', '0', 'OUTPUT']
+            for gap, count, status in (('0', 34, ('verified', 'exact decoded output')),
+                                       ('between(t,0.08,0.15)', 30, ('failed', 'audio frame timing or count'))):
+                source = work / 'source.mp4'
+                code, _, err = decoded_output.invoke(
+                    [self.ffmpeg, '-nostdin', '-v', 'error', '-y', '-f', 'lavfi', '-i',
+                     'color=c=red:s=16x16:r=25:d=1', '-f', 'lavfi', '-i', 'sine=sample_rate=48000:duration=1',
+                     '-af', f"aselect='not({gap})'", '-frames:a', str(count), '-c:v', 'libx264', '-bf', '0', '-c:a', 'aac', '-b:a', '32k',
+                     str(source)], self.env)
+                self.assertEqual(code, 0, err)
+                with self.subTest(gap=gap):
+                    self.assertEqual(self.copy_case(work, args, {'INPUT': source}, timed), status)
+
     def test_byte_different_audio_passes_but_one_wrong_sample_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = pathlib.Path(tmp)
