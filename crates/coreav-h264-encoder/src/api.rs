@@ -326,8 +326,8 @@ struct Held {
     lowres: Lowres,
     forward: Vec<(i32, i32)>,
     costs: Costs,
-    /// It is a flash coded as the long-term reference picture.
-    kept: bool,
+    /// The QP offset of a flash coded as the long-term reference picture.
+    kept: Option<i8>,
 }
 
 impl Held {
@@ -338,12 +338,9 @@ impl Held {
         Ok(())
     }
 
-    /// Whether the last reference picture hardly helps to predict this one: it
-    /// saves at most a fifth of the intra cost, and the difference is at least
-    /// 0.75 levels a sample.
+    /// Whether the last reference picture hardly helps to predict this one.
     fn breaks(&self) -> bool {
-        let blocks = self.forward.len() as u64;
-        self.costs.inter * 5 >= self.costs.intra * 4 && self.costs.inter >= blocks * 12
+        breaks(&self.costs, self.forward.len())
     }
 
     fn change(&self) -> Change {
@@ -359,6 +356,13 @@ impl Held {
             kept: self.kept,
         })
     }
+}
+
+/// Whether the picture a picture of `blocks` macroblocks is predicted from at
+/// `costs` hardly helps: it saves at most a fifth of the intra cost, and the
+/// difference is at least 0.75 levels a sample.
+fn breaks(costs: &Costs, blocks: usize) -> bool {
+    costs.inter * 5 >= costs.intra * 4 && costs.inter >= blocks as u64 * 12
 }
 
 /// How much a picture changed from the last reference picture, from the
@@ -428,12 +432,14 @@ pub struct Encoder {
     /// The last flash kept as the long-term reference picture and its output
     /// position.
     long: Option<(Arc<codec::Reference>, u64)>,
-    /// The pictures held all resemble the last flash and wait for the light
-    /// to return.
-    lit: bool,
-    /// The light stayed on after the last flash: P pictures leave the
-    /// long-term reference picture out, whose quality would hold them back.
-    stays: bool,
+    /// The pictures after those held that resemble the last flash and wait
+    /// for the light to return. Their vectors and costs are measured from the
+    /// picture before them.
+    lit: Vec<Held>,
+    /// The output position of the first picture of a light that stayed on
+    /// since the last flash kept. The first P picture from there on releases
+    /// the long-term reference picture, if there is one.
+    stays: Option<u64>,
     /// The most B pictures the next run holds unless its pictures change
     /// little.
     run: usize,
@@ -512,8 +518,8 @@ impl Encoder {
             trend: None,
             flash: Lowres::default(),
             long: None,
-            lit: false,
-            stays: false,
+            lit: Vec::new(),
+            stays: None,
             run: 1,
         })
     }
@@ -522,9 +528,9 @@ impl Encoder {
     /// decoding order: none while up to [`B_PICTURES`] pictures wait for the
     /// length of their run or the reference picture after it, otherwise a
     /// reference picture, this one or one that waited, and the B pictures
-    /// before it in output order, the middle one of three first. Flashes that
-    /// repeat an earlier one wait together for the light to return, and come
-    /// before the other units of that call.
+    /// before it in output order, the middle one of three first. Up to
+    /// [`B_PICTURES`] flashes that repeat an earlier one wait beside those
+    /// pictures for the light to return, and then come after them.
     /// [`Encoder::finish`] codes the pictures still waiting. A failed call
     /// changes no sequence state and keeps no part of the picture.
     pub fn encode(&mut self, picture: Picture<'_>) -> Result<Vec<AccessUnit>> {
@@ -558,82 +564,109 @@ impl Encoder {
         if self.reorders() != 0 {
             current.lowres.fill(picture.y)?;
             if !idr {
-                current.follow(&self.anchor)?;
+                self.follow(current)?;
             }
         }
-        let lit = self.lit && !self.held.is_empty();
-        let returns = lit && current.change() != Change::Large;
-        let flashed = if returns {
-            Some(self.attempt(|copy| {
-                let mut units = copy.keep_flashes(index)?;
+        if !self.lit.is_empty() {
+            if current.change() != Change::Large {
+                let kept = self.attempt(|copy| {
+                    let mut units = copy.keep_flashes(index)?;
+                    extend(&mut units, copy.run_on(picture, current, last)?)?;
+                    Ok(units)
+                });
+                // In a run of B pictures they may cost less.
+                if !matches!(kept, Err(error) if too_large(error)) {
+                    return kept;
+                }
+            } else if !last && self.lit.len() < self.b_pictures() && self.resembles(current)? {
+                self.wait(picture, current)?;
+                return Ok(Vec::new());
+            }
+            return self.attempt(|copy| {
+                let mut units = copy.settle(index)?;
+                current.follow(&copy.anchor)?;
                 extend(&mut units, copy.run_on(picture, current, last)?)?;
                 Ok(units)
-            }))
-        } else if last || self.reorders() == 0 {
-            None
-        } else if lit {
-            (self.held.len() < self.b_pictures() && self.resembles(current)?)
-                .then(|| self.hold(picture, current).map(|()| Vec::new()))
-        } else if self.repeats(current)? {
-            Some(self.await_light(picture, current))
-        } else {
-            None
-        };
-        match flashed {
-            // In a run of B pictures they may cost less.
-            Some(Err(error)) if too_large(error) => {}
-            Some(units) => return units,
-            None => {}
+            });
         }
-        let before = (self.lit, self.stays);
-        self.stays |= lit && !returns;
-        self.lit = false;
-        let units = self.run_on(picture, current, last);
-        if units.is_err() {
-            (self.lit, self.stays) = before;
-        }
-        units
-    }
-
-    /// Codes the pictures held as one group and holds `picture`, a flash that
-    /// repeats, until the light returns.
-    fn await_light(&mut self, picture: Picture<'_>, current: &mut Held) -> Result<Vec<AccessUnit>> {
-        if self.held.is_empty() {
-            self.hold(picture, current)?;
-            self.lit = true;
+        if !last && self.reorders() != 0 && self.repeats(current)? {
+            self.wait(picture, current)?;
             return Ok(Vec::new());
         }
-        let index = self.frames;
-        self.attempt(|copy| {
-            let units = copy.flush(index, true)?;
-            current.follow(&copy.anchor)?;
-            copy.hold(picture, current)?;
-            copy.lit = true;
-            Ok(units)
-        })
+        self.run_on(picture, current, last)
     }
 
-    /// Codes the pictures held, flashes that end before output position
-    /// `end`, as P pictures predicted first from the flash before them. Each
-    /// becomes the long-term reference picture, and the pictures around it
-    /// are predicted from each other as if it were not there.
+    /// Measures `current` from the last reference picture, or from the
+    /// picture before the flashes that wait.
+    fn follow(&self, current: &mut Held) -> Result<()> {
+        match self.held.last() {
+            Some(before) if !self.lit.is_empty() => current.follow(&before.lowres),
+            _ => current.follow(&self.anchor),
+        }
+    }
+
+    /// Holds `picture`, a flash that repeats, until the light returns.
+    fn wait(&mut self, picture: Picture<'_>, current: &mut Held) -> Result<()> {
+        self.copy(picture, &mut current.samples)?;
+        self.lit.try_reserve(1).map_err(|_| Error::Allocation)?;
+        self.lit.push(std::mem::take(current));
+        Ok(())
+    }
+
+    /// Codes the pictures held as one group, then the flashes that wait and
+    /// end before output position `end` as P pictures predicted first from the
+    /// flash before them. Each becomes the long-term reference picture, and
+    /// the pictures around it are predicted from each other as if it were not
+    /// there.
     fn keep_flashes(&mut self, end: u64) -> Result<Vec<AccessUnit>> {
-        let mut units = Vec::new();
-        let mut run = std::mem::take(&mut self.held);
-        for (index, mut flash) in (end - run.len() as u64..).zip(run.drain(..)) {
+        let mut lit = std::mem::take(&mut self.lit);
+        let first = end - lit.len() as u64;
+        let offset = if lit.len() == 1 {
+            crate::rate::MIDDLE_QP_OFFSET
+        } else {
+            0
+        };
+        let mut units = self.flush(first, true)?;
+        for (index, mut flash) in (first..).zip(lit.drain(..)) {
             if self.long.is_some() {
                 flash.follow(&self.flash)?;
             }
-            flash.kept = true;
+            flash.kept = Some(offset);
             let coded = self.group(self.view(&flash)?, &flash, index, &[], true)?;
             extend(&mut units, coded)?;
-            flash.kept = false;
+            flash.kept = None;
             std::mem::swap(&mut self.flash, &mut flash.lowres);
             self.recycle(flash);
         }
-        self.held = run;
-        self.lit = false;
-        self.stays = false;
+        self.lit = lit;
+        self.stays = None;
+        Ok(units)
+    }
+
+    /// Codes or holds the flashes that wait and end before output position
+    /// `end` as if none had waited.
+    fn settle(&mut self, end: u64) -> Result<Vec<AccessUnit>> {
+        let mut units = Vec::new();
+        let mut lit = std::mem::take(&mut self.lit);
+        self.frames = end - lit.len() as u64;
+        self.stays = Some(self.frames);
+        let mut light = Lowres::default();
+        for mut flash in lit.drain(..) {
+            let source = Held {
+                samples: std::mem::take(&mut flash.samples),
+                ..Held::default()
+            };
+            flash.follow(&self.anchor)?;
+            light = flash.lowres.duplicate()?;
+            extend(
+                &mut units,
+                self.run_on(self.view(&source)?, &mut flash, false)?,
+            )?;
+            self.recycle(flash);
+            self.frames += 1;
+        }
+        self.lit = lit;
+        self.flash = light;
         Ok(units)
     }
 
@@ -660,6 +693,7 @@ impl Encoder {
             return self.hold_and(picture, current, Self::shorten);
         }
         if last || self.held.len() >= self.longest(current.change()) {
+            let flash = self.flash_of(&self.held, &current.lowres)?;
             let mut run = std::mem::take(&mut self.held);
             return match self.group(picture, current, index, &run, false) {
                 Ok(units) => {
@@ -667,11 +701,8 @@ impl Encoder {
                     if !idr {
                         self.trend = current.costs.trend();
                     }
-                    let returns = current.change() != Change::Large;
                     std::mem::swap(&mut self.anchor, &mut current.lowres);
-                    while let Some(held) = run.pop() {
-                        self.retire(held, returns);
-                    }
+                    self.retire(run.drain(..), flash);
                     self.held = run;
                     Ok(units)
                 }
@@ -719,13 +750,6 @@ impl Encoder {
         }
     }
 
-    /// Whether `picture` starts to repeat the last flash: it resembles it,
-    /// and the picture before it did not change much.
-    fn repeats(&self, picture: &Held) -> Result<bool> {
-        let before = self.held.last().map(Held::change);
-        Ok(before != Some(Change::Large) && self.resembles(picture)?)
-    }
-
     /// Whether `picture` breaks from the last reference picture and costs
     /// less than half as much to predict from the last flash.
     fn resembles(&self, picture: &Held) -> Result<bool> {
@@ -736,6 +760,24 @@ impl Encoder {
         picture.lowres.search(&self.flash, &mut vectors)?;
         let costs = picture.lowres.costs(&self.flash, &vectors)?;
         Ok(costs.inter * 2 < picture.costs.inter)
+    }
+
+    /// Whether `picture` starts to repeat the last flash: it resembles it and
+    /// also breaks from the picture before it, from which it is then
+    /// measured.
+    fn repeats(&self, picture: &mut Held) -> Result<bool> {
+        if !self.resembles(picture)? {
+            return Ok(false);
+        }
+        let Some(before) = self.held.last() else {
+            return Ok(true);
+        };
+        picture.follow(&before.lowres)?;
+        if !picture.breaks() {
+            picture.follow(&self.anchor)?;
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     /// Whether the pictures held, more than the last coded group allows,
@@ -796,18 +838,16 @@ impl Encoder {
                 let costs = held.lowres.costs(&anchor.lowres, &forward)?;
                 followed.push((forward, costs));
             }
+            let flash = self.flash_of(b, &anchor.lowres)?;
             let units = self.group(self.view(anchor)?, anchor, index, b, false)?;
-            Ok((units, followed))
+            Ok((units, followed, flash))
         })();
         match coded {
-            Ok((units, followed)) => {
+            Ok((units, followed, flash)) => {
                 self.learn(&units);
                 let mut coded = held.drain(..2);
-                if let (Some(b), Some(mut anchor)) = (coded.next(), coded.next()) {
-                    self.retire(b, anchor.change() != Change::Large);
-                    self.trend = anchor.costs.trend();
-                    std::mem::swap(&mut self.anchor, &mut anchor.lowres);
-                    self.recycle(anchor);
+                if let (Some(b), Some(anchor)) = (coded.next(), coded.next()) {
+                    self.ended([b], anchor, flash);
                 }
                 drop(coded);
                 for (held, (forward, costs)) in held.iter_mut().zip(followed) {
@@ -869,11 +909,18 @@ impl Encoder {
         for picture in &self.held {
             held.push(picture.duplicate()?);
         }
+        let mut lit = Vec::new();
+        lit.try_reserve(self.lit.len())
+            .map_err(|_| Error::Allocation)?;
+        for picture in &self.lit {
+            lit.push(picture.duplicate()?);
+        }
         Ok(Self {
             reference: self.reference.clone(),
             older,
             previous_motion: duplicate(&self.previous_motion)?,
             held,
+            lit,
             anchor: self.anchor.duplicate()?,
             flash: self.flash.duplicate()?,
             long: self.long.clone(),
@@ -912,24 +959,56 @@ impl Encoder {
 
     /// Recycles the B pictures of a run that `anchor` ended, which becomes
     /// the last reference picture.
-    fn ended(&mut self, run: &mut Vec<Held>, mut anchor: Held) {
-        let returns = anchor.change() != Change::Large;
-        while let Some(held) = run.pop() {
-            self.retire(held, returns);
-        }
+    fn ended(
+        &mut self,
+        run: impl IntoIterator<Item = Held>,
+        mut anchor: Held,
+        flash: Option<usize>,
+    ) {
         self.trend = anchor.costs.trend();
         std::mem::swap(&mut self.anchor, &mut anchor.lowres);
+        self.retire(run, flash);
         self.recycle(anchor);
     }
 
-    /// Recycles a coded B picture. It is a flash when it breaks from the
-    /// reference picture before it and the one after it, as `returns` says,
-    /// did not change much.
-    fn retire(&mut self, mut held: Held, returns: bool) {
-        if returns && held.breaks() {
-            std::mem::swap(&mut self.flash, &mut held.lowres);
+    /// The last flash among `run`, B pictures that `anchor` ends: a picture
+    /// that breaks from the last reference picture and from the last picture
+    /// before it that does not, when the next one that does not, or `anchor`,
+    /// did not change much from the latter.
+    fn flash_of(&self, run: &[Held], anchor: &Lowres) -> Result<Option<usize>> {
+        let mut vectors = Vec::new();
+        let mut measure = |picture: &Lowres, from: &Lowres| -> Result<(Costs, usize)> {
+            picture.search(from, &mut vectors)?;
+            Ok((picture.costs(from, &vectors)?, vectors.len()))
+        };
+        let (mut flash, mut before) = (None, &self.anchor);
+        for (at, held) in run.iter().enumerate() {
+            if held.breaks() {
+                let (costs, blocks) = measure(&held.lowres, before)?;
+                if breaks(&costs, blocks) {
+                    let after = run.iter().skip(at + 1).find(|held| !held.breaks());
+                    let after = after.map_or(anchor, |held| &held.lowres);
+                    let (costs, _) = measure(after, before)?;
+                    if Change::new((costs.inter, costs.intra)) != Change::Large {
+                        flash = Some(at);
+                    }
+                    continue;
+                }
+            }
+            before = &held.lowres;
         }
-        self.recycle(held);
+        Ok(flash)
+    }
+
+    /// Recycles the B pictures of a coded run and remembers the one at `flash`
+    /// as the last flash.
+    fn retire(&mut self, run: impl IntoIterator<Item = Held>, flash: Option<usize>) {
+        for (at, mut held) in run.into_iter().enumerate() {
+            if flash == Some(at) {
+                std::mem::swap(&mut self.flash, &mut held.lowres);
+            }
+            self.recycle(held);
+        }
     }
 
     fn recycle(&mut self, held: Held) {
@@ -944,6 +1023,13 @@ impl Encoder {
     /// failed call changes no sequence state.
     pub fn finish(&mut self) -> Result<Vec<AccessUnit>> {
         let end = self.frames;
+        if !self.lit.is_empty() {
+            return self.attempt(|copy| {
+                let mut units = copy.settle(end)?;
+                extend(&mut units, copy.finish()?)?;
+                Ok(units)
+            });
+        }
         match self.flush(end, false) {
             Err(error) if self.divides(self.held.len().saturating_sub(1), error) => {
                 self.divide(end)
@@ -961,13 +1047,15 @@ impl Encoder {
             return Ok(Vec::new());
         };
         let coded = (|| {
+            let flash = self.flash_of(&run, &anchor.lowres)?;
             let view = self.view(&anchor)?;
-            self.group(view, &anchor, end - 1, &run, whole)
+            let units = self.group(view, &anchor, end - 1, &run, whole)?;
+            Ok((units, flash))
         })();
         match coded {
-            Ok(units) => {
+            Ok((units, flash)) => {
                 self.learn(&units);
-                self.ended(&mut run, anchor);
+                self.ended(run.drain(..), anchor, flash);
                 self.held = run;
                 Ok(units)
             }
@@ -1047,7 +1135,8 @@ impl Encoder {
     /// held count, and so does the middle B picture of the group, `middle`.
     /// A P picture kept as the long-term reference picture, `long`, takes the
     /// place of the one before it (operation 6), or else of the oldest beyond
-    /// the held count (operation 1).
+    /// the held count (operation 1). Any other from `stays` on releases it
+    /// (operation 2).
     fn mark(
         &mut self,
         (idr, long): (bool, bool),
@@ -1081,6 +1170,9 @@ impl Encoder {
             if released {
                 dropped.extend(self.older.pop());
             }
+            if self.releases(index) {
+                dropped.extend(self.long.take());
+            }
             self.older.extend(previous);
         }
         capacity -= usize::from(self.long.is_some());
@@ -1096,6 +1188,12 @@ impl Encoder {
         self.reference = anchor.map(Arc::new);
         self.reference_at = index;
         self.spare(dropped);
+    }
+
+    /// Whether the P picture at output position `index`, not kept itself,
+    /// releases the long-term reference picture: the light stayed on.
+    fn releases(&self, index: u64) -> bool {
+        self.long.is_some() && self.stays.is_some_and(|at| index >= at)
     }
 
     /// Recycles reference pictures the decoder no longer holds.
@@ -1194,7 +1292,7 @@ impl Encoder {
                 if idr {
                     self.next_idr_id ^= 1;
                 }
-                self.mark((idr, look.kept), released, store, index, kept);
+                self.mark((idr, look.kept.is_some()), released, store, index, kept);
                 self.spare_planes = planes;
                 let previous = std::mem::replace(&mut self.previous_motion, motion);
                 self.spare_motion.recycle(previous);
@@ -1254,10 +1352,10 @@ impl Encoder {
                 .map(|store| (store, self.reference_at));
             let older = self.older.iter().rev().map(|(store, at)| (&**store, *at));
             let long = self.long.as_ref().map(|(store, at)| (&**store, *at));
-            let (first, last) = if look.kept {
+            let (first, last) = if look.kept.is_some() {
                 (long, None)
             } else {
-                (None, long.filter(|_| !self.stays))
+                (None, long)
             };
             let list = first.into_iter().chain(previous).chain(older).chain(last);
             for ((store, at), distance) in list.zip(&mut distances) {
@@ -1283,7 +1381,7 @@ impl Encoder {
         };
         let frame_num = if idr { 0 } else { self.next_frame_num };
         let short = 1 + self.older.len() - usize::from(!idr && self.middle);
-        let keep = look.kept.then(|| syntax::Keep {
+        let keep = look.kept.map(|_| syntax::Keep {
             first: self.long.is_some(),
             dropped: self
                 .older
@@ -1300,6 +1398,7 @@ impl Encoder {
             reference: true,
             release: !idr && self.middle,
             keep,
+            forget: !idr && look.kept.is_none() && self.releases(index),
             active: [u8::try_from(list0.len()).map_err(|_| Error::Internal)?, 0],
             id: self.next_idr_id,
             frame_num,
@@ -1310,10 +1409,8 @@ impl Encoder {
                 interval == 1 || (idr && compact),
                 if idr && interval > 1 && !compact {
                     crate::rate::I_QP_OFFSET
-                } else if look.kept {
-                    crate::rate::MIDDLE_QP_OFFSET
                 } else {
-                    0
+                    look.kept.unwrap_or(0)
                 },
             )?,
             compact,
@@ -1381,6 +1478,7 @@ impl Encoder {
                         reference,
                         release: false,
                         keep: None,
+                        forget: false,
                         active: [1; 2],
                         id: self.next_idr_id,
                         frame_num: if reference { frame_num } else { outer },
@@ -1516,6 +1614,7 @@ impl Encoder {
                         reference: false,
                         release: false,
                         keep: None,
+                        forget: false,
                         active: [1; 2],
                         id: self.next_idr_id,
                         frame_num,

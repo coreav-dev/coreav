@@ -150,6 +150,8 @@ pub(crate) struct Slice {
     pub(crate) release: bool,
     /// A P slice whose picture becomes the long-term reference picture.
     pub(crate) keep: Option<Keep>,
+    /// The long-term reference picture is marked unused for reference.
+    pub(crate) forget: bool,
     /// The number of active entries in each reference picture list.
     pub(crate) active: [u8; 2],
     pub(crate) id: u32,
@@ -241,7 +243,8 @@ pub(crate) fn slice(w: &mut Bits, e: &Encoder, slice: Slice, cabac: bool) -> Res
         w.flag(false)?;
         w.flag(false)?;
     } else if slice.reference {
-        w.flag(slice.release || slice.keep.is_some())?;
+        let marks = slice.release || slice.keep.is_some() || slice.forget;
+        w.flag(marks)?;
         if slice.release {
             w.ue(1)?;
             w.ue(0)?;
@@ -256,7 +259,11 @@ pub(crate) fn slice(w: &mut Bits, e: &Encoder, slice: Slice, cabac: bool) -> Res
             w.ue(6)?;
             w.ue(0)?;
         }
-        if slice.release || slice.keep.is_some() {
+        if slice.forget {
+            w.ue(2)?;
+            w.ue(0)?;
+        }
+        if marks {
             w.ue(0)?;
         }
     }

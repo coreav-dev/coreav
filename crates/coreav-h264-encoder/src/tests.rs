@@ -2352,12 +2352,14 @@ const UNCAPPED: (usize, usize) = (0, 1_000_000);
 
 /// The reference pictures a decoder holds (clause 8.2.5): the frame_num of
 /// the short-term ones in decoding order, whether there is a long-term one,
-/// and whether MaxLongTermFrameIdx allows one.
+/// and whether MaxLongTermFrameIdx allows one. `delta` is the slice_qp_delta
+/// of the last P or reference B slice.
 #[derive(Default)]
 struct Marked {
     short: Vec<u32>,
     long: bool,
     allowed: bool,
+    delta: i32,
 }
 
 impl Marked {
@@ -2377,7 +2379,7 @@ impl Marked {
         let mut r = nal_reader(nal);
         assert_eq!(r.ue(), 0);
         let b = r.ue() == 6;
-        r.ue();
+        let cabac = r.ue() == 0;
         let number = r.u(4);
         r.u(crate::syntax::POC_LSB_BITS);
         if b {
@@ -2410,6 +2412,10 @@ impl Marked {
                         let at = self.short.iter().position(|&short| short == gone);
                         self.short.remove(at.unwrap());
                     }
+                    2 => {
+                        assert!(self.long && r.ue() == 0);
+                        self.long = false;
+                    }
                     4 => {
                         assert_eq!(r.ue(), 1);
                         self.allowed = true;
@@ -2427,6 +2433,15 @@ impl Marked {
         } else if self.short.len() + usize::from(self.long) == crate::api::REFERENCES {
             self.short.remove(0);
         }
+        if cabac {
+            r.ue();
+        }
+        let code = r.ue() as i32;
+        self.delta = if code % 2 == 0 {
+            -code / 2
+        } else {
+            code / 2 + 1
+        };
         if keeps {
             self.long = true;
         } else {
@@ -2437,54 +2452,92 @@ impl Marked {
     }
 }
 
-#[test]
-fn a_repeated_flash_is_kept_beside_the_other_reference_pictures_once_the_light_returns() {
-    let calls = flashing(&[3, 8, 13, 14, 19], 23, 32, UNCAPPED);
-    // The first flash is a B picture. The second ends the run before it and
-    // waits for the picture after it.
-    assert_eq!(presentations(&calls[6]), [4, 3]);
-    assert_eq!(presentations(&calls[8]), [7, 5, 6]);
-    assert_eq!(presentations(&calls[9]), [8]);
-    let first = unit_size(&calls[9][0]);
-    assert!(first > 300);
-    // Later flashes are predicted from it, also two in a row.
-    assert_eq!(presentations(&calls[14]), []);
-    assert_eq!(presentations(&calls[15]), [13, 14]);
-    assert_eq!(presentations(&calls[20])[..1], [19]);
-    let sizes: Vec<_> = calls[9..].iter().flatten().map(unit_size).collect();
-    assert_eq!(
-        sizes.iter().filter(|&&size| size > 20).count(),
-        1,
-        "{sizes:?}"
-    );
+/// The units of `calls` with their output positions, sizes and whether they
+/// hold a P picture.
+fn coded(calls: &[Vec<AccessUnit>]) -> Vec<(u64, usize, bool)> {
+    let units = calls.iter().flatten();
+    units
+        .map(|unit| {
+            let nal = unit.nals.last().unwrap();
+            let p = nal[0] != 0x65 && nal[0] != 0x01 && {
+                let mut r = nal_reader(nal);
+                r.ue();
+                r.ue() == 5
+            };
+            (unit.presentation, unit_size(unit), p)
+        })
+        .collect()
 }
 
 #[test]
-fn a_light_that_stays_on_is_no_flash() {
-    let lit: Vec<_> = [3, 8].into_iter().chain(13..24).collect();
-    let calls = flashing(&lit, 24, 32, UNCAPPED);
-    // Three pictures wait, and the fourth shows that the light stays on. The
-    // P picture then coded is not predicted from the flash kept.
-    for call in &calls[13..16] {
-        assert!(call.iter().all(|unit| unit.presentation < 13));
+fn a_repeated_flash_is_kept_beside_the_other_reference_pictures_once_the_light_returns() {
+    let calls = flashing(&[3, 8, 13, 14, 19], 23, 32, UNCAPPED);
+    // The first flash is a B picture. The second waits beside the pictures
+    // held, which are coded with it once the picture after it arrives.
+    assert_eq!(presentations(&calls[6]), [4, 3]);
+    assert_eq!(presentations(&calls[8]), []);
+    assert_eq!(presentations(&calls[9]), [7, 5, 6, 8]);
+    let first = unit_size(&calls[9][3]);
+    assert!(first > 300);
+    // Later flashes are predicted from it, also two in a row.
+    assert_eq!(presentations(&calls[14]), []);
+    let units = coded(&calls);
+    for at in [8, 13, 14, 19] {
+        let &(_, size, p) = units.iter().find(|unit| unit.0 == at).unwrap();
+        assert!(p && (at == 8 || size * 8 < first), "{at}: {size}");
     }
-    assert_eq!(presentations(&calls[16]), [14, 13]);
-    assert!(unit_size(&calls[16][0]) > 300);
-    // P pictures leave the flash out until the next one is kept: of the four
-    // reference pictures, three are active.
+    // One picture alone has the middle B picture's QP, and two do not.
+    let mut held = Marked::default();
+    let mut deltas = Vec::new();
+    for unit in calls.iter().flatten() {
+        if held.mark(unit.nals.last().unwrap()) {
+            deltas.push((unit.presentation, held.delta));
+        }
+    }
+    assert_eq!(deltas, [(8, 5), (13, 0), (14, 0), (19, 5)]);
+}
+
+#[test]
+fn a_flash_kept_after_a_light_that_stayed_on_is_there_for_the_next_one() {
+    let lit: Vec<_> = [3].into_iter().chain(8..14).chain([20, 27]).collect();
+    let calls = flashing(&lit, 32, 60, UNCAPPED);
+    let mut held = Marked::default();
+    let mut kept = Vec::new();
+    for unit in calls.iter().flatten() {
+        let keeps = held.mark(unit.nals.last().unwrap());
+        assert!(keeps || held.long != kept.is_empty(), "{kept:?}");
+        if keeps {
+            kept.push(unit.presentation);
+        }
+    }
+    assert_eq!(kept, [20, 27]);
+}
+
+#[test]
+fn a_light_that_stays_on_is_predicted_from_the_flash_kept_and_releases_it() {
     let lit: Vec<_> = [3, 8].into_iter().chain(13..24).chain([36, 41]).collect();
-    let active: Vec<_> = flashing(&lit, 50, 60, UNCAPPED)
-        .into_iter()
-        .flatten()
-        .filter(|unit| unit.nals[0][0] == 0x61)
-        .map(|unit| (unit.presentation, slice_active(&unit.nals[0])))
-        .collect();
-    let most = |from, to| {
-        let active = active.iter().filter(|(at, _)| (from..to).contains(at));
-        active.map(|&(_, active)| active).max()
+    let calls = flashing(&lit, 50, 60, UNCAPPED);
+    // Three pictures wait, and the fourth shows that the light stays on.
+    for call in &calls[13..16] {
+        assert_eq!(presentations(call), []);
+    }
+    assert!(!calls[16].is_empty());
+    let mut held = Marked::default();
+    let mut long = Vec::new();
+    for unit in calls.iter().flatten() {
+        let before = held.long;
+        held.mark(unit.nals.last().unwrap());
+        if held.long != before {
+            long.push((unit.presentation, held.long));
+        }
+    }
+    let [(8, true), (from, false), (again, true)] = long[..] else {
+        panic!("{long:?}");
     };
-    assert_eq!(most(14, 36), Some(3), "{active:?}");
-    assert_eq!(most(42, 50), Some(4), "{active:?}");
+    assert!((13..17).contains(&from) && [36, 41].contains(&again));
+    let units = coded(&calls);
+    let light = units.iter().filter(|unit| (13..24).contains(&unit.0));
+    assert!(light.map(|unit| unit.1).max() < Some(100), "{units:?}");
 }
 
 #[test]
@@ -2531,11 +2584,12 @@ fn a_flash_over_a_pan_is_predicted_from_where_the_last_one_was() {
 
 #[test]
 fn a_flash_too_large_as_a_reference_picture_is_a_b_picture() {
-    let kept = unit_size(&flashing(&[3, 8], 18, 32, UNCAPPED)[9][0]);
-    let calls = flashing(&[3, 8], 18, 32, (8, kept * 19 / 20));
-    assert_eq!(presentations(&calls[8]), [7, 5, 6]);
-    assert_eq!(presentations(&calls[9]), []);
-    assert_eq!(presentations(&calls[11]), [11, 9, 8, 10]);
+    let kept = unit_size(&flashing(&[3, 8], 18, 32, UNCAPPED)[9][3]);
+    let calls = flashing(&[3, 8], 18, 32, (8, kept - 7));
+    // The groups are those of a flash that did not repeat.
+    assert_eq!(presentations(&calls[8]), []);
+    assert_eq!(presentations(&calls[9]), [6, 5]);
+    assert_eq!(presentations(&calls[10]), [10, 8, 7, 9]);
 }
 
 #[test]

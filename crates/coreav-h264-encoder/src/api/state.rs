@@ -73,7 +73,7 @@ fn a_picture_breaks_from_four_fifths_of_the_intra_cost_and_three_quarters_of_a_l
 }
 
 #[test]
-fn a_flash_repeats_at_less_than_half_the_cost_after_a_picture_that_changed_little() {
+fn a_flash_repeats_at_less_than_half_the_cost_of_the_last_reference_picture() {
     let luma = |change: u8| {
         let raw: Vec<u8> = (0..64 * 64u32)
             .map(|p| (p.wrapping_mul(2_654_435_761) >> 25) as u8 + change * u8::from(p % 64 < 32))
@@ -82,27 +82,8 @@ fn a_flash_repeats_at_less_than_half_the_cost_after_a_picture_that_changed_littl
         lowres.fill(Plane::new(&raw, 64, 64, 64).unwrap()).unwrap();
         lowres
     };
-    let mut encoder = Encoder::with_threads(
-        Settings {
-            width: 64,
-            height: 64,
-            frame_rate: Default::default(),
-            sample_aspect_ratio: Default::default(),
-            rate_mode: RateMode::FixedQp(26),
-            deblocking: Deblocking::Enabled,
-            gop: Gop::Fixed { idr_interval: 32 },
-            colour: Colour {
-                full_range: false,
-                primaries: 1,
-                transfer: 1,
-                matrix: 1,
-                chroma_location: 0,
-            },
-        },
-        Limits::default(),
-        1,
-    )
-    .unwrap();
+    let mut encoder =
+        Encoder::with_threads(settings_of(64, 64, 26, 32), Limits::default(), 1).unwrap();
     let (flash, again) = (luma(0), luma(9));
     let mut forward = Vec::new();
     again.search(&flash, &mut forward).unwrap();
@@ -115,7 +96,7 @@ fn a_flash_repeats_at_less_than_half_the_cost_after_a_picture_that_changed_littl
     };
     let mut repeats = |encoder: &Encoder, inter| {
         picture.costs = cost((inter, inter));
-        encoder.repeats(&picture).unwrap()
+        encoder.resembles(&picture).unwrap()
     };
     assert!(!repeats(&encoder, half * 2 + 1));
     encoder.flash = flash;
@@ -123,17 +104,10 @@ fn a_flash_repeats_at_less_than_half_the_cost_after_a_picture_that_changed_littl
     assert!(!repeats(&encoder, half * 2));
     let copy = encoder.duplicate().unwrap();
     assert!(repeats(&copy, half * 2 + 1));
-    for (before, expected) in [((20, 100), true), ((21, 100), false)] {
-        encoder.held = vec![Held {
-            costs: cost(before),
-            ..Held::default()
-        }];
-        assert_eq!(repeats(&encoder, half * 2 + 1), expected, "{before:?}");
-    }
 }
 
 #[test]
-fn the_flash_remembered_is_the_last_one_after_which_the_light_returned() {
+fn the_flash_remembered_is_the_last_one_or_a_light_that_stayed_on() {
     let random = |seed: u64| {
         let mut frame = vec![128; 64 * 48 * 3 / 2];
         blocks(&mut Random(seed), &mut frame, (64, 48), (0, 0, 64));
@@ -143,27 +117,8 @@ fn the_flash_remembered_is_the_last_one_after_which_the_light_returned() {
     let mut later = flash.clone();
     blocks(&mut Random(3), &mut later, (64, 48), (0, 0, 16));
     let show = |frames: &[&Vec<u8>]| {
-        let mut encoder = Encoder::with_threads(
-            Settings {
-                width: 64,
-                height: 48,
-                frame_rate: Default::default(),
-                sample_aspect_ratio: Default::default(),
-                rate_mode: RateMode::FixedQp(26),
-                deblocking: Deblocking::Enabled,
-                gop: Gop::Fixed { idr_interval: 60 },
-                colour: Colour {
-                    full_range: false,
-                    primaries: 1,
-                    transfer: 1,
-                    matrix: 1,
-                    chroma_location: 0,
-                },
-            },
-            Limits::default(),
-            1,
-        )
-        .unwrap();
+        let mut encoder =
+            Encoder::with_threads(settings_of(64, 48, 26, 60), Limits::default(), 1).unwrap();
         for raw in frames {
             encoder.encode(picture(raw, 64, 48)).unwrap();
         }
@@ -175,7 +130,8 @@ fn the_flash_remembered_is_the_last_one_after_which_the_light_returned() {
         lowres.fill(picture(raw, 64, 48).y).unwrap();
         format!("{lowres:?}")
     };
-    // The light stays on, returns, and returns again after a later flash.
+    // The light stays on, returns, stays on again at a later flash, and
+    // returns from that one.
     let none = format!("{:?}", Lowres::default());
     let returned = [
         &still, &still, &still, &flash, &still, &still, &still, &still, &later,
@@ -185,9 +141,153 @@ fn the_flash_remembered_is_the_last_one_after_which_the_light_returned() {
         (none, false)
     );
     assert_eq!(show(&returned[..8]), (lowres(&flash), false));
-    assert_eq!(show(&returned), (lowres(&flash), false));
+    assert_eq!(show(&returned), (lowres(&later), false));
     let again: Vec<_> = returned.into_iter().chain([&still; 2]).collect();
     assert_eq!(show(&again), (lowres(&later), true));
+}
+
+#[test]
+fn a_flash_breaks_from_the_picture_before_it_and_the_light_returns_to_that_one() {
+    let random = |seed: u64, base: Option<&Vec<u8>>, side: usize| {
+        let mut frame = base.map_or_else(|| vec![128; 64 * 48 * 3 / 2], Vec::clone);
+        blocks(&mut Random(seed), &mut frame, (64, 48), (0, 0, side));
+        frame
+    };
+    let still = random(1, None, 64);
+    let [flash, other, cut] = [2, 3, 4].map(|seed| random(seed, None, 64));
+    let later = random(5, Some(&still), 40);
+    let lowres = |raw: &[u8]| {
+        let mut lowres = Lowres::default();
+        lowres.fill(picture(raw, 64, 48).y).unwrap();
+        lowres
+    };
+    for (run, after, expected) in [
+        (vec![&flash], &still, Some(0)),
+        (vec![&flash], &flash, None),
+        (vec![&still, &flash], &still, Some(1)),
+        // The last of two.
+        (vec![&flash, &still, &other], &still, Some(2)),
+        // The picture before the flash is not the last reference picture.
+        (vec![&later, &flash], &later, Some(1)),
+        // The light has returned before the scene changes.
+        (vec![&flash, &still], &cut, Some(0)),
+        (vec![&flash], &cut, None),
+    ] {
+        let mut encoder =
+            Encoder::with_threads(settings_of(64, 48, 26, 60), Limits::default(), 1).unwrap();
+        encoder.anchor = lowres(&still);
+        let held: Vec<_> = run
+            .into_iter()
+            .map(|raw| {
+                let mut held = Held {
+                    lowres: lowres(raw),
+                    ..Held::default()
+                };
+                held.follow(&encoder.anchor).unwrap();
+                held
+            })
+            .collect();
+        assert_eq!(encoder.flash_of(&held, &lowres(after)).unwrap(), expected);
+    }
+}
+
+#[test]
+fn a_picture_like_the_one_before_it_starts_no_flash() {
+    let random = |seed: u64| {
+        let mut frame = vec![128; 64 * 48 * 3 / 2];
+        blocks(&mut Random(seed), &mut frame, (64, 48), (0, 0, 64));
+        frame
+    };
+    let (still, flash) = (random(1), random(2));
+    let lowres = |raw: &[u8]| {
+        let mut lowres = Lowres::default();
+        lowres.fill(picture(raw, 64, 48).y).unwrap();
+        lowres
+    };
+    let mut encoder =
+        Encoder::with_threads(settings_of(64, 48, 26, 60), Limits::default(), 1).unwrap();
+    (encoder.anchor, encoder.flash) = (lowres(&still), lowres(&flash));
+    let measured = |encoder: &Encoder| {
+        let mut held = Held {
+            lowres: lowres(&flash),
+            ..Held::default()
+        };
+        held.follow(&encoder.anchor).unwrap();
+        held
+    };
+    let mut held = measured(&encoder);
+    assert!(encoder.repeats(&mut held).unwrap());
+    encoder.held.push(held);
+    let mut held = measured(&encoder);
+    let costs = held.costs;
+    assert!(!encoder.repeats(&mut held).unwrap());
+    // It is still measured from the last reference picture.
+    assert_eq!(held.costs, costs);
+}
+
+#[test]
+fn a_repeated_flash_refuses_no_picture_that_fits_without_it() {
+    let random = |seed: u64| {
+        let mut frame = vec![128; 64 * 48 * 3 / 2];
+        blocks(&mut Random(seed), &mut frame, (64, 48), (0, 0, 64));
+        frame
+    };
+    let (still, flash, other) = (random(1), random(2), random(4));
+    let codes = |frames: &str, cap: usize, forget: bool| {
+        let limits = Limits {
+            access_unit_bytes: cap,
+            ..Limits::default()
+        };
+        let mut encoder = Encoder::with_threads(settings_of(64, 48, 28, 250), limits, 1).unwrap();
+        let mut fits = true;
+        for at in frames.bytes() {
+            let raw = match at {
+                b'#' => &flash,
+                b'x' => &other,
+                _ => &still,
+            };
+            fits &= encoder.encode(picture(raw, 64, 48)).is_ok();
+            if forget {
+                encoder.flash = Lowres::default();
+            }
+        }
+        fits && encoder.finish().is_ok()
+    };
+    let (mut both, mut neither) = (0, 0);
+    for frames in [
+        "....#....#x.....",
+        "...#...#x...#..",
+        "...#...#.x..#..",
+        "..#..#..##x..",
+        "...#...####x..",
+    ] {
+        for cap in (150..400).step_by(2) {
+            let (without, with) = (codes(frames, cap, true), codes(frames, cap, false));
+            assert!(with || !without, "{frames} {cap}");
+            both += usize::from(with && without);
+            neither += usize::from(!with && !without);
+        }
+    }
+    assert!(both > 50 && neither > 50, "{both} {neither}");
+}
+
+fn settings_of(width: usize, height: usize, qp: u8, idr_interval: u32) -> Settings {
+    Settings {
+        width,
+        height,
+        frame_rate: FrameRate::default(),
+        sample_aspect_ratio: SampleAspectRatio::default(),
+        rate_mode: RateMode::FixedQp(qp),
+        deblocking: Deblocking::Enabled,
+        gop: Gop::Fixed { idr_interval },
+        colour: Colour {
+            full_range: false,
+            primaries: 1,
+            transfer: 1,
+            matrix: 1,
+            chroma_location: 0,
+        },
+    }
 }
 
 struct Random(u64);
@@ -293,9 +393,9 @@ fn flashes(random: &mut Random, size: (usize, usize), count: usize) -> Vec<Vec<u
 
 /// Everything a later call can read.
 fn state(encoder: &Encoder) -> impl PartialEq + use<> {
-    let held: Vec<_> = encoder
-        .held
-        .iter()
+    let held: Vec<_> = [&encoder.held, &encoder.lit]
+        .into_iter()
+        .flatten()
         .map(|held| {
             (
                 held.samples.clone(),
@@ -310,7 +410,7 @@ fn state(encoder: &Encoder) -> impl PartialEq + use<> {
         (encoder.next_idr_id, encoder.next_frame_num),
         (encoder.middle, encoder.run, encoder.trend),
         (
-            encoder.lit,
+            encoder.lit.len(),
             encoder.stays,
             encoder.long.as_ref().map(|(_, at)| *at),
         ),
@@ -323,7 +423,8 @@ fn state(encoder: &Encoder) -> impl PartialEq + use<> {
 }
 
 /// The quarter-resolution luma kept is the last reference picture's, and
-/// what each picture held remembers is measured from it.
+/// what each picture held remembers is measured from it, or from the last of
+/// them for the flashes that wait.
 fn check_held(encoder: &Encoder, taken: &[&Vec<u8>], (width, height): (usize, usize)) {
     if encoder.reorders() == 0 || encoder.reference.is_none() {
         return;
@@ -335,13 +436,21 @@ fn check_held(encoder: &Encoder, taken: &[&Vec<u8>], (width, height): (usize, us
     };
     let anchor = lowres(encoder.reference_at as usize);
     assert_eq!(format!("{:?}", encoder.anchor), format!("{anchor:?}"));
-    let first = taken.len() - encoder.held.len();
-    for (at, held) in encoder.held.iter().enumerate() {
+    let lit = taken.len() - encoder.lit.len();
+    let first = lit - encoder.held.len();
+    let before = if first < lit {
+        lowres(lit - 1)
+    } else {
+        anchor.clone()
+    };
+    for (at, held) in (first..).zip(encoder.held.iter().chain(&encoder.lit)) {
         let mut fresh = Held {
-            lowres: lowres(first + at),
+            lowres: lowres(at),
             ..Held::default()
         };
-        fresh.follow(&anchor).unwrap();
+        fresh
+            .follow(if at < lit { &anchor } else { &before })
+            .unwrap();
         assert_eq!(held.forward, fresh.forward);
         assert_eq!(held.costs, fresh.costs);
     }
@@ -356,24 +465,7 @@ fn failed_calls_in_random_sequences_change_no_state_and_no_stream() {
         let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let size = [(16, 16), (18, 34), (64, 48), (96, 64)][random.below(4)];
         let interval = [1, 3, 5, 9, 32][random.below(5)];
-        let settings = Settings {
-            frame_rate: FrameRate::default(),
-            sample_aspect_ratio: SampleAspectRatio::default(),
-            width: size.0,
-            height: size.1,
-            rate_mode: RateMode::FixedQp([10, 20, 28, 40][random.below(4)]),
-            deblocking: Deblocking::Enabled,
-            gop: Gop::Fixed {
-                idr_interval: interval,
-            },
-            colour: Colour {
-                full_range: false,
-                primaries: 1,
-                transfer: 1,
-                matrix: 1,
-                chroma_location: 0,
-            },
-        };
+        let settings = settings_of(size.0, size.1, [10, 20, 28, 40][random.below(4)], interval);
         let count = 8 + random.below(8) + usize::from(flashing) * 12;
         let frames = if flashing {
             flashes(&mut random, size, count)
@@ -478,7 +570,7 @@ fn failed_calls_in_random_sequences_change_no_state_and_no_stream() {
             assert_eq!(control.bytes, total as u64);
             encoder.limits.access_unit_bytes = limits.access_unit_bytes;
             assert!(state(&control) == state(&encoder), "seed {seed}");
-            assert!(encoder.held.len() <= B_PICTURES);
+            assert!(encoder.held.len() <= B_PICTURES && encoder.lit.len() <= B_PICTURES);
             check_held(&encoder, &taken, size);
             kept += usize::from(encoder.long.is_some());
         }
