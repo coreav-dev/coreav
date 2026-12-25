@@ -191,7 +191,7 @@ impl TileBlocks {
         info: ModeInfo,
     ) -> Result<()> {
         let count = self.infos.len();
-        if count == self.infos.capacity() {
+        if count > self.mi.len() {
             return Err(Error::Limit(LimitKind::Memory));
         }
         self.infos.push(info);
@@ -214,8 +214,10 @@ impl TileBlocks {
             for c in col..col + cols {
                 let mut info = *self.mi(r, c);
                 f(&mut info);
-                self.infos.reserve(1);
-                self.set(r, c, 1, 1, info).unwrap();
+                let area = self.area(self.first_row, self.first_col, r, c, 1, 1);
+                let count = self.infos.len() as u32;
+                self.infos.push(info);
+                for_area(&mut self.mi, self.cols, area, |mi| *mi = count);
             }
         }
     }
