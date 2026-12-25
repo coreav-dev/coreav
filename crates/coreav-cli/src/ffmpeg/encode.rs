@@ -14,7 +14,7 @@ use coreav_transcode::PixelFormat;
 use coreav_transcode::aac;
 use coreav_transcode::audio::{Application, Bandwidth, OpusOptions, Vbr};
 use coreav_transcode::encoder::{
-    Constraints, LEVELS, MAX_BITRATE, MAX_KEYINT, MAX_THREADS, PRESETS, Profile,
+    Constraints, LEVELS, MAX_BITRATE, MAX_KEYINT, MAX_THREADS, PRESETS, PixelShape, Profile,
 };
 use coreav_transcode::mp3;
 use coreav_worker::opus::{MIN_BITRATE, SAMPLE_RATES, max_bitrate};
@@ -318,7 +318,7 @@ pub fn request(
         size,
         pixel_format,
         passthrough: _,
-        alone,
+        stream_shape,
         audio_bitrate,
         audio_quality,
         opus: _,
@@ -452,7 +452,7 @@ pub fn request(
             .as_deref()
             .map(|text| h264_level(text).ok_or_else(|| refused("-level", text, "an unknown level")))
             .transpose()?,
-        alone: *alone,
+        shape: stream_shape.map_or(PixelShape::File, PixelShape::Stream),
     };
     let threads = match threads.as_deref() {
         None | Some("auto" | "0") => None,

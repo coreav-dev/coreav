@@ -218,9 +218,9 @@ pub struct Encoding {
     pub video_quality: bool,
     /// `-fps_mode` or `-vsync`: `passthrough` (or `0`).
     pub passthrough: bool,
-    /// Not an option: the H.264 stream leaves the file that is written, so it
-    /// states the pixel shape itself.
-    pub alone: bool,
+    /// Not an option: the pixel shape, if any, that an H.264 stream which
+    /// leaves its file has to state itself.
+    pub stream_shape: Option<Option<(u32, u32)>>,
 }
 
 /// The options of the `hls` muxer.
@@ -2371,7 +2371,7 @@ mod tests {
                 size: text("640x360"),
                 pixel_format: text("yuv420p"),
                 passthrough: true,
-                alone: false,
+                stream_shape: None,
                 audio_bitrate: None,
                 audio_quality: None,
                 opus: Vec::new(),

@@ -35,14 +35,14 @@ pub(super) fn run(
     let mut temporary = None;
     let (source, streams, encoded) = match source(command, &report)? {
         Origin::Input(streams) => (input, streams, false),
-        Origin::Encode { video, audio } => {
+        Origin::Encode { shape, audio } => {
             let path = output::tagged_temporary_path(&playlist, "-mp4");
             let file = &temporary.insert(Temporary(path)).0;
             encode(Command {
                 output: file.to_str().ok_or_else(unnameable)?.to_owned(),
                 overwrite: Overwrite::No,
                 encoding: Encoding {
-                    alone: video,
+                    stream_shape: Some(shape),
                     ..command.encoding.clone()
                 },
                 ..command.clone()
@@ -52,7 +52,7 @@ pub(super) fn run(
                 audio: audio.then_some(1),
                 repeats_sets: false,
             };
-            (file.as_path(), streams, video)
+            (file.as_path(), streams, true)
         }
     };
     let cutting = Cutting {
@@ -102,7 +102,10 @@ enum Origin {
     /// The input itself.
     Input(Streams),
     /// An encode, of the video as well or only of the audio.
-    Encode { video: bool, audio: bool },
+    Encode {
+        shape: Option<(u32, u32)>,
+        audio: bool,
+    },
 }
 
 fn source(command: &Command, report: &Report) -> Result<Origin, Refusal> {
@@ -139,8 +142,8 @@ fn source(command: &Command, report: &Report) -> Result<Origin, Refusal> {
                 && matches!(value, Value::Int(channels) if (1..=2).contains(channels))
         })
     };
-    let audio = match (output.as_slice(), decided.as_slice()) {
-        ([(_, video)], [Some(Codec::Libx264)]) if video.kind == StreamKind::Video => false,
+    let (video, audio) = match (output.as_slice(), decided.as_slice()) {
+        ([(_, video)], [Some(Codec::Libx264)]) if video.kind == StreamKind::Video => (video, false),
         ([(_, video), (_, sound)], [Some(Codec::Libx264), Some(codec)])
             if video.kind == StreamKind::Video
                 && sound.kind == StreamKind::Audio
@@ -148,7 +151,7 @@ fn source(command: &Command, report: &Report) -> Result<Origin, Refusal> {
                 && (*codec == Codec::Audio(AudioEncoder::Aac)
                     || *codec == Codec::Copy && is_aac(sound)) =>
         {
-            true
+            (video, true)
         }
         _ => {
             return Err(Refusal::not_native(
@@ -156,7 +159,21 @@ fn source(command: &Command, report: &Report) -> Result<Origin, Refusal> {
             ));
         }
     };
-    Ok(Origin::Encode { video: true, audio })
+    Ok(Origin::Encode {
+        shape: shape(video),
+        audio,
+    })
+}
+
+/// The pixel shape as `ffprobe` gives it, from the container or the stream.
+fn shape(video: &Stream) -> Option<(u32, u32)> {
+    let mut entries = video.entries.iter();
+    let (_, value) = entries.find(|(name, _)| *name == "sample_aspect_ratio")?;
+    let Value::Str(ratio) = value else {
+        return None;
+    };
+    let (h, v) = ratio.split_once(':')?;
+    h.parse().ok().zip(v.parse().ok())
 }
 
 fn is_aac(stream: &Stream) -> bool {

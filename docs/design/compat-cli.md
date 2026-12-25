@@ -1982,10 +1982,14 @@ stream oracle checks. The other fields include:
   full-range 8-bit 4:2:0 H.264 and H.265, as `ffprobe` names it. Without a
   reordering depth in the H.264 VUI, `has_b_frames` is the depth the first
   packets' presentation order shows.
-- `sample_aspect_ratio`: the `pasp` box, else the stream's VUI or the
-  track's presentation geometry. Configured AV1 defaults to square pixels
-  when none of those signals supplies a ratio; see
-  [ISO AV1 aspect ratios](ffprobe-aspect-ratio.md).
+- `sample_aspect_ratio`: the `pasp` box if neither of its terms is 0, else
+  the track's presentation geometry in whole pixels where it differs from
+  the picture, else the stream's VUI. Configured AV1 defaults to square
+  pixels when none of those signals supplies a ratio; see
+  [ISO AV1 aspect ratios](ffprobe-aspect-ratio.md). In Matroska, the display
+  size, else the stream's VUI: an unknown display unit (RFC 9559
+  5.1.4.1.28.14) states no ratio, and a missing size is the picture's only
+  in pixels.
 - `r_frame_rate`: an estimate from the decode times of the first 21
   packets, as for Matroska (`mkv::estimate_rate`): among the standard
   rates (twelfths of a frame per second, whole rates, NTSC rates) whose

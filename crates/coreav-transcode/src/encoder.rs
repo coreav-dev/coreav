@@ -226,6 +226,18 @@ pub const LEVELS: [u8; 19] = [
     10, 11, 12, 13, 20, 21, 22, 30, 31, 32, 40, 41, 42, 50, 51, 52, 60, 61, 62,
 ];
 
+/// Where the pixel shape is stated.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PixelShape {
+    /// In the file, as the source's container states it. FFmpeg's libx264
+    /// states square pixels in the stream.
+    #[default]
+    File,
+    /// In the H.264 stream, which is used without the file: the source's
+    /// shape, or none where the source has none.
+    Stream(Option<(u32, u32)>),
+}
+
 /// What the H.264 stream is held to; the encoder chooses what is `None`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Constraints {
@@ -233,9 +245,8 @@ pub struct Constraints {
     pub profile: Option<Profile>,
     /// One of [`LEVELS`].
     pub level: Option<u8>,
-    /// Whether the stream is used without the file, so that it states the
-    /// pixel shape itself. Otherwise FFmpeg's libx264 states square pixels.
-    pub alone: bool,
+    /// Where the pixel shape is stated.
+    pub shape: PixelShape,
 }
 
 /// The largest width and height (`docs/design/transcode.md`, "Limits").
@@ -1131,7 +1142,7 @@ impl<S: Sink> Encoder<S> {
                         fourcc,
                         &timescale,
                         frame_ns,
-                        !settings.constraints.alone,
+                        settings.constraints.shape == PixelShape::File,
                     )
                 };
                 let frame_ns = crate::rawmkv::frame_duration_ns(
@@ -2268,7 +2279,7 @@ mod tests {
             constraints: Constraints {
                 profile,
                 level,
-                alone: false,
+                shape: PixelShape::File,
             },
             ..settings()
         };

@@ -48,8 +48,8 @@ use crate::audio::{
     AudioEnd, AudioPlacement, AudioRange, AudioSummary, Encode, EncodedAudio, OpusAudio,
 };
 use crate::encoder::{
-    Encoder, EncoderChoice, EncoderLimits, EncoderProgram, EncoderSettings, FrameRate, RateControl,
-    Sink, Timing, find_encoder, min_keyint,
+    Encoder, EncoderChoice, EncoderLimits, EncoderProgram, EncoderSettings, FrameRate, PixelShape,
+    RateControl, Sink, Timing, find_encoder, min_keyint,
 };
 use crate::mp3::Mp3Audio;
 use crate::pcm::PcmAudio;
@@ -2288,7 +2288,13 @@ impl Run<'_> {
         if self.options.native_h264.is_some() {
             crate::native_h264::aspect(self.video.pixel_aspect)?;
         }
-        let sample_aspect = sample_aspect(self.video.pixel_aspect, (width, height), scaled_to);
+        let sample_aspect = match self.options.constraints.shape {
+            PixelShape::File => sample_aspect(self.video.pixel_aspect, (width, height), scaled_to),
+            PixelShape::Stream(shape) => shape.map(|(h, v)| {
+                let shape = Some((u64::from(h), u64::from(v)));
+                sample_aspect(shape, (width, height), scaled_to).unwrap_or((1, 1))
+            }),
+        };
         let color = output_color(self.video.stream.color.or(frame.color));
         #[cfg(feature = "h264-native")]
         let color = if self.options.native_h264.is_some() {

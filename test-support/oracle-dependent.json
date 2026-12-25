@@ -189,6 +189,7 @@
     "unselected_aac_and_iso_copy_keep_their_native_paths"
   ],
   "crates/coreav-cli/tests/ffmpeg_hls.rs": [
+    "a_stream_states_the_pixel_shape_that_ffmpeg_finds",
     "copies_match_the_pinned_ffmpeg",
     "encodes_match_the_pinned_ffmpeg",
     "existing_files_are_replaced_together_or_not_at_all",

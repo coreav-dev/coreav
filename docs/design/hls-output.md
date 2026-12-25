@@ -21,6 +21,8 @@
 
 The command first writes the MP4 file that the same options give, beside the playlist, and then cuts that file as a copy. The file is removed at the end. So an encode takes the space of its output once more while it runs, and refuses what the encode to MP4 refuses.
 
+The H.264 stream states the pixel shape, because a segment has no other place for it. It is the shape that `coreav ffprobe` reports for the source, from the file or from its video stream, and none where the source states none.
+
 One thing differs from a copy of an MP4 file: in FFmpeg's direct encode, the parameter sets are the first units of every keyframe, before the SEI. The writer puts them there when it is told that the video was encoded for this output.
 
 ## Where segments are cut
@@ -53,5 +55,6 @@ Unlike FFmpeg, all files are written under temporary names and moved into place 
 
 - Playlists as text, names of files, and every packet of every segment (stream, times, flags, bytes) against the pinned FFmpeg, for copies with several options and sources: B-frames, uneven frames, no edit list, audio that starts before the video.
 - An encode with `-profile:v baseline -level 3.0` and a pixel shape, compared in the same way. FFmpeg does not give the audio and video of an encode the same order in every run, so the packets of each stream are compared on their own.
+- The pixel shape in the stream, for sources that state it in the track header, in the stream alone, with an unusable box, in Matroska, and not at all, with and without scaling.
 - Tables, counters and clocks across the cuts, from the bytes.
 - Refusals and failures leave the folder unchanged.

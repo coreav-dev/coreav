@@ -258,6 +258,18 @@ fn what_would_differ_is_left_to_the_fallback() {
     }
 }
 
+#[cfg(feature = "native-h264")]
+fn shape(dir: &Path) -> String {
+    let output = Command::new(test_oracle::require().ffprobe())
+        .args(["-v", "error", "-select_streams", "v", "-show_entries"])
+        .args(["stream=sample_aspect_ratio", "-of", "csv=p=0"])
+        .arg(dir.join("o0.ts"))
+        .output()
+        .unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    text.lines().next().unwrap().to_owned()
+}
+
 /// FFmpeg gives the packets of the two streams of an encode another order
 /// from run to run, so each stream is compared on its own.
 #[cfg(feature = "native-h264")]
@@ -296,13 +308,7 @@ fn encodes_match_the_pinned_ffmpeg() {
         let sound = streams(&ours, 1).concat();
         assert!(sound == streams(&theirs, 1).concat(), "{options:?}");
         assert_eq!(sound.is_empty(), options.contains(&"-an"));
-        let shape = Command::new(test_oracle::require().ffprobe())
-            .args(["-v", "error", "-select_streams", "v", "-show_entries"])
-            .args(["stream=sample_aspect_ratio", "-of", "csv=p=0"])
-            .arg(ours.join("o0.ts"))
-            .output()
-            .unwrap();
-        assert!(shape.stdout.starts_with(b"10:11"), "{shape:?}");
+        assert_eq!(shape(&ours), "10:11");
     }
     // The profile holds 8-bit 4:2:0 only.
     let dir = files.0.join("refused");
@@ -313,5 +319,74 @@ fn encodes_match_the_pinned_ffmpeg() {
         let result = command.args(options).arg("o.m3u8").output().unwrap();
         assert_eq!(result.status.code(), Some(4), "{options:?}: {result:?}");
         assert!(names(&dir).is_empty(), "{options:?}");
+    }
+}
+
+/// Only the H.264 stream says how wide a pixel is in HLS. The source says it
+/// in the file, in its own stream, or nowhere.
+#[cfg(feature = "native-h264")]
+#[test]
+fn a_stream_states_the_pixel_shape_that_ffmpeg_finds() {
+    let files = Files::new("shapes");
+    let source =
+        |name: &str, shape: &str| files.encoded(name, &format!("rate=25,setsar={shape}"), &["-an"]);
+    let patched = |name: &str, shape: &str, pasp: Option<[u32; 2]>, sized: bool| {
+        let path = source(name, shape);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let find = |bytes: &[u8], kind: &[u8]| bytes.windows(4).position(|w| w == kind).unwrap();
+        let at = find(&bytes, b"pasp");
+        match pasp {
+            Some([h, v]) => {
+                bytes[at + 4..at + 8].copy_from_slice(&h.to_be_bytes());
+                bytes[at + 8..at + 12].copy_from_slice(&v.to_be_bytes());
+            }
+            None => bytes[at..at + 4].copy_from_slice(b"free"),
+        }
+        if sized {
+            let at = find(&bytes, b"tkhd") + 80;
+            bytes[at..at + 4].copy_from_slice(&(96u32 << 16).to_be_bytes());
+            bytes[at + 4..at + 8].copy_from_slice(&(64u32 << 16).to_be_bytes());
+        }
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+    let matroska = |name: &str, shape: &str| {
+        let source = source(&format!("{name}.mp4"), shape);
+        files.make(&format!("{name}.mkv"), &["-i", &source, "-c", "copy"])
+    };
+    for (name, source, expected, scaled) in [
+        // A track header 87.27 pixels wide.
+        (
+            "header",
+            patched("header.mp4", "10/11", None, false),
+            "29:32",
+            "29:16",
+        ),
+        (
+            "stream",
+            patched("stream.mp4", "4/3", None, true),
+            "4:3",
+            "8:3",
+        ),
+        (
+            "unusable",
+            patched("unusable.mp4", "4/3", Some([0, 1]), true),
+            "4:3",
+            "8:3",
+        ),
+        ("square", matroska("square", "1"), "1:1", "2:1"),
+        ("unknown", matroska("unknown", "0"), "N/A", "N/A"),
+    ] {
+        let [ours, theirs] = files.both(name, &source, &["-threads", "1"]);
+        assert!(segments(&ours) == segments(&theirs), "{name}");
+        assert_eq!(shape(&ours), expected, "{name}");
+        for (size, expected) in [("48:64", scaled), ("48:32", expected)] {
+            let filter = format!("scale={size}");
+            let options = ["-c:v", "libx264", "-threads", "1", "-vf", &filter];
+            let name = format!("{name}-{}", &size[3..]);
+            let [ours, theirs] = files.both(&name, &source, &options);
+            assert_eq!(shape(&theirs), expected, "{name}");
+            assert_eq!(shape(&ours), expected, "{name}");
+        }
     }
 }

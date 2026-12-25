@@ -1809,9 +1809,11 @@ pub(super) fn stream(
         e.push(("closed_captions", Value::Int(0)));
         e.push(("film_grain", Value::Int(0)));
         e.push(("has_b_frames", info.has_b_frames.map_or(Value::Na, int)));
-        // The container's ratio (`pasp`), else the one the stream signals.
+        // The container's ratio (`pasp`, else the track header's size), else
+        // the one the stream signals.
         let header = header_aspect(track.presentation_size, &matrix, w, h);
-        let aspect = d.pixel_aspect.or(info.sar.ratio()).or(header).or_else(|| {
+        let stated = d.pixel_aspect.filter(|(h, v)| *h > 0 && *v > 0);
+        let aspect = stated.or(header).or(info.sar.ratio()).or_else(|| {
             (d.codec == Codec::Av1 && d.parameter_set_size.is_some()).then_some((1, 1))
         });
         let (sar, dar) = match (aspect, w, h) {
@@ -2538,7 +2540,7 @@ fn compose(track: &[i32; 9], movie: &[i32; 9]) -> [i32; 9] {
 /// that only scales, over the picture's size: none when they are the
 /// same size. Found black box on entries without `pasp`: a 640×240
 /// header over a 320×240 picture is 2:1, a 400×300 one 1:1, a matrix
-/// that doubles the width 2:1.
+/// that doubles the width 2:1, and only whole pixels of the size count.
 fn header_aspect(
     size: (u32, u32),
     matrix: &[i32; 9],
@@ -2549,9 +2551,9 @@ fn header_aspect(
         return None;
     };
     let (w, h) = (u128::from(w?), u128::from(h?));
-    let dw = u128::from(size.0) * u128::from(sx.unsigned_abs());
-    let dh = u128::from(size.1) * u128::from(sy.unsigned_abs());
-    if dw == 0 || dh == 0 || (dw == w << 32 && dh == h << 32) {
+    let dw = u128::from(size.0 >> 16) * u128::from(sx.unsigned_abs());
+    let dh = u128::from(size.1 >> 16) * u128::from(sy.unsigned_abs());
+    if dw == 0 || dh == 0 || (dw == w << 16 && dh == h << 16) {
         return None;
     }
     let (n, m) = (dw * h, dh * w);
