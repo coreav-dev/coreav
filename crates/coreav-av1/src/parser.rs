@@ -294,13 +294,12 @@ impl Frame {
         sequence: &SequenceHeader,
     ) -> Result<Saved> {
         let seg = &header.segmentation;
-        let segment_ids = if seg.enabled && !seg.update_map {
-            if self.refs.prev_segment_ids.is_empty() {
-                let (rows, cols) = self.blocks.mi_dims();
-                vec![0; rows * cols]
-            } else {
-                core::mem::take(&mut self.refs.prev_segment_ids)
-            }
+        let segment_ids = if !seg.enabled {
+            #[cfg(test)]
+            assert!(self.blocks.segment_ids()?.iter().all(|&id| id == 0));
+            Vec::new()
+        } else if !seg.update_map {
+            core::mem::take(&mut self.refs.prev_segment_ids)
         } else {
             self.blocks.segment_ids()?
         };
