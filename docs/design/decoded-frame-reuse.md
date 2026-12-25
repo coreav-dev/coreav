@@ -4,7 +4,7 @@ The CLI and transcode should publish the same bytes without allocating new packe
 
 ## Ownership
 
-Keep one bounded packed-picture pool per native H.264 or HEVC decoder. Both use `coreav_decode::picture_pool::Pool`. A picture owns its writable planes exclusively. Dropping it returns its storage through a weak recycler handle, including after asynchronous encoder writes. CPU picture clones remain independent deep copies and do not inherit the return handle. A picture may outlive its decoder.
+Keep one bounded packed-picture pool per native H.264 or HEVC decoder. Both use `coreav_decode::picture_pool::Pool`. A picture owns its writable planes exclusively. Dropping it returns its storage through a weak recycler handle, including after asynchronous encoder writes. CPU picture clones remain independent deep copies and do not inherit the return handle, except that clones of a shared HEVC picture share its memory (see below). A picture may outlive its decoder.
 
 The pool reuses only matching geometry and format. Every visible row is overwritten before publication. Retained frames never block decoding; when all managed storage is in use, allocation falls back to the existing fallible path without adding an admission rule.
 
@@ -16,7 +16,35 @@ After a burst, up to `threads + 2` idle packed frames may remain resident until 
 
 The CLI consumes CPU pixels rather than cloning them and writes raw picture rows directly through the existing file and pipe writers. PNG and BMP encoding remain unchanged. Shared-memory reads, sandboxing, encoder queues, decoder kernels, release allocators and build defaults stay unchanged.
 
+## HEVC pictures shared without a copy
+
+The native HEVC decoder hands out most 8-bit pictures without copying them. The frame and the decoder refer to the same samples, and the memory is freed or reused when neither needs it.
+
+**Frame type.** `Plane::shared(owner, range, stride)` makes a plane over bytes that a reference-counted owner keeps. Reading works as for any other plane. Clones share the memory. `Picture::row_mut` copies the plane before it writes, so a writer never changes what the decoder or another clone reads. No unsafe code is involved.
+
+**Which pictures.** A picture is shared when its rows lie in memory as a copy's rows would:
+
+- 8-bit samples. Samples of 10 bits are stored as `Vec<u16>`, which safe Rust cannot view as bytes.
+- No cropping at the left, right or top. Cropping at the bottom only makes the planes end earlier. Rows with padding would have to be gathered by the writer, which moves the copy instead of saving it.
+
+Every other picture is copied into the pool above.
+
+**A held frame never changes.** The decoder's planes are `Arc<Vec<_>>` and are written only through `Arc::get_mut`, which fails while a frame refers to them. A released picture whose samples a frame still shares waits in a short list. The next picture takes it back once the frame is gone, and the list drops it when three pictures have started without that. Waiting for two pictures was too short for streams with reordered pictures: their buffers were freed and allocated again. Waiting for four raised the peak memory of a caller that keeps every frame above that of copying.
+
+**Memory.**
+
+- A shared frame counts from the moment its picture is admitted until its last plane is dropped, including planes of clones. A picture is shared only if all of these frames and the decoder's charged memory fit in `max_memory_bytes` together. Otherwise it is copied. Held frames alone therefore never cause a refusal, just as held copies do not.
+- A frame waiting in the output queue is charged to `max_memory_bytes` like a copy.
+- The list of released pictures is part of the reconstruction cache, which is dropped before a picture is refused for memory.
+- Rows hidden by cropping stay allocated with the frame. The hidden rows of all held frames together may take no more than one packed frame, which is what sharing saves at least.
+
+A caller that keeps every frame therefore gets shared frames up to the limit and copies after it.
+
+**Other decoders.** The AV1 decoder keeps each 8-bit plane in one buffer with rows padded to 64 samples, so it could share pictures of widths such as 1280, 1920 and 3840 in the same way. The H.264 decoder could do so on one thread. With several threads it splits reference pictures into separately allocated bands. Neither is implemented.
+
 ## Verification
+
+For shared HEVC pictures, hold and overwrite frames over a whole stream at 1 to 16 threads and compare every frame with its copy. Sweep the memory limit with a caller that keeps every frame: the frames and the refusal must equal those of a decoder that copies.
 
 Add deterministic allocation regressions and retained-frame, clone, geometry-change, teardown and budget tests. Existing raw file, pipe and YUV4MPEG tests must preserve every sample. Check transcode packet identity against the unchanged baseline, not only decoded pixels.
 

@@ -2175,9 +2175,14 @@ fn a_released_picture_is_reused_only_after_its_frame_is_gone() -> Result<()> {
     assert!(
         first
             .iter()
-            .all(|samples| std::sync::Arc::strong_count(samples) == 1)
+            .all(|samples| std::sync::Arc::strong_count(samples) == 2)
     );
     assert!(cache.take_spare().is_none());
+    assert!(
+        first
+            .iter()
+            .all(|samples| std::sync::Arc::strong_count(samples) == 1)
+    );
 
     let frame = lend(&mut cache, 4)?;
     assert_ne!(cache.bytes()?, 0);

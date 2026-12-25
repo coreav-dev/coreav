@@ -19,7 +19,7 @@ thread_local! {
 }
 
 /// How many pictures may start before the decoder drops a lent picture that it has not reused.
-const LENT_PICTURES: u8 = 2;
+const LENT_PICTURES: u8 = 3;
 
 /// A released picture whose samples a frame still shares.
 struct Lent {
