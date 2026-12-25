@@ -168,7 +168,7 @@ def validate(pictures, summary, expected, outputs, references, header_summary, s
                     and values.get('bytes') == values['width'] * values['height'] * (1 if depth == 8 else 2)
                     and md5(values.get('md5')), 'native_coded_component_layout')
         counters(picture['stats'], picture['inter'], budgets['max_memory_bytes'], budgets['max_picture_bins'])
-        require(sum(component['width'] * component['height'] for component in components) * 2
+        require(sum(component['bytes'] for component in components)
                 <= picture['stats']['memory_bytes'] <= summary['memory_bytes'], 'native_live_picture_memory')
         ctb = 1 << picture['ctb_log2']
         require(picture['stats']['ctus'] == ((picture['coded_width'] + ctb - 1) // ctb)

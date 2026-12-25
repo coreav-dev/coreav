@@ -225,7 +225,7 @@ fn reused_dirty_interpolation_rows_match_equations_across_successive_shapes() {
 #[test]
 fn reused_interpolation_rows_reject_short_storage_and_invalid_support_before_writes() {
     for bits in [8, 10] {
-        let mut source = [0; 64];
+        let mut source = [0u16; 64];
         let mut workspace = [i32::MIN; 513];
         let mut output = [777; 4];
         for length in [0, 1, 511] {
@@ -258,7 +258,7 @@ fn reused_interpolation_rows_reject_short_storage_and_invalid_support_before_wri
 
 #[test]
 fn inter_scratch_fits_existing_reconstruction_envelope() {
-    assert!(core::mem::size_of::<inter::InterScratch>() <= SCRATCH_BYTES);
+    assert!(core::mem::size_of::<inter::InterScratch<u16>>() <= SCRATCH_BYTES);
     assert_eq!(SCRATCH_BYTES, 9_224);
 }
 
@@ -466,7 +466,7 @@ fn single(config: InterPrediction, samples: &[u16], size: usize) -> Result<i32, 
 #[test]
 fn rectangular_views_check_dimensions_strides_extent_and_overflow() {
     for (width, height) in [(0, 4), (4, 0), (65, 4), (4, 65), (usize::MAX, 1)] {
-        let mut data = [0; 64];
+        let mut data = [0u16; 64];
         assert!(matches!(
             Rect::new(&data, 8, width, height),
             Err(Error::Rectangle)
@@ -477,7 +477,7 @@ fn rectangular_views_check_dimensions_strides_extent_and_overflow() {
         ));
     }
     for (stride, width, height) in [(3, 4, 2), (8, 4, 10), (usize::MAX, 1, 2)] {
-        let mut data = [0; 64];
+        let mut data = [0u16; 64];
         assert!(matches!(
             Rect::new(&data, stride, width, height),
             Err(Error::Buffer)
@@ -493,7 +493,7 @@ fn rectangular_views_check_dimensions_strides_extent_and_overflow() {
     }
     for (width, height) in [(0, 1), (1, 0), (i32::MAX as usize + 1, 1), (1, usize::MAX)] {
         assert!(matches!(
-            RefPlane::new(&[0], 1, width, height),
+            RefPlane::new(&[0u16], 1, width, height),
             Err(Error::Buffer)
         ));
     }
@@ -503,7 +503,7 @@ fn rectangular_views_check_dimensions_strides_extent_and_overflow() {
     let output = RectMut::new(&mut samples, 8, 3, 3).unwrap();
     assert_eq!((output.width(), output.height()), (3, 3));
     assert!(Rect::new(&[0; 18], 8, 3, 3).is_err());
-    assert!(RefPlane::new(&[0; 65], 65, 65, 1).is_ok());
+    assert!(RefPlane::new(&[0u16; 65], 65, 65, 1).is_ok());
 }
 
 #[test]
@@ -678,7 +678,7 @@ fn all_rectangular_pu_dimensions_and_constant_depth_extremes_are_exact() {
                     .into_iter()
                     .filter(|&v| v <= limit)
                 {
-                    for value in [0, (1 << bits) - 1] {
+                    for value in [0u16, (1 << bits) - 1] {
                         let source = [value];
                         let mut result = vec![i32::MAX; width * height];
                         interpolate_inter(
@@ -715,7 +715,7 @@ fn half_phase_extrema_require_signed_i32_without_intermediate_clipping() {
             )
             .unwrap();
             assert_eq!(value, expected);
-            let mut output = [555];
+            let mut output = [555u16];
             predict_uni(
                 BitDepth::new(bits).unwrap(),
                 Rect::new(&[value], 1, 1, 1).unwrap(),
@@ -730,7 +730,7 @@ fn half_phase_extrema_require_signed_i32_without_intermediate_clipping() {
 #[test]
 fn interpolation_invalid_origin_support_or_size_never_writes() {
     for bits in [8, 10] {
-        let mut source = [0; 64];
+        let mut source = [0u16; 64];
         source[63] = 1 << bits;
         let mut output = [777; 4];
         assert_eq!(
@@ -774,7 +774,7 @@ fn interpolation_invalid_origin_support_or_size_never_writes() {
             assert_eq!(
                 interpolate_inter(
                     config(bits, Component::Chroma, 0, 0, 0, 0).unwrap(),
-                    RefPlane::new(&[0], 1, 1, 1).unwrap(),
+                    RefPlane::new(&[0u16], 1, 1, 1).unwrap(),
                     RectMut::new(&mut large, width, width, height).unwrap()
                 ),
                 Err(Error::Rectangle)
@@ -937,7 +937,7 @@ fn explicit_uni_and_bi_match_equations_for_all_denominators_and_extreme_weights(
 fn explicit_bi_keeps_odd_scaled_offsets_until_the_final_shift() {
     for (bits, expected) in [(8, 2), (10, 6)] {
         let predictor = [65];
-        let mut output = [999];
+        let mut output = [999u16];
         weight_bi(
             BitDepth::new(bits).unwrap(),
             PredictionWeight::new(0, 1, 1).unwrap(),
@@ -958,7 +958,7 @@ fn combination_checks_all_domains_and_shapes_before_writing() {
         let valid = [0; 6];
         for invalid in [i32::MIN, minimum - 1, maximum + 1, i32::MAX] {
             let bad = [0, 0, 0, 0, 0, invalid];
-            let mut output = [777; 6];
+            let mut output = [777u16; 6];
             assert_eq!(
                 predict_uni(
                     depth,
@@ -981,7 +981,7 @@ fn combination_checks_all_domains_and_shapes_before_writing() {
                 assert_eq!(output, [777; 6]);
             }
         }
-        let mut output = [777; 6];
+        let mut output = [777u16; 6];
         assert_eq!(
             predict_uni(
                 depth,
@@ -1020,7 +1020,7 @@ fn combination_checks_all_domains_and_shapes_before_writing() {
 fn combination_ignores_input_padding_and_preserves_independent_output_stride() {
     let first = [640, 1280, i32::MIN, i32::MAX, 1920, 2560];
     let second = [0, 1280, i32::MAX, 2560, 3840];
-    let mut output = [999; 5];
+    let mut output = [999u16; 5];
     predict_bi(
         BitDepth::new(8).unwrap(),
         Rect::new(&first, 4, 2, 2).unwrap(),
@@ -1135,7 +1135,7 @@ fn references_marked_as_checked_give_the_same_samples_and_only_at_their_depth() 
             }
         }
     }
-    let source = [1023; 32 * 32];
+    let source = [1023u16; 32 * 32];
     let reference = RefPlane::new(&source, 32, 32, 32)
         .unwrap()
         .checked_for(BitDepth::new(10).unwrap());
@@ -1669,7 +1669,7 @@ fn fused_bi_prediction_rejects_before_writes() {
     let mut predictor = vec![0; 64];
     let mut rows = [0; 512];
     let mut output = vec![7u16; 64];
-    let mut run = |references: [RefPlane<'_>; 2], bits, size: [usize; 2], room: usize| {
+    let mut run = |references: [RefPlane<'_, u16>; 2], bits, size: [usize; 2], room: usize| {
         let request = InterPrediction {
             depth: BitDepth::new(bits).unwrap(),
             ..request

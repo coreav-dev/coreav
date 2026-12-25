@@ -32,6 +32,8 @@ Resetting all cells when the picture starts would push most of them out of the c
 
 A picture is complete when its last segment has ended and every tree block has been decoded. The coding tree covers a tree block without gaps or overlap, and each coding unit reconstructs all three components, so release builds check nothing further. Builds with debug assertions also check every cell: when a coding unit starts, when it is predicted, when a block is reconstructed, and when the picture is complete.
 
+Damaged slices of a picture with tiles can reach these checks. A tile task starts where its slice says, so two tasks can cover the same tree blocks. If one worker runs both, it decodes blocks over its own earlier ones: with debug assertions the task fails, in a release build it goes on. The result is not used in either case, because [tasks that do not follow on from each other](hevc-tile-threads.md) are dropped and the picture is decoded again serially.
+
 While it waits, the spare picture is retained memory in the worker cache, accounted like idle worker frames: it counts in the cache's retained bytes and reported peaks wherever a charge offers the cache for reclamation (picture allocation, scratch reservation and output preparation, the charges made between a release and the next picture), and it is dropped when such a charge would otherwise exceed the limit. It is also dropped wherever the cache is cleared: thread changes, scheduled and row-mode slices after the picture's storage exists, and finishing.
 
 ## Failure and resource bounds

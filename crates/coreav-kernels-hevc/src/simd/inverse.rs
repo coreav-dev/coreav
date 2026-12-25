@@ -1,6 +1,6 @@
-use super::Avx2;
+use super::{Avx2, load, store};
 use crate::inverse::{DCT_4, DCT_8, DCT_16, DCT_32, DST_4, Quantizer};
-use crate::{Block, BlockMut, Error};
+use crate::{Block, BlockMut, Error, Sample};
 use core::arch::x86_64::*;
 
 type Pairs = [[i16; 64]; 16];
@@ -57,13 +57,13 @@ static BUTTERFLY_DCT_16: Butterfly = butterfly(&DCT_16);
 static BUTTERFLY_DCT_32: Butterfly = butterfly(&DCT_32);
 
 impl Avx2 {
-    pub(crate) fn reconstruct_4(
+    pub(crate) fn reconstruct_4<S: Sample>(
         self,
         dst: bool,
         quantizer: Quantizer,
         coefficients: Block<'_, i16>,
         scaling: &[u8],
-        samples: BlockMut<'_, u16>,
+        samples: BlockMut<'_, S>,
         max: u16,
     ) -> Result<(), Error> {
         if coefficients.size.side() != 4 || samples.size.side() != 4 {
@@ -71,7 +71,7 @@ impl Avx2 {
         }
         let factors = scaling.first_chunk::<16>().ok_or(Error::Buffer)?;
         let table = if dst { &PAIRS_DST_4 } else { &PAIRS_DCT_4 };
-        if cfg!(debug_assertions) && unsafe { out_of_range(&samples, max) } {
+        if cfg!(debug_assertions) && S::BITS != 8 && unsafe { out_of_range(&samples, max) } {
             return Err(Error::Sample);
         }
         unsafe {
@@ -81,12 +81,12 @@ impl Avx2 {
         Ok(())
     }
 
-    pub(crate) fn reconstruct<const N: usize>(
+    pub(crate) fn reconstruct<S: Sample, const N: usize>(
         self,
         quantizer: Quantizer,
         coefficients: Block<'_, i16>,
         scaling: &[u8],
-        samples: BlockMut<'_, u16>,
+        samples: BlockMut<'_, S>,
         max: u16,
     ) -> Result<(), Error> {
         let (pairs, butterfly) = match N {
@@ -98,7 +98,7 @@ impl Avx2 {
         if coefficients.size.side() != N || samples.size.side() != N || scaling.len() < N * N {
             return Err(Error::BlockSize);
         }
-        if cfg!(debug_assertions) && unsafe { out_of_range(&samples, max) } {
+        if cfg!(debug_assertions) && S::BITS != 8 && unsafe { out_of_range(&samples, max) } {
             return Err(Error::Sample);
         }
         let mut scaled = [[0; N]; N];
@@ -110,7 +110,7 @@ impl Avx2 {
             let dc = scaled.first().and_then(|row| row.first()).copied();
             let first = (64 * i32::from(dc.unwrap_or(0)) + 64) >> 7;
             let value = (64 * first + (1 << (quantizer.shift - 1))) >> quantizer.shift;
-            unsafe { add_constant::<N>(value, samples, max) };
+            unsafe { add_constant::<S, N>(value, samples, max) };
             return Ok(());
         }
         let mut intermediate = [[0; N]; N];
@@ -274,23 +274,23 @@ unsafe fn vertical<const N: usize>(
 
 /// Whether an active sample exceeds `max`.
 #[target_feature(enable = "avx2")]
-unsafe fn out_of_range(samples: &BlockMut<'_, u16>, max: u16) -> bool {
+unsafe fn out_of_range<S: Sample>(samples: &BlockMut<'_, S>, max: u16) -> bool {
     let n = samples.size.side();
     let mut any = _mm256_setzero_si256();
     for y in 0..n {
         let row = unsafe { samples.data.as_ptr().add(y * samples.stride) };
         match n {
             4 => {
-                let values = unsafe { _mm_loadl_epi64(row.cast()) };
+                let values = _mm256_castsi256_si128(unsafe { load::<S, 4>(row) });
                 any = _mm256_or_si256(any, _mm256_zextsi128_si256(values));
             }
             8 => {
-                let values = unsafe { _mm_loadu_si128(row.cast()) };
+                let values = _mm256_castsi256_si128(unsafe { load::<S, 8>(row) });
                 any = _mm256_or_si256(any, _mm256_zextsi128_si256(values));
             }
             _ => {
                 for x in (0..n).step_by(16) {
-                    let values = unsafe { _mm256_loadu_si256(row.add(x).cast()) };
+                    let values = unsafe { load::<S, 16>(row.add(x)) };
                     any = _mm256_or_si256(any, values);
                 }
             }
@@ -308,39 +308,42 @@ fn clip_add(samples: __m256i, residual: __m256i, top: __m256i) -> __m256i {
 
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn add_row<const N: usize>(destination: *mut u16, residuals: [__m256i; 2], top: __m256i) {
+unsafe fn add_row<S: Sample, const N: usize>(
+    destination: *mut S,
+    residuals: [__m256i; 2],
+    top: __m256i,
+) {
     if N == 8 {
-        let samples = _mm256_castsi128_si256(unsafe { _mm_loadu_si128(destination.cast()) });
-        let sum = _mm256_castsi256_si128(clip_add(samples, residuals[0], top));
-        unsafe { _mm_storeu_si128(destination.cast(), sum) };
+        let samples = unsafe { load::<S, 8>(destination) };
+        unsafe { store::<S, 8>(destination, clip_add(samples, residuals[0], top)) };
         return;
     }
     for (part, &residual) in residuals.iter().enumerate().take(N / 16) {
         let at = unsafe { destination.add(16 * part) };
-        let samples = unsafe { _mm256_loadu_si256(at.cast()) };
-        unsafe { _mm256_storeu_si256(at.cast(), clip_add(samples, residual, top)) };
+        let samples = unsafe { load::<S, 16>(at) };
+        unsafe { store::<S, 16>(at, clip_add(samples, residual, top)) };
     }
 }
 
 #[target_feature(enable = "avx2")]
-unsafe fn add_constant<const N: usize>(value: i32, samples: BlockMut<'_, u16>, max: u16) {
+unsafe fn add_constant<S: Sample, const N: usize>(value: i32, samples: BlockMut<'_, S>, max: u16) {
     let residual = _mm256_set1_epi16(value.clamp(-32768, 32767) as i16);
     let top = _mm256_set1_epi16(max as i16);
     for y in 0..N {
         unsafe {
             let row = samples.data.as_mut_ptr().add(y * samples.stride);
-            add_row::<N>(row, [residual; 2], top);
+            add_row::<S, N>(row, [residual; 2], top);
         }
     }
 }
 
 #[target_feature(enable = "avx2")]
-unsafe fn horizontal_add<const N: usize>(
+unsafe fn horizontal_add<S: Sample, const N: usize>(
     intermediate: &[[i16; N]; N],
     columns: usize,
     pairs: &Pairs,
     shift: u32,
-    samples: BlockMut<'_, u16>,
+    samples: BlockMut<'_, S>,
     max: u16,
 ) {
     let count = _mm_cvtsi32_si128(shift as i32);
@@ -377,13 +380,13 @@ unsafe fn horizontal_add<const N: usize>(
         ];
         unsafe {
             let destination = samples.data.as_mut_ptr().add(y * samples.stride);
-            add_row::<N>(destination, residuals, top);
+            add_row::<S, N>(destination, residuals, top);
         }
     }
 }
 
 #[target_feature(enable = "avx2")]
-unsafe fn add_rows_4(rows: [__m128i; 4], samples: BlockMut<'_, u16>, max: u16) {
+unsafe fn add_rows_4<S: Sample>(rows: [__m128i; 4], samples: BlockMut<'_, S>, max: u16) {
     let top = _mm_set1_epi16(max as i16);
     let [a, b, c, d] = rows;
     for (half, residual) in [_mm_packs_epi32(a, b), _mm_packs_epi32(c, d)]
@@ -394,13 +397,13 @@ unsafe fn add_rows_4(rows: [__m128i; 4], samples: BlockMut<'_, u16>, max: u16) {
             let first = samples.data.as_mut_ptr().add(2 * half * samples.stride);
             let second = first.add(samples.stride);
             let current = _mm_unpacklo_epi64(
-                _mm_loadl_epi64(first.cast()),
-                _mm_loadl_epi64(second.cast()),
+                _mm256_castsi256_si128(load::<S, 4>(first)),
+                _mm256_castsi256_si128(load::<S, 4>(second)),
             );
             let sum = _mm_adds_epi16(current, residual);
             let sum = _mm_min_epi16(_mm_max_epi16(sum, _mm_setzero_si128()), top);
-            _mm_storel_epi64(first.cast(), sum);
-            _mm_storel_epi64(second.cast(), _mm_unpackhi_epi64(sum, sum));
+            store::<S, 4>(first, _mm256_castsi128_si256(sum));
+            store::<S, 4>(second, _mm256_castsi128_si256(_mm_unpackhi_epi64(sum, sum)));
         }
     }
 }

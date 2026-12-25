@@ -326,18 +326,27 @@ def noise_pictures(width, height, frames):
     return bytes(generator.randrange(256) for _ in range(width * height * 3 // 2 * frames))
 
 
+CONTAINER_QUALITIES = (('crf', 10), ('crf', 23), ('crf', 51), ('qp', 10), ('qp', 28), ('qp', 51))
+
+
+def driver_quality(mode, quality):
+    return f'crf:{quality}' if mode == 'crf' else str(quality)
+
+
 def encoder_output_changed(candidate, baseline, root):
     """Whether the candidate's encoder driver codes fixed sequences
-    differently from the base's, at a fixed QP and a CRF: the smooth
-    sequence of the container cases, and noise, whose motion reaches the
-    partitioned modes the smooth sequence leaves unused."""
+    differently from the base's: the smooth sequence of the container cases
+    at each of their qualities, and, at a fixed QP and a CRF, noise, whose
+    motion reaches the partitioned modes the smooth sequence leaves unused."""
     root.mkdir()
-    sequences = (('source', 18, 34, 4, crf.pictures(18, 34, 4)), ('noise', 48, 32, 6, noise_pictures(48, 32, 6)))
+    sequences = (('source', 18, 34, 4, crf.pictures(18, 34, 4), CONTAINER_QUALITIES),
+                 ('noise', 48, 32, 6, noise_pictures(48, 32, 6), (('qp', 28), ('crf', 23))))
     changed = False
-    for name, width, height, frames, pictures in sequences:
+    for name, width, height, frames, pictures, qualities in sequences:
         raw = root / f'{name}.yuv'
         raw.write_bytes(pictures)
-        for quality in ('28', 'crf:23'):
+        for mode, value in qualities:
+            quality = driver_quality(mode, value)
             streams = []
             for side, driver in (('candidate', candidate), ('base', baseline)):
                 prefix = root / f'{name}-{side}-{quality.replace(":", "-")}'
@@ -794,11 +803,11 @@ def verify(args):
     raw = root / 'decoded-source.yuv'
     run([tools.ffmpeg, '-v', 'error', '-i', source_path, '-an', '-pix_fmt', 'yuv420p', '-f', 'rawvideo', raw])
     rows = []
-    for mode, quality in [('crf', 10), ('crf', 23), ('crf', 51), ('qp', 10), ('qp', 28), ('qp', 51)]:
+    for mode, quality in CONTAINER_QUALITIES:
         reference = root / f'reference-{mode}-{quality}'
         reference.mkdir()
         expected = reference / 'reconstruction.yuv'
-        run([args.driver, 18, 34, f'crf:{quality}' if mode == 'crf' else quality, 4,
+        run([args.driver, 18, 34, driver_quality(mode, quality), 4,
              raw, reference / 'stream.h264', expected, reference / 'own.yuv', 'true', 250])
         container = 'mp4'
         identity = None

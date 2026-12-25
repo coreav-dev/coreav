@@ -86,7 +86,7 @@ fn main10_admission_is_not_vetoed_by_an_eight_bit_compatibility_claim() -> Resul
                 emitted += 1;
                 assert_eq!(picture.info.bit_depth, depth);
                 for (plane, expected) in picture.planes.into_iter().zip(&fixture.planes) {
-                    assert_eq!(plane.samples, expected);
+                    assert_eq!(plane.samples.to_vec(), *expected);
                 }
                 Ok(())
             })?;
@@ -154,9 +154,9 @@ fn original_pcm_picture_is_published_once_after_complete_eof() -> Result<()> {
                 (8, 8, depth)
             );
             for (plane, expected) in picture.planes.into_iter().zip(&fixture.planes) {
-                assert_eq!(plane.samples, expected);
+                assert_eq!(plane.samples.to_vec(), *expected);
                 assert_eq!(plane.stride, plane.width);
-                assert_eq!(plane.samples.len(), plane.width * plane.height);
+                assert_eq!(plane.samples.to_vec().len(), plane.width * plane.height);
             }
             assert_eq!(
                 (
@@ -249,7 +249,7 @@ fn complete_decoder_defers_output_through_suffix_hashes_and_preserves_timestamps
             );
             assert_eq!(picture.info.bit_depth, depth);
             for (plane, expected) in picture.planes.into_iter().zip(&fixture.planes) {
-                assert_eq!(plane.samples, expected);
+                assert_eq!(plane.samples.to_vec(), *expected);
             }
             assert_eq!(
                 (
@@ -905,7 +905,7 @@ fn original_filtered_pcm_publishes_once_without_internal_block_edges() -> Result
             assert_eq!(picture.stats.deblock_edges, [0; 3]);
             assert_eq!(picture.stats.sao_blocks, [0; 3]);
             for (plane, expected) in picture.planes.into_iter().zip(&fixture.planes) {
-                assert_eq!(plane.samples, expected);
+                assert_eq!(plane.samples.to_vec(), *expected);
             }
             Ok(())
         })?;

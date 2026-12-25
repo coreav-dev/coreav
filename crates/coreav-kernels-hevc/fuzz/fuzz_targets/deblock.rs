@@ -60,6 +60,9 @@ fn runs(data: &[u8]) {
             .take(length)
             .collect();
         let mut scalar = vector.clone();
+        let mut bytes: Option<Vec<u8>> = (depth.bits() == 8)
+            .then(|| vector.iter().map(|&value| value.try_into().ok()).collect())
+            .flatten();
         let (actual, expected) = if taps == 8 {
             (
                 deblock_luma_run(depth, &mut vector, stride, axis, &segments),
@@ -76,6 +79,21 @@ fn runs(data: &[u8]) {
         assert_eq!(actual, expected);
         if expected.is_ok() {
             assert_eq!(vector, scalar);
+        }
+        if let Some(bytes) = &mut bytes {
+            let actual = if taps == 8 {
+                deblock_luma_run(depth, bytes, stride, axis, &segments)
+            } else {
+                deblock_chroma_run(depth, bytes, stride, axis, &segments)
+                    .map(|changed| [0, 0, changed])
+            };
+            assert_eq!(actual, expected);
+            assert!(
+                scalar
+                    .iter()
+                    .copied()
+                    .eq(bytes.iter().map(|&value| u16::from(value)))
+            );
         }
     }
 }

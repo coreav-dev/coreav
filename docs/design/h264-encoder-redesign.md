@@ -528,6 +528,59 @@ Streams and reconstructions equal main in all 40 cells at both IDR intervals. Wa
 
 Computing the offset and vector rate of each column and row once per ring was also measured. With it the search change alone took 0.944 of main's instructions instead of 0.940, so it is not built.
 
+### Intra limit beside inter
+
+Each P and B macroblock coded one intra candidate beside its inter candidates, unless the best inter cost was already below the least cost of intra syntax. An intra candidate far behind in SATD rarely wins, so it is now coded only up to a limit on the SATD of its best 16x16 mode:
+
+- The limit is four times in P, and three times in B, the lowest rank (luma SATD and vector rate) of the inter plans from the motion search. Skip and direct are tried apart from these plans, and the best candidate after exact scoring may be another one.
+- There is no limit when the best candidate after exact scoring codes chroma. The rank measures luma alone, and intra can still win on chroma.
+- There is no limit in pictures coded together when the brightness of one of them changed from the last reference picture. In a fade every inter macroblock needs an offset, and one intra macroblock that codes it well corrects those predicted from it. Without this rule a 720p fade from black took 113,256 bytes at QP 28 instead of 53,482, at 1 dB less.
+- Chroma modes are ranked only for an intra candidate within the limit.
+
+I pictures, macroblocks without an admitted inter candidate, and P macroblocks where coding a residual at the skip vector does not beat skipping, which try only intra 16x16, are decided as before.
+
+The brightness of a picture changed when the mean luma of its macroblocks differs by half a level or more from that of the blocks their quarter-resolution vectors point at. The pass that compares the picture with the last reference picture for the length of a run sums both. Following the motion matters: a pan moves the plain mean by a level or more, and with a threshold of one level on the plain mean input A had no limit anywhere.
+
+Wall time of the reference driver and instructions at one thread, [21736b01](https://github.com/coreav-dev/coreav/commit/21736b01b5b75ade056a4543be7babb076fa6a4c) against main at `f5a88062a`, as the mean over the ten timing cells of the ratio of medians:
+
+| IDR interval | Host | One thread | Default threads | Instructions |
+|---:|---|---:|---:|---:|
+| 250 | AMD EPYC 9V45 | 0.989 | 0.982 | 0.987 |
+| 32 | AMD EPYC 9V74 | 0.985 | 0.988 | 0.986 |
+
+At QP 28 and an interval of 250, D saves 4.3% of instructions, E 3.2%, C 1.5% and A 0.3%, and B takes 0.4% more.
+
+BD-rate against main at QP 22, 28, 34 and 40, percent, Y / U / V:
+
+| IDR interval | A | B | C | D | E | Weighted mean |
+|---:|---|---|---|---|---|---:|
+| 250 | +0.03 / +0.08 / +0.09 | 0.00 / 0.00 / 0.00 | +0.06 / −0.01 / +0.05 | +0.05 / +0.02 / +0.21 | +0.10 / −0.24 / −0.05 | +0.04 |
+| 32 | +0.03 / +0.07 / +0.03 | 0.00 / 0.00 / 0.00 | +0.04 / +0.02 / +0.02 | −0.10 / −0.07 / −0.05 | +0.07 / +0.06 / +0.09 | +0.01 |
+
+At QP 20, 26, 32 and 38 and at QP 24, 30, 36 and 42 no plane loses more than 0.45% (D V at an interval of 250), and the weighted mean is at most +0.06.
+
+The five inputs hold no fade, so generated clips of 320x192 and 40 pictures cover them. Weighted BD-rate against main, percent:
+
+| Generated clips | Interval 250, worst | Interval 32, worst |
+|---|---:|---:|
+| Fades of the whole picture over 12 to 40 pictures, 25 clips | +0.26 | +0.48 |
+| Letterboxed and inset fades, 10 clips | 0.00 | 0.00 |
+| Fades over 150 pictures, 5 clips | +2.29 | +1.13 |
+| Fades of 1/15 of the picture, 5 clips | +2.86 | +2.00 |
+| Motion in chroma alone, 20 clips | 0.00 | 0.00 |
+| Typed text, 5 clips | +0.25 | +0.24 |
+
+Slow and small fades change the mean by less than half a level between reference pictures. A threshold of 3/8 of a level has no loss on them, but keeps only 0.9% of the time at the default thread count, against 1.3% for half a level (mean of three hosts).
+
+Other limits, measured before the rules for brightness and for chroma in B, weighted mean at an interval of 250:
+
+| Limit | BD-rate | Planes over +0.5% |
+|---|---:|---|
+| Twice the rank in P and B | +0.69 | A and E in every plane, D V |
+| Three times in P and B | +0.33 | U and V of A, D and E |
+| Three times in P without coded chroma, three in B | +0.19 | none, but E U at an interval of 32 |
+| Three times in B only | +0.02 | none; saves 1.6% of instructions |
+
 ### Multiple reference pictures
 
 A P picture predicts each macroblock partition from any of up to four reference pictures, the first part of step 12.

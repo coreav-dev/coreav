@@ -812,17 +812,17 @@ fn later_envelope_refusal_keeps_old_outputs_and_never_emits_the_refused_picture(
     if std::thread::available_parallelism().map_or(1, usize::from) < 2 {
         return Ok(());
     }
-    let tiny = pcm::pcm_fixture(8, 8, false)?;
+    let tiny = pcm::pcm_fixture(10, 10, false)?;
     let first = access_unit(tiny.sets.iter().chain([&tiny.nal]), false);
     let next = access_unit([&tiny.nal], false);
-    let tall = raster::stream_geometry(false, 704, 16)?;
-    let grown = access_unit(&tall[..707], false);
-    let bytes = 16 * 11264 * 3 / 2;
+    let tall = raster::stream_geometry(false, 1024, 16)?;
+    let grown = access_unit(&tall[..1027], false);
+    let bytes = 16 * 16384 * 3 / 2;
     let mut refused = false;
     for memory in (12u64 << 20..32u64 << 20).step_by(64 << 10) {
         let limits = Limits {
             max_packet_bytes: grown.len() as u64,
-            max_pending_bytes: bytes + 192,
+            max_pending_bytes: bytes + 384,
             max_memory_bytes: memory,
             ..Limits::default()
         };
@@ -855,7 +855,10 @@ fn later_envelope_refusal_keeps_old_outputs_and_never_emits_the_refused_picture(
             for (plane, samples) in frame.to_cpu()?.planes().iter().zip(&tiny.planes) {
                 assert_eq!(
                     plane.data(),
-                    samples.iter().map(|n| *n as u8).collect::<Vec<_>>()
+                    samples
+                        .iter()
+                        .flat_map(|n| n.to_le_bytes())
+                        .collect::<Vec<_>>()
                 );
             }
         }

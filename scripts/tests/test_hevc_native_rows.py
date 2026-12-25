@@ -187,6 +187,17 @@ class NativeRows(unittest.TestCase):
             self.assertTrue(all(call['row_overlap'] is False for call in control['calls']
                                 if call['arm'].startswith('candidate_')))
 
+    def test_timed_work_may_differ_from_checked_work_only_in_picture_hashes(self):
+        checked = self.receipt()[-1]['semantic']
+        checked['headers'].update(picture_hashes=2, reserved_hashes=1)
+        checked['stats'].update(picture_hashes=2, reserved_hashes=1)
+        timed = json.loads(json.dumps(checked))
+        for counts in (timed['headers'], timed['stats']):
+            counts.update(picture_hashes=0, reserved_hashes=0)
+        self.assertEqual(threading.unhashed(timed), threading.unhashed(checked))
+        timed['headers']['nals'] += 1
+        self.assertNotEqual(threading.unhashed(timed), threading.unhashed(checked))
+
     def test_separate_admission_and_legacy_overlap_cannot_establish_row_coverage(self):
         with tempfile.TemporaryDirectory() as temp, self.assertRaisesRegex(ValueError, 'real_coverage_missing'):
             self.conformance(pathlib.Path(temp), split_coverage=True)

@@ -5039,6 +5039,7 @@ mod tests {
                         frame_num: 1,
                         qp,
                         compact: false,
+                        brightness_changes: false,
                     };
                     syntax::slice(&mut header, &encoder, slice, true).unwrap();
                     let mut engine = cabac::Engine::new(qp, 1, 100_000).unwrap();

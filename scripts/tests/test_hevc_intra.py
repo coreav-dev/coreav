@@ -366,7 +366,7 @@ class Census(unittest.TestCase):
                 runner.validate_metadata(dict(metadata, **{key: value}), target, stream, self.source, 1024, 10)
         for key, value in [('memory_bytes', 1025), ('bins', 11), ('picture_hashes', 1),
                            ('reserved_hashes', 1), ('bins', True), ('dct_blocks', [0] * 3),
-                           ('memory_bytes', 11), ('bins', 0), ('ctus', 2), ('coding_units', 0),
+                           ('memory_bytes', 5), ('bins', 0), ('ctus', 2), ('coding_units', 0),
                            ('nonzero_transform_units', 1), ('transform_skips', 1),
                            ('transquant_bypass_units', 2), ('pcm_units', 2), ('nonzero_qp_deltas', 1),
                            ('scaling_list_blocks', 1), ('dst_blocks', 1), ('dct_blocks', [1, 0, 0, 0])]:
@@ -378,17 +378,19 @@ class Census(unittest.TestCase):
     def test_ctu_completion_uses_ceiling_division_in_both_dimensions(self):
         stream = self.targets()
         target = stream['targets'][0]
-        target['picture'].update(coded_width=17, coded_height=17, width=17, height=17)
-        metadata = self.metadata()
-        metadata.update(coded_width=17, coded_height=17, width=17, height=17)
-        metadata['stats'].update(ctus=4, coding_units=4, bins=4, memory_bytes=902)
-        runner.validate_metadata(metadata, target, stream, self.source, 1024, 10)
-        for field, value in [('ctus', 1), ('ctus', 3), ('ctus', 5), ('coding_units', 3),
-                             ('bins', 3), ('memory_bytes', 901)]:
-            changed = copy.deepcopy(metadata)
-            changed['stats'][field] = value
-            with self.subTest(field=field, value=value), self.assertRaises(ValueError):
-                runner.validate_metadata(changed, target, stream, self.source, 1024, 10)
+        for depth, picture_bytes in [(8, 451), (10, 902)]:
+            geometry = dict(coded_width=17, coded_height=17, width=17, height=17, bit_depth=depth)
+            target['picture'].update(geometry)
+            metadata = self.metadata()
+            metadata.update(geometry)
+            metadata['stats'].update(ctus=4, coding_units=4, bins=4, memory_bytes=picture_bytes)
+            runner.validate_metadata(metadata, target, stream, self.source, 1024, 10)
+            for field, value in [('ctus', 1), ('ctus', 3), ('ctus', 5), ('coding_units', 3),
+                                 ('bins', 3), ('memory_bytes', picture_bytes - 1)]:
+                changed = copy.deepcopy(metadata)
+                changed['stats'][field] = value
+                with self.subTest(depth=depth, field=field, value=value), self.assertRaises(ValueError):
+                    runner.validate_metadata(changed, target, stream, self.source, 1024, 10)
 
     def test_equal_sized_crop_with_a_shifted_origin_does_not_match_activated_header(self):
         stream = self.targets()

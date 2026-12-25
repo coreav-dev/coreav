@@ -9,15 +9,15 @@ use coreav_kernels_hevc as kernels;
 /// `check` verifies that before it extends the checked part. Writing samples ends the checked
 /// part where the write starts.
 #[derive(Debug)]
-pub(crate) struct ReferencePlane {
-    samples: Box<[u16]>,
+pub(crate) struct ReferencePlane<S> {
+    samples: Box<[S]>,
     checked: u32,
     depth: kernels::BitDepth,
 }
 
-impl ReferencePlane {
+impl<S: kernels::Sample> ReferencePlane<S> {
     /// Takes samples that have not been checked.
-    pub(super) fn unchecked(samples: Vec<u16>, depth: kernels::BitDepth) -> Self {
+    pub(super) fn unchecked(samples: Vec<S>, depth: kernels::BitDepth) -> Self {
         Self {
             samples: samples.into_boxed_slice(),
             checked: 0,
@@ -26,7 +26,7 @@ impl ReferencePlane {
     }
 
     /// Takes finished samples, all of them checked.
-    pub(super) fn checked(samples: Vec<u16>, depth: kernels::BitDepth) -> Result<Self> {
+    pub(super) fn checked(samples: Vec<S>, depth: kernels::BitDepth) -> Result<Self> {
         let mut plane = Self::unchecked(samples, depth);
         plane.check(plane.samples.len())?;
         Ok(plane)
@@ -48,7 +48,7 @@ impl ReferencePlane {
         Ok(())
     }
 
-    pub(super) fn write(&mut self, start: usize, samples: &[u16]) -> Result<()> {
+    pub(super) fn write(&mut self, start: usize, samples: &[S]) -> Result<()> {
         let target = start
             .checked_add(samples.len())
             .and_then(|end| self.samples.get_mut(start..end))
@@ -64,7 +64,7 @@ impl ReferencePlane {
         width: usize,
         height: usize,
         rows: usize,
-    ) -> Result<kernels::RefPlane<'_>> {
+    ) -> Result<kernels::RefPlane<'_, S>> {
         let length = rows.checked_mul(width).ok_or(Error::Limit("row_address"))?;
         let data = self
             .samples
@@ -78,7 +78,7 @@ impl ReferencePlane {
         })
     }
 
-    pub(super) fn into_samples(self) -> Vec<u16> {
+    pub(super) fn into_samples(self) -> Vec<S> {
         self.samples.into_vec()
     }
 
@@ -88,30 +88,30 @@ impl ReferencePlane {
     }
 
     #[cfg(test)]
-    pub(crate) fn samples_mut(&mut self) -> &mut [u16] {
+    pub(crate) fn samples_mut(&mut self) -> &mut [S] {
         self.checked = 0;
         &mut self.samples
     }
 }
 
-impl core::ops::Deref for ReferencePlane {
-    type Target = [u16];
+impl<S> core::ops::Deref for ReferencePlane<S> {
+    type Target = [S];
 
-    fn deref(&self) -> &[u16] {
+    fn deref(&self) -> &[S] {
         &self.samples
     }
 }
 
 #[cfg(test)]
-impl PartialEq for ReferencePlane {
+impl<S: PartialEq> PartialEq for ReferencePlane<S> {
     fn eq(&self, other: &Self) -> bool {
         self.samples == other.samples
     }
 }
 
 #[cfg(test)]
-impl PartialEq<Vec<u16>> for ReferencePlane {
-    fn eq(&self, other: &Vec<u16>) -> bool {
+impl<S: PartialEq> PartialEq<Vec<S>> for ReferencePlane<S> {
+    fn eq(&self, other: &Vec<S>) -> bool {
         *self.samples == **other
     }
 }
@@ -120,7 +120,7 @@ impl PartialEq<Vec<u16>> for ReferencePlane {
 mod tests {
     use super::*;
 
-    fn interpolate(plane: &ReferencePlane, rows: usize) -> Result<Vec<i32>> {
+    fn interpolate(plane: &ReferencePlane<u16>, rows: usize) -> Result<Vec<i32>> {
         let mut output = vec![0; 64];
         kernels::interpolate_inter(
             kernels::InterPrediction {

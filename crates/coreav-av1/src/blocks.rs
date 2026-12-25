@@ -6,7 +6,7 @@
 
 use std::ops::Range;
 
-use crate::error::Result;
+use crate::error::{Error, LimitKind, Result};
 use crate::frame::FrameHeader;
 use crate::mv::{Mv, NONE};
 use crate::tables::{DC_PRED, FRAME_LF_COUNT, TX_4X4};
@@ -86,7 +86,11 @@ pub(crate) struct TileBlocks {
     cols: usize,
     /// `subsampling_x` and `subsampling_y`.
     sub: (usize, usize),
-    pub(crate) mi: Vec<ModeInfo>,
+    /// Which of `infos` each 4x4 block has.
+    mi: Vec<u32>,
+    /// The mode info of a block not decoded, then that of each block
+    /// decoded, once however many 4x4 blocks it covers.
+    infos: Vec<ModeInfo>,
     /// `UVModes`, apart from the mode info, which it would make larger.
     uv_mode: Vec<u8>,
     /// `InterTxSizes`, which a block may hold several of.
@@ -118,13 +122,20 @@ impl TileBlocks {
         let (rows, cols) = (rows.len(), cols.len());
         let len = rows.checked_mul(cols);
         let cdef_cols = cols.div_ceil(16);
+        // Room for a block at every position: only what is pushed is touched.
+        let mut infos = Vec::new();
+        infos
+            .try_reserve_exact(len.map_or(usize::MAX, |len| len.saturating_add(1)))
+            .map_err(|_| Error::Limit(LimitKind::Memory))?;
+        infos.push(UNDECODED);
         Ok(TileBlocks {
             first_row,
             first_col,
             rows,
             cols,
             sub,
-            mi: filled(len, ModeInfo::default())?,
+            mi: filled(len, 0)?,
+            infos,
             uv_mode: filled(len, 0)?,
             inter_tx_size: filled(len, 0)?,
             cdef_cols,
@@ -154,11 +165,43 @@ impl TileBlocks {
     pub(crate) fn mi(&self, row: usize, col: usize) -> &ModeInfo {
         self.index(row, col)
             .and_then(|i| self.mi.get(i))
-            .unwrap_or(&UNDECODED)
+            .map_or(&UNDECODED, |&info| self.info(info))
     }
 
-    /// Sets the 4x4 blocks of a `rows` by `cols` area that lie inside the
-    /// rectangle.
+    /// The mode info of each 4x4 block, row by row.
+    #[cfg(test)]
+    pub(crate) fn each_mi(&self) -> impl Iterator<Item = &ModeInfo> {
+        self.mi.iter().map(|&info| self.info(info))
+    }
+
+    fn info(&self, info: u32) -> &ModeInfo {
+        self.infos.get(info as usize).unwrap_or(&UNDECODED)
+    }
+
+    /// Gives the 4x4 blocks of a `rows` by `cols` area that lie inside the
+    /// rectangle the mode info `info`. `Error::Limit(LimitKind::Memory)` when
+    /// more blocks are set than the rectangle has positions, which no tile
+    /// does.
+    pub(crate) fn set(
+        &mut self,
+        row: usize,
+        col: usize,
+        rows: usize,
+        cols: usize,
+        info: ModeInfo,
+    ) -> Result<()> {
+        let count = self.infos.len();
+        if count > self.mi.len() {
+            return Err(Error::Limit(LimitKind::Memory));
+        }
+        self.infos.push(info);
+        let area = self.area(self.first_row, self.first_col, row, col, rows, cols);
+        for_area(&mut self.mi, self.cols, area, |mi| *mi = count as u32);
+        Ok(())
+    }
+
+    /// Changes the mode info of each 4x4 block of a `rows` by `cols` area.
+    #[cfg(test)]
     pub(crate) fn fill(
         &mut self,
         row: usize,
@@ -167,8 +210,16 @@ impl TileBlocks {
         cols: usize,
         f: impl Fn(&mut ModeInfo),
     ) {
-        let area = self.area(self.first_row, self.first_col, row, col, rows, cols);
-        for_area(&mut self.mi, self.cols, area, f);
+        for r in row..row + rows {
+            for c in col..col + cols {
+                let mut info = *self.mi(r, c);
+                f(&mut info);
+                let area = self.area(self.first_row, self.first_col, r, c, 1, 1);
+                let count = self.infos.len() as u32;
+                self.infos.push(info);
+                for_area(&mut self.mi, self.cols, area, |mi| *mi = count);
+            }
+        }
     }
 
     /// The part inside the rectangle of the `rows` by `cols` area at `(row,
@@ -391,9 +442,9 @@ impl FrameBlocks {
     }
 
     /// About the bytes [`FrameBlocks::new`] allocates for a frame of
-    /// `mi_rows` by `mi_cols` 4x4 blocks.
+    /// `mi_rows` by `mi_cols` 4x4 blocks, each decoded as a block of its own.
     pub(crate) fn bytes_for(mi_rows: u32, mi_cols: u32) -> u64 {
-        let per_block = size_of::<ModeInfo>() + 2 + FRAME_LF_COUNT + 3;
+        let per_block = size_of::<u32>() + size_of::<ModeInfo>() + 2 + FRAME_LF_COUNT + 3;
         u64::from(mi_rows) * u64::from(mi_cols) * per_block as u64
     }
 
@@ -421,8 +472,8 @@ impl FrameBlocks {
         for tile in &self.tiles {
             for (r, mi) in tile.mi.chunks_exact(tile.cols.max(1)).enumerate() {
                 let start = (tile.first_row + r) * self.mi_cols + tile.first_col;
-                for (id, mi) in ids.iter_mut().skip(start).zip(mi) {
-                    *id = mi.segment_id;
+                for (id, &mi) in ids.iter_mut().skip(start).zip(mi) {
+                    *id = tile.info(mi).segment_id;
                 }
             }
         }
@@ -454,7 +505,7 @@ impl FrameBlocks {
                 .get(start..start.wrapping_add(tile.cols))
                 .unwrap_or_default();
             for (i, mi) in infos.iter().skip(1).step_by(2).enumerate() {
-                f(tile.first_col / 2 + i, mi);
+                f(tile.first_col / 2 + i, tile.info(*mi));
             }
         }
     }
@@ -497,10 +548,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_block_gives_its_mode_info_to_the_positions_it_covers_in_the_tile() {
+        let mut t = TileBlocks::new(16..20, 32..38, (1, 1)).unwrap();
+        let info = |y_mode| ModeInfo {
+            y_mode,
+            ..Default::default()
+        };
+        t.set(16, 32, 2, 4, info(1)).unwrap();
+        t.set(18, 36, 8, 8, info(2)).unwrap();
+        let found: Vec<u8> = t.each_mi().map(|mi| mi.y_mode).collect();
+        let rows = [
+            [1, 1, 1, 1, 0, 0],
+            [1, 1, 1, 1, 0, 0],
+            [0, 0, 0, 0, 2, 2],
+            [0, 0, 0, 0, 2, 2],
+        ];
+        assert_eq!(found, rows.concat());
+        assert_eq!((t.mi(17, 35).y_mode, t.mi(19, 37).y_mode), (1, 2));
+        assert_eq!((t.mi(20, 37), t.mi(16, 31)), (&UNDECODED, &UNDECODED));
+        // One mode info for each position, then no more.
+        for _ in 2..4 * 6 {
+            t.set(16, 32, 1, 1, info(3)).unwrap();
+        }
+        let more = t.set(16, 32, 1, 1, info(4));
+        assert_eq!(more, Err(Error::Limit(LimitKind::Memory)));
+        assert_eq!((t.mi(16, 32).y_mode, t.mi(16, 33).y_mode), (3, 1));
+    }
+
+    #[test]
     fn the_budget_covers_the_arrays_of_a_frame() {
         let t = TileBlocks::new(0..40, 0..70, (1, 1)).unwrap();
         let lf_tx_size: usize = t.lf_tx_size.iter().map(Vec::len).sum();
         let bytes = size_of_val(&t.mi[..])
+            + (t.infos.capacity() - 1) * size_of::<ModeInfo>()
             + size_of_val(&t.delta_lf[..])
             + t.uv_mode.len()
             + t.inter_tx_size.len()
