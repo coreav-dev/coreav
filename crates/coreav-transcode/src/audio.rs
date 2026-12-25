@@ -1690,7 +1690,7 @@ impl Started {
             None => samples.to_vec(),
         };
         self.process.enqueue(match encode {
-            Encode::Aac(..) => bounded(samples, aac_limit(self.rate)),
+            Encode::Aac(..) => bounded(samples),
             Encode::Mp3(..) | Encode::Opus(_) => samples,
         })
     }
@@ -1958,20 +1958,17 @@ fn reordered(samples: &[u8], order: &[usize]) -> Vec<u8> {
     out
 }
 
-/// The largest sample sent to FFmpeg's `aac`, which can loop without end on
-/// samples from 65,536, and at 8 kHz from 32,768. Audio that holds 16-bit
-/// integers as floats reaches 32,768.
-fn aac_limit(rate: u32) -> f32 {
-    if rate <= 8_000 { 8_192.0 } else { 32_768.0 }
-}
+/// The largest sample sent to FFmpeg's `aac`, 72 dB above full scale. From
+/// about 30,000 it can loop without end.
+const MAX_AAC_SAMPLE: f32 = 4096.0;
 
-/// `samples`, 32-bit floats, within `limit`. A NaN stays: the encoder fails
-/// on it.
-fn bounded(mut samples: Vec<u8>, limit: f32) -> Vec<u8> {
+/// `samples`, 32-bit floats, within [`MAX_AAC_SAMPLE`]. A NaN stays: the
+/// encoder fails on it.
+fn bounded(mut samples: Vec<u8>) -> Vec<u8> {
     for bytes in samples.chunks_exact_mut(4) {
         let sample = <[u8; 4]>::try_from(&*bytes).map_or(0.0, f32::from_le_bytes);
-        if sample.abs() > limit {
-            bytes.copy_from_slice(&limit.copysign(sample).to_le_bytes());
+        if sample.abs() > MAX_AAC_SAMPLE {
+            bytes.copy_from_slice(&MAX_AAC_SAMPLE.copysign(sample).to_le_bytes());
         }
     }
     samples
@@ -2863,28 +2860,35 @@ mod tests {
                 .flat_map(|value| value.to_le_bytes())
                 .collect()
         };
-        for (rate, limit) in [(8_000, 8_192.0), (11_025, 32_768.0), (48_000, 32_768.0)] {
-            assert_eq!(aac_limit(rate), limit);
-            let kept = [0.0, -0.0, 1.0, -1.5, limit, -limit, f32::NAN];
-            assert_eq!(bounded(floats(&kept), limit), floats(&kept));
-            let loud = [limit + 0.5, -1e9, f32::INFINITY, f32::NEG_INFINITY];
-            assert_eq!(
-                bounded(floats(&loud), limit),
-                floats(&[limit, -limit, limit, -limit])
-            );
-        }
+        let kept = [0.0, -0.0, 1.0, -1.5, 4096.0, -4096.0, f32::NAN];
+        assert_eq!(bounded(floats(&kept)), floats(&kept));
+        let loud = [4096.5, -1e9, f32::INFINITY, f32::NEG_INFINITY];
+        assert_eq!(
+            bounded(floats(&loud)),
+            floats(&[4096.0, -4096.0, 4096.0, -4096.0])
+        );
     }
 
     #[cfg(unix)]
     #[test]
-    fn samples_held_to_the_end_stay_within_the_limit() {
+    fn only_the_aac_encoder_gets_limited_samples() {
         use coreav_audio::Sink as _;
-        let (dir, script) = ffmpeg_stand_in("held-limit", r#"cat > "$(dirname "$0")/stdin.f32""#);
-        let settings = AacAudio {
+        let (dir, script) = ffmpeg_stand_in("limit", r#"cat > "$(dirname "$0")/stdin.f32""#);
+        let aac = AacAudio {
             stream: None,
             bitrate: None,
             #[cfg(feature = "input-capture")]
             input_capture: None,
+        };
+        let mp3 = Mp3Audio {
+            stream: None,
+            mode: mp3::Mode::Constant(None),
+        };
+        let opus = OpusAudio {
+            stream: None,
+            bitrate: None,
+            options: OpusOptions::default(),
+            program: script.clone(),
         };
         let output = OutputFormat {
             sample_rate: 48_000,
@@ -2893,45 +2897,60 @@ mod tests {
             format: SampleFormat::F32,
         };
         let samples = 65_536.0f32.to_le_bytes().repeat(1100);
-        let _ = encode_with(
-            |_, feed| {
-                feed.start(&output).map_err(Error::Audio)?;
-                feed.write(&samples).map_err(Error::Audio)?;
-                Ok((
-                    coreav_audio::Summary {
-                        stream_index: 0,
-                        stream: coreav_audio::StreamFormat {
-                            codec: coreav_audio::Codec::Flac,
-                            sample_rate: 48_000,
-                            channels: 1,
-                            bits_per_sample: None,
+        // With a frame limit, the samples after the first frame are held to
+        // the end.
+        let frames = AudioRange {
+            start: Rational::from_int(0),
+            end: Some(AudioEnd::FramesBy(Rational::new(1, 40).unwrap())),
+        };
+        for (encode, range, sent) in [
+            (Encode::Aac(&aac, script.clone()), None, 4096.0f32),
+            (Encode::Aac(&aac, script.clone()), Some(frames), 4096.0),
+            (Encode::Mp3(&mp3, script.clone()), None, 65_536.0),
+            (Encode::Opus(&opus), None, 65_536.0),
+        ] {
+            let _ = encode_with(
+                |_, feed| {
+                    feed.start(&output).map_err(Error::Audio)?;
+                    feed.write(&samples).map_err(Error::Audio)?;
+                    Ok((
+                        coreav_audio::Summary {
+                            stream_index: 0,
+                            stream: coreav_audio::StreamFormat {
+                                codec: coreav_audio::Codec::Flac,
+                                sample_rate: 48_000,
+                                channels: 1,
+                                bits_per_sample: None,
+                            },
+                            output,
+                            packets: 1,
+                            samples: 1100,
+                            timeline: coreav_audio::Timeline::default(),
+                            warnings: Vec::new(),
                         },
-                        output,
-                        packets: 1,
-                        samples: 1100,
-                        timeline: coreav_audio::Timeline::default(),
-                        warnings: Vec::new(),
-                    },
-                    0,
-                ))
-            },
-            &Encode::Aac(&settings, script),
-            Some(AudioRange {
-                start: Rational::from_int(0),
-                end: Some(AudioEnd::FramesBy(Rational::new(1, 40).unwrap())),
-            }),
-            &coreav_audio::Limits::default(),
-            None,
-            Instant::now() + Duration::from_secs(5),
-            &dir.join("out.mp4"),
-            1 << 20,
-        );
-        let captured = std::fs::read(dir.join("stdin.f32")).unwrap();
+                        0,
+                    ))
+                },
+                &encode,
+                range,
+                &coreav_audio::Limits::default(),
+                None,
+                Instant::now() + Duration::from_secs(5),
+                &dir.join("out.mp4"),
+                1 << 20,
+            );
+            let captured = std::fs::read(dir.join("stdin.f32")).unwrap();
+            std::fs::remove_file(dir.join("stdin.f32")).unwrap();
+            let codec = encode.codec();
+            // An encoder can get zeros after them.
+            let captured: Vec<f32> = captured
+                .chunks_exact(4)
+                .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+                .take(1100)
+                .collect();
+            assert!(captured == [sent; 1100], "{codec}: {:?}", captured.first());
+        }
         std::fs::remove_dir_all(dir).unwrap();
-        assert_eq!(captured.len(), 1100 * 4);
-        let sample = |i: usize| f32::from_le_bytes(captured[4 * i..4 * i + 4].try_into().unwrap());
-        assert_eq!(sample(1023), 32_768.0);
-        assert_eq!(sample(1024), 32_768.0);
     }
 
     #[test]

@@ -685,6 +685,10 @@ fn loud_audio_does_not_stop_the_aac_encoder() {
                 break status;
             }
             if std::time::Instant::now() > end {
+                // The encoder first: alone, it would run on.
+                let _ = Command::new("pkill")
+                    .args(["-KILL", "-P", &child.id().to_string()])
+                    .status();
                 child.kill().unwrap();
                 child.wait().unwrap();
                 panic!("{options:?} still runs");
