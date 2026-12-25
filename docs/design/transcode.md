@@ -1364,15 +1364,19 @@ its own (`audio::LiveMp3`) with no spool file:
   with status 1.
 - *A limit on standing still, not on the time.* Whoever writes the input or
   reads the output sets the pace, and a live stream may never end, so the
-  encode has no deadline and the encoder no limit on its processor time.
-  Instead, an encoder that takes no input and gives no output for an hour, the
+  encode has no deadline. Instead, an encoder that takes no input and gives no output for an hour, the
   time limit of the other encodes, is killed and the command fails
   (`encoder::Limit::Stall`). The hour runs only while a block waits for the
   encoder or after the input has ended. Waiting for the input does not count,
-  nor does the time a reader of the output takes. An encoder that stops while
-  the input is silent is noticed once more input waits for it or the input
-  ends. The limits on its memory and open files and the rest of its sandbox
-  stay.
+  nor does the time a reader of the output takes, or time in which `coreav`
+  itself is stopped. An encoder that stops while the input is silent is noticed
+  once more input waits for it or the input ends.
+- *A day of processor time.* The sandbox gives the encoder 24 hours of processor
+  time, so that one that loops ends even after `coreav` was killed and nothing
+  watches it. On an Apple M5 Pro that is enough for about 100 days of 48 kHz
+  stereo or 320 days of 24 kHz mono. A longer stream ends with an error. The
+  limits on memory and open files and the rest of the sandbox are those of other
+  encodes.
 - *Every byte counts as progress.* The samples go into the encoder's pipe in
   writes that a pipe takes whole, and what the pipe still holds is read with
   `FIONREAD` on Linux and `fstat` on macOS, so a single byte the encoder takes

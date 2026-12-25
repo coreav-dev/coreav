@@ -337,3 +337,48 @@ fn a_closed_reader_of_mp3_output_ends_it_quietly() {
     assert_eq!(closed.status.code(), Some(141), "{closed:?}");
     assert!(closed.stderr.is_empty(), "{closed:?}");
 }
+
+#[test]
+fn a_live_encoder_has_the_limits_of_others_and_a_day_of_processor_time() {
+    let scratch = Scratch::new("limits");
+    // The first run, without input, finds the encoder.
+    let encoder = scratch.script(
+        "encoder",
+        "if test -z \"$(head -c 1 | od -An -tx1)\"; then\n\
+         printf 'ID3\\004\\000\\000\\000\\000\\000\\000'; exit 0\nfi\n\
+         echo \"limits $(ulimit -Ht) $(ulimit -Hf) $(ulimit -Hc) $(ulimit -Hn) $(ulimit -Hv) .\" >&2; exit 1",
+    );
+    let source = scratch.0.join("in.m4a");
+    let source = source.to_str().unwrap();
+    let made = oracle(
+        &[
+            "-f", "s16le", "-ar", "48000", "-ac", "1", "-i", "-", "-c:a", "aac", source,
+        ],
+        &pcm(48_000),
+    );
+    assert!(made.status.success(), "{made:?}");
+    let file = scratch.0.join("out.mp3");
+    let to_file = ["-i", source, "-c:a", "libmp3lame", file.to_str().unwrap()];
+    for (args, live) in [
+        (line("48000", "1", "pipe:0", &[]), true),
+        (to_file.to_vec(), false),
+    ] {
+        let result = run(coreav(&args).env("COREAV_FFMPEG", &encoder), &pcm(1000));
+        let message = String::from_utf8(result.stderr).unwrap();
+        let limits = message
+            .split("limits ")
+            .nth(1)
+            .unwrap_or_else(|| panic!("{message}"));
+        let limits: Vec<_> = limits.split(' ').take(5).collect();
+        let [cpu, file, core, files, memory] = limits[..] else {
+            panic!("{message}");
+        };
+        assert_ne!(cpu, "unlimited", "{message}");
+        // Another encode's is what is left of its deadline on every processor.
+        assert_eq!(cpu == "86400", live, "{message}");
+        assert_eq!([file, core, files], ["0", "0", "64"], "{message}");
+        if cfg!(target_os = "linux") {
+            assert_ne!(memory, "unlimited", "{message}");
+        }
+    }
+}

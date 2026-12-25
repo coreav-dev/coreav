@@ -752,7 +752,8 @@ pub(crate) enum Limit {
     Deadline(Instant),
     /// Once the encoder has neither taken any of its input nor given output
     /// for this long, while a chunk waits for it or after the input has
-    /// ended. Time without input and time the sink takes do not count.
+    /// ended. Time without input, time the sink takes and time in which this
+    /// process does not run do not count.
     Stall(Duration),
 }
 
@@ -762,15 +763,47 @@ impl From<Instant> for Limit {
     }
 }
 
+/// The CPU time of an encoder without a deadline. An encoder that loops would
+/// otherwise go on for ever when nothing is left to watch it, because the
+/// process that started it was killed.
+const WATCHED_CPU_SECONDS: u64 = 24 * 60 * 60;
+
 impl Limit {
+    /// The CPU time the encoder may take: what is left to the deadline times
+    /// the CPU count, or [`WATCHED_CPU_SECONDS`].
+    fn cpu_seconds(self) -> u64 {
+        let Self::Deadline(deadline) = self else {
+            return WATCHED_CPU_SECONDS;
+        };
+        let parallelism = std::thread::available_parallelism().map_or(1, |n| n.get());
+        deadline
+            .saturating_duration_since(Instant::now())
+            .as_secs()
+            .saturating_add(1)
+            .saturating_mul(u64::try_from(parallelism).unwrap_or(1))
+            .saturating_add(10)
+    }
+
     /// The time left when the encode is in the state of `queue`.
-    fn left(self, queue: &Queue) -> Duration {
+    fn left(self, queue: &mut Queue) -> Duration {
+        // The keeper looks every [`EXIT_POLL`]. A long gap is time in which
+        // this process did not run (stopped, or its container frozen).
+        let now = Instant::now();
+        let gap = queue
+            .looked
+            .map_or(Duration::ZERO, |at| now.saturating_duration_since(at));
+        queue.looked = Some(now);
+        if gap > REPORT_PATIENCE {
+            queue.moved = queue.moved.map(|at| at + gap);
+        }
         match self {
             Self::Deadline(at) => at.saturating_duration_since(Instant::now()),
             Self::Stall(patience) if queue.delivering || !queue.waiting() => patience,
-            Self::Stall(patience) => {
-                patience.saturating_sub(queue.moved.map_or(Duration::ZERO, |at| at.elapsed()))
-            }
+            Self::Stall(patience) => patience.saturating_sub(
+                queue
+                    .moved
+                    .map_or(Duration::ZERO, |at| now.saturating_duration_since(at)),
+            ),
         }
     }
 
@@ -836,6 +869,8 @@ struct Queue {
     /// When the encoder last took input or gave output, or began to have
     /// something to do.
     moved: Option<Instant>,
+    /// When the time left was last looked at.
+    looked: Option<Instant>,
     /// The bytes a watched encoder's input held when last looked at.
     unread: Option<u64>,
 }
@@ -879,7 +914,7 @@ impl Shared {
             queue.unread = unread;
             queue.moved = Some(Instant::now());
         }
-        limit.left(&queue)
+        limit.left(&mut queue)
     }
 
     /// The bytes in a watched encoder's input that it has not taken, where
@@ -891,9 +926,12 @@ impl Shared {
         None
     }
 
-    /// Records that the encoder's input took bytes.
+    /// Records that the encoder's input took bytes, or the encoder the last of
+    /// them.
     fn fed(&self) {
-        if let Ok(mut queue) = self.queue.lock() {
+        if let Ok(mut queue) = self.queue.lock()
+            && !queue.stopped
+        {
             queue.moved = Some(Instant::now());
         }
     }
@@ -1048,31 +1086,21 @@ pub fn write_timecodes(
 }
 
 /// The command that runs `program` with `args`: through `launcher` with
-/// `limits`, `huge_pages` and a CPU time of what is left to `deadline`
-/// times the CPU count (the sandbox; no limit on it without a deadline), or
-/// directly when `launcher` is `None` (no limits; for tests).
+/// `limits`, `huge_pages` and the CPU time that `limit` allows (the sandbox),
+/// or directly when `launcher` is `None` (no limits; for tests).
 pub(crate) fn command(
     program: &Path,
     args: &[OsString],
     huge_pages: HugePages,
     launcher: Option<&ExecLauncher>,
     limits: &EncoderLimits,
-    deadline: impl Into<Option<Instant>>,
+    limit: impl Into<Limit>,
 ) -> std::process::Command {
     match launcher {
         Some(launcher) => {
-            let parallelism = std::thread::available_parallelism().map_or(1, |n| n.get());
-            let cpu_seconds = deadline.into().map(|deadline| {
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_secs()
-                    .saturating_add(1)
-                    .saturating_mul(u64::try_from(parallelism).unwrap_or(1))
-                    .saturating_add(10)
-            });
             let sandbox = SandboxLimits {
                 address_space: limits.address_space,
-                cpu_seconds,
+                cpu_seconds: Some(limit.into().cpu_seconds()),
                 open_files: limits.open_files,
             };
             launcher.command(&sandbox, huge_pages, program, args)
@@ -1503,7 +1531,7 @@ impl<S: Sink> Process<S> {
                     queue.frames.push_back(chunk);
                     break Ok(());
                 }
-                let remaining = self.limit.left(&queue);
+                let remaining = self.limit.left(&mut queue);
                 if remaining.is_zero() {
                     break Err(self.limit.error(self.name));
                 }
@@ -1748,6 +1776,10 @@ fn keep(mut child: Child, limit: Limit, orders: &Receiver<()>, shared: &Shared) 
     loop {
         let remaining = shared.left(limit);
         if remaining.is_zero() {
+            if matches!(limit, Limit::Stall(_)) {
+                // What the kill empties is not taken.
+                shared.stop();
+            }
             break;
         }
         match orders.recv_timeout(remaining.min(EXIT_POLL)) {
@@ -1973,6 +2005,7 @@ fn write_watched(stdin: ChildStdin, shared: &Shared) {
     {
         std::thread::sleep(DRAIN_POLL);
     }
+    shared.fed();
     #[cfg(unix)]
     if let Ok(mut input) = shared.input.lock() {
         *input = None;
@@ -2073,6 +2106,23 @@ mod tests {
             let n = rest.len().min(out.len());
             out.get_mut(..n)?.copy_from_slice(rest.get(..n)?);
             Some(n)
+        }
+    }
+
+    #[test]
+    fn time_in_which_the_process_did_not_run_does_not_count() {
+        let ago = |seconds| Instant::now().checked_sub(Duration::from_secs(seconds));
+        for (moved, looked, spent) in [(7, 5, 2), (7, 0, 7), (5, 5, 0)] {
+            let mut queue = Queue {
+                writing: true,
+                moved: ago(moved),
+                looked: ago(looked),
+                ..Queue::default()
+            };
+            for _ in 0..2 {
+                let left = Limit::Stall(Duration::from_secs(100)).left(&mut queue);
+                assert_eq!(left.as_secs_f64().round(), f64::from(100 - spent));
+            }
         }
     }
 

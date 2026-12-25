@@ -59,6 +59,7 @@ impl LiveMp3 {
         probe_encoder(program, launcher, Instant::now() + patience, "libmp3lame")?;
         let sent = Arc::new(AtomicU64::new(0));
         let unwritten = Arc::new(OnceLock::new());
+        let limit = Limit::Stall(patience);
         let process = Process::spawn(
             "the MP3 encoder",
             "sample blocks",
@@ -68,10 +69,10 @@ impl LiveMp3 {
                 HugePages::Kept,
                 launcher,
                 &EncoderLimits::new(AAC_ENCODER_MEMORY),
-                None,
+                limit,
             ),
             program,
-            Limit::Stall(patience),
+            limit,
             Frames {
                 reader: mp3::FrameReader::new(
                     rate,
@@ -285,6 +286,26 @@ mod tests {
     }
 
     #[test]
+    fn the_last_bytes_the_encoder_takes_count() {
+        let out = Kept::default();
+        let (dir, mp3, mut encode) = encode(
+            "last-bytes",
+            "sleep 2.4; dd bs=65536 count=1 >/dev/null 2>&1; sleep 1.4\n\
+             cat >/dev/null; cat \"$out\"",
+            3,
+            Box::new(out.clone()),
+        );
+        encode.write(&FRAME).unwrap();
+        std::thread::sleep(PATIENCE / 2);
+        encode.write(&FRAME).unwrap();
+        let start = Instant::now();
+        encode.finish().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(start.elapsed() > PATIENCE);
+        assert_eq!(*out.0.lock().unwrap(), mp3);
+    }
+
+    #[test]
     fn a_stopped_encoder_is_known_without_more_input() {
         for (name, body, expected) in [
             ("stopped-stall", "exec sleep 60", "took no input"),
@@ -305,6 +326,24 @@ mod tests {
             std::fs::remove_dir_all(dir).unwrap();
             assert!(error.contains(expected), "{name}: {error}");
         }
+    }
+
+    #[test]
+    fn output_counts_as_progress() {
+        let out = Kept::default();
+        let (dir, mp3, mut encode) = encode(
+            "slow-output",
+            "cat >/dev/null; for i in 1 2 3 4; do sleep 1.2; head -c 50; done <\"$out\"\n\
+             tail -c +201 \"$out\"",
+            2,
+            Box::new(out.clone()),
+        );
+        let start = Instant::now();
+        encode.write(&FRAME).unwrap();
+        encode.finish().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(start.elapsed() > PATIENCE * 2);
+        assert_eq!(*out.0.lock().unwrap(), mp3);
     }
 
     /// A reader of the output that waits before it takes the first bytes.

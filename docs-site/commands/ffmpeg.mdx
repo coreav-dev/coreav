@@ -154,7 +154,7 @@ Raw 16-bit PCM on standard input can go to MP3 on standard output. Each frame is
 produce-speech | coreav ffmpeg -f s16le -ar 24000 -ac 1 -i pipe:0 -c:a libmp3lame -b:a 64k -f mp3 -
 ```
 
-The output has the bytes that FFmpeg writes: ID3v2.4 metadata and MP3 frames, without the Xing/Info frame of an MP3 file. The rates, `-b:a` and `-q:a` are those of [MP3 output](#mp3-output), and there is no limit on how long the input lasts or pauses. The encoder is stopped with an error when it makes no progress for an hour while it has input to encode. An output `-ar` or `-ac` may only repeat the input's. `-map`, `-t`, `-ss`, and MP3 from this input to a file go to `ffmpeg`, which then gets the whole input: CoreAV decides before it reads any of it.
+The output has the bytes that FFmpeg writes: ID3v2.4 metadata and MP3 frames, without the Xing/Info frame of an MP3 file. The rates, `-b:a` and `-q:a` are those of [MP3 output](#mp3-output), and the input may pause for any time. The encoder is stopped with an error when it makes no progress for an hour while it has input to encode, or after 24 hours of processor time, which is about 100 days of 48 kHz stereo on an Apple M5 Pro. An output `-ar` or `-ac` may only repeat the input's. `-map`, `-t`, `-ss`, and MP3 from this input to a file go to `ffmpeg`, which then gets the whole input: CoreAV decides before it reads any of it.
 
 ### Several outputs
 
