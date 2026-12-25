@@ -84,7 +84,10 @@ of the time of the code before it on 24 inputs with one thread; with it, 0.944.
 
 The same CPUs also get a second build of the whole coefficient parser. It is
 the same safe source, inlined into one function that is compiled with BMI1,
-BMI2, LZCNT, MOVBE and POPCNT. The `Cabac` engine looks for these features once
+BMI2, LZCNT, MOVBE and POPCNT. `decision_run` is the exception: it stays a
+separate function, built for every x86-64 CPU around the same assembly. Building
+it for the newer CPUs too changed nothing (0.999 of the time), and inlining it
+was slower (1.005). The `Cabac` engine looks for these features once
 when it is created, and `residual::decode` chooses the build for each block.
 Other syntax elements use the portable code: assembly there gained 0.2%, which
 does not pay for a second path.
