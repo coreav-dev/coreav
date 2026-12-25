@@ -238,6 +238,21 @@ fn bytes(samples: [usize; 3], size: usize) -> Result<usize> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_picture_counts_every_byte_of_its_samples() -> Result<()> {
+        for (depth, expected) in [(8, 384), (10, 768)] {
+            let size = sample_size(depth);
+            let depth = BitDepth::new(depth as u8)?;
+            let mut memory = Memory::new(0, expected)?;
+            let planes = Planes::allocate(&mut memory, [256, 64, 64], size)?;
+            assert_eq!(planes.bytes()?, expected);
+            assert_eq!(ReferencePlanes::checked(planes, depth)?.bytes()?, expected);
+            let mut memory = Memory::new(0, expected - 1)?;
+            assert!(Planes::allocate(&mut memory, [256, 64, 64], size).is_err());
+        }
+        Ok(())
+    }
+
     impl Clone for Planes {
         fn clone(&self) -> Self {
             match self {
