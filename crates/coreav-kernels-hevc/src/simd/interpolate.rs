@@ -110,6 +110,7 @@ impl Avx2 {
     }
 
     /// Filters source samples that fit `depth`.
+    #[inline(always)]
     pub(crate) fn interpolate_block<S: Sample>(
         self,
         source: Source<'_, S>,

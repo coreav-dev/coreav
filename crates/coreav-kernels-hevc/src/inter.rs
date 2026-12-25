@@ -291,6 +291,7 @@ pub fn interpolate_inter_scalar<S: Sample>(
 /// `predict_uni`, including every rejection. `predictor` must hold the output's
 /// width times height values and `rows` at least 512; both may be overwritten.
 /// Output padding and outputs on rejected inputs are unchanged.
+#[inline(always)]
 pub fn predict_inter_uni<S: Sample>(
     config: InterPrediction,
     reference: RefPlane<'_, S>,
@@ -586,6 +587,7 @@ fn interpolate<S: Sample>(
     )
 }
 
+#[inline(always)]
 fn interpolate_into<S: Sample>(
     config: InterPrediction,
     reference: RefPlane<'_, S>,

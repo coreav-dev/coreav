@@ -241,7 +241,7 @@ fn bypass_bits(cabac: &mut impl Bins, width: u32) -> Result<u32> {
 }
 
 /// Passes each longest run of cells in `0..count` whose bits in `available` are equal.
-#[inline]
+#[inline(always)]
 fn for_runs(
     count: usize,
     available: u64,
@@ -1000,6 +1000,7 @@ impl Walker<'_, '_, '_> {
     }
 
     /// Rows of the cells that cover a non-empty luma rectangle on the 4x4 grid.
+    #[inline(always)]
     pub(super) fn cells_mut(
         &mut self,
         [x, y]: [usize; 2],
@@ -1029,6 +1030,7 @@ impl Walker<'_, '_, '_> {
         Ok(())
     }
 
+    #[inline(always)]
     pub(super) fn neighbour(&self, x: Option<usize>, y: Option<usize>) -> Result<Option<&Cell>> {
         let (Some(x), Some(y)) = (x, y) else {
             return Ok(None);
@@ -1209,6 +1211,7 @@ impl Walker<'_, '_, '_> {
         Ok(IntraMode::new(mode)?)
     }
 
+    #[inline(never)]
     fn coding_unit(&mut self, cabac: &mut Cabac<'_, '_>, area: Area, depth: u8) -> Result<()> {
         self.begin_qp_group(area)?;
         self.frame.stats.coding_units += 1;
@@ -1303,6 +1306,7 @@ impl Walker<'_, '_, '_> {
         )
     }
 
+    #[inline(always)]
     fn inter_coding_unit(
         &mut self,
         cabac: &mut Cabac<'_, '_>,
@@ -1801,6 +1805,7 @@ impl Walker<'_, '_, '_> {
 
     /// Records that the components in `mask` of a block are reconstructed. A block that is a
     /// luma transform block also records its edges and whether it has coefficients.
+    #[inline(always)]
     fn mark_cells(&mut self, area: Area, mask: u8, transform: bool, coded: bool) -> Result<()> {
         let side = area.side();
         let slice = self.slice;

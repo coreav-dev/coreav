@@ -179,7 +179,7 @@ impl<'a> SampleRows<'a> {
 
     /// Returns the samples of row `y` from column `x` on, and those of the rows below it in
     /// the same storage.
-    #[inline]
+    #[inline(always)]
     pub(super) fn samples<S: Stored>(
         self,
         planes: &'a [Vec<S>; 3],

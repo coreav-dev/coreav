@@ -45,6 +45,7 @@ impl Partition {
         }
     }
 
+    #[inline(always)]
     pub(super) fn units(self, area: syntax::Area) -> Result<([Pu; 4], usize)> {
         if !(3..=6).contains(&area.log2) {
             return Err(Error::InvalidData("inter_cu_size"));
@@ -281,6 +282,7 @@ impl<'i> Lists<'i> {
     }
 
     /// Looks up the picture of a catalog entry, once per entry.
+    #[inline(always)]
     fn picture(
         &self,
         entry: u8,
@@ -307,6 +309,7 @@ impl<'i> Lists<'i> {
         }))
     }
 
+    #[inline(always)]
     fn validate(&self, motion: Motion) -> Result<()> {
         for (list, value) in motion.lists().into_iter().enumerate() {
             if let Some(value) = value {
@@ -321,6 +324,7 @@ impl<'i> Lists<'i> {
 
 const ZERO: MotionVector = MotionVector { x: 0, y: 0 };
 
+#[inline(always)]
 fn state<'w, 'i>(
     walker: &'w syntax::Walker<'_, 'i, '_>,
 ) -> Result<(&'w ReferenceState, &'i InterSlice, &'w Lists<'i>)> {
@@ -367,6 +371,7 @@ fn follows(a: [usize; 2], b: [usize; 2], ctb_log2: u32, min_log2: u32) -> bool {
     if x > y && x ^ y > y { ax > bx } else { ay > by }
 }
 
+#[inline(always)]
 fn spatial(
     walker: &syntax::Walker<'_, '_, '_>,
     pu: Pu,
@@ -1138,6 +1143,7 @@ pub(super) fn predict(
 
 /// Predicts the samples of a prediction unit. Returns whether a weight or offset applied that
 /// is not the default.
+#[inline(always)]
 fn predict_samples<S: Stored>(
     walker: &mut syntax::Walker<'_, '_, '_>,
     pu: Pu,

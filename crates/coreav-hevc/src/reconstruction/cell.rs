@@ -207,7 +207,7 @@ impl Cell {
         self.set(MODE, mode.map_or(0, |mode| u64::from(mode.number()) + 1));
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn set_motion(&mut self, motion: Option<Motion>) {
         let lists = motion.map_or([None; 2], Motion::lists);
         let (mut used, mut references) = (0, 0);

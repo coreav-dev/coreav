@@ -19,6 +19,7 @@ fn nearby(first: MotionReference, second: MotionReference) -> bool {
         && (i32::from(first.vector.y) - i32::from(second.vector.y)).abs() < 4
 }
 
+#[inline(always)]
 fn strength(
     p: Cell,
     q: Cell,

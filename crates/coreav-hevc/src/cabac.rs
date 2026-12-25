@@ -267,6 +267,7 @@ impl<'a, 'b> Cabac<'a, 'b> {
         }
     }
 
+    #[inline(always)]
     pub(crate) fn decision(&mut self, context: &mut Context) -> Result<bool> {
         self.decide(Portable, context)
     }

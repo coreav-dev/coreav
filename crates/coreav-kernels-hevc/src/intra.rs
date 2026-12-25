@@ -183,7 +183,7 @@ impl IntraReferences {
     ///
     /// [`Error::Buffer`] if a slice is shorter than its counts need, or a count is above the
     /// block's side.
-    #[inline]
+    #[inline(always)]
     pub fn surround<S: Sample>(
         &mut self,
         size: crate::BlockSize,
