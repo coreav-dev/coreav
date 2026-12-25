@@ -2512,9 +2512,33 @@ jobs:
           PYTHONDONTWRITEBYTECODE: '1'
         run: |
           set -o pipefail
+          # A program's counts depend on the path it starts from, so the base
+          # is counted at the head's paths (docs/design/benchmarks.md, "One
+          # path for both sides"). The head's binaries are unlinked, not
+          # overwritten: cargo hard-links them into its deps directories.
+          shipped=target/dist/coreav
+          decoder=target/decoder/dist/coreav
+          heads=("$shipped")
+          if [ -e "$decoder" ]; then heads+=("$decoder"); fi
+          sha256sum "${heads[@]}" > "$RUNNER_TEMP/head.sha256"
+          for path in "${heads[@]}"; do ln "$path" "$path.head"; done
+          restore() {
+            rm -f "$shipped" "$decoder" || true
+            for path in "${heads[@]}"; do mv -f "$path.head" "$path" || true; done
+            sha256sum --check "$RUNNER_TEMP/head.sha256" || exit 1
+          }
+          trap restore EXIT
+          rm -f "$shipped" "$decoder"
+          cp "$RUNNER_TEMP/coreav-base" "$shipped"
+          base_decoder=()
+          if [ -n "${BASE_DECODER:-}" ]; then
+            mkdir -p "${decoder%/*}"
+            cp "$RUNNER_TEMP/coreav-base-decoder" "$decoder"
+            base_decoder=(--decoder-coreav "$GITHUB_WORKSPACE/$decoder")
+          fi
           {
             echo "### Base commit (${BASE::12})"
-            python3 -I scripts/bench_guard.py --coreav "$RUNNER_TEMP/coreav-base" $BASE_DECODER \
+            python3 -I scripts/bench_guard.py --coreav "$shipped" "${base_decoder[@]}" \
               --fixtures "$RUNNER_TEMP/fixtures" --report-only --write "$RUNNER_TEMP/base.json" \
               --profile-dir "$RUNNER_TEMP/guard-profiles/base"
             if ! git diff --quiet "$BASE" HEAD -- bench/guard/baseline.json; then
@@ -2559,7 +2583,14 @@ jobs:
         run: |
           for side in base head; do
             binary=target/dist/coreav
-            if [ "$side" = base ]; then binary="$RUNNER_TEMP/coreav-base"; fi
+            if [ "$side" = base ]; then
+              binary="$RUNNER_TEMP/coreav-base"
+            elif ! sha256sum --check "$RUNNER_TEMP/head.sha256"; then
+              # The base's count can end, by SIGKILL too, with the base's
+              # binary still at the head's path.
+              echo "The head's binaries are not back as built; the head is not run."
+              continue
+            fi
             if [ ! -x "$binary" ]; then continue; fi
             profile="$RUNNER_TEMP/startup-$side.callgrind"
             valgrind --tool=callgrind --callgrind-out-file="$profile" "$binary" --version > /dev/null
