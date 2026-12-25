@@ -136,8 +136,8 @@ pub(super) fn clock(tick: Option<(u32, u32)>) -> (u64, u64) {
 }
 
 /// Whether the rules of [`shown`] are known to hold for these times: three are
-/// evenly spaced, give or take a tick, and none is half a second or more before the last one, or,
-/// where they have no common step, that much later than the least gap.
+/// evenly spaced, give or take a tick, and none is before the last one, or, where
+/// they have no common step, half a second or more later than the least gap.
 pub(super) fn settled(times: &[Option<i64>]) -> bool {
     let known: Vec<i64> = times.iter().flatten().copied().collect();
     let gaps: Vec<i64> = (known.windows(2))
@@ -146,14 +146,13 @@ pub(super) fn settled(times: &[Option<i64>]) -> bool {
     let least = gaps.iter().copied().filter(|gap| *gap > 0).min();
     let late = |gap: &i64| *gap >= least.unwrap_or(0) + JUMP;
     !matches!(*gaps, [a, b] if a.abs_diff(b) > 1)
-        && gaps.iter().all(|gap| *gap > -JUMP)
+        && known.is_sorted()
         && (common_step(&known).is_some() || !gaps.iter().any(late))
 }
 
-/// Whether `times`, in the order of the pictures, keep to `rate`: they never
-/// go back, and their mean step is that of the rate, give or take a tick. A
-/// repeated time counts once.
-/// Three times or fewer keep to none, nor do any to one of [`TOO_FAST`].
+/// Whether [`settled`] `times` keep to `rate`: their mean step is that of the
+/// rate, give or take a tick. A repeated time counts once. Three times or fewer
+/// keep to none, nor do any to one of [`TOO_FAST`].
 pub(super) fn keeps(times: &[Option<i64>], (num, den): (u64, u64)) -> bool {
     let mut known: Vec<i64> = times.iter().flatten().copied().collect();
     known.dedup();
@@ -162,7 +161,7 @@ pub(super) fn keeps(times: &[Option<i64>], (num, den): (u64, u64)) -> bool {
     };
     let (num, den, steps) = (u128::from(num), u128::from(den), known.len() as u128 - 1);
     let shown = u128::from(last.abs_diff(*first)) * num;
-    known.is_sorted() && shown.abs_diff(steps * u128::from(TIMESCALE) * den) <= steps * num
+    shown.abs_diff(steps * u128::from(TIMESCALE) * den) <= steps * num
 }
 
 /// `r_frame_rate`: the common step of the times, or else the standard rate

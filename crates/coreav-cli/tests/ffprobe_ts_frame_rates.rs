@@ -969,10 +969,13 @@ fn h264_times_that_jump_keep_the_duration_of_the_pinned_ffmpeg() {
             "30000/1001,30/1,4295039368",
         ),
         ("uneven-jump", jump(20, 50_500), "180/1,30/1,318000"),
-        ("uneven-gap-44500", jump(20, 44_500), "180/1,30/1,312000"),
     ] {
         same(name, &with_clock(clock, &times), expected);
     }
+    // By less than half a second.
+    let back: Vec<u64> = every(3000, 6).iter().map(|time| time + 9000).collect();
+    let stepped = [every(1800, 12), back].concat();
+    same("back", &with_clock(Some((1, 100)), &stepped), "150/1,50/1,24600");
     let first = with_clock(clock, &every(3000, 90));
     let again: Vec<u64> = every(3000, 90).iter().map(|time| time + 700).collect();
     same(

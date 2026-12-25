@@ -2310,7 +2310,7 @@ on crafted files and the development set:
     The average then can miss (5 of 120 files joined from streams of 2 to 20
     seconds).
 - Where that leaves no picture, `avg_frame_rate` is the `r_frame_rate` if four
-  pictures or more state different times that never go back and whose mean step
+  pictures or more state different times that never go back, and their mean step
   is within one tick of that rate's, so that times rounded to a millisecond keep
   it; and 0/0 otherwise. It is 0/0 for rates of 1,000 a second or more (streams
   crafted with 2,500 patterns of times).
@@ -2325,11 +2325,12 @@ on crafted files and the development set:
   no clock or its ticks are shorter than 1/90000 second. 2^31 units in a tick
   count as no clock. (3,400 patterns of times; in 1 of 100 `ffprobe` states
   another rate, by a rule that was not found.)
-- Those rules are not known to hold where a time is half a second or more before
-  the last one, where one comes half a second or more later than the least gap
-  and there is no common step, and for three times whose two
-  gaps differ by more than a tick. There the
-  `r_frame_rate` is that of the first 64 pictures, as for other codecs.
+- Those rules are not known to hold where a time is before the last one, where one
+  comes half a second or more later than the least gap and there is no common
+  step, and for three times whose two gaps differ by more than a tick. There the
+  `r_frame_rate` is that of the first 64 pictures, as for other codecs. Of 800
+  streams crafted with a step back, that made none worse, where the common step
+  of all times made 48 durations worse and 157 right.
 - Rejected for both rates: the closest common rate to the mean step, which
   gave no rate for uneven times; the clock of the first picture for the whole
   stream, which gave wrong averages and packet durations after a change of
