@@ -1,6 +1,7 @@
-use super::{Memory, plane::ReferencePlane};
+use super::{Memory, RetainedPicture, plane::ReferencePlane};
 use crate::{Error, Result};
 use coreav_kernels_hevc::{BitDepth, Sample};
+use std::sync::Arc;
 
 /// Buffers that a picture holds in the sample type of its bit depth.
 pub(crate) trait Buffers {
@@ -120,6 +121,18 @@ impl Buffers for ReferenceComponents {
 
 pub(crate) type ReferencePlanes = Storage<ReferenceComponents>;
 
+impl RetainedPicture {
+    /// The samples of a picture held in bytes, to keep without copying them.
+    pub(crate) fn share(&self) -> Option<[Arc<Vec<u8>>; 3]> {
+        self.planes.share()
+    }
+
+    /// Whether nothing else refers to the samples.
+    pub(super) fn is_unshared(&mut self) -> bool {
+        self.planes.is_unshared()
+    }
+}
+
 /// Borrowed Y, Cb and Cr samples.
 pub(crate) struct Borrowed<'a>(core::marker::PhantomData<&'a ()>);
 
@@ -216,6 +229,17 @@ impl ReferencePlanes {
             S::store(planes.map(|plane| ReferencePlane::unchecked(plane, depth)))
         }
         with_buffers!(planes, planes => wrap(planes, depth))
+    }
+
+    pub(super) fn share(&self) -> Option<[Arc<Vec<u8>>; 3]> {
+        match self {
+            Self::Bytes(planes) => Some(planes.each_ref().map(ReferencePlane::share)),
+            Self::Words(_) => None,
+        }
+    }
+
+    pub(super) fn is_unshared(&mut self) -> bool {
+        with_buffers!(self, planes => planes.iter_mut().all(ReferencePlane::is_unshared))
     }
 
     pub(super) fn into_samples(self) -> Planes {

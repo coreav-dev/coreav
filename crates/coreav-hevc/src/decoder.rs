@@ -106,6 +106,27 @@ pub struct DecodedPicture<'a> {
     pub stats: IntraStats,
     /// Effective inter prediction and boundary-strength work.
     pub inter: InterStats,
+    #[doc(hidden)]
+    pub owner: SampleOwner<'a>,
+}
+
+/// The decoder's hold on the samples of a [`DecodedPicture`].
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct SampleOwner<'a>(pub(crate) &'a crate::reconstruction::RetainedPicture);
+
+impl SampleOwner<'_> {
+    /// Whole Y, Cb and Cr planes of a picture held in bytes. They never change while a clone
+    /// exists.
+    pub fn share(&self) -> Option<[std::sync::Arc<Vec<u8>>; 3]> {
+        self.0.share()
+    }
+}
+
+impl core::fmt::Debug for SampleOwner<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("SampleOwner")
+    }
 }
 
 /// A callback-scoped reservation in the decoder's combined live-memory account.
@@ -134,6 +155,15 @@ impl OutputMemory<'_> {
         memory.charge(reserved)?;
         *self.reserved = reserved;
         Ok(())
+    }
+
+    /// Whether `bytes` more would fit beside everything charged now.
+    #[doc(hidden)]
+    pub fn fits(&self, bytes: usize) -> bool {
+        self.codec_bytes
+            .checked_add(*self.reserved)
+            .and_then(|used| used.checked_add(bytes))
+            .is_some_and(|used| used <= self.limit)
     }
 
     /// Releases external capacity after it is freed or transferred to the caller.
@@ -1419,6 +1449,7 @@ impl<F: Delivery> PictureObserver for Observer<'_, F> {
                 planes: picture.planes,
                 stats: picture.stats,
                 inter: samples.inter_stats(),
+                owner: SampleOwner(samples),
             },
             &mut memory,
         )?;
