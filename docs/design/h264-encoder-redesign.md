@@ -528,6 +528,43 @@ Streams and reconstructions equal main in all 40 cells at both IDR intervals. Wa
 
 Computing the offset and vector rate of each column and row once per ring was also measured. With it the search change alone took 0.944 of main's instructions instead of 0.940, so it is not built.
 
+### Intra limit beside inter
+
+Each P and B macroblock coded one intra candidate beside its inter candidates, unless the best inter cost was already below the least cost of intra syntax. An intra candidate far behind in SATD rarely wins, so it is now coded only up to a limit on the SATD of its best 16x16 mode:
+
+- In B, three times the rank (SATD and vector rate) of the best inter candidate.
+- In P, four times, and only when the best candidate so far codes no chroma. The rank measures luma alone, and intra can still win on chroma, so a candidate with coded chroma sets no limit.
+- Chroma modes are ranked only for an intra candidate within the limit.
+
+I pictures, and macroblocks without an admitted inter candidate, are decided as before.
+
+Wall time of the reference driver and instructions at one thread, [92429f26](https://github.com/coreav-dev/coreav/commit/92429f26ac5c21081e908d3bc57a58fbb153cd6e) against main at `fa522aa9e`, as the mean over the ten timing cells of the ratio of medians:
+
+| IDR interval | Host | One thread | Default threads | Instructions |
+|---:|---|---:|---:|---:|
+| 250 | AMD EPYC 9V45 | 0.970 | 0.983 | 0.976 |
+| 32 | AMD EPYC 9V74 | 0.977 | 0.980 | 0.977 |
+
+D and E save 4% of instructions, C 2%, A 1% and B none.
+
+BD-rate against main at QP 22, 28, 34 and 40, percent, Y / U / V:
+
+| IDR interval | A | B | C | D | E | Weighted mean |
+|---:|---|---|---|---|---|---:|
+| 250 | +0.15 / +0.20 / +0.23 | 0.00 / 0.00 / 0.00 | +0.06 / −0.01 / +0.05 | −0.02 / +0.01 / +0.10 | +0.36 / −0.16 / +0.44 | +0.11 |
+| 32 | +0.15 / +0.18 / +0.12 | 0.00 / 0.00 / 0.00 | +0.04 / +0.02 / +0.02 | 0.00 / 0.00 / +0.04 | +0.19 / +0.41 / −0.03 | +0.08 |
+
+At other QPs some planes of E lose more than 0.5%. At QP 20, 26, 32 and 38 these are V +1.13 and U +0.54 at an interval of 250, and V +1.06 at 32. At QP 24, 30, 36 and 42 they are U +1.11, V +0.78 and Y +0.67 at 250, and U +0.81 at 32. The weighted mean of the five inputs is at most +0.21 in every set.
+
+Other limits measured in the same way, weighted mean at an interval of 250:
+
+| Limit | BD-rate | Planes over +0.5% |
+|---|---:|---|
+| Twice the rank in P and B | +0.69 | A and E in every plane, D V |
+| Three times in P and B | +0.33 | U and V of A, D and E |
+| Three times in P without coded chroma, three in B | +0.19 | none, but E U at an interval of 32 |
+| Three times in B only | +0.02 | none; saves 1.6% of instructions |
+
 ### Multiple reference pictures
 
 A P picture predicts each macroblock partition from any of up to four reference pictures, the first part of step 12.
