@@ -70,3 +70,8 @@ The output of a block is usually not in the cache either, because it belongs to 
 
 Combination validates every predictor against the internal range first, as before, and then weights, rounds, offsets and clips eight samples per vector with the same `i32` formula as the scalar code, which now goes through one shared per-sample function. The uni-prediction form adds the rounding term before the shift and the offset after it; the bi-prediction form adds both offsets and the rounding term before the shift. Clipping to the sample range happens before packing to the sample type.
 
+## Tried and not merged
+
+- **Filtering 8-bit samples as bytes** (`rejected/hevc-byte-interpolation`). The kernel multiplied and added pairs of bytes instead of widening every sample to 16 bits first. On the 24 benchmark inputs with one thread, paired runs with three code layouts took 0.993, 0.989 and 0.988 of the time of the code before it, but two runs of the full comparison took 0.999 and 0.996 (0.999 and 0.996 with default threads). That did not justify about 160 more lines in the unsafe module.
+- **Copying whole-sample blocks row by row without the column kernels.** It gained nothing on top of the byte filters (0.989 with it and 0.988 without it, in two pooled runs).
+- **Fewer prefetches.** On top of the byte filters, leaving out the output prefetch took 1.009 of the time and leaving out both took 1.009, and input d04 became 8 to 11% slower. Prefetching the chroma references before the luma filter took about 3.5% longer.

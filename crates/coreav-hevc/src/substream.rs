@@ -39,45 +39,109 @@ pub(crate) fn ranges(
     result
         .try_reserve_exact(count)
         .map_err(|_| Error::Limit("substream_allocation"))?;
-    let mut lengths = subset_lengths.iter().copied();
-    let mut remaining = lengths.next();
-    let mut rbsp_pos = 0;
+    let mut escapes = nal::Escapes::new(payload);
+    let mut raw = rbsp_header_bytes;
+    loop {
+        let header = escapes.unescaped(raw)?;
+        if header == rbsp_header_bytes {
+            break;
+        }
+        raw += rbsp_header_bytes - header;
+    }
     let mut start = rbsp_header_bytes;
-    let mut in_data = rbsp_header_bytes == 0;
-    for byte in nal::Unescape::new(payload) {
-        if byte?.is_some() {
-            rbsp_pos += 1;
+    let lengths = subset_lengths.iter().map(|&length| Some(length as usize));
+    for length in lengths.chain([None]) {
+        let end = length.map_or(payload.len().max(raw), |length| raw + length);
+        let inside = escapes.unescaped(end)?;
+        if end > payload.len() {
+            return Err(Error::InvalidData("entry_point_offsets"));
         }
-        if in_data {
-            if let Some(left) = remaining.as_mut() {
-                *left -= 1;
-                if *left == 0 {
-                    if start == rbsp_pos {
-                        return Err(Error::InvalidData("empty_substream"));
-                    }
-                    result.push(start..rbsp_pos);
-                    start = rbsp_pos;
-                    remaining = lengths.next();
-                }
-            }
-        } else if rbsp_pos == rbsp_header_bytes {
-            in_data = true;
+        if inside == start {
+            return Err(Error::InvalidData("empty_substream"));
         }
+        result.push(start..inside);
+        (start, raw) = (inside, end);
     }
-    if !in_data || remaining.is_some() {
-        return Err(Error::InvalidData("entry_point_offsets"));
-    }
-    if start == rbsp_pos {
-        return Err(Error::InvalidData("empty_substream"));
-    }
-    result.push(start..rbsp_pos);
     Ok(result)
 }
 
 #[cfg(test)]
 mod tests {
     use super::ranges;
-    use crate::{Error, Limits, nal};
+    use crate::{Error, Limits, Result, nal};
+    use core::ops::Range;
+
+    /// Counts every payload byte in turn.
+    fn serial_ranges(
+        payload: &[u8],
+        rbsp_header_bytes: usize,
+        subset_lengths: &[u64],
+    ) -> Result<Vec<Range<usize>>> {
+        let mut result = Vec::new();
+        let mut lengths = subset_lengths.iter().copied();
+        let mut remaining = lengths.next();
+        let mut rbsp_pos = 0;
+        let mut start = rbsp_header_bytes;
+        let mut in_data = rbsp_header_bytes == 0;
+        for byte in nal::Unescape::new(payload) {
+            if byte?.is_some() {
+                rbsp_pos += 1;
+            }
+            if in_data {
+                if let Some(left) = remaining.as_mut() {
+                    *left -= 1;
+                    if *left == 0 {
+                        if start == rbsp_pos {
+                            return Err(Error::InvalidData("empty_substream"));
+                        }
+                        result.push(start..rbsp_pos);
+                        start = rbsp_pos;
+                        remaining = lengths.next();
+                    }
+                }
+            } else if rbsp_pos == rbsp_header_bytes {
+                in_data = true;
+            }
+        }
+        if !in_data || remaining.is_some() {
+            return Err(Error::InvalidData("entry_point_offsets"));
+        }
+        if start == rbsp_pos {
+            return Err(Error::InvalidData("empty_substream"));
+        }
+        result.push(start..rbsp_pos);
+        Ok(result)
+    }
+
+    #[test]
+    fn ranges_match_counting_every_byte() {
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut seen = std::collections::BTreeMap::new();
+        for case in 0..300_000 {
+            let data = nal::tests::zero_heavy(&mut state, 1 + case % 60);
+            let mut numbers = nal::tests::zero_heavy(&mut state, 6).into_iter();
+            let mut below = |limit: usize| usize::from(numbers.next().unwrap()) % limit;
+            let header = below(12);
+            let lengths: Vec<u64> = (0..below(5)).map(|_| 1 + below(20) as u64).collect();
+            let total: u64 = lengths.iter().sum();
+            if header >= data.len() || total as usize >= data.len() {
+                continue;
+            }
+            let mut nal = vec![2, 1];
+            nal.extend_from_slice(&data);
+            let expected = serial_ranges(&data, header, &lengths);
+            let context = format!("{data:?} {header} {lengths:?}");
+            assert_eq!(ranges(&nal, header, &lengths, 8), expected, "{context}");
+            let kind = expected
+                .map(|found| found.len())
+                .map_err(|error| error.to_string());
+            *seen.entry(kind).or_insert(0) += 1;
+        }
+        assert!(
+            seen.len() >= 8 && seen.values().all(|&count| count > 100),
+            "{seen:?}"
+        );
+    }
 
     #[test]
     fn no_entry_points_returns_the_remaining_rbsp() {
