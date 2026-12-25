@@ -1455,6 +1455,11 @@ too. An encoded output then has no padding in it that was the source's.
   end but inside its samples, and an Opus file can be declared shorter than
   its pre-skip. To end the packet would leave no audio, so it stays whole, as
   in FFmpeg.
+- **An edit that runs past the media.** The media ends where its sample
+  durations do (8.6.1.2), so an edit presents nothing after that, wherever it
+  starts. FFmpeg does the same when the edit starts in about the first second of
+  the media. When it starts later, FFmpeg goes on to the end of the last packet
+  or of the edit, up to a packet more.
 - **Coarse timescales.** When the media timescale cannot state a whole packet
   (1,024 samples at 48 kHz in milliseconds), a last duration less than a tick
   short of one is taken as a whole packet, rounded. A shorter one counts from
