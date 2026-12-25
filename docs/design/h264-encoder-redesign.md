@@ -570,7 +570,7 @@ The five inputs hold no fade, so generated clips of 320x192 and 40 pictures cove
 | Motion in chroma alone, 20 clips | 0.00 | 0.00 |
 | Typed text, 5 clips | +0.25 | +0.24 |
 
-Slow and small fades change the mean by less than half a level between reference pictures. A threshold of 3/8 of a level has no loss on them, but keeps only 0.9% of the time at the default thread count, against 1.3% for half a level (mean of three hosts).
+Slow and small fades change the mean by less than half a level between reference pictures. A threshold of 3/8 of a level has no loss on these slow fades. On small ones it has none in this table, but over 25 seeds they still lose up to 5.5%. It keeps only 0.9% of the time at the default thread count, against 1.3% for half a level (mean of three hosts).
 
 Other limits, measured before the rules for brightness and for chroma in B, weighted mean at an interval of 250:
 
@@ -636,6 +636,81 @@ This design in the other conditions, where the longer clips hold 300 pictures (6
 | 32 | longer | −5.26 | −6.95 | −9.31 | −4.34 | −1.38 | −5.45 |
 
 The V plane of A does not follow the others. It is nearly flat and codes at 53 to 64 dB, where its PSNR does not fall steadily with QP: main gives 53.3 dB at QP 28 and 56.9 dB at QP 34. At QP 22, 28, 34 and 40 its BD-rate is +12.2% at an interval of 250 with 60 pictures and +26.2% at 32 with 300, and it is a gain in the other two conditions. Over nine sets of QPs, shifted by up to 8, the first figure runs from −35% to +74% and the one at 250 with the longer clip from −27% to +81%; unrelated changes run from −26% to +43% and from −48% to +37% there. The medians are −2.7%, +0.7%, −1.0% and +10.8%, for 250 and then 32, each with 60 pictures and then the longer clip. Its PSNR averaged over equal bitrates rises slightly in all four conditions. The V plane of B, over the same nine sets of QPs, has a median of +0.6% on 60 pictures and gains on 300.
+
+### Higher rates for intra 4x4 and in fades
+
+The lighter rates of the section above cost bits in fades, which the five inputs do not contain. Two of those rates are higher again where the estimate leaves something out:
+
+- An intra 4x4 macroblock in a P or B picture competes with intra 16x16 on SATD plus its mode bits, and the coefficients that both still have to code are not counted. With light mode bits 4x4 won macroblocks that cost more to code. Its mode bits now count four times in that comparison. The choice among the nine modes of a block keeps the light rate: a heavier one there loses 1.5% on the U plane of C.
+- In a fade, a vector to a brighter or darker place hides a part of the change of level. It costs bits, and the blocks around it predict their own vectors from it. Motion bits now count three times in the pictures coded together when, in their P picture, the change of brightness found for the [intra limit](#intra-limit-beside-inter) also makes up at least half of the SAD left after motion, and the P picture before changed its brightness the same way.
+- The half of the SAD matters: moving and noisy video also passes the half-level check. With that check alone, E loses 1.7% in Y and D 0.7%.
+- The direction matters too: after a flash the brightness returns, and the vectors that the heavier rate gives up are needed for the motion. Without this condition, pans with a flash every 3 to 12 pictures lose 6.8% on average and up to 23.5%. The first P picture of a fade therefore keeps the light rate.
+- Without reordered pictures no pictures are compared ahead of time, and motion bits keep the light rate. Pictures coded again for size keep the rates of that attempt for intra and the light rate for motion: near the size limit the heavier one could make a picture too large that fits without it.
+
+BD-rate against main at `eca78986d`, percent, Y / U / V, at QP 22, 28, 34 and 40:
+
+| IDR interval | A | B | C | D | E | Weighted mean |
+|---:|---|---|---|---|---|---:|
+| 250 | +0.19 / +0.19 / +0.16 | 0.00 / 0.00 / 0.00 | 0.00 / 0.00 / 0.00 | −0.34 / −0.64 / −0.75 | −0.02 / +0.02 / +0.48 | −0.04 |
+| 32 | +0.18 / +0.11 / +0.16 | 0.00 / 0.00 / 0.00 | 0.00 / 0.00 / 0.00 | −0.02 / −0.62 / −0.01 | −0.10 / +0.07 / −0.33 | 0.00 |
+
+At QP 20, 26, 32 and 38 and at QP 24, 30, 36 and 42 the mean is between −0.06 and 0.00. Time does not change measurably: instructions rise by 0.1%, and the ratio of wall times is 1.002 and 0.999 at an interval of 250 and 0.999 and 0.998 at 32, at one thread and at the default count, with every 95% interval including 1.
+
+Generated clips of 320x192 and 40 pictures, five for each kind, weighted BD-rate against main, percent, mean and worst:
+
+| Clips | Interval 250 | Interval 32 |
+|---|---:|---:|
+| Whole-picture fades, repeated | −5.0 (−0.1) | −4.2 (+0.7) |
+| Fades from black | −5.9 (−0.6) | −4.2 (+0.2) |
+| Fades to black | −5.6 (+0.6) | −5.4 (+0.8) |
+| Fades to white | −7.1 (−1.3) | −5.0 (+0.3) |
+| Fades while panning | −6.4 (−3.6) | −4.8 (−1.1) |
+| Letterboxed fades | −3.5 (−0.9) | −2.4 (−0.1) |
+| Inset fades | −1.9 (−0.2) | −1.3 (0.0) |
+| Slow fades | −7.8 (−1.1) | −5.8 (−1.1) |
+| Small fades | −1.1 (−0.1) | −0.7 (0.0) |
+| Whole picture slowly brighter | −5.5 (0.0) | −4.8 (0.0) |
+| Colour gradients moving over still luma | −5.0 (+0.1) | −4.6 (0.0) |
+| Colour changing at once over still luma | −3.3 (−0.3) | −3.6 (−0.3) |
+| Colour changing in blocks over still luma | 0.0 (+0.4) | 0.0 (+0.4) |
+| Colour flashes over still luma | −0.1 (+0.1) | −0.1 (0.0) |
+| Colour pattern moving over still luma | −3.6 (−0.1) | −3.5 (−0.2) |
+| Typed text | +0.3 (+1.0) | +0.3 (+0.7) |
+| Scrolling text | +0.2 (+0.7) | +0.1 (+0.4) |
+| Flashes over a picture that hardly moves | −1.7 (−0.1) | −1.7 (−0.1) |
+
+The same for clips of photographs that move, and of text, eight for each kind:
+
+| Clips | Interval 250 | Interval 32 |
+|---|---:|---:|
+| Pan, a flash every 3 to 12 pictures | −0.3 (+4.6) | −0.7 (+4.3) |
+| Pan, every second pair of pictures lit | −1.1 (+5.2) | −1.1 (+3.1) |
+| Pan, one flash | −0.4 (+0.8) | −0.2 (+0.7) |
+| Pan, one mild flash | −0.3 (+0.1) | −0.2 (+0.1) |
+| Pan, two flashes | −0.4 (+1.8) | −0.2 (+1.5) |
+| Pan, light added evenly in two pictures | −1.6 (+1.3) | −1.1 (+1.2) |
+| Caption fading over a pan | +0.5 (+1.9) | +0.3 (+1.4) |
+| Cuts between pans | −0.7 (+2.5) | −0.1 (+5.6) |
+| Text scrolling fast | +0.6 (+3.3) | +0.5 (+3.0) |
+| Text scrolling slowly | 0.0 (0.0) | 0.0 (0.0) |
+
+The losses on flashes, cuts and scrolling text come from the mode bits of intra 4x4: with that rule alone the worst clips lose the same. The rate for motion adds the loss on captions, which are 0.1% worse on average and 0.8% at worst without it at an interval of 250.
+
+Variants measured on the reference inputs at an interval of 250, weighted mean against main. Their motion bits in fades count 2.5 to 4.5 times, the rate before the section above:
+
+| Variant | BD-rate | Planes over +0.5% |
+|---|---:|---|
+| Mode bits four times, motion bits as in a fade everywhere the half-level check passes | +0.40 | A V, D Y, E Y |
+| The same, where the change makes up 30% of the SAD | 0.00 | A V |
+| 50% | −0.04 | none |
+| 50% and the same direction as the P picture before, this design | −0.04 | none |
+| 70% or 85% | −0.03 | none |
+| Mode bits four times alone | −0.04 | none |
+| Mode bits six times alone | +0.04 | none |
+
+The rate for motion bits changes little on the reference inputs and is there for fades. Against the encoder before the lighter rates, slow fades lose 7.5% on average at an interval of 250 and 10.9% at 32 with the mode bits alone, and 0.8% and 6.0% with both.
+
+What is left against the encoder before the lighter rates: 31 of 90 clips lose more than 0.5% at an interval of 250 and 45 at 32, mostly repeated fades, slow fades, scrolling and typed text. There the finer I picture costs more bits than it saves later. Measured before the condition on direction, choosing the I-picture offset that suits each clip best left 5 and 3.
 
 ### B runs while little changes
 

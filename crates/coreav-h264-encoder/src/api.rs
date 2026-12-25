@@ -3,7 +3,7 @@
 use crate::{
     bits::Bits,
     codec,
-    lookahead::{Costs, Lowres},
+    lookahead::{Brightness, Costs, Lowres},
     syntax,
 };
 use std::sync::Arc;
@@ -408,6 +408,8 @@ pub struct Encoder {
     spare_held: Vec<Held>,
     /// The quarter-resolution luma of the last reference picture.
     anchor: Lowres,
+    /// The [`Costs::trend`] of the last P picture.
+    trend: Option<bool>,
     /// The most B pictures the next run holds unless its pictures change
     /// little.
     run: usize,
@@ -483,6 +485,7 @@ impl Encoder {
             held: Vec::new(),
             spare_held: Vec::new(),
             anchor: Lowres::default(),
+            trend: None,
             run: 1,
         })
     }
@@ -536,6 +539,9 @@ impl Encoder {
             return match self.group(picture, current, index, &run, false) {
                 Ok(units) => {
                     self.learn(&units);
+                    if !idr {
+                        self.trend = current.costs.trend();
+                    }
                     std::mem::swap(&mut self.anchor, &mut current.lowres);
                     while let Some(held) = run.pop() {
                         self.recycle(held);
@@ -652,6 +658,7 @@ impl Encoder {
             Ok((units, followed)) => {
                 self.learn(&units);
                 for mut coded in held.drain(..2) {
+                    self.trend = coded.costs.trend();
                     std::mem::swap(&mut self.anchor, &mut coded.lowres);
                     self.recycle(coded);
                 }
@@ -768,6 +775,7 @@ impl Encoder {
         while let Some(held) = run.pop() {
             self.recycle(held);
         }
+        self.trend = anchor.costs.trend();
         std::mem::swap(&mut self.anchor, &mut anchor.lowres);
         self.recycle(anchor);
     }
@@ -1081,11 +1089,18 @@ impl Encoder {
                 return Err(Error::Internal);
             }
         }
-        let brightness_changes = self.reorders() == 0
-            || held
-                .iter()
+        let brightness = if self.reorders() == 0 {
+            Brightness::Different
+        } else if look.costs.brightness == Brightness::Shifted && look.costs.trend() == self.trend {
+            Brightness::Shifted
+        } else {
+            held.iter()
                 .chain([look])
-                .any(|picture| picture.costs.brightness_changes);
+                .map(|picture| picture.costs.brightness)
+                .max()
+                .unwrap_or_default()
+                .min(Brightness::Different)
+        };
         let slice = syntax::Slice {
             idr,
             b: false,
@@ -1106,7 +1121,7 @@ impl Encoder {
                 },
             )?,
             compact,
-            brightness_changes,
+            brightness,
         };
         let hints = if !idr && self.reorders() != 0 {
             Some(self.hints(&look.lowres, &look.forward, &[])?)
@@ -1184,7 +1199,7 @@ impl Encoder {
                             },
                         )?,
                         compact,
-                        brightness_changes,
+                        brightness,
                     })
                 };
             let input = self.view(centre)?;
@@ -1314,7 +1329,7 @@ impl Encoder {
                             crate::rate::B_QP_OFFSET,
                         )?,
                         compact,
-                        brightness_changes,
+                        brightness,
                     },
                     refs,
                     distances: [1; REFERENCES],

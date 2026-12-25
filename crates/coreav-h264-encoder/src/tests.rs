@@ -2534,13 +2534,18 @@ fn a_group_whose_shorter_ones_hold_a_picture_past_the_access_unit_limit_is_coded
         (&two[..], 32, 32, 3, &[2, 1], &[3, 1, 2]),
     ] {
         let mut frames = changing_frames(steps);
+        for sample in frames.iter_mut().flat_map(|f| &mut f[..96 * 64]) {
+            *sample = 96 + *sample / 24;
+        }
         if let Some(last) = steps.iter().rposition(|step| *step == Cut) {
-            // The last cut costs less than the flash.
-            for sample in frames[last + 1..]
+            // The last cut is to a noisy ramp, which costs less than the flash
+            // and still less when coded for size.
+            for (at, sample) in frames[last + 1..]
                 .iter_mut()
-                .flat_map(|f| &mut f[..96 * 64])
+                .flat_map(|f| f[..96 * 64].iter_mut().enumerate())
             {
-                *sample = 64 + *sample / 2;
+                let noise = (at as u32 + 1).wrapping_mul(2_654_435_761) >> 24;
+                *sample = (40 + at % 96 + at / 192 + noise as usize % 6) as u8;
             }
         }
         let mut s = settings(96, 64, 26);

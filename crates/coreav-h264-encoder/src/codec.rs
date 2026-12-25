@@ -35,6 +35,12 @@ const FINALISTS: usize = 2;
 const INTRA4_INTER_MARGIN: u64 = 4;
 const P_INTRA_INTER_MARGIN: u64 = 4;
 const B_INTRA_INTER_MARGIN: u64 = 3;
+/// How many times the modes of an intra 4x4 macroblock count when its SATD is
+/// compared with that of intra 16x16, whose rate is not counted.
+const INTRA4_MODES_WEIGHT: u64 = 4;
+/// How many times a motion bit counts in a [`Brightness::Shifted`] picture,
+/// where vectors to brighter or darker places hide a difference in level.
+const SHIFTED_MOTION_WEIGHT: u64 = 3;
 const UNRANKED: (u64, u8) = (u64::MAX, u8::MAX);
 // Filtering a horizontal edge changes at most three rows above it (clause
 // 8.7.2.4), so the rows of a macroblock row closer than that to the next one
@@ -1021,6 +1027,11 @@ impl Luma {
                     .filter(|r| **r != UNRANKED)
                     .ok_or(Error::Internal)?;
                 cheap_score += score;
+                if !compact {
+                    let mut rate = contexts.estimate();
+                    rate.intra4_mode(mode, predicted);
+                    cheap_score += (INTRA4_MODES_WEIGHT - 1) * satd.cost(rate.rate);
+                }
                 self.tile.put4(x, y, &samples.predict(mode))?;
                 let levels = self.tile.code(source, x, y, quant)?;
                 let block = Block::Raster {
@@ -1592,6 +1603,8 @@ struct Decision<'a> {
     qp: u8,
     /// Weighs intra bits higher: see [`IntraWeight`].
     compact: bool,
+    /// Weighs motion bits higher, for a [`Brightness::Shifted`] picture.
+    shifted: bool,
     #[cfg(test)]
     pending_skip: u32,
 }
@@ -2447,6 +2460,13 @@ fn code(e: &Encoder, jobs: Vec<Job<'_>>, encoded: &mut Vec<EncodedPicture>) -> R
     let mb_height = e.coded_height / 16;
     let macroblocks = mb_width * mb_height;
     #[cfg(test)]
+    tests::BRIGHTNESS.with_borrow_mut(|all| {
+        all.extend(
+            jobs.iter()
+                .map(|job| (job.slice.order, job.slice.brightness)),
+        );
+    });
+    #[cfg(test)]
     let macroblocks = if crate::tests::MOTION_RESERVE_REFUSED.get() {
         usize::MAX
     } else {
@@ -2703,6 +2723,7 @@ fn code(e: &Encoder, jobs: Vec<Job<'_>>, encoded: &mut Vec<EncodedPicture>) -> R
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+    use crate::lookahead::Brightness;
 
     impl Decision<'_> {
         /// The squared error of the three planes, sample by sample.
@@ -2731,6 +2752,7 @@ mod tests {
 
     std::thread_local! {
         pub(super) static DROPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static BRIGHTNESS: std::cell::RefCell<Vec<(u32, Brightness)>> = const { std::cell::RefCell::new(Vec::new()) };
         pub(super) static INTRA_PAIRS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static DISABLED: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
         pub(super) static PRUNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -2875,7 +2897,7 @@ mod tests {
                 frame_num: 0,
                 qp: 28,
                 compact: false,
-                brightness_changes: false,
+                brightness: Default::default(),
             };
             let expected = picture(
                 &encoder,
@@ -2955,6 +2977,7 @@ mod tests {
                     contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                     qp,
                     compact: false,
+                    shifted: false,
                     pending_skip: 0,
                 };
                 let v = [10u64, 11, 13, 14, 16, 18][usize::from(qp % 6)];
@@ -3017,14 +3040,15 @@ mod tests {
                     let key = (
                         tile.satd(&source, x, y, 4).unwrap() + satd_rate(16 << 4, rate.rate),
                         mode,
+                        satd_rate(16 << 4, rate.rate),
                     );
                     if best.is_none_or(|old| key < old) {
                         best = Some(key);
                     }
                 }
-                let (cost, mode) = best.unwrap();
+                let (cost, mode, bits) = best.unwrap();
                 assert_eq!(luma.modes[p], mode);
-                expected_score += cost;
+                expected_score += cost + 3 * bits;
                 replay.prediction(x, y, 4, available, mode).unwrap();
                 replay
                     .reconstruct(x, y, &luma.levels[k], t::Quant::of(28).unwrap(), None)
@@ -3046,6 +3070,7 @@ mod tests {
                 contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
                 compact: false,
+                shifted: false,
                 pending_skip: 0,
             };
             INTRA_PAIRS.with(|count| count.set(0));
@@ -3092,6 +3117,7 @@ mod tests {
                 contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
                 compact: false,
+                shifted: false,
                 pending_skip: 0,
             };
             let satd = decision
@@ -3149,6 +3175,7 @@ mod tests {
                     contexts: &cabac::Contexts::new(28, 1).unwrap(),
                     qp: 28,
                     compact: false,
+                    shifted: false,
                     pending_skip: 0,
                 };
                 let satd = decision.ranked_luma(&mut Tile::empty(), &base, a).unwrap()[0].0;
@@ -3178,6 +3205,14 @@ mod tests {
                     let scope = IntraScope::Quick(Some(rank));
                     assert_eq!(tried(scope), chroma != 0);
                     assert!(tried(scope.unlimited()));
+                    assert_eq!(scope.unlimited(), IntraScope::Unlimited(Some(rank)));
+                }
+                for scope in [
+                    IntraScope::None,
+                    IntraScope::Sixteen,
+                    IntraScope::Exhaustive,
+                ] {
+                    assert_eq!(scope.unlimited(), scope);
                 }
             }
             assert_eq!(patterns, [0, 1, 2].into());
@@ -3185,10 +3220,11 @@ mod tests {
     }
 
     #[test]
-    fn brightness_changes_lift_the_intra_limit_in_every_group_shape() {
-        type Level = fn(usize) -> usize;
+    fn a_shift_counts_where_reference_pictures_keep_changing_the_same_way() {
+        use Brightness::{Different, Same, Shifted};
+        type Case<'a> = (u32, &'a [&'a [usize]], &'a [(u32, Brightness)]);
         let (width, height) = (96, 64);
-        let tried = |level: Level| {
+        let coded = |idr_interval, parts: &[&[usize]]| {
             let mut encoder = Encoder::with_threads(
                 crate::Settings {
                     width,
@@ -3204,7 +3240,116 @@ mod tests {
                     },
                     rate_mode: crate::RateMode::FixedQp(28),
                     deblocking: Deblocking::Enabled,
-                    gop: crate::Gop::Fixed { idr_interval: 250 },
+                    gop: crate::Gop::Fixed { idr_interval },
+                },
+                crate::Limits::default(),
+                2,
+            )
+            .unwrap();
+            BRIGHTNESS.with_borrow_mut(Vec::clear);
+            for levels in parts {
+                for level in *levels {
+                    let y: Vec<u8> = (0..width * height)
+                        .map(|p| {
+                            (level + ((p as u32 + 1).wrapping_mul(2_654_435_761) >> 27) as usize)
+                                as u8
+                        })
+                        .collect();
+                    let chroma = vec![128; width * height / 4];
+                    let plane =
+                        |bytes, width, height| Plane::new(bytes, width, width, height).unwrap();
+                    encoder
+                        .encode(Picture {
+                            y: plane(&y, width, height),
+                            cb: plane(&chroma, width / 2, height / 2),
+                            cr: plane(&chroma, width / 2, height / 2),
+                        })
+                        .unwrap();
+                }
+                encoder.finish().unwrap();
+            }
+            BRIGHTNESS.with_borrow(Vec::clone)
+        };
+        let rising = [40, 42, 44, 46, 48, 50, 52, 54, 56];
+        let falling = rising.map(|level| 96 - level);
+        // The first change has none before it, a turn or a rest starts over,
+        // and an IDR picture or `finish` does not.
+        let cases: [Case; 8] = [
+            (
+                250,
+                &[&rising],
+                &[(2, Different), (6, Shifted), (8, Shifted)],
+            ),
+            (
+                250,
+                &[&falling],
+                &[(2, Different), (6, Shifted), (8, Shifted)],
+            ),
+            (
+                250,
+                &[&[40, 42, 44, 42, 40, 38, 36, 34, 32]],
+                &[(2, Different), (6, Different), (8, Shifted)],
+            ),
+            (
+                250,
+                &[&[40, 42, 44, 44, 44, 44, 44, 46, 48, 50, 52, 54, 56]],
+                &[(2, Different), (6, Same), (8, Different), (12, Shifted)],
+            ),
+            (
+                250,
+                &[&[40, 40, 40, 70, 40, 40, 40, 70, 40]],
+                &[(2, Same), (4, Different), (6, Same), (8, Different)],
+            ),
+            (
+                6,
+                &[&[40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62]],
+                &[(2, Different), (5, Shifted), (4, Shifted), (5, Shifted)],
+            ),
+            (
+                250,
+                &[&rising[..2], &rising[2..4]],
+                &[(1, Different), (3, Shifted)],
+            ),
+            (2, &[&rising[..4]], &[(1, Different), (1, Different)]),
+        ];
+        for (case, (interval, parts, expected)) in cases.into_iter().enumerate() {
+            let mut groups = Vec::new();
+            let mut last = 0;
+            for (order, brightness) in coded(interval, parts) {
+                if order > last {
+                    groups.push((order, brightness));
+                    last = order;
+                } else if order == 0 {
+                    last = 0;
+                } else {
+                    assert_eq!(groups.last().unwrap().1, brightness, "case {case}");
+                }
+            }
+            assert_eq!(groups, expected, "case {case}");
+        }
+    }
+
+    #[test]
+    fn brightness_changes_lift_the_intra_limit_in_every_group_shape() {
+        type Level = fn(usize) -> usize;
+        let (width, height) = (96, 64);
+        let tried = |idr_interval, level: Level| {
+            let mut encoder = Encoder::with_threads(
+                crate::Settings {
+                    width,
+                    height,
+                    frame_rate: Default::default(),
+                    sample_aspect_ratio: Default::default(),
+                    colour: crate::Colour {
+                        primaries: 1,
+                        transfer: 1,
+                        matrix: 1,
+                        full_range: false,
+                        chroma_location: 0,
+                    },
+                    rate_mode: crate::RateMode::FixedQp(28),
+                    deblocking: Deblocking::Enabled,
+                    gop: crate::Gop::Fixed { idr_interval },
                 },
                 crate::Limits::default(),
                 1,
@@ -3231,15 +3376,17 @@ mod tests {
             assert!(units >= 10);
             INTRA_PAIRS.with(|count| count.get())
         };
-        let cases: [(Level, usize); 4] = [
-            (|t| t * 4, 70),
-            (|t| 32 + t % 2 * 16, 85),
-            (|t| 16 + t / 2 * 6, 57),
-            (|t| 20 + t + usize::from(t % 4 == 0) * 16, 91),
+        let cases: [(u32, Level, usize); 6] = [
+            (250, |t| t * 4, 132),
+            (250, |t| 32 + t % 2 * 16, 115),
+            (250, |t| 16 + t / 2 * 6, 93),
+            (250, |t| 20 + t + usize::from(t % 4 == 0) * 16, 124),
+            (250, |t| 16 + t / 3 + usize::from(t % 2 == 0) * 16, 165),
+            (2, |t| t * 4, 805),
         ];
-        assert_eq!(tried(|_| 32), 0);
-        for (case, (level, least)) in cases.into_iter().enumerate() {
-            let tried = tried(level);
+        assert_eq!(tried(250, |_| 32), 0);
+        for (case, (interval, level, least)) in cases.into_iter().enumerate() {
+            let tried = tried(interval, level);
             assert!(tried >= least, "case {case}: {tried}");
         }
     }
@@ -3262,6 +3409,7 @@ mod tests {
                 contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                 qp,
                 compact: false,
+                shifted: false,
                 pending_skip: 0,
             };
             for mask in 0..16 {
@@ -3323,6 +3471,7 @@ mod tests {
             contexts: &cabac::Contexts::new(10, 1).unwrap(),
             qp: 10,
             compact: false,
+            shifted: false,
             pending_skip: 0,
         };
         let a = intra_availability(Border::default());
