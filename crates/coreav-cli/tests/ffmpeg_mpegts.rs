@@ -695,7 +695,8 @@ fn audio_after_a_gap_keeps_its_time_where_ffmpeg_loses_it() {
 }
 
 /// The frames before a gap are sent before the first of them is decoded, also
-/// where the next clock comes with a video frame after the gap.
+/// where the next clock comes with a video frame after the gap, or where no
+/// video is left.
 #[test]
 fn audio_before_a_gap_is_sent_in_time() {
     let Some((ffmpeg, _)) = tools() else {
@@ -707,9 +708,11 @@ fn audio_before_a_gap_is_sent_in_time() {
     let slow = ["-bf", "0", "-b:a", "64k"];
     let fast = ["-bf", "2", "-g", "15", "-b:a", "16k", "-use_editlist", "0"];
     let gaps = "between(t,2.773,2.776)+between(t,0.579,0.919)+between(t,0.505,0.845)+between(t,2.836,2.936)";
+    let after = "between(t,1.245,2.445)+between(t,0.638,0.978)";
     for (rate, length, hertz, duration, gap, options) in [
         (10, 4, 48_000, 4, "between(t,1,1.3)", &slow[..]),
         (60, 1, 8_000, 3, gaps, &fast),
+        (25, 1, 96_000, 3, after, &[&slow[..], &fast[6..]].concat()),
     ] {
         run(Command::new(&ffmpeg)
             .args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i"])

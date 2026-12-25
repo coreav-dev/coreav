@@ -128,8 +128,8 @@ pub fn copy<S: Source, W: Write>(
             // The last frames wait for the end of the video, and those before
             // a gap for the end of the gap, unless they would be late then.
             let dts = ticks(next.dts, shift)?;
-            let following = video.next.as_ref().map(|after| after.dts).or(audio_dts);
-            let following = following.map_or(Ok(dts), |following| ticks(following, shift))?;
+            let following = video.next.as_ref().map(|after| ticks(after.dts, shift));
+            let following = following.transpose()?;
             if !group.data.is_empty() && wire::next_clock(dts, following)? >= group.start {
                 writer.audio(group.start, group.last, &group.data)?;
                 group.data.clear();
