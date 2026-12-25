@@ -112,14 +112,14 @@ pub struct DecodedPicture<'a> {
 
 /// The decoder's hold on the samples of a [`DecodedPicture`].
 #[doc(hidden)]
-#[derive(Clone, Copy)]
-pub struct SampleOwner<'a>(pub(crate) &'a crate::reconstruction::RetainedPicture);
+#[derive(Clone, Copy, Default)]
+pub struct SampleOwner<'a>(pub(crate) Option<&'a crate::reconstruction::RetainedPicture>);
 
 impl SampleOwner<'_> {
     /// Whole Y, Cb and Cr planes of a picture held in bytes. They never change while a clone
     /// exists.
     pub fn share(&self) -> Option<[std::sync::Arc<Vec<u8>>; 3]> {
-        self.0.share()
+        self.0?.share()
     }
 }
 
@@ -1449,7 +1449,7 @@ impl<F: Delivery> PictureObserver for Observer<'_, F> {
                 planes: picture.planes,
                 stats: picture.stats,
                 inter: samples.inter_stats(),
-                owner: SampleOwner(samples),
+                owner: SampleOwner(Some(samples)),
             },
             &mut memory,
         )?;

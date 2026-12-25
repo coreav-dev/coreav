@@ -327,7 +327,7 @@ impl<F: super::Delivery> super::Observer<'_, F> {
                         planes: view.planes,
                         stats: view.stats,
                         inter: picture.inter_stats(),
-                        owner: super::SampleOwner(picture),
+                        owner: super::SampleOwner(Some(picture)),
                     },
                 )?;
             drop(publication);
@@ -507,7 +507,7 @@ impl<F: super::Delivery> super::Observer<'_, F> {
                         planes: view.planes,
                         stats: view.stats,
                         inter: samples.inter_stats(),
-                        owner: super::SampleOwner(samples),
+                        owner: super::SampleOwner(Some(samples)),
                     },
                 )?;
             let rows = self
