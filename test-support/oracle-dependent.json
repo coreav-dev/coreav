@@ -140,6 +140,9 @@
     "y4m_refuses_autorotation_that_would_misstate_chroma_siting"
   ],
   "crates/coreav-cli/tests/ffmpeg_gop.rs": [
+    "a_concat_list_from_a_pipe_reaches_the_fallback_unread",
+    "an_existing_output_kept_by_n_ends_as_ffmpeg_does",
+    "encodes_that_fail_after_reading_reach_the_fallback",
     "gop_lengths_beside_a_bit_rate_start_gops_where_the_pinned_ffmpeg_does",
     "gop_lengths_leave_inputs_that_only_ffmpeg_reads_to_the_fallback",
     "gop_lengths_match_the_pinned_ffmpeg",

@@ -732,10 +732,20 @@ def matroska_matrix(args, tools, root, source, native, native_only, source_path,
     return rows
 
 
+def presented_packets(ffprobe, path):
+    packets = json.loads(run([ffprobe, '-v', 'error', '-select_streams', 'v:0', '-show_entries',
+                              'packet=pts,pts_time,dts_time,duration_time,flags', '-of', 'json', path]).stdout)['packets']
+    return sorted(packets, key=lambda p: int(p['pts']))
+
+
 def presented_keyframes(ffprobe, path):
-    packets = json.loads(run([ffprobe, '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'packet=pts,flags',
-                              '-of', 'json', path]).stdout)['packets']
-    return [i for i, p in enumerate(sorted(packets, key=lambda p: int(p['pts']))) if 'K' in p['flags']]
+    return [i for i, p in enumerate(presented_packets(ffprobe, path)) if 'K' in p['flags']]
+
+
+def packet_times(ffprobe, path, decode):
+    """The packets' times in presentation order, with their decode times too if `decode`."""
+    fields = ('pts_time', 'duration_time', *(['dts_time'] if decode else []))
+    return [[p.get(field) for field in fields] for p in presented_packets(ffprobe, path)]
 
 
 def libx264_keyframes(candidate, tools, source_path, root, native_only):
@@ -743,7 +753,8 @@ def libx264_keyframes(candidate, tools, source_path, root, native_only):
     libx264 given the same command: with the native encoder, run without any
     external program, and with the external encoder, run without a whole-command
     fallback. The native encoder leaves `-g 0` to the external one. The flat
-    source leaves libx264 no scene cut."""
+    source leaves libx264 no scene cut. The packets' times are the pinned
+    FFmpeg's too, and so are the decode times of the external encoder with `-g`."""
     external_only = {**native_only, 'COREAV_FFMPEG': str(tools.ffmpeg)}
     rows = []
     for gop in (None, '0', '1', '2', '3', '12', '250', '300'):
@@ -759,6 +770,9 @@ def libx264_keyframes(candidate, tools, source_path, root, native_only):
             run([candidate, *selection, 'ffmpeg', '-y', '-i', source_path, '-an', '-c:v', 'libx264',
                  *extra, output], env=env)
             same(presented_keyframes(tools.ffprobe, output), expected, f'-g {gop} {encoder} keyframes against libx264')
+            decode = gop is not None and (encoder == 'external' or gop == '0')
+            same(packet_times(tools.ffprobe, output, decode), packet_times(tools.ffprobe, oracle, decode),
+                 f'-g {gop} {encoder} packet times against libx264')
             decoded = root / f'gop-{gop}-{encoder}-decoded.yuv'
             run([tools.ffmpeg, '-v', 'error', '-xerror', '-i', output, '-an', '-f', 'rawvideo', decoded])
             same(decoded.stat().st_size, 251 * 384, f'-g {gop} {encoder} complete decode')
@@ -1069,7 +1083,7 @@ def verify(args):
                ('-preset', 'fast'), ('-pix_fmt', 'yuv420p10le'), ('-pix_fmt', 'yuv444p'),
                ('-crf', '9'), ('-crf', '23.5'), ('-qp', '9'), ('-qp', '23.5'),
                ('-crf', '23', '-qp', '24'), ('-tune', 'film'), ('-g', '-1'), ('-g', '12.5'),
-               ('-g:v', '12'), ('-g', '12', '-keyint_min', '12'),
+               ('-g:v', '12'), ('-g', '12', '-keyint_min', '12'), ('-g', '0', '-bf', '2'),
                ('-x264-params', 'cabac=1'), ('-vf', 'scale=32:32'), ('-s', '32x32')]
     for index, extra in enumerate(options):
         compare(source_path, extra, f'option-{index}')

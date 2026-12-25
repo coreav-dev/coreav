@@ -1684,7 +1684,9 @@ when a damaged or cut source stops it, while it is read, decoded or encoded:
 FFmpeg conceals a frame it cannot decode, reads a cut file as far as it goes,
 and writes the output. With a seek or an output limit, any other decoding or
 encoding failure is one too. An I/O error always fails, and without a seek or
-a limit so do a time limit reached and an encoder that fails. Encodes to AVI or
+a limit so do a time limit reached and an encoder that fails. With `-g`, `-re`
+or FLV output every failure is a refusal instead ([flv-output.md](flv-output.md),
+"What is refused"). Encodes to AVI or
 with FFV1 and lists of files fail on a damaged source, and so do stream copies
 and audio-only encodes, except of some cut files (below). An output that is also
 an input is the usual usage error (exit status 2): FFmpeg would write over a
@@ -1772,7 +1774,7 @@ explicit AAC, and default libx264 can use only the x264 program.
 | `-q Q` | `-q:v Q` and `-q:a Q` together, so only with libmp3lame: with aac it changes FFmpeg's output, and with libopus FFmpeg fails |
 | `-b:v RATE` | `--bitrate`: FFmpeg's number syntax (`k`, `M`, a fraction), in bits a second, divided by 1,000 with the remainder dropped as libx264 receives it (`1M` 1,000, `1234567` 1,234 kbit/s, checked on the pinned FFmpeg as a black box); a rate below 1,000 is refused |
 | `-preset P` | `--preset` |
-| `-g N` | the longest GOP, in frames: x264's `--keyint N`, or `-g N` of the FFmpeg encoder, with the minimum GOP length x264 would choose beside it. A whole number from 0 to 2147483647, written in digits, the last one given; 0 is 1, as in FFmpeg. Other spellings that FFmpeg takes (`+10`, `10.5`, `1e2`, `10k`) and negative numbers, which mean the default, are refused, and so is `-keyint_min` |
+| `-g N` | the longest GOP, in frames: x264's `--keyint N`, or `-g N` of the FFmpeg encoder, with the minimum GOP length x264 would choose beside it. A whole number from 0 to 2147483647, written in digits, the last one given; 0 is 1, as in FFmpeg. Other spellings that FFmpeg takes (`+10`, `10.5`, `1e2`, `10k`) and negative numbers, which mean the default, are refused, and so are `-keyint_min`, a concat list, and `-fps_mode passthrough`, where FFmpeg takes each decode time from an earlier frame and CoreAV's MP4 writer moves all of them by one delay |
 | `-threads N` after the input | `--threads`; `0` is the encoder's own choice |
 | `-vf`, `-filter:v` `scale=W:H` | `--scale W:H`, the forms it takes; filter chains are refused |
 | `-vf`, `-filter:v` `crop=W:H:X:Y` | one literal even-aligned rectangle on planar 8-bit 4:2:0 frames, preserving source SAR; no scale beside it ([plan](transcode-literal-crop.md)) |

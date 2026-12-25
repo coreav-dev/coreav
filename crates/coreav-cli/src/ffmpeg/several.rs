@@ -133,7 +133,7 @@ fn may_be_one_file(a: &Path, b: &Path) -> bool {
 
 fn refused(stop: Stop) -> Stop {
     let message = match stop {
-        Stop::Refused(Refusal::Usage(message)) => message,
+        Stop::Refused(Refusal::Usage(message) | Refusal::Exists(message)) => message,
         Stop::Failed(failure) if !failure.is_strict_safe() => failure
             .to_json()
             .get("message")

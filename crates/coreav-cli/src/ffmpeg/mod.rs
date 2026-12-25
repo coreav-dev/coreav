@@ -63,6 +63,9 @@ pub enum Refusal {
     NotNative(NotNative),
     /// Malformed, as `ffmpeg` would also fail it: exit 2.
     Usage(String),
+    /// `-n` with an output that exists, where `ffmpeg` writes nothing and
+    /// ends with exit 0.
+    Exists(String),
     /// `-h`, `-?`, `-help` or `--help` with nothing after it: the usage
     /// text, exit 0. With a topic after it (`-h long`), the query is
     /// FFmpeg's, so it is [`Refusal::NotNative`].
@@ -503,9 +506,9 @@ fn filtered_join(filtered: bool, stop: Stop) -> Stop {
 /// Runs `command`. An encode with video that a damaged source stops is a
 /// refusal: FFmpeg conceals what it cannot decode, reads a cut file as far as
 /// it goes, and writes the output, even over the source, which is refused
-/// here. So is a `-re`, `-g` or FLV encode of an input that can't be read:
-/// FFmpeg reads more formats, and the frames of an image sequence. So is one
-/// that reaches the time limit of an encode, which FFmpeg does not have.
+/// here. So is any failure of a `-re`, `-g` or FLV encode: FFmpeg reads more
+/// formats and larger pictures, has no time limit, and writes over a file in
+/// a directory that takes no new ones.
 fn run_command(
     command: Command,
     strict_safe: StrictSafe,
@@ -526,6 +529,12 @@ fn run_command(
         attempt,
     ) {
         Err(Stop::Failed(failure)) => failure,
+        // Other commands keep the exit code of a usage error.
+        Err(Stop::Refused(Refusal::Exists(message)))
+            if !encodes_video(&command, read.as_deref()) =>
+        {
+            return Err(Refusal::Usage(message).into());
+        }
         result => return result,
     };
     let Some(reason) = left_to_ffmpeg(&command, read.as_deref(), &failure) else {
@@ -550,24 +559,30 @@ fn left_to_ffmpeg(
     read: Option<&[Report]>,
     failure: &WriteFailure,
 ) -> Option<&'static str> {
-    let encodes = || {
-        read.map_or_else(
-            || would_encode_with_video(command),
-            |reports| encodes_with_video(command, reports),
-        )
-    };
-    if failure.is_damage() && encodes() {
+    if failure.is_damage() && encodes_video(command, read) {
         return Some("an encode of a damaged source");
     }
-    if !command.realtime && command.encoding.gop.is_none() && command.muxer != Muxer::Flv {
+    if !command.realtime && command.encoding.gop.is_none() && command.muxer != Muxer::Flv
+        || failure.is_strict_safe()
+    {
         return None;
     }
-    if read.is_none() {
-        return Some("-re, -g or FLV output with an input that cannot be read");
-    }
-    failure
-        .is_timeout()
-        .then_some("-re, -g or FLV output of an encode that takes over an hour")
+    Some(if read.is_none() {
+        "-re, -g or FLV output with an input that cannot be read"
+    } else if failure.is_timeout() {
+        "-re, -g or FLV output of an encode that takes over an hour"
+    } else {
+        "-re, -g or FLV output of an encode that fails"
+    })
+}
+
+/// [`encodes_with_video`] for the inputs `read`, or for inputs that could not
+/// be.
+fn encodes_video(command: &Command, read: Option<&[Report]>) -> bool {
+    read.map_or_else(
+        || would_encode_with_video(command),
+        |reports| encodes_with_video(command, reports),
+    )
 }
 
 /// Whether `command` writes video to MP4 or Matroska and encodes it with loss,
@@ -648,6 +663,20 @@ fn plan_and_write(
     let io = |e| WriteFailure::Rejected(Failure::io(e));
     if command.realtime || command.muxer == Muxer::Flv {
         one_encode(&command)?;
+    }
+    if command.encoding.gop.is_some() {
+        // Refused before the list is read: it may come from a pipe, which
+        // the fallback has to read.
+        if matches!(command.demuxer, Some(Demuxer::Concat { .. })) {
+            return Err(Refusal::not_native("-g with a concat list").into());
+        }
+        #[cfg(feature = "native-h264-encoder")]
+        let external = native.is_none();
+        #[cfg(not(feature = "native-h264-encoder"))]
+        let external = true;
+        if external && command.encoding.passthrough {
+            return Err(Refusal::not_native("-g with -fps_mode passthrough").into());
+        }
     }
     if let Some(input) = spooled {
         command.to_mut().stored = Some(args::Stored::new(input).map_err(WriteFailure::from)?);
@@ -2924,7 +2953,7 @@ fn may_replace(command: &Command, path: &Path) -> Result<bool, Refusal> {
     let exists = std::fs::symlink_metadata(path).is_ok();
     match command.overwrite {
         Overwrite::Yes => Ok(true),
-        Overwrite::No if exists => Err(Refusal::Usage(format!(
+        Overwrite::No if exists => Err(Refusal::Exists(format!(
             "File '{}' already exists. Exiting.",
             path.display()
         ))),
@@ -3344,7 +3373,7 @@ mod tests {
     }
 
     #[test]
-    fn only_flv_realtime_and_gop_encodes_go_to_ffmpeg_at_the_time_limit() {
+    fn only_flv_realtime_and_gop_encodes_go_to_ffmpeg_when_they_fail() {
         use coreav_decode::{Error, ErrorKind};
         for (line, expected) in [
             ("-i in.mp4 -c:v libx264 out.flv", true),
@@ -3356,10 +3385,10 @@ mod tests {
             let words: Vec<_> = line.split(' ').map(str::to_owned).collect();
             let command = args::parse(&words).ok().unwrap();
             for wrap in [Failure::VideoDecode, Failure::Encode] {
-                for (kind, late) in [(ErrorKind::Timeout, true), (ErrorKind::Io, false)] {
+                for kind in [ErrorKind::Timeout, ErrorKind::Io, ErrorKind::Limit] {
                     let failure = WriteFailure::Rejected(wrap(Error::new(kind, "")));
                     let reason = left_to_ffmpeg(&command, Some(&[]), &failure);
-                    assert_eq!(reason.is_some(), expected && late, "{line} {kind:?}");
+                    assert_eq!(reason.is_some(), expected, "{line} {kind:?}");
                 }
             }
         }

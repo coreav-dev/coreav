@@ -15,8 +15,12 @@ mod bounded;
 mod encoded_mp4;
 
 use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
 
 use encoded_mp4::{Fixture, ffmpeg, native, observed, probe};
+
+const LIMIT: Duration = Duration::from_secs(120);
 
 /// Six seconds of video at `rate` frames a second beside a tone.
 fn source(dir: &Path, file: &str, rate: &str) {
@@ -129,6 +133,7 @@ fn other_gop_lengths_refuse_without_touching_the_destination() {
         &["-c:v", "libx264", "-g", ""],
         &["-c:v", "libx264", "-g:v", "10"],
         &["-c:v", "libx264", "-g", "10", "-keyint_min", "5"],
+        &["-c:v", "libx264", "-g", "10", "-fps_mode", "passthrough"],
         &["-c", "copy", "-g", "10"],
         &["-c:v", "copy", "-c:a", "aac", "-g", "10"],
     ];
@@ -139,6 +144,150 @@ fn other_gop_lengths_refuse_without_touching_the_destination() {
     }
     let result = native(dir, &["-g", "10"], "ten.mp4", &["-an"], "kept.mp4");
     assert_eq!(result.status.code(), Some(4), "{result:?}");
+}
+
+/// `-n` keeps an existing output and ends as FFmpeg does.
+#[test]
+fn an_existing_output_kept_by_n_ends_as_ffmpeg_does() {
+    let fixture = Fixture::new("gop-kept");
+    let dir = &fixture.0;
+    source(dir, "ten.mp4", "10");
+    std::fs::write(dir.join("kept.mp4"), "kept").unwrap();
+    for gop in [&["-g", "10"][..], &[]] {
+        let options = [&["-n", "-c:v", "libx264", "-an"], gop, &["kept.mp4"]].concat();
+        let mut reference = Command::new(test_oracle::require().ffmpeg());
+        let mut coreav = Command::new(env!("CARGO_BIN_EXE_coreav"));
+        coreav
+            .arg("ffmpeg")
+            .env("COREAV_FFMPEG", test_oracle::require().ffmpeg())
+            .env("COREAV_FALLBACK", dir.join("no-whole-command-fallback"));
+        let codes = [&mut reference, &mut coreav].map(|command| {
+            command
+                .args(["-i", "ten.mp4"])
+                .args(&options)
+                .current_dir(dir);
+            let result = bounded::output(command, None, LIMIT).unwrap();
+            assert_eq!(std::fs::read(dir.join("kept.mp4")).unwrap(), b"kept");
+            result.status.code()
+        });
+        assert_eq!(codes, [Some(0); 2], "{gop:?}");
+    }
+}
+
+/// An encode with `-g`, with `-re` or to FLV that fails after its input is
+/// read is refused without a file left, and FFmpeg then finishes it.
+#[test]
+fn encodes_that_fail_after_reading_reach_the_fallback() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new("gop-failed");
+    let dir = &fixture.0;
+    source(dir, "ten.mp4", "10");
+    let large = "testsrc=size=8192x4608:rate=1:duration=1";
+    let coded = [
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+    ];
+    ffmpeg(
+        &[&["-f", "lavfi", "-i", large], &coded[..], &["large.mp4"]].concat(),
+        dir,
+    );
+    let locked = dir.join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    for file in ["out.mp4", "out.flv"] {
+        std::fs::write(locked.join(file), "old").unwrap();
+    }
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+    // The superuser writes there all the same.
+    let unwritable = std::fs::write(locked.join("probe"), "").is_err();
+    let run = |input: &[&str], source: &str, options: &[&str], output: &str, broken, fallback| {
+        let oracle = test_oracle::require().ffmpeg();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_coreav"));
+        command
+            .args(["ffmpeg", "-y"])
+            .args(input)
+            .args(["-i", source, "-an"])
+            .args(coded)
+            .args(options)
+            .arg(output)
+            .current_dir(dir)
+            .env("COREAV_FFMPEG", oracle)
+            .env_remove("COREAV_FALLBACK_ACTIVE")
+            .env_remove("COREAV_STRICT_SAFE");
+        if broken {
+            command.env("COREAV_X264", "/usr/bin/false");
+        } else {
+            command.env("COREAV_X264", dir.join("no-x264-program"));
+        }
+        if fallback {
+            command.env("COREAV_FALLBACK", oracle);
+        } else {
+            command.env("COREAV_FALLBACK", dir.join("no-whole-command-fallback"));
+        }
+        bounded::output(&mut command, None, LIMIT).unwrap()
+    };
+    for (input, options, extension) in [
+        (&[][..], &["-g", "10"][..], "mp4"),
+        (&["-re"], &[], "mp4"),
+        (&[], &[], "flv"),
+    ] {
+        let plain = format!("out.{extension}");
+        let kept = format!("locked/out.{extension}");
+        for (source, output, broken) in [
+            ("large.mp4", &plain, false),
+            ("ten.mp4", &plain, true),
+            ("ten.mp4", &kept, false),
+        ] {
+            if output == &kept && !unwritable {
+                continue;
+            }
+            let refused = run(input, source, options, output, broken, false);
+            assert_eq!(refused.status.code(), Some(4), "{source}: {refused:?}");
+            assert!(!dir.join(&plain).exists(), "{source} {output}");
+            let finished = run(input, source, options, output, broken, true);
+            assert!(finished.status.success(), "{source}: {finished:?}");
+            assert!(!video(dir, output).is_empty(), "{source} {output}");
+            let _ = std::fs::remove_file(dir.join(&plain));
+            let left = std::fs::read_dir(dir)
+                .unwrap()
+                .chain(std::fs::read_dir(&locked).unwrap())
+                .filter(|entry| {
+                    let name = entry.as_ref().unwrap().file_name();
+                    name.to_string_lossy().ends_with(".part")
+                })
+                .count();
+            assert_eq!(left, 0, "{source} {output}");
+        }
+    }
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A concat list from a pipe is left unread for the fallback.
+#[test]
+fn a_concat_list_from_a_pipe_reaches_the_fallback_unread() {
+    let fixture = Fixture::new("gop-list");
+    let dir = &fixture.0;
+    source(dir, "ten.mp4", "10");
+    let made = Command::new("mkfifo").arg(dir.join("list")).status();
+    assert!(made.unwrap().success());
+    let list = dir.join("list");
+    std::thread::spawn(move || std::fs::write(list, "ffconcat version 1.0\nfile ten.mp4\n"));
+    let oracle = test_oracle::require().ffmpeg();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_coreav"));
+    command
+        .args(["ffmpeg", "-y", "-f", "concat", "-i", "list", "-an"])
+        .args(["-c:v", "libx264", "-g", "10", "out.mp4"])
+        .current_dir(dir)
+        .env("COREAV_FFMPEG", oracle)
+        .env("COREAV_FALLBACK", oracle)
+        .env_remove("COREAV_FALLBACK_ACTIVE")
+        .env_remove("COREAV_STRICT_SAFE");
+    let result = bounded::output(&mut command, None, LIMIT).unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(keyframes(&video(dir, "out.mp4")), 6);
 }
 
 /// With `-g` an input that CoreAV cannot read is refused, so that FFmpeg can.

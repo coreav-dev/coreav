@@ -2447,7 +2447,7 @@ fn the_0_1_0_commands_on_the_fixtures() {
                         );
                         ("not taken", json!(text))
                     }
-                    Err(Stop::Refused(Refusal::Help)) => panic!("{label}: read as a help query"),
+                    Err(Stop::Refused(other)) => panic!("{label}: {other:?}"),
                     Err(Stop::Failed(failure)) => {
                         assert!(!failure.is_io(), "{label}: {}", failure.to_json());
                         ("rejected", failure.to_json())
@@ -2582,7 +2582,7 @@ fn the_0_1_0_commands_on_listed_pairs() {
                     || text == "Output file does not contain any stream";
                 (if taken { "not taken" } else { "usage" }, json!(text))
             }
-            Err(Stop::Refused(Refusal::Help)) => panic!("{args:?}: read as a help query"),
+            Err(Stop::Refused(other)) => panic!("{args:?}: {other:?}"),
             Err(Stop::Failed(failure)) => (
                 if failure.is_io() { "io" } else { "rejected" },
                 failure.to_json(),
