@@ -327,6 +327,11 @@ fn refuse_damage(stop: super::Stop) -> super::Stop {
         Refusal::NotNative(super::NotNative::property(name, format!("{name}: {why}"))).into()
     };
     match stop {
+        super::Stop::Failed(WriteFailure::Rejected(Failure::VideoDecode(ref error)))
+            if error.kind == coreav_decode::ErrorKind::Timeout =>
+        {
+            stop
+        }
         super::Stop::Failed(
             failure @ WriteFailure::Rejected(
                 Failure::Library(_) | Failure::Decode(_) | Failure::VideoDecode(_),
@@ -339,6 +344,14 @@ fn refuse_damage(stop: super::Stop) -> super::Stop {
         }
         stop => stop,
     }
+}
+
+/// `left` in seconds, rounded up: a timeout of 0 would end an encode that has
+/// time left.
+#[cfg(feature = "transcode")]
+fn whole_seconds(left: std::time::Duration) -> u64 {
+    left.as_secs()
+        .saturating_add(u64::from(left.subsec_nanos() > 0))
 }
 
 /// A file next to the output, removed with this.
@@ -435,7 +448,8 @@ fn encode_and_copy(
         let input = Path::new(&command.input);
         super::encode::check_source(command, job.video, &[], job.reordered, input)?;
         // The encode keeps the clock of its source, or a multiple of it.
-        common_timescale(movie.timescale, probe(open(video.input)?)?.timescale)?;
+        let other = probe(open(video.input)?)?;
+        options.movie_timescale = Some(common_timescale(movie.timescale, other.timescale)?);
         Some(request)
     } else {
         if command.experimental
@@ -507,8 +521,12 @@ fn encode_and_copy(
         // Holds the file until the output is written.
         let mut _temporary = None;
         if let (Some(request), Some(encode)) = (&request, &job.encode) {
+            // Refused here, not after the video's encode.
+            encoded
+                .mp4_timescale(options.movie_timescale.unwrap_or(movie.timescale))
+                .map_err(crate::transcode::failure)?;
             let request = crate::transcode::Request {
-                timeout: deadline.saturating_duration_since(Instant::now()).as_secs(),
+                timeout: whole_seconds(deadline.saturating_duration_since(Instant::now())),
                 ..request.clone()
             };
             let temporary =
@@ -572,7 +590,7 @@ fn encode_and_copy(
 #[cfg(all(test, feature = "transcode"))]
 mod tests {
     use super::super::Stop;
-    use super::{Temporary, refuse_damage};
+    use super::{Temporary, refuse_damage, whole_seconds};
     use crate::error::Failure;
     use crate::output::WriteFailure;
     use coreav_decode::{Error, ErrorKind};
@@ -599,6 +617,27 @@ mod tests {
             let failure = WriteFailure::Rejected(Failure::Encode(Error::new(kind, "stopped")));
             let stop = refuse_damage(Stop::Failed(failure));
             assert_eq!(matches!(stop, Stop::Refused(_)), refused, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn only_damaged_video_reaches_the_fallback() {
+        for (kind, refused) in [
+            (ErrorKind::InvalidData, true),
+            (ErrorKind::Timeout, false),
+            (ErrorKind::Io, false),
+        ] {
+            let failure = WriteFailure::Rejected(Failure::VideoDecode(Error::new(kind, "stopped")));
+            let stop = refuse_damage(Stop::Failed(failure));
+            assert_eq!(matches!(stop, Stop::Refused(_)), refused, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_part_of_a_second_is_time_left() {
+        use std::time::Duration;
+        for (left, seconds) in [(0, 0), (1, 1), (999, 1), (1000, 1), (1001, 2)] {
+            assert_eq!(whole_seconds(Duration::from_millis(left)), seconds);
         }
     }
 }

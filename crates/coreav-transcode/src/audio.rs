@@ -503,10 +503,30 @@ impl EncodedAudio {
         self.write_packets(deadline, out)
     }
 
+    /// The movie timescale of [`Self::into_mp4`]: `movie_timescale`, or the
+    /// least common multiple of that and the media timescale where an edit
+    /// would round. One above 2^31 - 1 is refused.
+    pub fn mp4_timescale(&self, movie_timescale: u32) -> Result<u32, Error> {
+        let end = self.start.saturating_add(self.summary.samples);
+        let exact = [self.start, end].iter().all(|time| {
+            u128::from(*time)
+                .saturating_mul(u128::from(movie_timescale))
+                .checked_rem(u128::from(self.timescale))
+                == Some(0)
+        });
+        if exact {
+            return Ok(movie_timescale);
+        }
+        least_common_multiple(movie_timescale, self.timescale)
+            .filter(|timescale| i32::try_from(*timescale).is_ok())
+            .ok_or_else(|| {
+                Error::Unsupported("encoded audio with a movie timescale above 31 bits".into())
+            })
+    }
+
     /// This checked stream alone as an MP4 file to read, for a remux that
-    /// copies it beside other streams. Its movie timescale is
-    /// `movie_timescale`, or the least common multiple of that and the media
-    /// timescale where an edit would round. `language` is its track's.
+    /// copies it beside other streams, with the movie timescale of
+    /// [`Self::mp4_timescale`]. `language` is its track's.
     pub fn into_mp4(
         self,
         movie_timescale: u32,
@@ -519,20 +539,7 @@ impl EncodedAudio {
             minor: 512,
             compatible: vec![FourCc(*b"isom")],
         };
-        let end = self.start.saturating_add(self.summary.samples);
-        let exact = [self.start, end].iter().all(|time| {
-            u128::from(*time)
-                .saturating_mul(u128::from(movie_timescale))
-                .checked_rem(u128::from(self.timescale))
-                == Some(0)
-        });
-        let movie_timescale = if exact {
-            movie_timescale
-        } else {
-            least_common_multiple(movie_timescale, self.timescale).ok_or_else(|| {
-                Error::Unsupported("encoded audio with a movie timescale above 31 bits".into())
-            })?
-        };
+        let movie_timescale = self.mp4_timescale(movie_timescale)?;
         let mut head = Vec::new();
         self.write_mp4_head(
             file_type,

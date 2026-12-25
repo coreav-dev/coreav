@@ -18,7 +18,7 @@ The video copy is checked before the audio is encoded, so a file the copy refuse
 
 An encoded video is first written to a temporary file next to the output, by the encode of its input alone with the command's video options. That encode decides what is accepted, so a video it refuses is refused here too. The temporary file then takes the place of the copied video's input and is removed when the command ends. It needs space for one more copy of the encoded video. An encode into the output itself would avoid that, but it would need a second writer that joins an encoded video with another input's audio.
 
-The movie clock of the output starts from the least common multiple of the clocks of the first input and the video's file, because every input's clock must divide the output's. The encode keeps its input's clock, so this multiple is checked against 2^31 - 1 before anything is encoded.
+The movie clock of the output starts from the least common multiple of the clocks of the first input and the video's file, because every input's clock must divide the output's. The encode keeps its input's clock, so this multiple is checked against 2^31 - 1 before anything is encoded, and the multiple that the encoded audio needs before the video is encoded.
 
 The temporary file keeps the durations its encode declares. When an edit of the source ends in the middle of a frame, the output's edit ends there too, as in the encode of that input alone.
 

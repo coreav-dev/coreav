@@ -729,6 +729,34 @@ fn an_encoder_failure_beside_copied_video_reaches_the_fallback() {
     let result = command.env("COREAV_FFMPEG", &program).output().unwrap();
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(stderr.contains("above 31 bits"), "{stderr}");
+
+    // So is a clock that the encoded audio raises, before the video's encode.
+    let script = format!(
+        "#!/bin/sh\ncase \"$*\" in *libx264*) exit 1;; esac\nexec '{}' \"$@\"\n",
+        Path::new(real).display()
+    );
+    std::fs::write(&program, script).unwrap();
+    let fine = ["-movie_timescale", "24000000"];
+    files.make("fine.mp4", "64x48", "48000", ["0", "0"], &fine);
+    let uneven = ["-af", "atrim=end_sample=30003"];
+    files.make("uneven.mp4", "64x48", "44100", ["0", "0"], &uneven);
+    let encode = [
+        "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-c:a", "aac",
+    ];
+    for (first, why) in [
+        ("plain.mp4", "a stream the encoder fails on"),
+        ("fine.mp4", "above 31 bits"),
+    ] {
+        let mut command = files.command(&[first, "uneven.mp4"], &encode, "out.mp4");
+        command.env("COREAV_FFMPEG", &program);
+        command
+            .env_remove("COREAV_X264")
+            .env("PATH", "/usr/bin:/bin");
+        let result = command.output().unwrap();
+        assert_eq!(result.status.code(), Some(4), "{first}: {result:?}");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains(why), "{first}: {stderr}");
+    }
 }
 
 #[test]
