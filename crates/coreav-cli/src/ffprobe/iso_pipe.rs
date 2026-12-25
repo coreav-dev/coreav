@@ -5,7 +5,7 @@
 use super::iso::{Head, head, only_empty_edits, stream, video_info, video_rates};
 use super::model::Value;
 use super::video::VideoInfo;
-use super::{Reach, Report, StreamKind};
+use super::{Reach, Report, Stream, StreamKind};
 use crate::error::Failure;
 use coreav_isobmff::{Budget, Codec, Color, EditList, Limits, Movie, Profile, Source, Track};
 
@@ -55,6 +55,9 @@ const DECODED: [&str; 17] = [
     "bits_per_raw_sample",
 ];
 
+/// The entries that say what a stream holds.
+const CODEC: [&str; 3] = ["codec_name", "codec_long_name", "codec_type"];
+
 fn unqualified() -> Failure {
     Failure::Unsupported("this MP4 layout is not qualified on standard input".to_owned())
 }
@@ -73,8 +76,10 @@ pub(super) fn apply<S: Source>(
     limits: &Limits,
     reach: Reach,
 ) -> Result<(), Failure> {
-    if reach == Reach::Any {
-        return Ok(());
+    match reach {
+        Reach::Any => return Ok(()),
+        Reach::Whole => return in_file_order(report, movie, source, limits),
+        Reach::Held | Reach::Forward | Reach::Tables => {}
     }
     let picture_chapters = report.streams.iter().any(|stream| {
         stream
@@ -109,7 +114,7 @@ pub(super) fn apply<S: Source>(
                 .all(|s| matches!(s.kind, StreamKind::Video | StreamKind::Audio)),
     )?;
     match reach {
-        Reach::Any => Ok(()),
+        Reach::Any | Reach::Whole => Ok(()),
         Reach::Held => sampled(movie, source, limits),
         Reach::Forward => interleaved(movie, source, size, limits),
         Reach::Tables => without_samples(report, movie, source, size, limits),
@@ -183,6 +188,97 @@ fn interleaved<S: Source>(
         .map_err(Failure::library)
 }
 
+/// Takes out of `report` what `ffprobe` would have to go back for: the time
+/// code and chapter samples, and the tracks that it has not met where its
+/// reading in file order ends ([`met_before_the_end`]).
+fn in_file_order<S: Source>(
+    report: &mut Report,
+    movie: &Movie,
+    source: &mut S,
+    limits: &Limits,
+) -> Result<(), Failure> {
+    for stream in &mut report.streams {
+        stream.tags.retain(|(key, _)| key != "timecode");
+    }
+    if !movie.chapter_references.is_empty() {
+        let mut plain = movie.clone();
+        plain.chapter_references.clear();
+        for (track, reported) in plain.tracks.iter().zip(&mut report.streams) {
+            if movie.chapter_references.contains(&track.track_id) {
+                let head = head(&plain, track, &mut *source, limits).map_err(Failure::library)?;
+                let text = stream(&plain, track, &head, None, None);
+                restate(reported, &text, &CODEC);
+            }
+        }
+    }
+    let Some(met) = met_before_the_end(movie, source, limits) else {
+        return Ok(());
+    };
+    let unmet = movie.tracks.iter().zip(&mut report.streams).zip(met);
+    for ((track, reported), _) in unmet.filter(|(_, met)| !met) {
+        // Other codecs keep the entries of a file on disk: what `ffprobe`
+        // lacks of them is not known.
+        if let Ok(undecoded) = undecoded(movie, track, source, limits) {
+            restate(reported, &undecoded, &DECODED);
+        }
+    }
+    Ok(())
+}
+
+/// Which tracks have a sample read before `ffprobe` meets one stored more
+/// than [`HELD`] behind what it has read, where it stops; one less far behind
+/// may be found, depending on the pipe's writer. `None` where it reads them
+/// all, or where the sample tables cannot be read or place more than
+/// [`PLACED`]. Of the tracks' next samples it reads the first in the file
+/// (found black box: 1,800 files of shuffled chunks).
+fn met_before_the_end<S: Source>(
+    movie: &Movie,
+    source: &mut S,
+    limits: &Limits,
+) -> Option<Vec<bool>> {
+    let mut samples = Vec::with_capacity(movie.tracks.len());
+    let mut left = PLACED;
+    for track in &movie.tracks {
+        let mut budget = Budget::new(limits);
+        let packets = movie
+            .packets(track.index, &mut *source, limits, &mut budget)
+            .ok()?;
+        let mut placed = Vec::new();
+        for packet in packets {
+            let packet = packet.ok()?;
+            left = left.checked_sub(1)?;
+            placed.push((packet.offset, u64::from(packet.size)));
+        }
+        samples.push(placed.into_iter());
+    }
+    let mut met = vec![false; samples.len()];
+    let mut read = 0u64;
+    loop {
+        let next = samples.iter().enumerate().filter_map(|(index, samples)| {
+            let (offset, size) = samples.as_slice().first()?;
+            Some((*offset, index, *size))
+        });
+        let (offset, index, size) = next.min()?;
+        if offset.saturating_add(HELD) < read {
+            return Some(met);
+        }
+        read = read.max(offset.saturating_add(size));
+        samples.get_mut(index)?.next();
+        *met.get_mut(index)? = true;
+    }
+}
+
+/// Gives the entries `keys` of `reported` the values that `other` has.
+fn restate(reported: &mut Stream, other: &Stream, keys: &[&str]) {
+    for (key, value) in &mut reported.entries {
+        if keys.contains(key) {
+            if let Some((_, own)) = other.entries.iter().find(|(k, _)| k == key) {
+                value.clone_from(own);
+            }
+        }
+    }
+}
+
 /// Replaces what only samples show in the entries of H.264 and AAC tracks.
 fn without_samples<S: Source>(
     report: &mut Report,
@@ -196,37 +292,40 @@ fn without_samples<S: Source>(
         let head = head(movie, track, &mut *source, limits).map_err(Failure::library)?;
         let (offset, _) = head.first.ok_or_else(unqualified)?;
         require(
-            track.descriptions == 1
-                && !track.external_data
-                && track.warnings.is_empty()
-                && matches!(track.edit_list, EditList::None | EditList::Simple { .. })
+            matches!(track.edit_list, EditList::None | EditList::Simple { .. })
                 && size.saturating_sub(offset) > HELD,
         )?;
         if unreached.is_none_or(|(_, first)| offset < first) {
             unreached = Some((index, offset));
         }
-        let mut bare = track.clone();
-        bare.description.profile = None;
-        let info = match track.description.codec {
-            Codec::H264 => Some(undecoded_avc(movie, track, &mut bare, &head, source)?),
-            Codec::Aac => {
-                require(plain_aac(track))?;
-                None
-            }
-            _ => return Err(unqualified()),
-        };
-        let undecoded = stream(movie, &bare, &head, info, None);
-        for (key, value) in &mut reported.entries {
-            if DECODED.contains(key) {
-                if let Some((_, own)) = undecoded.entries.iter().find(|(k, _)| k == key) {
-                    value.clone_from(own);
-                }
-            }
-        }
+        let undecoded = undecoded(movie, track, &mut *source, limits)?;
+        restate(reported, &undecoded, &DECODED);
     }
     require(unreached.is_some())?;
     report.unreached = unreached;
     Ok(())
+}
+
+/// An H.264 or AAC track described from the movie box alone.
+fn undecoded<S: Source>(
+    movie: &Movie,
+    track: &Track,
+    source: &mut S,
+    limits: &Limits,
+) -> Result<Stream, Failure> {
+    require(track.descriptions == 1 && !track.external_data && track.warnings.is_empty())?;
+    let head = head(movie, track, &mut *source, limits).map_err(Failure::library)?;
+    let mut bare = track.clone();
+    bare.description.profile = None;
+    let info = match track.description.codec {
+        Codec::H264 => Some(undecoded_avc(movie, track, &mut bare, &head, source)?),
+        Codec::Aac => {
+            require(plain_aac(track))?;
+            None
+        }
+        _ => return Err(unqualified()),
+    };
+    Ok(stream(movie, &bare, &head, info, None))
 }
 
 fn undecoded_avc<S: Source>(

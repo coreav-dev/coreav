@@ -316,6 +316,9 @@ pub struct ItemData {
     /// Where the value starts in the file; for a compressed movie box
     /// ([`Metadata::compressed`]), in the inflated box.
     pub offset: u64,
+    /// The box follows the entry's header, or the `data` box before it, with
+    /// nothing between them, and states its size in 32 bits.
+    pub adjacent: bool,
 }
 
 /// One entry of a Nero chapter list.
@@ -518,6 +521,16 @@ impl<S: Source> Reader<'_, S> {
         }
         self.large_tags = large;
         Ok(Some(data))
+    }
+
+    /// Whether `part` states its size in 32 bits. A size of zero, which
+    /// stands for the rest of the enclosing box, does not.
+    fn stated(&mut self, part: &BoxHeader, entry: &BoxHeader) -> Result<bool, Error> {
+        if part.header_len != 8 || part.end() < entry.end() {
+            return Ok(part.header_len == 8);
+        }
+        let size = self.read(part.offset, 4)?;
+        Ok(size.is_some_and(|size| size != [0; 4]))
     }
 
     /// At most `max` bytes of the payload of `header`.
@@ -804,6 +817,7 @@ impl<S: Source> Reader<'_, S> {
         for entry in self.children(ilst.payload_offset(), ilst.end())? {
             let keyed = keyed(entry.kind, keys);
             let (mut mean, mut name, mut data) = (None, None, Vec::new());
+            let mut next = entry.payload_offset();
             for part in self.children(entry.payload_offset(), entry.end())? {
                 match &part.kind.0 {
                     b"data" => {
@@ -815,10 +829,13 @@ impl<S: Source> Reader<'_, S> {
                             self.tag(&part)?
                         };
                         if let Some(payload) = payload {
-                            data.extend(item_data(
-                                payload,
-                                part.payload_offset().saturating_add(8),
-                            ));
+                            let value = part.payload_offset().saturating_add(8);
+                            if let Some(mut read) = item_data(payload, value) {
+                                read.adjacent =
+                                    part.offset == next && self.stated(&part, &entry)?;
+                                data.push(read);
+                                next = part.end();
+                            }
                         } else if cover {
                             self.complete = complete;
                             self.cover_left_out = true;
@@ -959,6 +976,7 @@ fn item_data(mut payload: Vec<u8>, offset: u64) -> Option<ItemData> {
         locale,
         value: payload,
         offset,
+        adjacent: false,
     })
 }
 

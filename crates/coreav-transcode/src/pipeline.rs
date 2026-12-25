@@ -87,6 +87,13 @@ const ENCODER_FIXED_BYTES: u64 = 1 << 30;
 /// at any keyframe, so it is far faster on a file without closer pictures
 /// that decoding can start at.
 const MAX_PREROLL: usize = 3_000;
+/// Most pictures decoded before a picture and shown after it, in every codec
+/// [`times_in_decode_order`] names (H.264 A.3.1, `max_num_reorder_frames`).
+const MAX_REORDERED: usize = 16;
+/// The largest packet, and how much of its start, read for the header of its
+/// first slice ([`shown_in_order`]).
+const MAX_HEADED_PACKET: u64 = 16 << 20;
+const MAX_HEADER: usize = 64 << 10;
 /// The encoder's address space is at most this many times the decode
 /// budget, and at most half the host's memory.
 const ENCODER_BUDGET_TIMES: u64 = 4;
@@ -648,6 +655,7 @@ fn execute<S: Source, W: Write>(
     }
     let mut video_end = None;
     let mut first = 0;
+    let mut end = video.packets.len();
     let prepared = match mode {
         VideoMode::H264 => {
             let mut presented = Presented::of(&video)?;
@@ -702,6 +710,7 @@ fn execute<S: Source, W: Write>(
             }
             if let Some(limit) = options.limit {
                 video_end = Some(presented.limit(limit, video.time_base)?);
+                end = presented.decode_end(&video, &mut source, first);
             }
             PreparedVideo::H264 {
                 presented,
@@ -879,12 +888,9 @@ fn execute<S: Source, W: Write>(
         cap: limits.max_pending_bytes / 4,
         stall: PACE_STALL,
     };
-    for (index, packet) in video.packets.iter().enumerate().skip(first) {
+    for (index, packet) in video.packets.iter().enumerate().take(end).skip(first) {
         if Instant::now() >= deadline {
             return Err(timed_out());
-        }
-        if run.full() {
-            break;
         }
         // Past the cap, wait for the decoder before sending more: a decoder
         // slower than the reads (a long ProRes file through the fallback)
@@ -1340,6 +1346,29 @@ impl Presented {
         seconds(i128::from(*last) + i128::from(duration)).ok_or_else(overflow)
     }
 
+    /// How many of the stream's packets the frames kept depend on, when
+    /// decoding starts at the packet `first`. Nothing after them is decoded, so
+    /// damage there cannot fail the output.
+    fn decode_end<S: Source>(&self, video: &VideoStream, source: &mut S, first: usize) -> usize {
+        let last = self.sources.last();
+        let kept = video
+            .packets
+            .iter()
+            .rposition(|p| p.presented && Some(&p.pts) <= last)
+            .map_or(0, |index| index.saturating_add(1));
+        if !times_in_decode_order(video) {
+            return kept;
+        }
+        // The times do not tell then which packets hold the frames shown first.
+        let reordered = most_reordered(video.stream.config.as_ref());
+        let end = kept.saturating_add(reordered).min(video.packets.len());
+        if end == kept || shown_in_order(video, source, first..kept, end, reordered) {
+            kept
+        } else {
+            end
+        }
+    }
+
     /// The interval between the frames, when it is one and the same.
     fn interval(&self) -> Option<i64> {
         let mut steps = self.times.windows(2).map(|w| match w {
@@ -1438,6 +1467,55 @@ fn times_in_decode_order(video: &VideoStream) -> bool {
     reorders
         && video.container == Container::Mp4
         && video.packets.iter().all(|p| p.dts == Some(p.pts))
+}
+
+/// Whether the coded pictures show that no packet of `kept..end` is shown
+/// before one of the `kept` ([`annexb::shown_in_order`]).
+fn shown_in_order<S: Source>(
+    video: &VideoStream,
+    source: &mut S,
+    kept: std::ops::Range<usize>,
+    end: usize,
+    reordered: usize,
+) -> bool {
+    let Some(record) = video
+        .stream
+        .config
+        .as_ref()
+        .filter(|config| config.kind == coreav_decode::ConfigKind::Avcc)
+    else {
+        return false;
+    };
+    let std::ops::Range {
+        start: first,
+        end: kept,
+    } = kept;
+    // The pictures from a keyframe on are shown after those before it.
+    let end = (kept..end)
+        .find(|index| video.packets.get(*index).is_some_and(|p| p.keyframe))
+        .unwrap_or(end);
+    let samples = (first..end).map(|index| {
+        // One that cannot be read has no header, as a damaged one.
+        let mut sample = video
+            .read_packet(source, index, MAX_HEADED_PACKET)
+            .unwrap_or_default();
+        sample.truncate(MAX_HEADER);
+        sample
+    });
+    // Every kept picture counts: one decoded long before the others may be
+    // shown after them all.
+    let kept = kept.saturating_sub(first);
+    annexb::shown_in_order(&record.data, samples, kept, reordered)
+}
+
+/// Most pictures that a stream with this configuration has before a picture in
+/// decode order and after it in display order.
+fn most_reordered(config: Option<&coreav_decode::CodecConfig>) -> usize {
+    config
+        .filter(|config| config.kind == coreav_decode::ConfigKind::Avcc)
+        .and_then(|config| annexb::most_reordered(&config.data))
+        .and_then(|frames| usize::try_from(frames).ok())
+        .map_or(MAX_REORDERED, |frames| frames.min(MAX_REORDERED))
 }
 
 /// `num / den` frames a second as the encoder's rate: the nearer of the
@@ -1706,15 +1784,6 @@ impl VideoRun<'_> {
             Self::H264(run) => presented_frame(run, frame),
             #[cfg(feature = "svt-av1")]
             Self::Av1(run) => run.presented(frame),
-        }
-    }
-
-    /// Whether the output limit's frames are all sent.
-    fn full(&self) -> bool {
-        match self {
-            Self::H264(run) => run.keep.is_some_and(|keep| run.sent_pts.len() >= keep),
-            #[cfg(feature = "svt-av1")]
-            Self::Av1(_) => false,
         }
     }
 
@@ -2576,6 +2645,52 @@ mod tests {
         ));
     }
     use super::*;
+
+    #[test]
+    fn a_stream_reorders_what_it_declares_or_the_most_h264_allows() {
+        let record = |sps: &[u8]| coreav_decode::CodecConfig {
+            kind: coreav_decode::ConfigKind::Avcc,
+            data: [&[1, 100, 0, 10, 0xff, 0xe1, 0, sps.len() as u8], sps].concat(),
+        };
+        let two = [
+            0x67, 0x64, 0x00, 0x0a, 0xac, 0xd9, 0x44, 0x7b, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00,
+            0x10, 0x00, 0x00, 0x03, 0x01, 0x40, 0xf1, 0x22, 0x59, 0x60,
+        ];
+        let none = [
+            0x67, 0x64, 0x00, 0x0a, 0xac, 0xb2, 0x08, 0xf6, 0x02, 0x20, 0x00, 0x00, 0x03, 0x00,
+            0x20, 0x00, 0x00, 0x03, 0x02, 0x81, 0xe2, 0x44, 0xc9,
+        ];
+        assert_eq!(most_reordered(Some(&record(&two))), 2);
+        assert_eq!(most_reordered(Some(&record(&none))), 0);
+        assert_eq!(most_reordered(Some(&record(&two[..18]))), 16);
+        assert_eq!(most_reordered(None), 16);
+        // Without a declaration: 1280x720 at level 3.1, 1920x1080 at level 4
+        // and 64x48 at level 1.2.
+        let hd = [0x27, 0x64, 0x00, 0x1f, 0xac, 0x56, 0x80, 0x50, 0x05, 0xb9];
+        let full_hd = [
+            0x27, 0x42, 0x00, 0x28, 0xab, 0x40, 0x3c, 0x01, 0x13, 0xf2, 0xa0,
+        ];
+        let small = [
+            0x27, 0x64, 0x00, 0x0c, 0xac, 0x56, 0x83, 0x0d, 0xe0, 0x41, 0x86, 0x50,
+        ];
+        assert_eq!(most_reordered(Some(&record(&hd))), 5);
+        assert_eq!(most_reordered(Some(&record(&full_hd))), 4);
+        assert_eq!(most_reordered(Some(&record(&small))), 16);
+        // The 1280x720 set with 8 reference frames, and with picture order
+        // count type 2.
+        let references = [
+            0x27, 0x64, 0x00, 0x1f, 0xac, 0x56, 0x24, 0x05, 0x00, 0x5b, 0x90,
+        ];
+        let in_order = [0x27, 0x64, 0x00, 0x1f, 0xac, 0x4d, 0x00, 0xa0, 0x0b, 0x72];
+        assert_eq!(most_reordered(Some(&record(&references))), 8);
+        assert_eq!(most_reordered(Some(&record(&in_order))), 0);
+        let mut intra = hd;
+        intra[2] = 0x10;
+        assert_eq!(most_reordered(Some(&record(&intra))), 0);
+        let mut unknown_level = hd;
+        unknown_level[3] = 7;
+        assert_eq!(most_reordered(Some(&record(&unknown_level))), 16);
+    }
 
     #[test]
     fn native_matroska_retry_keeps_io_and_malformed_errors_terminal() {

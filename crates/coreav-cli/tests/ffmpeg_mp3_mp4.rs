@@ -259,7 +259,8 @@ fn boundary_lengths_keep_whole_frames_and_the_presented_samples() {
 
 /// A seek and a limit can end the audio at such a length too: 47 samples past
 /// whole frames, where FFmpeg's file lists one more packet and decodes to 47
-/// more samples, and 48, where the files are alike.
+/// more samples, and 48, where the files are alike. Of fewer than 47 samples
+/// in all, FFmpeg's edit presents 47.
 #[test]
 fn limits_at_boundary_lengths_decode_to_the_presented_samples() {
     let fixture = Fixture::new("mp3-mp4-limit-boundary");
@@ -267,7 +268,16 @@ fn limits_at_boundary_lengths_decode_to_the_presented_samples() {
     let tone = "sine=frequency=440:sample_rate=44100:duration=2";
     lossless(&fixture, "source.mp4", tone, &[]);
     let options = ["-c:a", "libmp3lame", "-q", "2"];
-    for (limit, samples, past) in [("0.680249", 29_999, 47), ("0.680272", 30_000, 0)] {
+    // The stored frames, the edit's samples, the listed packets and the
+    // decoded samples, of CoreAV's file and of FFmpeg's.
+    for (limit, expected) in [
+        (
+            "0.680249",
+            [(28, 29_999, 27, 29_999), (28, 29_999, 28, 30_046)],
+        ),
+        ("0.680272", [(28, 30_000, 28, 30_000); 2]),
+        ("0.000726", [(2, 32, 1, 32), (2, 47, 1, 47)]),
+    ] {
         let input = ["-ss", "0.24", "-t", limit];
         let result = native(dir, &input, "source.mp4", &options, "mine.mp4");
         assert!(result.status.success(), "{limit}: {result:?}");
@@ -276,23 +286,23 @@ fn limits_at_boundary_lengths_decode_to_the_presented_samples() {
             &[&input[..], &source, &options, &["theirs.mp4"]].concat(),
             dir,
         );
-        // The stored frames, the edit's samples, the listed packets and the
-        // decoded samples.
         let audio = |file: &str| {
-            let entries = "stream=nb_frames,duration_ts";
-            let stated = ["-select_streams", "a", "-show_entries", entries];
-            let stated = probe(dir, &[&stated[..], &["-of", "csv=p=0", file]].concat());
+            let stated = |entry: &str| -> u64 {
+                let select = ["-select_streams", "a", "-show_entries", entry];
+                probe(dir, &[&select[..], &["-of", "csv=p=0", file]].concat())
+                    .trim()
+                    .parse()
+                    .unwrap()
+            };
             let decode = ["-i", file, "-map", "0:a", "-f", "s16le", "audio.pcm"];
             ffmpeg(&decode, dir);
             let decoded = std::fs::metadata(dir.join("audio.pcm")).unwrap().len() / 2;
             let packets = audio_packets(dir, file).lines().count();
-            (stated.trim().to_owned(), packets, decoded)
+            let frames = stated("stream=nb_frames");
+            (frames, stated("stream=duration_ts"), packets, decoded)
         };
-        let stated = format!("{samples},28");
-        let extra = usize::from(past > 0);
-        assert_eq!(audio("mine.mp4"), (stated.clone(), 28 - extra, samples));
-        assert_eq!(audio("theirs.mp4"), (stated, 28, samples + past));
-        if past == 0 {
+        assert_eq!(["mine.mp4", "theirs.mp4"].map(audio), expected, "{limit}");
+        if expected[0] == expected[1] {
             assert_eq!(observed(dir, "mine.mp4"), observed(dir, "theirs.mp4"));
         }
     }

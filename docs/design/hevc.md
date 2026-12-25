@@ -36,7 +36,7 @@ The decoder has three crate boundaries. The parser, scalar kernel and backend cr
 
 | Crate | Responsibility | Safety |
 |---|---|---|
-| `coreav-hevc` | NAL and parameter parsing, CABAC, CTU traversal, reconstruction control, POC, reference picture sets and DPB | `forbid(unsafe_code)` |
+| `coreav-hevc` | NAL and parameter parsing, CABAC, CTU traversal, reconstruction control, POC, reference picture sets and DPB | `forbid(unsafe_code)` in every module except the private `fast` module ([entropy note](hevc-entropy.md)) |
 | `coreav-kernels-hevc` | Scalar transforms, prediction, interpolation, deblocking and SAO, followed by measured SIMD kernels | Safe scalar reference first; each future unsafe exception needs its own scoped policy record and `docs/unsafe-sites.md` entries |
 | `coreav-backend-hevc` | Packet and frame adaptation to `coreav-decode`, caller limits, output ordering and metadata | `forbid(unsafe_code)` |
 
