@@ -1086,6 +1086,7 @@ impl Encoder {
                 .iter()
                 .chain([look])
                 .any(|picture| picture.costs.brightness_changes);
+        codec::FADE.store(!idr && brightness_changes, std::sync::atomic::Ordering::Relaxed);
         let slice = syntax::Slice {
             idr,
             b: false,
@@ -1100,7 +1101,7 @@ impl Encoder {
                 anchor.y,
                 interval == 1 || (idr && compact),
                 if idr && interval > 1 && !compact {
-                    crate::rate::I_QP_OFFSET
+                    codec::ioff()
                 } else {
                     0
                 },
