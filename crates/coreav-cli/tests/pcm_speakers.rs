@@ -150,6 +150,12 @@ fn pcm_that_ffmpeg_writes_keeps_the_oracles_layout() {
             "5.1.2",
             "octagonal",
             "7.1.4",
+            "7.1.2",
+            "7.2.3",
+            "9.1.4",
+            "9.1.6",
+            "hexadecagonal",
+            "22.2",
         ] {
             let file = fixture(&format!("written.{kind}"));
             let source = format!("anullsrc=r=48000:cl={layout},atrim=end_sample=64");
@@ -214,6 +220,12 @@ fn labels_and_bitmaps_name_the_oracles_speakers() {
     cut.truncate(cut.len() - 8);
     let size = u32::try_from(cut.len()).unwrap();
     cut[..4].copy_from_slice(&size.to_be_bytes());
+    // Two descriptions stored and another number stated.
+    let miscounted = |stated: u8| {
+        let mut chan = chan(0, 0, &[1, 2]);
+        chan[23] = stated;
+        sowt(2, chan)
+    };
     let wave = |inner: &[u8]| sized(b"wave", &[&sized(b"frma", b"sowt")[..], inner].concat());
     let (downmix, side) = (chan(103 << 16 | 2, 0, &[]), chan(0, 0, &[5, 6]));
     entries.extend([
@@ -227,6 +239,8 @@ fn labels_and_bitmaps_name_the_oracles_speakers() {
         sowt(2, chan(0, 0, &[1, 1])),
         sowt(6, chan(121 << 16 | 5, 0, &[])),
         sowt(2, cut),
+        miscounted(1),
+        miscounted(3),
         sowt(2, full(b"chan", &quad[..2], &[])),
         sowt(2, Vec::new()),
         sowt(2, wave(&downmix)),
@@ -237,7 +251,7 @@ fn labels_and_bitmaps_name_the_oracles_speakers() {
         sowt(2, [downmix.clone(), wave(&side)].concat()),
     ]);
     for kind in [
-        b"twos", b"in24", b"in32", b"fl32", b"fl64", b"raw ", b"ulaw", b"alaw",
+        b"twos", b"in24", b"in32", b"fl32", b"fl64", b"raw ", b"ulaw", b"alaw", b"ima4", b"lpcm",
     ] {
         for boxes in [Vec::new(), downmix.clone()] {
             entries.push(Entry {
@@ -297,12 +311,13 @@ fn channel_configurations_and_positions_name_the_oracles_speakers() {
         entries.push(ipcm(3, &explicit(Some(base), &[2, 0, 1])));
         entries.push(ipcm(3, &defined(Some(base), 3, 0)));
     }
-    let raw: [(u8, &[u8]); 14] = [
+    let raw: [(u8, &[u8]); 15] = [
         (6, &[1, 0, 0, 0, 0x10, 6, 6, 0]),
         (6, &[1, 0, 0, 0, 0x10, 6, 6, 2]),
         (6, &[1, 0, 0, 0, 0x10, 6, 6, 0x10]),
         (3, &[1, 0, 0, 0, 0x11, 3, 0, 4, 0, 1, 2, 3]),
         (2, &[0, 0, 0, 0, 2, 2]),
+        (2, &[0, 0, 0, 0, 2, 0, 2, 3]),
         (2, &[0, 0, 0, 0, 3, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
         (2, &[0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0]),
         (2, &[1, 0, 0, 0, 0x21, 2, 2, 0]),
