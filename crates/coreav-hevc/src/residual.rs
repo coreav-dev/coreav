@@ -214,8 +214,7 @@ impl<D: Decide> Bins for Engine<'_, '_, '_, D> {
         increments: &[u8; 16],
         positions: usize,
     ) -> Result<u16> {
-        self.cabac
-            .decision_run(self.decide, contexts, base, increments, positions)
+        self.decide.run(self.cabac, contexts, base, increments, positions)
     }
 
     #[inline(always)]

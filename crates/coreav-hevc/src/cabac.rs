@@ -84,6 +84,14 @@ pub(crate) struct Decision {
 /// 256 to 510, at most 54 bits of `lookahead` and a `value` below `range << lookahead`.
 pub(crate) trait Decide: Copy {
     fn decide(self, context: Context, value: u64, range: u32, lookahead: u32) -> Decision;
+    fn run(
+        self,
+        cabac: &mut Cabac<'_, '_>,
+        contexts: &mut [Context],
+        base: usize,
+        increments: &[u8; 16],
+        positions: usize,
+    ) -> Result<u16>;
 }
 
 /// Safe code for every CPU.
@@ -91,6 +99,17 @@ pub(crate) trait Decide: Copy {
 pub(crate) struct Portable;
 
 impl Decide for Portable {
+    #[inline(never)]
+    fn run(
+        self,
+        cabac: &mut Cabac<'_, '_>,
+        contexts: &mut [Context],
+        base: usize,
+        increments: &[u8; 16],
+        positions: usize,
+    ) -> Result<u16> {
+        cabac.decision_run(self, contexts, base, increments, positions)
+    }
     #[inline(always)]
     fn decide(self, context: Context, value: u64, range: u32, lookahead: u32) -> Decision {
         let state = context.0 << 1 & 0xfc;
@@ -293,7 +312,7 @@ impl<'a, 'b> Cabac<'a, 'b> {
     ///
     /// The interval stays in local variables between refills, and the bin budget is charged
     /// once; a failure refunds the bins that were not started.
-    #[inline(never)]
+    #[inline(always)]
     pub(crate) fn decision_run(
         &mut self,
         engine: impl Decide,

@@ -95,7 +95,31 @@ const fn tables() -> Tables {
     out
 }
 
+#[target_feature(enable = "bmi1,bmi2,lzcnt,movbe,popcnt")]
+#[inline(never)]
+fn run(
+    bmi: Bmi,
+    cabac: &mut Cabac<'_, '_>,
+    contexts: &mut [Context],
+    base: usize,
+    increments: &[u8; 16],
+    positions: usize,
+) -> Result<u16> {
+    cabac.decision_run(bmi, contexts, base, increments, positions)
+}
+
 impl Decide for Bmi {
+    #[inline(always)]
+    fn run(
+        self,
+        cabac: &mut Cabac<'_, '_>,
+        contexts: &mut [Context],
+        base: usize,
+        increments: &[u8; 16],
+        positions: usize,
+    ) -> Result<u16> {
+        unsafe { run(self, cabac, contexts, base, increments, positions) }
+    }
     #[inline(always)]
     fn decide(self, context: Context, value: u64, range: u32, lookahead: u32) -> Decision {
         let mut value = value;
