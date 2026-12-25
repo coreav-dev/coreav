@@ -1,8 +1,11 @@
-use super::{Cell, Frame, Memory, Motion, MotionReference, ReclaimMemory, rows::SampleRows};
+use super::{
+    Cell, Frame, Memory, Motion, MotionReference, ReclaimMemory, Stored, rows::SampleRows,
+    storage::with_samples,
+};
 use crate::{Error, PictureInfo, Result, dpb::References};
 use core::ops::Range;
 use coreav_kernels_hevc::{
-    self as kernels, BitDepth, BoundaryStrength, EdgeAxis, EdgeSegment, SaoBand, SaoEdge,
+    self as kernels, BitDepth, BoundaryStrength, EdgeAxis, EdgeSegment, Sample, SaoBand, SaoEdge,
 };
 
 /// Whether the edge of `cell` at `coordinate` bounds a transform block or a coding block.
@@ -138,13 +141,13 @@ struct Filter<'a> {
 
 /// Working lines for SAO over a picture filtered one CTU row at a time.
 #[derive(Default)]
-struct SaoRows {
+struct SaoRows<S> {
     /// The strongest SAO kind each component uses anywhere in the picture.
     used: [u8; 3],
     /// Deblocked samples of the current row and one line on each side.
-    source: Vec<u16>,
+    source: Vec<S>,
     /// The last deblocked line above the current row.
-    above: [Vec<u16>; 3],
+    above: [Vec<S>; 3],
 }
 
 fn rows(origin: usize) -> SampleRows<'static> {
@@ -155,22 +158,22 @@ fn rows(origin: usize) -> SampleRows<'static> {
     }
 }
 
-struct Band<'p> {
+struct Band<'p, S> {
     origin: usize,
     edges: Range<usize>,
-    planes: [&'p mut [u16]; 3],
+    planes: [&'p mut [S]; 3],
 }
 
 type Span = (Range<usize>, Range<usize>);
 type Slot = std::sync::Mutex<Option<(Counts, Result<()>)>>;
 
-fn split_rows<'p>(
-    plane: &'p mut [u16],
+fn split_rows<'p, S>(
+    plane: &'p mut [S],
     width: usize,
     scale: usize,
     spans: &[Span],
-) -> Result<[Option<&'p mut [u16]>; MAX_BANDS]> {
-    let mut parts: [Option<&'p mut [u16]>; MAX_BANDS] = Default::default();
+) -> Result<[Option<&'p mut [S]>; MAX_BANDS]> {
+    let mut parts: [Option<&'p mut [S]>; MAX_BANDS] = Default::default();
     let mut rest = plane;
     for (part, (samples, _)) in parts.iter_mut().zip(spans) {
         let length = samples
@@ -187,16 +190,16 @@ fn split_rows<'p>(
     Ok(parts)
 }
 
-fn split_bands<'p>(
-    planes: &'p mut [Vec<u16>; 3],
+fn split_bands<'p, S>(
+    planes: &'p mut [Vec<S>; 3],
     width: usize,
     spans: &[Span],
-) -> Result<[Option<Band<'p>>; MAX_BANDS]> {
+) -> Result<[Option<Band<'p, S>>; MAX_BANDS]> {
     let [y, cb, cr] = planes.each_mut();
     let luma = split_rows(y, width, 1, spans)?;
     let cb = split_rows(cb, width / 2, 2, spans)?;
     let cr = split_rows(cr, width / 2, 2, spans)?;
-    let mut bands: [Option<Band<'p>>; MAX_BANDS] = Default::default();
+    let mut bands: [Option<Band<'p, S>>; MAX_BANDS] = Default::default();
     for ((((band, (samples, edges)), y), cb), cr) in
         bands.iter_mut().zip(spans).zip(luma).zip(cb).zip(cr)
     {
@@ -308,9 +311,9 @@ impl<'a> Filter<'a> {
             .ok_or(Error::InvalidData("intra_cell_address"))
     }
 
-    fn deblock(
+    fn deblock<S: Sample>(
         &self,
-        planes: &mut [&mut [u16]; 3],
+        planes: &mut [&mut [S]; 3],
         sample_origin: usize,
         horizontal: bool,
         rows: Range<usize>,
@@ -331,9 +334,9 @@ impl<'a> Filter<'a> {
             }
             for left in (0..self.info.width as usize).step_by(1 << self.info.ctb_log2) {
                 if horizontal {
-                    self.deblock_ctu::<true>(planes, sample_origin, [left, y], counts)?;
+                    self.deblock_ctu::<S, true>(planes, sample_origin, [left, y], counts)?;
                 } else {
-                    self.deblock_ctu::<false>(planes, sample_origin, [left, y], counts)?;
+                    self.deblock_ctu::<S, false>(planes, sample_origin, [left, y], counts)?;
                 }
             }
         }
@@ -342,9 +345,9 @@ impl<'a> Filter<'a> {
 
     /// Filters the boundaries of one CTU at luma row `y`: every vertical boundary over four
     /// lines, or the one horizontal boundary above `y`.
-    fn deblock_ctu<const HORIZONTAL: bool>(
+    fn deblock_ctu<S: Sample, const HORIZONTAL: bool>(
         &self,
-        planes: &mut [&mut [u16]; 3],
+        planes: &mut [&mut [S]; 3],
         sample_origin: usize,
         [left, y]: [usize; 2],
         counts: &mut Counts,
@@ -509,12 +512,12 @@ impl<'a> Filter<'a> {
         clippy::too_many_arguments,
         reason = "separate source and output windows of one SAO band"
     )]
-    fn sao(
+    fn sao<S: Sample>(
         &self,
         component: usize,
-        source: Option<&[u16]>,
+        source: Option<&[S]>,
         source_start: usize,
-        output: &mut [u16],
+        output: &mut [S],
         output_origin: usize,
         rows: Range<usize>,
         counts: &mut Counts,
@@ -602,10 +605,10 @@ impl<'a> Filter<'a> {
 
     /// Filters one CTU row at a time: its vertical boundaries, then the horizontal
     /// boundaries and SAO of the row above, whose last lines they complete.
-    fn filter_rows(
+    fn filter_rows<S: Sample>(
         &self,
-        planes: &mut [&mut [u16]; 3],
-        sao: &mut SaoRows,
+        planes: &mut [&mut [S]; 3],
+        sao: &mut SaoRows<S>,
         counts: &mut Counts,
     ) -> Result<()> {
         let height = self.info.height as usize;
@@ -623,11 +626,11 @@ impl<'a> Filter<'a> {
         Ok(())
     }
 
-    fn finish_row(
+    fn finish_row<S: Sample>(
         &self,
-        planes: &mut [&mut [u16]; 3],
+        planes: &mut [&mut [S]; 3],
         rows: Range<usize>,
-        sao: &mut SaoRows,
+        sao: &mut SaoRows<S>,
         counts: &mut Counts,
     ) -> Result<()> {
         self.deblock(planes, 0, true, rows.clone(), counts)?;
@@ -644,12 +647,12 @@ impl<'a> Filter<'a> {
 
     /// Copies the deblocked lines that SAO reads for `rows` and keeps the last of them
     /// for the next row. Returns the component sample at which the copy starts.
-    fn sao_source(
+    fn sao_source<S: Sample>(
         &self,
         component: usize,
-        plane: &[u16],
+        plane: &[S],
         rows: &Range<usize>,
-        SaoRows { source, above, .. }: &mut SaoRows,
+        SaoRows { source, above, .. }: &mut SaoRows<S>,
     ) -> Result<usize> {
         let missing = Error::Internal("sao_source");
         let above = above.get_mut(component).ok_or(missing)?;
@@ -821,7 +824,10 @@ impl Frame {
         }
     }
 
-    fn filter_parts(&mut self, cell_origin: usize) -> (Filter<'_>, &mut [Vec<u16>; 3]) {
+    fn filter_parts<S: Stored>(
+        &mut self,
+        cell_origin: usize,
+    ) -> Result<(Filter<'_>, &mut [Vec<S>; 3])> {
         let Self {
             info,
             depth,
@@ -832,7 +838,7 @@ impl Frame {
             planes,
             ..
         } = self;
-        (
+        Ok((
             Filter {
                 info: *info,
                 depth: *depth,
@@ -842,8 +848,8 @@ impl Frame {
                 deadline: *deadline,
                 cell_origin,
             },
-            planes,
-        )
+            S::get_mut(planes)?,
+        ))
     }
 
     fn add_counts(&mut self, counts: Counts) {
@@ -885,14 +891,14 @@ impl Frame {
                     .iter()
                     .any(|ctu| ctu.sao.get(component).is_some_and(|s| s.kind > 1))
             })
-            .filter_map(|component| self.planes.get(component).map(Vec::len))
+            .filter_map(|component| self.planes.lengths().get(component).copied())
             .max()
             .unwrap_or(0);
         let fits = (|| {
             let mut memory = Memory::new(fixed, limit)?;
             memory.charge(self.heap_bytes()?)?;
             memory.charge((count - 1) * STACK_BYTES)?;
-            memory.charge(copy * core::mem::size_of::<u16>())
+            memory.charge(copy * self.planes.sample_size())
         })()
         .is_ok();
         if fits { count } else { 1 }
@@ -902,7 +908,7 @@ impl Frame {
         &mut self,
         fixed: usize,
         limit: usize,
-        mut reclaim: Option<&mut dyn ReclaimMemory>,
+        reclaim: Option<&mut dyn ReclaimMemory>,
         threads: usize,
     ) -> Result<usize> {
         if !self.complete() || self.filter_ctus.iter().any(|c| !c.seen) {
@@ -912,11 +918,23 @@ impl Frame {
             return Ok(0);
         }
         let bands = self.filter_bands(fixed, limit, threads);
-        if bands == 1 {
-            let peak = self.filter_rows(fixed, limit, reclaim)?;
-            self.filtered = true;
-            return Ok(peak);
-        }
+        let peak = with_samples!(&self.planes, S => if bands == 1 {
+            self.filter_rows::<S>(fixed, limit, reclaim)
+        } else {
+            self.filter_in_bands::<S>(fixed, limit, reclaim, bands)
+        })?;
+        self.filtered = true;
+        Ok(peak)
+    }
+
+    /// Filters the picture in one phase after the other, each split into `bands`.
+    fn filter_in_bands<S: Stored>(
+        &mut self,
+        fixed: usize,
+        limit: usize,
+        mut reclaim: Option<&mut dyn ReclaimMemory>,
+        bands: usize,
+    ) -> Result<usize> {
         let fixed = fixed
             .checked_add((bands - 1) * STACK_BYTES)
             .ok_or(Error::Limit("reconstruction_memory"))?;
@@ -954,7 +972,7 @@ impl Frame {
         for (spans, horizontal) in [(&vertical, false), (&horizontal, true)] {
             let spans = spans.get(..bands).ok_or(Error::Internal("filter_band"))?;
             let (counts, result) = {
-                let (filter, planes) = self.filter_parts(0);
+                let (filter, planes) = self.filter_parts::<S>(0)?;
                 in_bands(split_bands(planes, width, spans)?, |mut band, counts| {
                     filter.deblock(
                         &mut band.planes,
@@ -991,11 +1009,10 @@ impl Frame {
                     },
                 )?;
                 memory.charge(self.heap_bytes()?)?;
-                let plane = self
-                    .planes
+                let plane = S::get(&self.planes)?
                     .get(component)
                     .ok_or(Error::InvalidData("filter_component"))?;
-                let mut source = memory.allocate(plane.len(), 0u16)?;
+                let mut source = memory.allocate(plane.len(), S::default())?;
                 source.copy_from_slice(plane);
                 peak = peak.max(memory.peak());
                 Some(source)
@@ -1003,7 +1020,7 @@ impl Frame {
                 None
             };
             let mut output = core::mem::take(
-                self.planes
+                S::get_mut(&mut self.planes)?
                     .get_mut(component)
                     .ok_or(Error::InvalidData("sao_component"))?,
             );
@@ -1015,7 +1032,7 @@ impl Frame {
                     .get(..bands)
                     .ok_or(Error::Internal("filter_band"))?;
                 let parts = split_rows(&mut output, width, scale, spans)?;
-                let mut items: [Option<(Span, &mut [u16])>; MAX_BANDS] = Default::default();
+                let mut items: [Option<(Span, &mut [S])>; MAX_BANDS] = Default::default();
                 for ((item, part), span) in items.iter_mut().zip(parts).zip(spans) {
                     *item = part.map(|part| (span.clone(), part));
                 }
@@ -1024,19 +1041,16 @@ impl Frame {
                     filter.sao(component, source, 0, output, samples.start, band, counts)
                 })
             };
-            *self
-                .planes
+            *S::get_mut(&mut self.planes)?
                 .get_mut(component)
                 .ok_or(Error::InvalidData("sao_component"))? = output;
             self.add_counts(counts);
             result?;
         }
-        peak = peak.max(fixed.saturating_add(self.heap_bytes()?));
-        self.filtered = true;
-        Ok(peak)
+        Ok(peak.max(fixed.saturating_add(self.heap_bytes()?)))
     }
 
-    fn filter_rows(
+    fn filter_rows<S: Stored>(
         &mut self,
         fixed: usize,
         limit: usize,
@@ -1045,7 +1059,7 @@ impl Frame {
         let width = self.info.width as usize;
         let height = self.info.height as usize;
         let ctb = 1usize << self.info.ctb_log2;
-        let mut sao = SaoRows::default();
+        let mut sao = SaoRows::<S>::default();
         for ctu in &self.filter_ctus {
             for (sao, used) in ctu.sao.iter().zip(&mut sao.used) {
                 *used = (*used).max(sao.kind);
@@ -1057,17 +1071,18 @@ impl Frame {
             memory.charge(self.heap_bytes()?)?;
             let scale = if sao.used[0] > 1 { 1 } else { 2 };
             let lines = (ctb / scale + 2).min(height / scale);
-            sao.source = memory.allocate(lines * (width / scale), 0)?;
+            sao.source = memory.allocate(lines * (width / scale), S::default())?;
             for (component, line) in sao.above.iter_mut().enumerate() {
                 if height > ctb && sao.used.get(component).is_some_and(|&kind| kind > 1) {
-                    *line = memory.allocate(width / if component == 0 { 1 } else { 2 }, 0)?;
+                    *line = memory
+                        .allocate(width / if component == 0 { 1 } else { 2 }, S::default())?;
                 }
             }
             peak = memory.peak();
         }
         let mut counts = Counts::default();
         let result = {
-            let (filter, planes) = self.filter_parts(0);
+            let (filter, planes) = self.filter_parts::<S>(0)?;
             let mut planes = planes.each_mut().map(Vec::as_mut_slice);
             filter.filter_rows(&mut planes, &mut sao, &mut counts)
         };
@@ -1093,36 +1108,48 @@ impl Frame {
         storage: SampleRows<'_>,
     ) -> Result<()> {
         let mut counts = Counts::default();
-        let result = {
-            let (filter, planes) = self.filter_parts(storage.origin);
+        let result = with_samples!(&self.planes, S => {
+            let (filter, planes) = self.filter_parts::<S>(storage.origin)?;
             let mut planes = planes.each_mut().map(Vec::as_mut_slice);
             filter.deblock(&mut planes, storage.origin, horizontal, rows, &mut counts)
-        };
+        });
         self.add_counts(counts);
         result
     }
 
     #[cfg(test)]
     fn sao_component(&mut self, component: usize, source: Option<&[u16]>) -> Result<()> {
+        with_samples!(&self.planes, S => {
+            let source: Option<Vec<S>> =
+                source.map(|source| source.iter().copied().map(Sample::narrow).collect());
+            self.sao_component_in(component, source.as_deref())
+        })
+    }
+
+    #[cfg(test)]
+    fn sao_component_in<S: Stored>(
+        &mut self,
+        component: usize,
+        source: Option<&[S]>,
+    ) -> Result<()> {
         let mut output = core::mem::take(
-            self.planes
+            S::get_mut(&mut self.planes)?
                 .get_mut(component)
                 .ok_or(Error::InvalidData("sao_component"))?,
         );
         let height = self.info.height as usize;
         let result = self.sao_rows(component, source, &mut output, 0..height, rows(0));
-        *self
-            .planes
+        *S::get_mut(&mut self.planes)?
             .get_mut(component)
             .ok_or(Error::InvalidData("sao_component"))? = output;
         result
     }
 
-    pub(super) fn sao_rows(
+    pub(super) fn sao_rows<S: Stored>(
         &mut self,
         component: usize,
-        source: Option<&[u16]>,
-        output: &mut [u16],
+        source: Option<&[S]>,
+        output: &mut [S],
         rows: Range<usize>,
         storage: SampleRows<'_>,
     ) -> Result<()> {
@@ -1219,10 +1246,8 @@ mod tests {
             index: 0,
             info,
             depth: kernels::BitDepth::new(bits as u8)?,
-            planes: retained
-                .planes
-                .map(super::super::ReferencePlane::into_samples),
-            cells: retained.cells,
+            planes: retained.planes.into_samples(),
+            cells: retained.cells.into_vec(),
             filter_ctus: vec![
                 Ctu {
                     seen: true,
@@ -1244,10 +1269,9 @@ mod tests {
             scratch: Scratch {
                 coefficients: Vec::new(),
                 residual: Vec::new(),
-                output: Vec::new(),
                 scaling: crate::scaling::Factors::new(Vec::new()),
                 predictors: [Vec::new(), Vec::new()],
-                inter_output: Vec::new(),
+                inter_output: u8::store(Vec::new()),
             },
         })
     }
@@ -1262,15 +1286,13 @@ mod tests {
         frame.info.ctb_log2 = ctb.trailing_zeros();
         frame.info.tiles = false;
         let retained = super::super::raster::tests::TestSink::new(frame.info).picture;
-        frame.planes = retained
-            .planes
-            .map(super::super::ReferencePlane::into_samples);
-        frame.cells = retained.cells;
+        frame.planes = retained.planes.into_samples();
+        frame.cells = retained.cells.into_vec();
         let count = width.div_ceil(ctb) * height.div_ceil(ctb);
         frame.next_ctu = count as u32;
         frame.filter_ctus.resize(count, Ctu::default());
         let scale = 1 << (bits - 8);
-        for (component, plane) in frame.planes.iter_mut().enumerate() {
+        for (component, plane) in frame.planes.edit().iter_mut().enumerate() {
             let width = width / if component == 0 { 1 } else { 2 };
             for (index, sample) in plane.iter_mut().enumerate() {
                 let (x, y) = (index % width, index / width);
@@ -1312,13 +1334,13 @@ mod tests {
                             let mut expected = prepare()?;
                             if ctb == 16 && height == 8 && bits == 8 && kind == 1 && class == 0 {
                                 let mut strong = prepare()?;
-                                let before = strong.planes[0][4 * 40 + 21];
+                                let before = strong.planes.words()[0][4 * 40 + 21];
                                 strong.deblock_rows(
                                     false,
                                     0..8,
                                     super::super::rows::SampleRows::full(),
                                 )?;
-                                assert_ne!(strong.planes[0][4 * 40 + 21], before);
+                                assert_ne!(strong.planes.words()[0][4 * 40 + 21], before);
                             }
                             expected.finalize(0, usize::MAX)?;
                             let actual = super::super::raster::tests::filter_fixture(prepare()?)?;
@@ -1364,7 +1386,7 @@ mod tests {
                         }
                         let fixture = band_fixture(ctb, height, bits, kind, class)?;
                         let copy = if kind > 1 {
-                            fixture.planes[0].len() * 2
+                            fixture.planes.lengths()[0] * fixture.planes.sample_size()
                         } else {
                             0
                         };
@@ -1415,8 +1437,8 @@ mod tests {
                         let scale = if component == 0 { 1 } else { 2 };
                         let width = 40 / scale;
                         let height = 40 / scale;
-                        let plane = frame
-                            .planes
+                        let mut planes = frame.planes.edit();
+                        let plane = planes
                             .get_mut(component)
                             .ok_or(Error::InvalidData("fixture_plane"))?;
                         for (i, value) in plane.iter_mut().enumerate() {
@@ -1424,6 +1446,7 @@ mod tests {
                                 as u16;
                         }
                         let source = plane.clone();
+                        drop(planes);
                         let mut expected = source.clone();
                         for y in 0..height {
                             for x in 0..width {
@@ -1485,7 +1508,7 @@ mod tests {
                         }
                         frame.sao_component(component, Some(&source))?;
                         assert_eq!(
-                            frame.planes.get(component),
+                            frame.planes.words().get(component),
                             Some(&expected),
                             "{bits}/{pattern}/{direction}/{component}"
                         );
@@ -1505,7 +1528,7 @@ mod tests {
     #[test]
     fn band_only_finalize_needs_no_extra_component_allocation() -> Result<()> {
         let mut frame = sao_frame(8)?;
-        for plane in &mut frame.planes {
+        for plane in frame.planes.edit().iter_mut() {
             plane.fill(0);
         }
         for cell in &mut frame.cells {
@@ -1520,7 +1543,14 @@ mod tests {
         }
         let live = frame.heap_bytes()?;
         assert_eq!(frame.finalize(0, live)?, 0);
-        assert!(frame.planes.iter().flatten().all(|&sample| sample == 1));
+        assert!(
+            frame
+                .planes
+                .words()
+                .iter()
+                .flatten()
+                .all(|&sample| sample == 1)
+        );
         Ok(())
     }
 
@@ -1693,10 +1723,8 @@ mod tests {
                 index: 0,
                 info,
                 depth: kernels::BitDepth::new(bits as u8)?,
-                planes: retained
-                    .planes
-                    .map(super::super::ReferencePlane::into_samples),
-                cells: retained.cells,
+                planes: retained.planes.into_samples(),
+                cells: retained.cells.into_vec(),
                 filter_ctus: vec![Ctu {
                     seen: true,
                     slice: 1,
@@ -1720,10 +1748,9 @@ mod tests {
                 scratch: Scratch {
                     coefficients: Vec::new(),
                     residual: Vec::new(),
-                    output: Vec::new(),
                     scaling: crate::scaling::Factors::new(Vec::new()),
                     predictors: [Vec::new(), Vec::new()],
-                    inter_output: Vec::new(),
+                    inter_output: u8::store(Vec::new()),
                 },
             };
             let scale = 1u16 << (bits - 8);
@@ -1738,7 +1765,7 @@ mod tests {
                 ))));
                 value.set_edges(u8::from(x % 16 == 0) | (u8::from(y == 0) << 1));
             }
-            for (component, plane) in frame.planes.iter_mut().enumerate() {
+            for (component, plane) in frame.planes.edit().iter_mut().enumerate() {
                 let width = if component == 0 { 32 } else { 16 };
                 for (index, value) in plane.iter_mut().enumerate() {
                     *value = if index % width < width / 2 {
@@ -1753,13 +1780,15 @@ mod tests {
             assert_eq!(frame.inter_stats.boundary_strengths, [0, 4, 0]);
             let luma = frame
                 .planes
+                .words()
                 .first()
+                .cloned()
                 .ok_or(Error::InvalidData("fixture_plane"))?;
             for row in luma.chunks_exact(32) {
                 assert_eq!(row.get(15), Some(&(102 * scale)));
                 assert_eq!(row.get(16), Some(&(138 * scale)));
             }
-            for plane in frame.planes.iter().skip(1) {
+            for plane in frame.planes.words().iter().skip(1) {
                 for row in plane.chunks_exact(16) {
                     assert!(row.iter().take(8).all(|v| *v == 100 * scale));
                     assert!(row.iter().skip(8).all(|v| *v == 140 * scale));
@@ -1887,7 +1916,8 @@ mod tests {
                                     cell.set_qp(44);
                                     cell.set_protected(protected[usize::from(coordinate >= edge)]);
                                 }
-                                for (component, plane) in frame.planes.iter_mut().enumerate() {
+                                for (component, plane) in frame.planes.edit().iter_mut().enumerate()
+                                {
                                     let scale = if component == 0 { 1 } else { 2 };
                                     let pw = w / scale;
                                     for (index, value) in plane.iter_mut().enumerate() {
@@ -1903,7 +1933,8 @@ mod tests {
                                 }
                                 let before: [Vec<u16>; 3] = core::array::from_fn(|component| {
                                     let scale = if component == 0 { 1 } else { 2 };
-                                    frame.planes[component][origin / scale * (w / scale)..].to_vec()
+                                    frame.planes.words()[component][origin / scale * (w / scale)..]
+                                        .to_vec()
                                 });
                                 let admitted = across || !tile && !slice;
                                 let (expected, segments) = expected_edge(
@@ -2011,10 +2042,8 @@ mod tests {
         frame.info.ctb_log2 = ctb.trailing_zeros();
         frame.info.tiles = rng.chance(50);
         let retained = super::super::raster::tests::TestSink::new(frame.info).picture;
-        frame.planes = retained
-            .planes
-            .map(super::super::ReferencePlane::into_samples);
-        frame.cells = retained.cells;
+        frame.planes = retained.planes.into_samples();
+        frame.cells = retained.cells.into_vec();
         frame.reference = Some(ReferenceState {
             poc: 2,
             references: references(),
@@ -2099,7 +2128,7 @@ mod tests {
             value.set_protected(rng.chance(8));
         }
         let max = (1u64 << bits) - 1;
-        for (component, plane) in frame.planes.iter_mut().enumerate() {
+        for (component, plane) in frame.planes.edit().iter_mut().enumerate() {
             let w = width / if component == 0 { 1 } else { 2 };
             let flat = rng.chance(30);
             let mut block = [0u64; 64];
@@ -2152,7 +2181,7 @@ mod tests {
                     }
                     let base: [Vec<u16>; 3] = core::array::from_fn(|component| {
                         let scale = if component == 0 { 1 } else { 2 };
-                        frame.planes[component][origin / scale * (width / scale)..].to_vec()
+                        frame.planes.words()[component][origin / scale * (width / scale)..].to_vec()
                     });
                     let mut old = base.clone();
                     let mut new = base.clone();
@@ -2213,7 +2242,8 @@ mod tests {
 
     /// Applies SAO sample by sample from the deblocked planes and counts changed samples.
     fn literal_sao(frame: &mut Frame) -> Result<[u64; 3]> {
-        let source = frame.planes.clone();
+        let source = frame.planes.words();
+        let mut planes = source.clone();
         let mut changed = [0; 3];
         for (component, source) in source.iter().enumerate() {
             let scale = if component == 0 { 1 } else { 2 };
@@ -2250,10 +2280,11 @@ mod tests {
                     let at = y * width + x;
                     let value = kernels::sao_sample(frame.depth, source[at], sao.offsets, class)?;
                     changed[component] += u64::from(value != source[at]);
-                    frame.planes[component][at] = value;
+                    planes[component][at] = value;
                 }
             }
         }
+        *frame.planes.edit() = planes;
         Ok(changed)
     }
 
@@ -2294,8 +2325,9 @@ mod tests {
             let mut expected = copy()?;
             let mut counts = Counts::default();
             for horizontal in [false, true] {
-                let (filter, planes) = expected.filter_parts(0);
-                let mut planes = planes.each_mut().map(Vec::as_mut_slice);
+                let filter = expected.filter_view(0);
+                let mut words = expected.planes.words();
+                let mut planes = words.each_mut().map(Vec::as_mut_slice);
                 for component in 0..2 {
                     filter.deblock_two_pass(
                         &mut planes,
@@ -2306,6 +2338,7 @@ mod tests {
                         &mut counts,
                     )?;
                 }
+                *expected.planes.edit() = words;
             }
             let sao = literal_sao(&mut expected)?;
             for threads in [1, 2, 5] {

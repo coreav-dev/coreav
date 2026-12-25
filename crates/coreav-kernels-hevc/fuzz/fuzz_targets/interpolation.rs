@@ -163,4 +163,44 @@ pub fn compare(data: &[u8], fractional: Option<bool>) {
     });
     assert_eq!(averaged_result, separate_result);
     assert_eq!(averaged, separate);
+
+    let bytes = |samples: &[u16]| samples.iter().map(|&value| value as u8).collect::<Vec<_>>();
+    let inside = source
+        .chunks(source_stride)
+        .all(|row| coreav_kernels_hevc::samples_fit(depth, &row[..source_width]));
+    if depth.bits() != 8 || !inside {
+        return;
+    }
+    let source = bytes(&source);
+    let reference = RefPlane::new(&source, source_stride, source_width, source_height).unwrap();
+    let mut output = vec![u8::MAX; fused.len()];
+    let result = coreav_kernels_hevc::predict_inter_uni(
+        config,
+        reference,
+        RectMut::new(&mut output, output_stride, width, height).unwrap(),
+        &mut predictor,
+        &mut [0; 512],
+    );
+    assert_eq!(result, fused_result);
+    assert_eq!(output, bytes(&fused));
+    output.fill(u8::MAX);
+    let result = coreav_kernels_hevc::predict_inter_first(
+        config,
+        reference,
+        [width, height],
+        &mut predictor,
+        &mut rows,
+    )
+    .and_then(|first| {
+        coreav_kernels_hevc::predict_inter_second(
+            other,
+            reference,
+            first,
+            RectMut::new(&mut output, output_stride, width, height).unwrap(),
+            &mut second,
+            &mut rows,
+        )
+    });
+    assert_eq!(result, averaged_result);
+    assert_eq!(output, bytes(&averaged));
 }

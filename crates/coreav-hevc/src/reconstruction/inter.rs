@@ -1,10 +1,12 @@
 #[cfg(test)]
 use super::RetainedPicture;
-use super::{Cell, Motion, MotionReference, Reference, ReferenceState, syntax};
+use super::{
+    Cell, Motion, MotionReference, Reference, ReferenceState, Stored, storage::with_samples, syntax,
+};
 use crate::{
     Error, Result,
     dpb::{ReferenceIdentity, References},
-    slice::InterSlice,
+    slice::{InterSlice, Weights},
 };
 use core::cell::OnceCell;
 use coreav_kernels_hevc::{self as kernels, MotionVector};
@@ -957,12 +959,12 @@ impl ComponentBlock {
     }
 
     /// Runs `predict` on the reference component, and releases the reference afterwards.
-    fn read<T>(
+    fn read<S: Stored, T>(
         self,
         source: Source<'_>,
         predict: impl FnOnce(
             kernels::InterPrediction,
-            kernels::RefPlane<'_>,
+            kernels::RefPlane<'_, S>,
         ) -> core::result::Result<T, kernels::Error>,
     ) -> Result<T> {
         let config = kernels::InterPrediction {
@@ -980,7 +982,7 @@ impl ComponentBlock {
             component: self.component,
             last_row: config.last_row(self.plane_height, self.height),
         })?;
-        let reference = guard.plane()?;
+        let reference = guard.plane::<S>()?;
         #[cfg(hevc_thread_diagnostics)]
         let _row_read =
             crate::thread_diagnostics::ReadGuard::new(crate::thread_diagnostics::ReadContext {
@@ -997,7 +999,7 @@ impl ComponentBlock {
 }
 
 /// Predicts one component straight into the picture.
-fn predict_unweighted(
+fn predict_unweighted<S: Stored>(
     walker: &mut syntax::Walker<'_, '_, '_>,
     block: ComponentBlock,
     sources: [Option<Source<'_>>; 2],
@@ -1006,8 +1008,7 @@ fn predict_unweighted(
         .checked_sub(walker.rows.offset(block.component, block.plane_width)?)
         .ok_or(Error::InvalidData("inter_destination"))?;
     let frame = &mut *walker.frame;
-    let destination = frame
-        .planes
+    let destination = S::get_mut(&mut frame.planes)?
         .get_mut(block.component)
         .and_then(|plane| plane.get_mut(offset..))
         .ok_or(Error::InvalidData("inter_destination"))?;
@@ -1017,17 +1018,19 @@ fn predict_unweighted(
     let rows = &mut frame.scratch.residual;
     match sources {
         [Some(first), Some(second)] => {
-            let first = block.read(first, |config, reference| {
+            let first = block.read::<S, _>(first, |config, reference| {
                 let size = [width, height];
                 kernels::predict_inter_first(config, reference, size, first_values, rows)
             })?;
-            block.read(second, |config, reference| {
+            block.read::<S, _>(second, |config, reference| {
                 kernels::predict_inter_second(config, reference, first, output, second_values, rows)
             })
         }
-        [Some(source), None] | [None, Some(source)] => block.read(source, |config, reference| {
-            kernels::predict_inter_uni(config, reference, output, first_values, rows)
-        }),
+        [Some(source), None] | [None, Some(source)] => {
+            block.read::<S, _>(source, |config, reference| {
+                kernels::predict_inter_uni(config, reference, output, first_values, rows)
+            })
+        }
         _ => Err(Error::InvalidData("inter_empty_motion")),
     }
 }
@@ -1112,11 +1115,41 @@ pub(super) fn predict(
             cell.set_edges(cell.edges() | 1);
         }
     }
+    let weights = inter.weights.as_ref();
+    let weighted = with_samples!(
+        &walker.frame.planes,
+        S => predict_samples::<S>(walker, pu, motion, sources, weights)
+    )?;
+    let stats = &mut walker.frame.inter_stats;
+    stats.prediction_units += 1;
+    stats.p_units += u64::from(walker.input.syntax.kind == 1);
+    stats.b_units += u64::from(walker.input.syntax.kind == 0);
+    stats.bi_units += u64::from(matches!(motion, Motion::Bi(_)));
+    stats.merge_units += u64::from(merge);
+    stats.temporal_units += u64::from(temporal);
+    stats.weighted_units += u64::from(weighted);
+    stats.fractional_luma_units += u64::from(fractional_luma);
+    stats.fractional_chroma_units += u64::from(fractional_chroma);
+    stats.negative_motion_units += u64::from(negative);
+    stats.long_term_units += u64::from(long_term);
+    stats.list_modification_units += u64::from(modified);
+    Ok(())
+}
+
+/// Predicts the samples of a prediction unit. Returns whether a weight or offset applied that
+/// is not the default.
+fn predict_samples<S: Stored>(
+    walker: &mut syntax::Walker<'_, '_, '_>,
+    pu: Pu,
+    motion: Motion,
+    sources: [Option<Source<'_>>; 2],
+    parameters: Option<&Weights>,
+) -> Result<bool> {
     let mut weighted = false;
     for component in 0..3 {
         let block = ComponentBlock::new(walker.frame, pu, component);
-        let Some(parameters) = &inter.weights else {
-            predict_unweighted(walker, block, sources)?;
+        let Some(parameters) = parameters else {
+            predict_unweighted::<S>(walker, block, sources)?;
             continue;
         };
         let ComponentBlock {
@@ -1138,7 +1171,7 @@ pub(super) fn predict(
                 .get_mut(list)
                 .ok_or(Error::InvalidData("inter_predictor"))?;
             let rows = &mut frame.scratch.residual;
-            block.read(source, |config, reference| {
+            block.read::<S, _>(source, |config, reference| {
                 let output = kernels::RectMut::new(values, width, width, height)?;
                 kernels::interpolate_inter_with_rows(config, reference, output, rows)
             })?;
@@ -1163,8 +1196,8 @@ pub(super) fn predict(
         let a = kernels::Rect::new(a, width, width, height)?;
         let b = kernels::Rect::new(b, width, width, height)?;
         if cfg!(debug_assertions) && nondefault {
-            let output =
-                kernels::RectMut::new(&mut frame.scratch.inter_output, width, width, height)?;
+            let output = S::get_mut(&mut frame.scratch.inter_output)?;
+            let output = kernels::RectMut::new(output, width, width, height)?;
             match motion {
                 Motion::L0(_) => kernels::predict_uni(frame.depth, a, output)?,
                 Motion::L1(_) => kernels::predict_uni(frame.depth, b, output)?,
@@ -1175,8 +1208,7 @@ pub(super) fn predict(
         let offset = offset
             .checked_sub(walker.rows.offset(component, plane_width)?)
             .ok_or(Error::InvalidData("inter_destination"))?;
-        let plane = frame
-            .planes
+        let plane = S::get_mut(&mut frame.planes)?
             .get_mut(component)
             .ok_or(Error::InvalidData("inter_destination_plane"))?;
         let destination = plane
@@ -1214,7 +1246,7 @@ pub(super) fn predict(
                 let rows = plane
                     .get(offset..)
                     .ok_or(Error::InvalidData("inter_destination"))?;
-                let expected = frame.scratch.inter_output.chunks_exact(width);
+                let expected = S::get(&frame.scratch.inter_output)?.chunks_exact(width);
                 for (row, expected) in rows.chunks(plane_width).zip(expected).take(height) {
                     let differing = row
                         .iter()
@@ -1230,25 +1262,14 @@ pub(super) fn predict(
             }
         }
     }
-    let stats = &mut walker.frame.inter_stats;
-    stats.prediction_units += 1;
-    stats.p_units += u64::from(walker.input.syntax.kind == 1);
-    stats.b_units += u64::from(walker.input.syntax.kind == 0);
-    stats.bi_units += u64::from(matches!(motion, Motion::Bi(_)));
-    stats.merge_units += u64::from(merge);
-    stats.temporal_units += u64::from(temporal);
-    stats.weighted_units += u64::from(weighted);
-    stats.fractional_luma_units += u64::from(fractional_luma);
-    stats.fractional_chroma_units += u64::from(fractional_chroma);
-    stats.negative_motion_units += u64::from(negative);
-    stats.long_term_units += u64::from(long_term);
-    stats.list_modification_units += u64::from(modified);
-    Ok(())
+    Ok(weighted)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reconstruction::storage::with_buffers;
+    use coreav_kernels_hevc::Sample;
 
     mod merge_spec;
 
@@ -2331,7 +2352,9 @@ mod tests {
                     for cell in &mut frame.cells {
                         cell.set_slice(1);
                     }
-                    frame.scratch.inter_output.fill(u16::MAX);
+                    with_buffers!(&mut frame.scratch.inter_output, samples => {
+                        samples.fill(Sample::narrow(u16::MAX));
+                    });
                     let pu = Pu {
                         x: 8,
                         y: 8,
@@ -2339,7 +2362,7 @@ mod tests {
                         height: 8,
                     };
                     let mut expected_planes = frame.planes.clone();
-                    for (component, plane) in expected_planes.iter_mut().enumerate() {
+                    for (component, plane) in expected_planes.edit().iter_mut().enumerate() {
                         let divisor = if component == 0 { 1 } else { 2 };
                         let sample = (42 + component as u16)
                             * if changed_chroma && component == 1 {
@@ -2378,16 +2401,17 @@ mod tests {
                     predict(&mut walker, pu, motion, false, false)?;
                     assert_eq!(walker.frame.planes, expected_planes);
                     assert_eq!(walker.frame.inter_stats, expected_stats);
-                    for (index, &sample) in walker.frame.scratch.inter_output.iter().enumerate() {
-                        assert_eq!(
-                            sample,
-                            if changed_chroma && index < 16 {
+                    with_samples!(&walker.frame.scratch.inter_output, S => {
+                        let samples = S::get(&walker.frame.scratch.inter_output)?;
+                        for (index, &sample) in samples.iter().enumerate() {
+                            let expected = if changed_chroma && index < 16 {
                                 43
                             } else {
                                 u16::MAX
-                            }
-                        );
-                    }
+                            };
+                            assert_eq!(sample, S::narrow(expected));
+                        }
+                    });
                 }
             }
         }
@@ -2432,7 +2456,7 @@ mod tests {
                         cell.set_slice(1);
                     }
                 }
-                for (component, plane) in private.planes.iter_mut().enumerate() {
+                for (component, plane) in private.planes.edit().iter_mut().enumerate() {
                     let scale = if component == 0 { 1 } else { 2 };
                     *plane = plane[16 / scale * (64 / scale)..48 / scale * (64 / scale)].to_vec();
                 }
@@ -2483,11 +2507,11 @@ mod tests {
                     false,
                 )?;
                 assert_eq!(private.inter_stats, serial.inter_stats);
-                for (component, plane) in private.planes.iter().enumerate() {
+                for (component, plane) in private.planes.words().iter().enumerate() {
                     let scale = if component == 0 { 1 } else { 2 };
                     assert_eq!(
                         plane,
-                        &serial.planes[component]
+                        &serial.planes.words()[component]
                             [16 / scale * (64 / scale)..48 / scale * (64 / scale)]
                     );
                 }
@@ -2578,7 +2602,7 @@ mod tests {
                 resolved.temporal,
                 false,
             )?;
-            for (component, plane) in walker.frame.planes.iter().enumerate().take(3) {
+            for (component, plane) in walker.frame.planes.words().iter().enumerate().take(3) {
                 let divisor = if component == 0 { 1 } else { 2 };
                 let width = 64 / divisor;
                 let expected = 2 * (42 + component as u16) - (1 << (bits - 8));
@@ -2678,8 +2702,8 @@ mod tests {
                 height: 8,
             };
             predict(&mut walker, pu, value, false, true)?;
-            assert_eq!(walker.frame.planes[0][0], if bi { 84 } else { 126 });
-            assert_eq!(walker.frame.planes[1][0], if bi { 86 } else { 129 });
+            assert_eq!(walker.frame.planes.words()[0][0], if bi { 84 } else { 126 });
+            assert_eq!(walker.frame.planes.words()[1][0], if bi { 86 } else { 129 });
             assert_eq!(walker.frame.inter_stats.b_units, 1);
             assert_eq!(walker.frame.inter_stats.bi_units, u64::from(bi));
             assert_eq!(walker.frame.inter_stats.merge_units, 1);

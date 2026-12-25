@@ -82,4 +82,14 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     if result.is_err() {
         assert!(actual.iter().all(|&value| value == u16::MAX));
     }
+    let mut bytes = vec![u8::MAX; extent];
+    let output = BlockMut::new(&mut bytes, stride, BlockSize::new(n).unwrap()).unwrap();
+    let result = coreav_kernels_hevc::predict_intra(config, &gathered, output);
+    if depth.bits() == 8 {
+        assert_eq!(result, reference);
+        let expected = expected[offset..].iter().map(|&value| value as u8);
+        assert!(bytes.iter().copied().eq(expected.take(extent)));
+    } else {
+        assert!(result.is_err() && bytes.iter().all(|&value| value == u8::MAX));
+    }
 });

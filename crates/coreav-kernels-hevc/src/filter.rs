@@ -1,4 +1,4 @@
-use crate::{BitDepth, Error};
+use crate::{BitDepth, Error, Sample};
 
 /// Normative boundary filtering strength under H.265 clause 8.7.2.4.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -348,6 +348,7 @@ impl EdgeSegment {
     }
 }
 
+#[inline]
 pub(crate) fn check_run(
     length: usize,
     stride: usize,
@@ -376,14 +377,15 @@ pub(crate) fn check_run(
         .ok_or(Error::Buffer)
 }
 
-fn filter_run<const TAPS: usize>(
+fn filter_run<S: Sample, const TAPS: usize>(
     depth: BitDepth,
-    samples: &mut [u16],
+    samples: &mut [S],
     stride: usize,
     axis: EdgeAxis,
     segments: &[EdgeSegment],
     filter: impl Fn([[u16; TAPS]; 4], EdgeSegment) -> Result<[[u16; TAPS]; 4], Error>,
 ) -> Result<[u64; 3], Error> {
+    depth.check::<S>()?;
     check_run(samples.len(), stride, axis, TAPS, segments.len())?;
     let mut changed = [0; 3];
     for (index, &segment) in segments.iter().enumerate() {
@@ -406,7 +408,7 @@ fn filter_run<const TAPS: usize>(
             for (offset, &value) in row.iter().take(length).enumerate() {
                 let [row, column] = place(line, offset);
                 if let Some(sample) = edge.get_mut(row).and_then(|row| row.get_mut(column)) {
-                    *sample = value;
+                    *sample = value.widen();
                 }
             }
         }
@@ -424,6 +426,7 @@ fn filter_run<const TAPS: usize>(
             for (offset, target) in row.iter_mut().take(length).enumerate() {
                 let [row, column] = place(line, offset);
                 if let Some(&value) = result.get(row).and_then(|row| row.get(column)) {
+                    let value = S::narrow(value);
                     *total += u64::from(cfg!(debug_assertions) && *target != value);
                     *target = value;
                 }
@@ -440,13 +443,14 @@ fn filter_run<const TAPS: usize>(
 /// of eight lines on a horizontal one. Samples must fit the depth: with debug assertions,
 /// one that does not refuses the run if its segment is active, and segments already filtered
 /// stay written. Without debug assertions samples are not checked and the counts are zero.
-pub fn deblock_luma_run(
+pub fn deblock_luma_run<S: Sample>(
     depth: BitDepth,
-    samples: &mut [u16],
+    samples: &mut [S],
     stride: usize,
     axis: EdgeAxis,
     segments: &[EdgeSegment],
 ) -> Result<[u64; 3], Error> {
+    depth.check::<S>()?;
     #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
     if let Some(avx2) = crate::simd::Avx2::detect() {
         return avx2.deblock_luma(depth, samples, stride, axis, segments);
@@ -455,14 +459,14 @@ pub fn deblock_luma_run(
 }
 
 #[doc(hidden)]
-pub fn deblock_luma_run_scalar(
+pub fn deblock_luma_run_scalar<S: Sample>(
     depth: BitDepth,
-    samples: &mut [u16],
+    samples: &mut [S],
     stride: usize,
     axis: EdgeAxis,
     segments: &[EdgeSegment],
 ) -> Result<[u64; 3], Error> {
-    filter_run::<8>(depth, samples, stride, axis, segments, |edge, segment| {
+    filter_run::<S, 8>(depth, samples, stride, axis, segments, |edge, segment| {
         luma_lines(
             depth,
             edge,
@@ -477,13 +481,14 @@ pub fn deblock_luma_run_scalar(
 /// `samples` starts two samples before the first boundary: segment `i` covers columns
 /// `8 * i..8 * i + 4` of four lines on a vertical axis, and columns `4 * i..4 * i + 4`
 /// of four lines on a horizontal one. Refusals and counts follow [`deblock_luma_run`].
-pub fn deblock_chroma_run(
+pub fn deblock_chroma_run<S: Sample>(
     depth: BitDepth,
-    samples: &mut [u16],
+    samples: &mut [S],
     stride: usize,
     axis: EdgeAxis,
     segments: &[EdgeSegment],
 ) -> Result<u64, Error> {
+    depth.check::<S>()?;
     #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
     if let Some(avx2) = crate::simd::Avx2::detect() {
         return avx2.deblock_chroma(depth, samples, stride, axis, segments);
@@ -492,15 +497,15 @@ pub fn deblock_chroma_run(
 }
 
 #[doc(hidden)]
-pub fn deblock_chroma_run_scalar(
+pub fn deblock_chroma_run_scalar<S: Sample>(
     depth: BitDepth,
-    samples: &mut [u16],
+    samples: &mut [S],
     stride: usize,
     axis: EdgeAxis,
     segments: &[EdgeSegment],
 ) -> Result<u64, Error> {
     let [_, _, changed] =
-        filter_run::<4>(depth, samples, stride, axis, segments, |edge, segment| {
+        filter_run::<S, 4>(depth, samples, stride, axis, segments, |edge, segment| {
             Ok(chroma_lines(
                 depth,
                 edge,
@@ -582,7 +587,7 @@ impl SaoBand {
     /// Filters an in-place row and returns its changed-sample count, or zero without debug
     /// assertions.
     /// Every sample is validated before any output is written.
-    pub fn apply(self, samples: &mut [u16]) -> Result<u64, Error> {
+    pub fn apply<S: Sample>(self, samples: &mut [S]) -> Result<u64, Error> {
         if crate::domain::exceeds(samples, self.depth.max_sample()) {
             return Err(Error::Sample);
         }
@@ -594,12 +599,13 @@ impl SaoBand {
     /// without debug assertions.
     /// Samples must fit the depth: with debug assertions, one that does not refuses the block,
     /// whose samples are then unspecified. Without them samples are not checked.
-    pub fn apply_rows(
+    pub fn apply_rows<S: Sample>(
         self,
-        samples: &mut [u16],
+        samples: &mut [S],
         stride: usize,
         size: [usize; 2],
     ) -> Result<u64, Error> {
+        self.depth.check::<S>()?;
         #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
         if let Some(avx2) = crate::simd::Avx2::detect() {
             return avx2.sao_band(
@@ -615,12 +621,13 @@ impl SaoBand {
     }
 
     #[doc(hidden)]
-    pub fn apply_rows_scalar(
+    pub fn apply_rows_scalar<S: Sample>(
         self,
-        samples: &mut [u16],
+        samples: &mut [S],
         stride: usize,
         size: [usize; 2],
     ) -> Result<u64, Error> {
+        self.depth.check::<S>()?;
         check_block(samples.len(), stride, size)?;
         if size.contains(&0) {
             return Ok(0);
@@ -634,19 +641,20 @@ impl SaoBand {
                 return Err(Error::Sample);
             }
             for sample in row {
-                let original = *sample;
+                let original = sample.widen();
                 let index =
                     ((original >> (self.depth.bits() - 5)) + 32 - u16::from(self.position)) & 31;
                 if let Some(&offset) = self.offsets.get(usize::from(index)) {
-                    *sample = self.depth.clip(i64::from(original) + i64::from(offset));
+                    *sample = S::narrow(self.depth.clip(i64::from(original) + i64::from(offset)));
                 }
-                changed += u64::from(cfg!(debug_assertions) && original != *sample);
+                changed += u64::from(cfg!(debug_assertions) && original != sample.widen());
             }
         }
         Ok(changed)
     }
 }
 
+#[inline]
 pub(crate) fn check_block(
     length: usize,
     stride: usize,
@@ -679,15 +687,16 @@ impl SaoEdge {
 
     /// Filters equal-length source and neighbour rows into a disjoint output.
     /// All lengths and samples are validated before any output is written.
-    pub fn apply(
+    pub fn apply<S: Sample>(
         self,
-        source: &[u16],
-        neighbours: [&[u16]; 2],
-        output: &mut [u16],
+        source: &[S],
+        neighbours: [&[S]; 2],
+        output: &mut [S],
     ) -> Result<u64, Error> {
         if source.len() != output.len() || neighbours.iter().any(|row| row.len() != source.len()) {
             return Err(Error::Buffer);
         }
+        self.depth.check::<S>()?;
         if [source, neighbours[0], neighbours[1]]
             .into_iter()
             .any(|row| crate::domain::exceeds(row, self.depth.max_sample()))
@@ -701,11 +710,11 @@ impl SaoEdge {
         self.row(source, neighbours, output)
     }
 
-    fn row(
+    fn row<S: Sample>(
         self,
-        source: &[u16],
-        neighbours: [&[u16]; 2],
-        output: &mut [u16],
+        source: &[S],
+        neighbours: [&[S]; 2],
+        output: &mut [S],
     ) -> Result<u64, Error> {
         let mut changed = 0;
         for (((&sample, &a), &b), destination) in source
@@ -714,8 +723,8 @@ impl SaoEdge {
             .zip(neighbours[1])
             .zip(output)
         {
-            let sign = (i32::from(sample) - i32::from(a)).signum()
-                + (i32::from(sample) - i32::from(b)).signum();
+            let [original, a, b] = [sample, a, b].map(|sample| i32::from(sample.widen()));
+            let sign = (original - a).signum() + (original - b).signum();
             let offset = match sign {
                 -2 => self.offsets[0],
                 -1 => self.offsets[1],
@@ -723,7 +732,7 @@ impl SaoEdge {
                 1 => self.offsets[2],
                 _ => self.offsets[3],
             };
-            *destination = self.depth.clip(i64::from(sample) + i64::from(offset));
+            *destination = S::narrow(self.depth.clip(i64::from(original) + i64::from(offset)));
             changed += u64::from(cfg!(debug_assertions) && sample != *destination);
         }
         Ok(changed)
@@ -735,15 +744,16 @@ impl SaoEdge {
     /// samples before and after it. Returns the changed-sample count, or zero without debug
     /// assertions. Samples must fit the depth: with debug assertions, one that does not refuses
     /// the block, whose output is then unspecified. Without them samples are not checked.
-    pub fn apply_rows(
+    pub fn apply_rows<S: Sample>(
         self,
-        source: &[u16],
+        source: &[S],
         start: usize,
         neighbour: usize,
-        output: &mut [u16],
+        output: &mut [S],
         stride: usize,
         size: [usize; 2],
     ) -> Result<u64, Error> {
+        self.depth.check::<S>()?;
         #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
         if let Some(avx2) = crate::simd::Avx2::detect() {
             return avx2.sao_edge(
@@ -760,15 +770,16 @@ impl SaoEdge {
     }
 
     #[doc(hidden)]
-    pub fn apply_rows_scalar(
+    pub fn apply_rows_scalar<S: Sample>(
         self,
-        source: &[u16],
+        source: &[S],
         start: usize,
         neighbour: usize,
-        output: &mut [u16],
+        output: &mut [S],
         stride: usize,
         size: [usize; 2],
     ) -> Result<u64, Error> {
+        self.depth.check::<S>()?;
         check_edge_block(source.len(), [start, neighbour], output.len(), stride, size)?;
         if size.contains(&0) {
             return Ok(0);
@@ -794,6 +805,7 @@ impl SaoEdge {
     }
 }
 
+#[inline]
 pub(crate) fn check_edge_block(
     source: usize,
     [start, neighbour]: [usize; 2],
@@ -1239,7 +1251,7 @@ mod tests {
                 (EdgeAxis::Vertical, (4, count * 8), (4, count * 8 - 4)),
                 (EdgeAxis::Horizontal, (8, count * 4), (4, count * 4)),
             ] {
-                let mut samples = [100; 512];
+                let mut samples = [100u16; 512];
                 let (lines, width) = luma_extent;
                 let length = (lines - 1) * width + width;
                 let run = &std::vec![luma; count];
@@ -1351,8 +1363,8 @@ mod tests {
                     edge.apply_rows_scalar(&[], 0, neighbour, target, stride, empty),
                     Ok(0)
                 );
-                assert_eq!(band.apply_rows(&mut [], stride, empty), Ok(0));
-                assert_eq!(band.apply_rows_scalar(&mut [], stride, empty), Ok(0));
+                assert_eq!(band.apply_rows::<u16>(&mut [], stride, empty), Ok(0));
+                assert_eq!(band.apply_rows_scalar::<u16>(&mut [], stride, empty), Ok(0));
                 assert_eq!(actual[0], untouched);
             }
 

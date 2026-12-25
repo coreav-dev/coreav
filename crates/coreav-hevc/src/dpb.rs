@@ -1377,7 +1377,7 @@ mod tests {
         push(&mut dpb, 7, &header(7, &[(-2, false), (1, true)]), &s)?;
         let identity = dpb.current_identity(0)?;
         assert_eq!(identity.poc, 8);
-        let pointer = dpb.reference(identity)?.view().planes[0].samples.as_ptr();
+        let pointer = dpb.reference(identity)?.view().planes[0].samples.address();
         for (index, poc) in [(0, 5), (1, 8)] {
             assert!(
                 dpb.share(ReferenceIdentity {
@@ -1394,7 +1394,7 @@ mod tests {
             .get()
             .ok_or(Error::Internal("test_publication"))?;
         assert_eq!(samples.index(), 0);
-        assert_eq!(samples.view().planes[0].samples.as_ptr(), pointer);
+        assert_eq!(samples.view().planes[0].samples.address(), pointer);
         assert!(Arc::ptr_eq(&publication, &dpb.share(identity)?));
         assert!(dpb.pictures.iter().flatten().any(|picture| {
             picture.generated
@@ -1403,7 +1403,7 @@ mod tests {
                 && picture.samples.is_none()
         }));
         dpb.fail();
-        assert_eq!(samples.view().planes[0].samples.as_ptr(), pointer);
+        assert_eq!(samples.view().planes[0].samples.address(), pointer);
         Ok(())
     }
 
@@ -1421,17 +1421,17 @@ mod tests {
             .samples
             .get()
             .ok_or(Error::Internal("test_publication"))?;
-        let pointer = original.view().planes[0].samples.as_ptr();
+        let pointer = original.view().planes[0].samples.address();
         let mut next = header(0, &[]);
         next.no_output_of_prior_pics = true;
         push(&mut dpb, 19, &next, &s)?;
         assert!(dpb.reference(identity).is_err());
         complete(&mut dpb, 1, &s)?;
         assert_eq!(original.index(), 0);
-        assert_eq!(original.view().planes[0].samples.as_ptr(), pointer);
+        assert_eq!(original.view().planes[0].samples.address(), pointer);
         let current = dpb.reference(dpb.current_identity(1)?)?;
         assert_eq!(current.index(), 1);
-        assert_ne!(current.view().planes[0].samples.as_ptr(), pointer);
+        assert_ne!(current.view().planes[0].samples.address(), pointer);
         dpb.fail();
         assert!(weak.upgrade().is_some());
         drop(retained);
@@ -1628,8 +1628,8 @@ mod tests {
                     .view()
                     .planes
                     .first()
-                    .and_then(|p| p.samples.first()),
-                Some(&42)
+                    .and_then(|p| p.samples.to_vec().first().copied()),
+                Some(42)
             );
             events.push(emission.event);
             Ok(())

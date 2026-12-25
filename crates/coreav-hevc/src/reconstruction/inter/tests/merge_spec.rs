@@ -361,7 +361,7 @@ fn merge_equals_the_specification_on_random_pictures() -> Result<()> {
                 references: held,
             });
             let blank = picture.cells[0];
-            picture.cells = vec![blank; size * size / 16];
+            picture.cells = vec![blank; size * size / 16].into_boxed_slice();
             for cell in &mut picture.cells {
                 if below(5) == 0 {
                     continue;

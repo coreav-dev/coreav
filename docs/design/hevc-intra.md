@@ -30,7 +30,7 @@ for nal in original_nals {
 decoder.finish(|picture| compare_registered_picture(picture))?;
 ```
 
-`IntraLimits` contains the existing header limits plus total reconstruction-memory and picture-wide CABAC-bin budgets. The callback receives an `IntraPicture` borrowing completed coded `u16` Y/Cb/Cr planes, with the original coded index, activated geometry/depth, conformance window and effective counters. It cannot retain the planes beyond the callback without its own allocation. There is no display clock, packet adapter or fallback in this API.
+`IntraLimits` contains the existing header limits plus total reconstruction-memory and picture-wide CABAC-bin budgets. The callback receives an `IntraPicture` borrowing completed coded Y/Cb/Cr planes, `u8` at depth 8 and `u16` at depth 10, with the original coded index, activated geometry/depth, conformance window and effective counters. It cannot retain the planes beyond the callback without its own allocation. There is no display clock, packet adapter or fallback in this API.
 
 Unselected pictures receive header inspection only, so a target after an inter picture can be located without claiming to reconstruct that inter prefix. The selected picture must have only intra slices, need no earlier samples and have both filters disabled. A selected inter or filtered picture returns `Unsupported`, not a placeholder image. Target absence, missing segments or incomplete termination cannot report success. Header-only prefix validation is never counted as reconstructed-picture coverage or complete C1 decoding.
 

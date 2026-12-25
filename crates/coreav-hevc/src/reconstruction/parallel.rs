@@ -1,6 +1,7 @@
 use super::{
-    Cell, Frame, InterStats, Memory, ReclaimMemory, RetainedPicture, caught,
+    Cell, Frame, InterStats, Memory, Planes, ReclaimMemory, RetainedPicture, Stored, caught,
     filter::Ctu,
+    storage::{with_buffers, with_samples},
     syntax::{Checkpoint, Contexts, Qp},
 };
 use crate::{DecodeSummary, Error, IntraStats, Result, cabac::Cabac, dpb::Dpb, parser::SliceInput};
@@ -312,7 +313,7 @@ struct Outcome {
 }
 
 struct Band {
-    planes: [Vec<u16>; 3],
+    planes: Planes,
     cells: Vec<Cell>,
     ctus: Vec<Ctu>,
     y: usize,
@@ -369,7 +370,7 @@ pub(super) fn qualify_capacities(
         };
         [area, area / 4]
             .into_iter()
-            .all(|count| probe.check::<u16>(count))
+            .all(|count| probe.check_samples(info.bit_depth, count))
             && probe.check::<Cell>(area / 16)
     }) && probe.check::<Ctu>(columns)
         && (1..=rows).all(|count| probe.check::<Row>(count))
@@ -400,16 +401,44 @@ fn copy_rows<T: Copy>(
     Ok(())
 }
 
+/// Copies luma `columns` of `height` lines, and the chroma samples they cover, from line
+/// `source_y` to line `destination_y`.
+fn copy_planes(
+    source: &Planes,
+    destination: &mut Planes,
+    width: usize,
+    [source_y, destination_y]: [usize; 2],
+    height: usize,
+    columns: Range<usize>,
+) -> Result<()> {
+    with_samples!(source, S => {
+        let planes = S::get(source)?.iter().zip(S::get_mut(destination)?);
+        for (component, (source, destination)) in planes.enumerate() {
+            let divisor = if component == 0 { 1 } else { 2 };
+            copy_rows(
+                source,
+                destination,
+                width / divisor,
+                source_y / divisor,
+                destination_y / divisor,
+                height / divisor,
+                columns.start / divisor..columns.end / divisor,
+            )?;
+        }
+    });
+    Ok(())
+}
+
 impl Band {
     fn new(frame: &Frame, y: usize, ctb: usize, width: usize, memory: &mut Memory) -> Result<Self> {
         let height = ctb.min(frame.info.height as usize - y);
         let pixels = frame.info.width as usize;
         Ok(Self {
-            planes: [
-                memory.allocate(pixels * height, 0)?,
-                memory.allocate(pixels * height / 4, 0)?,
-                memory.allocate(pixels * height / 4, 0)?,
-            ],
+            planes: Planes::allocate(
+                memory,
+                [pixels * height, pixels * height / 4, pixels * height / 4],
+                frame.planes.sample_size(),
+            )?,
             cells: memory.allocate(
                 pixels * height / 16,
                 *frame
@@ -429,20 +458,14 @@ impl Band {
     fn publish(&mut self, frame: &Frame, columns: Range<usize>) -> Result<()> {
         let ctb = 1usize << frame.info.ctb_log2;
         let width = frame.info.width as usize;
-        for (component, (source, destination)) in
-            frame.planes.iter().zip(&mut self.planes).enumerate()
-        {
-            let divisor = if component == 0 { 1 } else { 2 };
-            copy_rows(
-                source,
-                destination,
-                width / divisor,
-                self.y / divisor,
-                0,
-                self.height / divisor,
-                columns.start * ctb / divisor..(columns.end * ctb).min(width) / divisor,
-            )?;
-        }
+        copy_planes(
+            &frame.planes,
+            &mut self.planes,
+            width,
+            [self.y, 0],
+            self.height,
+            columns.start * ctb..(columns.end * ctb).min(width),
+        )?;
         copy_rows(
             &frame.cells,
             &mut self.cells,
@@ -469,20 +492,14 @@ impl Band {
     fn import(&self, frame: &mut Frame, columns: Range<usize>, lines: Range<usize>) -> Result<()> {
         let ctb = 1usize << frame.info.ctb_log2;
         let width = frame.info.width as usize;
-        for (component, (source, destination)) in
-            self.planes.iter().zip(&mut frame.planes).enumerate()
-        {
-            let divisor = if component == 0 { 1 } else { 2 };
-            copy_rows(
-                source,
-                destination,
-                width / divisor,
-                lines.start / divisor,
-                (self.y + lines.start) / divisor,
-                lines.len() / divisor,
-                columns.start * ctb / divisor..(columns.end * ctb).min(width) / divisor,
-            )?;
-        }
+        copy_planes(
+            &self.planes,
+            &mut frame.planes,
+            width,
+            [lines.start, self.y + lines.start],
+            lines.len(),
+            columns.start * ctb..(columns.end * ctb).min(width),
+        )?;
         copy_rows(
             &self.cells,
             &mut frame.cells,
@@ -509,7 +526,7 @@ impl Band {
 
 impl Frame {
     fn storage_lengths(&self) -> [usize; 12] {
-        let [y, cb, cr] = self.planes.each_ref().map(Vec::len);
+        let [y, cb, cr] = self.planes.lengths();
         let [first, second] = self.scratch.predictors.each_ref().map(Vec::len);
         [
             y,
@@ -519,11 +536,11 @@ impl Frame {
             self.filter_ctus.len(),
             self.scratch.coefficients.len(),
             self.scratch.residual.len(),
-            self.scratch.output.len(),
+            self.planes.sample_size(),
             self.scratch.scaling.values().len(),
             first,
             second,
-            self.scratch.inter_output.len(),
+            with_buffers!(&self.scratch.inter_output, samples => samples.len()),
         ]
     }
 
@@ -573,19 +590,16 @@ impl Frame {
         let super::Scratch {
             coefficients,
             residual,
-            output,
             scaling,
             predictors,
-            inter_output,
+            inter_output: _,
         } = scratch;
         coefficients.copy_from_slice(&source.scratch.coefficients);
         residual.copy_from_slice(&source.scratch.residual);
-        output.copy_from_slice(&source.scratch.output);
         scaling.copy_from(&source.scratch.scaling);
         for (target, source) in predictors.iter_mut().zip(&source.scratch.predictors) {
             target.copy_from_slice(source);
         }
-        inter_output.copy_from_slice(&source.scratch.inter_output);
     }
 
     fn reset_row(&mut self, index: usize) -> Result<()> {
@@ -693,8 +707,10 @@ impl Frame {
                 reserve(&mut workers, count - 1, &mut memory)?;
                 for _ in 1..count {
                     memory.charge(STACK_BYTES)?;
+                    let sample = self.planes.sample_size();
+                    let reference = self.reference;
                     let mut frame =
-                        Self::allocate(input, self.reference, memory.used, limit, None, None)?;
+                        Self::allocate(input, sample, reference, memory.used, limit, None, None)?;
                     frame.deadline = self.deadline;
                     #[cfg(test)]
                     {
@@ -929,7 +945,7 @@ mod cache_tests {
                     let source = Frame::new(&input, 0, usize::MAX)?;
                     let mut frame = Frame::new(&input, 0, usize::MAX)?;
                     for index in [0usize, 4, 7] {
-                        for plane in &mut frame.planes {
+                        for plane in frame.planes.edit().iter_mut() {
                             plane.fill(255);
                         }
                         for cell in &mut frame.cells {
@@ -962,7 +978,14 @@ mod cache_tests {
                         for (row, ctu) in frame.filter_ctus.iter().enumerate() {
                             assert_eq!(!ctu.seen, (start..end).contains(&row));
                         }
-                        assert!(frame.planes.iter().flatten().all(|sample| *sample == 255));
+                        assert!(
+                            frame
+                                .planes
+                                .words()
+                                .iter()
+                                .flatten()
+                                .all(|sample| *sample == 255)
+                        );
                     }
                 }
                 Ok(())
