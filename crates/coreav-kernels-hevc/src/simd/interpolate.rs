@@ -145,7 +145,6 @@ impl Avx2 {
             Block::Predictor(output) => unsafe { block(source, filters, Out::new(output, depth)) },
             Block::Samples(output) => {
                 let out = Out::new(output, depth).cast::<Rounded<S>>();
-                out.prefetch();
                 unsafe { block(source, filters, out) };
             }
             Block::First(output) => unsafe { block(source, filters, Out::new(output, depth)) },
@@ -155,7 +154,6 @@ impl Avx2 {
                     first_stride: first.stride,
                     ..Out::new(output, depth).cast::<Averaged<S>>()
                 };
-                out.prefetch();
                 unsafe { block(source, filters, out) };
             }
         }
