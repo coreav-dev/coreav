@@ -339,7 +339,7 @@ The third round filters each run of an edge that shares one decision in one call
 
 The fourth round keeps only the coefficients that are not 0, each with its position, from the loop that reads their levels to the inverse quantization: 0.984 times the instructions (0.94 to 1.00) and 0.964 of the time (0.84 to 1.03). Over the corpus 62% of the coefficients up to the last nonzero one are 0, and the loops over signs and dequantization went through them all, with a branch on each that is hard to predict. Dequantization also shifts by `dqDenom` instead of dividing.
 
-The fifth round holds inter predictions in 16 bits instead of 32 between the filters and the write into the frame: 0.944 times the instructions (0.80 to 1.00) and 0.958 of the time (0.85 to 1.01). The filters already ended in 16 bits, so every row was widened to be stored and narrowed again to be blended or written. Pinned to one CPU, the decoder then takes 2.14 times FFmpeg's time at one thread.
+The fifth round holds inter predictions in 16 bits instead of 32 between the filters and the write into the frame: 0.944 times the instructions (0.80 to 1.00) and 0.958 of the time (0.85 to 1.01). Every row was stored as 32-bit values, twice the stores and loads, and narrowed again to be blended or written. Pinned to one CPU, the decoder then takes 2.14 times FFmpeg's time at one thread.
 
 ## SIMD kernels
 
