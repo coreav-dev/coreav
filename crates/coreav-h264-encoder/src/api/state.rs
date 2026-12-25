@@ -39,7 +39,8 @@ fn a_change_counts_moved_blocks_as_unchanged_and_new_ones_as_intra() {
     let costs = |picture: Lowres| {
         let mut vectors = Vec::new();
         picture.search(&anchor, &mut vectors).unwrap();
-        picture.costs(&anchor, &vectors).unwrap()
+        let costs = picture.costs(&anchor, &vectors).unwrap();
+        (costs.inter, costs.intra)
     };
     assert_eq!(costs(luma(0, 0)).0, 0);
     let (moved, intra) = costs(luma(4, 0));
@@ -136,7 +137,7 @@ fn state(encoder: &Encoder) -> impl PartialEq + use<> {
             (
                 held.samples.clone(),
                 held.forward.clone(),
-                held.change,
+                held.costs,
                 format!("{:?}", held.lowres),
             )
         })
@@ -173,7 +174,7 @@ fn check_held(encoder: &Encoder, taken: &[&Vec<u8>], (width, height): (usize, us
         };
         fresh.follow(&anchor).unwrap();
         assert_eq!(held.forward, fresh.forward);
-        assert_eq!(held.change, fresh.change);
+        assert_eq!(held.costs, fresh.costs);
     }
 }
 

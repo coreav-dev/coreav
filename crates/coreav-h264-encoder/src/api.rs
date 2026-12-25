@@ -1,6 +1,11 @@
 #![forbid(unsafe_code)]
 
-use crate::{bits::Bits, codec, lookahead::Lowres, syntax};
+use crate::{
+    bits::Bits,
+    codec,
+    lookahead::{Costs, Lowres},
+    syntax,
+};
 use std::sync::Arc;
 
 /// A bounded encoding failure. No access unit is returned on failure.
@@ -320,15 +325,19 @@ struct Held {
     samples: Vec<u8>,
     lowres: Lowres,
     forward: Vec<(i32, i32)>,
-    change: Change,
+    costs: Costs,
 }
 
 impl Held {
     /// Searches this picture's quarter-resolution luma from `anchor`'s.
     fn follow(&mut self, anchor: &Lowres) -> Result<()> {
         self.lowres.search(anchor, &mut self.forward)?;
-        self.change = Change::new(self.lowres.costs(anchor, &self.forward)?);
+        self.costs = self.lowres.costs(anchor, &self.forward)?;
         Ok(())
+    }
+
+    fn change(&self) -> Change {
+        Change::new((self.costs.inter, self.costs.intra))
     }
 
     fn duplicate(&self) -> Result<Self> {
@@ -336,7 +345,7 @@ impl Held {
             samples: duplicate(&self.samples)?,
             lowres: self.lowres.duplicate()?,
             forward: duplicate(&self.forward)?,
-            change: self.change,
+            costs: self.costs,
         })
     }
 }
@@ -519,10 +528,10 @@ impl Encoder {
                 current.follow(&self.anchor)?;
             }
         }
-        if !last && self.splits(current.change) {
+        if !last && self.splits(current.change()) {
             return self.hold_and(picture, current, Self::shorten);
         }
-        if last || self.held.len() >= self.longest(current.change) {
+        if last || self.held.len() >= self.longest(current.change()) {
             let mut run = std::mem::take(&mut self.held);
             return match self.group(picture, current, index, &run, false) {
                 Ok(units) => {
@@ -563,7 +572,7 @@ impl Encoder {
     /// reference picture, and the picture before it both changed much. One
     /// such picture may be a flash.
     fn moves(&self, change: Change) -> bool {
-        let before = self.held.last().map(|held| held.change);
+        let before = self.held.last().map(Held::change);
         change == Change::Large && before == Some(Change::Large)
     }
 
@@ -633,8 +642,8 @@ impl Encoder {
             for held in rest {
                 let mut forward = Vec::new();
                 held.lowres.search(&anchor.lowres, &mut forward)?;
-                let change = Change::new(held.lowres.costs(&anchor.lowres, &forward)?);
-                followed.push((forward, change));
+                let costs = held.lowres.costs(&anchor.lowres, &forward)?;
+                followed.push((forward, costs));
             }
             let units = self.group(self.view(anchor)?, anchor, index, b, false)?;
             Ok((units, followed))
@@ -646,9 +655,9 @@ impl Encoder {
                     std::mem::swap(&mut self.anchor, &mut coded.lowres);
                     self.recycle(coded);
                 }
-                for (held, (forward, change)) in held.iter_mut().zip(followed) {
+                for (held, (forward, costs)) in held.iter_mut().zip(followed) {
                     held.forward = forward;
-                    held.change = change;
+                    held.costs = costs;
                 }
                 self.held = held;
                 Ok(units)
@@ -1072,6 +1081,11 @@ impl Encoder {
                 return Err(Error::Internal);
             }
         }
+        let brightness_changes = self.reorders() == 0
+            || held
+                .iter()
+                .chain([look])
+                .any(|picture| picture.costs.brightness_changes);
         let slice = syntax::Slice {
             idr,
             b: false,
@@ -1092,6 +1106,7 @@ impl Encoder {
                 },
             )?,
             compact,
+            brightness_changes,
         };
         let hints = if !idr && self.reorders() != 0 {
             Some(self.hints(&look.lowres, &look.forward, &[])?)
@@ -1169,6 +1184,7 @@ impl Encoder {
                             },
                         )?,
                         compact,
+                        brightness_changes,
                     })
                 };
             let input = self.view(centre)?;
@@ -1298,6 +1314,7 @@ impl Encoder {
                             crate::rate::B_QP_OFFSET,
                         )?,
                         compact,
+                        brightness_changes,
                     },
                     refs,
                     distances: [1; REFERENCES],
