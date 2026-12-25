@@ -244,7 +244,9 @@ fn audio_after_a_gap_has_its_own_time() {
     let (times, packets) = read(48_000, &even);
     assert_eq!(times, expected(48_000, &even));
 
-    for gap in [4, 1_024, 4_096, 12_000] {
+    // The last is longer than the clock is behind, once beside video and once
+    // after it.
+    for gap in [4, 1_024, 4_096, 12_000, 60_000] {
         let mut durations = even;
         (durations[3], durations[40]) = (1_024 + gap, 1_024 + gap);
         let (times, more) = read(48_000, &durations);

@@ -765,6 +765,8 @@ fn starts_cuts_and_parameter_sets_match_the_pinned_ffmpeg() {
         // An empty edit that is no whole number of ticks, and all streams late.
         offset("sound-late.mp4", &[], &["-itsoffset", "0.1"]),
         offset("picture-late.mp4", &["-itsoffset", "0.021"], &[]),
+        // Without the audio, the video still starts after 0.
+        offset("picture-later.mp4", &["-itsoffset", "0.5"], &[]),
         made(
             "all-late.mp4",
             &["-itsoffset", "0.7", "-i", &plain],

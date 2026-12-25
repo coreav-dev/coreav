@@ -47,7 +47,7 @@ The writer keeps these rules of H.222.0 and stops with an error where a file wou
 - Continuity counters advance with each payload (2.4.3.3).
 - PAT and PMT come at least every 0.5 s.
 - A video whose SPS states no timing has an AVC timing and HRD descriptor in the PMT (2.6.66). FFmpeg writes none. Where every frame lasts equally long, the descriptor gives the clock: two ticks a frame, from the sample table. Otherwise it only says that no timing is known, because the file does not tell which clock the stream was coded for. The same holds where the SPS has HRD parameters or announces picture timing messages, which count in ticks of that clock, and where the clock would be faster than 27 MHz. It never claims a fixed frame rate or a buffer schedule.
-- Every PES packet ends before the decode time of its first frame. FFmpeg writes the last audio frames after all the video, which is too late when the audio ends 0.35 s or more before it. Here they are written in time. That is the exception for the order: the frames and their times are the same.
+- Every PES packet ends before the decode time of its first frame. FFmpeg writes the last audio frames after all the video, which is too late when the audio ends 0.35 s or more before it, and those before a gap in the audio at the end of the gap. Here they are written in time. That is the exception for the order: the frames and their times are the same.
 - Where the audio starts long before the video, the clock starts with the audio. FFmpeg states none until the first video packet.
 
 FFmpeg sets the random access indicator also on some I pictures that are not IDR pictures, in streams with one reference frame. Here only sync samples of the source have it. The packets read back are the same.
