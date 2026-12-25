@@ -85,9 +85,9 @@ fn positioned(payload: &[u8], channels: usize) -> Option<Vec<&'static str>> {
             (false, *defined, Some(rest), rest)
         }
         // The structure and the order of formats, then the count of base
-        // channels.
-        [1, 0, 0, 0, structure, _, 0, count, rest @ ..] if structure & 0x10 != 0 => {
-            if usize::from(*count) != channels {
+        // channels, which `ffprobe` wants to cover the positions.
+        [1, 0, 0, 0, structure, base, 0, count, rest @ ..] if structure & 0x10 != 0 => {
+            if usize::from(*count) != channels || base < count {
                 return None;
             }
             (true, 0, None, rest)
@@ -118,8 +118,12 @@ fn positioned(payload: &[u8], channels: usize) -> Option<Vec<&'static str>> {
         Some(rest) => u64::from_be_bytes(*rest.first_chunk()?),
         None => 0,
     };
-    let speakers = configured(stated)?.split('+').enumerate();
-    let kept = speakers.filter(|(i, _)| omitted >> i & 1 == 0);
+    let speakers: Vec<_> = configured(stated)?.split('+').collect();
+    if omitted >> speakers.len() != 0 {
+        return None;
+    }
+    let kept = speakers.into_iter().enumerate();
+    let kept = kept.filter(|(i, _)| omitted >> i & 1 == 0);
     Some(kept.map(|(_, speaker)| speaker).collect())
 }
 

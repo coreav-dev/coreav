@@ -370,6 +370,12 @@
     "every_other_command_keeps_its_bytes",
     "native_files_have_the_packets_and_times_of_libopus_files"
   ],
+  "crates/coreav-cli/tests/pcm_speakers.rs": [
+    "channel_configurations_and_positions_name_the_oracles_speakers",
+    "every_core_audio_tag_names_the_oracles_speakers",
+    "labels_and_bitmaps_name_the_oracles_speakers",
+    "pcm_that_ffmpeg_writes_keeps_the_oracles_layout"
+  ],
   "crates/coreav-cli/tests/probe_tuning.rs": [
     "probe_defaults_leave_pinned_output_byte_identical"
   ],

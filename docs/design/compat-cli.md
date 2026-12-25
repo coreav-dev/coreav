@@ -2110,14 +2110,24 @@ stream oracle checks. The other fields include:
   speakers they state; and a mask without the `0x` RFC 9639 asks for, or with
   other characters after it, counts as none, where `ffprobe` reads such
   numbers in part.
+- The `channel_layout` of PCM, G.711 and QuickTime IMA ADPCM comes from a `chan` box
+  (QuickTime File Format: a Core Audio layout tag, a bitmap, or one description
+  for each channel) or a `chnl` box (ISO/IEC 14496-12 12.2.4: a
+  `ChannelConfiguration` of ISO/IEC 23091-3 less the channels it leaves out, or
+  a position for each channel, in versions 0 and 1).
+  - The last box that states as many speakers as there are channels decides, those
+    of a `wave` box included. `ffprobe` passes over the others, and prints
+    `unknown` where none is left.
+  - Speakers in the order of a WAV mask have the name of that mask. In another
+    order they are listed, such as `6 channels (FL+FC+FR+SL+SR+LFE)`.
+  - Not passed over by `ffprobe`, and unlike it here: a box that ends in the middle
+    of its positions or whose version 1 count of base channels is another than the
+    entry's. ADPCM of Microsoft in MOV keeps the default layout of its count.
 - Audio: AAC's `channel_layout` from the `AudioSpecificConfig`'s
   `channelConfiguration` (6 is `5.1`, 7 is `7.1`), and for 0 from its
   program config element, which `ffprobe` names only as a front pair with
   an LFE (`2.1`) or with a back pair (`quad`) among every layout `ffmpeg`
-  encodes with one; the ISO/IEC 23003-5 PCM
-  entries (`ipcm`, `fpcm`) from their `chnl` box, by `definedLayout` or
-  by the list of speaker positions, as `ffprobe` names every layout
-  `ffmpeg` writes, and none without the box; Opus's `initial_padding` is
+  encodes with one; Opus's `initial_padding` is
   the `dOps` pre-skip; integer PCM of 24 and 32 bits has a
   `bits_per_raw_sample`. FLAC's and ALAC's `sample_rate`, `sample_fmt`
   and `bits_per_raw_sample` are their configuration's: the `STREAMINFO`
