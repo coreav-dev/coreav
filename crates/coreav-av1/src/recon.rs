@@ -1128,6 +1128,7 @@ mod tests {
         assert_eq!(value(1 << 19, false, 1 << 4, 2, 1 << 19), (1 << 19) - 1);
         assert_eq!(value(1 << 19, true, 1 << 4, 2, 1 << 19), -(1 << 19));
         assert_eq!(value((1 << 19) + 1, true, 1 << 5, 0, 1 << 15), -32);
+        assert_eq!(value((1 << 19) + 1, true, 1 << 5, 2, 1 << 15), -8);
     }
 
     /// `clear_block_decoded_flags( )` (5.11.3) and the loop at the end of
