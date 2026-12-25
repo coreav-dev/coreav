@@ -13,13 +13,9 @@ use coreav_isobmff_write::ExtractError;
 use coreav_worker::{ExecLauncher, HugePages};
 
 use super::{AAC_ENCODER_MEMORY, check_encoder, encoder_error, probe_encoder};
-use crate::encoder::{EncoderLimits, Process, Sink, command};
+use crate::encoder::{EncoderLimits, Limit, Process, Sink, command};
 use crate::mp3;
 use crate::pipeline::Error;
-
-/// How long the encode may take: whoever writes the input or reads the output
-/// sets the pace, and a live stream may never end.
-const NO_LIMIT: Duration = Duration::from_secs(10 * 365 * 24 * 60 * 60);
 
 /// An MP3 encode of raw PCM that writes each frame as soon as the encoder
 /// has made it. The output is what the encoder writes to a pipe: ID3
@@ -35,7 +31,9 @@ impl LiveMp3 {
     /// Starts the encoder `program` through `launcher` (or directly when it
     /// is `None`; for tests), for samples of `format`. Whatever keeps this
     /// encode from starting is found here, within `patience` and before there
-    /// is any input.
+    /// is any input. After that a live stream may never end, so `patience` is
+    /// how long the encoder may leave its input waiting without giving output
+    /// ([`Limit::Stall`]).
     pub fn start(
         format: RawS16Format,
         mode: mp3::Mode,
@@ -59,7 +57,6 @@ impl LiveMp3 {
         let channels = u8::try_from(format.channels())
             .map_err(|_| Error::Unsupported("MP3 encoding of more than two channels".into()))?;
         probe_encoder(program, launcher, Instant::now() + patience, "libmp3lame")?;
-        let deadline = Instant::now() + NO_LIMIT;
         let sent = Arc::new(AtomicU64::new(0));
         let unwritten = Arc::new(OnceLock::new());
         let process = Process::spawn(
@@ -71,10 +68,10 @@ impl LiveMp3 {
                 HugePages::Kept,
                 launcher,
                 &EncoderLimits::new(AAC_ENCODER_MEMORY),
-                deadline,
+                None,
             ),
             program,
-            deadline,
+            Limit::Stall(patience),
             Frames {
                 reader: mp3::FrameReader::new(
                     rate,
@@ -182,31 +179,157 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_input_may_take_longer_than_the_start() {
+    const PATIENCE: Duration = Duration::from_secs(2);
+
+    /// An encode by a stand-in that runs `body` once it gets input, with the
+    /// MP3 of `frames` frames in `$out`.
+    fn encode(
+        name: &str,
+        body: &str,
+        frames: usize,
+        out: Box<dyn Write + Send>,
+    ) -> (std::path::PathBuf, Vec<u8>, LiveMp3) {
         let (dir, script) = super::super::tests::ffmpeg_stand_in(
-            "slow-input",
-            "cat >/dev/null; cat \"$(dirname \"$0\")/out.mp3\"",
+            name,
+            &format!(
+                "out=\"$(dirname \"$0\")/out.mp3\"\n\
+                 test -n \"$(head -c 1 | od -An -tx1)\" || exec head -c 10 \"$out\"\n{body}"
+            ),
         );
         let mut frame = vec![0xff, 0xfb, 0x54, 0xc4];
         frame.resize(192, 0);
-        let mp3 = mp3::tests::fixture(&[frame.clone(), frame]);
+        let mp3 = mp3::tests::fixture(&vec![frame; frames]);
         std::fs::write(dir.join("out.mp3"), &mp3).unwrap();
-        let patience = Duration::from_secs(1);
-        let out = Kept::default();
-        let mut encode = LiveMp3::start(
+        let encode = LiveMp3::start(
             RawS16Format::new(48_000, 1).unwrap(),
             mp3::Mode::Constant(None),
             &script,
             None,
-            patience,
-            Box::new(out.clone()),
+            PATIENCE,
+            out,
         )
         .unwrap();
-        std::thread::sleep(patience + Duration::from_millis(200));
-        encode.write(&[0; 2 * 1152]).unwrap();
+        (dir, mp3, encode)
+    }
+
+    /// The samples of one frame.
+    const FRAME: [u8; 2 * 1152] = [0; 2 * 1152];
+
+    #[test]
+    fn an_idle_input_does_not_count_as_a_stall() {
+        let out = Kept::default();
+        let (dir, mp3, mut encode) = encode(
+            "idle-input",
+            "sleep 3.8; cat >/dev/null; sleep 0.8; cat \"$out\"",
+            102,
+            Box::new(out.clone()),
+        );
+        encode.write(&FRAME).unwrap();
+        std::thread::sleep(PATIENCE * 3 / 2);
+        // More than a pipe holds: it waits until the encoder reads again.
+        encode.write(&FRAME.repeat(100)).unwrap();
+        std::thread::sleep(PATIENCE * 2);
         encode.finish().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
         assert_eq!(*out.0.lock().unwrap(), mp3);
+    }
+
+    #[test]
+    fn a_slow_encoder_that_moves_on_is_not_stopped() {
+        let out = Kept::default();
+        let (dir, mp3, mut encode) = encode(
+            "slow-encoder",
+            "for i in 1 2 3 4 5 6; do sleep 0.7; head -c 100000 >/dev/null; done\n\
+             cat >/dev/null; cat \"$out\"",
+            301,
+            Box::new(out.clone()),
+        );
+        let start = Instant::now();
+        for _ in 0..30 {
+            encode.write(&FRAME.repeat(10)).unwrap();
+        }
+        encode.finish().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(start.elapsed() > PATIENCE * 2);
+        assert_eq!(*out.0.lock().unwrap(), mp3);
+    }
+
+    /// A reader of the output that waits before it takes the first bytes.
+    struct Late(Option<Duration>, Kept);
+
+    impl Write for Late {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if let Some(wait) = self.0.take() {
+                std::thread::sleep(wait);
+            }
+            self.1.write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_reader_that_pauses_does_not_stop_the_encoder() {
+        // The encoder waits for the reader, or has already ended.
+        for (name, samples) in [("paused-reader", 2000), ("paused-at-the-end", 2)] {
+            let out = Kept::default();
+            let (dir, mp3, mut encode) = encode(
+                name,
+                "cat >/dev/null; cat \"$out\"",
+                samples + 1,
+                Box::new(Late(Some(PATIENCE * 5 / 2), out.clone())),
+            );
+            encode.write(&FRAME.repeat(samples)).unwrap();
+            encode.finish().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            assert_eq!(*out.0.lock().unwrap(), mp3, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_stalled_encoder_is_stopped() {
+        let stalled = |name: &str, error: Error| {
+            let Error::Encode(error) = error else {
+                panic!("{name}: {error}");
+            };
+            assert_eq!(error.kind, ErrorKind::Timeout, "{name}: {error}");
+            assert!(error.message.contains("took no input"), "{name}: {error}");
+        };
+        for (name, body, ends) in [
+            ("stalled-input", "exec sleep 60", false),
+            ("stalled-end", "cat >/dev/null; exec sleep 60", true),
+            ("stalled-loop", "cat >/dev/null; while :; do :; done", true),
+        ] {
+            let (dir, _, mut encode) = encode(name, body, 1, Box::new(Kept::default()));
+            let start = Instant::now();
+            let error = if ends {
+                encode.write(&FRAME).unwrap();
+                encode.finish().unwrap_err()
+            } else {
+                loop {
+                    if let Err(error) = encode.write(&FRAME.repeat(10)) {
+                        break error;
+                    }
+                }
+            };
+            let took = start.elapsed();
+            std::fs::remove_dir_all(dir).unwrap();
+            stalled(name, error);
+            assert!((PATIENCE..PATIENCE * 4).contains(&took), "{name}: {took:?}");
+        }
+        // One block that waits is enough, without more input after it.
+        let (dir, _, mut encode) = encode(
+            "stalled-block",
+            "exec sleep 60",
+            1,
+            Box::new(Kept::default()),
+        );
+        encode.write(&FRAME.repeat(100)).unwrap();
+        std::thread::sleep(PATIENCE * 2);
+        let error = encode.write(&FRAME).unwrap_err();
+        std::fs::remove_dir_all(dir).unwrap();
+        stalled("stalled-block", error);
     }
 }

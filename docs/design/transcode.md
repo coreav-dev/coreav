@@ -1362,10 +1362,17 @@ its own (`audio::LiveMp3`) with no spool file:
   encoder program and its libmp3lame are all checked before the input is read,
   so the fallback gets the whole pipe. A failure after that ends the command
   with status 1.
-- *No limit on the time.* Whoever writes the input or reads the output sets
-  the pace, and a live stream may never end, so neither the wait nor the
-  encoder's processor time has a limit, as with FFmpeg. The limits on its
-  memory and open files and the rest of its sandbox stay.
+- *A limit on standing still, not on the time.* Whoever writes the input or
+  reads the output sets the pace, and a live stream may never end, so the
+  encode has no deadline and the encoder no limit on its processor time.
+  Instead, an encoder that takes no block of samples and gives no output for
+  an hour, the time limit of the other encodes, is killed and the command
+  fails (`encoder::Limit::Stall`). The hour runs only while a block waits for
+  the encoder or after the input has ended. Waiting for the input does not
+  count, nor does the time a reader of the output takes. An encoder that
+  stops while the input is silent is noticed once more input waits for it or
+  the input ends. The limits on its memory and open files and the rest of its
+  sandbox stay.
 
 An input that ends inside a sample loses that part, as with FFmpeg; one that
 has no whole sample is an error. `-ar` and `-ac` after the input may only
