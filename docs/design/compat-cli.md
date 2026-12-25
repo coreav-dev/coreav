@@ -74,7 +74,7 @@ encoder values outside the native encoders described below, `-f lavfi`,
 plain `-b` (use `-b:v` or `-b:a`),
 `-async`, `-metadata`, `-strict` other than the
 `-2` that changes nothing ([transcode.md](transcode.md)), `-flags`, `-probesize`,
-`-analyzeduration`, `-protocol_whitelist`, `-bufsize`, `-maxrate`, `-g`,
+`-analyzeduration`, `-protocol_whitelist`, `-bufsize`, `-maxrate`,
 `-pass`, `-vpre`, `-q:*`, `-qscale`, `-framerate`, `-video_size`,
 `-pattern_type`, `-metadata:*`, `-level`, `-id3v2_version`,
 `-stream_loop`, `-aspect`, and the informational queries (`-h` with a topic, `-formats`,
@@ -102,7 +102,7 @@ such line before the input is read.
 
 An encode with `libx264` also writes FLV (`.flv`, `-f flv`), and takes `-re` before its one input file ([flv-output.md](flv-output.md)). When a command with `-re` is stopped before its end, it leaves no output, where FFmpeg leaves the part it has written.
 
-Native H.264 output accepts `-b:v`, `-crf`, `-preset` and `-s` within the transcode pipeline's limits, and in MP4 `-ss` and an output `-frames:v` or `-t` ([transcode.md](transcode.md), "Seeks and output limits"). The frame-rate mode option `-vsync` accepts only `0` or `passthrough`; other values still fall back or are refused in strict-safe mode.
+Native H.264 output accepts `-b:v`, `-crf`, `-g`, `-preset` and `-s` within the transcode pipeline's limits, and in MP4 `-ss` and an output `-frames:v` or `-t` ([transcode.md](transcode.md), "Seeks and output limits"). The frame-rate mode option `-vsync` accepts only `0` or `passthrough`; other values still fall back or are refused in strict-safe mode.
 
 Headerless audio output accepts `-f f32le` and `-f s16le`, their matching PCM codecs, and stdin/stdout descriptors through the [registered raw audio pipeline](raw-audio-pipes.md). Decoder eligibility distinguishes exact and conformance-only paths, while downmix, rate conversion and packing always require exact registration. Unregistered stages keep the fallback and strict-safe exit 4. [Bounded standalone WAVE PCM input](wav-pcm-source.md) reuses the existing parser's validated data spans; probing support alone never grants source eligibility.
 

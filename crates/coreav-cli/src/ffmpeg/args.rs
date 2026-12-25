@@ -194,6 +194,8 @@ pub struct Encoding {
     pub bitrate: Option<String>,
     /// `-preset`.
     pub preset: Option<String>,
+    /// `-g`.
+    pub gop: Option<String>,
     /// `-threads` after the input.
     pub threads: Option<String>,
     /// `-vf` or `-filter:v`.
@@ -483,6 +485,7 @@ const PER_FILE: &[(&str, Arity)] = &[
     ("-q:v", Arity::Value),
     ("-q", Arity::Value),
     ("-preset", Arity::Value),
+    ("-g", Arity::Value),
     ("-vf", Arity::Value),
     ("-filter:v", Arity::Value),
     ("-s", Arity::Value),
@@ -825,7 +828,7 @@ fn grouped(args: &[String]) -> Result<Grouped<'_>, Refusal> {
 
 /// Options only the native H.264 encoder reads, removed before the command is parsed.
 #[cfg(feature = "native-h264-encoder")]
-const NATIVE_H264: [&str; 2] = ["-qp", "-g"];
+const NATIVE_H264: [&str; 1] = ["-qp"];
 
 fn grouped_with<'a>(args: &'a [String], native: &[&str]) -> Result<Grouped<'a>, Refusal> {
     let mut inputs: Vec<(&str, Group)> = Vec::new();
@@ -995,7 +998,6 @@ pub fn parse_outputs(args: &[String]) -> Result<Vec<Command>, Refusal> {
 #[derive(Debug, Default)]
 pub(super) struct NativeH264Options {
     pub qp: Option<String>,
-    pub gop: Option<String>,
 }
 
 #[cfg(feature = "native-h264-encoder")]
@@ -1004,12 +1006,10 @@ pub(super) fn native_h264(args: &[String]) -> Result<(Command, NativeH264Options
     let mut native = NativeH264Options::default();
     if let [(_, options)] = grouped.outputs.as_mut_slice() {
         options.retain(|(option, value)| {
-            let slot = match *option {
-                "-qp" => &mut native.qp,
-                "-g" => &mut native.gop,
-                _ => return true,
-            };
-            *slot = value.map(str::to_owned);
+            if *option != "-qp" {
+                return true;
+            }
+            native.qp = value.map(str::to_owned);
             false
         });
     }
@@ -1223,6 +1223,7 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
             "-crf" => encoding.crf = value,
             "-b:v" => encoding.bitrate = value,
             "-preset" => encoding.preset = value,
+            "-g" => encoding.gop = value,
             "-vf" | "-filter:v" => encoding.filter = value,
             "-s" => encoding.size = value,
             "-pix_fmt" => encoding.pixel_format = value,
@@ -1260,6 +1261,7 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
             "-crf"
                 | "-b:v"
                 | "-preset"
+                | "-g"
                 | "-vf"
                 | "-filter:v"
                 | "-s"
@@ -2258,7 +2260,7 @@ mod tests {
     fn libx264_commands_keep_their_encoder_options() {
         let c = parse(&args(
             "-noautorotate -i in.mp4 -c copy -c:v libx264 -crf 19 -preset slow -preset fast -b:v 1M \
-             -vf scale=-2:360 -s 640x360 -pix_fmt yuv420p -threads 2 -vsync 0 out.mp4",
+             -g 10 -g 48 -vf scale=-2:360 -s 640x360 -pix_fmt yuv420p -threads 2 -vsync 0 out.mp4",
         ))
         .unwrap();
         assert!(c.noautorotate);
@@ -2276,6 +2278,7 @@ mod tests {
                 crf: text("19"),
                 bitrate: text("1M"),
                 preset: text("fast"),
+                gop: text("48"),
                 threads: text("2"),
                 filter: text("scale=-2:360"),
                 size: text("640x360"),

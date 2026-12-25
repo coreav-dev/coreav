@@ -44,22 +44,17 @@ fn candidate(args: &[String]) -> Option<(Command, NativeH264)> {
         (None, Some(text)) => RateMode::FixedQp(quality(text)?),
         (Some(_), Some(_)) => return None,
     };
-    let idr_interval = match options.gop.as_deref() {
+    let idr_interval = match encoding.gop.as_deref() {
         None => NativeH264::DEFAULT_IDR_INTERVAL,
         Some(text) => gop(text)?,
     };
     Some((command, NativeH264 { rate, idr_interval }))
 }
 
-/// A decimal `-g` from one through `i32::MAX`, FFmpeg's largest; other
-/// spellings and values keep the existing encoder.
+/// The `-g` values the existing encoder takes, except 0, which keeps it.
 fn gop(text: &str) -> Option<NonZeroU32> {
-    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    text.parse::<NonZeroU32>()
-        .ok()
-        .filter(|n| i32::try_from(n.get()).is_ok())
+    let length = text.parse::<NonZeroU32>().ok()?;
+    super::encode::keyint(text).map(|_| length)
 }
 
 pub(super) fn source(report: &Report, index: usize) -> bool {
@@ -246,7 +241,9 @@ mod tests {
             let args: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
             assert!(candidate(&args).is_none(), "{line}");
         }
-        assert!(super::super::args::parse(&args("-g 12")).is_err());
+        let command = super::super::args::parse(&args("-g 12")).unwrap();
+        assert_eq!(command.encoding.gop.as_deref(), Some("12"));
+        assert!(super::super::args::parse(&args("-qp 23")).is_err());
     }
 
     #[test]
