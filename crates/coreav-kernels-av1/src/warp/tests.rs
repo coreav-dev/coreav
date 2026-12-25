@@ -32,11 +32,12 @@ fn spec_block_warp(
     i8: usize,
     j8: usize,
     bit_depth: BitDepth,
-    pred: &mut [i32],
+    pred: &mut [i16],
 ) {
     let p = b.params;
     let (sub_x, sub_y) = (u32::from(b.sub_x), u32::from(b.sub_y));
     let (round0, round1) = inter_rounds(bit_depth, b.compound);
+    let bias = if b.compound { COMPOUND_BIAS } else { 0 };
     let src_x = ((b.x + j8 * 8 + 4) << sub_x) as i64;
     let src_y = ((b.y + i8 * 8 + 4) << sub_y) as i64;
     let dst_x = p[2] * src_x + p[3] * src_y + p[0];
@@ -77,7 +78,7 @@ fn spec_block_warp(
             }
             let row = (i8 as i64 * 8 + i1 + 4) as usize;
             let col = (j8 as i64 * 8 + i2 + 4) as usize;
-            pred[row * b.w + col] = spec_round2(sum, round1) as i32;
+            pred[row * b.w + col] = (spec_round2(sum, round1) - bias) as i16;
         }
     }
 }
@@ -155,8 +156,12 @@ fn a_flat_reference_warps_to_itself() {
         };
         let mut pred = vec![0; 16 * 8];
         block_warp(&plane, &b, BitDepth::Eight, &mut pred).unwrap();
-        let scale = if compound { 16 } else { 1 };
-        assert!(pred.iter().all(|&p| p == 77 * scale), "{pred:?}");
+        let held = if compound {
+            77 * 16 - COMPOUND_BIAS as i16
+        } else {
+            77
+        };
+        assert!(pred.iter().all(|&p| p == held), "{pred:?}");
     }
 }
 

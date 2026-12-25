@@ -470,7 +470,7 @@ pub(crate) struct Scratch {
     dequant: Vec<i32>,
     /// `preds` of the inter prediction process (7.11.3.1). What an earlier
     /// prediction left has no meaning.
-    pub(crate) preds: [Vec<i32>; 2],
+    pub(crate) preds: [Vec<i16>; 2],
     /// `Mask` of the inter prediction process (7.11.3.1), its rows
     /// `mask_stride` weights apart.
     pub(crate) mask: Vec<u8>,
@@ -1049,7 +1049,7 @@ pub(crate) fn inter<P: Pixel>(
     y: usize,
     block: &InterBlock,
     bit_depth: BitDepth,
-    pred: &mut Vec<i32>,
+    pred: &mut Vec<i16>,
 ) -> Option<()> {
     let w = block.w.min(planes.stride.get(plane)?.checked_sub(x)?);
     let h = block.h.min(planes.rows.get(plane)?.checked_sub(y)?);
@@ -1061,7 +1061,7 @@ pub(crate) fn inter<P: Pixel>(
 
 /// The first `len` values of `pred`, which grows to hold them. They are what
 /// an earlier prediction left there, for the caller to overwrite.
-pub(crate) fn room(pred: &mut Vec<i32>, len: usize) -> &mut [i32] {
+pub(crate) fn room(pred: &mut Vec<i16>, len: usize) -> &mut [i16] {
     if pred.len() < len {
         pred.resize(len, 0);
     }
@@ -1128,6 +1128,7 @@ mod tests {
         assert_eq!(value(1 << 19, false, 1 << 4, 2, 1 << 19), (1 << 19) - 1);
         assert_eq!(value(1 << 19, true, 1 << 4, 2, 1 << 19), -(1 << 19));
         assert_eq!(value((1 << 19) + 1, true, 1 << 5, 0, 1 << 15), -32);
+        assert_eq!(value((1 << 19) + 1, true, 1 << 5, 2, 1 << 15), -8);
     }
 
     /// `clear_block_decoded_flags( )` (5.11.3) and the loop at the end of

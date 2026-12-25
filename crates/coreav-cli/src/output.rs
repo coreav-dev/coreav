@@ -94,6 +94,11 @@ impl WriteFailure {
         }
     }
 
+    /// The source is damaged or cut short ([`Failure::is_damage`]).
+    pub fn is_damage(&self) -> bool {
+        matches!(self, Self::Rejected(failure) if failure.is_damage())
+    }
+
     /// Strict-safe mode's refusal: exit status 4.
     pub fn is_strict_safe(&self) -> bool {
         matches!(self, Self::Rejected(failure) if failure.is_strict_safe())

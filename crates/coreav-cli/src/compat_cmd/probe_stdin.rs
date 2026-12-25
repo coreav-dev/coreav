@@ -303,7 +303,7 @@ fn layout<R: Read>(stream: &mut Stream<R>, limits: &Limits, whole: bool) -> Opti
     for _ in 0..limits.max_top_level_boxes {
         let Some(header) = header(stream, at)? else {
             return (movie && media).then_some(Layout {
-                reach: Reach::Any,
+                reach: Reach::Whole,
                 size: at,
             });
         };
@@ -507,7 +507,7 @@ mod tests {
         let longer = atom(b"mdat", 40_000);
         let long = atom(b"mdat", 7_000_000);
         let moof = atom(b"moof", 8);
-        let any = |size| Some((Reach::Any, size));
+        let any = |size| Some((Reach::Whole, size));
         let held = |size| Some((Reach::Held, size));
         let forward = |size| Some((Reach::Forward, size));
         for (parts, whole, first) in [
@@ -611,7 +611,7 @@ mod tests {
         let mut slow = stream(Bytes(&bytes), SPOOL_LIMIT);
         assert_eq!(
             seen(layout(&mut slow, &Limits::default(), true)),
-            Some((Reach::Any, 616))
+            Some((Reach::Whole, 616))
         );
         let mut stored = vec![0; bytes.len()];
         let file = slow.file().unwrap();

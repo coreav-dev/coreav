@@ -106,7 +106,13 @@
     "unmatched_limits_refuse_without_touching_the_destination"
   ],
   "crates/coreav-cli/tests/ffmpeg_encode_seek.rs": [
+    "a_cut_source_refuses_only_encodes_with_video",
+    "a_damaged_source_is_never_the_output",
+    "a_limit_in_a_long_run_of_b_pictures_keeps_the_first_frames",
     "a_limit_in_a_source_that_fails_to_decode_refuses",
+    "a_limit_keeps_the_first_frames_of_a_source_without_display_times",
+    "a_limit_reads_no_packet_its_frames_do_not_need",
+    "an_encode_of_a_source_that_fails_to_decode_refuses",
     "a_seek_in_a_source_that_fails_to_decode_refuses",
     "input_time_limits_match_the_pinned_ffmpeg",
     "seeks_match_the_pinned_ffmpeg",
@@ -192,11 +198,14 @@
     "damaged_audio_beside_copied_video_reaches_the_fallback",
     "encoded_video_beside_the_audio_of_another_input_matches_the_oracle",
     "encoded_video_beside_the_audio_of_another_input_refuses_what_would_differ",
-    "late_audio_beside_copied_video_starts_at_its_own_time"
+    "late_audio_beside_copied_video_starts_at_its_own_time",
+    "loud_audio_does_not_stop_the_aac_encoder"
   ],
   "crates/coreav-cli/tests/ffmpeg_inputs.rs": [
+    "a_copy_too_large_to_order_is_still_written",
     "an_automatic_copy_above_a_limit_goes_to_the_fallback",
     "automatic_copies_take_the_streams_the_oracle_takes",
+    "copies_mapped_from_one_later_input_keep_the_oracle_packet_order",
     "copies_with_negative_composition_offsets_keep_the_oracle_packet_order",
     "encodes_of_the_first_input_match_the_command_with_it_alone",
     "joins_with_negative_composition_offsets_move_each_file_by_its_own",
@@ -314,6 +323,15 @@
   "crates/coreav-cli/tests/ffprobe_format_span.rs": [
     "format_output_counts_all_cover_picture_streams",
     "output_span_does_not_change_copy_planning_or_trimmed_bytes"
+  ],
+  "crates/coreav-cli/tests/ffprobe_iso_tags.rs": [
+    "tags_with_several_values_and_in_tracks_go_where_the_pinned_ffmpeg_puts_them",
+    "a_time_code_counts_frames_in_the_digits_its_rate_needs",
+    "a_pipe_lacks_what_ffprobe_would_have_to_go_back_for",
+    "a_pipe_that_cat_writes_can_be_read_again_in_part",
+    "many_values_of_a_long_key_are_joined_once",
+    "one_edit_is_listed_between_the_key_frames_shown_around_it",
+    "one_edit_is_not_listed_from_a_key_frame_decoded_after_its_start"
   ],
   "crates/coreav-cli/tests/ffprobe_stdin.rs": [
     "structured_stdin_and_complete_pinned_replay"

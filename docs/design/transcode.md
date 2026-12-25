@@ -857,10 +857,17 @@ terminal errors. The real encode retains its complete Matroska readback.
    program's limits ("Sandbox": no file writes, no core files, an address
    space of 2 GiB, the CPU time to the deadline, its own process group,
    killed at the deadline or on an error). It gets the samples on its
-   standard input, never the file. Of the containers FFmpeg writes to a
-   pipe, Matroska is the one that keeps the encoder's delay
-   (`CodecDelay`): ADTS has no field for it, and FFmpeg's fragmented MP4
-   leaves the edit list out.
+   standard input, never the file. A sample more than 72 dB above full scale
+   (4096) is sent at that limit: FFmpeg 9.0.2's encoder can loop without end
+   from about 30,000. Valid AAC can state such samples, and damaged files do.
+   Audio that holds 16-bit integers as floats can exceed the limit too, and
+   is then clipped there. The encoder of FFmpeg 9.1 also loops on some
+   ordinary audio, for example 0.6 s of silence and then noise at 16 kHz,
+   with `ffmpeg` alone too; there the deadline ends the encode. `libmp3lame`
+   gets every sample as decoded: it can abort on loud ones, at once and with
+   `ffmpeg` alone too. Of the containers FFmpeg writes to a pipe, Matroska is
+   the one that keeps the encoder's delay (`CodecDelay`): ADTS has no field
+   for it, and FFmpeg's fragmented MP4 leaves the edit list out.
 3. Its standard output is untrusted (policy record 0042, point 3). As it
    comes, it goes to a spool file next to the output, within
    `max_spool_bytes` and within what the samples sent so far make (the
@@ -1627,10 +1634,59 @@ at the last sample the output needs, and MP3 is decoded to its end. The
 samples are the ones a decode of the whole stream has
 ([`audio-decode.md`](audio-decode.md), "Part of a stream").
 
-Once an encode with a seek or an output limit is under way, a decoding or
-encoding failure is a refusal (exit status 4) that reaches fallback, because
-FFmpeg conceals a frame it cannot decode and writes the file. An I/O error
-still fails.
+With an output limit, no video packet after the last one that the kept frames
+need is sent to the decoder, so damage there never fails the encode and the
+result does not depend on how far the decoder has come. That packet is the last
+in decode order that holds a kept frame.
+
+In an MP4 track without composition offsets the times are only the decode
+times, and with B-pictures a packet after the limit may hold a frame shown
+before it. The picture order counts in the slice headers tell. As many packets
+are kept as frames. When the frames in them are shown one after another without
+a gap, no later packet holds one of the first frames and none is sent. When
+there is a gap, as many packets more are sent as the stream can reorder, and
+damage in one of them fails the encode on every run, because it may be a
+reference of the missing frame or the frame itself. A stream can reorder the
+`max_num_reorder_frames` of the only sequence parameter set in `avcC`. When it
+states none, H.264 E.2.1 infers the number of frames its level can hold
+(`MaxDpbFrames`), 5 for 1280x720 at level 3.1. It is 16, the most H.264
+allows, when the level or the set is not usable, and for small pictures, such
+as 64x48 at level 1.2.
+
+The start of every packet up to the limit is read, because a P-picture decoded
+before a long run of B-pictures is shown after them all, and up to 16 after it.
+
+Frames are 2 counts apart (H.264 8.2.1), or 1 in some streams, and nothing fits
+between frames 1 apart. Between frames 2 apart, the headers of the packets
+after the limit, up to the next keyframe, show whether one does. A header that
+cannot be read, or whose frame number does not follow (7.4.3), may be the
+damage itself, and then the spacing decides. Where frames are 1 apart, each
+distance of 2 is the place of a picture, so the unreadable one may belong
+there: a distance of 2 is a gap. So it is when the readable headers do not have
+more than twice as many distances of 2 as there are unreadable ones, which is
+too few to tell. Otherwise frames are 2 apart, no frame is missing, and the
+encode ends at the limit whatever the damage.
+
+An encode that keeps video is a refusal (exit status 4) that reaches fallback
+when a damaged or cut source stops it, while it is read, decoded or encoded:
+FFmpeg conceals a frame it cannot decode, reads a cut file as far as it goes,
+and writes the output. With a seek or an output limit, any other decoding or
+encoding failure is one too. An I/O error always fails, and without a seek or
+a limit so do a time limit reached and an encoder that fails. Encodes to AVI or
+with FFV1 and lists of files fail on a damaged source, and so do stream copies
+and audio-only encodes, except of some cut files (below). An output that is also
+an input is the usual usage error (exit status 2): FFmpeg would write over a
+source that it does not recognize through another name or a link.
+
+The streams the command would write decide which of these it is, as `-map` and
+the last codec option for each stream choose them. A cut file whose streams
+cannot be listed is taken to have one video and one audio stream. Their order
+is unknown, so the command is refused only if it would be with either one
+first: `-an -c:0 copy` fails, because stream 0 may be the audio. A cut file with
+only one of the two is taken to have both, so a copy or an audio-only encode of
+it can be refused too: `-c:v copy` of a file without audio, or
+`-c:a libmp3lame` of one without video. None of these commands can finish
+natively, and nothing is written before the refusal.
 
 An output `-frames:v N` (or `-vframes N`) or a `-t D` ends an MP4 encode
 early, where the pinned FFmpeg ends it:

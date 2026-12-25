@@ -1,5 +1,5 @@
 use super::*;
-use crate::Plane;
+use crate::{Blend, Plane, difference_weight_mask, write_compound};
 
 /// A 16x16 reference whose samples are `f(x, y)`.
 fn reference_of<P: Pixel>(f: impl Fn(usize, usize) -> P) -> Vec<P> {
@@ -21,7 +21,7 @@ fn block(x: i64, y: i64, w: usize, h: usize, filter: InterpFilter) -> InterBlock
     }
 }
 
-fn predict<P: Pixel>(samples: &[P], b: &InterBlock, bit_depth: BitDepth) -> Option<Vec<i32>> {
+fn predict<P: Pixel>(samples: &[P], b: &InterBlock, bit_depth: BitDepth) -> Option<Vec<i16>> {
     let reference = Plane::new(samples, 16, 16, 16).unwrap();
     let mut pred = vec![0; b.w * b.h];
     block_inter_prediction(&reference, b, bit_depth, &mut pred)?;
@@ -45,7 +45,7 @@ fn whole_sample_positions_copy_the_reference_at_every_depth_and_filter() {
                     predict(&samples, &block(3 << 10, 5 << 10, w, h, filter), bit_depth).unwrap();
                 for i in 0..h {
                     for j in 0..w {
-                        assert_eq!(pred[i * w + j], i32::from(samples[(5 + i) * 16 + 3 + j]));
+                        assert_eq!(pred[i * w + j], samples[(5 + i) * 16 + 3 + j] as i16);
                     }
                 }
             }
@@ -97,7 +97,7 @@ fn reads_beyond_the_last_sample_repeat_the_edge() {
     for i in 0..8 {
         for j in 0..16 {
             let (x, y) = ((j as i64 - 3).clamp(0, 9) as usize, (4 + i).min(6));
-            assert_eq!(pred[i * 16 + j], i32::from(samples[y * 16 + x]));
+            assert_eq!(pred[i * 16 + j], i16::from(samples[y * 16 + x]));
         }
     }
 }
@@ -174,4 +174,58 @@ fn a_stride_whose_rows_overflow_writes_nothing() {
     let mut plane = PlaneMut::new(&mut samples, 4, 4, 4).unwrap();
     assert!(write_prediction(&mut plane, 0, 0, 1, 2, &[9], usize::MAX, BitDepth::Eight).is_none());
     assert!(samples.iter().all(|&s| s == 0));
+}
+
+/// The compound prediction furthest above and below what 16 bits hold:
+/// samples of 0 and of the largest value, placed by the signs of the taps.
+#[test]
+fn the_widest_compound_predictions_are_held_and_blended_exactly() {
+    for (bit_depth, widest) in [
+        (BitDepth::Eight, [-5132i64, 9212]),
+        (BitDepth::Ten, [-20588, 36956]),
+        (BitDepth::Twelve, [-20602, 36983]),
+    ] {
+        let taps = SUBPEL_FILTERS[2][8];
+        let held = [false, true].map(|above| {
+            let samples = reference_of(|x, y| {
+                let positive = |k: usize| taps.get(k).is_some_and(|&t| t > 0);
+                if (positive(x) == positive(y)) == above {
+                    bit_depth.max() as u16
+                } else {
+                    0
+                }
+            });
+            let middle = 3 << 10 | 8 << 6;
+            let b = InterBlock {
+                compound: true,
+                ..block(middle, middle, 8, 8, InterpFilter::EightTapSharp)
+            };
+            predict(&samples, &b, bit_depth).unwrap()
+        });
+        let first = [&held[0][..], &held[1][..]].map(|p| i64::from(p[0]) + COMPOUND_BIAS);
+        assert_eq!(first, widest, "{bit_depth:?}");
+        let blended = |a: usize, b: usize, blend: Blend<'_>| {
+            let mut samples = [9u16; 64];
+            let mut plane = PlaneMut::new(&mut samples, 8, 8, 8).unwrap();
+            let preds = [&held[a][..], &held[b][..]];
+            write_compound(&mut plane, 0, 0, 8, 8, preds, 8, blend, bit_depth).unwrap();
+            i64::from(samples[0])
+        };
+        let post = 14 - inter_rounds(bit_depth, true).0 - 7;
+        for blend in [Blend::Average, Blend::Distance { fwd: 13, bck: 3 }] {
+            assert_eq!(blended(1, 1, blend), bit_depth.max(), "{bit_depth:?}");
+            assert_eq!(blended(0, 0, blend), 0, "{bit_depth:?}");
+            let (a, b, shift) = match blend {
+                Blend::Distance { fwd, bck } => (fwd, bck, 4),
+                _ => (1, 1, 1),
+            };
+            let sum = round2(a * widest[0] + b * widest[1], post + shift);
+            let sum = sum.clamp(0, bit_depth.max());
+            assert_eq!(blended(0, 1, blend), sum, "{bit_depth:?} {blend:?}");
+        }
+        let mut mask = [0; 64];
+        let preds = [&held[0][..], &held[1][..]];
+        difference_weight_mask(preds, 8, 8, 8, false, bit_depth, &mut mask).unwrap();
+        assert_eq!(mask[0], 64, "{bit_depth:?}");
+    }
 }

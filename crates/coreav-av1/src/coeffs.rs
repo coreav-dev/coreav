@@ -968,6 +968,10 @@ mod tests {
         let long = [&[0][..], &[0; 19], &[1], &[0; 19]];
         let (levels, cul_level, ..) = signed(&long, &[(1, 15)]).unwrap();
         assert_eq!((levels, cul_level), (vec![(1, (1 << 19) + 14)], 63));
+        // 2^20 - 14 + 14 keeps no bit: a level of 0, and still a `dcCategory`.
+        let none = [&[0][..], &[0; 19], &[1], &[1; 15], &[0, 0, 1, 0]];
+        let (levels, cul_level, dc_category, _) = signed(&none, &[(0, 15)]).unwrap();
+        assert_eq!((levels, cul_level, dc_category), (vec![(0, 0)], 0, 2));
         assert!(signed(&[&[0], &[0; 20]], &[(1, 15)]).is_err());
     }
 }

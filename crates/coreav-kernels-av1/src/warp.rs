@@ -1,7 +1,7 @@
 //! Warped motion (sections 7.11.3.5 to 7.11.3.8) and the blending of
 //! overlapped motion compensation (sections 7.11.3.9 and 7.11.3.10).
 
-use crate::compound::inter_rounds;
+use crate::compound::{COMPOUND_BIAS, inter_rounds};
 #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
 use crate::simd::Avx2;
 use crate::tables::{
@@ -174,7 +174,7 @@ pub struct WarpBlock {
 /// Sets `pred[ i * w + j ]` to `pred[ i ][ j ]` of the block warp process
 /// (section 7.11.3.5) from `reference`, for every 8x8 section `(i8, j8)`
 /// of the block, with the rounding of section 7.11.3.2 for
-/// `block.compound`. The samples read are clamped to `lastX` and `lastY`.
+/// `block.compound`, less [`COMPOUND_BIAS`] when it is compound. The samples read are clamped to `lastX` and `lastY`.
 ///
 /// Returns `None`, writing nothing, when `warpParams` gives no valid
 /// shear, `lastX` or `lastY` is outside `reference`, a side is not 8 to
@@ -183,7 +183,7 @@ pub fn block_warp<P: Pixel>(
     reference: &Plane<'_, P>,
     block: &WarpBlock,
     bit_depth: BitDepth,
-    pred: &mut [i32],
+    pred: &mut [i16],
 ) -> Option<()> {
     let WarpBlock {
         params,
@@ -205,6 +205,7 @@ pub fn block_warp<P: Pixel>(
         return None;
     }
     let shear = setup_shear(&params)?;
+    let bias = if compound { COMPOUND_BIAS } else { 0 };
     let (round0, round1) = inter_rounds(bit_depth, compound);
     let (sx_shift, sy_shift) = (u32::from(sub_x), u32::from(sub_y));
     let mask = (1i64 << PREC) - 1;
@@ -252,7 +253,8 @@ pub fn block_warp<P: Pixel>(
                         .zip(window)
                         .map(|(&k, row)| i64::from(k) * row.get(c).copied().unwrap_or(0))
                         .sum();
-                    *pred.get_mut((i8 * 8 + r) * w + j8 * 8 + c)? = round2(s, round1) as i32;
+                    *pred.get_mut((i8 * 8 + r) * w + j8 * 8 + c)? =
+                        (round2(s, round1) - bias) as i16;
                 }
             }
         }
@@ -285,7 +287,7 @@ pub fn overlap_blend<P: Pixel>(
     plane: &mut PlaneMut<'_, P>,
     (x, y): (usize, usize),
     (w, h): (usize, usize),
-    pred: &[i32],
+    pred: &[i16],
     stride: usize,
     mask: &[u8],
     from_left: bool,

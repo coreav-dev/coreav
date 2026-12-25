@@ -5,7 +5,8 @@
 
 use core::arch::x86_64::*;
 
-use super::{Avx2, clip, copy, load, load_row, store_row};
+use super::{Avx2, clip, copy, load, load_half, load_quarter, load_row, store_row};
+use crate::compound::COMPOUND_BIAS;
 use crate::{BitDepth, Blend, Mask, Pixel, PlaneMut};
 
 /// The columns written at once.
@@ -17,7 +18,7 @@ type Region = ((usize, usize), (usize, usize));
 /// Predictions held as rows `stride` apart.
 #[derive(Clone, Copy)]
 struct Pred<'a> {
-    data: &'a [i32],
+    data: &'a [i16],
     stride: usize,
 }
 
@@ -27,7 +28,7 @@ impl Avx2 {
         self,
         plane: &mut PlaneMut<'_, P>,
         region: Region,
-        data: &[i32],
+        data: &[i16],
         stride: usize,
         bit_depth: BitDepth,
     ) {
@@ -42,7 +43,7 @@ impl Avx2 {
         self,
         plane: &mut PlaneMut<'_, P>,
         region: Region,
-        preds: [&[i32]; 2],
+        preds: [&[i16]; 2],
         stride: usize,
         blend: Blend<'_>,
         post: u32,
@@ -59,7 +60,7 @@ impl Avx2 {
         self,
         plane: &mut PlaneMut<'_, P>,
         region: Region,
-        data: &[i32],
+        data: &[i16],
         stride: usize,
         mask: &Mask<'_>,
         bit_depth: BitDepth,
@@ -74,7 +75,7 @@ impl Avx2 {
         self,
         plane: &mut PlaneMut<'_, P>,
         region: Region,
-        data: &[i32],
+        data: &[i16],
         stride: usize,
         mask: &[u8],
         from_left: bool,
@@ -89,7 +90,7 @@ impl Avx2 {
     /// whose differences are rounded by `shift`.
     pub(crate) fn difference_weight_mask(
         self,
-        preds: [&[i32]; 2],
+        preds: [&[i16]; 2],
         (w, h): (usize, usize),
         stride: usize,
         inverse: bool,
@@ -107,25 +108,19 @@ impl Pred<'_> {
     /// them.
     #[inline]
     #[target_feature(enable = "avx2")]
-    fn load(&self, y: usize, x: usize, n: usize) -> [__m256i; 2] {
+    fn load(&self, y: usize, x: usize, n: usize) -> __m256i {
         let at = y * self.stride + x;
-        if n >= LANES {
-            return [load(self.data, at), load(self.data, at + 8)];
+        match n {
+            LANES.. => load(self.data, at),
+            8 => _mm256_zextsi128_si256(load_half(self.data, at)),
+            4 => _mm256_zextsi128_si256(load_quarter(self.data, at)),
+            _ => {
+                let mut row = [0; LANES];
+                copy(&mut row, self.data.get(at..at + n).unwrap_or_default());
+                load(&row, 0)
+            }
         }
-        if n == 8 {
-            return [load(self.data, at), _mm256_setzero_si256()];
-        }
-        let mut row = [0; LANES];
-        copy(&mut row, self.data.get(at..at + n).unwrap_or_default());
-        [load(&row, 0), load(&row, 8)]
     }
-}
-
-/// The 16 values of two vectors in 16 bits, those out of range saturated.
-#[inline]
-#[target_feature(enable = "avx2")]
-fn narrow([low, high]: [__m256i; 2]) -> __m256i {
-    _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packs_epi32(low, high))
 }
 
 #[inline]
@@ -193,8 +188,7 @@ fn write<P: Pixel>(
     let max = largest(bit_depth);
     for i in 0..h {
         for (k, to) in plane.row_mut(x, y + i, w).chunks_mut(LANES).enumerate() {
-            let v = narrow(pred.load(i, k * LANES, to.len()));
-            store_row(to, clip(v, max));
+            store_row(to, clip(pred.load(i, k * LANES, to.len()), max));
         }
     }
 }
@@ -209,41 +203,40 @@ fn compound<P: Pixel>(
     bit_depth: BitDepth,
 ) {
     let max = largest(bit_depth);
-    let shift = post
-        + match blend {
-            Blend::Average => 1,
-            Blend::Distance { .. } => 4,
-            Blend::Mask(_) => 6,
-        };
-    let round = _mm256_set1_epi32(1 << (shift - 1));
+    // The sum of the two weights is 1 shifted by this.
+    let weight = match blend {
+        Blend::Average => 1,
+        Blend::Distance { .. } => 4,
+        Blend::Mask(_) => 6,
+    };
+    let shift = post + weight;
+    let round = _mm256_set1_epi32((1 << (shift - 1)) + ((COMPOUND_BIAS as i32) << weight));
     let shift = _mm_cvtsi32_si128(shift as i32);
-    let rounded = |v| _mm256_sra_epi32(_mm256_add_epi32(v, round), shift);
+    let both = match blend {
+        Blend::Distance { fwd, bck } => [fwd, bck],
+        _ => [1, 1],
+    }
+    .map(|weight| _mm256_set1_epi16(weight as i16));
     for i in 0..h {
         for (k, to) in plane.row_mut(x, y + i, w).chunks_mut(LANES).enumerate() {
-            let [a0, a1] = preds[0].load(i, k * LANES, to.len());
-            let [b0, b1] = preds[1].load(i, k * LANES, to.len());
-            let v = match blend {
-                Blend::Average => [_mm256_add_epi32(a0, b0), _mm256_add_epi32(a1, b1)],
-                Blend::Distance { fwd, bck } => {
-                    let (fwd, bck) = (_mm256_set1_epi32(fwd as i32), _mm256_set1_epi32(bck as i32));
-                    let weigh = |a, b| {
-                        _mm256_add_epi32(_mm256_mullo_epi32(a, fwd), _mm256_mullo_epi32(b, bck))
-                    };
-                    [weigh(a0, b0), weigh(a1, b1)]
-                }
+            let a = preds[0].load(i, k * LANES, to.len());
+            let b = preds[1].load(i, k * LANES, to.len());
+            let [fwd, bck] = match blend {
                 Blend::Mask(mask) => {
                     let m = weights(mask, i, k * LANES, to.len());
-                    // m * a + (64 - m) * b
-                    let weigh = |a, b, m| {
-                        let difference = _mm256_mullo_epi32(_mm256_sub_epi32(a, b), m);
-                        _mm256_add_epi32(_mm256_slli_epi32::<6>(b), difference)
-                    };
-                    let low = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(m));
-                    let high = _mm256_cvtepi16_epi32(_mm256_extracti128_si256::<1>(m));
-                    [weigh(a0, b0, low), weigh(a1, b1, high)]
+                    [m, _mm256_sub_epi16(_mm256_set1_epi16(64), m)]
                 }
+                _ => both,
             };
-            store_row(to, clip(narrow(v.map(rounded)), max));
+            let half = |samples, weights| {
+                let sum = _mm256_madd_epi16(samples, weights);
+                _mm256_sra_epi32(_mm256_add_epi32(sum, round), shift)
+            };
+            let v = _mm256_packs_epi32(
+                half(_mm256_unpacklo_epi16(a, b), _mm256_unpacklo_epi16(fwd, bck)),
+                half(_mm256_unpackhi_epi16(a, b), _mm256_unpackhi_epi16(fwd, bck)),
+            );
+            store_row(to, clip(v, max));
         }
     }
 }
@@ -259,7 +252,7 @@ fn inter_intra<P: Pixel>(
     let max = largest(bit_depth);
     for i in 0..h {
         for (k, to) in plane.row_mut(x, y + i, w).chunks_mut(LANES).enumerate() {
-            let inter = clip(narrow(pred.load(i, k * LANES, to.len())), max);
+            let inter = clip(pred.load(i, k * LANES, to.len()), max);
             let m = weights(mask, i, k * LANES, to.len());
             store_row(to, blend64(load_row(to), inter, m));
         }
@@ -278,7 +271,7 @@ fn overlap<P: Pixel>(
     let max = largest(bit_depth);
     for i in 0..h {
         for (k, to) in plane.row_mut(x, y + i, w).chunks_mut(LANES).enumerate() {
-            let other = clip(narrow(pred.load(i, k * LANES, to.len())), max);
+            let other = clip(pred.load(i, k * LANES, to.len()), max);
             let m = if from_left {
                 let at = k * LANES;
                 load_row(mask.get(at..at + to.len()).unwrap_or_default())
@@ -298,7 +291,7 @@ fn difference_weights(
     shift: u32,
     mask: &mut [u8],
 ) {
-    let round = _mm256_set1_epi32(1 << (shift - 1));
+    let round = _mm256_set1_epi16(1 << (shift - 1));
     // The rounding shift, then the division by 16.
     let shift = _mm_cvtsi32_si128(shift as i32 + 4);
     let (base, most) = (_mm256_set1_epi16(38), _mm256_set1_epi16(64));
@@ -306,12 +299,10 @@ fn difference_weights(
         for (k, to) in row.chunks_mut(LANES).enumerate() {
             let a = preds[0].load(i, k * LANES, to.len());
             let b = preds[1].load(i, k * LANES, to.len());
-            let sixteenths = |a, b| {
-                let difference = _mm256_abs_epi32(_mm256_sub_epi32(a, b));
-                _mm256_srl_epi32(_mm256_add_epi32(difference, round), shift)
-            };
-            let v = narrow([sixteenths(a[0], b[0]), sixteenths(a[1], b[1])]);
-            let m = _mm256_min_epi16(_mm256_adds_epi16(v, base), most);
+            // Up to 57585, so without a sign.
+            let difference = _mm256_sub_epi16(_mm256_max_epi16(a, b), _mm256_min_epi16(a, b));
+            let v = _mm256_srl_epi16(_mm256_adds_epu16(difference, round), shift);
+            let m = _mm256_min_epi16(_mm256_add_epi16(v, base), most);
             store_row(
                 to,
                 if inverse {

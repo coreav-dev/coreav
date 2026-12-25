@@ -31,6 +31,11 @@ pub(crate) fn inter_rounds(bit_depth: BitDepth, compound: bool) -> (u32, u32) {
     (round0, round1)
 }
 
+/// What a compound prediction is held less than its `pred[ i ][ j ]` by, so
+/// that every value fits 16 bits: at 10 and 12 bits a reference can give
+/// -20602 to 36983. A prediction that is not compound is held as it is.
+pub const COMPOUND_BIAS: i64 = 8192;
+
 /// How the two predictions of a compound block are combined.
 #[derive(Clone, Copy, Debug)]
 pub enum Blend<'a> {
@@ -96,8 +101,8 @@ impl Mask<'_> {
 
 /// Sets the `w` by `h` samples of `plane` at `(x, y)` to the compound
 /// prediction of section 7.11.3.1 from `preds[ 0 ]` and `preds[ 1 ]`, each
-/// `preds[ refList ][ i ][ j ]` at `[ i * stride + j ]`, made with the
-/// compound rounding of section 7.11.3.2.
+/// `preds[ refList ][ i ][ j ]` less [`COMPOUND_BIAS`] at `[ i * stride + j ]`,
+/// made with the compound rounding of section 7.11.3.2.
 ///
 /// Returns `None`, writing nothing, when the block is outside `plane`, `w`
 /// is above `stride`, a prediction holds fewer than `h` rows, or a mask
@@ -110,7 +115,7 @@ pub fn write_compound<P: Pixel>(
     y: usize,
     w: usize,
     h: usize,
-    preds: [&[i32]; 2],
+    preds: [&[i16]; 2],
     stride: usize,
     blend: Blend<'_>,
     bit_depth: BitDepth,
@@ -135,8 +140,8 @@ pub fn write_compound<P: Pixel>(
     for i in 0..h {
         let row = plane.row_mut(x, y + i, w);
         for (j, sample) in row.iter_mut().enumerate() {
-            let p0 = i64::from(*preds[0].get(i * stride + j)?);
-            let p1 = i64::from(*preds[1].get(i * stride + j)?);
+            let p0 = i64::from(*preds[0].get(i * stride + j)?) + COMPOUND_BIAS;
+            let p1 = i64::from(*preds[1].get(i * stride + j)?) + COMPOUND_BIAS;
             let v = match blend {
                 Blend::Average => round2(p0 + p1, 1 + post),
                 Blend::Distance { fwd, bck } => round2(fwd * p0 + bck * p1, 4 + post),
@@ -167,7 +172,7 @@ pub fn write_inter_intra<P: Pixel>(
     y: usize,
     w: usize,
     h: usize,
-    pred: &[i32],
+    pred: &[i16],
     stride: usize,
     mask: &Mask<'_>,
     bit_depth: BitDepth,
@@ -289,7 +294,7 @@ pub fn wedge_mask(
 /// prediction holds fewer than `h` rows, or `mask` fewer than `w * h`
 /// weights.
 pub fn difference_weight_mask(
-    preds: [&[i32]; 2],
+    preds: [&[i16]; 2],
     w: usize,
     h: usize,
     stride: usize,

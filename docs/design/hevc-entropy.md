@@ -71,3 +71,35 @@ The bit-serial decoder and the serial block parser stay as test-only
 references. Unit tests and the `levels` fuzz target compare results, output,
 contexts, position, budget and phase on arbitrary bytes, including truncation,
 exhausted budgets, PCM bits and restarts. All of it is safe code.
+
+## Decisions in assembly
+
+On x86-64 CPUs with BMI2, `coreav-hevc` computes one decision of 9.3.4.3.2 with
+an `asm!` block in its private `fast` module. The block has no branch. It
+computes the MPS result, then replaces it with the LPS result from a table when
+the comparison says so. One table entry holds the LPS range, the renormalized
+range, the shift and the next context with the bin, so the LPS case needs no
+further work. Without the assembly, the second build described below took 0.973
+of the time of the code before it on 24 inputs with one thread; with it, 0.944.
+
+The same CPUs also get a second build of the whole coefficient parser. It is
+the same safe source, inlined into one function that is compiled with BMI1,
+BMI2, LZCNT, MOVBE and POPCNT. The `Cabac` engine looks for these features once
+when it is created, and `residual::decode` chooses the build for each block.
+Other syntax elements use the portable code: assembly there gained 0.2%, which
+does not pay for a second path.
+
+`Decide` is the interface between the parser and one decision. `Portable`
+implements it in safe code for every CPU and is the reference. `fast::Bmi`
+implements it in assembly, and a value of that type proves that the CPU has the
+features. The assembly reads two constant tables and nothing else. It gets the
+arithmetic state in registers and returns it, so refills, limits and errors stay
+in safe code. A context is one byte, `pStateIdx << 1 | valMps`, which is also the
+table index; the tables cover all 256 bytes, so no context value can read past
+them.
+
+`assembly_decisions_match_portable_ones_for_every_state_and_range` compares both
+for every context byte and range, with offsets on both sides of the threshold.
+The residual tests and the `levels` fuzz target compare each build with the
+bit-serial decoder on arbitrary bytes. The `scalar` feature leaves the module
+out, so the scalar conformance run checks the portable code alone.
