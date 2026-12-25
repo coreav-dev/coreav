@@ -2522,13 +2522,10 @@ jobs:
           if [ -e "$decoder" ]; then heads+=("$decoder"); fi
           sha256sum "${heads[@]}" > "$RUNNER_TEMP/head.sha256"
           for path in "${heads[@]}"; do ln "$path" "$path.head"; done
-          # Without HEAD_RESTORED, no step that runs after a failure may take
-          # the binary at the head's path for the head's.
           restore() {
             rm -f "$shipped" "$decoder" || true
             for path in "${heads[@]}"; do mv -f "$path.head" "$path" || true; done
             sha256sum --check "$RUNNER_TEMP/head.sha256" || exit 1
-            echo "HEAD_RESTORED=true" >> "$GITHUB_ENV"
           }
           trap restore EXIT
           rm -f "$shipped" "$decoder"
@@ -2588,8 +2585,10 @@ jobs:
             binary=target/dist/coreav
             if [ "$side" = base ]; then
               binary="$RUNNER_TEMP/coreav-base"
-            elif [ "${HEAD_RESTORED:-}" != true ]; then
-              echo "The head's binary was not verified after the base's count; it is not run."
+            elif ! sha256sum --check "$RUNNER_TEMP/head.sha256"; then
+              # The base's count can end, by SIGKILL too, with the base's
+              # binary still at the head's path.
+              echo "The head's binaries are not back as built; the head is not run."
               continue
             fi
             if [ ! -x "$binary" ]; then continue; fi
