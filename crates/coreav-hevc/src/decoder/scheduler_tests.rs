@@ -249,6 +249,65 @@ fn zero_lag_and_retirement_release_optional_record_capacities() -> Result<()> {
 
 #[cfg(feature = "native-hevc-rows-private")]
 #[test]
+fn the_capacity_probe_checks_samples_in_the_size_of_their_depth() {
+    for (bit_depth, bytes) in [(8, 1000), (10, 2000)] {
+        let mut probe = crate::native_rows::CapacityProbe::new(bytes);
+        assert!(probe.check_samples(bit_depth, 1000));
+        assert_eq!(probe.peak_bytes, bytes);
+        assert!(!probe.check_samples(bit_depth, 1001));
+    }
+}
+
+#[cfg(feature = "native-hevc-rows-private")]
+#[test]
+fn a_queued_picture_reserves_no_more_than_its_estimate() -> Result<()> {
+    for depth in [8, 10] {
+        let nals = raster::stream_depth(depth, true, 1024, 4, None)?;
+        let mut decoder = test_decoder(DecodeLimits {
+            threads: 2,
+            ..DecodeLimits::default()
+        });
+        let mut sink = NativeRowsSink {
+            headers: Vec::new(),
+            output: Vec::new(),
+            packet: nals
+                .chunk_by(|_, next| next[0] >> 1 < 32 && next[2] & 0x80 == 0)
+                .map(|picture| picture.iter().map(|nal| nal.len() + 4).sum())
+                .max()
+                .unwrap_or(0),
+        };
+        let (mut pictures, mut queued) = (0, 0);
+        for nal in &nals {
+            pictures += u64::from(nal[0] >> 1 < 32 && nal[2] & 0x80 != 0);
+            decoder.read_nal_rows(nal, None, Some(pictures), &mut sink)?;
+            let Some(session) = decoder.session.first() else {
+                continue;
+            };
+            let scheduler = &session.pictures.frame.scheduler;
+            let Some(rows) = scheduler.rows() else {
+                continue;
+            };
+            for job in &scheduler.jobs {
+                let picture = job
+                    .publication
+                    .rows
+                    .as_ref()
+                    .map_or(Ok(0), |rows| rows.bytes())?;
+                assert!(
+                    job.reservation + picture <= rows.plan.job_bytes,
+                    "depth={depth}"
+                );
+                queued += 1;
+            }
+        }
+        decoder.finish_rows(&mut sink)?;
+        assert_ne!(queued, 0, "depth={depth}");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "native-hevc-rows-private")]
+#[test]
 fn capacity_probe_mismatch_preserves_legacy_frames_and_summary() -> Result<()> {
     let nals = raster_stream(true)?;
     let limits = DecodeLimits {

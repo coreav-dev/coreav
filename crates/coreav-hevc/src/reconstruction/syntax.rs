@@ -2651,15 +2651,22 @@ mod tests {
 
     #[test]
     fn raster_full_frame_conversion_preserves_backing_and_cold_fallback() -> Result<()> {
-        let fixture = fixture(16, 64, 8, false, 1)?;
-        let mut rbsp = vec![0x80];
-        rbsp.extend(pcm_body(
-            &[[0x86, 0x80], [0x8b, 0x80], [0x91, 0x80], [0x96, 0x80]],
-            [0xfe, 0x80],
-            &[34, 51, 68, 85],
-        )?);
-        let original = escaped(&rbsp);
-        super::super::raster::tests::conversion(fixture.input(segment(&rbsp, &original, &[])))
+        for depth in [8, 10] {
+            let mut fixture = fixture(16, 64, depth, false, 1)?;
+            let pcm = fixture.sps.pcm.as_mut();
+            let pcm = pcm.ok_or(Error::InvalidData("test_pcm"))?;
+            (pcm.luma_depth, pcm.chroma_depth) = (8, 8);
+            let mut rbsp = vec![0x80];
+            rbsp.extend(pcm_body(
+                &[[0x86, 0x80], [0x8b, 0x80], [0x91, 0x80], [0x96, 0x80]],
+                [0xfe, 0x80],
+                &[34, 51, 68, 85],
+            )?);
+            let original = escaped(&rbsp);
+            let tail = segment(&rbsp, &original, &[]);
+            super::super::raster::tests::conversion(fixture.input(tail))?;
+        }
+        Ok(())
     }
 
     #[test]
