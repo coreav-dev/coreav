@@ -512,25 +512,29 @@ fn describe(
     }
     for (index, header) in headers.iter_mut().enumerate() {
         let source = tags.tracks.get(index).map_or(&[][..], Vec::as_slice);
-        let mut left_out = vec!["CREATION_TIME", "LANGUAGE", "STEREO_MODE"];
+        let mut left_out = vec!["CREATION_TIME", "STEREO_MODE"];
         let mut duration = None;
         if let (Some(Some((_, Some(_)))), Some(end)) = (lasts.get(index), ends.get(index)) {
             let end = u64::try_from((end + 500_000) / 1_000_000).map_err(|_| overflow())?;
             left_out.push("DURATION");
             duration = Some(duration_tag(index, end));
         }
-        let (name, tags) = source_tags(Some(index), source, &left_out);
-        header.name = name.or(header.name.take());
-        match source.iter().find(|(key, _)| key == "language") {
+        let mut languages = source.iter();
+        match languages.find(|(key, _)| key.eq_ignore_ascii_case("language")) {
             None => "und".clone_into(&mut header.language),
-            Some((_, language))
-                if language.len() == 3 && language.bytes().all(|b| b.is_ascii_lowercase()) =>
-            {
-                header.language.clone_from(language);
+            Some((key, language)) if key == "language" => {
+                left_out.push("LANGUAGE");
+                // The writer takes the source's own otherwise, or refuses it.
+                if language.len() == 3 && language.bytes().all(|b| b.is_ascii_lowercase()) {
+                    header.language.clone_from(language);
+                }
             }
-            // The writer takes the source's own, or refuses it.
+            // A Matroska tag of that name, which hides the track's language
+            // in the source's tags.
             Some(_) => {}
         }
+        let (name, tags) = source_tags(Some(index), source, &left_out);
+        header.name = name.or(header.name.take());
         out.extend(tags);
         out.extend(duration);
     }

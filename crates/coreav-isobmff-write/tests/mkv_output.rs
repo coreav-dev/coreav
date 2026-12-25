@@ -555,6 +555,29 @@ fn opus_copy_presents_the_source_edit_rather_than_preskip() {
     }
 }
 
+#[test]
+fn a_tag_named_language_does_not_replace_the_language_of_its_track() {
+    let input = mkv::file(
+        "matroska",
+        &[
+            mkv::info(None),
+            mkv::el(
+                mkv::TRACKS,
+                &mkv::video_track(1, "V_VP9", 16, 16, &mkv::string(0x22_B59C, "kor")),
+            ),
+            mkv::cluster(0, &[mkv::simple_block(1, 0, true, &[1, 2, 3])]),
+        ],
+    );
+    for (key, value, language, tags) in [
+        ("LANGUAGE", "fra", "kor", &[("LANGUAGE", "fra")][..]),
+        ("language", "kor", "kor", &[]),
+    ] {
+        let segment = copied_tags(&input, true, &[], &[(key, value)]);
+        assert_eq!(segment.tracks[0].language, language, "{key}");
+        assert_eq!(tag_texts(&segment), tags, "{key}");
+    }
+}
+
 /// The last block is stored at 81 ms and shows 9.8 ms.
 #[test]
 fn a_copy_keeps_the_source_tags_and_states_its_own_duration() {

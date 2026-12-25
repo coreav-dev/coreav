@@ -128,7 +128,7 @@ Source dispositions other than the default one, tag names that end in a language
 
 ### Tags in WebM and Matroska copies
 
-`-c copy` into `.mkv`, `.mka` or `.webm` keeps the source's tags as FFmpeg does: the title, artist, comment and other tags of the file, and each stream's name, language and tags. The file's writer is CoreAV instead of FFmpeg, and the `DURATION` tag of a track can be shorter where FFmpeg counts time that the track does not play. Chapters, attachments and cover pictures are not copied. An encode of the video into Matroska does not keep the source's tags.
+`-c copy` into `.mkv`, `.mka` or `.webm` keeps the source's tags as FFmpeg does: the title, artist, comment and other tags of the file, and each stream's name, language and tags. Creation times are left out, as FFmpeg leaves them out. The file's writer is CoreAV instead of FFmpeg, and the `DURATION` tag of a track can be shorter where FFmpeg counts time that the track does not play. Chapters, attachments and cover pictures are not copied. An encode of the video into Matroska does not keep the source's tags.
 
 ### Large source tags
 
