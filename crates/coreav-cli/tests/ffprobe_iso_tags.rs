@@ -150,9 +150,21 @@ fn text(kind: &[u8; 4], values: &[&str]) -> Vec<u8> {
 
 /// QuickTime metadata with the one key `name`, whose value is `data`.
 fn key(name: &[u8], data: &[u8]) -> Vec<u8> {
+    keyed(&[name], &[(1, data)])
+}
+
+/// QuickTime metadata with the keys `names`, whose items are each the number
+/// of a key and its value.
+fn keyed(names: &[&[u8]], items: &[(u8, &[u8])]) -> Vec<u8> {
     let handler = boxed(b"hdlr", &[&[0; 8][..], b"mdta", &[0; 13]].concat());
-    let keys = [&[0, 0, 0, 0, 0, 0, 0, 1][..], &boxed(b"mdta", name)].concat();
-    let items = boxed(b"ilst", &boxed(&[0, 0, 0, 1], data));
+    let count = u32::try_from(names.len()).unwrap().to_be_bytes();
+    let names: Vec<_> = names.iter().map(|name| boxed(b"mdta", name)).collect();
+    let keys = [&[0; 4][..], &count, &names.concat()].concat();
+    let items: Vec<_> = items
+        .iter()
+        .map(|(number, data)| boxed(&[0, 0, 0, *number], data))
+        .collect();
+    let items = boxed(b"ilst", &items.concat());
     boxed(b"meta", &[handler, boxed(b"keys", &keys), items].concat())
 }
 
@@ -323,6 +335,50 @@ fn tags_with_several_values_and_in_tracks_go_where_the_pinned_ffmpeg_puts_them()
 }
 
 /// Copying the key for each value would take minutes here.
+/// The pinned FFmpeg reads the second box with the keys of the first
+/// (docs/known-divergences-ffprobe9.md).
+#[test]
+fn each_quicktime_metadata_box_has_its_own_keys() {
+    let fixtures = Fixtures::new("keys");
+    let sound = ["-f", "lavfi", "-i", "sine=r=48000:d=1", "-c:a", "aac"];
+    let file = fixtures.make("sound.mov", &sound);
+    let (one, two) = (data(1, b"One"), data(1, b"Two"));
+    let first = || key(b"a", &one);
+    for (name, second, own, oracle) in [
+        ("the same key", key(b"a", &two), "a=One;Two", "a=One;Two"),
+        ("another key", key(b"b", &two), "a=One b=Two", "a=One;Two"),
+        (
+            "the key in another place",
+            keyed(&[b"b", b"a"], &[(2, &one)]),
+            "a=One;One",
+            "a=One",
+        ),
+        (
+            "two keys",
+            keyed(&[b"b", b"a"], &[(1, &two), (2, &one)]),
+            "b=Two a=One;One",
+            "a=One;Two",
+        ),
+    ] {
+        let movie = [first(), second].concat();
+        let path = fixtures.write("keys.mov", &with_boxes(&file, &movie, &[]));
+        let tags = |command: Command| {
+            let options = ["-show_entries", "format_tags=a,b", "-of", "default=nw=1"];
+            let output = run(command, &options, &path, From::Disk);
+            assert!(output.status.success(), "{name}: {output:?}");
+            let text = String::from_utf8(output.stdout).unwrap();
+            let lines: Vec<_> = text.lines().map(|line| line.replace("TAG:", "")).collect();
+            lines.join(" ")
+        };
+        let reference = Command::new(test_oracle::require().ffprobe());
+        assert_eq!(
+            (&*tags(native()), &*tags(reference)),
+            (own, oracle),
+            "{name}"
+        );
+    }
+}
+
 #[test]
 fn many_values_of_a_long_key_are_joined_once() {
     let fixtures = Fixtures::new("long-key");
