@@ -35,9 +35,7 @@ def arm(p=0, b=0, cp=2, cb=2, a=0):
 
 
 ARMS = {n: dict(BIN='knob', **k) for n, k in dict(
-    base={}, i0=dict(I=1), i1=dict(I=2), i2=dict(I=3), sq=dict(K=2), chroma=dict(K=16), four=dict(K=32), motion=dict(K=8),
-    fourmotion=dict(K=40), i0four=dict(I=1, K=32), i0fourmotion=dict(I=1, K=40), i1fourmotion=dict(I=2, K=40), i2fourmotion=dict(I=3, K=40),
-    b2=dict(K=32, B=200), b3=dict(K=32, B=300), old=dict(I=1, K=14)).items()}
+    base={}, fade=dict(K=128), four=dict(K=160), penalty=dict(K=192), x2=dict(K=128, A=200), x3=dict(K=128, A=300), x4=dict(K=128, A=400), x6=dict(K=128, A=600)).items()}
 CLIPS = os.environ.get('CLIPS', 'short').split()
 
 
