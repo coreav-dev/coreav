@@ -490,6 +490,9 @@ impl<'a> MbContext<'a> {
 /// [`t::absolute_rate_weight`], in the units of a sum of absolute transformed
 /// differences.
 fn satd_rate(weight: u64, rate: u32) -> u64 {
+    if weight >= 1 << 32 {
+        return ((weight >> 32) * u64::from(rate) + 128) / 256;
+    }
     (weight * u64::from(rate) + t::ABSOLUTE_UNIT / 2) / t::ABSOLUTE_UNIT
 }
 
@@ -505,22 +508,26 @@ struct IntraWeight {
 impl IntraWeight {
     /// The weight of a bit against squared error, in 1/512.
     fn squared(self) -> Result<u64> {
-        if self.compact {
+        if self.compact || knob("EXP_K") & 2 != 0 {
             Ok(512 << (self.qp / 3))
         } else {
             t::rate_weight(self.qp)
         }
     }
 
+    fn old(self) -> SatdWeight {
+        SatdWeight { weight: 1 << (self.qp / 6), compact: true }
+    }
+
     /// The weight of a bit against a sum of absolute transformed differences.
     fn satd(self) -> Result<SatdWeight> {
         Ok(SatdWeight {
-            weight: if self.compact {
+            weight: if self.compact || knob("EXP_K") & 4 != 0 {
                 1 << (self.qp / 6)
             } else {
                 t::absolute_rate_weight(self.qp)?
             },
-            compact: self.compact,
+            compact: self.compact || knob("EXP_K") & 4 != 0,
         })
     }
 }
@@ -983,7 +990,8 @@ impl Luma {
             compact: compact || trials == Trials::Every,
         }
         .squared()?;
-        let satd = weight.satd()?;
+        let satd = if knob("EXP_K") & 32 != 0 { weight.old() } else { let mut w = weight.satd()?; if knob("EXP_C") != 0 && !w.compact { w.weight = w.weight * knob("EXP_C") as u64 / 100; } w };
+        let scale = knob("EXP_A") as u64;
         let mut cheap_score = 0;
         let neighbours = cabac::Neighbours {
             left: left.map(|n| &n.cabac),
@@ -1019,6 +1027,12 @@ impl Luma {
                     .filter(|r| **r != UNRANKED)
                     .ok_or(Error::Internal)?;
                 cheap_score += score;
+                if knob("EXP_K") & 64 != 0 || scale != 0 {
+                    let mut rate = contexts.estimate();
+                    rate.intra4_mode(mode, predicted);
+                    cheap_score -= satd.cost(rate.rate);
+                    cheap_score += if scale != 0 { satd.cost(rate.rate) * scale / 100 } else { weight.old().cost(rate.rate) };
+                }
                 self.tile.put4(x, y, &samples.predict(mode))?;
                 let levels = self.tile.code(source, x, y, quant)?;
                 let block = Block::Raster {
@@ -1844,7 +1858,7 @@ impl Decision<'_> {
             if legal(mode, 8, a) {
                 let mut rate = self.contexts.estimate();
                 rate.chroma_mode(mode, self.context.cabac());
-                let mut score = self.intra_weight().satd()?.cost(rate.rate);
+                let mut score = if knob("EXP_K") & 16 != 0 { self.intra_weight().old() } else { self.intra_weight().satd()? }.cost(rate.rate);
                 for (tile, source) in scratch.chroma.tiles.iter_mut().zip(self.csources) {
                     tile.prediction(0, 0, 8, a, mode)?;
                     score += tile.satd(source, 0, 0, 8)?;
@@ -3427,4 +3441,19 @@ mod tests {
             assert!(counter.with(|count| count.get()) > 0);
         }
     }
+}
+
+/// Lab knobs.
+pub(crate) fn knob(name: &str) -> i64 {
+    use std::sync::OnceLock;
+    static V: [OnceLock<i64>; 6] = [const { OnceLock::new() }; 6];
+    let i = ["EXP_K", "EXP_I", "EXP_A", "EXP_B", "EXP_C", "EXP_D"].iter().position(|n| *n == name).unwrap();
+    *V[i].get_or_init(|| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+/// EXP_I: 0 keeps the offset, n > 0 sets it to 1 - n.
+pub(crate) fn ioff() -> i8 {
+    match knob("EXP_I") { 0 => crate::rate::I_QP_OFFSET, n => (1 - n) as i8 }
+}
+fn motion_weight(qp: u8) -> Result<u64> {
+    if knob("EXP_K") & 8 != 0 { Ok((1u64 << (qp / 6)) << 32) } else { Ok(t::absolute_rate_weight(qp)? * match knob("EXP_B") { 0 => 100, n => n as u64 } / 100) }
 }

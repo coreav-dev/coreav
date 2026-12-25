@@ -1086,7 +1086,7 @@ impl Encoder {
                 anchor.y,
                 interval == 1 || (idr && compact),
                 if idr && interval > 1 && !compact {
-                    crate::rate::I_QP_OFFSET
+                    codec::ioff()
                 } else {
                     0
                 },

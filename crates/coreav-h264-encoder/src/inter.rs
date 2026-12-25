@@ -1007,7 +1007,7 @@ impl Search<'_> {
                 .decision
                 .contexts
                 .motion_rates(self.motion_increments(part)),
-            weight: t::absolute_rate_weight(self.decision.qp)?,
+            weight: super::motion_weight(self.decision.qp)?,
         })
     }
 
@@ -1062,7 +1062,7 @@ impl Search<'_> {
     }
 
     fn motion_cost(&self, rate: u32) -> Result<u64> {
-        Ok(satd_rate(t::absolute_rate_weight(self.decision.qp)?, rate))
+        Ok(satd_rate(super::motion_weight(self.decision.qp)?, rate))
     }
 
     /// The CABAC rate of the macroblock type, sub-macroblock types and motion
