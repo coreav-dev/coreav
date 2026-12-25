@@ -107,6 +107,15 @@ The guard is the `bench-guard` job of `.github/workflows/ci.yml`, run by
   commit cannot run (a new command) is shown without a comparison with the
   base; if the stored baseline has the case, it is still held to that limit.
 
+- **One path for both sides:** the base's binaries are counted at
+  `target/dist/coreav` and `target/decoder/dist/coreav`, where the head's
+  and `main`'s are, because a program's counts depend on the path it starts
+  from. One commit built twice and counted from two paths differed by more
+  than 0.1% in 28 of 56 cases (`extract-subtitles` by 2.5%); from one path,
+  in 3, by at most 0.27%. The head's binaries are set aside for that count,
+  then put back and checked against their SHA-256 before any later step.
+  Rejected: counting both sides at a new path, which would move `main`'s
+  counts away from the stored baseline.
 - **Cases that need a decoder** (`thumbnail`, `transcode`): the shipped build has no
   decoder backend, so these run on a second `dist` build with the FFmpeg
   fallback (`--decoder-coreav`), counted beyond that build's own start-up.
