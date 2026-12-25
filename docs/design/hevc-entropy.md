@@ -103,6 +103,11 @@ them.
 
 `assembly_decisions_match_portable_ones_for_every_state_and_range` compares both
 for every context byte and range, with offsets on both sides of the threshold.
+`assembly_matches_the_serial_engine_among_all_other_operations` mixes assembly
+decisions and runs with portable ones, bypass bins, terminating bins, PCM bits
+and restarts, and compares every step with the bit-serial decoder. Both pass
+without comparing anything on a CPU without BMI2, so CI also runs
+`this_cpu_runs_the_assembly`, which fails there.
 The residual tests and the `levels` fuzz target compare each build with the
 bit-serial decoder on arbitrary bytes. The `scalar` feature leaves the module
 out, so the scalar conformance run checks the portable code alone.

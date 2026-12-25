@@ -449,6 +449,14 @@ jobs:
         env:
           COREAV_FFMPEG: ${{ runner.temp }}/coreav-encoders/ffmpeg
           COREAV_X264: ${{ runner.temp }}/coreav-encoders/x264
+      # The tests that compare the H.264 decoder's x86-64-v3 instance with its
+      # baseline return early on a CPU without those features, so this fails
+      # when the runner that has just run them is one.
+      - name: Require the CPU features of the H.264 v3 instance
+        run: |
+          set -euo pipefail
+          cargo test -p coreav-h264 --lib this_cpu_runs_the_v3_instance -- --ignored | tee "$RUNNER_TEMP/h264-v3.log"
+          grep -Fx 'test tier::tests::this_cpu_runs_the_v3_instance ... ok' "$RUNNER_TEMP/h264-v3.log"
       # Strict-safe mode runs no ffmpeg program, as the decoder, the encoder
       # or in place of a command (docs/design/compat-cli.md, "Strict-safe
       # mode"): in a build with the FFmpeg fallback, in one with dav1d too,
