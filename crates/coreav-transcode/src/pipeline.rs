@@ -2303,6 +2303,9 @@ impl Run<'_> {
             color
         };
         let (num, den) = time_base_terms(self.video.time_base)?;
+        let mut rates = self.options.frame_rates.iter();
+        let rate =
+            rates.find_map(|(index, rate)| (*index == self.video.stream_index).then_some(*rate));
         let settings = EncoderSettings {
             timing: Timing::Timestamps {
                 num,
@@ -2320,12 +2323,8 @@ impl Run<'_> {
             rate: self.options.rate,
             threads: self.options.threads,
             keyint: self.options.keyint,
-            min_keyint: self
-                .options
-                .frame_rates
-                .iter()
-                .find_map(|(index, rate)| (*index == self.video.stream_index).then_some(*rate))
-                .map(|rate| min_keyint(rate, self.options.keyint)),
+            min_keyint: rate.map(|rate| min_keyint(rate, self.options.keyint)),
+            even_rate: rate.filter(|_| self.options.constraints.shape != PixelShape::File),
             ..EncoderSettings::new(out_w, out_h, frame.format(), self.frame_rate)
         };
         #[cfg(feature = "h264-native")]

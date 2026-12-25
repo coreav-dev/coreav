@@ -294,6 +294,10 @@ pub struct EncoderSettings {
     /// one frame, whose time gives it none ([`crate::rawmkv`]); of evenly
     /// spaced frames it can be told the `interval`.
     pub frame_rate: FrameRate,
+    /// The rate that FFmpeg is told with [`Timing::Timestamps`] whatever the
+    /// number of frames, which must then be evenly spaced. Without it, FFmpeg
+    /// guesses one from their times, wrongly for low rates and few frames.
+    pub even_rate: Option<FrameRate>,
     /// Constant rate or each frame's own time.
     pub timing: Timing,
     /// The colour description for the stream's VUI: H.273 code points and
@@ -354,6 +358,7 @@ impl EncoderSettings {
             height,
             format,
             frame_rate,
+            even_rate: None,
             timing: Timing::Constant,
             color: ColorInfo::default(),
             sample_aspect: None,
@@ -1149,10 +1154,10 @@ impl<S: Sink> Encoder<S> {
                     settings.frame_rate.num,
                     settings.frame_rate.den,
                 );
-                let headers = (
-                    header(interval.and_then(|ticks| timescale.interval_ns(ticks))),
-                    header(frame_ns),
-                );
+                let interval = interval.and_then(|ticks| timescale.interval_ns(ticks));
+                let even = settings.even_rate;
+                let even = even.and_then(|rate| crate::rawmkv::rate_ns(rate.num, rate.den));
+                let headers = (header(even.or(interval)), header(even.or(frame_ns)));
                 Some(Blocks {
                     timescale,
                     headers: Some(headers),
