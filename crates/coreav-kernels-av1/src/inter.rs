@@ -1,7 +1,7 @@
 //! Block inter prediction (section 7.11.3.4) of a prediction from one
 //! reference, with the rounding variables of 7.11.3.2.
 
-use crate::compound::inter_rounds;
+use crate::compound::{COMPOUND_BIAS, inter_rounds};
 #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
 use crate::simd::Avx2;
 use crate::tables::SUBPEL_FILTERS;
@@ -64,7 +64,8 @@ pub struct InterBlock {
 
 /// Sets `pred[ i * w + j ]` to `pred[ i ][ j ]` of the block inter
 /// prediction process (section 7.11.3.4) from `reference`, with the
-/// `InterRound0` and `InterRound1` of section 7.11.3.2 for `block.compound`.
+/// `InterRound0` and `InterRound1` of section 7.11.3.2 for `block.compound`,
+/// less [`COMPOUND_BIAS`] when it is compound.
 /// The samples read are clamped to `lastX` and `lastY`.
 ///
 /// Returns `None`, writing nothing, when `lastX` or `lastY` is outside
@@ -74,7 +75,7 @@ pub fn block_inter_prediction<P: Pixel>(
     reference: &Plane<'_, P>,
     block: &InterBlock,
     bit_depth: BitDepth,
-    pred: &mut [i32],
+    pred: &mut [i16],
 ) -> Option<()> {
     let InterBlock {
         x,
@@ -121,6 +122,7 @@ pub fn block_inter_prediction<P: Pixel>(
             *intermediate.get_mut(r * w + c)? = round2(s, round0);
         }
     }
+    let bias = if compound { COMPOUND_BIAS } else { 0 };
     let vertical = SUBPEL_FILTERS.get(filter[0].kernel(h))?;
     for r in 0..h {
         let p = (y & 1023) + y_step * r as i64;
@@ -134,7 +136,7 @@ pub fn block_inter_prediction<P: Pixel>(
                     i64::from(k) * intermediate.get((top + t) * w + c).copied().unwrap_or(0)
                 })
                 .sum();
-            *pred.get_mut(r * w + c)? = round2(s, round1) as i32;
+            *pred.get_mut(r * w + c)? = (round2(s, round1) - bias) as i16;
         }
     }
     Some(())
@@ -154,7 +156,7 @@ pub fn write_prediction<P: Pixel>(
     y: usize,
     w: usize,
     h: usize,
-    pred: &[i32],
+    pred: &[i16],
     stride: usize,
     bit_depth: BitDepth,
 ) -> Option<()> {

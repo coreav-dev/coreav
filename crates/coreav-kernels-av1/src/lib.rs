@@ -69,8 +69,8 @@ mod warp;
 
 pub use cdef::{CdefStrength, cdef_direction, cdef_filter};
 pub use compound::{
-    Blend, InterIntraMode, Mask, difference_weight_mask, distance_weights, inter_intra_mask,
-    inter_post_round, wedge_mask, write_compound, write_inter_intra,
+    Blend, COMPOUND_BIAS, InterIntraMode, Mask, difference_weight_mask, distance_weights,
+    inter_intra_mask, inter_post_round, wedge_mask, write_compound, write_inter_intra,
 };
 pub use deblock::{FilterSize, Pass, Strength, loop_filter_edge};
 pub use grain::{FilmGrain, GrainFrame, film_grain};
