@@ -1628,12 +1628,28 @@ samples are the ones a decode of the whole stream has
 With an output limit, no video packet after the last one that the kept frames
 need is sent to the decoder, so damage there never fails the encode and the
 result does not depend on how far the decoder has come. That packet is the last
-in decode order that holds a kept frame. In an MP4 track without composition
-offsets the times do not tell which packet that is, and as many packets more
-are sent as the only sequence parameter set in `avcC` states for
-`max_num_reorder_frames`. When it states none, H.264 E.2.1 infers the number
-of frames its level can hold (`MaxDpbFrames`), 5 for 1280x720 at level 3.1.
-It is 16, the most H.264 allows, when the level or the set is not usable.
+in decode order that holds a kept frame.
+
+In an MP4 track without composition offsets the times are only the decode
+times, and with B-pictures a packet after the limit may hold a frame shown
+before it. The picture order counts in the slice headers tell. As many packets
+are kept as frames. When the frames in them are shown one after another without
+a gap, no later packet holds one of the first frames and none is sent. When
+there is a gap, as many packets more are sent as the stream can reorder, and
+damage in one of them fails the encode on every run, because it may be a
+reference of the missing frame or the frame itself. A stream can reorder the
+`max_num_reorder_frames` of the only sequence parameter set in `avcC`. When it
+states none, H.264 E.2.1 infers the number of frames its level can hold
+(`MaxDpbFrames`), 5 for 1280x720 at level 3.1. It is 16, the most H.264
+allows, when the level or the set is not usable, and for small pictures, such
+as 64x48 at level 1.2.
+
+Frames are 2 counts apart (H.264 8.2.1), or 1 in some streams, and nothing
+fits between frames 1 apart. Between frames 2 apart, the headers of the packets
+after the limit, up to the next keyframe, show whether one does. A header that
+cannot be read, or whose frame number does not follow (7.4.3), says nothing:
+the packet is after the limit, so its damage must not decide. At most the start
+of 49 packets is read, 33 up to the limit and 16 after it.
 
 An encode that keeps video is a refusal (exit status 4) that reaches fallback
 when a damaged or cut source stops it, while it is read, decoded or encoded:

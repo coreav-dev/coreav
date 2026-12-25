@@ -294,3 +294,56 @@ pub fn limit_name(limit: LimitKind) -> &'static str {
         LimitKind::ReadRequests => "read_requests",
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn damage_is_a_broken_or_cut_source_and_nothing_else() {
+        use coreav_decode::ErrorKind;
+        let video = |kind| Failure::VideoDecode(coreav_decode::Error::new(kind, ""));
+        let audio = |kind: &str| Failure::Decode(json!({ "kind": kind }));
+        let element = coreav_mkv::Error::InvalidElement {
+            offset: 0,
+            id: 0,
+            reason: "",
+        };
+        for failure in [
+            Failure::Library(Error::Truncated { offset: 0 }),
+            Failure::Library(Error::Overflow { offset: 0 }),
+            Failure::Matroska(coreav_mkv::Error::Truncated { offset: 0 }),
+            Failure::Matroska(coreav_mkv::Error::Overflow { offset: 0 }),
+            Failure::Matroska(element),
+            audio("invalid_structure"),
+            audio("truncated_structure"),
+            video(ErrorKind::InvalidData),
+            video(ErrorKind::Backend),
+        ] {
+            assert!(failure.is_damage(), "{}", failure.to_json());
+        }
+        let encoder = coreav_decode::Error::new(ErrorKind::Backend, "");
+        let reason = "";
+        for failure in [
+            Failure::Library(Error::NotIsobmff),
+            Failure::Library(Error::Unsupported { reason }),
+            Failure::Library(Error::Io(std::io::ErrorKind::UnexpectedEof)),
+            Failure::Matroska(coreav_mkv::Error::NotMatroska),
+            Failure::Matroska(coreav_mkv::Error::Unsupported { reason }),
+            Failure::Matroska(coreav_mkv::Error::Io(std::io::ErrorKind::UnexpectedEof)),
+            audio("unsupported"),
+            audio("limit_exceeded"),
+            audio("timeout"),
+            video(ErrorKind::Unsupported),
+            video(ErrorKind::CodecNotAllowed),
+            video(ErrorKind::Limit),
+            video(ErrorKind::Timeout),
+            video(ErrorKind::Io),
+            Failure::Encode(encoder),
+            Failure::Io(std::io::ErrorKind::NotFound),
+            Failure::OutOfRange,
+        ] {
+            assert!(!failure.is_damage(), "{}", failure.to_json());
+        }
+    }
+}

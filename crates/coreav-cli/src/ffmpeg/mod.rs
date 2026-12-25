@@ -546,10 +546,15 @@ fn encodes_with_video(command: &Command, reports: &[Report]) -> bool {
     {
         return false;
     }
-    let command = Command {
+    let mut command = Command {
         experimental: false,
         ..command.clone()
     };
+    // Matroska's own default, Vorbis, is an encode too, but not one CoreAV has.
+    let default = Codec::Audio(args::AudioEncoder::Aac);
+    command
+        .codecs
+        .insert(0, (Spec::Kind(Kind2::Audio, None), default));
     let (streams, ranges) = input_streams(reports);
     let Ok(selected) = select_sources(&command, &streams, &ranges) else {
         return false;
@@ -3054,6 +3059,34 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn only_a_lossy_encode_beside_video_goes_to_ffmpeg_when_the_source_is_damaged() {
+        for (line, expected) in [
+            ("-i in.mp4 out.mp4", true),
+            ("-i in.mp4 out.mkv", true),
+            ("-i in.mkv -c:v copy -c:a aac out.mkv", true),
+            ("-i in.mp4 -an out.mkv", true),
+            ("-i in.mp4 -vn out.mp4", false),
+            ("-i in.mp4 -vn out.mkv", false),
+            ("-i in.mp4 -c copy out.mkv", false),
+            ("-i in.mp4 -an -c:v copy out.mp4", false),
+            ("-i in.mp4 -c:v ffv1 out.mkv", false),
+            ("-i in.mp4 out.avi", false),
+            ("-i in.mp4 out.wav", false),
+            ("-f concat -i list.txt out.mp4", false),
+            ("-f concat -i list.txt -c:v libx264 out.mkv", false),
+        ] {
+            let words: Vec<_> = line.split(' ').map(str::to_owned).collect();
+            let command = args::parse(&words);
+            assert!(command.is_ok(), "{line}");
+            assert_eq!(
+                would_encode_with_video(&command.unwrap()),
+                expected,
+                "{line}"
+            );
+        }
+    }
 
     #[test]
     fn input_seek_preflight_refuses_unpreserved_context() {

@@ -90,6 +90,10 @@ const MAX_PREROLL: usize = 3_000;
 /// Most pictures decoded before a picture and shown after it, in every codec
 /// [`times_in_decode_order`] names (H.264 A.3.1, `max_num_reorder_frames`).
 const MAX_REORDERED: usize = 16;
+/// The largest packet, and how much of its start, read for the header of its
+/// first slice ([`shown_in_order`]).
+const MAX_HEADED_PACKET: u64 = 16 << 20;
+const MAX_HEADER: usize = 64 << 10;
 /// The encoder's address space is at most this many times the decode
 /// budget, and at most half the host's memory.
 const ENCODER_BUDGET_TIMES: u64 = 4;
@@ -706,7 +710,7 @@ fn execute<S: Source, W: Write>(
             }
             if let Some(limit) = options.limit {
                 video_end = Some(presented.limit(limit, video.time_base)?);
-                end = presented.decode_end(&video);
+                end = presented.decode_end(&video, &mut source);
             }
             PreparedVideo::H264 {
                 presented,
@@ -1344,20 +1348,24 @@ impl Presented {
 
     /// How many of the stream's packets the frames kept depend on. Nothing
     /// after them is decoded, so damage there cannot fail the output.
-    fn decode_end(&self, video: &VideoStream) -> usize {
+    fn decode_end<S: Source>(&self, video: &VideoStream, source: &mut S) -> usize {
         let last = self.sources.last();
         let kept = video
             .packets
             .iter()
             .rposition(|p| p.presented && Some(&p.pts) <= last)
             .map_or(0, |index| index.saturating_add(1));
+        if !times_in_decode_order(video) {
+            return kept;
+        }
         // The times do not tell then which packets hold the frames shown first.
-        let reordered = if times_in_decode_order(video) {
-            most_reordered(video.stream.config.as_ref())
+        let reordered = most_reordered(video.stream.config.as_ref());
+        let end = kept.saturating_add(reordered).min(video.packets.len());
+        if end == kept || shown_in_order(video, source, kept, end, reordered) {
+            kept
         } else {
-            0
-        };
-        kept.saturating_add(reordered).min(video.packets.len())
+            end
+        }
     }
 
     /// The interval between the frames, when it is one and the same.
@@ -1458,6 +1466,43 @@ fn times_in_decode_order(video: &VideoStream) -> bool {
     reorders
         && video.container == Container::Mp4
         && video.packets.iter().all(|p| p.dts == Some(p.pts))
+}
+
+/// Whether the coded pictures show that no packet of `kept..end` is shown
+/// before one of the first `kept` ([`annexb::shown_in_order`]).
+fn shown_in_order<S: Source>(
+    video: &VideoStream,
+    source: &mut S,
+    kept: usize,
+    end: usize,
+    reordered: usize,
+) -> bool {
+    let Some(record) = video
+        .stream
+        .config
+        .as_ref()
+        .filter(|config| config.kind == coreav_decode::ConfigKind::Avcc)
+    else {
+        return false;
+    };
+    // The pictures from a keyframe on are shown after those before it.
+    let end = (kept..end)
+        .find(|index| video.packets.get(*index).is_some_and(|p| p.keyframe))
+        .unwrap_or(end);
+    let from = kept.saturating_sub(reordered.saturating_mul(2).saturating_add(1));
+    let samples: Vec<_> = (from..end)
+        .map(|index| {
+            // One that cannot be read has no header, as a damaged one.
+            let mut sample = video
+                .read_packet(source, index, MAX_HEADED_PACKET)
+                .unwrap_or_default();
+            sample.truncate(MAX_HEADER);
+            sample.shrink_to_fit();
+            sample
+        })
+        .collect();
+    let kept = kept.saturating_sub(from);
+    annexb::shown_in_order(&record.data, &samples, kept, reordered)
 }
 
 /// Most pictures that a stream with this configuration has before a picture in

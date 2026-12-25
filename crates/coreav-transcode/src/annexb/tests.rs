@@ -1173,3 +1173,93 @@ fn aspect_location_counts_rbsp_bits_not_prevention_bytes() {
     assert!(sps_aspect_ratio_info(&[0x68, 0]).is_err());
     assert!(sps_aspect_ratio_info(&vec![0x67; 65_536]).is_err());
 }
+
+/// The `avcC` record and the samples, with 4-byte lengths, of a stream of
+/// these pictures: an IDR picture, or the frame number, the picture order
+/// count and whether it is a reference.
+fn samples_of(pictures: &[Option<(u64, u64, bool)>]) -> (Vec<u8>, Vec<Vec<u8>>) {
+    let (s, p) = (SpsSpec::default(), PpsSpec::default());
+    let (sps_unit, pps_unit) = (sps(&s), pps(&p));
+    let set = |unit: &[u8]| [&(unit.len() as u16).to_be_bytes()[..], unit].concat();
+    let record = [
+        &[1, 100, 0, 30, 0xff, 0xe1][..],
+        &set(&sps_unit),
+        &[1],
+        &set(&pps_unit),
+    ]
+    .concat();
+    let samples = pictures.iter().map(|picture_of| {
+        let spec = match *picture_of {
+            None => SliceSpec::default(),
+            Some((frame_num, lsb, reference)) => picture(frame_num, Some(lsb), reference, 0),
+        };
+        let unit = slice(&spec, &s, &p);
+        [&(unit.len() as u32).to_be_bytes()[..], &unit].concat()
+    });
+    (record, samples.collect())
+}
+
+#[test]
+fn pictures_shown_in_order_leave_no_gap_for_a_later_one() {
+    let p = |n: u64| Some((n % 16, 2 * n % 64, true));
+    let b = |frame_num: u64, order: u64| Some((frame_num, order, false));
+    let in_order = |pictures: &[_], kept, reordered| {
+        let (record, samples) = samples_of(pictures);
+        shown_in_order(&record, &samples, kept, reordered)
+    };
+    let line: Vec<_> = std::iter::once(None).chain((1..80).map(p)).collect();
+    // From the IDR picture, and from the last frames where it is not read.
+    assert!(in_order(&line[..12], 5, 16));
+    assert!(in_order(&line[20..60], 20, 16));
+    assert!(!in_order(&line[20..60], 16, 16));
+
+    // Two B-pictures after each P-picture. After four frames there is no gap;
+    // after two, or five, the next ones are shown first.
+    let grouped = [
+        None,
+        Some((1, 6, true)),
+        b(2, 2),
+        b(2, 4),
+        Some((2, 12, true)),
+        b(3, 8),
+        b(3, 10),
+    ];
+    for kept in 1..=7 {
+        assert_eq!(
+            in_order(&grouped, kept, 2),
+            [1, 4, 7].contains(&kept),
+            "{kept}"
+        );
+    }
+    // The gap shows it when the later headers cannot be read, too.
+    let (record, mut samples) = samples_of(&grouped);
+    samples[2..].iter_mut().for_each(|sample| sample.clear());
+    assert!(!shown_in_order(&record, &samples, 2, 2));
+    // A kept one that cannot be read shows nothing.
+    assert!(!shown_in_order(&record, &samples, 3, 2));
+
+    // Frames 1 apart: the later picture between two of them shows it.
+    let close = [None, Some((1, 2, true)), b(2, 1), Some((2, 3, true))];
+    assert!(!in_order(&close, 2, 16));
+    assert!(in_order(&close, 3, 16));
+
+    // A damaged header may name an order between the kept ones, with a frame
+    // number that does not follow, or not be readable.
+    let (record, mut samples) = samples_of(&line[5..60]);
+    for kept in 20..36 {
+        let last = kept as u64 + 4;
+        let sound = samples[kept].clone();
+        for (ahead, in_order) in [(1, false), (2, true), (9, true)] {
+            let named = Some(((last + ahead) % 16, (2 * last - 3) % 64, true));
+            samples[kept] = samples_of(&[named]).1.remove(0);
+            assert_eq!(
+                shown_in_order(&record, &samples, kept, 16),
+                in_order,
+                "{kept} {ahead}"
+            );
+        }
+        samples[kept][5..].fill(0xff);
+        assert!(shown_in_order(&record, &samples, kept, 16), "{kept}");
+        samples[kept] = sound;
+    }
+}

@@ -292,6 +292,119 @@ fn a_limit_reads_no_packet_its_frames_do_not_need() {
     }
 }
 
+/// Writes `ordered.mp4`, 20 frames that each are lighter than the one before,
+/// in two groups with B-pictures, and `untimed.mp4`, the same without anything that tells
+/// their order but the slice headers: no composition offsets, and no number of
+/// reordered frames in the sequence parameter set.
+fn untimed(dir: &Path) {
+    let lighter = "color=black:size=64x48:rate=10:duration=2,geq=lum=40+8*N:cb=128:cr=128";
+    let groups = "keyint=10:scenecut=0:bframes=3:b-adapt=0:b-pyramid=none:ref=3";
+    let coded = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-x264-params"];
+    ffmpeg(
+        &[
+            &["-f", "lavfi", "-i", lighter],
+            &coded[..],
+            &[groups, "ordered.mp4"],
+        ]
+        .concat(),
+        dir,
+    );
+    let mut bytes = std::fs::read(dir.join("ordered.mp4")).unwrap();
+    let find = |bytes: &[u8], kind: &[u8]| bytes.windows(4).position(|w| w == kind).unwrap();
+    for kind in [b"ctts", b"edts"] {
+        let at = find(&bytes, kind);
+        bytes[at..at + 4].copy_from_slice(b"free");
+    }
+    let at = find(&bytes, b"avcC") - 4;
+    let size = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+    let record = bytes[at + 8..at + size].to_vec();
+    // The set as far as `vui_parameters_present_flag`, which becomes 0 and is
+    // followed by the stop bit.
+    let head = [0x67, 0x64, 0x00, 0x0a, 0xac, 0xd1, 0x04, 0x7b];
+    assert_eq!(record[8..16], head, "another sequence parameter set");
+    let set = usize::from(u16::from_be_bytes([record[6], record[7]]));
+    let mut shorter = [&record[..6], &[0, 8], &head[..7], &[0x79]].concat();
+    shorter.extend_from_slice(&record[8 + set..]);
+    let space = record.len() - shorter.len();
+    let sized = |len: usize| u32::try_from(len).unwrap().to_be_bytes();
+    let boxes = [
+        &sized(8 + shorter.len())[..],
+        b"avcC",
+        &shorter,
+        &sized(space),
+        b"free",
+        &vec![0; space - 8],
+    ]
+    .concat();
+    bytes[at..at + size].copy_from_slice(&boxes);
+    std::fs::write(dir.join("untimed.mp4"), bytes).unwrap();
+}
+
+/// The mean luma of each frame, which names it in `untimed.mp4`.
+fn lightness(dir: &Path, file: &str) -> Vec<usize> {
+    let raw = ["-pix_fmt", "gray", "-f", "rawvideo", "gray"];
+    ffmpeg(&[&["-i", file], &raw[..]].concat(), dir);
+    let samples = std::fs::read(dir.join("gray")).unwrap();
+    let mean = |frame: &[u8]| frame.iter().map(|s| usize::from(*s)).sum::<usize>() / frame.len();
+    samples.chunks(64 * 48).map(mean).collect()
+}
+
+/// Where the times do not tell which packets hold the first frames, a limit
+/// keeps the frames shown first. Damage in the next packet changes nothing when
+/// the ones before it hold exactly those frames, and refuses when it may hold
+/// one of them, on every run.
+#[test]
+fn a_limit_keeps_the_first_frames_of_a_source_without_display_times() {
+    let fixture = Fixture::new("encode-seek-untimed");
+    let dir = &fixture.0;
+    untimed(dir);
+    let times = ["-show_entries", "packet=pts_time", "-of", "csv=p=0"];
+    let shown: Vec<f64> = probe(dir, &[&times[..], &["ordered.mp4"]].concat())
+        .lines()
+        .map(|time| time.trim_end_matches(',').parse().unwrap())
+        .collect();
+    let all = lightness(dir, "ordered.mp4");
+    assert_eq!(all.len(), 20);
+    let mut whole_groups = 0;
+    for frames in 1..=12 {
+        let count = frames.to_string();
+        let limit = ["-frames:v", count.as_str()];
+        let whole = native(dir, &[], "untimed.mp4", &limit, "whole.mp4");
+        assert!(whole.status.success(), "{frames}: {whole:?}");
+        let kept = lightness(dir, "whole.mp4");
+        assert_eq!(kept.len(), frames);
+        for (kept, frame) in kept.iter().zip(&all) {
+            assert!(kept.abs_diff(*frame) < 4, "{frames}: {kept} for {frame}");
+        }
+        let last = (frames - 1) as f64 / 10.0;
+        let in_order = shown[..frames].iter().all(|time| *time < last + 0.05);
+        whole_groups += usize::from(in_order);
+        // The next packet, and the one that starts the second group.
+        for index in [frames, 10] {
+            if index < frames || (index > frames && !in_order) {
+                continue;
+            }
+            break_packet(dir, "untimed.mp4", index);
+            for _ in 0..3 {
+                let _ = std::fs::remove_file(dir.join("mine.mp4"));
+                let result = native(dir, &[], "broken.mp4", &limit, "mine.mp4");
+                if in_order {
+                    assert!(result.status.success(), "{frames}, {index}: {result:?}");
+                    assert!(
+                        std::fs::read(dir.join("mine.mp4")).unwrap()
+                            == std::fs::read(dir.join("whole.mp4")).unwrap(),
+                        "{frames}, {index}"
+                    );
+                } else {
+                    let code = result.status.code();
+                    assert_eq!(code, Some(4), "{frames}, {index}: {result:?}");
+                }
+            }
+        }
+    }
+    assert!((2..12).contains(&whole_groups), "{shown:?}");
+}
+
 /// Writes `cut.mp4`: the first two thirds of `ten.mp4` with its index first.
 fn cut(dir: &Path) {
     let fast = [
@@ -353,6 +466,9 @@ fn a_cut_source_refuses_only_encodes_with_video() {
         ("cut.mp4", "-map 0 -map -0:v", 1),
         ("cut.mp4", "-map 0:a -map 0:v", 4),
         ("cut.mp4", "-map 0:v:0", 4),
+        ("cut.mp4", "-c:v libx264 -f matroska", 4),
+        ("cut.mp4", "-c:v copy -f matroska", 4),
+        ("cut.mp4", "-c copy -f matroska", 1),
         ("cut.mp4", "-c:v copy -c:a aac", 4),
         ("cut.mp4", "-c copy -c:v libx264", 4),
         ("broken.mp4", "-map 0:0", 4),
