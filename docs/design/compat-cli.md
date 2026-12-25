@@ -2284,9 +2284,10 @@ on crafted files and the development set:
   - The first two pictures of the stream are left out, whatever their clock, and
     so are those without a clock and those whose clock gives 1,000 frames a
     second or more.
-  - The others count until they last five seconds; the picture after those still
-    counts as the last. If the stream ends before, its last picture counts as
-    two ticks, however long it lasts. That is how repeated pictures and fields
+  - The others count until they last five seconds. The picture after those,
+    whatever its clock, still counts as the last, and no later one does anything.
+    If the stream ends before, its last picture counts as two ticks, however long
+    it lasts. That is how repeated pictures and fields
     change the average of a short stream.
   - The rate is the standard one nearest to that average or to the last
     picture's clock, relative to the standard rate, when within 1/100 of it, and
