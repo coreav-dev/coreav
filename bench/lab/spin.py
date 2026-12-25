@@ -4,7 +4,7 @@ from pathlib import Path
 
 bins, work, out = map(Path, sys.argv[1:4])
 CELLS = {'A': (640, 480), 'B': (368, 800), 'C': (480, 416), 'D': (640, 368), 'E': (640, 368)}
-ARMS = {n: (n, None) for n in ('base', 'run', 'v3')}
+ARMS = {'base': ('knob', '8'), 'now': ('knob', '0'), 'f64': ('knob', '64'), 'f66': ('knob', '66'), 'f128': ('knob', '128')}
 MODES = {  # threads, encoders at once, busy loops, qps, arms, rounds
     't1': (1, 1, 0, (22, 28), tuple(ARMS), 15),
     't0': (0, 1, 0, (22, 28), tuple(ARMS), 10),
@@ -25,7 +25,7 @@ for r in range(15):
                 rng.shuffle(order)
                 for arm in order:
                     name, spins = ARMS[arm]
-                    env = {**os.environ, **({} if spins is None else {'EXP_SPIN': spins})}
+                    env = {**os.environ, **({} if spins is None else {'EXP_FIX': spins})}
                     pin = ['taskset', '-c', '1'] if threads == 1 else []
                     start, before = time.perf_counter(), os.times()
                     ps = [subprocess.Popen([*pin, str(bins / f'native-{name}'), str(w), str(h), str(q), '60', str(work / f'{label}.yuv'),
@@ -36,7 +36,7 @@ for r in range(15):
                     assert not any(p.returncode for p in ps)
                     for i in range(copies):
                         d = hashlib.sha256(Path(f'/tmp/o{i}.h264').read_bytes()).hexdigest()
-                        assert want.setdefault((label, q), d) == d, (label, q, arm, mode)
+                        assert want.setdefault((label, q, arm), d) == d, (label, q, arm, mode)
                     rows.write(json.dumps(dict(mode=mode, cell=f'{label}{q}', arm=arm, r=r, enc=sum(secs) / len(secs), wall=wall,
                                                cpu=after[2] + after[3] - before[2] - before[3])) + '\n')
         for p in busy:
