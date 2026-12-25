@@ -76,7 +76,7 @@ pub use inter::{combine_reference, interpolate_inter_scalar};
 #[doc(hidden)]
 pub use intra::predict_intra_reference;
 #[cfg(feature = "native-hevc")]
-pub use intra::{IntraPrediction, IntraReferences, predict_intra};
+pub use intra::{IntraPrediction, IntraReferences, IntraSides, predict_intra};
 #[cfg(all(feature = "native-hevc", feature = "test-support"))]
 #[doc(hidden)]
 pub use inverse::reconstruct_residual_scalar;

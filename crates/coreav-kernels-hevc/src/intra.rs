@@ -67,11 +67,29 @@ fn angular_ref<T: Copy>(p: &[T], corner: i32, mode: u8, index: i32) -> Result<T,
     get(p, usize::try_from(offset).map_err(|_| Error::Buffer)?)
 }
 
+/// The samples around a block of side `N` whose left, corner and upper neighbours are available.
+#[derive(Clone, Copy, Debug)]
+pub struct IntraSides<'a> {
+    /// The picture column left of the block, from the block's first row down.
+    pub column: &'a [u16],
+    /// Samples between two rows of `column`.
+    pub stride: usize,
+    /// Rows of `column` that are available below the first `N`.
+    pub below: usize,
+    /// The sample above `column`.
+    pub corner: u16,
+    /// The picture row above the block, from the block's first column on.
+    pub row: &'a [u16],
+    /// Samples of `row` that are available after the first `N`.
+    pub beyond: usize,
+}
+
 /// The references of one block, complete after every run is appended (H.265 8.4.4.2.2).
 ///
 /// A block of side `N` has `4*N+1` references, ordered from `p[-1][2*N-1]` up the left edge to
 /// `p[-1][-1]`, then right to `p[2*N-1][-1]`. The caller appends them in that order as available
-/// and missing runs, according to its coding-order, slice, tile and constrained-intra rules.
+/// and missing runs, according to its coding-order, slice, tile and constrained-intra rules, or
+/// sets them all with [`Self::surround`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IntraReferences {
     samples: References,
@@ -150,6 +168,85 @@ impl IntraReferences {
             *sample = value;
         }
         self.found(start)
+    }
+
+    /// Sets every reference of a block of this size at once.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Buffer`] if a slice is shorter than its counts need, or a count is above the
+    /// block's side.
+    #[inline]
+    pub fn surround(
+        &mut self,
+        size: crate::BlockSize,
+        sides: &IntraSides<'_>,
+    ) -> Result<(), Error> {
+        match size.side() {
+            4 => self.set_sides::<4>(sides),
+            8 => self.set_sides::<8>(sides),
+            16 => self.set_sides::<16>(sides),
+            _ => self.set_sides::<32>(sides),
+        }
+    }
+
+    #[inline]
+    fn set_sides<const N: usize>(&mut self, sides: &IntraSides<'_>) -> Result<(), Error> {
+        let IntraSides {
+            column,
+            stride,
+            below,
+            corner,
+            row,
+            beyond,
+        } = *sides;
+        if stride == 0 || below > N {
+            return Err(Error::Buffer);
+        }
+        let last = (N + below - 1).checked_mul(stride);
+        if last.is_none_or(|last| last >= column.len()) {
+            return Err(Error::Buffer);
+        }
+        let samples = self.samples.get_mut(..4 * N + 1).ok_or(Error::Buffer)?;
+        let (after, samples) = samples.split_first_chunk_mut::<N>().ok_or(Error::Buffer)?;
+        let (left, samples) = samples.split_first_chunk_mut::<N>().ok_or(Error::Buffer)?;
+        let (first, samples) = samples.split_first_mut().ok_or(Error::Buffer)?;
+        let (above, right) = samples.split_first_chunk_mut::<N>().ok_or(Error::Buffer)?;
+
+        let mut column = column.iter().step_by(stride);
+        for (sample, &value) in left.iter_mut().rev().zip(&mut column) {
+            *sample = value;
+        }
+        if below == N {
+            for (sample, &value) in after.iter_mut().rev().zip(column) {
+                *sample = value;
+            }
+        } else {
+            let (missing, available) =
+                after.split_at_mut_checked(N - below).ok_or(Error::Buffer)?;
+            for (sample, &value) in available.iter_mut().rev().zip(column) {
+                *sample = value;
+            }
+            let nearest = available.first().or(left.first()).ok_or(Error::Buffer)?;
+            missing.fill(*nearest);
+        }
+
+        *first = corner;
+        let (near, far) = row.split_first_chunk::<N>().ok_or(Error::Buffer)?;
+        *above = *near;
+        if beyond == N {
+            right.copy_from_slice(far.first_chunk::<N>().ok_or(Error::Buffer)?);
+        } else {
+            let (available, missing) = right.split_at_mut_checked(beyond).ok_or(Error::Buffer)?;
+            available.copy_from_slice(far.get(..beyond).ok_or(Error::Buffer)?);
+            let nearest = available.last().or(near.last()).ok_or(Error::Buffer)?;
+            missing.fill(*nearest);
+        }
+
+        self.previous = *right.last().ok_or(Error::Buffer)?;
+        self.found = true;
+        self.len = 4 * N + 1;
+        Ok(())
     }
 
     #[inline]
