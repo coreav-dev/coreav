@@ -304,6 +304,21 @@ fn the_last_audio_beside_slow_video_is_copied() {
     assert_eq!(times.len(), 60);
 }
 
+/// FFmpeg writes the last audio after all the video. Here it comes before that
+/// only where the next clock would be past its time, 0.7 s behind the video.
+#[test]
+fn the_last_audio_waits_for_the_video_while_it_can() {
+    for (frames, before) in [(60, 17), (17, 17)] {
+        let mut tracks = sounding(&[100; 4]);
+        tracks[0] = video(12_800, &vec![512; frames]);
+        let stream = copied(&source(&tracks, &sps("0")), Some(1));
+        let sound = |packet: &[u8]| packet[1] & 31 == 1 && packet[2] == 1;
+        let first = stream.chunks(188).position(sound).unwrap();
+        let earlier = payloads(&stream[..first * 188], 0x100);
+        assert_eq!(earlier.iter().filter(|unit| unit.0).count(), before);
+    }
+}
+
 /// The scan of the frame durations for the descriptor counts as work.
 #[test]
 fn the_work_limit_covers_the_scan_and_the_copy() {
