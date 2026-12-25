@@ -735,14 +735,24 @@ const EXIT_SETTLE: Duration = Duration::from_millis(250);
 /// look at the deadline again.
 const QUEUE_POLL: Duration = Duration::from_millis(50);
 
+/// The most bytes one write to a watched encoder's input has
+/// ([`Limit::Stall`]). A pipe takes a write of at most `PIPE_BUF` whole, so
+/// what waits in it changes with every byte the encoder takes, not only once a
+/// long write has gone in.
+const WATCHED_WRITE: usize = if cfg!(target_os = "macos") { 512 } else { 4096 };
+
+/// How often the writer looks whether the encoder has taken the last of its
+/// input, before it closes it.
+const DRAIN_POLL: Duration = Duration::from_millis(5);
+
 /// When the encoder is killed and every wait on it ends.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Limit {
     /// At this time.
     Deadline(Instant),
-    /// Once the encoder has neither taken a chunk of its input nor given
-    /// output for this long, while a chunk waits for it or after the input
-    /// has ended. Time without input and time the sink takes do not count.
+    /// Once the encoder has neither taken any of its input nor given output
+    /// for this long, while a chunk waits for it or after the input has
+    /// ended. Time without input and time the sink takes do not count.
     Stall(Duration),
 }
 
@@ -802,6 +812,9 @@ struct Shared {
     stderr: Mutex<Vec<u8>>,
     /// How the encoder ended, once its keeper has reaped it.
     exit: Mutex<Option<Exit>>,
+    /// A watched encoder's input, until the writer closes it.
+    #[cfg(unix)]
+    input: Mutex<Option<std::fs::File>>,
     _keep_alive: Option<Arc<dyn Send + Sync>>,
 }
 
@@ -820,9 +833,11 @@ struct Queue {
     writing: bool,
     /// The sink is taking output.
     delivering: bool,
-    /// When the encoder last took a frame or gave output, or began to have
+    /// When the encoder last took input or gave output, or began to have
     /// something to do.
     moved: Option<Instant>,
+    /// The bytes a watched encoder's input held when last looked at.
+    unread: Option<u64>,
 }
 
 impl Queue {
@@ -852,9 +867,35 @@ impl Shared {
 
     /// The time `limit` leaves the encoder.
     fn left(&self, limit: Limit) -> Duration {
-        self.queue
-            .lock()
-            .map_or(Duration::ZERO, |queue| limit.left(&queue))
+        let unread = match limit {
+            Limit::Deadline(_) => None,
+            Limit::Stall(_) => self.unread(),
+        };
+        let Ok(mut queue) = self.queue.lock() else {
+            return Duration::ZERO;
+        };
+        // The end of a stopped encoder empties its input too.
+        if unread.is_some() && unread != queue.unread && !queue.stopped {
+            queue.unread = unread;
+            queue.moved = Some(Instant::now());
+        }
+        limit.left(&queue)
+    }
+
+    /// The bytes in a watched encoder's input that it has not taken, where
+    /// the system says.
+    fn unread(&self) -> Option<u64> {
+        #[cfg(unix)]
+        return exec::unread(self.input.lock().ok()?.as_ref()?);
+        #[cfg(not(unix))]
+        None
+    }
+
+    /// Records that the encoder's input took bytes.
+    fn fed(&self) {
+        if let Ok(mut queue) = self.queue.lock() {
+            queue.moved = Some(Instant::now());
+        }
     }
 
     /// Records output from the encoder: the sink begins to take it, or has.
@@ -1289,17 +1330,21 @@ impl<S: Sink> Process<S> {
         sink: S,
         keep_alive: Option<Arc<dyn Send + Sync>>,
     ) -> Result<Self, Error> {
+        let limit = limit.into();
         Self::spawn_using(
             name,
             unit,
             Start {
                 command,
                 program,
-                limit: limit.into(),
+                limit,
                 sink,
                 keep_alive,
             },
-            |stdin, shared| {
+            move |stdin, shared| {
+                if matches!(limit, Limit::Stall(_)) {
+                    return write_watched(stdin, shared);
+                }
                 #[cfg(unix)]
                 let pipe = stdin.as_fd().try_clone_to_owned().ok();
                 #[cfg(not(unix))]
@@ -1480,6 +1525,18 @@ impl<S: Sink> Process<S> {
             }
             Err(e) => Err(self.fail(e)),
         }
+    }
+
+    /// The encode's error once it has stopped, for a caller that waits for
+    /// its next chunk.
+    pub(crate) fn check(&mut self) -> Result<(), Error> {
+        if let Some(e) = &self.error {
+            return Err(e.clone());
+        }
+        if self.shared.queue.lock().is_ok_and(|queue| !queue.stopped) {
+            return Ok(());
+        }
+        Err(self.fail(stopped_reading(self.name)))
     }
 
     /// Closes the input once every queued chunk is written, takes the rest
@@ -1896,8 +1953,49 @@ fn write_frames(mut stdin: impl Write, shared: &Shared, pipe: Option<Pipe>) -> b
         if let Ok(mut queue) = shared.queue.lock() {
             queue.written += 1;
             queue.writing = false;
-            queue.moved = Some(Instant::now());
         }
+    }
+}
+
+/// [`write_frames`] for an encoder whose [`Limit::Stall`] counts every byte
+/// it takes. The input is closed only once it is empty, as nothing says what
+/// a closed one still holds.
+fn write_watched(stdin: ChildStdin, shared: &Shared) {
+    #[cfg(unix)]
+    if let (Ok(mut input), Ok(watched)) = (shared.input.lock(), stdin.as_fd().try_clone_to_owned())
+    {
+        *input = Some(watched.into());
+    }
+    let whole = write_frames(Watched { stdin, shared }, shared, None);
+    while whole
+        && shared.unread().is_some_and(|bytes| bytes > 0)
+        && shared.queue.lock().is_ok_and(|queue| !queue.stopped)
+    {
+        std::thread::sleep(DRAIN_POLL);
+    }
+    #[cfg(unix)]
+    if let Ok(mut input) = shared.input.lock() {
+        *input = None;
+    }
+}
+
+/// A watched encoder's input.
+struct Watched<'a> {
+    stdin: ChildStdin,
+    shared: &'a Shared,
+}
+
+impl Write for Watched<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let taken = self
+            .stdin
+            .write(bytes.get(..WATCHED_WRITE).unwrap_or(bytes))?;
+        self.shared.fed();
+        Ok(taken)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stdin.flush()
     }
 }
 

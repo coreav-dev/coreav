@@ -183,6 +183,7 @@
   "crates/coreav-cli/tests/ffmpeg_mp3_pipe.rs": [
     "a_closed_reader_of_mp3_output_ends_it_quietly",
     "a_refused_command_leaves_the_pipe_to_the_fallback",
+    "an_encoder_that_ends_ends_the_command_while_the_input_is_open",
     "an_encoder_that_fails_after_the_input_started_is_an_error",
     "mp3_frames_arrive_while_the_input_is_still_open",
     "pcm_without_one_whole_sample_fails_as_the_oracle_does",

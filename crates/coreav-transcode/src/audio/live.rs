@@ -108,6 +108,14 @@ impl LiveMp3 {
             .map_err(|error| stopped(&self.unwritten, error))
     }
 
+    /// The encode's error once it has stopped by itself or at its limit, for a
+    /// caller that waits for its next samples.
+    pub fn check(&mut self) -> Result<(), Error> {
+        self.process
+            .check()
+            .map_err(|error| stopped(&self.unwritten, error))
+    }
+
     /// Ends the input and writes the frames that are left.
     pub fn finish(self) -> Result<(), Error> {
         let frames = self
@@ -254,6 +262,51 @@ mod tests {
         assert_eq!(*out.0.lock().unwrap(), mp3);
     }
 
+    #[test]
+    fn every_byte_the_encoder_takes_counts() {
+        // Less than a write to the pipe has, of a block that is still going in
+        // and of what the pipe holds after the end of the input.
+        let body = "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do\n\
+                    dd bs=100 count=1 >/dev/null 2>&1; sleep 0.25; done\n\
+                    cat >/dev/null; cat \"$out\"";
+        for (name, frames) in [("slow-block", 100), ("slow-end", 2)] {
+            let out = Kept::default();
+            let (dir, mp3, mut encode) = encode(name, body, frames + 2, Box::new(out.clone()));
+            let start = Instant::now();
+            encode.write(&FRAME).unwrap();
+            // `head` may take all it finds.
+            std::thread::sleep(PATIENCE / 2);
+            encode.write(&FRAME.repeat(frames)).unwrap();
+            encode.finish().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            assert!(start.elapsed() > PATIENCE * 2, "{name}");
+            assert_eq!(*out.0.lock().unwrap(), mp3, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_stopped_encoder_is_known_without_more_input() {
+        for (name, body, expected) in [
+            ("stopped-stall", "exec sleep 60", "took no input"),
+            ("stopped-exit", "exit 7", "failed"),
+            ("stopped-quiet", "exit 0", "stopped reading"),
+        ] {
+            let (dir, _, mut encode) = encode(name, body, 1, Box::new(Kept::default()));
+            encode.check().unwrap();
+            encode.write(&FRAME.repeat(100)).unwrap();
+            let start = Instant::now();
+            let error = loop {
+                match encode.check() {
+                    Err(error) => break error.to_string(),
+                    Ok(()) => assert!(start.elapsed() < PATIENCE * 4, "{name}"),
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            std::fs::remove_dir_all(dir).unwrap();
+            assert!(error.contains(expected), "{name}: {error}");
+        }
+    }
+
     /// A reader of the output that waits before it takes the first bytes.
     struct Late(Option<Duration>, Kept);
 
@@ -318,6 +371,21 @@ mod tests {
             std::fs::remove_dir_all(dir).unwrap();
             stalled(name, error);
             assert!((PATIENCE..PATIENCE * 4).contains(&took), "{name}: {took:?}");
+        }
+        // Killed with input left in its pipe, which its end empties.
+        {
+            let (dir, _, mut encode) = encode(
+                "stalled-held",
+                "exec sleep 60",
+                1,
+                Box::new(Kept::default()),
+            );
+            encode.write(&FRAME).unwrap();
+            std::thread::sleep(PATIENCE / 2);
+            encode.write(&FRAME).unwrap();
+            let error = encode.finish().unwrap_err();
+            std::fs::remove_dir_all(dir).unwrap();
+            stalled("stalled-held", error);
         }
         // One block that waits is enough, without more input after it.
         let (dir, _, mut encode) = encode(

@@ -284,6 +284,32 @@ fn an_encoder_that_fails_after_the_input_started_is_an_error() {
 }
 
 #[test]
+fn an_encoder_that_ends_ends_the_command_while_the_input_is_open() {
+    let scratch = Scratch::new("ended");
+    let encoder = scratch.script(
+        "encoder",
+        "printf 'ID3\\004\\000\\000\\000\\000\\000\\000'\ntest -z \"$(head -c 1 | od -An -tx1)\"",
+    );
+    let mut command = coreav(&line("48000", "1", "pipe:0", &[]));
+    let mut child = command.env("COREAV_FFMPEG", &encoder).spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(&pcm(1)).unwrap();
+    let start = std::time::Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > Duration::from_secs(60) {
+            child.kill().unwrap();
+            panic!("still waiting for input");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let result = child.wait_with_output().unwrap();
+    drop(stdin);
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
+    let message = String::from_utf8(result.stderr).unwrap();
+    assert!(message.contains("MP3 encoder"), "{message}");
+}
+
+#[test]
 fn a_closed_reader_of_mp3_output_ends_it_quietly() {
     const NAME: &str = "a_closed_reader_of_mp3_output_ends_it_quietly";
     const PROBE: &str = "COREAV_MP3_CLOSED_READER_PROBE";

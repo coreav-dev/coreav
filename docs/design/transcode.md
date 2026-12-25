@@ -1365,14 +1365,24 @@ its own (`audio::LiveMp3`) with no spool file:
 - *A limit on standing still, not on the time.* Whoever writes the input or
   reads the output sets the pace, and a live stream may never end, so the
   encode has no deadline and the encoder no limit on its processor time.
-  Instead, an encoder that takes no block of samples and gives no output for
-  an hour, the time limit of the other encodes, is killed and the command
-  fails (`encoder::Limit::Stall`). The hour runs only while a block waits for
-  the encoder or after the input has ended. Waiting for the input does not
-  count, nor does the time a reader of the output takes. An encoder that
-  stops while the input is silent is noticed once more input waits for it or
-  the input ends. The limits on its memory and open files and the rest of its
-  sandbox stay.
+  Instead, an encoder that takes no input and gives no output for an hour, the
+  time limit of the other encodes, is killed and the command fails
+  (`encoder::Limit::Stall`). The hour runs only while a block waits for the
+  encoder or after the input has ended. Waiting for the input does not count,
+  nor does the time a reader of the output takes. An encoder that stops while
+  the input is silent is noticed once more input waits for it or the input
+  ends. The limits on its memory and open files and the rest of its sandbox
+  stay.
+- *Every byte counts as progress.* The samples go into the encoder's pipe in
+  writes that a pipe takes whole, and what the pipe still holds is read with
+  `FIONREAD` on Linux and `fstat` on macOS, so a single byte the encoder takes
+  is seen. The pipe is closed only once it is empty, because nothing says
+  afterwards what the encoder still has to take. On other systems each write
+  of 4,096 bytes that the pipe takes counts, and the end of the input does.
+- *The end of the encoder ends the command.* The input is read on a thread of
+  its own, because a read that waits cannot be interrupted. When the encoder
+  exits or is killed, the command fails at once, also when whoever writes the
+  input keeps it open and sends nothing.
 
 An input that ends inside a sample loses that part, as with FFmpeg; one that
 has no whole sample is an error. `-ar` and `-ac` after the input may only
