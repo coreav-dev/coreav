@@ -97,9 +97,32 @@ pub struct Stream {
 impl Stream {
     /// `r_frame_rate` as numerator and denominator, when both are nonzero.
     pub fn r_frame_rate(&self) -> Option<(u64, u64)> {
+        self.rate("r_frame_rate")
+    }
+
+    /// The rate the pinned `ffmpeg` decodes the stream at, and so its default
+    /// output rate: `r_frame_rate`, but `avg_frame_rate` when that is below 70
+    /// and the other above 210, as for times that share no common step.
+    pub fn decoded_rate(&self) -> Option<(u64, u64)> {
+        let real = self.r_frame_rate();
+        let average = self.rate("avg_frame_rate");
+        let compare = |rate: (u64, u64), to: u64| {
+            u128::from(rate.0).cmp(&u128::from(rate.1).saturating_mul(u128::from(to)))
+        };
+        match (real, average) {
+            (Some(real), Some(average))
+                if compare(real, 210).is_gt() && compare(average, 70).is_lt() =>
+            {
+                Some(average)
+            }
+            (real, average) => real.or(average),
+        }
+    }
+
+    fn rate(&self, key: &str) -> Option<(u64, u64)> {
         self.entries
             .iter()
-            .find(|(k, _)| *k == "r_frame_rate")
+            .find(|(k, _)| *k == key)
             .and_then(|(_, v)| match v {
                 Value::Str(text) => parse_rate(text),
                 _ => None,

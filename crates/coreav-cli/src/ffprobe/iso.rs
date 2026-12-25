@@ -2437,8 +2437,9 @@ pub(super) fn video_rates(
 
 /// `r_frame_rate`, `ffprobe`'s guess at the base frame rate, from the
 /// decode times of [`RATE_TIMES`]: the rate of the step every interval
-/// is a whole number of when that is a slow one ([`STEP_RATES`]), else
-/// the estimate the
+/// is a whole number of when that is a slow one ([`STEP_RATES`]) and the
+/// track has [`RATE_SKIP_FROM`] frames (shorter crafted tracks report a
+/// standard rate near it), else the estimate the
 /// Matroska builder uses too (`mkv::estimate_rate`: the exact rate of
 /// equal intervals, else the standard rate whose grid the times fit). When
 /// no standard rate fits uneven intervals it is the rate of the H.264
@@ -2446,7 +2447,9 @@ pub(super) fn video_rates(
 /// timescale: crafted files whose intervals share a step of 30 to 180
 /// ticks of a 90 kHz clock report `90000/1` without timing in their
 /// sequence parameter sets, and with it, whatever the step, the rate of
-/// its tick (`50/1` for 1 in 50, `60000/1001` for 1,001 in 60,000).
+/// its tick (`50/1` for 1 in 50, `60000/1001` for 1,001 in 60,000),
+/// unless that is above the timescale (1 in 12,801 on a 12,800 Hz clock
+/// reports `12800/1`).
 fn real_rate(times: &[i64], timescale: u32, tick: Option<(u64, u64)>) -> Option<String> {
     let window = if times.len() >= RATE_SKIP_FROM {
         times
@@ -2462,13 +2465,19 @@ fn real_rate(times: &[i64], timescale: u32, tick: Option<(u64, u64)>) -> Option<
             _ => None,
         })
         .fold(0, compat::gcd);
-    if step > 0 && u64::from(timescale) < STEP_RATES.saturating_mul(step) {
+    if times.len() >= RATE_SKIP_FROM
+        && step > 0
+        && u64::from(timescale) < STEP_RATES.saturating_mul(step)
+    {
         return rate(u64::from(timescale), step);
     }
     match super::mkv::estimate_rate(window, (1, i64::from(timescale.max(1))))? {
         super::mkv::Estimate::Standard(n, d) | super::mkv::Estimate::Base(n, d, true) => rate(n, d),
         super::mkv::Estimate::Base(_, _, false) => {
-            let (n, d) = tick.unwrap_or((u64::from(timescale), 1));
+            let ticks = (u64::from(timescale), 1);
+            let (n, d) = tick
+                .filter(|(n, d)| *n <= ticks.0.saturating_mul(*d))
+                .unwrap_or(ticks);
             rate(n, d)
         }
     }

@@ -15,7 +15,7 @@ use coreav_thumbnail::{Container, ThumbnailOptions, VideoStream};
 
 use super::args::{Command, Muxer, VideoEncoder};
 use super::pacing::{Pacer, Window};
-use super::{Refusal, Stop, check_placed_output, copy_origin};
+use super::{Refusal, Stop, check_placed_output, input_start};
 use crate::error::Failure;
 use crate::ffprobe::{Report, model::Value};
 use crate::output::{self, WriteFailure};
@@ -122,7 +122,7 @@ fn times_rate(video: &VideoStream) -> Result<Option<Rational>, Stop> {
 fn validate(
     command: &Command,
     video: &VideoStream,
-    real_rate: Option<(u64, u64)>,
+    decoded_rate: Option<(u64, u64)>,
 ) -> Result<Rational, Stop> {
     if command.frames.update && command.muxer != Muxer::Image2 {
         return Err(unsupported("-update on an output other than image2"));
@@ -153,7 +153,7 @@ fn validate(
     Ok(command
         .frames
         .rate
-        .or_else(|| real_rate.and_then(|(n, d)| Rational::new(i128::from(n), d)))
+        .or_else(|| decoded_rate.and_then(|(n, d)| Rational::new(i128::from(n), d)))
         .or(spacing)
         .unwrap_or(Rational::from_int(25)))
 }
@@ -165,16 +165,36 @@ fn ticks(seconds: Rational, time_base: Rational) -> Option<i128> {
     Some(Rational::new(num, u64::try_from(den).ok()?)?.round())
 }
 
+/// `-t`, or what `-to` leaves after `-ss`; the outer `None` is an overflow.
+fn duration(
+    start: Option<Rational>,
+    duration: Option<Rational>,
+    until: Option<Rational>,
+) -> Option<Option<Rational>> {
+    match (duration, until) {
+        (None, Some(until)) => {
+            let from = start.unwrap_or(Rational::from_int(0));
+            let before = Rational::new(from.num.checked_neg()?, from.den)?;
+            Some(Some(until.checked_add(before)?))
+        }
+        (duration, _) => Some(duration),
+    }
+}
+
+/// The output's `-ss` and its `-t` or `-to`, in microseconds.
+fn output_span(command: &Command) -> Option<(i128, Option<i128>)> {
+    let micros = |time: Rational| ticks(time, Rational::new(1, 1_000_000)?);
+    let start = command.seek.map_or(Some(0), micros)?;
+    match duration(command.seek, command.duration, command.until)? {
+        Some(duration) => Some((start, Some(micros(duration)?))),
+        None => Some((start, None)),
+    }
+}
+
 /// The options' time windows before and after `-i`, in ticks.
 fn windows(command: &Command, time_base: Rational) -> Option<(Window, Window)> {
-    let window = |start: Option<Rational>, duration: Option<Rational>, until: Option<Rational>| {
-        let from = start.unwrap_or(Rational::from_int(0));
-        let duration = match (duration, until) {
-            (None, Some(until)) => {
-                Some(until.checked_add(Rational::new(from.num.checked_neg()?, from.den)?)?)
-            }
-            (duration, _) => duration,
-        };
+    let window = |start: Option<Rational>, limit: Option<Rational>, until: Option<Rational>| {
+        let duration = duration(start, limit, until)?;
         let whole = |time: Option<Rational>| match time {
             Some(time) => ticks(time, time_base).map(Some),
             None => Some(None),
@@ -208,21 +228,19 @@ struct FrameTime {
 /// no known time, the outer when a number is out of range.
 fn frame_times(
     video: &VideoStream,
-    origin: Rational,
+    file_start: Rational,
     rate: Rational,
 ) -> Option<Option<BTreeMap<i64, FrameTime>>> {
     let time_base = video.time_base;
-    let origin = ticks(origin, time_base)?;
     let one_frame = ticks(
         Rational::new(i128::from(rate.den), u64::try_from(rate.num).ok()?)?,
         time_base,
     )?;
     // FFmpeg takes a longer jump between two Matroska frames for an error
     // of the clock, and closes it.
-    let longest_jump = match video.container {
-        Container::Matroska => Some(ticks(Rational::from_int(108_000), time_base)?),
-        _ => None,
-    };
+    let matroska = video.container == Container::Matroska;
+    let longest_jump = ticks(Rational::from_int(108_000), time_base)?;
+    let file_start = ticks(file_start, time_base)?;
     let mut times = BTreeMap::new();
     let mut closed = 0_i128;
     let mut expected = None;
@@ -230,13 +248,18 @@ fn frame_times(
         let Some(time) = packet.time else {
             return Some(None);
         };
-        let mut start = ticks(time, time_base)?
-            .checked_sub(origin)?
-            .checked_sub(closed)?;
+        // A Matroska file does not start with the priming of its audio,
+        // which `time` counts from.
+        let start = if matroska {
+            i128::from(packet.pts).checked_sub(file_start)?
+        } else {
+            ticks(time, time_base)?
+        };
+        let mut start = start.checked_sub(closed)?;
         let duration = packet.duration.map_or(one_frame, i128::from);
-        if let Some((expected, longest)) = expected.zip(longest_jump) {
+        if let Some(expected) = expected.filter(|_| matroska) {
             let jump = start.checked_sub(expected)?;
-            if jump > longest {
+            if jump > longest_jump {
                 closed = closed.checked_add(jump)?;
                 start = expected;
             }
@@ -277,8 +300,8 @@ pub(super) fn write(
     if !video.warnings.is_empty() {
         return Err(unsupported("a video stream with ambiguous packet timing"));
     }
-    let real_rate = report.streams.get(stream).and_then(|s| s.r_frame_rate());
-    let rate = validate(command, &video, real_rate)?;
+    let decoded_rate = report.streams.get(stream).and_then(|s| s.decoded_rate());
+    let rate = validate(command, &video, decoded_rate)?;
     if command.muxer == Muxer::Yuv4mpeg
         && report.streams.get(stream).is_none_or(|s| {
             !s.entries.iter().any(|(key, value)| {
@@ -300,14 +323,16 @@ pub(super) fn write(
             "frame-rate selection with a delayed video start",
         ));
     }
-    let times = checked(frame_times(&video, copy_origin(report), rate))?
+    let times = checked(frame_times(&video, input_start(report), rate))?
         .ok_or_else(|| unsupported("a video without known presentation times"))?;
     let (input, output) = checked(windows(command, video.time_base))?;
+    let span = checked(output_span(command))?;
     let pacer = checked(Pacer::new(
         video.time_base,
         rate,
         input,
         output,
+        span,
         report.streams.len() == 1,
     ))?;
     let this = std::env::current_exe().ok();
@@ -489,7 +514,7 @@ impl Run<'_> {
 
     /// Repeats the last frame where FFmpeg does at the end of the input.
     fn finish(&mut self) -> Result<(), Stop> {
-        if self.last.is_none() || self.complete() {
+        if self.last.is_none() {
             return Ok(());
         }
         let times = checked(self.pacer.finish())?;

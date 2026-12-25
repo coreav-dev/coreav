@@ -8,10 +8,11 @@ use coreav_isobmff::Rational;
 const MAX_REPEATS: i128 = 3_240_000;
 
 /// Steps of [`Pacer`]'s positions per output frame are multiples of this,
-/// so that 1.1, 0.6 and one half are whole numbers of steps.
-const PARTS: i128 = 10;
+/// so that 1.1 and 0.6 frames, and a microsecond at any rate, are whole
+/// numbers of steps.
+const PARTS: i128 = 10_000_000;
 
-/// `-ss` and `-t` on one side of `-i`, in ticks.
+/// `-ss` and `-t` on one side of `-i`, in ticks: they choose the frames.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Window {
     pub start: Option<i128>,
@@ -51,7 +52,7 @@ impl Trim {
         if self.window.duration.is_some_and(|d| since >= d) {
             return Some(Trimmed::After);
         }
-        Some(Trimmed::At(time.checked_sub(start.unwrap_or(0))?))
+        Some(Trimmed::At(time))
     }
 }
 
@@ -72,6 +73,8 @@ pub(super) struct Pacer {
     /// Positions per tick and per output frame.
     per_tick: i128,
     per_frame: i128,
+    /// The output's `-ss`, to which FFmpeg shifts the times unrounded.
+    start: i128,
     /// The first frame starts the output wherever it lies.
     starts_anywhere: bool,
     /// The number of the next output frame.
@@ -86,12 +89,14 @@ pub(super) struct Pacer {
 
 impl Pacer {
     /// Times are in ticks of `time_base` seconds from the input's start.
-    /// `None` when the numbers are out of range.
+    /// `start` and `duration` are the output's `-ss` and `-t` in
+    /// microseconds. `None` when the numbers are out of range.
     pub fn new(
         time_base: Rational,
         rate: Rational,
         input: Window,
         output: Window,
+        (start, duration): (i128, Option<i128>),
         starts_anywhere: bool,
     ) -> Option<Self> {
         let per_tick = time_base.num.checked_mul(rate.num)?.checked_mul(PARTS)?;
@@ -101,8 +106,14 @@ impl Pacer {
         if per_tick <= 0 || per_frame <= 0 {
             return None;
         }
-        let end = match output.duration {
-            Some(ticks) => Some(ceil_div(ticks.checked_mul(per_tick)?, per_frame)?),
+        let steps = |micros: i128| {
+            micros
+                .checked_mul(i128::from(time_base.den))?
+                .checked_mul(rate.num)?
+                .checked_mul(PARTS / 1_000_000)
+        };
+        let end = match duration {
+            Some(micros) => Some(ceil_div(steps(micros)?, per_frame)?),
             None => None,
         };
         Some(Self {
@@ -110,6 +121,7 @@ impl Pacer {
             output: Trim::new(output),
             per_tick,
             per_frame,
+            start: steps(start)?,
             starts_anywhere,
             next: 0,
             end,
@@ -132,7 +144,10 @@ impl Pacer {
             return Some(None);
         }
         let time = match self.input.take(time)? {
-            Trimmed::At(time) => match self.output.take(time)? {
+            Trimmed::At(time) => match self
+                .output
+                .take(time.checked_sub(self.input.window.start.unwrap_or(0))?)?
+            {
                 Trimmed::At(time) => time,
                 Trimmed::Before => return Some(None),
                 Trimmed::After => {
@@ -147,7 +162,7 @@ impl Pacer {
             }
         };
         let first = !std::mem::replace(&mut self.any, true);
-        let mut position = time.checked_mul(self.per_tick)?;
+        let mut position = time.checked_mul(self.per_tick)?.checked_sub(self.start)?;
         // FFmpeg places a frame between two output frames a little late:
         // an exact half counts as more than one half.
         let mut late = position.checked_rem(self.per_frame)? != 0;
@@ -158,7 +173,7 @@ impl Pacer {
         }
         let ahead = position.checked_sub(self.next.checked_mul(self.per_frame)?)?;
         let reach = ahead.checked_add(duration.checked_mul(self.per_tick)?)?;
-        let tenth = self.per_frame.checked_div(PARTS)?;
+        let tenth = self.per_frame.checked_div(10)?;
         let margin = tenth.checked_mul(11)?;
         let above = |value: i128| value > margin || (late && value == margin);
         let (mut total, mut previous) = (1, 0);
