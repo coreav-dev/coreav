@@ -24,6 +24,15 @@ pub const MIN_BITRATE: u32 = 16_000;
 /// The highest bit rate the encode takes, in bits a second.
 pub const MAX_BITRATE: u32 = 512_000;
 
+/// The bit rate the encoder settles on when `asked` for one: its default is
+/// 69,000 bits a second for mono and 128,000 for stereo, and it takes at most
+/// 6,144 bits a channel for a frame (ISO/IEC 14496-3 4.5.3.1).
+pub(crate) fn encoder_bit_rate(asked: Option<u32>, rate: u32, channels: u8) -> u64 {
+    let default = if channels == 1 { 69_000 } else { 128_000 };
+    let most = 6_144 * u64::from(channels) * u64::from(rate) / u64::from(FRAME_SAMPLES);
+    u64::from(asked.unwrap_or(default)).min(most)
+}
+
 /// The largest encoder delay taken, in samples: two frames.
 pub const MAX_PRIMING: u32 = 2 * FRAME_SAMPLES;
 

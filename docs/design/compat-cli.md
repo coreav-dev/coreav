@@ -68,7 +68,7 @@ Matroska AAC copy to MP4 additionally requires the bounded [audio-copy clock qua
 **Refused by design,** although common in the set, each because the job
 itself is not native yet: `-vf`, `-af`, `-filter_complex` and `-filter:*` (filtering),
 encoder values outside the native encoders described below, `-f lavfi`,
-`-f null`, `-re`, `-loop`, `-ignore_loop`, `-bsf:*`
+`-f null`, `-loop`, `-ignore_loop`, `-bsf:*`
 (bitstream filters), `-ar`, `-ac`,
 `-ab`, `-profile:*`,
 plain `-b` (use `-b:v` or `-b:a`),
@@ -99,6 +99,8 @@ to FFmpeg") and is refused in strict-safe mode, where nothing runs. A
 backend, its `aac` encoder the `ffmpeg` program run as a process of its
 own (`coreav transcode --audio aac`), so strict-safe mode refuses every
 such line before the input is read.
+
+An encode with `libx264` also writes FLV (`.flv`, `-f flv`), and takes `-re` before its one input file ([flv-output.md](flv-output.md)). When a command with `-re` is stopped before its end, it leaves no output, where FFmpeg leaves the part it has written.
 
 Native H.264 output accepts `-b:v`, `-crf`, `-preset` and `-s` within the transcode pipeline's limits, and in MP4 `-ss` and an output `-frames:v` or `-t` ([transcode.md](transcode.md), "Seeks and output limits"). The frame-rate mode option `-vsync` accepts only `0` or `passthrough`; other values still fall back or are refused in strict-safe mode.
 

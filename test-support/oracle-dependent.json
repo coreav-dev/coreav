@@ -191,6 +191,14 @@
     "starts_cuts_and_parameter_sets_match_the_pinned_ffmpeg",
     "unqualified_transport_options_and_sources_preserve_destinations_and_fallback"
   ],
+  "crates/coreav-cli/tests/ffmpeg_flv.rs": [
+    "a_named_pipe_is_left_to_the_fallback",
+    "encoded_flv_matches_the_oracle",
+    "every_other_input_is_encoded_by_the_fallback",
+    "other_flv_and_realtime_commands_are_refused",
+    "realtime_input_takes_its_time_and_leaves_nothing_when_stopped",
+    "realtime_input_waits_for_the_last_packet_of_the_shorter_stream"
+  ],
   "crates/coreav-cli/tests/ffmpeg_copied_video.rs": [
     "a_copy_of_unequal_clocks_keeps_a_movie_timescale_ffmpeg_reads",
     "an_encoder_failure_beside_copied_video_reaches_the_fallback",

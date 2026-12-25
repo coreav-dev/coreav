@@ -85,6 +85,8 @@ pub struct Request {
     pub deadline: Option<Instant>,
     /// Matroska output profile, or the default MP4 output.
     pub matroska_output: Option<coreav_mkv::DocType>,
+    /// FLV output with these tags of the source; only `coreav ffmpeg` asks.
+    pub flv_output: Option<Vec<(String, String)>>,
     /// `--crf`.
     pub crf: Option<f32>,
     /// `--bitrate`, in kbit/s.
@@ -210,6 +212,7 @@ pub fn make<S: Source>(
         #[cfg(feature = "native-h264-encoder")]
         native_h264: request.native_h264,
         matroska_output: request.matroska_output,
+        flv_output: request.flv_output.clone(),
         rate: match (request.bitrate, request.crf) {
             (Some(kbps), _) => RateControl::Bitrate(kbps),
             (None, Some(q)) => RateControl::Crf(q),
@@ -422,6 +425,7 @@ fn document_common(
         }
     };
     match remux {
+        Remuxed::Flv(written) => bytes = written.bytes_written,
         Remuxed::OutputMatroska(remuxed) => {
             bytes = remuxed.bytes_written;
             for t in remuxed.tracks.iter().filter(|t| !t.replaced) {

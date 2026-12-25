@@ -1206,6 +1206,7 @@ fn run_transcode(
         #[cfg(feature = "native-h264-encoder")]
         deadline: None,
         matroska_output: None,
+        flv_output: None,
         crf: args.crf,
         bitrate: args.bitrate,
         preset: args.preset.clone(),

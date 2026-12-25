@@ -1130,6 +1130,37 @@ fn a_concat_list_is_joined() {
     );
 }
 
+/// The list can be a pipe, by name or on standard input: only CoreAV reads it.
+#[cfg(unix)]
+#[test]
+fn a_concat_list_from_a_pipe_is_joined() {
+    let dir = scratch("ffmpeg-concat-pipe");
+    movie(&dir);
+    vp9_file(&dir.join("in.mp4"));
+    let list = "file in.mp4\nfile in.mp4\n";
+    std::fs::write(dir.join("list.txt"), list).unwrap();
+    let join = "\"$0\" ffmpeg -f concat -safe 0 -i";
+    for (output, script) in [
+        (
+            "stdin.mp4",
+            format!("sed \"s|in|$PWD/in|\" list.txt | {join} /dev/stdin -c copy stdin.mp4"),
+        ),
+        (
+            "named.mp4",
+            format!("mkfifo list && (cat list.txt > list &) && {join} list -c copy named.mp4"),
+        ),
+    ] {
+        let run = Command::new("sh")
+            .args(["-c", &script, env!("CARGO_BIN_EXE_coreav")])
+            .env("COREAV_FALLBACK", dir.join("no-fallback"))
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{script}: {run:?}");
+        assert!(std::fs::metadata(dir.join(output)).unwrap().len() > 0);
+    }
+}
+
 /// A join copies the audio stream `ffmpeg` selects or refuses the
 /// command: AMR, which the join does not copy, is refused (exit status 4),
 /// never left out of an output written without it.
