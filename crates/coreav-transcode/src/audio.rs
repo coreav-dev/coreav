@@ -2903,11 +2903,12 @@ mod tests {
             start: Rational::from_int(0),
             end: Some(AudioEnd::FramesBy(Rational::new(1, 40).unwrap())),
         };
-        for (encode, range, sent) in [
-            (Encode::Aac(&aac, script.clone()), None, 4096.0f32),
-            (Encode::Aac(&aac, script.clone()), Some(frames), 4096.0),
-            (Encode::Mp3(&mp3, script.clone()), None, 65_536.0),
-            (Encode::Opus(&opus), None, 65_536.0),
+        // An MP3 encode ends with zeros up to a whole frame of 1152 samples.
+        for (encode, range, sent, zeros) in [
+            (Encode::Aac(&aac, script.clone()), None, 4096.0f32, 0),
+            (Encode::Aac(&aac, script.clone()), Some(frames), 4096.0, 0),
+            (Encode::Mp3(&mp3, script.clone()), None, 65_536.0, 52),
+            (Encode::Opus(&opus), None, 65_536.0, 0),
         ] {
             let _ = encode_with(
                 |_, feed| {
@@ -2942,13 +2943,9 @@ mod tests {
             let captured = std::fs::read(dir.join("stdin.f32")).unwrap();
             std::fs::remove_file(dir.join("stdin.f32")).unwrap();
             let codec = encode.codec();
-            // An encoder can get zeros after them.
-            let captured: Vec<f32> = captured
-                .chunks_exact(4)
-                .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
-                .take(1100)
-                .collect();
-            assert!(captured == [sent; 1100], "{codec}: {:?}", captured.first());
+            let expected = [vec![sent; 1100], vec![0.0; zeros]].concat();
+            let expected: Vec<u8> = expected.iter().flat_map(|v| v.to_le_bytes()).collect();
+            assert!(captured == expected, "{codec}: {} bytes", captured.len());
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
