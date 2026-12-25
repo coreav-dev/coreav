@@ -12,6 +12,12 @@ use coreav_mkv::{DocType, Error};
 use std::collections::{BTreeSet, VecDeque};
 use std::io::Write;
 
+/// The description of a replacement's sample entry: its codec, media
+/// properties and decoder configuration.
+pub(crate) fn replacement_entry(entry: &[u8], audio: bool) -> Result<Track, Error> {
+    config::entry(entry, audio)
+}
+
 /// Source selection and output profile.
 #[derive(Clone, Debug)]
 pub struct OutputOptions {

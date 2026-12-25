@@ -56,6 +56,8 @@ pub enum Muxer {
     Mpegts,
     /// WebM with its restricted codec set.
     Webm,
+    /// `flv` (`.flv`), with encoded H.264 video and AAC audio.
+    Flv,
     /// `wav` (`.wav`), with signed 16-bit PCM by default.
     Wav,
     /// Headerless signed 16-bit little-endian PCM (`-f s16le`).
@@ -372,6 +374,8 @@ pub struct Command {
     pub segment_time: Rational,
     /// `-strict -2` or `-strict experimental` after the input.
     pub experimental: bool,
+    /// `-re`: the input is read at its own pace.
+    pub realtime: bool,
     /// `-y`, `-n`.
     pub overwrite: Overwrite,
     /// What a run does about the output.
@@ -470,6 +474,7 @@ const PER_FILE: &[(&str, Arity)] = &[
     ("-sn", Arity::Flag),
     ("-dn", Arity::Flag),
     ("-noautorotate", Arity::Flag),
+    ("-re", Arity::Flag),
     ("-crf", Arity::Value),
     ("-b:v", Arity::Value),
     ("-b:a", Arity::Value),
@@ -1093,6 +1098,7 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
         map_metadata: MapMetadata::Default,
         segment_time: Rational::from_int(2),
         experimental: false,
+        realtime: false,
         aac_filter: false,
         annexb_filter: false,
         overwrite,
@@ -1138,6 +1144,7 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
                 command.input_threads = Some(threads(text)?);
             }
             "-noautorotate" => command.noautorotate = true,
+            "-re" => command.realtime = true,
             "-safe" => safe = Some(boolean(option, text)?),
             _ => {
                 return Err(not_native(
@@ -1432,6 +1439,13 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
         }
     }
     command.muxer = muxer(format, output)?;
+    if movflags && command.muxer == Muxer::Flv {
+        return Err(not_native(
+            "-movflags",
+            None,
+            "it is not an option of FLV output",
+        ));
+    }
     if command.experimental && raw {
         return Err(Refusal::not_native("-strict with raw PCM input"));
     }
@@ -1727,6 +1741,7 @@ fn extension_muxer(output: &str) -> Option<Muxer> {
         "mka" => Some(Muxer::MatroskaAudio),
         "ts" => Some(Muxer::Mpegts),
         "webm" => Some(Muxer::Webm),
+        "flv" => Some(Muxer::Flv),
         _ => None,
     }
 }
@@ -1750,10 +1765,11 @@ fn muxer(format: Option<&str>, output: &str) -> Result<Muxer, Refusal> {
         Some("matroska") => Ok(Muxer::Matroska),
         Some("mpegts") => Ok(Muxer::Mpegts),
         Some("webm") => Ok(Muxer::Webm),
+        Some("flv") => Ok(Muxer::Flv),
         Some(other) => Err(not_native(
             "-f",
             Some(other),
-            "coreav ffmpeg writes avi, mp4, ipod (M4A), mp3, ogg, opus, flac, wav, s16le, f32le, image2, rawvideo, yuv4mpegpipe, matroska, webm, mpegts and segment",
+            "coreav ffmpeg writes avi, mp4, ipod (M4A), mp3, ogg, opus, flac, wav, s16le, f32le, image2, rawvideo, yuv4mpegpipe, matroska, webm, mpegts, flv and segment",
         )),
         None => extension_muxer(output)
             .ok_or_else(|| Refusal::not_native("an unsupported output container")),

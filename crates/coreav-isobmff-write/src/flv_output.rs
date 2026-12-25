@@ -1,0 +1,397 @@
+//! FLV output of one encoded H.264 stream and at most one encoded AAC
+//! stream (Adobe Flash Video File Format Specification 10.1, Annex E, and
+//! Action Message Format AMF 0). `docs/design/flv-output.md` has the choices
+//! that the specification leaves open.
+
+use std::io::Write;
+
+use coreav_isobmff::{Error, Limits, Rational, Source};
+use coreav_mkv::write::Media;
+
+use crate::mkv_output::replacement_entry;
+use crate::replace::{EntryCodec, durations, mp4_audio_samples, validate, validate_audio};
+use crate::{ExtractError, Replacements};
+
+/// The names `onMetaData` gives the output's own properties. A tag of the
+/// source with one of these names cannot be kept beside them.
+pub const OWN_NAMES: [&str; 12] = [
+    "duration",
+    "width",
+    "height",
+    "videodatarate",
+    "framerate",
+    "videocodecid",
+    "audiodatarate",
+    "audiosamplerate",
+    "audiosamplesize",
+    "stereo",
+    "audiocodecid",
+    "filesize",
+];
+
+/// The longest name or value of a tag, in bytes (AMF 0's string).
+pub const MAX_TEXT_BYTES: usize = u16::MAX as usize;
+
+/// What `onMetaData` states that the packets do not.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Options {
+    /// The seconds of one tick of the video replacement's times.
+    pub time_base: Rational,
+    /// The video's frames a second, as a fraction.
+    pub frame_rate: (u32, u32),
+    /// The video's bits a second; 0 when it is not encoded for a rate.
+    pub video_bit_rate: u64,
+    /// The audio's bits a second.
+    pub audio_bit_rate: u64,
+    /// The source's tags, in order.
+    pub tags: Vec<(String, String)>,
+}
+
+/// What was written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Summary {
+    /// The size of the file.
+    pub bytes_written: u64,
+}
+
+const AUDIO: u8 = 8;
+const VIDEO: u8 = 9;
+const SCRIPT: u8 = 18;
+/// A tag's header and the size after it.
+const TAG_BYTES: u64 = 11 + 4;
+/// AAC; the rate, size and channel bits are fixed for it (E.4.2.1).
+const AAC: u8 = 0xaf;
+/// H.264 in a keyframe, and in another frame (E.4.3.1).
+const KEYFRAME: u8 = 0x17;
+const INTER_FRAME: u8 = 0x27;
+
+/// A packet of a stream: its times in milliseconds and where its bytes are.
+#[derive(Clone, Copy, Debug)]
+struct Packet {
+    decode: i64,
+    presentation: i64,
+    end: i64,
+    key: bool,
+    offset: u64,
+    size: u32,
+}
+
+/// Writes the replacements as FLV. The video's first presented frame is at
+/// time 0; when the decode times begin before it, all times move until the
+/// first is 0. Nothing is written when the streams do not fit the format.
+pub fn write_output<R: Source, W: Write>(
+    options: &Options,
+    limits: &Limits,
+    mut replacements: Replacements<'_, R>,
+    mut out: W,
+) -> Result<Summary, ExtractError> {
+    let Some(video) = &mut replacements.video else {
+        return Err(unsupported("FLV output without video"));
+    };
+    if validate(video, limits)? != EntryCodec::H264 {
+        return Err(unsupported("FLV output of video other than H.264"));
+    }
+    let picture = entry(video.sample_entry, false)?;
+    let Media::Video { width, height, .. } = picture.media else {
+        return Err(unsupported("a video description without a picture size"));
+    };
+    let origin = video
+        .samples
+        .iter()
+        .map(|s| s.presentation_time)
+        .min()
+        .unwrap_or(0);
+    let (num, den) = (options.time_base.num, i128::from(options.time_base.den));
+    let ticks = |ticks: i64| milliseconds(i128::from(ticks) * num, den);
+    let since = |time: i64| ticks(time.checked_sub(origin).ok_or_else(overflow)?);
+    let mut offset = 0u64;
+    let mut pictures = Vec::with_capacity(video.samples.len());
+    for (sample, duration) in durations(video.samples, video.last_duration) {
+        let presentation = since(sample.presentation_time)?;
+        pictures.push(Packet {
+            decode: since(sample.decode_time)?,
+            presentation,
+            end: presentation
+                .checked_add(ticks(i64::from(duration))?)
+                .ok_or_else(overflow)?,
+            key: sample.sync,
+            offset,
+            size: sample.size,
+        });
+        offset = offset
+            .checked_add(u64::from(sample.size))
+            .ok_or_else(overflow)?;
+    }
+    let mut sound = None;
+    let mut blocks = Vec::new();
+    if let Some(audio) = &mut replacements.audio {
+        if validate_audio(audio, limits)? != EntryCodec::Aac {
+            return Err(unsupported("FLV output of audio other than AAC"));
+        }
+        let description = entry(audio.sample_entry, true)?;
+        let Media::Audio {
+            sample_rate,
+            channels: channels @ 1..=2,
+            ..
+        } = description.media
+        else {
+            return Err(unsupported("FLV output of more than two audio channels"));
+        };
+        sound = Some((description.private, sample_rate, channels));
+        let rate = i128::from(audio.timescale);
+        let end = u64::from(audio.priming).checked_add(audio.presented);
+        let mut time = i128::from(audio.start) - i128::from(audio.priming);
+        let mut offset = 0u64;
+        for sample in mp4_audio_samples(audio.samples, end) {
+            let at = milliseconds(time, rate)?;
+            blocks.push(Packet {
+                decode: at,
+                presentation: at,
+                end: at
+                    .checked_add(milliseconds(i128::from(sample.duration), rate)?)
+                    .ok_or_else(overflow)?,
+                key: true,
+                offset,
+                size: sample.size,
+            });
+            time += i128::from(sample.duration);
+            offset = offset
+                .checked_add(u64::from(sample.size))
+                .ok_or_else(overflow)?;
+        }
+    }
+    let first = pictures
+        .first()
+        .into_iter()
+        .chain(blocks.first())
+        .map(|p| p.decode)
+        .min()
+        .unwrap_or(0);
+    let last = pictures.last().map_or(0, |p| p.decode);
+    let end = pictures
+        .iter()
+        .chain(&blocks)
+        .map(|p| p.end)
+        .max()
+        .unwrap_or(0);
+
+    let mut size = 13u64;
+    let mut fits = |body: u64| -> Result<(), ExtractError> {
+        if body > 0xff_ffff {
+            return Err(unsupported("a packet or tags over 16 MiB in FLV"));
+        }
+        size = size.checked_add(body + TAG_BYTES).ok_or_else(overflow)?;
+        Ok(())
+    };
+    let mut metadata = Metadata::new();
+    metadata.number("duration", seconds(end, first)?);
+    metadata.number("width", f64::from(width));
+    metadata.number("height", f64::from(height));
+    metadata.number("videodatarate", options.video_bit_rate as f64 / 1024.0);
+    let (frames, per) = options.frame_rate;
+    metadata.number("framerate", f64::from(frames) / f64::from(per.max(1)));
+    metadata.number("videocodecid", 7.0);
+    if let Some((_, sample_rate, channels)) = &sound {
+        metadata.number("audiodatarate", options.audio_bit_rate as f64 / 1024.0);
+        metadata.number("audiosamplerate", f64::from(*sample_rate));
+        metadata.number("audiosamplesize", 16.0);
+        metadata.boolean("stereo", *channels == 2);
+        metadata.number("audiocodecid", 10.0);
+    }
+    for (name, value) in &options.tags {
+        metadata.text(name, value)?;
+    }
+    metadata.text("encoder", "CoreAV")?;
+    fits(metadata.len_with_file_size())?;
+    fits(5 + picture.private.len() as u64)?;
+    if let Some((config, ..)) = &sound {
+        fits(2 + config.len() as u64)?;
+    }
+    for packet in &pictures {
+        fits(5 + u64::from(packet.size))?;
+    }
+    for packet in &blocks {
+        fits(2 + u64::from(packet.size))?;
+    }
+    fits(5)?;
+    let time = |decode: i64| -> Result<u32, ExtractError> {
+        decode
+            .checked_sub(first)
+            .and_then(|t| i32::try_from(t).ok())
+            .and_then(|t| u32::try_from(t).ok())
+            .ok_or_else(|| unsupported("a time past the end of FLV's clock"))
+    };
+    for packet in pictures.iter().chain(&blocks) {
+        time(packet.decode)?;
+        composition(packet)?;
+    }
+
+    let flags = 1 | if sound.is_some() { 4 } else { 0 };
+    out.write_all(&[b'F', b'L', b'V', 1, flags, 0, 0, 0, 9, 0, 0, 0, 0])?;
+    tag(&mut out, SCRIPT, 0, &metadata.finish(size as f64), None)?;
+    let head = [&[KEYFRAME, 0, 0, 0, 0][..], &picture.private].concat();
+    tag(&mut out, VIDEO, 0, &head, None)?;
+    if let Some((config, ..)) = &sound {
+        tag(&mut out, AUDIO, 0, &[&[AAC, 0][..], config].concat(), None)?;
+    }
+    let (mut pictures, mut blocks) = (
+        pictures.iter().copied().peekable(),
+        blocks.iter().copied().peekable(),
+    );
+    loop {
+        let picture = match (pictures.peek(), blocks.peek()) {
+            (None, None) => break,
+            (Some(picture), Some(block)) => picture.decode <= block.decode,
+            (picture, _) => picture.is_some(),
+        };
+        if picture {
+            let (Some(p), Some(video)) = (pictures.next(), &mut replacements.video) else {
+                return Err(overflow());
+            };
+            let kind = if p.key { KEYFRAME } else { INTER_FRAME };
+            let [_, a, b, c] = composition(&p)?.to_be_bytes();
+            let data = Some((&mut video.data as &mut dyn Source, p.offset, p.size));
+            tag(&mut out, VIDEO, time(p.decode)?, &[kind, 1, a, b, c], data)?;
+        } else {
+            let (Some(p), Some(audio)) = (blocks.next(), &mut replacements.audio) else {
+                return Err(overflow());
+            };
+            let data = Some((&mut audio.data as &mut dyn Source, p.offset, p.size));
+            tag(&mut out, AUDIO, time(p.decode)?, &[AAC, 1], data)?;
+        }
+    }
+    tag(&mut out, VIDEO, time(last)?, &[KEYFRAME, 2, 0, 0, 0], None)?;
+    Ok(Summary {
+        bytes_written: size,
+    })
+}
+
+/// Writes one tag: its header, `head`, the bytes of `data`, and its size.
+fn tag<W: Write>(
+    out: &mut W,
+    kind: u8,
+    time: u32,
+    head: &[u8],
+    data: Option<(&mut dyn Source, u64, u32)>,
+) -> Result<(), ExtractError> {
+    let size = u32::try_from(head.len())
+        .ok()
+        .and_then(|n| n.checked_add(data.as_ref().map_or(0, |(_, _, size)| *size)))
+        .ok_or_else(overflow)?;
+    let [_, a, b, c] = size.to_be_bytes();
+    let [high, x, y, z] = time.to_be_bytes();
+    out.write_all(&[kind, a, b, c, x, y, z, high, 0, 0, 0])?;
+    out.write_all(head)?;
+    if let Some((source, mut offset, size)) = data {
+        let mut left = u64::from(size);
+        let mut buffer = [0u8; 65_536];
+        while left > 0 {
+            let count = usize::try_from(left.min(buffer.len() as u64)).map_err(|_| overflow())?;
+            let bytes = buffer.get_mut(..count).ok_or_else(overflow)?;
+            source.read_exact_at(offset, bytes)?;
+            out.write_all(bytes)?;
+            offset += count as u64;
+            left -= count as u64;
+        }
+    }
+    out.write_all(&size.checked_add(11).ok_or_else(overflow)?.to_be_bytes())?;
+    Ok(())
+}
+
+/// The presentation time after the decode time, in the 24 bits it has.
+fn composition(packet: &Packet) -> Result<i32, ExtractError> {
+    packet
+        .presentation
+        .checked_sub(packet.decode)
+        .and_then(|t| i32::try_from(t).ok())
+        .filter(|t| (-0x80_0000..0x80_0000).contains(t))
+        .ok_or_else(|| unsupported("a composition time over 24 bits in FLV"))
+}
+
+/// `ticks` of 1 / `rate` seconds in milliseconds, to the nearest, and away
+/// from zero from the middle.
+fn milliseconds(ticks: i128, rate: i128) -> Result<i64, ExtractError> {
+    let rate = Some(rate).filter(|rate| *rate > 0).ok_or_else(overflow)?;
+    let thousand = ticks.checked_mul(1000).ok_or_else(overflow)?;
+    let nearest = (thousand.abs() + rate / 2) / rate;
+    i64::try_from(nearest * thousand.signum()).map_err(|_| overflow())
+}
+
+fn seconds(end: i64, first: i64) -> Result<f64, ExtractError> {
+    Ok(end.checked_sub(first).ok_or_else(overflow)? as f64 / 1000.0)
+}
+
+/// The `onMetaData` script data: its name and an ECMA array.
+struct Metadata {
+    bytes: Vec<u8>,
+    count: u32,
+}
+
+const ON_METADATA: &[u8] = b"\x02\x00\x0aonMetaData\x08";
+
+impl Metadata {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            count: 0,
+        }
+    }
+
+    fn name(&mut self, name: &str, kind: u8) {
+        self.count += 1;
+        let size = u16::try_from(name.len()).unwrap_or(u16::MAX);
+        self.bytes.extend_from_slice(&size.to_be_bytes());
+        self.bytes.extend_from_slice(name.as_bytes());
+        self.bytes.push(kind);
+    }
+
+    fn number(&mut self, name: &str, value: f64) {
+        self.name(name, 0);
+        self.bytes.extend_from_slice(&value.to_be_bytes());
+    }
+
+    fn boolean(&mut self, name: &str, value: bool) {
+        self.name(name, 1);
+        self.bytes.push(u8::from(value));
+    }
+
+    fn text(&mut self, name: &str, value: &str) -> Result<(), ExtractError> {
+        let size = u16::try_from(value.len()).ok();
+        let Some(size) = size.filter(|_| name.len() <= MAX_TEXT_BYTES) else {
+            return Err(unsupported("a tag over 65,535 bytes in FLV"));
+        };
+        self.name(name, 2);
+        self.bytes.extend_from_slice(&size.to_be_bytes());
+        self.bytes.extend_from_slice(value.as_bytes());
+        Ok(())
+    }
+
+    fn len_with_file_size(&self) -> u64 {
+        let file_size = 2 + "filesize".len() + 1 + 8;
+        (ON_METADATA.len() + 4 + self.bytes.len() + file_size + 3) as u64
+    }
+
+    fn finish(mut self, file_size: f64) -> Vec<u8> {
+        self.number("filesize", file_size);
+        [
+            ON_METADATA,
+            &self.count.to_be_bytes(),
+            &self.bytes,
+            &[0, 0, 9],
+        ]
+        .concat()
+    }
+}
+
+fn entry(bytes: &[u8], audio: bool) -> Result<coreav_mkv::write::Track, ExtractError> {
+    replacement_entry(bytes, audio)
+        .map_err(|_| unsupported("a sample description that FLV cannot carry"))
+}
+
+fn unsupported(reason: &'static str) -> ExtractError {
+    ExtractError::Source(Error::Unsupported { reason })
+}
+
+fn overflow() -> ExtractError {
+    ExtractError::Source(Error::Overflow { offset: 0 })
+}

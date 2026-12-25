@@ -39,6 +39,7 @@ mod boxes;
 mod clip;
 mod copy;
 mod cut;
+pub mod flv_output;
 pub mod hls;
 mod join;
 mod m4a;

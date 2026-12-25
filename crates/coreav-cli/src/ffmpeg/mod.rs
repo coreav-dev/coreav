@@ -232,6 +232,10 @@ pub struct TranscodeJob {
     /// The cover pictures that are not selected, as
     /// `RemuxOptions::left_out_covers` names them; a selected one is copied.
     pub left_out_covers: Vec<u64>,
+    /// FLV output, with these tags of the source.
+    pub flv_tags: Option<Vec<(String, String)>>,
+    /// With `-re`, how long `ffmpeg` takes to read the input.
+    pub pace: Option<std::time::Duration>,
 }
 
 /// Why a clip, a segment or a join of audio selected before its video is
@@ -547,7 +551,7 @@ fn run_command(
 fn encodes_with_video(command: &Command, reports: &[Report]) -> bool {
     if !matches!(
         command.muxer,
-        Muxer::Mp4 | Muxer::Matroska | Muxer::MatroskaAudio
+        Muxer::Mp4 | Muxer::Matroska | Muxer::MatroskaAudio | Muxer::Flv
     ) || matches!(command.demuxer, Some(Demuxer::Concat { .. }))
     {
         return false;
@@ -618,6 +622,9 @@ fn plan_and_write(
     #[cfg(feature = "native-h264-encoder")]
     let native = attempt.and_then(|attempt| attempt.native);
     let io = |e| WriteFailure::Rejected(Failure::io(e));
+    if command.realtime || command.muxer == Muxer::Flv {
+        one_encode(&command)?;
+    }
     if let Some(input) = spooled {
         command.to_mut().stored = Some(args::Stored::new(input).map_err(WriteFailure::from)?);
     }
@@ -737,6 +744,9 @@ fn plan_and_write(
         let report = reports.first().unwrap_or(report);
         plan(&command, report, list.clone())
     })?;
+    if (command.realtime || command.muxer == Muxer::Flv) && !matches!(job, Job::Transcode(_)) {
+        return Err(Refusal::not_native("-re or FLV output without a video encode").into());
+    }
     #[cfg(feature = "native-h264-encoder")]
     if native.is_some() && !matches!(job, Job::Transcode(_)) {
         return Err(Refusal::not_native("native H.264 requires video encoding").into());
@@ -1469,6 +1479,121 @@ fn timecodes(
         .collect()
 }
 
+/// Refuses `-re` and FLV output outside a command that encodes the video of
+/// one file with libx264 into one file.
+fn one_encode(command: &Command) -> Result<(), Refusal> {
+    let encoded = command
+        .codecs
+        .iter()
+        .any(|(_, codec)| *codec == Codec::Libx264);
+    let container = command.muxer == Muxer::Flv
+        || command.realtime && matches!(command.muxer, Muxer::Mp4 | Muxer::Matroska);
+    if !encoded
+        || !container
+        || args::stdin(&command.input)
+        || args::stdout(&command.output)
+        || !command.more_inputs.is_empty()
+        || command.demuxer.is_some()
+        || command.stage != args::Stage::Alone
+    {
+        return Err(Refusal::not_native(
+            "-re or FLV output other than one file encoded with libx264 into one file",
+        ));
+    }
+    Ok(())
+}
+
+/// The tags FLV output of `output` keeps, in the order the pinned `ffmpeg`
+/// writes them. Refuses what the FLV writer or `ffmpeg`'s selection would
+/// treat otherwise.
+fn flv_tags(
+    command: &Command,
+    report: &Report,
+    container: Container,
+    audio: &[(usize, &Stream)],
+    audio_encoder: Option<args::AudioEncoder>,
+) -> Result<Vec<(String, String)>, Refusal> {
+    use coreav_isobmff_write::flv_output::{MAX_TEXT_BYTES, OWN_NAMES};
+    let refuse = |why: &'static str| Err(Refusal::not_native(why));
+    if container != Container::Isobmff {
+        return refuse("FLV output from another source than MP4 or MOV");
+    }
+    if report
+        .streams
+        .iter()
+        .any(|s| s.attached_pic || !matches!(s.kind, StreamKind::Video | StreamKind::Audio))
+        || !report.covers.is_empty()
+    {
+        return refuse("FLV output from a source with other streams than video and audio");
+    }
+    if command.encoding.passthrough || command.noautorotate {
+        return refuse("FLV output with -fps_mode passthrough or -noautorotate");
+    }
+    match (audio, audio_encoder) {
+        ([], None) => {}
+        ([(_, stream)], Some(args::AudioEncoder::Aac)) => {
+            if int(stream, "start_pts") != 0 {
+                return refuse("FLV output with audio that does not start at time 0");
+            }
+            if !(1..=2).contains(&int(stream, "channels")) {
+                return refuse("FLV output with more than two audio channels");
+            }
+        }
+        _ => return refuse("FLV output with audio other than one stream encoded with aac"),
+    }
+    if report.tags_incomplete {
+        return refuse("FLV output from a source whose tags were not all read");
+    }
+    let mut tags = report.format_tags.clone();
+    // ffmpeg removes these one by one, and each time puts the last tag in
+    // the place of the one removed.
+    for dropped in [
+        "creation_time",
+        "company_name",
+        "product_name",
+        "product_version",
+        "encoder",
+    ] {
+        if let Some(at) = tags
+            .iter()
+            .position(|(name, _)| name.eq_ignore_ascii_case(dropped))
+        {
+            tags.swap_remove(at);
+        }
+    }
+    if tags.iter().any(|(name, value)| {
+        OWN_NAMES.iter().any(|own| name.eq_ignore_ascii_case(own))
+            || name.len().max(value.len()) > MAX_TEXT_BYTES
+    }) {
+        return refuse("FLV output from a source with a tag that FLV cannot keep");
+    }
+    Ok(tags)
+}
+
+/// How long `ffmpeg -re` takes to read `output`: until the last packet of the
+/// stream that ends first is due, less the half second it reads at once.
+fn read_time(report: &Report, output: &[(usize, &Stream)]) -> Option<std::time::Duration> {
+    let start = micros(report, "start_time")?;
+    let mut last = Vec::with_capacity(output.len());
+    for (_, stream) in output {
+        let end = entry_micros(&stream.entries, "start_time")?
+            .checked_add(entry_micros(&stream.entries, "duration")?)?;
+        let after = match stream.kind {
+            // The frame itself, and those decoded ahead of it.
+            StreamKind::Video => {
+                let (num, den) = stream.r_frame_rate()?;
+                let frames = 1 + i128::from(int(stream, "has_b_frames"));
+                frames.checked_mul(i128::from(den).checked_mul(1_000_000)?)? / i128::from(num)
+            }
+            _ => 0,
+        };
+        last.push(end.checked_sub(after)?);
+    }
+    let read = last.into_iter().min()?.checked_sub(start)?;
+    let micros = u64::try_from(read.saturating_sub(500_000).max(0)).ok()?;
+    Some(std::time::Duration::from_micros(micros))
+}
+
 /// The job of a command that encodes: one video stream with libx264, the
 /// other selected streams audio, copied, or one audio stream encoded
 /// (`audio`, the selected streams it names and their encoders) or decoded to
@@ -1533,7 +1658,7 @@ fn transcode_job(
                 .to_owned(),
         )));
     }
-    if command.muxer != Muxer::Mp4 && command.muxer.matroska().is_none() {
+    if !matches!(command.muxer, Muxer::Mp4 | Muxer::Flv) && command.muxer.matroska().is_none() {
         return Err(Refusal::not_native(
             "an encoded output other than one MP4 file",
         ));
@@ -1661,6 +1786,25 @@ fn transcode_job(
     if trims || command.frames.limit.is_some() {
         limit_admission(command, container, &others, audio_encoder)?;
     }
+    let flv_tags = (command.muxer == Muxer::Flv)
+        .then(|| {
+            if pcm.is_some() {
+                return Err(Refusal::not_native("FLV output with PCM audio"));
+            }
+            flv_tags(command, report, container, &others, audio_encoder)
+        })
+        .transpose()?;
+    let pace = match command.realtime {
+        false => None,
+        true if trims || command.frames.limit.is_some() => {
+            return Err(Refusal::not_native(
+                "-re with a seek, frame limit or time limit",
+            ));
+        }
+        true => Some(read_time(report, output).ok_or_else(|| {
+            Refusal::not_native("-re with a stream whose length ffprobe does not state")
+        })?),
+    };
     let selected: Vec<usize> = output.iter().map(|(i, _)| *i).collect();
     Ok(Job::Transcode(TranscodeJob {
         video: *video,
@@ -1671,6 +1815,8 @@ fn transcode_job(
             .iter()
             .any(|(i, s)| i == video && int(s, "has_b_frames") > 0),
         left_out_covers: left_out_covers(report, &selected),
+        flv_tags,
+        pace,
     }))
 }
 

@@ -181,6 +181,10 @@ pub struct TranscodeOptions {
     pub native_h264: Option<crate::native_h264::NativeH264>,
     /// Matroska/WebM output instead of the default MP4 output.
     pub matroska_output: Option<coreav_mkv::DocType>,
+    /// FLV output with these tags of the source, instead of the default MP4
+    /// output. Only from an MP4 source without a start or limit, with H.264
+    /// video from an encoder program and no audio or AAC audio.
+    pub flv_output: Option<Vec<(String, String)>>,
     /// The encoder's rate control: CRF 23 by default.
     pub rate: RateControl,
     /// One of x264's presets ([`crate::encoder::PRESETS`]): `medium` by
@@ -263,6 +267,7 @@ impl Default for TranscodeOptions {
             #[cfg(feature = "h264-native")]
             native_h264: None,
             matroska_output: None,
+            flv_output: None,
             rate: RateControl::Crf(23.0),
             preset: "medium".into(),
             scale: None,
@@ -329,6 +334,8 @@ pub struct VideoSummary {
 /// What the MP4 writer wrote.
 #[derive(Clone, Debug)]
 pub enum Remuxed {
+    /// Encoded packets written as FLV.
+    Flv(coreav_isobmff_write::flv_output::Summary),
     /// Encoded and copied packets written as Matroska.
     OutputMatroska(coreav_isobmff_write::mkv_output::OutputSummary),
     /// From an MP4 or MOV source.
@@ -607,6 +614,23 @@ fn execute<S: Source, W: Write>(
         return Err(unsupported("PCM audio beside video in Matroska output"));
     }
     let part = options.start.is_some() || options.limit.is_some();
+    if options.flv_output.is_some() {
+        #[cfg(feature = "h264-native")]
+        let native = options.native_h264.is_some();
+        #[cfg(not(feature = "h264-native"))]
+        let native = false;
+        if part
+            || native
+            || options.matroska_output.is_some()
+            || kind != SourceKind::Mp4
+            || !matches!(mode, VideoMode::H264)
+            || !matches!(options.audio, AudioMode::None | AudioMode::Aac(_))
+        {
+            return Err(unsupported(
+                "FLV output other than a whole MP4 source with H.264 video from an encoder program and no audio or AAC audio",
+            ));
+        }
+    }
     let start = options
         .start
         .unwrap_or(OutputStart::Output(Rational::from_int(0)));
@@ -652,6 +676,21 @@ fn execute<S: Source, W: Write>(
         // The packets' times would not be the sample tables' the writer
         // keeps.
         return Err(unsupported(format!("the video stream has {warning}")));
+    }
+    let flv_rate = match &options.flv_output {
+        None => None,
+        Some(_) => Some(
+            options
+                .frame_rates
+                .iter()
+                .find_map(|(index, rate)| (*index == video.stream_index).then_some(*rate))
+                .ok_or_else(|| unsupported("FLV output of a video without a known frame rate"))?,
+        ),
+    };
+    if options.flv_output.is_some() && !starts_with_a_whole_frame(&video) {
+        return Err(unsupported(
+            "FLV output of a video whose edit list does not start with a whole frame at time 0",
+        ));
     }
     let mut video_end = None;
     let mut first = 0;
@@ -994,7 +1033,37 @@ fn execute<S: Source, W: Write>(
                 .collect(),
         ),
     };
-    let remux = if let Some(doc_type) = options.matroska_output {
+    let remux = if let (Some(tags), Some(rate)) = (&options.flv_output, flv_rate) {
+        let summary = coreav_isobmff_write::flv_output::write_output(
+            &coreav_isobmff_write::flv_output::Options {
+                time_base: video.time_base,
+                frame_rate: (rate.num, rate.den),
+                video_bit_rate: match options.rate {
+                    RateControl::Bitrate(kbps) => u64::from(kbps) * 1000,
+                    _ => 0,
+                },
+                audio_bit_rate: match (&options.audio, &audio) {
+                    (AudioMode::Aac(aac), Some(encoded)) => crate::aac::encoder_bit_rate(
+                        aac.bitrate,
+                        encoded.timescale,
+                        encoded.summary.channels,
+                    ),
+                    _ => 0,
+                },
+                tags: tags.clone(),
+            },
+            &options.isobmff_limits,
+            replacements,
+            out,
+        )
+        .map_err(|error| match error {
+            coreav_isobmff_write::ExtractError::Source(coreav_isobmff::Error::Unsupported {
+                reason,
+            }) => unsupported(reason),
+            error => Error::Remux(error),
+        })?;
+        Remuxed::Flv(summary)
+    } else if let Some(doc_type) = options.matroska_output {
         let output_options = coreav_isobmff_write::mkv_output::OutputOptions {
             matroska_source: kind == SourceKind::Matroska,
             doc_type,
@@ -1191,6 +1260,25 @@ fn frame_time(last: Option<(i64, i64)>, pts: i64, limit: Option<i64>) -> Option<
             .checked_add(1)
             .filter(|time| limit.is_none_or(|limit| *time < limit)),
     }
+}
+
+/// Whether the presented frames' times are their composition times counted
+/// from the first one's. FLV has no edit list to say otherwise.
+fn starts_with_a_whole_frame(video: &VideoStream) -> bool {
+    let presented = || video.packets.iter().filter(|p| p.presented);
+    let Some(first) = presented().map(|p| p.pts).min() else {
+        return false;
+    };
+    presented().all(|p| {
+        p.time.is_some_and(|time| {
+            let ticks = i128::from(p.pts) - i128::from(first);
+            let left = i128::from(time.num).checked_mul(i128::from(video.time_base.den));
+            let right = ticks
+                .checked_mul(i128::from(video.time_base.num))
+                .and_then(|n| n.checked_mul(i128::from(time.den)));
+            left.is_some() && left == right
+        })
+    })
 }
 
 impl Presented {
