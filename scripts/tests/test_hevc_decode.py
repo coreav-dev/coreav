@@ -47,6 +47,16 @@ class CompleteDecode(unittest.TestCase):
         for depth in (8, 10):
             runner.validate(**self.fixture(depth))
 
+    def test_picture_memory_covers_its_samples_at_both_depths(self):
+        for depth, picture_bytes in [(8, 384), (10, 768)]:
+            with self.subTest(depth=depth):
+                fixture = self.fixture(depth)
+                fixture['pictures'][0]['stats']['memory_bytes'] = picture_bytes
+                runner.validate(**fixture)
+                fixture['pictures'][0]['stats']['memory_bytes'] = picture_bytes - 1
+                with self.assertRaisesRegex(ValueError, 'native_live_picture_memory'):
+                    runner.validate(**fixture)
+
     def test_output_order_pixels_packing_and_geometry_cannot_be_relaxed(self):
         for key, value in [('picture_index', False), ('picture_index', 1), ('poc', 1),
                            ('timestamp', 0), ('coded_width', 32), ('width', 8),
