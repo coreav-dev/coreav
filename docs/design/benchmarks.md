@@ -111,9 +111,10 @@ The guard is the `bench-guard` job of `.github/workflows/ci.yml`, run by
   `target/dist/coreav` and `target/decoder/dist/coreav`, where the head's
   and `main`'s are, because a program's counts depend on the path it starts
   from. One commit built twice and counted from two paths differed by more
-  than 0.1% in 28 of 56 cases (`extract-subtitles` by 2.5%); from one path,
-  in 3, by at most 0.27%. The head's binaries are set aside for that count,
-  then put back and checked against their SHA-256 before any later step.
+  than 0.1% in 30 of 56 cases (`extract-subtitles` by 2.6%); from one path,
+  in 3, by at most 0.28%. The head's binaries are set aside for that count,
+  then put back and checked against their SHA-256; if they do not match, the
+  job fails and no later step runs the head's.
   Rejected: counting both sides at a new path, which would move `main`'s
   counts away from the stored baseline.
 - **Cases that need a decoder** (`thumbnail`, `transcode`): the shipped build has no

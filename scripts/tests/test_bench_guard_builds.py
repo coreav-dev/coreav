@@ -14,6 +14,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 STEP = "- name: Build the base commit's binaries and the head's"
 COUNT_BASE = "- name: Count the base commit's instructions (pull requests and merge groups)"
 COUNT_HEAD = "- name: Count instructions"
+ATTRIBUTE = "- name: Attribute a startup regression"
 
 CARGO = r"""#!/bin/bash
 target=target; profile=; features=; json=0
@@ -57,6 +58,8 @@ if os.environ.get("STUB_DAMAGE"):
     pathlib.Path(os.environ["STUB_DAMAGE"]).write_text("damaged\n")
 if os.environ.get("STUB_REMOVE"):
     pathlib.Path(os.environ["STUB_REMOVE"]).unlink()
+if os.environ.get("STUB_LOCK"):
+    pathlib.Path(os.environ["STUB_LOCK"]).chmod(0o555)
 sys.exit(int(os.environ.get("STUB_EXIT", "0")))
 """
 
@@ -211,11 +214,32 @@ class CountSteps(unittest.TestCase):
                        "GITHUB_STEP_SUMMARY": str(self.work / "summary"), "BASE": "HEAD",
                        "STUB_COUNTS": str(self.work / "counts"), "AGAINST": "base.json", "LIMIT": "",
                        "DECODER": f"--decoder-coreav {self.repo}/target/decoder/dist/coreav", **env}
+        environment["GITHUB_ENV"] = str(self.work / "github-env")
         environment.pop("BASE_DECODER", None)
+        environment.pop("HEAD_RESTORED", None)
         if base_decoder:
             environment["BASE_DECODER"] = f"--decoder-coreav {self.temp}/coreav-base-decoder"
         return subprocess.run(["bash", "-e", "-c", step_script(step)], cwd=self.repo, env=environment,
                               capture_output=True, text=True, timeout=60)
+
+    def attributed(self):
+        """What the step after a failure runs, with what the count exported."""
+        stubs, ran = self.work / "stubs", self.work / "ran"
+        stubs.mkdir(exist_ok=True)
+        (stubs / "valgrind").write_text('#!/bin/bash\ncat "$3" >> "$STUB_RAN"\n')
+        (stubs / "callgrind_annotate").write_text("#!/bin/bash\n")
+        for path in (*stubs.iterdir(), self.temp / "coreav-base", self.shipped):
+            if path.exists():
+                path.chmod(0o755)
+        ran.write_text("")
+        exported = self.work / "github-env"
+        exported = dict(line.split("=", 1) for line in exported.read_text().splitlines()) if exported.exists() else {}
+        environment = {k: v for k, v in os.environ.items() if k != "HEAD_RESTORED"}
+        environment |= {"PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}", "RUNNER_TEMP": str(self.temp),
+                        "STUB_RAN": str(ran), **exported}
+        subprocess.run(["bash", "-e", "-c", step_script(ATTRIBUTE)], cwd=self.repo, env=environment,
+                       check=True, capture_output=True, timeout=60)
+        return ran.read_text().splitlines()
 
     def counted(self):
         log = self.work / "counts"
@@ -242,6 +266,7 @@ class CountSteps(unittest.TestCase):
         result = self.count(COUNT_BASE, STUB_EXIT="3")
         self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
         self.assert_head_is_back()
+        self.assertEqual(self.attributed(), ["base", "head target/dist/coreav"])
 
     def test_a_missing_base_binary_fails_the_step_before_anything_is_counted(self):
         for name in ("coreav-base", "coreav-base-decoder"):
@@ -260,13 +285,22 @@ class CountSteps(unittest.TestCase):
                 result = self.count(COUNT_BASE, STUB_DAMAGE=path)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(f"{path.removesuffix('.head')}: FAILED", result.stdout)
-                self.assertFalse(self.shipped.exists() or self.decoder.exists())
+                self.assertEqual(self.attributed(), ["base"])
 
     def test_a_head_binary_that_cannot_be_put_back_fails_the_step(self):
         result = self.count(COUNT_BASE, STUB_REMOVE="target/dist/coreav.head")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("target/decoder/dist/coreav: OK", result.stdout)
-        self.assertFalse(self.shipped.exists() or self.decoder.exists())
+        self.assertEqual(self.attributed(), ["base"])
+
+    @unittest.skipIf(os.geteuid() == 0, "root writes to a read-only directory")
+    def test_a_base_binary_that_cannot_be_removed_is_never_run_as_the_head_s(self):
+        self.addCleanup(self.shipped.parent.chmod, 0o755)
+        result = self.count(COUNT_BASE, STUB_LOCK="target/dist")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.shipped.read_text(), "base\n")
+        self.assertIn("target/decoder/dist/coreav: OK", result.stdout)
+        self.assertEqual(self.attributed(), ["base"])
 
     def test_a_missing_head_binary_fails_the_step_before_anything_is_counted(self):
         self.shipped.unlink()
