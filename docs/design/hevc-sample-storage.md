@@ -16,7 +16,7 @@ The sequence parameter set gives one bit depth for luma and chroma, 8 or 10. A p
 |---|---|
 | `Frame` | the picture being decoded, and the scratch block of explicit weighted prediction |
 | `RetainedPicture` | reference and output pictures, spare buffers, and pictures published row by row |
-| `raster::Window` | the lines kept between tree block rows |
+| `raster::Window` | the lines kept between tree block rows, in one buffer set with one type |
 | `parallel::Band` | the samples a wavefront row hands to the picture |
 
 The working lines of sample adaptive offset live only inside one filtering call, so they are generic over the sample type and need no enum.
@@ -64,14 +64,14 @@ A new sequence parameter set takes effect only at a picture that starts a coded 
 - **References.** `inter::predict` already refuses a reference whose size or depth differs from the current picture. This check stays, and it comes before any sample is read. Placeholder pictures for missing references are not predicted from, as today.
 - **Pictures waiting for output.** `Dpb::prior_output` outputs or drops every earlier picture before the first picture of the new sequence is allocated, so the reference buffer never holds both kinds. Frames already handed to the caller are packed copies, whose layout does not change.
 - **Spare picture.** A released picture lends its buffers only to a picture of the same size. Now the storage must match too. Otherwise the spare is freed before the new picture is allocated, as already happens when the size changes. A spare is never reinterpreted as the other type.
-- **Worker frames.** The worker cache already compares the bit depth and drops its frames when it differs.
+- **Worker frames.** A worker's frame takes its sample type from the picture it helps to decode, not from the bit depth, so the two cannot disagree. The worker cache compares the type with the other sizes and drops its frames when it differs.
 - **Row publication.** Row admission already settles the running jobs and computes its plan again when a new parameter set becomes active. The plan uses the sample size of that parameter set. Output space reserved under the earlier plan counts packed frame bytes, which do not change.
 
 ## Memory
 
 All accounting goes through the owner's sample size instead of `size_of::<u16>()`: `sample_bytes`, `continuation_capacity`, `qualify_capacities` in both modules, the band estimate of the loop filter, and the row allowance and job estimate of the scheduler. The picture samples of 8-bit video then take half the memory. The state of each block, 16 bytes for every 4x4 block, does not change.
 
-The tag of `Planes` adds 8 bytes to `Frame` and to `RetainedPicture`. Removing `Scratch::output` takes 24 bytes from `Frame` and 2048 bytes from its heap. Neither the fixed allowance of a decoder session nor the reported peak may grow at either depth. Both are compared with the base commit.
+The tag of `Planes` adds 8 bytes to `Frame` and to `RetainedPicture`. A finished picture never grows its block state, so `RetainedPicture` holds it as a boxed slice, which takes 8 bytes back. Removing `Scratch::output` takes 24 bytes from `Frame` and 2048 bytes from its heap. The fixed allowance of a decoder session falls from 634,224 to 634,208 bytes. The reported peak may not grow at either depth. Both are compared with the base commit.
 
 Memory limits keep their meaning. An 8-bit stream that failed at a tight limit can now succeed, and a limit can now allow more overlap between pictures. Neither changes the decoded samples.
 
@@ -95,7 +95,7 @@ The proof for each site stays the same, because it counts samples: an access cov
 
 ## Verification
 
-- **Kernels.** Each scalar and AVX2 kernel runs on the same 8-bit block stored both ways and must give the same samples, padding and errors. The existing comparisons with the literal reference then cover both types. The existing fuzz targets make the same comparison, so no target is added.
+- **Kernels.** Each scalar and AVX2 kernel runs on the same 8-bit block stored both ways and must give the same samples, padding and errors. The existing comparisons with the literal reference then cover both types. The existing fuzz targets make the same comparison, so no target is added. Small helpers without a type parameter are marked `#[inline]`: the generic kernels are compiled in the decoder crate, and without link-time optimization such helpers would otherwise stay calls into the kernel crate.
 - **Bounds.** The exact-extent and inaccessible-page tests run for `u8` and `u16`.
 - **Decoder.** A test-only switch stores 8-bit video in 16 bits. Generated streams with tiles, wavefronts, weighted prediction, PCM and lossless blocks are decoded both ways, and pictures, errors, counters and block state must match, at one and several threads.
 - **Depth changes.** A generated stream changes from 8 to 10 bits and back, with pictures waiting for output at each change, a spare picture of the other storage, and row publication on and off. Its output must equal that of its parts decoded alone.
