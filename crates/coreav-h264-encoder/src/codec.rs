@@ -3257,11 +3257,12 @@ mod tests {
             assert!(units >= 10);
             INTRA_PAIRS.with(|count| count.get())
         };
-        let cases: [(u32, Level, usize); 5] = [
-            (250, |t| t * 4, 70),
-            (250, |t| 32 + t % 2 * 16, 85),
-            (250, |t| 16 + t / 2 * 6, 57),
-            (250, |t| 20 + t + usize::from(t % 4 == 0) * 16, 91),
+        let cases: [(u32, Level, usize); 6] = [
+            (250, |t| t * 4, 132),
+            (250, |t| 32 + t % 2 * 16, 115),
+            (250, |t| 16 + t / 2 * 6, 93),
+            (250, |t| 20 + t + usize::from(t % 4 == 0) * 16, 124),
+            (250, |t| 16 + t / 3 + usize::from(t % 2 == 0) * 16, 165),
             (2, |t| t * 4, 805),
         ];
         assert_eq!(tried(250, |_| 32), 0);

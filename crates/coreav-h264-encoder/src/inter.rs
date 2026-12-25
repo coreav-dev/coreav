@@ -4596,6 +4596,8 @@ mod tests {
             ..search
         };
         let weight = t::absolute_rate_weight(10).unwrap();
+        let probing = search.probing(part, Mv::default()).unwrap();
+        assert_eq!(probing.weight, 3 * weight);
         assert_eq!(
             search.motion_cost(rate).unwrap(),
             satd_rate(3 * weight, rate)
