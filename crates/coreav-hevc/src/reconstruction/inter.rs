@@ -1146,6 +1146,15 @@ fn predict_samples<S: Stored>(
     parameters: Option<&Weights>,
 ) -> Result<bool> {
     let mut weighted = false;
+    for component in 1..3 {
+        let block = ComponentBlock::new(walker.frame, pu, component);
+        for source in sources.into_iter().flatten() {
+            block.read::<S, _>(source, |config, reference| {
+                kernels::prefetch_inter(config, reference, [block.width, block.height]);
+                Ok(())
+            })?;
+        }
+    }
     for component in 0..3 {
         let block = ComponentBlock::new(walker.frame, pu, component);
         let Some(parameters) = parameters else {

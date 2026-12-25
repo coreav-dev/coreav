@@ -67,7 +67,7 @@ pub use inter::InterSupport;
 pub use inter::{
     FirstPredictor, InterPrediction, MotionVector, PredictionWeight, RefPlane, interpolate_inter,
     interpolate_inter_with_rows, predict_bi, predict_inter_first, predict_inter_second,
-    predict_inter_uni, predict_uni, weight_bi, weight_uni,
+    predict_inter_uni, predict_uni, prefetch_inter, weight_bi, weight_uni,
 };
 #[cfg(all(feature = "native-hevc", feature = "test-support"))]
 #[doc(hidden)]

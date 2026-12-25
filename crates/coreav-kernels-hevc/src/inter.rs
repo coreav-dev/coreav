@@ -447,6 +447,28 @@ fn interpolate_then_round<S: Sample>(
     )
 }
 
+/// Asks for the cache lines of a block that a later call interpolates.
+pub fn prefetch_inter<S: Sample>(
+    config: InterPrediction,
+    reference: RefPlane<'_, S>,
+    [width, height]: [usize; 2],
+) {
+    #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
+    if let Some(vector) = crate::simd::Avx2::detect() {
+        let Ok(support) = config.support(reference.width, reference.height, width, height) else {
+            return;
+        };
+        let [x, y] = support.first;
+        let [right, bottom] = support.last;
+        let data = reference.data.get(y * reference.stride + x..);
+        if let Some(Ok(source)) = data.map(|data| {
+            crate::simd::Source::new(data, reference.stride, right - x + 1, bottom - y + 1)
+        }) {
+            vector.prefetch(source);
+        }
+    }
+}
+
 enum Target<'a, S> {
     Predictor(RectMut<'a, i32>),
     Samples(RectMut<'a, S>, &'a mut [i32]),
