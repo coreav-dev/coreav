@@ -554,6 +554,21 @@ class PinnedOracle(unittest.TestCase):
             if packet[1] & 64 and pid(packet) == 256 and packet[at + 7] >> 6 == 3:
                 packet[at + 18] ^= 14
 
+        def tables_once(packets):
+            kept, seen = [], set()
+            for packet in packets:
+                if pid(packet) not in (0, 0x1000) or pid(packet) not in seen:
+                    kept.append(packet)
+                seen.add(pid(packet))
+            return kept
+
+        def last_checksum(table):
+            def edited(packets):
+                packet = [p for p in packets if pid(p) == table][-1]
+                packet[8 + ((packet[6] & 15) << 8 | packet[7]) - 1] ^= 1
+                return packets
+            return edited
+
         def program(change):
             def changed(packet):
                 if pid(packet) != 0x1000:
@@ -592,6 +607,7 @@ class PinnedOracle(unittest.TestCase):
             'transport clock interval': [rare_clock],
             'transport arrival': [clock(other_hour), moved(False), moved(True)],
             'transport packets': [each(decode_times)],
+            'transport program tables': [tables_once, last_checksum(0), last_checksum(0x1000)],
             'transport streams or tags': [program(language), program(clock_pid)],
             'random access marks': [each(no_marks), each(every_mark)],
         }

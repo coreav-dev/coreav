@@ -1,4 +1,5 @@
 """What an MPEG transport stream states beside its decoded output (ITU-T H.222.0)."""
+import functools
 import json
 
 import decoded_output
@@ -6,6 +7,8 @@ import decoded_output
 PACKET = 188
 # 100 ms between two clocks (2.7.2), and one second from the arrival of data to its decode time (2.4.2.6).
 INTERVAL, DELAY = 9_000, 90_000
+# 0.5 s between two program tables (ETSI TR 101 290, 5.2.1).
+TABLES = 45_000
 
 
 def listing(path, ffprobe, env):
@@ -26,6 +29,40 @@ def listing(path, ffprobe, env):
 
 def ticks(field):
     return (field[0] >> 1 & 7) << 30 | field[1] << 22 | field[2] >> 1 << 15 | field[3] << 7 | field[4] >> 1
+
+
+@functools.lru_cache
+def checked(payload):
+    """Whether the checksum of the table section that starts in `payload` is right (Annex A)."""
+    section = payload[1 + payload[0]:]
+    section = section[:3 + (int.from_bytes(section[1:3], 'big') & 0xfff)]
+    crc = 0xffffffff
+    for byte in section:
+        crc ^= byte << 24
+        for _ in range(8):
+            crc = (crc << 1 ^ (0x04c11db7 if crc >> 31 else 0)) & 0xffffffff
+    return crc == 0
+
+
+def tables(path, program_map):
+    """The longest time by the clock without a program association or map table, or `None` if one is missing
+    or has a wrong checksum."""
+    data = path.read_bytes()
+    clocks, seen = [], {0: [], program_map: []}
+    for at in range(0, len(data), PACKET):
+        packet = data[at:at + PACKET]
+        pid, control = (packet[1] & 31) << 8 | packet[2], packet[3] >> 4 & 3
+        adapted = packet[4] if control & 2 else 0
+        if adapted and packet[5] & 16:
+            clocks.append(int.from_bytes(packet[6:10], 'big') << 1 | packet[10] >> 7)
+        if pid in seen and control & 1 and packet[1] & 64:
+            if not checked(packet[5 + adapted if control & 2 else 4:]):
+                return None
+            seen[pid].append(max(len(clocks) - 1, 0))
+    if not clocks or not all(seen.values()):
+        return None
+    times = [[clocks[0], *(clocks[index] for index in found), clocks[-1]] for found in seen.values()]
+    return max(b - a for found in times for a, b in zip(found, found[1:]))
 
 
 def clocked(path, program):
@@ -90,6 +127,12 @@ def compare(mine, reference, ffprobe, env):
         return 'failed', 'transport arrival'
     if set(marks) != set(expected[5]):
         return 'failed', 'transport streams or tags'
+    program_map = theirs[1][0]['pmt_pid']
+    stated, wanted = tables(mine, program_map), tables(reference, program_map)
+    if wanted is None:
+        return 'unverified', 'reference program tables'
+    if stated is None or stated > max(TABLES, wanted):
+        return 'failed', 'transport program tables'
     video = {int(s['id'], 16) for s in theirs[0] if s['codec_name'] == 'h264'}
     for pid, found in marks.items():
         wanted = expected[5][pid]
