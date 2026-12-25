@@ -94,6 +94,15 @@ impl CapacityProbe {
         }
     }
 
+    /// Checks the samples of a picture of this bit depth.
+    pub(crate) fn check_samples(&mut self, bit_depth: u32, count: usize) -> bool {
+        if crate::reconstruction::storage::sample_size(bit_depth) == 1 {
+            self.check::<u8>(count)
+        } else {
+            self.check::<u16>(count)
+        }
+    }
+
     pub fn check<T>(&mut self, count: usize) -> bool {
         #[cfg(test)]
         if FORCE_CAPACITY_MISMATCH.get() {

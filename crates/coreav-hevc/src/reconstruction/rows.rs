@@ -1,4 +1,4 @@
-use super::{Cell, Frame, Motion, ReferenceState, RetainedPicture};
+use super::{Cell, Frame, Motion, ReferenceState, RetainedPicture, Storage, Stored, raster};
 use crate::{Error, PictureInfo, Result, dpb::ReferenceIdentity};
 use std::sync::RwLockReadGuard;
 
@@ -79,7 +79,7 @@ impl<'a> ReferenceRead<'a> {
         }
     }
 
-    pub(crate) fn plane(&self) -> Result<coreav_kernels_hevc::RefPlane<'_>> {
+    pub(super) fn plane<S: Stored>(&self) -> Result<coreav_kernels_hevc::RefPlane<'_, S>> {
         let ReadSupport::Samples {
             component,
             last_row,
@@ -99,8 +99,7 @@ impl<'a> ReferenceRead<'a> {
             .checked_add(1)
             .filter(|rows| *rows <= height)
             .ok_or(Error::InvalidData("inter_reference_rows"))?;
-        picture
-            .planes
+        S::get(&picture.planes)?
             .get(component)
             .ok_or(Error::InvalidData("inter_reference_plane"))?
             .reference(width, height, rows)
@@ -129,7 +128,7 @@ impl<'a> ReferenceRead<'a> {
 #[derive(Clone, Copy)]
 pub(super) struct SampleRows<'a> {
     pub(super) origin: usize,
-    pub(super) above: Option<&'a [Vec<u16>; 3]>,
+    pub(super) above: Option<&'a Storage<raster::Lines>>,
     pub(super) above_y: usize,
 }
 
@@ -181,19 +180,20 @@ impl<'a> SampleRows<'a> {
     /// Returns the samples of row `y` from column `x` on, and those of the rows below it in
     /// the same storage.
     #[inline]
-    pub(super) fn samples(
+    pub(super) fn samples<S: Stored>(
         self,
-        planes: &'a [Vec<u16>; 3],
+        planes: &'a [Vec<S>; 3],
         component: usize,
         width: usize,
         x: usize,
         y: usize,
-    ) -> Result<&'a [u16]> {
+    ) -> Result<&'a [S]> {
         let offset = self.offset(component, width)?;
         let scale = if component == 0 { 1 } else { 2 };
         if let Some(above) = self.above {
             if y.checked_add(1) == Some(self.above_y / scale) {
-                return above
+                return S::get(above)?
+                    .intra
                     .get(component)
                     .and_then(|plane| plane.get(x..))
                     .ok_or(Error::InvalidData("row_intra_border"));
@@ -234,7 +234,7 @@ mod tests {
             Err(Error::InvalidData("inter_collocated_position"))
         ));
         assert!(matches!(
-            motion.plane(),
+            motion.plane::<u8>(),
             Err(Error::Internal("reference_read_kind"))
         ));
         let samples = ReferenceRead::new(
@@ -248,7 +248,7 @@ mod tests {
             samples.motion(0, 0),
             Err(Error::Internal("reference_read_kind"))
         ));
-        let plane = samples.plane()?;
+        let plane = samples.plane::<u8>()?;
         let mut output = [0; 16];
         let config = coreav_kernels_hevc::InterPrediction {
             depth: coreav_kernels_hevc::BitDepth::new(8)?,
@@ -278,7 +278,7 @@ mod tests {
                     last_row: usize::MAX
                 }
             )
-            .plane()
+            .plane::<u8>()
             .is_err()
         );
         Ok(())

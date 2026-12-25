@@ -8,7 +8,12 @@ fn profile(writer: &mut Writer, rows: u32) {
     writer.u(4, 0);
     writer.u(32, 0);
     writer.u(12, 0);
-    writer.u(8, if rows <= 256 { 120 } else { 150 });
+    let level = match rows {
+        ..=256 => 120,
+        257..=832 => 150,
+        _ => 186,
+    };
+    writer.u(8, level);
 }
 
 pub(super) fn stream(predicted: bool) -> Result<Vec<Vec<u8>>> {
@@ -72,7 +77,7 @@ pub(super) fn stream_tiles(
     dpb: u32,
     tiles: Option<Tiles>,
 ) -> Result<Vec<Vec<u8>>> {
-    assert!((1..=832).contains(&rows));
+    assert!((1..=1024).contains(&rows));
     assert!(tiles.is_none_or(|tiles| (2..=rows.min(44)).contains(&tiles.rows)));
     assert!(tiles.is_none_or(|tiles| !(predicted && tiles.dependent)));
     assert!((1..=16).contains(&dpb));

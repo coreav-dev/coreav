@@ -1,5 +1,5 @@
-use super::Avx2;
-use crate::{BitDepth, EdgeAxis, EdgeSegment, Error, filter::check_run};
+use super::{Avx2, load, store};
+use crate::{BitDepth, EdgeAxis, EdgeSegment, Error, Sample, filter::check_run};
 use core::arch::x86_64::*;
 
 #[test]
@@ -11,7 +11,7 @@ fn detected_vector_deblocking_matches_scalar() -> Result<(), Error> {
     };
     let depth = BitDepth::new(8)?;
     let edge = [
-        [100, 100, 100, 100, 104, 104, 104, 104],
+        [100u16, 100, 100, 100, 104, 104, 104, 104],
         [103, 103, 103, 103, 108, 108, 108, 108],
         [98, 98, 98, 98, 107, 107, 107, 107],
         [105, 105, 105, 105, 113, 113, 113, 113],
@@ -40,10 +40,10 @@ fn detected_vector_deblocking_matches_scalar() -> Result<(), Error> {
 }
 
 impl Avx2 {
-    pub(crate) fn deblock_luma(
+    pub(crate) fn deblock_luma<S: Sample>(
         self,
         depth: BitDepth,
-        samples: &mut [u16],
+        samples: &mut [S],
         stride: usize,
         axis: EdgeAxis,
         segments: &[EdgeSegment],
@@ -51,15 +51,15 @@ impl Avx2 {
         check_run(samples.len(), stride, axis, 8, segments.len())?;
         let samples = samples.as_mut_ptr();
         match axis {
-            EdgeAxis::Vertical => unsafe { luma::<true>(depth, samples, stride, segments) },
-            EdgeAxis::Horizontal => unsafe { luma::<false>(depth, samples, stride, segments) },
+            EdgeAxis::Vertical => unsafe { luma::<S, true>(depth, samples, stride, segments) },
+            EdgeAxis::Horizontal => unsafe { luma::<S, false>(depth, samples, stride, segments) },
         }
     }
 
-    pub(crate) fn deblock_chroma(
+    pub(crate) fn deblock_chroma<S: Sample>(
         self,
         depth: BitDepth,
-        samples: &mut [u16],
+        samples: &mut [S],
         stride: usize,
         axis: EdgeAxis,
         segments: &[EdgeSegment],
@@ -67,8 +67,8 @@ impl Avx2 {
         check_run(samples.len(), stride, axis, 4, segments.len())?;
         let samples = samples.as_mut_ptr();
         match axis {
-            EdgeAxis::Vertical => unsafe { chroma::<true>(depth, samples, stride, segments) },
-            EdgeAxis::Horizontal => unsafe { chroma::<false>(depth, samples, stride, segments) },
+            EdgeAxis::Vertical => unsafe { chroma::<S, true>(depth, samples, stride, segments) },
+            EdgeAxis::Horizontal => unsafe { chroma::<S, false>(depth, samples, stride, segments) },
         }
     }
 }
@@ -141,48 +141,51 @@ fn around(value: __m256i, center: __m256i, radius: __m256i) -> __m256i {
 
 /// Reads one line of both segments: eight samples each, or only the first segment's.
 #[target_feature(enable = "avx2")]
-unsafe fn load_line(source: *const u16, both: bool) -> __m256i {
+unsafe fn load_line<S: Sample>(source: *const S, both: bool) -> __m256i {
     if both {
-        unsafe { _mm256_loadu_si256(source.cast()) }
+        unsafe { load::<S, 16>(source) }
     } else {
-        _mm256_zextsi128_si256(unsafe { _mm_loadu_si128(source.cast()) })
+        _mm256_zextsi128_si256(_mm256_castsi256_si128(unsafe { load::<S, 8>(source) }))
     }
 }
 
 #[target_feature(enable = "avx2")]
-unsafe fn store_line(output: *mut u16, both: bool, value: __m256i) {
+unsafe fn store_line<S: Sample>(output: *mut S, both: bool, value: __m256i) {
     if both {
-        unsafe { _mm256_storeu_si256(output.cast(), value) }
+        unsafe { store::<S, 16>(output, value) }
     } else {
-        unsafe { _mm_storeu_si128(output.cast(), _mm256_castsi256_si128(value)) }
+        unsafe { store::<S, 8>(output, value) }
     }
 }
 
 /// Reads the P and Q rows at one distance from a horizontal boundary into folded lanes.
 #[target_feature(enable = "avx2")]
-unsafe fn load_sides(p: *const u16, q: *const u16, both: bool) -> __m256i {
+unsafe fn load_sides<S: Sample>(p: *const S, q: *const S, both: bool) -> __m256i {
     let [p, q] = [p, q].map(|row| {
-        if both {
-            unsafe { _mm_loadu_si128(row.cast()) }
+        _mm256_castsi256_si128(if both {
+            unsafe { load::<S, 8>(row) }
         } else {
-            unsafe { _mm_loadl_epi64(row.cast()) }
-        }
+            unsafe { load::<S, 4>(row) }
+        })
     });
     _mm256_permute4x64_epi64::<0xd8>(_mm256_set_m128i(q, p))
 }
 
 #[target_feature(enable = "avx2")]
-unsafe fn store_sides(p: *mut u16, q: *mut u16, both: bool, value: __m256i) {
+unsafe fn store_sides<S: Sample>(p: *mut S, q: *mut S, both: bool, value: __m256i) {
     let rows = _mm256_permute4x64_epi64::<0xd8>(value);
     let sides = [
-        (p, _mm256_castsi256_si128(rows)),
-        (q, _mm256_extracti128_si256::<1>(rows)),
+        (p, rows),
+        (
+            q,
+            _mm256_castsi128_si256(_mm256_extracti128_si256::<1>(rows)),
+        ),
     ];
     for (row, value) in sides {
         if both {
-            unsafe { _mm_storeu_si128(row.cast(), value) };
+            unsafe { store::<S, 8>(row, value) };
         } else {
-            unsafe { _mm_storel_epi64(row.cast(), value) };
+            unsafe { store::<S, 4>(row, value) };
         }
     }
 }
@@ -213,9 +216,9 @@ fn rejects<const N: usize>(samples: [__m256i; N], active: __m256i, maximum: __m2
 }
 
 #[target_feature(enable = "avx2")]
-unsafe fn luma<const VERTICAL: bool>(
+unsafe fn luma<S: Sample, const VERTICAL: bool>(
     depth: BitDepth,
-    samples: *mut u16,
+    samples: *mut S,
     stride: usize,
     segments: &[EdgeSegment],
 ) -> Result<[u64; 3], Error> {
@@ -410,9 +413,9 @@ fn luma_lanes(
 }
 
 #[target_feature(enable = "avx2")]
-unsafe fn chroma<const VERTICAL: bool>(
+unsafe fn chroma<S: Sample, const VERTICAL: bool>(
     depth: BitDepth,
-    samples: *mut u16,
+    samples: *mut S,
     stride: usize,
     segments: &[EdgeSegment],
 ) -> Result<u64, Error> {
@@ -427,13 +430,13 @@ unsafe fn chroma<const VERTICAL: bool>(
         let [far, center] = if VERTICAL {
             let rows: [__m256i; 4] = core::array::from_fn(|line| {
                 let row = unsafe { at.add(line * stride) };
-                let first = unsafe { _mm_loadl_epi64(row.cast()) };
+                let first = unsafe { load::<S, 4>(row) };
                 let second = if pair.both {
-                    unsafe { _mm_loadl_epi64(row.add(8).cast()) }
+                    _mm256_castsi256_si128(unsafe { load::<S, 4>(row.add(8)) })
                 } else {
                     _mm_setzero_si128()
                 };
-                _mm256_set_m128i(second, first)
+                _mm256_inserti128_si256::<1>(first, second)
             });
             let a = _mm256_unpacklo_epi16(rows[0], rows[1]);
             let b = _mm256_unpacklo_epi16(rows[2], rows[3]);
@@ -475,10 +478,11 @@ unsafe fn chroma<const VERTICAL: bool>(
             let rows = [first, swap(first), last, swap(last)];
             for (line, row) in rows.into_iter().enumerate() {
                 let output = unsafe { at.add(line * stride) };
-                unsafe { _mm_storel_epi64(output.cast(), _mm256_castsi256_si128(row)) };
+                unsafe { store::<S, 4>(output, row) };
                 if pair.both {
                     let second = _mm256_extracti128_si256::<1>(row);
-                    unsafe { _mm_storel_epi64(output.add(8).cast(), second) };
+                    let second = _mm256_castsi128_si256(second);
+                    unsafe { store::<S, 4>(output.add(8), second) };
                 }
             }
         } else {

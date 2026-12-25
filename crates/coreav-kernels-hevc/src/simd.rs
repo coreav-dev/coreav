@@ -1,6 +1,7 @@
 use std::sync::OnceLock;
 
 pub(crate) use interpolate::{BLOCK_SCRATCH_BYTES, Block, Source, halves, halves_ref};
+use interpolate::{load, store};
 
 mod combine;
 mod deblock;

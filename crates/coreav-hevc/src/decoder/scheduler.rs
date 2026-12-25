@@ -8,6 +8,7 @@ use crate::{
     reconstruction::{
         RetainedPicture, RowPublisher, RowStore,
         raster::{Completion, Producer},
+        storage::sample_size,
     },
 };
 use std::sync::{
@@ -76,7 +77,7 @@ pub(super) fn continuation_job_bytes(
         .checked_mul(info.height as usize)
         .ok_or_else(overflow)?;
     let fallback = area
-        .checked_mul(4)
+        .checked_mul(2 * sample_size(info.bit_depth))
         .and_then(|n| n.checked_add(nal))
         .and_then(|n| n.checked_add(4096 + 32))
         .ok_or_else(overflow)?;
@@ -1322,7 +1323,7 @@ impl Scheduler {
             .ok_or(Error::Limit("reconstruction_memory"))?;
         let allowance = (info.width as usize)
             .checked_mul(info.height as usize)
-            .and_then(|samples| samples.checked_mul(core::mem::size_of::<u16>()))
+            .and_then(|samples| samples.checked_mul(sample_size(info.bit_depth)))
             .ok_or(Error::Limit("reconstruction_memory"))?;
         let row_limit = sources
             .checked_add(frame.heap_bytes()?)

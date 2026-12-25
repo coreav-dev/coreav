@@ -37,6 +37,69 @@ pub fn chroma_qp_index(index: i32) -> Result<i32, Error> {
     })
 }
 
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for u8 {}
+    impl Sealed for u16 {}
+}
+
+/// The type that stores a sample: `u8` holds samples of 8 bits, `u16` those of either depth.
+pub trait Sample:
+    sealed::Sealed + Copy + Default + Ord + core::fmt::Debug + Send + Sync + 'static
+{
+    /// The bits of the type.
+    const BITS: u32;
+
+    /// Stores a value that the type can hold, as every value clipped to the sample range is.
+    fn narrow(value: u16) -> Self;
+
+    /// Returns the value of the sample.
+    fn widen(self) -> u16;
+
+    /// Copies the values of a row of samples to a row of the same length.
+    fn widen_row(row: &[Self], values: &mut [u16]);
+}
+
+impl Sample for u8 {
+    const BITS: u32 = u8::BITS;
+
+    #[inline(always)]
+    fn narrow(value: u16) -> Self {
+        value as u8
+    }
+
+    #[inline(always)]
+    fn widen(self) -> u16 {
+        u16::from(self)
+    }
+
+    #[inline(always)]
+    fn widen_row(row: &[Self], values: &mut [u16]) {
+        for (value, &sample) in values.iter_mut().zip(row) {
+            *value = u16::from(sample);
+        }
+    }
+}
+
+impl Sample for u16 {
+    const BITS: u32 = u16::BITS;
+
+    #[inline(always)]
+    fn narrow(value: u16) -> Self {
+        value
+    }
+
+    #[inline(always)]
+    fn widen(self) -> u16 {
+        self
+    }
+
+    #[inline(always)]
+    fn widen_row(row: &[Self], values: &mut [u16]) {
+        values.copy_from_slice(row);
+    }
+}
+
 /// Sample depth admitted by Main and Main10.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BitDepth(u8);
@@ -58,6 +121,15 @@ impl BitDepth {
     /// Returns the largest sample value.
     pub const fn max_sample(self) -> u16 {
         (1 << self.0) - 1
+    }
+
+    /// Refuses a type that cannot hold every sample of this depth.
+    #[inline(always)]
+    pub(crate) fn check<S: Sample>(self) -> Result<(), Error> {
+        if S::BITS == 8 && self.0 != 8 {
+            return Err(Error::BitDepth);
+        }
+        Ok(())
     }
 
     pub(crate) fn clip(self, sample: i64) -> u16 {
@@ -305,7 +377,7 @@ impl<'a, T> BlockMut<'a, T> {
 
 /// Reports whether every sample fits the bit depth.
 #[doc(hidden)]
-pub fn samples_fit(depth: BitDepth, samples: &[u16]) -> bool {
+pub fn samples_fit<S: Sample>(depth: BitDepth, samples: &[S]) -> bool {
     #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
     if let Some(vector) = crate::simd::Avx2::detect() {
         let source = crate::simd::Source::new(samples, samples.len(), samples.len(), 1);
@@ -319,12 +391,19 @@ pub fn samples_fit(depth: BitDepth, samples: &[u16]) -> bool {
 /// Only builds with debug assertions look. Every kernel keeps samples that fit the depth within
 /// it. One that does not fit can only change output values or make a later step return an error:
 /// no kernel derives an address or a length from a sample.
-pub(crate) fn refuses(samples: &[u16], max: u16) -> bool {
+pub(crate) fn refuses<S: Sample>(samples: &[S], max: u16) -> bool {
     cfg!(debug_assertions) && exceeds(samples, max)
 }
 
-pub(crate) fn exceeds(samples: &[u16], max: u16) -> bool {
-    samples.iter().fold(0, |peak, &sample| peak.max(sample)) > max
+/// Whether a sample is above `max`, the largest sample of a depth. Eight bits hold none that is.
+pub(crate) fn exceeds<S: Sample>(samples: &[S], max: u16) -> bool {
+    if S::BITS == 8 {
+        return false;
+    }
+    let peak = samples
+        .iter()
+        .fold(S::default(), |peak, &sample| peak.max(sample));
+    peak.widen() > max
 }
 
 #[cfg(test)]

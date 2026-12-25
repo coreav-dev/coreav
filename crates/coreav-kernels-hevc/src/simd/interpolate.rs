@@ -1,7 +1,10 @@
 use super::Avx2;
-use crate::{BitDepth, Error, Rect, RectMut, domain::check_rectangle};
+use crate::{BitDepth, Error, Rect, RectMut, Sample, domain::check_rectangle};
 use core::arch::x86_64::*;
 use core::mem::MaybeUninit;
+
+/// The bytes that one prefetch asks for.
+const LINE: usize = 64;
 
 const WIDTH: usize = 64;
 const TAPS: usize = 8;
@@ -14,13 +17,13 @@ type Held = [MaybeUninit<[__m256i; 2]>; HELD];
 pub(crate) const BLOCK_SCRATCH_BYTES: usize =
     core::mem::size_of::<Held>() + 2 * core::mem::size_of::<[__m256i; TAPS]>();
 
-pub(crate) enum Block<'a> {
+pub(crate) enum Block<'a, S> {
     Predictor(RectMut<'a, i32>),
-    Samples(RectMut<'a, u16>),
+    Samples(RectMut<'a, S>),
     /// Predictors less `BIAS`, for a later `Second`.
     First(RectMut<'a, i16>),
     /// The rounded average with the predictors that `First` stored.
-    Second(RectMut<'a, u16>, Rect<'a, i16>),
+    Second(RectMut<'a, S>, Rect<'a, i16>),
 }
 
 /// Moves every predictor, which lies between -16880 and 33247, into the range of `i16`.
@@ -38,17 +41,17 @@ pub(crate) fn halves_ref(values: &[i32]) -> &[i16] {
 
 /// `rows` rows of `width` samples whose starts are `stride` samples apart, all inside `data`.
 #[derive(Clone, Copy)]
-pub(crate) struct Source<'a> {
-    data: &'a [u16],
+pub(crate) struct Source<'a, S> {
+    data: &'a [S],
     stride: usize,
     width: usize,
     rows: usize,
 }
 
-impl<'a> Source<'a> {
+impl<'a, S: Sample> Source<'a, S> {
     #[inline]
     pub(crate) fn new(
-        data: &'a [u16],
+        data: &'a [S],
         stride: usize,
         width: usize,
         rows: usize,
@@ -63,7 +66,7 @@ impl<'a> Source<'a> {
     }
 
     #[inline]
-    fn at(self, y: usize, x: usize) -> *const u16 {
+    fn at(self, y: usize, x: usize) -> *const S {
         self.data.as_ptr().wrapping_add(y * self.stride + x)
     }
 
@@ -78,7 +81,7 @@ impl<'a> Source<'a> {
     }
 
     #[inline]
-    fn iter(self) -> impl Iterator<Item = &'a [u16]> {
+    fn iter(self) -> impl Iterator<Item = &'a [S]> {
         self.data
             .chunks(self.stride)
             .take(self.rows)
@@ -88,32 +91,32 @@ impl<'a> Source<'a> {
 
 impl Avx2 {
     /// Reports whether any sample is above the bit depth's maximum.
-    pub(crate) fn exceeds(self, source: Source<'_>, depth: BitDepth) -> bool {
-        unsafe { exceeds(source, depth.max_sample()) }
+    pub(crate) fn exceeds<S: Sample>(self, source: Source<'_, S>, depth: BitDepth) -> bool {
+        S::BITS != 8 && unsafe { exceeds(source, depth.max_sample()) }
     }
 
     /// Asks for the cache lines of a block before filtering starts to wait for them one by one.
     #[inline(always)]
-    pub(crate) fn prefetch(self, source: Source<'_>) {
+    pub(crate) fn prefetch<S: Sample>(self, source: Source<'_, S>) {
         let last = source.width - 1;
         for y in 0..source.rows {
             let mut x = 0;
             while x < last {
                 unsafe { _mm_prefetch::<_MM_HINT_T0>(source.at(y, x).cast()) };
-                x += 32;
+                x += LINE / size_of::<S>();
             }
             unsafe { _mm_prefetch::<_MM_HINT_T0>(source.at(y, last).cast()) };
         }
     }
 
     /// Filters source samples that fit `depth`.
-    pub(crate) fn interpolate_block(
+    pub(crate) fn interpolate_block<S: Sample>(
         self,
-        source: Source<'_>,
+        source: Source<'_, S>,
         x_filter: &[i32],
         y_filter: &[i32],
         depth: BitDepth,
-        output: Block<'_>,
+        output: Block<'_, S>,
     ) -> Result<(), Error> {
         let (width, height) = match &output {
             Block::Predictor(output) => (output.width, output.height),
@@ -141,20 +144,16 @@ impl Avx2 {
         match output {
             Block::Predictor(output) => unsafe { block(source, filters, Out::new(output, depth)) },
             Block::Samples(output) => {
-                let out = Out::new(output, depth);
+                let out = Out::new(output, depth).cast::<Rounded<S>>();
                 out.prefetch();
                 unsafe { block(source, filters, out) };
             }
             Block::First(output) => unsafe { block(source, filters, Out::new(output, depth)) },
             Block::Second(output, first) => {
                 let out = Out {
-                    data: output.data.as_mut_ptr().cast::<Averaged>(),
-                    stride: output.stride,
-                    width,
-                    height,
-                    depth,
                     first: first.data.as_ptr(),
                     first_stride: first.stride,
+                    ..Out::new(output, depth).cast::<Averaged<S>>()
                 };
                 out.prefetch();
                 unsafe { block(source, filters, out) };
@@ -165,25 +164,25 @@ impl Avx2 {
 }
 
 #[target_feature(enable = "avx2")]
-unsafe fn exceeds(source: Source<'_>, maximum: u16) -> bool {
+unsafe fn exceeds<S: Sample>(source: Source<'_, S>, maximum: u16) -> bool {
     let mut wide = _mm256_setzero_si256();
     let mut narrow = _mm_setzero_si128();
     let mut tail = 0;
     for row in source.iter() {
         let mut groups = row.chunks_exact(16);
         for group in groups.by_ref() {
-            let samples = unsafe { _mm256_loadu_si256(group.as_ptr().cast()) };
+            let samples = unsafe { load::<S, 16>(group.as_ptr()) };
             wide = _mm256_max_epu16(wide, samples);
         }
         let mut rest = groups.remainder().chunks_exact(8);
         for group in rest.by_ref() {
-            let samples = unsafe { _mm_loadu_si128(group.as_ptr().cast()) };
-            narrow = _mm_max_epu16(narrow, samples);
+            let samples = unsafe { load::<S, 8>(group.as_ptr()) };
+            narrow = _mm_max_epu16(narrow, _mm256_castsi256_si128(samples));
         }
         tail = rest
             .remainder()
             .iter()
-            .fold(tail, |peak, &sample| peak.max(sample));
+            .fold(tail, |peak, &sample| peak.max(sample.widen()));
     }
     let peak = _mm_max_epu16(
         narrow,
@@ -206,27 +205,38 @@ enum Kind {
 
 trait Element: Copy {
     const KIND: Kind;
+    /// How an element of sixteen bits or less is stored.
+    type Stored: Sample;
 }
 
 impl Element for i32 {
     const KIND: Kind = Kind::Predictor;
+    type Stored = u16;
 }
 
-impl Element for u16 {
+/// A sample that rounds one predictor.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+struct Rounded<S>(S);
+
+impl<S: Sample> Element for Rounded<S> {
     const KIND: Kind = Kind::Samples;
+    type Stored = S;
 }
 
 impl Element for i16 {
     const KIND: Kind = Kind::First;
+    type Stored = u16;
 }
 
 /// A sample that averages two predictors.
 #[derive(Clone, Copy)]
 #[repr(transparent)]
-struct Averaged(u16);
+struct Averaged<S>(S);
 
-impl Element for Averaged {
+impl<S: Sample> Element for Averaged<S> {
     const KIND: Kind = Kind::Second;
+    type Stored = S;
 }
 
 #[derive(Clone, Copy)]
@@ -240,7 +250,7 @@ struct Out<E> {
     first_stride: usize,
 }
 
-impl<E: Element> Out<E> {
+impl<E> Out<E> {
     fn new(output: RectMut<'_, E>, depth: BitDepth) -> Self {
         Self {
             data: output.data.as_mut_ptr(),
@@ -253,6 +263,21 @@ impl<E: Element> Out<E> {
         }
     }
 
+    /// The same elements under a type of the same layout.
+    fn cast<T>(self) -> Out<T> {
+        Out {
+            data: self.data.cast(),
+            stride: self.stride,
+            width: self.width,
+            height: self.height,
+            depth: self.depth,
+            first: self.first,
+            first_stride: self.first_stride,
+        }
+    }
+}
+
+impl<E: Element> Out<E> {
     /// A row on its own.
     #[inline]
     fn row(self, y: usize) -> Self {
@@ -272,7 +297,7 @@ impl<E: Element> Out<E> {
             let mut x = 0;
             while x < last {
                 unsafe { _mm_prefetch::<_MM_HINT_T0>(self.at(y, x).cast()) };
-                x += 32;
+                x += LINE / size_of::<E>();
             }
             unsafe { _mm_prefetch::<_MM_HINT_T0>(self.at(y, last).cast()) };
         }
@@ -295,7 +320,7 @@ impl<E: Element> Out<E> {
     #[target_feature(enable = "avx2")]
     unsafe fn average<const W: usize>(self, y: usize, x: usize, values: __m256i) -> __m256i {
         let first = self.first.wrapping_add(y * self.first_stride + x);
-        let first = unsafe { load::<W>(first.cast()) };
+        let first = unsafe { load::<u16, W>(first.cast()) };
         let shift = self.shift() + 1;
         let rounding = _mm256_set1_epi16(1 << (shift - 1));
         let sum = _mm256_adds_epi16(_mm256_adds_epi16(first, values), rounding);
@@ -327,10 +352,12 @@ impl<E: Element> Out<E> {
                 let rounded = _mm256_add_epi16(values, _mm256_set1_epi16(1 << (self.shift() - 1)));
                 let count = _mm_cvtsi32_si128(i32::from(self.shift()));
                 let samples = self.clamp(_mm256_sra_epi16(rounded, count));
-                unsafe { store::<W>(at.cast(), samples) };
+                unsafe { store::<E::Stored, W>(at.cast(), samples) };
             }
-            Kind::First => unsafe { store::<W>(at.cast(), biased) },
-            Kind::Second => unsafe { store::<W>(at.cast(), self.average::<W>(y, x, biased)) },
+            Kind::First => unsafe { store::<E::Stored, W>(at.cast(), biased) },
+            Kind::Second => unsafe {
+                store::<E::Stored, W>(at.cast(), self.average::<W>(y, x, biased))
+            },
         }
     }
 
@@ -357,7 +384,7 @@ impl<E: Element> Out<E> {
                 let [low, high] = offset(low, high, 1 << (shift - 1), shift);
                 let maximum = _mm256_set1_epi16(self.depth.max_sample() as i16);
                 let samples = _mm256_min_epu16(_mm256_packus_epi32(low, high), maximum);
-                unsafe { store::<W>(at.cast(), samples) };
+                unsafe { store::<E::Stored, W>(at.cast(), samples) };
             }
             Kind::First | Kind::Second => {
                 let [low, high] = offset(low, high, -(BIAS << shift), shift);
@@ -366,37 +393,64 @@ impl<E: Element> Out<E> {
                     Kind::Second => unsafe { self.average::<W>(y, x, biased) },
                     _ => biased,
                 };
-                unsafe { store::<W>(at.cast(), values) };
+                unsafe { store::<E::Stored, W>(at.cast(), values) };
             }
         }
     }
 }
 
-/// Loads `W` words into the low end of a vector.
+/// Loads `W` samples into the words at the low end of a vector.
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn load<const W: usize>(at: *const u16) -> __m256i {
-    let narrow = match W {
+pub(super) unsafe fn load<S: Sample, const W: usize>(at: *const S) -> __m256i {
+    if S::BITS == 8 {
+        let bytes = match W {
+            16 => return _mm256_cvtepu8_epi16(unsafe { _mm_loadu_si128(at.cast()) }),
+            8 => unsafe { _mm_loadl_epi64(at.cast()) },
+            4 => _mm_cvtsi32_si128(unsafe { at.cast::<i32>().read_unaligned() }),
+            2 => _mm_cvtsi32_si128(i32::from(unsafe { at.cast::<u16>().read_unaligned() })),
+            _ => _mm_cvtsi32_si128(i32::from(unsafe { at.read() }.widen())),
+        };
+        return _mm256_castsi128_si256(_mm_cvtepu8_epi16(bytes));
+    }
+    let words = match W {
         16 => return unsafe { _mm256_loadu_si256(at.cast()) },
         8 => unsafe { _mm_loadu_si128(at.cast()) },
         4 => unsafe { _mm_loadl_epi64(at.cast()) },
         2 => _mm_cvtsi32_si128(unsafe { at.cast::<i32>().read_unaligned() }),
-        _ => _mm_cvtsi32_si128(i32::from(unsafe { at.read() })),
+        _ => _mm_cvtsi32_si128(i32::from(unsafe { at.read() }.widen())),
     };
-    _mm256_castsi128_si256(narrow)
+    _mm256_castsi128_si256(words)
 }
 
-/// Stores the `W` words at the low end of a vector.
+/// Stores the `W` words at the low end of a vector as samples, which must hold their values.
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn store<const W: usize>(at: *mut u16, values: __m256i) {
-    let narrow = _mm256_castsi256_si128(values);
+pub(super) unsafe fn store<S: Sample, const W: usize>(at: *mut S, values: __m256i) {
+    let words = _mm256_castsi256_si128(values);
+    if S::BITS == 8 {
+        let high = match W {
+            16 => _mm256_extracti128_si256::<1>(values),
+            _ => words,
+        };
+        let bytes = _mm_packus_epi16(words, high);
+        return match W {
+            16 => unsafe { _mm_storeu_si128(at.cast(), bytes) },
+            8 => unsafe { _mm_storel_epi64(at.cast(), bytes) },
+            4 => unsafe { at.cast::<i32>().write_unaligned(_mm_cvtsi128_si32(bytes)) },
+            2 => unsafe {
+                at.cast::<u16>()
+                    .write_unaligned(_mm_cvtsi128_si32(bytes) as u16)
+            },
+            _ => unsafe { at.write(S::narrow(_mm_cvtsi128_si32(words) as u16)) },
+        };
+    }
     match W {
         16 => unsafe { _mm256_storeu_si256(at.cast(), values) },
-        8 => unsafe { _mm_storeu_si128(at.cast(), narrow) },
-        4 => unsafe { _mm_storel_epi64(at.cast(), narrow) },
-        2 => unsafe { at.cast::<i32>().write_unaligned(_mm_cvtsi128_si32(narrow)) },
-        _ => unsafe { at.write(_mm_cvtsi128_si32(narrow) as u16) },
+        8 => unsafe { _mm_storeu_si128(at.cast(), words) },
+        4 => unsafe { _mm_storel_epi64(at.cast(), words) },
+        2 => unsafe { at.cast::<i32>().write_unaligned(_mm_cvtsi128_si32(words)) },
+        _ => unsafe { at.write(S::narrow(_mm_cvtsi128_si32(words) as u16)) },
     }
 }
 
@@ -419,69 +473,69 @@ unsafe fn store_wide<const W: usize>(at: *mut i32, low: __m256i, high: __m256i) 
 }
 
 #[target_feature(enable = "avx2")]
-unsafe fn block<E: Element>(source: Source<'_>, [x, y]: [&[i32]; 2], out: Out<E>) {
-    let narrow = out.depth.bits() == 8;
+unsafe fn block<S: Sample, E: Element>(source: Source<'_, S>, [x, y]: [&[i32]; 2], out: Out<E>) {
+    let narrow = S::BITS == 8 || out.depth.bits() == 8;
     match (x.len().max(y.len()), narrow) {
         (0, _) => {
             for row in 0..out.height {
-                unsafe { filter::<E, 0, false>(source.row(row), [x, y], out.row(row)) };
+                unsafe { filter::<S, E, 0, false>(source.row(row), [x, y], out.row(row)) };
             }
         }
-        (4, false) => unsafe { filter::<E, 4, false>(source, [x, y], out) },
-        (4, true) => unsafe { filter::<E, 4, true>(source, [x, y], out) },
-        (_, false) => unsafe { filter::<E, 8, false>(source, [x, y], out) },
-        (_, true) => unsafe { filter::<E, 8, true>(source, [x, y], out) },
+        (4, false) => unsafe { filter::<S, E, 4, false>(source, [x, y], out) },
+        (4, true) => unsafe { filter::<S, E, 4, true>(source, [x, y], out) },
+        (_, false) => unsafe { filter::<S, E, 8, false>(source, [x, y], out) },
+        (_, true) => unsafe { filter::<S, E, 8, true>(source, [x, y], out) },
     }
 }
 
 /// Filters a block in columns of 16, 8, 4, 2 and 1 samples, each from the first row to the last,
 /// with `N` taps in every direction that has a filter, or copies it when `N` is 0. `NARROW` is for samples of 8 bits.
 #[target_feature(enable = "avx2")]
-unsafe fn filter<E: Element, const N: usize, const NARROW: bool>(
-    source: Source<'_>,
+unsafe fn filter<S: Sample, E: Element, const N: usize, const NARROW: bool>(
+    source: Source<'_, S>,
     filters: [&[i32]; 2],
     out: Out<E>,
 ) {
     let filters = filters.map(|filter| <&[i32; N]>::try_from(filter).ok());
     let whole = out.width & !15;
     for x in (0..whole).step_by(16) {
-        unsafe { column::<E, 16, N, NARROW>(source, filters, out, x) };
+        unsafe { column::<S, E, 16, N, NARROW>(source, filters, out, x) };
     }
     let mut x = whole;
     if out.width & 8 != 0 {
-        unsafe { column::<E, 8, N, NARROW>(source, filters, out, x) };
+        unsafe { column::<S, E, 8, N, NARROW>(source, filters, out, x) };
         x += 8;
     }
     if out.width & 4 != 0 {
-        unsafe { column::<E, 4, N, NARROW>(source, filters, out, x) };
+        unsafe { column::<S, E, 4, N, NARROW>(source, filters, out, x) };
         x += 4;
     }
     if out.width & 2 != 0 {
-        unsafe { column::<E, 2, N, NARROW>(source, filters, out, x) };
+        unsafe { column::<S, E, 2, N, NARROW>(source, filters, out, x) };
         x += 2;
     }
     if out.width & 1 != 0 {
-        unsafe { column::<E, 1, N, NARROW>(source, filters, out, x) };
+        unsafe { column::<S, E, 1, N, NARROW>(source, filters, out, x) };
     }
 }
 
 #[target_feature(enable = "avx2")]
-unsafe fn column<E: Element, const W: usize, const N: usize, const NARROW: bool>(
-    source: Source<'_>,
+unsafe fn column<S: Sample, E: Element, const W: usize, const N: usize, const NARROW: bool>(
+    source: Source<'_, S>,
     filters: [Option<&[i32; N]>; 2],
     out: Out<E>,
     x: usize,
 ) {
     if N == 0 {
-        return unsafe { copy::<E, W>(source, out, x) };
+        return unsafe { copy::<S, E, W>(source, out, x) };
     }
     match filters {
         [Some(x_filter), Some(y_filter)] => unsafe {
-            both::<E, W, N, NARROW>(source, [x_filter, y_filter], out, x);
+            both::<S, E, W, N, NARROW>(source, [x_filter, y_filter], out, x);
         },
-        [Some(filter), None] => unsafe { one::<E, W, N, NARROW>(source, filter, 1, out, x) },
+        [Some(filter), None] => unsafe { one::<S, E, W, N, NARROW>(source, filter, 1, out, x) },
         [None, Some(filter)] => unsafe {
-            one::<E, W, N, NARROW>(source, filter, source.stride, out, x);
+            one::<S, E, W, N, NARROW>(source, filter, source.stride, out, x);
         },
         [None, None] => {}
     }
@@ -490,12 +544,16 @@ unsafe fn column<E: Element, const W: usize, const N: usize, const NARROW: bool>
 /// Uses samples as they are, or as predictors.
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn copy<E: Element, const W: usize>(source: Source<'_>, out: Out<E>, x: usize) {
+unsafe fn copy<S: Sample, E: Element, const W: usize>(
+    source: Source<'_, S>,
+    out: Out<E>,
+    x: usize,
+) {
     let count = _mm_cvtsi32_si128(i32::from(out.shift()));
     for y in 0..out.height {
-        let samples = unsafe { load::<W>(source.at(y, x)) };
+        let samples = unsafe { load::<S, W>(source.at(y, x)) };
         match E::KIND {
-            Kind::Samples => unsafe { store::<W>(out.at(y, x).cast(), samples) },
+            Kind::Samples => unsafe { store::<E::Stored, W>(out.at(y, x).cast(), samples) },
             _ => unsafe { out.words::<W>(y, x, _mm256_sll_epi16(samples, count)) },
         }
     }
@@ -516,14 +574,14 @@ fn repeat<const N: usize>(filter: &[i32; N]) -> [__m256i; N] {
 /// between -24 * 255 and 88 * 255 and so survives the wrapping of partial sums.
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn narrow_sums<const W: usize, const N: usize>(
-    at: *const u16,
+unsafe fn narrow_sums<S: Sample, const W: usize, const N: usize>(
+    at: *const S,
     step: usize,
     taps: &[__m256i; N],
 ) -> __m256i {
     let mut sum = _mm256_setzero_si256();
     for (index, &tap) in taps.iter().enumerate() {
-        let samples = unsafe { load::<W>(at.wrapping_add(index * step)) };
+        let samples = unsafe { load::<S, W>(at.wrapping_add(index * step)) };
         sum = _mm256_add_epi16(sum, _mm256_mullo_epi16(samples, tap));
     }
     sum
@@ -532,15 +590,20 @@ unsafe fn narrow_sums<const W: usize, const N: usize>(
 /// The sums of `N` samples, `step` apart, times their taps, interleaved by 128-bit lane.
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn wide_sums<const W: usize, const N: usize>(
-    at: *const u16,
+unsafe fn wide_sums<S: Sample, const W: usize, const N: usize>(
+    at: *const S,
     step: usize,
     taps: &[__m256i; N],
 ) -> [__m256i; 2] {
     let mut sums = [_mm256_setzero_si256(); 2];
     for (index, pair) in taps.chunks_exact(2).enumerate() {
         let [a, b] = [0, 1].map(|tap| (2 * index + tap) * step);
-        let (a, b) = unsafe { (load::<W>(at.wrapping_add(a)), load::<W>(at.wrapping_add(b))) };
+        let (a, b) = unsafe {
+            (
+                load::<S, W>(at.wrapping_add(a)),
+                load::<S, W>(at.wrapping_add(b)),
+            )
+        };
         add_pair(&mut sums, interleave(a, b), pair);
     }
     sums
@@ -567,8 +630,8 @@ fn add_pair(sums: &mut [__m256i; 2], rows: [__m256i; 2], taps: &[__m256i]) {
 /// Filters a column in one direction, over samples that are `step` apart.
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn one<E: Element, const W: usize, const N: usize, const NARROW: bool>(
-    source: Source<'_>,
+unsafe fn one<S: Sample, E: Element, const W: usize, const N: usize, const NARROW: bool>(
+    source: Source<'_, S>,
     filter: &[i32; N],
     step: usize,
     out: Out<E>,
@@ -578,9 +641,9 @@ unsafe fn one<E: Element, const W: usize, const N: usize, const NARROW: bool>(
     for y in 0..out.height {
         let at = source.at(y, x);
         if NARROW {
-            unsafe { out.words::<W>(y, x, narrow_sums::<W, N>(at, step, &taps)) };
+            unsafe { out.words::<W>(y, x, narrow_sums::<S, W, N>(at, step, &taps)) };
         } else {
-            let sums = unsafe { wide_sums::<W, N>(at, step, &taps) };
+            let sums = unsafe { wide_sums::<S, W, N>(at, step, &taps) };
             unsafe { out.sums::<W>(y, x, sums, out.depth.bits() - 8) };
         }
     }
@@ -590,8 +653,8 @@ unsafe fn one<E: Element, const W: usize, const N: usize, const NARROW: bool>(
 /// rows of the first stage are interleaved once and serve all the output rows that need them.
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn both<E: Element, const W: usize, const N: usize, const NARROW: bool>(
-    source: Source<'_>,
+unsafe fn both<S: Sample, E: Element, const W: usize, const N: usize, const NARROW: bool>(
+    source: Source<'_, S>,
     [x_filter, y_filter]: [&[i32; N]; 2],
     out: Out<E>,
     x: usize,
@@ -601,9 +664,9 @@ unsafe fn both<E: Element, const W: usize, const N: usize, const NARROW: bool>(
     let line = |row: usize| {
         let at = source.at(row, x);
         if NARROW {
-            unsafe { narrow_sums::<W, N>(at, 1, &x_taps) }
+            unsafe { narrow_sums::<S, W, N>(at, 1, &x_taps) }
         } else {
-            let [low, high] = unsafe { wide_sums::<W, N>(at, 1, &x_taps) };
+            let [low, high] = unsafe { wide_sums::<S, W, N>(at, 1, &x_taps) };
             _mm256_packs_epi32(_mm256_sra_epi32(low, count), _mm256_sra_epi32(high, count))
         }
     };
@@ -636,7 +699,7 @@ unsafe fn both<E: Element, const W: usize, const N: usize, const NARROW: bool>(
 
 #[test]
 fn a_source_must_lie_inside_its_samples() {
-    let samples = [0; 5 * 20 + 9];
+    let samples = [0u8; 5 * 20 + 9];
     let source = |length: usize, stride, width, rows| {
         Source::new(&samples[..length], stride, width, rows).is_ok()
     };

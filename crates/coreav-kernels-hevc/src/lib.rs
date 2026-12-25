@@ -47,7 +47,7 @@ mod simd;
 pub use domain::samples_fit;
 #[cfg(feature = "native-hevc")]
 pub use domain::{
-    BitDepth, Block, BlockMut, BlockSize, Component, Error, IntraMode, Rect, RectMut,
+    BitDepth, Block, BlockMut, BlockSize, Component, Error, IntraMode, Rect, RectMut, Sample,
     chroma_qp_index,
 };
 #[cfg(feature = "native-hevc")]
@@ -93,7 +93,7 @@ const REFERENCE_SAMPLES: usize = 129;
 pub const SCRATCH_BYTES: usize = {
     let inverse = core::mem::size_of::<inverse::Scratch<32>>()
         + 2 * core::mem::size_of::<[i32; REFERENCE_SAMPLES]>();
-    let inter = core::mem::size_of::<inter::InterScratch>();
+    let inter = core::mem::size_of::<inter::InterScratch<u16>>();
     if inverse > inter { inverse } else { inter }
 };
 
@@ -107,5 +107,7 @@ extern crate std;
 mod inter_adversarial_tests;
 #[cfg(all(test, feature = "native-hevc"))]
 mod inter_tests;
+#[cfg(all(test, feature = "native-hevc"))]
+mod sample_tests;
 #[cfg(all(test, feature = "native-hevc"))]
 mod tests;

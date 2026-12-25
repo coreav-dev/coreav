@@ -1,6 +1,6 @@
 use super::Avx2;
 use crate::{
-    BitDepth, Error,
+    BitDepth, Error, Sample,
     filter::{check_block, check_edge_block},
 };
 use core::arch::x86_64::*;
@@ -29,10 +29,10 @@ fn changed_sample_totals_pass_the_32_bit_range() {
 }
 
 impl Avx2 {
-    pub(crate) fn sao_band(
+    pub(crate) fn sao_band<S: Sample>(
         self,
         depth: BitDepth,
-        samples: &mut [u16],
+        samples: &mut [S],
         stride: usize,
         size: [usize; 2],
         offsets: [i16; 4],
@@ -56,12 +56,12 @@ impl Avx2 {
         unsafe { band(block, depth, offsets, kernel) }
     }
 
-    pub(crate) fn sao_edge_row(
+    pub(crate) fn sao_edge_row<S: Sample>(
         self,
         depth: BitDepth,
-        source: &[u16],
-        neighbours: [&[u16]; 2],
-        output: &mut [u16],
+        source: &[S],
+        neighbours: [&[S]; 2],
+        output: &mut [S],
         offsets: [i16; 4],
     ) -> Result<u64, Error> {
         if source.len() != output.len() || neighbours.iter().any(|row| row.len() != source.len()) {
@@ -69,7 +69,7 @@ impl Avx2 {
         }
         let block = Rows {
             source: source.as_ptr(),
-            neighbours: neighbours.map(<[u16]>::as_ptr),
+            neighbours: neighbours.map(<[S]>::as_ptr),
             output: output.as_mut_ptr(),
             stride: source.len(),
             size: [source.len(), 1],
@@ -81,12 +81,12 @@ impl Avx2 {
         clippy::too_many_arguments,
         reason = "one block's two windows, geometry and offsets"
     )]
-    pub(crate) fn sao_edge(
+    pub(crate) fn sao_edge<S: Sample>(
         self,
         depth: BitDepth,
-        source: &[u16],
+        source: &[S],
         [start, neighbour]: [usize; 2],
-        output: &mut [u16],
+        output: &mut [S],
         stride: usize,
         size: [usize; 2],
         offsets: [i16; 4],
@@ -112,10 +112,10 @@ impl Avx2 {
 }
 
 #[derive(Clone, Copy)]
-struct Rows {
-    source: *const u16,
-    neighbours: [*const u16; 2],
-    output: *mut u16,
+struct Rows<S> {
+    source: *const S,
+    neighbours: [*const S; 2],
+    output: *mut S,
     stride: usize,
     size: [usize; 2],
 }
@@ -127,14 +127,16 @@ struct Band {
 }
 
 #[target_feature(enable = "avx2")]
-unsafe fn load(source: *const u16, lanes: usize) -> __m256i {
+unsafe fn load<S: Sample>(source: *const S, lanes: usize) -> __m256i {
     match lanes {
-        16 => unsafe { _mm256_loadu_si256(source.cast()) },
-        8 => _mm256_zextsi128_si256(unsafe { _mm_loadu_si128(source.cast()) }),
+        16 => unsafe { super::load::<S, 16>(source) },
+        8 => _mm256_zextsi128_si256(_mm256_castsi256_si128(unsafe {
+            super::load::<S, 8>(source)
+        })),
         _ => {
             let mut lane = [0u16; 8];
             for (index, sample) in lane.iter_mut().enumerate().take(lanes) {
-                *sample = unsafe { source.add(index).read() };
+                *sample = unsafe { source.add(index).read() }.widen();
             }
             _mm256_zextsi128_si256(unsafe { _mm_loadu_si128(lane.as_ptr().cast()) })
         }
@@ -142,15 +144,15 @@ unsafe fn load(source: *const u16, lanes: usize) -> __m256i {
 }
 
 #[target_feature(enable = "avx2")]
-unsafe fn store(output: *mut u16, lanes: usize, value: __m256i) {
+unsafe fn store<S: Sample>(output: *mut S, lanes: usize, value: __m256i) {
     match lanes {
-        16 => unsafe { _mm256_storeu_si256(output.cast(), value) },
-        8 => unsafe { _mm_storeu_si128(output.cast(), _mm256_castsi256_si128(value)) },
+        16 => unsafe { super::store::<S, 16>(output, value) },
+        8 => unsafe { super::store::<S, 8>(output, value) },
         _ => {
             let mut lane = [0u16; 8];
             unsafe { _mm_storeu_si128(lane.as_mut_ptr().cast(), _mm256_castsi256_si128(value)) };
             for (index, sample) in lane.iter().enumerate().take(lanes) {
-                unsafe { output.add(index).write(*sample) };
+                unsafe { output.add(index).write(S::narrow(*sample)) };
             }
         }
     }
@@ -198,8 +200,8 @@ fn total(changed: __m256i) -> u64 {
 }
 
 #[target_feature(enable = "avx2")]
-unsafe fn band(
-    block: Rows,
+unsafe fn band<S: Sample>(
+    block: Rows<S>,
     depth: BitDepth,
     [first, second, third, fourth]: [i16; 4],
     Band { shift, position }: Band,
@@ -245,8 +247,8 @@ unsafe fn band(
 }
 
 #[target_feature(enable = "avx2")]
-unsafe fn edge(
-    block: Rows,
+unsafe fn edge<S: Sample>(
+    block: Rows<S>,
     depth: BitDepth,
     [valley, concave, convex, peak]: [i16; 4],
 ) -> Result<u64, Error> {

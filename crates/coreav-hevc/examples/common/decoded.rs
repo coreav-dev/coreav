@@ -85,8 +85,12 @@ pub(super) fn picture(picture: DecodedPicture<'_>, stream: &mut Md5) -> Result<(
                 .get(start..end)
                 .ok_or(Error::InvalidData("decode_plane_samples"))?;
             let mut x = 0usize;
-            for samples in row.chunks(2048) {
-                for (index, &sample) in samples.iter().enumerate() {
+            while x < width {
+                let count = (width - x).min(2048);
+                let samples = row
+                    .get(x..x + count)
+                    .ok_or(Error::InvalidData("decode_plane_samples"))?;
+                for (index, sample) in samples.values().enumerate() {
                     if u32::from(sample) >= 1 << info.bit_depth {
                         return Err(Error::InvalidData("decode_sample_range"));
                     }
@@ -101,15 +105,15 @@ pub(super) fn picture(picture: DecodedPicture<'_>, stream: &mut Md5) -> Result<(
                         );
                 }
                 let bytes = packed
-                    .get(..samples.len() * sample_bytes)
+                    .get(..count * sample_bytes)
                     .ok_or(Error::InvalidData("decode_packing"))?;
                 coded_hash.update(bytes);
                 coded_bytes = coded_bytes
                     .checked_add(bytes.len() as u64)
                     .ok_or(Error::Limit("decode_output_size"))?;
                 if (crop_y..end_y).contains(&y) {
-                    let start = crop_x.saturating_sub(x).min(samples.len()) * sample_bytes;
-                    let end = end_x.saturating_sub(x).min(samples.len()) * sample_bytes;
+                    let start = crop_x.saturating_sub(x).min(count) * sample_bytes;
+                    let end = end_x.saturating_sub(x).min(count) * sample_bytes;
                     let visible = bytes
                         .get(start..end)
                         .ok_or(Error::InvalidData("decode_picture_crop"))?;
@@ -119,9 +123,7 @@ pub(super) fn picture(picture: DecodedPicture<'_>, stream: &mut Md5) -> Result<(
                         .checked_add(visible.len() as u64)
                         .ok_or(Error::Limit("decode_output_size"))?;
                 }
-                x = x
-                    .checked_add(samples.len())
-                    .ok_or(Error::Limit("decode_plane_size"))?;
+                x += count;
             }
         }
         coded_components.push(json!({"width":width,"height":height,"bytes":coded_bytes,"md5":format!("{:x}",coded_hash.finalize())}));

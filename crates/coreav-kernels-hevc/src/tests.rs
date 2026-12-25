@@ -1110,7 +1110,7 @@ fn short_reference_columns_and_first_samples_above_the_depth_are_refused() {
     for (length, stride, count) in [(2, 2, 2), (0, 1, 1), (4, 0, 1), (5, 2, 4)] {
         let mut references = IntraReferences::new(depth);
         assert_eq!(
-            references.column(&vec![1; length], stride, count),
+            references.column(&vec![1u16; length], stride, count),
             Err(Error::Buffer)
         );
         assert!(references.samples().is_empty());
@@ -1150,7 +1150,7 @@ fn references_set_at_once_match_references_appended_in_runs() -> Result<(), Erro
             let mut expected = IntraReferences::new(depth);
             expected.missing(n - below)?;
             expected.column(&column, stride, n + below)?;
-            expected.sample(777)?;
+            expected.sample(777u16)?;
             expected.row(&row)?;
             expected.missing(n - beyond)?;
             let mut actual = IntraReferences::new(depth);

@@ -1,5 +1,5 @@
 use crate::tables::{DCT_BASIS, DST_BASIS};
-use crate::{BitDepth, Block, BlockMut, BlockSize, Error};
+use crate::{BitDepth, Block, BlockMut, BlockSize, Error, Sample};
 
 pub(crate) struct Scratch<const N: usize> {
     scaled: [[i32; N]; N],
@@ -103,12 +103,13 @@ pub fn inverse_residual(
 /// block's current samples are its prediction and must fit the depth, which only builds with
 /// debug assertions verify. Invalid inputs are rejected before any sample is written, and
 /// padding is untouched.
-pub fn reconstruct_residual(
+pub fn reconstruct_residual<S: Sample>(
     config: Reconstruction,
     coefficients: Block<'_, i16>,
     scaling: Option<&[u8]>,
-    samples: BlockMut<'_, u16>,
+    samples: BlockMut<'_, S>,
 ) -> Result<(), Error> {
+    config.depth.check::<S>()?;
     #[cfg(all(not(feature = "scalar"), target_arch = "x86_64"))]
     if !matches!(
         config.transform,
@@ -130,24 +131,25 @@ pub fn reconstruct_residual(
                 samples,
                 max,
             ),
-            8 => vector.reconstruct::<8>(quantizer, coefficients, scaling, samples, max),
-            16 => vector.reconstruct::<16>(quantizer, coefficients, scaling, samples, max),
-            _ => vector.reconstruct::<32>(quantizer, coefficients, scaling, samples, max),
+            8 => vector.reconstruct::<S, 8>(quantizer, coefficients, scaling, samples, max),
+            16 => vector.reconstruct::<S, 16>(quantizer, coefficients, scaling, samples, max),
+            _ => vector.reconstruct::<S, 32>(quantizer, coefficients, scaling, samples, max),
         };
     }
     reconstruct_residual_scalar(config, coefficients, scaling, samples)
 }
 
 #[doc(hidden)]
-pub fn reconstruct_residual_scalar(
+pub fn reconstruct_residual_scalar<S: Sample>(
     config: Reconstruction,
     coefficients: Block<'_, i16>,
     scaling: Option<&[u8]>,
-    samples: BlockMut<'_, u16>,
+    samples: BlockMut<'_, S>,
 ) -> Result<(), Error> {
     if coefficients.size != samples.size {
         return Err(Error::BlockSize);
     }
+    config.depth.check::<S>()?;
     let scaling = check(config, coefficients.size, scaling)?;
     let n = samples.size.side();
     let max = config.depth.max_sample();
@@ -164,9 +166,10 @@ pub fn reconstruct_residual_scalar(
             .get_mut(start..start + residuals.len())
             .ok_or(Error::Buffer)?;
         for (sample, &residual) in row.iter_mut().zip(residuals) {
-            *sample = residual
-                .saturating_add(i32::from(*sample))
-                .clamp(0, i32::from(max)) as u16;
+            let value = residual
+                .saturating_add(i32::from(sample.widen()))
+                .clamp(0, i32::from(max));
+            *sample = S::narrow(value as u16);
         }
         Ok(())
     })

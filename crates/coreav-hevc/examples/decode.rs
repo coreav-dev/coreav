@@ -99,7 +99,7 @@ fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use coreav_hevc::{IntraPlane, IntraStats, PictureInfo, Summary, Vui};
+    use coreav_hevc::{IntraPlane, IntraStats, PictureInfo, Samples, Summary, Vui};
 
     #[test]
     fn scheduled_input_read_errors_preserve_earlier_reconstruction_failures() -> Result<()> {
@@ -217,7 +217,9 @@ mod tests {
                 planes: std::array::from_fn(|component| {
                     let side = if component == 0 { 8 } else { 4 };
                     IntraPlane {
-                        samples: self.planes.get(component).map_or(&[], Vec::as_slice),
+                        samples: Samples::Bits16(
+                            self.planes.get(component).map_or(&[], Vec::as_slice),
+                        ),
                         width: side,
                         height: side,
                         stride: self.strides.get(component).copied().unwrap_or(0),
@@ -403,19 +405,19 @@ mod tests {
         decoded.info = info;
         decoded.planes = [
             IntraPlane {
-                samples: &y,
+                samples: Samples::Bits16(&y),
                 width: 2064,
                 height: 4,
                 stride: 2070,
             },
             IntraPlane {
-                samples: &cb,
+                samples: Samples::Bits16(&cb),
                 width: 1032,
                 height: 2,
                 stride: 1035,
             },
             IntraPlane {
-                samples: &cr,
+                samples: Samples::Bits16(&cr),
                 width: 1032,
                 height: 2,
                 stride: 1036,
@@ -457,7 +459,7 @@ mod tests {
                 }
                 7 => {
                     if let Some(plane) = decoded.planes.first_mut() {
-                        plane.samples = &[];
+                        plane.samples = Samples::Bits16(&[]);
                     }
                 }
                 _ => {
