@@ -20,8 +20,7 @@ pub(crate) struct MotionBand<'a> {
 
 pub(crate) struct SampleBand<'a> {
     pub(super) origin: usize,
-    pub(super) dirty: Range<usize>,
-    pub(super) filtered_through: usize,
+    pub(super) rows: Range<usize>,
     pub(super) planes: &'a Planes,
 }
 
@@ -383,7 +382,8 @@ impl Window {
         Ok(())
     }
 
-    /// Applies sample adaptive offset to the deblocked `rows`.
+    /// Applies sample adaptive offset to the deblocked `rows`. Edge offset also reads the line above
+    /// them, as it was before its own offset, and the line below them.
     fn offset_band<S: Stored>(
         &mut self,
         frame: &mut Frame,
@@ -404,15 +404,21 @@ impl Window {
                     .source
                     .get_mut(..output.len())
                     .ok_or(Error::Internal("raster_source"))?;
-                source.copy_from_slice(&output);
+                let origin = storage.origin / scale;
+                let first = (rows.start / scale - origin) * width;
+                let past = ((rows.end / scale - origin + 1) * width).min(output.len());
+                source
+                    .get_mut(first..past)
+                    .zip(output.get(first..past))
+                    .map(|(source, output)| source.copy_from_slice(output))
+                    .ok_or(Error::Internal("raster_source"))?;
                 if rows.start != 0 {
-                    let above = (rows.start / scale - storage.origin / scale - 1) * width;
                     source
-                        .get_mut(above..above + width)
+                        .get_mut(first - width..first)
                         .ok_or(Error::Internal("raster_sao_border"))?
                         .copy_from_slice(previous);
                 }
-                let last = (rows.end / scale - storage.origin / scale - 1) * width;
+                let last = (rows.end / scale - origin - 1) * width;
                 previous.copy_from_slice(
                     source
                         .get(last..last + width)
@@ -440,8 +446,7 @@ impl Window {
         with_samples!(&frame.planes, S => self.offset_band::<S>(frame, start..end, storage))?;
         sink.samples(SampleBand {
             origin: self.origin,
-            dirty: start..self.reconstructed,
-            filtered_through: end,
+            rows: start..end,
             planes: &frame.planes,
         })?;
         self.filtered = end;
@@ -457,9 +462,7 @@ impl Window {
                 let scale = if component == 0 { 1 } else { 2 };
                 let width = frame.info.width as usize / scale;
                 let begin = (origin - self.origin) / scale * width;
-                let retained = plane.len() - begin;
                 plane.copy_within(begin.., 0);
-                plane.truncate(retained);
                 plane.resize((end - origin) / scale * width, Default::default());
             }
         });
@@ -767,17 +770,16 @@ pub(in crate::reconstruction) mod tests {
         }
 
         fn samples(&mut self, band: SampleBand<'_>) -> Result<()> {
-            assert_eq!(band.dirty.start, self.filtered);
-            assert!(band.filtered_through <= band.dirty.end);
-            assert!(band.dirty.end <= self.motion);
+            assert_eq!(band.rows.start, self.filtered);
+            assert!(band.rows.end <= self.motion);
             for component in 0..3 {
                 let scale = if component == 0 { 1 } else { 2 };
                 let width = self.picture.info.width as usize / scale;
                 let prefix = self.filtered / scale * width;
                 let plane = &self.picture.planes.words()[component];
                 assert_eq!(&plane[..prefix], &self.prefix[component]);
-                let begin = band.dirty.start / scale * width;
-                let end = band.dirty.end / scale * width;
+                let begin = band.rows.start / scale * width;
+                let end = band.rows.end / scale * width;
                 let origin = band.origin / scale * width;
                 with_samples!(band.planes, S => {
                     let source = &S::get(band.planes)?[component][begin - origin..end - origin];
@@ -785,9 +787,9 @@ pub(in crate::reconstruction) mod tests {
                 });
                 let plane = &self.picture.planes.words()[component];
                 assert_eq!(&plane[..prefix], &self.prefix[component]);
-                self.prefix[component] = plane[..band.filtered_through / scale * width].to_vec();
+                self.prefix[component] = plane[..band.rows.end / scale * width].to_vec();
             }
-            self.filtered = band.filtered_through;
+            self.filtered = band.rows.end;
             self.commits += 1;
             Ok(())
         }
