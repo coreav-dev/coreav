@@ -76,4 +76,17 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         assert_eq!(reconstruct(config, block, factors, output), reference);
         assert_eq!(samples, expected);
     }
+    let bytes = |samples: &[u16]| -> Option<Vec<u8>> {
+        samples.iter().map(|&value| value.try_into().ok()).collect()
+    };
+    let Some(prediction) = bytes(&prediction).filter(|_| depth.bits() == 8) else {
+        return;
+    };
+    for reconstruct in [reconstruct_residual, reconstruct_residual_scalar] {
+        let mut samples = prediction.clone();
+        let output = BlockMut::new(&mut samples, stride, size).unwrap();
+        let factors = (!flat).then_some(&scaling[..]);
+        assert_eq!(reconstruct(config, block, factors, output), reference);
+        assert_eq!(Some(samples), bytes(&expected));
+    }
 });

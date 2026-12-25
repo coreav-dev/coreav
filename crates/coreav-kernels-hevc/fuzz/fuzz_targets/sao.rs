@@ -2,6 +2,13 @@
 
 use coreav_kernels_hevc::{BitDepth, SaoBand, SaoClass, SaoEdge, sao_sample};
 
+fn bytes(samples: &[u16], depth: BitDepth) -> Option<Vec<u8>> {
+    if depth.bits() != 8 {
+        return None;
+    }
+    samples.iter().map(|&value| value.try_into().ok()).collect()
+}
+
 fn blocks(data: &[u8]) {
     let Some((&[flags, width, height, padding, position, a, b, c, d], data)) =
         data.split_first_chunk()
@@ -43,12 +50,23 @@ fn blocks(data: &[u8]) {
     if expected.is_ok() {
         assert_eq!(vector, scalar);
     }
+    let narrow = bytes(&source, depth).zip(bytes(&output, depth));
+    if let Some((source, mut output)) = narrow {
+        let actual = edge.apply_rows(&source, start, neighbour, &mut output, stride, size);
+        assert_eq!(actual, expected);
+        assert_eq!(Some(output), bytes(&scalar, depth));
+    }
+    let narrow = bytes(&output, depth);
     let (mut vector, mut scalar) = (output.clone(), output);
     let band = SaoBand::new(depth, offsets, position & 31).unwrap();
     let expected = band.apply_rows_scalar(&mut scalar, stride, size);
     assert_eq!(band.apply_rows(&mut vector, stride, size), expected);
     if expected.is_ok() {
         assert_eq!(vector, scalar);
+    }
+    if let Some(mut output) = narrow {
+        assert_eq!(band.apply_rows(&mut output, stride, size), expected);
+        assert_eq!(Some(output), bytes(&scalar, depth));
     }
 }
 
