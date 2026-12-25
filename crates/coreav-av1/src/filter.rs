@@ -1160,8 +1160,9 @@ mod tests {
         (buffered + units * size_of::<LrUnit>()) as u64 + rows.upscaled.map_or(0, |u| u.bytes())
     }
 
-    /// Every mix of CDEF strengths that are 0 and that are not, on flat and
-    /// on textured blocks, against [`Frame::whole`], which filters them all.
+    /// Every mix of CDEF strengths that are all 0 and that are not, on flat
+    /// and on textured blocks, against [`Frame::whole`], which filters them
+    /// all.
     #[test]
     fn cdef_leaves_out_only_what_changes_nothing() {
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
@@ -1184,7 +1185,10 @@ mod tests {
             hdr.loop_restoration.types = [RestorationType::None; 3];
             let mix = k % 16;
             let mut strength = |bit: usize, most: u64| {
-                std::array::from_fn(|_| ((mix >> bit) & 1) as u8 * (1 + below(most)) as u8)
+                std::array::from_fn(|_| {
+                    let on = (mix >> bit) & 1 == 1 && below(3) > 0;
+                    if on { 1 + below(most) as u8 } else { 0 }
+                })
             };
             hdr.cdef.damping = 3 + (k % 4) as u8;
             hdr.cdef.y_pri_strength = strength(0, 15);
