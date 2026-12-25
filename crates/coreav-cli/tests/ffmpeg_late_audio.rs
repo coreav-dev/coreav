@@ -88,6 +88,29 @@ fn start(dir: &Path, file: &str) -> f64 {
     .unwrap()
 }
 
+/// Only a seek or a limit can leave an output without its audio: a source
+/// whose audio track is empty is refused before any output.
+#[test]
+fn an_empty_audio_track_is_refused() {
+    let fixture = fixture("empty");
+    let dir = &fixture.0;
+    let video = ["-f", "lavfi", "-i", "color=s=64x48:r=25:d=1"];
+    let audio = ["-f", "lavfi", "-i", "sine=d=1", "-c:v", "libx264"];
+    ffmpeg(
+        dir,
+        &[&video[..], &audio, &["-c:a", "aac", "full.mp4"]].concat(),
+    );
+    emptied(dir, "full.mp4", 1, "empty.mp4");
+    for codec in ["aac", "libmp3lame"] {
+        let args = ["-i", "empty.mp4", "-c:v", "libx264", "-c:a", codec, "o.mp4"];
+        let result = native(dir, &args);
+        assert_eq!(result.status.code(), Some(4), "{codec}: {result:?}");
+        let message = String::from_utf8_lossy(&result.stderr);
+        assert!(message.contains("no samples"), "{codec}: {message}");
+        assert!(!dir.join("o.mp4").exists(), "{codec}");
+    }
+}
+
 /// The offset of the box `kind`, the `nth` one in the box at `parent`.
 fn child(bytes: &[u8], parent: usize, kind: &[u8; 4], nth: usize) -> usize {
     let word = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;

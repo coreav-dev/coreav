@@ -29,11 +29,13 @@ use crate::error::Failure;
 use args::{Interval, IntervalEnd, Kind2, Options, StreamSpec};
 use coreav_isobmff::Source;
 use model::{Selection, Sid, Value};
+use std::collections::HashSet;
 use std::io::Write;
 use writer::{Shown, Writer};
 
 pub use frames::Setup;
 pub use iso_pipe::{ALWAYS_HELD, FIRST_SAMPLES};
+pub use limits::{LARGE_TAG_BYTES, element_too_large, large_tags};
 
 /// Keys `ffprobe` prints that CoreAV leaves unknown, and why: named in
 /// `-show_entries`, they are refused.
@@ -225,6 +227,23 @@ impl Report {
         }
     }
 
+    /// Whether each section has a key once, whatever its ASCII case, and no
+    /// text with characters that replace invalid bytes. `ffprobe` keeps one
+    /// of such keys and places such characters otherwise.
+    fn tags_are_plain(&self) -> bool {
+        let streams = self.streams.iter().map(|stream| &stream.tags);
+        let chapters = self.chapters.iter().map(|chapter| &chapter.tags);
+        let sections = std::iter::once(&self.format_tags);
+        sections.chain(streams).chain(chapters).all(|tags| {
+            let mut keys = HashSet::new();
+            tags.iter().all(|(key, value)| {
+                keys.insert(key.to_ascii_lowercase())
+                    && !key.contains(char::REPLACEMENT_CHARACTER)
+                    && !value.contains(char::REPLACEMENT_CHARACTER)
+            })
+        })
+    }
+
     /// The report whose timing decides whether a stream copy is native.
     pub fn for_copy(&self) -> Report {
         let mut report = self.clone();
@@ -261,6 +280,9 @@ pub struct Report {
     pub tags_incomplete: bool,
     /// Whether complete ISO metadata establishes supported names, absent otherwise.
     pub iso_names_supported: Option<bool>,
+    /// A tag was read only because [`large_tags`] has room for it, and the
+    /// file's tags may not be the ones `ffprobe` shows.
+    pub long_tags_differ: bool,
     /// The chapters.
     pub chapters: Vec<Chapter>,
     /// The programs.

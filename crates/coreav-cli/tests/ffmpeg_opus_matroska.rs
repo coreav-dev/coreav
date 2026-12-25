@@ -753,6 +753,25 @@ fn a_long_title_displaces_no_other_tag() {
     }
 }
 
+/// `coreav ffprobe` refuses to print such a title, and an encode keeps it.
+#[test]
+fn a_long_title_that_is_not_utf8_is_encoded() {
+    let fixture = fixture("invalid-title");
+    let dir = &fixture.0;
+    let copy = ["-map_metadata", "-1", "-c", "copy", "-fflags", "+bitexact"];
+    let pipe = ["-f", "matroska", "-"];
+    let file = oracle(
+        dir,
+        &[&["-i", "in.mkv", "-map", "0:a"], &copy[..], &pipe].concat(),
+    );
+    let title = b"\xC0\x80".repeat(1 << 20);
+    std::fs::write(dir.join("x.mkv"), with_title(&file, &title)).unwrap();
+    success(coreav(dir, &["-i", "x.mkv", "-c:a", "libopus", "out.ogg"]));
+    let read = ffprobe(dir, "out.ogg");
+    let read = &read["streams"][0]["tags"]["title"];
+    assert!(read.as_str().is_some_and(|title| title.len() > 2 << 20));
+}
+
 /// Long tags of more elements than one read may visit are left out, and the
 /// file is encoded with the rest.
 #[test]

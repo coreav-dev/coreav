@@ -755,3 +755,29 @@ fn tags_chapters_attachments_and_track_flags_are_read() {
     assert_eq!(attachment.description.as_deref(), Some("font"));
     assert_eq!(&data[attachment.data_offset as usize..][..4], b"abcd");
 }
+
+/// Unsigned integers take at most 8 octets (RFC 8794 7.2), so a longer one is
+/// malformed and not past a limit.
+#[test]
+fn a_file_uid_over_eight_octets_is_malformed() {
+    let read = |uid: &[u8]| {
+        let attachments = el(0x1941_A469, &el(0x61A7, &el(0x46AE, uid)));
+        let track = video_track(1, "V_VP9", 16, 16, &[]);
+        let data = file(
+            "matroska",
+            &[info(Some(40.0)), el(TRACKS, &track), attachments],
+        );
+        probe_with_metadata(
+            SliceSource::new(&data),
+            &Limits::default(),
+            &Allowlist::all(),
+        )
+    };
+    let segment = read(&[0xFF; 8]).unwrap();
+    assert_eq!(segment.attachments[0].uid, Some(u64::MAX));
+    let segment = read(&[0; 9]);
+    assert!(
+        matches!(segment, Err(Error::InvalidElement { id: 0x46AE, .. })),
+        "{segment:?}"
+    );
+}
