@@ -14,6 +14,66 @@ import hevc_reference as ref
 import test_oracle
 
 
+def trained(source, base):
+    env = {k: v for k, v in os.environ.items() if not k.startswith('R2_')}
+    root = pathlib.Path('/tmp/m/trained')
+    root.mkdir(exist_ok=True)
+    raw = root / 'raw'
+    subprocess.run(['rm', '-rf', str(raw)], check=True)
+    host = 'x86_64-unknown-linux-gnu'
+
+    def build(flags, tag):
+        subprocess.run(['cargo', 'build', '--locked', '--release', '--target', host, '-p', 'coreav-backend-hevc',
+                        '--features', 'native-hevc,test-support', '--example', 'reference'], check=True,
+                       cwd=f'/tmp/m/{base}', env=dict(env, RUSTFLAGS=flags, CARGO_TARGET_DIR=str(root / tag)))
+        return root / tag / host / 'release/examples/reference'
+
+    probe = build(f'-Cprofile-generate={raw}', 'probe')
+    for threads in ('1', '4'):
+        subprocess.run([str(probe), str(source), 'decode', threads], check=True, stdout=subprocess.DEVNULL)
+    sysroot = subprocess.run(['rustc', '--print', 'sysroot'], check=True, capture_output=True, text=True,
+                             env=env).stdout.strip()
+    merged = root / 'merged.profdata'
+    subprocess.run([f'{sysroot}/lib/rustlib/{host}/bin/llvm-profdata', 'merge', '-o', str(merged), str(raw)], check=True)
+    final = root / 'trained.bin'
+    final.write_bytes(build(f'-Cprofile-use={merged}', 'use').read_bytes())
+    final.chmod(0o755)
+    return final
+
+
+def ceiling(identity, source, binaries, oracle, out):
+    base = next(iter(binaries))
+    arms = dict(binaries)
+    copy = pathlib.Path('/tmp/m/bins/copy.bin')
+    copy.write_bytes(binaries[base].read_bytes())
+    copy.chmod(0o755)
+    arms['copy'] = copy
+    arms['trained'] = trained(source, base)
+    row = dict(id=identity, arms={})
+    for arm, binary in arms.items():
+        row['arms'][arm] = dict(identity=ref.verify(binary, oracle, source, timeout=900), calls=[], calls4=[])
+    if len({json.dumps(a['identity'], sort_keys=True) for a in row['arms'].values()}) != 1:
+        raise ValueError('arm_output_differs')
+    frames = row['arms'][base]['identity']['frames']
+    names = tuple(arms)
+    for repeat in range(-1, 11):
+        shift = repeat % len(names)
+        order = names[shift:] + names[:shift]
+        if repeat % 2:
+            order = tuple(reversed(order))
+        for threads, calls in (('1', 'calls'), ('4', 'calls4')):
+            for arm in order:
+                stdout, receipt = ref.command([arms[arm], source, 'decode', threads], timeout=900)
+                ref.check_work('coreav', stdout, frames)
+                if json.loads(stdout)['thread_limit'] != int(threads):
+                    raise ValueError('thread_limit')
+                if repeat >= 0:
+                    row['arms'][arm][calls].append(dict(repeat=repeat, **receipt))
+    print(identity, {a: [statistics.median(c['wall'] for c in row['arms'][a][k]) for k in ('calls', 'calls4')]
+                     for a in names}, flush=True)
+    return row
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('--bins', type=pathlib.Path, required=True)
@@ -24,6 +84,7 @@ def main():
     p.add_argument('--repeats', type=int, default=5)
     p.add_argument('--count', default='1')
     p.add_argument('--annotate', default='')
+    p.add_argument('--ceiling', default='')
     args = p.parse_args()
     arms = tuple(args.arms.split(','))
     out = args.out
@@ -48,6 +109,11 @@ def main():
 
     try:
         for identity, source, _ in ref.inputs(selected, oracle, prepared, pool):
+            if args.ceiling == '1':
+                report['files'].append(ceiling(identity, source, binaries, oracle, out))
+                save()
+                source.unlink(missing_ok=True)
+                continue
             row = dict(id=identity, arms={})
             for arm, binary in binaries.items():
                 row['arms'][arm] = dict(identity=ref.verify(binary, oracle, source, timeout=900), calls=[])
