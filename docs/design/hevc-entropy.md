@@ -82,7 +82,7 @@ range, the shift and the next context with the bin, so the LPS case needs no
 further work. Without the assembly, the second build described below took 0.973
 of the time of the code before it on 24 inputs with one thread; with it, 0.944.
 
-The same CPUs also get a second build of the whole coefficient parser. It is
+The same CPUs also get a second build of the coefficient parser. It is
 the same safe source, inlined into one function that is compiled with BMI1,
 BMI2, LZCNT, MOVBE and POPCNT. `decision_run` is the exception: it stays a
 separate function, built for every x86-64 CPU around the same assembly. Building
