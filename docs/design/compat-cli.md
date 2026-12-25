@@ -2295,7 +2295,9 @@ on crafted files and the development set:
   least from, by a variance under 0.01 pictures, if the shortest gap is at
   least half a picture. Otherwise it is one over the clock's tick, or 90000/1
   where there is no clock or its ticks are shorter than 1/90000 second
-  (streams crafted with 1,000 patterns of times).
+  (streams crafted with 1,000 patterns of times). In 17 of them `ffprobe`
+  states another rate, by a rule that was not found: 13 have 4 to 13 pictures,
+  and 4 step at 85.6 pictures a second.
 - Rejected for both rates: the closest common rate to the mean step, which
   gave no rate for uneven times, and an average that counts a picture as often
   as its timing message shows it. Below about 20 pictures `ffprobe` lets such
