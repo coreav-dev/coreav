@@ -250,10 +250,15 @@ pub(super) fn decide(
                     colocated: sources.colocated.get(address),
                     hint: sources.hints.get(address),
                 };
-                if slice.b {
+                let scope = if slice.b {
                     search.b_candidates(slots, motions, &mut refusal)?
                 } else {
                     search.candidates(slots, motions, &mut refusal)?
+                };
+                if slice.brightness_changes {
+                    scope.unlimited()
+                } else {
+                    scope
                 }
             };
             let available = intra_availability(border);
@@ -362,6 +367,7 @@ mod tests {
                     frame_num: 0,
                     qp: 28,
                     compact: false,
+                    brightness_changes: false,
                 },
                 Sources {
                     refs: [&[], &[]],
