@@ -210,6 +210,8 @@ fn encoded_flv_matches_the_oracle() {
         "artist=",
         "company_name=x",
         "genre=y",
+        "date=2020",
+        "album=z",
     ] {
         tagged.extend(["-metadata", tag]);
     }
@@ -270,6 +272,45 @@ fn other_flv_and_realtime_commands_are_refused() {
     ] {
         refused(&["-re", "-i", &plain], options, output);
     }
+    // Several inputs, several outputs, a list, and standard streams.
+    let list = files.path("list.txt");
+    std::fs::write(&list, "file plain.mp4\n").unwrap();
+    let both = files.path("both.mp4");
+    let encode = ["-c:v", "libx264", "-c:a", "aac"];
+    let two = ["-i", &plain, "-i", &plain, "-map", "0:v", "-map", "1:a"];
+    refused(&two, &encode, "out.flv");
+    refused(&[&["-re"][..], &two].concat(), &encode, "out.mp4");
+    refused(
+        &["-re", "-i", &plain],
+        &[&encode[..], &[&both], &encode].concat(),
+        "out.mkv",
+    );
+    refused(
+        &["-i", &plain],
+        &[&encode[..], &[&both], &encode].concat(),
+        "out.flv",
+    );
+    for output in ["out.flv", "out.mp4"] {
+        let input = ["-re", "-f", "concat", "-safe", "0", "-i", &list];
+        refused(&input, &encode, output);
+    }
+    for args in [
+        [&["-i", &plain][..], &encode, &["-f", "flv", "-"]].concat(),
+        [
+            &["-re", "-i", &plain][..],
+            &encode,
+            &["-f", "matroska", "-"],
+        ]
+        .concat(),
+        [&["-i", "-"][..], &encode, &["-f", "flv", &both]].concat(),
+    ] {
+        let mut command = coreav(&args);
+        let input = std::fs::File::open(&plain).unwrap();
+        let output = command.stdin(input).output().unwrap();
+        assert_eq!(output.status.code(), Some(4), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+    }
+    std::fs::remove_file(&list).unwrap();
     let mut left: Vec<_> = std::fs::read_dir(&files.0)
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
