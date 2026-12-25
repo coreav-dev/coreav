@@ -158,6 +158,7 @@ unsafe fn store<S: Sample>(output: *mut S, lanes: usize, value: __m256i) {
     }
 }
 
+#[inline]
 const fn group(remaining: usize) -> usize {
     match remaining {
         16.. => 16,
@@ -166,11 +167,13 @@ const fn group(remaining: usize) -> usize {
     }
 }
 
+#[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn table(entries: [i8; 16]) -> __m256i {
     _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(entries.as_ptr().cast()) })
 }
 
+#[inline]
 #[target_feature(enable = "avx2")]
 fn select(table: __m256i, index: __m256i) -> __m256i {
     _mm256_srai_epi16::<8>(_mm256_slli_epi16::<8>(_mm256_shuffle_epi8(table, index)))
@@ -179,6 +182,7 @@ fn select(table: __m256i, index: __m256i) -> __m256i {
 static ACTIVE: [[u16; 16]; 2] = [[1; 16], [0; 16]];
 
 /// Adds the lanes below `count` where `original` and `value` differ to 64-bit totals.
+#[inline]
 #[target_feature(enable = "avx2")]
 fn tally(changed: __m256i, original: __m256i, value: __m256i, count: usize) -> __m256i {
     let active = unsafe {
@@ -189,6 +193,7 @@ fn tally(changed: __m256i, original: __m256i, value: __m256i, count: usize) -> _
     _mm256_add_epi64(changed, _mm256_sad_epu8(differs, _mm256_setzero_si256()))
 }
 
+#[inline]
 #[target_feature(enable = "avx2")]
 fn total(changed: __m256i) -> u64 {
     let half = _mm_add_epi64(

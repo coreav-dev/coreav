@@ -348,6 +348,7 @@ impl EdgeSegment {
     }
 }
 
+#[inline]
 pub(crate) fn check_run(
     length: usize,
     stride: usize,
@@ -653,6 +654,7 @@ impl SaoBand {
     }
 }
 
+#[inline]
 pub(crate) fn check_block(
     length: usize,
     stride: usize,
@@ -803,6 +805,7 @@ impl SaoEdge {
     }
 }
 
+#[inline]
 pub(crate) fn check_edge_block(
     source: usize,
     [start, neighbour]: [usize; 2],

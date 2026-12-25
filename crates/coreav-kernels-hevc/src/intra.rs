@@ -17,6 +17,7 @@ fn get<T: Copy>(samples: &[T], index: usize) -> Result<T, Error> {
     samples.get(index).copied().ok_or(Error::Buffer)
 }
 
+#[inline]
 fn angle(mode: u8) -> i32 {
     match mode {
         2 | 34 => 32,
@@ -39,6 +40,7 @@ fn angle(mode: u8) -> i32 {
     }
 }
 
+#[inline]
 fn inv_angle(mode: u8) -> i32 {
     match mode {
         11 | 25 => -4096,
@@ -332,6 +334,7 @@ const SCRATCH_BYTES: usize = core::mem::size_of::<IntraReferences>()
     + core::mem::size_of::<[[u16; 32]; 32]>();
 const _: () = assert!(SCRATCH_BYTES <= crate::SCRATCH_BYTES);
 
+#[inline]
 fn smooths(config: IntraPrediction, n: usize) -> bool {
     let mode = i32::from(config.mode.number());
     let distance = mode.abs_diff(26).min(mode.abs_diff(10));
@@ -344,6 +347,7 @@ fn smooths(config: IntraPrediction, n: usize) -> bool {
 }
 
 /// Filters every reference but the first and last, by 8.4.4.2.3.
+#[inline]
 fn smooth(config: IntraPrediction, original: &References, n: usize) -> Result<References, Error> {
     let mut p = *original;
     let [first, quarter, corner, middle, last] = [
@@ -493,6 +497,7 @@ fn predict<S: Sample, const N: usize>(
 
 /// Projects both edges on the prediction direction. Index `N` holds the corner. The entry
 /// after the last reference is read only with weight zero.
+#[inline]
 fn main_reference<const N: usize>(p: &References, mode: u8) -> Result<MainReference, Error> {
     let c = 2 * N;
     let mut reference = [0; 98];

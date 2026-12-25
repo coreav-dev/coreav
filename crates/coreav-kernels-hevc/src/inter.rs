@@ -122,6 +122,7 @@ impl InterSupport {
     }
 
     /// The horizontal and vertical filters; no coefficients at a full-sample position.
+    #[inline]
     fn filters(&self, component: Component) -> Result<[&'static [i32]; 2], Error> {
         let [x, y] = self.phase.map(|phase| match phase {
             0 => Ok(&[][..]),
@@ -193,6 +194,7 @@ impl InterPrediction {
     }
 }
 
+#[inline]
 fn coefficients(component: Component, phase: i16) -> Result<&'static [i32], Error> {
     let index = usize::try_from(phase - 1).map_err(|_| Error::Buffer)?;
     match component {
@@ -972,6 +974,7 @@ pub(crate) struct Combine {
 }
 
 impl Combine {
+    #[inline]
     pub(crate) fn sample(self, first: i32, second: i32) -> u16 {
         let sum = first * self.weights[0] + second * self.weights[1] + self.add;
         ((sum >> self.shift) + self.offset).clamp(0, self.maximum) as u16

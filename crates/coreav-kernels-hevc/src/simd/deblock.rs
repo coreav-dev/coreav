@@ -81,6 +81,7 @@ struct Pair {
 }
 
 impl Pair {
+    #[inline]
     fn new(segments: &[EdgeSegment]) -> Option<Self> {
         let (segments, both) = match *segments {
             [first, second] => ([first, second], true),
@@ -90,6 +91,7 @@ impl Pair {
         (segments[0].active() || segments[1].active()).then_some(Self { segments, both })
     }
 
+    #[inline]
     #[target_feature(enable = "avx2")]
     fn lanes(&self, value: impl Fn(EdgeSegment) -> i16) -> __m256i {
         _mm256_set_m128i(
@@ -98,6 +100,7 @@ impl Pair {
         )
     }
 
+    #[inline]
     #[target_feature(enable = "avx2")]
     fn protected(&self) -> __m256i {
         let [[p0, q0], [p1, q1]] = self.segments.map(|segment| segment.protected);
@@ -110,26 +113,31 @@ impl Pair {
     }
 }
 
+#[inline]
 #[target_feature(enable = "avx2")]
 fn swap(value: __m256i) -> __m256i {
     _mm256_shuffle_epi32::<0x4e>(value)
 }
 
+#[inline]
 #[target_feature(enable = "avx2")]
 fn first_line(value: __m256i) -> __m256i {
     _mm256_shufflehi_epi16::<0>(_mm256_shufflelo_epi16::<0>(value))
 }
 
+#[inline]
 #[target_feature(enable = "avx2")]
 fn last_line(value: __m256i) -> __m256i {
     _mm256_shufflehi_epi16::<0xff>(_mm256_shufflelo_epi16::<0xff>(value))
 }
 
+#[inline]
 #[target_feature(enable = "avx2")]
 fn clamp(value: __m256i, low: __m256i, high: __m256i) -> __m256i {
     _mm256_min_epi16(_mm256_max_epi16(value, low), high)
 }
 
+#[inline]
 #[target_feature(enable = "avx2")]
 fn around(value: __m256i, center: __m256i, radius: __m256i) -> __m256i {
     clamp(
@@ -206,6 +214,7 @@ fn differences<const N: usize>(before: [__m256i; N], after: [__m256i; N]) -> [u6
 }
 
 /// True when an active segment holds a sample above `maximum`.
+#[inline]
 #[target_feature(enable = "avx2")]
 fn rejects<const N: usize>(samples: [__m256i; N], active: __m256i, maximum: __m256i) -> bool {
     let mut seen = _mm256_setzero_si256();
@@ -309,6 +318,7 @@ unsafe fn luma<S: Sample, const VERTICAL: bool>(
 
 /// Filters distances 3, 2, 1 and 0 from the boundary; returns new distances 2, 1 and 0,
 /// or nothing when no segment passes its activity threshold.
+#[inline]
 #[target_feature(enable = "avx2")]
 fn luma_lanes(
     [far, outer, inner, center]: [__m256i; 4],

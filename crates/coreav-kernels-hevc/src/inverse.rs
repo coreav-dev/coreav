@@ -178,6 +178,7 @@ pub fn reconstruct_residual_scalar<S: Sample>(
 static FLAT: [u8; 32 * 32] = [16; 32 * 32];
 
 /// The block's scaling factors, or why the block cannot be transformed.
+#[inline]
 fn check(config: Reconstruction, size: BlockSize, scaling: Option<&[u8]>) -> Result<&[u8], Error> {
     let n = size.side();
     if matches!(
@@ -212,6 +213,7 @@ pub(crate) struct Quantizer {
 }
 
 impl Quantizer {
+    #[inline]
     fn new(config: Reconstruction, size: BlockSize) -> Self {
         Self {
             level_scale: match config.qp % 6 {

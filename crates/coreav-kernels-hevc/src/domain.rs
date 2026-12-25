@@ -132,6 +132,7 @@ impl BitDepth {
         Ok(())
     }
 
+    #[inline]
     pub(crate) fn clip(self, sample: i64) -> u16 {
         sample.clamp(0, i64::from(self.max_sample())) as u16
     }
@@ -155,6 +156,7 @@ impl BlockSize {
         self.0 as usize
     }
 
+    #[inline]
     pub(crate) fn log2(self) -> u32 {
         self.0.ilog2()
     }
