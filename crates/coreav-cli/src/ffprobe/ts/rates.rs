@@ -83,10 +83,10 @@ impl Span {
         self.seen += 1;
         self.last = None;
         self.clock = clock.filter(|clock| !too_fast(*clock));
+        self.over = self.ticks >= 5 * TIMESCALE;
         let (Some(_), Some(ticks)) = (self.clock, ticks) else {
             return;
         };
-        self.over = self.ticks >= 5 * TIMESCALE;
         if !self.over && self.seen > 2 {
             self.last = Some(fields);
             self.fields += u64::from(fields);
