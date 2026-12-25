@@ -210,6 +210,17 @@ impl Recorder {
     }
 
     pub(super) fn output(&mut self, path: &Path) -> Result<(), Stop> {
+        // A repeated frame has a record of its own for every output.
+        if let Some(repeated) = self.frames.last().filter(|f| f.get("output").is_some()) {
+            if self.frames.len() >= MAX_FRAMES {
+                return Err(invalid("image capture requires bounded RGB24 frames"));
+            }
+            let mut repeated = repeated.clone();
+            if let Some(object) = repeated.as_object_mut() {
+                object.insert("ordinal".to_owned(), json!(self.frames.len()));
+            }
+            self.frames.push(repeated);
+        }
         let frame = self
             .frames
             .last_mut()

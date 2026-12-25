@@ -26,6 +26,8 @@ mod frames;
 mod image_capture;
 #[cfg(feature = "native-h264-encoder")]
 pub mod native_h264;
+#[cfg(feature = "thumbnail")]
+mod pacing;
 mod pcm;
 mod raw_audio;
 mod several;

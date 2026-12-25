@@ -1,0 +1,230 @@
+//! Which output frames each decoded frame gives at a constant output rate
+//! (`docs/design/frame-output.md`, "Constant output rate").
+
+use coreav_isobmff::Rational;
+
+/// The most output frames the pinned FFmpeg gives for one source frame:
+/// it skips a source frame that asks for more.
+const MAX_REPEATS: i128 = 3_240_000;
+
+/// Steps of [`Pacer`]'s positions per output frame are multiples of this,
+/// so that 1.1, 0.6 and one half are whole numbers of steps.
+const PARTS: i128 = 10;
+
+/// `-ss` and `-t` on one side of `-i`, in ticks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Window {
+    pub start: Option<i128>,
+    pub duration: Option<i128>,
+}
+
+/// A [`Window`] and the first frame it let through, which its duration
+/// counts from.
+#[derive(Debug)]
+struct Trim {
+    window: Window,
+    first: Option<i128>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Trimmed {
+    Before,
+    At(i128),
+    After,
+}
+
+impl Trim {
+    fn new(window: Window) -> Self {
+        Self {
+            window,
+            first: None,
+        }
+    }
+
+    fn take(&mut self, time: i128) -> Option<Trimmed> {
+        let start = self.window.start;
+        if start.is_some_and(|start| time < start) {
+            return Some(Trimmed::Before);
+        }
+        let first = *self.first.get_or_insert(time);
+        let since = time.checked_sub(first)?;
+        if self.window.duration.is_some_and(|d| since >= d) {
+            return Some(Trimmed::After);
+        }
+        Some(Trimmed::At(time.checked_sub(start.unwrap_or(0))?))
+    }
+}
+
+/// What to write when a decoded frame arrives.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Writes {
+    /// How often to write the decoded frame before it again.
+    pub previous: u64,
+    /// How often to write the frame itself; 0 drops it.
+    pub current: u64,
+}
+
+/// Repeats and drops frames to keep the output's rate.
+#[derive(Debug)]
+pub(super) struct Pacer {
+    input: Trim,
+    output: Trim,
+    /// Positions per tick and per output frame.
+    per_tick: i128,
+    per_frame: i128,
+    /// The first frame starts the output wherever it lies.
+    starts_anywhere: bool,
+    /// The number of the next output frame.
+    next: i128,
+    /// The output frame numbers at or past the output's `-t`.
+    end: Option<i128>,
+    any: bool,
+    done: bool,
+    /// [`Writes::previous`] of the last three frames.
+    repeated: [u64; 3],
+}
+
+impl Pacer {
+    /// Times are in ticks of `time_base` seconds from the input's start.
+    /// `None` when the numbers are out of range.
+    pub fn new(
+        time_base: Rational,
+        rate: Rational,
+        input: Window,
+        output: Window,
+        starts_anywhere: bool,
+    ) -> Option<Self> {
+        let per_tick = time_base.num.checked_mul(rate.num)?.checked_mul(PARTS)?;
+        let per_frame = i128::from(time_base.den)
+            .checked_mul(i128::from(rate.den))?
+            .checked_mul(PARTS)?;
+        if per_tick <= 0 || per_frame <= 0 {
+            return None;
+        }
+        let end = match output.duration {
+            Some(ticks) => Some(ceil_div(ticks.checked_mul(per_tick)?, per_frame)?),
+            None => None,
+        };
+        Some(Self {
+            input: Trim::new(input),
+            output: Trim::new(output),
+            per_tick,
+            per_frame,
+            starts_anywhere,
+            next: 0,
+            end,
+            any: false,
+            done: false,
+            repeated: [0; 3],
+        })
+    }
+
+    /// Whether no later frame changes the output.
+    pub fn done(&self) -> bool {
+        self.done
+    }
+
+    /// Takes the next frame in presentation order. The outer `None` is an
+    /// arithmetic overflow, the inner one a frame outside the options' time
+    /// windows.
+    pub fn take(&mut self, time: i128, duration: i128) -> Option<Option<Writes>> {
+        if self.done {
+            return Some(None);
+        }
+        let time = match self.input.take(time)? {
+            Trimmed::At(time) => match self.output.take(time)? {
+                Trimmed::At(time) => time,
+                Trimmed::Before => return Some(None),
+                Trimmed::After => {
+                    self.done = true;
+                    return Some(None);
+                }
+            },
+            Trimmed::Before => return Some(None),
+            Trimmed::After => {
+                self.done = true;
+                return Some(None);
+            }
+        };
+        let first = !std::mem::replace(&mut self.any, true);
+        let mut position = time.checked_mul(self.per_tick)?;
+        // FFmpeg places a frame between two output frames a little late:
+        // an exact half counts as more than one half.
+        let mut late = position.checked_rem(self.per_frame)? != 0;
+        if first && self.starts_anywhere && position.checked_mul(2)? >= self.per_frame {
+            self.next = round(position, self.per_frame, late)?;
+            position = self.next.checked_mul(self.per_frame)?;
+            late = false;
+        }
+        let ahead = position.checked_sub(self.next.checked_mul(self.per_frame)?)?;
+        let reach = ahead.checked_add(duration.checked_mul(self.per_tick)?)?;
+        let tenth = self.per_frame.checked_div(PARTS)?;
+        let margin = tenth.checked_mul(11)?;
+        let above = |value: i128| value > margin || (late && value == margin);
+        let (mut total, mut previous) = (1, 0);
+        if reach < margin.checked_neg()? {
+            total = 0;
+        } else if above(reach) {
+            total = round(reach, self.per_frame, late)?;
+            if above(ahead) {
+                previous = round(
+                    ahead.checked_sub(tenth.checked_mul(6)?)?,
+                    self.per_frame,
+                    late,
+                )?;
+            }
+        }
+        if total > MAX_REPEATS {
+            (total, previous) = (0, 0);
+        }
+        let previous = u64::try_from(previous.min(total)).ok()?;
+        let [a, b, _] = self.repeated;
+        self.repeated = [previous, a, b];
+        let writes = self.cut(total)?;
+        let previous = previous.min(writes);
+        Some(Some(Writes {
+            previous,
+            current: writes.checked_sub(previous)?,
+        }))
+    }
+
+    /// How often to write the last frame again at the end of the input.
+    pub fn finish(&mut self) -> Option<u64> {
+        if !self.any {
+            return Some(0);
+        }
+        let mut repeated = self.repeated;
+        repeated.sort_unstable();
+        let [_, middle, _] = repeated;
+        self.cut(i128::from(middle))
+    }
+
+    /// Counts `total` output frames, and returns how many of them lie before
+    /// the output's end.
+    fn cut(&mut self, total: i128) -> Option<u64> {
+        let after = self.next.checked_add(total)?;
+        let kept = match self.end {
+            Some(end) => {
+                self.done |= after >= end;
+                total.min(end.checked_sub(self.next)?.max(0))
+            }
+            None => total,
+        };
+        self.next = after;
+        u64::try_from(kept).ok()
+    }
+}
+
+/// `value / per` rounded to the nearest whole number; an exact half goes up
+/// when `late`, else to the even number.
+fn round(value: i128, per: i128, late: bool) -> Option<i128> {
+    let whole = value.div_euclid(per);
+    let twice = value.rem_euclid(per).checked_mul(2)?;
+    let up = twice > per || (twice == per && (late || whole.rem_euclid(2) == 1));
+    whole.checked_add(i128::from(up))
+}
+
+fn ceil_div(value: i128, per: i128) -> Option<i128> {
+    let whole = value.div_euclid(per);
+    whole.checked_add(i128::from(value.rem_euclid(per) != 0))
+}
