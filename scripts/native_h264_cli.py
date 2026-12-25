@@ -394,6 +394,9 @@ def oracle_rates(stream, rate, common):
 
 def unchanged_outputs(args, root, source_path, environment, fallback_environment, *, commands=None,
                       skip=()):
+    """Compares outputs with those of the base binaries: whole bytes, or, of
+    a Matroska copy whose bytes changed, all but its tags, title and track
+    names, which `ffmpeg_matroska.rs` compares with FFmpeg's."""
     if commands is None:
         commands = [('default-copy', ['-c', 'copy']),
                     ('external', ['-an', '-c:v', 'libx264', '-crf', '23'])]
@@ -411,8 +414,11 @@ def unchanged_outputs(args, root, source_path, environment, fallback_environment
                 selected_environment = fallback_environment if container == 'mkv' else environment
                 for binary, output in ((baseline, previous), (candidate, current)):
                     run([binary, 'ffmpeg', '-i', source_path, *command, output], env=selected_environment)
-                same(current.read_bytes(), previous.read_bytes(),
-                     f'actual-base/{container}/{label}/{mode}/whole bytes')
+                actual, expected, compared = current.read_bytes(), previous.read_bytes(), 'whole bytes'
+                if actual != expected and (container, label) == ('mkv', 'default-copy'):
+                    actual, expected = map(matroska.without_tags, (actual, expected))
+                    compared = 'elements without tags'
+                same(actual, expected, f'actual-base/{container}/{label}/{mode}/{compared}')
                 groups.setdefault(f'{container}-{mode}', []).append(label)
     return groups
 

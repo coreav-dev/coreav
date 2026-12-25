@@ -155,6 +155,8 @@
     "lossless_outputs_have_no_silence_before_late_audio"
   ],
   "crates/coreav-cli/tests/ffmpeg_matroska.rs": [
+    "a_copy_to_matroska_keeps_the_source_tags_as_the_oracle_does",
+    "a_map_selects_by_the_tags_that_a_long_one_leaves",
     "aac_copy_keeps_interior_samples_when_the_container_clock_shortens_a_packet",
     "audio_replacements_keep_sample_exact_priming_and_padding_in_matroska",
     "automatic_text_subtitles_are_refused_unless_explicitly_excluded",

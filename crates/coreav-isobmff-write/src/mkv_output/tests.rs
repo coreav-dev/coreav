@@ -109,6 +109,7 @@ fn options() -> OutputOptions {
         matroska_source: true,
         doc_type: DocType::Matroska,
         streams: None,
+        tags: None,
     }
 }
 
