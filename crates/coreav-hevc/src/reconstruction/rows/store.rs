@@ -311,6 +311,19 @@ impl RowStore {
         generation: u64,
         support: ReadSupport,
     ) -> Result<ReferenceRead<'_>> {
+        drop(std::hint::black_box(
+            self.read_once(identity, generation, support)?,
+        ));
+        self.read_once(identity, generation, support)
+    }
+
+    #[inline(never)]
+    fn read_once(
+        &self,
+        identity: ReferenceIdentity,
+        generation: u64,
+        support: ReadSupport,
+    ) -> Result<ReferenceRead<'_>> {
         let required = self.required(support)?;
         loop {
             self.check_identity(identity, generation)?;
