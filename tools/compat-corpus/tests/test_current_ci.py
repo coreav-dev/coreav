@@ -554,18 +554,93 @@ class PinnedOracle(unittest.TestCase):
             if packet[1] & 64 and pid(packet) == 256 and packet[at + 7] >> 6 == 3:
                 packet[at + 18] ^= 14
 
+        def tables_once(packets):
+            kept, seen = [], set()
+            for packet in packets:
+                if pid(packet) not in (0, 0x1000) or pid(packet) not in seen:
+                    kept.append(packet)
+                seen.add(pid(packet))
+            return kept
+
+        def last_checksum(table):
+            def edited(packets):
+                packet = [p for p in packets if pid(p) == table][-1]
+                packet[8 + ((packet[6] & 15) << 8 | packet[7]) - 1] ^= 1
+                return packets
+            return edited
+
+        def section(packet):
+            return packet[5:8 + ((packet[6] & 15) << 8 | packet[7])]
+
+        def later(table, change):
+            """Every section of `table` but the first changed, with a right checksum."""
+            def edited(packets):
+                for packet in [p for p in packets if pid(p) == table][1:]:
+                    changed = section(packet)[:-4]
+                    change(changed)
+                    changed[1:3] = (0xb000 | len(changed) + 1).to_bytes(2, 'big')
+                    packet[5:] = (changed + checksum(changed)).ljust(183, b'\xff')
+                return packets
+            return edited
+
+        def without(start):
+            def change(table):
+                del table[start:]
+            return change
+
+        def other_id(table):
+            table[0] = 0x42
+
+        def announced(table):
+            table[5] &= ~1
+
+        def next_version(table):
+            table[5] ^= 2
+
+        def several(table):
+            table[7] = 1
+
+        def split(table):
+            def edited(packets):
+                result, count = [], 0
+                for packet in packets:
+                    if pid(packet) != table:
+                        result.append(packet)
+                        continue
+                    whole = section(packet)
+                    result += [packet[:3] + bytes([0x30 | count & 15, 175, 0]) + b'\xff' * 174 + b'\0' + whole[:7],
+                               bytearray([0x47, table >> 8, table & 255, 0x10 | count + 1 & 15])
+                               + whole[7:].ljust(184, b'\xff')]
+                    count += 2
+                return result
+            return edited
+
+        def second(packets):
+            packet = [p for p in packets if pid(p) == 0x1000][-1]
+            packet[5:] = (section(packet) * 2).ljust(183, b'\xff')
+            return packets
+
+        def flagged(at, bits):
+            def change(packet):
+                if pid(packet) == 0x1000:
+                    packet[at] |= bits
+            return each(change)
+
+        def checksum(data):
+            crc = 0xffffffff
+            for byte in data:
+                crc ^= byte << 24
+                for _ in range(8):
+                    crc = (crc << 1 ^ (0x04c11db7 if crc & 1 << 31 else 0)) & 0xffffffff
+            return crc.to_bytes(4, 'big')
+
         def program(change):
             def changed(packet):
                 if pid(packet) != 0x1000:
                     return
                 change(packet)
                 end = 8 + ((packet[6] & 15) << 8 | packet[7]) - 4
-                crc = 0xffffffff
-                for byte in packet[5:end]:
-                    crc ^= byte << 24
-                    for _ in range(8):
-                        crc = (crc << 1 ^ (0x04c11db7 if crc & 1 << 31 else 0)) & 0xffffffff
-                packet[end:end + 4] = crc.to_bytes(4, 'big')
+                packet[end:end + 4] = checksum(packet[5:end])
             return each(changed)
 
         def language(packet):
@@ -592,6 +667,17 @@ class PinnedOracle(unittest.TestCase):
             'transport clock interval': [rare_clock],
             'transport arrival': [clock(other_hour), moved(False), moved(True)],
             'transport packets': [each(decode_times)],
+            'transport program tables: too far apart': [tables_once],
+            'transport program tables: a wrong table checksum': [last_checksum(0), last_checksum(0x1000)],
+            'transport program tables: a table split over packets': [split(0), split(0x1000)],
+            'transport program tables: a second table in a packet': [second],
+            'transport program tables: a wrong table ID': [later(0, other_id), later(0x1000, other_id)],
+            'transport program tables: a table not yet in force': [later(0, announced), later(0x1000, announced)],
+            'transport program tables: a table of several sections': [later(0, several), later(0x1000, several)],
+            'transport program tables: a table that changes': [later(0, without(8)), later(0x1000, without(12)),
+                                                               later(0x1000, without(-11)),
+                                                               later(0x1000, next_version)],
+            'transport program tables: a table marked as damaged or scrambled': [flagged(1, 128), flagged(3, 192)],
             'transport streams or tags': [program(language), program(clock_pid)],
             'random access marks': [each(no_marks), each(every_mark)],
         }
