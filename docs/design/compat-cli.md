@@ -1720,7 +1720,7 @@ comparisons and baseline reporting are retained. The report adds separate
 refused, verified, unverified and failed counts. These are current-CI
 outcomes, not revised historical B1 verdicts or measured V2 coverage.
 
-**Mapped copies in current CI.** A single MP4 or Matroska output can
+**Mapped copies in current CI.** A single MP4, Matroska or MPEG-TS output can
 qualify copied H.264, AAC, VP9 and Opus streams for exact decoded-output
 verification. The successful pinned reference command must report a
 complete `Stream mapping:` block: every output stream has exactly one

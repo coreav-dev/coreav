@@ -244,6 +244,17 @@ class CopyMapping(unittest.TestCase):
             with self.subTest(lines=lines):
                 self.assertEqual(self.mapping(lines), ())
 
+    def test_transport_muxer_diagnostics_do_not_replace_or_end_mapping_validation(self):
+        notes = ['[mpegts @ 0x125e20e10] frame size not set',
+                 '[mpegts @ 0x125e20e10] service 1 using PCR in pid=256, pcr_period=0ms',
+                 '[mpegts @ 0x125e20e10] muxrate VBR, sdt every 500 ms, pat/pmt every 100 ms']
+        self.assertEqual(self.mapping([notes[0], *self.lines, *notes]), ((0, 0, 4), (1, 1, 8)))
+        for note in notes:
+            for lines in ([self.lines[0], note], [*self.lines, note, self.lines[0]], [*self.lines, note + ' x'],
+                          [self.lines[0], note, self.lines[1].replace('(copy)', '(aac -> aac)')]):
+                with self.subTest(lines=lines):
+                    self.assertEqual(self.mapping(lines), ())
+
     def test_copied_audio_compares_its_complete_rational_frame_timeline(self):
         for codec in ('aac', 'opus'):
             stream = {'index': 0, 'codec_type': 'audio', 'codec_name': codec, 'sample_fmt': 'fltp',
@@ -472,6 +483,27 @@ class PinnedOracle(unittest.TestCase):
                                 self.assertEqual(result[0], 'failed', result)
                         shifted = args[:-1] + ['-output_ts_offset', '1', 'OUTPUT']
                         self.assertEqual(self.copy_case(work, args, bindings, shifted)[0], 'failed')
+
+    def test_transport_stream_copies_are_verified_and_wrong_ones_fail(self):
+        rows = [json.loads(line) for line in (HERE / 'commands-v1/commands.jsonl').read_text().splitlines()]
+        commands = [r['args'] for r in rows if r['tool'] == 'ffmpeg' and r['args'][-3:] == ['-f', 'mpegts', 'OUTPUT']
+                    and r['args'].count('-i') == 1 and 'copy' in r['args'] and 'concat' not in r['args']]
+        self.assertEqual(len(commands), 3)
+        with tempfile.TemporaryDirectory() as tmp:
+            work = pathlib.Path(tmp)
+            bindings = self.copy_sources(work, 'libx264', 'aac')
+            for args in commands:
+                with self.subTest(args=args):
+                    result = self.copy_case(work, args, bindings)
+                    self.assertEqual(result[0], 'verified', result)
+            for stream in (0, 1):
+                args = ['-i', 'INPUT', '-i', 'INPUT2', '-map', f'1:{stream}', '-c', 'copy', '-f', 'mpegts', 'OUTPUT']
+                self.assertEqual(self.copy_case(work, args, bindings)[0], 'verified')
+                wrongs = [[wrong if a == f'1:{stream}' else a for a in args]
+                          for wrong in (f'0:{stream}', f'1:{stream + 2}')]
+                for wrong in [*wrongs, args[:-1] + ['-output_ts_offset', '1', 'OUTPUT']]:
+                    with self.subTest(wrong=wrong):
+                        self.assertEqual(self.copy_case(work, args, bindings, wrong)[0], 'failed')
 
     def test_byte_different_audio_passes_but_one_wrong_sample_fails(self):
         with tempfile.TemporaryDirectory() as tmp:

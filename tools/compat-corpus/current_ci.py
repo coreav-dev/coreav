@@ -17,6 +17,13 @@ import oracle_pin
 import test_oracle
 
 
+MUXER_DIAGNOSTIC = re.compile(
+    r'\[mp4 @ 0x[0-9a-fA-F]+\] track \d+: codec frame size is not set'
+    r'|\[mpegts @ 0x[0-9a-fA-F]+\] (?:frame size not set'
+    r'|service \d+ using PCR in pid=\d+, pcr_period=\d+ms'
+    r'|muxrate VBR, sdt every \d+ ms, pat/pmt every \d+ ms)')
+
+
 def reporter():
     spec = importlib.util.spec_from_file_location('current_ci_reporter', HERE / 'run.py')
     module = importlib.util.module_from_spec(spec)
@@ -44,7 +51,7 @@ def copy_mapping(stderr, sources, reference):
             break
         if not line.strip():
             continue
-        if re.fullmatch(r'\[mp4 @ 0x[0-9a-fA-F]+\] track \d+: codec frame size is not set', line):
+        if MUXER_DIAGNOSTIC.fullmatch(line):
             continue
         match = re.fullmatch(r'\s+Stream #(\d+):(\d+)(?:\[[^]\r\n]*\])? -> #(\d+):(\d+) \(copy\)', line)
         if not match:
@@ -107,7 +114,7 @@ def verify(args, bindings, candidate, reference, env, ffmpeg, ffprobe, scratch):
                                  for s in videos):
                 return 'unverified', 'no_oracle: PNG/BMP colour conversion'
         mapping = copy_mapping(stderr, [sources[n] for n in names], listing) if (
-            len(theirs) == 1 and form in (None, 'mp4', 'matroska')) else ()
+            len(theirs) == 1 and form in (None, 'mp4', 'matroska', 'mpegts')) else ()
         result = decoded_output.compare(mine[name], theirs[name], ffmpeg, ffprobe, env, scratch, inputs,
                                          copied_streams=tuple(index for index, _, _ in mapping))
         if result[0] != 'verified':
