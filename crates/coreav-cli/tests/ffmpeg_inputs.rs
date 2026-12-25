@@ -97,6 +97,21 @@ impl Inputs {
         oracle(&args.iter().map(String::as_str).collect::<Vec<_>>());
     }
 
+    /// A video with audio that starts `delay` seconds later.
+    fn make_late(&self, name: &str, rate: &str, delay: &str) {
+        let mut args = vec!["-f", "lavfi"];
+        args.extend(policy());
+        args.extend(["-i", "testsrc2=size=160x96:rate=25:duration=0.8"]);
+        args.extend(["-itsoffset", delay, "-f", "lavfi"]);
+        args.extend(policy());
+        let tone = format!("sine=frequency=700:sample_rate={rate}:duration=0.6");
+        args.extend(["-i", &tone, "-c:v", "libx264", "-threads:v", "1"]);
+        args.extend(["-pix_fmt", "yuv420p", "-bf", "2", "-c:a", "aac"]);
+        let path = self.path(name);
+        args.extend(["-movie_timescale", "1000", &path]);
+        oracle(&args);
+    }
+
     /// Writes the track headers' enabled flags of `name`, in track order.
     fn enable(&self, name: &str, enabled: &[u8]) {
         let mut bytes = std::fs::read(self.path(name)).unwrap();
@@ -468,6 +483,54 @@ fn an_automatic_copy_above_a_limit_goes_to_the_fallback() {
     // A copy of one input, which had no other way out, fails.
     let result = inputs.native(&["large.mp4"], &COPY, "failed.mp4");
     assert_eq!(result.status.code(), Some(1), "{result:?}");
+}
+
+#[test]
+fn copies_mapped_from_one_later_input_keep_the_oracle_packet_order() {
+    let inputs = Inputs::new("later");
+    inputs.make("first.mp4", &["64x48"], &["1"], &[]);
+    inputs.make("later.mp4", &["160x96"], &["2"], &["-bf", "2"]);
+    inputs.make("two.mp4", &["160x96"], &["1", "2"], &["-bf", "2"]);
+    inputs.make_late("late.mp4", "44100", "0.121");
+    inputs.make_late("tick.mp4", "48000", "0.25");
+    for (names, maps) in [
+        (&["first.mp4", "later.mp4"][..], &["1:v", "1:a"][..]),
+        // The audio starts between two of its ticks, and on one.
+        (&["first.mp4", "late.mp4"], &["1:v", "1:a"]),
+        (&["first.mp4", "first.mp4", "late.mp4"], &["2:a", "2:v"]),
+        (&["first.mp4", "tick.mp4"], &["1:v", "1:a"]),
+        (&["first.mp4", "later.mp4"], &["1:a", "1:v"]),
+        (&["first.mp4", "later.mp4"], &["1:v", "1:v", "1:a"]),
+        (&["first.mp4", "later.mp4", "first.mp4"], &["1"]),
+        (&["later.mp4", "first.mp4", "two.mp4"], &["2"]),
+    ] {
+        for flags in [&[][..], &["-movflags", "+faststart"]] {
+            let mut options: Vec<&str> = maps.iter().flat_map(|map| ["-map", map]).collect();
+            options.extend(["-c", "copy"]);
+            options.extend(flags);
+            inputs.written(names, &options, "native.mp4");
+            inputs.oracle(names, &options, "oracle.mp4");
+            assert_eq!(
+                inputs.listing("native.mp4"),
+                inputs.listing("oracle.mp4"),
+                "{names:?} {options:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_copy_too_large_to_order_is_still_written() {
+    let inputs = Inputs::new("unordered");
+    inputs.make("small.mp4", &["64x48"], &["1"], &[]);
+    let options = ["-bf", "0", "-use_editlist", "0"];
+    inputs.make("large.mp4", &["160x96"], &["2"], &options);
+    let large = many_samples(&std::fs::read(inputs.path("large.mp4")).unwrap());
+    std::fs::write(inputs.path("large.mp4"), large).unwrap();
+    let mapped = ["-map", "1:v", "-map", "1:a", "-c", "copy"];
+    let written = inputs.written(&["small.mp4", "large.mp4"], &mapped, "native.mp4");
+    let at = written.windows(4).position(|name| name == b"stsz").unwrap();
+    assert_eq!(written[at + 12..at + 16], 12_000_000u32.to_be_bytes());
 }
 
 #[test]
