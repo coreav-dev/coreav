@@ -26,7 +26,8 @@ pub(crate) struct Saved {
     /// only ones the decoding process reads: entry `y8 * (MiCols >> 1) + x8`
     /// is the 4x4 block at row `2 * y8 + 1` and column `2 * x8 + 1`.
     pub(crate) mvs: Vec<SavedMv>,
-    /// `SavedSegmentIds`, `MiRows` rows of `MiCols`.
+    /// `SavedSegmentIds`, `MiRows` rows of `MiCols`; empty where they are
+    /// all 0, as in a frame without segmentation.
     pub(crate) segment_ids: Vec<u8>,
 }
 
