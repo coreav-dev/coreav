@@ -2479,12 +2479,13 @@ fn a_long_mp4_tag_is_printed_among_plain_tags_only() {
     let long = "x".repeat(3 << 20);
     let long = long.as_str();
     let past = "x".repeat(17 << 20);
+    let edge = "x".repeat((1 << 20) - 4);
     let comment: &[u8; 4] = b"\xa9cmt";
     let title: &[u8; 4] = b"\xa9nam";
     let free: &[u8; 4] = b"----";
     let track: &[u8; 4] = b"trkn";
     let title_only = (title, &["Name"][..]);
-    let files: [(&str, Items<'_>, bool); 14] = [
+    let files: [(&str, Items<'_>, bool); 15] = [
         ("plain.mp4", &[title_only, (comment, &[long])], true),
         (
             "plain-others.mp4",
@@ -2506,6 +2507,11 @@ fn a_long_mp4_tag_is_printed_among_plain_tags_only() {
         (
             "two-items.mp4",
             &[title_only, (comment, &[long]), (comment, &["short"])],
+            false,
+        ),
+        (
+            "just-over.mp4",
+            &[title_only, (comment, &[&edge]), (comment, &["short"])],
             false,
         ),
         (
@@ -2708,6 +2714,35 @@ fn a_long_matroska_title_that_is_not_utf8_is_refused() {
         );
         let path = file(name, &data).to_string_lossy().into_owned();
         let args = ["-v", "error", "-show_format", "-show_streams"];
+        for run in ffprobe_both(&args, &path) {
+            assert_eq!(run.code, code, "{name}: {}", run.stderr);
+            assert_eq!(run.stdout.is_empty(), code == 4, "{name}");
+        }
+    }
+}
+
+/// The same for invalid text beside a long title.
+#[test]
+fn a_long_matroska_title_beside_invalid_text_is_refused() {
+    use mkv::{cat, el, string, uint};
+    let title = "t".repeat(2 << 20);
+    let tag = |name: &[u8]| {
+        let simple = cat(&[el(0x45A3, name), string(0x4487, "v")]);
+        el(0x7373, &cat(&[el(0x63C0, &[]), el(0x67C8, &simple)]))
+    };
+    let chapters = |text: &[u8]| {
+        let display = el(0x80, &el(0x85, text));
+        let atom = cat(&[uint(0x73C4, 7), uint(0x91, 0), display]);
+        el(0x1043_A770, &el(0x45B9, &el(0xB6, &atom)))
+    };
+    let bad = b"\xC0\x80";
+    for (name, tag, chapters, code) in [
+        ("beside-text.webm", tag(b"NAME"), chapters(b"c"), 0),
+        ("beside-key.webm", tag(bad), chapters(b"c"), 4),
+        ("beside-chapter.webm", tag(b"NAME"), chapters(bad), 4),
+    ] {
+        let path = webm(name, &title, &tag, chapters);
+        let args = ["-v", "error", "-show_format", "-show_chapters"];
         for run in ffprobe_both(&args, &path) {
             assert_eq!(run.code, code, "{name}: {}", run.stderr);
             assert_eq!(run.stdout.is_empty(), code == 4, "{name}");

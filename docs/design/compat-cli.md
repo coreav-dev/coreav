@@ -2353,6 +2353,15 @@ limits (`Report::long_tags_differ`). The long tags are used only if:
   otherwise.
 - In a Matroska file with a long title, no text is invalid.
 
+Two results differ from the pinned `ffprobe`'s:
+
+- **A long Matroska tag that names a track and a second target**, such as a
+  chapter, is printed for the track, as a short one is. `ffprobe` prints it only
+  for the last target. RFC 9559 section 5.1.8.1.1.3 applies a tag to every track
+  it names.
+- **A long `comment` beside a `COMMENT` without a value** in an MP4 file is
+  printed. `ffprobe` drops it.
+
 Read without them, a Matroska file is printed without its long tags, and an MP4
 file is refused where all its tags are printed. A Matroska title over 1 MiB is
 refused, since the reader cannot leave it out. Nothing is said of a tag that is
