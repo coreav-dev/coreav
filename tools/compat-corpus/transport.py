@@ -1,5 +1,4 @@
 """What an MPEG transport stream states beside its decoded output (ITU-T H.222.0)."""
-import functools
 import json
 
 import decoded_output
@@ -31,38 +30,54 @@ def ticks(field):
     return (field[0] >> 1 & 7) << 30 | field[1] << 22 | field[2] >> 1 << 15 | field[3] << 7 | field[4] >> 1
 
 
-@functools.lru_cache
-def checked(payload):
-    """Whether the checksum of the table section that starts in `payload` is right (Annex A)."""
-    section = payload[1 + payload[0]:]
-    section = section[:3 + (int.from_bytes(section[1:3], 'big') & 0xfff)]
+def misread(packet, payload, kind):
+    """What is wrong with a packet of a program table, or `None`. CoreAV and the pinned FFmpeg write one section
+    that is in force, whole in one packet, with only stuffing after it (2.4.4)."""
+    if packet[1] & 128 or packet[3] & 192:
+        return 'a table marked as damaged or scrambled'
+    end = 4 + (int.from_bytes(payload[2:4], 'big') & 0xfff)
+    if not packet[1] & 64 or len(payload) < max(end, 7) or payload[0]:
+        return 'a table split over packets'
+    if payload[end:].strip(b'\xff'):
+        return 'a second table in a packet'
     crc = 0xffffffff
-    for byte in section:
+    for byte in payload[1:end]:
         crc ^= byte << 24
         for _ in range(8):
             crc = (crc << 1 ^ (0x04c11db7 if crc >> 31 else 0)) & 0xffffffff
-    return crc == 0
+    if crc:
+        return 'a wrong table checksum'
+    if payload[1] != kind:
+        return 'a wrong table ID'
+    if not payload[6] & 1:
+        return 'a table not yet in force'
+    return None
 
 
 def tables(path, program_map):
-    """The longest time by the clock without a program association or map table, or `None` if one is missing
-    or has a wrong checksum."""
+    """What is wrong with the program association and map tables, or `None`, and the longest time by the clock
+    without one of them. Each has to stay as it is first, which is what FFprobe reads."""
     data = path.read_bytes()
-    clocks, seen = [], {0: [], program_map: []}
+    clocks, seen, first = [], {0: [], program_map: []}, {}
     for at in range(0, len(data), PACKET):
         packet = data[at:at + PACKET]
         pid, control = (packet[1] & 31) << 8 | packet[2], packet[3] >> 4 & 3
         adapted = packet[4] if control & 2 else 0
         if adapted and packet[5] & 16:
             clocks.append(int.from_bytes(packet[6:10], 'big') << 1 | packet[10] >> 7)
-        if pid in seen and control & 1 and packet[1] & 64:
-            if not checked(packet[5 + adapted if control & 2 else 4:]):
-                return None
-            seen[pid].append(max(len(clocks) - 1, 0))
+        if pid not in seen or not control & 1:
+            continue
+        payload = packet[5 + adapted if control & 2 else 4:]
+        wrong = misread(packet, payload, 2 if pid else 0)
+        if wrong is None and first.setdefault(pid, payload.rstrip(b'\xff')) != payload.rstrip(b'\xff'):
+            wrong = 'a table that changes'
+        if wrong:
+            return wrong, None
+        seen[pid].append(max(len(clocks) - 1, 0))
     if not clocks or not all(seen.values()):
-        return None
+        return 'a missing table', None
     times = [[clocks[0], *(clocks[index] for index in found), clocks[-1]] for found in seen.values()]
-    return max(b - a for found in times for a, b in zip(found, found[1:]))
+    return None, max(b - a for found in times for a, b in zip(found, found[1:]))
 
 
 def clocked(path, program):
@@ -128,11 +143,12 @@ def compare(mine, reference, ffprobe, env):
     if set(marks) != set(expected[5]):
         return 'failed', 'transport streams or tags'
     program_map = theirs[1][0]['pmt_pid']
-    stated, wanted = tables(mine, program_map), tables(reference, program_map)
-    if wanted is None:
-        return 'unverified', 'reference program tables'
-    if stated is None or stated > max(TABLES, wanted):
-        return 'failed', 'transport program tables'
+    wrong, rarest = tables(reference, program_map)
+    if wrong:
+        return 'unverified', f'reference program tables: {wrong}'
+    wrong, longest = tables(mine, program_map)
+    if wrong or longest > max(TABLES, rarest):
+        return 'failed', f"transport program tables: {wrong or 'too far apart'}"
     video = {int(s['id'], 16) for s in theirs[0] if s['codec_name'] == 'h264'}
     for pid, found in marks.items():
         wanted = expected[5][pid]
