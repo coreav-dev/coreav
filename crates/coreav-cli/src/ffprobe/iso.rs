@@ -3329,11 +3329,11 @@ fn spliced_within<S: Source>(
             overlap: audio && first_edit,
         };
         // To the first sync sample at or after the last presented one, for
-        // video in display order; or decoded no earlier than the last one
-        // composed by the media time when the edit presents none; the second
-        // with composition offsets.
-        let (from, shown_from) = match (reach.last_shown(&samples, &segment, work)?, shown) {
-            (Some((_, cts)), _) if track.kind == TrackKind::Video => (f, cts),
+        // video lasting to the end of the edit or past it, as in `edit_plan`;
+        // or decoded no earlier than the last one composed by the media time
+        // when the edit presents none; the second with composition offsets.
+        let (from, lasts_to) = match (reach.last_shown(&samples, &segment, work)?, shown) {
+            (Some(_), _) if track.kind == TrackKind::Video => (f, end),
             (Some((last, _)), _) => (last, i64::MIN),
             (None, Some(_)) => (f, i64::MIN),
             (None, None) => (reach.last_by(&samples, m, work)?.unwrap_or(f), i64::MIN),
@@ -3341,7 +3341,7 @@ fn spliced_within<S: Source>(
         let mut syncs = 0;
         for (i, p) in samples.iter().enumerate().skip(from) {
             work.spend(1)?;
-            if p.keyframe && p.cts >= shown_from {
+            if p.keyframe && p.cts.saturating_add(i64::from(p.duration)) >= lasts_to {
                 syncs += 1;
                 if syncs >= if ctts { 2 } else { 1 } {
                     segment.last = i;
@@ -3429,15 +3429,19 @@ fn edit_plan<S: Source>(
     };
     let ctts = track.ctts_version().is_some();
     let mut plan = EditPlan::default();
-    let mut last_sync: u64 = 0;
     // Video: the first sample that lasts past the media time, and the
     // smallest composition time at or after it (`snap`).
     let mut first: Option<u64> = None;
     let mut snap: Option<i64> = None;
     let mut start_cts: Option<i64> = None;
-    // The last presented sample, and the sync samples since.
-    let mut last_presented: Option<u64> = None;
-    let mut syncs_after: u32 = 0;
+    // Fragments keep their decode times, and the listing its stored order.
+    let whole = track.kind == TrackKind::Video && track.sample_count > 0;
+    // Whether a sample was presented, and how many sync samples have come
+    // since: in stored order, or, for video without fragments, lasting to the
+    // end of the edit or past it. The first of them ends the listing, the
+    // second with composition offsets.
+    let mut shown = false;
+    let mut syncs = 0;
     for p in iter {
         let p = match p {
             Ok(p) => signed_offsets(track, p),
@@ -3454,14 +3458,19 @@ fn edit_plan<S: Source>(
                 start_cts = Some(p.cts);
             }
         } else {
-            if p.keyframe && first.is_none() {
-                last_sync = n;
-            }
             // From the sync sample before the first one that lasts past the
-            // media time.
+            // media time, or, without fragments, from the last one that is
+            // both decoded and shown by then.
+            let before = if whole {
+                p.cts <= m && p.dts <= m
+            } else {
+                first.is_none()
+            };
+            if p.keyframe && before {
+                plan.start = n;
+            }
             if first.is_none() && end > m {
                 first = Some(n);
-                plan.start = last_sync;
                 start_cts = Some(p.cts);
             }
             if p.cts >= m {
@@ -3486,16 +3495,17 @@ fn edit_plan<S: Source>(
         } else {
             p.cts >= m && p.cts < window_end
         };
-        // The listing goes on to the first sync sample at or after the last
-        // presented one, the second with composition offsets.
         if presented {
-            last_presented = Some(n);
-            syncs_after = 0;
-            plan.stop = None;
+            shown = true;
+            if !whole {
+                syncs = 0;
+                plan.stop = None;
+            }
         }
-        if last_presented.is_some() && p.keyframe && plan.stop.is_none() {
-            syncs_after = syncs_after.saturating_add(1);
-            if syncs_after >= if ctts { 2 } else { 1 } {
+        let follows = if whole { end >= window_end } else { shown };
+        if p.keyframe && follows && plan.stop.is_none() {
+            syncs += 1;
+            if syncs == if ctts { 2 } else { 1 } {
                 plan.stop = Some(n);
             }
         }
