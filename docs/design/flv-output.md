@@ -64,9 +64,9 @@ These commands go to the fallback, and nothing is written:
 - More packets than `Limits::max_table_bytes` holds: 6.7 million by default,
   about 24 hours at 30 frames a second with 48 kHz audio. Like the line above,
   this is known only after the encode.
-- An encode to FLV or with `-re` that takes longer than an hour, the time limit
-  of every native encode, which FFmpeg does not have. FFmpeg then starts from the
-  beginning. Other encodes end with exit status 1.
+- An encode to FLV, with `-re` or with `-g` that takes longer than an hour, the
+  time limit of every native encode, which FFmpeg does not have. FFmpeg then
+  starts from the beginning. Other encodes end with exit status 1.
 
 ## Real-time input
 

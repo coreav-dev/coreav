@@ -503,9 +503,9 @@ fn filtered_join(filtered: bool, stop: Stop) -> Stop {
 /// Runs `command`. An encode with video that a damaged source stops is a
 /// refusal: FFmpeg conceals what it cannot decode, reads a cut file as far as
 /// it goes, and writes the output, even over the source, which is refused
-/// here. So is a `-re` or FLV encode of an input that can't be read: FFmpeg
-/// reads more formats, and the frames of an image sequence. So is one that
-/// reaches the time limit of an encode, which FFmpeg does not have.
+/// here. So is a `-re`, `-g` or FLV encode of an input that can't be read:
+/// FFmpeg reads more formats, and the frames of an image sequence. So is one
+/// that reaches the time limit of an encode, which FFmpeg does not have.
 fn run_command(
     command: Command,
     strict_safe: StrictSafe,
@@ -559,15 +559,15 @@ fn left_to_ffmpeg(
     if failure.is_damage() && encodes() {
         return Some("an encode of a damaged source");
     }
-    if !command.realtime && command.muxer != Muxer::Flv {
+    if !command.realtime && command.encoding.gop.is_none() && command.muxer != Muxer::Flv {
         return None;
     }
     if read.is_none() {
-        return Some("-re or FLV output with an input that cannot be read");
+        return Some("-re, -g or FLV output with an input that cannot be read");
     }
     failure
         .is_timeout()
-        .then_some("-re or FLV output of an encode that takes over an hour")
+        .then_some("-re, -g or FLV output of an encode that takes over an hour")
 }
 
 /// Whether `command` writes video to MP4 or Matroska and encodes it with loss,
@@ -3344,12 +3344,13 @@ mod tests {
     }
 
     #[test]
-    fn only_flv_and_realtime_encodes_go_to_ffmpeg_at_the_time_limit() {
+    fn only_flv_realtime_and_gop_encodes_go_to_ffmpeg_at_the_time_limit() {
         use coreav_decode::{Error, ErrorKind};
         for (line, expected) in [
             ("-i in.mp4 -c:v libx264 out.flv", true),
             ("-re -i in.mp4 -c:v libx264 out.mp4", true),
             ("-re -i in.mp4 -c:v libx264 out.mkv", true),
+            ("-i in.mp4 -c:v libx264 -g 10 out.mp4", true),
             ("-i in.mp4 -c:v libx264 out.mp4", false),
         ] {
             let words: Vec<_> = line.split(' ').map(str::to_owned).collect();
