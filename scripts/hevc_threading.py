@@ -277,11 +277,11 @@ def uncounted(value):
 
 
 def unhashed(value):
-    """Drops the counts of checked picture hashes, which timed runs leave unchecked."""
+    """Drops the counts of picture hashes: timed runs skip the SEI NAL units that carry them."""
     if isinstance(value, dict):
         return {key: unhashed(item) for key, item in value.items()
-                if key not in {'skipped_picture_hashes', 'skipped_reserved_hashes'}
-                and not (key in {'picture_hashes', 'reserved_hashes'} and 'nals' not in value)}
+                if key not in {'picture_hashes', 'reserved_hashes',
+                               'skipped_picture_hashes', 'skipped_reserved_hashes'}}
     return value
 
 
