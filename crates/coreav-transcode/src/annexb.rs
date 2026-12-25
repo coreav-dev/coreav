@@ -951,11 +951,14 @@ pub(crate) fn most_reordered(record: &[u8]) -> Option<u64> {
 /// record, and at most `reordered` pictures are decoded before a picture and
 /// shown after it. A picture shown among the kept ones then falls between two
 /// of the `reordered + 1` shown last, or after the IDR picture when there are
-/// fewer, so it is enough that none can fall there. Frames are 2 apart, or 1
-/// in some streams, where a sample after `kept` has to show it.
+/// fewer, so it is enough that none can fall there.
+///
+/// Frames are 2 apart, or 1 in some streams. There, every distance of 2 is the
+/// place of a picture, so one that cannot be read may belong between two kept
+/// ones unless there are far more such places than unreadable pictures.
 pub(crate) fn shown_in_order(
     record: &[u8],
-    samples: &[Vec<u8>],
+    samples: impl IntoIterator<Item = Vec<u8>>,
     kept: usize,
     reordered: usize,
 ) -> bool {
@@ -967,6 +970,20 @@ pub(crate) fn shown_in_order(
     };
     let Some(mut kept) = kept.iter().copied().collect::<Option<Vec<_>>>() else {
         return false;
+    };
+    let mut known: Vec<_> = orders.iter().flatten().copied().collect();
+    known.sort_unstable();
+    let gaps = |orders: &[(u32, i64)], gap: i64| {
+        let is_gap = |w: &&[(u32, i64)]| matches!(w, [a, b] if a.0 == b.0 && b.1 - a.1 == gap);
+        orders.windows(2).filter(is_gap).count()
+    };
+    let unreadable = orders.len() - known.len();
+    let apart = if unreadable > 0
+        && (gaps(&known, 1) > 0 || gaps(&known, 2) <= unreadable.saturating_mul(2))
+    {
+        1
+    } else {
+        2
     };
     let Some((period, _)) = kept.last().copied() else {
         return false;
@@ -982,14 +999,11 @@ pub(crate) fn shown_in_order(
         return false;
     };
     let adjacent = |w: &[(u32, i64)]| match w {
-        [a, b] => b.1.checked_sub(a.1).is_some_and(|gap| gap <= 2),
+        [a, b] => b.1.checked_sub(a.1).is_some_and(|gap| gap <= apart),
         _ => false,
     };
-    shown_last.windows(2).all(adjacent)
-        && !later
-            .iter()
-            .flatten()
-            .any(|order| first < order && order < last)
+    let between = |order: &(u32, i64)| first < order && order < last;
+    shown_last.windows(2).all(adjacent) && !later.iter().flatten().any(between)
 }
 
 /// The period of each sample and its picture order count: a period starts at
@@ -997,7 +1011,10 @@ pub(crate) fn shown_in_order(
 /// the first are in period 0. A sample has none when its slice header cannot
 /// be read or its frame number does not follow (7.4.3), as in a damaged one.
 /// `None` for a stream this module does not read.
-fn picture_orders(record: &[u8], samples: &[Vec<u8>]) -> Option<Vec<Option<(u32, i64)>>> {
+fn picture_orders(
+    record: &[u8],
+    samples: impl IntoIterator<Item = Vec<u8>>,
+) -> Option<Vec<Option<(u32, i64)>>> {
     let (head, mut sets) = record.split_at_checked(5)?;
     let length = usize::from(head.get(4)? & 3) + 1;
     let mut reader = AnnexBReader::new(Limits::default());
@@ -1015,9 +1032,9 @@ fn picture_orders(record: &[u8], samples: &[Vec<u8>]) -> Option<Vec<Option<(u32,
     let mut period = 0;
     let mut reference = None;
     let mut damaged = 0;
-    let mut orders = Vec::with_capacity(samples.len());
+    let mut orders = Vec::new();
     for sample in samples {
-        let slice = match reader.first_slice(sample, length) {
+        let slice = match reader.first_slice(&sample, length) {
             Ok(slice) => slice,
             Err(Invalid(_)) => None,
             Err(_) => return None,

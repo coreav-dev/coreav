@@ -108,6 +108,7 @@
   "crates/coreav-cli/tests/ffmpeg_encode_seek.rs": [
     "a_cut_source_refuses_only_encodes_with_video",
     "a_damaged_source_is_never_the_output",
+    "a_limit_in_a_long_run_of_b_pictures_keeps_the_first_frames",
     "a_limit_in_a_source_that_fails_to_decode_refuses",
     "a_limit_keeps_the_first_frames_of_a_source_without_display_times",
     "a_limit_reads_no_packet_its_frames_do_not_need",

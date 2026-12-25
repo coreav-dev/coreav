@@ -1205,13 +1205,32 @@ fn pictures_shown_in_order_leave_no_gap_for_a_later_one() {
     let b = |frame_num: u64, order: u64| Some((frame_num, order, false));
     let in_order = |pictures: &[_], kept, reordered| {
         let (record, samples) = samples_of(pictures);
-        shown_in_order(&record, &samples, kept, reordered)
+        shown_in_order(&record, samples, kept, reordered)
     };
     let line: Vec<_> = std::iter::once(None).chain((1..80).map(p)).collect();
-    // From the IDR picture, and from the last frames where it is not read.
+    // From the IDR picture on. Where it is not read, a picture may be missing
+    // among the first ones.
     assert!(in_order(&line[..12], 5, 16));
+    assert!(in_order(&line, 40, 16));
     assert!(in_order(&line[20..60], 20, 16));
     assert!(!in_order(&line[20..60], 16, 16));
+
+    // A run of B-pictures after a P-picture that is shown last: the frames
+    // shown last among them have no gap, but the P-picture stays ahead.
+    for run in 7..15 {
+        let long: Vec<_> = [None, Some((1, 2 * run + 2, true))]
+            .into_iter()
+            .chain((1..=run).map(|n| b(2, 2 * n)))
+            .chain([Some((2, 2 * run + 4, true))])
+            .collect();
+        let whole = run as usize + 2;
+        for reordered in [4, 5, 6, 16] {
+            for kept in 2..=whole {
+                let shown = in_order(&long, kept, reordered);
+                assert_eq!(shown, kept == whole, "{run} {reordered} {kept}");
+            }
+        }
+    }
 
     // Two B-pictures after each P-picture. After four frames there is no gap;
     // after two, or five, the next ones are shown first.
@@ -1234,32 +1253,45 @@ fn pictures_shown_in_order_leave_no_gap_for_a_later_one() {
     // The gap shows it when the later headers cannot be read, too.
     let (record, mut samples) = samples_of(&grouped);
     samples[2..].iter_mut().for_each(|sample| sample.clear());
-    assert!(!shown_in_order(&record, &samples, 2, 2));
+    assert!(!shown_in_order(&record, samples.clone(), 2, 2));
     // A kept one that cannot be read shows nothing.
-    assert!(!shown_in_order(&record, &samples, 3, 2));
+    assert!(!shown_in_order(&record, samples, 3, 2));
 
     // Frames 1 apart: the later picture between two of them shows it.
     let close = [None, Some((1, 2, true)), b(2, 1), Some((2, 3, true))];
     assert!(!in_order(&close, 2, 16));
     assert!(in_order(&close, 3, 16));
+    // A later header that cannot be read may be that picture, if frames may be
+    // 1 apart: two are, or there are too few to tell.
+    let unread = |pictures: &[_], kept, index: usize| {
+        let (record, mut samples) = samples_of(pictures);
+        samples[index].clear();
+        shown_in_order(&record, samples, kept, 16)
+    };
+    let paired = [&close[..], &[Some((3, 6, true)), b(4, 5), b(4, 4)]].concat();
+    assert!(!unread(&paired, 2, 2));
+    assert!(unread(&paired, 4, 6));
+    assert!(!unread(&paired, 5, 6));
+    assert!(!unread(&line[..4], 2, 2));
+    assert!(unread(&line[..8], 2, 2));
+    let odd = [Some((8, 15, true)), Some((9, 17, true)), b(10, 16)];
+    assert!(!unread(&[&line[..8], &odd].concat(), 10, 10));
 
     // A damaged header may name an order between the kept ones, with a frame
     // number that does not follow, or not be readable.
-    let (record, mut samples) = samples_of(&line[5..60]);
-    for kept in 20..36 {
-        let last = kept as u64 + 4;
+    let (record, mut samples) = samples_of(&line[..60]);
+    for kept in 20..41 {
+        let last = kept as u64 - 1;
         let sound = samples[kept].clone();
-        for (ahead, in_order) in [(1, false), (2, true), (9, true)] {
+        for (ahead, expected) in [(1, false), (2, true), (9, true)] {
             let named = Some(((last + ahead) % 16, (2 * last - 3) % 64, true));
             samples[kept] = samples_of(&[named]).1.remove(0);
-            assert_eq!(
-                shown_in_order(&record, &samples, kept, 16),
-                in_order,
-                "{kept} {ahead}"
-            );
+            let shown = shown_in_order(&record, samples.clone(), kept, 16);
+            assert_eq!(shown, expected, "{kept} {ahead}");
         }
         samples[kept][5..].fill(0xff);
-        assert!(shown_in_order(&record, &samples, kept, 16), "{kept}");
+        let shown = shown_in_order(&record, samples.clone(), kept, 16);
+        assert!(shown, "{kept}");
         samples[kept] = sound;
     }
 }

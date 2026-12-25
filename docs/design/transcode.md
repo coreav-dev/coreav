@@ -1644,12 +1644,19 @@ states none, H.264 E.2.1 infers the number of frames its level can hold
 allows, when the level or the set is not usable, and for small pictures, such
 as 64x48 at level 1.2.
 
-Frames are 2 counts apart (H.264 8.2.1), or 1 in some streams, and nothing
-fits between frames 1 apart. Between frames 2 apart, the headers of the packets
+The start of every packet up to the limit is read, because a P-picture decoded
+before a long run of B-pictures is shown after them all, and up to 16 after it.
+
+Frames are 2 counts apart (H.264 8.2.1), or 1 in some streams, and nothing fits
+between frames 1 apart. Between frames 2 apart, the headers of the packets
 after the limit, up to the next keyframe, show whether one does. A header that
-cannot be read, or whose frame number does not follow (7.4.3), says nothing:
-the packet is after the limit, so its damage must not decide. At most the start
-of 49 packets is read, 33 up to the limit and 16 after it.
+cannot be read, or whose frame number does not follow (7.4.3), may be the
+damage itself, and then the spacing decides. Where frames are 1 apart, each
+distance of 2 is the place of a picture, so the unreadable one may belong
+there: a distance of 2 is a gap. So it is when the readable headers do not have
+more than twice as many distances of 2 as there are unreadable ones, which is
+too few to tell. Otherwise frames are 2 apart, no frame is missing, and the
+encode ends at the limit whatever the damage.
 
 An encode that keeps video is a refusal (exit status 4) that reaches fallback
 when a damaged or cut source stops it, while it is read, decoded or encoded:

@@ -710,7 +710,7 @@ fn execute<S: Source, W: Write>(
             }
             if let Some(limit) = options.limit {
                 video_end = Some(presented.limit(limit, video.time_base)?);
-                end = presented.decode_end(&video, &mut source);
+                end = presented.decode_end(&video, &mut source, first);
             }
             PreparedVideo::H264 {
                 presented,
@@ -1346,9 +1346,10 @@ impl Presented {
         seconds(i128::from(*last) + i128::from(duration)).ok_or_else(overflow)
     }
 
-    /// How many of the stream's packets the frames kept depend on. Nothing
-    /// after them is decoded, so damage there cannot fail the output.
-    fn decode_end<S: Source>(&self, video: &VideoStream, source: &mut S) -> usize {
+    /// How many of the stream's packets the frames kept depend on, when
+    /// decoding starts at the packet `first`. Nothing after them is decoded, so
+    /// damage there cannot fail the output.
+    fn decode_end<S: Source>(&self, video: &VideoStream, source: &mut S, first: usize) -> usize {
         let last = self.sources.last();
         let kept = video
             .packets
@@ -1361,7 +1362,7 @@ impl Presented {
         // The times do not tell then which packets hold the frames shown first.
         let reordered = most_reordered(video.stream.config.as_ref());
         let end = kept.saturating_add(reordered).min(video.packets.len());
-        if end == kept || shown_in_order(video, source, kept, end, reordered) {
+        if end == kept || shown_in_order(video, source, first..kept, end, reordered) {
             kept
         } else {
             end
@@ -1469,11 +1470,11 @@ fn times_in_decode_order(video: &VideoStream) -> bool {
 }
 
 /// Whether the coded pictures show that no packet of `kept..end` is shown
-/// before one of the first `kept` ([`annexb::shown_in_order`]).
+/// before one of the `kept` ([`annexb::shown_in_order`]).
 fn shown_in_order<S: Source>(
     video: &VideoStream,
     source: &mut S,
-    kept: usize,
+    kept: std::ops::Range<usize>,
     end: usize,
     reordered: usize,
 ) -> bool {
@@ -1485,24 +1486,26 @@ fn shown_in_order<S: Source>(
     else {
         return false;
     };
+    let std::ops::Range {
+        start: first,
+        end: kept,
+    } = kept;
     // The pictures from a keyframe on are shown after those before it.
     let end = (kept..end)
         .find(|index| video.packets.get(*index).is_some_and(|p| p.keyframe))
         .unwrap_or(end);
-    let from = kept.saturating_sub(reordered.saturating_mul(2).saturating_add(1));
-    let samples: Vec<_> = (from..end)
-        .map(|index| {
-            // One that cannot be read has no header, as a damaged one.
-            let mut sample = video
-                .read_packet(source, index, MAX_HEADED_PACKET)
-                .unwrap_or_default();
-            sample.truncate(MAX_HEADER);
-            sample.shrink_to_fit();
-            sample
-        })
-        .collect();
-    let kept = kept.saturating_sub(from);
-    annexb::shown_in_order(&record.data, &samples, kept, reordered)
+    let samples = (first..end).map(|index| {
+        // One that cannot be read has no header, as a damaged one.
+        let mut sample = video
+            .read_packet(source, index, MAX_HEADED_PACKET)
+            .unwrap_or_default();
+        sample.truncate(MAX_HEADER);
+        sample
+    });
+    // Every kept picture counts: one decoded long before the others may be
+    // shown after them all.
+    let kept = kept.saturating_sub(first);
+    annexb::shown_in_order(&record.data, samples, kept, reordered)
 }
 
 /// Most pictures that a stream with this configuration has before a picture in

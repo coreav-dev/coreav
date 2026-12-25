@@ -541,8 +541,10 @@ fn run_command(
 /// Whether `command` writes video to MP4 or Matroska and encodes it with loss,
 /// or the audio beside it, from inputs with these streams.
 fn encodes_with_video(command: &Command, reports: &[Report]) -> bool {
-    if !matches!(command.muxer, Muxer::Mp4 | Muxer::Matroska)
-        || matches!(command.demuxer, Some(Demuxer::Concat { .. }))
+    if !matches!(
+        command.muxer,
+        Muxer::Mp4 | Muxer::Matroska | Muxer::MatroskaAudio
+    ) || matches!(command.demuxer, Some(Demuxer::Concat { .. }))
     {
         return false;
     }
@@ -3069,6 +3071,8 @@ mod tests {
             ("-i in.mp4 -an out.mkv", true),
             ("-i in.mp4 -vn out.mp4", false),
             ("-i in.mp4 -vn out.mkv", false),
+            ("-i in.mp4 -map 0:v -c:v libx264 out.mka", true),
+            ("-i in.mp4 out.mka", false),
             ("-i in.mp4 -c copy out.mkv", false),
             ("-i in.mp4 -an -c:v copy out.mp4", false),
             ("-i in.mp4 -c:v ffv1 out.mkv", false),

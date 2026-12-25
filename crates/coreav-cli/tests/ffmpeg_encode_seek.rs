@@ -292,19 +292,49 @@ fn a_limit_reads_no_packet_its_frames_do_not_need() {
     }
 }
 
+/// `bframes` B-pictures in a row, each frame 2 counts after the one before.
+fn runs(keyint: usize, bframes: usize, more: &str) -> String {
+    format!("keyint={keyint}:scenecut=0:bframes={bframes}:b-adapt=0:b-pyramid=none:{more}")
+}
+
+/// A High profile sequence parameter set without its `vui_parameters`, which
+/// state the number of reordered frames (H.264 7.3.2.1.1).
+fn without_vui(set: &[u8]) -> Vec<u8> {
+    let bit = |at: usize| set[at / 8] >> (7 - at % 8) & 1;
+    let skip_ue = |at: usize| {
+        let zeros = (at..).take_while(|at| bit(*at) == 0).count();
+        at + 2 * zeros + 1
+    };
+    assert_eq!(set[..2], [0x67, 100]);
+    // The identifier, the chroma format, both bit depths; two flags; the frame
+    // number, the type and size of the order count, and the reference frames; a
+    // flag; both sizes.
+    let ues = |at, count| (0..count).fold(at, |at, _| skip_ue(at));
+    let at = ues(ues(ues(32, 4) + 2, 4) + 1, 2);
+    // Frames only, direct inference, no cropping, then the parameters.
+    assert_eq!([0, 1, 2, 3].map(|n| bit(at + n)), [1, 1, 0, 1]);
+    let end = at + 3;
+    let mut set = set[..=(end + 1) / 8].to_vec();
+    for at in end..8 * set.len() {
+        set[at / 8] &= !(0x80 >> (at % 8));
+    }
+    set[(end + 1) / 8] |= 0x80 >> ((end + 1) % 8);
+    set
+}
+
 /// Writes `ordered.mp4`, 20 frames that each are lighter than the one before,
-/// in two groups with B-pictures, and `untimed.mp4`, the same without anything that tells
-/// their order but the slice headers: no composition offsets, and no number of
-/// reordered frames in the sequence parameter set.
-fn untimed(dir: &Path) {
-    let lighter = "color=black:size=64x48:rate=10:duration=2,geq=lum=40+8*N:cb=128:cr=128";
-    let groups = "keyint=10:scenecut=0:bframes=3:b-adapt=0:b-pyramid=none:ref=3";
+/// and `untimed.mp4`, the same without anything that tells their order but the
+/// slice headers: no composition offsets, and no number of reordered frames in
+/// the sequence parameter set.
+fn untimed(dir: &Path, size: &str, runs: &str) {
+    let lighter =
+        format!("color=black:size={size}:rate=10:duration=2,geq=lum=40+8*N:cb=128:cr=128");
     let coded = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-x264-params"];
     ffmpeg(
         &[
-            &["-f", "lavfi", "-i", lighter],
+            &["-f", "lavfi", "-i", &lighter],
             &coded[..],
-            &[groups, "ordered.mp4"],
+            &[runs, "ordered.mp4"],
         ]
         .concat(),
         dir,
@@ -318,13 +348,10 @@ fn untimed(dir: &Path) {
     let at = find(&bytes, b"avcC") - 4;
     let size = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
     let record = bytes[at + 8..at + size].to_vec();
-    // The set as far as `vui_parameters_present_flag`, which becomes 0 and is
-    // followed by the stop bit.
-    let head = [0x67, 0x64, 0x00, 0x0a, 0xac, 0xd1, 0x04, 0x7b];
-    assert_eq!(record[8..16], head, "another sequence parameter set");
-    let set = usize::from(u16::from_be_bytes([record[6], record[7]]));
-    let mut shorter = [&record[..6], &[0, 8], &head[..7], &[0x79]].concat();
-    shorter.extend_from_slice(&record[8 + set..]);
+    let end = 8 + usize::from(u16::from_be_bytes([record[6], record[7]]));
+    let set = without_vui(&record[8..end]);
+    let len = u16::try_from(set.len()).unwrap().to_be_bytes();
+    let shorter = [&record[..6], &len, &set, &record[end..]].concat();
     let space = record.len() - shorter.len();
     let sized = |len: usize| u32::try_from(len).unwrap().to_be_bytes();
     let boxes = [
@@ -340,13 +367,14 @@ fn untimed(dir: &Path) {
     std::fs::write(dir.join("untimed.mp4"), bytes).unwrap();
 }
 
-/// The mean luma of each frame, which names it in `untimed.mp4`.
-fn lightness(dir: &Path, file: &str) -> Vec<usize> {
+/// The mean luma of each frame of `size` samples, which names it in
+/// `untimed.mp4`.
+fn lightness(dir: &Path, file: &str, size: usize) -> Vec<usize> {
     let raw = ["-pix_fmt", "gray", "-f", "rawvideo", "gray"];
     ffmpeg(&[&["-i", file], &raw[..]].concat(), dir);
     let samples = std::fs::read(dir.join("gray")).unwrap();
     let mean = |frame: &[u8]| frame.iter().map(|s| usize::from(*s)).sum::<usize>() / frame.len();
-    samples.chunks(64 * 48).map(mean).collect()
+    samples.chunks(size).map(mean).collect()
 }
 
 /// Where the times do not tell which packets hold the first frames, a limit
@@ -357,13 +385,14 @@ fn lightness(dir: &Path, file: &str) -> Vec<usize> {
 fn a_limit_keeps_the_first_frames_of_a_source_without_display_times() {
     let fixture = Fixture::new("encode-seek-untimed");
     let dir = &fixture.0;
-    untimed(dir);
+    untimed(dir, "64x48", &runs(10, 3, "ref=3"));
+    let size = 64 * 48;
     let times = ["-show_entries", "packet=pts_time", "-of", "csv=p=0"];
     let shown: Vec<f64> = probe(dir, &[&times[..], &["ordered.mp4"]].concat())
         .lines()
         .map(|time| time.trim_end_matches(',').parse().unwrap())
         .collect();
-    let all = lightness(dir, "ordered.mp4");
+    let all = lightness(dir, "ordered.mp4", size);
     assert_eq!(all.len(), 20);
     let mut whole_groups = 0;
     for frames in 1..=12 {
@@ -371,7 +400,7 @@ fn a_limit_keeps_the_first_frames_of_a_source_without_display_times() {
         let limit = ["-frames:v", count.as_str()];
         let whole = native(dir, &[], "untimed.mp4", &limit, "whole.mp4");
         assert!(whole.status.success(), "{frames}: {whole:?}");
-        let kept = lightness(dir, "whole.mp4");
+        let kept = lightness(dir, "whole.mp4", size);
         assert_eq!(kept.len(), frames);
         for (kept, frame) in kept.iter().zip(&all) {
             assert!(kept.abs_diff(*frame) < 4, "{frames}: {kept} for {frame}");
@@ -403,6 +432,35 @@ fn a_limit_keeps_the_first_frames_of_a_source_without_display_times() {
         }
     }
     assert!((2..12).contains(&whole_groups), "{shown:?}");
+}
+
+/// The P-picture decoded before a long run of B-pictures is shown after them
+/// all, however many of them come before the limit.
+#[test]
+fn a_limit_in_a_long_run_of_b_pictures_keeps_the_first_frames() {
+    let fixture = Fixture::new("encode-seek-long-run");
+    let dir = &fixture.0;
+    let size = 176 * 144;
+    for run in 7..=16 {
+        // A size and level that hold 4 frames.
+        untimed(dir, "176x144", &runs(40, run, "ref=1:level=10"));
+        let all = lightness(dir, "ordered.mp4", size);
+        assert_eq!(all.len(), 20);
+        for frames in run - 3..=run + 3 {
+            let count = frames.to_string();
+            let limit = ["-frames:v", count.as_str()];
+            let result = native(dir, &[], "untimed.mp4", &limit, "mine.mp4");
+            assert!(result.status.success(), "{run}, {frames}: {result:?}");
+            let kept = lightness(dir, "mine.mp4", size);
+            assert_eq!(kept.len(), frames);
+            for (kept, frame) in kept.iter().zip(&all) {
+                assert!(
+                    kept.abs_diff(*frame) < 4,
+                    "{run}, {frames}: {kept} for {frame}"
+                );
+            }
+        }
+    }
 }
 
 /// Writes `cut.mp4`: the first two thirds of `ten.mp4` with its index first.
