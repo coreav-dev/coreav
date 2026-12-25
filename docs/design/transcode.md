@@ -325,7 +325,8 @@ same rule (`decode.md`, "The FFmpeg fallback").
   - **Minimum GOP length.** x264 chooses its shortest GOP from the rate
     it is told: a second of frames, rounded down, from 1 to a tenth
     of the longest GOP (`--keyint`, 250 by default, so 25). FFmpeg tells
-    libx264 the rate it finds for the source stream, its `r_frame_rate`: Matroska's `DefaultDuration`
+    libx264 the rate it finds for the source stream, its
+    `r_frame_rate`: Matroska's `DefaultDuration`
     where the track has one, whatever the frames' times, else a guess
     from the timestamps. x264 with `--tcfile-in` takes 25 frames a second
     and refuses `--fps`, and FFmpeg finds a rate of its own in the raw

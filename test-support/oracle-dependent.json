@@ -141,6 +141,7 @@
   ],
   "crates/coreav-cli/tests/ffmpeg_gop.rs": [
     "gop_lengths_beside_a_bit_rate_start_gops_where_the_pinned_ffmpeg_does",
+    "gop_lengths_leave_inputs_that_only_ffmpeg_reads_to_the_fallback",
     "gop_lengths_match_the_pinned_ffmpeg",
     "other_gop_lengths_refuse_without_touching_the_destination"
   ],

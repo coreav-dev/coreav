@@ -140,3 +140,24 @@ fn other_gop_lengths_refuse_without_touching_the_destination() {
     let result = native(dir, &["-g", "10"], "ten.mp4", &["-an"], "kept.mp4");
     assert_eq!(result.status.code(), Some(4), "{result:?}");
 }
+
+/// With `-g` an input that CoreAV cannot read is refused, so that FFmpeg can.
+#[test]
+fn gop_lengths_leave_inputs_that_only_ffmpeg_reads_to_the_fallback() {
+    let fixture = Fixture::new("gop-unread");
+    let dir = &fixture.0;
+    source(dir, "ten.mp4", "10");
+    for (file, options) in [
+        ("in.avi", &[][..]),
+        ("in.y4m", &["-an"]),
+        ("in%03d.png", &["-an"]),
+    ] {
+        ffmpeg(&[&["-i", "ten.mp4"], options, &[file]].concat(), dir);
+        for output in ["out.mp4", "out.mkv", "out.flv"] {
+            let options = ["-c:v", "libx264", "-g", "10"];
+            let result = native(dir, &[], file, &options, output);
+            assert_eq!(result.status.code(), Some(4), "{file}: {result:?}");
+            assert!(!dir.join(output).exists(), "{file}");
+        }
+    }
+}
