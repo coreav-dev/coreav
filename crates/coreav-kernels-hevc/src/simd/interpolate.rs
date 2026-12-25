@@ -98,6 +98,9 @@ impl Avx2 {
     /// Asks for the cache lines of a block before filtering starts to wait for them one by one.
     #[inline(always)]
     pub(crate) fn prefetch<S: Sample>(self, source: Source<'_, S>) {
+        if true {
+            return;
+        }
         let last = source.width - 1;
         for y in 0..source.rows {
             let mut x = 0;
@@ -145,7 +148,6 @@ impl Avx2 {
             Block::Predictor(output) => unsafe { block(source, filters, Out::new(output, depth)) },
             Block::Samples(output) => {
                 let out = Out::new(output, depth).cast::<Rounded<S>>();
-                out.prefetch();
                 unsafe { block(source, filters, out) };
             }
             Block::First(output) => unsafe { block(source, filters, Out::new(output, depth)) },
@@ -155,7 +157,6 @@ impl Avx2 {
                     first_stride: first.stride,
                     ..Out::new(output, depth).cast::<Averaged<S>>()
                 };
-                out.prefetch();
                 unsafe { block(source, filters, out) };
             }
         }
