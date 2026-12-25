@@ -145,6 +145,9 @@ pub(crate) struct Slice {
     /// Not part of the header: the slice's intra macroblocks are decided for
     /// size.
     pub(crate) compact: bool,
+    /// Not part of the header: the mean luma changes across the pictures
+    /// coded together, as in a fade.
+    pub(crate) brightness_changes: bool,
 }
 
 impl Slice {

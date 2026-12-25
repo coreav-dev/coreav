@@ -23,6 +23,8 @@ pub(crate) struct Lowres {
     columns: Vec<u8>,
     width: usize,
     height: usize,
+    /// The sum of the luma samples in whole 4x4 blocks.
+    total: u64,
 }
 
 impl Lowres {
@@ -34,6 +36,7 @@ impl Lowres {
             .try_reserve_exact(tops * width * 4)
             .map_err(|_| Error::Allocation)?;
         self.columns.resize(tops * width * 4, 0);
+        self.total = 0;
         for y in 0..height {
             let mut sums = [0u32; 480];
             let sums = sums.get_mut(..width).ok_or(Error::Internal)?;
@@ -47,6 +50,7 @@ impl Lowres {
                     *sum += block.iter().map(|&s| u32::from(s)).sum::<u32>();
                 }
             }
+            self.total += sums.iter().copied().map(u64::from).sum::<u64>();
             for below in 0..4 {
                 let Some(top) = y.checked_sub(below).filter(|&top| top < tops) else {
                     continue;
@@ -197,11 +201,18 @@ impl Lowres {
         (self.width / 4, self.height / 4)
     }
 
+    /// Whether the mean luma differs from that of `other`, of the same size,
+    /// by at least one level. Two empty pictures count as different.
+    pub(crate) fn brightness_differs(&self, other: &Self) -> bool {
+        self.total.abs_diff(other.total) >= (self.width * self.height * 16) as u64
+    }
+
     pub(crate) fn duplicate(&self) -> Result<Self> {
         Ok(Self {
             columns: crate::api::duplicate(&self.columns)?,
             width: self.width,
             height: self.height,
+            total: self.total,
         })
     }
 
@@ -316,6 +327,24 @@ mod tests {
             height: height / 4,
         };
         (lowres, means)
+    }
+
+    #[test]
+    fn brightness_differs_from_one_level_of_mean_luma() {
+        let (width, height) = (172, 150);
+        let picture = |darker: usize| {
+            lowres(width, height, move |x, y| {
+                100 - u8::from(y * width + x < darker)
+            })
+            .0
+        };
+        let (base, whole) = (picture(0), width * (height / 4 * 4));
+        assert!(!base.brightness_differs(&base));
+        for (darker, differs) in [(whole - 1, false), (whole, true)] {
+            let other = picture(darker).duplicate().unwrap();
+            assert_eq!(base.brightness_differs(&other), differs);
+            assert_eq!(other.brightness_differs(&base), differs);
+        }
     }
 
     #[test]

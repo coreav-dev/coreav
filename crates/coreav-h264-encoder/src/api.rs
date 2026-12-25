@@ -1072,6 +1072,10 @@ impl Encoder {
                 return Err(Error::Internal);
             }
         }
+        let brightness_changes = held
+            .iter()
+            .chain([look])
+            .any(|picture| picture.lowres.brightness_differs(&self.anchor));
         let slice = syntax::Slice {
             idr,
             b: false,
@@ -1092,6 +1096,7 @@ impl Encoder {
                 },
             )?,
             compact,
+            brightness_changes,
         };
         let hints = if !idr && self.reorders() != 0 {
             Some(self.hints(&look.lowres, &look.forward, &[])?)
@@ -1169,6 +1174,7 @@ impl Encoder {
                             },
                         )?,
                         compact,
+                        brightness_changes,
                     })
                 };
             let input = self.view(centre)?;
@@ -1298,6 +1304,7 @@ impl Encoder {
                             crate::rate::B_QP_OFFSET,
                         )?,
                         compact,
+                        brightness_changes,
                     },
                     refs,
                     distances: [1; REFERENCES],
