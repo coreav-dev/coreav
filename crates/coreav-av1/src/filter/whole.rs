@@ -1,9 +1,10 @@
 //! The in-loop filters as the specification orders them, each run on the
 //! whole frame into a frame of its own: what filtering by rows, in place,
 //! must give. It decides at every 4x4 position alone whether the loop
-//! filter filters its edge. It shares the kernels, the filter's strength and
-//! the other filters' choice of what each block uses with filtering by rows,
-//! and none of the rows that keeps.
+//! filter filters its edge, and runs CDEF also where its strengths are 0. It
+//! shares the kernels, the loop filter's strength and loop restoration's
+//! choice of what each block uses with filtering by rows, and none of the
+//! rows that keeps.
 
 use super::*;
 
@@ -37,7 +38,7 @@ impl Frame<'_> {
             for c in (0..mi_cols).step_by(2) {
                 let blocks = self.blocks.tile_at(r, c).ok_or(FILTER_ERROR)?;
                 if let Ok(idx) = usize::try_from(blocks.cdef_idx(r, c)) {
-                    self.cdef_block(&source, &mut cdef, blocks, r, c, idx)?;
+                    self.cdef_whole_block(&source, &mut cdef, blocks, r, c, idx)?;
                 }
             }
         }
@@ -52,6 +53,68 @@ impl Frame<'_> {
             }
         }
         Ok(lr)
+    }
+
+    /// The CDEF block process (7.15.1), which finds the direction of every
+    /// block and filters every plane, whatever the strengths.
+    fn cdef_whole_block<P: Pixel>(
+        &self,
+        source: &Band<P>,
+        cdef: &mut Planes<P>,
+        blocks: &TileBlocks,
+        r: usize,
+        c: usize,
+        idx: usize,
+    ) -> Result<()> {
+        if (0..4).all(|k| blocks.mi(r + k / 2, c + k % 2).skip) {
+            return Ok(());
+        }
+        let params = &self.hdr.cdef;
+        let coeff_shift = i64::from(self.bit_depth.bits() - 8);
+        let luma = self.cdef_source(source, 0)?;
+        let (y_dir, var) =
+            cdef_direction(luma, c * MI_SIZE, r * MI_SIZE, self.bit_depth).ok_or(FILTER_ERROR)?;
+        for plane in 0..self.num_planes {
+            let (sub_x, sub_y) = self.subsampling(plane);
+            let (pri, sec) = if plane == 0 {
+                (&params.y_pri_strength, &params.y_sec_strength)
+            } else {
+                (&params.uv_pri_strength, &params.uv_sec_strength)
+            };
+            let mut pri = i64::from(at(pri, idx)) << coeff_shift;
+            let sec = i64::from(at(sec, idx)) << coeff_shift;
+            let dir = match (pri, plane) {
+                (0, _) => 0,
+                (_, 0) => y_dir,
+                _ => usize::from(CDEF_UV_DIR[sub_x][sub_y][y_dir]),
+            };
+            if plane == 0 {
+                let var_str = (var >> 6).checked_ilog2().map_or(0, |log2| log2.min(12));
+                pri = match var {
+                    0 => 0,
+                    _ => (pri * (4 + i64::from(var_str)) + 8) >> 4,
+                };
+            }
+            let damping = i64::from(params.damping) + coeff_shift - i64::from(plane > 0);
+            let strength = CdefStrength {
+                pri,
+                sec,
+                damping,
+                dir,
+            };
+            cdef_filter(
+                self.cdef_source(source, plane)?,
+                &mut cdef.plane_mut(plane).ok_or(FILTER_ERROR)?,
+                (c * MI_SIZE) >> sub_x,
+                (r * MI_SIZE) >> sub_y,
+                8 >> sub_x,
+                8 >> sub_y,
+                strength,
+                self.bit_depth,
+            )
+            .ok_or(FILTER_ERROR)?;
+        }
+        Ok(())
     }
 
     /// The edge loop filter process (7.14.2) at one position.
