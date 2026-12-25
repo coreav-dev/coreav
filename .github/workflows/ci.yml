@@ -1470,7 +1470,7 @@ jobs:
           cargo test --locked --release -p coreav-cli --features native-h264,aac,libopus \
             --test ffmpeg_audio_options --test ffmpeg_late_audio --test ffmpeg_inputs \
             --test ffmpeg_ogg --test ffmpeg_opus_matroska --test ffmpeg_strict \
-            --test ffmpeg_copied_video \
+            --test ffmpeg_copied_video --test ffmpeg_flv \
             --target-dir target/fallback
       - name: The native Opus encoder takes its commands and no others
         env:

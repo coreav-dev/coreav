@@ -172,6 +172,19 @@ coreav ffmpeg -i input.mp4 -ss 10 -frames:v 1 frame.mp4
 
 The output starts at the first frame that starts at or after the time, and the audio at the nearest sample, as with FFmpeg. The audio must start at time 0 and be encoded as AAC or, without `-frames:v`, as MP3, or be left out with `-an`. Every frame must last equally long. An output that starts after the audio ends, or whose one video frame is shorter than an AAC frame, has no audio track, as with FFmpeg. One that would have no video frame is refused. Also refused are `-ss` or `-t` in both places, `-t` together with `-frames:v`, `-t` before `-i` with `-ss` after it, `-to`, and other audio codecs. AAC audio is decoded only where the output needs it. FLAC, MP3 and Opus audio is decoded from its start, so a seek far into a long file takes longer with them.
 
+### FLV and real-time input
+
+An encode with libx264 also writes FLV, with `.flv` or `-f flv`. `-re` before the input makes the command take as long as FFmpeg takes to read the file at its own pace, which is about the length of the media.
+
+```sh
+coreav ffmpeg -i input.mp4 -c:v libx264 -b:v 1M -c:a aac -b:a 128k output.flv
+coreav ffmpeg -re -i input.mp4 -c:v libx264 -c:a aac output.flv
+```
+
+FLV output needs an MP4 or MOV source whose audio is mono or stereo and starts at time 0, or `-an`. `-re` also works for libx264 encodes of one MP4 or MOV file to MP4 and Matroska. Neither works with `-ss`, `-t` or `-frames:v`. Stream copies to FLV, FLV on standard output and network addresses go to the real `ffmpeg`.
+
+If you stop a command with `-re` before its end, CoreAV leaves no output, and keeps a file that was there before. FFmpeg leaves the part it has written.
+
 ### PCM in MP4
 
 `-c:a pcm_s16le` writes signed 16-bit PCM into MP4 beside video encoded with libx264. The PCM needs no external encoder.

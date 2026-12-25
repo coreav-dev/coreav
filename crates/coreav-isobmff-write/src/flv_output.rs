@@ -395,3 +395,166 @@ fn unsupported(reason: &'static str) -> ExtractError {
 fn overflow() -> ExtractError {
     ExtractError::Source(Error::Overflow { offset: 0 })
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::{Replacement, ReplacementSample};
+
+    const AVC: [u8; 7] = [1, 100, 0, 30, 255, 224, 0];
+
+    /// This many bytes of `7`.
+    struct Sevens(u64);
+
+    impl Source for Sevens {
+        fn len(&mut self) -> Result<u64, Error> {
+            Ok(self.0)
+        }
+
+        fn read_exact_at(&mut self, _: u64, bytes: &mut [u8]) -> Result<(), Error> {
+            bytes.fill(7);
+            Ok(())
+        }
+    }
+
+    /// Writes samples of these decode times, presentation times and sizes, in
+    /// ticks of 1 / `rate` seconds.
+    fn write(
+        rate: u64,
+        samples: &[(i64, i64, u32)],
+        tags: &[(&str, &str)],
+    ) -> (Result<Summary, ExtractError>, Vec<u8>) {
+        let entry = crate::mux::avc1_sample_entry(16, 32, &AVC, None, None).unwrap();
+        let bytes = samples.iter().map(|s| u64::from(s.2)).sum();
+        let samples: Vec<_> = samples
+            .iter()
+            .enumerate()
+            .map(
+                |(index, &(decode_time, presentation_time, size))| ReplacementSample {
+                    size,
+                    sync: index == 0,
+                    decode_time,
+                    presentation_time,
+                },
+            )
+            .collect();
+        let options = Options {
+            time_base: Rational::new(1, rate).unwrap(),
+            frame_rate: (25, 1),
+            video_bit_rate: 200_000,
+            audio_bit_rate: 0,
+            tags: tags
+                .iter()
+                .map(|(name, value)| ((*name).into(), (*value).into()))
+                .collect(),
+        };
+        let replacements = Replacements {
+            video: Some(Replacement {
+                stream_index: 0,
+                sample_entry: &entry,
+                width: 16 << 16,
+                height: 32 << 16,
+                samples: &samples,
+                last_duration: 1,
+                own_timeline: None,
+                data: Sevens(bytes),
+            }),
+            audio: None,
+        };
+        let mut out = Vec::new();
+        let result = write_output(&options, &Limits::default(), replacements, &mut out);
+        (result, out)
+    }
+
+    /// Adobe Flash Video File Format Specification 10.1, E.2 to E.4.4.
+    #[test]
+    fn a_file_has_the_layout_of_the_specification() {
+        // Decoding starts 80 ms before the first picture is shown.
+        let samples = [(-2, 0, 3), (-1, 2, 1), (0, 1, 1)];
+        let (summary, bytes) = write(25, &samples, &[("title", "T")]);
+        assert_eq!(summary.unwrap().bytes_written, bytes.len() as u64);
+
+        let mut data = b"\x02\x00\x0aonMetaData\x08\x00\x00\x00\x09".to_vec();
+        for (name, value) in [
+            ("duration", 0.2),
+            ("width", 16.0),
+            ("height", 32.0),
+            ("videodatarate", 195.3125),
+            ("framerate", 25.0),
+            ("videocodecid", 7.0),
+        ] {
+            data.extend([0, name.len() as u8]);
+            data.extend(name.as_bytes());
+            data.push(0);
+            data.extend(f64::to_be_bytes(value));
+        }
+        data.extend(b"\x00\x05title\x02\x00\x01T\x00\x07encoder\x02\x00\x06CoreAV");
+        data.extend(b"\x00\x08filesize\x00");
+        data.extend((bytes.len() as f64).to_be_bytes());
+        data.extend([0, 0, 9]);
+        let mut expected = b"FLV\x01\x01\x00\x00\x00\x09\x00\x00\x00\x00".to_vec();
+        for (kind, time, data) in [
+            (18, 0, data),
+            (9, 0, [&[0x17, 0, 0, 0, 0][..], &AVC].concat()),
+            (9, 0, vec![0x17, 1, 0, 0, 80, 7, 7, 7]),
+            (9, 40, vec![0x27, 1, 0, 0, 120, 7]),
+            (9, 80, vec![0x27, 1, 0, 0, 40, 7]),
+            (9, 80, vec![0x17, 2, 0, 0, 0]),
+        ] {
+            expected.extend([kind, 0, 0, data.len() as u8, 0, 0, time, 0, 0, 0, 0]);
+            expected.extend(&data);
+            expected.extend((data.len() as u32 + 11).to_be_bytes());
+        }
+        assert_eq!(bytes, expected);
+    }
+
+    #[test]
+    fn times_go_over_24_bits_and_round_to_the_nearest_millisecond() {
+        let (summary, bytes) = write(10_000, &[(0, 0, 1), (300_000_005, 300_000_024, 1)], &[]);
+        summary.unwrap();
+        // 30,000,000.5 ms is 0x1c9c381 rounded away from zero, and the picture
+        // is shown at 30,000,002.4 ms.
+        let second = [0xc9, 0xc3, 0x81, 1, 0, 0, 0, 0x27, 1, 0, 0, 1, 7];
+        assert!(bytes.windows(second.len()).any(|bytes| bytes == second));
+    }
+
+    #[test]
+    fn what_does_not_fit_is_refused_before_anything_is_written() {
+        let long = "x".repeat(MAX_TEXT_BYTES + 1);
+        for (rate, samples, tags, fits) in [
+            (1000, [(0, 0, 1), (1, 1, 0xff_fffa)], [("a", "b")], true),
+            (1000, [(0, 0, 1), (1, 1, 0xff_fffb)], [("a", "b")], false),
+            (
+                1,
+                [(0, 0, 1), (2_147_483, 2_147_483, 1)],
+                [("a", "b")],
+                true,
+            ),
+            (
+                1,
+                [(0, 0, 1), (2_147_484, 2_147_484, 1)],
+                [("a", "b")],
+                false,
+            ),
+            (1000, [(0, 0, 1), (1, 0x80_0000, 1)], [("a", "b")], true),
+            (1000, [(0, 0, 1), (1, 0x80_0001, 1)], [("a", "b")], false),
+            (1000, [(0, 0, 1), (1, 1, 1)], [("a", &long[1..])], true),
+            (1000, [(0, 0, 1), (1, 1, 1)], [("a", &long)], false),
+            (1000, [(0, 0, 1), (1, 1, 1)], [(&long, "b")], false),
+        ] {
+            let (result, bytes) = write(rate, &samples, &tags);
+            if fits {
+                assert_eq!(result.unwrap().bytes_written, bytes.len() as u64);
+            } else {
+                let error = result.unwrap_err();
+                assert!(
+                    matches!(error, ExtractError::Source(Error::Unsupported { .. })),
+                    "{samples:?}: {error}"
+                );
+                assert!(bytes.is_empty(), "{samples:?}");
+            }
+        }
+    }
+}
