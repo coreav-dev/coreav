@@ -969,6 +969,7 @@ fn h264_times_that_jump_keep_the_duration_of_the_pinned_ffmpeg() {
             "30000/1001,30/1,4295039368",
         ),
         ("uneven-jump", jump(20, 50_500), "180/1,30/1,318000"),
+        ("uneven-gap-44500", jump(20, 44_500), "180/1,30/1,312000"),
     ] {
         same(name, &with_clock(clock, &times), expected);
     }
@@ -979,6 +980,45 @@ fn h264_times_that_jump_keep_the_duration_of_the_pinned_ffmpeg() {
         &[first, with_clock(clock, &again)].concat(),
         "30/1,30/1,270700",
     );
+}
+
+#[test]
+fn h264_rates_end_with_the_picture_past_five_million_bytes_as_the_pinned_ffmpeg_has_them() {
+    // Of some 200,400 bytes each, so that the 25th picture is that one.
+    let filler = [&[0, 0, 1, 0x0C][..], &[0xFF; 200_000], &[0x80]].concat();
+    let heavy = |clocks: &[Clock], times: &[u64], order: &dyn Fn(usize) -> u32| {
+        let sets = (0..).zip(clocks);
+        let sets =
+            sets.flat_map(|(id, clock)| [sequence(id, *clock), picture_set(id, id)].concat());
+        let sets: Vec<u8> = sets.collect();
+        packets(times.iter().enumerate().map(|(n, time)| {
+            let unit = [&*sets, &*picture(order(n)), &*filler].concat();
+            (unit, Some(*time))
+        }))
+    };
+    // Rounded to a millisecond, with a picture lost before the `at`th.
+    let lost = |at: u64| -> Vec<u64> {
+        let shown = |n| if n < at { n } else { n + 1 };
+        (0..40)
+            .map(|n| (shown(n) * 1_001_000 + 12_000) / 24_000 * 90)
+            .collect()
+    };
+    for (name, at, expected) in [
+        ("heavy-lost-after", 25, "24000/1001,24000/1001,153873"),
+        ("heavy-lost-in", 24, "24000/1001,0/0,153873"),
+    ] {
+        let bytes = heavy(&[Some((1, 2000))], &lost(at), &|_| 0);
+        same(name, &bytes, expected);
+    }
+    let (c25, c30, fast) = (Some((1, 50)), Some((1, 60)), Some((1, 2000)));
+    for (name, clock, at, expected) in [
+        ("heavy-switch-after", c25, 25, "25/1 3600*25 3000*15"),
+        ("heavy-switch-in", c25, 24, "30/1 3600*24 3000*16"),
+        ("heavy-fast-then-slow", fast, 25, "25/1 N/A*25 3000*15"),
+    ] {
+        let bytes = heavy(&[clock, c30], &every(3600, 40), &|n| u32::from(n >= at));
+        same_packets(name, &bytes, expected);
+    }
 }
 
 #[test]

@@ -963,13 +963,12 @@ fn head<S: Source>(
                 times = h.mpeg.next(&packet, times, h.mpeg_ticks);
             }
             let mut lasts = None;
+            let mut shown = None;
             if let Some(clock) = &mut h.clock {
                 let picture = clock.picture(&packet.data);
                 let ticks = picture.map_or(2, params::Picture::ticks);
                 lasts = clock.duration(ticks);
-                if !was_over || alone || h.span.is_short() {
-                    h.span.note(clock.tick, ticks, lasts);
-                }
+                shown = Some((clock.tick, ticks));
                 // A frame, or the first field of one, is a frame of the
                 // order; a second field is not.
                 let field = picture.and_then(|p| p.field);
@@ -1007,18 +1006,6 @@ fn head<S: Source>(
                     h.sbr.1 += u32::from(found);
                 }
             }
-            if h.times.len() < HEAD_UNITS || (st.codec == Codec::H264 && !was_over) {
-                // MPEG video by its presentation times: a stream that
-                // states a decoding time for its first picture only (a
-                // capture of the corpus) shows its rate there, where
-                // `ffprobe` rebuilds the decoding times it lists.
-                let mpeg = matches!(st.codec, Codec::Mpeg1Video | Codec::Mpeg2Video);
-                h.times.push(if mpeg {
-                    times.0.or(times.1)
-                } else {
-                    times.1.or(times.0)
-                });
-            }
             let duration = packet.duration.or(lasts).or(h.mpeg_ticks);
             let analysed = analysis.note(
                 packet.stream,
@@ -1031,6 +1018,26 @@ fn head<S: Source>(
                 && (analysed || analysis.over == Some(AnalysisStop::Time) || completing_admitted)
             {
                 note_aac_rate(h, st.codec, &packet);
+            }
+            let bytes = analysis.over == Some(AnalysisStop::Bytes);
+            if let Some((tick, ticks)) = shown
+                && (analysed || (!bytes && (!was_over || alone || h.span.is_short())))
+            {
+                h.span.note(tick, ticks, lasts);
+            }
+            if (st.codec == Codec::H264 && analysed)
+                || (h.times.len() < HEAD_UNITS && (st.codec != Codec::H264 || !bytes))
+            {
+                // MPEG video by its presentation times: a stream that
+                // states a decoding time for its first picture only (a
+                // capture of the corpus) shows its rate there, where
+                // `ffprobe` rebuilds the decoding times it lists.
+                let mpeg = matches!(st.codec, Codec::Mpeg1Video | Codec::Mpeg2Video);
+                h.times.push(if mpeg {
+                    times.0.or(times.1)
+                } else {
+                    times.1.or(times.0)
+                });
             }
             if analysed {
                 admitted_pes = Some(packet_pes);
@@ -1064,7 +1071,8 @@ fn head<S: Source>(
             && streams.iter().zip(&ts.streams).all(|(h, st)| {
                 !matches!(st.kind, Kind::Video | Kind::Audio)
                     || st.codec == Codec::Other
-                    || (h.times.len() >= HEAD_UNITS
+                    || ((h.times.len() >= HEAD_UNITS
+                        || (st.codec == Codec::H264 && analysis.over == Some(AnalysisStop::Bytes)))
                         && h.unit.is_some()
                         && (h.order.covered
                             || h.clock.as_ref().is_none_or(|c| c.sps.vui.reorder.is_some())))
