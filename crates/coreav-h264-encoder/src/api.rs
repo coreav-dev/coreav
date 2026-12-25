@@ -3,7 +3,7 @@
 use crate::{
     bits::Bits,
     codec,
-    lookahead::{Costs, Lowres},
+    lookahead::{Brightness, Costs, Lowres},
     syntax,
 };
 use std::sync::Arc;
@@ -1081,11 +1081,15 @@ impl Encoder {
                 return Err(Error::Internal);
             }
         }
-        let brightness_changes = self.reorders() == 0
-            || held
-                .iter()
+        let brightness = if self.reorders() == 0 {
+            Brightness::Different
+        } else {
+            held.iter()
                 .chain([look])
-                .any(|picture| picture.costs.brightness_changes);
+                .map(|picture| picture.costs.brightness)
+                .max()
+                .unwrap_or_default()
+        };
         let slice = syntax::Slice {
             idr,
             b: false,
@@ -1106,7 +1110,7 @@ impl Encoder {
                 },
             )?,
             compact,
-            brightness_changes,
+            brightness,
         };
         let hints = if !idr && self.reorders() != 0 {
             Some(self.hints(&look.lowres, &look.forward, &[])?)
@@ -1184,7 +1188,7 @@ impl Encoder {
                             },
                         )?,
                         compact,
-                        brightness_changes,
+                        brightness,
                     })
                 };
             let input = self.view(centre)?;
@@ -1314,7 +1318,7 @@ impl Encoder {
                             crate::rate::B_QP_OFFSET,
                         )?,
                         compact,
-                        brightness_changes,
+                        brightness,
                     },
                     refs,
                     distances: [1; REFERENCES],

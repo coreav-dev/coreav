@@ -3,6 +3,7 @@
 use crate::{
     Deblocking, Encoder, Result,
     bits::{Bits, Sink},
+    lookahead::Brightness,
 };
 
 pub(crate) fn sps(w: &mut Bits, e: &Encoder) -> Result<()> {
@@ -145,9 +146,9 @@ pub(crate) struct Slice {
     /// Not part of the header: the slice's intra macroblocks are decided for
     /// size.
     pub(crate) compact: bool,
-    /// Not part of the header: the brightness changes across the pictures
-    /// coded together, as in a fade.
-    pub(crate) brightness_changes: bool,
+    /// Not part of the header: the largest change of brightness among the
+    /// pictures coded together.
+    pub(crate) brightness: Brightness,
 }
 
 impl Slice {

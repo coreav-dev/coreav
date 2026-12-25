@@ -35,6 +35,12 @@ const FINALISTS: usize = 2;
 const INTRA4_INTER_MARGIN: u64 = 4;
 const P_INTRA_INTER_MARGIN: u64 = 4;
 const B_INTRA_INTER_MARGIN: u64 = 3;
+/// How many times the modes of an intra 4x4 macroblock count when its SATD is
+/// compared with that of intra 16x16, whose rate is not counted.
+const INTRA4_MODES_WEIGHT: u64 = 4;
+/// How many times a motion bit counts in a [`Brightness::Shifted`] picture,
+/// where vectors to brighter or darker places hide a difference in level.
+const SHIFTED_MOTION_WEIGHT: u64 = 3;
 const UNRANKED: (u64, u8) = (u64::MAX, u8::MAX);
 // Filtering a horizontal edge changes at most three rows above it (clause
 // 8.7.2.4), so the rows of a macroblock row closer than that to the next one
@@ -1021,6 +1027,11 @@ impl Luma {
                     .filter(|r| **r != UNRANKED)
                     .ok_or(Error::Internal)?;
                 cheap_score += score;
+                if !compact {
+                    let mut rate = contexts.estimate();
+                    rate.intra4_mode(mode, predicted);
+                    cheap_score += (INTRA4_MODES_WEIGHT - 1) * satd.cost(rate.rate);
+                }
                 self.tile.put4(x, y, &samples.predict(mode))?;
                 let levels = self.tile.code(source, x, y, quant)?;
                 let block = Block::Raster {
@@ -1592,6 +1603,8 @@ struct Decision<'a> {
     qp: u8,
     /// Weighs intra bits higher: see [`IntraWeight`].
     compact: bool,
+    /// Weighs motion bits higher, for a [`Brightness::Shifted`] picture.
+    shifted: bool,
     #[cfg(test)]
     pending_skip: u32,
 }
@@ -2875,7 +2888,7 @@ mod tests {
                 frame_num: 0,
                 qp: 28,
                 compact: false,
-                brightness_changes: false,
+                brightness: Default::default(),
             };
             let expected = picture(
                 &encoder,
@@ -2955,6 +2968,7 @@ mod tests {
                     contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                     qp,
                     compact: false,
+                    shifted: false,
                     pending_skip: 0,
                 };
                 let v = [10u64, 11, 13, 14, 16, 18][usize::from(qp % 6)];
@@ -3017,14 +3031,15 @@ mod tests {
                     let key = (
                         tile.satd(&source, x, y, 4).unwrap() + satd_rate(16 << 4, rate.rate),
                         mode,
+                        satd_rate(16 << 4, rate.rate),
                     );
                     if best.is_none_or(|old| key < old) {
                         best = Some(key);
                     }
                 }
-                let (cost, mode) = best.unwrap();
+                let (cost, mode, bits) = best.unwrap();
                 assert_eq!(luma.modes[p], mode);
-                expected_score += cost;
+                expected_score += cost + 3 * bits;
                 replay.prediction(x, y, 4, available, mode).unwrap();
                 replay
                     .reconstruct(x, y, &luma.levels[k], t::Quant::of(28).unwrap(), None)
@@ -3046,6 +3061,7 @@ mod tests {
                 contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
                 compact: false,
+                shifted: false,
                 pending_skip: 0,
             };
             INTRA_PAIRS.with(|count| count.set(0));
@@ -3092,6 +3108,7 @@ mod tests {
                 contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
                 compact: false,
+                shifted: false,
                 pending_skip: 0,
             };
             let satd = decision
@@ -3149,6 +3166,7 @@ mod tests {
                     contexts: &cabac::Contexts::new(28, 1).unwrap(),
                     qp: 28,
                     compact: false,
+                    shifted: false,
                     pending_skip: 0,
                 };
                 let satd = decision.ranked_luma(&mut Tile::empty(), &base, a).unwrap()[0].0;
@@ -3178,6 +3196,14 @@ mod tests {
                     let scope = IntraScope::Quick(Some(rank));
                     assert_eq!(tried(scope), chroma != 0);
                     assert!(tried(scope.unlimited()));
+                    assert_eq!(scope.unlimited(), IntraScope::Unlimited(Some(rank)));
+                }
+                for scope in [
+                    IntraScope::None,
+                    IntraScope::Sixteen,
+                    IntraScope::Exhaustive,
+                ] {
+                    assert_eq!(scope.unlimited(), scope);
                 }
             }
             assert_eq!(patterns, [0, 1, 2].into());
@@ -3188,7 +3214,7 @@ mod tests {
     fn brightness_changes_lift_the_intra_limit_in_every_group_shape() {
         type Level = fn(usize) -> usize;
         let (width, height) = (96, 64);
-        let tried = |level: Level| {
+        let tried = |idr_interval, level: Level| {
             let mut encoder = Encoder::with_threads(
                 crate::Settings {
                     width,
@@ -3204,7 +3230,7 @@ mod tests {
                     },
                     rate_mode: crate::RateMode::FixedQp(28),
                     deblocking: Deblocking::Enabled,
-                    gop: crate::Gop::Fixed { idr_interval: 250 },
+                    gop: crate::Gop::Fixed { idr_interval },
                 },
                 crate::Limits::default(),
                 1,
@@ -3231,15 +3257,16 @@ mod tests {
             assert!(units >= 10);
             INTRA_PAIRS.with(|count| count.get())
         };
-        let cases: [(Level, usize); 4] = [
-            (|t| t * 4, 70),
-            (|t| 32 + t % 2 * 16, 85),
-            (|t| 16 + t / 2 * 6, 57),
-            (|t| 20 + t + usize::from(t % 4 == 0) * 16, 91),
+        let cases: [(u32, Level, usize); 5] = [
+            (250, |t| t * 4, 70),
+            (250, |t| 32 + t % 2 * 16, 85),
+            (250, |t| 16 + t / 2 * 6, 57),
+            (250, |t| 20 + t + usize::from(t % 4 == 0) * 16, 91),
+            (2, |t| t * 4, 805),
         ];
-        assert_eq!(tried(|_| 32), 0);
-        for (case, (level, least)) in cases.into_iter().enumerate() {
-            let tried = tried(level);
+        assert_eq!(tried(250, |_| 32), 0);
+        for (case, (interval, level, least)) in cases.into_iter().enumerate() {
+            let tried = tried(interval, level);
             assert!(tried >= least, "case {case}: {tried}");
         }
     }
@@ -3262,6 +3289,7 @@ mod tests {
                 contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                 qp,
                 compact: false,
+                shifted: false,
                 pending_skip: 0,
             };
             for mask in 0..16 {
@@ -3323,6 +3351,7 @@ mod tests {
             contexts: &cabac::Contexts::new(10, 1).unwrap(),
             qp: 10,
             compact: false,
+            shifted: false,
             pending_skip: 0,
         };
         let a = intra_availability(Border::default());

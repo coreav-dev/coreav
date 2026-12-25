@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use super::*;
+use crate::lookahead::Brightness;
 use std::sync::OnceLock;
 
 struct Neighbours<'a> {
@@ -220,6 +221,7 @@ pub(super) fn decide(
                 contexts: row_contexts,
                 qp: slice.qp,
                 compact: slice.compact,
+                shifted: slice.brightness == Brightness::Shifted,
                 #[cfg(test)]
                 pending_skip: 0,
             };
@@ -255,7 +257,7 @@ pub(super) fn decide(
                 } else {
                     search.candidates(slots, motions, &mut refusal)?
                 };
-                if slice.brightness_changes {
+                if slice.brightness != Brightness::Same {
                     scope.unlimited()
                 } else {
                     scope
@@ -367,7 +369,7 @@ mod tests {
                     frame_num: 0,
                     qp: 28,
                     compact: false,
-                    brightness_changes: false,
+                    brightness: Default::default(),
                 },
                 Sources {
                     refs: [&[], &[]],
