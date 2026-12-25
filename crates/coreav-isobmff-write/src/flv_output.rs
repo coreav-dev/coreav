@@ -5,7 +5,7 @@
 
 use std::io::Write;
 
-use coreav_isobmff::{Error, Limits, Rational, Source};
+use coreav_isobmff::{Error, LimitKind, Limits, Rational, Source};
 use coreav_mkv::write::Media;
 
 use crate::mkv_output::replacement_entry;
@@ -78,7 +78,8 @@ struct Packet {
 
 /// Writes the replacements as FLV. The video's first presented frame is at
 /// time 0; when the decode times begin before it, all times move until the
-/// first is 0. Nothing is written when the streams do not fit the format.
+/// first is 0. Nothing is written when the streams do not fit the format, or
+/// when the list of packets takes more than [`Limits::max_table_bytes`].
 pub fn write_output<R: Source, W: Write>(
     options: &Options,
     limits: &Limits,
@@ -90,6 +91,15 @@ pub fn write_output<R: Source, W: Write>(
     };
     if validate(video, limits)? != EntryCodec::H264 {
         return Err(unsupported("FLV output of video other than H.264"));
+    }
+    let heard = replacements.audio.as_ref().map_or(0, |a| a.samples.len());
+    let packets = video.samples.len().saturating_add(heard);
+    let table = packets.saturating_mul(size_of::<Packet>());
+    if u64::try_from(table).unwrap_or(u64::MAX) > limits.max_table_bytes {
+        return Err(ExtractError::Source(Error::LimitExceeded {
+            limit: LimitKind::TableBytes,
+            offset: 0,
+        }));
     }
     let picture = entry(video.sample_entry, false)?;
     let Media::Video { width, height, .. } = picture.media else {
@@ -430,7 +440,8 @@ mod tests {
         samples: &[(i64, i64, u32)],
         tags: &[(&str, &str)],
     ) -> (Result<Summary, ExtractError>, Vec<u8>) {
-        write_at(Rational::new(1, rate).unwrap(), samples, 1, tags)
+        let clock = Rational::new(1, rate).unwrap();
+        write_at(clock, samples, 1, tags, &Limits::default())
     }
 
     fn write_at(
@@ -438,6 +449,7 @@ mod tests {
         samples: &[(i64, i64, u32)],
         last_duration: u32,
         tags: &[(&str, &str)],
+        limits: &Limits,
     ) -> (Result<Summary, ExtractError>, Vec<u8>) {
         let entry = crate::mux::avc1_sample_entry(16, 32, &AVC, None, None).unwrap();
         let bytes = samples.iter().map(|s| u64::from(s.2)).sum();
@@ -477,7 +489,7 @@ mod tests {
             audio: None,
         };
         let mut out = Vec::new();
-        let result = write_output(&options, &Limits::default(), replacements, &mut out);
+        let result = write_output(&options, limits, replacements, &mut out);
         (result, out)
     }
 
@@ -539,9 +551,38 @@ mod tests {
         // 2^127 only when half the rate is added.
         for (num, den, ticks) in [(1 << 126, 1, 4), (i128::MAX / 1000, 65_537, 1)] {
             let samples = [(0, 0, 1), (i64::from(ticks), i64::from(ticks), 1)];
-            let (result, bytes) = write_at(Rational { num, den }, &samples, ticks, &[]);
+            let clock = Rational { num, den };
+            let (result, bytes) = write_at(clock, &samples, ticks, &[], &Limits::default());
             assert!(result.is_err() && bytes.is_empty(), "{num}/{den}");
         }
+    }
+
+    #[test]
+    fn the_list_of_packets_stays_within_the_table_limit() {
+        let samples = [(0, 0, 1), (1, 1, 1)];
+        let clock = Rational::new(1, 25).unwrap();
+        let table = 2 * size_of::<Packet>() as u64;
+        let write = |max_table_bytes| {
+            let limits = Limits {
+                max_table_bytes,
+                ..Limits::default()
+            };
+            write_at(clock, &samples, 1, &[], &limits)
+        };
+        assert!(write(table).0.is_ok());
+        let (result, bytes) = write(table - 1);
+        let error = result.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ExtractError::Source(Error::LimitExceeded {
+                    limit: LimitKind::TableBytes,
+                    ..
+                })
+            ),
+            "{error}"
+        );
+        assert!(bytes.is_empty());
     }
 
     #[test]
