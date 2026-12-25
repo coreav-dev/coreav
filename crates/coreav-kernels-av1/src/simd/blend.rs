@@ -5,7 +5,7 @@
 
 use core::arch::x86_64::*;
 
-use super::{Avx2, clip, copy, load, load_half, load_quarter, load_row, store_row};
+use super::{Avx2, Rows, RowsMut, clip, copy, load, load_half, load_quarter, load_row, store_row};
 use crate::compound::COMPOUND_BIAS;
 use crate::{BitDepth, Blend, Mask, Pixel, PlaneMut};
 
@@ -103,21 +103,74 @@ impl Avx2 {
     }
 }
 
-impl Pred<'_> {
-    /// The first `n`, or 16, values of row `y` from column `x`; zeros after
-    /// them.
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    fn load(&self, y: usize, x: usize, n: usize) -> __m256i {
-        let at = y * self.stride + x;
-        match n {
-            LANES.. => load(self.data, at),
-            8 => _mm256_zextsi128_si256(load_half(self.data, at)),
-            4 => _mm256_zextsi128_si256(load_quarter(self.data, at)),
-            _ => {
-                let mut row = [0; LANES];
-                copy(&mut row, self.data.get(at..at + n).unwrap_or_default());
-                load(&row, 0)
+/// The up to 16 values of `row`, then zeros.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn load_pred(row: &[i16]) -> __m256i {
+    match row.len() {
+        LANES.. => load(row, 0),
+        8 => _mm256_zextsi128_si256(load_half(row, 0)),
+        4 => _mm256_zextsi128_si256(load_quarter(row, 0)),
+        _ => {
+            let mut all = [0; LANES];
+            copy(&mut all, row);
+            load(&all, 0)
+        }
+    }
+}
+
+/// Sets each row of `N` samples of `plane` from `(x, y)` to `f` of its
+/// number, itself and the rows of `preds`.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn strip<P: Pixel, const N: usize, const K: usize>(
+    plane: &mut PlaneMut<'_, P>,
+    (x, y, h): (usize, usize, usize),
+    preds: [Pred<'_>; K],
+    column: usize,
+    f: impl Fn(usize, &[P], [__m256i; K]) -> __m256i,
+) {
+    let stride = plane.stride;
+    let to = RowsMut::<P, N>::new(plane.data, y * stride + x + column, stride);
+    let mut from = preds.map(|pred| Rows::<i16, N>::new(pred.data, column, pred.stride));
+    for (i, to) in to.take(h).enumerate() {
+        let mut rows = [_mm256_setzero_si256(); K];
+        for (row, from) in rows.iter_mut().zip(&mut from) {
+            if let Some(from) = from.next() {
+                *row = load_pred(from);
+            }
+        }
+        let v = f(i, to, rows);
+        store_row(to, v);
+    }
+}
+
+/// Sets the samples of `region` to `f` of their row and first column in it,
+/// themselves and the values of `preds`, up to 16 at once.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn strips<P: Pixel, const K: usize>(
+    plane: &mut PlaneMut<'_, P>,
+    ((x, y), (w, h)): Region,
+    preds: [Pred<'_>; K],
+    f: impl Fn((usize, usize), &[P], [__m256i; K]) -> __m256i,
+) {
+    for column in (0..w).step_by(LANES) {
+        let f = |i: usize, to: &[P], rows| f((i, column), to, rows);
+        match w - column {
+            LANES.. => strip::<P, 16, K>(plane, (x, y, h), preds, column, f),
+            8 => strip::<P, 8, K>(plane, (x, y, h), preds, column, f),
+            4 => strip::<P, 4, K>(plane, (x, y, h), preds, column, f),
+            n => {
+                for i in 0..h {
+                    let to = plane.row_mut(x + column, y + i, n);
+                    let rows = preds.map(|pred| {
+                        let at = i * pred.stride + column;
+                        load_pred(pred.data.get(at..at + n).unwrap_or_default())
+                    });
+                    let v = f(i, to, rows);
+                    store_row(to, v);
+                }
             }
         }
     }
@@ -181,22 +234,18 @@ fn weights(mask: &Mask<'_>, y: usize, x: usize, n: usize) -> __m256i {
 #[target_feature(enable = "avx2")]
 fn write<P: Pixel>(
     plane: &mut PlaneMut<'_, P>,
-    ((x, y), (w, h)): Region,
+    region: Region,
     pred: Pred<'_>,
     bit_depth: BitDepth,
 ) {
     let max = largest(bit_depth);
-    for i in 0..h {
-        for (k, to) in plane.row_mut(x, y + i, w).chunks_mut(LANES).enumerate() {
-            store_row(to, clip(pred.load(i, k * LANES, to.len()), max));
-        }
-    }
+    strips(plane, region, [pred], |_, _, [v]| clip(v, max));
 }
 
 #[target_feature(enable = "avx2")]
 fn compound<P: Pixel>(
     plane: &mut PlaneMut<'_, P>,
-    ((x, y), (w, h)): Region,
+    region: Region,
     preds: [Pred<'_>; 2],
     blend: Blend<'_>,
     post: u32,
@@ -217,70 +266,60 @@ fn compound<P: Pixel>(
         _ => [1, 1],
     }
     .map(|weight| _mm256_set1_epi16(weight as i16));
-    for i in 0..h {
-        for (k, to) in plane.row_mut(x, y + i, w).chunks_mut(LANES).enumerate() {
-            let a = preds[0].load(i, k * LANES, to.len());
-            let b = preds[1].load(i, k * LANES, to.len());
-            let [fwd, bck] = match blend {
-                Blend::Mask(mask) => {
-                    let m = weights(mask, i, k * LANES, to.len());
-                    [m, _mm256_sub_epi16(_mm256_set1_epi16(64), m)]
-                }
-                _ => both,
-            };
-            let half = |samples, weights| {
-                let sum = _mm256_madd_epi16(samples, weights);
-                _mm256_sra_epi32(_mm256_add_epi32(sum, round), shift)
-            };
-            let v = _mm256_packs_epi32(
-                half(_mm256_unpacklo_epi16(a, b), _mm256_unpacklo_epi16(fwd, bck)),
-                half(_mm256_unpackhi_epi16(a, b), _mm256_unpackhi_epi16(fwd, bck)),
-            );
-            store_row(to, clip(v, max));
-        }
+    let blended = |a, b, [fwd, bck]: [__m256i; 2]| {
+        let half = |samples, weights| {
+            let sum = _mm256_madd_epi16(samples, weights);
+            _mm256_sra_epi32(_mm256_add_epi32(sum, round), shift)
+        };
+        let v = _mm256_packs_epi32(
+            half(_mm256_unpacklo_epi16(a, b), _mm256_unpacklo_epi16(fwd, bck)),
+            half(_mm256_unpackhi_epi16(a, b), _mm256_unpackhi_epi16(fwd, bck)),
+        );
+        clip(v, max)
+    };
+    if let Blend::Mask(mask) = blend {
+        strips(plane, region, preds, |(i, x), to, [a, b]| {
+            let m = weights(mask, i, x, to.len());
+            blended(a, b, [m, _mm256_sub_epi16(_mm256_set1_epi16(64), m)])
+        });
+    } else {
+        strips(plane, region, preds, |_, _, [a, b]| blended(a, b, both));
     }
 }
 
 #[target_feature(enable = "avx2")]
 fn inter_intra<P: Pixel>(
     plane: &mut PlaneMut<'_, P>,
-    ((x, y), (w, h)): Region,
+    region: Region,
     pred: Pred<'_>,
     mask: &Mask<'_>,
     bit_depth: BitDepth,
 ) {
     let max = largest(bit_depth);
-    for i in 0..h {
-        for (k, to) in plane.row_mut(x, y + i, w).chunks_mut(LANES).enumerate() {
-            let inter = clip(pred.load(i, k * LANES, to.len()), max);
-            let m = weights(mask, i, k * LANES, to.len());
-            store_row(to, blend64(load_row(to), inter, m));
-        }
-    }
+    strips(plane, region, [pred], |(i, x), to, [v]| {
+        let m = weights(mask, i, x, to.len());
+        blend64(load_row(to), clip(v, max), m)
+    });
 }
 
 #[target_feature(enable = "avx2")]
 fn overlap<P: Pixel>(
     plane: &mut PlaneMut<'_, P>,
-    ((x, y), (w, h)): Region,
+    region: Region,
     pred: Pred<'_>,
     mask: &[u8],
     from_left: bool,
     bit_depth: BitDepth,
 ) {
     let max = largest(bit_depth);
-    for i in 0..h {
-        for (k, to) in plane.row_mut(x, y + i, w).chunks_mut(LANES).enumerate() {
-            let other = clip(pred.load(i, k * LANES, to.len()), max);
-            let m = if from_left {
-                let at = k * LANES;
-                load_row(mask.get(at..at + to.len()).unwrap_or_default())
-            } else {
-                _mm256_set1_epi16(i16::from(mask.get(i).copied().unwrap_or(0)))
-            };
-            store_row(to, blend64(load_row(to), other, m));
-        }
-    }
+    strips(plane, region, [pred], |(i, x), to, [v]| {
+        let m = if from_left {
+            load_row(mask.get(x..x + to.len()).unwrap_or_default())
+        } else {
+            _mm256_set1_epi16(i16::from(mask.get(i).copied().unwrap_or(0)))
+        };
+        blend64(load_row(to), clip(v, max), m)
+    });
 }
 
 #[target_feature(enable = "avx2")]
@@ -295,22 +334,18 @@ fn difference_weights(
     // The rounding shift, then the division by 16.
     let shift = _mm_cvtsi32_si128(shift as i32 + 4);
     let (base, most) = (_mm256_set1_epi16(38), _mm256_set1_epi16(64));
-    for (i, row) in mask.chunks_exact_mut(w).take(h).enumerate() {
-        for (k, to) in row.chunks_mut(LANES).enumerate() {
-            let a = preds[0].load(i, k * LANES, to.len());
-            let b = preds[1].load(i, k * LANES, to.len());
-            // Up to 57585, so without a sign.
-            let difference = _mm256_sub_epi16(_mm256_max_epi16(a, b), _mm256_min_epi16(a, b));
-            let v = _mm256_srl_epi16(_mm256_adds_epu16(difference, round), shift);
-            let m = _mm256_min_epi16(_mm256_add_epi16(v, base), most);
-            store_row(
-                to,
-                if inverse {
-                    _mm256_sub_epi16(most, m)
-                } else {
-                    m
-                },
-            );
+    let Some(mut mask) = PlaneMut::new(mask, w, w, h) else {
+        return;
+    };
+    strips(&mut mask, ((0, 0), (w, h)), preds, |_, _, [a, b]| {
+        // Up to 57585, so without a sign.
+        let difference = _mm256_sub_epi16(_mm256_max_epi16(a, b), _mm256_min_epi16(a, b));
+        let v = _mm256_srl_epi16(_mm256_adds_epu16(difference, round), shift);
+        let m = _mm256_min_epi16(_mm256_add_epi16(v, base), most);
+        if inverse {
+            _mm256_sub_epi16(most, m)
+        } else {
+            m
         }
-    }
+    });
 }

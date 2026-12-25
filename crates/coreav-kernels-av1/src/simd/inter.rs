@@ -3,7 +3,7 @@
 
 use core::arch::x86_64::*;
 
-use super::{Avx2, copy, load, load_half, load_samples, store, store_half, store_quarter};
+use super::{Avx2, Rows, copy, load, load_half, load_samples, store, store_half, store_quarter};
 use crate::compound::{COMPOUND_BIAS, inter_rounds};
 use crate::sealed::Samples;
 use crate::tables::SUBPEL_FILTERS;
@@ -11,6 +11,10 @@ use crate::{BitDepth, InterBlock, Pixel, Plane};
 
 /// The columns predicted at once.
 const LANES: usize = 16;
+
+/// The samples of a row that [`LANES`] columns read: from 3 before the first
+/// to as many as a vector loads.
+const REACH: usize = LANES + 8;
 
 impl Avx2 {
     /// [`crate::block_inter_prediction`] of a `block` the caller checked,
@@ -107,6 +111,14 @@ fn predict<P: Pixel>(
     Some(())
 }
 
+impl<P: Pixel> Window<'_, P> {
+    /// What the [`LANES`] columns from `x` read of the rows from `first`.
+    #[inline]
+    fn columns(&self, x: usize, first: usize) -> Rows<'_, P, REACH> {
+        Rows::new(self.data, first * self.stride + x, self.stride)
+    }
+}
+
 /// The window of `block`: the reference itself when every sample the block
 /// reads is inside the picture and every sample a vector loads is inside
 /// the plane, or else a copy in `padded` with the picture's edges repeated.
@@ -120,30 +132,24 @@ fn window<'a, P: Pixel>(
     let (x, y) = ((block.x >> 10) - 3, (block.y >> 10) - 3);
     let (last_x, last_y) = (block.last_x as i64, block.last_y as i64);
     if x >= 0 && y >= 0 && x + block.w as i64 + 6 <= last_x && y + rows as i64 - 1 <= last_y {
-        let data = reference
-            .data
-            .get(y as usize * reference.stride + x as usize..)?;
-        if (rows - 1) * reference.stride + cols <= data.len() {
-            return Some(Window {
-                data,
-                stride: reference.stride,
-            });
+        let stride = reference.stride;
+        let data = reference.data.get(y as usize * stride + x as usize..)?;
+        if (rows - 1) * stride + cols <= data.len() {
+            return Some(Window { data, stride });
         }
     }
-    *padded = vec![P::default(); rows * cols];
+    padded.reserve_exact(rows * cols);
     let left = (-x).clamp(0, cols as i64) as usize;
     let from = x.clamp(0, last_x) as usize;
-    for (r, to) in padded.chunks_exact_mut(cols).enumerate() {
+    for r in 0..rows {
         let row = (y + r as i64).clamp(0, last_y) as usize;
         let row = reference.data.get(row * reference.stride..)?;
         let row = row.get(..=block.last_x)?;
-        let (before, to) = to.split_at_mut_checked(left)?;
-        before.fill(*row.first()?);
+        let end = padded.len() + cols;
+        padded.resize(padded.len() + left, *row.first()?);
         let inside = row.get(from..)?;
-        let inside = inside.get(..to.len().min(inside.len()))?;
-        let (within, after) = to.split_at_mut_checked(inside.len())?;
-        within.copy_from_slice(inside);
-        after.fill(*row.last()?);
+        padded.extend_from_slice(inside.get(..(cols - left).min(inside.len()))?);
+        padded.resize(end, *row.last()?);
     }
     Some(Window {
         data: padded,
@@ -159,7 +165,6 @@ struct Horizontal<const PAIRS: usize> {
     /// Each pair of taps: halved and in bytes for 8-bit samples, which every
     /// tap being even allows, or else in 16 bits.
     taps: [__m256i; PAIRS],
-    first: usize,
     round: __m256i,
     shift: __m128i,
 }
@@ -192,22 +197,24 @@ impl<const PAIRS: usize> Horizontal<PAIRS> {
         Horizontal {
             shuffles,
             taps,
-            first: filter.first,
             round,
             shift: _mm_cvtsi32_si128(shift as i32),
         }
     }
 
-    /// `intermediate[ r ]` in the 16 columns whose window starts at `at`.
+    /// The first tap used.
+    const FIRST: usize = 4 - PAIRS;
+
+    /// 16 columns of `intermediate[ r ]` from what they read.
     #[inline]
     #[target_feature(enable = "avx2")]
-    fn row<P: Pixel>(&self, data: &[P], at: usize) -> __m256i {
+    fn row<P: Pixel>(&self, reach: &[P; REACH]) -> __m256i {
         if PAIRS == 0 {
-            return _mm256_sll_epi16(load_samples(data, at + 3), self.shift);
+            return _mm256_sll_epi16(load_samples(reach, 3), self.shift);
         }
-        match P::samples(data) {
+        match P::samples(reach) {
             Samples::Eight(data) => {
-                let samples = _mm256_set_m128i(load_half(data, at + 8), load_half(data, at));
+                let samples = _mm256_set_m128i(load_half(data, 8), load_half(data, 0));
                 let mut sum = self.round;
                 for (&shuffle, &taps) in self.shuffles.iter().zip(&self.taps) {
                     let pairs = _mm256_shuffle_epi8(samples, shuffle);
@@ -220,8 +227,8 @@ impl<const PAIRS: usize> Horizontal<PAIRS> {
             Samples::High(data) => {
                 let (mut low, mut high) = (self.round, self.round);
                 for (k, &taps) in self.taps.iter().enumerate() {
-                    let a = load(data, at + self.first + 2 * k);
-                    let b = load(data, at + self.first + 2 * k + 1);
+                    let a = load(data, Self::FIRST + 2 * k);
+                    let b = load(data, Self::FIRST + 2 * k + 1);
                     let (l, h) = (_mm256_unpacklo_epi16(a, b), _mm256_unpackhi_epi16(a, b));
                     low = _mm256_add_epi32(low, _mm256_madd_epi16(l, taps));
                     high = _mm256_add_epi32(high, _mm256_madd_epi16(h, taps));
@@ -242,6 +249,13 @@ fn pair_of_words([a, b]: [i16; 2]) -> __m256i {
     _mm256_set1_epi32(i32::from(a as u16) | i32::from(b) << 16)
 }
 
+/// The 16-bit values of `a` each before the one of `b`, by halves of 128 bits.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn interleaved(a: __m256i, b: __m256i) -> [__m256i; 2] {
+    [_mm256_unpacklo_epi16(a, b), _mm256_unpackhi_epi16(a, b)]
+}
+
 /// The prediction with `H` pairs of horizontal and `V` pairs of vertical
 /// taps, each 0 for a whole sample position, whose filter only scales.
 #[target_feature(enable = "avx2")]
@@ -259,63 +273,68 @@ fn run<P: Pixel, const H: usize, const V: usize>(
     for (k, taps) in down.iter_mut().enumerate() {
         *taps = pair_of_words(vertical.pair(k));
     }
-    let row_at = |r: usize, x: usize| r * window.stride + x;
     for x in (0..w).step_by(LANES) {
+        let left = w - x;
+        let to = pred.get_mut(x..w * h).unwrap_or_default().chunks_mut(w);
         if V == 0 {
             // The vertical filter is 128 times one row: only the rounding of
             // both filters is left, less the 7 bits of the 128.
             let shift = _mm_cvtsi32_si128(round1 as i32 - 7);
             let round = ((1i32 << round1) >> 8) - (bias << (round1 - 7));
             let round = _mm256_set1_epi16(round as i16);
-            for r in 0..h {
-                let row = across.row(window.data, row_at(r + 3, x));
-                let v = _mm256_sra_epi16(_mm256_add_epi16(row, round), shift);
-                store_columns(pred, r * w + x, w - x, v);
+            let rows = window.columns(x, 3);
+            for (to, reach) in to.zip(rows) {
+                let row = _mm256_add_epi16(across.row(reach), round);
+                store_columns(to, left, _mm256_sra_epi16(row, shift));
             }
             continue;
         }
         let shift = _mm_cvtsi32_si128(round1 as i32);
         let round = _mm256_set1_epi32((1 << (round1 - 1)) - (bias << round1));
-        // The last `2 * V` rows: those of the taps, one row further down for
-        // each row predicted.
-        let mut rows = [[_mm256_setzero_si256(); 2]; V];
-        let next = |r: usize| across.row(window.data, row_at(r + vertical.first, x));
-        for (k, row) in rows.iter_mut().flatten().skip(1).enumerate() {
-            *row = next(k);
+        // The rows of `intermediate`, each interleaved with the next: row `r`
+        // of the prediction weighs those of `r`, `r + 2` and so on.
+        let mut pairs = [[_mm256_setzero_si256(); 2]; 8];
+        let mut reaches = window.columns(x, vertical.first);
+        let mut above = _mm256_setzero_si256();
+        if let Some(reach) = reaches.next() {
+            above = across.row(reach);
         }
-        for r in 0..h {
-            let mut below = next(r + 2 * V - 1);
-            for row in rows.iter_mut().flatten().rev() {
-                core::mem::swap(row, &mut below);
+        for (reach, pair) in reaches.by_ref().take(2 * V - 2).zip(&mut pairs) {
+            let row = across.row(reach);
+            *pair = interleaved(above, row);
+            above = row;
+        }
+        for (r, (to, reach)) in to.zip(reaches).enumerate() {
+            let row = across.row(reach);
+            if let Some(pair) = pairs.get_mut((r + 2 * V - 2) & 7) {
+                *pair = interleaved(above, row);
             }
+            above = row;
             let (mut low, mut high) = (round, round);
-            for ([a, b], &taps) in rows.iter().zip(&down) {
-                let (l, h) = (_mm256_unpacklo_epi16(*a, *b), _mm256_unpackhi_epi16(*a, *b));
+            for (k, &taps) in down.iter().enumerate() {
+                let [l, h] = pairs.get((r + 2 * k) & 7).copied().unwrap_or([taps; 2]);
                 low = _mm256_add_epi32(low, _mm256_madd_epi16(l, taps));
                 high = _mm256_add_epi32(high, _mm256_madd_epi16(h, taps));
             }
             let (low, high) = (_mm256_sra_epi32(low, shift), _mm256_sra_epi32(high, shift));
             // Packing undoes the interleaving: both are within each half.
-            store_columns(pred, r * w + x, w - x, _mm256_packs_epi32(low, high));
+            store_columns(to, left, _mm256_packs_epi32(low, high));
         }
     }
 }
 
-/// Stores the first `left` of the 16 values `columns`, or all of them, at
-/// `at` of `pred`.
+/// Sets the `left`, or 16, first values of `to` to those of `columns`.
 #[inline]
 #[target_feature(enable = "avx2")]
-fn store_columns(pred: &mut [i16], at: usize, left: usize, columns: __m256i) {
+fn store_columns(to: &mut [i16], left: usize, columns: __m256i) {
     match left {
-        LANES.. => store(pred, at, columns),
-        8 => store_half(pred, at, _mm256_castsi256_si128(columns)),
-        4 => store_quarter(pred, at, _mm256_castsi256_si128(columns)),
+        LANES.. => store(to, 0, columns),
+        8 => store_half(to, 0, _mm256_castsi256_si128(columns)),
+        4 => store_quarter(to, 0, _mm256_castsi256_si128(columns)),
         _ => {
             let mut row = [0; LANES];
             store(&mut row, 0, columns);
-            if let Some(pred) = pred.get_mut(at..at + left) {
-                copy(pred, &row);
-            }
+            copy(to.get_mut(..left).unwrap_or_default(), &row);
         }
     }
 }
