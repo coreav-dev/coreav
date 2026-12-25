@@ -194,7 +194,8 @@ impl Picture {
         self
     }
 
-    /// Allocated pixel capacity, including padding and unused vector capacity.
+    /// Allocated pixel capacity, including padding and unused vector capacity. A shared plane
+    /// counts only the bytes it exposes: its owner accounts for the rest of the memory.
     pub fn capacity_bytes(&self) -> usize {
         self.planes.iter().fold(0usize, |bytes, plane| {
             bytes.saturating_add(match &plane.data {

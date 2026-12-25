@@ -24,6 +24,8 @@ pub(super) struct Shares(Arc<Totals>);
 struct Totals {
     bytes: AtomicUsize,
     hidden: AtomicUsize,
+    #[cfg(test)]
+    refused: std::sync::atomic::AtomicBool,
 }
 
 /// One frame's part of [`Shares`], until its last plane is gone.
@@ -56,6 +58,10 @@ pub(super) const RECORD_BYTES: usize = core::mem::size_of::<Share>()
     + 3 * core::mem::size_of::<SharedPlane>()
     + 8 * core::mem::size_of::<usize>();
 
+/// Sixteen references, the current picture and three that wait for reuse, each with block data of
+/// two thirds of its samples, in units of one picture's samples.
+const PICTURES: usize = 34;
+
 /// The bytes of a picture's samples, and those that cropping hides from a frame.
 fn sizes(info: PictureInfo) -> Option<(usize, usize)> {
     let bytes = |width: u32, height: u32| {
@@ -78,22 +84,41 @@ impl Shares {
     /// padding. The frames that the caller keeps must fit in the memory limit beside what the
     /// decoder has charged, which `fits` tells, and the rows that cropping hides in them must
     /// take less memory than one copy. A caller that keeps its frames gets copies from then on.
+    ///
+    /// Hidden rows stay charged while a frame is held, and a copy has none. A cropped picture is
+    /// shared only while all the pictures that the decoder can still allocate fit too, so that
+    /// this charge never refuses a picture that copies would leave room for.
     pub(super) fn admits(&self, info: PictureInfo, fits: impl FnOnce(usize) -> bool) -> bool {
         let [left, right, top, _] = info.conformance_window;
         if info.bit_depth != 8 || [left, right, top] != [0; 3] {
             return false;
         }
+        #[cfg(test)]
+        if self.0.refused.load(Ordering::Relaxed) {
+            return false;
+        }
         sizes(info).is_some_and(|(bytes, hidden)| {
-            let kept = self.0.hidden.load(Ordering::Relaxed);
-            kept.saturating_add(hidden) <= bytes - hidden
+            let held = self.hidden();
+            held.saturating_add(hidden) <= bytes - hidden
                 && self
                     .0
                     .bytes
                     .load(Ordering::Relaxed)
+                    .saturating_sub(held)
                     .checked_add(bytes)
-                    .and_then(|bytes| bytes.checked_add(RECORD_BYTES))
+                    .and_then(|total| total.checked_add(RECORD_BYTES))
+                    .and_then(|total| {
+                        let more = if hidden == 0 { 0 } else { PICTURES };
+                        total.checked_add(bytes.checked_mul(more)?)
+                    })
                     .is_some_and(fits)
         })
+    }
+
+    /// The bytes that cropping hides in all shared frames. A copy would not hold them, so they
+    /// stay charged to the decoder until the frames are gone.
+    pub(super) fn hidden(&self) -> usize {
+        self.0.hidden.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -101,10 +126,15 @@ impl Shares {
         self.0.bytes.load(Ordering::Relaxed)
     }
 
-    /// Makes every later frame a copy.
+    /// Whether every later frame is a copy.
     #[cfg(test)]
-    pub(super) fn refuse(&self) {
-        self.0.hidden.store(usize::MAX, Ordering::Relaxed);
+    pub(super) fn refuse(&self, refused: bool) {
+        self.0.refused.store(refused, Ordering::Relaxed);
+    }
+
+    /// What a queued shared frame takes beside its visible samples.
+    pub(super) fn extra(info: PictureInfo) -> Option<usize> {
+        sizes(info)?.1.checked_add(RECORD_BYTES)
     }
 
     /// Stands in for a shared picture until it is reconstructed, and counts as it would.
