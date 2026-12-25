@@ -190,7 +190,7 @@ pub(crate) fn string(data: &[u8]) -> String {
     String::from_utf8_lossy(data.get(..end).unwrap_or_default()).into_owned()
 }
 
-fn bad_length(header: &ElementHeader) -> Error {
+pub(crate) fn bad_length(header: &ElementHeader) -> Error {
     Error::InvalidElement {
         offset: header.offset,
         id: header.id,
