@@ -77,8 +77,7 @@ impl Shares {
     /// Its rows must lie in memory as a copy's would: bytes, from the first sample, without
     /// padding. The frames that the caller keeps must fit in the memory limit beside what the
     /// decoder has charged, which `fits` tells, and the rows that cropping hides in them must
-    /// take less memory than the one copy that sharing always saves. A caller that keeps its frames gets copies from
-    /// then on.
+    /// take less memory than one copy. A caller that keeps its frames gets copies from then on.
     pub(super) fn admits(&self, info: PictureInfo, fits: impl FnOnce(usize) -> bool) -> bool {
         let [left, right, top, _] = info.conformance_window;
         if info.bit_depth != 8 || [left, right, top] != [0; 3] {
@@ -220,6 +219,8 @@ mod tests {
         let samples = planes(info);
         let picture = shares.picture(info, samples.clone())?;
         assert_eq!(picture.packed_len(), 64 * 24 * 3 / 2);
+        let lengths: Vec<usize> = picture.planes().iter().map(|p| p.data().len()).collect();
+        assert_eq!(lengths, [64 * 24, 32 * 12, 32 * 12]);
         assert!((0..3).all(|plane| {
             let packed: Vec<u8> = picture.rows(plane).flatten().copied().collect();
             samples

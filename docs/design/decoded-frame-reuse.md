@@ -34,9 +34,9 @@ Every other picture is copied into the pool above.
 **Memory.**
 
 - A shared frame counts from the moment its picture is admitted until its last plane is dropped, including planes of clones. A picture is shared only if all of these frames and the decoder's charged memory fit in `max_memory_bytes` together. Otherwise it is copied. Held frames alone therefore never cause a refusal, just as held copies do not.
-- A frame waiting in the output queue is charged to `max_memory_bytes` like a copy.
+- A frame waiting in the output queue is charged to `max_memory_bytes` like a copy, plus 136 bytes for its reference counts. A caller that lets many frames queue before it receives any can therefore reach the limit slightly earlier than with copies.
 - The list of released pictures is part of the reconstruction cache, which is dropped before a picture is refused for memory.
-- Rows hidden by cropping stay allocated with the frame. The hidden rows of all held frames together may take no more than one packed frame, which is what sharing saves at least.
+- Rows hidden by cropping stay allocated with the frame. The hidden rows of all held frames together may take no more than one packed frame. At usual sizes they are below 1% of a frame. A picture with half its rows hidden can take more memory shared than copied, up to 1.12x in total at 1080p.
 
 A caller that keeps every frame therefore gets shared frames up to the limit and copies after it.
 

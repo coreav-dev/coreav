@@ -1435,3 +1435,55 @@ fn a_caller_that_keeps_every_frame_gets_copies_at_the_limit_and_no_new_refusal()
     }
     Ok(())
 }
+
+#[test]
+fn idle_pictures_of_an_earlier_format_are_freed_when_later_ones_are_shared() -> Result<()> {
+    let fixtures = [
+        pcm::pcm_fixture(10, 10, false)?,
+        pcm::pcm_fixture(8, 8, false)?,
+    ];
+    let mut decoder = native_with_limits_for_test(&Limits::default(), 1)?;
+    let (mut old, mut shared) = (None, 0);
+    for index in 0..8usize {
+        let fixture = &fixtures[index / 4];
+        let unit = access_unit(fixture.sets.iter().chain([&fixture.nal]), false);
+        decoder.send_packet(&packet(&unit, None, false))?;
+        while let Some(mut frame) = decoder.receive_frame()? {
+            shared = shared.max(decoder.output.shares.bytes());
+            let Pixels::Cpu(picture) = &mut frame.pixels else {
+                return Err("not CPU output".into());
+            };
+            if picture.format().depth() == 10 {
+                picture.row_mut(0, 0).ok_or("no row")?.fill(0xa5);
+                old = Some((picture.width(), picture.height(), picture.format()));
+            }
+        }
+    }
+    assert_ne!(shared, 0);
+    let (width, height, format) = old.ok_or("no 10-bit frame")?;
+    let idle = decoder.output.pool.take(width, height, format)?;
+    assert!(
+        idle.row(0, 0)
+            .ok_or("no row")?
+            .iter()
+            .all(|&byte| byte == 0),
+        "the pool still keeps a 10-bit picture"
+    );
+    Ok(())
+}
+
+#[test]
+fn queued_frames_stay_charged_with_their_samples() -> Result<()> {
+    let units = changing_pictures()?;
+    let mut decoder = native_with_limits_for_test(&Limits::default(), 1)?;
+    for unit in &units {
+        decoder.send_packet(&packet(unit, None, false))?;
+        let output = &decoder.output;
+        assert!(output.retained_bytes()? >= output.shares.bytes());
+    }
+    decoder.send_eof()?;
+    assert_ne!(decoder.output.shares.bytes(), 0);
+    while decoder.receive_frame()?.is_some() {}
+    assert_eq!(decoder.output.shares.bytes(), 0);
+    Ok(())
+}

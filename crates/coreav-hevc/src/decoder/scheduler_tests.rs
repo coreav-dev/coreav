@@ -2138,6 +2138,25 @@ fn spare_pictures_count_as_retained_memory_and_yield_to_mandatory_charges() -> R
 }
 
 #[test]
+fn output_memory_offers_only_what_nothing_else_has_taken() -> Result<()> {
+    let mut reserved = 0;
+    let mut memory = OutputMemory {
+        codec_bytes: 60,
+        reserved: &mut reserved,
+        limit: 100,
+        reclaim: None,
+    };
+    assert!(memory.fits(40));
+    assert!(!memory.fits(41));
+    memory.reserve(30)?;
+    assert!(memory.fits(10));
+    assert!(!memory.fits(11));
+    memory.release(30)?;
+    assert!(memory.fits(40));
+    Ok(())
+}
+
+#[test]
 fn a_released_picture_is_reused_only_after_its_frame_is_gone() -> Result<()> {
     let info = PictureInfo {
         width: 64,
