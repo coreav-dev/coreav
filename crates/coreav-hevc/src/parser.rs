@@ -315,6 +315,10 @@ pub(crate) trait PictureObserver {
     }
     #[cfg(feature = "native-hevc-rows-private")]
     fn activated_sps(&mut self, _identity: (u32, [u8; 32])) {}
+    /// Whether `sei` uses what it is given. If not, SEI NAL units are skipped unread.
+    fn reads_sei(&self) -> bool {
+        true
+    }
     fn sei(&mut self, info: SeiInfo, dpb: &Dpb, scratch_bytes: usize) -> Result<()>;
     fn output(&mut self, emission: Emission<'_>, scratch_bytes: usize) -> Result<()>;
     fn release(&mut self, _picture: Box<RetainedPicture>) {}
@@ -523,7 +527,11 @@ impl StreamCore {
         mut observe: impl FnMut(SliceInput<'_>) -> Result<()>,
         mut observer: Option<&mut dyn PictureObserver>,
     ) -> Result<NalInfo> {
-        if self.ended {
+        let unread = observer
+            .as_ref()
+            .is_some_and(|observer| !observer.reads_sei())
+            && nal::is_sei(bytes);
+        if self.ended && !unread {
             return Err(Error::InvalidData("nal_after_eob"));
         }
         let nals = self
@@ -533,6 +541,10 @@ impl StreamCore {
             .ok_or(Error::Limit("nal_count"))?;
         if bytes.len() > self.limits.max_nal_bytes {
             return Err(Error::Limit("max_nal_bytes"));
+        }
+        if unread {
+            self.summary.nals = nals;
+            return Ok(NalInfo::Ignored);
         }
         let nal = NalHeader::parse(bytes)?;
         #[cfg(hevc_thread_diagnostics)]

@@ -19,6 +19,13 @@ pub fn packet_nal(nal: &[u8], max: usize) -> Result<(&[u8], usize)> {
     Ok((coded, nal.len() - end))
 }
 
+/// Whether a NAL unit's type says that it holds SEI messages. The rest of its header may be
+/// damaged or missing.
+pub fn is_sei(nal: &[u8]) -> bool {
+    nal.first()
+        .is_some_and(|first| matches!((first >> 1) & 63, 39 | 40))
+}
+
 /// The two-byte NAL header from H.265 clause 7.3.1.2.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NalHeader {

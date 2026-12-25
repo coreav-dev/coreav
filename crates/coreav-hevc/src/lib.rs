@@ -54,7 +54,7 @@ mod vui;
 pub use decoder::{DecodeLimits, DecodeSummary, DecodedPicture, OutputMemory, PictureDecoder};
 pub use dpb::{OutputEvent, PictureOrder};
 pub use intra::{IntraLimits, IntraPicture, IntraPictureDecoder, IntraPlane, IntraStats};
-pub use nal::{AnnexB, LengthPrefixed, NalHeader, packet_nal};
+pub use nal::{AnnexB, LengthPrefixed, NalHeader, is_sei, packet_nal};
 pub use parser::{HeaderParser, NalInfo, PictureInfo, Summary};
 pub use reconstruction::InterStats;
 #[cfg(feature = "test-support")]
