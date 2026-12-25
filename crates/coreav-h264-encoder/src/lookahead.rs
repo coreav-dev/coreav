@@ -208,7 +208,7 @@ impl Lowres {
         Ok(Costs {
             inter,
             intra,
-            brightness_changes: change.unsigned_abs() >= vectors.len() as u64 * 8,
+            brightness_changes: change.unsigned_abs() >= vectors.len() as u64 * 6,
         })
     }
 
