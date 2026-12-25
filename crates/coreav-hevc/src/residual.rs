@@ -243,7 +243,8 @@ pub(crate) fn decode(
 }
 
 /// [`decode`] with one way to compute decisions. It is inlined, so that a caller compiled for
-/// newer CPUs gets its own build of the parser, except for `Cabac::decision_run`.
+/// newer CPUs gets its own build of the parser, except for functions kept out of line, such as
+/// `Cabac::decision_run` and [`serial_remaining_level`].
 #[inline(always)]
 pub(crate) fn decode_with(
     decide: impl Decide,
