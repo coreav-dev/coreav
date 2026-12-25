@@ -194,3 +194,14 @@ impl<K: Kernels> SliceDecoder<'_, K> {
         self.decode_slice_data(Base, rbsp)
     }
 }
+
+#[cfg(all(test, feature = "fast", target_arch = "x86_64"))]
+mod tests {
+    use super::Choice;
+
+    #[test]
+    #[ignore = "fails on a CPU without the x86-64-v3 features; CI runs it on Linux x86-64"]
+    fn this_cpu_runs_the_v3_instance() {
+        assert!(Choice::detect(true).v3.is_some());
+    }
+}

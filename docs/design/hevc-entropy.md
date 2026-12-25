@@ -82,9 +82,12 @@ range, the shift and the next context with the bin, so the LPS case needs no
 further work. Without the assembly, the second build described below took 0.973
 of the time of the code before it on 24 inputs with one thread; with it, 0.944.
 
-The same CPUs also get a second build of the whole coefficient parser. It is
+The same CPUs also get a second build of the coefficient parser. It is
 the same safe source, inlined into one function that is compiled with BMI1,
-BMI2, LZCNT, MOVBE and POPCNT. The `Cabac` engine looks for these features once
+BMI2, LZCNT, MOVBE and POPCNT. `decision_run` is the exception: it stays a
+separate function, built for every x86-64 CPU around the same assembly. Building
+it for the newer CPUs too changed nothing (0.999 of the time), and inlining it
+was slower (1.005). The `Cabac` engine looks for these features once
 when it is created, and `residual::decode` chooses the build for each block.
 Other syntax elements use the portable code: assembly there gained 0.2%, which
 does not pay for a second path.
@@ -100,6 +103,11 @@ them.
 
 `assembly_decisions_match_portable_ones_for_every_state_and_range` compares both
 for every context byte and range, with offsets on both sides of the threshold.
+`assembly_matches_the_serial_engine_among_all_other_operations` mixes assembly
+decisions and runs with portable ones, bypass bins, terminating bins, PCM bits
+and restarts, and compares every step with the bit-serial decoder. Both pass
+without comparing anything on a CPU without BMI2, so CI also runs
+`this_cpu_runs_the_assembly`, which fails there.
 The residual tests and the `levels` fuzz target compare each build with the
 bit-serial decoder on arbitrary bytes. The `scalar` feature leaves the module
 out, so the scalar conformance run checks the portable code alone.
