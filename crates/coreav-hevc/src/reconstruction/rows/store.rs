@@ -3,6 +3,34 @@ use crate::reconstruction::{Cell, Planes, RetainedPicture, Stored, storage::with
 use crate::{Error, PictureInfo, Result, dpb::ReferenceIdentity};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
 
+static SHADOW_CELLS: [[Mutex<Vec<Cell>>; 3]; 4] =
+    [const { [const { Mutex::new(Vec::new()) }; 3] }; 4];
+static SHADOW_SAMPLES: [[Mutex<Vec<u8>>; 3]; 4] =
+    [const { [const { Mutex::new(Vec::new()) }; 3] }; 4];
+
+const COPY: bool = false;
+
+fn copy_again<T: Copy>(
+    shadows: &[[Mutex<Vec<T>>; 3]; 4],
+    generation: u64,
+    component: usize,
+    start: usize,
+    total: usize,
+    source: &[T],
+) {
+    let mut shadow = shadows[generation as usize % 4][component]
+        .lock()
+        .expect("diagnostic");
+    let end = start + source.len();
+    if shadow.len() < total {
+        shadow.resize(total, source[0]);
+    }
+    if COPY {
+        shadow[start..end].copy_from_slice(source);
+    }
+    std::hint::black_box(&mut shadow[start]);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Outcome {
     Building,
@@ -430,6 +458,14 @@ impl RowStore {
                 .get_mut(rows.start / 4 * width..rows.end / 4 * width)
                 .ok_or(Error::InvalidData("reference_motion_commit"))?
                 .copy_from_slice(cells);
+            copy_again(
+                &SHADOW_CELLS,
+                self.generation,
+                0,
+                rows.start / 4 * width,
+                self.info.height as usize / 4 * width,
+                cells,
+            );
             Ok((rows.end, progress.filtered))
         })
     }
@@ -450,6 +486,7 @@ impl RowStore {
                 picture,
                 [origin, rows.start, rows.end],
                 S::get(planes)?,
+                self.generation,
             ))?;
             Ok((progress.motion, rows.end))
         })
@@ -460,6 +497,7 @@ impl RowStore {
         picture: &mut RetainedPicture,
         [origin, start, end]: [usize; 3],
         planes: &[Vec<S>; 3],
+        generation: u64,
     ) -> Result<()> {
         let luma_width = picture.info.width as usize;
         let lines = |component: usize| {
@@ -479,6 +517,17 @@ impl RowStore {
             let scale = if component == 0 { 1 } else { 2 };
             let width = luma_width / scale;
             destination.write(start / scale * width, source)?;
+            if let Some(planes) = (planes as &dyn std::any::Any).downcast_ref::<[Vec<u8>; 3]>() {
+                let first = (start - origin) / scale * width;
+                copy_again(
+                    &SHADOW_SAMPLES,
+                    generation,
+                    component,
+                    start / scale * width,
+                    destination.len(),
+                    &planes[component][first..first + source.len()],
+                );
+            }
             destination.check(end / scale * width)?;
         }
         Ok(())
