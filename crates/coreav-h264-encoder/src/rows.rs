@@ -221,7 +221,7 @@ pub(super) fn decide(
                 contexts: row_contexts,
                 qp: slice.qp,
                 compact: slice.compact,
-                shifted: slice.brightness == Brightness::Shifted,
+                shifted: slice.brightness == Brightness::Shifted && !slice.compact,
                 #[cfg(test)]
                 pending_skip: 0,
             };

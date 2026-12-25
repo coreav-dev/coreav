@@ -4644,7 +4644,7 @@ mod tests {
         let y: Vec<u8> = planes[0].data.iter().map(|sample| sample + 6).collect();
         let reference = Reference::of(&planes);
         let list = [&reference];
-        let vectors = |brightness| {
+        let vectors = |b, compact, brightness| {
             let coded = picture(
                 &encoder,
                 Job {
@@ -4655,18 +4655,18 @@ mod tests {
                     },
                     slice: syntax::Slice {
                         idr: false,
-                        b: false,
-                        reference: true,
+                        b,
+                        reference: !b,
                         release: false,
-                        active: [1, 0],
+                        active: [1, u8::from(b)],
                         order: 1,
                         id: 0,
                         frame_num: 1,
                         qp: 28,
-                        compact: false,
+                        compact,
                         brightness,
                     },
-                    refs: [&list, &[]],
+                    refs: [&list, if b { &list } else { &[] }],
                     distances: [1; REFERENCES],
                     colocated: &[],
                     hints: &[],
@@ -4678,13 +4678,20 @@ mod tests {
             coded
                 .motion
                 .iter()
-                .flat_map(|motion| motion.vectors)
+                .flat_map(|motion| motion.vectors.into_iter().chain(motion.back))
                 .filter(|vector| *vector != Mv::default())
                 .count()
         };
-        let different = vectors(Brightness::Different);
-        assert_eq!(vectors(Brightness::Same), different);
-        assert!(vectors(Brightness::Shifted) < different);
+        for b in [false, true] {
+            let different = vectors(b, false, Brightness::Different);
+            assert_eq!(vectors(b, false, Brightness::Same), different);
+            assert!(vectors(b, false, Brightness::Shifted) < different);
+            // Coded for size, no picture spends bits on this.
+            assert_eq!(
+                vectors(b, true, Brightness::Shifted),
+                vectors(b, true, Brightness::Different)
+            );
+        }
     }
 
     #[test]

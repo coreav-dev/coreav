@@ -147,7 +147,8 @@ pub(crate) struct Slice {
     /// size.
     pub(crate) compact: bool,
     /// Not part of the header: the largest change of brightness among the
-    /// pictures coded together.
+    /// pictures coded together, and [`Brightness::Shifted`] only where their
+    /// reference picture shifts the way the one before it changed.
     pub(crate) brightness: Brightness,
 }
 

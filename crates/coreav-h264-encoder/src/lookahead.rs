@@ -49,6 +49,15 @@ pub(crate) struct Costs {
     /// Of predicting each macroblock from its mean.
     pub(crate) intra: u64,
     pub(crate) brightness: Brightness,
+    /// The mean luma is the higher one.
+    brighter: bool,
+}
+
+impl Costs {
+    /// Whether the picture became brighter or darker, if it did either.
+    pub(crate) fn trend(&self) -> Option<bool> {
+        (self.brightness != Brightness::Same).then_some(self.brighter)
+    }
 }
 
 impl Lowres {
@@ -218,10 +227,12 @@ impl Lowres {
             intra += u64::from(flat);
             change += i64::from(sum) - i64::from(predicted);
         }
+        let brighter = change > 0;
         let change = change.unsigned_abs();
         Ok(Costs {
             inter,
             intra,
+            brighter,
             brightness: if change < vectors.len() as u64 * 8 {
                 Brightness::Same
             } else if change * 2 < moved {

@@ -2460,6 +2460,13 @@ fn code(e: &Encoder, jobs: Vec<Job<'_>>, encoded: &mut Vec<EncodedPicture>) -> R
     let mb_height = e.coded_height / 16;
     let macroblocks = mb_width * mb_height;
     #[cfg(test)]
+    tests::BRIGHTNESS.with_borrow_mut(|all| {
+        all.extend(
+            jobs.iter()
+                .map(|job| (job.slice.order, job.slice.brightness)),
+        );
+    });
+    #[cfg(test)]
     let macroblocks = if crate::tests::MOTION_RESERVE_REFUSED.get() {
         usize::MAX
     } else {
@@ -2716,6 +2723,7 @@ fn code(e: &Encoder, jobs: Vec<Job<'_>>, encoded: &mut Vec<EncodedPicture>) -> R
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+    use crate::lookahead::Brightness;
 
     impl Decision<'_> {
         /// The squared error of the three planes, sample by sample.
@@ -2744,6 +2752,7 @@ mod tests {
 
     std::thread_local! {
         pub(super) static DROPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static BRIGHTNESS: std::cell::RefCell<Vec<(u32, Brightness)>> = const { std::cell::RefCell::new(Vec::new()) };
         pub(super) static INTRA_PAIRS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static DISABLED: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
         pub(super) static PRUNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -3207,6 +3216,115 @@ mod tests {
                 }
             }
             assert_eq!(patterns, [0, 1, 2].into());
+        }
+    }
+
+    #[test]
+    fn a_shift_counts_where_reference_pictures_keep_changing_the_same_way() {
+        use Brightness::{Different, Same, Shifted};
+        let (width, height) = (96, 64);
+        let coded = |idr_interval, parts: &[&[usize]]| {
+            let mut encoder = Encoder::with_threads(
+                crate::Settings {
+                    width,
+                    height,
+                    frame_rate: Default::default(),
+                    sample_aspect_ratio: Default::default(),
+                    colour: crate::Colour {
+                        primaries: 1,
+                        transfer: 1,
+                        matrix: 1,
+                        full_range: false,
+                        chroma_location: 0,
+                    },
+                    rate_mode: crate::RateMode::FixedQp(28),
+                    deblocking: Deblocking::Enabled,
+                    gop: crate::Gop::Fixed { idr_interval },
+                },
+                crate::Limits::default(),
+                2,
+            )
+            .unwrap();
+            BRIGHTNESS.with_borrow_mut(Vec::clear);
+            for levels in parts {
+                for level in *levels {
+                    let y: Vec<u8> = (0..width * height)
+                        .map(|p| {
+                            (level + ((p as u32 + 1).wrapping_mul(2_654_435_761) >> 27) as usize)
+                                as u8
+                        })
+                        .collect();
+                    let chroma = vec![128; width * height / 4];
+                    let plane =
+                        |bytes, width, height| Plane::new(bytes, width, width, height).unwrap();
+                    encoder
+                        .encode(Picture {
+                            y: plane(&y, width, height),
+                            cb: plane(&chroma, width / 2, height / 2),
+                            cr: plane(&chroma, width / 2, height / 2),
+                        })
+                        .unwrap();
+                }
+                encoder.finish().unwrap();
+            }
+            BRIGHTNESS.with_borrow(Vec::clone)
+        };
+        let rising = [40, 42, 44, 46, 48, 50, 52, 54, 56];
+        let falling = rising.map(|level| 96 - level);
+        // The first change has none before it, a turn or a rest starts over,
+        // and an IDR picture or `finish` does not.
+        let cases: [(u32, &[&[usize]], &[(u32, Brightness)]); 8] = [
+            (
+                250,
+                &[&rising],
+                &[(2, Different), (6, Shifted), (8, Shifted)],
+            ),
+            (
+                250,
+                &[&falling],
+                &[(2, Different), (6, Shifted), (8, Shifted)],
+            ),
+            (
+                250,
+                &[&[40, 42, 44, 42, 40, 38, 36, 34, 32]],
+                &[(2, Different), (6, Different), (8, Shifted)],
+            ),
+            (
+                250,
+                &[&[40, 42, 44, 44, 44, 44, 44, 46, 48, 50, 52, 54, 56]],
+                &[(2, Different), (6, Same), (8, Different), (12, Shifted)],
+            ),
+            (
+                250,
+                &[&[40, 40, 40, 70, 40, 40, 40, 70, 40]],
+                &[(2, Same), (4, Different), (6, Same), (8, Different)],
+            ),
+            (
+                6,
+                &[&[40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62]],
+                &[(2, Different), (5, Shifted), (4, Shifted), (5, Shifted)],
+            ),
+            (
+                250,
+                &[&rising[..2], &rising[2..4]],
+                &[(1, Different), (3, Shifted)],
+            ),
+            (2, &[&rising[..4]], &[(1, Different), (1, Different)]),
+        ];
+        for (case, (interval, parts, expected)) in cases.into_iter().enumerate() {
+            let mut groups = Vec::new();
+            let mut last = 0;
+            for (order, brightness) in coded(interval, parts) {
+                if order > last {
+                    groups.push((order, brightness));
+                    last = order;
+                } else if order == 0 {
+                    last = 0;
+                } else {
+                    assert_eq!(groups.last().unwrap().1, brightness, "case {case}");
+                }
+            }
+            assert_eq!(groups, expected, "case {case}");
         }
     }
 
