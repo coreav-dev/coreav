@@ -287,6 +287,11 @@ fn other_flv_and_realtime_commands_are_refused() {
         refused(&["-i", source], &ENCODE, "out.flv");
     }
     refused(&["-noautorotate", "-i", &plain], &ENCODE, "out.flv");
+    for output in ["out.flv", "out.mp4", "out.mkv"] {
+        refused(&["-re", "-i", &matroska], &ENCODE, output);
+        let video = ["-c:v", "libx264", "-an"];
+        refused(&["-re", "-i", &matroska], &video, output);
+    }
     for options in [
         &["-c", "copy"][..],
         &["-c:v", "libx264", "-c:a", "copy"],
@@ -391,10 +396,10 @@ fn a_named_pipe_is_left_to_the_fallback() {
     }
 }
 
-/// Every input that FFmpeg reads and CoreAV does not reaches a working fallback,
-/// a named pipe with nothing read from it.
+/// Every input other than an MP4 or MOV file reaches a working fallback, a named
+/// pipe with nothing read from it.
 #[test]
-fn an_input_that_only_ffmpeg_reads_is_encoded_by_the_fallback() {
+fn every_other_input_is_encoded_by_the_fallback() {
     let files = Files::new("unread");
     let plain = files.make("plain.mp4", "25", ["0.4", "0.4"], &[]);
     let mut inputs = Vec::new();
@@ -407,6 +412,7 @@ fn an_input_that_only_ffmpeg_reads_is_encoded_by_the_fallback() {
         ("in.y4m", &["-an"]),
         ("in.h264", &["-an", "-c", "copy"]),
         ("in.ts", &["-c", "copy"]),
+        ("in.mkv", &["-c", "copy"]),
         ("in%03d.png", &["-an"]),
     ] {
         let input = files.path(name);

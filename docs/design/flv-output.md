@@ -82,9 +82,9 @@ files beside the output (`.<output>.coreav-<process id>` with endings such as
 `.aac`), and so can a stop while the finished output is copied into place.
 
 `-re` is taken for an encode of one MP4 or MOV file with libx264 to an MP4,
-Matroska or FLV file, without `-ss`, `-t` or `-frames:v`. Matroska states no
-length for its streams, so `-re` with a Matroska source goes to the fallback, as
-do other commands with `-re`, and `-readrate`.
+Matroska or FLV file, without `-ss`, `-t` or `-frames:v`. Other commands with
+`-re`, one with a Matroska source included, go to the fallback, as does
+`-readrate`.
 
 ## Checks
 

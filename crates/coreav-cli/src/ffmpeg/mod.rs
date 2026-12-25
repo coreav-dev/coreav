@@ -1825,6 +1825,11 @@ fn transcode_job(
             flv_tags(command, report, container, &others, audio_encoder)
         })
         .transpose()?;
+    if command.realtime && container != Container::Isobmff {
+        return Err(Refusal::not_native(
+            "-re with another source than MP4 or MOV",
+        ));
+    }
     if command.realtime && (trims || command.frames.limit.is_some()) {
         return Err(Refusal::not_native(
             "-re with a seek, frame limit or time limit",
