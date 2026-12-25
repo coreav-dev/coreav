@@ -33,6 +33,8 @@ const P_INTRA_TYPE_BASE: u32 = 5;
 const B_INTRA_TYPE_BASE: u32 = 23;
 const FINALISTS: usize = 2;
 const INTRA4_INTER_MARGIN: u64 = 4;
+const P_INTRA_INTER_MARGIN: u64 = 4;
+const B_INTRA_INTER_MARGIN: u64 = 3;
 const UNRANKED: (u64, u8) = (u64::MAX, u8::MAX);
 // Filtering a horizontal edge changes at most three rows above it (clause
 // 8.7.2.4), so the rows of a macroblock row closer than that to the next one
@@ -1831,30 +1833,63 @@ impl Decision<'_> {
         cbases: &[Tile; 2],
         a: IntraAvail,
     ) -> Result<(Ranked, Ranked)> {
-        let mut lumas = [UNRANKED; 4];
-        let mut chromas = [UNRANKED; 4];
-        scratch.luma.tile.clone_from(base);
-        scratch.chroma.tiles.clone_from(cbases);
-        for (mode, (luma, chroma)) in (0..4).zip(lumas.iter_mut().zip(chromas.iter_mut())) {
+        Ok((
+            self.ranked_luma(&mut scratch.luma.tile, base, a)?,
+            self.ranked_chroma(&mut scratch.chroma.tiles, cbases, a)?,
+        ))
+    }
+
+    fn ranked_luma(&self, tile: &mut Tile, base: &Tile, a: IntraAvail) -> Result<Ranked> {
+        let mut ranked = [UNRANKED; 4];
+        tile.clone_from(base);
+        for (mode, slot) in (0..4).zip(&mut ranked) {
             if legal(mode, 16, a) {
-                let tile = &mut scratch.luma.tile;
                 tile.prediction(0, 0, 16, a, mode)?;
-                *luma = (tile.satd(self.source, 0, 0, 16)?, mode);
+                *slot = (tile.satd(self.source, 0, 0, 16)?, mode);
             }
+        }
+        ranked.sort_unstable();
+        Ok(ranked)
+    }
+
+    fn ranked_chroma(
+        &self,
+        tiles: &mut [Tile; 2],
+        bases: &[Tile; 2],
+        a: IntraAvail,
+    ) -> Result<Ranked> {
+        let mut ranked = [UNRANKED; 4];
+        tiles.clone_from(bases);
+        for (mode, slot) in (0..4).zip(&mut ranked) {
             if legal(mode, 8, a) {
                 let mut rate = self.contexts.estimate();
                 rate.chroma_mode(mode, self.context.cabac());
                 let mut score = self.intra_weight().satd()?.cost(rate.rate);
-                for (tile, source) in scratch.chroma.tiles.iter_mut().zip(self.csources) {
+                for (tile, source) in tiles.iter_mut().zip(self.csources) {
                     tile.prediction(0, 0, 8, a, mode)?;
                     score += tile.satd(source, 0, 0, 8)?;
                 }
-                *chroma = (score, mode);
+                *slot = (score, mode);
             }
         }
-        lumas.sort_unstable();
-        chromas.sort_unstable();
-        Ok((lumas, chromas))
+        ranked.sort_unstable();
+        Ok(ranked)
+    }
+
+    /// The largest SATD of the best intra 16x16 mode at which an intra
+    /// candidate is coded beside the inter candidate `best`. In P, one whose
+    /// chroma is coded sets no limit, because intra may predict chroma better.
+    fn intra_limit(&self, scope: IntraScope, best: Option<&Candidate>) -> u64 {
+        let (IntraScope::Quick(Some(rank)), Some(best)) = (scope, best) else {
+            return u64::MAX;
+        };
+        if self.context.b_slice {
+            rank.saturating_mul(B_INTRA_INTER_MARGIN)
+        } else if best.state.cabac.patterns().1 == 0 {
+            rank.saturating_mul(P_INTRA_INTER_MARGIN)
+        } else {
+            u64::MAX
+        }
     }
 
     fn quick_intra(
@@ -1864,15 +1899,21 @@ impl Decision<'_> {
         cbases: &[Tile; 2],
         a: IntraAvail,
         scope: IntraScope,
-        ceiling: Option<Ceiling>,
+        (ceiling, limit): (Option<Ceiling>, u64),
     ) -> Result<()> {
-        let (lumas, chromas) = self.ranked_modes(slot, base, cbases, a)?;
-        let luma = *lumas
+        let luma = *self
+            .ranked_luma(&mut slot.luma.tile, base, a)?
             .first()
             .filter(|r| **r != UNRANKED)
             .ok_or(Error::Internal)?;
+        if luma.0 > limit {
+            slot.inter = None;
+            slot.prune();
+            return Ok(());
+        }
         let luma_mode = luma.1;
-        let chroma_mode = chromas
+        let chroma_mode = self
+            .ranked_chroma(&mut slot.chroma.tiles, cbases, a)?
             .first()
             .filter(|r| **r != UNRANKED)
             .ok_or(Error::Internal)?
@@ -1939,8 +1980,8 @@ impl Decision<'_> {
             return Ok(());
         }
         if !exhaustive {
-            let ceiling = ceiling(slots, floor);
-            match self.quick_intra(slots.trial(), base, cbases, a, scope, ceiling) {
+            let bounds = (ceiling(slots, floor), self.intra_limit(scope, slots.best()));
+            match self.quick_intra(slots.trial(), base, cbases, a, scope, bounds) {
                 Ok(()) => {
                     slots.keep();
                     return Ok(());
@@ -2093,7 +2134,7 @@ impl Decision<'_> {
         scope: IntraScope,
     ) -> Result<Candidate> {
         let mut candidate = Candidate::empty();
-        self.quick_intra(&mut candidate, base, cbases, a, scope, None)?;
+        self.quick_intra(&mut candidate, base, cbases, a, scope, (None, u64::MAX))?;
         Ok(candidate)
     }
 
@@ -3057,6 +3098,74 @@ mod tests {
             assert!(quick(IntraScope::Quick(Some(u64::MAX))) == open.key);
         }
         assert!(gated_four);
+    }
+
+    #[test]
+    fn intra_far_behind_the_best_inter_rank_is_not_coded() {
+        let base = Tile::empty();
+        let bases = [Tile::empty(), Tile::empty()];
+        let a = intra_availability(Border::default());
+        let mut source = Tile::empty();
+        let mut textured = Tile::empty();
+        for y in 0..16 {
+            for x in 0..16 {
+                source.0[Tile::at(x, y)] = ((x * 37 + y * 23) % 256) as u8;
+                if x < 8 && y < 8 {
+                    textured.0[Tile::at(x, y)] = ((x * 61 + y * 97) % 256) as u8;
+                }
+            }
+        }
+        for b_slice in [false, true] {
+            for csources in [&bases, &[textured.clone(), textured.clone()]] {
+                let decision = Decision {
+                    source: &source,
+                    csources,
+                    context: MbContext {
+                        top: None,
+                        left: None,
+                        p_slice: true,
+                        b_slice,
+                        active: [1, u8::from(b_slice)],
+                    },
+                    contexts: &cabac::Contexts::new(28, 1).unwrap(),
+                    qp: 28,
+                    compact: false,
+                    pending_skip: 0,
+                };
+                let satd = decision.ranked_luma(&mut Tile::empty(), &base, a).unwrap()[0].0;
+                let mut best = decision
+                    .quick(&base, &bases, a, IntraScope::Quick(None))
+                    .unwrap();
+                let coded = best.state.cabac.patterns().1 != 0;
+                assert_eq!(coded, !std::ptr::eq(csources, &bases));
+                best.key.cost = u64::MAX - 1;
+                let tried = |rank| {
+                    INTRA_PAIRS.with(|count| count.set(0));
+                    let mut kept = Some(best.clone());
+                    decision
+                        .intra_best(
+                            &base,
+                            &bases,
+                            a,
+                            IntraScope::Quick(rank),
+                            &mut kept,
+                            &mut Error::Coefficient,
+                        )
+                        .unwrap();
+                    let tried = INTRA_PAIRS.with(|count| count.get()) == 1;
+                    assert_eq!(kept.unwrap().key.cost == best.key.cost, !tried);
+                    tried
+                };
+                let margin = if b_slice { 3 } else { 4 };
+                let least = satd.div_ceil(margin);
+                assert!(least > 0);
+                assert!(tried(None));
+                assert!(tried(Some(u64::MAX)));
+                assert!(tried(Some(least)));
+                assert_eq!(tried(Some(least - 1)), !b_slice && coded);
+                assert_eq!(tried(Some(0)), !b_slice && coded);
+            }
+        }
     }
 
     #[test]
