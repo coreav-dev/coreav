@@ -219,8 +219,12 @@ fn automatic_copies_take_the_streams_the_oracle_takes() {
         ],
     );
     inputs.make("both.mp4", &["128x96"], &["2"], &[]);
+    let clock = ["-movie_timescale", "90000"];
+    inputs.make("fine.mp4", &["64x48"], &["1"], &clock);
     for (names, options) in [
         (&["small.mp4", "same.mp4"][..], &COPY[..]),
+        (&["fine.mp4", "stereo.mp4"], &COPY),
+        (&["fine.mp4", "large.mp4"], &COPY),
         (&["small.mp4", "both.mp4"], &COPY),
         (&["small.mp4", "large.mp4"], &COPY),
         (&["large.mp4", "small.mp4"], &COPY),
@@ -589,8 +593,14 @@ fn remux_and_transcode_keep_the_flags_of_the_source() {
         let headers = bytes.windows(8).filter(|w| w.starts_with(b"tkhd"));
         headers.map(|w| w[7]).collect()
     };
-    let source = std::fs::read(inputs.path("off.mp4")).unwrap();
-    assert_eq!(flags(&source), [2, 2]);
+    let mut source = std::fs::read(inputs.path("off.mp4")).unwrap();
+    for at in 0..source.len() - 8 {
+        if source[at..].starts_with(b"tkhd") {
+            source[at + 7] |= 4;
+        }
+    }
+    assert_eq!(flags(&source), [6, 6]);
+    std::fs::write(inputs.path("off.mp4"), source).unwrap();
     for command in ["remux", "transcode"] {
         let output = inputs.path(&format!("{command}.mp4"));
         let result = Command::new(env!("CARGO_BIN_EXE_coreav"))
@@ -600,10 +610,10 @@ fn remux_and_transcode_keep_the_flags_of_the_source() {
             .output()
             .unwrap();
         assert!(result.status.success(), "{command}: {result:?}");
-        assert_eq!(flags(&std::fs::read(output).unwrap()), [2, 2], "{command}");
+        assert_eq!(flags(&std::fs::read(output).unwrap()), [6, 6], "{command}");
     }
     let copied = inputs.written(&["off.mp4"], &COPY, "copy.mp4");
-    assert_eq!(flags(&copied), [3, 3]);
+    assert_eq!(flags(&copied), [7, 7]);
 }
 
 #[test]
@@ -633,7 +643,7 @@ fn several_inputs_refuse_what_would_differ() {
 
     inputs.refused(
         &["small.mp4", "large.mp4"],
-        &ENCODE,
+        &["-c:v", "libx264", "-c:a", "copy"],
         "another input than the first",
     );
     inputs.refused(

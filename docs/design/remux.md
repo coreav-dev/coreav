@@ -51,8 +51,11 @@ retain their existing layout. See [the packet-order plan](copy-packet-order.md).
 
 `remux_mp4_inputs(inputs, streams, left_out_covers, limits, allowlist, out)`
 copies each `InputStream { input, stream }` in the requested output order,
-including repetitions. It accepts one to sixteen unfragmented sources with
-the same movie timescale. Movie metadata comes from input zero and track
+including repetitions. It accepts one to sixteen unfragmented sources whose
+movie timescales divide input zero's, or the output's when
+`RemuxInputsOptions::movie_timescale` names one. When the inputs' movie
+timescales differ or the option is set, an output timescale above 2^31 - 1,
+which FFmpeg reads as negative, is refused before output. Movie metadata comes from input zero and track
 metadata follows each selected track. Replacements and sanitization remain
 single-input operations.
 

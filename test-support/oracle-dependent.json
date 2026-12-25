@@ -180,11 +180,14 @@
     "unqualified_transport_options_and_sources_preserve_destinations_and_fallback"
   ],
   "crates/coreav-cli/tests/ffmpeg_copied_video.rs": [
+    "a_copy_of_unequal_clocks_keeps_a_movie_timescale_ffmpeg_reads",
     "an_encoder_failure_beside_copied_video_reaches_the_fallback",
     "copied_video_beside_encoded_audio_keeps_a_movie_timescale_ffmpeg_reads",
     "copied_video_beside_encoded_audio_matches_the_oracle",
     "copied_video_beside_encoded_audio_refuses_what_would_differ",
     "damaged_audio_beside_copied_video_reaches_the_fallback",
+    "encoded_video_beside_the_audio_of_another_input_matches_the_oracle",
+    "encoded_video_beside_the_audio_of_another_input_refuses_what_would_differ",
     "late_audio_beside_copied_video_starts_at_its_own_time"
   ],
   "crates/coreav-cli/tests/ffmpeg_inputs.rs": [

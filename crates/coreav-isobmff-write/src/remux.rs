@@ -105,7 +105,8 @@ pub fn remux_mp4<S: Source, W: Write>(
 }
 
 /// Copies mapped streams from up to sixteen MP4/MOV sources, in map order.
-/// The sources must be unfragmented and have the same movie timescale.
+/// The sources must be unfragmented, and their movie timescales must divide
+/// input zero's.
 /// Movie metadata comes from input zero; track metadata follows its stream.
 /// Summary tracks follow `streams`, with stream indexes local to that input.
 /// Dropped-track and dropped-box reports describe input zero only.
@@ -129,7 +130,7 @@ pub fn remux_mp4_inputs<S: Source, W: Write>(
 }
 
 /// [`remux_mp4_inputs`] with explicit packet-layout and duration policies.
-/// Input limits, movie-clock equality and metadata ownership are unchanged.
+/// Input limits, the rule for movie clocks and metadata ownership are unchanged.
 pub fn remux_mp4_inputs_with_options<S: Source, W: Write>(
     inputs: Vec<S>,
     streams: &[InputStream],
@@ -346,7 +347,7 @@ fn remux<S: Source, R: Source, W: Write>(
         return Err(unsupported("fragmented sources in a multiple-input remux").into());
     }
     let clock = movie_timescale.unwrap_or(movie.timescale);
-    let capped = movie_timescale.is_some();
+    let mut capped = movie_timescale.is_some();
     if movie_timescale.is_some() && clock.checked_rem(movie.timescale) != Some(0) {
         return Err(unsupported("a movie timescale that is no multiple of the source's").into());
     }
@@ -354,13 +355,14 @@ fn remux<S: Source, R: Source, W: Write>(
         let other = probe(&mut *source, limits, allowlist)?;
         if other.compressed
             || other.has_fragments()
-            || (other.timescale != movie.timescale && other.timescale != clock)
+            || clock.checked_rem(other.timescale) != Some(0)
         {
             return Err(unsupported(
-                "multiple-input remux needs unfragmented sources with equal movie timescales",
+                "multiple-input remux needs unfragmented sources whose movie timescales divide the output's",
             )
             .into());
         }
+        capped |= other.timescale != movie.timescale;
         let scanned = scan(source, limits)?;
         if scanned.traks.len() != other.tracks.len().saturating_add(other.dropped.len()) {
             return Err(unsupported("track boxes that probe did not count").into());
@@ -785,11 +787,11 @@ fn remux<S: Source, R: Source, W: Write>(
         return Err(unsupported("a movie timescale above 31 bits").into());
     }
     muxer.set_movie_timescale(movie_timescale)?;
-    if movie_timescale != movie.timescale && !movie.has_fragments() {
+    if !movie.has_fragments() {
         // The declared track durations, set in the source's movie ticks.
         for (index, k) in kept.iter().enumerate() {
             let factor = movie_timescale / movie_of(k)?.timescale.max(1);
-            if let Some(declared) = k.declared {
+            if let Some(declared) = k.declared.filter(|_| factor != 1) {
                 let scaled = declared
                     .checked_mul(u64::from(factor))
                     .ok_or_else(overflow)?;
