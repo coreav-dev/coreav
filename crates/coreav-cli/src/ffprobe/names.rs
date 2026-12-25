@@ -222,13 +222,56 @@ pub fn default_layout(channels: u32) -> Option<&'static str> {
     })
 }
 
+/// The speakers of a WAV channel mask, from its lowest bit.
+pub const SPEAKERS: [&str; 18] = [
+    "FL", "FR", "FC", "LFE", "BL", "BR", "FLC", "FRC", "BC", "SL", "SR", "TC", "TFL", "TFC", "TFR",
+    "TBL", "TBC", "TBR",
+];
+
+/// The speakers a WAV channel mask names, `None` for a mask that names none or
+/// one WAV does not define.
+pub fn mask_speakers(mask: u32) -> Option<Vec<&'static str>> {
+    if mask == 0 || mask >> SPEAKERS.len() != 0 {
+        return None;
+    }
+    let named = SPEAKERS.into_iter().enumerate();
+    let named = named.filter(|(bit, _)| mask & (1 << bit) != 0);
+    Some(named.map(|(_, speaker)| speaker).collect())
+}
+
+/// The layout `ffprobe` names for channels whose speakers are `speakers`, in
+/// their order, `None` where it knows none of them.
+pub fn speaker_layout(speakers: &[&str]) -> Option<String> {
+    if speakers.iter().all(|speaker| *speaker == "UNK") {
+        return None;
+    }
+    let mut mask = 0u32;
+    let ascending = speakers.iter().all(|speaker| {
+        let bit = SPEAKERS.iter().position(|known| known == speaker);
+        let next = bit.map(|bit| 1 << bit).filter(|next| *next > mask);
+        mask |= next.unwrap_or(0);
+        next.is_some()
+    });
+    if ascending {
+        return mask_layout(mask);
+    }
+    let joined = speakers.join("+");
+    let name = match joined.as_str() {
+        "DL+DR" => "downmix",
+        "FL+FR+FC+LFE+BL+BR+SL+SR+TFL+TFR+TBC+LFE2" => "7.2.3",
+        "FL+FR+FC+LFE+BL+BR+FLC+FRC+SL+SR+TFL+TFR+TBL+TBR+TSL+TSR" => "9.1.6",
+        "FL+FR+FC+BL+BR+BC+SL+SR+TFL+TFC+TFR+TBL+TBC+TBR+WL+WR" => "hexadecagonal",
+        "FL+FR+FC+LFE+BL+BR+FLC+FRC+BC+SL+SR+TC+TFL+TFC+TFR+TBL+TBC+TBR+LFE2+TSL+TSR+BFC+BFL+BFR" => {
+            "22.2"
+        }
+        _ => return Some(format!("{} channels ({joined})", speakers.len())),
+    };
+    Some(name.to_owned())
+}
+
 /// The layout `ffprobe` names for the speakers of a WAV channel mask, `None`
 /// for a mask that names none or one WAV does not define.
 pub fn mask_layout(mask: u32) -> Option<String> {
-    const SPEAKERS: [&str; 18] = [
-        "FL", "FR", "FC", "LFE", "BL", "BR", "FLC", "FRC", "BC", "SL", "SR", "TC", "TFL", "TFC",
-        "TFR", "TBL", "TBC", "TBR",
-    ];
     let name = match mask {
         0x4 => "mono",
         0x3 => "stereo",
@@ -264,13 +307,8 @@ pub fn mask_layout(mask: u32) -> Option<String> {
         0x563f => "7.1.2",
         0x2d63f => "7.1.4",
         0x2d6ff => "9.1.4",
-        _ if mask == 0 || mask >> SPEAKERS.len() != 0 => return None,
         _ => {
-            let named: Vec<&str> = SPEAKERS
-                .into_iter()
-                .enumerate()
-                .filter_map(|(bit, name)| (mask & (1 << bit) != 0).then_some(name))
-                .collect();
+            let named = mask_speakers(mask)?;
             return Some(format!("{} channels ({})", named.len(), named.join("+")));
         }
     };
