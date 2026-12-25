@@ -294,15 +294,17 @@ impl Frame {
         sequence: &SequenceHeader,
     ) -> Result<Saved> {
         let seg = &header.segmentation;
+        #[cfg(test)]
+        let one_by_one = tests::segment_ids_one_by_one(header, &self.blocks, &self.refs);
         let segment_ids = if !seg.enabled {
-            #[cfg(test)]
-            assert!(self.blocks.segment_ids()?.iter().all(|&id| id == 0));
             Vec::new()
         } else if !seg.update_map {
             core::mem::take(&mut self.refs.prev_segment_ids)
         } else {
             self.blocks.segment_ids()?
         };
+        #[cfg(test)]
+        tests::assert_segment_ids(&segment_ids, &one_by_one);
         Ok(Saved {
             cdfs: self.saved_cdfs.take().unwrap_or_else(|| self.cdfs.clone()),
             mvs: stored_mvs(sequence, header, &self.blocks)?,
@@ -1197,4 +1199,51 @@ fn tile_list(r: &mut BitReader) -> Result<Obu> {
         return Err(Error::Invalid("bytes after the last tile list entry"));
     }
     Ok(Obu::TileList { tile_count })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tables::{NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE};
+    use crate::tile::at;
+
+    /// `SegmentIds` at the end of a frame (7.4), decided at every position
+    /// alone. A block whose segment is predicted has the smallest
+    /// `PrevSegmentIds` it covers.
+    pub(super) fn segment_ids_one_by_one(
+        header: &FrameHeader,
+        blocks: &FrameBlocks,
+        refs: &FrameReferences,
+    ) -> Vec<u8> {
+        let seg = &header.segmentation;
+        let (rows, cols) = blocks.mi_dims();
+        let positions = (0..rows).flat_map(|r| (0..cols).map(move |c| (r, c)));
+        let previous = |row: usize, col: usize| at(&refs.prev_segment_ids, row * cols + col);
+        let ids = positions.map(|(row, col)| {
+            let mi = blocks.mi(row, col);
+            if !seg.enabled || seg.update_map {
+                return mi.segment_id;
+            }
+            // Blocks are at multiples of their own size.
+            let size = usize::from(mi.mi_size);
+            let high = usize::from(at(&NUM_4X4_BLOCKS_HIGH, size));
+            let wide = usize::from(at(&NUM_4X4_BLOCKS_WIDE, size));
+            let (top, left) = (row - row % high, col - col % wide);
+            let covered = (top..rows.min(top + high))
+                .flat_map(|r| (left..cols.min(left + wide)).map(move |c| (r, c)));
+            let smallest = covered.map(|(r, c)| previous(r, c)).min();
+            assert_eq!(Some(mi.segment_id), smallest, "at ({row}, {col})");
+            previous(row, col)
+        });
+        ids.collect()
+    }
+
+    /// `saved` stands for `ids` when it is equal or, for zeros, empty.
+    pub(super) fn assert_segment_ids(saved: &[u8], ids: &[u8]) {
+        if saved.is_empty() {
+            assert!(ids.iter().all(|&id| id == 0));
+        } else {
+            assert_eq!(saved, ids);
+        }
+    }
 }
