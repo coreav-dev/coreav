@@ -52,6 +52,7 @@ use coreav_isobmff_write::{
     JoinOptions, MatroskaRemuxOptions, OnUnsupported, Placement, RemuxInputsOptions, RemuxOptions,
     SplitAt, SplitOptions, StreamTimecode, Timecode, TrackChoice, VideoChoice,
 };
+use std::borrow::Cow;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -510,11 +511,10 @@ fn run_command(
     spooled: Option<&std::fs::File>,
     #[cfg(feature = "native-h264-encoder")] attempt: Option<native_h264::EncodeAttempt>,
 ) -> Result<serde_json::Value, Stop> {
-    let mut encodes = would_encode_with_video(&command);
-    let own_source = also_an_input(&command, Path::new(&command.output), &[]);
-    let stop = match plan_and_write(
-        command,
-        &mut encodes,
+    let mut read = None;
+    let failure = match plan_and_write(
+        Cow::Borrowed(&command),
+        &mut read,
         strict_safe,
         capture,
         image_capture,
@@ -522,11 +522,18 @@ fn run_command(
         #[cfg(feature = "native-h264-encoder")]
         attempt,
     ) {
-        Err(Stop::Failed(failure)) if encodes && failure.is_damage() => failure,
+        Err(Stop::Failed(failure)) if failure.is_damage() => failure,
         result => return result,
     };
-    own_source?;
-    let json = stop.to_json();
+    let encodes = read.map_or_else(
+        || would_encode_with_video(&command),
+        |reports| encodes_with_video(&command, &reports),
+    );
+    if !encodes {
+        return Err(Stop::Failed(failure));
+    }
+    also_an_input(&command, Path::new(&command.output), &[])?;
+    let json = failure.to_json();
     let message = json.get("message").and_then(serde_json::Value::as_str);
     Err(Refusal::NotNative(NotNative::property(
         "an encode of a damaged source",
@@ -600,11 +607,11 @@ fn assumed(kind: StreamKind) -> Stream {
     }
 }
 
-/// `encodes` becomes [`encodes_with_video`] once the inputs are read.
+/// `read` becomes what the inputs hold once all of them are read.
 #[cfg_attr(not(feature = "transcode"), allow(unused_variables))]
 fn plan_and_write(
-    mut command: Command,
-    encodes: &mut bool,
+    mut command: Cow<'_, Command>,
+    read: &mut Option<Vec<Report>>,
     strict_safe: StrictSafe,
     capture: Option<&Path>,
     image_capture: Option<&Path>,
@@ -615,7 +622,7 @@ fn plan_and_write(
     let native = attempt.and_then(|attempt| attempt.native);
     let io = |e| WriteFailure::Rejected(Failure::io(e));
     if let Some(input) = spooled {
-        command.stored = Some(args::Stored::new(input).map_err(WriteFailure::from)?);
+        command.to_mut().stored = Some(args::Stored::new(input).map_err(WriteFailure::from)?);
     }
     if args::stdin(&command.input)
         && (!command.more_inputs.is_empty()
@@ -702,7 +709,7 @@ fn plan_and_write(
                 .report,
         );
     }
-    *encodes = encodes_with_video(&command, &reports);
+    let reports = read.insert(reports).as_slice();
     #[cfg(feature = "native-h264-encoder")]
     let copies_video = native.is_none();
     #[cfg(all(feature = "transcode", not(feature = "native-h264-encoder")))]
@@ -712,21 +719,23 @@ fn plan_and_write(
         && list.is_none()
         && capture.is_none()
         && image_capture.is_none()
-        && let Some(job) = copied_video::plan(&command, &reports)?
+        && let Some(job) = copied_video::plan(&command, reports)?
     {
-        return copied_video::write(&command, &reports, &job, strict_safe);
+        return copied_video::write(&command, reports, &job, strict_safe);
     }
     if !command.more_inputs.is_empty() {
-        let Some(maps) = first_input_encode(&command, &reports)? else {
+        let Some(maps) = first_input_encode(&command, reports)? else {
             let (job, corrected) =
-                plan_admitted(&reports, |reports| plan_inputs(&command, reports))?;
+                plan_admitted(reports, |reports| plan_inputs(&command, reports))?;
             return write(&command, &job, corrected.as_ref());
         };
-        command.maps = maps;
+        command.to_mut().maps = maps;
     }
-    let report = reports.swap_remove(0);
-    let (job, corrected) = plan_admitted(std::slice::from_ref(&report), |reports| {
-        let report = reports.first().unwrap_or(&report);
+    let Some(report) = reports.first() else {
+        return Err(Refusal::not_native("a command without an input").into());
+    };
+    let (job, corrected) = plan_admitted(std::slice::from_ref(report), |reports| {
+        let report = reports.first().unwrap_or(report);
         plan(&command, report, list.clone())
     })?;
     #[cfg(feature = "native-h264-encoder")]
@@ -754,19 +763,12 @@ fn plan_and_write(
     }
     #[cfg(feature = "thumbnail")]
     if let Job::Frames { video, encoder } = job {
-        return frames::write(
-            &command,
-            video,
-            encoder,
-            &report,
-            strict_safe,
-            image_capture,
-        );
+        return frames::write(&command, video, encoder, report, strict_safe, image_capture);
     }
     #[cfg(feature = "transcode")]
     if let Job::Transcode(transcode) = &job {
         #[cfg(feature = "native-h264-encoder")]
-        if native.is_some() && !native_h264::source(&report, transcode.video) {
+        if native.is_some() && !native_h264::source(report, transcode.video) {
             return Err(Refusal::not_native("the source is outside native H.264 limits").into());
         }
         if capture.is_some() && transcode.audio_encoder != Some(args::AudioEncoder::Aac) {
@@ -796,13 +798,12 @@ fn plan_and_write(
     }
     #[cfg(feature = "transcode")]
     if let Job::Ffv1 { video } = job {
-        return ffv1::write(&command, &report, video, strict_safe);
+        return ffv1::write(&command, report, video, strict_safe);
     }
     #[cfg(feature = "transcode")]
     if let Job::AudioEncode { stream, encoder } = job {
-        return audio::write(&command, &report, stream, encoder, strict_safe);
+        return audio::write(&command, report, stream, encoder, strict_safe);
     }
-    drop(report);
     drop(file);
     write(&command, &job, corrected.as_ref())
 }
