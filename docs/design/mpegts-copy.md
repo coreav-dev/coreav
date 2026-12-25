@@ -1,83 +1,74 @@
-# Bounded H.264 copy into MPEG-TS
+# H.264 and AAC copy into MPEG-TS
 
-Status: bounded implementation. Preparation checks the serialized transport schedule before publication. Generated command-level controls compare complete packets, stream and program metadata, and decoded frames with pinned FFmpeg 9.0.2. The first commit of this pull request is the plan; later commits implement and qualify it.
+`coreav ffmpeg -i in.mp4 -c copy -f mpegts out.ts` copies one H.264 stream and at most one AAC-LC stream of an MP4 file into a transport stream. The packets read back from it, their bytes, times, durations, flags and order, are those of the pinned FFmpeg 9.0.2, with two exceptions: the time of audio after a gap ("Times and order") and the place of the last audio ("Transport packets"). The output is written as the source is read, so memory grows only with the sample tables of the file.
 
-## Exact output or refusal
+## What is copied
 
-The first unit covers one local ISO input, one selected `avc1` video track, explicit audio exclusion, and MPEG-TS output. Effective video `copy` uses the existing codec-option precedence. The exact output filter `-bsf:v h264_mp4toannexb` and its qualified automatic equivalent share one conversion owner. Other filters, input-scoped filters, extra inputs, encoding, seeking, bounds, concat, and unsupported options retain refusal or original-argument fallback. A `.m2ts` destination refuses even with explicit `-f mpegts`: the pin selects 192-byte Blu-ray transport output and different PIDs from the filename, which this 188-byte profile does not reproduce.
+| Property | Copied | Refused, and left to FFmpeg |
+|---|---|---|
+| Streams | One H.264 video, with at most one AAC audio | Other codecs, two streams of a kind, no video |
+| Container | A whole local MP4 or MOV file | Fragments, lists, seeks, limits, other inputs, a title, dispositions but the default, `.m2ts` |
+| Edit lists | One media edit that starts at a frame of the video, after an empty edit or not | Edits that start between two frames, skip a keyframe or hide whole frames at the end; several edits |
+| H.264 | One SPS and one PPS in `avcC`, the same everywhere | Parameter sets that change |
+| AAC | LC, one or two channels, a rate ADTS has an index for | HE-AAC, more channels, a program config element |
+| Times | Any start | A frame shown before its decode time, times past 2^33 ticks |
 
-The initial source has one video track and no other tracks, valid local sample tables, one description, no edits, no fragments, and no compressed movie box. Its AVC description has four-byte NAL lengths and one unchanged SPS/PPS pair. Initial qualification covers progressive High-profile, 8-bit 4:2:0 video with one coded slice per sample and the qualified prefix SEI form. Existing AUDs, in-band configuration changes, unknown NAL forms, unsupported metadata, chapters, and external or encrypted data refuse. Audio-bearing inputs with `-an` remain a separate qualification case rather than silently extending this source family.
+`-bsf:v h264_mp4toannexb` is accepted. The copy always converts, so it changes only where parameter sets repeat ("H.264 bytes"). A refusal leaves the destination alone, also when it comes from a late sample: the output is written beside the destination and moved into place at the end.
 
-Strict-safe refusal exits 4 with empty stdout and leaves absent or existing destinations, neighboring files, and staging sentinels unchanged. Ordinary fallback retains the existing argument owner and pinned FFmpeg 9.0.2 behavior. Native MP4 APIs, timing policies, and default output bytes do not change.
+## Times and order
 
-## A sealed result owns publication
+FFmpeg's observed behavior, reproduced because every packet read back depends on it:
 
-`coreav-isobmff-write::ts_output` owns this source-specific conversion. Its `prepare(source, stream_index, limits)` returns an opaque `Prepared` containing complete validated TS bytes. `Prepared::write_to` has no source handle and can fail only on output I/O. `coreav-cli::ffmpeg::ts` prepares this result before calling the existing output transaction.
+- The start of the file is the earliest start of its streams, copied or not, in whole microseconds. It is rounded to ticks of each track and subtracted there, and an empty edit is rounded to ticks of its track too. Only then is a time rounded to the 90 kHz clock.
+- The output starts at 126,000 ticks (1.4 s), where the earliest decode time stands if it is before the start of the file, and else the start of the file.
+- An edit list hides frames; it does not remove them. Hidden video is written, and hidden audio from one second before the edit's start. Of an audio that ends before that, the last frame is written.
+- An edit that starts between two frames is left to FFmpeg, which moves the video to its start but not the audio.
+- Packets are written by decode time, the video first when two are equal. Every video packet is one PES packet.
+- Audio frames share PES packets, and only the first has a time. The others follow it without a gap. A PES packet ends when the next frame, with its 7-byte ADTS header, would take it past 2,930 bytes, or starts 0.35 s or more after its first one. It is written then, so it follows the video packets before that frame.
 
-Preparation captures a bounded owned input snapshot and never rereads the live source after sealing it. Parsing, configuration admission, packet conversion, transport serialization, and schedule checks all consume that snapshot. A late unsupported sample therefore cannot produce a successful preparation or touch the destination. Snapshotting does not claim an atomic filesystem version while another process writes during capture. Capture errors and observable inconsistencies refuse.
+**Audio after a gap differs from FFmpeg.** Where a frame starts later than the frames before it last, it starts a PES packet and so has its own time, as H.222.0 2.7.5 requires after a decoding discontinuity. FFmpeg keeps such a frame in the same PES packet, and a reader then places it and the frames up to the next stated time too early, by up to the 0.35 s that a PES packet spans. Gaps of this kind come from cut or dropped audio, and from files that FFmpeg writes with `-use_editlist 0`, whose first audio frame lasts longer than its samples. Rounding is not a gap: a frame may be late by one tick of the file's clock and two of 90 kHz. A frame that starts before the end of the frames ahead of it stays in their PES packet, as with FFmpeg, and a reader places it at that end.
 
-A public packet-fed muxer in `coreav-mpegts` was considered and rejected. There is no second writer consumer, and that interface would split preflight, clock, allocation, and publication guarantees across callers. The existing transport reader remains unchanged.
+At 44.1 kHz a frame is 2,089.8 ticks long, so a reader computes other times for the frames of a PES packet when they are grouped in another way.
 
-The TS branch runs before ordinary MP4 planning and its positive-video-origin normalization. The argument parser retains enough grouped-option information to reject options that existing MP4 parsing otherwise consumes, including unsupported container flags. Non-TS parsing keeps its existing behavior.
+## H.264 bytes
 
-## Clocks and AVC bytes
+- A sample without an access unit delimiter gets one in front (`00 00 00 01 09 f0`). H.222.0 2.14.1 requires it.
+- In a sample without parameter sets of its own, SPS and PPS go before the first IDR slice or buffering period SEI, whichever comes first.
+- With a buffering period right after an IDR picture they are not written, or with `-bsf:v h264_mp4toannexb` in front of the sample.
+- The first NAL unit, every SPS and PPS and the unit after sets in front of a sample have a 4-byte start code, the others one of 3 bytes.
 
-No-edit sources retain their media DTS and CTS. Every timestamp and positive constant duration must be exactly representable in 90 kHz. DTS starts at zero and remains contiguous, and no access unit may have PTS before DTS. Composition times form a complete, unique set of presentation slots at the admitted cadence. Agreement with the progressive SPS nominal timing is a qualified admission rule, not a normative inference when `fixed_frame_rate_flag` is zero. Unknown or inconsistent timing, VFR, incomplete final duration, negative unqualified clocks, and 33-bit wrap refuse rather than round. One- and two-sample sources initially refuse because the reference stream duration differs from the sum of packet durations.
+## Transport packets
 
-The compatibility mapping adds `126000` ticks to both DTS and CTS. It preserves a positive B-frame composition origin. This offset is a pin behavior, not an H.222.0 requirement. Six independently generated controls cover 24, 30, and 30000/1001 fps with and without B-frames. All 336 packet clocks and durations, including the final duration, support that mapping. Repeated-IDR controls cover four GOPs.
+Program 1, PMT PID 0x1000, video PID 0x100 with the clock (PCR), audio PID 0x101. PAT, PMT and SDT come first and are repeated. The clock is 0.7 s behind the decode time of the video packet that carries it.
 
-Each admitted access unit starts with `00 00 00 01 09 f0`. Original NAL payloads and order remain unchanged. Configured SPS and PPS precede each IDR slice, after any admitted leading SEI. Within the converted sequence after the AUD, the first NAL uses a four-byte start code and later NALs use three-byte start codes, except that injected SPS and PPS always use four. An IDR following injected parameter sets therefore uses three bytes even when it was the first source NAL. This qualified conversion reproduces every transformed packet byte in the six controls. Other layouts refuse until independently qualified.
+The writer keeps these rules of H.222.0 and stops with an error where a file would break one:
 
-Record handling reuses CoreAV's existing AVC parameter-set parser and the `matroska::avc_record` canonical writer, including its `sps_format` helper. That private owner becomes shared within the writer crate, generic over borrowed byte slices, with fallible, bounded allocation and unchanged existing output bytes. The TS entry requires complete equality between the input record and the reconstructed canonical record. SPS and PPS headers separately require a zero forbidden bit and nonzero `nal_ref_idc`. The known High-profile extension tail is validated, not ignored as trailing data. Fields whose meaning is not established by the reviewed code and H.264 refuse. This unit does not introduce another general AVC record parser or enable a native decoder in default builds.
+- The clock is stated at least every 100 ms (2.7.2). Where frames are further apart, or the audio is longer than the video, packets with only a clock fill in. FFmpeg leaves gaps there, 0.5 s at 2 frames a second.
+- Continuity counters advance with each payload (2.4.3.3).
+- PAT and PMT come at least every 0.5 s.
+- A video whose SPS states no timing has an AVC timing and HRD descriptor in the PMT (2.6.66). FFmpeg writes none. Where every frame lasts equally long, the descriptor gives the clock: two ticks a frame, from the sample table. Otherwise it only says that no timing is known, because the file does not tell which clock the stream was coded for. The same holds where the SPS has HRD parameters or announces picture timing messages, which count in ticks of that clock, and where the clock would be faster than 27 MHz. It never claims a fixed frame rate or a buffer schedule.
+- Every PES packet ends before the decode time of its first frame, counted between the clocks before and after it. What follows the last clock has no arrival time to check. FFmpeg writes the last audio frames after all the video, which is too late when the audio ends 0.35 s or more before it, and those before a gap in the audio at the end of the gap. Here they are written in time. That is the exception for the order: the frames and their times are the same.
+- Where the audio starts long before the video, the clock starts with the audio. FFmpeg states none until the first video packet.
 
-An additive typed result from the existing ISO SPS walker retains profile, constraints, level, chroma, bit depths, progressive mode, timing, and reorder/buffering limits. It requires an SPS of at most 4096 bytes, complete RBSP trailing bits, timing information, known-absent NAL and VCL HRD, and absent picture-structure signaling. The writer checks observed presentation reordering and DTS-to-PTS occupancy against the retained limits. Copying preserves the source's coded pictures; these guards do not claim a full reference-picture conformance check.
+FFmpeg sets the random access indicator also on some I pictures that are not IDR pictures, in streams with one reference frame. Here only sync samples of the source have it. The packets read back are the same.
 
-## Transport validity is a separate gate
+**One rule stays broken, as in FFmpeg's output.** Video with frames more than 0.7 s apart must state a clock in the stream or in the descriptor (2.7.4). Where the SPS states none and the descriptor cannot give one, as above, the copy has none.
 
-One program uses program number 1, PMT PID `0x1000`, video and PCR PID `0x100`, AVC stream type `0x1b`, and video PES stream ID `0xe0`. These are compatibility choices. Transport packets are 188 bytes. PAT, PMT, and SDT have valid section lengths, reserved bits, continuity, and CRCs. SDT service values match the qualified reference, including `Service01` and `FFmpeg`; they are service descriptor values, not a claim about which executable wrote the file.
+**Not proven: the decoder buffer model.** An earlier writer simulated the buffers of H.222.0 2.4.2 for each file and refused those that it could not prove. It took only video of a constant rate up to 32 MiB, and refused most ordinary files. This writer sends each frame at the same place as FFmpeg does and makes no statement about buffer sizes. The earlier check refuses its output for the sources tried, as it does FFmpeg's: packets come in bursts, faster than the level's transport buffer drains, and no packet with only a clock stands at both ends. So a hardware decoder with only the buffers of the standard may drop data of a file with large frames. Players were not tested for this. Callers of `coreav_isobmff_write::ts_output` get the same writer.
 
-One PES carries each access unit with a legal zero video PES length. PTS is present on every access unit, with DTS when it differs. Adaptation fields contain transport stuffing. An adaptation-only packet does not advance payload continuity. Every access unit carries an AUD and the parameter sets needed for AVC carriage.
+## Verification
 
-The delivery schedule must derive arrival times from actual serialized byte positions and PCR values. A fixed decode lead or a successful player decode alone cannot establish T-STD validity. The implementation must check PCR repetition, transport and multiplex buffer occupancy, elementary-stream buffer occupancy, and complete delivery by each decode deadline. Initial and terminal intervals, short EOF cases, repeated tables, and null or PCR-only packets enter that proof. Unproved schedules refuse before `Prepared` exists. Matching the reference's exact PCR positions, file size, or transport bitrate is not required by the copied-packet predicate.
-
-### Separate delivery and multiplex-buffer bounds
-
-The checked SPS must explicitly establish absent NAL and VCL HRD. Its High profile and level select `BR` and `CPB` from H.264 Table A-1. H.222.0 section 2.14.3.1 gives video transport drain `Rx = 1800 * BR`, multiplex leak `Rb = 1200 * BR`, and elementary buffer capacity `E = 1200 * CPB`, all in bits or bits per second as applicable. The no-HRD branch uses the H.222.0 capacity, not the larger inferred H.264 High-profile CPB. Unknown levels, constraints, or HRD facts refuse.
-
-Let `F = 27000000` and `B = 1504`. Busy packet spacing uses at least `ceil(B * F / Rx)` clock ticks. The whole transport rate is not capped at `Rb`: only PES bytes enter the multiplex buffer and only its output uses that leak rate. A global `Rb` cap cannot carry the four longer positive controls before their decode deadlines.
-
-The scheduler is an untrusted producer of a bounded packet plan. Serialization reserves its complete output once. A separate verifier reads PCR fields, byte positions, PIDs, adaptation fields, and PES headers from those serialized bytes. It derives arrival intervals with exact arithmetic under H.222.0 equations 2-4 and 2-5, rather than trusting scheduled timestamps or buffer counters. Its own packet visits consume the work allowance. Mutation tests must reject changed clocks, positions, headers, buffer occupancy, and deadlines.
-
-The verifier separately bounds transport backlog by one packet, multiplex backlog at the `Rb` leak rate, and elementary-buffer reservations by `E - 8` bits. Each complete converted access unit reserves its capacity before first delivery and releases it at DTS. Conservative packet-arrival and transport-delay bounds must establish that every byte reaches the elementary buffer before that DTS. The verifier also proves transport and multiplex buffers empty at least once every second. No access-unit byte may arrive earlier than DTS minus ten seconds. A schedule that cannot establish any bound refuses.
-
-System packets use a separate bound. PAT and PMT starts are separated by at least one busy packet's duration plus `B / 1000000 + B / 80000` seconds. Both system buffers then hold at most one packet. Initial PAT and PMT must finish their bounded system delay before the first PES. SDT does not enter the system transport buffer. Selected repetition policies are at most 500 ms for PAT and PMT, at most two seconds for SDT, and at least 25 ms between repetitions of one sub-table, from ETSI TR 101 290. PCR repetition is at most 100 ms under H.222.0 section 2.7.2.
-
-The first packet carries a PCR and the last media byte precedes a terminal PCR-only packet. PCRs may share video adaptation fields during busy intervals. Idle time advances only between adjacent PCR-only packets, with a gap of at most 100 ms. There is no PES payload between those clock anchors, so an idle rate change cannot stretch media delivery. This keeps output size tied to content instead of filling long waits with high-rate null packets. No extra media or EOS NAL is fabricated. Startup, reservations, buffer emptying, deadlines, repetition, or output limits may make the conservative schedule refuse an otherwise feasible input.
-
-## Fixed resource bounds
-
-The initial defaults are ceilings, not measured capacity claims:
-
-- The input snapshot and serialized output each hold at most 32 MiB.
-- ISO tables hold at most 8 MiB and parser-retained metadata at most 1 MiB.
-- A source or converted access unit holds at most 1 MiB.
-- There are at most 65,536 samples, 64 NALs per access unit, and 262,144 NALs overall.
-- Table, sample, NAL, scheduling, and verification work together have a 1,000,000-visit ceiling. Conservative subdivisions may refuse earlier; no pass receives another full allowance unnoticed.
-- One monotonic `PlanningBudget` charges at most 128 MiB of backing capacities, including replacement allocations and snapshot, parser, output, index, and temporary storage.
-
-All reservations are fallible and follow checked size arithmetic. The output packet count is checked before each append and cannot exceed the output-byte limit divided by 188. Inserted delimiters, parameter sets, PES headers, repeated tables, adaptation fields, and schedule padding consume that same output allowance. Native limits outside this entry remain unchanged.
-
-## Verification before admission
-
-The existing ordered `github_shapes.packet_rows` and exact `decoded_output.compare` remain unchanged. The TS gate compares every transformed packet hash and rational PTS, DTS, and duration, complete decoded frame timing and pixels, stream metadata, and program descriptors. Container-local size and bitrate differences are accounted for separately, not hidden by weakening the registered predicate. Negative comparator mutations cover interior packets, order, final duration, pixels, PIDs, and SDT fields.
-
-Qualification includes B-frames, multiple GOPs, additional exactly representable rates, one- and two-frame EOF, large access units, transport/adaptation boundaries, continuity rollover, and the schedule's limiting cases. Source configuration, metadata, edit, fragment, timestamp, and unsupported-command controls must refuse. Every budget has boundary and over-limit controls. Late malformed NALs and failing or mutating sources exercise preparation without destination access.
-
-CLI controls check absent and existing destinations and a pre-existing staging sentinel. They prove strict-safe refusal, unchanged directory contents, and complete direct-pin versus fallback equality with the original argument suffix. Existing MP4 copy regressions remain in the affected test run. Affected package tests, Clippy, formatting, pin checks, public-text checks, standalone consumers, exact-head similarity evidence, CI, and independent review precede readiness. No frozen command, input, judging rule, baseline, threshold, or coverage total changes.
+- Packets of both streams (bytes, times, durations, flags, order) and decoded frames against the pinned FFmpeg, over frame rates from 2 to 60, audio from 8 to 96 kHz, B-frames, open GOP, slices, repeated headers, HRD, cuts with edit lists, streams that start late, and audio that ends early or long before a cut.
+- Audio with a gap against the times of the source, and the video beside it against FFmpeg.
+- The descriptor for each kind of SPS timing and sample table, from the bytes.
+- The clock interval, continuity, table interval and arrival of each frame, counted from the bytes of every output.
+- The earlier writer's sources give the same packets as before.
+- Refusals leave an existing destination and its folder unchanged, and a source that is damaged late does too.
+- Fuzzing of the whole copy.
 
 ## Sources and clean-room record
 
-- [H.222.0, June 2021](https://www.itu.int/rec/dologin_pub.asp?lang=e&id=T-REC-H.222.0-202106-S!!PDF-E&type=items), joint with ISO/IEC 13818-1: sections 2.4.2, 2.4.3, 2.4.4, 2.7, 2.14, and Annex A.1 define transport timing, packetization, tables, AVC carriage, and CRCs.
+- [H.222.0, June 2021](https://www.itu.int/rec/dologin_pub.asp?lang=e&id=T-REC-H.222.0-202106-S!!PDF-E&type=items), joint with ISO/IEC 13818-1: sections 2.4.2, 2.4.3, 2.4.4, 2.6.66, 2.6.67, 2.7, 2.14, and Annex A.1 define transport timing, packetization, tables, AVC carriage, and CRCs.
 - [H.264, August 2024](https://www.itu.int/rec/dologin_pub.asp?lang=e&id=T-REC-H.264-202408-S!!PDF-E&type=items): sections 7.3 and 7.4 and Annexes A, B, C, and E define AVC syntax, framing, level bounds, timing, and buffering.
 - [ETSI EN 300 468 V1.17.1](https://www.etsi.org/deliver/etsi_en/300400_300499/300468/01.17.01_60/en_300468v011701p.pdf), sections 5.2.3 and 6.2.33 and Annex A define SDT and service descriptors.
 - [ETSI TR 101 290 V1.4.1](https://www.etsi.org/deliver/etsi_tr/101200_101299/101290/01.04.01_60/tr_101290v010401p.pdf), sections 5.2 and 5.3 provide transport validation guidance.

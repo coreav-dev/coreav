@@ -113,10 +113,7 @@ impl From<WriteFailure> for Stop {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Job {
     /// One qualified ISO AVC video copied to MPEG-TS.
-    Mpegts {
-        /// Selected source stream index.
-        video: usize,
-    },
+    Mpegts(coreav_isobmff_write::ts_output::Streams),
     /// A fully registered raw audio conversion.
     RawAudio(raw_audio::Plan),
     /// Selected streams written to AVI, with explicit audio jobs.
@@ -1089,7 +1086,15 @@ pub fn plan(
         ));
     }
     if command.muxer == Muxer::Mpegts {
-        return ts::plan(command, &output, &decided, container, list.is_some(), trims);
+        return ts::plan(
+            command,
+            report,
+            &output,
+            &decided,
+            container,
+            list.is_some(),
+            trims,
+        );
     }
     if decided.contains(&Some(Codec::AviAudio(AviAudio::PcmS16))) {
         if command.muxer == Muxer::Mp4
@@ -2619,7 +2624,7 @@ impl Job {
                 | Job::MatroskaOutput { .. }
                 | Job::Join { .. }
                 | Job::Split(_)
-                | Job::Mpegts { .. }
+                | Job::Mpegts(_)
         )
     }
 }
@@ -2804,8 +2809,8 @@ fn also_an_input(command: &Command, path: &Path, listed: &[PathBuf]) -> Result<(
 /// moved into place only once the whole job succeeded. A transcode is
 /// [`encode::write`]'s, in a build that has it.
 fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_json::Value, Stop> {
-    if let Job::Mpegts { video } = job {
-        return ts::write(command, *video);
+    if let Job::Mpegts(streams) = job {
+        return ts::write(command, *streams);
     }
     if let Job::RawAudio(plan) = job {
         return raw_audio::write(command, plan);
@@ -3013,7 +3018,7 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
                 })?;
             Ok(crate::join::document(&summary, paths))
         }
-        Job::Mpegts { .. }
+        Job::Mpegts(_)
         | Job::Avi { .. }
         | Job::Split(_)
         | Job::Transcode(_)

@@ -244,6 +244,17 @@ class CopyMapping(unittest.TestCase):
             with self.subTest(lines=lines):
                 self.assertEqual(self.mapping(lines), ())
 
+    def test_transport_muxer_diagnostics_do_not_replace_or_end_mapping_validation(self):
+        notes = ['[mpegts @ 0x125e20e10] frame size not set',
+                 '[mpegts @ 0x125e20e10] service 1 using PCR in pid=256, pcr_period=0ms',
+                 '[mpegts @ 0x125e20e10] muxrate VBR, sdt every 500 ms, pat/pmt every 100 ms']
+        self.assertEqual(self.mapping([notes[0], *self.lines, *notes]), ((0, 0, 4), (1, 1, 8)))
+        for note in notes:
+            for lines in ([self.lines[0], note], [*self.lines, note, self.lines[0]], [*self.lines, note + ' x'],
+                          [self.lines[0], note, self.lines[1].replace('(copy)', '(aac -> aac)')]):
+                with self.subTest(lines=lines):
+                    self.assertEqual(self.mapping(lines), ())
+
     def test_copied_audio_compares_its_complete_rational_frame_timeline(self):
         for codec in ('aac', 'opus'):
             stream = {'index': 0, 'codec_type': 'audio', 'codec_name': codec, 'sample_fmt': 'fltp',
@@ -472,6 +483,171 @@ class PinnedOracle(unittest.TestCase):
                                 self.assertEqual(result[0], 'failed', result)
                         shifted = args[:-1] + ['-output_ts_offset', '1', 'OUTPUT']
                         self.assertEqual(self.copy_case(work, args, bindings, shifted)[0], 'failed')
+
+    def test_transport_stream_copies_are_verified_and_wrong_ones_fail(self):
+        rows = [json.loads(line) for line in (HERE / 'commands-v1/commands.jsonl').read_text().splitlines()]
+        commands = [r['args'] for r in rows if r['tool'] == 'ffmpeg' and r['args'][-3:] == ['-f', 'mpegts', 'OUTPUT']
+                    and r['args'].count('-i') == 1 and 'copy' in r['args'] and 'concat' not in r['args']]
+        self.assertEqual(len(commands), 3)
+        with tempfile.TemporaryDirectory() as tmp:
+            work = pathlib.Path(tmp)
+            bindings = self.copy_sources(work, 'libx264', 'aac')
+            for args in commands:
+                with self.subTest(args=args):
+                    result = self.copy_case(work, args, bindings)
+                    self.assertEqual(result[0], 'verified', result)
+            for stream in (0, 1):
+                args = ['-i', 'INPUT', '-i', 'INPUT2', '-map', f'1:{stream}', '-c', 'copy', '-f', 'mpegts', 'OUTPUT']
+                self.assertEqual(self.copy_case(work, args, bindings)[0], 'verified')
+                wrongs = [[wrong if a == f'1:{stream}' else a for a in args]
+                          for wrong in (f'0:{stream}', f'1:{stream + 2}')]
+                for wrong in [*wrongs, args[:-1] + ['-output_ts_offset', '1', 'OUTPUT']]:
+                    with self.subTest(wrong=wrong):
+                        self.assertEqual(self.copy_case(work, args, bindings, wrong)[0], 'failed')
+
+    def test_transport_streams_that_state_something_else_fail(self):
+        def field(packet):
+            return packet[3] & 32 and packet[4]
+
+        def pid(packet):
+            return (packet[1] & 31) << 8 | packet[2]
+
+        def each(change):
+            def edited(packets):
+                for packet in packets:
+                    change(packet)
+                return packets
+            return edited
+
+        def clock(change):
+            def changed(packet):
+                if field(packet) and packet[5] & 16:
+                    change(packet)
+            return each(changed)
+
+        def no_clock(packet):
+            packet[5] &= ~16
+            packet[6:12] = b'\xff' * 6
+
+        def other_hour(packet):
+            packet[6] ^= 0x40
+
+        def rare_clock(packets):
+            seen = 0
+            for packet in packets:
+                if field(packet) and packet[5] & 16:
+                    seen += 1
+                    if seen % 4 != 1:
+                        no_clock(packet)
+            return packets
+
+        def no_marks(packet):
+            if field(packet):
+                packet[5] &= ~64
+
+        def every_mark(packet):
+            if packet[1] & 64 and pid(packet) == 256 and field(packet):
+                packet[5] |= 64
+
+        def decode_times(packet):
+            at = 5 + packet[4] if packet[3] & 32 else 4
+            if packet[1] & 64 and pid(packet) == 256 and packet[at + 7] >> 6 == 3:
+                packet[at + 18] ^= 14
+
+        def program(change):
+            def changed(packet):
+                if pid(packet) != 0x1000:
+                    return
+                change(packet)
+                end = 8 + ((packet[6] & 15) << 8 | packet[7]) - 4
+                crc = 0xffffffff
+                for byte in packet[5:end]:
+                    crc ^= byte << 24
+                    for _ in range(8):
+                        crc = (crc << 1 ^ (0x04c11db7 if crc & 1 << 31 else 0)) & 0xffffffff
+                packet[end:end + 4] = crc.to_bytes(4, 'big')
+            return each(changed)
+
+        def language(packet):
+            at = packet.index(b'eng')
+            packet[at:at + 3] = b'kor'
+
+        def clock_pid(packet):
+            packet[13:15] = b'\xe1\x01'
+
+        def moved(first):
+            def reordered(packets):
+                sound = [p for p in packets if pid(p) == 257]
+                rest = [p for p in packets if pid(p) != 257]
+                at = next(i for i, p in enumerate(rest) if pid(p) == 256) + 1 if first else len(rest)
+                return rest[:at] + sound + rest[at:]
+            return reordered
+
+        def m2ts(packets):
+            return [bytes(4) + p for p in packets]
+
+        cases = {
+            'verified': [lambda packets: packets],
+            'transport clock': [clock(no_clock)],
+            'transport clock interval': [rare_clock],
+            'transport arrival': [clock(other_hour), moved(False), moved(True)],
+            'transport packets': [each(decode_times)],
+            'transport streams or tags': [program(language), program(clock_pid)],
+            'random access marks': [each(no_marks), each(every_mark)],
+        }
+        args = ['-i', 'INPUT', '-c', 'copy', '-f', 'mpegts', 'OUTPUT']
+        with tempfile.TemporaryDirectory() as tmp:
+            work = pathlib.Path(tmp)
+            source, right = work / 'source.mp4', work / 'right.ts'
+            for argv in (['-f', 'lavfi', '-i', 'testsrc2=s=64x64:r=25:d=3', '-f', 'lavfi', '-i',
+                          'sine=sample_rate=44100:duration=3', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '10',
+                          '-c:a', 'aac', '-metadata:s:a:0', 'language=eng', str(source)],
+                         ['-i', str(source), '-c', 'copy', str(right)]):
+                code, _, err = decoded_output.invoke([self.ffmpeg, '-nostdin', '-v', 'error', *argv], self.env)
+                self.assertEqual(code, 0, err)
+            data = right.read_bytes()
+
+            def judged(output):
+                with tempfile.TemporaryDirectory(dir=work) as case:
+                    directories = [pathlib.Path(case) / n for n in ('candidate', 'reference', 'scratch')]
+                    for directory in directories:
+                        directory.mkdir()
+                    (directories[0] / 'output.mp4').write_bytes(output)
+                    return current_ci.verify(args, {'INPUT': source}, *directories[:2], self.env, self.ffmpeg,
+                                             self.ffprobe, directories[2])
+
+            for reason, edits in cases.items():
+                for number, edit in enumerate(edits):
+                    packets = [bytearray(data[i:i + 188]) for i in range(0, len(data), 188)]
+                    with self.subTest(reason=reason, number=number):
+                        result = judged(b''.join(edit(packets)))
+                        self.assertEqual(result, ('verified', 'exact decoded output') if reason == 'verified'
+                                         else ('failed', reason))
+            for output in (m2ts([data[i:i + 188] for i in range(0, len(data), 188)]), source.read_bytes()):
+                self.assertEqual(judged(b''.join(output) if isinstance(output, list) else output)[0], 'failed')
+
+    def test_a_time_after_an_audio_gap_in_a_transport_stream_is_a_difference(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = pathlib.Path(tmp)
+            args = ['-i', 'INPUT', '-c', 'copy', '-f', 'mpegts', 'OUTPUT']
+            # With this payload size, a frame that fills a transport packet has a PES
+            # packet and so a time of its own, and all of these are large enough. By
+            # default 11 of them share one, so with these counts the last has its own
+            # time either way, which the duration of the stream needs. The audio starts
+            # later, because FFmpeg states no clock before the first video packet.
+            timed = args[:-1] + ['-pes_payload_size', '0', 'OUTPUT']
+            for gap, count, status in (('0', 23, ('verified', 'exact decoded output')),
+                                       ('between(t,0.1,0.17)', 21, ('failed', 'audio frame timing or count'))):
+                encoded, source = work / 'encoded.mp4', work / 'source.mp4'
+                for argv in (['-f', 'lavfi', '-i', 'color=c=red:s=16x16:r=25:d=1', '-f', 'lavfi', '-i',
+                              'anoisesrc=r=32000:d=2:s=1', '-af', f"aselect='not({gap})'", '-c:v', 'libx264',
+                              '-bf', '0', '-c:a', 'aac', '-b:a', '55k', str(encoded)],
+                             ['-i', str(encoded), '-itsoffset', '0.1', '-i', str(encoded), '-map', '0:v', '-map',
+                              '1:a', '-c', 'copy', '-frames:a', str(count), str(source)]):
+                    code, _, err = decoded_output.invoke([self.ffmpeg, '-nostdin', '-v', 'error', '-y', *argv], self.env)
+                    self.assertEqual(code, 0, err)
+                with self.subTest(gap=gap):
+                    self.assertEqual(self.copy_case(work, args, {'INPUT': source}, timed), status)
 
     def test_byte_different_audio_passes_but_one_wrong_sample_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
