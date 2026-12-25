@@ -34,8 +34,7 @@ def arm(p=0, b=0, cp=2, cb=2, a=0):
     return dict(BIN='knob', P=p, B=b, CP=cp, CB=cb, A=a)
 
 
-ARMS = {'base': arm(), 'b3p3': arm(300, 300, 0), 'b3p35': arm(350, 300, 0), 'b3p4': arm(400, 300, 0), 'b3p5': arm(500, 300, 0), 'b35p35': arm(350, 350, 0), 'b4p4': arm(400, 400, 0),
-        'b3p3a': arm(300, 300, 0, a=32), 'b3p2a64': arm(200, 300, 0, a=64)}
+ARMS = {n: dict(BIN='knob', FIX=v) for n, v in (('base', 8), ('now', 0), ('f64', 64), ('f66', 66), ('f128', 128), ('f130', 130))}
 CLIPS = os.environ.get('CLIPS', 'short').split()
 
 
