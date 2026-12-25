@@ -686,11 +686,13 @@ fn plan_and_write(
     for path in &command.more_inputs {
         std::fs::metadata(path).map_err(io)?;
     }
-    // A pipe can be read once, and the fallback has to read it.
-    if command.stored.is_none()
-        && std::iter::once(input.as_path())
-            .chain(command.more_inputs.iter().map(Path::new))
-            .any(|path| !path.is_file())
+    // A pipe can be read once, and the fallback has to read it. A concat list
+    // is read by now.
+    let media = (list.is_none() && command.stored.is_none()).then_some(input.as_path());
+    if media
+        .into_iter()
+        .chain(command.more_inputs.iter().map(Path::new))
+        .any(|path| !path.is_file())
     {
         return Err(Refusal::not_native("an input that is not a regular file").into());
     }
