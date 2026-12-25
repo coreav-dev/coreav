@@ -911,9 +911,10 @@ fn units_to_first_slice(data: &[u8]) -> Vec<&[u8]> {
     while let Some(start) = at {
         let kind = data.get(start).map(|b| b & 0x1F);
         if matches!(kind, Some(1 | 5)) {
-            // The slice header is all a reader of the picture needs.
+            // The header as far as its field flags, 27 bytes at most, is all a
+            // reader of the picture needs.
             let slice = data.get(start..).unwrap_or_default();
-            out.push(slice.get(..64).unwrap_or(slice));
+            out.push(slice.get(..48).unwrap_or(slice));
             break;
         }
         at = next(start);
@@ -937,32 +938,28 @@ pub struct Sets {
 }
 
 impl Sets {
-    /// Takes in the sets of `units`, and gives the sequence parameter set
-    /// that the slice among them names.
-    fn take(&mut self, units: &[&[u8]]) -> Option<Sps> {
-        for nal in units {
-            match nal_type(nal) {
-                Some(7) => {
-                    if let (Some(id @ 0..=31), Some(sps)) =
-                        (nth_ue(nal, 24, 0), h264_sps(&rbsp(nal)))
-                    {
-                        self.sequence.insert(id, sps);
-                    }
+    /// Takes in a parameter set, read as [`rbsp`] gives it.
+    fn take(&mut self, nal: &[u8]) {
+        match nal_type(nal) {
+            Some(7) => {
+                if let (Some(id @ 0..=31), Some(sps)) = (payload_ue(nal, 24, 0), h264_sps(nal)) {
+                    self.sequence.insert(id, sps);
                 }
-                Some(8) => {
-                    if let (Some(id @ 0..=255), Some(sps)) = (nth_ue(nal, 0, 0), nth_ue(nal, 0, 1))
-                    {
-                        self.picture.insert(id, sps);
-                    }
-                }
-                Some(1 | 5) => {
-                    let named = self.picture.get(&nth_ue(nal, 0, 2)?)?;
-                    return self.sequence.get(named).copied();
-                }
-                _ => {}
             }
+            Some(8) => {
+                let ids = payload_ue(nal, 0, 0).zip(payload_ue(nal, 0, 1));
+                if let Some((id @ 0..=255, sps)) = ids {
+                    self.picture.insert(id, sps);
+                }
+            }
+            _ => {}
         }
-        None
+    }
+
+    /// The sequence parameter set that a slice names, read the same way.
+    fn named(&self, slice: &[u8]) -> Option<Sps> {
+        let sps = self.picture.get(&payload_ue(slice, 0, 2)?)?;
+        self.sequence.get(sps).copied()
     }
 }
 
@@ -971,15 +968,22 @@ impl Sets {
 /// the picture names, when the stream has sent it.
 pub fn h264_picture(unit: &[u8], sets: &mut Sets, sps: &mut Sps) -> Option<Picture> {
     let units = units_to_first_slice(unit);
-    if let Some(named) = sets.take(&units) {
+    for nal in units
+        .iter()
+        .filter(|nal| matches!(nal_type(nal), Some(7 | 8)))
+    {
+        sets.take(&rbsp(nal));
+    }
+    let slice = units
+        .iter()
+        .find(|nal| matches!(nal_type(nal), Some(1 | 5)))
+        .map(|nal| rbsp(nal));
+    if let Some(named) = slice.as_ref().and_then(|slice| sets.named(slice)) {
         *sps = named;
     }
     let syntax = sps.slices;
     let (output_delay, pic_struct) = h264_pic_timing(units.iter().copied(), &syntax);
-    let slice = units
-        .iter()
-        .find(|nal| matches!(nal_type(nal), Some(1 | 5)))?;
-    let field = slice_field(slice, sps)?;
+    let (_, field) = field_flags(&slice?, sps)?;
     Some(Picture {
         field,
         pic_struct,
@@ -1118,8 +1122,12 @@ fn nal_type(nal: &[u8]) -> Option<u8> {
 /// The Exp-Golomb code number of a NAL unit's payload that follows `skip`
 /// bits and `before` others.
 fn nth_ue(nal: &[u8], skip: u32, before: usize) -> Option<u32> {
-    let payload = rbsp(nal);
-    let mut bits = Bits::new(payload.get(1..)?);
+    payload_ue(&rbsp(nal), skip, before)
+}
+
+/// [`nth_ue`] of a NAL unit without its emulation prevention bytes.
+fn payload_ue(nal: &[u8], skip: u32, before: usize) -> Option<u32> {
+    let mut bits = Bits::new(nal.get(1..)?);
     bits.skip(skip)?;
     for _ in 0..before {
         bits.ue()?;

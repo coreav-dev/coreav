@@ -2293,10 +2293,11 @@ on crafted files and the development set:
     otherwise the average, with terms of at most 60,000. The standard rates are
     the twelfths up to 30, the whole numbers up to 60, 80, 120, 240, and 12, 15,
     24, 30, 48 and 60 times 1000/1001.
-  - Measured on streams crafted with 700 clocks, on 5,000 that switch between
+  - Measured on streams crafted with 700 clocks, on 7,000 that switch between
     two or three of them, of which 839 last over five seconds, and on 1,000 with
-    clocks around 1,000 frames a second: all agree. Of 1,477 that also mix
-    frames, fields and repeated pictures, 1,438 do. In the others `ffprobe`
+    clocks around 1,000 frames a second: all agree but one, whose average is
+    within a millionth of one standard rate while its last clock is another. Of
+    1,477 that also mix frames, fields and repeated pictures, 1,438 do. In the others `ffprobe`
     counts another number of ticks, most often where fields follow frames; that
     rule was not found.
 - Where that leaves no picture, `avg_frame_rate` is the `r_frame_rate` if four
