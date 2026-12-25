@@ -218,6 +218,8 @@ impl Frame {
         }) {
             refs.prev_segment_ids = saved.segment_ids.clone();
         }
+        #[cfg(test)]
+        tests::assert_previous_segment_ids(header, sources, &refs.prev_segment_ids)?;
         Ok(Frame {
             blocks: FrameBlocks::new(
                 header,
@@ -1236,6 +1238,28 @@ mod tests {
             previous(row, col)
         });
         ids.collect()
+    }
+
+    /// `load_previous_segment_ids( )` (7.21): the ids the primary reference
+    /// frame saved, when it has the frame's size and segmentation is on.
+    pub(super) fn assert_previous_segment_ids(
+        header: &FrameHeader,
+        sources: &Sources,
+        loaded: &[u8],
+    ) -> Result<()> {
+        let (rows, cols) = (header.size.mi_rows, header.size.mi_cols);
+        let zeros = vec![0; rows as usize * cols as usize];
+        let ids = match &sources.primary {
+            Some(p) if (p.slot.mi_rows, p.slot.mi_cols) == (rows, cols) => {
+                p.stored.saved()?.segment_ids.clone()
+            }
+            _ => Vec::new(),
+        };
+        if header.segmentation.enabled {
+            let ids = if ids.is_empty() { &zeros } else { &ids };
+            assert_segment_ids(loaded, ids);
+        }
+        Ok(())
     }
 
     /// `saved` stands for `ids` when it is equal or, for zeros, empty.
