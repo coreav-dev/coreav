@@ -173,17 +173,29 @@ impl Lowres {
         Ok(best)
     }
 
+    /// The macroblock at `at` in raster order and the block of `reference` at
+    /// its vector.
+    fn pair<'a>(
+        &'a self,
+        reference: &'a Self,
+        at: usize,
+        (mx, my): (i32, i32),
+    ) -> Result<(&'a [u8; 16], &'a [u8; 16])> {
+        let columns = (self.width / 4).max(1);
+        let x = i32::try_from(at % columns * 4).map_err(|_| Error::Internal)?;
+        let y = i32::try_from(at / columns * 4).map_err(|_| Error::Internal)?;
+        let block = self.block(x, y).ok_or(Error::Internal)?;
+        let other = reference.block(x + mx, y + my).ok_or(Error::Internal)?;
+        Ok((block, other))
+    }
+
     /// Sums over macroblocks of quarter-resolution SADs: of predicting each
     /// from `reference` by its vector in `vectors`, or from its mean where
     /// that costs less, and of predicting each from its mean.
     pub(crate) fn costs(&self, reference: &Self, vectors: &[(i32, i32)]) -> Result<(u64, u64)> {
         let (mut inter, mut intra) = (0u64, 0u64);
-        for (at, (mx, my)) in vectors.iter().enumerate() {
-            let columns = (self.width / 4).max(1);
-            let x = i32::try_from(at % columns * 4).map_err(|_| Error::Internal)?;
-            let y = i32::try_from(at / columns * 4).map_err(|_| Error::Internal)?;
-            let block = self.block(x, y).ok_or(Error::Internal)?;
-            let other = reference.block(x + mx, y + my).ok_or(Error::Internal)?;
+        for (at, vector) in vectors.iter().enumerate() {
+            let (block, other) = self.pair(reference, at, *vector)?;
             let sum: u32 = block.iter().map(|&s| u32::from(s)).sum();
             let flat = sad(block, &[((sum + 8) / 16) as u8; 16]);
             inter += u64::from(sad(block, other).min(flat));
@@ -195,6 +207,23 @@ impl Lowres {
     /// The quarter-resolution macroblock columns and rows.
     pub(crate) fn macroblocks(&self) -> (usize, usize) {
         (self.width / 4, self.height / 4)
+    }
+
+    /// Whether the mean luma of the macroblocks differs by at least half a
+    /// level from that of the blocks of `reference` at `vectors`, as in a
+    /// fade but not where the picture only moves.
+    pub(crate) fn brightness_changes(
+        &self,
+        reference: &Self,
+        vectors: &[(i32, i32)],
+    ) -> Result<bool> {
+        let sum = |block: &[u8; 16]| block.iter().map(|&s| i64::from(s)).sum::<i64>();
+        let mut change = 0i64;
+        for (at, vector) in vectors.iter().enumerate() {
+            let (block, other) = self.pair(reference, at, *vector)?;
+            change += sum(block) - sum(other);
+        }
+        Ok(change.unsigned_abs() >= vectors.len() as u64 * 8)
     }
 
     pub(crate) fn duplicate(&self) -> Result<Self> {
@@ -316,6 +345,31 @@ mod tests {
             height: height / 4,
         };
         (lowres, means)
+    }
+
+    #[test]
+    fn brightness_changes_from_half_a_level_after_motion() {
+        let (width, height) = (160, 64);
+        let picture = |brighter: usize| {
+            lowres(width, height, move |x, y| {
+                100 + u8::from(y / 4 * (width / 4) + x / 4 < brighter)
+            })
+            .0
+        };
+        let half = width * height / 32;
+        let still = vec![(0, 0); width * height / 256];
+        for (brighter, changes) in [(0, false), (half - 1, false), (half, true)] {
+            let (base, other) = (picture(0), picture(brighter));
+            for (a, b) in [(&base, &other), (&other, &base)] {
+                assert_eq!(a.brightness_changes(b, &still), Ok(changes));
+            }
+        }
+        let ramp = |shift: usize| lowres(width, height, move |x, _| (40 + x + shift) as u8).0;
+        let (base, moved) = (ramp(0), ramp(4));
+        let mut vectors = Vec::new();
+        moved.search(&base, &mut vectors).unwrap();
+        assert_eq!(moved.brightness_changes(&base, &vectors), Ok(false));
+        assert_eq!(moved.brightness_changes(&base, &still), Ok(true));
     }
 
     #[test]
