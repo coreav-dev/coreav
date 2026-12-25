@@ -34,7 +34,7 @@ def arm(p=0, b=0, cp=2, cb=2, a=0):
     return dict(BIN='knob', P=p, B=b, CP=cp, CB=cb, A=a)
 
 
-ARMS = {n: dict(BIN='knob', K=128, A=400, D=50, I=i) for n, i in dict(base=0, i0=1, i1=2, i2=3).items()}
+ARMS = dict(base=dict(BIN='rates'), flash=dict(BIN='flash'))
 CLIPS = os.environ.get('CLIPS', 'short').split()
 
 
