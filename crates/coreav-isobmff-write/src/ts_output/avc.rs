@@ -46,15 +46,16 @@ impl<'a> Converter<'a> {
         })
     }
 
-    /// Gives whether decoding can start at the sample: with an IDR picture, or
-    /// at a recovery point (ITU-T H.264 D.2.8).
+    /// Writes `sample` to `out`. One that `starts` a segment always gets the
+    /// parameter sets, which FFmpeg writes only for some.
     pub(super) fn convert(
         &mut self,
         sample: &[u8],
+        starts: bool,
         out: &mut Vec<u8>,
-    ) -> Result<bool, ExtractError> {
+    ) -> Result<(), ExtractError> {
         out.clear();
-        let (mut buffering, mut idr, mut recovers) = (false, false, false);
+        let (mut buffering, mut idr) = (false, false);
         let (mut delimited, mut own_sets, mut coded) = (false, (0, 0), false);
         for nal in self.nals(sample) {
             let nal = nal?;
@@ -63,10 +64,7 @@ impl<'a> Converter<'a> {
                 6 if buffering_period_follows(nal) => {
                     return Err(unsupported("this order of H.264 SEI into MPEG-TS"));
                 }
-                6 => {
-                    buffering |= nal.get(1) == Some(&0);
-                    recovers |= nal.get(1) == Some(&6);
-                }
+                6 => buffering |= nal.get(1) == Some(&0),
                 7 if nal == self.sps => own_sets.0 += 1,
                 8 if nal == self.pps => own_sets.1 += 1,
                 9 => delimited = true,
@@ -84,7 +82,12 @@ impl<'a> Converter<'a> {
         let mut leads = self.encoded && idr;
         let again = buffering && self.after_idr && !leads;
         let mut sets_due = own_sets == (0, 0) && !again;
-        let mut sets_in_front = own_sets == (0, 0) && again && idr && self.repeats_sets;
+        let front = if again {
+            starts || idr && self.repeats_sets
+        } else {
+            starts && !idr && !buffering
+        };
+        let mut sets_in_front = own_sets == (0, 0) && front;
         let mut first = true;
         for nal in self.nals(sample) {
             let nal = nal?;
@@ -106,7 +109,7 @@ impl<'a> Converter<'a> {
             first = false;
         }
         self.after_idr = idr;
-        Ok(idr || recovers)
+        Ok(())
     }
 
     fn nals<'s>(

@@ -23,7 +23,7 @@ fn sample(units: &[&[u8]]) -> Vec<u8> {
 fn converted(units: &[&[u8]]) -> Result<Vec<u8>, ExtractError> {
     let record = record();
     let mut out = Vec::new();
-    avc::Converter::read(&record, false, false)?.convert(&sample(units), &mut out)?;
+    avc::Converter::read(&record, false, false)?.convert(&sample(units), false, &mut out)?;
     Ok(out)
 }
 
@@ -98,19 +98,40 @@ fn parameter_sets_repeat_as_ffmpeg_repeats_them() {
         let mut converter = avc::Converter::read(&record, repeats, false).unwrap();
         let written = samples.map(|units| {
             let mut out = Vec::new();
-            converter.convert(&sample(units), &mut out).unwrap();
+            converter.convert(&sample(units), false, &mut out).unwrap();
             out.windows(SPS.len()).any(|bytes| bytes == SPS)
         });
         assert_eq!(written, expected, "{repeats}");
-        converter.convert(&sample(&[idr]), &mut Vec::new()).unwrap();
+        converter
+            .convert(&sample(&[idr]), false, &mut Vec::new())
+            .unwrap();
         let mut out = Vec::new();
         let units = [&[9, 0xf0][..], buffering, idr];
-        converter.convert(&sample(&units), &mut out).unwrap();
+        converter.convert(&sample(&units), false, &mut out).unwrap();
         let sets = [(true, SPS), (true, PPS)];
         let expected = [
             &[(true, units[0])][..],
             if repeats { &sets } else { &[] },
             &[(repeats, buffering), (false, idr)],
+        ];
+        assert_eq!(out, stream(&expected.concat()), "{repeats}");
+        // A sample that starts a segment has them whatever came before.
+        converter.convert(&sample(&units), true, &mut out).unwrap();
+        let expected = [
+            &[(true, units[0])][..],
+            &sets,
+            &[(true, buffering), (false, idr)],
+        ];
+        assert_eq!(out, stream(&expected.concat()), "{repeats}");
+        let recovery = &[6, 6, 1, 0x84, 0x80][..];
+        let intra = &[0x41, 0x88][..];
+        converter
+            .convert(&sample(&[recovery, intra]), true, &mut out)
+            .unwrap();
+        let expected = [
+            &[(true, units[0])][..],
+            &sets,
+            &[(true, recovery), (false, intra)],
         ];
         assert_eq!(out, stream(&expected.concat()), "{repeats}");
     }
@@ -139,7 +160,7 @@ fn samples_that_ffmpeg_may_write_in_another_way_are_refused() {
     let record = record();
     let mut converter = avc::Converter::read(&record, false, false).unwrap();
     for damaged in [&[0, 0, 0, 3, 0x41, 1][..], &[0, 0, 0, 0], &[0, 0, 0]] {
-        assert!(converter.convert(damaged, &mut Vec::new()).is_err());
+        assert!(converter.convert(damaged, false, &mut Vec::new()).is_err());
     }
     assert!(avc::Converter::read(&record[..8], false, false).is_err());
 }
