@@ -73,7 +73,7 @@ All accounting goes through the owner's sample size instead of `size_of::<u16>()
 
 The scheduler decodes a picture row by row, and so lets others overlap with it, only when the extra rows fit an allowance. The rows hold block state as well as samples, and that part does not shrink. Halving the allowance for 8-bit video would therefore refuse pictures that are decoded in rows today, for example some below 480 lines with 64x64 tree blocks. `row_allowance` counts the samples of the rows in 16 bits for both types, so the choice does not depend on the bit depth.
 
-The tag of `Planes` adds 8 bytes to `Frame` and to `RetainedPicture`. A finished picture never grows its block state, so `RetainedPicture` holds it as a boxed slice, which takes 8 bytes back. Removing `Scratch::output` takes 24 bytes from `Frame` and 2048 bytes from its heap. The fixed allowance of a decoder session falls from 634,224 to 634,208 bytes. The reported peak may not grow at either depth. Both are compared with the base commit.
+The tag of `Planes` adds 8 bytes to `Frame` and to `RetainedPicture`. A finished picture never grows its block state, so `RetainedPicture` holds it as a boxed slice, which takes 8 bytes back. Removing `Scratch::output` takes 24 bytes from `Frame` and 2048 bytes from its heap. The fixed allowance of a decoder session falls from 633,616 to 633,600 bytes. The reported peak may not grow at either depth. Both are compared with the base commit.
 
 Memory limits keep their meaning. An 8-bit stream that failed at a tight limit can now succeed, and a limit can now allow more overlap between pictures. Neither changes the decoded samples.
 
