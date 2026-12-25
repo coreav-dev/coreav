@@ -75,19 +75,97 @@ pub(crate) fn rbsp(nal: &[u8], limits: &Limits) -> Result<Vec<u8>> {
     result
         .try_reserve_exact(payload.len())
         .map_err(|_| Error::Limit("rbsp_allocation"))?;
-    for byte in Unescape::new(payload) {
-        if let Some(byte) = byte? {
-            result.push(byte);
-        }
+    let mut escapes = Escapes::new(payload);
+    let mut from = 0;
+    while let Some(escape) = escapes.next_before(payload.len())? {
+        result.extend_from_slice(payload.get(from..escape).unwrap_or_default());
+        from = escape + 1;
     }
+    result.extend_from_slice(payload.get(from..).unwrap_or_default());
     Ok(result)
 }
 
+/// The first position from `from` whose byte and the next are both zero.
+fn zero_pair(data: &[u8], mut from: usize) -> Option<usize> {
+    const STEP: usize = 16;
+    loop {
+        while let Some(chunk) = data.get(from..).and_then(|rest| rest.first_chunk::<STEP>()) {
+            if chunk.iter().fold(false, |zero, &byte| zero | (byte == 0)) {
+                break;
+            }
+            from += STEP;
+        }
+        let rest = data.get(from..)?;
+        let rest = rest.get(..(STEP + 1).min(rest.len()))?;
+        if let Some(at) = rest.windows(2).position(|pair| *pair == [0, 0]) {
+            return Some(from + at);
+        }
+        if rest.len() <= STEP {
+            return None;
+        }
+        from += STEP;
+    }
+}
+
+/// Finds the emulation prevention bytes of H.265 clause 7.3.1.1 in a NAL unit payload.
+pub(crate) struct Escapes<'a> {
+    payload: &'a [u8],
+    from: usize,
+    found: usize,
+}
+
+impl<'a> Escapes<'a> {
+    pub(crate) fn new(payload: &'a [u8]) -> Self {
+        Self {
+            payload,
+            from: 0,
+            found: 0,
+        }
+    }
+
+    /// The next one before `limit`, or an error if the payload breaks the rule before `limit`.
+    fn next_before(&mut self, limit: usize) -> Result<Option<usize>> {
+        let limit = limit.min(self.payload.len());
+        let searched = self.payload.get(..limit).unwrap_or_default();
+        while let Some(pair) = zero_pair(searched, self.from) {
+            let at = pair + 2;
+            let Some(&byte) = searched.get(at) else {
+                self.from = pair;
+                return Ok(None);
+            };
+            self.from = at + 1;
+            match byte {
+                0..3 => return Err(Error::InvalidData("unescaped_start_code")),
+                3 if self.payload.get(at + 1).is_some_and(|&next| next > 3) => {
+                    return Err(Error::InvalidData("emulation_prevention"));
+                }
+                3 => {
+                    self.found += 1;
+                    return Ok(Some(at));
+                }
+                _ => {}
+            }
+        }
+        self.from = self.from.max(limit.saturating_sub(1));
+        Ok(None)
+    }
+
+    /// How many bytes the first `raw` payload bytes hold without the emulation prevention bytes.
+    /// `raw` must not decrease from call to call.
+    pub(crate) fn unescaped(&mut self, raw: usize) -> Result<usize> {
+        while self.next_before(raw)?.is_some() {}
+        Ok(raw - self.found)
+    }
+}
+
+/// The byte-by-byte reference for `Escapes`.
+#[cfg(test)]
 pub(crate) struct Unescape<'a> {
     bytes: core::slice::Iter<'a, u8>,
     zeros: u8,
 }
 
+#[cfg(test)]
 impl<'a> Unescape<'a> {
     pub(crate) fn new(payload: &'a [u8]) -> Self {
         Self {
@@ -97,6 +175,7 @@ impl<'a> Unescape<'a> {
     }
 }
 
+#[cfg(test)]
 impl Iterator for Unescape<'_> {
     type Item = Result<Option<u8>>;
 
@@ -140,14 +219,19 @@ impl<'a> AnnexB<'a> {
 }
 
 fn start_code(data: &[u8]) -> Option<(usize, usize)> {
-    let mut zeros = 0;
-    for (pos, &byte) in data.iter().enumerate() {
-        if byte == 1 && zeros >= 2 {
-            return Some((pos - zeros, pos + 1));
+    let mut from = 0;
+    loop {
+        let begin = zero_pair(data, from)?;
+        let zeros = data
+            .get(begin..)?
+            .iter()
+            .take_while(|&&byte| byte == 0)
+            .count();
+        from = begin + zeros;
+        if *data.get(from)? == 1 {
+            return Some((begin, from + 1));
         }
-        zeros = if byte == 0 { zeros + 1 } else { 0 };
     }
-    None
 }
 
 impl<'a> Iterator for AnnexB<'a> {
@@ -248,9 +332,59 @@ impl<'a> Iterator for LengthPrefixed<'a> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::Unescape;
-    use crate::Result;
+pub(crate) mod tests {
+    use super::{Unescape, rbsp, start_code};
+    use crate::{Limits, Result};
+
+    /// Bytes in which zeros and the values around them are common.
+    pub(crate) fn zero_heavy(state: &mut u64, length: usize) -> Vec<u8> {
+        let mut below = |limit: u64| {
+            *state ^= *state << 13;
+            *state ^= *state >> 7;
+            *state ^= *state << 17;
+            *state % limit
+        };
+        let zeros = [2, 4, 20][below(3) as usize];
+        (0..length)
+            .map(|_| match below(zeros) {
+                0 => 0,
+                1 => below(5) as u8,
+                _ => below(256) as u8,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn scanning_in_groups_matches_scanning_byte_by_byte() {
+        let mut state = 0x9e37_79b9_7f4a_7c15;
+        let (mut accepted, mut escaped, mut codes) = (0, 0, 0);
+        for case in 0..200_000 {
+            let data = zero_heavy(&mut state, case % 70);
+            let mut nal = vec![2, 1];
+            nal.extend_from_slice(&data);
+            let expected: Result<Vec<_>> = Unescape::new(&data).collect();
+            let expected: Result<Vec<u8>> =
+                expected.map(|bytes| bytes.into_iter().flatten().collect());
+            assert_eq!(rbsp(&nal, &Limits::default()), expected, "{data:?}");
+            if let Ok(bytes) = expected {
+                accepted += 1;
+                escaped += usize::from(bytes.len() < data.len());
+            }
+            let mut zeros = 0;
+            let code = data.iter().position(|&byte| {
+                let found = byte == 1 && zeros >= 2;
+                zeros = if byte == 0 { zeros + 1 } else { 0 };
+                found
+            });
+            let expected = code.map(|at| {
+                let before = data[..at].iter().rev();
+                (at - before.take_while(|&&byte| byte == 0).count(), at + 1)
+            });
+            assert_eq!(start_code(&data), expected, "{data:?}");
+            codes += usize::from(expected.is_some());
+        }
+        assert!(accepted > 20_000 && escaped > 1000 && codes > 1000);
+    }
 
     #[test]
     fn unescape_yields_one_event_per_payload_byte() {
