@@ -412,17 +412,29 @@ class NativeCli(unittest.TestCase):
         def el(kind, body):
             return bytes.fromhex(kind) + (len(body) | 1 << 56).to_bytes(8, 'big') + body
 
-        def copy(tags=b'', title=b'', name=b'', *, payload=b'packet', language=b'und', cue=0):
+        def copy(tags=b'', title=b'', name=b'', *, payload=b'packet', language=b'und', cue=0, seek=0, order=1):
             info = el('1549a966', el('2ad7b1', b'\x0f\x42\x40') + title)
             tracks = el('1654ae6b', el('ae', el('d7', b'\1') + name + el('22b59c', language)))
             cluster = el('1f43b675', el('e7', b'\0') + el('a3', payload))
-            before = len(el('114d9b74', bytes(8)) + info + tracks + tags) + len(el('1c53bb6b', el('bb', el(
-                'b3', b'\0') + el('b7', el('f7', b'\1') + el('f1', bytes(8))))))
-            position = (before + cue).to_bytes(8, 'big')
-            cues = el('1c53bb6b', el('bb', el('b3', b'\0') + el('b7', el('f7', b'\1') + el('f1', position))))
-            seek = el('114d9b74', before.to_bytes(8, 'big'))
+
+            def cues(position):
+                return el('1c53bb6b', el('bb', el('b3', b'\0') + el('b7', el('f7', b'\1') + el(
+                    'f1', position.to_bytes(8, 'big')))))
+
+            def head(*positions):
+                return el('114d9b74', b''.join(
+                    el('4dbb', el('53ab', bytes.fromhex(kind)) + el('53ac', position.to_bytes(8, 'big')))
+                    for kind, position in positions))
+
+            kinds = ['1549a966', '1654ae6b', *(['1254c367'] if tags else []), '1c53bb6b'][::order]
+            parts = {'1549a966': info, '1654ae6b': tracks, '1254c367': tags, '1c53bb6b': cues(0)}
+            at, positions = len(head(*((kind, 0) for kind in kinds))), {}
+            for kind, part in parts.items():
+                positions[kind] = at
+                at += len(part)
+            seeks = head(*((kind, positions[kind] + (seek if kind == '1549a966' else 0)) for kind in kinds))
             return el('1a45dfa3', el('4282', b'matroska')) + el(
-                '18538067', seek + info + tracks + tags + cues + cluster)
+                '18538067', seeks + info + tracks + tags + cues(at + cue) + cluster)
 
         tagged = copy(el('1254c367', b'tags'), el('7ba9', b'Title'), el('536e', b'Name'))
         with tempfile.TemporaryDirectory() as directory:
@@ -441,11 +453,15 @@ class NativeCli(unittest.TestCase):
                     cli.unchanged_outputs(args, root, root / 'source.mp4', None, None, commands=list(commands))
 
             compare(tagged)
-            for changed in (copy(payload=b'pocket'), copy(language=b'eng'), copy(el('1254c367', b't'), payload=b'p')):
+            for changed in (copy(payload=b'pocket'), copy(language=b'eng'), copy(el('1254c367', b't'), payload=b'p'),
+                            copy(order=-1)):
                 with self.assertRaisesRegex(ValueError, 'mkv/default-copy/unselected/elements without tags differs'):
                     compare(changed)
-            with self.assertRaisesRegex(ValueError, 'Cues: position of no cluster'):
+            with self.assertRaisesRegex(ValueError, 'Cues: position of another element'):
                 compare(copy(el('1254c367', b'tags'), cue=1))
+            for moved in (1, len(el('1549a966', el('2ad7b1', bytes(3))))):
+                with self.assertRaisesRegex(ValueError, 'SeekHead: position of another element'):
+                    compare(copy(seek=moved))
             with self.assertRaisesRegex(ValueError, 'mkv/external/unselected/whole bytes differs'):
                 compare(tagged, [('external', ['-c:v', 'libx264'])])
 

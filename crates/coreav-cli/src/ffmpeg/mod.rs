@@ -47,6 +47,7 @@ use crate::split::Pattern;
 use crate::strict_safe::StrictSafe;
 use args::{AviAudio, Codec, Command, Demuxer, MapMetadata, Muxer, Overwrite, Spec, Stage};
 use coreav_isobmff::{FileSource, Limits, Rational};
+use coreav_isobmff_write::mkv_output::SourceTags;
 use coreav_isobmff_write::{
     AudioChoice, AudioClipOptions, ClipOptions, HeaderMetadata, InputStream, JoinAudio,
     JoinOptions, MatroskaRemuxOptions, OnUnsupported, Placement, RemuxInputsOptions, RemuxOptions,
@@ -153,7 +154,7 @@ pub enum Job {
         /// Matroska source rather than ISO media.
         matroska: bool,
         /// The source's tags.
-        tags: coreav_isobmff_write::mkv_output::SourceTags,
+        tags: SourceTags,
     },
     /// The whole input, these streams (`coreav_isobmff::Track::stream_index`), as MP4.
     Remux {
@@ -726,12 +727,19 @@ fn plan_and_write(
     let size = coreav_isobmff::Source::len(&mut file).map_err(WriteFailure::from)?;
     let name = probed.display().to_string();
     let mut probed = crate::ffprobe::probe(&mut file, size, &name, force).map(|p| p.report);
+    // The tags of a copy. A long tag can hide the one that a map selects by.
+    let mut long_tags = None;
     if command.more_inputs.is_empty() && needs_large_tags(&command, &probed) {
         let large = crate::ffprobe::probe_limited(&mut file, size, &name, force, &large_tags());
-        if let Ok(large) = large
-            && (probed.is_ok() || encodes_audio_alone(&command, &large.report))
-        {
-            probed = Ok(large.report);
+        if let Ok(large) = large.map(|large| large.report) {
+            if probed
+                .as_ref()
+                .is_ok_and(|report| copies_to_matroska(&command, report))
+            {
+                long_tags = Some(large);
+            } else if encodes_audio_alone(&command, &large) {
+                probed = Ok(large);
+            }
         }
     }
     let report = probed.map_err(probe_failure)?;
@@ -771,7 +779,7 @@ fn plan_and_write(
     let Some(report) = reports.first() else {
         return Err(Refusal::not_native("a command without an input").into());
     };
-    let (mut job, corrected) = plan_admitted(std::slice::from_ref(report), |reports| {
+    let (mut job, mut corrected) = plan_admitted(std::slice::from_ref(report), |reports| {
         let report = reports.first().unwrap_or(report);
         plan(&command, report, list.clone())
     })?;
@@ -787,6 +795,13 @@ fn plan_and_write(
         job.pace = Some(time.ok_or_else(|| {
             Refusal::not_native("-re with a stream whose packets state no decode time")
         })?);
+    }
+    if let Some(long) = &long_tags {
+        for job in std::iter::once(&mut job).chain(&mut corrected) {
+            if let Job::MatroskaOutput { tags, .. } = job {
+                *tags = source_tags(long);
+            }
+        }
     }
     #[cfg(feature = "native-h264-encoder")]
     if native.is_some() && !matches!(job, Job::Transcode(_)) {
@@ -887,6 +902,13 @@ fn encodes_audio_alone(command: &Command, report: &Report) -> bool {
 fn copies_to_matroska(command: &Command, report: &Report) -> bool {
     command.muxer.matroska().is_some()
         && every_codec(command, report, |codec| matches!(codec, Some(Codec::Copy)))
+}
+
+fn source_tags(report: &Report) -> SourceTags {
+    SourceTags {
+        file: report.format_tags.clone(),
+        streams: report.streams.iter().map(|s| s.tags.clone()).collect(),
+    }
 }
 
 fn every_codec(command: &Command, report: &Report, is: fn(&Option<Codec>) -> bool) -> bool {
@@ -1308,14 +1330,8 @@ pub fn plan(
                 "seeking or trimming into Matroska output",
             ));
         }
-        let tracks = selected
-            .iter()
-            .map(|&index| report.streams.get(index).map(|s| s.tags.clone()));
         return Ok(Job::MatroskaOutput {
-            tags: coreav_isobmff_write::mkv_output::SourceTags {
-                file: report.format_tags.clone(),
-                tracks: tracks.map(Option::unwrap_or_default).collect(),
-            },
+            tags: source_tags(report),
             streams: selected,
             matroska: container == Container::Matroska,
         });

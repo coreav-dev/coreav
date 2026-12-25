@@ -1221,7 +1221,8 @@ them.
   that ends the second read, the first one's report is used, without the long
   tags.
 - Past the limit, Ogg and MP3 output and a Matroska copy leave the tag out, and
-  an encode to WebM or Matroska is refused.
+  an encode to WebM or Matroska is refused. For a copy the limit counts what the
+  output holds: see [mkv-write.md](mkv-write.md).
 - The Matroska reader cannot leave out a title. A command that cannot read one
   is refused: past the limit for these four outputs, over 1 MiB for the others.
 

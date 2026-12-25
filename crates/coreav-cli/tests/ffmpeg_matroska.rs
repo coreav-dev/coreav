@@ -285,7 +285,7 @@ fn a_copy_to_matroska_keeps_the_source_tags_as_the_oracle_does() {
     let metadata = dir.join("tags.txt");
     std::fs::write(
         &metadata,
-        format!(";FFMETADATA1\ntitle=Name\nartist=A\ncomment-ger=C\ntrack=3/7\nlyrics={lyrics}\n"),
+        format!(";FFMETADATA1\ntitle=Name\nartist=A\ncomment-deu=C\ntoken-xyz=X\ntrack=3/7\nlyrics={lyrics}\n"),
     )
     .unwrap();
     for source in ["mp4", "mkv", "mov"] {
@@ -323,6 +323,44 @@ fn a_copy_to_matroska_keeps_the_source_tags_as_the_oracle_does() {
             assert_eq!(long, source != "mov", "{source} {name}");
         }
     }
+}
+
+/// The long tag makes the source be read again, where the tag named
+/// `LANGUAGE` hides the track's own.
+#[test]
+fn a_map_selects_by_the_tags_that_a_long_one_leaves() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        return;
+    };
+    let dir = scratch("map-language");
+    let head = b"OpusHead\x01\x01\x38\x01\x80\xbb\0\0\0\0\0";
+    let track = [
+        mkv::el(0x63A2, head),
+        mkv::uint(0x56AA, 6_500_000),
+        mkv::uint(0x56BB, 80_000_000),
+        mkv::string(0x22_B59C, "kor"),
+    ];
+    let long = "x".repeat(3 << 19);
+    let simple = [("LANGUAGE", "eng"), ("COMMENT", &long)].map(|(name, value)| {
+        let tag = [mkv::string(0x45A3, name), mkv::string(0x4487, value)];
+        mkv::el(0x67C8, &mkv::cat(&tag))
+    });
+    let targets = mkv::el(0x63C0, &mkv::uint(0x63C5, 1_000));
+    let tag = mkv::cat(&[targets, mkv::cat(&simple)]);
+    let input = dir.join("in.webm");
+    let entry = mkv::audio_track(1, "A_OPUS", 48_000.0, 1, &mkv::cat(&track));
+    let children = [
+        mkv::info(None),
+        mkv::el(mkv::TRACKS, &entry),
+        mkv::el(0x1254_C367, &mkv::el(0x7373, &tag)),
+        mkv::cluster(0, &[mkv::simple_block(1, 0, true, &[0xFC, 1, 2])]),
+    ];
+    std::fs::write(&input, mkv::file("webm", &children)).unwrap();
+    let output = dir.join("out.webm");
+    let args = ["-map", "0:m:language:kor", "-c", "copy"];
+    success(core(&input, &output, &args, &ffmpeg, true));
+    let kept = tags(&ffprobe, &output);
+    assert_eq!(kept[1]["COMMENT"], long.as_str());
 }
 
 #[test]

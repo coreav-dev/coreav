@@ -31,13 +31,15 @@ pub struct OutputOptions {
     pub tags: Option<SourceTags>,
 }
 
-/// Tags of a source, each a name and its text. The caller bounds them.
+/// Tags of a source, each a name and its text. An output holds what fits
+/// beside its other metadata in the writer's `max_retained_bytes`: first the
+/// tags of up to 1 MiB, then the longer ones.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SourceTags {
     /// Those of the file.
     pub file: Vec<(String, String)>,
-    /// Those of each output track, in output order.
-    pub tracks: Vec<Vec<(String, String)>>,
+    /// Those of each source stream, by its position.
+    pub streams: Vec<Vec<(String, String)>>,
 }
 
 /// Explicit constant cadence for one replaced AVC video stream.
@@ -422,12 +424,13 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
             replaced: t.replaced,
         })
         .collect();
+    let sources: Vec<_> = tracks.iter().map(|t| t.index).collect();
     let (mut headers, prefixes): (Vec<_>, Vec<_>) =
         tracks.into_iter().map(|t| (t.header, t.prefix)).unzip();
     let packets: Vec<_> = stored.iter().map(|s| s.packet).collect();
     let metadata = options.tags.as_ref().map_or_else(
         || Ok(Metadata::default()),
-        |tags| describe(tags, &mut headers, &packets),
+        |tags| describe(tags, &sources, &mut headers, &packets, mkv_limits),
     )?;
     let plan = coreav_mkv::write::plan_with_metadata(
         &headers,
@@ -487,9 +490,22 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
 /// known, a source's `DURATION` stays.
 fn describe(
     tags: &SourceTags,
+    sources: &[usize],
     headers: &mut [Track],
     packets: &[Packet],
+    limits: &coreav_mkv::Limits,
 ) -> Result<Metadata, Error> {
+    let streams = sources
+        .iter()
+        .map(|&index| tags.streams.get(index).map_or(&[][..], Vec::as_slice));
+    let sections: Vec<_> = std::iter::once(&tags.file[..]).chain(streams).collect();
+    let used = headers.iter().map(|header| {
+        let private = header.private.len();
+        let name = header.name.as_ref().map_or(0, String::len);
+        (private + name) as u64 + TRACK_CHARGE
+    });
+    let left = limits.max_retained_bytes.saturating_sub(used.sum());
+    let mut kept = fitting(&sections, left).into_iter();
     let left_out = [
         "CREATION_TIME",
         "ENCODER",
@@ -497,7 +513,7 @@ fn describe(
         "ENCODING_TOOL",
         "STEREO_MODE",
     ];
-    let (title, mut out) = source_tags(None, &tags.file, &left_out);
+    let (title, mut out) = source_tags(None, kept.next().unwrap_or_default(), &left_out);
     let mut lasts = vec![None; headers.len()];
     let mut ends = vec![0; headers.len()];
     for packet in packets {
@@ -510,8 +526,8 @@ fn describe(
         let end = ends.get_mut(track).ok_or_else(overflow)?;
         *end = (i128::from(packet.pts_ns) + i128::from(delay) + shown).max(*end);
     }
-    for (index, header) in headers.iter_mut().enumerate() {
-        let source = tags.tracks.get(index).map_or(&[][..], Vec::as_slice);
+    let tracks = sections.iter().skip(1).zip(kept);
+    for (index, (header, (source, kept))) in headers.iter_mut().zip(tracks).enumerate() {
         let mut left_out = vec!["CREATION_TIME", "STEREO_MODE"];
         let mut duration = None;
         if let (Some(Some((_, Some(_)))), Some(end)) = (lasts.get(index), ends.get(index)) {
@@ -533,7 +549,7 @@ fn describe(
             // in the source's tags.
             Some(_) => {}
         }
-        let (name, tags) = source_tags(Some(index), source, &left_out);
+        let (name, tags) = source_tags(Some(index), kept, &left_out);
         header.name = name.or(header.name.take());
         out.extend(tags);
         out.extend(duration);
@@ -545,7 +561,57 @@ fn describe(
     })
 }
 
-/// `limits` with room for the titles and the tags, which the caller bounds.
+/// What a reader is taken to charge for one tag besides its text, and for a
+/// track besides its codec private data and name.
+const TAG_CHARGE: u64 = 128;
+const TRACK_CHARGE: u64 = 1_024;
+
+/// The tags of each section that fit in `left` bytes together: those of up to
+/// 1 MiB first, then the longer ones, each in order until one does not fit. A
+/// stream selected again repeats its tags, so a source within the reader's
+/// limits can go past them here.
+fn fitting<'a>(
+    sections: &[&'a [(String, String)]],
+    mut left: u64,
+) -> Vec<Vec<&'a (String, String)>> {
+    let size = |(key, value): &(String, String)| (key.len() + value.len()) as u64 + TAG_CHARGE;
+    let is_long = |tag: &(String, String)| size(tag) > 1 << 20;
+    let (mut short, mut long) = (0usize, 0usize);
+    for (class, count) in [(false, &mut short), (true, &mut long)] {
+        let mut tags = sections.iter().copied().flatten();
+        let all = tags.all(|tag| {
+            if is_long(tag) != class {
+                return true;
+            }
+            let Some(rest) = left.checked_sub(size(tag)) else {
+                return false;
+            };
+            left = rest;
+            *count += 1;
+            true
+        });
+        if !all {
+            break;
+        }
+    }
+    let sections = sections.iter().map(|section| {
+        let mut tags = Vec::new();
+        for tag in *section {
+            let count = if is_long(tag) { &mut long } else { &mut short };
+            if *count > 0 {
+                *count -= 1;
+                tags.push(tag);
+            } else if short + long == 0 {
+                break;
+            }
+        }
+        tags
+    });
+    sections.collect()
+}
+
+/// `limits` with room for the titles and the tags of one element, which
+/// [`fitting`] bounds.
 fn with_room_for(
     metadata: &Metadata,
     headers: &[Track],

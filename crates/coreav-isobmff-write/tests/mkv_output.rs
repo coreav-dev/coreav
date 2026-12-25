@@ -48,6 +48,17 @@ fn copied_tags(
     file: &[(&str, &str)],
     track: &[(&str, &str)],
 ) -> coreav_mkv::Segment {
+    copied_times(1, input, matroska_source, file, track)
+}
+/// [`copied_tags`] with the track selected `count` times, as a reader sees it
+/// that has 16 MiB for long tags.
+fn copied_times(
+    count: usize,
+    input: &[u8],
+    matroska_source: bool,
+    file: &[(&str, &str)],
+    track: &[(&str, &str)],
+) -> coreav_mkv::Segment {
     let owned = |tags: &[(&str, &str)]| {
         let tags = tags.iter();
         tags.map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
@@ -55,9 +66,10 @@ fn copied_tags(
     };
     let options = OutputOptions {
         matroska_source,
+        streams: Some(vec![0; count]),
         tags: Some(SourceTags {
             file: owned(file),
-            tracks: vec![owned(track)],
+            streams: vec![owned(track)],
         }),
         ..options()
     };
@@ -553,6 +565,34 @@ fn opus_copy_presents_the_source_edit_rather_than_preskip() {
         let padding = (u64::try_from(padding).unwrap() * 48_000 + 500_000_000) / 1_000_000_000;
         assert_eq!(count as u64 * 960 - trim - padding, presented, "{name}");
     }
+}
+
+#[test]
+fn a_copy_holds_the_tags_that_a_reader_takes() {
+    let input = opus_movie(48_000, 9, vec![(4000, 312)]);
+    let named = |segment: &coreav_mkv::Segment, name: &str| {
+        let tags = tag_texts(segment);
+        tags.iter().filter(|(key, _)| *key == name).count()
+    };
+    let long = "l".repeat(9 << 20);
+    let track = [("lyrics", long.as_str()), ("mood", "m")];
+    for (count, lyrics) in [(1, 1), (2, 1), (5, 1)] {
+        let segment = copied_times(count, &input, false, &[("artist", "a")], &track);
+        assert_eq!(segment.tracks.len(), count);
+        assert_eq!(named(&segment, "LYRICS"), lyrics, "{count}");
+        assert_eq!(named(&segment, "MOOD"), count, "short tags come first");
+        assert_eq!(named(&segment, "ARTIST"), 1);
+        assert!(segment.metadata_complete, "{count}");
+    }
+
+    let keys: Vec<String> = (0..20_000).map(|n| format!("K{n}")).collect();
+    let mut track: Vec<_> = keys.iter().map(|key| (key.as_str(), "v")).collect();
+    track.push(("lyrics", &long[..2 << 20]));
+    let segment = copied_times(40, &input, false, &[], &track);
+    let kept = tag_texts(&segment).len() - 40;
+    assert!((100_000..130_000).contains(&kept), "{kept}");
+    assert_eq!(named(&segment, "LYRICS"), 0);
+    assert!(segment.metadata_complete);
 }
 
 #[test]

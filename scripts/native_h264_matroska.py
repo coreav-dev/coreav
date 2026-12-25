@@ -146,38 +146,47 @@ def read(data):
 
 def without_tags(data):
     """The elements of a Matroska file without its tags, title and track
-    names, and without the positions they move: no SeekHead, and each cue
-    names the number of its cluster instead of the cluster's position."""
+    names. A SeekPosition or CueClusterPosition, which they move, becomes the
+    identifier and number of the Segment's child it points to, and must point
+    to one: for a Seek, of its SeekID. The Seek of the tags is left out."""
     header, segment = list(elements(data))
     require((header[0], segment[0]) == (0x1a45dfa3, 0x18538067), 'Matroska: header and Segment')
-    body, at, clusters, kept = segment[1], 0, {}, [header]
+    body, at, children = segment[1], 0, {}
     while at < len(body):
         start = at
         kind, at = vint(body, at, identifier=True)
         size, at = vint(body, at)
-        clusters.update({start: len(clusters)} if kind == 0x1f43b675 else {})
+        children[start] = (kind, sum(kind == other for other, _ in children.values()))
         at += size
 
-    def cue(point):
-        for kind, value in elements(point):
-            if kind == 0xb7:
-                for name, field in elements(value):
-                    if name == 0xf1:
-                        require(uint(field) in clusters, 'Cues: position of no cluster')
-                        field = clusters[uint(field)]
-                    yield name, field
-            else:
-                yield kind, value
+    def target(position, kind, label):
+        child = children.get(uint(position))
+        require(child is not None and child[0] == kind, f'{label}: position of another element')
+        return child
 
+    def seek(entry):
+        entry = list(elements(entry))
+        kind = uint(one(entry, 0x53ab, 'SeekID'))
+        return [(name, target(field, kind, 'SeekHead') if name == 0x53ac else field) for name, field in entry]
+
+    def positions(fields):
+        return [(name, target(field, 0x1f43b675, 'Cues') if name == 0xf1 else field)
+                for name, field in elements(fields)]
+
+    kept = [header]
     for kind, value in elements(body):
         if kind == 0x1549a966:
             value = [item for item in elements(value) if item[0] != 0x7ba9]
         elif kind == 0x1654ae6b:
-            value = [[item for item in elements(track) if item[0] != 0x536e]
-                     for _, track in elements(value)]
+            value = [(name, [item for item in elements(track) if item[0] != 0x536e] if name == 0xae else track)
+                     for name, track in elements(value)]
         elif kind == 0x1c53bb6b:
-            value = [list(cue(point)) for _, point in elements(value)]
-        if kind not in (0x114d9b74, 0x1254c367):
+            value = [(name, [(part, positions(field) if part == 0xb7 else field) for part, field in elements(point)])
+                     for name, point in elements(value)]
+        elif kind == 0x114d9b74:
+            value = [(name, seek(entry)) for name, entry in elements(value)]
+            value = [item for item in value if (0x53ab, bytes.fromhex('1254c367')) not in item[1]]
+        if kind != 0x1254c367:
             kept.append((kind, value))
     return kept
 

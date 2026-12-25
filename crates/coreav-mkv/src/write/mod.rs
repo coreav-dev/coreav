@@ -8,6 +8,7 @@
 
 mod codec;
 mod ebml;
+mod language;
 mod plan;
 mod tags;
 
