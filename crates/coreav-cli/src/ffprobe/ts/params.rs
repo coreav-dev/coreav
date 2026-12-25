@@ -10,6 +10,8 @@
 //! Sans-IO and bounded: every read stops at the end of its bytes, and a
 //! field that cannot be read is `None`, never a panic.
 
+use std::collections::BTreeMap;
+
 /// Most bytes of a parameter set read: far more than any real one holds.
 const MAX_PARAMETER_SET: usize = 4096;
 
@@ -584,7 +586,8 @@ pub fn h264_sps(nal: &[u8]) -> Option<Sps> {
         let units = bits.bits(32)?;
         let scale = bits.bits(32)?;
         bits.skip(1)?;
-        vui.timing = (units > 0 && scale > 0).then_some((units, scale));
+        // `ffprobe` takes 2^31 units for no clock.
+        vui.timing = (units > 0 && units != 1 << 31 && scale > 0).then_some((units, scale));
     }
     if bits.flag()? {
         sps.slices.delays = Some(h264_hrd(&mut bits)?);
@@ -924,11 +927,54 @@ fn units_to_first_slice(data: &[u8]) -> Vec<&[u8]> {
     out
 }
 
+/// The parameter sets an H.264 stream has sent so far, by their ids: a set
+/// replaces the one of its id, and each picture names its own (7.4.1.2.1).
+#[derive(Clone, Default)]
+pub struct Sets {
+    sequence: BTreeMap<u32, Sps>,
+    /// The id of the sequence parameter set each picture parameter set names.
+    picture: BTreeMap<u32, u32>,
+}
+
+impl Sets {
+    /// Takes in the sets of `units`, and gives the sequence parameter set
+    /// that the slice among them names.
+    fn take(&mut self, units: &[&[u8]]) -> Option<Sps> {
+        for nal in units {
+            match nal_type(nal) {
+                Some(7) => {
+                    if let (Some(id @ 0..=31), Some(sps)) =
+                        (nth_ue(nal, 24, 0), h264_sps(&rbsp(nal)))
+                    {
+                        self.sequence.insert(id, sps);
+                    }
+                }
+                Some(8) => {
+                    if let (Some(id @ 0..=255), Some(sps)) = (nth_ue(nal, 0, 0), nth_ue(nal, 0, 1))
+                    {
+                        self.picture.insert(id, sps);
+                    }
+                }
+                Some(1 | 5) => {
+                    let named = self.picture.get(&nth_ue(nal, 0, 2)?)?;
+                    return self.sequence.get(named).copied();
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+}
+
 /// Reads [`Picture`] from an H.264 access unit, `None` when it has no
-/// slice header that can be read.
-pub fn h264_picture(unit: &[u8], sps: &Sps) -> Option<Picture> {
-    let syntax = sps.slices;
+/// slice header that can be read. `sps` becomes the sequence parameter set
+/// the picture names, when the stream has sent it.
+pub fn h264_picture(unit: &[u8], sets: &mut Sets, sps: &mut Sps) -> Option<Picture> {
     let units = units_to_first_slice(unit);
+    if let Some(named) = sets.take(&units) {
+        *sps = named;
+    }
+    let syntax = sps.slices;
     let (output_delay, pic_struct) = h264_pic_timing(units.iter().copied(), &syntax);
     let slice = units
         .iter()
@@ -939,14 +985,6 @@ pub fn h264_picture(unit: &[u8], sps: &Sps) -> Option<Picture> {
         pic_struct,
         output_delay,
     })
-}
-
-/// The sequence parameter set of the picture parameter set that the first
-/// slice of an access unit names (7.4.3, 7.4.2.2).
-pub fn h264_slice_sps(unit: &[u8]) -> Option<Sps> {
-    let units = annex_b(unit).into_iter().map(|(_, nal)| nal);
-    let head = PictureHead::new(units);
-    h264_sps(&rbsp(head.sequence(head.set(8, 0, head.pps_id()?)?)?))
 }
 
 /// The field order `ffprobe` reports for an H.264 stream whose sequence
@@ -980,7 +1018,7 @@ pub fn avc_field_order(record: &[u8], sample: &[u8], lone_fields: bool) -> Optio
     let of_record = crate::ffprobe::mkv::video::avcc_nals(record);
     let head = PictureHead::new(of_record.into_iter().chain(of_sample));
     let pps = head.set(8, 0, head.pps_id()?)?;
-    let sps = h264_sps(&rbsp(head.sequence(pps)?))?;
+    let sps = h264_sps(&rbsp(head.set(7, 24, nth_ue(pps, 0, 1)?)?))?;
     if sps.frame_mbs_only {
         return Some("progressive");
     }
@@ -1018,11 +1056,6 @@ impl<'a> PictureHead<'a> {
     fn set(&self, kind: u8, skip: u32, id: u32) -> Option<&'a [u8]> {
         let mut sets = self.before.iter().copied();
         sets.rfind(|nal| nal_type(nal) == Some(kind) && nth_ue(nal, skip, 0) == Some(id))
-    }
-
-    /// The sequence parameter set that a picture parameter set names.
-    fn sequence(&self, pps: &[u8]) -> Option<&'a [u8]> {
-        self.set(7, 24, nth_ue(pps, 0, 1)?)
     }
 
     /// The picture parameter set the first slice names.

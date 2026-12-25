@@ -2276,33 +2276,56 @@ on crafted files and the development set:
 - H.264 `extradata` is every SPS and PPS from the first SPS to the first
   slice after it, across access units. Rejected: the first access unit's
   only, which halved it on streams that repeat their sets.
-- The `avg_frame_rate` of H.264 comes from the VUI clock, not from the
-  timestamps or from how often timing messages repeat a picture. A frame
-  lasts two ticks of the clock, taken both exactly and in whole 90 kHz ticks,
-  rounded down. The rate is the standard one nearest to either, when within
-  1/100 of it, and otherwise that of the whole ticks, with terms of at most
-  60,000 (streams crafted with 700 clocks). The standard rates are the
-  twelfths up to 30, the whole numbers up to 60, 80, 120, 240, and 12, 15,
-  24, 30, 48 and 60 times 1000/1001. The clock is that of the sequence
-  parameter set that the first slice names.
-- An H.264 stream without a clock, or with one of 1,000 frames a second or
-  more, has the `avg_frame_rate` 0/0 unless four pictures or more step evenly,
-  within one tick, at the rate that their times show; then it is that rate. A
-  stream of one or two pictures has 0/0 whatever its clock.
-- The `r_frame_rate` of H.264 is the common step of the first 64 pictures'
-  times, when there are at least 17 and fewer than 500 of the steps fit in a
-  second. Otherwise it is the standard rate that three times or more stray
-  least from, by a variance under 0.01 pictures, if the shortest gap is at
-  least half a picture. Otherwise it is one over the clock's tick, or 90000/1
-  where there is no clock or its ticks are shorter than 1/90000 second
-  (streams crafted with 1,000 patterns of times). In 17 of them `ffprobe`
-  states another rate, by a rule that was not found: 13 have 4 to 13 pictures,
-  and 4 step at 85.6 pictures a second.
+- The `avg_frame_rate` of H.264 comes from the VUI clock of the sequence
+  parameter set that each picture names, not from the timestamps. It is half the
+  ticks of that clock that the pictures are shown, one a field, over the time
+  that those ticks last. A picture's time is in whole 90 kHz ticks, rounded
+  down. A set that states no clock keeps the one before.
+  - The first two pictures of the stream are left out, whatever their clock, and
+    so are those without a clock and those whose clock gives 1,000 frames a
+    second or more.
+  - The others count until they last five seconds; the picture after those still
+    counts as the last. If the stream ends before, its last picture counts as
+    two ticks, however long it lasts. That is how repeated pictures and fields
+    change the average of a short stream.
+  - The rate is the standard one nearest to that average or to the last
+    picture's clock, relative to the standard rate, when within 1/100 of it, and
+    otherwise the average, with terms of at most 60,000. The standard rates are
+    the twelfths up to 30, the whole numbers up to 60, 80, 120, 240, and 12, 15,
+    24, 30, 48 and 60 times 1000/1001.
+  - Measured on streams crafted with 700 clocks, on 5,000 that switch between
+    two or three of them, of which 839 last over five seconds, and on 1,000 with
+    clocks around 1,000 frames a second: all agree. Of 1,477 that also mix
+    frames, fields and repeated pictures, 1,438 do. In the others `ffprobe`
+    counts another number of ticks, most often where fields follow frames; that
+    rule was not found.
+- Where that leaves no picture, `avg_frame_rate` is the `r_frame_rate` if four
+  pictures or more state different times that never go back and whose mean step
+  is within one tick of that rate's, so that times rounded to a millisecond keep
+  it; and 0/0 otherwise. It is 0/0 for rates of 1,000 a second or more (streams
+  crafted with 2,500 patterns of times).
+- The packets of a picture whose clock gives 1,000 frames a second or more have
+  no duration.
+- The `r_frame_rate` of H.264 is the common step of the times that the file
+  states in the five seconds, when there are at least 17 and fewer than 500 of
+  the steps fit in a second. A time worked out for a second field does not
+  count. Otherwise it is the standard rate that three times or more stray least
+  from, by a variance under 0.01 pictures, if their mean step is over 0.8
+  pictures. Otherwise it is one over the clock's tick, or 90000/1 where there is
+  no clock or its ticks are shorter than 1/90000 second. 2^31 units in a tick
+  count as no clock. (3,400 patterns of times; in 1 of 100 `ffprobe` states
+  another rate, by a rule that was not found.)
+- Those rules are not known to hold where a time is half a second or more before
+  the last one, where one comes half a second or more later than the least gap
+  and there is no common step, and for three times whose two
+  gaps differ by more than a tick. There the
+  `r_frame_rate` is that of the first 64 pictures, as for other codecs.
 - Rejected for both rates: the closest common rate to the mean step, which
-  gave no rate for uneven times, and an average that counts a picture as often
-  as its timing message shows it. Below about 20 pictures `ffprobe` lets such
-  messages lower the average, by a rule that was not found; CoreAV prints the
-  clock's rate.
+  gave no rate for uneven times; the clock of the first picture for the whole
+  stream, which gave wrong averages and packet durations after a change of
+  parameter sets; and an average of frames of two ticks each, which was wrong in
+  short streams of repeated pictures or fields, and where those come before
+  others.
 - Opus channel layouts follow the Vorbis order (RFC 7845 5.1.1.2), and an
   ISO 639 `audio_type` 3 sets the `visual_impaired` and `descriptions`
   dispositions.

@@ -1422,12 +1422,8 @@ pub(super) fn best_rational(num: u128, den: u128, max: u128) -> Option<(u128, u1
             let (ps, qs) = (k * p1 + p0, k * q1 + q0);
             if qs > 0 && k > 0 && 2 * k >= a {
                 // Closer of the semiconvergent and the last convergent.
-                let err = |p: u128, q: u128| -> u128 {
-                    let x = p * den;
-                    let y = num * q;
-                    (x.abs_diff(y)) * 1_000_000 / (q * den).max(1)
-                };
-                if err(ps, qs) < err(p1, q1) {
+                let err = |p: u128, q: u128| (p * den).abs_diff(num * q);
+                if err(ps, qs) * q1 < err(p1, q1) * qs {
                     return Some((ps, qs));
                 }
             }
@@ -3898,6 +3894,8 @@ mod tests {
             (33_000_000, "1000/33"),
             (33_426_183, "359/12"),
             (1_000_000, "1000/1"),
+            (8_262_871, "25899/214"),
+            (202_877_756, "25089/5090"),
         ] {
             assert_eq!(frame_rate(dd).as_deref(), Some(rate), "{dd}");
         }

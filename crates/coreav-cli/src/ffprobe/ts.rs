@@ -193,7 +193,7 @@ pub fn probe<'a, S: Source + 'a>(
                 // picture the period of the rate it reports.
                 slot.ticks = facts
                     .rate
-                    .filter(|_| slot.clock.is_some_and(|c| c.tick.is_none()))
+                    .filter(|_| slot.clock.as_ref().is_some_and(|c| c.tick.is_none()))
                     .and_then(|(num, den)| {
                         i64::try_from(den.checked_mul(90_000)?.checked_div(num)?).ok()
                     });
@@ -409,11 +409,13 @@ fn timing(
     (Some(start), duration)
 }
 
-/// The clock of an H.264 stream's pictures: its sequence parameter set,
-/// which says how to read a picture's slice header and timing message,
-/// and the tick it states (`num_units_in_tick / time_scale`, E.2.1).
-#[derive(Clone, Copy)]
+/// The clock of an H.264 stream's pictures: the sequence parameter set of
+/// the last one read, which says how to read its slice header and timing
+/// message, and the tick it states (`num_units_in_tick / time_scale`, E.2.1).
+/// A set that states none leaves the tick as it was, as in `ffprobe`.
+#[derive(Clone)]
 struct Clock {
+    sets: params::Sets,
     sps: Sps,
     tick: Option<(u32, u32)>,
 }
@@ -421,13 +423,17 @@ struct Clock {
 impl Clock {
     fn of(sps: Sps) -> Self {
         Self {
+            sets: params::Sets::default(),
             sps,
             tick: sps.vui.timing,
         }
     }
 
-    fn picture(&self, data: &[u8]) -> Option<params::Picture> {
-        params::h264_picture(data, &self.sps)
+    /// Reads the next picture, and takes the clock of the set it names.
+    fn picture(&mut self, data: &[u8]) -> Option<params::Picture> {
+        let picture = params::h264_picture(data, &mut self.sets, &mut self.sps);
+        self.tick = self.sps.vui.timing.or(self.tick);
+        picture
     }
 
     /// `ticks` of the clock in 90 kHz ticks, rounded down, as `ffprobe`
@@ -521,7 +527,8 @@ enum AacStart {
 #[derive(Default)]
 struct Head {
     /// The decoding time (the presentation time when there is none) of
-    /// each of the first [`HEAD_UNITS`] access units; for MPEG-1 and
+    /// each of the first [`HEAD_UNITS`] access units, and for H.264 of all
+    /// that `ffprobe` analyses; for MPEG-1 and
     /// MPEG-2 video, a picture no PES packet times takes the one `ffprobe`
     /// gives it ([`MpegTimes`]), so that a PES packet of four pictures
     /// shows the rate of its pictures, not a quarter of it (a capture of
@@ -531,12 +538,10 @@ struct Head {
     /// packet times, and the picture duration its sequence header gives.
     mpeg: MpegTimes,
     mpeg_ticks: Option<i64>,
-    /// The clock of an H.264 stream, once its parameter sets were read.
+    /// The clock of an H.264 stream, once its parameter sets were read, and
+    /// the durations it gives the pictures.
     clock: Option<Clock>,
-    /// The first field of a frame whose second is awaited.
-    field: OpenField,
-    /// When the picture after the last decodes ([`field_times`]).
-    next: Option<i64>,
+    span: rates::Span,
     /// The first access unit that carries the stream's configuration: the
     /// parameter sets of a coded video stream, the sequence header of
     /// MPEG video, the first frame of audio.
@@ -738,6 +743,13 @@ const ANALYSIS_SPAN: i64 = 5 * 90_000;
 const ANALYSIS_BYTES: u64 = 5_000_000;
 
 impl Analysis {
+    /// Whether the time of `stream` alone ended the analysis.
+    fn is_over_by(&self, stream: usize) -> bool {
+        self.over == Some(AnalysisStop::Time)
+            && (self.durations.iter().enumerate())
+                .all(|(other, ticks)| (other == stream) == (*ticks > ANALYSIS_SPAN))
+    }
+
     /// Notes a frame of `stream`, the first of its PES packet when
     /// `starts` is set, and tells whether it is part of the analysis.
     fn note(
@@ -874,13 +886,10 @@ fn configures(codec: Codec, data: &[u8]) -> bool {
     }
 }
 
-/// The sequence parameter set that the first slice of an H.264 access unit
-/// names, or else the first.
+/// The first sequence parameter set of an H.264 access unit.
 fn h264_sps(unit: &[u8]) -> Option<Sps> {
-    params::h264_slice_sps(unit).or_else(|| {
-        params::find_nal(unit, |nal| nal.first().is_some_and(|b| b & 0x1F == 7))
-            .and_then(|nal| params::h264_sps(&nal))
-    })
+    params::find_nal(unit, |nal| nal.first().is_some_and(|b| b & 0x1F == 7))
+        .and_then(|nal| params::h264_sps(&nal))
 }
 
 /// Reads the first access units of every stream, from the start of the
@@ -897,7 +906,8 @@ fn head<S: Source>(
         from_second: true,
         ..Analysis::default()
     };
-    let adts = ts.streams.iter().any(|st| st.codec == Codec::Aac);
+    // Rates that `ffprobe` takes from all it analyses.
+    let measured = (ts.streams.iter()).any(|st| matches!(st.codec, Codec::Aac | Codec::H264));
     let mut packets = ts.packets(&mut *source, limits).listing_as_ffprobe();
     // Whether the head read to the end of the file or of its budget, which
     // covers what `ffprobe` decodes of every stream ([`Order`]).
@@ -930,6 +940,7 @@ fn head<S: Source>(
             continue;
         }
         let was_over = analysis.over.is_some();
+        let alone = analysis.is_over_by(packet.stream);
         let packet_pes = (packet.stream, packet.pes_offset);
         let completing_admitted = packet.split || admitted_pes == Some(packet_pes);
         if let Some(h) = streams.get_mut(packet.stream) {
@@ -951,12 +962,14 @@ fn head<S: Source>(
                 }
                 times = h.mpeg.next(&packet, times, h.mpeg_ticks);
             }
-            let mut ticks = None;
-            if let Some(clock) = h.clock {
+            let mut lasts = None;
+            if let Some(clock) = &mut h.clock {
                 let picture = clock.picture(&packet.data);
-                let untimed = packet.pts.is_none() && packet.dts.is_none();
-                times = field_times(&clock, picture, untimed, times, &mut h.field, &mut h.next);
-                ticks = Some(picture.map_or(2, params::Picture::ticks));
+                let ticks = picture.map_or(2, params::Picture::ticks);
+                lasts = clock.duration(ticks);
+                if !was_over || alone || h.span.is_short() {
+                    h.span.note(clock.tick, ticks, lasts);
+                }
                 // A frame, or the first field of one, is a frame of the
                 // order; a second field is not.
                 let field = picture.and_then(|p| p.field);
@@ -994,7 +1007,7 @@ fn head<S: Source>(
                     h.sbr.1 += u32::from(found);
                 }
             }
-            if h.times.len() < HEAD_UNITS {
+            if h.times.len() < HEAD_UNITS || (st.codec == Codec::H264 && !was_over) {
                 // MPEG video by its presentation times: a stream that
                 // states a decoding time for its first picture only (a
                 // capture of the corpus) shows its rate there, where
@@ -1006,12 +1019,7 @@ fn head<S: Source>(
                     times.1.or(times.0)
                 });
             }
-            let duration = packet.duration.or_else(|| {
-                h.clock
-                    .zip(ticks)
-                    .and_then(|(clock, ticks)| clock.duration(ticks))
-                    .or(h.mpeg_ticks)
-            });
+            let duration = packet.duration.or(lasts).or(h.mpeg_ticks);
             let analysed = analysis.note(
                 packet.stream,
                 packet.pes_offset,
@@ -1050,18 +1058,22 @@ fn head<S: Source>(
         // Subtitle and data streams state nothing the head reads. An
         // H.264 stream that does not state how many frames it reorders
         // is read until the order of its frames shows it.
-        let done = streams.iter().zip(&ts.streams).all(|(h, st)| {
-            !matches!(st.kind, Kind::Video | Kind::Audio)
-                || st.codec == Codec::Other
-                || (h.times.len() >= HEAD_UNITS
-                    && h.unit.is_some()
-                    && (h.order.covered || h.clock.is_none_or(|c| c.sps.vui.reorder.is_some())))
-        });
+        let averaged = (streams.iter().enumerate())
+            .all(|(n, h)| h.clock.is_none() || h.span.is_over() || !analysis.is_over_by(n));
+        let done = averaged
+            && streams.iter().zip(&ts.streams).all(|(h, st)| {
+                !matches!(st.kind, Kind::Video | Kind::Audio)
+                    || st.codec == Codec::Other
+                    || (h.times.len() >= HEAD_UNITS
+                        && h.unit.is_some()
+                        && (h.order.covered
+                            || h.clock.as_ref().is_none_or(|c| c.sps.vui.reorder.is_some())))
+            });
         // The probe read the head and the tail of the file for the service
         // names; when it found none, the head waits a little longer for
         // them.
         let named = !ts.services.is_empty() || !packets.services().is_empty();
-        let done = done && (analysis.over.is_some() || !adts);
+        let done = done && (analysis.over.is_some() || !measured);
         if done && (named || packet.pes_offset > ts.first_packet.saturating_add(SDT_WAIT)) {
             whole = false;
             eof = false;
@@ -1069,8 +1081,11 @@ fn head<S: Source>(
         }
     }
     if whole {
-        for h in &mut streams {
+        for (n, h) in streams.iter_mut().enumerate() {
             h.order.covered = true;
+            if eof && (analysis.over.is_none() || analysis.is_over_by(n)) {
+                h.span.end();
+            }
         }
     }
     let services = packets.services().to_vec();
@@ -1095,8 +1110,10 @@ struct Facts {
     frame_ticks: Option<i64>,
     /// The picture rate the times of the first pictures show.
     rate: Option<(u64, u64)>,
-    /// Those times step evenly at that rate ([`steps_evenly`]).
+    /// Those times keep to that rate ([`rates::keeps`]).
     even: bool,
+    /// The average rate the durations of an H.264 stream's pictures give.
+    average: Option<(u64, u64)>,
     /// How many access units the head saw.
     units: usize,
     /// For Blu-ray LPCM: what its first frame's header states.
@@ -1122,15 +1139,18 @@ impl Facts {
             units: head.times.len(),
             ..Facts::default()
         };
-        let shown = match head.clock {
-            Some(_) => rates::shown(&head.times),
-            None => picture_rate(&head.times),
+        // Where the rules for H.264 are not known to hold: the rate of the
+        // first pictures, as for the other codecs, and no average but that of
+        // the clock.
+        let first = head.times.get(..HEAD_UNITS).unwrap_or(&head.times);
+        (facts.rate, facts.even) = match &head.clock {
+            Some(clock) if rates::settled(&head.times) => {
+                let rate = rates::shown(&head.times).unwrap_or_else(|| rates::clock(clock.tick));
+                (Some(rate), rates::keeps(&head.times, rate))
+            }
+            _ => (picture_rate(first), false),
         };
-        facts.even = shown.is_some_and(|r| steps_evenly(&head.times, r));
-        facts.rate = match head.clock {
-            Some(clock) => Some(shown.unwrap_or_else(|| rates::clock(clock.tick))),
-            None => shown,
-        };
+        facts.average = head.span.average();
         facts.reordered = head.order.reorder();
         // Reading from the end of a block, a plain AAC frame shows what
         // looks like SBR data now and then (one frame in twenty of a
@@ -1335,27 +1355,6 @@ fn picture_rate(times: &[Option<i64>]) -> Option<(u64, u64)> {
         }
     }
     (d <= 1001).then_some((n, d))
-}
-
-/// Whether `times`, in order, step from one to the next by the period of
-/// `num / den` pictures a second, give or take a 90 kHz tick: no picture
-/// missing, and no drift from the rate.
-fn steps_evenly(times: &[Option<i64>], (num, den): (u64, u64)) -> bool {
-    let mut known: Vec<i64> = times.iter().flatten().copied().collect();
-    known.sort_unstable();
-    known.dedup();
-    let Some(period) = den
-        .checked_mul(90_000)
-        .and_then(|n| n.checked_div(num))
-        .and_then(|p| i64::try_from(p).ok())
-    else {
-        return false;
-    };
-    known.len() > 1
-        && known.windows(2).all(|w| match *w {
-            [a, b] => (b - a - period).abs() <= 1,
-            _ => false,
-        })
 }
 
 /// A rate of `num / den` per second as `ffprobe` prints one, reduced.
@@ -2122,17 +2121,15 @@ fn frame_rates(st: &coreav_mpegts::Stream, facts: &Facts) -> (Value, Value) {
         return (s(format!("{TIMESCALE}/1")), s("0/0"));
     }
     let base = facts.rate.and_then(|(num, den)| rate(num, den));
-    if let (Codec::H264, Some(sps)) = (st.codec, facts.sps) {
+    if st.codec == Codec::H264 && facts.sps.is_some() {
         // Where the stream states no clock, or one too fast to give an average,
         // it is the rate that the times show, when they step evenly, and none
         // (`0/0`) otherwise (streams crafted with timestamps that step evenly,
         // jitter by one tick, drift, or miss pictures; a capture of the corpus
         // that misses some). A stream of two pictures has none.
-        let clock = sps.vui.timing.filter(|_| facts.units > 2);
-        let average = clock
-            .and_then(|(units, scale)| rates::average(units, scale))
+        let average = (facts.average)
             .and_then(|(num, den)| rate(num, den))
-            .or_else(|| base.clone().filter(|_| facts.even && facts.units > 3));
+            .or_else(|| base.clone().filter(|_| facts.even));
         return (
             base.map_or(Value::Na, s),
             s(average.unwrap_or_else(|| "0/0".to_owned())),
@@ -2365,6 +2362,7 @@ fn format(
             "bit_rate",
             micros
                 .and_then(|us| crate::compat::format_bit_rate(size, us))
+                .filter(|rate| *rate > 0)
                 .map_or(Value::Na, |b| Value::Unit(int_u64(b), Unit::BitRate)),
         ),
         ("probe_score", Value::Int(PROBE_SCORE)),
@@ -2512,6 +2510,7 @@ impl<S: Source> PacketSource for TsPackets<S> {
             self.listed.iter().map(|_| DecodeTimes::default()).collect();
         let mut fields: Vec<(OpenField, Option<i64>)> =
             self.listed.iter().map(|_| (None, None)).collect();
+        let mut clocks: Vec<Option<Clock>> = self.listed.iter().map(|l| l.clock.clone()).collect();
         let mut mpeg: Vec<MpegTimes> = self.listed.iter().map(|_| MpegTimes::default()).collect();
         // Per stream, how many of its first frames were timed back, or
         // `None` once a frame stated a time.
@@ -2573,16 +2572,16 @@ impl<S: Source> PacketSource for TsPackets<S> {
                 }
                 times.last = dts.map(|d| d.min(t));
             }
-            let clock = listed.and_then(|l| l.clock);
-            let picture = clock.and_then(|c| c.picture(&p.data));
-            if let (Some(clock), Some((open, next))) = (clock, fields.get_mut(p.stream)) {
+            let mut clock = clocks.get_mut(p.stream).and_then(Option::as_mut);
+            let picture = clock.as_mut().and_then(|c| c.picture(&p.data));
+            if let (Some(clock), Some((open, next))) = (&clock, fields.get_mut(p.stream)) {
                 let untimed = p.pts.is_none() && p.dts.is_none();
-                (pts, dts) = field_times(&clock, picture, untimed, (pts, dts), open, next);
+                (pts, dts) = field_times(clock, picture, untimed, (pts, dts), open, next);
             }
             let duration = match clock {
-                Some(c) if c.tick.is_some() => {
-                    c.duration(picture.map_or(2, params::Picture::ticks))
-                }
+                Some(c) if c.tick.is_some() => (c
+                    .duration(picture.map_or(2, params::Picture::ticks)))
+                .filter(|_| !c.tick.is_some_and(rates::too_fast)),
                 _ => p
                     .duration
                     .or_else(|| listed.and_then(|l| l.lpcm)?.duration(p.data.len()))
@@ -2658,15 +2657,6 @@ mod tests {
             Some(vec![6000, 7000])
         );
         assert_eq!(time_back(9000, &[None, Some(2000)]), None);
-    }
-
-    #[test]
-    fn even_steps() {
-        let times = |t: &[i64]| t.iter().map(|v| Some(*v)).collect::<Vec<_>>();
-        assert!(steps_evenly(&times(&[0, 3751, 7500, 11250]), (24, 1)));
-        // A picture missing, or a drift of four ticks a picture.
-        assert!(!steps_evenly(&times(&[0, 7500, 11250]), (24, 1)));
-        assert!(!steps_evenly(&times(&[0, 3754, 7508]), (24, 1)));
     }
 
     #[test]

@@ -14,6 +14,12 @@ const MAX_TERM: u128 = 60_000;
 const STEPPED: usize = 17;
 const MAX_STEPS: u64 = 500;
 
+/// The least part of a picture that the mean step of the times may be.
+const MIN_STEP: f64 = 0.8;
+
+/// Half a second, in ticks.
+const JUMP: i64 = 45_000;
+
 /// The frames a second of a clock that `ffprobe` takes no average from.
 const TOO_FAST: u64 = 1000;
 
@@ -29,33 +35,96 @@ fn standard() -> impl Iterator<Item = (u64, u64)> {
         .chain([12, 15, 24, 30, 48, 60].map(|n| (n * 1000, 1001)))
 }
 
+/// Whether a clock gives [`TOO_FAST`] frames, of two ticks each, a second.
+pub(super) fn too_fast((units, scale): (u32, u32)) -> bool {
+    u64::from(scale) >= TOO_FAST * 2 * u64::from(units)
+}
+
 #[allow(clippy::cast_precision_loss)]
 fn real((num, den): (u64, u64)) -> f64 {
     num as f64 / den as f64
 }
 
-/// `avg_frame_rate`: the rate of frames of two ticks, `units / scale` seconds
-/// each, or the standard rate within a hundredth of it. A frame counts both
-/// as its exact duration and as that in whole 90 kHz ticks, rounded down.
-/// `None` from [`TOO_FAST`] frames a second on.
-pub(super) fn average(units: u32, scale: u32) -> Option<(u64, u64)> {
-    let frame = 2 * u64::from(units);
-    if u64::from(scale) >= TOO_FAST * frame {
-        return None;
+/// The pictures `ffprobe` averages: those from the third on that last five
+/// seconds together, by their durations in whole 90 kHz ticks and by how many
+/// ticks of their clock, one a field, they are shown. A picture whose clock is
+/// missing or gives [`TOO_FAST`] frames a second is not one of them, but counts
+/// among the first two.
+#[derive(Default)]
+pub(super) struct Span {
+    seen: u64,
+    fields: u64,
+    ticks: u64,
+    /// The fields of the last picture, when it is averaged.
+    last: Option<u32>,
+    over: bool,
+    /// The clock of the last picture, the one after the five seconds
+    /// included: `units / scale` seconds a tick.
+    clock: Option<(u32, u32)>,
+}
+
+impl Span {
+    /// No picture to average.
+    pub(super) fn is_short(&self) -> bool {
+        self.fields == 0
     }
-    let ticks = (TIMESCALE * frame).checked_div(scale.into())?;
-    let exact = real((scale.into(), frame));
-    let whole = real((TIMESCALE, ticks));
-    let error = |rate| {
-        let rate = real(rate);
-        (rate - exact).abs().min((rate - whole).abs())
-    };
-    let nearest = standard().min_by(|a, b| error(*a).total_cmp(&error(*b)))?;
-    if error(nearest) < real(nearest) / 100.0 {
-        return Some(nearest);
+
+    /// The five seconds, and the picture after them, were read.
+    pub(super) fn is_over(&self) -> bool {
+        self.over
     }
-    let (num, den) = best_rational(TIMESCALE.into(), ticks.into(), MAX_TERM)?;
-    Some((num.try_into().ok()?, den.try_into().ok()?))
+
+    /// The next picture, shown for `fields` ticks of `clock`, or `ticks` of
+    /// 90 kHz.
+    pub(super) fn note(&mut self, clock: Option<(u32, u32)>, fields: u32, ticks: Option<i64>) {
+        if self.over {
+            return;
+        }
+        self.seen += 1;
+        self.last = None;
+        self.clock = clock.filter(|clock| !too_fast(*clock));
+        let (Some(_), Some(ticks)) = (self.clock, ticks) else {
+            return;
+        };
+        self.over = self.ticks >= 5 * TIMESCALE;
+        if !self.over && self.seen > 2 {
+            self.last = Some(fields);
+            self.fields += u64::from(fields);
+            self.ticks += ticks.unsigned_abs();
+        }
+    }
+
+    /// The stream ended: its last picture counts as two fields, unless the five
+    /// seconds were over before it.
+    pub(super) fn end(&mut self) {
+        if let Some(fields) = self.last.take() {
+            self.fields = self.fields + 2 - u64::from(fields);
+        }
+    }
+
+    /// `avg_frame_rate`: the standard rate within a hundredth of the
+    /// pictures' or of the last clock's, whose frames are of two ticks, or
+    /// else the pictures'.
+    pub(super) fn average(&self) -> Option<(u64, u64)> {
+        if self.is_short() {
+            return None;
+        }
+        let shown = TIMESCALE * self.fields;
+        let clock = self.clock.map_or(f64::INFINITY, |(units, scale)| {
+            real((scale.into(), 2 * u64::from(units)))
+        });
+        let mean = real((shown, 2 * self.ticks));
+        let error = |rate| {
+            let rate = real(rate);
+            (rate - clock).abs().min((rate - mean).abs()) / rate
+        };
+        let nearest = standard().min_by(|a, b| error(*a).total_cmp(&error(*b)))?;
+        if error(nearest) < 0.01 {
+            return Some(nearest);
+        }
+        let (num, den) = best_rational(shown.into(), (2 * self.ticks).into(), MAX_TERM)?;
+        Some((num.try_into().ok()?, den.try_into().ok()?))
+    }
 }
 
 /// `r_frame_rate` where the times show none: the rate of the clock's ticks,
@@ -66,6 +135,36 @@ pub(super) fn clock(tick: Option<(u32, u32)>) -> (u64, u64) {
         .unwrap_or((TIMESCALE, 1))
 }
 
+/// Whether the rules of [`shown`] are known to hold for these times: three are
+/// evenly spaced, give or take a tick, and none is half a second or more before the last one, or,
+/// where they have no common step, that much later than the least gap.
+pub(super) fn settled(times: &[Option<i64>]) -> bool {
+    let known: Vec<i64> = times.iter().flatten().copied().collect();
+    let gaps: Vec<i64> = (known.windows(2))
+        .filter_map(|w| Some(w.last()? - w.first()?))
+        .collect();
+    let least = gaps.iter().copied().filter(|gap| *gap > 0).min();
+    let late = |gap: &i64| *gap >= least.unwrap_or(0) + JUMP;
+    !matches!(*gaps, [a, b] if a.abs_diff(b) > 1)
+        && gaps.iter().all(|gap| *gap > -JUMP)
+        && (common_step(&known).is_some() || !gaps.iter().any(late))
+}
+
+/// Whether `times`, in the order of the pictures, keep to `rate`: they never
+/// go back, and their mean step is that of the rate, give or take a tick. A
+/// repeated time counts once.
+/// Three times or fewer keep to none, nor do any to one of [`TOO_FAST`].
+pub(super) fn keeps(times: &[Option<i64>], (num, den): (u64, u64)) -> bool {
+    let mut known: Vec<i64> = times.iter().flatten().copied().collect();
+    known.dedup();
+    let ([first, _, .., _, last], true) = (&*known, num < TOO_FAST * den) else {
+        return false;
+    };
+    let (num, den, steps) = (u128::from(num), u128::from(den), known.len() as u128 - 1);
+    let shown = u128::from(last.abs_diff(*first)) * num;
+    known.is_sorted() && shown.abs_diff(steps * u128::from(TIMESCALE) * den) <= steps * num
+}
+
 /// `r_frame_rate`: the common step of the times, or else the standard rate
 /// that they stray least from. `None` where they show neither, or fewer than
 /// three pictures have a time.
@@ -73,28 +172,37 @@ pub(super) fn shown(times: &[Option<i64>]) -> Option<(u64, u64)> {
     let mut known: Vec<i64> = times.iter().flatten().copied().collect();
     known.sort_unstable();
     known.dedup();
-    let (first, rest) = known.split_first()?;
-    let since: Vec<u64> = rest.iter().map(|time| time.abs_diff(*first)).collect();
+    if let Some(step) = common_step(&known) {
+        return Some((TIMESCALE, step));
+    }
+    let since = since(&known);
     if since.len() < 2 {
         return None;
     }
-    let step = since.iter().fold(0, |step, t| crate::compat::gcd(step, *t));
-    if known.len() >= STEPPED && step.checked_mul(MAX_STEPS)? > TIMESCALE {
-        return Some((TIMESCALE, step));
-    }
-    let shortest = known.windows(2).filter_map(|w| match w {
-        [a, b] => Some(b.abs_diff(*a)),
-        _ => None,
-    });
-    let shortest = real((shortest.min()?, TIMESCALE));
+    let mean = real((*since.iter().max()?, TIMESCALE * since.len() as u64));
     let mut best: Option<(f64, (u64, u64))> = None;
-    for rate in standard().filter(|rate| real(*rate) * shortest >= 0.5) {
+    for rate in standard().filter(|rate| real(*rate) * mean > MIN_STEP) {
         let variance = variance(&since, real(rate));
-        if variance < MAX_VARIANCE && best.is_none_or(|(least, _)| variance < least - 1e-9) {
+        if variance < MAX_VARIANCE - 1e-9 && best.is_none_or(|(least, _)| variance < least - 1e-9) {
             best = Some((variance, rate));
         }
     }
     best.map(|(_, rate)| rate)
+}
+
+/// How long after the least of `times` each other one is.
+fn since(times: &[i64]) -> Vec<u64> {
+    let first = times.iter().min().copied().unwrap_or_default();
+    let since = times.iter().map(|time| time.abs_diff(first));
+    since.filter(|time| *time > 0).collect()
+}
+
+/// The common step of [`STEPPED`] times or more, when fewer than
+/// [`MAX_STEPS`] of it fit in a second.
+fn common_step(times: &[i64]) -> Option<u64> {
+    let since = since(times);
+    let step = since.iter().fold(0, |step, t| crate::compat::gcd(step, *t));
+    (since.len() + 1 >= STEPPED && step.checked_mul(MAX_STEPS)? > TIMESCALE).then_some(step)
 }
 
 /// The variance of how far `times`, in ticks, lie from the nearest pictures
@@ -111,4 +219,20 @@ fn variance(times: &[u64], rate: f64) -> f64 {
     let count = times.len() as f64;
     let mean = sum / count;
     squares / count - mean * mean
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn even_steps() {
+        let times = |t: &[i64]| t.iter().map(|v| Some(*v)).collect::<Vec<_>>();
+        assert!(keeps(&times(&[0, 3751, 7500, 11250]), (24, 1)));
+        // A picture missing, or a drift of four ticks a picture.
+        assert!(!keeps(&times(&[0, 7500, 11250]), (24, 1)));
+        assert!(!keeps(&times(&[0, 3754, 7508]), (24, 1)));
+        assert!(!keeps(&times(&[0, 7500, 11250, 15000]), (24, 1)));
+        assert!(!keeps(&times(&[0, 3754, 7508, 11262]), (24, 1)));
+    }
 }
