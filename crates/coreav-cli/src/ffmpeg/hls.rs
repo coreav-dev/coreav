@@ -195,13 +195,14 @@ fn admit(command: &Command) -> Result<(), Refusal> {
     if trims.iter().any(Option::is_some)
         || command.frames != FrameOptions::default()
         || command.encoding.passthrough
+        || command.realtime
         || !command.more_inputs.is_empty()
         || command.demuxer.is_some()
         || command.map_metadata != MapMetadata::Default
         || command.stage != Stage::Alone
     {
         return Err(Refusal::not_native(
-            "HLS output that seeks, trims, joins or changes metadata",
+            "HLS output that seeks, trims, joins, changes metadata or reads at the pace of the input",
         ));
     }
     Ok(())

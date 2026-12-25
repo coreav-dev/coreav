@@ -12,7 +12,7 @@
 | Options | `-hls_time`, `-hls_list_size`, `-start_number` | Every other option of the muxer, among them `-hls_segment_filename`, `-hls_flags` and `-hls_playlist_type` |
 | Copies | What a copy to MPEG-TS takes | What it refuses |
 | Encodes | H.264 with libx264, with at most one mono or stereo AAC stream, encoded or copied | Other codecs, an encode of the audio beside copied video, more channels |
-| Sources | One file with video and audio only | Chapters, subtitles, cover pictures, a title, several inputs, seeks and limits |
+| Sources | One file with video and audio only | Chapters, subtitles, cover pictures, a title, several inputs, seeks and limits, `-re` |
 | Names | Any with a stem | A name with `%`, `#`, `?` or a line break, which the playlist cannot state as it is |
 
 `-profile:v` (`baseline`, `main` or `high`) and `-level` hold for every encode with libx264, not only for HLS. They are passed to the encoder program as they are.

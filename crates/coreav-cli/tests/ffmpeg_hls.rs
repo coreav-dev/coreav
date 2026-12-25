@@ -265,6 +265,15 @@ fn what_would_differ_is_left_to_the_fallback() {
         assert_eq!(result.status.code(), Some(4), "{options:?}: {result:?}");
         assert!(names(&dir).is_empty(), "{options:?}");
     }
+    for options in [["-c", "copy"], ["-c:v", "libx264"]] {
+        let mut command = coreav();
+        command
+            .current_dir(&dir)
+            .args(["-re", "-i", &source, "-an"]);
+        let result = command.args(options).arg("o.m3u8").output().unwrap();
+        assert_eq!(result.status.code(), Some(4), "{options:?}: {result:?}");
+        assert!(names(&dir).is_empty(), "{options:?}");
+    }
 }
 
 #[cfg(feature = "native-h264")]
