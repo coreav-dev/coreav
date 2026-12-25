@@ -1,25 +1,90 @@
 //! Pictures in CPU memory.
 
 use crate::{FrameError, PixelFormat};
-use std::sync::Weak;
+use std::ops::Range;
+use std::sync::{Arc, Weak};
 
 /// One plane: rows of samples, `stride` bytes apart.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct Plane {
-    data: Vec<u8>,
+    data: Data,
     stride: usize,
+}
+
+#[derive(Clone)]
+enum Data {
+    Owned(Vec<u8>),
+    Shared {
+        owner: Arc<dyn AsRef<[u8]> + Send + Sync>,
+        range: Range<usize>,
+    },
+}
+
+impl PartialEq for Plane {
+    fn eq(&self, other: &Self) -> bool {
+        self.stride == other.stride && self.data() == other.data()
+    }
+}
+
+impl Eq for Plane {}
+
+impl std::fmt::Debug for Plane {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Plane")
+            .field("data", &self.data())
+            .field("stride", &self.stride)
+            .finish()
+    }
 }
 
 impl Plane {
     /// A plane over `data` with rows `stride` bytes apart. Its size is
     /// checked when it becomes part of a [`Picture`].
     pub fn new(data: Vec<u8>, stride: usize) -> Self {
-        Self { data, stride }
+        Self {
+            data: Data::Owned(data),
+            stride,
+        }
+    }
+
+    /// A read-only plane over `range` of the memory that `owner` keeps, for a decoder that
+    /// lends a picture instead of copying it. The bytes must not change while the plane or a
+    /// clone of it exists.
+    ///
+    /// Clones share the memory. [`Picture::row_mut`] copies the plane before it writes.
+    pub fn shared(
+        owner: Arc<dyn AsRef<[u8]> + Send + Sync>,
+        range: Range<usize>,
+        stride: usize,
+    ) -> Self {
+        Self {
+            data: Data::Shared { owner, range },
+            stride,
+        }
+    }
+
+    /// The bytes to write to, copied first when they are shared. `None` without memory for it.
+    fn data_mut(&mut self) -> Option<&mut [u8]> {
+        if let Data::Shared { .. } = self.data {
+            let mut copy = Vec::new();
+            copy.try_reserve_exact(self.data().len()).ok()?;
+            copy.extend_from_slice(self.data());
+            self.data = Data::Owned(copy);
+        }
+        match &mut self.data {
+            Data::Owned(data) => Some(data),
+            Data::Shared { .. } => None,
+        }
     }
 
     /// The plane's bytes, padding included.
     pub fn data(&self) -> &[u8] {
-        &self.data
+        match &self.data {
+            Data::Owned(data) => data,
+            Data::Shared { owner, range } => {
+                (**owner).as_ref().get(range.clone()).unwrap_or_default()
+            }
+        }
     }
 
     /// Bytes from the start of one row to the start of the next.
@@ -106,7 +171,7 @@ impl Picture {
         }
         for (index, plane) in planes.iter().enumerate() {
             let needed = plane_bytes(format, index, width, height, plane.stride)?;
-            if plane.data.len() < needed {
+            if plane.data().len() < needed {
                 return Err(FrameError::InvalidPlane {
                     plane: index,
                     reason: "shorter than its rows",
@@ -132,7 +197,10 @@ impl Picture {
     /// Allocated pixel capacity, including padding and unused vector capacity.
     pub fn capacity_bytes(&self) -> usize {
         self.planes.iter().fold(0usize, |bytes, plane| {
-            bytes.saturating_add(plane.data.capacity())
+            bytes.saturating_add(match &plane.data {
+                Data::Owned(data) => data.capacity(),
+                Data::Shared { .. } => plane.data().len(),
+            })
         })
     }
 
@@ -193,10 +261,11 @@ impl Picture {
         }
         let p = self.planes.get(plane)?;
         let start = y.checked_mul(p.stride)?;
-        p.data.get(start..start.checked_add(row_bytes)?)
+        p.data().get(start..start.checked_add(row_bytes)?)
     }
 
-    /// Row `y` of plane `plane`, mutable, without padding.
+    /// Row `y` of plane `plane`, mutable, without padding. A shared plane is copied first; `None`
+    /// also when there is no memory for the copy.
     pub fn row_mut(&mut self, plane: usize, y: usize) -> Option<&mut [u8]> {
         let (rows, row_bytes) = self.plane_rows(plane)?;
         if y >= rows {
@@ -204,7 +273,7 @@ impl Picture {
         }
         let p = self.planes.get_mut(plane)?;
         let start = y.checked_mul(p.stride)?;
-        p.data.get_mut(start..start.checked_add(row_bytes)?)
+        p.data_mut()?.get_mut(start..start.checked_add(row_bytes)?)
     }
 
     /// Every row of plane `plane`, in order.
@@ -318,6 +387,35 @@ mod tests {
         assert!(narrow.is_err());
         assert!(Picture::new(0, 3, f, vec![]).is_err());
         assert!(Picture::new(3, 3, f, vec![Plane::new(vec![0; 100], 4)]).is_err());
+    }
+
+    #[test]
+    fn shared_planes_stay_unchanged_until_a_writer_gets_its_own_copy() {
+        let owner = Arc::new((0..40u8).collect::<Vec<_>>());
+        let grey = PixelFormat::Yuv {
+            chroma: Chroma::Mono,
+            depth: 8,
+        };
+        let shared = |range| Picture::new(3, 4, grey, vec![Plane::shared(owner.clone(), range, 8)]);
+        let picture = shared(10..37).unwrap();
+        let rows: Vec<_> = picture.rows(0).map(<[u8]>::to_vec).collect();
+        assert_eq!(
+            rows,
+            [[10, 11, 12], [18, 19, 20], [26, 27, 28], [34, 35, 36]]
+        );
+        assert_eq!(picture.planes()[0].data(), &owner[10..37]);
+        let mut written = picture.clone();
+        assert_eq!(written, picture);
+        assert_eq!(Arc::strong_count(&owner), 3);
+        written.row_mut(0, 1).unwrap().fill(0);
+        assert_eq!(Arc::strong_count(&owner), 2);
+        assert_eq!(written.row(0, 1), Some(&[0; 3][..]));
+        assert!(picture.rows(0).eq(rows.iter().map(Vec::as_slice)));
+        for outside in [10..36, 14..41, 41..68, usize::MAX - 1..usize::MAX] {
+            assert!(shared(outside).is_err());
+        }
+        drop(picture);
+        assert_eq!(Arc::strong_count(&owner), 1);
     }
 
     #[test]
