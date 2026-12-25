@@ -41,7 +41,7 @@ use crate::error::Failure;
 use crate::fallback::NotNative;
 use crate::ffprobe::args::Kind2;
 use crate::ffprobe::model::{Unit, Value};
-use crate::ffprobe::{Report, Stream, StreamKind};
+use crate::ffprobe::{Report, Stream, StreamKind, element_too_large, large_tags};
 use crate::output::{self, WriteFailure};
 use crate::split::Pattern;
 use crate::strict_safe::StrictSafe;
@@ -694,7 +694,9 @@ fn plan_and_write(
     let mut probed = crate::ffprobe::probe(&mut file, size, &name, force).map(|p| p.report);
     if command.more_inputs.is_empty() && needs_large_tags(&command, &probed) {
         let large = crate::ffprobe::probe_limited(&mut file, size, &name, force, &large_tags());
-        if let Ok(large) = large {
+        if let Ok(large) = large
+            && encodes_audio_alone(&command, &large.report)
+        {
             probed = Ok(large.report);
         }
     }
@@ -808,37 +810,26 @@ fn plan_and_write(
     write(&command, &job, corrected.as_ref())
 }
 
-/// Bytes of source tags over 1 MiB read, all together. FFmpeg's Matroska
-/// reader leaves out a single tag over 16 MiB.
-const LARGE_TAG_BYTES: u64 = 16 << 20;
-
-/// The default limits, with room for source tags over 1 MiB.
-fn large_tags() -> coreav_isobmff::Limits {
-    coreav_isobmff::Limits {
-        max_large_tag_bytes: LARGE_TAG_BYTES,
-        ..coreav_isobmff::Limits::default()
-    }
-}
-
 /// Whether `probed` lacks a tag for its size, or failed on a title, and the
-/// output is an audio encode alone in a container whose writer takes tags of
-/// any size. Other outputs plan without them, as tags they cannot keep would
-/// refuse the command.
+/// output is in a container whose writer takes tags of any size.
 fn needs_large_tags(command: &Command, probed: &Result<Report, Failure>) -> bool {
     let muxer = command.muxer;
     if !(muxer == Muxer::Mp3 || muxer.ogg() || muxer.matroska().is_some()) {
         return false;
     }
-    let report = match probed {
-        Ok(report) => report,
-        Err(Failure::Matroska(coreav_mkv::Error::LimitExceeded { limit, .. })) => {
-            return *limit == coreav_mkv::LimitKind::ElementBytes;
+    match probed {
+        Ok(report) => {
+            report.tags_incomplete
+                && command.map_metadata == args::MapMetadata::Default
+                && encodes_audio_alone(command, report)
         }
-        Err(_) => return false,
-    };
-    if !report.tags_incomplete || command.map_metadata != args::MapMetadata::Default {
-        return false;
+        Err(failure) => element_too_large(failure),
     }
+}
+
+/// Whether the output is encoded audio and nothing else. Other outputs plan
+/// without the large tags, as tags they cannot keep would refuse the command.
+fn encodes_audio_alone(command: &Command, report: &Report) -> bool {
     let Ok(selected) = select(command, &report.streams) else {
         return false;
     };
@@ -857,6 +848,10 @@ fn probe_failure(failure: Failure) -> Stop {
             "an unsupported input container or presentation",
             format!("not supported by coreav ffmpeg: {reason}"),
         ))
+        .into(),
+        failure if element_too_large(&failure) => Refusal::not_native(
+            "a Matroska source with an element over 1 MiB, such as a long title",
+        )
         .into(),
         failure => Stop::Failed(WriteFailure::Rejected(failure)),
     }
@@ -3453,6 +3448,7 @@ mod tests {
         };
         let report = Report {
             tags_incomplete: false,
+            long_tags_differ: false,
             iso_names_supported: None,
             summary: Default::default(),
             summary_aspects: Vec::new(),
@@ -3511,6 +3507,7 @@ mod tests {
         use crate::ffprobe::model::Unit;
         let mut report = Report {
             tags_incomplete: false,
+            long_tags_differ: false,
             iso_names_supported: None,
             summary: Default::default(),
             summary_aspects: Vec::new(),

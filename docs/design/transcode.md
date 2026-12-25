@@ -1190,6 +1190,8 @@ An encode of audio alone to Ogg, MP3, WebM or Matroska reads the source again
 with `max_large_tag_bytes` at 16 MiB when a tag was left out, or when a
 Matroska title made the first read fail. Every other output plans without the
 long tags: it could not keep them, and would refuse the command for them.
+`coreav ffprobe` reads the sections it prints with this limit: see "Long tags" in
+[compat-cli.md](compat-cli.md).
 
 - The 16 MiB are for all long tags of a file together, besides the 16 MiB for
   the rest, so a long tag never displaces a short one. FFmpeg's Matroska reader
@@ -1210,7 +1212,9 @@ long tags: it could not keep them, and would refuse the command for them.
   that ends the second read, the first one's report is used, without the long
   tags.
 - Past the limit, Ogg and MP3 output leaves the tag out, and WebM and Matroska
-  output is refused. A Matroska title past it is an error.
+  output is refused.
+- The Matroska reader cannot leave out a title. A command that cannot read one
+  is refused: past the limit for these four outputs, over 1 MiB for the others.
 
 Peak resident memory of the `coreav` process on macOS, over an encode of half a
 second of audio to these outputs:

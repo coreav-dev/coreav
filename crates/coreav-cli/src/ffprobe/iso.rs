@@ -759,6 +759,9 @@ pub(super) fn probe<S: Source>(
             stream.entries.insert(at, ("extradata_size", int(*n)));
         }
     }
+    report.long_tags_differ = meta
+        .long_tags_plain
+        .is_some_and(|plain| !(plain && report.tags_are_plain()));
     let spans: Vec<(StreamKind, i64, Option<i64>, Option<i64>)> = report
         .streams
         .iter()

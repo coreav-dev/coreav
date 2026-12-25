@@ -165,6 +165,9 @@ pub fn probe<'a, S: Source + 'a>(
         .collect();
     let mut report = report(&segment, &infos, &early, &pictures, size, name);
     report.tags_incomplete |= !segment.metadata_complete;
+    let long_title = segment.large_info || segment.tracks.iter().any(|track| track.large);
+    report.long_tags_differ = segment.large_tag_bytes > 0
+        && (report.tags_incomplete || (long_title && !report.tags_are_plain()));
     if incomplete
         || !segment.warnings.is_empty()
         || !segment.metadata_complete

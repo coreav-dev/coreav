@@ -377,20 +377,34 @@ fn render<S: Source>(
     } else {
         &options.input
     };
-    let limits = Limits::default();
+    let limits = ffprobe::large_tags();
     let mut checked = SummarySource {
         inner: source,
         failed: false,
     };
-    let mut probed = ffprobe::probe_reached(
-        &mut checked,
-        size,
-        name,
-        options.force,
-        &limits,
-        reach,
-        !options.sections,
-    )?;
+    let force = options.force;
+    let mut probed = 'read: {
+        if options.sections {
+            let long =
+                ffprobe::probe_reached(&mut checked, size, name, force, &limits, reach, false);
+            if long
+                .as_ref()
+                .is_ok_and(|long| !long.report.long_tags_differ)
+            {
+                break 'read long?;
+            }
+        }
+        let summary = !options.sections;
+        ffprobe::probe_reached(
+            &mut checked,
+            size,
+            name,
+            force,
+            &Limits::default(),
+            reach,
+            summary,
+        )?
+    };
     if let Some(stated) = stated {
         probed.report.unseekable(stated);
     }
@@ -403,11 +417,19 @@ fn render<S: Source>(
             ),
             _ => String::new(),
         };
+        // A Matroska tag in its default language has two names, and JSON and
+        // XML write a byte of its text as up to six.
+        let limit = limits.max_retained_bytes + 2 * 6 * limits.max_large_tag_bytes;
         let mut output = Staged {
             bytes: Vec::new(),
-            limit: usize::try_from(limits.max_retained_bytes).map_err(|_| unsupported())?,
+            limit: usize::try_from(limit).map_err(|_| unsupported())?,
+            full: false,
         };
-        ffprobe::emit(options, &mut probed, &mut output)?;
+        let emitted = ffprobe::emit(options, &mut probed, &mut output);
+        if output.full {
+            return Err(unsupported());
+        }
+        emitted?;
         return Ok(Output::Sections {
             bytes: output.bytes,
             error,
@@ -430,16 +452,17 @@ fn render<S: Source>(
 struct Staged {
     bytes: Vec<u8>,
     limit: usize,
+    /// The output passed `limit`.
+    full: bool,
 }
 
 impl Write for Staged {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let end = self
-            .bytes
-            .len()
-            .checked_add(bytes.len())
-            .filter(|end| *end <= self.limit)
-            .ok_or_else(|| std::io::Error::other("structured stdin staging limit"))?;
+        let end = self.bytes.len().saturating_add(bytes.len());
+        if end > self.limit {
+            self.full = true;
+            return Err(std::io::Error::other("structured stdin staging limit"));
+        }
         self.bytes
             .try_reserve(end - self.bytes.len())
             .map_err(std::io::Error::other)?;
@@ -646,9 +669,10 @@ mod tests {
         let mut output = Staged {
             bytes: Vec::new(),
             limit: 8,
+            full: false,
         };
         output.write_all(b"12345678").unwrap();
-        assert!(output.write_all(b"9").is_err());
+        assert!(output.write_all(b"9").is_err() && output.full);
         assert_eq!(output.bytes, b"12345678");
         assert!(output.flush().is_ok());
     }

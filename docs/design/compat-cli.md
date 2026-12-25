@@ -2334,6 +2334,27 @@ whenever the program's streams are printed; a printed program prints its
 streams, as empty objects when none of their entries is selected
 (`-show_entries program=program_id`).
 
+**Long tags.** Sections are read with 16 MiB for tags over 1 MiB, all together,
+as an audio encode reads them ("Source tags over 1 MiB" in
+[transcode.md](transcode.md)). Where that does not give the tags `ffprobe`
+shows, the file is read again without the long ones, under the reader's normal
+limits (`Report::long_tags_differ`). The long tags are used only if:
+
+- They all fit, in the reader and in the report, and the elements in them stay
+  within `max_elements`.
+- In an MP4 file, each tag is set once, by an item with one value of the kind its
+  key has, no two keys differ only in case, and no text is invalid. `ffprobe`
+  joins the values of a key, takes keys that differ in case for one, reads `loci`
+  and `name` list items, and places the characters that replace invalid bytes
+  otherwise.
+- In a Matroska file with a long title, no text is invalid.
+
+Read without them, a Matroska file is printed without its long tags, and an MP4
+file is refused where all its tags are printed. A Matroska title over 1 MiB is
+refused, since the reader cannot leave it out. Nothing is said of a tag that is
+left out. Rejected: a message that names the tags left out. The reader has to
+search the tags it skips for their names, which costs a crafted file time.
+
 **Prior art.** None read: every rule above was found by running the
 pinned `ffprobe` on the fixtures, the development files and files crafted
 with the pinned `ffmpeg`, and from the specifications. The frame-rate
