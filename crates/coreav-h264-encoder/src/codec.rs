@@ -3222,6 +3222,7 @@ mod tests {
     #[test]
     fn a_shift_counts_where_reference_pictures_keep_changing_the_same_way() {
         use Brightness::{Different, Same, Shifted};
+        type Case<'a> = (u32, &'a [&'a [usize]], &'a [(u32, Brightness)]);
         let (width, height) = (96, 64);
         let coded = |idr_interval, parts: &[&[usize]]| {
             let mut encoder = Encoder::with_threads(
@@ -3273,7 +3274,7 @@ mod tests {
         let falling = rising.map(|level| 96 - level);
         // The first change has none before it, a turn or a rest starts over,
         // and an IDR picture or `finish` does not.
-        let cases: [(u32, &[&[usize]], &[(u32, Brightness)]); 8] = [
+        let cases: [Case; 8] = [
             (
                 250,
                 &[&rising],
