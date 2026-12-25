@@ -2286,9 +2286,12 @@ on crafted files and the development set:
     second or more.
   - The others count until they last five seconds. The picture after those,
     whatever its clock, still counts as the last, and no later one does anything.
-    If the stream ends before, its last picture counts as two ticks, however long
-    it lasts. That is how repeated pictures and fields
-    change the average of a short stream.
+  - They also end with the picture that takes the payload of all streams past
+    5,000,000 bytes, where no later one counts. Neither rate then uses a later
+    time, nor the 64 pictures that it needs otherwise.
+  - If the stream ends before, its last picture counts as two ticks, however long
+    it lasts. That is how repeated pictures and fields change the average of a
+    short stream.
   - The rate is the standard one nearest to that average or to the last
     picture's clock, relative to the standard rate, when within 1/100 of it, and
     otherwise the average, with terms of at most 60,000. The standard rates are
@@ -2297,10 +2300,15 @@ on crafted files and the development set:
   - Measured on streams crafted with 700 clocks, on 7,000 that switch between
     two or three of them, of which 839 last over five seconds, and on 1,000 with
     clocks around 1,000 frames a second: all agree but one, whose average is
-    within a millionth of one standard rate while its last clock is another. Of
-    1,477 that also mix frames, fields and repeated pictures, 1,438 do. In the others `ffprobe`
-    counts another number of ticks, most often where fields follow frames; that
-    rule was not found.
+    within a millionth of one standard rate while its last clock is another. So
+    do 3,000 that change their clock around the end of the five seconds, and
+    1,988 of 2,000 that the bytes end. Of 1,477 that also mix frames, fields and
+    repeated pictures, 1,438 do. In the others `ffprobe` counts another number of
+    ticks, most often where fields follow frames; that rule was not found.
+  - Where a joined file starts with a stream of 1,000 frames a second or more by
+    its clock, `ffprobe` stops sooner than `coreav`, by a rule that was not found.
+    The average then can miss (5 of 120 files joined from streams of 2 to 20
+    seconds).
 - Where that leaves no picture, `avg_frame_rate` is the `r_frame_rate` if four
   pictures or more state different times that never go back and whose mean step
   is within one tick of that rate's, so that times rounded to a millisecond keep
@@ -2309,7 +2317,7 @@ on crafted files and the development set:
 - The packets of a picture whose clock gives 1,000 frames a second or more have
   no duration.
 - The `r_frame_rate` of H.264 is the common step of the times that the file
-  states in the five seconds, when there are at least 17 and fewer than 500 of
+  states in those five seconds or bytes, when there are at least 17 and fewer than 500 of
   the steps fit in a second. A time worked out for a second field does not
   count. Otherwise it is the standard rate that three times or more stray least
   from, by a variance under 0.01 pictures, if their mean step is over 0.8

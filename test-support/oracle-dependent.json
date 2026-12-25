@@ -353,6 +353,7 @@
     "an_h264_stream_beside_a_slow_one_keeps_its_average",
     "h264_field_pictures_keep_their_rates_and_duration",
     "h264_packets_and_their_average_follow_each_pictures_clock_as_the_pinned_ffmpeg_has_them",
+    "h264_rates_end_with_the_picture_past_five_million_bytes_as_the_pinned_ffmpeg_has_them",
     "h264_rates_follow_the_clock_and_the_times_as_the_pinned_ffmpeg_has_them",
     "h264_repeated_pictures_and_fields_count_in_the_average_as_the_pinned_ffmpeg_has_it",
     "h264_times_rounded_to_a_fast_clock_keep_their_average_as_the_pinned_ffmpeg_has_it",
