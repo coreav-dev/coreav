@@ -144,6 +144,44 @@ def read(data):
                 dar=Fraction(dw, dh), private=private, parameters=parameters, packets=packets)
 
 
+def without_tags(data):
+    """The elements of a Matroska file without its tags, title and track
+    names, and without the positions they move: no SeekHead, and each cue
+    names the number of its cluster instead of the cluster's position."""
+    header, segment = list(elements(data))
+    require((header[0], segment[0]) == (0x1a45dfa3, 0x18538067), 'Matroska: header and Segment')
+    body, at, clusters, kept = segment[1], 0, {}, [header]
+    while at < len(body):
+        start = at
+        kind, at = vint(body, at, identifier=True)
+        size, at = vint(body, at)
+        clusters.update({start: len(clusters)} if kind == 0x1f43b675 else {})
+        at += size
+
+    def cue(point):
+        for kind, value in elements(point):
+            if kind == 0xb7:
+                for name, field in elements(value):
+                    if name == 0xf1:
+                        require(uint(field) in clusters, 'Cues: position of no cluster')
+                        field = clusters[uint(field)]
+                    yield name, field
+            else:
+                yield kind, value
+
+    for kind, value in elements(body):
+        if kind == 0x1549a966:
+            value = [item for item in elements(value) if item[0] != 0x7ba9]
+        elif kind == 0x1654ae6b:
+            value = [[item for item in elements(track) if item[0] != 0x536e]
+                     for _, track in elements(value)]
+        elif kind == 0x1c53bb6b:
+            value = [list(cue(point)) for _, point in elements(value)]
+        if kind not in (0x114d9b74, 0x1254c367):
+            kept.append((kind, value))
+    return kept
+
+
 def mp4_video(path):
     movie = track_boxes.read_movie(path)
     video = [track for track in movie['tracks'] if track['handler'] == 'vide']

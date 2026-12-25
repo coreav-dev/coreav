@@ -408,6 +408,47 @@ class NativeCli(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'actual-base/mp4/default-copy/default/whole bytes differs'):
                 cli.unchanged_outputs(args, root, root / 'source.mp4', None, None)
 
+    def test_a_matroska_copy_may_change_only_its_tags(self):
+        def el(kind, body):
+            return bytes.fromhex(kind) + (len(body) | 1 << 56).to_bytes(8, 'big') + body
+
+        def copy(tags=b'', title=b'', name=b'', *, payload=b'packet', language=b'und', cue=0):
+            info = el('1549a966', el('2ad7b1', b'\x0f\x42\x40') + title)
+            tracks = el('1654ae6b', el('ae', el('d7', b'\1') + name + el('22b59c', language)))
+            cluster = el('1f43b675', el('e7', b'\0') + el('a3', payload))
+            before = len(el('114d9b74', bytes(8)) + info + tracks + tags) + len(el('1c53bb6b', el('bb', el(
+                'b3', b'\0') + el('b7', el('f7', b'\1') + el('f1', bytes(8))))))
+            position = (before + cue).to_bytes(8, 'big')
+            cues = el('1c53bb6b', el('bb', el('b3', b'\0') + el('b7', el('f7', b'\1') + el('f1', position))))
+            seek = el('114d9b74', before.to_bytes(8, 'big'))
+            return el('1a45dfa3', el('4282', b'matroska')) + el(
+                '18538067', seek + info + tracks + tags + cues + cluster)
+
+        tagged = copy(el('1254c367', b'tags'), el('7ba9', b'Title'), el('536e', b'Name'))
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+
+            def compare(candidate, commands=(('default-copy', ['-c', 'copy']),)):
+                outputs = {'candidate': candidate, 'base': copy()}
+
+                def write(command, env):
+                    matroska_output = pathlib.Path(command[-1]).suffix == '.mkv'
+                    pathlib.Path(command[-1]).write_bytes(outputs[command[0]] if matroska_output else b'mp4')
+
+                args = SimpleNamespace(candidate='candidate', default_candidate='candidate',
+                                       baseline_external='base', baseline_default='base')
+                with mock.patch.object(cli, 'run', side_effect=write):
+                    cli.unchanged_outputs(args, root, root / 'source.mp4', None, None, commands=list(commands))
+
+            compare(tagged)
+            for changed in (copy(payload=b'pocket'), copy(language=b'eng'), copy(el('1254c367', b't'), payload=b'p')):
+                with self.assertRaisesRegex(ValueError, 'mkv/default-copy/unselected/elements without tags differs'):
+                    compare(changed)
+            with self.assertRaisesRegex(ValueError, 'Cues: position of no cluster'):
+                compare(copy(el('1254c367', b'tags'), cue=1))
+            with self.assertRaisesRegex(ValueError, 'mkv/external/unselected/whole bytes differs'):
+                compare(tagged, [('external', ['-c:v', 'libx264'])])
+
     def test_unchanged_matroska_uses_deterministic_full_fallback_without_changing_native_encoder(self):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
