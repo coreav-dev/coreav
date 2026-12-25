@@ -347,13 +347,15 @@ The seventh round leaves out the CDEF work whose result no strength uses: 0.936 
 
 The eighth round saves no segment ids of a frame without segmentation, where all of them are 0: 0.978 times the instructions (0.94 to 1.00) and 0.980 of the time (0.93 to 1.01). An array of a byte for each 4x4 position was filled for every frame, also without segmentation. Pinned to one CPU, the decoder then takes 1.96 times FFmpeg's time at one thread.
 
+The ninth round makes the kernels of inter prediction and blending check the range of each row once, instead of that of every vector they load or store, and makes the vertical filter interleave each pair of rows once, instead of once for each pair of taps: 0.915 times the instructions (0.78 to 1.00) and 0.937 of the time (0.79 to 1.03). For comparison, all kernels without any of these checks took 0.920 of the time of the seventh round. The same change to CDEF, loop restoration and deblocking gains only 0.6% and is left out. Pinned to one CPU, the decoder then takes 1.83 times FFmpeg's time at one thread. With 4 CPUs on 2 cores and as many threads as FFmpeg, it takes 1.87 times at one thread, 1.40 at 4 and 1.46 at 8.
+
 ## SIMD kernels
 
 Milestone 8 replaces kernels in the order of their share of the profile. A family is built when removing all of its time would save at least 2%, and kept when the measured gain is at least 1%.
 
 **Boundary.** The public kernel functions check their arguments as before, then run the AVX2 kernel when the crate is built for x86-64, the `scalar` feature is off and the CPU has AVX2. Otherwise the scalar kernel runs. The decoder crate does not know which one ran. An input outside what a frame header can ask for, such as a CDEF strength above the syntax's range, also goes to the scalar kernel, so the vector code need only be right where the specification's ranges hold.
 
-**Memory.** Every vector load and store goes through six functions of `src/simd.rs`, which take a slice and an index and check the range. A wrong index gives zeros or stores nothing; it cannot reach memory outside the slice. The kernels themselves are safe functions with `target_feature(enable = "avx2")`.
+**Memory.** Every vector load and store goes through six functions of `src/simd.rs`, which take a slice and an index and check the range. A wrong index gives zeros or stores nothing; it cannot reach memory outside the slice. The kernels of inter prediction and blending walk their rows with `Rows` and `RowsMut`, which check a row once and give it as an array of a fixed length, so the compiler drops the checks of the vectors inside it. The kernels themselves are safe functions with `target_feature(enable = "avx2")`.
 
 **Block inter prediction** (7.11.3.4) covers references of the frame's own size, at every bit depth; a scaled reference stays scalar. It filters 16 columns at once. Every tap of the specification's subpel filters is even, so for 8-bit samples the taps are halved, fit signed bytes and use the byte multiply-add without saturating; the first rounding shift is one smaller to match. Outer pairs of taps that are 0 are left out, and a whole-sample position only scales. A block whose filter reaches past the picture, or whose vectors would load past the plane, is predicted from a copy with the edges repeated.
 
