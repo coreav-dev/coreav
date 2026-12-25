@@ -1272,9 +1272,9 @@ fn starts_with_a_whole_frame(video: &VideoStream) -> bool {
     presented().all(|p| {
         p.time.is_some_and(|time| {
             let ticks = i128::from(p.pts) - i128::from(first);
-            let left = i128::from(time.num).checked_mul(i128::from(video.time_base.den));
+            let left = time.num.checked_mul(i128::from(video.time_base.den));
             let right = ticks
-                .checked_mul(i128::from(video.time_base.num))
+                .checked_mul(video.time_base.num)
                 .and_then(|n| n.checked_mul(i128::from(time.den)));
             left.is_some() && left == right
         })
