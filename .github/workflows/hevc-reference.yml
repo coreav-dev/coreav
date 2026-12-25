@@ -50,7 +50,7 @@ jobs:
         with:
           toolchain: stable
           components: llvm-tools
-      - run: sudo apt-get update -qq && sudo apt-get install -y valgrind
+      - run: sudo apt-get update -qq && sudo apt-get install -y valgrind linux-tools-common "linux-tools-$(uname -r)" && sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
       - name: Build arms serially
         run: |
           set -euo pipefail

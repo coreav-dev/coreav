@@ -48,7 +48,9 @@ def ceiling(identity, source, binaries, oracle, out):
     copy.write_bytes(binaries[base].read_bytes())
     copy.chmod(0o755)
     arms['copy'] = copy
-    arms['trained'] = trained(source, base)
+    profiled = any(name.startswith('on-') for name in arms)
+    if not profiled:
+        arms['trained'] = trained(source, base)
     row = dict(id=identity, arms={})
     for arm, binary in arms.items():
         row['arms'][arm] = dict(identity=ref.verify(binary, oracle, source, timeout=900), calls=[], calls4=[])
@@ -69,6 +71,16 @@ def ceiling(identity, source, binaries, oracle, out):
                     raise ValueError('thread_limit')
                 if repeat >= 0:
                     row['arms'][arm][calls].append(dict(repeat=repeat, **receipt))
+    if profiled:
+        perf = sorted(pathlib.Path('/usr/lib/linux-tools').glob('*/perf'))[0]
+        for arm in names:
+            for threads in ('1', '4'):
+                data = pathlib.Path('/tmp/m/perf.data')
+                ref.command([perf, 'record', '-e', 'cpu-clock', '-F', '4000', '-o', data, '--', arms[arm], source,
+                             'decode', threads], timeout=1800)
+                text, _ = ref.command([perf, 'report', '-i', data, '--no-children', '--sort', 'dso,symbol', '--stdio',
+                                       '--percent-limit', '0.02'], timeout=900)
+                (out / f'{identity}-{arm}_{threads}.txt').write_bytes(text)
     print(identity, {a: [statistics.median(c['wall'] for c in row['arms'][a][k]) for k in ('calls', 'calls4')]
                      for a in names}, flush=True)
     return row
@@ -108,7 +120,21 @@ def main():
         (out / 'results.json').write_text(json.dumps(report, indent=1))
 
     try:
-        for identity, source, _ in ref.inputs(selected, oracle, prepared, pool):
+        items = ref.inputs(selected, oracle, prepared, pool)
+        if args.ceiling == '2':
+            items = list(items)
+            binaries = {next(iter(binaries)): next(iter(binaries.values()))}
+            for identity, source, _ in items:
+                built = trained(source, next(iter(binaries)))
+                kept = args.bins / f'on-{identity}.bin'
+                kept.write_bytes(built.read_bytes())
+                kept.chmod(0o755)
+                binaries[f'on-{identity}'] = kept
+            for identity, source, _ in items:
+                report['files'].append(ceiling(identity, source, binaries, oracle, out))
+                save()
+            items = []
+        for identity, source, _ in items:
             if args.ceiling == '1':
                 report['files'].append(ceiling(identity, source, binaries, oracle, out))
                 save()
