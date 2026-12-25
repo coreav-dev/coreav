@@ -687,12 +687,14 @@ fn plan_and_write(
         std::fs::metadata(path).map_err(io)?;
     }
     // A pipe can be read once, and the fallback has to read it. A concat list
-    // is read by now.
+    // is read by now, but not the files it names.
     let media = (list.is_none() && command.stored.is_none()).then_some(input.as_path());
+    let listed = list.iter().flatten().map(PathBuf::as_path);
     if media
         .into_iter()
+        .chain(listed)
         .chain(command.more_inputs.iter().map(Path::new))
-        .any(|path| !path.is_file())
+        .any(|path| std::fs::metadata(path).is_ok_and(|found| !found.is_file()))
     {
         return Err(Refusal::not_native("an input that is not a regular file").into());
     }

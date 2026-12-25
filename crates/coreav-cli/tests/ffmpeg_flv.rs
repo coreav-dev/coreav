@@ -381,15 +381,19 @@ fn a_named_pipe_is_left_to_the_fallback() {
     let pipe = files.path("in.fifo");
     let made = Command::new("mkfifo").arg(&pipe).status().unwrap();
     assert!(made.success());
+    let list = files.path("list.txt");
+    std::fs::write(&list, "file in.fifo\n").unwrap();
     let encode = ["-c:v", "libx264", "-an"];
-    for (input, options, output) in [
-        (&[][..], &encode[..], "out.flv"),
-        (&["-re"], &encode, "out.mp4"),
-        (&[], &encode, "out.mp4"),
-        (&[], &["-c", "copy"], "out.mp4"),
+    let concat = ["-f", "concat", "-safe", "0"];
+    for (input, path, options, output) in [
+        (&[][..], &pipe, &encode[..], "out.flv"),
+        (&["-re"], &pipe, &encode, "out.mp4"),
+        (&[], &pipe, &encode, "out.mp4"),
+        (&[], &pipe, &["-c", "copy"], "out.mp4"),
+        (&concat, &list, &["-c", "copy"], "out.mp4"),
     ] {
         let output = files.path(output);
-        let args = [input, &["-i", &pipe], options, &[&output]].concat();
+        let args = [input, &["-i", path], options, &[&output]].concat();
         let run = in_time(&mut coreav(&args));
         assert_eq!(run.status.code(), Some(4), "{args:?}: {run:?}");
         assert!(!Path::new(&output).exists(), "{args:?}");
