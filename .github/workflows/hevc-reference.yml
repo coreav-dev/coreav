@@ -31,7 +31,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249
         with:
           toolchain: stable
-      - run: sudo apt-get update -qq && sudo apt-get install -y valgrind linux-tools-common "linux-tools-$(uname -r)" && sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+      - run: sudo apt-get update -qq && sudo apt-get install -y nasm valgrind linux-tools-common "linux-tools-$(uname -r)" && sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
       - name: Build
         run: |
           set -euo pipefail
@@ -40,6 +40,20 @@ jobs:
           (cd /tmp/prof/src && CARGO_TARGET_DIR=/tmp/prof/target cargo build --locked --release -p coreav-backend-hevc --features native-hevc,test-support --example reference)
           cp /tmp/prof/target/release/examples/reference /tmp/prof/reference.bin
           rustc -Vv > /tmp/prof/results/compiler.txt
+      - name: Build symbol FFmpeg
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/ffb && cd /tmp/ffb
+          curl -fsSL -o ff.tar.xz https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz
+          tar -xJf ff.tar.xz
+          cd ffmpeg-9.0.2
+          ./configure --prefix=/tmp/prof/ff --disable-doc --disable-debug --disable-stripping --disable-autodetect --disable-ffplay --disable-ffprobe >/tmp/ffb/configure.log 2>&1
+          make -j4 >/dev/null 2>&1
+          make install >/dev/null 2>&1
+          rm -rf /tmp/prof/ff/share/ffmpeg/examples
+          cd / && rm -rf /tmp/ffb/ffmpeg-9.0.2 /tmp/ffb/ff.tar.xz
+          gcc --version | head -1 > /tmp/prof/results/ffmpeg-compiler.txt
+          nm /tmp/prof/ff/bin/ffmpeg | wc -l > /tmp/prof/results/ffmpeg-symbols.txt
       - name: Install qualified binary oracle
         env:
           R2_ENDPOINT: ${{ secrets.COREAV_CORPUS_R2_ENDPOINT }}
@@ -53,7 +67,7 @@ jobs:
           R2_ACCESS_KEY_ID: ${{ secrets.COREAV_CORPUS_R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.COREAV_CORPUS_R2_SECRET_ACCESS_KEY }}
           R2_BUCKET: ${{ vars.COREAV_CORPUS_R2_BUCKET }}
-        run: python3 -I diagnostic/profile.py --bin /tmp/prof/reference.bin --out /tmp/prof/results --only '${{ matrix.only }}' --perf "$(ls /usr/lib/linux-tools/*/perf | head -1)"
+        run: python3 -I diagnostic/profile.py --bin /tmp/prof/reference.bin --ff /tmp/prof/ff/bin/ffmpeg --out /tmp/prof/results --only '${{ matrix.only }}' --perf "$(ls /usr/lib/linux-tools/*/perf | head -1)"
       - name: Seal
         if: always()
         run: |

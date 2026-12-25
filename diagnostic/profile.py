@@ -19,6 +19,7 @@ def main():
     p.add_argument('--bin', type=pathlib.Path, required=True)
     p.add_argument('--out', type=pathlib.Path, required=True)
     p.add_argument('--only', required=True)
+    p.add_argument('--ff', type=pathlib.Path, required=True)
     p.add_argument('--frames', type=int, default=32)
     p.add_argument('--count-frames', type=int, default=8)
     p.add_argument('--perf', default='perf')
@@ -50,13 +51,14 @@ def main():
                     ident = ref.verify(args.bin, oracle, source, timeout=900)
                     row['identity'] = ident
 
-                    def ffmpeg(threads):
-                        command = ref.ffmpeg_command(oracle.ffmpeg, source, True, ['-f', 'null', '-'])
+                    def ffmpeg(threads, binary=oracle.ffmpeg):
+                        command = ref.ffmpeg_command(binary, source, True, ['-f', 'null', '-'])
                         command[command.index('-threads') + 1] = str(threads)
                         return command
 
                     commands = {f'native_{t}': [args.bin, source, 'decode', str(t)] for t in (1, 4)}
                     commands |= {f'ffmpeg_{t}': ffmpeg(t) for t in (1, 4)}
+                    commands |= {f'symbols_{t}': ffmpeg(t, args.ff) for t in (1, 4)}
                     calls = {name: [] for name in commands}
                     for repeat in range(-1, 9):
                         for name, command in commands.items():
@@ -74,6 +76,8 @@ def main():
                     stdout, _ = ref.command(list(map(str, commands['native_4'])), timeout=900)
                     row['info'] = json.loads(stdout)
                     for name, command in commands.items():
+                        if name.startswith('ffmpeg'):
+                            continue
                         data = out / f'{identity}-{name}.perf'
                         ref.command([args.perf, 'record', '-e', 'cpu-clock', '-F', '4000', '-o', data, '--']
                                     + list(map(str, command)), timeout=1800)
