@@ -293,7 +293,7 @@ impl<'a, 'b> Cabac<'a, 'b> {
     ///
     /// The interval stays in local variables between refills, and the bin budget is charged
     /// once; a failure refunds the bins that were not started.
-    #[inline(never)]
+    #[inline(always)]
     pub(crate) fn decision_run(
         &mut self,
         engine: impl Decide,
