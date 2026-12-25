@@ -345,7 +345,7 @@ The sixth round keeps the mode info of a block once, with a 4-byte index at each
 
 The seventh round leaves out the CDEF work whose result no strength uses: 0.936 times the instructions (0.66 to 1.00) and 0.951 of the time (0.75 to 1.01). Over the corpus 38% of the blocks whose direction was searched had no primary strength, the only one that reads it, and 42% of the planes filtered had neither strength, which gives every sample back as it is. Where no block of a superblock row has a strength, its rows are not copied for CDEF either. CDEF went from 8.9% of the time to 5.4%. Pinned to one CPU, the decoder then takes 1.98 times FFmpeg's time at one thread. With 4 CPUs on 2 cores and as many threads as FFmpeg, it takes 2.03 times at one thread, 1.49 at 4 and 1.54 at 8.
 
-The eighth round saves no segment ids of a frame without segmentation, where all of them are 0: 0.978 times the instructions (0.94 to 1.00) and 0.980 of the time (0.93 to 1.01). An array of a byte for each 4x4 position was filled for every frame, and most frames have no segmentation. Pinned to one CPU, the decoder then takes 1.96 times FFmpeg's time at one thread.
+The eighth round saves no segment ids of a frame without segmentation, where all of them are 0: 0.978 times the instructions (0.94 to 1.00) and 0.980 of the time (0.93 to 1.01). An array of a byte for each 4x4 position was filled for every frame, also without segmentation. Pinned to one CPU, the decoder then takes 1.96 times FFmpeg's time at one thread.
 
 ## SIMD kernels
 
