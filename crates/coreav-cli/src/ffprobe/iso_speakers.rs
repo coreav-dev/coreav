@@ -33,7 +33,9 @@ pub fn layout(entry: &SampleEntry, channels: u32) -> Option<Option<String>> {
         let inner = (child.kind == FourCc(*b"wave")).then_some(&entry.wave);
         inner.into_iter().flatten().chain([child])
     });
-    let stated = boxes.filter_map(|child| speakers(child, channels)).last();
+    let stated = boxes
+        .filter_map(|child| speakers(child, channels))
+        .next_back();
     Some(stated.and_then(|speakers| names::speaker_layout(&speakers)))
 }
 
